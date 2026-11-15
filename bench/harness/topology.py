@@ -1,5 +1,8 @@
 """CPU layout per profile and the fixed ports every server listens on.
 
+Each bench host has its own layout, picked by hostname; a host without one
+gets the bench VM's.
+
 On the 16-vCPU bench VM, CPUs 0 and 1 are left to the harness, sshd and the
 host's own services. The origin, the proxy and the load generator each get
 disjoint CPU sets so none of them steals cycles from another. The layouts leave
@@ -10,9 +13,17 @@ climbs and total throughput falls.
 A 2-vCPU host has no such room: `pair` gives the proxy vCPU 1 alone and puts
 the origin, the load generator and the harness itself on vCPU 0, so that
 vCPU's idle fraction says whether the client side limited the run.
+
+desktop-nixos is a bare-metal i9-13900K: P-cores are CPUs 0-15 as SMT sibling
+pairs (0,1), (2,3), ..., E-cores are CPUs 16-31. The proxy gets one thread on
+each of its P-cores and the sibling stays idle, so it never shares a core.
+The origin gets three whole P-cores, the load generator all 16 E-cores: on 8
+of them wrk saturated before the proxy in `wide` `large-upload` and h2load in
+`wide` `static-h2`.
 """
 
 import os
+import socket
 from dataclasses import dataclass
 
 HOST = "127.0.0.1"
@@ -58,45 +69,72 @@ class Profile:
         return self.loadgen + self.spare if client_heavy else self.loadgen
 
 
-PROFILES = {
-    p.name: p
-    for p in (
-        Profile(
-            "fleet",
-            proxy=(2, 3),
-            origin=(4, 5, 6),
-            loadgen=(7, 8, 9, 10),
-            description="proxy on 2 vCPUs, like the 2-core production hosts",
-            spare=(11, 12),
-        ),
-        Profile(
-            "wide",
-            proxy=(2, 3, 4),
-            origin=(5, 6, 7),
-            loadgen=(8, 9, 10, 11),
-            description="proxy on 3 vCPUs, the most this VM gives before hypervisor steal reaches the proxy",
-            spare=(12, 13, 14),
-        ),
-        Profile(
-            "pair",
-            proxy=(1,),
-            origin=(0,),
-            loadgen=(0,),
-            description="2-vCPU host: proxy alone on vCPU 1; origin, load generator and harness share vCPU 0",
-            harness=(0,),
-            quiet_cores_max=0.2,
-            foreign_cores_max=0.2,
-        ),
-        Profile(
-            "single",
-            proxy=(2,),
-            origin=(4, 5, 6),
-            loadgen=(7, 8, 9, 10),
-            description="proxy on 1 vCPU; used by the sensitivity check only",
-            spare=(11, 12),
-        ),
-    )
-}
+LAB = (
+    Profile(
+        "fleet",
+        proxy=(2, 3),
+        origin=(4, 5, 6),
+        loadgen=(7, 8, 9, 10),
+        description="proxy on 2 vCPUs, like the 2-core production hosts",
+        spare=(11, 12),
+    ),
+    Profile(
+        "wide",
+        proxy=(2, 3, 4),
+        origin=(5, 6, 7),
+        loadgen=(8, 9, 10, 11),
+        description="proxy on 3 vCPUs, the most this VM gives before hypervisor steal reaches the proxy",
+        spare=(12, 13, 14),
+    ),
+    Profile(
+        "pair",
+        proxy=(1,),
+        origin=(0,),
+        loadgen=(0,),
+        description="2-vCPU host: proxy alone on vCPU 1; origin, load generator and harness share vCPU 0",
+        harness=(0,),
+        quiet_cores_max=0.2,
+        foreign_cores_max=0.2,
+    ),
+    Profile(
+        "single",
+        proxy=(2,),
+        origin=(4, 5, 6),
+        loadgen=(7, 8, 9, 10),
+        description="proxy on 1 vCPU; used by the sensitivity check only",
+        spare=(11, 12),
+    ),
+)
+
+_DESKTOP_ORIGIN = tuple(range(10, 16))
+_DESKTOP_LOADGEN = tuple(range(16, 32))
+
+DESKTOP = (
+    Profile(
+        "fleet",
+        proxy=(2, 4),
+        origin=_DESKTOP_ORIGIN,
+        loadgen=_DESKTOP_LOADGEN,
+        description="proxy on 2 P-cores, one thread each, like the 2-core production hosts",
+    ),
+    Profile(
+        "wide",
+        proxy=(2, 4, 6, 8),
+        origin=_DESKTOP_ORIGIN,
+        loadgen=_DESKTOP_LOADGEN,
+        description="proxy on 4 P-cores, one thread each",
+    ),
+    Profile(
+        "single",
+        proxy=(2,),
+        origin=_DESKTOP_ORIGIN,
+        loadgen=_DESKTOP_LOADGEN,
+        description="proxy on 1 P-core; used by the sensitivity check only",
+    ),
+)
+
+LAYOUTS = {"desktop-nixos": DESKTOP}
+PROFILES = {p.name: p for p in LAYOUTS.get(socket.gethostname(), LAB)}
 
 
 def _cpus(spec: str) -> tuple[int, ...]:
