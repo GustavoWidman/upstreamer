@@ -619,13 +619,29 @@ impl UpstreamConn {
 }
 
 /// An HTTP/1.1 request, of any method (RFC 9110 §7.8), with `Connection: upgrade` and an
-/// Upgrade field.
-fn wants_upgrade(ex: &Exchange) -> bool {
+/// Upgrade field, outside error handling: an error route answers with the error, never with a
+/// tunnel.
+pub(crate) fn wants_upgrade(ex: &Exchange) -> bool {
     let fields = &ex.req.fields;
-    ex.conn.proto == Proto::H1
+    ex.error.is_none()
+        && ex.conn.proto == Proto::H1
         && ex.req.version == Version::Http11
         && fields.get(Known::Upgrade).is_some_and(|v| !v.is_empty())
         && fields.has_token(Known::Connection, b"upgrade")
+}
+
+/// A request that [`wants_upgrade`] to a protocol other than `h2c`. RFC 9113 §3.1 retired the
+/// `h2c` upgrade and a server ignores it, while curl's `--http2` still offers it on every
+/// cleartext request.
+pub(crate) fn wants_tunnel(ex: &Exchange) -> bool {
+    wants_upgrade(ex)
+        && ex
+            .req
+            .fields
+            .values_known(Known::Upgrade)
+            .flat_map(|v| v.split(|&b| b == b','))
+            .map(<[u8]>::trim_ascii)
+            .any(|token| !token.is_empty() && !token.eq_ignore_ascii_case(b"h2c"))
 }
 
 /// Framing of the request body as sent upstream: an h1 body keeps the client's framing (a

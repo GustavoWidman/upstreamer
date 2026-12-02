@@ -297,6 +297,13 @@ The client's `Host` passes through. The proxy sets `X-Forwarded-For` (`{remote_h
 `X-Forwarded-Proto` and `X-Forwarded-Host`, unless `headers` names the field. WebSocket and other
 upgrades, streamed bodies and server-sent events pass through.
 
+Only a `proxy` step grants an upgrade. A request that asks for one (`Connection: upgrade` and an
+`Upgrade` field) where a `files`, `redirect`, `respond` or `metrics` step would answer gets `400`
+instead, through the error routes, so a WebSocket pointed at the wrong route fails its handshake
+rather than reading a page. A 4xx keeps such probes out of the server error rate. `Upgrade: h2c`
+alone is ignored, as RFC 9113 retired it and curl's `--http2` still sends it. An error route
+never forwards the upgrade.
+
 `timeouts`:
 
 | key | default | meaning |

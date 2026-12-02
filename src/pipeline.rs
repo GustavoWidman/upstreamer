@@ -32,7 +32,8 @@ pub(crate) struct Response {
 /// Hot path, in order:
 /// 1. host -> site (421 on TLS, 404 on cleartext when none).
 /// 2. `route::run` with the core's regex caches and catalog borrowed (sync; the borrows end
-///    before the first await).
+///    before the first await). An outcome other than proxy becomes 400 when the request asks
+///    to upgrade.
 /// 3. `answer`: proxy (await), files (sync, from the catalog), respond, redirect.
 /// 4. An error status (from the outcome or the handler: 404 file, 502/504 upstream) goes
 ///    through `route::run_error` and `answer` once more; an error there answers bare.
@@ -76,6 +77,13 @@ pub(crate) async fn handle(
         route::run(plan, site, ex, &mut fx)
     };
     encode::strip_etag_suffix(ex.pending.encode, &mut ex.req);
+    // Only an origin grants an upgrade. Anywhere else the request is refused, so a WebSocket
+    // pointed at a file or a redirect fails its handshake instead of reading a page.
+    let outcome = match outcome {
+        Outcome::Proxy(_) | Outcome::Error(_) => outcome,
+        _ if proxy::wants_tunnel(ex) => Outcome::Error(Status::BAD_REQUEST),
+        _ => outcome,
+    };
 
     let from_files = matches!(outcome, Outcome::Files { .. });
     let mut resp = match answer(core, snap, outcome, ex, body, &mut log).await {
@@ -396,6 +404,74 @@ mod tests {
             .live()
             .find(|(n, _, _)| *n == name.as_bytes())
             .map(|(_, v, _)| std::str::from_utf8(v).unwrap())
+    }
+
+    #[test]
+    fn an_upgrade_is_connection_upgrade_with_an_upgrade_field_on_http_1_1() {
+        let asks = |headers: &[(&str, &str)]| {
+            let ex = exchange("GET", headers);
+            (proxy::wants_upgrade(&ex), proxy::wants_tunnel(&ex))
+        };
+        let websocket = [
+            ("Connection", "keep-alive, Upgrade"),
+            ("Upgrade", "websocket"),
+        ];
+        assert_eq!(asks(&websocket), (true, true));
+        assert_eq!(
+            asks(&[("Upgrade", "websocket")]),
+            (false, false),
+            "Connection must list upgrade"
+        );
+        assert_eq!(
+            asks(&[("Connection", "upgrade"), ("Upgrade", "")]),
+            (false, false),
+            "an empty Upgrade names no protocol"
+        );
+        assert_eq!(
+            asks(&[
+                ("Connection", "Upgrade, HTTP2-Settings"),
+                ("Upgrade", "h2c"),
+                ("HTTP2-Settings", "AAMAAABkAAQCAAAAAAIAAAAA"),
+            ]),
+            (true, false),
+            "h2c is offered and ignored (RFC 9113 §3.1)"
+        );
+        assert_eq!(
+            asks(&[("Connection", "upgrade"), ("Upgrade", "h2c, websocket")]),
+            (true, true)
+        );
+        assert_eq!(
+            asks(&[
+                ("Connection", "upgrade"),
+                ("Upgrade", "h2c"),
+                ("Upgrade", "DERP")
+            ]),
+            (true, true)
+        );
+
+        let mut post = exchange("POST", &websocket);
+        assert!(proxy::wants_tunnel(&post), "any method (RFC 9110 §7.8)");
+        post.error = Some(ErrorInfo {
+            status: Status::BAD_GATEWAY,
+        });
+        assert!(
+            !proxy::wants_upgrade(&post),
+            "an error route never answers with a tunnel"
+        );
+
+        let mut old = exchange("GET", &[]);
+        old.req.set_line(b"GET", b"/", Version::Http10).unwrap();
+        for (name, value) in websocket {
+            old.req.push_field(name.as_bytes(), value.as_bytes());
+        }
+        assert!(
+            !proxy::wants_upgrade(&old),
+            "HTTP/1.0 ignores Upgrade (RFC 9110 §7.8)"
+        );
+
+        let mut h2 = exchange("GET", &websocket);
+        h2.conn.proto = Proto::H2;
+        assert!(!proxy::wants_upgrade(&h2), "HTTP/2 has no upgrade");
     }
 
     #[test]

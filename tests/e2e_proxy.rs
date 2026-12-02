@@ -399,6 +399,59 @@ fn a_post_that_asks_to_upgrade_tunnels_bytes_both_ways() {
     }
 }
 
+/// Only an origin grants an upgrade. A request that asks for one where a file, a redirect or
+/// a local response would answer gets 400 instead, and an error route answers its error
+/// without forwarding the upgrade. `h2c` is the exception: a server ignores it.
+#[test]
+fn an_upgrade_is_refused_where_no_origin_could_grant_it() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("index.html"), "page").unwrap();
+    let error_pages = Origin::answering(|request| ok(&request.head));
+    let proxy = Proxy::start(json!([{
+        "name": "test",
+        "hosts": ["*"],
+        "routes": [
+            { "when": { "path": "/moved" }, "redirect": { "to": "/", "status": 301 } },
+            { "when": { "path": "/hello" }, "respond": { "body": "hi" } },
+            { "when": { "path": "/down" }, "proxy": format!("http://{}", closed_addr()) },
+            { "files": { "root": root.path() } },
+        ],
+        "errors": [{ "status": [502], "routes": [{ "proxy": error_pages.url() }] }],
+    }]));
+    let mut client = proxy.client();
+    let ask = |path: &str, upgrade: &str| {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: {upgrade}\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+    };
+    for path in ["/", "/index.html", "/moved", "/hello"] {
+        let refused = client.roundtrip(&ask(path, "websocket"));
+        assert_eq!((refused.status, refused.body.len()), (400, 0), "{path}");
+    }
+    let h2c = client.roundtrip(&ask("/", "h2c"));
+    assert_eq!(
+        (h2c.status, h2c.text().as_str()),
+        (200, "page"),
+        "h2c is ignored"
+    );
+
+    let error_page = client.roundtrip(&ask("/down", "websocket"));
+    let seen = error_page.text().to_ascii_lowercase();
+    assert!(
+        seen.starts_with("get /down http/1.1\r\n"),
+        "the error route proxies: {seen}"
+    );
+    assert!(
+        !seen.contains("upgrade"),
+        "without the upgrade it does not answer: {seen}"
+    );
+    assert_eq!(
+        client.get("/").text(),
+        "page",
+        "every answer kept the connection"
+    );
+}
+
 /// A tunnel is not a request: it stays open past the keep-alive timeout while it carries
 /// frames, and is closed, on both sides, once nothing moved either way for `tunnelIdle`.
 #[test]
