@@ -399,6 +399,54 @@ fn a_post_that_asks_to_upgrade_tunnels_bytes_both_ways() {
     }
 }
 
+/// The origin gets `Connection: upgrade` and the Upgrade field, and no other hop-by-hop field.
+/// When it declines with anything but 101, the client reads that answer as an ordinary
+/// response and the connection serves its next request.
+#[test]
+fn an_upgrade_the_origin_declines_is_an_ordinary_response() {
+    let origin = Origin::start(|stream, _| {
+        let mut conn = Client::over(stream);
+        let request = conn.request().unwrap();
+        assert_eq!(request.header("upgrade"), Some("websocket"));
+        assert!(
+            request
+                .header("connection")
+                .unwrap()
+                .eq_ignore_ascii_case("upgrade"),
+            "{}",
+            request.head
+        );
+        assert_eq!(request.header("x-hop"), None, "{}", request.head);
+        assert_eq!(request.header("keep-alive"), None, "{}", request.head);
+        assert_eq!(request.header("sec-websocket-version"), Some("13"));
+        conn.send(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 13\r\n\r\nnot this room")
+            .unwrap();
+        while let Some(request) = conn.request() {
+            assert_eq!(request.header("upgrade"), None);
+            conn.send(&ok(request.line())).unwrap();
+        }
+    });
+    let proxy = proxy_to(&origin);
+    let mut client = proxy.client();
+    let declined = client.roundtrip(
+        "GET /ws HTTP/1.1\r\nHost: test\r\n\
+         Connection: keep-alive, Upgrade, X-Hop\r\nUpgrade: websocket\r\n\
+         X-Hop: secret\r\nKeep-Alive: timeout=5\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    );
+    assert_eq!(
+        (declined.status, declined.text().as_str()),
+        (403, "not this room")
+    );
+    assert_eq!(declined.header("upgrade"), None);
+    let next = client.get("/next");
+    assert_eq!(
+        (next.status, next.text().as_str()),
+        (200, "GET /next HTTP/1.1")
+    );
+    assert_eq!(origin.connections(), 1, "and so does the origin's");
+}
+
 /// Only an origin grants an upgrade. A request that asks for one where a file, a redirect or
 /// a local response would answer gets 400 instead, and an error route answers its error
 /// without forwarding the upgrade. `h2c` is the exception: a server ignores it.

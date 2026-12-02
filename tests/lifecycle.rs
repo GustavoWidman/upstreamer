@@ -480,6 +480,37 @@ fn sigterm_cuts_what_is_still_running_at_the_shutdown_deadline_and_exits_0() {
     }
 }
 
+/// An open WebSocket keeps carrying frames while the proxy drains, and is cut on both sides
+/// at the shutdown deadline, like a request still in flight.
+#[test]
+fn sigterm_lets_a_tunnel_run_until_the_shutdown_deadline_and_then_cuts_it() {
+    let (origin, ended) = support::websocket_echo();
+    let mut proxy = Proxy::start_with(
+        json!([plain_site(json!([{ "proxy": origin.url() }]))]),
+        json!({ "timeouts": { "shutdown": "1s" } }),
+    );
+    let mut client = support::websocket_client(&proxy, "/ws");
+    let signalled = Instant::now();
+    proxy.signal(libc::SIGTERM);
+    assert_eq!(proxy.notification(), "STOPPING=1");
+    support::websocket_echoes(&mut client, "while draining");
+    std::thread::sleep(Duration::from_millis(500));
+    support::websocket_echoes(&mut client, "still draining");
+    assert!(client.closed(), "the client's side is cut");
+    let cut = signalled.elapsed();
+    assert!(
+        cut >= Duration::from_millis(900) && cut < Duration::from_secs(4),
+        "at the deadline: {cut:?}"
+    );
+    assert_eq!(
+        ended.recv_timeout(PATIENCE),
+        Ok(true),
+        "and the origin's side"
+    );
+    let status = proxy.exit_within(PATIENCE).expect("the proxy exits");
+    assert!(status.success(), "{status}");
+}
+
 #[test]
 fn a_tls_handshake_under_way_when_sigterm_arrives_gets_its_request_answered() {
     let dir = tempfile::tempdir().unwrap();

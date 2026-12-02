@@ -170,3 +170,29 @@ fn a_reload_keeps_the_buckets_of_an_unchanged_limit_and_resets_a_changed_one() {
         "a different key template starts empty, on the new config"
     );
 }
+
+/// A WebSocket handshake is one request to a `limit` step: a refused one gets the 429, and a
+/// tunnel already open is not counted again however long it lives.
+#[test]
+fn a_websocket_handshake_takes_one_token() {
+    let (origin, _) = support::websocket_echo();
+    let proxy = Proxy::start(json!([{
+        "name": "limited",
+        "hosts": ["*"],
+        "routes": [
+            { "limit": { "rate": "1/h", "burst": 1, "key": "{remote_host}" } },
+            { "proxy": origin.url() },
+        ],
+    }]));
+    let mut open = support::websocket_client(&proxy, "/ws");
+    let mut refused = proxy.client();
+    let answer = refused.roundtrip(
+        "GET /ws HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    );
+    assert_eq!(answer.status, 429, "{}", answer.head);
+    assert_eq!(answer.header("upgrade"), None);
+    for n in 0..20 {
+        support::websocket_echoes(&mut open, &format!("frame {n}"));
+    }
+}

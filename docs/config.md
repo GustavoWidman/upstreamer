@@ -297,6 +297,17 @@ The client's `Host` passes through. The proxy sets `X-Forwarded-For` (`{remote_h
 `X-Forwarded-Proto` and `X-Forwarded-Host`, unless `headers` names the field. WebSocket and other
 upgrades, streamed bodies and server-sent events pass through.
 
+An HTTP/1.1 request of any method with `Connection: upgrade` and an `Upgrade` field reaches the
+origin with both fields, and without the other hop-by-hop fields, as any request. When the
+origin answers `101`, the two connections become a tunnel that copies bytes both ways until
+either side closes. Any other answer reaches the client as an ordinary response, and the
+connection serves its next request. Once the `101` is sent, the `header`, `keepAlive` and
+`responseHeader` timeouts no longer apply, and only `tunnelIdle` closes a quiet tunnel. A
+`limit` step before the `proxy` step counts the handshake as one request, the access log writes
+one line when the tunnel closes, and at shutdown a tunnel gets the same `timeouts.shutdown` as
+a request in flight. HTTP/2 and HTTP/3 offer no upgrade (no extended CONNECT), so browsers
+open WebSockets over HTTP/1.1.
+
 Only a `proxy` step grants an upgrade. A request that asks for one (`Connection: upgrade` and an
 `Upgrade` field) where a `files`, `redirect`, `respond` or `metrics` step would answer gets `400`
 instead, through the error routes, so a WebSocket pointed at the wrong route fails its handshake
