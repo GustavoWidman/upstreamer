@@ -47,7 +47,13 @@ pub(crate) mod route {
     pub const DURATION_SUM: usize = DURATION + BUCKETS;
     /// Requests a `limit` step answered with 429.
     pub const REJECTED: usize = DURATION_SUM + 1;
-    pub const LEN: usize = REJECTED + 1;
+    /// Tunnels opened after a 101 and tunnels closed, then the bytes tunnels carried to the
+    /// origin and to the client ([`Tunnel`](super::Tunnel)).
+    pub const TUNNELS_OPENED: usize = REJECTED + 1;
+    pub const TUNNELS_CLOSED: usize = TUNNELS_OPENED + 1;
+    pub const TUNNEL_BYTES_TO_ORIGIN: usize = TUNNELS_CLOSED + 1;
+    pub const TUNNEL_BYTES_TO_CLIENT: usize = TUNNEL_BYTES_TO_ORIGIN + 1;
+    pub const LEN: usize = TUNNEL_BYTES_TO_CLIENT + 1;
 }
 
 /// Cells of one upstream series.
@@ -344,6 +350,37 @@ impl Counters {
         {
             add(cell, 1);
         }
+    }
+}
+
+/// An open tunnel's cells in its route series: counted open from [`Counters::tunnel`] until
+/// it drops, which a tunnel cut at shutdown does too.
+pub(crate) struct Tunnel<'c> {
+    cells: &'c [Cell<u64>; 4],
+}
+
+impl Tunnel<'_> {
+    /// Bytes delivered since the last call.
+    #[inline]
+    pub fn moved(&self, to_origin: u64, to_client: u64) {
+        add(&self.cells[2], to_origin);
+        add(&self.cells[3], to_client);
+    }
+}
+
+impl Drop for Tunnel<'_> {
+    fn drop(&mut self) {
+        add(&self.cells[1], 1);
+    }
+}
+
+impl Counters {
+    /// A tunnel opened on `route`.
+    pub fn tunnel(&self, route: RouteSlot) -> Option<Tunnel<'_>> {
+        let at = self.layout.route(route)? + route::TUNNELS_OPENED;
+        let cells = self.block::<4>(at)?;
+        add(&cells[0], 1);
+        Some(Tunnel { cells })
     }
 }
 

@@ -73,6 +73,36 @@ pub(super) const SERIES: &[Family] = &[
         },
     ),
     family(
+        "upstreamer_tunnels_open",
+        Kind::Gauge,
+        "Upgraded connections (WebSocket and others) open now, on routes that opened one.",
+        |s, name, out| {
+            for (labels, v) in s.routes() {
+                if v[route::TUNNELS_OPENED] > 0 {
+                    let open = v[route::TUNNELS_OPENED].saturating_sub(v[route::TUNNELS_CLOSED]);
+                    sample(out, name, "", labels, None, open);
+                }
+            }
+        },
+    ),
+    family(
+        "upstreamer_tunnel_bytes_total",
+        Kind::Counter,
+        "Bytes upgraded connections delivered, by direction.",
+        |s, name, out| {
+            for (labels, v) in s.routes() {
+                if v[route::TUNNELS_OPENED] > 0 {
+                    for (direction, at) in [
+                        ("to_origin", route::TUNNEL_BYTES_TO_ORIGIN),
+                        ("to_client", route::TUNNEL_BYTES_TO_CLIENT),
+                    ] {
+                        sample(out, name, "", labels, Some(("direction", direction)), v[at]);
+                    }
+                }
+            }
+        },
+    ),
+    family(
         "upstreamer_upstream_responses_total",
         Kind::Counter,
         "Response heads received from an origin, by status class.",

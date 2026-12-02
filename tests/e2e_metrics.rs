@@ -87,6 +87,11 @@ fn the_exposition_passes_promtool() {
         assert!(text.contains(&format!("# TYPE {family}\n")), "{text}");
     }
 
+    promtool_accepts(&text);
+}
+
+/// `promtool check metrics` passes `text`, when promtool is there.
+fn promtool_accepts(text: &str) {
     let Some(promtool) = promtool() else {
         assert!(
             std::env::var_os("UPSTREAMER_REQUIRE_PROMTOOL").is_none(),
@@ -115,6 +120,63 @@ fn the_exposition_passes_promtool() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// A WebSocket counts as open from its 101 until it closes, and its bytes count each way as
+/// they are delivered, while the tunnel is still open.
+#[test]
+fn an_open_tunnel_and_the_bytes_it_carries_are_counted() {
+    let (origin, _) = support::websocket_echo();
+    let proxy = Proxy::start(site(json!([
+        { "name": "scrape", "when": { "path": "/metrics" }, "metrics": {} },
+        { "name": "ws", "proxy": origin.url() },
+    ])));
+    let tunnels = |open: u64, to_origin: u64, to_client: u64| {
+        let ws = "route=\"ws\"";
+        let text = std::cell::RefCell::new(String::new());
+        support::eventually("the scrape shows the tunnel's counts", || {
+            let mut text = text.borrow_mut();
+            *text = scrape(&mut proxy.client());
+            sum(&text, "upstreamer_tunnels_open", &[ws]) == open
+                && sum(
+                    &text,
+                    "upstreamer_tunnel_bytes_total",
+                    &[ws, "direction=\"to_origin\""],
+                ) == to_origin
+                && sum(
+                    &text,
+                    "upstreamer_tunnel_bytes_total",
+                    &[ws, "direction=\"to_client\""],
+                ) == to_client
+        });
+        text.into_inner()
+    };
+
+    let mut client = support::websocket_client(&proxy, "/ws");
+    for _ in 0..3 {
+        support::websocket_echoes(&mut client, "hello");
+    }
+    // A masked frame of five bytes is 11 bytes, its unmasked echo 7.
+    let text = tunnels(1, 3 * 11, 3 * 7);
+    assert!(
+        text.contains("# TYPE upstreamer_tunnels_open gauge\n")
+            && text.contains("# TYPE upstreamer_tunnel_bytes_total counter\n"),
+        "{text}"
+    );
+    assert_eq!(
+        sum(&text, "upstreamer_tunnels_open", &["route=\"scrape\""]),
+        0,
+        "a route that opened no tunnel has no tunnel series"
+    );
+    assert!(!text.contains("upstreamer_tunnels_open{site=\"test\",route=\"scrape\"}"));
+    promtool_accepts(&text);
+
+    client
+        .send(&support::websocket_frame(8, b"", Some([1, 2, 3, 4])))
+        .unwrap();
+    assert_eq!(support::read_websocket_frame(&mut client), (8, Vec::new()));
+    assert!(client.closed());
+    tunnels(0, 3 * 11 + 6, 3 * 7 + 2);
 }
 
 #[test]

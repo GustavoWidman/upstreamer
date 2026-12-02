@@ -23,14 +23,15 @@
 //!
 //! # Cardinality, bounded by the config
 //!
-//! Request series: (site, nearest named step, status class). Upstream series: one per origin
+//! Request series: (site, nearest named step, status class), and for a route that opened a
+//! tunnel, the tunnels open and the bytes they carried each way. Upstream series: one per origin
 //! label the config names, one per discovery source (its origins aggregate there). Limits:
 //! one per `limit` step. Listeners: derived from sites. `upstreamer check` prints the count.
 
 mod counters;
 mod render;
 
-pub(crate) use counters::{Cause, ConnCounters, Counters, Layout, Published, Retired};
+pub(crate) use counters::{Cause, ConnCounters, Counters, Layout, Published, Retired, Tunnel};
 
 use crate::body::Body;
 use crate::exchange::Exchange;
@@ -122,7 +123,8 @@ pub(crate) fn publish(core: &Core) {
 pub(crate) fn series(plan: &Plan) -> usize {
     use counters::{BUCKETS, CLASSES};
     let histogram = BUCKETS + 2;
-    let routes = plan.routes.len() * (CLASSES + histogram);
+    let tunnels = 3;
+    let routes = plan.routes.len() * (CLASSES + histogram + tunnels);
     let limits = plan.limits.len() * 2;
     let upstreams = crate::upstream::Registry::new(1).build(plan);
     let labels: HashSet<&str> = upstreams.origins().iter().map(|o| &*o.label).collect();
@@ -508,9 +510,10 @@ mod tests {
                 "proxy": "http://127.0.0.1:3" }),
         );
         let two = super::series(&plan_from(1, &more));
-        // A route: five classes and a 14-bucket histogram with its sum and count. An origin:
-        // five classes, five causes, a histogram, health, in-flight and retries.
-        assert_eq!(two - one, (5 + 16) + (5 + 5 + 16 + 3));
+        // A route: five classes, a 14-bucket histogram with its sum and count, the tunnels
+        // open and their bytes each way. An origin: five classes, five causes, a histogram,
+        // health, in-flight and retries.
+        assert_eq!(two - one, (5 + 16 + 3) + (5 + 5 + 16 + 3));
     }
 
     #[test]

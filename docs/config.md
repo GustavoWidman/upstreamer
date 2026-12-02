@@ -461,6 +461,8 @@ without a `when` is reachable on a non-loopback address.
 |---|---|---|
 | `upstreamer_requests_total` | counter | `site`, `route`, `code` (`2xx`...) |
 | `upstreamer_request_duration_seconds` | histogram | `site`, `route` |
+| `upstreamer_tunnels_open` | gauge | `site`, `route`; only routes that opened a WebSocket or other tunnel |
+| `upstreamer_tunnel_bytes_total` | counter | `site`, `route`, `direction` (`to_origin`, `to_client`); counted as the tunnel delivers them |
 | `upstreamer_upstream_responses_total` | counter | `origin`, `code` |
 | `upstreamer_upstream_failures_total` | counter | `origin`, `cause` (`connect`, `timeout`, `status`, `reset`, `tls`) |
 | `upstreamer_upstream_response_seconds` | histogram | `origin` |
@@ -478,7 +480,8 @@ without a `when` is reachable on a non-loopback address.
 
 The `route` label is the nearest enclosing step with a `name`; unnamed steps share `route=""`,
 so name the steps whose traffic you want apart. The number of series is bounded by the config:
-sites x named routes x status classes, origins named in the config, limits and listeners.
+sites x named routes x (status classes and tunnels), origins named in the config, limits and
+listeners.
 Origins discovered at run time aggregate under their source, never one series per pod. Counts
 lag by up to a second, and survive reloads. `upstreamer check` prints the number of series the
 config produces.

@@ -352,7 +352,16 @@ async fn write_response(
                         .put(std::mem::replace(buf, core.bufs.take_large()));
                 }
             }
-            let _ = relay::tunnel(io, buf, &mut upgrade.conn, upgrade.idle, sent).await;
+            let counted = snap.metrics.as_ref().and_then(|m| m.tunnel(ex.route));
+            let _ = relay::tunnel(
+                io,
+                buf,
+                &mut upgrade.conn,
+                upgrade.idle,
+                sent,
+                counted.as_ref(),
+            )
+            .await;
         }
         core.bufs.put(std::mem::take(&mut upgrade.conn.buf));
         return Err(Close::Done);

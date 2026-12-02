@@ -11,6 +11,7 @@
 
 use super::UpstreamBody;
 use super::conn::{UpstreamConn, UpstreamIo, poll_read_buf};
+use crate::metrics::Tunnel;
 use crate::net::Transport;
 use crate::net::buf::{LARGE, SMALL};
 use crate::proto::h1::codec::{Chunked, Framing, ParseError, Scan};
@@ -404,19 +405,26 @@ pub(crate) async fn closed(client: &mut Transport, buf: &mut BytesMut) {
 
 /// After a 101: bytes both ways until either side closes and what it sent is delivered, or
 /// nothing moved for `idle`. Bytes already read from either side go first. `to_client` counts
-/// the bytes delivered to the client.
+/// the bytes delivered to the client; `counted`, when metrics are collected, gets the bytes
+/// of both directions as they are delivered.
 pub(crate) async fn tunnel(
     client: &mut Transport,
     client_buf: &mut BytesMut,
     up: &mut UpstreamConn,
     idle: Option<Duration>,
     to_client: &mut u64,
+    counted: Option<&Tunnel<'_>>,
 ) -> io::Result<()> {
     let UpstreamConn { io, buf, watch, .. } = up;
     let (mut client_done, mut origin_done) = (false, false);
     let mut to_origin = 0;
+    let mut given = Given {
+        to: counted,
+        origin: 0,
+        client: *to_client,
+    };
     watch.set(idle);
-    poll_fn(|cx| {
+    let end = poll_fn(|cx| {
         loop {
             let mut moved = false;
             let up = pump(
@@ -431,6 +439,7 @@ pub(crate) async fn tunnel(
             let down = pump(cx, io, client, buf, &mut origin_done, &mut moved, to_client)?;
             if moved {
                 watch.set(idle);
+                given.update(to_origin, *to_client);
             }
             match (up, down) {
                 (Poll::Ready(()), Poll::Ready(())) => return Poll::Ready(Ok(())),
@@ -445,7 +454,27 @@ pub(crate) async fn tunnel(
             }
         }
     })
-    .await
+    .await;
+    // Bytes written in the poll that failed.
+    given.update(to_origin, *to_client);
+    end
+}
+
+/// The tunnel's byte counts as its metrics have them.
+struct Given<'a, 'c> {
+    to: Option<&'a Tunnel<'c>>,
+    origin: u64,
+    client: u64,
+}
+
+impl Given<'_, '_> {
+    #[inline]
+    fn update(&mut self, origin: u64, client: u64) {
+        if let Some(to) = self.to {
+            to.moved(origin - self.origin, client - self.client);
+            (self.origin, self.client) = (origin, client);
+        }
+    }
 }
 
 /// Moves bytes one way through `buf`, adding what it writes to `count`. Ready once `done` (the
