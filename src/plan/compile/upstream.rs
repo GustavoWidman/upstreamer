@@ -659,6 +659,33 @@ mod tests {
     }
 
     #[test]
+    fn a_tunnel_is_closed_after_an_hour_idle_unless_the_step_says_otherwise() {
+        let (plan, _) = compiled(&[
+            serde_json::json!("http://10.0.0.1:80"),
+            serde_json::json!({ "to": "http://10.0.0.1:80", "timeouts": { "tunnelIdle": "30s" } }),
+            serde_json::json!({ "to": "http://10.0.0.1:80", "timeouts": { "tunnelIdle": "off" } }),
+        ])
+        .expect("valid");
+        let idle: Vec<_> = plan.sites[0]
+            .routes
+            .steps
+            .iter()
+            .map(|s| match &s.action {
+                Action::Answer(Terminal::Proxy(p), _) => p.tunnel_idle,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            idle,
+            [
+                Some(Duration::from_secs(3600)),
+                Some(Duration::from_secs(30)),
+                None
+            ]
+        );
+    }
+
+    #[test]
     fn a_list_is_a_pool_with_every_default() {
         let (plan, id) =
             pool(serde_json::json!({ "to": ["http://10.0.0.1:80", "http://10.0.0.2:80"] }));

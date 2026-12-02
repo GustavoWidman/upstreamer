@@ -805,8 +805,10 @@ mod tests {
                 if let Some(d) = p.response_header_timeout {
                     s.push_str(&format!(" responseHeader={}s", d.as_secs()));
                 }
-                if let Some(d) = p.tunnel_idle {
-                    s.push_str(&format!(" tunnelIdle={}s", d.as_secs()));
+                match p.tunnel_idle {
+                    Some(crate::plan::compile::DEFAULT_TUNNEL_IDLE) => {}
+                    Some(d) => s.push_str(&format!(" tunnelIdle={}s", d.as_secs())),
+                    None => s.push_str(" tunnelIdle=off"),
                 }
                 s
             }

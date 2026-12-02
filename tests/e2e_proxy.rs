@@ -399,6 +399,64 @@ fn a_post_that_asks_to_upgrade_tunnels_bytes_both_ways() {
     }
 }
 
+/// A tunnel is not a request: it stays open past the keep-alive timeout while it carries
+/// frames, and is closed, on both sides, once nothing moved either way for `tunnelIdle`.
+#[test]
+fn a_quiet_tunnel_is_closed_at_its_idle_limit() {
+    let (origin, ended) = support::websocket_echo();
+    let proxy = Proxy::start_with(
+        site(json!([{
+            "proxy": { "to": origin.url(), "timeouts": { "tunnelIdle": "2s" } }
+        }])),
+        json!({ "timeouts": { "keepAlive": "1s", "header": "1s" } }),
+    );
+    let mut client = support::websocket_client(&proxy, "/ws");
+    for text in ["first", "after the keep-alive timeout", "and again"] {
+        support::websocket_echoes(&mut client, text);
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+    let quiet = Instant::now() - Duration::from_millis(1500);
+    assert!(client.closed(), "the proxy closes the client's side");
+    let after = quiet.elapsed();
+    assert!(
+        after >= Duration::from_millis(1900) && after < Duration::from_secs(8),
+        "closed {after:?} after the last frame, with a 2s limit"
+    );
+    assert_eq!(
+        ended.recv_timeout(PATIENCE),
+        Ok(true),
+        "and the origin's side"
+    );
+}
+
+/// The default limit is an hour and `"off"` removes it; both outlast this test, which only
+/// checks that the tunnel lives longer than every request timeout around it.
+#[test]
+fn a_tunnel_without_a_limit_outlives_the_request_timeouts() {
+    let (origin, ended) = support::websocket_echo();
+    let proxy = Proxy::start_with(
+        site(json!([
+            { "when": { "path": "/default" }, "proxy": origin.url() },
+            { "proxy": { "to": origin.url(), "timeouts": { "tunnelIdle": "off", "responseHeader": "1s" } } },
+        ])),
+        json!({ "timeouts": { "keepAlive": "1s", "header": "1s" } }),
+    );
+    let mut clients = [
+        support::websocket_client(&proxy, "/default"),
+        support::websocket_client(&proxy, "/off"),
+    ];
+    std::thread::sleep(Duration::from_millis(2500));
+    for client in &mut clients {
+        support::websocket_echoes(client, "still here");
+        client
+            .send(&support::websocket_frame(8, b"", Some([1, 2, 3, 4])))
+            .unwrap();
+        assert_eq!(support::read_websocket_frame(client), (8, Vec::new()));
+        assert!(client.closed());
+        assert_eq!(ended.recv_timeout(PATIENCE), Ok(false));
+    }
+}
+
 /// An origin for transfers: `POST` answers the SHA-256 of the body it read, `GET` answers
 /// `blob`.
 fn transfer_origin(blob: Arc<Vec<u8>>) -> Origin {

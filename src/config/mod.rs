@@ -1005,7 +1005,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Defaults: dial 5s, idle 2m, responseHeader none, tunnelIdle none.
+/// Defaults: dial 5s, idle 2m, responseHeader none, tunnelIdle 1h.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ProxyTimeouts {
@@ -1016,8 +1016,30 @@ pub(crate) struct ProxyTimeouts {
     /// one origin with different values are a config error.
     pub idle: Option<Dur>,
     /// An upgraded connection (WebSocket, DERP) that carried nothing either way this long
-    /// is closed.
-    pub tunnel_idle: Option<Dur>,
+    /// is closed. `"off"` keeps it open however long it is quiet.
+    pub tunnel_idle: Option<IdleLimit>,
+}
+
+/// A duration, or `"off"` for no limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdleLimit {
+    Off,
+    After(Duration),
+}
+
+impl<'de> Deserialize<'de> for IdleLimit {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        if s == "off" {
+            return Ok(IdleLimit::Off);
+        }
+        match parse_duration(&s) {
+            Some(d) if !d.is_zero() => Ok(IdleLimit::After(d)),
+            _ => Err(serde::de::Error::custom(format!(
+                "invalid idle limit {s:?}: want \"off\" or <integer>(ms|s|m|h) above zero"
+            ))),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1102,6 +1124,19 @@ mod tests {
         assert_eq!(parse_duration("s"), None);
         assert_eq!(parse_duration("5 s"), None);
         assert_eq!(parse_duration("-5s"), None);
+    }
+
+    #[test]
+    fn idle_limits() {
+        let limit = |json: &str| serde_json::from_str::<IdleLimit>(json).map_err(|e| e.to_string());
+        assert_eq!(limit(r#""off""#), Ok(IdleLimit::Off));
+        assert_eq!(
+            limit(r#""90s""#),
+            Ok(IdleLimit::After(Duration::from_secs(90)))
+        );
+        for bad in [r#""0s""#, r#""none""#, r#""5""#, "null", "30"] {
+            assert!(limit(bad).is_err(), "{bad}");
+        }
     }
 
     fn step(json: &str) -> Result<Step, SchemaError> {

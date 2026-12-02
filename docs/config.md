@@ -304,7 +304,7 @@ upgrades, streamed bodies and server-sent events pass through.
 | `dial` | `5s` | connecting to the origin |
 | `responseHeader` | none | from the end of the request head to the end of the response head |
 | `idle` | `2m` | how long a pooled idle connection to the origin lives. It belongs to the origin: two steps that proxy to one origin with different values are an error |
-| `tunnelIdle` | none | an upgraded connection that carried nothing either way this long is closed |
+| `tunnelIdle` | `1h` | an upgraded connection that carried nothing either way this long is closed; `"off"` keeps it however long it is quiet |
 
 ### Weights and policies
 

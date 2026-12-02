@@ -327,6 +327,7 @@ pub(crate) struct ProxyPlan {
     pub headers: Box<[HeaderOp]>,
     pub dial_timeout: Duration,
     pub response_header_timeout: Option<Duration>,
+    /// `None`: no limit (`tunnelIdle = "off"`).
     pub tunnel_idle: Option<Duration>,
 }
 

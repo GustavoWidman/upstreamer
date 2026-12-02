@@ -607,6 +607,86 @@ pub fn websocket_frame(opcode: u8, payload: &[u8], mask: Option<[u8; 4]>) -> Vec
     frame
 }
 
+/// A WebSocket origin: answers the handshake with 101 and echoes every frame until it has
+/// echoed a close frame. Each connection then sends on the channel whether the proxy closed
+/// the connection before that (`true`), and the origin closes its side.
+pub fn websocket_echo() -> (Origin, std::sync::mpsc::Receiver<bool>) {
+    let (ended_tx, ended) = std::sync::mpsc::channel();
+    let ended_tx = std::sync::Mutex::new(ended_tx);
+    let origin = Origin::start(move |stream, _| {
+        let mut conn = Client::over(stream);
+        let Some(request) = conn.request() else {
+            return;
+        };
+        let accept = websocket_accept(request.header("sec-websocket-key").unwrap());
+        conn.send(
+            format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let cut = loop {
+            let Some((opcode, payload)) = try_read_websocket_frame(&mut conn) else {
+                break true;
+            };
+            if conn.send(&websocket_frame(opcode, &payload, None)).is_err() {
+                break true;
+            }
+            if opcode == 8 {
+                break false;
+            }
+        };
+        let _ = ended_tx.lock().unwrap().send(cut);
+    });
+    (origin, ended)
+}
+
+/// Opens a WebSocket through `proxy` and returns the connection once the 101 arrived.
+pub fn websocket_client(proxy: &Proxy, path: &str) -> Client {
+    let mut client = proxy.client();
+    client
+        .send(
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let head = client.head().expect("a response to the handshake");
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+    client
+}
+
+/// Sends a masked text frame and reads its echo.
+pub fn websocket_echoes(client: &mut Client, text: &str) {
+    client
+        .send(&websocket_frame(1, text.as_bytes(), Some([7, 11, 13, 17])))
+        .unwrap();
+    assert_eq!(read_websocket_frame(client), (1, text.as_bytes().to_vec()));
+}
+
+/// [`read_websocket_frame`], or `None` when the stream ends or fails first.
+pub fn try_read_websocket_frame(conn: &mut Client) -> Option<(u8, Vec<u8>)> {
+    let mut header = [0u8; 2];
+    conn.reader.read_exact(&mut header).ok()?;
+    let len = usize::from(header[1] & 0x7f);
+    assert!(len < 126, "short frames only");
+    let mut mask = [0u8; 4];
+    let masked = header[1] & 0x80 != 0;
+    if masked {
+        conn.reader.read_exact(&mut mask).ok()?;
+    }
+    let mut payload = vec![0; len];
+    conn.reader.read_exact(&mut payload).ok()?;
+    if masked {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+    }
+    Some((header[0] & 0x0f, payload))
+}
+
 /// Reads one short WebSocket frame: (opcode, unmasked payload).
 pub fn read_websocket_frame(conn: &mut Client) -> (u8, Vec<u8>) {
     let header = conn.bytes(2);

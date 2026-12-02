@@ -67,6 +67,10 @@ impl Sources for FileSystem {
 }
 
 const DEFAULT_DIAL: Duration = Duration::from_secs(5);
+/// How long a tunnel may carry nothing either way before it is closed, unless its step says
+/// otherwise. Long enough for a terminal left open over lunch, short enough that a tunnel
+/// whose two ends both stopped talking gives its sockets back the same day.
+pub(crate) const DEFAULT_TUNNEL_IDLE: Duration = Duration::from_secs(3600);
 const DEFAULT_IDLE: Duration = Duration::from_secs(120);
 /// Idle connections kept per origin and core. A core with more exchanges in flight than this
 /// closes the surplus when they finish together and dials again for the next burst, so the
@@ -874,7 +878,11 @@ impl<'s> Compiler<'s> {
             headers: ops.into(),
             dial_timeout: timeouts.dial.map_or(DEFAULT_DIAL, |d| d.0),
             response_header_timeout: timeouts.response_header.map(|d| d.0),
-            tunnel_idle: timeouts.tunnel_idle.map(|d| d.0),
+            tunnel_idle: match timeouts.tunnel_idle {
+                None => Some(DEFAULT_TUNNEL_IDLE),
+                Some(config::IdleLimit::After(d)) => Some(d),
+                Some(config::IdleLimit::Off) => None,
+            },
         })
     }
 

@@ -62,7 +62,7 @@
           "Upgrade"
         ]
       ],
-      "outcome": "proxy http://127.0.0.1:48822 tunnelIdle=3600s"
+      "outcome": "proxy http://127.0.0.1:48822"
     },
     {
       "name": "site fragment assets",
