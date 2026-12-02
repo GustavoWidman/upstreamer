@@ -10,7 +10,7 @@ it terminates tls, speaks http/1.1, http/2 and http/3, proxies to your apps and 
 ## what it does
 
 - tls with certificates from nixos acme, from files, or issued by upstreamer itself over acme (`http-01` or `tls-alpn-01`). a site whose certificate doesn't exist yet gets a self-signed one until it does, so a new host never delays the others.
-- reverse proxying with websockets and other upgrades, streamed bodies and server-sent events.
+- reverse proxying with streamed bodies, server-sent events, and websockets and other http/1.1 upgrades. a tunnel stays open until either side closes or it carries nothing for an hour (`tunnelIdle`), counts in the metrics while it lasts, and an upgrade asked of a route with no `proxy` gets a 400 instead of a page.
 - load balancing over several origins: round robin, least requests, power of two choices, or consistent hashing of a cookie or header. origins can be weighted, retried on another origin when a request may be replayed, and ejected by passive and active health checks.
 - kubernetes service discovery from endpointslices, in the build with the `kubernetes` feature.
 - rate limits that are exact across workers: a client gets its rate however many connections it opens, and the answer is a 429 with `Retry-After` that goes through your own error routes.
