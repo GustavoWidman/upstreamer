@@ -260,6 +260,25 @@ async fn raw_outcome(quic: &quinn::Connection, request: &[u8]) -> Result<Vec<u8>
     }
 }
 
+/// The code the proxy closes a new connection with once it carries a unidirectional stream
+/// with each of `streams` on it, all left open.
+async fn closed_with(addr: SocketAddr, streams: &[&[u8]]) -> u64 {
+    let (_endpoint, quic) = quic(addr).await;
+    let mut open = Vec::new();
+    for bytes in streams {
+        let mut send = quic.open_uni().await.unwrap();
+        send.write_all(bytes).await.unwrap();
+        open.push(send);
+    }
+    let closed = tokio::time::timeout(support::PATIENCE, quic.closed())
+        .await
+        .expect("the proxy closes the connection");
+    match closed {
+        quinn::ConnectionError::ApplicationClosed(close) => close.error_code.into_inner(),
+        other => panic!("closed otherwise: {other}"),
+    }
+}
+
 /// The payloads of the HEADERS frames on a response stream that carried `bytes`.
 fn headers_frames(mut bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut found = Vec::new();
@@ -600,6 +619,43 @@ async fn malformed_requests_are_reset_with_h3_message_error() {
         Ok(200),
         "te: trailers is the one TE a request may carry"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn push_the_proxy_never_offered_closes_the_connection() {
+    use h3::error::Code;
+    let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
+    // The control stream type and an empty SETTINGS frame.
+    let control: &[u8] = &[0x00, 0x04, 0x00];
+    let cases: [(&str, &[&[u8]], Code); 4] = [
+        (
+            "a push stream from a client (RFC 9114 section 6.2.2)",
+            &[control, &[0x01, 0x00]],
+            Code::H3_STREAM_CREATION_ERROR,
+        ),
+        (
+            "CANCEL_PUSH for a push never promised (section 7.2.3)",
+            &[&[0x00, 0x04, 0x00, 0x03, 0x01, 0x00]],
+            Code::H3_ID_ERROR,
+        ),
+        (
+            "MAX_PUSH_ID 5, then 3 (section 7.2.7)",
+            &[&[0x00, 0x04, 0x00, 0x0d, 0x01, 0x05, 0x0d, 0x01, 0x03]],
+            Code::H3_ID_ERROR,
+        ),
+        (
+            "MAX_PUSH_ID with an octet after its push ID (section 7.1)",
+            &[&[0x00, 0x04, 0x00, 0x0d, 0x02, 0x05, 0x00]],
+            Code::H3_FRAME_ERROR,
+        ),
+    ];
+    for (what, streams, code) in cases {
+        assert_eq!(
+            closed_with(port.addr, streams).await,
+            code.value(),
+            "{what}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
