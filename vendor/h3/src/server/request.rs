@@ -84,8 +84,38 @@ where
         mut self,
         frame: Result<Option<Frame<PayloadLen>>, FrameStreamError>,
     ) -> Result<ResolvedRequest<C, B>, StreamError> {
-        let mut encoded = match frame {
-            Ok(Some(Frame::Headers(h))) => h,
+        let decoded = match frame {
+            Ok(Some(Frame::Headers(mut encoded))) => {
+                match qpack::decode_stateless(&mut encoded, self.max_field_section_size) {
+                    //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
+                    //# An HTTP/3 implementation MAY impose a limit on the maximum size of
+                    //# the message header it will accept on an individual HTTP message.
+                    Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => Err(cancel_size),
+                    Ok(decoded) => Ok(decoded),
+                    Err(_e) => {
+                        return Err(self.handle_connection_error_on_stream(
+                            InternalConnectionError {
+                                code: Code::QPACK_DECOMPRESSION_FAILED,
+                                message: "Failed to decode headers".to_string(),
+                            },
+                        ));
+                    }
+                }
+            }
+
+            // A HEADERS frame longer than the limit draws the 431 a field section past it does,
+            // from its declared length and with none of it read.
+            Err(FrameStreamError::PayloadTooLarge {
+                frame_type: 0x1,
+                actual_size,
+                ..
+            }) => {
+                //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
+                //# The error code H3_NO_ERROR SHOULD be used when requesting that the
+                //# client stop sending on the request stream.
+                self.frame_stream.stop_sending(Code::H3_NO_ERROR);
+                Err(actual_size)
+            }
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
             //# If a client-initiated
@@ -121,33 +151,7 @@ where
                 );
             }
             Err(e) => {
-                if matches!(
-                    e,
-                    FrameStreamError::PayloadTooLarge {
-                        frame_type: 0x1,
-                        ..
-                    }
-                ) {
-                    self.frame_stream.stop_sending(Code::H3_REQUEST_CANCELLED);
-                    self.frame_stream.reset(Code::H3_REQUEST_CANCELLED.value());
-                }
                 return Err(self.handle_frame_stream_error_on_request_stream(e));
-            }
-        };
-
-        let decoded = match qpack::decode_stateless(&mut encoded, self.max_field_section_size) {
-            //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
-            //# An HTTP/3 implementation MAY impose a limit on the maximum size of
-            //# the message header it will accept on an individual HTTP message.
-            Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => Err(cancel_size),
-            Ok(decoded) => Ok(decoded),
-            Err(_e) => {
-                return Err(
-                    self.handle_connection_error_on_stream(InternalConnectionError {
-                        code: Code::QPACK_DECOMPRESSION_FAILED,
-                        message: "Failed to decode headers".to_string(),
-                    }),
-                );
             }
         };
 

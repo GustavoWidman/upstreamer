@@ -123,10 +123,12 @@ where
     pub async fn accept(&mut self) -> Result<Option<RequestResolver<C, B>>, ConnectionError> {
         // Accept the incoming stream
         let stream = match poll_fn(|cx| self.poll_accept_request_stream_internal(cx)).await? {
+            // A HEADERS frame is held whole until it decodes, so the field section limit bounds
+            // its length too: a head within the limit takes no more on the wire unless Huffman
+            // coding lengthens its strings.
             Some(s) => FrameStream::new_with_max_buffered_frame(
                 BufRecvStream::new(s),
-                self.max_field_section_size
-                    .max(crate::frame::DEFAULT_MAX_BUFFERED_FRAME),
+                self.max_field_section_size,
             ),
             None => {
                 // We always send a last GoAway frame to the client, so it knows which was the last

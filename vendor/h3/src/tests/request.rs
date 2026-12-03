@@ -332,10 +332,12 @@ async fn header_too_big_response_from_server() {
             .err()
             .expect("should return an error");
 
+        // The HEADERS frame is 19 bytes long, past the limit, so it is refused from its
+        // declared length before it is decoded.
         assert_matches!(
             err_kind,
             StreamError::HeaderTooBig {
-                actual_size: 42,
+                actual_size: 19,
                 max_size: 12
             }
         );
