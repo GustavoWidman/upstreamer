@@ -338,7 +338,7 @@ impl<'s> Compiler<'s> {
             headers: std::mem::take(&mut self.site.header_ops).into(),
             routes,
             errors: errors.into(),
-            alt_svc: None,
+            alt_svc: Box::new([]),
             observe: access_log.map(|log| Observe {
                 log: Some(log),
                 metrics: false,
@@ -1144,12 +1144,17 @@ impl<'s> Compiler<'s> {
                             add(&mut listeners, addr, ListenerKind::Quic, &patterns);
                         }
                     }
-                    if http3 && let Some(addr) = addrs.first() {
-                        sites[i].alt_svc = Some(
-                            format!("h3=\":{}\"; ma={ALT_SVC_MAX_AGE}", addr.port())
-                                .into_bytes()
-                                .into(),
-                        );
+                    if http3 {
+                        let mut ports: Vec<u16> = addrs.iter().map(SocketAddr::port).collect();
+                        ports.sort_unstable();
+                        ports.dedup();
+                        sites[i].alt_svc = ports
+                            .into_iter()
+                            .map(|port| {
+                                let value = format!("h3=\":{port}\"; ma={ALT_SVC_MAX_AGE}");
+                                (port, value.into_bytes().into())
+                            })
+                            .collect();
                     }
                     let redirected = tls.redirect_http && site.listen.is_none();
                     let http01 = tls.acme.as_ref().is_some_and(|a| {
@@ -1378,7 +1383,7 @@ fn tokens_site_plan(slots: [Option<RouteSlot>; 2]) -> SitePlan {
             steps: steps.into(),
         },
         errors: Box::new([]),
-        alt_svc: None,
+        alt_svc: Box::new([]),
         observe: None,
     }
 }
@@ -1421,7 +1426,7 @@ fn redirect_site(https_port: u16, acme_http01: bool, slots: [Option<RouteSlot>; 
             steps: steps.into(),
         },
         errors: Box::new([]),
-        alt_svc: None,
+        alt_svc: Box::new([]),
         observe: None,
     }
 }
@@ -1834,10 +1839,10 @@ mod tests {
         assert_eq!(names, ["a.example", "www.a.example", "b.example"]);
         assert_eq!(plan.sites.len(), 4, "three sites and the redirect site");
         assert_eq!(
-            plan.sites[0].alt_svc.as_deref(),
-            Some(&b"h3=\":443\"; ma=86400"[..])
+            &*plan.sites[0].alt_svc,
+            [(443, b"h3=\":443\"; ma=86400"[..].into())]
         );
-        assert_eq!(plan.sites[1].alt_svc, None);
+        assert!(plan.sites[1].alt_svc.is_empty());
         let http = &plan.listeners[4];
         assert_eq!(http.hosts.lookup(b"a.example"), Some(SiteId(3)));
         assert_eq!(http.hosts.lookup(b"other"), Some(SiteId(2)));
