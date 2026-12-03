@@ -263,11 +263,19 @@ async fn raw_outcome(quic: &quinn::Connection, request: &[u8]) -> Result<Vec<u8>
 /// The code the proxy closes a new connection with once it carries a unidirectional stream
 /// with each of `streams` on it, all left open.
 async fn closed_with(addr: SocketAddr, streams: &[&[u8]]) -> u64 {
+    closed_after(addr, streams, false).await
+}
+
+/// Like [`closed_with`], with each stream ended after its bytes when `end` holds.
+async fn closed_after(addr: SocketAddr, streams: &[&[u8]], end: bool) -> u64 {
     let (_endpoint, quic) = quic(addr).await;
     let mut open = Vec::new();
     for bytes in streams {
         let mut send = quic.open_uni().await.unwrap();
         send.write_all(bytes).await.unwrap();
+        if end {
+            send.finish().unwrap();
+        }
         open.push(send);
     }
     let closed = tokio::time::timeout(support::PATIENCE, quic.closed())
@@ -619,6 +627,52 @@ async fn malformed_requests_are_reset_with_h3_message_error() {
         Ok(200),
         "te: trailers is the one TE a request may carry"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_qpack_stream_that_ends_or_carries_a_refused_instruction_closes_the_connection() {
+    use h3::error::Code;
+    let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
+    // RFC 9204 section 4.2: the end of either stream, inside an instruction or not.
+    for (what, stream) in [
+        ("the encoder stream", &[0x02][..]),
+        ("the decoder stream", &[0x03]),
+        ("the encoder stream inside an instruction", &[0x02, 0x3f]),
+    ] {
+        assert_eq!(
+            closed_after(port.addr, &[stream], true).await,
+            Code::H3_CLOSED_CRITICAL_STREAM.value(),
+            "{what} ends"
+        );
+    }
+    // Section 4.3.1: a table capacity of 10,000,000,000, past the 0 the proxy allows.
+    assert_eq!(
+        closed_with(port.addr, &[&[0x02, 0x3f, 0xe1, 0xc7, 0xaf, 0xa0, 0x25]]).await,
+        Code::QPACK_ENCODER_STREAM_ERROR.value(),
+        "a table capacity past the limit"
+    );
+    // Section 4.4.3: an Insert Count Increment of 0.
+    assert_eq!(
+        closed_with(port.addr, &[&[0x03, 0x00]]).await,
+        Code::QPACK_DECODER_STREAM_ERROR.value(),
+        "an Insert Count Increment of 0"
+    );
+    // A table capacity of 0 and a Stream Cancellation are what a table of capacity 0 allows.
+    let (_endpoint, quic) = quic(port.addr).await;
+    let mut open = Vec::new();
+    for bytes in [&[0x02, 0x20][..], &[0x03, 0x41]] {
+        let mut send = quic.open_uni().await.unwrap();
+        send.write_all(bytes).await.unwrap();
+        open.push(send);
+    }
+    let get = frame(
+        0x01,
+        &get_section(&format!("{HOST}:{}", port.addr.port()), 0),
+    );
+    for _ in 0..2 {
+        let fine = raw_outcome(&quic, &get).await;
+        assert!(fine.is_ok(), "a GET beside valid instructions: {fine:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
