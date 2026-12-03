@@ -1231,6 +1231,45 @@ mod tests {
     }
 
     #[test]
+    fn the_asterisk_form_is_a_server_wide_options() {
+        // RFC 9112 §3.2.4: `*` is the target of a server-wide OPTIONS only, and the one sent
+        // upstream for it, also when it came in absolute-form with an empty path.
+        let status = req_err(b"GET * HTTP/1.1\r\nHost: a\r\n\r\n").status();
+        assert_eq!(status, Status::BAD_REQUEST);
+        let line = |raw: &[u8]| {
+            let (head, ..) = req(raw).unwrap();
+            let mut out = Vec::new();
+            write_request_head(&head, OutFraming::None, false, &mut out);
+            let end = out.iter().position(|&b| b == b'\r').unwrap();
+            String::from_utf8(out[..end].to_vec()).unwrap()
+        };
+        for (raw, sent) in [
+            (
+                &b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n"[..],
+                "OPTIONS * HTTP/1.1",
+            ),
+            (
+                b"OPTIONS http://a HTTP/1.1\r\nHost: b\r\n\r\n",
+                "OPTIONS * HTTP/1.1",
+            ),
+            (
+                b"OPTIONS https://a:8 HTTP/1.1\r\nHost: b\r\n\r\n",
+                "OPTIONS * HTTP/1.1",
+            ),
+            (
+                b"OPTIONS http://a/ HTTP/1.1\r\nHost: b\r\n\r\n",
+                "OPTIONS / HTTP/1.1",
+            ),
+            (
+                b"GET http://a HTTP/1.1\r\nHost: b\r\n\r\n",
+                "GET / HTTP/1.1",
+            ),
+        ] {
+            assert_eq!(line(raw), sent, "{:?}", String::from_utf8_lossy(raw));
+        }
+    }
+
+    #[test]
     fn http10_requests_get_a_host_upstream() {
         let (head, ..) = req(b"GET /x HTTP/1.0\r\nX-A: 1\r\n\r\n").unwrap();
         let mut out = Vec::new();
