@@ -436,3 +436,738 @@ fn a_method_no_server_knows_gets_501() {
         "RFC 9110 §15.5.6: POST is known, and not a method of this resource"
     );
 }
+
+#[test]
+fn if_none_match_compares_weakly_and_answers_get_and_head_with_304() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    let tag = etag(&get(&mut client, "/plain.txt", ""));
+    assert!(!tag.starts_with("W/"), "a file's tag is strong: {tag}");
+    for (field, status) in [
+        (tag.clone(), 304),
+        (format!("W/{tag}"), 304),
+        (format!("\"other\", {tag}"), 304),
+        ("*".to_owned(), 304),
+        ("\"other\"".to_owned(), 200),
+        ("W/\"other\", \"another\"".to_owned(), 200),
+        ("not-a-tag".to_owned(), 200),
+    ] {
+        for method in ["GET", "HEAD"] {
+            let response = request(
+                &mut client,
+                method,
+                "/plain.txt",
+                &format!("If-None-Match: {field}\r\n"),
+            );
+            assert_eq!(
+                response.status, status,
+                "RFC 9110 §13.1.2: {method} with If-None-Match: {field}"
+            );
+            if status == 304 {
+                assert_eq!(response.header("etag"), Some(tag.as_str()));
+            } else {
+                assert_eq!(response.header("content-length"), Some("36"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_304_carries_the_fields_its_200_would_and_no_other_metadata() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([{ "headers": {
+        "Cache-Control": "max-age=60",
+        "Expires": "Thu, 01 Dec 2033 16:00:00 GMT",
+    } }]));
+    let mut client = proxy.client();
+    let full = get(&mut client, "/page.html", "Accept-Encoding: br\r\n");
+    assert_eq!(full.header("content-encoding"), Some("br"));
+    let tag = etag(&full);
+    let not_modified = get(
+        &mut client,
+        "/page.html",
+        &format!("Accept-Encoding: br\r\nIf-None-Match: {tag}\r\n"),
+    );
+    assert_eq!(not_modified.status, 304, "{}", not_modified.head);
+    for name in ["etag", "vary", "cache-control", "expires"] {
+        assert_eq!(
+            not_modified.header(name),
+            full.header(name),
+            "RFC 9110 §15.4.5: the 304 carries the {name} of its 200: {}",
+            not_modified.head
+        );
+    }
+    assert!(
+        not_modified.header("date").is_some(),
+        "{}",
+        not_modified.head
+    );
+    for name in [
+        "content-type",
+        "content-encoding",
+        "content-length",
+        "last-modified",
+        "accept-ranges",
+        "content-range",
+    ] {
+        assert_eq!(
+            not_modified.header(name),
+            None,
+            "RFC 9110 §15.4.5: no {name} on a 304 that has an ETag: {}",
+            not_modified.head
+        );
+    }
+    assert!(not_modified.body.is_empty());
+}
+
+#[test]
+fn if_modified_since_answers_304_unless_the_file_changed_after_it() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    let full = get(&mut client, "/plain.txt", "");
+    assert_eq!(
+        full.header("last-modified"),
+        Some(MTIME_DATE),
+        "RFC 9110 §8.8.2: the mtime, as an IMF-fixdate (§5.6.7)"
+    );
+    let tag = etag(&full);
+    for (fields, status) in [
+        (format!("If-Modified-Since: {MTIME_DATE}\r\n"), 304),
+        (
+            "If-Modified-Since: Fri, 01 Jan 2010 00:00:00 GMT\r\n".to_owned(),
+            304,
+        ),
+        (format!("If-Modified-Since: {SECOND_BEFORE}\r\n"), 200),
+        ("If-Modified-Since: yesterday\r\n".to_owned(), 200),
+        (
+            "If-Modified-Since: sun, 06 nov 1994 08:49:37 gmt\r\n".to_owned(),
+            200,
+        ),
+        (
+            format!("If-Modified-Since: {MTIME_DATE}, {MTIME_DATE}\r\n"),
+            200,
+        ),
+        (
+            format!("If-None-Match: \"other\"\r\nIf-Modified-Since: {MTIME_DATE}\r\n"),
+            200,
+        ),
+        (
+            format!("If-None-Match: {tag}\r\nIf-Modified-Since: {SECOND_BEFORE}\r\n"),
+            304,
+        ),
+    ] {
+        for method in ["GET", "HEAD"] {
+            let response = request(&mut client, method, "/plain.txt", &fields);
+            assert_eq!(
+                response.status, status,
+                "RFC 9110 §13.1.3, §13.2.2: {method} with {fields:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_file_without_a_modification_date_has_no_last_modified_and_ignores_dates() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    let full = get(&mut client, "/store.txt", "");
+    assert_eq!((full.status, full.header("last-modified")), (200, None));
+    assert!(full.header("etag").is_some());
+    let dated = get(
+        &mut client,
+        "/store.txt",
+        "If-Modified-Since: Fri, 01 Jan 2099 00:00:00 GMT\r\n",
+    );
+    assert_eq!(
+        dated.status, 200,
+        "RFC 9110 §13.1.3: ignored where there is no modification date"
+    );
+}
+
+#[test]
+fn if_range_sends_the_range_only_for_the_current_strong_tag() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    let tag = etag(&get(&mut client, "/plain.txt", ""));
+    let range = "Range: bytes=0-3\r\n";
+    let partial = get(
+        &mut client,
+        "/plain.txt",
+        &format!("{range}If-Range: {tag}\r\n"),
+    );
+    assert_eq!(
+        (partial.status, partial.body.as_slice()),
+        (206, &PLAIN[..4]),
+        "RFC 9110 §13.1.5: the tag matches"
+    );
+    for if_range in [
+        "\"other\"".to_owned(),
+        format!("W/{tag}"),
+        MTIME_DATE.to_owned(),
+    ] {
+        let whole = get(
+            &mut client,
+            "/plain.txt",
+            &format!("{range}If-Range: {if_range}\r\n"),
+        );
+        assert_eq!(
+            (
+                whole.status,
+                whole.body.as_slice(),
+                whole.header("content-range")
+            ),
+            (200, PLAIN, None),
+            "RFC 9110 §13.1.5: the Range is ignored for If-Range: {if_range}"
+        );
+    }
+    let alone = get(&mut client, "/plain.txt", "If-Range: \"other\"\r\n");
+    assert_eq!(
+        (alone.status, alone.body.as_slice()),
+        (200, PLAIN),
+        "RFC 9110 §13.1.5: an If-Range without a Range is ignored"
+    );
+}
+
+#[test]
+fn preconditions_and_ranges_are_ignored_where_the_answer_is_no_2xx() {
+    let tree = Tree::new();
+    let errors_root = tree.root().join("errors");
+    let proxy = Proxy::start(json!([{
+        "name": "test",
+        "hosts": ["*"],
+        "routes": [{ "when": { "path": "/plain.txt" }, "files": { "root": tree.root() } }],
+        "errors": [{ "status": [404], "routes": [
+            { "rewrite": "/404.html" },
+            { "files": { "root": errors_root } },
+        ] }],
+    }]));
+    let mut client = proxy.client();
+    let page = std::fs::read(errors_root.join("404.html")).unwrap();
+    for fields in [
+        "If-None-Match: *\r\n",
+        "If-Modified-Since: Fri, 01 Jan 2099 00:00:00 GMT\r\n",
+        "Range: bytes=0-3\r\n",
+    ] {
+        let missing = get(&mut client, "/missing.html", fields);
+        assert_eq!(
+            (missing.status, &missing.body),
+            (404, &page),
+            "RFC 9110 §13.2.1: the error page answers {fields:?}"
+        );
+        assert_eq!(
+            missing.header("etag"),
+            None,
+            "an error page has no validator"
+        );
+        for method in ["POST", "OPTIONS"] {
+            let refused = request(
+                &mut client,
+                method,
+                "/plain.txt",
+                &format!("Content-Length: 0\r\n{fields}"),
+            );
+            assert_eq!(refused.status, 405, "{method} with {fields:?}");
+        }
+    }
+}
+
+#[test]
+fn a_range_is_ignored_when_preconditions_answer_304() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    let tag = etag(&get(&mut client, "/plain.txt", ""));
+    let response = get(
+        &mut client,
+        "/plain.txt",
+        &format!("If-None-Match: {tag}\r\nRange: bytes=0-3\r\n"),
+    );
+    assert_eq!(
+        (response.status, response.header("content-range")),
+        (304, None),
+        "RFC 9110 §14.2: Range is evaluated after the preconditions"
+    );
+}
+
+#[test]
+fn single_byte_ranges_in_every_form() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    let full = get(&mut client, "/plain.txt", "");
+    for (range, first, last) in [
+        ("bytes=0-3", 0, 3),
+        ("bytes=30-", 30, 35),
+        ("bytes=-6", 30, 35),
+        ("bytes=-100", 0, 35),
+        ("bytes=10-1000", 10, 35),
+        ("Bytes=0-0", 0, 0),
+        ("bytes=35-35", 35, 35),
+        ("bytes=0-99999999999999999999999", 0, 35),
+        ("bytes=-99999999999999999999999", 0, 35),
+        ("bytes=0-3,", 0, 3),
+    ] {
+        let partial = get(&mut client, "/plain.txt", &format!("Range: {range}\r\n"));
+        assert_eq!(partial.status, 206, "RFC 9110 §14.2: {range}");
+        assert_eq!(
+            partial.header("content-range"),
+            Some(format!("bytes {first}-{last}/36").as_str()),
+            "RFC 9110 §14.4: {range}"
+        );
+        assert_eq!(partial.body, &PLAIN[first..=last], "{range}");
+        for name in [
+            "etag",
+            "last-modified",
+            "content-type",
+            "accept-ranges",
+            "cache-control",
+        ] {
+            assert_eq!(
+                partial.header(name),
+                full.header(name),
+                "RFC 9110 §15.3.7: the 206 for {range} carries the {name} of the 200"
+            );
+        }
+        assert!(partial.header("date").is_some());
+    }
+}
+
+#[test]
+fn unsatisfiable_ranges_get_416_with_the_current_length() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    for range in [
+        "bytes=36-",
+        "bytes=36-40",
+        "bytes=-0",
+        "bytes=99999999999999999999-",
+    ] {
+        let response = get(&mut client, "/plain.txt", &format!("Range: {range}\r\n"));
+        assert_eq!(response.status, 416, "RFC 9110 §14.2: {range}");
+        assert_eq!(
+            response.header("content-range"),
+            Some("bytes */36"),
+            "RFC 9110 §14.4: {range}"
+        );
+        assert!(response.body.is_empty());
+        assert!(response.header("date").is_some());
+    }
+}
+
+#[test]
+fn ranges_the_file_server_does_not_serve_get_the_whole_file() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    let head = request(&mut client, "HEAD", "/plain.txt", "Range: bytes=0-3\r\n");
+    assert_eq!(
+        (
+            head.status,
+            head.header("content-length"),
+            head.header("content-range")
+        ),
+        (200, Some("36"), None),
+        "RFC 9110 §14.2: range handling is defined for GET only"
+    );
+    for range in [
+        "items=0-3",
+        "bytes=5-2",
+        "bytes=0-1,4-5",
+        "bytes=0-1, -2",
+        "bytes=abc",
+        "bytes=",
+        "bytes 0-3",
+    ] {
+        let whole = get(&mut client, "/plain.txt", &format!("Range: {range}\r\n"));
+        assert_eq!(
+            (
+                whole.status,
+                whole.body.as_slice(),
+                whole.header("content-range")
+            ),
+            (200, PLAIN, None),
+            "RFC 9110 §14.2: {range} is ignored"
+        );
+        assert_eq!(
+            whole.header("content-type"),
+            Some("text/plain; charset=utf-8")
+        );
+    }
+}
+
+#[test]
+fn a_range_is_served_from_the_identity_representation() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    let identity = etag(&get(&mut client, "/page.html", ""));
+    let br = get(&mut client, "/page.html", "Accept-Encoding: br\r\n");
+    assert_eq!(br.header("content-encoding"), Some("br"));
+    assert_eq!(br.header("accept-ranges"), Some("bytes"));
+    let partial = get(
+        &mut client,
+        "/page.html",
+        "Accept-Encoding: br\r\nRange: bytes=0-4\r\n",
+    );
+    assert_eq!(partial.status, 206);
+    assert_eq!(partial.body, &PAGE[..5]);
+    assert_eq!(partial.header("content-encoding"), None);
+    assert_eq!(partial.header("etag"), Some(identity.as_str()));
+    assert_eq!(
+        partial.header("vary"),
+        Some("Accept-Encoding"),
+        "RFC 9110 §12.5.5: another Accept-Encoding gets another representation"
+    );
+    let resumed = get(
+        &mut client,
+        "/page.html",
+        &format!(
+            "Accept-Encoding: br\r\nRange: bytes=0-4\r\nIf-Range: {}\r\n",
+            etag(&br)
+        ),
+    );
+    assert_eq!(
+        (resumed.status, resumed.body.as_slice()),
+        (200, PAGE_BR),
+        "RFC 9110 §13.1.5: the brotli tag names no representation a range is taken from"
+    );
+}
+
+#[test]
+fn a_206_carries_the_fields_its_200_would() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([{ "headers": { "Cache-Control": "max-age=60" } }]));
+    let mut client = proxy.client();
+    let full = get(&mut client, "/page.html", "");
+    let partial = get(&mut client, "/page.html", "Range: bytes=0-4\r\n");
+    assert_eq!(partial.status, 206);
+    for name in [
+        "cache-control",
+        "etag",
+        "vary",
+        "content-type",
+        "last-modified",
+        "accept-ranges",
+    ] {
+        assert!(full.header(name).is_some(), "{name}: {}", full.head);
+        assert_eq!(
+            partial.header(name),
+            full.header(name),
+            "RFC 9110 §15.3.7: the 206 carries the {name} of its 200"
+        );
+    }
+    assert!(partial.header("date").is_some());
+}
+
+#[test]
+fn precompressed_sidecars_follow_accept_encoding() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    for (accept, coding) in [
+        (None, None),
+        (Some("br, gzip"), Some("br")),
+        (Some("gzip, br"), Some("br")),
+        (Some("gzip, br;q=0.5"), Some("gzip")),
+        (Some("br;q=0, gzip"), Some("gzip")),
+        (Some("gzip;q=1.000, br;q=0.999"), Some("gzip")),
+        (Some("*"), Some("br")),
+        (Some("*, br;q=0"), Some("gzip")),
+        (Some("BR"), Some("br")),
+        (Some("x-gzip"), Some("gzip")),
+        (Some(""), None),
+        (Some("compress, deflate"), None),
+        (Some("identity;q=0"), None),
+        (Some("*;q=0"), None),
+    ] {
+        let fields = accept.map_or(String::new(), |a| format!("Accept-Encoding: {a}\r\n"));
+        let response = get(&mut client, "/page.html", &fields);
+        assert_eq!(response.status, 200, "{accept:?}");
+        assert_eq!(
+            response.header("content-encoding"),
+            coding,
+            "RFC 9110 §12.5.3: Accept-Encoding: {accept:?}"
+        );
+        let body = match coding {
+            Some("br") => PAGE_BR,
+            Some(_) => PAGE_GZ,
+            None => PAGE,
+        };
+        assert_eq!(response.body, body, "{accept:?}");
+        assert_eq!(
+            response.header("vary"),
+            Some("Accept-Encoding"),
+            "RFC 9110 §12.5.5: Accept-Encoding: {accept:?}"
+        );
+    }
+}
+
+#[test]
+fn each_representation_has_a_strong_tag_of_its_own() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    let tags = ["", "Accept-Encoding: br\r\n", "Accept-Encoding: gzip\r\n"]
+        .map(|fields| etag(&get(&mut client, "/page.html", fields)));
+    for tag in &tags {
+        assert!(!tag.starts_with("W/"), "{tag}");
+    }
+    assert!(
+        tags[0] != tags[1] && tags[1] != tags[2] && tags[0] != tags[2],
+        "RFC 9110 §8.8.1: one strong tag on two representations would be weak: {tags:?}"
+    );
+    let [identity, br, _] = &tags;
+    let stale = get(
+        &mut client,
+        "/page.html",
+        &format!("Accept-Encoding: br\r\nIf-None-Match: {identity}\r\n"),
+    );
+    assert_eq!(
+        (stale.status, stale.body.as_slice()),
+        (200, PAGE_BR),
+        "the identity tag does not revalidate the brotli representation"
+    );
+    let fresh = get(
+        &mut client,
+        "/page.html",
+        &format!("Accept-Encoding: br\r\nIf-None-Match: {br}\r\n"),
+    );
+    assert_eq!(
+        (fresh.status, fresh.header("etag")),
+        (304, Some(br.as_str()))
+    );
+    let other = get(
+        &mut client,
+        "/page.html",
+        &format!("If-None-Match: {br}\r\n"),
+    );
+    assert_eq!(
+        (other.status, other.body.as_slice()),
+        (200, PAGE),
+        "the brotli tag does not revalidate the identity representation"
+    );
+}
+
+#[test]
+fn a_file_without_sidecars_does_not_vary() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    let response = get(&mut client, "/plain.txt", "Accept-Encoding: br, gzip\r\n");
+    assert_eq!(
+        (response.header("content-encoding"), response.header("vary")),
+        (None, None),
+        "{}",
+        response.head
+    );
+}
+
+#[test]
+fn a_head_gets_the_fields_of_its_get() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    for (path, fields) in [
+        ("/page.html", ""),
+        ("/page.html", "Accept-Encoding: br\r\n"),
+        ("/page.html", "Accept-Encoding: gzip\r\n"),
+        ("/plain.txt", ""),
+        ("/dir/", ""),
+    ] {
+        let get = request(&mut client, "GET", path, fields);
+        let head = request(&mut client, "HEAD", path, fields);
+        assert_eq!((get.status, head.status), (200, 200), "{path}");
+        for name in [
+            "content-type",
+            "content-encoding",
+            "content-length",
+            "etag",
+            "last-modified",
+            "accept-ranges",
+            "vary",
+        ] {
+            assert_eq!(
+                head.header(name),
+                get.header(name),
+                "RFC 9110 §9.3.2: the HEAD of {path} ({fields:?}) has the {name} of its GET"
+            );
+        }
+    }
+    assert_eq!(
+        get(&mut client, "/plain.txt", "").body,
+        PLAIN,
+        "no HEAD sent a body"
+    );
+}
+
+#[test]
+fn methods_the_file_server_does_not_answer_get_405_with_allow() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    for method in ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"] {
+        let response = request(&mut client, method, "/plain.txt", "Content-Length: 0\r\n");
+        assert_eq!(
+            (response.status, response.header("allow")),
+            (405, Some("GET, HEAD")),
+            "RFC 9110 §15.5.6: {method}"
+        );
+    }
+}
+
+#[test]
+fn a_directory_answers_with_its_index_and_without_a_redirect() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    let index = std::fs::read(tree.root().join("dir/index.html")).unwrap();
+    for path in ["/dir/", "/dir", "/dir/index.html"] {
+        let response = get(&mut client, path, "");
+        assert_eq!(
+            (response.status, &response.body, response.header("location")),
+            (200, &index, None),
+            "{path}"
+        );
+        assert_eq!(
+            response.header("content-type"),
+            Some("text/html; charset=utf-8")
+        );
+    }
+    assert_eq!(
+        get(&mut client, "/plain.txt/", "").body,
+        PLAIN,
+        "a file named with a trailing slash is the file"
+    );
+    for path in ["/noindex/", "/noindex", "/"] {
+        assert_eq!(
+            get(&mut client, path, "").status,
+            404,
+            "no listing of {path}"
+        );
+    }
+}
+
+#[test]
+fn a_request_path_cannot_leave_the_root() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    for (target, status, body) in [
+        ("/../secret", 400, None),
+        ("/dir/../../secret", 400, None),
+        ("/%2e%2e/secret", 400, None),
+        ("/%2E%2E/secret", 400, None),
+        ("/%2e%2e%2fsecret", 400, None),
+        ("/dir/..%2f..%2fsecret", 400, None),
+        ("/dir/../plain.txt", 200, Some(PLAIN)),
+        ("/dir/%2e%2e/plain.txt", 200, Some(PLAIN)),
+        ("/dir%2f..%2fplain.txt", 200, Some(PLAIN)),
+        ("/./plain.txt", 200, Some(PLAIN)),
+        ("//plain.txt", 200, Some(PLAIN)),
+        ("/plain.txt%00", 404, None),
+        ("/plain.txt%00.html", 404, None),
+        ("/%252e%252e/secret", 404, None),
+    ] {
+        let mut client = proxy.client();
+        let response = get(&mut client, target, "");
+        assert_eq!(response.status, status, "RFC 9110 §17.3: {target}");
+        if let Some(body) = body {
+            assert_eq!(response.body, body, "{target}");
+        }
+    }
+}
+
+#[test]
+fn the_file_servers_own_sidecars_are_never_served() {
+    let tree = Tree::new();
+    tree.write("tagged.txt", b"a file with an ETag sidecar\n");
+    tree.write("tagged.txt.etag", b"\"v1\"\n");
+    let proxy = Proxy::start(site(json!([{ "files": {
+        "root": tree.root(),
+        "precompressed": ["br", "gzip"],
+        "etagSidecar": ".etag",
+    } }])));
+    let mut client = proxy.client();
+    assert_eq!(
+        get(&mut client, "/tagged.txt", "").header("etag"),
+        Some("\"v1\"")
+    );
+    for path in ["/page.html.br", "/page.html.gz", "/tagged.txt.etag"] {
+        assert_eq!(get(&mut client, path, "").status, 404, "{path}");
+    }
+}
+
+#[test]
+fn a_symlink_under_the_root_is_followed() {
+    let tree = Tree::new();
+    std::os::unix::fs::symlink("../secret", tree.root().join("link.txt")).unwrap();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    let response = get(&mut client, "/link.txt", "");
+    assert_eq!(
+        (response.status, response.body.as_slice()),
+        (200, &b"outside the root\n"[..])
+    );
+}
+
+#[test]
+fn content_types_by_extension_with_a_charset_on_text() {
+    let tree = Tree::new();
+    let cases = [
+        ("a.html", "text/html; charset=utf-8"),
+        ("b.HTM", "text/html; charset=utf-8"),
+        ("c.css", "text/css; charset=utf-8"),
+        ("d.js", "text/javascript; charset=utf-8"),
+        ("e.json", "application/json"),
+        ("f.svg", "image/svg+xml"),
+        ("g.png", "image/png"),
+        ("h.woff2", "font/woff2"),
+        ("i.wasm", "application/wasm"),
+        ("j.unknown", "application/octet-stream"),
+        ("noextension", "application/octet-stream"),
+    ];
+    for (name, _) in cases {
+        tree.write(&format!("types/{name}"), b"x");
+    }
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    for (name, content_type) in cases {
+        let response = get(&mut client, &format!("/types/{name}"), "");
+        assert_eq!(
+            response.header("content-type"),
+            Some(content_type),
+            "RFC 9110 §8.3: {name}"
+        );
+    }
+}
+
+#[test]
+fn a_changed_file_is_answered_with_its_new_validators() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    let before = get(&mut client, "/plain.txt", "");
+    tree.write("plain.txt", b"new bytes");
+    tree.touch("plain.txt", UNIX_EPOCH + Duration::from_secs(MTIME + 60));
+    std::thread::sleep(Duration::from_millis(1100));
+    let after = get(
+        &mut client,
+        "/plain.txt",
+        &format!("If-None-Match: {}\r\n", etag(&before)),
+    );
+    assert_eq!(
+        (after.status, after.body.as_slice()),
+        (200, &b"new bytes"[..]),
+        "RFC 9110 §8.8.3: the old tag does not revalidate the new bytes"
+    );
+    assert_ne!(after.header("etag"), before.header("etag"));
+    assert_eq!(
+        after.header("last-modified"),
+        Some("Sun, 06 Nov 1994 08:50:37 GMT"),
+        "RFC 9110 §8.8.2.1"
+    );
+}
