@@ -169,8 +169,9 @@ pub(crate) struct SitePlan {
     pub headers: Box<[HeaderOp]>,
     pub routes: Block,
     pub errors: Box<[ErrorRoutePlan]>,
-    /// `h3=":443"; ma=86400` when the site serves HTTP/3; added to h1/h2 TLS responses.
-    pub alt_svc: Option<Box<[u8]>>,
+    /// When the site serves HTTP/3, one `h3=":<port>"; ma=86400` per port of its TLS
+    /// addresses, each of which has a QUIC listener: added to h1/h2 responses on that port.
+    pub alt_svc: Box<[(u16, Box<[u8]>)]>,
     /// `Some` exactly when the site logs or the plan collects metrics; the pipeline tests
     /// this one `Option` per request.
     pub observe: Option<Observe>,

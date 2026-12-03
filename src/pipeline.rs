@@ -207,8 +207,8 @@ fn redirect(ex: &mut Exchange, status: Status, location: ASpan) -> Result<Respon
 }
 
 /// Final header edits, one fixed order for every response of a site:
-/// 0. `Alt-Svc` advertising HTTP/3, on h1 and h2 responses of a site that serves it, so a
-///    site header or step op can still change it,
+/// 0. `Alt-Svc` advertising HTTP/3 on the connection's port, on h1 and h2 responses of a site
+///    that serves it, so a site header or step op can still change it,
 /// 1. site headers,
 /// 2. pending step ops in step order (the error route's alone when one answered),
 /// 3. `Retry-After` on a 429 or 503 this proxy refused itself (a `limit` step, a pool with no
@@ -221,8 +221,11 @@ fn redirect(ex: &mut Exchange, status: Status, location: ASpan) -> Result<Respon
 /// Framing headers are never touched here; the driver writes them.
 pub(crate) fn finalize(site: &SitePlan, ex: &mut Exchange, resp: &mut Response) {
     let fields = &mut resp.head.fields;
-    if let Some(alt_svc) = &site.alt_svc
-        && ex.conn.proto != Proto::H3
+    if ex.conn.proto != Proto::H3
+        && let Some((_, alt_svc)) = site
+            .alt_svc
+            .iter()
+            .find(|(port, _)| *port == ex.conn.listener.addr.port())
     {
         fields.set_known(Known::AltSvc, alt_svc);
     }
@@ -344,7 +347,7 @@ mod tests {
                 steps: Box::new([]),
             },
             errors: Box::new([]),
-            alt_svc: None,
+            alt_svc: Box::new([]),
             observe: None,
         }
     }
