@@ -285,6 +285,55 @@ fn before_issuance_a_site_serves_a_self_signed_certificate_and_the_redirect() {
     );
 }
 
+/// RFC 8737 §4: "The "acme-tls/1" protocol MUST only be used for validating ACME tls-alpn-01
+/// challenges", and §5: a server does not agree to it without understanding it. With no
+/// validation pending for the name, a hello the server would answer with acme-tls/1 is refused
+/// with "no_application_protocol" (RFC 7301 §3.2) instead of completing with the site's own
+/// certificate; h2 and HTTP/1.1 are served as before.
+#[test]
+fn acme_tls_1_is_negotiated_only_for_a_pending_validation() {
+    let state = tempfile::tempdir().unwrap();
+    let unreachable = support::closed_addr();
+    let acme = json!({
+        "email": "ops@example.com",
+        "directory": format!("https://{unreachable}/dir"),
+        "challenge": "tls-alpn-01",
+    });
+    let proxy = Upstreamer::start(
+        json!([site("a", &["a.test"], acme)]),
+        state.path(),
+        None,
+        None,
+    );
+    for alpn in [&[&b"acme-tls/1"[..]][..], &[b"acme-tls/1", b"spdy/3"]] {
+        let config = support::clients::client_config(alpn);
+        let name = ServerName::try_from("a.test").unwrap();
+        let mut tls = rustls::ClientConnection::new(config, name).unwrap();
+        let mut sock = TcpStream::connect(proxy.https).unwrap();
+        sock.set_read_timeout(Some(PATIENCE)).unwrap();
+        let mut refused = None;
+        while tls.is_handshaking() && refused.is_none() {
+            refused = tls.complete_io(&mut sock).err();
+        }
+        let refused = refused
+            .and_then(|e| e.into_inner())
+            .and_then(|e| e.downcast::<rustls::Error>().ok());
+        assert_eq!(
+            refused.map(|e| *e),
+            Some(rustls::Error::AlertReceived(
+                rustls::AlertDescription::NoApplicationProtocol
+            )),
+            "{:?}: the handshake negotiated {:?}",
+            alpn.iter()
+                .map(|p| String::from_utf8_lossy(p))
+                .collect::<Vec<_>>(),
+            tls.alpn_protocol().map(String::from_utf8_lossy)
+        );
+    }
+    let reply = h1_tls_get(proxy.https, "a.test", "/").unwrap();
+    assert_eq!((reply.status, reply.text()), (200, "site a".to_owned()));
+}
+
 /// The HTTPS identity of a CA under test: a fresh root, written to `root` for the proxy to
 /// trust, and a certificate it signs for `localhost` and 127.0.0.1.
 struct FrontEnd {
