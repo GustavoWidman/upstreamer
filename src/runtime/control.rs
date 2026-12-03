@@ -488,15 +488,17 @@ async fn hand_over(
 /// Makes `successor`, which is ready, the main process. Returns this process's end of the
 /// handover pipe, or why the successor did not take over.
 ///
-/// Every core stops accepting first, and says so. Only then is the service manager told that
-/// the reload is over, and the successor that it is the main process: the byte it waits for.
-/// So no connection that arrives after the reload is reported done is taken by this process;
-/// one that arrives before the successor accepts waits in its socket's queue, which never
-/// closes, since both processes hold the socket.
+/// Every core stops accepting and keeping HTTP/1.1 connections open first, and says so. Only
+/// then is the service manager told that the reload is over, and the successor that it is the
+/// main process: the byte it waits for. So no connection that arrives after the reload is
+/// reported done is taken by this process, and a request on a connection kept from before is
+/// answered with `Connection: close`, however long the drain takes to reach the cores; a
+/// connection that arrives before the successor accepts waits in its socket's queue, which
+/// never closes, since both processes hold the socket.
 ///
 /// A successor that died meanwhile is no main process (systemd refuses a process that is
 /// gone, and treats one that goes as the service failing): the cores accept again, the queued
-/// connections first, and this process goes on serving.
+/// connections first, keep connections open again, and this process goes on serving.
 async fn promote(
     successor: handover::Successor,
     workers: &[Worker],

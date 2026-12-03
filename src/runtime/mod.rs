@@ -405,6 +405,11 @@ pub(crate) struct Core {
     pub draining: Cell<bool>,
     /// Woken once, when draining starts.
     drain_started: Notify,
+    /// Whether an HTTP/1.1 response may keep its connection open. Off from a pause on: the
+    /// process handed the sockets may be reported in charge as soon as every core has paused,
+    /// before the drain that follows reaches this one. On again when the core resumes after
+    /// a takeover that failed. A drain turns it off for good.
+    pub keep_alive: Cell<bool>,
     /// Set when idle keep-alive connections are to close: when a stop starts, later when
     /// another process took the listeners over and nothing waits for this one.
     pub closing_idle: Cell<bool>,
@@ -439,6 +444,7 @@ impl Core {
             connections: metrics::ConnCounters::default(),
             draining: Cell::new(false),
             drain_started: Notify::new(),
+            keep_alive: Cell::new(true),
             closing_idle: Cell::new(false),
             idle_close_started: Notify::new(),
             conns: Cell::new(0),
@@ -579,8 +585,9 @@ impl Core {
     /// here on waits in its socket's queue for whoever accepts on the socket next: this core
     /// once [`Core::resume`] runs, or the process that was handed the socket. A QUIC endpoint
     /// goes on serving the connections it has and answers no new one. When this returns,
-    /// nothing of this core accepts.
+    /// nothing of this core accepts, and every HTTP/1.1 response closes its connection.
     async fn pause(&self) {
+        self.keep_alive.set(false);
         let accepting: Vec<JoinHandle<()>> = self
             .listeners
             .borrow_mut()
@@ -600,8 +607,10 @@ impl Core {
             let _ = task.await;
         }
     }
-    /// Takes new connections again after [`Core::pause`], the queued ones first.
+    /// Takes new connections again after [`Core::pause`], the queued ones first, and keeps
+    /// HTTP/1.1 connections open again.
     async fn resume(self: &Rc<Self>) -> Vec<BindFailure> {
+        self.keep_alive.set(true);
         self.sync_listeners(&self.snapshot()).await
     }
     /// Narrows the hold and serves the listeners it no longer covers.
@@ -665,6 +674,7 @@ impl Core {
     /// `idle_close`; QUIC endpoints end on their own once their connections have.
     async fn drain(&self, drain: Drain) {
         self.draining.set(true);
+        self.keep_alive.set(false);
         self.drain_started.notify_waiters();
         if drain.idle_close <= Instant::now() {
             self.close_idle();
@@ -795,8 +805,9 @@ pub(crate) enum ToCore {
     Release(Hold, oneshot::Sender<Vec<BindFailure>>),
     /// Report a descriptor of every listening socket of the core.
     Sockets(oneshot::Sender<Vec<Inherited>>),
-    /// Stop taking new connections and keep every socket, then report. What follows is
-    /// [`ToCore::Resume`], or [`ToCore::Drain`] once another process accepts on the sockets.
+    /// Stop taking new connections and keep every socket, close each HTTP/1.1 connection with
+    /// its next response, then report. What follows is [`ToCore::Resume`], or
+    /// [`ToCore::Drain`] once another process accepts on the sockets.
     Pause(oneshot::Sender<()>),
     /// Take new connections again, the ones queued since [`ToCore::Pause`] first, then report
     /// the listeners that could not.
