@@ -921,59 +921,100 @@ async fn a_head_frame_longer_than_max_head_bytes_draws_431_before_its_payload() 
     );
 }
 
+/// An unknown frame is skipped as it arrives, however long (RFC 9114 section 9): the proxy
+/// takes all of it without holding it, and the connection goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_long_unknown_frame_on_the_control_stream_is_skipped_unbuffered() {
+    const LONG: usize = 64 << 20;
     let (proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
     let mut h3 = H3::connect(port.addr).await;
     assert_eq!(h3.get("/").await.status, 200);
-    let Some(before) = resident(&proxy) else {
-        return eprintln!("skipped: no /proc to read the proxy's memory from");
-    };
+    let before = resident(&proxy);
     let (_endpoint, quic) = quic(port.addr).await;
     let mut control = quic.open_uni().await.unwrap();
     // The control stream type, an empty SETTINGS frame, then a frame of a reserved type
-    // (0x21, RFC 9114 section 7.2.8) declared 2^40 bytes long.
+    // (0x21, RFC 9114 section 7.2.8).
     let mut opening = vec![0x00, 0x04, 0x00];
     varint(0x21, &mut opening);
-    varint(1 << 40, &mut opening);
+    varint(LONG as u64, &mut opening);
     control.write_all(&opening).await.unwrap();
-    let taken = pour(&mut control, 64 << 20).await;
-    let grown = resident(&proxy).unwrap().saturating_sub(before);
-    assert!(
-        grown < 16 << 20,
-        "the proxy's memory grew by {} MiB while it took {} MiB of a frame it ignores",
-        grown >> 20,
+    let taken = pour(&mut control, LONG).await;
+    assert_eq!(
+        taken,
+        LONG,
+        "the proxy took {} MiB of the frame",
         taken >> 20
     );
-    let mut fresh = H3::connect(port.addr).await;
-    assert_eq!(fresh.get("/").await.status, 200);
+    match (before, resident(&proxy)) {
+        (Some(before), Some(after)) => assert!(
+            after.saturating_sub(before) < 16 << 20,
+            "the proxy's memory grew by {} MiB while it took a frame it ignores",
+            after.saturating_sub(before) >> 20
+        ),
+        _ => eprintln!("the proxy's memory is not measured here"),
+    }
+    assert!(served(&quic, &port).await, "the connection goes on serving");
+    // Read in step after the frame: a second SETTINGS is H3_FRAME_UNEXPECTED (section 7.2.4).
+    control.write_all(&[0x04, 0x00]).await.unwrap();
+    let closed = tokio::time::timeout(support::PATIENCE, quic.closed())
+        .await
+        .expect("closed");
+    assert!(
+        matches!(&closed, quinn::ConnectionError::ApplicationClosed(close) if close.error_code == 0x105u32.into()),
+        "a second SETTINGS closes with H3_FRAME_UNEXPECTED: {closed}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_long_unknown_frame_on_a_request_stream_is_skipped_unbuffered() {
-    let (proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
+    const LONG: usize = 64 << 20;
+    let port = reserve_udp();
+    let routes = json!([{ "respond": { "body": "routed" } }]);
+    // Long enough a header timeout for the head to come after the frame.
+    let proxy = Proxy::start_with(
+        json!([tls_site(HOST, port.addr, true, routes)]),
+        json!({ "timeouts": { "header": "120s" } }),
+    );
     let mut h3 = H3::connect(port.addr).await;
     assert_eq!(h3.get("/").await.status, 200);
-    let Some(before) = resident(&proxy) else {
-        return eprintln!("skipped: no /proc to read the proxy's memory from");
-    };
+    let before = resident(&proxy);
     let (_endpoint, quic) = quic(port.addr).await;
-    let (mut send, _recv) = quic.open_bi().await.unwrap();
-    // A frame of a reserved type declared 2^40 bytes long, ahead of the request's HEADERS,
-    // where RFC 9114 section 4.1 allows one.
+    let (mut send, mut recv) = quic.open_bi().await.unwrap();
+    // A frame of a reserved type ahead of the request's HEADERS, where RFC 9114 section 4.1
+    // allows one.
     let mut opening = Vec::new();
     varint(0x21, &mut opening);
-    varint(1 << 40, &mut opening);
+    varint(LONG as u64, &mut opening);
     send.write_all(&opening).await.unwrap();
-    let taken = pour(&mut send, 64 << 20).await;
-    let grown = resident(&proxy).unwrap().saturating_sub(before);
-    assert!(
-        grown < 16 << 20,
-        "the proxy's memory grew by {} MiB while it took {} MiB of a frame it ignores",
-        grown >> 20,
+    let taken = pour(&mut send, LONG).await;
+    assert_eq!(
+        taken,
+        LONG,
+        "the proxy took {} MiB of the frame",
         taken >> 20
     );
-    assert_eq!(h3.get("/").await.status, 200);
+    match (before, resident(&proxy)) {
+        (Some(before), Some(after)) => assert!(
+            after.saturating_sub(before) < 16 << 20,
+            "the proxy's memory grew by {} MiB while it took a frame it ignores",
+            after.saturating_sub(before) >> 20
+        ),
+        _ => eprintln!("the proxy's memory is not measured here"),
+    }
+    let authority = format!("{HOST}:{}", port.addr.port());
+    send.write_all(&frame(0x01, &get_section(&authority, 0)))
+        .await
+        .unwrap();
+    send.finish().unwrap();
+    let response = tokio::time::timeout(support::PATIENCE, recv.read_to_end(1 << 16))
+        .await
+        .expect("answered")
+        .unwrap();
+    assert_eq!(
+        headers_frames(&response).first().map(|h| h[2]),
+        Some(0xc0 | 25),
+        "the request after the frame, on its stream, is answered 200"
+    );
 }
 
 /// Whether a GET on a new stream of `quic` is answered 200.
