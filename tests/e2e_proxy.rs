@@ -158,6 +158,46 @@ fn a_chunked_request_passes_through_byte_identical() {
     );
 }
 
+/// RFC 9112 §2.2: a request body whose chunk framing breaks is answered 400 and the connection
+/// closed, whether it breaks in the bytes that came with the head or after part of the body went
+/// upstream.
+#[test]
+fn a_request_body_with_broken_chunk_framing_gets_400() {
+    let origin = Origin::start(|mut stream, _| {
+        let mut sink = Vec::new();
+        let _ = stream.read_to_end(&mut sink);
+    });
+    let proxy = proxy_to(&origin);
+    let extension = format!("1;{}\r\na\r\n0\r\n\r\n", "x".repeat(5000));
+    let cases: [&[&[u8]]; 5] = [
+        &[b"zz\r\n"],
+        &[b"10000000000000000\r\n"],
+        &[b"5\r\nhelloX\r\n0\r\n\r\n"],
+        &[extension.as_bytes()],
+        &[b"5\r\nhello\r\n", b"5\nworld\r\n0\r\n\r\n"],
+    ];
+    for pieces in cases {
+        let shown = String::from_utf8_lossy(&pieces.concat()[..])
+            .chars()
+            .take(30)
+            .collect::<String>();
+        let mut client = proxy.client();
+        client
+            .send(b"POST /up HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n")
+            .unwrap();
+        for piece in pieces {
+            client.send(piece).unwrap();
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let response = client
+            .response(false)
+            .unwrap_or_else(|| panic!("no response to {shown:?}"));
+        assert_eq!(response.status, 400, "{shown:?}");
+        assert_eq!(response.header("connection"), Some("close"), "{shown:?}");
+        assert!(client.closed(), "{shown:?}");
+    }
+}
+
 /// An origin that sends an event stream: the head at once, then one event each time the
 /// test asks for it.
 fn event_origin(framing: &'static str) -> (Origin, mpsc::Sender<&'static str>) {
