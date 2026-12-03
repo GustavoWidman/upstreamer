@@ -1574,6 +1574,41 @@ fn a_tls_alpn01_validation_gets_its_certificate_and_ends_with_the_handshake() {
     ca.wait_served(&proxy, 1);
 }
 
+/// RFC 8555 §7.5.1: "For challenges where the client can tell when the server has validated
+/// the challenge (e.g., by seeing an HTTP or DNS request from the server), the client SHOULD
+/// NOT begin polling until it has seen the validation request from the server." The
+/// authorization is not fetched between the answer to the challenge and the CA's request for
+/// the token, which comes two seconds later.
+#[test]
+fn the_authorization_is_polled_only_once_the_ca_has_asked_for_the_token() {
+    let ports = (Reserved::new(), Reserved::new());
+    let ca = ScriptedCa::start(
+        "a.test",
+        Script {
+            validate_http01: Some(ports.0.addr),
+            ..Script::default()
+        },
+    );
+    let state = tempfile::tempdir().unwrap();
+    let proxy = proxy_of(&ca, state.path(), Some(ports));
+    ca.wait_served(&proxy, 1);
+    let log = ca.log();
+    let answered = log.answered.unwrap();
+    let asked = log.validations[0].0;
+    let early: Vec<Duration> = log
+        .requests
+        .iter()
+        .filter(|s| s.path == "/authz/1" && s.at > answered && s.at < asked)
+        .map(|s| s.at - answered)
+        .collect();
+    assert!(
+        early.is_empty(),
+        "the authorization was fetched {early:?} after the challenge was answered, before the \
+         CA asked for the token {:?} after",
+        asked - answered
+    );
+}
+
 /// RFC 8555 §7.4.2, §9.1: the chain downloaded as application/pem-certificate-chain is served
 /// as it came, the leaf and the CA's certificate, without a restart. The account key and the
 /// certificate's key are readable by the owner only.
