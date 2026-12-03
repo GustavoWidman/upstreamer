@@ -190,25 +190,30 @@ process, the predecessor, hands over to a process of that file, the successor
    predecessor serves their last endpoints and a fresh process has none. It writes `ready`
    to its pipe, or `failed <reason>`.
 3. On `ready` every core of the predecessor stops taking new connections and says so
-   (`ToCore::Pause`): it ends its accept loops and keeps its sockets, and its QUIC endpoints
-   answer no new connection. Then the predecessor sends systemd `MAINPID=<successor>` with
+   (`ToCore::Pause`): it ends its accept loops and keeps its sockets, its QUIC endpoints
+   answer no new connection, and each HTTP/1.1 response it sends from then on carries
+   `Connection: close`. Then the predecessor sends systemd `MAINPID=<successor>` with
    `READY=1`, writes one byte to the control pipe and drains (`runtime::Drain`). On a
    failure, an exit or 30 s without a word it kills the successor, which never touched a
    connection, ends the reload with `READY=1` and a status that says why, and answers the
    client that asked with the same reason; its cores never stopped accepting. A successor
    that is gone when the byte is written leaves the predecessor serving too: its cores
-   accept again (`ToCore::Resume`), the connections that queued meanwhile first.
+   accept again (`ToCore::Resume`), the connections that queued meanwhile first, and keep
+   HTTP/1.1 connections open again. A connection answered while they were paused has closed,
+   and its client connects again; HTTP/2 and HTTP/3 connections never noticed.
 4. On the byte the successor serves the TCP listeners on the inherited sockets, reports its
    status, and accepts on the reload socket, whose queue holds whoever asked meanwhile. Its
    QUIC listeners stay held until the control pipe closes.
 
 The order of step 3 is what a reported reload means: a connection made after the reload is
-reported done (the `READY=1`, the reload command's exit) is served by the successor, never
-by the predecessor, whose cores had all stopped accepting before the report. A connection
-that arrives between that and the successor's first accept waits in its socket's queue
-(4096 connections per socket). The queue is never closed in between, because the socket never
-is: the successor has held its descriptors since before it reported ready, and the
-predecessor's cores keep theirs until they drain.
+reported done (the `READY=1`, the reload command's exit) is served by the successor, never by
+the predecessor, whose cores had all stopped accepting before the report. A request on an
+HTTP/1.1 connection kept from before is answered by the predecessor with `Connection: close`,
+however long the drain takes to reach its cores, which had all stopped keeping connections
+open before the report too. A connection that arrives between that and the successor's first
+accept waits in its socket's queue (4096 connections per socket). The queue is never closed in
+between, because the socket never is: the successor has held its descriptors since before it
+reported ready, and the predecessor's cores keep theirs until they drain.
 
 Inheriting the sockets, rather than binding new ones next to them, is what makes this exact:
 the kernel's queues of connections never close, so no connection is refused or reset whatever
