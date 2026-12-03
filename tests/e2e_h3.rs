@@ -324,6 +324,37 @@ fn alt_svc_on_tls_responses_of_http3_sites_only() {
     assert!(!plain.contains("alt-svc"), "a site with http3 off: {plain}");
 }
 
+#[test]
+fn each_address_of_an_http3_site_advertises_its_own_port() {
+    use std::io::{Read, Write};
+    let (first, second) = (reserve(), reserve());
+    let mut site = tls_site(
+        HOST,
+        first.addr,
+        true,
+        json!([{ "respond": { "body": "on" } }]),
+    );
+    site["listen"] = json!([first.addr, second.addr]);
+    let _proxy = Proxy::start(json!([site]));
+    for port in [&first, &second] {
+        let mut io = support::clients::TlsStream::connect_blocking(port.addr, HOST, &[b"http/1.1"]);
+        io.write_all(format!("GET / HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            io.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8(head).unwrap();
+        assert_eq!(
+            support::header(&head, "alt-svc"),
+            Some(format!("h3=\":{}\"; ma=86400", port.addr.port()).as_str()),
+            "the HTTP/3 endpoint of the address the client reached: {head}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_megabyte_streams_both_ways_with_and_without_a_length() {
     let blob = Arc::new(payload(1 << 20));
