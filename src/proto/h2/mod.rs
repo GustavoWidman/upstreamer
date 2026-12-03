@@ -137,11 +137,11 @@ pub(crate) async fn serve(core: Rc<Core>, io: Transport, info: ConnInfo) {
 
 /// How a connection ends.
 enum End {
-    /// Nothing left to do after a shutdown.
+    /// Nothing left to do: a GOAWAY that names the last stream served ends it.
     Done,
     /// A connection error: GOAWAY with the reason.
     Failed(Reason),
-    /// The client is gone or never spoke.
+    /// The client is gone, or takes nothing more.
     Gone,
 }
 
@@ -495,7 +495,7 @@ impl<'a> Driver<'a> {
         let past = |at: Instant| at <= now;
         let conn = self.conn;
         if conn.engine.borrow().starting() && past(self.started + self.header_timeout) {
-            return Some(End::Gone);
+            return Some(End::Done);
         }
         if self
             .block_since
@@ -541,7 +541,8 @@ impl<'a> Driver<'a> {
         }
         match end {
             End::Gone => return,
-            End::Done => {}
+            // RFC 9113 6.8: a GOAWAY before every close, also when the client left first.
+            End::Done => self.conn.engine.borrow_mut().finish_shutdown(),
             End::Failed(reason) => {
                 debug!(
                     "core {}: h2 from {}: {reason:?}",
