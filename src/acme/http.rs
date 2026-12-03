@@ -212,7 +212,7 @@ fn request_head(method: Method, url: &Url, body_len: usize) -> String {
     };
     format!(
         "{verb} {} HTTP/1.1\r\nhost: {}\r\nuser-agent: upstreamer/{}\r\naccept: */*\r\n\
-         connection: close\r\n{framing}\r\n",
+         accept-language: en\r\nconnection: close\r\n{framing}\r\n",
         url.target,
         url.authority(),
         env!("CARGO_PKG_VERSION"),
@@ -363,7 +363,8 @@ mod tests {
             request_head(Method::Post, &url, 12),
             format!(
                 "POST /acme/new-order HTTP/1.1\r\nhost: ca.example:14000\r\n\
-                 user-agent: upstreamer/{}\r\naccept: */*\r\nconnection: close\r\n\
+                 user-agent: upstreamer/{}\r\naccept: */*\r\naccept-language: en\r\n\
+                 connection: close\r\n\
                  content-type: application/jose+json\r\ncontent-length: 12\r\n\r\n",
                 env!("CARGO_PKG_VERSION")
             )
