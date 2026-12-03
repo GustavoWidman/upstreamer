@@ -621,7 +621,7 @@ fn requests_that_cannot_be_routed_start_with_their_status() {
         (
             "CONNECT",
             vec![(":method", "CONNECT"), (":authority", "example.com:443")],
-            Some(Status::BAD_REQUEST),
+            Some(Status::NOT_IMPLEMENTED),
         ),
     ];
     let mut client = Client::new();
