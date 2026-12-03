@@ -711,6 +711,33 @@ mod tests {
         hammer(keys, 100, 20, Duration::from_secs(2));
     }
 
+    /// A thread whose compare-and-swap loses to another retries on the slot as it now is, so
+    /// requests within the burst are all admitted however many threads ask at once.
+    #[test]
+    fn four_threads_on_one_key_within_its_burst_are_all_admitted() {
+        let _quiet = crate::runtime::testing::disruptive_section();
+        let table = Table::new(&spec(64, 24));
+        let key = colliding(&table, 1)[0];
+        let (threads, each) = (4, 500);
+        let interval = (1 << 24) / 100;
+        let tolerance = interval * threads * each;
+        let start = std::sync::Barrier::new(threads as usize);
+        let refused: usize = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        (0..each)
+                            .filter(|_| table.admit(key, interval, tolerance) != Admit::Yes)
+                            .count()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(refused, 0, "requests refused within the burst");
+    }
+
     #[test]
     fn real_time_converts_to_the_tables_unit() {
         for k in [0u8, 10, 24, 38] {
