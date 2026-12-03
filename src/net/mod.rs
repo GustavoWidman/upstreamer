@@ -112,6 +112,22 @@ impl Socket {
     pub async fn readable(&self) -> io::Result<()> {
         self.fd.readable().await.map(drop)
     }
+    /// Whether bytes wait to be read, asked of the kernel. Readiness can lag behind them: bytes
+    /// that arrived before the socket was registered, or since the reactor last ran, show only
+    /// once it runs again.
+    pub fn input_pending(&self) -> bool {
+        let mut byte = 0u8;
+        // SAFETY: one byte into a local, from a socket this owns; MSG_PEEK leaves it queued.
+        let peeked = unsafe {
+            libc::recv(
+                self.fd.get_ref().as_raw_fd(),
+                (&raw mut byte).cast(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        peeked > 0
+    }
     /// Readiness says the peer closed or sent bytes (pooled upstream liveness check): no
     /// syscall.
     pub fn hung_up_or_readable(&self) -> bool {
@@ -610,6 +626,14 @@ impl Transport {
         match self {
             Transport::Tls(tls) if tls.has_buffered() => Ok(()),
             _ => self.socket().readable().await,
+        }
+    }
+    /// Whether a read would return bytes now, asked of the kernel when nothing is buffered
+    /// (see [`Socket::input_pending`]).
+    pub fn input_pending(&self) -> bool {
+        match self {
+            Transport::Tls(tls) if tls.has_buffered() => true,
+            _ => self.socket().input_pending(),
         }
     }
     /// `Some` when bytes on the fd are the application's plaintext (cleartext or kTLS), i.e.
