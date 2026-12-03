@@ -7,7 +7,10 @@ use std::{
     convert::TryInto,
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     task::{self, Poll},
 };
 
@@ -346,14 +349,18 @@ pub struct RecvStream {
     stream: Option<quinn::RecvStream>,
     read_chunk_fut: ReadChunkFuture,
     id: StreamId,
-    pending_stop: Option<VarInt>,
+    /// Raised by `stop_sending` while a read holds the stream: the read then hands the stream
+    /// back without waiting for data, so the stop goes out at once and with its own code.
+    stopping: Arc<AtomicBool>,
 }
 
+/// A read that holds the stream: the stream back, and what the read found, `None` when
+/// `stop_sending` cut it short.
 type ReadChunkFuture = ReusableBoxFuture<
     'static,
     (
         quinn::RecvStream,
-        Result<Option<quinn::Chunk>, quinn::ReadError>,
+        Option<Result<Option<quinn::Chunk>, quinn::ReadError>>,
     ),
 >;
 
@@ -367,7 +374,7 @@ impl RecvStream {
             // Should only allocate once the first time it's used
             read_chunk_fut: ReusableBoxFuture::new(async { unreachable!() }),
             id,
-            pending_stop: None,
+            stopping: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -381,32 +388,44 @@ impl quic::RecvStream for RecvStream {
         cx: &mut task::Context<'_>,
     ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
         if let Some(mut stream) = self.stream.take() {
+            let stopping = self.stopping.clone();
             self.read_chunk_fut.set(async move {
-                let chunk = stream.read_chunk(usize::MAX, true).await;
+                let chunk = {
+                    let mut read = std::pin::pin!(stream.read_chunk(usize::MAX, true));
+                    std::future::poll_fn(|cx| {
+                        if stopping.load(Ordering::Relaxed) {
+                            return Poll::Ready(None);
+                        }
+                        read.as_mut().poll(cx).map(Some)
+                    })
+                    .await
+                };
                 (stream, chunk)
             })
         };
 
-        let (mut stream, chunk) = ready!(self.read_chunk_fut.poll(cx));
-        if let Some(error_code) = self.pending_stop.take() {
-            let _ = stream.stop(error_code);
-        }
+        let (stream, chunk) = ready!(self.read_chunk_fut.poll(cx));
         self.stream = Some(stream);
         Poll::Ready(Ok(chunk
-            .map_err(|e| convert_read_error_to_stream_error(e))?
+            .unwrap_or(Err(ReadError::ClosedStream))
+            .map_err(convert_read_error_to_stream_error)?
             .map(|c| c.bytes)))
     }
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn stop_sending(&mut self, error_code: u64) {
-        // While a read is in flight the stream lives in `read_chunk_fut`; the stop is sent when
-        // the read hands it back. A stream dropped first is stopped by quinn on drop.
         let error_code = VarInt::from_u64(error_code).expect("invalid error_code");
-        match self.stream.as_mut() {
-            Some(stream) => {
-                let _ = stream.stop(error_code);
+        if self.stream.is_none() {
+            // A read holds the stream in `read_chunk_fut`. Raised, `stopping` has it hand the
+            // stream back on this poll, before the read takes any data.
+            self.stopping.store(true, Ordering::Relaxed);
+            let mut cx = task::Context::from_waker(task::Waker::noop());
+            if let Poll::Ready((stream, _)) = self.read_chunk_fut.poll(&mut cx) {
+                self.stream = Some(stream);
             }
-            None => self.pending_stop = Some(error_code),
+        }
+        if let Some(stream) = self.stream.as_mut() {
+            let _ = stream.stop(error_code);
         }
     }
 
