@@ -129,6 +129,45 @@ fn a_chunked_response_passes_through_byte_identical() {
     );
 }
 
+/// The Trailer field announces a message's trailer fields and is meant for every recipient
+/// (RFC 9110 §6.6.2): it reaches the other side with the trailers it announces, both ways.
+#[test]
+fn the_trailer_field_passes_with_the_trailers_it_announces() {
+    let origin = Origin::answering(|request| {
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nTrailer: X-Checksum\r\nTransfer-Encoding: chunked\r\n\
+             X-Request-Trailer: {}\r\n\r\n",
+            request.header("trailer").unwrap_or("none")
+        )
+        .into_bytes();
+        response.extend_from_slice(b"2\r\nok\r\n0\r\nX-Checksum: abc\r\n\r\n");
+        response
+    });
+    let proxy = proxy_to(&origin);
+    let mut client = proxy.client();
+    client
+        .send(
+            b"POST / HTTP/1.1\r\nHost: test\r\nTrailer: X-Sum\r\nTransfer-Encoding: chunked\r\n\r\n\
+              2\r\nhi\r\n0\r\nX-Sum: 1\r\n\r\n",
+        )
+        .unwrap();
+    let head = client.head().unwrap();
+    assert_eq!(
+        support::header(&head, "trailer"),
+        Some("X-Checksum"),
+        "{head}"
+    );
+    assert_eq!(
+        support::header(&head, "x-request-trailer"),
+        Some("X-Sum"),
+        "{head}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&client.chunked_raw()),
+        "2\r\nok\r\n0\r\nX-Checksum: abc\r\n\r\n"
+    );
+}
+
 #[test]
 fn a_chunked_request_passes_through_byte_identical() {
     const BODY: &[u8] = b"4;a=b\r\nwiki\r\n5\r\npedia\r\n0\r\n\r\n";
