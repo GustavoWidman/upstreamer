@@ -23,7 +23,11 @@
 //!   /nix/store files a hash of the store path and size (store mtimes are all 1), else
 //!   mtime+size. Conditionals compare against the tag of the representation the request gets.
 //! - No Last-Modified for files whose mtime is <= 1 (every store path).
-//! - If-None-Match (weak comparison) -> 304; If-Modified-Since only without If-None-Match.
+//! - Preconditions in the order of RFC 9110 §13.2.2, against the validators of the
+//!   representation the request gets: If-Match (strong comparison), else
+//!   If-Unmodified-Since, -> 412 through the error routes; then If-None-Match (weak
+//!   comparison), else If-Modified-Since, -> 304. Dates only count for a file with a
+//!   Last-Modified.
 //! - Range: one `bytes=` range -> 206 on the identity representation (a ranged request never
 //!   gets a compressed variant), If-Range honoured; multi-range -> 200 full. Every 200 and 206,
 //!   precompressed ones included, says `Accept-Ranges: bytes`.
@@ -40,7 +44,7 @@ use crate::msg::{Known, Method, Status};
 use crate::pipeline::Response;
 use crate::plan::FilesPlan;
 use catalog::{Catalog, Content, Data, FileEntry, Node, Want};
-use negotiate::{Conditional, RangeDecision};
+use negotiate::{Conditional, RangeDecision, Validators};
 use std::fs::File;
 use std::io::Write;
 use std::ops::Range;
@@ -60,7 +64,7 @@ struct Options<'a> {
     index: &'a [Box<[u8]>],
 }
 
-/// Answers from the file system. `Err(404)` (or 405) goes through the error routes.
+/// Answers from the file system. `Err(404)` (or 405, 412) goes through the error routes.
 /// `root` is the expanded root template, in the exchange's arena.
 pub(crate) fn serve(
     plan: &FilesPlan,
@@ -120,16 +124,19 @@ fn serve_with(
             RangeDecision::Partial(_) | RangeDecision::NotSatisfiable => None,
         };
         let content = file.content(encoding).expect("negotiated variants exist");
-        if let Conditional::NotModified = negotiate::conditional(
-            fields.get(Known::IfNoneMatch),
-            fields.get(Known::IfModifiedSince),
-            Some(&content.etag),
-            file.mtime,
-        ) {
-            let mut head = ex.response_head(Status::NOT_MODIFIED);
-            head.fields.append_known(Known::ETag, &content.etag);
-            head.vary_accept_encoding = vary;
-            return Ok(local(head, Body::Empty));
+        let validators = Validators {
+            etag: &content.etag,
+            modified: file.last_modified.is_some().then_some(file.mtime),
+        };
+        match negotiate::conditional(fields, &validators) {
+            Conditional::Proceed => {}
+            Conditional::NotModified => {
+                let mut head = ex.response_head(Status::NOT_MODIFIED);
+                head.fields.append_known(Known::ETag, &content.etag);
+                head.vary_accept_encoding = vary;
+                return Ok(local(head, Body::Empty));
+            }
+            Conditional::PreconditionFailed => return Err(Status::PRECONDITION_FAILED),
         }
         let (status, range) = match decision {
             RangeDecision::Full => (Status::OK, 0..content.len),
