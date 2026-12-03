@@ -870,6 +870,33 @@ async fn a_long_unknown_frame_on_the_control_stream_is_skipped_unbuffered() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_unknown_frame_on_a_request_stream_is_skipped_unbuffered() {
+    let (proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
+    let mut h3 = H3::connect(port.addr).await;
+    assert_eq!(h3.get("/").await.status, 200);
+    let Some(before) = resident(&proxy) else {
+        return eprintln!("skipped: no /proc to read the proxy's memory from");
+    };
+    let (_endpoint, quic) = quic(port.addr).await;
+    let (mut send, _recv) = quic.open_bi().await.unwrap();
+    // A frame of a reserved type declared 2^40 bytes long, ahead of the request's HEADERS,
+    // where RFC 9114 section 4.1 allows one.
+    let mut opening = Vec::new();
+    varint(0x21, &mut opening);
+    varint(1 << 40, &mut opening);
+    send.write_all(&opening).await.unwrap();
+    let taken = pour(&mut send, 64 << 20).await;
+    let grown = resident(&proxy).unwrap().saturating_sub(before);
+    assert!(
+        grown < 16 << 20,
+        "the proxy's memory grew by {} MiB while it took {} MiB of a frame it ignores",
+        grown >> 20,
+        taken >> 20
+    );
+    assert_eq!(h3.get("/").await.status, 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_head_with_too_many_fields_is_refused() {
     let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
     let mut h3 = H3::connect(port.addr).await;
