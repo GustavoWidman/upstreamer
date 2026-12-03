@@ -48,7 +48,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 /// The ALPN protocol of TLS-ALPN-01 validation (RFC 8737 section 6.2).
 pub(crate) const ALPN: &[u8] = b"acme-tls/1";
@@ -88,9 +88,23 @@ impl AcmePlan {
 #[derive(Debug, Default)]
 pub(crate) struct Challenges {
     /// HTTP-01: token -> key authorization.
-    http01: Mutex<HashMap<Box<str>, Bytes>>,
+    http01: Mutex<HashMap<Box<str>, Published<Bytes>>>,
     /// TLS-ALPN-01: name -> the validation certificate for it.
-    tls_alpn01: Mutex<HashMap<Box<str>, Arc<CertifiedKey>>>,
+    tls_alpn01: Mutex<HashMap<Box<str>, Published<Arc<CertifiedKey>>>>,
+}
+
+/// An answer the cores give, and the notification that the giving raises.
+#[derive(Debug)]
+struct Published<T> {
+    answer: T,
+    asked: Arc<Notify>,
+}
+
+impl<T: Clone> Published<T> {
+    fn give(&self) -> T {
+        self.asked.notify_one();
+        self.answer.clone()
+    }
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -107,12 +121,12 @@ impl Challenges {
             return None;
         }
         let name = hello.server_name()?;
-        locked(&self.tls_alpn01).get(name).cloned()
+        locked(&self.tls_alpn01).get(name).map(Published::give)
     }
 
     fn key_authorization(&self, token: &[u8]) -> Option<Bytes> {
         let token = std::str::from_utf8(token).ok()?;
-        locked(&self.http01).get(token).cloned()
+        locked(&self.http01).get(token).map(Published::give)
     }
 
     /// Publishes the answer to one challenge until the returned guard drops.
@@ -123,23 +137,31 @@ impl Challenges {
         token: &str,
         key_authorization: &str,
     ) -> Result<Answer<'_>, String> {
+        let asked = Arc::new(Notify::new());
         let key = match kind {
             Challenge::Http01 => {
-                locked(&self.http01).insert(
-                    token.into(),
-                    Bytes::copy_from_slice(key_authorization.as_bytes()),
-                );
+                let answer = Bytes::copy_from_slice(key_authorization.as_bytes());
+                let published = Published {
+                    answer,
+                    asked: asked.clone(),
+                };
+                locked(&self.http01).insert(token.into(), published);
                 AnswerKey::Token(token.into())
             }
             Challenge::TlsAlpn01 => {
-                let cert = alpn_certificate(name, key_authorization)?;
-                locked(&self.tls_alpn01).insert(name.into(), cert);
+                let answer = alpn_certificate(name, key_authorization)?;
+                let published = Published {
+                    answer,
+                    asked: asked.clone(),
+                };
+                locked(&self.tls_alpn01).insert(name.into(), published);
                 AnswerKey::Name(name.into())
             }
         };
         Ok(Answer {
             challenges: self,
             key,
+            asked,
         })
     }
 }
@@ -149,6 +171,15 @@ impl Challenges {
 struct Answer<'a> {
     challenges: &'a Challenges,
     key: AnswerKey,
+    /// Notified when a core answers a validation request with it.
+    asked: Arc<Notify>,
+}
+
+impl Answer<'_> {
+    /// Returns once the answer has been asked for, now or since it was published.
+    async fn asked(&self) {
+        self.asked.notified().await;
+    }
 }
 
 enum AnswerKey {
