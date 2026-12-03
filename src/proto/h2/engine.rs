@@ -997,8 +997,9 @@ impl Engine {
     /// A field block on a stream in progress: the request's trailers, which end it. Their
     /// fields are checked and dropped, as an HTTP/1.1 origin is sent none.
     fn trailers(&mut self, slot: u32, block: Block, bytes: &[u8]) -> Result<Event, Reason> {
-        // Trailers hold no pseudo-header (RFC 9113 8.1), and fields as valid as any, within
-        // the size a field block may decode to. Past a fault nothing more is looked at.
+        // Trailers hold no pseudo-header (RFC 9113 8.1), and fields as valid as a head's
+        // (8.2.1, 8.2.2), within the size a field block may decode to. Past a fault nothing
+        // more is looked at.
         let mut malformed = false;
         let mut size = 0;
         self.decoder
@@ -1010,7 +1011,8 @@ impl Engine {
                 malformed = size > MAX_HEADER_LIST
                     || name.is_empty()
                     || !name.iter().all(|&b| NAME_BYTE[usize::from(b)])
-                    || !clean(value);
+                    || !clean(value)
+                    || connection_specific(name, value);
             })
             .map_err(|_| Reason::Compression)?;
         let stream = &mut self.streams[slot as usize];
@@ -1557,13 +1559,28 @@ static NAME_BYTE: [bool; 256] = {
     table
 };
 
-/// Whether a field value is free of control bytes other than a tab. HTTP/2 forbids NUL, CR
-/// and LF (RFC 9113 8.2.1); the rest is what the HTTP/1.1 parser refuses, since the request
-/// is forwarded as HTTP/1.1.
+/// Whether a field value is one HTTP/2 allows: no NUL, CR or LF, and no space or tab at
+/// either end (RFC 9113 8.2.1). Nor any other control byte but a tab, which the HTTP/1.1
+/// parser refuses, since the request is forwarded as HTTP/1.1.
 fn clean(value: &[u8]) -> bool {
-    !value.iter().fold(false, |bad, &b| {
-        bad | ((b < 0x20 && b != b'\t') | (b == 0x7f))
-    })
+    let padded = |end: Option<&u8>| matches!(end, Some(b' ' | b'\t'));
+    !padded(value.first())
+        && !padded(value.last())
+        && !value.iter().fold(false, |bad, &b| {
+            bad | ((b < 0x20 && b != b'\t') | (b == 0x7f))
+        })
+}
+
+/// Whether a field is one an HTTP/2 message may not carry: connection-specific, or TE with
+/// another value than "trailers" (RFC 9113 8.2.2).
+fn connection_specific(name: &[u8], value: &[u8]) -> bool {
+    match name {
+        b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade" => {
+            true
+        }
+        b"te" => !value.eq_ignore_ascii_case(b"trailers"),
+        _ => false,
+    }
 }
 
 /// What a request's field block amounts to.
@@ -1672,17 +1689,11 @@ impl<'a> HeadBuilder<'a> {
             self.fate = Fate::Malformed;
             return;
         }
+        if connection_specific(name, value) {
+            self.fate = Fate::Malformed;
+            return;
+        }
         match name {
-            // Connection-specific fields have no place in HTTP/2 (RFC 9113 8.2.2).
-            b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding"
-            | b"upgrade" => {
-                self.fate = Fate::Malformed;
-                return;
-            }
-            b"te" if !value.eq_ignore_ascii_case(b"trailers") => {
-                self.fate = Fate::Malformed;
-                return;
-            }
             b"content-length" => {
                 let Some(length) = crate::proto::parse_length(value) else {
                     self.fate = Fate::Malformed;
