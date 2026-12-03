@@ -39,6 +39,15 @@ let
     '';
 
   backendRoot = pkgs.writeTextDir "index.html" "backend";
+
+  # A renewal names the certificate it replaces (ARI, RFC 9773) by the DER bytes of its serial,
+  # which start with a 00 when the serial's first byte is 0x80 or more. pebble before 2.10.2
+  # looks the certificate up without that byte, so about one renewal in 256 has its order
+  # refused with a 500; lego sends the request again with the nonce the first one used, and
+  # reports badNonce until it gives up. The patch is the upstream fix.
+  pebble = pkgs.pebble.overrideAttrs (old: {
+    patches = old.patches or [ ] ++ [ ./pebble-ari-serial.patch ];
+  });
 in
 {
   name = "upstreamer-acme";
@@ -48,6 +57,8 @@ in
       { nodes, ... }:
       {
         imports = [ "${pkgs.path}/nixos/tests/common/acme/server" ];
+        # The server module runs `pkgs.pebble`.
+        nixpkgs.pkgs = lib.mkForce (pkgs.extend (_: _: { inherit pebble; }));
         networking.nameservers = lib.mkForce [ "127.0.0.1" ];
         networking.firewall.allowedTCPPorts = [
           53
@@ -58,7 +69,7 @@ in
           wantedBy = [ "multi-user.target" ];
           before = [ "pebble.service" ];
           serviceConfig = {
-            ExecStart = "${pkgs.pebble}/bin/pebble-challtestsrv -dnsserver :53 -management :8055 -defaultIPv6 '' -defaultIPv4 ${nodes.server.networking.primaryIPAddress}";
+            ExecStart = "${pebble}/bin/pebble-challtestsrv -dnsserver :53 -management :8055 -defaultIPv6 '' -defaultIPv4 ${nodes.server.networking.primaryIPAddress}";
             AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
           };
         };
