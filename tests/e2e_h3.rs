@@ -821,6 +821,73 @@ async fn a_head_of_more_fields_than_a_header_map_holds_is_refused() {
     assert_eq!((fresh.status, &fresh.body[..]), (200, &b"routed"[..]));
 }
 
+/// Writes `total` bytes of zeros on `send` and returns how many it took before the proxy
+/// stopped the stream or the connection, or before 10 seconds went by.
+async fn pour(send: &mut quinn::SendStream, total: usize) -> usize {
+    let chunk = vec![0u8; 1 << 20];
+    let mut sent = 0;
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while sent < total && send.write_all(&chunk).await.is_ok() {
+            sent += chunk.len();
+        }
+    })
+    .await;
+    sent
+}
+
+/// The proxy's resident memory, where the system tells it.
+fn resident(proxy: &Proxy) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{}/status", proxy.pid())).ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+    let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib << 10)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_frame_longer_than_any_head_is_refused_unread() {
+    let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
+    let (_endpoint, quic) = quic(port.addr).await;
+    let (mut send, _recv) = quic.open_bi().await.unwrap();
+    let mut header = Vec::new();
+    varint(0x01, &mut header);
+    varint(1 << 40, &mut header);
+    send.write_all(&header).await.unwrap();
+    let taken = pour(&mut send, 64 << 20).await;
+    assert!(
+        taken <= 8 << 20,
+        "the proxy took {} MiB of a HEADERS frame declared longer than limits.maxHeadBytes",
+        taken >> 20
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_unknown_frame_on_the_control_stream_is_skipped_unbuffered() {
+    let (proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
+    let mut h3 = H3::connect(port.addr).await;
+    assert_eq!(h3.get("/").await.status, 200);
+    let Some(before) = resident(&proxy) else {
+        return eprintln!("skipped: no /proc to read the proxy's memory from");
+    };
+    let (_endpoint, quic) = quic(port.addr).await;
+    let mut control = quic.open_uni().await.unwrap();
+    // The control stream type, an empty SETTINGS frame, then a frame of a reserved type
+    // (0x21, RFC 9114 section 7.2.8) declared 2^40 bytes long.
+    let mut opening = vec![0x00, 0x04, 0x00];
+    varint(0x21, &mut opening);
+    varint(1 << 40, &mut opening);
+    control.write_all(&opening).await.unwrap();
+    let taken = pour(&mut control, 64 << 20).await;
+    let grown = resident(&proxy).unwrap().saturating_sub(before);
+    assert!(
+        grown < 16 << 20,
+        "the proxy's memory grew by {} MiB while it took {} MiB of a frame it ignores",
+        grown >> 20,
+        taken >> 20
+    );
+    let mut fresh = H3::connect(port.addr).await;
+    assert_eq!(fresh.get("/").await.status, 200);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_head_with_too_many_fields_is_refused() {
     let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
