@@ -20,6 +20,9 @@ const POLL_MIN: Duration = Duration::from_secs(1);
 const POLL_MAX: Duration = Duration::from_secs(10);
 /// How often a request rejected for its nonce is sent again with a fresh one.
 const NONCE_RETRIES: usize = 5;
+/// How long the client waits to see the CA's validation request before it polls anyway: the
+/// request may go to another host, or never be made when the name does not resolve.
+const VALIDATION_REQUEST: Duration = Duration::from_secs(30);
 
 /// Why an issuance failed, and how long the CA asked to wait before the next.
 #[derive(Debug)]
@@ -345,9 +348,11 @@ impl<'a> Session<'a> {
             .filter(|t| is_token(t))
             .ok_or_else(|| format!("the {wanted} challenge for {name} has no valid token"))?;
         let key_authorization = self.key.key_authorization(token);
-        let _answer = challenges.answer(plan.challenge, &name, token, &key_authorization)?;
+        let answer = challenges.answer(plan.challenge, &name, token, &key_authorization)?;
         if challenge.status == Status::Pending {
             self.post(&parse_url(&challenge.url)?, "{}").await?;
+            // RFC 8555 section 7.5.1: no polling before the CA's validation request is seen.
+            let _ = tokio::time::timeout(VALIDATION_REQUEST, answer.asked()).await;
         }
         let current = self.get(url).await?;
         let done: Authorization = self
