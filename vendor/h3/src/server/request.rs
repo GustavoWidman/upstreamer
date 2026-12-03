@@ -1,4 +1,8 @@
-use std::{convert::TryFrom, sync::Arc};
+use std::{
+    convert::TryFrom,
+    sync::Arc,
+    task::{ready, Context, Poll},
+};
 
 use bytes::Buf;
 use http::{Request, StatusCode};
@@ -36,6 +40,8 @@ where
     #[doc(hidden)]
     // TODO: make this private
     pub frame_stream: FrameStream<C::BidiStream, B>,
+    /// The frame that opens the request, once [`RequestResolver::poll_head`] has it.
+    pub(super) first_frame: Option<Result<Option<Frame<PayloadLen>>, FrameStreamError>>,
     pub(super) request_end_send: UnboundedSender<StreamId>,
     pub(super) send_grease_frame: bool,
     pub(super) max_field_section_size: u64,
@@ -69,9 +75,21 @@ where
     pub async fn resolve_request(
         mut self,
     ) -> Result<(Request<()>, RequestStream<C::BidiStream, B>), StreamError> {
-        let frame = std::future::poll_fn(|cx| self.frame_stream.poll_next(cx)).await;
+        std::future::poll_fn(|cx| self.poll_head(cx)).await;
+        let frame = self.first_frame.take().expect("the head has arrived");
         let req = self.accept_with_frame(frame)?;
         Ok(req.resolve().await?)
+    }
+
+    /// Ready once the frame that opens the request has arrived, or the stream has ended or
+    /// failed before it. The resolver keeps what came, so a caller can bound the wait and
+    /// then either [`resolve`](Self::resolve_request) the request or, out of time, answer it
+    /// through [`into_stream`](Self::into_stream).
+    pub fn poll_head(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.first_frame.is_none() {
+            self.first_frame = Some(ready!(self.frame_stream.poll_next(cx)));
+        }
+        Poll::Ready(())
     }
 
     /// Accepts a http request where the first frame has already been read and decoded.
@@ -155,7 +173,20 @@ where
             }
         };
 
-        let request_stream = RequestStream {
+        let max_field_section_size = self.max_field_section_size;
+        Ok(ResolvedRequest::new(
+            self.into_stream(),
+            decoded,
+            max_field_section_size,
+        ))
+    }
+
+    /// The request stream without the request, for a response that does not depend on it,
+    /// such as 408 to a head that did not arrive in time (RFC 9114 section 4.1 lets a server
+    /// answer before the request is complete). What the client sent of the head is left
+    /// unread, so nothing is to be read from the stream.
+    pub fn into_stream(self) -> RequestStream<C::BidiStream, B> {
+        RequestStream {
             request_end: Arc::new(RequestEnd {
                 request_end: self.request_end_send.clone(),
                 stream_id: self.frame_stream.send_id(),
@@ -166,13 +197,7 @@ where
                 self.shared.clone(),
                 self.send_grease_frame,
             ),
-        };
-
-        Ok(ResolvedRequest::new(
-            request_stream,
-            decoded,
-            self.max_field_section_size,
-        ))
+        }
     }
 }
 

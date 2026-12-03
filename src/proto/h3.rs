@@ -29,8 +29,10 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 
 type Connection = h3::server::Connection<h3_quinn::Connection, Bytes>;
+type Resolver = h3::server::RequestResolver<h3_quinn::Connection, Bytes>;
 type SendStream = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 type RecvStream = h3::server::RequestStream<h3_quinn::RecvStream, Bytes>;
+type BidiStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
 /// QUIC transport settings for the plan's limits: `maxStreams` bounds the request streams a
 /// client may have open at once and `keepAlive` is how long a connection without traffic stays
@@ -131,7 +133,7 @@ async fn accept(
 
 /// A request stream at or past the GOAWAY id: not processed, so the client may retry it on a
 /// new connection.
-async fn reject(resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>) {
+async fn reject(resolver: Resolver) {
     if let Ok((_, mut stream)) = resolver.resolve_request().await {
         stream.stop_sending(Code::H3_REQUEST_REJECTED);
         stream.stop_stream(Code::H3_REQUEST_REJECTED);
@@ -199,23 +201,21 @@ impl Drop for OpenStream {
 }
 
 /// One request: head conversion, the pipeline, the response.
-async fn stream(
-    core: Rc<Core>,
-    info: ConnInfo,
-    resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
-    _open: OpenStream,
-) {
-    let (request, stream) = match resolver.resolve_request().await {
+async fn stream(core: Rc<Core>, info: ConnInfo, resolver: Resolver, _open: OpenStream) {
+    // Once per request, as on h1: a reload applies to the next request of every connection.
+    let snap = core.snapshot();
+    let (parts, stream) = match request_head(resolver, snap.plan.server.header_timeout).await {
         Ok(resolved) => resolved,
         Err(e) => return debug!("core {}: h3 request from {}: {e}", core.index, info.remote),
     };
     let (mut send, mut recv) = stream.split();
-    let (parts, ()) = request.into_parts();
-    // Once per request, as on h1: a reload applies to the next request of every connection.
-    let snap = core.snapshot();
     let mut ex = core.exchanges.take(info, snap.plan.var_count);
     let malformed = Cell::new(false);
-    let answered = match head(&mut ex, &parts, &snap.plan.server) {
+    let verdict = match &parts {
+        Some(parts) => head(&mut ex, parts, &snap.plan.server),
+        None => Verdict::Respond(Status::new(408).expect("408 is a status code")),
+    };
+    let answered = match verdict {
         Verdict::Malformed => None,
         Verdict::Respond(status) => {
             recv.stop_sending(Code::H3_NO_ERROR);
@@ -250,6 +250,22 @@ async fn stream(
         observe::finish(&core, &snap, &ex, log, status, sent);
     }
     core.exchanges.put(ex);
+}
+
+/// The request head and its stream, or the stream alone when the head has not arrived whole
+/// within the header timeout. That stream is answered 408 as h1 answers a slow head; h3 lets
+/// the response come before the request is complete (RFC 9114 section 4.1), so only the
+/// stream ends, where h1 and h2 have to give up the connection.
+async fn request_head(
+    mut resolver: Resolver,
+    timeout: std::time::Duration,
+) -> Result<(Option<http::request::Parts>, BidiStream), h3::error::StreamError> {
+    let arrived = std::future::poll_fn(|cx| resolver.poll_head(cx));
+    if tokio::time::timeout(timeout, arrived).await.is_err() {
+        return Ok((None, resolver.into_stream()));
+    }
+    let (request, stream) = resolver.resolve_request().await?;
+    Ok((Some(request.into_parts().0), stream))
 }
 
 /// What a request head amounts to.
