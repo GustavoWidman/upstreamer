@@ -464,6 +464,24 @@ fn a_hundred_streams_run_at_once_on_one_connection() {
     assert!(!h2.done.is_finished(), "the connection stays open");
 }
 
+/// No tunnel is served, so CONNECT is a method this server does not implement: 501 (RFC 9110
+/// §9.1), and nothing reaches an origin.
+#[test]
+fn connect_is_not_implemented() {
+    let origin = Origin::answering(|_| ok("tunnel"));
+    let tls = Tls::start(site(json!([{ "proxy": origin.url() }])));
+    let rt = runtime();
+    let mut h2 = tls.h2(&rt);
+    let req = http::Request::builder()
+        .method("CONNECT")
+        .uri("test.example:443")
+        .body(())
+        .unwrap();
+    let refused = rt.block_on(h2.fetch(req, b""));
+    assert_eq!(refused.status, 501);
+    assert_eq!(origin.connections(), 0);
+}
+
 /// Whether the peer closed `conn`: end of stream or a reset, not a read timeout.
 fn peer_closed(conn: &Client) -> bool {
     let mut byte = [0u8; 1];
