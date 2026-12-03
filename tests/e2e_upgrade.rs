@@ -552,15 +552,24 @@ impl Load {
         answered.collect()
     }
 
-    fn stop(self) -> Arc<Vec<Tally>> {
+    fn stop(mut self) -> Arc<Vec<Tally>> {
         self.stop.store(true, Ordering::Relaxed);
-        for thread in self.threads {
+        for thread in std::mem::take(&mut self.threads) {
             thread.join().unwrap();
         }
-        for task in self.tasks {
+        for task in std::mem::take(&mut self.tasks) {
             self.runtime.block_on(task).unwrap();
         }
-        self.tallies
+        self.tallies.clone()
+    }
+}
+
+/// Stops the clients of a test that fails while they run, before the runtime shuts down: a
+/// client whose connect then fails at once would loop without yielding, and the runtime would
+/// wait for it forever instead of letting the failure be reported.
+impl Drop for Load {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
