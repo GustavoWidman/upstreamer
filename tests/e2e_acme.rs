@@ -1674,3 +1674,41 @@ fn the_downloaded_chain_is_served_whole_and_the_keys_kept_private() {
         assert_eq!(mode(&private), 0o600, "{}", private.display());
     }
 }
+
+/// A renewal whose chain cannot be written leaves the pair on disk as it was, so the restarted
+/// proxy serves the certificate the site had rather than a self-signed one: the new key is not
+/// put in place before its chain can be.
+#[test]
+fn a_renewal_that_cannot_write_its_chain_leaves_the_pair_on_disk_whole() {
+    let ca = ScriptedCa::start(
+        "a.test",
+        Script {
+            validity: Some(Duration::from_secs(9)),
+            ..Script::default()
+        },
+    );
+    let state = tempfile::tempdir().unwrap();
+    let proxy = proxy_of(&ca, state.path(), None);
+    ca.wait_served(&proxy, 1);
+    let first = ca.issued(1).unwrap();
+    let pair = ca.state(state.path()).join("certificates/a.test");
+    // The chain's temporary file cannot be made where a directory stands.
+    std::fs::create_dir(pair.join(".fullchain.pem.new")).unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while ca.log().downloads < 2 {
+        assert!(Instant::now() < deadline, "no renewal in {PATIENCE:?}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    proxy.wait_log("retrying in");
+    let ports = proxy.stop();
+    let proxy = proxy_of(&ca, state.path(), Some(ports));
+    let leaf = proxy.leaf("a.test");
+    assert!(
+        leaf == first,
+        "after a restart the site serves {}, not the certificate it had",
+        match is_self_signed(&leaf) {
+            true => "a self-signed certificate",
+            false => "another certificate",
+        }
+    );
+}
