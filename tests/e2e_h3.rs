@@ -842,6 +842,35 @@ async fn a_head_frame_longer_than_any_head_is_refused_unread() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_frame_longer_than_max_head_bytes_draws_431_before_its_payload() {
+    let port = reserve();
+    let routes = json!([{ "respond": { "body": "routed" } }]);
+    let _proxy = Proxy::start_with(
+        json!([tls_site(HOST, port.addr, true, routes)]),
+        json!({ "limits": { "maxHeadBytes": 4096 } }),
+    );
+    let (_endpoint, quic) = quic(port.addr).await;
+    let (mut send, mut recv) = quic.open_bi().await.unwrap();
+    let mut header = Vec::new();
+    varint(0x01, &mut header);
+    varint(4097, &mut header);
+    send.write_all(&header).await.unwrap();
+    let response = tokio::time::timeout(support::PATIENCE, recv.read_to_end(1 << 16))
+        .await
+        .expect("answered without waiting for the field section")
+        .unwrap_or_default();
+    let heads = headers_frames(&response);
+    // "431", Huffman-coded as h3 codes every string (RFC 7541 appendix B).
+    let status_431 = [0x69, 0x90, 0xff];
+    assert!(
+        heads
+            .first()
+            .is_some_and(|h| h.windows(3).any(|w| w == status_431)),
+        "answered 431 Request Header Fields Too Large: {heads:02x?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_long_unknown_frame_on_the_control_stream_is_skipped_unbuffered() {
     let (proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
     let mut h3 = H3::connect(port.addr).await;
