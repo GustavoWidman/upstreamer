@@ -306,12 +306,13 @@ impl ServerCertVerifier for AnyCert {
     }
 }
 
-/// The leaf certificate and ALPN protocol a client offering `alpn` for `name` is given.
+/// The leaf certificate and ALPN protocol a client offering `alpn` for `name` is given, or the
+/// server's error when it refuses the handshake.
 fn handshake(
     store: &Arc<CertStore>,
     name: &str,
     alpn: &[&[u8]],
-) -> (CertificateDer<'static>, Option<Vec<u8>>) {
+) -> Result<(CertificateDer<'static>, Option<Vec<u8>>), rustls::Error> {
     let server_config =
         crate::tls::server_config(store.clone(), Arc::new(TicketKeys::generate(3600)));
     let mut client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -333,14 +334,14 @@ fn handshake(
         let mut wire = Vec::new();
         client.write_tls(&mut wire).unwrap();
         server.read_tls(&mut &wire[..]).unwrap();
-        server.process_new_packets().unwrap();
+        server.process_new_packets()?;
         let mut wire = Vec::new();
         server.write_tls(&mut wire).unwrap();
         client.read_tls(&mut &wire[..]).unwrap();
         client.process_new_packets().unwrap();
     }
     let leaf = client.peer_certificates().unwrap()[0].clone().into_owned();
-    (leaf, client.alpn_protocol().map(<[u8]>::to_vec))
+    Ok((leaf, client.alpn_protocol().map(<[u8]>::to_vec)))
 }
 
 /// RFC 8737 section 3: the critical id-pe-acmeIdentifier extension (1.3.6.1.5.5.7.1.31)
@@ -374,7 +375,7 @@ fn only_an_acme_tls_1_handshake_for_a_pending_name_gets_the_validation_certifica
             "the key authorization",
         )
         .unwrap();
-    let (leaf, alpn) = handshake(&store, "a.test", &[ALPN]);
+    let (leaf, alpn) = handshake(&store, "a.test", &[ALPN]).unwrap();
     assert_eq!(alpn.as_deref(), Some(ALPN));
     assert_ne!(leaf, site_cert("a.test"));
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, b"the key authorization");
@@ -388,25 +389,25 @@ fn only_an_acme_tls_1_handshake_for_a_pending_name_gets_the_validation_certifica
         ["a.test".into()] as [Box<str>; 1]
     );
 
-    let (leaf, alpn) = handshake(&store, "a.test", &[b"h2", ALPN]);
+    let (leaf, alpn) = handshake(&store, "a.test", &[b"h2", ALPN]).unwrap();
     assert_eq!(
         alpn.as_deref(),
         Some(&b"h2"[..]),
         "a client offering more is not a validation"
     );
     assert_eq!(leaf, site_cert("a.test"));
-    let (leaf, _) = handshake(&store, "b.test", &[ALPN]);
-    assert_eq!(
-        leaf,
-        site_cert("b.test"),
+    assert!(
+        handshake(&store, "b.test", &[ALPN]).is_err(),
         "no validation is pending for b.test"
+    );
+    assert!(
+        handshake(&store, "a.test", &[ALPN, b"spdy/3"]).is_err(),
+        "a client offering acme-tls/1 among others is not a validation"
     );
 
     drop(answer);
-    let (leaf, _) = handshake(&store, "a.test", &[ALPN]);
-    assert_eq!(
-        leaf,
-        site_cert("a.test"),
+    assert!(
+        handshake(&store, "a.test", &[ALPN]).is_err(),
         "the answer is gone once the validation ends"
     );
 }
