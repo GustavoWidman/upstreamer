@@ -1,3 +1,6 @@
 [toolchain]
 channel = "1.100.0"
+# The compiler, cargo and the standard library, without the documentation every build would
+# otherwise download and unpack.
+profile = "minimal"
 components = ["rustfmt", "clippy"]
