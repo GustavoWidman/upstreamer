@@ -6,7 +6,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use super::compare::{Observation, Response};
 use super::origin::{self, Shared};
-use super::support::{self, Proxy};
+use super::support::{self, Proxy, Reserved};
 
 pub fn dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/differential")
@@ -236,67 +236,57 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-/// `caddy run` on a Caddyfile, with a free loopback port in `PORT`.
+/// `caddy run` on a Caddyfile, with a reserved loopback port in `PORT`.
 struct Caddy {
     child: Child,
     addr: SocketAddr,
+    /// Caddy binds with SO_REUSEPORT, so a port that was merely free a moment ago could also
+    /// go to a server of a test running alongside, and Caddy would share it instead of failing:
+    /// each connection would land on either server. Held, the port goes to no other socket.
+    _port: Reserved,
     _home: tempfile::TempDir,
 }
 
 impl Caddy {
     fn start(caddyfile: &Path, env: &[(String, String)]) -> Caddy {
         let home = tempfile::tempdir().unwrap();
-        for attempt in 0.. {
-            let addr = TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap();
-            let log = std::fs::File::create(home.path().join("caddy.log")).unwrap();
-            let mut child = Command::new("caddy")
-                .args(["run", "--adapter", "caddyfile", "--config"])
-                .arg(caddyfile)
-                .env("PORT", addr.port().to_string())
-                .envs(env.iter().map(|(k, v)| (k, v)))
-                .env("HOME", home.path())
-                .env("XDG_CONFIG_HOME", home.path())
-                .env("XDG_DATA_HOME", home.path())
-                .stdin(Stdio::null())
-                .stdout(log.try_clone().unwrap())
-                .stderr(log)
-                .spawn()
-                .expect("caddy starts");
-            // Caddy says it serves once its listeners are bound. A connection to the port is no
-            // sign of that: another test's server may take the port between its release here and
-            // Caddy's bind, and answer in Caddy's place until Caddy gives up and exits.
-            let deadline = Instant::now() + support::PATIENCE;
-            let exited = loop {
-                if let Ok(Some(_)) = child.try_wait() {
-                    break true;
-                }
-                let log = std::fs::read_to_string(home.path().join("caddy.log")).unwrap();
-                if log.contains("serving initial configuration") {
-                    break false;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "caddy never served on {addr}:\n{log}"
-                );
-                std::thread::sleep(Duration::from_millis(20));
-            };
-            if !exited {
-                return Caddy {
-                    child,
-                    addr,
-                    _home: home,
-                };
-            }
+        let port = Reserved::new();
+        let addr = port.addr;
+        let log = std::fs::File::create(home.path().join("caddy.log")).unwrap();
+        let mut child = Command::new("caddy")
+            .args(["run", "--adapter", "caddyfile", "--config"])
+            .arg(caddyfile)
+            .env("PORT", addr.port().to_string())
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .env("XDG_DATA_HOME", home.path())
+            .stdin(Stdio::null())
+            .stdout(log.try_clone().unwrap())
+            .stderr(log)
+            .spawn()
+            .expect("caddy starts");
+        // Nothing listens on the port until Caddy says it serves.
+        let deadline = Instant::now() + support::PATIENCE;
+        loop {
+            let exited = matches!(child.try_wait(), Ok(Some(_)));
             let log = std::fs::read_to_string(home.path().join("caddy.log")).unwrap();
+            assert!(!exited, "caddy exited at startup:\n{log}");
+            if log.contains("serving initial configuration") {
+                break;
+            }
             assert!(
-                attempt < 3 && log.contains("address already in use"),
-                "caddy exited at startup:\n{log}"
+                Instant::now() < deadline,
+                "caddy never served on {addr}:\n{log}"
             );
+            std::thread::sleep(Duration::from_millis(20));
         }
-        unreachable!()
+        Caddy {
+            child,
+            addr,
+            _port: port,
+            _home: home,
+        }
     }
 }
 
