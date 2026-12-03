@@ -75,7 +75,8 @@ Keep `seeds/` minimized: the whole of it stays well under a few megabytes.
 
 ## CI
 
-`.github/workflows/fuzz.yml` builds every target. On a pull request it runs each for a
-minute from `seeds/`; once a day it runs each for 15 minutes from the corpus earlier daily
-runs kept in the actions cache, minimizes that corpus and keeps it. A crash fails the run and
-its input is uploaded as an artifact.
+`.github/workflows/fuzz.yml` builds every target. On a pull request it runs each for 30
+seconds from `seeds/`, as many at once as the runner has cores
+(`.github/scripts/fuzz-smoke`); once a day it runs each for 15 minutes from the corpus earlier
+daily runs kept in the actions cache, minimizes that corpus and keeps it. A crash fails the run
+and its input is uploaded as an artifact.
