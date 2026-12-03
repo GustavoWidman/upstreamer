@@ -3,7 +3,8 @@
 //! Content-Encoding, has `Cache-Control: no-transform`, is not compressible, is shorter than
 //! 512 bytes (when the length is known), has no body (204, 304), or is `text/event-stream`.
 //! Otherwise the answer varies on Accept-Encoding, and is compressed unless the client accepts
-//! none of the set or it is a 206. A HEAD gets the fields its GET would, without compressing.
+//! none of the set, it is a 206, or the request has an If-Match. A HEAD gets the fields its GET
+//! would, without compressing.
 //!
 //! Streaming: each input chunk is compressed and flushed as it comes (zstd `flush`, gzip sync
 //! flush), so a slow stream is never held back. Immutable files are compressed once per core
@@ -109,7 +110,9 @@ pub(crate) enum Decision {
 /// Whether and how to compress a response dynamically (see the module docs for what is never
 /// compressed). A HEAD is decided as its GET would be, so it shows the GET's fields. A 206 is
 /// never compressed, but a request for the whole resource could be, however short the range
-/// sent. Pure; called once per response by `pipeline::finalize`.
+/// sent. Nor is the answer to an If-Match: the handler compared its tag with the
+/// representation it gave, which is the one to send (RFC 9110 §13.1.1). Pure; called once per
+/// response by `pipeline::finalize`.
 pub(crate) fn decide(
     set: EncodingSet,
     req: &RequestHead,
@@ -129,7 +132,7 @@ pub(crate) fn decide(
     {
         return Decision::Unchanged;
     }
-    if partial {
+    if partial || req.fields.get(Known::IfMatch).is_some() {
         return Decision::Identity;
     }
     match negotiated(set, req) {
@@ -630,6 +633,8 @@ mod tests {
         const IDENTITY: Decision = Decision::Identity;
         const UNCHANGED: Decision = Decision::Unchanged;
         let refused = request("GET", Some("identity"));
+        let mut if_match = request("GET", Some("zstd, gzip"));
+        if_match.push_field(b"If-Match", br#""a""#);
         let cases: &[(&str, &RequestHead, ResponseHead, Option<u64>, Decision)] = &[
             ("html of unknown length", &get, html(), None, ENCODE),
             (
@@ -697,6 +702,7 @@ mod tests {
                 None,
                 IDENTITY,
             ),
+            ("If-Match", &if_match, html(), Some(4096), IDENTITY),
             (
                 "206 of a short range",
                 &get,

@@ -112,6 +112,7 @@ impl Status {
     pub const PERMANENT_REDIRECT: Status = Status(308);
     pub const BAD_REQUEST: Status = Status(400);
     pub const NOT_FOUND: Status = Status(404);
+    pub const PRECONDITION_FAILED: Status = Status(412);
     pub const URI_TOO_LONG: Status = Status(414);
     pub const RANGE_NOT_SATISFIABLE: Status = Status(416);
     pub const EXPECTATION_FAILED: Status = Status(417);
@@ -213,8 +214,10 @@ pub(crate) enum Known {
     Expect,
     MaxForwards,
     AcceptEncoding,
+    IfMatch,
     IfNoneMatch,
     IfModifiedSince,
+    IfUnmodifiedSince,
     IfRange,
     Range,
     Cookie,
@@ -249,8 +252,10 @@ impl Known {
             b"expect" => Known::Expect,
             b"max-forwards" => Known::MaxForwards,
             b"accept-encoding" => Known::AcceptEncoding,
+            b"if-match" => Known::IfMatch,
             b"if-none-match" => Known::IfNoneMatch,
             b"if-modified-since" => Known::IfModifiedSince,
+            b"if-unmodified-since" => Known::IfUnmodifiedSince,
             b"if-range" => Known::IfRange,
             b"range" => Known::Range,
             b"cookie" => Known::Cookie,
@@ -299,8 +304,10 @@ impl Known {
             Known::Expect => b"expect",
             Known::MaxForwards => b"max-forwards",
             Known::AcceptEncoding => b"accept-encoding",
+            Known::IfMatch => b"if-match",
             Known::IfNoneMatch => b"if-none-match",
             Known::IfModifiedSince => b"if-modified-since",
+            Known::IfUnmodifiedSince => b"if-unmodified-since",
             Known::IfRange => b"if-range",
             Known::Range => b"range",
             Known::Cookie => b"cookie",

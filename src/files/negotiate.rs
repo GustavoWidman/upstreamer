@@ -2,6 +2,7 @@
 //! content types. No IO; unit-tested against tables.
 
 use crate::encode::Encoding;
+use crate::msg::{Fields, Known};
 use std::ops::Range;
 
 /// Picks a coding: the client's Accept-Encoding q-values decide among `offered` (config
@@ -72,38 +73,83 @@ fn trim(v: &[u8]) -> &[u8] {
     v.trim_ascii()
 }
 
+/// What the preconditions of a GET or HEAD decide.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Conditional {
-    NotModified,
     Proceed,
+    NotModified,
+    PreconditionFailed,
 }
 
-/// If-None-Match (weak comparison, `*`), then If-Modified-Since when no If-None-Match. An
-/// If-Modified-Since is only evaluated for a file that has a Last-Modified (`mtime > 1`), and
-/// only in IMF-fixdate form; anything else proceeds, which is always a correct answer.
-pub(crate) fn conditional(
-    if_none_match: Option<&[u8]>,
-    if_modified_since: Option<&[u8]>,
-    etag: Option<&[u8]>,
-    mtime: i64,
-) -> Conditional {
-    let not_modified = match (if_none_match, if_modified_since) {
-        (Some(list), _) => {
-            list.trim_ascii() == b"*"
-                || etag
-                    .and_then(entity_tag)
-                    .is_some_and(|(_, ours)| entity_tags(list).any(|(_, tag)| tag == ours))
+/// The validators of the representation a request selected.
+pub(crate) struct Validators<'a> {
+    /// A valid entity-tag.
+    pub etag: &'a [u8],
+    /// The modification time, in unix seconds, when there is one to compare.
+    pub modified: Option<i64>,
+}
+
+/// Evaluates the preconditions of a GET or HEAD in the order of RFC 9110 §13.2.2: If-Match
+/// (strong comparison), or If-Unmodified-Since when there is no If-Match, fails the request;
+/// then If-None-Match (weak comparison), or If-Modified-Since when there is no
+/// If-None-Match, answers it with 304. A field sent on several lines is one list (§5.3). A
+/// date field that is not exactly one HTTP-date is ignored, and so is every date field of a
+/// representation without a modification time.
+pub(crate) fn conditional(fields: &Fields, ours: &Validators<'_>) -> Conditional {
+    if fields.get(Known::IfMatch).is_some() {
+        if !matches(fields, Known::IfMatch, ours.etag, Comparison::Strong) {
+            return Conditional::PreconditionFailed;
         }
-        (None, Some(date)) => {
-            mtime > 1 && parse_http_date(date.trim_ascii()).is_some_and(|since| mtime <= since)
-        }
-        (None, None) => false,
+    } else if let (Some(since), Some(modified)) =
+        (date(fields, Known::IfUnmodifiedSince), ours.modified)
+        && modified > since
+    {
+        return Conditional::PreconditionFailed;
+    }
+    let not_modified = if fields.get(Known::IfNoneMatch).is_some() {
+        matches(fields, Known::IfNoneMatch, ours.etag, Comparison::Weak)
+    } else {
+        date(fields, Known::IfModifiedSince)
+            .zip(ours.modified)
+            .is_some_and(|(since, modified)| modified <= since)
     };
     if not_modified {
         Conditional::NotModified
     } else {
         Conditional::Proceed
     }
+}
+
+/// RFC 9110 §8.8.3.2.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Comparison {
+    /// Both tags strong and equal.
+    Strong,
+    /// The opaque tags equal, either tag weak or not.
+    Weak,
+}
+
+/// Whether a line of the list field `name` is `*` or holds an entity-tag that matches `etag`.
+fn matches(fields: &Fields, name: Known, etag: &[u8], comparison: Comparison) -> bool {
+    let ours = entity_tag(etag);
+    fields.values_known(name).any(|line| {
+        line.trim_ascii() == b"*"
+            || ours.is_some_and(|(ours_weak, ours)| {
+                entity_tags(line).any(|(weak, theirs)| {
+                    theirs == ours && (comparison == Comparison::Weak || !(weak || ours_weak))
+                })
+            })
+    })
+}
+
+/// The unix time of the date field `name`, when it is one line holding one HTTP-date.
+fn date(fields: &Fields, name: Known) -> Option<i64> {
+    let mut lines = fields.values_known(name);
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    parse_http_date(line.trim_ascii())
 }
 
 /// Splits an entity-tag (`"x"` or `W/"x"`) into (weak, opaque tag with its quotes). `None`
@@ -114,8 +160,8 @@ pub(crate) fn entity_tag(v: &[u8]) -> Option<(bool, &[u8])> {
     tags.rest.trim_ascii().is_empty().then_some(tag)
 }
 
-/// The entity-tags of an If-None-Match or If-Range list. Stops at the first malformed
-/// element, so garbage never matches.
+/// The entity-tags of an If-Match, If-None-Match or If-Range list. Stops at the first
+/// malformed element, so garbage never matches.
 fn entity_tags(list: &[u8]) -> EntityTags<'_> {
     EntityTags { rest: list }
 }
@@ -489,13 +535,109 @@ mod tests {
         );
     }
 
+    /// The request `fields` evaluated against a representation tagged `etag`.
+    fn evaluate(fields: &[(&str, &str)], etag: &str, modified: Option<i64>) -> Conditional {
+        let mut request = Fields::default();
+        for (name, value) in fields {
+            request.push(name.as_bytes(), value.as_bytes());
+        }
+        let ours = Validators {
+            etag: etag.as_bytes(),
+            modified,
+        };
+        conditional(&request, &ours)
+    }
+
+    /// If-None-Match and If-Modified-Since against a file of this mtime (none at 1).
     fn cond(inm: Option<&str>, ims: Option<&str>, etag: &str, mtime: i64) -> Conditional {
-        conditional(
-            inm.map(str::as_bytes),
-            ims.map(str::as_bytes),
-            Some(etag.as_bytes()),
-            mtime,
-        )
+        let fields: Vec<_> = [("If-None-Match", inm), ("If-Modified-Since", ims)]
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?)))
+            .collect();
+        evaluate(&fields, etag, (mtime > 1).then_some(mtime))
+    }
+
+    #[test]
+    fn if_match_uses_strong_comparison() {
+        use Conditional::*;
+        let if_match = |list: &str, etag: &str| evaluate(&[("If-Match", list)], etag, None);
+        assert_eq!(if_match(r#""a""#, r#""a""#), Proceed);
+        assert_eq!(if_match(r#""b", "a""#, r#""a""#), Proceed);
+        assert_eq!(if_match("*", r#""a""#), Proceed);
+        assert_eq!(if_match(r#"W/"a""#, r#""a""#), PreconditionFailed);
+        assert_eq!(if_match(r#""a""#, r#"W/"a""#), PreconditionFailed);
+        assert_eq!(if_match(r#""b""#, r#""a""#), PreconditionFailed);
+        assert_eq!(if_match("a", r#""a""#), PreconditionFailed);
+    }
+
+    #[test]
+    fn if_unmodified_since_only_without_if_match() {
+        use Conditional::*;
+        let date = "Sun, 06 Nov 1994 08:49:37 GMT";
+        let ius = [("If-Unmodified-Since", date)];
+        assert_eq!(evaluate(&ius, r#""a""#, Some(784111777)), Proceed);
+        assert_eq!(
+            evaluate(&ius, r#""a""#, Some(784111778)),
+            PreconditionFailed
+        );
+        assert_eq!(evaluate(&ius, r#""a""#, None), Proceed);
+        assert_eq!(
+            evaluate(
+                &[("If-Match", r#""a""#), ("If-Unmodified-Since", date)],
+                r#""a""#,
+                Some(784111778)
+            ),
+            Proceed,
+            "If-Match present: If-Unmodified-Since is ignored"
+        );
+        assert_eq!(
+            evaluate(&[("If-Unmodified-Since", "yesterday")], r#""a""#, Some(7)),
+            Proceed
+        );
+    }
+
+    #[test]
+    fn preconditions_in_order_and_over_several_lines() {
+        use Conditional::*;
+        let date = "Sun, 06 Nov 1994 08:49:37 GMT";
+        let a = r#""a""#;
+        assert_eq!(
+            evaluate(&[("If-Match", r#""b""#), ("If-None-Match", a)], a, None),
+            PreconditionFailed
+        );
+        assert_eq!(
+            evaluate(&[("If-Match", a), ("If-None-Match", a)], a, None),
+            NotModified
+        );
+        assert_eq!(
+            evaluate(
+                &[("If-Unmodified-Since", date), ("If-None-Match", a)],
+                a,
+                Some(784111778)
+            ),
+            PreconditionFailed
+        );
+        assert_eq!(
+            evaluate(
+                &[("If-None-Match", r#""b""#), ("If-None-Match", a)],
+                a,
+                None
+            ),
+            NotModified
+        );
+        assert_eq!(
+            evaluate(&[("If-Match", r#""b""#), ("If-Match", a)], a, None),
+            Proceed
+        );
+        assert_eq!(
+            evaluate(
+                &[("If-Modified-Since", date), ("If-Modified-Since", date)],
+                a,
+                Some(784111777)
+            ),
+            Proceed,
+            "a date field of two members is ignored"
+        );
     }
 
     #[test]
