@@ -44,6 +44,20 @@ impl Reply {
     }
 }
 
+/// A status, the response's fields and its body.
+#[derive(Debug)]
+pub struct Fetched {
+    pub status: u16,
+    pub headers: http::HeaderMap,
+    pub body: Vec<u8>,
+}
+
+impl Fetched {
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+}
+
 /// One `GET` over HTTP/1.1 on TLS, on a connection of its own; the response must carry a
 /// Content-Length.
 pub fn h1_tls_get(addr: SocketAddr, host: &str, path: &str) -> io::Result<Reply> {
@@ -137,6 +151,30 @@ impl H2 {
     pub async fn get(&mut self, path: &str) -> Result<Reply, h2::Error> {
         self.start_get(path).await?.await
     }
+
+    /// Sends `request` with no body and reads the whole response. A stream the server resets
+    /// is an error, wherever the reset came.
+    pub async fn fetch(&mut self, request: http::Request<()>) -> Result<Fetched, h2::Error> {
+        std::future::poll_fn(|cx| self.send.poll_ready(cx)).await?;
+        let (response, _) = self.send.send_request(request, true)?;
+        let (parts, mut recv) = response.await?.into_parts();
+        let mut body = Vec::new();
+        while let Some(data) = recv.data().await {
+            let data = data?;
+            let _ = recv.flow_control().release_capacity(data.len());
+            body.extend_from_slice(&data);
+        }
+        Ok(Fetched {
+            status: parts.status.as_u16(),
+            headers: parts.headers,
+            body,
+        })
+    }
+
+    /// `https://host/path` on this connection's host.
+    pub fn uri(&self, path: &str) -> String {
+        format!("https://{}{path}", self.host)
+    }
 }
 
 /// An HTTP/3 connection on a UDP socket of its own.
@@ -208,6 +246,31 @@ impl H3 {
 
     pub async fn get(&mut self, path: &str) -> Result<Reply, String> {
         self.start_get(path).await?.await
+    }
+
+    /// Sends `request` with no body and reads the whole response.
+    pub async fn fetch(&mut self, request: http::Request<()>) -> Result<Fetched, String> {
+        let mut stream = self
+            .send
+            .send_request(request)
+            .await
+            .map_err(|e| e.to_string())?;
+        stream.finish().await.map_err(|e| e.to_string())?;
+        let response = stream.recv_response().await.map_err(|e| e.to_string())?;
+        let mut body = Vec::new();
+        while let Some(mut data) = stream.recv_data().await.map_err(|e| e.to_string())? {
+            body.extend_from_slice(&data.copy_to_bytes(data.remaining()));
+        }
+        Ok(Fetched {
+            status: response.status().as_u16(),
+            headers: response.headers().clone(),
+            body,
+        })
+    }
+
+    /// `https://host:port/path` on this connection's authority.
+    pub fn uri(&self, path: &str) -> String {
+        format!("https://{}{path}", self.authority)
     }
 }
 
