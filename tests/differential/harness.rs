@@ -222,7 +222,16 @@ fn copy_tree(from: &Path, to: &Path) {
         if entry.file_type().unwrap().is_dir() {
             copy_tree(&entry.path(), &target);
         } else {
-            std::fs::copy(entry.path(), target).unwrap();
+            std::fs::copy(entry.path(), &target).unwrap();
+            // A copy keeps its source's modification time on macOS, and a file in the Nix
+            // store was modified one second after the epoch, for which Caddy sends no ETag.
+            // A deployed site's files carry the time they were written.
+            std::fs::File::options()
+                .write(true)
+                .open(&target)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now())
+                .unwrap();
         }
     }
 }
