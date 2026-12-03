@@ -31,30 +31,6 @@ const EXCLUDED: &[(&str, &str)] = &[
          4.3: malformed)",
     ),
     (
-        "MUST treat a request with connection as malformed [HTTP/3 4.2]",
-        "served, the field dropped as hop-by-hop (RFC 9114 section 4.2: malformed)",
-    ),
-    (
-        "MUST treat a request with keep-alive as malformed [HTTP/3 4.2]",
-        "served, the field dropped as hop-by-hop (RFC 9114 section 4.2: malformed)",
-    ),
-    (
-        "MUST treat a request with proxy-connection as malformed [HTTP/3 4.2]",
-        "served, the field dropped as hop-by-hop (RFC 9114 section 4.2: malformed)",
-    ),
-    (
-        "MUST treat a request with transfer-encoding as malformed [HTTP/3 4.2]",
-        "served, the field dropped as hop-by-hop (RFC 9114 section 4.2: malformed)",
-    ),
-    (
-        "MUST treat a request with upgrade as malformed [HTTP/3 4.2]",
-        "served, the field dropped as hop-by-hop (RFC 9114 section 4.2: malformed)",
-    ),
-    (
-        "MUST treat a request with te as malformed [HTTP/3 4.2]",
-        "served, the field dropped as hop-by-hop (RFC 9114 section 4.2: malformed)",
-    ),
-    (
         "MUST send H3_FRAME_ERROR if a SETTINGS frame stops mid-parameter [HTTP/3 7.1]",
         "h3 0.0.8 closes the connection with H3_SETTINGS_ERROR",
     ),

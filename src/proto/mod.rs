@@ -10,3 +10,14 @@
 pub(crate) mod h1;
 pub(crate) mod h2;
 pub(crate) mod h3;
+
+/// The content-length of an h2 or h3 request: decimal digits only, within 64 bits.
+fn parse_length(value: &[u8]) -> Option<u64> {
+    if value.is_empty() {
+        return None;
+    }
+    value.iter().try_fold(0u64, |length, &b| {
+        b.is_ascii_digit()
+            .then(|| length.checked_mul(10)?.checked_add(u64::from(b - b'0')))?
+    })
+}
