@@ -157,7 +157,10 @@ async fn request(
     #[cfg(test)]
     crate::runtime::testing::observe(core, &info);
 
-    let status = resp.head.status;
+    let status = match state.malformed {
+        true => Status::BAD_REQUEST,
+        false => resp.head.status,
+    };
     let mut sent = 0;
     let written = write_response(
         core, &snap, io, &mut buf, &mut state, &mut ex, resp, &head, watch, &mut sent,
@@ -341,6 +344,11 @@ async fn write_response(
     } = resp;
     if state.failed {
         ex.recycle(head);
+        if state.malformed {
+            let close = Close::Bad(ParseError::Malformed);
+            answer_bad(core, io, ex, &close).await;
+            return Err(close);
+        }
         return Err(Close::Eof);
     }
     if let Some(mut upgrade) = upgrade {
@@ -606,8 +614,11 @@ pub(crate) struct BodyState {
     /// `100 Continue` still owed before the first read.
     pub expect_continue: bool,
     /// The body could not be read to its end: the client closed, failed, or sent broken
-    /// chunk framing. The connection is closed without a response.
+    /// chunk framing. The connection is closed, without a response unless `malformed`.
     pub failed: bool,
+    /// What failed the body was its chunk framing: the request is answered 400 before the
+    /// close (RFC 9112 §2.2).
+    malformed: bool,
 }
 
 impl BodyState {
@@ -617,6 +628,7 @@ impl BodyState {
             pending: 0,
             expect_continue,
             failed: false,
+            malformed: false,
         }
     }
 
@@ -642,6 +654,7 @@ impl BodyState {
             }
             Err(_) => {
                 self.failed = true;
+                self.malformed = true;
                 Err(io::ErrorKind::InvalidData.into())
             }
         }
@@ -706,6 +719,7 @@ impl H1Body<'_> {
             let data = relay::take_data(&mut self.state.track, self.buf);
             let Ok(data) = data else {
                 self.state.failed = true;
+                self.state.malformed = true;
                 return Err(io::ErrorKind::InvalidData.into());
             };
             if data.is_some() || self.state.track.ended() {
