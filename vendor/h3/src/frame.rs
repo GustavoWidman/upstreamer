@@ -32,11 +32,14 @@ impl<S, B> FrameStream<S, B> {
         Self::new_with_max_buffered_frame(stream, DEFAULT_MAX_BUFFERED_FRAME)
     }
 
-    /// `max_buffered_frame` is a memory bound, not a policy limit: it must not
-    /// be tighter than what this endpoint has advertised it will accept, or a
-    /// field section would be refused from its encoded length before QPACK can
-    /// report the uncompressed size that [`RFC 9114 §4.2.2`] is written in
-    /// terms of, and that a peer needs in order to retry.
+    /// `max_buffered_frame` bounds the declared length of a frame held whole until
+    /// it decodes, and so what one costs while it arrives. A frame declared longer
+    /// is refused from its length, before any of it is held, and the stream's owner
+    /// decides how. On a request stream the server sets the bound to the field
+    /// section limit it advertises, and a HEADERS frame longer than that draws the
+    /// 431 that a field section past the limit draws ([`RFC 9114 §4.2.2`]): a head
+    /// within the limit takes no more on the wire unless Huffman coding lengthens
+    /// its strings.
     ///
     /// [`RFC 9114 §4.2.2`]: https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
     pub(crate) fn new_with_max_buffered_frame(
