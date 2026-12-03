@@ -1754,9 +1754,14 @@ impl<'a> HeadBuilder<'a> {
             self.fate = Fate::Malformed;
             return;
         }
-        // CONNECT has neither scheme nor path (RFC 9113 8.5), and no tunnel is offered: a
-        // method not implemented (RFC 9110 9.1).
+        // CONNECT names the host and port in :authority and has neither scheme nor path
+        // (RFC 9113 8.5). No tunnel is offered: a method not implemented (RFC 9110 9.1).
         if method == b"CONNECT" {
+            let target = self.authority.is_some_and(|(start, end)| start < end);
+            if !target || self.scheme || self.path.is_some() {
+                self.fate = Fate::Malformed;
+                return;
+            }
             return self.reject(Status::NOT_IMPLEMENTED);
         }
         let path = match self.path {
