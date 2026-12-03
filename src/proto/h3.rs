@@ -43,6 +43,12 @@ pub(crate) fn transport(server: &ServerParams) -> Arc<quinn::TransportConfig> {
     Arc::new(transport)
 }
 
+/// The largest field section h3 is let decode. h3 0.0.8 builds an `http::HeaderMap` with room
+/// for every field of a head, and the map panics past 24,576 entries; each field counts at
+/// least 32 bytes against the limit (RFC 9114 section 4.2.2), so no head within this one
+/// reaches that many.
+const MAX_FIELD_SECTION: u32 = 24_576 * 32;
+
 /// Serves one QUIC connection from handshake to close.
 pub(crate) async fn serve(core: Rc<Core>, incoming: quinn::Incoming, listener: ListenerKey) {
     let server = core.snapshot().plan.server.clone();
@@ -56,7 +62,7 @@ pub(crate) async fn serve(core: Rc<Core>, incoming: quinn::Incoming, listener: L
     let start = async {
         let quic = incoming.await.map_err(|e| e.to_string())?;
         let conn = h3::server::builder()
-            .max_field_section_size(server.max_head_bytes.into())
+            .max_field_section_size(server.max_head_bytes.min(MAX_FIELD_SECTION).into())
             .build(h3_quinn::Connection::new(quic.clone()))
             .await
             .map_err(|e| e.to_string())?;
