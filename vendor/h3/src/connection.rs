@@ -565,19 +565,29 @@ where
                     ),
                 )));
             }
-            Err(FrameStreamError::PayloadTooLarge {
-                frame_type: _ty,
-                actual_size: _actual,
-                max_size: _max,
-            }) => {
-                // Unlike a request stream, there is no message to reject here:
-                // every frame the control stream may legitimately carry is tens
-                // of bytes, and the stream itself is critical.
+            Err(FrameStreamError::PayloadTooLarge { frame_type, .. }) => {
+                const HEADERS: u64 = 0x1;
+                const SETTINGS: u64 = 0x4;
+                const PUSH_PROMISE: u64 = 0x5;
+                // The type is judged before the length: a frame the control stream may not
+                // carry here gets the code the arms below give it within the limit. Only one
+                // it may carry is refused for its length; each is tens of bytes, and there is
+                // no message to reject on a stream that is critical.
+                let code = match frame_type {
+                    _ if !self.got_peer_settings && frame_type != SETTINGS => {
+                        Code::H3_MISSING_SETTINGS
+                    }
+                    SETTINGS if self.got_peer_settings => Code::H3_FRAME_UNEXPECTED,
+                    HEADERS | PUSH_PROMISE => Code::H3_FRAME_UNEXPECTED,
+                    _ => Code::H3_EXCESSIVE_LOAD,
+                };
                 return Poll::Ready(Err(self.handle_connection_error(
                     InternalConnectionError::new(
-                        Code::H3_EXCESSIVE_LOAD,
-                        "control frame declared a payload larger than this endpoint will buffer"
-                            .to_string(),
+                        code,
+                        format!(
+                            "control frame {:#x} declared longer than this endpoint will buffer",
+                            frame_type
+                        ),
                     ),
                 )));
             }
