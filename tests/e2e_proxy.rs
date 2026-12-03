@@ -877,6 +877,40 @@ fn an_error_route_proxies_an_upgrade_request_without_the_upgrade() {
     );
 }
 
+/// An error route that proxies forwards the request the client sent, with this gateway in
+/// Via once (RFC 9110 §7.6.3), and without the header edits of the proxy step that failed:
+/// those were meant for that step's origin.
+#[test]
+fn an_error_route_forwards_the_clients_request_with_one_via() {
+    let error_pages = Origin::answering(|request| ok(&request.head));
+    let proxy = Proxy::start(json!([{
+        "name": "test",
+        "hosts": ["*"],
+        "routes": [{ "proxy": {
+            "to": format!("http://{}", closed_addr()),
+            "headers": { "X-Origin-Key": "for the main origin", "User-Agent": null },
+        } }],
+        "errors": [{ "status": [502], "routes": [{ "proxy": error_pages.url() }] }],
+    }]));
+    let mut client = proxy.client();
+    let seen = client
+        .roundtrip("GET /page HTTP/1.1\r\nHost: test\r\nUser-Agent: probe\r\n\r\n")
+        .text();
+    let via: Vec<&str> = seen
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("via"))
+        .map(|(_, value)| value.trim())
+        .collect();
+    assert_eq!(via, ["1.1 upstreamer"], "one hop, one Via:\n{seen}");
+    assert_eq!(support::header(&seen, "x-origin-key"), None, "{seen}");
+    assert_eq!(
+        support::header(&seen, "user-agent"),
+        Some("probe"),
+        "{seen}"
+    );
+}
+
 #[test]
 fn upstream_failures_go_through_the_error_routes() {
     let silent = Origin::start(|stream, _| {
