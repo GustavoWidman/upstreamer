@@ -1822,6 +1822,51 @@ mod tests {
         stop(workers, Instant::now());
     }
 
+    /// One request on `conn`: the response's head, and whether that head closes the connection.
+    fn exchange(conn: &mut std::net::TcpStream) -> (String, bool) {
+        std::io::Write::write_all(conn, b"GET / HTTP/1.1\r\nHost: test\r\n\r\n").unwrap();
+        let (head, body) = read_response(conn).unwrap();
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert_eq!(body, b"gen=000001\n");
+        let closes = head.contains("\r\nconnection: close\r\n");
+        (head, closes)
+    }
+
+    #[test]
+    fn a_paused_core_closes_each_connection_it_answers_until_it_resumes() {
+        let addr = free_addr();
+        let workers = spawn_workers(&[0], generation(1, &[addr])).unwrap();
+        let mut answered = connect(addr);
+        let mut idle = connect(addr);
+        assert_eq!(get(&mut answered).unwrap(), 1);
+        assert_eq!(get(&mut idle).unwrap(), 1);
+
+        ask(&workers[0], ToCore::Pause);
+        let (head, closes) = exchange(&mut answered);
+        assert!(
+            closes,
+            "a request on a connection kept from before is answered with `Connection: close`: \
+             the process handed the sockets may be reported in charge as soon as every core \
+             has paused, before the drain reaches this one: {head}"
+        );
+        assert_eq!(
+            std::io::Read::read(&mut answered, &mut [0; 1]).unwrap(),
+            0,
+            "and the connection closes"
+        );
+
+        assert!(ask(&workers[0], ToCore::Resume).is_empty());
+        let (head, closes) = exchange(&mut idle);
+        assert!(
+            !closes,
+            "a connection idle through a takeover that failed stays open: {head}"
+        );
+        assert_eq!(get(&mut idle).unwrap(), 1, "and serves its next request");
+        let (head, closes) = exchange(&mut connect(addr));
+        assert!(!closes, "and so does a new connection: {head}");
+        stop(workers, Instant::now());
+    }
+
     #[test]
     fn what_queues_on_a_paused_core_is_served_by_the_process_handed_its_sockets() {
         let addr = free_addr();
