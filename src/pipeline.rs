@@ -104,6 +104,9 @@ async fn answer(
 ) -> Result<Response, Status> {
     match outcome {
         Outcome::Proxy(plan) => {
+            if let Some(status) = proxy::final_recipient(ex) {
+                return Ok(bare(ex, status));
+            }
             if let Some(log) = log {
                 log.upstream_started(ex);
             }
