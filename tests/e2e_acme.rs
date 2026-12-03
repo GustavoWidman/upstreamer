@@ -1523,6 +1523,25 @@ fn a_bad_nonce_is_retried_with_the_refusals_nonce_and_an_invalid_one_is_ignored(
     assert_eq!(orders[1].protected["nonce"], "from-the-refusal");
 }
 
+/// RFC 8555 §6.1: "ACME clients SHOULD send an Accept-Language header field in accordance
+/// with [RFC7231] to enable localization of error messages."
+#[test]
+fn every_request_to_the_ca_carries_accept_language() {
+    let ca = ScriptedCa::start("a.test", Script::default());
+    let state = tempfile::tempdir().unwrap();
+    let proxy = proxy_of(&ca, state.path(), None);
+    ca.wait_served(&proxy, 1);
+    for seen in &ca.log().requests {
+        assert_eq!(
+            support::header(&seen.head, "accept-language"),
+            Some("en"),
+            "{} {}",
+            seen.method,
+            seen.path
+        );
+    }
+}
+
 /// RFC 8555 §6.6: a rateLimited error carries the Retry-After after which the request may
 /// succeed; the next order waits that long, longer than the client's own backoff. §6.7: the
 /// problem document's type is in the log.
