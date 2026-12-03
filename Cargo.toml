@@ -97,3 +97,8 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 debug = "line-tables-only"
+
+# vendor/h3-quinn is the h3-quinn release in the lockfile, carried in the tree so it can take
+# fixes upstream has not released yet.
+[patch.crates-io]
+h3-quinn = { path = "vendor/h3-quinn" }
