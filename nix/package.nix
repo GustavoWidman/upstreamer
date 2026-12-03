@@ -56,6 +56,12 @@
         extra: rustflags:
         craneLib.buildDepsOnly (
           removeAttrs args [ "src" ]
+          # A package's build takes nothing but compiled dependencies: no check metadata and no
+          # test builds, which only the dev profile's tests and lints use.
+          // lib.optionalAttrs ((extra.CARGO_PROFILE or "release") == "release") {
+            doCheck = false;
+            cargoCheckCommand = "true";
+          }
           // extra
           // lib.optionalAttrs (rustflags != null) { RUSTFLAGS = rustflags; }
           // {
