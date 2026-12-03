@@ -1321,6 +1321,19 @@ mod tests {
             Ok(Framing::Chunked),
             "empty list elements are ignored"
         );
+        // RFC 9112 §6.1: a coding before a final `chunked` leaves the body framed, but is one
+        // this server does not implement.
+        for te in [
+            "gzip, chunked",
+            "identity, chunked",
+            "x-custom;a=1, Chunked",
+        ] {
+            assert_eq!(
+                framing_of(h(te).as_bytes()).map_err(|e| e.status().code()),
+                Err(501),
+                "{te:?}"
+            );
+        }
     }
 
     /// Request smuggling corpus: every message here frames its body ambiguously or in a way an
@@ -1334,7 +1347,6 @@ mod tests {
             // TE obfuscations
             b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, identity\r\n\r\n",
-            b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip, chunked\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: identity\r\n\r\n",
