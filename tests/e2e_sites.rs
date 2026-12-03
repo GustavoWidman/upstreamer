@@ -574,3 +574,68 @@ fn a_large_page_is_compressed_on_the_fly_and_a_large_file_is_sent_whole() {
         "the connection outlives a sendfile"
     );
 }
+
+/// A page that compresses, from the file server and from an origin that answers a HEAD with
+/// the GET's fields and no body: the `/page` route proxies, `/page.html` is the file.
+fn page_routes(dir: &Path, origin: &Origin) -> Value {
+    serde_json::json!([
+        { "encode": ["gzip"] },
+        { "when": { "path": "/page" }, "proxy": origin.url() },
+        { "files": { "root": dir } },
+    ])
+}
+
+fn page_origin(page: &'static str) -> Origin {
+    Origin::answering(move |request| {
+        if request.header("if-none-match") == Some("\"v1\"") {
+            return b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n".to_vec();
+        }
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nETag: \"v1\"\r\n\r\n",
+            page.len()
+        )
+        .into_bytes();
+        if request.line().starts_with("GET ") {
+            response.extend_from_slice(page.as_bytes());
+        }
+        response
+    })
+}
+
+const PAGE: &str = "<p>a paragraph that is long enough to be worth compressing</p>\n\
+    <p>a paragraph that is long enough to be worth compressing</p>\n\
+    <p>a paragraph that is long enough to be worth compressing</p>\n\
+    <p>a paragraph that is long enough to be worth compressing</p>\n\
+    <p>a paragraph that is long enough to be worth compressing</p>\n\
+    <p>a paragraph that is long enough to be worth compressing</p>\n\
+    <p>a paragraph that is long enough to be worth compressing</p>\n\
+    <p>a paragraph that is long enough to be worth compressing</p>\n\
+    <p>a paragraph that is long enough to be worth compressing</p>\n\
+    <p>a paragraph that is long enough to be worth compressing</p>\n";
+
+/// The fields that tell representations of one resource apart.
+fn representation(response: &support::Response) -> [(&'static str, Option<&str>); 4] {
+    ["content-encoding", "etag", "vary", "accept-ranges"].map(|name| (name, response.header(name)))
+}
+
+#[test]
+fn a_head_gets_the_compression_fields_of_its_get_from_a_file_and_from_an_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("page.html"), PAGE).unwrap();
+    let origin = page_origin(PAGE);
+    let proxy = Proxy::start(support::site(page_routes(dir.path(), &origin)));
+    let mut client = proxy.client();
+    for path in ["/page", "/page.html"] {
+        for accept in ["Accept-Encoding: gzip\r\n", ""] {
+            let request = format!("{path} HTTP/1.1\r\nHost: test\r\n{accept}\r\n");
+            let get = client.roundtrip(&format!("GET {request}"));
+            let head = client.roundtrip(&format!("HEAD {request}"));
+            assert_eq!((get.status, head.status), (200, 200), "{path}");
+            assert_eq!(
+                representation(&head),
+                representation(&get),
+                "RFC 9110 §9.3.2: a HEAD of {path} gets the fields of its GET ({accept:?})"
+            );
+        }
+    }
+}
