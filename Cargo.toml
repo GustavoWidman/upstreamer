@@ -118,6 +118,9 @@ debug = "line-tables-only"
 # - A push stream a client opens, a CANCEL_PUSH, a MAX_PUSH_ID below an earlier one, and bytes
 #   after a CANCEL_PUSH, GOAWAY or MAX_PUSH_ID frame's identifier close the connection, where
 #   0.0.8 drops or ignores them (the last from hyperium/h3#393, merged).
+# - A SETTINGS frame that ends inside a setting closes the connection with H3_FRAME_ERROR, and a
+#   frame of the control stream on a request stream with H3_FRAME_UNEXPECTED before its payload
+#   is read, where 0.0.8 closes them with H3_SETTINGS_ERROR or H3_FRAME_ERROR.
 #
 # Drop the copy once a release carries them all and gives a way to wait for a head that a
 # timeout can cut off.

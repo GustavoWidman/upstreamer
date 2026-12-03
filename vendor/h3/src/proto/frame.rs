@@ -178,7 +178,15 @@ impl Frame<PayloadLen> {
 
         let frame = match ty {
             FrameType::HEADERS => Ok(Frame::Headers(payload.copy_to_bytes(len as usize))),
-            FrameType::SETTINGS => Ok(Frame::Settings(Settings::decode(&mut payload)?)),
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.1
+            //# A frame payload that contains additional bytes
+            //# after the identified fields or a frame payload that terminates before
+            //# the end of the identified fields MUST be treated as a connection
+            //# error of type H3_FRAME_ERROR.
+            FrameType::SETTINGS => match Settings::decode(&mut payload) {
+                Err(SettingsError::Malformed) => Err(FrameError::Malformed),
+                settings => Ok(Frame::Settings(settings?)),
+            },
             FrameType::CANCEL_PUSH => Ok(Frame::CancelPush(payload.get_var()?.try_into()?)),
             FrameType::PUSH_PROMISE => Ok(Frame::PushPromise(PushPromise::decode(&mut payload)?)),
             FrameType::GOAWAY => Ok(Frame::Goaway(VarInt::decode(&mut payload)?)),
@@ -429,14 +437,31 @@ impl FrameType {
                 | FrameType::H2_CONTINUATION
         )
     }
+
+    /// The types RFC 9114 allows on the control stream alone (sections 7.2.3, 7.2.4,
+    /// 7.2.6 and 7.2.7): on any other stream they are a connection error of type
+    /// `H3_FRAME_UNEXPECTED`, decided by the type whatever the payload holds.
+    pub(crate) fn is_control_only(self) -> bool {
+        matches!(
+            self,
+            FrameType::CANCEL_PUSH
+                | FrameType::SETTINGS
+                | FrameType::GOAWAY
+                | FrameType::MAX_PUSH_ID
+        )
+    }
 }
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct FrameType(u64);
 
 impl FrameType {
-    fn decode<B: Buf>(buf: &mut B) -> Result<Self, UnexpectedEnd> {
+    pub(crate) fn decode<B: Buf>(buf: &mut B) -> Result<Self, UnexpectedEnd> {
         Ok(FrameType(buf.get_var()?))
+    }
+
+    pub(crate) fn value(self) -> u64 {
+        self.0
     }
     pub fn encode<B: BufMut>(&self, buf: &mut B) {
         buf.write_var(self.0);

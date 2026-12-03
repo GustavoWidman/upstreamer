@@ -216,7 +216,7 @@ where
 
         let request_stream = RequestStream {
             inner: connection::RequestStream::new(
-                FrameStream::new_with_max_buffered_frame(
+                FrameStream::request(
                     BufRecvStream::new(stream),
                     self.max_field_section_size
                         .max(crate::frame::DEFAULT_MAX_BUFFERED_FRAME),

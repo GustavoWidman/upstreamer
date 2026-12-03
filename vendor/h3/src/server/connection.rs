@@ -128,7 +128,7 @@ where
             // A HEADERS frame is held whole until it decodes, so the field section limit bounds
             // its length too: a head within the limit takes no more on the wire unless Huffman
             // coding lengthens its strings.
-            Some(s) => FrameStream::new_with_max_buffered_frame(
+            Some(s) => FrameStream::request(
                 BufRecvStream::new(s),
                 self.max_field_section_size,
             ),
