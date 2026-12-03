@@ -287,6 +287,28 @@ fn a_duplicate_host_on_a_listener_is_rejected() {
 }
 
 #[test]
+fn http_01_validation_without_a_plain_listener_is_rejected() {
+    let config = |challenge: &str| {
+        format!(
+            r#"{{"version":1,"listen":{{"http":[]}},"sites":[{{"name":"a","hosts":["a.example"],"tls":{{"acme":{{"email":"ops@a.example"{challenge}}}}},"routes":[]}}]}}"#
+        )
+    };
+    assert_eq!(
+        check_json_with(&config(""), &[], None),
+        [
+            "@dir@/config.json:/sites/0/tls/acme: a: HTTP-01 validation is answered on `listen.http`, which lists no address: listen on port 80, or set `challenge` to `tls-alpn-01`"
+        ]
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(&path, config(r#","challenge":"tls-alpn-01""#)).unwrap();
+    assert!(
+        check(CheckInput::Config { path, expect: None }).is_ok(),
+        "TLS-ALPN-01 is answered on the HTTPS listener"
+    );
+}
+
+#[test]
 fn an_include_cycle_is_rejected() {
     let errors = check_json_with(
         &site(r#"[{"include":"@dir@/one.json"}]"#),
