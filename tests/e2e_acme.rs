@@ -31,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use support::clients::{h1_tls_get, served_chain};
 use support::{PATIENCE, Reserved};
 
@@ -1500,6 +1500,128 @@ fn a_rate_limited_order_is_retried_when_the_ca_says() {
     let proxy = proxy_of(&ca, state.path(), None);
     proxy.wait_log("urn:ietf:params:acme:error:rateLimited");
     proxy.wait_log("retrying in 7200s");
+}
+
+/// RFC 8555 §7.4: an order still processing is fetched again "after the time given in the
+/// Retry-After header field", however long that is.
+#[test]
+fn an_order_is_fetched_again_no_sooner_than_a_long_retry_after() {
+    let issuing = Duration::from_secs(11);
+    let ca = ScriptedCa::start(
+        "a.test",
+        Script {
+            issuing,
+            ..Script::default()
+        },
+    );
+    let state = tempfile::tempdir().unwrap();
+    let proxy = proxy_of(&ca, state.path(), None);
+    let deadline = Instant::now() + issuing + PATIENCE;
+    while ca.log().orders.first().is_none_or(|o| o.fetched.is_empty()) {
+        assert!(
+            Instant::now() < deadline,
+            "the order was never fetched again"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let log = ca.log();
+    let order = &log.orders[0];
+    let first = order.fetched[0].duration_since(order.finalized.unwrap());
+    assert!(
+        first >= issuing,
+        "the order was fetched {first:?} after finalize, with Retry-After {issuing:?}"
+    );
+    drop(log);
+    ca.wait_served(&proxy, 1);
+}
+
+/// RFC 9110 §10.2.3: Retry-After is a number of seconds or an HTTP-date, and RFC 8555 §6.6 and
+/// §7.4 use both forms alike: a processing order is fetched again no sooner than the date, and
+/// a rateLimited order is retried at it.
+#[test]
+fn a_retry_after_given_as_a_date_is_followed() {
+    let ca = ScriptedCa::start(
+        "a.test",
+        Script {
+            issuing: Duration::from_secs(3),
+            retry_after: Some(http_date(SystemTime::now() + Duration::from_secs(6))),
+            ..Script::default()
+        },
+    );
+    let state = tempfile::tempdir().unwrap();
+    let proxy = proxy_of(&ca, state.path(), None);
+    ca.wait_served(&proxy, 1);
+    let log = ca.log();
+    let order = &log.orders[0];
+    let first = order.fetched[0].duration_since(order.finalized.unwrap());
+    assert!(
+        first >= Duration::from_secs(2),
+        "the order was fetched {first:?} after finalize, with a Retry-After date at least 2s on"
+    );
+    drop(log);
+    drop(proxy);
+
+    let ca = ScriptedCa::start(
+        "a.test",
+        Script {
+            order_refusals: vec![Refusal {
+                status: "429 Too Many Requests",
+                fields: format!(
+                    "retry-after: {}\r\n",
+                    http_date(SystemTime::now() + Duration::from_secs(7200))
+                ),
+                kind: "urn:ietf:params:acme:error:rateLimited",
+                nonce: None,
+            }],
+            ..Script::default()
+        },
+    );
+    let state = tempfile::tempdir().unwrap();
+    let proxy = proxy_of(&ca, state.path(), None);
+    proxy.wait_log("retrying in ");
+    let line = proxy
+        .logged
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|l| l.contains("retrying in "))
+        .cloned()
+        .unwrap();
+    let wait: u64 = line
+        .rsplit("retrying in ")
+        .next()
+        .and_then(|w| w.strip_suffix('s'))
+        .and_then(|w| w.parse().ok())
+        .unwrap_or_else(|| panic!("{line}"));
+    assert!((7000..=7200).contains(&wait), "{line}");
+}
+
+/// An IMF-fixdate (RFC 9110 §5.6.7).
+fn http_date(at: SystemTime) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let secs = at.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let time = secs.rem_euclid(86_400);
+    format!(
+        "{}, {day:02} {} {year} {:02}:{:02}:{:02} GMT",
+        DAYS[days.rem_euclid(7) as usize],
+        MONTHS[month as usize - 1],
+        time / 3600,
+        time / 60 % 60,
+        time % 60
+    )
 }
 
 /// RFC 8555 §8.3: the token is answered at /.well-known/acme-challenge/<token> on the http
