@@ -1014,7 +1014,8 @@
       checks = import ./examples {
         inherit pkgs lib nixpkgs;
         module = self.nixosModules.default;
-        package = self'.packages.default;
+        # `upstreamer check` behaves the same in a plain build.
+        package = self'.legacyPackages.plain.upstreamer;
         packages = self.packages;
       };
     };

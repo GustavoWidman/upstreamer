@@ -1,5 +1,7 @@
-# NixOS VM tests: each boots services.upstreamer with the real package and checks what a host
-# serves. They need KVM; build one with `nix build .#checks.x86_64-linux.vm-<name>`.
+# NixOS VM tests: each boots services.upstreamer and checks what a host serves. The proxy is the
+# plain build (legacyPackages.plain): the same program, compiled without profile guidance or
+# link-time optimisation. They need KVM; build one with
+# `nix build .#checks.x86_64-linux.vm-<name>`.
 #
 # - vm-acme: certificates from a test ACME server (pebble, DNS-01): the answer before the first
 #   issuance, the switch to the issued chain, renewal under a live keep-alive connection, a
@@ -20,11 +22,20 @@
 { self, ... }:
 {
   perSystem =
-    { pkgs, lib, ... }:
+    {
+      pkgs,
+      lib,
+      self',
+      ...
+    }:
     let
+      package = self'.legacyPackages.plain.upstreamer;
       args = {
-        inherit pkgs lib;
-        module = self.nixosModules.default;
+        inherit pkgs lib package;
+        module = {
+          imports = [ self.nixosModules.default ];
+          services.upstreamer.package = lib.mkDefault package;
+        };
         tls = import ./tls.nix { inherit pkgs; };
       };
       test = file: pkgs.testers.runNixOSTest (import file args);
