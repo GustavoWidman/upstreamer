@@ -21,16 +21,6 @@ const EXCLUDED: &[(&str, &str)] = &[
          is absent, whatever the QUIC version; quinn validates them as usual",
     ),
     (
-        "MUST send H3_MESSAGE_ERROR if a pseudo-header is duplicated [HTTP/3 4.3.1]",
-        "h3 0.0.8 keeps the last of a repeated pseudo-header (RFC 9114 section 4.3.1: \
-         malformed)",
-    ),
-    (
-        "MUST send H3_MESSAGE_ERROR if pseudo-header fields exist after fields [HTTP/3 4.3]",
-        "h3 0.0.8 does not check the order of pseudo-headers and fields (RFC 9114 section \
-         4.3: malformed)",
-    ),
-    (
         "MUST send H3_FRAME_ERROR if a SETTINGS frame stops mid-parameter [HTTP/3 7.1]",
         "h3 0.0.8 closes the connection with H3_SETTINGS_ERROR",
     ),
