@@ -333,6 +333,25 @@ fn the_server_speaks_first_and_acknowledges_the_clients_settings() {
     assert!(client.sent().is_empty());
 }
 
+/// RFC 9218 2.1: "The value of SETTINGS_NO_RFC7540_PRIORITIES MUST be 0 or 1. Any value
+/// other than 0 or 1 MUST be treated as a connection error ... of type PROTOCOL_ERROR." This
+/// server sends the setting, and reads it as defined.
+#[test]
+fn no_rfc7540_priorities_is_0_or_1() {
+    for value in [0, 1] {
+        Client::new().ok(&settings(&[(frame::SETTINGS_NO_RFC7540_PRIORITIES, value)]));
+    }
+    for value in [2, u32::MAX] {
+        assert_eq!(
+            Client::new()
+                .feed(&settings(&[(frame::SETTINGS_NO_RFC7540_PRIORITIES, value)]))
+                .err(),
+            Some(Reason::Protocol),
+            "{value}"
+        );
+    }
+}
+
 #[test]
 fn a_request_is_decoded_into_a_head_and_answered_in_frames() {
     let mut client = Client::new();
