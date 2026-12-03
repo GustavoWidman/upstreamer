@@ -6,7 +6,7 @@
 //! resolved header ops) lands in [`Arena`], a recycled byte buffer cleared per request. The
 //! steady state allocates nothing.
 
-use crate::encode::EncodingSet;
+use crate::encode::{Encoding, EncodingSet};
 use crate::msg::{Known, RequestHead, ResponseHead, Status};
 use crate::plan::{ListenerKey, OriginId, RouteSlot, SiteId, VarId};
 use smallvec::SmallVec;
@@ -91,6 +91,9 @@ pub(crate) struct PendingOp {
 pub(crate) struct Pending {
     pub ops: SmallVec<[PendingOp; 8]>,
     pub encode: EncodingSet,
+    /// The coding of the compressed representation the client revalidates, whose suffix
+    /// came off its If-None-Match: a 304 names that representation.
+    pub revalidates: Option<Encoding>,
 }
 
 /// Set when the request entered error handling; read by `{err.*}` and by `files` (which
@@ -190,6 +193,7 @@ impl Exchange {
         self.arena.clear();
         self.pending.ops.clear();
         self.pending.encode = EncodingSet::default();
+        self.pending.revalidates = None;
         self.error = None;
         self.route = RouteSlot(0);
         self.origin = None;
