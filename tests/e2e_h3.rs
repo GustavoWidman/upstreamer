@@ -140,14 +140,22 @@ impl H3 {
             .send_request(request)
             .await
             .map_err(|e| e.to_string())?;
+        let mut sent = Ok(());
         for chunk in body.unwrap_or_default().chunks(64 * 1024) {
-            stream
-                .send_data(Bytes::copy_from_slice(chunk))
-                .await
-                .map_err(|e| e.to_string())?;
+            sent = stream.send_data(Bytes::copy_from_slice(chunk)).await;
+            if sent.is_err() {
+                break;
+            }
         }
-        stream.finish().await.map_err(|e| e.to_string())?;
-        let response = stream.recv_response().await.map_err(|e| e.to_string())?;
+        if sent.is_ok() {
+            sent = stream.finish().await;
+        }
+        // RFC 9114 section 4.1: a server may answer before the request is complete and stop
+        // reading it, and a client must not discard a complete response for that.
+        let response = match sent {
+            Ok(()) => stream.recv_response().await.map_err(|e| e.to_string())?,
+            Err(cut) => stream.recv_response().await.map_err(|_| cut.to_string())?,
+        };
         let mut body = Vec::new();
         while let Some(mut data) = stream.recv_data().await.map_err(|e| e.to_string())? {
             body.extend_from_slice(&data.copy_to_bytes(data.remaining()));
