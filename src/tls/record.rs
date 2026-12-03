@@ -810,6 +810,41 @@ mod tests {
     use rustls::crypto::aws_lc_rs::cipher_suite::*;
 
     #[test]
+    fn a_key_update_precedes_the_record_that_would_reach_the_sealing_limit() {
+        let records = |tx: &BytesMut| {
+            let mut rest = &tx[..];
+            let mut count = 0;
+            while let Ok(Some(len)) = record_len(rest) {
+                rest = &rest[len..];
+                count += 1;
+            }
+            count
+        };
+        let data = [IoSlice::new(b"a")];
+
+        let mut tls13 = connect(TLS13_AES_128_GCM_SHA256).session;
+        tls13.seal.seq = tls13.seal_limit - 2;
+        let mut tx = BytesMut::with_capacity(1024);
+        tls13.seal(&mut tx, &data, 0).unwrap();
+        assert_eq!(records(&tx), 1, "the last record the key may seal");
+        tls13.seal(&mut tx, &data, 0).unwrap();
+        assert_eq!(
+            records(&tx),
+            3,
+            "a KeyUpdate, then the record under the new key"
+        );
+        assert_eq!(tls13.seal.seq, 1, "the new key has sealed one record");
+
+        let mut tls12 = connect(TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256).session;
+        tls12.seal.seq = tls12.seal_limit - 1;
+        let mut tx = BytesMut::with_capacity(1024);
+        assert!(
+            tls12.seal(&mut tx, &data, 0).is_err(),
+            "TLS 1.2 has no key update: the connection ends a record short of the limit"
+        );
+    }
+
+    #[test]
     fn a_tls12_record_whose_version_changed_does_not_open() {
         for suite in [
             TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
