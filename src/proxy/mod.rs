@@ -619,10 +619,12 @@ impl UpstreamConn {
 }
 
 /// An HTTP/1.1 request, of any method (RFC 9110 §7.8), with `Connection: upgrade` and an
-/// Upgrade field.
+/// Upgrade field, outside error handling: an error route answers with the error, never with a
+/// tunnel.
 fn wants_upgrade(ex: &Exchange) -> bool {
     let fields = &ex.req.fields;
-    ex.conn.proto == Proto::H1
+    ex.error.is_none()
+        && ex.conn.proto == Proto::H1
         && ex.req.version == Version::Http11
         && fields.get(Known::Upgrade).is_some_and(|v| !v.is_empty())
         && fields.has_token(Known::Connection, b"upgrade")

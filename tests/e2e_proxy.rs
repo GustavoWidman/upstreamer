@@ -849,6 +849,34 @@ fn a_connection_the_origin_closed_while_idle_is_not_used() {
     }
 }
 
+/// An error route answers with the error. A request that asked to upgrade reaches the error
+/// route's origin without the upgrade fields, so that origin cannot open a tunnel in place of
+/// the error page.
+#[test]
+fn an_error_route_proxies_an_upgrade_request_without_the_upgrade() {
+    let error_pages = Origin::answering(|request| ok(&request.head));
+    let proxy = Proxy::start(json!([{
+        "name": "test",
+        "hosts": ["*"],
+        "routes": [{ "proxy": format!("http://{}", closed_addr()) }],
+        "errors": [{ "status": [502], "routes": [{ "proxy": error_pages.url() }] }],
+    }]));
+    let mut client = proxy.client();
+    let error_page = client.roundtrip(
+        "GET /chat HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    );
+    let seen = error_page.text().to_ascii_lowercase();
+    assert!(
+        seen.starts_with("get /chat http/1.1\r\n"),
+        "the error route proxies: {seen}"
+    );
+    assert!(
+        !seen.contains("upgrade"),
+        "without the upgrade, the error origin cannot grant it: {seen}"
+    );
+}
+
 #[test]
 fn upstream_failures_go_through_the_error_routes() {
     let silent = Origin::start(|stream, _| {
