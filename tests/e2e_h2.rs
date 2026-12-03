@@ -901,8 +901,10 @@ fn h1_and_h2_differences(table: &str) -> (usize, Vec<String>) {
         let mut req = http::Request::builder()
             .method(method)
             .uri(format!("https://{host}{target}"));
+        // The value without the whitespace around it, which is no part of it over HTTP/1.1
+        // (RFC 9112 §5) and makes an HTTP/2 request malformed (RFC 9113 §8.2.1).
         for (n, v) in &headers {
-            req = req.header(n.as_str(), v.as_str());
+            req = req.header(n.as_str(), v.trim_matches([' ', '\t']));
         }
         let got = rt.block_on(h2.fetch(req.body(()).unwrap(), b""));
         sent += 1;
