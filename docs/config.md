@@ -533,7 +533,7 @@ tls.acme = { email = "ops@example.com" }
 |---|---|---|
 | `tls.acme.email` | required | the contact address of the ACME account |
 | `tls.acme.directory` | Let's Encrypt production | the CA's directory URL |
-| `tls.acme.challenge` | `"http-01"` | `"http-01"`: the CA fetches a token over plain HTTP on port 80, which the proxy answers before routing. `"tls-alpn-01"`: the CA connects to the HTTPS port and the proxy offers a validation certificate for the `acme-tls/1` protocol |
+| `tls.acme.challenge` | `"http-01"` | `"http-01"`: the CA fetches a token over plain HTTP on port 80, which the proxy answers before routing on the `listen.http` addresses (so `check` rejects it when there are none). `"tls-alpn-01"`: the CA connects to the HTTPS port and the proxy offers a validation certificate for the `acme-tls/1` protocol |
 | `acme.stateDirectory` | `/var/lib/upstreamer` | where the account key and the issued certificates are kept; the process must be able to write it |
 
 The process runs an ACME client (RFC 8555): it creates an account, orders a certificate for the
