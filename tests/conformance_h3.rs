@@ -229,11 +229,13 @@ async fn connection_specific_fields_of_an_origin_stay_off_h3_responses() {
     assert_eq!(head.headers["x-mixed-case"], "kept");
 }
 
-/// Appends `n` as a QUIC variable-length integer, `n` below 2^14 (RFC 9000 section 16).
+/// Appends `n` as a QUIC variable-length integer (RFC 9000 section 16).
 fn varint(n: u64, out: &mut Vec<u8>) {
     match n {
         0..64 => out.push(n as u8),
-        _ => out.extend_from_slice(&(n as u16 | 0x4000).to_be_bytes()),
+        64..16_384 => out.extend_from_slice(&(n as u16 | 0x4000).to_be_bytes()),
+        16_384..1_073_741_824 => out.extend_from_slice(&(n as u32 | 0x8000_0000).to_be_bytes()),
+        _ => out.extend_from_slice(&(n | 0xc000_0000_0000_0000).to_be_bytes()),
     }
 }
 
@@ -422,6 +424,65 @@ async fn an_http2_frame_type_closes_the_connection_with_h3_frame_unexpected() {
         matches!(&closed, quinn::ConnectionError::ApplicationClosed(close) if close.error_code == 0x105u32.into()),
         "closed with H3_FRAME_UNEXPECTED: {closed}"
     );
+}
+
+/// A frame its stream may not carry is refused for its type however long it is declared, as
+/// it is within the limit; only a frame the stream may carry is refused for being longer than
+/// the proxy holds (RFC 9114 sections 6.2.1, 7.2.2, 7.2.4 and 7.2.5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frame_out_of_place_is_refused_for_its_type_however_long() {
+    // H3_FRAME_UNEXPECTED, H3_EXCESSIVE_LOAD and H3_MISSING_SETTINGS (RFC 9114 section 8.1).
+    const UNEXPECTED: u32 = 0x105;
+    const EXCESSIVE_LOAD: u32 = 0x107;
+    const MISSING_SETTINGS: u32 = 0x10a;
+    let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]), json!({}));
+    // Declared longer than the 32 KiB a request stream holds (limits.maxHeadBytes) and the
+    // 1 MiB the control stream holds.
+    let long = |ty: u64| {
+        let mut frame = Vec::new();
+        varint(ty, &mut frame);
+        varint(2 << 20, &mut frame);
+        frame
+    };
+    // A request stream; the control stream's type with an empty SETTINGS frame; the type alone.
+    let request = None;
+    let control = Some(&[0x00, 0x04, 0x00][..]);
+    let unsettled = Some(&[0x00][..]);
+    let cases = [
+        (request, 0x04, UNEXPECTED),         // SETTINGS, section 7.2.4
+        (request, 0x05, UNEXPECTED),         // PUSH_PROMISE, section 7.2.5
+        (control, 0x01, UNEXPECTED),         // HEADERS, section 7.2.2
+        (control, 0x05, UNEXPECTED),         // PUSH_PROMISE, section 7.2.5
+        (control, 0x04, UNEXPECTED),         // a second SETTINGS, section 7.2.4
+        (unsettled, 0x01, MISSING_SETTINGS), // HEADERS ahead of SETTINGS, section 6.2.1
+        (control, 0x07, EXCESSIVE_LOAD),     // GOAWAY, which the control stream carries
+    ];
+    for (opening, ty, code) in cases {
+        let quic = client(false)
+            .connect(port.addr, HOST)
+            .unwrap()
+            .await
+            .unwrap();
+        let (mut send, _recv) = match opening {
+            Some(opening) => {
+                let mut send = quic.open_uni().await.unwrap();
+                send.write_all(opening).await.unwrap();
+                (send, None)
+            }
+            None => {
+                let (send, recv) = quic.open_bi().await.unwrap();
+                (send, Some(recv))
+            }
+        };
+        send.write_all(&long(ty)).await.unwrap();
+        let closed = tokio::time::timeout(PATIENCE, quic.closed())
+            .await
+            .expect("closed");
+        assert!(
+            matches!(&closed, quinn::ConnectionError::ApplicationClosed(close) if close.error_code == code.into()),
+            "frame type {ty:#x} after {opening:02x?} closes with {code:#x}: {closed}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
