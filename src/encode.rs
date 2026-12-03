@@ -152,28 +152,31 @@ fn negotiated(set: EncodingSet, req: &RequestHead) -> Option<Encoding> {
 /// file server nor an origin knows. A strong If-None-Match ending in the suffix of the coding
 /// this request negotiates goes to them as the tag they gave, `"<tag>"`, so a revalidation of
 /// the compressed answer can still end in 304. Only the field's last tag is looked at, as Caddy
-/// does.
-pub(crate) fn strip_etag_suffix(set: EncodingSet, req: &mut RequestHead) {
-    let Some(value) = req.fields.get(Known::IfNoneMatch) else {
-        return;
-    };
+/// does. Returns the coding whose suffix came off: the client holds that coding's
+/// representation, which a 304 then names ([`revalidated`]).
+pub(crate) fn strip_etag_suffix(set: EncodingSet, req: &mut RequestHead) -> Option<Encoding> {
+    let value = req.fields.get(Known::IfNoneMatch)?;
     if value.starts_with(b"W/") || set.is_empty() {
-        return;
+        return None;
     }
-    let Some(encoding) = negotiated(set, req) else {
-        return;
-    };
-    let Some(tag) = value
+    let encoding = negotiated(set, req)?;
+    let tag = value
         .strip_suffix(b"\"")
         .and_then(|v| v.strip_suffix(encoding.token()))
-        .and_then(|v| v.strip_suffix(b"-"))
-    else {
-        return;
-    };
+        .and_then(|v| v.strip_suffix(b"-"))?;
     let mut stripped: SmallVec<[u8; 96]> = SmallVec::new();
     stripped.extend_from_slice(tag);
     stripped.push(b'"');
     req.fields.set_known(Known::IfNoneMatch, &stripped);
+    Some(encoding)
+}
+
+/// Makes a 304 name the compressed representation the client revalidated, as a 200 would
+/// have: the handler's ETag with the coding's suffix, and `Vary: Accept-Encoding` (RFC 9110
+/// §15.4.5).
+pub(crate) fn revalidated(encoding: Encoding, head: &mut ResponseHead) {
+    suffix_etag(encoding, head);
+    head.vary_accept_encoding = true;
 }
 
 /// Whether a Content-Type names a media type worth compressing: text (except event streams,
@@ -285,6 +288,19 @@ fn encoded_head(encoding: Encoding, head: &mut ResponseHead) {
     head.fields
         .set_known(Known::ContentEncoding, encoding.token());
     head.fields.remove_known(Known::ContentLength);
+    suffix_etag(encoding, head);
+    // Byte ranges would address the identity representation, not the encoded bytes sent.
+    let fields = &mut head.fields;
+    for field in fields.table.iter_mut().filter(|f| f.live) {
+        if field.tag == Known::Other && field.name.get(&fields.buf) == b"accept-ranges" {
+            field.live = false;
+        }
+    }
+    head.vary_accept_encoding = true;
+}
+
+/// A strong ETag `"<tag>"` becomes `"<tag>-<coding>"`.
+fn suffix_etag(encoding: Encoding, head: &mut ResponseHead) {
     if let Some(etag) = head.fields.get(Known::ETag)
         && let Some(tag) = etag.strip_suffix(b"\"")
         && !etag.starts_with(b"W/")
@@ -296,14 +312,6 @@ fn encoded_head(encoding: Encoding, head: &mut ResponseHead) {
         suffixed.push(b'"');
         head.fields.set_known(Known::ETag, &suffixed);
     }
-    // Byte ranges would address the identity representation, not the encoded bytes sent.
-    let fields = &mut head.fields;
-    for field in fields.table.iter_mut().filter(|f| f.live) {
-        if field.tag == Known::Other && field.name.get(&fields.buf) == b"accept-ranges" {
-            field.live = false;
-        }
-    }
-    head.vary_accept_encoding = true;
 }
 
 /// Idle compressors kept per core and per coding. Bounds the memory a burst of compressed

@@ -75,7 +75,7 @@ pub(crate) async fn handle(
         };
         route::run(plan, site, ex, &mut fx)
     };
-    encode::strip_etag_suffix(ex.pending.encode, &mut ex.req);
+    ex.pending.revalidates = encode::strip_etag_suffix(ex.pending.encode, &mut ex.req);
 
     let from_files = matches!(outcome, Outcome::Files { .. });
     let mut resp = match answer(core, snap, outcome, ex, body, &mut log).await {
@@ -216,7 +216,8 @@ fn redirect(ex: &mut Exchange, status: Status, location: ASpan) -> Result<Respon
 /// 2. pending step ops in step order (the error route's alone when one answered),
 /// 3. `Retry-After` on a 429 or 503 this proxy refused itself (a `limit` step, a pool with no
 ///    origin to pick), unless an op set one,
-/// 4. a 304 loses Content-Type (RFC 9110 §15.4.5), whoever set it,
+/// 4. a 304 loses Content-Type (RFC 9110 §15.4.5), whoever set it, and names the compressed
+///    representation the client revalidated, when its If-None-Match had a coding's suffix,
 /// 5. dynamic compression, decided from the head as the ops left it and the representation's
 ///    length, which an origin's answer to a HEAD declares,
 /// 6. `Vary: Accept-Encoding` if another Accept-Encoding could have changed the answer (a
@@ -256,6 +257,9 @@ pub(crate) fn finalize(site: &SitePlan, ex: &mut Exchange, resp: &mut Response) 
 
     if resp.head.status == Status::NOT_MODIFIED {
         fields.remove_known(Known::ContentType);
+        if let Some(encoding) = ex.pending.revalidates {
+            encode::revalidated(encoding, &mut resp.head);
+        }
     }
 
     let len = representation_length(ex.req.method, resp);
