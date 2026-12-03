@@ -9,7 +9,8 @@
 //!   (some origins normalise underscores, and would frame the body differently).
 //! - obs-fold, bare CR, bare LF, whitespace before the colon, control bytes in values.
 //! - HTTP/1.1 requests without exactly one Host, or with a Host that is not an authority.
-//! - Head over `max_head_bytes` (431), more than `max_header_fields` fields (431).
+//! - Head over `max_head_bytes` (431; 414 when the request line does not end within it, 501
+//!   when the method does not), more than `max_header_fields` fields (431).
 //! - Chunk sizes over 16 hex digits, chunk extensions over 4 KiB, trailers over 32 KiB, and
 //!   bare CR, bare LF or control bytes anywhere in chunk framing.
 //!
@@ -71,10 +72,14 @@ pub(crate) struct ResponseExtra {
 pub(crate) enum ParseError {
     Malformed,
     HeadTooLarge,
+    /// A request line longer than `max_head_bytes` (414).
+    UriTooLong,
     TooManyFields,
     Smuggling,
     BadPath,
     UnsupportedVersion,
+    /// A method, transfer coding or request form this server does not implement (501).
+    NotImplemented,
 }
 
 impl ParseError {
@@ -84,7 +89,9 @@ impl ParseError {
                 Status::BAD_REQUEST
             }
             ParseError::HeadTooLarge | ParseError::TooManyFields => Status::HEADER_FIELDS_TOO_LARGE,
+            ParseError::UriTooLong => Status::URI_TOO_LONG,
             ParseError::UnsupportedVersion => Status::HTTP_VERSION_NOT_SUPPORTED,
+            ParseError::NotImplemented => Status::NOT_IMPLEMENTED,
         }
     }
 
@@ -133,6 +140,22 @@ fn head_len(
         httparse::Status::Complete(n) => Ok(Some(n)),
         httparse::Status::Partial if buf.len() >= max => Err(ParseError::HeadTooLarge),
         httparse::Status::Partial => Ok(None),
+    }
+}
+
+/// What a request head over `max_head_bytes` is refused for (RFC 9112 §3): a request line that
+/// does not end within the cap holds a target (414) or, with no space yet, a method (501)
+/// longer than this server parses; otherwise the fields are too large (431).
+fn oversized_request(buf: &[u8], limits: &Limits) -> ParseError {
+    let head = &buf[..buf.len().min(limits.max_head_bytes as usize)];
+    let Some(start) = head.iter().position(|&b| b != b'\r' && b != b'\n') else {
+        return ParseError::HeadTooLarge;
+    };
+    let line = &head[start..];
+    match (memchr::memchr(b'\n', line), memchr::memchr(b' ', line)) {
+        (Some(_), _) => ParseError::HeadTooLarge,
+        (None, Some(_)) => ParseError::UriTooLong,
+        (None, None) => ParseError::NotImplemented,
     }
 }
 
@@ -274,7 +297,9 @@ pub(crate) fn parse_request(
     let status = httparse::ParserConfig::default()
         .parse_request_with_uninit_headers(&mut req, buf, &mut slots[..slot_count(limits)])
         .map_err(|e| ParseError::from_httparse(e, buf))?;
-    let Some(head_len) = head_len(status, buf, limits)? else {
+    let Some(head_len) =
+        head_len(status, buf, limits).map_err(|_| oversized_request(buf, limits))?
+    else {
         return Ok(Parsed::Partial);
     };
     crlf_only(&buf[..head_len])?;
