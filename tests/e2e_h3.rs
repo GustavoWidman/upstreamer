@@ -10,19 +10,10 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
+use support::clients::reserve_udp;
 use support::{Origin, Proxy, Reserved, ok, payload, sha256};
 
 const HOST: &str = "h3.test";
-
-/// A port free for TCP and UDP on loopback, held for TCP while the value lives.
-fn reserve() -> Reserved {
-    loop {
-        let port = Reserved::new();
-        if std::net::UdpSocket::bind(port.addr).is_ok() {
-            return port;
-        }
-    }
-}
 
 /// A TLS site for `host` on `addr` with its own (missing) certificate files.
 fn tls_site(host: &str, addr: SocketAddr, http3: bool, routes: Value) -> Value {
@@ -42,7 +33,7 @@ fn tls_site(host: &str, addr: SocketAddr, http3: bool, routes: Value) -> Value {
 
 /// The proxy serving one HTTP/3 site made of `routes`.
 fn h3_proxy(routes: Value) -> (Proxy, Reserved) {
-    let port = reserve();
+    let port = reserve_udp();
     let proxy = Proxy::start(json!([tls_site(HOST, port.addr, true, routes)]));
     (proxy, port)
 }
@@ -329,6 +320,27 @@ fn url(addr: SocketAddr, path: &str) -> String {
     format!("https://{HOST}:{}{path}", addr.port())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_udp_port_reserved_for_the_proxy_goes_to_no_other_socket() {
+    let port = reserve_udp();
+    assert!(
+        std::net::UdpSocket::bind(port.addr).is_err(),
+        "another socket was given the UDP port reserved for the proxy"
+    );
+    let _proxy = Proxy::start(json!([tls_site(
+        HOST,
+        port.addr,
+        true,
+        json!([{ "respond": { "body": "held" } }]),
+    )]));
+    let mut h3 = H3::connect(port.addr).await;
+    assert_eq!(
+        h3.get("/").await.body,
+        b"held",
+        "the proxy answers on the port while it is held"
+    );
+}
+
 #[test]
 fn curl_gets_and_moves_a_megabyte_both_ways_over_h3() {
     let blob = Arc::new(payload(1 << 20));
@@ -376,7 +388,7 @@ fn curl_gets_and_moves_a_megabyte_both_ways_over_h3() {
 
 #[test]
 fn alt_svc_on_tls_responses_of_http3_sites_only() {
-    let (on, off) = (reserve(), reserve());
+    let (on, off) = (reserve_udp(), reserve_udp());
     let _proxy = Proxy::start(json!([
         tls_site(
             HOST,
@@ -427,7 +439,7 @@ fn alt_svc_on_tls_responses_of_http3_sites_only() {
 #[test]
 fn each_address_of_an_http3_site_advertises_its_own_port() {
     use std::io::{Read, Write};
-    let (first, second) = (reserve(), reserve());
+    let (first, second) = (reserve_udp(), reserve_udp());
     let mut site = tls_site(
         HOST,
         first.addr,
@@ -642,7 +654,7 @@ async fn many_connections_with_many_streams_each() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reload_under_load_loses_no_request() {
-    let port = reserve();
+    let port = reserve_udp();
     let addr = port.addr;
     let sites = move |generation: u32| {
         json!([tls_site(
@@ -734,7 +746,7 @@ async fn drain_sends_goaway_and_finishes_open_requests() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_body_left_unread_while_more_is_coming_leaves_the_core_serving() {
-    let port = reserve();
+    let port = reserve_udp();
     let routes = json!([{ "respond": { "body": "routed" } }]);
     let _proxy = Proxy::start_with(
         json!([tls_site(HOST, port.addr, true, routes)]),
@@ -785,7 +797,7 @@ async fn an_authority_with_userinfo_is_refused_before_it_picks_a_site() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_head_of_more_fields_than_a_header_map_holds_is_refused() {
-    let port = reserve();
+    let port = reserve_udp();
     let routes = json!([{ "respond": { "body": "routed" } }]);
     let _proxy = Proxy::start_with(
         json!([tls_site(HOST, port.addr, true, routes)]),
@@ -862,7 +874,7 @@ async fn a_head_frame_longer_than_any_head_is_refused_unread() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_head_frame_longer_than_max_head_bytes_draws_431_before_its_payload() {
-    let port = reserve();
+    let port = reserve_udp();
     let routes = json!([{ "respond": { "body": "routed" } }]);
     let _proxy = Proxy::start_with(
         json!([tls_site(HOST, port.addr, true, routes)]),

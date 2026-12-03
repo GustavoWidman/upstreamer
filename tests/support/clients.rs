@@ -12,14 +12,35 @@ use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// A loopback port free for TCP and UDP, held for TCP while the value lives.
+/// A loopback port held for TCP and for UDP while the value lives, that the proxy can bind for
+/// both. A UDP port that was merely free a moment ago could go to a socket of a test running
+/// alongside (a QUIC client's) before the proxy binds it, and the proxy would exit at startup.
+/// A socket bound to the port on the wildcard address with SO_REUSEPORT holds it: no other
+/// socket is given the port, the proxy still binds it on 127.0.0.1, and datagrams to 127.0.0.1
+/// go to the proxy's sockets, whose address is the closer match, never to this one.
 pub fn reserve_udp() -> Reserved {
     loop {
-        let port = Reserved::new();
-        if std::net::UdpSocket::bind(port.addr).is_ok() {
+        let mut port = Reserved::new();
+        let any = SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, port.addr.port()));
+        let Ok(hold) = reusable_udp(any) else {
+            continue;
+        };
+        // On macOS a socket already bound to 127.0.0.1 does not keep the hold from binding.
+        if reusable_udp(port.addr).is_ok() {
+            port.udp = Some(hold);
             return port;
         }
     }
+}
+
+/// A UDP socket bound to `addr` with SO_REUSEADDR and SO_REUSEPORT, as the proxy binds its own.
+fn reusable_udp(addr: SocketAddr) -> io::Result<socket2::Socket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_reuse_address(true)?;
+    socket.set_reuse_port(true)?;
+    socket.bind(&addr.into())?;
+    Ok(socket)
 }
 
 /// The certificate chain `addr` serves for `host`, from a full TLS handshake.
