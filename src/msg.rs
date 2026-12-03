@@ -732,8 +732,9 @@ impl RequestHead {
     }
 
     /// The request line. `target` is origin-form (`/p?q`), absolute-form
-    /// (`http://host/p?q`, whose authority becomes the host) or `*`, whose path is `/`. The
-    /// path is cleaned into the buffer; the raw target is kept for forwarding.
+    /// (`http://host/p?q`, whose authority becomes the host) or, for OPTIONS only, `*`, whose
+    /// path is `/` (RFC 9112 §3.2.4, RFC 9113 §8.3.1). The path is cleaned into the buffer;
+    /// the raw target is kept for forwarding.
     pub fn set_line(
         &mut self,
         method: &[u8],
@@ -745,6 +746,9 @@ impl RequestHead {
         self.method_span = self.fields.copy(method);
         self.raw_target = self.fields.copy(target);
         let path_and_query = if target == b"*" {
+            if self.method != Method::Options {
+                return Err(BadPath);
+            }
             &b"/"[..]
         } else if target.first() == Some(&b'/') {
             target
