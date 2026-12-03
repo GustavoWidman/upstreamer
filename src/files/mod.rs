@@ -9,8 +9,9 @@
 //! - The file server never serves its own sidecars (`<f>.br`, `.zst`, `.gz` for the listed
 //!   encodings, `<f><etagSidecar>`, whenever `<f>` is a file): they 404 when requested
 //!   directly. A `.gz` with no file beside it is an ordinary file.
-//! - Only GET and HEAD (405 otherwise). HEAD gets the GET response's head and body; the
-//!   driver sends the head only, with the body's length as Content-Length.
+//! - Only GET and HEAD: 405 for any other method it knows, 501 for one it does not (RFC 9110
+//!   §9.1). HEAD gets the GET response's head and body; the driver sends the head only, with
+//!   the body's length as Content-Length.
 //! - Encoding: the client's Accept-Encoding (q-values honoured) intersected with
 //!   `precompressed` in config order, if the sidecar exists. Otherwise the identity body,
 //!   which the pipeline may compress dynamically for an `encode` set.
@@ -93,8 +94,12 @@ fn serve_with(
 ) -> Result<Response, Status> {
     let error = ex.error.map(|e| e.status);
     let method = ex.req.method;
-    if error.is_none() && !matches!(method, Method::Get | Method::Head) {
-        return Err(Status::new(405).expect("405 is a status code"));
+    if error.is_none() {
+        match method {
+            Method::Get | Method::Head => {}
+            Method::Other => return Err(Status::NOT_IMPLEMENTED),
+            _ => return Err(Status::new(405).expect("405 is a status code")),
+        }
     }
     let file = find(
         options,
@@ -1199,6 +1204,14 @@ mod tests {
             .unwrap_err();
             assert_eq!(err, 405, "{method}");
         }
+        let err = serve_in(
+            &site,
+            &tree.root(""),
+            &mut request("BREW", "/index.html", &[]),
+            &mut catalog,
+        )
+        .unwrap_err();
+        assert_eq!(err, 501, "a method it does not recognize");
     }
 
     #[test]
