@@ -38,7 +38,7 @@
 use super::frame::{self, Head, Reason};
 use super::hpack::{Decoder, Encoder};
 use super::wake::Ready;
-use crate::msg::{Field, Fields, Known, RequestHead, Status, Version};
+use crate::msg::{Field, Fields, Known, RequestHead, Status, Version, is_authority};
 use bytes::Bytes;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
@@ -1700,7 +1700,7 @@ impl<'a> HeadBuilder<'a> {
                 return;
             }
             // One Host, naming an authority, as on HTTP/1.1 (RFC 9112 3.2).
-            b"host" if self.host.is_some() || !authority(value) => {
+            b"host" if self.host.is_some() || !is_authority(value) => {
                 return self.reject(Status::BAD_REQUEST);
             }
             b"host" => self.host = Some(self.staged(value)),
@@ -1792,7 +1792,7 @@ impl<'a> HeadBuilder<'a> {
             .authority
             .filter(|(start, end)| start < end)
             .map(|(start, end)| &self.stage[start..end]);
-        if authority.is_some_and(|authority| !self::authority(authority)) {
+        if authority.is_some_and(|authority| !is_authority(authority)) {
             return Verdict::Respond(Status::BAD_REQUEST);
         }
         let host = self.host.map(|(start, end)| &self.stage[start..end]);
@@ -1810,12 +1810,4 @@ impl<'a> HeadBuilder<'a> {
             length: self.length,
         }
     }
-}
-
-/// Whether `value` consists of RFC 3986 authority characters (reg-name, IP literal, port),
-/// as the HTTP/1.1 parser requires of a Host.
-fn authority(value: &[u8]) -> bool {
-    value
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:[]%".contains(&b))
 }
