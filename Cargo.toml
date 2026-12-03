@@ -104,8 +104,11 @@ debug = "line-tables-only"
 # more flow-control credit, so a frame declared longer than the client sends grows the proxy's
 # memory without end. The copy refuses such a frame from its declared length and discards an
 # unknown one as it arrives. It also bounds a request's HEADERS frame by the field section limit
-# and answers a longer one with 431, where #366 allows at least 1 MiB and resets the stream.
-# Drop the copy for the first release that carries #366.
+# and answers a longer one with 431, where #366 allows at least 1 MiB and resets the stream,
+# copies a frame that arrives in pieces out of the packets it came in, and adds
+# `RequestResolver::poll_head` and `into_stream`, which src/proto/h3.rs uses to bound the wait
+# for a request head by the header timeout. Drop the copy once a release carries #366 and gives
+# a way to wait for a head that a timeout can cut off.
 h3 = { path = "vendor/h3" }
 # vendor/h3-quinn is the h3-quinn release in the lockfile with the fix from hyperium/h3#331,
 # merged upstream and not yet released: 0.0.10 panics when a request stream is stopped while a
