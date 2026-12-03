@@ -1,9 +1,11 @@
 name: fuzz
 
-# Every fuzz target under AddressSanitizer (fuzz/README.md). A pull request runs each one for
-# a minute from the committed seeds. The daily run fuzzes each one for 15 minutes from the
-# corpus earlier daily runs kept in the actions cache, minimizes it and keeps it. Either way
-# a crashing input fails the run and is uploaded as an artifact.
+# Every fuzz target under AddressSanitizer (fuzz/README.md). A pull request builds them all once
+# and runs each for 30 seconds from the committed seeds, as many at once as the runner has cores.
+# The daily run fuzzes each one for 15 minutes from the corpus earlier daily runs kept in the
+# actions cache, minimizes it and keeps it. Either way a crashing input fails the run and is
+# uploaded as an artifact. Both keep the compiled dependencies in the actions cache, and the
+# daily run's are the ones every pull request starts from.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -21,8 +23,41 @@ permissions:
   contents: read
 
 jobs:
-  fuzz:
+  smoke:
+    name: fuzz
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/nix
+        with:
+          builds: fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz -> target
+          shared-key: fuzz
+          # The nightly compiler comes from the flake's fenix.
+          key: ${{ hashFiles('flake.lock') }}
+      - name: Fuzz every target for 30 seconds
+        working-directory: fuzz
+        run: nix develop ..#fuzz --command ../.github/scripts/fuzz-smoke 30
+      - uses: ./.github/actions/nix/save
+        if: ${{ !cancelled() }}
+        with:
+          builds: fuzz
+      - name: Upload the crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-${{ github.run_id }}
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 30
+
+  daily:
     name: fuzz ${{ matrix.target }}
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -45,17 +80,17 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       DICT: ${{ matrix.dict }}
-      SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && 60 || 900 }}
-      DAILY: ${{ github.event_name != 'pull_request' }}
     steps:
       - uses: actions/checkout@v5
-      - uses: nixbuild/nix-quick-install-action@v34
+      - uses: ./.github/actions/nix
         with:
-          nix_conf: |
-            substituters = https://cache.nixos.org/ https://cache.r3dlust.com
-            trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= cache.r3dlust.com-1:Wdkf9mes2ued0P7C7CL3Jax1b4KPuJwQpM3h4G/Z+yI=
+          builds: fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz -> target
+          shared-key: fuzz
+          key: ${{ hashFiles('flake.lock') }}
       - name: Restore the corpus of earlier daily runs
-        if: env.DAILY == 'true'
         uses: actions/cache/restore@v4
         with:
           path: fuzz/corpus/${{ matrix.target }}
@@ -69,18 +104,21 @@ jobs:
         run: |
           mkdir -p "corpus/$TARGET"
           nix develop ..#fuzz --command cargo fuzz run "$TARGET" "corpus/$TARGET" "seeds/$TARGET" -- \
-            -dict="$DICT" -max_total_time="$SECONDS_PER_TARGET" -timeout=20 \
+            -dict="$DICT" -max_total_time=900 -timeout=20 \
             -rss_limit_mb=4096 -max_len=65536 -print_final_stats=1
       - name: Minimize the corpus
-        if: env.DAILY == 'true'
         working-directory: fuzz
         run: nix develop ..#fuzz --command cargo fuzz cmin "$TARGET" "corpus/$TARGET"
       - name: Keep the corpus
-        if: env.DAILY == 'true' && !cancelled()
+        if: ${{ !cancelled() }}
         uses: actions/cache/save@v4
         with:
           path: fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+      - uses: ./.github/actions/nix/save
+        if: ${{ !cancelled() && matrix.target == 'request' }}
+        with:
+          builds: fuzz
       - name: Upload the crashing input
         if: failure()
         uses: actions/upload-artifact@v7
