@@ -92,6 +92,7 @@ pub(crate) fn serve(core: Rc<Core>, mut io: Transport, info: ConnInfo) -> impl F
                     poll_idle(
                         cx,
                         &core,
+                        &io,
                         readable.as_mut(),
                         &mut watch,
                         drain.as_mut(),
@@ -186,6 +187,7 @@ async fn request(
 fn poll_idle(
     cx: &mut Context<'_>,
     core: &Core,
+    io: &Transport,
     readable: Pin<&mut impl Future<Output = io::Result<()>>>,
     watch: &mut Deadline,
     drain: Pin<&mut impl Future<Output = ()>>,
@@ -197,8 +199,18 @@ fn poll_idle(
     if let Poll::Ready(ready) = readable.poll(cx) {
         return Poll::Ready(ready.map_err(Close::Io));
     }
+    // Readiness can lag behind a request that has arrived: one already queued when the
+    // connection was accepted (listeners accept only once the client sent something), or one
+    // that came since the reactor last ran. So a shutdown asks the kernel before it closes.
+    let shut = || {
+        if io.input_pending() {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Ready(Err(Close::Shutdown))
+        }
+    };
     if core.closing_idle.get() {
-        return Poll::Ready(Err(Close::Shutdown));
+        return shut();
     }
     // Polled once per connection: the drain signal keeps this task's waker from then on, and
     // each later wait reads the flag above when it is woken. Polling it per wait would take
@@ -206,7 +218,7 @@ fn poll_idle(
     if !*drain_watched {
         *drain_watched = true;
         if drain.poll(cx).is_ready() {
-            return Poll::Ready(Err(Close::Shutdown));
+            return shut();
         }
     }
     watch.poll_expired(cx).map(|()| Err(Close::Timeout))
@@ -982,6 +994,62 @@ mod tests {
             assert_eq!(held(), 1, "the request waits for the rest of its head");
         });
         assert_eq!(held(), 0, "dropping the connection dropped the request");
+    }
+
+    #[test]
+    fn a_request_that_arrived_is_answered_while_idle_connections_close() {
+        use crate::exchange::{Proto, Scheme};
+        use crate::plan::{ListenerKey, ListenerKind};
+        use crate::runtime::Generation;
+        use crate::runtime::testing::{core, plan};
+
+        let listen = "127.0.0.1:8080".parse().unwrap();
+        let generation = Generation::standalone(plan(1, &[listen]), None, Default::default());
+        let info = ConnInfo {
+            remote: "192.0.2.1:5000".parse().unwrap(),
+            local_port: listen.port(),
+            scheme: Scheme::Http,
+            proto: Proto::H1,
+            listener: ListenerKey {
+                addr: listen,
+                kind: ListenerKind::Http,
+            },
+        };
+        let core = core(&generation);
+        // A stop: draining, keeping no connection open, idle connections closing.
+        core.draining.set(true);
+        core.keep_alive.set(false);
+        core.closing_idle.set(true);
+        let answered = block_on(async {
+            let (io, mut client) = pair();
+            // Queued before the connection's task first looks, as a listener that accepts only
+            // once the client sent something hands it over: the reactor has not yet seen the
+            // socket readable.
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+                .unwrap();
+            serve(core.clone(), io, info).await;
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).unwrap();
+            String::from_utf8_lossy(&got).into_owned()
+        });
+        assert!(
+            answered.starts_with("HTTP/1.1 200") && answered.contains("\r\nconnection: close\r\n"),
+            "a request that arrived before the connection closed is answered, and the \
+             connection closed: {answered:?}"
+        );
+
+        let nothing = block_on(async {
+            let (io, mut client) = pair();
+            serve(core.clone(), io, info).await;
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).unwrap();
+            got
+        });
+        assert!(
+            nothing.is_empty(),
+            "a connection with nothing sent closes at once"
+        );
     }
 
     #[test]
