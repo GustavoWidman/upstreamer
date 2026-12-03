@@ -1754,9 +1754,10 @@ impl<'a> HeadBuilder<'a> {
             self.fate = Fate::Malformed;
             return;
         }
-        // CONNECT has neither scheme nor path (RFC 9113 8.5), and no tunnel is offered.
+        // CONNECT has neither scheme nor path (RFC 9113 8.5), and no tunnel is offered: a
+        // method not implemented (RFC 9110 9.1).
         if method == b"CONNECT" {
-            return self.reject(Status::BAD_REQUEST);
+            return self.reject(Status::NOT_IMPLEMENTED);
         }
         let path = match self.path {
             Some((start, end)) if start < end && self.scheme => &self.stage[start..end],
