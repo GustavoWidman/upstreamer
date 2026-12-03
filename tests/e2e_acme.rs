@@ -278,11 +278,13 @@ fn pebble_bin() -> Option<PathBuf> {
         .find(|d| d.join("pebble").is_file() && d.join("pebble-challtestsrv").is_file())
 }
 
-fn free_port() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+/// `N` loopback addresses that were free a moment ago, for programs that bind their own. All
+/// are bound before any is released: one released before the next is chosen can be chosen again.
+fn free_ports<const N: usize>() -> [SocketAddr; N] {
+    let listeners: Vec<TcpListener> = (0..N)
+        .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    std::array::from_fn(|i| listeners[i].local_addr().unwrap())
 }
 
 impl Pebble {
@@ -316,8 +318,7 @@ impl Pebble {
         )
         .unwrap();
 
-        let (listen, management) = (free_port(), free_port());
-        let (dns, dns_management) = (free_port(), free_port());
+        let [listen, management, dns, dns_management] = free_ports();
         let config = json!({ "pebble": {
             "listenAddress": listen,
             "managementListenAddress": management,
