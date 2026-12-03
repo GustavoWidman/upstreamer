@@ -931,6 +931,55 @@ fn upstream_failures_go_through_the_error_routes() {
     assert_eq!(client.get("/nothing").status, 404, "all on one connection");
 }
 
+/// An origin that answers `GET /dated` with a Date of its own and anything else without one.
+fn dating_origin() -> Origin {
+    Origin::answering(|request| match request.line() {
+        "GET /dated HTTP/1.1" => {
+            b"HTTP/1.1 200 OK\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Length: 0\r\n\r\n"
+                .to_vec()
+        }
+        _ => b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    })
+}
+
+/// Whether `value` is an IMF-fixdate, as in `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn imf_fixdate(value: &str) -> bool {
+    let b = value.as_bytes();
+    b.len() == 29
+        && value.ends_with(" GMT")
+        && b[3] == b','
+        && [5, 6, 12, 13, 14, 15, 17, 18, 20, 21, 23, 24]
+            .iter()
+            .all(|&i| b[i].is_ascii_digit())
+}
+
+/// A gateway that forwards a response without a Date adds one, the time the response arrived
+/// (RFC 9110 §6.6.1); an origin's own Date passes as it was sent.
+#[test]
+fn a_response_without_a_date_is_forwarded_with_one() {
+    let origin = dating_origin();
+    let proxy = proxy_to(&origin);
+    let mut client = proxy.client();
+
+    let undated = client.get("/undated");
+    let dates: Vec<&str> = undated
+        .head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("date"))
+        .map(|(_, value)| value.trim())
+        .collect();
+    assert_eq!(dates.len(), 1, "one Date: {}", undated.head);
+    assert!(imf_fixdate(dates[0]), "an IMF-fixdate: {}", dates[0]);
+
+    let dated = client.get("/dated");
+    assert_eq!(
+        dated.header("date"),
+        Some("Sun, 06 Nov 1994 08:49:37 GMT"),
+        "the origin's Date is the origin's"
+    );
+}
+
 #[test]
 fn a_head_request_gets_the_head_only() {
     let origin = Origin::answering(|request| {
