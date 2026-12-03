@@ -353,7 +353,7 @@ async fn keep(plan: AcmePlan, challenges: Arc<Challenges>, issued: mpsc::Unbound
     }
 }
 
-/// Orders a certificate and writes it to the plan's files, key first.
+/// Orders a certificate and writes it to the plan's files, the key and the chain together.
 async fn obtain(
     http: &http::Client,
     plan: &AcmePlan,
@@ -361,11 +361,17 @@ async fn obtain(
 ) -> Result<(), order::Failure> {
     let key = account_key(&plan.account_key)?;
     let issued = order::issue(http, &key, plan, challenges).await?;
-    let write = |path: &std::path::Path, bytes: &[u8]| {
-        store::write_private(path, bytes).map_err(|e| format!("writing {}: {e}", path.display()))
-    };
-    write(&plan.key, issued.key_pem.as_bytes())?;
-    write(&plan.cert, &issued.chain_pem)?;
+    let files = [
+        (&*plan.key, issued.key_pem.as_bytes()),
+        (&*plan.cert, &issued.chain_pem[..]),
+    ];
+    store::write_private_all(&files).map_err(|e| {
+        format!(
+            "writing {} and {}: {e}",
+            plan.key.display(),
+            plan.cert.display()
+        )
+    })?;
     Ok(())
 }
 
