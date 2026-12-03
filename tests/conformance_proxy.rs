@@ -325,6 +325,33 @@ fn an_upgrade_in_an_http10_request_is_ignored() {
     assert!(values(&seen, "connection").is_empty(), "{seen}");
 }
 
+/// RFC 9113 §3.1 retires the "h2c" upgrade token. An origin that switched to it would carry
+/// the client's HTTP/2 requests on the tunnel, past the routes that chose the origin ("h2c
+/// smuggling"), so the gateway does not ask: the request reaches the origin as an ordinary
+/// one, without Upgrade or `Connection: upgrade`, and is answered as one.
+#[test]
+fn an_upgrade_to_h2c_is_not_forwarded() {
+    let origin = Origin::answering(|request| match request.header("upgrade") {
+        Some(protocol) if protocol.eq_ignore_ascii_case("h2c") => {
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"
+                .to_vec()
+        }
+        _ => ok(&request.head),
+    });
+    let proxy = Proxy::start(site(json!([{ "proxy": origin.url() }])));
+    for upgrade in ["h2c", "websocket, h2c"] {
+        let mut client = proxy.client();
+        let response = client.roundtrip(&format!(
+            "GET / HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: {upgrade}\r\n\
+             HTTP2-Settings: AAMAAABkAARAAAAAAAIAAAAA\r\n\r\n"
+        ));
+        assert_eq!(response.status, 200, "{upgrade}: {}", response.head);
+        let seen = response.text();
+        assert!(values(&seen, "upgrade").is_empty(), "{upgrade}: {seen}");
+        assert!(values(&seen, "connection").is_empty(), "{upgrade}: {seen}");
+    }
+}
+
 /// RFC 9112 §6.3: a body ends where its Content-Length says. Bytes an origin sends past it are
 /// not part of the response: they reach no client, and the connection that carried them is
 /// not used again, where they would read as the next answer.
