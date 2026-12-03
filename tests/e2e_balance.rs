@@ -209,6 +209,34 @@ fn an_active_check_takes_a_failing_origin_out_and_brings_it_back() {
 }
 
 #[test]
+fn an_origin_a_reload_stops_probing_comes_back_into_rotation() {
+    let a = probed("a", Arc::new(AtomicBool::new(false)));
+    let (b, _) = named("b");
+    let pool =
+        |health: Value| site(json!([{ "proxy": { "to": [a.url(), b.url()], "health": health } }]));
+    let probing = json!({ "active": {
+        "path": "/health", "interval": "200ms", "healthyAfter": 1, "unhealthyAfter": 1,
+    } });
+    let proxy = Proxy::start_with(pool(probing.clone()), json!({ "workers": 1 }));
+    let client = std::cell::RefCell::new(proxy.client());
+    let all_b = || (0..6).all(|_| client.borrow_mut().get("/").text() == "b");
+    eventually("the failing origin leaves the rotation", all_b);
+
+    proxy.rewrite_with(pool(probing), json!({ "workers": 1 }));
+    proxy.reload();
+    assert!(all_b(), "a reload that keeps the check keeps its verdict");
+
+    proxy.rewrite_with(
+        pool(json!({ "passive": { "maxFails": 3 } })),
+        json!({ "workers": 1 }),
+    );
+    proxy.reload();
+    eventually("an origin no check probes is in rotation again", || {
+        (0..4).any(|_| client.borrow_mut().get("/").text() == "a")
+    });
+}
+
+#[test]
 fn a_pool_with_no_origin_left_answers_503_with_retry_after_through_an_error_route() {
     let healthy = Arc::new(AtomicBool::new(false));
     let only = probed("only", healthy);
