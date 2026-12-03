@@ -121,6 +121,10 @@ debug = "line-tables-only"
 # - A SETTINGS frame that ends inside a setting closes the connection with H3_FRAME_ERROR, and a
 #   frame of the control stream on a request stream with H3_FRAME_UNEXPECTED before its payload
 #   is read, where 0.0.8 closes them with H3_SETTINGS_ERROR or H3_FRAME_ERROR.
+# - The peer's QPACK encoder and decoder streams are read as their data comes: the end of either
+#   closes the connection with H3_CLOSED_CRITICAL_STREAM, and an instruction a table of capacity
+#   0 cannot take with QPACK_ENCODER_STREAM_ERROR or QPACK_DECODER_STREAM_ERROR, where 0.0.8
+#   never reads them (hyperium/h3#391, open, reads them for their end alone).
 #
 # Drop the copy once a release carries them all and gives a way to wait for a head that a
 # timeout can cut off.
