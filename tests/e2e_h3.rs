@@ -387,6 +387,42 @@ async fn a_body_that_breaks_its_content_length_is_not_forwarded_whole() {
     assert_eq!(complete.load(Ordering::SeqCst), 0);
 }
 
+/// Connection-specific fields make an HTTP/3 request malformed (RFC 9114 §4.2), and a
+/// malformed request is not forwarded (§4.1.2): no origin hears of it, nor of a field its
+/// Connection names. `te: trailers` is the one exception.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_with_connection_specific_fields_is_not_forwarded() {
+    let origin = Origin::answering(|request| ok(&request.head));
+    let (_proxy, port) = h3_proxy(json!([{ "proxy": origin.url() }]));
+    let mut h3 = H3::connect(port.addr).await;
+    for fields in [
+        &[("connection", "x-secret"), ("x-secret", "1")][..],
+        &[("keep-alive", "timeout=5")],
+        &[("proxy-connection", "keep-alive")],
+        &[("transfer-encoding", "chunked")],
+        &[("upgrade", "websocket")],
+        &[("te", "gzip")],
+    ] {
+        let reply = h3.request("GET", "/", fields, None).await.unwrap();
+        assert_eq!(
+            reply.status,
+            400,
+            "{fields:?}: {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+    }
+    assert_eq!(
+        origin.connections(),
+        0,
+        "a malformed request is not forwarded"
+    );
+    let reply = h3
+        .request("GET", "/", &[("te", "trailers")], None)
+        .await
+        .unwrap();
+    assert_eq!(reply.status, 200, "te: trailers is the exception");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn events_arrive_one_by_one() {
     let (got_first, first_seen) = mpsc::channel::<()>();
