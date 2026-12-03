@@ -242,9 +242,7 @@ pub(crate) fn parse_response(bytes: &[u8], head_only: bool) -> Result<Response, 
             "location" => response.location = Some(value()),
             "replay-nonce" => response.nonce = Some(value()),
             "content-type" => response.content_type = Some(value()),
-            "retry-after" => {
-                response.retry_after = value().parse().ok().map(Duration::from_secs);
-            }
+            "retry-after" => response.retry_after = retry_after(&value()),
             "content-length" => {
                 length = Some(
                     value()
@@ -269,6 +267,20 @@ pub(crate) fn parse_response(bytes: &[u8], head_only: bool) -> Result<Response, 
         (false, None) => rest.to_vec(),
     };
     Ok(response)
+}
+
+/// A Retry-After value (RFC 9110 section 10.2.3) as the wait from now: a number of seconds, or
+/// the time until an HTTP-date, none for a date already past.
+fn retry_after(value: &str) -> Option<Duration> {
+    if let Ok(secs) = value.parse() {
+        return Some(Duration::from_secs(secs));
+    }
+    let at = crate::files::negotiate::parse_http_date(value.as_bytes())?;
+    let at = std::time::UNIX_EPOCH + Duration::from_secs(u64::try_from(at).ok()?);
+    Some(
+        at.duration_since(std::time::SystemTime::now())
+            .unwrap_or_default(),
+    )
 }
 
 fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
