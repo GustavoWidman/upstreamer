@@ -405,14 +405,60 @@ fn free_ports<const N: usize>() -> [SocketAddr; N] {
     std::array::from_fn(|i| listeners[i].local_addr().unwrap())
 }
 
+/// A GET over TLS from `client`; `None` when nothing holding a certificate it trusts answers at
+/// `addr`.
+fn https_get(client: &Arc<rustls::ClientConfig>, addr: SocketAddr, path: &str) -> Option<String> {
+    let mut sock = TcpStream::connect(addr).ok()?;
+    sock.set_read_timeout(Some(PATIENCE)).unwrap();
+    let name = ServerName::try_from("localhost").unwrap();
+    let mut tls = rustls::ClientConnection::new(client.clone(), name).unwrap();
+    let mut stream = rustls::Stream::new(&mut tls, &mut sock);
+    // pebble's ACME endpoints refuse a request without a User-Agent (RFC 8555 section 6.1).
+    let head = format!(
+        "GET {path} HTTP/1.1\r\nHost: localhost\r\nUser-Agent: e2e_acme\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).ok()?;
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response);
+    let response = String::from_utf8_lossy(&response).into_owned();
+    let (head, body) = response.split_once("\r\n\r\n")?;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    Some(body.to_owned())
+}
+
+/// How many times a test starts pebble and its DNS server on fresh ports before it gives up.
+const STARTS: usize = 5;
+
 impl Pebble {
     /// Validates on the proxy's `http` and `https` ports and issues certificates valid for
     /// `validity` seconds. `None` when pebble is not installed.
+    ///
+    /// Both programs bind ports chosen a moment before they start, and another program can
+    /// take one in between: pebble then exits, and pebble-challtestsrv goes on without that
+    /// listener. Both say "address already in use", and both start again on fresh ports.
     fn start(http: SocketAddr, https: SocketAddr, validity: u64) -> Option<Pebble> {
         let Some(bin) = pebble_bin() else {
             eprintln!("skipped: no pebble and pebble-challtestsrv in $PEBBLE or on PATH");
             return None;
         };
+        let mut output = String::new();
+        for _ in 0..STARTS {
+            match Pebble::launch(&bin, http, https, validity) {
+                Ok(pebble) => return Some(pebble),
+                Err(said) => output = said,
+            }
+        }
+        panic!("a port pebble was given was taken at each of {STARTS} starts:\n{output}");
+    }
+
+    /// Starts both programs and waits until all four of their listeners accept connections,
+    /// pebble's with its own certificate; `Err` with what they printed when one could not bind.
+    fn launch(
+        bin: &Path,
+        http: SocketAddr,
+        https: SocketAddr,
+        validity: u64,
+    ) -> Result<Pebble, String> {
         let dir = tempfile::tempdir().unwrap();
         let wfe = FrontEnd::new(dir.path());
         std::fs::write(dir.path().join("wfe.pem"), pem("CERTIFICATE", &wfe.cert)).unwrap();
@@ -439,7 +485,15 @@ impl Pebble {
         let config_path = dir.path().join("pebble.json");
         std::fs::write(&config_path, config.to_string()).unwrap();
 
-        let quiet = || Stdio::from(std::fs::File::create("/dev/null").unwrap());
+        let output = dir.path().join("output");
+        let log = || {
+            let file = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(&output)
+                .unwrap();
+            Stdio::from(file)
+        };
         let dns_server = Command::new(bin.join("pebble-challtestsrv"))
             .args([
                 "-dnsserver",
@@ -449,8 +503,8 @@ impl Pebble {
             ])
             .args(["-defaultIPv4", "127.0.0.1", "-defaultIPv6", ""])
             .args(["-http01", "", "-https01", "", "-tlsalpn01", "", "-doh", ""])
-            .stdout(quiet())
-            .stderr(quiet())
+            .stdout(log())
+            .stderr(log())
             .spawn()
             .unwrap();
         let pebble = Command::new(bin.join("pebble"))
@@ -460,10 +514,19 @@ impl Pebble {
             .env("PEBBLE_VA_NOSLEEP", "1")
             .env("PEBBLE_WFE_NONCEREJECT", "10")
             .env("PEBBLE_AUTHZREUSE", "0")
-            .stdout(quiet())
-            .stderr(quiet())
+            .stdout(log())
+            .stderr(log())
             .spawn()
             .unwrap();
+        let mut client = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots(&[wfe.issuer.der().clone()]))
+        .with_no_client_auth();
+        client.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let client = Arc::new(client);
         let mut pebble = Pebble {
             children: vec![dns_server, pebble],
             directory: format!("https://localhost:{}/dir", listen.port()),
@@ -472,41 +535,26 @@ impl Pebble {
             dns_management,
             _dir: dir,
         };
-        let root_pem = pebble.management_get(management, "/roots/0");
-        pebble.issuer_root = CertificateDer::from_pem_slice(root_pem.as_bytes()).unwrap();
-        Some(pebble)
-    }
-
-    /// A GET on pebble's management interface, retried until pebble listens.
-    fn management_get(&self, addr: SocketAddr, path: &str) -> String {
-        let pem = std::fs::read(&self.wfe_root).unwrap();
-        let root = CertificateDer::from_pem_slice(&pem).unwrap();
-        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots(&[root]))
-        .with_no_client_auth();
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let config = Arc::new(config);
         let deadline = Instant::now() + PATIENCE;
         loop {
-            if let Ok(mut sock) = TcpStream::connect(addr) {
-                let name = ServerName::try_from("localhost").unwrap();
-                let mut tls = rustls::ClientConnection::new(config.clone(), name).unwrap();
-                let mut stream = rustls::Stream::new(&mut tls, &mut sock);
-                let head =
-                    format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-                stream.write_all(head.as_bytes()).unwrap();
-                let mut response = Vec::new();
-                let _ = stream.read_to_end(&mut response);
-                let response = String::from_utf8_lossy(&response).into_owned();
-                let (head, body) = response.split_once("\r\n\r\n").unwrap();
-                assert!(head.starts_with("HTTP/1.1 200"), "{head}");
-                return body.to_owned();
+            let exited = pebble
+                .children
+                .iter_mut()
+                .any(|child| matches!(child.try_wait(), Ok(Some(_))));
+            let said = std::fs::read_to_string(&output).unwrap();
+            if said.contains("address already in use") {
+                return Err(said);
             }
-            assert!(Instant::now() < deadline, "pebble never listened");
+            assert!(!exited, "pebble exited at startup:\n{said}");
+            assert!(Instant::now() < deadline, "pebble never listened:\n{said}");
+            if TcpStream::connect(dns).is_ok()
+                && TcpStream::connect(dns_management).is_ok()
+                && https_get(&client, listen, "/dir").is_some()
+                && let Some(root) = https_get(&client, management, "/roots/0")
+            {
+                pebble.issuer_root = CertificateDer::from_pem_slice(root.as_bytes()).unwrap();
+                return Ok(pebble);
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
     }
