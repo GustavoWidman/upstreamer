@@ -764,6 +764,25 @@ async fn a_body_left_unread_while_more_is_coming_leaves_the_core_serving() {
     assert_eq!((fresh.status, &fresh.body[..]), (200, &b"routed"[..]));
 }
 
+/// HTTP/1.1 and HTTP/2 refuse an authority with userinfo, which would pick a site by the
+/// text before its first `:` while the origin reads the whole Host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_authority_with_userinfo_is_refused_before_it_picks_a_site() {
+    let origin = Origin::answering(|request| ok(&request.head));
+    let (_proxy, port) = h3_proxy(json!([{ "proxy": origin.url() }]));
+    let mut h3 = H3::connect(port.addr).await;
+    let plain = h3.get("/").await;
+    assert_eq!(plain.status, 200);
+    h3.authority = format!("{HOST}:x@other.example:{}", port.addr.port());
+    let userinfo = h3.get("/").await;
+    assert_eq!(
+        userinfo.status,
+        400,
+        "routed as {HOST}, the origin read: {}",
+        String::from_utf8_lossy(&userinfo.body)
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_head_of_more_fields_than_a_header_map_holds_is_refused() {
     let port = reserve();
