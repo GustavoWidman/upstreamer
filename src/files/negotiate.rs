@@ -4,6 +4,7 @@
 use crate::encode::Encoding;
 use crate::msg::{Fields, Known};
 use std::ops::Range;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Picks a coding: the client's Accept-Encoding q-values decide among `offered` (config
 /// order breaks ties), restricted to those `available`. A coding the header does not name
@@ -389,29 +390,131 @@ fn put2(out: &mut [u8], n: i64) {
     out[1] = b'0' + (n % 10) as u8;
 }
 
-/// Unix time of an IMF-fixdate; `None` for any other form (the obsolete RFC 850 and asctime
-/// forms included).
+const LONG_DAYS: [&[u8]; 7] = [
+    b"Monday",
+    b"Tuesday",
+    b"Wednesday",
+    b"Thursday",
+    b"Friday",
+    b"Saturday",
+    b"Sunday",
+];
+
+/// Unix time of an HTTP-date in any of its three formats (RFC 9110 §5.6.7): IMF-fixdate
+/// (`Sun, 06 Nov 1994 08:49:37 GMT`), and the obsolete RFC 850 (`Sunday, 06-Nov-94 08:49:37
+/// GMT`) and asctime (`Sun Nov  6 08:49:37 1994`) formats. `None` for anything else.
 pub(crate) fn parse_http_date(v: &[u8]) -> Option<i64> {
-    let v: &[u8; 29] = v.try_into().ok()?;
-    if &v[3..5] != b", " || v[7] != b' ' || v[11] != b' ' || v[16] != b' ' || &v[25..] != b" GMT" {
-        return None;
-    }
-    if v[19] != b':' || v[22] != b':' {
-        return None;
-    }
-    let num = |s: &[u8]| -> Option<i64> {
-        s.iter().try_fold(0i64, |n, &d| {
-            d.is_ascii_digit().then(|| n * 10 + i64::from(d - b'0'))
-        })
+    let Date {
+        year,
+        month,
+        day,
+        time: [hour, minute, second],
+    } = match v.iter().position(|&b| b == b',') {
+        Some(3) => imf_fixdate(v)?,
+        Some(n) if LONG_DAYS.contains(&&v[..n]) => rfc850_date(&v[n..])?,
+        Some(_) => return None,
+        None => asctime_date(v)?,
     };
-    let day = num(&v[5..7])?;
-    let month = MONTHS.iter().position(|m| m[..] == v[8..11])? as i64 + 1;
-    let year = num(&v[12..16])?;
-    let (hour, minute, second) = (num(&v[17..19])?, num(&v[20..22])?, num(&v[23..25])?);
     if !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
     Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
+/// The parts of an HTTP-date, before they are checked for range.
+struct Date {
+    year: i64,
+    month: i64,
+    day: i64,
+    /// Hour, minute, second.
+    time: [i64; 3],
+}
+
+/// `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn imf_fixdate(v: &[u8]) -> Option<Date> {
+    let v: &[u8; 29] = v.try_into().ok()?;
+    if &v[3..5] != b", " || v[7] != b' ' || v[11] != b' ' || v[16] != b' ' || &v[25..] != b" GMT" {
+        return None;
+    }
+    Some(Date {
+        year: digits(&v[12..16])?,
+        month: month(&v[8..11])?,
+        day: digits(&v[5..7])?,
+        time: time_of_day(&v[17..25])?,
+    })
+}
+
+/// `, 06-Nov-94 08:49:37 GMT`: an RFC 850 date after its day name.
+fn rfc850_date(v: &[u8]) -> Option<Date> {
+    let v: &[u8; 24] = v.try_into().ok()?;
+    if &v[..2] != b", " || v[4] != b'-' || v[8] != b'-' || v[11] != b' ' || &v[20..] != b" GMT" {
+        return None;
+    }
+    Some(Date {
+        year: two_digit_year(digits(&v[9..11])?, this_year()),
+        month: month(&v[5..8])?,
+        day: digits(&v[2..4])?,
+        time: time_of_day(&v[12..20])?,
+    })
+}
+
+/// `Sun Nov  6 08:49:37 1994`, or `Sun Nov 06 08:49:37 1994`.
+fn asctime_date(v: &[u8]) -> Option<Date> {
+    let v: &[u8; 24] = v.try_into().ok()?;
+    if !DAYS.iter().any(|d| d[..] == v[..3])
+        || v[3] != b' '
+        || v[7] != b' '
+        || v[10] != b' '
+        || v[19] != b' '
+    {
+        return None;
+    }
+    let day = match v[8..10] {
+        [b' ', units] => digits(&[units])?,
+        _ => digits(&v[8..10])?,
+    };
+    Some(Date {
+        year: digits(&v[20..24])?,
+        month: month(&v[4..7])?,
+        day,
+        time: time_of_day(&v[11..19])?,
+    })
+}
+
+/// `08:49:37`.
+fn time_of_day(v: &[u8]) -> Option<[i64; 3]> {
+    if v.len() != 8 || v[2] != b':' || v[5] != b':' {
+        return None;
+    }
+    Some([digits(&v[..2])?, digits(&v[3..5])?, digits(&v[6..])?])
+}
+
+fn digits(v: &[u8]) -> Option<i64> {
+    v.iter().try_fold(0i64, |n, &d| {
+        d.is_ascii_digit().then(|| n * 10 + i64::from(d - b'0'))
+    })
+}
+
+fn month(v: &[u8]) -> Option<i64> {
+    MONTHS
+        .iter()
+        .position(|m| m[..] == *v)
+        .map(|i| i as i64 + 1)
+}
+
+/// The year ending in the two digits `yy` that is at most 50 years after `this_year`: RFC 9110
+/// §5.6.7 reads a two-digit year that would be further ahead as the century before.
+fn two_digit_year(yy: i64, this_year: i64) -> i64 {
+    let latest = this_year + 50;
+    latest - (latest - yy).rem_euclid(100)
+}
+
+/// The current year by the system clock, which only an RFC 850 date needs.
+fn this_year() -> i64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    civil_from_days(now.div_euclid(86_400)).0
 }
 
 /// Howard Hinnant's `days_from_civil`: days since 1970-01-01 of a proleptic Gregorian date.
@@ -678,7 +781,7 @@ mod tests {
         );
         assert_eq!(
             cond(None, Some("Sunday, 06-Nov-94 08:49:37 GMT"), r#""a""#, 7),
-            Proceed
+            NotModified
         );
         assert_eq!(cond(None, None, r#""a""#, 7), Proceed);
     }
@@ -766,7 +869,32 @@ mod tests {
         assert_eq!(parse_http_date(b"Sun, 06 Nov 1994 08:49:37 UTC"), None);
         assert_eq!(parse_http_date(b"Sun, 06 Nov 1994 24:49:37 GMT"), None);
         assert_eq!(parse_http_date(b"Sun, 06 Xyz 1994 08:49:37 GMT"), None);
-        assert_eq!(parse_http_date(b"Sun Nov  6 08:49:37 1994"), None);
+        assert_eq!(
+            parse_http_date(b"Sunday, 06-Nov-94 08:49:37 GMT"),
+            Some(784111777)
+        );
+        assert_eq!(
+            parse_http_date(b"Sun Nov  6 08:49:37 1994"),
+            Some(784111777)
+        );
+        assert_eq!(
+            parse_http_date(b"Sun Nov 06 08:49:37 1994"),
+            Some(784111777)
+        );
+        assert_eq!(parse_http_date(b"Sun, 06-Nov-94 08:49:37 GMT"), None);
+        assert_eq!(parse_http_date(b"Sunday, 06-Nov-94 08:49:37 UTC"), None);
+        assert_eq!(parse_http_date(b"Sun Nov  6 08:49:37 94"), None);
+        assert_eq!(parse_http_date(b"Xyz Nov  6 08:49:37 1994"), None);
+    }
+
+    #[test]
+    fn two_digit_years_are_at_most_50_years_ahead() {
+        assert_eq!(two_digit_year(94, 2026), 1994);
+        assert_eq!(two_digit_year(37, 2026), 2037);
+        assert_eq!(two_digit_year(76, 2026), 2076);
+        assert_eq!(two_digit_year(77, 2026), 1977);
+        assert_eq!(two_digit_year(26, 2026), 2026);
+        assert_eq!(two_digit_year(5, 2090), 2105);
     }
 
     #[test]
