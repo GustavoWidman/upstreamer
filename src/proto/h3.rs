@@ -208,19 +208,29 @@ async fn stream(
     // Once per request, as on h1: a reload applies to the next request of every connection.
     let snap = core.snapshot();
     let mut ex = core.exchanges.take(info, snap.plan.var_count);
-    let (resp, log) = match head(&mut ex, &parts, &snap.plan.server) {
-        Err(status) => {
+    let malformed = Cell::new(false);
+    let answered = match head(&mut ex, &parts, &snap.plan.server) {
+        Verdict::Malformed => None,
+        Verdict::Respond(status) => {
             recv.stop_sending(Code::H3_NO_ERROR);
-            (pipeline::bare(&mut ex, status), None)
+            Some((pipeline::bare(&mut ex, status), None))
         }
-        Ok(declared) => match request_body(recv, declared).await {
-            Ok(body) => pipeline::handle(&core, &snap, &mut ex, body).await,
-            Err(BodyError::Malformed) => (pipeline::bare(&mut ex, Status::BAD_REQUEST), None),
+        Verdict::Run { length } => match request_body(&mut recv, length, &malformed).await {
+            Ok(body) => Some(pipeline::handle(&core, &snap, &mut ex, body).await),
+            Err(BodyError::Malformed) => None,
             Err(BodyError::Gone) => {
                 core.exchanges.put(ex);
                 return;
             }
         },
+    };
+    let Some((resp, log)) = answered.filter(|_| !malformed.get()) else {
+        // RFC 9114 section 4.1.2: a malformed request is a stream error of type
+        // H3_MESSAGE_ERROR, which ends both directions of the stream.
+        recv.stop_sending(Code::H3_MESSAGE_ERROR);
+        send.stop_stream(Code::H3_MESSAGE_ERROR);
+        core.exchanges.put(ex);
+        return;
     };
     #[cfg(test)]
     crate::runtime::testing::observe(&core, &info);
@@ -236,31 +246,41 @@ async fn stream(
     core.exchanges.put(ex);
 }
 
-/// Fills the exchange's request head from the h3 head. Returns the declared Content-Length,
-/// or the status that answers a head the pipeline must not see.
-fn head(
-    ex: &mut Exchange,
-    parts: &http::request::Parts,
-    server: &ServerParams,
-) -> Result<Option<u64>, Status> {
+/// What a request head amounts to.
+enum Verdict {
+    /// A request for the pipeline, with its declared content-length.
+    Run { length: Option<u64> },
+    /// A request answered with this status without being routed.
+    Respond(Status),
+    /// Malformed (RFC 9114 section 4.1.2): a stream error.
+    Malformed,
+}
+
+/// Judges the h3 head and fills the exchange's request head from it.
+fn head(ex: &mut Exchange, parts: &http::request::Parts, server: &ServerParams) -> Verdict {
     if parts.headers.len() > usize::from(server.max_header_fields) {
-        return Err(Status::HEADER_FIELDS_TOO_LARGE);
+        return Verdict::Respond(Status::HEADER_FIELDS_TOO_LARGE);
     }
-    ex.req
-        .fill_from_http(parts)
-        .map_err(|_| Status::BAD_REQUEST)?;
-    let mut declared = None;
-    for value in parts.headers.get_all(http::header::CONTENT_LENGTH) {
-        let n = std::str::from_utf8(value.as_bytes())
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .ok_or(Status::BAD_REQUEST)?;
-        if declared.is_some_and(|d| d != n) {
-            return Err(Status::BAD_REQUEST);
+    let mut length = None;
+    for (name, value) in &parts.headers {
+        let value = value.as_bytes();
+        match name.as_str() {
+            // Connection-specific fields have no place in HTTP/3 (RFC 9114 section 4.2).
+            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => {
+                return Verdict::Malformed;
+            }
+            "te" if !value.eq_ignore_ascii_case(b"trailers") => return Verdict::Malformed,
+            "content-length" => match super::parse_length(value) {
+                Some(n) if length.is_none_or(|first| first == n) => length = Some(n),
+                _ => return Verdict::Malformed,
+            },
+            _ => {}
         }
-        declared = Some(n);
     }
-    Ok(declared)
+    if ex.req.fill_from_http(parts).is_err() {
+        return Verdict::Respond(Status::BAD_REQUEST);
+    }
+    Verdict::Run { length }
 }
 
 enum BodyError {
@@ -272,20 +292,22 @@ enum BodyError {
 
 /// Waits for the stream's first data or its end, so a request without a body reaches the
 /// origin as one (no chunked framing, replayable on a stale pooled connection).
-async fn request_body(
-    mut recv: RecvStream,
+async fn request_body<'a>(
+    recv: &'a mut RecvStream,
     declared: Option<u64>,
-) -> Result<RequestBody<'static>, BodyError> {
-    let first = next_data(&mut recv).await.map_err(|_| BodyError::Gone)?;
+    malformed: &'a Cell<bool>,
+) -> Result<RequestBody<'a>, BodyError> {
+    let first = next_data(recv).await.map_err(|_| BodyError::Gone)?;
     match first {
         None if declared.unwrap_or(0) == 0 => Ok(RequestBody::Empty),
         None => Err(BodyError::Malformed),
         Some(first) => Ok(RequestBody::H3(H3Body {
-            recv: Box::new(recv),
+            recv,
             first: Some(first),
             declared,
             received: 0,
             ended: false,
+            malformed,
         })),
     }
 }
@@ -304,11 +326,9 @@ async fn next_data(recv: &mut RecvStream) -> Result<Option<Bytes>, h3::error::St
     }
 }
 
-/// The receive half of an h3 request stream that carries a body.
-pub(crate) struct H3Body {
-    /// Boxed so a request body stays small while it moves through the pipeline; only requests
-    /// that carry a body pay for it.
-    recv: Box<RecvStream>,
+/// The receive half of an h3 request stream that carries a body, lent to the pipeline.
+pub(crate) struct H3Body<'a> {
+    recv: &'a mut RecvStream,
     /// Read before the pipeline ran, to tell a body from none.
     first: Option<Bytes>,
     /// The request's Content-Length. RFC 9114 section 4.1.2 makes a body of another length
@@ -317,36 +337,44 @@ pub(crate) struct H3Body {
     pub declared: Option<u64>,
     received: u64,
     ended: bool,
+    /// Set once the data breaks `declared`: the stream is then reset instead of answered.
+    malformed: &'a Cell<bool>,
 }
 
-impl H3Body {
+impl H3Body<'_> {
     /// The next piece of body data; `None` at the end.
     pub async fn next_chunk(&mut self) -> io::Result<Option<Bytes>> {
         let chunk = match self.first.take() {
             Some(first) => Some(first),
             None if self.ended => None,
-            None => next_data(&mut self.recv).await.map_err(io::Error::other)?,
+            None => next_data(self.recv).await.map_err(io::Error::other)?,
         };
         match chunk {
             Some(chunk) => {
                 self.received += chunk.len() as u64;
                 if self.declared.is_some_and(|d| self.received > d) {
-                    return Err(io::ErrorKind::InvalidData.into());
+                    return Err(self.malformed());
                 }
                 Ok(Some(chunk))
             }
             None => {
                 self.ended = true;
                 if self.declared.is_some_and(|d| self.received != d) {
-                    return Err(io::ErrorKind::InvalidData.into());
+                    return Err(self.malformed());
                 }
                 Ok(None)
             }
         }
     }
+
+    fn malformed(&mut self) -> io::Error {
+        self.ended = true;
+        self.malformed.set(true);
+        io::ErrorKind::InvalidData.into()
+    }
 }
 
-impl Drop for H3Body {
+impl Drop for H3Body<'_> {
     /// A response sent before the whole body was read tells the client to stop sending
     /// (RFC 9114 section 4.1).
     fn drop(&mut self) {

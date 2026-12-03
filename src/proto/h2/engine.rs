@@ -1679,7 +1679,7 @@ impl<'a> HeadBuilder<'a> {
                 return;
             }
             b"content-length" => {
-                let Some(length) = parse_length(value) else {
+                let Some(length) = crate::proto::parse_length(value) else {
                     self.fate = Fate::Malformed;
                     return;
                 };
@@ -1818,15 +1818,4 @@ fn authority(value: &[u8]) -> bool {
     value
         .iter()
         .all(|&b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:[]%".contains(&b))
-}
-
-/// A content-length: decimal digits only, within 64 bits.
-fn parse_length(value: &[u8]) -> Option<u64> {
-    if value.is_empty() {
-        return None;
-    }
-    value.iter().try_fold(0u64, |length, &b| {
-        b.is_ascii_digit()
-            .then(|| length.checked_mul(10)?.checked_add(u64::from(b - b'0')))?
-    })
 }

@@ -96,13 +96,14 @@ fn read_file(file: &mut FileBody) -> io::Result<Option<Bytes>> {
 
 /// The request body as the downstream protocol delivers it. Borrowed from the h1 connection
 /// for the duration of `pipeline::handle` (h1 has one request in flight, so the connection's
-/// reader is lent, not shared), and from the h2 connection for the life of the stream's work
-/// (the stream's queue is the connection's); an owned stream for h3.
+/// reader is lent, not shared), from the h2 connection for the life of the stream's work
+/// (the stream's queue is the connection's), and from the h3 request stream for the duration
+/// of `pipeline::handle`.
 pub(crate) enum RequestBody<'a> {
     Empty,
     H1(H1Body<'a>),
     H2(crate::proto::h2::H2Body<'a>),
-    H3(crate::proto::h3::H3Body),
+    H3(crate::proto::h3::H3Body<'a>),
 }
 
 impl RequestBody<'_> {
