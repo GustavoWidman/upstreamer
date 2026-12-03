@@ -12,6 +12,7 @@
 //! - Head over `max_head_bytes` (431), more than `max_header_fields` fields (431).
 //! - Chunk sizes over 16 hex digits, chunk extensions over 4 KiB, trailers over 32 KiB, and
 //!   bare CR, bare LF or control bytes anywhere in chunk framing.
+//! - An expectation other than `100-continue` (417): Expect is never forwarded.
 //!
 //! The writers are the last step before the wire: they never emit a hop-by-hop field taken
 //! from a head, always write framing themselves, and drop a field whose value holds CR, LF or
@@ -74,12 +75,15 @@ pub(crate) enum ParseError {
     TooManyFields,
     Smuggling,
     BadPath,
+    /// An expectation this server cannot meet (417).
+    ExpectationFailed,
     UnsupportedVersion,
 }
 
 impl ParseError {
     pub fn status(&self) -> Status {
         match self {
+            ParseError::ExpectationFailed => Status::EXPECTATION_FAILED,
             ParseError::Malformed | ParseError::Smuggling | ParseError::BadPath => {
                 Status::BAD_REQUEST
             }
@@ -315,13 +319,14 @@ pub(crate) fn parse_request(
 
     let framing = declared_framing(&head.fields, version)?.unwrap_or(Framing::None);
     let fields = &head.fields;
+    // 100-continue is the one expectation this server meets (RFC 9110 §10.1.1), itself.
+    if elements(fields, Known::Expect).any(|e| !e.eq_ignore_ascii_case(b"100-continue")) {
+        return Err(ParseError::ExpectationFailed);
+    }
     let http11 = version == Version::Http11;
     let extra = RequestExtra {
         keep_alive: keep_alive(fields, version),
-        expect_continue: http11
-            && fields
-                .get(Known::Expect)
-                .is_some_and(|v| v.eq_ignore_ascii_case(b"100-continue")),
+        expect_continue: http11 && elements(fields, Known::Expect).next().is_some(),
         upgrade: http11
             && fields.has_token(Known::Connection, b"upgrade")
             && fields.get(Known::Upgrade).is_some_and(|v| !v.is_empty()),
