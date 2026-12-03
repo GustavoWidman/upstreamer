@@ -909,6 +909,20 @@ impl RequestHead {
         self.set_line(parts.method.as_str().as_bytes(), target.as_bytes(), version)?;
         let mut host = None;
         for (name, value) in &parts.headers {
+            // Connection-specific fields make the request malformed (RFC 9114 §4.2, as RFC
+            // 9113 §8.2.2 for HTTP/2); `te` may say `trailers` only.
+            let malformed = match Known::from_lowercase(name.as_str().as_bytes()) {
+                Known::Connection
+                | Known::KeepAlive
+                | Known::ProxyConnection
+                | Known::TransferEncoding
+                | Known::Upgrade => true,
+                Known::Te => !value.as_bytes().eq_ignore_ascii_case(b"trailers"),
+                _ => false,
+            };
+            if malformed {
+                return Err(BadPath);
+            }
             if name == http::header::COOKIE {
                 continue;
             }
