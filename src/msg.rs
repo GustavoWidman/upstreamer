@@ -394,6 +394,14 @@ pub(crate) struct Fields {
     pub table: SmallVec<[Field; 24]>,
 }
 
+/// What [`Fields::rollback`] restores: the table and buffer lengths, and which fields were
+/// live, one bit each.
+pub(crate) struct Checkpoint {
+    table: usize,
+    buf: usize,
+    live: SmallVec<[u64; 4]>,
+}
+
 fn trim_ows(v: &[u8]) -> &[u8] {
     let start = v
         .iter()
@@ -517,6 +525,29 @@ impl Fields {
             .iter()
             .filter(|f| f.live)
             .map(|f| (f.name.get(&self.buf), f.value.get(&self.buf), f.tag))
+    }
+
+    /// The fields as they are now, for [`Fields::rollback`].
+    pub fn checkpoint(&self) -> Checkpoint {
+        let mut live = SmallVec::from_elem(0u64, self.table.len().div_ceil(64));
+        for (i, f) in self.table.iter().enumerate() {
+            live[i / 64] |= u64::from(f.live) << (i % 64);
+        }
+        Checkpoint {
+            table: self.table.len(),
+            buf: self.buf.len(),
+            live,
+        }
+    }
+
+    /// Undoes every edit made since `checkpoint`: fields added since are gone, and fields
+    /// removed since are back. Edits only append and clear `live`, so this restores them all.
+    pub fn rollback(&mut self, checkpoint: Checkpoint) {
+        self.table.truncate(checkpoint.table);
+        self.buf.truncate(checkpoint.buf);
+        for (i, f) in self.table.iter_mut().enumerate() {
+            f.live = checkpoint.live[i / 64] >> (i % 64) & 1 == 1;
+        }
     }
 
     /// Whether a comma-separated field with this tag lists `token` (ASCII case-insensitive),
@@ -1172,6 +1203,35 @@ mod tests {
                 .live()
                 .any(|(n, v, t)| n == b"vary" && v == b"Accept-Encoding" && t == Known::Vary)
         );
+    }
+
+    #[test]
+    fn a_rollback_restores_the_fields_of_its_checkpoint() {
+        let mut fields = Fields::default();
+        for i in 0..70 {
+            fields.push(format!("x-{i}").as_bytes(), b"v");
+        }
+        let names = |f: &Fields| -> Vec<String> {
+            f.live()
+                .map(|(n, v, _)| {
+                    format!(
+                        "{}={}",
+                        String::from_utf8_lossy(n),
+                        String::from_utf8_lossy(v)
+                    )
+                })
+                .collect()
+        };
+        let before = names(&fields);
+        let checkpoint = fields.checkpoint();
+        for name in ["x-3", "x-65"] {
+            fields.remove(&HeaderName::new(name).unwrap());
+        }
+        fields.set(&HeaderName::new("x-69").unwrap(), b"edited");
+        fields.push(b"via", b"1.1 upstreamer");
+        assert_ne!(names(&fields), before);
+        fields.rollback(checkpoint);
+        assert_eq!(names(&fields), before);
     }
 
     #[test]
