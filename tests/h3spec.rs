@@ -56,11 +56,6 @@ const EXCLUDED: &[(&str, &str)] = &[
         "h3 0.0.8 reads the push ID and ignores the rest of the frame",
     ),
     (
-        "MUST NOT buffer an over-long frame on a control stream [HTTP/3 7.1]",
-        "h3 0.0.8 buffers a frame other than DATA until its declared length has arrived, \
-         however long",
-    ),
-    (
         "MUST send QPACK_ENCODER_STREAM_ERROR if a new dynamic table capacity value exceeds the limit [QPACK 4.3.1]",
         "h3 0.0.8 never reads the peer's encoder stream: it offers no dynamic table",
     ),
