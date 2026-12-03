@@ -291,14 +291,24 @@ fn civil_today() -> (i32, u8, u8) {
 #[derive(Debug)]
 pub(crate) struct Resolver {
     pub store: Arc<CertStore>,
+    /// Whether the config offers `acme-tls/1`: TCP with in-process ACME.
+    acme_tls: bool,
 }
 
 impl ResolvesServerCert for Resolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        if let Some(acme) = &self.store.acme
-            && let Some(key) = acme.tls_alpn(&hello)
-        {
-            return Some(key);
+        // acme-tls/1 only validates (RFC 8737 section 4): a hello the config would answer with
+        // it gets the certificate of a pending validation, or none.
+        if self.acme_tls && negotiates_acme_tls(&hello) {
+            let key = self
+                .store
+                .acme
+                .as_ref()
+                .and_then(|acme| acme.tls_alpn(&hello));
+            if key.is_none() {
+                REFUSED.set(Some(Refusal::NoProtocol));
+            }
+            return key;
         }
         let found = match hello.server_name() {
             Some(name) => self.store.get(name).ok_or(Refusal::UnknownName),
@@ -319,6 +329,9 @@ enum Refusal {
     NoName,
     /// A name no site has: "unrecognized_name" (RFC 6066 section 3, RFC 9325 section 3.7).
     UnknownName,
+    /// acme-tls/1 with no validation pending for the name: the server has no protocol for
+    /// the client, so "no_application_protocol" (RFC 7301 section 3.2).
+    NoProtocol,
 }
 
 impl Refusal {
@@ -326,8 +339,25 @@ impl Refusal {
         match self {
             Refusal::NoName => rustls::AlertDescription::MissingExtension,
             Refusal::UnknownName => rustls::AlertDescription::UnrecognisedName,
+            Refusal::NoProtocol => rustls::AlertDescription::NoApplicationProtocol,
         }
     }
+}
+
+/// Whether a server offering h2, http/1.1 and acme-tls/1, in that order, negotiates
+/// acme-tls/1 with `hello`: the client offers it and neither of the other two.
+fn negotiates_acme_tls(hello: &ClientHello<'_>) -> bool {
+    let Some(offered) = hello.alpn() else {
+        return false;
+    };
+    let mut acme = false;
+    for protocol in offered {
+        match protocol {
+            b"h2" | b"http/1.1" => return false,
+            p => acme |= p == crate::acme::ALPN,
+        }
+    }
+    acme
 }
 
 thread_local! {
@@ -533,7 +563,10 @@ fn base_server_config(
         .with_protocol_versions(versions)
         .expect("aws-lc-rs supports TLS 1.2 and 1.3")
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(Resolver { store }));
+        .with_cert_resolver(Arc::new(Resolver {
+            store,
+            acme_tls: alpn.contains(&crate::acme::ALPN),
+        }));
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     config.ignore_client_order = true;
     // Stateless tickets only: a server-side session cache would be per core (so it would not
