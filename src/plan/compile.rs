@@ -1156,6 +1156,13 @@ impl<'s> Compiler<'s> {
                         a.challenge.unwrap_or(config::acme::Challenge::Http01)
                             == config::acme::Challenge::Http01
                     });
+                    if http01 && config.listen.http.is_empty() {
+                        self.error(
+                            &at.at("tls").at("acme"),
+                            "HTTP-01 validation is answered on `listen.http`, which lists no \
+                             address: listen on port 80, or set `challenge` to `tls-alpn-01`",
+                        );
+                    }
                     if redirected || http01 {
                         let to = if redirected {
                             &mut redirect_hosts
