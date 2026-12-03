@@ -15,9 +15,8 @@ use std::time::{Duration, Instant};
 
 /// How long one order may wait for the CA to validate a name or to issue.
 const PATIENCE: Duration = Duration::from_secs(120);
-/// Bounds on the wait between two polls, whatever `Retry-After` says.
+/// The shortest wait between two polls, and the wait when the CA gives no `Retry-After`.
 const POLL_MIN: Duration = Duration::from_secs(1);
-const POLL_MAX: Duration = Duration::from_secs(10);
 /// How often a request rejected for its nonce is sent again with a fresh one.
 const NONCE_RETRIES: usize = 5;
 /// How long the client waits to see the CA's validation request before it polls anyway: the
@@ -393,12 +392,19 @@ impl<'a> Session<'a> {
         let deadline = Instant::now() + PATIENCE;
         let (mut value, mut retry_after) = current;
         while !done(&value) {
-            if Instant::now() >= deadline {
-                return Err(
-                    format!("{url}: still in progress after {}s", PATIENCE.as_secs()).into(),
-                );
+            let wait = retry_after.unwrap_or(POLL_MIN).max(POLL_MIN);
+            if Instant::now() + wait > deadline {
+                // The next order waits as long as the CA asked this one to.
+                return Err(Failure {
+                    message: format!(
+                        "{url}: still in progress, and the CA asks to wait {}s more, past the \
+                         {}s an order may take",
+                        wait.as_secs(),
+                        PATIENCE.as_secs()
+                    ),
+                    retry_after: Some(wait),
+                });
             }
-            let wait = retry_after.unwrap_or(POLL_MIN).clamp(POLL_MIN, POLL_MAX);
             tokio::time::sleep(wait).await;
             (value, retry_after) = self.get(url).await?;
         }
