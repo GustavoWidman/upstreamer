@@ -1,0 +1,69 @@
+From 1fcb30cabf594e047cb92432b9392bc3dfa469f7 Mon Sep 17 00:00:00 2001
+From: Marcel <ligimixi@gmail.com>
+Date: Mon, 28 Sep 2026 22:14:13 +0200
+Subject: [PATCH] Normalize the serial in NewCertID so ARI replaces lookups
+ match (#556)
+
+When a certificate's serial starts with a byte >= 0x80, ACME clients put
+an extra `00` in front of it in the ARI certID. That's correct, since
+RFC 9773 asks for the DER integer bytes. But Pebble stores issued
+certificates under the serial without that `00`, so a new order with
+`replaces` for one of those certificates can't find the original and
+fails with a 500. This happens for about 1 in 256 certificates.
+
+The fix builds the certID's lookup key from the parsed number instead of
+the raw bytes, so both forms give the same key. This is the same way the
+certificate is stored in `ca.go`, and the renewalInfo endpoint already
+looks things up this way.
+
+Fixes https://github.com/letsencrypt/pebble/issues/550
+---
+ core/types.go      |  5 +++--
+ core/types_test.go | 20 ++++++++++++++++++++
+ 2 files changed, 23 insertions(+), 2 deletions(-)
+ create mode 100644 core/types_test.go
+
+diff --git a/core/types.go b/core/types.go
+index a6a5b4a0..f9e286fe 100644
+--- a/core/types.go
++++ b/core/types.go
+@@ -226,10 +226,11 @@ func NewCertID(serial []byte, akid []byte) (*CertID, error) {
+ 		return nil, errors.New("must send non-nil bytes")
+ 	}
+ 
++	sn := new(big.Int).SetBytes(serial)
+ 	return &CertID{
+ 		KeyIdentifier: akid,
+-		SerialNumber:  new(big.Int).SetBytes(serial),
+-		id:            hex.EncodeToString(serial),
++		SerialNumber:  sn,
++		id:            hex.EncodeToString(sn.Bytes()),
+ 	}, nil
+ }
+ 
+diff --git a/core/types_test.go b/core/types_test.go
+new file mode 100644
+index 00000000..0a30a01b
+--- /dev/null
++++ b/core/types_test.go
+@@ -0,0 +1,20 @@
++package core
++
++import "testing"
++
++func TestNewCertIDNormalizesSerial(t *testing.T) {
++	akid := []byte{0x01}
++	// RFC 9773 §4.1 sends the DER INTEGER value bytes, which carry a 0x00
++	// sign byte when the top bit is set; certificates are indexed without it.
++	withSign, err := NewCertID([]byte{0x00, 0x85, 0x9f}, akid)
++	if err != nil {
++		t.Fatal(err)
++	}
++	without, err := NewCertID([]byte{0x85, 0x9f}, akid)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if withSign.SerialHex() != "859f" || without.SerialHex() != "859f" {
++		t.Errorf("got %q and %q, want both %q", withSign.SerialHex(), without.SerialHex(), "859f")
++	}
++}
