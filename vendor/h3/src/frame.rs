@@ -626,6 +626,98 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_frame_sent_a_byte_at_a_time_holds_none_of_the_packets_it_came_in() {
+        let mut wire = BytesMut::new();
+        Frame::headers("salut".repeat(100)).encode_with_payload(&mut wire);
+        // Each byte a view into a packet of its own, as the transport hands them over.
+        let packets: Vec<Bytes> = wire
+            .iter()
+            .map(|&byte| {
+                let mut packet = vec![0; 1200];
+                packet[600] = byte;
+                Bytes::from(packet)
+            })
+            .collect();
+        let pieces = packets.iter().map(|p| p.slice(600..601)).collect();
+        let mut stream: FrameStream<_, ()> =
+            FrameStream::new(BufRecvStream::new(Trickle::new(pieces)));
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let (last, held) = packets.split_last().unwrap();
+        for (i, packet) in held.iter().enumerate() {
+            assert!(stream.poll_next(&mut cx).is_pending());
+            assert!(packet.is_unique(), "byte {i} still holds its packet");
+        }
+        assert_matches!(
+            stream.poll_next(&mut cx),
+            Poll::Ready(Ok(Some(Frame::Headers(h)))) if h == "salut".repeat(100)
+        );
+        assert!(last.is_unique());
+    }
+
+    #[test]
+    fn frames_decode_the_same_however_they_are_cut() {
+        fn v8(n: u64, out: &mut Vec<u8>) {
+            out.extend_from_slice(&(n | 0xc000_0000_0000_0000).to_be_bytes());
+        }
+        // An unknown frame with 8-byte varints, an empty one, HEADERS whose length takes two
+        // bytes, an empty SETTINGS with 8-byte varints, an unknown frame with a 4-byte type,
+        // HEADERS again, then the start of an unknown frame too long to finish.
+        let mut wire = Vec::new();
+        v8(0x21 + 0x1f * 7, &mut wire);
+        v8(100, &mut wire);
+        wire.extend([0xab; 100]);
+        wire.extend([0x21, 0x00]);
+        wire.extend([0x01, 0x40, 70]);
+        wire.extend([0x11; 70]);
+        v8(0x04, &mut wire);
+        v8(0, &mut wire);
+        wire.extend([0x80, 0, 0, 0x21, 0x40, 0x05, 1, 2, 3, 4, 5]);
+        wire.extend([0x01, 3, 0x22, 0x22, 0x22]);
+        v8(0x21, &mut wire);
+        v8((1 << 62) - 1, &mut wire);
+        wire.extend([0; 10]);
+
+        let decoded = |cuts: &[usize]| {
+            let mut pieces = VecDeque::new();
+            let mut start = 0;
+            for &end in cuts.iter().chain([&wire.len()]) {
+                pieces.push_back(Bytes::copy_from_slice(&wire[start..end]));
+                start = end;
+            }
+            let mut stream: FrameStream<_, ()> =
+                FrameStream::new(BufRecvStream::new(Trickle::new(pieces)));
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let mut frames = Vec::new();
+            loop {
+                match stream.poll_next(&mut cx) {
+                    Poll::Pending => {}
+                    Poll::Ready(Ok(Some(Frame::Headers(h)))) => frames.push(h),
+                    Poll::Ready(Ok(Some(Frame::Settings(_)))) => frames.push(Bytes::new()),
+                    Poll::Ready(Ok(other)) => panic!("{other:?} at cuts {cuts:?}"),
+                    Poll::Ready(Err(FrameStreamError::UnexpectedEnd)) => break,
+                    Poll::Ready(Err(e)) => panic!("{e:?} at cuts {cuts:?}"),
+                }
+            }
+            frames
+        };
+        let want = vec![
+            Bytes::from(vec![0x11; 70]),
+            Bytes::new(),
+            Bytes::from_static(&[0x22; 3]),
+        ];
+        assert_eq!(decoded(&[]), want);
+        assert_eq!(decoded(&(1..wire.len()).collect::<Vec<_>>()), want);
+        for i in 1..wire.len() {
+            for j in i + 1..wire.len() {
+                assert_eq!(decoded(&[i, j]), want, "cut at {i} and {j}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn truncated_unknown_frame_is_an_unexpected_end() {
         let mut recv = FakeRecv::default();
@@ -817,6 +909,45 @@ mod tests {
             _: &mut Context<'_>,
         ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
             Poll::Ready(Ok(self.chunks.pop_front()))
+        }
+
+        fn stop_sending(&mut self, _: u64) {
+            unimplemented!()
+        }
+
+        fn recv_id(&self) -> StreamId {
+            unimplemented!()
+        }
+    }
+
+    /// Hands over one piece per poll and `Pending` in between, as a transport does when the
+    /// pieces come in packets of their own; then the end of the stream.
+    struct Trickle {
+        pieces: VecDeque<Bytes>,
+        ready: bool,
+    }
+
+    impl Trickle {
+        fn new(pieces: VecDeque<Bytes>) -> Self {
+            Self {
+                pieces,
+                ready: true,
+            }
+        }
+    }
+
+    impl RecvStream for Trickle {
+        type Buf = Bytes;
+
+        fn poll_data(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
+            self.ready = !self.ready;
+            if self.ready {
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(self.pieces.pop_front()))
         }
 
         fn stop_sending(&mut self, _: u64) {
