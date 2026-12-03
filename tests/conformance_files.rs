@@ -325,3 +325,31 @@ fn a_precondition_sent_on_several_lines_is_one_field() {
         "RFC 9110 §13.1.3: an If-Modified-Since of more than one member is ignored"
     );
 }
+
+#[test]
+fn if_modified_since_reads_every_http_date_format() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    for (date, status) in [
+        ("Sunday, 06-Nov-94 08:49:37 GMT", 304),
+        ("Sunday, 06-Nov-94 08:49:36 GMT", 200),
+        ("Sun Nov  6 08:49:37 1994", 304),
+        ("Sun Nov  6 08:49:36 1994", 200),
+        ("Mon Nov 07 08:49:37 1994", 304),
+        // Two-digit years: 2094 is more than 50 years ahead, so this is 1994 and the file is
+        // newer; 2037 is not, so that one is 2037 and the file is older.
+        ("Saturday, 05-Nov-94 08:49:37 GMT", 200),
+        ("Thursday, 01-Jan-37 00:00:00 GMT", 304),
+    ] {
+        let response = get(
+            &mut client,
+            "/plain.txt",
+            &format!("If-Modified-Since: {date}\r\n"),
+        );
+        assert_eq!(
+            response.status, status,
+            "RFC 9110 §5.6.7: If-Modified-Since: {date}"
+        );
+    }
+}
