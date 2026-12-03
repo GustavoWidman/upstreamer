@@ -535,6 +535,54 @@ fn malformed_requests_are_reset_and_the_connection_goes_on() {
     assert_eq!(head.path().as_bytes(), b"/");
 }
 
+/// RFC 9113 8.2.1: a field value that starts or ends with a space or a tab makes a request
+/// malformed, pseudo-header fields included, as a NUL, CR or LF anywhere does. Inside a value
+/// both are fine.
+#[test]
+fn whitespace_around_a_value_makes_a_request_malformed() {
+    let padded: [(&str, Request); 6] = [
+        (
+            "a leading space",
+            vec![GET[0], GET[1], GET[2], GET[3], ("x-a", " a")],
+        ),
+        (
+            "a trailing space",
+            vec![GET[0], GET[1], GET[2], GET[3], ("x-a", "a ")],
+        ),
+        (
+            "a leading tab",
+            vec![GET[0], GET[1], GET[2], GET[3], ("x-a", "\ta")],
+        ),
+        (
+            "a trailing tab",
+            vec![GET[0], GET[1], GET[2], GET[3], ("x-a", "a\t")],
+        ),
+        (
+            "a padded :path",
+            vec![GET[0], GET[1], GET[2], (":path", "/ ")],
+        ),
+        (
+            "a padded :authority",
+            vec![GET[0], GET[1], (":authority", " example.com"), GET[3]],
+        ),
+    ];
+    let mut client = Client::new();
+    let mut stream = 1;
+    for (what, fields) in padded {
+        let happened = client.ok(&headers(stream, &fields, true));
+        assert!(happened.is_empty(), "{what}");
+        assert_eq!(client.sent(), [reset(stream, Reason::Protocol)], "{what}");
+        stream += 2;
+    }
+    let inside = [GET[0], GET[1], GET[2], GET[3], ("x-a", "a b\tc")];
+    let (_, _, head) = client.open(stream, &inside, true);
+    assert!(
+        head.fields
+            .live()
+            .any(|(n, v, _)| (n, v) == (b"x-a", b"a b\tc"))
+    );
+}
+
 #[test]
 fn requests_that_cannot_be_routed_start_with_their_status() {
     let authority_and = |host: &'static str| {
@@ -963,6 +1011,41 @@ fn trailers_end_a_request_body() {
         assert_eq!(cancelled(&happened), [slot], "{bad:?}");
         assert_eq!(client.sent(), [reset(stream, Reason::Protocol)], "{bad:?}");
     }
+}
+
+/// RFC 9113 8.2.2 and 8.2.1 hold for a trailer section as for a head: a connection-specific
+/// field, TE other than "trailers", or whitespace around a value makes the request malformed.
+#[test]
+fn trailers_with_connection_specific_fields_or_padded_values_are_malformed() {
+    let bad = [
+        ("connection", "close"),
+        ("keep-alive", "1"),
+        ("proxy-connection", "x"),
+        ("transfer-encoding", "chunked"),
+        ("upgrade", "h2c"),
+        ("te", "gzip"),
+        ("checksum", " abc"),
+        ("checksum", "abc\t"),
+    ];
+    let mut client = Client::new();
+    let mut stream = 1;
+    for bad in bad {
+        let (slot, ..) = client.open(stream, &POST, false);
+        let happened = client.ok(&headers(stream, &[bad], true));
+        assert_eq!(cancelled(&happened), [slot], "{bad:?}");
+        assert_eq!(client.sent(), [reset(stream, Reason::Protocol)], "{bad:?}");
+        stream += 2;
+    }
+    let (slot, ..) = client.open(stream, &POST, false);
+    assert!(
+        client
+            .ok(&headers(stream, &[("te", "trailers")], true))
+            .is_empty()
+    );
+    assert_eq!(
+        client.session.engine.read(slot),
+        std::task::Poll::Ready(None)
+    );
 }
 
 #[test]
