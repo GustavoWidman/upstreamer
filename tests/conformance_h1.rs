@@ -5,7 +5,7 @@
 mod support;
 
 use serde_json::json;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Write};
 use std::time::Duration;
 use support::{Client, Origin, Proxy, Response, ok, site};
 
@@ -415,5 +415,49 @@ fn a_request_that_asks_to_close_is_the_last_served() {
         rest.is_empty(),
         "nothing after the close: {:?}",
         String::from_utf8_lossy(&rest)
+    );
+}
+
+/// RFC 9112 §9.8: the server sends its TLS closure alert before it closes, so the client can
+/// tell the end of the data from a cut connection, and copes with a client that closes without
+/// its own.
+#[test]
+fn a_tls_connection_ends_with_a_closure_alert() {
+    let port = support::Reserved::new();
+    let mut sites = json!([{
+        "name": "test",
+        "hosts": ["test.example"],
+        "routes": [{ "respond": { "body": "served" } }],
+    }]);
+    sites[0]["tls"] = json!({
+        "cert": "/nonexistent/fullchain.pem",
+        "key": "/nonexistent/key.pem",
+        "redirectHttp": false,
+        "http3": false,
+    });
+    let _proxy = Proxy::start_with(
+        sites,
+        json!({ "listen": { "http": [], "https": [port.addr] } }),
+    );
+    let connect =
+        || support::clients::TlsStream::connect_blocking(port.addr, "test.example", &[b"http/1.1"]);
+    let mut cut = connect();
+    cut.write_all(b"GET / HTTP/1.1\r\nHost: test.example\r\n\r\n")
+        .unwrap();
+    let mut status = [0u8; 15];
+    cut.read_exact(&mut status).unwrap();
+    assert_eq!(&status, b"HTTP/1.1 200 OK");
+    drop(cut);
+
+    let mut io = connect();
+    io.write_all(b"GET / HTTP/1.1\r\nHost: test.example\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut raw = Vec::new();
+    io.read_to_end(&mut raw)
+        .expect("the stream ends with a closure alert, not a bare TCP close");
+    let raw = String::from_utf8(raw).unwrap();
+    assert!(
+        raw.starts_with("HTTP/1.1 200 OK\r\n") && raw.ends_with("\r\n\r\nserved"),
+        "{raw:?}"
     );
 }
