@@ -538,6 +538,38 @@ async fn drain_sends_goaway_and_finishes_open_requests() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_left_unread_while_more_is_coming_leaves_the_core_serving() {
+    let port = reserve();
+    let routes = json!([{ "respond": { "body": "routed" } }]);
+    let _proxy = Proxy::start_with(
+        json!([tls_site(HOST, port.addr, true, routes)]),
+        json!({ "workers": 1 }),
+    );
+    let mut h3 = H3::connect(port.addr).await;
+    let request = http::Request::post(format!("https://{}/", h3.authority))
+        .header("content-length", "1000")
+        .body(())
+        .unwrap();
+    let mut stream = h3.send.send_request(request).await.unwrap();
+    stream
+        .send_data(Bytes::from_static(b"the first of 1000 bytes"))
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(support::PATIENCE, stream.recv_response())
+        .await
+        .expect("answered while the rest of the body is still to come")
+        .unwrap();
+    assert_eq!(response.status(), 200);
+
+    let fresh = tokio::time::timeout(support::PATIENCE, async {
+        H3::connect(port.addr).await.get("/").await
+    })
+    .await
+    .expect("the only core still serves new connections");
+    assert_eq!((fresh.status, &fresh.body[..]), (200, &b"routed"[..]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_head_with_too_many_fields_is_refused() {
     let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
     let mut h3 = H3::connect(port.addr).await;
