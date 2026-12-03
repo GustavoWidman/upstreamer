@@ -191,7 +191,7 @@ fn unknown_name_gets_an_alert_and_a_handshake_error() {
     assert_eq!(
         alert.downcast_ref::<rustls::Error>(),
         Some(&rustls::Error::AlertReceived(
-            rustls::AlertDescription::AccessDenied
+            rustls::AlertDescription::UnrecognisedName
         ))
     );
 }
