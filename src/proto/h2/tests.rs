@@ -868,6 +868,16 @@ fn a_new_initial_window_moves_the_window_of_open_streams() {
         Some(Reason::FlowControl),
         "a stream's window past 2^31-1"
     );
+    let mut client = Client::new();
+    client.get(1);
+    client.ok(&window_update(1, 1_000));
+    assert_eq!(
+        client
+            .feed(&settings(&[(4, (1 << 31) - 1), (4, 65_535)]))
+            .err(),
+        Some(Reason::FlowControl),
+        "settings apply in order: a window past 2^31-1 on the way"
+    );
     assert_eq!(
         Client::new().feed(&settings(&[(4, 1 << 31)])).err(),
         Some(Reason::FlowControl)

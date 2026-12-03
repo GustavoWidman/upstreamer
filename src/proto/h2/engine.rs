@@ -1093,13 +1093,23 @@ impl Engine {
         if std::mem::replace(&mut self.settings_seen, true) {
             self.budget.spend(self.now)?;
         }
+        // The last and the largest SETTINGS_INITIAL_WINDOW_SIZE: a frame may repeat it 2,730
+        // times, and moving every stream's window for each would cost their product.
+        let mut window: Option<(i64, i64)> = None;
         for setting in payload.as_chunks::<6>().0 {
             let id = u16::from_be_bytes([setting[0], setting[1]]);
             let value = frame::u32_at(&setting[2..]);
             match id {
                 frame::SETTINGS_HEADER_TABLE_SIZE => self.encoder.set_limit(value),
                 frame::SETTINGS_ENABLE_PUSH if value > 1 => return Err(Reason::Protocol),
-                frame::SETTINGS_INITIAL_WINDOW_SIZE => self.set_peer_window(value)?,
+                frame::SETTINGS_INITIAL_WINDOW_SIZE => {
+                    let value = i64::from(value);
+                    if value > MAX_WINDOW {
+                        return Err(Reason::FlowControl);
+                    }
+                    let largest = window.map_or(value, |(_, largest)| largest.max(value));
+                    window = Some((value, largest));
+                }
                 frame::SETTINGS_MAX_FRAME_SIZE
                     if !(frame::MAX_FRAME as u32..1 << 24).contains(&value) =>
                 {
@@ -1115,26 +1125,28 @@ impl Engine {
                 _ => {}
             }
         }
+        if let Some((value, largest)) = window {
+            self.set_peer_window(value, largest)?;
+        }
         frame::put_settings_ack(&mut self.out.buf);
         Ok(Event::None)
     }
 
-    /// A new SETTINGS_INITIAL_WINDOW_SIZE moves the window of every stream in progress by
-    /// the difference (RFC 9113 6.9.2).
-    fn set_peer_window(&mut self, value: u32) -> Result<(), Reason> {
-        let value = i64::from(value);
-        if value > MAX_WINDOW {
-            return Err(Reason::FlowControl);
-        }
+    /// A new SETTINGS_INITIAL_WINDOW_SIZE, `value`, moves the window of every stream in
+    /// progress by the difference (RFC 9113 6.9.2). The values of a frame apply in order, so
+    /// it is a flow-control error if any of them takes a window past the maximum, as the
+    /// `largest` of them does if any does.
+    fn set_peer_window(&mut self, value: i64, largest: i64) -> Result<(), Reason> {
         let delta = value - self.peer_window;
+        let widest = largest - self.peer_window;
         self.peer_window = value;
         for &(_, slot) in &self.open {
             let stream = &mut self.streams[slot as usize];
-            let was = stream.send_window;
-            stream.send_window += delta;
-            if stream.send_window > MAX_WINDOW {
+            if stream.send_window + widest > MAX_WINDOW {
                 return Err(Reason::FlowControl);
             }
+            let was = stream.send_window;
+            stream.send_window += delta;
             if was <= 0 && stream.send_window > 0 {
                 self.ready.mark(slot);
             }
