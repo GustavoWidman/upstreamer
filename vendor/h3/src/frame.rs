@@ -76,7 +76,12 @@ where
         loop {
             let end = self.try_recv(cx)?;
 
-            return match self.decoder.decode(self.stream.buf_mut())? {
+            let frame = self.decoder.decode(self.stream.buf_mut())?;
+            if frame.is_none() {
+                // What is buffered is the start of a frame that has not arrived whole.
+                self.stream.buf_mut().gather(self.decoder.longest_frame());
+            }
+            return match frame {
                 Some(Frame::Data(PayloadLen(len))) => {
                     self.remaining_data = len;
                     Poll::Ready(Ok(Some(Frame::Data(PayloadLen(len)))))
@@ -259,6 +264,14 @@ impl FrameDecoder {
 
     fn is_incomplete(&self) -> bool {
         self.expected.is_some() || self.skipping > 0
+    }
+
+    /// The most bytes a frame this decoder holds whole can take: its type, its length and the
+    /// longest payload it accepts.
+    fn longest_frame(&self) -> usize {
+        usize::try_from(self.max_buffered)
+            .unwrap_or(usize::MAX)
+            .saturating_add(2 * crate::proto::varint::VarInt::MAX_SIZE)
     }
 
     fn decode<B: Buf>(
