@@ -100,8 +100,16 @@ fn request(names: &[Box<str>]) -> Result<(Vec<u8>, String), String> {
     Ok((csr.der().to_vec(), key_pem))
 }
 
-/// The downloaded chain parses, its leaf is for `key_pem`'s key, and it names every name.
+/// The downloaded chain holds certificates only, parses, its leaf is for `key_pem`'s key, and
+/// it names every name.
 fn check_chain(chain_pem: &[u8], key_pem: &str, names: &[Box<str>]) -> Result<(), String> {
+    // RFC 8555 section 11.4: a CA could plant a key of its choosing in the chain file, and
+    // reading the certificates out of it would skip the key.
+    for at in memchr::memmem::find_iter(chain_pem, b"-----BEGIN") {
+        if !chain_pem[at + 10..].starts_with(b" CERTIFICATE-----") {
+            return Err("the issued chain holds a PEM block other than a certificate".to_owned());
+        }
+    }
     let chain = CertificateDer::pem_slice_iter(chain_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("the issued chain: {e}"))?;
@@ -552,6 +560,17 @@ mod tests {
             check_chain(b"", &key_pem, &wanted).is_err(),
             "no certificate"
         );
+        let good = chain(&key_pem, &["a.test", "b.test"]);
+        for extra in [
+            &key_pem[..],
+            "-----BEGIN X509 CRL-----\nAA==\n-----END X509 CRL-----\n",
+        ] {
+            let planted = [&good[..], extra.as_bytes()].concat();
+            assert_eq!(
+                check_chain(&planted, &key_pem, &wanted).unwrap_err(),
+                "the issued chain holds a PEM block other than a certificate"
+            );
+        }
     }
 
     #[test]
