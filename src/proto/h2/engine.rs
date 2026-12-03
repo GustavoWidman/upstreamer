@@ -1103,6 +1103,11 @@ impl Engine {
                 {
                     return Err(Reason::Protocol);
                 }
+                // RFC 9218 2.1: priority signals are ignored, whichever of the two the client
+                // sends.
+                frame::SETTINGS_NO_RFC7540_PRIORITIES if value > 1 => {
+                    return Err(Reason::Protocol);
+                }
                 // Frames sent never exceed the smallest SETTINGS_MAX_FRAME_SIZE, nothing is
                 // pushed, and no stream is opened from this side.
                 _ => {}
