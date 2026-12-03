@@ -22,9 +22,26 @@ pin_name="upstreamer-$1"
 store_path=$2
 auth=(--server-url "$NIKS3_SERVER_URL" --auth-token-script "$NIKS3_AUTH_TOKEN_SCRIPT")
 
+# Every request fetches a fresh OIDC token from GitHub before it reaches the cache, and a
+# runner's connection to either fails now and then: each request gets three tries. Each is safe
+# to repeat: a push skips what the cache holds, and a pin is set to the same path again.
+retry() {
+  local attempt
+  for attempt in 1 2 3; do
+    if "$@"; then
+      return 0
+    fi
+    if (( attempt < 3 )); then
+      echo "retrying in $((attempt * 15))s: $*" >&2
+      sleep $((attempt * 15))
+    fi
+  done
+  return 1
+}
+
 # Reuse a slot on retries, otherwise replace the oldest of three revision pins. Fixed
 # names bound retention without granting CI permission to delete pins.
-pins=$("$NIKS3_BIN" pins list "${auth[@]}" --json)
+pins=$(retry "$NIKS3_BIN" pins list "${auth[@]}" --json)
 revision_pin=$(jq -er --arg prefix "$pin_name" --arg path "$store_path" '
   [range(1; 4) | "\($prefix).revision-\(.)"] as $slots
   | (. // []) as $pins
@@ -35,11 +52,11 @@ revision_pin=$(jq -er --arg prefix "$pin_name" --arg path "$store_path" '
 ' <<< "$pins")
 
 # Upload before moving the public pin.
-"$NIKS3_BIN" push "${auth[@]}" --max-concurrent-uploads 2 --pin "$revision_pin" "$store_path"
-"$NIKS3_BIN" pins create "${auth[@]}" "$pin_name" "$store_path"
-nix path-info --refresh --store "$NIKS3_SERVER_URL" "$store_path"
+retry "$NIKS3_BIN" push "${auth[@]}" --max-concurrent-uploads 2 --pin "$revision_pin" "$store_path"
+retry "$NIKS3_BIN" pins create "${auth[@]}" "$pin_name" "$store_path"
+retry nix path-info --refresh --store "$NIKS3_SERVER_URL" "$store_path"
 
-pins=$("$NIKS3_BIN" pins list "${auth[@]}" --json)
+pins=$(retry "$NIKS3_BIN" pins list "${auth[@]}" --json)
 jq -e --arg name "$pin_name" --arg path "$store_path" '
   any(.[]; .name == $name and .store_path == $path)
 ' <<< "$pins" > /dev/null
