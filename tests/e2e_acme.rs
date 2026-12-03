@@ -11,6 +11,9 @@
 //! `pebble-challtestsrv` in `$PEBBLE` (a directory) or on `PATH`, and say they skipped when
 //! neither has them: `PEBBLE=$(nix build --print-out-paths nixpkgs#pebble)/bin cargo test
 //! --test e2e_acme`.
+//!
+//! Against a scripted CA that answers finalize with an order still processing: the client
+//! fetches the order again no sooner than the CA's `Retry-After`.
 
 mod support;
 
@@ -18,15 +21,16 @@ use rustls::RootCertStore;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use serde_json::{Value, json};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use support::clients::{h1_tls_get, served_chain};
 use support::{PATIENCE, Reserved};
@@ -147,25 +151,27 @@ fn is_self_signed(leaf: &CertificateDer<'_>) -> bool {
     issuer == subject
 }
 
+/// The next DER element of `input`, taken off it: its tag, its contents, and the whole element.
+fn next<'a>(input: &mut &'a [u8]) -> (u8, &'a [u8], &'a [u8]) {
+    let tag = input[0];
+    let (len, header) = match input[1] {
+        n if n < 0x80 => (usize::from(n), 2),
+        n => {
+            let count = usize::from(n & 0x7f);
+            let len = input[2..2 + count]
+                .iter()
+                .fold(0, |l, &b| l << 8 | usize::from(b));
+            (len, 2 + count)
+        }
+    };
+    let whole = &input[..header + len];
+    let body = &input[header..header + len];
+    *input = &input[header + len..];
+    (tag, body, whole)
+}
+
 /// The issuer and subject Names of a DER certificate (RFC 5280 section 4.1).
 fn issuer_and_subject(der: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    fn next<'a>(input: &mut &'a [u8]) -> (u8, &'a [u8], &'a [u8]) {
-        let tag = input[0];
-        let (len, header) = match input[1] {
-            n if n < 0x80 => (usize::from(n), 2),
-            n => {
-                let count = usize::from(n & 0x7f);
-                let len = input[2..2 + count]
-                    .iter()
-                    .fold(0, |l, &b| l << 8 | usize::from(b));
-                (len, 2 + count)
-            }
-        };
-        let whole = &input[..header + len];
-        let body = &input[header..header + len];
-        *input = &input[header + len..];
-        (tag, body, whole)
-    }
     let mut input = der;
     let (_, mut cert, _) = next(&mut input);
     let (_, mut tbs, _) = next(&mut cert);
@@ -255,6 +261,40 @@ fn before_issuance_a_site_serves_a_self_signed_certificate_and_the_redirect() {
     );
 }
 
+/// The HTTPS identity of a CA under test: a fresh root, written to `root` for the proxy to
+/// trust, and a certificate it signs for `localhost` and 127.0.0.1.
+struct FrontEnd {
+    root: PathBuf,
+    issuer: rcgen::CertifiedIssuer<'static, rcgen::KeyPair>,
+    cert: CertificateDer<'static>,
+    key: rcgen::KeyPair,
+}
+
+impl FrontEnd {
+    fn new(dir: &Path) -> FrontEnd {
+        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca.distinguished_name
+            .push(rcgen::DnType::CommonName, "test WFE root");
+        let issuer =
+            rcgen::CertifiedIssuer::self_signed(ca, rcgen::KeyPair::generate().unwrap()).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert =
+            rcgen::CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
+                .unwrap()
+                .signed_by(&key, &issuer)
+                .unwrap();
+        let root = dir.join("wfe-root.pem");
+        std::fs::write(&root, pem("CERTIFICATE", issuer.der())).unwrap();
+        FrontEnd {
+            root,
+            issuer,
+            cert: cert.der().clone(),
+            key,
+        }
+    }
+}
+
 /// pebble and pebble-challtestsrv, killed when dropped.
 struct Pebble {
     children: Vec<Child>,
@@ -296,25 +336,11 @@ impl Pebble {
             return None;
         };
         let dir = tempfile::tempdir().unwrap();
-        let ca_key = rcgen::KeyPair::generate().unwrap();
-        let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
-        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        ca.distinguished_name
-            .push(rcgen::DnType::CommonName, "test WFE root");
-        let ca_cert = ca.self_signed(&ca_key).unwrap();
-        let issuer = rcgen::Issuer::new(ca, ca_key);
-        let wfe_key = rcgen::KeyPair::generate().unwrap();
-        let wfe =
-            rcgen::CertificateParams::new(vec!["localhost".to_owned(), "127.0.0.1".to_owned()])
-                .unwrap()
-                .signed_by(&wfe_key, &issuer)
-                .unwrap();
-        let wfe_root = dir.path().join("wfe-root.pem");
-        std::fs::write(&wfe_root, pem("CERTIFICATE", ca_cert.der())).unwrap();
-        std::fs::write(dir.path().join("wfe.pem"), pem("CERTIFICATE", wfe.der())).unwrap();
+        let wfe = FrontEnd::new(dir.path());
+        std::fs::write(dir.path().join("wfe.pem"), pem("CERTIFICATE", &wfe.cert)).unwrap();
         std::fs::write(
             dir.path().join("wfe.key"),
-            pem("PRIVATE KEY", &wfe_key.serialize_der()),
+            pem("PRIVATE KEY", &wfe.key.serialize_der()),
         )
         .unwrap();
 
@@ -363,7 +389,7 @@ impl Pebble {
         let mut pebble = Pebble {
             children: vec![dns_server, pebble],
             directory: format!("https://localhost:{}/dir", listen.port()),
-            wfe_root,
+            wfe_root: wfe.root,
             issuer_root: CertificateDer::from(Vec::new()),
             dns_management,
             _dir: dir,
@@ -561,4 +587,280 @@ fn a_certificate_is_renewed_two_thirds_into_its_life() {
         "renewed {after:?} after the first issuance, about 8s into a 12s life"
     );
     assert_ne!(first, second);
+}
+
+/// How long the scripted CA says an order it was asked to finalize stays processing: its
+/// `Retry-After` for that order.
+const ISSUING: Duration = Duration::from_secs(2);
+
+/// A scripted ACME CA for one name, over HTTPS on `localhost`. The account's authorization for
+/// the name is already valid; finalize answers that the order is processing for [`ISSUING`],
+/// after which the order is valid with the certificate the CA signed for the request's key.
+struct ScriptedCa {
+    directory: String,
+    /// The root of its HTTPS certificate, which the proxy must trust.
+    root: PathBuf,
+    log: Arc<Mutex<CaLog>>,
+    _dir: tempfile::TempDir,
+}
+
+/// What the scripted CA saw.
+#[derive(Default)]
+struct CaLog {
+    /// When it answered finalize.
+    finalized: Option<Instant>,
+    /// Every fetch of the order after that.
+    fetched: Vec<Instant>,
+    issued: Option<CertificateDer<'static>>,
+}
+
+/// The scripted CA's answers, shared by its connections.
+struct Script {
+    base: String,
+    name: &'static str,
+    issuer: rcgen::CertifiedIssuer<'static, rcgen::KeyPair>,
+    nonces: AtomicU64,
+    log: Arc<Mutex<CaLog>>,
+}
+
+impl ScriptedCa {
+    fn start(name: &'static str) -> ScriptedCa {
+        let dir = tempfile::tempdir().unwrap();
+        let front = FrontEnd::new(dir.path());
+        let key = PrivateKeyDer::Pkcs8(front.key.serialize_der().into());
+        let tls = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![front.cert], key)
+            .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = format!("https://localhost:{port}");
+        let log = Arc::new(Mutex::new(CaLog::default()));
+        let script = Arc::new(Script {
+            base: base.clone(),
+            name,
+            issuer: front.issuer,
+            nonces: AtomicU64::new(0),
+            log: log.clone(),
+        });
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(sock) = sock else { return };
+                let (script, tls) = (script.clone(), tls.clone());
+                std::thread::spawn(move || script.serve(sock, tls));
+            }
+        });
+        ScriptedCa {
+            directory: format!("{base}/dir"),
+            root: front.root,
+            log,
+            _dir: dir,
+        }
+    }
+}
+
+impl Script {
+    /// Answers the one request of a connection (the proxy closes each after one) and closes it.
+    fn serve(&self, sock: TcpStream, tls: Arc<rustls::ServerConfig>) {
+        sock.set_read_timeout(Some(PATIENCE)).unwrap();
+        let conn = rustls::ServerConnection::new(tls).unwrap();
+        let mut reader = BufReader::new(rustls::StreamOwned::new(conn, sock));
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            match reader.read_line(&mut head) {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+        let length = support::header(&head, "content-length").map_or(0, |n| n.parse().unwrap());
+        let mut body = vec![0; length];
+        if reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        let mut words = head.split(' ');
+        let (method, path) = (words.next().unwrap(), words.next().unwrap());
+        let (status, fields, answer) = self.answer(method, path, &body);
+        let nonce = self.nonces.fetch_add(1, Ordering::Relaxed);
+        let stream = reader.get_mut();
+        let _ = write!(
+            stream,
+            "HTTP/1.1 {status}\r\nreplay-nonce: n{nonce}\r\ncontent-length: {}\r\n\
+             connection: close\r\n{fields}\r\n{answer}",
+            answer.len()
+        );
+        stream.conn.send_close_notify();
+        let _ = stream.flush();
+    }
+
+    /// The status line's code and reason, extra fields, and the body.
+    fn answer(&self, method: &str, path: &str, body: &[u8]) -> (&'static str, String, String) {
+        let base = &self.base;
+        let order = |status: &str| {
+            let mut order = json!({
+                "status": status,
+                "identifiers": [{ "type": "dns", "value": self.name }],
+                "authorizations": [format!("{base}/authz/1")],
+                "finalize": format!("{base}/finalize/1"),
+            });
+            if status == "valid" {
+                order["certificate"] = json!(format!("{base}/cert/1"));
+            }
+            order.to_string()
+        };
+        let processing = || {
+            let wait = format!("retry-after: {}\r\n", ISSUING.as_secs());
+            ("200 OK", wait, order("processing"))
+        };
+        match (method, path) {
+            ("GET", "/dir") => {
+                let directory = json!({
+                    "newNonce": format!("{base}/nonce"),
+                    "newAccount": format!("{base}/account"),
+                    "newOrder": format!("{base}/order"),
+                });
+                ("200 OK", String::new(), directory.to_string())
+            }
+            ("HEAD", "/nonce") => ("200 OK", String::new(), String::new()),
+            ("POST", "/account") => {
+                let location = format!("location: {base}/account/1\r\n");
+                let account = json!({ "status": "valid" });
+                ("201 Created", location, account.to_string())
+            }
+            ("POST", "/order") => {
+                let location = format!("location: {base}/order/1\r\n");
+                ("201 Created", location, order("ready"))
+            }
+            ("POST", "/authz/1") => {
+                let authorization = json!({
+                    "status": "valid",
+                    "identifier": { "type": "dns", "value": self.name },
+                    "challenges": [],
+                });
+                ("200 OK", String::new(), authorization.to_string())
+            }
+            ("POST", "/finalize/1") => {
+                let cert = self.issue(&csr_of(body));
+                let mut log = self.log.lock().unwrap();
+                log.issued = Some(cert);
+                log.finalized = Some(Instant::now());
+                processing()
+            }
+            ("POST", "/order/1") => {
+                let mut log = self.log.lock().unwrap();
+                let Some(finalized) = log.finalized else {
+                    return ("200 OK", String::new(), order("ready"));
+                };
+                log.fetched.push(Instant::now());
+                match finalized.elapsed() < ISSUING {
+                    true => processing(),
+                    false => ("200 OK", String::new(), order("valid")),
+                }
+            }
+            ("POST", "/cert/1") => {
+                let log = self.log.lock().unwrap();
+                let leaf = log.issued.as_ref().unwrap();
+                let chain = pem("CERTIFICATE", leaf) + &pem("CERTIFICATE", self.issuer.der());
+                ("200 OK", String::new(), chain)
+            }
+            _ => ("404 Not Found", String::new(), String::new()),
+        }
+    }
+
+    /// A certificate for the name and the key of `csr`, a PKCS #10 request (RFC 2986) for a
+    /// P-256 key, which is what the proxy sends.
+    fn issue(&self, csr: &[u8]) -> CertificateDer<'static> {
+        let mut input = csr;
+        let (_, mut request, _) = next(&mut input);
+        let (_, mut info, _) = next(&mut request);
+        next(&mut info); // version
+        next(&mut info); // subject
+        let (_, mut key_info, _) = next(&mut info);
+        next(&mut key_info); // algorithm
+        let (_, bits, _) = next(&mut key_info);
+        let key = P256(bits[1..].to_vec());
+        let params = rcgen::CertificateParams::new(vec![self.name.to_owned()]).unwrap();
+        params.signed_by(&key, &self.issuer).unwrap().der().clone()
+    }
+}
+
+/// A P-256 public key: the point of its SubjectPublicKeyInfo.
+struct P256(Vec<u8>);
+
+impl rcgen::PublicKeyData for P256 {
+    fn der_bytes(&self) -> &[u8] {
+        &self.0
+    }
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ECDSA_P256_SHA256
+    }
+}
+
+/// The CSR of a finalize request: the `csr` of its JWS payload (RFC 8555 section 7.4).
+fn csr_of(jws: &[u8]) -> Vec<u8> {
+    let jws: Value = serde_json::from_slice(jws).unwrap();
+    let payload: Value =
+        serde_json::from_slice(&base64url(jws["payload"].as_str().unwrap())).unwrap();
+    base64url(payload["csr"].as_str().unwrap())
+}
+
+/// Decodes unpadded base64url (RFC 4648 section 5).
+fn base64url(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let (mut bits, mut held) = (0u32, 0);
+    for c in text.bytes() {
+        let value = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            _ => panic!("{:?} is not base64url", c as char),
+        };
+        bits = bits << 6 | u32::from(value);
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            bytes.push((bits >> held) as u8);
+        }
+    }
+    bytes
+}
+
+#[test]
+fn an_order_the_ca_is_still_issuing_is_fetched_again_only_when_the_ca_said() {
+    let ca = ScriptedCa::start("a.test");
+    let state = tempfile::tempdir().unwrap();
+    let acme = json!({ "email": "ops@example.com", "directory": ca.directory });
+    let proxy = Upstreamer::start(
+        json!([site("a", &["a.test"], acme)]),
+        state.path(),
+        Some(&ca.root),
+        None,
+    );
+
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let issued = ca.log.lock().unwrap().issued.clone();
+        if issued.is_some_and(|cert| proxy.leaf("a.test") == cert) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a.test: the certificate the CA issued is not served"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let log = ca.log.lock().unwrap();
+    let first = log.fetched[0].duration_since(log.finalized.unwrap());
+    assert!(
+        first >= ISSUING,
+        "the order was fetched {first:?} after finalize answered that it is processing, with \
+         Retry-After {ISSUING:?}"
+    );
 }

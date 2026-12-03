@@ -56,17 +56,23 @@ pub(super) async fn issue(
         let url = parse_url(authorization)?;
         ca.authorize(&url, plan, challenges).await?;
     }
+    let current = ca.get(&order_url).await?;
     let order: Order = ca
-        .poll(&order_url, |o: &Order| o.status != Status::Pending)
+        .poll(&order_url, current, |o: &Order| o.status != Status::Pending)
         .await?;
     order.expect(Status::Ready, "ready to finalize")?;
 
     let (csr, key_pem) = request(&plan.names)?;
     let finalize = parse_url(&order.finalize)?;
-    ca.post(&finalize, &json!({ "csr": base64url(&csr) }).to_string())
+    let finalized = ca
+        .post(&finalize, &json!({ "csr": base64url(&csr) }).to_string())
         .await?;
+    // The answer to finalize is the order (RFC 8555 section 7.4). One still processing is
+    // fetched again only after its Retry-After, not while the CA issues: pebble before 2.10.2
+    // never answers a fetch that meets the end of its issuance.
+    let current = (json(&finalized, &finalize)?, finalized.retry_after);
     let order: Order = ca
-        .poll(&order_url, |o: &Order| {
+        .poll(&order_url, current, |o: &Order| {
             !matches!(o.status, Status::Ready | Status::Processing)
         })
         .await?;
@@ -335,8 +341,11 @@ impl<'a> Session<'a> {
         if challenge.status == Status::Pending {
             self.post(&parse_url(&challenge.url)?, "{}").await?;
         }
+        let current = self.get(url).await?;
         let done: Authorization = self
-            .poll(url, |a: &Authorization| a.status != Status::Pending)
+            .poll(url, current, |a: &Authorization| {
+                a.status != Status::Pending
+            })
             .await?;
         if done.status == Status::Valid {
             return Ok(());
@@ -359,18 +368,18 @@ impl<'a> Session<'a> {
         Ok((json(&response, url)?, response.retry_after))
     }
 
-    /// Fetches `url` until `done` holds, waiting as the CA asks between fetches.
+    /// Fetches `url` again until `done` holds, starting from `current`: the resource as the
+    /// CA last answered it, with that answer's `Retry-After`. Each fetch waits as the answer
+    /// before it asked.
     async fn poll<T: DeserializeOwned>(
         &mut self,
         url: &Url,
+        current: (T, Option<Duration>),
         done: impl Fn(&T) -> bool,
     ) -> Result<T, Failure> {
         let deadline = Instant::now() + PATIENCE;
-        loop {
-            let (value, retry_after) = self.get(url).await?;
-            if done(&value) {
-                return Ok(value);
-            }
+        let (mut value, mut retry_after) = current;
+        while !done(&value) {
             if Instant::now() >= deadline {
                 return Err(
                     format!("{url}: still in progress after {}s", PATIENCE.as_secs()).into(),
@@ -378,7 +387,9 @@ impl<'a> Session<'a> {
             }
             let wait = retry_after.unwrap_or(POLL_MIN).clamp(POLL_MIN, POLL_MAX);
             tokio::time::sleep(wait).await;
+            (value, retry_after) = self.get(url).await?;
         }
+        Ok(value)
     }
 
     /// A signed request. A `badNonce` rejection is sent again with the nonce it carried; any
