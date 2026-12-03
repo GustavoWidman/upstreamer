@@ -1,0 +1,167 @@
+# HTTP/3 conformance
+
+What RFC 9114 (HTTP/3), RFC 9204 (QPACK), RFC 9000 and RFC 9001 (QUIC and its TLS), RFC 7838 (`Alt-Svc`), RFC 8470 (early data) and RFC 9218 (priorities) require of upstreamer as an HTTP/3 server, and what shows it holds.
+
+upstreamer serves HTTP/3 with quinn 0.11 (QUIC), h3 0.0.8 (HTTP/3 framing and QPACK), a vendored h3-quinn between the two (`vendor/h3-quinn`), and rustls (TLS 1.3). `src/proto/h3.rs` turns a request head into the pipeline's exchange and writes the response. The QUIC transport settings come from `limits` and `timeouts` (`src/proto/h3.rs`, `transport`), and TLS from `src/tls/mod.rs`. A requirement h3 or quinn meets is listed all the same: it holds for upstreamer only as long as the dependency and upstreamer's configuration of it do.
+
+Status:
+
+- **covered**: upstreamer behaves as required, and the evidence names a test that drives the binary over a socket and fails if that breaks.
+- **fixed**: upstreamer did not, and the pull request in the evidence makes it so, with a test that fails without the fix.
+- **open**: upstreamer does not, and no pull request fixes it yet.
+- **deviation**: upstreamer does otherwise on purpose; the evidence gives the reason.
+- **untested**: upstreamer behaves as required by construction, shown in the code cited, and no test here drives it.
+- **not applicable**: the requirement binds a role or a feature upstreamer does not have.
+
+Tests named without a file are in `tests/conformance_h3.rs`. `h3spec:` names a case of [h3spec](https://github.com/kazu-yamamoto/h3spec) 0.1.15, which `tests/h3spec.rs` runs against the binary (#22): a listed case passes, unless the row says it is excluded there.
+
+## RFC 9114: HTTP/3
+
+### Malformed requests (§4.1.2, §4.2, §4.3, §4.4)
+
+| Requirement | Level | Status | Evidence |
+|---|---|---|---|
+| §4.1.2 "Malformed requests or responses that are detected MUST be treated as a stream error of type H3_MESSAGE_ERROR." | MUST | fixed | #35: a malformed request is stopped and reset with H3_MESSAGE_ERROR, with no response. `malformed_requests_are_reset_with_h3_message_error` (tests/e2e_h3.rs) |
+| §4.1.2 a request "is malformed if the value of the Content-Length header field does not equal the sum of the DATA frame lengths received" | MUST | fixed | #35: a body shorter or longer than its length, and a length with no body, are reset and never reach the origin. Same test. A body a route never reads is never counted. |
+| §4.1.2 a content-length that is not a length, or two that disagree (RFC 9110 §8.6) | MUST | fixed | #35: `5x`, `+5`, and `5` with `6` are reset. Same test. |
+| §4.2 "any message containing connection-specific fields MUST be treated as malformed" | MUST | fixed | #35: `connection`, `keep-alive`, `proxy-connection`, `transfer-encoding` and `upgrade` are reset. Same test; h3spec: "MUST treat a request with connection as malformed" and its four siblings (excluded in #22 until #35). |
+| §4.2 TE "MUST NOT contain any value other than "trailers"" | MUST | fixed | #35: `te: gzip` is reset, `te: trailers` is served. Same test; h3spec: "MUST treat a request with te as malformed", "MUST accept TE with trailers". |
+| §4.2 "A request or response containing uppercase characters in field names MUST be treated as malformed." | MUST | covered | `malformed_pseudo_headers_and_names_reset_the_request` (h3 refuses the name) |
+| §4.3.1 "All HTTP/3 requests MUST include exactly one value for the :method, :scheme, and :path pseudo-header fields" (a missing one) | MUST | covered | h3spec: "MUST send H3_MESSAGE_ERROR if mandatory pseudo-header fields are absent" |
+| §4.3.1 the same, a repeated pseudo-header | MUST | open | h3 0.0.8 keeps the last value. h3spec: "MUST send H3_MESSAGE_ERROR if a pseudo-header is duplicated" (excluded in #22). Fixed upstream in hyperium/h3#395, unreleased. |
+| §4.1.2, §4.3 "pseudo-header fields after fields" make a message malformed | MUST | open | h3 0.0.8 does not check the order. h3spec: "MUST send H3_MESSAGE_ERROR if pseudo-header fields exist after fields" (excluded in #22). |
+| §4.3 prohibited pseudo-header fields make a message malformed | MUST | covered | h3spec: "MUST send H3_MESSAGE_ERROR if prohibited pseudo-header fields are present" |
+| §4.3.1 :path "MUST NOT be empty for "http" or "https" URIs" | MUST | covered | `malformed_pseudo_headers_and_names_reset_the_request` |
+| §4.3.1 :authority and Host: "If both fields are present, they MUST contain the same value." | MUST | covered | h3 resets a request whose two differ: `malformed_pseudo_headers_and_names_reset_the_request` |
+| §4.4 "A CONNECT request that does not conform to these restrictions is malformed." (:scheme or :path present) | MUST | fixed | #35: such a CONNECT was routed as an ordinary request and forwarded to the origin. It is reset with H3_MESSAGE_ERROR. Same test as the first row. |
+| §4.4 a well-formed CONNECT: the proxy opens no tunnel | n/a | covered | 400, as on h2. `a_connect_request_is_refused` |
+| §4.2.2 "A server that receives a larger field section than it is willing to handle can send an HTTP 431" | none | fixed | #39: past 24,576 fields h3 panicked building its header map, which aborts the release binary, and `limits.maxHeadBytes` above 768 KiB let a 25 KB head reach that. The limit over HTTP/3 is at most 768 KiB, and h3 answers 431. `a_head_of_more_fields_than_a_header_map_holds_is_refused` (tests/e2e_h3.rs). More fields than `limits.maxHeaderFields` draw 431: `a_head_with_too_many_fields_is_refused` (tests/e2e_h3.rs). |
+
+### Request and response streams (§4.1)
+
+| Requirement | Level | Status | Evidence |
+|---|---|---|---|
+| §4.1 "The error code H3_NO_ERROR SHOULD be used when requesting that the client stop sending on the request stream." | SHOULD | fixed | #44: a route that answered before reading the body stopped the stream with code 0 when it was dropped, not with H3_NO_ERROR. A client treats an unknown code as H3_NO_ERROR (§8.1), so the response was not lost. `a_response_sent_before_the_end_of_a_body_stops_it_with_h3_no_error` (tests/e2e_h3.rs) |
+| §4.1 a server MAY "abort reading the request stream, send a complete response, and cleanly close the sending part of the stream" without a stop that aborts the process | MAY | covered | `a_body_left_unread_while_more_is_coming_leaves_the_core_serving` (tests/e2e_h3.rs, the vendored hyperium/h3#331 fix) |
+| §4.1 "After sending a final response, the server MUST close the stream for sending." | MUST | covered | every response is read to its end: `a_megabyte_streams_both_ways_with_and_without_a_length` (tests/e2e_h3.rs) |
+| §4.1.2 a response without content can carry its Content-Length | n/a | covered | HEAD keeps the origin's length: `curl_gets_and_moves_a_megabyte_both_ways_over_h3` (tests/e2e_h3.rs, needs curl with HTTP/3) |
+| §4.2 "An endpoint MUST NOT generate an HTTP/3 field section containing connection-specific fields"; "An intermediary transforming an HTTP/1.x message to HTTP/3 MUST remove connection-specific header fields" | MUST | covered | `connection_specific_fields_of_an_origin_stay_off_h3_responses`, which also shows response names lowercase |
+
+### Connection shutdown (§5)
+
+| Requirement | Level | Status | Evidence |
+|---|---|---|---|
+| §5 "the terminating endpoint SHOULD first send a GOAWAY frame"; §5.2 graceful shutdown by GOAWAY | SHOULD | covered | on SIGTERM: `drain_sends_goaway_and_finishes_open_requests` (tests/e2e_h3.rs), `sigterm_finishes_requests_in_flight_on_every_protocol_and_exits_0` (tests/lifecycle.rs). On handover to a new process: `requests_in_flight_finish_on_the_old_process_while_the_new_one_serves` (tests/e2e_upgrade.rs). |
+| §5.2 requests below the GOAWAY identifier are processed; those at or above it are not | MUST | covered | `drain_sends_goaway_and_finishes_open_requests`: the request in flight finishes, a later one is refused, and the connection closes with H3_NO_ERROR. |
+| §4.1.1 a refused request "SHOULD abort its response stream with the error code H3_REQUEST_REJECTED"; "Servers MUST NOT use the H3_REQUEST_REJECTED error code for requests that were partially or fully processed." | SHOULD, MUST | untested | `reject` in `src/proto/h3.rs` stops and resets only streams at or past the GOAWAY identifier, which never reach the pipeline. The drain test checks that the request fails, not its code. |
+| §5.2 "Receiving a GOAWAY containing a larger identifier than previously received MUST be treated as a connection error of type H3_ID_ERROR." | MUST | covered | h3spec: "MUST send H3_ID_ERROR if GOAWAY goes up" |
+| §5.1 idle connections: the QUIC idle timeout | n/a | covered | see RFC 9000 §10.1 below |
+
+### Streams (§6)
+
+| Requirement | Level | Status | Evidence |
+|---|---|---|---|
+| §6.2 "the transport parameters sent by both clients and servers MUST allow the peer to create at least three unidirectional streams" | MUST | covered | quinn's default of 100. Every h3 client in the tests opens its control, encoder and decoder streams. h3spec opens them in each HTTP/3 case. |
+| §6.2 "Recipients of unknown stream types MUST either abort reading of the stream or discard incoming data" | MUST | covered | stopped with H3_STREAM_CREATION_ERROR: `a_unidirectional_stream_of_unknown_type_is_stopped_and_the_connection_goes_on` |
+| §6.2.1 a second control stream "MUST be treated as a connection error of type H3_STREAM_CREATION_ERROR" | MUST | covered | h3spec: "MUST send H3_STREAM_CREATION_ERROR if a second control stream is opened" |
+| §6.2.1 "If either control stream is closed at any point, this MUST be treated as a connection error of type H3_CLOSED_CRITICAL_STREAM." | MUST | covered | h3spec: "MUST send H3_CLOSED_CRITICAL_STREAM if a control stream is closed" |
+| §6.2.1 a first control frame other than SETTINGS "MUST be treated as a connection error of type H3_MISSING_SETTINGS" | MUST | covered | h3spec: "MUST send H3_MISSING_SETTINGS if the first control frame is not SETTINGS" |
+| §6.2.2 "if a server receives a client-initiated push stream, this MUST be treated as a connection error of type H3_STREAM_CREATION_ERROR" | MUST | open | h3 0.0.8 drops the stream and goes on. h3spec: "MUST send H3_STREAM_CREATION_ERROR if a client opens a push stream" (excluded in #22). |
+| §4.6 server push | MAY | not applicable | upstreamer never pushes: it sends no PUSH_PROMISE. |
+
+### Frames (§7)
+
+| Requirement | Level | Status | Evidence |
+|---|---|---|---|
+| §4.1 "Receipt of an invalid sequence of frames MUST be treated as a connection error of type H3_FRAME_UNEXPECTED." | MUST | covered | h3spec: "MUST send H3_FRAME_UNEXPECTED if DATA is received before HEADERS" |
+| §7.1 "When a stream terminates cleanly, if the last frame on the stream was truncated, this MUST be treated as a connection error of type H3_FRAME_ERROR." | MUST | open | h3 0.0.8 reads a DATA frame cut short by FIN as the end of the body (hyperium/h3#386). A request with a content-length is still checked (#35). One without is forwarded short, chunked, as complete. |
+| §7.1 a frame payload "that terminates before the end of the identified fields MUST be treated as a connection error of type H3_FRAME_ERROR" | MUST | open | a SETTINGS frame cut mid-parameter closes the connection with H3_SETTINGS_ERROR, not H3_FRAME_ERROR. h3spec: "MUST send H3_FRAME_ERROR if a SETTINGS frame stops mid-parameter" (excluded in #22). |
+| §7.1 a payload "that contains additional bytes after the identified fields" (the same error) | MUST | open | h3 0.0.8 ignores octets after MAX_PUSH_ID's push ID. h3spec: "MUST send H3_FRAME_ERROR if MAX_PUSH_ID has octets after its push ID" (excluded in #22). |
+| §7.2.1, §7.2.2 DATA or HEADERS on the control stream: H3_FRAME_UNEXPECTED | MUST | covered | h3spec: "MUST send H3_FRAME_UNEXPECTED if a DATA frame is received on a control stream" and the HEADERS case |
+| §7.2.3 "Receiving a CANCEL_PUSH frame on a stream other than the control stream MUST be treated as a connection error of type H3_FRAME_UNEXPECTED." | MUST | open | h3 0.0.8 closes the connection with H3_FRAME_ERROR. h3spec: "MUST send H3_FRAME_UNEXPECTED if CANCEL_PUSH is received in a request stream" (excluded in #22). |
+| §7.2.3 a CANCEL_PUSH naming a push ID above the maximum: H3_ID_ERROR | MUST | open | h3 0.0.8 ignores CANCEL_PUSH. h3spec: "MUST send H3_ID_ERROR if CANCEL_PUSH names a push ID not allowed" (excluded in #22). |
+| §7.2.4 "If an endpoint receives a second SETTINGS frame on the control stream, the endpoint MUST respond with a connection error of type H3_FRAME_UNEXPECTED." | MUST | covered | h3spec: "MUST send H3_FRAME_UNEXPECTED if a second SETTINGS frame is received" |
+| §7.2.4.1 reserved HTTP/2 settings "MUST NOT be sent, and their receipt MUST be treated as a connection error of type H3_SETTINGS_ERROR" | MUST | covered | h3spec: "MUST send H3_SETTINGS_ERROR if HTTP/2 settings are included", "MUST NOT stop reading settings at a reserved identifier" |
+| §7.2.4 "A receiver MAY treat the presence of duplicate setting identifiers as a connection error of type H3_SETTINGS_ERROR." | MAY | deviation | h3 0.0.8 takes the last value, which the MAY allows. h3spec: "treats a repeated setting identifier as an error whatever its value" (excluded in #22). |
+| §7.2.5 "A server MUST treat the receipt of a PUSH_PROMISE frame as a connection error of type H3_FRAME_UNEXPECTED." | MUST | covered | h3spec: "MUST send H3_FRAME_UNEXPECTED if PUSH_PROMISE is received" |
+| §7.2.7 "receipt of a MAX_PUSH_ID frame that contains a smaller value than previously received MUST be treated as a connection error of type H3_ID_ERROR" | MUST | open | h3 0.0.8 ignores MAX_PUSH_ID. h3spec: "MUST send H3_ID_ERROR if MAX_PUSH_ID goes down" (excluded in #22). |
+| §7.2.8 HTTP/2 frame types "MUST NOT be sent, and their receipt MUST be treated as a connection error of type H3_FRAME_UNEXPECTED" | MUST | covered | `an_http2_frame_type_closes_the_connection_with_h3_frame_unexpected` |
+| §7.2.8, §9 reserved and unknown frame types: "Endpoints MUST NOT consider these frames to have any meaning upon receipt." | MUST | covered | h3spec: "MUST ignore a frame of unknown type, however long". Ignoring a long one costs memory: see §10.5. |
+
+### Limits (§10.5)
+
+| Requirement | Level | Status | Evidence |
+|---|---|---|---|
+| §10.5 "Implementations SHOULD track the use of these features and set limits on their use." Frames other than DATA | SHOULD | open | h3 0.0.8 holds such a frame whole before it decodes it, and each read hands the client more flow-control credit. A HEADERS frame declared 2^40 bytes long, or a reserved frame on the control stream, makes the proxy keep everything sent on it: 28 MiB in 10 s in a debug build, without end. Failing tests on branch `fix/h3-frame-buffering`: `a_head_frame_longer_than_any_head_is_refused_unread`, `a_long_unknown_frame_on_the_control_stream_is_skipped_unbuffered` (tests/e2e_h3.rs). The fix belongs in h3 (hyperium/h3#366, #387, unmerged), and vendoring h3 takes a `[patch.crates-io]` entry in `Cargo.toml`. h3spec: "MUST NOT buffer an over-long frame on a control stream" (excluded in #22). |
+| §10.5 the same, request data held per connection | SHOULD | deviation | quinn's default flow control holds up to 1.25 MB per stream with no connection-wide bound. With `limits.maxStreams` at 128, a connection whose bodies wait on a slow origin can hold 160 MB, where h2 holds at most 4 MiB. A connection-wide window would also cap one connection's upload rate, and quinn's defaults are kept until that is measured. The QPACK streams h3 never reads hold up to 1.25 MB each for the connection's life. |
+| §10.5 a field section's decoded size | SHOULD | covered | `limits.maxHeadBytes`, at most 768 KiB, bounds what h3 decodes: `a_head_of_more_fields_than_a_header_map_holds_is_refused` (tests/e2e_h3.rs, #39) |
+
+## RFC 9204: QPACK
+
+h3 0.0.8 decodes without a dynamic table. It sends neither `SETTINGS_QPACK_MAX_TABLE_CAPACITY` nor `SETTINGS_QPACK_BLOCKED_STREAMS`, so both are 0, and it encodes responses from the static table and literals.
+
+| Requirement | Level | Status | Evidence |
+|---|---|---|---|
+| §2.2.3 a reference to a dynamic table entry that is not there "MUST treat this as a connection error of type QPACK_DECOMPRESSION_FAILED" | MUST | covered | h3spec: "MUST send QPACK_DECOMPRESSION_FAILED if a field line references a dynamic table entry that is not there" |
+| §2.1.2 blocked streams beyond `SETTINGS_QPACK_BLOCKED_STREAMS` (0) | MUST | covered | any Required Insert Count above 0 draws QPACK_DECOMPRESSION_FAILED: same case |
+| §3.1, §4.1.2 an invalid static index, a field line cut short, a badly padded Huffman string | MUST | covered | h3spec: the three QPACK_DECOMPRESSION_FAILED cases |
+| §4.2 "Receipt of a second instance of either stream type MUST be treated as a connection error of type H3_STREAM_CREATION_ERROR." | MUST | covered | h3spec: "MUST send H3_STREAM_CREATION_ERROR if a second encoder stream is opened", and the decoder case |
+| §4.2 "Closure of either unidirectional stream type MUST be treated as a connection error of type H3_CLOSED_CRITICAL_STREAM." | MUST | open | h3 0.0.8 never reads the client's encoder and decoder streams, so it never sees them end. h3spec: the three H3_CLOSED_CRITICAL_STREAM cases for QPACK streams (excluded in #22). |
+| §4.3.1 "The decoder MUST treat a new dynamic table capacity value that exceeds this limit as a connection error of type QPACK_ENCODER_STREAM_ERROR." | MUST | open | h3 0.0.8 never reads the encoder stream. h3spec: "MUST send QPACK_ENCODER_STREAM_ERROR if a new dynamic table capacity value exceeds the limit" (excluded in #22). |
+| §4.4.3 "An encoder that receives an Increment field equal to zero ... MUST treat this as a connection error of type QPACK_DECODER_STREAM_ERROR." | MUST | open | h3 0.0.8 never reads the decoder stream. h3spec: "MUST send QPACK_DECODER_STREAM_ERROR if Insert Count Increment is 0" (excluded in #22). |
+
+## RFC 9000 and RFC 9001: QUIC as upstreamer configures it
+
+Each core runs one quinn endpoint per QUIC listener on its own `SO_REUSEPORT` UDP socket (`src/net/listen.rs`). Its transport settings: `max_idle_timeout` is `timeouts.keepAlive`, `initial_max_streams_bidi` is `limits.maxStreams`, and the rest are quinn's defaults (`src/proto/h3.rs`, `transport`).
+
+| Requirement | Level | Status | Evidence |
+|---|---|---|---|
+| §10.1 the connection "is silently closed ... when it remains idle for longer than the minimum of the max_idle_timeout value advertised by both endpoints" | MUST | covered | `a_connection_without_packets_closes_after_keep_alive`: with `keepAlive` 1 s, against quinn's client default of 30 s |
+| §4.6 "An endpoint MUST terminate a connection with an error of type STREAM_LIMIT_ERROR if a peer opens more streams than was permitted." | MUST | covered | h3spec: "MUST send STREAM_LIMIT_ERROR if a stream ID exceeds the limit" |
+| §4.1 "A receiver MUST close the connection with an error of type FLOW_CONTROL_ERROR if the sender violates the advertised connection or stream data limits" | MUST | covered | h3spec: "MUST send FLOW_CONTROL_ERROR if a STREAM frame with a large offset is received" |
+| §7.3, §7.4, §18.2 transport parameter validation | MUST | covered | h3spec: the eleven TRANSPORT_PARAMETER_ERROR cases |
+| §12.4, §17.2, §17.3.1, §19 frame and packet validation | MUST | covered | h3spec: the FRAME_ENCODING_ERROR, PROTOCOL_VIOLATION and STREAM_STATE_ERROR cases, and "SHOULD send PROTOCOL_VIOLATION on an ACK for a packet never sent" |
+| RFC 9001 §6, §8.1 TLS alerts: unexpected KeyUpdate, no common ALPN, EndOfEarlyData | MUST | covered | h3spec: the unexpected_message and no_application_protocol cases |
+| RFC 9001 §8.2 a ClientHello without the quic_transport_parameters extension: missing_extension | MUST | covered | h3spec: "MUST send missing_extension TLS alert if the quic_transport_parameters extension is not included" |
+| RFC 9001 §8.2 the same, with only the draft codepoint (0xffa5) | MUST | deviation | rustls 0.23 reads transport parameters from the draft codepoint when the RFC one is absent, whatever the QUIC version (`server/hs.rs`). quinn validates them as usual, and nothing a client gains depends on the codepoint. h3spec: "MUST send missing_extension TLS alert if only the draft quic_transport_parameters extension (0xffa5) is included" (excluded in #22). |
+| §8.1 "Prior to validating the client address, servers MUST NOT send more than three times as many bytes as the number of bytes they have received." | MUST | untested | quinn enforces it per path (`anti_amplification_blocked`, quinn-proto `connection/mod.rs`), and upstreamer does not turn it off |
+| §8.1.2 address validation with Retry | MAY | deviation | upstreamer accepts every connection attempt without a Retry, which would cost every new connection a round trip. The amplification limit bounds what an unvalidated address draws. |
+| §9 connection migration; §18.2 disable_active_migration "is included if the endpoint does not support active connection migration" | none | deviation | quinn accepts migration. The kernel spreads a client's packets over the cores by 4-tuple, so after a migration or a NAT rebinding they reach another core's endpoint with probability (n-1)/n, which does not know the connection. The connection then stalls until its idle timeout. Setting `migration(false)` would send disable_active_migration, but quinn then also drops a rebinding that lands on the same core. |
+| §10.3.1 "servers MUST NOT generate a stateless reset if a connection with the corresponding connection ID could be active on any endpoint using the same static key" | MUST | untested | each core's endpoint draws its own reset key (`quinn::EndpointConfig::default()` in `quic_endpoint`, `src/net/listen.rs`). So a reset one core sends for another core's connection carries a token the client does not accept. |
+
+## 0-RTT: RFC 9001 §4.6, RFC 8470
+
+QUIC accepts no 0-RTT. Two settings each ensure it. `base_server_config` (`src/tls/mod.rs`) sets `max_early_data_size` to 0 for TCP and QUIC alike, so no session ticket carries the early_data extension. And the tickets are stateless (`TicketKeys`, `NoServerSessionStorage`): rustls offers early data only with stateful resumption, to keep a ticket single-use (RFC 8446 §8.1). No request can arrive in early data, so none can be replayed.
+
+| Requirement | Level | Status | Evidence |
+|---|---|---|---|
+| RFC 9001 §4.6.1 0-RTT offered only through the early_data extension; "Servers MUST NOT send the early_data extension with a max_early_data_size field set to any value other than 0xffffffff." | MUST | covered | no ticket carries early_data. `a_resumed_connection_sends_no_early_data` resumes a session with a client that sends 0-RTT where a ticket allows it, shown against a quinn server that does, and gets a full handshake. It fails if QUIC tickets allow early data. h3spec: "MUST send PROTOCOL_VIOLATION if CRYPTO in 0-RTT is received" is pending: "0-RTT is not possible". |
+| RFC 9001 §9.2 replay of 0-RTT data | n/a | not applicable | no 0-RTT is accepted |
+| RFC 8470 §5.2 425 (Too Early) | MAY | not applicable | no request is processed from early data |
+| RFC 8470 §5.1 "An intermediary MUST NOT remove this header field if it is present in a request." (Early-Data) | MUST | covered | `early_data_from_a_previous_hop_reaches_the_origin` |
+
+## RFC 7838: Alt-Svc
+
+`src/plan/compile.rs` builds `h3=":<port>"; ma=86400` for a TLS site with `http3` on, from its first listen address. `pipeline::finalize` (`src/pipeline.rs`) puts it on every response of the site that is not itself HTTP/3, before site headers, which can override it.
+
+| Requirement | Level | Status | Evidence |
+|---|---|---|---|
+| §3 syntax: `alt-value = alternative *( OWS ";" OWS parameter )`, the authority a quoted string with the host omitted | MUST | covered | `alt_svc_on_tls_responses_of_http3_sites_only` (tests/e2e_h3.rs) checks the exact field over HTTP/1.1; `alt_svc_advertises_h3_on_h1_and_h2_responses_of_http3_sites` (unit, `src/proto/h3.rs`) over h1 and h2 |
+| §2.2 "each alternative service MUST have a freshness lifetime" | MUST | covered | `ma=86400`, the same tests |
+| §3.1 `persist` | none | covered | absent, so a client drops the alternative when its network changes: the same tests check the exact value |
+| which responses carry it | none | covered | h1 and h2 responses of a site with `http3` on; not HTTP/3 responses, nor a site with `http3` off: the same tests |
+| §2.4 a client "MUST" treat a connection that does not negotiate the protocol as failed; 421 handling | MUST | not applicable | client requirements |
+
+## RFC 9218: priorities
+
+| Requirement | Level | Status | Evidence |
+|---|---|---|---|
+| the Priority field and PRIORITY_UPDATE frames | none | not applicable | upstreamer reads neither: "Servers can ignore client priority signals and still successfully serve HTTP responses." The field is forwarded to origins like any other. h3 0.0.8 does not know PRIORITY_UPDATE (0xf0700, 0xf0701), so it ignores the frame as an unknown type (RFC 9114 §9). |
+
+## Running it
+
+```
+cargo test --test h3spec --test conformance_h3 --test e2e_h3
+```
+
+`tests/h3spec.rs` skips without h3spec unless `UPSTREAMER_REQUIRE_H3SPEC` is set, as the nix test check sets it on x86_64 Linux and arm64 macOS, the two systems h3spec releases are built for.
