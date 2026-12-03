@@ -758,6 +758,66 @@ fn requests_in_flight_finish_on_the_old_process_while_the_new_one_serves() {
 }
 
 #[test]
+fn a_tunnel_runs_on_the_old_process_until_its_shutdown_deadline() {
+    let origin = Origin::start(|stream, _| {
+        let mut conn = Client::over(stream.try_clone().unwrap());
+        conn.request().unwrap();
+        conn.send(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n",
+        )
+        .unwrap();
+        let mut buf = [0u8; 1024];
+        let mut stream = stream;
+        while let Ok(n) = stream.read(&mut buf) {
+            if n == 0 || stream.write_all(&buf[..n]).is_err() {
+                return;
+            }
+        }
+    });
+    let program = Program::install();
+    let mut proxy = Proxy::start_program(
+        &program.path,
+        json!([{ "name": "plain", "hosts": ["*"], "routes": [
+            { "when": { "path": "/local" }, "respond": { "body": "local" } },
+            { "proxy": origin.url() },
+        ] }]),
+        json!({ "timeouts": { "shutdown": "3s" } }),
+    );
+    let mut tunnel = proxy.client();
+    tunnel
+        .send(b"GET /t HTTP/1.1\r\nHost: test\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n")
+        .unwrap();
+    let head = tunnel.head().unwrap();
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+
+    program.replace();
+    let handed = Instant::now();
+    proxy.signal(libc::SIGHUP);
+    let new = handed_over(&proxy);
+    let fresh = proxy.client().get("/local");
+    assert_eq!(
+        fresh.text(),
+        "local",
+        "the new process serves new connections"
+    );
+    tunnel.send(b"ping\n").unwrap();
+    assert_eq!(
+        tunnel.head_line(),
+        "ping\n",
+        "the tunnel runs on in the old process"
+    );
+    assert!(tunnel.closed(), "and is cut at its shutdown deadline");
+    let cut = handed.elapsed();
+    assert!(
+        cut >= Duration::from_millis(2500),
+        "cut after {cut:?}, before the deadline"
+    );
+    let status = proxy.exit_within(PATIENCE).expect("the old process exits");
+    assert!(status.success(), "{status}");
+    stop_successor(&proxy, new);
+}
+
+#[test]
 fn a_second_handover_leaves_the_udp_sockets_with_the_first_process_until_it_lets_go() {
     let reached = Arc::new(AtomicUsize::new(0));
     let release = Gate::default();
