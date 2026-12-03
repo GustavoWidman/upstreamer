@@ -1276,11 +1276,16 @@ mod tests {
             req_err(b"GET /%zz HTTP/1.1\r\nHost: a\r\n\r\n"),
             ParseError::BadPath
         );
-        assert_eq!(
-            req_err(b"CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n"),
-            ParseError::BadPath,
-            "authority-form is not served"
-        );
+        // RFC 9110 §9.3.6: no tunnel is served, so CONNECT in any request form is not
+        // implemented and never answered with a 2xx.
+        for raw in [
+            &b"CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\n\r\n"[..],
+            b"CONNECT / HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"CONNECT http://a/ HTTP/1.1\r\nHost: a\r\n\r\n",
+        ] {
+            let status = req_err(raw).status();
+            assert_eq!(status.code(), 501, "{:?}", String::from_utf8_lossy(raw));
+        }
         let (head, ..) = req(b"OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
         assert_eq!(head.path().as_bytes(), b"/");
         assert_eq!(head.raw_target(), b"*");
