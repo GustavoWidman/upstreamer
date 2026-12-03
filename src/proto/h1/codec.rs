@@ -8,6 +8,7 @@
 //! - A field name that becomes `content-length` or `transfer-encoding` once `_` is read as `-`
 //!   (some origins normalise underscores, and would frame the body differently).
 //! - obs-fold, bare CR, bare LF, whitespace before the colon, control bytes in values.
+//! - `*` as the target of any method but OPTIONS.
 //! - HTTP/1.1 requests without exactly one Host, or with a Host that is not an authority.
 //! - Head over `max_head_bytes` (431), more than `max_header_fields` fields (431).
 //! - Chunk sizes over 16 hex digits, chunk extensions over 4 KiB, trailers over 32 KiB, and
@@ -288,6 +289,10 @@ pub(crate) fn parse_request(
         .map_err(|_| ParseError::BadPath)?;
     copy_fields(req.headers, &mut head.fields)?;
 
+    // The asterisk-form names the server as a whole, for OPTIONS only (RFC 9112 §3.2.4).
+    if target == "*" && head.method != Method::Options {
+        return Err(ParseError::BadPath);
+    }
     let origin_form = target.starts_with('/') || target == "*";
     let mut hosts = req
         .headers
