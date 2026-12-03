@@ -512,31 +512,72 @@ fn a_slow_request_head_is_cut_at_the_header_timeout() {
     assert!(client.closed());
 }
 
+/// Requests less than the keep-alive timeout apart keep a connection past two timeouts, and
+/// once none arrives for the timeout the proxy closes it. The proxy restarts the timeout when
+/// it has answered a request, so it never sees a connection idle for longer than from before
+/// one request is sent to after the next one is: a close within that span is early.
+///
+/// The test thread cannot promise the spacing: its sleep can overrun (on macOS a
+/// low-priority thread's sleeps overrun by up to 200 ms) or it can wait to be scheduled. When
+/// that leaves the timeout between two requests, the proxy rightly closes the connection, the
+/// late request gets no response, and the test starts over on a new connection.
 #[test]
 fn an_idle_connection_is_closed_at_the_keep_alive_timeout() {
+    let keep_alive = Duration::from_millis(600);
     let proxy = Proxy::start_with(
         site(json!([{ "respond": { "body": "ok" } }])),
         json!({ "timeouts": { "keepAlive": "600ms", "shutdown": "1s" } }),
     );
-    let mut client = proxy.client();
-    let started = Instant::now();
-    let mut idle_since = started;
-    // Requests a quarter of the timeout apart, so a stalled test thread does not outlast it.
-    for _ in 0..8 {
-        std::thread::sleep(Duration::from_millis(150));
-        assert_eq!(client.get("/").status, 200);
-        idle_since = Instant::now();
-    }
-    assert!(
-        started.elapsed() >= Duration::from_millis(1200),
-        "requests 150 ms apart kept the connection past two timeouts"
-    );
+    let mut late = Vec::new();
+    let (mut client, last_sent) = loop {
+        match requests_apart(&proxy, Duration::from_millis(150), 2 * keep_alive) {
+            Ok(kept) => break kept,
+            Err(gap) => {
+                assert!(
+                    gap >= keep_alive,
+                    "closed with a request sent within {gap:?} of the one before"
+                );
+                late.push(gap);
+            }
+        }
+        assert!(
+            late.len() < 5,
+            "the test thread let the timeout pass between two requests on every connection: {late:?}"
+        );
+    };
     assert!(client.closed(), "closed without a response");
-    let waited = idle_since.elapsed();
+    let waited = last_sent.elapsed();
     assert!(
-        waited >= Duration::from_millis(580) && waited < Duration::from_secs(3),
+        waited >= keep_alive && waited < Duration::from_secs(3),
         "closed 600 ms after the last request: {waited:?}"
     );
+}
+
+/// Opens a connection and sends a request on it every `every` until it has answered one sent
+/// `lasting` or more after the connection opened. Returns the connection and when its last
+/// request began to be sent; or, when the proxy closed the connection instead of answering,
+/// the time from before the previous request was sent (or the connection opened) to after the
+/// unanswered one was.
+fn requests_apart(
+    proxy: &Proxy,
+    every: Duration,
+    lasting: Duration,
+) -> Result<(Client, Instant), Duration> {
+    let opened = Instant::now();
+    let mut client = proxy.client();
+    let mut sent = opened;
+    while sent - opened < lasting {
+        std::thread::sleep(every);
+        let previous = std::mem::replace(&mut sent, Instant::now());
+        client
+            .send(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+            .unwrap();
+        let Some(response) = client.response(false) else {
+            return Err(previous.elapsed());
+        };
+        assert_eq!(response.status, 200);
+    }
+    Ok((client, sent))
 }
 
 #[test]
