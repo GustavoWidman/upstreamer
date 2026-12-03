@@ -212,7 +212,9 @@ pub(crate) enum RangeDecision {
 }
 
 /// One `bytes=a-b` / `a-` / `-n` range; anything else (multi-range, other units, bad syntax)
-/// is `Full`. `If-Range` must match the strong ETag, else `Full`; its date form is `Full`.
+/// is `Full`. `If-Range` must match the strong ETag, else `Full`; its date form is `Full`. A
+/// suffix of an empty representation is satisfiable (RFC 9110 §14.1.1) but no 206 can hold
+/// it, so it is `Full` too.
 pub(crate) fn range(
     range: Option<&[u8]>,
     if_range: Option<&[u8]>,
@@ -254,7 +256,7 @@ pub(crate) fn range(
         ([], []) => RangeDecision::Full,
         ([], suffix) => match parse_digits(suffix) {
             Some(Digits::Value(0)) => RangeDecision::NotSatisfiable,
-            Some(_) if len == 0 => RangeDecision::NotSatisfiable,
+            Some(_) if len == 0 => RangeDecision::Full,
             Some(Digits::Value(n)) => RangeDecision::Partial(len.saturating_sub(n)..len),
             Some(Digits::Overflow) => RangeDecision::Partial(0..len),
             None => RangeDecision::Full,
@@ -816,7 +818,6 @@ mod tests {
         assert_eq!(ranged("bytes=10000-10001", 10000), NotSatisfiable);
         assert_eq!(ranged("bytes=-0", 10000), NotSatisfiable);
         assert_eq!(ranged("bytes=0-", 0), NotSatisfiable);
-        assert_eq!(ranged("bytes=-5", 0), NotSatisfiable);
         assert_eq!(ranged("bytes=99999999999999999999999-", 10), NotSatisfiable);
     }
 
@@ -830,6 +831,7 @@ mod tests {
         assert_eq!(ranged("bytes=-", 10000), Full);
         assert_eq!(ranged("bytes=5", 10000), Full);
         assert_eq!(ranged("bytes=+1-2", 10000), Full);
+        assert_eq!(ranged("bytes=-5", 0), Full, "a suffix of nothing");
         assert_eq!(range(None, None, Some(br#""e""#), 10), Full);
     }
 
