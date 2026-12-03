@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# The builds a CI job takes from the GitHub Actions cache instead of compiling: an entry of
+# legacyPackages.<system>.ci (nix/package.nix), kept as a local binary cache. Step outputs go to
+# $GITHUB_OUTPUT (standard output outside a workflow).
+#
+#   builds key <entry>          the entry's cache key, made from its derivations (key=), and the
+#                               prefix the keys of its earlier versions share (prefix=)
+#   builds export <entry> <dir> replaces <dir> with a binary cache of every output of the entry's
+#                               derivations and their closure (exported=true), or leaves it when
+#                               one would have to be built, as after a job that failed early
+#                               (exported=false)
+set -euo pipefail
+
+entry=${2:?usage: builds key <entry> | export <entry> <dir>}
+system=$(nix eval --raw --impure --expr builtins.currentSystem)
+attr=".#legacyPackages.$system.ci.$entry"
+out=${GITHUB_OUTPUT:-/dev/stdout}
+
+case "$1" in
+  key)
+    hash=$(nix eval --raw "$attr" --apply '
+      l: builtins.hashString "sha256"
+        (builtins.unsafeDiscardStringContext (toString (map (d: d.drvPath) l)))')
+    printf 'key=nix-v1-%s-%s-%s\nprefix=nix-v1-%s-%s-\n' \
+      "$system" "$entry" "${hash:0:32}" "$system" "$entry" >> "$out"
+    ;;
+  export)
+    dir=${3:?missing directory}
+    outputs=$(nix eval --json "$attr" --apply 'map (d: d.drvPath)' | jq -r '.[] + "^*"')
+    # A job takes only the outputs it uses; the others come from the caches, never a build.
+    # shellcheck disable=SC2086 # installables
+    if ! nix build --no-link --max-jobs 0 $outputs; then
+      echo "::notice::Not saving the $entry builds: this job did not build them all"
+      printf 'exported=false\n' >> "$out"
+      exit 0
+    fi
+    # The directory holds what the job restored, which may be an older entry's builds.
+    rm -rf "$dir"
+    # A binary cache takes a path only with its references, so the whole closure goes in.
+    # shellcheck disable=SC2086
+    nix copy --to "file://$dir?compression=zstd&parallel-compression=true" $outputs
+    du -sh "$dir"
+    printf 'exported=true\n' >> "$out"
+    ;;
+  *)
+    echo "usage: builds key <entry> | export <entry> <dir>" >&2
+    exit 64
+    ;;
+esac

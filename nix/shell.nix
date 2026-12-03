@@ -4,15 +4,6 @@
     { pkgs, system, ... }:
     let
       toolchain = import ./toolchain.nix { inherit fenix pkgs; };
-      # cargo-fuzz needs a nightly compiler (-Zsanitizer, sancov). The fenix input pins which
-      # nightly; the stable toolchain above stays the default everywhere else.
-      nightly = fenix.packages.${system}.latest.withComponents [
-        "cargo"
-        "rustc"
-        "rust-src"
-        "rust-std"
-        "llvm-tools-preview"
-      ];
     in
     {
       devshells.default = {
@@ -42,7 +33,7 @@
       devshells.fuzz = {
         motd = "";
         packages = [
-          nightly
+          toolchain.nightly
           pkgs.cargo-fuzz
         ];
       };

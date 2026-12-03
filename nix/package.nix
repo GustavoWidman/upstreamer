@@ -108,17 +108,18 @@
 
       # Linux builds are profile-guided (nix/pgo.nix). The instrumented build writes its counters
       # where LLVM_PROFILE_FILE says when the training runs. Each variant trains its own profile.
+      instrumentedFlags = "-Cprofile-generate=/build/pgo";
+      profileOf =
+        extra:
+        import ./pgo.nix {
+          inherit pkgs craneLib;
+          inherit (toolchain) llvm-tools;
+          instrumented = packageWith extra instrumentedFlags;
+        };
       variant =
         extra:
-        let
-          profile = import ./pgo.nix {
-            inherit pkgs craneLib;
-            inherit (toolchain) llvm-tools;
-            instrumented = packageWith extra "-Cprofile-generate=/build/pgo";
-          };
-        in
         if pkgs.stdenv.hostPlatform.isLinux then
-          packageWith extra "-Cprofile-use=${profile}"
+          packageWith extra "-Cprofile-use=${profileOf extra}"
         else
           packageWith extra null;
       upstreamer = variant { };
@@ -249,8 +250,48 @@
         upstreamer-fmt = craneLib.cargoFmt { inherit (args) src; };
       };
 
+      # plain, and what each CI job builds that no public cache holds: the toolchain, the
+      # vendored crates and the dependency builds. .github/actions/nix keeps each list in the
+      # GitHub Actions cache under a key made from its store paths, so a job compiles the
+      # dependencies again only when they change.
       legacyPackages = {
         inherit plain;
+        ci =
+          let
+            vendor = craneLib.vendorCargoDeps { inherit (args) src; };
+            plainDeps = depsWith plainArgs null;
+            # pgo.nix's h2load and the origin it trains against.
+            inherit (profileOf { }) h2load origin;
+          in
+          {
+            common = [
+              toolchain
+              vendor
+            ];
+            lint = [
+              devDeps
+              devDepsKubernetes
+              plainDeps
+            ];
+            test = [ devDeps ];
+            test-kubernetes = [ devDepsKubernetes ];
+            package =
+              if pkgs.stdenv.hostPlatform.isLinux then
+                [
+                  toolchain.llvm-tools
+                  (depsWith { } instrumentedFlags)
+                  h2load
+                  origin
+                ]
+              else
+                [ (depsWith { } null) ];
+            vm = [
+              plainDeps
+              h2load
+            ];
+            kind = [ (depsWith (plainArgs // kubernetesArgs) null) ];
+            fuzz = [ toolchain.nightly ];
+          };
       };
     };
 }
