@@ -104,3 +104,9 @@ bench = false
 
 # Not a member of the proxy's build; built by `cargo fuzz` on its own.
 [workspace]
+
+# The targets build upstreamer's own source, which needs the copies it carries in vendor/ (see
+# the [patch.crates-io] section of ../Cargo.toml).
+[patch.crates-io]
+h3 = { path = "../vendor/h3" }
+h3-quinn = { path = "../vendor/h3-quinn" }
