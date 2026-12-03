@@ -13,7 +13,7 @@ use crate::stream::{BufRecvStream, WriteBuf};
 use crate::{
     buf::BufList,
     proto::{
-        frame::{self, Frame, PayloadLen},
+        frame::{self, Frame, FrameType, PayloadLen},
         stream::StreamId,
     },
     quic::{BidiStream, RecvStream, SendStream},
@@ -51,6 +51,15 @@ impl<S, B> FrameStream<S, B> {
             decoder: FrameDecoder::new(max_buffered_frame),
             remaining_data: 0,
         }
+    }
+
+    /// A request stream's frames, bounded as [`Self::new_with_max_buffered_frame`] bounds
+    /// them. A frame of a type that belongs on the control stream is refused by its type,
+    /// before its payload is read.
+    pub(crate) fn request(stream: BufRecvStream<S, B>, max_buffered_frame: u64) -> Self {
+        let mut frames = Self::new_with_max_buffered_frame(stream, max_buffered_frame);
+        frames.decoder.request = true;
+        frames
     }
 
     /// Unwraps the Framed streamer and returns the underlying stream **without** data loss for
@@ -250,6 +259,9 @@ pub struct FrameDecoder {
     skipping: u64,
     /// See [`DEFAULT_MAX_BUFFERED_FRAME`].
     max_buffered: u64,
+    /// Whether the frames come on a request stream, where those that belong on the control
+    /// stream are refused by their type.
+    request: bool,
 }
 
 impl Default for FrameDecoder {
@@ -258,6 +270,7 @@ impl Default for FrameDecoder {
             expected: None,
             skipping: 0,
             max_buffered: DEFAULT_MAX_BUFFERED_FRAME,
+            request: false,
         }
     }
 }
@@ -268,6 +281,7 @@ impl FrameDecoder {
             expected: None,
             skipping: 0,
             max_buffered,
+            request: false,
         }
     }
 
@@ -304,6 +318,20 @@ impl FrameDecoder {
                     return Ok(None);
                 }
                 continue;
+            }
+
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
+            //# Receiving a CANCEL_PUSH frame on a stream other than the control
+            //# stream MUST be treated as a connection error of type
+            //# H3_FRAME_UNEXPECTED.
+            if self.request {
+                if let Ok(ty) = FrameType::decode(&mut src.cursor()) {
+                    if ty.is_control_only() {
+                        return Err(FrameStreamError::Proto(
+                            FrameProtocolError::ForbiddenFrame(ty.value()),
+                        ));
+                    }
+                }
             }
 
             if let Some(min) = self.expected {

@@ -21,17 +21,9 @@ const EXCLUDED: &[(&str, &str)] = &[
          is absent, whatever the QUIC version; quinn validates them as usual",
     ),
     (
-        "MUST send H3_FRAME_ERROR if a SETTINGS frame stops mid-parameter [HTTP/3 7.1]",
-        "h3 0.0.8 closes the connection with H3_SETTINGS_ERROR",
-    ),
-    (
         "treats a repeated setting identifier as an error whatever its value [HTTP/3 7.2.4]",
         "RFC 9114 section 7.2.4 lets a receiver treat a repeated identifier as an error (MAY); \
          h3 0.0.8 takes the last value",
-    ),
-    (
-        "MUST send H3_FRAME_UNEXPECTED if CANCEL_PUSH is received in a request stream [HTTP/3 7.2.3]",
-        "h3 0.0.8 closes the connection with H3_FRAME_ERROR",
     ),
     (
         "MUST send QPACK_ENCODER_STREAM_ERROR if a new dynamic table capacity value exceeds the limit [QPACK 4.3.1]",

@@ -1361,7 +1361,10 @@ async fn request_invalid_trailing_byte() {
 
 #[tokio::test]
 async fn request_invalid_data_frame_length_too_large() {
-    request_sequence_frame_error(|mut buf| {
+    // The DATA frame takes the first byte of the trailers' HEADERS frame as its last, so the
+    // next frame's type is that HEADERS frame's length, 13: MAX_PUSH_ID, which a request
+    // stream refuses by its type.
+    request_sequence_unexpected(|mut buf| {
         request_encode(
             &mut buf,
             Request::post("http://localhost/salut").body(()).unwrap(),
