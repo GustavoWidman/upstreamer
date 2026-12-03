@@ -263,8 +263,38 @@ fn valid_authority(v: &[u8]) -> bool {
         .all(|&b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:[]%".contains(&b))
 }
 
-/// Parses a request head from `buf` into `head` (cleared first).
+/// Parses a request head from `buf` into `head` (cleared first). A later minor version of
+/// HTTP/1 is read as HTTP/1.1, the highest this server implements (RFC 9110 §6.2).
 pub(crate) fn parse_request(
+    buf: &[u8],
+    limits: &Limits,
+    head: &mut RequestHead,
+) -> Result<Parsed<RequestExtra>, ParseError> {
+    match parse_request_head(buf, limits, head) {
+        Err(ParseError::UnsupportedVersion) => match later_minor(buf) {
+            Some(at) => {
+                let mut as_http11 = buf.to_vec();
+                as_http11[at] = b'1';
+                parse_request_head(&as_http11, limits, head)
+            }
+            None => Err(ParseError::UnsupportedVersion),
+        },
+        parsed => parsed,
+    }
+}
+
+/// Where the minor digit of an `HTTP/1.x` request line is, for x above 1.
+fn later_minor(buf: &[u8]) -> Option<usize> {
+    let line = memchr::memchr(b'\r', buf).map_or(buf, |i| &buf[..i]);
+    let version = line.rsplit(|&b| b == b' ').next()?;
+    matches!(
+        version,
+        [b'H', b'T', b'T', b'P', b'/', b'1', b'.', b'2'..=b'9']
+    )
+    .then(|| line.len() - 1)
+}
+
+fn parse_request_head(
     buf: &[u8],
     limits: &Limits,
     head: &mut RequestHead,
