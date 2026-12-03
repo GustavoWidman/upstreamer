@@ -4,7 +4,8 @@
 //!
 //! Smuggling and robustness rules (RFC 9112), all rejections answering 400 and closing:
 //! - Content-Length and Transfer-Encoding together; several differing Content-Lengths or one
-//!   that is not 1*DIGIT; Transfer-Encoding other than exactly `chunked`, or in HTTP/1.0.
+//!   that is not 1*DIGIT; Transfer-Encoding without a final `chunked`, with `chunked` twice,
+//!   or in HTTP/1.0. Another coding before a final `chunked` is not implemented (501).
 //! - A field name that becomes `content-length` or `transfer-encoding` once `_` is read as `-`
 //!   (some origins normalise underscores, and would frame the body differently).
 //! - CONNECT in any request form (501): no tunnel is served, so no 2xx ever answers one.
@@ -228,14 +229,22 @@ fn declared_framing(fields: &Fields, version: Version) -> Result<Option<Framing>
     let has_te = fields.get(Known::TransferEncoding).is_some();
     let has_cl = fields.get(Known::ContentLength).is_some();
     if has_te {
-        let mut codings = elements(fields, Known::TransferEncoding);
-        let only_chunked = codings
-            .next()
-            .is_some_and(|c| c.eq_ignore_ascii_case(b"chunked"))
-            && codings.next().is_none();
-        return match !has_cl && version != Version::Http10 && only_chunked {
-            true => Ok(Some(Framing::Chunked)),
-            false => Err(ParseError::Smuggling),
+        // Only a final `chunked`, applied once, frames the body (RFC 9112 §6.3); a coding
+        // before it is one this server implements none of (§6.1).
+        let chunked = |c: &[u8]| c.eq_ignore_ascii_case(b"chunked");
+        let (mut last, mut chunked_before, mut other_before) = (None, false, false);
+        for coding in elements(fields, Known::TransferEncoding) {
+            if let Some(before) = last.replace(coding) {
+                chunked_before |= chunked(before);
+                other_before |= !chunked(before);
+            }
+        }
+        let framed = last.is_some_and(chunked) && !chunked_before;
+        let valid = framed && !has_cl && version != Version::Http10;
+        return match (valid, other_before) {
+            (false, _) => Err(ParseError::Smuggling),
+            (true, true) => Err(ParseError::NotImplemented),
+            (true, false) => Ok(Some(Framing::Chunked)),
         };
     }
     if !has_cl {
