@@ -46,6 +46,8 @@ struct Upstreamer {
     http: SocketAddr,
     https: SocketAddr,
     ports: Option<(Reserved, Reserved)>,
+    /// The lines the proxy logged, which are also passed on to the test's stderr.
+    logged: Arc<Mutex<Vec<String>>>,
 }
 
 impl Upstreamer {
@@ -82,7 +84,19 @@ impl Upstreamer {
         if let Some(trust) = trust {
             command.env("SSL_CERT_FILE", trust);
         }
-        let child = command.spawn().expect("the upstreamer binary starts");
+        let mut child = command
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the upstreamer binary starts");
+        let logged = Arc::new(Mutex::new(Vec::new()));
+        let (stderr, lines) = (child.stderr.take().unwrap(), logged.clone());
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { return };
+                eprintln!("{line}");
+                lines.lock().unwrap().push(line);
+            }
+        });
         let mut buf = [0u8; 4096];
         let n = notify.recv(&mut buf).expect("upstreamer becomes ready");
         assert!(
@@ -96,6 +110,7 @@ impl Upstreamer {
             http: http_port.addr,
             https: https_port.addr,
             ports: Some((http_port, https_port)),
+            logged,
         }
     }
 
@@ -114,6 +129,15 @@ impl Upstreamer {
     /// The leaf certificate served for `name`.
     fn leaf(&self, name: &str) -> CertificateDer<'static> {
         served_chain(self.https, name).remove(0)
+    }
+
+    /// Waits until the proxy logs a line that contains `text`.
+    fn wait_log(&self, text: &str) {
+        let deadline = Instant::now() + PATIENCE;
+        while !self.logged.lock().unwrap().iter().any(|l| l.contains(text)) {
+            assert!(Instant::now() < deadline, "the proxy never logged {text:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -589,42 +613,301 @@ fn a_certificate_is_renewed_two_thirds_into_its_life() {
     assert_ne!(first, second);
 }
 
-/// How long the scripted CA says an order it was asked to finalize stays processing: its
-/// `Retry-After` for that order.
-const ISSUING: Duration = Duration::from_secs(2);
+/// How the scripted CA departs from issuing at once for an account already authorized.
+#[derive(Default)]
+struct Script {
+    /// The authorization starts pending with an http-01 challenge, which the CA validates
+    /// [`VALIDATION_DELAY`] after the client answers it, by fetching the token from this
+    /// address (the proxy's http listener) and comparing the body with the key authorization.
+    validate_http01: Option<SocketAddr>,
+    /// The same with a tls-alpn-01 challenge, validated by a handshake with this address (the
+    /// proxy's https listener).
+    validate_tls_alpn01: Option<SocketAddr>,
+    /// How long an order stays processing after finalize.
+    issuing: Duration,
+    /// The Retry-After of a processing order; by default the seconds of `issuing`.
+    retry_after: Option<String>,
+    /// How long an issued certificate is valid from the moment it is issued; by default a year.
+    validity: Option<Duration>,
+    /// Appended to the chain the CA serves.
+    chain_extra: String,
+    /// Answers to newOrder before the CA accepts one, in order.
+    order_refusals: Vec<Refusal>,
+    /// The Replay-Nonce of the newAccount response, in place of a fresh one.
+    account_nonce: Option<&'static str>,
+}
 
-/// A scripted ACME CA for one name, over HTTPS on `localhost`. The account's authorization for
-/// the name is already valid; finalize answers that the order is processing for [`ISSUING`],
-/// after which the order is valid with the certificate the CA signed for the request's key.
+impl Script {
+    fn validation(&self) -> Option<Validation> {
+        match (self.validate_http01, self.validate_tls_alpn01) {
+            (Some(addr), _) => Some(Validation::Http01(addr)),
+            (_, Some(addr)) => Some(Validation::TlsAlpn01(addr)),
+            (None, None) => None,
+        }
+    }
+}
+
+/// How the scripted CA validates the authorization, and at which address.
+#[derive(Clone, Copy)]
+enum Validation {
+    Http01(SocketAddr),
+    TlsAlpn01(SocketAddr),
+}
+
+impl Validation {
+    /// Validates `name` for the key authorization `expected`: whether it holds, and what the
+    /// CA saw.
+    fn run(self, name: &str, expected: &str) -> (bool, String) {
+        match self {
+            Validation::Http01(addr) => {
+                let response =
+                    http_get(addr, name, &format!("/.well-known/acme-challenge/{TOKEN}"));
+                let valid = response.starts_with("HTTP/1.1 200 ")
+                    && response.ends_with(&format!("\r\n\r\n{expected}"));
+                (valid, response)
+            }
+            // RFC 8737 section 3: ALPN with acme-tls/1 alone, and the name as SNI.
+            Validation::TlsAlpn01(addr) => {
+                let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoCheck))
+                .with_no_client_auth();
+                config.alpn_protocols = vec![b"acme-tls/1".to_vec()];
+                let config = Arc::new(config);
+                let server = ServerName::try_from(name.to_owned()).unwrap();
+                let mut tls = rustls::ClientConnection::new(config, server).unwrap();
+                let mut sock = TcpStream::connect(addr).unwrap();
+                sock.set_read_timeout(Some(PATIENCE)).unwrap();
+                while tls.is_handshaking() {
+                    if let Err(e) = tls.complete_io(&mut sock) {
+                        return (false, format!("the handshake failed: {e}"));
+                    }
+                }
+                let protocol = tls.alpn_protocol().map(String::from_utf8_lossy);
+                let protocol = protocol.map(|p| p.into_owned());
+                let leaf = tls.peer_certificates().unwrap()[0].clone();
+                let digest =
+                    aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, expected.as_bytes());
+                let mut identifier = None;
+                let mut names = Vec::new();
+                for (oid, critical, value) in extensions(&leaf) {
+                    match &oid[..] {
+                        [0x2b, 6, 1, 5, 5, 7, 1, 0x1f] => {
+                            identifier = Some(critical && value[2..] == *digest.as_ref());
+                        }
+                        [0x55, 0x1d, 0x11] => {
+                            let mut list = &value[..];
+                            let (_, mut entries, _) = next(&mut list);
+                            while !entries.is_empty() {
+                                let (tag, entry, _) = next(&mut entries);
+                                names.push(format!("{tag:#x} {}", String::from_utf8_lossy(entry)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // The proxy closes at once: two seconds is long enough to tell.
+                sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut byte = [0u8; 1];
+                let closed = match rustls::Stream::new(&mut tls, &mut sock).read(&mut byte) {
+                    Ok(n) => n == 0,
+                    Err(e) => !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ),
+                };
+                let valid = protocol.as_deref() == Some("acme-tls/1")
+                    && names == [format!("0x82 {name}")]
+                    && identifier == Some(true)
+                    && closed;
+                let seen = format!(
+                    "protocol {protocol:?}, subjectAltName {names:?}, a critical acmeIdentifier \
+                     with the digest {identifier:?}, closed after the handshake {closed}"
+                );
+                (valid, seen)
+            }
+        }
+    }
+}
+
+/// A verifier that checks nothing, signatures included: a TLS-ALPN-01 certificate is
+/// self-signed and its critical acmeIdentifier extension is one certificate parsers refuse,
+/// and RFC 8737 section 4 requires no valid signature.
+#[derive(Debug)]
+struct NoCheck;
+
+impl ServerCertVerifier for NoCheck {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// The extensions of a DER certificate (RFC 5280 section 4.1): the OID, whether critical, and
+/// the extnValue's contents of each.
+fn extensions(der: &[u8]) -> Vec<(Vec<u8>, bool, Vec<u8>)> {
+    let mut input = der;
+    let (_, mut cert, _) = next(&mut input);
+    let (_, mut tbs, _) = next(&mut cert);
+    let mut found = Vec::new();
+    while !tbs.is_empty() {
+        let (tag, mut body, _) = next(&mut tbs);
+        if tag != 0xa3 {
+            continue;
+        }
+        let (_, mut list, _) = next(&mut body);
+        while !list.is_empty() {
+            let (_, mut extension, _) = next(&mut list);
+            let (_, oid, _) = next(&mut extension);
+            let (tag, mut value, _) = next(&mut extension);
+            let critical = tag == 0x01 && value == [0xff];
+            if tag == 0x01 {
+                value = next(&mut extension).1;
+            }
+            found.push((oid.to_vec(), critical, value.to_vec()));
+        }
+    }
+    found
+}
+
+/// An error answer: status line, extra fields, the problem type, and the Replay-Nonce.
+struct Refusal {
+    status: &'static str,
+    fields: String,
+    kind: &'static str,
+    nonce: Option<&'static str>,
+}
+
+/// How long after the client answers the challenge the CA fetches the token.
+const VALIDATION_DELAY: Duration = Duration::from_secs(2);
+/// The token of the scripted CA's http-01 challenge.
+const TOKEN: &str = "LoqXcYV8q5ONbJQxbmR7SCTNo3tiAXDfowyjxAjEuX0";
+
+/// A scripted ACME CA for one name, over HTTPS on `localhost`: an account, orders numbered
+/// from 1, one authorization for the name, finalize, and the chain of the certificate it signs
+/// for the request's key, each as [`Script`] says.
 struct ScriptedCa {
+    name: &'static str,
+    /// The `challenge` of the sites that get certificates from it.
+    challenge: &'static str,
     directory: String,
     /// The root of its HTTPS certificate, which the proxy must trust.
     root: PathBuf,
+    /// The root of the certificates it issues.
+    issuer: CertificateDer<'static>,
     log: Arc<Mutex<CaLog>>,
     _dir: tempfile::TempDir,
 }
 
-/// What the scripted CA saw.
+/// What the scripted CA saw and did.
 #[derive(Default)]
 struct CaLog {
-    /// When it answered finalize.
+    requests: Vec<Seen>,
+    /// The Replay-Nonce of every answer, in order.
+    nonces: Vec<String>,
+    orders: Vec<OrderLog>,
+    /// The account's public JWK, from the newAccount request.
+    jwk: Option<Value>,
+    authorization: Authz,
+    /// When the client answered the challenge.
+    answered: Option<Instant>,
+    /// When the CA asked for the answer (the token, or the validation handshake), and what it
+    /// saw.
+    validations: Vec<(Instant, String)>,
+    /// Chains served.
+    downloads: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Authz {
+    Pending,
+    Validating,
+    #[default]
+    Valid,
+    Invalid,
+}
+
+/// One request as the CA read it: when, the request line's method and path, the head, and
+/// the protected header and payload of its JWS (POST only).
+struct Seen {
+    at: Instant,
+    method: String,
+    path: String,
+    head: String,
+    protected: Value,
+    payload: Option<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct OrderLog {
     finalized: Option<Instant>,
-    /// Every fetch of the order after that.
+    /// Every fetch of the order after finalize.
     fetched: Vec<Instant>,
     issued: Option<CertificateDer<'static>>,
+    /// The public key of the finalize request's CSR.
+    key: Vec<u8>,
 }
 
 /// The scripted CA's answers, shared by its connections.
-struct Script {
+struct Ca {
     base: String,
     name: &'static str,
     issuer: rcgen::CertifiedIssuer<'static, rcgen::KeyPair>,
     nonces: AtomicU64,
+    script: Mutex<Script>,
     log: Arc<Mutex<CaLog>>,
 }
 
+/// An answer: status line, extra fields, body, and the Replay-Nonce when not a fresh one.
+struct Reply {
+    status: &'static str,
+    fields: String,
+    body: String,
+    nonce: Option<String>,
+}
+
+fn reply(status: &'static str, fields: String, body: String) -> Reply {
+    Reply {
+        status,
+        fields,
+        body,
+        nonce: None,
+    }
+}
+
 impl ScriptedCa {
-    fn start(name: &'static str) -> ScriptedCa {
+    fn start(name: &'static str, script: Script) -> ScriptedCa {
         let dir = tempfile::tempdir().unwrap();
         let front = FrontEnd::new(dir.path());
         let key = PrivateKeyDer::Pkcs8(front.key.serialize_der().into());
@@ -641,31 +924,92 @@ impl ScriptedCa {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let base = format!("https://localhost:{port}");
-        let log = Arc::new(Mutex::new(CaLog::default()));
-        let script = Arc::new(Script {
+        let log = Arc::new(Mutex::new(CaLog {
+            authorization: match script.validation() {
+                Some(_) => Authz::Pending,
+                None => Authz::Valid,
+            },
+            ..CaLog::default()
+        }));
+        let issuer = front.issuer.der().clone();
+        let challenge = match script.validation() {
+            Some(Validation::TlsAlpn01(_)) => "tls-alpn-01",
+            _ => "http-01",
+        };
+        let ca = Arc::new(Ca {
             base: base.clone(),
             name,
             issuer: front.issuer,
             nonces: AtomicU64::new(0),
+            script: Mutex::new(script),
             log: log.clone(),
         });
         std::thread::spawn(move || {
             for sock in listener.incoming() {
                 let Ok(sock) = sock else { return };
-                let (script, tls) = (script.clone(), tls.clone());
-                std::thread::spawn(move || script.serve(sock, tls));
+                let (ca, tls) = (ca.clone(), tls.clone());
+                std::thread::spawn(move || ca.serve(sock, tls));
             }
         });
         ScriptedCa {
+            name,
+            challenge,
             directory: format!("{base}/dir"),
             root: front.root,
+            issuer,
             log,
             _dir: dir,
         }
     }
+
+    fn log(&self) -> std::sync::MutexGuard<'_, CaLog> {
+        self.log.lock().unwrap()
+    }
+
+    fn acme(&self) -> Value {
+        json!({
+            "email": "ops@example.com",
+            "directory": self.directory,
+            "challenge": self.challenge,
+        })
+    }
+
+    /// The certificate of order `n` (from 1), once the CA has issued it.
+    fn issued(&self, n: usize) -> Option<CertificateDer<'static>> {
+        self.log().orders.get(n - 1)?.issued.clone()
+    }
+
+    /// Waits until `proxy` serves the certificate of order `n`.
+    fn wait_served(&self, proxy: &Upstreamer, n: usize) {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if self
+                .issued(n)
+                .is_some_and(|cert| proxy.leaf(self.name) == cert)
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the certificate of order {n} is not served"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// The directory the proxy keeps this CA's account and certificates in, under `state`.
+    fn state(&self, state: &Path) -> PathBuf {
+        let port = self
+            .directory
+            .trim_end_matches("/dir")
+            .rsplit(':')
+            .next()
+            .unwrap();
+        state.join(format!("acme/localhost_{port}_dir"))
+    }
 }
 
-impl Script {
+impl Ca {
     /// Answers the one request of a connection (the proxy closes each after one) and closes it.
     fn serve(&self, sock: TcpStream, tls: Arc<rustls::ServerConfig>) {
         sock.set_read_timeout(Some(PATIENCE)).unwrap();
@@ -685,38 +1029,89 @@ impl Script {
         }
         let mut words = head.split(' ');
         let (method, path) = (words.next().unwrap(), words.next().unwrap());
-        let (status, fields, answer) = self.answer(method, path, &body);
-        let nonce = self.nonces.fetch_add(1, Ordering::Relaxed);
+        let (protected, payload) = match method {
+            "POST" => {
+                let jws: Value = serde_json::from_slice(&body).unwrap();
+                let protected = base64url(jws["protected"].as_str().unwrap());
+                (
+                    serde_json::from_slice(&protected).unwrap(),
+                    Some(base64url(jws["payload"].as_str().unwrap())),
+                )
+            }
+            _ => (Value::Null, None),
+        };
+        let reply = self.answer(method, path, &protected, payload.as_deref());
+        let nonce = reply
+            .nonce
+            .unwrap_or_else(|| format!("n{}", self.nonces.fetch_add(1, Ordering::Relaxed)));
+        {
+            let mut log = self.log.lock().unwrap();
+            log.requests.push(Seen {
+                at: Instant::now(),
+                method: method.to_owned(),
+                path: path.to_owned(),
+                head: head.clone(),
+                protected,
+                payload,
+            });
+            log.nonces.push(nonce.clone());
+        }
         let stream = reader.get_mut();
         let _ = write!(
             stream,
-            "HTTP/1.1 {status}\r\nreplay-nonce: n{nonce}\r\ncontent-length: {}\r\n\
-             connection: close\r\n{fields}\r\n{answer}",
-            answer.len()
+            "HTTP/1.1 {}\r\nreplay-nonce: {nonce}\r\ncontent-length: {}\r\n\
+             connection: close\r\n{}\r\n{}",
+            reply.status,
+            reply.body.len(),
+            reply.fields,
+            reply.body
         );
         stream.conn.send_close_notify();
         let _ = stream.flush();
     }
 
-    /// The status line's code and reason, extra fields, and the body.
-    fn answer(&self, method: &str, path: &str, body: &[u8]) -> (&'static str, String, String) {
+    fn order(&self, n: usize, log: &CaLog) -> Value {
         let base = &self.base;
-        let order = |status: &str| {
-            let mut order = json!({
-                "status": status,
-                "identifiers": [{ "type": "dns", "value": self.name }],
-                "authorizations": [format!("{base}/authz/1")],
-                "finalize": format!("{base}/finalize/1"),
-            });
-            if status == "valid" {
-                order["certificate"] = json!(format!("{base}/cert/1"));
-            }
-            order.to_string()
+        let state = &log.orders[n - 1];
+        let status = match (state.finalized, log.authorization) {
+            (Some(at), _) if at.elapsed() < self.script.lock().unwrap().issuing => "processing",
+            (Some(_), _) => "valid",
+            (None, Authz::Valid) => "ready",
+            (None, Authz::Invalid) => "invalid",
+            (None, _) => "pending",
         };
-        let processing = || {
-            let wait = format!("retry-after: {}\r\n", ISSUING.as_secs());
-            ("200 OK", wait, order("processing"))
-        };
+        let mut order = json!({
+            "status": status,
+            "identifiers": [{ "type": "dns", "value": self.name }],
+            "authorizations": [format!("{base}/authz/1")],
+            "finalize": format!("{base}/finalize/{n}"),
+        });
+        if status == "valid" {
+            order["certificate"] = json!(format!("{base}/cert/{n}"));
+        }
+        order
+    }
+
+    fn challenge(&self) -> &'static str {
+        match self.script.lock().unwrap().validation() {
+            Some(Validation::TlsAlpn01(_)) => "tls-alpn-01",
+            _ => "http-01",
+        }
+    }
+
+    fn processing(&self) -> String {
+        let script = self.script.lock().unwrap();
+        let wait = script
+            .retry_after
+            .clone()
+            .unwrap_or_else(|| script.issuing.as_secs().to_string());
+        format!("retry-after: {wait}\r\n")
+    }
+
+    fn answer(&self, method: &str, path: &str, protected: &Value, payload: Option<&[u8]>) -> Reply {
+        let base = &self.base;
+        let number = |prefix: &str| -> Option<usize> { path.strip_prefix(prefix)?.parse().ok() };
+        let mut log = self.log.lock().unwrap();
         match (method, path) {
             ("GET", "/dir") => {
                 let directory = json!({
@@ -724,57 +1119,126 @@ impl Script {
                     "newAccount": format!("{base}/account"),
                     "newOrder": format!("{base}/order"),
                 });
-                ("200 OK", String::new(), directory.to_string())
+                reply("200 OK", String::new(), directory.to_string())
             }
-            ("HEAD", "/nonce") => ("200 OK", String::new(), String::new()),
+            ("HEAD", "/nonce") => reply("200 OK", String::new(), String::new()),
             ("POST", "/account") => {
+                log.jwk = Some(protected["jwk"].clone());
                 let location = format!("location: {base}/account/1\r\n");
                 let account = json!({ "status": "valid" });
-                ("201 Created", location, account.to_string())
+                let mut answer = reply("201 Created", location, account.to_string());
+                answer.nonce = self.script.lock().unwrap().account_nonce.map(Into::into);
+                answer
             }
             ("POST", "/order") => {
-                let location = format!("location: {base}/order/1\r\n");
-                ("201 Created", location, order("ready"))
+                let refusal = {
+                    let mut script = self.script.lock().unwrap();
+                    (!script.order_refusals.is_empty()).then(|| script.order_refusals.remove(0))
+                };
+                if let Some(refusal) = refusal {
+                    let problem = json!({ "type": refusal.kind, "detail": "scripted" });
+                    return Reply {
+                        status: refusal.status,
+                        fields: format!(
+                            "content-type: application/problem+json\r\n{}",
+                            refusal.fields
+                        ),
+                        body: problem.to_string(),
+                        nonce: refusal.nonce.map(Into::into),
+                    };
+                }
+                log.orders.push(OrderLog::default());
+                let n = log.orders.len();
+                let location = format!("location: {base}/order/{n}\r\n");
+                reply("201 Created", location, self.order(n, &log).to_string())
             }
             ("POST", "/authz/1") => {
-                let authorization = json!({
-                    "status": "valid",
-                    "identifier": { "type": "dns", "value": self.name },
-                    "challenges": [],
-                });
-                ("200 OK", String::new(), authorization.to_string())
-            }
-            ("POST", "/finalize/1") => {
-                let cert = self.issue(&csr_of(body));
-                let mut log = self.log.lock().unwrap();
-                log.issued = Some(cert);
-                log.finalized = Some(Instant::now());
-                processing()
-            }
-            ("POST", "/order/1") => {
-                let mut log = self.log.lock().unwrap();
-                let Some(finalized) = log.finalized else {
-                    return ("200 OK", String::new(), order("ready"));
+                let status = match log.authorization {
+                    Authz::Pending => "pending",
+                    Authz::Validating => "pending",
+                    Authz::Valid => "valid",
+                    Authz::Invalid => "invalid",
                 };
-                log.fetched.push(Instant::now());
-                match finalized.elapsed() < ISSUING {
-                    true => processing(),
-                    false => ("200 OK", String::new(), order("valid")),
+                let challenge_status = match log.authorization {
+                    Authz::Pending => "pending",
+                    Authz::Validating => "processing",
+                    Authz::Valid => "valid",
+                    Authz::Invalid => "invalid",
+                };
+                let authorization = json!({
+                    "status": status,
+                    "identifier": { "type": "dns", "value": self.name },
+                    "challenges": [{
+                        "type": self.challenge(),
+                        "url": format!("{base}/chall/1"),
+                        "token": TOKEN,
+                        "status": challenge_status,
+                    }],
+                });
+                reply("200 OK", String::new(), authorization.to_string())
+            }
+            ("POST", "/chall/1") => {
+                if log.authorization == Authz::Pending {
+                    log.authorization = Authz::Validating;
+                    log.answered = Some(Instant::now());
+                    let validation = self.script.lock().unwrap().validation().unwrap();
+                    let expected = key_authorization(log.jwk.as_ref().unwrap());
+                    let (name, log) = (self.name, self.log.clone());
+                    std::thread::spawn(move || {
+                        std::thread::sleep(VALIDATION_DELAY);
+                        let asked = Instant::now();
+                        let (valid, seen) = validation.run(name, &expected);
+                        let mut log = log.lock().unwrap();
+                        log.authorization = match valid {
+                            true => Authz::Valid,
+                            false => Authz::Invalid,
+                        };
+                        log.validations.push((asked, seen));
+                    });
                 }
+                let challenge = json!({ "type": self.challenge(), "url": format!("{base}/chall/1"),
+                    "token": TOKEN, "status": "processing" });
+                reply("200 OK", String::new(), challenge.to_string())
             }
-            ("POST", "/cert/1") => {
-                let log = self.log.lock().unwrap();
-                let leaf = log.issued.as_ref().unwrap();
-                let chain = pem("CERTIFICATE", leaf) + &pem("CERTIFICATE", self.issuer.der());
-                ("200 OK", String::new(), chain)
+            ("POST", _) if number("/finalize/").is_some() => {
+                let n = number("/finalize/").unwrap();
+                let csr = csr_of(payload.unwrap());
+                let (cert, key) = self.issue(&csr);
+                let order = &mut log.orders[n - 1];
+                order.issued = Some(cert);
+                order.key = key;
+                order.finalized = Some(Instant::now());
+                let body = self.order(n, &log).to_string();
+                reply("200 OK", self.processing(), body)
             }
-            _ => ("404 Not Found", String::new(), String::new()),
+            ("POST", _) if number("/order/").is_some() => {
+                let n = number("/order/").unwrap();
+                if log.orders[n - 1].finalized.is_some() {
+                    log.orders[n - 1].fetched.push(Instant::now());
+                }
+                let order = self.order(n, &log);
+                let fields = match order["status"] == "processing" {
+                    true => self.processing(),
+                    false => String::new(),
+                };
+                reply("200 OK", fields, order.to_string())
+            }
+            ("POST", _) if number("/cert/").is_some() => {
+                let n = number("/cert/").unwrap();
+                log.downloads += 1;
+                let leaf = log.orders[n - 1].issued.clone().unwrap();
+                let chain = pem("CERTIFICATE", &leaf)
+                    + &pem("CERTIFICATE", self.issuer.der())
+                    + &self.script.lock().unwrap().chain_extra;
+                reply("200 OK", String::new(), chain)
+            }
+            _ => reply("404 Not Found", String::new(), String::new()),
         }
     }
 
     /// A certificate for the name and the key of `csr`, a PKCS #10 request (RFC 2986) for a
-    /// P-256 key, which is what the proxy sends.
-    fn issue(&self, csr: &[u8]) -> CertificateDer<'static> {
+    /// P-256 key, which is what the proxy sends; and that key's point.
+    fn issue(&self, csr: &[u8]) -> (CertificateDer<'static>, Vec<u8>) {
         let mut input = csr;
         let (_, mut request, _) = next(&mut input);
         let (_, mut info, _) = next(&mut request);
@@ -784,9 +1248,30 @@ impl Script {
         next(&mut key_info); // algorithm
         let (_, bits, _) = next(&mut key_info);
         let key = P256(bits[1..].to_vec());
-        let params = rcgen::CertificateParams::new(vec![self.name.to_owned()]).unwrap();
-        params.signed_by(&key, &self.issuer).unwrap().der().clone()
+        let mut params = rcgen::CertificateParams::new(vec![self.name.to_owned()]).unwrap();
+        if let Some(validity) = self.script.lock().unwrap().validity {
+            let now = std::time::SystemTime::now();
+            params.not_before = now.into();
+            params.not_after = (now + validity).into();
+        }
+        let cert = params.signed_by(&key, &self.issuer).unwrap().der().clone();
+        (cert, key.0)
     }
+}
+
+/// The key authorization of [`TOKEN`] for the account whose public key is `jwk` (RFC 8555
+/// section 8.1): the token, a dot, and the base64url SHA-256 of the key's canonical JWK (RFC
+/// 7638).
+fn key_authorization(jwk: &Value) -> String {
+    let canonical = format!(
+        r#"{{"crv":"{}","kty":"{}","x":"{}","y":"{}"}}"#,
+        jwk["crv"].as_str().unwrap(),
+        jwk["kty"].as_str().unwrap(),
+        jwk["x"].as_str().unwrap(),
+        jwk["y"].as_str().unwrap()
+    );
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, canonical.as_bytes());
+    format!("{TOKEN}.{}", base64url_encode(digest.as_ref()))
 }
 
 /// A P-256 public key: the point of its SubjectPublicKeyInfo.
@@ -801,11 +1286,9 @@ impl rcgen::PublicKeyData for P256 {
     }
 }
 
-/// The CSR of a finalize request: the `csr` of its JWS payload (RFC 8555 section 7.4).
-fn csr_of(jws: &[u8]) -> Vec<u8> {
-    let jws: Value = serde_json::from_slice(jws).unwrap();
-    let payload: Value =
-        serde_json::from_slice(&base64url(jws["payload"].as_str().unwrap())).unwrap();
+/// The CSR of a finalize request's payload: its `csr` (RFC 8555 section 7.4).
+fn csr_of(payload: &[u8]) -> Vec<u8> {
+    let payload: Value = serde_json::from_slice(payload).unwrap();
     base64url(payload["csr"].as_str().unwrap())
 }
 
@@ -832,35 +1315,283 @@ fn base64url(text: &str) -> Vec<u8> {
     bytes
 }
 
+/// Unpadded base64url (RFC 4648 section 5).
+fn base64url_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..=chunk.len() {
+            out.push(ALPHABET[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+/// The proxy with one site for `a.test` that gets its certificate from `ca`.
+fn proxy_of(ca: &ScriptedCa, state: &Path, ports: Option<(Reserved, Reserved)>) -> Upstreamer {
+    Upstreamer::start(
+        json!([site("a", &["a.test"], ca.acme())]),
+        state,
+        Some(&ca.root),
+        ports,
+    )
+}
+
 #[test]
 fn an_order_the_ca_is_still_issuing_is_fetched_again_only_when_the_ca_said() {
-    let ca = ScriptedCa::start("a.test");
-    let state = tempfile::tempdir().unwrap();
-    let acme = json!({ "email": "ops@example.com", "directory": ca.directory });
-    let proxy = Upstreamer::start(
-        json!([site("a", &["a.test"], acme)]),
-        state.path(),
-        Some(&ca.root),
-        None,
+    let issuing = Duration::from_secs(2);
+    let ca = ScriptedCa::start(
+        "a.test",
+        Script {
+            issuing,
+            ..Script::default()
+        },
     );
+    let state = tempfile::tempdir().unwrap();
+    let proxy = proxy_of(&ca, state.path(), None);
+    ca.wait_served(&proxy, 1);
+    let log = ca.log();
+    let order = &log.orders[0];
+    let first = order.fetched[0].duration_since(order.finalized.unwrap());
+    assert!(
+        first >= issuing,
+        "the order was fetched {first:?} after finalize answered that it is processing, with \
+         Retry-After {issuing:?}"
+    );
+}
 
-    let deadline = Instant::now() + PATIENCE;
-    loop {
-        let issued = ca.log.lock().unwrap().issued.clone();
-        if issued.is_some_and(|cert| proxy.leaf("a.test") == cert) {
-            break;
+/// RFC 8555 §6.1: a User-Agent on every request. §6.2: every POST is a flattened JWS sent as
+/// application/jose+json, signed ES256 (never "none" or a MAC), with the nonce and the exact
+/// URL in its protected header, and the JWK in the newAccount request only, the account URL
+/// (`kid`) in every other. §6.3: fetches are POST-as-GET with an empty payload. §6.5: every
+/// nonce is one the CA gave, used once. §7.3: the account's contact is one mailto URI. §7.4:
+/// the order names the site's names as dns identifiers. §11.1: the certificate's key is not
+/// the account key.
+#[test]
+fn requests_are_signed_and_sent_as_rfc_8555_asks() {
+    let ca = ScriptedCa::start("a.test", Script::default());
+    let state = tempfile::tempdir().unwrap();
+    let proxy = proxy_of(&ca, state.path(), None);
+    ca.wait_served(&proxy, 1);
+    let log = ca.log();
+    let mut used = Vec::new();
+    for seen in &log.requests {
+        let what = format!("{} {}", seen.method, seen.path);
+        let agent = support::header(&seen.head, "user-agent").unwrap_or_default();
+        assert!(agent.starts_with("upstreamer/"), "{what}: {agent:?}");
+        if seen.method != "POST" {
+            assert!(matches!(&*what, "GET /dir" | "HEAD /nonce"), "{what}");
+            continue;
         }
-        assert!(
-            Instant::now() < deadline,
-            "a.test: the certificate the CA issued is not served"
+        assert_eq!(
+            support::header(&seen.head, "content-type"),
+            Some("application/jose+json"),
+            "{what}"
         );
+        let protected = &seen.protected;
+        assert_eq!(protected["alg"], "ES256", "{what}");
+        assert_eq!(
+            protected["url"],
+            format!("{}{}", ca.directory.trim_end_matches("/dir"), seen.path),
+            "{what}"
+        );
+        let nonce = protected["nonce"].as_str().unwrap().to_owned();
+        assert!(
+            log.nonces.contains(&nonce),
+            "{what}: nonce {nonce} was never given"
+        );
+        assert!(!used.contains(&nonce), "{what}: nonce {nonce} used twice");
+        used.push(nonce);
+        let payload = seen.payload.as_deref().unwrap();
+        match &*seen.path {
+            "/account" => {
+                assert!(protected.get("kid").is_none(), "{what}");
+                assert_eq!(protected["jwk"]["kty"], "EC");
+                let account: Value = serde_json::from_slice(payload).unwrap();
+                assert_eq!(account["contact"], json!(["mailto:ops@example.com"]));
+                assert_eq!(account["termsOfServiceAgreed"], true);
+            }
+            path => {
+                assert!(protected.get("jwk").is_none(), "{what}");
+                assert_eq!(
+                    protected["kid"],
+                    format!("{}/account/1", ca.directory.trim_end_matches("/dir"))
+                );
+                if path == "/order" {
+                    let order: Value = serde_json::from_slice(payload).unwrap();
+                    assert_eq!(
+                        order["identifiers"],
+                        json!([{ "type": "dns", "value": "a.test" }])
+                    );
+                } else if !path.starts_with("/finalize/") {
+                    assert_eq!(payload, b"", "{what} is a POST-as-GET");
+                }
+            }
+        }
+    }
+    let jwk = log.jwk.as_ref().unwrap();
+    let account_point = [
+        &[4][..],
+        &base64url(jwk["x"].as_str().unwrap()),
+        &base64url(jwk["y"].as_str().unwrap()),
+    ]
+    .concat();
+    assert_ne!(
+        log.orders[0].key, account_point,
+        "the certificate's key is the account key"
+    );
+}
+
+/// RFC 8555 §6.5: a request refused with badNonce is sent again with the nonce the refusal
+/// carried. §6.5.1: "Clients MUST ignore invalid Replay-Nonce values": one that is not
+/// base64url is never sent back.
+#[test]
+fn a_bad_nonce_is_retried_with_the_refusals_nonce_and_an_invalid_one_is_ignored() {
+    let ca = ScriptedCa::start(
+        "a.test",
+        Script {
+            account_nonce: Some("not+base64url="),
+            order_refusals: vec![Refusal {
+                status: "400 Bad Request",
+                fields: String::new(),
+                kind: "urn:ietf:params:acme:error:badNonce",
+                nonce: Some("from-the-refusal"),
+            }],
+            ..Script::default()
+        },
+    );
+    let state = tempfile::tempdir().unwrap();
+    let proxy = proxy_of(&ca, state.path(), None);
+    ca.wait_served(&proxy, 1);
+    let log = ca.log();
+    let nonces: Vec<&str> = log
+        .requests
+        .iter()
+        .filter_map(|seen| seen.protected["nonce"].as_str())
+        .collect();
+    assert!(!nonces.contains(&"not+base64url="), "{nonces:?}");
+    let orders: Vec<&Seen> = log.requests.iter().filter(|s| s.path == "/order").collect();
+    assert_eq!(orders.len(), 2, "one refused, one accepted");
+    assert_eq!(orders[1].protected["nonce"], "from-the-refusal");
+}
+
+/// RFC 8555 §6.6: a rateLimited error carries the Retry-After after which the request may
+/// succeed; the next order waits that long, longer than the client's own backoff. §6.7: the
+/// problem document's type is in the log.
+#[test]
+fn a_rate_limited_order_is_retried_when_the_ca_says() {
+    let ca = ScriptedCa::start(
+        "a.test",
+        Script {
+            order_refusals: vec![Refusal {
+                status: "429 Too Many Requests",
+                fields: "retry-after: 7200\r\n".into(),
+                kind: "urn:ietf:params:acme:error:rateLimited",
+                nonce: None,
+            }],
+            ..Script::default()
+        },
+    );
+    let state = tempfile::tempdir().unwrap();
+    let proxy = proxy_of(&ca, state.path(), None);
+    proxy.wait_log("urn:ietf:params:acme:error:rateLimited");
+    proxy.wait_log("retrying in 7200s");
+}
+
+/// RFC 8555 §8.3: the token is answered at /.well-known/acme-challenge/<token> on the http
+/// listener with the key authorization, while the validation runs, and withdrawn once it is
+/// done (the client SHOULD de-provision it).
+#[test]
+fn an_http01_token_is_answered_while_its_validation_runs_and_withdrawn_after() {
+    let ports = (Reserved::new(), Reserved::new());
+    let ca = ScriptedCa::start(
+        "a.test",
+        Script {
+            validate_http01: Some(ports.0.addr),
+            ..Script::default()
+        },
+    );
+    let state = tempfile::tempdir().unwrap();
+    let proxy = proxy_of(&ca, state.path(), Some(ports));
+    ca.wait_served(&proxy, 1);
+    let validations = ca.log().validations.clone();
+    assert_eq!(validations.len(), 1);
+    assert!(
+        validations[0]
+            .1
+            .contains("content-type: application/octet-stream\r\n"),
+        "{}",
+        validations[0].1
+    );
+    let answered = ca
+        .log()
+        .requests
+        .iter()
+        .find(|s| s.path == "/chall/1")
+        .unwrap()
+        .at;
+    assert!(
+        answered <= validations[0].0,
+        "the token was fetched before the challenge was answered"
+    );
+    let after = http_get(
+        proxy.http,
+        "a.test",
+        &format!("/.well-known/acme-challenge/{TOKEN}"),
+    );
+    assert!(after.starts_with("HTTP/1.1 404 "), "{after}");
+}
+
+/// RFC 8737 §3: the validation certificate answers a handshake that negotiates acme-tls/1 with
+/// the name as SNI, names that name alone, and carries the critical acmeIdentifier extension
+/// with the SHA-256 of the key authorization. §4: "Once the handshake is completed, the client
+/// MUST NOT exchange any further data with the server and MUST immediately close the
+/// connection."
+#[test]
+fn a_tls_alpn01_validation_gets_its_certificate_and_ends_with_the_handshake() {
+    let ports = (Reserved::new(), Reserved::new());
+    let ca = ScriptedCa::start(
+        "a.test",
+        Script {
+            validate_tls_alpn01: Some(ports.1.addr),
+            ..Script::default()
+        },
+    );
+    let state = tempfile::tempdir().unwrap();
+    let proxy = proxy_of(&ca, state.path(), Some(ports));
+    let deadline = Instant::now() + PATIENCE;
+    while ca.log().validations.is_empty() {
+        assert!(Instant::now() < deadline, "the CA never validated");
         std::thread::sleep(Duration::from_millis(100));
     }
-    let log = ca.log.lock().unwrap();
-    let first = log.fetched[0].duration_since(log.finalized.unwrap());
-    assert!(
-        first >= ISSUING,
-        "the order was fetched {first:?} after finalize answered that it is processing, with \
-         Retry-After {ISSUING:?}"
+    let log = ca.log();
+    assert_eq!(log.authorization, Authz::Valid, "{}", log.validations[0].1);
+    drop(log);
+    ca.wait_served(&proxy, 1);
+}
+
+/// RFC 8555 §7.4.2, §9.1: the chain downloaded as application/pem-certificate-chain is served
+/// as it came, the leaf and the CA's certificate, without a restart. The account key and the
+/// certificate's key are readable by the owner only.
+#[test]
+fn the_downloaded_chain_is_served_whole_and_the_keys_kept_private() {
+    let ca = ScriptedCa::start("a.test", Script::default());
+    let state = tempfile::tempdir().unwrap();
+    let proxy = proxy_of(&ca, state.path(), None);
+    ca.wait_served(&proxy, 1);
+    assert_eq!(
+        served_chain(proxy.https, "a.test"),
+        vec![ca.issued(1).unwrap(), ca.issuer.clone()]
     );
+    let dir = ca.state(state.path());
+    for private in [
+        dir.join("certificates/a.test/key.pem"),
+        dir.join("accounts/ops@example.com.pem"),
+    ] {
+        assert_eq!(mode(&private), 0o600, "{}", private.display());
+    }
 }
