@@ -591,55 +591,101 @@ mod tests {
         assert_eq!(table.evictions.load(Relaxed), 0);
     }
 
-    /// Admissions over `run` by one thread per entry of `keys` (equal entries share a bucket),
-    /// against the allowance: never more than `burst + rate x run`, and no fewer than that less
-    /// `idle` of it for time a starved thread asked for nothing.
-    fn hammer(keys: Vec<u64>, rate_per_second: u64, burst: u64, run: Duration, idle: f64) {
+    /// What one hammering thread saw, in [`monotonic_nanos`].
+    struct Hammered {
+        admitted: u64,
+        /// A reading after its last request returned.
+        end: u64,
+        /// The spans between two of its requests (or between the start and its first) longer
+        /// than an interval: time it asked for nothing.
+        away: Vec<(u64, u64)>,
+    }
+
+    /// Nanoseconds within `[from, to)` during which every one of `threads` was away.
+    fn all_away(threads: &[&Hammered], from: u64, to: u64) -> u64 {
+        let mut edges: Vec<(u64, i32)> = threads
+            .iter()
+            .flat_map(|t| &t.away)
+            .map(|&(a, b)| (a.clamp(from, to), b.clamp(from, to)))
+            .flat_map(|(a, b)| [(a, 1), (b, -1)])
+            .collect();
+        edges.sort_unstable();
+        let (mut away, mut depth, mut since) = (0, 0, 0);
+        for (at, step) in edges {
+            if depth == threads.len() as i32 {
+                away += at - since;
+            }
+            depth += step;
+            since = at;
+        }
+        away
+    }
+
+    /// One thread per entry of `keys` (equal entries share a bucket) requests admission for
+    /// `run`, as fast as it can. Each key's admissions are held to the bucket's definition on
+    /// the limiter's own clock: at most `burst` plus one per interval from the first request to
+    /// the last, and at least that less one per interval in which no thread of the key asked.
+    fn hammer(keys: Vec<u64>, rate_per_second: u64, burst: u64, run: Duration) {
         // Spinning threads starve the core threads of counted sections.
         let _quiet = crate::runtime::testing::disruptive_section();
         let unit_shift = 30;
         let interval = ((1u64 << unit_shift) + rate_per_second / 2) / rate_per_second;
         let tolerance = interval * burst;
+        let interval_nanos = (interval * 1_000_000_000) >> unit_shift;
         let table = Table::new(&spec(64, unit_shift));
-        let start = Instant::now();
-        let deadline = start + run;
-        let admitted: Vec<u64> = std::thread::scope(|scope| {
+        let start = monotonic_nanos();
+        let deadline = start + run.as_nanos() as u64;
+        let hammered: Vec<Hammered> = std::thread::scope(|scope| {
             let handles: Vec<_> = keys
                 .iter()
                 .map(|&key| {
                     let table = &table;
                     scope.spawn(move || {
-                        let mut admitted = 0;
+                        let (mut admitted, mut away, mut last) = (0, Vec::new(), start);
                         loop {
-                            let now = Instant::now();
+                            let now = monotonic_nanos();
+                            if now - last > interval_nanos {
+                                away.push((last, now));
+                            }
                             if now >= deadline {
-                                return admitted;
+                                return Hammered {
+                                    admitted,
+                                    end: now,
+                                    away,
+                                };
                             }
                             if table.admit(key, interval, tolerance) == Admit::Yes {
                                 admitted += 1;
                             }
+                            last = now;
                         }
                     })
                 })
                 .collect();
             handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
-        let seconds = run.as_secs_f64();
-        let allowed = burst as f64 + rate_per_second as f64 * seconds;
-        let per_key = if keys.iter().all(|&k| k == keys[0]) {
-            vec![admitted.iter().sum::<u64>()]
-        } else {
-            admitted
-        };
-        for total in per_key {
-            let total = total as f64;
+        let units = |nanos: u64| table.units(nanos - table.origin);
+        let mut seen = Vec::new();
+        for key in &keys {
+            if seen.contains(key) {
+                continue;
+            }
+            seen.push(*key);
+            let threads: Vec<&Hammered> = keys
+                .iter()
+                .zip(&hammered)
+                .filter(|&(k, _)| k == key)
+                .map(|(_, h)| h)
+                .collect();
+            let total: u64 = threads.iter().map(|t| t.admitted).sum();
+            let end = threads.iter().map(|t| t.end).max().unwrap();
+            let allowed = burst + (units(end) - units(start)) / interval;
+            assert!(total <= allowed, "{total} admitted, allowed {allowed}");
+            let asked = deadline - start - all_away(&threads, start, deadline);
+            let expected = burst + table.units(asked) / interval;
             assert!(
-                total <= allowed + 1.0,
-                "{total} admitted, allowed {allowed}"
-            );
-            assert!(
-                total >= allowed - 2.0 - allowed * idle,
-                "{total} admitted, expected {allowed}"
+                total + 2 >= expected,
+                "{total} admitted, expected {expected} for {asked} ns of requests"
             );
         }
     }
@@ -648,21 +694,21 @@ mod tests {
     fn four_threads_on_one_key_get_the_burst_plus_the_rate_and_no_more() {
         let table = Table::new(&spec(64, 24));
         let key = colliding(&table, 1)[0];
-        hammer(vec![key; 4], 100, 20, Duration::from_secs(2), 0.05);
+        hammer(vec![key; 4], 100, 20, Duration::from_secs(2));
     }
 
     #[test]
     fn four_threads_on_one_key_at_a_high_rate_lose_and_double_no_admission() {
         let table = Table::new(&spec(64, 24));
         let key = colliding(&table, 1)[0];
-        hammer(vec![key; 4], 20_000, 2_000, Duration::from_secs(2), 0.05);
+        hammer(vec![key; 4], 20_000, 2_000, Duration::from_secs(2));
     }
 
     #[test]
     fn four_clients_on_four_threads_each_get_their_own_allowance() {
         let table = Table::new(&spec(64, 24));
         let keys = colliding(&table, 4);
-        hammer(keys, 100, 20, Duration::from_secs(2), 0.05);
+        hammer(keys, 100, 20, Duration::from_secs(2));
     }
 
     #[test]
