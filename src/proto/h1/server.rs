@@ -301,9 +301,10 @@ async fn answer_bad(core: &Core, io: &mut Transport, ex: &mut Exchange, close: &
 /// Writes the response and its body, choosing the cheapest path for the body kind (see
 /// `body.rs`). `Ok` keeps the connection for the next request. It closes when either side
 /// asked to, when the request matched no site, when the response is delimited by the close,
-/// when the core is draining, and when the request body was neither read nor is short enough
-/// to drain. `sent` counts the body bytes written after the head (for a tunnel, the bytes
-/// relayed to the client), whether or not the response got out whole.
+/// when the core keeps no connection open (it paused or drains), and when the request body
+/// was neither read nor is short enough to drain. `sent` counts the body bytes written after
+/// the head (for a tunnel, the bytes relayed to the client), whether or not the response got
+/// out whole.
 #[expect(
     clippy::too_many_arguments,
     reason = "the connection's pieces are borrowed separately"
@@ -382,7 +383,7 @@ async fn write_response(
     );
     let keep = request.keep_alive
         && ex.site.is_some()
-        && !core.draining.get()
+        && core.keep_alive.get()
         && !(chunked && version == Version::Http10)
         && matches!(body_left, Unread::None | Unread::Short);
     let date = local.then(|| *core.clock.http_date.borrow());
