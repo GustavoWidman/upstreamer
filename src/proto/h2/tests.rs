@@ -617,7 +617,16 @@ fn requests_that_cannot_be_routed_start_with_their_status() {
             path("http://x/"),
             Some(Status::BAD_REQUEST),
         ),
-        ("the asterisk", path("*"), None),
+        (
+            "the asterisk on OPTIONS",
+            vec![(":method", "OPTIONS"), GET[1], GET[2], (":path", "*")],
+            None,
+        ),
+        (
+            "the asterisk on another method",
+            path("*"),
+            Some(Status::BAD_REQUEST),
+        ),
         (
             "CONNECT",
             vec![(":method", "CONNECT"), (":authority", "example.com:443")],

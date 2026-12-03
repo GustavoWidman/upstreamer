@@ -1137,6 +1137,25 @@ mod tests {
         );
     }
 
+    /// RFC 9112 §3.2.4 and RFC 9113 §8.3.1: `*` names the server, for OPTIONS only. Every
+    /// version's request line goes through `set_line`.
+    #[test]
+    fn the_asterisk_is_a_target_for_options_only() {
+        for version in [Version::Http11, Version::H2, Version::H3] {
+            let mut h = RequestHead::new();
+            assert_eq!(h.set_line(b"OPTIONS", b"*", version), Ok(()));
+            assert_eq!(h.raw_target(), b"*");
+            for method in [&b"GET"[..], b"POST", b"options"] {
+                let mut h = RequestHead::new();
+                assert_eq!(
+                    h.set_line(method, b"*", version),
+                    Err(BadPath),
+                    "{version:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn fields_by_tag_and_name() {
         let mut h = head("GET", "/", "a");
