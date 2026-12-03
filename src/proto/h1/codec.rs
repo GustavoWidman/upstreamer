@@ -1413,17 +1413,35 @@ mod tests {
             Ok(Parsed::Complete { .. })
         ));
         let long = format!("GET /{} HTTP/1.1\r\nHost: a\r\n\r\n", "x".repeat(40));
-        assert!(matches!(
-            parse_request(long.as_bytes(), &limits, &mut head),
-            Err(ParseError::HeadTooLarge)
-        ));
-        let unfinished = format!("GET /{}", "x".repeat(70));
         assert!(
             matches!(
-                parse_request(unfinished.as_bytes(), &limits, &mut head),
+                parse_request(long.as_bytes(), &limits, &mut head),
                 Err(ParseError::HeadTooLarge)
             ),
+            "the request line ends within the cap, the fields go past it"
+        );
+        // RFC 9112 §3: a request line that does not end within the cap holds a target (414)
+        // or, before its first space, a method (501) longer than the server parses.
+        let refused = |raw: &[u8]| {
+            let mut head = RequestHead::new();
+            parse_request(raw, &limits, &mut head)
+                .unwrap_err()
+                .status()
+                .code()
+        };
+        let target = format!("GET /{} HTTP/1.1\r\nHost: a\r\n\r\n", "x".repeat(70));
+        assert_eq!(refused(target.as_bytes()), 414);
+        let unfinished = format!("GET /{}", "x".repeat(70));
+        assert_eq!(
+            refused(unfinished.as_bytes()),
+            414,
             "a head that cannot end within the cap is refused before it ends"
+        );
+        assert_eq!(refused("M".repeat(70).as_bytes()), 501);
+        assert_eq!(
+            refused(format!("\r\n{}", "M".repeat(70)).as_bytes()),
+            501,
+            "after an empty line"
         );
         let many = b"GET / HTTP/1.1\r\nHost: a\r\nA: 1\r\nB: 2\r\nC: 3\r\n\r\n";
         let e = parse_request(many, &limits, &mut head).unwrap_err();
