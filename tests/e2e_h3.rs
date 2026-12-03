@@ -587,6 +587,52 @@ async fn malformed_requests_are_reset_with_h3_message_error() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_frame_cut_short_by_the_end_of_the_stream_closes_with_h3_frame_error() {
+    let complete = Arc::new(AtomicUsize::new(0));
+    let origin = Origin::answering({
+        let complete = complete.clone();
+        move |_| {
+            complete.fetch_add(1, Ordering::SeqCst);
+            ok("got it")
+        }
+    });
+    let (_proxy, port) = h3_proxy(json!([{ "proxy": origin.url() }]));
+    let (_endpoint, quic) = quic(port.addr).await;
+    let (mut send, _recv) = quic.open_bi().await.unwrap();
+    // A POST with no content-length: the GET section with :method POST, static entry 20.
+    let mut section = get_section(&format!("{HOST}:{}", port.addr.port()), 0);
+    section[2] = 0xc0 | 20;
+    let mut request = frame(0x01, &section);
+    varint(0x00, &mut request);
+    varint(10, &mut request);
+    request.extend_from_slice(b"short");
+    send.write_all(&request).await.unwrap();
+    // The stream ends only once the proxy has taken what the DATA frame carried and gone to
+    // the origin, so the end comes while 5 of its 10 bytes are still owed.
+    tokio::time::timeout(support::PATIENCE, async {
+        while origin.connections() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the proxy forwards the request");
+    send.finish().unwrap();
+    let closed = tokio::time::timeout(support::PATIENCE, quic.closed())
+        .await
+        .expect("the proxy closes the connection");
+    assert!(
+        matches!(&closed, quinn::ConnectionError::ApplicationClosed(c)
+            if u64::from(c.error_code) == 0x106),
+        "closed with H3_FRAME_ERROR (RFC 9114 section 7.1): {closed}"
+    );
+    assert_eq!(
+        complete.load(Ordering::SeqCst),
+        0,
+        "the origin got a body cut short as complete"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn events_arrive_one_by_one() {
     let (got_first, first_seen) = mpsc::channel::<()>();
     let first_seen = Arc::new(Mutex::new(first_seen));
