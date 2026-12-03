@@ -244,6 +244,22 @@ fn get_section(authority: &str, ages: usize) -> Vec<u8> {
     block
 }
 
+/// What the proxy did with a request stream that carried `request` and ended: the bytes of
+/// its response, or the code it reset the response with.
+async fn raw_outcome(quic: &quinn::Connection, request: &[u8]) -> Result<Vec<u8>, u64> {
+    let (mut send, mut recv) = quic.open_bi().await.unwrap();
+    send.write_all(request).await.unwrap();
+    let _ = send.finish();
+    let read = tokio::time::timeout(support::PATIENCE, recv.read_to_end(1 << 16))
+        .await
+        .expect("answered or reset");
+    match read {
+        Ok(bytes) => Ok(bytes),
+        Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))) => Err(code.into_inner()),
+        Err(e) => panic!("neither answered nor reset: {e}"),
+    }
+}
+
 /// The payloads of the HEADERS frames on a response stream that carried `bytes`.
 fn headers_frames(mut bytes: &[u8]) -> Vec<Vec<u8>> {
     let mut found = Vec::new();
@@ -584,6 +600,30 @@ async fn malformed_requests_are_reset_with_h3_message_error() {
         Ok(200),
         "te: trailers is the one TE a request may carry"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pseudo_header_repeated_or_after_a_field_resets_the_request() {
+    let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
+    let (_endpoint, quic) = quic(port.addr).await;
+    let authority = format!("{HOST}:{}", port.addr.port());
+    // RFC 9114 section 4.3.1: exactly one :path. The GET section, then `:path /` again.
+    let mut repeated = get_section(&authority, 0);
+    repeated.push(0xc0 | 1);
+    // Section 4.3: no pseudo-header after a regular field. The GET section with its `:path /`
+    // moved after an `age: 0`.
+    let mut late = get_section(&authority, 1);
+    late.remove(4);
+    late.push(0xc0 | 1);
+    for (what, section) in [("a repeated :path", repeated), ("a :path after age", late)] {
+        assert_eq!(
+            raw_outcome(&quic, &frame(0x01, &section)).await,
+            Err(h3::error::Code::H3_MESSAGE_ERROR.value()),
+            "{what}"
+        );
+    }
+    let fine = raw_outcome(&quic, &frame(0x01, &get_section(&authority, 1))).await;
+    assert!(fine.is_ok(), "the same fields in order: {fine:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
