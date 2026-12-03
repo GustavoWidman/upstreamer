@@ -260,8 +260,10 @@ routes = [
 ]
 ```
 
-A response produced there keeps the error's status unless it names another. `limit` is not
-allowed inside an error route.
+A response produced there keeps the error's status unless it names another. Error routes do
+not run twice: an `error` step inside one answers its own status with no body, and a handler
+that fails inside one (its origin is down) leaves the error it was handling to answer the same
+way. `limit` is not allowed inside an error route.
 
 ### Fragments
 

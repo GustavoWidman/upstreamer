@@ -131,7 +131,9 @@ async fn answer(
     }
 }
 
-/// Error handling: the site's first error route for `status`, else a bare response.
+/// Error handling: the site's first error route for `status`, else a bare response. An
+/// `error` step in the route answers its own status bare; a handler that fails there leaves
+/// `status`.
 async fn answer_error(
     core: &Core,
     snap: &CoreSnapshot,
@@ -153,6 +155,8 @@ async fn answer_error(
         route::run_error(&snap.plan, site, ex, &mut fx)
     };
     match outcome {
+        // Error routes do not run twice: an `error` step there answers its status bare.
+        Some(Outcome::Error(named)) => bare(ex, named),
         Some(outcome) => match answer(core, snap, outcome, ex, RequestBody::Empty, log).await {
             Ok(resp) => resp,
             Err(_) => bare(ex, status),
