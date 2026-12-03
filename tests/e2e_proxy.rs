@@ -1240,6 +1240,43 @@ fn an_origin_that_answers_before_the_upload_ends_is_heard() {
     writer.join().unwrap();
 }
 
+/// Max-Forwards on TRACE and OPTIONS (RFC 9110 §7.6.2): at 0 the gateway answers as the final
+/// recipient and forwards nothing; above 0 the origin gets the value less one. Other methods
+/// keep the field as sent, and a request without one is forwarded without one (§9.3.7).
+#[test]
+fn max_forwards_counts_down_on_trace_and_options_and_stops_at_zero() {
+    let origin = Origin::answering(|request| ok(&request.head));
+    let proxy = proxy_to(&origin);
+    let mut client = proxy.client();
+    let mut send = |method: &str, max_forwards: Option<&str>| {
+        let field = max_forwards.map_or(String::new(), |n| format!("Max-Forwards: {n}\r\n"));
+        client.roundtrip(&format!(
+            "{method} /resource HTTP/1.1\r\nHost: test\r\n{field}\r\n"
+        ))
+    };
+
+    let options = send("OPTIONS", Some("0"));
+    assert_eq!(options.status, 200, "{}", options.head);
+    assert_eq!(options.header("content-length"), Some("0"));
+    let trace = send("TRACE", Some("0"));
+    assert_eq!(trace.status, 501, "{}", trace.head);
+    assert_eq!(origin.connections(), 0, "a request at 0 goes no further");
+
+    let seen = |response: support::Response| {
+        let head = response.text();
+        support::header(&head, "max-forwards").map(str::to_owned)
+    };
+    assert_eq!(seen(send("OPTIONS", Some("5"))).as_deref(), Some("4"));
+    assert_eq!(seen(send("TRACE", Some("1"))).as_deref(), Some("0"));
+    assert_eq!(
+        seen(send("OPTIONS", Some("99999999999999999999999"))).as_deref(),
+        Some("18446744073709551615"),
+        "less one, or this gateway's maximum (2^64 - 1) when that is less"
+    );
+    assert_eq!(seen(send("GET", Some("0"))).as_deref(), Some("0"));
+    assert_eq!(seen(send("OPTIONS", None)), None);
+}
+
 #[test]
 fn a_request_for_no_site_or_with_a_bad_head_is_refused() {
     let proxy = Proxy::start(json!([
