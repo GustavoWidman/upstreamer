@@ -50,7 +50,8 @@
       # RUSTFLAGS reach the dependencies too, so profile-guided builds instrument and optimise
       # them along with upstreamer itself.
       #
-      # `extra` selects a variant: cargoExtraArgs with the cargo features it builds.
+      # `extra` selects a variant: cargoExtraArgs with the cargo features it builds, and the
+      # cargo profile (`dev` below) where it is not the release profile.
       depsWith =
         extra: rustflags:
         craneLib.buildDepsOnly (
@@ -128,6 +129,34 @@
         cargoExtraArgs = "--locked --features kubernetes";
       };
       kubernetes = variant kubernetesArgs;
+
+      # Tests and lints check the code, not the optimiser: in the dev profile, with line tables
+      # only, a test binary links in a second instead of going through link-time optimisation.
+      dev =
+        extra:
+        extra
+        // {
+          CARGO_PROFILE = "dev";
+          CARGO_PROFILE_DEV_DEBUG = "line-tables-only";
+        };
+      devDeps = depsWith (dev { }) null;
+      devDepsKubernetes = depsWith (dev kubernetesArgs) null;
+
+      # What the tests drive besides the proxy: Caddy for the differential suite, h2load, curl
+      # over HTTP/3, pebble, promtool, h2spec, and httpx over Python's h2. A test whose program
+      # is missing skips; the UPSTREAMER_REQUIRE_* variables make it fail instead.
+      testPython = pkgs.python3.withPackages (ps: [
+        ps.httpx
+        ps.h2
+      ]);
+      testTools = [
+        pkgs.caddy
+        (lib.getBin pkgs.nghttp2)
+        (lib.getBin pkgs.curl)
+        pkgs.pebble
+        pkgs.prometheus.cli
+        pkgs.h2spec
+      ];
     in
     {
       packages = {
@@ -146,35 +175,61 @@
 
       checks = {
         inherit upstreamer kubernetes;
-        # h2spec runs inside the sandbox over loopback; the other external tools the tests
-        # drive run in CI's cargo test job.
         upstreamer-test = craneLib.cargoTest (
           args
+          // dev { }
           // {
-            inherit cargoArtifacts;
-            nativeBuildInputs = [ pkgs.h2spec ];
+            cargoArtifacts = devDeps;
+            doInstallCargoArtifacts = false;
+            nativeBuildInputs = testTools;
+            UPSTREAMER_PYTHON = "${testPython}/bin/python3";
             UPSTREAMER_REQUIRE_H2SPEC = "1";
+            UPSTREAMER_REQUIRE_PROMTOOL = "1";
+            UPSTREAMER_REQUIRE_PYTHON_H2 = "1";
           }
         );
         upstreamer-clippy = craneLib.cargoClippy (
           args
+          // dev { }
           // {
-            inherit cargoArtifacts;
+            cargoArtifacts = devDeps;
+            doInstallCargoArtifacts = false;
             cargoClippyExtraArgs = "--all-targets -- --deny warnings";
           }
         );
         upstreamer-test-kubernetes = craneLib.cargoTest (
           args
-          // kubernetesArgs
+          // dev kubernetesArgs
           // {
-            cargoArtifacts = depsWith kubernetesArgs null;
+            cargoArtifacts = devDepsKubernetes;
+            doInstallCargoArtifacts = false;
           }
         );
         upstreamer-clippy-kubernetes = craneLib.cargoClippy (
           args
+          // dev { }
           // {
-            cargoArtifacts = depsWith kubernetesArgs null;
+            cargoArtifacts = devDepsKubernetes;
+            doInstallCargoArtifacts = false;
             cargoClippyExtraArgs = "--all-targets --all-features -- --deny warnings";
+          }
+        );
+        # The default build carries no Kubernetes client: saphyr, its YAML parser, is not in
+        # the default graph.
+        upstreamer-tree = craneLib.mkCargoDerivation (
+          args
+          // {
+            pnameSuffix = "-tree";
+            cargoArtifacts = null;
+            doInstallCargoArtifacts = false;
+            buildPhaseCargoCommand = ''
+              cargo tree --locked --edges normal > tree
+              if grep saphyr tree; then
+                echo "the default build depends on the Kubernetes client" >&2
+                exit 1
+              fi
+            '';
+            installPhaseCommand = "touch $out";
           }
         );
         upstreamer-fmt = craneLib.cargoFmt { inherit (args) src; };
