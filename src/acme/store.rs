@@ -17,10 +17,39 @@ pub(super) fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-/// Replaces `path` with `bytes`, mode 0600, creating missing directories with mode 0700. A
-/// temporary file a crash left behind is removed first, so the file is always created anew
-/// with this mode.
+/// Replaces `path` with `bytes`, mode 0600, creating missing directories with mode 0700.
 pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_private_all(&[(path, bytes)])
+}
+
+/// Replaces each file with its bytes as [`write_private`] does one. Every file is written whole
+/// under a temporary name before the first is renamed into place, so a failure to write any
+/// leaves them all as they were: a key and its chain change together or not at all.
+pub(super) fn write_private_all(files: &[(&Path, &[u8])]) -> io::Result<()> {
+    let mut staged = Vec::with_capacity(files.len());
+    for &(path, bytes) in files {
+        match stage(path, bytes) {
+            Ok(temp) => staged.push((temp, path)),
+            Err(e) => {
+                for (temp, _) in &staged {
+                    let _ = std::fs::remove_file(temp);
+                }
+                return Err(e);
+            }
+        }
+    }
+    for (temp, path) in &staged {
+        std::fs::rename(temp, path)?;
+    }
+    for (_, path) in &staged {
+        File::open(path.parent().expect("staged"))?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Writes `bytes` to `.<name>.new` beside `path` and syncs it. A temporary file a crash left
+/// behind is removed first, so the file is always created anew with mode 0600.
+fn stage(path: &Path, bytes: &[u8]) -> io::Result<std::path::PathBuf> {
     let dir = path
         .parent()
         .ok_or_else(|| io::Error::other("a file path without a directory"))?;
@@ -40,9 +69,7 @@ pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .open(&temp)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    drop(file);
-    std::fs::rename(&temp, path)?;
-    File::open(dir)?.sync_all()
+    Ok(temp)
 }
 
 /// A PEM block (RFC 7468) of `der`, with 64-column lines.
