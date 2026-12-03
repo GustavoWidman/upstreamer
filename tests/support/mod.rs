@@ -233,12 +233,31 @@ impl Reserved {
     }
 }
 
-/// A loopback address where connections are refused: its port was free a moment ago.
+/// A loopback address where connections are refused at once. A port that was merely free a
+/// moment ago could go to a server of a test running alongside, which would then answer in
+/// place of the refusal. On Linux the port stays held, for as long as the test process runs,
+/// by a socket that is bound and never listens: the kernel refuses connections to it, and
+/// with neither SO_REUSEADDR nor SO_REUSEPORT set no other socket can bind it. macOS lets a
+/// connection to such a socket time out instead of refusing it, so there the port is one that
+/// was free a moment ago.
 pub fn closed_addr() -> SocketAddr {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+    #[cfg(target_os = "linux")]
+    {
+        use socket2::{Domain, Protocol, Socket, Type};
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        socket.bind(&any.into()).unwrap();
+        let addr = socket.local_addr().unwrap().as_socket().unwrap();
+        std::mem::forget(socket);
+        addr
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+    }
 }
 
 /// An origin server: every accepted connection gets its own thread running `serve`.
