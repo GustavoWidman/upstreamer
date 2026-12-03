@@ -277,6 +277,28 @@ fn head_sends_the_length_and_no_body() {
     assert!(head.body.is_empty() && head.frames.is_empty());
 }
 
+/// A response forwarded without a Date gets one (RFC 9110 §6.6.1); an origin's own passes.
+#[test]
+fn a_proxied_response_without_a_date_is_forwarded_with_one() {
+    let origin = Origin::answering(|request| match request.line() {
+        "GET /dated HTTP/1.1" => {
+            b"HTTP/1.1 200 OK\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Length: 0\r\n\r\n"
+                .to_vec()
+        }
+        _ => b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".to_vec(),
+    });
+    let tls = Tls::start(site(json!([{ "proxy": origin.url() }])));
+    let rt = runtime();
+    let mut h2 = tls.h2(&rt);
+    let req = h2.request("GET", "/undated").body(()).unwrap();
+    let undated = rt.block_on(h2.fetch(req, b""));
+    let dates = undated.headers.get_all("date").iter().count();
+    assert_eq!(dates, 1, "one Date: {:?}", undated.headers);
+    let req = h2.request("GET", "/dated").body(()).unwrap();
+    let dated = rt.block_on(h2.fetch(req, b""));
+    assert_eq!(dated.header("date"), Some("Sun, 06 Nov 1994 08:49:37 GMT"));
+}
+
 /// An origin that answers `POST /sha` with the SHA-256 of the body it got, `GET /big` with
 /// 1 MiB of payload, and anything else with its request line.
 fn hashing_origin() -> Origin {
