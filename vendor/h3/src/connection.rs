@@ -19,7 +19,7 @@ use crate::{
         connection_error_creators::{
             CloseRawQuicConnection, CloseStream, HandleFrameStreamErrorOnRequestStream,
         },
-        internal_error::InternalConnectionError,
+        internal_error::{ErrorOrigin, InternalConnectionError},
         Code, ConnectionError, StreamError,
     },
     frame::{FrameStream, FrameStreamError},
@@ -514,6 +514,65 @@ where
         Ok(())
     }
 
+    /// Reads the peer's QPACK encoder and decoder streams as their data comes, and fails the
+    /// connection when one ends or carries an instruction h3 must refuse (see
+    /// [`qpack::check_instructions`]).
+    fn poll_qpack_streams(&mut self, cx: &mut Context<'_>) -> Result<(), ConnectionError> {
+        let failed: Option<ErrorOrigin> = 'streams: {
+            for (slot, kind) in [
+                (
+                    &mut self.qpack_streams.encoder_recv,
+                    qpack::InstructionStream::Encoder,
+                ),
+                (
+                    &mut self.qpack_streams.decoder_recv,
+                    qpack::InstructionStream::Decoder,
+                ),
+            ] {
+                let Some(AcceptedRecvStream::Encoder(recv) | AcceptedRecvStream::Decoder(recv)) =
+                    slot
+                else {
+                    continue;
+                };
+                loop {
+                    if let Err(code) = qpack::check_instructions(kind, recv.buf_mut()) {
+                        break 'streams Some(
+                            InternalConnectionError::new(
+                                code,
+                                format!("refused an instruction on the QPACK {:?} stream", kind),
+                            )
+                            .into(),
+                        );
+                    }
+                    match recv.poll_read(cx) {
+                        Poll::Ready(Ok(false)) => continue,
+                        Poll::Pending => break,
+                        Poll::Ready(Err(StreamErrorIncoming::ConnectionErrorIncoming {
+                            connection_error,
+                        })) => break 'streams Some(connection_error.into()),
+                        //= https://www.rfc-editor.org/rfc/rfc9204#section-4.2
+                        //# Closure of either unidirectional stream type MUST be treated as a
+                        //# connection error of type H3_CLOSED_CRITICAL_STREAM.
+                        Poll::Ready(Ok(true)) | Poll::Ready(Err(_)) => {
+                            break 'streams Some(
+                                InternalConnectionError::new(
+                                    Code::H3_CLOSED_CRITICAL_STREAM,
+                                    format!("the QPACK {:?} stream was closed", kind),
+                                )
+                                .into(),
+                            );
+                        }
+                    }
+                }
+            }
+            None
+        };
+        match failed {
+            Some(error) => Err(self.handle_connection_error(error)),
+            None => Ok(()),
+        }
+    }
+
     /// Waits for the control stream to be received and reads subsequent frames.
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub fn poll_control(
@@ -526,6 +585,7 @@ where
         let recv = {
             // TODO
             self.poll_accept_recv(cx)?;
+            self.poll_qpack_streams(cx)?;
             if let Some(v) = &mut self.control_recv {
                 v
             } else {

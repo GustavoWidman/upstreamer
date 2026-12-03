@@ -3,6 +3,7 @@ pub use self::{
     encoder::{encode_stateless, EncoderError},
     field::HeaderField,
 };
+pub(crate) use self::instructions::{check_instructions, InstructionStream};
 
 mod block;
 mod dynamic;
@@ -14,6 +15,7 @@ mod vas;
 
 mod decoder;
 mod encoder;
+mod instructions;
 
 mod prefix_int;
 mod prefix_string;

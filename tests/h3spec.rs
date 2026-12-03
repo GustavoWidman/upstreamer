@@ -25,26 +25,6 @@ const EXCLUDED: &[(&str, &str)] = &[
         "RFC 9114 section 7.2.4 lets a receiver treat a repeated identifier as an error (MAY); \
          h3 0.0.8 takes the last value",
     ),
-    (
-        "MUST send QPACK_ENCODER_STREAM_ERROR if a new dynamic table capacity value exceeds the limit [QPACK 4.3.1]",
-        "h3 0.0.8 never reads the peer's encoder stream: it offers no dynamic table",
-    ),
-    (
-        "MUST send H3_CLOSED_CRITICAL_STREAM if an encoder stream is closed [QPACK 4.2]",
-        "h3 0.0.8 never reads the peer's encoder stream, so never sees it end",
-    ),
-    (
-        "MUST send H3_CLOSED_CRITICAL_STREAM if a decoder stream is closed [QPACK 4.2]",
-        "h3 0.0.8 never reads the peer's decoder stream, so never sees it end",
-    ),
-    (
-        "MUST send H3_CLOSED_CRITICAL_STREAM if an encoder stream ends inside an instruction [QPACK 4.2]",
-        "h3 0.0.8 never reads the peer's encoder stream, so never sees it end",
-    ),
-    (
-        "MUST send QPACK_DECODER_STREAM_ERROR if Insert Count Increment is 0 [QPACK 4.4.3]",
-        "h3 0.0.8 never reads the peer's decoder stream",
-    ),
 ];
 
 /// Cases h3spec cannot run against the proxy, and why. A listed case that runs fails the
