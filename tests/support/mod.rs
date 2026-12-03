@@ -214,6 +214,8 @@ fn document(addr: SocketAddr, sites: Value, top: Value) -> Value {
 pub struct Reserved {
     pub addr: SocketAddr,
     _socket: socket2::Socket,
+    /// The same port held for UDP, by [`clients::reserve_udp`].
+    udp: Option<socket2::Socket>,
 }
 
 impl Reserved {
@@ -229,6 +231,7 @@ impl Reserved {
         Reserved {
             addr,
             _socket: socket,
+            udp: None,
         }
     }
 }
