@@ -932,6 +932,68 @@ fn upstream_failures_go_through_the_error_routes() {
 }
 
 #[test]
+fn an_error_step_inside_an_error_route_answers_the_status_it_names() {
+    let proxy = Proxy::start(json!([{
+        "name": "test",
+        "hosts": ["*"],
+        "headers": { "X-Site": "test" },
+        "routes": [{ "error": 404 }],
+        "errors": [
+            { "status": [404], "routes": [{ "error": 410 }] },
+            { "status": [410], "routes": [{ "respond": { "body": "not run twice" } }] },
+        ],
+    }]));
+    let gone = proxy.client().get("/old");
+    assert_eq!(
+        (gone.status, gone.body.len(), gone.header("x-site")),
+        (410, 0, Some("test")),
+        "the named status, bare, with the site headers: {}",
+        gone.head
+    );
+}
+
+#[test]
+fn a_405_from_files_names_the_methods_files_answer_only_when_answered_locally() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["local", "proxied"] {
+        std::fs::write(dir.path().join(name), name).unwrap();
+    }
+    let forms = Origin::answering(|_| {
+        b"HTTP/1.1 405 Method Not Allowed\r\nAllow: POST\r\nContent-Length: 0\r\n\r\n".to_vec()
+    });
+    let proxy = Proxy::start(json!([{
+        "name": "test",
+        "hosts": ["*"],
+        "routes": [{ "files": { "root": dir.path() } }],
+        "errors": [{ "status": [405], "routes": [
+            { "when": { "path": "/local" }, "respond": { "body": "no" } },
+            { "proxy": forms.url() },
+        ] }],
+    }]));
+    let mut client = proxy.client();
+    let allows = |response: &support::Response| -> Vec<String> {
+        response
+            .head
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("allow"))
+            .map(|(_, value)| value.trim().to_owned())
+            .collect()
+    };
+    let local = client.roundtrip("DELETE /local HTTP/1.1\r\nHost: test\r\n\r\n");
+    assert_eq!(local.status, 405, "{}", local.head);
+    assert_eq!(allows(&local), ["GET, HEAD"], "{}", local.head);
+    let proxied = client.roundtrip("DELETE /proxied HTTP/1.1\r\nHost: test\r\n\r\n");
+    assert_eq!(proxied.status, 405, "{}", proxied.head);
+    assert_eq!(
+        allows(&proxied),
+        ["POST"],
+        "an origin's 405 keeps its own Allow: {}",
+        proxied.head
+    );
+}
+
+#[test]
 fn a_head_request_gets_the_head_only() {
     let origin = Origin::answering(|request| {
         assert_eq!(request.line(), "HEAD /file HTTP/1.1");
