@@ -346,6 +346,15 @@ impl Known {
     }
 }
 
+/// Whether `value` consists of RFC 3986 authority characters (reg-name, IP literal, port),
+/// without userinfo: the routing host is the text before its first `:`, and an origin reads
+/// the same text as its Host.
+pub(crate) fn is_authority(value: &[u8]) -> bool {
+    value
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:[]%".contains(&b))
+}
+
 /// RFC 9110 `tchar`.
 pub(crate) fn is_tchar(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
@@ -946,9 +955,9 @@ impl RequestHead {
 
     /// Fills a head from h2/h3 pseudo-headers and a header map (one copy into the buffer).
     /// Cookie crumbs are joined into one field. The routing host is `:authority`, else Host;
-    /// a request with neither, or whose Host names another authority than `:authority`, is a
-    /// `BadPath` (400). Without a Host field, one is added from `:authority`, so an HTTP/1.1
-    /// upstream gets it.
+    /// a request with neither, with one that is no authority (userinfo, a space), or whose
+    /// Host names another authority than `:authority`, is a `BadPath` (400). Without a Host
+    /// field, one is added from `:authority`, so an HTTP/1.1 upstream gets it.
     pub fn fill_from_http(&mut self, parts: &http::request::Parts) -> Result<(), BadPath> {
         self.clear();
         let version = match parts.version {
@@ -977,6 +986,9 @@ impl RequestHead {
                 .push_joined(b"cookie", cookies.map(|v| v.as_bytes()), b"; ");
         }
         let authority = parts.uri.authority().map(|a| a.as_str().as_bytes());
+        if authority.into_iter().chain(host).any(|a| !is_authority(a)) {
+            return Err(BadPath);
+        }
         match (authority, host) {
             (Some(a), Some(h)) if !a.eq_ignore_ascii_case(h) => return Err(BadPath),
             (Some(a), None) => self.push_field(b"host", a),
