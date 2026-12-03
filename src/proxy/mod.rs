@@ -387,6 +387,32 @@ fn via(version: Version) -> &'static [u8] {
     }
 }
 
+/// Max-Forwards of a TRACE or OPTIONS request, when it holds a number (RFC 9110 §7.6.2).
+/// Other methods may ignore the field, and do. A value too large for a `u128` reads as
+/// `u128::MAX`: past this gateway's maximum either way.
+pub(crate) fn max_forwards(ex: &Exchange) -> Option<u128> {
+    if !matches!(ex.req.method, Method::Trace | Method::Options) {
+        return None;
+    }
+    let value = ex.req.fields.get(Known::MaxForwards)?;
+    if value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(value.iter().fold(0u128, |n, &d| {
+        n.saturating_mul(10).saturating_add(u128::from(d - b'0'))
+    }))
+}
+
+/// What this gateway answers, as the final recipient, a TRACE or OPTIONS request whose
+/// Max-Forwards is 0, which goes no further (RFC 9110 §7.6.2): 200 with no content to OPTIONS,
+/// 501 to TRACE, since this gateway does not reflect requests back.
+pub(crate) fn final_recipient(ex: &Exchange) -> Option<Status> {
+    (max_forwards(ex)? == 0).then_some(match ex.req.method {
+        Method::Trace => Status::NOT_IMPLEMENTED,
+        _ => Status::OK,
+    })
+}
+
 /// One try on one connection. The connection moves into the response body (or the upgrade)
 /// on success and is closed on failure.
 async fn attempt(

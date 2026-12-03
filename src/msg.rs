@@ -117,6 +117,7 @@ impl Status {
     pub const TOO_MANY_REQUESTS: Status = Status(429);
     pub const HEADER_FIELDS_TOO_LARGE: Status = Status(431);
     pub const INTERNAL_SERVER_ERROR: Status = Status(500);
+    pub const NOT_IMPLEMENTED: Status = Status(501);
     pub const BAD_GATEWAY: Status = Status(502);
     pub const SERVICE_UNAVAILABLE: Status = Status(503);
     pub const GATEWAY_TIMEOUT: Status = Status(504);
@@ -208,6 +209,7 @@ pub(crate) enum Known {
     KeepAlive,
     ProxyConnection,
     Expect,
+    MaxForwards,
     AcceptEncoding,
     IfNoneMatch,
     IfModifiedSince,
@@ -243,6 +245,7 @@ impl Known {
             b"keep-alive" => Known::KeepAlive,
             b"proxy-connection" => Known::ProxyConnection,
             b"expect" => Known::Expect,
+            b"max-forwards" => Known::MaxForwards,
             b"accept-encoding" => Known::AcceptEncoding,
             b"if-none-match" => Known::IfNoneMatch,
             b"if-modified-since" => Known::IfModifiedSince,
@@ -292,6 +295,7 @@ impl Known {
             Known::KeepAlive => b"keep-alive",
             Known::ProxyConnection => b"proxy-connection",
             Known::Expect => b"expect",
+            Known::MaxForwards => b"max-forwards",
             Known::AcceptEncoding => b"accept-encoding",
             Known::IfNoneMatch => b"if-none-match",
             Known::IfModifiedSince => b"if-modified-since",
