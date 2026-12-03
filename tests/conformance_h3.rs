@@ -1,0 +1,445 @@
+//! What RFC 9114, RFC 9000 and RFC 9001 require of the proxy as an HTTP/3 server, through the
+//! real binary and a real QUIC client. docs/conformance/http3.md names the requirement each
+//! test holds the proxy to.
+
+mod support;
+
+use bytes::{Buf, Bytes};
+use h3::error::ConnectionError;
+use serde_json::{Value, json};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use support::clients::{client_config, reserve_udp};
+use support::{Origin, PATIENCE, Proxy, Reserved};
+
+const HOST: &str = "h3.test";
+
+/// The proxy serving one HTTP/3 site made of `routes`, with more top-level keys from `top`.
+fn h3_proxy(routes: Value, top: Value) -> (Proxy, Reserved) {
+    let port = reserve_udp();
+    let site = json!({
+        "name": HOST,
+        "hosts": [HOST],
+        "listen": [port.addr],
+        "tls": {
+            "cert": "/nonexistent/h3.crt",
+            "key": "/nonexistent/h3.key",
+            "redirectHttp": false,
+            "http3": true,
+        },
+        "routes": routes,
+    });
+    (Proxy::start_with(json!([site]), top), port)
+}
+
+/// A QUIC client endpoint whose connections offer ALPN h3, accept any certificate and keep the
+/// session tickets they are given, in a store of the endpoint's own. With `early_data`, a
+/// connection resumed from a ticket that allows it sends 0-RTT.
+fn client(early_data: bool) -> quinn::Endpoint {
+    let mut crypto = (*client_config(&[b"h3"])).clone();
+    crypto.enable_early_data = early_data;
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    endpoint
+}
+
+type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+
+/// HTTP/3 over `quic`: the request sender, and the error that ended the connection.
+async fn h3_over(quic: quinn::Connection) -> (Requests, tokio::task::JoinHandle<ConnectionError>) {
+    let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(quic))
+        .await
+        .unwrap();
+    let closed =
+        tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+    (send, closed)
+}
+
+fn request(method: &str, target: String) -> http::request::Builder {
+    http::Request::builder().method(method).uri(target)
+}
+
+/// Sends `request` with no body and reads the whole response.
+async fn exchange(
+    send: &mut Requests,
+    request: http::Request<()>,
+) -> (http::response::Parts, Vec<u8>) {
+    let mut stream = send.send_request(request).await.unwrap();
+    stream.finish().await.unwrap();
+    let response = stream.recv_response().await.unwrap();
+    let mut body = Vec::new();
+    while let Some(mut data) = stream.recv_data().await.unwrap() {
+        body.extend_from_slice(&data.copy_to_bytes(data.remaining()));
+    }
+    (response.into_parts().0, body)
+}
+
+/// A QUIC server that takes 0-RTT, as the proxy would if it allowed early data: it answers
+/// each bidirectional stream with `y`.
+fn early_data_server() -> (quinn::Endpoint, SocketAddr) {
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let cert = rcgen::CertificateParams::new(vec![HOST.to_owned()])
+        .unwrap()
+        .self_signed(&key_pair)
+        .unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(key_pair.serialize_der().into());
+    let mut crypto = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.der().clone()], key)
+    .unwrap();
+    crypto.alpn_protocols = vec![b"h3".to_vec()];
+    crypto.max_early_data_size = u32::MAX;
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(crypto).unwrap();
+    let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = endpoint.local_addr().unwrap();
+    let server = endpoint.clone();
+    tokio::spawn(async move {
+        while let Some(incoming) = server.accept().await {
+            tokio::spawn(async move {
+                let Ok(conn) = incoming.await else { return };
+                while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                    let _ = recv.read_to_end(64).await;
+                    let _ = send.write_all(b"y").await;
+                    let _ = send.finish();
+                }
+            });
+        }
+    });
+    (endpoint, addr)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_connection_sends_no_early_data() {
+    // Against a server that allows early data, the client resumes its second connection with
+    // 0-RTT: the client side of the test can send it.
+    let (_server, addr) = early_data_server();
+    let taker = client(true);
+    let first = taker.connect(addr, HOST).unwrap().await.unwrap();
+    let (mut send, mut recv) = first.open_bi().await.unwrap();
+    send.write_all(b"x").await.unwrap();
+    send.finish().unwrap();
+    assert_eq!(recv.read_to_end(64).await.unwrap(), b"y");
+    first.close(0u32.into(), b"");
+    let second = taker.connect(addr, HOST).unwrap();
+    assert!(
+        second.into_0rtt().is_ok(),
+        "the client sends 0-RTT where a ticket allows it"
+    );
+
+    // The proxy's session tickets allow no early data (RFC 9001 section 4.6.1): a request in
+    // 0-RTT could be replayed. Its TLS config sets max_early_data_size to 0, and its tickets
+    // are stateless, which rustls never lets carry early data (RFC 8446 section 8.1).
+    let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]), json!({}));
+    let resumer = client(true);
+    let first = resumer.connect(port.addr, HOST).unwrap().await.unwrap();
+    let (mut send, closed) = h3_over(first.clone()).await;
+    let target = format!("https://{HOST}:{}/", port.addr.port());
+    let get = request("GET", target).body(()).unwrap();
+    assert_eq!(exchange(&mut send, get).await.1, b"routed");
+    first.close(0u32.into(), b"");
+    drop((send, closed));
+    let second = resumer.connect(port.addr, HOST).unwrap();
+    let Err(handshake) = second.into_0rtt() else {
+        panic!("the proxy allowed 0-RTT");
+    };
+    handshake.await.expect("the full handshake still succeeds");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_without_packets_closes_after_keep_alive() {
+    let (_proxy, port) = h3_proxy(
+        json!([{ "respond": { "body": "routed" } }]),
+        json!({ "timeouts": { "keepAlive": "1s" } }),
+    );
+    // quinn's client would wait 30 seconds; the connection's idle timeout is the smaller of
+    // the two sides' (RFC 9000 section 10.1).
+    let quic = client(false)
+        .connect(port.addr, HOST)
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut send, closed) = h3_over(quic).await;
+    let target = format!("https://{HOST}:{}/", port.addr.port());
+    assert_eq!(
+        exchange(&mut send, request("GET", target).body(()).unwrap())
+            .await
+            .1,
+        b"routed"
+    );
+    let idle = Instant::now();
+    let closed = tokio::time::timeout(Duration::from_secs(10), closed)
+        .await
+        .expect("the connection closes once idle")
+        .unwrap();
+    let after = idle.elapsed();
+    assert!(
+        matches!(closed, ConnectionError::Timeout { .. }),
+        "closed by the idle timeout: {closed}"
+    );
+    assert!(
+        (Duration::from_millis(900)..Duration::from_secs(5)).contains(&after),
+        "closed {after:?} after the last packet"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connection_specific_fields_of_an_origin_stay_off_h3_responses() {
+    let origin = Origin::answering(|_| {
+        b"HTTP/1.1 200 OK\r\n\
+          Connection: keep-alive, X-Hop\r\n\
+          Keep-Alive: timeout=5\r\n\
+          Proxy-Connection: keep-alive\r\n\
+          Upgrade: h2c\r\n\
+          X-Hop: 1\r\n\
+          X-Mixed-Case: kept\r\n\
+          Transfer-Encoding: chunked\r\n\
+          \r\n\
+          5\r\nhello\r\n0\r\n\r\n"
+            .to_vec()
+    });
+    let (_proxy, port) = h3_proxy(json!([{ "proxy": origin.url() }]), json!({}));
+    let quic = client(false)
+        .connect(port.addr, HOST)
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut send, _closed) = h3_over(quic).await;
+    let target = format!("https://{HOST}:{}/", port.addr.port());
+    let (head, body) = exchange(&mut send, request("GET", target).body(()).unwrap()).await;
+    assert_eq!((head.status.as_u16(), &body[..]), (200, &b"hello"[..]));
+    // RFC 9114 section 4.2: none of these may appear in an HTTP/3 field section, and the h3
+    // client refuses a field name with an uppercase letter.
+    for name in [
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "upgrade",
+        "transfer-encoding",
+        "x-hop",
+    ] {
+        assert!(!head.headers.contains_key(name), "{name}: {head:?}");
+    }
+    assert_eq!(head.headers["x-mixed-case"], "kept");
+}
+
+/// Appends `n` as a QUIC variable-length integer, `n` below 2^14 (RFC 9000 section 16).
+fn varint(n: u64, out: &mut Vec<u8>) {
+    match n {
+        0..64 => out.push(n as u8),
+        _ => out.extend_from_slice(&(n as u16 | 0x4000).to_be_bytes()),
+    }
+}
+
+/// Reads a QUIC variable-length integer off the front of `bytes`.
+fn take_varint(bytes: &mut &[u8]) -> Option<u64> {
+    let len = 1 << (bytes.first()? >> 6);
+    let (head, rest) = bytes.split_at_checked(len)?;
+    *bytes = rest;
+    let first = u64::from(head[0] & 0x3f);
+    Some(head[1..].iter().fold(first, |n, &b| n << 8 | u64::from(b)))
+}
+
+/// The payload of the first HEADERS frame among the frames of a response stream.
+fn first_head(mut bytes: &[u8]) -> Option<Vec<u8>> {
+    while let (Some(ty), Some(len)) = (take_varint(&mut bytes), take_varint(&mut bytes)) {
+        let (payload, rest) = bytes.split_at_checked(len as usize)?;
+        if ty == 0x01 {
+            return Some(payload.to_vec());
+        }
+        bytes = rest;
+    }
+    None
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connect_request_is_refused() {
+    let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]), json!({}));
+    let quic = client(false)
+        .connect(port.addr, HOST)
+        .unwrap()
+        .await
+        .unwrap();
+    // RFC 9114 section 4.4: :method CONNECT and :authority alone, QPACK-encoded from the static
+    // table (RFC 9204 appendix A). The h3 client cannot send it: it adds :scheme and :path.
+    let authority = format!("{HOST}:{}", port.addr.port());
+    let mut block = vec![0, 0, 0xc0 | 15, 0x50, authority.len() as u8];
+    block.extend_from_slice(authority.as_bytes());
+    let mut headers = vec![0x01];
+    varint(block.len() as u64, &mut headers);
+    headers.extend_from_slice(&block);
+    let (mut send, mut recv) = quic.open_bi().await.unwrap();
+    send.write_all(&headers).await.unwrap();
+    send.finish().unwrap();
+    let response = tokio::time::timeout(PATIENCE, recv.read_to_end(1 << 16))
+        .await
+        .expect("answered")
+        .unwrap();
+    // No dynamic table, then :status 400, the static entry at index 67.
+    assert_eq!(
+        first_head(&response).as_deref().and_then(|h| h.get(..4)),
+        Some(&[0x00, 0x00, 0xff, 0x04][..]),
+        "answered 400: the proxy opens no tunnel"
+    );
+}
+
+/// Sends `section`, a field section QPACK-encoded from the static table, as a request's
+/// HEADERS frame and ends the request; returns what the proxy did with the response stream.
+async fn raw_request(
+    quic: &quinn::Connection,
+    section: &[u8],
+) -> Result<Vec<u8>, quinn::ReadError> {
+    let mut headers = vec![0x01];
+    varint(section.len() as u64, &mut headers);
+    headers.extend_from_slice(section);
+    let (mut send, mut recv) = quic.open_bi().await.unwrap();
+    send.write_all(&headers).await.unwrap();
+    send.finish().unwrap();
+    match tokio::time::timeout(PATIENCE, recv.read_to_end(1 << 16))
+        .await
+        .expect("answered or reset")
+    {
+        Ok(bytes) => Ok(bytes),
+        Err(quinn::ReadToEndError::Read(e)) => Err(e),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// A GET of `/` from `authority` up to its last pseudo-header: no dynamic table, :method GET,
+/// :scheme https, then `path` (`None` for the static `/`), then :authority.
+fn get_pseudo(authority: &str, path: Option<&str>) -> Vec<u8> {
+    let mut block = vec![0, 0, 0xc0 | 17, 0xc0 | 23];
+    match path {
+        None => block.push(0xc0 | 1),
+        Some(path) => {
+            block.extend_from_slice(&[0x50 | 1, path.len() as u8]);
+            block.extend_from_slice(path.as_bytes());
+        }
+    }
+    block.extend_from_slice(&[0x50, authority.len() as u8]);
+    block.extend_from_slice(authority.as_bytes());
+    block
+}
+
+const H3_MESSAGE_ERROR: u32 = 0x10e;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn malformed_pseudo_headers_and_names_reset_the_request() {
+    let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]), json!({}));
+    let quic = client(false)
+        .connect(port.addr, HOST)
+        .unwrap()
+        .await
+        .unwrap();
+    let authority = format!("{HOST}:{}", port.addr.port());
+    // RFC 9114 section 4.2: a field name with an uppercase letter, as a literal name.
+    let mut uppercase = get_pseudo(&authority, None);
+    uppercase.extend_from_slice(&[0x20 | 6]);
+    uppercase.extend_from_slice(b"Accept");
+    uppercase.extend_from_slice(&[3]);
+    uppercase.extend_from_slice(b"*/*");
+    // RFC 9114 section 4.3.1: :path is not empty for an https URI.
+    let empty_path = get_pseudo(&authority, Some(""));
+    // RFC 9114 section 4.3.1: :authority and Host, both present, are the same.
+    let mut other_host = get_pseudo(&authority, None);
+    other_host.extend_from_slice(&[0x20 | 4]);
+    other_host.extend_from_slice(b"host");
+    other_host.extend_from_slice(&[10]);
+    other_host.extend_from_slice(b"other.test");
+    for (what, section) in [
+        ("an uppercase name", uppercase),
+        ("an empty :path", empty_path),
+        ("a Host that is not the :authority", other_host),
+    ] {
+        let outcome = raw_request(&quic, &section).await;
+        assert!(
+            matches!(outcome, Err(quinn::ReadError::Reset(code)) if code == H3_MESSAGE_ERROR.into()),
+            "{what}: reset with H3_MESSAGE_ERROR, not {outcome:02x?}"
+        );
+    }
+    let served = raw_request(&quic, &get_pseudo(&authority, None)).await;
+    assert!(
+        served.is_ok_and(|bytes| first_head(&bytes).is_some()),
+        "the connection goes on"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_unidirectional_stream_of_unknown_type_is_stopped_and_the_connection_goes_on() {
+    let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]), json!({}));
+    let quic = client(false)
+        .connect(port.addr, HOST)
+        .unwrap()
+        .await
+        .unwrap();
+    let mut unknown = quic.open_uni().await.unwrap();
+    // A reserved stream type (RFC 9114 section 6.2.3), then data with no meaning.
+    let mut opening = Vec::new();
+    varint(0x1f * 3 + 0x21, &mut opening);
+    unknown.write_all(&opening).await.unwrap();
+    let stopped = tokio::time::timeout(PATIENCE, async {
+        loop {
+            if let Err(e) = unknown.write_all(&[0; 1024]).await {
+                return e;
+            }
+        }
+    })
+    .await
+    .expect("the proxy stops reading the stream");
+    assert!(
+        matches!(stopped, quinn::WriteError::Stopped(code) if code == 0x103u32.into()),
+        "stopped with H3_STREAM_CREATION_ERROR: {stopped:?}"
+    );
+    let authority = format!("{HOST}:{}", port.addr.port());
+    let served = raw_request(&quic, &get_pseudo(&authority, None)).await;
+    assert!(
+        served.is_ok_and(|bytes| first_head(&bytes).is_some()),
+        "the connection goes on"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_http2_frame_type_closes_the_connection_with_h3_frame_unexpected() {
+    let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]), json!({}));
+    let quic = client(false)
+        .connect(port.addr, HOST)
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut send, _recv) = quic.open_bi().await.unwrap();
+    // HTTP/2's PRIORITY frame type (0x02), empty (RFC 9114 section 7.2.8).
+    send.write_all(&[0x02, 0x00]).await.unwrap();
+    let closed = tokio::time::timeout(PATIENCE, quic.closed())
+        .await
+        .expect("closed");
+    assert!(
+        matches!(&closed, quinn::ConnectionError::ApplicationClosed(close) if close.error_code == 0x105u32.into()),
+        "closed with H3_FRAME_UNEXPECTED: {closed}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn early_data_from_a_previous_hop_reaches_the_origin() {
+    let origin =
+        Origin::answering(|request| support::ok(request.header("early-data").unwrap_or("absent")));
+    let (_proxy, port) = h3_proxy(json!([{ "proxy": origin.url() }]), json!({}));
+    let quic = client(false)
+        .connect(port.addr, HOST)
+        .unwrap()
+        .await
+        .unwrap();
+    let (mut send, _closed) = h3_over(quic).await;
+    let target = format!("https://{HOST}:{}/", port.addr.port());
+    // RFC 8470 section 5.1: an intermediary does not remove Early-Data.
+    let get = request("GET", target)
+        .header("early-data", "1")
+        .body(())
+        .unwrap();
+    assert_eq!(exchange(&mut send, get).await.1, b"1");
+}
