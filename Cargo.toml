@@ -112,6 +112,9 @@ debug = "line-tables-only"
 #   for a request head by the header timeout.
 # - A stream that ends inside a DATA frame closes the connection with H3_FRAME_ERROR, where
 #   0.0.8 can take the bytes that came as the whole body (hyperium/h3#386, open).
+# - A request with a repeated pseudo-header, a pseudo-header after a regular field, or two Host
+#   fields is malformed, where 0.0.8 keeps the last value or ignores the order (hyperium/h3#359
+#   and #395, merged).
 #
 # Drop the copy once a release carries them all and gives a way to wait for a head that a
 # timeout can cut off.
