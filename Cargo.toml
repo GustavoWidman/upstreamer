@@ -129,8 +129,14 @@ debug = "line-tables-only"
 # Drop the copy once a release carries them all and gives a way to wait for a head that a
 # timeout can cut off.
 h3 = { path = "vendor/h3" }
-# vendor/h3-quinn is the h3-quinn release in the lockfile with the fix from hyperium/h3#331,
-# merged upstream and not yet released: 0.0.10 panics when a request stream is stopped while a
-# read on it is in flight, which a client can cause at will, and a panic aborts this binary.
-# Drop the copy for the first release that carries the fix.
+# vendor/h3-quinn is the h3-quinn release in the lockfile with two fixes:
+#
+# - hyperium/h3#331, merged upstream and not yet released: 0.0.10 panics when a request stream
+#   is stopped while a read on it is in flight, which a client can cause at will, and a panic
+#   aborts this binary.
+# - Such a stop goes out at once and with the code asked for, where #331 sends it only when the
+#   read hands the stream back, and quinn stops a stream dropped first with code 0 instead of
+#   the H3_NO_ERROR RFC 9114 section 4.1 asks for.
+#
+# Drop the copy for the first release that carries both.
 h3-quinn = { path = "vendor/h3-quinn" }
