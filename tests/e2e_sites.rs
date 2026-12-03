@@ -639,3 +639,26 @@ fn a_head_gets_the_compression_fields_of_its_get_from_a_file_and_from_an_origin(
         }
     }
 }
+
+#[test]
+fn a_304_names_the_compressed_representation_it_revalidates() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("page.html"), PAGE).unwrap();
+    let origin = page_origin(PAGE);
+    let proxy = Proxy::start(support::site(page_routes(dir.path(), &origin)));
+    let mut client = proxy.client();
+    for path in ["/page", "/page.html"] {
+        let gzip = format!("GET {path} HTTP/1.1\r\nHost: test\r\nAccept-Encoding: gzip\r\n");
+        let get = client.roundtrip(&format!("{gzip}\r\n"));
+        assert_eq!(get.header("content-encoding"), Some("gzip"), "{path}");
+        let etag = get.header("etag").expect("a validator").to_owned();
+        let revalidated = client.roundtrip(&format!("{gzip}If-None-Match: {etag}\r\n\r\n"));
+        assert_eq!(revalidated.status, 304, "{path}: {}", revalidated.head);
+        assert_eq!(
+            (revalidated.header("etag"), revalidated.header("vary")),
+            (Some(etag.as_str()), Some("Accept-Encoding")),
+            "RFC 9110 §15.4.5: the 304 for {path} carries the ETag and Vary of its 200: {}",
+            revalidated.head
+        );
+    }
+}
