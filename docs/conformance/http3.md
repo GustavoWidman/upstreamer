@@ -2,7 +2,7 @@
 
 What RFC 9114 (HTTP/3), RFC 9204 (QPACK), RFC 9000 and RFC 9001 (QUIC and its TLS), RFC 7838 (`Alt-Svc`), RFC 8470 (early data) and RFC 9218 (priorities) require of upstreamer as an HTTP/3 server, and what shows it holds.
 
-upstreamer serves HTTP/3 with quinn 0.11 (QUIC), h3 0.0.8 (HTTP/3 framing and QPACK), a vendored h3-quinn between the two (`vendor/h3-quinn`), and rustls (TLS 1.3). `src/proto/h3.rs` turns a request head into the pipeline's exchange and writes the response. The QUIC transport settings come from `limits` and `timeouts` (`src/proto/h3.rs`, `transport`), and TLS from `src/tls/mod.rs`. A requirement h3 or quinn meets is listed all the same: it holds for upstreamer only as long as the dependency and upstreamer's configuration of it do.
+upstreamer serves HTTP/3 with quinn 0.11 (QUIC), h3 0.0.8 (HTTP/3 framing and QPACK), h3-quinn between the two, both vendored with the fixes `Cargo.toml` names (`vendor/h3`, `vendor/h3-quinn`), and rustls (TLS 1.3). `src/proto/h3.rs` turns a request head into the pipeline's exchange and writes the response. The QUIC transport settings come from `limits` and `timeouts` (`src/proto/h3.rs`, `transport`), and TLS from `src/tls/mod.rs`. A requirement h3 or quinn meets is listed all the same: it holds for upstreamer only as long as the dependency and upstreamer's configuration of it do.
 
 Status:
 
@@ -87,7 +87,7 @@ Tests named without a file are in `tests/conformance_h3.rs`. `h3spec:` names a c
 | §7.2.5 "A server MUST treat the receipt of a PUSH_PROMISE frame as a connection error of type H3_FRAME_UNEXPECTED." | MUST | covered | h3spec: "MUST send H3_FRAME_UNEXPECTED if PUSH_PROMISE is received" |
 | §7.2.7 "receipt of a MAX_PUSH_ID frame that contains a smaller value than previously received MUST be treated as a connection error of type H3_ID_ERROR" | MUST | open | h3 0.0.8 ignores MAX_PUSH_ID. h3spec: "MUST send H3_ID_ERROR if MAX_PUSH_ID goes down" (excluded in #22). |
 | §7.2.8 HTTP/2 frame types "MUST NOT be sent, and their receipt MUST be treated as a connection error of type H3_FRAME_UNEXPECTED" | MUST | covered | `an_http2_frame_type_closes_the_connection_with_h3_frame_unexpected` |
-| §7.2.8, §9 reserved and unknown frame types: "Endpoints MUST NOT consider these frames to have any meaning upon receipt." | MUST | covered | h3spec: "MUST ignore a frame of unknown type, however long". Ignoring a long one costs memory: see §10.5. |
+| §7.2.8, §9 reserved and unknown frame types: "Endpoints MUST NOT consider these frames to have any meaning upon receipt." | MUST | covered | h3spec: "MUST ignore a frame of unknown type, however long". A long one is discarded as it arrives (#48): `a_long_unknown_frame_on_the_control_stream_is_skipped_unbuffered`, `a_long_unknown_frame_on_a_request_stream_is_skipped_unbuffered` (tests/e2e_h3.rs). |
 
 ### Limits (§10.5)
 
