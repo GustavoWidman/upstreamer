@@ -393,3 +393,26 @@ fn an_absolute_form_target_picks_the_site_and_the_host_its_origin_reads() {
         "RFC 9112 §3.2.2: the target's authority replaces Host: {seen}"
     );
 }
+
+#[test]
+fn a_step_cannot_label_a_body_with_a_coding_compression_did_not_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    std::fs::write(
+        &path,
+        json!({ "version": 1, "sites": site(json!([
+            { "encode": ["gzip"] },
+            { "headers": { "Content-Encoding": "gzip" } },
+            { "respond": { "body": "plain" } },
+        ])) })
+        .to_string(),
+    )
+    .unwrap();
+    let errors = upstreamer::check(upstreamer::CheckInput::Config { path, expect: None })
+        .expect_err("Content-Encoding is the protocol layer's");
+    let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
+    assert!(
+        messages.len() == 1 && messages[0].contains("`Content-Encoding` is a framing"),
+        "{messages:?}"
+    );
+}
