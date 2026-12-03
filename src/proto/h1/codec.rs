@@ -7,6 +7,7 @@
 //!   that is not 1*DIGIT; Transfer-Encoding other than exactly `chunked`, or in HTTP/1.0.
 //! - A field name that becomes `content-length` or `transfer-encoding` once `_` is read as `-`
 //!   (some origins normalise underscores, and would frame the body differently).
+//! - CONNECT in any request form (501): no tunnel is served, so no 2xx ever answers one.
 //! - obs-fold, bare CR, bare LF, whitespace before the colon, control bytes in values.
 //! - HTTP/1.1 requests without exactly one Host, or with a Host that is not an authority.
 //! - Head over `max_head_bytes` (431), more than `max_header_fields` fields (431).
@@ -75,6 +76,8 @@ pub(crate) enum ParseError {
     Smuggling,
     BadPath,
     UnsupportedVersion,
+    /// A method, transfer coding or request form this server does not implement (501).
+    NotImplemented,
 }
 
 impl ParseError {
@@ -85,6 +88,7 @@ impl ParseError {
             }
             ParseError::HeadTooLarge | ParseError::TooManyFields => Status::HEADER_FIELDS_TOO_LARGE,
             ParseError::UnsupportedVersion => Status::HTTP_VERSION_NOT_SUPPORTED,
+            ParseError::NotImplemented => Status::NOT_IMPLEMENTED,
         }
     }
 
@@ -281,6 +285,9 @@ pub(crate) fn parse_request(
     let (Some(method), Some(target)) = (req.method, req.path) else {
         return Err(ParseError::Malformed);
     };
+    if method == "CONNECT" {
+        return Err(ParseError::NotImplemented);
+    }
     let version = version(req.version);
 
     head.clear();
