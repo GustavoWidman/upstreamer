@@ -99,8 +99,11 @@ panic = "abort"
 debug = "line-tables-only"
 
 [patch.crates-io]
-# vendor/h3 is the h3 release in the lockfile, carried in the tree so it can take fixes upstream
-# has not released yet.
+# vendor/h3 is the h3 release in the lockfile with hyperium/h3#366, not yet merged upstream:
+# 0.0.8 holds a frame other than DATA whole before it decodes it, and every read hands the client
+# more flow-control credit, so a frame declared longer than the client sends grows the proxy's
+# memory without end. The copy refuses such a frame from its declared length and discards an
+# unknown one as it arrives. Drop the copy for the first release that carries the fix.
 h3 = { path = "vendor/h3" }
 # vendor/h3-quinn is the h3-quinn release in the lockfile with the fix from hyperium/h3#331,
 # merged upstream and not yet released: 0.0.10 panics when a request stream is stopped while a
