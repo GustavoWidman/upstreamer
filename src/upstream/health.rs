@@ -163,7 +163,9 @@ const MAX_PROBES: usize = 16;
 /// probe timeout (so DNS, TLS and session resumption are the ones requests use), write
 /// `ProbePlan::request`, read the head with the h1 codec, close. Consecutive results live
 /// here, keyed by identity, so an epoch change keeps them. A verdict change writes
-/// `probe_down` and logs once.
+/// `probe_down` and logs once. An origin the new epoch no longer probes here has its verdict
+/// withdrawn: the health cell outlives the check, and a stale `probe_down` would keep the
+/// origin out of every pool for good.
 pub(crate) async fn probe_loop(core: Rc<Core>) {
     let mut streaks: HashMap<OriginKey, Streak> = HashMap::new();
     let done: Rc<RefCell<Vec<(OriginKey, bool)>>> = Rc::default();
@@ -186,7 +188,14 @@ pub(crate) async fn probe_loop(core: Rc<Core>) {
                 .filter(|o| probed_here(&core, o))
                 .map(|o| (o.spec.key(), o))
                 .collect();
-            streaks.retain(|key, _| mine.contains_key(key));
+            streaks.retain(|key, streak| {
+                let probed = mine.contains_key(key);
+                if !probed {
+                    // A verdict no probe stands behind any more keeps nobody out.
+                    streak.health.set_probe(false);
+                }
+                probed
+            });
             for (key, origin) in mine {
                 streaks
                     .entry(key)
