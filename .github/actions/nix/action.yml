@@ -1,0 +1,54 @@
+name: Nix
+description: >-
+  Installs Nix with cache.nixos.org as its only remote cache, and restores from the GitHub
+  Actions cache what the job builds that no public cache holds: the toolchain and the vendored
+  crates, and the job's own entry of legacyPackages.<system>.ci.
+inputs:
+  builds:
+    description: The entry of legacyPackages.<system>.ci (nix/package.nix) the job builds
+    required: true
+  kvm:
+    description: Whether the job runs NixOS VM tests
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: nixbuild/nix-quick-install-action@v34
+      with:
+        nix_conf: |
+          substituters = https://cache.nixos.org/
+          trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+          system-features = nixos-test benchmark big-parallel ${{ inputs.kvm == 'true' && 'kvm' || '' }}
+          max-jobs = auto
+    - id: common
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/builds" key common'
+    - id: entry
+      shell: bash
+      run: '"$GITHUB_ACTION_PATH/builds" key "${{ inputs.builds }}"'
+    # A key that changed still restores the newest entry under its prefix: most of what it holds
+    # is usually still in use.
+    - uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/nix-builds/common
+        key: ${{ steps.common.outputs.key }}
+        restore-keys: ${{ steps.common.outputs.prefix }}
+    - uses: actions/cache/restore@v4
+      with:
+        path: ${{ runner.temp }}/nix-builds/entry
+        key: ${{ steps.entry.outputs.key }}
+        restore-keys: ${{ steps.entry.outputs.prefix }}
+    # Unsigned, so trusted: only this repository's workflows write the cache, and a pull request's
+    # entries reach no other branch.
+    - name: Substitute from the restored builds
+      shell: bash
+      run: |
+        stores=()
+        for dir in "$RUNNER_TEMP/nix-builds/common" "$RUNNER_TEMP/nix-builds/entry"; do
+          if [[ -f $dir/nix-cache-info ]]; then
+            stores+=("file://$dir?trusted=1&priority=10")
+          fi
+        done
+        if (( ${#stores[@]} )); then
+          printf 'extra-substituters = %s\n' "${stores[*]}" >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
+        fi

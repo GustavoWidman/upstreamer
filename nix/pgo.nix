@@ -26,6 +26,7 @@ let
 in
 pkgs.runCommand "upstreamer.profdata"
   {
+    passthru = { inherit h2load origin; };
     nativeBuildInputs = [
       instrumented
       origin

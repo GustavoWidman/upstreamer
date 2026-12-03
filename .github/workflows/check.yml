@@ -2,6 +2,7 @@ name: check
 
 on:
   push:
+    branches: [main]
   pull_request:
     types: [opened, synchronize, reopened]
   workflow_call:
@@ -38,159 +39,158 @@ jobs:
           fi
           python3 .github/scripts/version.py commits --base "$BASE_SHA" --head "$HEAD_SHA"
 
-  # Every system the fleet runs. x86_64-linux runs the whole `nix flake check`, NixOS VM
-  # tests included, under KVM. aarch64-linux has no KVM, so it builds every check that does
-  # not need it. aarch64-darwin, where upstreamer is developed, builds its own checks.
+  # Each job builds a few of the flake's checks, with what does not change from one commit to the
+  # next (the toolchain, the vendored crates, the dependency builds) restored from the GitHub
+  # Actions cache by .github/actions/nix. Tests and lints build in the dev profile; the NixOS VM
+  # tests and module-config run upstreamer built without profile guidance; each system builds
+  # the package the release ships.
   nix:
-    name: nix ${{ matrix.system }}
+    name: ${{ matrix.name }}
     if: ${{ !inputs.skip-nix }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         include:
-          - system: x86_64-linux
+          - name: lint
             runner: ubuntu-24.04
-            vm: true
-          - system: aarch64-linux
+            system: x86_64-linux
+            builds: lint
+            checks: upstreamer-fmt upstreamer-clippy upstreamer-clippy-kubernetes upstreamer-tree module-eval module-config
+          - name: test x86_64-linux
+            runner: ubuntu-24.04
+            system: x86_64-linux
+            builds: test
+            checks: upstreamer-test
+          - name: test aarch64-linux
             runner: ubuntu-24.04-arm
-            vm: false
-          - system: aarch64-darwin
+            system: aarch64-linux
+            builds: test
+            checks: upstreamer-test
+          - name: test aarch64-darwin
             runner: macos-15
-            vm: false
+            system: aarch64-darwin
+            builds: test
+            checks: upstreamer-test
+          - name: test kubernetes
+            runner: ubuntu-24.04
+            system: x86_64-linux
+            builds: test-kubernetes
+            checks: upstreamer-test-kubernetes
+          - name: package x86_64-linux
+            runner: ubuntu-24.04
+            system: x86_64-linux
+            builds: package
+            checks: upstreamer
+          - name: package aarch64-linux
+            runner: ubuntu-24.04-arm
+            system: aarch64-linux
+            builds: package
+            checks: upstreamer
+          - name: package aarch64-darwin
+            runner: macos-15
+            system: aarch64-darwin
+            builds: package
+            checks: upstreamer
+          - name: vm acme
+            runner: ubuntu-24.04
+            system: x86_64-linux
+            builds: vm
+            kvm: true
+            checks: vm-acme
+          - name: vm acme-inprocess
+            runner: ubuntu-24.04
+            system: x86_64-linux
+            builds: vm
+            kvm: true
+            checks: vm-acme-inprocess
+          - name: vm proxy
+            runner: ubuntu-24.04
+            system: x86_64-linux
+            builds: vm
+            kvm: true
+            checks: vm-proxy
+          - name: vm heimdall
+            runner: ubuntu-24.04
+            system: x86_64-linux
+            builds: vm
+            kvm: true
+            checks: vm-heimdall
+          - name: vm upgrade
+            runner: ubuntu-24.04
+            system: x86_64-linux
+            builds: vm
+            kvm: true
+            checks: vm-upgrade
     steps:
       - uses: actions/checkout@v5
-      - name: Enable KVM
-        if: matrix.vm
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-      - uses: nixbuild/nix-quick-install-action@v34
+      - uses: ./.github/actions/nix
         with:
-          nix_conf: |
-            substituters = https://cache.nixos.org/ https://cache.r3dlust.com
-            trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= cache.r3dlust.com-1:Wdkf9mes2ued0P7C7CL3Jax1b4KPuJwQpM3h4G/Z+yI=
-            system-features = nixos-test benchmark big-parallel ${{ matrix.vm && 'kvm' || '' }}
-      # The Rust dependency build that release.yml saved on main, when it matches exactly.
-      - name: Locate the Rust dependency build
-        id: deps
-        run: .github/scripts/deps-cache locate >> "$GITHUB_OUTPUT"
-      - name: Restore the Rust dependency build
-        id: deps-cache
-        uses: nix-community/cache-nix-action@v7.0.2
-        with:
-          primary-key: ${{ steps.deps.outputs.key }}
-          nix: false
-          paths: ${{ runner.temp }}/upstreamer-deps
-          save: false
-      - if: steps.deps-cache.outputs.hit-primary-key == 'true'
-        run: .github/scripts/deps-cache import "${{ steps.deps.outputs.path }}"
-      - if: matrix.vm || runner.os != 'Linux'
-        run: nix flake check --print-build-logs
-      - name: Build every check that does not need KVM
-        if: ${{ !matrix.vm && runner.os == 'Linux' }}
+          builds: ${{ matrix.builds }}
+          kvm: ${{ matrix.kvm || false }}
+      - name: Build ${{ matrix.checks }}
         env:
           SYSTEM: ${{ matrix.system }}
+          CHECKS: ${{ matrix.checks }}
         run: |
-          # A NixOS test hides its derivation's attributes behind config.rawTestDerivation.
-          names=$(nix eval --json ".#checks.$SYSTEM" --apply '
-            checks: builtins.filter (name:
-              let check = builtins.getAttr name checks;
-              in !builtins.elem "kvm" ((check.config.rawTestDerivation or check).requiredSystemFeatures or [ ]))
-              (builtins.attrNames checks)' |
-            jq -r --arg system "$SYSTEM" '.[] | ".#checks.\($system).\(.)"')
-          mapfile -t checks <<< "$names"
-          nix build --print-build-logs "${checks[@]}"
+          installables=()
+          for check in $CHECKS; do
+            installables+=(".#checks.$SYSTEM.$check")
+          done
+          nix build --print-build-logs --keep-going --no-link "${installables[@]}"
+      - uses: ./.github/actions/nix/save
+        if: ${{ !cancelled() }}
+        with:
+          builds: ${{ matrix.builds }}
       # Records the tree that passed, so the release run of the same tree on main can reuse
       # this check (see .github/scripts/checked-tree): the pushed commit's tree, or on a pull
       # request the merge of the head into the base. The run must succeed as a whole, every
-      # system and the test job included, before a release reuses it.
+      # job included, before a release reuses it.
       - name: Record the checked tree
         id: tree
-        if: matrix.vm && github.workflow == 'check'
+        if: matrix.name == 'lint' && github.workflow == 'check'
         run: |
           tree=$(git rev-parse 'HEAD^{tree}')
           printf '%s\n' "$tree" > "$RUNNER_TEMP/nix-check-tree"
           printf 'tree=%s\n' "$tree" >> "$GITHUB_OUTPUT"
-      - if: matrix.vm && github.workflow == 'check'
+      - if: matrix.name == 'lint' && github.workflow == 'check'
         uses: actions/upload-artifact@v7
         with:
           name: nix-check-${{ steps.tree.outputs.tree }}
           path: ${{ runner.temp }}/nix-check-tree
           retention-days: 30
 
-  # The sandboxed checks.upstreamer-test has no Caddy, h2load or HTTP/3 curl, so the tests
-  # that drive them skip there. Here they run, the differential suite against Caddy
-  # included, with the tools from the flake's own nixpkgs.
-  test:
-    name: cargo test x86_64-linux
-    if: ${{ !inputs.skip-nix }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v5
-      - uses: nixbuild/nix-quick-install-action@v34
-        with:
-          nix_conf: |
-            substituters = https://cache.nixos.org/ https://cache.r3dlust.com
-            trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= cache.r3dlust.com-1:Wdkf9mes2ued0P7C7CL3Jax1b4KPuJwQpM3h4G/Z+yI=
-      - name: Run every test in the dev shell, with Caddy, h2load, an HTTP/3 curl, pebble, promtool, h2spec and Python's h2
-        run: |
-          # httpx over Python's h2, from the flake's nixpkgs, for the HTTP/2 drain test.
-          python=$(nix build --no-link --print-out-paths --impure --expr \
-            "(builtins.getFlake \"$PWD\").inputs.nixpkgs.legacyPackages.\${builtins.currentSystem}.python3.withPackages (ps: [ ps.httpx ps.h2 ])")
-          export UPSTREAMER_PYTHON=$python/bin/python3
-          nix shell --inputs-from . nixpkgs#caddy nixpkgs#nghttp2 nixpkgs#curl nixpkgs#pebble nixpkgs#prometheus.cli nixpkgs#h2spec --command \
-            nix develop --command bash -euo pipefail -c '
-              # A missing tool makes its tests skip rather than fail.
-              caddy version
-              h2load --version
-              curl --version | grep -qw HTTP3 || { echo "::error::curl is built without HTTP/3"; exit 1; }
-              command -v pebble pebble-challtestsrv promtool h2spec
-              UPSTREAMER_REQUIRE_PROMTOOL=1 UPSTREAMER_REQUIRE_H2SPEC=1 UPSTREAMER_REQUIRE_PYTHON_H2=1 cargo test --locked
-            '
-
-  # The default build compiles none of the Kubernetes client, so the checks above never see it.
-  kubernetes:
-    name: cargo test --features kubernetes
-    if: ${{ !inputs.skip-nix }}
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v5
-      - uses: nixbuild/nix-quick-install-action@v34
-        with:
-          nix_conf: |
-            substituters = https://cache.nixos.org/ https://cache.r3dlust.com
-            trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= cache.r3dlust.com-1:Wdkf9mes2ued0P7C7CL3Jax1b4KPuJwQpM3h4G/Z+yI=
-      - name: Test and lint with the Kubernetes client built in
-        run: |
-          nix develop --command bash -euo pipefail -c '
-            cargo test --locked --features kubernetes
-            cargo clippy --locked --all-targets --all-features -- --deny warnings
-            # The default build has no Kubernetes dependency in its graph.
-            ! cargo tree --locked -e normal | grep -q saphyr
-          '
-
   # Discovery against a real API server: kind on the runner's docker, the Role of
   # docs/kubernetes-rbac.yaml and nothing more (tests/kubernetes/run.sh). The client's tests,
-  # then the proxy as a pod serving a discovered pool through a rollout and an API outage.
+  # and the proxy as a pod serving a discovered pool through a rollout and an API outage, each
+  # on its own cluster.
   kind:
-    name: kind e2e
+    name: kind ${{ matrix.stage }}
     if: ${{ !inputs.skip-nix }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: [client, proxy]
     steps:
       - uses: actions/checkout@v5
-      - uses: nixbuild/nix-quick-install-action@v34
+      - uses: ./.github/actions/nix
         with:
-          nix_conf: |
-            substituters = https://cache.nixos.org/ https://cache.r3dlust.com
-            trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= cache.r3dlust.com-1:Wdkf9mes2ued0P7C7CL3Jax1b4KPuJwQpM3h4G/Z+yI=
-      - name: Run the client against a kind cluster
+          builds: kind
+      - name: Run the ${{ matrix.stage }} against a kind cluster
+        env:
+          STAGE: ${{ matrix.stage }}
         run: |
+          # The image builds while the cluster starts; proxy.sh's own build of it waits for this one.
+          if [[ $STAGE == proxy ]]; then
+            nix build --no-link .#kubernetes-image &
+          fi
           nix shell --inputs-from . nixpkgs#kind nixpkgs#kubectl --command \
-            nix develop --command tests/kubernetes/run.sh client
-      - name: Run the proxy against a kind cluster
-        run: |
-          nix shell --inputs-from . nixpkgs#kind nixpkgs#kubectl --command \
-            nix develop --command tests/kubernetes/run.sh proxy
+            nix develop --command tests/kubernetes/run.sh "$STAGE"
+          wait
+      - uses: ./.github/actions/nix/save
+        if: ${{ matrix.stage == 'proxy' && !cancelled() }}
+        with:
+          builds: kind

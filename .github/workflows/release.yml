@@ -81,8 +81,6 @@ jobs:
     permissions:
       contents: read
       id-token: write
-      # Deleting superseded dependency caches.
-      actions: write
     strategy:
       fail-fast: false
       matrix:
@@ -97,17 +95,16 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
-      - uses: nixbuild/nix-quick-install-action@v34
+      - uses: ./.github/actions/nix
         with:
-          nix_conf: |
-            substituters = https://cache.nixos.org/ https://cache.r3dlust.com
-            trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= cache.r3dlust.com-1:Wdkf9mes2ued0P7C7CL3Jax1b4KPuJwQpM3h4G/Z+yI=
+          builds: package
       - name: Configure the niks3 cache
         id: cache
         uses: Mic92/niks3-action@v1
         with:
           server-url: https://cache.r3dlust.com
-          substituter: https://cache.r3dlust.com
+          # Behind cache.nixos.org: this cache only needs to answer for our own builds.
+          substituter: https://cache.r3dlust.com?priority=60
           # Only the finished package is published, in the step below.
           skip-push: true
       - name: Check upload authorization before building
@@ -119,28 +116,10 @@ jobs:
           : "${NIKS3_AUTH_TOKEN_SCRIPT:?cache discovery gave no OIDC token command}"
           "$NIKS3_BIN" pins list --server-url https://cache.r3dlust.com \
             --auth-token-script "$NIKS3_AUTH_TOKEN_SCRIPT" --json > /dev/null
-      - name: Locate the Rust dependency build
-        id: deps
-        run: .github/scripts/deps-cache locate >> "$GITHUB_OUTPUT"
-      # Saved only here, on main; pull request checks restore it read-only. Each save
-      # deletes this system's older entries, so the cache holds one per system.
-      - name: Restore the Rust dependency build
-        id: deps-cache
-        uses: nix-community/cache-nix-action@v7.0.2
-        with:
-          primary-key: ${{ steps.deps.outputs.key }}
-          nix: false
-          paths: ${{ runner.temp }}/upstreamer-deps
-          purge: true
-          purge-prefixes: upstreamer-deps-${{ matrix.system }}-
-          purge-created: 0
-          purge-primary-key: never
-      - if: steps.deps-cache.outputs.hit-primary-key == 'true'
-        run: .github/scripts/deps-cache import "${{ steps.deps.outputs.path }}"
       - run: nix build .#default --print-build-logs
-      - name: Export the Rust dependency build
-        if: steps.deps-cache.outputs.hit-primary-key != 'true'
-        run: .github/scripts/deps-cache export "${{ steps.deps.outputs.path }}"
+      - uses: ./.github/actions/nix/save
+        with:
+          builds: package
       - name: Publish and pin upstreamer
         env:
           NIKS3_BIN: ${{ steps.cache.outputs.binary-dir }}/niks3
