@@ -114,8 +114,15 @@ jobs:
         run: |
           set -euo pipefail
           : "${NIKS3_AUTH_TOKEN_SCRIPT:?cache discovery gave no OIDC token command}"
-          "$NIKS3_BIN" pins list --server-url https://cache.r3dlust.com \
-            --auth-token-script "$NIKS3_AUTH_TOKEN_SCRIPT" --json > /dev/null
+          # Three tries, as in publish-cache: the token request to GitHub fails now and then.
+          for attempt in 1 2 3; do
+            if "$NIKS3_BIN" pins list --server-url https://cache.r3dlust.com \
+              --auth-token-script "$NIKS3_AUTH_TOKEN_SCRIPT" --json > /dev/null; then
+              exit 0
+            fi
+            sleep $((attempt * 15))
+          done
+          exit 1
       - run: nix build .#default --print-build-logs
       - uses: ./.github/actions/nix/save
         with:
