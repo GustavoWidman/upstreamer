@@ -29,7 +29,7 @@ use crate::{
 };
 
 #[cfg(feature = "tracing")]
-use tracing::{instrument, trace, warn};
+use tracing::{instrument, trace};
 
 use super::request::RequestResolver;
 
@@ -57,6 +57,8 @@ where
     pub(super) sent_closing: Option<StreamId>,
     // Has a GOAWAY frame been received? If so, this is PushId the last the remote will accept.
     pub(super) recv_closing: Option<PushId>,
+    // The largest push ID a MAX_PUSH_ID frame has allowed so far.
+    pub(super) recv_max_push_id: Option<PushId>,
     // The id of the last stream received by this connection.
     pub(super) last_accepted_stream: Option<StreamId>,
 }
@@ -247,22 +249,35 @@ where
                 ()
             }
             &Frame::Goaway(id) => self.inner.process_goaway(&mut self.recv_closing, id)?,
-            _frame @ Frame::MaxPushId(_) | _frame @ Frame::CancelPush(_) => {
-                #[cfg(feature = "tracing")]
-                warn!("Control frame ignored {:?}", _frame);
-
-                //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
-                //= type=TODO
-                //# If a server receives a CANCEL_PUSH frame for a push
-                //# ID that has not yet been mentioned by a PUSH_PROMISE frame, this MUST
-                //# be treated as a connection error of type H3_ID_ERROR.
-
+            &Frame::MaxPushId(id) => {
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.7
-                //= type=TODO
                 //# A MAX_PUSH_ID frame cannot reduce the maximum push
                 //# ID; receipt of a MAX_PUSH_ID frame that contains a smaller value than
                 //# previously received MUST be treated as a connection error of type
                 //# H3_ID_ERROR.
+                if self.recv_max_push_id.is_some_and(|max| id < max) {
+                    return Poll::Ready(Err(self.inner.handle_connection_error(
+                        InternalConnectionError::new(
+                            Code::H3_ID_ERROR,
+                            format!("MAX_PUSH_ID went down to {}", id),
+                        ),
+                    )));
+                }
+                self.recv_max_push_id = Some(id);
+            }
+
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.3
+            //# If a server receives a CANCEL_PUSH frame for a push
+            //# ID that has not yet been mentioned by a PUSH_PROMISE frame, this MUST
+            //# be treated as a connection error of type H3_ID_ERROR.
+            &Frame::CancelPush(id) => {
+                // The server sends no PUSH_PROMISE, so no push ID has been mentioned.
+                return Poll::Ready(Err(self.inner.handle_connection_error(
+                    InternalConnectionError::new(
+                        Code::H3_ID_ERROR,
+                        format!("CANCEL_PUSH for push {}, never promised", id),
+                    ),
+                )));
             }
 
             //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5
