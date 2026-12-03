@@ -1624,6 +1624,24 @@ mod tests {
         assert!(!ex(
             b"PUT / HTTP/1.0\r\nExpect: 100-continue\r\nContent-Length: 1\r\n\r\n"
         ));
+        // RFC 9110 §10.1.1: Expect is never forwarded, so no other expectation can be met.
+        for (version, expect) in [
+            ("1.1", "something"),
+            ("1.1", "100-continue, x"),
+            ("1.1", "100-continue;a=b"),
+            ("1.0", "something"),
+        ] {
+            let raw = format!(
+                "PUT / HTTP/{version}\r\nHost: a\r\nExpect: {expect}\r\nContent-Length: 1\r\n\r\n"
+            );
+            let refused = req(raw.as_bytes())
+                .map(|_| ())
+                .map_err(|e| e.status().code());
+            assert_eq!(refused, Err(417), "{version} {expect:?}");
+        }
+        assert!(ex(
+            b"PUT / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue, 100-continue\r\nContent-Length: 1\r\n\r\n"
+        ));
     }
 
     #[test]
