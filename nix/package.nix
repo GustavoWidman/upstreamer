@@ -163,12 +163,50 @@
       devDepsKubernetes = depsWith (dev kubernetesArgs) null;
 
       # What the tests drive besides the proxy: Caddy for the differential suite, h2load, curl
-      # over HTTP/3, pebble, promtool, h2spec, and httpx over Python's h2. A test whose program
-      # is missing skips; the UPSTREAMER_REQUIRE_* variables make it fail instead.
+      # over HTTP/3, pebble, promtool, h2spec, h3spec, and httpx over Python's h2. A test whose
+      # program is missing skips; the UPSTREAMER_REQUIRE_* variables make it fail instead.
       testPython = pkgs.python3.withPackages (ps: [
         ps.httpx
         ps.h2
       ]);
+      # h3spec as its releases ship it, for the two systems they are built for: nixpkgs'
+      # haskellPackages.h3spec does not build, its quic needing a newer tls than nixpkgs has.
+      h3spec =
+        let
+          version = "0.1.15";
+          release =
+            {
+              x86_64-linux = {
+                file = "h3spec-linux-x86_64";
+                hash = "sha256-w8X0lxU/S6gfggI3kbp/mkvEbUFBIR5hQZbxQcWZaDA=";
+              };
+              aarch64-darwin = {
+                file = "h3spec-mac-arm64";
+                hash = "sha256-qMpWkqvYL/4JyfhZW5G4ehcArNaQBhe4HYQ0VYAGrDI=";
+              };
+            }
+            .${pkgs.stdenv.hostPlatform.system} or null;
+        in
+        lib.mapNullable (
+          { file, hash }:
+          pkgs.stdenv.mkDerivation {
+            pname = "h3spec";
+            inherit version;
+            src = pkgs.fetchurl {
+              url = "https://github.com/kazu-yamamoto/h3spec/releases/download/v${version}/${file}";
+              inherit hash;
+            };
+            dontUnpack = true;
+            # The macOS build is signed: stripping it would void the signature.
+            dontStrip = true;
+            nativeBuildInputs = lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.autoPatchelfHook;
+            buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+              pkgs.gmp
+              pkgs.zlib
+            ];
+            installPhase = "install -Dm755 $src $out/bin/h3spec";
+          }
+        ) release;
       testTools = [
         pkgs.caddy
         (lib.getBin pkgs.nghttp2)
@@ -176,7 +214,8 @@
         pkgs.pebble
         pkgs.prometheus.cli
         pkgs.h2spec
-      ];
+      ]
+      ++ lib.optional (h3spec != null) h3spec;
     in
     {
       packages = {
@@ -208,6 +247,7 @@
             UPSTREAMER_REQUIRE_PROMTOOL = "1";
             UPSTREAMER_REQUIRE_PYTHON_H2 = "1";
           }
+          // lib.optionalAttrs (h3spec != null) { UPSTREAMER_REQUIRE_H3SPEC = "1"; }
         );
         upstreamer-clippy = craneLib.cargoClippy (
           args
