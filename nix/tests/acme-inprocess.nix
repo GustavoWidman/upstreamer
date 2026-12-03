@@ -109,10 +109,22 @@ in
     def from_pebble(name):
         return "pebble" in served(name, "issuer").lower()
 
+    def chain(name):
+        return f"/var/lib/upstreamer/acme/acme.test_dir/certificates/{name}/fullchain.pem"
+
     def stored(name):
-        return server.succeed(
-            f"openssl x509 -noout -fingerprint -sha256 -in /var/lib/upstreamer/acme/acme.test_dir/certificates/{name}/fullchain.pem"
-        ).strip()
+        return server.succeed(f"openssl x509 -noout -fingerprint -sha256 -in {chain(name)}").strip()
+
+    def get_verified(name):
+        # pebble dates a certificate from the acme machine's clock and does not backdate it.
+        # The machines set their clocks from the emulated hardware clock at boot and run no
+        # time sync, so a new certificate can start in the server's future. Its chain on disk
+        # verifies once it has started.
+        server.wait_until_succeeds(
+            f"openssl verify -CAfile /tmp/root.pem -untrusted {chain(name)} {chain(name)}",
+            timeout=10,
+        )
+        return server.succeed(f"curl -sf --cacert /tmp/root.pem https://{name}/")
 
     def unit(prop):
         return server.succeed(f"systemctl show upstreamer.service -P {prop}").strip()
@@ -142,7 +154,7 @@ in
             assert issued[name] == stored(name), "served what the state directory holds"
         server.succeed("curl -sf https://acme.test:15000/roots/0 > /tmp/root.pem")
         for name in names:
-            assert server.succeed(f"curl -sf --cacert /tmp/root.pem https://{name}/") == f"served by {name}"
+            assert get_verified(name) == f"served by {name}"
         assert unit("MainPID") == first_pid
         assert unit("NRestarts") == "0"
 
