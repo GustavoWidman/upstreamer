@@ -1341,6 +1341,101 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_reload_answers_the_validations_of_orders_under_way() {
+        let config = |body: &str| {
+            serde_json::json!({
+                "version": 1,
+                "listen": { "http": [free_addr()], "https": [free_addr()] },
+                "sites": [{
+                    "name": "app",
+                    "hosts": ["app.example"],
+                    "tls": { "acme": { "email": "ops@app.example" } },
+                    "routes": [{ "respond": { "body": body } }],
+                }],
+            })
+        };
+        let mut live = Live::new(1);
+        let plan = crate::runtime::testing::plan_from(1, &config("one"));
+        let (current, _) = assemble(plan, None, &mut live);
+        let reloaded = crate::runtime::testing::plan_from(2, &config("two"));
+        let (next, _) = assemble(reloaded, Some(&current), &mut live);
+        let (Some(before), Some(after)) = (&current.acme, &next.acme) else {
+            panic!("a plan with in-process ACME publishes its answers");
+        };
+        assert!(
+            Arc::ptr_eq(before, after),
+            "the answers an order published before the reload are the ones the cores read after it"
+        );
+        assert!(
+            Arc::ptr_eq(
+                before,
+                next.tls.as_ref().unwrap().certs.acme.as_ref().unwrap()
+            ),
+            "and TLS-ALPN-01 handshakes read the same answers"
+        );
+    }
+
+    #[cfg(feature = "kubernetes")]
+    #[test]
+    fn a_reload_keeps_the_endpoints_a_source_reported() {
+        use crate::discover::{Found, SourceKey, SourceState};
+        let config = |body: &str| {
+            serde_json::json!({
+                "version": 1,
+                "listen": { "http": [free_addr()], "https": [] },
+                "sites": [{
+                    "name": "shop",
+                    "hosts": ["*"],
+                    "routes": [
+                        { "when": { "path": "/hello" }, "respond": { "body": body } },
+                        { "proxy": { "to": { "kubernetes": {
+                            "namespace": "shop", "service": "web", "port": 8080,
+                        } } } },
+                    ],
+                }],
+            })
+        };
+        let plan = crate::runtime::testing::plan_from(1, &config("one"));
+        let crate::plan::SourceSpec::Kubernetes(spec) = &plan.sources[0];
+        let source = SourceKey::Kubernetes(spec.watch.clone());
+        let endpoint: std::net::SocketAddr = "10.0.0.7:8080".parse().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut live = Live::new(1);
+        let (current, _) = assemble(plan, None, &mut live);
+        let mut current = Arc::new(current);
+        let found = Found {
+            source,
+            endpoints: [endpoint].as_slice().into(),
+            state: SourceState::Synced,
+        };
+        runtime.block_on(discovered(found, &mut current, &[], &mut live.registry));
+        let members = |generation: &Generation| -> Vec<std::net::SocketAddr> {
+            let up = &generation.upstreams;
+            up.members(crate::plan::PoolId(0))
+                .origins
+                .iter()
+                .filter_map(|&id| match up.origin(id).spec.addr {
+                    crate::plan::OriginAddr::Ip(addr) => Some(addr),
+                    crate::plan::OriginAddr::Name => None,
+                })
+                .collect()
+        };
+        assert_eq!(members(&current), [endpoint]);
+
+        let reloaded = crate::runtime::testing::plan_from(2, &config("two"));
+        let (next, _) = assemble(reloaded, Some(&current), &mut live);
+        assert_eq!(
+            members(&next),
+            [endpoint],
+            "a reload serves the endpoints the source last reported, not an empty pool"
+        );
+        assert!(next.upstreams.epoch != current.upstreams.epoch);
+    }
+
     #[cfg(target_os = "linux")]
     mod promotion {
         use super::*;
