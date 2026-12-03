@@ -265,15 +265,22 @@ impl Caddy {
                 .stderr(log)
                 .spawn()
                 .expect("caddy starts");
+            // Caddy says it serves once its listeners are bound. A connection to the port is no
+            // sign of that: another test's server may take the port between its release here and
+            // Caddy's bind, and answer in Caddy's place until Caddy gives up and exits.
             let deadline = Instant::now() + support::PATIENCE;
             let exited = loop {
                 if let Ok(Some(_)) = child.try_wait() {
                     break true;
                 }
-                if TcpStream::connect(addr).is_ok() {
+                let log = std::fs::read_to_string(home.path().join("caddy.log")).unwrap();
+                if log.contains("serving initial configuration") {
                     break false;
                 }
-                assert!(Instant::now() < deadline, "caddy never listened on {addr}");
+                assert!(
+                    Instant::now() < deadline,
+                    "caddy never served on {addr}:\n{log}"
+                );
                 std::thread::sleep(Duration::from_millis(20));
             };
             if !exited {
@@ -284,7 +291,6 @@ impl Caddy {
                 };
             }
             let log = std::fs::read_to_string(home.path().join("caddy.log")).unwrap();
-            // Another process may take the port between its release here and Caddy's bind.
             assert!(
                 attempt < 3 && log.contains("address already in use"),
                 "caddy exited at startup:\n{log}"
