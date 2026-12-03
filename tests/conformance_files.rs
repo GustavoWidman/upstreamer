@@ -415,3 +415,24 @@ fn a_suffix_range_of_an_empty_file_gets_the_empty_file() {
         "RFC 9110 §14.1.1: no first-pos is below a length of 0"
     );
 }
+
+#[test]
+fn a_method_no_server_knows_gets_501() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    for method in ["BREW", "PROPFIND", "get"] {
+        let response = request(&mut client, method, "/plain.txt", "Content-Length: 0\r\n");
+        assert_eq!(
+            (response.status, response.header("allow")),
+            (501, None),
+            "RFC 9110 §9.1: {method} is no method the file server recognizes"
+        );
+    }
+    let post = request(&mut client, "POST", "/plain.txt", "Content-Length: 0\r\n");
+    assert_eq!(
+        (post.status, post.header("allow")),
+        (405, Some("GET, HEAD")),
+        "RFC 9110 §15.5.6: POST is known, and not a method of this resource"
+    );
+}
