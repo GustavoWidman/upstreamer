@@ -131,6 +131,11 @@ impl Upstreamer {
         served_chain(self.https, name).remove(0)
     }
 
+    /// The lines the proxy logged so far.
+    fn logged(&self) -> Vec<String> {
+        self.logged.lock().unwrap().clone()
+    }
+
     /// Waits until the proxy logs a line that contains `text`.
     fn wait_log(&self, text: &str) {
         let deadline = Instant::now() + PATIENCE;
@@ -1444,6 +1449,45 @@ fn requests_are_signed_and_sent_as_rfc_8555_asks() {
         log.orders[0].key, account_point,
         "the certificate's key is the account key"
     );
+}
+
+/// RFC 8555 §11.4: "If anything other than a certificate is found (i.e., if the string
+/// "-----BEGIN" is ever followed by anything other than "CERTIFICATE"), then the client MUST
+/// reject the file as invalid." A chain with a private key after its certificates is neither
+/// written nor served: the site keeps its self-signed certificate.
+#[test]
+fn a_chain_with_anything_but_certificates_is_rejected() {
+    let planted = rcgen::KeyPair::generate().unwrap();
+    let ca = ScriptedCa::start(
+        "a.test",
+        Script {
+            chain_extra: pem("PRIVATE KEY", &planted.serialize_der()),
+            ..Script::default()
+        },
+    );
+    let state = tempfile::tempdir().unwrap();
+    let proxy = proxy_of(&ca, state.path(), None);
+    let deadline = Instant::now() + PATIENCE;
+    while !proxy
+        .logged()
+        .iter()
+        .any(|l| l.contains("retrying in") || l.contains("issued the"))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the order neither failed nor succeeded"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(ca.log().downloads, 1);
+    assert!(
+        is_self_signed(&proxy.leaf("a.test")),
+        "the chain with a private key in it is served"
+    );
+    let chain = ca
+        .state(state.path())
+        .join("certificates/a.test/fullchain.pem");
+    assert!(!chain.exists(), "{} was written", chain.display());
 }
 
 /// RFC 8555 §6.5: a request refused with badNonce is sent again with the nonce the refusal
