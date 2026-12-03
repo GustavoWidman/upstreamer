@@ -589,3 +589,46 @@ async fn a_head_with_too_many_fields_is_refused() {
     let fine = h3.get("/").await;
     assert_eq!((fine.status, &fine.body[..]), (200, &b"routed"[..]));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_response_sent_before_the_end_of_a_body_stops_it_with_h3_no_error() {
+    let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
+    let mut h3 = H3::connect(port.addr).await;
+    let request = http::Request::post(format!("https://{}/", h3.authority))
+        .header("content-length", "1000000")
+        .body(())
+        .unwrap();
+    let mut stream = h3.send.send_request(request).await.unwrap();
+    stream
+        .send_data(Bytes::from_static(b"the first bytes of a million"))
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(support::PATIENCE, stream.recv_response())
+        .await
+        .expect("answered before the body is complete")
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let mut body = Vec::new();
+    while let Some(mut data) = stream.recv_data().await.unwrap() {
+        body.extend_from_slice(&data.copy_to_bytes(data.remaining()));
+    }
+    assert_eq!(body, b"routed", "a complete response");
+    // RFC 9114 section 4.1: the server asks the client to stop sending with H3_NO_ERROR.
+    let chunk = Bytes::from(vec![0u8; 16 * 1024]);
+    let stopped = tokio::time::timeout(support::PATIENCE, async {
+        loop {
+            if let Err(e) = stream.send_data(chunk.clone()).await {
+                return e;
+            }
+        }
+    })
+    .await
+    .expect("the proxy stops the rest of the body");
+    assert!(
+        matches!(
+            stopped,
+            h3::error::StreamError::RemoteTerminate { code, .. } if code == h3::error::Code::H3_NO_ERROR
+        ),
+        "stopped with H3_NO_ERROR: {stopped}"
+    );
+}
