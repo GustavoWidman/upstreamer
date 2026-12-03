@@ -490,6 +490,13 @@ async fn malformed_requests_are_reset_with_h3_message_error() {
             "{what}"
         );
     }
+    // RFC 9114 section 4.4: a CONNECT request carries neither :scheme nor :path, and the h3
+    // client sends both.
+    assert_eq!(
+        h3.outcome("CONNECT", "/", &[], None).await,
+        Err(h3::error::Code::H3_MESSAGE_ERROR),
+        "CONNECT with :scheme and :path"
+    );
     assert_eq!(
         complete.load(Ordering::SeqCst),
         0,
