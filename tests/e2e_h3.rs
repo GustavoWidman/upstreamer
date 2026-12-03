@@ -848,11 +848,31 @@ async fn pour(send: &mut quinn::SendStream, total: usize) -> usize {
 }
 
 /// The proxy's resident memory, where the system tells it.
+#[cfg(not(target_os = "macos"))]
 fn resident(proxy: &Proxy) -> Option<u64> {
     let status = std::fs::read_to_string(format!("/proc/{}/status", proxy.pid())).ok()?;
     let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
     let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kib << 10)
+}
+
+/// The proxy's resident memory, where the system tells it.
+#[cfg(target_os = "macos")]
+fn resident(proxy: &Proxy) -> Option<u64> {
+    // SAFETY: a zeroed proc_taskinfo is a valid value of the plain C struct.
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    // SAFETY: proc_pidinfo writes at most `size` bytes into `info`.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            proxy.pid() as libc::c_int,
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    (written == size).then_some(info.pti_resident_size)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -954,6 +974,125 @@ async fn a_long_unknown_frame_on_a_request_stream_is_skipped_unbuffered() {
         taken >> 20
     );
     assert_eq!(h3.get("/").await.status, 200);
+}
+
+/// Whether a GET on a new stream of `quic` is answered 200.
+async fn served(quic: &quinn::Connection, port: &Reserved) -> bool {
+    let (mut send, mut recv) = quic.open_bi().await.unwrap();
+    let authority = format!("{HOST}:{}", port.addr.port());
+    send.write_all(&frame(0x01, &get_section(&authority, 0)))
+        .await
+        .unwrap();
+    send.finish().unwrap();
+    let response = tokio::time::timeout(support::PATIENCE, recv.read_to_end(1 << 16))
+        .await
+        .expect("answered or reset")
+        .unwrap_or_default();
+    // The first field line after the section's two-byte prefix, the static ":status 200"
+    // (RFC 9204 appendix A).
+    headers_frames(&response).first().map(|h| h[2]) == Some(0xc0 | 25)
+}
+
+/// As many streams as `limits.maxStreams` lets a connection open, each declaring a HEADERS
+/// frame of `limits.maxHeadBytes` and fed a byte per packet.
+/// The proxy holds what arrived, not the packets it came in, so a connection's heads cost at
+/// most the bytes its limits let it send; and a head that has not arrived whole by the header
+/// timeout is answered 408 however long the client keeps sending, as on h1, while the
+/// connection goes on serving.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn heads_sent_a_byte_at_a_time_cost_what_arrived_and_end_at_the_header_timeout() {
+    const STREAMS: usize = 512;
+    const HEAD: usize = 16 << 10;
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    let port = reserve_udp();
+    let routes = json!([{ "respond": { "body": "routed" } }]);
+    let proxy = Proxy::start_with(
+        json!([tls_site(HOST, port.addr, true, routes)]),
+        json!({
+            "limits": { "maxHeadBytes": HEAD, "maxStreams": STREAMS },
+            "timeouts": { "header": format!("{}s", TIMEOUT.as_secs()) },
+        }),
+    );
+    let (_endpoint, quic) = quic(port.addr).await;
+    let mut opening = Vec::new();
+    varint(0x01, &mut opening);
+    varint(HEAD as u64, &mut opening);
+    let opened = std::time::Instant::now();
+    let mut streams = Vec::with_capacity(STREAMS);
+    for _ in 0..STREAMS {
+        let (mut send, recv) = quic.open_bi().await.unwrap();
+        send.write_all(&opening).await.unwrap();
+        streams.push((send, recv));
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = resident(&proxy);
+
+    // The first KiB of every head, cut short on a machine too slow to send it in half the
+    // header timeout so that every head is still held when the memory is read. That is a
+    // sixteenth of what the limits allow, and the heads hold at most twice what arrived; the
+    // rest of the bound is for what the transport and the allocator hold while the packets
+    // arrive, which grows when the machine is busy.
+    let mut sent = 0;
+    while sent < 1024 && opened.elapsed() < TIMEOUT / 2 {
+        for (send, _) in &mut streams {
+            send.write_all(&[0]).await.unwrap();
+        }
+        sent += 1;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    match (before, resident(&proxy)) {
+        (Some(before), Some(after)) => {
+            let grown = after.saturating_sub(before);
+            let limits = (STREAMS * HEAD) as u64;
+            eprintln!(
+                "{STREAMS} heads of {sent} bytes each, sent a byte at a time: the proxy grew \
+                 {} KiB, {:.2} times the {} KiB the limits allow",
+                grown >> 10,
+                grown as f64 / limits as f64,
+                limits >> 10
+            );
+            assert!(
+                grown <= limits,
+                "{STREAMS} heads of {sent} bytes each, sent a byte at a time, grew the proxy by \
+                 {} KiB, past the {} KiB that maxStreams heads of maxHeadBytes come to",
+                grown >> 10,
+                limits >> 10
+            );
+        }
+        _ => eprintln!("the proxy's memory is not measured here"),
+    }
+
+    // "408", Huffman-coded as h3 codes every string (RFC 7541 appendix B).
+    let status_408 = [0x68, 0x0f, 0x7f];
+    for (i, (send, mut recv)) in streams.into_iter().enumerate() {
+        let response = tokio::time::timeout(TIMEOUT + support::PATIENCE, recv.read_to_end(1 << 16))
+            .await
+            .unwrap_or_else(|_| panic!("head {i} still held {:?} after it began", opened.elapsed()))
+            .unwrap_or_default();
+        assert!(
+            opened.elapsed() >= TIMEOUT,
+            "head {i} answered {:?} after it began, before the header timeout",
+            opened.elapsed()
+        );
+        let heads = headers_frames(&response);
+        assert!(
+            heads
+                .first()
+                .is_some_and(|h| h.windows(3).any(|w| w == status_408)),
+            "head {i} answered 408 Request Timeout: {heads:02x?}"
+        );
+        // RFC 9114 section 4.1: the server asks the client to stop sending with H3_NO_ERROR.
+        let stopped = tokio::time::timeout(support::PATIENCE, send.stopped()).await;
+        assert!(
+            matches!(stopped, Ok(Ok(Some(code))) if code.into_inner() == 0x100),
+            "head {i} stopped with H3_NO_ERROR: {stopped:?}"
+        );
+    }
+
+    assert!(
+        served(&quic, &port).await,
+        "a request on the same connection is answered"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
