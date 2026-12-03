@@ -166,6 +166,43 @@ impl H3 {
             body,
         })
     }
+
+    /// What became of one request: its status, or the code the proxy reset the response
+    /// with. A stop or reset that cuts the request short is not an error of the request.
+    async fn outcome(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<u16, h3::error::Code> {
+        let mut request = http::Request::builder()
+            .method(method)
+            .uri(format!("https://{}{path}", self.authority));
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let mut stream = self
+            .send
+            .send_request(request.body(()).unwrap())
+            .await
+            .unwrap();
+        if let Some(body) = body {
+            let _ = stream.send_data(Bytes::copy_from_slice(body)).await;
+        }
+        let _ = stream.finish().await;
+        let answered = tokio::time::timeout(support::PATIENCE, stream.recv_response())
+            .await
+            .expect("answered or reset");
+        match answered {
+            Ok(response) => {
+                while stream.recv_data().await.unwrap().is_some() {}
+                Ok(response.status().as_u16())
+            }
+            Err(h3::error::StreamError::RemoteTerminate { code, .. }) => Err(code),
+            Err(e) => panic!("neither answered nor reset: {e}"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -356,7 +393,7 @@ async fn a_megabyte_streams_both_ways_with_and_without_a_length() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_body_that_breaks_its_content_length_is_not_forwarded_whole() {
+async fn malformed_requests_are_reset_with_h3_message_error() {
     let complete = Arc::new(AtomicUsize::new(0));
     let origin = Origin::answering({
         let complete = complete.clone();
@@ -367,24 +404,73 @@ async fn a_body_that_breaks_its_content_length_is_not_forwarded_whole() {
     });
     let (_proxy, port) = h3_proxy(json!([{ "proxy": origin.url() }]));
     let mut h3 = H3::connect(port.addr).await;
-    for (declared, sent) in [("10", &b"short"[..]), ("2", &b"too long"[..])] {
-        let reply = h3
-            .request("POST", "/", &[("content-length", declared)], Some(sent))
-            .await
-            .unwrap();
-        assert!(
-            reply.status >= 400,
-            "content-length {declared} with {} bytes: {}",
-            sent.len(),
-            reply.status
+    /// What the request is, its fields, its body.
+    type Case = (
+        &'static str,
+        &'static [(&'static str, &'static str)],
+        Option<&'static [u8]>,
+    );
+    let cases: &[Case] = &[
+        ("connection", &[("connection", "close")], None),
+        ("keep-alive", &[("keep-alive", "timeout=5")], None),
+        (
+            "proxy-connection",
+            &[("proxy-connection", "keep-alive")],
+            None,
+        ),
+        (
+            "transfer-encoding",
+            &[("transfer-encoding", "chunked")],
+            Some(b"5\r\nhello\r\n0\r\n\r\n"),
+        ),
+        ("upgrade", &[("upgrade", "websocket")], None),
+        ("te other than trailers", &[("te", "gzip")], None),
+        (
+            "a length that is no number",
+            &[("content-length", "5x")],
+            Some(b"hello"),
+        ),
+        (
+            "a signed length",
+            &[("content-length", "+5")],
+            Some(b"hello"),
+        ),
+        (
+            "two lengths",
+            &[("content-length", "5"), ("content-length", "6")],
+            Some(b"hello"),
+        ),
+        (
+            "a body shorter than its length",
+            &[("content-length", "10")],
+            Some(b"short"),
+        ),
+        (
+            "a body longer than its length",
+            &[("content-length", "2")],
+            Some(b"too long"),
+        ),
+        ("a length without a body", &[("content-length", "3")], None),
+    ];
+    for (what, headers, body) in cases {
+        assert_eq!(
+            h3.outcome("POST", "/", headers, *body).await,
+            Err(h3::error::Code::H3_MESSAGE_ERROR),
+            "{what}"
         );
     }
-    let reply = h3
-        .request("POST", "/", &[("content-length", "3")], None)
-        .await
-        .unwrap();
-    assert_eq!(reply.status, 400, "a declared body that never came");
-    assert_eq!(complete.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        complete.load(Ordering::SeqCst),
+        0,
+        "none reached the origin"
+    );
+
+    let te = h3.outcome("GET", "/", &[("te", "trailers")], None).await;
+    assert_eq!(
+        te,
+        Ok(200),
+        "te: trailers is the one TE a request may carry"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
