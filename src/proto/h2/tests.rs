@@ -656,6 +656,37 @@ fn requests_that_cannot_be_routed_start_with_their_status() {
     );
 }
 
+/// RFC 9113 8.5: a CONNECT names the host and port to connect to in `:authority` and has
+/// neither `:scheme` nor `:path`; one that does not conform is malformed. One that does is a
+/// method this server does not implement (RFC 9110 9.1), as it serves no tunnel.
+#[test]
+fn a_connect_with_a_scheme_or_a_path_or_no_authority_is_malformed() {
+    let connect = (":method", "CONNECT");
+    let target = (":authority", "example.com:443");
+    let cases: [(&str, Request); 5] = [
+        ("a :scheme", vec![connect, (":scheme", "https"), target]),
+        ("a :path", vec![connect, target, (":path", "/")]),
+        (
+            "a :scheme and a :path",
+            vec![connect, (":scheme", "https"), target, (":path", "/")],
+        ),
+        ("no :authority", vec![connect]),
+        ("an empty :authority", vec![connect, (":authority", "")]),
+    ];
+    let mut client = Client::new();
+    let mut stream = 1;
+    for (what, fields) in cases {
+        assert!(
+            client.ok(&headers(stream, &fields, true)).is_empty(),
+            "{what}"
+        );
+        assert_eq!(client.sent(), [reset(stream, Reason::Protocol)], "{what}");
+        stream += 2;
+    }
+    let (_, begin, _) = client.open(stream, &[connect, target], true);
+    assert_eq!(begin.preset, Some(Status::NOT_IMPLEMENTED));
+}
+
 #[test]
 fn a_block_that_expands_past_the_field_limit_is_answered_431_and_not_stored() {
     let mut client = Client::new();
