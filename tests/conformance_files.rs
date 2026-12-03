@@ -391,3 +391,27 @@ fn a_file_dated_in_the_future_is_last_modified_when_it_is_sent() {
         );
     }
 }
+
+#[test]
+fn a_suffix_range_of_an_empty_file_gets_the_empty_file() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    let suffix = get(&mut client, "/empty.txt", "Range: bytes=-5\r\n");
+    assert_eq!(
+        (
+            suffix.status,
+            suffix.header("content-length"),
+            suffix.header("content-range")
+        ),
+        (200, Some("0"), None),
+        "RFC 9110 §14.1.1: a suffix range is satisfiable on an empty file, so no 416; no 206 can \
+         hold nothing, so the Range is ignored (§14.2)"
+    );
+    let from_start = get(&mut client, "/empty.txt", "Range: bytes=0-\r\n");
+    assert_eq!(
+        (from_start.status, from_start.header("content-range")),
+        (416, Some("bytes */0")),
+        "RFC 9110 §14.1.1: no first-pos is below a length of 0"
+    );
+}
