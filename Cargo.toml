@@ -98,9 +98,12 @@ codegen-units = 1
 panic = "abort"
 debug = "line-tables-only"
 
+[patch.crates-io]
+# vendor/h3 is the h3 release in the lockfile, carried in the tree so it can take fixes upstream
+# has not released yet.
+h3 = { path = "vendor/h3" }
 # vendor/h3-quinn is the h3-quinn release in the lockfile with the fix from hyperium/h3#331,
 # merged upstream and not yet released: 0.0.10 panics when a request stream is stopped while a
 # read on it is in flight, which a client can cause at will, and a panic aborts this binary.
 # Drop the copy for the first release that carries the fix.
-[patch.crates-io]
 h3-quinn = { path = "vendor/h3-quinn" }
