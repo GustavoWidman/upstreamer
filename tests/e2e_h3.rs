@@ -622,6 +622,37 @@ async fn malformed_requests_are_reset_with_h3_message_error() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frame_cut_inside_its_fields_or_on_the_wrong_stream_closes_with_its_code() {
+    use h3::error::Code;
+    let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
+    // RFC 9114 section 7.1: the control stream's SETTINGS frame carries one byte, a setting
+    // identifier with no value after it.
+    assert_eq!(
+        closed_with(port.addr, &[&[0x00, 0x04, 0x01, 0x01]]).await,
+        Code::H3_FRAME_ERROR.value(),
+        "a SETTINGS frame that ends inside a setting"
+    );
+    // Section 7.2.3: CANCEL_PUSH on a request stream is unexpected whatever it carries; this
+    // one carries no push ID, ahead of the request's HEADERS.
+    let (_endpoint, quic) = quic(port.addr).await;
+    let (mut send, _recv) = quic.open_bi().await.unwrap();
+    let mut request = vec![0x03, 0x00];
+    request.extend(frame(
+        0x01,
+        &get_section(&format!("{HOST}:{}", port.addr.port()), 0),
+    ));
+    send.write_all(&request).await.unwrap();
+    let closed = tokio::time::timeout(support::PATIENCE, quic.closed())
+        .await
+        .expect("the proxy closes the connection");
+    assert!(
+        matches!(&closed, quinn::ConnectionError::ApplicationClosed(c)
+            if c.error_code.into_inner() == Code::H3_FRAME_UNEXPECTED.value()),
+        "a CANCEL_PUSH on a request stream: {closed}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn push_the_proxy_never_offered_closes_the_connection() {
     use h3::error::Code;
     let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
