@@ -261,6 +261,13 @@ fn head(ex: &mut Exchange, parts: &http::request::Parts, server: &ServerParams) 
     if parts.headers.len() > usize::from(server.max_header_fields) {
         return Verdict::Respond(Status::HEADER_FIELDS_TOO_LARGE);
     }
+    // A CONNECT request names an authority and nothing else (RFC 9114 section 4.4). The
+    // proxy opens no tunnel; a well-formed CONNECT has no path, which draws 400 below.
+    if parts.method == http::Method::CONNECT
+        && (parts.uri.scheme().is_some() || parts.uri.path_and_query().is_some())
+    {
+        return Verdict::Malformed;
+    }
     let mut length = None;
     for (name, value) in &parts.headers {
         let value = value.as_bytes();
