@@ -208,12 +208,14 @@ where
                 actual_size,
                 max_size,
             },
-            FrameStreamError::PayloadTooLarge { .. } => {
-                self.handle_connection_error_on_stream(InternalConnectionError::new(
-                    Code::H3_EXCESSIVE_LOAD,
-                    "frame declared a payload larger than this endpoint will buffer".to_string(),
-                ))
-            }
+            // Every other frame a decoder holds whole is one a request stream refuses whatever
+            // it holds, and its type is judged before its length: it is refused as it would be
+            // within the limit.
+            FrameStreamError::PayloadTooLarge { frame_type, .. } => self
+                .handle_connection_error_on_stream(InternalConnectionError::new(
+                    Code::H3_FRAME_UNEXPECTED,
+                    format!("frame {:#x} on a request stream", frame_type),
+                )),
             FrameStreamError::UnexpectedEnd => {
                 self.handle_connection_error_on_stream(InternalConnectionError::new(
                     Code::H3_FRAME_ERROR,
