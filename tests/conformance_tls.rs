@@ -1263,3 +1263,37 @@ fn malformed_records_end_the_connection_with_the_alert_the_rfc_names() {
         );
     }
 }
+
+/// RFC 6066 §3, RFC 9325 §3.7: a server that does not recognize the name a client sends
+/// SHOULD fail the handshake with a fatal "unrecognized_name". RFC 8446 §9.2: a server that
+/// requires the server_name extension SHOULD refuse a hello without one with
+/// "missing_extension"; a hello that names an address names nothing (RFC 6066 §3).
+#[test]
+fn an_unknown_name_draws_unrecognized_name_and_no_name_missing_extension() {
+    let server = Server::start();
+    for name in ["b.test", "wild.test", "z.y.wild.test"] {
+        assert_eq!(
+            handshake(server.addr, name, Offer::default().config()).err(),
+            Some(Error::AlertReceived(AlertDescription::UnrecognisedName)),
+            "{name}"
+        );
+    }
+    let mut config = (*Offer::default().config()).clone();
+    config.enable_sni = false;
+    assert_eq!(
+        handshake(server.addr, "a.test", Arc::new(config)).err(),
+        Some(Error::AlertReceived(AlertDescription::MissingExtension)),
+        "a TLS 1.3 hello without server_name"
+    );
+    for (name, alert) in [(Some("b.test"), 112), (None, 109), (Some("127.0.0.1"), 109)] {
+        let hello = Hello {
+            name,
+            ..Hello::tls12("a.test")
+        };
+        let answer = hello.send(server.addr);
+        assert!(
+            matches!(answer, Answer::Alert(FATAL, a) if a == alert),
+            "{name:?}: {answer:?}"
+        );
+    }
+}
