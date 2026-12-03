@@ -353,3 +353,41 @@ fn if_modified_since_reads_every_http_date_format() {
         );
     }
 }
+
+/// Unix seconds of an IMF-fixdate.
+fn unix_time(date: &str) -> i64 {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let parts: Vec<&str> = date.split([' ', ':']).collect();
+    assert_eq!(parts.len(), 8, "an IMF-fixdate: {date}");
+    let number = |i: usize| -> i64 { parts[i].parse().unwrap() };
+    let month = MONTHS.iter().position(|m| *m == parts[2]).unwrap() as i64 + 1;
+    let year = number(3) - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + number(1) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era * 146_097 + day_of_era - 719_468;
+    days * 86_400 + number(4) * 3600 + number(5) * 60 + number(6)
+}
+
+#[test]
+fn a_file_dated_in_the_future_is_last_modified_when_it_is_sent() {
+    let tree = Tree::new();
+    tree.touch(
+        "plain.txt",
+        SystemTime::now() + Duration::from_secs(365 * 86_400),
+    );
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    for method in ["GET", "HEAD"] {
+        let response = request(&mut client, method, "/plain.txt", "");
+        let date = response.header("date").expect("a Date");
+        let last_modified = response.header("last-modified").expect("a Last-Modified");
+        assert!(
+            unix_time(last_modified) <= unix_time(date),
+            "RFC 9110 §8.8.2.1: {method} answered Last-Modified {last_modified}, after its Date {date}"
+        );
+    }
+}
