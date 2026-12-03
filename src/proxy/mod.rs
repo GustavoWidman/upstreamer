@@ -448,6 +448,11 @@ async fn attempt(
             return Err(conn.fail(core, error));
         }
     };
+    // A response forwarded without a Date carries the time it arrived (RFC 9110 §6.6.1).
+    if head.fields.get(Known::Date).is_none() {
+        let date = *core.clock.http_date.borrow();
+        head.fields.append_known(Known::Date, &date);
+    }
 
     if head.status == Status::SWITCHING_PROTOCOLS {
         if !upgrade {
