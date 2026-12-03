@@ -153,7 +153,9 @@ impl ProxyError {
 /// Hot path:
 /// 1. add [`via`] to the request's fields, then serialise the upstream request head into
 ///    `ex.out` (`client::write_request_head`, which applies the plan's header ops first);
-///    the same bytes go to any origin, since the client's Host passes through;
+///    the same bytes go to any origin, since the client's Host passes through. Those edits
+///    are for this step's origin only and are rolled back once serialised, so an error route
+///    that proxies the request again forwards what the client sent, with one Via;
 /// 2. [`Attempts::next`] names the origin: the step's one origin, or the pool member
 ///    `upstream::balance::pick` returns;
 /// 3. a pooled connection to it or [`dial`], then [`attempt`]: send head + body, read the
@@ -177,8 +179,10 @@ pub(crate) async fn forward(
     mut body: RequestBody<'_>,
 ) -> Result<Response, ProxyError> {
     let upgrade = wants_upgrade(ex);
+    let received = ex.req.fields.checkpoint();
     ex.req.fields.push(b"via", via(ex.req.version));
     client::write_request_head(ex, plan, up_framing(&body), upgrade);
+    ex.req.fields.rollback(received);
     let up = &*snap.upstreams;
     let mut attempts = Attempts::new(plan.to);
     'origins: loop {
