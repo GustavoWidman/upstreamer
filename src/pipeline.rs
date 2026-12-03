@@ -82,8 +82,9 @@ pub(crate) async fn handle(
         Ok(resp) => resp,
         Err(status) => {
             let mut resp = answer_error(core, snap, site, ex, status, &mut log).await;
-            // The file server's 405 names the methods it does answer (RFC 9110 §15.5.6).
-            if from_files && resp.head.status.code() == 405 {
+            // The file server's 405 names the methods it does answer (RFC 9110 §15.5.6). An
+            // origin an error route proxied to answered for a resource of its own.
+            if from_files && resp.local && resp.head.status.code() == 405 {
                 resp.head.fields.push(b"allow", b"GET, HEAD");
             }
             resp
