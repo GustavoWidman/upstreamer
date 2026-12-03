@@ -10,6 +10,7 @@
 //!   (some origins normalise underscores, and would frame the body differently).
 //! - CONNECT in any request form (501): no tunnel is served, so no 2xx ever answers one.
 //! - obs-fold, bare CR, bare LF, whitespace before the colon, control bytes in values.
+//! - `*` as the target of any method but OPTIONS.
 //! - HTTP/1.1 requests without exactly one Host, or with a Host that is not an authority.
 //! - Head over `max_head_bytes` (431; 414 when the request line does not end within it, 501
 //!   when the method does not), more than `max_header_fields` fields (431).
@@ -356,6 +357,10 @@ fn parse_request_head(
         .map_err(|_| ParseError::BadPath)?;
     copy_fields(req.headers, &mut head.fields)?;
 
+    // The asterisk-form names the server as a whole, for OPTIONS only (RFC 9112 §3.2.4).
+    if target == "*" && head.method != Method::Options {
+        return Err(ParseError::BadPath);
+    }
     let origin_form = target.starts_with('/') || target == "*";
     let mut hosts = req
         .headers

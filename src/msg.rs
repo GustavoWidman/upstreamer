@@ -879,13 +879,22 @@ impl RequestHead {
     }
 
     /// Writes the request-target to send upstream: raw bytes if [`Target::Original`], else the
-    /// percent-encoded clean path plus `?query`.
+    /// percent-encoded clean path plus `?query`. A server-wide OPTIONS, `*` or an absolute-form
+    /// target with an empty path and no query, goes on as `*` (RFC 9112 §3.2.4).
     pub fn write_upstream_target(&self, out: &mut Vec<u8>) {
-        if self.target == Target::Original
-            && self.raw_target.get(&self.fields.buf).first() == Some(&b'/')
-        {
-            out.extend_from_slice(self.raw_target());
-            return;
+        let raw = self.raw_target();
+        if self.target == Target::Original {
+            if raw.first() == Some(&b'/') {
+                out.extend_from_slice(raw);
+                return;
+            }
+            let server_wide = raw == b"*"
+                || strip_scheme(raw)
+                    .is_some_and(|rest| !rest.contains(&b'/') && !rest.contains(&b'?'));
+            if self.method == Method::Options && server_wide {
+                out.push(b'*');
+                return;
+            }
         }
         push_encoded(out, self.path().as_bytes(), b"-._~!$&'()*+,;=:@/");
         if let Some(q) = self.query() {
