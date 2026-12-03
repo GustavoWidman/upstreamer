@@ -34,24 +34,8 @@ const EXCLUDED: &[(&str, &str)] = &[
         "h3 0.0.8 closes the connection with H3_FRAME_ERROR",
     ),
     (
-        "MUST send H3_ID_ERROR if CANCEL_PUSH names a push ID not allowed [HTTP/3 7.2.3]",
-        "h3 0.0.8 never pushes and ignores CANCEL_PUSH",
-    ),
-    (
-        "MUST send H3_ID_ERROR if MAX_PUSH_ID goes down [HTTP/3 7.2.7]",
-        "h3 0.0.8 never pushes and ignores MAX_PUSH_ID",
-    ),
-    (
-        "MUST send H3_FRAME_ERROR if MAX_PUSH_ID has octets after its push ID [HTTP/3 7.1]",
-        "h3 0.0.8 reads the push ID and ignores the rest of the frame",
-    ),
-    (
         "MUST send QPACK_ENCODER_STREAM_ERROR if a new dynamic table capacity value exceeds the limit [QPACK 4.3.1]",
         "h3 0.0.8 never reads the peer's encoder stream: it offers no dynamic table",
-    ),
-    (
-        "MUST send H3_STREAM_CREATION_ERROR if a client opens a push stream [HTTP/3 6.2.2]",
-        "h3 0.0.8 drops a push stream from a client",
     ),
     (
         "MUST send H3_CLOSED_CRITICAL_STREAM if an encoder stream is closed [QPACK 4.2]",

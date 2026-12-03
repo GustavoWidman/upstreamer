@@ -115,6 +115,9 @@ debug = "line-tables-only"
 # - A request with a repeated pseudo-header, a pseudo-header after a regular field, or two Host
 #   fields is malformed, where 0.0.8 keeps the last value or ignores the order (hyperium/h3#359
 #   and #395, merged).
+# - A push stream a client opens, a CANCEL_PUSH, a MAX_PUSH_ID below an earlier one, and bytes
+#   after a CANCEL_PUSH, GOAWAY or MAX_PUSH_ID frame's identifier close the connection, where
+#   0.0.8 drops or ignores them (the last from hyperium/h3#393, merged).
 #
 # Drop the copy once a release carries them all and gives a way to wait for a head that a
 # timeout can cut off.
