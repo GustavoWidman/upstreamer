@@ -22,7 +22,9 @@
 //!   the brotli ones) when `etagSidecar` is set and it holds one valid entity-tag, else for
 //!   /nix/store files a hash of the store path and size (store mtimes are all 1), else
 //!   mtime+size. Conditionals compare against the tag of the representation the request gets.
-//! - No Last-Modified for files whose mtime is <= 1 (every store path).
+//! - No Last-Modified for files whose mtime is <= 1 (every store path). A file whose mtime
+//!   is ahead of the core's clock is dated by that clock instead (RFC 9110 §8.8.2.1), for
+//!   Last-Modified and for the conditionals alike.
 //! - Preconditions in the order of RFC 9110 §13.2.2, against the validators of the
 //!   representation the request gets: If-Match (strong comparison), else
 //!   If-Unmodified-Since, -> 412 through the error routes; then If-None-Match (weak
@@ -65,19 +67,21 @@ struct Options<'a> {
 }
 
 /// Answers from the file system. `Err(404)` (or 405, 412) goes through the error routes.
-/// `root` is the expanded root template, in the exchange's arena.
+/// `root` is the expanded root template, in the exchange's arena; `now` is the unix time the
+/// response's Date gives.
 pub(crate) fn serve(
     plan: &FilesPlan,
     root: ASpan,
     ex: &mut Exchange,
     catalog: &mut Catalog,
+    now: i64,
 ) -> Result<Response, Status> {
     let options = Options {
         precompressed: &plan.precompressed,
         etag_sidecar: plan.etag_sidecar.as_deref(),
         index: &plan.index,
     };
-    serve_with(&options, root, ex, catalog)
+    serve_with(&options, root, ex, catalog, now)
 }
 
 fn serve_with(
@@ -85,6 +89,7 @@ fn serve_with(
     root: ASpan,
     ex: &mut Exchange,
     catalog: &mut Catalog,
+    now: i64,
 ) -> Result<Response, Status> {
     let error = ex.error.map(|e| e.status);
     let method = ex.req.method;
@@ -126,7 +131,7 @@ fn serve_with(
         let content = file.content(encoding).expect("negotiated variants exist");
         let validators = Validators {
             etag: &content.etag,
-            modified: file.last_modified.is_some().then_some(file.mtime),
+            modified: file.last_modified.is_some().then_some(file.mtime.min(now)),
         };
         match negotiate::conditional(fields, &validators) {
             Conditional::Proceed => {}
@@ -159,8 +164,13 @@ fn serve_with(
                 .append_known(Known::ContentEncoding, encoding.token());
         }
         head.fields.append_known(Known::ETag, &content.etag);
-        if let Some(date) = &file.last_modified {
-            head.fields.append_known(Known::LastModified, date);
+        if let Some(date) = file.last_modified {
+            let date = if file.mtime > now {
+                negotiate::http_date(now)
+            } else {
+                date
+            };
+            head.fields.append_known(Known::LastModified, &date);
         }
         head.fields.push(b"accept-ranges", b"bytes");
         if status == Status::PARTIAL_CONTENT {
@@ -327,6 +337,8 @@ pub mod harness {
     });
 
     const SMALL: usize = catalog::SMALL_FILE as usize;
+    /// The fuzzed responses' clock, after every file of the tree was written.
+    const NOW: i64 = i64::MAX;
     static INDEX: LazyLock<Vec<Box<[u8]>>> = LazyLock::new(|| vec![Box::from(&b"index.html"[..])]);
 
     thread_local! {
@@ -415,7 +427,7 @@ pub mod harness {
             index: &INDEX,
         };
         let served =
-            CATALOG.with_borrow_mut(|catalog| serve_with(&options, root, &mut ex, catalog));
+            CATALOG.with_borrow_mut(|catalog| serve_with(&options, root, &mut ex, catalog, NOW));
         let Ok(response) = served else {
             return;
         };
@@ -629,7 +641,11 @@ mod tests {
         catalog: &mut Catalog,
     ) -> Result<Served, u16> {
         let root = ex.arena.push(root);
-        let resp = serve_with(options, root, ex, catalog).map_err(Status::code)?;
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let resp = serve_with(options, root, ex, catalog, now).map_err(Status::code)?;
         let (body, from_fd) = match resp.body {
             Body::Empty => (Vec::new(), false),
             Body::Bytes(bytes) => (bytes.to_vec(), false),

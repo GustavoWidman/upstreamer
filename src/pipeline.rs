@@ -125,7 +125,8 @@ async fn answer(
             })
         }
         Outcome::Files { plan, root } => {
-            files::serve(plan, root, ex, &mut core.catalog.borrow_mut())
+            let now = core.clock.unix.get();
+            files::serve(plan, root, ex, &mut core.catalog.borrow_mut(), now)
         }
         Outcome::Respond { status, body } => Ok(respond(ex, status, body)),
         Outcome::Redirect { status, location } => redirect(ex, status, location),
