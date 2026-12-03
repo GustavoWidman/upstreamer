@@ -130,6 +130,19 @@
       };
       kubernetes = variant kubernetesArgs;
 
+      # The same programs built plainly: the release profile without profile guidance or
+      # link-time optimisation, one parallel compile where a guided build is an instrumented build,
+      # a training run and an optimised build linked as one unit. The NixOS VM tests, the kind
+      # image and module-config run these, as they check what the program does, not how fast.
+      plainArgs = {
+        CARGO_PROFILE_RELEASE_LTO = "off";
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16";
+      };
+      plain = {
+        upstreamer = packageWith plainArgs null;
+        kubernetes = packageWith (plainArgs // kubernetesArgs) null;
+      };
+
       # Tests and lints check the code, not the optimiser: in the dev profile, with line tables
       # only, a test binary links in a second instead of going through link-time optimisation.
       dev =
@@ -164,12 +177,13 @@
         default = upstreamer;
       }
       // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-        # The `kubernetes` variant as a container image: tests/kubernetes runs it as a pod.
+        # The `kubernetes` variant, built plainly, as a container image: tests/kubernetes runs it
+        # as a pod.
         kubernetes-image = pkgs.dockerTools.buildLayeredImage {
           name = "upstreamer";
           tag = "kubernetes";
           compressor = "none";
-          config.Entrypoint = [ (lib.getExe kubernetes) ];
+          config.Entrypoint = [ (lib.getExe plain.kubernetes) ];
         };
       };
 
@@ -233,6 +247,10 @@
           }
         );
         upstreamer-fmt = craneLib.cargoFmt { inherit (args) src; };
+      };
+
+      legacyPackages = {
+        inherit plain;
       };
     };
 }

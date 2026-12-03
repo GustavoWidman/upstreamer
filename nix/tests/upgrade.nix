@@ -21,6 +21,7 @@
   pkgs,
   lib,
   module,
+  package,
   tls,
   seamless ? true,
   ...
@@ -35,9 +36,7 @@ in
 
   nodes = {
     server =
-      { options, ... }:
       let
-        package = options.services.upstreamer.package.default;
         # The same program as another file in another store path. The appended bytes keep it
         # another file where the store links files of equal content together.
         next = pkgs.runCommand "upstreamer-next" { meta.mainProgram = "upstreamer"; } ''
