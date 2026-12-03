@@ -103,7 +103,9 @@ debug = "line-tables-only"
 # 0.0.8 holds a frame other than DATA whole before it decodes it, and every read hands the client
 # more flow-control credit, so a frame declared longer than the client sends grows the proxy's
 # memory without end. The copy refuses such a frame from its declared length and discards an
-# unknown one as it arrives. Drop the copy for the first release that carries the fix.
+# unknown one as it arrives. It also bounds a request's HEADERS frame by the field section limit
+# and answers a longer one with 431, where #366 allows at least 1 MiB and resets the stream.
+# Drop the copy for the first release that carries #366.
 h3 = { path = "vendor/h3" }
 # vendor/h3-quinn is the h3-quinn release in the lockfile with the fix from hyperium/h3#331,
 # merged upstream and not yet released: 0.0.10 panics when a request stream is stopped while a
