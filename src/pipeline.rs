@@ -214,7 +214,8 @@ fn redirect(ex: &mut Exchange, status: Status, location: ASpan) -> Result<Respon
 /// 3. `Retry-After` on a 429 or 503 this proxy refused itself (a `limit` step, a pool with no
 ///    origin to pick), unless an op set one,
 /// 4. a 304 loses Content-Type (RFC 9110 §15.4.5), whoever set it,
-/// 5. dynamic compression, decided from the head as the ops left it,
+/// 5. dynamic compression, decided from the head as the ops left it and the representation's
+///    length, which an origin's answer to a HEAD declares,
 /// 6. `Vary: Accept-Encoding` if another Accept-Encoding could have changed the answer (a
 ///    sidecar, or dynamic compression), merged into the Vary the ops set.
 ///
@@ -254,7 +255,8 @@ pub(crate) fn finalize(site: &SitePlan, ex: &mut Exchange, resp: &mut Response) 
         fields.remove_known(Known::ContentType);
     }
 
-    match encode::decide(ex.pending.encode, &ex.req, &resp.head, resp.body.len()) {
+    let len = representation_length(ex.req.method, resp);
+    match encode::decide(ex.pending.encode, &ex.req, &resp.head, len) {
         Decision::Unchanged => {}
         Decision::Identity => resp.head.vary_accept_encoding = true,
         Decision::Encode(encoding) => {
@@ -266,6 +268,16 @@ pub(crate) fn finalize(site: &SitePlan, ex: &mut Exchange, resp: &mut Response) 
     if resp.head.vary_accept_encoding {
         vary_accept_encoding(&mut resp.head.fields);
     }
+}
+
+/// The length of the representation a response is about. An origin answers a HEAD without
+/// the body, so there the length is the one it declared, which the GET's body would have had.
+fn representation_length(method: Method, resp: &Response) -> Option<u64> {
+    if method != Method::Head || resp.local {
+        return resp.body.len();
+    }
+    let declared = resp.head.fields.get(Known::ContentLength)?;
+    std::str::from_utf8(declared).ok()?.parse().ok()
 }
 
 fn retry_after(fields: &mut Fields, status: Status, seconds: u32) {
