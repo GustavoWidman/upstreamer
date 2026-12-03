@@ -1448,11 +1448,29 @@ mod tests {
         assert_eq!(head.version, Version::Http10);
         for raw in [
             &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..],
-            b"GET / HTTP/1.2\r\nHost: a\r\n\r\n",
+            b"GET / HTTP/0.9\r\nHost: a\r\n\r\n",
             b"GET / HTTP/3.0\r\nHost: a\r\n\r\n",
         ] {
             assert_eq!(req_err(raw).status(), Status::HTTP_VERSION_NOT_SUPPORTED);
         }
+        // RFC 9110 §6.2: a later minor version of HTTP/1 is served as HTTP/1.1.
+        for version in ["HTTP/1.2", "HTTP/1.9"] {
+            let raw = format!("POST /v {version}\r\nHost: a\r\nContent-Length: 1\r\n\r\nx");
+            let (head, len, framing, extra) =
+                req(raw.as_bytes()).unwrap_or_else(|e| panic!("{version}: {e:?}"));
+            assert_eq!(head.version, Version::Http11, "{version}");
+            assert_eq!(head.path().as_bytes(), b"/v");
+            assert_eq!((len, framing), (raw.len() - 1, Framing::Length(1)));
+            assert!(extra.keep_alive, "{version} persists as HTTP/1.1 does");
+        }
+        let mut head = RequestHead::new();
+        assert!(
+            matches!(
+                parse_request(b"GET / HTTP/1.2", &LIMITS, &mut head),
+                Ok(Parsed::Partial)
+            ),
+            "the rest of the head is waited for"
+        );
     }
 
     #[test]
