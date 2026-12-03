@@ -314,7 +314,8 @@ impl Known {
         }
     }
 
-    /// Hop-by-hop: never forwarded, whatever the config says.
+    /// Hop-by-hop: never forwarded, whatever the config says. These are the fields RFC 9110
+    /// §7.6.1 has an intermediary remove; Trailer is not one of them (§6.6.2).
     pub fn hop_by_hop(self) -> bool {
         matches!(
             self,
@@ -322,7 +323,6 @@ impl Known {
                 | Known::TransferEncoding
                 | Known::Upgrade
                 | Known::Te
-                | Known::Trailer
                 | Known::KeepAlive
                 | Known::ProxyConnection
         )
