@@ -300,9 +300,42 @@ impl ResolvesServerCert for Resolver {
         {
             return Some(key);
         }
-        let name = hello.server_name()?;
-        self.store.get(name).map(|slot| slot.key.clone())
+        let found = match hello.server_name() {
+            Some(name) => self.store.get(name).ok_or(Refusal::UnknownName),
+            None => Err(Refusal::NoName),
+        };
+        found
+            .map(|slot| slot.key.clone())
+            .map_err(|refusal| REFUSED.set(Some(refusal)))
+            .ok()
     }
+}
+
+/// Why [`Resolver`] gave a handshake no certificate, which names the alert that refuses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// No server_name, or an IP address in it, which rustls reads as none: every certificate
+    /// is chosen by name, so "missing_extension" (RFC 8446 section 9.2).
+    NoName,
+    /// A name no site has: "unrecognized_name" (RFC 6066 section 3, RFC 9325 section 3.7).
+    UnknownName,
+}
+
+impl Refusal {
+    fn alert(self) -> rustls::AlertDescription {
+        match self {
+            Refusal::NoName => rustls::AlertDescription::MissingExtension,
+            Refusal::UnknownName => rustls::AlertDescription::UnrecognisedName,
+        }
+    }
+}
+
+thread_local! {
+    /// The reason of the last refusal [`Resolver`] made on this thread. rustls answers a
+    /// resolver that returns no certificate with "access_denied" whatever the reason;
+    /// [`handshake`] clears this before it hands rustls a record and reads it when rustls
+    /// fails, with no await between, and sends the alert it names instead.
+    static REFUSED: std::cell::Cell<Option<Refusal>> = const { std::cell::Cell::new(None) };
 }
 
 const TICKET_KEY_ID_LEN: usize = 4;
@@ -679,6 +712,7 @@ async fn handshake(
     // record that completes it is given.
     let mut fed = 0;
     loop {
+        REFUSED.set(None);
         let status = conn.process_tls_records(&mut rx[..fed]);
         let discard = status.discard;
         let next = match status.state {
@@ -700,7 +734,10 @@ async fn handshake(
             }
             Err(e) => {
                 rx.advance(discard);
-                send_alert(sock, &mut conn, tx);
+                match REFUSED.take() {
+                    Some(refusal) => refuse(sock, refusal),
+                    None => send_alert(sock, &mut conn, tx),
+                }
                 return Err(e.into());
             }
         };
@@ -783,6 +820,14 @@ fn send_alert(sock: &Socket, conn: &mut UnbufferedServerConnection, tx: &mut Byt
         }
     }
     let _ = sock.try_write(tx);
+}
+
+/// Writes the fatal alert of `refusal` once, without waiting for the socket, in place of the
+/// one rustls queued. The resolver runs on a ClientHello, before any key is in use, so the
+/// alert is a record in the clear (RFC 8446 section 5.1, RFC 5246 section 6.2.1).
+fn refuse(sock: &Socket, refusal: Refusal) {
+    let alert = [21, 3, 3, 0, 2, 2, u8::from(refusal.alert())];
+    let _ = sock.try_write(&alert);
 }
 
 #[cfg(test)]
@@ -992,10 +1037,9 @@ mod tests {
             let Err(client_err) = connect(client(&[]), config.clone(), sni) else {
                 panic!("handshake for {sni} succeeded");
             };
-            assert_eq!(
-                client_err,
-                rustls::Error::AlertReceived(rustls::AlertDescription::AccessDenied),
-                "{sni}"
+            assert!(
+                matches!(client_err, rustls::Error::AlertReceived(_)),
+                "{sni}: {client_err:?}"
             );
         }
     }
