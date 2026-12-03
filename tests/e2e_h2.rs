@@ -807,6 +807,62 @@ fn an_idle_connection_closes_and_an_open_stream_keeps_it() {
     );
 }
 
+/// The frames the proxy sends on `io` until it closes the connection, as (type, payload).
+fn frames_to_the_end(io: &mut TlsStream<TcpStream>) -> Vec<(u8, Vec<u8>)> {
+    let mut bytes = Vec::new();
+    // A close without close_notify is an error, after which `bytes` holds what came before.
+    let _ = io.read_to_end(&mut bytes);
+    let mut frames = Vec::new();
+    let mut rest = &bytes[..];
+    while rest.len() >= 9 {
+        let len = usize::from(rest[0]) << 16 | usize::from(rest[1]) << 8 | usize::from(rest[2]);
+        let Some(payload) = rest.get(9..9 + len) else {
+            break;
+        };
+        frames.push((rest[3], payload.to_vec()));
+        rest = &rest[9 + len..];
+    }
+    frames
+}
+
+/// The error code of the last GOAWAY in `frames`, if there is one.
+fn goaway_code(frames: &[(u8, Vec<u8>)]) -> Option<u32> {
+    frames
+        .iter()
+        .rev()
+        .find(|(kind, _)| *kind == 0x7)
+        .map(|(_, payload)| u32::from_be_bytes(payload[4..8].try_into().unwrap()))
+}
+
+/// RFC 9113 §6.8: "Endpoints SHOULD always send a GOAWAY frame before closing a connection",
+/// and "a receiver of a GOAWAY that has no more use for the connection SHOULD still send a
+/// GOAWAY frame before terminating the connection". A client that chose h2 and sends no
+/// preface gets one when `timeouts.header` runs out, and a client that leaves with a GOAWAY
+/// is answered with one, both with NO_ERROR.
+#[test]
+fn a_connection_the_proxy_closes_ends_with_its_goaway() {
+    let tls = Tls::start_with(
+        site(json!([{ "respond": { "body": "ok" } }])),
+        json!({ "timeouts": { "header": "1s" } }),
+    );
+    let mut silent = TlsStream::connect_blocking(tls.addr, "test.example", &[b"h2"]);
+    let frames = frames_to_the_end(&mut silent);
+    assert_eq!(goaway_code(&frames), Some(0), "no preface: {frames:?}");
+
+    let mut leaving = TlsStream::connect_blocking(tls.addr, "test.example", &[b"h2"]);
+    let mut hello = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    hello.extend_from_slice(&[0, 0, 0, 0x4, 0, 0, 0, 0, 0]);
+    hello.extend_from_slice(&[0, 0, 8, 0x7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    leaving.write_all(&hello).unwrap();
+    leaving.flush().unwrap();
+    let frames = frames_to_the_end(&mut leaving);
+    assert_eq!(
+        goaway_code(&frames),
+        Some(0),
+        "a client's GOAWAY: {frames:?}"
+    );
+}
+
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
