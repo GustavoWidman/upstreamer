@@ -90,19 +90,7 @@ impl H3 {
     }
 
     async fn connect_watched(addr: SocketAddr) -> (H3, Closed) {
-        let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AnyCert))
-        .with_no_client_auth();
-        crypto.alpn_protocols = vec![b"h3".to_vec()];
-        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
-        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
-        let quic = endpoint.connect(addr, HOST).unwrap().await.unwrap();
+        let (endpoint, quic) = quic(addr).await;
         let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(quic))
             .await
             .unwrap();
@@ -203,6 +191,81 @@ impl H3 {
             Err(e) => panic!("neither answered nor reset: {e}"),
         }
     }
+}
+
+/// A QUIC connection with ALPN h3 to `addr`, from a UDP socket of its own, that accepts any
+/// certificate.
+async fn quic(addr: SocketAddr) -> (quinn::Endpoint, quinn::Connection) {
+    let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(AnyCert))
+    .with_no_client_auth();
+    crypto.alpn_protocols = vec![b"h3".to_vec()];
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    let quic = endpoint.connect(addr, HOST).unwrap().await.unwrap();
+    (endpoint, quic)
+}
+
+/// Appends `n` as a QUIC variable-length integer (RFC 9000 section 16).
+fn varint(n: u64, out: &mut Vec<u8>) {
+    match n {
+        0..64 => out.push(n as u8),
+        64..16_384 => out.extend_from_slice(&(n as u16 | 0x4000).to_be_bytes()),
+        16_384..1_073_741_824 => out.extend_from_slice(&(n as u32 | 0x8000_0000).to_be_bytes()),
+        _ => out.extend_from_slice(&(n | 0xc000_0000_0000_0000).to_be_bytes()),
+    }
+}
+
+/// Reads a QUIC variable-length integer off the front of `bytes`.
+fn take_varint(bytes: &mut &[u8]) -> Option<u64> {
+    let len = 1 << (bytes.first()? >> 6);
+    let (head, rest) = bytes.split_at_checked(len)?;
+    *bytes = rest;
+    let first = u64::from(head[0] & 0x3f);
+    Some(head[1..].iter().fold(first, |n, &b| n << 8 | u64::from(b)))
+}
+
+/// An HTTP/3 frame: its type, the length of `payload`, `payload` (RFC 9114 section 7.1).
+fn frame(ty: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    varint(ty, &mut out);
+    varint(payload.len() as u64, &mut out);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// The field section of a GET of `/` from `authority`, QPACK-encoded from the static table
+/// alone (RFC 9204 appendix A), followed by `ages` lines that each refer to the static
+/// `age: 0`, one byte on the wire apiece.
+fn get_section(authority: &str, ages: usize) -> Vec<u8> {
+    // Required Insert Count 0, Base 0, then :method GET, :scheme https and :path /.
+    let mut block = vec![0, 0, 0xc0 | 17, 0xc0 | 23, 0xc0 | 1];
+    // :authority, a literal value after the static name at index 0.
+    block.extend_from_slice(&[0x50, authority.len() as u8]);
+    block.extend_from_slice(authority.as_bytes());
+    block.extend(std::iter::repeat_n(0xc0 | 2, ages));
+    block
+}
+
+/// The payloads of the HEADERS frames on a response stream that carried `bytes`.
+fn headers_frames(mut bytes: &[u8]) -> Vec<Vec<u8>> {
+    let mut found = Vec::new();
+    while let (Some(ty), Some(len)) = (take_varint(&mut bytes), take_varint(&mut bytes)) {
+        let Some((payload, rest)) = bytes.split_at_checked(len as usize) else {
+            break;
+        };
+        if ty == 0x01 {
+            found.push(payload.to_vec());
+        }
+        bytes = rest;
+    }
+    found
 }
 
 #[derive(Debug)]
@@ -698,6 +761,44 @@ async fn a_body_left_unread_while_more_is_coming_leaves_the_core_serving() {
     })
     .await
     .expect("the only core still serves new connections");
+    assert_eq!((fresh.status, &fresh.body[..]), (200, &b"routed"[..]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_of_more_fields_than_a_header_map_holds_is_refused() {
+    let port = reserve();
+    let routes = json!([{ "respond": { "body": "routed" } }]);
+    let _proxy = Proxy::start_with(
+        json!([tls_site(HOST, port.addr, true, routes)]),
+        json!({ "limits": { "maxHeadBytes": 1 << 20 } }),
+    );
+    let (_endpoint, quic) = quic(port.addr).await;
+    let (mut send, mut recv) = quic.open_bi().await.unwrap();
+    // 25,000 fields of 36 bytes each (RFC 9114 section 4.2.2) fit within 1 MiB, and are more
+    // than the 24,576 entries an http::HeaderMap holds.
+    let authority = format!("{HOST}:{}", port.addr.port());
+    let head = frame(0x01, &get_section(&authority, 25_000));
+    send.write_all(&head).await.unwrap();
+    send.finish().unwrap();
+    let response = tokio::time::timeout(support::PATIENCE, recv.read_to_end(1 << 20))
+        .await
+        .expect("the stream ends")
+        .unwrap_or_default();
+    let heads = headers_frames(&response);
+    // "431", Huffman-coded as h3 codes every string (RFC 7541 appendix B).
+    let status_431 = [0x69, 0x90, 0xff];
+    assert!(
+        heads
+            .first()
+            .is_some_and(|h| h.windows(3).any(|w| w == status_431)),
+        "answered 431 Request Header Fields Too Large: {heads:02x?}"
+    );
+
+    let fresh = tokio::time::timeout(support::PATIENCE, async {
+        H3::connect(port.addr).await.get("/").await
+    })
+    .await
+    .expect("the proxy still serves new connections");
     assert_eq!((fresh.status, &fresh.body[..]), (200, &b"routed"[..]));
 }
 
