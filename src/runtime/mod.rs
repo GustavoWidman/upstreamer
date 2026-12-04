@@ -1253,8 +1253,8 @@ pub(crate) mod testing {
         pub log_writes: u64,
     }
 
-    /// By listening port and core index. Tests listen on ports of their own, so cores of
-    /// tests that run at the same time never share an entry.
+    /// By listening port and core index, for the life of the test process. [`free_addr`]
+    /// never gives one port to two tests, so no two tests share an entry.
     static SERVED: Mutex<Vec<(u16, usize, Served)>> = Mutex::new(Vec::new());
 
     /// Called by the HTTP/1.1 driver for every request it answers, before the response is
@@ -1334,12 +1334,26 @@ pub(crate) mod testing {
         ))
     }
 
-    /// A loopback address whose port was free a moment ago.
+    /// A loopback address whose port was free a moment ago and that no other caller in this
+    /// process has been given. The kernel hands a port out again once it is free, and two
+    /// tests given one port would add up their counts in [`SERVED`], or, both listening with
+    /// SO_REUSEPORT, take each other's connections.
     pub fn free_addr() -> SocketAddr {
-        std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
+        static GIVEN: Mutex<std::collections::BTreeSet<u16>> =
+            Mutex::new(std::collections::BTreeSet::new());
+        loop {
+            let addr = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap();
+            if GIVEN
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(addr.port())
+            {
+                return addr;
+            }
+        }
     }
 
     /// One response with a Content-Length, as (head, body). The connection must hold
