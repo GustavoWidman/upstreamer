@@ -67,10 +67,10 @@ PLANS = {
         Plan(lookup("h1-tls"), "HTTP/1.1 over TLS 1.3, keep-alive, 1 KiB response", 50, 200),
         Plan(lookup("h2-tls"), "HTTP/2 over TLS 1.3, one stream at a time, 1 KiB response", 50, 200),
         Plan(lookup("h3"), "HTTP/3, one stream at a time, 1 KiB response", 50, 200),
-        Plan(lookup("tls-handshake"), "HTTP/1.1 over TLS 1.3, a new connection and full handshake per request", 5, 20),
+        Plan(lookup("tls-handshake"), "HTTP/1.1 over TLS 1.3, a new connection and full handshake per request", 5, 50),
         Plan(lookup("static-h2"), "1 KiB static file over TLS 1.3 and HTTP/2", 50, 200),
-        Plan(lookup("large-response"), "HTTP/1.1 over TLS 1.3, keep-alive, 1 MiB response", 3, 10),
-        Plan(lookup("large-upload"), "HTTP/1.1 over TLS 1.3, keep-alive, 1 MiB POST body", 3, 10),
+        Plan(lookup("large-response"), "HTTP/1.1 over TLS 1.3, keep-alive, 1 MiB response", 5, 40),
+        Plan(lookup("large-upload"), "HTTP/1.1 over TLS 1.3, keep-alive, 1 MiB POST body", 5, 40),
         Plan(lookup("h1-all"), "h1 with round robin over two health-checked origins, a per-client rate limit on X-Forwarded-For, and metrics", 50, 200),
         Plan(lookup("idle-tls"), "TLS keep-alive connections, one request each, then idle", 50, 500),
     )

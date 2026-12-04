@@ -305,7 +305,7 @@ jobs:
           } > "$RUNNER_TEMP/header.md"
           nix run .#bench-counts -- --out "$RUNNER_TEMP/bench" counts \
             --base "$RUNNER_TEMP/base-bin/bin/upstreamer" --head "$RUNNER_TEMP/head-bin/bin/upstreamer" \
-            --header "$RUNNER_TEMP/header.md"
+            --header "$RUNNER_TEMP/header.md" --reps 3
           cat "$RUNNER_TEMP/bench/counts/counts.md" >> "$GITHUB_STEP_SUMMARY"
       # A fork's pull request runs with a read-only token: its counts stay in the summary.
       - name: Post the counts
