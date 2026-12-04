@@ -425,11 +425,14 @@
                   consecutive failures; `active = { path; interval; timeout; expect;
                   healthyAfter; unhealthyAfter; host; }` probes it.
                 - `tlsSkipVerify`, `earlyHints` to pass the origin's 103 Early Hints on to
-                  HTTP/2 and HTTP/3 clients, `headers` for request headers sent upstream,
-                  `timeouts`.
+                  HTTP/2 and HTTP/3 clients, `clientAddressHeaders = false` to pass the
+                  client address fields as the client sent them, `headers` for request headers
+                  sent upstream, `timeouts`.
 
                 The client's `Host` is passed through, and `X-Forwarded-For`,
-                `X-Forwarded-Proto` and `X-Forwarded-Host` are set. The reference of every key,
+                `X-Forwarded-Proto`, `X-Forwarded-Host` and `X-Real-IP` are set. Client
+                address fields a request carries (`CF-Connecting-IP`, `True-Client-IP`, ...)
+                name the client, and `Forwarded` is removed. The reference of every key,
                 with its default, is `docs/config.md` in the upstreamer repository.
               '';
             };
