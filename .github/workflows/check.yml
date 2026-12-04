@@ -238,7 +238,7 @@ jobs:
     needs: unguided
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 20
     continue-on-error: true
     strategy:
       fail-fast: false
@@ -302,7 +302,7 @@ jobs:
         run: |
           # shellcheck disable=SC2086 # BASE is empty or the option and its value
           nix run .#bench-counts -- --out "$RUNNER_TEMP/bench" counts $BASE \
-            --head "$RUNNER_TEMP/head-bin/bin/upstreamer" --scenarios "$SCENARIOS"
+            --head "$RUNNER_TEMP/head-bin/bin/upstreamer" --scenarios "$SCENARIOS" --reps 4
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
