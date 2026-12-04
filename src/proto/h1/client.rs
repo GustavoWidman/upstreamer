@@ -2,18 +2,18 @@
 //! IO; this module only knows which fields go out.
 
 use crate::exchange::Exchange;
+use crate::exchange::Scheme;
 use crate::msg::Known;
 use crate::plan::template::write_ip;
-use crate::plan::{CLIENT_ADDRESS_FIELDS, ProxyPlan};
+use crate::plan::{CLIENT_FIELDS, FORWARDED, Forwarding, ProxyPlan, X_REAL_IP, client_field};
 use crate::proto::h1::codec::{self, OutFraming};
 use std::io::Write;
 
 /// Writes the upstream request head into `ex.out`, replacing what was there:
 /// - the request's fields are edited first: a TRACE or OPTIONS request's Max-Forwards becomes
 ///   the value received less one, or `u64::MAX` when that is less (RFC 9110 §7.6.2), then the
-///   client address fields the request carries take the client's address, then the proxy
-///   plan's header ops apply (the defaults X-Forwarded-For/-Proto/-Host, X-Real-IP and
-///   Forwarded, then the config's), values expanded from templates;
+///   [`forwarding`] fields are written, then the config's header ops apply, values expanded
+///   from templates;
 /// - request line: method, `RequestHead::write_upstream_target`, `HTTP/1.1`;
 /// - every live field except hop-by-hop ones, those named in `Connection`, and `Expect`;
 /// - framing, and `Connection: upgrade` + `Upgrade` copied when the client asked to upgrade.
@@ -33,15 +33,7 @@ pub(crate) fn write_request_head(
         let len = 20 - free.len();
         ex.req.fields.set_known(Known::MaxForwards, &digits[..len]);
     }
-    if ex.req.fields.any_of(proxy.client_fields) {
-        let client = ex.client;
-        let addr = ex.arena.build(|out| write_ip(out, client));
-        for tag in CLIENT_ADDRESS_FIELDS {
-            if proxy.client_fields.contains(tag) && ex.req.fields.get(tag).is_some() {
-                ex.req.fields.set_known(tag, ex.arena.get(addr));
-            }
-        }
-    }
+    forwarding(ex, proxy.forwarding);
     for op in proxy.headers.iter() {
         match &op.value {
             None => ex.req.fields.remove(&op.name),
@@ -53,4 +45,74 @@ pub(crate) fn write_request_head(
     }
     ex.out.clear();
     codec::write_request_head(&ex.req, framing, upgrade, &mut ex.out);
+}
+
+/// Writes the fields the step's [`Forwarding`] owns: X-Forwarded-For, -Proto and -Host,
+/// X-Real-IP, and the [`CLIENT_FIELDS`] the request carries, which name the client in place of
+/// what it sent; Forwarded is removed. One pass over the request's fields drops the ones the
+/// step writes, then each is appended once. The client's address is written once and shared
+/// by every field that carries it, and X-Forwarded-Host shares the request's host.
+fn forwarding(ex: &mut Exchange, f: Forwarding) {
+    let chain = (f.forwarded_for && f.chain).then(|| {
+        let Exchange {
+            req,
+            conn,
+            trusted_peer,
+            arena,
+            ..
+        } = &mut *ex;
+        arena.build(|out| crate::trust::forwarded_for(req, conn, *trusted_peer, out))
+    });
+    let fields = &mut ex.req.fields;
+    let mut present = 0u16;
+    for field in fields.table.iter_mut().filter(|field| field.live) {
+        let replaced = match field.tag {
+            Known::XForwardedFor => f.forwarded_for,
+            Known::XForwardedProto => f.forwarded_proto,
+            Known::XForwardedHost => f.forwarded_host,
+            Known::Other if f.client != 0 => match client_field(field.name.get(&fields.buf)) {
+                Some(i) if f.client & 1 << i != 0 => {
+                    present |= 1 << i;
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        if replaced {
+            field.live = false;
+        }
+    }
+    let carried = (present | 1 << X_REAL_IP) & f.client & !(1 << FORWARDED);
+    let client = ex.client;
+    let addr = (carried != 0 || (f.forwarded_for && !f.chain))
+        .then(|| fields.write_value(|out| write_ip(out, client)));
+    if f.forwarded_for {
+        let value = match chain {
+            Some(chain) => fields.write_value(|out| out.extend_from_slice(ex.arena.get(chain))),
+            None => addr.expect("written for X-Forwarded-For"),
+        };
+        fields.append_span(Known::XForwardedFor.name(), Known::XForwardedFor, value);
+    }
+    if f.forwarded_proto {
+        let scheme: &[u8] = match ex.conn.scheme {
+            Scheme::Http => b"http",
+            Scheme::Https => b"https",
+        };
+        let value = fields.write_value(|out| out.extend_from_slice(scheme));
+        fields.append_span(Known::XForwardedProto.name(), Known::XForwardedProto, value);
+    }
+    if f.forwarded_host {
+        let host = ex.req.host_span();
+        ex.req
+            .fields
+            .append_span(Known::XForwardedHost.name(), Known::XForwardedHost, host);
+    }
+    let fields = &mut ex.req.fields;
+    for (i, name) in CLIENT_FIELDS.iter().enumerate() {
+        if carried & 1 << i != 0 {
+            let addr = addr.expect("written for the client fields");
+            fields.append_span(name.as_bytes(), Known::Other, addr);
+        }
+    }
 }

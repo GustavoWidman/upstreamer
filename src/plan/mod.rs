@@ -25,7 +25,7 @@ pub(crate) use host::HostIndex;
 pub(crate) use template::Template;
 
 use crate::encode::{Encoding, EncodingSet};
-use crate::msg::{HeaderName, Known, KnownSet, Status};
+use crate::msg::{HeaderName, Status};
 use smallvec::SmallVec;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -326,32 +326,67 @@ pub(crate) struct FileProbe {
 #[derive(Debug)]
 pub(crate) struct ProxyPlan {
     pub to: Target,
-    /// Defaults first (X-Forwarded-*), then the config's, so the config can override or remove
-    /// a default.
+    /// The config's request header edits, applied after [`ProxyPlan::forwarding`].
     pub headers: Box<[HeaderOp]>,
     pub dial_timeout: Duration,
     pub response_header_timeout: Option<Duration>,
     pub tunnel_idle: Option<Duration>,
     /// Pass the origin's 103 Early Hints on to HTTP/2 and HTTP/3 clients.
     pub early_hints: bool,
-    /// Fields whose value, when the request carries them, becomes the client's address before
-    /// `headers` apply: [`CLIENT_ADDRESS_FIELDS`], or none when the step turns them off.
-    pub client_fields: KnownSet,
+    /// The forwarding fields the step writes before `headers` apply.
+    pub forwarding: Forwarding,
 }
 
-/// Fields that name the client's address and that origins or their libraries read before
-/// `X-Real-IP` (or without reading it): a client must not choose their value. A proxy step
-/// replaces each one the request carries; it adds none of them.
-pub(crate) const CLIENT_ADDRESS_FIELDS: [Known; 8] = [
-    Known::CfConnectingIp,
-    Known::TrueClientIp,
-    Known::XClientIp,
-    Known::ClientIp,
-    Known::FastlyClientIp,
-    Known::XClusterClientIp,
-    Known::XForwarded,
-    Known::ForwardedFor,
+/// The fields a proxy step writes itself, each one only when its `headers` does not name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Forwarding {
+    pub forwarded_for: bool,
+    pub forwarded_proto: bool,
+    pub forwarded_host: bool,
+    /// X-Forwarded-For extends the chain a trusted peer sent ([`crate::trust::forwarded_for`])
+    /// instead of naming the client.
+    pub chain: bool,
+    /// Bit `i` set: [`CLIENT_FIELDS`]`[i]` is the step's. X-Real-IP is set to the client's
+    /// address, Forwarded is removed, and each other field the request carries names the
+    /// client. None are the step's when `clientAddressHeaders` is off.
+    pub client: u16,
+}
+
+/// Fields that name the client's address. After X-Real-IP and Forwarded come those that
+/// origins or their libraries read before X-Real-IP, or without reading it, so a client must
+/// not choose their value.
+pub(crate) const CLIENT_FIELDS: [&str; 10] = [
+    "x-real-ip",
+    "forwarded",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-client-ip",
+    "client-ip",
+    "fastly-client-ip",
+    "x-cluster-client-ip",
+    "x-forwarded",
+    "forwarded-for",
 ];
+pub(crate) const X_REAL_IP: usize = 0;
+pub(crate) const FORWARDED: usize = 1;
+
+/// The index in [`CLIENT_FIELDS`] of a lowercase field name. The length picks the candidates,
+/// so most names are told apart without reading a byte.
+pub(crate) fn client_field(name: &[u8]) -> Option<usize> {
+    let candidates: &[usize] = match name.len() {
+        9 => &[0, 1, 5],
+        11 => &[4, 8],
+        13 => &[9],
+        14 => &[3],
+        16 => &[2, 6],
+        19 => &[7],
+        _ => return None,
+    };
+    candidates
+        .iter()
+        .copied()
+        .find(|&i| CLIENT_FIELDS[i].as_bytes() == name)
+}
 
 /// Where a proxy step sends its requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -610,5 +645,27 @@ impl Plan {
         let spec = self.listeners.iter().find(|l| l.key == *listener)?;
         let id = spec.hosts.lookup(host)?;
         Some((id, &self.sites[id.0 as usize]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CLIENT_FIELDS, client_field};
+
+    #[test]
+    fn every_client_field_is_found_by_its_name_and_no_other_name_is() {
+        for (i, name) in CLIENT_FIELDS.iter().enumerate() {
+            assert_eq!(client_field(name.as_bytes()), Some(i), "{name}");
+        }
+        for name in [
+            "x-forwarded-for",
+            "user-agent",
+            "x-real-ipx",
+            "forwarde",
+            "fastly-client-iq",
+            "",
+        ] {
+            assert_eq!(client_field(name.as_bytes()), None, "{name}");
+        }
     }
 }

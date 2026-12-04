@@ -235,16 +235,6 @@ pub(crate) enum Known {
     XForwardedFor,
     XForwardedProto,
     XForwardedHost,
-    XRealIp,
-    CfConnectingIp,
-    TrueClientIp,
-    XClientIp,
-    ClientIp,
-    FastlyClientIp,
-    XClusterClientIp,
-    XForwarded,
-    ForwardedFor,
-    Forwarded,
     Other,
 }
 
@@ -284,16 +274,6 @@ impl Known {
             b"x-forwarded-for" => Known::XForwardedFor,
             b"x-forwarded-proto" => Known::XForwardedProto,
             b"x-forwarded-host" => Known::XForwardedHost,
-            b"x-real-ip" => Known::XRealIp,
-            b"cf-connecting-ip" => Known::CfConnectingIp,
-            b"true-client-ip" => Known::TrueClientIp,
-            b"x-client-ip" => Known::XClientIp,
-            b"client-ip" => Known::ClientIp,
-            b"fastly-client-ip" => Known::FastlyClientIp,
-            b"x-cluster-client-ip" => Known::XClusterClientIp,
-            b"x-forwarded" => Known::XForwarded,
-            b"forwarded-for" => Known::ForwardedFor,
-            b"forwarded" => Known::Forwarded,
             _ => Known::Other,
         }
     }
@@ -347,16 +327,6 @@ impl Known {
             Known::XForwardedFor => b"x-forwarded-for",
             Known::XForwardedProto => b"x-forwarded-proto",
             Known::XForwardedHost => b"x-forwarded-host",
-            Known::XRealIp => b"x-real-ip",
-            Known::CfConnectingIp => b"cf-connecting-ip",
-            Known::TrueClientIp => b"true-client-ip",
-            Known::XClientIp => b"x-client-ip",
-            Known::ClientIp => b"client-ip",
-            Known::FastlyClientIp => b"fastly-client-ip",
-            Known::XClusterClientIp => b"x-cluster-client-ip",
-            Known::XForwarded => b"x-forwarded",
-            Known::ForwardedFor => b"forwarded-for",
-            Known::Forwarded => b"forwarded",
             Known::Other => b"",
         }
     }
@@ -384,28 +354,6 @@ impl Known {
                 | Known::Connection
                 | Known::ContentEncoding
         )
-    }
-}
-
-/// A set of [`Known`] tags, one bit each.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct KnownSet(u64);
-
-const _: () = assert!((Known::Other as u8) < 64, "a KnownSet holds 64 tags");
-
-impl KnownSet {
-    pub const fn of(tags: &[Known]) -> KnownSet {
-        let mut bits = 0;
-        let mut i = 0;
-        while i < tags.len() {
-            bits |= 1 << tags[i] as u8;
-            i += 1;
-        }
-        KnownSet(bits)
-    }
-
-    pub fn contains(self, tag: Known) -> bool {
-        self.0 & (1 << tag as u8) != 0
     }
 }
 
@@ -501,6 +449,26 @@ impl Fields {
         Span::new(start, self.buf.len())
     }
 
+    /// Writes a value into the buffer for [`Fields::append_span`], so several fields can
+    /// share one copy of it.
+    pub fn write_value(&mut self, write: impl FnOnce(&mut Vec<u8>)) -> Span {
+        let start = self.buf.len();
+        write(&mut self.buf);
+        Span::new(start, self.buf.len())
+    }
+
+    /// Appends a field named `name` (lowercase, tagged `tag`) whose value is a span of the
+    /// buffer.
+    pub fn append_span(&mut self, name: &[u8], tag: Known, value: Span) {
+        let name = self.copy(name);
+        self.table.push(Field {
+            name,
+            value,
+            tag,
+            live: true,
+        });
+    }
+
     /// Appends a field with a wire name of any case (lowercased here) and tags it.
     pub fn push(&mut self, name: &[u8], value: &[u8]) {
         let start = self.buf.len();
@@ -523,11 +491,6 @@ impl Fields {
             .iter()
             .find(|f| f.live && f.tag == tag)
             .map(|f| f.value.get(&self.buf))
-    }
-
-    /// Whether a live field carries a tag of `tags`.
-    pub fn any_of(&self, tags: KnownSet) -> bool {
-        self.table.iter().any(|f| f.live && tags.contains(f.tag))
     }
 
     /// Values of every live field with this tag.
@@ -920,6 +883,10 @@ impl RequestHead {
     }
     pub fn host(&self) -> &[u8] {
         self.host.get(&self.fields.buf)
+    }
+    /// Where [`RequestHead::host`] lies in the fields' buffer.
+    pub fn host_span(&self) -> Span {
+        self.host
     }
     pub fn method_bytes(&self) -> &[u8] {
         self.method_span.get(&self.fields.buf)
