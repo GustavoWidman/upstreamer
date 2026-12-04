@@ -42,7 +42,7 @@ socket.
 | RFC 9110 §11.7.1, §11.7.2: Proxy-Authenticate and Proxy-Authorization are for the proxy that asked; "A proxy MAY relay the credentials" | MAY | not applicable | upstreamer never asks for proxy credentials, so both pass as end-to-end fields. |
 | RFC 9113 §8.2.2: an HTTP/2 request with connection-specific fields "MUST be treated as malformed"; `te` only as `trailers`. RFC 9113 §10.3: "MUST validate fields ... before translating" | MUST | covered | `h2spec::h2spec_passes_on_a_local_route_and_a_proxied_route` runs h2spec's §8.1.2 cases against a proxied route, required in CI; `lib::proto::h2::tests::malformed_requests_are_reset_and_the_connection_goes_on` |
 | RFC 9114 §4.2: an HTTP/3 request with connection-specific fields "MUST be treated as malformed"; §4.1.2: an intermediary "MUST NOT forward a malformed request" | MUST | fixed | [#35](https://github.com/GustavoWidman/upstreamer/pull/35): the stream is reset with H3_MESSAGE_ERROR and nothing reaches the origin, nor a field `connection` names. `e2e_h3::malformed_requests_are_reset_with_h3_message_error` |
-| RFC 9113 §8.2.2, RFC 9114 §4.2: an intermediary translating to HTTP/2 or HTTP/3 "MUST remove connection-specific header fields" | MUST | covered | `conformance_proxy::fields_for_one_hop_do_not_reach_http2_and_http3_clients` |
+| RFC 9113 §8.2.2, RFC 9114 §4.2: an intermediary translating to HTTP/2 or HTTP/3 "MUST remove connection-specific header fields" | MUST | covered | `conformance_proxy::fields_for_one_hop_do_not_reach_http2_and_http3_clients`; in a 103 passed on, `conformance_proxy::a_103_passed_on_loses_the_fields_for_one_hop` |
 
 ## Fields that pass
 
@@ -106,9 +106,11 @@ socket.
 
 | Requirement | Level | Status | Evidence |
 |---|---|---|---|
-| RFC 9110 §15.2: "A proxy MUST forward 1xx responses unless the proxy itself requested the generation of the 1xx response" | MUST (proxy) | deviation | upstreamer drops an origin's 1xx other than 101, 103 Early Hints included, and passes the final response. A gateway answers as the origin server, which need not send 1xx, and as a client "MAY ignore unexpected 1xx responses". Forwarding 103 would need interim heads in the HTTP/1.1, HTTP/2 and HTTP/3 writers. `conformance_proxy::an_origins_early_hints_are_not_forwarded` |
-| RFC 9110 §15.2: "A client MUST be able to parse one or more 1xx responses received prior to a final response" | MUST | covered | `conformance_proxy::an_origins_early_hints_are_not_forwarded` |
-| RFC 9110 §15.2: "a server MUST NOT send a 1xx response to an HTTP/1.0 client" | MUST | covered | No 1xx is forwarded, and 100 Continue answers only an HTTP/1.1 expectation: `lib::proto::h1::codec::tests::expect_continue` |
+| RFC 9110 §15.2: "A proxy MUST forward 1xx responses unless the proxy itself requested the generation of the 1xx response", for 103 Early Hints (RFC 8297) | MUST (proxy) | fixed | [#87](https://github.com/GustavoWidman/upstreamer/pull/87): an origin's 103 was dropped. A proxy step with `earlyHints` passes it on to an HTTP/2 or HTTP/3 client as it arrives, a HEADERS frame ahead of the final response (RFC 9113 §8.1, RFC 9114 §4.1). The step's default, off, drops it, as a gateway may (below). A request passes on at most 8, each with a field section within `limits.maxHeadBytes`. The others are dropped and counted in `upstreamer_upstream_early_hints_dropped_total`, and a 103 after the final response is no response. `conformance_proxy::a_step_with_early_hints_passes_a_103_on_before_the_final_response`, `conformance_proxy::early_hints_are_not_passed_on_by_default`, `conformance_proxy::a_request_passes_on_eight_103s_each_within_max_head_bytes`, `conformance_proxy::a_103_after_the_final_response_is_dropped` |
+| RFC 8297 §3: "a server might refrain from sending Early Hints over HTTP/1.1 ... and instead only send them to clients using HTTP/2 or HTTP/3" | none | covered | An HTTP/1.1 client gets no 103, whatever `earlyHints` says: some mishandle 1xx, and browsers act on early hints over HTTP/2 and HTTP/3 only. `conformance_proxy::an_http11_client_gets_no_103` |
+| RFC 9110 §15.2, the same, for the other 1xx | MUST (proxy) | deviation | upstreamer drops an origin's 1xx other than 101 and 103, and passes the final response. A gateway answers as the origin server, which need not send 1xx, and as a client "MAY ignore unexpected 1xx responses". |
+| RFC 9110 §15.2: "A client MUST be able to parse one or more 1xx responses received prior to a final response" | MUST | covered | `conformance_proxy::an_origins_early_hints_are_not_forwarded`, `conformance_proxy::a_request_passes_on_eight_103s_each_within_max_head_bytes` |
+| RFC 9110 §15.2: "a server MUST NOT send a 1xx response to an HTTP/1.0 client" | MUST | covered | No 1xx is forwarded to an HTTP/1.x client, and 100 Continue answers only an HTTP/1.1 expectation: `lib::proto::h1::codec::tests::expect_continue`, `conformance_proxy::an_http11_client_gets_no_103` |
 
 ## Upgrade and WebSocket
 
@@ -188,8 +190,3 @@ socket.
 |---|---|---|---|
 | RFC 9112 §9.3: "A proxy server MUST NOT maintain a persistent connection with an HTTP/1.0 client" | MUST (proxy) | not applicable | The rule guards a client's chosen proxy against HTTP/1.0 Keep-Alive forwarded blindly. upstreamer keeps an HTTP/1.0 connection only when the client asks with `Connection: keep-alive`, and never forwards Keep-Alive. |
 | RFC 9113 §8.3.1: "An intermediary that forwards a request over HTTP/2 MUST construct an ":authority"" | MUST | not applicable | Origins are HTTP/1.1. |
-
-## Open
-
-- An origin's 103 Early Hints is dropped (above, a deviation the RFCs allow a gateway). Caddy
-  forwards it. Forwarding needs interim heads in the HTTP/1.1, HTTP/2 and HTTP/3 writers.
