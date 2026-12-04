@@ -660,7 +660,9 @@ def markdown(results: Results, plans: list[Plan], header: str) -> str:
                   f"| {SIZE.title}{' ⚠️' if flagged else ''} | {base.size:,} | {head.size:,} | {change} |", ""]
     else:
         lines += ["", "| | PR |", "|---|--:|", f"| {SIZE.title} | {head.size:,} |", ""]
-    lines += tables
+    # Folded: they run to about a hundred lines, and with main to compare against, the line
+    # above already names whatever moved.
+    lines += ["<details><summary>Every scenario</summary>", "", *tables, "</details>"]
     return "\n".join(lines) + "\n"
 
 
