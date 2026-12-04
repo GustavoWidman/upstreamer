@@ -101,14 +101,17 @@ in
             body, seen = out.rsplit("\n", 1)
             assert seen == version, f"{flag}: answered over HTTP/{seen}"
             assert body == "backend GET /v?q=1", f"{flag}: {body}"
-        alt_svc = curl(f"--http2 -D - -o /dev/null {url}/").lower()
-        assert 'alt-svc: h3=":443"' in alt_svc, alt_svc
+        head = curl(f"--http2 -D - -o /dev/null {url}/").lower()
+        assert 'alt-svc: h3=":443"' in head, head
+        assert "strict-transport-security: max-age=31536000\r\n" in head, head
 
     with subtest("plain HTTP is redirected to HTTPS"):
         out = client.succeed(
             "curl -s -o /dev/null -w '%{http_code} %{redirect_url}' 'http://${host}/a/b?c=d'"
         )
         assert out == "308 https://${host}/a/b?c=d", out
+        head = client.succeed("curl -s -D - -o /dev/null 'http://${host}/'").lower()
+        assert "strict-transport-security" not in head, head
 
     with subtest("metrics: the exposition answers on loopback and Prometheus scrapes it"):
         server.wait_for_unit("prometheus.service")
