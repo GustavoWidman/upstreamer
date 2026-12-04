@@ -312,6 +312,7 @@ object:
 | `health` | see below | `passive` and `active` health checks |
 | `tlsSkipVerify` | `false` | do not verify the origin's certificate |
 | `earlyHints` | `false` | pass the origin's 103 Early Hints on to HTTP/2 and HTTP/3 clients, see below |
+| `clientAddressHeaders` | `true` | set `X-Real-IP` and replace the other client address fields a request carries, see below |
 | `headers` | see below | request header edits for the origin |
 | `timeouts` | see below | `dial`, `responseHeader`, `idle`, `tunnelIdle` |
 
@@ -319,6 +320,21 @@ The client's `Host` passes through. The proxy sets `X-Forwarded-For` (`{remote_h
 [trusted proxies](#trusted-proxies), the chain the trusted peer sent, then the peer),
 `X-Forwarded-Proto` and `X-Forwarded-Host`, unless `headers` names the field. WebSocket and other
 upgrades, streamed bodies and server-sent events pass through.
+
+An origin can read the client's address from any field it likes, so the proxy makes sure none
+of them holds one the client chose:
+
+- `X-Real-IP` is set to `{remote_host}` on every request;
+- `CF-Connecting-IP`, `True-Client-IP`, `X-Client-IP`, `Client-IP`, `Fastly-Client-IP`,
+  `X-Cluster-Client-IP`, `X-Forwarded` and `Forwarded-For` become `{remote_host}` when the
+  request carries them, and are not added when it does not;
+- `Forwarded` (RFC 7239) is removed.
+
+`{remote_host}` is the peer, or the client a [trusted proxy](#trusted-proxies) forwarded, so
+behind Cloudflare an origin still reads the `CF-Connecting-IP` Cloudflare sent. A field that
+`headers` names takes that edit instead. `clientAddressHeaders = false` turns all three off,
+for an origin behind upstreamer that must see these fields as the client sent them;
+`X-Forwarded-*` stay set either way.
 
 An origin's interim (1xx) responses are dropped, and the final response is passed on. With
 `earlyHints`, each 103 Early Hints the origin sends ahead of its final response goes on to an

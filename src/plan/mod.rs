@@ -25,7 +25,7 @@ pub(crate) use host::HostIndex;
 pub(crate) use template::Template;
 
 use crate::encode::{Encoding, EncodingSet};
-use crate::msg::{HeaderName, Status};
+use crate::msg::{HeaderName, Known, KnownSet, Status};
 use smallvec::SmallVec;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -334,7 +334,24 @@ pub(crate) struct ProxyPlan {
     pub tunnel_idle: Option<Duration>,
     /// Pass the origin's 103 Early Hints on to HTTP/2 and HTTP/3 clients.
     pub early_hints: bool,
+    /// Fields whose value, when the request carries them, becomes the client's address before
+    /// `headers` apply: [`CLIENT_ADDRESS_FIELDS`], or none when the step turns them off.
+    pub client_fields: KnownSet,
 }
+
+/// Fields that name the client's address and that origins or their libraries read before
+/// `X-Real-IP` (or without reading it): a client must not choose their value. A proxy step
+/// replaces each one the request carries; it adds none of them.
+pub(crate) const CLIENT_ADDRESS_FIELDS: [Known; 8] = [
+    Known::CfConnectingIp,
+    Known::TrueClientIp,
+    Known::XClientIp,
+    Known::ClientIp,
+    Known::FastlyClientIp,
+    Known::XClusterClientIp,
+    Known::XForwarded,
+    Known::ForwardedFor,
+];
 
 /// Where a proxy step sends its requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

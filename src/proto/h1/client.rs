@@ -3,15 +3,17 @@
 
 use crate::exchange::Exchange;
 use crate::msg::Known;
-use crate::plan::ProxyPlan;
+use crate::plan::template::write_ip;
+use crate::plan::{CLIENT_ADDRESS_FIELDS, ProxyPlan};
 use crate::proto::h1::codec::{self, OutFraming};
 use std::io::Write;
 
 /// Writes the upstream request head into `ex.out`, replacing what was there:
 /// - the request's fields are edited first: a TRACE or OPTIONS request's Max-Forwards becomes
 ///   the value received less one, or `u64::MAX` when that is less (RFC 9110 §7.6.2), then the
-///   proxy plan's header ops apply (the defaults X-Forwarded-For/-Proto/-Host, then the
-///   config's), values expanded from templates;
+///   client address fields the request carries take the client's address, then the proxy
+///   plan's header ops apply (the defaults X-Forwarded-For/-Proto/-Host, X-Real-IP and
+///   Forwarded, then the config's), values expanded from templates;
 /// - request line: method, `RequestHead::write_upstream_target`, `HTTP/1.1`;
 /// - every live field except hop-by-hop ones, those named in `Connection`, and `Expect`;
 /// - framing, and `Connection: upgrade` + `Upgrade` copied when the client asked to upgrade.
@@ -30,6 +32,15 @@ pub(crate) fn write_request_head(
         write!(free, "{left}").expect("a u64 has at most 20 digits");
         let len = 20 - free.len();
         ex.req.fields.set_known(Known::MaxForwards, &digits[..len]);
+    }
+    if ex.req.fields.any_of(proxy.client_fields) {
+        let client = ex.client;
+        let addr = ex.arena.build(|out| write_ip(out, client));
+        for tag in CLIENT_ADDRESS_FIELDS {
+            if proxy.client_fields.contains(tag) && ex.req.fields.get(tag).is_some() {
+                ex.req.fields.set_known(tag, ex.arena.get(addr));
+            }
+        }
     }
     for op in proxy.headers.iter() {
         match &op.value {
