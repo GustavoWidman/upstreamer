@@ -120,6 +120,36 @@ fn an_untrusted_peers_headers_change_nothing() {
     }
 }
 
+/// The client address fields an origin reads all name the client a trusted peer vouched
+/// for, and the peer itself when it is not trusted.
+#[test]
+fn client_address_fields_name_the_client_a_trusted_peer_vouched_for() {
+    let origin = echo();
+    let sent = [
+        ("CF-Connecting-IP", "198.51.100.23"),
+        ("True-Client-IP", "192.0.2.4"),
+        ("X-Real-IP", "192.0.2.1"),
+    ];
+    for (from, client) in [
+        ("127.0.0.0/8", "198.51.100.23"),
+        ("10.0.0.0/8", "127.0.0.1"),
+    ] {
+        let proxy = proxy(&origin, &[from], "CF-Connecting-IP");
+        let mut request = String::from("GET / HTTP/1.1\r\nHost: test\r\n");
+        for (name, value) in sent {
+            request.push_str(&format!("{name}: {value}\r\n"));
+        }
+        let head = proxy.client().roundtrip(&(request + "\r\n")).text();
+        for (name, _) in sent {
+            assert_eq!(
+                support::header(&head, name),
+                Some(client),
+                "{from}, {name}:\n{head}"
+            );
+        }
+    }
+}
+
 #[test]
 fn x_forwarded_for_gives_its_rightmost_untrusted_address() {
     let origin = echo();
