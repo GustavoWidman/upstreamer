@@ -34,6 +34,24 @@ const PENDING: &[(&str, &str)] = &[(
     "the proxy's session tickets allow no early data, so no client can send 0-RTT",
 )];
 
+/// Cases h3spec's own client fails now and then against a correct server, each with why. One
+/// that fails runs again on its own, up to [`RERUNS`] times, and fails the test only if it
+/// fails every time.
+const UNRELIABLE: &[(&str, &str)] = &[(
+    "MUST ignore a frame of unknown type, however long [HTTP/3 7.2.8]",
+    "quinn updates the 1-RTT keys once it has sent a random 10 to 1000 packets, as RFC 9001 \
+     section 6 lets it. Once h3spec's client (quic 0.3.22) follows the update, it protects \
+     every packet header with the mask of its last packet under the old AES-GCM keys, so the \
+     proxy can read nothing more from it. Only this case has the client still sending, its \
+     40,000-octet frame and then the request, after the proxy's tenth packet, and it times \
+     out when quinn draws an update that early",
+)];
+
+/// How many times an [`UNRELIABLE`] case runs again: quinn draws an update early enough in
+/// about one run in 180 (14 of 2,550 on macOS), so three failures in a row come about once
+/// in six million runs.
+const RERUNS: usize = 2;
+
 /// h3spec waits this long for each expected error before it fails the case.
 const CASE_TIMEOUT_MS: &str = "3000";
 
@@ -131,33 +149,32 @@ Failures:
     );
 }
 
-/// Runs every h3spec case against `localhost` on `port` and returns the report's cases.
-fn run(h3spec: &str, port: u16) -> Vec<Case> {
+/// Runs h3spec against `localhost` on `port`, every case or those `args` select, and returns
+/// its report.
+fn run(h3spec: &str, port: u16, args: &[&str]) -> String {
     let output = Command::new(h3spec)
         .args(["localhost", &port.to_string()])
         .args(["--no-validate", "--timeout", CASE_TIMEOUT_MS])
+        .args(args)
         .output()
         .expect("h3spec starts");
-    let log = String::from_utf8_lossy(&output.stdout);
-    let cases = cases(&log);
-    for section in ["QUIC servers", "HTTP/3 servers"] {
-        assert!(
-            log.lines().any(|line| line == section),
-            "h3spec ran no case of {section:?}:\n{log}"
-        );
-    }
-    let failed = cases.iter().any(|c| c.outcome == Outcome::Failed);
+    let log = String::from_utf8_lossy(&output.stdout).into_owned();
+    let failed = cases(&log).iter().any(|c| c.outcome == Outcome::Failed);
     assert_eq!(
         output.status.success(),
         !failed,
         "h3spec's exit status and report disagree:\n{log}"
     );
-    cases
+    log
+}
+
+/// Whether `list` names the case titled `title`.
+fn listed(list: &[(&str, &str)], title: &str) -> bool {
+    list.iter().any(|(t, _)| *t == title)
 }
 
 /// The cases whose outcome differs from [`EXCLUDED`] and [`PENDING`].
 fn unexpected(cases: &[Case]) -> Vec<String> {
-    let listed = |list: &[(&str, &str)], title: &str| list.iter().any(|(t, _)| *t == title);
     let mut found: Vec<_> = cases
         .iter()
         .filter_map(|c| {
@@ -175,6 +192,7 @@ fn unexpected(cases: &[Case]) -> Vec<String> {
         EXCLUDED
             .iter()
             .chain(PENDING)
+            .chain(UNRELIABLE)
             .filter(|(title, _)| !cases.iter().any(|c| c.title == *title))
             .map(|(title, _)| format!("listed, and h3spec has no such case: {title}")),
     );
@@ -225,7 +243,29 @@ fn h3spec_passes() {
         "routes": [{ "respond": { "body": "h3spec" } }],
     }]);
     let _proxy = Proxy::start(sites);
-    let cases = run(&h3spec, port.addr.port());
-    let problems = unexpected(&cases);
+    let report = run(&h3spec, port.addr.port(), &[]);
+    for section in ["QUIC servers", "HTTP/3 servers"] {
+        assert!(
+            report.lines().any(|line| line == section),
+            "h3spec ran no case of {section:?}:\n{report}"
+        );
+    }
+    let mut found = cases(&report);
+    for case in found
+        .iter_mut()
+        .filter(|c| c.outcome == Outcome::Failed && listed(UNRELIABLE, &c.title))
+    {
+        let passed = (0..RERUNS).any(|_| {
+            eprintln!("h3spec failed {:?}; running it again", case.title);
+            let report = run(&h3spec, port.addr.port(), &["--match", &case.title]);
+            cases(&report)
+                .iter()
+                .any(|c| c.title == case.title && c.outcome == Outcome::Passed)
+        });
+        if passed {
+            case.outcome = Outcome::Passed;
+        }
+    }
+    let problems = unexpected(&found);
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
