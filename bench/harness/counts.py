@@ -48,6 +48,9 @@ READY_TIMEOUT_S = 180
 # follows the timing of the client, the proxy and the origin; the median of three pairs keeps
 # one unlucky pair out.
 PAIRS = 3
+# The traced runs go at full speed, so they take TRACED times the requests cachegrind does: a
+# QUIC acknowledgement or a short read more or less then moves the count per request less.
+TRACED = 5
 # aws-lc's CPU jitter entropy source runs its sampling loop until the clock has jittered enough,
 # so how many instructions it takes follows the host, not the request: its functions are left
 # out of the instruction count.
@@ -445,8 +448,9 @@ def _instructions(path: Path) -> int:
 
 def traced(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> dict:
     """Allocations, bytes and syscalls per request (with each syscall's own count): the
-    counters over a connection of 2N requests less those over one of N, taken PAIRS times in
-    one proxy process, median of the pairs."""
+    counters over a connection of 2N requests less those over one of N, N being TRACED times
+    the plan's, taken PAIRS times in one proxy process, median of the pairs."""
+    n = TRACED * plan.n
     proxy = Proxy(binary, plan, assets, run_dir)
     try:
         _ready(plan, proxy, run_dir)
@@ -454,7 +458,7 @@ def traced(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> dict:
         _h2load(plan, plan.warm, run_dir, assets)
         marks = [tracer.mark()]
         for _ in range(PAIRS):
-            for requests in (plan.n, 2 * plan.n):
+            for requests in (n, 2 * n):
                 _h2load(plan, requests, run_dir, assets)
                 marks.append(tracer.mark())
     finally:
@@ -468,7 +472,7 @@ def traced(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> dict:
         # (c - b) - (b - a): one 2N window less one N window.
         def per(key: str, sub: dict | None = None) -> float:
             get = (lambda m: m["syscalls"].get(sub, 0)) if sub is not None else (lambda m: m.get(key, 0))
-            return (get(c) - 2 * get(b) + get(a)) / plan.n
+            return (get(c) - 2 * get(b) + get(a)) / n
 
         calls = {names.get(k, str(k)): per("syscalls", k) for k in set(c["syscalls"])}
         pairs.append({
