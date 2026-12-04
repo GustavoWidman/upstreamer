@@ -131,6 +131,144 @@ fn end_to_end_request_fields_pass_in_order() {
     assert_eq!(values(&seen, "authorization"), ["Bearer abc.def"], "{seen}");
 }
 
+/// Fields that name the client's address, as a client could forge them. CF-Connecting-IP
+/// comes twice.
+const FORGED: [(&str, &str); 11] = [
+    ("x-real-ip", "192.0.2.1"),
+    ("cf-connecting-ip", "192.0.2.2"),
+    ("cf-connecting-ip", "192.0.2.3"),
+    ("true-client-ip", "192.0.2.4"),
+    ("x-client-ip", "192.0.2.5"),
+    ("client-ip", "192.0.2.6"),
+    ("fastly-client-ip", "192.0.2.7"),
+    ("x-cluster-client-ip", "192.0.2.8"),
+    ("x-forwarded", "192.0.2.9"),
+    ("forwarded-for", "192.0.2.10"),
+    ("forwarded", "for=192.0.2.11;proto=https"),
+];
+
+/// The client address fields other than X-Real-IP and Forwarded.
+const REPLACED: [&str; 8] = [
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-client-ip",
+    "client-ip",
+    "fastly-client-ip",
+    "x-cluster-client-ip",
+    "x-forwarded",
+    "forwarded-for",
+];
+
+/// The request head an HTTP/1.1 client sends for `/`, with `fields`.
+fn request_with(fields: &[(&str, &str)]) -> String {
+    let mut request = String::from("GET / HTTP/1.1\r\nHost: test\r\n");
+    for (name, value) in fields {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request + "\r\n"
+}
+
+/// What the origin read for a request carrying `fields`, sent over HTTP/1.1, HTTP/2 and
+/// HTTP/3 in turn to a site whose only route is `proxy`.
+async fn seen_over_each_protocol(proxy: Value, fields: &[(&str, &str)]) -> [String; 3] {
+    let port = reserve_udp();
+    let _tls = Proxy::start(tls_site(port.addr, json!([{ "proxy": proxy.clone() }])));
+    let plain = Proxy::start(site(json!([{ "proxy": proxy }])));
+    let over_h1 = plain.client().roundtrip(&request_with(fields)).text();
+    let request = |uri: String| {
+        let mut request = http::Request::get(uri);
+        for (name, value) in fields {
+            request = request.header(*name, *value);
+        }
+        request.body(()).unwrap()
+    };
+    let mut h2 = H2::connect(port.addr, HOST).await.unwrap();
+    let over_h2 = h2.fetch(request(h2.uri("/"))).await.unwrap().text();
+    let mut h3 = H3::connect(port.addr, HOST).await.unwrap();
+    let over_h3 = h3.fetch(request(h3.uri("/"))).await.unwrap().text();
+    [over_h1, over_h2, over_h3]
+}
+
+/// A client cannot choose the address an origin reads: X-Real-IP and every other client
+/// address field it sends reach the origin as the client's address, one field each, and
+/// RFC 7239 §4 lets the gateway remove Forwarded, which it does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forged_client_address_fields_reach_the_origin_as_the_clients_address() {
+    let origin = echo();
+    let seen = seen_over_each_protocol(json!(origin.url()), &FORGED).await;
+    for seen in &seen {
+        assert_eq!(values(seen, "x-real-ip"), ["127.0.0.1"], "{seen}");
+        for name in REPLACED {
+            assert_eq!(values(seen, name), ["127.0.0.1"], "{name}:\n{seen}");
+        }
+        assert!(values(seen, "forwarded").is_empty(), "{seen}");
+    }
+}
+
+/// X-Real-IP is always set; the other client address fields are replaced, never added.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_x_real_ip_is_added_to_a_request_without_client_address_fields() {
+    let origin = echo();
+    let seen = seen_over_each_protocol(json!(origin.url()), &[]).await;
+    for seen in &seen {
+        assert_eq!(values(seen, "x-real-ip"), ["127.0.0.1"], "{seen}");
+        for name in REPLACED.into_iter().chain(["forwarded"]) {
+            assert!(values(seen, name).is_empty(), "{name}:\n{seen}");
+        }
+    }
+}
+
+/// A client address field the step's `headers` names takes that edit, whatever the client
+/// sent; the fields it does not name are still replaced.
+#[test]
+fn a_steps_headers_override_the_client_address_fields() {
+    let origin = echo();
+    let proxy = Proxy::start(site(json!([{ "proxy": {
+        "to": origin.url(),
+        "headers": {
+            "X-Real-IP": "{peer_host}:{remote_port}",
+            "cf-connecting-ip": "set",
+            "True-Client-IP": null,
+            "Forwarded": "for=edge",
+        },
+    } }])));
+    let seen = proxy.client().roundtrip(&request_with(&FORGED)).text();
+    let port = values(&seen, "x-real-ip")[0]
+        .strip_prefix("127.0.0.1:")
+        .unwrap_or_else(|| panic!("{seen}"));
+    assert!(port.parse::<u16>().is_ok(), "{seen}");
+    assert_eq!(values(&seen, "cf-connecting-ip"), ["set"], "{seen}");
+    assert!(values(&seen, "true-client-ip").is_empty(), "{seen}");
+    assert_eq!(values(&seen, "forwarded"), ["for=edge"], "{seen}");
+    assert_eq!(values(&seen, "x-client-ip"), ["127.0.0.1"], "{seen}");
+}
+
+/// `clientAddressHeaders = false` leaves the client address fields as the client sent them
+/// and adds no X-Real-IP; X-Forwarded-For is still the gateway's.
+#[test]
+fn client_address_headers_off_passes_the_clients_fields_unchanged() {
+    let origin = echo();
+    let proxy = Proxy::start(site(json!([{ "proxy": {
+        "to": origin.url(),
+        "clientAddressHeaders": false,
+    } }])));
+    let mut client = proxy.client();
+    let seen = client.roundtrip(&request_with(&FORGED)).text();
+    let mut forged: Vec<(&str, Vec<&str>)> = Vec::new();
+    for (name, value) in FORGED {
+        match forged.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, values)) => values.push(value),
+            None => forged.push((name, vec![value])),
+        }
+    }
+    for (name, sent) in forged {
+        assert_eq!(values(&seen, name), sent, "{name}:\n{seen}");
+    }
+    assert_eq!(values(&seen, "x-forwarded-for"), ["127.0.0.1"], "{seen}");
+    let seen = client.roundtrip(&request_with(&[])).text();
+    assert!(values(&seen, "x-real-ip").is_empty(), "{seen}");
+}
+
 /// An origin's answer that carries fields for its own hop: the Connection it names, the
 /// fields known to be for one hop, and end-to-end fields that must pass unchanged.
 const HOP_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\
