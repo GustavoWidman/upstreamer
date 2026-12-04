@@ -1,0 +1,635 @@
+"""What one request costs the proxy, in counts that do not depend on how fast or busy the host
+is: instructions executed, heap allocations, bytes allocated and syscalls, for two upstreamer
+binaries side by side.
+
+    bench-counts counts --base <main>/bin/upstreamer --head <pr>/bin/upstreamer
+
+Every scenario drives the proxy with one client on one connection, one request at a time, so
+the proxy does the same work in the same order on every run. A request's cost is marginal: a
+connection with N requests is measured against a connection with 2N, both after the same
+warm-up, so startup, config loading and the connection's own setup cancel and the difference
+divided by N is what one more request costs.
+
+- Instructions: the proxy under valgrind's cachegrind, once with N and once with 2N requests;
+  every instruction of every thread, libc and the TLS library's assembly included.
+- Allocations, bytes and syscalls: the proxy at full speed under bpftrace, with uprobes on
+  mimalloc's and glibc's allocation entry points (the Rust heap and the C library underneath
+  rustls) and the raw_syscalls tracepoint, read at a marker after the warm-up, after the N
+  connection and after the 2N connection. The marker is the harness's kill(pid, 0) on the
+  proxy, which the proxy itself never sees.
+- idle-tls: heap held per idle TLS connection, from the blocks allocated and not freed while
+  a few hundred TLS connections open, make one request each and sit idle.
+
+bpftrace needs root: the harness runs it through `sudo -n` unless it is root already.
+"""
+
+import argparse
+import json
+import os
+import re
+import signal
+import socket
+import statistics
+import subprocess
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from . import loadgen, upstreamer
+from . import topology as t
+from .runner import Assets, wait_port_free
+from .scenarios import LARGE, Scenario, lookup
+from .servers import Context
+from .tools import tool
+
+READY_TIMEOUT_S = 180
+# The marker reaches the proxy after its last response; this gives it time to see the
+# client's close and release the connection before the counters are read.
+SETTLE_S = 0.3
+
+
+@dataclass(frozen=True)
+class Plan:
+    """How a scenario drives the proxy: `warm` requests on a first connection, then `n` (and
+    `2n`) on a second. For idle-tls, `n` idle connections after `warm` opened and closed."""
+
+    scenario: Scenario
+    what: str
+    warm: int
+    n: int
+
+
+PLANS = {
+    p.scenario.name: p
+    for p in (
+        Plan(lookup("h1"), "HTTP/1.1 cleartext, keep-alive, 1 KiB response", 50, 200),
+        Plan(lookup("h1-tls"), "HTTP/1.1 over TLS 1.3, keep-alive, 1 KiB response", 50, 200),
+        Plan(lookup("h2-tls"), "HTTP/2 over TLS 1.3, one stream at a time, 1 KiB response", 50, 200),
+        Plan(lookup("h3"), "HTTP/3, one stream at a time, 1 KiB response", 50, 200),
+        Plan(lookup("tls-handshake"), "HTTP/1.1 over TLS 1.3, a new connection and full handshake per request", 5, 20),
+        Plan(lookup("static-h2"), "1 KiB static file over TLS 1.3 and HTTP/2", 50, 200),
+        Plan(lookup("large-response"), "HTTP/1.1 over TLS 1.3, keep-alive, 1 MiB response", 3, 10),
+        Plan(lookup("large-upload"), "HTTP/1.1 over TLS 1.3, keep-alive, 1 MiB POST body", 3, 10),
+        Plan(lookup("h1-all"), "h1 with round robin over two health-checked origins, a per-client rate limit on X-Forwarded-For, and metrics", 50, 200),
+        Plan(lookup("idle-tls"), "TLS keep-alive connections, one request each, then idle", 50, 500),
+    )
+}
+
+
+@dataclass(frozen=True)
+class Metric:
+    key: str
+    title: str
+    # A change is flagged when it exceeds both: `rel` of main's value and `floor` in the
+    # metric's own unit. bench/README.md gives the measured noise they come from.
+    rel: float
+    floor: float
+    digits: int = 1
+
+
+REQUEST_METRICS = (
+    Metric("instructions", "instructions", 0.01, 50, 0),
+    Metric("allocations", "heap allocations", 0.0, 0.5, 2),
+    Metric("bytes", "bytes allocated", 0.01, 16, 0),
+    Metric("syscalls", "syscalls", 0.0, 0.5, 2),
+)
+IDLE_METRICS = (
+    Metric("held", "heap bytes held", 0.01, 64, 0),
+    Metric("blocks", "heap blocks held", 0.0, 0.5, 2),
+)
+SIZE = Metric("size", "binary size, bytes", 0.0, 4096, 0)
+
+
+def metrics_of(plan: Plan) -> tuple[Metric, ...]:
+    return IDLE_METRICS if plan.scenario.idle else REQUEST_METRICS
+
+
+# ---------------------------------------------------------------------------------------------
+# Processes
+
+
+class Proxy:
+    """upstreamer with the harness's config for one scenario, one worker, optionally under a
+    wrapper (valgrind)."""
+
+    def __init__(self, binary: Path, plan: Plan, assets: Assets, run_dir: Path, wrapper: list[str] = ()):
+        run_dir.mkdir(parents=True, exist_ok=True)
+        ctx = Context(
+            run_dir=run_dir,
+            config=run_dir / "upstreamer.json",
+            workers=1,
+            cpus="0",
+            cert=assets.cert,
+            key=assets.key,
+            cert_and_key=assets.cert_and_key,
+            www=assets.www,
+            pkg=binary.parent.parent,
+            scenario=plan.scenario,
+        )
+        ctx.config.write_text(json.dumps(_quiet(upstreamer.config(ctx)), indent=2))
+        for port in (t.H1_PORT, t.TLS_PORT, t.STATIC_PORT, t.ADMIN_PORTS[0]):
+            wait_port_free(port)
+        self.log = run_dir / "proxy.log"
+        with self.log.open("wb") as out:
+            self.proc = subprocess.Popen(
+                [*wrapper, str(binary), "run", "--config", str(ctx.config)],
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+            )
+        self.pid = self.proc.pid
+
+    def stop(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.send_signal(signal.SIGTERM)
+            try:
+                self.proc.wait(READY_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+                raise RuntimeError(f"upstreamer did not stop on SIGTERM; see {self.log}")
+        if self.proc.returncode != 0:
+            raise RuntimeError(f"upstreamer exited {self.proc.returncode}; see {self.log}")
+
+
+def _quiet(config: dict) -> dict:
+    """Health probes run on a timer, so how many land in a window depends on how long the
+    window took, not on the requests in it: push them past any run."""
+    for site in config["sites"]:
+        for route in site["routes"]:
+            proxy = route.get("proxy")
+            if isinstance(proxy, dict) and "health" in proxy:
+                proxy["health"]["active"]["interval"] = "1h"
+    return config
+
+
+class Origin:
+    def __init__(self, run_dir: Path):
+        for port in (t.ORIGIN_PORT, t.ORIGIN_PORT2):
+            wait_port_free(port)
+        self.log = (run_dir / "origin.log").open("wb")
+        self.proc = subprocess.Popen(
+            [tool("origin").exe("bench-origin"), "--listen", f"{t.HOST}:{t.ORIGIN_PORT}",
+             "--listen", f"{t.HOST}:{t.ORIGIN_PORT2}", "--threads", "1"],
+            stdout=self.log,
+            stderr=subprocess.STDOUT,
+        )
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                socket.create_connection((t.HOST, t.ORIGIN_PORT), timeout=1).close()
+                return
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.05)
+
+    def stop(self) -> None:
+        self.proc.terminate()
+        self.proc.wait()
+
+
+class Tracer:
+    """bpftrace attached to one proxy process. Prints its counters each time the harness
+    marks the proxy; the counters only grow, so a window is the difference of two marks."""
+
+    def __init__(self, proxy: Proxy, binary: Path, run_dir: Path, idle: bool):
+        libc = _libc(proxy.pid)
+        script = run_dir / "trace.bt"
+        script.write_text((_IDLE if idle else _REQUESTS).replace("BIN", str(binary)).replace("LIBC", str(libc)))
+        sudo = [] if os.geteuid() == 0 else ["sudo", "-n"]
+        self.log = run_dir / "trace.out"
+        self.proc = subprocess.Popen(
+            [*sudo, tool("bpftrace").exe("bpftrace"), "-B", "line", str(script), str(proxy.pid)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env={**os.environ, "BPFTRACE_MAX_MAP_KEYS": "1000000"},
+        )
+        self.proxy = proxy
+        self.lines: list[str] = []
+        self.cond = threading.Condition()
+        threading.Thread(target=self._read, daemon=True).start()
+        self._wait(lambda: "READY" in self.lines, "bpftrace did not attach")
+
+    def _read(self) -> None:
+        with self.log.open("w") as log:
+            for line in self.proc.stdout:
+                log.write(line)
+                log.flush()
+                with self.cond:
+                    self.lines.append(line.rstrip("\n"))
+                    self.cond.notify_all()
+        with self.cond:
+            self.cond.notify_all()
+
+    def _wait(self, done, what: str) -> None:
+        with self.cond:
+            if not self.cond.wait_for(lambda: done() or self.proc.poll() is not None, timeout=60) or not done():
+                raise RuntimeError(f"{what}; see {self.log}")
+
+    def mark(self) -> dict:
+        """The counters now: {"allocations", "bytes", "syscalls": {number: count}} or, idle,
+        {"held", "blocks"}."""
+        time.sleep(SETTLE_S)
+        seen = self.lines.count("END")
+        os.kill(self.proxy.pid, 0)
+        self._wait(lambda: self.lines.count("END") > seen, "bpftrace printed no counters")
+        block = self.lines[_nth(self.lines, "MARK", seen) + 1 : _nth(self.lines, "END", seen)]
+        out: dict = {"syscalls": {}}
+        for line in block:
+            m = re.fullmatch(r"@(\w+)(?:\[(\d+)\])?: (-?\d+)", line.strip())
+            if not m:
+                continue
+            name, key, value = m.group(1), m.group(2), int(m.group(3))
+            if key is None:
+                out[name] = value
+            else:
+                out[name][int(key)] = value
+        return out
+
+    def stop(self) -> None:
+        try:
+            self.proc.wait(30)
+        except subprocess.TimeoutExpired:
+            subprocess.run([*(() if os.geteuid() == 0 else ("sudo", "-n")), "kill", "-INT", str(self.proc.pid)], check=False)
+            self.proc.wait(10)
+
+
+def _nth(lines: list[str], value: str, n: int) -> int:
+    return [i for i, line in enumerate(lines) if line == value][n]
+
+
+def _libc(pid: int) -> Path:
+    for line in Path(f"/proc/{pid}/maps").read_text().splitlines():
+        path = line.split()[-1]
+        if re.search(r"/libc\.so\.6$", path):
+            return Path(path)
+    raise RuntimeError(f"no libc.so.6 mapped into {pid}")
+
+
+# Each allocation entry point once per call, with the size it was asked for. The Rust heap is
+# mimalloc (GlobalAlloc maps to these three), the C code (aws-lc under rustls) uses glibc's.
+_ALLOCS = """
+uprobe:BIN:mi_malloc_aligned, uprobe:BIN:mi_zalloc_aligned, uprobe:LIBC:malloc
+/pid == $1/ { @allocations = count(); @bytes = sum(arg0); }
+uprobe:BIN:mi_realloc_aligned, uprobe:LIBC:realloc, uprobe:LIBC:aligned_alloc
+/pid == $1/ { @allocations = count(); @bytes = sum(arg1); }
+uprobe:LIBC:calloc /pid == $1/ { @allocations = count(); @bytes = sum(arg0 * arg1); }
+uprobe:LIBC:posix_memalign /pid == $1/ { @allocations = count(); @bytes = sum(arg2); }
+"""
+
+_REQUESTS = (
+    """
+BEGIN { printf("READY\\n"); }
+"""
+    + _ALLOCS
+    + """
+tracepoint:raw_syscalls:sys_enter /pid == $1/ { @syscalls[args.id] = count(); }
+tracepoint:syscalls:sys_enter_kill /args.pid == $1 && args.sig == 0/ {
+  printf("MARK\\n"); print(@allocations); print(@bytes); print(@syscalls); printf("END\\n");
+}
+tracepoint:sched:sched_process_exit /pid == $1 && tid == $1/ { exit(); }
+"""
+)
+
+# Live blocks: every block allocated after the first mark, until it is freed. A block
+# allocated before it and freed after is not counted either way.
+_IDLE = """
+BEGIN { printf("READY\\n"); }
+uprobe:BIN:mi_malloc_aligned, uprobe:BIN:mi_zalloc_aligned, uprobe:LIBC:malloc
+/pid == $1/ { @size[tid] = arg0; @old[tid] = 0; }
+uprobe:BIN:mi_realloc_aligned, uprobe:LIBC:realloc /pid == $1/ { @size[tid] = arg1; @old[tid] = arg0; }
+uprobe:LIBC:aligned_alloc /pid == $1/ { @size[tid] = arg1; @old[tid] = 0; }
+uprobe:LIBC:calloc /pid == $1/ { @size[tid] = arg0 * arg1; @old[tid] = 0; }
+uretprobe:BIN:mi_malloc_aligned, uretprobe:BIN:mi_zalloc_aligned, uretprobe:BIN:mi_realloc_aligned,
+uretprobe:LIBC:malloc, uretprobe:LIBC:realloc, uretprobe:LIBC:aligned_alloc, uretprobe:LIBC:calloc
+/pid == $1 && @on == 1/ {
+  $old = @old[tid];
+  if ($old != 0 && has_key(@live, $old)) { @held = @held - @live[$old]; @blocks = @blocks - 1; delete(@live, $old); }
+  if (retval != 0) { @live[retval] = @size[tid]; @held = @held + @size[tid]; @blocks = @blocks + 1; }
+}
+uprobe:BIN:mi_free, uprobe:LIBC:free /pid == $1 && @on == 1 && has_key(@live, arg0)/ {
+  @held = @held - @live[arg0]; @blocks = @blocks - 1; delete(@live, arg0);
+}
+tracepoint:syscalls:sys_enter_kill /args.pid == $1 && args.sig == 0/ {
+  printf("MARK\\n"); print(@held); print(@blocks); printf("END\\n"); @on = 1;
+}
+tracepoint:sched:sched_process_exit /pid == $1 && tid == $1/ { clear(@live); exit(); }
+"""
+
+
+# ---------------------------------------------------------------------------------------------
+# Load
+
+
+def _h2load(plan: Plan, requests: int, run_dir: Path, assets: Assets) -> None:
+    sc = plan.scenario
+    argv = [tool("h2load").exe("h2load"), "-n", str(requests), "-c", "1", "-m", "1", "-t", "1",
+            *loadgen.h2load_flags(sc)]
+    if sc.request_bytes:
+        argv += ["-d", str(_upload(assets))]
+    if sc.close_per_request:
+        argv += ["-H", "Connection: close"]
+    out = subprocess.run([*argv, loadgen.url(sc)], capture_output=True, text=True, cwd=run_dir, timeout=600).stdout
+    if f"{requests} succeeded" not in out or f"status codes: {requests} 2xx" not in out:
+        raise RuntimeError(f"h2load did not get {requests} 2xx:\n{out[-2000:]}")
+
+
+def _upload(assets: Assets) -> Path:
+    body = assets.www.parent / "upload"
+    if not body.exists():
+        body.write_bytes(b"u" * LARGE)
+    return body
+
+
+def _idle(plan: Plan, connections: int, hold: float, run_dir: Path) -> subprocess.Popen:
+    sc = plan.scenario
+    argv = [tool("python3").exe("python3"), "-m", "harness.idle_client", "--host", t.HOST,
+            "--port", str(loadgen.port(sc)), "--sni", loadgen.SNI, "--path", sc.path,
+            "--connections", str(connections), "--concurrency", "1", "--hold", str(hold)]
+    return subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=run_dir,
+                            env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)})
+
+
+def _ready(plan: Plan, proxy: Proxy, run_dir: Path) -> None:
+    deadline = time.monotonic() + READY_TIMEOUT_S
+    sc = plan.scenario
+    probe = [tool("h2load").exe("h2load"), "-n", "1", "-c", "1", *loadgen.h2load_flags(sc), loadgen.url(sc)]
+    while True:
+        if proxy.proc.poll() is not None:
+            raise RuntimeError(f"upstreamer exited {proxy.proc.returncode} before it answered; see {proxy.log}")
+        out = subprocess.run(probe, capture_output=True, text=True, cwd=run_dir, timeout=READY_TIMEOUT_S).stdout
+        if "status codes: 1 2xx" in out:
+            return
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"upstreamer did not answer {sc.name} within {READY_TIMEOUT_S}s:\n{out[-1000:]}")
+        time.sleep(0.5)
+
+
+# ---------------------------------------------------------------------------------------------
+# Measurements
+
+
+def instructions(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> float:
+    """Instructions per request: cachegrind's total over a run with 2N requests, less one with N."""
+    totals = []
+    for requests in (plan.n, 2 * plan.n):
+        out = run_dir / f"cachegrind-{requests}"
+        out.mkdir(parents=True, exist_ok=True)
+        valgrind = [tool("valgrind").exe("valgrind"), "--tool=cachegrind", "--cache-sim=no",
+                    f"--cachegrind-out-file={out / 'cachegrind.out'}", f"--log-file={out / 'valgrind.log'}"]
+        proxy = Proxy(binary, plan, assets, out, valgrind)
+        try:
+            _ready(plan, proxy, out)
+            _h2load(plan, plan.warm, out, assets)
+            _h2load(plan, requests, out, assets)
+        finally:
+            proxy.stop()
+        m = re.search(r"^summary: (\d+)", (out / "cachegrind.out").read_text(), re.M)
+        if not m:
+            raise RuntimeError(f"no cachegrind summary in {out}")
+        totals.append(int(m.group(1)))
+    return (totals[1] - totals[0]) / plan.n
+
+
+def traced(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> dict:
+    """Allocations, bytes and syscalls per request (with each syscall's own count), from the
+    counters after a connection of N requests and after one of 2N."""
+    proxy = Proxy(binary, plan, assets, run_dir)
+    try:
+        _ready(plan, proxy, run_dir)
+        tracer = Tracer(proxy, binary, run_dir, idle=False)
+        _h2load(plan, plan.warm, run_dir, assets)
+        marks = [tracer.mark()]
+        for requests in (plan.n, 2 * plan.n):
+            _h2load(plan, requests, run_dir, assets)
+            marks.append(tracer.mark())
+    finally:
+        proxy.stop()
+    tracer.stop()
+
+    def window(a: dict, b: dict) -> dict:
+        calls = {k: v - a["syscalls"].get(k, 0) for k, v in b["syscalls"].items()}
+        return {
+            "allocations": b.get("allocations", 0) - a.get("allocations", 0),
+            "bytes": b.get("bytes", 0) - a.get("bytes", 0),
+            "syscalls": calls,
+        }
+
+    w1, w2 = window(marks[0], marks[1]), window(marks[1], marks[2])
+    names = syscall_names()
+    per_call = {}
+    for k in set(w1["syscalls"]) | set(w2["syscalls"]):
+        d = (w2["syscalls"].get(k, 0) - w1["syscalls"].get(k, 0)) / plan.n
+        if d:
+            per_call[names.get(k, str(k))] = d
+    return {
+        "allocations": (w2["allocations"] - w1["allocations"]) / plan.n,
+        "bytes": (w2["bytes"] - w1["bytes"]) / plan.n,
+        "syscalls": sum(per_call.values()),
+        "by_syscall": per_call,
+    }
+
+
+def held(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> dict:
+    """Heap held per idle TLS connection: blocks allocated while N connections open and make
+    one request each, and still live once they sit idle, after `warm` connections did the same
+    and closed."""
+    proxy = Proxy(binary, plan, assets, run_dir)
+    try:
+        _ready(plan, proxy, run_dir)
+        tracer = Tracer(proxy, binary, run_dir, idle=True)
+        warm = _idle(plan, plan.warm, 0, run_dir)
+        _finish(warm, plan.warm)
+        tracer.mark()
+        client = _idle(plan, plan.n, 600, run_dir)
+        for line in client.stdout:
+            if line.startswith("BENCH_IDLE_READY"):
+                opened = int(re.search(r"open=(\d+)", line).group(1))
+                if opened != plan.n:
+                    raise RuntimeError(f"idle client opened {opened} of {plan.n} connections")
+                break
+        else:
+            raise RuntimeError("idle client exited before its connections were open")
+        counters = tracer.mark()
+        client.kill()
+        client.wait()
+    finally:
+        proxy.stop()
+    tracer.stop()
+    return {"held": counters.get("held", 0) / plan.n, "blocks": counters.get("blocks", 0) / plan.n}
+
+
+def _finish(client: subprocess.Popen, connections: int) -> None:
+    out, _ = client.communicate(timeout=600)
+    m = re.search(r"BENCH_IDLE_RESULT (.*)", out)
+    if not m or json.loads(m.group(1))["statuses"].get("200") != connections:
+        raise RuntimeError(f"idle client did not get {connections} answers:\n{out[-2000:]}")
+
+
+_names: dict[int, str] | None = None
+
+
+def syscall_names() -> dict[int, str]:
+    global _names
+    if _names is None:
+        header = tool("linux-headers").path / "include" / "asm" / "unistd_64.h"
+        _names = {
+            int(n): name
+            for name, n in re.findall(r"#define __NR_(\w+)\s+(\d+)", header.read_text())
+        }
+    return _names
+
+
+# ---------------------------------------------------------------------------------------------
+# Report
+
+
+@dataclass
+class Binary:
+    label: str
+    path: Path
+    title: str
+
+    @property
+    def size(self) -> int:
+        return self.path.stat().st_size
+
+
+@dataclass
+class Results:
+    binaries: list[Binary]
+    # scenario -> label -> metric -> one value per repetition
+    values: dict[str, dict[str, dict[str, list[float]]]] = field(default_factory=dict)
+    # scenario -> label -> syscall -> per request, last repetition
+    syscalls: dict[str, dict[str, dict[str, float]]] = field(default_factory=dict)
+
+    def add(self, scenario: str, label: str, values: dict) -> None:
+        mine = self.values.setdefault(scenario, {}).setdefault(label, {})
+        for k, v in values.items():
+            if k == "by_syscall":
+                self.syscalls.setdefault(scenario, {})[label] = v
+            else:
+                mine.setdefault(k, []).append(v)
+
+    def as_dict(self) -> dict:
+        return {
+            "binaries": {b.label: {"path": str(b.path), "title": b.title, "size": b.size} for b in self.binaries},
+            "values": self.values,
+            "syscalls": self.syscalls,
+        }
+
+
+def _fmt(value: float, digits: int) -> str:
+    return f"{value:,.{digits}f}"
+
+
+def _change(m: Metric, base: float, head: float) -> tuple[str, bool]:
+    diff = head - base
+    flagged = abs(diff) > max(m.floor, m.rel * abs(base))
+    if diff == 0:
+        return "0", False
+    pct = f" ({100 * diff / base:+.1f}%)" if base else ""
+    return f"{diff:+,.{m.digits}f}{pct}", flagged
+
+
+def markdown(results: Results, plans: list[Plan], header: str) -> str:
+    base, head = results.binaries
+    lines = [header, ""]
+    flagged_rows = []
+    tables = []
+    for plan in plans:
+        sc = plan.scenario
+        vals = results.values.get(sc.name)
+        if not vals:
+            continue
+        unit = "per idle connection" if sc.idle else "per request"
+        rows = [f"#### `{sc.name}`: {plan.what}", "", f"| {unit} | main | PR | change |", "|---|--:|--:|--:|"]
+        for m in metrics_of(plan):
+            b = statistics.median(vals[base.label][m.key])
+            h = statistics.median(vals[head.label][m.key])
+            change, flagged = _change(m, b, h)
+            mark = " ⚠️" if flagged else ""
+            rows.append(f"| {m.title}{mark} | {_fmt(b, m.digits)} | {_fmt(h, m.digits)} | {change} |")
+            if flagged:
+                flagged_rows.append(f"`{sc.name}` {m.title}: {_fmt(b, m.digits)} → {_fmt(h, m.digits)} ({change})")
+        calls = results.syscalls.get(sc.name)
+        if calls:
+            names = sorted(set(calls[base.label]) | set(calls[head.label]), key=lambda n: -calls[base.label].get(n, 0))
+            detail = ", ".join(
+                f"{n} {_fmt(calls[base.label].get(n, 0), 2)}"
+                + (f" → {_fmt(calls[head.label].get(n, 0), 2)}" if calls[head.label].get(n, 0) != calls[base.label].get(n, 0) else "")
+                for n in names
+            )
+            rows += ["", f"Syscalls per request: {detail}."]
+        tables += [*rows, ""]
+    b, h = base.size, head.size
+    change, flagged = _change(SIZE, b, h)
+    if flagged:
+        flagged_rows.append(f"{SIZE.title}: {b:,} → {h:,} ({change})")
+    lines.append(
+        "**Beyond the noise threshold:** " + "; ".join(flagged_rows) + "." if flagged_rows
+        else "Nothing moved beyond the noise threshold."
+    )
+    lines += ["", f"| | main | PR | change |", "|---|--:|--:|--:|",
+              f"| {SIZE.title}{' ⚠️' if flagged else ''} | {b:,} | {h:,} | {change} |", ""]
+    lines += tables
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------------------------
+
+
+def run(binaries: list[Binary], plans: list[Plan], reps: int, root: Path, progress=print) -> Results:
+    assets = Assets.ensure(root)
+    results = Results(binaries)
+    origin = Origin(root)
+    try:
+        for rep in range(reps):
+            for plan in plans:
+                order = binaries if rep % 2 == 0 else binaries[::-1]
+                for b in order:
+                    run_dir = root / f"r{rep}" / plan.scenario.name / b.label
+                    start = time.monotonic()
+                    if plan.scenario.idle:
+                        values = held(b.path, plan, assets, run_dir / "idle")
+                    else:
+                        values = traced(b.path, plan, assets, run_dir / "traced")
+                        values["instructions"] = instructions(b.path, plan, assets, run_dir)
+                    results.add(plan.scenario.name, b.label, values)
+                    shown = {k: round(v, 2) for k, v in values.items() if k != "by_syscall"}
+                    progress(f"r{rep} {plan.scenario.name} {b.label}: {shown} ({time.monotonic() - start:.0f}s)")
+    finally:
+        origin.stop()
+    return results
+
+
+def main(a: argparse.Namespace) -> None:
+    binaries = [
+        Binary("base", a.base.resolve(), a.base_title or str(a.base)),
+        Binary("head", a.head.resolve(), a.head_title or str(a.head)),
+    ]
+    plans = list(PLANS.values()) if a.scenarios == "all" else [PLANS[n] for n in a.scenarios.split(",")]
+    root = a.out.resolve() / "counts"
+    root.mkdir(parents=True, exist_ok=True)
+    results = run(binaries, plans, a.reps, root, progress=lambda m: print(m, flush=True))
+    (root / "counts.json").write_text(json.dumps(results.as_dict(), indent=2))
+    header = a.header.read_text().rstrip() if a.header else "### Proxy cost per request"
+    md = markdown(results, plans, header)
+    (root / "counts.md").write_text(md)
+    print(md)
+    print(f"wrote {root / 'counts.json'} and {root / 'counts.md'}")
+
+
+def add_parser(sub) -> None:
+    sp = sub.add_parser("counts", help="per-request instructions, allocations and syscalls, base against head")
+    sp.add_argument("--base", type=Path, required=True, help="the upstreamer binary to compare against")
+    sp.add_argument("--head", type=Path, required=True, help="the upstreamer binary under test")
+    sp.add_argument("--base-title", help="how the report names the base (default its path)")
+    sp.add_argument("--head-title", help="how the report names the head (default its path)")
+    sp.add_argument("--scenarios", default="all", help=f"'all' or a comma list of {', '.join(PLANS)}")
+    sp.add_argument("--reps", type=int, default=1, help="repetitions; the report shows each metric's median")
+    sp.add_argument("--header", type=Path, help="markdown placed above the tables")
+    sp.set_defaults(func=main)

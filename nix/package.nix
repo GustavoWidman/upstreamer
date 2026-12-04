@@ -302,6 +302,9 @@
       # dependencies again only when they change.
       legacyPackages = {
         inherit plain;
+        # The HTTP/3 h2load and the origin the profile trains with, which `bench counts` drives
+        # too: the package job's cache entry already holds them.
+        load = { inherit (profileOf { }) h2load origin; };
         ci =
           let
             vendor = craneLib.vendorCargoDeps { inherit (args) src; };
