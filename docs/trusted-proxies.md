@@ -62,8 +62,16 @@ The `X-Forwarded-For` header upstreamer sends to an origin is rewritten to match
 | (no `trustedProxies` set) | `{remote_host}`, the peer, as before |
 
 An origin that wants the real client reads the rightmost address of the chain that is not its
-own proxy, or uses the `X-Real-IP` you set: a proxy step's `headers` can add
-`"X-Real-IP": "{remote_host}"`.
+own proxy, or `X-Real-IP`, which a proxy step sets to the client. The other client address
+fields an origin may read (`CF-Connecting-IP`, `True-Client-IP` and the rest that
+[`docs/config.md`](config.md#proxying-balancing-and-health) lists) are replaced with the client
+too when the request carries them, so a trusted peer's value reaches the origin and an untrusted
+client's never does:
+
+| peer | the request carries | the origin reads |
+|---|---|---|
+| trusted, `header = "CF-Connecting-IP"` | `CF-Connecting-IP: 198.51.100.23`, `True-Client-IP: 192.0.2.4` | `198.51.100.23` in both, and in `X-Real-IP` |
+| untrusted | the same | the peer in all three |
 
 ## What counts as an address
 
@@ -139,8 +147,9 @@ Measured on an Apple M6 with a release build, over a head with five common heade
 
 ## Not supported
 
-- The `Forwarded` header (RFC 7239) and the PROXY protocol. A connection that carries a PROXY
-  header is not understood.
+- Reading the `Forwarded` header (RFC 7239), and the PROXY protocol. A connection that carries
+  a PROXY header is not understood. A proxy step removes `Forwarded` from the requests it
+  forwards.
 - A header chosen freely. The three above are the ones CDNs and load balancers set; ask for
   another if you run one that does not.
 - Named presets other than `cloudflare`: write the ranges.
