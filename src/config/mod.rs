@@ -636,7 +636,7 @@ impl<'de> Deserialize<'de> for ProxySpec {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(
                     "an upstream URL or { to, balance?, retries?, failStatuses?, health?, \
-                     tlsSkipVerify?, earlyHints?, headers?, timeouts? }",
+                     tlsSkipVerify?, earlyHints?, clientAddressHeaders?, headers?, timeouts? }",
                 )
             }
             fn visit_str<E: de::Error>(self, s: &str) -> Result<ProxySpec, E> {
@@ -679,9 +679,14 @@ pub(crate) struct ProxyFull {
     /// Pass the origin's 103 Early Hints on to HTTP/2 and HTTP/3 clients.
     #[serde(default)]
     pub early_hints: bool,
+    /// Set `X-Real-IP` to the client's address, replace the other client address fields a
+    /// request carries with it, and drop `Forwarded`. Default true.
+    #[serde(default = "yes")]
+    pub client_address_headers: bool,
     /// Request headers to the upstream, after the defaults (Host passed through,
     /// X-Forwarded-For = {remote_host}, X-Forwarded-Proto = {scheme},
-    /// X-Forwarded-Host = {host}). `null` or `false` removes one.
+    /// X-Forwarded-Host = {host}, and the client address fields). `null` or `false` removes
+    /// one.
     #[serde(default, deserialize_with = "header_edits")]
     pub headers: BTreeMap<String, Option<String>>,
     #[serde(default)]

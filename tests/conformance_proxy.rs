@@ -108,9 +108,8 @@ fn fields_for_one_hop_do_not_reach_the_origin() {
     assert_eq!(values(&seen, "host"), ["test"], "{seen}");
 }
 
-/// RFC 9110 §5.1, §5.3, §11.6.2: fields the gateway does not know pass, as do Authorization
-/// and Forwarded (RFC 7239 lets a proxy keep or drop it), and field lines of one name keep
-/// their order.
+/// RFC 9110 §5.1, §5.3, §11.6.2: fields the gateway does not know pass, as does
+/// Authorization, and field lines of one name keep their order.
 #[test]
 fn end_to_end_request_fields_pass_in_order() {
     let origin = echo();
@@ -124,18 +123,12 @@ fn end_to_end_request_fields_pass_in_order() {
              X-Unknown: kept\r\n\
              X-List: 2\r\n\
              Authorization: Bearer abc.def\r\n\
-             Forwarded: for=192.0.2.60;proto=http\r\n\
              \r\n",
         )
         .text();
     assert_eq!(values(&seen, "x-list"), ["1", "2"], "{seen}");
     assert_eq!(values(&seen, "x-unknown"), ["kept"], "{seen}");
     assert_eq!(values(&seen, "authorization"), ["Bearer abc.def"], "{seen}");
-    assert_eq!(
-        values(&seen, "forwarded"),
-        ["for=192.0.2.60;proto=http"],
-        "{seen}"
-    );
 }
 
 /// An origin's answer that carries fields for its own hop: the Connection it names, the

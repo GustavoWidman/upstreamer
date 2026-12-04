@@ -37,14 +37,14 @@ use super::cond::{Glob, MethodSet, PathPatterns, Test};
 use super::host::{HostIndex, HostPattern};
 use super::template::{self, Captures, Part, Placeholder, Scope};
 use super::{
-    Action, Block, BlockKind, CertSource, Cond, Diagnostic, ErrorRoutePlan, FileProbe, FilesPlan,
-    HeaderOp, LimitSpec, ListenerKey, ListenerKind, ListenerSpec, LogId, Observe, OriginAddr, Plan,
-    ProxyPlan, RegexId, RouteLabel, RouteSlot, ServerParams, Severity, SiteId, SitePlan, Step,
-    Template, Terminal, VarId,
+    Action, Block, BlockKind, CLIENT_ADDRESS_FIELDS, CertSource, Cond, Diagnostic, ErrorRoutePlan,
+    FileProbe, FilesPlan, HeaderOp, LimitSpec, ListenerKey, ListenerKind, ListenerSpec, LogId,
+    Observe, OriginAddr, Plan, ProxyPlan, RegexId, RouteLabel, RouteSlot, ServerParams, Severity,
+    SiteId, SitePlan, Step, Template, Terminal, VarId,
 };
 use crate::config::{self, Config, Document, Format, OneOrMany};
 use crate::encode::{Encoding, EncodingSet};
-use crate::msg::{HeaderName, Status};
+use crate::msg::{HeaderName, Known, KnownSet, Status};
 use regex_automata::meta::Regex;
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
@@ -852,21 +852,40 @@ impl<'s> Compiler<'s> {
         };
         let idle = timeouts.idle.map_or(DEFAULT_IDLE, |d| d.0);
         let to = self.target(spec, idle, &at, scope)?;
-        let mut ops: Vec<HeaderOp> = Vec::new();
+        let client_address = match spec {
+            config::ProxySpec::To(_) => true,
+            config::ProxySpec::Full(full) => full.client_address_headers,
+        };
         let forwarded_for = match self.trust {
             Some(_) => Placeholder::ForwardedFor,
             None => Placeholder::RemoteHost,
         };
-        for (name, ph) in [
-            ("x-forwarded-for", forwarded_for),
-            ("x-forwarded-proto", Placeholder::Scheme),
-            ("x-forwarded-host", Placeholder::Host),
-        ] {
-            if !headers.keys().any(|k| k.eq_ignore_ascii_case(name)) {
-                ops.push(HeaderOp {
-                    name: HeaderName::new(name)?,
-                    value: Some(Template::from_parts(vec![Part::Ph(ph)])),
-                });
+        let set = |ph| Some(Template::from_parts(vec![Part::Ph(ph)]));
+        let mut defaults = vec![
+            (Known::XForwardedFor, set(forwarded_for)),
+            (Known::XForwardedProto, set(Placeholder::Scheme)),
+            (Known::XForwardedHost, set(Placeholder::Host)),
+        ];
+        let client_fields = if client_address {
+            defaults.push((Known::XRealIp, set(Placeholder::RemoteHost)));
+            // RFC 7239 §4 lets a proxy remove every Forwarded field. Rewriting one would mean
+            // generating the `for`, `proto` and `host` that X-Forwarded-* already carry.
+            defaults.push((Known::Forwarded, None));
+            KnownSet::of(&CLIENT_ADDRESS_FIELDS)
+        } else {
+            KnownSet::default()
+        };
+        let mut ops: Vec<HeaderOp> = Vec::new();
+        for (tag, value) in defaults {
+            if !headers
+                .keys()
+                .any(|k| k.as_bytes().eq_ignore_ascii_case(tag.name()))
+            {
+                let name = HeaderName {
+                    name: tag.name().into(),
+                    tag,
+                };
+                ops.push(HeaderOp { name, value });
             }
         }
         ops.extend(self.header_ops(headers, &at.at("headers"), scope));
@@ -877,6 +896,7 @@ impl<'s> Compiler<'s> {
             response_header_timeout: timeouts.response_header.map(|d| d.0),
             tunnel_idle: timeouts.tunnel_idle.map(|d| d.0),
             early_hints: matches!(spec, config::ProxySpec::Full(full) if full.early_hints),
+            client_fields,
         })
     }
 
