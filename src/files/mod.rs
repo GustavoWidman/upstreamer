@@ -216,8 +216,11 @@ fn find(
         .iter()
         .map(|e| e.sidecar())
         .chain(options.etag_sidecar);
+    // A file is found by its name with a trailing slash too, so a sidecar is recognised by
+    // its name without one.
+    let name = path.strip_suffix(b"/").unwrap_or(path);
     for ext in sidecar_exts {
-        if let Some(base) = path.strip_suffix(ext)
+        if let Some(base) = name.strip_suffix(ext)
             && !base.ends_with(b"/")
             && catalog.probe(root, base)
         {
@@ -861,11 +864,13 @@ mod tests {
             "/sw.js.etag",
             "/_app/immutable/entry/app.Bk3d9f.js.gz",
         ] {
-            assert_eq!(
-                get(&site, &tree.root(""), &mut catalog, path, &[]).unwrap_err(),
-                404,
-                "{path}"
-            );
+            for path in [path.to_owned(), format!("{path}/")] {
+                assert_eq!(
+                    get(&site, &tree.root(""), &mut catalog, &path, &[]).unwrap_err(),
+                    404,
+                    "{path}"
+                );
+            }
         }
     }
 

@@ -1096,7 +1096,15 @@ fn the_file_servers_own_sidecars_are_never_served() {
         get(&mut client, "/tagged.txt", "").header("etag"),
         Some("\"v1\"")
     );
-    for path in ["/page.html.br", "/page.html.gz", "/tagged.txt.etag"] {
+    // With a trailing slash too, which finds a file by its name.
+    for path in [
+        "/page.html.br",
+        "/page.html.gz",
+        "/tagged.txt.etag",
+        "/page.html.br/",
+        "/page.html.gz/",
+        "/tagged.txt.etag/",
+    ] {
         assert_eq!(get(&mut client, path, "").status, 404, "{path}");
     }
 }
