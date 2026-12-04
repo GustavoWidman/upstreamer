@@ -9,6 +9,9 @@
 # - Until a certificate is issued, clients get a self-signed one for the name; the real one
 #   replaces it without a reload and is renewed before it expires.
 # - Wildcard names and IP addresses cannot be issued this way; `upstreamer check` rejects them.
+# - HTTPS responses carry `Strict-Transport-Security: max-age=31536000`, so a browser that has
+#   been here once never tries plain HTTP for these names again, on any port. `tls.hsts`
+#   tunes it (below) or turns it off (`false`).
 # - The account key and the issued certificates live in `stateDirectory`, which the process
 #   must be able to write.
 
@@ -23,6 +26,8 @@ tls.acme.email = "ops@example.com"
 # To try it against Let's Encrypt's staging CA (certificates no browser trusts, generous
 # limits) before going live:
 # tls.acme.directory = "https://acme-staging-v02.api.letsencrypt.org/directory"
+# Two years, covering every name under these too:
+# tls.hsts = { maxAge = 63072000, includeSubDomains = true }
 routes = [
   { proxy = "http://127.0.0.1:3000" },
 ]

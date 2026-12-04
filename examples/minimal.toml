@@ -24,6 +24,7 @@ routes = [
 #   tls = { acme = { email = "ops@example.com" } }
 #       serve HTTPS (and HTTP/3) with a certificate this process gets from Let's Encrypt
 #       (see acme.toml); or tls = { cert = "...", key = "..." } for certificate files.
+#       Plain HTTP is redirected to HTTPS, and HTTPS responses carry HSTS (tls.hsts).
 #   { when.path = "/assets/*", files.root = "/srv/app" }
 #       serve files for part of the site, before the proxy step.
 #   proxy = { to = ["http://10.0.0.1:3000", "http://10.0.0.2:3000"] }
