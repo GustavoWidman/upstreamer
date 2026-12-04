@@ -1271,16 +1271,7 @@ impl Engine {
         }
         self.encoder.begin(out);
         self.encoder.status(out, status.code());
-        for (name, value, tag) in fields.live() {
-            match tag {
-                Known::ContentLength => {}
-                Known::Date if date.is_some() => {}
-                tag if tag.hop_by_hop() => {}
-                // A cookie is for one client: no table holds it (RFC 7541 7.1.3).
-                Known::Other if name == b"set-cookie" => self.encoder.sensitive(out, name, value),
-                _ => self.encoder.field(out, name, value),
-            }
-        }
+        put_fields(&mut self.encoder, out, fields, date.is_some());
         if let Some(length) = length {
             let mut digits = [0u8; 20];
             let mut at = digits.len();
@@ -1841,6 +1832,21 @@ impl<'a> HeadBuilder<'a> {
             .set_host(authority.or(host).unwrap_or_default());
         Verdict::Run {
             length: self.length,
+        }
+    }
+}
+
+/// Encodes a response head's fields but those for one hop, Content-Length, which the stream's
+/// framing replaces, and with `date` the head's own Date, which the caller sends instead.
+fn put_fields(encoder: &mut Encoder, out: &mut Vec<u8>, fields: &Fields, date: bool) {
+    for (name, value, tag) in fields.live() {
+        match tag {
+            Known::ContentLength => {}
+            Known::Date if date => {}
+            tag if tag.hop_by_hop() => {}
+            // A cookie is for one client: no table holds it (RFC 7541 7.1.3).
+            Known::Other if name == b"set-cookie" => encoder.sensitive(out, name, value),
+            _ => encoder.field(out, name, value),
         }
     }
 }
