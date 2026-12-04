@@ -261,7 +261,7 @@ fn first_head(mut bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_connect_request_is_refused() {
+async fn a_connect_request_is_not_implemented() {
     let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]), json!({}));
     let quic = client(false)
         .connect(port.addr, HOST)
@@ -283,11 +283,12 @@ async fn a_connect_request_is_refused() {
         .await
         .expect("answered")
         .unwrap();
-    // No dynamic table, then :status 400, the static entry at index 67.
+    // No dynamic table, then :status by its static name (index 24) with the value 501,
+    // Huffman-coded as h3 codes every string (RFC 7541 appendix B).
     assert_eq!(
-        first_head(&response).as_deref().and_then(|h| h.get(..4)),
-        Some(&[0x00, 0x00, 0xff, 0x04][..]),
-        "answered 400: the proxy opens no tunnel"
+        first_head(&response).as_deref().and_then(|h| h.get(..7)),
+        Some(&[0x00, 0x00, 0x5f, 0x09, 0x82, 0x6c, 0x01][..]),
+        "answered 501 Not Implemented: the proxy opens no tunnel (RFC 9110 section 9.3.6)"
     );
 }
 
