@@ -6,7 +6,12 @@
 { lib, ... }:
 {
   perSystem =
-    { system, ... }:
+    {
+      system,
+      config,
+      inputs',
+      ...
+    }:
     let
       # The bench hosts: lab (x86_64) and the fleet's 2-vCPU aarch64 proxies.
       supported = {
@@ -96,15 +101,44 @@
       # aarch64 toolchain runs closed-loop scenarios only.
       // lib.optionalAttrs pkgs.wrk2.meta.available { inherit (pkgs) wrk2; };
 
-      manifest = pkgs.writeText "bench-tools.json" (
-        builtins.toJSON (
-          lib.mapAttrs (_: pkg: {
-            path = "${pkg}";
-            bin = "${lib.getBin pkg}/bin";
-            version = pkg.version or "unknown";
-          }) tools
-        )
-      );
+      manifestOf =
+        pkgs: tools:
+        pkgs.writeText "bench-tools.json" (
+          builtins.toJSON (
+            lib.mapAttrs (_: pkg: {
+              path = "${pkg}";
+              bin = "${lib.getBin pkg}/bin";
+              version = pkg.version or "unknown";
+            }) tools
+          )
+        );
+      manifest = manifestOf pkgs tools;
+
+      # `bench counts` (bench/harness/counts.py) needs a few tools and none of the competitors,
+      # so it has an app of its own on the flake's nixpkgs: a CI job downloads little, and its h2load
+      # and origin are the ones the package's profile trains with, which that job's cache entry
+      # already holds.
+      main = inputs'.nixpkgs.legacyPackages;
+      countsManifest = manifestOf main {
+        inherit (config.legacyPackages.load) h2load origin;
+        inherit (main)
+          valgrind
+          bpftrace
+          openssl
+          python3
+          ;
+        # unistd_64.h names the syscall numbers bpftrace reports.
+        linux-headers = main.linuxHeaders;
+      };
+      counts = main.writeShellApplication {
+        name = "bench-counts";
+        runtimeInputs = [ main.python3 ];
+        text = ''
+          export BENCH_TOOLS=${countsManifest}
+          export PYTHONPATH=${harness}''${PYTHONPATH:+:$PYTHONPATH}
+          exec python3 -m harness "$@"
+        '';
+      };
 
       bench = pkgs.writeShellApplication {
         name = "bench";
@@ -132,11 +166,16 @@
         bench-origin = origin;
         bench-h2load = h2load;
         inherit bench;
+        bench-counts = counts;
       };
 
       apps.bench = {
         type = "app";
         program = lib.getExe bench;
+      };
+      apps.bench-counts = {
+        type = "app";
+        program = lib.getExe counts;
       };
 
       devShells.bench = pkgs.mkShell {

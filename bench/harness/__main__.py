@@ -7,6 +7,8 @@
   bench profile  perf flamegraph of one server under one scenario (not a measurement)
   bench serve    start origin + one server, probe each scenario it supports
   bench tuning   every server's settings, sources and n/a reasons
+  bench counts   instructions, allocations and syscalls per request, base binary against head
+  bench counts-report  one report from the results of several counts runs
 """
 
 import argparse
@@ -17,7 +19,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import report, upstreamer
+from . import counts, report, upstreamer
 from . import topology as t
 from .loadgen import h2load_flags as loadgen_flags
 from .loadgen import plan as loadgen_plan
@@ -371,6 +373,8 @@ def main() -> None:
     sp.add_argument("--hold", action="store_true", help="keep the last config running until Ctrl-C")
     sp.add_argument("--scenarios", default="all", help="'all', 'core', 'features' or a comma list")
     sp.set_defaults(func=cmd_serve)
+
+    counts.add_parsers(sub)
 
     sp = sub.add_parser("tuning", help="print every server's settings and their sources")
     sp.set_defaults(func=cmd_tuning)
