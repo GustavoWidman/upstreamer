@@ -601,7 +601,7 @@ def _fmt(value: float, digits: int) -> str:
 
 def _change(limit: float, digits: int, base: float, head: float) -> tuple[str, bool]:
     diff = head - base
-    if diff == 0:
+    if _fmt(abs(diff), digits) == _fmt(0, digits):
         return "0", False
     pct = f" ({100 * diff / base:+.1f}%)" if base else ""
     return f"{diff:+,.{digits}f}{pct}", abs(diff) > limit
@@ -639,7 +639,7 @@ def markdown(results: Results, plans: list[Plan], header: str) -> str:
             names = sorted(set(before) | set(after), key=lambda n: -max(before.get(n, 0), after.get(n, 0)))
             detail = ", ".join(
                 f"{n} {_fmt(before.get(n, 0), 2)}"
-                + (f" → {_fmt(after.get(n, 0), 2)}" if after.get(n, 0) != before.get(n, 0) else "")
+                + (f" → {_fmt(after.get(n, 0), 2)}" if _fmt(after.get(n, 0), 2) != _fmt(before.get(n, 0), 2) else "")
                 for n in names
             )
             rows += ["", f"Syscalls per request: {detail}."]
