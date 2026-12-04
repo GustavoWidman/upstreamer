@@ -875,6 +875,7 @@ impl<'s> Compiler<'s> {
             dial_timeout: timeouts.dial.map_or(DEFAULT_DIAL, |d| d.0),
             response_header_timeout: timeouts.response_header.map(|d| d.0),
             tunnel_idle: timeouts.tunnel_idle.map(|d| d.0),
+            early_hints: matches!(spec, config::ProxySpec::Full(full) if full.early_hints),
         })
     }
 

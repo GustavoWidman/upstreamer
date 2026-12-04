@@ -48,6 +48,7 @@ mod tests;
 
 use crate::body::{Body, RequestBody};
 use crate::exchange::{ConnInfo, Exchange};
+use crate::interim::Interim;
 use crate::log::debug;
 use crate::msg::{Known, Method, ResponseHead, Status};
 use crate::net::Transport;
@@ -602,7 +603,8 @@ async fn stream<'a>(
                     len: begin.length,
                 }),
             };
-            pipeline::handle(core, &snap, ex, body).await
+            let interim = Interim::h2(H2Interim { conn, slot });
+            pipeline::handle(core, &snap, ex, body, interim).await
         }
     };
     #[cfg(test)]
@@ -716,6 +718,22 @@ async fn send_body(conn: &Conn, core: &Core, slot: u32, mut body: Body, sent: &m
 fn discard(core: &Core, body: Body) {
     if let Body::Upstream(upstream) = body {
         upstream.finish(core);
+    }
+}
+
+/// The stream of a request, for the interim responses that go ahead of its final one.
+pub(crate) struct H2Interim<'a> {
+    conn: &'a Conn,
+    slot: u32,
+}
+
+impl H2Interim<'_> {
+    /// Queues `head` as a HEADERS frame of the stream. False when the stream is gone.
+    pub fn send(&self, head: &ResponseHead) -> bool {
+        self.conn
+            .engine
+            .borrow_mut()
+            .send_interim(self.slot, head.status, &head.fields)
     }
 }
 

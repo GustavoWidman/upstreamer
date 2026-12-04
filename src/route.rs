@@ -808,6 +808,9 @@ mod tests {
                 if let Some(d) = p.tunnel_idle {
                     s.push_str(&format!(" tunnelIdle={}s", d.as_secs()));
                 }
+                if p.early_hints {
+                    s.push_str(" earlyHints");
+                }
                 s
             }
             Outcome::Files { root, .. } => format!("files {}", text(*root)),

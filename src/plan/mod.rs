@@ -329,6 +329,8 @@ pub(crate) struct ProxyPlan {
     pub dial_timeout: Duration,
     pub response_header_timeout: Option<Duration>,
     pub tunnel_idle: Option<Duration>,
+    /// Pass the origin's 103 Early Hints on to HTTP/2 and HTTP/3 clients.
+    pub early_hints: bool,
 }
 
 /// Where a proxy step sends its requests.

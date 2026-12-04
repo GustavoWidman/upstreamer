@@ -14,6 +14,7 @@
 
 use crate::body::{Body, RequestBody};
 use crate::exchange::{ConnInfo, Exchange, Proto, Scheme};
+use crate::interim::Interim;
 use crate::log::debug;
 use crate::msg::{Known, Method, ResponseHead, Status};
 use crate::observe;
@@ -228,7 +229,10 @@ async fn stream(core: Rc<Core>, info: ConnInfo, resolver: Resolver, _open: OpenS
         }
         Verdict::Run { length } => {
             let answered = match request_body(&mut recv, length, &malformed).await {
-                Ok(body) => Some(pipeline::handle(&core, &snap, &mut ex, body).await),
+                Ok(body) => {
+                    let interim = Interim::h3(H3Interim { send: &mut send });
+                    Some(pipeline::handle(&core, &snap, &mut ex, body, interim).await)
+                }
                 Err(BodyError::Malformed) => None,
                 Err(BodyError::Gone) => {
                     core.exchanges.put(ex);
@@ -369,6 +373,21 @@ async fn next_data(recv: &mut RecvStream) -> Result<Option<Bytes>, h3::error::St
             }
             Some(_) => {}
         }
+    }
+}
+
+/// The send half of a request stream, for the interim responses that go ahead of its final
+/// one.
+pub(crate) struct H3Interim<'a> {
+    send: &'a mut SendStream,
+}
+
+impl H3Interim<'_> {
+    /// Sends `head` as a HEADERS frame of the stream (RFC 9114 section 4.1), once the client's
+    /// flow control lets it. False when it did not go out: the stream is gone, or the head is
+    /// larger than the client's SETTINGS_MAX_FIELD_SECTION_SIZE.
+    pub async fn send(&mut self, head: &ResponseHead) -> bool {
+        self.send.send_response(head.to_http()).await.is_ok()
     }
 }
 

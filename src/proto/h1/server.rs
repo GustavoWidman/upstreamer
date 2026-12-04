@@ -42,6 +42,7 @@
 use crate::body::{Body, RequestBody};
 use crate::exchange::{ConnInfo, Exchange};
 use crate::files::FileBody;
+use crate::interim::Interim;
 use crate::msg::{Known, Method, ResponseHead, Status, Version};
 use crate::net::Transport;
 use crate::net::buf::{LARGE, SMALL};
@@ -152,6 +153,7 @@ async fn request(
             buf: &mut buf,
             state: &mut state,
         }),
+        Interim::none(),
     )
     .await;
     #[cfg(test)]
