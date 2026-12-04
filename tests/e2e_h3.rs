@@ -187,6 +187,14 @@ impl H3 {
 /// A QUIC connection with ALPN h3 to `addr`, from a UDP socket of its own, that accepts any
 /// certificate.
 async fn quic(addr: SocketAddr) -> (quinn::Endpoint, quinn::Connection) {
+    quic_with(addr, quinn::TransportConfig::default()).await
+}
+
+/// [`quic`] with the client's transport settings.
+async fn quic_with(
+    addr: SocketAddr,
+    transport: quinn::TransportConfig,
+) -> (quinn::Endpoint, quinn::Connection) {
     let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -197,8 +205,10 @@ async fn quic(addr: SocketAddr) -> (quinn::Endpoint, quinn::Connection) {
     .with_no_client_auth();
     crypto.alpn_protocols = vec![b"h3".to_vec()];
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    config.transport_config(Arc::new(transport));
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+    endpoint.set_default_client_config(config);
     let quic = endpoint.connect(addr, HOST).unwrap().await.unwrap();
     (endpoint, quic)
 }
@@ -1102,6 +1112,21 @@ fn resident(proxy: &Proxy) -> Option<u64> {
     (written == size).then_some(info.pti_resident_size)
 }
 
+/// The proxy's resident memory once what was sent to it has arrived: two readings 200 ms
+/// apart within 256 KiB of each other, or the last of 20.
+async fn settled(proxy: &Proxy) -> Option<u64> {
+    let mut last = resident(proxy)?;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let now = resident(proxy)?;
+        if now.abs_diff(last) < 256 << 10 {
+            return Some(now);
+        }
+        last = now;
+    }
+    Some(last)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_head_frame_longer_than_any_head_is_refused_unread() {
     let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
@@ -1361,6 +1386,105 @@ async fn heads_sent_a_byte_at_a_time_cost_what_arrived_and_end_at_the_header_tim
         served(&quic, &port).await,
         "a request on the same connection is answered"
     );
+}
+
+/// A client that reads nothing of a stream holds its 408 back for as long as it keeps the
+/// connection, since QUIC flow control lets the proxy write no more than the client takes.
+/// The part of the head the 408 answers is released when the 408 is decided, so a second
+/// batch of heads takes the memory the first one held, and each 408 arrives once its stream
+/// is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_head_answered_408_is_released_while_the_client_holds_the_408_back() {
+    const STREAMS: usize = 128;
+    const HEAD: usize = 64 << 10;
+    const SENT: usize = HEAD / 4 * 3;
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let port = reserve_udp();
+    let routes = json!([{ "respond": { "body": "routed" } }]);
+    let proxy = Proxy::start_with(
+        json!([tls_site(HOST, port.addr, true, routes)]),
+        json!({
+            "limits": { "maxHeadBytes": HEAD, "maxStreams": 2 * STREAMS },
+            "timeouts": { "header": format!("{}s", TIMEOUT.as_secs()) },
+        }),
+    );
+    // Each stream the client opens grants 8 bytes until the client reads it, short of any
+    // HEADERS frame. The proxy's control and QPACK streams are read as they come.
+    let mut transport = quinn::TransportConfig::default();
+    transport.stream_receive_window(8u32.into());
+    let (_endpoint, quic) = quic_with(port.addr, transport).await;
+    let peer = quic.clone();
+    tokio::spawn(async move {
+        while let Ok(mut uni) = peer.accept_uni().await {
+            tokio::spawn(
+                async move { while let Ok(Some(_)) = uni.read_chunk(1024, true).await {} },
+            );
+        }
+    });
+    // A HEADERS frame of maxHeadBytes, three quarters of which is sent.
+    let mut part = Vec::new();
+    varint(0x01, &mut part);
+    varint(HEAD as u64, &mut part);
+    part.resize(part.len() + SENT, 0);
+    let heads = async || {
+        let mut streams = Vec::with_capacity(STREAMS);
+        for _ in 0..STREAMS {
+            let (mut send, recv) = quic.open_bi().await.unwrap();
+            send.write_all(&part).await.unwrap();
+            streams.push((send, recv));
+        }
+        streams
+    };
+
+    let before = settled(&proxy).await;
+    let first = heads().await;
+    let held = settled(&proxy).await;
+    tokio::time::sleep(TIMEOUT).await;
+    let _second = heads().await;
+    let after = settled(&proxy).await;
+    match (before, held, after) {
+        (Some(before), Some(held), Some(after)) => {
+            let first_grown = held.saturating_sub(before);
+            let second_grown = after.saturating_sub(held);
+            eprintln!(
+                "{STREAMS} heads of {} KiB grew the proxy by {} KiB; as many more, once the \
+                 first were answered 408, by {} KiB",
+                SENT >> 10,
+                first_grown >> 10,
+                second_grown >> 10
+            );
+            assert!(
+                first_grown >= (STREAMS * HEAD / 2) as u64,
+                "the first {STREAMS} heads grew the proxy by {} KiB only: their memory is not \
+                 measured",
+                first_grown >> 10
+            );
+            assert!(
+                second_grown < first_grown / 2,
+                "{STREAMS} heads grew the proxy by {} KiB after the first {STREAMS} were \
+                 answered 408, which still hold {} KiB of it while their 408s wait",
+                second_grown >> 10,
+                first_grown >> 10
+            );
+        }
+        _ => eprintln!("the proxy's memory is not measured here"),
+    }
+
+    // "408", Huffman-coded as h3 codes every string (RFC 7541 appendix B).
+    let status_408 = [0x68, 0x0f, 0x7f];
+    for (i, (_send, mut recv)) in first.into_iter().enumerate() {
+        let response = tokio::time::timeout(support::PATIENCE, recv.read_to_end(1 << 16))
+            .await
+            .unwrap_or_else(|_| panic!("head {i}: no 408 once its stream is read"))
+            .unwrap_or_default();
+        let heads = headers_frames(&response);
+        assert!(
+            heads
+                .first()
+                .is_some_and(|h| h.windows(3).any(|w| w == status_408)),
+            "head {i} answered 408 Request Timeout: {heads:02x?}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
