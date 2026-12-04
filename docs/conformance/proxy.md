@@ -127,7 +127,7 @@ socket.
 
 | Requirement | Level | Status | Evidence |
 |---|---|---|---|
-| RFC 9110 §9.1: "An origin server that receives a request method that is unrecognized or not implemented SHOULD respond with the 501 (Not Implemented) status code"; upstreamer serves no tunnel | SHOULD | fixed | HTTP/1.1: [#27](https://github.com/GustavoWidman/upstreamer/pull/27). HTTP/2: [#41](https://github.com/GustavoWidman/upstreamer/pull/41), `e2e_h2::connect_is_not_implemented`. HTTP/3: open, `src/proto/h3.rs` answers every head `fill_from_http` refuses with 400. |
+| RFC 9110 §9.1: "An origin server that receives a request method that is unrecognized or not implemented SHOULD respond with the 501 (Not Implemented) status code"; upstreamer serves no tunnel | SHOULD | fixed | HTTP/1.1: [#27](https://github.com/GustavoWidman/upstreamer/pull/27). HTTP/2: [#41](https://github.com/GustavoWidman/upstreamer/pull/41), `e2e_h2::connect_is_not_implemented`. HTTP/3: [#85](https://github.com/GustavoWidman/upstreamer/pull/85), `conformance_h3::a_connect_request_is_not_implemented`. |
 | RFC 9110 §9.3.6: "A server MUST NOT send any Transfer-Encoding or Content-Length header fields in a 2xx (Successful) response to CONNECT" | MUST | fixed | No CONNECT reaches a route: [#27](https://github.com/GustavoWidman/upstreamer/pull/27) (an origin-form HTTP/1.1 CONNECT was routed), [#41](https://github.com/GustavoWidman/upstreamer/pull/41) |
 | RFC 9110 §9.3.6, RFC 9113 §8.5, RFC 9114 §4.4: what a proxy that supports CONNECT must do | — | not applicable | No CONNECT is supported. |
 
@@ -191,6 +191,5 @@ socket.
 
 ## Open
 
-- HTTP/3 CONNECT is answered 400, not 501. The mapping lives in `src/proto/h3.rs`.
 - An origin's 103 Early Hints is dropped (above, a deviation the RFCs allow a gateway). Caddy
   forwards it. Forwarding needs interim heads in the HTTP/1.1, HTTP/2 and HTTP/3 writers.
