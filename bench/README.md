@@ -337,8 +337,12 @@ The comment marks a change with ⚠️ when it exceeds twice its cell's spread
 and the metric's floor: 20 instructions, half an allocation, 16 bytes, half a
 syscall, 4 KiB of binary. One more heap allocation per request therefore shows
 in every scenario; one more syscall shows everywhere but `h3` and the 1 MiB
-bodies. `NOISE` in `harness/counts.py` holds the spreads; `bench counts --reps
-4` with two builds of one source as base and head prints them again.
+bodies. The 1 MiB bodies' syscalls are shown and never flagged: between two
+runners, identical binaries moved `large-upload` from 119 to 193 syscalls per
+request, far beyond the spread four repetitions on one pair of runners gave.
+`NOISE` in `harness/counts.py` holds the spreads and `UNFLAGGED` the metrics
+left out; `bench counts --reps 4` with two builds of one source as base and
+head prints the spreads again.
 
 ### Running it
 

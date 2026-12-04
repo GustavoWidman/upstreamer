@@ -25,6 +25,7 @@ bpftrace needs root: the harness runs it through `sudo -n` unless it is root alr
 
 import argparse
 import json
+import math
 import os
 import re
 import signal
@@ -136,7 +137,16 @@ NOISE: dict[tuple[str, str], float] = {
 }
 
 
+# Metrics shown and never flagged. How many reads and writes a 1 MiB body takes follows how many
+# bytes each read finds, which follows the timing of client, proxy and origin: between runners,
+# identical binaries moved large-upload from 119 to 193 syscalls per request, beyond any spread
+# measured on one pair of runners.
+UNFLAGGED = {("large-response", "syscalls"), ("large-upload", "syscalls")}
+
+
 def threshold(scenario: str, m: Metric) -> float:
+    if (scenario, m.key) in UNFLAGGED:
+        return math.inf
     return max(m.floor, NOISE_FACTOR * NOISE.get((scenario, m.key), 0))
 
 
@@ -632,7 +642,8 @@ def markdown(results: Results, plans: list[Plan], header: str) -> str:
                 continue
             b = statistics.median(vals["base"][m.key])
             change, flagged = _change(threshold(sc.name, m), m.digits, b, h)
-            rows.append(f"| {m.title}{' ⚠️' if flagged else ''} | {_fmt(b, m.digits)} | {_fmt(h, m.digits)} | {change} |")
+            title = m.title + (" (follows timing, not flagged)" if (sc.name, m.key) in UNFLAGGED else "")
+            rows.append(f"| {title}{' ⚠️' if flagged else ''} | {_fmt(b, m.digits)} | {_fmt(h, m.digits)} | {change} |")
             if flagged:
                 flagged_rows.append(f"`{sc.name}` {m.title}: {_fmt(b, m.digits)} → {_fmt(h, m.digits)} ({change})")
         calls = results.syscalls.get(sc.name, {})
