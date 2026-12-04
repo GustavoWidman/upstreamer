@@ -176,8 +176,21 @@ impl H2 {
     /// Sends `request` with no body and reads the whole response. A stream the server resets
     /// is an error, wherever the reset came.
     pub async fn fetch(&mut self, request: http::Request<()>) -> Result<Fetched, h2::Error> {
+        self.fetch_interim(request, |_| {}).await
+    }
+
+    /// [`H2::fetch`], handing `interim` each interim (1xx) response as it arrives, ahead of
+    /// the final one.
+    pub async fn fetch_interim(
+        &mut self,
+        request: http::Request<()>,
+        mut interim: impl FnMut(http::response::Parts),
+    ) -> Result<Fetched, h2::Error> {
         std::future::poll_fn(|cx| self.send.poll_ready(cx)).await?;
-        let (response, _) = self.send.send_request(request, true)?;
+        let (mut response, _) = self.send.send_request(request, true)?;
+        while let Some(early) = std::future::poll_fn(|cx| response.poll_informational(cx)).await {
+            interim(early?.into_parts().0);
+        }
         let (parts, mut recv) = response.await?.into_parts();
         let mut body = Vec::new();
         while let Some(data) = recv.data().await {
@@ -271,13 +284,29 @@ impl H3 {
 
     /// Sends `request` with no body and reads the whole response.
     pub async fn fetch(&mut self, request: http::Request<()>) -> Result<Fetched, String> {
+        self.fetch_interim(request, |_| {}).await
+    }
+
+    /// [`H3::fetch`], handing `interim` each interim (1xx) response as it arrives, ahead of
+    /// the final one.
+    pub async fn fetch_interim(
+        &mut self,
+        request: http::Request<()>,
+        mut interim: impl FnMut(http::response::Parts),
+    ) -> Result<Fetched, String> {
         let mut stream = self
             .send
             .send_request(request)
             .await
             .map_err(|e| e.to_string())?;
         stream.finish().await.map_err(|e| e.to_string())?;
-        let response = stream.recv_response().await.map_err(|e| e.to_string())?;
+        let response = loop {
+            let response = stream.recv_response().await.map_err(|e| e.to_string())?;
+            if !response.status().is_informational() {
+                break response;
+            }
+            interim(response.into_parts().0);
+        };
         let mut body = Vec::new();
         while let Some(mut data) = stream.recv_data().await.map_err(|e| e.to_string())? {
             body.extend_from_slice(&data.copy_to_bytes(data.remaining()));

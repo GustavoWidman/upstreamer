@@ -7,8 +7,9 @@ mod support;
 
 use serde_json::{Value, json};
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use support::clients::{Fetched, H2, H3, reserve_udp};
 use support::{Client, Origin, PATIENCE, Proxy, Reserved, closed_addr, ok, site};
@@ -672,6 +673,323 @@ fn an_origins_early_hints_are_not_forwarded() {
     let response = client.get("/");
     assert_eq!(response.status, 200, "{}", response.head);
     assert_eq!(response.text(), "ok");
+}
+
+/// A 103 Early Hints with two Link fields (RFC 8297 section 2).
+const HINTS: &[u8] = b"HTTP/1.1 103 Early Hints\r\n\
+    Link: </style.css>; rel=preload; as=style\r\n\
+    Link: </app.js>; rel=preload; as=script\r\n\r\n";
+
+/// A 103 whose only Link is `</{name}>`.
+fn hint(name: &str) -> Vec<u8> {
+    format!("HTTP/1.1 103 Early Hints\r\nLink: </{name}>; rel=preload\r\n\r\n").into_bytes()
+}
+
+/// An origin that answers a request with a 103 for `name` and closes the connection, with
+/// no final response.
+fn hint_then_close(name: &'static str) -> Origin {
+    Origin::start(move |stream, _| {
+        let mut conn = Client::over(stream);
+        if conn.request().is_some() {
+            let _ = conn.send(&hint(name));
+        }
+    })
+}
+
+/// An origin that answers each request with `interim`, its 1xx heads, then 200 and `ok`.
+fn hinting(interim: Vec<u8>) -> Origin {
+    Origin::answering(move |_| [&interim[..], &ok("ok")].concat())
+}
+
+/// The proxy with one TLS site whose routes are `routes` then a step proxying to `origin`
+/// with `earlyHints`, and more top-level keys from `top`.
+fn hints_proxy(origin: &Origin, routes: Value, top: Value) -> (Proxy, Reserved) {
+    let port = reserve_udp();
+    let mut routes = routes.as_array().unwrap().clone();
+    routes.push(json!({ "proxy": { "to": origin.url(), "earlyHints": true } }));
+    let proxy = Proxy::start_with(tls_site(port.addr, Value::Array(routes)), top);
+    (proxy, port)
+}
+
+/// The status and Link values of an interim response.
+fn links(parts: &http::response::Parts) -> (u16, Vec<String>) {
+    let links = parts.headers.get_all("link").iter();
+    let links = links.map(|v| v.to_str().unwrap().to_owned()).collect();
+    (parts.status.as_u16(), links)
+}
+
+/// A GET of `path` over HTTP/2 and over HTTP/3 to the proxy on `port`: for each, the interim
+/// responses ahead of the final one, and the final one.
+async fn interim_over_h2_and_h3(
+    port: &Reserved,
+    path: &str,
+) -> [(Vec<http::response::Parts>, Fetched); 2] {
+    let mut h2 = H2::connect(port.addr, HOST).await.unwrap();
+    let mut early = Vec::new();
+    let last = h2.fetch_interim(get(h2.uri(path)), |p| early.push(p)).await;
+    let over_h2 = (early, last.unwrap());
+    let mut h3 = H3::connect(port.addr, HOST).await.unwrap();
+    let mut early = Vec::new();
+    let last = h3.fetch_interim(get(h3.uri(path)), |p| early.push(p)).await;
+    [over_h2, (early, last.unwrap())]
+}
+
+/// RFC 9110 §15.2 lets a gateway drop an origin's 1xx, and a step passes 103 Early Hints on
+/// only when told to: by default neither an HTTP/2 nor an HTTP/3 client gets one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn early_hints_are_not_passed_on_by_default() {
+    let origin = hinting(HINTS.to_vec());
+    let (_proxy, port) = tls_proxy_to(&origin);
+    for (early, last) in interim_over_h2_and_h3(&port, "/").await {
+        assert!(early.is_empty(), "{early:?}");
+        assert_eq!((last.status, last.text()), (200, "ok".into()));
+    }
+}
+
+/// RFC 8297, RFC 9113 §8.1, RFC 9114 §4.1: a step with `earlyHints` passes the origin's 103
+/// on to an HTTP/2 or HTTP/3 client as it arrives, Link fields and all, ahead of the final
+/// response. The origin holds its 200 until the client has the 103, and says "late" when it
+/// waited in vain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_with_early_hints_passes_a_103_on_before_the_final_response() {
+    let (go, wait) = mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let origin = Origin::start(move |stream, _| {
+        let mut conn = Client::over(stream);
+        while conn.request().is_some() {
+            if conn.send(HINTS).is_err() {
+                return;
+            }
+            let body = match wait.lock().unwrap().recv_timeout(PATIENCE) {
+                Ok(()) => "ok",
+                Err(_) => "late",
+            };
+            if conn.send(&ok(body)).is_err() {
+                return;
+            }
+        }
+    });
+    let (_proxy, port) = hints_proxy(&origin, json!([]), json!({}));
+    let hinted = |p: http::response::Parts| {
+        go.send(()).unwrap();
+        links(&p)
+    };
+    let both = [
+        "</style.css>; rel=preload; as=style".to_owned(),
+        "</app.js>; rel=preload; as=script".to_owned(),
+    ];
+
+    let mut h2 = H2::connect(port.addr, HOST).await.unwrap();
+    let mut early = Vec::new();
+    let last = h2.fetch_interim(get(h2.uri("/")), |p| early.push(hinted(p)));
+    let last = last.await.unwrap();
+    assert_eq!(early, [(103, both.to_vec())], "HTTP/2");
+    assert_eq!((last.status, last.text()), (200, "ok".into()), "HTTP/2");
+
+    let mut h3 = H3::connect(port.addr, HOST).await.unwrap();
+    let mut early = Vec::new();
+    let last = h3.fetch_interim(get(h3.uri("/")), |p| early.push(hinted(p)));
+    let last = last.await.unwrap();
+    assert_eq!(early, [(103, both.to_vec())], "HTTP/3");
+    assert_eq!((last.status, last.text()), (200, "ok".into()), "HTTP/3");
+}
+
+/// RFC 8297 §3: some HTTP/1.1 clients mishandle 1xx, and browsers act on early hints over
+/// HTTP/2 and HTTP/3 only, so an HTTP/1.1 client gets the final response alone.
+#[test]
+fn an_http11_client_gets_no_103() {
+    let origin = hinting(HINTS.to_vec());
+    let route = json!([{ "proxy": { "to": origin.url(), "earlyHints": true } }]);
+    let proxy = Proxy::start(site(route));
+    let mut client = proxy.client();
+    let response = client.get("/");
+    assert_eq!(response.status, 200, "{}", response.head);
+    assert_eq!(response.text(), "ok");
+    let next = client.get("/");
+    assert_eq!(
+        (next.status, next.text()),
+        (200, "ok".into()),
+        "{}",
+        next.head
+    );
+}
+
+/// RFC 9113 §8.2.2, RFC 9114 §4.2: a 103 passed on loses the fields for one hop, as a final
+/// response does. The HTTP/2 client resets a stream whose HEADERS carry one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_103_passed_on_loses_the_fields_for_one_hop() {
+    let origin = hinting(
+        b"HTTP/1.1 103 Early Hints\r\n\
+        Connection: X-Hop\r\n\
+        X-Hop: for this hop\r\n\
+        Keep-Alive: timeout=5\r\n\
+        Proxy-Connection: keep-alive\r\n\
+        Upgrade: h2c\r\n\
+        Link: </style.css>; rel=preload\r\n\r\n"
+            .to_vec(),
+    );
+    let (_proxy, port) = hints_proxy(&origin, json!([]), json!({}));
+    for (early, last) in interim_over_h2_and_h3(&port, "/").await {
+        let [hint] = &early[..] else {
+            panic!("one 103: {early:?}");
+        };
+        assert_eq!(links(hint), (103, vec!["</style.css>; rel=preload".into()]));
+        for gone in HOP_FIELDS {
+            assert!(!hint.headers.contains_key(gone), "{gone}: {hint:?}");
+        }
+        assert_eq!((last.status, last.text()), (200, "ok".into()));
+    }
+}
+
+/// A request passes on at most eight 103s, each with a field section (RFC 9113 §6.5.2) no
+/// larger than `limits.maxHeadBytes`. The rest are dropped and counted on the origin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_passes_on_eight_103s_each_within_max_head_bytes() {
+    // 150 fields take 1.3 KiB on the wire, and a field section of 150 times 37 bytes.
+    let large: String = (0..150).map(|i| format!("x{i:03}: v\r\n")).collect();
+    let mut interim = format!("HTTP/1.1 103 Early Hints\r\n{large}\r\n").into_bytes();
+    for i in 0..10 {
+        interim.extend_from_slice(&hint(&format!("{i}.css")));
+    }
+    let origin = hinting(interim);
+    let scrape = json!([{ "name": "scrape", "when": { "path": "/metrics" }, "metrics": {} }]);
+    let top = json!({ "limits": { "maxHeadBytes": 4096 } });
+    let (_proxy, port) = hints_proxy(&origin, scrape, top);
+    let eight: Vec<_> = (0..8)
+        .map(|i| (103, vec![format!("</{i}.css>; rel=preload")]))
+        .collect();
+    for (early, last) in interim_over_h2_and_h3(&port, "/").await {
+        assert_eq!(early.iter().map(links).collect::<Vec<_>>(), eight);
+        assert_eq!((last.status, last.text()), (200, "ok".into()));
+    }
+    // A request is counted once its response is sent, which its client may see first.
+    let label = format!("origin=\"{}\"", origin.addr);
+    let mut h2 = H2::connect(port.addr, HOST).await.unwrap();
+    let started = Instant::now();
+    let dropped = loop {
+        let metrics = h2.fetch(get(h2.uri("/metrics"))).await.unwrap().text();
+        let dropped = metrics
+            .lines()
+            .filter(|l| l.starts_with("upstreamer_upstream_early_hints_dropped_total{"))
+            .find(|l| l.contains(&label))
+            .and_then(|l| l.rsplit(' ').next()?.parse::<u64>().ok());
+        if dropped == Some(6) || started.elapsed() > PATIENCE {
+            break dropped;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        dropped,
+        Some(6),
+        "the large 103 and the two past the eighth, of two requests"
+    );
+}
+
+/// An origin's bytes past its final response are not a response: a 103 there reaches no
+/// client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_103_after_the_final_response_is_dropped() {
+    let origin = Origin::answering(|_| [hint("early.css"), ok("ok"), hint("late.css")].concat());
+    let (_proxy, port) = hints_proxy(&origin, json!([]), json!({}));
+    for (early, last) in interim_over_h2_and_h3(&port, "/").await {
+        let early: Vec<_> = early.iter().map(links).collect();
+        assert_eq!(early, [(103, vec!["</early.css>; rel=preload".into()])]);
+        assert_eq!((last.status, last.text()), (200, "ok".into()));
+    }
+}
+
+/// Site headers, a `headers` step and compression edit the final response only: a 103 goes
+/// on as the origin sent it, but for the fields for one hop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_steps_that_edit_a_response_leave_its_103s_alone() {
+    let page = "<p>the same paragraph, again</p>\n".repeat(200);
+    let origin = Origin::answering({
+        let page = page.clone();
+        move |_| {
+            let last = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{page}",
+                page.len()
+            );
+            [&hint("style.css")[..], last.as_bytes()].concat()
+        }
+    });
+    let port = reserve_udp();
+    let mut sites = tls_site(
+        port.addr,
+        json!([
+            { "encode": ["gzip"] },
+            { "headers": { "X-Step": "step" } },
+            { "proxy": { "to": origin.url(), "earlyHints": true } },
+        ]),
+    );
+    sites[0]["headers"] = json!({ "X-Site": "site" });
+    let _proxy = Proxy::start(sites);
+    let mut h2 = H2::connect(port.addr, HOST).await.unwrap();
+    let request = http::Request::get(h2.uri("/"))
+        .header("accept-encoding", "gzip")
+        .body(())
+        .unwrap();
+    let mut early = Vec::new();
+    let last = h2.fetch_interim(request, |p| early.push(p)).await.unwrap();
+    let [hint] = &early[..] else {
+        panic!("one 103: {early:?}");
+    };
+    let names: Vec<&str> = hint.headers.keys().map(http::HeaderName::as_str).collect();
+    assert_eq!(names, ["link"], "{hint:?}");
+    assert_eq!(header_values(&last, "x-site"), ["site"]);
+    assert_eq!(header_values(&last, "x-step"), ["step"]);
+    assert_eq!(header_values(&last, "content-encoding"), ["gzip"]);
+}
+
+/// An error route answers with a final response only. The 103 the failed step passed on
+/// stays with the client, and a 103 from the error route's own origin goes no further.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_route_answers_after_the_103_of_the_step_that_failed() {
+    let failing = hint_then_close("first.css");
+    let error_pages = Origin::answering(|_| [hint("error.css"), ok("error page")].concat());
+    let port = reserve_udp();
+    let mut sites = tls_site(
+        port.addr,
+        json!([{ "proxy": { "to": failing.url(), "earlyHints": true } }]),
+    );
+    sites[0]["errors"] = json!([{
+        "status": [502],
+        "routes": [{ "proxy": { "to": error_pages.url(), "earlyHints": true } }],
+    }]);
+    let _proxy = Proxy::start(sites);
+    let mut h2 = H2::connect(port.addr, HOST).await.unwrap();
+    let mut early = Vec::new();
+    let last = h2.fetch_interim(get(h2.uri("/")), |p| early.push(links(&p)));
+    let last = last.await.unwrap();
+    assert_eq!(early, [(103, vec!["</first.css>; rel=preload".into()])]);
+    assert_eq!((last.status, last.text()), (200, "error page".into()));
+}
+
+/// A client holds the hints of the origin that sent them, so a request that passed a 103 on
+/// is not moved to another origin when that one fails: the failure is answered. A request
+/// that passed none moves as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_that_passed_a_103_on_stays_on_its_origin() {
+    let failing = hint_then_close("failing.css");
+    let answering = Origin::answering(|_| [hint("answering.css"), ok("answered")].concat());
+    let port = reserve_udp();
+    let proxy = json!({ "to": [failing.url(), answering.url()], "retries": 1, "earlyHints": true });
+    let _proxy = Proxy::start(tls_site(port.addr, json!([{ "proxy": proxy }])));
+    let mut h2 = H2::connect(port.addr, HOST).await.unwrap();
+    let mut outcomes = Vec::new();
+    for _ in 0..2 {
+        let mut early = Vec::new();
+        let last = h2.fetch_interim(get(h2.uri("/")), |p| early.push(links(&p)));
+        let last = last.await.unwrap();
+        outcomes.push((early, last.status));
+    }
+    outcomes.sort();
+    let hinted = |name: &str| vec![(103, vec![format!("</{name}>; rel=preload")])];
+    assert_eq!(
+        outcomes,
+        [(hinted("answering.css"), 200), (hinted("failing.css"), 502)],
+        "round robin starts one request on each origin"
+    );
 }
 
 /// RFC 9110 §7.7: content with a `no-transform` cache directive is not transformed; the
