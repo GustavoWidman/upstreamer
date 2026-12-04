@@ -255,6 +255,110 @@ static one counts the load generator's requests, with perf wrapping the load
 generator. Runs go to `gate.jsonl` in the session, never to the matrix's
 results.
 
+## Counts per request
+
+`bench counts` measures what one request costs the proxy in numbers that do
+not move with the host's speed or load, so a shared CI runner can compare two
+binaries. Every pull request gets them: check.yml's `bench counts` jobs run
+main's binary at the pull request's base against the pull request's and keep
+one comment on the pull request up to date with the result. Throughput stays
+with `bench run` on the bench host.
+
+The binary measured is `upstreamer-unguided`: the release profile (fat LTO,
+one codegen unit, panic abort) without profile guidance. A guided build trains
+on a load whose timing decides part of the profile, so two guided builds of
+one source differ, and that difference would show in the counts as if the
+pull request had made it. Unguided, the counts follow the code alone, and the
+build takes the cached dependencies and the one crate where a guided one
+rebuilds everything after a training run. CI's `build unguided x86_64-linux`
+job builds it once per run and keeps it in the Actions cache, main's for each
+of its commits; the counts jobs only fetch the two binaries.
+
+| Metric | What it is | How |
+|---|---|---|
+| instructions | instructions executed, every thread, libc and the TLS library's assembly included | cachegrind |
+| heap allocations | calls to an allocation entry point: mimalloc's three (the Rust heap) and glibc's (the C code under rustls) | bpftrace uprobes |
+| bytes allocated | the sizes those calls asked for | bpftrace uprobes |
+| syscalls | system calls of every thread, with each call's own count below the table | bpftrace, `raw_syscalls:sys_enter` |
+| heap held per idle connection | `idle-tls` only: bytes and blocks allocated while connections open and make one request each, and still live once they sit idle | bpftrace uprobes and uretprobes |
+| binary size | the release binary's file size | |
+
+DHAT would give instructions and allocations in one run, but the binary's
+global allocator is mimalloc, whose calls DHAT does not see, so allocations
+come from uprobes on the binary itself.
+
+Each scenario drives the proxy with one client on one connection, one request
+at a time, so a run does the same work in the same order every time. The cost
+of a request is marginal: after a warm-up connection, a connection of 2N
+requests is measured against one of N, and the difference divided by N is
+what one more request costs, with startup, config loading and connection
+setup cancelled out. cachegrind needs two proxy processes for it. The bpftrace
+run goes at full speed, so it takes five times the requests: its counters are
+read at a marker (the harness's `kill(pid, 0)` on the proxy) after each
+connection, three 5N/10N pairs in one process, median of the three.
+`tls-handshake` opens a new connection per request, so its cost includes the
+full handshake. `h1-all` runs its health probes once an hour, since how many
+land in a run follows its length, not its requests.
+
+| Scenario | N (cachegrind) | Scenario | N (cachegrind) |
+|---|---|---|---|
+| `h1`, `h1-tls`, `h1-all` | 200 | `tls-handshake` | 50 |
+| `h2-tls`, `static-h2`, `h3` | 200 | `large-response`, `large-upload` | 40 |
+| `idle-tls` | 500 connections | | |
+
+aws-lc's CPU jitter entropy source samples the clock until it has jittered
+enough, so its instruction count follows the host: on identical binaries it
+moved `h1` by up to 16%. Its functions are left out of the instruction count.
+
+### Noise
+
+Measured on GitHub's x86_64 runners: two builds of one source against each
+other, four repetitions each, eight samples per cell, the spread (largest less
+smallest). Instructions take the larger spread of two such runs.
+
+| Scenario | instructions | allocations | bytes | syscalls |
+|---|---|---|---|---|
+| `h1` | 26 (0.12%) | 0 | 0 | 0.00 |
+| `h1-tls` | 54 (0.19%) | 0.00 | 0.1 | 0.01 |
+| `h1-all` | 23 (0.09%) | 0.00 | 0.0 | 0.00 |
+| `h2-tls` | 52 (0.17%) | 0.00 | 0.5 | 0.00 |
+| `static-h2` | 86 (0.45%) | 0.00 | 0.1 | 0.00 |
+| `h3` | 3,112 (1.23%) | 0.09 | 4.8 | 0.93 |
+| `tls-handshake` | 8,127 (0.77%) | 0.00 | 0.4 | 0.01 |
+| `large-response` | 55,745 (1.57%) | 0.04 | 9.9 | 10.9 |
+| `large-upload` | 4,487 (0.12%) | 0.02 | 658 | 13.7 |
+
+`idle-tls` held 3,456 bytes in 7 blocks per connection on every run. HTTP/3
+moves with QUIC's timers and acknowledgements, and the 1 MiB bodies with how
+many bytes each read finds, which follows the timing of client, proxy and
+origin. The two builds were the same size to the byte.
+
+The comment marks a change with ⚠️ when it exceeds twice its cell's spread
+and the metric's floor: 20 instructions, half an allocation, 16 bytes, half a
+syscall, 4 KiB of binary. One more heap allocation per request therefore shows
+in every scenario; one more syscall shows everywhere but `h3` and the 1 MiB
+bodies. `NOISE` in `harness/counts.py` holds the spreads; `bench counts --reps
+4` with two builds of one source as base and head prints them again.
+
+### Running it
+
+Linux only, with root for bpftrace (the harness runs it through `sudo -n`):
+
+```
+nix build .#upstreamer-unguided -o head && nix build github:GustavoWidman/upstreamer#upstreamer-unguided -o base
+nix run .#bench-counts -- counts --base base/bin/upstreamer --head head/bin/upstreamer
+```
+
+`--scenarios` takes a comma list, `--reps` repeats everything and reports
+medians. Without `--base` it reports the head's counts alone. Results go to
+`<out>/counts/counts.json` and `counts.md`; `bench counts-report` merges the
+`counts.json` of several runs over disjoint scenarios into one report, which
+is how CI's three jobs become one comment.
+
+`bench-counts` is the same harness as `bench` with only the tools counts
+need, from the flake's nixpkgs: valgrind, bpftrace, and the h2load and origin
+the package's profile trains with.
+
 ## Known noise
 
 - The VM's vCPUs share a power-limited mobile CPU; total load sets the clock,
