@@ -218,8 +218,8 @@ async fn only_x_real_ip_is_added_to_a_request_without_client_address_fields() {
     }
 }
 
-/// A client address field the step's `headers` names takes that edit, whatever the client
-/// sent; the fields it does not name are still replaced.
+/// A client address field the step's `headers` names is left to that edit, which reads what
+/// the client sent; the fields it does not name are still replaced.
 #[test]
 fn a_steps_headers_override_the_client_address_fields() {
     let origin = echo();
@@ -230,6 +230,7 @@ fn a_steps_headers_override_the_client_address_fields() {
             "cf-connecting-ip": "set",
             "True-Client-IP": null,
             "Forwarded": "for=edge",
+            "X-Client-IP": "{header.x-client-ip}",
         },
     } }])));
     let seen = proxy.client().roundtrip(&request_with(&FORGED)).text();
@@ -240,7 +241,8 @@ fn a_steps_headers_override_the_client_address_fields() {
     assert_eq!(values(&seen, "cf-connecting-ip"), ["set"], "{seen}");
     assert!(values(&seen, "true-client-ip").is_empty(), "{seen}");
     assert_eq!(values(&seen, "forwarded"), ["for=edge"], "{seen}");
-    assert_eq!(values(&seen, "x-client-ip"), ["127.0.0.1"], "{seen}");
+    assert_eq!(values(&seen, "x-client-ip"), ["192.0.2.5"], "{seen}");
+    assert_eq!(values(&seen, "client-ip"), ["127.0.0.1"], "{seen}");
 }
 
 /// `clientAddressHeaders = false` leaves the client address fields as the client sent them
