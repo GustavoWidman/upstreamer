@@ -215,28 +215,42 @@ async fn stream(core: Rc<Core>, info: ConnInfo, resolver: Resolver, _open: OpenS
         Some(parts) => head(&mut ex, parts, &snap.plan.server),
         None => Verdict::Respond(Status::new(408).expect("408 is a status code")),
     };
+    // The response, or the receive half of a malformed request to reset.
     let answered = match verdict {
-        Verdict::Malformed => None,
+        Verdict::Malformed => Err(recv),
         Verdict::Respond(status) => {
+            // Nothing more is read, so the receive half goes now with what it holds of the
+            // head: a client that gives the stream no flow-control credit holds the response
+            // back for as long as it keeps the connection.
             recv.stop_sending(Code::H3_NO_ERROR);
-            Some((pipeline::bare(&mut ex, status), None))
+            drop(recv);
+            Ok((pipeline::bare(&mut ex, status), None))
         }
-        Verdict::Run { length } => match request_body(&mut recv, length, &malformed).await {
-            Ok(body) => Some(pipeline::handle(&core, &snap, &mut ex, body).await),
-            Err(BodyError::Malformed) => None,
-            Err(BodyError::Gone) => {
-                core.exchanges.put(ex);
-                return;
+        Verdict::Run { length } => {
+            let answered = match request_body(&mut recv, length, &malformed).await {
+                Ok(body) => Some(pipeline::handle(&core, &snap, &mut ex, body).await),
+                Err(BodyError::Malformed) => None,
+                Err(BodyError::Gone) => {
+                    core.exchanges.put(ex);
+                    return;
+                }
+            };
+            match answered.filter(|_| !malformed.get()) {
+                Some(answered) => Ok(answered),
+                None => Err(recv),
             }
-        },
+        }
     };
-    let Some((resp, log)) = answered.filter(|_| !malformed.get()) else {
-        // RFC 9114 section 4.1.2: a malformed request is a stream error of type
-        // H3_MESSAGE_ERROR, which ends both directions of the stream.
-        recv.stop_sending(Code::H3_MESSAGE_ERROR);
-        send.stop_stream(Code::H3_MESSAGE_ERROR);
-        core.exchanges.put(ex);
-        return;
+    let (resp, log) = match answered {
+        Ok(answered) => answered,
+        Err(mut recv) => {
+            // RFC 9114 section 4.1.2: a malformed request is a stream error of type
+            // H3_MESSAGE_ERROR, which ends both directions of the stream.
+            recv.stop_sending(Code::H3_MESSAGE_ERROR);
+            send.stop_stream(Code::H3_MESSAGE_ERROR);
+            core.exchanges.put(ex);
+            return;
+        }
     };
     #[cfg(test)]
     crate::runtime::testing::observe(&core, &info);
