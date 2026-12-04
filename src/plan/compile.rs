@@ -339,6 +339,7 @@ impl<'s> Compiler<'s> {
             routes,
             errors: errors.into(),
             alt_svc: Box::new([]),
+            hsts: None,
             observe: access_log.map(|log| Observe {
                 log: Some(log),
                 metrics: false,
@@ -1095,6 +1096,44 @@ impl<'s> Compiler<'s> {
         Some((RegexId(index as u16), groups.min(u8::MAX as usize) as u8))
     }
 
+    /// The `Strict-Transport-Security` value of a TLS site. Unset, it is on exactly when
+    /// `redirected`: the site's names are answered over plain HTTP only with a redirect, so
+    /// no plain-HTTP service of this proxy under those names breaks when a browser holds
+    /// them to HTTPS on every port (RFC 6797 §8.3).
+    fn hsts(
+        &mut self,
+        hsts: Option<&config::Hsts>,
+        redirected: bool,
+        at: &Where,
+    ) -> Option<Box<[u8]>> {
+        let default = config::HstsPolicy::default();
+        let policy = match hsts {
+            None if redirected => &default,
+            None | Some(config::Hsts::Off) => return None,
+            Some(config::Hsts::On(policy)) => policy,
+        };
+        if policy.preload
+            && (!policy.include_sub_domains || policy.max_age < config::HstsPolicy::YEAR)
+        {
+            self.error(
+                &at.at("preload"),
+                format!(
+                    "the preload list (hstspreload.org) takes only a policy with \
+                     `includeSubDomains` and a `maxAge` of at least {} (one year)",
+                    config::HstsPolicy::YEAR
+                ),
+            );
+        }
+        let mut value = format!("max-age={}", policy.max_age);
+        if policy.include_sub_domains {
+            value.push_str("; includeSubDomains");
+        }
+        if policy.preload {
+            value.push_str("; preload");
+        }
+        Some(value.into_bytes().into())
+    }
+
     fn listeners(&mut self, config: &Config, sites: &mut Vec<SitePlan>) -> Derived {
         let mut listeners: Vec<(ListenerKey, Vec<HostEntry>)> = Vec::new();
         let mut certs: Vec<CertSource> = Vec::new();
@@ -1158,6 +1197,11 @@ impl<'s> Compiler<'s> {
                             .collect();
                     }
                     let redirected = tls.redirect_http && site.listen.is_none();
+                    sites[i].hsts = self.hsts(
+                        tls.hsts.as_ref(),
+                        redirected && !config.listen.http.is_empty(),
+                        &at.at("tls").at("hsts"),
+                    );
                     let http01 = tls.acme.as_ref().is_some_and(|a| {
                         a.challenge.unwrap_or(config::acme::Challenge::Http01)
                             == config::acme::Challenge::Http01
@@ -1392,6 +1436,7 @@ fn tokens_site_plan(slots: [Option<RouteSlot>; 2]) -> SitePlan {
         },
         errors: Box::new([]),
         alt_svc: Box::new([]),
+        hsts: None,
         observe: None,
     }
 }
@@ -1435,6 +1480,7 @@ fn redirect_site(https_port: u16, acme_http01: bool, slots: [Option<RouteSlot>; 
         },
         errors: Box::new([]),
         alt_svc: Box::new([]),
+        hsts: None,
         observe: None,
     }
 }
@@ -1666,6 +1712,88 @@ mod tests {
         format!(
             r#"{{"version":1,"sites":[{{"name":"a","hosts":["a.example"],"routes":{routes}}}]}}"#
         )
+    }
+
+    /// The `Strict-Transport-Security` value of the one site of a config whose top level
+    /// has `top` and whose site has `site`, both JSON members.
+    fn hsts_of(top: &str, site: &str) -> Option<String> {
+        let json = format!(
+            r#"{{"version":1,{top}"sites":[{{"name":"a","hosts":["a.example"],{site}}}]}}"#
+        );
+        let (plan, _) = compile_json(&json, &[]).expect("a valid config");
+        let value = plan.sites[0].hsts.as_deref()?;
+        Some(String::from_utf8(value.to_vec()).unwrap())
+    }
+
+    #[test]
+    fn hsts_is_on_by_default_exactly_where_plain_http_is_redirected() {
+        let tls = |more: &str| format!(r#""tls":{{"cert":"/a","key":"/b"{more}}}"#);
+        let year = Some("max-age=31536000".to_owned());
+        assert_eq!(hsts_of("", &tls("")), year, "redirected");
+        assert_eq!(
+            hsts_of("", &tls(r#","redirectHttp":false"#)),
+            None,
+            "plain HTTP not redirected"
+        );
+        let own = format!(r#"{},"listen":["127.0.0.1:8443"]"#, tls(""));
+        assert_eq!(hsts_of("", &own), None, "addresses of its own");
+        let no_http = r#""listen":{"http":[]},"#;
+        assert_eq!(hsts_of(no_http, &tls("")), None, "no plain HTTP address");
+        assert_eq!(hsts_of("", r#""routes":[]"#), None, "a plain site");
+        let acme = r#""tls":{"acme":{"email":"a@a.example"},"redirectHttp":false}"#;
+        assert_eq!(hsts_of(r#""acme":{"stateDirectory":"/s"},"#, acme), None);
+    }
+
+    #[test]
+    fn hsts_set_on_a_site_overrides_the_default() {
+        let tls = |more: &str| format!(r#""tls":{{"cert":"/a","key":"/b"{more}}}"#);
+        assert_eq!(hsts_of("", &tls(r#","hsts":false"#)), None);
+        assert_eq!(
+            hsts_of("", &tls(r#","redirectHttp":false,"hsts":true"#)).as_deref(),
+            Some("max-age=31536000")
+        );
+        let own = format!(
+            r#"{},"listen":["127.0.0.1:8443"]"#,
+            tls(r#","hsts":{"maxAge":0}"#)
+        );
+        assert_eq!(hsts_of("", &own).as_deref(), Some("max-age=0"));
+        assert_eq!(
+            hsts_of(
+                "",
+                &tls(r#","hsts":{"maxAge":600,"includeSubDomains":true}"#)
+            )
+            .as_deref(),
+            Some("max-age=600; includeSubDomains")
+        );
+        let preload = r#","hsts":{"maxAge":63072000,"includeSubDomains":true,"preload":true}"#;
+        assert_eq!(
+            hsts_of("", &tls(preload)).as_deref(),
+            Some("max-age=63072000; includeSubDomains; preload")
+        );
+    }
+
+    #[test]
+    fn hsts_preload_needs_include_sub_domains_and_a_year() {
+        let site = |hsts: &str| {
+            format!(
+                r#"{{"version":1,"sites":[{{"name":"a","hosts":["a.example"],
+                    "tls":{{"cert":"/a","key":"/b","hsts":{hsts}}}}}]}}"#
+            )
+        };
+        let refused = [
+            "/sites/0/tls/hsts/preload: the preload list (hstspreload.org) takes only a policy \
+             with `includeSubDomains` and a `maxAge` of at least 31536000 (one year)",
+        ];
+        assert_eq!(errors(&site(r#"{"preload":true}"#), &[]), refused);
+        assert_eq!(
+            errors(
+                &site(r#"{"preload":true,"includeSubDomains":true,"maxAge":31535999}"#),
+                &[]
+            ),
+            refused
+        );
+        let year = r#"{"preload":true,"includeSubDomains":true,"maxAge":31536000}"#;
+        compile_json(&site(year), &[]).expect("a year with includeSubDomains is preloadable");
     }
 
     #[test]

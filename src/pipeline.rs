@@ -238,7 +238,9 @@ fn redirect(ex: &mut Exchange, status: Status, location: ASpan) -> Result<Respon
 
 /// Final header edits, one fixed order for every response of a site:
 /// 0. `Alt-Svc` advertising HTTP/3 on the connection's port, on h1 and h2 responses of a site
-///    that serves it, so a site header or step op can still change it,
+///    that serves it, and the site's `Strict-Transport-Security` on a response over TLS that
+///    has none from its origin (RFC 6797 §7.2: never over plain HTTP), so a site header or step
+///    op can still change or remove either,
 /// 1. site headers,
 /// 2. pending step ops in step order (the error route's alone when one answered),
 /// 3. `Retry-After` on a 429 or 503 this proxy refused itself (a `limit` step, a pool with no
@@ -260,6 +262,12 @@ pub(crate) fn finalize(site: &SitePlan, ex: &mut Exchange, resp: &mut Response) 
             .find(|(port, _)| *port == ex.conn.listener.addr.port())
     {
         fields.set_known(Known::AltSvc, alt_svc);
+    }
+    if ex.conn.scheme == Scheme::Https
+        && let Some(hsts) = &site.hsts
+        && fields.get(Known::StrictTransportSecurity).is_none()
+    {
+        fields.append_known(Known::StrictTransportSecurity, hsts);
     }
     for op in site.headers.iter() {
         match &op.value {
@@ -394,6 +402,7 @@ mod tests {
             },
             errors: Box::new([]),
             alt_svc: Box::new([]),
+            hsts: None,
             observe: None,
         }
     }
@@ -445,6 +454,66 @@ mod tests {
             .live()
             .find(|(n, _, _)| *n == name.as_bytes())
             .map(|(_, v, _)| std::str::from_utf8(v).unwrap())
+    }
+
+    /// The Strict-Transport-Security fields of a response finalized for a site that sends
+    /// `max-age=600`, over `scheme`, with `origin` from the handler and `op` from a step
+    /// (`Some(None)` removes the field).
+    fn hsts(scheme: Scheme, origin: Option<&str>, op: Option<Option<&str>>) -> Vec<String> {
+        let mut ex = exchange("GET", &[]);
+        ex.conn.scheme = scheme;
+        if let Some(value) = op {
+            let name = ex.arena.push(b"strict-transport-security");
+            let value = value.map(|v| ex.arena.push(v.as_bytes()));
+            ex.pending.ops.push(PendingOp {
+                name,
+                tag: Known::StrictTransportSecurity,
+                value,
+            });
+        }
+        let mut resp = page(&mut ex, 200);
+        if let Some(value) = origin {
+            resp.head
+                .fields
+                .push(b"Strict-Transport-Security", value.as_bytes());
+        }
+        let site = SitePlan {
+            hsts: Some((*b"max-age=600").into()),
+            ..site()
+        };
+        finalize(&site, &mut ex, &mut resp);
+        resp.head
+            .fields
+            .values_known(Known::StrictTransportSecurity)
+            .map(|v| String::from_utf8(v.to_vec()).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn hsts_goes_on_responses_over_tls_that_carry_none() {
+        assert_eq!(hsts(Scheme::Https, None, None), ["max-age=600"]);
+        assert!(
+            hsts(Scheme::Http, None, None).is_empty(),
+            "RFC 6797 §7.2: never over plain HTTP"
+        );
+        assert_eq!(
+            hsts(Scheme::Https, Some("max-age=0"), None),
+            ["max-age=0"],
+            "the origin's own is kept, alone"
+        );
+    }
+
+    #[test]
+    fn a_headers_step_replaces_or_removes_hsts() {
+        assert_eq!(
+            hsts(Scheme::Https, None, Some(Some("max-age=5"))),
+            ["max-age=5"]
+        );
+        assert_eq!(
+            hsts(Scheme::Https, Some("max-age=0"), Some(Some("max-age=5"))),
+            ["max-age=5"]
+        );
+        assert!(hsts(Scheme::Https, None, Some(None)).is_empty());
     }
 
     #[test]
