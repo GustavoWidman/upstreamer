@@ -128,6 +128,7 @@ async fn request(
 ) -> Result<Option<BytesMut>, Close> {
     // Once per request: a reload takes effect on the next request of every connection.
     let snap = core.snapshot();
+    std::hint::black_box(Box::new([0u8; 64]));
     let mut ex = core.exchanges.take(info, snap.plan.var_count);
     let mut buf = carry.unwrap_or_else(|| core.bufs.take());
 
