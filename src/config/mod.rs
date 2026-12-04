@@ -313,6 +313,71 @@ pub(crate) struct SiteTls {
     pub redirect_http: bool,
     #[serde(default)]
     pub http3: Option<bool>,
+    /// `Strict-Transport-Security` on the site's HTTPS responses. Absent: on, with the
+    /// default policy, exactly when the site's plain HTTP requests are redirected.
+    #[serde(default)]
+    pub hsts: Option<Hsts>,
+}
+
+/// `true` (the default policy), `false`, or the policy as an object.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Hsts {
+    Off,
+    On(HstsPolicy),
+}
+
+/// RFC 6797 §6.1 directives. `preload` is not an RFC directive: it asks the hstspreload.org
+/// list to take the site, which lists only `includeSubDomains` policies of a year or more.
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct HstsPolicy {
+    /// Seconds. `0` tells a browser to forget the policy (RFC 6797 §6.1.1).
+    #[serde(default = "HstsPolicy::year")]
+    pub max_age: u32,
+    #[serde(default)]
+    pub include_sub_domains: bool,
+    #[serde(default)]
+    pub preload: bool,
+}
+
+impl HstsPolicy {
+    pub const YEAR: u32 = 31_536_000;
+
+    fn year() -> u32 {
+        HstsPolicy::YEAR
+    }
+}
+
+impl Default for HstsPolicy {
+    fn default() -> Self {
+        HstsPolicy {
+            max_age: HstsPolicy::YEAR,
+            include_sub_domains: false,
+            preload: false,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Hsts {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Hsts;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("true, false, or { maxAge?, includeSubDomains?, preload? }")
+            }
+            fn visit_bool<E: de::Error>(self, on: bool) -> Result<Hsts, E> {
+                Ok(match on {
+                    true => Hsts::On(HstsPolicy::default()),
+                    false => Hsts::Off,
+                })
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Hsts, A::Error> {
+                Deserialize::deserialize(de::value::MapAccessDeserializer::new(map)).map(Hsts::On)
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 /// A route fragment file, named by an `include` step. `fragment` must be 1.
@@ -1113,6 +1178,40 @@ mod tests {
 
     fn config(json: &[u8]) -> Result<Config, SchemaError> {
         parse_config(Format::Json, json).map(|parsed| parsed.value)
+    }
+
+    #[test]
+    fn hsts_is_a_boolean_or_a_policy() {
+        let hsts = |value: &str| {
+            let json = format!(
+                r#"{{"version":1,"sites":[{{"name":"a","hosts":["a.example"],
+                    "tls":{{"cert":"/a","key":"/b","hsts":{value}}}}}]}}"#
+            );
+            config(json.as_bytes()).map(|mut c| c.sites.remove(0).tls.unwrap().hsts)
+        };
+        let policy = |max_age, include_sub_domains, preload| {
+            Some(Hsts::On(HstsPolicy {
+                max_age,
+                include_sub_domains,
+                preload,
+            }))
+        };
+        assert_eq!(hsts("null").unwrap(), None);
+        assert_eq!(hsts("true").unwrap(), policy(31_536_000, false, false));
+        assert_eq!(hsts("false").unwrap(), Some(Hsts::Off));
+        assert_eq!(hsts("{}").unwrap(), policy(31_536_000, false, false));
+        assert_eq!(hsts(r#"{"maxAge":0}"#).unwrap(), policy(0, false, false));
+        assert_eq!(
+            hsts(r#"{"maxAge":63072000,"includeSubDomains":true,"preload":true}"#).unwrap(),
+            policy(63_072_000, true, true)
+        );
+        let e = hsts(r#"{"maxage":1}"#).unwrap_err();
+        assert_eq!(e.pointer, "/sites/0/tls/hsts/maxage", "{}", e.message);
+        let e = hsts(r#"{"maxAge":-1}"#).unwrap_err();
+        assert_eq!(e.pointer, "/sites/0/tls/hsts/maxAge", "{}", e.message);
+        let e = hsts(r#""max-age=1""#).unwrap_err();
+        assert_eq!(e.pointer, "/sites/0/tls/hsts", "{}", e.message);
+        assert!(e.message.contains("true, false, or {"), "{}", e.message);
     }
 
     #[test]

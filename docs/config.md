@@ -138,6 +138,26 @@ site's HTTPS redirect may not share a host either: `check` names both sites.
 | `acme` | | `{ email, directory?, challenge? }`: the certificate is issued and renewed by this process, see [Certificates](#certificates) |
 | `redirectHttp` | `true` | answer plain HTTP requests for the site's hosts, on `listen.http`, with a 308 redirect to HTTPS. Only for sites on the default addresses |
 | `http3` | the top-level `http3` | serve HTTP/3 beside HTTPS and advertise it with `Alt-Svc` |
+| `hsts` | on when `redirectHttp` is in effect | `true`, `false`, or `{ maxAge?, includeSubDomains?, preload? }`: the `Strict-Transport-Security` policy, see below |
+
+`hsts` sends HTTP Strict Transport Security (RFC 6797): a browser that has seen it uses HTTPS
+for the site's names, on every port, until `maxAge` runs out, and refuses to click through a
+certificate warning. It goes on every response the site sends over HTTPS and HTTP/3 (errors,
+redirects, files and proxied answers included) and never on plain HTTP. A response whose origin
+sent its own `Strict-Transport-Security` keeps that one, and the site's or a step's `headers`
+set or remove the field after both, so one part of a site can send another policy or none.
+
+| key | default | meaning |
+|---|---|---|
+| `maxAge` | `31536000` (one year) | seconds a browser keeps the policy. `0` tells browsers to forget it: send that for a while before turning `hsts` off |
+| `includeSubDomains` | `false` | the policy covers every name under the site's names too |
+| `preload` | `false` | ask to be on the browsers' built-in list ([hstspreload.org](https://hstspreload.org)). `check` refuses it without `includeSubDomains` and a `maxAge` of at least a year, the list's own terms |
+
+Left unset, `hsts` is on, with the defaults, exactly when the site's plain HTTP requests are
+redirected: `redirectHttp` on, the site on the default addresses, and `listen.http` not empty.
+A TLS site that serves plain HTTP on purpose, or listens on addresses of its own, sends none
+unless it sets `hsts`, because the policy binds a name on every port and would break a plain
+HTTP service under that name. `hsts = true` is the default policy, `hsts = false` sends none.
 
 A certificate file that is missing, unreadable or that does not match its key does not fail the
 config. The site's names keep the certificate they had, or get a self-signed one for each name,
