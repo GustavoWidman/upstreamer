@@ -129,6 +129,11 @@
         else
           packageWith extra null;
       upstreamer = variant { };
+      # The release profile without profile guidance: what `bench counts` measures. Its
+      # dependencies build once and come from the cache, where a guided build's follow the
+      # profile, which changes with the source; and two guided builds of one source differ
+      # where the training run's timing did.
+      upstreamer-unguided = packageWith { } null;
 
       # Origins from Kubernetes EndpointSlices (`proxy.to.kubernetes`): the default build with
       # the `kubernetes` cargo feature, which adds the discovery thread and its API client.
@@ -219,7 +224,7 @@
     in
     {
       packages = {
-        inherit upstreamer kubernetes;
+        inherit upstreamer kubernetes upstreamer-unguided;
         default = upstreamer;
       }
       // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
@@ -339,9 +344,10 @@
               h2load
             ];
             kind = [ (depsWith (plainArgs // kubernetesArgs) null) ];
-            # The package itself, which check.yml keeps per commit of main so that a pull
-            # request's `bench counts` job measures main's own binary instead of building it.
-            binary = [ upstreamer ];
+            unguided = [ (depsWith { } null) ];
+            # The binary `bench counts` measures, which check.yml keeps per commit of main so that
+            # a pull request's counts jobs measure main's own instead of building it.
+            binary = [ upstreamer-unguided ];
             fuzz = [ toolchain.nightly ];
           };
       };

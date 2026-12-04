@@ -79,6 +79,11 @@ jobs:
             system: x86_64-linux
             builds: test-kubernetes
             checks: upstreamer-test-kubernetes
+          - name: package x86_64-linux
+            runner: ubuntu-24.04
+            system: x86_64-linux
+            builds: package
+            checks: upstreamer
           - name: package aarch64-linux
             runner: ubuntu-24.04-arm
             system: aarch64-linux
@@ -119,7 +124,7 @@ jobs:
             builds: vm
             kvm: true
             checks: vm-upgrade
-    steps: &nix-steps
+    steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/nix
         with:
@@ -139,21 +144,6 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           builds: ${{ matrix.builds }}
-      # The binary itself, which the counts jobs measure without building it: main's for each
-      # of its commits, a pull request's for its own run.
-      - name: Export the binary for the counts jobs
-        id: binary
-        if: matrix.name == 'package x86_64-linux'
-        continue-on-error: true
-        run: |
-          .github/actions/nix/builds key binary
-          .github/actions/nix/builds export binary "$RUNNER_TEMP/nix-builds/binary"
-      - if: steps.binary.outputs.exported == 'true'
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/nix-builds/binary
-          key: ${{ steps.binary.outputs.key }}
       # Records the tree that passed, so the release run of the same tree on main can reuse
       # this check (see .github/scripts/checked-tree): the pushed commit's tree, or on a pull
       # request the merge of the head into the base. The run must succeed as a whole, every
@@ -172,23 +162,36 @@ jobs:
           path: ${{ runner.temp }}/nix-check-tree
           retention-days: 30
 
-  # The nix job for the x86_64-linux package, on its own so that the counts jobs can wait for
-  # it alone.
-  package:
-    name: ${{ matrix.name }}
+  # The binary the counts jobs measure: the release profile without profile guidance
+  # (nix/package.nix, upstreamer-unguided), kept in the Actions cache per tree: main's for each
+  # of its commits, a pull request's for its own run.
+  unguided:
+    name: build unguided x86_64-linux
     if: ${{ !inputs.skip-nix }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    strategy:
-      matrix:
-        include:
-          - name: package x86_64-linux
-            runner: ubuntu-24.04
-            system: x86_64-linux
-            builds: package
-            checks: upstreamer
-            kvm: false
-    steps: *nix-steps
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/nix
+        with:
+          builds: unguided
+      - run: nix build --print-build-logs --no-link .#upstreamer-unguided
+      - uses: ./.github/actions/nix/save
+        if: ${{ !cancelled() }}
+        with:
+          builds: unguided
+      - name: Export the binary
+        id: binary
+        continue-on-error: true
+        run: |
+          .github/actions/nix/builds key binary
+          .github/actions/nix/builds export binary "$RUNNER_TEMP/nix-builds/binary"
+      - if: steps.binary.outputs.exported == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/nix-builds/binary
+          key: ${{ steps.binary.outputs.key }}
 
   # Discovery against a real API server: kind on the runner's docker, the Role of
   # docs/kubernetes-rbac.yaml and nothing more (tests/kubernetes/run.sh). The client's tests,
@@ -227,12 +230,12 @@ jobs:
   # What the pull request does to the proxy's cost per request: instructions, heap allocations,
   # bytes allocated and syscalls per scenario, which do not move with the runner's speed or
   # load (bench/README.md, "Counts per request"). Each job measures a few scenarios, main's
-  # binary against the pull request's on one runner, both from the Actions cache and neither
-  # built here; counts-report posts them. They inform and never gate: no ruleset requires them
+  # release build without profile guidance against the pull request's on one runner, both from
+  # the Actions cache and neither built here; counts-report posts them. They inform and never gate: no ruleset requires them
   # and they cannot fail the run.
   counts:
     name: bench counts ${{ matrix.group }}
-    needs: package
+    needs: unguided
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 8
@@ -283,7 +286,7 @@ jobs:
         run: |
           printf 'extra-substituters = file://%s?trusted=1&priority=10\n' "$RUNNER_TEMP/nix-builds/binary" \
             >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
-          attr=packages.x86_64-linux.upstreamer
+          attr=packages.x86_64-linux.upstreamer-unguided
           # --max-jobs 0: substituted, never compiled.
           nix build --max-jobs 0 --out-link "$RUNNER_TEMP/head-bin" ".#$attr"
           if nix build --max-jobs 0 --out-link "$RUNNER_TEMP/base-bin" "path:$RUNNER_TEMP/base#$attr"; then
@@ -346,9 +349,10 @@ jobs:
             echo '<!-- bench-counts -->'
             echo '### Proxy cost per request'
             echo
-            echo "$against, on GitHub's x86_64 runners ($cpu or alike). Counts, not time:" \
-              "[bench/README.md](../blob/$HEAD_SHA/bench/README.md#counts-per-request) says how" \
-              "each is measured and the noise the ⚠️ threshold comes from."
+            echo "$against: the release build without profile guidance (\`upstreamer-unguided\`)," \
+              "whose counts follow the code alone, on GitHub's x86_64 runners ($cpu or alike)." \
+              "Counts, not time: [bench/README.md](../blob/$HEAD_SHA/bench/README.md#counts-per-request)" \
+              "says how each is measured and the noise the ⚠️ threshold comes from."
           } > "$RUNNER_TEMP/header.md"
           PYTHONPATH=bench python3 -m harness --out "$RUNNER_TEMP/report" counts-report \
             --header "$RUNNER_TEMP/header.md" "${results[@]}"
