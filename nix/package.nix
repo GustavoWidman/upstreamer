@@ -339,6 +339,9 @@
               h2load
             ];
             kind = [ (depsWith (plainArgs // kubernetesArgs) null) ];
+            # The package itself, which check.yml keeps per commit of main so that a pull
+            # request's `bench counts` job measures main's own binary instead of building it.
+            binary = [ upstreamer ];
             fuzz = [ toolchain.nightly ];
           };
       };

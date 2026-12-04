@@ -143,6 +143,21 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           builds: ${{ matrix.builds }}
+      # main's binary for each of its commits, which a pull request's counts job measures
+      # against its own instead of building it again.
+      - name: Export main's binary
+        id: binary
+        if: matrix.name == 'package x86_64-linux' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        run: |
+          .github/actions/nix/builds key binary
+          .github/actions/nix/builds export binary "$RUNNER_TEMP/nix-builds/binary"
+      - if: steps.binary.outputs.exported == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/nix-builds/binary
+          key: ${{ steps.binary.outputs.key }}
       # Records the tree that passed, so the release run of the same tree on main can reuse
       # this check (see .github/scripts/checked-tree): the pushed commit's tree, or on a pull
       # request the merge of the head into the base. The run must succeed as a whole, every
@@ -194,3 +209,122 @@ jobs:
         if: ${{ matrix.stage == 'proxy' && !cancelled() }}
         with:
           builds: kind
+
+  # What the pull request does to the proxy's cost per request: instructions, heap allocations,
+  # bytes allocated and syscalls per scenario, which do not move with the runner's speed or
+  # load (bench/README.md, "Counts per request"). main's binary and the pull request's run on
+  # this one runner, and the table goes to the job summary and to a comment the job edits on
+  # every push. It informs and never gates: no ruleset requires it and it cannot fail the run.
+  counts:
+    name: bench counts
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    continue-on-error: true
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Check out main at the pull request's base
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          mkdir "$RUNNER_TEMP/base"
+          git archive "$BASE_SHA" | tar -x -C "$RUNNER_TEMP/base"
+      - uses: ./.github/actions/nix
+        with:
+          builds: package
+      # A commit of main from before main kept its binary has no key: it is built below.
+      - name: Find the binaries' cache keys
+        id: keys
+        run: |
+          builds=$GITHUB_WORKSPACE/.github/actions/nix/builds
+          key() { GITHUB_OUTPUT=/dev/stdout "$builds" key binary | sed -n 's/^key=//p'; }
+          printf 'head=%s\n' "$(key)" >> "$GITHUB_OUTPUT"
+          printf 'base=%s\n' "$(cd "$RUNNER_TEMP/base" && key || true)" >> "$GITHUB_OUTPUT"
+      - if: steps.keys.outputs.base != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/nix-builds/binary
+          key: ${{ steps.keys.outputs.base }}
+      # This pull request's binary from an earlier push that changed nothing it is built from.
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/nix-builds/binary
+          key: ${{ steps.keys.outputs.head }}
+      - name: Fetch or build both binaries
+        id: binaries
+        run: |
+          cached=$RUNNER_TEMP/nix-builds/binary
+          if [[ -f $cached/nix-cache-info ]]; then
+            printf 'extra-substituters = file://%s?trusted=1&priority=10\n' "$cached" >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
+          fi
+          attr=packages.x86_64-linux.upstreamer
+          origin() {
+            if [[ -f $cached/nix-cache-info ]] && nix path-info --store "file://$cached" "$1" > /dev/null 2>&1; then
+              echo cached
+            else
+              echo built
+            fi
+          }
+          base=$(nix eval --raw "path:$RUNNER_TEMP/base#$attr.outPath")
+          head=$(nix eval --raw ".#$attr.outPath")
+          printf 'base=%s\nhead=%s\n' "$(origin "$base")" "$(origin "$head")" >> "$GITHUB_OUTPUT"
+          nix build --print-build-logs --out-link "$RUNNER_TEMP/base-bin" "path:$RUNNER_TEMP/base#$attr" &
+          nix build --print-build-logs --out-link "$RUNNER_TEMP/head-bin" ".#$attr"
+          wait $!
+      - name: Keep this pull request's binary for its next push
+        id: export
+        if: steps.binaries.outputs.head == 'built'
+        continue-on-error: true
+        run: .github/actions/nix/builds export binary "$RUNNER_TEMP/nix-builds/binary"
+      - if: steps.export.outputs.exported == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/nix-builds/binary
+          key: ${{ steps.keys.outputs.head }}
+      - name: Count
+        env:
+          BASE_FROM: ${{ steps.binaries.outputs.base }}
+          HEAD_FROM: ${{ steps.binaries.outputs.head }}
+        run: |
+          nix build --no-link .#bench-counts
+          cpu=$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1)
+          {
+            echo '<!-- bench-counts -->'
+            echo '### Proxy cost per request'
+            echo
+            echo "main at ${BASE_SHA:0:12} (${BASE_FROM}) against this pull request at ${HEAD_SHA:0:12}" \
+              "merged into it (${HEAD_FROM}), on one runner ($cpu). Counts, not time:" \
+              "[bench/README.md](../blob/$HEAD_SHA/bench/README.md#counts-per-request) says how" \
+              "each is measured and the noise the ⚠️ threshold comes from."
+          } > "$RUNNER_TEMP/header.md"
+          nix run .#bench-counts -- --out "$RUNNER_TEMP/bench" counts \
+            --base "$RUNNER_TEMP/base-bin/bin/upstreamer" --head "$RUNNER_TEMP/head-bin/bin/upstreamer" \
+            --header "$RUNNER_TEMP/header.md"
+          cat "$RUNNER_TEMP/bench/counts/counts.md" >> "$GITHUB_STEP_SUMMARY"
+      # A fork's pull request runs with a read-only token: its counts stay in the summary.
+      - name: Post the counts
+        if: github.event.pull_request.head.repo.full_name == github.repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          body=$RUNNER_TEMP/bench/counts/counts.md
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- bench-counts -->"))) | .id' | head -1)
+          if [[ -n $id ]]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -F "body=@$body" > /dev/null
+          else
+            gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -F "body=@$body" > /dev/null
+          fi
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-counts
+          path: ${{ runner.temp }}/bench/counts
+          retention-days: 14
