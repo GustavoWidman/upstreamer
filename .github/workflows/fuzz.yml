@@ -4,11 +4,15 @@ name: fuzz
 # and runs each for 30 seconds from the committed seeds, as many at once as the runner has cores.
 # The daily run fuzzes each one for 15 minutes from the corpus earlier daily runs kept in the
 # actions cache, minimizes it and keeps it. Either way a crashing input fails the run and is
-# uploaded as an artifact. Both keep the compiled dependencies in the actions cache, and the
-# daily run's are the ones every pull request starts from.
+# uploaded as an artifact. Both keep the compiled dependencies in the actions cache. Every push
+# to main runs the smoke run as well, so main's entries, which every pull request starts from,
+# change with main's lockfiles: a pull request saves entries of its own only while main has
+# none for its lockfiles, and each such entry is most of a gigabyte of the cache's 10 GB.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
+  push:
+    branches: [main]
   schedule:
     # 03:17 BRT.
     - cron: "17 6 * * *"
@@ -25,7 +29,7 @@ permissions:
 jobs:
   smoke:
     name: fuzz
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -57,7 +61,7 @@ jobs:
 
   daily:
     name: fuzz ${{ matrix.target }}
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
