@@ -44,6 +44,16 @@ from .servers import Context
 from .tools import tool
 
 READY_TIMEOUT_S = 180
+# Window pairs per traced run: how many bytes a read finds, and so how many reads a body takes,
+# follows the timing of the client, the proxy and the origin; the median of three pairs keeps
+# one unlucky pair out.
+PAIRS = 3
+# aws-lc's CPU jitter entropy source runs its sampling loop until the clock has jittered enough,
+# so how many instructions it takes follows the host, not the request: its functions are left
+# out of the instruction count.
+JITTER_ENTROPY = re.compile(
+    r"^(aws_lc_\w+_)?jent_|^(rol64|xoshiro128starstar|uint32rotl|ptr_to_le32|ptr_to_le64|le32_to_ptr|le64_to_ptr)$"
+)
 # The marker reaches the proxy after its last response; this gives it time to see the
 # client's close and release the connection before the counters are read.
 SETTLE_S = 0.3
@@ -71,7 +81,7 @@ PLANS = {
         Plan(lookup("static-h2"), "1 KiB static file over TLS 1.3 and HTTP/2", 50, 200),
         Plan(lookup("large-response"), "HTTP/1.1 over TLS 1.3, keep-alive, 1 MiB response", 5, 40),
         Plan(lookup("large-upload"), "HTTP/1.1 over TLS 1.3, keep-alive, 1 MiB POST body", 5, 40),
-        Plan(lookup("h1-all"), "h1 with round robin over two health-checked origins, a per-client rate limit on X-Forwarded-For, and metrics", 50, 200),
+        Plan(lookup("h1-all"), "h1 with health-checked round robin, a per-client rate limit and metrics", 50, 200),
         Plan(lookup("idle-tls"), "TLS keep-alive connections, one request each, then idle", 50, 500),
     )
 }
@@ -81,24 +91,33 @@ PLANS = {
 class Metric:
     key: str
     title: str
-    # A change is flagged when it exceeds both: `rel` of main's value and `floor` in the
-    # metric's own unit. bench/README.md gives the measured noise they come from.
-    rel: float
+    # The smallest change flagged, in the metric's own unit, wherever the measured noise is
+    # smaller still.
     floor: float
-    digits: int = 1
+    digits: int
 
 
 REQUEST_METRICS = (
-    Metric("instructions", "instructions", 0.01, 50, 0),
-    Metric("allocations", "heap allocations", 0.0, 0.5, 2),
-    Metric("bytes", "bytes allocated", 0.01, 16, 0),
-    Metric("syscalls", "syscalls", 0.0, 0.5, 2),
+    Metric("instructions", "instructions", 20, 0),
+    Metric("allocations", "heap allocations", 0.5, 2),
+    Metric("bytes", "bytes allocated", 16, 0),
+    Metric("syscalls", "syscalls", 0.5, 2),
 )
 IDLE_METRICS = (
-    Metric("held", "heap bytes held", 0.01, 64, 0),
-    Metric("blocks", "heap blocks held", 0.0, 0.5, 2),
+    Metric("held", "heap bytes held", 16, 0),
+    Metric("blocks", "heap blocks held", 0.5, 2),
 )
-SIZE = Metric("size", "binary size, bytes", 0.0, 4096, 0)
+SIZE = Metric("size", "binary size, bytes", 4096, 0)
+
+# The spread (largest less smallest) of each scenario's metrics over repeated runs of one
+# binary on GitHub's x86_64 runners, as `bench counts --reps` prints it. A change is flagged
+# when it exceeds NOISE_FACTOR times the spread, and the metric's floor.
+NOISE_FACTOR = 2
+NOISE: dict[tuple[str, str], float] = {}
+
+
+def threshold(scenario: str, m: Metric) -> float:
+    return max(m.floor, NOISE_FACTOR * NOISE.get((scenario, m.key), 0))
 
 
 def metrics_of(plan: Plan) -> tuple[Metric, ...]:
@@ -387,49 +406,64 @@ def instructions(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> flo
             _h2load(plan, requests, out, assets)
         finally:
             proxy.stop()
-        m = re.search(r"^summary: (\d+)", (out / "cachegrind.out").read_text(), re.M)
-        if not m:
-            raise RuntimeError(f"no cachegrind summary in {out}")
-        totals.append(int(m.group(1)))
+        totals.append(_instructions(out / "cachegrind.out"))
     return (totals[1] - totals[0]) / plan.n
 
 
+def _instructions(path: Path) -> int:
+    """cachegrind's instruction count over every function but the jitter entropy source's."""
+    total = 0
+    counted = True
+    for line in path.read_text().splitlines():
+        if line.startswith("fn="):
+            counted = not JITTER_ENTROPY.search(line[3:])
+        elif counted and line[:1].isdigit():
+            total += int(line.split()[1])
+    if not total:
+        raise RuntimeError(f"no counts in {path}")
+    return total
+
+
 def traced(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> dict:
-    """Allocations, bytes and syscalls per request (with each syscall's own count), from the
-    counters after a connection of N requests and after one of 2N."""
+    """Allocations, bytes and syscalls per request (with each syscall's own count): the
+    counters over a connection of 2N requests less those over one of N, taken PAIRS times in
+    one proxy process, median of the pairs."""
     proxy = Proxy(binary, plan, assets, run_dir)
     try:
         _ready(plan, proxy, run_dir)
         tracer = Tracer(proxy, binary, run_dir, idle=False)
         _h2load(plan, plan.warm, run_dir, assets)
         marks = [tracer.mark()]
-        for requests in (plan.n, 2 * plan.n):
-            _h2load(plan, requests, run_dir, assets)
-            marks.append(tracer.mark())
+        for _ in range(PAIRS):
+            for requests in (plan.n, 2 * plan.n):
+                _h2load(plan, requests, run_dir, assets)
+                marks.append(tracer.mark())
     finally:
         proxy.stop()
     tracer.stop()
 
-    def window(a: dict, b: dict) -> dict:
-        calls = {k: v - a["syscalls"].get(k, 0) for k, v in b["syscalls"].items()}
-        return {
-            "allocations": b.get("allocations", 0) - a.get("allocations", 0),
-            "bytes": b.get("bytes", 0) - a.get("bytes", 0),
-            "syscalls": calls,
-        }
-
-    w1, w2 = window(marks[0], marks[1]), window(marks[1], marks[2])
     names = syscall_names()
-    per_call = {}
-    for k in set(w1["syscalls"]) | set(w2["syscalls"]):
-        d = (w2["syscalls"].get(k, 0) - w1["syscalls"].get(k, 0)) / plan.n
-        if d:
-            per_call[names.get(k, str(k))] = d
+    pairs = []
+    for i in range(PAIRS):
+        a, b, c = marks[2 * i : 2 * i + 3]
+        # (c - b) - (b - a): one 2N window less one N window.
+        def per(key: str, sub: dict | None = None) -> float:
+            get = (lambda m: m["syscalls"].get(sub, 0)) if sub is not None else (lambda m: m.get(key, 0))
+            return (get(c) - 2 * get(b) + get(a)) / plan.n
+
+        calls = {names.get(k, str(k)): per("syscalls", k) for k in set(c["syscalls"])}
+        pairs.append({
+            "allocations": per("allocations"),
+            "bytes": per("bytes"),
+            "syscalls": sum(calls.values()),
+            "by_syscall": {k: v for k, v in calls.items() if v},
+        })
+    mid = sorted(pairs, key=lambda p: p["syscalls"])[PAIRS // 2]
     return {
-        "allocations": (w2["allocations"] - w1["allocations"]) / plan.n,
-        "bytes": (w2["bytes"] - w1["bytes"]) / plan.n,
-        "syscalls": sum(per_call.values()),
-        "by_syscall": per_call,
+        "allocations": statistics.median(p["allocations"] for p in pairs),
+        "bytes": statistics.median(p["bytes"] for p in pairs),
+        "syscalls": mid["syscalls"],
+        "by_syscall": mid["by_syscall"],
     }
 
 
@@ -526,13 +560,12 @@ def _fmt(value: float, digits: int) -> str:
     return f"{value:,.{digits}f}"
 
 
-def _change(m: Metric, base: float, head: float) -> tuple[str, bool]:
+def _change(limit: float, digits: int, base: float, head: float) -> tuple[str, bool]:
     diff = head - base
-    flagged = abs(diff) > max(m.floor, m.rel * abs(base))
     if diff == 0:
         return "0", False
     pct = f" ({100 * diff / base:+.1f}%)" if base else ""
-    return f"{diff:+,.{m.digits}f}{pct}", flagged
+    return f"{diff:+,.{digits}f}{pct}", abs(diff) > limit
 
 
 def markdown(results: Results, plans: list[Plan], header: str) -> str:
@@ -550,7 +583,7 @@ def markdown(results: Results, plans: list[Plan], header: str) -> str:
         for m in metrics_of(plan):
             b = statistics.median(vals[base.label][m.key])
             h = statistics.median(vals[head.label][m.key])
-            change, flagged = _change(m, b, h)
+            change, flagged = _change(threshold(sc.name, m), m.digits, b, h)
             mark = " ⚠️" if flagged else ""
             rows.append(f"| {m.title}{mark} | {_fmt(b, m.digits)} | {_fmt(h, m.digits)} | {change} |")
             if flagged:
@@ -566,16 +599,35 @@ def markdown(results: Results, plans: list[Plan], header: str) -> str:
             rows += ["", f"Syscalls per request: {detail}."]
         tables += [*rows, ""]
     b, h = base.size, head.size
-    change, flagged = _change(SIZE, b, h)
+    change, flagged = _change(SIZE.floor, SIZE.digits, b, h)
     if flagged:
         flagged_rows.append(f"{SIZE.title}: {b:,} → {h:,} ({change})")
     lines.append(
         "**Beyond the noise threshold:** " + "; ".join(flagged_rows) + "." if flagged_rows
         else "Nothing moved beyond the noise threshold."
     )
-    lines += ["", f"| | main | PR | change |", "|---|--:|--:|--:|",
+    lines += ["", "| | main | PR | change |", "|---|--:|--:|--:|",
               f"| {SIZE.title}{' ⚠️' if flagged else ''} | {b:,} | {h:,} | {change} |", ""]
     lines += tables
+    return "\n".join(lines) + "\n"
+
+
+def spread(results: Results, plans: list[Plan]) -> str:
+    """Each metric's values over every repetition of both binaries, for a run whose base and
+    head are builds of one source: the noise NOISE records."""
+    lines = ["| scenario | metric | smallest | largest | spread | of median |", "|---|---|--:|--:|--:|--:|"]
+    for plan in plans:
+        vals = results.values.get(plan.scenario.name)
+        if not vals:
+            continue
+        for m in metrics_of(plan):
+            every = [v for label in vals.values() for v in label[m.key]]
+            lo, hi, mid = min(every), max(every), statistics.median(every)
+            rel = f"{100 * (hi - lo) / abs(mid):.2f}%" if mid else "-"
+            lines.append(
+                f"| {plan.scenario.name} | {m.key} | {_fmt(lo, m.digits)} | {_fmt(hi, m.digits)} | "
+                f"{hi - lo:.{max(m.digits, 1)}f} | {rel} |"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -620,6 +672,9 @@ def main(a: argparse.Namespace) -> None:
     md = markdown(results, plans, header)
     (root / "counts.md").write_text(md)
     print(md)
+    if a.reps > 1:
+        (root / "spread.md").write_text(spread(results, plans))
+        print(spread(results, plans))
     print(f"wrote {root / 'counts.json'} and {root / 'counts.md'}")
 
 
