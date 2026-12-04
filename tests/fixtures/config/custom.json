@@ -29,6 +29,11 @@
       ],
       "tls": {
         "cert": "/var/lib/acme/preview.example.com/fullchain.pem",
+        "hsts": {
+          "includeSubDomains": true,
+          "maxAge": 63072000,
+          "preload": false
+        },
         "http3": true,
         "key": "/var/lib/acme/preview.example.com/key.pem",
         "redirectHttp": true
@@ -52,6 +57,7 @@
       ],
       "tls": {
         "cert": "/var/lib/acme/admin.example.com/fullchain.pem",
+        "hsts": true,
         "http3": true,
         "key": "/var/lib/acme/admin.example.com/key.pem",
         "redirectHttp": false

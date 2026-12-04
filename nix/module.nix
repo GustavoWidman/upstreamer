@@ -196,6 +196,51 @@
                   with its own `listen` serves exactly those.
                 '';
               };
+
+              hsts = mkOption {
+                type = types.nullOr (
+                  types.either types.bool (
+                    types.submodule {
+                      options = {
+                        maxAge = mkOption {
+                          type = types.ints.u32;
+                          default = 31536000;
+                          description = "Seconds a browser keeps the policy. `0` tells browsers to forget it.";
+                        };
+                        includeSubDomains = mkOption {
+                          type = types.bool;
+                          default = false;
+                          description = "The policy covers every name under this host's names too.";
+                        };
+                        preload = mkOption {
+                          type = types.bool;
+                          default = false;
+                          description = ''
+                            Ask to be on the browsers' built-in list (hstspreload.org). Needs
+                            `includeSubDomains` and a `maxAge` of at least 31536000; the build
+                            fails otherwise.
+                          '';
+                        };
+                      };
+                    }
+                  )
+                );
+                default = null;
+                example = {
+                  maxAge = 63072000;
+                  includeSubDomains = true;
+                };
+                description = ''
+                  HTTP Strict Transport Security (RFC 6797) on every HTTPS and HTTP/3 response of
+                  this host, never on plain HTTP: `true` (one year), `false`, or the policy. A
+                  response that already carries `Strict-Transport-Security` (from the backend or
+                  `headers`) keeps it.
+
+                  Null: on, for one year, exactly when `redirectHttp` is in effect (on, and no
+                  `listen` of the host's own). A host whose names are also served over plain HTTP
+                  gets none, since browsers would then use HTTPS for those names on every port.
+                '';
+              };
             };
 
             http3 = mkOption {
@@ -422,6 +467,7 @@
                 redirectHttp = v.tls.redirectHttp && v.listen == [ ];
                 inherit (v) http3;
               }
+              // optionalAttrs (v.tls.hsts != null) { inherit (v.tls) hsts; }
               // (
                 if v.tls.acme != null then
                   {

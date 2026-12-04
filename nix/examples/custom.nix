@@ -1,6 +1,7 @@
 # Hosts off the defaults: a contributed app served over plain HTTP on its own port (the shape of
-# a VM test), a certificate from files, a wildcard host on its base domain's certificate, a TLS
-# host on its own port, and server timeouts and limits (a longer drain on shutdown among them).
+# a VM test), a certificate from files, a wildcard host on its base domain's certificate with an
+# HSTS policy of its own, a TLS host on its own port that turns HSTS on, and server timeouts and
+# limits (a longer drain on shutdown among them).
 {
   imports = [ ./app-module.nix ];
 
@@ -34,11 +35,18 @@
       };
 
       "*.preview.example.com" = {
-        tls.acmeCert = "preview.example.com";
+        tls = {
+          acmeCert = "preview.example.com";
+          hsts = {
+            maxAge = 63072000;
+            includeSubDomains = true;
+          };
+        };
         proxy = "http://127.0.0.1:4000";
       };
 
       "admin.example.com" = {
+        tls.hsts = true;
         listen = [ { port = 8443; } ];
         proxy = "http://127.0.0.1:9000";
       };
