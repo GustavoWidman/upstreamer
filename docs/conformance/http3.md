@@ -34,7 +34,7 @@ Tests named without a file are in `tests/conformance_h3.rs`. `h3spec:` names a c
 | §4.3.1 :path "MUST NOT be empty for "http" or "https" URIs" | MUST | covered | `malformed_pseudo_headers_and_names_reset_the_request` |
 | §4.3.1 :authority and Host: "If both fields are present, they MUST contain the same value." | MUST | covered | h3 resets a request whose two differ: `malformed_pseudo_headers_and_names_reset_the_request` |
 | §4.4 "A CONNECT request that does not conform to these restrictions is malformed." (:scheme or :path present) | MUST | fixed | #35: such a CONNECT was routed as an ordinary request and forwarded to the origin. It is reset with H3_MESSAGE_ERROR. Same test as the first row. |
-| §4.4 a well-formed CONNECT: the proxy opens no tunnel | n/a | covered | 400, as on h2. `a_connect_request_is_refused` |
+| §4.4 a well-formed CONNECT: the proxy opens no tunnel | n/a | fixed | [#85](https://github.com/GustavoWidman/upstreamer/pull/85): it drew 400, a client error, because it has no path. No tunnel is served, so it is answered 501 (RFC 9110 §9.1, §15.6.2), as on HTTP/1.1 and HTTP/2. `a_connect_request_is_not_implemented` |
 | §4.2.2 "A server that receives a larger field section than it is willing to handle can send an HTTP 431" | none | fixed | #39: past 24,576 fields h3 panicked building its header map, which aborts the release binary, and `limits.maxHeadBytes` above 768 KiB let a 25 KB head reach that. The limit over HTTP/3 is at most 768 KiB, and h3 answers 431. `a_head_of_more_fields_than_a_header_map_holds_is_refused` (tests/e2e_h3.rs). More fields than `limits.maxHeaderFields` draw 431: `a_head_with_too_many_fields_is_refused` (tests/e2e_h3.rs). |
 
 ### Request and response streams (§4.1)
