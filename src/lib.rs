@@ -1,4 +1,4 @@
-//! upstreamer: a reverse proxy and static file server for NixOS hosts.
+//! upstreamer: a reverse proxy and static file server for NixOS hosts (rebuild probe).
 //!
 //! # Shape
 //!
