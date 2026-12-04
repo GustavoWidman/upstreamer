@@ -110,10 +110,29 @@ IDLE_METRICS = (
 SIZE = Metric("size", "binary size, bytes", 4096, 0)
 
 # The spread (largest less smallest) of each scenario's metrics over repeated runs of one
-# binary on GitHub's x86_64 runners, as `bench counts --reps` prints it. A change is flagged
-# when it exceeds NOISE_FACTOR times the spread, and the metric's floor.
+# binary on GitHub's x86_64 runners, as `bench counts --reps` prints it, where twice it is above
+# the metric's floor. A change is flagged when it exceeds NOISE_FACTOR times the spread, and
+# the floor.
 NOISE_FACTOR = 2
-NOISE: dict[tuple[str, str], float] = {}
+NOISE: dict[tuple[str, str], float] = {
+    ("h1", "instructions"): 21,
+    ("h1-tls", "instructions"): 93,
+    ("h2-tls", "instructions"): 56,
+    ("h3", "instructions"): 978,
+    ("h3", "allocations"): 0.33,
+    ("h3", "bytes"): 19,
+    ("h3", "syscalls"): 0.87,
+    ("tls-handshake", "instructions"): 2186,
+    ("static-h2", "instructions"): 26,
+    ("large-response", "instructions"): 48964,
+    ("large-response", "allocations"): 0.28,
+    ("large-response", "bytes"): 22,
+    ("large-response", "syscalls"): 9.8,
+    ("large-upload", "instructions"): 11921,
+    ("large-upload", "bytes"): 6565,
+    ("large-upload", "syscalls"): 2.0,
+    ("h1-all", "instructions"): 20,
+}
 
 
 def threshold(scenario: str, m: Metric) -> float:
@@ -521,20 +540,23 @@ def syscall_names() -> dict[int, str]:
 # Report
 
 
-@dataclass
+@dataclass(frozen=True)
 class Binary:
     label: str
     path: Path
-    title: str
+    size: int
 
-    @property
-    def size(self) -> int:
-        return self.path.stat().st_size
+    @classmethod
+    def at(cls, label: str, path: Path) -> "Binary":
+        path = path.resolve()
+        return cls(label, path, path.stat().st_size)
 
 
 @dataclass
 class Results:
-    binaries: list[Binary]
+    """One report's worth of counts: `head`, and `base` when there is one to compare with."""
+
+    binaries: dict[str, Binary]
     # scenario -> label -> metric -> one value per repetition
     values: dict[str, dict[str, dict[str, list[float]]]] = field(default_factory=dict)
     # scenario -> label -> syscall -> per request, last repetition
@@ -550,10 +572,27 @@ class Results:
 
     def as_dict(self) -> dict:
         return {
-            "binaries": {b.label: {"path": str(b.path), "title": b.title, "size": b.size} for b in self.binaries},
+            "binaries": {b.label: {"path": str(b.path), "size": b.size} for b in self.binaries.values()},
             "values": self.values,
             "syscalls": self.syscalls,
         }
+
+    @classmethod
+    def merge(cls, files: list[Path]) -> "Results":
+        """The results of several `counts` runs over disjoint scenarios, as one."""
+        merged: Results | None = None
+        for f in files:
+            d = json.loads(f.read_text())
+            binaries = {k: Binary(k, Path(v["path"]), v["size"]) for k, v in d["binaries"].items()}
+            if merged is None:
+                merged = cls(binaries)
+            elif binaries != merged.binaries:
+                raise SystemExit(f"{f} measured other binaries than {files[0]}")
+            merged.values |= d["values"]
+            merged.syscalls |= d["syscalls"]
+        if merged is None:
+            raise SystemExit("no results to report")
+        return merged
 
 
 def _fmt(value: float, digits: int) -> str:
@@ -569,8 +608,10 @@ def _change(limit: float, digits: int, base: float, head: float) -> tuple[str, b
 
 
 def markdown(results: Results, plans: list[Plan], header: str) -> str:
-    base, head = results.binaries
-    lines = [header, ""]
+    """Per scenario, a table of main against the pull request with the changes beyond the noise
+    threshold marked; the pull request's counts alone when there is no base."""
+    head = results.binaries["head"]
+    base = results.binaries.get("base")
     flagged_rows = []
     tables = []
     for plan in plans:
@@ -579,35 +620,43 @@ def markdown(results: Results, plans: list[Plan], header: str) -> str:
         if not vals:
             continue
         unit = "per idle connection" if sc.idle else "per request"
-        rows = [f"#### `{sc.name}`: {plan.what}", "", f"| {unit} | main | PR | change |", "|---|--:|--:|--:|"]
+        rows = [f"#### `{sc.name}`: {plan.what}", ""]
+        rows += [f"| {unit} | main | PR | change |", "|---|--:|--:|--:|"] if base else [f"| {unit} | PR |", "|---|--:|"]
         for m in metrics_of(plan):
-            b = statistics.median(vals[base.label][m.key])
-            h = statistics.median(vals[head.label][m.key])
+            h = statistics.median(vals["head"][m.key])
+            if not base:
+                rows.append(f"| {m.title} | {_fmt(h, m.digits)} |")
+                continue
+            b = statistics.median(vals["base"][m.key])
             change, flagged = _change(threshold(sc.name, m), m.digits, b, h)
-            mark = " ⚠️" if flagged else ""
-            rows.append(f"| {m.title}{mark} | {_fmt(b, m.digits)} | {_fmt(h, m.digits)} | {change} |")
+            rows.append(f"| {m.title}{' ⚠️' if flagged else ''} | {_fmt(b, m.digits)} | {_fmt(h, m.digits)} | {change} |")
             if flagged:
                 flagged_rows.append(f"`{sc.name}` {m.title}: {_fmt(b, m.digits)} → {_fmt(h, m.digits)} ({change})")
-        calls = results.syscalls.get(sc.name)
-        if calls:
-            names = sorted(set(calls[base.label]) | set(calls[head.label]), key=lambda n: -calls[base.label].get(n, 0))
+        calls = results.syscalls.get(sc.name, {})
+        if "head" in calls:
+            before = calls.get("base", calls["head"])
+            after = calls["head"]
+            names = sorted(set(before) | set(after), key=lambda n: -max(before.get(n, 0), after.get(n, 0)))
             detail = ", ".join(
-                f"{n} {_fmt(calls[base.label].get(n, 0), 2)}"
-                + (f" → {_fmt(calls[head.label].get(n, 0), 2)}" if calls[head.label].get(n, 0) != calls[base.label].get(n, 0) else "")
+                f"{n} {_fmt(before.get(n, 0), 2)}"
+                + (f" → {_fmt(after.get(n, 0), 2)}" if after.get(n, 0) != before.get(n, 0) else "")
                 for n in names
             )
             rows += ["", f"Syscalls per request: {detail}."]
         tables += [*rows, ""]
-    b, h = base.size, head.size
-    change, flagged = _change(SIZE.floor, SIZE.digits, b, h)
-    if flagged:
-        flagged_rows.append(f"{SIZE.title}: {b:,} → {h:,} ({change})")
-    lines.append(
-        "**Beyond the noise threshold:** " + "; ".join(flagged_rows) + "." if flagged_rows
-        else "Nothing moved beyond the noise threshold."
-    )
-    lines += ["", "| | main | PR | change |", "|---|--:|--:|--:|",
-              f"| {SIZE.title}{' ⚠️' if flagged else ''} | {b:,} | {h:,} | {change} |", ""]
+    lines = [header, ""]
+    if base:
+        change, flagged = _change(SIZE.floor, SIZE.digits, base.size, head.size)
+        if flagged:
+            flagged_rows.append(f"{SIZE.title}: {base.size:,} → {head.size:,} ({change})")
+        lines.append(
+            "**Beyond the noise threshold:** " + "; ".join(flagged_rows) + "." if flagged_rows
+            else "Nothing moved beyond the noise threshold."
+        )
+        lines += ["", "| | main | PR | change |", "|---|--:|--:|--:|",
+                  f"| {SIZE.title}{' ⚠️' if flagged else ''} | {base.size:,} | {head.size:,} | {change} |", ""]
+    else:
+        lines += ["", "| | PR |", "|---|--:|", f"| {SIZE.title} | {head.size:,} |", ""]
     lines += tables
     return "\n".join(lines) + "\n"
 
@@ -636,7 +685,7 @@ def spread(results: Results, plans: list[Plan]) -> str:
 
 def run(binaries: list[Binary], plans: list[Plan], reps: int, root: Path, progress=print) -> Results:
     assets = Assets.ensure(root)
-    results = Results(binaries)
+    results = Results({b.label: b for b in binaries})
     origin = Origin(root)
     try:
         for rep in range(reps):
@@ -658,33 +707,47 @@ def run(binaries: list[Binary], plans: list[Plan], reps: int, root: Path, progre
     return results
 
 
+def pick(names: str) -> list[Plan]:
+    return list(PLANS.values()) if names == "all" else [PLANS[n] for n in names.split(",")]
+
+
+def report(results: Results, plans: list[Plan], header: Path | None, out: Path) -> None:
+    md = markdown(results, plans, header.read_text().rstrip() if header else "### Proxy cost per request")
+    (out / "counts.md").write_text(md)
+    print(md)
+    if any(len(v) > 1 for sc in results.values.values() for label in sc.values() for v in label.values()):
+        (out / "spread.md").write_text(spread(results, plans))
+        print(spread(results, plans))
+    print(f"wrote {out / 'counts.md'}")
+
+
 def main(a: argparse.Namespace) -> None:
-    binaries = [
-        Binary("base", a.base.resolve(), a.base_title or str(a.base)),
-        Binary("head", a.head.resolve(), a.head_title or str(a.head)),
-    ]
-    plans = list(PLANS.values()) if a.scenarios == "all" else [PLANS[n] for n in a.scenarios.split(",")]
+    binaries = ([Binary.at("base", a.base)] if a.base else []) + [Binary.at("head", a.head)]
+    plans = pick(a.scenarios)
     root = a.out.resolve() / "counts"
     root.mkdir(parents=True, exist_ok=True)
     results = run(binaries, plans, a.reps, root, progress=lambda m: print(m, flush=True))
     (root / "counts.json").write_text(json.dumps(results.as_dict(), indent=2))
-    header = a.header.read_text().rstrip() if a.header else "### Proxy cost per request"
-    md = markdown(results, plans, header)
-    (root / "counts.md").write_text(md)
-    print(md)
-    if a.reps > 1:
-        (root / "spread.md").write_text(spread(results, plans))
-        print(spread(results, plans))
-    print(f"wrote {root / 'counts.json'} and {root / 'counts.md'}")
+    print(f"wrote {root / 'counts.json'}")
+    report(results, plans, a.header, root)
 
 
-def add_parser(sub) -> None:
+def main_report(a: argparse.Namespace) -> None:
+    out = a.out.resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    report(Results.merge(a.results), list(PLANS.values()), a.header, out)
+
+
+def add_parsers(sub) -> None:
     sp = sub.add_parser("counts", help="per-request instructions, allocations and syscalls, base against head")
-    sp.add_argument("--base", type=Path, required=True, help="the upstreamer binary to compare against")
+    sp.add_argument("--base", type=Path, help="the upstreamer binary to compare against; without it, head's counts alone")
     sp.add_argument("--head", type=Path, required=True, help="the upstreamer binary under test")
-    sp.add_argument("--base-title", help="how the report names the base (default its path)")
-    sp.add_argument("--head-title", help="how the report names the head (default its path)")
     sp.add_argument("--scenarios", default="all", help=f"'all' or a comma list of {', '.join(PLANS)}")
     sp.add_argument("--reps", type=int, default=1, help="repetitions; the report shows each metric's median")
     sp.add_argument("--header", type=Path, help="markdown placed above the tables")
     sp.set_defaults(func=main)
+
+    sp = sub.add_parser("counts-report", help="one report from the counts.json of several counts runs")
+    sp.add_argument("results", type=Path, nargs="+", help="counts.json files over disjoint scenarios")
+    sp.add_argument("--header", type=Path, help="markdown placed above the tables")
+    sp.set_defaults(func=main_report)

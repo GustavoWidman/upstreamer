@@ -8,6 +8,7 @@
   bench serve    start origin + one server, probe each scenario it supports
   bench tuning   every server's settings, sources and n/a reasons
   bench counts   instructions, allocations and syscalls per request, base binary against head
+  bench counts-report  one report from the results of several counts runs
 """
 
 import argparse
@@ -373,7 +374,7 @@ def main() -> None:
     sp.add_argument("--scenarios", default="all", help="'all', 'core', 'features' or a comma list")
     sp.set_defaults(func=cmd_serve)
 
-    counts.add_parser(sub)
+    counts.add_parsers(sub)
 
     sp = sub.add_parser("tuning", help="print every server's settings and their sources")
     sp.set_defaults(func=cmd_tuning)
