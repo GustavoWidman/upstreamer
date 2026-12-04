@@ -7,9 +7,15 @@
 //!
 //! Retry: a pooled connection that fails before any byte of the response arrived (the origin
 //! closed it while idle) is retried once on a freshly dialled connection, when the method is
-//! idempotent and no body byte was consumed. A pool target also moves a failed attempt of such
-//! a request to another origin, up to its `retries`. Never otherwise: bodies are not buffered
-//! to make them replayable.
+//! idempotent, no body byte was consumed and no 103 went to the client. A pool target also
+//! moves a failed attempt of such a request to another origin, up to its `retries`. Never
+//! otherwise: bodies are not buffered to make them replayable, and hints the client holds are
+//! not followed by another origin's response.
+//!
+//! Early hints: a step with `earlyHints` passes each 103 the origin sends ahead of its final
+//! response on to an HTTP/2 or HTTP/3 client as it arrives, at most [`interim::MAX`] per
+//! request, each with a field section no larger than `limits.maxHeadBytes`. Others are dropped
+//! and counted on the origin. Every other 1xx is skipped.
 //!
 //! Errors map to statuses that go through the site's error routes: dial failure or reset
 //! before the head -> 502, dial or response-header timeout -> 504, a pool with no origin to
@@ -30,6 +36,7 @@ pub(crate) use conn::{UpstreamConn, UpstreamIo};
 use crate::body::{Body, RequestBody};
 use crate::exchange::{Exchange, Proto};
 use crate::exchange::{Refused, RefusedBy};
+use crate::interim::{self, Interim};
 use crate::msg::{Known, Method, ResponseHead, Status, Version};
 use crate::net::{Socket, Transport};
 use crate::pipeline::Response;
@@ -177,6 +184,7 @@ pub(crate) async fn forward(
     plan: &ProxyPlan,
     ex: &mut Exchange,
     mut body: RequestBody<'_>,
+    interim: &mut Interim<'_>,
 ) -> Result<Response, ProxyError> {
     let upgrade = wants_upgrade(ex);
     let received = ex.req.fields.checkpoint();
@@ -206,10 +214,11 @@ pub(crate) async fn forward(
             };
             conn.busy = busy;
             conn.buf = core.bufs.take();
-            match attempt(core, snap, plan, ex, &mut body, conn, upgrade).await {
+            match attempt(core, snap, plan, ex, &mut body, conn, upgrade, interim).await {
                 // Returned from here, the response moves once on its way out.
                 Ok(resp) => {
-                    if !attempts.retry(core, snap, ex, &body, id, Ok(&resp)) {
+                    let replay = replayable(ex, &body, interim);
+                    if !attempts.retry(core, snap, replay, id, Ok(&resp)) {
                         return Ok(resp);
                     }
                     discard(core, ex, resp);
@@ -217,11 +226,12 @@ pub(crate) async fn forward(
                 }
                 Err(Failed {
                     replayable: true, ..
-                }) if reused && ex.req.method.idempotent() && body.replayable() => {}
+                }) if reused && replayable(ex, &body, interim) => {}
                 Err(Failed { error, .. }) => break error,
             }
         };
-        if !attempts.retry(core, snap, ex, &body, id, Err(&error)) {
+        let replay = replayable(ex, &body, interim);
+        if !attempts.retry(core, snap, replay, id, Err(&error)) {
             return Err(error);
         }
         attempts.keep(error);
@@ -273,22 +283,21 @@ impl Attempts {
         }
     }
 
-    /// After an attempt on `id`: records its outcome for a pool, and says whether the request
-    /// moves on to another origin.
+    /// After an attempt on `id`: records its outcome for a pool, and says whether the request,
+    /// [`replayable`] or not, moves on to another origin.
     #[inline]
     fn retry(
         &mut self,
         core: &Core,
         snap: &CoreSnapshot,
-        ex: &Exchange,
-        body: &RequestBody<'_>,
+        replayable: bool,
         id: OriginId,
         result: Result<&Response, &ProxyError>,
     ) -> bool {
         match self {
             Attempts::Origin(_) => false,
             Attempts::Pool { pool, tried, .. } => {
-                settle(core, snap, ex, body, *pool, tried, id, result)
+                settle(core, snap, replayable, *pool, tried, id, result)
             }
         }
     }
@@ -332,13 +341,11 @@ fn pick(
 
 /// Records the outcome of an attempt on pool member `id` (passive health) and decides a
 /// retry: a failed attempt moves on while retries are left and the request can be replayed.
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn settle(
     core: &Core,
     snap: &CoreSnapshot,
-    ex: &Exchange,
-    body: &RequestBody<'_>,
+    replayable: bool,
     pool: PoolId,
     tried: &mut Tried,
     id: OriginId,
@@ -356,10 +363,7 @@ fn settle(
         let now = core.clock.mono.get();
         health::observe(up.origin(id), &local, spec.passive.as_ref(), outcome, now);
     }
-    let again = outcome == Outcome::Failed
-        && tried.len() < usize::from(spec.retries)
-        && ex.req.method.idempotent()
-        && body.replayable();
+    let again = outcome == Outcome::Failed && tried.len() < usize::from(spec.retries) && replayable;
     if again {
         if let Some(metrics) = &snap.metrics {
             metrics.retried(id);
@@ -367,6 +371,13 @@ fn settle(
         tried.push(id);
     }
     again
+}
+
+/// Whether a request may be sent again after a failed attempt: an idempotent method, no body
+/// byte consumed, and no 103 passed on to the client, which holds its hints for the response
+/// of the origin that sent them.
+fn replayable(ex: &Exchange, body: &RequestBody<'_>, interim: &Interim<'_>) -> bool {
+    ex.req.method.idempotent() && body.replayable() && interim.sent() == 0
 }
 
 /// Drops a response that will not be passed on: its head goes back to the exchange, its
@@ -419,6 +430,7 @@ pub(crate) fn final_recipient(ex: &Exchange) -> Option<Status> {
 
 /// One try on one connection. The connection moves into the response body (or the upgrade)
 /// on success and is closed on failure.
+#[allow(clippy::too_many_arguments)]
 async fn attempt(
     core: &Core,
     snap: &CoreSnapshot,
@@ -427,6 +439,7 @@ async fn attempt(
     body: &mut RequestBody<'_>,
     mut conn: UpstreamConn,
     upgrade: bool,
+    interim: &mut Interim<'_>,
 ) -> Result<Response, Failed> {
     // A request body that goes silent for the keep-alive timeout is a client gone: it would
     // hold this connection to the origin, and the client's, as long as it liked.
@@ -455,19 +468,29 @@ async fn attempt(
         max_header_fields: MAX_RESPONSE_FIELDS,
     };
     let mut head = ex.response_head(Status::OK);
-    let client = match &mut *body {
-        RequestBody::H1(body) => Some((&mut *body.io, &mut *body.buf)),
-        _ => None,
+    let deadline = plan
+        .response_header_timeout
+        .map(|t| tokio::time::Instant::now() + t);
+    let hints = plan.early_hints && interim.takes();
+    let method = ex.req.method;
+    let read = loop {
+        let client = match &mut *body {
+            RequestBody::H1(body) => Some((&mut *body.io, &mut *body.buf)),
+            _ => None,
+        };
+        match read_head(
+            &mut conn, &limits, method, deadline, client, &mut head, hints,
+        )
+        .await
+        {
+            Ok(Head::EarlyHints) => pass_on(snap, ex, interim, &head).await,
+            Ok(Head::Final {
+                framing,
+                keep_alive,
+            }) => break Ok((framing, keep_alive)),
+            Err(error) => break Err(error),
+        }
     };
-    let read = read_head(
-        &mut conn,
-        &limits,
-        ex.req.method,
-        plan.response_header_timeout,
-        client,
-        &mut head,
-    )
-    .await;
     let (framing, keep_alive) = match read {
         Ok(read) => read,
         Err(error) => {
@@ -523,8 +546,37 @@ async fn attempt(
 /// this long is rare, and watching costs the reactor an entry per wait.
 const WATCH_CLIENT_AFTER: Duration = Duration::from_secs(1);
 
-/// Reads the origin's final response head into `head`, skipping interim (1xx) responses.
-/// The parsed head is cut off the connection's buffer; body bytes that came with it stay.
+/// Passes a 103 on to the client, unless the request passed on [`interim::MAX`] already or
+/// its field section is larger than `limits.maxHeadBytes`. One that does not go out is
+/// counted on the origin.
+async fn pass_on(
+    snap: &CoreSnapshot,
+    ex: &Exchange,
+    interim: &mut Interim<'_>,
+    head: &ResponseHead,
+) {
+    let fits = interim::field_section(head) <= snap.plan.server.max_head_bytes as usize;
+    let sent = fits && interim.sent() < interim::MAX && interim.send(head).await;
+    if !sent && let (Some(metrics), Some(origin)) = (&snap.metrics, ex.origin) {
+        metrics.hint_dropped(origin);
+    }
+}
+
+/// What the origin sent next, in the head [`read_head`] filled.
+enum Head {
+    /// 103 Early Hints, for a step that passes them on.
+    EarlyHints,
+    /// The final response head.
+    Final {
+        framing: codec::Framing,
+        keep_alive: bool,
+    },
+}
+
+/// Reads the origin's next response head into `head`: the final one, skipping interim (1xx)
+/// responses, or with `hints` a 103 before it. The parsed head is cut off the connection's
+/// buffer; body bytes that came with it stay. Past `deadline`, the wait ends with
+/// [`ProxyError::ResponseHeaderTimeout`].
 ///
 /// `client` is the h1 client's connection and read buffer. Once the origin has been silent
 /// for [`WATCH_CLIENT_AFTER`], a client that closes ends the wait, so a hung origin does not
@@ -533,18 +585,18 @@ async fn read_head(
     conn: &mut UpstreamConn,
     limits: &Limits,
     method: Method,
-    timeout: Option<Duration>,
+    deadline: Option<tokio::time::Instant>,
     mut client: Option<(&mut Transport, &mut BytesMut)>,
     head: &mut ResponseHead,
-) -> Result<(codec::Framing, bool), ProxyError> {
+    hints: bool,
+) -> Result<Head, ProxyError> {
     let UpstreamConn { io, buf, watch, .. } = conn;
     let now = tokio::time::Instant::now();
-    let limit = timeout.map(|t| now + t);
     let watch_client = client.as_ref().map(|_| now + WATCH_CLIENT_AFTER);
     let mut watching = false;
-    watch.set_at(match (limit, watch_client) {
-        (Some(limit), Some(soon)) => Some(limit.min(soon)),
-        (limit, soon) => limit.or(soon),
+    watch.set_at(match (deadline, watch_client) {
+        (Some(deadline), Some(soon)) => Some(deadline.min(soon)),
+        (deadline, soon) => deadline.or(soon),
     });
     loop {
         if !buf.is_empty() {
@@ -555,12 +607,18 @@ async fn read_head(
                     extra,
                 }) => {
                     buf.advance(head_len);
+                    if hints && head.status == Status::EARLY_HINTS {
+                        return Ok(Head::EarlyHints);
+                    }
                     let interim =
                         head.status.code() < 200 && head.status != Status::SWITCHING_PROTOCOLS;
                     if interim {
                         continue;
                     }
-                    return Ok((framing, extra.keep_alive));
+                    return Ok(Head::Final {
+                        framing,
+                        keep_alive: extra.keep_alive,
+                    });
                 }
                 Ok(Parsed::Partial) => {}
                 Err(_) => return Err(ProxyError::BadResponse),
@@ -594,12 +652,12 @@ async fn read_head(
             Wait::Read(Ok(_)) => {}
             Wait::Read(Err(e)) => return Err(ProxyError::Upstream(e)),
             Wait::ClientGone => return Err(ProxyError::ClientGone),
-            Wait::Expired if limit.is_some_and(|l| tokio::time::Instant::now() >= l) => {
+            Wait::Expired if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) => {
                 return Err(ProxyError::ResponseHeaderTimeout);
             }
             Wait::Expired => {
                 watching = true;
-                watch.set_at(limit);
+                watch.set_at(deadline);
             }
         }
     }

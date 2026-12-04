@@ -291,6 +291,7 @@ object:
 | `failStatuses` | none | origin statuses that count as a failed attempt |
 | `health` | see below | `passive` and `active` health checks |
 | `tlsSkipVerify` | `false` | do not verify the origin's certificate |
+| `earlyHints` | `false` | pass the origin's 103 Early Hints on to HTTP/2 and HTTP/3 clients, see below |
 | `headers` | see below | request header edits for the origin |
 | `timeouts` | see below | `dial`, `responseHeader`, `idle`, `tunnelIdle` |
 
@@ -298,6 +299,17 @@ The client's `Host` passes through. The proxy sets `X-Forwarded-For` (`{remote_h
 [trusted proxies](#trusted-proxies), the chain the trusted peer sent, then the peer),
 `X-Forwarded-Proto` and `X-Forwarded-Host`, unless `headers` names the field. WebSocket and other
 upgrades, streamed bodies and server-sent events pass through.
+
+An origin's interim (1xx) responses are dropped, and the final response is passed on. With
+`earlyHints`, each 103 Early Hints the origin sends ahead of its final response goes on to an
+HTTP/2 or HTTP/3 client as it arrives, without the fields for one hop, so a browser can start
+loading what its `Link` fields name. HTTP/1.1 clients get none: some mishandle 1xx, and browsers
+act on early hints over HTTP/2 and HTTP/3 only. A request passes on at most 8, each with a field
+section (names, values and 32 bytes a field) no larger than `limits.maxHeadBytes`. The others are
+dropped and counted in `upstreamer_upstream_early_hints_dropped_total`. Site headers, `headers`
+steps and `encode` edit the final response only, and an error route answers with a final
+response only. Once a 103 has gone to the client, a failed attempt is answered, not retried on a
+fresh connection or another origin: the client holds the hints of the origin that sent them.
 
 `timeouts`:
 
@@ -450,6 +462,7 @@ without a `when` is reachable on a non-loopback address.
 | `upstreamer_upstream_response_seconds` | histogram | `origin` |
 | `upstreamer_upstream_healthy` | gauge | `origin` (0 or 1; a count for a discovery source) |
 | `upstreamer_upstream_retries_total` | counter | `origin` |
+| `upstreamer_upstream_early_hints_dropped_total` | counter | `origin` |
 | `upstreamer_ratelimit_rejected_total` | counter | `site`, `route` |
 | `upstreamer_ratelimit_evictions_total` | counter | `site`, `route` |
 | `upstreamer_connections_open`, `upstreamer_connections_total` | gauge, counter | `listener` |

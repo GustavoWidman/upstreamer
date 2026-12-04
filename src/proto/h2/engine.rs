@@ -1299,6 +1299,24 @@ impl Engine {
         frame::finish_headers(out, start, stream.id, end_stream);
     }
 
+    /// Queues an interim response for the stream in `slot`: a HEADERS frame without
+    /// END_STREAM, ahead of the final head (RFC 9113 section 8.1). False when the stream is
+    /// gone.
+    pub fn send_interim(&mut self, slot: u32, status: Status, fields: &Fields) -> bool {
+        let id = self.streams[slot as usize].id;
+        if id == 0 {
+            return false;
+        }
+        let out = &mut self.out.buf;
+        let start = out.len();
+        out.extend_from_slice(&[0; frame::HEADER_LEN]);
+        self.encoder.begin(out);
+        self.encoder.status(out, status.code());
+        put_fields(&mut self.encoder, out, fields, false);
+        frame::finish_headers(out, start, id, false);
+        true
+    }
+
     /// Queues as much of `data` as the windows and the outbox take, as DATA frames of the
     /// stream in `slot`, the last one ending the stream when `end_stream`. True once all of
     /// it is queued; until then the stream's slot is marked ready when there is room again.

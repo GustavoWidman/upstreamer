@@ -62,7 +62,9 @@ pub(crate) mod upstream {
     pub const RESPONSE_SUM: usize = RESPONSE + BUCKETS;
     /// Attempts moved off this origin to another.
     pub const RETRIES: usize = RESPONSE_SUM + 1;
-    pub const LEN: usize = RETRIES + 1;
+    /// 103 responses of this origin that were not passed on.
+    pub const HINTS_DROPPED: usize = RETRIES + 1;
+    pub const LEN: usize = HINTS_DROPPED + 1;
 }
 
 /// A series' identity: the label text it renders with, already escaped
@@ -337,10 +339,20 @@ impl Counters {
     /// A retry moved off this origin.
     #[inline]
     pub fn retried(&self, origin: OriginId) {
+        self.origin_count(origin, upstream::RETRIES);
+    }
+
+    /// A 103 of this origin was not passed on.
+    #[inline]
+    pub fn hint_dropped(&self, origin: OriginId) {
+        self.origin_count(origin, upstream::HINTS_DROPPED);
+    }
+
+    fn origin_count(&self, origin: OriginId, cell: usize) {
         if let Some(cell) = self
             .layout
             .origin(origin)
-            .and_then(|at| self.cells.get(at + upstream::RETRIES))
+            .and_then(|at| self.cells.get(at + cell))
         {
             add(cell, 1);
         }

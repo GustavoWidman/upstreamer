@@ -150,6 +150,19 @@ pub(super) const SERIES: &[Family] = &[
         },
     ),
     family(
+        "upstreamer_upstream_early_hints_dropped_total",
+        Kind::Counter,
+        "103 Early Hints from an origin that a step with earlyHints did not pass on: past the \
+         eighth of a request, larger than maxHeadBytes, or refused by the client's stream.",
+        |s, name, out| {
+            for (labels, v) in s.upstreams() {
+                if v[upstream::HINTS_DROPPED] > 0 {
+                    sample(out, name, "", labels, None, v[upstream::HINTS_DROPPED]);
+                }
+            }
+        },
+    ),
+    family(
         "upstreamer_ratelimit_rejected_total",
         Kind::Counter,
         "Requests a limit step answered with 429.",

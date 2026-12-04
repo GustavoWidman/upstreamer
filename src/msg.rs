@@ -103,6 +103,7 @@ pub(crate) struct Status(u16);
 impl Status {
     pub const CONTINUE: Status = Status(100);
     pub const SWITCHING_PROTOCOLS: Status = Status(101);
+    pub const EARLY_HINTS: Status = Status(103);
     pub const OK: Status = Status(200);
     pub const NO_CONTENT: Status = Status(204);
     pub const PARTIAL_CONTENT: Status = Status(206);

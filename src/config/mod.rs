@@ -571,7 +571,7 @@ impl<'de> Deserialize<'de> for ProxySpec {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(
                     "an upstream URL or { to, balance?, retries?, failStatuses?, health?, \
-                     tlsSkipVerify?, headers?, timeouts? }",
+                     tlsSkipVerify?, earlyHints?, headers?, timeouts? }",
                 )
             }
             fn visit_str<E: de::Error>(self, s: &str) -> Result<ProxySpec, E> {
@@ -611,6 +611,9 @@ pub(crate) struct ProxyFull {
     pub health: Option<HealthSpec>,
     #[serde(default)]
     pub tls_skip_verify: bool,
+    /// Pass the origin's 103 Early Hints on to HTTP/2 and HTTP/3 clients.
+    #[serde(default)]
+    pub early_hints: bool,
     /// Request headers to the upstream, after the defaults (Host passed through,
     /// X-Forwarded-For = {remote_host}, X-Forwarded-Proto = {scheme},
     /// X-Forwarded-Host = {host}). `null` or `false` removes one.

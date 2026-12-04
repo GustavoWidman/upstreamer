@@ -6,6 +6,7 @@ use crate::body::{Body, RequestBody};
 use crate::encode::{self, Decision};
 use crate::exchange::{ASpan, ErrorInfo, Exchange, Proto, Scheme};
 use crate::files;
+use crate::interim::Interim;
 use crate::log::debug;
 use crate::msg::{Fields, Known, Method, ResponseHead, Status};
 use crate::observe::{self, Started};
@@ -44,11 +45,15 @@ pub(crate) struct Response {
 ///
 /// A plan with `trustedProxies` resolves the client address first, so the record, the
 /// routes and every key see it.
+///
+/// `interim` is where a proxy step with `earlyHints` sends the origin's 103s ahead of the
+/// response: the stream of an HTTP/2 or HTTP/3 client, nowhere for HTTP/1.1.
 pub(crate) async fn handle(
     core: &Core,
     snap: &CoreSnapshot,
     ex: &mut Exchange,
     body: RequestBody<'_>,
+    mut interim: Interim<'_>,
 ) -> (Response, Option<Started>) {
     let plan = &*snap.plan;
     let Some((site_id, site)) = plan.site_for(&ex.conn.listener, ex.req.host()) else {
@@ -78,7 +83,7 @@ pub(crate) async fn handle(
     ex.pending.revalidates = encode::strip_etag_suffix(ex.pending.encode, &mut ex.req);
 
     let from_files = matches!(outcome, Outcome::Files { .. });
-    let mut resp = match answer(core, snap, outcome, ex, body, &mut log).await {
+    let mut resp = match answer(core, snap, outcome, ex, body, &mut interim, &mut log).await {
         Ok(resp) => resp,
         Err(status) => {
             let mut resp = answer_error(core, snap, site, ex, status, &mut log).await;
@@ -101,6 +106,7 @@ async fn answer(
     outcome: Outcome<'_>,
     ex: &mut Exchange,
     body: RequestBody<'_>,
+    interim: &mut Interim<'_>,
     log: &mut Option<Started>,
 ) -> Result<Response, Status> {
     match outcome {
@@ -111,7 +117,7 @@ async fn answer(
             if let Some(log) = log {
                 log.upstream_started(ex);
             }
-            let resp = proxy::forward(core, snap, plan, ex, body).await;
+            let resp = proxy::forward(core, snap, plan, ex, body, interim).await;
             if let Some(log) = log {
                 let answer = match &resp {
                     Ok(r) => Ok(r.head.status),
@@ -162,10 +168,25 @@ async fn answer_error(
     match outcome {
         // Error routes do not run twice: an `error` step there answers its status bare.
         Some(Outcome::Error(named)) => bare(ex, named),
-        Some(outcome) => match answer(core, snap, outcome, ex, RequestBody::Empty, log).await {
-            Ok(resp) => resp,
-            Err(_) => bare(ex, status),
-        },
+        // An error route answers with a final response only: hints the failed step passed on
+        // stay with the client, and its own origin's go no further.
+        Some(outcome) => {
+            let mut interim = Interim::none();
+            match answer(
+                core,
+                snap,
+                outcome,
+                ex,
+                RequestBody::Empty,
+                &mut interim,
+                log,
+            )
+            .await
+            {
+                Ok(resp) => resp,
+                Err(_) => bare(ex, status),
+            }
+        }
         None => bare(ex, status),
     }
 }

@@ -46,6 +46,7 @@ mod discover;
 mod encode;
 mod exchange;
 mod files;
+mod interim;
 mod key;
 mod limit;
 mod log;

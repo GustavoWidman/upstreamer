@@ -379,7 +379,9 @@
                 - `health`: `passive = { maxFails; cooldown; }` ejects an origin after
                   consecutive failures; `active = { path; interval; timeout; expect;
                   healthyAfter; unhealthyAfter; host; }` probes it.
-                - `tlsSkipVerify`, `headers` for request headers sent upstream, `timeouts`.
+                - `tlsSkipVerify`, `earlyHints` to pass the origin's 103 Early Hints on to
+                  HTTP/2 and HTTP/3 clients, `headers` for request headers sent upstream,
+                  `timeouts`.
 
                 The client's `Host` is passed through, and `X-Forwarded-For`,
                 `X-Forwarded-Proto` and `X-Forwarded-Host` are set. The reference of every key,
