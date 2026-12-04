@@ -259,7 +259,7 @@ results.
 
 `bench counts` measures what one request costs the proxy in numbers that do
 not move with the host's speed or load, so a shared CI runner can compare two
-binaries. Every pull request gets them: check.yml's `bench counts` jobs run
+binaries. Every pull request gets them: bench.yml's `bench counts` jobs run
 main's binary at the pull request's base against the pull request's and keep
 one comment on the pull request up to date with the result. Throughput stays
 with `bench run` on the bench host.
