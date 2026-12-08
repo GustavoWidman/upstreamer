@@ -1,0 +1,41 @@
+name: triage
+
+# A scheduled run that does not succeed is posted to a webhook, which starts the work of fixing
+# it. Watching the scheduled workflows from outside also reports a run that dies before any of
+# its jobs starts. A new scheduled workflow belongs in the list below.
+#
+# The T3_WEBHOOK_URL secret is the address, and T3_WEBHOOK_SECRET signs the body with
+# HMAC-SHA256 in x-signature-256. Running this workflow by hand sends a dry run, which asks for
+# a report and no changes.
+on:
+  workflow_run:
+    workflows: [advisories, cloudflare-ranges, fuzz]
+    types: [completed]
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  notify:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.event == 'schedule' &&
+      contains(fromJSON('["failure", "timed_out", "startup_failure"]'), github.event.workflow_run.conclusion))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Post to the webhook
+        env:
+          URL: ${{ secrets.T3_WEBHOOK_URL }}
+          KEY: ${{ secrets.T3_WEBHOOK_SECRET }}
+          RUN_ID: ${{ github.event.workflow_run.id || github.run_id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt || github.run_attempt }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' }}
+        run: |
+          body=$(jq -cn --arg repository "$GITHUB_REPOSITORY" --arg run_id "$RUN_ID" \
+            --arg run_attempt "$RUN_ATTEMPT" --arg dry_run "$DRY_RUN" '$ARGS.named')
+          signature=$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$KEY" -r | cut -d' ' -f1)
+          curl --fail-with-body --silent --show-error --max-time 30 --retry 3 \
+            --header 'content-type: application/json' \
+            --header "x-signature-256: sha256=$signature" \
+            --data-binary "$body" "$URL"
