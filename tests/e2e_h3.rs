@@ -986,7 +986,10 @@ async fn a_connection_outlives_the_changes_of_its_clients_address() {
         }
     }
 
-    // And when it changes while a megabyte comes down.
+    // And when it changes while a megabyte goes up. An upload, because the proxy learns a
+    // new address from what the client sends: until the address is validated it may answer
+    // there once (section 8.1), and a client that only reads sends nothing more if that
+    // answer is lost.
     let (nat, h3) = &mut connections[0];
     let changes = async {
         for _ in 0..3 {
@@ -994,13 +997,12 @@ async fn a_connection_outlives_the_changes_of_its_clients_address() {
             nat.rebind().await;
         }
     };
-    let (down, ()) = tokio::time::timeout(support::PATIENCE, async {
-        tokio::join!(h3.get("/down"), changes)
-    })
-    .await
-    .expect("a megabyte comes down while the address changes");
-    assert_eq!(down.status, 200);
-    assert_eq!(sha256(&down.body), sha256(&blob));
+    let length = [("content-length", &*blob.len().to_string())];
+    let upload = h3.request("POST", "/up", &length, Some(&blob));
+    let (up, ()) = tokio::time::timeout(support::PATIENCE, async { tokio::join!(upload, changes) })
+        .await
+        .expect("a megabyte goes up while the address changes");
+    assert_eq!(String::from_utf8_lossy(&up.unwrap().body), sha256(&blob));
 }
 
 /// RFC 9000 section 8.1: "Prior to validating the client address, servers MUST NOT send more
