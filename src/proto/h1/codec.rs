@@ -376,7 +376,7 @@ fn parse_request_head(
     }
     // An absolute-form target names the host, and replaces Host (RFC 9112 §3.2.2), so the
     // origin sees the host this request was routed by. `set_line` accepted its scheme.
-    if let Some((_, rest)) = target.split_once("://").filter(|_| !origin_form) {
+    if !origin_form && let Some((_, rest)) = target.split_once("://") {
         let authority = rest.split(['/', '?']).next().unwrap_or_default();
         if !crate::msg::is_authority(authority.as_bytes()) {
             return Err(ParseError::Malformed);
