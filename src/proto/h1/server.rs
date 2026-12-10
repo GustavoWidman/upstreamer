@@ -128,6 +128,8 @@ async fn request(
 ) -> Result<Option<BytesMut>, Close> {
     // Once per request: a reload takes effect on the next request of every connection.
     let snap = core.snapshot();
+    // A client that takes nothing of a response for this long is closed (the slow read).
+    io.set_write_stall(snap.plan.server.keep_alive);
     let mut ex = core.exchanges.take(info, snap.plan.var_count);
     let mut buf = carry.unwrap_or_else(|| core.bufs.take());
 

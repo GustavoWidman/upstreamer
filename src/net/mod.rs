@@ -10,16 +10,19 @@ pub(crate) mod buf;
 pub(crate) mod listen;
 pub(crate) mod quic;
 
+use crate::proxy::timer::Deadline;
 use crate::tls::record::{MAX_RECORD, Opened, Session, record_len};
 use buf::BufPool;
 use bytes::{Buf, BytesMut};
+use std::cell::Cell;
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker, ready};
-use tokio::io::unix::AsyncFd;
+use std::time::Duration;
+use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Spare capacity [`Socket::read`] guarantees before reading.
@@ -28,12 +31,37 @@ const MIN_SPARE: usize = 4096;
 /// A nonblocking TCP socket registered with the core's reactor (edge-triggered).
 pub(crate) struct Socket {
     fd: AsyncFd<OwnedFd>,
+    /// How long [`Socket::write_all_vectored`] and [`Socket::sendfile`] wait on a peer that
+    /// takes nothing, in milliseconds; 0 waits without bound.
+    stall: u32,
+    /// The timer of that limit, made by the first wait that is watched: a connection whose
+    /// peer reads holds none.
+    stalled: Option<Box<Deadline>>,
+    /// A write found the send buffer full and cleared the socket's readiness, so the next
+    /// wait for room blocks. That wait is the one watched for a stall: a write the kernel
+    /// takes at once never looks at the limit.
+    full: Cell<bool>,
 }
 
 impl Socket {
     /// Registers an already nonblocking socket with the current core's reactor.
     pub fn from_fd(fd: OwnedFd) -> io::Result<Socket> {
-        Ok(Socket { fd: register(fd)? })
+        Ok(Socket {
+            fd: register(fd)?,
+            stall: 0,
+            stalled: None,
+            full: Cell::new(false),
+        })
+    }
+    /// Bounds the wait of [`Socket::write_all_vectored`] and [`Socket::sendfile`] on a peer
+    /// that takes nothing: they fail with `TimedOut` once a wait for room has lasted `limit`
+    /// and the peer took no byte in the second half of it. A peer that stops reading would
+    /// otherwise hold the task that writes to it, and all that task holds, for as long as it
+    /// keeps the connection. Poll-based writes are not bounded here: their callers hold
+    /// deadlines of their own.
+    pub fn set_write_stall(&mut self, limit: Duration) {
+        let millis = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
+        self.stall = millis.max(1);
     }
     /// Nonblocking connect to an origin, TCP_NODELAY set; resolves when the connection is
     /// established (the caller bounds it with the dial timeout).
@@ -96,7 +124,15 @@ impl Socket {
     pub async fn write_all_vectored(&mut self, mut bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
         IoSlice::advance_slices(&mut bufs, 0);
         while !bufs.is_empty() {
-            let mut guard = poll_fn(|cx| self.fd.poll_write_ready(cx)).await?;
+            // Only the wait that follows a write that filled the send buffer blocks, so only
+            // that one is watched for a stall.
+            let mut guard = if self.full.get() {
+                let guard = Box::pin(drained(&self.fd, self.stall, &mut self.stalled)).await?;
+                self.full.set(false);
+                guard
+            } else {
+                poll_fn(|cx| self.fd.poll_write_ready(cx)).await?
+            };
             match sys_writev(guard.get_inner().as_raw_fd(), bufs) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => {
@@ -104,10 +140,14 @@ impl Socket {
                     // the kernel to report space.
                     if n < total_len(bufs) {
                         guard.clear_ready();
+                        self.full.set(true);
                     }
                     IoSlice::advance_slices(&mut bufs, n);
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => guard.clear_ready(),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    guard.clear_ready();
+                    self.full.set(true);
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
@@ -150,7 +190,15 @@ impl Socket {
     ) -> io::Result<u64> {
         let mut sent = 0;
         while sent < len {
-            let mut guard = poll_fn(|cx| self.fd.poll_write_ready(cx)).await?;
+            // Only the wait that follows a write that filled the send buffer blocks, so only
+            // that one is watched for a stall.
+            let mut guard = if self.full.get() {
+                let guard = Box::pin(drained(&self.fd, self.stall, &mut self.stalled)).await?;
+                self.full.set(false);
+                guard
+            } else {
+                poll_fn(|cx| self.fd.poll_write_ready(cx)).await?
+            };
             let chunk = (len - sent).min(1 << 30) as usize;
             match sys_sendfile(
                 guard.get_inner().as_raw_fd(),
@@ -162,7 +210,10 @@ impl Socket {
                 // A short count means either a full send buffer or the end of the file; the
                 // next call tells them apart (EAGAIN or 0), so readiness is left alone.
                 Ok(n) => sent += n as u64,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => guard.clear_ready(),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    guard.clear_ready();
+                    self.full.set(true);
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
@@ -210,10 +261,14 @@ impl Socket {
                 Ok(n) => {
                     if n < total_len(bufs) {
                         guard.clear_ready();
+                        self.full.set(true);
                     }
                     return Poll::Ready(Ok(n));
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => guard.clear_ready(),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    guard.clear_ready();
+                    self.full.set(true);
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Poll::Ready(Err(e)),
             }
@@ -232,6 +287,85 @@ pub(crate) fn register(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
     // SAFETY: the `OwnedFd` moves into the `AsyncFd`, so nothing else can close or replace the
     // descriptor while it is registered.
     Ok(unsafe { AsyncFd::register(fd) }?)
+}
+
+/// Waits until the kernel reports room on a socket whose send buffer a write filled, for as
+/// long as the peer keeps taking bytes when `stall` is set.
+///
+/// The kernel reports room only once a good part of the send buffer has drained (a third of
+/// it on Linux), which a peer that reads slowly may not do within the limit. So the wait is
+/// watched in halves of the limit: it fails with `TimedOut` at the end of a half in which the
+/// bytes queued on the socket did not go down, and goes on while they do.
+///
+/// The queue goes down when the peer acknowledges bytes, which a peer whose receive buffer is
+/// full does as its reads open its window: one with a large buffer may read for a moment
+/// before the sender is told. A half is far longer than that at any limit near the default.
+///
+/// Callers box it: a write's own future then holds a pointer, not this wait's state, and
+/// only a write that found the send buffer full pays for it.
+async fn drained<'a>(
+    fd: &'a AsyncFd<OwnedFd>,
+    stall: u32,
+    stalled: &mut Option<Box<Deadline>>,
+) -> io::Result<AsyncFdReadyGuard<'a, OwnedFd>> {
+    if stall == 0 {
+        return poll_fn(|cx| fd.poll_write_ready(cx)).await;
+    }
+    let half = Duration::from_millis(u64::from(stall)) / 2;
+    let stalled = stalled.get_or_insert_default();
+    stalled.set(Some(half));
+    // The bytes queued when the last half ended; `None` in the first half.
+    let mut queued: Option<Option<usize>> = None;
+    poll_fn(|cx| {
+        loop {
+            if let Poll::Ready(ready) = fd.poll_write_ready(cx) {
+                return Poll::Ready(ready);
+            }
+            ready!(stalled.poll_expired(cx));
+            let now = unsent(fd.get_ref().as_fd());
+            let taken = match (queued, now) {
+                (None, _) => true,
+                (Some(Some(before)), Some(now)) => now < before,
+                // The platform does not say: the limit stands for the whole wait.
+                (Some(_), _) => false,
+            };
+            if !taken {
+                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
+            }
+            queued = Some(now);
+            stalled.set(Some(half));
+        }
+    })
+    .await
+}
+
+/// The bytes the socket holds that its peer has not acknowledged, sent or not; `None` where
+/// the platform has no such count.
+fn unsent(fd: BorrowedFd<'_>) -> Option<usize> {
+    let mut count: libc::c_int = 0;
+    #[cfg(target_os = "linux")]
+    // SAFETY: TIOCOUTQ (SIOCOUTQ for a socket) writes one int through the pointer.
+    let r = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCOUTQ, &raw mut count) };
+    #[cfg(target_vendor = "apple")]
+    let r = {
+        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `count` and `len` are valid out pointers of the sizes passed.
+        unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NWRITE,
+                (&raw mut count).cast(),
+                &raw mut len,
+            )
+        }
+    };
+    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    let r = {
+        let _ = fd;
+        -1
+    };
+    (r == 0).then(|| usize::try_from(count).unwrap_or(0))
 }
 
 fn total_len(bufs: &[IoSlice<'_>]) -> usize {
@@ -656,6 +790,13 @@ impl Transport {
             Transport::Tls(tls) => &tls.sock,
         }
     }
+    /// See [`Socket::set_write_stall`].
+    pub fn set_write_stall(&mut self, limit: Duration) {
+        match self {
+            Transport::Plain(sock) | Transport::Ktls(sock) => sock.set_write_stall(limit),
+            Transport::Tls(tls) => tls.sock.set_write_stall(limit),
+        }
+    }
     /// Graceful close: TLS close_notify where applicable, then shutdown(WR).
     pub async fn close(self) {
         match self {
@@ -775,6 +916,59 @@ mod tests {
             .err()
             .expect("nothing listens there");
         assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    /// A write bounded by `set_write_stall` fails once the peer has taken nothing for the
+    /// limit, and goes on for a peer that keeps taking bytes, however few: less than the
+    /// kernel waits for before it reports room again. The peer's receive buffer is small, so
+    /// that each of its reads opens its window: with a large one a peer can read for a while
+    /// before the sender is told.
+    #[test]
+    fn a_write_gives_up_on_a_peer_that_takes_nothing_for_the_stall_limit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        const LIMIT: Duration = Duration::from_millis(600);
+        let payload = vec![7u8; 64 << 20];
+        let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        socket2::SockRef::from(&peer)
+            .set_recv_buffer_size(32 << 10)
+            .unwrap();
+        let addr = peer.local_addr().unwrap();
+        runtime().block_on(async {
+            let mut sock = Socket::connect(addr).await.unwrap();
+            let (_silent, _) = peer.accept().unwrap();
+            sock.set_write_stall(LIMIT);
+            let started = std::time::Instant::now();
+            let err = sock
+                .write_all_vectored(&mut [IoSlice::new(&payload)])
+                .await
+                .expect_err("the peer takes nothing");
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            assert!(started.elapsed() >= LIMIT, "{:?}", started.elapsed());
+
+            let mut sock = Socket::connect(addr).await.unwrap();
+            let (mut slow, _) = peer.accept().unwrap();
+            sock.set_write_stall(LIMIT);
+            let done = std::sync::Arc::new(AtomicBool::new(false));
+            let reader = std::thread::spawn({
+                let done = done.clone();
+                move || {
+                    let mut chunk = vec![0u8; 256 << 10];
+                    while !done.load(Ordering::Relaxed) {
+                        std::thread::sleep(LIMIT / 6);
+                        assert!(slow.read(&mut chunk).unwrap() > 0);
+                    }
+                }
+            });
+            let mut bufs = [IoSlice::new(&payload)];
+            let write = sock.write_all_vectored(&mut bufs);
+            let outcome = tokio::time::timeout(LIMIT * 4, write).await;
+            done.store(true, Ordering::Relaxed);
+            reader.join().unwrap();
+            assert!(
+                outcome.is_err(),
+                "the write to a peer that keeps taking bytes ended: {outcome:?}"
+            );
+        });
     }
 
     #[test]

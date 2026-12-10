@@ -472,3 +472,79 @@ fn a_tls_connection_ends_with_a_closure_alert() {
         "{raw:?}"
     );
 }
+
+/// Reads `stream` to its end, however it ends, and returns how many bytes came.
+fn drained(mut stream: impl Read) -> usize {
+    let mut taken = 0;
+    let mut chunk = vec![0u8; 1 << 16];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return taken,
+            Ok(n) => taken += n,
+        }
+    }
+}
+
+/// The slow read (the HTTP/1.1 form of CVE-2019-9517; CWE-400): a client that asks for a
+/// response larger than the socket buffers and takes none of it. The response waits on the
+/// client with its origin connection, its buffers and its file open, so the connection is
+/// closed once the client has taken nothing for `timeouts.keepAlive`: of the bytes asked
+/// for, the client finds what the kernel's buffers held, and then the end. From an origin,
+/// from a file, and through TLS.
+#[test]
+fn a_client_that_takes_nothing_of_a_response_is_closed_after_the_keep_alive_timeout() {
+    const LEN: usize = 64 << 20;
+    let origin = Origin::answering(|_| {
+        let mut out = format!("HTTP/1.1 200 OK\r\nContent-Length: {LEN}\r\n\r\n").into_bytes();
+        out.resize(out.len() + LEN, b'o');
+        out
+    });
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("large.bin"), vec![b'f'; LEN]).unwrap();
+    let (http, https) = (support::Reserved::new(), support::Reserved::new());
+    let routes = json!([
+        { "when": { "path": "/proxied" }, "proxy": origin.url() },
+        { "files": { "root": tree.path() } },
+    ]);
+    let sites = json!([
+        { "name": "clear", "hosts": ["clear.example"], "routes": routes },
+        {
+            "name": "tls",
+            "hosts": ["tls.example"],
+            "routes": routes,
+            "tls": {
+                "cert": "/nonexistent/fullchain.pem",
+                "key": "/nonexistent/key.pem",
+                "redirectHttp": false,
+                "http3": false,
+            },
+        },
+    ]);
+    let _proxy = Proxy::start_with(
+        sites,
+        json!({
+            "listen": { "http": [http.addr], "https": [https.addr] },
+            "timeouts": { "keepAlive": "1s", "shutdown": "1s" },
+        }),
+    );
+    let stalled = Duration::from_secs(3);
+    for path in ["/proxied", "/large.bin"] {
+        let request = |host: &str| format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        let mut client = Client::connect(http.addr);
+        client.send(request("clear.example").as_bytes()).unwrap();
+        let mut tls = support::clients::TlsStream::connect_blocking(
+            https.addr,
+            "tls.example",
+            &[b"http/1.1"],
+        );
+        tls.write_all(request("tls.example").as_bytes()).unwrap();
+        std::thread::sleep(stalled);
+        let taken = drained(client.stream());
+        assert!(taken < LEN, "{path}: {taken} bytes came, nothing was cut");
+        let taken = drained(&mut tls);
+        assert!(
+            taken < LEN,
+            "{path} over TLS: {taken} bytes came, nothing was cut"
+        );
+    }
+}
