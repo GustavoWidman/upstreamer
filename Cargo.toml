@@ -140,6 +140,13 @@ h3 = { path = "vendor/h3" }
 #
 # Drop the copy for the first release that carries both.
 h3-quinn = { path = "vendor/h3-quinn" }
-# vendor/quinn-proto is the quinn-proto release in the lockfile, carried in the tree so it can
-# take fixes upstream has not released for 0.11.
+# vendor/quinn-proto is the quinn-proto release in the lockfile with fixes upstream has not
+# released for 0.11:
+#
+# - quinn-rs/quinn 0f9432f7c, on upstream's main branch: 0.11 decodes every PADDING byte as a
+#   frame of its own, some 1,300 turns of the frame loop for a packet padded to the datagram
+#   size, as every Initial packet is and as h2load pads every request. The copy consumes the
+#   run at once.
+#
+# Drop the copy for the first 0.11 release that carries it, or with the move to 0.12.
 quinn-proto = { path = "vendor/quinn-proto" }
