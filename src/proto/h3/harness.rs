@@ -577,4 +577,15 @@ mod tests {
             (0, 1, 1)
         );
     }
+
+    #[test]
+    fn a_head_with_a_field_name_that_is_no_token_is_refused() {
+        // x-": b, a name the `http` crate takes although `"` is no token character.
+        let quoted = [&[0x23][..], b"x-\"", &[1], b"b"].concat();
+        let seen = serve(&client(&[
+            record(0, &head(GET, &quoted)),
+            record(1, &head(GET, &[])),
+        ]));
+        assert_eq!((seen.run.get(), seen.refused.get()), (1, 1));
+    }
 }

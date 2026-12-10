@@ -312,6 +312,11 @@ fn head(ex: &mut Exchange, parts: &http::request::Parts, server: &ServerParams) 
     }
     let mut length = None;
     for (name, value) in &parts.headers {
+        // A field name is a token (RFC 9110 section 5.1), and a name that is none makes the
+        // request malformed (RFC 9114 section 10.3). `http` takes `"` in a name.
+        if !name.as_str().bytes().all(crate::msg::is_tchar) {
+            return Verdict::Malformed;
+        }
         let value = value.as_bytes();
         match name.as_str() {
             // Connection-specific fields have no place in HTTP/3 (RFC 9114 section 4.2).

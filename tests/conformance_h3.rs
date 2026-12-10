@@ -426,6 +426,47 @@ async fn malformed_pseudo_headers_and_names_reset_the_request() {
     );
 }
 
+/// RFC 9114 section 10.3: "Requests or responses containing invalid field names MUST be treated
+/// as malformed." A field name is a token (RFC 9110 section 5.1), and QPACK carries any bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_field_name_that_is_no_token_resets_the_request() {
+    let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]), json!({}));
+    let quic = client(false)
+        .connect(port.addr, HOST)
+        .unwrap()
+        .await
+        .unwrap();
+    let authority = format!("{HOST}:{}", port.addr.port());
+    // A literal field line with a literal name of `name`, and the value `b`.
+    let named = |name: &[u8]| {
+        let mut section = get_pseudo(&authority, None);
+        // The length of the name, an integer with a prefix of three bits.
+        match name.len() as u8 {
+            short @ ..7 => section.push(0x20 | short),
+            long => section.extend_from_slice(&[0x27, long - 7]),
+        }
+        section.extend_from_slice(name);
+        section.extend_from_slice(&[1, b'b']);
+        section
+    };
+    let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    let mut names = vec![Vec::new()];
+    names.extend((0..=u8::MAX).filter(|&b| !token(b)).map(|b| vec![b'x', b]));
+    for name in names {
+        let outcome = raw_request(&quic, &named(&name)).await;
+        assert!(
+            matches!(outcome, Err(quinn::ReadError::Reset(code)) if code == H3_MESSAGE_ERROR.into()),
+            "a field named {:?}: reset with H3_MESSAGE_ERROR, not {outcome:02x?}",
+            name.escape_ascii().to_string()
+        );
+    }
+    let served = raw_request(&quic, &named(b"x-!#$%&'*+.^_`|~0")).await;
+    assert!(
+        served.is_ok_and(|bytes| first_head(&bytes).is_some()),
+        "a name of every kind of token character is served, and the connection goes on"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_unidirectional_stream_of_unknown_type_is_stopped_and_the_connection_goes_on() {
     let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]), json!({}));
