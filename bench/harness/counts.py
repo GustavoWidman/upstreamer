@@ -19,6 +19,9 @@ divided by N is what one more request costs.
   proxy, which the proxy itself never sees.
 - idle-tls: heap held per idle TLS connection, from the blocks allocated and not freed while
   a few hundred TLS connections open, make one request each and sit idle.
+- Profiles: where a request's instructions go, per function. The exclusive cost comes from the
+  same cachegrind runs, for both binaries; the inclusive cost and each function's callers from
+  the head under callgrind, once with N and once with 2N requests.
 
 bpftrace needs root: the harness runs it through `sudo -n` unless it is root already.
 """
@@ -31,6 +34,7 @@ import re
 import signal
 import socket
 import statistics
+from collections import Counter
 import subprocess
 import threading
 import time
@@ -61,6 +65,11 @@ JITTER_ENTROPY = re.compile(
 # The marker reaches the proxy after its last response; this gives it time to see the
 # client's close and release the connection before the counters are read.
 SETTLE_S = 0.3
+# Functions listed per scenario: in the report, in the profile written next to it, and how many
+# of the costliest have their callers listed there.
+REPORT_TOP = 10
+PROFILE_TOP = 100
+CALLERS_OF = 15
 
 
 @dataclass(frozen=True)
@@ -421,14 +430,15 @@ def _ready(plan: Plan, proxy: Proxy, run_dir: Path) -> None:
 # Measurements
 
 
-def instructions(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> float:
-    """Instructions per request: cachegrind's total over a run with 2N requests, less one with N."""
-    totals = []
+def _valgrind(binary: Path, plan: Plan, assets: Assets, run_dir: Path, tool_name: str, *args: str) -> list[Path]:
+    """valgrind's `tool_name` output over a proxy that serves N requests after the warm-up, and
+    over one that serves 2N."""
+    outs = []
     for requests in (plan.n, 2 * plan.n):
-        out = run_dir / f"cachegrind-{requests}"
+        out = run_dir / f"{tool_name}-{requests}"
         out.mkdir(parents=True, exist_ok=True)
-        valgrind = [tool("valgrind").exe("valgrind"), "--tool=cachegrind", "--cache-sim=no",
-                    f"--cachegrind-out-file={out / 'cachegrind.out'}", f"--log-file={out / 'valgrind.log'}"]
+        valgrind = [tool("valgrind").exe("valgrind"), f"--tool={tool_name}", *args,
+                    f"--{tool_name}-out-file={out / f'{tool_name}.out'}", f"--log-file={out / 'valgrind.log'}"]
         proxy = Proxy(binary, plan, assets, out, valgrind)
         try:
             _ready(plan, proxy, out)
@@ -436,22 +446,88 @@ def instructions(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> flo
             _h2load(plan, requests, out, assets)
         finally:
             proxy.stop()
-        totals.append(_instructions(out / "cachegrind.out"))
-    return (totals[1] - totals[0]) / plan.n
+        outs.append(out / f"{tool_name}.out")
+    return outs
 
 
-def _instructions(path: Path) -> int:
-    """cachegrind's instruction count over every function but the jitter entropy source's."""
-    total = 0
-    counted = True
+def instructions(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> dict:
+    """Instructions per request: cachegrind's total over a run with 2N requests, less one with N;
+    and the same difference for each function, its exclusive cost."""
+    n, two_n = (_functions(p) for p in _valgrind(binary, plan, assets, run_dir, "cachegrind", "--cache-sim=no"))
+    total = sum(two_n.values()) - sum(n.values())
+    if not total:
+        raise RuntimeError(f"no counts in {run_dir}")
+    return {"instructions": total / plan.n, "exclusive": _per_request(n, two_n, plan.n)}
+
+
+def _functions(path: Path) -> Counter:
+    """cachegrind's instructions per function, the jitter entropy source's left out."""
+    counts: Counter = Counter()
+    fn = None
     for line in path.read_text().splitlines():
         if line.startswith("fn="):
-            counted = not JITTER_ENTROPY.search(line[3:])
-        elif counted and line[:1].isdigit():
-            total += int(line.split()[1])
-    if not total:
-        raise RuntimeError(f"no counts in {path}")
-    return total
+            fn = None if JITTER_ENTROPY.search(line[3:]) else line[3:]
+        elif fn and line[:1].isdigit():
+            counts[fn] += int(line.split()[1])
+    return counts
+
+
+def _per_request(n: dict, two_n: dict, requests: int) -> dict[str, float]:
+    """Each key's count over 2N requests less over N, per request, where it rounds to one or more."""
+    out = {k: (two_n.get(k, 0) - n.get(k, 0)) / requests for k in set(n) | set(two_n)}
+    return {k: v for k, v in out.items() if abs(v) >= 0.5}
+
+
+def callgraph(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> dict:
+    """Per request, each function's inclusive cost (itself and everything it calls) and what each
+    of its callers spent in it, from callgrind over N requests and over 2N."""
+    n, two_n = (_annotate(p) for p in _valgrind(binary, plan, assets, run_dir, "callgrind"))
+    callers = {}
+    for fn in set(n[1]) | set(two_n[1]):
+        per = _per_request(n[1].get(fn, {}), two_n[1].get(fn, {}), plan.n)
+        if per:
+            callers[fn] = per
+    return {"inclusive": _per_request(n[0], two_n[0], plan.n), "callers": callers}
+
+
+# callgrind_annotate's lines: a function's inclusive cost (`<cost> * <file>:<function> [<object>]`)
+# below the lines of its callers (`<cost> < <file>:<function> (<calls>x) [<object>]`).
+_FUNCTION_LINE = re.compile(r"\s*([\d,]+)\s+\*\s+[^:]*:(.*?)(?: \[/[^\]]*\])?")
+_CALLER_LINE = re.compile(r"\s*([\d,]+)\s+<\s+[^:]*:(.*?) \([\d,]+x\)(?: \[/[^\]]*\])?")
+
+
+def _annotate(path: Path) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+    """callgrind_annotate's inclusive cost of each function and the cost of each caller's calls
+    into it."""
+    out = subprocess.run(
+        [tool("valgrind").exe("callgrind_annotate"), "--inclusive=yes", "--tree=caller", "--threshold=100",
+         "--show-percs=no", "--auto=no", str(path)],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    inclusive: dict[str, int] = {}
+    callers: dict[str, dict[str, int]] = {}
+    pending: dict[str, int] = {}
+    for line in out.splitlines():
+        if m := _CALLER_LINE.fullmatch(line):
+            caller = m.group(2)
+            pending[caller] = pending.get(caller, 0) + int(m.group(1).replace(",", ""))
+        elif m := _FUNCTION_LINE.fullmatch(line):
+            fn = m.group(2)
+            if not JITTER_ENTROPY.search(fn):
+                inclusive[fn] = int(m.group(1).replace(",", ""))
+                callers[fn] = pending
+            pending = {}
+    if not inclusive:
+        raise RuntimeError(f"callgrind_annotate found no functions in {path}")
+    return inclusive, callers
+
+
+def cg_annotate(run_dir: Path, plan: Plan, out: Path) -> None:
+    """cg_annotate's per-function difference between cachegrind's 2N and N runs."""
+    files = [run_dir / f"cachegrind-{r}" / "cachegrind.out" for r in (plan.n, 2 * plan.n)]
+    text = subprocess.run([tool("valgrind").exe("cg_annotate"), "--diff", *map(str, files)],
+                          capture_output=True, text=True, check=True).stdout
+    out.write_text(f"# {plan.scenario.name}: {plan.n} requests (cachegrind over 2N requests less over N)\n\n" + text)
 
 
 def traced(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> dict:
@@ -564,6 +640,11 @@ class Binary:
         return cls(label, path, path.stat().st_size)
 
 
+# What a profile holds, per function: its own instructions per request (both binaries), its
+# inclusive instructions per request and those of each of its callers' calls into it (head).
+PROFILES = ("exclusive", "inclusive", "callers")
+
+
 @dataclass
 class Results:
     """One report's worth of counts: `head`, and `base` when there is one to compare with."""
@@ -573,12 +654,16 @@ class Results:
     values: dict[str, dict[str, dict[str, list[float]]]] = field(default_factory=dict)
     # scenario -> label -> syscall -> per request, last repetition
     syscalls: dict[str, dict[str, dict[str, float]]] = field(default_factory=dict)
+    # scenario -> label -> PROFILES key -> function -> per request, last repetition
+    profiles: dict[str, dict[str, dict[str, dict]]] = field(default_factory=dict)
 
     def add(self, scenario: str, label: str, values: dict) -> None:
         mine = self.values.setdefault(scenario, {}).setdefault(label, {})
         for k, v in values.items():
             if k == "by_syscall":
                 self.syscalls.setdefault(scenario, {})[label] = v
+            elif k in PROFILES:
+                self.profiles.setdefault(scenario, {}).setdefault(label, {})[k] = v
             else:
                 mine.setdefault(k, []).append(v)
 
@@ -587,6 +672,7 @@ class Results:
             "binaries": {b.label: {"path": str(b.path), "size": b.size} for b in self.binaries.values()},
             "values": self.values,
             "syscalls": self.syscalls,
+            "profiles": self.profiles,
         }
 
     @classmethod
@@ -602,6 +688,7 @@ class Results:
                 raise SystemExit(f"{f} measured other binaries than {files[0]}")
             merged.values |= d["values"]
             merged.syscalls |= d["syscalls"]
+            merged.profiles |= d.get("profiles", {})
         if merged is None:
             raise SystemExit("no results to report")
         return merged
@@ -674,6 +761,99 @@ def markdown(results: Results, plans: list[Plan], header: str) -> str:
     # Folded: they run to about a hundred lines, and with main to compare against, the line
     # above already names whatever moved.
     lines += ["<details><summary>Every scenario</summary>", "", *tables, "</details>"]
+    hot = [row for plan in plans for row in _hot(results, plan)]
+    if hot:
+        lines += ["", "<details><summary>Where the instructions go</summary>", "", *hot, "</details>"]
+    return "\n".join(lines) + "\n"
+
+
+def _name(fn: str, width: int | None = None) -> str:
+    if width and len(fn) > width:
+        fn = fn[: width - 1] + "…"
+    return "`" + fn.replace("`", "'").replace("|", "\\|") + "`"
+
+
+def _hot(results: Results, plan: Plan) -> list[str]:
+    """The scenario's costliest functions in the head, for the report: their own instructions
+    per request in both binaries and their inclusive ones in the head, and the functions whose
+    own instructions changed most."""
+    prof = results.profiles.get(plan.scenario.name, {})
+    head = prof.get("head", {}).get("exclusive")
+    if not head:
+        return []
+    base = prof.get("base", {}).get("exclusive")
+    inclusive = prof["head"].get("inclusive", {})
+    floor = REQUEST_METRICS[0].floor
+    rows = [f"#### `{plan.scenario.name}`", ""]
+    if base is None:
+        rows += ["| function | own | inclusive |", "|---|--:|--:|"]
+    else:
+        rows += ["| function | main | PR | change | PR inclusive |", "|---|--:|--:|--:|--:|"]
+    for fn in sorted(head, key=lambda f: -head[f])[:REPORT_TOP]:
+        incl = _fmt(inclusive[fn], 0) if fn in inclusive else "-"
+        if base is None:
+            rows.append(f"| {_name(fn, 90)} | {_fmt(head[fn], 0)} | {incl} |")
+        else:
+            change, _ = _change(floor, 0, base.get(fn, 0), head[fn])
+            rows.append(f"| {_name(fn, 90)} | {_fmt(base.get(fn, 0), 0)} | {_fmt(head[fn], 0)} | {change} | {incl} |")
+    if base is not None:
+        moved = _moved(base, head, floor)[:5]
+        if moved:
+            rows += ["", "Own instructions changed most: " + ", ".join(
+                f"{_name(fn, 70)} {d:+,.0f}" for fn, d in moved) + "."]
+    return [*rows, ""]
+
+
+def _moved(base: dict, head: dict, floor: float) -> list[tuple[str, float]]:
+    diff = {fn: head.get(fn, 0) - base.get(fn, 0) for fn in set(base) | set(head)}
+    return sorted(((fn, d) for fn, d in diff.items() if abs(d) >= floor), key=lambda x: -abs(x[1]))
+
+
+def profile(results: Results, plan: Plan) -> str:
+    """Where one request's instructions go in the scenario, per function: its own and inclusive
+    cost, what changed against main, and who calls the costliest functions."""
+    prof = results.profiles[plan.scenario.name]
+    head = prof["head"]
+    own = head["exclusive"]
+    base = prof.get("base", {}).get("exclusive")
+    total = sum(own.values())
+    lines = [f"# `{plan.scenario.name}`: {plan.what}", "",
+             f"Instructions per request, per function: over a connection of {2 * plan.n} requests less over "
+             f"one of {plan.n}, divided by {plan.n}. Own instructions come from cachegrind; inclusive ones "
+             "(the function and everything it calls) and callers from callgrind, for the pull request's "
+             "binary alone. Functions inlined into another are counted in it.", "",
+             f"## Own instructions, top {PROFILE_TOP}", ""]
+    if base is None:
+        lines += ["| function | PR | share |", "|---|--:|--:|"]
+    else:
+        lines += ["| function | main | PR | change | share |", "|---|--:|--:|--:|--:|"]
+    for fn in sorted(own, key=lambda f: -own[f])[:PROFILE_TOP]:
+        share = f"{100 * own[fn] / total:.1f}%"
+        if base is None:
+            lines.append(f"| {_name(fn)} | {_fmt(own[fn], 0)} | {share} |")
+        else:
+            change, _ = _change(0, 0, base.get(fn, 0), own[fn])
+            lines.append(f"| {_name(fn)} | {_fmt(base.get(fn, 0), 0)} | {_fmt(own[fn], 0)} | {change} | {share} |")
+    if base is not None:
+        floor = REQUEST_METRICS[0].floor
+        lines += ["", f"## Own instructions changed by {floor:.0f} or more", "",
+                  "| function | main | PR | change |", "|---|--:|--:|--:|"]
+        for fn, d in _moved(base, own, floor)[:PROFILE_TOP]:
+            lines.append(f"| {_name(fn)} | {_fmt(base.get(fn, 0), 0)} | {_fmt(own.get(fn, 0), 0)} | {d:+,.0f} |")
+    inclusive = head.get("inclusive", {})
+    if inclusive:
+        lines += ["", f"## Inclusive instructions, top {PROFILE_TOP}", "", "| function | PR | own |", "|---|--:|--:|"]
+        for fn in sorted(inclusive, key=lambda f: -inclusive[f])[:PROFILE_TOP]:
+            lines.append(f"| {_name(fn)} | {_fmt(inclusive[fn], 0)} | {_fmt(own.get(fn, 0), 0)} |")
+    callers = head.get("callers", {})
+    if callers:
+        lines += ["", f"## Callers of the {CALLERS_OF} costliest functions", "",
+                  "Instructions per request each caller spends in the function, the function's callees included."]
+        for fn in sorted(own, key=lambda f: -own[f])[:CALLERS_OF]:
+            calls = callers.get(fn, {})
+            lines += ["", f"### {_name(fn)}", ""]
+            lines += [f"- {_fmt(v, 0)} from {_name(c)}" for c, v in sorted(calls.items(), key=lambda x: -x[1])[:10]] \
+                or ["- no caller seen"]
     return "\n".join(lines) + "\n"
 
 
@@ -714,9 +894,14 @@ def run(binaries: list[Binary], plans: list[Plan], reps: int, root: Path, progre
                         values = held(b.path, plan, assets, run_dir / "idle")
                     else:
                         values = traced(b.path, plan, assets, run_dir / "traced")
-                        values["instructions"] = instructions(b.path, plan, assets, run_dir)
+                        values |= instructions(b.path, plan, assets, run_dir)
+                        profiles = root / "profiles"
+                        profiles.mkdir(exist_ok=True)
+                        cg_annotate(run_dir, plan, profiles / f"{plan.scenario.name}-{b.label}.cg_annotate.txt")
+                        if b.label == "head":
+                            values |= callgraph(b.path, plan, assets, run_dir)
                     results.add(plan.scenario.name, b.label, values)
-                    shown = {k: round(v, 2) for k, v in values.items() if k != "by_syscall"}
+                    shown = {k: round(v, 2) for k, v in values.items() if isinstance(v, (int, float))}
                     progress(f"r{rep} {plan.scenario.name} {b.label}: {shown} ({time.monotonic() - start:.0f}s)")
     finally:
         origin.stop()
@@ -730,6 +915,10 @@ def pick(names: str) -> list[Plan]:
 def report(results: Results, plans: list[Plan], header: Path | None, out: Path) -> None:
     md = markdown(results, plans, header.read_text().rstrip() if header else "### Proxy cost per request")
     (out / "counts.md").write_text(md)
+    for plan in plans:
+        if results.profiles.get(plan.scenario.name, {}).get("head", {}).get("exclusive"):
+            (out / "profiles").mkdir(exist_ok=True)
+            (out / "profiles" / f"{plan.scenario.name}.md").write_text(profile(results, plan))
     print(md)
     if any(len(v) > 1 for sc in results.values.values() for label in sc.values() for v in label.values()):
         (out / "spread.md").write_text(spread(results, plans))

@@ -132,6 +132,12 @@ jobs:
           name: counts-${{ strategy.job-index }}
           path: ${{ runner.temp }}/bench/counts
           retention-days: 14
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: profiles ${{ matrix.group }}
+          path: ${{ runner.temp }}/bench/counts/profiles
+          retention-days: 14
 
   counts-report:
     name: bench counts
@@ -176,6 +182,9 @@ jobs:
               "whose counts follow the code alone, on GitHub's x86_64 runners ($cpu or alike)." \
               "Counts, not time: [bench/README.md](../blob/$HEAD_SHA/bench/README.md#counts-per-request)" \
               "says how each is measured and the noise the ⚠️ threshold comes from."
+            echo
+            echo "Each scenario's instructions per function, with callers, are in the" \
+              "\`profiles\` artifacts of [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
           } > "$RUNNER_TEMP/header.md"
           PYTHONPATH=bench python3 -m harness --out "$RUNNER_TEMP/report" counts-report \
             --header "$RUNNER_TEMP/header.md" "${results[@]}"
