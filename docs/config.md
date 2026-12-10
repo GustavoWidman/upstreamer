@@ -266,8 +266,8 @@ remove it with `false`. JSON also accepts `null` for removal; TOML has no `null`
 | `etagSidecar` | none | an extension such as `.etag`: the content of `<file>.etag` is the file's ETag |
 | `index` | `["index.html"]` | names tried for a directory |
 
-Conditional requests, ranges and content types are handled; a large file is sent with
-`sendfile`, over kernel TLS where the kernel offers it.
+Conditional requests, ranges and content types are handled. On a cleartext listener a large
+file is sent with `sendfile`; over TLS it is read and encrypted in user space.
 
 ### Error routes
 
