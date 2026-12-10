@@ -303,6 +303,9 @@ fn trim(mut s: &[u8]) -> &[u8] {
 /// port (`192.0.2.1:443`, `[2001:db8::1]:443`, `[2001:db8::1]`). IPv4-mapped IPv6 addresses
 /// become IPv4. Anything else (`unknown`, an obfuscated token, a zone id, a list) is `None`.
 fn parse_client(value: &[u8]) -> Option<IpAddr> {
+    if let Some(v4) = dotted_quad(value) {
+        return Some(IpAddr::V4(v4));
+    }
     let text = std::str::from_utf8(value).ok()?;
     let ip = if let Some(rest) = text.strip_prefix('[') {
         let (inner, tail) = rest.split_once(']')?;
@@ -318,6 +321,31 @@ fn parse_client(value: &[u8]) -> Option<IpAddr> {
         text.parse().ok()?
     };
     Some(ip.to_canonical())
+}
+
+/// `192.0.2.1` as `Ipv4Addr`'s parser reads it (four decimal parts up to 255, no leading
+/// zero), from the bytes: the usual value, read without the UTF-8 check and the general parser.
+fn dotted_quad(value: &[u8]) -> Option<Ipv4Addr> {
+    let mut octets = [0u8; 4];
+    let mut parts = value.split(|&b| b == b'.');
+    for octet in &mut octets {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 3 || (part.len() > 1 && part[0] == b'0') {
+            return None;
+        }
+        let mut n = 0u16;
+        for &b in part {
+            if !b.is_ascii_digit() {
+                return None;
+            }
+            n = n * 10 + u16::from(b - b'0');
+        }
+        *octet = u8::try_from(n).ok()?;
+    }
+    match parts.next() {
+        None => Some(Ipv4Addr::from(octets)),
+        Some(_) => None,
+    }
 }
 
 fn port(text: &str) -> Option<()> {
@@ -354,6 +382,36 @@ pub(crate) fn forwarded_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dotted_quads_read_as_the_standard_parser_reads_them() {
+        for text in [
+            "192.0.2.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "10.0.3.17",
+            "256.0.0.1",
+            "01.2.3.4",
+            "1.2.3",
+            "1.2.3.4.5",
+            "1..3.4",
+            "1.2.3.4.",
+            ".1.2.3",
+            "1.2.3.a",
+            "1.2.3.1000",
+            "00.1.2.3",
+            "1.2.3.-4",
+            "",
+            "1.2.3.4 ",
+            "١.2.3.4",
+        ] {
+            assert_eq!(
+                dotted_quad(text.as_bytes()),
+                text.parse::<Ipv4Addr>().ok(),
+                "{text:?}"
+            );
+        }
+    }
     use crate::exchange::{Proto, Scheme};
     use crate::msg::Version;
     use crate::plan::template::{Part, Placeholder, Template};
