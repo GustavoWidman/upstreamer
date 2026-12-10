@@ -104,8 +104,12 @@ pub(crate) fn serve(core: Rc<Core>, mut io: Transport, info: ConnInfo) -> impl F
                     break close;
                 }
             }
-            let request = request(&core, &mut io, info, carry.take(), &mut watch);
-            match core.requests.run(request).await {
+            let (c, io, watch, carried) = (&*core, &mut io, &mut watch, carry.take());
+            match core
+                .requests
+                .run(move || request(c, io, info, carried, watch))
+                .await
+            {
                 Ok(next) => carry = next,
                 Err(close) => break close,
             }

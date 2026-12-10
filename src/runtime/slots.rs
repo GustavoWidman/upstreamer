@@ -27,9 +27,10 @@ pub(crate) struct Slots {
 }
 
 impl Slots {
-    /// Moves `fut` into a block. The returned future polls it in place and gives the block back
-    /// when it is dropped, finished or not.
-    pub fn run<F: Future>(&self, fut: F) -> InSlot<'_, F> {
+    /// Makes a future in a block. The returned future polls it in place and gives the block
+    /// back when it is dropped, finished or not. The future is made by `make` so it can be
+    /// written straight into the block, where moving a made one would copy all of its size.
+    pub fn run<F: Future>(&self, make: impl FnOnce() -> F) -> InSlot<'_, F> {
         const { assert!(size_of::<F>() > 0, "a future with state") };
         let layout = Layout::new::<F>();
         let recycled = match self.layout.get() {
@@ -47,7 +48,7 @@ impl Slots {
         });
         let ptr = block.cast::<F>();
         // SAFETY: the block is valid for writes of `layout`, which is `F`'s.
-        unsafe { ptr.as_ptr().write(fut) };
+        unsafe { ptr.as_ptr().write(make()) };
         InSlot {
             ptr,
             slots: self,
@@ -122,17 +123,17 @@ mod tests {
     #[test]
     fn runs_the_future_to_its_output() {
         let slots = Slots::default();
-        assert_eq!(block_on(slots.run(request(1, [0; 512]))), 513);
+        assert_eq!(block_on(slots.run(|| request(1, [0; 512]))), 513);
     }
 
     #[test]
     fn steady_state_runs_allocate_nothing() {
         let slots = Slots::default();
         block_on(async {
-            slots.run(request(0, [0; 512])).await;
+            slots.run(|| request(0, [0; 512])).await;
             let before = thread_allocations();
             for n in 0..100 {
-                assert_eq!(slots.run(request(n, [0; 512])).await, n + 512);
+                assert_eq!(slots.run(|| request(n, [0; 512])).await, n + 512);
             }
             assert_eq!(
                 thread_allocations(),
@@ -153,7 +154,7 @@ mod tests {
                 drop(held);
             }
         };
-        let mut running = Box::pin(slots.run(fut));
+        let mut running = Box::pin(slots.run(|| fut));
         let mut cx = Context::from_waker(std::task::Waker::noop());
         assert!(running.as_mut().poll(&mut cx).is_pending());
         assert_eq!(Rc::strong_count(&held), 2);
@@ -165,7 +166,7 @@ mod tests {
     fn a_future_dropped_before_its_first_poll_releases_what_it_holds() {
         let slots = Slots::default();
         let held = Rc::new(());
-        let running = slots.run({
+        let running = slots.run(|| {
             let held = held.clone();
             async move { drop(held) }
         });
@@ -178,17 +179,17 @@ mod tests {
     fn a_future_that_runs_others_in_the_same_slots_gives_every_block_back() {
         let slots = Slots::default();
         block_on(async {
-            slots.run(request(0, [0; 512])).await;
-            let outer = slots.run(async {
-                let a = slots.run(request(1, [0; 512]));
-                let b = slots.run(request(2, [0; 512]));
+            slots.run(|| request(0, [0; 512])).await;
+            let outer = slots.run(|| async {
+                let a = slots.run(|| request(1, [0; 512]));
+                let b = slots.run(|| request(2, [0; 512]));
                 tokio::task::yield_now().await;
                 a.await + b.await
             });
             assert_eq!(outer.await, 1027);
             let before = thread_allocations();
-            let a = slots.run(request(3, [0; 512]));
-            let b = slots.run(request(4, [0; 512]));
+            let a = slots.run(|| request(3, [0; 512]));
+            let b = slots.run(|| request(4, [0; 512]));
             assert_eq!(a.await + b.await, 1031);
             assert_eq!(
                 thread_allocations(),
@@ -202,14 +203,14 @@ mod tests {
     fn blocks_past_the_kept_number_go_back_to_the_allocator() {
         let slots = Slots::default();
         let burst: Vec<_> = (0..=KEEP)
-            .map(|n| slots.run(request(n as u64, [0; 512])))
+            .map(|n| slots.run(|| request(n as u64, [0; 512])))
             .collect();
         drop(burst);
         let mut kept = Vec::with_capacity(KEEP);
         let before = thread_allocations();
-        kept.extend((0..KEEP).map(|n| slots.run(request(n as u64, [0; 512]))));
+        kept.extend((0..KEEP).map(|n| slots.run(|| request(n as u64, [0; 512]))));
         assert_eq!(thread_allocations(), before, "{KEEP} blocks were kept");
-        let past = slots.run(request(0, [0; 512]));
+        let past = slots.run(|| request(0, [0; 512]));
         assert_eq!(thread_allocations(), before + 1, "and no more");
         drop((kept, past));
     }
@@ -220,8 +221,8 @@ mod tests {
         struct Aligned([u8; 256]);
         let slots = Slots::default();
         block_on(async {
-            assert_eq!(slots.run(request(1, [0; 512])).await, 513);
-            let aligned = slots.run(async {
+            assert_eq!(slots.run(|| request(1, [0; 512])).await, 513);
+            let aligned = slots.run(|| async {
                 let state = Aligned([7; 256]);
                 tokio::task::yield_now().await;
                 assert_eq!((&raw const state).addr() % 256, 0);
@@ -229,7 +230,7 @@ mod tests {
             });
             assert_eq!(aligned.await, 7);
             let before = thread_allocations();
-            assert_eq!(slots.run(request(2, [0; 512])).await, 514);
+            assert_eq!(slots.run(|| request(2, [0; 512])).await, 514);
             assert_eq!(
                 thread_allocations(),
                 before,
@@ -242,7 +243,7 @@ mod tests {
     fn a_future_that_panicked_is_dropped_in_place() {
         let slots = Slots::default();
         let held = Rc::new(());
-        let mut running = Box::pin(slots.run({
+        let mut running = Box::pin(slots.run(|| {
             let held = held.clone();
             async move {
                 let _held = held;
@@ -267,12 +268,12 @@ mod tests {
     fn concurrent_runs_get_distinct_blocks_and_all_come_back() {
         let slots = Slots::default();
         block_on(async {
-            let a = slots.run(request(1, [0; 512]));
-            let b = slots.run(request(2, [0; 512]));
+            let a = slots.run(|| request(1, [0; 512]));
+            let b = slots.run(|| request(2, [0; 512]));
             assert_eq!(a.await + b.await, 1027);
             let before = thread_allocations();
-            let a = slots.run(request(3, [0; 512]));
-            let b = slots.run(request(4, [0; 512]));
+            let a = slots.run(|| request(3, [0; 512]));
+            let b = slots.run(|| request(4, [0; 512]));
             assert_eq!(a.await + b.await, 1031);
             assert_eq!(thread_allocations(), before, "both blocks were kept");
         });
