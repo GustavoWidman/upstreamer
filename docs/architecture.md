@@ -90,7 +90,7 @@ command line.
 | `src/files/negotiate.rs` | content coding choice, conditionals, ranges, content types |
 | `src/encode.rs` | dynamic compression |
 | `src/tls/mod.rs` | the certificate store, server and client configs, session tickets, handshakes |
-| `src/tls/ktls.rs` | kernel TLS offload |
+| `src/tls/ktls.rs` | kernel TLS offload, not wired in: every TLS connection uses the user-space record layer |
 | `src/net/mod.rs` | sockets and transports |
 | `src/net/listen.rs` | per-core listening sockets |
 | `src/net/buf.rs` | per-core buffer pools |
