@@ -593,6 +593,13 @@
         .${builtins.elemAt m 1};
     in
     {
+      imports = [
+        (lib.mkRemovedOptionModule [ "services" "upstreamer" "ktls" ] ''
+          upstreamer encrypts every TLS record in user space and never hands a connection to kernel
+          TLS, so the option had no effect beyond loading the `tls` kernel module.
+        '')
+      ];
+
       options.services.upstreamer = {
         enable = mkEnableOption "upstreamer, the reverse proxy and static file server";
 
@@ -621,16 +628,6 @@
           type = types.bool;
           default = true;
           description = "Default of every virtual host's `http3`.";
-        };
-
-        ktls = mkOption {
-          type = types.bool;
-          default = true;
-          description = ''
-            Hand TLS record encryption to the kernel after each handshake (kTLS), so files are
-            sent with sendfile. Loads the `tls` kernel module at boot when a TLS host exists.
-            Without kernel support, TLS stays in user space.
-          '';
         };
 
         openFirewall = mkOption {
@@ -1015,7 +1012,7 @@
             ) "kubeconfig:${cfg.kubernetes.kubeconfig}";
             Environment = optional (cfg.kubernetes.kubeconfig != null) "KUBECONFIG=%d/kubeconfig";
             ReadWritePaths = mkIf (outsideLogDirs != [ ]) (map (d: "-${d}") outsideLogDirs);
-            # @system-service keeps sched_setaffinity (worker pinning) and setsockopt (kTLS).
+            # @system-service keeps sched_setaffinity (worker pinning).
             SystemCallFilter = [
               "@system-service"
               "~@privileged"
@@ -1024,8 +1021,6 @@
           };
         };
 
-        # kTLS needs the tls ULP; ProtectKernelModules stops the service from autoloading it.
-        boot.kernelModules = optionals (cfg.ktls && tlsHosts != [ ]) [ "tls" ];
         # Connections queued on a reuseport socket that closes (restart, removed listener) move to
         # a sibling socket instead of being reset.
         boot.kernel.sysctl."net.ipv4.tcp_migrate_req" = lib.mkDefault 1;
