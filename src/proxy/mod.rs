@@ -468,9 +468,8 @@ async fn attempt(
         max_header_fields: MAX_RESPONSE_FIELDS,
     };
     let mut head = ex.response_head(Status::OK);
-    let deadline = plan
-        .response_header_timeout
-        .map(|t| tokio::time::Instant::now() + t);
+    let mut now = tokio::time::Instant::now();
+    let deadline = plan.response_header_timeout.map(|t| now + t);
     let hints = plan.early_hints && interim.takes();
     let method = ex.req.method;
     let read = loop {
@@ -479,11 +478,14 @@ async fn attempt(
             _ => None,
         };
         match read_head(
-            &mut conn, &limits, method, deadline, client, &mut head, hints,
+            &mut conn, &limits, method, now, deadline, client, &mut head, hints,
         )
         .await
         {
-            Ok(Head::EarlyHints) => pass_on(snap, ex, interim, &head).await,
+            Ok(Head::EarlyHints) => {
+                pass_on(snap, ex, interim, &head).await;
+                now = tokio::time::Instant::now();
+            }
             Ok(Head::Final {
                 framing,
                 keep_alive,
@@ -576,22 +578,23 @@ enum Head {
 /// Reads the origin's next response head into `head`: the final one, skipping interim (1xx)
 /// responses, or with `hints` a 103 before it. The parsed head is cut off the connection's
 /// buffer; body bytes that came with it stay. Past `deadline`, the wait ends with
-/// [`ProxyError::ResponseHeaderTimeout`].
+/// [`ProxyError::ResponseHeaderTimeout`]. `now` is when the wait starts.
 ///
 /// `client` is the h1 client's connection and read buffer. Once the origin has been silent
 /// for [`WATCH_CLIENT_AFTER`], a client that closes ends the wait, so a hung origin does not
 /// hold its connection for a client that left.
+#[allow(clippy::too_many_arguments)]
 async fn read_head(
     conn: &mut UpstreamConn,
     limits: &Limits,
     method: Method,
+    now: tokio::time::Instant,
     deadline: Option<tokio::time::Instant>,
     mut client: Option<(&mut Transport, &mut BytesMut)>,
     head: &mut ResponseHead,
     hints: bool,
 ) -> Result<Head, ProxyError> {
     let UpstreamConn { io, buf, watch, .. } = conn;
-    let now = tokio::time::Instant::now();
     let watch_client = client.as_ref().map(|_| now + WATCH_CLIENT_AFTER);
     let mut watching = false;
     watch.set_at(match (deadline, watch_client) {
