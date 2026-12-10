@@ -283,8 +283,8 @@ async fn a_connect_request_is_not_implemented() {
         .await
         .expect("answered")
         .unwrap();
-    // No dynamic table, then :status by its static name (index 24) with the value 501,
-    // Huffman-coded as h3 codes every string (RFC 7541 appendix B).
+    // No dynamic table, then :status by its static name (index 24) with the value 501, in
+    // the Huffman code, which takes two bytes for it (RFC 7541 appendix B).
     assert_eq!(
         first_head(&response).as_deref().and_then(|h| h.get(..7)),
         Some(&[0x00, 0x00, 0x5f, 0x09, 0x82, 0x6c, 0x01][..]),

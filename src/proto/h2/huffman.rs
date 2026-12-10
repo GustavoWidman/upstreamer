@@ -373,11 +373,11 @@ static ENDINGS: [bool; NODES] = endings();
 
 /// A string that is not a sequence of whole symbols followed by valid padding.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct BadCode;
+pub(in crate::proto) struct BadCode;
 
 /// Appends the bytes `coded` stands for to `out`. On an error `out` keeps what was decoded
 /// up to it. The output is at most 8/5 of the input.
-pub(super) fn decode(coded: &[u8], out: &mut Vec<u8>) -> Result<(), BadCode> {
+pub(in crate::proto) fn decode(coded: &[u8], out: &mut Vec<u8>) -> Result<(), BadCode> {
     out.reserve(coded.len() * 8 / 5 + 1);
     let mut node = 0usize;
     for &byte in coded {
@@ -395,8 +395,17 @@ pub(super) fn decode(coded: &[u8], out: &mut Vec<u8>) -> Result<(), BadCode> {
     if ENDINGS[node] { Ok(()) } else { Err(BadCode) }
 }
 
+/// The length in bytes of the code of `plain`.
+pub(in crate::proto) fn coded_len(plain: &[u8]) -> usize {
+    let bits: usize = plain
+        .iter()
+        .map(|&byte| usize::from(CODES[usize::from(byte)].1))
+        .sum();
+    bits.div_ceil(8)
+}
+
 /// Appends the code of `plain` to `out`, padded with ones to a whole byte.
-pub(super) fn encode(plain: &[u8], out: &mut Vec<u8>) {
+pub(in crate::proto) fn encode(plain: &[u8], out: &mut Vec<u8>) {
     let mut acc = 0u64;
     let mut held = 0u32;
     for &byte in plain {

@@ -39,7 +39,7 @@
 mod engine;
 mod frame;
 mod hpack;
-mod huffman;
+pub(super) mod huffman;
 mod task;
 mod wake;
 

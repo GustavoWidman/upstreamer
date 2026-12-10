@@ -12,6 +12,7 @@
 //! arrive, then closes with H3_NO_ERROR. Reload swaps the endpoint's server config, so the
 //! socket and every open connection stay.
 
+use super::qpack;
 use crate::body::{Body, RequestBody};
 use crate::exchange::{ConnInfo, Exchange, Proto, Scheme};
 use crate::interim::Interim;
@@ -387,7 +388,9 @@ impl H3Interim<'_> {
     /// flow control lets it. False when it did not go out: the stream is gone, or the head is
     /// larger than the client's SETTINGS_MAX_FIELD_SECTION_SIZE.
     pub async fn send(&mut self, head: &ResponseHead) -> bool {
-        self.send.send_response(head.to_http()).await.is_ok()
+        let (section, size) =
+            qpack::response(head.status, |section| end_to_end(section, head, false));
+        self.send.send_field_section(section, size).await.is_ok()
     }
 }
 
@@ -470,19 +473,31 @@ async fn respond(
     } else {
         body.len()
     };
-    let mut http = head.to_http();
-    ex.recycle(head);
-    let fields = http.headers_mut();
-    if let Some(n) = length {
-        fields.insert(http::header::CONTENT_LENGTH, n.into());
-    }
-    if local {
-        let date = *core.clock.http_date.borrow();
-        if let Ok(date) = http::HeaderValue::from_bytes(&date) {
-            fields.insert(http::header::DATE, date);
+    let (section, size) = qpack::response(head.status, |section| {
+        // A response made here is dated here, whatever Date its head carries.
+        end_to_end(section, &head, local);
+        if let Some(length) = length {
+            let mut digits = [0u8; 20];
+            let mut at = digits.len();
+            let mut left = length;
+            loop {
+                at -= 1;
+                digits[at] = b'0' + (left % 10) as u8;
+                left /= 10;
+                if left == 0 {
+                    break;
+                }
+            }
+            section.field(b"content-length", &digits[at..]);
         }
-    }
-    send.send_response(http).await.map_err(|e| e.to_string())?;
+        if local {
+            section.field(b"date", &*core.clock.http_date.borrow());
+        }
+    });
+    ex.recycle(head);
+    send.send_field_section(section, size)
+        .await
+        .map_err(|e| e.to_string())?;
     if head_only {
         if let Body::Upstream(upstream) = body {
             upstream.finish(core);
@@ -495,6 +510,20 @@ async fn respond(
         }
     }
     send.finish().await.map_err(|e| e.to_string())
+}
+
+/// Adds a response head's fields but those for one hop, Content-Length, which the stream's
+/// framing replaces (the driver states the body's length when it is known), and with `dated`
+/// the head's own Date, which the caller sends instead.
+fn end_to_end(section: &mut qpack::Section<'_>, head: &ResponseHead, dated: bool) {
+    for (name, value, tag) in head.fields.live() {
+        match tag {
+            Known::ContentLength => {}
+            Known::Date if dated => {}
+            tag if tag.hop_by_hop() => {}
+            _ => section.field(name, value),
+        }
+    }
 }
 
 /// The Content-Length of a response that carries no body (HEAD, 204, 304): the length the
@@ -550,6 +579,55 @@ mod tests {
             tickets: Arc::new(TicketKeys::generate(3600)),
         };
         Arc::new(Generation::standalone(plan, Some(tls), Arc::default()))
+    }
+
+    /// A response head passes on its end-to-end fields: none for one hop, no Content-Length,
+    /// no removed field, and no Date when the driver dates the response.
+    #[test]
+    fn a_response_head_passes_on_its_end_to_end_fields() {
+        let mut head = crate::msg::ResponseHead::new(Status::NOT_FOUND);
+        head.fields.push(b"Content-Type", b"text/html");
+        head.fields.push(b"Connection", b"close");
+        head.fields.push(b"Keep-Alive", b"timeout=5");
+        head.fields.push(b"Transfer-Encoding", b"chunked");
+        head.fields.push(b"Content-Length", b"10");
+        head.fields.push(b"Set-Cookie", b"a=1");
+        head.fields.push(b"Date", b"Thu, 10 Dec 2026 21:00:00 GMT");
+        head.fields.push(b"Set-Cookie", b"b=2");
+        head.fields.push(b"X-Removed", b"x");
+        let removed = crate::msg::HeaderName::new("x-removed").unwrap();
+        head.fields.remove(&removed);
+        let sent = |dated| {
+            let (section, _) = super::qpack::response(head.status, |section| {
+                super::end_to_end(section, &head, dated);
+            });
+            let fields = super::qpack::decode(&section).into_iter();
+            fields
+                .map(|(name, value)| {
+                    let field = [name, value].map(|bytes| String::from_utf8(bytes).unwrap());
+                    field.join(": ")
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            sent(false),
+            [
+                ":status: 404",
+                "content-type: text/html",
+                "set-cookie: a=1",
+                "date: Thu, 10 Dec 2026 21:00:00 GMT",
+                "set-cookie: b=2",
+            ]
+        );
+        assert_eq!(
+            sent(true),
+            [
+                ":status: 404",
+                "content-type: text/html",
+                "set-cookie: a=1",
+                "set-cookie: b=2",
+            ]
+        );
     }
 
     /// A free port for both TCP and UDP on loopback.

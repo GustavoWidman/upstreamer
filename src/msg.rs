@@ -1090,28 +1090,6 @@ impl ResponseHead {
         self.fields.clear();
         self.vary_accept_encoding = false;
     }
-    /// Converts for h2/h3 `send_response` (one HeaderMap build per response): the status and
-    /// every live field except hop-by-hop ones and Content-Length. As in h1, framing comes
-    /// from the body, so the driver sets `content-length` when the body's length is known. A
-    /// field the `http` crate rejects (a value with CR, LF or NUL) is left out.
-    pub fn to_http(&self) -> http::Response<()> {
-        let mut resp = http::Response::new(());
-        *resp.status_mut() =
-            http::StatusCode::from_u16(self.status.code()).expect("Status is in 100..=999");
-        let headers = resp.headers_mut();
-        for (name, value, tag) in self.fields.live() {
-            if tag.hop_by_hop() || tag == Known::ContentLength {
-                continue;
-            }
-            if let (Ok(name), Ok(value)) = (
-                http::HeaderName::from_bytes(name),
-                http::HeaderValue::from_bytes(value),
-            ) {
-                headers.append(name, value);
-            }
-        }
-        resp
-    }
 }
 
 /// Path prefixes compare ASCII case-insensitively, like the `path` matcher that selects them.
@@ -1526,26 +1504,6 @@ mod tests {
         assert_eq!(h.fill_from_http(&no_host), Err(BadPath));
         let traversal = h2_parts(http::Request::builder().uri("https://a.example/../x"));
         assert_eq!(h.fill_from_http(&traversal), Err(BadPath));
-    }
-
-    #[test]
-    fn response_heads_for_h2_and_h3() {
-        let mut head = ResponseHead::new(Status::NOT_FOUND);
-        head.fields.push(b"Content-Type", b"text/html");
-        head.fields.push(b"Connection", b"close");
-        head.fields.push(b"Keep-Alive", b"timeout=5");
-        head.fields.push(b"Transfer-Encoding", b"chunked");
-        head.fields.push(b"Content-Length", b"10");
-        head.fields.push(b"Set-Cookie", b"a=1");
-        head.fields.push(b"Set-Cookie", b"b=2");
-        head.fields.push(b"X-Removed", b"x");
-        head.fields.remove(&HeaderName::new("x-removed").unwrap());
-        let resp = head.to_http();
-        assert_eq!(resp.status(), http::StatusCode::NOT_FOUND);
-        let mut names: Vec<_> = resp.headers().keys().map(|k| k.as_str()).collect();
-        names.sort_unstable();
-        assert_eq!(names, ["content-type", "set-cookie"]);
-        assert_eq!(resp.headers().get_all("set-cookie").iter().count(), 2);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 What RFC 9114 (HTTP/3), RFC 9204 (QPACK), RFC 9000 and RFC 9001 (QUIC and its TLS), RFC 7838 (`Alt-Svc`), RFC 8470 (early data) and RFC 9218 (priorities) require of upstreamer as an HTTP/3 server, and what shows it holds.
 
-upstreamer serves HTTP/3 with quinn 0.11 (QUIC), h3 0.0.8 (HTTP/3 framing and QPACK), h3-quinn between the two, and rustls (TLS 1.3). quinn-proto, h3 and h3-quinn are vendored with the fixes `Cargo.toml` names (`vendor/quinn-proto`, `vendor/h3`, `vendor/h3-quinn`). `src/proto/h3.rs` turns a request head into the pipeline's exchange and writes the response. The QUIC transport settings come from `limits` and `timeouts` (`src/proto/h3.rs`, `transport`), and TLS from `src/tls/mod.rs`. A requirement h3 or quinn meets is listed all the same: it holds for upstreamer only as long as the dependency and upstreamer's configuration of it do.
+upstreamer serves HTTP/3 with quinn 0.11 (QUIC), h3 0.0.8 (HTTP/3 framing and QPACK), h3-quinn between the two, and rustls (TLS 1.3). quinn-proto, h3 and h3-quinn are vendored with the fixes `Cargo.toml` names (`vendor/quinn-proto`, `vendor/h3`, `vendor/h3-quinn`). `src/proto/h3.rs` turns a request head into the pipeline's exchange and writes the response, whose head `src/proto/qpack.rs` encodes. The QUIC transport settings come from `limits` and `timeouts` (`src/proto/h3.rs`, `transport`), and TLS from `src/tls/mod.rs`. A requirement h3 or quinn meets is listed all the same: it holds for upstreamer only as long as the dependency and upstreamer's configuration of it do.
 
 Status:
 
@@ -100,7 +100,7 @@ Tests named without a file are in `tests/conformance_h3.rs`. `h3spec:` names a c
 
 ## RFC 9204: QPACK
 
-h3 0.0.8 decodes without a dynamic table. It sends neither `SETTINGS_QPACK_MAX_TABLE_CAPACITY` nor `SETTINGS_QPACK_BLOCKED_STREAMS`, so both are 0, and it encodes responses from the static table and literals.
+h3 0.0.8 decodes without a dynamic table. It sends neither `SETTINGS_QPACK_MAX_TABLE_CAPACITY` nor `SETTINGS_QPACK_BLOCKED_STREAMS`, so both are 0. Responses are encoded from the static table and literals: the heads upstreamer answers with by `src/proto/qpack.rs`, the ones h3 answers itself (431 for a field section over the limit) by h3.
 
 | Requirement | Level | Status | Evidence |
 |---|---|---|---|
