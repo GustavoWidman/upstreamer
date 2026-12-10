@@ -12,6 +12,7 @@ pub(crate) mod listen;
 use crate::tls::record::{MAX_RECORD, Opened, Session, record_len};
 use buf::BufPool;
 use bytes::{Buf, BytesMut};
+use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
@@ -57,12 +58,16 @@ impl Socket {
     }
     /// Reads into the spare capacity of `buf` (growing it to at least 4 KiB spare). `Ok(0)` is
     /// EOF. A read shorter than the spare capacity clears read readiness.
+    ///
+    /// The waits here and in the writes poll tokio's one waker per direction rather than
+    /// await its waiter-list futures, whose locking and linking cost more per wait: a socket
+    /// is only ever waited on by the task that owns it.
     pub async fn read(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
         if buf.capacity() - buf.len() < MIN_SPARE {
             buf.reserve(MIN_SPARE);
         }
         loop {
-            let mut guard = self.fd.readable().await?;
+            let mut guard = poll_fn(|cx| self.fd.poll_read_ready(cx)).await?;
             let spare = buf.spare_capacity_mut();
             let want = spare.len();
             match sys_read(
@@ -90,7 +95,7 @@ impl Socket {
     pub async fn write_all_vectored(&mut self, mut bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
         IoSlice::advance_slices(&mut bufs, 0);
         while !bufs.is_empty() {
-            let mut guard = self.fd.writable().await?;
+            let mut guard = poll_fn(|cx| self.fd.poll_write_ready(cx)).await?;
             match sys_writev(guard.get_inner().as_raw_fd(), bufs) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => {
@@ -110,7 +115,7 @@ impl Socket {
     }
     /// Waits for readability without reading (idle keep-alive connections hold no buffer).
     pub async fn readable(&self) -> io::Result<()> {
-        self.fd.readable().await.map(drop)
+        poll_fn(|cx| self.fd.poll_read_ready(cx)).await.map(drop)
     }
     /// Whether bytes wait to be read, asked of the kernel. Readiness can lag behind them: bytes
     /// that arrived before the socket was registered, or since the reactor last ran, show only
@@ -144,7 +149,7 @@ impl Socket {
     ) -> io::Result<u64> {
         let mut sent = 0;
         while sent < len {
-            let mut guard = self.fd.writable().await?;
+            let mut guard = poll_fn(|cx| self.fd.poll_write_ready(cx)).await?;
             let chunk = (len - sent).min(1 << 30) as usize;
             match sys_sendfile(
                 guard.get_inner().as_raw_fd(),
