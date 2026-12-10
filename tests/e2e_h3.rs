@@ -184,6 +184,56 @@ impl H3 {
     }
 }
 
+/// A NAT between a client and `server`. What the client sends to `addr` goes on from a port
+/// of the NAT's, and what the server answers there comes back from `addr`.
+struct Nat {
+    addr: SocketAddr,
+    rebind: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Nat {
+    async fn before(server: SocketAddr) -> Nat {
+        use tokio::net::UdpSocket;
+        let inside = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = inside.local_addr().unwrap();
+        let (rebind, mut rebinds) =
+            tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<()>>();
+        tokio::spawn(async move {
+            let mut outside = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut client = None;
+            let (mut up, mut down) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+            loop {
+                tokio::select! {
+                    Ok((len, from)) = inside.recv_from(&mut up) => {
+                        client = Some(from);
+                        let _ = outside.send_to(&up[..len], server).await;
+                    }
+                    Ok((len, _)) = outside.recv_from(&mut down) => {
+                        if let Some(client) = client {
+                            let _ = inside.send_to(&down[..len], client).await;
+                        }
+                    }
+                    rebound = rebinds.recv() => {
+                        let Some(rebound) = rebound else { break };
+                        outside = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                        let _ = rebound.send(());
+                    }
+                }
+            }
+        });
+        Nat { addr, rebind }
+    }
+
+    /// Forgets the mapping, as a NAT does for a flow that was quiet too long: the client's
+    /// next datagram reaches the server from a new port, and nothing sent to the old one
+    /// arrives.
+    async fn rebind(&self) {
+        let (rebound, done) = tokio::sync::oneshot::channel();
+        self.rebind.send(rebound).unwrap();
+        done.await.unwrap();
+    }
+}
+
 /// A QUIC connection with ALPN h3 to `addr`, from a UDP socket of its own, that accepts any
 /// certificate.
 async fn quic(addr: SocketAddr) -> (quinn::Endpoint, quinn::Connection) {
@@ -888,6 +938,50 @@ async fn events_arrive_one_by_one() {
         rest.extend_from_slice(&data.copy_to_bytes(data.remaining()));
     }
     assert_eq!(rest, b"data: second\n\n");
+}
+
+/// RFC 9000 section 9.3: an endpoint that receives a packet from a new address of its peer
+/// sends to that address from then on. The client behind a NAT does not see its address
+/// change and goes on with the connection it has. For the proxy, the address decides which
+/// core's socket the kernel gives a datagram to, and the connection is served all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_outlives_the_changes_of_its_clients_address() {
+    let blob = Arc::new(payload(1 << 20));
+    let origin = transfer_origin(blob.clone());
+    let (_proxy, port) = h3_proxy(json!([{ "proxy": origin.url() }]));
+    let mut connections = Vec::new();
+    for _ in 0..4 {
+        let nat = Nat::before(port.addr).await;
+        let mut h3 = H3::connect(nat.addr).await;
+        h3.authority = format!("{HOST}:{}", port.addr.port());
+        connections.push((nat, h3));
+    }
+    for change in 0..6 {
+        for (nat, h3) in &mut connections {
+            nat.rebind().await;
+            let reply = tokio::time::timeout(support::PATIENCE, h3.request("HEAD", "/", &[], None))
+                .await
+                .unwrap_or_else(|_| panic!("no answer at the new address, change {change}"))
+                .unwrap();
+            assert_eq!(reply.status, 200);
+        }
+    }
+
+    // And when it changes while a megabyte comes down.
+    let (nat, h3) = &mut connections[0];
+    let changes = async {
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            nat.rebind().await;
+        }
+    };
+    let (down, ()) = tokio::time::timeout(support::PATIENCE, async {
+        tokio::join!(h3.get("/down"), changes)
+    })
+    .await
+    .expect("a megabyte comes down while the address changes");
+    assert_eq!(down.status, 200);
+    assert_eq!(sha256(&down.body), sha256(&blob));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

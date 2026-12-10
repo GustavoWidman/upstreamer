@@ -1161,6 +1161,7 @@ dependencies = [
  "memchr",
  "mimalloc",
  "quinn",
+ "quinn-proto",
  "rcgen",
  "regex-automata",
  "rustc-hash",
