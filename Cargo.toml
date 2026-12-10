@@ -140,3 +140,6 @@ h3 = { path = "vendor/h3" }
 #
 # Drop the copy for the first release that carries both.
 h3-quinn = { path = "vendor/h3-quinn" }
+# vendor/quinn-proto is the quinn-proto release in the lockfile, carried in the tree so it can
+# take fixes upstream has not released for 0.11.
+quinn-proto = { path = "vendor/quinn-proto" }
