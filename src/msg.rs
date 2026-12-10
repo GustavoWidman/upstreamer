@@ -811,7 +811,9 @@ impl RequestHead {
     /// The request line. `target` is origin-form (`/p?q`), absolute-form
     /// (`http://host/p?q`, whose authority becomes the host) or, for OPTIONS only, `*`, whose
     /// path is `/` (RFC 9112 §3.2.4, RFC 9113 §8.3.1). The path is cleaned into the buffer;
-    /// the raw target is kept for forwarding.
+    /// the raw target is kept for forwarding. A target with a raw `#` is refused: it would be
+    /// routed with the `#` as a path byte and forwarded to an origin that may cut the target
+    /// there (RFC 3986 §3.5), so the two would act on different paths.
     pub fn set_line(
         &mut self,
         method: &[u8],
@@ -833,16 +835,16 @@ impl RequestHead {
             let rest = strip_scheme(target).ok_or(BadPath)?;
             let authority_end = rest
                 .iter()
-                .position(|&b| b == b'/' || b == b'?')
+                .position(|&b| matches!(b, b'/' | b'?' | b'#'))
                 .unwrap_or(rest.len());
             self.set_host(&rest[..authority_end]);
             match &rest[authority_end..] {
                 [] => &b"/"[..],
-                [b'?', ..] => return Err(BadPath),
+                [b'?' | b'#', ..] => return Err(BadPath),
                 p => p,
             }
         };
-        let (path, query) = split_query(path_and_query);
+        let (path, query) = split_target(path_and_query).ok_or(BadPath)?;
         self.path = clean_path(path, &mut self.fields.buf).ok_or(BadPath)?;
         self.query = query.map(|q| self.fields.copy(q));
         Ok(())
@@ -1054,6 +1056,19 @@ fn strip_scheme(target: &[u8]) -> Option<&[u8]> {
         return None;
     }
     target[colon..].strip_prefix(b"://")
+}
+
+/// The path and the query of a request-target, which has no fragment: `None` when it holds a
+/// raw `#`. The search for the `?` finds a `#` in the path at no further pass over it.
+fn split_target(target: &[u8]) -> Option<(&[u8], Option<&[u8]>)> {
+    match target.iter().position(|&b| b == b'?' || b == b'#') {
+        None => Some((target, None)),
+        Some(i) if target[i] == b'?' => {
+            let query = &target[i + 1..];
+            (!query.contains(&b'#')).then_some((&target[..i], Some(query)))
+        }
+        Some(_) => None,
+    }
 }
 
 fn split_query(uri: &[u8]) -> (&[u8], Option<&[u8]>) {
