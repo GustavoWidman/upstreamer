@@ -189,6 +189,59 @@ async fn a_connection_without_packets_closes_after_keep_alive() {
     );
 }
 
+/// The slow read over HTTP/3 (CWE-400): a client asks for a response larger than the credit
+/// it gives the stream, reads none of it, and keeps the connection from idling out with
+/// PINGs. The response waits on the client with its origin connection, so the stream is reset
+/// once the client has taken nothing for `timeouts.keepAlive`: of the bytes asked for, the
+/// client finds what its windows held, and the connection goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_whose_client_takes_nothing_is_reset_after_keep_alive() {
+    const LEN: usize = 64 << 20;
+    let origin = Origin::answering(|_| {
+        let mut out = format!("HTTP/1.1 200 OK\r\nContent-Length: {LEN}\r\n\r\n").into_bytes();
+        out.resize(out.len() + LEN, b'o');
+        out
+    });
+    let (_proxy, port) = h3_proxy(
+        json!([
+            { "when": { "path": "/large" }, "proxy": origin.url() },
+            { "respond": { "body": "routed" } },
+        ]),
+        json!({ "timeouts": { "keepAlive": "1s" } }),
+    );
+    let mut crypto = (*client_config(&[b"h3"])).clone();
+    crypto.enable_early_data = false;
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_millis(200)));
+    config.transport_config(Arc::new(transport));
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(config);
+    let quic = endpoint.connect(port.addr, HOST).unwrap().await.unwrap();
+    let (mut send, _closed) = h3_over(quic).await;
+    let target = |path: &str| format!("https://{HOST}:{}{path}", port.addr.port());
+
+    let large = request("GET", target("/large")).body(()).unwrap();
+    let mut stream = send.send_request(large).await.unwrap();
+    stream.finish().await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let mut taken = 0;
+    if stream.recv_response().await.is_ok() {
+        while let Ok(Some(data)) = stream.recv_data().await {
+            taken += data.remaining();
+        }
+    }
+    assert!(taken < LEN, "{taken} bytes came, nothing was cut");
+    assert_eq!(
+        exchange(&mut send, request("GET", target("/")).body(()).unwrap())
+            .await
+            .1,
+        b"routed",
+        "the connection serves its other streams"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn connection_specific_fields_of_an_origin_stay_off_h3_responses() {
     let origin = Origin::answering(|_| {
