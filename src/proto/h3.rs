@@ -21,6 +21,7 @@ use crate::msg::{Known, Method, ResponseHead, Status};
 use crate::observe;
 use crate::pipeline::{self, Response};
 use crate::plan::{ListenerKey, ServerParams};
+use crate::proxy::timer::Deadline;
 use crate::runtime::Core;
 use bytes::{Buf, Bytes};
 use h3::error::Code;
@@ -261,7 +262,8 @@ async fn stream(core: Rc<Core>, info: ConnInfo, resolver: Resolver, _open: OpenS
     crate::runtime::testing::observe(&core, &info);
     let status = resp.head.status;
     let mut sent = 0;
-    if let Err(e) = respond(&core, &mut send, &mut ex, resp, &mut sent).await {
+    let stall = snap.plan.server.keep_alive;
+    if let Err(e) = respond(&core, &mut send, &mut ex, resp, stall, &mut sent).await {
         debug!("core {}: h3 response to {}: {e}", core.index, info.remote);
         send.stop_stream(Code::H3_INTERNAL_ERROR);
     }
@@ -453,12 +455,16 @@ impl Drop for H3Body<'_> {
 }
 
 /// Sends the response head, then the body chunk by chunk, then the end of the stream. `sent`
-/// counts the body bytes handed to the stream.
+/// counts the body bytes handed to the stream. A chunk the stream does not take within `stall`
+/// fails the response: a client that gives the stream no credit, and keeps the connection
+/// from idling out, would otherwise hold the body and its origin connection for as long as it
+/// liked.
 async fn respond(
     core: &Core,
     send: &mut SendStream,
     ex: &mut Exchange,
     resp: Response,
+    stall: std::time::Duration,
     sent: &mut u64,
 ) -> Result<(), String> {
     let Response {
@@ -495,8 +501,11 @@ async fn respond(
         }
     });
     ex.recycle(head);
-    send.send_field_section(section, size)
+    const STALLED: &str = "the client took nothing for the keep-alive timeout";
+    let mut stalled = Deadline::default();
+    within(&mut stalled, stall, send.send_field_section(section, size))
         .await
+        .ok_or(STALLED)?
         .map_err(|e| e.to_string())?;
     if head_only {
         if let Body::Upstream(upstream) = body {
@@ -505,11 +514,38 @@ async fn respond(
     } else {
         while let Some(chunk) = body.next_chunk(core).await.map_err(|e| e.to_string())? {
             let len = chunk.len() as u64;
-            send.send_data(chunk).await.map_err(|e| e.to_string())?;
+            within(&mut stalled, stall, send.send_data(chunk))
+                .await
+                .ok_or(STALLED)?
+                .map_err(|e| e.to_string())?;
             *sent += len;
         }
     }
     send.finish().await.map_err(|e| e.to_string())
+}
+
+/// Awaits `work` until `stalled` passes, armed `limit` from the moment `work` first does not
+/// finish at once; `None` once it has passed. A write to a client that reads finishes at once
+/// and reads no clock. One that waits moves the deadline, a field write: the timer behind it
+/// is created by the first wait of a response and reused by the others.
+async fn within<T>(
+    stalled: &mut Deadline,
+    limit: std::time::Duration,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let mut work = std::pin::pin!(work);
+    let mut armed = false;
+    std::future::poll_fn(|cx| {
+        if let std::task::Poll::Ready(done) = work.as_mut().poll(cx) {
+            return std::task::Poll::Ready(Some(done));
+        }
+        if !armed {
+            stalled.set(Some(limit));
+            armed = true;
+        }
+        stalled.poll_expired(cx).map(|()| None)
+    })
+    .await
 }
 
 /// Adds a response head's fields but those for one hop, Content-Length, which the stream's
