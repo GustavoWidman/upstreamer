@@ -432,7 +432,7 @@ pub(crate) struct Field {
 #[derive(Debug, Default)]
 pub(crate) struct Fields {
     pub buf: Vec<u8>,
-    pub table: SmallVec<[Field; 24]>,
+    pub table: Vec<Field>,
 }
 
 /// What [`Fields::rollback`] restores: the table and buffer lengths, and which fields were
@@ -459,6 +459,11 @@ impl Fields {
     pub fn clear(&mut self) {
         self.buf.clear();
         self.table.clear();
+    }
+
+    /// Bytes the buffer and the table keep allocated.
+    pub fn retained(&self) -> usize {
+        self.buf.capacity() + self.table.capacity() * size_of::<Field>()
     }
 
     fn copy(&mut self, bytes: &[u8]) -> Span {

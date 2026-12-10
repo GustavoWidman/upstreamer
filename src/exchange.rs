@@ -216,13 +216,10 @@ impl Exchange {
     }
     /// Bytes this exchange keeps allocated between requests.
     fn retained(&self) -> usize {
-        self.req.fields.buf.capacity()
+        self.req.fields.retained()
             + self.arena.capacity()
             + self.out.capacity()
-            + self
-                .spare_head
-                .as_ref()
-                .map_or(0, |h| h.fields.buf.capacity())
+            + self.spare_head.as_ref().map_or(0, |h| h.fields.retained())
     }
     pub fn var(&self, id: VarId) -> Option<&[u8]> {
         self.vars[id.0 as usize].map(|s| self.arena.get(s))
