@@ -110,6 +110,9 @@ debug = "line-tables-only"
 #   out of the packets it came in.
 # - `RequestResolver::poll_head` and `into_stream`, which src/proto/h3.rs uses to bound the wait
 #   for a request head by the header timeout.
+# - `RequestStream::send_field_section`, which sends a response head src/proto/qpack.rs has
+#   encoded. 0.0.8 only takes an `http::Response`, and builds each of its fields on the heap
+#   more than once on the way to QPACK.
 # - A stream that ends inside a DATA frame closes the connection with H3_FRAME_ERROR, where
 #   0.0.8 can take the bytes that came as the whole body (hyperium/h3#386, open).
 # - A request with a repeated pseudo-header, a pseudo-header after a regular field, or two Host
@@ -126,8 +129,8 @@ debug = "line-tables-only"
 #   0 cannot take with QPACK_ENCODER_STREAM_ERROR or QPACK_DECODER_STREAM_ERROR, where 0.0.8
 #   never reads them (hyperium/h3#391, open, reads them for their end alone).
 #
-# Drop the copy once a release carries them all and gives a way to wait for a head that a
-# timeout can cut off.
+# Drop the copy once a release carries them all, gives a way to wait for a head that a timeout
+# can cut off and takes a field section already encoded.
 h3 = { path = "vendor/h3" }
 # vendor/h3-quinn is the h3-quinn release in the lockfile with two fixes:
 #

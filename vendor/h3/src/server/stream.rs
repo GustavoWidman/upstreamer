@@ -20,7 +20,7 @@ use std::{
     task::{Context, Poll},
 };
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use futures_util::future;
 use http::{response, HeaderMap, Response};
 
@@ -154,6 +154,25 @@ where
             .map_err(|e| self.handle_quic_stream_error(e))?;
 
         Ok(())
+    }
+
+    /// Sends a response whose field section the caller has encoded: QPACK that refers to no
+    /// dynamic table entry (RFC 9204 section 4.5), `:status` first. `size` is the section's
+    /// size as SETTINGS_MAX_FIELD_SECTION_SIZE counts it (RFC 9114 section 4.2.2).
+    ///
+    /// [`RequestStream::send_response`] builds every field on the heap twice on its way from
+    /// `http` types to QPACK; this takes the bytes as they go out.
+    pub async fn send_field_section(&mut self, section: Bytes, size: u64) -> Result<(), StreamError> {
+        let max_size = self.inner.settings().max_field_section_size;
+        if size > max_size {
+            return Err(StreamError::HeaderTooBig {
+                actual_size: size,
+                max_size,
+            });
+        }
+        stream::write(&mut self.inner.stream, Frame::Headers(section))
+            .await
+            .map_err(|e| self.handle_quic_stream_error(e))
     }
 
     /// Send some data on the response body.
