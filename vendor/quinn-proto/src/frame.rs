@@ -580,7 +580,7 @@ impl Iter {
                 // Consume the whole run of padding at once. Initial packets are padded to at
                 // least 1200 bytes, and decoding every zero byte as a frame of its own is a
                 // noticeable part of a server's CPU time per handshake.
-                let run = self.bytes.iter().take_while(|&&byte| byte == 0).count();
+                let run = zero_run(&self.bytes);
                 self.bytes.advance(run);
                 Frame::Padding
             }
@@ -946,6 +946,19 @@ impl AckFrequency {
     }
 }
 
+/// How many zero bytes `bytes` starts with, read sixteen at a time: a client that pads
+/// its packets sends more than a thousand of them with a request.
+fn zero_run(bytes: &[u8]) -> usize {
+    const WORD: usize = mem::size_of::<u128>();
+    let words = bytes
+        .chunks_exact(WORD)
+        .take_while(|word| u128::from_ne_bytes((*word).try_into().unwrap()) == 0)
+        .count();
+    let rest = &bytes[words * WORD..];
+    // The first byte that is not zero is in the next word, or there is less than a word left.
+    words * WORD + rest.iter().take_while(|&&byte| byte == 0).count()
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -969,6 +982,22 @@ mod test {
         assert_matches!(frames[0], Frame::Padding);
         assert_matches!(frames[1], Frame::Ping);
         assert_matches!(frames[2], Frame::Padding);
+    }
+
+    #[test]
+    fn zero_run_ends_at_the_first_byte_that_is_not_zero() {
+        for len in 0..70 {
+            assert_eq!(zero_run(&vec![0; len]), len);
+            for end in 0..len {
+                for byte in [1, 0x80, 0xff] {
+                    let mut buf = vec![0; len];
+                    buf[end] = byte;
+                    assert_eq!(zero_run(&buf), end, "{byte:#x} at {end} of {len}");
+                    buf[len - 1] = 1;
+                    assert_eq!(zero_run(&buf), end, "{byte:#x} at {end} of {len}");
+                }
+            }
+        }
     }
 
     #[test]
