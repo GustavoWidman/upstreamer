@@ -75,6 +75,7 @@ jobs:
           - { target: h2_frames, dict: h2.dict }
           - { target: h2_hpack, dict: h2.dict }
           - { target: h2_conn, dict: h2.dict }
+          - { target: h3_conn, dict: http.dict }
           - { target: files, dict: http.dict }
           - { target: trust, dict: http.dict }
           - { target: route, dict: http.dict }

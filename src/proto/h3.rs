@@ -537,6 +537,10 @@ fn head_only_length(local: bool, head: &ResponseHead, body: &Body) -> Option<u64
         .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok())
 }
 
+/// Entry point for the fuzz target; not part of the API.
+#[cfg(any(test, feature = "internals"))]
+pub mod harness;
+
 #[cfg(test)]
 mod tests {
     use crate::exchange::{ConnInfo, Exchange, Proto, Scheme};

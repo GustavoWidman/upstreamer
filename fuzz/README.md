@@ -18,6 +18,7 @@ The targets call into the crate through its `internals` feature (`upstreamer::co
 | `h2_frames` | a client's HTTP/2 frames into the protocol engine | no panic, bounded output, whole frames, response blocks that decode in step with the encoder, windows within RFC 9113's bounds, streams within the limit, request bodies held within the windows |
 | `h2_hpack` | an HPACK field block | what decodes survives the encoder and a second decoder; output bounded by the input |
 | `h2_conn` | a client's HTTP/2 frames through the connection driver | the connection ends, frames are whole, blocks decode, HEADERS and DATA only on streams the client opened, DATA within the windows the client granted |
+| `h3_conn` | the streams a client opens on an HTTP/3 connection (control, QPACK, request, any other type) and the reads each arrives in, with streams that end, stay open or are reset | the connection ends, no head is handed over past the field section limit, a head the driver accepts has a target, a host and fields an HTTP/1.1 origin can take, no more body arrives than the client sent, the server's output is bounded |
 | `files` | a request target and conditional and range headers, against a real tree with files beside its root | a clean path stays clean and cleans to itself again, nothing outside the root is served, ranges lie within their file, a stripped prefix leaves an upstream target that names the path the routes saw |
 | `trust` | `CF-Connecting-IP`, `X-Real-IP` and `X-Forwarded-For` values from trusted and untrusted peers | only a trusted peer names the client, the client is an address its header holds (the rightmost untrusted one of a chain), the chain sent upstream ends with the peer |
 | `route` | a request through the fleet's configs and `tests/fixtures/fuzz/route.json` | a clean path, header fields without control bytes after every template edit, an upstream target that names the routed path, an upstream head that parses back whole, keys that hash consistently |
@@ -30,6 +31,10 @@ Unix socket pair, behind routes that answer from memory, from files, with compre
 redirect and error route, and through an origin running in the same process. Tokio's clock
 is paused, so every timeout passes at once, and a connection still open after an hour of
 that clock fails the input.
+
+`h3_conn` has no QUIC under it: the h3 server reads the input's streams from memory, built
+with the limits the HTTP/3 driver gives it, and each request goes through the driver's head
+conversion, not through the routes.
 
 `http.dict`, `h2.dict` and `tls.dict` are libFuzzer dictionaries for the HTTP/1.1, HTTP/2
 and TLS record targets.
