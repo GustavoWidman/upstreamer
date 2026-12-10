@@ -310,6 +310,22 @@ aws-lc's CPU jitter entropy source samples the clock until it has jittered
 enough, so its instruction count follows the host: on identical binaries it
 moved `h1` by up to 16%. Its functions are left out of the instruction count.
 
+### Profiles
+
+The same runs say where the instructions go. cachegrind's two runs give each function's own
+instructions per request, for both binaries, by the same difference of 2N and N requests;
+`cg_annotate --diff` prints that difference as cachegrind's own report. The head also runs
+twice under callgrind, for each function's inclusive instructions per request (the function
+and everything it calls) and what each caller spends in it. The binary keeps its symbols but
+not its line tables, so a function inlined into another is counted in it, and the profile names
+functions, not lines.
+
+Each counts job writes `profiles/<scenario>.md` (the top 100 functions by own and by inclusive
+instructions, what changed against main, and the callers of the 15 costliest) and
+`profiles/<scenario>-<base|head>.cg_annotate.txt`, and uploads them as the `profiles <group>`
+artifact. The comment lists the 10 costliest functions of each scenario, folded, with the five
+whose own instructions moved most. callgrind adds about two cachegrind runs' time per scenario.
+
 ### Noise
 
 Measured on GitHub's x86_64 runners: two builds of one source against each
