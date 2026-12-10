@@ -946,6 +946,8 @@ impl Engine {
             Verdict::Respond(status) => (Some(status), None),
             Verdict::Run { length } => (None, length),
         };
+        // HPACK values were checked as they were decoded (`clean`).
+        request.fields.mark_parsed();
         if block.end_stream && length.is_some_and(|length| length != 0) {
             return self.stream_error(id, Reason::Protocol).map(Opened::Not);
         }
