@@ -8,7 +8,8 @@
 //! revalidated after 1s (stat), like nginx's open_file_cache.
 //!
 //! Bounded: at most `MAX_ENTRIES` entries and `MAX_SMALL_BYTES` of cached file contents per
-//! core, evicted CLOCK-style (an entry used since the last sweep survives it). Small files
+//! core, evicted CLOCK-style (an entry used since the last sweep survives it). A missing path
+//! is kept only under a key of at most `MAX_MISSING_KEY` bytes, so the keys are bounded too. Small files
 //! (<= 64 KiB) and their sidecar variants are held as `Bytes`, so a warm small-file response is
 //! a refcount bump (core-local, uncontended); larger ones keep an open descriptor.
 
@@ -31,6 +32,11 @@ pub(crate) const MAX_SMALL_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const SMALL_FILE: u64 = 64 * 1024;
 /// An ETag sidecar longer than this is not an ETag.
 const MAX_ETAG: u64 = 256;
+/// The longest key a missing path is kept under. A client chooses the paths it asks for, and
+/// each missing one would otherwise stay under a key as long as the request head allows:
+/// with this, the keys of missing paths hold at most `MAX_ENTRIES` times this many bytes.
+/// Longer missing paths are looked up on every request.
+const MAX_MISSING_KEY: usize = 512;
 
 /// What a path is, as the file server sees it.
 #[derive(Clone, Debug)]
@@ -244,6 +250,12 @@ impl Catalog {
             (_, want) => want.copied().unwrap_or_default(),
         };
         let node = load(&self.key, immutable, &want, self.limits.small_file);
+        if matches!(node, Node::Missing) && self.key.len() > MAX_MISSING_KEY {
+            if let Some(old) = self.map.remove(self.key.as_slice()) {
+                self.small_bytes -= old.small_bytes();
+            }
+            return node;
+        }
         let slot = Slot {
             node: node.clone(),
             checked: (!immutable).then(Instant::now),
@@ -430,5 +442,44 @@ mod tests {
         assert!(!catalog.probe(root, b"/blog/index.html/"));
         assert!(!catalog.probe(root, b"/missing"));
         assert!(!catalog.probe(root, b"/blog/../blog/index.html"));
+    }
+
+    /// A client chooses the paths it asks for, so the keys of paths nothing is at are what it
+    /// could fill the cache with: a long one is looked up and not kept. What exists is kept
+    /// whatever its length, since the tree bounds it.
+    #[test]
+    fn a_long_missing_path_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().as_os_str().as_encoded_bytes();
+        let mut catalog = Catalog::with_limits(Limits {
+            revalidate: Duration::ZERO,
+            ..Limits::default()
+        });
+        assert!(!catalog.probe(root, b"/missing"));
+        assert_eq!(catalog.map.len(), 1, "a short missing path is kept");
+
+        let long = [
+            b"/".as_slice(),
+            &[b'a'; 200],
+            b"/",
+            &[b'b'; 200],
+            b"/",
+            &[b'c'; 200],
+        ]
+        .concat();
+        assert!(root.len() + long.len() > MAX_MISSING_KEY);
+        assert!(!catalog.probe(root, &long));
+        assert_eq!(catalog.map.len(), 1, "a long missing path is not");
+
+        let file = dir.path().join(std::str::from_utf8(&long[1..]).unwrap());
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        assert!(catalog.probe(root, &long));
+        assert_eq!(catalog.map.len(), 2, "a long path that exists is kept");
+
+        std::fs::remove_file(&file).unwrap();
+        assert!(!catalog.probe(root, &long));
+        assert_eq!(catalog.map.len(), 1, "and dropped once nothing is there");
+        assert_eq!(catalog.small_bytes, 0);
     }
 }
