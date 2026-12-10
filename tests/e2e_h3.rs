@@ -270,6 +270,32 @@ async fn raw_outcome(quic: &quinn::Connection, request: &[u8]) -> Result<Vec<u8>
     }
 }
 
+/// Resolves once the proxy's GOAWAY frame has arrived on its control stream.
+async fn goaway(quic: &quinn::Connection) {
+    loop {
+        let mut stream = quic.accept_uni().await.unwrap();
+        let mut bytes = Vec::new();
+        loop {
+            let chunk = stream.read_chunk(usize::MAX, true).await.unwrap();
+            bytes.extend_from_slice(&chunk.expect("the proxy ends none of its streams").bytes);
+            // The control stream is the one of type 0; the others are QPACK's.
+            if bytes[0] != 0x00 {
+                break;
+            }
+            let mut frames = &bytes[1..];
+            while let (Some(ty), Some(len)) = (take_varint(&mut frames), take_varint(&mut frames)) {
+                if ty == 0x07 {
+                    return;
+                }
+                let Some(rest) = frames.get(len as usize..) else {
+                    break;
+                };
+                frames = rest;
+            }
+        }
+    }
+}
+
 /// The code the proxy closes a new connection with once it carries a unidirectional stream
 /// with each of `streams` on it, all left open.
 async fn closed_with(addr: SocketAddr, streams: &[&[u8]]) -> u64 {
@@ -979,6 +1005,50 @@ async fn drain_sends_goaway_and_finishes_open_requests() {
         .expect("the proxy closes the connection once its last stream is done")
         .unwrap();
     assert!(closed.is_h3_no_error(), "closed with H3_NO_ERROR: {closed}");
+}
+
+/// RFC 9114 section 4.1.1: a request the server did not process "SHOULD" be reset with
+/// H3_REQUEST_REJECTED, and "Servers MUST NOT use the H3_REQUEST_REJECTED error code for
+/// requests that were partially or fully processed." A request opened once the proxy drains
+/// is past its GOAWAY (section 5.2), and the one an origin already has is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_past_the_goaway_is_reset_with_h3_request_rejected() {
+    use h3::error::Code;
+    let (arrived, slow_arrived) = mpsc::channel::<()>();
+    let arrived = Mutex::new(arrived);
+    let origin = Origin::answering(move |_| {
+        arrived.lock().unwrap().send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        ok("slow")
+    });
+    let (proxy, port) = h3_proxy(json!([{ "proxy": origin.url() }]));
+    let (_endpoint, quic) = quic(port.addr).await;
+    let authority = format!("{HOST}:{}", port.addr.port());
+    let request = frame(0x01, &get_section(&authority, 0));
+    let in_flight = tokio::spawn({
+        let (quic, request) = (quic.clone(), request.clone());
+        async move { raw_outcome(&quic, &request).await }
+    });
+    tokio::task::spawn_blocking(move || slow_arrived.recv_timeout(support::PATIENCE).unwrap())
+        .await
+        .unwrap();
+
+    proxy.signal(libc::SIGTERM);
+    tokio::time::timeout(support::PATIENCE, goaway(&quic))
+        .await
+        .expect("the proxy sends GOAWAY");
+    assert_eq!(
+        raw_outcome(&quic, &request).await,
+        Err(Code::H3_REQUEST_REJECTED.value()),
+        "a request opened after the GOAWAY"
+    );
+    let answered = in_flight.await.unwrap().expect("the request in flight");
+    // Its DATA frame, between the HEADERS frame and the reserved frame h3 ends a stream with.
+    let data = frame(0x00, b"slow");
+    assert!(
+        answered.windows(data.len()).any(|bytes| bytes == data),
+        "answered in full: {answered:02x?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
