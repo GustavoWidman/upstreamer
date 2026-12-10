@@ -8,6 +8,7 @@
 
 pub(crate) mod buf;
 pub(crate) mod listen;
+pub(crate) mod quic;
 
 use crate::tls::record::{MAX_RECORD, Opened, Session, record_len};
 use buf::BufPool;

@@ -293,14 +293,15 @@ fn accept(listener: std::os::fd::RawFd) -> io::Result<(OwnedFd, SockAddr)> {
     Ok((fd, addr))
 }
 
-/// Builds the quinn endpoint for this core over its own UDP socket. The second value is
-/// quinn's hold on the socket: it is gone once the endpoint, its connections and its driver
-/// are, which is when nothing in this process reads the socket any more.
+/// Builds the quinn endpoint for this core over its own UDP socket, from a task of the core's
+/// `LocalSet`, where the endpoint's tasks run. The second value is quinn's hold on the socket:
+/// it is gone once the endpoint, its connections and its driver are, which is when nothing in
+/// this process reads the socket any more.
 pub(crate) fn quic_endpoint(
     fd: OwnedFd,
     config: quinn::ServerConfig,
 ) -> io::Result<(quinn::Endpoint, Weak<dyn quinn::AsyncUdpSocket>)> {
-    let runtime = quinn::default_runtime().ok_or_else(|| io::Error::other("no tokio runtime"))?;
+    let runtime: Arc<dyn quinn::Runtime> = Arc::new(super::quic::CoreRuntime);
     let socket = runtime.wrap_udp_socket(std::net::UdpSocket::from(fd))?;
     let io = Arc::downgrade(&socket);
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
