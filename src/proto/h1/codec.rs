@@ -169,7 +169,16 @@ fn oversized_request(buf: &[u8], limits: &Limits) -> ParseError {
 /// httparse accepts a bare LF as a line end (RFC 9112 §2.2 allows it); a proxy must not, since
 /// the origin may split lines differently.
 fn crlf_only(head: &[u8]) -> Result<(), ParseError> {
-    match memchr::memchr_iter(b'\n', head).any(|i| i == 0 || head[i - 1] != b'\r') {
+    // One pass over every byte and the one before it, with no early exit, which the compiler
+    // turns into vector compares: a search per line costs more on heads of short lines.
+    let bare = head.first() == Some(&b'\n')
+        || head
+            .iter()
+            .zip(head.get(1..).unwrap_or_default())
+            .fold(false, |bare, (&before, &b)| {
+                bare | ((b == b'\n') & (before != b'\r'))
+            });
+    match bare {
         true => Err(ParseError::Malformed),
         false => Ok(()),
     }
