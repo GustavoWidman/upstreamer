@@ -316,15 +316,17 @@ The same runs say where the instructions go. cachegrind's two runs give each fun
 instructions per request, for both binaries, by the same difference of 2N and N requests;
 `cg_annotate --diff` prints that difference as cachegrind's own report. The head also runs
 twice under callgrind, for each function's inclusive instructions per request (the function
-and everything it calls) and what each caller spends in it. The binary keeps its symbols but
-not its line tables, so a function inlined into another is counted in it, and the profile names
-functions, not lines.
+and everything it calls) and what each caller spends in it. A function inlined into another
+is counted in it. The measured binary is stripped, but `upstreamer-unguided` keeps its line
+tables in a `debug` output, which the job installs where valgrind looks for them by build ID,
+so cachegrind also counts each source file and line, inlined code in its own file.
 
 Each counts job writes `profiles/<scenario>.md` (the top 100 functions by own and by inclusive
-instructions, what changed against main, and the callers of the 15 costliest) and
-`profiles/<scenario>-<base|head>.cg_annotate.txt`, and uploads them as the `profiles <group>`
-artifact. The comment lists the 10 costliest functions of each scenario, folded, with the five
-whose own instructions moved most. callgrind adds about two cachegrind runs' time per scenario.
+instructions, what changed against main, the top 100 source files and lines, and the callers of
+the 15 costliest functions) and `profiles/<scenario>-<base|head>.cg_annotate.txt`, cachegrind's
+report, whose head copy also annotates the checkout's hottest source lines, and uploads them as
+the `profiles <group>` artifact. The comment lists the 10 costliest functions of each scenario,
+folded, with the five whose own instructions moved most. callgrind adds about two cachegrind runs' time per scenario.
 
 ### Noise
 

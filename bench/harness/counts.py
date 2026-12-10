@@ -453,23 +453,56 @@ def _valgrind(binary: Path, plan: Plan, assets: Assets, run_dir: Path, tool_name
 def instructions(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> dict:
     """Instructions per request: cachegrind's total over a run with 2N requests, less one with N;
     and the same difference for each function, its exclusive cost."""
-    n, two_n = (_functions(p) for p in _valgrind(binary, plan, assets, run_dir, "cachegrind", "--cache-sim=no"))
-    total = sum(two_n.values()) - sum(n.values())
+    n, two_n = (_cachegrind(p) for p in _valgrind(binary, plan, assets, run_dir, "cachegrind", "--cache-sim=no"))
+    total = sum(two_n.functions.values()) - sum(n.functions.values())
     if not total:
         raise RuntimeError(f"no counts in {run_dir}")
-    return {"instructions": total / plan.n, "exclusive": _per_request(n, two_n, plan.n)}
+    out = {"instructions": total / plan.n, "exclusive": _per_request(n.functions, two_n.functions, plan.n)}
+    lines = _per_request(n.lines, two_n.lines, plan.n)
+    # Without line tables every instruction is on line 0 of `???`.
+    if any(not k.startswith("???:") for k in lines):
+        out["lines"] = lines
+        out["files"] = _per_request(n.files, two_n.files, plan.n)
+    return out
 
 
-def _functions(path: Path) -> Counter:
-    """cachegrind's instructions per function, the jitter entropy source's left out."""
-    counts: Counter = Counter()
-    fn = None
+@dataclass
+class Counts:
+    """cachegrind's instructions per function, per source file and per `file:line`, the jitter
+    entropy source's left out. A line inlined into a function is counted in its own file."""
+
+    functions: Counter = field(default_factory=Counter)
+    files: Counter = field(default_factory=Counter)
+    lines: Counter = field(default_factory=Counter)
+
+
+def _cachegrind(path: Path) -> Counts:
+    counts = Counts()
+    fl = fn = None
     for line in path.read_text().splitlines():
-        if line.startswith("fn="):
+        if line.startswith("fl="):
+            fl = _source(line[3:])
+        elif line.startswith("fn="):
             fn = None if JITTER_ENTROPY.search(line[3:]) else line[3:]
         elif fn and line[:1].isdigit():
-            counts[fn] += int(line.split()[1])
+            number, ir = line.split()[:2]
+            counts.functions[fn] += int(ir)
+            counts.files[fl] += int(ir)
+            counts.lines[f"{fl}:{number}"] += int(ir)
     return counts
+
+
+def _source(path: str) -> str:
+    """A source path as the repository, a crate or the standard library names it."""
+    for pattern in (f"^{BUILD_ROOT}(.*)$", r"/(library/.*)$", r"/([\w.-]+-\d+\.\d+\.\d+[\w.+-]*/.*)$"):
+        if m := re.search(pattern, path):
+            return m.group(1)
+    return path
+
+
+# Where the package builds, /build/source in the nix sandbox and $TMPDIR/nix-build-<drv>/source
+# outside it: its source paths, without it, are the repository's.
+BUILD_ROOT = r"(?:/build|.*/nix-build-[^/]*)/source/"
 
 
 def _per_request(n: dict, two_n: dict, requests: int) -> dict[str, float]:
@@ -522,12 +555,25 @@ def _annotate(path: Path) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
     return inclusive, callers
 
 
-def cg_annotate(run_dir: Path, plan: Plan, out: Path) -> None:
-    """cg_annotate's per-function difference between cachegrind's 2N and N runs."""
+def cg_annotate(run_dir: Path, plan: Plan, out: Path, checkout: bool) -> None:
+    """cg_annotate's per-function difference between cachegrind's 2N and N runs. With
+    `checkout`, the binary was built from the checkout, and the report annotates its source
+    lines too."""
     files = [run_dir / f"cachegrind-{r}" / "cachegrind.out" for r in (plan.n, 2 * plan.n)]
+    if checkout:
+        files = [_rooted(f) for f in files]
     text = subprocess.run([tool("valgrind").exe("cg_annotate"), "--diff", *map(str, files)],
                           capture_output=True, text=True, check=True).stdout
     out.write_text(f"# {plan.scenario.name}: {plan.n} requests (cachegrind over 2N requests less over N)\n\n" + text)
+
+
+def _rooted(path: Path) -> Path:
+    """A copy of a cachegrind file whose source paths are relative to the build's root, so
+    that, read from the checkout, they name its files. cg_annotate reads a source file by the
+    name in the file, whatever --mod-filename shows."""
+    rooted = path.with_suffix(".rooted")
+    rooted.write_text(re.sub(f"^fl={BUILD_ROOT}", "fl=", path.read_text(), flags=re.MULTILINE))
+    return rooted
 
 
 def traced(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> dict:
@@ -642,7 +688,7 @@ class Binary:
 
 # What a profile holds, per function: its own instructions per request (both binaries), its
 # inclusive instructions per request and those of each of its callers' calls into it (head).
-PROFILES = ("exclusive", "inclusive", "callers")
+PROFILES = ("exclusive", "inclusive", "callers", "files", "lines")
 
 
 @dataclass
@@ -845,6 +891,17 @@ def profile(results: Results, plan: Plan) -> str:
         lines += ["", f"## Inclusive instructions, top {PROFILE_TOP}", "", "| function | PR | own |", "|---|--:|--:|"]
         for fn in sorted(inclusive, key=lambda f: -inclusive[f])[:PROFILE_TOP]:
             lines.append(f"| {_name(fn)} | {_fmt(inclusive[fn], 0)} | {_fmt(own.get(fn, 0), 0)} |")
+    files = head.get("files", {})
+    if files:
+        lines += ["", f"## Own instructions by source file, top {PROFILE_TOP}", "",
+                  "Code inlined into a function counts in the file it was written in.", "",
+                  "| file | PR | share |", "|---|--:|--:|"]
+        for f in sorted(files, key=lambda f: -files[f])[:PROFILE_TOP]:
+            lines.append(f"| {_name(f)} | {_fmt(files[f], 0)} | {100 * files[f] / total:.1f}% |")
+        by_line = head["lines"]
+        lines += ["", f"## Own instructions by source line, top {PROFILE_TOP}", "", "| line | PR |", "|---|--:|"]
+        for line in sorted(by_line, key=lambda f: -by_line[f])[:PROFILE_TOP]:
+            lines.append(f"| {_name(line)} | {_fmt(by_line[line], 0)} |")
     callers = head.get("callers", {})
     if callers:
         lines += ["", f"## Callers of the {CALLERS_OF} costliest functions", "",
@@ -897,7 +954,8 @@ def run(binaries: list[Binary], plans: list[Plan], reps: int, root: Path, progre
                         values |= instructions(b.path, plan, assets, run_dir)
                         profiles = root / "profiles"
                         profiles.mkdir(exist_ok=True)
-                        cg_annotate(run_dir, plan, profiles / f"{plan.scenario.name}-{b.label}.cg_annotate.txt")
+                        cg_annotate(run_dir, plan, profiles / f"{plan.scenario.name}-{b.label}.cg_annotate.txt",
+                                    checkout=b.label == "head")
                         if b.label == "head":
                             values |= callgraph(b.path, plan, assets, run_dir)
                     results.add(plan.scenario.name, b.label, values)
