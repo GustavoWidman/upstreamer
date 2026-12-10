@@ -295,12 +295,6 @@ fn keep_alive(fields: &Fields, version: Version) -> bool {
     }
 }
 
-/// RFC 3986 authority characters (reg-name, IP literal, port). An empty Host is allowed.
-fn valid_authority(v: &[u8]) -> bool {
-    v.iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:[]%".contains(&b))
-}
-
 /// Parses a request head from `buf` into `head` (cleared first). A later minor version of
 /// HTTP/1 is read as HTTP/1.1, the highest this server implements (RFC 9110 §6.2).
 pub(crate) fn parse_request(
@@ -374,7 +368,7 @@ fn parse_request_head(
         (_, Some(_)) => return Err(ParseError::Malformed),
         (None, None) if version == Version::Http11 => return Err(ParseError::Malformed),
         (None, _) => {}
-        (Some(h), None) if !valid_authority(trim_ows(h.value)) => {
+        (Some(h), None) if !crate::msg::is_authority(trim_ows(h.value)) => {
             return Err(ParseError::Malformed);
         }
         (Some(h), None) if origin_form => head.set_host(trim_ows(h.value)),
@@ -384,7 +378,7 @@ fn parse_request_head(
     // origin sees the host this request was routed by. `set_line` accepted its scheme.
     if let Some((_, rest)) = target.split_once("://").filter(|_| !origin_form) {
         let authority = rest.split(['/', '?']).next().unwrap_or_default();
-        if !valid_authority(authority.as_bytes()) {
+        if !crate::msg::is_authority(authority.as_bytes()) {
             return Err(ParseError::Malformed);
         }
         head.fields.set_known(Known::Host, authority.as_bytes());

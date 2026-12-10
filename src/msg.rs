@@ -361,14 +361,32 @@ impl Known {
 /// without userinfo: the routing host is the text before its first `:`, and an origin reads
 /// the same text as its Host.
 pub(crate) fn is_authority(value: &[u8]) -> bool {
-    value
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:[]%".contains(&b))
+    value.iter().all(|&b| AUTHORITY[usize::from(b)])
 }
 
 /// RFC 9110 `tchar`.
 pub(crate) fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+    TCHAR[usize::from(b)]
+}
+
+const AUTHORITY: [bool; 256] = alphanumeric_and(b"-._~!$&'()*+,;=:[]%");
+const TCHAR: [bool; 256] = alphanumeric_and(b"!#$%&'*+-.^_`|~");
+
+/// A byte class as a table: a lookup per byte, where testing membership in `extra` would
+/// search it.
+const fn alphanumeric_and(extra: &[u8]) -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut b = 0;
+    while b < 256 {
+        table[b] = (b as u8).is_ascii_alphanumeric();
+        b += 1;
+    }
+    let mut i = 0;
+    while i < extra.len() {
+        table[extra[i] as usize] = true;
+        i += 1;
+    }
+    table
 }
 
 /// A validated, lowercased header name with its tag. Built by the compiler from config names;
