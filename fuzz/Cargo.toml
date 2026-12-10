@@ -47,6 +47,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "h3_conn"
+path = "fuzz_targets/h3_conn.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "trust"
 path = "fuzz_targets/trust.rs"
 test = false
