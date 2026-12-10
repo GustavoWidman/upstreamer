@@ -388,6 +388,42 @@ pub(crate) fn client_field(name: &[u8]) -> Option<usize> {
         .find(|&i| CLIENT_FIELDS[i].as_bytes() == name)
 }
 
+/// A field a proxy step writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Written {
+    ForwardedFor,
+    ForwardedProto,
+    ForwardedHost,
+    /// [`CLIENT_FIELDS`]`[i]`.
+    Client(usize),
+}
+
+/// The field a proxy step writes that `name`, lowercase, spells with a `_` for one or more of
+/// its `-`. A server that hands fields to its application as CGI variables
+/// (`HTTP_X_FORWARDED_FOR`) folds the two bytes into one, so the application would read such
+/// a field from the client as the one the step wrote (the class of CVE-2015-0219). `None` for
+/// a name without a `_`, which most are: the lengths of the written names and one scan for
+/// the byte settle those.
+pub(crate) fn underscored(name: &[u8]) -> Option<Written> {
+    /// Bit `n` set: some written field's name is `n` bytes long.
+    const LENGTHS: u32 =
+        1 << 9 | 1 << 11 | 1 << 13 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 17 | 1 << 19;
+    if name.len() >= 32 || LENGTHS & 1 << name.len() == 0 || !name.contains(&b'_') {
+        return None;
+    }
+    let mut dashed = [0u8; 19];
+    let dashed = &mut dashed[..name.len()];
+    for (to, &from) in dashed.iter_mut().zip(name) {
+        *to = if from == b'_' { b'-' } else { from };
+    }
+    match &*dashed {
+        b"x-forwarded-for" => Some(Written::ForwardedFor),
+        b"x-forwarded-proto" => Some(Written::ForwardedProto),
+        b"x-forwarded-host" => Some(Written::ForwardedHost),
+        dashed => client_field(dashed).map(Written::Client),
+    }
+}
+
 /// Where a proxy step sends its requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
@@ -650,7 +686,7 @@ impl Plan {
 
 #[cfg(test)]
 mod tests {
-    use super::{CLIENT_FIELDS, client_field};
+    use super::{CLIENT_FIELDS, Written, client_field, underscored};
 
     #[test]
     fn every_client_field_is_found_by_its_name_and_no_other_name_is() {
@@ -666,6 +702,51 @@ mod tests {
             "",
         ] {
             assert_eq!(client_field(name.as_bytes()), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn an_underscore_spelling_names_the_field_it_would_be_read_as() {
+        for (i, name) in CLIENT_FIELDS.iter().enumerate() {
+            if name.contains('-') {
+                let spelt = name.replace('-', "_");
+                assert_eq!(
+                    underscored(spelt.as_bytes()),
+                    Some(Written::Client(i)),
+                    "{spelt}"
+                );
+                let one = name.replacen('-', "_", 1);
+                assert_eq!(
+                    underscored(one.as_bytes()),
+                    Some(Written::Client(i)),
+                    "{one}"
+                );
+            }
+            assert_eq!(
+                underscored(name.as_bytes()),
+                None,
+                "{name} has no underscore"
+            );
+        }
+        for (spelt, written) in [
+            ("x_forwarded_for", Written::ForwardedFor),
+            ("x-forwarded_for", Written::ForwardedFor),
+            ("x_forwarded_proto", Written::ForwardedProto),
+            ("x_forwarded-host", Written::ForwardedHost),
+        ] {
+            assert_eq!(underscored(spelt.as_bytes()), Some(written), "{spelt}");
+        }
+        for name in [
+            "x-forwarded-for",
+            "x_forwarded_fo",
+            "x_forwarded_port",
+            "x_real_ipx",
+            "x_request_id",
+            "_",
+            "",
+            "a_name_longer_than_any_field_a_step_writes",
+        ] {
+            assert_eq!(underscored(name.as_bytes()), None, "{name}");
         }
     }
 }

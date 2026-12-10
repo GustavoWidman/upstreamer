@@ -5,7 +5,9 @@ use crate::exchange::Exchange;
 use crate::exchange::Scheme;
 use crate::msg::Known;
 use crate::plan::template::write_ip;
-use crate::plan::{CLIENT_FIELDS, FORWARDED, Forwarding, ProxyPlan, X_REAL_IP, client_field};
+use crate::plan::{
+    CLIENT_FIELDS, FORWARDED, Forwarding, ProxyPlan, Written, X_REAL_IP, client_field, underscored,
+};
 use crate::proto::h1::codec::{self, OutFraming};
 use std::io::Write;
 
@@ -50,7 +52,7 @@ pub(crate) fn write_request_head(
 /// Writes the fields the step's [`Forwarding`] owns: X-Forwarded-For, -Proto and -Host,
 /// X-Real-IP, and the [`CLIENT_FIELDS`] the request carries, which name the client in place of
 /// what it sent; Forwarded is removed. One pass over the request's fields drops the ones the
-/// step writes, then each is appended once. The client's address is written once and shared
+/// step writes and their underscore spellings ([`underscored`]), then each is appended once. The client's address is written once and shared
 /// by every field that carries it, and X-Forwarded-Host shares the request's host.
 fn forwarding(ex: &mut Exchange, f: Forwarding) {
     let chain = (f.forwarded_for && f.chain).then(|| {
@@ -70,13 +72,24 @@ fn forwarding(ex: &mut Exchange, f: Forwarding) {
             Known::XForwardedFor => f.forwarded_for,
             Known::XForwardedProto => f.forwarded_proto,
             Known::XForwardedHost => f.forwarded_host,
-            Known::Other if f.client != 0 => match client_field(field.name.get(&fields.buf)) {
-                Some(i) if f.client & 1 << i != 0 => {
-                    present |= 1 << i;
-                    true
+            Known::Other => {
+                let name = field.name.get(&fields.buf);
+                match client_field(name) {
+                    Some(i) if f.client & 1 << i != 0 => {
+                        present |= 1 << i;
+                        true
+                    }
+                    Some(_) => false,
+                    // An underscore spelling goes with its field and is not written back.
+                    None => match underscored(name) {
+                        Some(Written::ForwardedFor) => f.forwarded_for,
+                        Some(Written::ForwardedProto) => f.forwarded_proto,
+                        Some(Written::ForwardedHost) => f.forwarded_host,
+                        Some(Written::Client(i)) => f.client & 1 << i != 0,
+                        None => false,
+                    },
                 }
-                _ => false,
-            },
+            }
             _ => false,
         };
         if replaced {

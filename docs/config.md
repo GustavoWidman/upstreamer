@@ -336,6 +336,10 @@ behind Cloudflare an origin still reads the `CF-Connecting-IP` Cloudflare sent. 
 for an origin behind upstreamer that must see these fields as the client sent them;
 `X-Forwarded-*` stay set either way.
 
+A request field that spells one of these names, or an `X-Forwarded-*` one, with `_` for a `-`
+(`X_Forwarded_For`, `X_Real_IP`) is removed whenever the step writes the field it spells: a
+server that hands fields to its application as CGI variables reads both spellings as one.
+
 An origin's interim (1xx) responses are dropped, and the final response is passed on. With
 `earlyHints`, each 103 Early Hints the origin sends ahead of its final response goes on to an
 HTTP/2 or HTTP/3 client as it arrives, without the fields for one hop, so a browser can start
