@@ -205,6 +205,63 @@ async fn forged_client_address_fields_reach_the_origin_as_the_clients_address() 
     }
 }
 
+/// Underscore spellings of the fields a proxy step writes. A server that hands fields to its
+/// application as CGI variables reads `X_Forwarded_For` and `X-Forwarded-For` as one name.
+const UNDERSCORED: [(&str, &str); 14] = [
+    ("x_forwarded_for", "192.0.2.1"),
+    ("x-forwarded_for", "192.0.2.2"),
+    ("x_forwarded_proto", "https"),
+    ("x_forwarded_host", "forged.example"),
+    ("x_real_ip", "192.0.2.3"),
+    ("cf_connecting_ip", "192.0.2.4"),
+    ("true_client_ip", "192.0.2.5"),
+    ("x_client_ip", "192.0.2.6"),
+    ("client_ip", "192.0.2.7"),
+    ("fastly_client_ip", "192.0.2.8"),
+    ("x_cluster_client_ip", "192.0.2.9"),
+    ("x_forwarded", "192.0.2.10"),
+    ("forwarded_for", "192.0.2.11"),
+    ("x_cluster-client_ip", "192.0.2.12"),
+];
+
+/// The class of CVE-2015-0219: an application that reads its fields as CGI variables
+/// (`HTTP_X_FORWARDED_FOR`) cannot tell `X_Forwarded_For` from the X-Forwarded-For the
+/// gateway wrote. An underscore spelling of a field the step writes does not reach the
+/// origin, over any protocol; a field of another name passes with its underscores.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn underscore_spellings_of_forwarding_fields_do_not_reach_the_origin() {
+    let origin = echo();
+    let mut sent = UNDERSCORED.to_vec();
+    sent.push(("x_trace_id", "kept"));
+    let seen = seen_over_each_protocol(json!(origin.url()), &sent).await;
+    for seen in &seen {
+        for (name, _) in UNDERSCORED {
+            assert!(values(seen, name).is_empty(), "{name}:\n{seen}");
+        }
+        assert_eq!(values(seen, "x_trace_id"), ["kept"], "{seen}");
+        assert_eq!(values(seen, "x-forwarded-for"), ["127.0.0.1"], "{seen}");
+        assert_eq!(values(seen, "x-real-ip"), ["127.0.0.1"], "{seen}");
+    }
+}
+
+/// A spelling follows its field: with `clientAddressHeaders` off the client address fields
+/// pass as the client sent them, underscored or not, and the X-Forwarded fields the step
+/// still writes are still the only ones of their names.
+#[test]
+fn underscore_spellings_pass_with_the_fields_a_step_does_not_write() {
+    let origin = echo();
+    let proxy = Proxy::start(site(json!([{ "proxy": {
+        "to": origin.url(),
+        "clientAddressHeaders": false,
+    } }])));
+    let seen = proxy.client().roundtrip(&request_with(&UNDERSCORED)).text();
+    for (name, value) in UNDERSCORED {
+        let written = name.replace('_', "-").starts_with("x-forwarded-");
+        let expected: &[&str] = if written { &[] } else { &[value] };
+        assert_eq!(values(&seen, name), expected, "{name}:\n{seen}");
+    }
+}
+
 /// X-Real-IP is always set; the other client address fields are replaced, never added.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_x_real_ip_is_added_to_a_request_without_client_address_fields() {
