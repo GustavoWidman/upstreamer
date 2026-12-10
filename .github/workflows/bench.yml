@@ -21,8 +21,9 @@ permissions:
 
 jobs:
   # The binary the counts jobs measure: the release profile without profile guidance
-  # (nix/package.nix, upstreamer-unguided), kept in the Actions cache per tree: main's for each
-  # of its commits, a pull request's for its own run.
+  # (nix/package.nix, upstreamer-unguided). main's is kept in the Actions cache for each of its
+  # commits; a pull request's goes to the counts jobs as an artifact of its run, which the
+  # cache's eviction cannot take between the two jobs.
   unguided:
     name: build unguided x86_64-linux
     runs-on: ubuntu-24.04
@@ -43,19 +44,26 @@ jobs:
         run: |
           .github/actions/nix/builds key binary
           .github/actions/nix/builds export binary "$RUNNER_TEMP/nix-builds/binary"
-      - if: steps.binary.outputs.exported == 'true'
+      - if: steps.binary.outputs.exported == 'true' && github.event_name == 'push'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: ${{ runner.temp }}/nix-builds/binary
           key: ${{ steps.binary.outputs.key }}
+      - if: steps.binary.outputs.exported == 'true' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary
+          path: ${{ runner.temp }}/nix-builds/binary
+          retention-days: 1
 
   # What the pull request does to the proxy's cost per request: instructions, heap allocations,
   # bytes allocated and syscalls per scenario, which do not move with the runner's speed or
   # load (bench/README.md, "Counts per request"). Each job measures a few scenarios, main's
-  # release build without profile guidance against the pull request's on one runner, both from
-  # the Actions cache and neither built here; counts-report posts them. They inform and never
-  # gate: no ruleset requires them and they cannot fail the run.
+  # release build without profile guidance against the pull request's on one runner, main's from
+  # the Actions cache and the pull request's from its run, neither built here; counts-report
+  # posts them. They inform and never gate: no ruleset requires them and they cannot fail the
+  # run.
   counts:
     name: bench counts ${{ matrix.group }}
     needs: unguided
@@ -86,19 +94,17 @@ jobs:
       - uses: ./.github/actions/nix
         with:
           builds: package
+      - uses: actions/download-artifact@v5
+        with:
+          name: binary
+          path: ${{ runner.temp }}/nix-builds/binary
       # A commit of main from before main kept its binary has no key.
-      - name: Find the binaries' cache keys
+      - name: Find main's binary's cache key
         id: keys
         run: |
           builds=$GITHUB_WORKSPACE/.github/actions/nix/builds
           key() { GITHUB_OUTPUT=/dev/stdout "$builds" key binary | sed -n 's/^key=//p'; }
-          printf 'head=%s\n' "$(key)" >> "$GITHUB_OUTPUT"
           printf 'base=%s\n' "$(cd "$RUNNER_TEMP/base" && key || true)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/nix-builds/binary
-          key: ${{ steps.keys.outputs.head }}
-          fail-on-cache-miss: true
       - if: steps.keys.outputs.base != ''
         uses: actions/cache/restore@v4
         with:

@@ -271,8 +271,10 @@ one source differ, and that difference would show in the counts as if the
 pull request had made it. Unguided, the counts follow the code alone, and the
 build takes the cached dependencies and the one crate where a guided one
 rebuilds everything after a training run. CI's `build unguided x86_64-linux`
-job builds it once per run and keeps it in the Actions cache, main's for each
-of its commits; the counts jobs only fetch the two binaries.
+job builds it once per run. main's stays in the Actions cache for each of its
+commits; a pull request's goes to the counts jobs as an artifact of the run,
+which the cache cannot evict between the two jobs. The counts jobs only fetch
+the two binaries.
 
 | Metric | What it is | How |
 |---|---|---|
