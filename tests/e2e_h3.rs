@@ -191,8 +191,23 @@ struct Nat {
     rebind: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
 }
 
+/// Which way a datagram crosses a [`Nat`]: up to the server, or down to the client.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Up,
+    Down,
+}
+
 impl Nat {
     async fn before(server: SocketAddr) -> Nat {
+        Nat::carrying(server, |_, _| true).await
+    }
+
+    /// A NAT on a path that loses every datagram `carries` is false for.
+    async fn carrying(
+        server: SocketAddr,
+        mut carries: impl FnMut(Way, &[u8]) -> bool + Send + 'static,
+    ) -> Nat {
         use tokio::net::UdpSocket;
         let inside = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = inside.local_addr().unwrap();
@@ -206,10 +221,14 @@ impl Nat {
                 tokio::select! {
                     Ok((len, from)) = inside.recv_from(&mut up) => {
                         client = Some(from);
-                        let _ = outside.send_to(&up[..len], server).await;
+                        if carries(Way::Up, &up[..len]) {
+                            let _ = outside.send_to(&up[..len], server).await;
+                        }
                     }
                     Ok((len, _)) = outside.recv_from(&mut down) => {
-                        if let Some(client) = client {
+                        if let Some(client) = client
+                            && carries(Way::Down, &down[..len])
+                        {
                             let _ = inside.send_to(&down[..len], client).await;
                         }
                     }
@@ -982,6 +1001,165 @@ async fn a_connection_outlives_the_changes_of_its_clients_address() {
     .expect("a megabyte comes down while the address changes");
     assert_eq!(down.status, 200);
     assert_eq!(sha256(&down.body), sha256(&blob));
+}
+
+/// RFC 9000 section 8.1: "Prior to validating the client address, servers MUST NOT send more
+/// than three times as many bytes as the number of bytes they have received." The site's
+/// certificate is longer than three ClientHellos, and nothing the proxy sends reaches the
+/// client, so its address is never validated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_address_not_validated_draws_three_times_what_it_sent_at_most() {
+    use std::sync::atomic::AtomicBool;
+    let dir = tempfile::tempdir().unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let names = (0..400).map(|n| format!("name-{n}.of-a-long-certificate.test"));
+    let names: Vec<String> = std::iter::once(HOST.to_owned()).chain(names).collect();
+    let cert = rcgen::CertificateParams::new(names)
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let pem = |label: &str, der: &[u8]| {
+        let body = support::base64(der);
+        let lines: Vec<&str> = body
+            .as_bytes()
+            .chunks(64)
+            .map(|line| std::str::from_utf8(line).unwrap())
+            .collect();
+        let body = lines.join("\n");
+        format!("-----BEGIN {label}-----\n{body}\n-----END {label}-----\n")
+    };
+    let (cert_path, key_path) = (dir.path().join("long.crt"), dir.path().join("long.key"));
+    std::fs::write(&cert_path, pem("CERTIFICATE", cert.der())).unwrap();
+    std::fs::write(&key_path, pem("PRIVATE KEY", &key.serialize_der())).unwrap();
+    let port = reserve_udp();
+    let mut site = tls_site(
+        HOST,
+        port.addr,
+        true,
+        json!([{ "respond": { "body": "routed" } }]),
+    );
+    site["tls"]["cert"] = json!(cert_path);
+    site["tls"]["key"] = json!(key_path);
+    let _proxy = Proxy::start(json!([site]));
+
+    // `over`: the proxy sent more than three times what it had received by then. `held`: it
+    // sent more than twice that, which only a proxy with more to send than it may does.
+    let (over, held) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let nat = Nat::carrying(port.addr, {
+        let (over, held) = (over.clone(), held.clone());
+        let (mut received, mut sent) = (0, 0);
+        move |way, datagram| {
+            match way {
+                Way::Up => received += datagram.len(),
+                Way::Down => {
+                    sent += datagram.len();
+                    over.fetch_or(sent > 3 * received, Ordering::Relaxed);
+                    held.fetch_or(sent > 2 * received, Ordering::Relaxed);
+                }
+            }
+            way == Way::Up
+        }
+    })
+    .await;
+
+    // The client sends its first flight again and again, and each time the proxy may send
+    // three times as much of what it still holds.
+    let attempt = tokio::spawn(async move { quic(nat.addr).await });
+    let deadline = tokio::time::Instant::now() + support::PATIENCE;
+    while !held.load(Ordering::Relaxed) {
+        assert!(tokio::time::Instant::now() < deadline, "the proxy answers");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!over.load(Ordering::Relaxed), "more than three times");
+    assert!(!attempt.is_finished(), "no handshake completes one way");
+    attempt.abort();
+}
+
+/// RFC 9000 section 10.3: an endpoint answers a packet of a connection it no longer has
+/// with a stateless reset, and the peer that missed the close ends the connection on it,
+/// not at its idle timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_packet_of_a_connection_the_proxy_closed_draws_a_stateless_reset() {
+    use std::sync::atomic::AtomicBool;
+    let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
+    let lost = Arc::new(AtomicBool::new(false));
+    let nat = Nat::carrying(port.addr, {
+        let lost = lost.clone();
+        move |way, _| way == Way::Up || !lost.load(Ordering::Relaxed)
+    })
+    .await;
+    let (_endpoint, quic) = quic(nat.addr).await;
+
+    // The proxy closes the connection over a push stream, which no client may open (RFC
+    // 9114 section 6.2.2), and the close is lost on the way. Three probe timeouts later
+    // the proxy has forgotten the connection.
+    lost.store(true, Ordering::Relaxed);
+    let mut push = quic.open_uni().await.unwrap();
+    push.write_all(&[0x01, 0x00]).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(quic.close_reason().is_none(), "the close was lost");
+
+    lost.store(false, Ordering::Relaxed);
+    let mut late = quic.open_uni().await.unwrap();
+    late.write_all(&[0x21; 64]).await.unwrap();
+    let closed = tokio::time::timeout(support::PATIENCE, quic.closed())
+        .await
+        .expect("the reset ends the connection");
+    assert!(
+        matches!(closed, quinn::ConnectionError::Reset),
+        "closed by a stateless reset: {closed}"
+    );
+}
+
+/// RFC 9000 section 14.3: the proxy looks for a datagram size above the 1200 bytes every
+/// path carries. Section 14.4 and RFC 8899 section 4.3: when the path stops carrying the
+/// size found (a route change, a tunnel), it goes back to one that passes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_datagram_size_follows_what_the_path_carries() {
+    let blob = Arc::new(payload(1 << 20));
+    let origin = transfer_origin(blob.clone());
+    let (_proxy, port) = h3_proxy(json!([{ "proxy": origin.url() }]));
+    let (carried, largest) = (
+        Arc::new(AtomicUsize::new(usize::MAX)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let nat = Nat::carrying(port.addr, {
+        let (carried, largest) = (carried.clone(), largest.clone());
+        move |way, datagram| {
+            if datagram.len() > carried.load(Ordering::Relaxed) {
+                return false;
+            }
+            if way == Way::Down {
+                largest.fetch_max(datagram.len(), Ordering::Relaxed);
+            }
+            true
+        }
+    })
+    .await;
+    let mut h3 = H3::connect(nat.addr).await;
+    h3.authority = format!("{HOST}:{}", port.addr.port());
+
+    let down = h3.get("/down").await;
+    assert_eq!(sha256(&down.body), sha256(&blob));
+    let found = largest.load(Ordering::Relaxed);
+    assert!(found > 1200, "datagrams of up to {found} bytes");
+
+    carried.store(1300, Ordering::Relaxed);
+    let down = tokio::time::timeout(support::PATIENCE, h3.get("/down"))
+        .await
+        .expect("a megabyte comes down the narrower path");
+    assert_eq!(sha256(&down.body), sha256(&blob));
+    let length = [("content-length", &*blob.len().to_string())];
+    let up = h3.request("POST", "/up", &length, Some(&blob));
+    let up = tokio::time::timeout(support::PATIENCE, up)
+        .await
+        .expect("a megabyte goes up the narrower path")
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&up.body), sha256(&blob));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
