@@ -425,6 +425,34 @@ pub(crate) struct Checkpoint {
     live: SmallVec<[u64; 4]>,
 }
 
+/// ASCII lowercase in place, eight bytes per step: a byte-at-a-time loop is the larger
+/// share of adding a field.
+fn make_lowercase(bytes: &mut [u8]) {
+    /// Sets the case bit of each byte of `x` in `A..=Z`.
+    fn word(x: u64) -> u64 {
+        const ONES: u64 = u64::MAX / 0xff;
+        let low7 = x & (0x7f * ONES);
+        // The top bit of each byte: of `low7 + 0x80 - c`, set when the byte is `c` or above.
+        let from_a = low7 + (0x80 - u64::from(b'A')) * ONES;
+        let past_z = low7 + (0x80 - u64::from(b'Z') - 1) * ONES;
+        let upper = from_a & !past_z & !x & (0x80 * ONES);
+        x | (upper >> 2)
+    }
+    let Some(last) = bytes.len().checked_sub(8) else {
+        bytes.make_ascii_lowercase();
+        return;
+    };
+    let mut at_word = |at: usize| {
+        let chunk: &mut [u8; 8] = (&mut bytes[at..at + 8]).try_into().unwrap();
+        *chunk = word(u64::from_le_bytes(*chunk)).to_le_bytes();
+    };
+    for at in (0..last).step_by(8) {
+        at_word(at);
+    }
+    // The last word may overlap the one before it; lowercasing twice changes nothing.
+    at_word(last);
+}
+
 fn trim_ows(v: &[u8]) -> &[u8] {
     let start = v
         .iter()
@@ -446,6 +474,13 @@ impl Fields {
     fn copy(&mut self, bytes: &[u8]) -> Span {
         let start = self.buf.len();
         self.buf.extend_from_slice(bytes);
+        Span::new(start, self.buf.len())
+    }
+
+    fn copy_lowercase(&mut self, bytes: &[u8]) -> Span {
+        let start = self.buf.len();
+        self.buf.extend_from_slice(bytes);
+        make_lowercase(&mut self.buf[start..]);
         Span::new(start, self.buf.len())
     }
 
@@ -471,9 +506,7 @@ impl Fields {
 
     /// Appends a field with a wire name of any case (lowercased here) and tags it.
     pub fn push(&mut self, name: &[u8], value: &[u8]) {
-        let start = self.buf.len();
-        self.buf.extend(name.iter().map(u8::to_ascii_lowercase));
-        let name = Span::new(start, self.buf.len());
+        let name = self.copy_lowercase(name);
         let tag = Known::from_lowercase(name.get(&self.buf));
         let value = self.copy(trim_ows(value));
         self.table.push(Field {
@@ -867,11 +900,7 @@ impl RequestHead {
                 .map_or(authority, |i| &authority[..i]),
         };
         let host = host.strip_suffix(b".").unwrap_or(host);
-        let start = self.fields.buf.len();
-        self.fields
-            .buf
-            .extend(host.iter().map(u8::to_ascii_lowercase));
-        self.host = Span::new(start, self.fields.buf.len());
+        self.host = self.fields.copy_lowercase(host);
     }
 
     pub fn path(&self) -> CleanPath<'_> {
@@ -1135,6 +1164,20 @@ fn strip_prefix_ignore_case<'a>(s: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn make_lowercase_agrees_with_the_byte_at_a_time_lowercase() {
+        let mut every: Vec<u8> = (0..=255).collect();
+        every.extend((0..=255).rev());
+        for start in 0..every.len() - 40 {
+            for len in 0..40 {
+                let bytes = &every[start..start + len];
+                let mut lowered = bytes.to_vec();
+                make_lowercase(&mut lowered);
+                assert_eq!(lowered, bytes.to_ascii_lowercase(), "{bytes:?}");
+            }
+        }
+    }
 
     fn clean(raw: &str) -> Option<String> {
         let mut out = b"junk".to_vec();
