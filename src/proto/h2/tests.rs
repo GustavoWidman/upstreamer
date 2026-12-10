@@ -651,6 +651,16 @@ fn requests_that_cannot_be_routed_start_with_their_status() {
             path("/caf\u{e9}"),
             Some(Status::BAD_REQUEST),
         ),
+        (
+            "a path with a fragment",
+            path("/a#/../b"),
+            Some(Status::BAD_REQUEST),
+        ),
+        (
+            "a query with a fragment",
+            path("/a?b#c"),
+            Some(Status::BAD_REQUEST),
+        ),
         ("an escaped path", path("/caf%C3%A9?q=%20"), None),
         (
             "an authority with a space",

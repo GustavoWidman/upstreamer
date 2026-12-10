@@ -1368,6 +1368,19 @@ mod tests {
             req_err(b"GET /%zz HTTP/1.1\r\nHost: a\r\n\r\n"),
             ParseError::BadPath
         );
+        // RFC 3986 §3.5: a fragment is never sent; a `#` kept as a path byte would be routed
+        // as one and cut off by an origin that reads a URI.
+        for raw in [
+            &b"GET /a#b HTTP/1.1\r\nHost: a\r\n\r\n"[..],
+            b"GET /a#/../b HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET /a?b#c HTTP/1.1\r\nHost: a\r\n\r\n",
+            b"GET http://a#/b HTTP/1.1\r\nHost: a\r\n\r\n",
+        ] {
+            assert_eq!(req_err(raw), ParseError::BadPath);
+        }
+        let (head, ..) = req(b"GET /a%23b HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+        assert_eq!(head.path().as_bytes(), b"/a#b");
+        assert_eq!(head.raw_target(), b"/a%23b");
         // RFC 9110 §9.3.6: no tunnel is served, so CONNECT in any request form is not
         // implemented and never answered with a 2xx.
         for raw in [

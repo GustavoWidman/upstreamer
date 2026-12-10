@@ -82,6 +82,17 @@ fn malformed_and_ambiguous_heads_get_400_and_a_close() {
             b"GET / HTTP/1.1 \r\nHost: test\r\n\r\n",
         ),
         ("space in the target", b"GET /a b HTTP/1.1\r\nHost: test\r\n\r\n"),
+        // RFC 9112 §3.2.1, RFC 3986 §3.5: a request-target has no fragment
+        ("fragment in the path", b"GET /a#b HTTP/1.1\r\nHost: test\r\n\r\n"),
+        (
+            "fragment that hides a dot segment",
+            b"GET /a#/../b HTTP/1.1\r\nHost: test\r\n\r\n",
+        ),
+        ("fragment in the query", b"GET /a?b#c HTTP/1.1\r\nHost: test\r\n\r\n"),
+        (
+            "fragment after an authority",
+            b"GET http://test#/a HTTP/1.1\r\nHost: test\r\n\r\n",
+        ),
         // §3.2
         ("HTTP/1.1 without Host", b"GET / HTTP/1.1\r\n\r\n"),
         (
