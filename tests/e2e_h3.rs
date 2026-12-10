@@ -1053,7 +1053,8 @@ async fn a_head_of_more_fields_than_a_header_map_holds_is_refused() {
         .expect("the stream ends")
         .unwrap_or_default();
     let heads = headers_frames(&response);
-    // "431", Huffman-coded as h3 codes every string (RFC 7541 appendix B).
+    // "431", Huffman-coded as h3 codes every string of its own responses (RFC 7541
+    // appendix B).
     let status_431 = [0x69, 0x90, 0xff];
     assert!(
         heads
@@ -1163,7 +1164,8 @@ async fn a_head_frame_longer_than_max_head_bytes_draws_431_before_its_payload() 
         .expect("answered without waiting for the field section")
         .unwrap_or_default();
     let heads = headers_frames(&response);
-    // "431", Huffman-coded as h3 codes every string (RFC 7541 appendix B).
+    // "431", Huffman-coded as h3 codes every string of its own responses (RFC 7541
+    // appendix B).
     let status_431 = [0x69, 0x90, 0xff];
     assert!(
         heads
@@ -1355,8 +1357,8 @@ async fn heads_sent_a_byte_at_a_time_cost_what_arrived_and_end_at_the_header_tim
         _ => eprintln!("the proxy's memory is not measured here"),
     }
 
-    // "408", Huffman-coded as h3 codes every string (RFC 7541 appendix B).
-    let status_408 = [0x68, 0x0f, 0x7f];
+    // "408" as it is: the Huffman code (RFC 7541 appendix B) takes three bytes as well.
+    let status_408 = *b"408";
     for (i, (send, mut recv)) in streams.into_iter().enumerate() {
         let response = tokio::time::timeout(TIMEOUT + support::PATIENCE, recv.read_to_end(1 << 16))
             .await
@@ -1470,8 +1472,8 @@ async fn a_head_answered_408_is_released_while_the_client_holds_the_408_back() {
         _ => eprintln!("the proxy's memory is not measured here"),
     }
 
-    // "408", Huffman-coded as h3 codes every string (RFC 7541 appendix B).
-    let status_408 = [0x68, 0x0f, 0x7f];
+    // "408" as it is: the Huffman code (RFC 7541 appendix B) takes three bytes as well.
+    let status_408 = *b"408";
     for (i, (_send, mut recv)) in first.into_iter().enumerate() {
         let response = tokio::time::timeout(support::PATIENCE, recv.read_to_end(1 << 16))
             .await
