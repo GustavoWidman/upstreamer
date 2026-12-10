@@ -216,6 +216,7 @@ fn copy_fields(parsed: &[httparse::Header<'_>], fields: &mut Fields) -> Result<(
         }
         fields.push(name, h.value);
     }
+    fields.mark_parsed();
     Ok(())
 }
 
@@ -644,12 +645,8 @@ fn push_field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 /// (framing is written from the body), none tagged `also_skip`, and no value that would break
 /// the field line.
 fn push_end_to_end(out: &mut Vec<u8>, fields: &Fields, also_skip: Option<Known>) {
-    for (name, value, tag) in fields.live() {
-        if tag.hop_by_hop()
-            || tag == Known::ContentLength
-            || Some(tag) == also_skip
-            || memchr::memchr3(b'\r', b'\n', 0, value).is_some()
-        {
+    for (name, value, tag) in fields.live_on_a_line() {
+        if tag.hop_by_hop() || tag == Known::ContentLength || Some(tag) == also_skip {
             continue;
         }
         push_field(out, name, value);

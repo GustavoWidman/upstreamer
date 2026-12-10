@@ -433,6 +433,10 @@ pub(crate) struct Field {
 pub(crate) struct Fields {
     pub buf: Vec<u8>,
     pub table: Vec<Field>,
+    /// The first `parsed` fields came from a parser that refuses CR, LF and NUL in values.
+    /// Edits never change a value in place, so those fields need no second look before they
+    /// are written on a field line.
+    parsed: usize,
 }
 
 /// What [`Fields::rollback`] restores: the table and buffer lengths, and which fields were
@@ -459,6 +463,12 @@ impl Fields {
     pub fn clear(&mut self) {
         self.buf.clear();
         self.table.clear();
+        self.parsed = 0;
+    }
+
+    /// Marks every field so far as parsed: its value holds no CR, LF or NUL.
+    pub fn mark_parsed(&mut self) {
+        self.parsed = self.table.len();
     }
 
     /// Bytes the buffer and the table keep allocated.
@@ -593,6 +603,15 @@ impl Fields {
             .map(|f| (f.name.get(&self.buf), f.value.get(&self.buf), f.tag))
     }
 
+    /// Live fields whose value can go on a field line, without CR, LF or NUL.
+    pub fn live_on_a_line(&self) -> impl Iterator<Item = (&[u8], &[u8], Known)> + '_ {
+        self.table.iter().enumerate().filter_map(|(i, f)| {
+            let value = f.value.get(&self.buf);
+            let fits = i < self.parsed || memchr::memchr3(b'\r', b'\n', 0, value).is_none();
+            (f.live && fits).then(|| (f.name.get(&self.buf), value, f.tag))
+        })
+    }
+
     /// The fields as they are now, for [`Fields::rollback`].
     pub fn checkpoint(&self) -> Checkpoint {
         let mut live = SmallVec::from_elem(0u64, self.table.len().div_ceil(64));
@@ -611,6 +630,7 @@ impl Fields {
     pub fn rollback(&mut self, checkpoint: Checkpoint) {
         self.table.truncate(checkpoint.table);
         self.buf.truncate(checkpoint.buf);
+        self.parsed = self.parsed.min(self.table.len());
         for (i, f) in self.table.iter_mut().enumerate() {
             f.live = checkpoint.live[i / 64] >> (i % 64) & 1 == 1;
         }
@@ -630,7 +650,7 @@ impl Fields {
     /// `close` is the connection option of RFC 9112 §9.6, never a field name: the writers
     /// send it themselves.
     pub fn drop_connection_named(&mut self) {
-        let Fields { buf, table } = self;
+        let Fields { buf, table, .. } = self;
         for c in 0..table.len() {
             if !(table[c].live && table[c].tag == Known::Connection) {
                 continue;

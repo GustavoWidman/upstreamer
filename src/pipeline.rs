@@ -349,7 +349,7 @@ fn remove(fields: &mut Fields, name: &[u8], tag: Known) {
     if tag != Known::Other {
         return fields.remove_known(tag);
     }
-    let Fields { buf, table } = fields;
+    let Fields { buf, table, .. } = fields;
     for field in table.iter_mut() {
         if field.live && field.tag == Known::Other && field.name.get(buf) == name {
             field.live = false;
