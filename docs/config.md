@@ -236,7 +236,7 @@ Non-terminal, in the order they take effect:
 | `tryFiles` | `{ root, paths }` | rewrites the path to the first of `paths` that exists under `root`. No change if none |
 | `headers` | `{ Name = template or false }` | response header edits, applied after the handler wrote its headers |
 | `requestHeaders` | `{ Name = template or false }` | request header edits, before the handler runs |
-| `encode` | list of `br`, `zstd`, `gzip` | encodings a response may be compressed with, in preference order |
+| `encode` | list of `br`, `zstd`, `gzip` | encodings a response may be compressed with, in preference order. A body that streams (from an origin, or a file too large to hold in memory) keeps a compressor until its end: a core runs at most 32 such zstd streams and 256 gzip ones at once, and a response beyond that goes out uncompressed |
 | `routes` | list of steps | runs the steps in order |
 | `firstOf` | list of steps | runs only the first step whose `when` holds |
 | `include` | absolute path | splices the steps of a [fragment](#fragments) here |
