@@ -192,11 +192,15 @@ async fn a_connection_without_packets_closes_after_keep_alive() {
 /// The slow read over HTTP/3 (CWE-400): a client asks for a response larger than the credit
 /// it gives the stream, reads none of it, and keeps the connection from idling out with
 /// PINGs. The response waits on the client with its origin connection, so the stream is reset
-/// once the client has taken nothing for `timeouts.keepAlive`: of the bytes asked for, the
-/// client finds what its windows held, and the connection goes on.
+/// once the client has taken nothing for `timeouts.keepAlive`, and the connection goes on.
+///
+/// The wait for the reset starts where the response has filled the stream's window, not at
+/// the request: how long the origin takes to start a response of this size is not the proxy's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stream_whose_client_takes_nothing_is_reset_after_keep_alive() {
     const LEN: usize = 64 << 20;
+    /// The credit the client gives a stream.
+    const WINDOW: u32 = 1 << 20;
     let origin = Origin::answering(|_| {
         let mut out = format!("HTTP/1.1 200 OK\r\nContent-Length: {LEN}\r\n\r\n").into_bytes();
         out.resize(out.len() + LEN, b'o');
@@ -215,17 +219,43 @@ async fn a_stream_whose_client_takes_nothing_is_reset_after_keep_alive() {
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(Duration::from_millis(200)));
+    transport.stream_receive_window(WINDOW.into());
     config.transport_config(Arc::new(transport));
     let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     endpoint.set_default_client_config(config);
     let quic = endpoint.connect(port.addr, HOST).unwrap().await.unwrap();
-    let (mut send, _closed) = h3_over(quic).await;
+    let (mut send, _closed) = h3_over(quic.clone()).await;
     let target = |path: &str| format!("https://{HOST}:{}{path}", port.addr.port());
+    // Polls the connection's counters until `reached`.
+    let until = |reached: fn(&quinn::ConnectionStats, &quinn::ConnectionStats) -> bool| {
+        let (quic, before) = (quic.clone(), quic.stats());
+        async move {
+            while !reached(&before, &quic.stats()) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
 
+    let asked = Instant::now();
+    // A window of stream data comes in more than a window of datagram bytes, so past this the
+    // stream's credit is all but spent.
+    let filled = until(|before, now| now.udp_rx.bytes - before.udp_rx.bytes >= WINDOW.into());
+    let reset = until(|before, now| now.frame_rx.reset_stream > before.frame_rx.reset_stream);
     let large = request("GET", target("/large")).body(()).unwrap();
     let mut stream = send.send_request(large).await.unwrap();
     stream.finish().await.unwrap();
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::timeout(PATIENCE, filled)
+        .await
+        .expect("the response fills the window of its stream");
+    tokio::time::timeout(Duration::from_secs(5), reset)
+        .await
+        .expect("the stream is reset once nothing was taken for keepAlive");
+    // The response cannot have waited on the client before the request was sent.
+    let after = asked.elapsed();
+    assert!(
+        after >= Duration::from_millis(900),
+        "reset {after:?} after the request, before keepAlive had passed"
+    );
     let mut taken = 0;
     if stream.recv_response().await.is_ok() {
         while let Ok(Some(data)) = stream.recv_data().await {
