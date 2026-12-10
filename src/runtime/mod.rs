@@ -547,7 +547,7 @@ impl Core {
                     .clone()
                     .ok_or_else(|| io::Error::other("QUIC listener without a TLS config"))?;
                 let (endpoint, io) =
-                    listen::quic_endpoint(fd, quic_config(config, &snap.plan.server)?)?;
+                    listen::quic_endpoint(fd, quic_config(config, &snap.plan.server)?, self.index)?;
                 let task =
                     tokio::task::spawn_local(quic_accept_loop(self.clone(), key, endpoint.clone()));
                 Ok(Bound {
