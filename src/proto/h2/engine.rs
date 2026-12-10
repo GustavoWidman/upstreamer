@@ -1583,13 +1583,32 @@ static NAME_BYTE: [bool; 256] = {
 /// Whether a field value is one HTTP/2 allows: no NUL, CR or LF, and no space or tab at
 /// either end (RFC 9113 8.2.1). Nor any other control byte but a tab, which the HTTP/1.1
 /// parser refuses, since the request is forwarded as HTTP/1.1.
-fn clean(value: &[u8]) -> bool {
+pub(super) fn clean(value: &[u8]) -> bool {
     let padded = |end: Option<&u8>| matches!(end, Some(b' ' | b'\t'));
-    !padded(value.first())
-        && !padded(value.last())
-        && !value.iter().fold(false, |bad, &b| {
-            bad | ((b < 0x20 && b != b'\t') | (b == 0x7f))
-        })
+    !padded(value.first()) && !padded(value.last()) && !has_control(value)
+}
+
+/// Whether a byte below 0x20 other than a tab, or 0x7f, is in `value`. Eight bytes per step:
+/// a byte-at-a-time test is the larger share of taking a field.
+fn has_control(value: &[u8]) -> bool {
+    const ONES: u64 = u64::MAX / 0xff;
+    const HIGH: u64 = 0x80 * ONES;
+    /// The top bit of each byte of `x` that is 0.
+    fn zero(x: u64) -> u64 {
+        !(((x & !HIGH) + !HIGH) | x) & HIGH
+    }
+    fn word(x: u64) -> bool {
+        // A tab becomes 0x29, which no test below takes.
+        let x = x | (zero(x ^ (u64::from(b'\t') * ONES)) >> 2);
+        let below_space = !(((x & !HIGH) + (0x80 - 0x20) * ONES) | x) & HIGH;
+        below_space | zero(x ^ (0x7f * ONES)) != 0
+    }
+    let Some(last) = value.len().checked_sub(8) else {
+        return value.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f);
+    };
+    let at = |at: usize| word(u64::from_le_bytes(value[at..at + 8].try_into().unwrap()));
+    // The last word may overlap the one before it.
+    (0..last).step_by(8).any(at) || at(last)
 }
 
 /// Whether a field is one an HTTP/2 message may not carry: connection-specific, or TE with

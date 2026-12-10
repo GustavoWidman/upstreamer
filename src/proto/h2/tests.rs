@@ -554,6 +554,27 @@ fn malformed_requests_are_reset_and_the_connection_goes_on() {
     assert_eq!(head.path().as_bytes(), b"/");
 }
 
+/// The word-at-a-time value check takes what the byte-at-a-time one takes: every byte value,
+/// alone and among clean bytes, at every position of values up to 24 bytes long.
+#[test]
+fn a_value_is_clean_as_a_byte_at_a_time_check_finds_it() {
+    let reference = |value: &[u8]| {
+        let padded = |end: Option<&u8>| matches!(end, Some(b' ' | b'\t'));
+        !padded(value.first())
+            && !padded(value.last())
+            && !value.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    };
+    for len in 1..=24 {
+        for at in 0..len {
+            for b in 0..=255 {
+                let mut value = vec![b'a'; len];
+                value[at] = b;
+                assert_eq!(super::engine::clean(&value), reference(&value), "{value:?}");
+            }
+        }
+    }
+}
+
 /// RFC 9113 8.2.1: a field value that starts or ends with a space or a tab makes a request
 /// malformed, pseudo-header fields included, as a NUL, CR or LF anywhere does. Inside a value
 /// both are fine.
