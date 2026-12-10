@@ -118,6 +118,19 @@ jobs:
             echo "::notice::main's binary at $BASE_SHA is not in the cache: counting the pull request's alone"
           fi
           nix build --no-link .#bench-counts
+      # valgrind finds a stripped binary's line tables by its build ID, under
+      # /usr/lib/debug/.build-id only. main's binary has them once main builds them.
+      - name: Install the binaries' line tables
+        continue-on-error: true
+        run: |
+          attr=packages.x86_64-linux.upstreamer-unguided.debug
+          debug=$(nix build --max-jobs 0 --no-link --print-out-paths ".#$attr")
+          debug+=" $(nix build --max-jobs 0 --no-link --print-out-paths "path:$RUNNER_TEMP/base#$attr" || true)"
+          sudo mkdir -p /usr/lib/debug/.build-id
+          for d in $debug; do
+            sudo cp -rs "$d/lib/debug/.build-id/." /usr/lib/debug/.build-id/
+          done
+          find /usr/lib/debug/.build-id -name '*.debug'
       - name: Count ${{ matrix.scenarios }}
         env:
           BASE: ${{ steps.binaries.outputs.base }}

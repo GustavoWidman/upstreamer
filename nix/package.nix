@@ -132,8 +132,10 @@
       # The release profile without profile guidance: what `bench counts` measures. Its
       # dependencies build once and come from the cache, where a guided build's follow the
       # profile, which changes with the source; and two guided builds of one source differ
-      # where the training run's timing did.
-      upstreamer-unguided = packageWith { } null;
+      # where the training run's timing did. Its line tables go to a `debug` output, found by
+      # build ID, so the counts' profiles name source lines while the binary they measure is
+      # stripped like a shipped one.
+      upstreamer-unguided = (packageWith { } null).overrideAttrs { separateDebugInfo = true; };
 
       # Origins from Kubernetes EndpointSlices (`proxy.to.kubernetes`): the default build with
       # the `kubernetes` cargo feature, which adds the discovery thread and its API client.
