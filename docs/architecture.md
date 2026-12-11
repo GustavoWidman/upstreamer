@@ -328,6 +328,12 @@ to exit, so idle HTTP/1.1 keep-alive connections are closed after half the shutd
 instead of at once (`Drain::idle_close`). A request that arrives on one before that is
 answered with `Connection: close`, where a stop would have closed the connection under it.
 
+A connection that has carried no request is not idle in either. Its client opened it to send
+one, and over TLS that request leaves right behind the handshake, so it can arrive a moment
+after the drain closed the idle connections. A client does not send a connection's first
+request again, so the drain waits up to 2 s for it and answers it with `Connection: close`; a
+connection that sends nothing in that time is closed like an idle one.
+
 A process that hands over while it still holds the UDP sockets for its own predecessor hands
 those on as well, and keeps its end of the control pipe open until that predecessor let go, so
 the wait passes down a chain of handovers.
