@@ -123,14 +123,28 @@ fn integer(out: &mut Vec<u8>, prefix: u32, flags: u8, value: usize) {
 /// A string literal (section 4.1.2) under `flags`: the `H` bit above a length of `prefix`
 /// bits, then the string, in the Huffman code when that is shorter.
 fn string(out: &mut Vec<u8>, prefix: u32, flags: u8, plain: &[u8]) {
-    let coded = huffman::coded_len(plain);
-    if coded < plain.len() {
-        integer(out, prefix, flags | 1 << prefix, coded);
+    let huffman = flags | 1 << prefix;
+    if plain.len() < (1 << prefix) - 1 {
+        // Either representation fits a one-byte length if we choose it. Fill
+        // the length after encoding so the common case reads the input once.
+        let start = out.len();
+        out.push(huffman);
         huffman::encode(plain, out);
+        let coded = out.len() - start - 1;
+        if coded < plain.len() {
+            out[start] |= coded as u8;
+            return;
+        }
+        out.truncate(start);
     } else {
-        integer(out, prefix, flags, plain.len());
-        out.extend_from_slice(plain);
+        let coded = huffman::coded_len(plain);
+        if coded < plain.len() {
+            integer(out, prefix, huffman, coded);
+            return huffman::encode(plain, out);
+        }
     }
+    integer(out, prefix, flags, plain.len());
+    out.extend_from_slice(plain);
 }
 
 /// The static table (RFC 9204 Appendix A): a name and a value per index.
@@ -623,6 +637,27 @@ mod tests {
             section(200, &[("etag", "\"{}\"")]).0[3..],
             [0x50 | 7, 4, b'"', b'{', b'}', b'"']
         );
+    }
+
+    #[test]
+    fn strings_use_the_shorter_form_across_prefix_boundaries() {
+        for (prefix, flags) in [(3, LITERAL_NAME), (7, 0)] {
+            for len in [0, 1, 6, 7, 8, 126, 127, 128, 256] {
+                for byte in [b'a', b'Z', 0xff] {
+                    let bytes = vec![byte; len];
+                    let mut out = vec![42];
+                    string(&mut out, prefix, flags, &bytes);
+                    assert_eq!(out[0], 42);
+                    let coded = huffman::coded_len(&bytes);
+                    assert_eq!(out[1] & (1 << prefix) != 0, coded < len);
+                    let mut scratch = Vec::new();
+                    let mut at = 1;
+                    let value = take_string(&out, &mut at, prefix, &mut scratch).unwrap();
+                    assert_eq!(value.bytes(&out, &scratch), bytes);
+                    assert_eq!(at, out.len());
+                }
+            }
+        }
     }
 
     #[test]
