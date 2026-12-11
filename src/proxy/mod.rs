@@ -69,6 +69,9 @@ pub(crate) struct UpstreamBody {
     /// The origin allows reuse (no `Connection: close`, HTTP/1.1, framing not EOF) and got
     /// the whole request.
     pub reusable: bool,
+    /// The large buffer [`UpstreamBody::next_kept`] reads a long body into once the bytes
+    /// that came with the head are used up.
+    pub own: Option<BytesMut>,
 }
 
 impl UpstreamBody {
@@ -83,9 +86,13 @@ impl UpstreamBody {
             mut conn,
             track,
             reusable,
+            own,
         } = self;
-        let leftover = !conn.buf.is_empty();
+        let leftover = !conn.buf.is_empty() || own.as_ref().is_some_and(|own| !own.is_empty());
         core.bufs.put(std::mem::take(&mut conn.buf));
+        if let Some(own) = own {
+            core.bufs.put(own);
+        }
         if !reusable || !track.ended() || leftover {
             return;
         }
@@ -106,6 +113,40 @@ impl UpstreamBody {
                 return Ok(data);
             }
             if conn.io.read(&mut conn.buf).await? == 0 && !track.close() {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+    }
+
+    /// [`UpstreamBody::next_chunk`] for a writer that keeps each chunk after the write, as
+    /// quinn keeps stream data until the client acknowledges it. Each chunk is a copy: a
+    /// slice would keep the buffer it was read into from going back to the pool. Once the
+    /// bytes that came with the head are used up, a body with more than a small buffer's
+    /// worth left is read into a large buffer of its own, so it takes a quarter of the reads,
+    /// and the connection's buffer goes back to the pool.
+    pub async fn next_kept(&mut self, core: &Core) -> io::Result<Option<Bytes>> {
+        let UpstreamBody {
+            conn, track, own, ..
+        } = self;
+        loop {
+            let buf = own.as_mut().unwrap_or(&mut conn.buf);
+            let data = relay::copy_data(track, buf)
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
+            if data.is_some() || track.ended() {
+                return Ok(data);
+            }
+            if own.is_none()
+                && track
+                    .remaining()
+                    .is_none_or(|left| left > crate::net::buf::SMALL as u64)
+            {
+                let mut large = core.bufs.take_large();
+                large.extend_from_slice(&conn.buf);
+                core.bufs.put(std::mem::take(&mut conn.buf));
+                *own = Some(large);
+            }
+            let buf = own.as_mut().unwrap_or(&mut conn.buf);
+            if conn.io.read(buf).await? == 0 && !track.close() {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
         }
@@ -529,6 +570,7 @@ async fn attempt(
         conn,
         track: Tracker::new(framing),
         reusable: keep_alive && sent == Sent::All,
+        own: None,
     };
     let body = if body.track.ended() {
         body.finish(core);
