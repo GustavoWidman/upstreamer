@@ -70,6 +70,8 @@ pub(crate) trait Quic: 'static {
     async fn open_uni(&self) -> Result<Self::SendStream, Gone>;
     /// Closes the connection with `code`, unless it is closed already.
     fn close(&self, code: Code);
+    /// Whether the connection is closed: by either side, or by its idle timeout.
+    fn is_closed(&self) -> bool;
 }
 
 impl RecvStream for quinn::RecvStream {
@@ -119,6 +121,10 @@ impl Quic for quinn::Connection {
 
     fn close(&self, code: Code) {
         quinn::Connection::close(self, code.into(), &[]);
+    }
+
+    fn is_closed(&self) -> bool {
+        self.close_reason().is_some()
     }
 }
 
