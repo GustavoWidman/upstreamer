@@ -826,7 +826,10 @@ impl H1Body<'_> {
             .track
             .remaining()
             .is_none_or(|n| n > SMALL as u64);
-        if long && !self.state.track.ended() && self.buf.is_empty() && self.buf.capacity() < LARGE {
+        // A consumed TLS record can leave the cursor partway through a large buffer.
+        // Reuse its allocation before asking the pool for a replacement.
+        if long && !self.state.track.ended() && self.buf.is_empty() && !self.buf.try_reclaim(LARGE)
+        {
             core.bufs
                 .put(std::mem::replace(self.buf, core.bufs.take_large()));
         }
