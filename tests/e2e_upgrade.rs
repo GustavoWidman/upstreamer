@@ -945,21 +945,67 @@ fn scraped(addr: SocketAddr, name: &str, labels: &[&str]) -> u64 {
         .sum()
 }
 
-/// More than the sockets between a client and an origin hold: sent to a peer that reads
-/// nothing, the rest of it waits in the proxy and in the sender.
-const BURST: usize = 40 << 20;
+/// What one end of a tunnel sends in [`a_tunnel_moves`]: the words `k * MIX ^ seed` for
+/// `k = 0, 1, ...`, little endian, so that a byte lost, repeated or out of place shows at its
+/// offset however many bytes the path held. Written `piece` bytes at a time.
+#[derive(Clone, Copy)]
+struct Stream {
+    seed: u64,
+    piece: usize,
+}
 
-/// Writes `bytes` in pieces and counts what was taken, so that a test sees where it stops.
-fn write_counted(to: &mut impl Write, bytes: &[u8], taken: &AtomicUsize) {
-    for piece in bytes.chunks(64 << 10) {
-        to.write_all(piece).unwrap();
-        taken.fetch_add(piece.len(), Ordering::SeqCst);
+impl Stream {
+    /// The `len` bytes from offset `at` on.
+    fn bytes(self, at: usize, len: usize) -> Vec<u8> {
+        const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut bytes = Vec::with_capacity(len + 16);
+        for k in at / 8..(at + len).div_ceil(8) {
+            bytes.extend_from_slice(&((k as u64).wrapping_mul(MIX) ^ self.seed).to_le_bytes());
+        }
+        bytes.drain(..at % 8);
+        bytes.truncate(len);
+        bytes
     }
-    to.flush().unwrap();
+
+    /// Writes pieces to `to` until [`Stream::stop`] is called on `sent`, which counts each
+    /// piece before it is written: a writer that waits on a full path counts the piece it waits
+    /// with, and one that is stopped writes nothing after it.
+    fn send(self, to: &mut impl Write, sent: &AtomicUsize) {
+        let mut at = 0;
+        while sent
+            .compare_exchange(at, at + self.piece, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            to.write_all(&self.bytes(at, self.piece)).unwrap();
+            at += self.piece;
+        }
+        to.flush().unwrap();
+    }
+
+    /// Stops the writer that counts in `sent`, and returns how many bytes it sends in all.
+    fn stop(sent: &AtomicUsize) -> usize {
+        const STOPPED: usize = 1 << (usize::BITS - 1);
+        sent.fetch_or(STOPPED, Ordering::SeqCst)
+    }
+
+    /// Reads the first `len` bytes of the stream from `from`, in order.
+    fn hear(self, from: &mut impl Read, len: usize, what: &str) {
+        let mut got = vec![0; 64 << 10];
+        let mut at = 0;
+        while at < len {
+            let n = got.len().min(len - at);
+            from.read_exact(&mut got[..n]).expect(what);
+            assert!(
+                got[..n] == self.bytes(at, n),
+                "{what}, in order: a byte differs among the {n} at offset {at}"
+            );
+            at += n;
+        }
+    }
 }
 
 /// Waits until neither count has moved for a while: both writers wait on a full path.
-fn stalled(counts: [&AtomicUsize; 2]) -> [usize; 2] {
+fn stalled(counts: [&AtomicUsize; 2]) {
     let read = || counts.map(|count| count.load(Ordering::SeqCst));
     let deadline = Instant::now() + PATIENCE;
     let (mut last, mut since) = (read(), Instant::now());
@@ -971,7 +1017,6 @@ fn stalled(counts: [&AtomicUsize; 2]) -> [usize; 2] {
             (last, since) = (now, Instant::now());
         }
     }
-    last
 }
 
 /// A tunnel that is backed up in both directions moves to the process that replaces the one
@@ -1006,34 +1051,37 @@ fn a_tunnel_moves(over: Over) {
     let mut holder = None;
 
     for _ in 0..2 {
-        // Both ends send more than the path holds and read nothing: the proxy holds bytes of
-        // both directions, and under TLS records it has sealed and not written.
-        let up = Arc::new(support::payload(BURST));
-        let down: Arc<Vec<u8>> = Arc::new(
-            support::payload(BURST + 1)
-                .iter()
-                .map(|b| b ^ 0x5a)
-                .collect(),
-        );
+        // Both ends send until the path takes no more, and read nothing: the proxy holds bytes
+        // of both directions, and under TLS records it has sealed and not written. They send
+        // as much as the path holds, whatever the kernel lets its sockets buffer. A piece of
+        // one direction is a byte longer than one of the other, so their totals differ.
+        let up = Stream {
+            seed: 0x7570,
+            piece: 64 << 10,
+        };
+        let down = Stream {
+            seed: 0x646f_776e,
+            piece: (64 << 10) + 1,
+        };
         let (went_up, went_down) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (tell, told) = std::sync::mpsc::channel();
         let client = std::thread::spawn({
-            let (up, went_up, expect) = (up.clone(), went_up.clone(), down.len());
+            let went_up = went_up.clone();
             move || {
-                write_counted(&mut near, &up, &went_up);
-                let got = near.hear(expect);
-                (near, got)
+                up.send(&mut near, &went_up);
+                let expect = told.recv().unwrap();
+                down.hear(&mut near, expect, "the client reads what the origin sent");
+                near
             }
         });
         let server = std::thread::spawn({
-            let (down, went_down) = (down.clone(), went_down.clone());
+            let went_down = went_down.clone();
             let mut far = far.try_clone().unwrap();
-            move || write_counted(&mut far, &down, &went_down)
+            move || down.send(&mut far, &went_down)
         });
-        let [up_taken, down_taken] = stalled([&went_up, &went_down]);
-        assert!(
-            up_taken < up.len() && down_taken < down.len(),
-            "both directions are backed up: {up_taken} and {down_taken} bytes taken"
-        );
+        stalled([&went_up, &went_down]);
+        let (up_len, down_len) = (Stream::stop(&went_up), Stream::stop(&went_down));
+        tell.send(down_len).unwrap();
 
         program.replace();
         let handed = Instant::now();
@@ -1055,20 +1103,10 @@ fn a_tunnel_moves(over: Over) {
         );
         holder = Some(new);
 
-        let mut got = vec![0u8; up.len()];
-        far.read_exact(&mut got).expect("what the client sent");
-        assert!(
-            got == *up,
-            "the origin reads what the client sent, in order"
-        );
-        let (back, got) = client.join().unwrap();
-        assert!(
-            got == *down,
-            "the client reads what the origin sent, in order"
-        );
+        up.hear(&mut far, up_len, "the origin reads what the client sent");
+        near = client.join().unwrap();
         server.join().unwrap();
-        near = back;
-        delivered += down.len();
+        delivered += down_len;
 
         if let Side::Tls(tls) = &mut near
             && over == Over::Tls(&rustls::version::TLS13)
