@@ -86,8 +86,7 @@ pub(crate) fn serve(core: Rc<Core>, mut io: Transport, info: ConnInfo) -> impl F
         let mut watch = Deadline::default();
         let drain = core.until_idle_close();
         tokio::pin!(drain);
-        let mut drain_watched = false;
-        let mut first = true;
+        let mut waits = Waits::default();
         let close = loop {
             if carry.is_none() {
                 watch.set(Some(core.snapshot().plan.server.keep_alive));
@@ -101,8 +100,7 @@ pub(crate) fn serve(core: Rc<Core>, mut io: Transport, info: ConnInfo) -> impl F
                         readable.as_mut(),
                         &mut watch,
                         drain.as_mut(),
-                        &mut drain_watched,
-                        first,
+                        &mut waits,
                     )
                 });
                 if let Err(close) = woken.await {
@@ -112,7 +110,7 @@ pub(crate) fn serve(core: Rc<Core>, mut io: Transport, info: ConnInfo) -> impl F
             let request = request(&core, &mut io, info, carry.take(), &mut watch);
             match core.requests.run(request).await {
                 Ok(next) => {
-                    first = false;
+                    waits.set(Waits::SERVED);
                     carry = next;
                 }
                 Err(close) => break close,
@@ -197,15 +195,31 @@ async fn request(
     }
 }
 
-/// The wait for the next request, the connection's `first` or a later one: until the
-/// connection is readable, without holding any buffer (idle keep-alive connections cost only
-/// their socket and their task's state). Ends on keep-alive timeout or shutdown. A poll
-/// function rather than an `async fn`, so the wait adds no state of its own to the
-/// connection's task.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the connection's pieces are borrowed separately"
-)]
+/// What the waits between a connection's requests remember, in one byte. The connection's
+/// task is allocated in steps of 128 bytes, so a byte more of its state can cost a step on
+/// every connection.
+#[derive(Default)]
+struct Waits(u8);
+
+impl Waits {
+    /// The drain signal holds the task's waker.
+    const DRAIN_WATCHED: u8 = 1;
+    /// The connection has carried a request.
+    const SERVED: u8 = 2;
+
+    fn has(&self, flag: u8) -> bool {
+        self.0 & flag != 0
+    }
+
+    fn set(&mut self, flag: u8) {
+        self.0 |= flag;
+    }
+}
+
+/// The wait for the next request, the connection's first or a later one: until the connection
+/// is readable, without holding any buffer (idle keep-alive connections cost only their socket
+/// and their task's state). Ends on keep-alive timeout or shutdown. A poll function rather
+/// than an `async fn`, so the wait adds no state of its own to the connection's task.
 fn poll_idle(
     cx: &mut Context<'_>,
     core: &Core,
@@ -213,8 +227,7 @@ fn poll_idle(
     readable: Pin<&mut impl Future<Output = io::Result<()>>>,
     watch: &mut Deadline,
     drain: Pin<&mut impl Future<Output = ()>>,
-    drain_watched: &mut bool,
-    first: bool,
+    waits: &mut Waits,
 ) -> Poll<Result<(), Close>> {
     // A request that has arrived is answered even while draining, with `Connection: close`:
     // its client sent it before it could know, and it may be the first request of a
@@ -226,8 +239,8 @@ fn poll_idle(
     // and each later wait reads the flag when it is woken. Polling it per wait would take the
     // signal's lock per request.
     let closing = core.closing_idle.get()
-        || (!*drain_watched && {
-            *drain_watched = true;
+        || (!waits.has(Waits::DRAIN_WATCHED) && {
+            waits.set(Waits::DRAIN_WATCHED);
             drain.poll(cx).is_ready()
         });
     if closing {
@@ -238,7 +251,7 @@ fn poll_idle(
         if io.input_pending() {
             return Poll::Ready(Ok(()));
         }
-        if !first {
+        if waits.has(Waits::SERVED) {
             return Poll::Ready(Err(Close::Shutdown));
         }
         // A connection that has carried no request is not idle: its client opened it to send
