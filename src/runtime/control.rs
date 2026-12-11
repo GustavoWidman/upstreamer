@@ -1010,7 +1010,7 @@ impl Notifier {
 }
 
 /// The control message that passes `fds` over a Unix socket.
-fn rights(fds: &[RawFd]) -> Vec<u8> {
+pub(super) fn rights(fds: &[RawFd]) -> Vec<u8> {
     let bytes = size_of_val(fds);
     // SAFETY: CMSG_SPACE and CMSG_LEN compute sizes from a length. The buffer is CMSG_SPACE
     // bytes, which holds one header and `bytes` of data; the header is written unaligned, and

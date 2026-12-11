@@ -99,6 +99,7 @@ command line.
 | `src/runtime/mod.rs` | cores, generations, snapshots |
 | `src/runtime/control.rs` | startup, reload, discovery and ACME publishes, shutdown, systemd notification |
 | `src/runtime/handover.rs` | replacing the running program: the document between the two processes, starting the successor, following the predecessor |
+| `src/runtime/handover/channel.rs` | the channel a tunnel is sent on: a Unix stream socket between a core of each process, one length-prefixed message with the tunnel's two sockets as ancillary data, one byte of answer |
 | `src/runtime/handover/tunnel.rs` | a tunnel without its sockets, as one message for another process: the client's TLS session and records in flight, the bytes not yet relayed, and what its request is accounted with; one bounded, versioned encoding |
 | `src/runtime/reload.rs` | the reload socket: its protocol, the control thread's end, and the client behind `upstreamer reload` |
 | `src/access.rs` | access log line format, the files of a generation, and each core's buffered writer |
