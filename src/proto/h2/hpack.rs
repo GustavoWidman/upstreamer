@@ -12,7 +12,7 @@
 //! repeats (a length, a validator of one resource) costs its literal once and never evicts a
 //! field that does repeat.
 
-use super::huffman;
+use crate::proto::huffman;
 use rustc_hash::FxHasher;
 use std::collections::VecDeque;
 use std::hash::Hasher;

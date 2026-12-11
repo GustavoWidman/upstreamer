@@ -1,7 +1,8 @@
 //! HTTP/2 downstream (TLS with ALPN h2 only; no h2c), built for this proxy: one task per
 //! connection does everything for its streams.
 //!
-//! - [`frame`], [`hpack`], [`huffman`]: the wire formats.
+//! - [`frame`], [`hpack`]: the wire formats. The Huffman code of HPACK is
+//!   [`huffman`](super::huffman), which QPACK shares.
 //! - [`engine`]: the protocol's state and limits, without IO.
 //! - This module: the driver that moves bytes between the transport and the engine, and the
 //!   work of each stream (`pipeline::handle`, then the response).
@@ -39,7 +40,6 @@
 mod engine;
 mod frame;
 mod hpack;
-pub(super) mod huffman;
 mod task;
 mod wake;
 
