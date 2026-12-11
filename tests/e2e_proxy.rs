@@ -522,6 +522,47 @@ fn a_megabyte_goes_up_and_down_intact() {
 }
 
 #[test]
+fn a_tls_upload_leaves_the_next_request_intact() {
+    use support::clients::{TlsStream, read_h1_response};
+
+    let blob = Arc::new(payload((1 << 20) + 17));
+    let origin = transfer_origin(blob.clone());
+    let port = support::Reserved::new();
+    let mut sites = site(json!([{ "proxy": origin.url() }]));
+    sites[0]["hosts"] = json!(["test.example"]);
+    sites[0]["tls"] = json!({
+        "cert": "/nonexistent/fullchain.pem",
+        "key": "/nonexistent/key.pem",
+        "redirectHttp": false,
+        "http3": false,
+    });
+    let _proxy = Proxy::start_with(
+        sites,
+        json!({ "listen": { "http": [], "https": [port.addr] } }),
+    );
+    let mut client = TlsStream::connect_blocking(port.addr, "test.example", &[b"http/1.1"]);
+    let mut upload = format!(
+        "POST /up HTTP/1.1\r\nHost: test.example\r\nContent-Length: {}\r\n\r\n",
+        blob.len()
+    )
+    .into_bytes();
+    upload.extend_from_slice(&blob);
+    // Pipeline the next head in the upload's last record. Hold back its body
+    // until the first response is read so the two replies cannot coalesce.
+    upload.extend_from_slice(
+        b"POST /next HTTP/1.1\r\nHost: test.example\r\nContent-Length: 3\r\n\r\n",
+    );
+    client.write_all(&upload).unwrap();
+    client.flush().unwrap();
+    assert_eq!(read_h1_response(&mut client).unwrap().text(), sha256(&blob));
+    client.write_all(b"end").unwrap();
+    assert_eq!(
+        read_h1_response(&mut client).unwrap().text(),
+        sha256(b"end")
+    );
+}
+
+#[test]
 fn curl_moves_a_megabyte_up_and_down() {
     let blob = Arc::new(payload(1 << 20));
     let origin = transfer_origin(blob.clone());

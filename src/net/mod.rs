@@ -549,11 +549,14 @@ impl TlsStream {
         if buf.capacity() - buf.len() < MIN_SPARE {
             buf.reserve(MIN_SPARE);
         }
+        // The first read often takes the request head. Leave the following records
+        // for the bulk reader, which can take their buffers directly.
+        let limit = buf.is_empty().then(|| self.session.full_record_len());
+        let bulk = buf.is_empty() && buf.capacity() >= buf::LARGE;
         poll_fn(|cx| {
-            let bulk = buf.is_empty() && buf.capacity() >= buf::LARGE;
             let mut out = ReadBuf::uninit(buf.spare_capacity_mut());
             let mut record = BytesMut::new();
-            ready!(self.poll_read_plain(cx, &mut out, bulk.then_some(&mut record)))?;
+            ready!(self.poll_read_plain(cx, &mut out, limit, bulk.then_some(&mut record)))?;
             if record.is_empty() {
                 let n = out.filled().len();
                 // SAFETY: `poll_read_plain` initialised the first `n` bytes of spare capacity.
@@ -575,6 +578,7 @@ impl TlsStream {
         &mut self,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
+        limit: Option<usize>,
         record: Option<&mut BytesMut>,
     ) -> Poll<io::Result<()>> {
         let before = out.filled().len();
@@ -617,15 +621,14 @@ impl TlsStream {
             if rx.capacity() - rx.len() < MAX_RECORD {
                 rx.reserve(MAX_RECORD);
             }
-            // Aim for a single full record when the reader can take its buffer.
-            // A record with more overhead still gets the rest of the available space.
+            // The limit is a preferred record boundary. A record with more overhead
+            // still gets the rest of the available space.
             let used = rx.len();
             let mut spare = rx.spare_capacity_mut();
-            if record.is_some() {
-                let end = self.session.full_record_len();
-                if used < end {
-                    spare = &mut spare[..end - used];
-                }
+            if let Some(end) = limit
+                && used < end
+            {
+                spare = &mut spare[..end - used];
             }
             let mut spare = ReadBuf::uninit(spare);
             let polled = self.sock.poll_read_buf(cx, &mut spare);
@@ -941,7 +944,7 @@ impl AsyncRead for Transport {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Transport::Plain(sock) | Transport::Ktls(sock) => sock.poll_read_buf(cx, buf),
-            Transport::Tls(tls) => tls.poll_read_plain(cx, buf, None),
+            Transport::Tls(tls) => tls.poll_read_plain(cx, buf, None, None),
         }
     }
 }
