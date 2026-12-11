@@ -1198,21 +1198,28 @@ pub(crate) mod testing {
 
     thread_local! {
         static ALLOCS: Cell<u64> = const { Cell::new(0) };
+        static ALLOC_BYTES: Cell<u64> = const { Cell::new(0) };
     }
 
-    // SAFETY: forwards to the system allocator; the counter is a const thread-local without
-    // a destructor, so touching it never allocates.
+    /// Counts an allocation of `size` bytes on the calling thread.
+    fn count(size: usize) {
+        let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+        let _ = ALLOC_BYTES.try_with(|c| c.set(c.get() + size as u64));
+    }
+
+    // SAFETY: forwards to the system allocator; the counters are const thread-locals without
+    // a destructor, so touching them never allocates.
     unsafe impl GlobalAlloc for Counting {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+            count(layout.size());
             unsafe { System.alloc(layout) }
         }
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+            count(layout.size());
             unsafe { System.alloc_zeroed(layout) }
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
+            count(new_size);
             unsafe { System.realloc(ptr, layout, new_size) }
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -1227,6 +1234,12 @@ pub(crate) mod testing {
     /// counting allocator; every allocation test reads its own thread's count from here.
     pub fn thread_allocations() -> u64 {
         ALLOCS.with(Cell::get)
+    }
+
+    /// Bytes the calling thread has asked of the allocator so far, a reallocation counting
+    /// its new size.
+    pub fn thread_allocated_bytes() -> u64 {
+        ALLOC_BYTES.with(Cell::get)
     }
 
     /// Keeps counted sections and disruptive sections of tests apart. A counted section reads
@@ -1268,6 +1281,8 @@ pub(crate) mod testing {
         pub requests: u64,
         /// Allocations the core's thread had made when it answered the latest request.
         pub allocations: u64,
+        /// Bytes those allocations asked for.
+        pub allocated_bytes: u64,
         /// Access log writes the core had made by then.
         pub log_writes: u64,
     }
@@ -1280,6 +1295,7 @@ pub(crate) mod testing {
     /// written.
     pub fn observe(core: &Core, info: &ConnInfo) {
         let allocations = thread_allocations();
+        let allocated_bytes = thread_allocated_bytes();
         let log_writes = core.access.writes();
         let mut all = SERVED.lock().unwrap();
         let key = (info.local_port, core.index);
@@ -1287,6 +1303,7 @@ pub(crate) mod testing {
             Some((_, _, served)) => {
                 served.requests += 1;
                 served.allocations = allocations;
+                served.allocated_bytes = allocated_bytes;
                 served.log_writes = log_writes;
             }
             None => all.push((
@@ -1295,6 +1312,7 @@ pub(crate) mod testing {
                 Served {
                     requests: 1,
                     allocations,
+                    allocated_bytes,
                     log_writes,
                 },
             )),
@@ -1357,6 +1375,34 @@ pub(crate) mod testing {
     /// process has been given. The kernel hands a port out again once it is free, and two
     /// tests given one port would add up their counts in [`SERVED`], or, both listening with
     /// SO_REUSEPORT, take each other's connections.
+    /// An origin that answers every request head on a connection with `response`.
+    pub fn origin(response: &'static [u8]) -> SocketAddr {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let mut pending = Vec::new();
+                    loop {
+                        match stream.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => pending.extend_from_slice(&buf[..n]),
+                        }
+                        while let Some(end) = memchr::memmem::find(&pending, b"\r\n\r\n") {
+                            pending.drain(..end + 4);
+                            if stream.write_all(response).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
     pub fn free_addr() -> SocketAddr {
         static GIVEN: Mutex<std::collections::BTreeSet<u16>> =
             Mutex::new(std::collections::BTreeSet::new());
