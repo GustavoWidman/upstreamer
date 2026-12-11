@@ -188,14 +188,14 @@ impl Reader {
             match self.at {
                 At::Type => {
                     let Some(ty) = self.integer() else {
-                        return Ok(Step::More);
+                        return Ok(self.more());
                     };
                     let take = judge(ty).map_err(Stop::Refused)?;
                     self.at = At::Length { ty, take };
                 }
                 At::Length { ty, take } => {
                     let Some(len) = self.integer() else {
-                        return Ok(Step::More);
+                        return Ok(self.more());
                     };
                     self.at = match take {
                         Take::Whole { max } => match usize::try_from(len) {
@@ -223,14 +223,14 @@ impl Reader {
                         .extend_from_slice(&self.fed[self.read..self.read + take]);
                     self.read += take;
                     if self.held.len() < len {
-                        return Ok(Step::More);
+                        return Ok(self.more());
                     }
                     self.payload = Payload::Held;
                     self.at = At::Type;
                     return Ok(Step::Whole(ty));
                 }
                 At::Pieces { left: 0 } | At::Skip { left: 0 } => self.at = At::Type,
-                At::Pieces { .. } | At::Skip { .. } if unread == 0 => return Ok(Step::More),
+                At::Pieces { .. } | At::Skip { .. } if unread == 0 => return Ok(self.more()),
                 At::Pieces { left } => {
                     let take = usize::try_from(left).map_or(unread, |left| left.min(unread));
                     // The rest of the read goes on as it is; only a read that holds more
@@ -255,6 +255,15 @@ impl Reader {
                 }
             }
         }
+    }
+
+    /// Everything fed is read. The bytes go, and with them the packet they came in, while
+    /// the rest of the stream is awaited.
+    fn more(&mut self) -> Step {
+        debug_assert_eq!(self.read, self.fed.len(), "more awaited with bytes unread");
+        self.fed = Bytes::new();
+        self.read = 0;
+        Step::More
     }
 
     /// The next variable-length integer, once all of it has arrived.
@@ -537,6 +546,52 @@ mod tests {
                 assert!(!reader.between_frames());
                 assert_eq!(reader.held.capacity(), 0);
             }
+        }
+    }
+
+    /// Once the reader has read all it was fed, it keeps none of it: a frame that arrives
+    /// over several reads keeps none of the packets it came in while the rest is awaited.
+    #[test]
+    fn what_is_read_is_let_go_while_the_rest_is_awaited() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Packet(Vec<u8>, Arc<AtomicBool>);
+        impl AsRef<[u8]> for Packet {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+        impl Drop for Packet {
+            fn drop(&mut self) {
+                self.1.store(true, Ordering::Relaxed);
+            }
+        }
+        let rules = |ty| {
+            Ok::<_, ()>(match ty {
+                HEADERS => Take::Whole { max: 100 },
+                DATA => Take::Pieces,
+                _ => Take::Skip,
+            })
+        };
+        let begun = |ty| frame(ty, &[1; 10])[..5].to_vec();
+        for (what, bytes) in [
+            ("the first byte of a two-byte type", vec![0x40]),
+            ("a type and a length", begun(HEADERS)[..2].to_vec()),
+            ("a head begun", begun(HEADERS)),
+            ("a frame skipped", begun(0x21)),
+            ("a body begun", begun(DATA)),
+        ] {
+            let gone = Arc::new(AtomicBool::new(false));
+            let mut reader = Reader::new();
+            reader.feed(Bytes::from_owner(Packet(bytes, gone.clone())));
+            loop {
+                match reader.step(rules) {
+                    Ok(Step::More) => break,
+                    Ok(Step::Piece(_)) => {}
+                    other => panic!("{what}: {other:?}"),
+                }
+            }
+            assert!(gone.load(Ordering::Relaxed), "{what}: its packet is kept");
         }
     }
 
