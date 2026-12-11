@@ -713,11 +713,14 @@ async fn malformed_requests_are_reset_with_h3_message_error() {
             "{what}"
         );
     }
-    // RFC 9114 section 4.4: a CONNECT request carries neither :scheme nor :path, and the h3
-    // client sends both.
+    // RFC 9114 section 4.4: a CONNECT request carries neither :scheme nor :path. This one is
+    // the GET section with :method CONNECT, static entry 15, so it has both.
+    let (_endpoint, quic) = quic(port.addr).await;
+    let mut connect = get_section(&h3.authority, 0);
+    connect[2] = 0xc0 | 15;
     assert_eq!(
-        h3.outcome("CONNECT", "/", &[], None).await,
-        Err(h3::error::Code::H3_MESSAGE_ERROR),
+        raw_outcome(&quic, &frame(0x01, &connect)).await,
+        Err(h3::error::Code::H3_MESSAGE_ERROR.value()),
         "CONNECT with :scheme and :path"
     );
     assert_eq!(

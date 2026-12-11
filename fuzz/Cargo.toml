@@ -122,6 +122,4 @@ bench = false
 # The targets build upstreamer's own source, so they take the dependencies it patches (see the
 # [patch.crates-io] section of ../Cargo.toml).
 [patch.crates-io]
-h3 = { path = "../vendor/h3" }
-h3-quinn = { path = "../vendor/h3-quinn" }
 quinn-proto = { git = "https://github.com/quinn-rs/quinn", rev = "71e4f567f7c52c4671d59fbd8efc68fb2b9d2030" }
