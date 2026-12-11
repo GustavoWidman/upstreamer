@@ -100,6 +100,7 @@ command line.
 | `src/runtime/control.rs` | startup, reload, discovery and ACME publishes, shutdown, systemd notification |
 | `src/runtime/handover.rs` | replacing the running program: the document between the two processes, starting the successor, following the predecessor |
 | `src/runtime/handover/channel.rs` | the channel a tunnel is sent on: a Unix stream socket between a core of each process, one length-prefixed message with the tunnel's two sockets as ancillary data, one byte of answer |
+| `src/runtime/handover/moving.rs` | tunnels that move during a handover: a draining core sends each tunnel that can move on its channel and closes its descriptors once the successor accepted it; a successor core checks what it is sent, answers, and runs the tunnel to its end |
 | `src/runtime/handover/tunnel.rs` | a tunnel without its sockets, as one message for another process: the client's TLS session and records in flight, the bytes not yet relayed, and what its request is accounted with; one bounded, versioned encoding |
 | `src/runtime/reload.rs` | the reload socket: its protocol, the control thread's end, and the client behind `upstreamer reload` |
 | `src/access.rs` | access log line format, the files of a generation, and each core's buffered writer |
@@ -205,7 +206,8 @@ process, the predecessor, hands over to a process of that file, the successor
    (`ToCore::Pause`): it ends its accept loops and keeps its sockets, its QUIC endpoints
    answer no new connection, and each HTTP/1.1 response it sends from then on carries
    `Connection: close`. Then the predecessor sends systemd `MAINPID=<successor>` with
-   `READY=1`, writes one byte to the control pipe and drains (`runtime::Drain`). On a
+   `READY=1`, writes one byte to the control pipe and drains (`runtime::Drain`), each core
+   with its channel when the successor takes tunnels. On a
    failure, an exit or 30 s without a word it kills the successor, which never touched a
    connection, ends the reload with `READY=1` and a status that says why, and answers the
    client that asked with the same reason; its cores never stopped accepting. A successor
@@ -213,9 +215,10 @@ process, the predecessor, hands over to a process of that file, the successor
    accept again (`ToCore::Resume`), the connections that queued meanwhile first, and keep
    HTTP/1.1 connections open again. A connection answered while they were paused has closed,
    and its client connects again; HTTP/2 and HTTP/3 connections never noticed.
-4. On the byte the successor serves the TCP listeners on the inherited sockets, reports its
-   status, and accepts on the reload socket, whose queue holds whoever asked meanwhile. Its
-   QUIC listeners stay held until the control pipe closes.
+4. On the byte the successor gives each channel to one of its cores (`ToCore::Tunnels`),
+   serves the TCP listeners on the inherited sockets, reports its status, and accepts on the
+   reload socket, whose queue holds whoever asked meanwhile. Its QUIC listeners stay held
+   until the control pipe closes.
 
 The order of step 3 is what a reported reload means: a connection made after the reload is
 reported done (the `READY=1`, the reload command's exit) is served by the successor, never by
@@ -243,6 +246,53 @@ drops it once its endpoints are idle and quinn has let go of the sockets (`Drain
 the last copy, or the predecessor's exit, closes the pipe. In between, no process answers a
 new QUIC connection: the predecessor's endpoints answer an Initial packet with a stateless
 reset, which a client ignores, and the client's retransmission reaches the successor.
+
+A tunnel (an HTTP/1.1 connection answered 101) would otherwise hold the predecessor until
+its shutdown deadline and be cut there. It moves instead (`src/runtime/handover/moving.rs`),
+when all of it is two sockets and plain data: the client's side is cleartext or TLS, whose
+records this program seals and opens itself (`src/tls/record.rs`), the origin's side is
+cleartext, and neither side has closed. A tunnel to a TLS origin stays: that session is
+rustls's, which gives no connection out as data.
+
+- A draining core's tunnels take turns on the core's channel. A tunnel relays until its turn
+  comes and both of its directions wait on their sockets (`relay::tunnel`'s `pause`). Then
+  nothing of it is half done: a record being filled is sealed, and what was read and not
+  written is in two buffers. It encodes itself (`handover::tunnel::Tunnel`): the TLS session
+  (suite, sequence numbers, traffic secrets or keys), the sealed records received and not
+  opened and those not yet written, the two buffers, the idle timeout, and what its request is
+  accounted with (start time, status, bytes so far, listener, origin, the access log's path
+  and fields, the metrics labels). The message goes out with the two sockets as ancillary
+  data, and the tunnel waits for one byte of answer.
+- The successor's core decodes the message, which bounds every length, and checks what it
+  cannot trust: two descriptors, each a connected TCP socket; a listener of that address and
+  kind in its own plan; a cipher suite it serves and keys of that suite's sizes; log fields
+  that are part of one line. It registers the sockets, rebuilds the session and answers
+  `accepted`, or closes its descriptors and answers `refused`. The tunnel then runs as a
+  connection of its listener and a request in flight on its origin, and can move again.
+- On `accepted` the predecessor closes its descriptors and does nothing else: no
+  `close_notify`, no FIN, no log line. On `refused`, or when the channel breaks, the tunnel
+  goes on in the predecessor from the same buffers and is not offered again.
+
+One process reads a tunnel's sockets at any time. The predecessor reads neither from the
+moment it sends a tunnel until it has an answer or the channel is gone. The successor answers
+before its first read, and reads only if the answer was written. A channel carries one tunnel
+at a time, so an answer the successor wrote is the next thing the predecessor reads, and the
+predecessor never gives up on an answer while the channel stands: a tunnel is never resumed
+by one process and continued by the other. The price is that a successor which accepts a
+tunnel and then dies takes the tunnel with it, and that a tunnel waits, relaying nothing, for
+as long as the successor takes to answer.
+
+The request is accounted once, where the tunnel ends: its access log line goes to the file of
+the same path and its metrics to the series of the same site, route and origin, where the
+successor's config has them, with the bytes and the duration of the whole tunnel
+(`observe::finish_account`). The monotonic clock the start time is read from is the
+machine's, the same in both processes.
+
+The message holds the session's keys. It exists in the two processes' memory, in buffers
+sized once and zeroed when dropped (`zeroize`), and in the kernel's buffer of the socket pair
+that only these two processes hold. Nothing writes it to a file or a log, and the reasons a
+successor logs for refusing a tunnel name no byte of it. A key log
+(`SSLKEYLOGFILE`) is never consulted.
 
 Towards systemd the unit is `Type=notify-reload` with `ExecReload=upstreamer reload` and the
 default `NotifyAccess=main`:
