@@ -488,6 +488,51 @@ async fn a_request_whose_body_neither_starts_nor_ends_is_answered_408_after_keep
     );
 }
 
+/// The slow read of an early hint: a client that gives a request stream too little credit for
+/// a 103 passed on, and keeps the connection from idling out with PINGs, would hold the
+/// request, and its origin connection, for as long as it liked. A 103 that the stream does not
+/// take within `timeouts.keepAlive` resets the stream with H3_INTERNAL_ERROR, as a final
+/// response that waits as long does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_early_hint_its_client_does_not_take_resets_the_stream_after_keep_alive() {
+    let origin = Origin::answering(|_| {
+        let hint = format!("</{}.css>; rel=preload", "x".repeat(64));
+        format!(
+            "HTTP/1.1 103 Early Hints\r\nLink: {hint}\r\n\r\n\
+             HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        )
+        .into_bytes()
+    });
+    let (_proxy, port) = h3_proxy(
+        json!([{ "proxy": { "to": origin.url(), "earlyHints": true } }]),
+        json!({ "timeouts": { "keepAlive": "1s" } }),
+    );
+    // Eight bytes of credit per stream: short of any HEADERS frame of the 103.
+    let quic = kept_alive(port.addr, 8).await;
+    let peer = quic.clone();
+    tokio::spawn(async move {
+        while let Ok(mut uni) = peer.accept_uni().await {
+            tokio::spawn(
+                async move { while let Ok(Some(_)) = uni.read_chunk(1024, true).await {} },
+            );
+        }
+    });
+    let section = get_pseudo(&format!("{HOST}:{}", port.addr.port()), None);
+    let mut headers = vec![0x01];
+    varint(section.len() as u64, &mut headers);
+    headers.extend_from_slice(&section);
+    let (mut send, mut recv) = quic.open_bi().await.unwrap();
+    send.write_all(&headers).await.unwrap();
+    send.finish().unwrap();
+    let reset = tokio::time::timeout(PATIENCE, recv.received_reset())
+        .await
+        .expect("the stream is reset while the client holds the 103 back");
+    assert!(
+        matches!(reset, Ok(Some(code)) if code.into_inner() == 0x102),
+        "reset with H3_INTERNAL_ERROR: {reset:?}"
+    );
+}
+
 const H3_MESSAGE_ERROR: u32 = 0x10e;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
