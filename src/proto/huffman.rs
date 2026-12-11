@@ -400,10 +400,16 @@ pub(super) fn encode(plain: &[u8], out: &mut Vec<u8>) {
         let (code, bits) = CODES[usize::from(byte)];
         acc = acc << bits | u64::from(code);
         held += u32::from(bits);
-        while held >= 8 {
-            held -= 8;
-            out.push((acc >> held) as u8);
+        // At most 31 bits were pending and a code adds at most 30, so the
+        // accumulator always has room and one word suffices to drain it.
+        if held >= 32 {
+            held -= 32;
+            out.extend_from_slice(&((acc >> held) as u32).to_be_bytes());
         }
+    }
+    while held >= 8 {
+        held -= 8;
+        out.push((acc >> held) as u8);
     }
     if held > 0 {
         let pad = 8 - held;
