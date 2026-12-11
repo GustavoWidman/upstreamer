@@ -1,6 +1,10 @@
 //! Per-core buffer pools. Two size classes: 16 KiB (heads, small bodies) and 64 KiB (bulk
 //! relays, file reads). A buffer is taken when IO starts and returned when the connection goes
 //! idle, so memory follows active requests, not open connections.
+//!
+//! A large buffer can also be lent filled: all of its bytes initialised, for code that writes
+//! through a `&mut [u8]`, such as an AEAD sealing out of place. A filled buffer goes back
+//! filled, so it is zeroed once, when it first leaves the pool filled, not on every loan.
 
 use bytes::BytesMut;
 use std::cell::RefCell;
@@ -15,7 +19,23 @@ const KEEP_LARGE: usize = 64;
 #[derive(Default)]
 pub(crate) struct BufPool {
     small: RefCell<Vec<BytesMut>>,
-    large: RefCell<Vec<BytesMut>>,
+    large: RefCell<Large>,
+}
+
+/// The free large buffers, in two states that share [`KEEP_LARGE`].
+#[derive(Default)]
+struct Large {
+    cleared: Vec<BytesMut>,
+    /// Buffers whose `LARGE` bytes are all initialised (`len() == LARGE`). A cleared loan
+    /// never takes one: clearing loses the record that its bytes are initialised, so a buffer
+    /// passed back and forth between the two kinds of loan would be zeroed on every round.
+    filled: Vec<BytesMut>,
+}
+
+impl Large {
+    fn len(&self) -> usize {
+        self.cleared.len() + self.filled.len()
+    }
 }
 
 impl BufPool {
@@ -28,8 +48,35 @@ impl BufPool {
     pub fn take_large(&self) -> BytesMut {
         self.large
             .borrow_mut()
+            .cleared
             .pop()
             .unwrap_or_else(|| BytesMut::with_capacity(LARGE))
+    }
+    /// A large buffer of `LARGE` initialised bytes, whose contents are unspecified. Taken from
+    /// the filled ones first; a cleared one is zeroed. Give it back with
+    /// [`BufPool::put_filled`] to keep it initialised.
+    pub fn take_filled(&self) -> BytesMut {
+        let mut large = self.large.borrow_mut();
+        if let Some(buf) = large.filled.pop() {
+            return buf;
+        }
+        let mut buf = large
+            .cleared
+            .pop()
+            .unwrap_or_else(|| BytesMut::with_capacity(LARGE));
+        buf.resize(LARGE, 0);
+        buf
+    }
+    /// Keeps a buffer from [`BufPool::take_filled`] filled, unless the large buffers are at
+    /// their cap. One whose length changed goes to [`BufPool::put`].
+    pub fn put_filled(&self, buf: BytesMut) {
+        if buf.len() != LARGE {
+            return self.put(buf);
+        }
+        let mut large = self.large.borrow_mut();
+        if large.len() < KEEP_LARGE {
+            large.filled.push(buf);
+        }
     }
     /// Keeps the buffer if it is uniquely owned and of a pool size (cleared); drops it
     /// otherwise. Caps each free list so a burst does not pin memory.
@@ -47,14 +94,22 @@ impl BufPool {
         if buf.capacity() > SMALL {
             let _ = buf.try_reclaim(LARGE);
         }
-        let (list, keep) = match buf.capacity() {
-            c if c < LARGE => (&self.small, KEEP_SMALL),
-            c if c <= 2 * LARGE => (&self.large, KEEP_LARGE),
-            _ => return,
-        };
-        let mut list = list.borrow_mut();
-        if list.len() < keep {
-            list.push(buf);
+        match buf.capacity() {
+            c if c < LARGE => {
+                let mut small = self.small.borrow_mut();
+                if small.len() < KEEP_SMALL {
+                    small.push(buf);
+                }
+            }
+            c if c <= 2 * LARGE => {
+                let mut large = self.large.borrow_mut();
+                // At the cap, a cleared buffer displaces a filled one: a filled loan can zero
+                // a cleared buffer, but a cleared loan does not take a filled one.
+                if large.len() < KEEP_LARGE || large.filled.pop().is_some() {
+                    large.cleared.push(buf);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -128,7 +183,48 @@ mod tests {
         pool.put(BytesMut::with_capacity(100));
         pool.put(BytesMut::with_capacity(10 * LARGE));
         assert!(pool.small.borrow().is_empty());
-        assert!(pool.large.borrow().is_empty());
+        assert_eq!(pool.large.borrow().len(), 0);
+    }
+
+    #[test]
+    fn filled_buffers_stay_filled_and_share_the_large_cap() {
+        let pool = BufPool::default();
+        let mut buf = pool.take_filled();
+        assert_eq!(buf.len(), LARGE);
+        buf[0] = 7;
+        let ptr = buf.as_ptr();
+        pool.put_filled(buf);
+        let cleared = pool.take_large();
+        assert_ne!(
+            cleared.as_ptr(),
+            ptr,
+            "a cleared loan leaves the filled buffer alone"
+        );
+        let again = pool.take_filled();
+        assert_eq!(again.as_ptr(), ptr, "the filled buffer comes back");
+        assert_eq!(again[0], 7, "without being zeroed again");
+        pool.put(cleared);
+        pool.put_filled(again);
+
+        let filled: Vec<_> = (0..KEEP_LARGE + 10).map(|_| pool.take_filled()).collect();
+        for b in filled {
+            pool.put_filled(b);
+        }
+        assert_eq!(pool.large.borrow().filled.len(), KEEP_LARGE);
+        assert!(
+            pool.large.borrow().cleared.is_empty(),
+            "the cleared one was zeroed"
+        );
+        let bufs: Vec<_> = (0..10).map(|_| pool.take_large()).collect();
+        for b in bufs {
+            pool.put(b);
+        }
+        assert_eq!(
+            pool.large.borrow().cleared.len(),
+            10,
+            "cleared buffers displace filled ones at the cap"
+        );
+        assert_eq!(pool.large.borrow().filled.len(), KEEP_LARGE - 10);
     }
 
     #[test]
