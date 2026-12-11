@@ -255,11 +255,11 @@ impl Reader {
             let (len, more) = varint(&bytes[at..])?;
             Some((ty, len, at + more))
         };
-        if self.header_len == 0 {
-            if let Some((ty, len, size)) = both(unread) {
-                self.read += size;
-                return Some((ty, len));
-            }
+        if self.header_len == 0
+            && let Some((ty, len, size)) = both(unread)
+        {
+            self.read += size;
+            return Some((ty, len));
         }
         // Two integers of at most eight bytes each: `header` holds any header.
         for &byte in unread {
@@ -351,12 +351,15 @@ mod tests {
         }
     }
 
+    /// A frame's type and the payload read of it.
+    type Read = (u64, Vec<u8>);
+
     /// What a reader makes of a stream that arrives in `reads`, and whether it ends between
     /// two frames: the frames taken whole, and between them the bytes taken in pieces, joined
     /// into one entry. Where one DATA frame ends and the next begins is not told apart.
-    fn read(reads: &[&[u8]]) -> Result<(Vec<(u64, Vec<u8>)>, bool), Stop<&'static str>> {
+    fn read(reads: &[&[u8]]) -> Result<(Vec<Read>, bool), Stop<&'static str>> {
         let mut reader = Reader::new();
-        let mut frames: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut frames: Vec<Read> = Vec::new();
         let mut in_data = false;
         for bytes in reads {
             reader.feed(Bytes::copy_from_slice(bytes));

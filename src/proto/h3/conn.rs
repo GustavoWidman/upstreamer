@@ -402,13 +402,16 @@ async fn instructions<R: RecvStream>(mut recv: Receiving<R>, rest: Bytes, role: 
 mod tests {
     use super::*;
 
-    fn frame(ty: u64, payload: &[u8]) -> (u64, Vec<u8>) {
+    /// A frame a client sends: its type and its payload.
+    type Sent = (u64, Vec<u8>);
+
+    fn frame(ty: u64, payload: &[u8]) -> Sent {
         (ty, payload.to_vec())
     }
 
     /// What the control stream makes of `frames` in order: the code it refuses one with.
     /// Each frame is judged by its type and then, unless skipped, taken.
-    fn refused(frames: &[(u64, Vec<u8>)]) -> Option<Code> {
+    fn refused(frames: &[Sent]) -> Option<Code> {
         let mut control = Control::Opening;
         for (ty, payload) in frames {
             let taken = match control.judge(*ty) {
@@ -427,7 +430,7 @@ mod tests {
         None
     }
 
-    const EMPTY_SETTINGS: (u64, Vec<u8>) = (frame::SETTINGS, Vec::new());
+    const EMPTY_SETTINGS: Sent = (frame::SETTINGS, Vec::new());
 
     /// RFC 9114 section 6.2.1: SETTINGS first, and section 7.2.4: once.
     #[test]
@@ -591,7 +594,7 @@ mod tests {
             ]),
             None
         );
-        let cases: &[(&[(u64, Vec<u8>)], Code, &str)] = &[
+        let cases: &[(&[Sent], Code, &str)] = &[
             (
                 &[frame(frame::CANCEL_PUSH, &[1])],
                 Code::IdError,

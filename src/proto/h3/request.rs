@@ -86,8 +86,8 @@ struct Scratch {
     cookies: Vec<u8>,
 }
 
-/// What a thread keeps of each scratch buffer once a section is decoded: a larger one, grown
-/// for a large head, is freed.
+/// What a thread keeps of each scratch buffer once a section is decoded: one grown for a
+/// large head is cut back to this.
 const SCRATCH_KEEP: usize = 4096;
 
 thread_local! {
@@ -102,9 +102,8 @@ fn with_scratch<T>(work: impl FnOnce(&mut Scratch) -> T) -> T {
             &mut scratch.stage,
             &mut scratch.cookies,
         ] {
-            if buffer.capacity() > SCRATCH_KEEP {
-                *buffer = Vec::new();
-            }
+            buffer.clear();
+            buffer.shrink_to(SCRATCH_KEEP);
         }
         done
     })
