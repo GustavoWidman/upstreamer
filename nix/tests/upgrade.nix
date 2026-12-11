@@ -1,7 +1,8 @@
 # What a NixOS switch does to the proxy and to its clients. `server` runs upstreamer in front of
-# a backend; `client` loads it over HTTP/1.1, HTTP/2 and HTTP/3 while the server switches to a
-# specialisation:
-# - `upgraded` changes nothing but the package, so the running proxy hands over to the new one;
+# a backend; `client` loads it over HTTP/1.1, HTTP/2 and HTTP/3 and keeps a WebSocket open
+# while the server switches to a specialisation:
+# - `upgraded` changes nothing but the package, so the running proxy hands over to the new one,
+#   the WebSocket with it;
 # - `config` changes nothing but the config, so the proxy reloads in its process;
 # - `unit` changes the unit, so systemd restarts it, with the listening sockets kept in its
 #   file descriptor store;
@@ -162,6 +163,7 @@ in
           "upgraded": "${program nodes.server.specialisation.upgraded.configuration}",
       }
 
+      TUNNEL = "a tunnel, one connection"
       # Clients that run until told to stop, and the outcome each counts as a success.
       PROBES = {
           "connect to 80": ("connect ${host} 80", "connected"),
@@ -172,6 +174,7 @@ in
           "h2, one connection": (f"batch --http2 {url}/v {ca}", "200"),
           "h3, a connection per request": (f"get --http3-only {url}/v {ca}", "200"),
           "h3, one connection": (f"batch --http3-only {url}/v {ca}", "200"),
+          TUNNEL: (f"tunnel {url}/ws {ca}", "echoed"),
       }
       # h2load's flags, and the protocol its requests have in the access log.
       H2LOAD = {
@@ -182,7 +185,12 @@ in
       # The clients that speak HTTP/3: what they see is reported, not asserted.
       QUIC = ["h3, a connection per request", "h3, one connection", "h2load h3"]
       # The clients whose connection outlives a request: a stop closes it under them.
-      KEPT = ["h1, one connection", "h2, one connection", "h3, one connection"]
+      KEPT = [
+          "h1, one connection",
+          "h2, one connection",
+          "h3, one connection",
+          TUNNEL,
+      ]
       # The probes each load runs, by its tag.
       started = {}
 
@@ -382,6 +390,11 @@ in
                   f"a request on a connection kept from before the switch: {late}"
               )
               assert_nothing_failed(seen, states)
+              # The WebSocket opened before the switch moved to the new process, which logged
+              # it when its client left.
+              tunnels = server.succeed(f"grep -F '\"target\":\"/ws\"' {access_log}")
+              print(f"package: the tunnel's line: {tunnels}")
+              assert tunnels.count("\n") == 1 and '"status":101' in tunnels, tunnels
 
       if seamless:
           with subtest("stopping the unit during a handover stops both processes"):
@@ -439,7 +452,9 @@ in
               assert unit("ActiveState") == "active" and unit("MainPID") == pid
 
           with subtest("a switch that changes the unit restarts it, with nothing refused"):
-              start_load("unit")
+              # A stop keeps a tunnel until the shutdown deadline, for longer than the
+              # clients it leaves waiting for the next process give an answer.
+              start_load("unit", probes=[name for name in PROBES if name != TUNNEL])
               time.sleep(4)
               switch("unit")
               restarted = unit("MainPID")
