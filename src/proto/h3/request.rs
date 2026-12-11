@@ -7,10 +7,11 @@
 use super::conn::Shared;
 use super::frame::{self, Frame, Frames, Stop, Take, encode_varint, put_varint};
 use super::quic::{Code, Gone, Quic, Receiving, Sending};
-use crate::msg::{Fields, Known, Method, RequestHead, Status, Version};
+use crate::msg::{Fields, Known, Method, RequestHead, ResponseHead, Status, Version};
 use crate::proto::head::{self, HeadBuilder, Limits, Verdict, Wire};
 use crate::proto::qpack::{self, Section, Undecodable};
 use bytes::Bytes;
+use smallvec::SmallVec;
 use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
@@ -457,6 +458,65 @@ enum Data {
     Declared(u64),
 }
 
+/// The parts of a proxied response that determine its HEADERS and DATA frame headers.
+/// Only short representation metadata is kept. A response with cookies or an
+/// unrecognised field goes through the encoder each time.
+#[derive(PartialEq, Eq)]
+struct HeadKey {
+    status: Status,
+    length: Option<u64>,
+    fields: SmallVec<[u8; 128]>,
+}
+
+impl HeadKey {
+    fn new(head: &ResponseHead, length: Option<u64>) -> Option<Self> {
+        let mut fields = SmallVec::<[u8; 128]>::new();
+        for (_, value, tag) in head.fields.live() {
+            match tag {
+                Known::ContentLength => continue,
+                Known::ContentType
+                | Known::Date
+                | Known::Server
+                | Known::ContentEncoding
+                | Known::CacheControl
+                | Known::Vary
+                | Known::StrictTransportSecurity => {}
+                _ => return None,
+            }
+            if fields.len() + 2 + value.len() > fields.inline_size() {
+                return None;
+            }
+            fields.extend_from_slice(&[tag as u8, value.len() as u8]);
+            fields.extend_from_slice(value);
+        }
+        Some(Self {
+            status: head.status,
+            length,
+            fields,
+        })
+    }
+}
+
+/// A field section uses only the static table, so it is also valid on another
+/// connection. That connection's field section limit still applies.
+struct LastHead {
+    key: HeadKey,
+    size: u64,
+    frame: Bytes,
+}
+
+impl LastHead {
+    fn get(&self, key: &HeadKey, limit: u64) -> Option<Result<Bytes, Unsent>> {
+        (self.key == *key).then(|| {
+            if self.size > limit {
+                Err(Unsent::HeadTooLarge)
+            } else {
+                Ok(self.frame.clone())
+            }
+        })
+    }
+}
+
 /// The sending side of a request stream: the response. Dropped before
 /// [`finish`](Outgoing::finish), it resets the stream.
 pub(crate) struct Outgoing<Q: Quic> {
@@ -472,7 +532,7 @@ impl<Q: Quic> Outgoing<Q> {
         status: Status,
         fields: impl FnOnce(&mut Section<'_>),
     ) -> Result<(), Unsent> {
-        let frame = self.headers(status, fields, None)?;
+        let (frame, _) = self.headers(status, fields, None)?;
         Ok(self.send.write(frame).await?)
     }
 
@@ -485,7 +545,45 @@ impl<Q: Quic> Outgoing<Q> {
         fields: impl FnOnce(&mut Section<'_>),
         body: Option<u64>,
     ) -> Result<(), Unsent> {
-        let frame = self.headers(status, fields, body.filter(|&len| len > 0))?;
+        let (frame, _) = self.headers(status, fields, body.filter(|&len| len > 0))?;
+        self.write_head(frame, body).await
+    }
+
+    /// A proxied response whose body length is also the length stated on the wire.
+    /// Reuse the last frame when all its fields repeat, including the origin's Date.
+    pub fn proxied_frame(
+        &self,
+        head: &ResponseHead,
+        fields: impl FnOnce(&mut Section<'_>),
+        body: Option<u64>,
+    ) -> Result<Bytes, Unsent> {
+        thread_local! {
+            static LAST: RefCell<Option<LastHead>> = const { RefCell::new(None) };
+        }
+        let data = body.filter(|&n| n > 0);
+        let Some(key) = HeadKey::new(head, body) else {
+            return self
+                .headers(head.status, fields, data)
+                .map(|(frame, _)| frame);
+        };
+        LAST.with_borrow_mut(|last| {
+            if let Some(found) = last
+                .as_ref()
+                .and_then(|h| h.get(&key, self.shared.max_field_section()))
+            {
+                return found;
+            }
+            let (frame, size) = self.headers(head.status, fields, data)?;
+            *last = Some(LastHead {
+                key,
+                size,
+                frame: frame.clone(),
+            });
+            Ok(frame)
+        })
+    }
+
+    pub async fn write_head(&mut self, frame: Bytes, body: Option<u64>) -> Result<(), Unsent> {
         if let Some(len) = body {
             self.data = Data::Declared(len);
         }
@@ -498,7 +596,7 @@ impl<Q: Quic> Outgoing<Q> {
         status: Status,
         fields: impl FnOnce(&mut Section<'_>),
         data: Option<u64>,
-    ) -> Result<Bytes, Unsent> {
+    ) -> Result<(Bytes, u64), Unsent> {
         thread_local! {
             static FRAME: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
         }
@@ -520,7 +618,7 @@ impl<Q: Quic> Outgoing<Q> {
                 put_varint(out, frame::DATA);
                 put_varint(out, data);
             }
-            Ok(Bytes::copy_from_slice(&out[start..]))
+            Ok((Bytes::copy_from_slice(&out[start..]), size))
         })
     }
 
@@ -563,6 +661,43 @@ impl<Q: Quic> Outgoing<Q> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repeated_head_requires_the_same_fields_and_checks_the_peers_limit() {
+        let mut head = ResponseHead::new(Status::OK);
+        head.fields.push(b"content-type", b"text/plain");
+        head.fields.push(b"date", b"Thu, 10 Dec 2026 21:00:00 GMT");
+        let frame = Bytes::from_static(b"frame");
+        let last = LastHead {
+            key: HeadKey::new(&head, Some(12)).unwrap(),
+            size: 180,
+            frame: frame.clone(),
+        };
+        let lookup = |head: &ResponseHead, length, limit| {
+            last.get(&HeadKey::new(head, length).unwrap(), limit)
+        };
+        assert_eq!(lookup(&head, Some(12), 180), Some(Ok(frame)));
+        assert_eq!(
+            lookup(&head, Some(12), 179),
+            Some(Err(Unsent::HeadTooLarge))
+        );
+        assert_eq!(lookup(&head, Some(13), 180), None);
+        assert_eq!(lookup(&head, None, 180), None);
+        head.status = Status::NOT_FOUND;
+        assert_eq!(lookup(&head, Some(12), 180), None);
+        head.status = Status::OK;
+        head.fields.table.swap(0, 1);
+        assert_eq!(lookup(&head, Some(12), 180), None);
+        head.fields.table.swap(0, 1);
+        head.fields
+            .set_known(Known::Date, b"Thu, 10 Dec 2026 21:00:01 GMT");
+        assert_eq!(lookup(&head, Some(12), 180), None);
+        head.fields.push(b"set-cookie", b"a=1");
+        assert!(HeadKey::new(&head, Some(12)).is_none());
+        head.clear(Status::OK);
+        head.fields.push(b"vary", &[b'x'; 128]);
+        assert!(HeadKey::new(&head, Some(12)).is_none());
+    }
 
     #[test]
     fn a_repeated_get_has_its_own_fields_and_obeys_reloaded_limits() {
