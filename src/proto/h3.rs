@@ -35,6 +35,7 @@ use crate::pipeline::{self, Response};
 use crate::plan::{ListenerKey, ServerParams};
 use crate::proxy::timer::Deadline;
 use crate::runtime::Core;
+use bytes::Bytes;
 use quic::Code;
 use request::{Broken, NoHead};
 use std::cell::Cell;
@@ -363,7 +364,18 @@ async fn respond(
             upstream.finish(core);
         }
     } else {
+        // An origin's body is read into its connection's pooled buffer, and each chunk is a
+        // slice of that buffer. quinn holds what it is given until the client acknowledges
+        // it, so a slice would keep the whole buffer out of the pool for that long, and the
+        // origin connection's next read would allocate another: 16 KiB for a response of
+        // 1 KiB. A copy costs the chunk's own length.
+        let copy = matches!(body, Body::Upstream(_));
         while let Some(chunk) = body.next_chunk(core).await.map_err(|e| e.to_string())? {
+            let chunk = if copy {
+                Bytes::copy_from_slice(&chunk)
+            } else {
+                chunk
+            };
             let len = chunk.len() as u64;
             within(&mut stalled, stall, send.data(chunk))
                 .await
@@ -445,6 +457,15 @@ mod tests {
     /// A plan with one TLS site on `addr` (TCP and, with `http3`, UDP) that answers
     /// `hello`, and its certificates: a self-signed one, since the files do not exist.
     fn generation(addr: SocketAddr, http3: bool) -> Arc<Generation> {
+        site(
+            addr,
+            http3,
+            serde_json::json!({ "respond": { "body": "hello" } }),
+        )
+    }
+
+    /// Like [`generation`], with the site's one route `route`.
+    fn site(addr: SocketAddr, http3: bool, route: serde_json::Value) -> Arc<Generation> {
         let plan = plan_from(
             1,
             &serde_json::json!({
@@ -460,7 +481,7 @@ mod tests {
                         "redirectHttp": false,
                         "http3": http3,
                     },
-                    "routes": [{ "respond": { "body": "hello" } }],
+                    "routes": [route],
                 }],
             }),
         );
@@ -629,6 +650,39 @@ mod tests {
         assert!(
             per_request < 200.0,
             "allocations per h3 request: {per_request:.1}"
+        );
+    }
+
+    /// The bytes the core allocates for a proxied response are a few times its length, not
+    /// a buffer of the origin connection's pool each.
+    #[test]
+    fn a_proxied_response_allocates_its_length_and_no_buffer() {
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 1024\r\n\r\n";
+        static BODY: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let response = BODY.get_or_init(|| [RESPONSE, &[b'x'; 1024]].concat());
+        let origin = crate::runtime::testing::origin(response);
+        let addr = free_addr();
+        let route = serde_json::json!({ "proxy": format!("http://{origin}") });
+        let workers = spawn_workers(&[allowed_cpus()[0]], site(addr, true, route)).unwrap();
+        let requests = 1_000;
+        let (before, after) = client_runtime().block_on(async {
+            let mut client = Client::connect(addr).await;
+            for _ in 0..200 {
+                client.get().await;
+            }
+            let before = served(addr.port(), 0).allocated_bytes;
+            for _ in 0..requests {
+                let (status, body) = client.get().await;
+                assert_eq!((status, body.len()), (200, 1024));
+            }
+            (before, served(addr.port(), 0).allocated_bytes)
+        });
+        stop(workers, Instant::now());
+        let per_request = (after - before) / requests;
+        println!("core thread bytes allocated per proxied h3 request of 1 KiB: {per_request}");
+        assert!(
+            per_request < 8 << 10,
+            "{per_request} bytes allocated per proxied h3 response of 1 KiB"
         );
     }
 
