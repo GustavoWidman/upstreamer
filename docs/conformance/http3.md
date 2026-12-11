@@ -118,7 +118,7 @@ Tests named without a file are in `tests/conformance_h3.rs`. `h3spec:` names a c
 
 ## RFC 9000 and RFC 9001: QUIC as upstreamer configures it
 
-Each core runs one quinn endpoint per QUIC listener on its own `SO_REUSEPORT` UDP socket (`src/net/listen.rs`). Its transport settings: `max_idle_timeout` is `timeouts.keepAlive`, `initial_max_streams_bidi` is `limits.maxStreams`, and the rest are quinn's defaults (`src/proto/h3.rs`, `transport`).
+Each core runs one quinn endpoint per QUIC listener on its own `SO_REUSEPORT` UDP socket (`src/net/listen.rs`). Its transport settings: `max_idle_timeout` is `timeouts.keepAlive`, `initial_max_streams_bidi` is `limits.maxStreams`, `max_datagram_frame_size` is not sent, since nothing reads a DATAGRAM frame (RFC 9221 §3; `the_proxy_offers_no_datagrams`, tests/conformance_h3.rs), and the rest are quinn's defaults (`src/proto/h3.rs`, `transport`).
 
 | Requirement | Level | Status | Evidence |
 |---|---|---|---|

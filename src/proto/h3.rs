@@ -57,7 +57,10 @@ pub(crate) fn transport(server: &ServerParams) -> Arc<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport
         .max_concurrent_bidi_streams(server.max_streams.into())
-        .max_idle_timeout(quinn::IdleTimeout::try_from(server.keep_alive).ok());
+        .max_idle_timeout(quinn::IdleTimeout::try_from(server.keep_alive).ok())
+        // Nothing reads a DATAGRAM frame (RFC 9221), so none is offered: quinn would
+        // otherwise advertise max_datagram_frame_size and buffer what a client sends.
+        .datagram_receive_buffer_size(None);
     Arc::new(transport)
 }
 

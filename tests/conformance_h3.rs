@@ -189,6 +189,31 @@ async fn a_connection_without_packets_closes_after_keep_alive() {
     );
 }
 
+/// RFC 9221 section 3: an endpoint takes DATAGRAM frames only when it advertises
+/// max_datagram_frame_size. Nothing in the proxy reads one, so it advertises none, and a client
+/// may not send any.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_proxy_offers_no_datagrams() {
+    let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]), json!({}));
+    let quic = client(false)
+        .connect(port.addr, HOST)
+        .unwrap()
+        .await
+        .unwrap();
+    assert_eq!(
+        quic.max_datagram_size(),
+        None,
+        "the proxy advertised max_datagram_frame_size"
+    );
+    assert!(
+        matches!(
+            quic.send_datagram(Bytes::from_static(b"x")),
+            Err(quinn::SendDatagramError::UnsupportedByPeer)
+        ),
+        "a datagram may be sent to the proxy"
+    );
+}
+
 /// The slow read over HTTP/3 (CWE-400): a client asks for a response larger than the credit
 /// it gives the stream, reads none of it, and keeps the connection from idling out with
 /// PINGs. The response waits on the client with its origin connection, so the stream is reset
