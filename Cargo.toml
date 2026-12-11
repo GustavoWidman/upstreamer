@@ -22,13 +22,10 @@ bytes = "1.12"
 smallvec = { version = "1.16", features = ["union", "const_generics"] }
 memchr = "2.8"
 
-# HTTP/3 downstream, adapted into the same heads and pipeline (HTTP/2 is our own).
-http = "1.5"
+# QUIC, under an HTTP/3 layer of our own (src/proto/h3), as HTTP/1.1 and HTTP/2 are.
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 # For `InvalidCid`, which a connection ID generator returns and quinn does not re-export.
 quinn-proto = { version = "0.11.19", default-features = false }
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
 
 # TLS: rustls on aws-lc-rs; certificates from PEM files, a self-signed stand-in per name
 # while a pair is missing.
@@ -69,8 +66,11 @@ kubernetes = ["dep:saphyr"]
 proptest = "1.12"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 tempfile = "3.27"
-# The HTTP/2 client of the end-to-end tests.
+# The HTTP/2 and HTTP/3 clients of the end-to-end tests, and the request types they take.
 h2 = "0.4.20"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
+http = "1.5"
 # examples/bench-backend.rs
 hyper = { version = "1.12", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
@@ -103,50 +103,6 @@ panic = "abort"
 debug = "line-tables-only"
 
 [patch.crates-io]
-# vendor/h3 is the h3 release in the lockfile with fixes upstream has not released:
-#
-# - hyperium/h3#366, not merged upstream: 0.0.8 holds a frame other than DATA whole before it
-#   decodes it, and every read hands the client more flow-control credit, so a frame declared
-#   longer than the client sends grows the proxy's memory without end. The copy refuses such a
-#   frame from its declared length and discards an unknown one as it arrives. It also bounds a
-#   request's HEADERS frame by the field section limit and answers a longer one with 431, where
-#   #366 allows at least 1 MiB and resets the stream, and copies a frame that arrives in pieces
-#   out of the packets it came in.
-# - `RequestResolver::poll_head` and `into_stream`, which src/proto/h3.rs uses to bound the wait
-#   for a request head by the header timeout.
-# - `RequestStream::send_field_section`, which sends a response head src/proto/qpack.rs has
-#   encoded. 0.0.8 only takes an `http::Response`, and builds each of its fields on the heap
-#   more than once on the way to QPACK.
-# - A stream that ends inside a DATA frame closes the connection with H3_FRAME_ERROR, where
-#   0.0.8 can take the bytes that came as the whole body (hyperium/h3#386, open).
-# - A request with a repeated pseudo-header, a pseudo-header after a regular field, or two Host
-#   fields is malformed, where 0.0.8 keeps the last value or ignores the order (hyperium/h3#359
-#   and #395, merged).
-# - A push stream a client opens, a CANCEL_PUSH, a MAX_PUSH_ID below an earlier one, and bytes
-#   after a CANCEL_PUSH, GOAWAY or MAX_PUSH_ID frame's identifier close the connection, where
-#   0.0.8 drops or ignores them (the last from hyperium/h3#393, merged).
-# - A SETTINGS frame that ends inside a setting closes the connection with H3_FRAME_ERROR, and a
-#   frame of the control stream on a request stream with H3_FRAME_UNEXPECTED before its payload
-#   is read, where 0.0.8 closes them with H3_SETTINGS_ERROR or H3_FRAME_ERROR.
-# - The peer's QPACK encoder and decoder streams are read as their data comes: the end of either
-#   closes the connection with H3_CLOSED_CRITICAL_STREAM, and an instruction a table of capacity
-#   0 cannot take with QPACK_ENCODER_STREAM_ERROR or QPACK_DECODER_STREAM_ERROR, where 0.0.8
-#   never reads them (hyperium/h3#391, open, reads them for their end alone).
-#
-# Drop the copy once a release carries them all, gives a way to wait for a head that a timeout
-# can cut off and takes a field section already encoded.
-h3 = { path = "vendor/h3" }
-# vendor/h3-quinn is the h3-quinn release in the lockfile with two fixes:
-#
-# - hyperium/h3#331, merged upstream and not yet released: 0.0.10 panics when a request stream
-#   is stopped while a read on it is in flight, which a client can cause at will, and a panic
-#   aborts this binary.
-# - Such a stop goes out at once and with the code asked for, where #331 sends it only when the
-#   read hands the stream back, and quinn stops a stream dropped first with code 0 instead of
-#   the H3_NO_ERROR RFC 9114 section 4.1 asks for.
-#
-# Drop the copy for the first release that carries both.
-h3-quinn = { path = "vendor/h3-quinn" }
 # quinn-proto builds from quinn's 0.11.x branch, at the commit that merged quinn-rs/quinn#3105.
 # 0.11.19 decodes every PADDING byte as a frame of its own: some 1,300 turns of the frame loop
 # for a packet padded to the datagram size, as every Initial packet is and as h2load pads every

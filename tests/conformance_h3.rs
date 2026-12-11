@@ -352,7 +352,7 @@ async fn a_connect_request_is_not_implemented() {
         .await
         .unwrap();
     // RFC 9114 section 4.4: :method CONNECT and :authority alone, QPACK-encoded from the static
-    // table (RFC 9204 appendix A). The h3 client cannot send it: it adds :scheme and :path.
+    // table (RFC 9204 appendix A).
     let authority = format!("{HOST}:{}", port.addr.port());
     let mut block = vec![0, 0, 0xc0 | 15, 0x50, authority.len() as u8];
     block.extend_from_slice(authority.as_bytes());

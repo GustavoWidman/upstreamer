@@ -14,7 +14,6 @@
         ../src
         ../benches
         ../examples/bench-backend.rs
-        ../vendor
       ];
 
       args = {
@@ -76,17 +75,6 @@
               cargoLock = depsLock;
               cleanCargoTomlFilter =
                 path: lib.concatStringsSep "." path != "package.version" && craneLib.filters.cargoTomlDefault path;
-              # A dependency carried under vendor/ is a dependency like any other: it builds
-              # here, whole and at its own version.
-              extraDummyScript = ''
-                rm -rf $out/vendor
-                cp --recursive --no-preserve=mode ${
-                  lib.fileset.toSource {
-                    root = ../vendor;
-                    fileset = ../vendor;
-                  }
-                } $out/vendor
-              '';
             };
             cargoVendorDir = craneLib.vendorCargoDeps { inherit (args) src; };
           }
