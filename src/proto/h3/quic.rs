@@ -40,8 +40,9 @@ pub(crate) struct Gone;
 
 /// The receiving side of a stream.
 pub(crate) trait RecvStream {
-    /// The next bytes of the stream, in order, once some arrive; `None` at its end.
-    async fn read(&mut self) -> Result<Option<Bytes>, Gone>;
+    /// Up to two chunks in order, once any arrive. The second may be empty.
+    /// Returns `None` at the end of the stream.
+    async fn read(&mut self) -> Result<Option<[Bytes; 2]>, Gone>;
     /// Asks the peer to send no more (STOP_SENDING, RFC 9000 section 3.5) and gives up what
     /// has arrived unread.
     fn stop(&mut self, code: Code);
@@ -81,9 +82,13 @@ pub(crate) trait Quic: 'static {
 }
 
 impl RecvStream for quinn::RecvStream {
-    async fn read(&mut self) -> Result<Option<Bytes>, Gone> {
-        match self.read_chunk(usize::MAX, true).await {
-            Ok(chunk) => Ok(chunk.map(|chunk| chunk.bytes)),
+    async fn read(&mut self) -> Result<Option<[Bytes; 2]>, Gone> {
+        // With room past the first chunk Quinn can see its FIN, too. A head
+        // that ends the request then takes just one connection lock.
+        let mut chunks = [Bytes::new(), Bytes::new()];
+        match self.read_chunks(&mut chunks).await {
+            Ok(Some(_)) => Ok(Some(chunks)),
+            Ok(None) => Ok(None),
             Err(_) => Err(Gone),
         }
     }
@@ -148,22 +153,37 @@ impl Quic for quinn::Connection {
 /// and 0 is none of HTTP/3's (RFC 9114 section 8.1).
 pub(crate) struct Receiving<R: RecvStream> {
     recv: R,
+    next: Bytes,
     /// The stream ended, or was reset or stopped: nothing is left to stop.
     over: bool,
 }
 
 impl<R: RecvStream> Receiving<R> {
     pub fn new(recv: R) -> Receiving<R> {
-        Receiving { recv, over: false }
+        Receiving {
+            recv,
+            next: Bytes::new(),
+            over: false,
+        }
     }
 
     pub async fn read(&mut self) -> Result<Option<Bytes>, Gone> {
         if self.over {
             return Err(Gone);
         }
-        let read = self.recv.read().await;
-        self.over = !matches!(read, Ok(Some(_)));
-        read
+        if !self.next.is_empty() {
+            return Ok(Some(std::mem::take(&mut self.next)));
+        }
+        match self.recv.read().await {
+            Ok(Some([first, next])) => {
+                self.next = next;
+                Ok(Some(first))
+            }
+            end => {
+                self.over = true;
+                end.map(|_| None)
+            }
+        }
     }
 
     /// Stops the stream with `code`, unless it is over.

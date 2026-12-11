@@ -606,8 +606,11 @@ mod tests {
     struct Opening(Option<Bytes>);
 
     impl RecvStream for Opening {
-        async fn read(&mut self) -> Result<Option<Bytes>, Gone> {
-            self.0.take().map(Some).ok_or(Gone)
+        async fn read(&mut self) -> Result<Option<[Bytes; 2]>, Gone> {
+            self.0
+                .take()
+                .map(|bytes| Some([bytes, Bytes::new()]))
+                .ok_or(Gone)
         }
 
         fn stop(&mut self, _: Code) {}

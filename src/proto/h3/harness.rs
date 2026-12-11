@@ -120,9 +120,9 @@ struct Recv {
 }
 
 impl RecvStream for Recv {
-    async fn read(&mut self) -> Result<Option<Bytes>, Gone> {
+    async fn read(&mut self) -> Result<Option<[Bytes; 2]>, Gone> {
         if let Some(read) = self.reads.pop_front() {
-            return Ok(Some(read));
+            return Ok(Some([read, self.reads.pop_front().unwrap_or_default()]));
         }
         match self.end {
             End::Fin => Ok(None),
