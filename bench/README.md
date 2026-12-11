@@ -335,7 +335,11 @@ folded, with the five whose own instructions moved most. callgrind adds about tw
 
 Measured on GitHub's x86_64 runners: two builds of one source against each
 other, four repetitions each, eight samples per cell, the spread (largest less
-smallest). Instructions take the larger spread of two such runs.
+smallest). Instructions take the larger spread of two such runs. The two HTTP/3
+rows were measured by re-running CI's counts job on one commit, a pull request
+that leaves the proxy unchanged: base and head are builds of one source, each
+run a pair on a runner of its own, so each run is two samples. `h3` has 12
+samples from six runs, `large-response-h3` eight from four.
 
 | Scenario | instructions | allocations | bytes | syscalls |
 |---|---|---|---|---|
@@ -344,29 +348,30 @@ smallest). Instructions take the larger spread of two such runs.
 | `h1-all` | 23 (0.09%) | 0.00 | 0.0 | 0.00 |
 | `h2-tls` | 52 (0.17%) | 0.00 | 0.5 | 0.00 |
 | `static-h2` | 86 (0.45%) | 0.00 | 0.1 | 0.00 |
-| `h3` | 3,112 (1.23%) | 0.09 | 4.8 | 0.93 |
+| `h3` | 986 (1.58%) | 0.13 | 5.5 | 0.14 |
 | `tls-handshake` | 8,127 (0.77%) | 0.00 | 0.4 | 0.01 |
 | `large-response` | 55,745 (1.57%) | 0.04 | 9.9 | 10.9 |
-| `large-response-h3` | 101,391 (1.24%) | 65.0 | 4,079 | 3.43 |
+| `large-response-h3` | 201,098 (2.49%) | 38.6 | 7,274 | 2.58 |
 | `large-upload` | 4,487 (0.12%) | 0.02 | 658 | 13.7 |
 
 `idle-tls` held 3,456 bytes in 7 blocks per connection on every run. HTTP/3
 moves with QUIC's timers and acknowledgements, and the 1 MiB bodies with how
 many bytes each read finds, which follows the timing of client, proxy and
-origin. Both at once, in `large-response-h3`, move the allocations too: about
-400 per request, from 366 to 431 on identical binaries.
-`large-response-h3`'s eight samples come from four runs of one pair each, so
-each side was measured on four runners. The two builds were the same size to the
-byte.
+origin. A 1 KiB response over HTTP/3 takes about 7 allocations and 62,000
+instructions per request, which held within 0.13 allocations and 1.6%. Both at once,
+in `large-response-h3`, move the allocations: about 300 per request, from 304 to
+342 on identical binaries.
 
 The comment marks a change with ⚠️ when it exceeds twice its cell's spread
 and the metric's floor: 20 instructions, half an allocation, 16 bytes, half a
 syscall, 4 KiB of binary. One more heap allocation per request therefore shows
 in every scenario but `large-response-h3`; one more syscall shows everywhere
-but HTTP/3 and the 1 MiB bodies. The syscalls of the 1 MiB bodies over TLS are
+but the 1 MiB bodies. The syscalls of the 1 MiB bodies over TLS are
 shown and never flagged: between two
 runners, identical binaries moved `large-upload` from 119 to 193 syscalls per
 request, far beyond the spread four repetitions on one pair of runners gave.
+Over HTTP/3 the same bodies took 147 to 150 syscalls on four runners, which
+`large-response-h3` flags against its spread.
 `NOISE` in `harness/counts.py` holds the spreads and `UNFLAGGED` the metrics
 left out; `bench counts --reps 4` with two builds of one source as base and
 head prints the spreads again.
