@@ -214,6 +214,10 @@ impl Quic for Client {
             self.closing.notify_waiters();
         }
     }
+
+    fn is_closed(&self) -> bool {
+        self.closed.get()
+    }
 }
 
 /// The streams of an input in the order their first records come.

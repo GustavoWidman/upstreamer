@@ -174,11 +174,14 @@ pub(super) struct Shared<Q: Quic> {
 }
 
 impl<Q: Quic> Shared<Q> {
-    /// Closes the connection for a connection error (RFC 9114 section 8).
+    /// Closes the connection for a connection error (RFC 9114 section 8). A connection
+    /// closed already, by either side or by its idle timeout, is past faults: its streams
+    /// read as gone because it is, and record nothing.
     pub fn fail(&self, code: Code) {
-        if self.fault.get().is_none() {
-            self.fault.set(Some(code));
+        if self.quic.is_closed() {
+            return;
         }
+        self.fault.set(Some(code));
         self.quic.close(code);
     }
 
@@ -575,6 +578,110 @@ mod tests {
             refused(&[EMPTY_SETTINGS, frame(frame::GOAWAY, &long)]),
             Some(Code::ExcessiveLoad)
         );
+    }
+
+    /// A connection whose client opens its control stream, sends SETTINGS on it, and then
+    /// is gone: with `lost`, the whole connection, closed by the client or by its idle
+    /// timeout; otherwise the control stream alone, reset while the connection stays.
+    struct Ending {
+        lost: bool,
+        control: Cell<bool>,
+        closed: Rc<Cell<Option<Code>>>,
+    }
+
+    /// The client's control stream: its bytes in one read, then gone.
+    struct Opening(Option<Bytes>);
+
+    impl RecvStream for Opening {
+        async fn read(&mut self) -> Result<Option<Bytes>, Gone> {
+            self.0.take().map(Some).ok_or(Gone)
+        }
+
+        fn stop(&mut self, _: Code) {}
+    }
+
+    struct Sink;
+
+    impl SendStream for Sink {
+        async fn write(&mut self, _: Bytes) -> Result<(), Gone> {
+            Ok(())
+        }
+
+        fn finish(&mut self) -> Result<(), Gone> {
+            Ok(())
+        }
+
+        fn reset(&mut self, _: Code) {}
+    }
+
+    impl Quic for Ending {
+        type RecvStream = Opening;
+        type SendStream = Sink;
+
+        async fn accept_bi(&self) -> Result<(Sink, Opening), Gone> {
+            std::future::pending().await
+        }
+
+        async fn accept_uni(&self) -> Result<Opening, Gone> {
+            if self.control.replace(false) {
+                Ok(Opening(Some(Bytes::from_static(&[
+                    CONTROL_STREAM as u8,
+                    frame::SETTINGS as u8,
+                    0,
+                ]))))
+            } else {
+                std::future::pending().await
+            }
+        }
+
+        async fn open_uni(&self) -> Result<Sink, Gone> {
+            Ok(Sink)
+        }
+
+        fn close(&self, code: Code) {
+            if self.closed.get().is_none() {
+                self.closed.set(Some(code));
+            }
+        }
+
+        fn is_closed(&self) -> bool {
+            self.lost || self.closed.get().is_some()
+        }
+    }
+
+    /// RFC 9114 section 6.2.1: the client's control stream closing is a connection error of
+    /// type H3_CLOSED_CRITICAL_STREAM. Its reading also ends when the whole connection does,
+    /// which is no fault of the stream's.
+    #[test]
+    fn a_control_stream_gone_with_its_connection_is_no_fault() {
+        let fault = |lost: bool| {
+            let closed = Rc::new(Cell::new(None));
+            let quic = Ending {
+                lost,
+                control: Cell::new(true),
+                closed: closed.clone(),
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let tasks = tokio::task::LocalSet::new();
+            rt.block_on(tasks.run_until(async {
+                let conn = Connection::open(quic, 1024).await.unwrap();
+                for _ in 0..16 {
+                    tokio::task::yield_now().await;
+                }
+                (conn.fault(), closed.get())
+            }))
+        };
+        assert_eq!(
+            fault(false),
+            (
+                Some(Code::ClosedCriticalStream),
+                Some(Code::ClosedCriticalStream)
+            ),
+            "the control stream reset"
+        );
+        assert_eq!(fault(true), (None, None), "the connection lost");
     }
 
     /// Sections 5.2, 7.2.3, 7.2.6 and 7.2.7: what the frames that carry an identifier may
