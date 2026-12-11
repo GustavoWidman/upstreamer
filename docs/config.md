@@ -99,7 +99,7 @@ to have an address.
 
 | key | default | meaning |
 |---|---|---|
-| `maxHeadBytes` | 32 KiB | the largest request head (at most 768 KiB over HTTP/3) |
+| `maxHeadBytes` | 32 KiB | the largest request head |
 | `maxHeaderFields` | 100 | the most header fields in a request (at most 256) |
 | `maxStreams` | 128 | requests a client may have open at once on one HTTP/2 or HTTP/3 connection |
 

@@ -562,7 +562,7 @@ async fn a_frame_out_of_place_is_refused_for_its_type_however_long() {
     const MISSING_SETTINGS: u32 = 0x10a;
     let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]), json!({}));
     // Declared longer than the 32 KiB a request stream holds (limits.maxHeadBytes) and the
-    // 1 MiB the control stream holds.
+    // 1024 bytes the control stream holds.
     let long = |ty: u64| {
         let mut frame = Vec::new();
         varint(ty, &mut frame);
