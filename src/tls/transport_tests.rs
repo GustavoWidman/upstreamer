@@ -1182,6 +1182,9 @@ fn echoed_requests_allocate_nothing_after_warm_up() {
     const MEASURED: usize = 200;
     const REQUEST: &[u8] = b"GET /some/path HTTP/1.1\r\nHost: a.test\r\nUser-Agent: test\r\n\r\n";
     let config = server(&store());
+    // Entered before the client connects: a disruptive section can hold it off for seconds,
+    // and a server that waits for it mid-exchange leaves the client past its read timeout.
+    let _counted = crate::runtime::testing::counted_section();
     let (allocations, ()) = run(
         |addr| {
             let mut tls = Client::new(&[b"http/1.1"]).connect(addr, "a.test");
@@ -1196,10 +1199,8 @@ fn echoed_requests_allocate_nothing_after_warm_up() {
             let (mut io, _) = accepted(sock, config).await;
             let mut buf = BytesMut::with_capacity(16 * 1024);
             let mut before = 0;
-            let mut counted = None;
             for i in 0..WARM + MEASURED {
                 if i == WARM {
-                    counted = Some(crate::runtime::testing::counted_section());
                     before = crate::runtime::testing::thread_allocations();
                 }
                 io.readable().await.unwrap();
@@ -1211,9 +1212,7 @@ fn echoed_requests_allocate_nothing_after_warm_up() {
                     .unwrap();
                 buf.clear();
             }
-            let allocations = crate::runtime::testing::thread_allocations() - before;
-            drop(counted);
-            allocations
+            crate::runtime::testing::thread_allocations() - before
         },
     );
     assert_eq!(allocations, 0, "allocations for {MEASURED} echoed requests");
