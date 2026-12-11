@@ -5,7 +5,7 @@
 //! it without waiting on the encoder stream, and one stream cannot block another (section
 //! 2.1.2). Literals take the Huffman code of HPACK (section 4.1.2) where that is shorter.
 
-use super::h2::huffman;
+use super::huffman;
 use crate::msg::Status;
 use bytes::Bytes;
 use std::cell::RefCell;
