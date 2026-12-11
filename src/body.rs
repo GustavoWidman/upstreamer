@@ -61,19 +61,41 @@ impl Body {
                 }
                 Ok(chunk)
             }
-            Body::Upstream(upstream) => match upstream.next_chunk().await {
-                Ok(Some(chunk)) => Ok(Some(chunk)),
-                end => {
-                    if let Body::Upstream(upstream) = std::mem::replace(self, Body::Empty) {
-                        upstream.finish(core);
-                    }
-                    end
-                }
-            },
+            Body::Upstream(upstream) => {
+                let next = upstream.next_chunk().await;
+                self.upstream_end(core, next)
+            }
             // The compressor reads its input through this function again; the box breaks the
             // cycle in the future's type.
             Body::Encoded(encoded) => Box::pin(encoded.next_chunk(core)).await,
         }
+    }
+
+    /// [`Body::next_chunk`] for a writer that keeps each chunk after the write (h3: quinn holds
+    /// stream data until the client acknowledges it). An origin's chunk is then never a slice
+    /// of the buffer its connection reads into next: see [`UpstreamBody::next_kept`].
+    pub async fn next_kept_chunk(&mut self, core: &Core) -> io::Result<Option<Bytes>> {
+        match self {
+            Body::Upstream(upstream) => {
+                let next = upstream.next_kept(core).await;
+                self.upstream_end(core, next)
+            }
+            _ => self.next_chunk(core).await,
+        }
+    }
+
+    /// Passes on what an upstream body's read gave, finishing the body at its end or failure.
+    fn upstream_end(
+        &mut self,
+        core: &Core,
+        next: io::Result<Option<Bytes>>,
+    ) -> io::Result<Option<Bytes>> {
+        if !matches!(next, Ok(Some(_)))
+            && let Body::Upstream(upstream) = std::mem::replace(self, Body::Empty)
+        {
+            upstream.finish(core);
+        }
+        next
     }
 }
 

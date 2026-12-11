@@ -35,7 +35,6 @@ use crate::pipeline::{self, Response};
 use crate::plan::{ListenerKey, ServerParams};
 use crate::proxy::timer::Deadline;
 use crate::runtime::Core;
-use bytes::Bytes;
 use quic::Code;
 use request::{Broken, NoHead};
 use std::cell::Cell;
@@ -395,18 +394,12 @@ async fn respond(
             upstream.finish(core);
         }
     } else {
-        // An origin's body is read into its connection's pooled buffer, and each chunk is a
-        // slice of that buffer. quinn holds what it is given until the client acknowledges
-        // it, so a slice would keep the whole buffer out of the pool for that long, and the
-        // origin connection's next read would allocate another: 16 KiB for a response of
-        // 1 KiB. A copy costs the chunk's own length.
-        let copy = matches!(body, Body::Upstream(_));
-        while let Some(chunk) = body.next_chunk(core).await.map_err(|e| e.to_string())? {
-            let chunk = if copy {
-                Bytes::copy_from_slice(&chunk)
-            } else {
-                chunk
-            };
+        // quinn holds what it is given until the client acknowledges it.
+        while let Some(chunk) = body
+            .next_kept_chunk(core)
+            .await
+            .map_err(|e| e.to_string())?
+        {
             let len = chunk.len() as u64;
             within(&mut stalled, stall, send.data(chunk))
                 .await
