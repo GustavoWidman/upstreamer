@@ -147,3 +147,9 @@ h3 = { path = "vendor/h3" }
 #
 # Drop the copy for the first release that carries both.
 h3-quinn = { path = "vendor/h3-quinn" }
+# quinn-proto builds from quinn's 0.11.x branch, at the commit that merged quinn-rs/quinn#3105.
+# 0.11.19 decodes every PADDING byte as a frame of its own: some 1,300 turns of the frame loop
+# for a packet padded to the datagram size, as every Initial packet is and as h2load pads every
+# request. The commit consumes the run at once. Return to the crates.io release for the first
+# 0.11 release that carries it.
+quinn-proto = { git = "https://github.com/quinn-rs/quinn", rev = "71e4f567f7c52c4671d59fbd8efc68fb2b9d2030" }
