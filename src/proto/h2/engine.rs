@@ -38,7 +38,8 @@
 use super::frame::{self, Head, Reason};
 use super::hpack::{Decoder, Encoder};
 use super::wake::Ready;
-use crate::msg::{Field, Fields, Known, RequestHead, Status, Version, is_authority};
+use crate::msg::{Field, Fields, Known, RequestHead, Status};
+use crate::proto::head::{self, HeadBuilder, Limits, Verdict, Wire};
 use bytes::Bytes;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
@@ -934,8 +935,17 @@ impl Engine {
                 .stream_error(id, Reason::RefusedStream)
                 .map(Opened::Not);
         }
-        let mut builder =
-            HeadBuilder::new(request, &mut self.stage, &mut self.cookies, self.max_fields);
+        let limits = Limits {
+            fields: self.max_fields,
+            size: MAX_HEADER_LIST,
+        };
+        let mut builder = HeadBuilder::new(
+            request,
+            &mut self.stage,
+            &mut self.cookies,
+            Wire::H2,
+            limits,
+        );
         self.decoder
             .decode(bytes, |name, value| builder.field(name, value))
             .map_err(|_| Reason::Compression)?;
@@ -1011,10 +1021,9 @@ impl Engine {
                 }
                 size += name.len() + value.len() + 32;
                 malformed = size > MAX_HEADER_LIST
-                    || name.is_empty()
-                    || !name.iter().all(|&b| NAME_BYTE[usize::from(b)])
-                    || !clean(value)
-                    || connection_specific(name, value);
+                    || !head::token(name)
+                    || !head::clean(Wire::H2, value)
+                    || head::connection_specific(name, value);
             })
             .map_err(|_| Reason::Compression)?;
         let stream = &mut self.streams[slot as usize];
@@ -1548,311 +1557,6 @@ impl Engine {
     pub fn fail(&mut self, reason: Reason) {
         frame::put_goaway(&mut self.out.buf, self.last_id, reason);
         self.shutdown = Shutdown::Final;
-    }
-}
-
-/// Bytes a field name may hold: token characters (RFC 9110 5.6.2) without the uppercase
-/// letters, which HTTP/2 forbids in names (RFC 9113 8.2.1).
-static NAME_BYTE: [bool; 256] = {
-    let mut table = [false; 256];
-    let mut b = 0;
-    while b < 256 {
-        let c = b as u8;
-        table[b] = c.is_ascii_lowercase()
-            || c.is_ascii_digit()
-            || matches!(
-                c,
-                b'!' | b'#'
-                    | b'$'
-                    | b'%'
-                    | b'&'
-                    | b'\''
-                    | b'*'
-                    | b'+'
-                    | b'-'
-                    | b'.'
-                    | b'^'
-                    | b'_'
-                    | b'`'
-                    | b'|'
-                    | b'~'
-            );
-        b += 1;
-    }
-    table
-};
-
-/// Whether a field value is one HTTP/2 allows: no NUL, CR or LF, and no space or tab at
-/// either end (RFC 9113 8.2.1). Nor any other control byte but a tab, which the HTTP/1.1
-/// parser refuses, since the request is forwarded as HTTP/1.1.
-fn clean(value: &[u8]) -> bool {
-    let padded = |end: Option<&u8>| matches!(end, Some(b' ' | b'\t'));
-    !padded(value.first())
-        && !padded(value.last())
-        && !value.iter().fold(false, |bad, &b| {
-            bad | ((b < 0x20 && b != b'\t') | (b == 0x7f))
-        })
-}
-
-/// Whether a field is one an HTTP/2 message may not carry: connection-specific, or TE with
-/// another value than "trailers" (RFC 9113 8.2.2).
-fn connection_specific(name: &[u8], value: &[u8]) -> bool {
-    match name {
-        b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade" => {
-            true
-        }
-        b"te" => !value.eq_ignore_ascii_case(b"trailers"),
-        _ => false,
-    }
-}
-
-/// What a request's field block amounts to.
-enum Verdict {
-    /// A request for the pipeline, with its declared content-length.
-    Run { length: Option<u64> },
-    /// A request answered with this status without being routed.
-    Respond(Status),
-    /// Malformed (RFC 9113 8.1.1): a stream error.
-    Malformed,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Fate {
-    Accept,
-    Reject(Status),
-    Malformed,
-}
-
-/// Builds a request head from the fields of a block, in the order they are decoded.
-struct HeadBuilder<'a> {
-    request: &'a mut RequestHead,
-    /// Pseudo-header values and the first Host, until the block ends.
-    stage: &'a mut Vec<u8>,
-    /// Cookie fields joined with `; ` into one, as HTTP/1.1 carries them (RFC 9113 8.2.3).
-    cookies: &'a mut Vec<u8>,
-    method: Option<(usize, usize)>,
-    path: Option<(usize, usize)>,
-    authority: Option<(usize, usize)>,
-    host: Option<(usize, usize)>,
-    scheme: bool,
-    /// The request line is set: every pseudo-header has been seen.
-    line: bool,
-    regular: bool,
-    count: u32,
-    max_fields: u32,
-    size: usize,
-    length: Option<u64>,
-    fate: Fate,
-}
-
-impl<'a> HeadBuilder<'a> {
-    fn new(
-        request: &'a mut RequestHead,
-        stage: &'a mut Vec<u8>,
-        cookies: &'a mut Vec<u8>,
-        max_fields: u32,
-    ) -> HeadBuilder<'a> {
-        request.clear();
-        stage.clear();
-        cookies.clear();
-        HeadBuilder {
-            request,
-            stage,
-            cookies,
-            method: None,
-            path: None,
-            authority: None,
-            host: None,
-            scheme: false,
-            line: false,
-            regular: false,
-            count: 0,
-            max_fields,
-            size: 0,
-            length: None,
-            fate: Fate::Accept,
-        }
-    }
-
-    fn reject(&mut self, status: Status) {
-        if self.fate == Fate::Accept {
-            self.fate = Fate::Reject(status);
-        }
-    }
-
-    fn staged(&mut self, value: &[u8]) -> (usize, usize) {
-        let start = self.stage.len();
-        self.stage.extend_from_slice(value);
-        (start, self.stage.len())
-    }
-
-    fn field(&mut self, name: &[u8], value: &[u8]) {
-        // Once the request is refused, the rest of its block is decoded for the table's
-        // sake only: a field costs nothing more, however large the entry it refers to.
-        if self.fate != Fate::Accept {
-            return;
-        }
-        self.size += name.len() + value.len() + 32;
-        if self.size > MAX_HEADER_LIST {
-            return self.reject(Status::HEADER_FIELDS_TOO_LARGE);
-        }
-        if !clean(value) {
-            self.fate = Fate::Malformed;
-            return;
-        }
-        if name.first() == Some(&b':') {
-            return self.pseudo(name, value);
-        }
-        self.regular = true;
-        self.count += 1;
-        if self.count > self.max_fields {
-            return self.reject(Status::HEADER_FIELDS_TOO_LARGE);
-        }
-        if name.is_empty() || !name.iter().all(|&b| NAME_BYTE[usize::from(b)]) {
-            self.fate = Fate::Malformed;
-            return;
-        }
-        if connection_specific(name, value) {
-            self.fate = Fate::Malformed;
-            return;
-        }
-        match name {
-            b"content-length" => {
-                let Some(length) = crate::proto::parse_length(value) else {
-                    self.fate = Fate::Malformed;
-                    return;
-                };
-                match self.length.replace(length) {
-                    None => {}
-                    Some(first) if first == length => return,
-                    Some(_) => {
-                        self.fate = Fate::Malformed;
-                        return;
-                    }
-                }
-            }
-            b"cookie" => {
-                if !self.cookies.is_empty() {
-                    self.cookies.extend_from_slice(b"; ");
-                }
-                self.cookies.extend_from_slice(value);
-                return;
-            }
-            // One Host, naming an authority, as on HTTP/1.1 (RFC 9112 3.2).
-            b"host" if self.host.is_some() || !is_authority(value) => {
-                return self.reject(Status::BAD_REQUEST);
-            }
-            b"host" => self.host = Some(self.staged(value)),
-            _ => {}
-        }
-        if !self.line {
-            self.set_line();
-        }
-        if self.fate == Fate::Accept {
-            self.request.push_field(name, value);
-        }
-    }
-
-    fn pseudo(&mut self, name: &[u8], value: &[u8]) {
-        // Pseudo-headers come before the other fields, each at most once, and a request
-        // has only these four (RFC 9113 8.3).
-        let seen = match name {
-            b":method" => self.method.is_some(),
-            b":path" => self.path.is_some(),
-            b":authority" => self.authority.is_some(),
-            b":scheme" => self.scheme,
-            _ => true,
-        };
-        if self.regular || seen {
-            self.fate = Fate::Malformed;
-            return;
-        }
-        let staged = self.staged(value);
-        match name {
-            b":method" => self.method = Some(staged),
-            b":path" => self.path = Some(staged),
-            b":authority" => self.authority = Some(staged),
-            _ => self.scheme = true,
-        }
-    }
-
-    /// Sets the request line once the pseudo-headers are complete.
-    fn set_line(&mut self) {
-        self.line = true;
-        if self.fate != Fate::Accept {
-            return;
-        }
-        let Some((start, end)) = self.method else {
-            self.fate = Fate::Malformed;
-            return;
-        };
-        let method = &self.stage[start..end];
-        // The method and the path become the request line an HTTP/1.1 origin reads: a
-        // token and a target without a space, like the ones the HTTP/1.1 parser accepts.
-        if method.is_empty() || !method.iter().all(|&b| crate::msg::is_tchar(b)) {
-            self.fate = Fate::Malformed;
-            return;
-        }
-        // CONNECT names the host and port in :authority and has neither scheme nor path
-        // (RFC 9113 8.5). No tunnel is offered: a method not implemented (RFC 9110 9.1).
-        if method == b"CONNECT" {
-            let target = self.authority.is_some_and(|(start, end)| start < end);
-            if !target || self.scheme || self.path.is_some() {
-                self.fate = Fate::Malformed;
-                return;
-            }
-            return self.reject(Status::NOT_IMPLEMENTED);
-        }
-        let path = match self.path {
-            Some((start, end)) if start < end && self.scheme => &self.stage[start..end],
-            _ => {
-                self.fate = Fate::Malformed;
-                return;
-            }
-        };
-        let origin_form = path.first() == Some(&b'/') || path == b"*";
-        let visible = path.iter().all(|b| b.is_ascii_graphic());
-        if !origin_form || !visible || self.request.set_line(method, path, Version::H2).is_err() {
-            self.reject(Status::BAD_REQUEST);
-        }
-    }
-
-    fn finish(mut self) -> Verdict {
-        if !self.line {
-            self.set_line();
-        }
-        match self.fate {
-            Fate::Malformed => return Verdict::Malformed,
-            Fate::Reject(status) => return Verdict::Respond(status),
-            Fate::Accept => {}
-        }
-        if !self.cookies.is_empty() {
-            self.request.push_field(b"cookie", self.cookies);
-        }
-        // The routing host is `:authority`, else Host. A request with neither, or whose
-        // Host names another authority, is refused; without a Host field one is added, so
-        // an HTTP/1.1 origin gets it.
-        let authority = self
-            .authority
-            .filter(|(start, end)| start < end)
-            .map(|(start, end)| &self.stage[start..end]);
-        if authority.is_some_and(|authority| !is_authority(authority)) {
-            return Verdict::Respond(Status::BAD_REQUEST);
-        }
-        let host = self.host.map(|(start, end)| &self.stage[start..end]);
-        match (authority, host) {
-            (Some(authority), Some(host)) if !authority.eq_ignore_ascii_case(host) => {
-                return Verdict::Respond(Status::BAD_REQUEST);
-            }
-            (Some(authority), None) => self.request.push_field(b"host", authority),
-            (None, None) => return Verdict::Respond(Status::BAD_REQUEST),
-            _ => {}
-        }
-        self.request
-            .set_host(authority.or(host).unwrap_or_default());
-        Verdict::Run {
-            length: self.length,
-        }
     }
 }
 
