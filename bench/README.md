@@ -88,6 +88,7 @@ numbers changes; the report never mixes versions.
 | `tls-handshake` | Full TLS 1.3 handshake per request (new connection each time), 64 concurrent | oha (rustls) on load generator plus spare vCPUs |
 | `static-h2` | 1 KiB file from the server's own file server over TLS + HTTP/2 | h2load |
 | `large-response` | 1 MiB response over TLS, keep-alive, 32 connections | wrk / wrk2 |
+| `large-response-h3` | 1 MiB response over HTTP/3, 32 connections | h2load (ngtcp2) |
 | `large-upload` | 1 MiB POST body over TLS, keep-alive, 32 connections | wrk / wrk2 |
 | `idle-tls` | 10,000 TLS keep-alive connections, one request each, held idle; proxy memory | `harness.idle_client` |
 
@@ -305,7 +306,7 @@ land in a run follows its length, not its requests.
 | Scenario | N (cachegrind) | Scenario | N (cachegrind) |
 |---|---|---|---|
 | `h1`, `h1-tls`, `h1-all` | 200 | `tls-handshake` | 50 |
-| `h2-tls`, `static-h2`, `h3` | 200 | `large-response`, `large-upload` | 40 |
+| `h2-tls`, `static-h2`, `h3` | 200 | `large-response`, `large-response-h3`, `large-upload` | 40 |
 | `idle-tls` | 500 connections | | |
 
 aws-lc's CPU jitter entropy source samples the clock until it has jittered
@@ -346,18 +347,24 @@ smallest). Instructions take the larger spread of two such runs.
 | `h3` | 3,112 (1.23%) | 0.09 | 4.8 | 0.93 |
 | `tls-handshake` | 8,127 (0.77%) | 0.00 | 0.4 | 0.01 |
 | `large-response` | 55,745 (1.57%) | 0.04 | 9.9 | 10.9 |
+| `large-response-h3` | 101,391 (1.24%) | 65.0 | 4,079 | 3.43 |
 | `large-upload` | 4,487 (0.12%) | 0.02 | 658 | 13.7 |
 
 `idle-tls` held 3,456 bytes in 7 blocks per connection on every run. HTTP/3
 moves with QUIC's timers and acknowledgements, and the 1 MiB bodies with how
 many bytes each read finds, which follows the timing of client, proxy and
-origin. The two builds were the same size to the byte.
+origin. Both at once, in `large-response-h3`, move the allocations too: about
+400 per request, from 366 to 431 on identical binaries.
+`large-response-h3`'s eight samples come from four runs of one pair each, so
+each side was measured on four runners. The two builds were the same size to the
+byte.
 
 The comment marks a change with ⚠️ when it exceeds twice its cell's spread
 and the metric's floor: 20 instructions, half an allocation, 16 bytes, half a
 syscall, 4 KiB of binary. One more heap allocation per request therefore shows
-in every scenario; one more syscall shows everywhere but `h3` and the 1 MiB
-bodies. The 1 MiB bodies' syscalls are shown and never flagged: between two
+in every scenario but `large-response-h3`; one more syscall shows everywhere
+but HTTP/3 and the 1 MiB bodies. The syscalls of the 1 MiB bodies over TLS are
+shown and never flagged: between two
 runners, identical binaries moved `large-upload` from 119 to 193 syscalls per
 request, far beyond the spread four repetitions on one pair of runners gave.
 `NOISE` in `harness/counts.py` holds the spreads and `UNFLAGGED` the metrics

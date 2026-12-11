@@ -210,6 +210,16 @@ SCENARIOS = {
             connections=32,
         ),
         Scenario(
+            "large-response-h3",
+            1,
+            "HTTP/3 over QUIC, 32 connections, 1 MiB response",
+            Endpoint.TLS,
+            Protocol.H3,
+            f"/bytes/{LARGE}",
+            LARGE,
+            connections=32,
+        ),
+        Scenario(
             "large-upload",
             1,
             "HTTP/1.1 over TLS 1.3, keep-alive, 1 MiB POST body, 2-byte response",
