@@ -921,6 +921,147 @@ async fn a_data_frame_cut_short_by_the_end_of_the_stream_closes_with_h3_frame_er
     );
 }
 
+/// A field line with a literal name of seven bytes or more and a literal value (RFC 9204
+/// section 4.5.6).
+fn literal_line(name: &str, value: &str) -> Vec<u8> {
+    let mut line = vec![0x27, name.len() as u8 - 7];
+    line.extend_from_slice(name.as_bytes());
+    line.push(value.len() as u8);
+    line.extend_from_slice(value.as_bytes());
+    line
+}
+
+/// A POST of `hello` with no content-length, then a HEADERS frame of `trailers`.
+fn post_with_trailers(authority: &str, trailers: &[u8]) -> Vec<u8> {
+    let mut section = get_section(authority, 0);
+    section[2] = 0xc0 | 20;
+    let mut request = frame(0x01, &section);
+    request.extend(frame(0x00, b"hello"));
+    request.extend(frame(0x01, &[&[0, 0][..], trailers].concat()));
+    request
+}
+
+/// RFC 9114 section 4.1: a request may end with trailers. The origin is sent the body
+/// without them, and trailers that are malformed make the request so (section 4.1.2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trailers_are_checked_and_kept_from_the_origin() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let origin = Origin::answering({
+        let seen = seen.clone();
+        move |request| {
+            seen.lock().unwrap().push(request.clone());
+            ok("got it")
+        }
+    });
+    let (_proxy, port) = h3_proxy(json!([{ "proxy": origin.url() }]));
+    let (_endpoint, quic) = quic(port.addr).await;
+    let authority = format!("{HOST}:{}", port.addr.port());
+
+    let request = post_with_trailers(&authority, &literal_line("x-checksum", "abc"));
+    let answered = raw_outcome(&quic, &request).await.expect("answered");
+    let head = &headers_frames(&answered)[0];
+    assert_eq!(head[2], 0xc0 | 25, "`:status 200`: {head:02x?}");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(support::dechunk(&seen[0].body), b"hello");
+        assert_eq!(seen[0].header("x-checksum"), None, "{}", seen[0].head);
+        assert!(!seen[0].body.windows(10).any(|w| w == b"x-checksum"));
+    }
+
+    for (what, trailers) in [
+        ("a name in upper case", literal_line("X-Checksum", "abc")),
+        ("a connection field", literal_line("connection", "close")),
+        // `:path /`, static entry 1.
+        ("a pseudo-header", vec![0xc0 | 1]),
+    ] {
+        assert_eq!(
+            raw_outcome(&quic, &post_with_trailers(&authority, &trailers)).await,
+            Err(h3::error::Code::H3_MESSAGE_ERROR.value()),
+            "{what}"
+        );
+    }
+    let fine = raw_outcome(&quic, &frame(0x01, &get_section(&authority, 0))).await;
+    assert!(fine.is_ok(), "the connection serves on: {fine:?}");
+}
+
+/// RFC 9114 section 4.1: nothing but frames of unknown types follows the trailers. An origin
+/// takes the body, so the proxy reads the request to its end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frame_after_the_trailers_closes_with_h3_frame_unexpected() {
+    let origin = Origin::answering(|_| ok("got it"));
+    let (_proxy, port) = h3_proxy(json!([{ "proxy": origin.url() }]));
+    let authority = format!("{HOST}:{}", port.addr.port());
+    for (what, after) in [
+        ("DATA", frame(0x00, b"late")),
+        ("HEADERS", frame(0x01, &[0, 0])),
+    ] {
+        let (_endpoint, quic) = quic(port.addr).await;
+        let (mut send, _recv) = quic.open_bi().await.unwrap();
+        let mut request = post_with_trailers(&authority, &[]);
+        request.extend(after);
+        send.write_all(&request).await.unwrap();
+        let closed = tokio::time::timeout(support::PATIENCE, quic.closed())
+            .await
+            .expect("the proxy closes the connection");
+        assert!(
+            matches!(&closed, quinn::ConnectionError::ApplicationClosed(c)
+                if u64::from(c.error_code) == 0x105),
+            "{what} after the trailers: {closed}"
+        );
+    }
+    // A frame of an unknown type there is skipped like any other (section 9).
+    let (_endpoint, quic) = quic(port.addr).await;
+    let mut request = post_with_trailers(&authority, &[]);
+    request.extend(frame(0x21, b"ignored"));
+    let fine = raw_outcome(&quic, &request).await;
+    assert!(
+        fine.is_ok(),
+        "an unknown frame after the trailers: {fine:?}"
+    );
+}
+
+/// RFC 9114 section 4.1.1: a stream that ends before it carried a request is reset with
+/// H3_REQUEST_INCOMPLETE, and the connection serves on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_that_ends_before_a_request_is_reset_with_h3_request_incomplete() {
+    let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
+    let (_endpoint, quic) = quic(port.addr).await;
+    for (what, stream) in [
+        ("no bytes", vec![]),
+        ("a frame of an unknown type alone", frame(0x21, b"ignored")),
+    ] {
+        assert_eq!(
+            raw_outcome(&quic, &stream).await,
+            Err(h3::error::Code::H3_REQUEST_INCOMPLETE.value()),
+            "{what}"
+        );
+    }
+    let authority = format!("{HOST}:{}", port.addr.port());
+    let fine = raw_outcome(&quic, &frame(0x01, &get_section(&authority, 0))).await;
+    assert!(fine.is_ok(), "the connection serves on: {fine:?}");
+}
+
+/// RFC 9114 section 7.2.4: "The same setting identifier MUST NOT occur more than once in the
+/// SETTINGS frame", and a frame of more settings than any client sends is refused unread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settings_repeated_or_past_any_use_close_the_connection() {
+    use h3::error::Code;
+    let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
+    // The reserved setting 0x21 twice, with the same value.
+    assert_eq!(
+        closed_with(port.addr, &[&[0x00, 0x04, 0x04, 0x21, 0x00, 0x21, 0x00]]).await,
+        Code::H3_SETTINGS_ERROR.value(),
+        "a setting twice"
+    );
+    // A SETTINGS frame declared 1025 bytes long, none of them sent.
+    assert_eq!(
+        closed_with(port.addr, &[&[0x00, 0x04, 0x44, 0x01]]).await,
+        Code::H3_EXCESSIVE_LOAD.value(),
+        "SETTINGS longer than 64 settings take"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn events_arrive_one_by_one() {
     let (got_first, first_seen) = mpsc::channel::<()>();
