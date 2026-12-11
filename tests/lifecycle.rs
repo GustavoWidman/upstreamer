@@ -480,8 +480,11 @@ fn sigterm_cuts_what_is_still_running_at_the_shutdown_deadline_and_exits_0() {
     }
 }
 
-#[test]
-fn a_tls_handshake_under_way_when_sigterm_arrives_gets_its_request_answered() {
+/// A client whose TLS handshake is under way when SIGTERM arrives: it sends its last flight of
+/// the handshake after the signal, and its first request either in that flight or in one of
+/// its own a moment later, as clients that write the request once the handshake is done do.
+/// Returns the reply to that request.
+fn first_request_after_sigterm(apart: bool) -> std::io::Result<Reply> {
     let dir = tempfile::tempdir().unwrap();
     let port = Reserved::new();
     let sites = json!([tls_site(
@@ -506,21 +509,42 @@ fn a_tls_handshake_under_way_when_sigterm_arrives_gets_its_request_answered() {
     proxy.signal(libc::SIGTERM);
     assert_eq!(proxy.notification(), "STOPPING=1");
     std::thread::sleep(Duration::from_millis(100));
+    let mut send = |tls: &mut rustls::ClientConnection| {
+        let mut flight = Vec::new();
+        while tls.wants_write() {
+            tls.write_tls(&mut flight).unwrap();
+        }
+        std::io::Write::write_all(&mut sock, &flight).unwrap();
+    };
+    if apart {
+        send(&mut tls);
+        std::thread::sleep(Duration::from_millis(50));
+    }
     std::io::Write::write_all(
         &mut tls.writer(),
         format!("GET / HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes(),
     )
     .unwrap();
-    let mut flight = Vec::new();
-    while tls.wants_write() {
-        tls.write_tls(&mut flight).unwrap();
-    }
-    std::io::Write::write_all(&mut sock, &flight).unwrap();
-    let reply = clients::read_h1_response(&mut rustls::Stream::new(&mut tls, &mut sock))
-        .expect("the request that finished the handshake is answered");
-    assert_eq!((reply.status, reply.text().as_str()), (200, "answered"));
+    send(&mut tls);
+    let reply = clients::read_h1_response(&mut rustls::Stream::new(&mut tls, &mut sock));
     let status = proxy.exit_within(PATIENCE).expect("the proxy exits");
     assert!(status.success(), "{status}");
+    reply
+}
+
+#[test]
+fn a_tls_handshake_under_way_when_sigterm_arrives_gets_its_request_answered() {
+    let reply =
+        first_request_after_sigterm(false).expect("the request that finished the handshake");
+    assert_eq!((reply.status, reply.text().as_str()), (200, "answered"));
+}
+
+#[test]
+fn a_first_request_that_follows_its_handshake_during_a_stop_is_answered() {
+    // The client cannot know of the stop, and does not send a connection's first request
+    // again: closing the connection before that request arrives leaves it with no answer.
+    let reply = first_request_after_sigterm(true).expect("the request after the handshake");
+    assert_eq!((reply.status, reply.text().as_str()), (200, "answered"));
 }
 
 fn h1_connect(addr: SocketAddr) -> Result<TcpStream, String> {
