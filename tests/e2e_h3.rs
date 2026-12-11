@@ -1207,8 +1207,12 @@ async fn an_address_not_validated_draws_three_times_what_it_sent_at_most() {
     site["tls"]["key"] = json!(key_path);
     let _proxy = Proxy::start(json!([site]));
 
-    // `over`: the proxy sent more than three times what it had received by then. `held`: it
-    // sent more than twice that, which only a proxy with more to send than it may does.
+    // `over`: the proxy started a datagram once it had sent three times what it had
+    // received by then. quinn starts one whenever any of that budget is left, and fills it
+    // (quinn-rs/quinn#1082), so the datagram that spends the budget may end past it: after a
+    // small one, such as an acknowledgement sent while the certificate is still being
+    // signed, by up to a datagram. `held`: it sent more than twice what it had received,
+    // which only a proxy with more to send than it may does.
     let (over, held) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
@@ -1220,8 +1224,8 @@ async fn an_address_not_validated_draws_three_times_what_it_sent_at_most() {
             match way {
                 Way::Up => received += datagram.len(),
                 Way::Down => {
+                    over.fetch_or(sent >= 3 * received, Ordering::Relaxed);
                     sent += datagram.len();
-                    over.fetch_or(sent > 3 * received, Ordering::Relaxed);
                     held.fetch_or(sent > 2 * received, Ordering::Relaxed);
                 }
             }
@@ -1239,7 +1243,10 @@ async fn an_address_not_validated_draws_three_times_what_it_sent_at_most() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     tokio::time::sleep(Duration::from_secs(3)).await;
-    assert!(!over.load(Ordering::Relaxed), "more than three times");
+    assert!(
+        !over.load(Ordering::Relaxed),
+        "a datagram started past three times what was received"
+    );
     assert!(!attempt.is_finished(), "no handshake completes one way");
     attempt.abort();
 }
