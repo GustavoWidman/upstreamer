@@ -121,7 +121,10 @@ pub(crate) fn finish(
             status,
             bytes,
             duration: took,
-            upstream: ex.origin.map(|id| &snap.upstreams.origin(id).spec),
+            upstream: ex.origin.map(|id| {
+                let spec = &snap.upstreams.origin(id).spec;
+                (&*spec.host, spec.port)
+            }),
         };
         core.access.append(&snap.access, log, |out| line.write(out));
     }
