@@ -1915,12 +1915,19 @@ async fn a_head_answered_408_is_released_while_the_client_holds_the_408_back() {
     const TIMEOUT: Duration = Duration::from_secs(5);
     let port = reserve_udp();
     let routes = json!([{ "respond": { "body": "routed" } }]);
-    let proxy = Proxy::start_with(
+    // The resident size stands for what the proxy holds. mimalloc keeps the pages a free
+    // empties for a while before it returns them, and how many of those the next batch
+    // reuses varies from run to run: with every head released, the second batch has grown
+    // by up to 0.45 of the first, and once by 0.61. Returned at once, freed memory leaves
+    // the resident size, while a head still held stays in it: holding them, the second
+    // batch grows by 0.7 to 0.85 of the first.
+    let proxy = Proxy::start_in(
         json!([tls_site(HOST, port.addr, true, routes)]),
         json!({
             "limits": { "maxHeadBytes": HEAD, "maxStreams": 2 * STREAMS },
             "timeouts": { "header": format!("{}s", TIMEOUT.as_secs()) },
         }),
+        &[("MIMALLOC_PURGE_DELAY", "0".as_ref())],
     );
     // Each stream the client opens grants 8 bytes until the client reads it, short of any
     // HEADERS frame. The proxy's control and QPACK streams are read as they come.
@@ -1951,9 +1958,19 @@ async fn a_head_answered_408_is_released_while_the_client_holds_the_408_back() {
     };
 
     let before = settled(&proxy).await;
-    let first = heads().await;
+    let mut first = heads().await;
     let held = settled(&proxy).await;
-    tokio::time::sleep(TIMEOUT).await;
+    // The proxy decides a 408 when the head's stream has been open for the header timeout,
+    // and asks the client to stop sending as it releases the head. Every one of the first
+    // batch has been released before the second is sent, however late the proxy took up
+    // their streams.
+    for (i, (send, _)) in first.iter_mut().enumerate() {
+        let stopped = tokio::time::timeout(TIMEOUT + support::PATIENCE, send.stopped()).await;
+        assert!(
+            matches!(stopped, Ok(Ok(Some(_)))),
+            "head {i} stopped once answered 408: {stopped:?}"
+        );
+    }
     let _second = heads().await;
     let after = settled(&proxy).await;
     match (before, held, after) {
