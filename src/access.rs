@@ -52,7 +52,7 @@
 
 use crate::exchange::{ASpan, Exchange};
 use crate::msg::{Status, Version};
-use crate::plan::{LogId, OriginSpec};
+use crate::plan::LogId;
 use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -151,8 +151,9 @@ pub(crate) struct Line<'a> {
     pub status: Status,
     pub bytes: u64,
     pub duration: Duration,
-    /// The origin of the last proxy attempt: for a discovered origin, the pod's own address.
-    pub upstream: Option<&'a OriginSpec>,
+    /// The host and port of the origin of the last proxy attempt: for a discovered origin,
+    /// the pod's own address.
+    pub upstream: Option<(&'a str, u16)>,
 }
 
 impl Line<'_> {
@@ -171,17 +172,17 @@ impl Line<'_> {
         );
         match self.upstream {
             None => out.extend_from_slice(b"null"),
-            Some(up) => {
+            Some((host, port)) => {
                 out.push(b'"');
-                let bracket = up.host.contains(':') && !up.host.starts_with('[');
+                let bracket = host.contains(':') && !host.starts_with('[');
                 if bracket {
                     out.push(b'[');
                 }
-                push_escaped(out, up.host.as_bytes());
+                push_escaped(out, host.as_bytes());
                 if bracket {
                     out.push(b']');
                 }
-                let _ = write!(out, ":{}\"", up.port);
+                let _ = write!(out, ":{port}\"");
             }
         }
         out.extend_from_slice(b"}\n");
@@ -360,7 +361,7 @@ fn push_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
 mod tests {
     use super::*;
     use crate::exchange::{ConnInfo, Proto, Scheme};
-    use crate::plan::{ListenerKey, ListenerKind, OriginAddr};
+    use crate::plan::{ListenerKey, ListenerKind};
     use serde_json::{Value, json};
 
     fn escaped(bytes: &[u8]) -> Vec<u8> {
@@ -438,7 +439,7 @@ mod tests {
         ex
     }
 
-    fn line(ex: &Exchange, request: ASpan, upstream: Option<&OriginSpec>) -> (String, Value) {
+    fn line(ex: &Exchange, request: ASpan, upstream: Option<(&str, u16)>) -> (String, Value) {
         let mut out = Vec::new();
         Line {
             ts: Duration::from_millis(784_111_777_123),
@@ -464,16 +465,7 @@ mod tests {
         ]);
         let request = request_fields(&mut ex);
         ex.req.strip_prefix(b"/api");
-        let up = OriginSpec {
-            host: "::1".into(),
-            port: 8080,
-            addr: OriginAddr::Name,
-            tls: None,
-            idle: Duration::from_secs(1),
-            max_idle_per_core: 1,
-            probe: None,
-        };
-        let (text, value) = line(&ex, request, Some(&up));
+        let (text, value) = line(&ex, request, Some(("::1", 8080)));
         let keys = [
             "ts",
             "remote_ip",
