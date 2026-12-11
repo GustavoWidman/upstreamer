@@ -502,6 +502,11 @@ impl Session {
         Ok(())
     }
 
+    /// Wire length of a full application record without padding.
+    pub fn full_record_len(&self) -> usize {
+        MAX_PLAINTEXT + self.framing.overhead()
+    }
+
     /// Opens the complete record `record` (header included, as measured by [`record_len`]) in
     /// place.
     pub fn open(&mut self, record: &mut [u8]) -> Result<Opened, Error> {
