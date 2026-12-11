@@ -462,10 +462,16 @@ impl TlsStream {
     /// the bytes already opened are appended to `opened`: they were read. `None` for a stream
     /// that is ending. The state describes the stream until its next read or write.
     pub fn export(&mut self, opened: &mut BytesMut) -> Option<TlsState<'_>> {
-        if self.closing || self.peer_closed {
-            return None;
+        self.settle(opened).then(|| self.state())
+    }
+
+    /// Leaves the stream with nothing but its session and whole sealed bytes: the record
+    /// being filled is sealed and the bytes already opened go to `opened`. False for a stream
+    /// that is ending.
+    fn settle(&mut self, opened: &mut BytesMut) -> bool {
+        if self.closing || self.peer_closed || self.seal_filling().is_err() {
+            return false;
         }
-        self.seal_filling().ok()?;
         if self.plain > 0 {
             let rx = self.rx.as_mut().expect("opened bytes live in rx");
             opened.extend_from_slice(&rx[..self.plain]);
@@ -473,11 +479,15 @@ impl TlsStream {
             (self.plain, self.trailer) = (0, 0);
             self.release_rx();
         }
-        Some(TlsState {
+        true
+    }
+
+    fn state(&self) -> TlsState<'_> {
+        TlsState {
             session: self.session.export(),
             rx: self.rx.as_deref().unwrap_or_default(),
             tx: self.tx.as_deref().unwrap_or_default(),
-        })
+        }
     }
 
     /// The stream `state` describes, on `sock`: the socket it was exported on.
@@ -839,6 +849,26 @@ impl Transport {
         match self {
             Transport::Plain(sock) | Transport::Ktls(sock) => sock.set_write_stall(limit),
             Transport::Tls(tls) => tls.sock.set_write_stall(limit),
+        }
+    }
+    /// The connection for another process to go on with: its socket and, under TLS, the
+    /// stream as plain data ([`TlsStream::export`], which says what `opened` is given). `None`
+    /// for a connection that cannot go on elsewhere: its records are the kernel's, or it is
+    /// ending.
+    pub fn export(
+        &mut self,
+        opened: &mut BytesMut,
+    ) -> Option<(BorrowedFd<'_>, Option<TlsState<'_>>)> {
+        match self {
+            Transport::Plain(sock) => Some((sock.fd(), None)),
+            Transport::Ktls(_) => None,
+            Transport::Tls(tls) => {
+                if !tls.settle(opened) {
+                    return None;
+                }
+                let tls = &**tls;
+                Some((tls.sock.fd(), Some(tls.state())))
+            }
         }
     }
     /// Graceful close: TLS close_notify where applicable, then shutdown(WR).
