@@ -2,10 +2,11 @@
 //! calls `pipeline::handle`, and writes the `Response` back. Routing, proxying and files are
 //! protocol-blind.
 //!
-//! h1 and h2 are ours end to end: h1 is the dominant path behind a CDN (Cloudflare connects
+//! All three are ours end to end: h1 is the dominant path behind a CDN (Cloudflare connects
 //! to origins over HTTP/1.1, and upstreams are HTTP/1.1), h2 is what browsers speak to a host
-//! they reach directly. h3 uses `quinn` + `h3`: a request head arrives through `http` types
-//! (one copy of the header block per request), a response head is encoded here ([`qpack`]).
+//! they reach directly, and h3 runs on `quinn`'s QUIC streams. h2 and h3 judge a request
+//! head with the same builder ([`head`]) and share the Huffman code of their field
+//! compressions ([`huffman`]).
 
 pub(crate) mod h1;
 pub(crate) mod h2;
