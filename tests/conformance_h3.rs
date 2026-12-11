@@ -438,6 +438,56 @@ fn get_pseudo(authority: &str, path: Option<&str>) -> Vec<u8> {
     block
 }
 
+/// A QUIC connection to `addr` whose client PINGs every 200 ms, so it never idles out, and
+/// gives each stream `window` bytes of credit.
+async fn kept_alive(addr: SocketAddr, window: u32) -> quinn::Connection {
+    let crypto =
+        quinn::crypto::rustls::QuicClientConfig::try_from((*client_config(&[b"h3"])).clone())
+            .unwrap();
+    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_millis(200)));
+    transport.stream_receive_window(window.into());
+    config.transport_config(Arc::new(transport));
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    endpoint.set_default_client_config(config);
+    endpoint.connect(addr, HOST).unwrap().await.unwrap()
+}
+
+/// A request stream carries no flag that says a head has no body: the proxy learns it from a
+/// DATA frame or from the end of the stream. A client that sends a head and then neither is
+/// answered 408 once `timeouts.keepAlive` has passed, the silence a request body is allowed
+/// on HTTP/1.1 and HTTP/2, and its route is not run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_whose_body_neither_starts_nor_ends_is_answered_408_after_keep_alive() {
+    let (_proxy, port) = h3_proxy(
+        json!([{ "respond": { "body": "routed" } }]),
+        json!({ "timeouts": { "keepAlive": "2s" } }),
+    );
+    let quic = kept_alive(port.addr, 1 << 20).await;
+    let section = get_pseudo(&format!("{HOST}:{}", port.addr.port()), None);
+    let mut headers = vec![0x01];
+    varint(section.len() as u64, &mut headers);
+    headers.extend_from_slice(&section);
+    let (mut send, mut recv) = quic.open_bi().await.unwrap();
+    send.write_all(&headers).await.unwrap();
+    let asked = Instant::now();
+    let response = tokio::time::timeout(PATIENCE, recv.read_to_end(1 << 16))
+        .await
+        .expect("answered while the client holds its request open")
+        .unwrap();
+    let after = asked.elapsed();
+    // "408" as it is: its Huffman code takes three bytes as well (RFC 7541 appendix B).
+    assert!(
+        first_head(&response).is_some_and(|h| h.windows(3).any(|w| w == b"408")),
+        "answered 408 Request Timeout: {response:02x?}"
+    );
+    assert!(
+        after >= Duration::from_millis(1900),
+        "answered {after:?} after the head, before keepAlive had passed"
+    );
+}
+
 const H3_MESSAGE_ERROR: u32 = 0x10e;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

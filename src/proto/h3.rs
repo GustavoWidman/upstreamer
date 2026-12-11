@@ -232,7 +232,6 @@ async fn stream(core: Rc<Core>, info: ConnInfo, request: Request, _open: OpenStr
             return;
         }
     };
-    drop(late);
     // The response, or `None` for a malformed request, which is reset instead.
     let answered = match verdict {
         Verdict::Malformed => {
@@ -247,26 +246,43 @@ async fn stream(core: Rc<Core>, info: ConnInfo, request: Request, _open: OpenStr
             Some((pipeline::bare(&mut ex, status), None))
         }
         Verdict::Run { length } => {
-            let answered = match recv.body(length).await {
-                Ok(body) => {
+            // No flag on a head says it has no body: a DATA frame or the end of the stream
+            // does. Either is awaited for the silence a request body is allowed on h1 and
+            // h2, and a request that sends neither is answered 408 without being run.
+            let started = within(&mut late, server.keep_alive, recv.body(length));
+            let answered = match started.await {
+                Some(Ok(body)) => {
                     let body = body.map_or(RequestBody::Empty, RequestBody::H3);
                     let interim = Interim::h3(H3Interim { send: &mut send });
-                    Some(pipeline::handle(&core, &snap, &mut ex, body, interim).await)
+                    Some(Some(
+                        pipeline::handle(&core, &snap, &mut ex, body, interim).await,
+                    ))
                 }
-                Err(Broken::Malformed) => None,
-                Err(broken) => {
+                Some(Err(Broken::Malformed)) => Some(None),
+                Some(Err(broken)) => {
                     if broken == Broken::Gone {
                         send.reset(Code::RequestIncomplete);
                     }
                     core.exchanges.put(ex);
                     return;
                 }
+                None => None,
             };
-            let answered = answered.filter(|_| !recv.is_malformed());
-            if answered.is_none() {
-                recv.stop(Code::MessageError);
+            match answered {
+                Some(answered) => {
+                    let answered = answered.filter(|_| !recv.is_malformed());
+                    if answered.is_none() {
+                        recv.stop(Code::MessageError);
+                    }
+                    answered
+                }
+                None => {
+                    // As for a head answered at once, the receive half goes now.
+                    drop(recv);
+                    let status = Status::new(408).expect("408 is a status code");
+                    Some((pipeline::bare(&mut ex, status), None))
+                }
             }
-            answered
         }
     };
     let Some((resp, log)) = answered else {
