@@ -35,6 +35,7 @@ use crate::pipeline::{self, Response};
 use crate::plan::{ListenerKey, ServerParams};
 use crate::proxy::timer::Deadline;
 use crate::runtime::Core;
+use bytes::Buf;
 use quic::Code;
 use request::{Broken, NoHead};
 use std::cell::Cell;
@@ -125,7 +126,12 @@ async fn accept(
                 }
                 Some(request) => {
                     let open = streams.open();
-                    tokio::task::spawn_local(stream(core.clone(), info, request, open));
+                    // Spawn only the stream handles. The larger pipeline future runs
+                    // in a block the core can reuse once this stream finishes.
+                    let core = core.clone();
+                    tokio::task::spawn_local(async move {
+                        core.h3_requests.run(stream(&core, info, request, open)).await;
+                    });
                 }
                 None => {
                     if let Some(code) = conn.fault() {
@@ -201,7 +207,7 @@ impl Drop for OpenStream {
 }
 
 /// One request: its head, the pipeline, the response.
-async fn stream(core: Rc<Core>, info: ConnInfo, request: Request, _open: OpenStream) {
+async fn stream(core: &Core, info: ConnInfo, request: Request, _open: OpenStream) {
     // Once per request, as on h1: a reload applies to the next request of every connection.
     let snap = core.snapshot();
     let server = &snap.plan.server;
@@ -255,7 +261,7 @@ async fn stream(core: Rc<Core>, info: ConnInfo, request: Request, _open: OpenStr
                         stall: server.keep_alive,
                     });
                     Some(Some(
-                        pipeline::handle(&core, &snap, &mut ex, body, interim).await,
+                        pipeline::handle(core, &snap, &mut ex, body, interim).await,
                     ))
                 }
                 Some(Err(Broken::Malformed)) => Some(None),
@@ -293,16 +299,16 @@ async fn stream(core: Rc<Core>, info: ConnInfo, request: Request, _open: OpenStr
         return;
     };
     #[cfg(test)]
-    crate::runtime::testing::observe(&core, &info);
+    crate::runtime::testing::observe(core, &info);
     let status = resp.head.status;
     let mut sent = 0;
     let stall = server.keep_alive;
-    if let Err(e) = respond(&core, &mut send, &mut ex, resp, stall, &mut sent).await {
+    if let Err(e) = respond(core, &mut send, &mut ex, resp, stall, &mut sent).await {
         debug!("core {}: h3 response to {}: {e}", core.index, info.remote);
         send.reset(Code::InternalError);
     }
     if let Some(log) = log {
-        observe::finish(&core, &snap, &ex, log, status, sent);
+        observe::finish(core, &snap, &ex, log, status, sent);
     }
     core.exchanges.put(ex);
 }
@@ -384,12 +390,40 @@ async fn respond(
     let mut stalled = Deadline::default();
     // A response without a body is followed by no DATA, whatever length its head states.
     let framed = if head_only { Some(0) } else { length };
-    within(&mut stalled, stall, send.head(head.status, fields, framed))
-        .await
-        .ok_or(STALLED)?
-        .map_err(|e| e.to_string())?;
+    // The first read may already hold body bytes. With a declared length the
+    // DATA header covers them and the rest of the body, so copy them straight
+    // into the buffer that will hold the head. Never wait for more here.
+    let buffered = match &mut body {
+        Body::Upstream(upstream) if framed.is_some_and(|len| len > 0) => {
+            let n = upstream
+                .track
+                .scan(&upstream.conn.buf)
+                .expect("a body with a declared length has no chunk syntax");
+            &upstream.conn.buf[..n]
+        }
+        _ => &[],
+    };
+    let rest = within(
+        &mut stalled,
+        stall,
+        send.head(head.status, fields, framed, buffered),
+    )
+    .await
+    .ok_or(STALLED)?
+    .map_err(|e| e.to_string())?;
     ex.recycle(head);
-    if head_only {
+    if !rest.is_empty() {
+        within(&mut stalled, stall, send.data(rest))
+            .await
+            .ok_or(STALLED)?
+            .map_err(|e| e.to_string())?;
+    }
+    let n = buffered.len();
+    *sent += n as u64;
+    if let Body::Upstream(upstream) = &mut body {
+        upstream.conn.buf.advance(n);
+    }
+    if framed == Some(n as u64) {
         if let Body::Upstream(upstream) = body {
             upstream.finish(core);
         }

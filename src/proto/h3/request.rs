@@ -401,24 +401,30 @@ impl<Q: Quic> Outgoing<Q> {
         status: Status,
         fields: impl FnOnce(&mut Section<'_>),
     ) -> Result<(), Unsent> {
-        let frame = self.headers(status, fields, None)?;
+        let frame = self.headers(status, fields, None, &[])?;
         Ok(self.send.write(frame).await?)
     }
 
     /// Sends the head of the final response. `body` is the length of the body that follows,
     /// when it is known: its bytes then go out as the payload of one DATA frame, whose
-    /// header is sent here with the head.
+    /// header is sent here with the head. Include any buffered body bytes in the write
+    /// and return the part that still needs credit.
     pub async fn head(
         &mut self,
         status: Status,
         fields: impl FnOnce(&mut Section<'_>),
         body: Option<u64>,
-    ) -> Result<(), Unsent> {
-        let frame = self.headers(status, fields, body.filter(|&len| len > 0))?;
-        if let Some(len) = body {
-            self.data = Data::Declared(len);
+        buffered: &[u8],
+    ) -> Result<Bytes, Unsent> {
+        if buffered.len() as u64 > body.unwrap_or(0) {
+            return Err(Unsent::Length);
         }
-        Ok(self.send.write(frame).await?)
+        let frame = self.headers(status, fields, body.filter(|&len| len > 0), buffered)?;
+        let rest = self.send.write_head(frame, buffered.len()).await?;
+        if let Some(len) = body {
+            self.data = Data::Declared(len - (buffered.len() - rest.len()) as u64);
+        }
+        Ok(rest)
     }
 
     /// A HEADERS frame, followed by the header of a DATA frame of `data` bytes.
@@ -427,6 +433,7 @@ impl<Q: Quic> Outgoing<Q> {
         status: Status,
         fields: impl FnOnce(&mut Section<'_>),
         data: Option<u64>,
+        buffered: &[u8],
     ) -> Result<Bytes, Unsent> {
         thread_local! {
             static FRAME: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -449,7 +456,7 @@ impl<Q: Quic> Outgoing<Q> {
                 put_varint(out, frame::DATA);
                 put_varint(out, data);
             }
-            Ok(Bytes::copy_from_slice(&out[start..]))
+            Ok(Bytes::from([&out[start..], buffered].concat()))
         })
     }
 

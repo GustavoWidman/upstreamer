@@ -51,6 +51,12 @@ pub(crate) trait RecvStream {
 pub(crate) trait SendStream {
     /// Hands `bytes` to the stream, once the peer's flow control lets them in.
     async fn write(&mut self, bytes: Bytes) -> Result<(), Gone>;
+    /// Writes at least the head, returning any of the last `body` bytes still waiting
+    /// for credit. The body gets its own timeout once the head is out.
+    async fn write_head(&mut self, bytes: Bytes, _body: usize) -> Result<Bytes, Gone> {
+        self.write(bytes).await?;
+        Ok(Bytes::new())
+    }
     /// Ends the stream after what was written.
     fn finish(&mut self) -> Result<(), Gone>;
     /// Abandons the stream and what of it is not delivered (RESET_STREAM, RFC 9000
@@ -91,6 +97,15 @@ impl RecvStream for quinn::RecvStream {
 impl SendStream for quinn::SendStream {
     async fn write(&mut self, bytes: Bytes) -> Result<(), Gone> {
         self.write_chunk(bytes).await.map_err(|_| Gone)
+    }
+
+    async fn write_head(&mut self, mut bytes: Bytes, body: usize) -> Result<Bytes, Gone> {
+        while bytes.len() > body {
+            self.write_chunks(std::slice::from_mut(&mut bytes))
+                .await
+                .map_err(|_| Gone)?;
+        }
+        Ok(bytes)
     }
 
     fn finish(&mut self) -> Result<(), Gone> {
@@ -184,6 +199,13 @@ impl<S: SendStream> Sending<S> {
             return Err(Gone);
         }
         self.send.write(bytes).await
+    }
+
+    pub async fn write_head(&mut self, bytes: Bytes, body: usize) -> Result<Bytes, Gone> {
+        if self.over {
+            return Err(Gone);
+        }
+        self.send.write_head(bytes, body).await
     }
 
     pub fn finish(&mut self) -> Result<(), Gone> {
