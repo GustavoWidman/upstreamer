@@ -185,14 +185,22 @@ process, the predecessor, hands over to a process of that file, the successor
    and starts the file with its own arguments. The successor inherits those descriptors, the
    read end of a pipe holding a JSON document that names them (`UPSTREAMER_HANDOVER` holds
    that pipe's number) and one end each of a `ready` pipe and a `control` pipe. It inherits
-   the reload socket the same way. The document also carries the session ticket keys. It is
-   versioned: a field may be added and is ignored by a version that does not know it, and a
-   successor refuses a version it does not know.
+   the reload socket the same way. The document also carries the session ticket keys, and
+   names one end of a Unix socket pair per core of the predecessor: the channels a tunnel
+   can be sent on (`src/runtime/handover/channel.rs`). It is versioned: a field may be added
+   and is ignored by a version that does not know it, and a successor refuses a version it
+   does not know.
 2. The successor checks that each descriptor is the socket the document says, loads the
    config and starts its cores with every listener held (`runtime::Hold::All`): it binds
    nothing and accepts nothing. It waits until its discovery sources have synced, since the
    predecessor serves their last endpoints and a fresh process has none. It writes `ready`
-   to its pipe, or `failed <reason>`.
+   to its pipe, or `failed <reason>`. After `ready`, on the same line, come the words that
+   say what else the successor can do (`handover::Capabilities`); the one word there is,
+   `tunnels=1`, is for a successor that continues the tunnels it is sent on the channels. A
+   successor says a word only when the document asks for it, here by naming channels, so a
+   predecessor of a version that knows no capability reads `ready` alone, the one line it
+   takes for success. A predecessor ignores a word it does not know, and closes the channels
+   towards a successor that did not say `tunnels=1`.
 3. On `ready` every core of the predecessor stops taking new connections and says so
    (`ToCore::Pause`): it ends its accept loops and keeps its sockets, its QUIC endpoints
    answer no new connection, and each HTTP/1.1 response it sends from then on carries

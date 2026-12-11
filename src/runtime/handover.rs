@@ -30,6 +30,16 @@
 //! ignored by a version that does not know it; a change an older version must not ignore
 //! raises [`VERSION`], and a successor refuses a version it does not know, which fails the
 //! handover and leaves the predecessor serving.
+//!
+//! What a successor can do beyond that it says after `ready`, on the same line: words of the
+//! form `name=value` ([`Capabilities`]). A predecessor ignores a word it does not know, and a
+//! successor says a word only in answer to the field of the document that asks for it, so
+//! each of two versions meets in the other the protocol it knows: a predecessor that knows no
+//! capability reads `ready` alone, as it expects, because it wrote no such field.
+//!
+//! The one capability is taking tunnels. The predecessor makes a Unix socket pair per core
+//! ([`channel`]) and names the successor's ends in the document; a successor that can
+//! continue a tunnel it is sent ([`tunnel`]) answers `ready tunnels=1`.
 
 pub(crate) mod channel;
 pub(crate) mod tunnel;
@@ -39,7 +49,7 @@ use crate::tls::{TicketKey, TicketKeys};
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::Duration;
 
 /// The environment variable that names the descriptor a successor reads its [`Document`]
@@ -76,6 +86,42 @@ pub(crate) struct Document {
     reload_socket: Option<RawFd>,
     #[serde(default)]
     tickets: Option<Tickets>,
+    /// The successor's ends of the channels tunnels move on, one per core of the predecessor
+    /// in core order. A successor that takes tunnels says so when it reports ready.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tunnels: Vec<RawFd>,
+}
+
+/// What a successor says it can do, after `ready`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Capabilities {
+    /// It continues the tunnels it is sent on the channels the document names.
+    pub tunnels: bool,
+}
+
+impl Capabilities {
+    /// The word that says a successor takes tunnels, and how: the number is the channel's
+    /// protocol, and another number is another protocol.
+    const TUNNELS: &str = "tunnels=1";
+
+    /// The line a successor reports ready with.
+    fn line(self) -> String {
+        match self.tunnels {
+            true => format!("ready {}\n", Capabilities::TUNNELS),
+            false => "ready\n".to_owned(),
+        }
+    }
+
+    /// Reads a successor's line. `None` when it does not say ready.
+    fn parse(line: &str) -> Option<Capabilities> {
+        let mut words = line.split(' ');
+        if words.next() != Some("ready") {
+            return None;
+        }
+        Some(Capabilities {
+            tunnels: words.any(|word| word == Capabilities::TUNNELS),
+        })
+    }
 }
 
 /// The sockets of one address, one per core of the predecessor.
@@ -169,6 +215,7 @@ impl Document {
         sockets: &[Inherited],
         reload_socket: Option<RawFd>,
         tickets: Option<Tickets>,
+        tunnels: &[OwnedFd],
     ) -> Document {
         let mut listeners: Vec<Sockets> = Vec::new();
         for socket in sockets {
@@ -192,6 +239,7 @@ impl Document {
             listeners,
             reload_socket,
             tickets,
+            tunnels: tunnels.iter().map(AsRawFd::as_raw_fd).collect(),
         }
     }
 
@@ -235,6 +283,7 @@ impl Document {
             .into_iter()
             .chain(self.reload_socket)
             .chain(sockets)
+            .chain(self.tunnels.iter().copied())
     }
 
     /// Takes the descriptors the document names: each must be open, and each socket must be
@@ -253,6 +302,7 @@ impl Document {
         let own = |fd: RawFd| unsafe { OwnedFd::from_raw_fd(fd) };
         let (ready, control) = (own(self.ready), own(self.control));
         let reload = self.reload_socket.map(own);
+        let tunnels: Vec<OwnedFd> = self.tunnels.iter().copied().map(own).collect();
         // Owned before any is checked, so an error closes them all.
         let owned: Vec<(SocketKind, SocketAddr, OwnedFd)> = self
             .listeners
@@ -275,6 +325,12 @@ impl Document {
         for fd in [&ready, &control] {
             set_cloexec(fd.as_raw_fd()).map_err(|e| format!("a handover pipe: {e}"))?;
         }
+        for fd in &tunnels {
+            let number = fd.as_raw_fd();
+            channel::Channel::check(fd.as_fd())
+                .and_then(|()| set_cloexec(number))
+                .map_err(|e| format!("descriptor {number} for tunnels: {e}"))?;
+        }
         let tickets = self.tickets.as_ref().map(Tickets::keys).transpose()?;
         Ok(Start {
             launch: None,
@@ -285,6 +341,7 @@ impl Document {
                 ready: Some(ready),
                 control: Some(control),
                 pipe: None,
+                tunnels,
             }),
         })
     }
@@ -406,12 +463,25 @@ pub(crate) struct Predecessor {
     ready: Option<OwnedFd>,
     control: Option<OwnedFd>,
     pipe: Option<tokio::net::unix::pipe::Receiver>,
+    /// This process's ends of the channels the predecessor sends tunnels on, one per core of
+    /// the predecessor. Empty when the predecessor sends none.
+    tunnels: Vec<OwnedFd>,
 }
 
 impl Predecessor {
-    /// Reports that this process is ready to serve.
-    pub fn ready(&mut self) -> io::Result<()> {
-        self.report("ready\n")
+    /// Reports that this process is ready to serve, and what else it can do. A capability
+    /// the predecessor did not ask about is left unsaid: a predecessor that knows none
+    /// takes nothing but `ready` for an answer.
+    pub fn ready(&mut self, can: Capabilities) -> io::Result<()> {
+        let asked = Capabilities {
+            tunnels: can.tunnels && !self.tunnels.is_empty(),
+        };
+        self.report(&asked.line())
+    }
+
+    /// The channels the predecessor sends tunnels on, to be read from now on.
+    pub fn take_tunnels(&mut self) -> Vec<OwnedFd> {
+        std::mem::take(&mut self.tunnels)
     }
 
     /// Reports why this process cannot serve. Says nothing once `ready` was reported.
@@ -537,6 +607,7 @@ mod predecessor {
 
     pub(crate) struct Successor {
         pub pid: libc::pid_t,
+        pub tunnels: Vec<OwnedFd>,
     }
 
     impl Successor {
@@ -550,6 +621,7 @@ mod predecessor {
         _sockets: Vec<Inherited>,
         _reload_socket: Option<OwnedFd>,
         _tickets: Option<Tickets>,
+        _cores: usize,
         _patience: Duration,
     ) -> Result<Successor, String> {
         Err("not supported on this system".to_owned())
@@ -566,6 +638,9 @@ mod predecessor {
     /// A started successor. Killed when dropped, unless it was promoted.
     pub(crate) struct Successor {
         pub pid: libc::pid_t,
+        /// This process's ends of the channels tunnels move on, one per core in core order.
+        /// Empty when the successor takes none.
+        pub tunnels: Vec<OwnedFd>,
         /// A handle on the process that cannot come to mean another one, where the kernel
         /// has them.
         pidfd: Option<OwnedFd>,
@@ -626,17 +701,18 @@ mod predecessor {
         }
     }
 
-    /// Starts the program at `launch` as a successor that inherits `sockets` and
-    /// `reload_socket`, and waits until it is ready. An error says why it is not; the
-    /// successor is dead by then.
+    /// Starts the program at `launch` as a successor that inherits `sockets`,
+    /// `reload_socket` and one end of a tunnel channel per core of `cores`, and waits until
+    /// it is ready. An error says why it is not; the successor is dead by then.
     pub(crate) async fn offer(
         launch: &Launch,
         sockets: Vec<Inherited>,
         reload_socket: Option<OwnedFd>,
         tickets: Option<Tickets>,
+        cores: usize,
         patience: Duration,
     ) -> Result<Successor, String> {
-        let (successor, ready) = start(launch, sockets, reload_socket, tickets)
+        let (mut successor, ready) = start(launch, sockets, reload_socket, tickets, cores)
             .map_err(|e| format!("cannot start it: {e}"))?;
         let ready = tokio::net::unix::pipe::Receiver::from_owned_fd(ready)
             .map_err(|e| format!("the handover pipe: {e}"))?;
@@ -645,10 +721,16 @@ mod predecessor {
         match tokio::time::timeout(patience, ready.read_line(&mut line)).await {
             Err(_) => Err(format!("not ready after {} s", patience.as_secs())),
             Ok(Err(e)) => Err(format!("the handover pipe: {e}")),
-            Ok(Ok(_)) => match line.trim_end() {
-                "ready" => Ok(successor),
-                "" => Err("it exited before it was ready".to_owned()),
-                other => Err(other.strip_prefix("failed ").unwrap_or(other).to_owned()),
+            Ok(Ok(_)) => match (line.trim_end(), Capabilities::parse(line.trim_end())) {
+                (_, Some(can)) => {
+                    if !can.tunnels {
+                        // Closed: a successor that takes no tunnel never reads its ends.
+                        successor.tunnels.clear();
+                    }
+                    Ok(successor)
+                }
+                ("", None) => Err("it exited before it was ready".to_owned()),
+                (other, None) => Err(other.strip_prefix("failed ").unwrap_or(other).to_owned()),
             },
         }
     }
@@ -659,17 +741,24 @@ mod predecessor {
         sockets: Vec<Inherited>,
         reload_socket: Option<OwnedFd>,
         tickets: Option<Tickets>,
+        cores: usize,
     ) -> io::Result<(Successor, OwnedFd)> {
         let (document_r, document_w) = pipe()?;
         let (ready_r, ready_w) = pipe()?;
         let (control_r, control_w) = pipe()?;
         let (pid_r, pid_w) = pipe()?;
+        let (tunnels, tunnels_theirs): (Vec<OwnedFd>, Vec<OwnedFd>) = (0..cores)
+            .map(|_| channel::Channel::pair())
+            .collect::<io::Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
         let document = Document::describe(
             ready_w.as_raw_fd(),
             control_r.as_raw_fd(),
             &sockets,
             reload_socket.as_ref().map(AsRawFd::as_raw_fd),
             tickets,
+            &tunnels_theirs,
         );
         write_document(document_w, &document)?;
 
@@ -718,6 +807,7 @@ mod predecessor {
             control_r,
             sockets,
             reload_socket,
+            tunnels_theirs,
         ));
         let mut pid = [0u8; size_of::<libc::pid_t>()];
         io::Read::read_exact(&mut std::fs::File::from(pid_r), &mut pid)?;
@@ -728,6 +818,7 @@ mod predecessor {
         let pidfd = (pidfd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(pidfd as RawFd) });
         let successor = Successor {
             pid,
+            tunnels,
             pidfd,
             control: Some(control_w),
         };
@@ -803,6 +894,7 @@ mod tests {
             sockets,
             None,
             tickets,
+            &[],
         );
         (document, ready_r, ready_w, control_r, control_w)
     }
@@ -815,6 +907,116 @@ mod tests {
         for socket in sockets {
             let _ = socket.fd.into_raw_fd();
         }
+    }
+
+    /// A document that names `cores` channels for tunnels, claimed as the successor claims
+    /// it, with the ends the predecessor keeps: of the ready pipe and of each channel.
+    fn claimed_with_channels(cores: usize) -> (Result<Start, String>, OwnedFd, Vec<OwnedFd>) {
+        let (ours, theirs): (Vec<OwnedFd>, Vec<OwnedFd>) = (0..cores)
+            .map(|_| channel::Channel::pair().unwrap())
+            .unzip();
+        let (document, ready_r, ready_w, control_r, _control_w) = described(&[], None);
+        let document = Document {
+            tunnels: theirs.iter().map(AsRawFd::as_raw_fd).collect(),
+            ..document
+        };
+        hand_down(ready_w, control_r, Vec::new());
+        for fd in theirs {
+            let _ = fd.into_raw_fd();
+        }
+        // SAFETY: every descriptor the document names was given up above.
+        (unsafe { document.claim() }, ready_r, ours)
+    }
+
+    fn said(ready_r: OwnedFd) -> String {
+        let mut said = String::new();
+        io::Read::read_to_string(&mut std::fs::File::from(ready_r), &mut said).unwrap();
+        said
+    }
+
+    #[test]
+    fn a_claim_takes_the_channels_for_tunnels_a_document_names() {
+        let (start, _ready_r, ours) = claimed_with_channels(2);
+        let mut predecessor = start.unwrap().predecessor.unwrap();
+        let mut theirs = predecessor.take_tunnels();
+        assert_eq!(theirs.len(), 2);
+        assert!(predecessor.take_tunnels().is_empty(), "taken once");
+        for (ours, theirs) in ours.into_iter().zip(theirs.drain(..)) {
+            // SAFETY: reads the flags of an open descriptor.
+            let flags = unsafe { libc::fcntl(theirs.as_raw_fd(), libc::F_GETFD) };
+            assert_eq!(
+                flags & libc::FD_CLOEXEC,
+                libc::FD_CLOEXEC,
+                "not passed on to a program this process starts"
+            );
+            let (mut ours, mut theirs) = (
+                std::os::unix::net::UnixStream::from(ours),
+                std::os::unix::net::UnixStream::from(theirs),
+            );
+            io::Write::write_all(&mut ours, b"core").unwrap();
+            let mut got = [0u8; 4];
+            io::Read::read_exact(&mut theirs, &mut got).unwrap();
+            assert_eq!(&got, b"core", "each channel reaches its own other end");
+        }
+    }
+
+    #[test]
+    fn a_descriptor_for_tunnels_that_is_no_unix_stream_socket_fails_the_claim() {
+        let (document, _ready_r, ready_w, control_r, _control_w) = described(&[], None);
+        let (not_a_socket, _other) = pipe();
+        let document = Document {
+            tunnels: vec![not_a_socket.as_raw_fd()],
+            ..document
+        };
+        hand_down(ready_w, control_r, Vec::new());
+        let number = not_a_socket.into_raw_fd();
+        // SAFETY: every descriptor the document names was given up above.
+        let refused = unsafe { document.claim() }.err().unwrap();
+        assert!(
+            refused.contains(&format!("descriptor {number} for tunnels")),
+            "{refused}"
+        );
+        assert!(!is_open(number), "closed with the rest of the document");
+    }
+
+    #[test]
+    fn a_successor_says_it_takes_tunnels_only_to_a_predecessor_that_made_channels() {
+        let takes = Capabilities { tunnels: true };
+        let (start, ready_r, _ours) = claimed_with_channels(1);
+        start.unwrap().predecessor.unwrap().ready(takes).unwrap();
+        assert_eq!(said(ready_r), "ready tunnels=1\n");
+
+        let (start, ready_r, _ours) = claimed_with_channels(1);
+        let mut predecessor = start.unwrap().predecessor.unwrap();
+        predecessor.ready(Capabilities::default()).unwrap();
+        assert_eq!(said(ready_r), "ready\n", "a successor that takes none");
+
+        // A predecessor that names no channel knows no capability: to it, any line but
+        // `ready` is a failure.
+        let (start, ready_r, _ours) = claimed_with_channels(0);
+        start.unwrap().predecessor.unwrap().ready(takes).unwrap();
+        assert_eq!(said(ready_r), "ready\n");
+    }
+
+    #[test]
+    fn a_predecessor_reads_the_capabilities_it_knows_and_ignores_the_others() {
+        let none = Capabilities::default();
+        let takes = Capabilities { tunnels: true };
+        assert_eq!(Capabilities::parse("ready"), Some(none));
+        assert_eq!(Capabilities::parse("ready tunnels=1"), Some(takes));
+        assert_eq!(Capabilities::parse("ready later=3 tunnels=1"), Some(takes));
+        assert_eq!(Capabilities::parse("ready later=3"), Some(none));
+        assert_eq!(
+            Capabilities::parse("ready tunnels=2"),
+            Some(none),
+            "tunnels over another protocol than this build speaks"
+        );
+        assert_eq!(Capabilities::parse("ready tunnels=10"), Some(none));
+        for line in ["", "readytunnels=1", "failed ready", "failed tunnels=1"] {
+            assert_eq!(Capabilities::parse(line), None, "{line:?}");
+        }
+        assert_eq!(Capabilities::parse(takes.line().trim_end()), Some(takes));
+        assert_eq!(Capabilities::parse(none.line().trim_end()), Some(none));
     }
 
     #[test]
@@ -879,6 +1081,7 @@ mod tests {
                 },
                 previous: None,
             }),
+            tunnels: Vec::new(),
         };
         let wire = serde_json::json!({
             "version": 1,
@@ -895,6 +1098,15 @@ mod tests {
         });
         assert_eq!(serde_json::to_value(&document).unwrap(), wire);
         assert_eq!(Document::parse(&wire.to_string()).unwrap(), document);
+
+        let document = Document {
+            tunnels: vec![14, 15],
+            ..document
+        };
+        let mut wire = wire;
+        wire["tunnels"] = serde_json::json!([14, 15]);
+        assert_eq!(serde_json::to_value(&document).unwrap(), wire);
+        assert_eq!(Document::parse(&wire.to_string()).unwrap(), document);
     }
 
     #[test]
@@ -905,6 +1117,10 @@ mod tests {
         let document = Document::parse(&known.to_string()).unwrap();
         assert_eq!((document.ready, document.control), (7, 9));
         assert_eq!((document.reload_socket, document.tickets), (None, None));
+        assert!(
+            document.tunnels.is_empty(),
+            "a predecessor that names no channel for tunnels sends none"
+        );
 
         let newer = serde_json::json!({ "version": 2, "sockets": "elsewhere" });
         let refused = Document::parse(&newer.to_string()).unwrap_err();
@@ -1145,11 +1361,9 @@ mod tests {
         hand_down(ready_w, control_r, Vec::new());
         // SAFETY: `hand_down` gave up every descriptor the document names.
         let mut predecessor = unsafe { document.claim() }.unwrap().predecessor.unwrap();
-        predecessor.ready().unwrap();
+        predecessor.ready(Capabilities::default()).unwrap();
         predecessor.failed("too late to matter");
-        let mut said = String::new();
-        io::Read::read_to_string(&mut std::fs::File::from(ready_r), &mut said).unwrap();
-        assert_eq!(said, "ready\n");
+        assert_eq!(said(ready_r), "ready\n");
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1196,11 +1410,98 @@ mod tests {
         use super::super::stand_in::{READ, shell};
 
         fn offered(script: &str, patience: Duration) -> Result<Successor, String> {
+            offered_channels(script, 0, patience)
+        }
+
+        /// An offer by a predecessor of `cores` cores.
+        fn offered_channels(
+            script: &str,
+            cores: usize,
+            patience: Duration,
+        ) -> Result<Successor, String> {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
-            runtime.block_on(offer(&shell(script), Vec::new(), None, None, patience))
+            runtime.block_on(offer(
+                &shell(script),
+                Vec::new(),
+                None,
+                None,
+                cores,
+                patience,
+            ))
+        }
+
+        /// The descriptors a document names for tunnels, as the successor `script` saw them
+        /// written to `seen`.
+        fn named_channels(seen: &std::path::Path) -> Vec<RawFd> {
+            let document: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(seen).unwrap()).unwrap();
+            serde_json::from_value(document["tunnels"].clone()).unwrap()
+        }
+
+        #[test]
+        fn a_successor_that_knows_no_capability_is_ready_and_is_sent_no_tunnel() {
+            let dir = tempfile::tempdir().unwrap();
+            let seen = dir.path().join("document");
+            // What a version without tunnels does with the document: it reads the fields it
+            // knows and answers `ready`.
+            let script = format!(
+                r#"{READ}
+                printf %s "$doc" > {seen}.part && mv {seen}.part {seen}
+                echo ready > "/proc/self/fd/$ready"
+                cat "/proc/self/fd/$control" > /dev/null"#,
+                seen = seen.display()
+            );
+            let successor = offered_channels(&script, 2, Duration::from_secs(10)).unwrap();
+            assert_eq!(
+                named_channels(&seen).len(),
+                2,
+                "a channel per core was offered"
+            );
+            assert!(
+                successor.tunnels.is_empty(),
+                "no channel is kept towards a successor that did not say it takes tunnels"
+            );
+            successor.promote().unwrap();
+        }
+
+        #[test]
+        fn a_successor_that_takes_tunnels_keeps_a_channel_per_core() {
+            let dir = tempfile::tempdir().unwrap();
+            let seen = dir.path().join("document");
+            let script = format!(
+                r#"{READ}
+                printf %s "$doc" > {seen}.part && mv {seen}.part {seen}
+                echo "ready later=3 tunnels=1" > "/proc/self/fd/$ready"
+                cat "/proc/self/fd/$control" > /dev/null"#,
+                seen = seen.display()
+            );
+            let successor = offered_channels(&script, 3, Duration::from_secs(10)).unwrap();
+            let named = named_channels(&seen);
+            assert_eq!(named.len(), 3);
+            assert_eq!(successor.tunnels.len(), 3, "one channel per core, kept");
+            for ours in &successor.tunnels {
+                assert!(channel::Channel::check(ours.as_fd()).is_ok());
+            }
+            successor.promote().unwrap();
+        }
+
+        #[test]
+        fn a_predecessor_with_no_core_to_move_tunnels_from_names_no_channel() {
+            let dir = tempfile::tempdir().unwrap();
+            let seen = dir.path().join("document");
+            let script = format!(
+                r#"{READ}
+                printf %s "$doc" > {seen}.part && mv {seen}.part {seen}
+                echo "ready tunnels=1" > "/proc/self/fd/$ready""#,
+                seen = seen.display()
+            );
+            let successor = offered(&script, Duration::from_secs(10)).unwrap();
+            let document = std::fs::read_to_string(&seen).unwrap();
+            assert!(!document.contains("tunnels"), "{document}");
+            assert!(successor.tunnels.is_empty());
         }
 
         /// Whether `pid` still runs (a process that exited and awaits its parent does not).
@@ -1310,7 +1611,7 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            let offer = offer(&launch, Vec::new(), None, None, Duration::from_secs(10));
+            let offer = offer(&launch, Vec::new(), None, None, 0, Duration::from_secs(10));
             let error = runtime.block_on(offer).err().unwrap();
             assert!(error.starts_with("cannot start it: "), "{error}");
         }
