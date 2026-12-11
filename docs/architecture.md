@@ -90,6 +90,8 @@ command line.
 | `src/files/negotiate.rs` | content coding choice, conditionals, ranges, content types |
 | `src/encode.rs` | dynamic compression |
 | `src/tls/mod.rs` | the certificate store, server and client configs, session tickets, handshakes |
+| `src/tls/record.rs` | the record layer of an established TLS connection: its keys and sequence numbers, sealing and opening in the caller's buffers |
+| `src/tls/schedule.rs` | the TLS 1.3 key schedule after the handshake: the traffic secrets rustls derived, and the keys and secrets that follow from them |
 | `src/tls/ktls.rs` | kernel TLS offload, not wired in: every TLS connection uses the user-space record layer |
 | `src/net/mod.rs` | sockets and transports |
 | `src/net/listen.rs` | per-core listening sockets |

@@ -997,6 +997,81 @@ fn client_key_update_rotates_both_directions() {
     );
 }
 
+/// Handshakes that interleave on one thread share the slot rustls logs their traffic secrets
+/// to. Each connection must end up with its own: only then does it follow its client's key
+/// update.
+#[test]
+fn handshakes_that_interleave_on_a_thread_each_keep_their_own_traffic_secrets() {
+    const CLIENTS: usize = 12;
+    let config = server(&store());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    // Every client connects before any says hello, so the server holds all the handshakes at
+    // once, and suites of both hashes take turns.
+    let start = Arc::new(std::sync::Barrier::new(CLIENTS));
+    let clients: Vec<_> = (0..CLIENTS)
+        .map(|i| {
+            let start = start.clone();
+            std::thread::spawn(move || {
+                let suite = [
+                    suites::TLS13_AES_128_GCM_SHA256,
+                    suites::TLS13_AES_256_GCM_SHA384,
+                    suites::TLS13_CHACHA20_POLY1305_SHA256,
+                ][i % 3];
+                let client = Client::with(&[], Some(suite));
+                let name = ServerName::try_from("a.test").unwrap();
+                let conn = ClientConnection::new(client.config.clone(), name).unwrap();
+                let tcp = TcpStream::connect(addr).unwrap();
+                tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut tls = StreamOwned::new(conn, tcp);
+                start.wait();
+                while tls.conn.is_handshaking() {
+                    tls.conn.complete_io(&mut tls.sock).unwrap();
+                }
+                for round in 0..3u8 {
+                    tls.conn.refresh_traffic_keys().unwrap();
+                    let sent = [i as u8, round, 7, 7, 7];
+                    tls.write_all(&sent).unwrap();
+                    let mut reply = [0u8; 5];
+                    tls.read_exact(&mut reply).unwrap();
+                    assert_eq!(reply, sent, "client {i}, round {round}");
+                }
+            })
+        })
+        .collect();
+    let accepted: Vec<TcpStream> = (0..CLIENTS).map(|_| listener.accept().unwrap().0).collect();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime(), async {
+        let serving: Vec<_> = accepted
+            .into_iter()
+            .map(|tcp| {
+                tcp.set_nonblocking(true).unwrap();
+                let config = config.clone();
+                tokio::task::spawn_local(async move {
+                    let sock = Socket::from_fd(tcp.into()).unwrap();
+                    let (mut io, _) = self::accepted(sock, config).await;
+                    let mut buf = BytesMut::new();
+                    for _ in 0..3 {
+                        while buf.len() < 5 {
+                            assert!(io.read(&mut buf).await.unwrap() > 0);
+                        }
+                        let request = buf.split_to(5);
+                        io.write_all_vectored(&mut [IoSlice::new(&request)])
+                            .await
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for task in serving {
+            task.await.unwrap();
+        }
+    });
+    for client in clients {
+        client.join().unwrap();
+    }
+}
+
 #[test]
 fn echoed_requests_allocate_nothing_after_warm_up() {
     const WARM: usize = 20;

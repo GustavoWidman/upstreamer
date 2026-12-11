@@ -35,6 +35,8 @@ h3-quinn = "0.0.10"
 rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
 rustls-pki-types = { version = "1.16", features = ["std"] }
 aws-lc-rs = "1.19"
+# Wipes buffers that held key material.
+zeroize = "1.9"
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "crypto"] }
 
 # Config and plan.

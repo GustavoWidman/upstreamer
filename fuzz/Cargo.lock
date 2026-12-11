@@ -1175,6 +1175,7 @@ dependencies = [
  "socket2",
  "tokio",
  "toml_edit",
+ "zeroize",
  "zstd",
 ]
 
