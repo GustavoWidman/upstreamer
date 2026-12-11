@@ -968,7 +968,7 @@ mod tests {
     #[test]
     fn a_descriptor_for_tunnels_that_is_no_unix_stream_socket_fails_the_claim() {
         let (document, _ready_r, ready_w, control_r, _control_w) = described(&[], None);
-        let (not_a_socket, _other) = pipe();
+        let (not_a_socket, other) = pipe();
         let document = Document {
             tunnels: vec![not_a_socket.as_raw_fd()],
             ..document
@@ -981,7 +981,21 @@ mod tests {
             refused.contains(&format!("descriptor {number} for tunnels")),
             "{refused}"
         );
-        assert!(!is_open(number), "closed with the rest of the document");
+        // Not by its number, which a test running alongside may be given as soon as it is
+        // free: the pipe has no reader left. A child another test forks holds a copy until it
+        // runs its program, so that may take a moment.
+        let mut other = std::fs::File::from(other);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match io::Write::write(&mut other, b"x") {
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => break,
+                written => assert!(
+                    std::time::Instant::now() < deadline,
+                    "the pipe is still read: closed with the rest of the document? {written:?}"
+                ),
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]
