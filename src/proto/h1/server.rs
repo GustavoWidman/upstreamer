@@ -68,7 +68,8 @@ use std::time::Duration;
 /// a longer one closes it.
 const MAX_DRAIN: u64 = 64 * 1024;
 /// How long a closing connection is read from, so the last response reaches a client that
-/// is still sending.
+/// is still sending. Also how long a drain that closes idle connections waits for the first
+/// request of a connection that has carried none.
 const LINGER: Duration = Duration::from_secs(2);
 
 /// Serves one connection until close, error, idle timeout or shutdown. Between requests the
@@ -86,6 +87,7 @@ pub(crate) fn serve(core: Rc<Core>, mut io: Transport, info: ConnInfo) -> impl F
         let drain = core.until_idle_close();
         tokio::pin!(drain);
         let mut drain_watched = false;
+        let mut first = true;
         let close = loop {
             if carry.is_none() {
                 watch.set(Some(core.snapshot().plan.server.keep_alive));
@@ -100,6 +102,7 @@ pub(crate) fn serve(core: Rc<Core>, mut io: Transport, info: ConnInfo) -> impl F
                         &mut watch,
                         drain.as_mut(),
                         &mut drain_watched,
+                        first,
                     )
                 });
                 if let Err(close) = woken.await {
@@ -108,7 +111,10 @@ pub(crate) fn serve(core: Rc<Core>, mut io: Transport, info: ConnInfo) -> impl F
             }
             let request = request(&core, &mut io, info, carry.take(), &mut watch);
             match core.requests.run(request).await {
-                Ok(next) => carry = next,
+                Ok(next) => {
+                    first = false;
+                    carry = next;
+                }
                 Err(close) => break close,
             }
         };
@@ -191,10 +197,15 @@ async fn request(
     }
 }
 
-/// The wait for the next request: until the connection is readable, without holding any
-/// buffer (idle keep-alive connections cost only their socket and their task's state). Ends on
-/// keep-alive timeout or shutdown. A poll function rather than an `async fn`, so the wait adds
-/// no state of its own to the connection's task.
+/// The wait for the next request, the connection's `first` or a later one: until the
+/// connection is readable, without holding any buffer (idle keep-alive connections cost only
+/// their socket and their task's state). Ends on keep-alive timeout or shutdown. A poll
+/// function rather than an `async fn`, so the wait adds no state of its own to the
+/// connection's task.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the connection's pieces are borrowed separately"
+)]
 fn poll_idle(
     cx: &mut Context<'_>,
     core: &Core,
@@ -203,6 +214,7 @@ fn poll_idle(
     watch: &mut Deadline,
     drain: Pin<&mut impl Future<Output = ()>>,
     drain_watched: &mut bool,
+    first: bool,
 ) -> Poll<Result<(), Close>> {
     // A request that has arrived is answered even while draining, with `Connection: close`:
     // its client sent it before it could know, and it may be the first request of a
@@ -210,26 +222,31 @@ fn poll_idle(
     if let Poll::Ready(ready) = readable.poll(cx) {
         return Poll::Ready(ready.map_err(Close::Io));
     }
-    // Readiness can lag behind a request that has arrived: one already queued when the
-    // connection was accepted (listeners accept only once the client sent something), or one
-    // that came since the reactor last ran. So a shutdown asks the kernel before it closes.
-    let shut = || {
+    // The drain signal is polled once per connection: it keeps this task's waker from then on,
+    // and each later wait reads the flag when it is woken. Polling it per wait would take the
+    // signal's lock per request.
+    let closing = core.closing_idle.get()
+        || (!*drain_watched && {
+            *drain_watched = true;
+            drain.poll(cx).is_ready()
+        });
+    if closing {
+        // Readiness can lag behind a request that has arrived: one already queued when the
+        // connection was accepted (listeners accept only once the client sent something), or
+        // one that came since the reactor last ran. So a shutdown asks the kernel before it
+        // closes.
         if io.input_pending() {
-            Poll::Ready(Ok(()))
-        } else {
-            Poll::Ready(Err(Close::Shutdown))
+            return Poll::Ready(Ok(()));
         }
-    };
-    if core.closing_idle.get() {
-        return shut();
-    }
-    // Polled once per connection: the drain signal keeps this task's waker from then on, and
-    // each later wait reads the flag above when it is woken. Polling it per wait would take
-    // the signal's lock per request.
-    if !*drain_watched {
-        *drain_watched = true;
-        if drain.poll(cx).is_ready() {
-            return shut();
+        if !first {
+            return Poll::Ready(Err(Close::Shutdown));
+        }
+        // A connection that has carried no request is not idle: its client opened it to send
+        // one, which over TLS leaves right behind the handshake and can arrive a moment after
+        // it. Closed before it arrives, that request gets no answer, so the wait goes on for
+        // a while; a client that sends nothing in that time is closed like an idle one.
+        if watch.left().is_none_or(|left| left > LINGER) {
+            watch.set(Some(LINGER));
         }
     }
     watch.poll_expired(cx).map(|()| Err(Close::Timeout))
@@ -1071,7 +1088,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_that_arrived_is_answered_while_idle_connections_close() {
+    fn a_first_request_is_answered_while_idle_connections_close() {
         use crate::exchange::{Proto, Scheme};
         use crate::plan::{ListenerKey, ListenerKind};
         use crate::runtime::Generation;
@@ -1113,16 +1130,45 @@ mod tests {
              connection closed: {answered:?}"
         );
 
-        let nothing = block_on(async {
+        let paused = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap()
+        };
+        let late = paused().block_on(async {
             let (io, mut client) = pair();
-            serve(core.clone(), io, info).await;
+            let send = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                client
+                    .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
+                    .unwrap();
+            };
+            tokio::join!(serve(core.clone(), io, info), send);
             let mut got = Vec::new();
             client.read_to_end(&mut got).unwrap();
-            got
+            String::from_utf8_lossy(&got).into_owned()
         });
         assert!(
-            nothing.is_empty(),
-            "a connection with nothing sent closes at once"
+            late.starts_with("HTTP/1.1 200") && late.contains("\r\nconnection: close\r\n"),
+            "the first request of a connection, arriving a moment after the stop, is answered: \
+             {late:?}"
+        );
+
+        let (nothing, waited) = paused().block_on(async {
+            let (io, mut client) = pair();
+            let started = tokio::time::Instant::now();
+            serve(core.clone(), io, info).await;
+            let waited = started.elapsed();
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).unwrap();
+            (got, waited)
+        });
+        assert!(nothing.is_empty(), "{nothing:?}");
+        assert_eq!(
+            waited, LINGER,
+            "a connection with nothing sent closes once its first request had time to come"
         );
     }
 
