@@ -140,28 +140,28 @@ impl UpstreamBody {
     pub async fn next_kept(
         &mut self,
         core: &Core,
-        own: &mut Option<Lender>,
+        own: &mut Option<Box<Lender>>,
     ) -> io::Result<Option<Bytes>> {
-        if let Some(piece) = own.as_mut().and_then(Lender::next_lent) {
+        if let Some(piece) = own.as_deref_mut().and_then(Lender::next_lent) {
             return Ok(Some(piece));
         }
         let UpstreamBody { conn, track, .. } = self;
         let mut data: SmallVec<[Range<usize>; 4]> = SmallVec::new();
         loop {
-            let buf = own.as_mut().map_or(&mut conn.buf, Lender::buf);
+            let buf = own.as_deref_mut().map_or(&mut conn.buf, Lender::buf);
             data.clear();
             let taken = track
                 .decode(buf, &mut data)
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
             let lend =
                 data.len() <= LEND_PIECES && data.iter().map(Range::len).sum::<usize>() >= LEND;
-            let chunk = match own.as_mut() {
+            let chunk = match own.as_deref_mut() {
                 Some(lender) if lend => {
                     lender.lend(&data, taken);
                     lender.next_lent()
                 }
                 _ => {
-                    let buf = own.as_mut().map_or(&mut conn.buf, Lender::buf);
+                    let buf = own.as_deref_mut().map_or(&mut conn.buf, Lender::buf);
                     let chunk = relay::copy_data(buf, &data);
                     buf.advance(taken);
                     chunk
@@ -177,10 +177,10 @@ impl UpstreamBody {
                 return Ok(None);
             }
             if own.is_none() && track.remaining().is_none_or(|left| left > SMALL as u64) {
-                *own = Some(Lender::new(&conn.buf));
+                *own = Some(Box::new(Lender::new(&conn.buf)));
                 core.bufs.put(std::mem::take(&mut conn.buf));
             }
-            let buf = own.as_mut().map_or(&mut conn.buf, Lender::buf);
+            let buf = own.as_deref_mut().map_or(&mut conn.buf, Lender::buf);
             if conn.io.read(buf).await? == 0 && !track.close() {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }

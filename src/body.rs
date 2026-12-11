@@ -78,7 +78,7 @@ impl Body {
     pub async fn next_kept_chunk(
         &mut self,
         core: &Core,
-        own: &mut Option<Lender>,
+        own: &mut Option<Box<Lender>>,
     ) -> io::Result<Option<Bytes>> {
         match self {
             Body::Upstream(upstream) => {
