@@ -654,6 +654,39 @@ fn each_address_of_an_http3_site_advertises_its_own_port() {
     }
 }
 
+/// Read the server's control and QPACK streams even with a small receive window.
+fn read_critical_streams(quic: &quinn::Connection) {
+    let peer = quic.clone();
+    tokio::spawn(async move {
+        while let Ok(mut uni) = peer.accept_uni().await {
+            tokio::spawn(
+                async move { while let Ok(Some(_)) = uni.read_chunk(1024, true).await {} },
+            );
+        }
+    });
+}
+
+/// The first flow-control window can end inside the head, inside the body or past both.
+/// The response must carry every byte exactly once in all three cases.
+#[tokio::test]
+async fn a_buffered_response_across_stream_windows() {
+    let blob = Arc::new(payload(1024));
+    let origin = transfer_origin(blob.clone());
+    let (_proxy, port) = h3_proxy(json!([{ "proxy": origin.url() }]));
+    let request = frame(0x01, &get_section(HOST, 0));
+    for window in [8u32, 64, 4096] {
+        let mut transport = quinn::TransportConfig::default();
+        transport.stream_receive_window(window.into());
+        let (_endpoint, quic) = quic_with(port.addr, transport).await;
+        read_critical_streams(&quic);
+        let response = raw_outcome(&quic, &request).await.unwrap();
+        let mut bytes = response.as_slice();
+        assert_eq!(take_varint(&mut bytes), Some(0x01));
+        let len = take_varint(&mut bytes).unwrap() as usize;
+        assert_eq!(&bytes[len..], frame(0x00, &blob), "window {window}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_megabyte_streams_both_ways_with_and_without_a_length() {
     let blob = Arc::new(payload(1 << 20));
@@ -1994,14 +2027,7 @@ async fn a_head_answered_408_is_released_while_the_client_holds_the_408_back() {
     let mut transport = quinn::TransportConfig::default();
     transport.stream_receive_window(8u32.into());
     let (_endpoint, quic) = quic_with(port.addr, transport).await;
-    let peer = quic.clone();
-    tokio::spawn(async move {
-        while let Ok(mut uni) = peer.accept_uni().await {
-            tokio::spawn(
-                async move { while let Ok(Some(_)) = uni.read_chunk(1024, true).await {} },
-            );
-        }
-    });
+    read_critical_streams(&quic);
     // A HEADERS frame of maxHeadBytes, three quarters of which is sent.
     let mut part = Vec::new();
     varint(0x01, &mut part);

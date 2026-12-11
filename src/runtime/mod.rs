@@ -393,6 +393,8 @@ pub(crate) struct Core {
     pub exchanges: ExchangePool,
     /// Blocks the HTTP/1.1 driver runs each request in.
     pub requests: slots::Slots,
+    /// HTTP/3 request futures have a different layout, so they need their own free list.
+    pub h3_requests: slots::Slots,
     pub upstreams: Pools,
     pub clock: Clock,
     /// This core's access log buffers; written when the core drops.
@@ -439,6 +441,7 @@ impl Core {
             bufs: BufPool::default(),
             exchanges: ExchangePool::default(),
             requests: slots::Slots::default(),
+            h3_requests: slots::Slots::default(),
             upstreams: Pools::default(),
             clock: Clock::new(),
             access: access::Writer::new(generation.access.clone()),

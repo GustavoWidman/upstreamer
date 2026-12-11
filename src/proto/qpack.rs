@@ -7,6 +7,7 @@
 //! (section 2.1.2). Literals take the Huffman code of HPACK (section 4.1.2) where that is
 //! shorter. The client's sections are held to the same: its table has capacity 0.
 
+use super::head::{self, Wire};
 use super::huffman;
 use crate::msg::Status;
 
@@ -69,11 +70,14 @@ impl Section<'_> {
     /// Appends a field. A field that may not be sent is left out: a name that is not a
     /// lowercase token (RFC 9114 section 4.2) or a value with a control byte but a tab.
     pub fn field(&mut self, name: &[u8], value: &[u8]) {
-        if !token(name) || !sendable(value) {
+        // The static table contains only lowercase tokens here. Only a literal
+        // name needs a separate check, but either form can carry a literal value.
+        let entries = entries(name);
+        if (entries.is_none() && !head::token(name)) || !head::clean(Wire::H3, value) {
             return;
         }
         self.size += (name.len() + value.len()) as u64 + FIELD_OVERHEAD;
-        let Some(entries) = entries(name) else {
+        let Some(entries) = entries else {
             string(self.out, 3, LITERAL_NAME, name);
             return string(self.out, 7, 0, value);
         };
@@ -127,19 +131,6 @@ fn string(out: &mut Vec<u8>, prefix: u32, flags: u8, plain: &[u8]) {
         integer(out, prefix, flags, plain.len());
         out.extend_from_slice(plain);
     }
-}
-
-/// Whether `name` is a field name HTTP/3 may carry: a token without uppercase letters.
-fn token(name: &[u8]) -> bool {
-    let valid =
-        |&b: &u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b"!#$%&'*+-.^_`|~".contains(&b);
-    !name.is_empty() && name.iter().all(valid)
-}
-
-/// Whether a field value may be sent: no control byte but a tab. NUL, CR and LF would let a
-/// value end the field for a peer that forwards it as HTTP/1.1.
-fn sendable(value: &[u8]) -> bool {
-    !value.iter().any(|&b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
 /// The static table (RFC 9204 Appendix A): a name and a value per index.
@@ -675,6 +666,8 @@ mod tests {
             ("x-crlf", "a\r\nb: c"),
             ("x-nul", "a\0b"),
             ("x-del", "a\x7fb"),
+            ("date", "a\rb"),
+            ("content-type", "a\x7fb"),
             ("x-kept", "a\tb"),
         ];
         let (section, size) = section(200, &fields);
@@ -769,7 +762,7 @@ mod tests {
     #[test]
     fn what_is_written_decodes_whatever_its_bytes() {
         let values = (0u8..=255)
-            .filter(|&b| sendable(&[b]))
+            .filter(|&b| b == b'\t' || (b >= 0x20 && b != 0x7f))
             .map(|b| vec![b, b'a', b, b]);
         for value in values {
             let mut section = Vec::new();

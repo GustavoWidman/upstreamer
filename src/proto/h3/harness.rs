@@ -454,7 +454,10 @@ async fn serve_request(request: Request<Client>, seen: Rc<Seen>) {
 async fn respond(send: &mut Outgoing<Client>, status: u16) {
     const BODY: &[u8] = b"body\n";
     let status = Status::new(status).expect("a status code");
-    if (send.head(status, |_| {}, Some(BODY.len() as u64)).await).is_ok()
+    if (send
+        .head(status, |_| {}, Some(BODY.len() as u64), &[])
+        .await)
+        .is_ok()
         && send.data(Bytes::from_static(BODY)).await.is_ok()
     {
         let _ = send.finish();
