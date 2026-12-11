@@ -494,10 +494,15 @@ fn drained(mut stream: impl Read) -> usize {
 #[test]
 fn a_client_that_takes_nothing_of_a_response_is_closed_after_the_keep_alive_timeout() {
     const LEN: usize = 64 << 20;
-    let origin = Origin::answering(|_| {
-        let mut out = format!("HTTP/1.1 200 OK\r\nContent-Length: {LEN}\r\n\r\n").into_bytes();
-        out.resize(out.len() + LEN, b'o');
-        out
+    // Made once: filling 64 MiB byte by byte takes an unoptimised build seconds on a slow or
+    // throttled CPU, time in which the proxy has nothing to send and so nothing stalls.
+    let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {LEN}\r\n\r\n").into_bytes();
+    response.resize(response.len() + LEN, b'o');
+    let (answers, answered) = std::sync::mpsc::channel();
+    let origin = Origin::answering(move |_| {
+        let answer = response.clone();
+        let _ = answers.send(());
+        answer
     });
     let tree = tempfile::tempdir().unwrap();
     std::fs::write(tree.path().join("large.bin"), vec![b'f'; LEN]).unwrap();
@@ -538,6 +543,12 @@ fn a_client_that_takes_nothing_of_a_response_is_closed_after_the_keep_alive_time
             &[b"http/1.1"],
         );
         tls.write_all(request("tls.example").as_bytes()).unwrap();
+        if path == "/proxied" {
+            // The client stalls from the moment the origin answers both requests.
+            for _ in 0..2 {
+                answered.recv_timeout(support::PATIENCE).unwrap();
+            }
+        }
         std::thread::sleep(stalled);
         let taken = drained(client.stream());
         assert!(taken < LEN, "{path}: {taken} bytes came, nothing was cut");
