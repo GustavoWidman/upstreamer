@@ -13,7 +13,7 @@
 
 use crate::encode::EncodedBody;
 use crate::files::FileBody;
-use crate::net::buf::LARGE;
+use crate::net::buf::{LARGE, Lender};
 use crate::proto::h1::server::H1Body;
 use crate::proxy::UpstreamBody;
 use crate::runtime::Core;
@@ -74,10 +74,15 @@ impl Body {
     /// [`Body::next_chunk`] for a writer that keeps each chunk after the write (h3: quinn holds
     /// stream data until the client acknowledges it). An origin's chunk is then never a slice
     /// of the buffer its connection reads into next: see [`UpstreamBody::next_kept`].
-    pub async fn next_kept_chunk(&mut self, core: &Core) -> io::Result<Option<Bytes>> {
+    /// `own` holds the buffers an origin's body is read into from one call to the next.
+    pub async fn next_kept_chunk(
+        &mut self,
+        core: &Core,
+        own: &mut Option<Lender>,
+    ) -> io::Result<Option<Bytes>> {
         match self {
             Body::Upstream(upstream) => {
-                let next = upstream.next_kept(core).await;
+                let next = upstream.next_kept(core, own).await;
                 self.upstream_end(core, next)
             }
             _ => self.next_chunk(core).await,

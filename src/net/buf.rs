@@ -5,9 +5,14 @@
 //! A large buffer can also be lent filled: all of its bytes initialised, for code that writes
 //! through a `&mut [u8]`, such as an AEAD sealing out of place. A filled buffer goes back
 //! filled, so it is zeroed once, when it first leaves the pool filled, not on every loan.
+//!
+//! A [`Lender`] reads into large buffers of a pool of its thread and lends their bytes out as
+//! `Bytes` that own the buffer, for a writer that keeps what it is given after the write.
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
+use smallvec::SmallVec;
 use std::cell::RefCell;
+use std::ops::Range;
 
 pub(crate) const SMALL: usize = 16 * 1024;
 pub(crate) const LARGE: usize = 64 * 1024;
@@ -114,9 +119,224 @@ impl BufPool {
     }
 }
 
+thread_local! {
+    /// The large buffers [`Lender`]s read into. Apart from a core's own pool: a lent buffer
+    /// comes back when the last `Bytes` of it drops, inside whoever kept it, and only a
+    /// thread's own state can be reached from there.
+    static LENDING: BufPool = BufPool::default();
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Buffers this thread has lent and not had back.
+    static LENT_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Buffers the calling thread has lent and not had back: one dropped on another thread never
+/// comes back.
+#[cfg(test)]
+pub(crate) fn lent_out() -> usize {
+    LENT_OUT.get()
+}
+
+/// A large buffer to read into, whose bytes are lent out with the buffer itself: for a writer
+/// that keeps what it is given after the write, as quinn keeps stream data until the peer
+/// acknowledges it. A slice of a buffer that later reads go into would keep that buffer from
+/// its pool for as long; a lent buffer is the loan's alone, and goes back to this thread's
+/// pool when the last `Bytes` of it drops, while reading goes on in another.
+pub(crate) struct Lender {
+    buf: BytesMut,
+    /// Pieces lent and not yet taken, last first.
+    lent: SmallVec<[Bytes; 4]>,
+}
+
+impl Lender {
+    /// A lender with a buffer from this thread's pool, holding `start`.
+    pub fn new(start: &[u8]) -> Lender {
+        let mut buf = take_lending();
+        buf.extend_from_slice(start);
+        Lender {
+            buf,
+            lent: SmallVec::new(),
+        }
+    }
+
+    /// The buffer to read into and take bytes from.
+    pub fn buf(&mut self) -> &mut BytesMut {
+        &mut self.buf
+    }
+
+    /// Lends the `data` ranges of the buffer's bytes, each as `Bytes` that own the buffer, to
+    /// be taken in order with [`Lender::next_lent`]. The bytes from `rest` on move to another
+    /// buffer from the pool, which takes the reads from here on.
+    pub fn lend(&mut self, data: &[Range<usize>], rest: usize) {
+        let mut next = take_lending();
+        next.extend_from_slice(&self.buf[rest..]);
+        let buf = std::mem::replace(&mut self.buf, next);
+        let home = LENDING.try_with(home).unwrap_or(0);
+        #[cfg(test)]
+        LENT_OUT.set(LENT_OUT.get() + 1);
+        let whole = Bytes::from_owner(Lent { buf, home });
+        self.lent
+            .extend(data.iter().rev().map(|range| whole.slice(range.clone())));
+    }
+
+    /// The next piece lent and not yet taken.
+    pub fn next_lent(&mut self) -> Option<Bytes> {
+        self.lent.pop()
+    }
+}
+
+impl Drop for Lender {
+    fn drop(&mut self) {
+        give_back(std::mem::take(&mut self.buf), None);
+    }
+}
+
+/// The buffer behind lent `Bytes`, and the address of the pool it came from.
+struct Lent {
+    buf: BytesMut,
+    home: usize,
+}
+
+impl AsRef<[u8]> for Lent {
+    fn as_ref(&self) -> &[u8] {
+        &self.buf
+    }
+}
+
+impl Drop for Lent {
+    /// Back to the pool the buffer came from, when the drop is on its thread and the pool is
+    /// still there; otherwise the buffer is freed, so no thread's pool fills with buffers it
+    /// never takes.
+    fn drop(&mut self) {
+        #[cfg(test)]
+        if LENDING.try_with(home).is_ok_and(|addr| addr == self.home) {
+            let _ = LENT_OUT.try_with(|out| out.set(out.get() - 1));
+        }
+        give_back(std::mem::take(&mut self.buf), Some(self.home));
+    }
+}
+
+fn home(pool: &BufPool) -> usize {
+    std::ptr::from_ref(pool).addr()
+}
+
+fn take_lending() -> BytesMut {
+    LENDING
+        .try_with(BufPool::take_large)
+        .unwrap_or_else(|_| BytesMut::with_capacity(LARGE))
+}
+
+/// Puts `buf` in this thread's lending pool, if that is `home` (any, for `None`).
+fn give_back(mut buf: BytesMut, home_pool: Option<usize>) {
+    let _ = LENDING.try_with(move |pool| {
+        if home_pool.is_none_or(|addr| addr == home(pool)) {
+            // Moves the cursor of a buffer whose front was consumed back to its start, so
+            // `put` sorts it by its whole allocation.
+            buf.clear();
+            let _ = buf.try_reclaim(LARGE);
+            pool.put(buf);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The large buffers in this thread's lending pool.
+    fn lending_pool() -> usize {
+        LENDING.with(|pool| pool.large.borrow().len())
+    }
+
+    #[test]
+    fn a_lent_buffer_comes_back_to_its_pool_when_its_last_bytes_drop() {
+        let mut lender = Lender::new(b"head");
+        lender.buf().extend_from_slice(&[b'x'; 20_000]);
+        lender.buf().extend_from_slice(b"rest");
+        let lent_ptr = lender.buf().as_ptr();
+        let before = lending_pool();
+        lender.lend(&[4..10_004, 10_004..20_004], 20_004);
+        let first = lender.next_lent().unwrap();
+        let lent = lender.next_lent().unwrap();
+        assert_eq!(lender.next_lent(), None);
+        assert_eq!((first.len(), lent.len()), (10_000, 10_000));
+        assert!(first.iter().all(|&b| b == b'x'));
+        drop(first);
+        assert!(lent.iter().all(|&b| b == b'x'));
+        assert_eq!(
+            &lender.buf()[..],
+            b"rest",
+            "what follows moves to the next buffer"
+        );
+        assert_ne!(lender.buf().as_ptr(), lent_ptr);
+        assert_eq!(lent_out(), 1);
+        let piece = lent.slice(100..200);
+        drop(lent);
+        assert_eq!(
+            lending_pool(),
+            before,
+            "a slice of the loan still holds the buffer"
+        );
+        drop(piece);
+        assert_eq!(lent_out(), 0);
+        assert_eq!(lending_pool(), before + 1);
+        let again = LENDING.with(BufPool::take_large);
+        assert_eq!(again.as_ptr(), lent_ptr, "the lent buffer comes back");
+        assert!(
+            again.is_empty() && again.capacity() >= LARGE,
+            "whole and cleared"
+        );
+        drop(lender);
+        assert_eq!(
+            lending_pool(),
+            before + 1,
+            "the lender gives its buffer back"
+        );
+    }
+
+    #[test]
+    fn a_lent_buffer_dropped_off_its_thread_is_freed() {
+        let mut lender = Lender::new(&[b'x'; 30_000]);
+        lender.lend(std::slice::from_ref(&(0..30_000)), 30_000);
+        let lent = lender.next_lent().unwrap();
+        drop(lender);
+        let pool = lending_pool();
+        let elsewhere = std::thread::spawn(move || {
+            drop(lent);
+            lending_pool()
+        });
+        assert_eq!(
+            elsewhere.join().unwrap(),
+            0,
+            "no other thread's pool takes it"
+        );
+        assert_eq!(
+            lending_pool(),
+            pool,
+            "nor does its own, from another thread"
+        );
+        assert_eq!(lent_out(), 1, "it never comes back");
+
+        // Lent by a thread that is gone, and dropped while that thread's pool is torn down.
+        let lent = std::thread::spawn(|| {
+            thread_local! {
+                static KEPT: RefCell<Option<Bytes>> = const { RefCell::new(None) };
+            }
+            let mut lender = Lender::new(&[b'y'; 30_000]);
+            lender.lend(std::slice::from_ref(&(0..1000)), 30_000);
+            KEPT.with_borrow_mut(|k| *k = lender.next_lent());
+            let mut lender = Lender::new(&[b'y'; 30_000]);
+            lender.lend(std::slice::from_ref(&(0..30_000)), 30_000);
+            lender.next_lent().unwrap()
+        })
+        .join()
+        .unwrap();
+        assert_eq!(lent.len(), 30_000);
+        drop(lent);
+        assert_eq!(lending_pool(), pool);
+    }
 
     #[test]
     fn buffers_are_recycled_by_class() {
