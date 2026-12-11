@@ -852,7 +852,7 @@ async fn push_the_proxy_never_offered_closes_the_connection() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_pseudo_header_repeated_or_after_a_field_resets_the_request() {
+async fn a_pseudo_header_or_host_repeated_or_out_of_order_resets_the_request() {
     let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]));
     let (_endpoint, quic) = quic(port.addr).await;
     let authority = format!("{HOST}:{}", port.addr.port());
@@ -864,7 +864,21 @@ async fn a_pseudo_header_repeated_or_after_a_field_resets_the_request() {
     let mut late = get_section(&authority, 1);
     late.remove(4);
     late.push(0xc0 | 1);
-    for (what, section) in [("a repeated :path", repeated), ("a :path after age", late)] {
+    // RFC 9110 section 7.2: one Host field at most. The GET section with `host` twice, a
+    // literal name and the authority as its value both times.
+    let mut host = vec![0x20 | 4];
+    host.extend_from_slice(b"host");
+    host.push(authority.len() as u8);
+    host.extend_from_slice(authority.as_bytes());
+    let mut two_hosts = get_section(&authority, 0);
+    two_hosts.extend_from_slice(&host);
+    let one_host = two_hosts.clone();
+    two_hosts.extend_from_slice(&host);
+    for (what, section) in [
+        ("a repeated :path", repeated),
+        ("a :path after age", late),
+        ("two Host fields", two_hosts),
+    ] {
         assert_eq!(
             raw_outcome(&quic, &frame(0x01, &section)).await,
             Err(h3::error::Code::H3_MESSAGE_ERROR.value()),
@@ -873,6 +887,11 @@ async fn a_pseudo_header_repeated_or_after_a_field_resets_the_request() {
     }
     let fine = raw_outcome(&quic, &frame(0x01, &get_section(&authority, 1))).await;
     assert!(fine.is_ok(), "the same fields in order: {fine:?}");
+    let fine = raw_outcome(&quic, &frame(0x01, &one_host)).await;
+    assert!(
+        fine.is_ok(),
+        "one Host field that names the authority: {fine:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
