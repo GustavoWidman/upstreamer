@@ -375,6 +375,7 @@ async fn tunnel(
             Some(account)
         };
         let watch = &mut upgrade.conn.watch;
+        watch.set(upgrade.idle);
         moved = moving::run(core, ends, watch, upgrade.idle, sent, account).await;
     }
     core.bufs.put(std::mem::take(&mut upgrade.conn.buf));

@@ -434,9 +434,10 @@ pub(crate) enum TunnelEnd<P> {
 }
 
 /// After a 101: bytes both ways until either side closes and what it sent is delivered, or
-/// nothing moved for `idle`. Bytes already read from either side go first. `to_client` counts
-/// the bytes delivered to the client. `pause` is polled only while the tunnel has nothing to
-/// do, and ends it once it resolves.
+/// `watch` passes. The caller arms `watch`; each time bytes move it is set `idle` from then.
+/// Bytes already read from either side go first. `to_client` counts the bytes delivered to
+/// the client. `pause` is polled only while the tunnel has nothing to do, and ends it once it
+/// resolves.
 pub(crate) async fn tunnel<P>(
     ends: Ends<'_>,
     watch: &mut Deadline,
@@ -453,7 +454,6 @@ pub(crate) async fn tunnel<P>(
     let (mut client_done, mut origin_done) = (false, false);
     let mut to_origin = 0;
     let mut pause = std::pin::pin!(Some(pause));
-    watch.set(idle);
     poll_fn(|cx| {
         loop {
             let mut moved = false;

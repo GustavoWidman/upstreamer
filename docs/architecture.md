@@ -259,16 +259,18 @@ rustls's, which gives no connection out as data.
   nothing of it is half done: a record being filled is sealed, and what was read and not
   written is in two buffers. It encodes itself (`handover::tunnel::Tunnel`): the TLS session
   (suite, sequence numbers, traffic secrets or keys), the sealed records received and not
-  opened and those not yet written, the two buffers, the idle timeout, and what its request is
-  accounted with (start time, status, bytes so far, listener, origin, the access log's path
-  and fields, the metrics labels). The message goes out with the two sockets as ancillary
-  data, and the tunnel waits for one byte of answer.
+  opened and those not yet written, the two buffers, the idle timeout and the time left of it,
+  and what its request is accounted with (start time, status, bytes so far, listener, origin,
+  the access log's path and fields, the metrics labels). The message goes out with the two
+  sockets as ancillary data, and the tunnel waits for one byte of answer.
 - The successor's core decodes the message, which bounds every length, and checks what it
   cannot trust: two descriptors, each a connected TCP socket; a listener of that address and
   kind in its own plan; a cipher suite it serves and keys of that suite's sizes; log fields
   that are part of one line. It registers the sockets, rebuilds the session and answers
   `accepted`, or closes its descriptors and answers `refused`. The tunnel then runs as a
-  connection of its listener and a request in flight on its origin, and can move again.
+  connection of its listener and a request in flight on its origin, and can move again. A
+  quiet tunnel is cut when the time left of its idle timeout runs out: a move does not start
+  that timeout again.
 - On `accepted` the predecessor closes its descriptors and does nothing else: no
   `close_notify`, no FIN, no log line. On `refused`, or when the channel breaks, the tunnel
   goes on in the predecessor from the same buffers and is not offered again.

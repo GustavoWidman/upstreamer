@@ -27,6 +27,12 @@ impl Deadline {
         self.at = at;
     }
 
+    /// The time left until the deadline, zero once it has passed; `None` while disarmed.
+    pub fn left(&self) -> Option<Duration> {
+        self.at
+            .map(|at| at.saturating_duration_since(Instant::now()))
+    }
+
     /// Ready once the deadline has passed; pending while disarmed. The caller polls it from
     /// the same task that polls the guarded IO, after that IO returned pending.
     pub fn poll_expired(&mut self, cx: &mut Context<'_>) -> Poll<()> {

@@ -4,7 +4,8 @@
 //! origin until one of them closes. Its two sockets can change hands between two processes;
 //! everything else a tunnel is travels as a [`Tunnel`]: the client's TLS session and the
 //! records in flight, the bytes read from either side and not yet written to the other, the
-//! idle timeout, and what the request is accounted with once the tunnel ends.
+//! idle timeout and how much of it is left, and what the request is accounted with once the
+//! tunnel ends.
 //!
 //! The encoding is read by another version of this program. It starts with [`VERSION`], and a
 //! decoder refuses a version it does not know. Integers are big-endian, a byte string follows
@@ -72,9 +73,17 @@ pub(crate) struct Tunnel<'a> {
     pub to_origin: &'a [u8],
     /// Bytes the origin sent that the client has not been written.
     pub to_client: &'a [u8],
-    /// The tunnel ends once nothing has moved for this long.
-    pub idle: Option<Duration>,
+    pub idle: Option<Idle>,
     pub account: Account<'a>,
+}
+
+/// A tunnel's idle timeout, and how much of it is left.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Idle {
+    /// The tunnel ends once nothing has moved for this long.
+    pub after: Duration,
+    /// The time left until it ends if nothing moves: at most `after`.
+    pub left: Duration,
 }
 
 /// What the request that became a tunnel is accounted with when the tunnel ends.
@@ -164,9 +173,14 @@ impl<'a> Tunnel<'a> {
         put_bytes(out, self.to_origin, MAX_BUFFER, "bytes for the origin")?;
         put_bytes(out, self.to_client, MAX_BUFFER, "bytes for the client")?;
         put_bool(out, self.idle.is_some());
-        if let Some(idle) = self.idle {
-            let nanos = u64::try_from(idle.as_nanos()).map_err(|_| Malformed::Invalid("idle"))?;
-            out.put(&nanos.to_be_bytes());
+        if let Some(Idle { after, left }) = self.idle {
+            if left > after {
+                return Err(Malformed::Invalid("idle time left"));
+            }
+            for (time, part) in [(after, "idle"), (left, "idle time left")] {
+                let nanos = u64::try_from(time.as_nanos()).map_err(|_| Malformed::Invalid(part))?;
+                out.put(&nanos.to_be_bytes());
+            }
         }
         self.account.write(out)
     }
@@ -209,7 +223,14 @@ impl<'a> Tunnel<'a> {
         let to_client = input.bytes(MAX_BUFFER, "bytes for the client")?;
         let idle = match input.bool("idle flag")? {
             false => None,
-            true => Some(Duration::from_nanos(input.u64()?)),
+            true => {
+                let after = Duration::from_nanos(input.u64()?);
+                let left = Duration::from_nanos(input.u64()?);
+                if left > after {
+                    return Err(Malformed::Invalid("idle time left"));
+                }
+                Some(Idle { after, left })
+            }
         };
         let account = Account::read(&mut input)?;
         if !input.0.is_empty() {
@@ -541,7 +562,10 @@ mod tests {
             tls: Some(tls(TLS13, 32, b"\x17\x03\x03\x00\x20partial", b"unsent")),
             to_origin: b"client frame",
             to_client: b"origin frame",
-            idle: Some(Duration::from_secs(300)),
+            idle: Some(Idle {
+                after: Duration::from_secs(300),
+                left: Duration::from_secs(120),
+            }),
             account: account(),
         }
     }
@@ -811,6 +835,30 @@ mod tests {
         assert_eq!(at(11 + 18, 2), Malformed::Invalid("listener"));
         assert_eq!(at(11 + 19, 5), Malformed::Invalid("listener address"));
 
+        let second = Duration::from_secs(1);
+        let longer = Tunnel {
+            tls: None,
+            idle: Some(Idle {
+                after: second,
+                left: second * 2,
+            }),
+            ..cleartext
+        };
+        let invalid = Malformed::Invalid("idle time left");
+        assert_eq!(longer.encode().unwrap_err(), invalid);
+        let idle = Tunnel {
+            tls: None,
+            idle: Some(Idle {
+                after: second,
+                left: second,
+            }),
+            ..cleartext
+        };
+        let mut message = idle.encode().unwrap().to_vec();
+        // The idle flag, the timeout, then the time left.
+        message[11 + 8] = 0xff;
+        assert_eq!(Tunnel::decode(&message).unwrap_err(), invalid);
+
         let named = Tunnel {
             account: Account {
                 log: None,
@@ -865,7 +913,7 @@ mod tests {
                 (bytes(600), bytes(600)),
             )),
             buffers in (bytes(600), bytes(600)),
-            idle in proptest::option::of(any::<u64>()),
+            idle in proptest::option::of(any::<[u64; 2]>()),
             numbers in (any::<u64>(), 100u16..1000, any::<u64>(), any::<bool>(), any::<u16>()),
             v6 in proptest::option::of((any::<[u8; 16]>(), any::<u32>())),
             v4 in any::<[u8; 4]>(),
@@ -896,7 +944,10 @@ mod tests {
                 }),
                 to_origin: &buffers.0,
                 to_client: &buffers.1,
-                idle: idle.map(Duration::from_nanos),
+                idle: idle.map(|[a, b]| Idle {
+                    after: Duration::from_nanos(a.max(b)),
+                    left: Duration::from_nanos(a.min(b)),
+                }),
                 account: Account {
                     started,
                     status,
