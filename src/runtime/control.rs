@@ -197,7 +197,7 @@ pub(crate) fn serve(
             }
         }
         if let Some(predecessor) = &mut predecessor {
-            let promoted = match predecessor.ready() {
+            let promoted = match predecessor.ready(handover::Capabilities::default()) {
                 Ok(()) => predecessor.promoted().await,
                 Err(e) => Err(e),
             };
@@ -480,6 +480,7 @@ async fn hand_over(
         sockets,
         reload_socket,
         tickets,
+        workers.len(),
         handover::READY_TIMEOUT,
     )
     .await
@@ -1496,9 +1497,10 @@ mod tests {
             let notifier = Notifier::to_path(path);
             runtime().block_on(async {
                 let patience = Duration::from_secs(10);
-                let successor = handover::offer(&shell(&script), Vec::new(), None, None, patience)
-                    .await
-                    .unwrap();
+                let successor =
+                    handover::offer(&shell(&script), Vec::new(), None, None, 0, patience)
+                        .await
+                        .unwrap();
                 let pid = successor.pid;
                 let promotion = promote(successor, &workers, &notifier);
                 tokio::pin!(promotion);
@@ -1548,9 +1550,10 @@ mod tests {
             let script = format!(r#"{READ}; echo ready > "/proc/self/fd/$ready""#);
             let refused = runtime().block_on(async {
                 let patience = Duration::from_secs(10);
-                let successor = handover::offer(&shell(&script), Vec::new(), None, None, patience)
-                    .await
-                    .unwrap();
+                let successor =
+                    handover::offer(&shell(&script), Vec::new(), None, None, 0, patience)
+                        .await
+                        .unwrap();
                 let pid = successor.pid;
                 eventually("the successor exited", || !runs(pid));
                 promote(successor, &workers, &notifier).await.err()
