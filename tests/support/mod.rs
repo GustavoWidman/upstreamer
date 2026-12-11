@@ -53,6 +53,20 @@ impl Proxy {
 
     /// Like [`Proxy::start_with`], running the program file at `binary`.
     pub fn start_program(binary: &std::path::Path, sites: Value, top: Value) -> Proxy {
+        Proxy::start_program_in(binary, sites, top, &[])
+    }
+
+    /// Like [`Proxy::start_with`], with `env` added to the proxy's environment.
+    pub fn start_in(sites: Value, top: Value, env: &[(&str, &std::path::Path)]) -> Proxy {
+        Proxy::start_program_in(env!("CARGO_BIN_EXE_upstreamer").as_ref(), sites, top, env)
+    }
+
+    fn start_program_in(
+        binary: &std::path::Path,
+        sites: Value,
+        top: Value,
+        env: &[(&str, &std::path::Path)],
+    ) -> Proxy {
         let dir = tempfile::tempdir().unwrap();
         let port = Reserved::new();
         let addr = port.addr;
@@ -80,6 +94,7 @@ impl Proxy {
             .arg("--reload-socket")
             .arg(&reload_socket)
             .env("NOTIFY_SOCKET", &notify_path)
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .process_group(0)
             .spawn()

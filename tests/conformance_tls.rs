@@ -59,6 +59,11 @@ struct Server {
 
 impl Server {
     fn start() -> Server {
+        Server::start_in(&[])
+    }
+
+    /// Starts the proxy with `env` added to its environment.
+    fn start_in(env: &[(&str, &std::path::Path)]) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let port = Reserved::new();
         let mut sites = Vec::new();
@@ -100,9 +105,10 @@ impl Server {
         let rsa = make("rsa", "rsa.test", true);
         let wild = make("wild", "*.wild.test", false);
         let x = make("x", "x.wild.test", false);
-        let proxy = Proxy::start_with(
+        let proxy = Proxy::start_in(
             Value::Array(sites),
             json!({ "listen": { "http": [], "https": [port.addr] } }),
+            env,
         );
         Server {
             addr: port.addr,
@@ -1204,6 +1210,25 @@ fn a_key_update_is_answered_and_both_directions_move_to_new_keys() {
 /// plaintext, and §5: a record of a type the server does not expect (an unknown one, or
 /// change_cipher_spec after the handshake), with "unexpected_message". RFC 5246 §6.2.3 and
 /// §7.2.2 bound TLS 1.2 the same way. Each ends the connection after the alert.
+/// The proxy takes its TLS 1.3 traffic secrets through the hook a key log file is written
+/// from, and writes them nowhere: the variable that makes a TLS library log its keys to a file
+/// means nothing to it.
+#[test]
+fn sslkeylogfile_in_the_environment_gets_no_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = dir.path().join("keys");
+    let server = Server::start_in(&[("SSLKEYLOGFILE", &keys)]);
+    for versions in [TLS13, TLS12] {
+        let offer = Offer {
+            versions,
+            ..Offer::default()
+        };
+        assert_eq!(served(server.addr, "a.test", &offer), "site a");
+    }
+    assert!(!keys.exists(), "the proxy wrote {}", keys.display());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
 #[test]
 fn malformed_records_end_the_connection_with_the_alert_the_rfc_names() {
     let server = Server::start();
