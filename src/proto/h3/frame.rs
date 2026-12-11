@@ -80,8 +80,10 @@ pub(super) enum Stop<E> {
 
 /// Where a [`Reader`] stands in its stream.
 enum At {
-    /// Between frames, or inside the type and length of one.
-    Header,
+    /// Between frames, or inside the type of one.
+    Type,
+    /// Inside the length of a frame of type `ty`, which its stream takes as `take`.
+    Length { ty: u64, take: Take },
     /// Inside a payload of `len` bytes that is kept whole.
     Hold { ty: u64, len: usize },
     /// Inside a payload handed on in pieces, `left` bytes from its end.
@@ -121,9 +123,9 @@ pub(super) struct Reader {
     /// The bytes last fed, and how many of them are read.
     fed: Bytes,
     read: usize,
-    /// A frame's type and length, when a read ended inside them.
-    header: [u8; 16],
-    header_len: usize,
+    /// A frame's type or length, when a read ended inside it.
+    integer: [u8; 8],
+    integer_len: usize,
     /// The payload of a frame kept whole that came over several reads.
     held: Vec<u8>,
     payload: Payload,
@@ -132,11 +134,11 @@ pub(super) struct Reader {
 impl Reader {
     pub fn new() -> Reader {
         Reader {
-            at: At::Header,
+            at: At::Type,
             fed: Bytes::new(),
             read: 0,
-            header: [0; 16],
-            header_len: 0,
+            integer: [0; 8],
+            integer_len: 0,
             held: Vec::new(),
             payload: Payload::None,
         }
@@ -157,7 +159,7 @@ impl Reader {
 
     /// Whether the stream may end here: between two frames.
     pub fn between_frames(&self) -> bool {
-        matches!(self.at, At::Header) && self.header_len == 0 && self.read == self.fed.len()
+        matches!(self.at, At::Type) && self.integer_len == 0 && self.read == self.fed.len()
     }
 
     /// The payload of the frame the last step returned whole.
@@ -169,7 +171,8 @@ impl Reader {
         }
     }
 
-    /// Reads on. `judge` is asked once per frame, with its type.
+    /// Reads on. `judge` is asked once per frame, with its type, as soon as the type is in:
+    /// a frame refused for it is refused whether or not its length follows.
     pub fn step<E>(
         &mut self,
         mut judge: impl FnMut(u64) -> Result<Take, E>,
@@ -183,11 +186,18 @@ impl Reader {
         loop {
             let unread = self.fed.len() - self.read;
             match self.at {
-                At::Header => {
-                    let Some((ty, len)) = self.header() else {
+                At::Type => {
+                    let Some(ty) = self.integer() else {
                         return Ok(Step::More);
                     };
-                    self.at = match judge(ty).map_err(Stop::Refused)? {
+                    let take = judge(ty).map_err(Stop::Refused)?;
+                    self.at = At::Length { ty, take };
+                }
+                At::Length { ty, take } => {
+                    let Some(len) = self.integer() else {
+                        return Ok(Step::More);
+                    };
+                    self.at = match take {
                         Take::Whole { max } => match usize::try_from(len) {
                             Ok(len) if len <= max => At::Hold { ty, len },
                             _ => return Err(Stop::TooLong(ty)),
@@ -199,7 +209,7 @@ impl Reader {
                 At::Hold { ty, len } if self.held.is_empty() && unread >= len => {
                     self.payload = Payload::Fed(self.read, self.read + len);
                     self.read += len;
-                    self.at = At::Header;
+                    self.at = At::Type;
                     return Ok(Step::Whole(ty));
                 }
                 At::Hold { ty, len } => {
@@ -216,10 +226,10 @@ impl Reader {
                         return Ok(Step::More);
                     }
                     self.payload = Payload::Held;
-                    self.at = At::Header;
+                    self.at = At::Type;
                     return Ok(Step::Whole(ty));
                 }
-                At::Pieces { left: 0 } | At::Skip { left: 0 } => self.at = At::Header,
+                At::Pieces { left: 0 } | At::Skip { left: 0 } => self.at = At::Type,
                 At::Pieces { .. } | At::Skip { .. } if unread == 0 => return Ok(Step::More),
                 At::Pieces { left } => {
                     let take = usize::try_from(left).map_or(unread, |left| left.min(unread));
@@ -247,28 +257,23 @@ impl Reader {
         }
     }
 
-    /// The type and the length of the next frame, once both have arrived.
-    fn header(&mut self) -> Option<(u64, u64)> {
+    /// The next variable-length integer, once all of it has arrived.
+    fn integer(&mut self) -> Option<u64> {
         let unread = &self.fed[self.read..];
-        let both = |bytes: &[u8]| {
-            let (ty, at) = varint(bytes)?;
-            let (len, more) = varint(&bytes[at..])?;
-            Some((ty, len, at + more))
-        };
-        if self.header_len == 0
-            && let Some((ty, len, size)) = both(unread)
+        if self.integer_len == 0
+            && let Some((value, size)) = varint(unread)
         {
             self.read += size;
-            return Some((ty, len));
+            return Some(value);
         }
-        // Two integers of at most eight bytes each: `header` holds any header.
+        // An integer takes eight bytes at most: `integer` holds any.
         for &byte in unread {
-            self.header[self.header_len] = byte;
-            self.header_len += 1;
+            self.integer[self.integer_len] = byte;
+            self.integer_len += 1;
             self.read += 1;
-            if let Some((ty, len, _)) = both(&self.header[..self.header_len]) {
-                self.header_len = 0;
-                return Some((ty, len));
+            if let Some((value, _)) = varint(&self.integer[..self.integer_len]) {
+                self.integer_len = 0;
+                return Some(value);
             }
         }
         None
@@ -489,6 +494,16 @@ mod tests {
         put_varint(&mut refused, SETTINGS);
         put_varint(&mut refused, (1 << 62) - 1);
         assert_eq!(read(&[&refused]), Err(Stop::Refused("SETTINGS")));
+        // The type alone is enough: a peer that sends no length after it is refused all the
+        // same, and does not hold the stream open waiting for one.
+        assert_eq!(read(&[&refused[..1]]), Err(Stop::Refused("SETTINGS")));
+        // In a longer form, over two reads, the type is judged once its last byte is in.
+        let wide = [0x40, SETTINGS as u8];
+        assert_eq!(read(&[&wide[..1]]), Ok((Vec::new(), false)));
+        assert_eq!(
+            read(&[&wide[..1], &wide[1..]]),
+            Err(Stop::Refused("SETTINGS"))
+        );
         // The frames before it are read all the same.
         let after = [frame(HEADERS, b"ok"), refused].concat();
         let mut reader = Reader::new();
