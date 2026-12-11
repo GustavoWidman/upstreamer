@@ -271,7 +271,8 @@
           }
         );
         # The default build carries no Kubernetes client: saphyr, its YAML parser, is not in
-        # the default graph.
+        # the default graph. Nor does the proxy carry an HTTP/3 crate: src/proto/h3 is its
+        # own, and h3 and h3-quinn are the client its tests drive it with.
         upstreamer-tree = craneLib.mkCargoDerivation (
           args
           // {
@@ -282,6 +283,10 @@
               cargo tree --locked --edges normal > tree
               if grep saphyr tree; then
                 echo "the default build depends on the Kubernetes client" >&2
+                exit 1
+              fi
+              if grep --extended-regexp '(^| )h3(-quinn)? v' tree; then
+                echo "the proxy depends on an HTTP/3 crate" >&2
                 exit 1
               fi
             '';
