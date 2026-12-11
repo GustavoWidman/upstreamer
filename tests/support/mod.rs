@@ -224,8 +224,11 @@ fn document(addr: SocketAddr, sites: Value, top: Value) -> Value {
 }
 
 /// A loopback port held by a socket that is bound and never listens. While it lives no
-/// other socket is given the port by the kernel, and the proxy can still bind it (it sets
-/// SO_REUSEPORT, as this socket does).
+/// other socket is given the port by the kernel, and a socket that binds it by number has to
+/// set SO_REUSEPORT, as the proxy does. The hold does not set SO_REUSEADDR: on Linux a socket
+/// with SO_REUSEADDR binds a port that a SO_REUSEADDR socket holds without listening, and once
+/// that socket listens without SO_REUSEPORT the proxy cannot bind the port. Programs written in
+/// Go, such as pebble, bind that way the ports a test chose for them a moment earlier.
 pub struct Reserved {
     pub addr: SocketAddr,
     _socket: socket2::Socket,
@@ -238,7 +241,6 @@ impl Reserved {
     pub fn new() -> Reserved {
         use socket2::{Domain, Protocol, Socket, Type};
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
-        socket.set_reuse_address(true).unwrap();
         socket.set_reuse_port(true).unwrap();
         let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
         socket.bind(&any.into()).unwrap();
