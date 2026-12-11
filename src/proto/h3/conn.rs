@@ -208,13 +208,14 @@ impl<Q: Quic> Shared<Q> {
 pub(super) struct Connection<Q: Quic> {
     shared: Rc<Shared<Q>>,
     /// This side's control stream, open for as long as the connection (RFC 9114 section
-    /// 6.2.1).
-    control: Q::SendStream,
+    /// 6.2.1). Handed to a task of [`tasks`](Connection::tasks) by the GOAWAY.
+    control: Option<Q::SendStream>,
     /// This side's QPACK streams. Nothing is written past their types: no section refers to
     /// the dynamic table.
     _qpack: [Q::SendStream; 2],
-    /// Takes the client's unidirectional streams; aborted with the connection.
-    _peer_streams: JoinSet<()>,
+    /// The task that takes the client's unidirectional streams, and the one that writes the
+    /// GOAWAY; aborted with the connection.
+    tasks: JoinSet<()>,
     /// Request streams accepted. The client's bidirectional streams have the ids 0, 4, 8
     /// and so on (RFC 9000 section 2.1) and are accepted in that order.
     accepted: u64,
@@ -250,13 +251,13 @@ impl<Q: Quic> Connection<Q> {
             max_field_section: Cell::new(u64::MAX),
             fault: Cell::new(None),
         });
-        let mut peer_streams = JoinSet::new();
-        peer_streams.spawn_local(peer_streams_of(shared.clone()));
+        let mut tasks = JoinSet::new();
+        tasks.spawn_local(peer_streams_of(shared.clone()));
         Ok(Connection {
             shared,
-            control,
+            control: Some(control),
             _qpack: [encoder, decoder],
-            _peer_streams: peer_streams,
+            tasks,
             accepted: 0,
         })
     }
@@ -269,15 +270,27 @@ impl<Q: Quic> Connection<Q> {
     }
 
     /// Tells the client that no request stream past the ones accepted will be processed
-    /// (GOAWAY, RFC 9114 section 5.2), so it retries those elsewhere.
-    pub async fn goaway(&mut self) -> Result<(), Gone> {
+    /// (GOAWAY, RFC 9114 section 5.2), so it retries those elsewhere; once only. The frame
+    /// waits for the control stream's flow-control credit in a task of its own, so a client
+    /// that gives none holds back the GOAWAY and nothing else: the connection goes on to
+    /// finish its streams and close.
+    pub fn goaway(&mut self) {
+        let Some(mut control) = self.control.take() else {
+            return;
+        };
         let mut id = Vec::with_capacity(8);
         put_varint(&mut id, self.accepted * 4);
         let mut frame = Vec::with_capacity(2 + id.len());
         put_varint(&mut frame, frame::GOAWAY);
         put_varint(&mut frame, id.len() as u64);
         frame.extend_from_slice(&id);
-        self.control.write(frame.into()).await
+        self.tasks.spawn_local(async move {
+            if control.write(frame.into()).await.is_ok() {
+                // The control stream stays open until the connection closes, which aborts
+                // this task.
+                std::future::pending::<()>().await;
+            }
+        });
     }
 
     /// The code of the fault this side closed the connection for, if it did.

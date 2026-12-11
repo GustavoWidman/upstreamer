@@ -115,9 +115,7 @@ async fn accept(
             () = &mut drain, if !draining => {
                 draining = true;
                 streams.draining.set(true);
-                if conn.goaway().await.is_err() {
-                    return;
-                }
+                conn.goaway();
             }
             accepted = conn.accept() => match accepted {
                 // A stream at or past the GOAWAY's id is not processed, so the client may

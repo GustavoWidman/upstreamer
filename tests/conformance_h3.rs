@@ -533,6 +533,44 @@ async fn an_early_hint_its_client_does_not_take_resets_the_stream_after_keep_ali
     );
 }
 
+/// RFC 9114 section 5.2: a draining server sends GOAWAY on its control stream, which is
+/// subject to the client's flow control like any other. A client that gives the control
+/// stream no credit past the SETTINGS, and keeps the connection from idling out, holds the
+/// GOAWAY back: the drain goes on without it, and the connection, with no request open, is
+/// closed with H3_NO_ERROR well before `timeouts.shutdown`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drain_closes_a_connection_whose_client_holds_the_goaway_back() {
+    let (proxy, port) = h3_proxy(
+        json!([{ "respond": { "body": "routed" } }]),
+        // A field section limit of 8192 makes the control stream's opening 8 bytes: its
+        // type, then SETTINGS of 5 bytes, MAX_FIELD_SECTION_SIZE 8192 and a reserved setting.
+        json!({
+            "limits": { "maxHeadBytes": 8192 },
+            "timeouts": { "shutdown": "10s" },
+        }),
+    );
+    // Eight bytes of credit per stream, and the proxy's streams are never read: the
+    // control stream takes its opening and nothing more.
+    let quic = kept_alive(port.addr, 8).await;
+    let section = get_pseudo(&format!("{HOST}:{}", port.addr.port()), None);
+    let response = raw_request(&quic, &section).await.unwrap();
+    assert!(
+        first_head(&response).is_some(),
+        "the connection serves a request"
+    );
+    let draining = Instant::now();
+    proxy.signal(libc::SIGTERM);
+    let closed = tokio::time::timeout(Duration::from_secs(5), quic.closed())
+        .await
+        .expect("the drain closes the connection while its GOAWAY waits");
+    assert!(
+        matches!(&closed, quinn::ConnectionError::ApplicationClosed(c)
+            if c.error_code.into_inner() == 0x100),
+        "closed with H3_NO_ERROR after {:?}: {closed}",
+        draining.elapsed()
+    );
+}
+
 const H3_MESSAGE_ERROR: u32 = 0x10e;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

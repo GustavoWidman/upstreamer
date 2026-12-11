@@ -1063,7 +1063,9 @@ mod tests {
                     for _ in 0..accepted {
                         held.push(conn.accept().await.unwrap());
                     }
-                    assert!(conn.goaway().await.is_ok());
+                    conn.goaway();
+                    // The frame is written by a task of the connection's.
+                    tokio::task::yield_now().await;
                 }));
             });
             let control = on(&seen, Id::ServerUni(0));
