@@ -253,7 +253,10 @@ async fn stream(core: Rc<Core>, info: ConnInfo, request: Request, _open: OpenStr
             let answered = match started.await {
                 Some(Ok(body)) => {
                     let body = body.map_or(RequestBody::Empty, RequestBody::H3);
-                    let interim = Interim::h3(H3Interim { send: &mut send });
+                    let interim = Interim::h3(H3Interim {
+                        send: &mut send,
+                        stall: server.keep_alive,
+                    });
                     Some(Some(
                         pipeline::handle(&core, &snap, &mut ex, body, interim).await,
                     ))
@@ -311,15 +314,26 @@ async fn stream(core: Rc<Core>, info: ConnInfo, request: Request, _open: OpenStr
 /// one.
 pub(crate) struct H3Interim<'a> {
     send: &'a mut Outgoing,
+    /// How long the stream may take none of a head, as in [`respond`].
+    stall: std::time::Duration,
 }
 
 impl H3Interim<'_> {
     /// Sends `head` as a HEADERS frame of the stream (RFC 9114 section 4.1), once the client's
-    /// flow control lets it. False when it did not go out: the stream is gone, or the head is
-    /// larger than the client's SETTINGS_MAX_FIELD_SECTION_SIZE.
+    /// flow control lets it. False when it did not go out: the stream is gone, the head is
+    /// larger than the client's SETTINGS_MAX_FIELD_SECTION_SIZE, or the client took none of it
+    /// within `stall`, which resets the stream: part of the frame may be out, and nothing can
+    /// follow it.
     pub async fn send(&mut self, head: &ResponseHead) -> bool {
         let fields = |section: &mut qpack::Section<'_>| end_to_end(section, head, false);
-        self.send.interim(head.status, fields).await.is_ok()
+        let sent = self.send.interim(head.status, fields);
+        match within(&mut Deadline::default(), self.stall, sent).await {
+            Some(sent) => sent.is_ok(),
+            None => {
+                self.send.reset(Code::InternalError);
+                false
+            }
+        }
     }
 }
 
