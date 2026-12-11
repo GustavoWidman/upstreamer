@@ -1626,13 +1626,37 @@ fn resident(proxy: &Proxy) -> Option<u64> {
     (written == size).then_some(info.pti_resident_size)
 }
 
-/// The proxy's resident memory once what was sent to it has arrived: two readings 200 ms
+/// The memory the proxy holds: its resident size, which drops as soon as the allocator
+/// returns a page.
+#[cfg(not(target_os = "macos"))]
+fn footprint(proxy: &Proxy) -> Option<u64> {
+    resident(proxy)
+}
+
+/// The memory the proxy holds: its physical footprint. A page the allocator returns stays in
+/// the resident size until the system reclaims it, but leaves the footprint at once.
+#[cfg(target_os = "macos")]
+fn footprint(proxy: &Proxy) -> Option<u64> {
+    // SAFETY: a zeroed rusage_info_v2 is a valid value of the plain C struct.
+    let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    // SAFETY: proc_pid_rusage writes one rusage_info_v2 for RUSAGE_INFO_V2 into `info`.
+    let read = unsafe {
+        libc::proc_pid_rusage(
+            proxy.pid() as libc::c_int,
+            libc::RUSAGE_INFO_V2,
+            (&raw mut info).cast(),
+        )
+    };
+    (read == 0).then_some(info.ri_phys_footprint)
+}
+
+/// The proxy's [`footprint`] once what was sent to it has arrived: two readings 200 ms
 /// apart within 256 KiB of each other, or the last of 20.
 async fn settled(proxy: &Proxy) -> Option<u64> {
-    let mut last = resident(proxy)?;
+    let mut last = footprint(proxy)?;
     for _ in 0..20 {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let now = resident(proxy)?;
+        let now = footprint(proxy)?;
         if now.abs_diff(last) < 256 << 10 {
             return Some(now);
         }
@@ -1904,9 +1928,8 @@ async fn heads_sent_a_byte_at_a_time_cost_what_arrived_and_end_at_the_header_tim
 
 /// A client that reads nothing of a stream holds its 408 back for as long as it keeps the
 /// connection, since QUIC flow control lets the proxy write no more than the client takes.
-/// The part of the head the 408 answers is released when the 408 is decided, so a second
-/// batch of heads takes the memory the first one held, and each 408 arrives once its stream
-/// is read.
+/// The part of the head the 408 answers is released when the 408 is decided, and each 408
+/// arrives once its stream is read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_head_answered_408_is_released_while_the_client_holds_the_408_back() {
     const STREAMS: usize = 128;
@@ -1915,16 +1938,17 @@ async fn a_head_answered_408_is_released_while_the_client_holds_the_408_back() {
     const TIMEOUT: Duration = Duration::from_secs(5);
     let port = reserve_udp();
     let routes = json!([{ "respond": { "body": "routed" } }]);
-    // The resident size stands for what the proxy holds. mimalloc keeps the pages a free
-    // empties for a while before it returns them, and how many of those the next batch
-    // reuses varies from run to run: with every head released, the second batch has grown
-    // by up to 0.45 of the first, and once by 0.61. Returned at once, freed memory leaves
-    // the resident size, while a head still held stays in it: holding them, the second
-    // batch grows by 0.7 to 0.85 of the first.
+    // The proxy's footprint is read once the heads have arrived and again once all of them
+    // are answered 408. mimalloc returns the pages a free empties at once with
+    // MIMALLOC_PURGE_DELAY=0, so a released head leaves the footprint when its 408 is
+    // decided, and a head still held stays in it. Released, the heads have taken 0.9 to 1.25
+    // times the bytes sent out of it; held, at most 0.08 times.
+    // What the heads add on arrival is no measure of them: it also counts the packets they
+    // came in and where the allocator put them, which differ between runs by up to half of it.
     let proxy = Proxy::start_in(
         json!([tls_site(HOST, port.addr, true, routes)]),
         json!({
-            "limits": { "maxHeadBytes": HEAD, "maxStreams": 2 * STREAMS },
+            "limits": { "maxHeadBytes": HEAD, "maxStreams": STREAMS },
             "timeouts": { "header": format!("{}s", TIMEOUT.as_secs()) },
         }),
         &[("MIMALLOC_PURGE_DELAY", "0".as_ref())],
@@ -1947,55 +1971,54 @@ async fn a_head_answered_408_is_released_while_the_client_holds_the_408_back() {
     varint(0x01, &mut part);
     varint(HEAD as u64, &mut part);
     part.resize(part.len() + SENT, 0);
-    let heads = async || {
-        let mut streams = Vec::with_capacity(STREAMS);
-        for _ in 0..STREAMS {
-            let (mut send, recv) = quic.open_bi().await.unwrap();
-            send.write_all(&part).await.unwrap();
-            streams.push((send, recv));
-        }
-        streams
-    };
 
     let before = settled(&proxy).await;
-    let mut first = heads().await;
+    let mut streams = Vec::with_capacity(STREAMS);
+    for _ in 0..STREAMS {
+        let (mut send, recv) = quic.open_bi().await.unwrap();
+        send.write_all(&part).await.unwrap();
+        streams.push((send, recv));
+    }
     let held = settled(&proxy).await;
     // The proxy decides a 408 when the head's stream has been open for the header timeout,
-    // and asks the client to stop sending as it releases the head. Every one of the first
-    // batch has been released before the second is sent, however late the proxy took up
-    // their streams.
-    for (i, (send, _)) in first.iter_mut().enumerate() {
+    // and asks the client to stop sending as it releases the head. Every head has been
+    // released before the memory is read again, however late the proxy took up its stream.
+    for (i, (send, _)) in streams.iter_mut().enumerate() {
         let stopped = tokio::time::timeout(TIMEOUT + support::PATIENCE, send.stopped()).await;
         assert!(
             matches!(stopped, Ok(Ok(Some(_)))),
             "head {i} stopped once answered 408: {stopped:?}"
         );
     }
-    let _second = heads().await;
-    let after = settled(&proxy).await;
-    match (before, held, after) {
-        (Some(before), Some(held), Some(after)) => {
-            let first_grown = held.saturating_sub(before);
-            let second_grown = after.saturating_sub(held);
+    let answered = settled(&proxy).await;
+    match (before, held, answered) {
+        (Some(before), Some(held), Some(answered)) => {
+            let grown = held.saturating_sub(before);
+            let released = held.saturating_sub(answered);
+            let sent = (STREAMS * SENT) as u64;
             eprintln!(
-                "{STREAMS} heads of {} KiB grew the proxy by {} KiB; as many more, once the \
-                 first were answered 408, by {} KiB",
+                "{STREAMS} heads of {} KiB grew the proxy by {} KiB; answered 408, they \
+                 released {} KiB, {:.2} of the {} KiB sent",
                 SENT >> 10,
-                first_grown >> 10,
-                second_grown >> 10
+                grown >> 10,
+                released >> 10,
+                released as f64 / sent as f64,
+                sent >> 10
             );
             assert!(
-                first_grown >= (STREAMS * HEAD / 2) as u64,
-                "the first {STREAMS} heads grew the proxy by {} KiB only: their memory is not \
+                grown >= sent / 2,
+                "{STREAMS} heads of {} KiB grew the proxy by {} KiB only: their memory is not \
                  measured",
-                first_grown >> 10
+                SENT >> 10,
+                grown >> 10
             );
             assert!(
-                second_grown < first_grown / 2,
-                "{STREAMS} heads grew the proxy by {} KiB after the first {STREAMS} were \
-                 answered 408, which still hold {} KiB of it while their 408s wait",
-                second_grown >> 10,
-                first_grown >> 10
+                released >= sent / 2,
+                "{STREAMS} heads of {} KiB, answered 408, released {} KiB of the proxy's \
+                 memory: the rest of the {} KiB sent is still held while their 408s wait",
+                SENT >> 10,
+                released >> 10,
+                sent >> 10
             );
         }
         _ => eprintln!("the proxy's memory is not measured here"),
@@ -2003,7 +2026,7 @@ async fn a_head_answered_408_is_released_while_the_client_holds_the_408_back() {
 
     // "408" as it is: the Huffman code (RFC 7541 appendix B) takes three bytes as well.
     let status_408 = *b"408";
-    for (i, (_send, mut recv)) in first.into_iter().enumerate() {
+    for (i, (_send, mut recv)) in streams.into_iter().enumerate() {
         let response = tokio::time::timeout(support::PATIENCE, recv.read_to_end(1 << 16))
             .await
             .unwrap_or_else(|_| panic!("head {i}: no 408 once its stream is read"))
