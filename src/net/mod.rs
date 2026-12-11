@@ -549,29 +549,47 @@ impl TlsStream {
         if buf.capacity() - buf.len() < MIN_SPARE {
             buf.reserve(MIN_SPARE);
         }
-        let n = std::future::poll_fn(|cx| {
+        poll_fn(|cx| {
+            let bulk = buf.is_empty() && buf.capacity() >= buf::LARGE;
             let mut out = ReadBuf::uninit(buf.spare_capacity_mut());
-            ready!(self.poll_read_plain(cx, &mut out))?;
-            Poll::Ready(Ok::<_, io::Error>(out.filled().len()))
+            let mut record = BytesMut::new();
+            ready!(self.poll_read_plain(cx, &mut out, bulk.then_some(&mut record)))?;
+            if record.is_empty() {
+                let n = out.filled().len();
+                // SAFETY: `poll_read_plain` initialised the first `n` bytes of spare capacity.
+                unsafe { buf.set_len(buf.len() + n) };
+                Poll::Ready(Ok(n))
+            } else {
+                put_ciphertext(std::mem::replace(buf, record));
+                Poll::Ready(Ok(buf.len()))
+            }
         })
-        .await?;
-        // SAFETY: `poll_read_plain` initialised the first `n` bytes of the spare capacity.
-        unsafe { buf.set_len(buf.len() + n) };
-        Ok(n)
+        .await
     }
 
     /// Fills `out` with plaintext: what is already opened, then every complete buffered record
     /// that fits, reading the socket only when nothing was delivered. Delivers nothing at the
     /// end of the stream (close_notify, or a TCP close between records).
+    /// A bulk reader can take a whole record in `record` instead of copying it to `out`.
     fn poll_read_plain(
         &mut self,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
+        record: Option<&mut BytesMut>,
     ) -> Poll<io::Result<()>> {
         let before = out.filled().len();
         loop {
             if self.plain > 0 {
                 let rx = self.rx.as_mut().expect("opened bytes live in rx");
+                if out.filled().is_empty()
+                    && rx.len() == self.plain + self.trailer
+                    && let Some(record) = record
+                {
+                    *record = self.rx.take().expect("opened bytes live in rx");
+                    record.truncate(self.plain);
+                    (self.plain, self.trailer) = (0, 0);
+                    return Poll::Ready(Ok(()));
+                }
                 let n = self.plain.min(out.remaining());
                 out.put_slice(&rx[..n]);
                 rx.advance(n);
@@ -599,7 +617,17 @@ impl TlsStream {
             if rx.capacity() - rx.len() < MAX_RECORD {
                 rx.reserve(MAX_RECORD);
             }
-            let mut spare = ReadBuf::uninit(rx.spare_capacity_mut());
+            // Aim for a single full record when the reader can take its buffer.
+            // A record with more overhead still gets the rest of the available space.
+            let used = rx.len();
+            let mut spare = rx.spare_capacity_mut();
+            if record.is_some() {
+                let end = self.session.full_record_len();
+                if used < end {
+                    spare = &mut spare[..end - used];
+                }
+            }
+            let mut spare = ReadBuf::uninit(spare);
             let polled = self.sock.poll_read_buf(cx, &mut spare);
             let n = spare.filled().len();
             // SAFETY: the kernel initialised `n` bytes of the spare capacity.
@@ -913,7 +941,7 @@ impl AsyncRead for Transport {
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
             Transport::Plain(sock) | Transport::Ktls(sock) => sock.poll_read_buf(cx, buf),
-            Transport::Tls(tls) => tls.poll_read_plain(cx, buf),
+            Transport::Tls(tls) => tls.poll_read_plain(cx, buf, None),
         }
     }
 }
