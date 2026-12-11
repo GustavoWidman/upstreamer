@@ -23,7 +23,7 @@
 //! itself on both sides, and nothing here logs any part of it.
 
 use super::channel::{Answer, Channel, FDS, Offer};
-use super::tunnel::{Account, Log, Metrics, Origin, Tunnel};
+use super::tunnel::{Account, Idle, Log, Metrics, Origin, Tunnel};
 use crate::log::warning;
 use crate::net::{Socket, TlsStream, Transport};
 use crate::observe;
@@ -103,7 +103,11 @@ pub(crate) async fn run<'a>(
     let Ok(TunnelEnd::Paused(mut turn)) = paused else {
         return false;
     };
-    if give(core, &mut turn, &mut ends, idle, account(*sent)).await {
+    let left = idle.map(|after| Idle {
+        after,
+        left: watch.left().unwrap_or(after).min(after),
+    });
+    if give(core, &mut turn, &mut ends, left, account(*sent)).await {
         return true;
     }
     drop(turn);
@@ -119,7 +123,7 @@ async fn give(
     core: &Core,
     turn: &mut Turn,
     ends: &mut Ends<'_>,
-    idle: Option<Duration>,
+    idle: Option<Idle>,
     account: Option<Account<'_>>,
 ) -> bool {
     let (Some(channel), Some(account)) = (turn.as_mut(), account) else {
@@ -131,7 +135,8 @@ async fn give(
     let Some((client, tls)) = ends.client.export(ends.to_origin) else {
         return false;
     };
-    // The session's keys are in the message and nowhere else once this statement ends.
+    // The session's keys are in the message too from here on. The stream keeps its own until
+    // it is dropped: after an accept, or when the tunnel ends here after a refusal.
     let message = Tunnel {
         tls,
         to_origin: &ends.to_origin[..],
@@ -204,7 +209,7 @@ struct Adopted {
     origin: Transport,
     to_origin: BytesMut,
     to_client: BytesMut,
-    idle: Option<Duration>,
+    idle: Option<Idle>,
     account: Owned,
 }
 
@@ -278,7 +283,9 @@ impl Adopted {
         let _open = core.track(account.listener);
         let _in_flight = account.pooled.then(|| account.busy(&core)).flatten();
         let mut origin = UpstreamIo::Plain(origin);
+        // What was left of the idle timeout in the predecessor, not a new one.
         let mut watch = Deadline::default();
+        watch.set(idle.map(|idle| idle.left));
         let mut sent = account.sent;
         let ends = Ends {
             client: &mut client,
@@ -286,6 +293,7 @@ impl Adopted {
             origin: &mut origin,
             to_client: &mut to_client,
         };
+        let idle = idle.map(|idle| idle.after);
         let moved = run(&core, ends, &mut watch, idle, &mut sent, |sent| {
             Some(account.view(sent))
         })
@@ -469,11 +477,12 @@ mod tests {
         .unwrap()
     }
 
-    /// A tunnel in `from`, between a client and an origin that are returned with what
-    /// [`run`] says once the tunnel is over or has moved.
+    /// A tunnel in `from` that ends once nothing moved for `idle`, between a client and an
+    /// origin that are returned with what [`run`] says once the tunnel is over or has moved.
     async fn tunnel_in(
         from: &Rc<Core>,
         listener: SocketAddr,
+        idle: Option<Duration>,
     ) -> (tokio::task::JoinHandle<bool>, TcpStream, TcpStream) {
         let (client, near) = tcp().await;
         let (origin, far) = tcp().await;
@@ -490,15 +499,9 @@ mod tests {
             };
             let mut sent = 7;
             let account = |_| Some(account(listener));
-            run(
-                &from,
-                ends,
-                &mut Deadline::default(),
-                None,
-                &mut sent,
-                account,
-            )
-            .await
+            let mut watch = Deadline::default();
+            watch.set(idle);
+            run(&from, ends, &mut watch, idle, &mut sent, account).await
         });
         (ran, near, far)
     }
@@ -520,7 +523,7 @@ mod tests {
             let (old, new) = (core(listener), core(listener));
             let (ours, theirs) = Channel::pair().unwrap();
             tokio::task::spawn_local(receive(new.clone(), theirs));
-            let (ran, mut near, mut far) = tunnel_in(&old, listener).await;
+            let (ran, mut near, mut far) = tunnel_in(&old, listener, None).await;
             relays(&mut near, &mut far).await;
 
             old.tunnels.open(Channel::new(ours).unwrap());
@@ -537,6 +540,31 @@ mod tests {
         });
     }
 
+    /// A quiet tunnel is not given a new idle timeout by a move: the successor runs out what
+    /// was left of it.
+    #[test]
+    fn a_moved_tunnel_keeps_what_was_left_of_its_idle_timeout() {
+        on_a_core(async {
+            const IDLE: Duration = Duration::from_secs(1);
+            let listener = testing::free_addr();
+            let (old, new) = (core(listener), core(listener));
+            let (ours, theirs) = Channel::pair().unwrap();
+            tokio::task::spawn_local(receive(new.clone(), theirs));
+            let started = tokio::time::Instant::now();
+            let (ran, mut near, _far) = tunnel_in(&old, listener, Some(IDLE)).await;
+            tokio::time::sleep(IDLE * 6 / 10).await;
+
+            old.tunnels.open(Channel::new(ours).unwrap());
+            assert!(ran.await.unwrap(), "the tunnel left the core it was in");
+            let _ = near.read_to_end(&mut Vec::new()).await;
+            let ended = started.elapsed();
+            assert!(
+                ended >= IDLE && ended < IDLE * 3 / 2,
+                "the tunnel ended {ended:?} after it began"
+            );
+        });
+    }
+
     #[test]
     fn a_tunnel_that_is_refused_goes_on_where_it_was() {
         on_a_core(async {
@@ -545,7 +573,7 @@ mod tests {
             let (old, new) = (core(listener), core(testing::free_addr()));
             let (ours, theirs) = Channel::pair().unwrap();
             tokio::task::spawn_local(receive(new.clone(), theirs));
-            let (ran, mut near, mut far) = tunnel_in(&old, listener).await;
+            let (ran, mut near, mut far) = tunnel_in(&old, listener, None).await;
             old.tunnels.open(Channel::new(ours).unwrap());
             relays(&mut near, &mut far).await;
             relays(&mut near, &mut far).await;
@@ -564,10 +592,10 @@ mod tests {
             let old = core(listener);
             let (ours, theirs) = Channel::pair().unwrap();
             drop(theirs);
-            let (ran, mut near, mut far) = tunnel_in(&old, listener).await;
+            let (ran, mut near, mut far) = tunnel_in(&old, listener, None).await;
             old.tunnels.open(Channel::new(ours).unwrap());
             relays(&mut near, &mut far).await;
-            let (again, mut near2, mut far2) = tunnel_in(&old, listener).await;
+            let (again, mut near2, mut far2) = tunnel_in(&old, listener, None).await;
             relays(&mut near2, &mut far2).await;
             drop((near, near2));
             assert!(!ran.await.unwrap() && !again.await.unwrap());
