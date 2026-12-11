@@ -832,41 +832,13 @@ async fn connect_named(
 #[cfg(test)]
 mod tests {
     use crate::runtime::testing::{
-        connect, counted_section_after, free_addr, plan_from, read_response, served,
+        connect, counted_section_after, free_addr, origin, plan_from, read_response, served,
     };
     use crate::runtime::{Generation, allowed_cpus, spawn_workers, stop};
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener};
     use std::sync::Arc;
     use std::time::Instant;
-
-    /// An origin that answers every request head on a connection with `response`.
-    fn origin(response: &'static [u8]) -> SocketAddr {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                std::thread::spawn(move || {
-                    let mut buf = [0u8; 4096];
-                    let mut pending = Vec::new();
-                    loop {
-                        match stream.read(&mut buf) {
-                            Ok(0) | Err(_) => return,
-                            Ok(n) => pending.extend_from_slice(&buf[..n]),
-                        }
-                        while let Some(end) = memchr::memmem::find(&pending, b"\r\n\r\n") {
-                            pending.drain(..end + 4);
-                            if stream.write_all(response).is_err() {
-                                return;
-                            }
-                        }
-                    }
-                });
-            }
-        });
-        addr
-    }
 
     fn proxied(origin: SocketAddr, listen: SocketAddr) -> Arc<Generation> {
         let plan = plan_from(
