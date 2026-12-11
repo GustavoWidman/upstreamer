@@ -12,6 +12,9 @@
 //! arrive, then closes with H3_NO_ERROR. Reload swaps the endpoint's server config, so the
 //! socket and every open connection stay.
 
+mod frame;
+mod quic;
+
 use super::qpack;
 use crate::body::{Body, RequestBody};
 use crate::exchange::{ConnInfo, Exchange, Proto, Scheme};
