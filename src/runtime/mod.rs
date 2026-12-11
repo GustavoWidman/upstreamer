@@ -419,6 +419,8 @@ pub(crate) struct Core {
     conns: Cell<usize>,
     /// Woken when the last connection of a draining core ends.
     conns_closed: Notify,
+    /// Where this core's tunnels go once it drains towards a successor that takes them.
+    pub tunnels: handover::moving::Outbound,
     listeners: RefCell<Vec<Bound>>,
     hold: Cell<Hold>,
     /// Sockets handed to this core that no listener has taken.
@@ -449,6 +451,7 @@ impl Core {
             idle_close_started: Notify::new(),
             conns: Cell::new(0),
             conns_closed: Notify::new(),
+            tunnels: handover::moving::Outbound::default(),
             listeners: RefCell::default(),
             hold: Cell::new(Hold::Nothing),
             inherited: RefCell::default(),
@@ -812,8 +815,11 @@ pub(crate) enum ToCore {
     /// Take new connections again, the ones queued since [`ToCore::Pause`] first, then report
     /// the listeners that could not.
     Resume(oneshot::Sender<Vec<BindFailure>>),
-    /// Stop accepting, GOAWAY, finish in-flight within the deadline.
-    Drain(Drain),
+    /// Take the tunnels a core of the predecessor sends on this channel, until it closes it.
+    Tunnels(OwnedFd),
+    /// Stop accepting, GOAWAY, finish in-flight within the deadline. With a channel to a core
+    /// of the successor, the tunnels that can move there do.
+    Drain(Drain, Option<OwnedFd>),
 }
 
 /// Handle the control thread keeps per core.
@@ -912,14 +918,16 @@ pub(crate) fn stop(workers: Vec<Worker>, deadline: Instant) {
 
 /// Drains every core as `drain` says and joins the threads.
 pub(crate) fn retire(workers: Vec<Worker>, drain: Drain) {
-    start_drain(&workers, drain);
+    start_drain(&workers, drain, Vec::new());
     join(workers);
 }
 
-/// Tells every core to drain.
-pub(crate) fn start_drain(workers: &[Worker], drain: Drain) {
+/// Tells every core to drain. `tunnels` are the channels a successor takes tunnels on, one
+/// per core in core order, or none.
+pub(crate) fn start_drain(workers: &[Worker], drain: Drain, tunnels: Vec<OwnedFd>) {
+    let mut tunnels = tunnels.into_iter();
     for w in workers {
-        let _ = w.tx.send(ToCore::Drain(drain.clone()));
+        let _ = w.tx.send(ToCore::Drain(drain.clone(), tunnels.next()));
     }
 }
 
@@ -994,7 +1002,18 @@ fn worker_main(
                 ToCore::Resume(done) => {
                     let _ = done.send(core.resume().await);
                 }
-                ToCore::Drain(drain) => {
+                ToCore::Tunnels(channel) => {
+                    tokio::task::spawn_local(handover::moving::receive(core.clone(), channel));
+                }
+                ToCore::Drain(drain, tunnels) => {
+                    if let Some(channel) = tunnels {
+                        match handover::channel::Channel::new(channel) {
+                            Ok(channel) => core.tunnels.open(channel),
+                            Err(e) => {
+                                warning!("core {index}: no tunnel moves to the successor: {e}");
+                            }
+                        }
+                    }
                     core.drain(drain).await;
                     break;
                 }

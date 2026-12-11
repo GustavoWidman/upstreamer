@@ -42,6 +42,7 @@
 //! continue a tunnel it is sent ([`tunnel`]) answers `ready tunnels=1`.
 
 pub(crate) mod channel;
+pub(crate) mod moving;
 pub(crate) mod tunnel;
 
 use crate::net::listen::{Inherited, SocketKind};

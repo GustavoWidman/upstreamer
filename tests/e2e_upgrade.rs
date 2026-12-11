@@ -757,15 +757,126 @@ fn requests_in_flight_finish_on_the_old_process_while_the_new_one_serves() {
     stop_successor(&proxy, new);
 }
 
-#[test]
-fn a_tunnel_runs_on_the_old_process_until_its_shutdown_deadline() {
-    let origin = Origin::start(|stream, _| {
+/// The client's end of a tunnel through the proxy.
+enum Side {
+    Plain(TcpStream),
+    Tls(Box<clients::TlsStream<TcpStream>>),
+}
+
+impl Read for Side {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Side::Plain(sock) => sock.read(buf),
+            Side::Tls(tls) => tls.read(buf),
+        }
+    }
+}
+
+impl Write for Side {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Side::Plain(sock) => sock.write(buf),
+            Side::Tls(tls) => tls.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Side::Plain(sock) => sock.flush(),
+            Side::Tls(tls) => tls.flush(),
+        }
+    }
+}
+
+/// How a client reaches the proxy for a tunnel.
+#[derive(Clone, Copy, PartialEq)]
+enum Over {
+    Cleartext,
+    Tls(&'static rustls::SupportedProtocolVersion),
+}
+
+impl Side {
+    /// Connects to `addr` and asks for an upgrade, which the origin grants.
+    fn open(addr: SocketAddr, over: Over) -> Side {
+        let mut side = match over {
+            Over::Cleartext => {
+                let sock = TcpStream::connect(addr).unwrap();
+                sock.set_read_timeout(Some(PATIENCE)).unwrap();
+                Side::Plain(sock)
+            }
+            Over::Tls(version) => {
+                let config = clients::client_config_for(&[b"http/1.1"], &[version]);
+                let name = rustls::pki_types::ServerName::try_from(HOST).unwrap();
+                let mut tls = rustls::ClientConnection::new(config, name).unwrap();
+                let mut sock = TcpStream::connect(addr).unwrap();
+                sock.set_read_timeout(Some(PATIENCE)).unwrap();
+                while tls.is_handshaking() {
+                    tls.complete_io(&mut sock).unwrap();
+                }
+                assert_eq!(tls.protocol_version(), Some(version.version));
+                Side::Tls(Box::new(clients::TlsStream { sock, tls }))
+            }
+        };
+        let request = format!(
+            "GET /t HTTP/1.1\r\nHost: {HOST}\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n"
+        );
+        side.say(request.as_bytes());
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.extend_from_slice(&side.hear(1));
+        }
+        let head = String::from_utf8(head).unwrap();
+        assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+        side
+    }
+
+    fn say(&mut self, bytes: &[u8]) {
+        self.write_all(bytes).unwrap();
+        self.flush().unwrap();
+    }
+
+    fn hear(&mut self, n: usize) -> Vec<u8> {
+        let mut bytes = vec![0; n];
+        self.read_exact(&mut bytes).expect("the bytes arrive");
+        bytes
+    }
+
+    /// Whether the proxy ended the tunnel: the next read finds the end of the stream.
+    fn ended(&mut self) -> bool {
+        let mut byte = [0u8; 1];
+        match self.read(&mut byte) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(e) => matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
+            ),
+        }
+    }
+}
+
+const SWITCH: &[u8] =
+    b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n";
+
+/// An origin that grants an upgrade and then gives its end of the tunnel to the test.
+fn tunnel_origin() -> (Origin, std::sync::mpsc::Receiver<TcpStream>) {
+    let (ends, end) = std::sync::mpsc::channel();
+    let ends = Mutex::new(ends);
+    let origin = Origin::start(move |stream, _| {
         let mut conn = Client::over(stream.try_clone().unwrap());
-        conn.request().unwrap();
-        conn.send(
-            b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n",
-        )
-        .unwrap();
+        if conn.request().is_some() && conn.send(SWITCH).is_ok() {
+            let _ = ends.lock().unwrap().send(stream);
+        }
+    });
+    (origin, end)
+}
+
+/// An origin that grants an upgrade and then sends back what it is sent.
+fn echo_tunnel_origin() -> Origin {
+    Origin::start(|stream, _| {
+        let mut conn = Client::over(stream.try_clone().unwrap());
+        if conn.request().is_none() || conn.send(SWITCH).is_err() {
+            return;
+        }
         let mut buf = [0u8; 1024];
         let mut stream = stream;
         while let Ok(n) = stream.read(&mut buf) {
@@ -773,24 +884,258 @@ fn a_tunnel_runs_on_the_old_process_until_its_shutdown_deadline() {
                 return;
             }
         }
-    });
+    })
+}
+
+/// The sites of the tunnel tests: a cleartext one on the proxy's own port and a TLS one for
+/// [`HOST`] on `tls`, both logging to `log`, serving their metrics and proxying to `to`.
+fn tunnel_sites(
+    dir: &tempfile::TempDir,
+    tls: SocketAddr,
+    log: &std::path::Path,
+    to: Value,
+) -> Value {
+    let routes = json!([
+        { "name": "scrape", "when": { "path": "/metrics" }, "metrics": {} },
+        { "when": { "path": "/local" }, "respond": { "body": "local" } },
+        { "name": "tunnel", "proxy": to },
+    ]);
+    json!([
+        { "name": "plain", "hosts": ["*"], "accessLog": log, "routes": routes.clone() },
+        {
+            "name": "tls",
+            "hosts": [HOST],
+            "listen": [tls],
+            "accessLog": log,
+            "tls": {
+                "cert": dir.path().join("c"),
+                "key": dir.path().join("k"),
+                "redirectHttp": false,
+                "http3": false,
+            },
+            "routes": routes,
+        },
+    ])
+}
+
+/// The access log's lines for the tunnel's request.
+fn tunnel_lines(log: &std::path::Path) -> Vec<Value> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|line| line["target"] == "/t")
+        .collect()
+}
+
+/// The sum of the samples of `name` whose labels contain every one of `labels`, in the
+/// metrics the process that now accepts on `addr` serves.
+fn scraped(addr: SocketAddr, name: &str, labels: &[&str]) -> u64 {
+    let mut client = Client::connect(addr);
+    let text = client
+        .roundtrip("GET /metrics HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+        .text();
+    text.lines()
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.rsplit_once(' '))
+        .filter(|(series, _)| {
+            series.split('{').next() == Some(name) && labels.iter().all(|l| series.contains(l))
+        })
+        .map(|(_, value)| value.parse::<f64>().expect("a number") as u64)
+        .sum()
+}
+
+/// More than the sockets between a client and an origin hold: sent to a peer that reads
+/// nothing, the rest of it waits in the proxy and in the sender.
+const BURST: usize = 40 << 20;
+
+/// Writes `bytes` in pieces and counts what was taken, so that a test sees where it stops.
+fn write_counted(to: &mut impl Write, bytes: &[u8], taken: &AtomicUsize) {
+    for piece in bytes.chunks(64 << 10) {
+        to.write_all(piece).unwrap();
+        taken.fetch_add(piece.len(), Ordering::SeqCst);
+    }
+    to.flush().unwrap();
+}
+
+/// Waits until neither count has moved for a while: both writers wait on a full path.
+fn stalled(counts: [&AtomicUsize; 2]) -> [usize; 2] {
+    let read = || counts.map(|count| count.load(Ordering::SeqCst));
+    let deadline = Instant::now() + PATIENCE;
+    let (mut last, mut since) = (read(), Instant::now());
+    while since.elapsed() < Duration::from_millis(400) {
+        assert!(Instant::now() < deadline, "the writers never stopped");
+        std::thread::sleep(Duration::from_millis(20));
+        let now = read();
+        if now != last {
+            (last, since) = (now, Instant::now());
+        }
+    }
+    last
+}
+
+/// A tunnel that is backed up in both directions moves to the process that replaces the one
+/// it was opened in, twice: the first process exits long before its shutdown deadline, every
+/// byte arrives in order, and the request is logged and counted once, by the last process.
+fn a_tunnel_moves(over: Over) {
+    let (origin, far_end) = tunnel_origin();
     let program = Program::install();
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("access.log");
+    let tls = Reserved::new();
     let mut proxy = Proxy::start_program(
         &program.path,
-        json!([{ "name": "plain", "hosts": ["*"], "routes": [
-            { "when": { "path": "/local" }, "respond": { "body": "local" } },
-            { "proxy": origin.url() },
-        ] }]),
-        json!({ "timeouts": { "shutdown": "3s" } }),
+        tunnel_sites(&dir, tls.addr, &log, json!(origin.url())),
+        json!({ "timeouts": { "shutdown": "120s" } }),
     );
-    let mut tunnel = proxy.client();
-    tunnel
-        .send(b"GET /t HTTP/1.1\r\nHost: test\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n")
-        .unwrap();
-    let head = tunnel.head().unwrap();
-    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+    let (addr, site) = match over {
+        Over::Cleartext => (proxy.addr, "plain"),
+        Over::Tls(_) => (tls.addr, "tls"),
+    };
+    let mut near = Side::open(addr, over);
+    let opened = Instant::now();
+    let mut far = far_end.recv_timeout(PATIENCE).expect("the origin's end");
+    near.say(b"to the origin\n");
+    let mut line = [0u8; 14];
+    far.read_exact(&mut line).unwrap();
+    assert_eq!(&line, b"to the origin\n");
+    far.write_all(b"to the client\n").unwrap();
+    assert_eq!(near.hear(14), b"to the client\n");
+    let mut delivered = 14;
+    // The process the tunnel is in, when it is not the one the test started.
+    let mut holder = None;
 
-    program.replace();
+    for _ in 0..2 {
+        // Both ends send more than the path holds and read nothing: the proxy holds bytes of
+        // both directions, and under TLS records it has sealed and not written.
+        let up = Arc::new(support::payload(BURST));
+        let down: Arc<Vec<u8>> = Arc::new(
+            support::payload(BURST + 1)
+                .iter()
+                .map(|b| b ^ 0x5a)
+                .collect(),
+        );
+        let (went_up, went_down) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let client = std::thread::spawn({
+            let (up, went_up, expect) = (up.clone(), went_up.clone(), down.len());
+            move || {
+                write_counted(&mut near, &up, &went_up);
+                let got = near.hear(expect);
+                (near, got)
+            }
+        });
+        let server = std::thread::spawn({
+            let (down, went_down) = (down.clone(), went_down.clone());
+            let mut far = far.try_clone().unwrap();
+            move || write_counted(&mut far, &down, &went_down)
+        });
+        let [up_taken, down_taken] = stalled([&went_up, &went_down]);
+        assert!(
+            up_taken < up.len() && down_taken < down.len(),
+            "both directions are backed up: {up_taken} and {down_taken} bytes taken"
+        );
+
+        program.replace();
+        let handed = Instant::now();
+        proxy.signal(libc::SIGHUP);
+        let new = handed_over(&proxy);
+        match holder {
+            None => {
+                let status = proxy
+                    .exit_within(PATIENCE)
+                    .expect("the first process exits once its tunnel has moved");
+                assert!(status.success(), "{status}");
+            }
+            Some(pid) => support::eventually("the second process exits", || !runs(pid)),
+        }
+        let left = handed.elapsed();
+        assert!(
+            left < Duration::from_secs(60),
+            "the process the tunnel was in exited after {left:?}, at its shutdown deadline"
+        );
+        holder = Some(new);
+
+        let mut got = vec![0u8; up.len()];
+        far.read_exact(&mut got).expect("what the client sent");
+        assert!(
+            got == *up,
+            "the origin reads what the client sent, in order"
+        );
+        let (back, got) = client.join().unwrap();
+        assert!(
+            got == *down,
+            "the client reads what the origin sent, in order"
+        );
+        server.join().unwrap();
+        near = back;
+        delivered += down.len();
+
+        if let Side::Tls(tls) = &mut near
+            && over == Over::Tls(&rustls::version::TLS13)
+        {
+            // New keys for what the client sends; the proxy answers with new keys for what
+            // it sends.
+            tls.tls.refresh_traffic_keys().unwrap();
+        }
+        near.say(b"after the move\n");
+        let mut line = [0u8; 15];
+        far.read_exact(&mut line).unwrap();
+        assert_eq!(&line, b"after the move\n");
+        far.write_all(b"and back\n").unwrap();
+        assert_eq!(near.hear(9), b"and back\n");
+        delivered += 9;
+    }
+
+    let lasted = opened.elapsed();
+    drop(near);
+    let mut rest = Vec::new();
+    far.read_to_end(&mut rest).expect("the origin's side ends");
+    assert!(rest.is_empty(), "{} bytes nobody sent", rest.len());
+    support::eventually("the tunnel's line", || !tunnel_lines(&log).is_empty());
+    let lines = tunnel_lines(&log);
+    assert_eq!(lines.len(), 1, "the request is logged once: {lines:#?}");
+    let line = &lines[0];
+    assert_eq!(line["status"], 101, "{line}");
+    assert_eq!(line["bytes"], delivered, "{line}");
+    assert_eq!(line["upstream"], origin.addr.to_string(), "{line}");
+    let duration = line["duration"].as_f64().unwrap();
+    assert!(
+        duration >= lasted.as_secs_f64() && duration < lasted.as_secs_f64() + 5.0,
+        "the line's duration is the tunnel's, {lasted:?}, from the first process on: {line}"
+    );
+    let site = format!("site=\"{site}\"");
+    let labels = [site.as_str(), "route=\"tunnel\""];
+    assert_eq!(
+        scraped(proxy.addr, "upstreamer_requests_total", &labels),
+        1,
+        "the request counts once, in the process the tunnel ended in"
+    );
+    assert_eq!(
+        scraped(proxy.addr, "upstreamer_upstream_responses_total", &[]),
+        1,
+        "and so does the origin's answer"
+    );
+    stop_successor(&proxy, holder.expect("handed over"));
+}
+
+#[test]
+fn a_cleartext_tunnel_moves_to_the_new_process_with_what_it_holds() {
+    a_tunnel_moves(Over::Cleartext);
+}
+
+#[test]
+fn a_tls13_tunnel_moves_to_the_new_process_and_updates_its_keys_there() {
+    a_tunnel_moves(Over::Tls(&rustls::version::TLS13));
+}
+
+#[test]
+fn a_tls12_tunnel_moves_to_the_new_process_with_what_it_holds() {
+    a_tunnel_moves(Over::Tls(&rustls::version::TLS12));
+}
+
+/// A handover during which `tunnel` stays in `proxy`, whose shutdown deadline is 3 s: it runs
+/// on in the old process while the new one serves, and is cut at the deadline.
+fn stays_until_the_deadline(mut proxy: Proxy, mut tunnel: Side) {
     let handed = Instant::now();
     proxy.signal(libc::SIGHUP);
     let new = handed_over(&proxy);
@@ -800,13 +1145,13 @@ fn a_tunnel_runs_on_the_old_process_until_its_shutdown_deadline() {
         "local",
         "the new process serves new connections"
     );
-    tunnel.send(b"ping\n").unwrap();
+    tunnel.say(b"ping\n");
     assert_eq!(
-        tunnel.head_line(),
-        "ping\n",
+        tunnel.hear(5),
+        b"ping\n",
         "the tunnel runs on in the old process"
     );
-    assert!(tunnel.closed(), "and is cut at its shutdown deadline");
+    assert!(tunnel.ended(), "and is cut at its shutdown deadline");
     let cut = handed.elapsed();
     assert!(
         cut >= Duration::from_millis(2500),
@@ -815,6 +1160,120 @@ fn a_tunnel_runs_on_the_old_process_until_its_shutdown_deadline() {
     let status = proxy.exit_within(PATIENCE).expect("the old process exits");
     assert!(status.success(), "{status}");
     stop_successor(&proxy, new);
+}
+
+#[test]
+fn a_tunnel_stays_in_the_old_process_when_the_new_program_takes_none() {
+    let origin = echo_tunnel_origin();
+    let program = Program::install();
+    let dir = tempfile::tempdir().unwrap();
+    let tls = Reserved::new();
+    let log = dir.path().join("access.log");
+    let proxy = Proxy::start_program(
+        &program.path,
+        tunnel_sites(&dir, tls.addr, &log, json!(origin.url())),
+        json!({ "timeouts": { "shutdown": "3s" } }),
+    );
+    let tunnel = Side::open(proxy.addr, Over::Cleartext);
+    // A program from before tunnels moved reads a document without the field that names the
+    // channels, and so reports `ready` and nothing more. The descriptor it is given the
+    // document on is one below 10 that nothing else has: not every `sh` redirects a higher one.
+    program.replace_with(
+        &format!(
+            r#"#!/bin/sh
+doc=$(mktemp) || exit 1
+sed 's/,"tunnels":\[[0-9,]*\]//' "/proc/self/fd/$UPSTREAMER_HANDOVER" > "$doc" || exit 1
+for n in 3 4 5 6 7 8 9; do [ -e "/proc/$$/fd/$n" ] || break; done
+[ -e "/proc/$$/fd/$n" ] && exit 1
+eval "exec $n<\"\$doc\""
+rm -f "$doc"
+UPSTREAMER_HANDOVER=$n exec "{}" "$@"
+"#,
+            env!("CARGO_BIN_EXE_upstreamer")
+        ),
+        0o755,
+    );
+    stays_until_the_deadline(proxy, tunnel);
+}
+
+#[test]
+fn a_tunnel_the_new_process_refuses_stays_in_the_old_one() {
+    let origin = echo_tunnel_origin();
+    let program = Program::install();
+    let dir = tempfile::tempdir().unwrap();
+    let tls = Reserved::new();
+    let log = dir.path().join("access.log");
+    let proxy = Proxy::start_program(
+        &program.path,
+        tunnel_sites(&dir, tls.addr, &log, json!(origin.url())),
+        json!({ "timeouts": { "shutdown": "3s" } }),
+    );
+    let tunnel = Side::open(tls.addr, Over::Tls(&rustls::version::TLS13));
+    // The new process serves no listener on the address the tunnel's client connected to.
+    proxy.rewrite_with(
+        json!([{ "name": "plain", "hosts": ["*"], "routes": [{ "respond": { "body": "local" } }] }]),
+        json!({ "timeouts": { "shutdown": "3s" } }),
+    );
+    program.replace();
+    stays_until_the_deadline(proxy, tunnel);
+}
+
+/// A TLS origin with a self-signed certificate that grants an upgrade and then sends back what
+/// it is sent.
+fn tls_echo_tunnel_origin() -> Origin {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["origin.internal".to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let key = rustls::pki_types::PrivateKeyDer::try_from(key.serialize_der()).unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .unwrap();
+    let config = Arc::new(config);
+    Origin::start(move |stream, _| {
+        let tls = rustls::ServerConnection::new(config.clone()).unwrap();
+        let mut stream = rustls::StreamOwned::new(tls, stream);
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            if stream.read(&mut byte).unwrap_or(0) == 0 {
+                return;
+            }
+            head.push(byte[0]);
+        }
+        if stream.write_all(SWITCH).is_err() {
+            return;
+        }
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = stream.read(&mut buf) {
+            if n == 0 || stream.write_all(&buf[..n]).is_err() {
+                return;
+            }
+        }
+    })
+}
+
+#[test]
+fn a_tunnel_to_a_tls_origin_stays_in_the_old_process() {
+    let origin = tls_echo_tunnel_origin();
+    let program = Program::install();
+    let dir = tempfile::tempdir().unwrap();
+    let tls = Reserved::new();
+    let log = dir.path().join("access.log");
+    let to = json!({ "to": format!("https://{}", origin.addr), "tlsSkipVerify": true });
+    let proxy = Proxy::start_program(
+        &program.path,
+        tunnel_sites(&dir, tls.addr, &log, to),
+        json!({ "timeouts": { "shutdown": "3s" } }),
+    );
+    let tunnel = Side::open(proxy.addr, Over::Cleartext);
+    program.replace();
+    stays_until_the_deadline(proxy, tunnel);
 }
 
 #[test]
