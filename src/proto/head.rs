@@ -84,6 +84,7 @@ pub(super) fn connection_specific(name: &[u8], value: &[u8]) -> bool {
 }
 
 /// What a request's field section amounts to.
+#[derive(Debug, PartialEq, Eq)]
 pub(super) enum Verdict {
     /// A request for the pipeline, with its declared content-length.
     Run { length: Option<u64> },
@@ -367,5 +368,323 @@ impl<'a> HeadBuilder<'a> {
         }
         self.request
             .set_host(authority.or(host).unwrap_or_default());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::msg::{Known, Method};
+
+    const LIMITS: Limits = Limits {
+        fields: 8,
+        size: 1024,
+    };
+
+    /// The verdict on a head of `fields`, and the head they filled.
+    fn built(wire: Wire, fields: &[(&str, &str)]) -> (Verdict, RequestHead) {
+        let mut request = RequestHead::new();
+        let (mut stage, mut cookies) = (Vec::new(), Vec::new());
+        let mut builder = HeadBuilder::new(&mut request, &mut stage, &mut cookies, wire, LIMITS);
+        for (name, value) in fields {
+            builder.field(name.as_bytes(), value.as_bytes());
+        }
+        (builder.finish(), request)
+    }
+
+    fn verdict(wire: Wire, fields: &[(&str, &str)]) -> Verdict {
+        built(wire, fields).0
+    }
+
+    const RUN: Verdict = Verdict::Run { length: None };
+    const BAD_REQUEST: Verdict = Verdict::Respond(Status::BAD_REQUEST);
+    const TOO_LARGE: Verdict = Verdict::Respond(Status::HEADER_FIELDS_TOO_LARGE);
+
+    /// A GET of `/` over https, with `rest` after its pseudo-header fields.
+    fn get<'a>(authority: Option<&'a str>, rest: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+        let mut fields = vec![(":method", "GET"), (":scheme", "https"), (":path", "/")];
+        fields.extend(authority.map(|authority| (":authority", authority)));
+        fields.extend_from_slice(rest);
+        fields
+    }
+
+    #[test]
+    fn a_head_is_filled_from_its_pseudo_headers_and_fields() {
+        let fields = [
+            (":method", "POST"),
+            (":scheme", "https"),
+            (":authority", "Files.Example:8443"),
+            (":path", "/a/../b%20c?x=1"),
+            ("cookie", "a=1"),
+            ("accept", "*/*"),
+            ("content-length", "12"),
+            ("cookie", "b=2"),
+        ];
+        for (wire, version) in [(Wire::H2, Version::H2), (Wire::H3, Version::H3)] {
+            let (verdict, head) = built(wire, &fields);
+            assert_eq!(verdict, Verdict::Run { length: Some(12) });
+            assert_eq!(head.method, Method::Post);
+            assert_eq!(head.version, version);
+            assert_eq!(head.path().as_bytes(), b"/b c");
+            assert_eq!(head.query(), Some(&b"x=1"[..]));
+            assert_eq!(head.raw_target(), b"/a/../b%20c?x=1");
+            assert_eq!(head.host(), b"files.example");
+            let fields: Vec<_> = (head.fields.live())
+                .map(|(name, value, _)| (name.to_vec(), value.to_vec()))
+                .collect();
+            assert_eq!(
+                fields,
+                [
+                    (b"accept".to_vec(), b"*/*".to_vec()),
+                    (b"content-length".to_vec(), b"12".to_vec()),
+                    (b"cookie".to_vec(), b"a=1; b=2".to_vec()),
+                    (b"host".to_vec(), b"Files.Example:8443".to_vec()),
+                ],
+                "cookie crumbs are joined and Host comes from :authority"
+            );
+        }
+    }
+
+    #[test]
+    fn a_host_field_names_the_authority_when_no_pseudo_header_does() {
+        for wire in [Wire::H2, Wire::H3] {
+            let (ran, head) = built(wire, &get(None, &[("host", "B.example")]));
+            assert_eq!(ran, RUN);
+            assert_eq!(head.host(), b"b.example");
+            assert_eq!(head.fields.get(Known::Host), Some(&b"B.example"[..]));
+            let same = get(Some("b.example"), &[("host", "B.Example")]);
+            assert_eq!(verdict(wire, &same), RUN, "the same authority twice");
+        }
+    }
+
+    /// RFC 9114 section 4.3.1 calls a request without one authority malformed; on HTTP/2 it
+    /// is answered 400, as on HTTP/1.1.
+    #[test]
+    fn a_request_that_names_no_single_authority_is_refused_by_its_protocols_rule() {
+        let cases: &[(Vec<(&str, &str)>, &str)] = &[
+            (get(None, &[]), "neither :authority nor Host"),
+            (
+                get(Some("a.example"), &[("host", "b.example")]),
+                "a Host that names another authority",
+            ),
+            (
+                get(None, &[("host", "a.example"), ("host", "a.example")]),
+                "two Host fields",
+            ),
+        ];
+        for (fields, why) in cases {
+            assert_eq!(verdict(Wire::H2, fields), BAD_REQUEST, "{why}");
+            assert_eq!(verdict(Wire::H3, fields), Verdict::Malformed, "{why}");
+        }
+        // An empty :authority counts as none on HTTP/2 and is forbidden on HTTP/3, as is an
+        // empty Host.
+        let empty = get(Some(""), &[("host", "a.example")]);
+        assert_eq!(verdict(Wire::H2, &empty), RUN);
+        assert_eq!(verdict(Wire::H3, &empty), Verdict::Malformed);
+        assert_eq!(verdict(Wire::H2, &get(Some(""), &[])), BAD_REQUEST);
+        assert_eq!(verdict(Wire::H3, &get(Some(""), &[])), Verdict::Malformed);
+        let empty_host = get(None, &[("host", "")]);
+        assert_eq!(verdict(Wire::H3, &empty_host), Verdict::Malformed);
+    }
+
+    /// What neither protocol routes: an authority with userinfo, which would pick a site by
+    /// the text before its first `:`, and a path that climbs out of the root.
+    #[test]
+    fn an_authority_or_a_path_that_cannot_be_routed_is_answered_400() {
+        for wire in [Wire::H2, Wire::H3] {
+            let userinfo = get(Some("a.example:x@b.example"), &[]);
+            assert_eq!(verdict(wire, &userinfo), BAD_REQUEST);
+            let host = get(None, &[("host", "a.example:x@b.example")]);
+            assert_eq!(verdict(wire, &host), BAD_REQUEST);
+            for path in ["/../x", "x", "/a b", "/a#b"] {
+                let fields = [
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", "a.example"),
+                    (":path", path),
+                ];
+                assert_eq!(verdict(wire, &fields), BAD_REQUEST, "{path}");
+            }
+        }
+    }
+
+    /// RFC 9113 section 8.2.1 forbids a value that starts or ends with a space or a tab.
+    /// RFC 9114 has no such rule.
+    #[test]
+    fn a_padded_value_is_malformed_on_http2_alone() {
+        for padded in [" v", "v ", "\tv", "v\t"] {
+            let fields = get(Some("a.example"), &[("x-padded", padded)]);
+            assert_eq!(verdict(Wire::H2, &fields), Verdict::Malformed, "{padded:?}");
+            assert_eq!(verdict(Wire::H3, &fields), RUN, "{padded:?}");
+        }
+        for wire in [Wire::H2, Wire::H3] {
+            for control in ["a\rb", "a\nb", "a\0b", "a\x7fb", "a\x01b"] {
+                let fields = get(Some("a.example"), &[("x-control", control)]);
+                assert_eq!(verdict(wire, &fields), Verdict::Malformed, "{control:?}");
+            }
+            let tab = get(Some("a.example"), &[("x-tab", "a\tb")]);
+            assert_eq!(verdict(wire, &tab), RUN);
+        }
+    }
+
+    /// RFC 9113 section 8.3 and RFC 9114 section 4.3: the pseudo-header fields of a request,
+    /// each once, ahead of every other field.
+    #[test]
+    fn pseudo_headers_out_of_their_rules_are_malformed() {
+        let authority = (":authority", "a.example");
+        let cases: &[(&[(&str, &str)], &str)] = &[
+            (
+                &[(":scheme", "https"), (":path", "/"), authority],
+                "no :method",
+            ),
+            (
+                &[(":method", "GET"), (":path", "/"), authority],
+                "no :scheme",
+            ),
+            (
+                &[(":method", "GET"), (":scheme", "https"), authority],
+                "no :path",
+            ),
+            (
+                &[
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":path", ""),
+                    authority,
+                ],
+                "an empty :path",
+            ),
+            (
+                &[
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":path", "/"),
+                    (":path", "/"),
+                    authority,
+                ],
+                "a repeated :path",
+            ),
+            (
+                &[
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    authority,
+                    ("age", "0"),
+                    (":path", "/"),
+                ],
+                "a :path after a field",
+            ),
+            (
+                &[
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":path", "/"),
+                    authority,
+                    (":status", "200"),
+                ],
+                "a pseudo-header of responses",
+            ),
+            (
+                &[
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":path", "/"),
+                    authority,
+                    (":foo", "bar"),
+                ],
+                "a pseudo-header no one defined",
+            ),
+            (
+                &[
+                    (":method", "G ET"),
+                    (":scheme", "https"),
+                    (":path", "/"),
+                    authority,
+                ],
+                "a method that is no token",
+            ),
+            (
+                &[
+                    (":method", "CONNECT"),
+                    (":scheme", "https"),
+                    (":path", "/"),
+                    authority,
+                ],
+                "CONNECT with a scheme and a path",
+            ),
+            (&[(":method", "CONNECT")], "CONNECT without an authority"),
+        ];
+        for wire in [Wire::H2, Wire::H3] {
+            for (fields, why) in cases {
+                assert_eq!(verdict(wire, fields), Verdict::Malformed, "{why}");
+            }
+            // No tunnel is offered.
+            let connect = [(":method", "CONNECT"), authority];
+            assert_eq!(
+                verdict(wire, &connect),
+                Verdict::Respond(Status::NOT_IMPLEMENTED)
+            );
+        }
+    }
+
+    #[test]
+    fn fields_out_of_their_rules_are_malformed() {
+        let cases: &[(&[(&str, &str)], &str)] = &[
+            (&[("X-Upper", "v")], "an uppercase name"),
+            (&[("x-\"", "v")], "a name that is no token"),
+            (&[("", "v")], "an empty name"),
+            (&[("connection", "close")], "connection"),
+            (&[("keep-alive", "timeout=5")], "keep-alive"),
+            (&[("proxy-connection", "keep-alive")], "proxy-connection"),
+            (&[("transfer-encoding", "chunked")], "transfer-encoding"),
+            (&[("upgrade", "websocket")], "upgrade"),
+            (&[("te", "gzip")], "te other than trailers"),
+            (&[("content-length", "5x")], "a length that is no number"),
+            (&[("content-length", "+5")], "a signed length"),
+            (
+                &[("content-length", "5"), ("content-length", "6")],
+                "two lengths",
+            ),
+        ];
+        for wire in [Wire::H2, Wire::H3] {
+            for (fields, why) in cases {
+                let fields = get(Some("a.example"), fields);
+                assert_eq!(verdict(wire, &fields), Verdict::Malformed, "{why}");
+            }
+            let fine = get(
+                Some("a.example"),
+                &[
+                    ("te", "trailers"),
+                    ("content-length", "5"),
+                    ("content-length", "5"),
+                    ("x-!#$%&'*+.^_`|~0", "v"),
+                ],
+            );
+            assert_eq!(verdict(wire, &fine), Verdict::Run { length: Some(5) });
+        }
+    }
+
+    /// A head of more fields or more bytes than its limits is answered 431, and nothing
+    /// past the limit is stored.
+    #[test]
+    fn a_head_past_its_limits_is_answered_431() {
+        for wire in [Wire::H2, Wire::H3] {
+            let ages = vec![("age", "0"); LIMITS.fields as usize];
+            assert_eq!(verdict(wire, &get(Some("a.example"), &ages)), RUN);
+            let ages = vec![("age", "0"); LIMITS.fields as usize + 1];
+            let (refused, head) = built(wire, &get(Some("a.example"), &ages));
+            assert_eq!(refused, TOO_LARGE);
+            assert!(head.fields.live().count() <= LIMITS.fields as usize);
+
+            // The pseudo-header fields count 7 + 3, 7 + 5, 5 + 1 and 10 + 9, each with 32
+            // more; the last field brings the head to the limit, or one byte past it.
+            let fixed = (10 + 12 + 6 + 19) + 4 * 32;
+            let fits = "v".repeat(LIMITS.size - fixed - "x-long".len() - 32);
+            let fields = get(Some("a.example"), &[("x-long", &fits)]);
+            assert_eq!(verdict(wire, &fields), RUN);
+            let over = format!("{fits}v");
+            let fields = get(Some("a.example"), &[("x-long", &over)]);
+            assert_eq!(verdict(wire, &fields), TOO_LARGE);
+        }
     }
 }
