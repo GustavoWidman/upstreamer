@@ -188,7 +188,15 @@ impl H3 {
 /// of the NAT's, and what the server answers there comes back from `addr`.
 struct Nat {
     addr: SocketAddr,
-    rebind: tokio::sync::mpsc::UnboundedSender<tokio::sync::oneshot::Sender<()>>,
+    rebind: tokio::sync::mpsc::UnboundedSender<Rebind>,
+}
+
+/// When a [`Nat`] forgets its mapping. Each one tells its sender once it is done.
+enum Rebind {
+    Now(tokio::sync::oneshot::Sender<()>),
+    /// As the bytes going up since this was asked pass each mark, after the datagram that
+    /// passes it.
+    Going(Vec<usize>, tokio::sync::oneshot::Sender<()>),
 }
 
 /// Which way a datagram crosses a [`Nat`]: up to the server, or down to the client.
@@ -211,18 +219,31 @@ impl Nat {
         use tokio::net::UdpSocket;
         let inside = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = inside.local_addr().unwrap();
-        let (rebind, mut rebinds) =
-            tokio::sync::mpsc::unbounded_channel::<tokio::sync::oneshot::Sender<()>>();
+        let (rebind, mut rebinds) = tokio::sync::mpsc::unbounded_channel::<Rebind>();
         tokio::spawn(async move {
             let mut outside = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let mut client = None;
             let (mut up, mut down) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+            // The marks still to pass, counted in bytes gone up, and who waits for them.
+            let mut gone_up = 0;
+            let mut marks = std::collections::VecDeque::new();
+            let mut marked: Option<tokio::sync::oneshot::Sender<()>> = None;
             loop {
                 tokio::select! {
                     Ok((len, from)) = inside.recv_from(&mut up) => {
                         client = Some(from);
                         if carries(Way::Up, &up[..len]) {
                             let _ = outside.send_to(&up[..len], server).await;
+                            gone_up += len;
+                        }
+                        while marks.front().is_some_and(|&mark| gone_up >= mark) {
+                            marks.pop_front();
+                            outside = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                        }
+                        if marks.is_empty()
+                            && let Some(done) = marked.take()
+                        {
+                            let _ = done.send(());
                         }
                     }
                     Ok((len, _)) = outside.recv_from(&mut down) => {
@@ -233,9 +254,17 @@ impl Nat {
                         }
                     }
                     rebound = rebinds.recv() => {
-                        let Some(rebound) = rebound else { break };
-                        outside = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-                        let _ = rebound.send(());
+                        match rebound {
+                            None => break,
+                            Some(Rebind::Now(done)) => {
+                                outside = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                                let _ = done.send(());
+                            }
+                            Some(Rebind::Going(at, done)) => {
+                                marks = at.into_iter().map(|mark| gone_up + mark).collect();
+                                marked = Some(done);
+                            }
+                        }
                     }
                 }
             }
@@ -248,8 +277,18 @@ impl Nat {
     /// arrives.
     async fn rebind(&self) {
         let (rebound, done) = tokio::sync::oneshot::channel();
-        self.rebind.send(rebound).unwrap();
+        self.rebind.send(Rebind::Now(rebound)).unwrap();
         done.await.unwrap();
+    }
+
+    /// Forgets the mapping each time the bytes the client sends from now on pass one of
+    /// `marks`. The future resolves once they passed the last.
+    fn rebind_going_up(&self, marks: &[usize]) -> impl Future<Output = ()> + use<> {
+        let (rebound, done) = tokio::sync::oneshot::channel();
+        self.rebind
+            .send(Rebind::Going(marks.to_vec(), rebound))
+            .unwrap();
+        async move { done.await.unwrap() }
     }
 }
 
@@ -1152,14 +1191,11 @@ async fn a_connection_outlives_the_changes_of_its_clients_address() {
     // And when it changes while a megabyte goes up. An upload, because the proxy learns a
     // new address from what the client sends: until the address is validated it may answer
     // there once (section 8.1), and a client that only reads sends nothing more if that
-    // answer is lost.
+    // answer is lost. So it changes at a quarter, half and three quarters of the upload, and
+    // the client sends from each new address what is left of it.
     let (nat, h3) = &mut connections[0];
-    let changes = async {
-        for _ in 0..3 {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-            nat.rebind().await;
-        }
-    };
+    let quarter = blob.len() / 4;
+    let changes = nat.rebind_going_up(&[quarter, 2 * quarter, 3 * quarter]);
     let length = [("content-length", &*blob.len().to_string())];
     let upload = h3.request("POST", "/up", &length, Some(&blob));
     let (up, ()) = tokio::time::timeout(support::PATIENCE, async { tokio::join!(upload, changes) })
