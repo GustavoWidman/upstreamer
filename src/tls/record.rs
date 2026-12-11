@@ -4,23 +4,26 @@
 //! and sequence numbers, the same hand-over kernel TLS uses, and records are sealed and opened in
 //! place with aws-lc-rs. rustls copies every record into a `Vec` of its own on both paths; this
 //! layer allocates nothing per record, and a write gathers any number of slices into full-size
-//! records. rustls keeps the key schedule, so TLS 1.3 key updates work in both directions.
+//! records. Nothing of rustls outlives the handshake: a TLS 1.3 connection holds its two traffic
+//! secrets and derives the keys of a key update itself ([`super::schedule`]), in both
+//! directions, so everything a connection is made of is plain data.
 //!
 //! Record formats: RFC 8446 5.2 (TLS 1.3), RFC 5288 (TLS 1.2 AES-GCM), RFC 7905 (TLS 1.2
 //! ChaCha20-Poly1305).
 
+use super::schedule::{Hash, Secret, Secrets};
 use aws_lc_rs::aead::{
-    AES_128_GCM, AES_256_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey,
+    AES_128_GCM, AES_256_GCM, Aad, Algorithm, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce,
+    UnboundKey,
 };
 use bytes::{BufMut, BytesMut};
-use rustls::kernel::KernelConnection;
-use rustls::server::ServerConnectionData;
 use rustls::{
-    AlertDescription, ConnectionTrafficSecrets, Error, ExtractedSecrets, InvalidMessage,
-    PeerMisbehaved, ProtocolVersion, SupportedCipherSuite,
+    AlertDescription, CipherSuite, ConnectionTrafficSecrets, Error, ExtractedSecrets,
+    InvalidMessage, PeerMisbehaved, SupportedCipherSuite,
 };
 use std::io::IoSlice;
 use std::ops::Range;
+use zeroize::Zeroize;
 
 const HEADER: usize = 5;
 const TAG: usize = 16;
@@ -87,6 +90,50 @@ impl Framing {
     }
 }
 
+/// The AEAD of a cipher suite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cipher {
+    Aes128Gcm,
+    Aes256Gcm,
+    ChaCha20Poly1305,
+}
+
+impl Cipher {
+    fn algorithm(self) -> &'static Algorithm {
+        match self {
+            Cipher::Aes128Gcm => &AES_128_GCM,
+            Cipher::Aes256Gcm => &AES_256_GCM,
+            Cipher::ChaCha20Poly1305 => &CHACHA20_POLY1305,
+        }
+    }
+}
+
+/// How `suite` frames its records, its AEAD, and the hash of its key schedule.
+fn layout(suite: SupportedCipherSuite) -> Result<(Framing, Cipher, Hash), Error> {
+    use Cipher::{Aes128Gcm, Aes256Gcm, ChaCha20Poly1305};
+    use CipherSuite as S;
+    Ok(match suite.suite() {
+        S::TLS13_AES_128_GCM_SHA256 => (Framing::Tls13, Aes128Gcm, Hash::Sha256),
+        S::TLS13_AES_256_GCM_SHA384 => (Framing::Tls13, Aes256Gcm, Hash::Sha384),
+        S::TLS13_CHACHA20_POLY1305_SHA256 => (Framing::Tls13, ChaCha20Poly1305, Hash::Sha256),
+        S::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 | S::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => {
+            (Framing::Tls12Gcm, Aes128Gcm, Hash::Sha256)
+        }
+        S::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 | S::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => {
+            (Framing::Tls12Gcm, Aes256Gcm, Hash::Sha384)
+        }
+        S::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+        | S::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => {
+            (Framing::Tls12ChaCha, ChaCha20Poly1305, Hash::Sha256)
+        }
+        _ => {
+            return Err(Error::General(
+                "cipher without a userspace record layer".into(),
+            ));
+        }
+    })
+}
+
 /// One direction's AEAD key, IV and record sequence number.
 struct Keys {
     aead: LessSafeKey,
@@ -95,23 +142,46 @@ struct Keys {
 }
 
 impl Keys {
-    fn new((seq, secrets): (u64, ConnectionTrafficSecrets)) -> Result<Keys, Error> {
-        let (algorithm, key, iv) = match &secrets {
-            ConnectionTrafficSecrets::Aes128Gcm { key, iv } => (&AES_128_GCM, key, iv),
-            ConnectionTrafficSecrets::Aes256Gcm { key, iv } => (&AES_256_GCM, key, iv),
-            ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => (&CHACHA20_POLY1305, key, iv),
+    fn new(cipher: Cipher, key: &[u8], iv: &[u8], seq: u64) -> Result<Keys, Error> {
+        let unbound = UnboundKey::new(cipher.algorithm(), key).map_err(|_| Error::EncryptError)?;
+        Ok(Keys {
+            aead: LessSafeKey::new(unbound),
+            iv: iv.try_into().map_err(|_| Error::EncryptError)?,
+            seq,
+        })
+    }
+
+    /// The keys rustls extracted for one direction, which must be `cipher`'s.
+    fn extracted(
+        cipher: Cipher,
+        (seq, secrets): &(u64, ConnectionTrafficSecrets),
+    ) -> Result<Keys, Error> {
+        let (of, key, iv) = match secrets {
+            ConnectionTrafficSecrets::Aes128Gcm { key, iv } => (Cipher::Aes128Gcm, key, iv),
+            ConnectionTrafficSecrets::Aes256Gcm { key, iv } => (Cipher::Aes256Gcm, key, iv),
+            ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => {
+                (Cipher::ChaCha20Poly1305, key, iv)
+            }
             _ => {
                 return Err(Error::General(
                     "cipher without a userspace record layer".into(),
                 ));
             }
         };
-        let unbound = UnboundKey::new(algorithm, key.as_ref()).map_err(|_| Error::EncryptError)?;
-        Ok(Keys {
-            aead: LessSafeKey::new(unbound),
-            iv: iv.as_ref().try_into().map_err(|_| Error::EncryptError)?,
-            seq,
-        })
+        if of != cipher {
+            return Err(Error::General("keys of another cipher suite".into()));
+        }
+        Keys::new(cipher, key.as_ref(), iv.as_ref(), *seq)
+    }
+
+    /// The TLS 1.3 keys `secret` gives (RFC 8446 7.3), before their first record.
+    fn derived(cipher: Cipher, hash: Hash, secret: &Secret) -> Result<Keys, Error> {
+        let mut key = [0u8; 32];
+        let key = &mut key[..cipher.algorithm().key_len()];
+        secret.key(hash, key);
+        let keys = Keys::new(cipher, key, &secret.iv(hash), 0);
+        key.zeroize();
+        keys
     }
 
     /// IV XOR the sequence number: the TLS 1.3 and ChaCha nonce, and for TLS 1.2 GCM the salt
@@ -126,6 +196,18 @@ impl Keys {
         }
         nonce
     }
+}
+
+/// What the keys of a connection come from once the handshake is over.
+enum Schedule {
+    /// The traffic secret of each direction, which a key update replaces by its successor.
+    Tls13 {
+        hash: Hash,
+        seal: Secret,
+        open: Secret,
+    },
+    /// TLS 1.2 keeps the keys of its handshake.
+    Tls12,
 }
 
 /// The additional data of a TLS 1.2 record: its sequence number, and the type, version and
@@ -153,10 +235,10 @@ pub(crate) enum Opened {
 /// Both directions of an established connection.
 pub(crate) struct Session {
     framing: Framing,
+    cipher: Cipher,
     seal: Keys,
     open: Keys,
-    /// rustls's key schedule, for TLS 1.3 key updates.
-    kernel: KernelConnection<ServerConnectionData>,
+    schedule: Schedule,
     /// Records the sealing key may protect (the suite's confidentiality limit).
     seal_limit: u64,
     /// TLS 1.3: our key update goes out before our next record (the peer asked for one, or the
@@ -167,31 +249,71 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    /// The server's side of a connection that negotiated `suite`: the keys and sequence
+    /// numbers rustls `extracted`, and for TLS 1.3 the `traffic` secrets those keys came from.
     pub fn new(
-        secrets: ExtractedSecrets,
-        kernel: KernelConnection<ServerConnectionData>,
+        extracted: ExtractedSecrets,
+        suite: SupportedCipherSuite,
+        traffic: Option<Secrets>,
     ) -> Result<Session, Error> {
-        let framing = match (kernel.protocol_version(), &secrets.tx.1) {
-            (ProtocolVersion::TLSv1_3, _) => Framing::Tls13,
-            (ProtocolVersion::TLSv1_2, ConnectionTrafficSecrets::Chacha20Poly1305 { .. }) => {
-                Framing::Tls12ChaCha
-            }
-            (ProtocolVersion::TLSv1_2, _) => Framing::Tls12Gcm,
-            _ => return Err(Error::HandshakeNotComplete),
-        };
-        let seal_limit = match kernel.negotiated_cipher_suite() {
+        let (framing, cipher, hash) = layout(suite)?;
+        let seal = Keys::extracted(cipher, &extracted.tx)?;
+        let open = Keys::extracted(cipher, &extracted.rx)?;
+        let seal_limit = match suite {
             SupportedCipherSuite::Tls13(suite) => suite.common.confidentiality_limit,
             SupportedCipherSuite::Tls12(suite) => suite.common.confidentiality_limit,
         };
+        let schedule = match framing {
+            Framing::Tls13 => {
+                let Secrets { client, server } = traffic
+                    .filter(|traffic| traffic.client.fits(hash) && traffic.server.fits(hash))
+                    .ok_or_else(|| {
+                        Error::General("no traffic secrets for the cipher suite".into())
+                    })?;
+                debug_assert!(
+                    [(&server, &seal), (&client, &open)]
+                        .iter()
+                        .all(|(secret, keys)| {
+                            Keys::derived(cipher, hash, secret).is_ok_and(|derived| {
+                                derived.iv == keys.iv
+                                    && derived.aead.algorithm() == keys.aead.algorithm()
+                            })
+                        }),
+                    "the traffic secrets are those of this connection"
+                );
+                Schedule::Tls13 {
+                    hash,
+                    seal: server,
+                    open: client,
+                }
+            }
+            Framing::Tls12Gcm | Framing::Tls12ChaCha => Schedule::Tls12,
+        };
         Ok(Session {
             framing,
-            seal: Keys::new(secrets.tx)?,
-            open: Keys::new(secrets.rx)?,
-            kernel,
+            cipher,
+            seal,
+            open,
+            schedule,
             seal_limit,
             owe_key_update: false,
             quiet: 0,
         })
+    }
+
+    /// Moves one direction to the keys of its next traffic secret (RFC 8446 7.2): the peer's
+    /// after its KeyUpdate, ours after the one we sent.
+    fn update(&mut self, sealing: bool) -> Result<(), Error> {
+        let Schedule::Tls13 { hash, seal, open } = &mut self.schedule else {
+            return Err(Error::InvalidMessage(InvalidMessage::InvalidKeyUpdate));
+        };
+        let (secret, keys) = match sealing {
+            true => (seal, &mut self.seal),
+            false => (open, &mut self.open),
+        };
+        *secret = secret.next(*hash);
+        *keys = Keys::derived(self.cipher, *hash, secret)?;
+        Ok(())
     }
 
     /// Opens the complete record `record` (header included, as measured by [`record_len`]) in
@@ -300,7 +422,7 @@ impl Session {
         if self.framing != Framing::Tls13 || request > 1 {
             return Err(Error::InvalidMessage(InvalidMessage::InvalidKeyUpdate));
         }
-        self.open = Keys::new(self.kernel.update_rx_secret()?)?;
+        self.update(false)?;
         if request == 1 {
             self.owe_key_update = true;
         }
@@ -329,7 +451,7 @@ impl Session {
                 self.seal_record(tx, HANDSHAKE, 5, |tx| {
                     tx.extend_from_slice(&[KEY_UPDATE, 0, 0, 1, 0])
                 })?;
-                self.seal = Keys::new(self.kernel.update_tx_secret()?)?;
+                self.update(true)?;
                 self.owe_key_update = false;
             }
             self.seal_record(tx, APPLICATION_DATA, n, |tx| {
@@ -354,7 +476,7 @@ impl Session {
             self.seal_record(tx, HANDSHAKE, 5, |tx| {
                 tx.extend_from_slice(&[KEY_UPDATE, 0, 0, 1, 0])
             })?;
-            self.seal = Keys::new(self.kernel.update_tx_secret()?)?;
+            self.update(true)?;
             self.owe_key_update = false;
         }
         Ok(Some(self.start(tx)))
@@ -505,9 +627,10 @@ fn unexpected(what: &'static str) -> Error {
 #[cfg(any(test, feature = "internals"))]
 pub mod harness {
     use super::*;
-    use aws_lc_rs::aead::Algorithm;
     use rustls::client::ClientConnection;
     use rustls::crypto::CryptoProvider;
+    use rustls::kernel::KernelConnection;
+    use rustls::server::ServerConnectionData;
     use rustls::server::{ClientHello, ResolvesServerCert, UnbufferedServerConnection};
     use rustls::sign::CertifiedKey;
     use rustls::unbuffered::{ConnectionState, EncodeError};
@@ -541,9 +664,46 @@ pub mod harness {
         }
     }
 
+    /// A finished handshake: what the server's side of it leaves, and its client.
+    pub(super) struct Handshake {
+        pub suite: SupportedCipherSuite,
+        pub extracted: ExtractedSecrets,
+        /// rustls's own key schedule for the connection.
+        pub kernel: KernelConnection<ServerConnectionData>,
+        pub traffic: Option<Secrets>,
+        pub client: ClientConnection,
+    }
+
     /// A handshake between a rustls client and the unbuffered server the proxy runs, in
     /// memory, with one cipher suite.
     pub(super) fn connect(suite: SupportedCipherSuite) -> Connection {
+        let Handshake {
+            suite,
+            extracted,
+            traffic,
+            client,
+            ..
+        } = handshake(suite);
+        let session = Session::new(extracted, suite, traffic).unwrap();
+        let (seq, secrets) = client.dangerous_extract_secrets().unwrap().tx;
+        let (algorithm, key, iv) = match &secrets {
+            ConnectionTrafficSecrets::Aes128Gcm { key, iv } => (&AES_128_GCM, key, iv),
+            ConnectionTrafficSecrets::Aes256Gcm { key, iv } => (&AES_256_GCM, key, iv),
+            ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => (&CHACHA20_POLY1305, key, iv),
+            _ => unreachable!("an AEAD suite"),
+        };
+        Connection {
+            session,
+            client: (
+                algorithm,
+                key.as_ref().to_vec(),
+                iv.as_ref().try_into().unwrap(),
+                seq,
+            ),
+        }
+    }
+
+    pub(super) fn handshake(suite: SupportedCipherSuite) -> Handshake {
         let provider = Arc::new(CryptoProvider {
             cipher_suites: vec![suite],
             ..rustls::crypto::aws_lc_rs::default_provider()
@@ -555,6 +715,7 @@ pub mod harness {
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(One(crate::tls::self_signed("fuzz.test").unwrap())));
         server.enable_secret_extraction = true;
+        server.key_log = Arc::new(crate::tls::schedule::Capture);
         server.send_tls13_tickets = 0;
         let mut client = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[version])
@@ -613,23 +774,14 @@ pub mod harness {
                 break;
             }
         }
-        let (secrets, kernel) = server.dangerous_into_kernel_connection().unwrap();
-        let session = Session::new(secrets, kernel).unwrap();
-        let (seq, secrets) = client.dangerous_extract_secrets().unwrap().tx;
-        let (algorithm, key, iv) = match &secrets {
-            ConnectionTrafficSecrets::Aes128Gcm { key, iv } => (&AES_128_GCM, key, iv),
-            ConnectionTrafficSecrets::Aes256Gcm { key, iv } => (&AES_256_GCM, key, iv),
-            ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => (&CHACHA20_POLY1305, key, iv),
-            _ => unreachable!("an AEAD suite"),
-        };
-        Connection {
-            session,
-            client: (
-                algorithm,
-                key.as_ref().to_vec(),
-                iv.as_ref().try_into().unwrap(),
-                seq,
-            ),
+        let traffic = crate::tls::schedule::take();
+        let (extracted, kernel) = server.dangerous_into_kernel_connection().unwrap();
+        Handshake {
+            suite: kernel.negotiated_cipher_suite(),
+            extracted,
+            kernel,
+            traffic,
+            client,
         }
     }
 
@@ -842,6 +994,152 @@ mod tests {
             tls12.seal(&mut tx, &data, 0).is_err(),
             "TLS 1.2 has no key update: the connection ends a record short of the limit"
         );
+    }
+
+    const TLS13: [SupportedCipherSuite; 3] = [
+        TLS13_AES_128_GCM_SHA256,
+        TLS13_AES_256_GCM_SHA384,
+        TLS13_CHACHA20_POLY1305_SHA256,
+    ];
+
+    /// The key and IV rustls derived for one direction.
+    fn rustls_keys(secrets: &ConnectionTrafficSecrets) -> (Vec<u8>, Vec<u8>) {
+        match secrets {
+            ConnectionTrafficSecrets::Aes128Gcm { key, iv }
+            | ConnectionTrafficSecrets::Aes256Gcm { key, iv }
+            | ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => {
+                (key.as_ref().to_vec(), iv.as_ref().to_vec())
+            }
+            _ => unreachable!("an AEAD suite"),
+        }
+    }
+
+    /// The key and IV this schedule derives from `secret`.
+    fn own_keys(cipher: Cipher, hash: Hash, secret: &Secret) -> (Vec<u8>, Vec<u8>) {
+        let mut key = vec![0u8; cipher.algorithm().key_len()];
+        secret.key(hash, &mut key);
+        (key, secret.iv(hash).to_vec())
+    }
+
+    #[test]
+    fn the_key_schedule_agrees_with_rustls_across_key_updates_in_both_directions() {
+        for suite in TLS13 {
+            let harness::Handshake {
+                extracted,
+                mut kernel,
+                traffic,
+                ..
+            } = harness::handshake(suite);
+            let (_, cipher, hash) = layout(suite).unwrap();
+            let Secrets {
+                mut client,
+                mut server,
+            } = traffic.expect("rustls logged the secrets of a TLS 1.3 handshake");
+            assert_eq!(
+                own_keys(cipher, hash, &server),
+                rustls_keys(&extracted.tx.1),
+                "{suite:?}: the keys the server starts sending with"
+            );
+            assert_eq!(
+                own_keys(cipher, hash, &client),
+                rustls_keys(&extracted.rx.1),
+                "{suite:?}: the keys the client starts sending with"
+            );
+            // Unevenly, so neither direction's secret can stand in for the other's.
+            for update in 0..6 {
+                if update % 3 != 2 {
+                    client = client.next(hash);
+                    let (seq, theirs) = kernel.update_rx_secret().unwrap();
+                    assert_eq!(seq, 0);
+                    assert_eq!(
+                        own_keys(cipher, hash, &client),
+                        rustls_keys(&theirs),
+                        "{suite:?}: the client's keys after update {update}"
+                    );
+                }
+                if update % 2 == 0 {
+                    server = server.next(hash);
+                    let (_, theirs) = kernel.update_tx_secret().unwrap();
+                    assert_eq!(
+                        own_keys(cipher, hash, &server),
+                        rustls_keys(&theirs),
+                        "{suite:?}: the server's keys after update {update}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Opens every record of `wire` and returns the application data.
+    fn open_all(session: &mut Session, wire: &mut [u8]) -> Vec<u8> {
+        let (mut at, mut data) = (0, Vec::new());
+        while let Some(len) = record_len(&wire[at..]).unwrap() {
+            let record = &mut wire[at..at + len];
+            if let Opened::Data(range) = session.open(record).unwrap() {
+                data.extend_from_slice(&record[range]);
+            }
+            at += len;
+        }
+        assert_eq!(at, wire.len(), "whole records");
+        data
+    }
+
+    #[test]
+    fn a_rustls_client_and_the_session_follow_each_others_key_updates() {
+        use std::io::{Read, Write};
+        for suite in TLS13 {
+            let harness::Handshake {
+                suite,
+                extracted,
+                traffic,
+                mut client,
+                ..
+            } = harness::handshake(suite);
+            let mut session = Session::new(extracted, suite, traffic).unwrap();
+            for round in 0..5u8 {
+                // The client moves to its next sending key and asks the server to do the same.
+                client.refresh_traffic_keys().unwrap();
+                client.writer().write_all(&[round; 9]).unwrap();
+                let mut wire = Vec::new();
+                while client.wants_write() {
+                    client.write_tls(&mut wire).unwrap();
+                }
+                assert_eq!(open_all(&mut session, &mut wire), [round; 9], "{suite:?}");
+                assert!(session.owe_key_update, "the client asked for an update");
+
+                let mut tx = BytesMut::with_capacity(1024);
+                let rounds = [round; 4];
+                let reply = [IoSlice::new(&rounds), IoSlice::new(b"pong")];
+                assert_eq!(session.seal(&mut tx, &reply, 0).unwrap(), 8);
+                assert_eq!(session.seal.seq, 1, "one record under the new key");
+                let mut wire = &tx[..];
+                while !wire.is_empty() {
+                    client.read_tls(&mut wire).unwrap();
+                }
+                client.process_new_packets().unwrap();
+                let mut got = [0u8; 8];
+                client.reader().read_exact(&mut got).unwrap();
+                assert_eq!(got, [round, round, round, round, b'p', b'o', b'n', b'g']);
+            }
+        }
+    }
+
+    #[test]
+    fn a_tls13_session_needs_the_traffic_secrets_of_its_suite() {
+        let missing = harness::handshake(TLS13_AES_128_GCM_SHA256);
+        assert!(Session::new(missing.extracted, missing.suite, None).is_err());
+
+        let sha256 = harness::handshake(TLS13_AES_128_GCM_SHA256);
+        let sha384 = harness::handshake(TLS13_AES_256_GCM_SHA384);
+        assert!(
+            Session::new(sha384.extracted, sha384.suite, sha256.traffic).is_err(),
+            "secrets of another hash"
+        );
+
+        let tls12 = harness::handshake(TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256);
+        assert!(tls12.traffic.is_none(), "TLS 1.2 has no traffic secret");
+        let mut tls12 = Session::new(tls12.extracted, tls12.suite, None).unwrap();
+        assert!(tls12.update(false).is_err() && tls12.update(true).is_err());
     }
 
     #[test]

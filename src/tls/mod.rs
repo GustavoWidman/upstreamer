@@ -15,6 +15,7 @@
 
 pub(crate) mod ktls;
 pub(crate) mod record;
+pub(crate) mod schedule;
 
 use crate::exchange::Proto;
 use crate::net::{self, Socket, TlsStream, Transport};
@@ -511,8 +512,10 @@ pub(crate) fn server_config(
         None => &[b"h2", b"http/1.1"],
     };
     let mut config = base_server_config(store, tickets, versions, alpn);
-    // The record layer (and kTLS) take the traffic keys over from rustls after the handshake.
+    // The record layer (and kTLS) take the traffic keys over from rustls after the handshake,
+    // and the TLS 1.3 traffic secrets as rustls derives them.
     config.enable_secret_extraction = true;
+    config.key_log = Arc::new(schedule::Capture);
     Arc::new(config)
 }
 
@@ -717,11 +720,11 @@ pub(crate) async fn accept_within(
             }
         }
     };
-    let ((conn, proto), rx, tx) = tokio::time::timeout(timeout, handshake)
+    let ((conn, proto, traffic), rx, tx) = tokio::time::timeout(timeout, handshake)
         .await
         .map_err(|_| TlsError::Timeout)??;
-    let (secrets, kernel) = conn.dangerous_into_kernel_connection()?;
-    let session = record::Session::new(secrets, kernel)?;
+    let (extracted, kernel) = conn.dangerous_into_kernel_connection()?;
+    let session = record::Session::new(extracted, kernel.negotiated_cipher_suite(), traffic)?;
     Ok((
         Transport::Tls(Box::new(TlsStream::new(sock, session, rx, tx))),
         proto,
@@ -732,21 +735,27 @@ pub(crate) async fn accept_within(
 /// rustls produced is sent before returning. Records rustls produces once a TLS 1.3 handshake
 /// is complete (its NewSessionTicket) stay in `tx`: the client does not wait for them, so they
 /// leave in front of the first response instead of in a write and a segment of their own.
+/// Returns with the connection the TLS 1.3 traffic secrets rustls derived for it.
 async fn handshake(
     sock: &mut Socket,
     mut conn: UnbufferedServerConnection,
     rx: &mut BytesMut,
     tx: &mut BytesMut,
-) -> Result<(UnbufferedServerConnection, Proto), TlsError> {
+) -> Result<(UnbufferedServerConnection, Proto, Option<schedule::Secrets>), TlsError> {
     // The front of `rx` given to rustls. It grows one whole record at a time, only when rustls
     // is blocked mid-handshake, so rustls never opens the application data that may follow the
     // client's last flight: those records stay in `rx` for the record layer. A handshake
     // message split across records stays in this region, joined in place by rustls, until the
     // record that completes it is given.
     let mut fed = 0;
+    let mut traffic = None;
     loop {
         REFUSED.set(None);
         let status = conn.process_tls_records(&mut rx[..fed]);
+        // Before the next await: the slot is the thread's, and so every handshake's on it.
+        if let Some(secrets) = schedule::take() {
+            traffic = Some(secrets);
+        }
         let discard = status.discard;
         let next = match status.state {
             Ok(ConnectionState::EncodeTlsData(mut data)) => {
@@ -792,7 +801,7 @@ async fn handshake(
                     }
                     _ => Proto::H1,
                 };
-                return Ok((conn, proto));
+                return Ok((conn, proto, traffic));
             }
             Next::Receive | Next::Traffic => match record::record_len(&rx[fed..])? {
                 Some(len) => fed += len,
