@@ -714,11 +714,23 @@ refused and no request fails:
 - A request on an HTTP/1.1 connection kept from before the upgrade is answered by the old
   process, with `Connection: close`. A connection that stays idle is closed after half of
   `timeouts.shutdown`.
-- An HTTP/2 or HTTP/3 connection gets GOAWAY and its open streams finish. A tunnel (WebSocket)
-  still open at the deadline is cut, as at a stop. An HTTP/2 request the client sends just as
-  the GOAWAY of an idle connection goes out is above the GOAWAY's last stream id: it was not
-  processed, and the client may send it again (RFC 9113, section 8.7). Browsers, curl, Go and
-  httpx do; Rust's `h2` (under hyper and reqwest) reports it to the application instead.
+- A tunnel on an HTTP/1.1 connection (a WebSocket, or any other upgrade answered 101) moves
+  to the new process and goes on there, when its origin is reached without TLS (`http://`).
+  The client and the origin keep their connections and notice nothing; a client on TLS keeps
+  its session, with no new handshake. Its request is logged and counted once, by the process
+  the tunnel ends in, with the bytes and the duration of the whole tunnel: the access log line
+  goes to the file of the same path if the new config still logs there, the metrics to the
+  same site, route and origin. The new process also counts the tunnel as a connection of its
+  listener.
+- A tunnel that cannot move runs on in the old process and is cut at the deadline, as at a
+  stop: one to an `https://` origin, one whose listener the new config no longer has, one of
+  whose sides has closed, and every tunnel when either program is of a version that moves
+  none.
+- An HTTP/2 or HTTP/3 connection gets GOAWAY and its open streams finish. An HTTP/2 request
+  the client sends just as the GOAWAY of an idle connection goes out is above the GOAWAY's
+  last stream id: it was not processed, and the client may send it again (RFC 9113, section
+  8.7). Browsers, curl, Go and httpx do; Rust's `h2` (under hyper and reqwest) reports it to
+  the application instead.
 - HTTP/3: the old process keeps the UDP sockets until its last QUIC connection has ended, and
   the new one answers QUIC from then on. A QUIC handshake begun in between is not answered
   until then; the client's retransmission completes it (about a second later with common
@@ -738,8 +750,8 @@ the unit's status say
 reload tries again while the file at the path is still another one, so a reload for a renewed
 certificate or a rotated log fails too until the program is replaced by one that runs.
 
-The new process starts fresh, apart from the sockets and the TLS session ticket keys (a
-session of the old process resumes on the new one). What a reload keeps and an upgrade does
+The new process starts fresh, apart from the sockets, the tunnels and the TLS session ticket
+keys (a session of the old process resumes on the new one). What a reload keeps and an upgrade does
 not: rate-limit buckets start full, origins start in rotation with no failures counted and no
 probe results, upstream connections are opened anew, and the metric counters restart from zero
 (`process_start_time_seconds` changes with them, as at a restart). Discovered origins are
@@ -748,7 +760,12 @@ synced.
 
 Two versions of the program agree on the handover through a small versioned document. A
 version that cannot read the running one's document refuses it, which fails the reload as
-above; `systemctl restart` upgrades then, with the gap of a restart.
+above; `systemctl restart` upgrades then, with the gap of a restart. Whether tunnels move is
+agreed separately: the new program says that it takes them, and an old program that does not
+know of that, or a new one that does not say it, leaves the upgrade as it is without them.
+
+A moving tunnel's TLS keys pass from the old process to the new one over a socket pair that
+only the two of them hold. They are never written to a file or logged.
 
 `upstreamer reload` is the new program too, asking the old one. The proxy greets with the
 versions of the reload protocol it speaks and `reload` asks in the highest one both speak. When
