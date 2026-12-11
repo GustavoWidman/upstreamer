@@ -8,7 +8,8 @@
 use crate::access;
 use crate::exchange::{ASpan, Exchange, RefusedBy};
 use crate::msg::Status;
-use crate::plan::{LogId, Observe};
+use crate::plan::{LogId, Observe, OriginId, RouteSlot};
+use crate::runtime::handover::tunnel::{Account, Log, Metrics, Origin};
 use crate::runtime::{Core, CoreSnapshot, monotonic_nanos};
 use std::time::Duration;
 
@@ -130,6 +131,107 @@ pub(crate) fn finish(
     }
     if started.metrics {
         record_metrics(snap, ex, status, took);
+    }
+}
+
+/// What a proxied request is accounted with at its end, for a process that ends it without
+/// this one's plan: [`finish`]'s arguments as names and numbers. `started` is what the
+/// pipeline returned for the request. `None` for a request that reached no origin.
+pub(crate) fn account<'a>(
+    started: Option<&Started>,
+    snap: &'a CoreSnapshot,
+    ex: &'a Exchange,
+    status: Status,
+    bytes: u64,
+) -> Option<Account<'a>> {
+    let origin = snap.upstreams.origin(ex.origin?);
+    let log = started.and_then(|started| {
+        let path = snap.plan.access_logs.get(usize::from(started.log?.0))?;
+        Some(Log {
+            path: path.as_os_str().as_encoded_bytes(),
+            request: ex.arena.get(started.request),
+        })
+    });
+    let metrics = started
+        .filter(|started| started.metrics && snap.metrics.is_some())
+        .and_then(|_| {
+            let label = snap.plan.routes.get(usize::from(ex.route.0))?;
+            let took = ex
+                .upstream
+                .answered_at
+                .saturating_sub(ex.upstream.started_at);
+            Some(Metrics {
+                site: &label.site,
+                route: &label.route,
+                answer: (ex.upstream.answer.0 != 0).then_some((ex.upstream.answer.0, took)),
+            })
+        });
+    Some(Account {
+        started: started.map_or_else(monotonic_nanos, |started| started.at),
+        status: status.code(),
+        sent: bytes,
+        listener: ex.conn.listener,
+        origin: Origin {
+            label: &origin.label,
+            host: &origin.spec.host,
+            port: origin.spec.port,
+            pooled: false,
+        },
+        log,
+        metrics,
+    })
+}
+
+/// [`finish`] for a request another process started, from what [`account`] made of it there:
+/// the line goes to the file of that path and the request counts in the series of those
+/// labels, where the plan this core serves has them.
+pub(crate) fn finish_account(core: &Core, account: &Account<'_>) {
+    let Some(status) = Status::new(account.status) else {
+        return;
+    };
+    let snap = core.snapshot();
+    let end = monotonic_nanos();
+    let took = Duration::from_nanos(end.saturating_sub(account.started));
+    if let Some(log) = &account.log {
+        let file = snap
+            .plan
+            .access_logs
+            .iter()
+            .position(|path| path.as_os_str().as_encoded_bytes() == log.path);
+        if let Some(file) = file {
+            let line = access::Line {
+                ts: core.clock.wall(end),
+                request: log.request,
+                status,
+                bytes: account.sent,
+                duration: took,
+                upstream: Some((account.origin.host, account.origin.port)),
+            };
+            core.access
+                .append(&snap.access, LogId(file as u16), |out| line.write(out));
+        }
+    }
+    let (Some(metrics), Some(counters)) = (&account.metrics, &snap.metrics) else {
+        return;
+    };
+    let route = snap
+        .plan
+        .routes
+        .iter()
+        .position(|label| *label.site == *metrics.site && *label.route == *metrics.route);
+    if let Some(route) = route {
+        counters.request(RouteSlot(route as u16), status, took);
+    }
+    let origin = snap
+        .upstreams
+        .origins()
+        .iter()
+        .position(|origin| *origin.label == *account.origin.label);
+    if let (Some(origin), Some((answer, micros))) = (origin, metrics.answer)
+        && let Some(answer) = Answer(answer).get()
+    {
+        let took = Duration::from_micros(u64::from(micros));
+        counters.upstream(OriginId(origin as u16), answer, took);
     }
 }
 
