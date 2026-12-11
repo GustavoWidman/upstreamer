@@ -7,7 +7,7 @@
 use super::conn::Shared;
 use super::frame::{self, Frame, Frames, Stop, Take, encode_varint, put_varint};
 use super::quic::{Code, Gone, Quic, Receiving, Sending};
-use crate::msg::{RequestHead, Status};
+use crate::msg::{Fields, Known, Method, RequestHead, Status, Version};
 use crate::proto::head::{self, HeadBuilder, Limits, Verdict, Wire};
 use crate::proto::qpack::{self, Section, Undecodable};
 use bytes::Bytes;
@@ -109,6 +109,69 @@ fn with_scratch<T>(work: impl FnOnce(&mut Scratch) -> T) -> T {
     })
 }
 
+/// Repeated polling of one resource can send exactly the same field section.
+/// With no dynamic table, its bytes and the active header limits determine the
+/// verdict. The body and the pipeline still run afresh on every stream.
+#[derive(Default)]
+pub(super) struct LastGet {
+    section: Vec<u8>,
+    limits: (u32, usize),
+    target: Vec<u8>,
+    fields: Fields,
+}
+
+impl LastGet {
+    fn repeat(&self, section: &[u8], limits: Limits, request: &mut RequestHead) -> bool {
+        if self.section.is_empty()
+            || self.limits != (limits.fields, limits.size)
+            || self.section != section
+        {
+            return false;
+        }
+        request.clear();
+        request.fields.buf.clone_from(&self.fields.buf);
+        request.fields.table.clone_from(&self.fields.table);
+        request
+            .set_line(b"GET", &self.target, Version::H3)
+            .expect("an accepted target");
+        request.set_host(self.fields.get(Known::Host).expect("an accepted authority"));
+        true
+    }
+
+    fn keep(&mut self, section: &[u8], limits: Limits, request: &RequestHead) {
+        // Bound what stays on an idle connection. Leave query strings, credentials,
+        // cookies and application-specific fields out of the saved request.
+        if request.method != Method::Get
+            || request.query().is_some()
+            || section.len() > 512
+            || request.fields.buf.len() > 1024
+            || request.fields.table.len() > 16
+            || !request.fields.live().all(|(name, _, _)| {
+                matches!(
+                    name,
+                    b"host"
+                        | b"user-agent"
+                        | b"accept"
+                        | b"accept-language"
+                        | b"accept-encoding"
+                        | b"cache-control"
+                )
+            })
+        {
+            return;
+        }
+        self.section.clear();
+        self.section.extend_from_slice(section);
+        self.limits = (limits.fields, limits.size);
+        self.target.clear();
+        self.target.extend_from_slice(request.raw_target());
+        self.fields.clear();
+        for (name, value, _) in request.fields.live() {
+            self.fields.push(name, value);
+        }
+    }
+}
+
 /// How a request stream comes to no head to judge.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum NoHead {
@@ -161,6 +224,12 @@ impl<Q: Quic> Incoming<Q> {
             // No frame is taken in pieces before the head.
             Ok(Some(Frame::Piece(_))) => return Err(fail(&self.shared, Code::InternalError)),
         };
+        self.phase = Phase::Body;
+        let mut last = self.shared.last_get.borrow_mut();
+        if last.repeat(section, limits, request) {
+            request.fields.mark_parsed();
+            return Ok(Verdict::Run { length: None });
+        }
         let decoded = with_scratch(|scratch| {
             let mut builder = HeadBuilder::new(
                 request,
@@ -174,9 +243,11 @@ impl<Q: Quic> Incoming<Q> {
             })?;
             Ok::<_, Undecodable>(builder.finish())
         });
-        self.phase = Phase::Body;
         match decoded {
             Ok(verdict) => {
+                if matches!(verdict, Verdict::Run { length: None }) {
+                    last.keep(section, limits, request);
+                }
                 if matches!(verdict, Verdict::Run { .. }) {
                     // The builder refuses a value with CR, LF or NUL.
                     request.fields.mark_parsed();
@@ -492,6 +563,56 @@ impl<Q: Quic> Outgoing<Q> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repeated_get_has_its_own_fields_and_obeys_reloaded_limits() {
+        let limits = Limits {
+            fields: 8,
+            size: 1024,
+        };
+        let mut request = RequestHead::new();
+        request
+            .set_line(b"GET", b"/x/../a%20b", Version::H3)
+            .unwrap();
+        request.push_field(b"user-agent", b"client");
+        request.push_field(b"host", b"Example.COM.:443");
+        let mut last = LastGet::default();
+        assert!(!last.repeat(&[], limits, &mut request));
+        last.keep(b"section", limits, &request);
+        assert!(!last.repeat(b"other", limits, &mut request));
+        assert!(!last.repeat(
+            b"section",
+            Limits {
+                fields: 1,
+                ..limits
+            },
+            &mut request
+        ));
+        assert!(!last.repeat(b"section", Limits { size: 64, ..limits }, &mut request));
+        for _ in 0..2 {
+            request.fields.remove_known(Known::Host);
+            assert!(last.repeat(b"section", limits, &mut request));
+            assert_eq!(request.method_bytes(), b"GET");
+            assert_eq!(request.raw_target(), b"/x/../a%20b");
+            assert_eq!(request.path().as_bytes(), b"/a b");
+            assert_eq!(request.host(), b"example.com");
+            assert_eq!(
+                request.fields.get(Known::Host).unwrap(),
+                b"Example.COM.:443"
+            );
+            assert_eq!(request.fields.live().count(), 2);
+        }
+        request.push_field(b"authorization", b"private");
+        last.keep(b"private", limits, &request);
+        assert!(!last.repeat(b"private", limits, &mut request));
+        request.clear();
+        request
+            .set_line(b"GET", b"/?key=value", Version::H3)
+            .unwrap();
+        request.push_field(b"host", b"example.com");
+        last.keep(b"query", limits, &request);
+        assert!(!last.repeat(b"query", limits, &mut request));
+    }
 
     /// RFC 9114 section 4.1: HEADERS, then DATA, then maybe HEADERS, and frames of unknown
     /// types anywhere. Sections 7.2.3 to 7.2.8: what a request stream never carries.

@@ -7,10 +7,10 @@
 
 use super::frame::{self, Frame, Frames, Stop, Take, put_varint, varint};
 use super::quic::{Code, Gone, Quic, Receiving, RecvStream, SendStream};
-use super::request::Request;
+use super::request::{LastGet, Request};
 use crate::proto::qpack::{Instructions, Role};
 use bytes::{Buf, Bytes};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use tokio::task::JoinSet;
 
@@ -165,6 +165,8 @@ enum Critical {
 /// What the streams of a connection share.
 pub(super) struct Shared<Q: Quic> {
     quic: Q,
+    /// One small request head, private to this connection.
+    pub last_get: RefCell<LastGet>,
     /// The critical streams the client has opened, as a set of [`Critical`].
     opened: Cell<u8>,
     /// The client's SETTINGS_MAX_FIELD_SECTION_SIZE, unlimited until its SETTINGS arrive.
@@ -247,6 +249,7 @@ impl<Q: Quic> Connection<Q> {
             .await?;
         let shared = Rc::new(Shared {
             quic,
+            last_get: RefCell::default(),
             opened: Cell::new(0),
             max_field_section: Cell::new(u64::MAX),
             fault: Cell::new(None),
