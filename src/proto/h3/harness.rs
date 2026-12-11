@@ -11,26 +11,27 @@
 //!   request stream open and ends a unidirectional one; otherwise a request stream ends and
 //!   a unidirectional one stays open, as a client's critical streams do.
 //!
-//! The streams reach an h3 server built with the limits [`serve`](super::serve) gives it,
+//! The streams reach a [`Connection`] with the limits [`serve`](super::serve) gives it,
 //! through a transport that holds their bytes in memory with no QUIC underneath and takes
-//! whatever the server sends. Every request h3 hands over is judged by the driver's own
-//! [`head`](super::head), its body is read to the end, and it is answered.
+//! whatever the server sends. Every request stream is treated as [`stream`](super::stream)
+//! treats it up to the pipeline: its head within the header timeout, the verdict on it, its
+//! body read to the end, a response.
 //!
 //! The runtime's clock is paused, so the header timeout and the idle timeout pass at once.
 
-use super::{MAX_FIELD_SECTION, Verdict, head};
+use super::conn::Connection;
+use super::quic::{Code, Gone, Quic, RecvStream, SendStream};
+use super::request::{NoHead, Outgoing, Request};
 use crate::exchange::{ConnInfo, Exchange, Proto, Scheme};
-use crate::msg::RequestHead;
+use crate::msg::{RequestHead, Status};
 use crate::plan::{ListenerKey, ListenerKind, ServerParams};
-use bytes::{Buf, Bytes};
-use h3::error::Code;
-use h3::quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, WriteBuf};
-use h3::server::{RequestResolver, RequestStream};
-use std::cell::Cell;
+use crate::proto::head::{Limits, Verdict};
+use bytes::Bytes;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::task::{Context, Poll};
 use std::time::Duration;
+use tokio::sync::Notify;
 
 const SERVER: ServerParams = ServerParams {
     header_timeout: Duration::from_secs(3),
@@ -55,37 +56,25 @@ enum End {
 }
 
 struct Recv {
-    id: StreamId,
     reads: VecDeque<Bytes>,
     end: End,
 }
 
-impl quic::RecvStream for Recv {
-    type Buf = Bytes;
-
-    fn poll_data(
-        &mut self,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<Bytes>, StreamErrorIncoming>> {
+impl RecvStream for Recv {
+    async fn read(&mut self) -> Result<Option<Bytes>, Gone> {
         if let Some(read) = self.reads.pop_front() {
-            return Poll::Ready(Ok(Some(read)));
+            return Ok(Some(read));
         }
         match self.end {
-            End::Fin => Poll::Ready(Ok(None)),
-            End::Open => Poll::Pending,
-            End::Reset => Poll::Ready(Err(StreamErrorIncoming::StreamTerminated {
-                error_code: Code::H3_REQUEST_CANCELLED.value(),
-            })),
+            End::Fin => Ok(None),
+            End::Open => std::future::pending().await,
+            End::Reset => Err(Gone),
         }
     }
 
-    fn stop_sending(&mut self, _error_code: u64) {
+    fn stop(&mut self, _code: Code) {
         self.reads.clear();
-        self.end = End::Fin;
-    }
-
-    fn recv_id(&self) -> StreamId {
-        self.id
+        self.end = End::Reset;
     }
 }
 
@@ -93,193 +82,81 @@ impl quic::RecvStream for Recv {
 #[derive(Default)]
 struct Sent {
     bytes: Cell<u64>,
-    /// Streams the server opened.
-    opened: Cell<u64>,
 }
 
 struct Send {
-    id: StreamId,
     sent: Rc<Sent>,
 }
 
-impl quic::SendStream<Bytes> for Send {
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn send_data<T: Into<WriteBuf<Bytes>>>(&mut self, data: T) -> Result<(), StreamErrorIncoming> {
-        let bytes = data.into().remaining() as u64;
-        self.sent.bytes.set(self.sent.bytes.get() + bytes);
+impl SendStream for Send {
+    async fn write(&mut self, bytes: Bytes) -> Result<(), Gone> {
+        self.sent
+            .bytes
+            .set(self.sent.bytes.get() + bytes.len() as u64);
         Ok(())
     }
 
-    fn poll_finish(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
-        Poll::Ready(Ok(()))
+    fn finish(&mut self) -> Result<(), Gone> {
+        Ok(())
     }
 
-    fn reset(&mut self, _reset_code: u64) {}
-
-    fn send_id(&self) -> StreamId {
-        self.id
-    }
-}
-
-struct Bidi {
-    send: Send,
-    recv: Recv,
-}
-
-impl quic::SendStream<Bytes> for Bidi {
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
-        self.send.poll_ready(cx)
-    }
-
-    fn send_data<T: Into<WriteBuf<Bytes>>>(&mut self, data: T) -> Result<(), StreamErrorIncoming> {
-        self.send.send_data(data)
-    }
-
-    fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
-        self.send.poll_finish(cx)
-    }
-
-    fn reset(&mut self, reset_code: u64) {
-        self.send.reset(reset_code);
-    }
-
-    fn send_id(&self) -> StreamId {
-        self.send.id
-    }
-}
-
-impl quic::RecvStream for Bidi {
-    type Buf = Bytes;
-
-    fn poll_data(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<Option<Bytes>, StreamErrorIncoming>> {
-        self.recv.poll_data(cx)
-    }
-
-    fn stop_sending(&mut self, error_code: u64) {
-        self.recv.stop_sending(error_code);
-    }
-
-    fn recv_id(&self) -> StreamId {
-        self.recv.id
-    }
-}
-
-impl quic::BidiStream<Bytes> for Bidi {
-    type SendStream = Send;
-    type RecvStream = Recv;
-
-    fn split(self) -> (Send, Recv) {
-        (self.send, self.recv)
-    }
-}
-
-/// QUIC stream ids (RFC 9000 section 2.1): the two low bits say who opened the stream and
-/// whether it runs both ways.
-const CLIENT_BIDI: u64 = 0;
-const SERVER_BIDI: u64 = 1;
-const CLIENT_UNI: u64 = 2;
-const SERVER_UNI: u64 = 3;
-
-fn id(index: u64, kind: u64) -> StreamId {
-    StreamId::try_from(index * 4 + kind).expect("a small stream id")
-}
-
-#[derive(Clone)]
-struct Opener(Rc<Sent>);
-
-impl Opener {
-    fn open(&self, kind: u64) -> Send {
-        let index = self.0.opened.get();
-        self.0.opened.set(index + 1);
-        Send {
-            id: id(index, kind),
-            sent: self.0.clone(),
-        }
-    }
-}
-
-impl quic::OpenStreams<Bytes> for Opener {
-    type BidiStream = Bidi;
-    type SendStream = Send;
-
-    fn poll_open_bidi(&mut self, _cx: &mut Context<'_>) -> Poll<Result<Bidi, StreamErrorIncoming>> {
-        let send = self.open(SERVER_BIDI);
-        let recv = Recv {
-            id: send.id,
-            reads: VecDeque::new(),
-            end: End::Open,
-        };
-        Poll::Ready(Ok(Bidi { send, recv }))
-    }
-
-    fn poll_open_send(&mut self, _cx: &mut Context<'_>) -> Poll<Result<Send, StreamErrorIncoming>> {
-        Poll::Ready(Ok(self.open(SERVER_UNI)))
-    }
-
-    fn close(&mut self, _code: Code, _reason: &[u8]) {}
+    fn reset(&mut self, _code: Code) {}
 }
 
 /// The client's side of a connection: the streams of one input, all open from the start.
-struct Transport {
-    uni: VecDeque<Recv>,
-    bidi: VecDeque<Bidi>,
-    opener: Opener,
+struct Client {
+    uni: RefCell<VecDeque<Recv>>,
+    bidi: RefCell<VecDeque<(Send, Recv)>>,
+    sent: Rc<Sent>,
+    closed: Cell<bool>,
+    /// Wakes those who wait for a stream once the connection closes: none comes after the
+    /// input's.
+    closing: Notify,
 }
 
-impl quic::OpenStreams<Bytes> for Transport {
-    type BidiStream = Bidi;
+impl Client {
+    /// The next stream of `streams`, or the end of the connection once none is left.
+    async fn accept<T>(&self, streams: &RefCell<VecDeque<T>>) -> Result<T, Gone> {
+        if self.closed.get() {
+            return Err(Gone);
+        }
+        let next = streams.borrow_mut().pop_front();
+        match next {
+            Some(stream) => Ok(stream),
+            None => {
+                self.closing.notified().await;
+                Err(Gone)
+            }
+        }
+    }
+}
+
+impl Quic for Client {
+    type RecvStream = Recv;
     type SendStream = Send;
 
-    fn poll_open_bidi(&mut self, cx: &mut Context<'_>) -> Poll<Result<Bidi, StreamErrorIncoming>> {
-        self.opener.poll_open_bidi(cx)
+    async fn accept_bi(&self) -> Result<(Send, Recv), Gone> {
+        self.accept(&self.bidi).await
     }
 
-    fn poll_open_send(&mut self, cx: &mut Context<'_>) -> Poll<Result<Send, StreamErrorIncoming>> {
-        self.opener.poll_open_send(cx)
+    async fn accept_uni(&self) -> Result<Recv, Gone> {
+        self.accept(&self.uni).await
     }
 
-    fn close(&mut self, code: Code, reason: &[u8]) {
-        self.opener.close(code, reason);
-    }
-}
-
-impl quic::Connection<Bytes> for Transport {
-    type RecvStream = Recv;
-    type OpenStreams = Opener;
-
-    fn poll_accept_recv(
-        &mut self,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Result<Recv, ConnectionErrorIncoming>> {
-        match self.uni.pop_front() {
-            Some(stream) => Poll::Ready(Ok(stream)),
-            None => Poll::Pending,
-        }
+    async fn open_uni(&self) -> Result<Send, Gone> {
+        Ok(Send {
+            sent: self.sent.clone(),
+        })
     }
 
-    fn poll_accept_bidi(
-        &mut self,
-        _cx: &mut Context<'_>,
-    ) -> Poll<Result<Bidi, ConnectionErrorIncoming>> {
-        match self.bidi.pop_front() {
-            Some(stream) => Poll::Ready(Ok(stream)),
-            None => Poll::Pending,
-        }
-    }
-
-    fn opener(&self) -> Opener {
-        self.opener.clone()
+    fn close(&self, _code: Code) {
+        self.closed.set(true);
+        self.closing.notify_waiters();
     }
 }
 
-/// The streams of an input in the order their first records come, unidirectional ones first.
-fn streams(mut data: &[u8], sent: &Rc<Sent>) -> Transport {
+/// The streams of an input in the order their first records come.
+fn streams(mut data: &[u8], sent: &Rc<Sent>) -> Client {
     // Bit 7 and bits 0 to 2 of a kind name the stream.
     let mut opened: Vec<(u8, VecDeque<Bytes>, u8)> = Vec::new();
     while let [kind, len, rest @ ..] = data {
@@ -298,10 +175,12 @@ fn streams(mut data: &[u8], sent: &Rc<Sent>) -> Transport {
         }
         opened[at].2 = (kind >> 4) & 3;
     }
-    let mut transport = Transport {
-        uni: VecDeque::new(),
-        bidi: VecDeque::new(),
-        opener: Opener(sent.clone()),
+    let client = Client {
+        uni: RefCell::default(),
+        bidi: RefCell::default(),
+        sent: sent.clone(),
+        closed: Cell::new(false),
+        closing: Notify::new(),
     };
     for (name, reads, end) in opened {
         let uni = name & 0x80 != 0;
@@ -310,21 +189,15 @@ fn streams(mut data: &[u8], sent: &Rc<Sent>) -> Transport {
             (1, false) | (0 | 3, true) => End::Open,
             _ => End::Fin,
         };
+        let recv = Recv { reads, end };
         if uni {
-            let id = id(transport.uni.len() as u64, CLIENT_UNI);
-            transport.uni.push_back(Recv { id, reads, end });
+            client.uni.borrow_mut().push_back(recv);
         } else {
-            let id = id(transport.bidi.len() as u64, CLIENT_BIDI);
-            transport.bidi.push_back(Bidi {
-                send: Send {
-                    id,
-                    sent: sent.clone(),
-                },
-                recv: Recv { id, reads, end },
-            });
+            let send = Send { sent: sent.clone() };
+            client.bidi.borrow_mut().push_back((send, recv));
         }
     }
-    transport
+    client
 }
 
 thread_local! {
@@ -336,9 +209,9 @@ thread_local! {
 }
 
 /// Serves the connection `data` describes and checks what must hold of it: it ends, no head
-/// h3 hands over is larger than the limit it was built with, a head the driver accepts is
-/// one the routes and an origin can take, no more body arrives than the client sent, and
-/// the server sends a bounded number of bytes.
+/// the layer accepts is larger than the limit it was given, an accepted head is one the
+/// routes and an origin can take, no more body arrives than the client sent, and the server
+/// sends a bounded number of bytes.
 pub fn input(data: &[u8]) {
     serve(data);
 }
@@ -346,9 +219,9 @@ pub fn input(data: &[u8]) {
 /// What the requests of a connection came to.
 #[derive(Default)]
 struct Seen {
-    /// Heads the driver accepted for the pipeline.
+    /// Heads accepted for the pipeline.
     run: Cell<u32>,
-    /// Heads it found malformed or answered without routing.
+    /// Heads found malformed or answered without routing.
     refused: Cell<u32>,
     /// Heads that did not arrive within the header timeout.
     late: Cell<u32>,
@@ -371,20 +244,16 @@ fn serve(data: &[u8]) -> Rc<Seen> {
 
 async fn connection(data: &[u8], seen: &Rc<Seen>) {
     let sent = Rc::new(Sent::default());
-    let limit = u64::from(SERVER.max_head_bytes.min(MAX_FIELD_SECTION));
     let served = async {
-        let mut builder = h3::server::builder();
-        builder.max_field_section_size(limit);
-        let Ok(mut conn) = builder.build::<_, Bytes>(streams(data, &sent)).await else {
+        let client = streams(data, &sent);
+        let Ok(mut conn) = Connection::open(client, SERVER.max_head_bytes.into()).await else {
             return;
         };
         let mut requests = tokio::task::JoinSet::new();
         // Nothing comes after the input, so a wait as long as `keepAlive` is the one QUIC's
         // idle timeout ends.
-        while let Ok(Ok(Some(resolver))) =
-            tokio::time::timeout(SERVER.keep_alive, conn.accept()).await
-        {
-            requests.spawn_local(request(resolver, limit, seen.clone()));
+        while let Ok(Some(request)) = tokio::time::timeout(SERVER.keep_alive, conn.accept()).await {
+            requests.spawn_local(serve_request(request, seen.clone()));
         }
         while let Some(done) = requests.join_next().await {
             done.expect("a request's task ends without a panic");
@@ -403,67 +272,82 @@ async fn connection(data: &[u8], seen: &Rc<Seen>) {
 }
 
 /// One request stream, as [`stream`](super::stream) treats it up to the pipeline: the head
-/// within the header timeout, the driver's verdict on it, the body, a response.
-async fn request(mut resolver: RequestResolver<Transport, Bytes>, limit: u64, seen: Rc<Seen>) {
-    let arrived = std::future::poll_fn(|cx| resolver.poll_head(cx));
-    if tokio::time::timeout(SERVER.header_timeout, arrived)
-        .await
-        .is_err()
-    {
-        count(&seen.late);
-        return respond(&mut resolver.into_stream(), 408).await;
-    }
-    let Ok((request, stream)) = resolver.resolve_request().await else {
-        return;
-    };
-    let (parts, ()) = request.into_parts();
-    // RFC 9114 section 4.2.2: each field counts its name, its value and 32 bytes.
-    let size: usize = parts
-        .headers
-        .iter()
-        .map(|(name, value)| name.as_str().len() + value.len() + 32)
-        .sum();
-    assert!(
-        size as u64 <= limit,
-        "a field section of {size} bytes within a limit of {limit}"
-    );
-    let (mut send, mut recv) = stream.split();
+/// within the header timeout, the verdict on it, the body, a response.
+async fn serve_request(request: Request<Client>, seen: Rc<Seen>) {
+    let Request { mut recv, mut send } = request;
     let mut ex = Exchange::new(info(), 0);
-    match head(&mut ex, &parts, &SERVER) {
+    let limits = Limits {
+        fields: SERVER.max_header_fields.into(),
+        size: SERVER.max_head_bytes as usize,
+    };
+    let head = recv.head(&mut ex.req, limits);
+    let verdict = match tokio::time::timeout(SERVER.header_timeout, head).await {
+        Ok(Ok(verdict)) => verdict,
+        Ok(Err(NoHead::Incomplete)) => return send.reset(Code::RequestIncomplete),
+        Ok(Err(NoHead::Closed)) => return,
+        Err(_) => {
+            count(&seen.late);
+            drop(recv);
+            return respond(&mut send, 408).await;
+        }
+    };
+    match verdict {
         Verdict::Malformed => {
             count(&seen.refused);
-            recv.stop_sending(Code::H3_MESSAGE_ERROR);
-            send.stop_stream(Code::H3_MESSAGE_ERROR);
+            recv.stop(Code::MessageError);
+            send.reset(Code::MessageError);
         }
         Verdict::Respond(status) => {
             count(&seen.refused);
-            recv.stop_sending(Code::H3_NO_ERROR);
+            drop(recv);
             respond(&mut send, status.code()).await;
         }
-        Verdict::Run { .. } => {
+        Verdict::Run { length } => {
             routable(&ex.req);
+            // RFC 9114 section 4.2.2: each field counts its name, its value and 32 bytes.
+            let size: usize = (ex.req.fields.live())
+                .map(|(name, value, _)| name.len() + value.len() + 32)
+                .sum();
+            assert!(
+                size <= limits.size,
+                "a head of {size} bytes within a limit of {}",
+                limits.size
+            );
             count(&seen.run);
-            loop {
-                match tokio::time::timeout(SERVER.keep_alive, recv.recv_data()).await {
-                    Ok(Ok(Some(data))) => seen.body.set(seen.body.get() + data.remaining() as u64),
-                    Ok(Ok(None)) => break,
-                    Ok(Err(_)) | Err(_) => return,
+            let Ok(Ok(body)) = tokio::time::timeout(SERVER.keep_alive, recv.body(length)).await
+            else {
+                return;
+            };
+            let mut received = 0;
+            if let Some(mut body) = body {
+                loop {
+                    match tokio::time::timeout(SERVER.keep_alive, body.next_chunk()).await {
+                        Ok(Ok(Some(data))) => {
+                            received += data.len() as u64;
+                            seen.body.set(seen.body.get() + data.len() as u64);
+                        }
+                        Ok(Ok(None)) => break,
+                        Ok(Err(_)) | Err(_) => return,
+                    }
                 }
             }
+            // An origin promised a length gets a body of it.
+            assert!(
+                length.is_none_or(|length| length == received),
+                "a body of {received} bytes for a content-length of {length:?}"
+            );
             respond(&mut send, 200).await;
         }
     }
 }
 
-async fn respond<S: quic::SendStream<Bytes>>(send: &mut RequestStream<S, Bytes>, status: u16) {
-    let head = http::Response::builder()
-        .status(status)
-        .body(())
-        .expect("a status code");
-    if send.send_response(head).await.is_ok()
-        && send.send_data(Bytes::from_static(b"body\n")).await.is_ok()
+async fn respond(send: &mut Outgoing<Client>, status: u16) {
+    const BODY: &[u8] = b"body\n";
+    let status = Status::new(status).expect("a status code");
+    if (send.head(status, |_| {}, Some(BODY.len() as u64)).await).is_ok()
+        && send.data(Bytes::from_static(BODY)).await.is_ok()
     {
-        let _ = send.finish().await;
+        let _ = send.finish();
     }
 }
 
@@ -580,7 +464,7 @@ mod tests {
 
     #[test]
     fn a_head_with_a_field_name_that_is_no_token_is_refused() {
-        // x-": b, a name the `http` crate takes although `"` is no token character.
+        // x-": b, a name with a byte that is no token character.
         let quoted = [&[0x23][..], b"x-\"", &[1], b"b"].concat();
         let seen = serve(&client(&[
             record(0, &head(GET, &quoted)),

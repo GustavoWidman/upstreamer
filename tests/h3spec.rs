@@ -14,18 +14,11 @@ use support::{Proxy, Reserved};
 /// Cases (by title, as h3spec prints them) that may fail, each with what the proxy does
 /// instead and why. A listed case that passes fails the test, so the list holds only what
 /// still differs.
-const EXCLUDED: &[(&str, &str)] = &[
-    (
-        "MUST send missing_extension TLS alert if only the draft quic_transport_parameters extension (0xffa5) is included [TLS 8.2]",
-        "rustls reads the transport parameters from the draft codepoint when the RFC 9001 one \
+const EXCLUDED: &[(&str, &str)] = &[(
+    "MUST send missing_extension TLS alert if only the draft quic_transport_parameters extension (0xffa5) is included [TLS 8.2]",
+    "rustls reads the transport parameters from the draft codepoint when the RFC 9001 one \
          is absent, whatever the QUIC version; quinn validates them as usual",
-    ),
-    (
-        "treats a repeated setting identifier as an error whatever its value [HTTP/3 7.2.4]",
-        "RFC 9114 section 7.2.4 lets a receiver treat a repeated identifier as an error (MAY); \
-         h3 0.0.8 takes the last value",
-    ),
-];
+)];
 
 /// Cases h3spec cannot run against the proxy, and why. A listed case that runs fails the
 /// test.
