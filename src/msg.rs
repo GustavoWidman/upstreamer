@@ -1032,52 +1032,6 @@ impl RequestHead {
             push_encoded(out, q, b"-._~!$&'()*+,;=:@/?%");
         }
     }
-
-    /// Fills a head from h2/h3 pseudo-headers and a header map (one copy into the buffer).
-    /// Cookie crumbs are joined into one field. The routing host is `:authority`, else Host;
-    /// a request with neither, with one that is no authority (userinfo, a space), or whose
-    /// Host names another authority than `:authority`, is a `BadPath` (400). Without a Host
-    /// field, one is added from `:authority`, so an HTTP/1.1 upstream gets it.
-    pub fn fill_from_http(&mut self, parts: &http::request::Parts) -> Result<(), BadPath> {
-        self.clear();
-        let version = match parts.version {
-            http::Version::HTTP_3 => Version::H3,
-            _ => Version::H2,
-        };
-        let target = parts.uri.path_and_query().ok_or(BadPath)?.as_str();
-        self.set_line(parts.method.as_str().as_bytes(), target.as_bytes(), version)?;
-        let mut host = None;
-        for (name, value) in &parts.headers {
-            if name == http::header::COOKIE {
-                continue;
-            }
-            if name == http::header::HOST {
-                host.get_or_insert(value.as_bytes());
-            }
-            self.push_field(name.as_str().as_bytes(), value.as_bytes());
-        }
-        let mut cookies = parts
-            .headers
-            .get_all(http::header::COOKIE)
-            .iter()
-            .peekable();
-        if cookies.peek().is_some() {
-            self.fields
-                .push_joined(b"cookie", cookies.map(|v| v.as_bytes()), b"; ");
-        }
-        let authority = parts.uri.authority().map(|a| a.as_str().as_bytes());
-        if authority.into_iter().chain(host).any(|a| !is_authority(a)) {
-            return Err(BadPath);
-        }
-        match (authority, host) {
-            (Some(a), Some(h)) if !a.eq_ignore_ascii_case(h) => return Err(BadPath),
-            (Some(a), None) => self.push_field(b"host", a),
-            (None, None) => return Err(BadPath),
-            _ => {}
-        }
-        self.set_host(authority.or(host).unwrap_or_default());
-        Ok(())
-    }
 }
 
 /// Appends `bytes`, percent-encoding every byte that is not ASCII alphanumeric or in `keep`.
@@ -1501,67 +1455,6 @@ mod tests {
             "deeper than the inline stack"
         );
         assert_eq!(clean(&(deep + "/..")), None);
-    }
-
-    fn h2_parts(req: http::request::Builder) -> http::request::Parts {
-        req.body(()).unwrap().into_parts().0
-    }
-
-    #[test]
-    fn heads_from_h2_and_h3() {
-        let parts = h2_parts(
-            http::Request::builder()
-                .method("POST")
-                .uri("https://Files.Example:8443/a/../b%20c?x=1")
-                .version(http::Version::HTTP_2)
-                .header("cookie", "a=1")
-                .header("accept", "*/*")
-                .header("cookie", "b=2"),
-        );
-        let mut h = RequestHead::new();
-        h.fill_from_http(&parts).unwrap();
-        assert_eq!(h.method, Method::Post);
-        assert_eq!(h.version, Version::H2);
-        assert_eq!(h.path().as_bytes(), b"/b c");
-        assert_eq!(h.query(), Some(&b"x=1"[..]));
-        assert_eq!(h.raw_target(), b"/a/../b%20c?x=1");
-        assert_eq!(h.host(), b"files.example");
-        let fields: Vec<_> = h
-            .fields
-            .live()
-            .map(|(n, v, _)| (n.to_vec(), v.to_vec()))
-            .collect();
-        assert_eq!(
-            fields,
-            [
-                (b"accept".to_vec(), b"*/*".to_vec()),
-                (b"cookie".to_vec(), b"a=1; b=2".to_vec()),
-                (b"host".to_vec(), b"Files.Example:8443".to_vec()),
-            ],
-            "cookie crumbs are joined and Host comes from :authority"
-        );
-
-        let parts = h2_parts(
-            http::Request::builder()
-                .uri("/x")
-                .version(http::Version::HTTP_3)
-                .header("host", "B.example"),
-        );
-        h.fill_from_http(&parts).unwrap();
-        assert_eq!(h.version, Version::H3);
-        assert_eq!(h.host(), b"b.example");
-        assert_eq!(h.fields.get(Known::Host), Some(&b"B.example"[..]));
-
-        let mismatch = h2_parts(
-            http::Request::builder()
-                .uri("https://a.example/")
-                .header("host", "b.example"),
-        );
-        assert_eq!(h.fill_from_http(&mismatch), Err(BadPath));
-        let no_host = h2_parts(http::Request::builder().uri("/"));
-        assert_eq!(h.fill_from_http(&no_host), Err(BadPath));
-        let traversal = h2_parts(http::Request::builder().uri("https://a.example/../x"));
-        assert_eq!(h.fill_from_http(&traversal), Err(BadPath));
     }
 
     #[test]
