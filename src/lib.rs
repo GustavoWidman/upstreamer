@@ -91,6 +91,7 @@ pub mod fuzz {
     pub use crate::files::harness as files;
     pub use crate::proto::h3::harness as h3;
     pub use crate::route::harness as route;
+    pub use crate::runtime::handover::tunnel::harness as tunnel;
     pub use crate::runtime::harness as conn;
     pub use crate::tls::record::harness as tls;
     pub use crate::trust::harness as trust;

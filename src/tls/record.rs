@@ -889,6 +889,12 @@ pub mod harness {
         }
     }
 
+    /// The server's side of a connection that negotiated `suite`.
+    #[cfg(test)]
+    pub(crate) fn session(suite: SupportedCipherSuite) -> Session {
+        connect(suite).session
+    }
+
     pub(super) fn handshake(suite: SupportedCipherSuite) -> Handshake {
         let provider = Arc::new(CryptoProvider {
             cipher_suites: vec![suite],

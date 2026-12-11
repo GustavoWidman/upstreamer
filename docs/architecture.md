@@ -90,7 +90,7 @@ command line.
 | `src/files/negotiate.rs` | content coding choice, conditionals, ranges, content types |
 | `src/encode.rs` | dynamic compression |
 | `src/tls/mod.rs` | the certificate store, server and client configs, session tickets, handshakes |
-| `src/tls/record.rs` | the record layer of an established TLS connection: its keys and sequence numbers, sealing and opening in the caller's buffers |
+| `src/tls/record.rs` | the record layer of an established TLS connection: its keys and sequence numbers, sealing and opening in the caller's buffers; a session exports as plain data and is built back from it |
 | `src/tls/schedule.rs` | the TLS 1.3 key schedule after the handshake: the traffic secrets rustls derived, and the keys and secrets that follow from them |
 | `src/tls/ktls.rs` | kernel TLS offload, not wired in: every TLS connection uses the user-space record layer |
 | `src/net/mod.rs` | sockets and transports |
@@ -99,6 +99,7 @@ command line.
 | `src/runtime/mod.rs` | cores, generations, snapshots |
 | `src/runtime/control.rs` | startup, reload, discovery and ACME publishes, shutdown, systemd notification |
 | `src/runtime/handover.rs` | replacing the running program: the document between the two processes, starting the successor, following the predecessor |
+| `src/runtime/handover/tunnel.rs` | a tunnel without its sockets, as one message for another process: the client's TLS session and records in flight, the bytes not yet relayed, and what its request is accounted with; one bounded, versioned encoding |
 | `src/runtime/reload.rs` | the reload socket: its protocol, the control thread's end, and the client behind `upstreamer reload` |
 | `src/access.rs` | access log line format, the files of a generation, and each core's buffered writer |
 | `src/log.rs` | logging to stderr with journald priority prefixes |
