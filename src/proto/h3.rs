@@ -384,7 +384,15 @@ async fn respond(
     let mut stalled = Deadline::default();
     // A response without a body is followed by no DATA, whatever length its head states.
     let framed = if head_only { Some(0) } else { length };
-    within(&mut stalled, stall, send.head(head.status, fields, framed))
+    let sending = async {
+        if local || head_only {
+            send.head(head.status, fields, framed).await
+        } else {
+            let frame = send.proxied_frame(&head, fields, framed)?;
+            send.write_head(frame, framed).await
+        }
+    };
+    within(&mut stalled, stall, sending)
         .await
         .ok_or(STALLED)?
         .map_err(|e| e.to_string())?;
