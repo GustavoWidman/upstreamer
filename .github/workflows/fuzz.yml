@@ -82,6 +82,7 @@ jobs:
           - { target: acme, dict: http.dict }
           - { target: kube, dict: http.dict }
           - { target: tls, dict: tls.dict }
+          - { target: tunnel, dict: tunnel.dict }
     env:
       TARGET: ${{ matrix.target }}
       DICT: ${{ matrix.dict }}

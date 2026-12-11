@@ -11,6 +11,7 @@ dict() {
   case $1 in
     h2_*) echo h2.dict ;;
     tls) echo tls.dict ;;
+    tunnel) echo tunnel.dict ;;
     *) echo http.dict ;;
   esac
 }

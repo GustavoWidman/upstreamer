@@ -31,6 +31,8 @@
 //! raises [`VERSION`], and a successor refuses a version it does not know, which fails the
 //! handover and leaves the predecessor serving.
 
+pub(crate) mod tunnel;
+
 use crate::net::listen::{Inherited, SocketKind};
 use crate::tls::{TicketKey, TicketKeys};
 use serde::{Deserialize, Serialize};
