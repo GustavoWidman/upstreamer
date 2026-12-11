@@ -329,8 +329,16 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 pub fn client_config(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
+    client_config_for(alpn, rustls::DEFAULT_VERSIONS)
+}
+
+/// [`client_config`] for a client that offers only `versions`.
+pub fn client_config_for(
+    alpn: &[&[u8]],
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Arc<rustls::ClientConfig> {
     let mut config = rustls::ClientConfig::builder_with_provider(provider())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(versions)
         .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AnyCert(provider())))

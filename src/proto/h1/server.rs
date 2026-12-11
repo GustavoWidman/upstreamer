@@ -50,8 +50,10 @@ use crate::observe;
 use crate::pipeline;
 use crate::pipeline::Response;
 use crate::proto::h1::codec::{self, Framing, Limits, OutFraming, ParseError, Parsed};
+use crate::proxy::Upgrade;
 use crate::proxy::relay::{self, RelayEnd, Rewrite, Tracker};
 use crate::proxy::timer::Deadline;
+use crate::runtime::handover::moving;
 use crate::runtime::{Core, CoreSnapshot};
 use bytes::{Buf, Bytes, BytesMut};
 use std::future::{Future, poll_fn};
@@ -112,6 +114,8 @@ pub(crate) fn serve(core: Rc<Core>, mut io: Transport, info: ConnInfo) -> impl F
         };
         match close {
             Close::Bad(_) | Close::SlowHead | Close::Unread => Box::pin(linger(&core, io)).await,
+            // The socket is the successor's: this process says nothing on it.
+            Close::Moved => drop(io),
             _ => io.close().await,
         }
     }
@@ -146,7 +150,7 @@ async fn request(
     // The connection is lent to the pipeline as the request body; the borrow ends when
     // `handle` returns, before the response is written on the same connection.
     let mut state = BodyState::new(head.framing, head.expect_continue);
-    let (resp, log) = pipeline::handle(
+    let (resp, mut log) = pipeline::handle(
         core,
         &snap,
         &mut ex,
@@ -167,7 +171,7 @@ async fn request(
     };
     let mut sent = 0;
     let written = write_response(
-        core, &snap, io, &mut buf, &mut state, &mut ex, resp, &head, watch, &mut sent,
+        core, &snap, io, &mut buf, &mut state, &mut ex, resp, &head, watch, &mut log, &mut sent,
     )
     .await;
     if let Some(log) = log {
@@ -317,13 +321,77 @@ async fn answer_bad(core: &Core, io: &mut Transport, ex: &mut Exchange, close: &
     let _ = io.write_all_vectored(&mut [IoSlice::new(&ex.out)]).await;
 }
 
+/// Answers an upgrade and relays the tunnel until it ends here or moves to the process that
+/// replaces this one. True when it moved: `started` is empty then, and the connection is
+/// that process's.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the connection's pieces are borrowed separately"
+)]
+async fn tunnel(
+    core: &Core,
+    snap: &CoreSnapshot,
+    io: &mut Transport,
+    buf: &mut BytesMut,
+    ex: &mut Exchange,
+    head: ResponseHead,
+    mut upgrade: Upgrade,
+    started: &mut Option<observe::Started>,
+    sent: &mut u64,
+) -> bool {
+    ex.out.clear();
+    codec::write_response_head(
+        &head,
+        Version::Http11,
+        OutFraming::None,
+        true,
+        None,
+        &mut ex.out,
+    );
+    let status = head.status;
+    ex.recycle(head);
+    let mut moved = false;
+    if io
+        .write_all_vectored(&mut [IoSlice::new(&ex.out)])
+        .await
+        .is_ok()
+    {
+        for buf in [&mut *buf, &mut upgrade.conn.buf] {
+            if buf.is_empty() {
+                core.bufs
+                    .put(std::mem::replace(buf, core.bufs.take_large()));
+            }
+        }
+        let pooled = upgrade.conn.busy.is_some();
+        let ends = relay::Ends {
+            client: io,
+            to_origin: buf,
+            origin: &mut upgrade.conn.io,
+            to_client: &mut upgrade.conn.buf,
+        };
+        let account = |sent| {
+            let mut account = observe::account(started.as_ref(), snap, ex, status, sent)?;
+            account.origin.pooled = pooled;
+            Some(account)
+        };
+        let watch = &mut upgrade.conn.watch;
+        moved = moving::run(core, ends, watch, upgrade.idle, sent, account).await;
+    }
+    core.bufs.put(std::mem::take(&mut upgrade.conn.buf));
+    if moved {
+        *started = None;
+    }
+    moved
+}
+
 /// Writes the response and its body, choosing the cheapest path for the body kind (see
 /// `body.rs`). `Ok` keeps the connection for the next request. It closes when either side
 /// asked to, when the request matched no site, when the response is delimited by the close,
 /// when the core keeps no connection open (it paused or drains), and when the request body
 /// was neither read nor is short enough to drain. `sent` counts the body bytes written after
 /// the head (for a tunnel, the bytes relayed to the client), whether or not the response got
-/// out whole.
+/// out whole. `started` is left empty by a tunnel that moved to another process, which
+/// accounts it at its end.
 #[expect(
     clippy::too_many_arguments,
     reason = "the connection's pieces are borrowed separately"
@@ -338,6 +406,7 @@ async fn write_response(
     resp: Response,
     request: &HeadInfo,
     watch: &mut Deadline,
+    started: &mut Option<observe::Started>,
     sent: &mut u64,
 ) -> Result<(), Close> {
     let Response {
@@ -355,32 +424,16 @@ async fn write_response(
         }
         return Err(Close::Eof);
     }
-    if let Some(mut upgrade) = upgrade {
-        ex.out.clear();
-        codec::write_response_head(
-            &head,
-            Version::Http11,
-            OutFraming::None,
-            true,
-            None,
-            &mut ex.out,
-        );
-        ex.recycle(head);
-        if io
-            .write_all_vectored(&mut [IoSlice::new(&ex.out)])
-            .await
-            .is_ok()
-        {
-            for buf in [&mut *buf, &mut upgrade.conn.buf] {
-                if buf.is_empty() {
-                    core.bufs
-                        .put(std::mem::replace(buf, core.bufs.take_large()));
-                }
-            }
-            let _ = relay::tunnel(io, buf, &mut upgrade.conn, upgrade.idle, sent).await;
-        }
-        core.bufs.put(std::mem::take(&mut upgrade.conn.buf));
-        return Err(Close::Done);
+    if let Some(upgrade) = upgrade {
+        // Boxed: a tunnel's state stays out of the future every request runs in.
+        let moved = Box::pin(tunnel(
+            core, snap, io, buf, ex, head, upgrade, started, sent,
+        ))
+        .await;
+        return Err(match moved {
+            true => Close::Moved,
+            false => Close::Done,
+        });
     }
 
     let version = ex.req.version;
@@ -585,6 +638,8 @@ pub(crate) enum Close {
     Bad(ParseError),
     /// The last response announced the close and the client has nothing more on the way.
     Done,
+    /// The connection is a tunnel that went on in the process that replaces this one.
+    Moved,
     /// The last response announced the close while request bytes were unread.
     Unread,
 }

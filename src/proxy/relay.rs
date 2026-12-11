@@ -11,6 +11,7 @@
 
 use super::UpstreamBody;
 use super::conn::{UpstreamConn, UpstreamIo, poll_read_buf};
+use super::timer::Deadline;
 use crate::net::Transport;
 use crate::net::buf::{LARGE, SMALL};
 use crate::proto::h1::codec::{Chunked, Framing, ParseError, Scan};
@@ -18,7 +19,7 @@ use crate::proto::h1::server::H1Body;
 use crate::runtime::Core;
 use bytes::{Buf, Bytes, BytesMut};
 use smallvec::SmallVec;
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::io::{self, IoSlice};
 use std::ops::Range;
 use std::pin::Pin;
@@ -402,19 +403,56 @@ pub(crate) async fn closed(client: &mut Transport, buf: &mut BytesMut) {
     std::future::pending().await
 }
 
+/// A tunnel's two sockets and the bytes read from each that the other has not been written.
+pub(crate) struct Ends<'a> {
+    pub client: &'a mut Transport,
+    pub to_origin: &'a mut BytesMut,
+    pub origin: &'a mut UpstreamIo,
+    pub to_client: &'a mut BytesMut,
+}
+
+impl Ends<'_> {
+    /// The same ends, for a shorter time.
+    pub fn reborrow(&mut self) -> Ends<'_> {
+        Ends {
+            client: self.client,
+            to_origin: self.to_origin,
+            origin: self.origin,
+            to_client: self.to_client,
+        }
+    }
+}
+
+/// How [`tunnel`] returned.
+pub(crate) enum TunnelEnd<P> {
+    /// Both sides closed, and what each sent was delivered.
+    Over,
+    /// `pause` resolved, to this. Both directions were waiting on their sockets and neither
+    /// side has closed: all there is of the tunnel is in its buffers and in the client's
+    /// transport, and it goes on from there, here or anywhere.
+    Paused(P),
+}
+
 /// After a 101: bytes both ways until either side closes and what it sent is delivered, or
 /// nothing moved for `idle`. Bytes already read from either side go first. `to_client` counts
-/// the bytes delivered to the client.
-pub(crate) async fn tunnel(
-    client: &mut Transport,
-    client_buf: &mut BytesMut,
-    up: &mut UpstreamConn,
+/// the bytes delivered to the client. `pause` is polled only while the tunnel has nothing to
+/// do, and ends it once it resolves.
+pub(crate) async fn tunnel<P>(
+    ends: Ends<'_>,
+    watch: &mut Deadline,
     idle: Option<Duration>,
     to_client: &mut u64,
-) -> io::Result<()> {
-    let UpstreamConn { io, buf, watch, .. } = up;
+    pause: impl Future<Output = P>,
+) -> io::Result<TunnelEnd<P>> {
+    let Ends {
+        client,
+        to_origin: client_buf,
+        origin: io,
+        to_client: buf,
+    } = ends;
     let (mut client_done, mut origin_done) = (false, false);
     let mut to_origin = 0;
+    let mut pause = std::pin::pin!(Some(pause));
     watch.set(idle);
     poll_fn(|cx| {
         loop {
@@ -433,11 +471,22 @@ pub(crate) async fn tunnel(
                 watch.set(idle);
             }
             match (up, down) {
-                (Poll::Ready(()), Poll::Ready(())) => return Poll::Ready(Ok(())),
+                (Poll::Ready(()), Poll::Ready(())) => return Poll::Ready(Ok(TunnelEnd::Over)),
                 // One direction is over: the other delivers what it holds, then ends too.
                 (Poll::Ready(()), Poll::Pending) if !origin_done => origin_done = true,
                 (Poll::Pending, Poll::Ready(())) if !client_done => client_done = true,
-                _ => {
+                (up, down) => {
+                    if client_done || origin_done {
+                        // A tunnel that is ending is not paused any more, and `pause` may
+                        // hold a place among those that wait for the same thing.
+                        pause.set(None);
+                    } else if up.is_pending()
+                        && down.is_pending()
+                        && let Some(pause) = pause.as_mut().as_pin_mut()
+                        && let Poll::Ready(paused) = pause.poll(cx)
+                    {
+                        return Poll::Ready(Ok(TunnelEnd::Paused(paused)));
+                    }
                     return watch
                         .poll_expired(cx)
                         .map(|()| Err(io::ErrorKind::TimedOut.into()));

@@ -50,7 +50,7 @@ use crate::plan::{Diagnostic, ListenerKind, Plan};
 use crate::tls::{self, CertProblem, TicketKeys};
 use crate::upstream::Registry;
 use crate::{RunOptions, StartError};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -197,13 +197,25 @@ pub(crate) fn serve(
             }
         }
         if let Some(predecessor) = &mut predecessor {
-            let promoted = match predecessor.ready(handover::Capabilities::default()) {
+            let can = handover::Capabilities {
+                tunnels: cfg!(target_os = "linux"),
+            };
+            let promoted = match predecessor.ready(can) {
                 Ok(()) => predecessor.promoted().await,
                 Err(e) => Err(e),
             };
             if let Err(e) = promoted {
                 super::stop(workers, Instant::now());
                 return Err(StartError::Runtime(e));
+            }
+            // The predecessor sends its tunnels from here on: one of its cores per channel,
+            // dealt over the cores of this process.
+            for (channel, w) in predecessor
+                .take_tunnels()
+                .into_iter()
+                .zip(workers.iter().cycle())
+            {
+                let _ = w.tx.send(ToCore::Tunnels(channel));
             }
             log_bind_failures(&release(&workers, Hold::Quic).await);
         }
@@ -328,12 +340,12 @@ pub(crate) fn serve(
                         Ok(successor) => {
                             let pid = successor.pid;
                             match promote(successor, &workers, notifier).await {
-                                Ok(released) => {
+                                Ok((released, tunnels)) => {
                                     if let Some(asker) = asker {
                                         let status = format!("handed over to process {pid}");
                                         asker.answer(&Ok(status)).await;
                                     }
-                                    break Some((pid, released));
+                                    break Some((pid, released, tunnels));
                                 }
                                 Err(reason) => reason,
                             }
@@ -362,14 +374,14 @@ pub(crate) fn serve(
         let grace = current.plan.server.shutdown;
         match handed_over {
             None => shutdown(workers, grace, notifier),
-            Some((pid, released)) => {
+            Some((pid, released, tunnels)) => {
                 // Discovery and certificate orders are the successor's from here on.
                 drop(live);
                 info!(
                     "handed over to process {pid}; draining, at most {} ms",
                     grace.as_millis()
                 );
-                retire(workers, grace, released, &mut predecessor).await;
+                retire(workers, grace, released, tunnels, &mut predecessor).await;
             }
         }
         Ok(())
@@ -487,7 +499,8 @@ async fn hand_over(
 }
 
 /// Makes `successor`, which is ready, the main process. Returns this process's end of the
-/// handover pipe, or why the successor did not take over.
+/// handover pipe and the channels the successor takes tunnels on, or why the successor did
+/// not take over.
 ///
 /// Every core stops accepting and keeping HTTP/1.1 connections open first, and says so. Only
 /// then is the service manager told that the reload is over, and the successor that it is the
@@ -501,15 +514,16 @@ async fn hand_over(
 /// gone, and treats one that goes as the service failing): the cores accept again, the queued
 /// connections first, keep connections open again, and this process goes on serving.
 async fn promote(
-    successor: handover::Successor,
+    mut successor: handover::Successor,
     workers: &[Worker],
     notifier: &Notifier,
-) -> Result<Arc<std::os::fd::OwnedFd>, String> {
+) -> Result<(Arc<OwnedFd>, Vec<OwnedFd>), String> {
     let pid = successor.pid;
+    let tunnels = std::mem::take(&mut successor.tunnels);
     pause(workers).await;
     notifier.notify(&format!("MAINPID={pid}\nREADY=1"));
     match successor.promote() {
-        Ok(released) => Ok(released),
+        Ok(released) => Ok((released, tunnels)),
         Err(e) => {
             log_bind_failures(&resume(workers).await);
             Err(format!("it went away as it took over: {e}"))
@@ -553,10 +567,15 @@ async fn resume(workers: &[Worker]) -> Vec<BindFailure> {
 /// `released` is this process's end of the handover pipe: the successor reads the UDP sockets
 /// once every copy is closed. Each core drops its copy when it reads none any more. A process
 /// that hands over while its own predecessor still reads them keeps one until that let go.
+///
+/// `tunnels` are the channels to the successor, one per core, when it takes tunnels: each core
+/// sends the tunnels that can move on its own (`handover::moving`), and what is left of the
+/// drain is for the connections that stay.
 async fn retire(
     workers: Vec<Worker>,
     grace: Duration,
-    released: Arc<std::os::fd::OwnedFd>,
+    released: Arc<OwnedFd>,
+    tunnels: Vec<OwnedFd>,
     predecessor: &mut Option<handover::Predecessor>,
 ) {
     let now = Instant::now();
@@ -566,7 +585,7 @@ async fn retire(
         released: Some(released.clone()),
     };
     let deadline = tokio::time::Instant::from_std(drain.deadline);
-    super::start_drain(&workers, drain);
+    super::start_drain(&workers, drain, tunnels);
     if let Some(predecessor) = predecessor {
         let _ = tokio::time::timeout_at(deadline, predecessor.released()).await;
     }
