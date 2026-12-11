@@ -537,7 +537,7 @@ pub(crate) fn quic_server_config(
 /// Clients built on rustls or OpenSSL list AES-256-GCM-SHA384 first, and its SHA-384 key
 /// schedule dominates a handshake's hashing: aws-lc runs SHA-256 on the x86 SHA extensions but
 /// SHA-512 in scalar code on CPUs without SHA-512 instructions, AMD Zen among them.
-const SERVER_CIPHER_SUITES: [rustls::SupportedCipherSuite; 9] = {
+pub(crate) const SERVER_CIPHER_SUITES: [rustls::SupportedCipherSuite; 9] = {
     use rustls::crypto::aws_lc_rs::cipher_suite::*;
     [
         TLS13_AES_128_GCM_SHA256,

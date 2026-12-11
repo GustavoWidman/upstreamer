@@ -11,7 +11,7 @@
 //! Record formats: RFC 8446 5.2 (TLS 1.3), RFC 5288 (TLS 1.2 AES-GCM), RFC 7905 (TLS 1.2
 //! ChaCha20-Poly1305).
 
-use super::schedule::{Hash, Secret, Secrets};
+use super::schedule::{Hash, MAX_SECRET, Secret, Secrets};
 use aws_lc_rs::aead::{
     AES_128_GCM, AES_256_GCM, Aad, Algorithm, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce,
     UnboundKey,
@@ -44,6 +44,9 @@ const FATAL: u8 = 2;
 /// the peer counts as misbehaving, as rustls counts them during its own record processing.
 const MAX_QUIET_RECORDS: u8 = 32;
 const LEGACY_VERSION: [u8; 2] = [3, 3];
+/// A sequence number no connection reaches. A session is not continued from a higher one: the
+/// counters must never wrap (RFC 8446 5.3).
+const MAX_SEQ: u64 = 1 << 62;
 
 /// The length of the record at the front of `buf`, once all of it has arrived.
 pub(crate) fn record_len(buf: &[u8]) -> Result<Option<usize>, Error> {
@@ -134,6 +137,14 @@ fn layout(suite: SupportedCipherSuite) -> Result<(Framing, Cipher, Hash), Error>
     })
 }
 
+/// Records one key of `suite` may protect: its confidentiality limit.
+fn seal_limit(suite: SupportedCipherSuite) -> u64 {
+    match suite {
+        SupportedCipherSuite::Tls13(suite) => suite.common.confidentiality_limit,
+        SupportedCipherSuite::Tls12(suite) => suite.common.confidentiality_limit,
+    }
+}
+
 /// One direction's AEAD key, IV and record sequence number.
 struct Keys {
     aead: LessSafeKey,
@@ -151,27 +162,13 @@ impl Keys {
         })
     }
 
-    /// The keys rustls extracted for one direction, which must be `cipher`'s.
+    /// The keys rustls extracted for one direction.
     fn extracted(
         cipher: Cipher,
         (seq, secrets): &(u64, ConnectionTrafficSecrets),
     ) -> Result<Keys, Error> {
-        let (of, key, iv) = match secrets {
-            ConnectionTrafficSecrets::Aes128Gcm { key, iv } => (Cipher::Aes128Gcm, key, iv),
-            ConnectionTrafficSecrets::Aes256Gcm { key, iv } => (Cipher::Aes256Gcm, key, iv),
-            ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => {
-                (Cipher::ChaCha20Poly1305, key, iv)
-            }
-            _ => {
-                return Err(Error::General(
-                    "cipher without a userspace record layer".into(),
-                ));
-            }
-        };
-        if of != cipher {
-            return Err(Error::General("keys of another cipher suite".into()));
-        }
-        Keys::new(cipher, key.as_ref(), iv.as_ref(), *seq)
+        let (key, iv) = raw(cipher, secrets)?;
+        Keys::new(cipher, key, iv, *seq)
     }
 
     /// The TLS 1.3 keys `secret` gives (RFC 8446 7.3), before their first record.
@@ -198,6 +195,26 @@ impl Keys {
     }
 }
 
+/// The key and IV rustls extracted for one direction, which must be `cipher`'s.
+fn raw(cipher: Cipher, secrets: &ConnectionTrafficSecrets) -> Result<(&[u8], &[u8]), Error> {
+    let (of, key, iv) = match secrets {
+        ConnectionTrafficSecrets::Aes128Gcm { key, iv } => (Cipher::Aes128Gcm, key.as_ref(), iv),
+        ConnectionTrafficSecrets::Aes256Gcm { key, iv } => (Cipher::Aes256Gcm, key.as_ref(), iv),
+        ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => {
+            (Cipher::ChaCha20Poly1305, key.as_ref(), iv)
+        }
+        _ => {
+            return Err(Error::General(
+                "cipher without a userspace record layer".into(),
+            ));
+        }
+    };
+    if of != cipher {
+        return Err(Error::General("keys of another cipher suite".into()));
+    }
+    Ok((key, iv.as_ref()))
+}
+
 /// What the keys of a connection come from once the handshake is over.
 enum Schedule {
     /// The traffic secret of each direction, which a key update replaces by its successor.
@@ -206,8 +223,76 @@ enum Schedule {
         seal: Secret,
         open: Secret,
     },
-    /// TLS 1.2 keeps the keys of its handshake.
-    Tls12,
+    /// TLS 1.2 keeps the keys of its handshake: each direction's key, then its IV.
+    Tls12 { seal: Material, open: Material },
+}
+
+/// One direction's key material as plain data: a TLS 1.3 traffic secret, or a TLS 1.2 key
+/// followed by its IV. Zeroed when dropped, and never printed.
+#[derive(Clone)]
+pub(crate) struct Material {
+    bytes: [u8; MAX_SECRET],
+    len: u8,
+}
+
+impl Material {
+    /// `None` when `bytes` is longer than the material of any suite.
+    pub fn new(bytes: &[u8]) -> Option<Material> {
+        Material::join(bytes, &[])
+    }
+
+    fn join(key: &[u8], iv: &[u8]) -> Option<Material> {
+        let len = key.len() + iv.len();
+        let mut material = Material {
+            bytes: [0; MAX_SECRET],
+            len: 0,
+        };
+        let bytes = material.bytes.get_mut(..len)?;
+        bytes[..key.len()].copy_from_slice(key);
+        bytes[key.len()..].copy_from_slice(iv);
+        material.len = len as u8;
+        Some(material)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
+
+impl Drop for Material {
+    fn drop(&mut self) {
+        self.bytes.zeroize();
+    }
+}
+
+impl std::fmt::Debug for Material {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Material").finish_non_exhaustive()
+    }
+}
+
+/// One direction of a [`State`].
+#[derive(Debug)]
+pub(crate) struct Direction {
+    /// The sequence number of the next record.
+    pub seq: u64,
+    pub material: Material,
+}
+
+/// A session as plain data: all that whoever holds the connection's socket needs to go on
+/// sealing and opening its records. It holds the connection's keys.
+#[derive(Debug)]
+pub(crate) struct State {
+    /// The cipher suite, by its IANA number.
+    pub suite: u16,
+    pub seal: Direction,
+    pub open: Direction,
+    pub owe_key_update: bool,
+    pub quiet: u8,
+}
+
+fn unusable(what: &'static str) -> Error {
+    Error::General(what.into())
 }
 
 /// The additional data of a TLS 1.2 record: its sequence number, and the type, version and
@@ -234,6 +319,8 @@ pub(crate) enum Opened {
 
 /// Both directions of an established connection.
 pub(crate) struct Session {
+    /// The cipher suite's IANA number.
+    suite: u16,
     framing: Framing,
     cipher: Cipher,
     seal: Keys,
@@ -259,10 +346,6 @@ impl Session {
         let (framing, cipher, hash) = layout(suite)?;
         let seal = Keys::extracted(cipher, &extracted.tx)?;
         let open = Keys::extracted(cipher, &extracted.rx)?;
-        let seal_limit = match suite {
-            SupportedCipherSuite::Tls13(suite) => suite.common.confidentiality_limit,
-            SupportedCipherSuite::Tls12(suite) => suite.common.confidentiality_limit,
-        };
         let schedule = match framing {
             Framing::Tls13 => {
                 let Secrets { client, server } = traffic
@@ -287,17 +370,120 @@ impl Session {
                     open: client,
                 }
             }
-            Framing::Tls12Gcm | Framing::Tls12ChaCha => Schedule::Tls12,
+            Framing::Tls12Gcm | Framing::Tls12ChaCha => {
+                let kept = |(_, secrets): &(u64, ConnectionTrafficSecrets)| {
+                    let (key, iv) = raw(cipher, secrets)?;
+                    Material::join(key, iv).ok_or(Error::EncryptError)
+                };
+                Schedule::Tls12 {
+                    seal: kept(&extracted.tx)?,
+                    open: kept(&extracted.rx)?,
+                }
+            }
         };
         Ok(Session {
+            suite: u16::from(suite.suite()),
             framing,
             cipher,
             seal,
             open,
             schedule,
-            seal_limit,
+            seal_limit: seal_limit(suite),
             owe_key_update: false,
             quiet: 0,
+        })
+    }
+
+    /// The session as plain data. A record begun with [`Session::begin`] and not finished is
+    /// not part of it.
+    pub fn export(&self) -> State {
+        let material = |bytes: &[u8]| Material::new(bytes).expect("a secret is material");
+        let (seal, open) = match &self.schedule {
+            Schedule::Tls13 { seal, open, .. } => {
+                (material(seal.as_bytes()), material(open.as_bytes()))
+            }
+            Schedule::Tls12 { seal, open } => (seal.clone(), open.clone()),
+        };
+        State {
+            suite: self.suite,
+            seal: Direction {
+                seq: self.seal.seq,
+                material: seal,
+            },
+            open: Direction {
+                seq: self.open.seq,
+                material: open,
+            },
+            owe_key_update: self.owe_key_update,
+            quiet: self.quiet,
+        }
+    }
+
+    /// The session `state` describes. An error when `state` is none a session of the server's
+    /// cipher suites exports: a suite the server does not offer, material of another length, a
+    /// counter out of range.
+    pub fn import(state: &State) -> Result<Session, Error> {
+        let suite = super::SERVER_CIPHER_SUITES
+            .into_iter()
+            .find(|suite| u16::from(suite.suite()) == state.suite)
+            .ok_or_else(|| unusable("a cipher suite the server does not offer"))?;
+        let (framing, cipher, hash) = layout(suite)?;
+        if state.seal.seq >= MAX_SEQ || state.open.seq >= MAX_SEQ {
+            return Err(unusable("a sequence number out of range"));
+        }
+        if state.quiet > MAX_QUIET_RECORDS {
+            return Err(unusable("more quiet records than a session counts"));
+        }
+        let (seal, open, schedule) = match framing {
+            Framing::Tls13 => {
+                let secret = |direction: &Direction| {
+                    Secret::new(direction.material.as_bytes())
+                        .filter(|secret| secret.fits(hash))
+                        .ok_or_else(|| unusable("no traffic secret of the cipher suite"))
+                };
+                let keys = |direction: &Direction, secret: &Secret| {
+                    Keys::derived(cipher, hash, secret).map(|keys| Keys {
+                        seq: direction.seq,
+                        ..keys
+                    })
+                };
+                let (seal, open) = (secret(&state.seal)?, secret(&state.open)?);
+                (
+                    keys(&state.seal, &seal)?,
+                    keys(&state.open, &open)?,
+                    Schedule::Tls13 { hash, seal, open },
+                )
+            }
+            Framing::Tls12Gcm | Framing::Tls12ChaCha => {
+                if state.owe_key_update {
+                    return Err(unusable("a key update owed on TLS 1.2"));
+                }
+                let key_len = cipher.algorithm().key_len();
+                let keys = |direction: &Direction| {
+                    let material = direction.material.as_bytes();
+                    if material.len() != key_len + NONCE_LEN {
+                        return Err(unusable("no key and IV of the cipher suite"));
+                    }
+                    let (key, iv) = material.split_at(key_len);
+                    Keys::new(cipher, key, iv, direction.seq)
+                };
+                let schedule = Schedule::Tls12 {
+                    seal: state.seal.material.clone(),
+                    open: state.open.material.clone(),
+                };
+                (keys(&state.seal)?, keys(&state.open)?, schedule)
+            }
+        };
+        Ok(Session {
+            suite: state.suite,
+            framing,
+            cipher,
+            seal,
+            open,
+            schedule,
+            seal_limit: seal_limit(suite),
+            owe_key_update: state.owe_key_update,
+            quiet: state.quiet,
         })
     }
 
@@ -1140,6 +1326,142 @@ mod tests {
         assert!(tls12.traffic.is_none(), "TLS 1.2 has no traffic secret");
         let mut tls12 = Session::new(tls12.extracted, tls12.suite, None).unwrap();
         assert!(tls12.update(false).is_err() && tls12.update(true).is_err());
+    }
+
+    const TLS12: [SupportedCipherSuite; 3] = [
+        TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    ];
+
+    /// One exchange: the client's bytes open in the session, and the session's in the client.
+    fn exchange(session: &mut Session, client: &mut rustls::ClientConnection, round: u8) {
+        use std::io::{Read, Write};
+        client.writer().write_all(&[round; 9]).unwrap();
+        let mut wire = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut wire).unwrap();
+        }
+        assert_eq!(open_all(session, &mut wire), [round; 9]);
+
+        let mut tx = BytesMut::with_capacity(1024);
+        let reply = [round; 7];
+        assert_eq!(
+            session.seal(&mut tx, &[IoSlice::new(&reply)], 0).unwrap(),
+            7
+        );
+        let mut wire = &tx[..];
+        while !wire.is_empty() {
+            client.read_tls(&mut wire).unwrap();
+        }
+        client.process_new_packets().unwrap();
+        let mut got = [0u8; 7];
+        client.reader().read_exact(&mut got).unwrap();
+        assert_eq!(got, reply);
+    }
+
+    fn established(suite: SupportedCipherSuite) -> (Session, rustls::ClientConnection) {
+        let harness::Handshake {
+            suite,
+            extracted,
+            traffic,
+            client,
+            ..
+        } = harness::handshake(suite);
+        (Session::new(extracted, suite, traffic).unwrap(), client)
+    }
+
+    #[test]
+    fn an_imported_session_continues_the_connection_through_key_updates() {
+        for suite in TLS13.into_iter().chain(TLS12) {
+            let (mut session, mut client) = established(suite);
+            let tls13 = session.framing == Framing::Tls13;
+            exchange(&mut session, &mut client, 0);
+            if tls13 {
+                // Exported while the server owes the client a key update.
+                client.refresh_traffic_keys().unwrap();
+            }
+            exchange(&mut session, &mut client, 1);
+
+            for round in 2..6 {
+                let state = session.export();
+                assert_eq!(state.suite, u16::from(suite.suite()));
+                assert_eq!(
+                    (state.seal.seq, state.open.seq),
+                    (session.seal.seq, session.open.seq)
+                );
+                drop(session);
+                session = Session::import(&state).unwrap();
+                let again = session.export();
+                assert_eq!(
+                    again.seal.material.as_bytes(),
+                    state.seal.material.as_bytes(),
+                    "{suite:?}"
+                );
+                assert_eq!(
+                    again.open.material.as_bytes(),
+                    state.open.material.as_bytes()
+                );
+                if tls13 {
+                    // A key update in each direction: the client's with the request, the
+                    // server's before its answer.
+                    client.refresh_traffic_keys().unwrap();
+                }
+                exchange(&mut session, &mut client, round);
+                assert!(!session.owe_key_update);
+            }
+        }
+    }
+
+    #[test]
+    fn a_state_no_session_exports_is_not_imported() {
+        let refused = |change: fn(&mut State), suite| {
+            let (session, _) = established(suite);
+            let mut state = session.export();
+            assert!(Session::import(&state).is_ok());
+            change(&mut state);
+            Session::import(&state).is_err()
+        };
+        for suite in [
+            TLS13_AES_128_GCM_SHA256,
+            TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        ] {
+            assert!(refused(|state| state.suite = 0x002f, suite), "{suite:?}");
+            assert!(refused(|state| state.seal.seq = MAX_SEQ, suite));
+            assert!(refused(|state| state.open.seq = u64::MAX, suite));
+            assert!(refused(|state| state.quiet = MAX_QUIET_RECORDS + 1, suite));
+            assert!(refused(
+                |state| state.seal.material = Material::new(&[]).unwrap(),
+                suite
+            ));
+        }
+        // The other version's suite with the same AEAD: a secret is no key and IV.
+        assert!(refused(
+            |state| state.suite = u16::from(TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256.suite()),
+            TLS13_AES_128_GCM_SHA256
+        ));
+        assert!(refused(
+            |state| state.suite = u16::from(TLS13_AES_128_GCM_SHA256.suite()),
+            TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        ));
+        // A secret of the other hash.
+        assert!(refused(
+            |state| state.suite = u16::from(TLS13_AES_256_GCM_SHA384.suite()),
+            TLS13_AES_128_GCM_SHA256
+        ));
+        assert!(refused(
+            |state| state.owe_key_update = true,
+            TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        ));
+    }
+
+    #[test]
+    fn key_material_is_not_printed() {
+        let (session, _) = established(TLS13_AES_128_GCM_SHA256);
+        let state = session.export();
+        let printed = format!("{state:?}");
+        assert!(printed.contains("Material { .. }"), "{printed}");
+        assert!(Material::new(&[0; MAX_SECRET + 1]).is_none());
     }
 
     #[test]
