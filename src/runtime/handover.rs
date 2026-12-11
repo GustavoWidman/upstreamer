@@ -747,11 +747,15 @@ mod predecessor {
         let (ready_r, ready_w) = pipe()?;
         let (control_r, control_w) = pipe()?;
         let (pid_r, pid_w) = pipe()?;
-        let (tunnels, tunnels_theirs): (Vec<OwnedFd>, Vec<OwnedFd>) = (0..cores)
+        // A handover needs no channel: without them the tunnels stay in this process.
+        let pairs = (0..cores)
             .map(|_| channel::Channel::pair())
-            .collect::<io::Result<Vec<_>>>()?
-            .into_iter()
-            .unzip();
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap_or_else(|e| {
+                crate::log::warning!("no tunnel moves to the new program: {e}");
+                Vec::new()
+            });
+        let (tunnels, tunnels_theirs): (Vec<OwnedFd>, Vec<OwnedFd>) = pairs.into_iter().unzip();
         let document = Document::describe(
             ready_w.as_raw_fd(),
             control_r.as_raw_fd(),
