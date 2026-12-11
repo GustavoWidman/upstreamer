@@ -659,6 +659,20 @@ mod predecessor {
             Ok(Arc::new(pipe.into()))
         }
 
+        /// Whether no process holds the read end of the handover pipe any more.
+        #[cfg(test)]
+        pub fn unread(&self) -> bool {
+            let control = self.control.as_ref().expect("not promoted");
+            let mut poll = libc::pollfd {
+                fd: control.as_raw_fd(),
+                events: 0,
+                revents: 0,
+            };
+            // SAFETY: polls one descriptor this owns, without waiting. The write end of a pipe
+            // reports POLLERR once the pipe has no reader.
+            unsafe { libc::poll(&mut poll, 1, 0) == 1 && poll.revents & libc::POLLERR != 0 }
+        }
+
         fn kill(&self) {
             // SAFETY: signals a process this one started. Through the pidfd the signal cannot
             // reach another process; without one the pid is the successor's unless it exited
@@ -1580,6 +1594,9 @@ mod tests {
             let successor = offered(&script, Duration::from_secs(10)).unwrap();
             let pid = successor.pid;
             eventually("the successor exited", || !runs(pid));
+            // A child another test forked while the pipe was open holds a copy of its read end
+            // until it runs its own program.
+            eventually("nothing reads the pipe", || successor.unread());
             let gone = successor.promote().expect_err("nothing reads the pipe");
             assert_eq!(gone.kind(), io::ErrorKind::BrokenPipe, "{gone}");
         }
