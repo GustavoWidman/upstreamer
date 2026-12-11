@@ -425,6 +425,17 @@ pub(crate) fn put_ciphertext(buf: BytesMut) {
     let _ = CIPHERTEXT.try_with(|pool| pool.put(buf));
 }
 
+/// A ciphertext buffer of 64 KiB initialised bytes, for sealing records out of place: aws-lc
+/// encrypts into a `&mut [u8]`. It stays initialised in the pool while lent this way, so a
+/// write does not zero it first. Give it back with [`put_sealing`].
+fn take_sealing() -> BytesMut {
+    CIPHERTEXT.with(BufPool::take_filled)
+}
+
+fn put_sealing(buf: BytesMut) {
+    let _ = CIPHERTEXT.try_with(|pool| pool.put_filled(buf));
+}
+
 /// Userspace TLS: records sealed and opened in place in pooled buffers by [`Session`]. An idle
 /// connection holds no buffer, only its keys.
 pub(crate) struct TlsStream {
@@ -684,22 +695,33 @@ impl TlsStream {
         }
         self.seal_filling()?;
         let total = total_len(bufs);
-        let mut tx = self.tx.take().unwrap_or_else(take_ciphertext);
+        let mut prev = self.tx.take();
+        let mut out = take_sealing();
         let mut sealed = 0;
         let result = async {
             loop {
-                sealed += self.session.seal(&mut tx, bufs, sealed).map_err(invalid)?;
+                let (n, written) = self
+                    .session
+                    .seal_into(&mut out, bufs, sealed)
+                    .map_err(invalid)?;
+                sealed += n;
+                let head = prev.as_deref().unwrap_or(&[]);
                 self.sock
-                    .write_all_vectored(&mut [IoSlice::new(&tx)])
+                    .write_all_vectored(&mut [IoSlice::new(head), IoSlice::new(&out[..written])])
                     .await?;
-                tx.clear();
+                if let Some(p) = prev.take() {
+                    put_ciphertext(p);
+                }
                 if sealed == total {
                     return Ok(());
                 }
             }
         }
         .await;
-        put_ciphertext(tx);
+        if let Some(p) = prev {
+            put_ciphertext(p);
+        }
+        put_sealing(out);
         result
     }
 

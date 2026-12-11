@@ -16,7 +16,7 @@ use aws_lc_rs::aead::{
     AES_128_GCM, AES_256_GCM, Aad, Algorithm, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce,
     UnboundKey,
 };
-use bytes::{BufMut, BytesMut};
+use bytes::BytesMut;
 use rustls::{
     AlertDescription, CipherSuite, ConnectionTrafficSecrets, Error, ExtractedSecrets,
     InvalidMessage, PeerMisbehaved, SupportedCipherSuite,
@@ -615,37 +615,46 @@ impl Session {
         Ok(Opened::Nothing)
     }
 
-    /// Seals the plaintext of `bufs`, starting `skip` bytes in, into records appended to `tx`,
-    /// as long as the next record fits in `tx`'s capacity. Full-size records except the last.
-    /// Returns the plaintext bytes sealed, at least one record's worth when `tx` starts empty.
-    pub fn seal(
+    /// Seals the plaintext of `bufs`, starting `skip` bytes in, into records written at the
+    /// front of `out`, as long as the next record fits. Full-size records except the last.
+    /// Returns `(plaintext_sealed, ciphertext_written)`; seals at least one record when `out`
+    /// holds a full record and any key update that must precede it.
+    pub fn seal_into(
         &mut self,
-        tx: &mut BytesMut,
+        out: &mut [u8],
         bufs: &[IoSlice<'_>],
         skip: usize,
-    ) -> Result<usize, Error> {
+    ) -> Result<(usize, usize), Error> {
         let left = bufs.iter().map(|b| b.len()).sum::<usize>() - skip;
         let mut sealed = 0;
+        let mut written = 0;
         while sealed < left {
             let n = (left - sealed).min(MAX_PLAINTEXT);
             let key_update = self.key_update_due()?;
             let need = n + self.framing.overhead() + key_update * (5 + self.framing.overhead());
-            if tx.capacity() - tx.len() < need {
+            if out.len() - written < need {
                 break;
             }
             if key_update == 1 {
-                self.seal_record(tx, HANDSHAKE, 5, |tx| {
-                    tx.extend_from_slice(&[KEY_UPDATE, 0, 0, 1, 0])
-                })?;
+                let message = [IoSlice::new(&[KEY_UPDATE, 0, 0, 1, 0])];
+                let plain = Plain::Slices {
+                    bufs: &message,
+                    skip: 0,
+                    n: 5,
+                };
+                written += self.seal_one(&mut out[written..], HANDSHAKE, plain)?;
                 self.update(true)?;
                 self.owe_key_update = false;
             }
-            self.seal_record(tx, APPLICATION_DATA, n, |tx| {
-                gather(bufs, skip + sealed, n, tx)
-            })?;
+            let plain = Plain::Slices {
+                bufs,
+                skip: skip + sealed,
+                n,
+            };
+            written += self.seal_one(&mut out[written..], APPLICATION_DATA, plain)?;
             sealed += n;
         }
-        Ok(sealed)
+        Ok((sealed, written))
     }
 
     /// Starts an application-data record at the end of `tx`, after the key update it must
@@ -659,9 +668,7 @@ impl Session {
             return Ok(None);
         }
         if key_update == 1 {
-            self.seal_record(tx, HANDSHAKE, 5, |tx| {
-                tx.extend_from_slice(&[KEY_UPDATE, 0, 0, 1, 0])
-            })?;
+            self.append_record(tx, HANDSHAKE, &[KEY_UPDATE, 0, 0, 1, 0])?;
             self.update(true)?;
             self.owe_key_update = false;
         }
@@ -674,7 +681,9 @@ impl Session {
         let used = tx.len() - start - self.framing.prefix();
         let room = (MAX_PLAINTEXT - used).min(tx.capacity() - tx.len() - self.framing.suffix());
         let n = room.min(bufs.iter().map(|b| b.len()).sum());
-        gather(bufs, 0, n, tx);
+        for chunk in chunks(bufs, 0, n) {
+            tx.extend_from_slice(chunk);
+        }
         (n, n == room)
     }
 
@@ -698,9 +707,7 @@ impl Session {
 
     /// Appends a close_notify alert to `tx`.
     pub fn seal_close_notify(&mut self, tx: &mut BytesMut) -> Result<(), Error> {
-        self.seal_record(tx, ALERT, 2, |tx| {
-            tx.extend_from_slice(&[WARNING, CLOSE_NOTIFY])
-        })
+        self.append_record(tx, ALERT, &[WARNING, CLOSE_NOTIFY])
     }
 
     /// Appends the fatal alert that answers `error` from [`Session::open`] (RFC 8446 6.2), if
@@ -716,55 +723,55 @@ impl Session {
             Error::InvalidMessage(InvalidMessage::MessageTooShort) => AlertDescription::DecodeError,
             _ => AlertDescription::UnexpectedMessage,
         };
-        self.seal_record(tx, ALERT, 2, |tx| {
-            tx.extend_from_slice(&[FATAL, u8::from(description)])
-        })
-        .is_ok()
+        self.append_record(tx, ALERT, &[FATAL, u8::from(description)])
+            .is_ok()
     }
 
-    /// Appends one record of type `typ` whose `n` plaintext bytes `fill` appends.
-    fn seal_record(
-        &mut self,
-        tx: &mut BytesMut,
-        typ: u8,
-        n: usize,
-        fill: impl FnOnce(&mut BytesMut),
-    ) -> Result<(), Error> {
+    /// Appends one record of type `typ` holding `plain`.
+    fn append_record(&mut self, tx: &mut BytesMut, typ: u8, plain: &[u8]) -> Result<(), Error> {
         let start = self.start(tx);
-        fill(tx);
-        debug_assert_eq!(tx.len() - start - self.framing.prefix(), n);
+        tx.extend_from_slice(plain);
         self.seal_started(tx, start, typ)
     }
 
-    /// Appends what precedes a record's plaintext: room for the header and, for TLS 1.2 GCM,
-    /// the explicit nonce. Returns the record's offset.
+    /// Appends room for what precedes a record's plaintext. Returns the record's offset.
     fn start(&self, tx: &mut BytesMut) -> usize {
         let start = tx.len();
-        tx.extend_from_slice(&[0; HEADER]);
-        if self.framing == Framing::Tls12Gcm {
-            tx.extend_from_slice(&self.seal.nonce()[4..]);
-        }
+        tx.resize(start + self.framing.prefix(), 0);
         start
     }
 
     /// Seals the record of type `typ` at `start`, whose plaintext runs to the end of `tx`.
     fn seal_started(&mut self, tx: &mut BytesMut, start: usize, typ: u8) -> Result<(), Error> {
-        let from = start + self.framing.prefix();
-        let n = tx.len() - from;
+        let n = tx.len() - start - self.framing.prefix();
+        tx.resize(tx.len() + self.framing.suffix(), 0);
+        self.seal_one(&mut tx[start..], typ, Plain::InPlace(n))?;
+        Ok(())
+    }
+
+    /// Seals one record of type `typ` at the front of `out`, which must have room for it, and
+    /// returns its length. Plaintext that lies in one slice is encrypted straight from there
+    /// into `out`, without a copy; plaintext split across slices is gathered into `out` and
+    /// sealed in place.
+    fn seal_one(&mut self, out: &mut [u8], typ: u8, plain: Plain<'_>) -> Result<usize, Error> {
+        let (Plain::InPlace(n) | Plain::Slices { n, .. }) = plain;
+        let prefix = self.framing.prefix();
+        let total = prefix + n + self.framing.suffix();
         let keys = &mut self.seal;
         let nonce = keys.nonce();
-        let len = n + self.framing.overhead() - HEADER;
-        let [len_hi, len_lo] = (len as u16).to_be_bytes();
+        let [len_hi, len_lo] = ((total - HEADER) as u16).to_be_bytes();
         let outer = match self.framing {
             Framing::Tls13 => APPLICATION_DATA,
             Framing::Tls12Gcm | Framing::Tls12ChaCha => typ,
         };
         let header = [outer, LEGACY_VERSION[0], LEGACY_VERSION[1], len_hi, len_lo];
-        tx[start..start + HEADER].copy_from_slice(&header);
+        out[..HEADER].copy_from_slice(&header);
+        if self.framing == Framing::Tls12Gcm {
+            out[HEADER..prefix].copy_from_slice(&nonce[4..]);
+        }
         let mut aad = [0u8; 13];
         let aad_len = match self.framing {
             Framing::Tls13 => {
-                tx.put_u8(typ);
                 aad[..HEADER].copy_from_slice(&header);
                 HEADER
             }
@@ -773,36 +780,73 @@ impl Session {
                 aad.len()
             }
         };
+        let nonce = Nonce::assume_unique_for_key(nonce);
+        let aad = Aad::from(&aad[..aad_len]);
+        if let Plain::Slices { bufs, skip, .. } = plain {
+            let mut chunks = chunks(bufs, skip, n);
+            let first = chunks.next().unwrap_or_default();
+            if first.len() == n {
+                // TLS 1.3 encrypts the content type after the plaintext.
+                let extra_in = match self.framing {
+                    Framing::Tls13 => std::slice::from_ref(&typ),
+                    Framing::Tls12Gcm | Framing::Tls12ChaCha => &[],
+                };
+                let (body, extra_and_tag) = out[prefix..total].split_at_mut(n);
+                keys.aead
+                    .seal_out_of_place_scatter(nonce, aad, first, body, extra_in, extra_and_tag)
+                    .map_err(|_| Error::EncryptError)?;
+                keys.seq += 1;
+                return Ok(total);
+            }
+            let mut at = prefix;
+            for chunk in std::iter::once(first).chain(chunks) {
+                out[at..at + chunk.len()].copy_from_slice(chunk);
+                at += chunk.len();
+            }
+        }
+        let tag_at = total - TAG;
+        if self.framing == Framing::Tls13 {
+            out[prefix + n] = typ;
+        }
         let tag = keys
             .aead
-            .seal_in_place_separate_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(&aad[..aad_len]),
-                &mut tx[from..],
-            )
+            .seal_in_place_separate_tag(nonce, aad, &mut out[prefix..tag_at])
             .map_err(|_| Error::EncryptError)?;
-        tx.extend_from_slice(tag.as_ref());
-        debug_assert_eq!(tx.len() - start, HEADER + len);
+        out[tag_at..total].copy_from_slice(tag.as_ref());
         keys.seq += 1;
-        Ok(())
+        Ok(total)
     }
 }
 
-/// Appends `n` bytes of the concatenation of `bufs`, starting `skip` bytes in.
-fn gather(bufs: &[IoSlice<'_>], mut skip: usize, mut n: usize, out: &mut BytesMut) {
-    for buf in bufs {
-        if n == 0 {
-            break;
-        }
+/// Where [`Session::seal_one`] finds a record's `n` bytes of plaintext.
+enum Plain<'a> {
+    /// Already in place, right after the record's prefix.
+    InPlace(usize),
+    /// In the concatenation of `bufs`, starting `skip` bytes in.
+    Slices {
+        bufs: &'a [IoSlice<'a>],
+        skip: usize,
+        n: usize,
+    },
+}
+
+/// The non-empty pieces of `n` bytes of the concatenation of `bufs`, starting `skip` bytes in.
+fn chunks<'a>(
+    bufs: &'a [IoSlice<'_>],
+    mut skip: usize,
+    mut n: usize,
+) -> impl Iterator<Item = &'a [u8]> {
+    bufs.iter().filter_map(move |buf| {
+        let buf: &'a [u8] = buf;
         if skip >= buf.len() {
             skip -= buf.len();
-            continue;
+            return None;
         }
         let take = (buf.len() - skip).min(n);
-        out.extend_from_slice(&buf[skip..skip + take]);
-        n -= take;
-        skip = 0;
-    }
+        let chunk = &buf[skip..skip + take];
+        (skip, n) = (0, n - take);
+        (take > 0).then_some(chunk)
+    })
 }
 
 fn unexpected(what: &'static str) -> Error {
@@ -1155,8 +1199,8 @@ mod tests {
 
     #[test]
     fn a_key_update_precedes_the_record_that_would_reach_the_sealing_limit() {
-        let records = |tx: &BytesMut| {
-            let mut rest = &tx[..];
+        let records = |tx: &[u8]| {
+            let mut rest = tx;
             let mut count = 0;
             while let Ok(Some(len)) = record_len(rest) {
                 rest = &rest[len..];
@@ -1168,12 +1212,12 @@ mod tests {
 
         let mut tls13 = connect(TLS13_AES_128_GCM_SHA256).session;
         tls13.seal.seq = tls13.seal_limit - 2;
-        let mut tx = BytesMut::with_capacity(1024);
-        tls13.seal(&mut tx, &data, 0).unwrap();
-        assert_eq!(records(&tx), 1, "the last record the key may seal");
-        tls13.seal(&mut tx, &data, 0).unwrap();
+        let mut tx = [0u8; 1024];
+        let (_, n1) = tls13.seal_into(&mut tx, &data, 0).unwrap();
+        assert_eq!(records(&tx[..n1]), 1, "the last record the key may seal");
+        let (_, n2) = tls13.seal_into(&mut tx[n1..], &data, 0).unwrap();
         assert_eq!(
-            records(&tx),
+            records(&tx[..n1 + n2]),
             3,
             "a KeyUpdate, then the record under the new key"
         );
@@ -1181,9 +1225,9 @@ mod tests {
 
         let mut tls12 = connect(TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256).session;
         tls12.seal.seq = tls12.seal_limit - 1;
-        let mut tx = BytesMut::with_capacity(1024);
+        let mut tx = [0u8; 1024];
         assert!(
-            tls12.seal(&mut tx, &data, 0).is_err(),
+            tls12.seal_into(&mut tx, &data, 0).is_err(),
             "TLS 1.2 has no key update: the connection ends a record short of the limit"
         );
     }
@@ -1299,12 +1343,13 @@ mod tests {
                 assert_eq!(open_all(&mut session, &mut wire), [round; 9], "{suite:?}");
                 assert!(session.owe_key_update, "the client asked for an update");
 
-                let mut tx = BytesMut::with_capacity(1024);
+                let mut tx = [0u8; 1024];
                 let rounds = [round; 4];
                 let reply = [IoSlice::new(&rounds), IoSlice::new(b"pong")];
-                assert_eq!(session.seal(&mut tx, &reply, 0).unwrap(), 8);
+                let (sealed, written) = session.seal_into(&mut tx, &reply, 0).unwrap();
+                assert_eq!(sealed, 8);
                 assert_eq!(session.seal.seq, 1, "one record under the new key");
-                let mut wire = &tx[..];
+                let mut wire = &tx[..written];
                 while !wire.is_empty() {
                     client.read_tls(&mut wire).unwrap();
                 }
@@ -1350,13 +1395,13 @@ mod tests {
         }
         assert_eq!(open_all(session, &mut wire), [round; 9]);
 
-        let mut tx = BytesMut::with_capacity(1024);
+        let mut tx = [0u8; 1024];
         let reply = [round; 7];
-        assert_eq!(
-            session.seal(&mut tx, &[IoSlice::new(&reply)], 0).unwrap(),
-            7
-        );
-        let mut wire = &tx[..];
+        let (sealed, written) = session
+            .seal_into(&mut tx, &[IoSlice::new(&reply)], 0)
+            .unwrap();
+        assert_eq!(sealed, 7);
+        let mut wire = &tx[..written];
         while !wire.is_empty() {
             client.read_tls(&mut wire).unwrap();
         }
@@ -1492,6 +1537,42 @@ mod tests {
                 Err(Error::DecryptError),
                 "{suite:?}"
             );
+        }
+    }
+
+    #[test]
+    fn seal_into_round_trips_single_and_split_multi_record_writes() {
+        use std::io::Read;
+        let payload: Vec<u8> = (0..(MAX_PLAINTEXT * 2 + 123))
+            .map(|i| (i.wrapping_mul(31) ^ (i >> 5)) as u8)
+            .collect();
+        for suite in TLS13.into_iter().chain(TLS12) {
+            let (mut session, mut client) = established(suite);
+            let (head, tail) = payload.split_at(77);
+            let slices = [IoSlice::new(head), IoSlice::new(b""), IoSlice::new(tail)];
+            let mut out = vec![0u8; 64 * 1024];
+            let mut got = Vec::with_capacity(payload.len());
+            let mut sealed = 0;
+            while sealed < payload.len() {
+                let (n, written) = session.seal_into(&mut out, &slices, sealed).unwrap();
+                assert!(n > 0);
+                sealed += n;
+                let mut wire = &out[..written];
+                while !wire.is_empty() {
+                    client.read_tls(&mut wire).unwrap();
+                    client.process_new_packets().unwrap();
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        match client.reader().read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(k) => got.extend_from_slice(&chunk[..k]),
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) => panic!("{e}"),
+                        }
+                    }
+                }
+            }
+            assert_eq!(got, payload, "{suite:?}");
         }
     }
 }
