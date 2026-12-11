@@ -9,8 +9,6 @@
 
 use super::huffman;
 use crate::msg::Status;
-use bytes::Bytes;
-use std::cell::RefCell;
 
 /// What a field costs against SETTINGS_MAX_FIELD_SECTION_SIZE beyond its name and value
 /// (RFC 9114 section 4.2.2).
@@ -22,21 +20,19 @@ pub(crate) struct Section<'a> {
     size: u64,
 }
 
-/// Writes the field section of a response with `status`; `fields` adds its fields. Returns
-/// the section and its size as SETTINGS_MAX_FIELD_SECTION_SIZE counts it.
-pub(crate) fn response(status: Status, fields: impl FnOnce(&mut Section<'_>)) -> (Bytes, u64) {
-    thread_local! {
-        static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    }
-    SCRATCH.with_borrow_mut(|out| {
-        out.clear();
-        // Required Insert Count 0 and Base 0 (section 4.5.1): no dynamic table entry is used.
-        out.extend_from_slice(&[0, 0]);
-        let mut section = Section { out, size: 0 };
-        section.status(status.code());
-        fields(&mut section);
-        (Bytes::copy_from_slice(section.out), section.size)
-    })
+/// Appends the field section of a response with `status` to `out`; `fields` adds its fields.
+/// Returns the section's size as SETTINGS_MAX_FIELD_SECTION_SIZE counts it.
+pub(crate) fn section(
+    out: &mut Vec<u8>,
+    status: Status,
+    fields: impl FnOnce(&mut Section<'_>),
+) -> u64 {
+    // Required Insert Count 0 and Base 0 (section 4.5.1): no dynamic table entry is used.
+    out.extend_from_slice(&[0, 0]);
+    let mut section = Section { out, size: 0 };
+    section.status(status.code());
+    fields(&mut section);
+    section.size
 }
 
 impl Section<'_> {
@@ -522,12 +518,13 @@ mod tests {
 
     fn section(status: u16, fields: &[(&str, &str)]) -> (Vec<u8>, u64) {
         let status = Status::new(status).unwrap();
-        let (section, size) = response(status, |section| {
+        let mut out = Vec::new();
+        let size = super::section(&mut out, status, |section| {
             for (name, value) in fields {
                 section.field(name.as_bytes(), value.as_bytes());
             }
         });
-        (section.to_vec(), size)
+        (out, size)
     }
 
     fn pairs(fields: &[(&str, &str)]) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -775,7 +772,8 @@ mod tests {
             .filter(|&b| sendable(&[b]))
             .map(|b| vec![b, b'a', b, b]);
         for value in values {
-            let (section, _) = response(Status::OK, |section| {
+            let mut section = Vec::new();
+            super::section(&mut section, Status::OK, |section| {
                 section.field(b"x-any", &value);
                 section.field(b"etag", &value);
             });

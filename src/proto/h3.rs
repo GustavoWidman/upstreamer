@@ -1,20 +1,29 @@
-//! HTTP/3 downstream via `quinn` + `h3`. Each core runs one quinn endpoint per QUIC listener on
-//! its own SO_REUSEPORT UDP socket (GSO/GRO through quinn-udp); `runtime` accepts on it and
-//! hands every incoming connection to [`serve`]. The kernel's 4-tuple hash keeps a connection's
-//! packets on one core as long as the client does not migrate.
+//! HTTP/3 downstream (RFC 9114) on `quinn`'s QUIC. Each core runs one quinn endpoint per QUIC
+//! listener on its own SO_REUSEPORT UDP socket (GSO/GRO through quinn-udp); `runtime` accepts
+//! on it and hands every incoming connection to [`serve`]. The kernel's 4-tuple hash keeps a
+//! connection's packets on one core as long as the client does not migrate.
 //!
-//! Same pipeline as h1/h2: each request stream converts its head into an exchange (one copy of
-//! the header block), runs `pipeline::handle`, and sends the response body as DATA frames, one
-//! chunk read per chunk written, under QUIC flow control. Request bodies stream to the origin
-//! the same way.
+//! - [`quic`]: what the layer asks of QUIC, and the error codes it answers with.
+//! - [`frame`]: frames off a stream, each bounded by the length it declares.
+//! - [`conn`]: the connection: its control stream, the client's unidirectional streams and
+//!   their rules.
+//! - [`request`]: a request stream: the request's head, body and trailers, and the response.
+//! - This module: the driver that runs each request through the pipeline.
+//!
+//! Same pipeline as h1/h2: each request stream decodes its head into an exchange, runs
+//! `pipeline::handle`, and sends the response body as DATA, one chunk read per chunk written,
+//! under QUIC flow control. Request bodies stream to the origin the same way.
 //!
 //! Drain: a connection sends GOAWAY, lets its open streams finish and their last bytes
 //! arrive, then closes with H3_NO_ERROR. Reload swaps the endpoint's server config, so the
 //! socket and every open connection stay.
 
+mod conn;
 mod frame;
 mod quic;
+mod request;
 
+use super::head::{Limits, Verdict};
 use super::qpack;
 use crate::body::{Body, RequestBody};
 use crate::exchange::{ConnInfo, Exchange, Proto, Scheme};
@@ -26,19 +35,19 @@ use crate::pipeline::{self, Response};
 use crate::plan::{ListenerKey, ServerParams};
 use crate::proxy::timer::Deadline;
 use crate::runtime::Core;
-use bytes::{Buf, Bytes};
-use h3::error::Code;
+use quic::Code;
+use request::{Broken, NoHead};
 use std::cell::Cell;
-use std::io;
 use std::rc::Rc;
 use std::sync::Arc;
 use tokio::sync::Notify;
 
-type Connection = h3::server::Connection<h3_quinn::Connection, Bytes>;
-type Resolver = h3::server::RequestResolver<h3_quinn::Connection, Bytes>;
-type SendStream = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
-type RecvStream = h3::server::RequestStream<h3_quinn::RecvStream, Bytes>;
-type BidiStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+type Connection = conn::Connection<quinn::Connection>;
+type Request = request::Request<quinn::Connection>;
+type Outgoing = request::Outgoing<quinn::Connection>;
+
+/// The receive half of an h3 request stream that carries a body, lent to the pipeline.
+pub(crate) type H3Body<'a> = request::Body<'a, quinn::Connection>;
 
 /// QUIC transport settings for the plan's limits: `maxStreams` bounds the request streams a
 /// client may have open at once and `keepAlive` is how long a connection without traffic stays
@@ -50,12 +59,6 @@ pub(crate) fn transport(server: &ServerParams) -> Arc<quinn::TransportConfig> {
         .max_idle_timeout(quinn::IdleTimeout::try_from(server.keep_alive).ok());
     Arc::new(transport)
 }
-
-/// The largest field section h3 is let decode. h3 0.0.8 builds an `http::HeaderMap` with room
-/// for every field of a head, and the map panics past 24,576 entries; each field counts at
-/// least 32 bytes against the limit (RFC 9114 section 4.2.2), so no head within this one
-/// reaches that many.
-const MAX_FIELD_SECTION: u32 = 24_576 * 32;
 
 /// Serves one QUIC connection from handshake to close.
 pub(crate) async fn serve(core: Rc<Core>, incoming: quinn::Incoming, listener: ListenerKey) {
@@ -69,11 +72,9 @@ pub(crate) async fn serve(core: Rc<Core>, incoming: quinn::Incoming, listener: L
     };
     let start = async {
         let quic = incoming.await.map_err(|e| e.to_string())?;
-        let conn = h3::server::builder()
-            .max_field_section_size(server.max_head_bytes.min(MAX_FIELD_SECTION).into())
-            .build(h3_quinn::Connection::new(quic.clone()))
+        let conn = Connection::open(quic.clone(), server.max_head_bytes.into())
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|_| "closed before its streams opened")?;
         Ok::<_, String>((quic, conn))
     };
     let (quic, mut conn) = match tokio::time::timeout(server.header_timeout, start).await {
@@ -105,51 +106,43 @@ async fn accept(
     let mut draining = false;
     loop {
         tokio::select! {
+            // In this order: the drain is seen however fast streams arrive.
+            biased;
+            () = &mut drain, if !draining => {
+                draining = true;
+                streams.draining.set(true);
+                if conn.goaway().await.is_err() {
+                    return;
+                }
+            }
             accepted = conn.accept() => match accepted {
-                Ok(Some(resolver)) if draining => {
-                    tokio::task::spawn_local(reject(resolver));
+                // A stream at or past the GOAWAY's id is not processed, so the client may
+                // retry it on a new connection (RFC 9114 section 5.2).
+                Some(mut request) if draining => {
+                    request.recv.stop(Code::RequestRejected);
+                    request.send.reset(Code::RequestRejected);
                 }
-                Ok(Some(resolver)) => {
+                Some(request) => {
                     let open = streams.open();
-                    tokio::task::spawn_local(stream(core.clone(), info, resolver, open));
+                    tokio::task::spawn_local(stream(core.clone(), info, request, open));
                 }
-                Ok(None) => return,
-                Err(e) => {
-                    if !e.is_h3_no_error() {
-                        debug!("core {}: h3 from {}: {e}", core.index, info.remote);
+                None => {
+                    if let Some(code) = conn.fault() {
+                        debug!("core {}: h3 from {}: closed for {code:?}", core.index, info.remote);
                     }
                     return;
                 }
             },
-            () = &mut drain, if !draining => {
-                draining = true;
-                streams.draining.set(true);
-                // h3 sends the stream id it computes here as GOAWAY's and still accepts that
-                // stream. One past the last accepted stream is the id RFC 9114 section 5.2 asks
-                // for (every lower one is processed), and the arm above rejects the stream
-                // h3 lets through.
-                if conn.shutdown(1).await.is_err() {
-                    return;
-                }
-            }
             () = async { streams.finished().await; delivered(quic).await }, if draining => return,
         }
     }
 }
 
-/// A request stream at or past the GOAWAY id: not processed, so the client may retry it on a
-/// new connection.
-async fn reject(resolver: Resolver) {
-    if let Ok((_, mut stream)) = resolver.resolve_request().await {
-        stream.stop_sending(Code::H3_REQUEST_REJECTED);
-        stream.stop_stream(Code::H3_REQUEST_REJECTED);
-    }
-}
-
 /// Resolves once the connection has sent no stream data and no probe for a quiet window,
 /// which is how long the client's acknowledgement of the last packet can take. Closing a
-/// connection discards whatever response bytes are not acknowledged yet, and h3-quinn does
-/// not expose quinn's per-stream acknowledgement (`SendStream::stopped`).
+/// connection discards whatever response bytes are not acknowledged yet, and the streams
+/// that carried them are gone by now, so the connection's own counters are what is left to
+/// watch.
 async fn delivered(quic: &quinn::Connection) {
     let sent = || {
         let frames = quic.stats().frame_tx;
@@ -206,69 +199,87 @@ impl Drop for OpenStream {
     }
 }
 
-/// One request: head conversion, the pipeline, the response.
-async fn stream(core: Rc<Core>, info: ConnInfo, resolver: Resolver, _open: OpenStream) {
+/// One request: its head, the pipeline, the response.
+async fn stream(core: Rc<Core>, info: ConnInfo, request: Request, _open: OpenStream) {
     // Once per request, as on h1: a reload applies to the next request of every connection.
     let snap = core.snapshot();
-    let (parts, stream) = match request_head(resolver, snap.plan.server.header_timeout).await {
-        Ok(resolved) => resolved,
-        Err(e) => return debug!("core {}: h3 request from {}: {e}", core.index, info.remote),
-    };
-    let (mut send, mut recv) = stream.split();
+    let server = &snap.plan.server;
+    let Request { mut recv, mut send } = request;
     let mut ex = core.exchanges.take(info, snap.plan.var_count);
-    let malformed = Cell::new(false);
-    let verdict = match &parts {
-        Some(parts) => head(&mut ex, parts, &snap.plan.server),
-        None => Verdict::Respond(Status::new(408).expect("408 is a status code")),
+    let limits = Limits {
+        fields: server.max_header_fields.into(),
+        size: server.max_head_bytes as usize,
     };
-    // The response, or the receive half of a malformed request to reset.
+    // A head that has not arrived whole within the header timeout is answered 408, as h1
+    // answers a slow head. h3 lets the response come before the request is complete (RFC
+    // 9114 section 4.1), so only the stream ends, where h1 and h2 have to give up the
+    // connection.
+    let mut late = Deadline::default();
+    let head = recv.head(&mut ex.req, limits);
+    let verdict = match within(&mut late, server.header_timeout, head).await {
+        Some(Ok(verdict)) => verdict,
+        None => Verdict::Respond(Status::new(408).expect("408 is a status code")),
+        Some(Err(no_head)) => {
+            // RFC 9114 section 4.1.1: a stream that ends short of a request.
+            if no_head == NoHead::Incomplete {
+                send.reset(Code::RequestIncomplete);
+            }
+            core.exchanges.put(ex);
+            return;
+        }
+    };
+    drop(late);
+    // The response, or `None` for a malformed request, which is reset instead.
     let answered = match verdict {
-        Verdict::Malformed => Err(recv),
+        Verdict::Malformed => {
+            recv.stop(Code::MessageError);
+            None
+        }
         Verdict::Respond(status) => {
             // Nothing more is read, so the receive half goes now with what it holds of the
             // head: a client that gives the stream no flow-control credit holds the response
             // back for as long as it keeps the connection.
-            recv.stop_sending(Code::H3_NO_ERROR);
             drop(recv);
-            Ok((pipeline::bare(&mut ex, status), None))
+            Some((pipeline::bare(&mut ex, status), None))
         }
         Verdict::Run { length } => {
-            let answered = match request_body(&mut recv, length, &malformed).await {
+            let answered = match recv.body(length).await {
                 Ok(body) => {
+                    let body = body.map_or(RequestBody::Empty, RequestBody::H3);
                     let interim = Interim::h3(H3Interim { send: &mut send });
                     Some(pipeline::handle(&core, &snap, &mut ex, body, interim).await)
                 }
-                Err(BodyError::Malformed) => None,
-                Err(BodyError::Gone) => {
+                Err(Broken::Malformed) => None,
+                Err(broken) => {
+                    if broken == Broken::Gone {
+                        send.reset(Code::RequestIncomplete);
+                    }
                     core.exchanges.put(ex);
                     return;
                 }
             };
-            match answered.filter(|_| !malformed.get()) {
-                Some(answered) => Ok(answered),
-                None => Err(recv),
+            let answered = answered.filter(|_| !recv.is_malformed());
+            if answered.is_none() {
+                recv.stop(Code::MessageError);
             }
+            answered
         }
     };
-    let (resp, log) = match answered {
-        Ok(answered) => answered,
-        Err(mut recv) => {
-            // RFC 9114 section 4.1.2: a malformed request is a stream error of type
-            // H3_MESSAGE_ERROR, which ends both directions of the stream.
-            recv.stop_sending(Code::H3_MESSAGE_ERROR);
-            send.stop_stream(Code::H3_MESSAGE_ERROR);
-            core.exchanges.put(ex);
-            return;
-        }
+    let Some((resp, log)) = answered else {
+        // RFC 9114 section 4.1.2: a malformed request is a stream error of type
+        // H3_MESSAGE_ERROR, which ends both directions of the stream.
+        send.reset(Code::MessageError);
+        core.exchanges.put(ex);
+        return;
     };
     #[cfg(test)]
     crate::runtime::testing::observe(&core, &info);
     let status = resp.head.status;
     let mut sent = 0;
-    let stall = snap.plan.server.keep_alive;
+    let stall = server.keep_alive;
     if let Err(e) = respond(&core, &mut send, &mut ex, resp, stall, &mut sent).await {
         debug!("core {}: h3 response to {}: {e}", core.index, info.remote);
-        send.stop_stream(Code::H3_INTERNAL_ERROR);
+        send.reset(Code::InternalError);
     }
     if let Some(log) = log {
         observe::finish(&core, &snap, &ex, log, status, sent);
@@ -276,121 +287,10 @@ async fn stream(core: Rc<Core>, info: ConnInfo, resolver: Resolver, _open: OpenS
     core.exchanges.put(ex);
 }
 
-/// The request head and its stream, or the stream alone when the head has not arrived whole
-/// within the header timeout. That stream is answered 408 as h1 answers a slow head; h3 lets
-/// the response come before the request is complete (RFC 9114 section 4.1), so only the
-/// stream ends, where h1 and h2 have to give up the connection.
-async fn request_head(
-    mut resolver: Resolver,
-    timeout: std::time::Duration,
-) -> Result<(Option<http::request::Parts>, BidiStream), h3::error::StreamError> {
-    let arrived = std::future::poll_fn(|cx| resolver.poll_head(cx));
-    if tokio::time::timeout(timeout, arrived).await.is_err() {
-        return Ok((None, resolver.into_stream()));
-    }
-    let (request, stream) = resolver.resolve_request().await?;
-    Ok((Some(request.into_parts().0), stream))
-}
-
-/// What a request head amounts to.
-enum Verdict {
-    /// A request for the pipeline, with its declared content-length.
-    Run { length: Option<u64> },
-    /// A request answered with this status without being routed.
-    Respond(Status),
-    /// Malformed (RFC 9114 section 4.1.2): a stream error.
-    Malformed,
-}
-
-/// Judges the h3 head and fills the exchange's request head from it.
-fn head(ex: &mut Exchange, parts: &http::request::Parts, server: &ServerParams) -> Verdict {
-    if parts.headers.len() > usize::from(server.max_header_fields) {
-        return Verdict::Respond(Status::HEADER_FIELDS_TOO_LARGE);
-    }
-    // A CONNECT request names an authority and nothing else (RFC 9114 section 4.4).
-    if parts.method == http::Method::CONNECT
-        && (parts.uri.scheme().is_some() || parts.uri.path_and_query().is_some())
-    {
-        return Verdict::Malformed;
-    }
-    let mut length = None;
-    for (name, value) in &parts.headers {
-        // A field name is a token (RFC 9110 section 5.1), and a name that is none makes the
-        // request malformed (RFC 9114 section 10.3). `http` takes `"` in a name.
-        if !name.as_str().bytes().all(crate::msg::is_tchar) {
-            return Verdict::Malformed;
-        }
-        let value = value.as_bytes();
-        match name.as_str() {
-            // Connection-specific fields have no place in HTTP/3 (RFC 9114 section 4.2).
-            "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => {
-                return Verdict::Malformed;
-            }
-            "te" if !value.eq_ignore_ascii_case(b"trailers") => return Verdict::Malformed,
-            "content-length" => match super::parse_length(value) {
-                Some(n) if length.is_none_or(|first| first == n) => length = Some(n),
-                _ => return Verdict::Malformed,
-            },
-            _ => {}
-        }
-    }
-    // No tunnel is offered: a method not implemented (RFC 9110 section 9.1).
-    if parts.method == http::Method::CONNECT {
-        return Verdict::Respond(Status::NOT_IMPLEMENTED);
-    }
-    if ex.req.fill_from_http(parts).is_err() {
-        return Verdict::Respond(Status::BAD_REQUEST);
-    }
-    Verdict::Run { length }
-}
-
-enum BodyError {
-    /// The stream ended before the length the request declared.
-    Malformed,
-    /// The client reset the stream.
-    Gone,
-}
-
-/// Waits for the stream's first data or its end, so a request without a body reaches the
-/// origin as one (no chunked framing, replayable on a stale pooled connection).
-async fn request_body<'a>(
-    recv: &'a mut RecvStream,
-    declared: Option<u64>,
-    malformed: &'a Cell<bool>,
-) -> Result<RequestBody<'a>, BodyError> {
-    let first = next_data(recv).await.map_err(|_| BodyError::Gone)?;
-    match first {
-        None if declared.unwrap_or(0) == 0 => Ok(RequestBody::Empty),
-        None => Err(BodyError::Malformed),
-        Some(first) => Ok(RequestBody::H3(H3Body {
-            recv,
-            first: Some(first),
-            declared,
-            received: 0,
-            ended: false,
-            malformed,
-        })),
-    }
-}
-
-/// The next non-empty DATA payload, `None` at the end of the request (trailers are ignored).
-async fn next_data(recv: &mut RecvStream) -> Result<Option<Bytes>, h3::error::StreamError> {
-    loop {
-        match recv.recv_data().await? {
-            None => return Ok(None),
-            // The payload is a `Bytes` underneath, so this is a split, not a copy.
-            Some(mut data) if data.has_remaining() => {
-                return Ok(Some(data.copy_to_bytes(data.remaining())));
-            }
-            Some(_) => {}
-        }
-    }
-}
-
 /// The send half of a request stream, for the interim responses that go ahead of its final
 /// one.
 pub(crate) struct H3Interim<'a> {
-    send: &'a mut SendStream,
+    send: &'a mut Outgoing,
 }
 
 impl H3Interim<'_> {
@@ -398,67 +298,8 @@ impl H3Interim<'_> {
     /// flow control lets it. False when it did not go out: the stream is gone, or the head is
     /// larger than the client's SETTINGS_MAX_FIELD_SECTION_SIZE.
     pub async fn send(&mut self, head: &ResponseHead) -> bool {
-        let (section, size) =
-            qpack::response(head.status, |section| end_to_end(section, head, false));
-        self.send.send_field_section(section, size).await.is_ok()
-    }
-}
-
-/// The receive half of an h3 request stream that carries a body, lent to the pipeline.
-pub(crate) struct H3Body<'a> {
-    recv: &'a mut RecvStream,
-    /// Read before the pipeline ran, to tell a body from none.
-    first: Option<Bytes>,
-    /// The request's Content-Length. RFC 9114 section 4.1.2 makes a body of another length
-    /// malformed, so the data is checked against it: an origin that was promised `n` bytes
-    /// never gets more or fewer.
-    pub declared: Option<u64>,
-    received: u64,
-    ended: bool,
-    /// Set once the data breaks `declared`: the stream is then reset instead of answered.
-    malformed: &'a Cell<bool>,
-}
-
-impl H3Body<'_> {
-    /// The next piece of body data; `None` at the end.
-    pub async fn next_chunk(&mut self) -> io::Result<Option<Bytes>> {
-        let chunk = match self.first.take() {
-            Some(first) => Some(first),
-            None if self.ended => None,
-            None => next_data(self.recv).await.map_err(io::Error::other)?,
-        };
-        match chunk {
-            Some(chunk) => {
-                self.received += chunk.len() as u64;
-                if self.declared.is_some_and(|d| self.received > d) {
-                    return Err(self.malformed());
-                }
-                Ok(Some(chunk))
-            }
-            None => {
-                self.ended = true;
-                if self.declared.is_some_and(|d| self.received != d) {
-                    return Err(self.malformed());
-                }
-                Ok(None)
-            }
-        }
-    }
-
-    fn malformed(&mut self) -> io::Error {
-        self.ended = true;
-        self.malformed.set(true);
-        io::ErrorKind::InvalidData.into()
-    }
-}
-
-impl Drop for H3Body<'_> {
-    /// A response sent before the whole body was read tells the client to stop sending
-    /// (RFC 9114 section 4.1).
-    fn drop(&mut self) {
-        if !self.ended {
-            self.recv.stop_sending(Code::H3_NO_ERROR);
-        }
+        let fields = |section: &mut qpack::Section<'_>| end_to_end(section, head, false);
+        self.send.interim(head.status, fields).await.is_ok()
     }
 }
 
@@ -469,7 +310,7 @@ impl Drop for H3Body<'_> {
 /// liked.
 async fn respond(
     core: &Core,
-    send: &mut SendStream,
+    send: &mut Outgoing,
     ex: &mut Exchange,
     resp: Response,
     stall: std::time::Duration,
@@ -487,7 +328,7 @@ async fn respond(
     } else {
         body.len()
     };
-    let (section, size) = qpack::response(head.status, |section| {
+    let fields = |section: &mut qpack::Section<'_>| {
         // A response made here is dated here, whatever Date its head carries.
         end_to_end(section, &head, local);
         if let Some(length) = length {
@@ -507,14 +348,16 @@ async fn respond(
         if local {
             section.field(b"date", &*core.clock.http_date.borrow());
         }
-    });
-    ex.recycle(head);
+    };
     const STALLED: &str = "the client took nothing for the keep-alive timeout";
     let mut stalled = Deadline::default();
-    within(&mut stalled, stall, send.send_field_section(section, size))
+    // A response without a body is followed by no DATA, whatever length its head states.
+    let framed = if head_only { Some(0) } else { length };
+    within(&mut stalled, stall, send.head(head.status, fields, framed))
         .await
         .ok_or(STALLED)?
         .map_err(|e| e.to_string())?;
+    ex.recycle(head);
     if head_only {
         if let Body::Upstream(upstream) = body {
             upstream.finish(core);
@@ -522,20 +365,20 @@ async fn respond(
     } else {
         while let Some(chunk) = body.next_chunk(core).await.map_err(|e| e.to_string())? {
             let len = chunk.len() as u64;
-            within(&mut stalled, stall, send.send_data(chunk))
+            within(&mut stalled, stall, send.data(chunk))
                 .await
                 .ok_or(STALLED)?
                 .map_err(|e| e.to_string())?;
             *sent += len;
         }
     }
-    send.finish().await.map_err(|e| e.to_string())
+    send.finish().map_err(|e| e.to_string())
 }
 
 /// Awaits `work` until `stalled` passes, armed `limit` from the moment `work` first does not
-/// finish at once; `None` once it has passed. A write to a client that reads finishes at once
-/// and reads no clock. One that waits moves the deadline, a field write: the timer behind it
-/// is created by the first wait of a response and reused by the others.
+/// finish at once; `None` once it has passed. Work that finishes at once reads no clock. Work
+/// that waits moves the deadline, a field write: the timer behind it is created by the first
+/// wait and reused by the others.
 async fn within<T>(
     stalled: &mut Deadline,
     limit: std::time::Duration,
@@ -646,7 +489,8 @@ mod tests {
         let removed = crate::msg::HeaderName::new("x-removed").unwrap();
         head.fields.remove(&removed);
         let sent = |dated| {
-            let (section, _) = super::qpack::response(head.status, |section| {
+            let mut section = Vec::new();
+            super::qpack::section(&mut section, head.status, |section| {
                 super::end_to_end(section, &head, dated);
             });
             let fields = super::qpack::decoded(&section).into_iter();
@@ -780,7 +624,7 @@ mod tests {
         stop(workers, Instant::now());
         let per_request = (after - before) as f64 / f64::from(requests);
         println!(
-            "core thread allocations per h3 request (driver, quinn and h3 included): {per_request:.1}"
+            "core thread allocations per h3 request (driver and quinn included): {per_request:.1}"
         );
         assert!(
             per_request < 200.0,

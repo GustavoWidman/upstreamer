@@ -1317,7 +1317,7 @@ async fn a_request_past_the_goaway_is_reset_with_h3_request_rejected() {
         "a request opened after the GOAWAY"
     );
     let answered = in_flight.await.unwrap().expect("the request in flight");
-    // Its DATA frame, between the HEADERS frame and the reserved frame h3 ends a stream with.
+    // Its DATA frame, after the HEADERS frame.
     let data = frame(0x00, b"slow");
     assert!(
         answered.windows(data.len()).any(|bytes| bytes == data),
@@ -1377,7 +1377,7 @@ async fn an_authority_with_userinfo_is_refused_before_it_picks_a_site() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_head_of_more_fields_than_a_header_map_holds_is_refused() {
+async fn a_head_of_many_thousand_fields_is_refused_and_the_proxy_goes_on() {
     let port = reserve_udp();
     let routes = json!([{ "respond": { "body": "routed" } }]);
     let _proxy = Proxy::start_with(
@@ -1386,8 +1386,8 @@ async fn a_head_of_more_fields_than_a_header_map_holds_is_refused() {
     );
     let (_endpoint, quic) = quic(port.addr).await;
     let (mut send, mut recv) = quic.open_bi().await.unwrap();
-    // 25,000 fields of 36 bytes each (RFC 9114 section 4.2.2) fit within 1 MiB, and are more
-    // than the 24,576 entries an http::HeaderMap holds.
+    // 25,000 fields of 36 bytes each (RFC 9114 section 4.2.2) fit within 1 MiB, the size a
+    // head may have here, and are more than `limits.maxHeaderFields` lets one hold.
     let authority = format!("{HOST}:{}", port.addr.port());
     let head = frame(0x01, &get_section(&authority, 25_000));
     send.write_all(&head).await.unwrap();
@@ -1397,9 +1397,8 @@ async fn a_head_of_more_fields_than_a_header_map_holds_is_refused() {
         .expect("the stream ends")
         .unwrap_or_default();
     let heads = headers_frames(&response);
-    // "431", Huffman-coded as h3 codes every string of its own responses (RFC 7541
-    // appendix B).
-    let status_431 = [0x69, 0x90, 0xff];
+    // "431" as it is: the Huffman code (RFC 7541 appendix B) takes three bytes as well.
+    let status_431 = *b"431";
     assert!(
         heads
             .first()
@@ -1508,9 +1507,8 @@ async fn a_head_frame_longer_than_max_head_bytes_draws_431_before_its_payload() 
         .expect("answered without waiting for the field section")
         .unwrap_or_default();
     let heads = headers_frames(&response);
-    // "431", Huffman-coded as h3 codes every string of its own responses (RFC 7541
-    // appendix B).
-    let status_431 = [0x69, 0x90, 0xff];
+    // "431" as it is: the Huffman code (RFC 7541 appendix B) takes three bytes as well.
+    let status_431 = *b"431";
     assert!(
         heads
             .first()
