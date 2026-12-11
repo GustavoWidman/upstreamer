@@ -433,9 +433,10 @@ impl Pebble {
     /// Validates on the proxy's `http` and `https` ports and issues certificates valid for
     /// `validity` seconds. `None` when pebble is not installed.
     ///
-    /// Both programs bind ports chosen a moment before they start, and another program can
-    /// take one in between: pebble then exits, and pebble-challtestsrv goes on without that
-    /// listener. Both say "address already in use", and both start again on fresh ports.
+    /// Both programs bind ports chosen a moment before they start, and another program, or a
+    /// [`Reserved`] port of a test alongside, can take one in between: pebble then exits, and
+    /// pebble-challtestsrv goes on without that listener. Both say "address already in use",
+    /// and both start again on fresh ports.
     fn start(http: SocketAddr, https: SocketAddr, validity: u64) -> Option<Pebble> {
         let Some(bin) = pebble_bin() else {
             eprintln!("skipped: no pebble and pebble-challtestsrv in $PEBBLE or on PATH");
