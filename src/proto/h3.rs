@@ -646,7 +646,7 @@ mod tests {
             let (section, _) = super::qpack::response(head.status, |section| {
                 super::end_to_end(section, &head, dated);
             });
-            let fields = super::qpack::decode(&section).into_iter();
+            let fields = super::qpack::decoded(&section).into_iter();
             fields
                 .map(|(name, value)| {
                     let field = [name, value].map(|bytes| String::from_utf8(bytes).unwrap());
