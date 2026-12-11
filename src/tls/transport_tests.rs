@@ -627,6 +627,110 @@ fn client_close_notify_ends_the_stream() {
 
 /// One exchange, so the client has read the session ticket: a socket closed with unread bytes
 /// sends RST, not FIN.
+/// A stream exported with opened bytes not taken, a whole and a partial record received, and
+/// a record not flushed, then continued by an imported stream on a duplicate of its socket.
+fn continue_exported(suite: SupportedCipherSuite) {
+    use crate::net::TlsStream;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let config = server(&store());
+    let tls13 = suite.version() == &rustls::version::TLS13;
+    let ((), got) = run(
+        move |addr| {
+            let mut tls = Client::with(&[], Some(suite)).connect(addr, "a.test");
+            let one = sealed_record(&mut tls, b"first record");
+            let two = sealed_record(&mut tls, b"second");
+            let three = sealed_record(&mut tls, b"third, split");
+            let mut early = [one, two, three[..10].to_vec()].concat();
+            tls.sock.write_all(&early).unwrap();
+            let mut got = vec![0u8; 6];
+            tls.read_exact(&mut got).unwrap();
+            tls.sock.write_all(&three[10..]).unwrap();
+            for round in 0..3u8 {
+                if tls13 {
+                    tls.conn.refresh_traffic_keys().unwrap();
+                }
+                tls.write_all(&[round; 5]).unwrap();
+                early.resize(4, 0);
+                tls.read_exact(&mut early).unwrap();
+                got.extend_from_slice(&early);
+            }
+            assert_eq!(
+                tls.read(&mut [0u8; 1]).unwrap(),
+                0,
+                "close_notify, then FIN"
+            );
+            got
+        },
+        async move |sock| {
+            let (mut io, _) = accepted(sock, config).await;
+            let mut first = [0u8; 5];
+            io.read_exact(&mut first).await.unwrap();
+            assert_eq!(&first, b"first");
+            io.write_all(b"queued").await.unwrap();
+            let Transport::Tls(mut tls) = io else {
+                panic!("userspace TLS");
+            };
+            let fd = tls.sock.fd().try_clone_to_owned().unwrap();
+            let mut opened = BytesMut::new();
+            let state = tls.export(&mut opened).unwrap();
+            assert_eq!(&opened[..], b" record");
+            assert!(!state.tx.is_empty(), "the record that was being filled");
+            let moved = TlsStream::import(Socket::from_fd(fd).unwrap(), &state).unwrap();
+            // Dropped, not closed: no close_notify and no FIN reach the client.
+            drop(tls);
+            let mut io = Transport::Tls(Box::new(moved));
+            io.flush().await.unwrap();
+            let mut rest = [0u8; 18];
+            io.read_exact(&mut rest).await.unwrap();
+            assert_eq!(&rest, b"secondthird, split");
+            for round in 0..3u8 {
+                let mut request = [0u8; 5];
+                io.read_exact(&mut request).await.unwrap();
+                assert_eq!(request, [round; 5]);
+                io.write_all(&[b'a' + round; 4]).await.unwrap();
+                io.flush().await.unwrap();
+            }
+            io.close().await;
+        },
+    );
+    assert_eq!(got, b"queuedaaaabbbbcccc", "{suite:?}");
+}
+
+#[test]
+fn an_exported_stream_continues_with_what_was_in_flight_tls13() {
+    continue_exported(suites::TLS13_AES_128_GCM_SHA256);
+    continue_exported(suites::TLS13_AES_256_GCM_SHA384);
+    continue_exported(suites::TLS13_CHACHA20_POLY1305_SHA256);
+}
+
+#[test]
+fn an_exported_stream_continues_with_what_was_in_flight_tls12() {
+    continue_exported(suites::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256);
+    continue_exported(suites::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384);
+    continue_exported(suites::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256);
+}
+
+#[test]
+fn a_stream_that_is_ending_is_not_exported() {
+    let config = server(&store());
+    run(
+        |addr| {
+            let mut tls = Client::new(&[]).connect(addr, "a.test");
+            tls.conn.send_close_notify();
+            tls.conn.complete_io(&mut tls.sock).unwrap();
+            let _ = tls.read_to_end(&mut Vec::new());
+        },
+        async |sock| {
+            let (mut io, _) = accepted(sock, config).await;
+            assert_eq!(io.read(&mut BytesMut::new()).await.unwrap(), 0);
+            let Transport::Tls(mut tls) = io else {
+                panic!("userspace TLS");
+            };
+            assert!(tls.export(&mut BytesMut::new()).is_none());
+        },
+    );
+}
+
 fn round_trip(tls: &mut StreamOwned<ClientConnection, TcpStream>) {
     tls.write_all(b"?").unwrap();
     tls.read_exact(&mut [0u8; 1]).unwrap();

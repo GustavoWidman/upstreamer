@@ -11,7 +11,7 @@ pub(crate) mod listen;
 pub(crate) mod quic;
 
 use crate::proxy::timer::Deadline;
-use crate::tls::record::{MAX_RECORD, Opened, Session, record_len};
+use crate::tls::record::{self, MAX_RECORD, Opened, Session, record_len};
 use buf::BufPool;
 use bytes::{Buf, BytesMut};
 use std::future::poll_fn;
@@ -447,7 +447,62 @@ pub(crate) struct TlsStream {
     closing: bool,
 }
 
+/// A [`TlsStream`] without its socket, as plain data: its session and the records in flight.
+#[derive(Debug)]
+pub(crate) struct TlsState<'a> {
+    pub session: record::State,
+    /// Sealed records received and not opened, the last one possibly partial.
+    pub rx: &'a [u8],
+    /// Sealed records not written, the first one possibly from its middle.
+    pub tx: &'a [u8],
+}
+
 impl TlsStream {
+    /// The stream as plain data, for whoever goes on with the connection on this socket, once
+    /// the bytes already opened are appended to `opened`: they were read. `None` for a stream
+    /// that is ending. The state describes the stream until its next read or write.
+    pub fn export(&mut self, opened: &mut BytesMut) -> Option<TlsState<'_>> {
+        if self.closing || self.peer_closed {
+            return None;
+        }
+        self.seal_filling().ok()?;
+        if self.plain > 0 {
+            let rx = self.rx.as_mut().expect("opened bytes live in rx");
+            opened.extend_from_slice(&rx[..self.plain]);
+            rx.advance(self.plain + self.trailer);
+            (self.plain, self.trailer) = (0, 0);
+            self.release_rx();
+        }
+        Some(TlsState {
+            session: self.session.export(),
+            rx: self.rx.as_deref().unwrap_or_default(),
+            tx: self.tx.as_deref().unwrap_or_default(),
+        })
+    }
+
+    /// The stream `state` describes, on `sock`: the socket it was exported on.
+    pub fn import(sock: Socket, state: &TlsState<'_>) -> Result<TlsStream, rustls::Error> {
+        let session = Session::import(&state.session)?;
+        let held = |bytes: &[u8]| {
+            (!bytes.is_empty()).then(|| {
+                let mut buf = take_ciphertext();
+                buf.extend_from_slice(bytes);
+                buf
+            })
+        };
+        Ok(TlsStream {
+            sock,
+            session,
+            rx: held(state.rx),
+            plain: 0,
+            trailer: 0,
+            peer_closed: false,
+            tx: held(state.tx),
+            filling: None,
+            closing: false,
+        })
+    }
+
     /// `rx` holds whatever arrived after the handshake's last record, `tx` the records the
     /// handshake left to send, which go out with the first write.
     pub fn new(sock: Socket, session: Session, rx: BytesMut, tx: BytesMut) -> TlsStream {
