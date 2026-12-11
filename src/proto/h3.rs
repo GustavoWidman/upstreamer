@@ -395,8 +395,9 @@ async fn respond(
         }
     } else {
         // quinn holds what it is given until the client acknowledges it.
+        let mut own = None;
         while let Some(chunk) = body
-            .next_kept_chunk(core)
+            .next_kept_chunk(core, &mut own)
             .await
             .map_err(|e| e.to_string())?
         {
@@ -580,7 +581,7 @@ mod tests {
     /// An h3 client connection from a UDP socket of its own.
     struct Client {
         send: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
-        _endpoint: quinn::Endpoint,
+        endpoint: quinn::Endpoint,
     }
 
     impl Client {
@@ -595,10 +596,13 @@ mod tests {
                 .await
                 .unwrap();
             tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
-            Client {
-                send,
-                _endpoint: endpoint,
-            }
+            Client { send, endpoint }
+        }
+
+        /// Closes the connection, and waits until the server has its CONNECTION_CLOSE.
+        async fn close(self) {
+            self.endpoint.close(0u32.into(), b"");
+            self.endpoint.wait_idle().await;
         }
 
         async fn get(&mut self) -> (u16, Vec<u8>) {
@@ -707,6 +711,87 @@ mod tests {
         assert!(
             per_request < 8 << 10,
             "{per_request} bytes allocated per proxied h3 response of 1 KiB"
+        );
+    }
+
+    /// A proxied body of 1 MiB goes to quinn in buffers lent from the core's lending pool,
+    /// which come back as the client acknowledges them: the core allocates a fraction of the
+    /// body per response, not a copy of it or a buffer per chunk, and once the connection is
+    /// gone no buffer is still lent. The same holds for a chunked body, whose chunk syntax
+    /// left after a lent piece moves to the next buffer.
+    #[test]
+    fn a_long_proxied_body_is_lent_and_every_buffer_comes_back() {
+        const LEN: usize = 1 << 20;
+        static DECLARED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        static CHUNKED: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+        let declared = DECLARED.get_or_init(|| {
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {LEN}\r\n\r\n");
+            [head.as_bytes(), &vec![b'x'; LEN]].concat()
+        });
+        let chunked = CHUNKED.get_or_init(|| {
+            let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            // Chunks of 100,000 bytes and the rest, so chunk lines land anywhere in a read.
+            let mut left = LEN;
+            while left > 0 {
+                let n = left.min(100_000);
+                response.extend_from_slice(format!("{n:x}\r\n").as_bytes());
+                response.extend_from_slice(&vec![b'x'; n]);
+                response.extend_from_slice(b"\r\n");
+                left -= n;
+            }
+            response.extend_from_slice(b"0\r\n\r\n");
+            response
+        });
+        for (framing, response) in [("declared", declared), ("chunked", chunked)] {
+            lent_and_given_back(framing, response, LEN);
+        }
+    }
+
+    fn lent_and_given_back(framing: &str, response: &'static [u8], len: usize) {
+        let origin = crate::runtime::testing::origin(response);
+        let addr = free_addr();
+        let route = serde_json::json!({ "proxy": format!("http://{origin}") });
+        let workers = spawn_workers(&[allowed_cpus()[0]], site(addr, true, route)).unwrap();
+        let requests = 20;
+        let (before, after, lent) = client_runtime().block_on(async {
+            let mut client = Client::connect(addr).await;
+            for _ in 0..5 {
+                client.get().await;
+            }
+            let before = served(addr.port(), 0);
+            for _ in 0..requests {
+                let (status, body) = client.get().await;
+                assert_eq!((status, body.len()), (200, len), "{framing}");
+                assert!(body.iter().all(|&b| b == b'x'), "{framing}");
+            }
+            let after = served(addr.port(), 0);
+            client.close().await;
+            // Each request on a new connection records what the core has lent by then.
+            let mut client = Client::connect(addr).await;
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                client.get().await;
+                let lent = served(addr.port(), 0).lent;
+                if lent == 0 || Instant::now() > deadline {
+                    break (before, after, lent);
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        });
+        stop(workers, Instant::now());
+        let allocations = (after.allocations - before.allocations) / requests;
+        let bytes = (after.allocated_bytes - before.allocated_bytes) / requests;
+        println!(
+            "core thread per proxied h3 response of 1 MiB, {framing}: {allocations} allocations, \
+             {bytes} bytes"
+        );
+        assert!(
+            bytes < len as u64 / 4,
+            "{framing}: {bytes} bytes allocated per proxied h3 response of 1 MiB"
+        );
+        assert_eq!(
+            lent, 0,
+            "{framing}: buffers still lent once the connection is gone"
         );
     }
 

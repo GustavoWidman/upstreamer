@@ -1285,6 +1285,8 @@ pub(crate) mod testing {
         pub allocated_bytes: u64,
         /// Access log writes the core had made by then.
         pub log_writes: u64,
+        /// Buffers the core's thread had lent out and not had back by then.
+        pub lent: usize,
     }
 
     /// By listening port and core index, for the life of the test process. [`free_addr`]
@@ -1297,6 +1299,7 @@ pub(crate) mod testing {
         let allocations = thread_allocations();
         let allocated_bytes = thread_allocated_bytes();
         let log_writes = core.access.writes();
+        let lent = crate::net::buf::lent_out();
         let mut all = SERVED.lock().unwrap();
         let key = (info.local_port, core.index);
         match all.iter_mut().find(|(port, core, _)| (*port, *core) == key) {
@@ -1305,6 +1308,7 @@ pub(crate) mod testing {
                 served.allocations = allocations;
                 served.allocated_bytes = allocated_bytes;
                 served.log_writes = log_writes;
+                served.lent = lent;
             }
             None => all.push((
                 key.0,
@@ -1314,6 +1318,7 @@ pub(crate) mod testing {
                     allocations,
                     allocated_bytes,
                     log_writes,
+                    lent,
                 },
             )),
         }

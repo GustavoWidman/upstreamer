@@ -370,15 +370,9 @@ pub(crate) fn take_data(
     })
 }
 
-/// [`take_data`] for a reader that keeps the data: a copy of it, and `buf` is advanced past
-/// the body bytes at its front, so it keeps its allocation to itself.
-pub(crate) fn copy_data(
-    track: &mut Tracker,
-    buf: &mut BytesMut,
-) -> Result<Option<Bytes>, ParseError> {
-    let mut data: SmallVec<[Range<usize>; 4]> = SmallVec::new();
-    let taken = track.decode(buf, &mut data)?;
-    let copy = match data.as_slice() {
+/// A copy of the `data` ranges of `buf`, joined; `None` for no range.
+pub(crate) fn copy_data(buf: &[u8], data: &[Range<usize>]) -> Option<Bytes> {
+    match data {
         [] => None,
         [one] => Some(Bytes::copy_from_slice(&buf[one.clone()])),
         ranges => {
@@ -388,9 +382,7 @@ pub(crate) fn copy_data(
             }
             Some(joined.freeze())
         }
-    };
-    buf.advance(taken);
-    Ok(copy)
+    }
 }
 
 /// The end of a chunked body without trailers.

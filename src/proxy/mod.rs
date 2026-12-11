@@ -38,6 +38,7 @@ use crate::exchange::{Exchange, Proto};
 use crate::exchange::{Refused, RefusedBy};
 use crate::interim::{self, Interim};
 use crate::msg::{Known, Method, ResponseHead, Status, Version};
+use crate::net::buf::{Lender, SMALL};
 use crate::net::{Socket, Transport};
 use crate::pipeline::Response;
 use crate::plan::{OriginAddr, OriginId, PoolId, ProxyPlan, Target};
@@ -54,9 +55,20 @@ use smallvec::SmallVec;
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::ops::Range;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 use timer::Deadline;
+
+/// The shortest chunk of an origin's body [`UpstreamBody::next_kept`] lends with its buffer
+/// rather than copies: a quarter of the buffer, so a lent buffer holds at most four times the
+/// bytes it carries for as long as the writer keeps them.
+const LEND: usize = SMALL;
+
+/// The most pieces [`UpstreamBody::next_kept`] lends a buffer's data in. Each piece is a
+/// write of its own, and on HTTP/3 a DATA frame of its own when the body's length is not
+/// known: a read of many small chunks is cheaper joined in a copy.
+const LEND_PIECES: usize = 4;
 
 /// Field slots of the head parser: a response may carry as many fields as it can take.
 const MAX_RESPONSE_FIELDS: u16 = 256;
@@ -69,9 +81,6 @@ pub(crate) struct UpstreamBody {
     /// The origin allows reuse (no `Connection: close`, HTTP/1.1, framing not EOF) and got
     /// the whole request.
     pub reusable: bool,
-    /// The large buffer [`UpstreamBody::next_kept`] reads a long body into once the bytes
-    /// that came with the head are used up.
-    pub own: Option<BytesMut>,
 }
 
 impl UpstreamBody {
@@ -86,13 +95,9 @@ impl UpstreamBody {
             mut conn,
             track,
             reusable,
-            own,
         } = self;
-        let leftover = !conn.buf.is_empty() || own.as_ref().is_some_and(|own| !own.is_empty());
+        let leftover = !conn.buf.is_empty();
         core.bufs.put(std::mem::take(&mut conn.buf));
-        if let Some(own) = own {
-            core.bufs.put(own);
-        }
         if !reusable || !track.ended() || leftover {
             return;
         }
@@ -119,33 +124,63 @@ impl UpstreamBody {
     }
 
     /// [`UpstreamBody::next_chunk`] for a writer that keeps each chunk after the write, as
-    /// quinn keeps stream data until the client acknowledges it. Each chunk is a copy: a
-    /// slice would keep the buffer it was read into from going back to the pool. Once the
-    /// bytes that came with the head are used up, a body with more than a small buffer's
-    /// worth left is read into a large buffer of its own, so it takes a quarter of the reads,
-    /// and the connection's buffer goes back to the pool.
-    pub async fn next_kept(&mut self, core: &Core) -> io::Result<Option<Bytes>> {
-        let UpstreamBody {
-            conn, track, own, ..
-        } = self;
+    /// quinn keeps stream data until the client acknowledges it. A chunk must not be a slice
+    /// of a buffer that later reads go into: it would keep that buffer from the pool for as
+    /// long, and the next read would allocate another.
+    ///
+    /// The bytes that came with the head are copied out of the connection's buffer. Then a
+    /// body with more than a small buffer's worth left is read into buffers of its own
+    /// ([`Lender`]), and the connection's buffer goes back to the pool. Data of at least
+    /// [`LEND`] bytes in a read, in at most [`LEND_PIECES`] pieces (chunks of a chunked body),
+    /// is lent with the buffer it was read into, a piece per call, and the buffer comes back
+    /// to the pool once the writer drops them all; less is copied, and the buffer reads on.
+    /// `own` holds those buffers from one call to the next: the caller's, so that a body
+    /// forwarded any other way does not carry it. Bytes left in it at the end of the body make
+    /// the connection unfit for reuse, as bytes left in its own buffer do.
+    pub async fn next_kept(
+        &mut self,
+        core: &Core,
+        own: &mut Option<Lender>,
+    ) -> io::Result<Option<Bytes>> {
+        if let Some(piece) = own.as_mut().and_then(Lender::next_lent) {
+            return Ok(Some(piece));
+        }
+        let UpstreamBody { conn, track, .. } = self;
+        let mut data: SmallVec<[Range<usize>; 4]> = SmallVec::new();
         loop {
-            let buf = own.as_mut().unwrap_or(&mut conn.buf);
-            let data = relay::copy_data(track, buf)
+            let buf = own.as_mut().map_or(&mut conn.buf, Lender::buf);
+            data.clear();
+            let taken = track
+                .decode(buf, &mut data)
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
-            if data.is_some() || track.ended() {
-                return Ok(data);
+            let lend =
+                data.len() <= LEND_PIECES && data.iter().map(Range::len).sum::<usize>() >= LEND;
+            let chunk = match own.as_mut() {
+                Some(lender) if lend => {
+                    lender.lend(&data, taken);
+                    lender.next_lent()
+                }
+                _ => {
+                    let buf = own.as_mut().map_or(&mut conn.buf, Lender::buf);
+                    let chunk = relay::copy_data(buf, &data);
+                    buf.advance(taken);
+                    chunk
+                }
+            };
+            if chunk.is_some() {
+                return Ok(chunk);
             }
-            if own.is_none()
-                && track
-                    .remaining()
-                    .is_none_or(|left| left > crate::net::buf::SMALL as u64)
-            {
-                let mut large = core.bufs.take_large();
-                large.extend_from_slice(&conn.buf);
+            if track.ended() {
+                if let Some(mut own) = own.take() {
+                    self.reusable &= own.buf().is_empty();
+                }
+                return Ok(None);
+            }
+            if own.is_none() && track.remaining().is_none_or(|left| left > SMALL as u64) {
+                *own = Some(Lender::new(&conn.buf));
                 core.bufs.put(std::mem::take(&mut conn.buf));
-                *own = Some(large);
             }
-            let buf = own.as_mut().unwrap_or(&mut conn.buf);
+            let buf = own.as_mut().map_or(&mut conn.buf, Lender::buf);
             if conn.io.read(buf).await? == 0 && !track.close() {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
@@ -570,7 +605,6 @@ async fn attempt(
         conn,
         track: Tracker::new(framing),
         reusable: keep_alive && sent == Sent::All,
-        own: None,
     };
     let body = if body.track.ended() {
         body.finish(core);
