@@ -287,6 +287,9 @@ impl Runtime for CoreRuntime {
 struct CoreSocket {
     io: tokio::net::UdpSocket,
     state: UdpSocketState,
+    /// After an isolated datagram, prepare fewer message headers for recvmmsg.
+    /// Any larger receive restores the full batch on the next call.
+    isolated: AtomicBool,
     steer: Option<Steer>,
 }
 
@@ -310,8 +313,17 @@ impl CoreSocket {
         Ok(Self {
             state: UdpSocketState::new((&socket).into())?,
             io: tokio::net::UdpSocket::from_std(socket)?,
+            isolated: AtomicBool::new(false),
             steer,
         })
+    }
+
+    fn batch_size(&self) -> usize {
+        if SHORT_BATCH_EMPTIES_QUEUE && self.isolated.load(Ordering::Relaxed) {
+            BATCH_SIZE.min(4)
+        } else {
+            BATCH_SIZE
+        }
     }
 
     /// Gives up the socket's read readiness after a receive that emptied its queue. The
@@ -366,14 +378,18 @@ impl AsyncUdpSocket for CoreSocket {
                     _ => Poll::Pending,
                 };
             }
+            let room = bufs.len().min(self.batch_size());
             let received = self.io.try_io(Interest::READABLE, || {
-                self.state.recv((&self.io).into(), bufs, meta)
+                self.state.recv((&self.io).into(), &mut bufs[..room], meta)
             });
             let Ok(received) = received else {
                 continue;
             };
-            if SHORT_BATCH_EMPTIES_QUEUE && received < bufs.len().min(BATCH_SIZE) {
-                self.drained();
+            if SHORT_BATCH_EMPTIES_QUEUE {
+                self.isolated.store(received == 1, Ordering::Relaxed);
+                if received < room {
+                    self.drained();
+                }
             }
             let ours = match &self.steer {
                 Some(steer) => steer.sort(bufs, meta, received),
@@ -620,12 +636,18 @@ mod tests {
             let mut received = 0;
             while received < burst {
                 socket.io.readable().await.unwrap();
+                let room = socket.batch_size();
                 let Poll::Ready((filled, datagrams)) = batch(&socket, &mut cx) else {
                     continue;
                 };
                 received += datagrams.len();
                 let readable = socket.io.try_io(Interest::READABLE, || Ok(())).is_ok();
-                assert_eq!(readable, filled == BATCH_SIZE, "a burst of {burst}");
+                assert_eq!(readable, filled == room, "a burst of {burst}");
+                if filled == 1 {
+                    assert!(socket.batch_size() < BATCH_SIZE);
+                } else {
+                    assert_eq!(socket.batch_size(), BATCH_SIZE);
+                }
             }
             if socket.io.try_io(Interest::READABLE, || Ok(())).is_ok() {
                 assert!(batch(&socket, &mut cx).is_pending(), "the queue is empty");
