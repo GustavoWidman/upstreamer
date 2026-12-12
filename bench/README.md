@@ -29,6 +29,10 @@ Results go to `--out` (default `$BENCH_OUT`, else `./bench-results`).
 | `nix run .#bench -- run --paths lan,inet --scenarios h1-tls,h3` | The same matrix over emulated network paths (see [Network paths](#network-paths)), one after the other. |
 | `nix run .#bench -- netcheck` | Builds each emulated path and proves it does what it claims: see [netcheck](#netcheck). |
 | `nix run .#bench -- client --servers upstreamer,nginx --paths lan,inet --ladder 1000x6` | Replays a browser-shaped trace open loop with bench/client and climbs the offered rate until a server stops sustaining it: see [Open-loop client](#open-loop-client). |
+| `nix run .#bench -- calibrate --profile fleet` | Measures bench/client's own ceiling against its sink on each mix cell and writes the cell's ladder to `bench/ladders.json`: see [Mix cells](#mix-cells). |
+| `nix run .#bench -- mix --profile fleet` | Every server climbs every mix cell's ladder, three interleaved repetitions. |
+| `nix run .#bench -- full --plan` | The whole benchmark in one command: netcheck, calibration where a ladder is missing, the mix cells, the micro-scenarios on `lan` and idle-tls. `--plan` prints the runs and their time; `--deadline 06:30` starts nothing that could end later. See [The full run](#the-full-run). |
+| `nix run .#bench -- report --label full --markdown docs/benchmarks.md` | Writes the benchmarks page from a run's results. |
 
 `--scenarios` takes `all`, `core` (the scenarios without proxy features),
 `features` (the feature scenarios and `h1-hdr`, their keyed reference), or a
@@ -395,6 +399,104 @@ a server run is meaningful up to it.
   is charged to no cgroup, so it is missing from the proxy's CPU per request
   over TCP and not over QUIC, whose servers send from their own processes;
   `usage.loadgen.softirq_frac` in each record shows how much of it there was.
+
+## Mix cells
+
+A mix cell is one protocol (HTTP/1.1 over TLS, HTTP/2, HTTP/3) over one path
+(`lan`, `inet`, `inet-tail`), replaying the trace of [The trace](#the-trace).
+Each cell has a ladder: six offered rates, each twice the one before, on the
+grid 1000 · 2^k req/s. Every server climbs the same ladder, so the rungs every
+server sustains are equal offered loads and compare directly.
+
+`bench calibrate` sets the ladders. For each cell, in each of three
+repetitions, it climbs the grid from `--from` (default 1000) with the client
+against its own sink (`direct`) until a rate is not sustained. The ladder's top
+is the highest rate sustained in every repetition, and the five rungs below
+halve down from it. `bench/ladders.json` keeps the ladders by profile, path and
+protocol, with the evidence: the session, the client's version, every climb and
+what stopped it. A server that sustains the top rung has a capacity of at least
+that rate, and the report says so ("≥").
+
+`bench mix` starts each server once per cell and repetition and climbs without
+restarting it: 2 s to settle and 8 s measured per rung, stopping after the
+first rung not sustained. A rung is sustained when at least 95% of its offered
+requests completed in the window, none failed, the request p99 stayed at or
+under 1 s, and no `loadgen_*` flag was raised. The repetitions run outside the
+server loop, every server once per repetition in an order rotated by one,
+behind the quiet gate. A climb that `foreign_load`, `steal`, `packet_drops` or
+`netem_overdrop` disturbed runs again (`--retries`, default 2); every attempt
+stays in the session's `mix.jsonl`. A cell without a ladder makes `mix` refuse
+and print the `calibrate` command that writes it; `--rates 500,1000` replaces
+the ladders with explicit rates.
+
+Each rung's record is a client run's (see [Runs](#runs)) plus the climb, the
+rung, the ladder and the quiet gate's wait: proxy CPU µs per request, every
+role's idle and softirq fractions, p50, p99 and p99.9 per request and per
+session, errors, the proxy's peak cgroup memory and PSS over the window, and
+the network counters.
+
+The report, per cell, takes the last clean climb of each server in each
+repetition, and gives medians over repetitions with their range:
+
+- proxy CPU per request and latency at the rungs every server with a capacity
+  sustained (equal load);
+- capacity: the median repetition's highest sustained rung, with "≥" at the
+  ladder's top, and "< " the first rung for a server that did not sustain its
+  first rung;
+- peak memory and PSS at every rung each server sustained.
+
+## The full run
+
+`bench full` runs the whole benchmark: netcheck of each path, calibration of
+the cells without a ladder, the mix cells, then the micro-scenarios closed
+loop on `lan` with three repetitions and idle-tls on `lan`, and writes the
+report. `--micro-paths loopback` runs the micro-scenarios on loopback instead,
+for tables comparable with earlier results. `bench run` keeps its own defaults.
+
+`--plan` prints every run and the estimated time without running anything. On
+the `fleet` profile with every server, before calibration:
+
+| step | runs | expected | worst |
+|---|---:|---:|---:|
+| netcheck | 3 | 0.07 h | 0.07 h |
+| calibration | 27 | 0.89 h | 2.02 h |
+| mix ladders | 252 | 4.83 h | 9.66 h |
+| micro-scenarios, closed loop | 426 | 2.48 h | 2.48 h |
+| idle-tls | 33 | 0.37 h | 0.37 h |
+| re-queued runs (up to 10%) | | 0.86 h | 1.46 h |
+| **total** | 741 | **9.51 h** | **16.07 h** |
+
+The mix estimate assumes every climb reaches the top rung; the worst case adds
+the client's full drain to each rung. That is more than one night, so the run
+takes a deadline: `--deadline 06:30` (the next time the host clock reads it)
+or `--deadline 2027-01-10T06:30` starts no run whose worst case could end after
+it, and closes the session cleanly. Run the same command again with the same
+`--out` and `--label` and it resumes: climbs and runs that finished clean are
+skipped, the rest run.
+
+On the bench host:
+
+    nix run .#bench -- full --plan
+    nix run .#bench -- full --deadline 06:30
+    nix run .#bench -- report --label full --markdown docs/benchmarks.md
+
+`report --markdown` writes the benchmarks page; `--summary FILE` builds it from
+a stored summary JSON, and `--loopback-summary FILE` adds an earlier loopback
+run's closed-loop tables as a historical section.
+
+### Decisions
+
+- Paths: `lan`, `inet` and `inet-tail`, and no mobile profile: no recent
+  published split between fixed and mobile round trips was found.
+- Loss is Bernoulli, each packet on its own.
+- Slow readers are optional and off.
+- HTTP/3 uses HTTP/2's requests per connection; none is published for it.
+- 40% of sessions resume TLS or QUIC; none sends early data.
+- Sustained: 95% of offered completed, no error, no `loadgen_*` flag, request
+  p99 at most 1 s.
+- Micro-scenarios run on `lan` with three repetitions; loopback results stay as
+  a historical table.
+- The client's libraries are BoringSSL, the `h2` crate and quiche.
 
 ## Scenarios
 
