@@ -7,10 +7,13 @@
 //!                     [--warmup S] [--drain S] [--cpus 1,2,3 | --threads N]
 //!                     [--sources A.B.C.D-E | --sources A,B,...] [--max-sessions N]
 //!                     [--lag-limit-us N] [--stall-us N] --out RESULT.json
+//! bench-client sink   --listen ADDR:PORT --cert PEM --key PEM [--threads N]
 //! ```
 //!
 //! `trace` draws a trace from a seed and the inputs (trace.rs); `replay` sends it open loop to
-//! a server and writes the result as JSON (replay.rs).
+//! a server and writes the result as JSON (replay.rs); `sink` answers `/bytes/<n>` over
+//! HTTP/1.1 and HTTP/2 on TLS and over HTTP/3 on QUIC, the far end of a `direct` run that
+//! measures the client's own ceiling (sink.rs).
 
 mod dist;
 mod h1;
@@ -18,6 +21,7 @@ mod h2c;
 mod h3;
 mod headers;
 mod replay;
+mod sink;
 mod stall;
 mod stats;
 mod sys;
@@ -204,12 +208,34 @@ fn cmd_replay(args: &[String]) {
     );
 }
 
+fn cmd_sink(args: &[String]) {
+    let f = flags(args, &["listen", "cert", "key", "threads", "cpus"]);
+    let listen: SocketAddr = need(&f, "listen");
+    let cpus = f.get("cpus").map(|c| cpus(c)).unwrap_or_default();
+    let threads = if cpus.is_empty() {
+        get(&f, "threads")
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    } else {
+        cpus.len()
+    };
+    sink::run(
+        listen,
+        need::<PathBuf>(&f, "cert"),
+        need::<PathBuf>(&f, "key"),
+        threads.max(1),
+        cpus,
+    );
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("inputs") => print!("{}", trace::DEFAULT_INPUTS),
         Some("trace") => cmd_trace(&args[1..]),
         Some("replay") => cmd_replay(&args[1..]),
-        _ => die("usage: bench-client inputs | trace ... | replay ... (see the source's header)"),
+        Some("sink") => cmd_sink(&args[1..]),
+        _ => die(
+            "usage: bench-client inputs | trace ... | replay ... | sink ... (see the source's header)",
+        ),
     }
 }
