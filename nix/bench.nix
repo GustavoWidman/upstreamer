@@ -205,6 +205,14 @@
         bench-net = net;
       };
 
+      # The harness's unit tests (bench/harness/tests): ladder and deadline arithmetic, the
+      # sustained rule, the report's equal-load rungs and censoring, and the benchmarks page.
+      checks.bench-harness = pkgs.runCommand "bench-harness-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+        cd ${harness}
+        python3 -B -m unittest discover -s harness/tests -t . -v
+        touch $out
+      '';
+
       apps.bench = {
         type = "app";
         program = lib.getExe bench;

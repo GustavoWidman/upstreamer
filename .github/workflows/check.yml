@@ -134,7 +134,7 @@ jobs:
             system: x86_64-linux
             builds: vm-bench-client
             kvm: true
-            checks: vm-bench-client
+            checks: vm-bench-client bench-harness
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/nix
