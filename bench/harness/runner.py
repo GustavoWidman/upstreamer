@@ -10,13 +10,13 @@ import socket
 import subprocess
 import threading
 import time
-import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import loadgen, upstreamer
 from . import topology as t
+from .network import LOOPBACK, Network, PathProfile, open_network
 from .procs import (
     CpuSnapshot,
     MemorySampler,
@@ -40,7 +40,9 @@ QUIET_WAIT_MAX_S = 3600
 # Flags that say the host, not the server, moved the number: such runs are
 # invalid and re-queued at the end of the matrix.
 NOISE = frozenset({"foreign_load", "steal"})
-INVALID = frozenset({"errors", "work_mismatch", "loadgen_saturated", "loadgen_failed"}) | NOISE
+# The emulated network lost packets the path profile did not ask for (network.py).
+NETWORK = frozenset({"packet_drops", "netem_overdrop"})
+INVALID = frozenset({"errors", "work_mismatch", "loadgen_saturated", "loadgen_failed"}) | NOISE | NETWORK
 RATE_MISS = 0.95
 READY_TIMEOUT = 45.0
 # Each origin address of a balanced scenario must take at least this share of the requests.
@@ -95,12 +97,16 @@ class Assets:
 
 
 class Origin:
-    def __init__(self, profile: t.Profile, log_dir: Path):
+    def __init__(self, profile: t.Profile, log_dir: Path, net: Network | None = None):
         self.profile = profile
+        self.net = net or Network()
+        host = self.net.origin_host
         self.scope = Scope(
             "origin",
-            [tool("origin").exe("bench-origin"), "--listen", f"{t.HOST}:{t.ORIGIN_PORT}",
-             "--listen", f"{t.HOST}:{t.ORIGIN_PORT2}", "--threads", str(len(profile.origin))],
+            self.net.argv("origin", [
+                tool("origin").exe("bench-origin"), "--listen", f"{host}:{t.ORIGIN_PORT}",
+                "--listen", f"{host}:{t.ORIGIN_PORT2}", "--threads", str(len(profile.origin)),
+            ]),
             profile.origin,
             log_dir / f"origin-{profile.name}.log",
         )
@@ -115,8 +121,7 @@ class Origin:
                 time.sleep(0.05)
 
     def stats(self) -> dict:
-        with urllib.request.urlopen(f"http://{t.HOST}:{t.ORIGIN_PORT}/__stats", timeout=5) as r:
-            return json.loads(r.read())
+        return json.loads(self.net.get("origin", f"http://{self.net.origin_host}:{t.ORIGIN_PORT}/__stats"))
 
     def stop(self) -> None:
         self.scope.stop()
@@ -176,14 +181,17 @@ def wait_port_free(port: int, timeout: float = 15) -> None:
                 time.sleep(0.2)
 
 
-def probe(scenario: Scenario, port_override: int | None, workdir: Path) -> str | None:
+def probe(
+    scenario: Scenario, port_override: int | None, workdir: Path, net: Network | None = None, host: str | None = None
+) -> str | None:
     """Return None when 4 requests on the scenario's protocol and path all
     succeed with the expected body size, else a reason."""
-    target = loadgen.url(scenario, port_override)
+    net = net or Network()
+    target = loadgen.url(scenario, port_override, host or net.server_host)
     argv = [tool("h2load").exe("h2load"), "-n", "4", "-c", "1", "-T", "5", *loadgen.h2load_flags(scenario)]
     try:
         out = subprocess.run(
-            [*argv, target], capture_output=True, text=True, timeout=15, cwd=workdir
+            net.argv("client", [*argv, target]), capture_output=True, text=True, timeout=15, cwd=workdir
         ).stdout
     except subprocess.TimeoutExpired:
         return "probe timed out"
@@ -232,22 +240,26 @@ class RunSpec:
 
 
 class Runner:
-    def __init__(self, session: Session):
+    def __init__(self, session: Session, net: Network | None = None):
         self.session = session
+        self.net = net or Network()
         self.origin: Origin | None = None
         self.quiet: dict | None = None
+
+    def target(self, server: Server) -> str:
+        """The address the load goes to: the proxy's, or the origin's for `direct`."""
+        return self.net.server_host if server.launches else self.net.origin_host
 
     def start_server(self, spec: RunSpec, run_dir: Path) -> Scope | None:
         server = spec.server
         if not server.launches:
             return None
-        for port in (t.H1_PORT, t.TLS_PORT, t.STATIC_PORT, *t.ADMIN_PORTS):
-            wait_port_free(port)
+        self.net.ports_free("proxy", self.net.server_host, (t.H1_PORT, t.TLS_PORT, t.STATIC_PORT, *t.ADMIN_PORTS))
         ctx = Context(**self._ctx_args(spec, run_dir))
         server.write_config(ctx)
         return Scope(
             server.name,
-            server.argv(ctx),
+            self.net.argv("proxy", server.argv(ctx)),
             spec.profile.proxy,
             run_dir / "server.log",
             cwd=run_dir,
@@ -269,6 +281,9 @@ class Runner:
             www=a.www,
             pkg=tool(server.tool).path if server.tool else Path("/"),
             scenario=spec.scenario,
+            host=self.net.server_host,
+            origin_host=self.net.origin_host,
+            client_host=self.net.client_host,
         )
 
     def wait_ready(self, spec: RunSpec, scope: Scope | None, run_dir: Path) -> None:
@@ -277,7 +292,7 @@ class Runner:
         while time.monotonic() < deadline:
             if scope and not scope.alive():
                 raise RuntimeError(f"{spec.server.name} exited during startup: {scope.log}")
-            reason = probe(spec.scenario, spec.server.port_override, run_dir)
+            reason = probe(spec.scenario, spec.server.port_override, run_dir, self.net, self.target(spec.server))
             if reason is None:
                 return
             time.sleep(0.25)
@@ -299,6 +314,7 @@ class Runner:
             "scenario": spec.scenario.name,
             "scenario_version": spec.scenario.version,
             "profile": spec.profile.name,
+            "path": self.net.profile.as_dict(),
             "mode": spec.mode,
             "rate_target": spec.rate,
             "rep": spec.rep,
@@ -344,30 +360,33 @@ class Runner:
         sc, prof = spec.scenario, spec.profile
         port = spec.server.port_override
         lg_cpus = prof.loadgen_for(sc.client_heavy)
+        where = dict(net=self.net, host=self.target(spec.server))
         if spec.warmup_s:
-            warm = loadgen.plan(sc, lg_cpus, spec.warmup_s, run_dir, "warmup", spec.rate, port)
-            run_pinned(warm.argv, lg_cpus, warm.output, cwd=run_dir)
+            warm = loadgen.plan(sc, lg_cpus, spec.warmup_s, run_dir, "warmup", spec.rate, port, **where)
+            run_pinned(warm.command, lg_cpus, warm.output, cwd=run_dir)
         assert self.origin
-        main = loadgen.plan(sc, lg_cpus, spec.duration_s, run_dir, "measure", spec.rate, port)
+        main = loadgen.plan(sc, lg_cpus, spec.duration_s, run_dir, "measure", spec.rate, port, **where)
+        net_before = self.net.counters()
         o_before = self.origin.stats()
         o_cpu0 = self.origin.scope.cpu_seconds()
         p_cpu0 = scope.cpu_seconds() if scope else 0.0
         snap0 = CpuSnapshot.take()
-        scraper = Scraper(spec.server, run_dir) if Feature.METRICS in sc.features else None
+        scraper = Scraper(spec.server, run_dir, self.net) if Feature.METRICS in sc.features else None
         if scope:
             with MemorySampler(scope) as mem:
                 if scraper:
                     scraper.start()
-                fin = run_pinned(main.argv, lg_cpus, main.output, cwd=run_dir)
+                fin = run_pinned(main.command, lg_cpus, main.output, cwd=run_dir)
         else:
             mem = None
-            fin = run_pinned(main.argv, lg_cpus, main.output, cwd=run_dir)
+            fin = run_pinned(main.command, lg_cpus, main.output, cwd=run_dir)
         if scraper:
             scraper.stop()
         snap1 = CpuSnapshot.take()
         p_cpu1 = scope.cpu_seconds() if scope else 0.0
         o_cpu1 = self.origin.scope.cpu_seconds()
         o_after = self.origin.stats()
+        net_window, net_flags = self.net.window(net_before, self.net.counters())
         result = main.parse()
         window = snap1.at - snap0.at
 
@@ -420,7 +439,9 @@ class Runner:
         }
         if scraper:
             out["metrics_scrapes"] = scraper.summary()
-        out["flags"] = flags = self._flags(spec, result, usage, out, fin.returncode)
+        if net_window is not None:
+            out["network"] = net_window
+        out["flags"] = flags = sorted(set(self._flags(spec, result, usage, out, fin.returncode)) | set(net_flags))
         out["valid"] = not (INVALID & set(flags))
         return out
 
@@ -484,9 +505,10 @@ class Runner:
         base = memory()
         o_before = self.origin.stats()
         lg_cpus = prof.loadgen_for(sc.client_heavy)
-        main = loadgen.plan(sc, lg_cpus, 0, run_dir, "measure", None, spec.server.port_override)
+        main = loadgen.plan(sc, lg_cpus, 0, run_dir, "measure", None, spec.server.port_override,
+                            net=self.net, host=self.target(spec.server))
         box: dict = {}
-        th = threading.Thread(target=lambda: box.update(fin=run_pinned(main.argv, lg_cpus, main.output, cwd=run_dir)))
+        th = threading.Thread(target=lambda: box.update(fin=run_pinned(main.command, lg_cpus, main.output, cwd=run_dir)))
         th.start()
         while th.is_alive() and not (main.output.exists() and "BENCH_IDLE_READY" in main.output.read_text(errors="replace")):
             time.sleep(0.1)
@@ -533,8 +555,9 @@ class Scraper:
     CPUs while the load runs, as a Prometheus server would; the first scrape is immediate.
     Every response must be a 200 with a body."""
 
-    def __init__(self, server: Server, run_dir: Path):
-        self.url = f"http://{t.HOST}:{t.ADMIN_PORTS[0]}{server.metrics_path}"
+    def __init__(self, server: Server, run_dir: Path, net: Network | None = None):
+        self.net = net or Network()
+        self.url = f"http://{self.net.server_host}:{t.ADMIN_PORTS[0]}{server.metrics_path}"
         self.log = run_dir / "scrapes.log"
         self.ok = 0
         self.failed = 0
@@ -554,11 +577,10 @@ class Scraper:
             while True:
                 started = time.monotonic()
                 try:
-                    with urllib.request.urlopen(self.url, timeout=5) as r:
-                        body = r.read()
-                        good = r.status == 200 and bool(body)
-                        self.bytes += len(body)
-                        log.write(f"{now()} {r.status} {len(body)}\n")
+                    body = self.net.get("proxy", self.url)
+                    good = bool(body)
+                    self.bytes += len(body)
+                    log.write(f"{now()} 200 {len(body)}\n")
                 except OSError as e:
                     good = False
                     log.write(f"{now()} error {e}\n")
@@ -582,6 +604,12 @@ def pin_harness(profile: t.Profile) -> None:
     os.sched_setaffinity(0, profile.harness or _AFFINITY)
 
 
+def rate_key(profile: str, path: str) -> str:
+    """Where open-loop rates are stored: by CPU profile, qualified by the path profile unless it
+    is loopback, so a rates file from before paths existed still reads the same."""
+    return profile if path == LOOPBACK.name else f"{profile}@{path}"
+
+
 def rotate(items: list, k: int) -> list:
     if not items:
         return items
@@ -602,12 +630,15 @@ def matrix(
     progress=print,
     retries: int = 2,
     quiet_wait_s: float = QUIET_WAIT_MAX_S,
+    path: PathProfile = LOOPBACK,
 ) -> list[dict]:
     """Interleave servers round-robin within each scenario, rotating the order
     every repetition, so drift and warm caches favour no server. Runs the host
-    disturbed (NOISE flags) or that failed are re-queued at the end of their
-    profile, up to `retries` more times; every attempt stays in the JSONL."""
-    runner = Runner(session)
+    or the emulated network disturbed (NOISE and NETWORK flags) or that failed are
+    re-queued at the end of their profile, up to `retries` more times; every attempt
+    stays in the JSONL. Every run crosses the network `path` describes."""
+    net = open_network(path, session.dir / f"network-{path.name}.log")
+    runner = Runner(session, net)
     records = []
     by_profile: dict[str, list] = {}
     for profile in profiles:
@@ -626,9 +657,8 @@ def matrix(
             if runner.origin:
                 runner.origin.stop()
             pin_harness(profile)
-            wait_port_free(t.ORIGIN_PORT)
-            wait_port_free(t.ORIGIN_PORT2)
-            runner.origin = Origin(profile, session.dir)
+            net.ports_free("origin", net.origin_host, (t.ORIGIN_PORT, t.ORIGIN_PORT2))
+            runner.origin = Origin(profile, session.dir, net)
             queue = by_profile[profile.name]
             for attempt in range(retries + 1):
                 again = []
@@ -636,19 +666,20 @@ def matrix(
                     _, rep, sc, server = item
                     rate = None
                     if mode == "open":
-                        rate = (rates or {}).get(profile.name, {}).get(sc.name)
+                        rate = (rates or {}).get(rate_key(profile.name, path.name), {}).get(sc.name)
                         if not rate:
                             progress(f"skip {sc.name}/{profile.name}: no open-loop rate stored")
                             continue
                     runner.quiet = wait_quiet(profile, progress, quiet_wait_s)
                     rec = runner.run(RunSpec(server, sc, profile, mode, rate, rep, warmup_s, duration_s))
-                    rec_retry = rec["status"] != "ok" or bool(NOISE & set(rec.get("flags", [])))
+                    rec_retry = rec["status"] != "ok" or bool((NOISE | NETWORK) & set(rec.get("flags", [])))
                     records.append(rec)
                     if attempt == 0:
                         done += 1
                     res = rec.get("result", {})
+                    where = profile.name if path is LOOPBACK else f"{profile.name}@{path.name}"
                     progress(
-                        f"[{done}/{total}{f' retry {attempt}' if attempt else ''}] {profile.name} {sc.name} {server.name} rep{rep} {mode}: "
+                        f"[{done}/{total}{f' retry {attempt}' if attempt else ''}] {where} {sc.name} {server.name} rep{rep} {mode}: "
                         f"{rec['status']} rps={res.get('rps', 0):.0f} p99={(res.get('latency') or {}).get('p99_ms')} "
                         f"flags={','.join(rec.get('flags', []))}"
                         + (f" {rec.get('failure')}" if rec["status"] != "ok" else "")
@@ -661,4 +692,5 @@ def matrix(
     finally:
         if runner.origin:
             runner.origin.stop()
+        net.close()
     return records
