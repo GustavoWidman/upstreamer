@@ -209,7 +209,7 @@ inspected, repeated and replayed against each server unchanged. Its inputs
 
 | Input | Default | Source |
 |---|---|---|
-| `types` | html, js, css, image, font, with their shares of requests and response-size quantiles (p10 to p90) | sizes: Web Almanac 2025, Page Weight; shares are provisional |
+| `types` | html, js, css, image, font: shares 3, 22, 8, 20 and 4 of 57 requests; per-response size quantiles p10 to p90; a Pareto tail index per type | Web Almanac 2025, Page Weight, desktop home pages: request counts (Figure 14.33's data), response sizes (Figure 14.10's data), tails fitted to bytes per page over requests per page (Figure 14.6) |
 | `requests_per_connection` | per protocol: a share of one request, then a Pareto tail with `alpha`, capped at `max`; HTTP/3 uses HTTP/2's | Cloudflare 2025 and Facebook IMC 2019: HTTP/1.1 mean 3, median 1; HTTP/2 mean 8, median 1, p90 10 |
 | `cookie_bytes` | p50 161, p95 681 bytes per user, capped at 4 KiB | Paul Calvano's 2020 HTTP Archive analysis |
 | `returning_share`, `return_gap_s` | 0.4 of sessions belong to a user whose first session started at least 1 s earlier | Cloudflare 2017: about 40% of HTTPS connections resume |
@@ -217,9 +217,39 @@ inspected, repeated and replayed against each server unchanged. Its inputs
 | `slow_readers` | share 0 (off); when on, a share of sessions reads at a drawn rate | |
 
 A quantile list draws by interpolating between its points on a log scale, with
-a Pareto tail fitted to the last two and the input's cap. Each attribute draws
-from a stream of its own, so changing one input leaves the others' draws as
-they were.
+a Pareto tail above the last point, up to the input's cap. The tail's index is
+the input's `tail_alpha`, or the one its last two points imply. Each attribute
+draws from a stream of its own, so changing one input leaves the others' draws
+as they were.
+
+The request mix stands for the median desktop home page of HTTP Archive's July
+2025 crawl, as the Web Almanac's Page Weight chapter and the data sheets behind
+its figures publish it:
+
+| Type | Requests per page | Share | Response size p10 / p25 / p50 / p75 / p90 (KiB) | Bytes per page | Mean (fitted) | Tail index |
+|---|---:|---:|---|---:|---:|---:|
+| html | 3 | 5.3% | 0 / 0 / 0.19 / 3.77 / 30.0 | 22 KB | 7.3 KiB | 2.41 |
+| css | 8 | 14.0% | 0.24 / 0.64 / 1.73 / 6.89 / 25.4 | 82 KB | 10.3 KiB | 1.56 |
+| font | 4 | 7.0% | 8.59 / 15.0 / 22.5 / 47.0 / 78.4 | 139 KB | 34.8 KiB | 3.67 |
+| js | 22 | 38.6% | 0.43 / 1.20 / 4.70 / 21.9 / 84.6 | 697 KB | 31.7 KiB | 1.60 |
+| image | 20 | 35.1% | 0.04 / 0.64 / 7.90 / 48.1 / 183 | 1,058 KB | 52.9 KiB | 2.38 |
+| mix | 57 | | | 1,998 KB | 35.1 KiB | |
+
+- The page makes 80 requests; the other 23 (JSON, video, audio, XML, text,
+  WebAssembly and unclassified) have no type in the mix, so the shares are the
+  five counts over 57. Video, the heaviest of them, is left out with the rest.
+- The size quantiles are per response (`respSize` by type, the data behind
+  Figure 14.10). The chapter's own HTML and CSS size figures are per-page totals:
+  their CSS median, 83 KB, is the median page's 82 KB of CSS.
+- The tables stop at p90. A tail through the last two points (index 0.44 to
+  1.79) made the mean response 110 KiB, three times the page's own 2,862 KB over
+  80 requests. Each tail is fitted instead so its type's mean, with the 4 MiB
+  cap, matches the page's bytes of that type over its requests of that type,
+  a ratio of medians standing in for the mean the chapter does not publish. The
+  mix's mean is 35.1 KiB against 35.8 KB for the whole page, and a test in
+  `trace.rs` holds each type and the mix within 10%.
+- Facebook IMC 2019 reports over 50% of responses under 6 KB; 52% of the mix's
+  are under 6,000 bytes.
 
 The trace is JSON Lines. The first line is a header: `format`
 (`bench-client-trace/1`), `protocol`, `seed`, `rate`, `duration_s`,

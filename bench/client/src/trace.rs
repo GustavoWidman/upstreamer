@@ -408,6 +408,48 @@ mod tests {
         assert!(t.sessions.windows(2).all(|w| w[0].t_us <= w[1].t_us));
     }
 
+    /// Mean response bytes per type that inputs.json's tails are fitted to: the median desktop
+    /// home page's bytes of the type over its requests of the type (Web Almanac 2025, Page
+    /// Weight, Figure 14.6 and the data sheet of Figure 14.33), and the five types together.
+    const MEAN_KIB: [(Kind, f64); 5] = [
+        (Kind::Html, 22.0 / 3.0),
+        (Kind::Css, 82.0 / 8.0),
+        (Kind::Font, 139.0 / 4.0),
+        (Kind::Js, 697.0 / 22.0),
+        (Kind::Image, 1058.0 / 20.0),
+    ];
+    const MIX_MEAN_KIB: f64 = (22.0 + 82.0 + 139.0 + 697.0 + 1058.0) / 57.0;
+
+    #[test]
+    fn default_sizes_keep_their_published_means() {
+        let inputs = Inputs::load(None).unwrap();
+        let n = 2_000_000;
+        let mut mix = 0.0;
+        for (kind, want) in MEAN_KIB {
+            let t = &inputs.types[&kind];
+            let mut rng = Rng::new(3, "sizes");
+            let mean =
+                (0..n).map(|_| t.bytes.draw(&mut rng) as f64).sum::<f64>() / n as f64 / 1024.0;
+            assert!(
+                (mean - want).abs() / want < 0.10,
+                "{kind:?}: mean {mean:.2} KiB, published {want:.2} KiB"
+            );
+            mix += t.share * mean;
+        }
+        assert!(
+            (mix - MIX_MEAN_KIB).abs() / MIX_MEAN_KIB < 0.10,
+            "mix: mean {mix:.2} KiB, published {MIX_MEAN_KIB:.2} KiB"
+        );
+        // The same mix drawn as a trace: requests pick a type by share, then a size.
+        let t = generate(&inputs, Protocol::H2, 9, 20_000.0, 60.0);
+        let s = &t.header.summary;
+        let drawn = s.response_bytes as f64 / s.requests as f64 / 1024.0;
+        assert!(
+            (drawn - MIX_MEAN_KIB).abs() / MIX_MEAN_KIB < 0.10,
+            "trace: mean {drawn:.2} KiB, published {MIX_MEAN_KIB:.2} KiB"
+        );
+    }
+
     #[test]
     fn returning_users_started_a_gap_earlier() {
         let inputs = Inputs::load(None).unwrap();
