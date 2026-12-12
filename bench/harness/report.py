@@ -8,7 +8,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
-from .runner import INVALID
+from .network import LOOPBACK
+from .runner import INVALID, rate_key
 
 CEILING = frozenset({"steal", "loadgen_saturated"})
 from .scenarios import SCENARIOS, lookup
@@ -74,6 +75,15 @@ def _metric(rec: dict) -> tuple[str, bool, float | None]:
     return "rps", True, res.get("rps")
 
 
+def path_name(rec: dict) -> str:
+    """The record's network path profile; records from before paths existed ran on loopback."""
+    return (rec.get("path") or {}).get("name", LOOPBACK.name)
+
+
+def group_key(g: dict) -> tuple:
+    return (g["profile"], g.get("path", LOOPBACK.name), g["scenario"], g["scenario_version"], g["mode"])
+
+
 def _median(xs: list[float]) -> float | None:
     xs = [x for x in xs if x is not None]
     return statistics.median(xs) if xs else None
@@ -82,10 +92,10 @@ def _median(xs: list[float]) -> float | None:
 def summarize(records: list[dict]) -> dict:
     groups: dict[tuple, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
     for rec in records:
-        key = (rec["profile"], rec["scenario"], rec["scenario_version"], rec["mode"])
+        key = (rec["profile"], path_name(rec), rec["scenario"], rec["scenario_version"], rec["mode"])
         groups[key][rec["server"]].append(rec)
     out = []
-    for (profile, scenario, version, mode), by_server in sorted(groups.items()):
+    for (profile, path, scenario, version, mode), by_server in sorted(groups.items()):
         stats: dict[str, Stat] = {}
         for server, recs in sorted(by_server.items()):
             metric, higher, _ = _metric(recs[0])
@@ -181,6 +191,7 @@ def summarize(records: list[dict]) -> dict:
         out.append(
             {
                 "profile": profile,
+                "path": path,
                 "scenario": scenario,
                 "scenario_version": version,
                 "mode": mode,
@@ -194,8 +205,8 @@ def summarize(records: list[dict]) -> dict:
 
 
 def open_loop_rates(groups: list[dict]) -> dict:
-    """Open-loop rate per profile and scenario: half the slowest competitor's
-    closed-loop median throughput."""
+    """Open-loop rate per profile (qualified by its path, see runner.rate_key) and scenario:
+    half the slowest competitor's closed-loop median throughput."""
     rates: dict[str, dict[str, float]] = defaultdict(dict)
     for g in groups:
         if g["mode"] != "closed" or g["scenario_version"] != _current_version(g["scenario"]):
@@ -206,7 +217,7 @@ def open_loop_rates(groups: list[dict]) -> dict:
             if name not in ("direct", "upstreamer") and st.get("median") and st["metric"] == "rps"
         ]
         if medians:
-            rates[g["profile"]][g["scenario"]] = OPEN_LOOP_FRACTION * min(medians)
+            rates[rate_key(g["profile"], g.get("path", LOOPBACK.name))][g["scenario"]] = OPEN_LOOP_FRACTION * min(medians)
     return dict(rates)
 
 
@@ -245,7 +256,8 @@ def markdown(summary: dict) -> str:
         sc = lookup(g["scenario"])
         any_stat = next(iter(g["servers"].values()))
         metric = any_stat["metric"]
-        title = f"## {g['scenario']} v{g['scenario_version']} / {g['profile']} / {g['mode']} loop"
+        where = g["profile"] if g.get("path", LOOPBACK.name) == LOOPBACK.name else f"{g['profile']} / {g['path']} path"
+        title = f"## {g['scenario']} v{g['scenario_version']} / {where} / {g['mode']} loop"
         lines += [title, "", sc.description + ".", ""]
         lines.append("| server | median | range | n | bad | p50 | p99 | p99.9 | proxy util | proxy CPU us/req | loadgen util max | flags |")
         lines.append("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")

@@ -21,11 +21,12 @@ from pathlib import Path
 
 from . import counts, report, upstreamer
 from . import topology as t
+from .network import LOOPBACK, PATHS, open_network, path_profile
 from .loadgen import h2load_flags as loadgen_flags
 from .loadgen import plan as loadgen_plan
 from .loadgen import url as loadgen_url
 from .procs import raise_nofile, run_pinned
-from .runner import Origin, Runner, RunSpec, Scraper, Session, matrix, pin_harness, probe, wait_port_free
+from .runner import Origin, Runner, RunSpec, Scraper, Session, matrix, pin_harness, probe
 from .scenarios import Feature, client_key
 from .scenarios import FEATURE_SCENARIOS, SCENARIOS, lookup
 from .servers import NO_FEATURES, registry
@@ -62,10 +63,19 @@ def pick_profiles(names: str) -> list:
     return [t.profile(n) for n in names.split(",") if n]
 
 
-def prepare_upstreamer(servers: list, src: Path) -> None:
-    if any(s.name == upstreamer.NAME for s in servers):
-        b = upstreamer.build(src)
-        print(f"upstreamer {b.rev[:12]}{' (dirty)' if b.dirty else ''} built at {b.binary}", flush=True)
+def pick_paths(names: str) -> list:
+    return [path_profile(n) for n in names.split(",") if n]
+
+
+def prepare_upstreamer(servers: list, a: argparse.Namespace) -> None:
+    if not any(s.name == upstreamer.NAME for s in servers):
+        return
+    if a.upstreamer_bin:
+        b = upstreamer.prebuilt(a.upstreamer_bin)
+        print(f"upstreamer prebuilt at {b.binary}", flush=True)
+        return
+    b = upstreamer.build(a.upstreamer_src)
+    print(f"upstreamer {b.rev[:12]}{' (dirty)' if b.dirty else ''} built at {b.binary}", flush=True)
 
 
 def write_report(root: Path, label: str | None) -> dict:
@@ -78,9 +88,10 @@ def write_report(root: Path, label: str | None) -> dict:
 
 def cmd_run(a: argparse.Namespace) -> None:
     servers = pick_servers(a.servers)
-    prepare_upstreamer(servers, a.upstreamer_src)
+    prepare_upstreamer(servers, a)
     root = a.out
     modes = ["closed", "open"] if a.mode == "both" else [a.mode]
+    paths = pick_paths(a.paths)
     for mode in modes:
         rates = None
         if mode == "open":
@@ -89,20 +100,22 @@ def cmd_run(a: argparse.Namespace) -> None:
                 rates = json.loads(a.rates.read_text())
         session = Session(root, a.repo, a.label)
         print(f"session {session.id}: {session.results}", flush=True)
-        matrix(
-            session,
-            pick_profiles(a.profiles),
-            pick_scenarios(a.scenarios),
-            servers,
-            a.reps,
-            mode,
-            a.warmup,
-            a.duration,
-            rates,
-            progress=lambda m: print(m, flush=True),
-            retries=a.retries,
-            quiet_wait_s=a.quiet_wait,
-        )
+        for path in paths:
+            matrix(
+                session,
+                pick_profiles(a.profiles),
+                pick_scenarios(a.scenarios),
+                servers,
+                a.reps,
+                mode,
+                a.warmup,
+                a.duration,
+                rates,
+                progress=lambda m: print(m, flush=True),
+                retries=a.retries,
+                quiet_wait_s=a.quiet_wait,
+                path=path,
+            )
     write_report(root, a.label)
 
 
@@ -117,22 +130,24 @@ def cmd_refresh(a: argparse.Namespace) -> None:
 
 def cmd_quick(a: argparse.Namespace) -> None:
     servers = pick_servers(upstreamer.NAME)
-    prepare_upstreamer(servers, a.upstreamer_src)
+    prepare_upstreamer(servers, a)
     against = json.loads(a.against.read_text())
     session = Session(a.out, a.repo, "quick")
     print(f"session {session.id}: {session.results}", flush=True)
-    records = matrix(
-        session, pick_profiles(a.profiles), pick_scenarios(a.scenarios), servers, a.reps,
-        a.mode, a.warmup, a.duration, against.get("rates"), progress=lambda m: print(m, flush=True),
-        retries=a.retries, quiet_wait_s=a.quiet_wait,
-    )
+    records = []
+    for path in pick_paths(a.paths):
+        records += matrix(
+            session, pick_profiles(a.profiles), pick_scenarios(a.scenarios), servers, a.reps,
+            a.mode, a.warmup, a.duration, against.get("rates"), progress=lambda m: print(m, flush=True),
+            retries=a.retries, quiet_wait_s=a.quiet_wait, path=path,
+        )
     mine = report.summarize(records)["groups"]
-    stored = {(g["profile"], g["scenario"], g["scenario_version"], g["mode"]): g for g in against["groups"]}
+    stored = {report.group_key(g): g for g in against["groups"]}
     print()
     print("| profile | scenario | mode | upstreamer median (range) | best competitor median (range) | margin | verdict |")
     print("|---|---|---|---|---|---:|---|")
     for g in mine:
-        key = (g["profile"], g["scenario"], g["scenario_version"], g["mode"])
+        key = report.group_key(g)
         u = g["servers"].get(upstreamer.NAME, {})
         ref = stored.get(key)
         if not ref or not ref.get("best_competitor") or not u.get("values"):
@@ -157,14 +172,15 @@ def cmd_quick(a: argparse.Namespace) -> None:
 
 def cmd_serve(a: argparse.Namespace) -> None:
     server = pick_servers(a.server)[0]
-    prepare_upstreamer([server], a.upstreamer_src)
+    prepare_upstreamer([server], a)
     profile = pick_profiles(a.profile)[0]
     session = Session(a.out, a.repo, "serve")
-    runner = Runner(session)
+    path = path_profile(a.path)
+    net = open_network(path, session.dir / f"network-{path.name}.log")
+    runner = Runner(session, net)
     pin_harness(profile)
-    wait_port_free(t.ORIGIN_PORT)
-    wait_port_free(t.ORIGIN_PORT2)
-    runner.origin = Origin(profile, session.dir)
+    net.ports_free("origin", net.origin_host, (t.ORIGIN_PORT, t.ORIGIN_PORT2))
+    runner.origin = Origin(profile, session.dir, net)
     # One server start per feature set: the core scenarios share one config, each feature
     # scenario has its own.
     configs: dict[frozenset, list] = {}
@@ -191,7 +207,7 @@ def cmd_serve(a: argparse.Namespace) -> None:
                 print(f"FAIL  {', '.join(sc.name for sc in scenarios)}: {e}")
                 continue
             for sc in scenarios:
-                reason = probe(sc, server.port_override, run_dir) or serve_checks(sc, server, runner, run_dir)
+                reason = probe(sc, server.port_override, run_dir, net, runner.target(server)) or serve_checks(sc, server, runner, run_dir)
                 failed |= reason is not None
                 print(f"{'ok  ' if reason is None else 'FAIL'}  {sc.name}{'' if reason is None else ': ' + reason}")
             print(f"config and logs: {run_dir}")
@@ -205,6 +221,7 @@ def cmd_serve(a: argparse.Namespace) -> None:
         if scope:
             scope.stop()
         runner.origin.stop()
+        net.close()
     sys.exit(1 if failed else 0)
 
 
@@ -219,14 +236,14 @@ def serve_checks(sc, server, runner: Runner, run_dir: Path) -> str | None:
             at = flags.index("-H")
             del flags[at : at + 2]
         h2load = [tool("h2load").exe("h2load"), "-c", "1", "-T", "5", *flags]
-        target = loadgen_url(sc, server.port_override)
+        target = loadgen_url(sc, server.port_override, runner.target(server))
         runs = (
             [[*h2load, "-n", "4", "-H", f"{sc.key_header}: {client_key(sc.key_header, k)}", target] for k in range(16)]
             if sc.key_header
             else [[*h2load, "-n", "64", target]]
         )
         for argv in runs:
-            out = subprocess.run(argv, capture_output=True, text=True, timeout=30, cwd=run_dir).stdout
+            out = subprocess.run(runner.net.argv("client", argv), capture_output=True, text=True, timeout=30, cwd=run_dir).stdout
             if "status codes: 0 2xx" in out or "succeeded" not in out:
                 return f"balance: {' '.join(argv)} failed"
         after = runner.origin.stats()["requests_by_listener"]
@@ -234,7 +251,7 @@ def serve_checks(sc, server, runner: Runner, run_dir: Path) -> str | None:
         if min(split) == 0:
             return f"balance: requests per origin address {split}"
     if Feature.METRICS in sc.features:
-        scraper = Scraper(server, run_dir)
+        scraper = Scraper(server, run_dir, runner.net)
         scraper.start()
         scraper.stop()
         m = scraper.summary()
@@ -245,27 +262,29 @@ def serve_checks(sc, server, runner: Runner, run_dir: Path) -> str | None:
 
 def cmd_profile(a: argparse.Namespace) -> None:
     server = pick_servers(a.server)[0]
-    prepare_upstreamer([server], a.upstreamer_src)
+    prepare_upstreamer([server], a)
     profile = pick_profiles(a.profile)[0]
     sc = lookup(a.scenario)
     session = Session(a.out, a.repo, "profile")
-    runner = Runner(session)
+    path = path_profile(a.path)
+    net = open_network(path, session.dir / f"network-{path.name}.log")
+    runner = Runner(session, net)
     pin_harness(profile)
-    wait_port_free(t.ORIGIN_PORT)
-    wait_port_free(t.ORIGIN_PORT2)
-    runner.origin = Origin(profile, session.dir)
+    net.ports_free("origin", net.origin_host, (t.ORIGIN_PORT, t.ORIGIN_PORT2))
+    runner.origin = Origin(profile, session.dir, net)
     out = a.out / "profiles" / f"{session.id}-{profile.name}-{sc.name}-{server.name}"
     out.mkdir(parents=True)
     scope = None
+    where = dict(net=net, host=runner.target(server))
     try:
         spec = RunSpec(server, sc, profile, "closed", None, 0, a.warmup, a.duration)
         scope = runner.start_server(spec, out)
         runner.wait_ready(spec, scope, out)
-        warm = loadgen_plan(sc, profile.loadgen_for(sc.client_heavy), a.warmup, out, "warmup", None, server.port_override)
-        run_pinned(warm.argv, profile.loadgen_for(sc.client_heavy), warm.output, cwd=out)
-        main = loadgen_plan(sc, profile.loadgen_for(sc.client_heavy), a.duration + 2, out, "load", None, server.port_override)
+        warm = loadgen_plan(sc, profile.loadgen_for(sc.client_heavy), a.warmup, out, "warmup", None, server.port_override, **where)
+        run_pinned(warm.command, profile.loadgen_for(sc.client_heavy), warm.output, cwd=out)
+        main = loadgen_plan(sc, profile.loadgen_for(sc.client_heavy), a.duration + 2, out, "load", None, server.port_override, **where)
         pids = scope.pids()
-        loader = subprocess.Popen(["taskset", "-c", t.cpulist(profile.loadgen_for(sc.client_heavy)), *main.argv], stdout=open(main.output, "wb"), stderr=subprocess.STDOUT)
+        loader = subprocess.Popen(["taskset", "-c", t.cpulist(profile.loadgen_for(sc.client_heavy)), *main.command], stdout=open(main.output, "wb"), stderr=subprocess.STDOUT)
         time.sleep(1)
         perf = tool("perf").exe("perf")
         subprocess.run(
@@ -278,6 +297,7 @@ def cmd_profile(a: argparse.Namespace) -> None:
         if scope:
             scope.stop()
         runner.origin.stop()
+        net.close()
     folded = out / "stacks.folded"
     with open(out / "perf.script", "wb") as f:
         subprocess.run([perf, "script", "-i", str(out / "perf.data")], stdout=f, stderr=subprocess.DEVNULL, check=True)
@@ -318,6 +338,7 @@ def main() -> None:
     p.add_argument("--out", type=Path, default=Path(os.environ.get("BENCH_OUT", "bench-results")), help="results directory (default $BENCH_OUT or ./bench-results)")
     p.add_argument("--repo", type=Path, default=Path.cwd(), help="checkout whose git rev is recorded as the harness rev")
     p.add_argument("--upstreamer-src", type=Path, default=Path.cwd(), help="upstreamer source tree to build")
+    p.add_argument("--upstreamer-bin", type=Path, help="an upstreamer binary to run instead of building one")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     def matrix_args(sp, servers="all", label="adhoc"):
@@ -332,6 +353,7 @@ def main() -> None:
         sp.add_argument("--rates", type=Path, help="JSON {profile: {scenario: req/s}} for open loop")
         sp.add_argument("--quiet-wait", type=float, default=3600, help="max seconds to wait for a quiet host before each run (0: do not wait)")
         sp.add_argument("--retries", type=int, default=2, help="re-queue rounds for runs the host disturbed")
+        sp.add_argument("--paths", default=LOOPBACK.name, help=f"network path profiles, a comma list of {', '.join(PATHS)} or custom:rtt=..:loss=..:mtu=..")
 
     sp = sub.add_parser("run", help="run the interleaved matrix")
     matrix_args(sp)
@@ -353,6 +375,7 @@ def main() -> None:
     sp.add_argument("--warmup", type=int, default=3)
     sp.add_argument("--duration", type=int, default=10)
     sp.add_argument("--against", type=Path, required=True, help="summary JSON holding competitor medians")
+    sp.add_argument("--paths", default=LOOPBACK.name, help="network path profiles, as for run")
     sp.add_argument("--quiet-wait", type=float, default=3600)
     sp.add_argument("--retries", type=int, default=2)
     sp.set_defaults(func=cmd_quick)
@@ -365,6 +388,7 @@ def main() -> None:
     sp.add_argument("--duration", type=int, default=10)
     sp.add_argument("--frequency", type=int, default=499)
     sp.add_argument("--call-graph", default="dwarf,16384")
+    sp.add_argument("--path", default=LOOPBACK.name, help="network path profile")
     sp.set_defaults(func=cmd_profile)
 
     sp = sub.add_parser("serve", help="start origin and one server, probe its scenarios")
@@ -372,6 +396,7 @@ def main() -> None:
     sp.add_argument("--profile", default="fleet")
     sp.add_argument("--hold", action="store_true", help="keep the last config running until Ctrl-C")
     sp.add_argument("--scenarios", default="all", help="'all', 'core', 'features' or a comma list")
+    sp.add_argument("--path", default=LOOPBACK.name, help="network path profile")
     sp.set_defaults(func=cmd_serve)
 
     counts.add_parsers(sub)
