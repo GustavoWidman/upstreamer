@@ -4,6 +4,7 @@ scenario, every server in rotated round-robin order, one JSONL record per run.
 
 import datetime as dt
 import json
+import math
 import os
 import platform
 import socket
@@ -184,6 +185,11 @@ def wait_port_free(port: int, timeout: float = 15) -> None:
                 time.sleep(0.2)
 
 
+def probe_transfer_s(scenario: Scenario, net: Network) -> float:
+    """The time the path adds to a probe's 4 requests and responses on one connection."""
+    return net.profile.transfer_s(4 * (scenario.request_bytes + scenario.response_bytes))
+
+
 def probe(
     scenario: Scenario, port_override: int | None, workdir: Path, net: Network | None = None, host: str | None = None
 ) -> str | None:
@@ -191,10 +197,12 @@ def probe(
     succeed with the expected body size, else a reason."""
     net = net or Network()
     target = loadgen.url(scenario, port_override, host or net.server_host)
-    argv = [tool("h2load").exe("h2load"), "-n", "4", "-c", "1", "-T", "5", *loadgen.h2load_flags(scenario)]
+    slow = probe_transfer_s(scenario, net)
+    argv = [tool("h2load").exe("h2load"), "-n", "4", "-c", "1", "-T", str(5 + math.ceil(slow)),
+            *loadgen.h2load_flags(scenario)]
     try:
         out = subprocess.run(
-            net.argv("client", [*argv, target]), capture_output=True, text=True, timeout=15, cwd=workdir
+            net.argv("client", [*argv, target]), capture_output=True, text=True, timeout=15 + slow, cwd=workdir
         ).stdout
     except subprocess.TimeoutExpired:
         return "probe timed out"
@@ -290,7 +298,7 @@ class Runner:
         )
 
     def wait_ready(self, spec: RunSpec, scope: Scope | None, run_dir: Path) -> None:
-        deadline = time.monotonic() + READY_TIMEOUT
+        deadline = time.monotonic() + READY_TIMEOUT + probe_transfer_s(spec.scenario, self.net)
         reason = "not probed"
         while time.monotonic() < deadline:
             if scope and not scope.alive():
