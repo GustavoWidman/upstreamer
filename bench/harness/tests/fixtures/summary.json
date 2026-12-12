@@ -1,0 +1,1826 @@
+{
+ "groups": [
+  {
+   "best_competitor": "nginx",
+   "mode": "closed",
+   "path": "lan",
+   "profile": "fleet",
+   "scenario": "h1",
+   "scenario_version": 1,
+   "servers": {
+    "nginx": {
+     "bytes_per_s_median": null,
+     "failures": [],
+     "fallback": null,
+     "flags": {},
+     "invalid": 0,
+     "loadgen_util_max": 0.5,
+     "max": 42200,
+     "median": 42100,
+     "metric": "rps",
+     "min": 42000,
+     "n": 3,
+     "origin_util_max": 0,
+     "p50_ms_median": 1.0,
+     "p999_ms_median": 9.0,
+     "p99_ms_median": 4.0,
+     "proxy_cpu_us_per_req_median": 40.0,
+     "proxy_steal_median": null,
+     "proxy_util_median": 0.9,
+     "rps_median": 42100,
+     "runs": 3,
+     "values": [
+      42000,
+      42100,
+      42200
+     ],
+     "versions": [
+      null
+     ]
+    },
+    "upstreamer": {
+     "bytes_per_s_median": null,
+     "failures": [],
+     "fallback": null,
+     "flags": {},
+     "invalid": 0,
+     "loadgen_util_max": 0.5,
+     "max": 50200,
+     "median": 50100,
+     "metric": "rps",
+     "min": 50000,
+     "n": 3,
+     "origin_util_max": 0,
+     "p50_ms_median": 1.0,
+     "p999_ms_median": 9.0,
+     "p99_ms_median": 4.0,
+     "proxy_cpu_us_per_req_median": 40.0,
+     "proxy_steal_median": null,
+     "proxy_util_median": 0.9,
+     "rps_median": 50100,
+     "runs": 3,
+     "values": [
+      50000,
+      50100,
+      50200
+     ],
+     "versions": [
+      null
+     ]
+    }
+   },
+   "upstreamer_margin": {
+    "best_competitor": "nginx",
+    "combined_spread": 200.0,
+    "exceeds_spread": true,
+    "margin": 8000,
+    "margin_pct": 19.002375296912113,
+    "verdict": "upstreamer better, ranges disjoint"
+   },
+   "winner": "upstreamer"
+  }
+ ],
+ "inputs": {
+  "cookie_bytes": {
+   "cap": 4096,
+   "quantiles": [
+    [
+     0.5,
+     161
+    ],
+    [
+     0.95,
+     681
+    ]
+   ]
+  },
+  "format": "bench-client-inputs/1",
+  "notes": [
+   "The distributions `bench-client trace` draws a trace from. Sizes are bytes; a quantile table lists [q, value] points, interpolated linearly in log(1 + value) between points and from (0, 0) up to the first point, with a Pareto tail above the last one, capped at `cap`. The tail's index is `tail_alpha`, or, without it, the one the last two points imply.",
+   "Every type value describes desktop home pages in HTTP Archive's July 2025 crawl, as the Web Almanac 2025 Page Weight chapter publishes them (https://almanac.httparchive.org/en/2025/page-weight).",
+   "Type shares: the median desktop home page makes 3 HTML, 4 font, 8 CSS, 20 image and 22 JavaScript requests (the data sheet of Figure 14.33, 'Median requests by device - Home pages only'), 57 of its 80. The other 23 (JSON, video, audio, XML, text, WebAssembly and unclassified) have no type here; they are left out and the five shares are those counts over 57.",
+   "Response sizes p10 to p90: the per-response quantiles of `respSize` by type in the data sheet behind Figure 14.10 (query sql/2025/page-weight/response_type_distribution.sql, rows client = desktop, is_root_page = Home page), in KiB times 1024. HTML 0 / 0 / 0.19 / 3.77 / 30.0 KiB, CSS 0.24 / 0.64 / 1.73 / 6.89 / 25.43, font 8.59 / 14.98 / 22.55 / 47.0 / 78.42, JavaScript 0.43 / 1.20 / 4.70 / 21.90 / 84.63, image 0.04 / 0.64 / 7.90 / 48.08 / 183.36. The chapter's own CSS and HTML size figures (14.26, 14.28) are per-page totals, not per response: their CSS median, 83 KB, is the median page's 82 KB of CSS.",
+   "Tails: the tables stop at p90, and the index their last two points imply (0.44 to 1.79) gave a mean response of 110 KiB, three times the median page's 2,862 KB over its 80 requests. Each type's `tail_alpha` fits its mean, with the 4 MiB cap, to the median page's bytes of that type (Figure 14.6, desktop home page: HTML 22 KB, CSS 82, fonts 139, JavaScript 697, images 1,058) over its requests of that type: HTML 7.3 KiB, CSS 10.3, font 34.8, JavaScript 31.7, image 52.9. A ratio of medians stands in for the mean, which the chapter does not publish. The mix's mean is then 35.1 KiB, against 2,862 / 80 = 35.8 KB for the whole page; a test in trace.rs draws the defaults and holds each type and the mix within 10% of these.",
+   "Cross-check: Facebook IMC 2019 reports that over 50% of responses are under 6 KB; 52% of this mix's responses are under 6,000 bytes.",
+   "Requests per connection: K = 1 with probability `one`, else floor(2 / U^(1/alpha)) for U uniform on (0, 1], capped at `max`. h1 gives mean 3.05, median 1 and 87% under 5 (Cloudflare 2025: mean 3, median 1; Facebook IMC 2019: over 87% of HTTP/1.1 sessions under 5). h2 gives mean 8.08, median 1, p90 10 and 79% under 5 (Cloudflare 2025: mean 8, median 1, p90 10; Facebook: 75% under 5). h3 has no published distribution and uses h2's.",
+   "Cookie header size per user: Paul Calvano's 2020 HTTP Archive analysis, median 161 B and p95 681 B.",
+   "Returning users: Cloudflare 2017, around 40% of HTTPS connections are resumptions. A returning session belongs to a user whose first session started at least `return_gap_s` earlier, so that user holds a ticket. No session sends early data.",
+   "Slow readers are off (share 0). When on, a slow session reads its responses at a rate drawn from `bytes_per_s`."
+  ],
+  "requests_per_connection": {
+   "h1": {
+    "alpha": 1.48,
+    "max": 100,
+    "one": 0.5
+   },
+   "h2": {
+    "alpha": 0.95,
+    "max": 700,
+    "one": 0.5
+   },
+   "h3": {
+    "alpha": 0.95,
+    "max": 700,
+    "one": 0.5
+   }
+  },
+  "return_gap_s": 1.0,
+  "returning_share": 0.4,
+  "slow_readers": {
+   "bytes_per_s": {
+    "cap": 125000000,
+    "quantiles": [
+     [
+      0.1,
+      250000
+     ],
+     [
+      0.5,
+      1250000
+     ],
+     [
+      0.9,
+      6250000
+     ]
+    ]
+   },
+   "share": 0.0
+  },
+  "source_addresses": 250,
+  "types": {
+   "css": {
+    "bytes": {
+     "cap": 4194304,
+     "quantiles": [
+      [
+       0.1,
+       248
+      ],
+      [
+       0.25,
+       655
+      ],
+      [
+       0.5,
+       1775
+      ],
+      [
+       0.75,
+       7052
+      ],
+      [
+       0.9,
+       26039
+      ]
+     ],
+     "tail_alpha": 1.56
+    },
+    "share": 0.140351
+   },
+   "font": {
+    "bytes": {
+     "cap": 4194304,
+     "quantiles": [
+      [
+       0.1,
+       8792
+      ],
+      [
+       0.25,
+       15344
+      ],
+      [
+       0.5,
+       23088
+      ],
+      [
+       0.75,
+       48128
+      ],
+      [
+       0.9,
+       80300
+      ]
+     ],
+     "tail_alpha": 3.67
+    },
+    "share": 0.070175
+   },
+   "html": {
+    "bytes": {
+     "cap": 4194304,
+     "quantiles": [
+      [
+       0.1,
+       0
+      ],
+      [
+       0.25,
+       0
+      ],
+      [
+       0.5,
+       194
+      ],
+      [
+       0.75,
+       3856
+      ],
+      [
+       0.9,
+       30720
+      ]
+     ],
+     "tail_alpha": 2.41
+    },
+    "share": 0.052632
+   },
+   "image": {
+    "bytes": {
+     "cap": 4194304,
+     "quantiles": [
+      [
+       0.1,
+       43
+      ],
+      [
+       0.25,
+       659
+      ],
+      [
+       0.5,
+       8088
+      ],
+      [
+       0.75,
+       49236
+      ],
+      [
+       0.9,
+       187760
+      ]
+     ],
+     "tail_alpha": 2.38
+    },
+    "share": 0.350877
+   },
+   "js": {
+    "bytes": {
+     "cap": 4194304,
+     "quantiles": [
+      [
+       0.1,
+       439
+      ],
+      [
+       0.25,
+       1231
+      ],
+      [
+       0.5,
+       4815
+      ],
+      [
+       0.75,
+       22427
+      ],
+      [
+       0.9,
+       86659
+      ]
+     ],
+     "tail_alpha": 1.6
+    },
+    "share": 0.385965
+   }
+  }
+ },
+ "mix": [
+  {
+   "below_ladder": [],
+   "cell": "h2-mix",
+   "equal_load_rungs": [
+    0,
+    1
+   ],
+   "no_clean_climb": [],
+   "path": "inet",
+   "profile": "fleet",
+   "protocol": "h2",
+   "rungs": [
+    1000.0,
+    2000.0,
+    4000.0,
+    8000.0,
+    16000.0,
+    32000.0
+   ],
+   "servers": {
+    "nginx": {
+     "capacity_index": 1,
+     "capacity_per_rep": [
+      2000.0,
+      2000.0,
+      2000.0
+     ],
+     "capacity_rate": 2000.0,
+     "censored": false,
+     "disturbed_climbs": 0,
+     "reps": 3,
+     "rungs": {
+      "0": {
+       "completed_rate": {
+        "max": 1000.0,
+        "median": 1000.0,
+        "min": 1000.0,
+        "n": 3
+       },
+       "errors": {
+        "max": 0,
+        "median": 0,
+        "min": 0,
+        "n": 3
+       },
+       "loadgen_softirq_frac": {
+        "max": 0.05,
+        "median": 0.05,
+        "min": 0.05,
+        "n": 3
+       },
+       "mem_peak_bytes": {
+        "max": 20971520,
+        "median": 20971520,
+        "min": 20971520,
+        "n": 3
+       },
+       "net_softirq_frac": null,
+       "proxy_cpu_us_per_req": {
+        "max": 100.0,
+        "median": 100.0,
+        "min": 100.0,
+        "n": 3
+       },
+       "proxy_idle_frac": {
+        "max": 0.5,
+        "median": 0.5,
+        "min": 0.5,
+        "n": 3
+       },
+       "proxy_softirq_frac": {
+        "max": 0.01,
+        "median": 0.01,
+        "min": 0.01,
+        "n": 3
+       },
+       "pss_peak_bytes": {
+        "max": 10485760,
+        "median": 10485760,
+        "min": 10485760,
+        "n": 3
+       },
+       "reps": 3,
+       "request_p50_ms": {
+        "max": 1.0,
+        "median": 1.0,
+        "min": 1.0,
+        "n": 3
+       },
+       "request_p999_ms": {
+        "max": 9.0,
+        "median": 9.0,
+        "min": 9.0,
+        "n": 3
+       },
+       "request_p99_ms": {
+        "max": 5.0,
+        "median": 5.0,
+        "min": 5.0,
+        "n": 3
+       },
+       "session_p50_ms": {
+        "max": 3.0,
+        "median": 3.0,
+        "min": 3.0,
+        "n": 3
+       },
+       "session_p999_ms": {
+        "max": 40.0,
+        "median": 40.0,
+        "min": 40.0,
+        "n": 3
+       },
+       "session_p99_ms": {
+        "max": 20.0,
+        "median": 20.0,
+        "min": 20.0,
+        "n": 3
+       }
+      },
+      "1": {
+       "completed_rate": {
+        "max": 2000.0,
+        "median": 2000.0,
+        "min": 2000.0,
+        "n": 3
+       },
+       "errors": {
+        "max": 0,
+        "median": 0,
+        "min": 0,
+        "n": 3
+       },
+       "loadgen_softirq_frac": {
+        "max": 0.05,
+        "median": 0.05,
+        "min": 0.05,
+        "n": 3
+       },
+       "mem_peak_bytes": {
+        "max": 22020096,
+        "median": 22020096,
+        "min": 22020096,
+        "n": 3
+       },
+       "net_softirq_frac": null,
+       "proxy_cpu_us_per_req": {
+        "max": 101.0,
+        "median": 101.0,
+        "min": 101.0,
+        "n": 3
+       },
+       "proxy_idle_frac": {
+        "max": 0.5,
+        "median": 0.5,
+        "min": 0.5,
+        "n": 3
+       },
+       "proxy_softirq_frac": {
+        "max": 0.01,
+        "median": 0.01,
+        "min": 0.01,
+        "n": 3
+       },
+       "pss_peak_bytes": {
+        "max": 11534336,
+        "median": 11534336,
+        "min": 11534336,
+        "n": 3
+       },
+       "reps": 3,
+       "request_p50_ms": {
+        "max": 1.1,
+        "median": 1.1,
+        "min": 1.1,
+        "n": 3
+       },
+       "request_p999_ms": {
+        "max": 9.0,
+        "median": 9.0,
+        "min": 9.0,
+        "n": 3
+       },
+       "request_p99_ms": {
+        "max": 5.5,
+        "median": 5.5,
+        "min": 5.5,
+        "n": 3
+       },
+       "session_p50_ms": {
+        "max": 3.0,
+        "median": 3.0,
+        "min": 3.0,
+        "n": 3
+       },
+       "session_p999_ms": {
+        "max": 40.0,
+        "median": 40.0,
+        "min": 40.0,
+        "n": 3
+       },
+       "session_p99_ms": {
+        "max": 20.0,
+        "median": 20.0,
+        "min": 20.0,
+        "n": 3
+       }
+      }
+     }
+    },
+    "upstreamer": {
+     "capacity_index": 2,
+     "capacity_per_rep": [
+      4000.0,
+      4000.0,
+      4000.0
+     ],
+     "capacity_rate": 4000.0,
+     "censored": false,
+     "disturbed_climbs": 0,
+     "reps": 3,
+     "rungs": {
+      "0": {
+       "completed_rate": {
+        "max": 1000.0,
+        "median": 1000.0,
+        "min": 1000.0,
+        "n": 3
+       },
+       "errors": {
+        "max": 0,
+        "median": 0,
+        "min": 0,
+        "n": 3
+       },
+       "loadgen_softirq_frac": {
+        "max": 0.05,
+        "median": 0.05,
+        "min": 0.05,
+        "n": 3
+       },
+       "mem_peak_bytes": {
+        "max": 20971520,
+        "median": 20971520,
+        "min": 20971520,
+        "n": 3
+       },
+       "net_softirq_frac": null,
+       "proxy_cpu_us_per_req": {
+        "max": 100.0,
+        "median": 100.0,
+        "min": 100.0,
+        "n": 3
+       },
+       "proxy_idle_frac": {
+        "max": 0.5,
+        "median": 0.5,
+        "min": 0.5,
+        "n": 3
+       },
+       "proxy_softirq_frac": {
+        "max": 0.01,
+        "median": 0.01,
+        "min": 0.01,
+        "n": 3
+       },
+       "pss_peak_bytes": {
+        "max": 10485760,
+        "median": 10485760,
+        "min": 10485760,
+        "n": 3
+       },
+       "reps": 3,
+       "request_p50_ms": {
+        "max": 1.0,
+        "median": 1.0,
+        "min": 1.0,
+        "n": 3
+       },
+       "request_p999_ms": {
+        "max": 9.0,
+        "median": 9.0,
+        "min": 9.0,
+        "n": 3
+       },
+       "request_p99_ms": {
+        "max": 5.0,
+        "median": 5.0,
+        "min": 5.0,
+        "n": 3
+       },
+       "session_p50_ms": {
+        "max": 3.0,
+        "median": 3.0,
+        "min": 3.0,
+        "n": 3
+       },
+       "session_p999_ms": {
+        "max": 40.0,
+        "median": 40.0,
+        "min": 40.0,
+        "n": 3
+       },
+       "session_p99_ms": {
+        "max": 20.0,
+        "median": 20.0,
+        "min": 20.0,
+        "n": 3
+       }
+      },
+      "1": {
+       "completed_rate": {
+        "max": 2000.0,
+        "median": 2000.0,
+        "min": 2000.0,
+        "n": 3
+       },
+       "errors": {
+        "max": 0,
+        "median": 0,
+        "min": 0,
+        "n": 3
+       },
+       "loadgen_softirq_frac": {
+        "max": 0.05,
+        "median": 0.05,
+        "min": 0.05,
+        "n": 3
+       },
+       "mem_peak_bytes": {
+        "max": 22020096,
+        "median": 22020096,
+        "min": 22020096,
+        "n": 3
+       },
+       "net_softirq_frac": null,
+       "proxy_cpu_us_per_req": {
+        "max": 101.0,
+        "median": 101.0,
+        "min": 101.0,
+        "n": 3
+       },
+       "proxy_idle_frac": {
+        "max": 0.5,
+        "median": 0.5,
+        "min": 0.5,
+        "n": 3
+       },
+       "proxy_softirq_frac": {
+        "max": 0.01,
+        "median": 0.01,
+        "min": 0.01,
+        "n": 3
+       },
+       "pss_peak_bytes": {
+        "max": 11534336,
+        "median": 11534336,
+        "min": 11534336,
+        "n": 3
+       },
+       "reps": 3,
+       "request_p50_ms": {
+        "max": 1.1,
+        "median": 1.1,
+        "min": 1.1,
+        "n": 3
+       },
+       "request_p999_ms": {
+        "max": 9.0,
+        "median": 9.0,
+        "min": 9.0,
+        "n": 3
+       },
+       "request_p99_ms": {
+        "max": 5.5,
+        "median": 5.5,
+        "min": 5.5,
+        "n": 3
+       },
+       "session_p50_ms": {
+        "max": 3.0,
+        "median": 3.0,
+        "min": 3.0,
+        "n": 3
+       },
+       "session_p999_ms": {
+        "max": 40.0,
+        "median": 40.0,
+        "min": 40.0,
+        "n": 3
+       },
+       "session_p99_ms": {
+        "max": 20.0,
+        "median": 20.0,
+        "min": 20.0,
+        "n": 3
+       }
+      },
+      "2": {
+       "completed_rate": {
+        "max": 4000.0,
+        "median": 4000.0,
+        "min": 4000.0,
+        "n": 3
+       },
+       "errors": {
+        "max": 0,
+        "median": 0,
+        "min": 0,
+        "n": 3
+       },
+       "loadgen_softirq_frac": {
+        "max": 0.05,
+        "median": 0.05,
+        "min": 0.05,
+        "n": 3
+       },
+       "mem_peak_bytes": {
+        "max": 23068672,
+        "median": 23068672,
+        "min": 23068672,
+        "n": 3
+       },
+       "net_softirq_frac": null,
+       "proxy_cpu_us_per_req": {
+        "max": 102.0,
+        "median": 102.0,
+        "min": 102.0,
+        "n": 3
+       },
+       "proxy_idle_frac": {
+        "max": 0.5,
+        "median": 0.5,
+        "min": 0.5,
+        "n": 3
+       },
+       "proxy_softirq_frac": {
+        "max": 0.01,
+        "median": 0.01,
+        "min": 0.01,
+        "n": 3
+       },
+       "pss_peak_bytes": {
+        "max": 12582912,
+        "median": 12582912,
+        "min": 12582912,
+        "n": 3
+       },
+       "reps": 3,
+       "request_p50_ms": {
+        "max": 1.2,
+        "median": 1.2,
+        "min": 1.2,
+        "n": 3
+       },
+       "request_p999_ms": {
+        "max": 9.0,
+        "median": 9.0,
+        "min": 9.0,
+        "n": 3
+       },
+       "request_p99_ms": {
+        "max": 6.0,
+        "median": 6.0,
+        "min": 6.0,
+        "n": 3
+       },
+       "session_p50_ms": {
+        "max": 3.0,
+        "median": 3.0,
+        "min": 3.0,
+        "n": 3
+       },
+       "session_p999_ms": {
+        "max": 40.0,
+        "median": 40.0,
+        "min": 40.0,
+        "n": 3
+       },
+       "session_p99_ms": {
+        "max": 20.0,
+        "median": 20.0,
+        "min": 20.0,
+        "n": 3
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "below_ladder": [],
+   "cell": "h1-mix",
+   "equal_load_rungs": [
+    0,
+    1,
+    2,
+    3
+   ],
+   "no_clean_climb": [],
+   "path": "lan",
+   "profile": "fleet",
+   "protocol": "h1",
+   "rungs": [
+    1000.0,
+    2000.0,
+    4000.0,
+    8000.0,
+    16000.0,
+    32000.0
+   ],
+   "servers": {
+    "nginx": {
+     "capacity_index": 3,
+     "capacity_per_rep": [
+      8000.0,
+      8000.0,
+      8000.0
+     ],
+     "capacity_rate": 8000.0,
+     "censored": false,
+     "disturbed_climbs": 0,
+     "reps": 3,
+     "rungs": {
+      "0": {
+       "completed_rate": {
+        "max": 1000.0,
+        "median": 1000.0,
+        "min": 1000.0,
+        "n": 3
+       },
+       "errors": {
+        "max": 0,
+        "median": 0,
+        "min": 0,
+        "n": 3
+       },
+       "loadgen_softirq_frac": {
+        "max": 0.05,
+        "median": 0.05,
+        "min": 0.05,
+        "n": 3
+       },
+       "mem_peak_bytes": {
+        "max": 20971520,
+        "median": 20971520,
+        "min": 20971520,
+        "n": 3
+       },
+       "net_softirq_frac": null,
+       "proxy_cpu_us_per_req": {
+        "max": 100.0,
+        "median": 100.0,
+        "min": 100.0,
+        "n": 3
+       },
+       "proxy_idle_frac": {
+        "max": 0.5,
+        "median": 0.5,
+        "min": 0.5,
+        "n": 3
+       },
+       "proxy_softirq_frac": {
+        "max": 0.01,
+        "median": 0.01,
+        "min": 0.01,
+        "n": 3
+       },
+       "pss_peak_bytes": {
+        "max": 10485760,
+        "median": 10485760,
+        "min": 10485760,
+        "n": 3
+       },
+       "reps": 3,
+       "request_p50_ms": {
+        "max": 1.0,
+        "median": 1.0,
+        "min": 1.0,
+        "n": 3
+       },
+       "request_p999_ms": {
+        "max": 9.0,
+        "median": 9.0,
+        "min": 9.0,
+        "n": 3
+       },
+       "request_p99_ms": {
+        "max": 5.0,
+        "median": 5.0,
+        "min": 5.0,
+        "n": 3
+       },
+       "session_p50_ms": {
+        "max": 3.0,
+        "median": 3.0,
+        "min": 3.0,
+        "n": 3
+       },
+       "session_p999_ms": {
+        "max": 40.0,
+        "median": 40.0,
+        "min": 40.0,
+        "n": 3
+       },
+       "session_p99_ms": {
+        "max": 20.0,
+        "median": 20.0,
+        "min": 20.0,
+        "n": 3
+       }
+      },
+      "1": {
+       "completed_rate": {
+        "max": 2000.0,
+        "median": 2000.0,
+        "min": 2000.0,
+        "n": 3
+       },
+       "errors": {
+        "max": 0,
+        "median": 0,
+        "min": 0,
+        "n": 3
+       },
+       "loadgen_softirq_frac": {
+        "max": 0.05,
+        "median": 0.05,
+        "min": 0.05,
+        "n": 3
+       },
+       "mem_peak_bytes": {
+        "max": 22020096,
+        "median": 22020096,
+        "min": 22020096,
+        "n": 3
+       },
+       "net_softirq_frac": null,
+       "proxy_cpu_us_per_req": {
+        "max": 101.0,
+        "median": 101.0,
+        "min": 101.0,
+        "n": 3
+       },
+       "proxy_idle_frac": {
+        "max": 0.5,
+        "median": 0.5,
+        "min": 0.5,
+        "n": 3
+       },
+       "proxy_softirq_frac": {
+        "max": 0.01,
+        "median": 0.01,
+        "min": 0.01,
+        "n": 3
+       },
+       "pss_peak_bytes": {
+        "max": 11534336,
+        "median": 11534336,
+        "min": 11534336,
+        "n": 3
+       },
+       "reps": 3,
+       "request_p50_ms": {
+        "max": 1.1,
+        "median": 1.1,
+        "min": 1.1,
+        "n": 3
+       },
+       "request_p999_ms": {
+        "max": 9.0,
+        "median": 9.0,
+        "min": 9.0,
+        "n": 3
+       },
+       "request_p99_ms": {
+        "max": 5.5,
+        "median": 5.5,
+        "min": 5.5,
+        "n": 3
+       },
+       "session_p50_ms": {
+        "max": 3.0,
+        "median": 3.0,
+        "min": 3.0,
+        "n": 3
+       },
+       "session_p999_ms": {
+        "max": 40.0,
+        "median": 40.0,
+        "min": 40.0,
+        "n": 3
+       },
+       "session_p99_ms": {
+        "max": 20.0,
+        "median": 20.0,
+        "min": 20.0,
+        "n": 3
+       }
+      },
+      "2": {
+       "completed_rate": {
+        "max": 4000.0,
+        "median": 4000.0,
+        "min": 4000.0,
+        "n": 3
+       },
+       "errors": {
+        "max": 0,
+        "median": 0,
+        "min": 0,
+        "n": 3
+       },
+       "loadgen_softirq_frac": {
+        "max": 0.05,
+        "median": 0.05,
+        "min": 0.05,
+        "n": 3
+       },
+       "mem_peak_bytes": {
+        "max": 23068672,
+        "median": 23068672,
+        "min": 23068672,
+        "n": 3
+       },
+       "net_softirq_frac": null,
+       "proxy_cpu_us_per_req": {
+        "max": 102.0,
+        "median": 102.0,
+        "min": 102.0,
+        "n": 3
+       },
+       "proxy_idle_frac": {
+        "max": 0.5,
+        "median": 0.5,
+        "min": 0.5,
+        "n": 3
+       },
+       "proxy_softirq_frac": {
+        "max": 0.01,
+        "median": 0.01,
+        "min": 0.01,
+        "n": 3
+       },
+       "pss_peak_bytes": {
+        "max": 12582912,
+        "median": 12582912,
+        "min": 12582912,
+        "n": 3
+       },
+       "reps": 3,
+       "request_p50_ms": {
+        "max": 1.2,
+        "median": 1.2,
+        "min": 1.2,
+        "n": 3
+       },
+       "request_p999_ms": {
+        "max": 9.0,
+        "median": 9.0,
+        "min": 9.0,
+        "n": 3
+       },
+       "request_p99_ms": {
+        "max": 6.0,
+        "median": 6.0,
+        "min": 6.0,
+        "n": 3
+       },
+       "session_p50_ms": {
+        "max": 3.0,
+        "median": 3.0,
+        "min": 3.0,
+        "n": 3
+       },
+       "session_p999_ms": {
+        "max": 40.0,
+        "median": 40.0,
+        "min": 40.0,
+        "n": 3
+       },
+       "session_p99_ms": {
+        "max": 20.0,
+        "median": 20.0,
+        "min": 20.0,
+        "n": 3
+       }
+      },
+      "3": {
+       "completed_rate": {
+        "max": 8000.0,
+        "median": 8000.0,
+        "min": 8000.0,
+        "n": 3
+       },
+       "errors": {
+        "max": 0,
+        "median": 0,
+        "min": 0,
+        "n": 3
+       },
+       "loadgen_softirq_frac": {
+        "max": 0.05,
+        "median": 0.05,
+        "min": 0.05,
+        "n": 3
+       },
+       "mem_peak_bytes": {
+        "max": 24117248,
+        "median": 24117248,
+        "min": 24117248,
+        "n": 3
+       },
+       "net_softirq_frac": null,
+       "proxy_cpu_us_per_req": {
+        "max": 103.0,
+        "median": 103.0,
+        "min": 103.0,
+        "n": 3
+       },
+       "proxy_idle_frac": {
+        "max": 0.5,
+        "median": 0.5,
+        "min": 0.5,
+        "n": 3
+       },
+       "proxy_softirq_frac": {
+        "max": 0.01,
+        "median": 0.01,
+        "min": 0.01,
+        "n": 3
+       },
+       "pss_peak_bytes": {
+        "max": 13631488,
+        "median": 13631488,
+        "min": 13631488,
+        "n": 3
+       },
+       "reps": 3,
+       "request_p50_ms": {
+        "max": 1.3,
+        "median": 1.3,
+        "min": 1.3,
+        "n": 3
+       },
+       "request_p999_ms": {
+        "max": 9.0,
+        "median": 9.0,
+        "min": 9.0,
+        "n": 3
+       },
+       "request_p99_ms": {
+        "max": 6.5,
+        "median": 6.5,
+        "min": 6.5,
+        "n": 3
+       },
+       "session_p50_ms": {
+        "max": 3.0,
+        "median": 3.0,
+        "min": 3.0,
+        "n": 3
+       },
+       "session_p999_ms": {
+        "max": 40.0,
+        "median": 40.0,
+        "min": 40.0,
+        "n": 3
+       },
+       "session_p99_ms": {
+        "max": 20.0,
+        "median": 20.0,
+        "min": 20.0,
+        "n": 3
+       }
+      }
+     }
+    },
+    "upstreamer": {
+     "capacity_index": 5,
+     "capacity_per_rep": [
+      32000.0,
+      32000.0,
+      32000.0
+     ],
+     "capacity_rate": 32000.0,
+     "censored": true,
+     "disturbed_climbs": 0,
+     "reps": 3,
+     "rungs": {
+      "0": {
+       "completed_rate": {
+        "max": 1000.0,
+        "median": 1000.0,
+        "min": 1000.0,
+        "n": 3
+       },
+       "errors": {
+        "max": 0,
+        "median": 0,
+        "min": 0,
+        "n": 3
+       },
+       "loadgen_softirq_frac": {
+        "max": 0.05,
+        "median": 0.05,
+        "min": 0.05,
+        "n": 3
+       },
+       "mem_peak_bytes": {
+        "max": 20971520,
+        "median": 20971520,
+        "min": 20971520,
+        "n": 3
+       },
+       "net_softirq_frac": null,
+       "proxy_cpu_us_per_req": {
+        "max": 100.0,
+        "median": 100.0,
+        "min": 100.0,
+        "n": 3
+       },
+       "proxy_idle_frac": {
+        "max": 0.5,
+        "median": 0.5,
+        "min": 0.5,
+        "n": 3
+       },
+       "proxy_softirq_frac": {
+        "max": 0.01,
+        "median": 0.01,
+        "min": 0.01,
+        "n": 3
+       },
+       "pss_peak_bytes": {
+        "max": 10485760,
+        "median": 10485760,
+        "min": 10485760,
+        "n": 3
+       },
+       "reps": 3,
+       "request_p50_ms": {
+        "max": 1.0,
+        "median": 1.0,
+        "min": 1.0,
+        "n": 3
+       },
+       "request_p999_ms": {
+        "max": 9.0,
+        "median": 9.0,
+        "min": 9.0,
+        "n": 3
+       },
+       "request_p99_ms": {
+        "max": 5.0,
+        "median": 5.0,
+        "min": 5.0,
+        "n": 3
+       },
+       "session_p50_ms": {
+        "max": 3.0,
+        "median": 3.0,
+        "min": 3.0,
+        "n": 3
+       },
+       "session_p999_ms": {
+        "max": 40.0,
+        "median": 40.0,
+        "min": 40.0,
+        "n": 3
+       },
+       "session_p99_ms": {
+        "max": 20.0,
+        "median": 20.0,
+        "min": 20.0,
+        "n": 3
+       }
+      },
+      "1": {
+       "completed_rate": {
+        "max": 2000.0,
+        "median": 2000.0,
+        "min": 2000.0,
+        "n": 3
+       },
+       "errors": {
+        "max": 0,
+        "median": 0,
+        "min": 0,
+        "n": 3
+       },
+       "loadgen_softirq_frac": {
+        "max": 0.05,
+        "median": 0.05,
+        "min": 0.05,
+        "n": 3
+       },
+       "mem_peak_bytes": {
+        "max": 22020096,
+        "median": 22020096,
+        "min": 22020096,
+        "n": 3
+       },
+       "net_softirq_frac": null,
+       "proxy_cpu_us_per_req": {
+        "max": 101.0,
+        "median": 101.0,
+        "min": 101.0,
+        "n": 3
+       },
+       "proxy_idle_frac": {
+        "max": 0.5,
+        "median": 0.5,
+        "min": 0.5,
+        "n": 3
+       },
+       "proxy_softirq_frac": {
+        "max": 0.01,
+        "median": 0.01,
+        "min": 0.01,
+        "n": 3
+       },
+       "pss_peak_bytes": {
+        "max": 11534336,
+        "median": 11534336,
+        "min": 11534336,
+        "n": 3
+       },
+       "reps": 3,
+       "request_p50_ms": {
+        "max": 1.1,
+        "median": 1.1,
+        "min": 1.1,
+        "n": 3
+       },
+       "request_p999_ms": {
+        "max": 9.0,
+        "median": 9.0,
+        "min": 9.0,
+        "n": 3
+       },
+       "request_p99_ms": {
+        "max": 5.5,
+        "median": 5.5,
+        "min": 5.5,
+        "n": 3
+       },
+       "session_p50_ms": {
+        "max": 3.0,
+        "median": 3.0,
+        "min": 3.0,
+        "n": 3
+       },
+       "session_p999_ms": {
+        "max": 40.0,
+        "median": 40.0,
+        "min": 40.0,
+        "n": 3
+       },
+       "session_p99_ms": {
+        "max": 20.0,
+        "median": 20.0,
+        "min": 20.0,
+        "n": 3
+       }
+      },
+      "2": {
+       "completed_rate": {
+        "max": 4000.0,
+        "median": 4000.0,
+        "min": 4000.0,
+        "n": 3
+       },
+       "errors": {
+        "max": 0,
+        "median": 0,
+        "min": 0,
+        "n": 3
+       },
+       "loadgen_softirq_frac": {
+        "max": 0.05,
+        "median": 0.05,
+        "min": 0.05,
+        "n": 3
+       },
+       "mem_peak_bytes": {
+        "max": 23068672,
+        "median": 23068672,
+        "min": 23068672,
+        "n": 3
+       },
+       "net_softirq_frac": null,
+       "proxy_cpu_us_per_req": {
+        "max": 102.0,
+        "median": 102.0,
+        "min": 102.0,
+        "n": 3
+       },
+       "proxy_idle_frac": {
+        "max": 0.5,
+        "median": 0.5,
+        "min": 0.5,
+        "n": 3
+       },
+       "proxy_softirq_frac": {
+        "max": 0.01,
+        "median": 0.01,
+        "min": 0.01,
+        "n": 3
+       },
+       "pss_peak_bytes": {
+        "max": 12582912,
+        "median": 12582912,
+        "min": 12582912,
+        "n": 3
+       },
+       "reps": 3,
+       "request_p50_ms": {
+        "max": 1.2,
+        "median": 1.2,
+        "min": 1.2,
+        "n": 3
+       },
+       "request_p999_ms": {
+        "max": 9.0,
+        "median": 9.0,
+        "min": 9.0,
+        "n": 3
+       },
+       "request_p99_ms": {
+        "max": 6.0,
+        "median": 6.0,
+        "min": 6.0,
+        "n": 3
+       },
+       "session_p50_ms": {
+        "max": 3.0,
+        "median": 3.0,
+        "min": 3.0,
+        "n": 3
+       },
+       "session_p999_ms": {
+        "max": 40.0,
+        "median": 40.0,
+        "min": 40.0,
+        "n": 3
+       },
+       "session_p99_ms": {
+        "max": 20.0,
+        "median": 20.0,
+        "min": 20.0,
+        "n": 3
+       }
+      },
+      "3": {
+       "completed_rate": {
+        "max": 8000.0,
+        "median": 8000.0,
+        "min": 8000.0,
+        "n": 3
+       },
+       "errors": {
+        "max": 0,
+        "median": 0,
+        "min": 0,
+        "n": 3
+       },
+       "loadgen_softirq_frac": {
+        "max": 0.05,
+        "median": 0.05,
+        "min": 0.05,
+        "n": 3
+       },
+       "mem_peak_bytes": {
+        "max": 24117248,
+        "median": 24117248,
+        "min": 24117248,
+        "n": 3
+       },
+       "net_softirq_frac": null,
+       "proxy_cpu_us_per_req": {
+        "max": 103.0,
+        "median": 103.0,
+        "min": 103.0,
+        "n": 3
+       },
+       "proxy_idle_frac": {
+        "max": 0.5,
+        "median": 0.5,
+        "min": 0.5,
+        "n": 3
+       },
+       "proxy_softirq_frac": {
+        "max": 0.01,
+        "median": 0.01,
+        "min": 0.01,
+        "n": 3
+       },
+       "pss_peak_bytes": {
+        "max": 13631488,
+        "median": 13631488,
+        "min": 13631488,
+        "n": 3
+       },
+       "reps": 3,
+       "request_p50_ms": {
+        "max": 1.3,
+        "median": 1.3,
+        "min": 1.3,
+        "n": 3
+       },
+       "request_p999_ms": {
+        "max": 9.0,
+        "median": 9.0,
+        "min": 9.0,
+        "n": 3
+       },
+       "request_p99_ms": {
+        "max": 6.5,
+        "median": 6.5,
+        "min": 6.5,
+        "n": 3
+       },
+       "session_p50_ms": {
+        "max": 3.0,
+        "median": 3.0,
+        "min": 3.0,
+        "n": 3
+       },
+       "session_p999_ms": {
+        "max": 40.0,
+        "median": 40.0,
+        "min": 40.0,
+        "n": 3
+       },
+       "session_p99_ms": {
+        "max": 20.0,
+        "median": 20.0,
+        "min": 20.0,
+        "n": 3
+       }
+      },
+      "4": {
+       "completed_rate": {
+        "max": 16000.0,
+        "median": 16000.0,
+        "min": 16000.0,
+        "n": 3
+       },
+       "errors": {
+        "max": 0,
+        "median": 0,
+        "min": 0,
+        "n": 3
+       },
+       "loadgen_softirq_frac": {
+        "max": 0.05,
+        "median": 0.05,
+        "min": 0.05,
+        "n": 3
+       },
+       "mem_peak_bytes": {
+        "max": 25165824,
+        "median": 25165824,
+        "min": 25165824,
+        "n": 3
+       },
+       "net_softirq_frac": null,
+       "proxy_cpu_us_per_req": {
+        "max": 104.0,
+        "median": 104.0,
+        "min": 104.0,
+        "n": 3
+       },
+       "proxy_idle_frac": {
+        "max": 0.5,
+        "median": 0.5,
+        "min": 0.5,
+        "n": 3
+       },
+       "proxy_softirq_frac": {
+        "max": 0.01,
+        "median": 0.01,
+        "min": 0.01,
+        "n": 3
+       },
+       "pss_peak_bytes": {
+        "max": 14680064,
+        "median": 14680064,
+        "min": 14680064,
+        "n": 3
+       },
+       "reps": 3,
+       "request_p50_ms": {
+        "max": 1.4,
+        "median": 1.4,
+        "min": 1.4,
+        "n": 3
+       },
+       "request_p999_ms": {
+        "max": 9.0,
+        "median": 9.0,
+        "min": 9.0,
+        "n": 3
+       },
+       "request_p99_ms": {
+        "max": 7.0,
+        "median": 7.0,
+        "min": 7.0,
+        "n": 3
+       },
+       "session_p50_ms": {
+        "max": 3.0,
+        "median": 3.0,
+        "min": 3.0,
+        "n": 3
+       },
+       "session_p999_ms": {
+        "max": 40.0,
+        "median": 40.0,
+        "min": 40.0,
+        "n": 3
+       },
+       "session_p99_ms": {
+        "max": 20.0,
+        "median": 20.0,
+        "min": 20.0,
+        "n": 3
+       }
+      },
+      "5": {
+       "completed_rate": {
+        "max": 32000.0,
+        "median": 32000.0,
+        "min": 32000.0,
+        "n": 3
+       },
+       "errors": {
+        "max": 0,
+        "median": 0,
+        "min": 0,
+        "n": 3
+       },
+       "loadgen_softirq_frac": {
+        "max": 0.05,
+        "median": 0.05,
+        "min": 0.05,
+        "n": 3
+       },
+       "mem_peak_bytes": {
+        "max": 26214400,
+        "median": 26214400,
+        "min": 26214400,
+        "n": 3
+       },
+       "net_softirq_frac": null,
+       "proxy_cpu_us_per_req": {
+        "max": 105.0,
+        "median": 105.0,
+        "min": 105.0,
+        "n": 3
+       },
+       "proxy_idle_frac": {
+        "max": 0.5,
+        "median": 0.5,
+        "min": 0.5,
+        "n": 3
+       },
+       "proxy_softirq_frac": {
+        "max": 0.01,
+        "median": 0.01,
+        "min": 0.01,
+        "n": 3
+       },
+       "pss_peak_bytes": {
+        "max": 15728640,
+        "median": 15728640,
+        "min": 15728640,
+        "n": 3
+       },
+       "reps": 3,
+       "request_p50_ms": {
+        "max": 1.5,
+        "median": 1.5,
+        "min": 1.5,
+        "n": 3
+       },
+       "request_p999_ms": {
+        "max": 9.0,
+        "median": 9.0,
+        "min": 9.0,
+        "n": 3
+       },
+       "request_p99_ms": {
+        "max": 7.5,
+        "median": 7.5,
+        "min": 7.5,
+        "n": 3
+       },
+       "session_p50_ms": {
+        "max": 3.0,
+        "median": 3.0,
+        "min": 3.0,
+        "n": 3
+       },
+       "session_p999_ms": {
+        "max": 40.0,
+        "median": 40.0,
+        "min": 40.0,
+        "n": 3
+       },
+       "session_p99_ms": {
+        "max": 20.0,
+        "median": 20.0,
+        "min": 20.0,
+        "n": 3
+       }
+      }
+     }
+    }
+   }
+  }
+ ],
+ "not_applicable": {
+  "caddy": {
+   "h1-all": "limit-client: rate limiting is the third-party caddy-ratelimit module, not in the pinned build",
+   "h1-limit": "limit-client: rate limiting is the third-party caddy-ratelimit module, not in the pinned build",
+   "h1-limit-const": "limit-const: rate limiting is the third-party caddy-ratelimit module, not in the pinned build",
+   "h2-tls-all": "limit-client: rate limiting is the third-party caddy-ratelimit module, not in the pinned build"
+  },
+  "direct": {
+   "h1-all": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2-hash": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2-least": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-limit": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-limit-const": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-metrics": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-tls": "the origin speaks cleartext HTTP/1.1 only",
+   "h2-tls": "the origin speaks cleartext HTTP/1.1 only",
+   "h2-tls-all": "the origin speaks cleartext HTTP/1.1 only",
+   "h3": "the origin speaks cleartext HTTP/1.1 only",
+   "idle-tls": "the origin speaks cleartext HTTP/1.1 only",
+   "large-response": "the origin speaks cleartext HTTP/1.1 only",
+   "large-response-h3": "the origin speaks cleartext HTTP/1.1 only",
+   "large-upload": "the origin speaks cleartext HTTP/1.1 only",
+   "static-h2": "the origin speaks cleartext HTTP/1.1 only",
+   "tls-handshake": "the origin speaks cleartext HTTP/1.1 only"
+  },
+  "envoy": {
+   "static-h2": "proxy only; has no static file server"
+  },
+  "ferron": {
+   "h1-all": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2-hash": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2-least": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-limit": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-limit-const": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-metrics": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h2-tls-all": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h3": "ferron 2.7.0 sends STOP_SENDING (code 0) on every HTTP/3 request stream; h2load counts each request as failed",
+   "large-response-h3": "ferron 2.7.0 sends STOP_SENDING (code 0) on every HTTP/3 request stream; h2load counts each request as failed"
+  },
+  "h2o": {
+   "h1-all": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2-hash": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2-least": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-limit": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-limit-const": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-metrics": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h2-tls-all": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik"
+  },
+  "haproxy": {
+   "static-h2": "proxy only; has no static file server"
+  },
+  "httpd": {
+   "h1-all": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2-hash": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2-least": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-limit": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-limit-const": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-metrics": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h2-tls-all": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h3": "httpd has no HTTP/3 or QUIC support",
+   "large-response-h3": "httpd has no HTTP/3 or QUIC support"
+  },
+  "lighttpd": {
+   "h1-all": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2-hash": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2-least": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-limit": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-limit-const": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-metrics": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h2-tls-all": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h3": "lighttpd has no HTTP/3 or QUIC support",
+   "large-response-h3": "lighttpd has no HTTP/3 or QUIC support"
+  },
+  "nginx": {},
+  "sozu": {
+   "h1-all": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2-hash": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-lb2-least": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-limit": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-limit-const": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h1-metrics": "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik",
+   "h2-tls": "sozu 1.1.1 advertises only http/1.1 in ALPN; its HTTP/2 frontend is compiled out",
+   "h2-tls-all": "sozu 1.1.1 advertises only http/1.1 in ALPN; its HTTP/2 frontend is compiled out",
+   "h3": "sozu has no QUIC listener",
+   "large-response-h3": "sozu has no QUIC listener",
+   "static-h2": "proxy only; has no static file server"
+  },
+  "traefik": {
+   "h1-lb2-hash": "lb-hash: no hash of a request header among its load-balancing strategies (wrr, p2c, hrw on the client IP)",
+   "static-h2": "proxy only; has no static file server"
+  },
+  "upstreamer": {}
+ },
+ "rates": {
+  "fleet@lan": {
+   "h1": 21050.0
+  }
+ }
+}
