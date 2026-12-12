@@ -133,10 +133,12 @@ def method_section() -> list[str]:
             "delays or drops it, charged to the sender. The cost is the same per byte for every server, but "
             "CPU per request on `inet` and `inet-tail` is not comparable with `lan`.",
             "- **Where the packet work runs.** On a delayed path netem releases each direction's packets from a "
-            "timer on the CPU that queued them, so the client's ACKs, and the proxy's ACK-clocked TCP sends, "
-            "run in softirq on the load generator's CPU, charged to no cgroup. TCP servers' CPU per request "
-            "on delayed paths leaves that work out; QUIC servers send from their own processes and carry it. "
-            "Each record holds every role's softirq share and softirqs per second.",
+            "timer on the CPU that queued them, so receive work and the ACK-clocked TCP sends it triggers run in "
+            "softirq on the load generator's and the proxy's CPUs, charged to no cgroup. TCP servers' CPU per "
+            "request on delayed paths leaves that work out; QUIC servers send from their own processes and "
+            "carry it. Receive packet steering would move it to a CPU of its own, but it needs CAP_NET_ADMIN "
+            "in the host's initial namespace, and the harness runs without root. Each record holds every "
+            "role's softirq share and softirqs per second.",
             "- **GRO is off** on the edge link: receivers see wire-sized frames and acknowledge every second "
             "one, more often than behind a NIC with GRO. Servers with costlier ACK processing pay more.",
             "- **Client libraries.** BoringSSL (also envoy's TLS), the `h2` crate (also ferron's HTTP/2, "

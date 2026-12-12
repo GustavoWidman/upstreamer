@@ -163,8 +163,15 @@ loss plus four standard deviations (binomial), else the run is flagged
 it `packet_drops`. Both make the run invalid.
 
 Receive processing stays where loopback puts it: in softirq on the CPU that
-sent the packet. Receive packet steering is a host-wide setting a user
-namespace cannot change, and no NIC interrupt exists to spread the work.
+sent the packet, and no NIC interrupt exists to spread the work. Receive packet
+steering could hand it to a CPU of its own, but a network namespace that a
+user namespace owns cannot set it: writing a device's `rps_cpus` needs
+CAP_NET_ADMIN in the initial user namespace (`store_rps_map` in
+`net/core/net-sysfs.c`), and from the harness's namespaces it fails with
+EPERM. A namespace of the path's own between the client and the proxy would
+not help either: without steering, its forwarding and netem's timers still
+run on the CPU that queued each packet. The `vm-bench-client` test prints that
+write's result and each role's softirq share on a delayed path.
 
 A path takes options after its name: `inet:gro=on` turns on generic receive
 offload on the edge link's two ends. It is off by default, so receivers see
@@ -412,8 +419,13 @@ a server run is meaningful up to it.
   ACKs from a timer on the vCPU that queued them, and the proxy's TCP sends its
   next segments, through tbf and its own netem, in that same softirq. That work
   is charged to no cgroup, so it is missing from the proxy's CPU per request
-  over TCP and not over QUIC, whose servers send from their own processes;
-  `usage.loadgen.softirq_frac` in each record shows how much of it there was.
+  over TCP and not over QUIC, whose servers send from their own processes.
+  The proxy's vCPU does the same for the other direction, also outside its
+  cgroup. In the CI VM, HTTP/1.1 at 200 requests/s over a 20 ms path spent
+  23% of the load generator's vCPU and 21% of the proxy's in softirq, and 2%
+  of the origin's. `usage.<role>.softirq_frac` in each record shows how much
+  there was; see [Network paths](#network-paths) for why it cannot be moved
+  without root.
 
 ## Mix cells
 
