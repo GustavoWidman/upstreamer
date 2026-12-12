@@ -123,6 +123,12 @@ jobs:
             builds: vm
             kvm: true
             checks: vm-upgrade
+          - name: vm bench-net
+            runner: ubuntu-24.04
+            system: x86_64-linux
+            builds: vm-bench-net
+            kvm: true
+            checks: vm-bench-net
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/nix
