@@ -25,13 +25,18 @@ and every run compares netem's drops with the loss the profile asks for.
 A profile without delay or loss has no qdisc on the edge link: GSO packets cross the veth
 whole, as a NIC with TSO and GRO would deliver them, and the MTU alone bounds TCP's segments
 and QUIC's datagrams.
+
+A path takes the option `gro=on|off` as a suffix, as in `inet:gro=on`: on turns on GRO where
+the client and the proxy receive from the edge link, so a receiver coalesces the wire frames of
+a flow as a NIC with GRO would, and acknowledges them together. Off by default: each frame
+reaches TCP on its own.
 """
 
 import json
 import math
 import subprocess
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 from .tools import tool
@@ -66,6 +71,7 @@ DROP_SIGMAS = 4
 VETH = "veth"
 TBF = "sch_tbf"
 NETEM = "sch_netem"
+OPTIONS = {"gro"}
 
 
 @dataclass(frozen=True)
@@ -77,6 +83,7 @@ class PathProfile:
     rtt_ms: float = 0.0
     loss_pct: float = 0.0
     sources: tuple[str, ...] = ()
+    gro: bool = False
 
     @property
     def netem(self) -> bool:
@@ -93,7 +100,11 @@ class PathProfile:
         return (VETH, TBF, NETEM) if self.netem else (VETH,)
 
     def as_dict(self) -> dict:
-        return {k: v for k, v in asdict(self).items() if k not in ("description", "sources")}
+        # The options appear only when on, so records of a default path read as they always did.
+        return {
+            k: v for k, v in asdict(self).items()
+            if k not in ("description", "sources") and not (k in OPTIONS and not v)
+        }
 
 
 LOOPBACK = PathProfile(
@@ -142,23 +153,42 @@ PATHS = {
 }
 
 
+def _switch(name: str, key: str, value: str) -> bool:
+    if value not in ("on", "off"):
+        raise SystemExit(f"path {name!r}: {key} takes on or off, not {value!r}")
+    return value == "on"
+
+
 def path_profile(name: str) -> PathProfile:
     """A named path profile, or an ad-hoc one written as `custom:rtt=40:loss=0.5:mtu=1500`
-    (round trip in ms, loss in percent per direction; omitted values are 0 and 1500). Ad-hoc
-    paths exist for harness checks, not baselines."""
+    (round trip in ms, loss in percent per direction; omitted values are 0 and 1500). Either
+    takes the option `gro=on|off`, as in `inet:gro=on`. Ad-hoc paths exist
+    for harness checks, not baselines."""
     if name in PATHS:
         return PATHS[name]
-    if not name.startswith("custom"):
+    base, *pairs = name.split(":")
+    if base != "custom" and base not in PATHS:
         raise SystemExit(f"unknown path {name!r}; known: {', '.join(PATHS)} or custom:rtt=..:loss=..:mtu=..")
-    values = dict(kv.split("=") for kv in name.split(":")[1:])
-    unknown = set(values) - {"rtt", "loss", "mtu"}
+    try:
+        values = dict(kv.split("=") for kv in pairs)
+    except ValueError:
+        raise SystemExit(f"path {name!r}: write each value as key=value") from None
+    allowed = OPTIONS | ({"rtt", "loss", "mtu"} if base == "custom" else set())
+    unknown = set(values) - allowed
     if unknown:
-        raise SystemExit(f"path {name!r}: unknown keys {sorted(unknown)}")
+        raise SystemExit(f"path {name!r}: unknown keys {sorted(unknown)}; known: {', '.join(sorted(allowed))}")
+    options = {k: _switch(name, k, values[k]) for k in OPTIONS if k in values}
+    if base != "custom":
+        named = PATHS[base]
+        if not named.namespaced and any(options.values()):
+            raise SystemExit(f"path {name!r}: {base} has no edge link to set options on")
+        return replace(named, name=name, **options)
     mtu = int(values.get("mtu", 1500))
     if not 1280 <= mtu <= 9000:
         raise SystemExit(f"path {name!r}: MTU {mtu} outside 1280..9000")
     return PathProfile(
-        name, "ad-hoc path", mtu=mtu, rtt_ms=float(values.get("rtt", 0)), loss_pct=float(values.get("loss", 0))
+        name, "ad-hoc path", mtu=mtu, rtt_ms=float(values.get("rtt", 0)), loss_pct=float(values.get("loss", 0)),
+        **options,
     )
 
 
@@ -402,6 +432,9 @@ class Namespaces(Network):
                                             "rate", TBF_RATE, "burst", str(p.mtu + ETHERNET_HEADER), "limit", "1000000"]},
                     {"role": role, "argv": [tc, "qdisc", "add", "dev", EDGE, "parent", "1:1", "handle", "10:", *netem]},
                 ]
+        if p.gro:
+            ethtool = tool("ethtool").exe("ethtool")
+            cmds += [{"role": role, "argv": [ethtool, "-K", EDGE, "gro", "on"]} for role in ("client", "proxy")]
         self.run(cmds)
 
     def counters(self) -> dict:
