@@ -338,6 +338,12 @@
               plainDeps
               h2load
             ];
+            # nix/tests/bench-net.nix drives the origin too.
+            vm-bench-net = [
+              plainDeps
+              h2load
+              origin
+            ];
             kind = [ (depsWith (plainArgs // kubernetesArgs) null) ];
             unguided = [ (depsWith { } null) ];
             # The binary `bench counts` measures, which check.yml keeps per commit of main so that

@@ -19,6 +19,8 @@
 #   a stop during the handover, a config-only switch, a unit change, and switches whose reload
 #   fails (a package that cannot serve, a config that does not load), which fail and leave the
 #   running proxy serving.
+# - vm-bench-net: the benchmark's emulated network, built and checked by an unprivileged user
+#   (`bench netcheck`), and a short `bench run` of upstreamer across it.
 { self, ... }:
 {
   perSystem =
@@ -47,6 +49,9 @@
         vm-proxy = test ./proxy.nix;
         vm-heimdall = test ./heimdall.nix;
         vm-upgrade = test ./upgrade.nix;
+        vm-bench-net = pkgs.testers.runNixOSTest (
+          import ./bench-net.nix (args // { bench = self'.packages.bench-net; })
+        );
       };
     };
 }
