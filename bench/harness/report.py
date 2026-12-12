@@ -293,11 +293,236 @@ def markdown(summary: dict) -> str:
             for sc, r in sorted(by.items()):
                 lines.append(f"| {prof} | {sc} | {r:,.0f} |")
         lines.append("")
+    if summary.get("mix"):
+        lines += ["# Mix cells", ""] + mix_markdown(summary["mix"])
     lines += ["## Not applicable", "", "| server | scenario | reason |", "|---|---|---|"]
     for server, reasons in sorted(summary["not_applicable"].items()):
         for sc, why in sorted(reasons.items()):
             lines.append(f"| {server} | {sc} | {why} |")
     return "\n".join(lines) + "\n"
+
+
+# Mix cells (mix.py): records in each session's mix.jsonl.
+DISTURBING = frozenset({"foreign_load", "steal", "packet_drops", "netem_overdrop"})
+UNSUSTAINED = frozenset({"rate_missed", "slo_missed"})
+# Every flag that makes a client run invalid (client.CLIENT_INVALID).
+CLIENT_INVALID = INVALID | {"loadgen_lagged"}
+
+
+def load_mix(root: Path, label: str | None = None) -> list[dict]:
+    records = []
+    for path in sorted((root / "sessions").glob("*/mix.jsonl")):
+        for line in path.read_text().splitlines():
+            if line.strip():
+                rec = json.loads(line)
+                if rec.get("kind") == "mix" and (label is None or rec.get("label") == label):
+                    records.append(rec)
+    return records
+
+
+def rung_sustained(rec: dict) -> bool:
+    """The sustained rule: valid (no errors, no work mismatch, no load generator, host or network
+    flag), at least 95% of the offered rate completed and request p99 at most 1 s."""
+    return rec.get("status") == "ok" and not (CLIENT_INVALID | UNSUSTAINED) & set(rec.get("flags", []))
+
+
+def _clean_climb(rungs: list[dict]) -> bool:
+    if not rungs:
+        return False
+    if any(r.get("status") != "ok" or DISTURBING & set(r.get("flags", [])) for r in rungs):
+        return False
+    last = rungs[-1]
+    return not rung_sustained(last) or last["rung"] == len(last["rungs"]) - 1
+
+
+def capacity_index(rungs: list[dict]) -> int:
+    """The highest rung index of a climb sustained with every rung below it; -1 if none."""
+    top = -1
+    for r in sorted(rungs, key=lambda r: r["rung"]):
+        if r["rung"] != top + 1 or not rung_sustained(r):
+            break
+        top = r["rung"]
+    return top
+
+
+def _stat(values: list[float | None]) -> dict | None:
+    vs = [v for v in values if v is not None]
+    if not vs:
+        return None
+    return {"median": statistics.median(vs), "min": min(vs), "max": max(vs), "n": len(vs)}
+
+
+def _dig(rec: dict, *keys):
+    for k in keys:
+        if not isinstance(rec, dict):
+            return None
+        rec = rec.get(k)
+    return rec
+
+
+def _ms(v):
+    return None if v is None else v / 1e3
+
+
+RUNG_METRICS = {
+    "proxy_cpu_us_per_req": lambda r: _dig(r, "cpu_us_per_request", "proxy"),
+    "request_p50_ms": lambda r: _ms(_dig(r, "result", "measured", "latency_us", "request", "p50")),
+    "request_p99_ms": lambda r: _ms(_dig(r, "result", "measured", "latency_us", "request", "p99")),
+    "request_p999_ms": lambda r: _ms(_dig(r, "result", "measured", "latency_us", "request", "p999")),
+    "session_p50_ms": lambda r: _ms(_dig(r, "result", "measured", "latency_us", "session", "p50")),
+    "session_p99_ms": lambda r: _ms(_dig(r, "result", "measured", "latency_us", "session", "p99")),
+    "session_p999_ms": lambda r: _ms(_dig(r, "result", "measured", "latency_us", "session", "p999")),
+    "proxy_idle_frac": lambda r: _dig(r, "usage", "proxy", "idle_frac"),
+    "proxy_softirq_frac": lambda r: _dig(r, "usage", "proxy", "softirq_frac"),
+    "loadgen_softirq_frac": lambda r: _dig(r, "usage", "loadgen", "softirq_frac"),
+    "mem_peak_bytes": lambda r: _dig(r, "proxy", "mem_current_peak_bytes"),
+    "pss_peak_bytes": lambda r: _dig(r, "proxy", "pss_peak_bytes"),
+    "errors": lambda r: _dig(r, "result", "measured", "errors_total"),
+    "completed_rate": lambda r: _dig(r, "result", "window", "rate"),
+}
+
+
+def summarize_mix(records: list[dict]) -> list[dict]:
+    """Per mix cell (profile, path, protocol and ladder), per server, over its repetitions (the
+    last clean climb of each): the capacity, the highest rung sustained, censored when it is the
+    ladder's top; each metric's median and range at every rung, over the repetitions that
+    sustained it; and the rungs every server with a capacity sustained, the equal offered loads
+    the cell compares servers at."""
+    climbs: dict[str, list[dict]] = defaultdict(list)
+    for r in records:
+        climbs[r["climb"]].append(r)
+    chosen: dict[tuple, dict[str, dict[int, list[dict]]]] = defaultdict(lambda: defaultdict(dict))
+    failed: dict[tuple, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for rungs in sorted(climbs.values(), key=lambda rs: min(r.get("started", "") for r in rs)):
+        rungs.sort(key=lambda r: r["rung"])
+        first = rungs[0]
+        cell = (first["profile"], first["path"]["name"], first["protocol"], tuple(first["rungs"]))
+        if _clean_climb(rungs):
+            chosen[cell][first["server"]][first["rep"]] = rungs
+        else:
+            failed[cell][first["server"]] += 1
+    out = []
+    for cell in sorted(set(chosen) | set(failed)):
+        profile, path, protocol, ladder = cell
+        servers = {}
+        for server, reps in sorted(chosen.get(cell, {}).items()):
+            caps = sorted(capacity_index(rs) for rs in reps.values())
+            cap = statistics.median_low(caps)
+            per_rung = {}
+            for i in range(len(ladder)):
+                held = [next(r for r in rs if r["rung"] == i) for rs in reps.values() if capacity_index(rs) >= i]
+                if held:
+                    per_rung[str(i)] = {k: _stat([f(r) for r in held]) for k, f in RUNG_METRICS.items()} | {"reps": len(held)}
+            servers[server] = {
+                "reps": len(reps),
+                "capacity_index": cap,
+                "capacity_rate": ladder[cap] if cap >= 0 else None,
+                "censored": cap == len(ladder) - 1,
+                "capacity_per_rep": [ladder[c] if c >= 0 else None for c in caps],
+                "disturbed_climbs": failed.get(cell, {}).get(server, 0),
+                "rungs": per_rung,
+            }
+        ranked = [s for s, v in servers.items() if v["capacity_index"] >= 0]
+        equal = [i for i in range(len(ladder)) if ranked and all(servers[s]["capacity_index"] >= i for s in ranked)]
+        out.append({
+            "profile": profile,
+            "path": path,
+            "protocol": protocol,
+            "cell": f"{protocol}-mix",
+            "rungs": list(ladder),
+            "servers": servers,
+            "equal_load_rungs": equal,
+            "below_ladder": sorted(s for s, v in servers.items() if v["capacity_index"] < 0),
+            "no_clean_climb": sorted(s for s in failed.get(cell, {}) if s not in servers),
+        })
+    return out
+
+
+def mix_inputs(root: Path, label: str | None = None) -> dict | None:
+    """The trace inputs of the mix cells' runs, from the header of a trace they replayed."""
+    for rec in load_mix(root, label):
+        trace = Path(rec.get("trace") or "")
+        if trace.is_file():
+            with trace.open() as f:
+                return json.loads(f.readline()).get("inputs")
+    return None
+
+
+def _rate(r: float) -> str:
+    return f"{r / 1000:g}k" if r >= 1000 else f"{r:g}"
+
+
+def _cell(st: dict | None, fmt: str, scale: float = 1.0) -> str:
+    if not st:
+        return "-"
+    m, lo, hi = st["median"] * scale, st["min"] * scale, st["max"] * scale
+    if st["n"] > 1 and hi > lo:
+        return f"{m:{fmt}} ({lo:{fmt}}–{hi:{fmt}})"
+    return f"{m:{fmt}}"
+
+
+def capacity_text(v: dict, ladder: list[float]) -> str:
+    if v["capacity_index"] < 0:
+        return f"< {_rate(ladder[0])}"
+    rate = _rate(v["capacity_rate"])
+    return f"≥ {rate} (ladder top)" if v["censored"] else rate
+
+
+MIX_TABLES = [
+    ("Proxy CPU per request (µs, cgroup)", "proxy_cpu_us_per_req", ".1f", 1.0),
+    ("Request latency p50 (ms)", "request_p50_ms", ".2f", 1.0),
+    ("Request latency p99 (ms)", "request_p99_ms", ".2f", 1.0),
+    ("Session latency p99 (ms)", "session_p99_ms", ".1f", 1.0),
+]
+
+
+def mix_markdown(cells: list[dict], level: str = "##") -> list[str]:
+    lines = []
+    for c in cells:
+        ladder = c["rungs"]
+        where = c["profile"] + f" / {c['path']} path"
+        lines += [f"{level} {c['cell']} / {where}", ""]
+        lines.append(f"Ladder: {', '.join(_rate(r) for r in ladder)} req/s. Medians over repetitions, range in brackets.")
+        lines.append("")
+        eq = c["equal_load_rungs"]
+        names = sorted(c["servers"], key=lambda s: (-c["servers"][s]["capacity_index"], s))
+        if eq:
+            for title, key, fmt, scale in MIX_TABLES:
+                lines += [f"{level}# {title} at equal offered load", ""]
+                lines.append("| server | " + " | ".join(f"{_rate(ladder[i])}/s" for i in eq) + " |")
+                lines.append("|---|" + "---:|" * len(eq))
+                for s in names:
+                    rungs = c["servers"][s]["rungs"]
+                    if c["servers"][s]["capacity_index"] < 0:
+                        continue
+                    lines.append(f"| {s} | " + " | ".join(_cell((rungs.get(str(i)) or {}).get(key), fmt, scale) for i in eq) + " |")
+                lines.append("")
+        else:
+            lines += ["No rung is sustained by every server with a capacity on this ladder.", ""]
+        if c["below_ladder"]:
+            lines += [f"Below the ladder's lowest rung, so left out of the equal-load tables: {', '.join(c['below_ladder'])}.", ""]
+        lines += [f"{level}# Capacity", "", "| server | highest rung sustained (median) | per repetition | repetitions | disturbed climbs |",
+                  "|---|---:|---|---:|---:|"]
+        for s in names:
+            v = c["servers"][s]
+            per = ", ".join("-" if x is None else _rate(x) for x in v["capacity_per_rep"])
+            lines.append(f"| {s} | {capacity_text(v, ladder)} | {per} | {v['reps']} | {v['disturbed_climbs']} |")
+        for s in c["no_clean_climb"]:
+            lines.append(f"| {s} | no clean climb | | 0 | |")
+        lines.append("")
+        lines += [f"{level}# Memory against load: peak cgroup memory / PSS (MiB)", ""]
+        lines.append("| server | " + " | ".join(f"{_rate(r)}/s" for r in ladder) + " |")
+        lines.append("|---|" + "---:|" * len(ladder))
+        for s in names:
+            rungs = c["servers"][s]["rungs"]
+            row = []
+            for i in range(len(ladder)):
+                m = rungs.get(str(i)) or {}
+                mem, pss = m.get("mem_peak_bytes"), m.get("pss_peak_bytes")
+                row.append("-" if not mem else f"{mem['median'] / 2**20:.1f} / {(pss or {}).get('median', 0) / 2**20:.1f}")
+            lines.append(f"| {s} | " + " | ".join(row) + " |")
+        lines.append("")
+    return lines
 
 
 def write(root: Path, summary: dict, name: str = "summary") -> tuple[Path, Path]:

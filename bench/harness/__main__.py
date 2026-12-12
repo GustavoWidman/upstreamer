@@ -24,7 +24,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import client, counts, full, mix, netcheck, report, upstreamer
+from . import client, counts, docs, full, mix, netcheck, report, upstreamer
 from . import topology as t
 from .network import LOOPBACK, PATHS, open_network, path_profile
 from .loadgen import h2load_flags as loadgen_flags
@@ -85,6 +85,8 @@ def prepare_upstreamer(servers: list, a: argparse.Namespace) -> None:
 
 def write_report(root: Path, label: str | None) -> dict:
     summary = report.summarize(report.load(root, label=label))
+    summary["mix"] = report.summarize_mix(report.load_mix(root, label=label))
+    summary["inputs"] = report.mix_inputs(root, label)
     name = f"summary-{label}" if label else "summary"
     md, js = report.write(root, summary, name)
     print(f"wrote {md} and {js}")
@@ -125,7 +127,14 @@ def cmd_run(a: argparse.Namespace) -> None:
 
 
 def cmd_report(a: argparse.Namespace) -> None:
-    write_report(a.out, a.label)
+    if a.summary:
+        summary = json.loads(a.summary.read_text())
+    else:
+        summary = write_report(a.out, a.label)
+    if a.markdown:
+        loopback = json.loads(a.loopback_summary.read_text()) if a.loopback_summary else None
+        a.markdown.write_text(docs.page(summary, a.repo, loopback))
+        print(f"wrote {a.markdown}")
 
 
 def cmd_refresh(a: argparse.Namespace) -> None:
@@ -370,6 +379,9 @@ def main() -> None:
 
     sp = sub.add_parser("report", help="summarize stored results")
     sp.add_argument("--label", default=None)
+    sp.add_argument("--markdown", type=Path, help="also write the benchmarks page (docs/benchmarks.md) to this file")
+    sp.add_argument("--summary", type=Path, help="build the page from this summary JSON instead of the stored results")
+    sp.add_argument("--loopback-summary", type=Path, help="a loopback run's summary JSON, shown as a historical section")
     sp.set_defaults(func=cmd_report)
 
     sp = sub.add_parser("quick", help="upstreamer only, against stored competitor medians")
