@@ -95,6 +95,7 @@
           python3
           rustc
           cargo
+          iproute2
           ;
       }
       # wrk2, the open-loop HTTP/1.1 client, does not build for aarch64, so the
@@ -140,6 +141,33 @@
         '';
       };
 
+      # `bench netcheck`, and `bench run` of upstreamer over an emulated path, with no competitor:
+      # the closed-loop load generators, the origin and iproute2 on the flake's nixpkgs, for the
+      # NixOS test that proves the network model (nix/tests/bench-net.nix).
+      netManifest = manifestOf main {
+        inherit (config.legacyPackages.load) h2load origin;
+        inherit (main)
+          wrk
+          oha
+          openssl
+          python3
+          iproute2
+          ;
+      };
+      net = main.writeShellApplication {
+        name = "bench-net";
+        runtimeInputs = with main; [
+          python3
+          util-linux
+          git
+        ];
+        text = ''
+          export BENCH_TOOLS=${netManifest}
+          export PYTHONPATH=${harness}''${PYTHONPATH:+:$PYTHONPATH}
+          exec python3 -m harness "$@"
+        '';
+      };
+
       bench = pkgs.writeShellApplication {
         name = "bench";
         runtimeInputs = with pkgs; [
@@ -167,6 +195,7 @@
         bench-h2load = h2load;
         inherit bench;
         bench-counts = counts;
+        bench-net = net;
       };
 
       apps.bench = {
