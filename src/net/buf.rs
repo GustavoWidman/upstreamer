@@ -72,13 +72,18 @@ impl BufPool {
         buf.resize(LARGE, 0);
         buf
     }
-    /// Keeps a buffer from [`BufPool::take_filled`] filled, unless the large buffers are at
-    /// their cap. One whose length changed goes to [`BufPool::put`].
+    /// Keeps a buffer from [`BufPool::take_filled`] filled. One whose length changed goes
+    /// to [`BufPool::put`].
     pub fn put_filled(&self, buf: BytesMut) {
         if buf.len() != LARGE {
             return self.put(buf);
         }
         let mut large = self.large.borrow_mut();
+        // A burst of TLS handshakes can fill the pool with cleared buffers. Keep one
+        // ready to seal or each small response can fault in another 64 KiB of pages.
+        if large.len() == KEEP_LARGE && large.filled.is_empty() {
+            large.cleared.pop();
+        }
         if large.len() < KEEP_LARGE {
             large.filled.push(buf);
         }
@@ -108,9 +113,11 @@ impl BufPool {
             }
             c if c <= 2 * LARGE => {
                 let mut large = self.large.borrow_mut();
-                // At the cap, a cleared buffer displaces a filled one: a filled loan can zero
-                // a cleared buffer, but a cleared loan does not take a filled one.
-                if large.len() < KEEP_LARGE || large.filled.pop().is_some() {
+                // A cleared loan cannot use a filled buffer. Displace all but the last.
+                if large.len() == KEEP_LARGE && large.filled.len() > 1 {
+                    large.filled.pop();
+                }
+                if large.len() < KEEP_LARGE {
                     large.cleared.push(buf);
                 }
             }
@@ -445,6 +452,23 @@ mod tests {
             "cleared buffers displace filled ones at the cap"
         );
         assert_eq!(pool.large.borrow().filled.len(), KEEP_LARGE - 10);
+    }
+
+    #[test]
+    fn a_burst_of_handshakes_leaves_a_buffer_ready_to_seal() {
+        let pool = BufPool::default();
+        let mut out = pool.take_filled();
+        out[0] = 7;
+        let mut handshakes: Vec<_> = (0..=KEEP_LARGE).map(|_| pool.take_large()).collect();
+        let last = handshakes.pop().unwrap();
+        for buf in handshakes {
+            pool.put(buf);
+        }
+        pool.put_filled(out);
+        pool.put(last);
+
+        assert_eq!(pool.large.borrow().len(), KEEP_LARGE);
+        assert_eq!(pool.take_filled()[0], 7, "no need to zero another buffer");
     }
 
     #[test]
