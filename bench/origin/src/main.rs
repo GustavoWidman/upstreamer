@@ -9,6 +9,10 @@
 //! request path. `--listen` may repeat: every address serves the same thing,
 //! and `/__stats` counts the requests each address after the first took, so a
 //! balancing proxy's split is visible.
+//!
+//! `--log-targets <file>` appends the request target of every counted request to the file, one
+//! per line, so a test can check that the URLs a load generator sent reached the origin intact.
+//! It writes once per request and is meant for checks, not measured runs.
 
 use std::net::SocketAddr;
 use std::sync::OnceLock;
@@ -31,6 +35,7 @@ const MAX_LISTEN: usize = 4;
 /// these, so a single-address origin does no extra counting.
 static LISTENER_REQUESTS: [AtomicU64; MAX_LISTEN] = [const { AtomicU64::new(0) }; MAX_LISTEN];
 static LISTENERS: OnceLock<usize> = OnceLock::new();
+static TARGETS: OnceLock<std::sync::Mutex<std::fs::File>> = OnceLock::new();
 
 fn payload() -> &'static [u8] {
     static PAYLOAD: OnceLock<Vec<u8>> = OnceLock::new();
@@ -51,6 +56,10 @@ fn parse_args() -> Args {
         match flag.as_str() {
             "--listen" => listen.push(value.parse().expect("--listen <addr:port>")),
             "--threads" => threads = value.parse().expect("--threads <n>"),
+            "--log-targets" => {
+                let file = std::fs::OpenOptions::new().create(true).append(true).open(&value).expect("--log-targets <file>");
+                TARGETS.set(std::sync::Mutex::new(file)).expect("one --log-targets");
+            }
             _ => panic!("unknown flag {flag}"),
         }
     }
@@ -167,9 +176,13 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>, ()> {
             expect_continue = true;
         }
     }
-    let path = req.path.unwrap_or("/");
-    let path = path.split('?').next().unwrap_or(path);
+    let target = req.path.unwrap_or("/");
+    let path = target.split('?').next().unwrap_or(target);
     let counted = path != "/__stats";
+    if counted && let Some(log) = TARGETS.get() {
+        use std::io::Write;
+        let _ = log.lock().unwrap().write_all(format!("{target}\n").as_bytes());
+    }
     if counted && req.method != Some("GET") {
         NON_GET_REQUESTS.fetch_add(1, Ordering::Relaxed);
     }
