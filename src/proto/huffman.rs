@@ -265,19 +265,11 @@ const CODES: [(u32, u8); 257] = [
     (0x3fffffff, 30),
 ];
 
-/// One step of the decoder: the node reached after 4 more bits, and the symbol those bits
-/// completed, if any.
-#[derive(Clone, Copy)]
-struct Step {
-    next: u8,
-    flags: u8,
-    symbol: u8,
-}
-
-/// The 4 bits completed a symbol.
-const EMIT: u8 = 1;
-/// The 4 bits ran into EOS, which a string must not contain.
-const FAIL: u8 = 2;
+/// A step that finishes no symbol holds just the next node in its low byte.
+/// A step that emits holds the symbol there and the next node plus two in
+/// its high byte. A high byte of one marks EOS, forbidden inside a string.
+const EOS: u16 = 1 << 8;
+const EMIT: u16 = 2 << 8;
 
 /// The code tree has 257 leaves, so 256 inner nodes; node 0 is the root.
 const NODES: usize = 256;
@@ -312,22 +304,14 @@ const fn tree() -> [[u16; 2]; NODES] {
     tree
 }
 
-const fn steps() -> [[Step; 16]; NODES] {
+const fn steps() -> [[u16; 16]; NODES] {
     let tree = tree();
-    let mut steps = [[Step {
-        next: 0,
-        flags: 0,
-        symbol: 0,
-    }; 16]; NODES];
+    let mut steps = [[0; 16]; NODES];
     let mut from = 0;
     while from < NODES {
         let mut nibble = 0;
         while nibble < 16 {
-            let mut step = Step {
-                next: 0,
-                flags: 0,
-                symbol: 0,
-            };
+            let mut symbol = None;
             let mut node = from;
             let mut bit = 4;
             while bit > 0 {
@@ -335,17 +319,20 @@ const fn steps() -> [[Step; 16]; NODES] {
                 let child = tree[node][(nibble >> bit) & 1];
                 if child < LEAF {
                     node = child as usize;
-                } else if child == LEAF + 256 {
-                    step.flags |= FAIL;
-                    node = 0;
                 } else {
-                    step.flags |= EMIT;
-                    step.symbol = (child - LEAF) as u8;
+                    symbol = Some(child - LEAF);
                     node = 0;
                 }
             }
-            step.next = node as u8;
-            steps[from][nibble] = step;
+            steps[from][nibble] = match symbol {
+                None => node as u16,
+                Some(256) => EOS,
+                Some(byte) => {
+                    // At most three bits follow a completed symbol in a nibble.
+                    assert!(node < 254);
+                    EMIT + ((node as u16) << 8) + byte
+                }
+            };
             nibble += 1;
         }
         from += 1;
@@ -368,7 +355,7 @@ const fn endings() -> [bool; NODES] {
     ok
 }
 
-static STEPS: [[Step; 16]; NODES] = steps();
+static STEPS: [[u16; 16]; NODES] = steps();
 static ENDINGS: [bool; NODES] = endings();
 
 /// A string that is not a sequence of whole symbols followed by valid padding.
@@ -383,13 +370,14 @@ pub(super) fn decode(coded: &[u8], out: &mut Vec<u8>) -> Result<(), BadCode> {
     for &byte in coded {
         for nibble in [byte >> 4, byte & 15] {
             let step = STEPS[node][usize::from(nibble)];
-            if step.flags & FAIL != 0 {
-                return Err(BadCode);
-            }
-            if step.flags & EMIT != 0 {
-                out.push(step.symbol);
-            }
-            node = usize::from(step.next);
+            node = match step {
+                0..EOS => usize::from(step as u8),
+                EOS => return Err(BadCode),
+                _ => {
+                    out.push(step as u8);
+                    usize::from(((step - EMIT) >> 8) as u8)
+                }
+            };
         }
     }
     if ENDINGS[node] { Ok(()) } else { Err(BadCode) }
