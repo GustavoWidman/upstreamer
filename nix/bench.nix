@@ -25,6 +25,7 @@
         src = ../bench/origin;
         cargoLock.lockFile = ../bench/origin/Cargo.lock;
       };
+      client = pkgs.callPackage ./bench-client.nix { };
 
       harness = lib.fileset.toSource {
         root = ../bench;
@@ -85,7 +86,7 @@
       };
 
       tools = servers // {
-        inherit origin h2load;
+        inherit origin h2load client;
         inherit (pkgs)
           wrk
           oha
@@ -141,12 +142,15 @@
         '';
       };
 
-      # `bench netcheck`, and `bench run` of upstreamer over an emulated path, with no competitor:
-      # the closed-loop load generators, the origin and iproute2 on the flake's nixpkgs, for the
-      # NixOS test that proves the network model (nix/tests/bench-net.nix).
+      # `bench netcheck`, `bench run` of upstreamer over an emulated path, and `bench client`
+      # against upstreamer, nginx and h2o: the load generators, the origin, iproute2 and those
+      # two servers on the flake's nixpkgs, for the NixOS tests that prove the network model
+      # (nix/tests/bench-net.nix) and the open-loop client (nix/tests/bench-client.nix).
       netManifest = manifestOf main {
-        inherit (config.legacyPackages.load) h2load origin;
+        inherit (config.legacyPackages.load) h2load origin client;
+        nginx = main.nginxMainline;
         inherit (main)
+          h2o
           wrk
           oha
           openssl
@@ -192,6 +196,7 @@
     lib.mkIf (supported ? ${system}) {
       packages = {
         bench-origin = origin;
+        bench-client = client;
         bench-h2load = h2load;
         inherit bench;
         bench-counts = counts;
@@ -211,6 +216,7 @@
         packages = [
           bench
           origin
+          client
           h2load
           pkgs.curl
           pkgs.wrk

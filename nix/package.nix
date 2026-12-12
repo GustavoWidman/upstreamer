@@ -303,8 +303,12 @@
       legacyPackages = {
         inherit plain;
         # The HTTP/3 h2load and the origin the profile trains with, which `bench counts` drives
-        # too: the package job's cache entry already holds them.
-        load = { inherit (profileOf { }) h2load origin; };
+        # too: the package job's cache entry already holds them. bench/client, the open-loop
+        # load generator, on the same nixpkgs.
+        load = {
+          inherit (profileOf { }) h2load origin;
+          client = pkgs.callPackage ./bench-client.nix { };
+        };
         ci =
           let
             vendor = craneLib.vendorCargoDeps { inherit (args) src; };
@@ -343,6 +347,13 @@
               plainDeps
               h2load
               origin
+            ];
+            # nix/tests/bench-client.nix drives bench/client against upstreamer, nginx and h2o.
+            vm-bench-client = [
+              plainDeps
+              h2load
+              origin
+              (pkgs.callPackage ./bench-client.nix { })
             ];
             kind = [ (depsWith (plainArgs // kubernetesArgs) null) ];
             unguided = [ (depsWith { } null) ];
