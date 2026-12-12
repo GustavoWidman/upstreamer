@@ -1,0 +1,387 @@
+"""bench client: bench/client, open loop, against servers over a network path.
+
+For each path it builds the network and starts the origin; for each server it starts the
+server once (its TLS listener serves HTTP/1.1, HTTP/2 and HTTP/3); for each protocol and each
+offered rate it draws a trace (`bench-client trace`) and replays it from the client's
+namespace on the load generator's CPUs (`bench-client replay`). `direct` replaces the proxy
+with `bench-client sink` in the origin's namespace on the origin's CPUs: the client's own
+ceiling, since the origin speaks cleartext HTTP/1.1 only.
+
+The client prints a line when its measured window opens and one when it closes; the harness
+reads the proxy's cgroup CPU time, every role's CPU breakdown and the path's counters at those
+two lines, so CPU per request covers the same window on both sides.
+
+Several rates make a climb: it stops after the first rate the server does not sustain. A rate
+is sustained when the run is valid (no errors, no work mismatch, no load generator or network
+flag), the responses completed in the window reach 95% of the offered rate, and the request
+p99 is at most 1 s.
+
+Each run is one JSON line in the session's client.jsonl, apart from the matrix's results.
+"""
+
+import json
+import os
+import subprocess
+import time
+from collections import Counter
+from pathlib import Path
+
+from . import topology as t
+from .loadgen import SNI
+from .network import open_network, path_profile
+from .procs import CpuSnapshot, Scope, breakdown
+from .runner import INVALID, LOADGEN_IDLE_MIN, ORIGIN_IDLE_MIN, Origin, Runner, RunSpec, Session, now, pin_harness, probe
+from .scenarios import Capability, lookup
+from .servers import registry
+from .tools import tool
+
+# Each protocol: the capability a server needs, and the scenario whose probe shows it ready.
+PROTOCOLS = {
+    "h1": (Capability.TLS, "h1-tls"),
+    "h2": (Capability.H2, "h2-tls"),
+    "h3": (Capability.H3, "h3"),
+}
+SUSTAINED_SHARE = 0.95
+SLO_P99_MS = 1000
+READY_TIMEOUT = 45.0
+# The client's own result is invalid when its send lag shows it fell behind its schedule.
+CLIENT_INVALID = INVALID | {"loadgen_lagged"}
+
+
+def exe() -> str:
+    return tool("client").exe("bench-client")
+
+
+def make_trace(protocol: str, rate: float, duration_s: float, seed: int, inputs: Path | None, out: Path) -> dict:
+    argv = [exe(), "trace", "--protocol", protocol, "--rate", f"{rate:g}", "--duration", f"{duration_s:g}",
+            "--seed", str(seed), "--out", str(out)]
+    if inputs:
+        argv += ["--inputs", str(inputs)]
+    p = subprocess.run(argv, capture_output=True, text=True, check=True)
+    return json.loads(p.stdout.strip().splitlines()[-1])
+
+
+def trace_paths(trace: Path) -> Counter:
+    """Every request target of a trace, counted."""
+    got: Counter = Counter()
+    with trace.open() as f:
+        next(f)
+        for line in f:
+            for r in json.loads(line)["requests"]:
+                got[f"/bytes/{r['bytes']}?u={r['id']}"] += 1
+    return got
+
+
+def replay(net, cpus: tuple[int, ...], trace: Path, host: str, port: int, warmup_s: float, drain_s: float,
+           lag_limit_us: int, stall_us: int, out: Path, log: Path, at_mark) -> tuple[int, float]:
+    """Runs the replay pinned to `cpus` in the client's namespace, calling `at_mark(name)` when
+    the client opens and closes its measured window. Returns the exit code and the process's
+    CPU seconds."""
+    argv = [exe(), "replay", "--trace", str(trace), "--target", f"{host}:{port}", "--sni", SNI,
+            "--authority", f"{SNI}:{port}", "--warmup", f"{warmup_s:g}", "--drain", f"{drain_s:g}",
+            "--cpus", t.cpulist(cpus), "--lag-limit-us", str(lag_limit_us), "--stall-us", str(stall_us),
+            "--out", str(out)]
+    if net.client_sources:
+        argv += ["--sources", net.client_sources]
+    with log.open("ab") as lf:
+        proc = subprocess.Popen(["taskset", "-c", t.cpulist(cpus), *net.argv("client", argv)],
+                                stdout=subprocess.PIPE, stderr=lf, stdin=subprocess.DEVNULL)
+        for line in proc.stdout:
+            lf.write(line)
+            lf.flush()
+            if line.startswith(b"BENCH_CLIENT window-"):
+                at_mark(line.split()[1].decode())
+        _, status, usage = os.wait4(proc.pid, 0)
+    return os.waitstatus_to_exitcode(status), usage.ru_utime + usage.ru_stime
+
+
+def start_sink(session: Session, net, profile: t.Profile, run_dir: Path) -> Scope:
+    net.ports_free("origin", net.origin_host, (t.TLS_PORT,))
+    a = session.assets
+    argv = [exe(), "sink", "--listen", f"{net.origin_host}:{t.TLS_PORT}", "--cert", str(a.cert), "--key", str(a.key),
+            "--cpus", t.cpulist(profile.origin)]
+    return Scope("sink", net.argv("origin", argv), profile.origin, run_dir / "sink.log")
+
+
+def wait_ready(protocol: str, scope: Scope | None, run_dir: Path, net, host: str) -> None:
+    sc = lookup(PROTOCOLS[protocol][1])
+    deadline = time.monotonic() + READY_TIMEOUT
+    reason = "not probed"
+    while time.monotonic() < deadline:
+        if scope and not scope.alive():
+            raise RuntimeError(f"the server exited during startup: {scope.log}")
+        reason = probe(sc, t.TLS_PORT, run_dir, net, host)
+        if reason is None:
+            return
+        time.sleep(0.25)
+    raise RuntimeError(f"not ready for {protocol}: {reason}")
+
+
+SOFTIRQS = ("NET_RX", "NET_TX", "TIMER", "HRTIMER", "SCHED")
+
+
+def softirqs() -> dict[str, list[int]]:
+    """Per-CPU counts of the softirqs that carry packets and timers, from /proc/softirqs."""
+    out = {}
+    with open("/proc/softirqs") as f:
+        for line in f:
+            name, _, counts = line.partition(":")
+            if name.strip() in SOFTIRQS:
+                out[name.strip()] = [int(c) for c in counts.split()]
+    return out
+
+
+def usage_of(a: CpuSnapshot, b: CpuSnapshot, cpus, cpu_s: float | None, sa=None, sb=None) -> dict:
+    bd = breakdown(a, b, cpus)
+    capacity = (b.at - a.at) * len(cpus)
+    out = {
+        "idle_frac": min(1.0, (bd["idle"] + bd["iowait"]) / capacity),
+        "user_frac": (bd["user"] + bd["nice"]) / capacity,
+        "system_frac": bd["system"] / capacity,
+        "softirq_frac": (bd["softirq"] + bd["irq"]) / capacity,
+        "steal_frac": bd["steal"] / capacity,
+    }
+    if cpu_s is not None:
+        out["cpu_s"] = cpu_s
+        out["util"] = cpu_s / capacity
+    if sa and sb:
+        # Softirqs raised per second on these CPUs: where the path's packet and timer work ran.
+        out["softirqs_per_s"] = {
+            name: round(sum(sb[name][c] - sa[name][c] for c in cpus) / (b.at - a.at)) for name in sa
+        }
+    return out
+
+
+def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
+    session, net, profile, server = ctx["session"], ctx["net"], ctx["profile"], ctx["server"]
+    scope, origin, a = ctx["scope"], ctx["origin"], ctx["args"]
+    run_dir: Path = ctx["run_dir"]
+    tag = f"{protocol}-{rate:g}-r{rep}"
+    trace = run_dir / f"trace-{tag}.jsonl"
+    record = {
+        "schema": 1,
+        "kind": "client",
+        "session": session.id,
+        "label": session.label,
+        "started": now(),
+        "server": server.name,
+        "server_version": server.version,
+        "protocol": protocol,
+        "path": net.profile.as_dict(),
+        "profile": profile.name,
+        "rate_target": rate,
+        "rep": rep,
+        "seed": a.seed,
+        "warmup_s": a.warmup,
+        "duration_s": a.duration,
+        "cpus": {"proxy": profile.proxy, "origin": profile.origin, "loadgen": profile.loadgen},
+        "client_version": tool("client").version,
+        "trace": str(trace),
+        "run_dir": str(run_dir),
+    }
+    record["trace_summary"] = make_trace(protocol, rate, a.warmup + a.duration, a.seed + rep, a.inputs, trace)
+    marks: dict = {}
+    far = ctx["far"]
+
+    def mark(name: str) -> None:
+        marks[name] = {
+            "cpu": CpuSnapshot.take(),
+            "softirqs": softirqs(),
+            "proxy": scope.cpu_seconds() if scope else None,
+            "far": far.cpu_seconds(),
+            "net": net.counters(),
+        }
+
+    targets = ctx.get("targets")
+    target_offset = targets.stat().st_size if targets and targets.exists() else 0
+    o_before = origin.stats()
+    host = net.origin_host if not server.launches else net.server_host
+    out = run_dir / f"result-{tag}.json"
+    rc, cpu_total = replay(net, profile.loadgen, trace, host, t.TLS_PORT, a.warmup, a.drain, a.lag_limit_us, a.stall_us, out,
+                           run_dir / f"client-{tag}.log", mark)
+    o_after = origin.stats()
+    flags = []
+    if rc != 0 or not out.exists() or set(marks) != {"window-start", "window-end"}:
+        record.update(status="failed", failure=f"bench-client exited {rc}: see {run_dir / f'client-{tag}.log'}",
+                      flags=["loadgen_failed"], valid=False, sustained=False)
+        return record
+    result = json.loads(out.read_text())
+    record["result"] = result
+    s, e = marks["window-start"], marks["window-end"]
+    window = e["cpu"].at - s["cpu"].at
+    proxy_cpu = None if scope is None else e["proxy"] - s["proxy"]
+    far_cpu = e["far"] - s["far"]
+    sq = (s["softirqs"], e["softirqs"])
+    usage = {
+        "loadgen": usage_of(s["cpu"], e["cpu"], profile.loadgen, result["window"]["cpu_s"], *sq),
+        "origin": usage_of(s["cpu"], e["cpu"], profile.origin, far_cpu, *sq),
+    }
+    if scope:
+        usage["proxy"] = usage_of(s["cpu"], e["cpu"], profile.proxy, proxy_cpu, *sq)
+    if profile.harness:
+        usage["harness"] = usage_of(s["cpu"], e["cpu"], profile.harness, None, *sq)
+    record["window_s"] = window
+    record["usage"] = usage
+    m = result["measured"]
+    done = result["window"]["requests"]
+    per = lambda cpu: cpu * 1e6 / done if done and cpu is not None else None  # noqa: E731
+    record["cpu_us_per_request"] = {
+        "client": result["window"]["cpu_us_per_request"] or None,
+        "proxy": per(proxy_cpu),
+        # The far end: the origin behind a proxy, or the sink in a direct run.
+        "far": per(far_cpu),
+    }
+    if record["cpu_us_per_request"]["proxy"]:
+        record["cpu_us_per_request"]["client_over_proxy"] = record["cpu_us_per_request"]["client"] / record["cpu_us_per_request"]["proxy"]
+    origin_requests = o_after["requests"] - o_before["requests"]
+    record["origin"] = {"requests": origin_requests, "client_requests_ok": result["all_requests_ok"]}
+    net_window, net_flags = net.window(s["net"], e["net"])
+    if net_window is not None:
+        record["network"] = net_window
+    if targets:
+        with targets.open() as f:
+            f.seek(target_offset)
+            got = Counter(line.strip() for line in f if "?u=" in line)
+        want = trace_paths(trace)
+        record["targets"] = {
+            "sent": sum(want.values()),
+            "arrived": sum(got.values()),
+            "missing": sum((want - got).values()),
+            "unexpected": sum((got - want).values()),
+        }
+        if m["errors_total"] == 0 and got != want:
+            flags.append("work_mismatch")
+    if m["errors_total"]:
+        flags.append("errors")
+    if result["lagged"]:
+        flags.append("loadgen_lagged")
+    if usage["loadgen"]["idle_frac"] < LOADGEN_IDLE_MIN:
+        flags.append("loadgen_saturated")
+    if usage["origin"]["idle_frac"] < ORIGIN_IDLE_MIN:
+        flags.append("sink_saturated" if not server.launches else "origin_saturated")
+    if m["errors_total"] == 0 and m["k"] != result["trace"]["measured"]["k"]:
+        flags.append("work_mismatch")
+    if server.launches and origin_requests != result["all_requests_ok"]:
+        flags.append("work_mismatch")
+    if not server.launches and origin_requests > 10:
+        flags.append("work_mismatch")
+    if result["window"]["rate"] < SUSTAINED_SHARE * result["offered_rate"]:
+        flags.append("rate_missed")
+    p99 = m["latency_us"]["request"].get("p99")
+    if p99 is None or p99 / 1e3 > SLO_P99_MS:
+        flags.append("slo_missed")
+    flags = sorted(set(flags) | set(net_flags))
+    valid = not (CLIENT_INVALID & set(flags))
+    record.update(status="ok", flags=flags, valid=valid,
+                  sustained=valid and not {"rate_missed", "slo_missed"} & set(flags), cpu_s_total=cpu_total)
+    return record
+
+
+def line(r: dict) -> str:
+    if r["status"] != "ok":
+        return f"{r['server']} {r['protocol']} {r['rate_target']:g}/s: {r['status']} {r.get('failure')}"
+    m, c = r["result"]["measured"], r["cpu_us_per_request"]
+    h = m["handshakes"]
+    fmt = lambda v: "-" if v is None else f"{v:.1f}"  # noqa: E731
+    return (
+        f"{r['server']} {r['protocol']} {r['rate_target']:g}/s: offered {r['result']['offered_rate']:.0f}/s, "
+        f"completed {r['result']['window']['rate']:.0f}/s, p50 {m['latency_us']['request'].get('p50', 0) / 1e3:.2f} ms, "
+        f"p99 {m['latency_us']['request'].get('p99', 0) / 1e3:.2f} ms, errors {m['errors_total']}, "
+        f"resumed {h['resumed']} of {h['returning_sessions']} returning, send lag p99 {m['send_lag_us'].get('p99', 0)} us, "
+        f"CPU us/req client {fmt(c['client'])} proxy {fmt(c['proxy'])} far {fmt(c['far'])}"
+        f"{'' if r['sustained'] else ' NOT SUSTAINED'} flags={','.join(r['flags'])}"
+    )
+
+
+def rates(a) -> list[float]:
+    if a.ladder:
+        start, _, steps = a.ladder.partition("x")
+        return [float(start) * 2**i for i in range(int(steps or 1))]
+    return [float(r) for r in a.rates.split(",") if r]
+
+
+def main(a, prepare_upstreamer) -> None:
+    reg = registry()
+    servers = [reg[n] for n in a.servers.split(",") if n]
+    prepare_upstreamer(servers, a)
+    profile = t.profile(a.profile)
+    pin_harness(profile)
+    session = Session(a.out, a.repo, a.label)
+    results = session.dir / "client.jsonl"
+    print(f"session {session.id}: {results}", flush=True)
+    climb = rates(a)
+    records = []
+    with results.open("a") as sink:
+        for path_name in [p for p in a.paths.split(",") if p]:
+            path = path_profile(path_name)
+            slug = path.name.replace(":", "_")
+            net = open_network(path, session.dir / f"network-{slug}.log")
+            runner = Runner(session, net)
+            targets = session.dir / f"origin-targets-{slug}.log" if a.log_targets else None
+            try:
+                net.ports_free("origin", net.origin_host, (t.ORIGIN_PORT, t.ORIGIN_PORT2))
+                runner.origin = Origin(profile, session.dir, net, log_targets=targets)
+                for server in servers:
+                    run_dir = session.dir / "runs" / f"client-{slug}-{server.name}"
+                    run_dir.mkdir(parents=True)
+                    scope = sink_scope = None
+                    try:
+                        if server.launches:
+                            scope = runner.start_server(RunSpec(server, lookup("h2-tls"), profile, "open", None, 0, 0, 0), run_dir)
+                            host = net.server_host
+                        else:
+                            sink_scope = start_sink(session, net, profile, run_dir)
+                            host = net.origin_host
+                        far = sink_scope or runner.origin.scope
+                        for protocol in [p for p in a.protocols.split(",") if p]:
+                            cap = PROTOCOLS[protocol][0]
+                            if server.launches and not server.supports(cap):
+                                print(f"{path.name} {server.name} {protocol}: n/a ({server.not_applicable.get(cap, 'not supported')})", flush=True)
+                                continue
+                            wait_ready(protocol, scope or sink_scope, run_dir, net, host)
+                            ctx = dict(session=session, net=net, profile=profile, server=server, scope=scope, far=far,
+                                       origin=runner.origin, args=a, run_dir=run_dir, targets=targets)
+                            for rep in range(a.reps):
+                                for rate in climb:
+                                    rec = run_one(ctx, protocol, rate, rep)
+                                    records.append(rec)
+                                    sink.write(json.dumps(rec, sort_keys=True) + "\n")
+                                    sink.flush()
+                                    print(f"{path.name} {line(rec)}", flush=True)
+                                    if len(climb) > 1 and not rec.get("sustained"):
+                                        break
+                    finally:
+                        for sc in (scope, sink_scope):
+                            if sc:
+                                sc.stop()
+            finally:
+                if runner.origin:
+                    runner.origin.stop()
+                net.close()
+    bad = [r for r in records if r["status"] != "ok"]
+    print(f"{len(records)} runs, {len(bad)} failed; {results}")
+    raise SystemExit(1 if bad else 0)
+
+
+def add_parser(sub, prepare_upstreamer) -> None:
+    sp = sub.add_parser("client", help="bench/client open loop against servers over a network path")
+    sp.add_argument("--servers", default="upstreamer", help="comma list; `direct` runs the client against its own sink")
+    sp.add_argument("--protocols", default="h1,h2,h3", help="comma list of h1 (HTTP/1.1 over TLS), h2, h3")
+    sp.add_argument("--paths", default="lan", help="network path profiles, as for run")
+    sp.add_argument("--profile", default="fleet", help="CPU layout")
+    group = sp.add_mutually_exclusive_group()
+    group.add_argument("--rates", default="1000", help="offered request rates, a comma list; several make a climb")
+    group.add_argument("--ladder", help="START[xSTEPS]: STEPS rates doubling from START, climbed until one is not sustained")
+    sp.add_argument("--duration", type=float, default=8, help="seconds of measured window per rate")
+    sp.add_argument("--warmup", type=float, default=2, help="seconds of sessions before the window, not measured")
+    sp.add_argument("--drain", type=float, default=10, help="seconds the client waits for sessions still running at the end")
+    sp.add_argument("--lag-limit-us", type=int, default=1000,
+                    help="send lag p99 above which a run is flagged loadgen_lagged")
+    sp.add_argument("--stall-us", type=int, default=0,
+                    help="have the client list task polls and wake-ups this many us long or late (0: off)")
+    sp.add_argument("--reps", type=int, default=1)
+    sp.add_argument("--seed", type=int, default=1, help="trace seed; repetition r uses seed + r")
+    sp.add_argument("--inputs", type=Path, help="trace inputs JSON (default: bench/client/inputs.json, built in)")
+    sp.add_argument("--log-targets", action="store_true", help="have the origin log every request target and compare them with the trace")
+    sp.add_argument("--label", default="client")
+    sp.set_defaults(func=lambda a: main(a, prepare_upstreamer))
