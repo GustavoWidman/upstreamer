@@ -82,6 +82,32 @@ in
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("user@1000.service")
 
+    with subtest("where a delayed path's packet work runs"):
+        # Receive packet steering would move it to a CPU of the path's own, but a network
+        # namespace that a user namespace owns cannot set it: the kernel asks for CAP_NET_ADMIN
+        # in the initial user namespace (store_rps_map, net/core/net-sysfs.c).
+        rc, out = machine.execute(
+            "runuser -u bench -- unshare -Urnm sh -c '"
+            "ip link add name probe0 type veth peer name probe1 && mount -t sysfs sysfs /sys && "
+            "echo 1 > /sys/class/net/probe0/queues/rx-0/rps_cpus' 2>&1"
+        )
+        print(f"rps_cpus from a user namespace: exit {rc}: {out.strip()}")
+        # Each role's softirq share over a 20 ms path shows where its packet work ran.
+        print(machine.succeed(bench(
+            "client --servers upstreamer --paths custom:rtt=20 --protocols h1,h2 --profile ${profile} "
+            "--rates 200 --warmup 2 --duration 5 --drain 10 --lag-limit-us 100000 --label softirq"
+        )))
+        lines = machine.succeed("cat /home/bench/results/sessions/*/client.jsonl").splitlines()
+        for r in map(json.loads, lines):
+            if r["label"] != "softirq" or r["status"] != "ok":
+                continue
+            u = r["usage"]
+            print("softirq", r["path"]["name"], r["protocol"], json.dumps({
+                role: {"softirq_frac": round(u[role]["softirq_frac"], 3), "idle_frac": round(u[role]["idle_frac"], 3),
+                       "softirqs_per_s": u[role].get("softirqs_per_s")}
+                for role in ("loadgen", "proxy", "origin") if role in u
+            }), "flags", r["flags"], "cpu_us_per_request", r["cpu_us_per_request"])
+
     with subtest("bench client against upstreamer, nginx and h2o"):
         # Each path with its rate and window in seconds.
         runs = [("lan", 200, 5), ("custom:rtt=20", 50, 10)]
