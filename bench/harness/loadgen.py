@@ -13,13 +13,16 @@ import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from .network import Network
 from .scenarios import CLIENT_KEYS, Endpoint, Protocol, Scenario, client_key
 from .tools import tool
 from .topology import H1_PORT, HOST, STATIC_PORT, TLS_PORT
 
 # Every TLS client sends this SNI, as real clients do; the certificate covers it.
-# wrk takes SNI from the URL host, so its URLs name it and wrk falls back from
-# ::1 to 127.0.0.1; h2load connects to the IP and gets the name via --sni.
+# wrk and oha take SNI from the URL host, so their URLs name it. On loopback wrk falls back
+# from ::1 to 127.0.0.1; on a namespaced path the name resolves to nothing the client's
+# namespace reaches, so wrk's script and oha's --connect-to send them to the proxy's address.
+# h2load connects to the IP and gets the name via --sni.
 SNI = "localhost"
 IDLE_HOLD_S = 10
 
@@ -99,12 +102,14 @@ class LoadResult:
 
 @dataclass(frozen=True)
 class Plan:
-    """One load generator invocation: what to run and how to read its output."""
+    """One load generator invocation: what to run and how to read its output. `command` is
+    `argv` moved into the client's network namespace, the one to execute."""
 
     tool: str
     argv: list[str]
     output: Path
     log: Path | None
+    command: list[str]
 
     def parse(self) -> LoadResult:
         text = self.output.read_text(errors="replace")
@@ -117,8 +122,18 @@ class Plan:
         return _parse_h2load(self, text)
 
 
-def _wrk_script(scenario: Scenario, path: Path) -> Path:
+def _wrk_script(scenario: Scenario, path: Path, connect: tuple[str, int] | None = None) -> Path:
     lines = [f'wrk.method = "{scenario.method}"']
+    if connect:
+        # wrk resolves the URL's host and keeps the addresses it can connect to; this sends
+        # every thread to the proxy's address while SNI and Host still name the URL's host.
+        lines.append(
+            f"""
+function wrk.resolve(host, service)
+  wrk.addrs = wrk.lookup("{connect[0]}", "{connect[1]}")
+end
+"""
+        )
     if scenario.request_bytes:
         lines.append(f'wrk.body = string.rep("x", {scenario.request_bytes})')
         lines.append('wrk.headers["Content-Type"] = "application/octet-stream"')
@@ -176,21 +191,31 @@ def plan(
     tag: str,
     rate: float | None = None,
     port_override: int | None = None,
+    net: Network | None = None,
+    host: str | None = None,
 ) -> Plan:
-    """Build the load generator command for one window of `duration_s`.
+    """Build the load generator command for one window of `duration_s`, run from the
+    client's side of `net` (loopback by default) against `host` (default the proxy's address).
 
     `rate` (requests per second, total) switches to open loop.
     """
+    net = net or Network()
+    host = host or net.server_host
     threads = max(1, min(len(cpus), scenario.connections))
     output = workdir / f"{tag}.out"
+    target_port = port(scenario, port_override)
+
+    def made(name: str, argv: list[str], log: Path | None = None) -> Plan:
+        return Plan(name, argv, output, log, net.argv("client", argv))
+
     if scenario.idle:
         argv = [
             tool("python3").exe("python3"), "-m", "harness.idle_client",
-            "--host", HOST, "--port", str(port(scenario, port_override)), "--sni", SNI,
+            "--host", host, "--port", str(target_port), "--sni", SNI,
             "--path", scenario.path, "--connections", str(scenario.connections),
             "--hold", str(IDLE_HOLD_S),
         ]
-        return Plan("idle_client", argv, output, None)
+        return made("idle_client", argv)
     if scenario.loadgen == "oha":
         argv = [
             tool("oha").exe("oha"), "-z", f"{duration_s}s", "-c", str(scenario.connections),
@@ -202,12 +227,16 @@ def plan(
             raise ValueError(f"oha adapter does not implement scenario {scenario.name}")
         if rate:
             argv += ["-q", str(max(1, round(rate))), "--latency-correction"]
-        target = url(scenario, port_override, HOST if scenario.endpoint is Endpoint.H1 else SNI)
-        return Plan("oha", [*argv, target], output, None)
+        if scenario.endpoint is not Endpoint.H1 and net.namespaced:
+            argv += ["--connect-to", f"{SNI}:{target_port}:{host}:{target_port}"]
+        target = url(scenario, port_override, host if scenario.endpoint is Endpoint.H1 else SNI)
+        return made("oha", [*argv, target])
     if scenario.protocol is Protocol.H1:
-        target = url(scenario, port_override, HOST if scenario.endpoint is Endpoint.H1 else SNI)
+        named = scenario.endpoint is not Endpoint.H1
+        target = url(scenario, port_override, SNI if named else host)
         name = "wrk2" if rate else "wrk"
-        script = _wrk_script(scenario, workdir / f"{tag}.lua")
+        connect = (host, target_port) if named and net.namespaced else None
+        script = _wrk_script(scenario, workdir / f"{tag}.lua", connect)
         argv = [
             tool(name).exe(name),
             "-t",
@@ -223,11 +252,11 @@ def plan(
         ]
         if rate:
             argv += ["-R", str(max(1, round(rate)))]
-        return Plan(name, [*argv, target], output, None)
+        return made(name, [*argv, target])
 
     if scenario.request_bytes or scenario.close_per_request:
         raise ValueError(f"h2load adapter does not implement scenario {scenario.name}")
-    target = url(scenario, port_override)
+    target = url(scenario, port_override, host)
     log = workdir / f"{tag}.reqlog"
     argv = [
         tool("h2load").exe("h2load"),
@@ -244,7 +273,7 @@ def plan(
     ]
     if rate:
         argv.append(f"--rps={rate / scenario.connections:.3f}")
-    return Plan("h2load", [*argv, target], output, log)
+    return made("h2load", [*argv, target], log)
 
 
 def _parse_wrk(p: Plan, text: str) -> LoadResult:

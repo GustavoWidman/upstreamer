@@ -35,6 +35,12 @@ class Context:
     pkg: Path
     # The run's scenario; a scenario with features renders the server's feature template.
     scenario: Scenario | None = None
+    # The proxy's listening address, the origin's address, and the address client requests
+    # arrive from (the trusted peer of the scenarios behind a trusted proxy). All three are
+    # 127.0.0.1 on loopback; the network module gives each its own on a namespaced path.
+    host: str = t.HOST
+    origin_host: str = t.HOST
+    client_host: str = t.HOST
 
     @property
     def features(self) -> frozenset[Feature]:
@@ -42,12 +48,13 @@ class Context:
 
     def values(self) -> dict[str, str]:
         return {
-            "host": t.HOST,
-            "origin_host": t.HOST,
+            "host": self.host,
+            "client_host": self.client_host,
+            "origin_host": self.origin_host,
             "origin_port": str(t.ORIGIN_PORT),
-            "origin": f"{t.HOST}:{t.ORIGIN_PORT}",
+            "origin": f"{self.origin_host}:{t.ORIGIN_PORT}",
             "origin_port2": str(t.ORIGIN_PORT2),
-            "origin2": f"{t.HOST}:{t.ORIGIN_PORT2}",
+            "origin2": f"{self.origin_host}:{t.ORIGIN_PORT2}",
             "h1_port": str(t.H1_PORT),
             "tls_port": str(t.TLS_PORT),
             "static_port": str(t.STATIC_PORT),

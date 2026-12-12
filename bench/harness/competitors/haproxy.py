@@ -28,7 +28,7 @@ def features(ctx: Context) -> dict[str, str]:
     if f & {F.LB_ROUND_ROBIN, F.LB_LEAST, F.LB_HASH}:
         backend.append(f"    server origin2 {v['origin2']}{check}")
     if F.TRUSTED in f:
-        frontend.append(f"    http-request set-src hdr_ip(x-forwarded-for,-1) if {{ src {v['host']} }}")
+        frontend.append(f"    http-request set-src hdr_ip(x-forwarded-for,-1) if {{ src {v['client_host']} }}")
     if F.LIMIT_CLIENT in f:
         if F.TRUSTED in f:
             table, key = "type ip", "src"
@@ -74,7 +74,7 @@ SERVER = Server(
         "limits: a stick table storing http_req_rate(1s), tracked by track-sc0 on req.hdr(X-Client) (or src after "
         f"set-src), or on int(1) for one bucket; deny 429 above {LIMIT_CLIENT_RATE} or {LIMIT_CONST_RATE} per second",
         f"metrics: the built-in Prometheus exporter (USE_PROMEX) on a loopback frontend at {METRICS_PATH}",
-        "trusted: http-request set-src hdr_ip(x-forwarded-for,-1) if the peer is 127.0.0.1",
+        "trusted: http-request set-src hdr_ip(x-forwarded-for,-1) if the peer is the load generator's address",
     ),
     tuning=(
         "nbthread = profile vCPUs",

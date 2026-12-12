@@ -21,7 +21,7 @@ def features(ctx: Context) -> dict[str, str]:
     if F.HEALTH in f:
         proxy += [f"\t\thealth_uri {HEALTH_PATH}", f"\t\thealth_interval {HEALTH_INTERVAL_S}s"]
     if F.TRUSTED in f:
-        servers += [f"\t\ttrusted_proxies static {v['host']}/32", "\t\tclient_ip_headers X-Forwarded-For"]
+        servers += [f"\t\ttrusted_proxies static {v['client_host']}/32", "\t\tclient_ip_headers X-Forwarded-For"]
     if F.METRICS in f:
         glob.append("\tmetrics")
         sites.append(f"\nhttp://:{v['admin_port']} {{\n\tbind {v['host']}\n\tmetrics {METRICS_PATH}\n}}")
@@ -56,7 +56,7 @@ SERVER = Server(
         f"health: health_uri {HEALTH_PATH}, health_interval {HEALTH_INTERVAL_S}s",
         f"metrics: the global metrics option (HTTP request metrics) and the metrics handler at {METRICS_PATH} "
         "on a loopback site (the admin API stays off)",
-        "trusted: servers trusted_proxies static 127.0.0.1/32 with client_ip_headers X-Forwarded-For",
+        "trusted: servers trusted_proxies static <the load generator's address>/32 with client_ip_headers X-Forwarded-For",
     ),
     tuning=(
         "GOMAXPROCS = profile vCPUs",
