@@ -1,0 +1,7 @@
+{
+  "format": "bench-ladders/1",
+  "ladders": {},
+  "notes": [
+    "Offered request rates for the mix cells, per CPU profile, path and protocol, written by `bench calibrate`. Each ladder is six rates doubling up to `top`, the highest rate on the grid 1000 * 2^k that bench/client sustained against its own sink in every calibration repetition. A server that sustains the top rung is reported as at least that rung."
+  ]
+}

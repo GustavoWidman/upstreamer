@@ -1,0 +1,79 @@
+"""When a run may start: the deadline a session must end by, and how long each kind of run takes.
+
+The bench host is powered off at a fixed time each night, so a session never starts a run that
+could end past its deadline. Each run's estimate is its worst case; a run that would not fit is
+not started, the session closes cleanly, and a later invocation with the same results directory
+picks up what is missing.
+"""
+
+import datetime as dt
+import time
+from dataclasses import dataclass
+
+# Worst-case seconds per run, by kind; `plan` sums the expected ones.
+SERVER_START_S = 4.0
+QUIET_GATE_S = 2.0
+# One rung: a trace drawn, 2 s settle, 8 s measured, and the drain of the sessions still open
+# when the trace ends, which the client waits for up to its --drain (10 s). On a delayed path an
+# HTTP/1.1 session of many requests outlasts the window by seconds.
+RUNG_S = 10.0
+RUNG_OVERHEAD_S = 2.0
+RUNG_DRAIN_EXPECTED_S = 2.0
+RUNG_DRAIN_WORST_S = 10.0
+NETCHECK_PATH_S = 90.0
+IDLE_RUN_S = 40.0
+
+
+def rung_s(worst: bool) -> float:
+    return RUNG_S + RUNG_OVERHEAD_S + (RUNG_DRAIN_WORST_S if worst else RUNG_DRAIN_EXPECTED_S)
+
+
+def climb_s(rungs: float, worst: bool = True) -> float:
+    return QUIET_GATE_S + SERVER_START_S + rungs * rung_s(worst)
+
+
+def micro_s(warmup_s: float, duration_s: float) -> float:
+    return QUIET_GATE_S + SERVER_START_S + warmup_s + duration_s + 2.0
+
+
+def parse_deadline(text: str, now: dt.datetime | None = None) -> dt.datetime:
+    """`HH:MM` is the next time the host's clock reads that, within 24 hours; an ISO date and
+    time (`2026-12-13T06:30`) is that instant in host local time, and may already be past."""
+    now = now or dt.datetime.now().astimezone()
+    try:
+        hh, mm = text.split(":")
+        at = now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+    except ValueError:
+        try:
+            at = dt.datetime.fromisoformat(text)
+        except ValueError:
+            raise SystemExit(f"--deadline {text!r}: give HH:MM or YYYY-MM-DDTHH:MM (host local time)") from None
+        return at if at.tzinfo else at.astimezone()
+    return at if at > now else at + dt.timedelta(days=1)
+
+
+@dataclass
+class Gate:
+    """Lets a run start only if it ends by the deadline. Once one does not fit, no later run
+    starts either, so runs are never reordered around the deadline."""
+
+    deadline: float | None = None  # epoch seconds
+    clock: object = time.time
+    closed: bool = False
+
+    @classmethod
+    def until(cls, deadline: dt.datetime | None) -> "Gate":
+        return cls(deadline.timestamp() if deadline else None)
+
+    def remaining(self) -> float:
+        return float("inf") if self.deadline is None else self.deadline - self.clock()
+
+    def allows(self, seconds: float) -> bool:
+        if not self.closed and self.remaining() < seconds:
+            self.closed = True
+        return not self.closed
+
+    def quiet_wait(self, seconds: float, limit: float) -> float:
+        """How long the quiet gate may wait before a run of `seconds`: `limit`, or less, so the
+        run still fits after the wait."""
+        return max(0.0, min(limit, self.remaining() - seconds))
