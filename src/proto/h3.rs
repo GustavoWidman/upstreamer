@@ -54,8 +54,14 @@ pub(crate) type H3Body<'a> = request::Body<'a, quinn::Connection>;
 /// client may have open at once and `keepAlive` is how long a connection without traffic stays
 /// open.
 pub(crate) fn transport(server: &ServerParams) -> Arc<quinn::TransportConfig> {
+    // A 4 KiB ceiling lets large paths amortize QUIC framing while
+    // bounding a full ten-segment GSO send to 40 KiB. Quinn starts at
+    // 1200 and only raises the payload size after a successful probe.
+    let mut discovery = quinn::MtuDiscoveryConfig::default();
+    discovery.upper_bound(4096);
     let mut transport = quinn::TransportConfig::default();
     transport
+        .mtu_discovery_config(Some(discovery))
         .max_concurrent_bidi_streams(server.max_streams.into())
         .max_idle_timeout(quinn::IdleTimeout::try_from(server.keep_alive).ok())
         // Nothing reads a DATAGRAM frame (RFC 9221), so none is offered: quinn would
