@@ -166,6 +166,21 @@ Receive processing stays where loopback puts it: in softirq on the CPU that
 sent the packet. Receive packet steering is a host-wide setting a user
 namespace cannot change, and no NIC interrupt exists to spread the work.
 
+A path takes options after its name: `inet:gro=on` turns on generic receive
+offload on the edge link's two ends. It is off by default, so receivers see
+wire-sized frames and acknowledge every second one; with it on they see
+coalesced segments, as behind a NIC with GRO, and acknowledge less often.
+Whether that changes a server's numbers is measured, not assumed: on the bench
+host,
+
+    nix run .#bench -- netcheck --paths inet,inet:gro=on --profile fleet
+    nix run .#bench -- client --servers upstreamer,nginx,haproxy --paths inet,inet:gro=on \
+      --protocols h1,h2 --profile fleet --ladder 2000x6 --label gro
+
+compares the two: netcheck shows the frames and segments each way, and the
+client runs show proxy CPU per request and latency at each rate with and
+without it.
+
 ### netcheck
 
 `bench netcheck [--paths lan,custom:rtt=20:loss=1] [--profile fleet]
