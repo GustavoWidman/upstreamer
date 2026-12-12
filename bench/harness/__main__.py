@@ -10,6 +10,7 @@
   bench counts   instructions, allocations and syscalls per request, base binary against head
   bench counts-report  one report from the results of several counts runs
   bench netcheck prove the emulated network: packet sizes, delay, loss, accounting
+  bench client   bench/client open loop against servers over a network path
 """
 
 import argparse
@@ -20,7 +21,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import counts, netcheck, report, upstreamer
+from . import client, counts, netcheck, report, upstreamer
 from . import topology as t
 from .network import LOOPBACK, PATHS, open_network, path_profile
 from .loadgen import h2load_flags as loadgen_flags
@@ -402,6 +403,7 @@ def main() -> None:
 
     counts.add_parsers(sub)
     netcheck.add_parser(sub, prepare_upstreamer)
+    client.add_parser(sub, prepare_upstreamer)
 
     sp = sub.add_parser("tuning", help="print every server's settings and their sources")
     sp.set_defaults(func=cmd_tuning)

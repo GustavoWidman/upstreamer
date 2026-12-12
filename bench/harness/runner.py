@@ -97,15 +97,17 @@ class Assets:
 
 
 class Origin:
-    def __init__(self, profile: t.Profile, log_dir: Path, net: Network | None = None):
+    def __init__(self, profile: t.Profile, log_dir: Path, net: Network | None = None, log_targets: Path | None = None):
         self.profile = profile
         self.net = net or Network()
         host = self.net.origin_host
+        # A check may have the origin write every request target it serves to a file.
+        extra = ["--log-targets", str(log_targets)] if log_targets else []
         self.scope = Scope(
             "origin",
             self.net.argv("origin", [
                 tool("origin").exe("bench-origin"), "--listen", f"{host}:{t.ORIGIN_PORT}",
-                "--listen", f"{host}:{t.ORIGIN_PORT2}", "--threads", str(len(profile.origin)),
+                "--listen", f"{host}:{t.ORIGIN_PORT2}", "--threads", str(len(profile.origin)), *extra,
             ]),
             profile.origin,
             log_dir / f"origin-{profile.name}.log",
