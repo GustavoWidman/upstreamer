@@ -21,6 +21,9 @@
 #   running proxy serving.
 # - vm-bench-net: the benchmark's emulated network, built and checked by an unprivileged user
 #   (`bench netcheck`), and a short `bench run` of upstreamer across it.
+# - vm-bench-client: bench/client, the open-loop load generator, against upstreamer, nginx and h2o
+#   over HTTP/1.1, HTTP/2 and HTTP/3 on two paths: targets, sizes, requests per connection,
+#   resumption and the send schedule match the trace.
 { self, ... }:
 {
   perSystem =
@@ -51,6 +54,9 @@
         vm-upgrade = test ./upgrade.nix;
         vm-bench-net = pkgs.testers.runNixOSTest (
           import ./bench-net.nix (args // { bench = self'.packages.bench-net; })
+        );
+        vm-bench-client = pkgs.testers.runNixOSTest (
+          import ./bench-client.nix (args // { bench = self'.packages.bench-net; })
         );
       };
     };

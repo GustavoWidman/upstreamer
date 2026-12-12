@@ -129,6 +129,12 @@ jobs:
             builds: vm-bench-net
             kvm: true
             checks: vm-bench-net
+          - name: vm bench-client
+            runner: ubuntu-24.04
+            system: x86_64-linux
+            builds: vm-bench-client
+            kvm: true
+            checks: vm-bench-client
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/nix
