@@ -44,7 +44,7 @@ from pathlib import Path
 from . import loadgen, upstreamer
 from . import topology as t
 from .runner import Assets, wait_port_free
-from .scenarios import LARGE, Scenario, lookup
+from .scenarios import LARGE, Protocol, Scenario, lookup
 from .servers import Context
 from .tools import tool
 
@@ -117,6 +117,10 @@ REQUEST_METRICS = (
     Metric("bytes", "bytes allocated", 16, 0),
     Metric("syscalls", "syscalls", 0.5, 2),
 )
+QUIC_METRICS = (
+    Metric("udp_sent", "UDP datagrams to client", math.inf, 2),
+    Metric("udp_received", "UDP datagrams from client", math.inf, 2),
+)
 IDLE_METRICS = (
     Metric("held", "heap bytes held", 16, 0),
     Metric("blocks", "heap blocks held", 0.5, 2),
@@ -163,6 +167,8 @@ def threshold(scenario: str, m: Metric) -> float:
 
 
 def metrics_of(plan: Plan) -> tuple[Metric, ...]:
+    if plan.scenario.protocol is Protocol.H3:
+        return REQUEST_METRICS + QUIC_METRICS
     return IDLE_METRICS if plan.scenario.idle else REQUEST_METRICS
 
 
@@ -385,7 +391,7 @@ tracepoint:sched:sched_process_exit /pid == $1 && tid == $1/ { clear(@live); exi
 # Load
 
 
-def _h2load(plan: Plan, requests: int, run_dir: Path, assets: Assets) -> None:
+def _h2load(plan: Plan, requests: int, run_dir: Path, assets: Assets) -> dict[str, int]:
     sc = plan.scenario
     argv = [tool("h2load").exe("h2load"), "-n", str(requests), "-c", "1", "-m", "1", "-t", "1",
             *loadgen.h2load_flags(sc)]
@@ -396,6 +402,14 @@ def _h2load(plan: Plan, requests: int, run_dir: Path, assets: Assets) -> None:
     out = subprocess.run([*argv, loadgen.url(sc)], capture_output=True, text=True, cwd=run_dir, timeout=600).stdout
     if f"{requests} succeeded" not in out or f"status codes: {requests} 2xx" not in out:
         raise RuntimeError(f"h2load did not get {requests} 2xx:\n{out[-2000:]}")
+    if sc.protocol is not Protocol.H3:
+        return {}
+    # h2load counts datagrams before combining sends and after splitting receives.
+    # Report them from the proxy's side, including ACKs and other control traffic.
+    udp = re.search(r"UDP datagram: (\d+) sent, (\d+) received", out)
+    if not udp or f"({requests * sc.response_bytes}) data" not in out:
+        raise RuntimeError(f"missing UDP counts or wrong HTTP/3 body size:\n{out[-2000:]}")
+    return {"udp_sent": int(udp[2]), "udp_received": int(udp[1])}
 
 
 def _upload(assets: Assets) -> Path:
@@ -590,9 +604,10 @@ def traced(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> dict:
         tracer = Tracer(proxy, binary, run_dir, idle=False)
         _h2load(plan, plan.warm, run_dir, assets)
         marks = [tracer.mark()]
+        traffic = []
         for _ in range(PAIRS):
             for requests in (n, 2 * n):
-                _h2load(plan, requests, run_dir, assets)
+                traffic.append(_h2load(plan, requests, run_dir, assets))
                 marks.append(tracer.mark())
     finally:
         proxy.stop()
@@ -615,7 +630,11 @@ def traced(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> dict:
             "by_syscall": {k: v for k, v in calls.items() if v},
         })
     mid = sorted(pairs, key=lambda p: p["syscalls"])[PAIRS // 2]
+    # Each client reports just its own connection, unlike the cumulative trace.
+    udp = {k: statistics.median((b[k] - a[k]) / n for a, b in zip(traffic[::2], traffic[1::2]))
+           for k in traffic[0]}
     return {
+        **udp,
         "allocations": statistics.median(p["allocations"] for p in pairs),
         "bytes": statistics.median(p["bytes"] for p in pairs),
         "syscalls": mid["syscalls"],
