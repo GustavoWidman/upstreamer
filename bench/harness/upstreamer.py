@@ -32,7 +32,7 @@ def _site(name: str, port: int, routes: list[dict], ctx: Context, http3: bool | 
     site = {
         "name": name,
         "hosts": ["*"],
-        "listen": [f"{t.HOST}:{port}"],
+        "listen": [f"{ctx.host}:{port}"],
         "routes": routes,
     }
     if http3 is not None:
@@ -41,9 +41,10 @@ def _site(name: str, port: int, routes: list[dict], ctx: Context, http3: bool | 
     return site
 
 
-def _feature_routes(features: frozenset[Feature]) -> list[dict]:
+def _feature_routes(ctx: Context) -> list[dict]:
     """The proxy route of a feature scenario: a limit step, then the proxy step."""
-    origin = f"http://{t.HOST}:{t.ORIGIN_PORT}"
+    features = ctx.features
+    origin = f"http://{ctx.origin_host}:{t.ORIGIN_PORT}"
     routes: list[dict] = []
     if Feature.LIMIT_CLIENT in features:
         # Behind a trusted peer the client is its forwarded address, the default key.
@@ -60,7 +61,7 @@ def _feature_routes(features: frozenset[Feature]) -> list[dict]:
     }
     for feature, policy in balance.items():
         if feature in features:
-            proxy = {"to": [origin, f"http://{t.HOST}:{t.ORIGIN_PORT2}"], "balance": policy}
+            proxy = {"to": [origin, f"http://{ctx.origin_host}:{t.ORIGIN_PORT2}"], "balance": policy}
     if Feature.HEALTH in features:
         assert isinstance(proxy, dict), "health checks need a balanced proxy"
         proxy["health"] = {"active": {"path": HEALTH_PATH, "interval": f"{HEALTH_INTERVAL_S}s"}}
@@ -70,7 +71,7 @@ def _feature_routes(features: frozenset[Feature]) -> list[dict]:
 
 def config(ctx: Context) -> dict:
     features = ctx.features
-    proxy = _feature_routes(features) if features else [{"proxy": f"http://{t.HOST}:{t.ORIGIN_PORT}"}]
+    proxy = _feature_routes(ctx) if features else [{"proxy": f"http://{ctx.origin_host}:{t.ORIGIN_PORT}"}]
     out = {
         "version": 1,
         "workers": ctx.workers,
@@ -85,7 +86,7 @@ def config(ctx: Context) -> dict:
             _site("metrics", t.ADMIN_PORTS[0], [{"when": {"path": METRICS_PATH}, "metrics": {}}], ctx)
         )
     if Feature.TRUSTED in features:
-        out["trustedProxies"] = {"from": [f"{t.HOST}/32"], "header": "X-Forwarded-For"}
+        out["trustedProxies"] = {"from": [f"{ctx.client_host}/32"], "header": "X-Forwarded-For"}
     return out
 
 
@@ -131,6 +132,14 @@ def build(src: Path) -> Build:
     return _build
 
 
+def prebuilt(binary: Path) -> Build:
+    """Run an upstreamer binary that was built elsewhere, such as in CI."""
+    global _build
+    binary = binary.resolve()
+    _build = Build(binary, binary.parent, "prebuilt", False)
+    return _build
+
+
 def built() -> Build:
     if _build is None:
         raise RuntimeError("upstreamer.build() must run before upstreamer is launched")
@@ -170,6 +179,6 @@ def server() -> Server:
             f"default {{remote_net}} key behind a trusted peer), or {LIMIT_CONST_RATE}/s on the constant key \"all\"; "
             "65536 buckets",
             f"metrics: a metrics step on its own loopback site, {METRICS_PATH} on the first admin port",
-            "trusted: trustedProxies from 127.0.0.1/32 with header X-Forwarded-For",
+            "trusted: trustedProxies from the load generator's address (/32) with header X-Forwarded-For",
         ),
     )

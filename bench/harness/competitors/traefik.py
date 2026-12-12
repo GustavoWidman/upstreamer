@@ -34,7 +34,7 @@ def features(ctx: Context) -> dict[str, str]:
         lb.append(f"        healthCheck:\n          path: {HEALTH_PATH}\n          interval: {HEALTH_INTERVAL_S}s")
     out["lb_extra"] = "\n".join(lb)
     if F.TRUSTED in f:
-        out["forwarded"] = f'    forwardedHeaders:\n      trustedIPs: ["{v["host"]}/32"]'
+        out["forwarded"] = f'    forwardedHeaders:\n      trustedIPs: ["{v["client_host"]}/32"]'
     criterion = None
     if F.LIMIT_CLIENT in f:
         rate = LIMIT_CLIENT_RATE
@@ -72,7 +72,7 @@ SERVER = Server(
         "limits: the rateLimit middleware with average and burst equal to the rate, period 1s, sourceCriterion "
         "requestHeaderName X-Client (or ipStrategy depth 1 behind a trusted peer), or requestHost for one bucket",
         "metrics: metrics.prometheus on a loopback entryPoint, /metrics",
-        "trusted: entryPoints forwardedHeaders.trustedIPs 127.0.0.1/32",
+        "trusted: entryPoints forwardedHeaders.trustedIPs <the load generator's address>/32",
     ),
     tuning=(
         "GOMAXPROCS = profile vCPUs",

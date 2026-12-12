@@ -23,7 +23,7 @@ def features(ctx: Context) -> dict[str, str]:
     if F.LB_HASH in f:
         upstream.insert(0, f"        hash {HEADER_VAR} consistent;")
     if F.TRUSTED in f:
-        http += [f"    set_real_ip_from {v['host']};", "    real_ip_header X-Forwarded-For;"]
+        http += [f"    set_real_ip_from {v['client_host']};", "    real_ip_header X-Forwarded-For;"]
     if F.LIMIT_CLIENT in f:
         key = "$binary_remote_addr" if F.TRUSTED in f else HEADER_VAR
         http.append(f"    limit_req_zone {key} zone=client:16m rate={LIMIT_CLIENT_RATE}r/s;")
@@ -71,7 +71,7 @@ SERVER = Server(
         f"limits: limit_req_zone on $http_x_client (or $binary_remote_addr after realip) at {LIMIT_CLIENT_RATE}r/s, "
         f"or on a constant key at {LIMIT_CONST_RATE}r/s; limit_req with burst equal to the rate and nodelay",
         f"metrics: stub_status (nginx open source's only metrics) at {METRICS_PATH} on a loopback server",
-        "trusted: realip with set_real_ip_from 127.0.0.1 and real_ip_header X-Forwarded-For",
+        "trusted: realip with set_real_ip_from <the load generator's address> and real_ip_header X-Forwarded-For",
     ),
     sources=(
         "https://nginx.org/en/docs/http/ngx_http_upstream_module.html#keepalive",
