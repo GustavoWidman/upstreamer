@@ -27,6 +27,7 @@ from .procs import (
     run_pinned,
 )
 from .scenarios import METRICS_SCRAPE_S, STATIC_FILE, SMALL, Feature, Scenario
+from .schedule import IDLE_RUN_S, micro_s
 from .servers import Context, Server
 from .tools import tool, tools
 
@@ -633,12 +634,18 @@ def matrix(
     retries: int = 2,
     quiet_wait_s: float = QUIET_WAIT_MAX_S,
     path: PathProfile = LOOPBACK,
+    skip=None,
+    gate=None,
 ) -> list[dict]:
     """Interleave servers round-robin within each scenario, rotating the order
     every repetition, so drift and warm caches favour no server. Runs the host
     or the emulated network disturbed (NOISE and NETWORK flags) or that failed are
     re-queued at the end of their profile, up to `retries` more times; every attempt
-    stays in the JSONL. Every run crosses the network `path` describes."""
+    stays in the JSONL. Every run crosses the network `path` describes.
+
+    `skip(profile, rep, scenario, server)` leaves out runs an earlier session already
+    did. `gate` (schedule.Gate) starts a run only if it can end by the deadline; once
+    one cannot, the matrix stops and returns what it ran."""
     net = open_network(path, session.dir / f"network-{path.name}.log")
     runner = Runner(session, net)
     records = []
@@ -651,11 +658,20 @@ def matrix(
                     continue
                 eligible = [s for s in servers if s.runs(sc)]
                 for server in rotate(eligible, rep):
+                    if skip and skip(profile, rep, sc, server):
+                        continue
                     items.append((profile, rep, sc, server))
     total = sum(len(v) for v in by_profile.values())
     done = 0
+    if not total:
+        net.close()
+        return records
     try:
         for profile in profiles:
+            if gate and gate.closed:
+                break
+            if not by_profile[profile.name]:
+                continue
             if runner.origin:
                 runner.origin.stop()
             pin_harness(profile)
@@ -672,7 +688,13 @@ def matrix(
                         if not rate:
                             progress(f"skip {sc.name}/{profile.name}: no open-loop rate stored")
                             continue
-                    runner.quiet = wait_quiet(profile, progress, quiet_wait_s)
+                    need = IDLE_RUN_S if sc.idle else micro_s(warmup_s, duration_s)
+                    if gate and not gate.allows(need):
+                        progress(f"deadline: {sc.name} {server.name} rep{rep} and the runs after it do not fit")
+                        break
+                    runner.quiet = wait_quiet(profile, progress, gate.quiet_wait(need, quiet_wait_s) if gate else quiet_wait_s)
+                    if gate and not gate.allows(need):
+                        break
                     rec = runner.run(RunSpec(server, sc, profile, mode, rate, rep, warmup_s, duration_s))
                     rec_retry = rec["status"] != "ok" or bool((NOISE | NETWORK) & set(rec.get("flags", [])))
                     records.append(rec)
@@ -689,7 +711,7 @@ def matrix(
                     if rec_retry:
                         again.append(item)
                 queue = again
-                if not queue:
+                if not queue or (gate and gate.closed):
                     break
     finally:
         if runner.origin:

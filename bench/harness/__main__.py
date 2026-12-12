@@ -11,6 +11,9 @@
   bench counts-report  one report from the results of several counts runs
   bench netcheck prove the emulated network: packet sizes, delay, loss, accounting
   bench client   bench/client open loop against servers over a network path
+  bench calibrate  the client's ceiling per path and protocol, written as the mix ladders
+  bench mix      mix cells: every server climbs each cell's ladder of offered rates
+  bench full     netcheck, calibration, mix ladders, micro-scenarios and idle-tls, resumable
 """
 
 import argparse
@@ -21,7 +24,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import client, counts, netcheck, report, upstreamer
+from . import client, counts, full, mix, netcheck, report, upstreamer
 from . import topology as t
 from .network import LOOPBACK, PATHS, open_network, path_profile
 from .loadgen import h2load_flags as loadgen_flags
@@ -404,6 +407,8 @@ def main() -> None:
     counts.add_parsers(sub)
     netcheck.add_parser(sub, prepare_upstreamer)
     client.add_parser(sub, prepare_upstreamer)
+    mix.add_parsers(sub, prepare_upstreamer)
+    full.add_parser(sub, prepare_upstreamer, write_report)
 
     sp = sub.add_parser("tuning", help="print every server's settings and their sources")
     sp.set_defaults(func=cmd_tuning)
