@@ -34,6 +34,7 @@ from .loadgen import _num, h2load_flags, url
 from .network import EDGE, Namespaces, NetworkError, open_network, path_profile
 from .procs import run_pinned
 from .runner import Origin, Runner, RunSpec, Session, pin_harness
+from .schedule import NETCHECK_PATH_S
 from .scenarios import LARGE, lookup
 from .servers import registry
 from .tools import tool
@@ -137,6 +138,13 @@ class Capture:
         out = self.proc.stdout.read()
         self.proc.wait(30)
         return json.loads(out)
+
+
+def path_s(name: str) -> float:
+    """The planned length of one path's netcheck: the fixed part, and what the path adds to the
+    readiness probe and the two exchanges."""
+    p = path_profile(name)
+    return NETCHECK_PATH_S + p.transfer_s(4 * LARGE) + 2 * p.transfer_s(REQUESTS // CONNECTIONS * LARGE)
 
 
 def exchange(net: Namespaces, scenario: str, profile: t.Profile, run_dir: Path) -> tuple[str | None, float]:

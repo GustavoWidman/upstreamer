@@ -23,7 +23,7 @@ from . import topology as t
 from .network import path_profile
 from .runner import NETWORK, NOISE, Session, matrix, pin_harness
 from .scenarios import SCENARIOS
-from .schedule import IDLE_RUN_S, NETCHECK_PATH_S, Gate, climb_s, micro_s, parse_deadline
+from .schedule import IDLE_RUN_S, Gate, climb_s, micro_s, parse_deadline
 from .servers import registry
 
 # The full run's time budget on the bench host: the expected and the worst case in hours, for
@@ -150,7 +150,8 @@ def build(a) -> dict:
 
 def plan_of(b: dict) -> Plan:
     pl = Plan()
-    pl.add("netcheck", b["to_check"], NETCHECK_PATH_S * len(b["to_check"]), NETCHECK_PATH_S * len(b["to_check"]))
+    check_s = sum(netcheck.path_s(p) for p in b["to_check"])
+    pl.add("netcheck", b["to_check"], check_s, check_s)
     cal = b["calibration"]
     pl.add("calibration", [f"{c.path} {c.protocol} direct rep{c.rep}" for c in cal],
            len(cal) * climb_s(mix.EXPECTED_CALIBRATION_RUNGS, worst=False), sum(c.worst_s() for c in cal))
@@ -187,7 +188,7 @@ def cmd_full(a, prepare_upstreamer, write_report) -> None:
 
     # 1. netcheck
     if b["to_check"]:
-        if gate.allows(NETCHECK_PATH_S * len(b["to_check"])):
+        if gate.allows(sum(netcheck.path_s(p) for p in b["to_check"])):
             session = Session(a.out, a.repo, f"{a.label}-netcheck")
             results = []
             for p in b["to_check"]:
