@@ -306,6 +306,7 @@ the two binaries.
 | heap allocations | calls to an allocation entry point: mimalloc's three (the Rust heap) and glibc's (the C code under rustls) | bpftrace uprobes |
 | bytes allocated | the sizes those calls asked for | bpftrace uprobes |
 | syscalls | system calls of every thread, with each call's own count below the table | bpftrace, `raw_syscalls:sys_enter` |
+| UDP datagrams | HTTP/3 only, both directions including control traffic, counted individually even when batched | h2load during the traced runs, informational with no noise threshold |
 | heap held per idle connection | `idle-tls` only: bytes and blocks allocated while connections open and make one request each, and still live once they sit idle | bpftrace uprobes and uretprobes |
 | binary size | the release binary's file size | |
 
