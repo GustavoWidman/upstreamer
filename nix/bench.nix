@@ -97,6 +97,7 @@
           rustc
           cargo
           iproute2
+          ethtool
           ;
       }
       # wrk2, the open-loop HTTP/1.1 client, does not build for aarch64, so the
@@ -156,6 +157,7 @@
           openssl
           python3
           iproute2
+          ethtool
           ;
       };
       net = main.writeShellApplication {
