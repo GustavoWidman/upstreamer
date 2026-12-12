@@ -1,0 +1,47 @@
+{
+  "format": "bench-client-inputs/1",
+  "notes": [
+    "The distributions `bench-client trace` draws a trace from. Sizes are bytes; a quantile table lists [q, value] points, interpolated linearly in log(1 + value) between points and from (0, 0) up to the first point, with a Pareto tail fitted on the last two points above the last one, capped at `cap`.",
+    "Response sizes: Web Almanac 2025, Page Weight, per-file transfer size at p10/p25/p50/p75/p90, KB taken as 1024 bytes. The chapter notes its CSS row is internally inconsistent.",
+    "Type shares are provisional: they follow the order of magnitude of the Web Almanac's per-type request counts per page and are not yet pinned to a committed source.",
+    "Requests per connection: K = 1 with probability `one`, else floor(2 / U^(1/alpha)) for U uniform on (0, 1], capped at `max`. h1 gives mean 3.05, median 1 and 87% under 5 (Cloudflare 2025: mean 3, median 1; Facebook IMC 2019: over 87% of HTTP/1.1 sessions under 5). h2 gives mean 8.08, median 1, p90 10 and 79% under 5 (Cloudflare 2025: mean 8, median 1, p90 10; Facebook: 75% under 5). h3 has no published distribution and uses h2's.",
+    "Cookie header size per user: Paul Calvano's 2020 HTTP Archive analysis, median 161 B and p95 681 B.",
+    "Returning users: Cloudflare 2017, around 40% of HTTPS connections are resumptions. A returning session belongs to a user whose first session started at least `return_gap_s` earlier, so that user holds a ticket.",
+    "Slow readers are off (share 0). When on, a slow session reads its responses at a rate drawn from `bytes_per_s`."
+  ],
+  "types": {
+    "html": {
+      "share": 0.034,
+      "bytes": { "quantiles": [[0.10, 6144], [0.25, 14336], [0.50, 35840], [0.75, 79872], [0.90, 155648]], "cap": 4194304 }
+    },
+    "js": {
+      "share": 0.373,
+      "bytes": { "quantiles": [[0.10, 410], [0.25, 1229], [0.50, 4710], [0.75, 22323], [0.90, 85504]], "cap": 4194304 }
+    },
+    "css": {
+      "share": 0.119,
+      "bytes": { "quantiles": [[0.10, 10240], [0.25, 38912], [0.50, 84992], [0.75, 164864], [0.90, 280576]], "cap": 4194304 }
+    },
+    "image": {
+      "share": 0.423,
+      "bytes": { "quantiles": [[0.10, 0], [0.25, 1024], [0.50, 8192], [0.75, 49152], [0.90, 187392]], "cap": 4194304 }
+    },
+    "font": {
+      "share": 0.051,
+      "bytes": { "quantiles": [[0.10, 9216], [0.25, 15360], [0.50, 23552], [0.75, 48128], [0.90, 80896]], "cap": 4194304 }
+    }
+  },
+  "requests_per_connection": {
+    "h1": { "one": 0.5, "alpha": 1.48, "max": 100 },
+    "h2": { "one": 0.5, "alpha": 0.95, "max": 700 },
+    "h3": { "one": 0.5, "alpha": 0.95, "max": 700 }
+  },
+  "cookie_bytes": { "quantiles": [[0.50, 161], [0.95, 681]], "cap": 4096 },
+  "returning_share": 0.4,
+  "return_gap_s": 1.0,
+  "source_addresses": 250,
+  "slow_readers": {
+    "share": 0.0,
+    "bytes_per_s": { "quantiles": [[0.10, 250000], [0.50, 1250000], [0.90, 6250000]], "cap": 125000000 }
+  }
+}

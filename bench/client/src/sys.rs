@@ -1,0 +1,193 @@
+//! What the operating system provides: CPU pinning, the process's CPU time, a timer precise
+//! to microseconds, and source-address binding that leaves port choice to connect().
+
+use std::net::SocketAddr;
+use std::time::Instant;
+
+/// Pins the calling thread to one CPU. Linux only; elsewhere threads stay unpinned.
+pub fn pin(cpu: usize) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(cpu, &mut set);
+        if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cpu;
+    Ok(())
+}
+
+pub struct Usage {
+    pub cpu_s: f64,
+    pub user_s: f64,
+    pub system_s: f64,
+    pub max_rss_bytes: u64,
+    /// Context switches: waits (the thread blocked or went idle) and preemptions.
+    pub voluntary_switches: i64,
+    pub involuntary_switches: i64,
+}
+
+/// CPU time and context switches of every thread of this process.
+pub fn usage() -> Usage {
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+    // Linux reports kilobytes, macOS bytes.
+    let rss_unit = if cfg!(target_os = "linux") { 1024 } else { 1 };
+    Usage {
+        cpu_s: secs(ru.ru_utime) + secs(ru.ru_stime),
+        user_s: secs(ru.ru_utime),
+        system_s: secs(ru.ru_stime),
+        max_rss_bytes: ru.ru_maxrss as u64 * rss_unit,
+        voluntary_switches: ru.ru_nvcsw as i64,
+        involuntary_switches: ru.ru_nivcsw as i64,
+    }
+}
+
+pub struct ThreadUsage {
+    pub cpu_us: u64,
+    pub voluntary: i64,
+    pub involuntary: i64,
+}
+
+/// CPU time and context switches of the calling thread. Linux only; elsewhere zero.
+pub fn thread_usage() -> ThreadUsage {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut ru) };
+        let us = |t: libc::timeval| t.tv_sec as u64 * 1_000_000 + t.tv_usec as u64;
+        ThreadUsage {
+            cpu_us: us(ru.ru_utime) + us(ru.ru_stime),
+            voluntary: ru.ru_nvcsw as i64,
+            involuntary: ru.ru_nivcsw as i64,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    ThreadUsage {
+        cpu_us: 0,
+        voluntary: 0,
+        involuntary: 0,
+    }
+}
+
+/// Sleeps until an instant. On Linux a timerfd armed with an absolute CLOCK_MONOTONIC time
+/// wakes the runtime within microseconds; tokio's own timer wheel has millisecond ticks, which
+/// would show as a millisecond of send lag on every session start. Elsewhere it is tokio's.
+pub struct Timer {
+    #[cfg(target_os = "linux")]
+    fd: tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>,
+    #[cfg(target_os = "linux")]
+    base: (Instant, i128),
+}
+
+impl Timer {
+    pub fn new() -> std::io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::FromRawFd;
+            let fd = unsafe {
+                libc::timerfd_create(
+                    libc::CLOCK_MONOTONIC,
+                    libc::TFD_NONBLOCK | libc::TFD_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+            let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
+            let now = Instant::now();
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+            let ns = ts.tv_sec as i128 * 1_000_000_000 + ts.tv_nsec as i128;
+            Ok(Timer {
+                fd: tokio::io::unix::AsyncFd::new(fd)?,
+                base: (now, ns),
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(Timer {})
+    }
+
+    pub async fn until(&self, at: Instant) {
+        if at <= Instant::now() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let ns = self.base.1 + (at - self.base.0).as_nanos() as i128;
+            let spec = libc::itimerspec {
+                it_interval: libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                },
+                it_value: libc::timespec {
+                    tv_sec: (ns / 1_000_000_000) as _,
+                    tv_nsec: (ns % 1_000_000_000) as _,
+                },
+            };
+            let raw = self.fd.as_raw_fd();
+            if unsafe {
+                libc::timerfd_settime(raw, libc::TFD_TIMER_ABSTIME, &spec, std::ptr::null_mut())
+            } != 0
+            {
+                tokio::time::sleep_until(at.into()).await;
+                return;
+            }
+            loop {
+                let Ok(mut guard) = self.fd.readable().await else {
+                    tokio::time::sleep_until(at.into()).await;
+                    return;
+                };
+                let mut expirations = 0u64;
+                let n = unsafe {
+                    libc::read(raw, &mut expirations as *mut u64 as *mut libc::c_void, 8)
+                };
+                if n == 8 {
+                    return;
+                }
+                guard.clear_ready();
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        tokio::time::sleep_until(at.into()).await;
+    }
+}
+
+/// A socket of the target's family, bound to `source` when one is given. On Linux the bind
+/// takes no port (IP_BIND_ADDRESS_NO_PORT), so connect() picks one per destination as it does
+/// for an unbound socket, and many connections share each source address.
+pub fn socket(
+    target: SocketAddr,
+    source: Option<std::net::IpAddr>,
+    kind: socket2::Type,
+) -> std::io::Result<socket2::Socket> {
+    let protocol = if kind == socket2::Type::STREAM {
+        socket2::Protocol::TCP
+    } else {
+        socket2::Protocol::UDP
+    };
+    let s = socket2::Socket::new(socket2::Domain::for_address(target), kind, Some(protocol))?;
+    s.set_nonblocking(true)?;
+    if let Some(ip) = source {
+        #[cfg(target_os = "linux")]
+        if kind == socket2::Type::STREAM && ip.is_ipv4() {
+            let one: libc::c_int = 1;
+            use std::os::fd::AsRawFd;
+            unsafe {
+                libc::setsockopt(
+                    s.as_raw_fd(),
+                    libc::IPPROTO_IP,
+                    libc::IP_BIND_ADDRESS_NO_PORT,
+                    &one as *const _ as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+        s.bind(&SocketAddr::new(ip, 0).into())?;
+    }
+    Ok(s)
+}
