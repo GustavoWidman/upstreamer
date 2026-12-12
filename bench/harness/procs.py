@@ -211,17 +211,27 @@ class MemorySampler:
         while not self._stop.wait(self.interval):
             self.sample()
 
-    def __enter__(self) -> "MemorySampler":
+    def start(self) -> None:
+        if self._thread:
+            return
         self.sample()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
+
+    def stop(self) -> None:
+        """Ends the sampling with a last sample; stopping twice, or before a start, does nothing."""
+        if not self._thread or self._stop.is_set():
+            return
+        self._stop.set()
+        self._thread.join()
+        self.sample()
+
+    def __enter__(self) -> "MemorySampler":
+        self.start()
         return self
 
     def __exit__(self, *exc) -> None:
-        self._stop.set()
-        if self._thread:
-            self._thread.join()
-        self.sample()
+        self.stop()
 
 
 def loadavg() -> list[float]:

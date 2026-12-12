@@ -12,9 +12,9 @@ reads the proxy's cgroup CPU time, every role's CPU breakdown and the path's cou
 two lines, so CPU per request covers the same window on both sides.
 
 Several rates make a climb: it stops after the first rate the server does not sustain. A rate
-is sustained when the run is valid (no errors, no work mismatch, no load generator or network
-flag), the responses completed in the window reach 95% of the offered rate, and the request
-p99 is at most 1 s.
+is sustained when the run is valid (no errors, no work mismatch, no load generator, host noise
+or network flag), the responses completed in the window reach 95% of the offered rate, and the
+request p99 is at most 1 s.
 
 Each run is one JSON line in the session's client.jsonl, apart from the matrix's results.
 """
@@ -29,8 +29,22 @@ from pathlib import Path
 from . import topology as t
 from .loadgen import SNI
 from .network import open_network, path_profile
-from .procs import CpuSnapshot, Scope, breakdown
-from .runner import INVALID, LOADGEN_IDLE_MIN, ORIGIN_IDLE_MIN, Origin, Runner, RunSpec, Session, now, pin_harness, probe
+from .procs import CpuSnapshot, MemorySampler, Scope, breakdown
+from .runner import (
+    INVALID,
+    LOADGEN_IDLE_MIN,
+    NETWORK,
+    NOISE,
+    ORIGIN_IDLE_MIN,
+    PROXY_STEAL_MAX,
+    Origin,
+    Runner,
+    RunSpec,
+    Session,
+    now,
+    pin_harness,
+    probe,
+)
 from .scenarios import Capability, lookup
 from .servers import registry
 from .tools import tool
@@ -46,6 +60,23 @@ SLO_P99_MS = 1000
 READY_TIMEOUT = 45.0
 # The client's own result is invalid when its send lag shows it fell behind its schedule.
 CLIENT_INVALID = INVALID | {"loadgen_lagged"}
+# A valid run that missed the offered rate or the latency limit: the server's limit.
+UNSUSTAINED = frozenset({"rate_missed", "slo_missed"})
+# PSS and cgroup memory are sampled this often through the measured window.
+MEMORY_INTERVAL_S = 0.5
+
+
+def sustained(flags) -> bool:
+    """A rate is sustained when the run is valid and met the rate and the latency limit: no
+    errors, no work mismatch, no load generator, host or network flag, at least 95% of the
+    offered requests completed in the window and request p99 at most 1 s."""
+    return not (CLIENT_INVALID | UNSUSTAINED) & set(flags)
+
+
+def disturbed(record: dict) -> bool:
+    """The host or the emulated network moved the number, or the run did not complete: such a
+    run says nothing about the server, and a climb holding one is run again."""
+    return record.get("status") != "ok" or bool((NOISE | NETWORK) & set(record.get("flags", [])))
 
 
 def exe() -> str:
@@ -182,6 +213,7 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
     record["trace_summary"] = make_trace(protocol, rate, a.warmup + a.duration, a.seed + rep, a.inputs, trace)
     marks: dict = {}
     far = ctx["far"]
+    memory = MemorySampler(scope, interval=MEMORY_INTERVAL_S) if scope else None
 
     def mark(name: str) -> None:
         marks[name] = {
@@ -191,14 +223,22 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
             "far": far.cpu_seconds(),
             "net": net.counters(),
         }
+        if memory and name == "window-start":
+            memory.start()
+        elif memory and name == "window-end":
+            memory.stop()
 
     targets = ctx.get("targets")
     target_offset = targets.stat().st_size if targets and targets.exists() else 0
     o_before = origin.stats()
     host = net.origin_host if not server.launches else net.server_host
     out = run_dir / f"result-{tag}.json"
-    rc, cpu_total = replay(net, profile.loadgen, trace, host, t.TLS_PORT, a.warmup, a.drain, a.lag_limit_us, a.stall_us, out,
-                           run_dir / f"client-{tag}.log", mark)
+    try:
+        rc, cpu_total = replay(net, profile.loadgen, trace, host, t.TLS_PORT, a.warmup, a.drain, a.lag_limit_us, a.stall_us,
+                               out, run_dir / f"client-{tag}.log", mark)
+    finally:
+        if memory:
+            memory.stop()
     o_after = origin.stats()
     flags = []
     if rc != 0 or not out.exists() or set(marks) != {"window-start", "window-end"}:
@@ -222,6 +262,17 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
         usage["harness"] = usage_of(s["cpu"], e["cpu"], profile.harness, None, *sq)
     record["window_s"] = window
     record["usage"] = usage
+    everything = breakdown(s["cpu"], e["cpu"], s["cpu"].cpus.keys())
+    task_all = everything["user"] + everything["nice"] + everything["system"]
+    ours = (proxy_cpu or 0.0) + far_cpu + result["window"]["cpu_s"]
+    record["system"] = {
+        "task_cores": task_all / window,
+        "softirq_cores": (everything["softirq"] + everything["irq"]) / window,
+        "foreign_cores": max(0.0, task_all - ours) / window,
+        "steal_cores": everything["steal"] / window,
+    }
+    if memory:
+        record["proxy"] = {"pss_peak_bytes": memory.pss_peak, "mem_current_peak_bytes": memory.current_peak}
     m = result["measured"]
     done = result["window"]["requests"]
     per = lambda cpu: cpu * 1e6 / done if done and cpu is not None else None  # noqa: E731
@@ -265,6 +316,10 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
         flags.append("work_mismatch")
     if not server.launches and origin_requests > 10:
         flags.append("work_mismatch")
+    if record["system"]["foreign_cores"] > profile.foreign_cores_max:
+        flags.append("foreign_load")
+    if scope and usage["proxy"]["steal_frac"] > PROXY_STEAL_MAX:
+        flags.append("steal")
     if result["window"]["rate"] < SUSTAINED_SHARE * result["offered_rate"]:
         flags.append("rate_missed")
     p99 = m["latency_us"]["request"].get("p99")
@@ -272,8 +327,7 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
         flags.append("slo_missed")
     flags = sorted(set(flags) | set(net_flags))
     valid = not (CLIENT_INVALID & set(flags))
-    record.update(status="ok", flags=flags, valid=valid,
-                  sustained=valid and not {"rate_missed", "slo_missed"} & set(flags), cpu_s_total=cpu_total)
+    record.update(status="ok", flags=flags, valid=valid, sustained=sustained(flags), cpu_s_total=cpu_total)
     return record
 
 
