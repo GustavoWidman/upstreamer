@@ -48,6 +48,11 @@ ADDRESSES = {
     ("origin", BACK): "10.72.0.2",
 }
 PREFIX = 24
+# Source addresses on the client's edge beside its own, 250 of them: bench/client binds each new
+# connection to one, as connections from many users would arrive, so no single address runs out
+# of ports or holds every TIME_WAIT. They are secondary addresses, so a tool that does not bind
+# still sends from 10.71.0.2.
+SOURCE_POOL = ("10.71.0", 3, 252)
 # The edge qdisc: tbf only segments (a 1 Tbit/s rate never throttles), netem delays and drops.
 TBF_RATE = "1000gbit"
 ETHERNET_HEADER = 14
@@ -183,6 +188,8 @@ class Network:
     server_host = LOCAL
     origin_host = LOCAL
     client_host = LOCAL
+    # The client's source-address pool as bench/client takes it, or None to let the kernel pick.
+    client_sources: str | None = None
 
     def argv(self, role: str, argv: list[str]) -> list[str]:
         """The command that runs `argv` in `role`'s namespace, as the invoking user."""
@@ -238,9 +245,11 @@ class Namespaces(Network):
     server_host = ADDRESSES["proxy", EDGE]
     origin_host = ADDRESSES["origin", BACK]
     client_host = ADDRESSES["client", EDGE]
+    client_sources = f"{SOURCE_POOL[0]}.{SOURCE_POOL[1]}-{SOURCE_POOL[2]}"
 
     def __init__(self, profile: PathProfile, log: Path):
         super().__init__(profile)
+        self._log_path = log
         self._log = log.open("ab")
         self.holder = subprocess.Popen(
             [sys.executable, "-P", "-m", "harness.netns", "hold"],
@@ -371,7 +380,12 @@ class Namespaces(Network):
                 {"role": role, "argv": [ip, "addr", "add", f"{addr}/{PREFIX}", "dev", dev]},
                 {"role": role, "argv": [ip, "link", "set", "dev", dev, "mtu", str(p.mtu), "up"]},
             ]
+        pool = self._log_path.with_name(self._log_path.stem + "-sources.batch")
+        pool.write_text("".join(
+            f"addr add {SOURCE_POOL[0]}.{d}/{PREFIX} dev {EDGE}\n" for d in range(SOURCE_POOL[1], SOURCE_POOL[2] + 1)
+        ))
         cmds += [
+            {"role": "client", "argv": [ip, "-batch", str(pool)]},
             {"role": "client", "argv": [ip, "route", "add", "default", "via", ADDRESSES["proxy", EDGE]]},
             {"role": "origin", "argv": [ip, "route", "add", "default", "via", ADDRESSES["proxy", BACK]]},
             {"role": "proxy", "write": "/proc/sys/net/ipv4/ip_forward", "value": "1"},
