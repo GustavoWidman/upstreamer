@@ -227,5 +227,60 @@ in
                 failed.append(f"{cell}: {'; '.join(bad)}")
                 print(f"FAILED {cell}: {json.dumps(strip(r), sort_keys=True)}")
         assert not failed, "\n".join(failed)
+
+    with subtest("calibration, a mix ladder, the full run's plan and deadline, and the page"):
+        # Rates stay low: the VM's late timers would decide any capacity, so this checks what the
+        # commands do and record, not what they measure.
+        short = "--warmup 1 --duration 4 --drain 5 --lag-limit-us 100000 --quiet-wait 0"
+        ladders = "/home/bench/ladders.json"
+        missing = machine.fail(bench(f"mix --servers upstreamer --paths lan --protocols h1 --profile ${profile} --ladders {ladders}") + " 2>&1")
+        assert "bench -- calibrate --profile" in missing, missing
+        print(machine.succeed(bench(
+            f"calibrate --paths lan --protocols h1 --reps 1 --from 50 --steps 1 --profile ${profile} "
+            f"--ladders {ladders} --label vmcal {short}"
+        )))
+        data = json.loads(machine.succeed(f"cat {ladders}"))
+        lan = data["ladders"]["custom:p=1:o=2:l=3"]["lan"]["h1"]
+        assert lan["top"] in (31.25, 62.5) and lan["rungs"] == [lan["top"] / 2**(5 - i) for i in range(6)], lan
+
+        # --retries 0: a disturbed climb stays as it ran, so each server has exactly one.
+        print(machine.succeed(bench(
+            f"mix --servers upstreamer,nginx --paths lan --protocols h1 --reps 1 --rates 50,100 --profile ${profile} "
+            f"--label vmmix --retries 0 {short}"
+        )))
+        lines = machine.succeed("cat /home/bench/results/sessions/*/mix.jsonl").splitlines()
+        rungs = [r for r in map(json.loads, lines) if r["label"] == "vmmix"]
+        noise = {"foreign_load", "steal", "packet_drops", "netem_overdrop"}
+        for server in ("upstreamer", "nginx"):
+            mine = [r for r in rungs if r["server"] == server]
+            print(server, [(r["rung"], r["rate_target"], r["sustained"], r["flags"]) for r in mine])
+            # One server start climbs the rungs in order, each with its own window, and stops
+            # at the first one not sustained or disturbed.
+            assert len({r["climb"] for r in mine}) == 1, "a server restarted between rungs"
+            assert [r["rung"] for r in mine] == list(range(len(mine))) and mine, mine
+            stop = next((i for i, r in enumerate(mine) if not r["sustained"] or noise & set(r["flags"])), None)
+            assert len(mine) == (2 if stop is None else stop + 1), mine
+            if not noise & set(mine[0]["flags"]):
+                assert mine[0]["sustained"], f"{server} did not sustain 50/s: {mine[0]['flags']}"
+            for r in mine:
+                assert r["status"] == "ok" and r["cpu_us_per_request"]["proxy"] > 0 and r["proxy"]["pss_peak_bytes"] > 0, r
+
+        plan = machine.succeed(bench(
+            f"full --plan --servers upstreamer,nginx --paths lan --protocols h1 --profile ${profile} --ladders {ladders}"
+        ))
+        print(plan)
+        assert "mix ladders" in plan and "total" in plan, plan
+        sessions = machine.succeed("ls /home/bench/results/sessions")
+        late = machine.succeed(bench(
+            f"full --deadline 2020-01-01T00:00 --servers upstreamer --paths lan --protocols h1 --profile ${profile} "
+            f"--ladders {ladders} --label vmlate"
+        ) + " 2>&1")
+        assert "nothing to start" in late, late
+        assert machine.succeed("ls /home/bench/results/sessions") == sessions, "a past deadline started a session"
+
+        print(machine.succeed(bench("report --label vmmix --markdown /home/bench/benchmarks.md")))
+        page = machine.succeed("cat /home/bench/benchmarks.md")
+        for want in ("## Mix cells", "HTTP/1.1 over TLS (h1-mix)", "### Capacity", "| upstreamer |", "| nginx |"):
+            assert want in page, f"{want!r} not in the page:\n{page}"
   '';
 }
