@@ -1,0 +1,103 @@
+import json
+import unittest
+from pathlib import Path
+
+from harness import docs, mix
+from harness.report import mix_markdown, summarize_mix
+from harness.tests.records import LADDER, climb, rung
+
+FIXTURES = Path(__file__).parent / "fixtures"
+REPO = Path(__file__).resolve().parents[3]
+
+
+def cell_of(cells, path="lan", protocol="h1"):
+    return next(c for c in cells if c["path"] == path and c["protocol"] == protocol)
+
+
+class EqualLoad(unittest.TestCase):
+    def test_equal_load_rungs_are_those_every_server_sustains(self):
+        recs = []
+        # a sustains 4 rungs in each repetition, b 2, 3 and 2: median 2.
+        for rep in range(3):
+            recs += climb("a", rep, 4, f"a{rep}")
+        recs += climb("b", 0, 2, "b0") + climb("b", 1, 3, "b1") + climb("b", 2, 2, "b2")
+        c = cell_of(summarize_mix(recs))
+        self.assertEqual(c["servers"]["a"]["capacity_rate"], LADDER[3])
+        self.assertEqual(c["servers"]["b"]["capacity_rate"], LADDER[1])
+        self.assertEqual(c["servers"]["b"]["capacity_per_rep"], [LADDER[1], LADDER[1], LADDER[2]])
+        self.assertEqual(c["equal_load_rungs"], [0, 1])
+        self.assertFalse(c["servers"]["a"]["censored"])
+        # Rung 2 of b: only the repetition that sustained it counts.
+        self.assertEqual(c["servers"]["b"]["rungs"]["2"]["reps"], 1)
+        self.assertEqual(c["servers"]["a"]["rungs"]["0"]["proxy_cpu_us_per_req"]["median"], 100.0)
+
+    def test_the_top_rung_censors_capacity(self):
+        recs = climb("a", 0, 6, "a0") + climb("a", 1, 6, "a1") + climb("a", 2, 5, "a2")
+        v = cell_of(summarize_mix(recs))["servers"]["a"]
+        self.assertTrue(v["censored"])
+        self.assertIn("≥ 32k (ladder top)", "\n".join(mix_markdown(summarize_mix(recs))))
+
+    def test_server_below_the_ladder_is_named_not_compared(self):
+        recs = climb("a", 0, 3, "a0") + climb("z", 0, 0, "z0")
+        c = cell_of(summarize_mix(recs))
+        self.assertEqual(c["below_ladder"], ["z"])
+        self.assertEqual(c["equal_load_rungs"], [0, 1, 2])
+        self.assertIn("< 1k", "\n".join(mix_markdown([c])))
+
+    def test_disturbed_climbs_are_replaced_by_their_rerun(self):
+        bad = climb("a", 0, 1, "bad", flags=["foreign_load"], started="2026-12-12T00:00:00+00:00")
+        good = climb("a", 0, 3, "good", started="2026-12-12T01:00:00+00:00")
+        v = cell_of(summarize_mix(bad + good))["servers"]["a"]
+        self.assertEqual(v["capacity_rate"], LADDER[2])
+        self.assertEqual(v["disturbed_climbs"], 1)
+
+    def test_cells_differ_by_ladder(self):
+        other = [x * 2 for x in LADDER]
+        recs = climb("a", 0, 2, "a0") + climb("a", 0, 2, "a1", ladder=other)
+        self.assertEqual(len(summarize_mix(recs)), 2)
+
+
+class Plan(unittest.TestCase):
+    def test_repetitions_outside_servers_rotated(self):
+        class S:
+            launches = True
+
+            def __init__(self, name, h3=True):
+                self.name, self.h3 = name, h3
+
+            def supports(self, cap):
+                return self.h3 or cap != "h3"
+
+        servers = [S("a"), S("b"), S("c", h3=False)]
+        climbs = mix.plan_mix(servers, ["lan"], ["h1", "h3"], 2, lambda p, x: LADDER)
+        got = [(c.rep, c.protocol, c.server) for c in climbs]
+        self.assertEqual(got, [(0, "h1", "a"), (0, "h1", "b"), (0, "h1", "c"), (0, "h3", "a"), (0, "h3", "b"),
+                               (1, "h1", "b"), (1, "h1", "c"), (1, "h1", "a"), (1, "h3", "b"), (1, "h3", "a")])
+
+    def test_completed_climbs_resume(self):
+        recs = climb("a", 0, 2, "c1") + climb("b", 0, 6, "c2")
+        recs += climb("c", 0, 2, "c3", flags=["steal"])  # disturbed: run again
+        recs += [rung("d", 0, 0, True, "c4")]  # stopped mid-climb: run again
+        done = mix.completed(recs)
+        keys = {k[3] for k in done}
+        self.assertEqual(keys, {"a", "b"})
+
+
+class Page(unittest.TestCase):
+    def test_page_from_the_fixture_summary(self):
+        summary = json.loads((FIXTURES / "summary.json").read_text())
+        page = docs.page(summary, REPO)
+        for want in ("## The network paths", "## The request mix", "## Mix cells",
+                     "HTTP/1.1 over TLS (h1-mix) / fleet / lan path", "Proxy CPU per request (µs, cgroup) at equal offered load",
+                     "### Capacity", "≥ 32k (ladder top)", "Memory against load", "## Micro-scenarios on `lan`",
+                     "### h1 v", "## Method and fairness", "| html | 5.3% |"):
+            self.assertIn(want, page)
+        self.assertNotIn("Loopback (historical)", page)
+        loop = json.loads((FIXTURES / "summary.json").read_text())
+        for g in loop["groups"]:
+            g["path"] = "loopback"
+        self.assertIn("## Loopback (historical)", docs.page(summary, REPO, loop))
+
+
+if __name__ == "__main__":
+    unittest.main()
