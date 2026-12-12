@@ -1,0 +1,480 @@
+"""The network between the load generator, the proxy and the origin.
+
+A path profile says what that network is. `loopback` puts every role on the host's loopback in
+the host's own namespaces: no namespaces, a 65,536-byte MTU and no delay. Every other profile
+puts each role in a network namespace of its own (netns.py, no root needed) and joins them with
+two veth links:
+
+    client [edge] ------------ [edge] proxy [back] ------------ [back] origin
+           10.71.0.2                  10.71.0.1  10.72.0.1             10.72.0.2
+
+The edge link carries the profile's MTU, delay and loss, as the path from users to the proxy
+does. The backend link carries the MTU and nothing more, like origins in containers behind a
+bridge on the proxy's host. The proxy namespace forwards between the two, so `direct` can send
+the load to the origin across the same edge link.
+
+Delay and loss come from netem on both ends of the edge link, half the round trip each way.
+netem draws loss once per packet it is handed, and a TCP or UDP GSO packet stands for up to 64
+wire packets, so netem sits under a tbf whose bucket holds one full-size frame: tbf splits
+every GSO packet into frames of the path's MTU before netem sees them, and its 1 Tbit/s rate
+never shapes anything. Loss then falls on wire packets, whatever the sender batches, and the
+qdisc counters count wire packets. netem holds each packet for the delay, so its queue holds
+every packet in flight on the link; its limit is far above that at any rate the host reaches,
+and every run compares netem's drops with the loss the profile asks for.
+
+A profile without delay or loss has no qdisc on the edge link: GSO packets cross the veth
+whole, as a NIC with TSO and GRO would deliver them, and the MTU alone bounds TCP's segments
+and QUIC's datagrams.
+"""
+
+import json
+import math
+import subprocess
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from .tools import tool
+
+LOCAL = "127.0.0.1"
+ROLES = ("client", "proxy", "origin")
+EDGE = "edge"
+BACK = "back"
+# Each role's address on each link it has.
+ADDRESSES = {
+    ("client", EDGE): "10.71.0.2",
+    ("proxy", EDGE): "10.71.0.1",
+    ("proxy", BACK): "10.72.0.1",
+    ("origin", BACK): "10.72.0.2",
+}
+PREFIX = 24
+# The edge qdisc: tbf only segments (a 1 Tbit/s rate never throttles), netem delays and drops.
+TBF_RATE = "1000gbit"
+ETHERNET_HEADER = 14
+# Packets netem may hold. At 1500 bytes and a 75 ms one-way delay this is 18 GB/s in flight in
+# one direction, beyond anything the host's veth carries; the per-run drop check proves it.
+NETEM_LIMIT = 1_000_000
+# A run's netem drops may exceed the expected loss by this many standard deviations (binomial)
+# before the run is flagged.
+DROP_SIGMAS = 4
+# Kernel modules each kind of path needs, and what fails without them.
+VETH = "veth"
+TBF = "sch_tbf"
+NETEM = "sch_netem"
+
+
+@dataclass(frozen=True)
+class PathProfile:
+    name: str
+    description: str
+    namespaced: bool = True
+    mtu: int = 1500
+    rtt_ms: float = 0.0
+    loss_pct: float = 0.0
+    sources: tuple[str, ...] = ()
+
+    @property
+    def netem(self) -> bool:
+        return self.rtt_ms > 0 or self.loss_pct > 0
+
+    @property
+    def one_way_ms(self) -> float:
+        return self.rtt_ms / 2
+
+    @property
+    def modules(self) -> tuple[str, ...]:
+        if not self.namespaced:
+            return ()
+        return (VETH, TBF, NETEM) if self.netem else (VETH,)
+
+    def as_dict(self) -> dict:
+        return {k: v for k, v in asdict(self).items() if k not in ("description", "sources")}
+
+
+LOOPBACK = PathProfile(
+    "loopback",
+    "every role on the host's loopback: no namespaces, 65,536-byte MTU, no delay or loss",
+    namespaced=False,
+    mtu=65536,
+)
+
+PATHS = {
+    p.name: p
+    for p in (
+        LOOPBACK,
+        # Cloudflare measured the path MTU of its client connections in 2025: 1500 bytes at the
+        # median and p90, 1420 at p10.
+        PathProfile(
+            "lan",
+            "1500-byte MTU, no delay or loss: a client on the proxy's own network, or a CDN or "
+            "load balancer next to it",
+            sources=("https://blog.cloudflare.com/measuring-network-connections-at-scale/",),
+        ),
+        # Facebook's edge, 2019: half of all sessions have a MinRTT under 39 ms. Google's QUIC
+        # deployment, 2017: the TCP retransmission rate is 0% at the median.
+        PathProfile(
+            "inet",
+            "1500-byte MTU, 40 ms round trip, no loss: the median user",
+            rtt_ms=40,
+            sources=(
+                "https://dl.acm.org/doi/10.1145/3355369.3355567",
+                "https://research.google/pubs/the-quic-transport-protocol-design-and-internet-scale-deployment/",
+            ),
+        ),
+        # The same two sources at their 80th percentiles: 80% of Facebook's sessions have a
+        # MinRTT under 78 ms, and Google's retransmission rate is 2% at p80.
+        PathProfile(
+            "inet-tail",
+            "1500-byte MTU, 80 ms round trip, 2% loss each way: a user at the 80th percentile",
+            rtt_ms=80,
+            loss_pct=2,
+            sources=(
+                "https://dl.acm.org/doi/10.1145/3355369.3355567",
+                "https://research.google/pubs/the-quic-transport-protocol-design-and-internet-scale-deployment/",
+            ),
+        ),
+    )
+}
+
+
+def path_profile(name: str) -> PathProfile:
+    """A named path profile, or an ad-hoc one written as `custom:rtt=40:loss=0.5:mtu=1500`
+    (round trip in ms, loss in percent per direction; omitted values are 0 and 1500). Ad-hoc
+    paths exist for harness checks, not baselines."""
+    if name in PATHS:
+        return PATHS[name]
+    if not name.startswith("custom"):
+        raise SystemExit(f"unknown path {name!r}; known: {', '.join(PATHS)} or custom:rtt=..:loss=..:mtu=..")
+    values = dict(kv.split("=") for kv in name.split(":")[1:])
+    unknown = set(values) - {"rtt", "loss", "mtu"}
+    if unknown:
+        raise SystemExit(f"path {name!r}: unknown keys {sorted(unknown)}")
+    mtu = int(values.get("mtu", 1500))
+    if not 1280 <= mtu <= 9000:
+        raise SystemExit(f"path {name!r}: MTU {mtu} outside 1280..9000")
+    return PathProfile(
+        name, "ad-hoc path", mtu=mtu, rtt_ms=float(values.get("rtt", 0)), loss_pct=float(values.get("loss", 0))
+    )
+
+
+class NetworkError(RuntimeError):
+    pass
+
+
+def softnet_dropped() -> int:
+    """Packets the kernel dropped because a CPU's input backlog was full, summed over CPUs.
+    veth delivers through that backlog, so a drop here is loss the path did not ask for."""
+    total = 0
+    with open("/proc/net/softnet_stat") as f:
+        for line in f:
+            total += int(line.split()[1], 16)
+    return total
+
+
+class Network:
+    """The loopback network: every role uses 127.0.0.1 in the host's own namespaces, and
+    commands run as they are."""
+
+    namespaced = False
+
+    def __init__(self, profile: PathProfile = LOOPBACK):
+        self.profile = profile
+
+    server_host = LOCAL
+    origin_host = LOCAL
+    client_host = LOCAL
+
+    def argv(self, role: str, argv: list[str]) -> list[str]:
+        """The command that runs `argv` in `role`'s namespace, as the invoking user."""
+        return list(argv)
+
+    def get(self, role: str, url: str, timeout: float = 5) -> bytes:
+        """The body of a GET from `role`'s namespace; OSError unless it answers 200."""
+        import urllib.request
+
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            if r.status != 200:
+                raise OSError(f"{url} answered {r.status}")
+            return r.read()
+
+    def ports_free(self, role: str, host: str, ports, timeout: float = 15) -> None:
+        import socket
+        import time
+
+        deadline = time.monotonic() + timeout
+        for port in ports:
+            while True:
+                with socket.socket() as s:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    try:
+                        s.bind((host, port))
+                        break
+                    except OSError:
+                        if time.monotonic() > deadline:
+                            raise RuntimeError(f"port {port} is still in use")
+                        time.sleep(0.2)
+
+    def counters(self) -> dict | None:
+        return None
+
+    def window(self, before: dict | None, after: dict | None) -> tuple[dict | None, list[str]]:
+        return None, []
+
+    def close(self) -> None:
+        pass
+
+    def __enter__(self) -> "Network":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+class Namespaces(Network):
+    """Three network namespaces held by one holder process (netns.py), joined by the edge and
+    backend links, with the profile's qdiscs on the edge link."""
+
+    namespaced = True
+    server_host = ADDRESSES["proxy", EDGE]
+    origin_host = ADDRESSES["origin", BACK]
+    client_host = ADDRESSES["client", EDGE]
+
+    def __init__(self, profile: PathProfile, log: Path):
+        super().__init__(profile)
+        self._log = log.open("ab")
+        self.holder = subprocess.Popen(
+            [sys.executable, "-P", "-m", "harness.netns", "hold"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=self._log,
+            start_new_session=True,
+        )
+        line = self.holder.stdout.readline()
+        if not line:
+            self.holder.wait()
+            self._log.close()
+            raise NetworkError(f"the namespace holder exited: {log.read_text(errors='replace').strip()[-2000:]}")
+        self.state = json.loads(line)
+        try:
+            self._check_kernel()
+            self._setup()
+        except BaseException:
+            self.close()
+            raise
+
+    # How each namespace is passed to netns.py: pid and inode.
+    def _ns(self, key: list[int]) -> str:
+        return f"{key[0]}:{key[1]}"
+
+    def _join(self, sub: str, role: str, inner: bool = True) -> list[str]:
+        args = [sys.executable, "-P", "-m", "harness.netns", sub, "--user", self._ns(self.state["user"]),
+                "--net", self._ns(self.state["net"][role])]
+        if inner:
+            args += ["--inner", self._ns(self.state["inner"])]
+        return args
+
+    def pid(self, role: str) -> int:
+        return self.state["net"][role][0]
+
+    def net_inode(self, role: str) -> int:
+        return self.state["net"][role][1]
+
+    def argv(self, role: str, argv: list[str]) -> list[str]:
+        return [*self._join("enter", role), "--", *argv]
+
+    def get(self, role: str, url: str, timeout: float = 5) -> bytes:
+        p = subprocess.run([*self._join("get", role), "--timeout", str(timeout), url],
+                           capture_output=True, timeout=timeout + 10)
+        if p.returncode:
+            raise OSError(f"GET {url} from the {role} namespace: {p.stderr.decode(errors='replace').strip()}")
+        return p.stdout
+
+    def ports_free(self, role: str, host: str, ports, timeout: float = 15) -> None:
+        p = subprocess.run([*self._join("ports-free", role), "--timeout", str(timeout), host, *map(str, ports)],
+                           capture_output=True, text=True, timeout=timeout + 10)
+        if p.returncode:
+            raise RuntimeError(p.stderr.strip() or f"ports {list(ports)} not free in the {role} namespace")
+
+    def run(self, commands: list[dict]) -> list[dict]:
+        """Run commands as root of the admin namespace: each {"role", "argv"} in its role's
+        network namespace. Fails on the first failing command unless it says "check": false."""
+        argv = [sys.executable, "-P", "-m", "harness.netns", "run", "--user", self._ns(self.state["user"])]
+        for role in ROLES:
+            argv += ["--net", f"{role}={self._ns(self.state['net'][role])}"]
+        p = subprocess.run(argv, input=json.dumps(commands), capture_output=True, text=True, timeout=60)
+        if p.returncode:
+            raise NetworkError(f"netns run failed: {p.stderr.strip()[-2000:]}")
+        results = json.loads(p.stdout)
+        for cmd, res in zip(commands, results):
+            if res["rc"] and cmd.get("check", True):
+                what = " ".join(cmd["argv"]) if "argv" in cmd else f"writing {cmd['value']} to {cmd['write']}"
+                raise NetworkError(
+                    f"{what} in the {cmd['role']} namespace failed: {res['stderr'].strip()}"
+                    + _permission_hint(res["stderr"])
+                )
+        return results
+
+    def _ip(self) -> str:
+        return tool("iproute2").exe("ip")
+
+    def _tc(self) -> str:
+        return tool("iproute2").exe("tc")
+
+    def _check_kernel(self) -> None:
+        """Ask the kernel for a veth pair and each qdisc the path uses, and stop with the names
+        of the modules that are missing: an unprivileged namespace cannot load a module, and
+        whether the kernel loads one on demand for it depends on the host."""
+        ip, tc = self._ip(), self._tc()
+        probes = [(VETH, {"role": "proxy", "argv": [ip, "link", "add", "probe-a", "type", "veth", "peer", "name", "probe-b"]})]
+        if self.profile.netem:
+            probes += [
+                (TBF, {"role": "client", "argv": [tc, "qdisc", "add", "dev", "lo", "root", "handle", "1:", "tbf",
+                                                   "rate", TBF_RATE, "burst", "65550", "limit", "100000"]}),
+                (NETEM, {"role": "origin", "argv": [tc, "qdisc", "add", "dev", "lo", "root", "handle", "1:", "netem",
+                                                     "limit", "1000"]}),
+            ]
+        commands = [dict(cmd, check=False) for _, cmd in probes]
+        results = self.run(commands)
+        missing, denied = [], []
+        for (module, cmd), res in zip(probes, results):
+            if res["rc"] == 0:
+                continue
+            if "not permitted" in res["stderr"].lower():
+                denied.append(f"{' '.join(cmd['argv'][1:])}: {res['stderr'].strip()}")
+            else:
+                missing.append((module, res["stderr"].strip()))
+        if denied:
+            raise NetworkError("; ".join(denied) + _permission_hint("not permitted"))
+        if missing:
+            names = " ".join(m for m, _ in missing)
+            raise NetworkError(
+                f"the {self.profile.name} path needs the kernel modules {', '.join(m for m, _ in missing)}, "
+                f"which this kernel does not have loaded ({'; '.join(f'{m}: {e}' for m, e in missing)}). "
+                f"An unprivileged user namespace cannot load a module. Load them as root with "
+                f"`modprobe {names}`, or on NixOS add them to boot.kernelModules."
+            )
+        self.run([
+            {"role": "proxy", "argv": [ip, "link", "del", "probe-a"], "check": False},
+            {"role": "client", "argv": [tc, "qdisc", "del", "dev", "lo", "root"], "check": False},
+            {"role": "origin", "argv": [tc, "qdisc", "del", "dev", "lo", "root"], "check": False},
+        ])
+
+    def _setup(self) -> None:
+        ip, tc, p = self._ip(), self._tc(), self.profile
+        cmds = [{"role": role, "argv": [ip, "link", "set", "lo", "up"]} for role in ROLES]
+        cmds += [
+            {"role": "proxy", "argv": [ip, "link", "add", EDGE, "type", "veth", "peer", "name", EDGE, "netns", str(self.pid("client"))]},
+            {"role": "proxy", "argv": [ip, "link", "add", BACK, "type", "veth", "peer", "name", BACK, "netns", str(self.pid("origin"))]},
+        ]
+        for (role, dev), addr in ADDRESSES.items():
+            cmds += [
+                {"role": role, "argv": [ip, "addr", "add", f"{addr}/{PREFIX}", "dev", dev]},
+                {"role": role, "argv": [ip, "link", "set", "dev", dev, "mtu", str(p.mtu), "up"]},
+            ]
+        cmds += [
+            {"role": "client", "argv": [ip, "route", "add", "default", "via", ADDRESSES["proxy", EDGE]]},
+            {"role": "origin", "argv": [ip, "route", "add", "default", "via", ADDRESSES["proxy", BACK]]},
+            {"role": "proxy", "write": "/proc/sys/net/ipv4/ip_forward", "value": "1"},
+        ]
+        if p.netem:
+            netem = ["netem", "limit", str(NETEM_LIMIT)]
+            if p.rtt_ms:
+                netem += ["delay", f"{p.one_way_ms:g}ms"]
+            if p.loss_pct:
+                netem += ["loss", f"{p.loss_pct:g}%"]
+            for role in ("proxy", "client"):
+                cmds += [
+                    {"role": role, "argv": [tc, "qdisc", "add", "dev", EDGE, "root", "handle", "1:", "tbf",
+                                            "rate", TBF_RATE, "burst", str(p.mtu + ETHERNET_HEADER), "limit", "1000000"]},
+                    {"role": role, "argv": [tc, "qdisc", "add", "dev", EDGE, "parent", "1:1", "handle", "10:", *netem]},
+                ]
+        self.run(cmds)
+
+    def counters(self) -> dict:
+        """Packet and drop counters of every link end and edge qdisc, and the host's backlog drops."""
+        ip, tc = self._ip(), self._tc()
+        cmds = [{"role": role, "argv": [ip, "-s", "-j", "link", "show"]} for role in ROLES]
+        if self.profile.netem:
+            cmds += [{"role": role, "argv": [tc, "-s", "-j", "qdisc", "show", "dev", EDGE]} for role in ("proxy", "client")]
+        res = self.run(cmds)
+        links = {}
+        for role, r in zip(ROLES, res):
+            for dev in json.loads(r["stdout"]):
+                if dev["ifname"] in (EDGE, BACK):
+                    s = dev.get("stats64") or dev.get("stats") or {}
+                    links[f"{role}/{dev['ifname']}"] = {
+                        f"{d}_{k}": (s.get(d) or {}).get(k, 0) for d in ("rx", "tx") for k in ("packets", "bytes", "dropped", "errors")
+                    }
+        qdiscs = {}
+        for role, r in zip(("proxy", "client"), res[len(ROLES):]):
+            for q in json.loads(r["stdout"]):
+                if q.get("kind") in ("netem", "tbf"):
+                    qdiscs[f"{role}/{q['kind']}"] = {k: q.get(k, 0) for k in ("packets", "bytes", "drops", "overlimits", "requeues", "qlen", "backlog")}
+        return {"softnet_dropped": softnet_dropped(), "links": links, "qdiscs": qdiscs}
+
+    def window(self, before: dict | None, after: dict | None) -> tuple[dict | None, list[str]]:
+        """What the path did during a measured window, and the flags that make a run invalid:
+        `packet_drops` when a link, tbf or the host's input backlog dropped packets, and
+        `netem_overdrop` when netem dropped more than the configured loss explains, which only
+        a full queue would do."""
+        if not before or not after:
+            return None, []
+        flags = []
+        out: dict = {"softnet_dropped": after["softnet_dropped"] - before["softnet_dropped"], "links": {}, "netem": {}}
+        for name, a in after["links"].items():
+            b = before["links"].get(name, {})
+            out["links"][name] = {k: v - b.get(k, 0) for k, v in a.items()}
+        # tbf counts every packet its child netem drops, the configured loss included, as a
+        # drop of its own; only the drops beyond netem's are tbf's.
+        def dropped(key: str) -> int:
+            return after["qdiscs"].get(key, {}).get("drops", 0) - before["qdiscs"].get(key, {}).get("drops", 0)
+
+        out["tbf_dropped"] = sum(max(0, dropped(f"{role}/tbf") - dropped(f"{role}/netem")) for role in ("proxy", "client"))
+        if out["softnet_dropped"] or out["tbf_dropped"] or any(d["rx_dropped"] or d["tx_dropped"] for d in out["links"].values()):
+            flags.append("packet_drops")
+        p = self.profile.loss_pct / 100
+        for role, direction in (("proxy", "to_client"), ("client", "to_proxy")):
+            key = f"{role}/netem"
+            if key not in after["qdiscs"]:
+                continue
+            a, b = after["qdiscs"][key], before["qdiscs"].get(key, {})
+            sent = a["packets"] - b.get("packets", 0)
+            dropped = a["drops"] - b.get("drops", 0)
+            queued = a["qlen"] - b.get("qlen", 0)
+            offered = sent + dropped + queued
+            expected = p * offered
+            allowed = expected + DROP_SIGMAS * math.sqrt(offered * p * (1 - p)) + (1 if p else 0)
+            out["netem"][direction] = {
+                "offered": offered, "sent": sent, "dropped": dropped, "expected_dropped": expected,
+                "allowed_dropped": allowed, "loss_pct": 100 * dropped / offered if offered else 0.0,
+            }
+            if dropped > allowed:
+                flags.append("netem_overdrop")
+        return out, sorted(set(flags))
+
+    def close(self) -> None:
+        if self.holder.poll() is None:
+            try:
+                self.holder.stdin.close()
+            except OSError:
+                pass
+            try:
+                self.holder.wait(10)
+            except subprocess.TimeoutExpired:
+                self.holder.kill()
+                self.holder.wait()
+        self._log.close()
+
+
+def _permission_hint(stderr: str) -> str:
+    if "not permitted" not in stderr.lower():
+        return ""
+    return (
+        " The host lets unprivileged processes create user namespaces but not administer their "
+        "network namespaces (Ubuntu's kernel.apparmor_restrict_unprivileged_userns=1 does this); "
+        "the harness does not change host settings."
+    )
+
+
+def open_network(profile: PathProfile, log: Path) -> Network:
+    return Namespaces(profile, log) if profile.namespaced else Network(profile)
