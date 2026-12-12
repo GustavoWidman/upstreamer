@@ -24,6 +24,7 @@ check failed.
 """
 
 import json
+import math
 import os
 import subprocess
 from pathlib import Path
@@ -142,7 +143,8 @@ def exchange(net: Namespaces, scenario: str, profile: t.Profile, run_dir: Path) 
     """REQUESTS responses of 1 MiB from the client's namespace: None, or why it failed; and
     the load generator's CPU seconds."""
     sc = lookup(scenario)
-    argv = [tool("h2load").exe("h2load"), "-n", str(REQUESTS), "-c", str(CONNECTIONS), "-T", "60",
+    active_s = 60 + math.ceil(net.profile.transfer_s(REQUESTS // CONNECTIONS * LARGE))
+    argv = [tool("h2load").exe("h2load"), "-n", str(REQUESTS), "-c", str(CONNECTIONS), "-T", str(active_s),
             *h2load_flags(sc), url(sc, None, net.server_host)]
     log = run_dir / f"{scenario}.out"
     fin = run_pinned(net.argv("client", argv), profile.loadgen, log, cwd=run_dir)

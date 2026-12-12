@@ -93,6 +93,22 @@ class PathProfile:
     def one_way_ms(self) -> float:
         return self.rtt_ms / 2
 
+    def transfer_s(self, nbytes: int) -> float:
+        """Seconds to allow one connection beyond a fixed timeout to move `nbytes` over this
+        path: 40 round trips for handshakes and slow start, and on a lossy path the bytes at half
+        the loss-limited TCP rate of the Mathis model, MSS / RTT · 1.22 / √p (a lossy path without
+        delay takes the 200 ms minimum retransmission timeout as its round trip). Over inet-tail,
+        4 MiB comes to about 57 s; a path without delay or loss adds nothing."""
+        if not self.netem:
+            return 0.0
+        rtt = self.rtt_ms / 1000
+        allowed = 40 * rtt
+        if self.loss_pct > 0:
+            mss = self.mtu - 52
+            rate = mss / (rtt or 0.2) * 1.22 / math.sqrt(self.loss_pct / 100)
+            allowed += nbytes / (rate / 2)
+        return allowed
+
     @property
     def modules(self) -> tuple[str, ...]:
         if not self.namespaced:
