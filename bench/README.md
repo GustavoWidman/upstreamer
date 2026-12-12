@@ -26,6 +26,8 @@ Results go to `--out` (default `$BENCH_OUT`, else `./bench-results`).
 | `nix run .#bench -- serve --server caddy [--scenarios features] [--hold]` | Starts the origin and one server and probes every scenario it supports, restarting the server for each feature scenario's config. Use it when writing a config. |
 | `nix run .#bench -- report [--label baseline]` | Re-summarizes the stored JSONL. |
 | `nix run .#bench -- tuning` | Every server's version, settings applied, sources and n/a reasons. |
+| `nix run .#bench -- run --paths lan,inet --scenarios h1-tls,h3` | The same matrix over emulated network paths (see [Network paths](#network-paths)), one after the other. |
+| `nix run .#bench -- netcheck` | Builds each emulated path and proves it does what it claims: see [netcheck](#netcheck). |
 
 `--scenarios` takes `all`, `core` (the scenarios without proxy features),
 `features` (the feature scenarios and `h1-hdr`, their keyed reference), or a
@@ -34,8 +36,9 @@ comma list.
 Useful options: `--reps`, `--warmup` (s, default 3), `--duration` (s, default
 10), `--label`, `--quiet-wait` (s to wait for a quiet host before each run,
 default 3600, `0` skips), `--retries` (default 2), `--upstreamer-src` (default
-the current directory), `--rates FILE` (open-loop rates as
-`{profile: {scenario: req/s}}`).
+the current directory), `--upstreamer-bin` (run that binary instead of
+building one), `--rates FILE` (open-loop rates as `{profile: {scenario:
+req/s}}`), `--paths` (network path profiles, default `loopback`).
 
 ## Topology
 
@@ -96,6 +99,94 @@ over two origins. `GET /bytes/<n>` returns n bytes, request bodies
 (Content-Length or chunked) are read and discarded, and `/__stats` reports
 request and byte counters, with the requests each address took, which the
 harness reads around every measured window.
+
+## Network paths
+
+`--paths` picks the network between the load generator, the proxy and the
+origin. The default, `loopback`, puts every role on 127.0.0.1 in the host's own
+namespaces: 65,536-byte packets, no delay, no loss. Every other path puts each
+role in a network namespace of its own and joins them with two veth links:
+
+    client [edge] ---- [edge] proxy [back] ---- [back] origin
+           10.71.0.2          10.71.0.1  10.72.0.1      10.72.0.2
+
+| Path | MTU | Round trip | Loss each way | Source |
+|---|---|---|---|---|
+| `loopback` | 65,536 | 0 | 0 | |
+| `lan` | 1,500 | 0 | 0 | Cloudflare 2025: path MTU 1,500 at the median and p90 |
+| `inet` | 1,500 | 40 ms | 0 | Facebook IMC 2019: median MinRTT under 39 ms; Google QUIC 2017: 0% retransmissions at the median |
+| `inet-tail` | 1,500 | 80 ms | 2% | the same two at p80: MinRTT under 78 ms, 2% retransmissions |
+| `custom:rtt=20:loss=1:mtu=1500` | as given | as given | as given | for harness checks |
+
+The edge link carries the path's MTU, delay and loss, as the path from users
+to the proxy does. The backend link carries the MTU and nothing more, like
+origins in containers behind a bridge on the proxy's host. The proxy's
+namespace forwards between the two, so `direct` crosses the same edge link.
+Every server sees the same network: the paths change nothing in their
+configs except the addresses they listen on, proxy to and trust.
+
+Delay and loss come from netem on both ends of the edge link, half the round
+trip each way. netem draws loss once per packet it is handed, and a GSO packet
+stands for up to 64 wire packets, so netem sits under a tbf whose bucket holds
+one full-size frame: tbf cuts every GSO packet into MTU-sized frames before
+netem sees it, and its 1 Tbit/s rate never shapes. Loss then falls on wire
+packets whatever a server batches. A path without delay or loss has no qdisc:
+GSO packets cross the veth whole, as a NIC with TSO and GRO delivers them.
+
+No root is needed. A holder process (`harness/netns.py`) creates a user
+namespace that maps the invoking user to its root, the three network
+namespaces, and a nested user namespace that maps the user to itself. `ip` and
+`tc` run as root of the first. Each server, origin and load generator joins
+its role's network namespace and then the nested user namespace just before
+it executes, so it runs under the user's own uid with no capability. The
+systemd user scope, the `taskset` pinning and the cgroup accounting are those
+of a loopback run: joining a namespace changes neither the process nor its
+cgroup.
+
+The host must provide what an unprivileged namespace cannot load itself: the
+`veth` module, and `sch_tbf` and `sch_netem` for paths with delay or loss. The
+harness asks the kernel for each before a path starts and stops with the names
+of those it lacks. It never changes host settings, so a kernel that forbids
+unprivileged user namespaces, or their network administration (Ubuntu's
+`kernel.apparmor_restrict_unprivileged_userns`), stops it with that reason.
+
+Each run reads the edge qdiscs' and links' counters and the host's input
+backlog drops around its measured window and keeps them in the record under
+`network`. netem's drops in each direction must stay within the configured
+loss plus four standard deviations (binomial), else the run is flagged
+`netem_overdrop`; any drop by a link, by tbf or by a CPU's input backlog flags
+it `packet_drops`. Both make the run invalid.
+
+Receive processing stays where loopback puts it: in softirq on the CPU that
+sent the packet. Receive packet steering is a host-wide setting a user
+namespace cannot change, and no NIC interrupt exists to spread the work.
+
+### netcheck
+
+`bench netcheck [--paths lan,custom:rtt=20:loss=1] [--profile fleet]
+[--server upstreamer]` builds each path, starts the origin and the server as
+`run` does, and checks:
+
+- every process of the proxy's and the origin's scopes is in its role's
+  network namespace, under the invoking uid, with no capability, on its role's
+  CPUs;
+- TCP connects from the client take the path's round trip (within 1 ms plus
+  10%), and the kernel reports the path MTU and segments of MTU - 52 (IPv4 and
+  TCP headers and the timestamp option);
+- 32 responses of 1 MiB over HTTP/1.1 and TLS, then over HTTP/3, cross the edge
+  link in frames of at most MTU + 14 bytes, counting each GSO segment as the
+  frame a NIC would send; the server's TCP fills full-size frames, and none of
+  its datagrams needs IP fragmentation;
+- netem dropped the configured share in each direction, within four standard
+  deviations either way, and nothing else dropped a packet;
+- the proxy's and the origin's cgroups were charged CPU time and the proxy's
+  peak memory, and the load generator's rusage CPU time.
+
+It prints one line per check, writes `netcheck.json` to its session directory
+and exits 1 if any check failed. The `vm-bench-net` NixOS test
+(`nix/tests/bench-net.nix`) runs it as an unprivileged user, through the
+`bench-net` package: the harness with upstreamer's load generators, the origin
+and iproute2, and no competitor.
 
 ## Scenarios
 
@@ -216,9 +307,10 @@ utilisation, and the idle, softirq, steal and foreign fractions of the role's
 vCPUs from `/proc/stat`. Also the proxy's peak PSS and cgroup memory, load
 average before and after, host-wide foreign and steal cores, the quiet-gate
 wait, the tool versions (`session.json`), the harness git rev and, for
-upstreamer, its source rev and dirty flag.
+upstreamer, its source rev and dirty flag. The path profile (`path`) and, on
+an emulated path, the packet and drop counters of the window (`network`).
 
-Softirq time (loopback packet processing) is charged to no cgroup, so a
+Softirq time (loopback and veth packet processing) is charged to no cgroup, so a
 role's saturation is read from its vCPUs' idle fraction, not from its cgroup
 CPU time alone.
 
@@ -237,6 +329,10 @@ A run is valid only without these:
 - `foreign_load`: other processes used over 1.5 cores (0.2 on `pair`) host-wide, or (closed
   loop) over 10% of the proxy's vCPUs.
 - `steal`: hypervisor steal over 5% of the proxy's vCPUs.
+- `packet_drops`: on an emulated path, a link, tbf or a CPU's input backlog
+  dropped a packet.
+- `netem_overdrop`: on an emulated path, netem dropped more than the configured
+  loss explains (four standard deviations), which only a full queue does.
 
 Informational: `proxy_below_saturation` (proxy vCPUs over 10% idle in closed
 loop, so the proxy was not the limiter), `origin_saturated` (origin vCPUs
@@ -245,7 +341,7 @@ excluded from open-loop ranking).
 
 ## Report
 
-Per scenario, profile and mode: each server's median and range over valid
+Per scenario, profile, path and mode: each server's median and range over valid
 runs, `n` valid and `bad` runs, latency medians, proxy utilisation and CPU
 microseconds per request, and the load generator's peak utilisation. The
 winner is the best median. upstreamer's margin to the best competitor is
