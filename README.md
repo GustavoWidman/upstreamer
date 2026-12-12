@@ -21,6 +21,25 @@ it terminates tls, speaks http/1.1, http/2 and http/3, proxies to your apps and 
 
 a feature no step names is absent from the compiled plan. a config with one origin and no limits does exactly what it did before they existed.
 
+## how fast
+
+upstreamer 0.10.0 against nginx, haproxy, caddy, envoy, traefik, h2o, apache httpd, lighttpd, sozu and ferron, measured with `nix run .#bench` on an i9-13900K running nixos. the proxy gets two cores, like the machines it runs on in production, and the origin and the load generator get cores of their own. every server presents the same certificate and runs the settings its vendor documents, and every proxy forwards to the same origin. each cell is the median of five interleaved runs, in requests per second except the last row.
+
+| what | upstreamer | best of the rest | difference |
+|---|--:|--:|--:|
+| http/1.1 | 226,588 | 203,980 (nginx) | +11.1% |
+| http/1.1 over tls | 214,248 | 178,499 (sozu) | +20.0% |
+| http/2 | 365,027 | 273,944 (h2o) | +33.2% |
+| http/3 | 274,684 | 189,473 (nginx) | +45.0% |
+| static file, http/2 | 1,734,910 | 1,423,325 (h2o) | +21.9% |
+| a new tls connection per request | 23,942 | 18,694 (h2o) | +28.1% |
+| 1 MiB responses, http/1.1 over tls | 4,820 | 4,527 (h2o) | +6.5% |
+| 1 MiB responses, http/3 | 2,392 | 3,648 (nginx) | -34.4% |
+| 1 MiB uploads, http/1.1 over tls | 5,703 | 4,503 (h2o) | +26.7% |
+| memory for 10,000 idle tls connections | 66.4 MiB | 64.7 MiB (h2o) | 2.7% more memory |
+
+it loses two rows. a 1 MiB response over http/3 costs upstreamer 628 µs of cpu and nginx 415. 10,000 idle tls connections take 1.7 MiB more in upstreamer than in h2o. [docs/benchmarks.md](docs/benchmarks.md) has every server's numbers with their latency and cpu per request, the same run on four cores, and how to run it yourself.
+
 ## nixos
 
 ```nix
