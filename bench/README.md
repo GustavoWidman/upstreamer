@@ -28,6 +28,7 @@ Results go to `--out` (default `$BENCH_OUT`, else `./bench-results`).
 | `nix run .#bench -- tuning` | Every server's version, settings applied, sources and n/a reasons. |
 | `nix run .#bench -- run --paths lan,inet --scenarios h1-tls,h3` | The same matrix over emulated network paths (see [Network paths](#network-paths)), one after the other. |
 | `nix run .#bench -- netcheck` | Builds each emulated path and proves it does what it claims: see [netcheck](#netcheck). |
+| `nix run .#bench -- client --servers upstreamer,nginx --paths lan,inet --ladder 1000x6` | Replays a browser-shaped trace open loop with bench/client and climbs the offered rate until a server stops sustaining it: see [Open-loop client](#open-loop-client). |
 
 `--scenarios` takes `all`, `core` (the scenarios without proxy features),
 `features` (the feature scenarios and `h1-hdr`, their keyed reference), or a
@@ -187,6 +188,183 @@ and exits 1 if any check failed. The `vm-bench-net` NixOS test
 (`nix/tests/bench-net.nix`) runs it as an unprivileged user, through the
 `bench-net` package: the harness with upstreamer's load generators, the origin
 and iproute2, and no competitor.
+
+## Open-loop client
+
+`bench client` drives `bench/client`, a load generator shaped like browsers
+rather than like a benchmark tool: users arrive as a Poisson process, each opens
+one connection, sends a page's worth of requests on it and leaves; some come
+back later and resume their TLS session. It runs on any path; on the
+namespaced ones each connection takes one of 250 source addresses on the edge
+link (10.71.0.3 to 10.71.0.252), on `loopback` every connection comes from
+127.0.0.1.
+
+### The trace
+
+`bench-client trace --protocol h1|h2|h3 --rate R --duration S --seed N
+[--inputs F] --out T` draws every session up front, from a seed, so a run can be
+inspected, repeated and replayed against each server unchanged. Its inputs
+(`bench-client inputs` prints the defaults, `bench/client/inputs.json`, whose
+`notes` give each source in full) are:
+
+| Input | Default | Source |
+|---|---|---|
+| `types` | html, js, css, image, font, with their shares of requests and response-size quantiles (p10 to p90) | sizes: Web Almanac 2025, Page Weight; shares are provisional |
+| `requests_per_connection` | per protocol: a share of one request, then a Pareto tail with `alpha`, capped at `max`; HTTP/3 uses HTTP/2's | Cloudflare 2025 and Facebook IMC 2019: HTTP/1.1 mean 3, median 1; HTTP/2 mean 8, median 1, p90 10 |
+| `cookie_bytes` | p50 161, p95 681 bytes per user, capped at 4 KiB | Paul Calvano's 2020 HTTP Archive analysis |
+| `returning_share`, `return_gap_s` | 0.4 of sessions belong to a user whose first session started at least 1 s earlier | Cloudflare 2017: about 40% of HTTPS connections resume |
+| `source_addresses` | 250 client addresses | |
+| `slow_readers` | share 0 (off); when on, a share of sessions reads at a drawn rate | |
+
+A quantile list draws by interpolating between its points on a log scale, with
+a Pareto tail fitted to the last two and the input's cap. Each attribute draws
+from a stream of its own, so changing one input leaves the others' draws as
+they were.
+
+The trace is JSON Lines. The first line is a header: `format`
+(`bench-client-trace/1`), `protocol`, `seed`, `rate`, `duration_s`,
+`path_template`, the `inputs` it was drawn from and a `summary` (sessions,
+requests, returning and slow sessions, users, response bytes, the histogram of
+requests per connection with its mean against the expected one, and requests
+per type). Every other line is one session in start order:
+
+    {"t_us":1834512,"user":417,"returning":true,"src":38,"cookie":161,"read_bps":null,
+     "requests":[{"type":"html","bytes":30441,"id":5120},{"type":"js","bytes":22110,"id":5121}]}
+
+`t_us` is the intended start, `src` the source address's index in the pool,
+`cookie` the length of the user's cookie header, `read_bps` a slow reader's
+rate (null reads at full speed). Each request becomes `GET
+/bytes/<bytes>?u=<id>`, and `id` is unique in the trace, so every target is
+distinct and the origin's log can be matched against the trace.
+
+### The replay
+
+`bench-client replay --trace T --target ADDR:PORT --cpus 4,5 --sources
+10.71.0.3-252 --out R.json` sends the trace open loop: each session starts at
+its `t_us` whatever happened to the ones before it, and latency counts from
+that intended time, so a server that falls behind pays for the queue it built.
+
+- One thread per CPU, each pinned with its own single-threaded runtime; a user's
+  sessions always land on the same thread, which keeps its session tickets.
+- HTTP/1.1 over TLS and HTTP/2 use BoringSSL (`boring`) and `h2`; HTTP/3 uses
+  quiche on the same BoringSSL. HTTP/1.1 sends a connection's requests one after
+  another; HTTP/2 and HTTP/3 send the first alone, as a page's document, then
+  the rest at once, up to the server's stream limit.
+- Headers are Chrome 131's for each resource type (user-agent, accept,
+  `sec-fetch-*`, `sec-ch-ua`, referer, accept-encoding, priority on HTTP/2 and
+  HTTP/3), and the user's cookie, the same in each of their sessions.
+- A returning user offers the ticket its last connection received, over TCP
+  and over QUIC, and sends no early data.
+- Each connection binds its session's source address, so the server sees many
+  clients instead of one.
+- Every response's status and body length are checked against the request.
+
+Send lag is how late the client was at each instant the schedule fixes:
+a session's start (the scheduler sleeps on a timerfd armed at that absolute
+time), each later HTTP/1.1 request (due when its predecessor completed), and
+the start of an HTTP/2 or HTTP/3 burst (due when the first response
+completed). The rest of a burst follows as fast as the client builds it, one
+request after another, as a browser does; that delay is reported apart as
+`burst_lag_us`. `wake_lag_us` is how late the scheduler's timer woke: start
+lag well above it means the thread had other work ready, wake lag itself means
+the thread was not running. A request the server's stream limit holds back is
+in no lag: that wait is the server's, and its latency already shows it. The
+run is flagged `loadgen_lagged` when send lag's p99 exceeds 1 ms
+(`--lag-limit-us`). The result also carries the client's user and system time
+and its voluntary and involuntary context switches over the window, and the
+harness adds each role's CPUs' softirq share and softirqs per second.
+
+`--stall-us N` lists every poll of a session's tasks that held the thread for
+N µs or more, with the step it was in (connect, handshake, read, write,
+shutdown, close, the HTTP/2 connection or a stream), the thread's own CPU time
+and its context switches over it, and every scheduler wake-up that late. A
+poll whose CPU time matches its length was the client computing; one with
+voluntary switches waited in a system call; one with neither lost its CPU to
+interrupt and softirq work, often run inside its own socket calls. The replay
+keeps its polls short: a task yields once its thread has read 128 KiB from its
+sockets, and HTTP/2 yields every 16 requests while building a burst.
+
+The result is one JSON object: requests, body bytes and errors by kind
+(connect, handshake, protocol, status, size, closed, timeout, overload), full
+and resumed handshakes against the returning sessions, connections, the
+histogram of completed requests per connection, HDR histograms (percentiles and
+the serialised histogram) of request latency, session latency, send lag,
+session start lag, wake lag and burst lag, and the client's CPU time in the
+measured window. Only
+sessions that start inside the window count, and the result carries what the
+trace planned for those same sessions to compare with.
+
+### Runs
+
+`bench client --servers upstreamer,nginx --protocols h1,h2,h3 --paths lan,inet
+--profile fleet --rates 500,1000,2000` starts the origin and each server once
+per path, then for each protocol and rate draws a trace of `--warmup` +
+`--duration` seconds (seed `--seed` + repetition) and replays it from the client
+namespace on the load generator's CPUs. The client prints a line as its window
+opens and closes, and the harness reads every CPU counter at those lines. A
+list of rates, or `--ladder START[xSTEPS]` (rates doubling from START), is a
+climb that stops at the first rate a server does not sustain. Each run is a
+line of the session's `client.jsonl`:
+
+- CPU microseconds per completed request for the client, the proxy and the
+  far end, and the client's against the proxy's;
+- the flags of [Flags](#flags) where they apply, and `loadgen_lagged`,
+  `rate_missed` (fewer than 95% of the offered requests completed in the
+  window) and `slo_missed` (request p99 over 1 s);
+- `work_mismatch` when the requests per connection differ from the trace's,
+  when the origin served a different number of requests from those the client
+  completed, or, with `--log-targets`, when the targets the origin logged differ
+  from the trace's;
+- `sustained`: valid, and neither `rate_missed` nor `slo_missed`.
+
+`--log-targets` has the origin append every target it serves to a file, for
+checking; leave it off for measurements. The `vm-bench-client` NixOS test
+(`nix/tests/bench-client.nix`) runs `bench client` against upstreamer, nginx
+and h2o, over HTTP/1.1, HTTP/2 and HTTP/3, on `lan` and on a path with a 20 ms
+round trip, and holds every run to the trace: no error, the origin's targets
+exactly the trace's, bytes and requests per connection as planned, returning
+users resumed, send lag under its limit.
+
+### The client's ceiling
+
+A rate a server fails to sustain is only the server's limit if the client can
+send it. `direct` measures the client alone: it replaces the proxy with
+`bench-client sink`, which answers `/bytes/<n>` over HTTP/1.1 and HTTP/2 on TLS
+and HTTP/3 on QUIC from the origin's namespace and CPUs (the origin speaks
+cleartext HTTP/1.1 only). On the bench host, run:
+
+    nix run .#bench -- client --servers direct --paths lan,inet,inet-tail \
+      --protocols h1,h2,h3 --profile fleet --ladder 2000x8 --label ceiling
+
+The highest rate each protocol and path sustains with neither
+`loadgen_saturated` nor `sink_saturated` is the client's ceiling on that host;
+a server run is meaningful up to it.
+
+### What could favour one server
+
+- The client's TLS is BoringSSL, as envoy's is; its HTTP/2 is the `h2` crate,
+  as ferron's is. The handshakes they hold with servers on other libraries are
+  standard TLS 1.3 and HTTP/2 throughout.
+- BoringSSL offers X25519MLKEM768 first, as Chrome does, and X25519 beside
+  it; a server that accepts the hybrid group pays its larger key exchange, one
+  that does not picks X25519 without another round trip.
+- quiche's QPACK never uses a dynamic table, so HTTP/3 headers travel as
+  static-table references and literals for every server.
+- accept-encoding advertises gzip, deflate, br and zstd, as Chrome does; no
+  server's config enables response compression, so it costs every server the
+  same header bytes and nothing more.
+- quiche acknowledges every second ack-eliciting packet or after its 25 ms
+  maximum ack delay, QUIC's defaults; a server's own acknowledgement and pacing
+  choices show up in HTTP/3 latency.
+- TLS certificate verification is off on the client: every server pays the
+  same signature, and the client skips chain checks no server can influence.
+- On a path with delay, TCP's ACK-clocked sending runs in softirq on the vCPU
+  that delivers each ACK: the load generator's. netem releases the client's
+  ACKs from a timer on the vCPU that queued them, and the proxy's TCP sends its
+  next segments, through tbf and its own netem, in that same softirq. That work
+  is charged to no cgroup, so it is missing from the proxy's CPU per request
+  over TCP and not over QUIC, whose servers send from their own processes;
+  `usage.loadgen.softirq_frac` in each record shows how much of it there was.
 
 ## Scenarios
 
