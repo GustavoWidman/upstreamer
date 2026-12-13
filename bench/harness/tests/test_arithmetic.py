@@ -1,7 +1,11 @@
 import datetime as dt
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 from harness import ladder
+from harness import client
 from harness.client import disturbed, sustained
 from harness.network import path_profile
 from harness.report import capacity_index, rung_sustained
@@ -63,6 +67,66 @@ class Sustained(unittest.TestCase):
         rs = [rung("x", 0, 0, True, "c"), rung("x", 0, 1, True, "c"), rung("x", 0, 2, False, "c")]
         self.assertEqual(capacity_index(rs), 1)
         self.assertEqual(capacity_index([rung("x", 0, 0, False, "c")]), -1)
+
+
+def result(planned=1000, ok=1000, window_rate=125.0, offered=125.0, p99_us=500_000):
+    return {"trace": {"measured": {"requests": planned}}, "offered_rate": offered, "window": {"rate": window_rate},
+            "measured": {"requests_ok": ok, "latency_us": {"request": {"p99": p99_us}}}}
+
+
+class DelayedPath(unittest.TestCase):
+    lan, inet, tail = path_profile("lan"), path_profile("inet"), path_profile("inet-tail")
+
+    def test_a_path_without_delay_or_loss_keeps_the_fixed_rule(self):
+        p = self.lan
+        self.assertEqual(client.slo_p99_ms(p, 2400), 1000)
+        self.assertEqual(client.drain_s(p, [(9.9, 4 * 2**20)], 10, 10), 10)
+        # Completion is the window's: 90% of the offered rate is a miss, whatever the sessions
+        # completed later.
+        self.assertEqual(client.unsustained(p, result(window_rate=112.5), 1000), ["rate_missed"])
+        self.assertEqual(client.unsustained(p, result(window_rate=120.0, ok=900), 1000), [])
+        self.assertEqual(client.unsustained(p, result(p99_us=1_000_001), 1000), ["slo_missed"])
+
+    def test_latency_limit_is_twice_the_floor_and_at_least_one_second(self):
+        for p in (self.inet, self.tail):
+            self.assertEqual(client.slo_p99_ms(p, 2160), 4320)
+            self.assertEqual(client.slo_p99_ms(p, 300), 1000)
+            self.assertEqual(client.slo_p99_ms(p, None), 1000)
+        self.assertEqual(client.slo_p99_ms(self.inet, 532), 1064)
+
+    def test_delayed_completion_counts_the_window_sessions(self):
+        for p in (self.inet, self.tail):
+            # Completions inside the window lag the offered rate; the window's sessions all completed.
+            self.assertEqual(client.unsustained(p, result(window_rate=112.5), 4320), [])
+            self.assertEqual(client.unsustained(p, result(ok=940), 4320), ["rate_missed"])
+            self.assertEqual(client.unsustained(p, result(ok=950, p99_us=4_400_000), 4320), ["slo_missed"])
+            self.assertEqual(client.completed_share(p, result(planned=0, ok=0)), None)
+
+    def test_delayed_drain_covers_the_last_session(self):
+        mib4 = self.tail.transfer_s(4 * 2**20)
+        # 40 round trips at 80 ms and 4 MiB at half of 1448 B / 80 ms * 1.22 / sqrt(0.002).
+        self.assertAlmostEqual(mib4, 3.2 + 4 * 2**20 / (1448 / 0.08 * 1.22 / 0.002**0.5 / 2), places=6)
+        self.assertAlmostEqual(mib4, 20.19, places=2)
+        # A session ending inside the window needs no more than the base drain.
+        self.assertEqual(client.drain_s(self.tail, [(2.0, 10_000)], 10, 10), 10)
+        self.assertEqual(client.drain_s(self.tail, [], 10, 10), 10)
+        # The latest finish decides, from its start, not the largest session.
+        need = 9.0 + self.tail.transfer_s(500_000) - 10
+        got = client.drain_s(self.tail, [(2.0, 2_000_000), (9.0, 500_000)], 10, 10)
+        self.assertAlmostEqual(got, 10 + max(need, 2.0 + self.tail.transfer_s(2_000_000) - 10))
+        # Never more than the trace's largest response takes.
+        self.assertAlmostEqual(client.drain_s(self.tail, [(9.9, 50 * 2**20)], 10, 10), 10 + mib4)
+        # Without loss, only the 40 round trips: 1.6 s at 40 ms, whatever the bytes.
+        self.assertAlmostEqual(client.drain_s(self.inet, [(9.9, 4 * 2**20)], 10, 10), 10 + 9.9 + 1.6 - 10)
+        self.assertAlmostEqual(client.drain_s(self.inet, [(5.0, 50 * 2**20)], 10, 10), 10)
+
+    def test_measured_sessions_skip_the_warmup(self):
+        with tempfile.TemporaryDirectory() as d:
+            trace = Path(d) / "trace.jsonl"
+            lines = [{"format": "x"}] + [{"t_us": t, "requests": [{"bytes": b} for b in sizes]}
+                                         for t, sizes in ((1_500_000, [10]), (2_000_000, [100, 200]), (9_000_000, [7]))]
+            trace.write_text("".join(json.dumps(x) + "\n" for x in lines))
+            self.assertEqual(list(client.measured_sessions(trace, 2.0)), [(2.0, 300), (9.0, 7)])
 
 
 class Deadline(unittest.TestCase):
