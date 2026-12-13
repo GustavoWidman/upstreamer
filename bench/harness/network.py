@@ -98,7 +98,7 @@ class PathProfile:
         path: 40 round trips for handshakes and slow start, and on a lossy path the bytes at half
         the loss-limited TCP rate of the Mathis model, MSS / RTT · 1.22 / √p (a lossy path without
         delay takes the 200 ms minimum retransmission timeout as its round trip). Over inet-tail,
-        4 MiB comes to about 57 s; a path without delay or loss adds nothing."""
+        4 MiB comes to about 20 s; a path without delay or loss adds nothing."""
         if not self.netem:
             return 0.0
         rtt = self.rtt_ms / 1000
@@ -153,16 +153,24 @@ PATHS = {
                 "https://research.google/pubs/the-quic-transport-protocol-design-and-internet-scale-deployment/",
             ),
         ),
-        # The same two sources at their 80th percentiles: 80% of Facebook's sessions have a
-        # MinRTT under 78 ms, and Google's retransmission rate is 2% at p80.
+        # 80% of Facebook's sessions have a MinRTT under 78 ms. The loss is the path's own, what
+        # a light flow loses: the FCC's Measuring Broadband America panel (2023) echoes about
+        # 2,000 small UDP packets an hour from each home, and at peak hours at least 85% of the
+        # panelists of every ISP lose under 0.4% of them, a round trip, so under 0.2% each way at
+        # p80. A retransmission rate is not that: Google's 2% at p80 (QUIC, 2017) comes from
+        # video playbacks, bulk flows that fill buffers and lose their own packets, which this
+        # emulation has no bottleneck to cause. On Google's web traffic (Flach et al., 2013) the
+        # average retransmission rate was 2.5% yet only 6.1% of HTTP replies saw any loss; 2%
+        # independent loss would cost 23% of this mix's responses a packet, 0.2% costs 4.3%.
         PathProfile(
             "inet-tail",
-            "1500-byte MTU, 80 ms round trip, 2% loss each way: a user at the 80th percentile",
+            "1500-byte MTU, 80 ms round trip, 0.2% loss each way: a user at the 80th percentile",
             rtt_ms=80,
-            loss_pct=2,
+            loss_pct=0.2,
             sources=(
                 "https://dl.acm.org/doi/10.1145/3355369.3355567",
-                "https://research.google/pubs/the-quic-transport-protocol-design-and-internet-scale-deployment/",
+                "https://data.fcc.gov/download/measuring-broadband-america/2023/2023-Fixed-Measuring-Broadband-America-Report.pdf",
+                "https://research.google/pubs/reducing-web-latency-the-virtue-of-gentle-aggression/",
             ),
         ),
     )

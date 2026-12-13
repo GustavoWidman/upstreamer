@@ -120,7 +120,7 @@ role in a network namespace of its own and joins them with two veth links:
 | `loopback` | 65,536 | 0 | 0 | |
 | `lan` | 1,500 | 0 | 0 | Cloudflare 2025: path MTU 1,500 at the median and p90 |
 | `inet` | 1,500 | 40 ms | 0 | Facebook IMC 2019: median MinRTT under 39 ms; Google QUIC 2017: 0% retransmissions at the median |
-| `inet-tail` | 1,500 | 80 ms | 2% | the same two at p80: MinRTT under 78 ms, 2% retransmissions |
+| `inet-tail` | 1,500 | 80 ms | 0.2% | Facebook IMC 2019: p80 MinRTT under 78 ms; FCC Measuring Broadband America 2023: at peak hours at least 85% of every ISP's panelists lose under 0.4% of a round trip's probes |
 | `custom:rtt=20:loss=1:mtu=1500` | as given | as given | as given | for harness checks |
 
 The edge link carries the path's MTU, delay and loss, as the path from users
@@ -129,6 +129,18 @@ origins in containers behind a bridge on the proxy's host. The proxy's
 namespace forwards between the two, so `direct` crosses the same edge link.
 Every server sees the same network: the paths change nothing in their
 configs except the addresses they listen on, proxy to and trust.
+
+`inet-tail`'s loss is the path's own: what a light flow loses, as the FCC's
+panel measures it by echoing about 2,000 small UDP packets an hour from each
+home. Under 0.4% over a round trip at p80 is under 0.2% each way. A TCP
+retransmission rate is a different number: Google's QUIC paper (SIGCOMM 2017)
+reports 2% at p80, but from video playbacks, bulk flows that fill a bottleneck's
+buffer and lose their own packets. The emulated path has no bottleneck, so
+loss imposed on every packet at that rate would hold each TCP flow near
+1 Mbit/s at 80 ms, the Mathis limit, whatever the server. Google's web traffic
+agrees with the lower figure (Flach et al., SIGCOMM 2013): its average
+retransmission rate was 2.5%, yet only 6.1% of HTTP replies saw any loss. At 2%
+on every packet 23% of the mix's responses would lose one; at 0.2%, 4.3% do.
 
 Delay and loss come from netem on both ends of the edge link, half the round
 trip each way. netem draws loss once per packet it is handed, and a GSO packet
@@ -515,7 +527,8 @@ run's closed-loop tables as a historical section.
 
 - Paths: `lan`, `inet` and `inet-tail`, and no mobile profile: no recent
   published split between fixed and mobile round trips was found.
-- Loss is Bernoulli, each packet on its own.
+- Loss is Bernoulli, each packet on its own, at the rate a light flow sees
+  (0.2% each way on `inet-tail`), not a bulk flow's retransmission rate.
 - Slow readers are optional and off.
 - HTTP/3 uses HTTP/2's requests per connection; none is published for it.
 - 40% of sessions resume TLS or QUIC; none sends early data.

@@ -45,8 +45,10 @@ def paths_section(summary: dict) -> list[str]:
               "`lan` is a client next to the proxy, or a CDN or load balancer in front of it: Cloudflare (2025) "
               "measured a path MTU of 1,500 bytes at the median and at p90. `inet` is the median user: half of "
               "the sessions Facebook's edge saw in 2019 had a MinRTT under 39 ms, and Google's QUIC deployment "
-              "(2017) saw no TCP retransmissions at the median. `inet-tail` is the same two at their 80th "
-              "percentiles: 78 ms and 2%. Loss is Bernoulli, each packet on its own. No mobile profile is "
+              "(2017) saw no TCP retransmissions at the median. `inet-tail` is the user at the 80th percentile: "
+              "a MinRTT of 78 ms at Facebook's edge, and the loss a light flow sees, which the FCC's Measuring "
+              "Broadband America panel (2023) puts under 0.4% over a round trip for at least 85% of every ISP's "
+              "panelists at peak hours. Loss is Bernoulli, each packet on its own. No mobile profile is "
               "included: no recent published split between fixed and mobile round trips was found.", ""]
     return lines
 
