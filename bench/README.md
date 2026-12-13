@@ -378,12 +378,44 @@ line of the session's `client.jsonl`:
   far end, and the client's against the proxy's;
 - the flags of [Flags](#flags) where they apply, and `loadgen_lagged`,
   `rate_missed` (fewer than 95% of the offered requests completed in the
-  window) and `slo_missed` (request p99 over 1 s);
+  window) and `slo_missed` (request p99 over 1 s), with `completed_share`,
+  the limit as `slo_p99_ms` and the drain the client waited as `drain_s`;
 - `work_mismatch` when the requests per connection differ from the trace's,
   when the origin served a different number of requests from those the client
   completed, or, with `--log-targets`, when the targets the origin logged differ
   from the trace's;
 - `sustained`: valid, and neither `rate_missed` nor `slo_missed`.
+
+A path with delay or loss sets much of a request's time itself. Every request
+waits round trips, and the trace holds sessions of up to 700 requests: one
+that starts near the window's end offers all its requests in the window and
+completes most of them after it. With loss, TCP moves a response's bytes at its
+loss-limited rate, MSS / RTT · 1.22 / √p (Mathis), and a packet lost near a
+response's end waits for a retransmission timeout. Held to the rule above, the
+path's own time counts against the server, and against the client facing its
+own sink: completions inside the window trail the offered rate (on `inet`,
+HTTP/2 at 2,000/s completed 91.6% of it in the window while every planned
+request completed), and with loss sessions still moving when the drain ends
+count as timeouts and the path's own p99 nears or passes 1 s. On a path with
+delay or loss a run is held to the path instead:
+
+- the drain lasts `--drain` plus as long as the last session that started in
+  the window could take past the window's end: 40 round trips, and with loss
+  its bytes at half the loss-limited rate (`PathProfile.transfer_s`), at most
+  what the trace's largest response, 4 MiB, takes (1.6 s on `inet`, about
+  20 s on `inet-tail`); a session that still has not finished failed;
+- `rate_missed` counts the requests of the sessions that started in the
+  window, completed by the drain's end, against what the trace planned for
+  them, since many complete after the window closes;
+- `slo_missed` uses the cell's limit: twice the request p99 the client
+  measures against its own sink at calibration's first rung, and never under
+  1 s. A climb with no stored limit, as in calibration or `bench client`,
+  takes its first rate's p99 as that floor.
+
+A server that cannot keep up builds a queue through the window, so its p99
+grows past the path's; the latency limit is what catches it there, where the
+window's completions on a delayed path cannot. Only `lan` and loopback, with
+neither delay nor loss, keep the rule above.
 
 `--log-targets` has the origin append every target it serves to a file, for
 checking; leave it off for measurements. The `vm-bench-client` NixOS test
@@ -453,14 +485,19 @@ against its own sink (`direct`) until a rate is not sustained. The ladder's top
 is the highest rate sustained in every repetition, and the five rungs below
 halve down from it. `bench/ladders.json` keeps the ladders by profile, path and
 protocol, with the evidence: the session, the client's version, every climb and
-what stopped it. A server that sustains the top rung has a capacity of at least
+what stopped it, and the latency limit: `floor_p99_ms`, the client's request
+p99 against its sink at the first rung (the median over repetitions), and
+`slo_p99_ms`, 1,000 on `lan` and twice the floor, at least 1,000, on a path
+with delay or loss. A server that sustains the top rung has a capacity of at least
 that rate, and the report says so ("≥").
 
 `bench mix` starts each server once per cell and repetition and climbs without
 restarting it: 2 s to settle and 8 s measured per rung, stopping after the
 first rung not sustained. A rung is sustained when at least 95% of its offered
 requests completed in the window, none failed, the request p99 stayed at or
-under 1 s, and no `loadgen_*` flag was raised. The repetitions run outside the
+under 1 s, and no `loadgen_*` flag was raised. On `inet` and `inet-tail` the
+rung waits for its window's sessions, counts their requests, and holds the p99 to the
+cell's limit from `bench/ladders.json` ([Runs](#runs)). The repetitions run outside the
 server loop, every server once per repetition in an order rotated by one,
 behind the quiet gate. A climb that `foreign_load`, `steal`, `packet_drops` or
 `netem_overdrop` disturbed runs again (`--retries`, default 2); every attempt
@@ -497,16 +534,18 @@ the `fleet` profile with every server, before calibration:
 
 | step | runs | expected | worst |
 |---|---:|---:|---:|
-| netcheck | 3 | 0.07 h | 0.07 h |
-| calibration | 27 | 0.89 h | 2.02 h |
-| mix ladders | 252 | 4.83 h | 9.66 h |
+| netcheck | 3 | 0.10 h | 0.10 h |
+| calibration | 27 | 1.10 h | 2.68 h |
+| mix ladders | 252 | 5.97 h | 12.71 h |
 | micro-scenarios, closed loop | 426 | 2.48 h | 2.48 h |
 | idle-tls | 33 | 0.37 h | 0.37 h |
-| re-queued runs (up to 10%) | | 0.86 h | 1.46 h |
-| **total** | 741 | **9.51 h** | **16.07 h** |
+| re-queued runs (up to 10%) | | 1.00 h | 1.83 h |
+| **total** | 741 | **11.03 h** | **20.18 h** |
 
 The mix estimate assumes every climb reaches the top rung; the worst case adds
-the client's full drain to each rung. That is more than one night, so the run
+the client's full drain to each rung. On `inet` that drain includes 40 round
+trips, 1.6 s a rung; on `inet-tail` what the trace's largest response takes at
+half the loss-limited rate, about 20 s a rung; the expected case half of it. That is more than one night, so the run
 takes a deadline: `--deadline 06:30` (the next time the host clock reads it)
 or `--deadline 2027-01-10T06:30` starts no run whose worst case could end after
 it, and closes the session cleanly. Run the same command again with the same
@@ -533,7 +572,10 @@ run's closed-loop tables as a historical section.
 - HTTP/3 uses HTTP/2's requests per connection; none is published for it.
 - 40% of sessions resume TLS or QUIC; none sends early data.
 - Sustained: 95% of offered completed, no error, no `loadgen_*` flag, request
-  p99 at most 1 s.
+  p99 at most 1 s, on `lan`. On a path with delay or loss: the window's
+  sessions waited for as long as the path needs, 95% of their requests completed, no error, request p99
+  at most twice the client's own against its sink on the cell, and at least
+  1 s, so the path's latency is not charged to the server.
 - Micro-scenarios run on `lan` with three repetitions; loopback results stay as
   a historical table.
 - The client's libraries are BoringSSL, the `h2` crate and quiche.
