@@ -96,7 +96,12 @@ def cells_section(summary: dict) -> list[str]:
              "without restarting: 2 s to settle, 8 s measured per rung, until a rung is not sustained. A rung is "
              "sustained when at least 95% of its offered requests completed in the window, none failed, the "
              "request p99 stayed at or under 1 s, and nothing flagged the load generator, the host or the "
-             "network. The ladder doubles up to the highest rate the client itself sustains against a sink "
+             "network. On a path with delay or loss the path sets much of each request's time, so a rung is "
+             "held to the path instead: the requests of the sessions that started in the window must complete, "
+             "the client waiting as long as the last of them could take, 40 round trips and its bytes at the "
+             "path's loss-limited rate, and the request p99 may reach twice what the client measures against "
+             "its own sink there. That leaves the fixed rule to `lan`. The ladder doubles up to the highest "
+             "rate the client itself sustains against a sink "
              "(`direct`); a server that sustains the top rung is shown as at least that rate.", "",
              "The first tables compare servers at equal offered load: only the rungs every server with a "
              "capacity sustained. Proxy CPU per request is the cgroup's CPU time over the requests completed "

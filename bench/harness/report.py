@@ -305,6 +305,8 @@ def markdown(summary: dict) -> str:
 # Mix cells (mix.py): records in each session's mix.jsonl.
 DISTURBING = frozenset({"foreign_load", "steal", "packet_drops", "netem_overdrop"})
 UNSUSTAINED = frozenset({"rate_missed", "slo_missed"})
+# The request p99 limit of a path without delay or loss, and of records that carry none (client.py).
+SLO_P99_MS = 1000
 # Every flag that makes a client run invalid (client.CLIENT_INVALID).
 CLIENT_INVALID = INVALID | {"loadgen_lagged"}
 
@@ -322,7 +324,8 @@ def load_mix(root: Path, label: str | None = None) -> list[dict]:
 
 def rung_sustained(rec: dict) -> bool:
     """The sustained rule: valid (no errors, no work mismatch, no load generator, host or network
-    flag), at least 95% of the offered rate completed and request p99 at most 1 s."""
+    flag), at least 95% of the offered requests completed and request p99 within the cell's
+    limit (client.py), as the run's flags record them."""
     return rec.get("status") == "ok" and not (CLIENT_INVALID | UNSUSTAINED) & set(rec.get("flags", []))
 
 
@@ -422,6 +425,8 @@ def summarize_mix(records: list[dict]) -> list[dict]:
                 "disturbed_climbs": failed.get(cell, {}).get(server, 0),
                 "rungs": per_rung,
             }
+        held = [r for reps in chosen.get(cell, {}).values() for rs in reps.values() for r in rs]
+        limits = {r.get("slo_p99_ms", SLO_P99_MS) for r in held}
         ranked = [s for s, v in servers.items() if v["capacity_index"] >= 0]
         equal = [i for i in range(len(ladder)) if ranked and all(servers[s]["capacity_index"] >= i for s in ranked)]
         out.append({
@@ -430,6 +435,10 @@ def summarize_mix(records: list[dict]) -> list[dict]:
             "protocol": protocol,
             "cell": f"{protocol}-mix",
             "rungs": list(ladder),
+            # The request p99 limits the cell's climbs ran under, in ms.
+            "slo_p99_ms": sorted(limits) or [SLO_P99_MS],
+            # A path with delay or loss, whose rungs are judged against the path (client.py).
+            "delayed": any(r["path"].get("rtt_ms") or r["path"].get("loss_pct") for r in held),
             "servers": servers,
             "equal_load_rungs": equal,
             "below_ladder": sorted(s for s, v in servers.items() if v["capacity_index"] < 0),
@@ -483,6 +492,11 @@ def mix_markdown(cells: list[dict], level: str = "##") -> list[str]:
         where = c["profile"] + f" / {c['path']} path"
         lines += [f"{level} {c['cell']} / {where}", ""]
         lines.append(f"Ladder: {', '.join(_rate(r) for r in ladder)} req/s. Medians over repetitions, range in brackets.")
+        if c.get("delayed"):
+            limits = c.get("slo_p99_ms") or [SLO_P99_MS]
+            lines.append(f"A rung is sustained with request p99 up to {' or '.join(f'{x:,.0f}' for x in limits)} ms: twice "
+                         "the client's own p99 against its sink on this path, and at least 1 s. A rung's requests are "
+                         "those of the sessions that started in its window, counted until the last of them could finish.")
         lines.append("")
         eq = c["equal_load_rungs"]
         names = sorted(c["servers"], key=lambda s: (-c["servers"][s]["capacity_index"], s))
