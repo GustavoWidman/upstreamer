@@ -31,6 +31,11 @@ NOTES = [
     "`bench calibrate`. Each ladder is six rates doubling up to `top`, the highest rate on the "
     "grid 1000 * 2^k that bench/client sustained against its own sink in every calibration "
     "repetition. A server that sustains the top rung is reported as at least that rung.",
+    "`floor_p99_ms` is the client's request p99 against its sink at calibration's first rung, the "
+    "median over repetitions; `slo_p99_ms` is the request p99 a rung of the cell may reach: 1000 on a "
+    "path without delay or loss, twice the floor and at least 1000 on a path with either. A cell whose "
+    "entry has none is held to 1000 without delay or loss, and with either each climb takes its first "
+    "rung's p99 as the floor.",
 ]
 
 
@@ -97,6 +102,13 @@ def entry(data: dict, profile: str, path: str, protocol: str) -> dict | None:
 def rungs(data: dict, profile: str, path: str, protocol: str) -> list[float] | None:
     e = entry(data, profile, path, protocol)
     return list(e["rungs"]) if e else None
+
+
+def slo_p99_ms(data: dict, profile: str, path: str, protocol: str) -> float | None:
+    """The cell's request p99 limit in ms, None for a cell without a ladder or one written
+    before calibration stored a limit."""
+    e = entry(data, profile, path, protocol)
+    return e.get("slo_p99_ms") if e else None
 
 
 def put(data: dict, profile: str, path: str, protocol: str, top: float, evidence: dict) -> dict:

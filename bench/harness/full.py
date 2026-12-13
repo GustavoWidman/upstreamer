@@ -125,7 +125,9 @@ def build(a) -> dict:
         return ladder.rungs(data, profile.name, path, protocol) or [0.0] * ladder.RUNGS
 
     mix_done = mix.completed([r for r in prior if r.get("label") == a.label and r.get("profile") == profile.name])
-    climbs = [c for c in mix.plan_mix(servers, paths, protocols, a.reps, rates_of) if c.key not in mix_done]
+    climbs = [c for c in mix.plan_mix(servers, paths, protocols, a.reps, rates_of,
+                                      lambda p, x: ladder.slo_p99_ms(data, profile.name, p, x))
+              if c.key not in mix_done]
     checked = netchecked(a.out)
     to_check = [p for p in dict.fromkeys(paths + micro_paths) if p not in checked and path_profile(p).namespaced]
     done = micro_done(a.out, a.label)
