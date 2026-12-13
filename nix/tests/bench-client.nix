@@ -236,12 +236,16 @@ in
         missing = machine.fail(bench(f"mix --servers upstreamer --paths lan --protocols h1 --profile ${profile} --ladders {ladders}") + " 2>&1")
         assert "bench -- calibrate --profile" in missing, missing
         print(machine.succeed(bench(
-            f"calibrate --paths lan --protocols h1 --reps 1 --from 50 --steps 1 --profile ${profile} "
+            f"calibrate --paths lan --protocols h1,h3 --reps 1 --from 50 --steps 1 --profile ${profile} "
             f"--ladders {ladders} --label vmcal {short}"
         )))
         data = json.loads(machine.succeed(f"cat {ladders}"))
-        lan = data["ladders"]["custom:p=1:o=2:l=3"]["lan"]["h1"]
-        assert lan["top"] in (31.25, 62.5) and lan["rungs"] == [lan["top"] / 2**(5 - i) for i in range(6)], lan
+        # h3 runs against the sink's QUIC side, which a page's burst of requests can leave
+        # without send capacity for a response head.
+        for protocol in ("h1", "h3"):
+            lan = data["ladders"]["custom:p=1:o=2:l=3"]["lan"].get(protocol)
+            assert lan, f"no {protocol} ladder: {data}"
+            assert lan["top"] in (31.25, 62.5) and lan["rungs"] == [lan["top"] / 2**(5 - i) for i in range(6)], lan
 
         # --retries 0: a disturbed climb stays as it ran, so each server has exactly one.
         print(machine.succeed(bench(
