@@ -13,7 +13,7 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "bench-client";
-  version = "0.1.0";
+  version = "0.1.1";
   src = lib.fileset.toSource {
     inherit root;
     fileset = lib.fileset.unions [
