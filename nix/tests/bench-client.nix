@@ -204,9 +204,12 @@ in
             if r["path"]["name"] == "lan":
                 allowed = ${toString lagLimitUs} + wake["lan"]["arrival_p99_us"]
                 checks.append((m["send_lag_us"]["p99"] <= allowed, f"send lag {strip(m['send_lag_us'])} over {allowed} us"))
+                checks.append((r["drain_s"] == 10 and r["slo_p99_ms"] == 1000, f"lan's fixed rule: {r['drain_s']} s, {r['slo_p99_ms']} ms"))
             if r["path"]["name"] != "lan":
                 checks.append((r["path"]["rtt_ms"] == 20, f"path {r['path']}"))
                 checks.append((r["network"]["netem"]["to_client"]["sent"] > 0, "nothing crossed netem"))
+                # A delayed path waits for the window's last sessions, up to 40 round trips more.
+                checks.append((10 < r["drain_s"] <= 10.8, f"drain {r['drain_s']} s"))
             return [why for ok, why in checks if not ok]
 
         failed = []
@@ -246,6 +249,24 @@ in
             lan = data["ladders"]["custom:p=1:o=2:l=3"]["lan"].get(protocol)
             assert lan, f"no {protocol} ladder: {data}"
             assert lan["top"] in (31.25, 62.5) and lan["rungs"] == [lan["top"] / 2**(5 - i) for i in range(6)], lan
+            assert lan["slo_p99_ms"] == 1000, lan
+
+        # A lossy path: the drain waits for the window's last sessions at the loss-limited rate,
+        # and the cell's latency limit is twice the client's own p99 there, at least 1 s.
+        lossy = "custom:rtt=20:loss=0.5"
+        print(machine.succeed(bench(
+            f"calibrate --paths {lossy} --protocols h1 --reps 1 --from 50 --steps 1 --profile ${profile} "
+            f"--ladders {ladders} --label vmlossy {short}"
+        )))
+        cell = json.loads(machine.succeed(f"cat {ladders}"))["ladders"]["custom:p=1:o=2:l=3"][lossy]["h1"]
+        assert cell["slo_p99_ms"] == max(1000, 2 * cell["floor_p99_ms"]) and cell["floor_p99_ms"] > 0, cell
+        lines = machine.succeed("cat /home/bench/results/sessions/*/mix.jsonl").splitlines()
+        runs = [r for r in map(json.loads, lines) if r["label"] == "vmlossy" and r["status"] == "ok"]
+        assert runs, "no lossy calibration run"
+        for r in runs:
+            print(lossy, r["rung"], r["drain_s"], r["slo_p99_ms"], r["completed_share"], r["flags"])
+            assert r["drain_s"] > 5 and r["slo_p99_ms"] >= 1000, r
+        assert sum(r["network"]["netem"]["to_client"]["dropped"] for r in runs) > 0, "netem dropped nothing"
 
         # --retries 0: a disturbed climb stays as it ran, so each server has exactly one.
         print(machine.succeed(bench(
