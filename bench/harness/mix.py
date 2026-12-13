@@ -4,7 +4,10 @@ A mix cell is one protocol (h1: HTTP/1.1 over TLS, h2, h3) over one path. Each s
 once per (cell, repetition) and climbs the cell's ladder without restarting: each rung offers a
 browser-shaped trace (client.py) for 2 s of settling and 8 s of measurement, and the climb stops
 after the first rung the server does not sustain. Calibration is the same climb with `direct`,
-bench/client against its own sink, on the rate grid, and writes the ladder (ladder.py).
+bench/client against its own sink, on the rate grid, and writes the ladder (ladder.py). On a path
+with delay or loss the cell's latency limit comes with the ladder: twice the client's request p99
+against its sink at calibration's first rung, the path's own (client.py); a climb without one
+takes its first rung's.
 
 Repetitions are interleaved: the repetition loop runs outside the path, protocol and server
 loops, and the server order rotates by one each repetition. Before each climb the quiet gate
@@ -16,6 +19,7 @@ and results directory is not run again, so an interrupted session resumes where 
 
 import itertools
 import json
+import statistics
 import types
 import uuid
 from dataclasses import dataclass
@@ -45,6 +49,8 @@ class Climb:
     server: str
     rep: int
     rates: tuple[float, ...]
+    # The cell's request p99 limit in ms, from its ladder; None takes the first rung's.
+    slo_p99_ms: float | None = None
 
     @property
     def key(self) -> tuple:
@@ -59,15 +65,18 @@ def eligible(servers: list, protocol: str) -> list:
     return [s for s in servers if s.launches and s.supports(cap)]
 
 
-def plan_mix(servers: list, paths: list[str], protocols: list[str], reps: int, rates_of) -> list[Climb]:
+def plan_mix(servers: list, paths: list[str], protocols: list[str], reps: int, rates_of,
+             slo_of=lambda p, x: None) -> list[Climb]:
     """Every mix climb in run order: repetitions outermost, then paths, protocols and servers,
-    the servers rotated by the repetition. `rates_of(path, protocol)` gives the ladder."""
+    the servers rotated by the repetition. `rates_of(path, protocol)` gives the ladder and
+    `slo_of(path, protocol)` its latency limit."""
     out = []
     for rep in range(reps):
         for path in paths:
             for protocol in protocols:
                 for s in rotate(eligible(servers, protocol), rep):
-                    out.append(Climb("mix", path, protocol, s.name, rep, tuple(rates_of(path, protocol))))
+                    out.append(Climb("mix", path, protocol, s.name, rep, tuple(rates_of(path, protocol)),
+                                     slo_of(path, protocol)))
     return out
 
 
@@ -166,10 +175,13 @@ def run_climb(st: Settings, net, runner: Runner, c: Climb, attempt: int, sink) -
             host = net.origin_host
         client.wait_ready(c.protocol, scope or sink_scope, run_dir, net, host)
         ctx = dict(session=session, net=net, profile=profile, server=server, scope=scope,
-                   far=sink_scope or runner.origin.scope, origin=runner.origin, args=st.args, run_dir=run_dir, targets=None)
+                   far=sink_scope or runner.origin.scope, origin=runner.origin, args=st.args, run_dir=run_dir, targets=None,
+                   slo_p99_ms=c.slo_p99_ms)
         for i, rate in enumerate(c.rates):
             rec = client.run_one(ctx, c.protocol, rate, c.rep)
             rec.update(base, rung=i)
+            if client.delayed(net.profile) and not ctx["slo_p99_ms"]:
+                ctx["slo_p99_ms"] = rec.get("slo_p99_ms")
             write(rec)
             st.progress(_rung_line(c, i, rec))
             if not rec.get("sustained") or client.disturbed(rec):
@@ -271,16 +283,27 @@ def calibrate(st: Settings, cells: list[tuple[str, str]], reps: int, start: floa
                         "start lower with --from")
             continue
         stops = [next((r for r in rs if not r["sustained"]), None) for rs in runs]
+        floor = floor_p99_ms(runs)
         e = ladder.put(data, st.profile.name, cell[0], cell[1], top, {
             "session": st.session.id,
             "client_version": tool("client").version,
             "reps": len(runs),
             "climbs": [[[r["rate_target"], bool(r["sustained"])] for r in rs] for rs in runs],
             "stopped_by": sorted({f for s in stops if s for f in s.get("flags", [])}),
+            "floor_p99_ms": floor,
+            "slo_p99_ms": client.slo_p99_ms(path_profile(cell[0]), floor),
         })
-        st.progress(f"ladder {st.profile.name} {cell[0]} {cell[1]}: {', '.join(f'{x:g}' for x in e['rungs'])} req/s")
+        st.progress(f"ladder {st.profile.name} {cell[0]} {cell[1]}: {', '.join(f'{x:g}' for x in e['rungs'])} req/s, "
+                    f"request p99 limit {e['slo_p99_ms']:g} ms (the client's own p99 {floor:g} ms)")
     ladder.save(ladders, data)
     return tops
+
+
+def floor_p99_ms(runs: list[list[dict]]) -> float:
+    """The client's request p99 against its sink at the first rung of a cell's calibration
+    climbs, the median over them, in ms: the path's own latency at a load the client carries
+    with ease."""
+    return statistics.median(rs[0]["result"]["measured"]["latency_us"]["request"]["p99"] / 1e3 for rs in runs)
 
 
 def settings(a, label: str, profile: t.Profile) -> Settings:
@@ -295,12 +318,14 @@ def split(value: str) -> list[str]:
 
 
 def mix_rates(a, profile: t.Profile, paths: list[str], protocols: list[str]):
-    """The ladder of each requested cell: explicit --rates for all of them, else the ladder file;
-    refuses, naming the calibration command, when a cell has neither."""
+    """The ladder of each requested cell and its latency limit: explicit --rates for all of
+    them, else the ladder file; refuses, naming the calibration command, when a cell has
+    neither. The limit comes from the ladder file either way, when it has the cell."""
+    data = ladder.load(a.ladders or ladder.default_path(a.repo))
+    slo_of = lambda p, x: ladder.slo_p99_ms(data, profile.name, p, x)  # noqa: E731
     if a.rates:
         explicit = [float(r) for r in split(a.rates)]
-        return lambda p, x: explicit
-    data = ladder.load(a.ladders or ladder.default_path(a.repo))
+        return (lambda p, x: explicit), slo_of
     gaps = ladder.missing(data, profile.name, paths, protocols)
     if gaps:
         raise SystemExit(
@@ -308,7 +333,7 @@ def mix_rates(a, profile: t.Profile, paths: list[str], protocols: list[str]):
             f"{a.ladders or ladder.default_path(a.repo)}. Calibrate first:\n  "
             f"{ladder.calibrate_command(profile.name, gaps)}\nor give explicit --rates."
         )
-    return lambda p, x: ladder.rungs(data, profile.name, p, x)
+    return (lambda p, x: ladder.rungs(data, profile.name, p, x)), slo_of
 
 
 def pick(names: str) -> list:
@@ -329,11 +354,11 @@ def cmd_mix(a, prepare_upstreamer) -> None:
     paths, protocols = split(a.paths), split(a.protocols)
     for p in paths:
         path_profile(p)
-    rates_of = mix_rates(a, profile, paths, protocols)
+    rates_of, slo_of = mix_rates(a, profile, paths, protocols)
     gate = Gate.until(parse_deadline(a.deadline) if a.deadline else None)
     prepare_upstreamer(servers, a)
     done = completed([r for r in load_records(a.out, a.label) if r.get("profile") == profile.name])
-    climbs = [c for c in plan_mix(servers, paths, protocols, a.reps, rates_of) if c.key not in done]
+    climbs = [c for c in plan_mix(servers, paths, protocols, a.reps, rates_of, slo_of) if c.key not in done]
     st = settings(a, a.label, profile)
     _, left = run_climbs(st, climbs, gate)
     print(f"{len(climbs) - len(left)} of {len(climbs)} climbs done" + (f"; {len(left)} left" if left else ""))

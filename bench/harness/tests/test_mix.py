@@ -2,7 +2,7 @@ import json
 import unittest
 from pathlib import Path
 
-from harness import docs, mix
+from harness import docs, ladder, mix
 from harness.report import mix_markdown, summarize_mix
 from harness.tests.records import LADDER, climb, rung
 
@@ -73,6 +73,35 @@ class Plan(unittest.TestCase):
         got = [(c.rep, c.protocol, c.server) for c in climbs]
         self.assertEqual(got, [(0, "h1", "a"), (0, "h1", "b"), (0, "h1", "c"), (0, "h3", "a"), (0, "h3", "b"),
                                (1, "h1", "b"), (1, "h1", "c"), (1, "h1", "a"), (1, "h3", "b"), (1, "h3", "a")])
+
+    def test_climbs_carry_their_cells_latency_limit(self):
+        class S:
+            launches = True
+            name = "a"
+
+            def supports(self, cap):
+                return True
+
+        slo = {("inet-tail", "h1"): 4320.0}
+        climbs = mix.plan_mix([S()], ["lan", "inet-tail"], ["h1"], 1, lambda p, x: LADDER, lambda p, x: slo.get((p, x)))
+        self.assertEqual([(c.path, c.slo_p99_ms) for c in climbs], [("lan", None), ("inet-tail", 4320.0)])
+        self.assertEqual(climbs[0].key, mix.plan_mix([S()], ["lan"], ["h1"], 1, lambda p, x: LADDER)[0].key)
+
+    def test_floor_is_the_median_first_rung_p99(self):
+        runs = []
+        for p99_ms in (2100, 1900, 2500):
+            rs = climb("direct", 0, 3, f"c{p99_ms}", path="inet-tail")
+            rs[0]["result"]["measured"]["latency_us"]["request"]["p99"] = p99_ms * 1000
+            runs.append(rs)
+        self.assertEqual(mix.floor_p99_ms(runs), 2100)
+
+    def test_ladder_entries_keep_the_limit(self):
+        data = {"ladders": {}}
+        ladder.put(data, "fleet", "inet-tail", "h1", 4000, {"floor_p99_ms": 2100, "slo_p99_ms": 4200})
+        self.assertEqual(ladder.slo_p99_ms(data, "fleet", "inet-tail", "h1"), 4200)
+        self.assertIsNone(ladder.slo_p99_ms(data, "fleet", "inet-tail", "h2"))
+        ladder.put(data, "fleet", "lan", "h1", 64000, {})
+        self.assertIsNone(ladder.slo_p99_ms(data, "fleet", "lan", "h1"))
 
     def test_completed_climbs_resume(self):
         recs = climb("a", 0, 2, "c1") + climb("b", 0, 6, "c2")
