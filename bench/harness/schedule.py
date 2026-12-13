@@ -20,16 +20,27 @@ RUNG_S = 10.0
 RUNG_OVERHEAD_S = 2.0
 RUNG_DRAIN_EXPECTED_S = 2.0
 RUNG_DRAIN_WORST_S = 10.0
+# On a path with delay or loss the client's drain grows by up to 40 round trips, and on a lossy
+# one by the time the trace's largest response takes at half the loss-limited rate too
+# (client.drain_s). The drain ends when the last session does, and that session is expected to
+# move at the full rate, so a rung expects half of it.
+RESPONSE_MAX_BYTES = 4 * 2**20
 NETCHECK_PATH_S = 90.0
 IDLE_RUN_S = 40.0
 
 
-def rung_s(worst: bool) -> float:
-    return RUNG_S + RUNG_OVERHEAD_S + (RUNG_DRAIN_WORST_S if worst else RUNG_DRAIN_EXPECTED_S)
+def path_drain_s(path) -> float:
+    """The most a path adds to a rung's drain; nothing on a path without delay or loss."""
+    return path.transfer_s(RESPONSE_MAX_BYTES) if path is not None else 0.0
 
 
-def climb_s(rungs: float, worst: bool = True) -> float:
-    return QUIET_GATE_S + SERVER_START_S + rungs * rung_s(worst)
+def rung_s(worst: bool, path=None) -> float:
+    extra = path_drain_s(path) * (1 if worst else 0.5)
+    return RUNG_S + RUNG_OVERHEAD_S + (RUNG_DRAIN_WORST_S if worst else RUNG_DRAIN_EXPECTED_S) + extra
+
+
+def climb_s(rungs: float, worst: bool = True, path=None) -> float:
+    return QUIET_GATE_S + SERVER_START_S + rungs * rung_s(worst, path)
 
 
 def micro_s(warmup_s: float, duration_s: float) -> float:
