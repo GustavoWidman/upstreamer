@@ -314,6 +314,9 @@ async fn quic_conn(
     let mut out = vec![0u8; 1500];
     let mut h3: Option<quiche::h3::Connection> = None;
     let h3cfg = quiche::h3::Config::new().expect("h3 config");
+    // Requests whose response head did not fit the stream's or the connection's send capacity:
+    // stream id and body size, in arrival order.
+    let mut heads: Vec<(u64, usize)> = Vec::new();
     // Streams whose response body is not all written yet: stream id, bytes written, size.
     let mut pending: Vec<(u64, usize, usize)> = Vec::new();
     loop {
@@ -348,20 +351,31 @@ async fn quic_conn(
                             .find(|f| f.name() == b":path")
                             .map(|f| f.value().to_vec())
                             .unwrap_or_default();
-                        let n = size(std::str::from_utf8(&path).unwrap_or("/"));
-                        let headers = [
-                            quiche::h3::Header::new(b":status", b"200"),
-                            quiche::h3::Header::new(b"content-type", b"application/octet-stream"),
-                            quiche::h3::Header::new(b"content-length", n.to_string().as_bytes()),
-                        ];
-                        if h.send_response(&mut conn, id, &headers, n == 0).is_ok() && n > 0 {
-                            pending.push((id, 0, n));
-                        }
+                        heads.push((id, size(std::str::from_utf8(&path).unwrap_or("/"))));
                     }
                     Ok(_) => {}
                     Err(_) => break,
                 }
             }
+            // A head that does not fit now waits for capacity, as a body does; dropping it
+            // would leave the request unanswered and its stream never released.
+            heads.retain(|&(id, n)| {
+                let headers = [
+                    quiche::h3::Header::new(b":status", b"200"),
+                    quiche::h3::Header::new(b"content-type", b"application/octet-stream"),
+                    quiche::h3::Header::new(b"content-length", n.to_string().as_bytes()),
+                ];
+                match h.send_response(&mut conn, id, &headers, n == 0) {
+                    Ok(()) => {
+                        if n > 0 {
+                            pending.push((id, 0, n));
+                        }
+                        false
+                    }
+                    Err(quiche::h3::Error::StreamBlocked) => true,
+                    Err(_) => false,
+                }
+            });
             pending.retain_mut(|(id, off, n)| {
                 while *off < *n {
                     match h.send_body(&mut conn, *id, &payload()[*off..*n], true) {
