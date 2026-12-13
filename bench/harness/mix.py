@@ -57,7 +57,7 @@ class Climb:
         return (self.kind, self.path, self.protocol, self.server, self.rep, self.rates)
 
     def worst_s(self) -> float:
-        return climb_s(len(self.rates), worst=True)
+        return climb_s(len(self.rates), worst=True, path=path_profile(self.path))
 
 
 def eligible(servers: list, protocol: str) -> list:

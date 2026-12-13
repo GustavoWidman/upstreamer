@@ -156,10 +156,12 @@ def plan_of(b: dict) -> Plan:
     pl.add("netcheck", b["to_check"], check_s, check_s)
     cal = b["calibration"]
     pl.add("calibration", [f"{c.path} {c.protocol} direct rep{c.rep}" for c in cal],
-           len(cal) * climb_s(mix.EXPECTED_CALIBRATION_RUNGS, worst=False), sum(c.worst_s() for c in cal))
+           sum(climb_s(mix.EXPECTED_CALIBRATION_RUNGS, worst=False, path=path_profile(c.path)) for c in cal),
+           sum(c.worst_s() for c in cal))
     climbs = b["climbs"]
     pl.add("mix ladders", [f"{c.path} {c.protocol} {c.server} rep{c.rep}" for c in climbs],
-           len(climbs) * climb_s(mix.EXPECTED_RUNGS, worst=False), len(climbs) * climb_s(ladder.RUNGS, worst=True))
+           sum(climb_s(mix.EXPECTED_RUNGS, worst=False, path=path_profile(c.path)) for c in climbs),
+           sum(climb_s(ladder.RUNGS, worst=True, path=path_profile(c.path)) for c in climbs))
     micro = [r for p in b["micro_paths"] for r in b["micro"][p]]
     pl.add("micro-scenarios, closed loop", micro, len(micro) * micro_s(MICRO_WARMUP_S, MICRO_DURATION_S),
            len(micro) * micro_s(MICRO_WARMUP_S, MICRO_DURATION_S))

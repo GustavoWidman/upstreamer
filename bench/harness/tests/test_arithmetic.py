@@ -171,6 +171,17 @@ class Deadline(unittest.TestCase):
         self.assertGreater(climb_s(6, worst=True), climb_s(6, worst=False))
         self.assertGreaterEqual(climb_s(6, worst=True), 6 * 20)
 
+    def test_a_delayed_rung_plans_its_longer_drain(self):
+        lan, inet, tail = path_profile("lan"), path_profile("inet"), path_profile("inet-tail")
+        for worst in (True, False):
+            self.assertEqual(climb_s(6, worst, lan), climb_s(6, worst))
+        # The worst case waits what 4 MiB takes on top of the base drain; the expected half of it.
+        # Without loss that is the 40 round trips alone.
+        for p, extra in ((inet, 1.6), (tail, tail.transfer_s(4 * 2**20))):
+            self.assertAlmostEqual(climb_s(6, True, p) - climb_s(6, True), 6 * extra)
+            self.assertAlmostEqual(climb_s(6, False, p) - climb_s(6, False), 3 * extra)
+        self.assertEqual(client.DRAIN_BYTES_MAX, 4 * 2**20)
+
 
 class Paths(unittest.TestCase):
     def test_options(self):
