@@ -16,6 +16,18 @@ is sustained when the run is valid (no errors, no work mismatch, no load generat
 or network flag), the responses completed in the window reach 95% of the offered rate, and the
 request p99 is at most 1 s.
 
+A path with delay or loss sets much of a request's time itself: every request waits round
+trips, a session of hundreds of requests outlasts the window by seconds, and on a lossy path a
+response's bytes move at TCP's loss-limited rate and a lost packet late in a response waits for
+a retransmission timeout. Its runs are judged against the path instead. The client's drain lasts
+until the last session that started in the window could have finished, 40 round trips and its
+bytes at half the loss-limited rate (`drain_s`), so a request still moving is not cut off as a
+timeout; completion counts the requests of the window's sessions, 95% of those the trace
+planned, since on such a path many complete after the window closes; and the latency limit is
+twice the request p99 the client measures against its own sink on the cell, never under 1 s
+(`slo_p99_ms`). A climb with no stored limit takes it from its first rate. Only a path with
+neither, `lan` or loopback, keeps the fixed rule.
+
 Each run is one JSON line in the session's client.jsonl, apart from the matrix's results.
 """
 
@@ -57,6 +69,12 @@ PROTOCOLS = {
 }
 SUSTAINED_SHARE = 0.95
 SLO_P99_MS = 1000
+# On a path with delay or loss, the latency limit is this many times the request p99 of the
+# client against its own sink on the cell, and never under SLO_P99_MS.
+SLO_FLOOR_FACTOR = 2
+# The trace's largest response: bench/client/inputs.json caps every type at 4 MiB. A delayed
+# path's drain allows a session at most this many bytes beyond the base drain.
+DRAIN_BYTES_MAX = 4 * 2**20
 READY_TIMEOUT = 45.0
 # The client's own result is invalid when its send lag shows it fell behind its schedule.
 CLIENT_INVALID = INVALID | {"loadgen_lagged"}
@@ -71,6 +89,69 @@ def sustained(flags) -> bool:
     errors, no work mismatch, no load generator, host or network flag, at least 95% of the
     offered requests completed in the window and request p99 at most 1 s."""
     return not (CLIENT_INVALID | UNSUSTAINED) & set(flags)
+
+
+def delayed(path) -> bool:
+    """A path with delay or loss, whose runs are judged against the path."""
+    return path.netem
+
+
+def slo_p99_ms(path, floor_p99_ms: float | None) -> float:
+    """The request p99 a run may reach, in ms: 1 s on a path without delay or loss; on a delayed
+    path twice `floor_p99_ms`, the client's p99 against its own sink on the cell, and at least
+    1 s."""
+    if not delayed(path) or floor_p99_ms is None:
+        return SLO_P99_MS
+    return max(SLO_P99_MS, SLO_FLOOR_FACTOR * floor_p99_ms)
+
+
+def drain_s(path, sessions, window_end_s: float, base_s: float) -> float:
+    """How long the client waits, after the window, for the sessions still open. `sessions`
+    holds each measured session's start and response bytes, (seconds into the trace, bytes). On
+    a path without delay or loss the base drain. On a delayed path the base drain plus as long
+    as the last of them could take past the window's end: 40 round trips, and on a lossy path
+    its bytes at half the loss-limited rate (`PathProfile.transfer_s`), at most what
+    DRAIN_BYTES_MAX takes."""
+    if not delayed(path):
+        return base_s
+    late = max((start + path.transfer_s(nbytes) - window_end_s for start, nbytes in sessions), default=0.0)
+    return base_s + min(max(0.0, late), path.transfer_s(DRAIN_BYTES_MAX))
+
+
+def measured_sessions(trace: Path, warmup_s: float):
+    """(start in seconds, response bytes) of every session of a trace that starts in the window."""
+    with trace.open() as f:
+        next(f)
+        for line in f:
+            s = json.loads(line)
+            start = s["t_us"] / 1e6
+            if start >= warmup_s:
+                yield start, sum(r["bytes"] for r in s["requests"])
+
+
+def completed_share(path, result: dict) -> float | None:
+    """The share of the offered requests that completed. On a path without delay or loss, those
+    completed inside the window over the offered rate. On a delayed path, those of the sessions
+    that started in the window, completed by the end of the drain, over what the trace planned
+    for them."""
+    if delayed(path):
+        planned = result["trace"]["measured"]["requests"]
+        return result["measured"]["requests_ok"] / planned if planned else None
+    offered = result["offered_rate"]
+    return result["window"]["rate"] / offered if offered else None
+
+
+def unsustained(path, result: dict, limit_ms: float) -> list[str]:
+    """`rate_missed` when under 95% of the offered requests completed, `slo_missed` when the
+    request p99 passed `limit_ms` or there was none."""
+    flags = []
+    share = completed_share(path, result)
+    if share is not None and share < SUSTAINED_SHARE:
+        flags.append("rate_missed")
+    p99 = result["measured"]["latency_us"]["request"].get("p99")
+    if p99 is None or p99 / 1e3 > limit_ms:
+        flags.append("slo_missed")
+    return flags
 
 
 def disturbed(record: dict) -> bool:
@@ -211,6 +292,9 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
         "run_dir": str(run_dir),
     }
     record["trace_summary"] = make_trace(protocol, rate, a.warmup + a.duration, a.seed + rep, a.inputs, trace)
+    path = net.profile
+    drain = drain_s(path, measured_sessions(trace, a.warmup) if delayed(path) else (), a.warmup + a.duration, a.drain)
+    record["drain_s"] = drain
     marks: dict = {}
     far = ctx["far"]
     memory = MemorySampler(scope, interval=MEMORY_INTERVAL_S) if scope else None
@@ -234,7 +318,7 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
     host = net.origin_host if not server.launches else net.server_host
     out = run_dir / f"result-{tag}.json"
     try:
-        rc, cpu_total = replay(net, profile.loadgen, trace, host, t.TLS_PORT, a.warmup, a.drain, a.lag_limit_us, a.stall_us,
+        rc, cpu_total = replay(net, profile.loadgen, trace, host, t.TLS_PORT, a.warmup, drain, a.lag_limit_us, a.stall_us,
                                out, run_dir / f"client-{tag}.log", mark)
     finally:
         if memory:
@@ -320,11 +404,12 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
         flags.append("foreign_load")
     if scope and usage["proxy"]["steal_frac"] > PROXY_STEAL_MAX:
         flags.append("steal")
-    if result["window"]["rate"] < SUSTAINED_SHARE * result["offered_rate"]:
-        flags.append("rate_missed")
+    # Without a limit for the cell, a delayed path's run takes its own p99 as the floor.
     p99 = m["latency_us"]["request"].get("p99")
-    if p99 is None or p99 / 1e3 > SLO_P99_MS:
-        flags.append("slo_missed")
+    limit = ctx.get("slo_p99_ms") or slo_p99_ms(path, None if p99 is None else p99 / 1e3)
+    record["slo_p99_ms"] = limit
+    record["completed_share"] = completed_share(path, result)
+    flags += unsustained(path, result, limit)
     flags = sorted(set(flags) | set(net_flags))
     valid = not (CLIENT_INVALID & set(flags))
     record.update(status="ok", flags=flags, valid=valid, sustained=sustained(flags), cpu_s_total=cpu_total)
@@ -337,10 +422,11 @@ def line(r: dict) -> str:
     m, c = r["result"]["measured"], r["cpu_us_per_request"]
     h = m["handshakes"]
     fmt = lambda v: "-" if v is None else f"{v:.1f}"  # noqa: E731
+    limit = "" if r.get("slo_p99_ms", SLO_P99_MS) == SLO_P99_MS else f" (limit {r['slo_p99_ms']:.0f} ms, drain {r['drain_s']:.1f} s)"
     return (
         f"{r['server']} {r['protocol']} {r['rate_target']:g}/s: offered {r['result']['offered_rate']:.0f}/s, "
         f"completed {r['result']['window']['rate']:.0f}/s, p50 {m['latency_us']['request'].get('p50', 0) / 1e3:.2f} ms, "
-        f"p99 {m['latency_us']['request'].get('p99', 0) / 1e3:.2f} ms, errors {m['errors_total']}, "
+        f"p99 {m['latency_us']['request'].get('p99', 0) / 1e3:.2f} ms{limit}, errors {m['errors_total']}, "
         f"resumed {h['resumed']} of {h['returning_sessions']} returning, send lag p99 {m['send_lag_us'].get('p99', 0)} us, "
         f"CPU us/req client {fmt(c['client'])} proxy {fmt(c['proxy'])} far {fmt(c['far'])}"
         f"{'' if r['sustained'] else ' NOT SUSTAINED'} flags={','.join(r['flags'])}"
@@ -398,6 +484,8 @@ def main(a, prepare_upstreamer) -> None:
                             for rep in range(a.reps):
                                 for rate in climb:
                                     rec = run_one(ctx, protocol, rate, rep)
+                                    if delayed(path) and not ctx.get("slo_p99_ms"):
+                                        ctx["slo_p99_ms"] = rec.get("slo_p99_ms")
                                     records.append(rec)
                                     sink.write(json.dumps(rec, sort_keys=True) + "\n")
                                     sink.flush()
