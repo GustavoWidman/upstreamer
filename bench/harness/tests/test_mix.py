@@ -51,6 +51,24 @@ class EqualLoad(unittest.TestCase):
         self.assertEqual(v["capacity_rate"], LADDER[2])
         self.assertEqual(v["disturbed_climbs"], 1)
 
+    def test_a_delayed_cell_names_its_latency_limit(self):
+        recs = []
+        for path, rtt, loss, limit in (("inet-tail", 80, 0.2, 4320.0), ("inet", 40, 0, 1000.0)):
+            for r in climb("a", 0, 2, path, path=path):
+                r["path"] = {"name": path, "rtt_ms": rtt, "loss_pct": loss}
+                r["slo_p99_ms"] = limit
+                recs.append(r)
+        cells = summarize_mix(recs + climb("a", 0, 2, "l0"))
+        tail, inet, lan = (cell_of(cells, path=p) for p in ("inet-tail", "inet", "lan"))
+        self.assertEqual(tail["slo_p99_ms"], [4320.0])
+        self.assertIn("request p99 up to 4,320 ms", "\n".join(mix_markdown([tail])))
+        # A delayed cell whose floor is low still says how its rungs are judged.
+        self.assertTrue(inet["delayed"])
+        self.assertIn("request p99 up to 1,000 ms", "\n".join(mix_markdown([inet])))
+        self.assertEqual(lan["slo_p99_ms"], [1000])
+        self.assertFalse(lan["delayed"])
+        self.assertNotIn("request p99 up to", "\n".join(mix_markdown([lan])))
+
     def test_cells_differ_by_ladder(self):
         other = [x * 2 for x in LADDER]
         recs = climb("a", 0, 2, "a0") + climb("a", 0, 2, "a1", ladder=other)
