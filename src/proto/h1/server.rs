@@ -54,13 +54,12 @@ use crate::proxy::Upgrade;
 use crate::proxy::relay::{self, RelayEnd, Rewrite, Tracker};
 use crate::proxy::timer::Deadline;
 use crate::runtime::handover::moving;
-use crate::runtime::{Core, CoreSnapshot};
+use crate::runtime::{Accepted, Core, CoreSnapshot};
 use bytes::{Buf, Bytes, BytesMut};
 use std::future::{Future, poll_fn};
 use std::io::{self, IoSlice};
 use std::os::fd::AsFd;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -79,8 +78,9 @@ const LINGER: Duration = Duration::from_secs(2);
     clippy::manual_async_fn,
     reason = "an async fn keeps a second copy of its arguments in its state"
 )]
-pub(crate) fn serve(core: Rc<Core>, mut io: Transport, info: ConnInfo) -> impl Future<Output = ()> {
+pub(crate) fn serve(conn: Accepted, mut io: Transport) -> impl Future<Output = ()> {
     async move {
+        let core = &conn.core;
         // Bytes of a pipelined next request that arrived with the previous one.
         let mut carry: Option<BytesMut> = None;
         let mut watch = Deadline::default();
@@ -95,7 +95,7 @@ pub(crate) fn serve(core: Rc<Core>, mut io: Transport, info: ConnInfo) -> impl F
                 let woken = poll_fn(|cx| {
                     poll_idle(
                         cx,
-                        &core,
+                        core,
                         &io,
                         readable.as_mut(),
                         &mut watch,
@@ -107,7 +107,7 @@ pub(crate) fn serve(core: Rc<Core>, mut io: Transport, info: ConnInfo) -> impl F
                     break close;
                 }
             }
-            let request = request(&core, &mut io, info, carry.take(), &mut watch);
+            let request = request(core, &mut io, conn.info, carry.take(), &mut watch);
             match core.requests.run(request).await {
                 Ok(next) => {
                     waits.set(Waits::SERVED);
@@ -117,7 +117,7 @@ pub(crate) fn serve(core: Rc<Core>, mut io: Transport, info: ConnInfo) -> impl F
             }
         };
         match close {
-            Close::Bad(_) | Close::SlowHead | Close::Unread => Box::pin(linger(&core, io)).await,
+            Close::Bad(_) | Close::SlowHead | Close::Unread => Box::pin(linger(core, io)).await,
             // The socket is the successor's: this process says nothing on it.
             Close::Moved => drop(io),
             _ => io.close().await,
@@ -870,6 +870,7 @@ mod tests {
     use crate::net::Socket;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
 
     /// A transport on one end of a socket pair, and the blocking other end as the client.
     fn pair() -> (Transport, UnixStream) {
@@ -1080,7 +1081,7 @@ mod tests {
             let (io, client) = pair();
             client.set_nonblocking(true).unwrap();
             let mut client = tokio::net::UnixStream::from_std(client).unwrap();
-            let serving = serve(core.clone(), io, info);
+            let serving = serve(core.accept(info), io);
             tokio::pin!(serving);
             for _ in 0..2 {
                 client
@@ -1144,7 +1145,7 @@ mod tests {
             client
                 .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
                 .unwrap();
-            serve(core.clone(), io, info).await;
+            serve(core.accept(info), io).await;
             let mut got = Vec::new();
             client.read_to_end(&mut got).unwrap();
             String::from_utf8_lossy(&got).into_owned()
@@ -1170,7 +1171,7 @@ mod tests {
                     .write_all(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n")
                     .unwrap();
             };
-            tokio::join!(serve(core.clone(), io, info), send);
+            tokio::join!(serve(core.accept(info), io), send);
             let mut got = Vec::new();
             client.read_to_end(&mut got).unwrap();
             String::from_utf8_lossy(&got).into_owned()
@@ -1184,7 +1185,7 @@ mod tests {
         let (nothing, waited) = paused().block_on(async {
             let (io, mut client) = pair();
             let started = tokio::time::Instant::now();
-            serve(core.clone(), io, info).await;
+            serve(core.accept(info), io).await;
             let waited = started.elapsed();
             let mut got = Vec::new();
             client.read_to_end(&mut got).unwrap();

@@ -137,7 +137,7 @@ impl Server {
             let core = self.core.clone();
             let driver: Pin<Box<dyn Future<Output = ()>>> = match proto {
                 Proto::H2 => Box::pin(crate::proto::h2::serve(core, io, info)),
-                _ => Box::pin(crate::proto::h1::server::serve(core, io, info)),
+                _ => Box::pin(crate::proto::h1::server::serve(core.accept(info), io)),
             };
             let (mut rx, mut tx) = tokio::net::UnixStream::from_std(theirs)
                 .unwrap()
