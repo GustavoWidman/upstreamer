@@ -1106,12 +1106,17 @@ impl RequestHead {
     }
 
     /// [`RequestHead::set_host`] from an authority already in the head's buffer, such as the
-    /// value of its Host field.
+    /// value of its Host field. A host with no uppercase letter is the span of the authority
+    /// it came from; only one to lowercase is copied.
     pub fn set_host_at(&mut self, authority: Span) {
         let buf = &mut self.fields.buf;
         let host = host_of(authority.get(buf));
         let at = authority.start as usize
             + (host.as_ptr() as usize - authority.get(buf).as_ptr() as usize);
+        if !host.iter().any(u8::is_ascii_uppercase) {
+            self.host = Span::new(at, at + host.len());
+            return;
+        }
         let start = buf.len();
         buf.extend_from_within(at..at + host.len());
         buf[start..].make_ascii_lowercase();
