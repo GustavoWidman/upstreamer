@@ -11,12 +11,14 @@ pub(crate) mod listen;
 pub(crate) mod quic;
 
 use crate::proxy::timer::Deadline;
-use crate::tls::record::{self, MAX_RECORD, Opened, Session, record_len};
+use crate::tls::record::{self, MAX_PLAINTEXT, MAX_RECORD, Opened, Session, record_len};
 use buf::BufPool;
 use bytes::{Buf, BytesMut};
+use smallvec::SmallVec;
 use std::future::poll_fn;
-use std::io::{self, IoSlice};
+use std::io::{self, IoSlice, IoSliceMut};
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker, ready};
@@ -157,6 +159,25 @@ impl Socket {
             }
         }
         Ok(())
+    }
+    /// Reads into `bufs`, one after the other (readv). `Ok(0)` is EOF. A read shorter than
+    /// `bufs` clears read readiness.
+    pub async fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+        let want = bufs.iter().map(|b| b.len()).sum::<usize>();
+        loop {
+            let mut guard = poll_fn(|cx| self.fd.poll_read_ready(cx)).await?;
+            match sys_readv(guard.get_inner().as_raw_fd(), bufs) {
+                Ok(n) => {
+                    if n < want {
+                        guard.clear_ready();
+                    }
+                    return Ok(n);
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => guard.clear_ready(),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
     /// Waits for readability without reading (idle keep-alive connections hold no buffer).
     pub async fn readable(&self) -> io::Result<()> {
@@ -378,6 +399,13 @@ fn sys_read(fd: RawFd, ptr: *mut u8, len: usize) -> io::Result<usize> {
     cvt(unsafe { libc::read(fd, ptr.cast(), len) })
 }
 
+fn sys_readv(fd: RawFd, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
+    // IoSliceMut is ABI-compatible with iovec; the kernel caps a call at IOV_MAX entries.
+    let count = bufs.len().min(1024) as libc::c_int;
+    // SAFETY: `bufs` points at `count` iovecs of writable memory.
+    cvt(unsafe { libc::readv(fd, bufs.as_mut_ptr().cast(), count) })
+}
+
 fn sys_writev(fd: RawFd, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
     // IoSlice is ABI-compatible with iovec; the kernel caps a call at IOV_MAX entries.
     let count = bufs.len().min(1024) as libc::c_int;
@@ -438,6 +466,65 @@ fn take_sealing() -> BytesMut {
 
 fn put_sealing(buf: BytesMut) {
     let _ = CIPHERTEXT.try_with(|pool| pool.put_filled(buf));
+}
+
+/// A sealing buffer laid out as records of the largest size, for plaintext that is read
+/// straight into the records' places ([`Records::slots`]) and sealed where it lies
+/// ([`Transport::write_records`]): nothing is copied between the read and the encryption.
+pub(crate) struct Records {
+    buf: BytesMut,
+    prefix: usize,
+    suffix: usize,
+}
+
+impl Records {
+    /// Bytes from the start of one record to the start of the next.
+    fn stride(&self) -> usize {
+        self.prefix + MAX_PLAINTEXT + self.suffix
+    }
+
+    /// Where the records' plaintext goes, in order, `limit` bytes of it at most: each record
+    /// full before the next begins.
+    fn places(&self, limit: usize) -> impl Iterator<Item = Range<usize>> + use<> {
+        let (stride, prefix) = (self.stride(), self.prefix);
+        let room = self.buf.len() - self.suffix;
+        let mut left = limit;
+        (0..)
+            .map(move |i| i * stride + prefix)
+            .take_while(move |&start| start < room)
+            .map_while(move |start| {
+                let len = MAX_PLAINTEXT.min(room - start).min(left);
+                left -= len;
+                (len > 0).then_some(start..start + len)
+            })
+    }
+
+    /// The places of at most `limit` bytes of plaintext, to read into in order.
+    pub fn slots(&mut self, limit: usize) -> SmallVec<[IoSliceMut<'_>; 4]> {
+        let places: SmallVec<[Range<usize>; 4]> = self.places(limit).collect();
+        let mut slots = SmallVec::new();
+        let (mut rest, mut at) = (&mut self.buf[..], 0);
+        for place in places {
+            let (_, tail) = rest.split_at_mut(place.start - at);
+            let (slot, tail) = tail.split_at_mut(place.len());
+            slots.push(IoSliceMut::new(slot));
+            (rest, at) = (tail, place.end);
+        }
+        slots
+    }
+
+    /// The first `n` bytes read into the slots, slot by slot.
+    pub fn filled(&self, n: usize) -> impl Iterator<Item = &[u8]> {
+        self.places(n).map(|place| &self.buf[place])
+    }
+}
+
+impl Drop for Records {
+    fn drop(&mut self) {
+        if self.buf.capacity() > 0 {
+            put_sealing(std::mem::take(&mut self.buf));
+        }
+    }
 }
 
 /// Userspace TLS: records sealed and opened in place in pooled buffers by [`Session`]. An idle
@@ -819,6 +906,86 @@ impl TlsStream {
         result
     }
 
+    /// A sealing buffer laid out as records, for [`TlsStream::write_records`]. `None` once the
+    /// stream is closing.
+    fn records(&mut self) -> Option<Records> {
+        if self.closing {
+            return None;
+        }
+        let (prefix, suffix) = self.session.record_overhead();
+        Some(Records {
+            buf: take_sealing(),
+            prefix,
+            suffix,
+        })
+    }
+
+    /// Seals the first `n` bytes of plaintext in `records` where they lie and writes the
+    /// records after those already queued, in one writev. With `last`, close_notify follows
+    /// them in it and nothing can be written after. Not cancel-safe, as
+    /// [`TlsStream::write_all_vectored`].
+    async fn write_records(
+        &mut self,
+        mut records: Records,
+        n: usize,
+        last: bool,
+    ) -> io::Result<()> {
+        if self.closing {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.seal_filling()?;
+        let places: SmallVec<[Range<usize>; 4]> = records.places(n).collect();
+        let mut tx = self.tx.take().unwrap_or_else(take_ciphertext);
+        let ready = self.session.ready_to_place(&mut tx, places.len() as u64);
+        let ready = match ready {
+            Ok(ready) => ready,
+            Err(e) => {
+                put_ciphertext(tx);
+                return Err(invalid(e));
+            }
+        };
+        if !ready {
+            // TLS 1.2 at the end of its key's life: record by record, as any other write.
+            self.tx = (!tx.is_empty()).then_some(tx);
+            let filled: SmallVec<[IoSlice<'_>; 4]> = records.filled(n).map(IoSlice::new).collect();
+            return self.write_all_vectored(&filled, last).await;
+        }
+        let stride = records.stride();
+        let mut end = 0;
+        for (i, place) in places.iter().enumerate() {
+            let start = i * stride;
+            let sealed = self
+                .session
+                .seal_placed(&mut records.buf[start..], place.len());
+            match sealed {
+                Ok(len) => end = start + len,
+                Err(e) => {
+                    put_ciphertext(tx);
+                    return Err(invalid(e));
+                }
+            }
+        }
+        // Queued records, then these, then close_notify: `tx` holds the first and the last.
+        let queued = tx.len();
+        if last {
+            self.closing = true;
+            if let Err(e) = self.session.seal_close_notify(&mut tx) {
+                put_ciphertext(tx);
+                return Err(invalid(e));
+            }
+        }
+        let result = self
+            .sock
+            .write_all_vectored(&mut [
+                IoSlice::new(&tx[..queued]),
+                IoSlice::new(&records.buf[..end]),
+                IoSlice::new(&tx[queued..]),
+            ])
+            .await;
+        put_ciphertext(tx);
+        result
+    }
+
     /// Adds what fits to the record being filled, writing nothing: a flush seals it and writes
     /// the records, so the frames of several writes leave in few records and one writev. A
     /// full buffer is written first.
@@ -937,6 +1104,30 @@ impl Transport {
         match self {
             Transport::Plain(sock) | Transport::Ktls(sock) => sock.write_all_vectored(bufs).await,
             Transport::Tls(tls) => tls.write_all_vectored(bufs, true).await,
+        }
+    }
+    /// A buffer laid out as TLS records, for plaintext the caller reads straight into their
+    /// places ([`Records::slots`]) and hands to [`Transport::write_records`]. `None` unless
+    /// the stream is userspace TLS that is not closing.
+    pub fn records(&mut self) -> Option<Records> {
+        match self {
+            Transport::Tls(tls) => tls.records(),
+            Transport::Plain(_) | Transport::Ktls(_) => None,
+        }
+    }
+    /// Seals the first `n` bytes read into `records`' slots where they lie and writes them.
+    /// With `last`, they are the last bytes of the stream, as [`Transport::write_last`].
+    pub async fn write_records(
+        &mut self,
+        records: Records,
+        n: usize,
+        last: bool,
+    ) -> io::Result<()> {
+        match self {
+            Transport::Tls(tls) => tls.write_records(records, n, last).await,
+            Transport::Plain(_) | Transport::Ktls(_) => {
+                unreachable!("records come from a TLS stream")
+            }
         }
     }
     /// Waits until a read would not wait. Holds no buffer while waiting.

@@ -521,7 +521,10 @@ fn records_read_into_a_large_buffer_open_where_they_land() {
             got
         },
     );
-    assert!(got == expected, "every byte in order, then the end of the stream");
+    assert!(
+        got == expected,
+        "every byte in order, then the end of the stream"
+    );
 }
 
 #[test]
