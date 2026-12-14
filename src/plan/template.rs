@@ -427,26 +427,39 @@ pub(crate) fn write_ip(out: &mut Vec<u8>, ip: std::net::IpAddr) {
 }
 
 fn write_v4(out: &mut Vec<u8>, ip: std::net::Ipv4Addr) {
-    let mut text = [0u8; 15];
+    // Each octet's text is one 4-byte store from the table, the bytes past its digits
+    // overwritten by what follows: no division per digit.
+    let mut text = [0u8; 16];
     let mut len = 0;
-    for (i, octet) in ip.octets().into_iter().enumerate() {
-        if i > 0 {
-            text[len] = b'.';
-            len += 1;
-        }
-        if octet >= 100 {
-            text[len] = b'0' + octet / 100;
-            len += 1;
-        }
-        if octet >= 10 {
-            text[len] = b'0' + octet / 10 % 10;
-            len += 1;
-        }
-        text[len] = b'0' + octet % 10;
+    for octet in ip.octets() {
+        let digits = OCTETS[usize::from(octet)];
+        text[len..len + 4].copy_from_slice(&digits);
+        len += usize::from(digits[3]);
+        text[len] = b'.';
         len += 1;
     }
-    out.extend_from_slice(&text[..len]);
+    out.extend_from_slice(&text[..len - 1]);
 }
+
+/// The decimal text of each byte value: its digits, then their count in the last byte.
+static OCTETS: [[u8; 4]; 256] = {
+    let mut table = [[0u8; 4]; 256];
+    let mut v = 0;
+    while v < 256 {
+        let d = [
+            b'0' + (v / 100) as u8,
+            b'0' + (v / 10 % 10) as u8,
+            b'0' + (v % 10) as u8,
+        ];
+        table[v] = match v {
+            0..10 => [d[2], 0, 0, 1],
+            10..100 => [d[1], d[2], 0, 2],
+            _ => [d[0], d[1], d[2], 3],
+        };
+        v += 1;
+    }
+    table
+};
 
 pub(crate) fn intern(vars: &mut Vec<Box<str>>, name: &str) -> VarId {
     let index = match vars.iter().position(|v| &**v == name) {
