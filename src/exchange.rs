@@ -234,7 +234,7 @@ impl Exchange {
     reason = "an exchange moves between the pool and its connection as a pointer"
 )]
 pub(crate) struct ExchangePool {
-    free: std::cell::RefCell<Vec<Box<Exchange>>>,
+    free: std::cell::RefCell<crate::spare::Spare<Box<Exchange>>>,
 }
 
 /// Buffers above this are dropped with their exchange instead of pooled.
@@ -254,6 +254,10 @@ impl ExchangePool {
     }
     /// Keeps the exchange unless its buffers grew past the retention cap (a huge head must
     /// not pin memory forever).
+    /// Frees the exchanges no request took since the last trim. Returns how many.
+    pub fn trim(&self) -> usize {
+        self.free.borrow_mut().trim_with(drop)
+    }
     pub fn put(&self, ex: Box<Exchange>) {
         let mut free = self.free.borrow_mut();
         if ex.retained() <= RETAIN_BYTES && free.len() < RETAIN_COUNT {

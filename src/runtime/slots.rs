@@ -6,6 +6,7 @@
 //! relay) needs a few KiB. Running the request in a block from [`Slots`] keeps the idle task
 //! small, and recycling the blocks per core keeps the steady state free of allocations.
 
+use crate::spare::Spare;
 use std::alloc::{self, Layout};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -23,7 +24,7 @@ const KEEP: usize = 256;
 #[derive(Default)]
 pub(crate) struct Slots {
     layout: Cell<Option<Layout>>,
-    free: RefCell<Vec<NonNull<u8>>>,
+    free: RefCell<Spare<NonNull<u8>>>,
 }
 
 impl Slots {
@@ -55,6 +56,17 @@ impl Slots {
         }
     }
 
+    /// Frees the blocks no request took since the last trim. Returns how many.
+    pub fn trim(&self) -> usize {
+        let Some(layout) = self.layout.get() else {
+            return 0;
+        };
+        self.free.borrow_mut().trim_with(|block| {
+            // SAFETY: every kept block was allocated with the kept layout.
+            unsafe { alloc::dealloc(block.as_ptr(), layout) }
+        })
+    }
+
     fn put(&self, block: NonNull<u8>, layout: Layout) {
         let mut free = self.free.borrow_mut();
         if self.layout.get() == Some(layout) && free.len() < KEEP {
@@ -69,7 +81,7 @@ impl Slots {
 impl Drop for Slots {
     fn drop(&mut self) {
         if let Some(layout) = self.layout.get() {
-            for block in self.free.get_mut().drain(..) {
+            for block in self.free.get_mut().drain() {
                 // SAFETY: every kept block was allocated with the kept layout.
                 unsafe { alloc::dealloc(block.as_ptr(), layout) };
             }

@@ -59,6 +59,7 @@ mod plan;
 mod proto;
 mod proxy;
 mod route;
+mod spare;
 mod runtime;
 mod tls;
 mod trust;

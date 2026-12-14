@@ -43,6 +43,8 @@ mod hpack;
 mod task;
 mod wake;
 
+pub(crate) use task::trim as trim_tasks;
+
 #[cfg(test)]
 mod tests;
 
