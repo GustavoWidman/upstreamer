@@ -1,5 +1,6 @@
 {
   "http3": true,
+  "kernelTls": true,
   "limits": {
     "maxHeadBytes": 65536
   },

@@ -95,6 +95,7 @@ let
       tcp = sorted c.networking.firewall.allowedTCPPorts;
       udp = sorted c.networking.firewall.allowedUDPPorts;
       expectTcp = expectTcpOf c;
+      tlsModule = lib.elem "tls" c.boot.kernelModules;
       logs =
         let
           rotate = c.services.logrotate.settings.upstreamer or null;
@@ -187,6 +188,7 @@ let
         443
       ];
       udp = [ 443 ];
+      tlsModule = true;
       logs = {
         directory = "upstreamer";
         readWritePaths = [ "-/srv/logs" ];
@@ -230,6 +232,7 @@ let
         443
       ];
       udp = [ 443 ];
+      tlsModule = true;
       logs = noLogs;
     };
     desktop = {
@@ -240,6 +243,7 @@ let
       # The host is served on port 80; it keeps the firewall closed.
       expectTcp = [ 80 ];
       udp = [ ];
+      tlsModule = false;
       logs = noLogs;
     };
     custom = {
@@ -269,6 +273,7 @@ let
         443
         8443
       ];
+      tlsModule = true;
       logs = noLogs;
     };
     observed = {
@@ -288,6 +293,7 @@ let
         9100
       ];
       udp = [ 443 ];
+      tlsModule = true;
       logs = noLogs;
     };
   };

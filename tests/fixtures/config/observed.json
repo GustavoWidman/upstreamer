@@ -1,5 +1,6 @@
 {
   "http3": true,
+  "kernelTls": true,
   "listen": {
     "http": [
       "0.0.0.0:80",

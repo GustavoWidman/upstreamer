@@ -521,7 +521,7 @@
       settings = recursiveUpdate (
         {
           version = 1;
-          inherit (cfg) workers http3;
+          inherit (cfg) workers http3 kernelTls;
           listen = {
             http = defaultAddrs cfg.listen.httpPort;
             https = defaultAddrs cfg.listen.httpsPort;
@@ -594,10 +594,10 @@
     in
     {
       imports = [
-        (lib.mkRemovedOptionModule [ "services" "upstreamer" "ktls" ] ''
-          upstreamer encrypts every TLS record in user space and never hands a connection to kernel
-          TLS, so the option had no effect beyond loading the `tls` kernel module.
-        '')
+        (lib.mkRenamedOptionModule
+          [ "services" "upstreamer" "ktls" ]
+          [ "services" "upstreamer" "kernelTls" ]
+        )
       ];
 
       options.services.upstreamer = {
@@ -628,6 +628,17 @@
           type = types.bool;
           default = true;
           description = "Default of every virtual host's `http3`.";
+        };
+
+        kernelTls = mkOption {
+          type = types.bool;
+          default = true;
+          description = ''
+            Hand the TLS records of HTTP/1.1 connections to the kernel (kTLS) before a body the
+            kernel can send without a copy into the process. Sets the config's `kernelTls` and
+            loads the `tls` kernel module at boot when a TLS host exists (`ProtectKernelModules`
+            keeps the service from loading it). Without kernel support, TLS stays in user space.
+          '';
         };
 
         openFirewall = mkOption {
@@ -1021,6 +1032,8 @@
           };
         };
 
+        # Kernel TLS needs the tls ULP; ProtectKernelModules stops the service from autoloading it.
+        boot.kernelModules = optionals (cfg.kernelTls && tlsHosts != [ ]) [ "tls" ];
         # Connections queued on a reuseport socket that closes (restart, removed listener) move to
         # a sibling socket instead of being reset.
         boot.kernel.sysctl."net.ipv4.tcp_migrate_req" = lib.mkDefault 1;

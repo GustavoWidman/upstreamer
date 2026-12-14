@@ -122,8 +122,9 @@ the kernel moves to a new program on an upgrade like any other: the kernel's key
 in flight go with the socket.
 
 The kernel needs its `tls` module. Without it the first connection logs a warning and every
-connection stays in user space, as with `kernelTls = false`. A service whose sandbox keeps it
-from loading kernel modules (`ProtectKernelModules`) needs it loaded at boot.
+connection stays in user space, as with `kernelTls = false`. The NixOS module loads it at
+boot (`services.upstreamer.kernelTls`, on by default), since `ProtectKernelModules` keeps the
+service from loading it itself.
 
 ## Sites
 
