@@ -179,7 +179,8 @@ async fn request(
     // The connection is lent to the pipeline as the request body; the borrow ends when
     // `handle` returns, before the response is written on the same connection.
     let mut state = BodyState::new(head.framing, head.expect_continue);
-    let (resp, mut log) = pipeline::handle(
+    let mut resp = Response::slot();
+    let mut log = pipeline::handle(
         core,
         &snap,
         &mut ex,
@@ -189,6 +190,7 @@ async fn request(
             state: &mut state,
         }),
         Interim::none(),
+        &mut resp,
     )
     .await;
     #[cfg(test)]
@@ -200,7 +202,8 @@ async fn request(
     };
     let mut sent = 0;
     let written = write_response(
-        core, &snap, io, &mut buf, &mut state, &mut ex, resp, &head, watch, &mut log, &mut sent,
+        core, &snap, io, &mut buf, &mut state, &mut ex, &mut resp, &head, watch, &mut log,
+        &mut sent,
     )
     .await;
     if let Some(log) = log {
@@ -491,20 +494,16 @@ async fn write_response(
     buf: &mut BytesMut,
     state: &mut BodyState,
     ex: &mut Exchange,
-    resp: Response,
+    resp: &mut Response,
     request: &HeadInfo,
     watch: &mut Deadline,
     started: &mut Option<observe::Started>,
     sent: &mut u64,
 ) -> Result<(), Close> {
-    let Response {
-        head,
-        body,
-        upgrade,
-        local,
-    } = resp;
+    let local = resp.local;
+    let body = std::mem::replace(&mut resp.body, Body::Empty);
     if state.failed {
-        ex.recycle(head);
+        ex.recycle(resp.take_head());
         if state.malformed {
             let close = Close::Bad(ParseError::Malformed);
             answer_bad(core, io, ex, &close).await;
@@ -512,7 +511,8 @@ async fn write_response(
         }
         return Err(Close::Eof);
     }
-    if let Some(upgrade) = upgrade {
+    if let Some(upgrade) = resp.upgrade.take() {
+        let head = resp.take_head();
         // Boxed: a tunnel's state stays out of the future every request runs in.
         let moved = Box::pin(tunnel(
             core, snap, io, buf, ex, head, upgrade, started, sent,
@@ -525,10 +525,11 @@ async fn write_response(
     }
 
     let version = ex.req.version;
+    let head = &resp.head;
     let head_only = ex.req.method == Method::Head || !head.status.has_body();
     let body_left = state.discard(buf);
     let framing = if head_only {
-        head_only_framing(local, &head, &body)
+        head_only_framing(local, head, &body)
     } else {
         match &body {
             Body::Upstream(upstream) => match upstream.track.framing() {
@@ -554,14 +555,14 @@ async fn write_response(
     let date = local.then(|| *core.clock.http_date.borrow());
     ex.out.clear();
     codec::write_response_head(
-        &head,
+        head,
         version,
         framing,
         keep,
         date.as_ref().map(|d| &d[..]),
         &mut ex.out,
     );
-    ex.recycle(head);
+    ex.recycle(resp.take_head());
 
     let out = &ex.out[..];
     // A response the connection closes after ends the stream: over TLS its close_notify

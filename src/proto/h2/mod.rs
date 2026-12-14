@@ -594,8 +594,12 @@ async fn stream<'a>(
     let Some(ex) = request.ex.as_deref_mut() else {
         return;
     };
-    let (resp, log) = match begin.preset {
-        Some(status) => (pipeline::bare(ex, status), None),
+    let mut resp = Response::slot();
+    let log = match begin.preset {
+        Some(status) => {
+            resp = pipeline::bare(ex, status);
+            None
+        }
         None => {
             let body = match begin.end_stream {
                 true => RequestBody::Empty,
@@ -606,7 +610,7 @@ async fn stream<'a>(
                 }),
             };
             let interim = Interim::h2(H2Interim { conn, slot });
-            pipeline::handle(core, &snap, ex, body, interim).await
+            pipeline::handle(core, &snap, ex, body, interim, &mut resp).await
         }
     };
     #[cfg(test)]

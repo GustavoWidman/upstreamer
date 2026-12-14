@@ -261,7 +261,8 @@ pub(crate) async fn forward(
     ex: &mut Exchange,
     mut body: RequestBody<'_>,
     interim: &mut Interim<'_>,
-) -> Result<Response, ProxyError> {
+    resp: &mut Response,
+) -> Result<(), ProxyError> {
     let upgrade = wants_upgrade(ex);
     let received = ex.req.fields.checkpoint();
     ex.req
@@ -292,12 +293,15 @@ pub(crate) async fn forward(
             };
             conn.busy = busy;
             conn.buf = core.bufs.take();
-            match attempt(core, snap, plan, ex, &mut body, conn, upgrade, interim).await {
-                // Returned from here, the response moves once on its way out.
-                Ok(resp) => {
+            match attempt(
+                core, snap, plan, ex, &mut body, conn, upgrade, interim, resp,
+            )
+            .await
+            {
+                Ok(()) => {
                     let replay = replayable(ex, &body, interim);
-                    if !attempts.retry(core, snap, replay, id, Ok(&resp)) {
-                        return Ok(resp);
+                    if !attempts.retry(core, snap, replay, id, Ok(resp)) {
+                        return Ok(());
                     }
                     discard(core, ex, resp);
                     continue 'origins;
@@ -460,10 +464,9 @@ fn replayable(ex: &Exchange, body: &RequestBody<'_>, interim: &Interim<'_>) -> b
 
 /// Drops a response that will not be passed on: its head goes back to the exchange, its
 /// connection is closed with its buffer returned.
-fn discard(core: &Core, ex: &mut Exchange, resp: Response) {
-    let Response { head, body, .. } = resp;
-    ex.recycle(head);
-    if let Body::Upstream(body) = body {
+fn discard(core: &Core, ex: &mut Exchange, resp: &mut Response) {
+    ex.recycle(resp.take_head());
+    if let Body::Upstream(body) = std::mem::replace(&mut resp.body, Body::Empty) {
         body.finish(core);
     }
 }
@@ -506,8 +509,8 @@ pub(crate) fn final_recipient(ex: &Exchange) -> Option<Status> {
     })
 }
 
-/// One try on one connection. The connection moves into the response body (or the upgrade)
-/// on success and is closed on failure.
+/// One try on one connection, its response written into `resp`. The connection moves into
+/// the response body (or the upgrade) on success and is closed on failure.
 #[allow(clippy::too_many_arguments)]
 async fn attempt(
     core: &Core,
@@ -518,7 +521,8 @@ async fn attempt(
     mut conn: Box<UpstreamConn>,
     upgrade: bool,
     interim: &mut Interim<'_>,
-) -> Result<Response, Failed> {
+    resp: &mut Response,
+) -> Result<(), Failed> {
     // A request body that goes silent for the keep-alive timeout is a client gone: it would
     // hold this connection to the origin, and the client's, as long as it liked.
     let idle = snap.plan.server.keep_alive;
@@ -593,7 +597,7 @@ async fn attempt(
             ex.recycle(head);
             return Err(conn.fail(core, ProxyError::BadResponse));
         }
-        return Ok(Response {
+        *resp = Response {
             head,
             body: Body::Empty,
             upgrade: Some(Upgrade {
@@ -601,7 +605,8 @@ async fn attempt(
                 idle: plan.tunnel_idle,
             }),
             local: false,
-        });
+        };
+        return Ok(());
     }
 
     let body = UpstreamBody {
@@ -615,12 +620,13 @@ async fn attempt(
     } else {
         Body::Upstream(body)
     };
-    Ok(Response {
+    *resp = Response {
         head,
         body,
         upgrade: None,
         local: false,
-    })
+    };
+    Ok(())
 }
 
 /// How long the origin may take to start its answer before the client is watched: a wait

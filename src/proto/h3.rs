@@ -335,9 +335,10 @@ async fn stream(core: &Core, info: ConnInfo, request: Request, _open: OpenStream
                         send: &mut send,
                         stall: server.keep_alive,
                     });
-                    Some(Some(
-                        pipeline::handle(core, &snap, &mut ex, body, interim).await,
-                    ))
+                    let mut resp = pipeline::Response::slot();
+                    let log =
+                        pipeline::handle(core, &snap, &mut ex, body, interim, &mut resp).await;
+                    Some(Some((resp, log)))
                 }
                 Some(Err(Broken::Malformed)) => Some(None),
                 Some(Err(broken)) => {

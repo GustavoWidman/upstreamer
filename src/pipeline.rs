@@ -30,6 +30,25 @@ pub(crate) struct Response {
     pub local: bool,
 }
 
+impl Response {
+    /// The slot a driver hands [`handle`]: the handler writes the response into it rather
+    /// than returning it, so it is not copied on its way up through every await. Holds no
+    /// allocation until the response replaces it.
+    pub fn slot() -> Response {
+        Response {
+            head: ResponseHead::new(Status::OK),
+            body: Body::Empty,
+            upgrade: None,
+            local: false,
+        }
+    }
+
+    /// Takes the head out, for the exchange to reuse its buffer.
+    pub fn take_head(&mut self) -> ResponseHead {
+        std::mem::replace(&mut self.head, ResponseHead::new(Status::OK))
+    }
+}
+
 /// Hot path, in order:
 /// 1. host -> site (421 on TLS, 404 on cleartext when none).
 /// 2. `route::run` with the core's regex caches and catalog borrowed (sync; the borrows end
@@ -48,20 +67,24 @@ pub(crate) struct Response {
 ///
 /// `interim` is where a proxy step with `earlyHints` sends the origin's 103s ahead of the
 /// response: the stream of an HTTP/2 or HTTP/3 client, nowhere for HTTP/1.1.
+///
+/// The response is written into `resp`, a [`Response::slot`].
 pub(crate) async fn handle(
     core: &Core,
     snap: &CoreSnapshot,
     ex: &mut Exchange,
     body: RequestBody<'_>,
     mut interim: Interim<'_>,
-) -> (Response, Option<Started>) {
+    resp: &mut Response,
+) -> Option<Started> {
     let plan = &*snap.plan;
     let Some((site_id, site)) = plan.site_for(&ex.conn.listener, ex.req.host()) else {
         let status = match ex.conn.scheme {
             Scheme::Https => Status::MISDIRECTED,
             Scheme::Http => Status::NOT_FOUND,
         };
-        return (bare(ex, status), None);
+        *resp = bare(ex, status);
+        return None;
     };
     ex.site = Some(site_id);
     if let Some(trust) = &plan.trust {
@@ -83,23 +106,21 @@ pub(crate) async fn handle(
     ex.pending.revalidates = encode::strip_etag_suffix(ex.pending.encode, &mut ex.req);
 
     let from_files = matches!(outcome, Outcome::Files { .. });
-    let mut resp = match answer(core, snap, outcome, ex, body, &mut interim, &mut log).await {
-        Ok(resp) => resp,
-        Err(status) => {
-            let mut resp = answer_error(core, snap, site, ex, status, &mut log).await;
-            // The file server's 405 names the methods it does answer (RFC 9110 §15.5.6). An
-            // origin an error route proxied to answered for a resource of its own.
-            if from_files && resp.local && resp.head.status.code() == 405 {
-                resp.head.fields.push(b"allow", b"GET, HEAD");
-            }
-            resp
+    if let Err(status) = answer(core, snap, outcome, ex, body, &mut interim, &mut log, resp).await {
+        answer_error(core, snap, site, ex, status, &mut log, resp).await;
+        // The file server's 405 names the methods it does answer (RFC 9110 §15.5.6). An
+        // origin an error route proxied to answered for a resource of its own.
+        if from_files && resp.local && resp.head.status.code() == 405 {
+            resp.head.fields.push(b"allow", b"GET, HEAD");
         }
-    };
-    finalize(site, ex, &mut resp);
-    (resp, log)
+    }
+    finalize(site, ex, resp);
+    log
 }
 
-/// Executes an outcome. Error statuses come back as `Err` so `handle` routes them.
+/// Executes an outcome into `resp`. Error statuses come back as `Err` so `handle` routes
+/// them, with `resp` left as it was.
+#[allow(clippy::too_many_arguments)]
 async fn answer(
     core: &Core,
     snap: &CoreSnapshot,
@@ -108,43 +129,46 @@ async fn answer(
     body: RequestBody<'_>,
     interim: &mut Interim<'_>,
     log: &mut Option<Started>,
-) -> Result<Response, Status> {
-    match outcome {
+    resp: &mut Response,
+) -> Result<(), Status> {
+    *resp = match outcome {
         Outcome::Proxy(plan) => {
             if let Some(status) = proxy::final_recipient(ex) {
-                return Ok(bare(ex, status));
+                *resp = bare(ex, status);
+                return Ok(());
             }
             if let Some(log) = log {
                 log.upstream_started(ex);
             }
-            let resp = proxy::forward(core, snap, plan, ex, body, interim).await;
+            let forwarded = proxy::forward(core, snap, plan, ex, body, interim, resp).await;
             if let Some(log) = log {
-                let answer = match &resp {
-                    Ok(r) => Ok(r.head.status),
+                let answer = match &forwarded {
+                    Ok(()) => Ok(resp.head.status),
                     Err(e) => Err(e.cause()),
                 };
                 log.upstream_answered(ex, answer);
             }
-            resp.map_err(|e| {
+            return forwarded.map_err(|e| {
                 debug!("core {}: upstream of {:?}: {e:?}", core.index, ex.site);
                 e.status()
-            })
+            });
         }
         Outcome::Files { plan, root } => {
             let now = core.clock.unix.get();
-            files::serve(plan, root, ex, &mut core.catalog.borrow_mut(), now)
+            files::serve(plan, root, ex, &mut core.catalog.borrow_mut(), now)?
         }
-        Outcome::Respond { status, body } => Ok(respond(ex, status, body)),
-        Outcome::Redirect { status, location } => redirect(ex, status, location),
-        Outcome::Error(status) => Err(status),
-        Outcome::Metrics => Ok(crate::metrics::serve(core, snap, ex)),
-        Outcome::AcmeChallenge => crate::acme::http01(snap, ex),
-    }
+        Outcome::Respond { status, body } => respond(ex, status, body),
+        Outcome::Redirect { status, location } => redirect(ex, status, location)?,
+        Outcome::Error(status) => return Err(status),
+        Outcome::Metrics => crate::metrics::serve(core, snap, ex),
+        Outcome::AcmeChallenge => crate::acme::http01(snap, ex)?,
+    };
+    Ok(())
 }
 
-/// Error handling: the site's first error route for `status`, else a bare response. An
-/// `error` step in the route answers its own status bare; a handler that fails there leaves
-/// `status`.
+/// Error handling: the site's first error route for `status`, else a bare response, into
+/// `resp`. An `error` step in the route answers its own status bare; a handler that fails
+/// there leaves `status`.
 async fn answer_error(
     core: &Core,
     snap: &CoreSnapshot,
@@ -152,7 +176,8 @@ async fn answer_error(
     ex: &mut Exchange,
     status: Status,
     log: &mut Option<Started>,
-) -> Response {
+    resp: &mut Response,
+) {
     ex.error = Some(ErrorInfo { status });
     let outcome = {
         let mut regex = core.regex.borrow_mut();
@@ -167,12 +192,12 @@ async fn answer_error(
     };
     match outcome {
         // Error routes do not run twice: an `error` step there answers its status bare.
-        Some(Outcome::Error(named)) => bare(ex, named),
+        Some(Outcome::Error(named)) => *resp = bare(ex, named),
         // An error route answers with a final response only: hints the failed step passed on
         // stay with the client, and its own origin's go no further.
         Some(outcome) => {
             let mut interim = Interim::none();
-            match answer(
+            let answered = answer(
                 core,
                 snap,
                 outcome,
@@ -180,14 +205,14 @@ async fn answer_error(
                 RequestBody::Empty,
                 &mut interim,
                 log,
+                resp,
             )
-            .await
-            {
-                Ok(resp) => resp,
-                Err(_) => bare(ex, status),
+            .await;
+            if answered.is_err() {
+                *resp = bare(ex, status);
             }
         }
-        None => bare(ex, status),
+        None => *resp = bare(ex, status),
     }
 }
 
