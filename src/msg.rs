@@ -241,7 +241,7 @@ pub(crate) enum Known {
 
 impl Known {
     /// The tag of a lowercase field name.
-    pub fn from_lowercase(name: &[u8]) -> Known {
+    pub const fn from_lowercase(name: &[u8]) -> Known {
         match name {
             b"host" => Known::Host,
             b"connection" => Known::Connection,
