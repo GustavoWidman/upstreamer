@@ -216,16 +216,23 @@ fn framing_alias(name: &[u8]) -> bool {
         && (alias_of(name, b"content-length") || alias_of(name, b"transfer-encoding"))
 }
 
-/// Copies the tokenised fields into `fields`, rejecting framing aliases.
-fn copy_fields(parsed: &[httparse::Header<'_>], fields: &mut Fields) -> Result<(), ParseError> {
-    for h in parsed {
-        let name = h.name.as_bytes();
-        if framing_alias(name) {
-            return Err(ParseError::Smuggling);
-        }
-        fields.push(name, h.value);
+/// Copies the tokenised fields of the head in `head` into `fields`, rejecting framing aliases.
+/// Their lines are copied as one block.
+fn copy_fields(
+    head: &[u8],
+    parsed: &[httparse::Header<'_>],
+    fields: &mut Fields,
+) -> Result<(), ParseError> {
+    if parsed.iter().any(|h| framing_alias(h.name.as_bytes())) {
+        return Err(ParseError::Smuggling);
     }
-    fields.mark_parsed();
+    let (Some(first), Some(last)) = (parsed.first(), parsed.last()) else {
+        return Ok(());
+    };
+    let start = first.name.as_ptr() as usize - head.as_ptr() as usize;
+    let end = last.value.as_ptr() as usize - head.as_ptr() as usize + last.value.len();
+    let block = &head[start..(end + 2).min(head.len())];
+    fields.push_block(block, parsed.iter().map(|h| (h.name.as_bytes(), h.value)));
     Ok(())
 }
 
@@ -363,7 +370,7 @@ fn parse_request_head(
     head.clear();
     head.set_line(method.as_bytes(), target.as_bytes(), version)
         .map_err(|_| ParseError::BadPath)?;
-    copy_fields(req.headers, &mut head.fields)?;
+    copy_fields(&buf[..head_len], req.headers, &mut head.fields)?;
 
     // The asterisk-form names the server as a whole, for OPTIONS only (RFC 9112 §3.2.4).
     if target == "*" && head.method != Method::Options {
@@ -439,7 +446,7 @@ pub(crate) fn parse_response(
     let version = version(resp.version);
 
     head.clear(status);
-    copy_fields(resp.headers, &mut head.fields)?;
+    copy_fields(&buf[..head_len], resp.headers, &mut head.fields)?;
     let declared = declared_framing(&head.fields, version)?;
     let framing = match method == Method::Head || !status.has_body() {
         true => Framing::None,
@@ -1298,6 +1305,23 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "GET /p?q HTTP/1.1\r\nhost: Target.example:8080\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn fields_go_out_as_lines_whatever_their_spacing() {
+        let (head, ..) = req(
+            b"GET / HTTP/1.1\r\nHost:h.example\r\nX-Pad: \t a b \t\r\nX-Empty:\r\n\
+              X-Blank:  \r\nUser-Agent: UA/1\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(head.fields.get(Known::Host), Some(&b"h.example"[..]));
+        let mut out = Vec::new();
+        write_request_head(&head, OutFraming::None, false, &mut out);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "GET / HTTP/1.1\r\nhost: h.example\r\nx-pad: a b\r\nx-empty: \r\nx-blank: \r\n\
+             user-agent: UA/1\r\n\r\n"
         );
     }
 

@@ -582,6 +582,65 @@ impl Fields {
         });
     }
 
+    /// Appends the fields of a received HTTP/1.1 field block: `block` holds their lines, and
+    /// `fields` gives each one's name and value as slices of `block`, from a parser that refuses
+    /// CR, LF and NUL in values and trims the whitespace around them. The block is copied once
+    /// and each name lowercased in place; a field whose line is not `name: value\r\n` exactly
+    /// is written again that way after the block.
+    pub fn push_block<'b>(
+        &mut self,
+        block: &'b [u8],
+        fields: impl Iterator<Item = (&'b [u8], &'b [u8])>,
+    ) {
+        let base = self.buf.len();
+        self.buf.extend_from_slice(block);
+        let at = |part: &[u8]| {
+            let offset = (part.as_ptr() as usize).checked_sub(block.as_ptr() as usize)?;
+            (offset + part.len() <= block.len()).then_some(base + offset)
+        };
+        for (name, value) in fields {
+            let (Some(n), Some(v)) = (at(name), at(value)) else {
+                self.push(name, value);
+                self.table.last_mut().expect("just pushed").clean = true;
+                continue;
+            };
+            let name = Span::new(n, n + name.len());
+            let value = Span::new(v, v + value.len());
+            let lower = &mut self.buf[n..name.end as usize];
+            lower.make_ascii_lowercase();
+            let tag = Known::from_lowercase(lower);
+            let line = name.end as usize + 2 == v
+                && self.buf[name.end as usize..v] == *b": "
+                && self.buf.get(value.end as usize..value.end as usize + 2) == Some(b"\r\n");
+            if line {
+                self.add(Field {
+                    name,
+                    value,
+                    tag,
+                    live: true,
+                    clean: true,
+                });
+            } else {
+                self.buf.reserve(name.len() + value.len() + 4);
+                let start = self.buf.len();
+                self.buf.extend_from_within(n..name.end as usize);
+                let name = Span::new(start, self.buf.len());
+                self.buf.extend_from_slice(b": ");
+                let start = self.buf.len();
+                self.buf.extend_from_within(v..value.end as usize);
+                let value = Span::new(start, self.buf.len());
+                self.buf.extend_from_slice(b"\r\n");
+                self.add(Field {
+                    name,
+                    value,
+                    tag,
+                    live: true,
+                    clean: true,
+                });
+            }
+        }
+    }
+
     /// Appends a field with a wire name of any case (lowercased here) and tags it.
     pub fn push(&mut self, name: &[u8], value: &[u8]) {
         let value = trim_ows(value);
