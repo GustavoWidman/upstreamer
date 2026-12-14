@@ -75,7 +75,7 @@ const MAX_RESPONSE_FIELDS: u16 = 256;
 
 /// The response body still on the upstream connection.
 pub(crate) struct UpstreamBody {
-    pub conn: UpstreamConn,
+    pub conn: Box<UpstreamConn>,
     /// Follows the body through the connection's bytes, those in `conn.buf` included.
     pub track: Tracker,
     /// The origin allows reuse (no `Connection: close`, HTTP/1.1, framing not EOF) and got
@@ -190,7 +190,7 @@ impl UpstreamBody {
 
 /// An upgraded upstream connection (101) for the h1 driver to tunnel to.
 pub(crate) struct Upgrade {
-    pub conn: UpstreamConn,
+    pub conn: Box<UpstreamConn>,
     pub idle: Option<Duration>,
 }
 
@@ -515,7 +515,7 @@ async fn attempt(
     plan: &ProxyPlan,
     ex: &mut Exchange,
     body: &mut RequestBody<'_>,
-    mut conn: UpstreamConn,
+    mut conn: Box<UpstreamConn>,
     upgrade: bool,
     interim: &mut Interim<'_>,
 ) -> Result<Response, Failed> {
@@ -832,11 +832,11 @@ pub(crate) async fn dial(
     upstreams: &Upstreams,
     id: OriginId,
     timeout: Duration,
-) -> Result<UpstreamConn, ProxyError> {
+) -> Result<Box<UpstreamConn>, ProxyError> {
     let io = tokio::time::timeout(timeout, connect(core, upstreams, id))
         .await
         .map_err(|_| ProxyError::DialTimeout)??;
-    Ok(UpstreamConn {
+    Ok(Box::new(UpstreamConn {
         io,
         buf: BytesMut::new(),
         origin: id,
@@ -844,7 +844,7 @@ pub(crate) async fn dial(
         busy: None,
         idle_since: Instant::now(),
         watch: Deadline::default(),
-    })
+    }))
 }
 
 async fn connect(
