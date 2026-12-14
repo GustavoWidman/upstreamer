@@ -678,6 +678,7 @@ impl Core {
     fn release_unused(&self) {
         let released = self.bufs.trim()
             + crate::net::trim_pools()
+            + crate::net::quic::trim_held()
             + self.exchanges.trim()
             + self.requests.trim()
             + self.h3_requests.trim()

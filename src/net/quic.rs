@@ -26,7 +26,9 @@
 //! a tenth of what one segmentation-offload send can. [`CoreSocket`] holds such a full send
 //! and joins the ones that follow it to the same peer, then sends them as one: when the next
 //! one does not fit or is not full, or when the core is about to wait for events
-//! ([`send_held`]), so nothing waits longer than the work already queued on the core.
+//! ([`send_held`]), so nothing waits longer than the work already queued on the core. Each
+//! peer's sends are held apart, so the connections a core serves in turn do not cut each
+//! other's sends short.
 //!
 //! The kernel gives each datagram to one core's socket by the addresses it travels between.
 //! When a client's address changes (a NAT that forgets its mapping, a phone that moves from
@@ -36,6 +38,7 @@
 //! that core's socket, which hands it to quinn as if it had read it: the connection migrates
 //! as RFC 9000 section 9 describes, wherever its datagrams land.
 
+use crate::spare::Spare;
 use quinn::udp::{BATCH_SIZE, EcnCodepoint, RecvMeta, Transmit, UdpSocketState};
 use quinn::{
     AsyncTimer, AsyncUdpSocket, ConnectionId, ConnectionIdGenerator, Runtime, TokioRuntime,
@@ -70,9 +73,15 @@ const QUINN_SEGMENTS: usize = 10;
 /// packet of the largest size, less the UDP header, so that IPv4 takes it as well.
 const HELD_BYTES: usize = u16::MAX as usize - 40 - 8;
 
+/// The most peers a socket holds sends for at once. A burst to one more goes out as it is.
+const HELD_PEERS: usize = 32;
+
 thread_local! {
     /// The sockets of this thread that hold datagrams, for [`send_held`].
     static HOLDERS: RefCell<Vec<Arc<CoreSocket>>> = const { RefCell::new(Vec::new()) };
+    /// Buffers for held sends, kept for the next ones. The core's tick trims them
+    /// ([`trim_held`]).
+    static BUFFERS: RefCell<Spare<Vec<u8>>> = const { RefCell::new(Spare::new()) };
     /// Whether the thread's runtime calls [`send_held`] before it waits for events. A socket
     /// holds nothing on a thread that does not.
     static SENDS_HELD: Cell<bool> = const { Cell::new(false) };
@@ -86,11 +95,19 @@ pub(crate) fn send_held() {
         holders.retain(|socket| {
             let mut held = socket.held.lock().expect("no holder of the lock panics");
             // A socket that is full keeps what it holds for the next send or the next wait.
-            let keep = socket.release(&mut held).is_err();
+            while !held.is_empty() && socket.release(&mut held, 0).is_ok() {}
+            let keep = !held.is_empty();
             socket.listed.store(keep, Ordering::Relaxed);
             keep
         });
     });
+}
+
+/// Frees the buffers of held sends that no send took since the last trim. Returns how many.
+pub(crate) fn trim_held() -> usize {
+    BUFFERS
+        .try_with(|buffers| buffers.borrow_mut().trim_with(drop))
+        .unwrap_or(0)
 }
 
 /// quinn's tokio runtime, with quinn's tasks started in the calling core's `LocalSet` and
@@ -343,8 +360,8 @@ struct CoreSocket {
     /// Any larger receive restores the full batch on the next call.
     isolated: AtomicBool,
     steer: Option<Steer>,
-    /// Datagrams quinn handed over that are not sent yet.
-    held: Mutex<Held>,
+    /// Datagrams quinn handed over that are not sent yet, a send per peer.
+    held: Mutex<Vec<Held>>,
     /// The socket itself, for the thread's list of sockets that hold datagrams.
     me: Weak<CoreSocket>,
     /// Whether the socket is on that list.
@@ -353,11 +370,11 @@ struct CoreSocket {
 
 /// Datagrams to one peer, all of one size but the last, sent as one with segmentation
 /// offload.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Held {
     bytes: Vec<u8>,
     segment: usize,
-    destination: Option<SocketAddr>,
+    destination: SocketAddr,
     src_ip: Option<IpAddr>,
     ecn: Option<EcnCodepoint>,
 }
@@ -372,7 +389,7 @@ impl Held {
             None => size <= self.segment,
         };
         fits_size
-            && self.destination == Some(transmit.destination)
+            && self.destination == transmit.destination
             && self.src_ip == transmit.src_ip
             && self.ecn == transmit.ecn
             && self.bytes.len().is_multiple_of(self.segment)
@@ -386,14 +403,19 @@ impl Held {
         after <= HELD_BYTES && after.div_ceil(self.segment) <= max_segments
     }
 
-    fn start(&mut self, transmit: &Transmit) {
-        self.bytes.clear();
-        self.bytes.reserve(HELD_BYTES);
-        self.segment = transmit.segment_size.unwrap_or(transmit.contents.len());
-        self.append(transmit.contents);
-        self.destination = Some(transmit.destination);
-        self.src_ip = transmit.src_ip;
-        self.ecn = transmit.ecn;
+    fn new(transmit: &Transmit) -> Held {
+        let bytes = BUFFERS
+            .with_borrow_mut(Spare::pop)
+            .unwrap_or_else(|| Vec::with_capacity(HELD_BYTES));
+        let mut held = Held {
+            bytes,
+            segment: transmit.segment_size.unwrap_or(transmit.contents.len()),
+            destination: transmit.destination,
+            src_ip: transmit.src_ip,
+            ecn: transmit.ecn,
+        };
+        held.append(transmit.contents);
+        held
     }
 
     /// Copies `contents` in after what is held, a datagram at a time: copies of that size
@@ -407,7 +429,7 @@ impl Held {
 
     fn transmit(&self) -> Transmit<'_> {
         Transmit {
-            destination: self.destination.expect("only a held send is sent"),
+            destination: self.destination,
             ecn: self.ecn,
             contents: &self.bytes,
             segment_size: (self.bytes.len() > self.segment).then_some(self.segment),
@@ -469,20 +491,19 @@ impl CoreSocket {
         sent
     }
 
-    /// Sends what `held` holds. A full socket keeps it held, and quinn's next send waits
+    /// Sends the held send `at`. A full socket keeps it held, and quinn's next send waits
     /// for room first.
-    fn release(&self, held: &mut Held) -> io::Result<()> {
-        if held.bytes.is_empty() {
-            return Ok(());
-        }
-        self.send(&held.transmit())?;
-        held.bytes.clear();
+    fn release(&self, held: &mut Vec<Held>, at: usize) -> io::Result<()> {
+        self.send(&held[at].transmit())?;
+        let mut bytes = held.swap_remove(at).bytes;
+        bytes.clear();
+        BUFFERS.with_borrow_mut(|buffers| buffers.push(bytes));
         Ok(())
     }
 
     /// Holds `transmit`, the first of a send, and lists the socket for [`send_held`].
-    fn hold(&self, held: &mut Held, transmit: &Transmit) {
-        held.start(transmit);
+    fn hold(&self, held: &mut Vec<Held>, transmit: &Transmit) {
+        held.push(Held::new(transmit));
         if !self.listed.swap(true, Ordering::Relaxed)
             && let Some(me) = self.me.upgrade()
         {
@@ -516,19 +537,27 @@ impl AsyncUdpSocket for CoreSocket {
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
         let max_segments = self.max_segments();
         let mut held = self.held.lock().expect("no holder of the lock panics");
-        if !held.bytes.is_empty() {
-            if held.takes(transmit, max_segments) {
-                held.append(transmit.contents);
-                if is_burst(transmit) && held.has_room_after(transmit, max_segments) {
+        let peer = held
+            .iter()
+            .position(|held| held.destination == transmit.destination);
+        if let Some(at) = peer {
+            let to_peer = &mut held[at];
+            if to_peer.takes(transmit, max_segments) {
+                to_peer.append(transmit.contents);
+                if is_burst(transmit) && to_peer.has_room_after(transmit, max_segments) {
                     return Ok(());
                 }
                 // A full socket keeps the datagrams held: they are taken all the same.
-                let _ = self.release(&mut held);
+                let _ = self.release(&mut held, at);
                 return Ok(());
             }
-            self.release(&mut held)?;
+            self.release(&mut held, at)?;
         }
-        if SENDS_HELD.get() && is_burst(transmit) && max_segments >= 2 * QUINN_SEGMENTS {
+        if SENDS_HELD.get()
+            && is_burst(transmit)
+            && max_segments >= 2 * QUINN_SEGMENTS
+            && held.len() < HELD_PEERS
+        {
             self.hold(&mut held, transmit);
             return Ok(());
         }
@@ -1112,19 +1141,34 @@ mod tests {
         send(to[0], 3, 40);
         assert_eq!(arrived(&receivers[0], 13), (30..43).collect::<Vec<_>>());
 
-        // A burst to another peer sends what is held first, then waits itself.
+        // Bursts to two peers in turn are held apart, each in its order.
         send(to[0], QUINN_SEGMENTS, SEGMENT);
         send(to[1], QUINN_SEGMENTS, SEGMENT);
-        assert_eq!(arrived(&receivers[0], 10), (43..53).collect::<Vec<_>>());
+        send(to[0], QUINN_SEGMENTS, SEGMENT);
+        assert!(pending(&receivers[0]) && pending(&receivers[1]));
         send_held();
+        let mut first = (43..53).collect::<Vec<_>>();
+        first.extend(63..73);
+        assert_eq!(arrived(&receivers[0], 20), first);
         assert_eq!(arrived(&receivers[1], 10), (53..63).collect::<Vec<_>>());
+
+        // A short send to a peer ends only that peer's burst.
+        send(to[1], QUINN_SEGMENTS, SEGMENT);
+        send(to[0], QUINN_SEGMENTS, SEGMENT);
+        send(to[1], 2, 30);
+        let mut second = (73..83).collect::<Vec<_>>();
+        second.extend(93..95);
+        assert_eq!(arrived(&receivers[1], 12), second);
+        assert!(pending(&receivers[0]));
+        send_held();
+        assert_eq!(arrived(&receivers[0], 10), (83..93).collect::<Vec<_>>());
 
         // Bursts beyond what one send carries go out as they fill one.
         for _ in 0..7 {
             send(to[0], QUINN_SEGMENTS, SEGMENT);
         }
         send_held();
-        assert_eq!(arrived(&receivers[0], 70), (63..133).collect::<Vec<_>>());
+        assert_eq!(arrived(&receivers[0], 70), (95..165).collect::<Vec<_>>());
         assert!(pending(&receivers[0]) && pending(&receivers[1]));
         SENDS_HELD.set(false);
     }
