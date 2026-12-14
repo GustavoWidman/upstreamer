@@ -1065,14 +1065,21 @@ pub(crate) fn allowed_cpus() -> Vec<usize> {
     (0..n).collect()
 }
 
-/// Refreshes the core's clock every second, writes the access log lines buffered since, and
-/// publishes the core's metrics while its snapshot collects them.
+/// Refreshes the core's clock every second, writes the access log lines buffered since,
+/// publishes the core's metrics while its snapshot collects them, and hands the allocator's
+/// emptied pages back to the system.
 async fn tick(core: Rc<Core>) {
     let mut every = tokio::time::interval(Duration::from_secs(1));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         every.tick().await;
         core.clock.tick();
+        // mimalloc gives a page back a second after it emptied, but only from a later call into
+        // the allocator. A core that has gone quiet, such as one holding nothing but idle
+        // keep-alive connections after a burst of handshakes, makes no later call, and the
+        // pages the burst freed stay resident.
+        // SAFETY: `mi_collect` only frees and purges this thread's allocator state.
+        unsafe { libmimalloc_sys::mi_collect(false) };
         core.access.flush();
         let dropped = core.access.take_dropped();
         if dropped > 0 {
