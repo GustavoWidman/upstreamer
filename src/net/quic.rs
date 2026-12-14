@@ -13,6 +13,13 @@
 //! short already says the queue is empty, [`CoreSocket`] gives up the socket's readiness
 //! there, and the receive after it waits on the reactor.
 //!
+//! The reactor watches the socket for reading alone. A UDP socket turns writable again each
+//! time the kernel frees a datagram it sent, right away on loopback and a veth, at the end of
+//! the transmit on a NIC: watched for writing too, every response would end the reactor's
+//! next wait at once, on an event no task waits for. A send goes straight to the socket, and
+//! only one that finds it full has the reactor watch it for room, through a descriptor of its
+//! own that goes once the room is there.
+//!
 //! The kernel gives each datagram to one core's socket by the addresses it travels between.
 //! When a client's address changes (a NAT that forgets its mapping, a phone that moves from
 //! Wi-Fi to its mobile network), a connection's datagrams start to arrive at another core,
@@ -39,6 +46,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll, Waker, ready};
 use std::time::{Duration, Instant};
 use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
 
 /// Whether a receive that returns fewer datagrams than it had room for has emptied the
 /// socket's queue. True of `recvmmsg`, which quinn-udp calls on Linux; on other systems its
@@ -278,10 +286,9 @@ impl Runtime for CoreRuntime {
 }
 
 /// A core's UDP socket, as quinn uses it: the endpoint reads it, and each connection sends
-/// on it through a [`Sender`] of its own. Only for a current-thread runtime: [`drained`]
-/// relies on the reactor reporting no event while a task runs.
-///
-/// [`drained`]: CoreSocket::drained
+/// on it through a [`Sender`] of its own. Only for a current-thread runtime: a receive that
+/// empties the queue gives up the socket's readiness, which relies on the reactor reporting
+/// no event while a task runs.
 #[derive(Debug)]
 pub(crate) struct CoreSocket {
     io: Arc<SocketIo>,
@@ -291,10 +298,11 @@ pub(crate) struct CoreSocket {
     steer: Option<Steer>,
 }
 
-/// The socket itself, shared by its reader and its senders.
+/// The socket itself, shared by its reader and its senders, registered with the reactor for
+/// reading alone.
 #[derive(Debug)]
 pub(crate) struct SocketIo {
-    io: tokio::net::UdpSocket,
+    io: AsyncFd<std::net::UdpSocket>,
     state: UdpSocketState,
 }
 
@@ -321,9 +329,10 @@ impl CoreSocket {
             }
             None => None,
         };
+        socket.set_nonblocking(true)?;
         let io = SocketIo {
             state: UdpSocketState::new((&socket).into())?,
-            io: tokio::net::UdpSocket::from_std(socket)?,
+            io: registered(socket, Interest::READABLE)?,
         };
         Ok(Self {
             io: Arc::new(io),
@@ -338,18 +347,6 @@ impl CoreSocket {
         } else {
             BATCH_SIZE
         }
-    }
-
-    /// Gives up the socket's read readiness after a receive that emptied its queue. The
-    /// reactor is edge-triggered and turns only between tasks, so the readiness given up is
-    /// the one this receive used, and a datagram that arrives from here on raises it again.
-    ///
-    /// An error also ends a batch short: the kernel keeps it for the next receive, which the
-    /// next datagram brings about.
-    fn drained(&self) {
-        let _ = self.io.io.try_io(Interest::READABLE, || {
-            Err::<(), _>(io::ErrorKind::WouldBlock.into())
-        });
     }
 }
 
@@ -379,27 +376,33 @@ impl AsyncUdpSocket for CoreSocket {
             }
         }
         loop {
-            if self.io.io.poll_recv_ready(cx)?.is_pending() {
+            let Poll::Ready(readable) = self.io.io.poll_read_ready(cx)? else {
                 // Nothing on the socket: the task waits for another core's datagram as well.
                 return match inbox.map(|inbox| inbox.take(bufs, meta, Some(cx.waker()))) {
                     Some(taken @ 1..) => Poll::Ready(Ok(taken)),
                     _ => Poll::Pending,
                 };
-            }
+            };
+            let mut readable = readable;
             let room = bufs.len().min(self.batch_size());
-            let io = &self.io;
-            let received = io.io.try_io(Interest::READABLE, || {
-                io.state.recv((&io.io).into(), &mut bufs[..room], meta)
-            });
-            let Ok(received) = received else {
+            let state = &self.io.state;
+            let received = readable
+                .try_io(|socket| state.recv(socket.get_ref().into(), &mut bufs[..room], meta));
+            let Ok(Ok(received)) = received else {
                 continue;
             };
             if SHORT_BATCH_EMPTIES_QUEUE {
                 self.isolated.store(received == 1, Ordering::Relaxed);
+                // The reactor is edge-triggered and turns only between tasks, so the
+                // readiness given up is the one this receive used, and a datagram that
+                // arrives from here on raises it again. An error also ends a batch short:
+                // the kernel keeps it for the next receive, which the next datagram brings
+                // about.
                 if received < room {
-                    self.drained();
+                    readable.clear_ready();
                 }
             }
+            drop(readable);
             let ours = match &self.steer {
                 Some(steer) => steer.sort(bufs, meta, received),
                 None => received,
@@ -412,7 +415,7 @@ impl AsyncUdpSocket for CoreSocket {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.io.io.local_addr()
+        self.io.io.get_ref().local_addr()
     }
 
     fn may_fragment(&self) -> bool {
@@ -441,11 +444,22 @@ impl Drop for CoreSocket {
     }
 }
 
-/// One connection's sends on its core's socket. quinn hands it every transmit, so a send to
-/// a writable socket builds no future: only one that finds the socket full waits for room.
+/// `socket`, registered with the reactor for `interest` alone.
+fn registered(
+    socket: std::net::UdpSocket,
+    interest: Interest,
+) -> io::Result<AsyncFd<std::net::UdpSocket>> {
+    // SAFETY: the `AsyncFd` owns `socket`, whose descriptor stays open and the same until
+    // the `AsyncFd` is dropped.
+    Ok(unsafe { AsyncFd::register_with_interest(socket, interest) }?)
+}
+
+/// One connection's sends on its core's socket. A send goes straight to the socket: only one
+/// that finds it full registers a descriptor of the socket with the reactor, for writing, and
+/// waits on it for room.
 struct Sender {
     io: Arc<SocketIo>,
-    wait: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>>>,
+    wait: Option<AsyncFd<std::net::UdpSocket>>,
 }
 
 impl UdpSender for Sender {
@@ -456,20 +470,17 @@ impl UdpSender for Sender {
     ) -> Poll<io::Result<()>> {
         let this = &mut *self;
         loop {
-            if let Some(wait) = &mut this.wait {
-                let writable = ready!(wait.as_mut().poll(cx));
+            if let Some(wait) = &this.wait {
+                drop(ready!(wait.poll_write_ready(cx))?);
                 this.wait = None;
-                writable?;
             }
             let io = &this.io;
             // quinn-udp reports only a full socket; any other failure drops the datagram,
             // as a lossy path would.
-            match io.io.try_io(Interest::WRITABLE, || {
-                io.state.try_send((&io.io).into(), transmit)
-            }) {
+            match io.state.try_send(io.io.get_ref().into(), transmit) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let io = io.clone();
-                    this.wait = Some(Box::pin(async move { io.io.writable().await }));
+                    let socket = io.io.get_ref().try_clone()?;
+                    this.wait = Some(registered(socket, Interest::WRITABLE)?);
                 }
                 sent => return Poll::Ready(sent),
             }
@@ -652,13 +663,13 @@ mod tests {
             }
             let mut received = 0;
             while received < burst {
-                socket.io.io.readable().await.unwrap();
+                drop(socket.io.io.readable().await.unwrap());
                 let room = socket.batch_size();
                 let Poll::Ready((filled, datagrams)) = batch(&mut socket, &mut cx) else {
                     continue;
                 };
                 received += datagrams.len();
-                let readable = socket.io.io.try_io(Interest::READABLE, || Ok(())).is_ok();
+                let readable = socket.io.io.try_io(Interest::READABLE, |_| Ok(())).is_ok();
                 assert_eq!(readable, filled == room, "a burst of {burst}");
                 if filled == 1 {
                     assert!(socket.batch_size() < BATCH_SIZE);
@@ -666,7 +677,7 @@ mod tests {
                     assert_eq!(socket.batch_size(), BATCH_SIZE);
                 }
             }
-            if socket.io.io.try_io(Interest::READABLE, || Ok(())).is_ok() {
+            if socket.io.io.try_io(Interest::READABLE, |_| Ok(())).is_ok() {
                 assert!(
                     batch(&mut socket, &mut cx).is_pending(),
                     "the queue is empty"
