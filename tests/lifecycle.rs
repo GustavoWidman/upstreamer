@@ -725,7 +725,7 @@ fn fifty_reloads_under_mixed_h1_h2_h3_load_fail_no_request() {
                 let outcome = async {
                     let mut h3 = H3::connect(tls, HOST).await?;
                     let reply = h3.get(path(n)).await;
-                    h3.endpoint.close(quinn::VarInt::from_u32(0), b"");
+                    h3.endpoint.close(quinn_client::VarInt::from_u32(0), b"");
                     reply
                 }
                 .await;

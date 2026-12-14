@@ -62,7 +62,7 @@ fn transfer_origin(blob: Arc<Vec<u8>>) -> Origin {
 #[derive(Clone)]
 struct H3 {
     send: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
-    _endpoint: quinn::Endpoint,
+    _endpoint: quinn_client::Endpoint,
     authority: String,
 }
 
@@ -294,15 +294,15 @@ impl Nat {
 
 /// A QUIC connection with ALPN h3 to `addr`, from a UDP socket of its own, that accepts any
 /// certificate.
-async fn quic(addr: SocketAddr) -> (quinn::Endpoint, quinn::Connection) {
-    quic_with(addr, quinn::TransportConfig::default()).await
+async fn quic(addr: SocketAddr) -> (quinn_client::Endpoint, quinn_client::Connection) {
+    quic_with(addr, quinn_client::TransportConfig::default()).await
 }
 
 /// [`quic`] with the client's transport settings.
 async fn quic_with(
     addr: SocketAddr,
-    transport: quinn::TransportConfig,
-) -> (quinn::Endpoint, quinn::Connection) {
+    transport: quinn_client::TransportConfig,
+) -> (quinn_client::Endpoint, quinn_client::Connection) {
     let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
     ))
@@ -312,10 +312,10 @@ async fn quic_with(
     .with_custom_certificate_verifier(Arc::new(AnyCert))
     .with_no_client_auth();
     crypto.alpn_protocols = vec![b"h3".to_vec()];
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
-    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
+    let crypto = quinn_client::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
+    let mut config = quinn_client::ClientConfig::new(Arc::new(crypto));
     config.transport_config(Arc::new(transport));
-    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut endpoint = quinn_client::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
     endpoint.set_default_client_config(config);
     let quic = endpoint.connect(addr, HOST).unwrap().await.unwrap();
     (endpoint, quic)
@@ -364,7 +364,7 @@ fn get_section(authority: &str, ages: usize) -> Vec<u8> {
 
 /// What the proxy did with a request stream that carried `request` and ended: the bytes of
 /// its response, or the code it reset the response with.
-async fn raw_outcome(quic: &quinn::Connection, request: &[u8]) -> Result<Vec<u8>, u64> {
+async fn raw_outcome(quic: &quinn_client::Connection, request: &[u8]) -> Result<Vec<u8>, u64> {
     let (mut send, mut recv) = quic.open_bi().await.unwrap();
     send.write_all(request).await.unwrap();
     let _ = send.finish();
@@ -373,13 +373,15 @@ async fn raw_outcome(quic: &quinn::Connection, request: &[u8]) -> Result<Vec<u8>
         .expect("answered or reset");
     match read {
         Ok(bytes) => Ok(bytes),
-        Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(code))) => Err(code.into_inner()),
+        Err(quinn_client::ReadToEndError::Read(quinn_client::ReadError::Reset(code))) => {
+            Err(code.into_inner())
+        }
         Err(e) => panic!("neither answered nor reset: {e}"),
     }
 }
 
 /// Resolves once the proxy's GOAWAY frame has arrived on its control stream.
-async fn goaway(quic: &quinn::Connection) {
+async fn goaway(quic: &quinn_client::Connection) {
     loop {
         let mut stream = quic.accept_uni().await.unwrap();
         let mut bytes = Vec::new();
@@ -426,7 +428,7 @@ async fn closed_after(addr: SocketAddr, streams: &[&[u8]], end: bool) -> u64 {
         .await
         .expect("the proxy closes the connection");
     match closed {
-        quinn::ConnectionError::ApplicationClosed(close) => close.error_code.into_inner(),
+        quinn_client::ConnectionError::ApplicationClosed(close) => close.error_code.into_inner(),
         other => panic!("closed otherwise: {other}"),
     }
 }
@@ -655,7 +657,7 @@ fn each_address_of_an_http3_site_advertises_its_own_port() {
 }
 
 /// Read the server's control and QPACK streams even with a small receive window.
-fn read_critical_streams(quic: &quinn::Connection) {
+fn read_critical_streams(quic: &quinn_client::Connection) {
     let peer = quic.clone();
     tokio::spawn(async move {
         while let Ok(mut uni) = peer.accept_uni().await {
@@ -675,7 +677,7 @@ async fn a_buffered_response_across_stream_windows() {
     let (_proxy, port) = h3_proxy(json!([{ "proxy": origin.url() }]));
     let request = frame(0x01, &get_section(HOST, 0));
     for window in [8u32, 64, 4096] {
-        let mut transport = quinn::TransportConfig::default();
+        let mut transport = quinn_client::TransportConfig::default();
         transport.stream_receive_window(window.into());
         let (_endpoint, quic) = quic_with(port.addr, transport).await;
         read_critical_streams(&quic);
@@ -880,7 +882,7 @@ async fn a_frame_cut_inside_its_fields_or_on_the_wrong_stream_closes_with_its_co
         .await
         .expect("the proxy closes the connection");
     assert!(
-        matches!(&closed, quinn::ConnectionError::ApplicationClosed(c)
+        matches!(&closed, quinn_client::ConnectionError::ApplicationClosed(c)
             if c.error_code.into_inner() == Code::H3_FRAME_UNEXPECTED.value()),
         "a CANCEL_PUSH on a request stream: {closed}"
     );
@@ -1001,7 +1003,7 @@ async fn a_data_frame_cut_short_by_the_end_of_the_stream_closes_with_h3_frame_er
         .await
         .expect("the proxy closes the connection");
     assert!(
-        matches!(&closed, quinn::ConnectionError::ApplicationClosed(c)
+        matches!(&closed, quinn_client::ConnectionError::ApplicationClosed(c)
             if u64::from(c.error_code) == 0x106),
         "closed with H3_FRAME_ERROR (RFC 9114 section 7.1): {closed}"
     );
@@ -1096,7 +1098,7 @@ async fn a_frame_after_the_trailers_closes_with_h3_frame_unexpected() {
             .await
             .expect("the proxy closes the connection");
         assert!(
-            matches!(&closed, quinn::ConnectionError::ApplicationClosed(c)
+            matches!(&closed, quinn_client::ConnectionError::ApplicationClosed(c)
                 if u64::from(c.error_code) == 0x105),
             "{what} after the trailers: {closed}"
         );
@@ -1351,7 +1353,7 @@ async fn a_packet_of_a_connection_the_proxy_closed_draws_a_stateless_reset() {
         .await
         .expect("the reset ends the connection");
     assert!(
-        matches!(closed, quinn::ConnectionError::Reset),
+        matches!(closed, quinn_client::ConnectionError::Reset),
         "closed by a stateless reset: {closed}"
     );
 }
@@ -1655,7 +1657,7 @@ async fn a_head_of_many_thousand_fields_is_refused_and_the_proxy_goes_on() {
 
 /// Writes `total` bytes of zeros on `send` and returns how many it took before the proxy
 /// stopped the stream or the connection, or before 10 seconds went by.
-async fn pour(send: &mut quinn::SendStream, total: usize) -> usize {
+async fn pour(send: &mut quinn_client::SendStream, total: usize) -> usize {
     let chunk = vec![0u8; 1 << 20];
     let mut sent = 0;
     let _ = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1819,7 +1821,7 @@ async fn a_long_unknown_frame_on_the_control_stream_is_skipped_unbuffered() {
         .await
         .expect("closed");
     assert!(
-        matches!(&closed, quinn::ConnectionError::ApplicationClosed(close) if close.error_code == 0x105u32.into()),
+        matches!(&closed, quinn_client::ConnectionError::ApplicationClosed(close) if close.error_code == 0x105u32.into()),
         "a second SETTINGS closes with H3_FRAME_UNEXPECTED: {closed}"
     );
 }
@@ -1877,7 +1879,7 @@ async fn a_long_unknown_frame_on_a_request_stream_is_skipped_unbuffered() {
 }
 
 /// Whether a GET on a new stream of `quic` is answered 200.
-async fn served(quic: &quinn::Connection, port: &Reserved) -> bool {
+async fn served(quic: &quinn_client::Connection, port: &Reserved) -> bool {
     let (mut send, mut recv) = quic.open_bi().await.unwrap();
     let authority = format!("{HOST}:{}", port.addr.port());
     send.write_all(&frame(0x01, &get_section(&authority, 0)))
@@ -2024,7 +2026,7 @@ async fn a_head_answered_408_is_released_while_the_client_holds_the_408_back() {
     );
     // Each stream the client opens grants 8 bytes until the client reads it, short of any
     // HEADERS frame. The proxy's control and QPACK streams are read as they come.
-    let mut transport = quinn::TransportConfig::default();
+    let mut transport = quinn_client::TransportConfig::default();
     transport.stream_receive_window(8u32.into());
     let (_endpoint, quic) = quic_with(port.addr, transport).await;
     read_critical_streams(&quic);

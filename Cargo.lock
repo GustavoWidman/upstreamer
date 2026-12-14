@@ -550,7 +550,7 @@ dependencies = [
  "bytes",
  "futures-util",
  "h3",
- "quinn",
+ "quinn 0.11.12",
  "tokio-util",
 ]
 
@@ -915,8 +915,27 @@ dependencies = [
  "cfg_aliases",
  "futures-io",
  "pin-project-lite",
- "quinn-proto",
- "quinn-udp",
+ "quinn-proto 0.11.19",
+ "quinn-udp 0.5.16",
+ "rustc-hash",
+ "rustls",
+ "socket2",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "web-time",
+]
+
+[[package]]
+name = "quinn"
+version = "0.12.0"
+source = "git+https://github.com/quinn-rs/quinn?rev=d20d5fbe3b335d77533d07fc5aa62fba0369c62d#d20d5fbe3b335d77533d07fc5aa62fba0369c62d"
+dependencies = [
+ "bytes",
+ "cfg_aliases",
+ "pin-project-lite",
+ "quinn-proto 0.12.0",
+ "quinn-udp 0.6.3",
  "rustc-hash",
  "rustls",
  "socket2",
@@ -929,7 +948,8 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.19"
-source = "git+https://github.com/quinn-rs/quinn?rev=71e4f567f7c52c4671d59fbd8efc68fb2b9d2030#71e4f567f7c52c4671d59fbd8efc68fb2b9d2030"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -938,6 +958,27 @@ dependencies = [
  "rand",
  "rand_pcg",
  "ring",
+ "rustc-hash",
+ "rustls",
+ "rustls-pki-types",
+ "slab",
+ "thiserror",
+ "tinyvec",
+ "tracing",
+ "web-time",
+]
+
+[[package]]
+name = "quinn-proto"
+version = "0.12.0"
+source = "git+https://github.com/quinn-rs/quinn?rev=d20d5fbe3b335d77533d07fc5aa62fba0369c62d#d20d5fbe3b335d77533d07fc5aa62fba0369c62d"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "getrandom 0.4.3",
+ "lru-slab",
+ "rand",
+ "rand_pcg",
  "rustc-hash",
  "rustls",
  "rustls-pki-types",
@@ -960,6 +1001,18 @@ dependencies = [
  "socket2",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "quinn-udp"
+version = "0.6.3"
+source = "git+https://github.com/quinn-rs/quinn?rev=d20d5fbe3b335d77533d07fc5aa62fba0369c62d#d20d5fbe3b335d77533d07fc5aa62fba0369c62d"
+dependencies = [
+ "cfg_aliases",
+ "libc",
+ "socket2",
+ "tracing",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1524,8 +1577,9 @@ dependencies = [
  "memchr",
  "mimalloc",
  "proptest",
- "quinn",
- "quinn-proto",
+ "quinn 0.11.12",
+ "quinn 0.12.0",
+ "quinn-proto 0.12.0",
  "rcgen",
  "regex-automata",
  "rustc-hash",

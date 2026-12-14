@@ -24,7 +24,7 @@
 use quinn::udp::{BATCH_SIZE, RecvMeta, Transmit, UdpSocketState};
 use quinn::{
     AsyncTimer, AsyncUdpSocket, ConnectionId, ConnectionIdGenerator, Runtime, TokioRuntime,
-    UdpPoller,
+    UdpSender,
 };
 use quinn_proto::InvalidCid;
 use std::collections::{HashMap, VecDeque};
@@ -91,8 +91,8 @@ impl ConnectionIdGenerator for CoreCids {
         ConnectionId::new(&cid)
     }
 
-    fn validate(&self, cid: &ConnectionId) -> Result<(), InvalidCid> {
-        match cid_core(cid) {
+    fn validate(&self, cid: ConnectionId) -> Result<(), InvalidCid> {
+        match cid_core(&cid) {
             Some(core) if core == self.core => Ok(()),
             _ => Err(InvalidCid),
         }
@@ -212,11 +212,9 @@ impl Steer {
             return false;
         };
         drop(inboxes);
-        let meta = RecvMeta {
-            len: datagram.len(),
-            stride: datagram.len(),
-            ..*meta
-        };
+        let mut meta = *meta;
+        meta.len = datagram.len();
+        meta.stride = datagram.len();
         inbox.push(meta, datagram);
         true
     }
@@ -270,8 +268,8 @@ impl Runtime for CoreRuntime {
         tokio::task::spawn_local(future);
     }
 
-    fn wrap_udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-        Ok(Arc::new(CoreSocket::new(socket, self.core)?))
+    fn wrap_udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<Box<dyn AsyncUdpSocket>> {
+        Ok(Box::new(CoreSocket::new(socket, self.core)?))
     }
 
     fn now(&self) -> Instant {
@@ -279,22 +277,35 @@ impl Runtime for CoreRuntime {
     }
 }
 
-/// A core's UDP socket, as quinn uses it. Only for a current-thread runtime: [`drained`]
+/// A core's UDP socket, as quinn uses it: the endpoint reads it, and each connection sends
+/// on it through a [`Sender`] of its own. Only for a current-thread runtime: [`drained`]
 /// relies on the reactor reporting no event while a task runs.
 ///
 /// [`drained`]: CoreSocket::drained
 #[derive(Debug)]
-struct CoreSocket {
-    io: tokio::net::UdpSocket,
-    state: UdpSocketState,
+pub(crate) struct CoreSocket {
+    io: Arc<SocketIo>,
     /// After an isolated datagram, prepare fewer message headers for recvmmsg.
     /// Any larger receive restores the full batch on the next call.
     isolated: AtomicBool,
     steer: Option<Steer>,
 }
 
+/// The socket itself, shared by its reader and its senders.
+#[derive(Debug)]
+pub(crate) struct SocketIo {
+    io: tokio::net::UdpSocket,
+    state: UdpSocketState,
+}
+
 impl CoreSocket {
-    fn new(socket: std::net::UdpSocket, core: Option<u8>) -> io::Result<Self> {
+    /// quinn's hold on the socket: gone once its endpoint and every connection that sends
+    /// on it are, which is when nothing in this process reads or writes the socket any more.
+    pub fn hold(&self) -> Weak<SocketIo> {
+        Arc::downgrade(&self.io)
+    }
+
+    pub fn new(socket: std::net::UdpSocket, core: Option<u8>) -> io::Result<Self> {
         let steer = match core {
             Some(core) => {
                 let local = socket.local_addr()?;
@@ -310,9 +321,12 @@ impl CoreSocket {
             }
             None => None,
         };
-        Ok(Self {
+        let io = SocketIo {
             state: UdpSocketState::new((&socket).into())?,
             io: tokio::net::UdpSocket::from_std(socket)?,
+        };
+        Ok(Self {
+            io: Arc::new(io),
             isolated: AtomicBool::new(false),
             steer,
         })
@@ -333,28 +347,22 @@ impl CoreSocket {
     /// An error also ends a batch short: the kernel keeps it for the next receive, which the
     /// next datagram brings about.
     fn drained(&self) {
-        let _ = self.io.try_io(Interest::READABLE, || {
+        let _ = self.io.io.try_io(Interest::READABLE, || {
             Err::<(), _>(io::ErrorKind::WouldBlock.into())
         });
     }
 }
 
 impl AsyncUdpSocket for CoreSocket {
-    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn UdpPoller>> {
-        Box::pin(Writable {
-            socket: self,
+    fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+        Box::pin(Sender {
+            io: self.io.clone(),
             wait: None,
         })
     }
 
-    fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        self.io.try_io(Interest::WRITABLE, || {
-            self.state.send((&self.io).into(), transmit)
-        })
-    }
-
     fn poll_recv(
-        &self,
+        &mut self,
         cx: &mut Context,
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
@@ -371,7 +379,7 @@ impl AsyncUdpSocket for CoreSocket {
             }
         }
         loop {
-            if self.io.poll_recv_ready(cx)?.is_pending() {
+            if self.io.io.poll_recv_ready(cx)?.is_pending() {
                 // Nothing on the socket: the task waits for another core's datagram as well.
                 return match inbox.map(|inbox| inbox.take(bufs, meta, Some(cx.waker()))) {
                     Some(taken @ 1..) => Poll::Ready(Ok(taken)),
@@ -379,8 +387,9 @@ impl AsyncUdpSocket for CoreSocket {
                 };
             }
             let room = bufs.len().min(self.batch_size());
-            let received = self.io.try_io(Interest::READABLE, || {
-                self.state.recv((&self.io).into(), &mut bufs[..room], meta)
+            let io = &self.io;
+            let received = io.io.try_io(Interest::READABLE, || {
+                io.state.recv((&io.io).into(), &mut bufs[..room], meta)
             });
             let Ok(received) = received else {
                 continue;
@@ -403,19 +412,15 @@ impl AsyncUdpSocket for CoreSocket {
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.io.local_addr()
+        self.io.io.local_addr()
     }
 
     fn may_fragment(&self) -> bool {
-        self.state.may_fragment()
-    }
-
-    fn max_transmit_segments(&self) -> usize {
-        self.state.max_gso_segments()
+        self.io.state.may_fragment()
     }
 
     fn max_receive_segments(&self) -> usize {
-        self.state.gro_segments()
+        self.io.state.gro_segments()
     }
 }
 
@@ -436,37 +441,49 @@ impl Drop for CoreSocket {
     }
 }
 
-/// One connection's wait for its core's socket to take a datagram again. quinn asks before
-/// every datagram it sends, so the answer for a writable socket builds no future.
-struct Writable {
-    socket: Arc<CoreSocket>,
+/// One connection's sends on its core's socket. quinn hands it every transmit, so a send to
+/// a writable socket builds no future: only one that finds the socket full waits for room.
+struct Sender {
+    io: Arc<SocketIo>,
     wait: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>>>,
 }
 
-impl UdpPoller for Writable {
-    fn poll_writable(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+impl UdpSender for Sender {
+    fn poll_send(
+        mut self: Pin<&mut Self>,
+        transmit: &Transmit<'_>,
+        cx: &mut Context,
+    ) -> Poll<io::Result<()>> {
         let this = &mut *self;
-        let wait = match &mut this.wait {
-            Some(wait) => wait,
-            None => {
-                let writable = this.socket.io.try_io(Interest::WRITABLE, || Ok(()));
-                if writable.is_ok() {
-                    return Poll::Ready(Ok(()));
-                }
-                let socket = this.socket.clone();
-                this.wait
-                    .insert(Box::pin(async move { socket.io.writable().await }))
+        loop {
+            if let Some(wait) = &mut this.wait {
+                let writable = ready!(wait.as_mut().poll(cx));
+                this.wait = None;
+                writable?;
             }
-        };
-        let writable = ready!(wait.as_mut().poll(cx));
-        this.wait = None;
-        Poll::Ready(writable)
+            let io = &this.io;
+            // quinn-udp reports only a full socket; any other failure drops the datagram,
+            // as a lossy path would.
+            match io.io.try_io(Interest::WRITABLE, || {
+                io.state.try_send((&io.io).into(), transmit)
+            }) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let io = io.clone();
+                    this.wait = Some(Box::pin(async move { io.io.writable().await }));
+                }
+                sent => return Poll::Ready(sent),
+            }
+        }
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.io.state.max_gso_segments()
     }
 }
 
-impl fmt::Debug for Writable {
+impl fmt::Debug for Sender {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Writable").finish_non_exhaustive()
+        f.debug_struct("Sender").finish_non_exhaustive()
     }
 }
 
@@ -480,16 +497,16 @@ mod tests {
     const ROOM: usize = 2048;
 
     /// A [`CoreSocket`] on loopback and a plain socket that sends to it.
-    fn pair() -> (Arc<CoreSocket>, UdpSocket) {
+    fn pair() -> (CoreSocket, UdpSocket) {
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
         receiver.set_nonblocking(true).unwrap();
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         sender.connect(receiver.local_addr().unwrap()).unwrap();
-        (Arc::new(CoreSocket::new(receiver, None).unwrap()), sender)
+        (CoreSocket::new(receiver, None).unwrap(), sender)
     }
 
     /// The sockets of cores 0 and 1 of one listener, and a plain socket that sends to it.
-    fn cores() -> ([Arc<CoreSocket>; 2], UdpSocket) {
+    fn cores() -> ([CoreSocket; 2], UdpSocket) {
         use crate::net::listen;
         use crate::plan::ListenerKind;
         let any = "127.0.0.1:0".parse().unwrap();
@@ -499,7 +516,7 @@ mod tests {
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         sender.connect(addr).unwrap();
         let sockets = [(first, 0), (second, 1)]
-            .map(|(socket, core)| Arc::new(CoreSocket::new(socket, Some(core)).unwrap()));
+            .map(|(socket, core)| CoreSocket::new(socket, Some(core)).unwrap());
         (sockets, sender)
     }
 
@@ -514,14 +531,14 @@ mod tests {
     /// Reads both cores' sockets as quinn does until `want` datagrams have come. Each comes
     /// with the core whose socket gave it out and the address it is said to come from.
     async fn arrivals(
-        sockets: &[Arc<CoreSocket>; 2],
+        sockets: &mut [CoreSocket; 2],
         want: usize,
     ) -> Vec<(usize, Vec<u8>, SocketAddr)> {
         let mut arrivals = Vec::new();
         let read = std::future::poll_fn(|cx| {
             loop {
                 let before = arrivals.len();
-                for (core, socket) in sockets.iter().enumerate() {
+                for (core, socket) in sockets.iter_mut().enumerate() {
                     let mut space = vec![0u8; BATCH_SIZE * ROOM];
                     let mut meta = [RecvMeta::default(); BATCH_SIZE];
                     let mut bufs: Vec<IoSliceMut<'_>> =
@@ -550,7 +567,7 @@ mod tests {
     }
 
     /// One receive of up to a batch: how many buffers it filled, and the datagrams in them.
-    fn batch(socket: &CoreSocket, cx: &mut Context) -> Poll<(usize, Vec<Vec<u8>>)> {
+    fn batch(socket: &mut CoreSocket, cx: &mut Context) -> Poll<(usize, Vec<Vec<u8>>)> {
         let mut space = vec![0u8; BATCH_SIZE * ROOM];
         let mut meta = [RecvMeta::default(); BATCH_SIZE];
         let mut bufs: Vec<IoSliceMut<'_>> = space.chunks_mut(ROOM).map(IoSliceMut::new).collect();
@@ -567,7 +584,7 @@ mod tests {
 
     /// Reads the socket as quinn does, batch after batch until a receive finds nothing, and
     /// resolves once `want` datagrams have come.
-    async fn receive(socket: &CoreSocket, want: usize) -> Vec<Vec<u8>> {
+    async fn receive(socket: &mut CoreSocket, want: usize) -> Vec<Vec<u8>> {
         let mut datagrams = Vec::new();
         let read = std::future::poll_fn(|cx| {
             loop {
@@ -589,7 +606,7 @@ mod tests {
     /// nobody reads at the time and to one whose reader already waits.
     #[tokio::test]
     async fn datagrams_arrive_after_the_queue_was_emptied() {
-        let (socket, sender) = pair();
+        let (mut socket, sender) = pair();
         let mut sent = 0u32;
         let bursts = [
             1,
@@ -612,9 +629,9 @@ mod tests {
             };
             let got = if round % 2 == 0 {
                 send();
-                receive(&socket, burst).await
+                receive(&mut socket, burst).await
             } else {
-                let (got, ()) = tokio::join!(biased; receive(&socket, burst), async { send() });
+                let (got, ()) = tokio::join!(biased; receive(&mut socket, burst), async { send() });
                 got
             };
             let expected: Vec<Vec<u8>> = (first..sent).map(|n| n.to_be_bytes().to_vec()).collect();
@@ -627,7 +644,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_short_batch_gives_up_the_readiness() {
-        let (socket, sender) = pair();
+        let (mut socket, sender) = pair();
         let mut cx = Context::from_waker(std::task::Waker::noop());
         for burst in [1, BATCH_SIZE - 1, BATCH_SIZE, 2 * BATCH_SIZE + 3] {
             for _ in 0..burst {
@@ -635,13 +652,13 @@ mod tests {
             }
             let mut received = 0;
             while received < burst {
-                socket.io.readable().await.unwrap();
+                socket.io.io.readable().await.unwrap();
                 let room = socket.batch_size();
-                let Poll::Ready((filled, datagrams)) = batch(&socket, &mut cx) else {
+                let Poll::Ready((filled, datagrams)) = batch(&mut socket, &mut cx) else {
                     continue;
                 };
                 received += datagrams.len();
-                let readable = socket.io.try_io(Interest::READABLE, || Ok(())).is_ok();
+                let readable = socket.io.io.try_io(Interest::READABLE, || Ok(())).is_ok();
                 assert_eq!(readable, filled == room, "a burst of {burst}");
                 if filled == 1 {
                     assert!(socket.batch_size() < BATCH_SIZE);
@@ -649,8 +666,11 @@ mod tests {
                     assert_eq!(socket.batch_size(), BATCH_SIZE);
                 }
             }
-            if socket.io.try_io(Interest::READABLE, || Ok(())).is_ok() {
-                assert!(batch(&socket, &mut cx).is_pending(), "the queue is empty");
+            if socket.io.io.try_io(Interest::READABLE, || Ok(())).is_ok() {
+                assert!(
+                    batch(&mut socket, &mut cx).is_pending(),
+                    "the queue is empty"
+                );
             }
         }
     }
@@ -665,13 +685,13 @@ mod tests {
             let cid = ids.generate_cid();
             assert_eq!(cid.len(), CID_LEN);
             assert_eq!(cid_core(&cid), Some(3));
-            assert!(ids.validate(&cid).is_ok());
-            assert!(CoreCids { core: 4 }.validate(&cid).is_err());
+            assert!(ids.validate(cid).is_ok());
+            assert!(CoreCids { core: 4 }.validate(cid).is_err());
             for bit in 0..8 * CID_LEN {
                 let mut other = cid.to_vec();
                 other[bit / 8] ^= 1 << (bit % 8);
                 assert_eq!(cid_core(&other), None, "bit {bit} of {cid}");
-                assert!(ids.validate(&ConnectionId::new(&other)).is_err());
+                assert!(ids.validate(ConnectionId::new(&other)).is_err());
             }
         }
         assert_eq!(cid_core(&[]), None);
@@ -686,7 +706,7 @@ mod tests {
     /// out once, of whichever socket: a long header, an ID no core issued, too few bytes.
     #[tokio::test]
     async fn a_packet_comes_out_of_the_socket_of_its_connections_core() {
-        let (sockets, sender) = cores();
+        let (mut sockets, sender) = cores();
         let from = sender.local_addr().unwrap();
         let mut ids = [CoreCids { core: 0 }, CoreCids { core: 1 }];
         let mut mark = 0u8;
@@ -718,9 +738,10 @@ mod tests {
             };
             let got = if round % 2 == 0 {
                 send();
-                arrivals(&sockets, burst).await
+                arrivals(&mut sockets, burst).await
             } else {
-                let (got, ()) = tokio::join!(biased; arrivals(&sockets, burst), async { send() });
+                let (got, ()) =
+                    tokio::join!(biased; arrivals(&mut sockets, burst), async { send() });
                 got
             };
             assert_eq!(got.len(), burst, "a burst of {burst}");
@@ -840,17 +861,31 @@ mod tests {
         assert_eq!(datagrams(&bufs, &meta, 1), [vec![h]]);
     }
 
-    /// A socket that takes datagrams is writable without a wait, for any number of pollers.
+    /// Every sender of a socket with room sends, and its datagram arrives.
     #[tokio::test]
-    async fn a_socket_with_room_is_writable_at_once() {
-        let (socket, _sender) = pair();
-        let mut pollers = [socket.clone().create_io_poller(), socket.create_io_poller()];
-        for poller in &mut pollers {
-            let writable = std::future::poll_fn(|cx| poller.as_mut().poll_writable(cx));
-            tokio::time::timeout(Duration::from_secs(10), writable)
+    async fn every_sender_of_a_socket_sends() {
+        let (socket, peer) = pair();
+        let to = peer.local_addr().unwrap();
+        let mut senders = [socket.create_sender(), socket.create_sender()];
+        for (n, sender) in senders.iter_mut().enumerate() {
+            let contents = [n as u8; 8];
+            let transmit = Transmit {
+                destination: to,
+                ecn: None,
+                contents: &contents,
+                segment_size: None,
+                src_ip: None,
+            };
+            let sent = std::future::poll_fn(|cx| sender.as_mut().poll_send(&transmit, cx));
+            tokio::time::timeout(Duration::from_secs(10), sent)
                 .await
-                .expect("the socket is writable")
+                .expect("the socket has room")
                 .unwrap();
+            let mut got = [0u8; 16];
+            peer.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            assert_eq!(peer.recv(&mut got).unwrap(), 8);
+            assert_eq!(got[..8], contents);
         }
     }
 }

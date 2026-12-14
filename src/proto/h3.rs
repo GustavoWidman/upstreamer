@@ -615,16 +615,17 @@ mod tests {
     /// An h3 client connection from a UDP socket of its own.
     struct Client {
         send: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
-        endpoint: quinn::Endpoint,
+        endpoint: quinn_client::Endpoint,
     }
 
     impl Client {
         async fn connect(addr: SocketAddr) -> Client {
             let mut crypto = (*tls::client_config(false)).clone();
             crypto.alpn_protocols = vec![b"h3".to_vec()];
-            let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
-            let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-            endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+            let crypto = quinn_client::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
+            let mut endpoint =
+                quinn_client::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(quinn_client::ClientConfig::new(Arc::new(crypto)));
             let quic = endpoint.connect(addr, "h3.test").unwrap().await.unwrap();
             let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(quic))
                 .await

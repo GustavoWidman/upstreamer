@@ -214,7 +214,7 @@ impl H2 {
 /// An HTTP/3 connection on a UDP socket of its own.
 pub struct H3 {
     send: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
-    pub endpoint: quinn::Endpoint,
+    pub endpoint: quinn_client::Endpoint,
     authority: String,
     /// Resolves with the error that ended the connection.
     pub closed: tokio::task::JoinHandle<h3::error::ConnectionError>,
@@ -229,10 +229,10 @@ impl H3 {
             .with_custom_certificate_verifier(Arc::new(AnyCert(provider())))
             .with_no_client_auth();
         crypto.alpn_protocols = vec![b"h3".to_vec()];
-        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
-        let mut endpoint =
-            quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).map_err(|e| e.to_string())?;
-        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(crypto)));
+        let crypto = quinn_client::crypto::rustls::QuicClientConfig::try_from(crypto).unwrap();
+        let mut endpoint = quinn_client::Endpoint::client("127.0.0.1:0".parse().unwrap())
+            .map_err(|e| e.to_string())?;
+        endpoint.set_default_client_config(quinn_client::ClientConfig::new(Arc::new(crypto)));
         let quic = endpoint
             .connect(addr, host)
             .map_err(|e| e.to_string())?

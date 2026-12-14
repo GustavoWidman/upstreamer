@@ -302,20 +302,24 @@ pub(crate) fn quic_endpoint(
     fd: OwnedFd,
     config: quinn::ServerConfig,
     core: usize,
-) -> io::Result<(quinn::Endpoint, Weak<dyn quinn::AsyncUdpSocket>)> {
+) -> io::Result<(quinn::Endpoint, Weak<super::quic::SocketIo>)> {
     // A connection ID has one byte for the core. Past 256 cores the endpoints keep quinn's
     // IDs, and a connection whose client changes address is lost unless its datagrams still
     // reach its core.
     let core = u8::try_from(core).ok();
     let mut endpoint_config = quinn::EndpointConfig::default();
     if let Some(core) = core {
-        endpoint_config.cid_generator(move || Box::new(super::quic::CoreCids { core }));
+        endpoint_config.cid_generator(Arc::new(move || Box::new(super::quic::CoreCids { core })));
     }
     let runtime: Arc<dyn quinn::Runtime> = Arc::new(super::quic::CoreRuntime { core });
-    let socket = runtime.wrap_udp_socket(std::net::UdpSocket::from(fd))?;
-    let io = Arc::downgrade(&socket);
-    let endpoint =
-        quinn::Endpoint::new_with_abstract_socket(endpoint_config, Some(config), socket, runtime)?;
+    let socket = super::quic::CoreSocket::new(std::net::UdpSocket::from(fd), core)?;
+    let io = socket.hold();
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
+        endpoint_config,
+        Some(config),
+        Box::new(socket),
+        runtime,
+    )?;
     Ok((endpoint, io))
 }
 

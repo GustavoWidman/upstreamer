@@ -330,7 +330,7 @@ struct Quic {
     /// Kept to swap its TLS config at reload.
     endpoint: quinn::Endpoint,
     /// quinn's hold on the UDP socket: gone once nothing in this process reads it.
-    io: Weak<dyn quinn::AsyncUdpSocket>,
+    io: Weak<crate::net::quic::SocketIo>,
 }
 
 /// The listeners a core does not serve yet. A process that takes over from another starts
