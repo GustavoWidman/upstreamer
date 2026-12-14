@@ -794,6 +794,7 @@ the two binaries.
 | heap allocations | calls to an allocation entry point: mimalloc's three (the Rust heap) and glibc's (the C code under rustls) | bpftrace uprobes |
 | bytes allocated | the sizes those calls asked for | bpftrace uprobes |
 | syscalls | system calls of every thread, with each call's own count below the table | bpftrace, `raw_syscalls:sys_enter` |
+| anonymous PSS per idle connection | `idle-tls` only: the proxy's anonymous proportional set size with the connections idle, less before they opened, over their count: what the connections add to the PSS `docs/benchmarks.md` reports for 10,000 connections | `Pss_Anon` in `/proc/<pid>/smaps_rollup` |
 | heap held per idle connection | `idle-tls` only: bytes and blocks allocated while connections open and make one request each, and still live once they sit idle | bpftrace uprobes and uretprobes |
 | binary size | the release binary's file size | |
 
@@ -865,7 +866,13 @@ samples from six runs, `large-response-h3` eight from four.
 | `large-response-h3` | 201,098 (2.49%) | 38.6 | 7,274 | 2.58 |
 | `large-upload` | 4,487 (0.12%) | 0.02 | 658 | 13.7 |
 
-`idle-tls` held 3,456 bytes in 7 blocks per connection on every run. HTTP/3
+`idle-tls` held 3,456 bytes in 7 blocks per connection on every run. Its
+anonymous PSS per connection spread 16 bytes (2,466 to 2,482, 0.66%) over
+eight samples on an AMD Ryzen 7 5800U VM: two 4 KiB pages over 500
+connections. The whole PSS is no use as a difference: its file-backed part,
+the binary's and the libraries' pages, is divided among every process that
+maps the same files, and on a host running other copies of the binary it
+moved by megabytes between two readings, more than 500 connections add. HTTP/3
 moves with QUIC's timers and acknowledgements, and the 1 MiB bodies with how
 many bytes each read finds, which follows the timing of client, proxy and
 origin. A 1 KiB response over HTTP/3 takes about 7 allocations and 62,000
@@ -875,7 +882,7 @@ in `large-response-h3`, move the allocations: about 300 per request, from 304 to
 
 The comment marks a change with ⚠️ when it exceeds twice its cell's spread
 and the metric's floor: 20 instructions, half an allocation, 16 bytes, half a
-syscall, 4 KiB of binary. One more heap allocation per request therefore shows
+syscall, 64 bytes of anonymous PSS per idle connection, 4 KiB of binary. One more heap allocation per request therefore shows
 in every scenario but `large-response-h3`; one more syscall shows everywhere
 but the 1 MiB bodies. The syscalls of the 1 MiB bodies over TLS are
 shown and never flagged: between two
@@ -897,7 +904,12 @@ nix run .#bench-counts -- counts --base base/bin/upstreamer --head head/bin/upst
 ```
 
 `--scenarios` takes a comma list, `--reps` repeats everything and reports
-medians. Without `--base` it reports the head's counts alone. Results go to
+medians. `--no-trace` runs no bpftrace and needs no root: instructions,
+profiles and PSS, with allocations, bytes, syscalls and heap held left out
+of the report. valgrind looks for the binaries' line tables under
+`/usr/lib/debug/.build-id`; without root, link the `debug` outputs'
+`lib/debug/.build-id` into one directory and pass it as
+`VALGRIND_OPTS=--extra-debuginfo-path=<dir>`. Without `--base` it reports the head's counts alone. Results go to
 `<out>/counts/counts.json` and `counts.md`; `bench counts-report` merges the
 `counts.json` of several runs over disjoint scenarios into one report, which
 is how CI's three jobs become one comment.
