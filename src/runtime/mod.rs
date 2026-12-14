@@ -42,6 +42,7 @@ use std::cell::{Cell, RefCell};
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -686,11 +687,30 @@ impl Core {
     /// Counts a connection accepted on `key` until the guard drops, so draining knows when
     /// the core is empty and the listener's metrics count it as closed.
     fn track(self: &Rc<Self>, key: ListenerKey) -> ConnGuard {
-        self.connections.accepted(key);
-        self.conns.set(self.conns.get() + 1);
+        self.opened(key);
         ConnGuard {
             core: self.clone(),
             key,
+        }
+    }
+    /// The connection `info` describes, counted as [`Core::track`] counts one until it drops.
+    pub(crate) fn accept(self: &Rc<Self>, info: ConnInfo) -> Accepted {
+        self.opened(info.listener);
+        Accepted {
+            core: self.clone(),
+            info,
+        }
+    }
+    fn opened(&self, key: ListenerKey) {
+        self.connections.accepted(key);
+        self.conns.set(self.conns.get() + 1);
+    }
+    fn closed(&self, key: ListenerKey) {
+        self.connections.closed(key);
+        let left = self.conns.get() - 1;
+        self.conns.set(left);
+        if left == 0 && self.draining.get() {
+            self.conns_closed.notify_one();
         }
     }
     /// Stops accepting and waits for the connections to finish until the deadline. Whatever is
@@ -811,12 +831,21 @@ struct ConnGuard {
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.core.connections.closed(self.key);
-        let left = self.core.conns.get() - 1;
-        self.core.conns.set(left);
-        if left == 0 && self.core.draining.get() {
-            self.core.conns_closed.notify_one();
-        }
+        self.core.closed(self.key);
+    }
+}
+
+/// A downstream connection of this core, counted as open until it drops; held by the driver
+/// that serves it. Its own core and description, so a connection's task carries one copy of
+/// each.
+pub(crate) struct Accepted {
+    pub core: Rc<Core>,
+    pub info: ConnInfo,
+}
+
+impl Drop for Accepted {
+    fn drop(&mut self) {
+        self.core.closed(self.info.listener);
     }
 }
 
@@ -1149,8 +1178,11 @@ async fn accept_loop(core: Rc<Core>, listener: Listener) {
             proto: Proto::H1,
             listener: key,
         };
-        let guard = core.track(key);
-        tokio::task::spawn_local(connection(core.clone(), sock, info, guard));
+        let conn = core.accept(info);
+        match info.scheme {
+            Scheme::Http => tokio::task::spawn_local(cleartext(conn, sock)),
+            Scheme::Https => tokio::task::spawn_local(tls(conn, sock)),
+        };
     }
 }
 
@@ -1161,54 +1193,63 @@ fn out_of_resources(e: &io::Error) -> bool {
     )
 }
 
-/// The task of one accepted connection. Its future is what every open connection carries for
-/// its whole life, so the handshake and the h2 driver are boxed: a task is as large as the
-/// largest future it awaits inline.
+/// The task of one cleartext connection: the HTTP/1.1 driver itself, so the task holds nothing
+/// beside it.
+fn cleartext(conn: Accepted, sock: Socket) -> impl Future<Output = ()> {
+    crate::proto::h1::server::serve(conn, Transport::Plain(sock))
+}
+
+/// The task of one TLS connection.
+fn tls(conn: Accepted, sock: Socket) -> impl Future<Output = ()> {
+    tls_connection(Box::pin(handshake(conn, sock)))
+}
+
+/// The future of [`tls`]. It is what every open connection carries for its
+/// whole life, so the handshake and the h2 driver are boxed, and the handshake hands the
+/// connection back rather than the task keeping it beside the driver: a task is as large as
+/// the largest future it awaits inline, plus everything it captured.
 #[expect(
     clippy::manual_async_fn,
     reason = "an async fn keeps a second copy of its arguments in its state"
 )]
-fn connection(
-    core: Rc<Core>,
-    sock: Socket,
-    info: ConnInfo,
-    guard: ConnGuard,
-) -> impl std::future::Future<Output = ()> {
+fn tls_connection(
+    handshake: Pin<Box<impl Future<Output = Option<(Accepted, Transport, Proto)>>>>,
+) -> impl Future<Output = ()> {
     async move {
-        let (io, proto) = match info.scheme {
-            Scheme::Http => (Transport::Plain(sock), Proto::H1),
-            Scheme::Https => match Box::pin(handshake(&core, sock, info)).await {
-                Some(accepted) => accepted,
-                None => return,
-            },
+        // Awaited by value: the handshake's block is freed once it is done.
+        let Some((conn, io, proto)) = handshake.await else {
+            return;
         };
         match proto {
             Proto::H2 => {
                 let info = ConnInfo {
                     proto: Proto::H2,
-                    ..info
+                    ..conn.info
                 };
-                Box::pin(crate::proto::h2::serve(core, io, info)).await;
+                Box::pin(crate::proto::h2::serve(conn.core.clone(), io, info)).await;
+                // The connection counts as open until here.
+                drop(conn);
             }
-            _ => crate::proto::h1::server::serve(core, io, info).await,
+            _ => crate::proto::h1::server::serve(conn, io).await,
         }
-        // The connection counts as open until here (or until an early return drops the
-        // future).
-        drop(guard);
     }
 }
 
 /// TLS accept under the header timeout, with the protocol ALPN chose.
-async fn handshake(core: &Core, sock: Socket, info: ConnInfo) -> Option<(Transport, Proto)> {
+async fn handshake(conn: Accepted, sock: Socket) -> Option<(Accepted, Transport, Proto)> {
     let (config, timeout) = {
-        let snap = core.snapshot();
+        let snap = conn.core.snapshot();
         (snap.tls.clone()?, snap.plan.server.header_timeout)
     };
-    let accepted = tls::accept_within(sock, config, timeout)
-        .await
-        .inspect_err(|e| debug!("core {}: TLS from {}: {e:?}", core.index, info.remote));
-    core.connections.handshake(info.listener, accepted.is_ok());
-    accepted.ok()
+    let accepted = tls::accept_within(sock, config, timeout).await;
+    let core = &conn.core;
+    if let Err(e) = &accepted {
+        debug!("core {}: TLS from {}: {e:?}", core.index, conn.info.remote);
+    }
+    core.connections
+        .handshake(conn.info.listener, accepted.is_ok());
+    let (io, proto) = accepted.ok()?;
+    Some((conn, io, proto))
 }
 
 #[cfg(test)]
@@ -1546,7 +1587,7 @@ mod tests {
     use super::testing::*;
     use super::*;
 
-    fn output_size<A, B, C, D, R>(_: fn(A, B, C, D) -> R) -> usize {
+    fn output_size<A, B, R>(_: fn(A, B) -> R) -> usize {
         size_of::<R>()
     }
 
@@ -1554,8 +1595,14 @@ mod tests {
     fn an_idle_connection_task_stays_small() {
         // The connection future is the task state every open connection carries for its whole
         // life; the handshake, the h2 driver and the request path must not live in it inline.
-        let size = output_size(connection);
-        assert!(size <= 800, "connection future is {size} bytes");
+        // tokio allocates a task in steps of 128 bytes, its future plus 96 of its own: up to
+        // 416 bytes of future the task takes 512.
+        for (kind, size) in [
+            ("TLS", output_size(tls)),
+            ("cleartext", output_size(cleartext)),
+        ] {
+            assert!(size <= 416, "{kind} connection future is {size} bytes");
+        }
     }
 
     #[test]
