@@ -12,6 +12,7 @@
 //! repeats (a length, a validator of one resource) costs its literal once and never evicts a
 //! field that does repeat.
 
+use crate::proto::head::Judged;
 use crate::proto::huffman;
 use rustc_hash::FxHasher;
 use std::collections::VecDeque;
@@ -130,7 +131,12 @@ struct Entry {
     value: (u32, u16),
     /// The encoder's hash of the pair; unused by the decoder.
     hash: u32,
+    /// The decoder's judgement of the pair; `None` in the encoder's table.
+    judged: Option<Judged>,
 }
+
+/// A field named by index: its name, its value, and the judgement its table entry keeps.
+type Indexed<'a> = (&'a [u8], &'a [u8], Option<Judged>);
 
 /// The name of an entry to add.
 #[derive(Clone, Copy)]
@@ -173,11 +179,17 @@ impl Table {
 
     /// The entry `index` insertions back; 0 is the newest.
     fn get(&self, index: usize) -> Option<(&[u8], &[u8])> {
+        self.get_judged(index).map(|(name, value, _)| (name, value))
+    }
+
+    /// [`Table::get`] with the entry's judgement.
+    fn get_judged(&self, index: usize) -> Option<Indexed<'_>> {
         let at = self.entries.len().checked_sub(index + 1)?;
         let entry = self.entries[at];
         Some((
             span(entry.name, &self.bytes),
             span(entry.value, &self.bytes),
+            entry.judged,
         ))
     }
 
@@ -201,7 +213,7 @@ impl Table {
     /// Adds an entry, evicting the oldest ones to make room. An entry larger than the table
     /// empties it and is not added (RFC 7541 4.4). `value`, and a name given as bytes, must
     /// not borrow from this table.
-    fn insert(&mut self, name: Name<'_>, value: &[u8], hash: u32) {
+    fn insert(&mut self, name: Name<'_>, value: &[u8], hash: u32, judged: Option<Judged>) {
         // Resolved before eviction: the bytes of an evicted entry stay where they are.
         let name = match name {
             Name::Bytes(name) => Ok(name),
@@ -247,6 +259,7 @@ impl Table {
             name,
             value: (start, value.len() as u16),
             hash,
+            judged,
         });
         self.size += size;
         if self.bytes.len() > 2 * self.max {
@@ -356,24 +369,35 @@ impl Decoder {
         block: &[u8],
         mut emit: impl FnMut(&[u8], &[u8]),
     ) -> Result<(), Malformed> {
+        self.decode_judged(block, |name, value, _| emit(name, value))
+    }
+
+    /// [`Decoder::decode`], handing on with a field its [`Judged`] when the field is a
+    /// dynamic table entry's, judged once as it was added.
+    pub fn decode_judged(
+        &mut self,
+        block: &[u8],
+        mut emit: impl FnMut(&[u8], &[u8], Option<Judged>),
+    ) -> Result<(), Malformed> {
         let mut pos = 0;
         let mut fields = false;
         while let Some(&first) = block.get(pos) {
             if first & 0x80 != 0 {
                 let index = integer(block, &mut pos, 7)?;
-                let (name, value) = self.indexed(index)?;
-                emit(name, value);
+                let (name, value, judged) = self.indexed(index)?;
+                emit(name, value, judged);
                 fields = true;
             } else if first & 0xc0 == 0x40 {
                 let (name, value) = self.literal(block, &mut pos, 6)?;
                 // Only a name can be a table entry's.
                 let value = text(value, block, &self.scratch);
-                emit(self.text(name, block), value);
+                let judged = Judged::of(self.text(name, block), value);
+                emit(self.text(name, block), value, Some(judged));
                 let name = match name {
                     Text::Table(index) => Name::Entry(index),
                     name => Name::Bytes(text(name, block, &self.scratch)),
                 };
-                self.table.insert(name, value, 0);
+                self.table.insert(name, value, 0, Some(judged));
                 fields = true;
             } else if first & 0xe0 == 0x20 {
                 // A size update belongs before the block's first field (RFC 7541 4.2) and
@@ -385,7 +409,7 @@ impl Decoder {
                 self.table.set_max(max);
             } else {
                 let (name, value) = self.literal(block, &mut pos, 4)?;
-                emit(self.text(name, block), self.text(value, block));
+                emit(self.text(name, block), self.text(value, block), None);
                 fields = true;
             }
         }
@@ -404,11 +428,11 @@ impl Decoder {
         }
     }
 
-    fn indexed(&self, index: usize) -> Result<(&[u8], &[u8]), Malformed> {
+    fn indexed(&self, index: usize) -> Result<Indexed<'_>, Malformed> {
         match index {
             0 => Err(Malformed),
-            1..=61 => Ok(STATIC[index - 1]),
-            _ => self.table.get(index - 62).ok_or(Malformed),
+            1..=61 => Ok((STATIC[index - 1].0, STATIC[index - 1].1, None)),
+            _ => self.table.get_judged(index - 62).ok_or(Malformed),
         }
     }
 
@@ -564,7 +588,7 @@ impl Encoder {
         let fits = name.len() + value.len() + ENTRY_OVERHEAD <= self.table.max / 2;
         if fits && self.seen_before(hash) {
             put_integer(out, 6, 0x40, static_name(name));
-            self.table.insert(Name::Bytes(name), value, hash);
+            self.table.insert(Name::Bytes(name), value, hash, None);
         } else {
             put_integer(out, 4, 0x00, static_name(name));
         }

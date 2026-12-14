@@ -71,6 +71,30 @@ pub(super) fn clean(wire: Wire, value: &[u8]) -> bool {
         })
 }
 
+/// What [`HeadBuilder`] makes of an HTTP/2 field from its bytes alone: whether the name is a
+/// lowercase token, its tag, and whether the value is one HTTP/2 allows. An HPACK table entry
+/// keeps it, so a field sent by index is not judged again on every request that names it.
+#[derive(Clone, Copy)]
+pub(super) struct Judged {
+    tag: Known,
+    token: bool,
+    clean: bool,
+}
+
+impl Judged {
+    pub fn of(name: &[u8], value: &[u8]) -> Judged {
+        let token = token(name);
+        Judged {
+            tag: match token {
+                true => Known::from_lowercase(name),
+                false => Known::Other,
+            },
+            token,
+            clean: clean(Wire::H2, value),
+        }
+    }
+}
+
 /// [`connection_specific`] for a field by its tag.
 fn connection_specific_tag(tag: Known, value: &[u8]) -> bool {
     match tag {
@@ -192,6 +216,16 @@ impl<'a> HeadBuilder<'a> {
 
     /// Takes the next field of the section.
     pub fn field(&mut self, name: &[u8], value: &[u8]) {
+        self.take(name, value, None);
+    }
+
+    /// Takes the next field of an HTTP/2 section, with what [`Judged::of`] made of it.
+    pub fn judged_field(&mut self, name: &[u8], value: &[u8], judged: Judged) {
+        debug_assert!(self.wire == Wire::H2, "judged as HTTP/2 allows");
+        self.take(name, value, Some(judged));
+    }
+
+    fn take(&mut self, name: &[u8], value: &[u8], judged: Option<Judged>) {
         // Once the request is refused, the rest of its section is decoded for the decoder's
         // sake only: a field costs nothing more, however large the entry it refers to.
         if self.fate != Fate::Accept {
@@ -201,7 +235,7 @@ impl<'a> HeadBuilder<'a> {
         if self.size > self.limits.size {
             return self.reject(Status::HEADER_FIELDS_TOO_LARGE);
         }
-        if !clean(self.wire, value) {
+        if !judged.map_or_else(|| clean(self.wire, value), |j| j.clean) {
             self.fate = Fate::Malformed;
             return;
         }
@@ -213,12 +247,12 @@ impl<'a> HeadBuilder<'a> {
         if self.count > self.limits.fields {
             return self.reject(Status::HEADER_FIELDS_TOO_LARGE);
         }
-        if !token(name) {
+        if !judged.map_or_else(|| token(name), |j| j.token) {
             self.fate = Fate::Malformed;
             return;
         }
         // The name is a lowercase token, so its tag is the one the head would give it.
-        let tag = Known::from_lowercase(name);
+        let tag = judged.map_or_else(|| Known::from_lowercase(name), |j| j.tag);
         if connection_specific_tag(tag, value) {
             self.fate = Fate::Malformed;
             return;
