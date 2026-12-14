@@ -507,18 +507,18 @@ async fn write_response(
     ex.recycle(head);
 
     let out = &ex.out[..];
+    // A response the connection closes after ends the stream: over TLS its close_notify
+    // leaves with it.
     let wrote = match body {
         body if head_only => {
             if let Body::Upstream(upstream) = body {
                 upstream.finish(core);
             }
-            io.write_all_vectored(&mut [IoSlice::new(out)]).await
+            write(io, &mut [IoSlice::new(out)], !keep).await
         }
-        Body::Empty => io.write_all_vectored(&mut [IoSlice::new(out)]).await,
+        Body::Empty => write(io, &mut [IoSlice::new(out)], !keep).await,
         Body::Bytes(bytes) => {
-            let written = io
-                .write_all_vectored(&mut [IoSlice::new(out), IoSlice::new(&bytes)])
-                .await;
+            let written = write(io, &mut [IoSlice::new(out), IoSlice::new(&bytes)], !keep).await;
             if written.is_ok() {
                 *sent = bytes.len() as u64;
             }
@@ -531,7 +531,8 @@ async fn write_response(
                 (Framing::UntilClose, Version::Http11) => Rewrite::Chunk,
                 _ => Rewrite::Raw,
             };
-            let end = relay::copy_response(core, out, &mut upstream, rewrite, io, buf, sent).await;
+            let end =
+                relay::copy_response(core, out, &mut upstream, rewrite, io, buf, sent, !keep).await;
             upstream.finish(core);
             match end {
                 RelayEnd::Complete => Ok(()),
@@ -606,6 +607,14 @@ async fn send_file(
         Ok(())
     } else {
         Err(io::ErrorKind::UnexpectedEof.into())
+    }
+}
+
+/// Writes all of `bufs`; with `last`, as the last bytes of the stream.
+async fn write(io: &mut Transport, bufs: &mut [IoSlice<'_>], last: bool) -> io::Result<()> {
+    match last {
+        true => io.write_last(bufs).await,
+        false => io.write_all_vectored(bufs).await,
     }
 }
 

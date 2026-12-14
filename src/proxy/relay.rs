@@ -224,6 +224,8 @@ pub(crate) enum RelayEnd {
 /// arrived with the origin's head. While it waits for more of the body it watches the client:
 /// when the client closes, the relay ends, so the origin's connection closes too. Bytes the
 /// client sends meanwhile stay in `client_buf`. `sent` counts the bytes written after the head.
+/// With `close`, the write that ends the body ends the client's stream.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn copy_response(
     core: &Core,
     mut head: &[u8],
@@ -232,6 +234,7 @@ pub(crate) async fn copy_response(
     client: &mut Transport,
     client_buf: &mut BytesMut,
     sent: &mut u64,
+    close: bool,
 ) -> RelayEnd {
     let UpstreamBody { conn, track, .. } = body;
     let mut data: SmallVec<[Range<usize>; 4]> = SmallVec::new();
@@ -251,7 +254,7 @@ pub(crate) async fn copy_response(
             data: &data,
             last: track.ended(),
         };
-        match part.write(rewrite, client).await {
+        match part.write(rewrite, client, close).await {
             Ok(n) => *sent += n,
             Err(_) => return RelayEnd::Broken,
         }
@@ -291,8 +294,14 @@ struct Part<'a> {
 }
 
 impl Part<'_> {
-    /// Returns the bytes written after the head.
-    async fn write(&self, rewrite: Rewrite, client: &mut Transport) -> io::Result<u64> {
+    /// Returns the bytes written after the head. With `close`, the write that ends the body
+    /// ends the stream ([`Transport::write_last`]).
+    async fn write(
+        &self,
+        rewrite: Rewrite,
+        client: &mut Transport,
+        close: bool,
+    ) -> io::Result<u64> {
         let mut size = [0u8; 18];
         let mut slices: SmallVec<[IoSlice<'_>; 6]> = SmallVec::new();
         match rewrite {
@@ -314,7 +323,11 @@ impl Part<'_> {
         if len == 0 {
             return Ok(0);
         }
-        client.write_all_vectored(&mut slices).await?;
+        if close && self.last {
+            client.write_last(&mut slices).await?;
+        } else {
+            client.write_all_vectored(&mut slices).await?;
+        }
         Ok((len - self.head.len()) as u64)
     }
 }
