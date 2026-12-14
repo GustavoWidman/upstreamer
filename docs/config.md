@@ -77,6 +77,7 @@ the direct path.
 | `listen.http` | `["0.0.0.0:80", "[::]:80"]` | addresses of plain HTTP sites and of the HTTP to HTTPS redirect |
 | `listen.https` | `["0.0.0.0:443", "[::]:443"]` | addresses of TLS sites: HTTPS on TCP, and HTTP/3 on the same UDP ports |
 | `http3` | `true` | serve HTTP/3 on every `https` address, for sites that do not turn it off |
+| `kernelTls` | `true` | hand the TLS records of HTTP/1.1 connections to the kernel, see [Kernel TLS](#kernel-tls) |
 | `timeouts` | see below | server-side timeouts |
 | `limits` | see below | request size limits |
 | `trustedProxies` | none | peers that may report the client's address, see [Trusted proxies](#trusted-proxies) |
@@ -102,6 +103,27 @@ to have an address.
 | `maxHeadBytes` | 32 KiB | the largest request head |
 | `maxHeaderFields` | 100 | the most header fields in a request (at most 256) |
 | `maxStreams` | 128 | requests a client may have open at once on one HTTP/2 or HTTP/3 connection |
+
+## Kernel TLS
+
+With `kernelTls` on (the default), an HTTP/1.1 connection over TLS hands its records to the
+Linux kernel's TLS module (kTLS) before it sends a file longer than 16 KiB, which the kernel
+then sends with sendfile(2), never copied into the process. From then on the kernel encrypts
+what the connection sends and decrypts what it receives, later requests and their bodies
+included. HTTP/2 and HTTP/3 connections stay in user space.
+
+A connection that serves only small responses stays in user space: handing it over costs the
+kernel more per request than it saves. A connection holding part of a record, or one whose
+suite the kernel does not take, stays in user space too. Every suite the server offers is
+taken: TLS 1.3 and 1.2 with AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305. A TLS 1.3 key
+update moves the kernel to the next keys (Linux 6.14 or later; an older kernel closes the
+connection instead). A tunnel (a 101 answer, a WebSocket) on a connection already handed to
+the kernel moves to a new program on an upgrade like any other: the kernel's keys and records
+in flight go with the socket.
+
+The kernel needs its `tls` module. Without it the first connection logs a warning and every
+connection stays in user space, as with `kernelTls = false`. A service whose sandbox keeps it
+from loading kernel modules (`ProtectKernelModules`) needs it loaded at boot.
 
 ## Sites
 

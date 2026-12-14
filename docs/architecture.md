@@ -94,7 +94,7 @@ command line.
 | `src/tls/mod.rs` | the certificate store, server and client configs, session tickets, handshakes |
 | `src/tls/record.rs` | the record layer of an established TLS connection: its keys and sequence numbers, sealing and opening in the caller's buffers; a session exports as plain data and is built back from it |
 | `src/tls/schedule.rs` | the TLS 1.3 key schedule after the handshake: the traffic secrets rustls derived, and the keys and secrets that follow from them |
-| `src/tls/ktls.rs` | kernel TLS offload, not wired in: every TLS connection uses the user-space record layer |
+| `src/tls/ktls.rs` | kernel TLS offload of HTTP/1.1 connections before a long body; control records, key updates, handoff of a moving tunnel |
 | `src/net/mod.rs` | sockets and transports |
 | `src/net/listen.rs` | per-core listening sockets |
 | `src/net/buf.rs` | per-core buffer pools |
@@ -103,7 +103,7 @@ command line.
 | `src/runtime/handover.rs` | replacing the running program: the document between the two processes, starting the successor, following the predecessor |
 | `src/runtime/handover/channel.rs` | the channel a tunnel is sent on: a Unix stream socket between a core of each process, one length-prefixed message with the tunnel's two sockets as ancillary data, one byte of answer |
 | `src/runtime/handover/moving.rs` | tunnels that move during a handover: a draining core sends each tunnel that can move on its channel and closes its descriptors once the successor accepted it; a successor core checks what it is sent, answers, and runs the tunnel to its end |
-| `src/runtime/handover/tunnel.rs` | a tunnel without its sockets, as one message for another process: the client's TLS session and records in flight, the bytes not yet relayed, and what its request is accounted with; one bounded, versioned encoding |
+| `src/runtime/handover/tunnel.rs` | a tunnel without its sockets, as one message for another process: the client's TLS session and records in flight (or, under kernel TLS, its suite and traffic secrets), the bytes not yet relayed, and what its request is accounted with; one bounded, versioned encoding |
 | `src/runtime/reload.rs` | the reload socket: its protocol, the control thread's end, and the client behind `upstreamer reload` |
 | `src/access.rs` | access log line format, the files of a generation, and each core's buffered writer |
 | `src/log.rs` | logging to stderr with journald priority prefixes |
