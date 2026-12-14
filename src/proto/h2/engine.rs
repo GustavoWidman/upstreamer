@@ -947,7 +947,10 @@ impl Engine {
             limits,
         );
         self.decoder
-            .decode(bytes, |name, value| builder.field(name, value))
+            .decode_judged(bytes, |name, value, judged| match judged {
+                Some(judged) => builder.judged_field(name, value, judged),
+                None => builder.field(name, value),
+            })
             .map_err(|_| Reason::Compression)?;
         let (preset, length) = match builder.finish() {
             Verdict::Malformed => {
