@@ -632,6 +632,14 @@ impl Fields {
         }
     }
 
+    /// Appends a field whose name is lowercase already, tagged `tag`, as HTTP/2 and HTTP/3
+    /// carry them. `clean`: the value holds no CR, LF or NUL.
+    pub fn push_lowercase(&mut self, name: &[u8], tag: Known, value: &[u8], clean: bool) {
+        debug_assert!(!name.iter().any(u8::is_ascii_uppercase), "a lowercase name");
+        debug_assert_eq!(tag, Known::from_lowercase(name), "the name's tag");
+        self.line(name, tag, trim_ows(value), clean);
+    }
+
     /// Appends a field with a wire name of any case (lowercased here) and tags it.
     pub fn push(&mut self, name: &[u8], value: &[u8]) {
         let (name, value) = write_line(&mut self.buf, name, trim_ows(value));
