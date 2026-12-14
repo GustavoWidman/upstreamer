@@ -5,7 +5,10 @@ wrk cannot do this: its delay() hook also runs before a connection's first
 request, so connections would open and never send anything.
 
 Prints `BENCH_IDLE_READY ...` once every connection has its first response,
-and `BENCH_IDLE_RESULT {json}` at the end.
+and `BENCH_IDLE_RESULT {json}` at the end. With `--gate`, it prints
+`BENCH_IDLE_WAITING` once started and opens nothing until a line arrives on
+stdin, so a caller can read the server's memory with this process already
+running: its shared libraries are then mapped on both sides of the reading.
 """
 
 import argparse
@@ -13,6 +16,7 @@ import asyncio
 import json
 import resource
 import ssl
+import sys
 import time
 
 
@@ -54,6 +58,9 @@ async def main(a: argparse.Namespace) -> dict:
             statuses[status] = statuses.get(status, 0) + 1
             return reader, writer
 
+    if a.gate:
+        print("BENCH_IDLE_WAITING", flush=True)
+        await asyncio.get_running_loop().run_in_executor(None, sys.stdin.readline)
     start = time.monotonic()
     conns = [c for c in await asyncio.gather(*(open_one() for _ in range(a.connections))) if c]
     open_s = time.monotonic() - start
@@ -94,6 +101,7 @@ if __name__ == "__main__":
     p.add_argument("--concurrency", type=int, default=256, help="handshakes in flight at once")
     p.add_argument("--hold", type=float, default=10)
     p.add_argument("--timeout", type=float, default=30)
+    p.add_argument("--gate", action="store_true", help="wait for a line on stdin before opening")
     a = p.parse_args()
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, a.connections + 4096), hard))

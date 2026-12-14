@@ -17,13 +17,16 @@ divided by N is what one more request costs.
   rustls) and the raw_syscalls tracepoint, read at a marker after the warm-up, after the N
   connection and after the 2N connection. The marker is the harness's kill(pid, 0) on the
   proxy, which the proxy itself never sees.
-- idle-tls: heap held per idle TLS connection, from the blocks allocated and not freed while
-  a few hundred TLS connections open, make one request each and sit idle.
+- idle-tls: memory per idle TLS connection while a few hundred TLS connections open, make one
+  request each and sit idle: the proxy's anonymous proportional set size (Pss_Anon, from
+  /proc/<pid>/smaps_rollup) with them idle less before they opened, and the heap held, from the
+  blocks allocated and not freed meanwhile.
 - Profiles: where a request's instructions go, per function. The exclusive cost comes from the
   same cachegrind runs, for both binaries; the inclusive cost and each function's callers from
   the head under callgrind, once with N and once with 2N requests.
 
-bpftrace needs root: the harness runs it through `sudo -n` unless it is root already.
+bpftrace needs root: the harness runs it through `sudo -n` unless it is root already. With
+`--no-trace` it runs no bpftrace, needs no root and reports instructions, profiles and PSS alone.
 """
 
 import argparse
@@ -118,6 +121,7 @@ REQUEST_METRICS = (
     Metric("syscalls", "syscalls", 0.5, 2),
 )
 IDLE_METRICS = (
+    Metric("pss", "anonymous PSS, bytes", 64, 0),
     Metric("held", "heap bytes held", 16, 0),
     Metric("blocks", "heap blocks held", 0.5, 2),
 )
@@ -164,6 +168,12 @@ def threshold(scenario: str, m: Metric) -> float:
 
 def metrics_of(plan: Plan) -> tuple[Metric, ...]:
     return IDLE_METRICS if plan.scenario.idle else REQUEST_METRICS
+
+
+def measured(plan: Plan, vals: dict[str, dict[str, list[float]]]) -> list[Metric]:
+    """The scenario's metrics every binary has values for: a run without bpftrace has no
+    allocations, bytes, syscalls or heap held, and leaves their rows out rather than show zero."""
+    return [m for m in metrics_of(plan) if all(vals[label].get(m.key) for label in vals)]
 
 
 # ---------------------------------------------------------------------------------------------
@@ -405,13 +415,37 @@ def _upload(assets: Assets) -> Path:
     return body
 
 
-def _idle(plan: Plan, connections: int, hold: float, run_dir: Path) -> subprocess.Popen:
+def _idle(plan: Plan, connections: int, hold: float, run_dir: Path, gate: bool = False) -> subprocess.Popen:
     sc = plan.scenario
     argv = [tool("python3").exe("python3"), "-m", "harness.idle_client", "--host", t.HOST,
             "--port", str(loadgen.port(sc)), "--sni", loadgen.SNI, "--path", sc.path,
             "--connections", str(connections), "--concurrency", "1", "--hold", str(hold)]
-    return subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=run_dir,
+    return subprocess.Popen([*argv, *(["--gate"] if gate else [])], stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, stdin=subprocess.PIPE if gate else subprocess.DEVNULL,
+                            text=True, cwd=run_dir,
                             env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)})
+
+
+def _until(client: subprocess.Popen, prefix: str) -> str:
+    for line in client.stdout:
+        if line.startswith(prefix):
+            return line
+    raise RuntimeError(f"idle client exited before it printed {prefix}")
+
+
+def pss(pid: int) -> int:
+    """The process's anonymous proportional set size in bytes: the part of its PSS that
+    connections add to. Its file-backed part (the binary's and the libraries' pages) is divided
+    by every process that maps the same files, so it moves with whatever else runs the same
+    binary or libraries, by megabytes on a shared host."""
+    return pss_of(Path(f"/proc/{pid}/smaps_rollup").read_text())
+
+
+def pss_of(smaps_rollup: str) -> int:
+    for line in smaps_rollup.splitlines():
+        if line.startswith("Pss_Anon:"):
+            return int(line.split()[1]) * 1024
+    raise RuntimeError("smaps_rollup has no Pss_Anon line")
 
 
 def _ready(plan: Plan, proxy: Proxy, run_dir: Path) -> None:
@@ -623,33 +657,51 @@ def traced(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> dict:
     }
 
 
-def held(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> dict:
-    """Heap held per idle TLS connection: blocks allocated while N connections open and make
-    one request each, and still live once they sit idle, after `warm` connections did the same
-    and closed."""
+def idle(binary: Path, plan: Plan, assets: Assets, run_dir: Path, trace: bool = True) -> dict:
+    """Memory per idle TLS connection, after `warm` connections opened, made one request each
+    and closed: the proxy's anonymous PSS once N connections did the same and sit idle, less
+    before they opened, and, with `trace`, the heap blocks allocated meanwhile and still live.
+
+    The client that opens the N connections is running at both PSS readings, so the anonymous
+    pages it might share with the proxy (none today) divide the same way at each."""
     proxy = Proxy(binary, plan, assets, run_dir)
+    tracer = None
     try:
         _ready(plan, proxy, run_dir)
-        tracer = Tracer(proxy, binary, run_dir, idle=True)
+        if trace:
+            tracer = Tracer(proxy, binary, run_dir, idle=True)
         warm = _idle(plan, plan.warm, 0, run_dir)
         _finish(warm, plan.warm)
-        tracer.mark()
-        client = _idle(plan, plan.n, 600, run_dir)
-        for line in client.stdout:
-            if line.startswith("BENCH_IDLE_READY"):
-                opened = int(re.search(r"open=(\d+)", line).group(1))
-                if opened != plan.n:
-                    raise RuntimeError(f"idle client opened {opened} of {plan.n} connections")
-                break
-        else:
-            raise RuntimeError("idle client exited before its connections were open")
-        counters = tracer.mark()
-        client.kill()
-        client.wait()
+        client = _idle(plan, plan.n, 600, run_dir, gate=True)
+        try:
+            _until(client, "BENCH_IDLE_WAITING")
+            _mark(tracer)
+            before = pss(proxy.pid)
+            client.stdin.write("\n")
+            client.stdin.flush()
+            opened = int(re.search(r"open=(\d+)", _until(client, "BENCH_IDLE_READY")).group(1))
+            if opened != plan.n:
+                raise RuntimeError(f"idle client opened {opened} of {plan.n} connections")
+            counters = _mark(tracer)
+            after = pss(proxy.pid)
+        finally:
+            client.kill()
+            client.wait()
     finally:
         proxy.stop()
-    tracer.stop()
-    return {"held": counters.get("held", 0) / plan.n, "blocks": counters.get("blocks", 0) / plan.n}
+    out = {"pss": (after - before) / plan.n}
+    if tracer:
+        tracer.stop()
+        out |= {"held": counters.get("held", 0) / plan.n, "blocks": counters.get("blocks", 0) / plan.n}
+    return out
+
+
+def _mark(tracer: Tracer | None) -> dict:
+    """The tracer's counters, or with none, the same pause for the proxy to settle."""
+    if tracer:
+        return tracer.mark()
+    time.sleep(SETTLE_S)
+    return {}
 
 
 def _finish(client: subprocess.Popen, connections: int) -> None:
@@ -771,7 +823,7 @@ def markdown(results: Results, plans: list[Plan], header: str) -> str:
         unit = "per idle connection" if sc.idle else "per request"
         rows = [f"#### `{sc.name}`: {plan.what}", ""]
         rows += [f"| {unit} | main | PR | change |", "|---|--:|--:|--:|"] if base else [f"| {unit} | PR |", "|---|--:|"]
-        for m in metrics_of(plan):
+        for m in measured(plan, vals):
             h = statistics.median(vals["head"][m.key])
             if not base:
                 rows.append(f"| {m.title} | {_fmt(h, m.digits)} |")
@@ -925,7 +977,7 @@ def spread(results: Results, plans: list[Plan]) -> str:
         vals = results.values.get(plan.scenario.name)
         if not vals:
             continue
-        for m in metrics_of(plan):
+        for m in measured(plan, vals):
             every = [v for label in vals.values() for v in label[m.key]]
             lo, hi, mid = min(every), max(every), statistics.median(every)
             rel = f"{100 * (hi - lo) / abs(mid):.2f}%" if mid else "-"
@@ -939,7 +991,8 @@ def spread(results: Results, plans: list[Plan]) -> str:
 # ---------------------------------------------------------------------------------------------
 
 
-def run(binaries: list[Binary], plans: list[Plan], reps: int, root: Path, progress=print) -> Results:
+def run(binaries: list[Binary], plans: list[Plan], reps: int, root: Path, progress=print,
+        trace: bool = True) -> Results:
     assets = Assets.ensure(root)
     results = Results({b.label: b for b in binaries})
     origin = Origin(root)
@@ -951,9 +1004,9 @@ def run(binaries: list[Binary], plans: list[Plan], reps: int, root: Path, progre
                     run_dir = root / f"r{rep}" / plan.scenario.name / b.label
                     start = time.monotonic()
                     if plan.scenario.idle:
-                        values = held(b.path, plan, assets, run_dir / "idle")
+                        values = idle(b.path, plan, assets, run_dir / "idle", trace)
                     else:
-                        values = traced(b.path, plan, assets, run_dir / "traced")
+                        values = traced(b.path, plan, assets, run_dir / "traced") if trace else {}
                         values |= instructions(b.path, plan, assets, run_dir)
                         profiles = root / "profiles"
                         profiles.mkdir(exist_ok=True)
@@ -992,7 +1045,7 @@ def main(a: argparse.Namespace) -> None:
     plans = pick(a.scenarios)
     root = a.out.resolve() / "counts"
     root.mkdir(parents=True, exist_ok=True)
-    results = run(binaries, plans, a.reps, root, progress=lambda m: print(m, flush=True))
+    results = run(binaries, plans, a.reps, root, progress=lambda m: print(m, flush=True), trace=not a.no_trace)
     (root / "counts.json").write_text(json.dumps(results.as_dict(), indent=2))
     print(f"wrote {root / 'counts.json'}")
     report(results, plans, a.header, root)
@@ -1011,6 +1064,8 @@ def add_parsers(sub) -> None:
     sp.add_argument("--scenarios", default="all", help=f"'all' or a comma list of {', '.join(PLANS)}")
     sp.add_argument("--reps", type=int, default=1, help="repetitions; the report shows each metric's median")
     sp.add_argument("--header", type=Path, help="markdown placed above the tables")
+    sp.add_argument("--no-trace", action="store_true",
+                    help="run no bpftrace, which needs root: instructions, profiles and PSS alone")
     sp.set_defaults(func=main)
 
     sp = sub.add_parser("counts-report", help="one report from the counts.json of several counts runs")
