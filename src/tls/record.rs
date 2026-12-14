@@ -254,8 +254,8 @@ const _: () = assert!(!std::mem::needs_drop::<LessSafeKey>());
 // `wipe` writes a `Pair` and a key as whole words.
 const _: () = assert!(
     align_of::<LessSafeKey>() >= 8
-        && size_of::<LessSafeKey>() % 8 == 0
-        && size_of::<Pair>() % 8 == 0
+        && size_of::<LessSafeKey>().is_multiple_of(8)
+        && size_of::<Pair>().is_multiple_of(8)
 );
 
 /// Overwrites every byte of `slot` with zeroes, padding included, as volatile writes of whole
