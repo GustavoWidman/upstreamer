@@ -70,7 +70,12 @@ const MAX_DRAIN: u64 = 64 * 1024;
 /// holds only to go on (under TLS, the expanded keys of its record layer), and takes it back
 /// when the request comes. A connection idle this long is most likely waiting for a client's
 /// next page or poll, seconds or minutes away; taking the keys back costs a few microseconds.
-const REST: Duration = Duration::from_millis(500);
+///
+/// No shorter than the core's tick, which is never further away: the deadline a new
+/// connection sets is then never the core's earliest timer. An earliest timer makes the
+/// runtime wake its own driver when it is set, a write to the driver's eventfd and a spare
+/// `epoll_wait`, two syscalls for each connection that reaches an otherwise quiet core.
+const REST: Duration = crate::runtime::TICK;
 /// How long a closing connection is read from, so the last response reaches a client that
 /// is still sending. Also how long a drain that closes idle connections waits for the first
 /// request of a connection that has carried none.
