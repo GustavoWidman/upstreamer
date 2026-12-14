@@ -556,6 +556,43 @@ fn readable_does_not_wait_for_a_record_already_buffered() {
     assert_eq!(&second, b"b");
 }
 
+/// A stream that rests between records goes on with every suite: the records after each rest
+/// open and seal under rebuilt keys, the last of them the close_notify.
+#[test]
+fn a_stream_goes_on_after_resting_between_records() {
+    for suite in [
+        suites::TLS13_AES_128_GCM_SHA256,
+        suites::TLS13_AES_256_GCM_SHA384,
+        suites::TLS13_CHACHA20_POLY1305_SHA256,
+        suites::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        suites::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        suites::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+    ] {
+        let config = server(&store());
+        let ((), (n, rest)) = run(
+            move |addr| {
+                let mut tls = Client::with(&[], Some(suite)).connect(addr, "a.test");
+                for _ in 0..3 {
+                    round_trip(&mut tls);
+                }
+                let mut rest = Vec::new();
+                let n = tls.read_to_end(&mut rest);
+                (n.map_err(|e| e.kind()), rest)
+            },
+            async |sock| {
+                let (mut io, _) = accepted(sock, config).await;
+                for _ in 0..3 {
+                    io.rest();
+                    echo_once(&mut io).await;
+                }
+                io.rest();
+                io.close().await;
+            },
+        );
+        assert_eq!((n, &rest[..]), (Ok(0), &b""[..]), "{suite:?}");
+    }
+}
+
 #[test]
 fn server_close_sends_close_notify() {
     let config = server(&store());

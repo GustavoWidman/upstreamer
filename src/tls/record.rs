@@ -22,7 +22,9 @@ use rustls::{
     AlertDescription, CipherSuite, ConnectionTrafficSecrets, Error, ExtractedSecrets,
     InvalidMessage, PeerMisbehaved, SupportedCipherSuite,
 };
+use std::cell::RefCell;
 use std::io::IoSlice;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::ops::Range;
 use zeroize::Zeroize;
 
@@ -146,7 +148,8 @@ fn seal_limit(suite: SupportedCipherSuite) -> u64 {
     }
 }
 
-/// One direction's AEAD key, IV and record sequence number.
+/// One direction's AEAD key, IV and record sequence number, as they are made. A session keeps
+/// the key in its [`Expanded`] block and the rest as a [`Counter`].
 struct Keys {
     aead: LessSafeKey,
     iv: [u8; NONCE_LEN],
@@ -172,6 +175,17 @@ impl Keys {
         Keys::new(cipher, key, iv, *seq)
     }
 
+    /// The TLS 1.2 keys of `material`: the key, then the IV.
+    fn kept(cipher: Cipher, material: &Material, seq: u64) -> Result<Keys, Error> {
+        let material = material.as_bytes();
+        let key_len = cipher.algorithm().key_len();
+        if material.len() != key_len + NONCE_LEN {
+            return Err(unusable("no key and IV of the cipher suite"));
+        }
+        let (key, iv) = material.split_at(key_len);
+        Keys::new(cipher, key, iv, seq)
+    }
+
     /// The TLS 1.3 keys `secret` gives (RFC 8446 7.3), before their first record.
     fn derived(cipher: Cipher, hash: Hash, secret: &Secret) -> Result<Keys, Error> {
         let mut key = [0u8; 32];
@@ -182,17 +196,144 @@ impl Keys {
         keys
     }
 
-    /// IV XOR the sequence number: the TLS 1.3 and ChaCha nonce, and for TLS 1.2 GCM the salt
-    /// followed by the explicit nonce rustls would send.
+    /// The key, and the IV and sequence number a session counts with.
+    fn split(self) -> (LessSafeKey, Counter) {
+        let counter = Counter {
+            iv: self.iv,
+            seq: self.seq,
+        };
+        (self.aead, counter)
+    }
+
+    #[cfg(any(test, feature = "internals"))]
     fn nonce(&self) -> [u8; NONCE_LEN] {
-        let mut nonce = self.iv;
-        for (b, s) in nonce[NONCE_LEN - 8..]
-            .iter_mut()
-            .zip(self.seq.to_be_bytes())
-        {
-            *b ^= s;
-        }
-        nonce
+        nonce(self.iv, self.seq)
+    }
+}
+
+/// One direction's IV and the sequence number of its next record.
+struct Counter {
+    iv: [u8; NONCE_LEN],
+    seq: u64,
+}
+
+impl Counter {
+    fn nonce(&self) -> [u8; NONCE_LEN] {
+        nonce(self.iv, self.seq)
+    }
+}
+
+/// IV XOR the sequence number: the TLS 1.3 and ChaCha nonce, and for TLS 1.2 GCM the salt
+/// followed by the explicit nonce rustls would send.
+fn nonce(iv: [u8; NONCE_LEN], seq: u64) -> [u8; NONCE_LEN] {
+    let mut nonce = iv;
+    for (b, s) in nonce[NONCE_LEN - 8..].iter_mut().zip(seq.to_be_bytes()) {
+        *b ^= s;
+    }
+    nonce
+}
+
+/// Both directions' expanded AEAD keys, about 1 KiB, in a heap block of their own: a session
+/// with nothing in flight gives the block up ([`Session::rest`]) and keeps only what the keys
+/// are made from.
+///
+/// ring's keys have no `Drop`, so nothing would clear their bytes. The block holds them as
+/// `MaybeUninit`, initialised from [`Expanded::new`] to the drop, and the drop overwrites every
+/// byte of it with zeroes ([`wipe`]) before the block goes back to the core's free list or the
+/// allocator. A key replaced by a key update is wiped the same way first. Nothing reads a key
+/// after its wipe.
+struct Expanded(ManuallyDrop<Box<MaybeUninit<Pair>>>);
+
+struct Pair {
+    seal: LessSafeKey,
+    open: LessSafeKey,
+}
+
+// Ending a key's life by overwriting its bytes, without running a drop, skips no clean-up.
+const _: () = assert!(!std::mem::needs_drop::<LessSafeKey>());
+// `wipe` writes a `Pair` and a key as whole words.
+const _: () = assert!(
+    align_of::<LessSafeKey>() >= 8
+        && size_of::<LessSafeKey>() % 8 == 0
+        && size_of::<Pair>() % 8 == 0
+);
+
+/// Overwrites every byte of `slot` with zeroes, padding included, as volatile writes of whole
+/// words (`zeroize`): the compiler may neither elide them as dead stores nor move them past
+/// the memory's free or reuse.
+fn wipe<T>(slot: &mut MaybeUninit<T>) {
+    // SAFETY: `T`'s alignment and size are multiples of 8 (asserted above for the types this
+    // is called with), so the slot is that many whole, aligned words, and any bytes are valid
+    // for `MaybeUninit`.
+    let words = unsafe {
+        std::slice::from_raw_parts_mut(
+            slot.as_mut_ptr().cast::<MaybeUninit<u64>>(),
+            size_of::<T>() / 8,
+        )
+    };
+    words.zeroize();
+}
+
+/// The most wiped blocks a core keeps for later sessions: a wave of handshakes then takes no
+/// allocation for its keys, and a wave of rests or closes frees the rest at once.
+const SPARE_BLOCKS: usize = 256;
+
+thread_local! {
+    static BLOCKS: RefCell<crate::spare::Spare<Box<MaybeUninit<Pair>>>> =
+        const { RefCell::new(crate::spare::Spare::new()) };
+}
+
+/// Frees the spare key blocks no session took since the last trim; returns how many.
+pub(crate) fn trim_blocks() -> usize {
+    BLOCKS
+        .try_with(|blocks| blocks.borrow_mut().trim_with(drop))
+        .unwrap_or(0)
+}
+
+impl Expanded {
+    fn new(seal: LessSafeKey, open: LessSafeKey) -> Expanded {
+        let spare = BLOCKS.try_with(|blocks| blocks.borrow_mut().pop());
+        let mut block = spare
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Box::new(MaybeUninit::uninit()));
+        block.write(Pair { seal, open });
+        Expanded(ManuallyDrop::new(block))
+    }
+
+    fn keys(&self) -> &Pair {
+        // SAFETY: initialised in `new` and until the drop.
+        unsafe { self.0.assume_init_ref() }
+    }
+
+    /// Replaces one direction's key, wiping the one it had first.
+    fn replace(&mut self, sealing: bool, key: LessSafeKey) {
+        // SAFETY: initialised in `new` and until the drop.
+        let pair = unsafe { self.0.assume_init_mut() };
+        let slot = match sealing {
+            true => &mut pair.seal,
+            false => &mut pair.open,
+        };
+        // SAFETY: `MaybeUninit<T>` has `T`'s layout, the old key needs no drop, and the slot
+        // holds a valid key again once written below, before anything reads it.
+        let slot = unsafe { &mut *std::ptr::from_mut(slot).cast::<MaybeUninit<LessSafeKey>>() };
+        wipe(slot);
+        slot.write(key);
+    }
+}
+
+impl Drop for Expanded {
+    fn drop(&mut self) {
+        // SAFETY: taken once, here; `self.0` is not used again.
+        let mut block = unsafe { ManuallyDrop::take(&mut self.0) };
+        wipe(&mut block);
+        let _ = BLOCKS.try_with(|blocks| {
+            if let Ok(mut blocks) = blocks.try_borrow_mut()
+                && blocks.len() < SPARE_BLOCKS
+            {
+                blocks.push(block);
+            }
+        });
     }
 }
 
@@ -324,8 +465,10 @@ pub(crate) struct Session {
     suite: u16,
     framing: Framing,
     cipher: Cipher,
-    seal: Keys,
-    open: Keys,
+    seal: Counter,
+    open: Counter,
+    /// The AEAD keys of both directions; `None` while the session rests ([`Session::rest`]).
+    expanded: Option<Expanded>,
     schedule: Schedule,
     /// Records the sealing key may protect (the suite's confidentiality limit).
     seal_limit: u64,
@@ -382,12 +525,14 @@ impl Session {
                 }
             }
         };
+        let ((seal_key, seal), (open_key, open)) = (seal.split(), open.split());
         Ok(Session {
             suite: u16::from(suite.suite()),
             framing,
             cipher,
             seal,
             open,
+            expanded: Some(Expanded::new(seal_key, open_key)),
             schedule,
             seal_limit: seal_limit(suite),
             owe_key_update: false,
@@ -459,15 +604,8 @@ impl Session {
                 if state.owe_key_update {
                     return Err(unusable("a key update owed on TLS 1.2"));
                 }
-                let key_len = cipher.algorithm().key_len();
-                let keys = |direction: &Direction| {
-                    let material = direction.material.as_bytes();
-                    if material.len() != key_len + NONCE_LEN {
-                        return Err(unusable("no key and IV of the cipher suite"));
-                    }
-                    let (key, iv) = material.split_at(key_len);
-                    Keys::new(cipher, key, iv, direction.seq)
-                };
+                let keys =
+                    |direction: &Direction| Keys::kept(cipher, &direction.material, direction.seq);
                 let schedule = Schedule::Tls12 {
                     seal: state.seal.material.clone(),
                     open: state.open.material.clone(),
@@ -475,12 +613,14 @@ impl Session {
                 (keys(&state.seal)?, keys(&state.open)?, schedule)
             }
         };
+        let ((seal_key, seal), (open_key, open)) = (seal.split(), open.split());
         Ok(Session {
             suite: state.suite,
             framing,
             cipher,
             seal,
             open,
+            expanded: Some(Expanded::new(seal_key, open_key)),
             schedule,
             seal_limit: seal_limit(suite),
             owe_key_update: state.owe_key_update,
@@ -494,13 +634,69 @@ impl Session {
         let Schedule::Tls13 { hash, seal, open } = &mut self.schedule else {
             return Err(Error::InvalidMessage(InvalidMessage::InvalidKeyUpdate));
         };
-        let (secret, keys) = match sealing {
+        let (secret, counter) = match sealing {
             true => (seal, &mut self.seal),
             false => (open, &mut self.open),
         };
         *secret = secret.next(*hash);
-        *keys = Keys::derived(self.cipher, *hash, secret)?;
+        let (key, next) = Keys::derived(self.cipher, *hash, secret)?.split();
+        *counter = next;
+        // A resting session has no key to replace: it rebuilds from the new secret.
+        if let Some(expanded) = &mut self.expanded {
+            expanded.replace(sealing, key);
+        }
         Ok(())
+    }
+
+    /// Gives up the AEAD keys of both directions, about 1 KiB of expanded key state that a
+    /// connection with nothing in flight does not need, wiped as they go ([`Expanded`]). The
+    /// session keeps the secrets and sequence numbers they come from, and the next record
+    /// opened or sealed rebuilds them.
+    pub fn rest(&mut self) {
+        self.expanded = None;
+    }
+
+    /// Both directions' AEAD keys, rebuilt first if the session rests: from the current traffic
+    /// secrets (TLS 1.3) or the keys of the handshake (TLS 1.2). Takes the fields it needs
+    /// rather than the session, so the counters stay free to borrow beside the keys.
+    fn woken<'a>(
+        expanded: &'a mut Option<Expanded>,
+        cipher: Cipher,
+        schedule: &Schedule,
+    ) -> Result<&'a Pair, Error> {
+        if expanded.is_none() {
+            *expanded = Some(Session::rebuild(cipher, schedule)?);
+        }
+        match expanded {
+            Some(expanded) => Ok(expanded.keys()),
+            None => Err(Error::EncryptError),
+        }
+    }
+
+    /// Opens from `keys` on: the fuzz harness's client starts over with its first keys.
+    #[cfg(any(test, feature = "internals"))]
+    fn reopen(&mut self, keys: Keys) {
+        let (key, counter) = keys.split();
+        self.open = counter;
+        let expanded = self
+            .expanded
+            .as_mut()
+            .expect("the harness does not rest sessions");
+        expanded.replace(false, key);
+    }
+
+    #[cold]
+    fn rebuild(cipher: Cipher, schedule: &Schedule) -> Result<Expanded, Error> {
+        let (seal, open) = match schedule {
+            Schedule::Tls13 { hash, seal, open } => (
+                Keys::derived(cipher, *hash, seal)?,
+                Keys::derived(cipher, *hash, open)?,
+            ),
+            Schedule::Tls12 { seal, open } => {
+                (Keys::kept(cipher, seal, 0)?, Keys::kept(cipher, open, 0)?)
+            }
+        };
+        Ok(Expanded::new(seal.aead, open.aead))
     }
 
     /// Opens the complete record that starts `at` bytes into `buf` and runs to its end (header
@@ -511,6 +707,7 @@ impl Session {
         let header: [u8; HEADER] = buf[at..at + HEADER].try_into().expect("a whole header");
         let body_len = buf.len() - at - HEADER;
         let outer = header[0];
+        let aead = &Session::woken(&mut self.expanded, self.cipher, &self.schedule)?.open;
         let keys = &self.open;
         let (typ, content) = match self.framing {
             Framing::Tls13 => {
@@ -521,8 +718,7 @@ impl Session {
                     return Err(Error::PeerSentOversizedRecord);
                 }
                 let nonce = Nonce::assume_unique_for_key(keys.nonce());
-                let inner = keys
-                    .aead
+                let inner = aead
                     .open_within(nonce, Aad::from(header), buf, at + HEADER..)
                     .map_err(|_| Error::DecryptError)?;
                 // TLSInnerPlaintext: content, type and padding together (RFC 8446 5.4).
@@ -543,8 +739,7 @@ impl Session {
                 nonce[4..].copy_from_slice(&buf[at + HEADER..at + HEADER + 8]);
                 let version = [header[1], header[2]];
                 let aad = tls12_aad(keys.seq, outer, version, body_len - 8 - TAG);
-                let plain = keys
-                    .aead
+                let plain = aead
                     .open_within(
                         Nonce::assume_unique_for_key(nonce),
                         Aad::from(aad),
@@ -561,8 +756,7 @@ impl Session {
                 let version = [header[1], header[2]];
                 let aad = tls12_aad(keys.seq, outer, version, body_len - TAG);
                 let nonce = Nonce::assume_unique_for_key(keys.nonce());
-                let plain = keys
-                    .aead
+                let plain = aead
                     .open_within(nonce, Aad::from(aad), buf, at + HEADER..)
                     .map_err(|_| Error::DecryptError)?;
                 (outer, 0..plain.len())
@@ -791,6 +985,7 @@ impl Session {
         let (Plain::InPlace(n) | Plain::Slices { n, .. }) = plain;
         let prefix = self.framing.prefix();
         let total = prefix + n + self.framing.suffix();
+        let aead = &Session::woken(&mut self.expanded, self.cipher, &self.schedule)?.seal;
         let keys = &mut self.seal;
         let nonce = keys.nonce();
         let [len_hi, len_lo] = ((total - HEADER) as u16).to_be_bytes();
@@ -827,8 +1022,7 @@ impl Session {
         if self.framing == Framing::Tls13 {
             out[prefix + n] = typ;
         }
-        let tag = keys
-            .aead
+        let tag = aead
             .seal_in_place_separate_tag(nonce, aad, &mut out[prefix..tag_at])
             .map_err(|_| Error::EncryptError)?;
         out[tag_at..total].copy_from_slice(tag.as_ref());
@@ -1131,7 +1325,7 @@ pub mod harness {
             let connection = &mut connections[usize::from(suite) % count];
             let framing = connection.session.framing;
             let mut client = connection.keys();
-            connection.session.open = connection.keys();
+            connection.session.reopen(connection.keys());
             connection.session.quiet = 0;
             connection.session.owe_key_update = false;
 
@@ -1479,6 +1673,58 @@ mod tests {
                 }
                 exchange(&mut session, &mut client, round);
                 assert!(!session.owe_key_update);
+            }
+        }
+    }
+
+    #[test]
+    fn a_session_that_rested_continues_the_connection_through_key_updates() {
+        for suite in TLS13.into_iter().chain(TLS12) {
+            let (mut session, mut client) = established(suite);
+            let tls13 = session.framing == Framing::Tls13;
+            exchange(&mut session, &mut client, 0);
+            for round in 1..6 {
+                session.rest();
+                assert!(session.expanded.is_none());
+                if tls13 && round % 2 == 0 {
+                    // The key update arrives in the first record after the rest.
+                    client.refresh_traffic_keys().unwrap();
+                }
+                exchange(&mut session, &mut client, round);
+                assert!(session.expanded.is_some());
+                assert!(!session.owe_key_update, "{suite:?}");
+            }
+        }
+    }
+
+    /// The block that held a session's expanded keys is all zeroes once the session rests or
+    /// ends, and so is the slot of a key a key update replaced. The core's free list keeps the
+    /// block, so the test reads it where the keys were.
+    #[test]
+    fn expanded_keys_are_wiped_when_given_up() {
+        let bytes = |block: &MaybeUninit<Pair>| {
+            // SAFETY: the wipe wrote every byte of the block, and nothing wrote it since.
+            unsafe {
+                std::slice::from_raw_parts(
+                    std::ptr::from_ref(block).cast::<u8>(),
+                    size_of::<Pair>(),
+                )
+                .to_vec()
+            }
+        };
+        let spare = || BLOCKS.with(|blocks| blocks.borrow_mut().pop().unwrap());
+        for suite in TLS13.into_iter().chain(TLS12) {
+            for rest in [true, false] {
+                let (mut session, _) = established(suite);
+                let block: *const MaybeUninit<Pair> = &**session.expanded.as_ref().unwrap().0;
+                match rest {
+                    true => session.rest(),
+                    false => drop(session),
+                }
+                let given_up = spare();
+                assert!(std::ptr::eq(&*given_up, block), "{suite:?}");
+                assert!(bytes(&given_up).iter().all(|&b| b == 0), "{suite:?}");
+                BLOCKS.with(|blocks| blocks.borrow_mut().push(given_up));
             }
         }
     }

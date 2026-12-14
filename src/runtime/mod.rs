@@ -420,6 +420,8 @@ pub(crate) struct Core {
     idle_close_started: Notify,
     /// Open downstream connections.
     conns: Cell<usize>,
+    /// Connections that rested since the last tick, which then hands their memory back.
+    rested: Cell<usize>,
     /// Woken when the last connection of a draining core ends.
     conns_closed: Notify,
     /// Where this core's tunnels go once it drains towards a successor that takes them.
@@ -449,6 +451,7 @@ impl Core {
             retired,
             connections: metrics::ConnCounters::default(),
             draining: Cell::new(false),
+            rested: Cell::new(0),
             drain_started: Notify::new(),
             keep_alive: Cell::new(true),
             closing_idle: Cell::new(false),
@@ -656,6 +659,10 @@ impl Core {
             self.drain_started.notified().await;
         }
     }
+    /// Counts a connection that rested ([`Transport::rest`]).
+    pub(crate) fn rested(&self) {
+        self.rested.set(self.rested.get() + 1);
+    }
     /// Frees what the core's pools kept and nothing took for a whole tick, then hands the
     /// allocator's emptied pages back to the system.
     ///
@@ -663,14 +670,16 @@ impl Core {
     /// the allocator. A core that has gone quiet, such as one holding nothing but idle
     /// keep-alive connections after a burst of handshakes, makes no later call, and the pages
     /// the burst freed stay resident. So the core collects each tick, and at once, without the
-    /// delay, after its pools released buffers: those pages are known to be unused.
+    /// delay, after its pools released buffers or its connections rested: those pages are
+    /// known to be unused.
     fn release_unused(&self) {
         let released = self.bufs.trim()
             + crate::net::trim_pools()
             + self.exchanges.trim()
             + self.requests.trim()
             + self.h3_requests.trim()
-            + crate::proto::h2::trim_tasks();
+            + crate::proto::h2::trim_tasks()
+            + self.rested.replace(0);
         // SAFETY: `mi_collect` only frees and purges this thread's allocator state.
         unsafe { libmimalloc_sys::mi_collect(released > 0) };
     }

@@ -60,12 +60,17 @@ use std::future::{Future, poll_fn};
 use std::io::{self, IoSlice};
 use std::os::fd::AsFd;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 /// An unread request body up to this size is read and dropped to keep the connection;
 /// a longer one closes it.
 const MAX_DRAIN: u64 = 64 * 1024;
+/// How long a connection waits for its next request before it rests: it gives up what it
+/// holds only to go on (under TLS, the expanded keys of its record layer), and takes it back
+/// when the request comes. A connection idle this long is most likely waiting for a client's
+/// next page or poll, seconds or minutes away; taking the keys back costs a few microseconds.
+const REST: Duration = Duration::from_millis(500);
 /// How long a closing connection is read from, so the last response reaches a client that
 /// is still sending. Also how long a drain that closes idle connections waits for the first
 /// request of a connection that has carried none.
@@ -89,21 +94,36 @@ pub(crate) fn serve(conn: Accepted, mut io: Transport) -> impl Future<Output = (
         let mut waits = Waits::default();
         let close = loop {
             if carry.is_none() {
-                watch.set(Some(core.snapshot().plan.server.keep_alive));
-                let readable = io.readable();
-                tokio::pin!(readable);
-                let woken = poll_fn(|cx| {
-                    poll_idle(
-                        cx,
-                        core,
-                        &io,
-                        readable.as_mut(),
-                        &mut watch,
-                        drain.as_mut(),
-                        &mut waits,
-                    )
-                });
-                if let Err(close) = woken.await {
+                // Until the rest, then until the keep-alive timeout ([`poll_idle`]).
+                watch.set(Some(core.snapshot().plan.server.keep_alive.min(REST)));
+                waits.clear(Waits::RESTED);
+                let woken = loop {
+                    let woken = {
+                        let readable = io.readable();
+                        tokio::pin!(readable);
+                        poll_fn(|cx| {
+                            poll_idle(
+                                cx,
+                                core,
+                                &io,
+                                readable.as_mut(),
+                                &mut watch,
+                                drain.as_mut(),
+                                &mut waits,
+                            )
+                        })
+                        .await
+                    };
+                    match woken {
+                        Ok(Woken::Rest(left)) => {
+                            io.rest();
+                            core.rested();
+                            watch.set(Some(left));
+                        }
+                        woken => break woken,
+                    }
+                };
+                if let Err(close) = woken {
                     break close;
                 }
             }
@@ -206,6 +226,8 @@ impl Waits {
     const DRAIN_WATCHED: u8 = 1;
     /// The connection has carried a request.
     const SERVED: u8 = 2;
+    /// This wait is past its rest: its deadline is the keep-alive timeout.
+    const RESTED: u8 = 4;
 
     fn has(&self, flag: u8) -> bool {
         self.0 & flag != 0
@@ -214,12 +236,26 @@ impl Waits {
     fn set(&mut self, flag: u8) {
         self.0 |= flag;
     }
+
+    fn clear(&mut self, flag: u8) {
+        self.0 &= !flag;
+    }
+}
+
+/// How a wait for the next request ends, short of closing the connection.
+enum Woken {
+    /// Bytes arrived.
+    Readable,
+    /// The connection has waited [`REST`]: it rests, then waits the rest of its keep-alive
+    /// timeout, this long.
+    Rest(Duration),
 }
 
 /// The wait for the next request, the connection's first or a later one: until the connection
 /// is readable, without holding any buffer (idle keep-alive connections cost only their socket
-/// and their task's state). Ends on keep-alive timeout or shutdown. A poll function rather
-/// than an `async fn`, so the wait adds no state of its own to the connection's task.
+/// and their task's state). Ends on keep-alive timeout or shutdown, and once on the way, at
+/// [`REST`], for the connection to rest. A poll function rather than an `async fn`, so the
+/// wait adds no state of its own to the connection's task.
 fn poll_idle(
     cx: &mut Context<'_>,
     core: &Core,
@@ -228,12 +264,12 @@ fn poll_idle(
     watch: &mut Deadline,
     drain: Pin<&mut impl Future<Output = ()>>,
     waits: &mut Waits,
-) -> Poll<Result<(), Close>> {
+) -> Poll<Result<Woken, Close>> {
     // A request that has arrived is answered even while draining, with `Connection: close`:
     // its client sent it before it could know, and it may be the first request of a
     // connection, which clients do not retry.
     if let Poll::Ready(ready) = readable.poll(cx) {
-        return Poll::Ready(ready.map_err(Close::Io));
+        return Poll::Ready(ready.map(|()| Woken::Readable).map_err(Close::Io));
     }
     // The drain signal is polled once per connection: it keeps this task's waker from then on,
     // and each later wait reads the flag when it is woken. Polling it per wait would take the
@@ -249,10 +285,18 @@ fn poll_idle(
         // one that came since the reactor last ran. So a shutdown asks the kernel before it
         // closes.
         if io.input_pending() {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(Woken::Readable));
         }
         if waits.has(Waits::SERVED) {
             return Poll::Ready(Err(Close::Shutdown));
+        }
+        // A closing connection does not rest: its deadline is the keep-alive timeout again,
+        // what is left of it after the wait so far.
+        if !waits.has(Waits::RESTED) {
+            waits.set(Waits::RESTED);
+            let keep_alive = core.snapshot().plan.server.keep_alive;
+            let left = keep_alive.saturating_sub(REST) + watch.left().unwrap_or_default();
+            watch.set(Some(left));
         }
         // A connection that has carried no request is not idle: its client opened it to send
         // one, which over TLS leaves right behind the handshake and can arrive a moment after
@@ -262,7 +306,15 @@ fn poll_idle(
             watch.set(Some(LINGER));
         }
     }
-    watch.poll_expired(cx).map(|()| Err(Close::Timeout))
+    ready!(watch.poll_expired(cx));
+    if !waits.has(Waits::RESTED) {
+        waits.set(Waits::RESTED);
+        let keep_alive = core.snapshot().plan.server.keep_alive;
+        if let Some(left) = keep_alive.checked_sub(REST).filter(|left| !left.is_zero()) {
+            return Poll::Ready(Ok(Woken::Rest(left)));
+        }
+    }
+    Poll::Ready(Err(Close::Timeout))
 }
 
 /// One read, bounded by the connection's deadline.
