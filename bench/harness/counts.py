@@ -68,6 +68,11 @@ JITTER_ENTROPY = re.compile(
 # The marker reaches the proxy after its last response; this gives it time to see the
 # client's close and release the connection before the counters are read.
 SETTLE_S = 0.3
+# A connection gives memory back a while after it goes quiet: upstreamer rests an idle
+# HTTP/1.1 connection's TLS keys after a second and hands freed pages back on its next
+# one-second tick. The idle reading waits this long after the last connection's first response,
+# so it counts connections that sit idle, not ones that have just answered.
+IDLE_S = 2.5
 # Functions listed per scenario: in the report, in the profile written next to it, and how many
 # of the costliest have their callers listed there.
 REPORT_TOP = 10
@@ -682,6 +687,7 @@ def idle(binary: Path, plan: Plan, assets: Assets, run_dir: Path, trace: bool = 
             opened = int(re.search(r"open=(\d+)", _until(client, "BENCH_IDLE_READY")).group(1))
             if opened != plan.n:
                 raise RuntimeError(f"idle client opened {opened} of {plan.n} connections")
+            time.sleep(IDLE_S)
             counters = _mark(tracer)
             after = pss(proxy.pid)
         finally:
