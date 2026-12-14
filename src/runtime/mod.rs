@@ -396,6 +396,8 @@ pub(crate) struct Core {
     pub requests: slots::Slots,
     /// HTTP/3 request futures have a different layout, so they need their own free list.
     pub h3_requests: slots::Slots,
+    /// The tasks that run HTTP/3 request streams, kept for the next stream.
+    pub h3_runners: crate::proto::h3::Runners,
     pub upstreams: Pools,
     pub clock: Clock,
     /// This core's access log buffers; written when the core drops.
@@ -445,6 +447,7 @@ impl Core {
             exchanges: ExchangePool::default(),
             requests: slots::Slots::default(),
             h3_requests: slots::Slots::default(),
+            h3_runners: crate::proto::h3::Runners::default(),
             upstreams: Pools::default(),
             clock: Clock::new(),
             access: access::Writer::new(generation.access.clone()),
@@ -678,6 +681,7 @@ impl Core {
             + self.exchanges.trim()
             + self.requests.trim()
             + self.h3_requests.trim()
+            + self.h3_runners.trim()
             + crate::proto::h2::trim_tasks()
             + self.rested.replace(0);
         // SAFETY: `mi_collect` only frees and purges this thread's allocator state.

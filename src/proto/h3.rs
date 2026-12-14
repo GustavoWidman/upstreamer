@@ -35,12 +35,14 @@ use crate::pipeline::{self, Response};
 use crate::plan::{ListenerKey, ServerParams};
 use crate::proxy::timer::Deadline;
 use crate::runtime::Core;
+use crate::spare::Spare;
 use bytes::Buf;
 use quic::Code;
 use request::{Broken, NoHead};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Poll, Waker};
 use tokio::sync::Notify;
 
 type Connection = conn::Connection<quinn::Connection>;
@@ -124,15 +126,7 @@ async fn accept(
                     request.recv.stop(Code::RequestRejected);
                     request.send.reset(Code::RequestRejected);
                 }
-                Some(request) => {
-                    let open = streams.open();
-                    // Spawn only the stream handles. The larger pipeline future runs
-                    // in a block the core can reuse once this stream finishes.
-                    let core = core.clone();
-                    tokio::task::spawn_local(async move {
-                        core.h3_requests.run(stream(&core, info, request, open)).await;
-                    });
-                }
+                Some(request) => core.h3_runners.start(core, info, request, streams.open()),
                 None => {
                     if let Some(code) = conn.fault() {
                         debug!("core {}: h3 from {}: closed for {code:?}", core.index, info.remote);
@@ -142,6 +136,87 @@ async fn accept(
             },
             () = async { streams.finished().await; delivered(quic).await }, if draining => return,
         }
+    }
+}
+
+/// The tasks that run request streams. A task that finished one waits for the next, so
+/// a request starts with a wake-up rather than a spawn, which allocates the task: a core
+/// allocates none once it has run its busiest moment's streams at once. A trim ends the
+/// tasks no stream took since the last one.
+#[derive(Default)]
+pub(crate) struct Runners {
+    idle: RefCell<Spare<Rc<Runner>>>,
+}
+
+/// A stream for a runner task to run.
+struct Job(ConnInfo, Request, OpenStream);
+
+#[derive(Default)]
+struct Runner {
+    job: Cell<Option<Job>>,
+    /// Set by a trim: the task ends instead of waiting for a job.
+    ended: Cell<bool>,
+    /// The task, while it waits for a job.
+    waker: Cell<Option<Waker>>,
+}
+
+impl Runner {
+    fn wake(&self) {
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
+}
+
+impl Runners {
+    fn start(&self, core: &Rc<Core>, info: ConnInfo, request: Request, open: OpenStream) {
+        let job = Job(info, request, open);
+        let idle = self.idle.borrow_mut().pop();
+        if let Some(runner) = idle {
+            runner.job.set(Some(job));
+            return runner.wake();
+        }
+        let runner = Rc::new(Runner::default());
+        runner.job.set(Some(job));
+        tokio::task::spawn_local(run(core.clone(), runner));
+    }
+
+    /// Ends the tasks no stream took since the last trim. Returns how many.
+    pub fn trim(&self) -> usize {
+        let mut ended = Vec::new();
+        let count = self
+            .idle
+            .borrow_mut()
+            .trim_with(|runner| ended.push(runner));
+        // Woken outside the borrow: a runner may end at once.
+        for runner in ended {
+            runner.ended.set(true);
+            runner.wake();
+        }
+        count
+    }
+}
+
+/// A runner task: each stream it is handed, until the end. The stream's own future runs in a
+/// block the core reuses once the stream finishes, so the waiting task stays small.
+async fn run(core: Rc<Core>, runner: Rc<Runner>) {
+    loop {
+        let job = std::future::poll_fn(|cx| match runner.job.take() {
+            Some(job) => Poll::Ready(Some(job)),
+            None if runner.ended.get() => Poll::Ready(None),
+            None => {
+                runner.waker.set(Some(cx.waker().clone()));
+                Poll::Pending
+            }
+        })
+        .await;
+        let Some(Job(info, request, open)) = job else {
+            return;
+        };
+        core.h3_requests
+            .run(stream(&core, info, request, open))
+            .await;
+        core.h3_runners.idle.borrow_mut().push(runner.clone());
     }
 }
 
