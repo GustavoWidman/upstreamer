@@ -450,7 +450,9 @@ thread_local! {
 /// Frees the buffers of this core's ciphertext and lending pools that nothing took since the
 /// last trim. Returns how many.
 pub(crate) fn trim_pools() -> usize {
-    CIPHERTEXT.try_with(BufPool::trim).unwrap_or(0) + buf::trim_lending()
+    CIPHERTEXT.try_with(BufPool::trim).unwrap_or(0)
+        + buf::trim_lending()
+        + crate::tls::record::trim_blocks()
 }
 
 /// A 64 KiB ciphertext buffer from this core's pool: room for three records of the largest
@@ -619,6 +621,14 @@ impl TlsStream {
             filling: None,
             closing: false,
         })
+    }
+
+    /// Drops the session's expanded keys while nothing is in flight; the next record opened or
+    /// sealed rebuilds them ([`Session::rest`]).
+    pub fn rest(&mut self) {
+        if self.rx.is_none() && self.tx.is_none() && self.filling.is_none() && !self.closing {
+            self.session.rest();
+        }
     }
 
     /// `rx` holds whatever arrived after the handshake's last record, `tx` the records the
@@ -1192,6 +1202,13 @@ impl Transport {
                 let tls = &**tls;
                 Some((tls.sock.fd(), Some(tls.state())))
             }
+        }
+    }
+    /// Gives up what the transport holds only to go on, for a connection that waits for its
+    /// peer: under TLS, the record layer's expanded keys ([`TlsStream::rest`]).
+    pub fn rest(&mut self) {
+        if let Transport::Tls(tls) = self {
+            tls.rest();
         }
     }
     /// Graceful close: TLS close_notify where applicable, then shutdown(WR).
