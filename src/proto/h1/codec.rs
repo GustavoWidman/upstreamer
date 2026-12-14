@@ -652,14 +652,22 @@ fn push_field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 
 /// Writes the head's fields that may cross this hop: no hop-by-hop field, no Content-Length
 /// (framing is written from the body), none tagged `also_skip`, and no value that would break
-/// the field line.
+/// the field line. Fields are stored as their lines, so each run of written fields that follow
+/// each other in the buffer goes out in one copy.
 fn push_end_to_end(out: &mut Vec<u8>, fields: &Fields, also_skip: Option<Known>) {
-    for (name, value, tag) in fields.live_on_a_line() {
+    let mut run = 0..0;
+    for (line, tag) in fields.lines() {
         if tag.hop_by_hop() || tag == Known::ContentLength || Some(tag) == also_skip {
             continue;
         }
-        push_field(out, name, value);
+        if line.start == run.end {
+            run.end = line.end;
+        } else {
+            out.extend_from_slice(&fields.buf[run]);
+            run = line;
+        }
     }
+    out.extend_from_slice(&fields.buf[run]);
 }
 
 /// `Connection: upgrade` and the head's Upgrade fields, for a 101 or an upgrade request.

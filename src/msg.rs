@@ -14,6 +14,7 @@
 //! then [`RequestHead::set_host`].
 
 use smallvec::SmallVec;
+use std::ops::Range;
 
 /// Byte range into the owning head's buffer. Heads are capped well below 4 GiB, so `u32`
 /// suffices.
@@ -424,19 +425,30 @@ pub(crate) struct Field {
     pub tag: Known,
     /// Cleared instead of shifting the table when a field is removed.
     pub live: bool,
+    /// The value holds no CR, LF or NUL: it came from a parser that refuses them, or the proxy
+    /// wrote it from bytes of its own. Edits never change a value in place, so such a field
+    /// needs no second look before it is written on a field line.
+    pub clean: bool,
+}
+
+impl Field {
+    /// The field's line in its buffer, `name: value\r\n`: every field is stored that way.
+    pub fn line(&self) -> Range<usize> {
+        self.name.start as usize..self.value.end as usize + 2
+    }
 }
 
 /// The header block of one head: an append-only byte buffer and a field table into it.
 /// Edits append (set) or clear `live` (remove); nothing is moved, so spans stay valid.
 /// Names are stored lowercase; values with surrounding spaces and tabs trimmed.
+///
+/// Each field is stored as the HTTP/1.1 field line it is written as, `name: value\r\n`, with
+/// its spans on the name and the value, so fields that follow each other in the buffer go out
+/// in one copy.
 #[derive(Debug, Default)]
 pub(crate) struct Fields {
     pub buf: Vec<u8>,
     pub table: Vec<Field>,
-    /// The first `parsed` fields came from a parser that refuses CR, LF and NUL in values.
-    /// Edits never change a value in place, so those fields need no second look before they
-    /// are written on a field line.
-    parsed: usize,
 }
 
 /// What [`Fields::rollback`] restores: the table and buffer lengths, and which fields were
@@ -463,12 +475,13 @@ impl Fields {
     pub fn clear(&mut self) {
         self.buf.clear();
         self.table.clear();
-        self.parsed = 0;
     }
 
     /// Marks every field so far as parsed: its value holds no CR, LF or NUL.
     pub fn mark_parsed(&mut self) {
-        self.parsed = self.table.len();
+        for f in &mut self.table {
+            f.clean = true;
+        }
     }
 
     /// Bytes the buffer and the table keep allocated.
@@ -482,39 +495,79 @@ impl Fields {
         Span::new(start, self.buf.len())
     }
 
-    /// Writes a value into the buffer for [`Fields::append_span`], so several fields can
-    /// share one copy of it.
-    pub fn write_value(&mut self, write: impl FnOnce(&mut Vec<u8>)) -> Span {
-        let start = self.buf.len();
-        write(&mut self.buf);
-        Span::new(start, self.buf.len())
+    /// Appends the field line `name: value\r\n`, `name` already lowercase, and its entry.
+    fn line(&mut self, name: &[u8], tag: Known, value: &[u8], clean: bool) {
+        self.buf.reserve(name.len() + value.len() + 4);
+        let name = self.copy(name);
+        self.value(name, tag, value, clean);
     }
 
-    /// Appends a field named `name` (lowercase, tagged `tag`) whose value is a span of the
-    /// buffer.
-    pub fn append_span(&mut self, name: &[u8], tag: Known, value: Span) {
-        let name = self.copy(name);
+    /// Completes the line of a field whose name is the buffer's last bytes.
+    fn value(&mut self, name: Span, tag: Known, value: &[u8], clean: bool) {
+        self.buf.extend_from_slice(b": ");
+        let value = self.copy(value);
+        self.buf.extend_from_slice(b"\r\n");
         self.table.push(Field {
             name,
             value,
             tag,
             live: true,
+            clean,
+        });
+    }
+
+    /// Appends a field the proxy writes from bytes of its own, which hold no CR, LF or NUL:
+    /// `name` lowercase and tagged `tag`.
+    pub fn append_own(&mut self, name: &[u8], tag: Known, value: &[u8]) {
+        debug_assert!(
+            !value.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0)),
+            "a value of the proxy's own fits on a field line"
+        );
+        self.line(name, tag, value, true);
+    }
+
+    /// Appends a field named `name` (lowercase, tagged `tag`) whose value `write` appends to
+    /// the buffer, and returns where the value lies. `clean`: the value holds no CR, LF or NUL.
+    pub fn append_with(
+        &mut self,
+        name: &[u8],
+        tag: Known,
+        clean: bool,
+        write: impl FnOnce(&mut Vec<u8>),
+    ) -> Span {
+        let name = self.copy(name);
+        self.buf.extend_from_slice(b": ");
+        let start = self.buf.len();
+        write(&mut self.buf);
+        let value = Span::new(start, self.buf.len());
+        self.buf.extend_from_slice(b"\r\n");
+        self.table.push(Field {
+            name,
+            value,
+            tag,
+            live: true,
+            clean,
+        });
+        value
+    }
+
+    /// Appends a field named `name` (lowercase, tagged `tag`) whose value is a copy of the
+    /// buffer's bytes at `value`, such as another field's value.
+    pub fn append_copy(&mut self, name: &[u8], tag: Known, value: Span, clean: bool) {
+        self.append_with(name, tag, clean, |buf| {
+            buf.extend_from_within(value.start as usize..value.end as usize);
         });
     }
 
     /// Appends a field with a wire name of any case (lowercased here) and tags it.
     pub fn push(&mut self, name: &[u8], value: &[u8]) {
-        let start = self.buf.len();
-        self.buf.extend(name.iter().map(u8::to_ascii_lowercase));
-        let name = Span::new(start, self.buf.len());
-        let tag = Known::from_lowercase(name.get(&self.buf));
-        let value = self.copy(trim_ows(value));
-        self.table.push(Field {
-            name,
-            value,
-            tag,
-            live: true,
-        });
+        let value = trim_ows(value);
+        self.buf.reserve(name.len() + value.len() + 4);
+        let name = self.copy(name);
+        let lower = &mut self.buf[name.start as usize..];
+        lower.make_ascii_lowercase();
+        let tag = Known::from_lowercase(lower);
+        self.value(name, tag, value, false);
     }
 
     /// First live field with this tag.
@@ -573,26 +626,12 @@ impl Fields {
     }
 
     pub fn append(&mut self, name: &HeaderName, value: &[u8]) {
-        let name_span = self.copy(&name.name);
-        let value = self.copy(value);
-        self.table.push(Field {
-            name: name_span,
-            value,
-            tag: name.tag,
-            live: true,
-        });
+        self.line(&name.name, name.tag, value, false);
     }
 
     pub fn append_known(&mut self, tag: Known, value: &[u8]) {
         debug_assert!(tag != Known::Other, "append other fields by name");
-        let name = self.copy(tag.name());
-        let value = self.copy(value);
-        self.table.push(Field {
-            name,
-            value,
-            tag,
-            live: true,
-        });
+        self.line(tag.name(), tag, value, false);
     }
 
     /// Every live field in order: (lowercase name, value, tag).
@@ -603,12 +642,12 @@ impl Fields {
             .map(|f| (f.name.get(&self.buf), f.value.get(&self.buf), f.tag))
     }
 
-    /// Live fields whose value can go on a field line, without CR, LF or NUL.
-    pub fn live_on_a_line(&self) -> impl Iterator<Item = (&[u8], &[u8], Known)> + '_ {
-        self.table.iter().enumerate().filter_map(|(i, f)| {
-            let value = f.value.get(&self.buf);
-            let fits = i < self.parsed || memchr::memchr3(b'\r', b'\n', 0, value).is_none();
-            (f.live && fits).then(|| (f.name.get(&self.buf), value, f.tag))
+    /// The lines of the live fields whose value can go on a field line, without CR, LF or
+    /// NUL, as ranges of [`Fields::buf`], with their tags.
+    pub fn lines(&self) -> impl Iterator<Item = (Range<usize>, Known)> + '_ {
+        self.table.iter().filter_map(|f| {
+            let fits = f.clean || memchr::memchr3(b'\r', b'\n', 0, f.value.get(&self.buf)).is_none();
+            (f.live && fits).then(|| (f.line(), f.tag))
         })
     }
 
@@ -630,7 +669,6 @@ impl Fields {
     pub fn rollback(&mut self, checkpoint: Checkpoint) {
         self.table.truncate(checkpoint.table);
         self.buf.truncate(checkpoint.buf);
-        self.parsed = self.parsed.min(self.table.len());
         for (i, f) in self.table.iter_mut().enumerate() {
             f.live = checkpoint.live[i / 64] >> (i % 64) & 1 == 1;
         }
@@ -682,6 +720,7 @@ impl Fields {
     fn push_joined<'v>(&mut self, name: &[u8], values: impl Iterator<Item = &'v [u8]>, sep: &[u8]) {
         let name = self.copy(name);
         let tag = Known::from_lowercase(name.get(&self.buf));
+        self.buf.extend_from_slice(b": ");
         let start = self.buf.len();
         for (i, v) in values.enumerate() {
             if i > 0 {
@@ -689,11 +728,14 @@ impl Fields {
             }
             self.buf.extend_from_slice(v);
         }
+        let value = Span::new(start, self.buf.len());
+        self.buf.extend_from_slice(b"\r\n");
         self.table.push(Field {
             name,
-            value: Span::new(start, self.buf.len()),
+            value,
             tag,
             live: true,
+            clean: false,
         });
     }
 }

@@ -264,7 +264,9 @@ pub(crate) async fn forward(
 ) -> Result<Response, ProxyError> {
     let upgrade = wants_upgrade(ex);
     let received = ex.req.fields.checkpoint();
-    ex.req.fields.push(b"via", via(ex.req.version));
+    ex.req
+        .fields
+        .append_own(b"via", Known::Other, via(ex.req.version));
     client::write_request_head(ex, plan, up_framing(&body), upgrade);
     ex.req.fields.rollback(received);
     let up = &*snap.upstreams;
@@ -582,7 +584,8 @@ async fn attempt(
     // A response forwarded without a Date carries the time it arrived (RFC 9110 §6.6.1).
     if head.fields.get(Known::Date).is_none() {
         let date = *core.clock.http_date.borrow();
-        head.fields.append_known(Known::Date, &date);
+        head.fields
+            .append_own(Known::Date.name(), Known::Date, &date);
     }
 
     if head.status == Status::SWITCHING_PROTOCOLS {
