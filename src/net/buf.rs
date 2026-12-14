@@ -9,6 +9,7 @@
 //! A [`Lender`] reads into large buffers of a pool of its thread and lends their bytes out as
 //! `Bytes` that own the buffer, for a writer that keeps what it is given after the write.
 
+use crate::spare::Spare;
 use bytes::{Bytes, BytesMut};
 use smallvec::SmallVec;
 use std::cell::RefCell;
@@ -18,23 +19,37 @@ pub(crate) const SMALL: usize = 16 * 1024;
 pub(crate) const LARGE: usize = 64 * 1024;
 
 /// Free buffers kept per class: a burst of 1000 connections must not pin 16 MiB afterwards.
+/// What a burst leaves below the cap goes at the next ticks ([`BufPool::trim`]).
 const KEEP_SMALL: usize = 256;
 const KEEP_LARGE: usize = 64;
 
-#[derive(Default)]
 pub(crate) struct BufPool {
-    small: RefCell<Vec<BytesMut>>,
+    small: RefCell<Spare<BytesMut>>,
     large: RefCell<Large>,
+}
+
+/// Small buffers a trim leaves: a proxied request holds two at once, the client's reads and
+/// the origin's, a few requests in flight take a few pairs, and the first ones after a quiet
+/// spell must not allocate them.
+const FLOOR_SMALL: usize = 4;
+
+impl Default for BufPool {
+    fn default() -> Self {
+        BufPool {
+            small: RefCell::new(Spare::keeping(FLOOR_SMALL)),
+            large: RefCell::default(),
+        }
+    }
 }
 
 /// The free large buffers, in two states that share [`KEEP_LARGE`].
 #[derive(Default)]
 struct Large {
-    cleared: Vec<BytesMut>,
+    cleared: Spare<BytesMut>,
     /// Buffers whose `LARGE` bytes are all initialised (`len() == LARGE`). A cleared loan
     /// never takes one: clearing loses the record that its bytes are initialised, so a buffer
     /// passed back and forth between the two kinds of loan would be zeroed on every round.
-    filled: Vec<BytesMut>,
+    filled: Spare<BytesMut>,
 }
 
 impl Large {
@@ -44,6 +59,13 @@ impl Large {
 }
 
 impl BufPool {
+    /// Frees the buffers no loan took since the last trim. Returns how many.
+    pub fn trim(&self) -> usize {
+        let mut large = self.large.borrow_mut();
+        self.small.borrow_mut().trim_with(drop)
+            + large.cleared.trim_with(drop)
+            + large.filled.trim_with(drop)
+    }
     pub fn take(&self) -> BytesMut {
         self.small
             .borrow_mut()
@@ -227,6 +249,11 @@ impl Drop for Lent {
 
 fn home(pool: &BufPool) -> usize {
     std::ptr::from_ref(pool).addr()
+}
+
+/// Frees the buffers of this thread's lending pool that no loan took since the last trim.
+pub(crate) fn trim_lending() -> usize {
+    LENDING.try_with(BufPool::trim).unwrap_or(0)
 }
 
 fn take_lending() -> BytesMut {

@@ -5,6 +5,7 @@
 //! polled, so it lives in a block of its own; the blocks come from a per-core free list, so
 //! a stream allocates nothing once the core has served its busiest moment.
 
+use crate::spare::Spare;
 use std::alloc::{self, Layout};
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -19,14 +20,14 @@ const KEEP: usize = 1024;
 /// gets a block of its own that is not kept.
 struct Blocks {
     layout: Cell<Option<Layout>>,
-    free: RefCell<Vec<NonNull<u8>>>,
+    free: RefCell<Spare<NonNull<u8>>>,
 }
 
 thread_local! {
     static BLOCKS: Blocks = const {
         Blocks {
             layout: Cell::new(None),
-            free: RefCell::new(Vec::new()),
+            free: RefCell::new(Spare::new()),
         }
     };
 }
@@ -48,6 +49,16 @@ impl Blocks {
         })
     }
 
+    fn trim(&self) -> usize {
+        let Some(layout) = self.layout.get() else {
+            return 0;
+        };
+        self.free.borrow_mut().trim_with(|block| {
+            // SAFETY: every kept block was allocated with the kept layout.
+            unsafe { alloc::dealloc(block.as_ptr(), layout) }
+        })
+    }
+
     fn put(&self, block: NonNull<u8>, layout: Layout) {
         let mut free = self.free.borrow_mut();
         if self.layout.get() == Some(layout) && free.len() < KEEP {
@@ -62,12 +73,17 @@ impl Blocks {
 impl Drop for Blocks {
     fn drop(&mut self) {
         if let Some(layout) = self.layout.get() {
-            for block in self.free.get_mut().drain(..) {
+            for block in self.free.get_mut().drain() {
                 // SAFETY: every kept block was allocated with the kept layout.
                 unsafe { alloc::dealloc(block.as_ptr(), layout) };
             }
         }
     }
+}
+
+/// Frees the blocks of this thread no stream took since the last trim. Returns how many.
+pub(crate) fn trim() -> usize {
+    BLOCKS.try_with(Blocks::trim).unwrap_or(0)
 }
 
 /// A future in a recycled block. Dropping it drops the future, finished or not.

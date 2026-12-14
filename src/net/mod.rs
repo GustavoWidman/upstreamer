@@ -447,6 +447,12 @@ thread_local! {
     static CIPHERTEXT: BufPool = BufPool::default();
 }
 
+/// Frees the buffers of this core's ciphertext and lending pools that nothing took since the
+/// last trim. Returns how many.
+pub(crate) fn trim_pools() -> usize {
+    CIPHERTEXT.try_with(BufPool::trim).unwrap_or(0) + buf::trim_lending()
+}
+
 /// A 64 KiB ciphertext buffer from this core's pool: room for three records of the largest
 /// size a peer may send.
 pub(crate) fn take_ciphertext() -> BytesMut {
