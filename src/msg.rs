@@ -520,16 +520,7 @@ impl Fields {
 
     /// Appends the field line `name: value\r\n`, `name` already lowercase, and its entry.
     fn line(&mut self, name: &[u8], tag: Known, value: &[u8], clean: bool) {
-        self.buf.reserve(name.len() + value.len() + 4);
-        let name = self.copy(name);
-        self.value(name, tag, value, clean);
-    }
-
-    /// Completes the line of a field whose name is the buffer's last bytes.
-    fn value(&mut self, name: Span, tag: Known, value: &[u8], clean: bool) {
-        self.buf.extend_from_slice(b": ");
-        let value = self.copy(value);
-        self.buf.extend_from_slice(b"\r\n");
+        let (name, value) = write_line(&mut self.buf, name, value);
         self.add(Field {
             name,
             value,
@@ -643,13 +634,17 @@ impl Fields {
 
     /// Appends a field with a wire name of any case (lowercased here) and tags it.
     pub fn push(&mut self, name: &[u8], value: &[u8]) {
-        let value = trim_ows(value);
-        self.buf.reserve(name.len() + value.len() + 4);
-        let name = self.copy(name);
-        let lower = &mut self.buf[name.start as usize..];
+        let (name, value) = write_line(&mut self.buf, name, trim_ows(value));
+        let lower = &mut self.buf[name.start as usize..name.end as usize];
         lower.make_ascii_lowercase();
         let tag = Known::from_lowercase(lower);
-        self.value(name, tag, value, false);
+        self.add(Field {
+            name,
+            value,
+            tag,
+            live: true,
+            clean: false,
+        });
     }
 
     /// First live field with this tag.
@@ -837,6 +832,33 @@ impl Fields {
             clean: false,
         });
     }
+}
+
+/// Appends `name: value\r\n` to `buf` with one capacity check, and returns where the name and
+/// the value lie.
+fn write_line(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) -> (Span, Span) {
+    let start = buf.len();
+    let len = name.len() + value.len() + 4;
+    buf.reserve(len);
+    // SAFETY: `reserve` made room for `len` more bytes past `start`, and the four writes fill
+    // exactly that many: the name, `: `, the value and CRLF, each from a slice that cannot
+    // overlap the buffer's spare capacity.
+    unsafe {
+        let at = buf.as_mut_ptr().add(start);
+        std::ptr::copy_nonoverlapping(name.as_ptr(), at, name.len());
+        let at = at.add(name.len());
+        at.cast::<[u8; 2]>().write_unaligned(*b": ");
+        std::ptr::copy_nonoverlapping(value.as_ptr(), at.add(2), value.len());
+        at.add(2 + value.len())
+            .cast::<[u8; 2]>()
+            .write_unaligned(*b"\r\n");
+        buf.set_len(start + len);
+    }
+    let value_start = start + name.len() + 2;
+    (
+        Span::new(start, start + name.len()),
+        Span::new(value_start, value_start + value.len()),
+    )
 }
 
 /// A path that starts with `/`, is percent-decoded, and has no empty, `.` or `..` segments,
