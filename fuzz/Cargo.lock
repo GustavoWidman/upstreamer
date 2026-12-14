@@ -1044,6 +1044,7 @@ dependencies = [
  "quinn-proto",
  "rcgen",
  "regex-automata",
+ "ring",
  "rustc-hash",
  "rustls",
  "rustls-pki-types",
