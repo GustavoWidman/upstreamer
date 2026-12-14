@@ -2,7 +2,7 @@
 //! by fields with lowercase names (RFC 9113 section 8, RFC 9114 section 4), so one builder
 //! judges the fields of either as they are decoded and writes them into a [`RequestHead`].
 
-use crate::msg::{RequestHead, Status, Version, is_authority};
+use crate::msg::{Known, RequestHead, Status, Version, is_authority};
 
 /// The protocol a head arrived over. The two differ in what a field section may decode to,
 /// and in what they make of a few faults.
@@ -69,6 +69,19 @@ pub(super) fn clean(wire: Wire, value: &[u8]) -> bool {
         && !value.iter().fold(false, |bad, &b| {
             bad | ((b < 0x20 && b != b'\t') | (b == 0x7f))
         })
+}
+
+/// [`connection_specific`] for a field by its tag.
+fn connection_specific_tag(tag: Known, value: &[u8]) -> bool {
+    match tag {
+        Known::Connection
+        | Known::KeepAlive
+        | Known::ProxyConnection
+        | Known::TransferEncoding
+        | Known::Upgrade => true,
+        Known::Te => !value.eq_ignore_ascii_case(b"trailers"),
+        _ => false,
+    }
 }
 
 /// Whether a field is one neither protocol's messages may carry: connection-specific, or TE
@@ -204,12 +217,14 @@ impl<'a> HeadBuilder<'a> {
             self.fate = Fate::Malformed;
             return;
         }
-        if connection_specific(name, value) {
+        // The name is a lowercase token, so its tag is the one the head would give it.
+        let tag = Known::from_lowercase(name);
+        if connection_specific_tag(tag, value) {
             self.fate = Fate::Malformed;
             return;
         }
-        match name {
-            b"content-length" => {
+        match tag {
+            Known::ContentLength => {
                 let Some(length) = crate::proto::parse_length(value) else {
                     self.fate = Fate::Malformed;
                     return;
@@ -223,7 +238,7 @@ impl<'a> HeadBuilder<'a> {
                     }
                 }
             }
-            b"cookie" => {
+            Known::Cookie => {
                 if !self.cookies.is_empty() {
                     self.cookies.extend_from_slice(b"; ");
                 }
@@ -231,19 +246,20 @@ impl<'a> HeadBuilder<'a> {
                 return;
             }
             // One Host, naming an authority, as on HTTP/1.1 (RFC 9112 3.2).
-            b"host" if self.host.is_some() || (value.is_empty() && self.wire == Wire::H3) => {
+            Known::Host if self.host.is_some() || (value.is_empty() && self.wire == Wire::H3) => {
                 self.fate = self.unnamed();
                 return;
             }
-            b"host" if !is_authority(value) => return self.reject(Status::BAD_REQUEST),
-            b"host" => self.host = Some(self.staged(value)),
+            Known::Host if !is_authority(value) => return self.reject(Status::BAD_REQUEST),
+            Known::Host => self.host = Some(self.staged(value)),
             _ => {}
         }
         if !self.line {
             self.set_line();
         }
         if self.fate == Fate::Accept {
-            self.request.push_field(name, value);
+            // `clean` refused CR, LF and NUL in the value.
+            self.request.fields.push_lowercase(name, tag, value, true);
         }
     }
 
@@ -339,7 +355,9 @@ impl<'a> HeadBuilder<'a> {
     /// HTTP/1.1 origin gets it.
     fn name_authority(&mut self) {
         if !self.cookies.is_empty() {
-            self.request.push_field(b"cookie", self.cookies);
+            self.request
+                .fields
+                .push_lowercase(b"cookie", Known::Cookie, self.cookies, true);
         }
         // An empty `:authority` counts as none on HTTP/2; HTTP/3 forbids it (RFC 9114 4.3.1).
         let authority = match self.authority {
@@ -359,7 +377,11 @@ impl<'a> HeadBuilder<'a> {
                 self.fate = self.unnamed();
                 return;
             }
-            (Some(authority), None) => self.request.push_field(b"host", authority),
+            (Some(authority), None) => {
+                self.request
+                    .fields
+                    .push_lowercase(b"host", Known::Host, authority, true)
+            }
             (None, None) => {
                 self.fate = self.unnamed();
                 return;
@@ -374,7 +396,7 @@ impl<'a> HeadBuilder<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::msg::{Known, Method};
+    use crate::msg::Method;
 
     const LIMITS: Limits = Limits {
         fields: 8,
