@@ -137,6 +137,10 @@ jobs:
             checks: vm-bench-client bench-harness
     steps:
       - uses: actions/checkout@v5
+      # The tests run in the build sandbox on this kernel; with its tls module loaded, the
+      # kernel TLS tests (src/tls/transport_tests.rs) require every offload to succeed.
+      - if: runner.os == 'Linux'
+        run: sudo modprobe tls
       - uses: ./.github/actions/nix
         with:
           builds: ${{ matrix.builds }}
