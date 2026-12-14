@@ -83,6 +83,18 @@ const STATIC: [(&[u8], &[u8]); 61] = [
     (b"www-authenticate", b""),
 ];
 
+/// The static table's entries judged, as a dynamic entry is when it is added, so a field
+/// sent by a static index is not judged again on every request.
+const STATIC_JUDGED: [Judged; 61] = {
+    let mut table = [Judged::of_static(STATIC[0].0); 61];
+    let mut i = 0;
+    while i < table.len() {
+        table[i] = Judged::of_static(STATIC[i].0);
+        i += 1;
+    }
+    table
+};
+
 /// The static index of a field name a response may carry; 0 when it has none.
 fn static_name(name: &[u8]) -> usize {
     match name {
@@ -431,7 +443,10 @@ impl Decoder {
     fn indexed(&self, index: usize) -> Result<Indexed<'_>, Malformed> {
         match index {
             0 => Err(Malformed),
-            1..=61 => Ok((STATIC[index - 1].0, STATIC[index - 1].1, None)),
+            1..=61 => {
+                let (name, value) = STATIC[index - 1];
+                Ok((name, value, Some(STATIC_JUDGED[index - 1])))
+            }
             _ => self.table.get_judged(index - 62).ok_or(Malformed),
         }
     }
@@ -710,6 +725,13 @@ mod tests {
     );
 
     /// RFC 7541 C.3 and C.4: three requests on one connection, raw and Huffman-coded.
+    #[test]
+    fn the_static_table_is_judged_as_its_fields_are() {
+        for (entry, judged) in STATIC.iter().zip(STATIC_JUDGED) {
+            assert_eq!(judged, Judged::of(entry.0, entry.1), "{entry:?}");
+        }
+    }
+
     #[test]
     fn rfc_request_examples() {
         let raw = [

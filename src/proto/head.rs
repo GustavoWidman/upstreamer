@@ -74,7 +74,7 @@ pub(super) fn clean(wire: Wire, value: &[u8]) -> bool {
 /// What [`HeadBuilder`] makes of an HTTP/2 field from its bytes alone: whether the name is a
 /// lowercase token, its tag, and whether the value is one HTTP/2 allows. An HPACK table entry
 /// keeps it, so a field sent by index is not judged again on every request that names it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Judged {
     tag: Known,
     token: bool,
@@ -91,6 +91,21 @@ impl Judged {
             },
             token,
             clean: clean(Wire::H2, value),
+        }
+    }
+
+    /// [`Judged::of`] for an entry of the HPACK static table (RFC 7541 Appendix A), at
+    /// compile time: its names are lowercase tokens but for the pseudo-header ones, and its
+    /// values are all clean.
+    pub const fn of_static(name: &[u8]) -> Judged {
+        let pseudo = name[0] == b':';
+        Judged {
+            tag: match pseudo {
+                true => Known::Other,
+                false => Known::from_lowercase(name),
+            },
+            token: !pseudo,
+            clean: true,
         }
     }
 }
