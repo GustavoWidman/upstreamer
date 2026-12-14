@@ -836,6 +836,19 @@ pub(crate) fn clean_path(raw_path: &[u8], out: &mut Vec<u8>) -> Option<Span> {
     span
 }
 
+/// Whether [`clean_path`] returns `raw_path` unchanged: it starts with `/` and has no escape,
+/// no empty segment and no segment that starts with a dot. One pass with no early exit, which
+/// the compiler turns into vector compares.
+fn is_clean(raw_path: &[u8]) -> bool {
+    let odd = raw_path
+        .iter()
+        .zip(raw_path.get(1..).unwrap_or_default())
+        .fold(false, |odd, (&before, &b)| {
+            odd | (b == b'%') | ((before == b'/') & ((b == b'/') | (b == b'.')))
+        });
+    raw_path.first() == Some(&b'/') && !odd
+}
+
 /// Resolves dot segments and empty segments of the decoded path in `out[start..]`, in place.
 fn normalize(out: &mut Vec<u8>, start: usize) -> Option<Span> {
     let end = out.len();
@@ -970,8 +983,20 @@ impl RequestHead {
             }
         };
         let (path, query) = split_target(path_and_query).ok_or(BadPath)?;
-        self.path = clean_path(path, &mut self.fields.buf).ok_or(BadPath)?;
-        self.query = query.map(|q| self.fields.copy(q));
+        // The path and the query are spans of the target's copy, unless cleaning changes the
+        // path (or it is not the target's, as the `/` of `*`): then the clean path is written
+        // after it.
+        let raw = self.raw_target.start as usize;
+        let within = |part: &[u8]| {
+            let at = (part.as_ptr() as usize).checked_sub(target.as_ptr() as usize)?;
+            let start = raw + at;
+            (at + part.len() <= target.len()).then(|| Span::new(start, start + part.len()))
+        };
+        self.path = match within(path).filter(|_| is_clean(path)) {
+            Some(span) => span,
+            None => clean_path(path, &mut self.fields.buf).ok_or(BadPath)?,
+        };
+        self.query = query.map(|q| within(q).unwrap_or_else(|| self.fields.copy(q)));
         Ok(())
     }
 
@@ -1279,6 +1304,62 @@ mod tests {
     #[test]
     fn clean_path_keeps_control_bytes_for_matchers() {
         assert_eq!(clean("/a%00b").as_deref(), Some("/a\0b"));
+    }
+
+    /// A path `is_clean` passes is the path cleaning gives, so the head may keep the raw bytes.
+    #[test]
+    fn a_path_taken_as_clean_is_its_own_clean_path() {
+        let paths = [
+            "/",
+            "/a",
+            "/a/",
+            "/a/b",
+            "/a.b/c.",
+            "/a-b_c~d",
+            "//",
+            "/a//b",
+            "/.",
+            "/..",
+            "/./a",
+            "/a/.",
+            "/a/..",
+            "/a/.b",
+            "/.well-known/x",
+            "/%41",
+            "/a%2Fb",
+            "/a/b/",
+            "a",
+            "",
+            "/a b",
+            "/a\0b",
+        ];
+        for raw in paths {
+            if is_clean(raw.as_bytes()) {
+                assert_eq!(clean(raw).as_deref(), Some(raw), "{raw:?}");
+            }
+        }
+        assert!(is_clean(b"/1k") && is_clean(b"/a/b/") && is_clean(b"/"));
+        assert!(
+            !is_clean(b"/a//b") && !is_clean(b"/a/./b") && !is_clean(b"/%61") && !is_clean(b"a")
+        );
+    }
+
+    #[test]
+    fn the_path_and_query_of_a_clean_target_are_its_own_bytes() {
+        for (target, path, query) in [
+            ("/a/b?x=1", "/a/b", Some("x=1")),
+            ("/a//b?x", "/a/b", Some("x")),
+            ("http://h.example/p?q", "/p", Some("q")),
+            ("http://h.example", "/", None),
+            ("/", "/", None),
+        ] {
+            let h = head("GET", target, "h.example");
+            assert_eq!(h.path().as_bytes(), path.as_bytes(), "{target}");
+            assert_eq!(h.query(), query.map(str::as_bytes), "{target}");
+            assert_eq!(h.raw_target(), target.as_bytes());
+        }
+        let options = head("OPTIONS", "*", "h.example");
+        assert_eq!(options.path().as_bytes(), b"/");
     }
 
     fn head(method: &str, target: &str, host: &str) -> RequestHead {
