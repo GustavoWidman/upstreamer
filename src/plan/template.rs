@@ -175,6 +175,10 @@ impl Template {
     /// Expands into the exchange's arena. Placeholders that have no value (unset var, absent
     /// header or cookie) expand to nothing.
     pub fn expand(&self, ex: &mut Exchange) -> ASpan {
+        // A constant (a files root, a fixed value) needs no search for where a query starts.
+        if let Some(lit) = self.as_const() {
+            return ex.arena.push(lit);
+        }
         self.expand_uri(ex).0
     }
 
