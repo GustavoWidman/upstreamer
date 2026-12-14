@@ -687,9 +687,10 @@ impl TlsStream {
     }
 
     /// Seals and writes all of `bufs` after the records already queued, a pool buffer of
-    /// records per writev. Not cancel-safe: records sealed and then dropped unsent leave the
-    /// peer unable to read what follows.
-    async fn write_all_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<()> {
+    /// records per writev. With `last`, close_notify follows them in the last writev and
+    /// nothing can be written after. Not cancel-safe: records sealed and then dropped unsent
+    /// leave the peer unable to read what follows.
+    async fn write_all_vectored(&mut self, bufs: &[IoSlice<'_>], last: bool) -> io::Result<()> {
         if self.closing {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
@@ -697,6 +698,7 @@ impl TlsStream {
         let total = total_len(bufs);
         let mut prev = self.tx.take();
         let mut out = take_sealing();
+        let mut closing = None;
         let mut sealed = 0;
         let result = async {
             loop {
@@ -705,9 +707,22 @@ impl TlsStream {
                     .seal_into(&mut out, bufs, sealed)
                     .map_err(invalid)?;
                 sealed += n;
+                if last && sealed == total {
+                    let mut alert = take_ciphertext();
+                    self.closing = true;
+                    self.session
+                        .seal_close_notify(&mut alert)
+                        .map_err(invalid)?;
+                    closing = Some(alert);
+                }
                 let head = prev.as_deref().unwrap_or(&[]);
+                let tail = closing.as_deref().unwrap_or(&[]);
                 self.sock
-                    .write_all_vectored(&mut [IoSlice::new(head), IoSlice::new(&out[..written])])
+                    .write_all_vectored(&mut [
+                        IoSlice::new(head),
+                        IoSlice::new(&out[..written]),
+                        IoSlice::new(tail),
+                    ])
                     .await?;
                 if let Some(p) = prev.take() {
                     put_ciphertext(p);
@@ -720,6 +735,9 @@ impl TlsStream {
         .await;
         if let Some(p) = prev {
             put_ciphertext(p);
+        }
+        if let Some(alert) = closing {
+            put_ciphertext(alert);
         }
         put_sealing(out);
         result
@@ -834,7 +852,15 @@ impl Transport {
     pub async fn write_all_vectored(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
         match self {
             Transport::Plain(sock) | Transport::Ktls(sock) => sock.write_all_vectored(bufs).await,
-            Transport::Tls(tls) => tls.write_all_vectored(bufs).await,
+            Transport::Tls(tls) => tls.write_all_vectored(bufs, false).await,
+        }
+    }
+    /// Writes all of `bufs` as the last bytes of the stream. Over TLS, close_notify leaves in
+    /// the same write, so [`Transport::close`] then only half-closes the socket.
+    pub async fn write_last(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
+        match self {
+            Transport::Plain(sock) | Transport::Ktls(sock) => sock.write_all_vectored(bufs).await,
+            Transport::Tls(tls) => tls.write_all_vectored(bufs, true).await,
         }
     }
     /// Waits until a read would not wait. Holds no buffer while waiting.

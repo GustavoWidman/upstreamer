@@ -534,6 +534,37 @@ fn server_close_sends_close_notify() {
 }
 
 #[test]
+fn a_last_write_carries_close_notify() {
+    let config = server(&store());
+    let (read_tx, read) = std::sync::mpsc::channel();
+    let (after, ()) = run(
+        move |addr| {
+            let mut tls = Client::new(&[]).connect(addr, "a.test");
+            tls.sock
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut rest = Vec::new();
+            // The server half-closes only once this is answered: the end of the stream is the
+            // close_notify that came with the bytes.
+            let n = tls.read_to_end(&mut rest).map_err(|e| e.kind());
+            read_tx.send((n, rest)).unwrap();
+        },
+        async move |sock| {
+            let (mut io, _) = accepted(sock, config).await;
+            io.write_last(&mut [IoSlice::new(b"bye")]).await.unwrap();
+            let got = tokio::task::spawn_blocking(move || read.recv().unwrap())
+                .await
+                .unwrap();
+            assert_eq!((got.0, &got.1[..]), (Ok(3), &b"bye"[..]));
+            let after = io.write_all_vectored(&mut [IoSlice::new(b"more")]).await;
+            io.close().await;
+            after.map_err(|e| e.kind())
+        },
+    );
+    assert_eq!(after, Err(io::ErrorKind::BrokenPipe));
+}
+
+#[test]
 fn poll_writes_leave_on_the_flush() {
     use tokio::io::AsyncWriteExt;
     let config = server(&store());
