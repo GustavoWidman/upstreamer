@@ -48,7 +48,11 @@ struct Origins {
 
 #[derive(Default)]
 struct Slot {
-    idle: Vec<UpstreamConn>,
+    #[expect(
+        clippy::vec_box,
+        reason = "a connection leaves the pool as the box it travels in"
+    )]
+    idle: Vec<Box<UpstreamConn>>,
     resolved: Option<Resolved>,
     local: Rc<OriginLocal>,
 }
@@ -114,7 +118,12 @@ impl Pools {
     /// Pops the newest idle connection to `id` on which the origin neither closed nor sent
     /// bytes meanwhile (read from the reactor's readiness, no syscall). Dead ones are closed
     /// on the way.
-    pub fn checkout(&self, origin: &Origin, id: OriginId, epoch: Epoch) -> Option<UpstreamConn> {
+    pub fn checkout(
+        &self,
+        origin: &Origin,
+        id: OriginId,
+        epoch: Epoch,
+    ) -> Option<Box<UpstreamConn>> {
         let _ = origin;
         let mut slot = self.slot(id, epoch)?;
         while let Some(conn) = slot.idle.pop() {
@@ -128,7 +137,7 @@ impl Pools {
     /// Keeps a connection whose last response was fully read and allowed reuse, unless it
     /// was dialled under another epoch than the pools are indexed by. Over the origin's
     /// `max_idle_per_core`, the oldest is closed. Drops the connection's busy guard.
-    pub fn checkin(&self, mut conn: UpstreamConn, origin: &Origin) {
+    pub fn checkin(&self, mut conn: Box<UpstreamConn>, origin: &Origin) {
         conn.busy = None;
         let Some(mut slot) = self.slot(conn.origin, conn.epoch) else {
             return;
@@ -335,10 +344,10 @@ mod tests {
             Peer { listener, addr }
         }
         /// A connection to this peer as origin `index` of `table`, and the peer's end of it.
-        async fn connect(&self, table: &Upstreams, index: u16) -> (UpstreamConn, TcpStream) {
+        async fn connect(&self, table: &Upstreams, index: u16) -> (Box<UpstreamConn>, TcpStream) {
             let sock = Socket::connect(self.addr).await.unwrap();
             let (remote, _) = self.listener.accept().unwrap();
-            let conn = UpstreamConn {
+            let conn = Box::new(UpstreamConn {
                 io: UpstreamIo::Plain(Transport::Plain(sock)),
                 buf: BytesMut::new(),
                 origin: OriginId(index),
@@ -346,7 +355,7 @@ mod tests {
                 busy: None,
                 idle_since: Instant::now(),
                 watch: Deadline::default(),
-            };
+            });
             (conn, remote)
         }
     }
