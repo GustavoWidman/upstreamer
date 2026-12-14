@@ -1013,6 +1013,9 @@ fn worker_main(
     }
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        // QUIC sockets hold a burst's datagrams to send them together, until the core has
+        // nothing left to run.
+        .on_thread_park(crate::net::quic::send_held)
         .build()
     {
         Ok(runtime) => runtime,
