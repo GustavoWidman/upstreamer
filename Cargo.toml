@@ -15,7 +15,8 @@ libc = "0.2.191"
 # pins most of a 2 MiB page behind every few live objects: 10k idle TLS connections then hold
 # 77 to 86 MiB instead of 45.
 mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"] }
-# mimalloc's own API, for `mi_collect` (see `runtime::tick`).
+# mimalloc's own API, for `mi_collect` (see `runtime::tick`) and for aws-lc's allocations
+# (see `main.rs`).
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }
 
 # HTTP/1.1 is our own codec; httparse only tokenises heads.
@@ -35,7 +36,8 @@ rustls = { version = "0.23.46", default-features = false, features = ["std", "tl
 rustls-pki-types = { version = "1.16", features = ["std"] }
 aws-lc-rs = "1.19"
 # aws-lc's SHA-256 and SHA-384 states, which the TLS 1.3 key schedule keeps as HMAC keys
-# (src/tls/hkdf.rs). The same aws-lc build aws-lc-rs links.
+# (src/tls/hkdf.rs), and `CRYPTO_set_mem_functions` (src/main.rs). The same aws-lc build
+# aws-lc-rs links.
 aws-lc-sys = { version = "0.47", default-features = false }
 # The record layer's AEAD (src/tls/record.rs): ring seals and opens AES-GCM with VAES and
 # VPCLMULQDQ on 256-bit registers where the CPU has them, which aws-lc does only with AVX-512.

@@ -22,6 +22,71 @@ use upstreamer::{
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// aws-lc's allocations go to mimalloc as well, instead of glibc's malloc: the transients of
+/// every handshake (key exchange, signature, certificate) and the keys the server holds. glibc's
+/// per-thread heaps keep the pages a burst of handshakes used wherever a live block remains
+/// among them, and do not hand them back; mimalloc purges the pages that empty (see
+/// `runtime::tick`).
+mod crypto_heap {
+    use libmimalloc_sys::{mi_free, mi_malloc_aligned, mi_usable_size};
+    use std::ffi::{c_char, c_int, c_void};
+
+    /// What `malloc` guarantees, which aws-lc's structures assume.
+    const ALIGN: usize = 16;
+
+    /// Routes aws-lc's allocations to mimalloc. Runs before anything allocates through aws-lc,
+    /// which then frees every block with the functions that allocated it.
+    pub fn install() {
+        // SAFETY: the three functions form one allocator, and no aws-lc allocation exists yet.
+        let set = unsafe {
+            aws_lc_sys::CRYPTO_set_mem_functions(Some(malloc), Some(realloc), Some(free))
+        };
+        debug_assert_eq!(set, 1, "aws-lc allocated before its allocator was set");
+    }
+
+    unsafe extern "C" fn malloc(size: usize, _: *const c_char, _: c_int) -> *mut c_void {
+        // SAFETY: any size and a power-of-two alignment are valid.
+        unsafe { mi_malloc_aligned(size, ALIGN) }
+    }
+
+    /// Zeroes the block before freeing it, as aws-lc's own allocator does: its blocks hold
+    /// keys.
+    unsafe extern "C" fn free(ptr: *mut c_void, _: *const c_char, _: c_int) {
+        if ptr.is_null() {
+            return;
+        }
+        // SAFETY: `ptr` is a live block of `malloc` or `realloc` below, `mi_usable_size` bytes
+        // long.
+        unsafe {
+            aws_lc_sys::OPENSSL_cleanse(ptr, mi_usable_size(ptr));
+            mi_free(ptr);
+        }
+    }
+
+    /// A new block with the old one's bytes, the old one zeroed and freed, as aws-lc's own
+    /// `OPENSSL_realloc` does: resizing in place would leave key bytes behind in memory it no
+    /// longer owns.
+    unsafe extern "C" fn realloc(
+        ptr: *mut c_void,
+        size: usize,
+        file: *const c_char,
+        line: c_int,
+    ) -> *mut c_void {
+        // SAFETY: as for `malloc`.
+        let new = unsafe { malloc(size, file, line) };
+        if !ptr.is_null() && !new.is_null() {
+            // SAFETY: `ptr` is a live block of at least its usable size, `new` one of at least
+            // `size`, and they do not overlap.
+            unsafe {
+                let keep = mi_usable_size(ptr).min(size);
+                std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), new.cast::<u8>(), keep);
+                free(ptr, file, line);
+            }
+        }
+        new
+    }
+}
+
 const USAGE: &str = "usage:
   upstreamer run [--config] <file> [--workers N] [--reload-socket PATH]
   upstreamer reload --reload-socket PATH
@@ -85,6 +150,7 @@ enum Command {
 }
 
 fn main() -> ExitCode {
+    crypto_heap::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match parse(&args) {
         Ok(Command::Help) => {
