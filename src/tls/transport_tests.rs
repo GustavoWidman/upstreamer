@@ -1445,3 +1445,333 @@ fn openssl_negotiates_h2_and_sni() {
         assert!(matches!(served.join().unwrap(), Proto::H2));
     }
 }
+
+/// Kernel TLS ([`super::ktls`]) against a rustls client. Without the kernel's `tls` module a
+/// connection stays in user space and these tests check only that. With it loaded (the CI
+/// runners load it), or with `UPSTREAMER_REQUIRE_KTLS` set, a connection that stays fails them.
+#[cfg(target_os = "linux")]
+mod kernel {
+    use super::*;
+
+    /// Offloads `io` after an exchange that left nothing in flight. False where the kernel has
+    /// no TLS.
+    async fn offloaded(io: &mut Transport) -> bool {
+        io.offload().await.unwrap();
+        let kernel = io.is_kernel_tls();
+        if !kernel {
+            // The module registers this file in every network namespace once it is loaded.
+            let loaded = Path::new("/proc/net/tls_stat").exists();
+            assert!(
+                !loaded && std::env::var_os("UPSTREAMER_REQUIRE_KTLS").is_none(),
+                "kernel TLS is available and the connection stayed in user space"
+            );
+        }
+        kernel
+    }
+
+    /// Whether the kernel takes new keys on a TLS 1.3 key update: Linux 6.14 or later. An older
+    /// kernel fails the connection on one.
+    fn rekeys() -> bool {
+        let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+        let mut numbers = release
+            .split(|c: char| !c.is_ascii_digit())
+            .map(|n| n.parse::<u32>().unwrap_or(0));
+        (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0)) >= (6, 14)
+    }
+
+    /// A MiB each way through the kernel's records after a user-space exchange.
+    fn echo_mib(suite: SupportedCipherSuite) {
+        let config = server(&store());
+        let payload = pattern(MIB);
+        let expected = payload.clone();
+        let ((received, kernel), echoed) = run(
+            move |addr| {
+                let mut tls = Client::with(&[], Some(suite)).connect(addr, "a.test");
+                round_trip(&mut tls);
+                for chunk in payload.chunks(7777) {
+                    tls.write_all(chunk).unwrap();
+                }
+                let mut back = vec![0u8; MIB];
+                tls.read_exact(&mut back).unwrap();
+                back
+            },
+            async |sock| {
+                let (mut io, _) = accepted(sock, config).await;
+                echo_once(&mut io).await;
+                let kernel = offloaded(&mut io).await;
+                let got = read_exactly(&mut io, MIB).await;
+                let (a, b) = got.split_at(40_000);
+                io.write_all_vectored(&mut [IoSlice::new(a), IoSlice::new(b)])
+                    .await
+                    .unwrap();
+                (got, kernel)
+            },
+        );
+        assert!(received == expected, "server received every byte in order");
+        assert!(echoed == expected, "client received every byte in order");
+        let _ = kernel;
+    }
+
+    #[test]
+    fn mib_echo_tls13_aes128() {
+        echo_mib(suites::TLS13_AES_128_GCM_SHA256);
+    }
+
+    #[test]
+    fn mib_echo_tls13_aes256() {
+        echo_mib(suites::TLS13_AES_256_GCM_SHA384);
+    }
+
+    #[test]
+    fn mib_echo_tls13_chacha() {
+        echo_mib(suites::TLS13_CHACHA20_POLY1305_SHA256);
+    }
+
+    #[test]
+    fn mib_echo_tls12_aes128() {
+        echo_mib(suites::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256);
+    }
+
+    #[test]
+    fn mib_echo_tls12_aes256() {
+        echo_mib(suites::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384);
+    }
+
+    #[test]
+    fn mib_echo_tls12_chacha() {
+        echo_mib(suites::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256);
+    }
+
+    /// A kernel TLS connection exported as a handoff goes on in a transport built from it on
+    /// the same socket, as a successor process does with a tunnel: the kernel kept the keys
+    /// and sequence numbers, and the handoff's secrets take the next key update. A socket
+    /// without kernel TLS, or with another cipher, is refused.
+    #[test]
+    fn a_kernel_handoff_goes_on_on_the_same_socket() {
+        use crate::net::ClientTls;
+        use crate::tls::ktls::{Handoff, Kernel};
+        use std::os::fd::AsFd;
+        let config = server(&store());
+        let (kernel, echoed) = run(
+            |addr| {
+                let suite = Some(suites::TLS13_AES_128_GCM_SHA256);
+                let mut tls = Client::with(&[], suite).connect(addr, "a.test");
+                round_trip(&mut tls);
+                tls.write_all(b"before").unwrap();
+                let mut back = [0u8; 6];
+                tls.read_exact(&mut back).unwrap();
+                if rekeys() {
+                    tls.conn.refresh_traffic_keys().unwrap();
+                }
+                tls.write_all(b"after!").unwrap();
+                let mut after = [0u8; 6];
+                tls.read_exact(&mut after).unwrap();
+                [back, after]
+            },
+            async |sock| {
+                let (mut io, _) = accepted(sock, config).await;
+                echo_once(&mut io).await;
+                if !offloaded(&mut io).await {
+                    return false;
+                }
+                let (fd, handoff) = {
+                    let mut opened = BytesMut::new();
+                    let Some((fd, Some(ClientTls::Kernel(handoff)))) = io.export(&mut opened)
+                    else {
+                        panic!("a kernel TLS connection exports a handoff");
+                    };
+                    assert!(opened.is_empty());
+                    (fd.try_clone_to_owned().unwrap(), handoff)
+                };
+                drop(io);
+                let sock = Socket::from_fd(fd).unwrap();
+                // ChaCha20-Poly1305: secrets of the same hash, another cipher.
+                let wrong = Handoff {
+                    suite: 0x1303,
+                    ..handoff.clone()
+                };
+                assert!(Kernel::import(&sock, &wrong).is_err(), "another cipher");
+                let kernel = Kernel::import(&sock, &handoff).unwrap();
+                let mut io = Transport::Ktls(sock, kernel);
+                for _ in 0..2 {
+                    let got = read_exactly(&mut io, 6).await;
+                    io.write_all_vectored(&mut [IoSlice::new(&got)])
+                        .await
+                        .unwrap();
+                }
+                let plain = TcpListener::bind("127.0.0.1:0").unwrap();
+                let _peer = TcpStream::connect(plain.local_addr().unwrap()).unwrap();
+                let (plain, _) = plain.accept().unwrap();
+                let plain = Socket::from_fd(plain.as_fd().try_clone_to_owned().unwrap()).unwrap();
+                assert!(Kernel::import(&plain, &handoff).is_err(), "no kernel TLS");
+                true
+            },
+        );
+        let _ = kernel;
+        assert_eq!(echoed, [*b"before", *b"after!"]);
+    }
+
+    /// The client's KeyUpdate asks for ours: the kernel opens the client's records under its
+    /// next key and seals ours under our next one, which the client follows.
+    #[test]
+    fn key_updates_move_both_directions_to_their_next_keys() {
+        if !rekeys() {
+            return;
+        }
+        let config = server(&store());
+        let (kernel, echoed) = run(
+            |addr| {
+                let mut tls = Client::new(&[]).connect(addr, "a.test");
+                round_trip(&mut tls);
+                let mut echoed = Vec::new();
+                for round in 0..3u8 {
+                    tls.conn.refresh_traffic_keys().unwrap();
+                    tls.write_all(&[round; 5000]).unwrap();
+                    let mut back = [0u8; 5000];
+                    tls.read_exact(&mut back).unwrap();
+                    echoed.extend_from_slice(&back);
+                }
+                echoed
+            },
+            async |sock| {
+                let (mut io, _) = accepted(sock, config).await;
+                echo_once(&mut io).await;
+                let kernel = offloaded(&mut io).await;
+                for _ in 0..3 {
+                    let got = read_exactly(&mut io, 5000).await;
+                    io.write_all_vectored(&mut [IoSlice::new(&got)])
+                        .await
+                        .unwrap();
+                }
+                kernel
+            },
+        );
+        let _ = kernel;
+        let expected: Vec<u8> = (0..3u8).flat_map(|r| [r; 5000]).collect();
+        assert!(echoed == expected, "every byte back under the new keys");
+    }
+
+    #[test]
+    fn client_close_notify_ends_the_stream() {
+        let config = server(&store());
+        let ((reads, buf), ()) = run(
+            |addr| {
+                let mut tls = Client::new(&[]).connect(addr, "a.test");
+                round_trip(&mut tls);
+                tls.write_all(b"last").unwrap();
+                tls.conn.send_close_notify();
+                tls.flush().unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+            },
+            async |sock| {
+                let (mut io, _) = accepted(sock, config).await;
+                echo_once(&mut io).await;
+                offloaded(&mut io).await;
+                let mut buf = BytesMut::new();
+                let mut reads = Vec::new();
+                while reads.len() < 3 {
+                    let read = io.read(&mut buf).await.map_err(|e| e.kind());
+                    // The record and the alert may arrive in one read or two.
+                    if read != Ok(4) || reads.is_empty() {
+                        reads.push(read);
+                    }
+                }
+                (reads, buf)
+            },
+        );
+        assert_eq!(buf, b"last"[..]);
+        assert_eq!(reads, [Ok(4), Ok(0), Ok(0)]);
+    }
+
+    #[test]
+    fn server_close_and_last_write_send_close_notify() {
+        for last in [false, true] {
+            let config = server(&store());
+            let ((), (n, rest)) = run(
+                |addr| {
+                    let mut tls = Client::new(&[]).connect(addr, "a.test");
+                    round_trip(&mut tls);
+                    let mut rest = Vec::new();
+                    let n = tls.read_to_end(&mut rest);
+                    (n.map_err(|e| e.kind()), rest)
+                },
+                async move |sock| {
+                    let (mut io, _) = accepted(sock, config).await;
+                    echo_once(&mut io).await;
+                    offloaded(&mut io).await;
+                    let mut bye = [IoSlice::new(b"bye")];
+                    match last {
+                        true => io.write_last(&mut bye).await.unwrap(),
+                        false => io.write_all_vectored(&mut bye).await.unwrap(),
+                    }
+                    io.close().await;
+                },
+            );
+            // rustls reports a TCP close without close_notify as UnexpectedEof.
+            assert_eq!((n, &rest[..]), (Ok(3), &b"bye"[..]), "last: {last}");
+        }
+    }
+
+    #[test]
+    fn a_tampered_record_fails_the_read() {
+        let config = server(&store());
+        let (read, ()) = run(
+            |addr| {
+                let mut tls = Client::new(&[]).connect(addr, "a.test");
+                round_trip(&mut tls);
+                let mut record = sealed_record(&mut tls, b"payload");
+                record[8] ^= 1;
+                tls.sock.write_all(&record).unwrap();
+                let _ = tls.read_to_end(&mut Vec::new());
+            },
+            async |sock| {
+                let (mut io, _) = accepted(sock, config).await;
+                echo_once(&mut io).await;
+                let kernel = offloaded(&mut io).await;
+                let read = io.read(&mut BytesMut::new()).await.map_err(|e| e.kind());
+                io.close().await;
+                (kernel, read)
+            },
+        );
+        match read {
+            (true, read) => assert!(read.is_err(), "{read:?}"),
+            (false, read) => assert_eq!(read, Err(io::ErrorKind::InvalidData)),
+        }
+    }
+
+    /// A stream holding part of a record stays in user space: the kernel would take the rest
+    /// of it as the start of a record.
+    #[test]
+    fn a_stream_holding_part_of_a_record_is_not_offloaded() {
+        let config = server(&store());
+        let (got, ()) = run(
+            |addr| {
+                let mut tls = Client::new(&[]).connect(addr, "a.test");
+                round_trip(&mut tls);
+                let mut wire = sealed_record(&mut tls, b"one");
+                wire.extend(sealed_record(&mut tls, b"two"));
+                let split = wire.len() - 4;
+                tls.sock.write_all(&wire[..split]).unwrap();
+                std::thread::sleep(Duration::from_millis(100));
+                tls.sock.write_all(&wire[split..]).unwrap();
+                let mut back = [0u8; 6];
+                tls.read_exact(&mut back).unwrap();
+                assert_eq!(&back, b"onetwo");
+            },
+            async |sock| {
+                let (mut io, _) = accepted(sock, config).await;
+                echo_once(&mut io).await;
+                let mut buf = BytesMut::from(&read_exactly(&mut io, 3).await[..]);
+                io.offload().await.unwrap();
+                let moved = io.is_kernel_tls();
+                buf.extend_from_slice(&read_exactly(&mut io, 3).await);
+                io.write_all_vectored(&mut [IoSlice::new(&buf)])
+                    .await
+                    .unwrap();
+                (moved, buf.to_vec())
+            },
+        );
+        assert!(!got.0, "offloaded with part of a record in flight");
+        assert_eq!(got.1, b"onetwo");
+    }
+}

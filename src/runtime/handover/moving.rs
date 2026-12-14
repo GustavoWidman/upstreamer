@@ -1,7 +1,8 @@
 //! Tunnels that move from a predecessor to its successor.
 //!
 //! A tunnel moves when all of it is its two sockets and a [`Tunnel`] message: the client's
-//! side is cleartext or TLS this process holds the keys of, the origin's side is cleartext,
+//! side is cleartext, TLS this process holds the keys of, or kernel TLS, whose keys and
+//! records in flight the socket carries along; the origin's side is cleartext,
 //! and neither side has closed. Any other tunnel stays in the predecessor and ends with it.
 //!
 //! A core that drains towards a successor has a [`Channel`] to one of its cores. Each of its
@@ -25,13 +26,14 @@
 use super::channel::{Answer, Channel, FDS, Offer};
 use super::tunnel::{Account, Idle, Log, Metrics, Origin, Tunnel};
 use crate::log::warning;
-use crate::net::{Socket, TlsStream, Transport};
+use crate::net::{ClientTls, Socket, TlsStream, Transport};
 use crate::observe;
 use crate::plan::{ListenerKey, ListenerKind, OriginId};
 use crate::proxy::conn::UpstreamIo;
 use crate::proxy::relay::{self, Ends, TunnelEnd};
 use crate::proxy::timer::Deadline;
 use crate::runtime::Core;
+use crate::tls::ktls::Kernel;
 use bytes::BytesMut;
 use std::cell::RefCell;
 use std::future::poll_fn;
@@ -248,10 +250,14 @@ impl Adopted {
         let client = socket(client, "client")?;
         let client = match &tunnel.tls {
             None => Transport::Plain(client),
-            Some(state) => {
+            Some(ClientTls::User(state)) => {
                 let stream = TlsStream::import(client, state)
                     .map_err(|e| format!("its TLS session: {e}"))?;
                 Transport::Tls(Box::new(stream))
+            }
+            Some(ClientTls::Kernel(handoff)) => {
+                let kernel = Kernel::import(&client, handoff)?;
+                Transport::Ktls(client, kernel)
             }
         };
         let held = |bytes: &[u8]| {

@@ -12,11 +12,18 @@
 //! its length, and every length has a bound, so a message is at most [`MAX_MESSAGE`] bytes.
 //! There is one encoding of a tunnel: what decodes encodes to the same bytes.
 //!
+//! The kind of the client's TLS follows the version: none, the user-space record layer's
+//! session and its records in flight, or kernel TLS. Kernel TLS keeps its keys, sequence
+//! numbers and records in flight with the socket, which carries them to the successor: the
+//! message names the suite and, under TLS 1.3, the traffic secrets key updates go on from. A
+//! decoder that does not know a kind refuses the message, and the tunnel stays.
+//!
 //! A message holds the keys of the client's TLS session. [`Tunnel::encode`] returns it in a
 //! buffer that is zeroed when dropped, and whoever receives one holds it the same way.
 
-use crate::net::TlsState;
+use crate::net::{ClientTls, TlsState};
 use crate::plan::{ListenerKey, ListenerKind};
+use crate::tls::ktls::Handoff;
 use crate::tls::record::{Direction, Material, State};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::time::Duration;
@@ -24,6 +31,11 @@ use zeroize::Zeroizing;
 
 /// The encoding's version, its first byte.
 pub(crate) const VERSION: u8 = 1;
+
+/// The kinds of the client's TLS, the byte after the version.
+const NO_TLS: u8 = 0;
+const USER_TLS: u8 = 1;
+const KERNEL_TLS: u8 = 2;
 
 /// The most one of a tunnel's four buffers holds. A tunnel reads into a buffer of 64 KiB and
 /// reads again only once it is written, so a buffer in use is far below this.
@@ -68,7 +80,7 @@ impl std::fmt::Display for Malformed {
 #[derive(Debug)]
 pub(crate) struct Tunnel<'a> {
     /// The client's TLS, `None` on a cleartext connection.
-    pub tls: Option<TlsState<'a>>,
+    pub tls: Option<ClientTls<'a>>,
     /// Bytes the client sent that the origin has not been written.
     pub to_origin: &'a [u8],
     /// Bytes the origin sent that the client has not been written.
@@ -149,26 +161,40 @@ impl<'a> Tunnel<'a> {
 
     fn write(&self, out: &mut impl Sink) -> Result<(), Malformed> {
         out.put(&[VERSION]);
-        put_bool(out, self.tls.is_some());
-        if let Some(tls) = &self.tls {
-            let State {
-                suite,
-                seal,
-                open,
-                owe_key_update,
-                quiet,
-            } = &tls.session;
-            out.put(&suite.to_be_bytes());
-            put_bool(out, *owe_key_update);
-            out.put(&[*quiet]);
-            for direction in [seal, open] {
-                out.put(&direction.seq.to_be_bytes());
-                let material = direction.material.as_bytes();
-                out.put(&[material.len() as u8]);
-                out.put(material);
+        match &self.tls {
+            None => out.put(&[NO_TLS]),
+            Some(ClientTls::User(tls)) => {
+                out.put(&[USER_TLS]);
+                let State {
+                    suite,
+                    seal,
+                    open,
+                    owe_key_update,
+                    quiet,
+                } = &tls.session;
+                out.put(&suite.to_be_bytes());
+                put_bool(out, *owe_key_update);
+                out.put(&[*quiet]);
+                for direction in [seal, open] {
+                    out.put(&direction.seq.to_be_bytes());
+                    put_material(out, &direction.material);
+                }
+                put_bytes(out, tls.rx, MAX_BUFFER, "received records")?;
+                put_bytes(out, tls.tx, MAX_BUFFER, "records to send")?;
             }
-            put_bytes(out, tls.rx, MAX_BUFFER, "received records")?;
-            put_bytes(out, tls.tx, MAX_BUFFER, "records to send")?;
+            Some(ClientTls::Kernel(handoff)) => {
+                out.put(&[KERNEL_TLS]);
+                out.put(&handoff.suite.to_be_bytes());
+                match &handoff.secrets {
+                    Some(secrets) if Handoff::has_secrets(handoff.suite) => {
+                        for secret in secrets {
+                            put_material(out, secret);
+                        }
+                    }
+                    None if !Handoff::has_secrets(handoff.suite) => {}
+                    _ => return Err(Malformed::Invalid("kernel TLS secrets")),
+                }
+            }
         }
         put_bytes(out, self.to_origin, MAX_BUFFER, "bytes for the origin")?;
         put_bytes(out, self.to_client, MAX_BUFFER, "bytes for the client")?;
@@ -192,21 +218,21 @@ impl<'a> Tunnel<'a> {
             VERSION => {}
             version => return Err(Malformed::Version(version)),
         }
-        let tls = match input.bool("TLS flag")? {
-            false => None,
-            true => {
+        let tls = match input.u8()? {
+            NO_TLS => None,
+            USER_TLS => {
                 let suite = input.u16()?;
                 let owe_key_update = input.bool("key update flag")?;
                 let quiet = input.u8()?;
                 let mut direction = || -> Result<Direction, Malformed> {
                     let seq = input.u64()?;
-                    let len = usize::from(input.u8()?);
-                    let material =
-                        Material::new(input.take(len)?).ok_or(Malformed::TooLong("key"))?;
-                    Ok(Direction { seq, material })
+                    Ok(Direction {
+                        seq,
+                        material: input.material()?,
+                    })
                 };
                 let (seal, open) = (direction()?, direction()?);
-                Some(TlsState {
+                Some(ClientTls::User(TlsState {
                     session: State {
                         suite,
                         seal,
@@ -216,8 +242,17 @@ impl<'a> Tunnel<'a> {
                     },
                     rx: input.bytes(MAX_BUFFER, "received records")?,
                     tx: input.bytes(MAX_BUFFER, "records to send")?,
-                })
+                }))
             }
+            KERNEL_TLS => {
+                let suite = input.u16()?;
+                let secrets = match Handoff::has_secrets(suite) {
+                    true => Some([input.material()?, input.material()?]),
+                    false => None,
+                };
+                Some(ClientTls::Kernel(Handoff { suite, secrets }))
+            }
+            _ => return Err(Malformed::Invalid("TLS kind")),
         };
         let to_origin = input.bytes(MAX_BUFFER, "bytes for the origin")?;
         let to_client = input.bytes(MAX_BUFFER, "bytes for the client")?;
@@ -389,6 +424,12 @@ fn put_bool(out: &mut impl Sink, value: bool) {
 }
 
 /// A byte string of at most `max` bytes after its length.
+fn put_material(out: &mut impl Sink, material: &Material) {
+    let bytes = material.as_bytes();
+    out.put(&[bytes.len() as u8]);
+    out.put(bytes);
+}
+
 fn put_bytes(
     out: &mut impl Sink,
     bytes: &[u8],
@@ -433,6 +474,11 @@ impl<'a> Reader<'a> {
         self.array().map(u64::from_be_bytes)
     }
 
+    fn material(&mut self) -> Result<Material, Malformed> {
+        let len = usize::from(self.u8()?);
+        Material::new(self.take(len)?).ok_or(Malformed::TooLong("key"))
+    }
+
     /// One encoding per value: a flag is 0 or 1.
     fn bool(&mut self, part: &'static str) -> Result<bool, Malformed> {
         match self.u8()? {
@@ -475,7 +521,12 @@ pub mod harness {
         assert!(tunnel.to_origin.len() <= MAX_BUFFER && tunnel.to_client.len() <= MAX_BUFFER);
         let encoded = tunnel.encode().expect("what decodes has an encoding");
         assert!(encoded[..] == *data, "one encoding per tunnel");
-        if let Some(tls) = &tunnel.tls {
+        if let Some(ClientTls::Kernel(handoff)) = &tunnel.tls {
+            // A handoff that names its suite and secrets well is the one a kernel connection
+            // exports; the socket is checked when it is taken.
+            let _ = crate::tls::ktls::check_handoff(handoff);
+        }
+        if let Some(ClientTls::User(tls)) = &tunnel.tls {
             assert!(tls.rx.len() <= MAX_BUFFER && tls.tx.len() <= MAX_BUFFER);
             let Ok(session) = Session::import(&tls.session) else {
                 return;
@@ -506,8 +557,8 @@ mod tests {
         Material::new(&bytes).unwrap()
     }
 
-    fn tls<'a>(suite: u16, key: usize, rx: &'a [u8], tx: &'a [u8]) -> TlsState<'a> {
-        TlsState {
+    fn tls<'a>(suite: u16, key: usize, rx: &'a [u8], tx: &'a [u8]) -> ClientTls<'a> {
+        ClientTls::User(TlsState {
             session: State {
                 suite,
                 seal: Direction {
@@ -523,6 +574,13 @@ mod tests {
             },
             rx,
             tx,
+        })
+    }
+
+    fn user<'t, 'a>(tls: &'t Option<ClientTls<'a>>) -> &'t TlsState<'a> {
+        match tls {
+            Some(ClientTls::User(tls)) => tls,
+            _ => panic!("not user-space TLS"),
         }
     }
 
@@ -576,8 +634,22 @@ mod tests {
             (a.to_origin, a.to_client, a.idle, a.account),
             (b.to_origin, b.to_client, b.idle, b.account)
         );
-        assert_eq!(a.tls.is_some(), b.tls.is_some());
-        if let (Some(a), Some(b)) = (&a.tls, &b.tls) {
+        let (a, b) = match (&a.tls, &b.tls) {
+            (None, None) => return,
+            (Some(ClientTls::Kernel(a)), Some(ClientTls::Kernel(b))) => {
+                assert_eq!(a.suite, b.suite);
+                let secrets = |h: &Handoff| {
+                    h.secrets
+                        .as_ref()
+                        .map(|s| s.each_ref().map(|m| m.as_bytes().to_vec()))
+                };
+                assert_eq!(secrets(a), secrets(b));
+                return;
+            }
+            (Some(ClientTls::User(a)), Some(ClientTls::User(b))) => (a, b),
+            _ => panic!("another kind of TLS"),
+        };
+        {
             assert_eq!((a.rx, a.tx), (b.rx, b.tx));
             let (a, b) = (&a.session, &b.session);
             assert_eq!(
@@ -643,17 +715,17 @@ mod tests {
         ] {
             let session = crate::tls::record::harness::session(suite);
             let tunnel = Tunnel {
-                tls: Some(TlsState {
+                tls: Some(ClientTls::User(TlsState {
                     session: session.export(),
                     rx: b"",
                     tx: b"",
-                }),
+                })),
                 ..sample()
             };
             let message = tunnel.encode().unwrap();
             let decoded = Tunnel::decode(&message).unwrap();
             assert_same(&decoded, &tunnel);
-            assert!(Session::import(&decoded.tls.unwrap().session).is_ok());
+            assert!(Session::import(&user(&decoded.tls).session).is_ok());
         }
     }
 
@@ -824,7 +896,7 @@ mod tests {
             ..sample()
         };
         let message = cleartext.encode().unwrap();
-        // The version, the TLS flag, two empty buffers and the idle flag come first.
+        // The version, the TLS kind, two empty buffers and the idle flag come first.
         let at = |offset: usize, value: u8| {
             let mut changed = message.to_vec();
             changed[offset] = value;
@@ -882,9 +954,53 @@ mod tests {
     }
 
     #[test]
+    fn a_kernel_tls_tunnel_carries_its_suite_and_its_tls13_secrets() {
+        let kernel = |suite: u16, secrets: Option<[Material; 2]>| Tunnel {
+            tls: Some(ClientTls::Kernel(Handoff { suite, secrets })),
+            ..sample()
+        };
+        for tunnel in [
+            kernel(TLS13, Some([material(32), material(32)])),
+            kernel(0x1302, Some([material(48), material(48)])),
+            kernel(TLS12, None),
+        ] {
+            let message = tunnel.encode().unwrap();
+            let decoded = Tunnel::decode(&message).unwrap();
+            assert_same(&decoded, &tunnel);
+            let Some(ClientTls::Kernel(handoff)) = &decoded.tls else {
+                unreachable!()
+            };
+            assert!(crate::tls::ktls::check_handoff(handoff));
+            harness::input(&message);
+        }
+        let invalid = Malformed::Invalid("kernel TLS secrets");
+        assert_eq!(kernel(TLS13, None).encode().unwrap_err(), invalid);
+        let secrets = Some([material(32), material(32)]);
+        assert_eq!(kernel(TLS12, secrets).encode().unwrap_err(), invalid);
+        // Secrets of another hash, or of none, decode and are refused when the socket is
+        // taken.
+        let wrong = kernel(0x1302, Some([material(32), material(32)]));
+        let Some(ClientTls::Kernel(handoff)) = &wrong.tls else {
+            unreachable!()
+        };
+        assert!(!crate::tls::ktls::check_handoff(handoff));
+        assert!(!crate::tls::ktls::check_handoff(&Handoff {
+            suite: 0x1304,
+            secrets: Some([material(32), material(32)]),
+        }));
+
+        let mut message = kernel(TLS12, None).encode().unwrap().to_vec();
+        message[1] = 3;
+        assert_eq!(
+            Tunnel::decode(&message).unwrap_err(),
+            Malformed::Invalid("TLS kind")
+        );
+    }
+
+    #[test]
     fn nothing_of_a_key_is_printed() {
         let tunnel = sample();
-        let material = &tunnel.tls.as_ref().unwrap().session.seal.material;
+        let material = &user(&tunnel.tls).session.seal.material;
         assert_eq!(material.as_bytes()[..2], [165, 128]);
         let printed = format!("{tunnel:?}");
         assert!(printed.contains("Material { .. }"), "{printed}");
@@ -931,7 +1047,7 @@ mod tests {
                 None => SocketAddr::new(IpAddr::V4(v4.into()), port),
             };
             let tunnel = Tunnel {
-                tls: tls.as_ref().map(|(suite, owe, quiet, seq, keys, (rx, tx))| TlsState {
+                tls: tls.as_ref().map(|(suite, owe, quiet, seq, keys, (rx, tx))| ClientTls::User(TlsState {
                     session: State {
                         suite: *suite,
                         seal: Direction { seq: seq[0], material: material(keys.0) },
@@ -941,7 +1057,7 @@ mod tests {
                     },
                     rx,
                     tx,
-                }),
+                })),
                 to_origin: &buffers.0,
                 to_client: &buffers.1,
                 idle: idle.map(|[a, b]| Idle {

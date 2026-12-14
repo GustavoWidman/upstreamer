@@ -39,6 +39,10 @@ pub(crate) struct Config {
     /// HTTP/3 on every https address for sites that do not turn it off.
     #[serde(default = "yes")]
     pub http3: bool,
+    /// TLS records of HTTP/1.1 connections sealed and opened by the kernel once they carry a
+    /// long body or wait for their next request, where the kernel offers it.
+    #[serde(default = "yes")]
+    pub kernel_tls: bool,
     #[serde(default)]
     pub timeouts: ServerTimeouts,
     #[serde(default)]

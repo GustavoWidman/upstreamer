@@ -11,6 +11,7 @@ pub(crate) mod listen;
 pub(crate) mod quic;
 
 use crate::proxy::timer::Deadline;
+use crate::tls::ktls::{self, Kernel};
 use crate::tls::record::{self, MAX_PLAINTEXT, MAX_RECORD, Opened, Session, record_len};
 use buf::BufPool;
 use bytes::{Buf, BytesMut};
@@ -437,7 +438,7 @@ fn sys_sendfile(sock: RawFd, file: RawFd, offset: u64, len: usize) -> io::Result
 pub(crate) enum Transport {
     Plain(Socket),
     /// TLS records handled by the kernel after the handshake; plaintext to us.
-    Ktls(Socket),
+    Ktls(Socket, Kernel),
     /// Userspace TLS over TCP (QUIC is separate), after the handshake.
     Tls(Box<TlsStream>),
 }
@@ -565,6 +566,15 @@ pub(crate) struct TlsState<'a> {
     pub rx: &'a [u8],
     /// Sealed records not written, the first one possibly from its middle.
     pub tx: &'a [u8],
+}
+
+/// A connection's TLS as plain data, for another process that takes its socket.
+#[derive(Debug)]
+pub(crate) enum ClientTls<'a> {
+    /// The user-space record layer's stream.
+    User(TlsState<'a>),
+    /// Kernel TLS: what user space keeps of it; the rest stays with the socket.
+    Kernel(ktls::Handoff),
 }
 
 impl TlsStream {
@@ -851,6 +861,36 @@ impl TlsStream {
         invalid(e)
     }
 
+    /// The session as plain data, when the stream sits at a record boundary both ways: nothing
+    /// received and not taken, nothing sealed and not written, no record being filled, and
+    /// neither side closing. What kernel TLS takes over from.
+    fn quiescent(&self) -> Option<record::State> {
+        let idle = self.plain == 0
+            && self.rx.is_none()
+            && self.tx.is_none()
+            && self.filling.is_none()
+            && !self.closing
+            && !self.peer_closed;
+        idle.then(|| self.session.export())
+    }
+
+    /// The socket, the stream's session dropped. Holds no buffer when [`TlsStream::quiescent`].
+    fn into_socket(self: Box<Self>) -> Socket {
+        let mut this = std::mem::ManuallyDrop::new(*self);
+        if let Some(rx) = this.rx.take() {
+            put_ciphertext(rx);
+        }
+        if let Some(tx) = this.tx.take() {
+            put_ciphertext(tx);
+        }
+        // SAFETY: `this` is never dropped: its session is dropped here and its socket read out
+        // once; every other field is plain data or an empty `Option`.
+        unsafe {
+            std::ptr::drop_in_place(&raw mut this.session);
+            std::ptr::read(&raw const this.sock)
+        }
+    }
+
     /// True when a read returns without waiting for the socket.
     fn has_buffered(&self) -> bool {
         self.plain > 0
@@ -1106,13 +1146,26 @@ fn invalid(e: rustls::Error) -> io::Error {
 impl Transport {
     pub async fn read(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
         match self {
-            Transport::Plain(sock) | Transport::Ktls(sock) => sock.read(buf).await,
+            Transport::Plain(sock) => sock.read(buf).await,
+            Transport::Ktls(sock, kernel) => loop {
+                if kernel.peer_closed() {
+                    return Ok(0);
+                }
+                match sock.read(buf).await {
+                    Err(e) if e.raw_os_error() == Some(libc::EIO) => {
+                        kernel.take_control(sock)?;
+                    }
+                    read => return read,
+                }
+            },
             Transport::Tls(tls) => tls.read(buf).await,
         }
     }
     pub async fn write_all_vectored(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
         match self {
-            Transport::Plain(sock) | Transport::Ktls(sock) => sock.write_all_vectored(bufs).await,
+            Transport::Plain(sock) | Transport::Ktls(sock, _) => {
+                sock.write_all_vectored(bufs).await
+            }
             Transport::Tls(tls) => tls.write_all_vectored(bufs, false).await,
         }
     }
@@ -1120,7 +1173,12 @@ impl Transport {
     /// the same write, so [`Transport::close`] then only half-closes the socket.
     pub async fn write_last(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
         match self {
-            Transport::Plain(sock) | Transport::Ktls(sock) => sock.write_all_vectored(bufs).await,
+            Transport::Plain(sock) => sock.write_all_vectored(bufs).await,
+            Transport::Ktls(sock, kernel) => {
+                sock.write_all_vectored(bufs).await?;
+                kernel.close_notify(sock);
+                Ok(())
+            }
             Transport::Tls(tls) => tls.write_all_vectored(bufs, true).await,
         }
     }
@@ -1130,7 +1188,7 @@ impl Transport {
     pub fn records(&mut self) -> Option<Records> {
         match self {
             Transport::Tls(tls) => tls.records(),
-            Transport::Plain(_) | Transport::Ktls(_) => None,
+            Transport::Plain(_) | Transport::Ktls(..) => None,
         }
     }
     /// Seals the first `n` bytes read into `records`' slots where they lie and writes them.
@@ -1143,7 +1201,7 @@ impl Transport {
     ) -> io::Result<()> {
         match self {
             Transport::Tls(tls) => tls.write_records(records, n, last).await,
-            Transport::Plain(_) | Transport::Ktls(_) => {
+            Transport::Plain(_) | Transport::Ktls(..) => {
                 unreachable!("records come from a TLS stream")
             }
         }
@@ -1167,40 +1225,42 @@ impl Transport {
     /// sendfile/splice may target or source it.
     pub fn plaintext_fd(&self) -> Option<BorrowedFd<'_>> {
         match self {
-            Transport::Plain(sock) | Transport::Ktls(sock) => Some(sock.fd()),
+            Transport::Plain(sock) | Transport::Ktls(sock, _) => Some(sock.fd()),
             Transport::Tls(_) => None,
         }
     }
     pub fn socket(&self) -> &Socket {
         match self {
-            Transport::Plain(sock) | Transport::Ktls(sock) => sock,
+            Transport::Plain(sock) | Transport::Ktls(sock, _) => sock,
             Transport::Tls(tls) => &tls.sock,
         }
     }
     /// See [`Socket::set_write_stall`].
     pub fn set_write_stall(&mut self, limit: Duration) {
         match self {
-            Transport::Plain(sock) | Transport::Ktls(sock) => sock.set_write_stall(limit),
+            Transport::Plain(sock) | Transport::Ktls(sock, _) => sock.set_write_stall(limit),
             Transport::Tls(tls) => tls.sock.set_write_stall(limit),
         }
     }
     /// The connection for another process to go on with: its socket and, under TLS, the
-    /// stream as plain data ([`TlsStream::export`], which says what `opened` is given). `None`
-    /// for a connection that cannot go on elsewhere: its records are the kernel's, or it is
-    /// ending.
+    /// stream as plain data ([`TlsStream::export`], which says what `opened` is given, or
+    /// [`Kernel::export`]). `None` for a connection that is ending.
     pub fn export(
         &mut self,
         opened: &mut BytesMut,
-    ) -> Option<(BorrowedFd<'_>, Option<TlsState<'_>>)> {
+    ) -> Option<(BorrowedFd<'_>, Option<ClientTls<'_>>)> {
         match self {
             Transport::Plain(sock) => Some((sock.fd(), None)),
-            Transport::Ktls(_) => None,
+            Transport::Ktls(sock, kernel) => {
+                let handoff = kernel.export()?;
+                Some((sock.fd(), Some(ClientTls::Kernel(handoff))))
+            }
             Transport::Tls(tls) => {
                 if !tls.settle(opened) {
                     return None;
                 }
                 let tls = &**tls;
-                Some((tls.sock.fd(), Some(tls.state())))
+                Some((tls.sock.fd(), Some(ClientTls::User(tls.state()))))
             }
         }
     }
@@ -1211,10 +1271,51 @@ impl Transport {
             tls.rest();
         }
     }
+    /// Moves a user-space TLS stream to kernel TLS ([`ktls`]) once the records it has queued
+    /// are written (after a handshake, a TLS 1.3 session ticket waits for the first write). `Ok`
+    /// whether or not it moved: a stream that is not at a record boundary, or that the kernel
+    /// does not take, goes on in user space. An error when a queued record cannot be written,
+    /// or the kernel took the stream half-way and it can go on neither way.
+    pub async fn offload(&mut self) -> io::Result<()> {
+        let Transport::Tls(tls) = self else {
+            return Ok(());
+        };
+        if !ktls::available() {
+            return Ok(());
+        }
+        std::future::poll_fn(|cx| tls.poll_flush_tx(cx)).await?;
+        let Some(state) = tls.quiescent() else {
+            return Ok(());
+        };
+        let kernel = match ktls::offload(&tls.sock, &state) {
+            Ok(kernel) => kernel,
+            Err(ktls::OffloadError::Broken(e)) => return Err(e),
+            Err(_) => return Ok(()),
+        };
+        drop(state);
+        // SAFETY: `self` is read out and written back with nothing in between that can panic or
+        // observe it: `into_socket` returns buffers to the pool and frees the stream.
+        unsafe {
+            let Transport::Tls(tls) = std::ptr::read(self) else {
+                std::hint::unreachable_unchecked()
+            };
+            let sock = tls.into_socket();
+            std::ptr::write(self, Transport::Ktls(sock, kernel));
+        }
+        Ok(())
+    }
+    /// Whether the stream's records are the kernel's.
+    pub fn is_kernel_tls(&self) -> bool {
+        matches!(self, Transport::Ktls(..))
+    }
     /// Graceful close: TLS close_notify where applicable, then shutdown(WR).
     pub async fn close(self) {
         match self {
-            Transport::Plain(sock) | Transport::Ktls(sock) => {
+            Transport::Plain(sock) => {
+                let _ = sock.shutdown_write();
+            }
+            Transport::Ktls(sock, mut kernel) => {
+                kernel.close_notify(&sock);
                 let _ = sock.shutdown_write();
             }
             Transport::Tls(mut tls) => tls.close(),
@@ -1230,7 +1331,18 @@ impl AsyncRead for Transport {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Transport::Plain(sock) | Transport::Ktls(sock) => sock.poll_read_buf(cx, buf),
+            Transport::Plain(sock) => sock.poll_read_buf(cx, buf),
+            Transport::Ktls(sock, kernel) => loop {
+                if kernel.peer_closed() {
+                    return Poll::Ready(Ok(()));
+                }
+                match ready!(sock.poll_read_buf(cx, buf)) {
+                    Err(e) if e.raw_os_error() == Some(libc::EIO) => {
+                        kernel.take_control(sock)?;
+                    }
+                    read => return Poll::Ready(read),
+                }
+            },
             Transport::Tls(tls) => tls.poll_read_plain(cx, buf),
         }
     }
@@ -1250,7 +1362,7 @@ impl AsyncWrite for Transport {
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
-            Transport::Plain(sock) | Transport::Ktls(sock) => sock.poll_writev(cx, bufs),
+            Transport::Plain(sock) | Transport::Ktls(sock, _) => sock.poll_writev(cx, bufs),
             Transport::Tls(tls) => tls.poll_write_plain(cx, bufs),
         }
     }
@@ -1259,13 +1371,17 @@ impl AsyncWrite for Transport {
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Transport::Plain(_) | Transport::Ktls(_) => Poll::Ready(Ok(())),
+            Transport::Plain(_) | Transport::Ktls(..) => Poll::Ready(Ok(())),
             Transport::Tls(tls) => tls.poll_flush_tx(cx),
         }
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Transport::Plain(sock) | Transport::Ktls(sock) => Poll::Ready(sock.shutdown_write()),
+            Transport::Plain(sock) => Poll::Ready(sock.shutdown_write()),
+            Transport::Ktls(sock, kernel) => {
+                kernel.close_notify(sock);
+                Poll::Ready(sock.shutdown_write())
+            }
             Transport::Tls(tls) => tls.poll_shutdown(cx),
         }
     }

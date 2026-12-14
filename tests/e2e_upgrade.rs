@@ -792,7 +792,22 @@ impl Write for Side {
 enum Over {
     Cleartext,
     Tls(&'static rustls::SupportedProtocolVersion),
+    /// TLS, on a connection that was first sent a file large enough for the proxy to hand
+    /// its records to the kernel, where the kernel has TLS.
+    KernelTls(&'static rustls::SupportedProtocolVersion),
 }
+
+impl Over {
+    fn version(self) -> Option<&'static rustls::SupportedProtocolVersion> {
+        match self {
+            Over::Cleartext => None,
+            Over::Tls(version) | Over::KernelTls(version) => Some(version),
+        }
+    }
+}
+
+/// The file [`Over::KernelTls`] asks for first.
+const LARGE_FILE: usize = 1 << 20;
 
 impl Side {
     /// Connects to `addr` and asks for an upgrade, which the origin grants.
@@ -803,7 +818,7 @@ impl Side {
                 sock.set_read_timeout(Some(PATIENCE)).unwrap();
                 Side::Plain(sock)
             }
-            Over::Tls(version) => {
+            Over::Tls(version) | Over::KernelTls(version) => {
                 let config = clients::client_config_for(&[b"http/1.1"], &[version]);
                 let name = rustls::pki_types::ServerName::try_from(HOST).unwrap();
                 let mut tls = rustls::ClientConnection::new(config, name).unwrap();
@@ -816,17 +831,30 @@ impl Side {
                 Side::Tls(Box::new(clients::TlsStream { sock, tls }))
             }
         };
+        if let Over::KernelTls(_) = over {
+            side.say(format!("GET /large HTTP/1.1\r\nHost: {HOST}\r\n\r\n").as_bytes());
+            let head = side.head();
+            assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+            let length = format!("content-length: {LARGE_FILE}\r\n");
+            assert!(head.to_ascii_lowercase().contains(&length), "{head}");
+            assert!(side.hear(LARGE_FILE).iter().all(|byte| *byte == b'k'));
+        }
         let request = format!(
             "GET /t HTTP/1.1\r\nHost: {HOST}\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n"
         );
         side.say(request.as_bytes());
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            head.extend_from_slice(&side.hear(1));
-        }
-        let head = String::from_utf8(head).unwrap();
+        let head = side.head();
         assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
         side
+    }
+
+    /// A response's head, read a byte at a time so nothing after it is taken.
+    fn head(&mut self) -> String {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.extend_from_slice(&self.hear(1));
+        }
+        String::from_utf8(head).unwrap()
     }
 
     fn say(&mut self, bytes: &[u8]) {
@@ -895,9 +923,13 @@ fn tunnel_sites(
     log: &std::path::Path,
     to: Value,
 ) -> Value {
+    let files = dir.path().join("files");
+    std::fs::create_dir_all(&files).unwrap();
+    std::fs::write(files.join("large"), vec![b'k'; LARGE_FILE]).unwrap();
     let routes = json!([
         { "name": "scrape", "when": { "path": "/metrics" }, "metrics": {} },
         { "when": { "path": "/local" }, "respond": { "body": "local" } },
+        { "name": "large", "when": { "path": "/large" }, "files": { "root": files } },
         { "name": "tunnel", "proxy": to },
     ]);
     json!([
@@ -1035,10 +1067,13 @@ fn a_tunnel_moves(over: Over) {
     );
     let (addr, site) = match over {
         Over::Cleartext => (proxy.addr, "plain"),
-        Over::Tls(_) => (tls.addr, "tls"),
+        Over::Tls(_) | Over::KernelTls(_) => (tls.addr, "tls"),
     };
     let mut near = Side::open(addr, over);
     let opened = Instant::now();
+    if let Over::KernelTls(_) = over {
+        kernel_tls_open();
+    }
     let mut far = far_end.recv_timeout(PATIENCE).expect("the origin's end");
     near.say(b"to the origin\n");
     let mut line = [0u8; 14];
@@ -1109,7 +1144,8 @@ fn a_tunnel_moves(over: Over) {
         delivered += down_len;
 
         if let Side::Tls(tls) = &mut near
-            && over == Over::Tls(&rustls::version::TLS13)
+            && over.version() == Some(&rustls::version::TLS13)
+            && (over == Over::Tls(&rustls::version::TLS13) || kernel_rekeys())
         {
             // New keys for what the client sends; the proxy answers with new keys for what
             // it sends.
@@ -1122,6 +1158,9 @@ fn a_tunnel_moves(over: Over) {
         far.write_all(b"and back\n").unwrap();
         assert_eq!(near.hear(9), b"and back\n");
         delivered += 9;
+        if let Over::KernelTls(_) = over {
+            kernel_tls_open();
+        }
     }
 
     let lasted = opened.elapsed();
@@ -1169,6 +1208,44 @@ fn a_tls13_tunnel_moves_to_the_new_process_and_updates_its_keys_there() {
 #[test]
 fn a_tls12_tunnel_moves_to_the_new_process_with_what_it_holds() {
     a_tunnel_moves(Over::Tls(&rustls::version::TLS12));
+}
+
+#[test]
+fn a_kernel_tls13_tunnel_moves_to_the_new_process_and_updates_its_keys_there() {
+    a_tunnel_moves(Over::KernelTls(&rustls::version::TLS13));
+}
+
+#[test]
+fn a_kernel_tls12_tunnel_moves_to_the_new_process_with_what_it_holds() {
+    a_tunnel_moves(Over::KernelTls(&rustls::version::TLS12));
+}
+
+/// Whether the kernel takes new keys on a TLS 1.3 key update: Linux 6.14 or later. An older
+/// kernel fails the connection on one.
+fn kernel_rekeys() -> bool {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let mut numbers = release
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|n| n.parse::<u32>().unwrap_or(0));
+    (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0)) >= (6, 14)
+}
+
+/// Asserts a connection's records are the kernel's: the kernel counts a connection with
+/// kernel TLS open. Where the kernel has no TLS (another OS, no `tls` module) there is
+/// nothing to count, unless `UPSTREAMER_REQUIRE_KTLS` says there must be.
+fn kernel_tls_open() {
+    let stat = std::fs::read_to_string("/proc/net/tls_stat");
+    if stat.is_err() && std::env::var_os("UPSTREAMER_REQUIRE_KTLS").is_none() {
+        return;
+    }
+    let stat = stat.expect("the kernel has TLS");
+    let open: u64 = stat
+        .lines()
+        .filter_map(|line| line.split_once(char::is_whitespace))
+        .filter(|(name, _)| matches!(*name, "TlsCurrTxSw" | "TlsCurrTxDevice"))
+        .map(|(_, count)| count.trim().parse::<u64>().unwrap())
+        .sum();
+    assert!(open > 0, "no connection with kernel TLS:\n{stat}");
 }
 
 /// A handover during which `tunnel` stays in `proxy`, whose shutdown deadline is 3 s: it runs

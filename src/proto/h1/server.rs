@@ -648,8 +648,13 @@ async fn send_file(
     file: FileBody,
     sent: &mut u64,
 ) -> io::Result<()> {
+    // A file the kernel sends without a copy is worth the cost of moving the connection's
+    // records to the kernel; a small one is not.
+    if file.range.end - file.range.start > SMALL as u64 && core.snapshot().plan.server.kernel_tls {
+        io.offload().await?;
+    }
     let sock = match io {
-        Transport::Plain(sock) | Transport::Ktls(sock) => sock,
+        Transport::Plain(sock) | Transport::Ktls(sock, _) => sock,
         Transport::Tls(_) => {
             return send_stream(core, io, head, &mut Body::File(file), false, sent).await;
         }

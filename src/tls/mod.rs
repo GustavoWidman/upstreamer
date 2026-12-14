@@ -729,9 +729,9 @@ impl From<std::io::Error> for TlsError {
 }
 
 /// Server handshake on an accepted socket. Returns a userspace `Transport::Tls` and the
-/// protocol ALPN chose (h2, else HTTP/1.1); offload happens later, see
-/// [`ktls::offload_point`]. A client that has not finished within `timeout` is dropped, which
-/// closes its socket.
+/// protocol ALPN chose (h2, else HTTP/1.1); offload happens later, before a body the kernel
+/// moves without a copy (see [`Transport::offload`](crate::net::Transport::offload)). A client
+/// that has not finished within `timeout` is dropped, which closes its socket.
 pub(crate) async fn accept_within(
     mut sock: Socket,
     config: Arc<rustls::ServerConfig>,

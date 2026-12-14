@@ -41,6 +41,7 @@ const SERVER: ServerParams = ServerParams {
     max_head_bytes: 8192,
     max_header_fields: 32,
     max_streams: 8,
+    kernel_tls: false,
 };
 /// Longer than every wait of a connection: one still open after it never ends.
 const HANG: Duration = Duration::from_secs(3600);

@@ -113,6 +113,8 @@ pub(crate) struct ServerParams {
     pub max_head_bytes: u32,
     pub max_header_fields: u16,
     pub max_streams: u32,
+    /// Kernel TLS for HTTP/1.1 connections ([`crate::tls::ktls`]).
+    pub kernel_tls: bool,
 }
 
 impl Default for ServerParams {
@@ -125,6 +127,7 @@ impl Default for ServerParams {
             max_head_bytes: 32 * 1024,
             max_header_fields: 100,
             max_streams: 128,
+            kernel_tls: true,
         }
     }
 }

@@ -68,7 +68,7 @@ impl UpstreamIo {
     /// The socket of a cleartext origin, which can be read straight into any buffer.
     pub fn plain_socket(&mut self) -> Option<&mut crate::net::Socket> {
         match self {
-            UpstreamIo::Plain(Transport::Plain(sock) | Transport::Ktls(sock)) => Some(sock),
+            UpstreamIo::Plain(Transport::Plain(sock) | Transport::Ktls(sock, _)) => Some(sock),
             UpstreamIo::Plain(Transport::Tls(_)) | UpstreamIo::Tls(_) => None,
         }
     }
