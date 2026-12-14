@@ -1,55 +1,110 @@
-//! The TLS 1.3 key schedule's HKDF (RFC 5869) over aws-lc's HMAC, with each pseudorandom key
-//! set up as an HMAC key once.
+//! The TLS 1.3 key schedule's HKDF (RFC 5869) and HMAC (RFC 2104) on aws-lc's SHA-256 and
+//! SHA-384, with each key's padded blocks hashed once.
 //!
 //! rustls's aws-lc-rs provider runs HKDF through aws-lc-rs's `hkdf`, which keeps an extracted
 //! key as its input and salt and computes HKDF-Extract again on every expansion, and which
 //! hashes the key into HMAC's inner and outer pads again on every HMAC. A handshake expands
-//! some 30 labels from about a dozen secrets: here a secret's pads are hashed once, when it
-//! becomes a key, and each expansion hashes only its label and the outer block. That is about
-//! a third of a TLS 1.3 handshake's SHA-256 compressions. The output is the same bytes.
+//! some 30 labels from about a dozen secrets. Here a key is the two hash states its pads leave,
+//! computed once: an HMAC copies them and hashes only its message and the inner digest. The
+//! all-zero salt of the early secret is such a key, computed once per process. The output is
+//! the same bytes.
 
-use aws_lc_rs::hmac;
+use super::sha::{MAX_HASH_LEN, Md, Sha256, Sha384, wipe};
 use rustls::crypto::hmac::Tag;
 use rustls::crypto::tls13::{Hkdf, HkdfExpander, OkmBlock, OutputLengthError};
+use std::sync::LazyLock;
 use zeroize::Zeroize;
 
+/// The longest hash block: SHA-384's.
+const MAX_BLOCK: usize = 128;
+
 /// HKDF with HMAC-SHA256, for the SHA-256 suites.
-pub(crate) static HKDF_SHA256: HmacHkdf = HmacHkdf(hmac::HMAC_SHA256);
+pub(crate) static HKDF_SHA256: HmacHkdf<Sha256> = HmacHkdf {
+    zero_salt: LazyLock::new(|| Key::new(&[0; Sha256::LEN])),
+};
 /// HKDF with HMAC-SHA384, for TLS_AES_256_GCM_SHA384.
-pub(crate) static HKDF_SHA384: HmacHkdf = HmacHkdf(hmac::HMAC_SHA384);
+pub(crate) static HKDF_SHA384: HmacHkdf<Sha384> = HmacHkdf {
+    zero_salt: LazyLock::new(|| Key::new(&[0; Sha384::LEN])),
+};
 
-/// The longest hash output: SHA-512's, as rustls's [`Tag`] and [`OkmBlock`] size it.
-const MAX_HASH_LEN: usize = 64;
+/// An HMAC key: the hash states after the key's inner and outer padded blocks.
+pub(crate) struct Key<M: Md> {
+    inner: M::Ctx,
+    outer: M::Ctx,
+}
 
-pub(crate) struct HmacHkdf(hmac::Algorithm);
-
-impl HmacHkdf {
-    fn hash_len(&self) -> usize {
-        self.0.digest_algorithm().output_len()
+impl<M: Md> Key<M> {
+    fn new(key: &[u8]) -> Key<M> {
+        let mut block = [0u8; MAX_BLOCK];
+        if key.len() > M::BLOCK {
+            let mut digest = [0u8; MAX_HASH_LEN];
+            let mut ctx = M::start();
+            M::update(&mut ctx, key);
+            M::finish(&mut ctx, &mut digest);
+            wipe(&mut ctx);
+            block[..M::LEN].copy_from_slice(&digest[..M::LEN]);
+            digest.zeroize();
+        } else {
+            block[..key.len()].copy_from_slice(key);
+        }
+        let pad = &mut block[..M::BLOCK];
+        pad.iter_mut().for_each(|b| *b ^= 0x36);
+        let mut inner = M::start();
+        M::update(&mut inner, pad);
+        pad.iter_mut().for_each(|b| *b ^= 0x36 ^ 0x5c);
+        let mut outer = M::start();
+        M::update(&mut outer, pad);
+        block.zeroize();
+        Key { inner, outer }
     }
 
+    /// HMAC of the message `feed` hashes, into `out[..LEN]`.
+    fn sign_with(&self, out: &mut [u8; MAX_HASH_LEN], feed: impl FnOnce(&mut M::Ctx)) {
+        let mut ctx = self.inner;
+        feed(&mut ctx);
+        M::finish(&mut ctx, out);
+        ctx = self.outer;
+        M::update(&mut ctx, &out[..M::LEN]);
+        M::finish(&mut ctx, out);
+        wipe(&mut ctx);
+    }
+
+    fn sign(&self, message: &[u8], out: &mut [u8; MAX_HASH_LEN]) {
+        self.sign_with(out, |ctx| M::update(ctx, message));
+    }
+}
+
+impl<M: Md> Drop for Key<M> {
+    fn drop(&mut self) {
+        wipe(&mut self.inner);
+        wipe(&mut self.outer);
+    }
+}
+
+pub(crate) struct HmacHkdf<M: Md> {
+    zero_salt: LazyLock<Key<M>>,
+}
+
+impl<M: Md> HmacHkdf<M> {
     fn expander(&self, prk: &[u8]) -> Box<dyn HkdfExpander> {
         Box::new(Expander {
-            key: hmac::Key::new(self.0, prk),
-            hash_len: self.hash_len(),
+            key: Key::<M>::new(prk),
         })
     }
 }
 
-impl Hkdf for HmacHkdf {
+impl<M: Md> Hkdf for HmacHkdf<M> {
     fn extract_from_zero_ikm(&self, salt: Option<&[u8]>) -> Box<dyn HkdfExpander> {
-        let zeroes = [0u8; MAX_HASH_LEN];
-        self.extract_from_secret(salt, &zeroes[..self.hash_len()])
+        self.extract_from_secret(salt, &[0u8; MAX_HASH_LEN][..M::LEN])
     }
 
     fn extract_from_secret(&self, salt: Option<&[u8]>, secret: &[u8]) -> Box<dyn HkdfExpander> {
-        let zeroes = [0u8; MAX_HASH_LEN];
-        let len = self.hash_len();
-        let salt = salt.unwrap_or(&zeroes[..len]);
         let mut prk = [0u8; MAX_HASH_LEN];
-        hmac::sign_to_buffer(&hmac::Key::new(self.0, salt), secret, &mut prk[..len])
-            .expect("a buffer of the hash's length");
-        let expander = self.expander(&prk[..len]);
+        match salt {
+            None => self.zero_salt.sign(secret, &mut prk),
+            Some(salt) => Key::<M>::new(salt).sign(secret, &mut prk),
+        }
+        let expander = self.expander(&prk[..M::LEN]);
         prk.zeroize();
         expander
     }
@@ -59,41 +114,39 @@ impl Hkdf for HmacHkdf {
     }
 
     fn hmac_sign(&self, key: &OkmBlock, message: &[u8]) -> Tag {
-        let len = self.hash_len();
         let mut tag = [0u8; MAX_HASH_LEN];
-        hmac::sign_to_buffer(&hmac::Key::new(self.0, key.as_ref()), message, &mut tag[..len])
-            .expect("a buffer of the hash's length");
-        let out = Tag::new(&tag[..len]);
+        Key::<M>::new(key.as_ref()).sign(message, &mut tag);
+        let out = Tag::new(&tag[..M::LEN]);
         tag.zeroize();
         out
     }
 }
 
-/// HKDF-Expand from one pseudorandom key, held as an HMAC key with its pads already hashed.
-struct Expander {
-    key: hmac::Key,
-    hash_len: usize,
+/// HKDF-Expand from one pseudorandom key.
+struct Expander<M: Md> {
+    key: Key<M>,
 }
 
-impl HkdfExpander for Expander {
+impl<M: Md> HkdfExpander for Expander<M> {
     fn expand_slice(&self, info: &[&[u8]], output: &mut [u8]) -> Result<(), OutputLengthError> {
-        if output.len() > 255 * self.hash_len {
+        if output.len() > 255 * M::LEN {
             return Err(OutputLengthError);
         }
-        // T(i) = HMAC(PRK, T(i-1) | info | i), T(0) empty.
-        let mut t = [0u8; MAX_HASH_LEN];
+        // T(i) = HMAC(PRK, T(i-1) | info | i), T(0) empty; the two blocks take turns.
+        let mut t = [[0u8; MAX_HASH_LEN]; 2];
         let mut t_len = 0;
-        for (i, chunk) in output.chunks_mut(self.hash_len).enumerate() {
-            let mut ctx = hmac::Context::with_key(&self.key);
-            ctx.update(&t[..t_len]);
-            for part in info {
-                ctx.update(part);
-            }
-            ctx.update(&[i as u8 + 1]);
-            let tag = ctx.sign();
-            t[..self.hash_len].copy_from_slice(tag.as_ref());
-            t_len = self.hash_len;
-            chunk.copy_from_slice(&t[..chunk.len()]);
+        for (i, chunk) in output.chunks_mut(M::LEN).enumerate() {
+            let [even, odd] = &mut t;
+            let (previous, next) = if i % 2 == 0 { (odd, even) } else { (even, odd) };
+            self.key.sign_with(next, |ctx| {
+                M::update(ctx, &previous[..t_len]);
+                for part in info {
+                    M::update(ctx, part);
+                }
+                M::update(ctx, &[i as u8 + 1]);
+            });
+            t_len = M::LEN;
+            chunk.copy_from_slice(&next[..chunk.len()]);
         }
         t.zeroize();
         Ok(())
@@ -101,15 +154,15 @@ impl HkdfExpander for Expander {
 
     fn expand_block(&self, info: &[&[u8]]) -> OkmBlock {
         let mut block = [0u8; MAX_HASH_LEN];
-        self.expand_slice(info, &mut block[..self.hash_len])
+        self.expand_slice(info, &mut block[..M::LEN])
             .expect("one block is within HKDF's limit");
-        let out = OkmBlock::new(&block[..self.hash_len]);
+        let out = OkmBlock::new(&block[..M::LEN]);
         block.zeroize();
         out
     }
 
     fn hash_len(&self) -> usize {
-        self.hash_len
+        M::LEN
     }
 }
 
@@ -138,7 +191,7 @@ mod tests {
 
     #[test]
     fn matches_the_provider_hkdf() {
-        for (ours, sha384) in [(&HKDF_SHA256, false), (&HKDF_SHA384, true)] {
+        for (ours, sha384) in [(&HKDF_SHA256 as &dyn Hkdf, false), (&HKDF_SHA384, true)] {
             let theirs = reference(sha384);
             let info: &[&[u8]] = &[b"\x00\x20", b"\x0dtls13 derived", b"\x00"];
             for salt in [None, Some(&b"some salt"[..])] {
@@ -161,10 +214,38 @@ mod tests {
                 ours.hmac_sign(&block, b"transcript").as_ref(),
                 theirs.hmac_sign(&block, b"transcript").as_ref()
             );
+            let long = [7u8; 300];
+            let a = ours.extract_from_secret(None, b"ikm");
+            let b = theirs.extract_from_secret(None, b"ikm");
+            for info in [&[&long[..]][..], &[&long[..100], &long[..90]]] {
+                assert_eq!(okm(&*a, info, 100), okm(&*b, info, 100));
+            }
             let a = ours.extract_from_zero_ikm(None);
             let mut too_long = vec![0u8; 255 * a.hash_len() + 1];
             assert!(a.expand_slice(info, &mut too_long).is_err());
         }
+    }
+
+    /// RFC 4231, test case 6: a key longer than the hash's block is hashed first.
+    #[test]
+    fn rfc4231_case_6_key_longer_than_a_block() {
+        fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|b| format!("{b:02x}")).collect()
+        }
+        let key = [0xaau8; 131];
+        let data = b"Test Using Larger Than Block-Size Key - Hash Key First";
+        let mut out = [0u8; MAX_HASH_LEN];
+        Key::<Sha256>::new(&key).sign(data, &mut out);
+        assert_eq!(
+            hex(&out[..Sha256::LEN]),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+        Key::<Sha384>::new(&key).sign(data, &mut out);
+        assert_eq!(
+            hex(&out[..Sha384::LEN]),
+            "4ece084485813e9088d2c63a041bc5b44f9ef1012a2b588f3cd11f05033ac4c6\
+             0c2ef6ab4030fe8296248df163f44952"
+        );
     }
 
     /// RFC 5869, appendix A.1 (test case 1).
