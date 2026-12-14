@@ -483,6 +483,48 @@ fn a_record_split_across_reads_is_delivered_whole() {
 }
 
 #[test]
+fn records_read_into_a_large_buffer_open_where_they_land() {
+    let config = server(&store());
+    let first = pattern(40_000);
+    let second = pattern(25_000);
+    let expected = [&first[..], &second[..]].concat();
+    let (got, ()) = run(
+        move |addr| {
+            let mut tls = Client::new(&[]).connect(addr, "a.test");
+            let mut wire = sealed_record(&mut tls, &first);
+            // A KeyUpdate between the two writes: the records after it open with new keys.
+            tls.conn.refresh_traffic_keys().unwrap();
+            wire.extend(sealed_record(&mut tls, &second));
+            tls.conn.send_close_notify();
+            while tls.conn.wants_write() {
+                tls.conn.write_tls(&mut wire).unwrap();
+            }
+            // Cut inside a header, then inside a body, then everything else, close_notify
+            // included, in one piece.
+            for piece in [&wire[..16_408], &wire[16_408..30_000], &wire[30_000..]] {
+                tls.sock.write_all(piece).unwrap();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        },
+        async |sock| {
+            let (mut io, _) = accepted(sock, config).await;
+            let mut got = Vec::new();
+            let mut buf = BytesMut::with_capacity(64 * 1024);
+            loop {
+                let n = io.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf.split_to(n));
+                buf.reserve(64 * 1024);
+            }
+            got
+        },
+    );
+    assert!(got == expected, "every byte in order, then the end of the stream");
+}
+
+#[test]
 fn readable_does_not_wait_for_a_record_already_buffered() {
     use tokio::io::AsyncReadExt;
     let config = server(&store());
