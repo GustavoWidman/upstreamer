@@ -10,7 +10,7 @@ use super::quic::{Code, Gone, Quic, Receiving, Sending};
 use crate::msg::{RequestHead, Status};
 use crate::proto::head::{self, HeadBuilder, Limits, Verdict, Wire};
 use crate::proto::qpack::{self, Section, Undecodable};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
@@ -376,6 +376,26 @@ impl std::fmt::Display for Unsent {
     }
 }
 
+/// The bytes of a frame the stream writes, from blocks of a thread's own: quinn holds them
+/// until the client acknowledges them. Each frame is split off its block, and once quinn has
+/// let go of every frame of a block, the next frame reuses it, which a frame of its own
+/// allocation per response would not.
+fn sent(parts: &[&[u8]]) -> Bytes {
+    /// A block's size: a head and the start of a body several times over, and a few
+    /// responses' worth of memory that one unacknowledged frame can hold on to.
+    const BLOCK: usize = 4 << 10;
+    thread_local! {
+        static BLOCKS: RefCell<BytesMut> = RefCell::new(BytesMut::with_capacity(BLOCK));
+    }
+    BLOCKS.with_borrow_mut(|block| {
+        block.reserve(parts.iter().map(|part| part.len()).sum());
+        for part in parts {
+            block.extend_from_slice(part);
+        }
+        block.split().freeze()
+    })
+}
+
 /// How the body of a response is cut into DATA frames (RFC 9114 section 7.2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Data {
@@ -456,7 +476,7 @@ impl<Q: Quic> Outgoing<Q> {
                 put_varint(out, frame::DATA);
                 put_varint(out, data);
             }
-            Ok(Bytes::from([&out[start..], buffered].concat()))
+            Ok(sent(&[&out[start..], buffered]))
         })
     }
 
@@ -474,9 +494,7 @@ impl<Q: Quic> Outgoing<Q> {
                 let mut header = [0u8; 9];
                 header[0] = frame::DATA as u8;
                 header[1..=bytes].copy_from_slice(&len[..bytes]);
-                self.send
-                    .write(Bytes::copy_from_slice(&header[..=bytes]))
-                    .await?;
+                self.send.write(sent(&[&header[..=bytes]])).await?;
             }
         }
         Ok(self.send.write(chunk).await?)
