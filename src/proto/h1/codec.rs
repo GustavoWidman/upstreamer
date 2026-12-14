@@ -203,17 +203,19 @@ fn trim_ows(v: &[u8]) -> &[u8] {
     &v[start..end]
 }
 
-/// A name that is not a framing field but reads as one with `_` taken for `-`.
+/// A name that is not a framing field but reads as one with `_` taken for `-`. Only a name
+/// as long as one of them can be, so most names are judged by their length alone.
 fn framing_alias(name: &[u8]) -> bool {
-    fn alias_of(name: &[u8], real: &[u8]) -> bool {
-        name.len() == real.len()
-            && name.iter().zip(real).all(|(&a, &b)| {
-                let a = a.to_ascii_lowercase();
-                a == b || (a == b'_' && b == b'-')
-            })
-    }
-    memchr::memchr(b'_', name).is_some()
-        && (alias_of(name, b"content-length") || alias_of(name, b"transfer-encoding"))
+    let real: &[u8] = match name.len() {
+        14 => b"content-length",
+        17 => b"transfer-encoding",
+        _ => return false,
+    };
+    name.contains(&b'_')
+        && name.iter().zip(real).all(|(&a, &b)| {
+            let a = a.to_ascii_lowercase();
+            a == b || (a == b'_' && b == b'-')
+        })
 }
 
 /// Copies the tokenised fields of the head in `head` into `fields`, rejecting framing aliases.
