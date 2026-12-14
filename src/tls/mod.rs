@@ -857,24 +857,30 @@ fn encode(
     data: &mut EncodeTlsData<'_, ServerConnectionData>,
     tx: &mut BytesMut,
 ) -> Result<(), rustls::Error> {
+    // An empty buffer gets the record's size back, so `tx` grows by that and no more.
+    let room = match data.encode(&mut []) {
+        Ok(_) => return Ok(()),
+        Err(EncodeError::InsufficientSize(InsufficientSizeError { required_size })) => {
+            required_size
+        }
+        Err(EncodeError::AlreadyEncoded) => {
+            return Err(rustls::Error::General(
+                "handshake record encoded twice".into(),
+            ));
+        }
+    };
     let start = tx.len();
-    let mut room = 4096;
-    loop {
-        tx.resize(start + room, 0);
-        match data.encode(&mut tx[start..]) {
-            Ok(n) => {
-                tx.truncate(start + n);
-                return Ok(());
-            }
-            Err(EncodeError::InsufficientSize(InsufficientSizeError { required_size })) => {
-                room = required_size;
-            }
-            Err(EncodeError::AlreadyEncoded) => {
-                tx.truncate(start);
-                return Err(rustls::Error::General(
-                    "handshake record encoded twice".into(),
-                ));
-            }
+    tx.resize(start + room, 0);
+    match data.encode(&mut tx[start..]) {
+        Ok(n) => {
+            tx.truncate(start + n);
+            Ok(())
+        }
+        Err(_) => {
+            tx.truncate(start);
+            Err(rustls::Error::General(
+                "handshake record changed size between encodes".into(),
+            ))
         }
     }
 }
