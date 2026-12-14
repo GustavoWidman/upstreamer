@@ -69,6 +69,15 @@ impl Tracker {
         }
     }
 
+    /// Takes `n` bytes of a body with a length, moved without being looked at; no more than
+    /// [`Tracker::remaining`].
+    #[cfg(target_os = "linux")]
+    fn take_length(&mut self, n: u64) {
+        debug_assert!(matches!(self.framing, Framing::Length(_)) && n <= self.left);
+        self.left -= n;
+        self.ended = self.left == 0;
+    }
+
     /// Takes `input`, the raw bytes that follow those already seen, and returns how many of
     /// them belong to the body. Fewer than all of them means the body ended there.
     pub fn scan(&mut self, input: &[u8]) -> Result<usize, ParseError> {
@@ -240,6 +249,9 @@ pub(crate) async fn copy_response(
     let mut data: SmallVec<[Range<usize>; 4]> = SmallVec::new();
     // The last read filled every record it was given (see `relay_records`).
     let mut filled_records = false;
+    // The last splice to a kernel TLS client said more follows: its last record is open.
+    #[cfg(target_os = "linux")]
+    let mut corked = false;
     loop {
         let full = filled_records || conn.buf.len() == conn.buf.capacity();
         data.clear();
@@ -267,6 +279,37 @@ pub(crate) async fn copy_response(
         }
         let long = track.remaining().map_or(full, |n| n > SMALL as u64);
         filled_records = false;
+        #[cfg(target_os = "linux")]
+        if long
+            && rewrite == Rewrite::Raw
+            && conn.buf.is_empty()
+            && matches!(track.framing(), Framing::Length(_))
+        {
+            if core.snapshot().plan.server.kernel_tls && client.offload().await.is_err() {
+                return RelayEnd::Broken;
+            }
+            if client.plaintext_fd().is_some()
+                && let Some(sock) = conn.io.plain_socket()
+                && let Some(mut pipe) = crate::net::splice::Pipe::take()
+            {
+                let spliced = relay_splice(
+                    sock,
+                    &mut pipe,
+                    track,
+                    client,
+                    client_buf,
+                    close,
+                    &mut corked,
+                )
+                .await;
+                pipe.put();
+                match spliced {
+                    Ok(n) => *sent += n,
+                    Err(Broken) => return RelayEnd::Broken,
+                }
+                continue;
+            }
+        }
         if long
             && rewrite == Rewrite::Raw
             && conn.buf.is_empty()
@@ -308,6 +351,66 @@ pub(crate) async fn copy_response(
 
 /// A relay that cannot go on: a side failed or closed early.
 struct Broken;
+
+/// One move of a response body with a length from a cleartext origin to a client whose socket
+/// carries plaintext (cleartext, or kernel TLS that encrypts it), through `pipe`: the body
+/// never enters this process. Returns the body bytes written. With `close`, the move that ends
+/// the body ends the client's stream.
+#[cfg(target_os = "linux")]
+async fn relay_splice(
+    sock: &mut Socket,
+    pipe: &mut crate::net::splice::Pipe,
+    track: &mut Tracker,
+    client: &mut Transport,
+    client_buf: &mut BytesMut,
+    close: bool,
+    corked: &mut bool,
+) -> Result<u64, Broken> {
+    let left = track.remaining().unwrap_or(0);
+    let max = usize::try_from(left).unwrap_or(usize::MAX);
+    let moved = match sock.try_splice_in(pipe, max) {
+        Ok(Some(n)) => Ok(n),
+        Ok(None) => {
+            // The origin has nothing now: what went out with SPLICE_F_MORE leaves before the
+            // wait, so a body that arrives slowly reaches the client as it arrives.
+            if std::mem::take(corked)
+                && let Transport::Ktls(out, kernel) = &mut *client
+                && kernel.flush(out).is_err()
+            {
+                return Err(Broken);
+            }
+            tokio::select! {
+                biased;
+                moved = sock.splice_in(pipe, max) => moved,
+                () = closed(client, client_buf) => return Err(Broken),
+            }
+        }
+        Err(e) => Err(e),
+    };
+    let n = match moved {
+        Ok(0) | Err(_) => return Err(Broken),
+        Ok(n) => n,
+    };
+    track.take_length(n as u64);
+    let (out, kernel) = match client {
+        Transport::Plain(out) => (out, false),
+        Transport::Ktls(out, _) => (out, true),
+        Transport::Tls(_) => unreachable!("checked: the client's socket carries plaintext"),
+    };
+    // Under kernel TLS, a move that says more follows leaves the last record open for the
+    // next one to fill: records of 16 KiB, not one per move.
+    let more = kernel && !track.ended();
+    out.splice_out(pipe, more).await.map_err(|_| Broken)?;
+    *corked = more;
+    if track.ended() {
+        // The pool takes the origin's connection back only if it looks idle.
+        sock.clear_if_drained();
+        if close {
+            client.write_last(&mut []).await.map_err(|_| Broken)?;
+        }
+    }
+    Ok(n as u64)
+}
 
 /// One read of a response body from a cleartext origin straight into the places of TLS
 /// records to the client, which are sealed there and written: the body is not copied between

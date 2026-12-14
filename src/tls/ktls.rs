@@ -2,8 +2,9 @@
 //! kernel (Linux `tls` module), so the socket carries plaintext to and from this process.
 //!
 //! Why: the kernel encrypts from the pages it is handed and decrypts into the reader's
-//! buffer, so a file sent with sendfile(2) never passes through this process, and a body read
-//! from a client is decrypted where it is read, not copied and then opened.
+//! buffer, so a body spliced from an origin's socket ([`crate::proxy::relay`]) or sent from a
+//! file never passes through this process, and a body read from a client is decrypted where
+//! it is read, not copied and then opened.
 //!
 //! Supported: TLS 1.3 and 1.2 with AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305, every suite
 //! the server offers.
@@ -387,6 +388,12 @@ impl Kernel {
             )?;
         }
         Ok(())
+    }
+
+    /// Ends the record the kernel holds open after a send that said more follows, and has it
+    /// sent: a zero-length send that names the record type closes the open record first.
+    pub fn flush(&mut self, sock: &Socket) -> io::Result<()> {
+        sys::send_control(sock, APPLICATION_DATA, &[]).map(drop)
     }
 
     /// Sends close_notify once, in one attempt that never waits: a peer that stopped reading

@@ -98,6 +98,7 @@ command line.
 | `src/net/mod.rs` | sockets and transports |
 | `src/net/listen.rs` | per-core listening sockets |
 | `src/net/buf.rs` | per-core buffer pools |
+| `src/net/splice.rs` | splice(2) through per-core pipes: a body from socket to socket |
 | `src/runtime/mod.rs` | cores, generations, snapshots |
 | `src/runtime/control.rs` | startup, reload, discovery and ACME publishes, shutdown, systemd notification |
 | `src/runtime/handover.rs` | replacing the running program: the document between the two processes, starting the successor, following the predecessor |

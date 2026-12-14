@@ -107,10 +107,17 @@ to have an address.
 ## Kernel TLS
 
 With `kernelTls` on (the default), an HTTP/1.1 connection over TLS hands its records to the
-Linux kernel's TLS module (kTLS) before it sends a file longer than 16 KiB, which the kernel
-then sends with sendfile(2), never copied into the process. From then on the kernel encrypts
-what the connection sends and decrypts what it receives, later requests and their bodies
-included. HTTP/2 and HTTP/3 connections stay in user space.
+Linux kernel's TLS module (kTLS) before a body the kernel can move without a copy. From then
+on the kernel encrypts what the connection sends and decrypts what it receives, later
+requests and their bodies included:
+
+- a proxied response body with a `Content-Length` longer than 16 KiB moves from the origin's
+  socket to the client's through a pipe with splice(2), never copied into the process (a
+  cleartext client's too, with or without `kernelTls`);
+- a file longer than 16 KiB is sent with sendfile(2).
+
+Chunked bodies and bodies the proxy rewrites or compresses are encrypted by the kernel from
+the process's buffers. HTTP/2 and HTTP/3 connections stay in user space.
 
 A connection that serves only small responses stays in user space: handing it over costs the
 kernel more per request than it saves. A connection holding part of a record, or one whose

@@ -9,6 +9,8 @@
 pub(crate) mod buf;
 pub(crate) mod listen;
 pub(crate) mod quic;
+#[cfg(target_os = "linux")]
+pub(crate) mod splice;
 
 use crate::proxy::timer::Deadline;
 use crate::tls::ktls::{self, Kernel};

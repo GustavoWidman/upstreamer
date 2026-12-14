@@ -1763,3 +1763,78 @@ fn large_bodies_cross_a_tls_connection_byte_identical() {
         "the chunked body, chunk syntax and all"
     );
 }
+
+/// A long body whose origin pauses midway reaches a TLS client up to the pause: the proxy
+/// holds back no part of it while it waits for the rest. The origin sends the rest only once
+/// the client has read the first part, so a proxy that held bytes back would never finish.
+#[test]
+fn a_long_body_reaches_a_tls_client_as_far_as_it_has_arrived() {
+    const PART: usize = 200_000;
+    let body = payload(2 * PART);
+    let (got_first, first_read) = mpsc::channel::<()>();
+    let first_read = Mutex::new(first_read);
+    let sent = body.clone();
+    let origin = Origin::start(move |stream, _| {
+        let mut conn = Client::over(stream);
+        while conn.request().is_some() {
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", 2 * PART);
+            conn.send(head.as_bytes()).unwrap();
+            conn.send(&sent[..PART]).unwrap();
+            first_read
+                .lock()
+                .unwrap()
+                .recv_timeout(PATIENCE)
+                .expect("the client got the first part while the origin waited");
+            conn.send(&sent[PART..]).unwrap();
+        }
+    });
+    let port = support::Reserved::new();
+    let mut sites = json!([{
+        "name": "test",
+        "hosts": ["test.example"],
+        "routes": [{ "proxy": origin.url() }],
+    }]);
+    sites[0]["tls"] = json!({
+        "cert": "/nonexistent/fullchain.pem",
+        "key": "/nonexistent/key.pem",
+        "redirectHttp": false,
+        "http3": false,
+    });
+    let _proxy = Proxy::start_with(
+        sites,
+        json!({ "listen": { "http": [], "https": [port.addr] }, "workers": 1 }),
+    );
+    let mut io =
+        support::clients::TlsStream::connect_blocking(port.addr, "test.example", &[b"http/1.1"]);
+    // Twice: the first response may leave the connection in user-space TLS, the second runs on
+    // whatever the first left it on.
+    for _ in 0..2 {
+        io.write_all(b"GET / HTTP/1.1\r\nHost: test.example\r\n\r\n")
+            .unwrap();
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 16384];
+        let head_end = loop {
+            if let Some(i) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            let n = io.read(&mut chunk).unwrap();
+            assert!(n > 0, "the head arrives");
+            raw.extend_from_slice(&chunk[..n]);
+        };
+        let mut received = raw.split_off(head_end);
+        while received.len() < PART {
+            let n = io
+                .read(&mut chunk)
+                .expect("the first part arrives while the origin waits");
+            assert!(n > 0);
+            received.extend_from_slice(&chunk[..n]);
+        }
+        got_first.send(()).unwrap();
+        while received.len() < 2 * PART {
+            let n = io.read(&mut chunk).unwrap();
+            assert!(n > 0);
+            received.extend_from_slice(&chunk[..n]);
+        }
+        assert!(received == body, "the body, byte for byte");
+    }
+}
