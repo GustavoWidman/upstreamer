@@ -17,6 +17,7 @@ mod hkdf;
 pub(crate) mod ktls;
 pub(crate) mod record;
 pub(crate) mod schedule;
+mod sha;
 
 use crate::exchange::Proto;
 use crate::net::{self, Socket, TlsStream, Transport};
@@ -554,18 +555,20 @@ pub(crate) const SERVER_CIPHER_SUITES: [rustls::SupportedCipherSuite; 9] = {
 };
 
 /// [`SERVER_CIPHER_SUITES`] as the server runs them: the TLS 1.3 suites with the key
-/// schedule's HKDF from [`hkdf`], which sets each secret up as an HMAC key once.
+/// schedule's HKDF of [`hkdf`], which sets each secret up as an HMAC key once.
 static SERVER_SUITES: std::sync::LazyLock<[rustls::SupportedCipherSuite; 9]> =
-    std::sync::LazyLock::new(|| SERVER_CIPHER_SUITES.map(with_keyed_hkdf));
+    std::sync::LazyLock::new(|| SERVER_CIPHER_SUITES.map(with_own_hkdf));
 
-fn with_keyed_hkdf(suite: rustls::SupportedCipherSuite) -> rustls::SupportedCipherSuite {
+fn with_own_hkdf(suite: rustls::SupportedCipherSuite) -> rustls::SupportedCipherSuite {
+    use rustls::crypto::hash::HashAlgorithm;
+    use rustls::crypto::tls13::Hkdf;
     let rustls::SupportedCipherSuite::Tls13(s) = suite else {
         return suite;
     };
-    let hkdf: &'static dyn rustls::crypto::tls13::Hkdf = match s.common.hash_provider.output_len()
-    {
-        48 => &hkdf::HKDF_SHA384,
-        _ => &hkdf::HKDF_SHA256,
+    let hkdf: &'static dyn Hkdf = match s.common.hash_provider.algorithm() {
+        HashAlgorithm::SHA256 => &hkdf::HKDF_SHA256,
+        HashAlgorithm::SHA384 => &hkdf::HKDF_SHA384,
+        _ => return suite,
     };
     rustls::SupportedCipherSuite::Tls13(Box::leak(Box::new(rustls::Tls13CipherSuite {
         common: rustls::crypto::CipherSuiteCommon {
