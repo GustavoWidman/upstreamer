@@ -370,19 +370,19 @@ fn parse_request_head(
         return Err(ParseError::BadPath);
     }
     let origin_form = target.starts_with('/') || target == "*";
-    let mut hosts = req
-        .headers
-        .iter()
-        .filter(|h| h.name.eq_ignore_ascii_case("host"));
-    match (hosts.next(), hosts.next()) {
+    let fields = &head.fields;
+    let mut hosts = fields.table.iter().filter(|f| f.tag == Known::Host);
+    let host = match (hosts.next(), hosts.next()) {
         (_, Some(_)) => return Err(ParseError::Malformed),
         (None, None) if version == Version::Http11 => return Err(ParseError::Malformed),
-        (None, _) => {}
-        (Some(h), None) if !crate::msg::is_authority(trim_ows(h.value)) => {
+        (None, _) => None,
+        (Some(h), None) if !crate::msg::is_authority(h.value.get(&fields.buf)) => {
             return Err(ParseError::Malformed);
         }
-        (Some(h), None) if origin_form => head.set_host(trim_ows(h.value)),
-        (Some(_), None) => {}
+        (Some(h), None) => origin_form.then_some(h.value),
+    };
+    if let Some(host) = host {
+        head.set_host_at(host);
     }
     // An absolute-form target names the host, and replaces Host (RFC 9112 §3.2.2), so the
     // origin sees the host this request was routed by. `set_line` accepted its scheme.
