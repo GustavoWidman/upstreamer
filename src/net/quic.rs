@@ -20,6 +20,14 @@
 //! only once one finds it full does a connection have the reactor watch it for room, through
 //! a descriptor of its own that goes once the room is there.
 //!
+//! quinn hands the socket at most ten datagrams of a connection at a time, and stops after
+//! twenty to let other tasks run. A response that fills them, the bulk of a large body, would
+//! go out ten to a `sendmsg`, each send carrying the system call's and the stack's work for
+//! a tenth of what one segmentation-offload send can. [`CoreSocket`] holds such a full send
+//! and joins the ones that follow it to the same peer, then sends them as one: when the next
+//! one does not fit or is not full, or when the core is about to wait for events
+//! ([`send_held`]), so nothing waits longer than the work already queued on the core.
+//!
 //! The kernel gives each datagram to one core's socket by the addresses it travels between.
 //! When a client's address changes (a NAT that forgets its mapping, a phone that moves from
 //! Wi-Fi to its mobile network), a connection's datagrams start to arrive at another core,
@@ -28,18 +36,19 @@
 //! that core's socket, which hands it to quinn as if it had read it: the connection migrates
 //! as RFC 9000 section 9 describes, wherever its datagrams land.
 
-use quinn::udp::{BATCH_SIZE, RecvMeta, Transmit, UdpSocketState};
+use quinn::udp::{BATCH_SIZE, EcnCodepoint, RecvMeta, Transmit, UdpSocketState};
 use quinn::{
     AsyncTimer, AsyncUdpSocket, ConnectionId, ConnectionIdGenerator, Runtime, TokioRuntime,
     UdpPoller,
 };
 use quinn_proto::InvalidCid;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, IoSliceMut};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -52,6 +61,37 @@ use tokio::io::unix::AsyncFd;
 /// socket's queue. True of `recvmmsg`, which quinn-udp calls on Linux; on other systems its
 /// receive may read one datagram however much room it has.
 const SHORT_BATCH_EMPTIES_QUEUE: bool = cfg!(target_os = "linux");
+
+/// The most datagrams quinn puts in one send (`MAX_TRANSMIT_SEGMENTS` in quinn's connection
+/// driver). A send with this many datagrams of one size is taken as a burst that goes on.
+const QUINN_SEGMENTS: usize = 10;
+
+/// The most bytes one send of held datagrams carries: what fits the payload of an IPv6
+/// packet of the largest size, less the UDP header, so that IPv4 takes it as well.
+const HELD_BYTES: usize = u16::MAX as usize - 40 - 8;
+
+thread_local! {
+    /// The sockets of this thread that hold datagrams, for [`send_held`].
+    static HOLDERS: RefCell<Vec<Arc<CoreSocket>>> = const { RefCell::new(Vec::new()) };
+    /// Whether the thread's runtime calls [`send_held`] before it waits for events. A socket
+    /// holds nothing on a thread that does not.
+    static SENDS_HELD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Sends what the calling thread's sockets hold. The runtime of a core calls it each time
+/// it is about to wait for events.
+pub(crate) fn send_held() {
+    SENDS_HELD.set(true);
+    HOLDERS.with_borrow_mut(|holders| {
+        holders.retain(|socket| {
+            let mut held = socket.held.lock().expect("no holder of the lock panics");
+            // A socket that is full keeps what it holds for the next send or the next wait.
+            let keep = socket.release(&mut held).is_err();
+            socket.listed.store(keep, Ordering::Relaxed);
+            keep
+        });
+    });
+}
 
 /// quinn's tokio runtime, with quinn's tasks started in the calling core's `LocalSet` and
 /// [`CoreSocket`] for a socket.
@@ -279,7 +319,8 @@ impl Runtime for CoreRuntime {
     }
 
     fn wrap_udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-        Ok(Arc::new(CoreSocket::new(socket, self.core)?))
+        let socket: Arc<dyn AsyncUdpSocket> = CoreSocket::new(socket, self.core)?;
+        Ok(socket)
     }
 
     fn now(&self) -> Instant {
@@ -302,10 +343,89 @@ struct CoreSocket {
     /// Any larger receive restores the full batch on the next call.
     isolated: AtomicBool,
     steer: Option<Steer>,
+    /// Datagrams quinn handed over that are not sent yet.
+    held: Mutex<Held>,
+    /// The socket itself, for the thread's list of sockets that hold datagrams.
+    me: Weak<CoreSocket>,
+    /// Whether the socket is on that list.
+    listed: AtomicBool,
+}
+
+/// Datagrams to one peer, all of one size but the last, sent as one with segmentation
+/// offload.
+#[derive(Debug, Default)]
+struct Held {
+    bytes: Vec<u8>,
+    segment: usize,
+    destination: Option<SocketAddr>,
+    src_ip: Option<IpAddr>,
+    ecn: Option<EcnCodepoint>,
+}
+
+impl Held {
+    /// Whether `transmit` can follow what is held in the same send: to the same peer, of
+    /// the same datagram size, after datagrams of that size alone, and within the limits.
+    fn takes(&self, transmit: &Transmit, max_segments: usize) -> bool {
+        let size = transmit.contents.len();
+        let fits_size = match transmit.segment_size {
+            Some(segment) => segment == self.segment,
+            None => size <= self.segment,
+        };
+        fits_size
+            && self.destination == Some(transmit.destination)
+            && self.src_ip == transmit.src_ip
+            && self.ecn == transmit.ecn
+            && self.bytes.len().is_multiple_of(self.segment)
+            && self.bytes.len() + size <= HELD_BYTES
+            && (self.bytes.len() + size).div_ceil(self.segment) <= max_segments
+    }
+
+    /// Whether another burst like `transmit`, which is held already, would still fit.
+    fn has_room_after(&self, transmit: &Transmit, max_segments: usize) -> bool {
+        let after = self.bytes.len() + transmit.contents.len();
+        after <= HELD_BYTES && after.div_ceil(self.segment) <= max_segments
+    }
+
+    fn start(&mut self, transmit: &Transmit) {
+        self.bytes.clear();
+        self.bytes.reserve(HELD_BYTES);
+        self.segment = transmit.segment_size.unwrap_or(transmit.contents.len());
+        self.append(transmit.contents);
+        self.destination = Some(transmit.destination);
+        self.src_ip = transmit.src_ip;
+        self.ecn = transmit.ecn;
+    }
+
+    /// Copies `contents` in after what is held, a datagram at a time: copies of that size
+    /// run in vector registers, where one of tens of KiB takes the string-copy path, whose
+    /// cost cachegrind counts per byte.
+    fn append(&mut self, contents: &[u8]) {
+        for datagram in contents.chunks(self.segment) {
+            self.bytes.extend_from_slice(datagram);
+        }
+    }
+
+    fn transmit(&self) -> Transmit<'_> {
+        Transmit {
+            destination: self.destination.expect("only a held send is sent"),
+            ecn: self.ecn,
+            contents: &self.bytes,
+            segment_size: (self.bytes.len() > self.segment).then_some(self.segment),
+            src_ip: self.src_ip,
+        }
+    }
+}
+
+/// Whether `transmit` is a burst that quinn cut at its limit: as many datagrams as it puts in
+/// a send, all of one size.
+fn is_burst(transmit: &Transmit) -> bool {
+    transmit
+        .segment_size
+        .is_some_and(|segment| transmit.contents.len() == segment * QUINN_SEGMENTS)
 }
 
 impl CoreSocket {
-    fn new(socket: std::net::UdpSocket, core: Option<u8>) -> io::Result<Self> {
+    fn new(socket: std::net::UdpSocket, core: Option<u8>) -> io::Result<Arc<Self>> {
         let steer = match core {
             Some(core) => {
                 let local = socket.local_addr()?;
@@ -322,13 +442,56 @@ impl CoreSocket {
             None => None,
         };
         socket.set_nonblocking(true)?;
-        Ok(Self {
-            state: UdpSocketState::new((&socket).into())?,
-            io: registered(socket, Interest::READABLE)?,
+        let state = UdpSocketState::new((&socket).into())?;
+        let io = registered(socket, Interest::READABLE)?;
+        Ok(Arc::new_cyclic(|me| Self {
+            state,
+            io,
             full: AtomicBool::new(false),
             isolated: AtomicBool::new(false),
             steer,
-        })
+            held: Mutex::default(),
+            me: me.clone(),
+            listed: AtomicBool::new(false),
+        }))
+    }
+
+    /// Sends one transmit now. quinn-udp reports only a full socket; any other failure drops
+    /// the datagrams, as a lossy path would.
+    fn send(&self, transmit: &Transmit) -> io::Result<()> {
+        let sent = self.state.send(self.io.get_ref().into(), transmit);
+        if sent
+            .as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
+        {
+            self.full.store(true, Ordering::Relaxed);
+        }
+        sent
+    }
+
+    /// Sends what `held` holds. A full socket keeps it held, and quinn's next send waits
+    /// for room first.
+    fn release(&self, held: &mut Held) -> io::Result<()> {
+        if held.bytes.is_empty() {
+            return Ok(());
+        }
+        self.send(&held.transmit())?;
+        held.bytes.clear();
+        Ok(())
+    }
+
+    /// Holds `transmit`, the first of a send, and lists the socket for [`send_held`].
+    fn hold(&self, held: &mut Held, transmit: &Transmit) {
+        held.start(transmit);
+        if !self.listed.swap(true, Ordering::Relaxed)
+            && let Some(me) = self.me.upgrade()
+        {
+            HOLDERS.with_borrow_mut(|holders| holders.push(me));
+        }
+    }
+
+    fn max_segments(&self) -> usize {
+        self.state.max_gso_segments()
     }
 
     fn batch_size(&self) -> usize {
@@ -348,17 +511,29 @@ impl AsyncUdpSocket for CoreSocket {
         })
     }
 
-    /// quinn-udp reports only a full socket; any other failure drops the datagram, as a
-    /// lossy path would.
+    /// Sends `transmit`, or holds it to go out with the ones that follow it (see the module
+    /// documentation). What is held goes out before any datagram that cannot join it.
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        let sent = self.state.send(self.io.get_ref().into(), transmit);
-        if sent
-            .as_ref()
-            .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock)
-        {
-            self.full.store(true, Ordering::Relaxed);
+        let max_segments = self.max_segments();
+        let mut held = self.held.lock().expect("no holder of the lock panics");
+        if !held.bytes.is_empty() {
+            if held.takes(transmit, max_segments) {
+                held.append(transmit.contents);
+                if is_burst(transmit) && held.has_room_after(transmit, max_segments) {
+                    return Ok(());
+                }
+                // A full socket keeps the datagrams held: they are taken all the same.
+                let _ = self.release(&mut held);
+                return Ok(());
+            }
+            self.release(&mut held)?;
         }
-        sent
+        if SENDS_HELD.get() && is_burst(transmit) && max_segments >= 2 * QUINN_SEGMENTS {
+            self.hold(&mut held, transmit);
+            return Ok(());
+        }
+        drop(held);
+        self.send(transmit)
     }
 
     fn poll_recv(
@@ -512,7 +687,7 @@ mod tests {
         receiver.set_nonblocking(true).unwrap();
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         sender.connect(receiver.local_addr().unwrap()).unwrap();
-        (Arc::new(CoreSocket::new(receiver, None).unwrap()), sender)
+        (CoreSocket::new(receiver, None).unwrap(), sender)
     }
 
     /// The sockets of cores 0 and 1 of one listener, and a plain socket that sends to it.
@@ -526,7 +701,7 @@ mod tests {
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         sender.connect(addr).unwrap();
         let sockets = [(first, 0), (second, 1)]
-            .map(|(socket, core)| Arc::new(CoreSocket::new(socket, Some(core)).unwrap()));
+            .map(|(socket, core)| CoreSocket::new(socket, Some(core)).unwrap());
         (sockets, sender)
     }
 
@@ -865,6 +1040,93 @@ mod tests {
         (meta[0].len, meta[0].stride) = (h.len(), h.len());
         assert_eq!(steer.sort(&mut bufs, &mut meta, 1), 1);
         assert_eq!(datagrams(&bufs, &meta, 1), [vec![h]]);
+    }
+
+    /// Full bursts to one peer wait for the core to run out of work and go out as one send;
+    /// a send that cannot join them, to another peer or short of a burst, goes out after
+    /// them. Every datagram arrives, in the order quinn sent it.
+    #[tokio::test]
+    async fn bursts_go_out_together_and_in_order() {
+        const SEGMENT: usize = 100;
+        let receivers = [(); 2].map(|()| {
+            let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+            receiver
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            receiver
+        });
+        let to = receivers.each_ref().map(|r| r.local_addr().unwrap());
+        let socket = CoreSocket::new(UdpSocket::bind("127.0.0.1:0").unwrap(), None).unwrap();
+        if socket.max_segments() < 2 * QUINN_SEGMENTS {
+            // Without segmentation offload quinn sends one datagram at a time.
+            return;
+        }
+        let mut next = 0u8;
+        let mut send = |destination, datagrams: usize, last: usize| {
+            let mut contents = Vec::new();
+            for i in 0..datagrams {
+                let len = if i + 1 == datagrams { last } else { SEGMENT };
+                contents.extend(std::iter::repeat_n(next, len));
+                next += 1;
+            }
+            let transmit = Transmit {
+                destination,
+                ecn: None,
+                contents: &contents,
+                segment_size: (datagrams > 1).then_some(SEGMENT),
+                src_ip: None,
+            };
+            socket.try_send(&transmit).unwrap();
+        };
+        let arrived = |receiver: &UdpSocket, want: usize| {
+            let mut marks = Vec::new();
+            let mut buf = [0u8; 2048];
+            while marks.len() < want {
+                let len = receiver.recv(&mut buf).expect("the datagram arrives");
+                assert!(buf[..len].iter().all(|&b| b == buf[0]));
+                marks.push(buf[0]);
+            }
+            marks
+        };
+        let pending = |receiver: &UdpSocket| {
+            receiver.set_nonblocking(true).unwrap();
+            let none = receiver.recv(&mut [0u8; 2048]).is_err();
+            receiver.set_nonblocking(false).unwrap();
+            none
+        };
+
+        // On a thread whose runtime does not send held datagrams, nothing is held.
+        send(to[0], QUINN_SEGMENTS, SEGMENT);
+        assert_eq!(arrived(&receivers[0], 10), (0..10).collect::<Vec<_>>());
+
+        send_held();
+        // Two bursts wait for the core to run out of work.
+        send(to[0], QUINN_SEGMENTS, SEGMENT);
+        send(to[0], QUINN_SEGMENTS, SEGMENT);
+        assert!(pending(&receivers[0]), "held until the core waits");
+        send_held();
+        assert_eq!(arrived(&receivers[0], 20), (10..30).collect::<Vec<_>>());
+
+        // A short send after a burst ends it: both go at once, the short tail last.
+        send(to[0], QUINN_SEGMENTS, SEGMENT);
+        send(to[0], 3, 40);
+        assert_eq!(arrived(&receivers[0], 13), (30..43).collect::<Vec<_>>());
+
+        // A burst to another peer sends what is held first, then waits itself.
+        send(to[0], QUINN_SEGMENTS, SEGMENT);
+        send(to[1], QUINN_SEGMENTS, SEGMENT);
+        assert_eq!(arrived(&receivers[0], 10), (43..53).collect::<Vec<_>>());
+        send_held();
+        assert_eq!(arrived(&receivers[1], 10), (53..63).collect::<Vec<_>>());
+
+        // Bursts beyond what one send carries go out as they fill one.
+        for _ in 0..7 {
+            send(to[0], QUINN_SEGMENTS, SEGMENT);
+        }
+        send_held();
+        assert_eq!(arrived(&receivers[0], 70), (63..133).collect::<Vec<_>>());
+        assert!(pending(&receivers[0]) && pending(&receivers[1]));
+        SENDS_HELD.set(false);
     }
 
     /// A socket that takes datagrams is writable without a wait, for any number of pollers.
