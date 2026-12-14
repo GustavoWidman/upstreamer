@@ -2,7 +2,8 @@
 //!
 //! rustls runs the handshake. `dangerous_into_kernel_connection` then hands over the traffic keys
 //! and sequence numbers, the same hand-over kernel TLS uses, and records are sealed and opened in
-//! place with aws-lc-rs. rustls copies every record into a `Vec` of its own on both paths; this
+//! place with ring, whose AES-GCM uses VAES and VPCLMULQDQ on 256-bit registers where the CPU
+//! has them (aws-lc, under rustls, has a wide AES-GCM only for AVX-512). rustls copies every record into a `Vec` of its own on both paths; this
 //! layer allocates nothing per record, and a write gathers any number of slices into full-size
 //! records. Nothing of rustls outlives the handshake: a TLS 1.3 connection holds its two traffic
 //! secrets and derives the keys of a key update itself ([`super::schedule`]), in both
@@ -12,7 +13,7 @@
 //! ChaCha20-Poly1305).
 
 use super::schedule::{Hash, MAX_SECRET, Secret, Secrets};
-use aws_lc_rs::aead::{
+use ring::aead::{
     AES_128_GCM, AES_256_GCM, Aad, Algorithm, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce,
     UnboundKey,
 };
@@ -750,9 +751,7 @@ impl Session {
     }
 
     /// Seals one record of type `typ` at the front of `out`, which must have room for it, and
-    /// returns its length. Plaintext that lies in one slice is encrypted straight from there
-    /// into `out`, without a copy; plaintext split across slices is gathered into `out` and
-    /// sealed in place.
+    /// returns its length. Plaintext from slices is gathered into `out` and sealed in place.
     fn seal_one(&mut self, out: &mut [u8], typ: u8, plain: Plain<'_>) -> Result<usize, Error> {
         let (Plain::InPlace(n) | Plain::Slices { n, .. }) = plain;
         let prefix = self.framing.prefix();
@@ -783,23 +782,8 @@ impl Session {
         let nonce = Nonce::assume_unique_for_key(nonce);
         let aad = Aad::from(&aad[..aad_len]);
         if let Plain::Slices { bufs, skip, .. } = plain {
-            let mut chunks = chunks(bufs, skip, n);
-            let first = chunks.next().unwrap_or_default();
-            if first.len() == n {
-                // TLS 1.3 encrypts the content type after the plaintext.
-                let extra_in = match self.framing {
-                    Framing::Tls13 => std::slice::from_ref(&typ),
-                    Framing::Tls12Gcm | Framing::Tls12ChaCha => &[],
-                };
-                let (body, extra_and_tag) = out[prefix..total].split_at_mut(n);
-                keys.aead
-                    .seal_out_of_place_scatter(nonce, aad, first, body, extra_in, extra_and_tag)
-                    .map_err(|_| Error::EncryptError)?;
-                keys.seq += 1;
-                return Ok(total);
-            }
             let mut at = prefix;
-            for chunk in std::iter::once(first).chain(chunks) {
+            for chunk in chunks(bufs, skip, n) {
                 out[at..at + chunk.len()].copy_from_slice(chunk);
                 at += chunk.len();
             }
