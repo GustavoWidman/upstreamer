@@ -554,26 +554,28 @@ pub(crate) const SERVER_CIPHER_SUITES: [rustls::SupportedCipherSuite; 9] = {
     ]
 };
 
-/// [`SERVER_CIPHER_SUITES`] as the server runs them: the TLS 1.3 suites with the key
-/// schedule's HKDF of [`hkdf`], which sets each secret up as an HMAC key once.
+/// [`SERVER_CIPHER_SUITES`] as the server runs them: the TLS 1.3 suites with the transcript
+/// hash of [`sha`] and the key schedule's HKDF of [`hkdf`], which keep hash states as plain
+/// data and set each secret up as an HMAC key once.
 static SERVER_SUITES: std::sync::LazyLock<[rustls::SupportedCipherSuite; 9]> =
-    std::sync::LazyLock::new(|| SERVER_CIPHER_SUITES.map(with_own_hkdf));
+    std::sync::LazyLock::new(|| SERVER_CIPHER_SUITES.map(with_own_hashing));
 
-fn with_own_hkdf(suite: rustls::SupportedCipherSuite) -> rustls::SupportedCipherSuite {
-    use rustls::crypto::hash::HashAlgorithm;
+fn with_own_hashing(suite: rustls::SupportedCipherSuite) -> rustls::SupportedCipherSuite {
+    use rustls::crypto::hash::{Hash, HashAlgorithm};
     use rustls::crypto::tls13::Hkdf;
     let rustls::SupportedCipherSuite::Tls13(s) = suite else {
         return suite;
     };
-    let hkdf: &'static dyn Hkdf = match s.common.hash_provider.algorithm() {
-        HashAlgorithm::SHA256 => &hkdf::HKDF_SHA256,
-        HashAlgorithm::SHA384 => &hkdf::HKDF_SHA384,
-        _ => return suite,
-    };
+    let (hash, hkdf): (&'static dyn Hash, &'static dyn Hkdf) =
+        match s.common.hash_provider.algorithm() {
+            HashAlgorithm::SHA256 => (&sha::SHA256, &hkdf::HKDF_SHA256),
+            HashAlgorithm::SHA384 => (&sha::SHA384, &hkdf::HKDF_SHA384),
+            _ => return suite,
+        };
     rustls::SupportedCipherSuite::Tls13(Box::leak(Box::new(rustls::Tls13CipherSuite {
         common: rustls::crypto::CipherSuiteCommon {
             suite: s.common.suite,
-            hash_provider: s.common.hash_provider,
+            hash_provider: hash,
             confidentiality_limit: s.common.confidentiality_limit,
         },
         hkdf_provider: hkdf,
