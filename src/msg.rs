@@ -449,6 +449,18 @@ impl Field {
 pub(crate) struct Fields {
     pub buf: Vec<u8>,
     pub table: Vec<Field>,
+    /// One bit per [`Known`] tag a field of the table has had, live or not: a lookup of a tag
+    /// whose bit is clear needs no walk of the table.
+    tags: u64,
+}
+
+const _: () = assert!(
+    (Known::Other as u8) < 64,
+    "every tag has a bit of `Fields::tags`"
+);
+
+fn bit(tag: Known) -> u64 {
+    1 << tag as u8
 }
 
 /// What [`Fields::rollback`] restores: the table and buffer lengths, and which fields were
@@ -475,6 +487,17 @@ impl Fields {
     pub fn clear(&mut self) {
         self.buf.clear();
         self.table.clear();
+        self.tags = 0;
+    }
+
+    fn add(&mut self, field: Field) {
+        self.tags |= bit(field.tag);
+        self.table.push(field);
+    }
+
+    /// Whether a field tagged `tag` may be in the table: `false` means none is.
+    fn may_have(&self, tag: Known) -> bool {
+        self.tags & bit(tag) != 0
     }
 
     /// Marks every field so far as parsed: its value holds no CR, LF or NUL.
@@ -507,7 +530,7 @@ impl Fields {
         self.buf.extend_from_slice(b": ");
         let value = self.copy(value);
         self.buf.extend_from_slice(b"\r\n");
-        self.table.push(Field {
+        self.add(Field {
             name,
             value,
             tag,
@@ -541,7 +564,7 @@ impl Fields {
         write(&mut self.buf);
         let value = Span::new(start, self.buf.len());
         self.buf.extend_from_slice(b"\r\n");
-        self.table.push(Field {
+        self.add(Field {
             name,
             value,
             tag,
@@ -573,6 +596,9 @@ impl Fields {
     /// First live field with this tag.
     pub fn get(&self, tag: Known) -> Option<&[u8]> {
         debug_assert!(tag != Known::Other, "look up other fields by name");
+        if !self.may_have(tag) {
+            return None;
+        }
         self.table
             .iter()
             .find(|f| f.live && f.tag == tag)
@@ -582,7 +608,11 @@ impl Fields {
     /// Values of every live field with this tag.
     pub fn values_known(&self, tag: Known) -> impl Iterator<Item = &[u8]> + '_ {
         debug_assert!(tag != Known::Other, "look up other fields by name");
-        self.table
+        let table = match self.may_have(tag) {
+            true => &self.table[..],
+            false => &[],
+        };
+        table
             .iter()
             .filter(move |f| f.live && f.tag == tag)
             .map(|f| f.value.get(&self.buf))
@@ -597,6 +627,9 @@ impl Fields {
     }
 
     pub fn remove(&mut self, name: &HeaderName) {
+        if name.tag != Known::Other && !self.may_have(name.tag) {
+            return;
+        }
         let buf = &self.buf;
         for f in self
             .table
@@ -609,6 +642,9 @@ impl Fields {
 
     pub fn remove_known(&mut self, tag: Known) {
         debug_assert!(tag != Known::Other, "remove other fields by name");
+        if !self.may_have(tag) {
+            return;
+        }
         for f in self.table.iter_mut().filter(|f| f.live && f.tag == tag) {
             f.live = false;
         }
@@ -646,7 +682,8 @@ impl Fields {
     /// NUL, as ranges of [`Fields::buf`], with their tags.
     pub fn lines(&self) -> impl Iterator<Item = (Range<usize>, Known)> + '_ {
         self.table.iter().filter_map(|f| {
-            let fits = f.clean || memchr::memchr3(b'\r', b'\n', 0, f.value.get(&self.buf)).is_none();
+            let fits =
+                f.clean || memchr::memchr3(b'\r', b'\n', 0, f.value.get(&self.buf)).is_none();
             (f.live && fits).then(|| (f.line(), f.tag))
         })
     }
@@ -688,6 +725,9 @@ impl Fields {
     /// `close` is the connection option of RFC 9112 §9.6, never a field name: the writers
     /// send it themselves.
     pub fn drop_connection_named(&mut self) {
+        if !self.may_have(Known::Connection) {
+            return;
+        }
         let Fields { buf, table, .. } = self;
         for c in 0..table.len() {
             if !(table[c].live && table[c].tag == Known::Connection) {
@@ -730,7 +770,7 @@ impl Fields {
         }
         let value = Span::new(start, self.buf.len());
         self.buf.extend_from_slice(b"\r\n");
-        self.table.push(Field {
+        self.add(Field {
             name,
             value,
             tag,
@@ -943,17 +983,7 @@ impl RequestHead {
     /// Sets the routing host from an authority (`Host` or `:authority`): lowercased, port and
     /// a trailing dot removed, IPv6 brackets kept.
     pub fn set_host(&mut self, authority: &[u8]) {
-        let host = match authority.first() {
-            Some(b'[') => authority
-                .iter()
-                .position(|&b| b == b']')
-                .map_or(authority, |i| &authority[..=i]),
-            _ => authority
-                .iter()
-                .position(|&b| b == b':')
-                .map_or(authority, |i| &authority[..i]),
-        };
-        let host = host.strip_suffix(b".").unwrap_or(host);
+        let host = host_of(authority);
         let start = self.fields.buf.len();
         self.fields
             .buf
@@ -961,6 +991,36 @@ impl RequestHead {
         self.host = Span::new(start, self.fields.buf.len());
     }
 
+    /// [`RequestHead::set_host`] from an authority already in the head's buffer, such as the
+    /// value of its Host field.
+    pub fn set_host_at(&mut self, authority: Span) {
+        let buf = &mut self.fields.buf;
+        let host = host_of(authority.get(buf));
+        let at = authority.start as usize
+            + (host.as_ptr() as usize - authority.get(buf).as_ptr() as usize);
+        let start = buf.len();
+        buf.extend_from_within(at..at + host.len());
+        buf[start..].make_ascii_lowercase();
+        self.host = Span::new(start, buf.len());
+    }
+}
+
+/// The host of an authority: port and a trailing dot removed, IPv6 brackets kept.
+fn host_of(authority: &[u8]) -> &[u8] {
+    let host = match authority.first() {
+        Some(b'[') => authority
+            .iter()
+            .position(|&b| b == b']')
+            .map_or(authority, |i| &authority[..=i]),
+        _ => authority
+            .iter()
+            .position(|&b| b == b':')
+            .map_or(authority, |i| &authority[..i]),
+    };
+    host.strip_suffix(b".").unwrap_or(host)
+}
+
+impl RequestHead {
     pub fn path(&self) -> CleanPath<'_> {
         CleanPath(self.path.get(&self.fields.buf))
     }
