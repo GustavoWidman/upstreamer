@@ -1007,7 +1007,7 @@ pub(crate) fn join(workers: Vec<Worker>) {
 fn worker_main(
     index: usize,
     cpu: usize,
-    mut rx: mpsc::UnboundedReceiver<ToCore>,
+    rx: mpsc::UnboundedReceiver<ToCore>,
     initial: Arc<Generation>,
     inherited: Vec<Inherited>,
     hold: Hold,
@@ -1055,42 +1055,93 @@ fn worker_main(
         tokio::task::spawn_local(tick(core.clone()));
         tokio::task::spawn_local(sweep(core.clone()));
         tokio::task::spawn_local(crate::upstream::health::probe_loop(core.clone()));
-        while let Some(msg) = rx.recv().await {
-            match msg {
-                ToCore::Install(generation, done) => {
-                    let _ = done.send(core.install(&generation).await);
-                }
-                ToCore::Release(hold, done) => {
-                    let _ = done.send(core.release(hold).await);
-                }
-                ToCore::Sockets(done) => {
-                    let _ = done.send(core.sockets());
-                }
-                ToCore::Pause(done) => {
-                    core.pause().await;
-                    let _ = done.send(());
-                }
-                ToCore::Resume(done) => {
-                    let _ = done.send(core.resume().await);
-                }
-                ToCore::Tunnels(channel) => {
-                    tokio::task::spawn_local(handover::moving::receive(core.clone(), channel));
-                }
-                ToCore::Drain(drain, tunnels) => {
-                    if let Some(channel) = tunnels {
-                        match handover::channel::Channel::new(channel) {
-                            Ok(channel) => core.tunnels.open(channel),
-                            Err(e) => {
-                                warning!("core {index}: no tunnel moves to the successor: {e}");
-                            }
+        // The future the thread blocks on is polled each time any of the core's tasks is
+        // woken, so it only waits for the control task to end, and the mailbox is read by a
+        // task of its own, polled when a message arrives.
+        let ended = Rc::new(Ended::default());
+        tokio::task::spawn_local(control(core, rx, ended.clone()));
+        ended.wait().await;
+    });
+}
+
+/// Set by a core's control task when it ends, which ends the core.
+#[derive(Default)]
+struct Ended {
+    done: Cell<bool>,
+    waiter: RefCell<Option<std::task::Waker>>,
+}
+
+impl Ended {
+    fn set(&self) {
+        self.done.set(true);
+        if let Some(waker) = self.waiter.borrow_mut().take() {
+            waker.wake();
+        }
+    }
+
+    /// Ready once [`Ended::set`]. The thread's root future, polled on every wake of any of
+    /// the core's tasks: a flag test, and the waker kept once.
+    fn wait(&self) -> impl Future<Output = ()> + '_ {
+        std::future::poll_fn(|cx| {
+            if self.done.get() {
+                return std::task::Poll::Ready(());
+            }
+            let mut waiter = self.waiter.borrow_mut();
+            if !waiter.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                *waiter = Some(cx.waker().clone());
+            }
+            std::task::Poll::Pending
+        })
+    }
+}
+
+/// A core's mailbox: installs, releases, pauses and drains as the control thread asks, until
+/// a drain or the channel's end. Sets `ended` as it returns.
+async fn control(core: Rc<Core>, mut rx: mpsc::UnboundedReceiver<ToCore>, ended: Rc<Ended>) {
+    /// Ends the core however the task ends, unwinding included.
+    struct EndOnDrop(Rc<Ended>);
+    impl Drop for EndOnDrop {
+        fn drop(&mut self) {
+            self.0.set();
+        }
+    }
+    let _end = EndOnDrop(ended);
+    let index = core.index;
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            ToCore::Install(generation, done) => {
+                let _ = done.send(core.install(&generation).await);
+            }
+            ToCore::Release(hold, done) => {
+                let _ = done.send(core.release(hold).await);
+            }
+            ToCore::Sockets(done) => {
+                let _ = done.send(core.sockets());
+            }
+            ToCore::Pause(done) => {
+                core.pause().await;
+                let _ = done.send(());
+            }
+            ToCore::Resume(done) => {
+                let _ = done.send(core.resume().await);
+            }
+            ToCore::Tunnels(channel) => {
+                tokio::task::spawn_local(handover::moving::receive(core.clone(), channel));
+            }
+            ToCore::Drain(drain, tunnels) => {
+                if let Some(channel) = tunnels {
+                    match handover::channel::Channel::new(channel) {
+                        Ok(channel) => core.tunnels.open(channel),
+                        Err(e) => {
+                            warning!("core {index}: no tunnel moves to the successor: {e}");
                         }
                     }
-                    core.drain(drain).await;
-                    break;
                 }
+                core.drain(drain).await;
+                break;
             }
         }
-    });
+    }
 }
 
 #[cfg(target_os = "linux")]
