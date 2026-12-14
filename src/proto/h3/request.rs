@@ -10,7 +10,7 @@ use super::quic::{Code, Gone, Quic, Receiving, Sending};
 use crate::msg::{RequestHead, Status};
 use crate::proto::head::{self, HeadBuilder, Limits, Verdict, Wire};
 use crate::proto::qpack::{self, Section, Undecodable};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use std::cell::RefCell;
 use std::io;
 use std::rc::Rc;
@@ -376,6 +376,42 @@ impl std::fmt::Display for Unsent {
     }
 }
 
+/// The bytes of a frame the stream writes, from blocks of a thread's own: quinn holds them
+/// until the client acknowledges them. Each frame is split off the current block. Once it is
+/// full, the next frame goes to the first block quinn has let go of every frame of, so frames
+/// allocate nothing while fewer than a few blocks' worth wait for acknowledgement.
+fn sent(parts: &[&[u8]]) -> Bytes {
+    /// A block's size: a head and the start of a body several times over, and a few
+    /// responses' worth of memory that one unacknowledged frame can hold on to.
+    const BLOCK: usize = 4 << 10;
+    /// Blocks a thread cycles through.
+    const BLOCKS: usize = 4;
+    thread_local! {
+        static BLOCKS_IN_USE: RefCell<(usize, [BytesMut; BLOCKS])> =
+            RefCell::new((0, std::array::from_fn(|_| BytesMut::new())));
+    }
+    let len: usize = parts.iter().map(|part| part.len()).sum();
+    BLOCKS_IN_USE.with_borrow_mut(|(at, blocks)| {
+        if blocks[*at].capacity() < len {
+            let free = (1..=BLOCKS)
+                .map(|step| (*at + step) % BLOCKS)
+                .find(|&i| blocks[i].try_reclaim(len.max(BLOCK)));
+            match free {
+                Some(i) => *at = i,
+                None => {
+                    *at = (*at + 1) % BLOCKS;
+                    blocks[*at] = BytesMut::with_capacity(len.max(BLOCK));
+                }
+            }
+        }
+        let block = &mut blocks[*at];
+        for part in parts {
+            block.extend_from_slice(part);
+        }
+        block.split().freeze()
+    })
+}
+
 /// How the body of a response is cut into DATA frames (RFC 9114 section 7.2.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Data {
@@ -456,7 +492,7 @@ impl<Q: Quic> Outgoing<Q> {
                 put_varint(out, frame::DATA);
                 put_varint(out, data);
             }
-            Ok(Bytes::from([&out[start..], buffered].concat()))
+            Ok(sent(&[&out[start..], buffered]))
         })
     }
 
@@ -474,9 +510,7 @@ impl<Q: Quic> Outgoing<Q> {
                 let mut header = [0u8; 9];
                 header[0] = frame::DATA as u8;
                 header[1..=bytes].copy_from_slice(&len[..bytes]);
-                self.send
-                    .write(Bytes::copy_from_slice(&header[..=bytes]))
-                    .await?;
+                self.send.write(sent(&[&header[..=bytes]])).await?;
             }
         }
         Ok(self.send.write(chunk).await?)
@@ -499,6 +533,36 @@ impl<Q: Quic> Outgoing<Q> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Frames keep their bytes however many are held and released in between, and once
+    /// every frame of the blocks is released, the next ones come from those blocks again.
+    #[test]
+    fn frames_keep_their_bytes_while_their_blocks_are_reused() {
+        let frame = |i: usize| -> Vec<u8> { vec![i as u8; 700 + i % 300] };
+        let mut held: Vec<(usize, Bytes)> = Vec::new();
+        for i in 0..400 {
+            let bytes = frame(i);
+            held.push((i, sent(&[&bytes[..10], &bytes[10..]])));
+            // Release all but the newest few, out of order now and then.
+            if i % 7 == 0 {
+                held.retain(|(at, _)| at + 3 > i || at % 2 == 1);
+            }
+            if i % 23 == 0 {
+                held.retain(|(at, _)| at + 3 > i);
+            }
+            for (at, bytes) in &held {
+                assert_eq!(bytes[..], frame(*at)[..]);
+            }
+        }
+        held.clear();
+        let first = sent(&[b"x"]);
+        let again = sent(&[b"y"]);
+        assert_eq!(
+            again.as_ptr(),
+            first.as_ptr().wrapping_add(1),
+            "the same block"
+        );
+    }
 
     /// RFC 9114 section 4.1: HEADERS, then DATA, then maybe HEADERS, and frames of unknown
     /// types anywhere. Sections 7.2.3 to 7.2.8: what a request stream never carries.
