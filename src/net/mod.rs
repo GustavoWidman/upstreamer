@@ -26,6 +26,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Spare capacity [`Socket::read`] guarantees before reading.
 const MIN_SPARE: usize = 4096;
+/// Free space in a TLS reader's buffer from which records are read into it and opened there,
+/// instead of read into the stream's own buffer and copied out: room for two of the largest
+/// records, so a read takes more than the one record a partial one leaves room for.
+const DIRECT_READ: usize = 2 * MAX_RECORD;
 
 /// A nonblocking TCP socket registered with the core's reactor (edge-triggered).
 pub(crate) struct Socket {
@@ -593,6 +597,13 @@ impl TlsStream {
                 self.release_rx();
                 return Poll::Ready(Ok(()));
             }
+            if out.remaining() >= DIRECT_READ {
+                let more = ready!(self.poll_read_direct(cx, out))?;
+                if !more || out.filled().len() > before || self.peer_closed {
+                    return Poll::Ready(Ok(()));
+                }
+                continue;
+            }
             let rx = self.rx.get_or_insert_with(take_ciphertext);
             // Room for the largest record behind a partial one; with a pool buffer this moves
             // the partial record to the front instead of growing.
@@ -625,6 +636,72 @@ impl TlsStream {
         }
     }
 
+    /// Reads straight into the free space of `out`, behind a copy of the partial record `rx`
+    /// holds, and opens the records there: each one's plaintext is decrypted down to follow
+    /// the last one's, so plaintext is never copied. A record the read cut off goes back to
+    /// `rx`. False at the end of the stream.
+    fn poll_read_direct(
+        &mut self,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<bool>> {
+        // A reader parked on an idle connection holds no buffer.
+        self.release_rx();
+        let partial = self.rx.as_deref().map_or(0, <[u8]>::len);
+        // SAFETY: bytes are only reported filled once they are initialised, below.
+        let free = unsafe { out.unfilled_mut() };
+        let mut read = ReadBuf::uninit(&mut free[partial..]);
+        ready!(self.sock.poll_read_buf(cx, &mut read))?;
+        let n = read.filled().len();
+        if n == 0 {
+            if partial == 0 {
+                return Poll::Ready(Ok(false));
+            }
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "TCP closed inside a TLS record",
+            )));
+        }
+        if let Some(rx) = self.rx.take() {
+            for (to, from) in free.iter_mut().zip(rx.iter()) {
+                to.write(*from);
+            }
+            put_ciphertext(rx);
+        }
+        let end = partial + n;
+        // SAFETY: the first `end` bytes are initialised: the partial record copied, then the
+        // `n` bytes the kernel read behind it.
+        let buf = unsafe { std::slice::from_raw_parts_mut(free.as_mut_ptr().cast::<u8>(), end) };
+        let (mut plain, mut at) = (0, 0);
+        while at < end {
+            let len = match record_len(&buf[at..]) {
+                Ok(Some(len)) => len,
+                Ok(None) => break,
+                Err(e) => return Poll::Ready(Err(self.fail(e))),
+            };
+            match self.session.open(&mut buf[plain..at + len], at - plain) {
+                Ok(Opened::Data(range)) => plain += range.len(),
+                Ok(Opened::Nothing) => {}
+                Ok(Opened::Closed) => {
+                    self.peer_closed = true;
+                    at = end;
+                    break;
+                }
+                Err(e) => return Poll::Ready(Err(self.fail(e))),
+            }
+            at += len;
+        }
+        if at < end {
+            let mut rx = take_ciphertext();
+            rx.extend_from_slice(&buf[at..end]);
+            self.rx = Some(rx);
+        }
+        // SAFETY: the first `plain` bytes hold opened plaintext.
+        unsafe { out.assume_init(plain) };
+        out.advance(plain);
+        Poll::Ready(Ok(true))
+    }
+
     /// Opens the record at the front of `rx` if all of it is there. False when there is none.
     fn open_next(&mut self) -> io::Result<bool> {
         let Some(rx) = self.rx.as_mut() else {
@@ -634,7 +711,7 @@ impl TlsStream {
             Ok(None) => return Ok(false),
             Ok(Some(len)) => self
                 .session
-                .open(&mut rx[..len])
+                .open(&mut rx[..len], 0)
                 .map(|opened| (opened, len)),
             Err(e) => Err(e),
         };
@@ -642,9 +719,8 @@ impl TlsStream {
         let rx = self.rx.as_mut().expect("checked");
         match opened {
             Opened::Data(range) => {
-                rx.advance(range.start);
                 self.plain = range.len();
-                self.trailer = len - range.end;
+                self.trailer = len - range.len();
             }
             Opened::Nothing => rx.advance(len),
             Opened::Closed => {

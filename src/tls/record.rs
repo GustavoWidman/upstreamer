@@ -503,11 +503,13 @@ impl Session {
         Ok(())
     }
 
-    /// Opens the complete record `record` (header included, as measured by [`record_len`]) in
-    /// place.
-    pub fn open(&mut self, record: &mut [u8]) -> Result<Opened, Error> {
-        let (header, body) = record.split_at_mut(HEADER);
-        let header: [u8; HEADER] = (&*header).try_into().expect("split at HEADER");
+    /// Opens the complete record that starts `at` bytes into `buf` and runs to its end (header
+    /// included, as measured by [`record_len`]). Its plaintext is written at the front of `buf`
+    /// as it is decrypted, so records read back to back can be opened into one run of
+    /// plaintext without a copy; `at` 0 opens a record where it lies.
+    pub fn open(&mut self, buf: &mut [u8], at: usize) -> Result<Opened, Error> {
+        let header: [u8; HEADER] = buf[at..at + HEADER].try_into().expect("a whole header");
+        let body_len = buf.len() - at - HEADER;
         let outer = header[0];
         let keys = &self.open;
         let (typ, content) = match self.framing {
@@ -515,13 +517,13 @@ impl Session {
                 if outer != APPLICATION_DATA {
                     return Err(unexpected("unprotected record after the handshake"));
                 }
-                if body.len() > MAX_PLAINTEXT + 256 {
+                if body_len > MAX_PLAINTEXT + 256 {
                     return Err(Error::PeerSentOversizedRecord);
                 }
                 let nonce = Nonce::assume_unique_for_key(keys.nonce());
                 let inner = keys
                     .aead
-                    .open_in_place(nonce, Aad::from(header), body)
+                    .open_within(nonce, Aad::from(header), buf, at + HEADER..)
                     .map_err(|_| Error::DecryptError)?;
                 // TLSInnerPlaintext: content, type and padding together (RFC 8446 5.4).
                 if inner.len() > MAX_PLAINTEXT + 1 {
@@ -531,38 +533,39 @@ impl Session {
                     .iter()
                     .rposition(|&b| b != 0)
                     .ok_or(Error::InvalidMessage(InvalidMessage::InvalidContentType))?;
-                (inner[end], HEADER..HEADER + end)
+                (inner[end], 0..end)
             }
             Framing::Tls12Gcm => {
-                if body.len() < 8 + TAG {
+                if body_len < 8 + TAG {
                     return Err(Error::DecryptError);
                 }
                 let mut nonce = keys.iv;
-                nonce[4..].copy_from_slice(&body[..8]);
+                nonce[4..].copy_from_slice(&buf[at + HEADER..at + HEADER + 8]);
                 let version = [header[1], header[2]];
-                let aad = tls12_aad(keys.seq, outer, version, body.len() - 8 - TAG);
+                let aad = tls12_aad(keys.seq, outer, version, body_len - 8 - TAG);
                 let plain = keys
                     .aead
-                    .open_in_place(
+                    .open_within(
                         Nonce::assume_unique_for_key(nonce),
                         Aad::from(aad),
-                        &mut body[8..],
+                        buf,
+                        at + HEADER + 8..,
                     )
                     .map_err(|_| Error::DecryptError)?;
-                (outer, HEADER + 8..HEADER + 8 + plain.len())
+                (outer, 0..plain.len())
             }
             Framing::Tls12ChaCha => {
-                if body.len() < TAG {
+                if body_len < TAG {
                     return Err(Error::DecryptError);
                 }
                 let version = [header[1], header[2]];
-                let aad = tls12_aad(keys.seq, outer, version, body.len() - TAG);
+                let aad = tls12_aad(keys.seq, outer, version, body_len - TAG);
                 let nonce = Nonce::assume_unique_for_key(keys.nonce());
                 let plain = keys
                     .aead
-                    .open_in_place(nonce, Aad::from(aad), body)
+                    .open_within(nonce, Aad::from(aad), buf, at + HEADER..)
                     .map_err(|_| Error::DecryptError)?;
-                (outer, HEADER..HEADER + plain.len())
+                (outer, 0..plain.len())
             }
         };
         if content.len() > MAX_PLAINTEXT {
@@ -572,8 +575,8 @@ impl Session {
         let opened = match typ {
             APPLICATION_DATA if content.is_empty() => Opened::Nothing,
             APPLICATION_DATA => Opened::Data(content),
-            ALERT => self.alert(&record[content])?,
-            HANDSHAKE => self.post_handshake(&record[content])?,
+            ALERT => self.alert(&buf[content])?,
+            HANDSHAKE => self.post_handshake(&buf[content])?,
             _ => return Err(Error::InvalidMessage(InvalidMessage::InvalidContentType)),
         };
         if opened == Opened::Nothing {
@@ -1151,7 +1154,7 @@ pub mod harness {
             while let Ok(Some(len)) = record_len(&stream[at..]) {
                 assert!(len <= MAX_RECORD);
                 let record = &mut stream[at..at + len];
-                let opened = session.open(record);
+                let opened = session.open(record, 0);
                 if let Ok(opened) = &opened {
                     let Some((_, _, typ, plain)) = sealed.iter().find(|s| (s.0, s.1) == (at, len))
                     else {
@@ -1295,7 +1298,7 @@ mod tests {
         let (mut at, mut data) = (0, Vec::new());
         while let Some(len) = record_len(&wire[at..]).unwrap() {
             let record = &mut wire[at..at + len];
-            if let Opened::Data(range) = session.open(record).unwrap() {
+            if let Opened::Data(range) = session.open(record, 0).unwrap() {
                 data.extend_from_slice(&record[range]);
             }
             at += len;
@@ -1511,13 +1514,11 @@ mod tests {
             let mut record = seal(framing, &mut client, APPLICATION_DATA, b"payload", 0);
             let mut changed = seal(framing, &mut client, APPLICATION_DATA, b"payload", 0);
             changed[2] = 2;
-            let opened = connection.session.open(&mut record).unwrap();
+            let opened = connection.session.open(&mut record, 0).unwrap();
+            assert_eq!(opened, Opened::Data(0..7));
+            assert_eq!(&record[..7], b"payload");
             assert_eq!(
-                opened,
-                Opened::Data(record.len() - 7 - TAG..record.len() - TAG)
-            );
-            assert_eq!(
-                connection.session.open(&mut changed),
+                connection.session.open(&mut changed, 0),
                 Err(Error::DecryptError),
                 "{suite:?}"
             );
