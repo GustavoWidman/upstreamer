@@ -12,8 +12,8 @@
 use super::UpstreamBody;
 use super::conn::{UpstreamConn, UpstreamIo, poll_read_buf};
 use super::timer::Deadline;
-use crate::net::Transport;
 use crate::net::buf::{LARGE, SMALL};
+use crate::net::{Records, Socket, Transport};
 use crate::proto::h1::codec::{Chunked, Framing, ParseError, Scan};
 use crate::proto::h1::server::H1Body;
 use crate::runtime::Core;
@@ -238,8 +238,10 @@ pub(crate) async fn copy_response(
 ) -> RelayEnd {
     let UpstreamBody { conn, track, .. } = body;
     let mut data: SmallVec<[Range<usize>; 4]> = SmallVec::new();
+    // The last read filled every record it was given (see `relay_records`).
+    let mut filled_records = false;
     loop {
-        let full = conn.buf.len() == conn.buf.capacity();
+        let full = filled_records || conn.buf.len() == conn.buf.capacity();
         data.clear();
         let taken = match rewrite {
             Rewrite::Unchunk => track.decode(&conn.buf, &mut data),
@@ -264,6 +266,29 @@ pub(crate) async fn copy_response(
             return RelayEnd::Complete;
         }
         let long = track.remaining().map_or(full, |n| n > SMALL as u64);
+        filled_records = false;
+        if long
+            && rewrite == Rewrite::Raw
+            && conn.buf.is_empty()
+            && let Some(sock) = conn.io.plain_socket()
+            && let Some(records) = client.records()
+        {
+            let relayed = relay_records(
+                sock,
+                records,
+                track,
+                client,
+                client_buf,
+                &mut conn.buf,
+                close,
+            )
+            .await;
+            match relayed {
+                Ok((n, filled)) => (*sent, filled_records) = (*sent + n, filled),
+                Err(Broken) => return RelayEnd::Broken,
+            }
+            continue;
+        }
         if long && conn.buf.is_empty() && conn.buf.capacity() < LARGE {
             core.bufs
                 .put(std::mem::replace(&mut conn.buf, core.bufs.take_large()));
@@ -279,6 +304,60 @@ pub(crate) async fn copy_response(
             Ok(_) => {}
         }
     }
+}
+
+/// A relay that cannot go on: a side failed or closed early.
+struct Broken;
+
+/// One read of a response body from a cleartext origin straight into the places of TLS
+/// records to the client, which are sealed there and written: the body is not copied between
+/// the read and the encryption. Returns the body bytes written, and whether the read filled
+/// every record. Bytes after the end of the body go to `rest`, the connection's buffer. With
+/// `close`, the write that ends the body ends the client's stream.
+async fn relay_records(
+    sock: &mut Socket,
+    mut records: Records,
+    track: &mut Tracker,
+    client: &mut Transport,
+    client_buf: &mut BytesMut,
+    rest: &mut BytesMut,
+    close: bool,
+) -> Result<(u64, bool), Broken> {
+    // As much as the records hold, not only what is left of the body: a read that fills all it
+    // asked for leaves the socket marked readable, and the pool drops a connection that is.
+    let mut slots = records.slots(usize::MAX);
+    let room = slots.iter().map(|s| s.len()).sum::<usize>();
+    let read = tokio::select! {
+        biased;
+        read = sock.read_vectored(&mut slots) => read,
+        () = closed(client, client_buf) => return Err(Broken),
+    };
+    drop(slots);
+    let n = match read {
+        Ok(0) if track.close() => return Ok((0, false)),
+        Ok(0) | Err(_) => return Err(Broken),
+        Ok(n) => n,
+    };
+    let mut taken = 0;
+    for bytes in records.filled(n) {
+        let body = track.scan(bytes).map_err(|_| Broken)?;
+        taken += body;
+        if body < bytes.len() {
+            break;
+        }
+    }
+    if taken < n {
+        let mut skip = taken;
+        for bytes in records.filled(n) {
+            rest.extend_from_slice(&bytes[skip.min(bytes.len())..]);
+            skip = skip.saturating_sub(bytes.len());
+        }
+    }
+    client
+        .write_records(records, taken, close && track.ended())
+        .await
+        .map_err(|_| Broken)?;
+    Ok((taken as u64, n == room))
 }
 
 /// One write of a response relay.

@@ -1678,3 +1678,88 @@ fn strace_proxied_load() {
         origin.connections()
     );
 }
+
+/// Bodies of a megabyte and more cross a TLS client's connection byte for byte, on one
+/// connection: a response with a length, a request body, then a chunked response with chunks
+/// of every size against the records that carry them.
+#[test]
+fn large_bodies_cross_a_tls_connection_byte_identical() {
+    const LEN: usize = (1 << 20) + 12_345;
+    let body = payload(LEN);
+    let mut chunked = Vec::new();
+    let mut at = 0;
+    for size in [1, 70_000, 16_384, 300_001, 5, LEN] {
+        let size = size.min(LEN - at);
+        if size == 0 {
+            break;
+        }
+        chunked.extend_from_slice(format!("{size:x}\r\n").as_bytes());
+        chunked.extend_from_slice(&body[at..at + size]);
+        chunked.extend_from_slice(b"\r\n");
+        at += size;
+    }
+    chunked.extend_from_slice(b"0\r\n\r\n");
+    let (sent, framed) = (body.clone(), chunked.clone());
+    let origin = Origin::answering(move |request| {
+        if request.line().starts_with("GET /length") {
+            let mut response =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {LEN}\r\n\r\n").into_bytes();
+            response.extend_from_slice(&sent);
+            response
+        } else if request.line().starts_with("GET /chunked") {
+            let mut response = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            response.extend_from_slice(&framed);
+            response
+        } else {
+            ok(&sha256(&request.body))
+        }
+    });
+    let port = support::Reserved::new();
+    let mut sites = json!([{
+        "name": "test",
+        "hosts": ["test.example"],
+        "routes": [{ "proxy": origin.url() }],
+    }]);
+    sites[0]["tls"] = json!({
+        "cert": "/nonexistent/fullchain.pem",
+        "key": "/nonexistent/key.pem",
+        "redirectHttp": false,
+        "http3": false,
+    });
+    let _proxy = Proxy::start_with(
+        sites,
+        json!({ "listen": { "http": [], "https": [port.addr] }, "workers": 1 }),
+    );
+    let mut io =
+        support::clients::TlsStream::connect_blocking(port.addr, "test.example", &[b"http/1.1"]);
+
+    for _ in 0..5 {
+        io.write_all(b"GET /length HTTP/1.1\r\nHost: test.example\r\n\r\n")
+            .unwrap();
+        let reply = support::clients::read_h1_response(&mut io).unwrap();
+        assert_eq!(reply.status, 200);
+        assert!(reply.body == body, "the response body, byte for byte");
+    }
+    assert_eq!(origin.connections(), 1, "the origin's connection is reused");
+
+    io.write_all(
+        format!("POST /upload HTTP/1.1\r\nHost: test.example\r\nContent-Length: {LEN}\r\n\r\n")
+            .as_bytes(),
+    )
+    .unwrap();
+    for piece in body.chunks(100_003) {
+        io.write_all(piece).unwrap();
+    }
+    let reply = support::clients::read_h1_response(&mut io).unwrap();
+    assert_eq!(String::from_utf8_lossy(&reply.body), sha256(&body));
+
+    io.write_all(b"GET /chunked HTTP/1.1\r\nHost: test.example\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut raw = Vec::new();
+    io.read_to_end(&mut raw).unwrap();
+    let end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    assert!(
+        raw[end..] == chunked[..],
+        "the chunked body, chunk syntax and all"
+    );
+}

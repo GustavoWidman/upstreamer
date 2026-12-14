@@ -13,11 +13,11 @@
 //! ChaCha20-Poly1305).
 
 use super::schedule::{Hash, MAX_SECRET, Secret, Secrets};
+use bytes::BytesMut;
 use ring::aead::{
     AES_128_GCM, AES_256_GCM, Aad, Algorithm, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce,
     UnboundKey,
 };
-use bytes::BytesMut;
 use rustls::{
     AlertDescription, CipherSuite, ConnectionTrafficSecrets, Error, ExtractedSecrets,
     InvalidMessage, PeerMisbehaved, SupportedCipherSuite,
@@ -28,7 +28,7 @@ use zeroize::Zeroize;
 
 const HEADER: usize = 5;
 const TAG: usize = 16;
-const MAX_PLAINTEXT: usize = 1 << 14;
+pub(crate) const MAX_PLAINTEXT: usize = 1 << 14;
 /// The largest record a peer may send (RFC 5246 6.2.3 allows TLS 1.2 2048 bytes of expansion;
 /// TLS 1.3 allows 256, checked per record).
 pub(crate) const MAX_RECORD: usize = HEADER + MAX_PLAINTEXT + 2048;
@@ -694,6 +694,38 @@ impl Session {
     /// Seals the record begun at `start`.
     pub fn finish(&mut self, tx: &mut BytesMut, start: usize) -> Result<(), Error> {
         self.seal_started(tx, start, APPLICATION_DATA)
+    }
+
+    /// Bytes a record adds before its plaintext and after it.
+    pub fn record_overhead(&self) -> (usize, usize) {
+        (self.framing.prefix(), self.framing.suffix())
+    }
+
+    /// Readies the key to seal `records` application-data records with
+    /// [`Session::seal_placed`], no key update between them: a key update that is due, or
+    /// would fall due among them, is appended to `tx` first. False when TLS 1.2, which has no
+    /// key update, is that close to its limit.
+    pub fn ready_to_place(&mut self, tx: &mut BytesMut, records: u64) -> Result<bool, Error> {
+        if self.seal.seq + records + 1 >= self.seal_limit {
+            if self.framing != Framing::Tls13 {
+                return Ok(false);
+            }
+            self.owe_key_update = true;
+        }
+        if self.owe_key_update {
+            self.append_record(tx, HANDSHAKE, &[KEY_UPDATE, 0, 0, 1, 0])?;
+            self.update(true)?;
+            self.owe_key_update = false;
+        }
+        Ok(true)
+    }
+
+    /// Seals the application-data record whose `n` bytes of plaintext lie in `out` after
+    /// room for the record's prefix, and room for its suffix after them. Returns its length.
+    /// [`Session::ready_to_place`] said the key may seal it.
+    pub fn seal_placed(&mut self, out: &mut [u8], n: usize) -> Result<usize, Error> {
+        debug_assert!(!self.owe_key_update && self.seal.seq + 1 < self.seal_limit);
+        self.seal_one(out, APPLICATION_DATA, Plain::InPlace(n))
     }
 
     /// 1 when a key update must precede the next record: the update itself is the last record
