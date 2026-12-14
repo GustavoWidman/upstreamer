@@ -1125,11 +1125,14 @@ pub(crate) fn allowed_cpus() -> Vec<usize> {
     (0..n).collect()
 }
 
-/// Refreshes the core's clock every second, writes the access log lines buffered since,
+/// The period of a core's [`tick`].
+pub(crate) const TICK: Duration = Duration::from_secs(1);
+
+/// Refreshes the core's clock every [`TICK`], writes the access log lines buffered since,
 /// publishes the core's metrics while its snapshot collects them, and gives back the memory
 /// the core no longer uses.
 async fn tick(core: Rc<Core>) {
-    let mut every = tokio::time::interval(Duration::from_secs(1));
+    let mut every = tokio::time::interval(TICK);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         every.tick().await;
