@@ -750,9 +750,11 @@ impl TlsStream {
             )));
         }
         if let Some(rx) = self.rx.take() {
-            for (to, from) in free.iter_mut().zip(rx.iter()) {
-                to.write(*from);
-            }
+            // SAFETY: `free` has room for the partial record, which is shorter than the
+            // `DIRECT_READ` bytes it holds; the two buffers are distinct.
+            unsafe {
+                std::ptr::copy_nonoverlapping(rx.as_ptr(), free.as_mut_ptr().cast(), partial)
+            };
             put_ciphertext(rx);
         }
         let end = partial + n;
