@@ -1034,6 +1034,7 @@ name = "upstreamer"
 version = "0.10.1"
 dependencies = [
  "aws-lc-rs",
+ "aws-lc-sys",
  "bytes",
  "flate2",
  "httparse",
