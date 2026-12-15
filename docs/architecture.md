@@ -72,7 +72,7 @@ command line.
 | `src/proto/h1/server.rs` | the HTTP/1.1 connection driver |
 | `src/proto/h1/client.rs` | the upstream request head |
 | `src/proto/h2/` | the HTTP/2 connection engine (frames, HPACK, flow control, limits) and its driver |
-| `src/proto/h3/` | the HTTP/3 layer on `quinn`'s streams: frames bounded by their declared length, the connection with its control and QPACK streams, request streams |
+| `src/proto/h3/` | the HTTP/3 layer on QUIC streams: frames bounded by their declared length, the connection with its control and QPACK streams, request streams |
 | `src/proto/h3.rs` | the HTTP/3 connection driver |
 | `src/proto/head.rs`, `qpack.rs`, `huffman.rs` | the request head builder of HTTP/2 and HTTP/3, QPACK field sections, the Huffman code HPACK and QPACK share |
 | `src/proxy/mod.rs` | forwarding to a target (one origin or a pool), dialling, the retry rule |
@@ -97,6 +97,8 @@ command line.
 | `src/tls/ktls.rs` | kernel TLS offload, not wired in: every TLS connection uses the user-space record layer |
 | `src/net/mod.rs` | sockets and transports |
 | `src/net/listen.rs` | per-core listening sockets |
+| `src/net/quic.rs` | a QUIC listener on one core: the driver of its socket, its timers and its sends, over `quinn-proto` |
+| `src/net/quic/conn.rs`, `steer.rs` | QUIC connections and streams as tasks hold them; the pass of a datagram to the core its connection is on |
 | `src/net/buf.rs` | per-core buffer pools |
 | `src/runtime/mod.rs` | cores, generations, snapshots |
 | `src/runtime/control.rs` | startup, reload, discovery and ACME publishes, shutdown, systemd notification |
@@ -244,7 +246,7 @@ socket moves to a sibling socket, where it would otherwise be reset.
 QUIC is why the successor waits for the control pipe to close. Every datagram on a UDP socket
 goes to one reader, and the predecessor's QUIC connections live in its memory, so while it has
 one it must be the only reader. Each of its cores holds a copy of the pipe's write end and
-drops it once its endpoints are idle and quinn has let go of the sockets (`Drain::released`);
+drops it once its endpoints are idle and have let go of the sockets (`Drain::released`);
 the last copy, or the predecessor's exit, closes the pipe. In between, no process answers a
 new QUIC connection: the predecessor's endpoints answer an Initial packet with a stateless
 reset, which a client ignores, and the client's retransmission reaches the successor.

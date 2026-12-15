@@ -1535,6 +1535,7 @@ dependencies = [
  "proptest",
  "quinn",
  "quinn-proto",
+ "quinn-udp",
  "rcgen",
  "regex-automata",
  "ring",

@@ -25,10 +25,11 @@ bytes = "1.12"
 smallvec = { version = "1.16", features = ["union", "const_generics"] }
 memchr = "2.8"
 
-# QUIC, under an HTTP/3 layer of our own (src/proto/h3), as HTTP/1.1 and HTTP/2 are.
-quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
-# For `InvalidCid`, which a connection ID generator returns and quinn does not re-export.
-quinn-proto = { version = "0.11.19", default-features = false }
+# QUIC without IO, driven by a task of each core (src/net/quic.rs), under an HTTP/3 layer of our
+# own (src/proto/h3), as HTTP/1.1 and HTTP/2 are.
+quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
+# QUIC's UDP sockets: segmentation offload, batches and ECN.
+quinn-udp = { version = "0.5.16", default-features = false }
 
 # TLS: rustls on aws-lc-rs; certificates from PEM files, a self-signed stand-in per name
 # while a pair is missing.
@@ -73,6 +74,8 @@ internals = ["tokio/test-util"]
 kubernetes = ["dep:saphyr"]
 
 [dev-dependencies]
+# The client of the HTTP/3 tests.
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 proptest = "1.12"
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 tempfile = "3.27"

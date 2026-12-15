@@ -33,6 +33,7 @@ use crate::log::{debug, warning};
 use crate::metrics;
 use crate::net::buf::BufPool;
 use crate::net::listen::{self, Inherited, Listener, SocketKind};
+use crate::net::quic::Endpoint;
 use crate::net::{Socket, Transport};
 use crate::plan::{ListenerKey, ListenerKind, Plan, RegexId, ServerParams};
 use crate::proxy::pool::Pools;
@@ -44,7 +45,7 @@ use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::pin::Pin;
 use std::rc::Rc;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -322,16 +323,8 @@ struct Bound {
     /// A second descriptor of the socket: for the process this one hands over to, and what
     /// keeps the socket and its queue while the listener is paused.
     socket: OwnedFd,
-    quic: Option<Quic>,
-}
-
-/// The QUIC side of a listener.
-#[derive(Clone)]
-struct Quic {
-    /// Kept to swap its TLS config at reload.
-    endpoint: quinn::Endpoint,
-    /// quinn's hold on the UDP socket: gone once nothing in this process reads it.
-    io: Weak<dyn quinn::AsyncUdpSocket>,
+    /// A QUIC listener's endpoint, kept to swap its TLS config at reload.
+    quic: Option<Endpoint>,
 }
 
 /// The listeners a core does not serve yet. A process that takes over from another starts
@@ -559,15 +552,15 @@ impl Core {
                     .quic
                     .clone()
                     .ok_or_else(|| io::Error::other("QUIC listener without a TLS config"))?;
-                let (endpoint, io) =
-                    listen::quic_endpoint(fd, quic_config(config, &snap.plan.server)?, self.index)?;
+                let config = quic_config(config, &snap.plan.server)?;
+                let endpoint = Endpoint::new(fd, config, u8::try_from(self.index).ok())?;
                 let task =
                     tokio::task::spawn_local(quic_accept_loop(self.clone(), key, endpoint.clone()));
                 Ok(Bound {
                     key,
                     task: Some(task),
                     socket,
-                    quic: Some(Quic { endpoint, io }),
+                    quic: Some(endpoint),
                 })
             }
         }
@@ -577,10 +570,10 @@ impl Core {
     /// queue holds the connections that arrived meanwhile.
     fn serve(self: &Rc<Self>, bound: &mut Bound, snap: &CoreSnapshot) -> io::Result<()> {
         match &bound.quic {
-            Some(quic) => {
+            Some(endpoint) => {
                 if let Some(config) = &snap.quic {
                     let config = quic_config(config.clone(), &snap.plan.server)?;
-                    quic.endpoint.set_server_config(Some(config));
+                    endpoint.set_server_config(Some(config));
                 }
             }
             None if bound.task.is_none() => {
@@ -606,8 +599,8 @@ impl Core {
             .borrow_mut()
             .iter_mut()
             .filter_map(|bound| match &bound.quic {
-                Some(quic) => {
-                    quic.endpoint.set_server_config(None);
+                Some(endpoint) => {
+                    endpoint.set_server_config(None);
                     None
                 }
                 None => bound.task.take(),
@@ -678,7 +671,6 @@ impl Core {
     fn release_unused(&self) {
         let released = self.bufs.trim()
             + crate::net::trim_pools()
-            + crate::net::quic::trim_held()
             + self.exchanges.trim()
             + self.requests.trim()
             + self.h3_requests.trim()
@@ -738,7 +730,7 @@ impl Core {
             self.close_idle();
         }
         let listeners = self.listeners.take();
-        let endpoints: Vec<Quic> = listeners.iter().filter_map(|b| b.quic.clone()).collect();
+        let endpoints: Vec<Endpoint> = listeners.iter().filter_map(|b| b.quic.clone()).collect();
         close(listeners).await;
         let deadline = tokio::time::Instant::from_std(drain.deadline);
         let idle_close = tokio::time::Instant::from_std(drain.idle_close);
@@ -766,7 +758,7 @@ impl Core {
         // learn at once instead of after their idle timeout.
         let datagrams = async {
             let mut sockets = Vec::with_capacity(endpoints.len());
-            for Quic { endpoint, io } in endpoints {
+            for endpoint in endpoints {
                 if tokio::time::timeout_at(deadline, endpoint.wait_idle())
                     .await
                     .is_err()
@@ -774,13 +766,13 @@ impl Core {
                     endpoint.close(H3_NO_ERROR, b"");
                     let _ = tokio::time::timeout(CLOSE_GRACE, endpoint.wait_idle()).await;
                 }
-                sockets.push(io);
+                sockets.push(endpoint.socket());
             }
             if let Some(released) = drain.released {
                 // An endpoint's driver stops reading once the last handle on the endpoint is
                 // gone, the next time it runs.
                 let stopped = async {
-                    while sockets.iter().any(|io| io.strong_count() > 0) {
+                    while sockets.iter().any(|socket| socket.strong_count() > 0) {
                         tokio::time::sleep(Duration::from_millis(1)).await;
                     }
                 };
@@ -794,7 +786,7 @@ impl Core {
 
 /// The HTTP/3 application error code of a connection closed without an error (RFC 9114
 /// section 8.1).
-const H3_NO_ERROR: quinn::VarInt = quinn::VarInt::from_u32(0x100);
+const H3_NO_ERROR: quinn_proto::VarInt = quinn_proto::VarInt::from_u32(0x100);
 
 /// How long past the shutdown deadline QUIC endpoints get to send the close of the
 /// connections they cut. The unit's stop timeout leaves seconds for it.
@@ -803,10 +795,10 @@ const CLOSE_GRACE: Duration = Duration::from_millis(100);
 fn quic_config(
     config: Arc<rustls::ServerConfig>,
     server: &ServerParams,
-) -> io::Result<quinn::ServerConfig> {
-    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(config)
+) -> io::Result<quinn_proto::ServerConfig> {
+    let crypto = quinn_proto::crypto::rustls::QuicServerConfig::try_from(config)
         .map_err(|e| io::Error::other(e.to_string()))?;
-    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let mut config = quinn_proto::ServerConfig::with_crypto(Arc::new(crypto));
     config.transport_config(crate::proto::h3::transport(server));
     Ok(config)
 }
@@ -816,8 +808,8 @@ fn quic_config(
 /// their packets arrive on it.
 async fn close(listeners: Vec<Bound>) {
     for b in listeners {
-        if let Some(quic) = &b.quic {
-            quic.endpoint.set_server_config(None);
+        if let Some(endpoint) = &b.quic {
+            endpoint.set_server_config(None);
         }
         if let Some(task) = b.task {
             task.abort();
@@ -827,7 +819,7 @@ async fn close(listeners: Vec<Bound>) {
 }
 
 /// Accept loop of one QUIC endpoint: a local task per incoming connection.
-async fn quic_accept_loop(core: Rc<Core>, key: ListenerKey, endpoint: quinn::Endpoint) {
+async fn quic_accept_loop(core: Rc<Core>, key: ListenerKey, endpoint: Endpoint) {
     while let Some(incoming) = endpoint.accept().await {
         let guard = core.track(key);
         let core = core.clone();
@@ -1018,9 +1010,6 @@ fn worker_main(
     }
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        // QUIC sockets hold a burst's datagrams to send them together, until the core has
-        // nothing left to run.
-        .on_thread_park(crate::net::quic::send_held)
         .build()
     {
         Ok(runtime) => runtime,
