@@ -113,9 +113,6 @@ panic = "abort"
 debug = "line-tables-only"
 
 [patch.crates-io]
-# quinn-proto builds from quinn's 0.11.x branch, at the commit that merged quinn-rs/quinn#3105.
-# 0.11.19 decodes every PADDING byte as a frame of its own: some 1,300 turns of the frame loop
-# for a packet padded to the datagram size, as every Initial packet is and as h2load pads every
-# request. The commit consumes the run at once. Return to the crates.io release for the first
-# 0.11 release that carries it.
-quinn-proto = { git = "https://github.com/quinn-rs/quinn", rev = "71e4f567f7c52c4671d59fbd8efc68fb2b9d2030" }
+# quinn 0.11.12 and quinn-proto at quinn-rs/quinn commit 71e4f567 (its 0.11.x branch), in the tree.
+quinn = { path = "vendor/quinn" }
+quinn-proto = { path = "vendor/quinn-proto" }

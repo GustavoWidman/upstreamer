@@ -12,6 +12,7 @@
         ../Cargo.toml
         ../Cargo.lock
         ../src
+        ../vendor
         ../benches
         ../examples/bench-backend.rs
       ];
@@ -72,9 +73,7 @@
                 inherit root;
                 fileset = lib.fileset.difference (lib.fileset.unions cargoFiles) ../Cargo.lock;
               };
-              cargoLock = depsLock;
-              cleanCargoTomlFilter =
-                path: lib.concatStringsSep "." path != "package.version" && craneLib.filters.cargoTomlDefault path;
+              cargoLock = ../Cargo.lock;
             };
             cargoVendorDir = craneLib.vendorCargoDeps { inherit (args) src; };
           }
