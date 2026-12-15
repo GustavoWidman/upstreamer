@@ -355,7 +355,7 @@ fresh connection or another origin: the client holds the hints of the origin tha
 
 | key | default | meaning |
 |---|---|---|
-| `dial` | `5s` | connecting to the origin |
+| `dial` | `5s` | getting a connection to the origin: connecting, or, while the host has no free local port for that address, waiting for a connection another request gives back |
 | `responseHeader` | none | from the end of the request head to the end of the response head |
 | `idle` | `2m` | how long a pooled idle connection to the origin lives. Each core keeps as many as it had requests in flight, so the next burst dials none, and gives them up when the process runs out of file descriptors. It belongs to the origin: two steps that proxy to one origin with different values are an error |
 | `tunnelIdle` | none | an upgraded connection that carried nothing either way this long is closed |
