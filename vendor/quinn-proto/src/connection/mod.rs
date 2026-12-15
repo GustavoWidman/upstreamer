@@ -526,6 +526,7 @@ impl Connection {
         let mut pad_datagram = false;
         let mut pad_datagram_to_mtu = false;
         let mut congestion_blocked = false;
+        let mut loss_timer_dirty = false;
 
         // Iterate over all spaces and find data to send
         let mut space_idx = 0;
@@ -680,7 +681,8 @@ impl Connection {
                         builder.pad_to(segment_size as u16);
                     }
 
-                    builder.finish_and_track(now, self, sent_frames.take(), buf);
+                    loss_timer_dirty |=
+                        builder.finish_and_track(now, self, sent_frames.take(), buf);
 
                     if num_datagrams == 1 {
                         // Set the segment size for this GSO batch to the size of the first UDP
@@ -748,7 +750,8 @@ impl Connection {
                 // datagram.
                 // Finish current packet without adding extra padding
                 if let Some(builder) = builder_storage.take() {
-                    builder.finish_and_track(now, self, sent_frames.take(), buf);
+                    loss_timer_dirty |=
+                        builder.finish_and_track(now, self, sent_frames.take(), buf);
                 }
             }
 
@@ -863,7 +866,7 @@ impl Connection {
                     buf.write(token);
                     self.stats.frame_tx.path_response += 1;
                     builder.pad_to(MIN_INITIAL_SIZE);
-                    builder.finish_and_track(
+                    loss_timer_dirty |= builder.finish_and_track(
                         now,
                         self,
                         Some(SentFrames {
@@ -872,6 +875,9 @@ impl Connection {
                         }),
                         buf,
                     );
+                    if loss_timer_dirty {
+                        self.set_loss_detection_timer(now);
+                    }
                     self.stats.udp_tx.on_sent(1, buf.len());
                     return Some(Transmit {
                         destination: remote,
@@ -931,7 +937,10 @@ impl Connection {
             }
 
             let last_packet_number = builder.exact_number;
-            builder.finish_and_track(now, self, sent_frames, buf);
+            loss_timer_dirty |= builder.finish_and_track(now, self, sent_frames, buf);
+            if loss_timer_dirty {
+                self.set_loss_detection_timer(now);
+            }
             self.path
                 .congestion
                 .on_sent(now, buf.len() as u64, last_packet_number);
@@ -985,7 +994,10 @@ impl Connection {
                 non_retransmits: true,
                 ..Default::default()
             };
-            builder.finish_and_track(now, self, Some(sent_frames), buf);
+            loss_timer_dirty |= builder.finish_and_track(now, self, Some(sent_frames), buf);
+            if loss_timer_dirty {
+                self.set_loss_detection_timer(now);
+            }
 
             self.stats.path.sent_plpmtud_probes += 1;
             num_datagrams = 1;

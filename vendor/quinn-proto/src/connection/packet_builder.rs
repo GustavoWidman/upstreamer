@@ -202,20 +202,22 @@ impl PacketBuilder {
         );
     }
 
+    /// Returns whether the packet counts as in flight, so the caller can refresh the loss
+    /// detection timer once after building all the packets of a transmit.
     pub(super) fn finish_and_track(
         self,
         now: Instant,
         conn: &mut Connection,
         sent: Option<SentFrames>,
         buffer: &mut Vec<u8>,
-    ) {
+    ) -> bool {
         let ack_eliciting = self.ack_eliciting;
         let exact_number = self.exact_number;
         let space_id = self.space;
         let (size, padded) = self.finish(conn, now, buffer);
         let sent = match sent {
             Some(sent) => sent,
-            None => return,
+            None => return false,
         };
 
         let size = match padded || ack_eliciting {
@@ -245,9 +247,10 @@ impl PacketBuilder {
                 }
                 conn.permit_idle_reset = false;
             }
-            conn.set_loss_detection_timer(now);
             conn.path.pacing.on_transmit(size);
+            return true;
         }
+        false
     }
 
     /// Encrypt packet, returning the length of the packet and whether padding was added
