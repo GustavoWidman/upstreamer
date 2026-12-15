@@ -24,6 +24,7 @@
           fileset = lib.fileset.unions (
             cargoFiles
             ++ [
+              ../clippy.toml
               ../tests
               (lib.fileset.fileFilter (file: file.hasExt "toml") ../examples)
               ../docs/config.md

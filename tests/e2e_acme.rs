@@ -580,10 +580,12 @@ impl Pebble {
 
     /// Whether `leaf` (served for `name`) chains to the root pebble issues under.
     fn issued(&self, name: &str, chain: &[CertificateDer<'static>]) -> bool {
-        let verifier =
-            WebPkiServerVerifier::builder(Arc::new(roots(std::slice::from_ref(&self.issuer_root))))
-                .build()
-                .unwrap();
+        let verifier = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots(std::slice::from_ref(&self.issuer_root))),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+        )
+        .build()
+        .unwrap();
         verifier
             .verify_server_cert(
                 &chain[0],
