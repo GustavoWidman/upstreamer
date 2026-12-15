@@ -279,14 +279,14 @@ pub(crate) async fn forward(
                 Attempts::Pool { .. } => core.upstreams.busy(id, up.epoch),
                 Attempts::Origin(_) => None,
             };
-            let reused = pooled.is_some();
             let mut conn = match pooled.take() {
                 Some(conn) => conn,
-                None => match dial(core, up, id, plan.dial_timeout).await {
+                None => match connection(core, up, id, plan.dial_timeout).await {
                     Ok(conn) => conn,
                     Err(error) => break error,
                 },
             };
+            let reused = conn.reused;
             conn.busy = busy;
             conn.buf = core.bufs.take();
             match attempt(
@@ -836,17 +836,51 @@ pub(crate) async fn dial(
     id: OriginId,
     timeout: Duration,
 ) -> Result<Box<UpstreamConn>, ProxyError> {
+    tokio::time::timeout(timeout, establish(core, upstreams, id))
+        .await
+        .map_err(|_| ProxyError::DialTimeout)?
+}
+
+/// A connection to origin `id` within `timeout`, when none is idle: a dialled one, or, with
+/// every local port to the origin taken, one that another request returns.
+async fn connection(
+    core: &Core,
+    upstreams: &Upstreams,
+    id: OriginId,
+    timeout: Duration,
+) -> Result<Box<UpstreamConn>, ProxyError> {
     let connected = async {
         loop {
-            match connect(core, upstreams, id).await {
-                Err(ProxyError::Dial(e)) if out_of_resources(&e) && core.upstreams.shed() => {}
-                done => break done,
+            // Boxed: few requests ever wait, and every one's future would hold the room.
+            if core.upstreams.out_of_ports(id, upstreams.epoch)
+                && let Some(conn) = Box::pin(core.upstreams.returned(id, upstreams.epoch)).await
+            {
+                return Ok(conn);
+            }
+            match establish(core, upstreams, id).await {
+                Err(ProxyError::Dial(e))
+                    if e.raw_os_error() == Some(libc::EADDRNOTAVAIL)
+                        && core.upstreams.found_no_port(id, upstreams.epoch) => {}
+                done => return done,
             }
         }
     };
-    let io = tokio::time::timeout(timeout, connected)
+    tokio::time::timeout(timeout, connected)
         .await
-        .map_err(|_| ProxyError::DialTimeout)??;
+        .map_err(|_| ProxyError::DialTimeout)?
+}
+
+async fn establish(
+    core: &Core,
+    upstreams: &Upstreams,
+    id: OriginId,
+) -> Result<Box<UpstreamConn>, ProxyError> {
+    let io = loop {
+        match connect(core, upstreams, id).await {
+            Err(ProxyError::Dial(e)) if out_of_resources(&e) && core.upstreams.shed() => {}
+            done => break done?,
+        }
+    };
     Ok(Box::new(UpstreamConn {
         io,
         buf: BytesMut::new(),
@@ -854,6 +888,8 @@ pub(crate) async fn dial(
         epoch: upstreams.epoch,
         busy: None,
         idle_since: Instant::now(),
+        reused: false,
+        open: core.upstreams.open(id, upstreams.epoch),
         watch: Deadline::default(),
     }))
 }
