@@ -3262,7 +3262,8 @@ impl Connection {
         }
 
         // PING
-        if mem::replace(&mut space.ping_pending, false) {
+        if space.ping_pending {
+            space.ping_pending = false;
             trace!("PING");
             buf.write(frame::FrameType::PING);
             sent.non_retransmits = true;
@@ -3270,7 +3271,8 @@ impl Connection {
         }
 
         // IMMEDIATE_ACK
-        if mem::replace(&mut space.immediate_ack_pending, false) {
+        if space.immediate_ack_pending {
+            space.immediate_ack_pending = false;
             trace!("IMMEDIATE_ACK");
             buf.write(frame::FrameType::IMMEDIATE_ACK);
             sent.non_retransmits = true;
@@ -3321,22 +3323,27 @@ impl Connection {
         }
 
         // PATH_CHALLENGE
-        if buf.len() + 9 < max_size && space_id == SpaceId::Data {
+        if space_id == SpaceId::Data
+            && self.path.challenge.is_some()
+            && buf.len() + 9 < max_size
+        {
             // Transmit challenges with every outgoing frame on an unvalidated path
-            if let Some(token) = self.path.challenge {
-                // But only send a packet solely for that purpose at most once
-                self.path.challenge_pending = false;
-                sent.non_retransmits = true;
-                sent.requires_padding = true;
-                trace!("PATH_CHALLENGE {:08x}", token);
-                buf.write(frame::FrameType::PATH_CHALLENGE);
-                buf.write(token);
-                self.stats.frame_tx.path_challenge += 1;
-            }
+            let token = self.path.challenge.unwrap();
+            // But only send a packet solely for that purpose at most once
+            self.path.challenge_pending = false;
+            sent.non_retransmits = true;
+            sent.requires_padding = true;
+            trace!("PATH_CHALLENGE {:08x}", token);
+            buf.write(frame::FrameType::PATH_CHALLENGE);
+            buf.write(token);
+            self.stats.frame_tx.path_challenge += 1;
         }
 
         // PATH_RESPONSE
-        if buf.len() + 9 < max_size && space_id == SpaceId::Data {
+        if space_id == SpaceId::Data
+            && !self.path_responses.is_empty()
+            && buf.len() + 9 < max_size
+        {
             if let Some(token) = self.path_responses.pop_on_path(self.path.remote) {
                 sent.non_retransmits = true;
                 sent.requires_padding = true;
@@ -3441,7 +3448,10 @@ impl Connection {
 
         // DATAGRAM
         let mut sent_datagrams = false;
-        while buf.len() + Datagram::SIZE_BOUND < max_size && space_id == SpaceId::Data {
+        while space_id == SpaceId::Data
+            && !self.datagrams.outgoing.is_empty()
+            && buf.len() + Datagram::SIZE_BOUND < max_size
+        {
             match self.datagrams.write(buf, max_size) {
                 true => {
                     sent_datagrams = true;
