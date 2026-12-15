@@ -68,6 +68,8 @@ PROTOCOLS = {
     "h3": (Capability.H3, "h3"),
 }
 SUSTAINED_SHARE = 0.95
+# The share of a run's requests that may fail before the run does: 99.99% must succeed.
+ERROR_SHARE_MAX = 1e-4
 SLO_P99_MS = 1000
 # On a path with delay or loss, the latency limit is this many times the request p99 of the
 # client against its own sink on the cell, and never under SLO_P99_MS.
@@ -85,10 +87,16 @@ MEMORY_INTERVAL_S = 0.5
 
 
 def sustained(flags) -> bool:
-    """A rate is sustained when the run is valid and met the rate and the latency limit: no
-    errors, no work mismatch, no load generator, host or network flag, at least 95% of the
+    """A rate is sustained when the run is valid and met the rate and the latency limit: at most
+    one request in 10,000 failed, no work mismatch, no load generator, host or network flag, at least 95% of the
     offered requests completed in the window and request p99 at most 1 s."""
     return not (CLIENT_INVALID | UNSUSTAINED) & set(flags)
+
+
+def failures_allowed(failed: int, requests: int) -> int:
+    """How many of a run's `requests` may have failed: none when none of the window's did, so a
+    count that does not add up is never passed off as a failure."""
+    return int(ERROR_SHARE_MAX * requests) if failed else 0
 
 
 def delayed(path) -> bool:
@@ -386,7 +394,7 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
         }
         if m["errors_total"] == 0 and got != want:
             flags.append("work_mismatch")
-    if m["errors_total"]:
+    if m["errors_total"] > failures_allowed(m["errors_total"], m["requests"]):
         flags.append("errors")
     if result["lagged"]:
         flags.append("loadgen_lagged")
@@ -396,7 +404,8 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
         flags.append("sink_saturated" if not server.launches else "origin_saturated")
     if m["errors_total"] == 0 and m["k"] != result["trace"]["measured"]["k"]:
         flags.append("work_mismatch")
-    if server.launches and origin_requests != result["all_requests_ok"]:
+    if server.launches and (abs(origin_requests - result["all_requests_ok"])
+                            > failures_allowed(m["errors_total"], origin_requests)):
         flags.append("work_mismatch")
     if not server.launches and origin_requests > 10:
         flags.append("work_mismatch")

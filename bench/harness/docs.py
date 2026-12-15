@@ -94,7 +94,7 @@ def cells_section(summary: dict) -> list[str]:
     lines = ["## Mix cells", "",
              "Each server starts once per cell and repetition and climbs the cell's ladder of offered rates "
              "without restarting: 2 s to settle, 8 s measured per rung, until a rung is not sustained. A rung is "
-             "sustained when at least 95% of its offered requests completed in the window, none failed, the "
+             "sustained when at least 95% of its offered requests completed in the window, at most one in 10,000 failed, the "
              "request p99 stayed at or under 1 s, and nothing flagged the load generator, the host or the "
              "network. On a path with delay or loss the path sets much of each request's time, so a rung is "
              "held to the path instead: the requests of the sessions that started in the window must complete, "

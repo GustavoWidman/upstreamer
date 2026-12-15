@@ -6,7 +6,7 @@ from pathlib import Path
 
 from harness import ladder
 from harness import client
-from harness.client import disturbed, sustained
+from harness.client import disturbed, failures_allowed, sustained
 from harness.network import path_profile, time_wait
 from harness.report import capacity_index, rung_sustained
 from harness.schedule import Gate, climb_s, parse_deadline
@@ -50,6 +50,11 @@ class Sustained(unittest.TestCase):
         for f in ("errors", "work_mismatch", "loadgen_saturated", "loadgen_failed", "loadgen_lagged",
                   "rate_missed", "slo_missed", "foreign_load", "steal", "packet_drops", "netem_overdrop"):
             self.assertFalse(sustained([f]), f)
+
+    def test_one_request_in_ten_thousand_may_fail(self):
+        self.assertEqual(failures_allowed(1, 134_491), 13)
+        self.assertEqual(failures_allowed(1, 9_999), 0)
+        self.assertEqual(failures_allowed(0, 134_491), 0)
 
     def test_report_applies_the_same_rule(self):
         self.assertTrue(rung_sustained(rung("x", 0, 0, True, "c")))
