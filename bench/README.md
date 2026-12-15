@@ -926,3 +926,7 @@ the package's profile trains with.
 - Other jobs on lab (CI runners, builds, a deployment daemon's dry-run
   builds). The quiet gate and the `foreign_load` and `steal` flags keep them
   out of the medians.
+- The ports of an earlier run. A proxy that closes a connection to the origin
+  holds its local port for 60 s, and the kernel hands out 28,232 of them per
+  origin address. Every server runs from the same address, so before a run the
+  harness waits until at most 500 are held.
