@@ -86,6 +86,8 @@ impl Socket {
             socket2::Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
         sock.set_nonblocking(true)?;
         sock.set_tcp_nodelay(true)?;
+        #[cfg(target_os = "linux")]
+        search_every_port(&sock);
         match sock.connect(&addr.into()) {
             Ok(()) => {}
             Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
@@ -1271,6 +1273,19 @@ impl AsyncWrite for Transport {
     }
 }
 
+/// Lets `connect` take any free local port. By default Linux tries the ports of one parity
+/// first, so past 14,116 connections to one address every further one searches that half in
+/// vain, for half a millisecond of CPU instead of 20 microseconds. A socket with a port range of
+/// its own has both halves searched at once (Linux 6.8), and the range from port 1 is cut to
+/// the system's. An older kernel refuses the option or searches as before.
+#[cfg(target_os = "linux")]
+fn search_every_port(sock: &socket2::Socket) {
+    /// From `linux/in.h`: the lowest port in the low half of a `u32`, the highest in the
+    /// other, zero for none.
+    const IP_LOCAL_PORT_RANGE: libc::c_int = 51;
+    let _ = listen::setsockopt_int(sock, libc::IPPROTO_IP, IP_LOCAL_PORT_RANGE, 1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1317,6 +1332,36 @@ mod tests {
             drop(remote);
             assert_eq!(sock.read(&mut buf).await.unwrap(), 0, "EOF");
         });
+    }
+
+    /// Whether 64 connections `connect` makes to one address leave from odd and even ports.
+    #[cfg(target_os = "linux")]
+    fn leaves_from_every_port(connect: impl Fn(SocketAddr) -> u16) -> bool {
+        let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = peer.local_addr().unwrap();
+        let odd = (0..64).filter(|_| connect(addr) % 2 == 1).count();
+        (1..64).contains(&odd)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_connection_to_an_origin_leaves_from_an_odd_or_an_even_port() {
+        if !leaves_from_every_port(|addr| {
+            let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None);
+            let sock = sock.unwrap();
+            search_every_port(&sock);
+            sock.connect(&addr.into()).unwrap();
+            sock.local_addr().unwrap().as_socket().unwrap().port()
+        }) {
+            eprintln!("skipped: the kernel keeps to one parity whatever the socket asks for");
+            return;
+        }
+        let runtime = runtime();
+        assert!(leaves_from_every_port(|addr| {
+            let sock = runtime.block_on(Socket::connect(addr)).unwrap();
+            let local = socket2::SockRef::from(&sock.fd()).local_addr().unwrap();
+            local.as_socket().unwrap().port()
+        }));
     }
 
     #[test]
