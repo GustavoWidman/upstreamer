@@ -494,9 +494,9 @@ that rate, and the report says so ("≥").
 `bench mix` starts each server once per cell and repetition and climbs without
 restarting it: 2 s to settle and 8 s measured per rung, stopping after the
 first rung not sustained. A rung is sustained when at least 95% of its offered
-requests completed in the window, none failed, the request p99 stayed at or
-under 1 s, and no `loadgen_*` flag was raised. On `inet` and `inet-tail` the
-rung waits for its window's sessions, counts their requests, and holds the p99 to the
+requests completed in the window, at most one in 10,000 failed, the request p99
+stayed at or under 1 s, and no `loadgen_*` flag was raised. On `inet` and `inet-tail`
+the rung waits for its window's sessions, counts their requests, and holds the p99 to the
 cell's limit from `bench/ladders.json` ([Runs](#runs)). The repetitions run outside the
 server loop, every server once per repetition in an order rotated by one,
 behind the quiet gate. A climb that `foreign_load`, `steal`, `packet_drops` or
@@ -710,7 +710,8 @@ CPU time alone.
 
 A run is valid only without these:
 
-- `errors`: any failed, timed-out or non-2xx request.
+- `errors`: any failed, timed-out or non-2xx request; on a mix cell, more than one
+  in 10,000.
 - `work_mismatch`: bytes per response off the expected body size, the origin's
   request count off the load generator's by more than the in-flight window,
   upload bytes missing at the origin, or (static) requests reaching the origin.

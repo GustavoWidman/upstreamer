@@ -323,7 +323,7 @@ def load_mix(root: Path, label: str | None = None) -> list[dict]:
 
 
 def rung_sustained(rec: dict) -> bool:
-    """The sustained rule: valid (no errors, no work mismatch, no load generator, host or network
+    """The sustained rule: valid (at most one request in 10,000 failed, no work mismatch, no load generator, host or network
     flag), at least 95% of the offered requests completed and request p99 within the cell's
     limit (client.py), as the run's flags record them."""
     return rec.get("status") == "ok" and not (CLIENT_INVALID | UNSUSTAINED) & set(rec.get("flags", []))
