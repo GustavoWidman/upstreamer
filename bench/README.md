@@ -475,15 +475,16 @@ a server run is meaningful up to it.
 
 A mix cell is one protocol (HTTP/1.1 over TLS, HTTP/2, HTTP/3) over one path
 (`lan`, `inet`, `inet-tail`), replaying the trace of [The trace](#the-trace).
-Each cell has a ladder: six offered rates, each twice the one before, on the
-grid 1000 · 2^k req/s. Every server climbs the same ladder, so the rungs every
-server sustains are equal offered loads and compare directly.
+Each cell has a ladder: ten offered rates, each a third or a half more than the
+one before, on the grid of 1000 · 2^k req/s and the midpoints between them
+(1000, 1500, 2000, 3000, 4000). Every server climbs the same ladder, so the
+rungs every server sustains are equal offered loads and compare directly.
 
 `bench calibrate` sets the ladders. For each cell, in each of three
 repetitions, it climbs the grid from `--from` (default 1000) with the client
 against its own sink (`direct`) until a rate is not sustained. The ladder's top
-is the highest rate sustained in every repetition, and the five rungs below
-halve down from it. `bench/ladders.json` keeps the ladders by profile, path and
+is the highest rate sustained in every repetition, and the other nine rungs are
+the grid's rates below it. `bench/ladders.json` keeps the ladders by profile, path and
 protocol, with the evidence: the session, the client's version, every climb and
 what stopped it, and the latency limit: `floor_p99_ms`, the client's request
 p99 against its sink at the first rung (the median over repetitions), and
@@ -535,15 +536,15 @@ the `fleet` profile with every server, before calibration:
 | step | runs | expected | worst |
 |---|---:|---:|---:|
 | netcheck | 3 | 0.10 h | 0.10 h |
-| calibration | 27 | 1.10 h | 2.68 h |
-| mix ladders | 252 | 5.97 h | 12.71 h |
+| calibration | 27 | 1.76 h | 4.65 h |
+| mix ladders | 252 | 9.06 h | 20.90 h |
 | micro-scenarios, closed loop | 426 | 2.48 h | 2.48 h |
 | idle-tls | 33 | 0.37 h | 0.37 h |
-| re-queued runs (up to 10%) | | 1.00 h | 1.83 h |
-| **total** | 741 | **11.03 h** | **20.18 h** |
+| re-queued runs (up to 10%) | | 1.38 h | 2.85 h |
+| **total** | 741 | **15.16 h** | **31.36 h** |
 
-The mix estimate assumes every climb reaches the top rung; the worst case adds
-the client's full drain to each rung. On `inet` that drain includes 40 round
+The mix estimate expects a climb to run seven of its ten rungs; the worst case
+runs them all and adds the client's full drain to each. On `inet` that drain includes 40 round
 trips, 1.6 s a rung; on `inet-tail` what the trace's largest response takes at
 half the loss-limited rate, about 20 s a rung; the expected case half of it. That is more than one night, so the run
 takes a deadline: `--deadline 06:30` (the next time the host clock reads it)

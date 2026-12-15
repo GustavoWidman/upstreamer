@@ -248,7 +248,7 @@ in
         for protocol in ("h1", "h3"):
             lan = data["ladders"]["custom:p=1:o=2:l=3"]["lan"].get(protocol)
             assert lan, f"no {protocol} ladder: {data}"
-            assert lan["top"] in (31.25, 62.5) and lan["rungs"] == [lan["top"] / 2**(5 - i) for i in range(6)], lan
+            assert lan["top"] in (46.875, 62.5) and len(lan["rungs"]) == 10 and lan["rungs"][-1] == lan["top"], lan
             assert lan["slo_p99_ms"] == 1000, lan
 
         # A lossy path: the drain waits for the window's last sessions at the loss-limited rate,
