@@ -1,7 +1,7 @@
-//! HTTP/3 downstream (RFC 9114) on `quinn`'s QUIC. Each core runs one quinn endpoint per QUIC
-//! listener on its own SO_REUSEPORT UDP socket (GSO/GRO through quinn-udp); `runtime` accepts
-//! on it and hands every incoming connection to [`serve`]. The kernel's 4-tuple hash keeps a
-//! connection's packets on one core as long as the client does not migrate.
+//! HTTP/3 downstream (RFC 9114) on the QUIC of [`crate::net::quic`]. Each core runs one endpoint
+//! per QUIC listener on its own SO_REUSEPORT UDP socket (GSO/GRO through quinn-udp); `runtime`
+//! accepts on it and hands every incoming connection to [`serve`]. The kernel's 4-tuple hash
+//! keeps a connection's packets on one core as long as the client does not migrate.
 //!
 //! - [`quic`]: what the layer asks of QUIC, and the error codes it answers with.
 //! - [`frame`]: frames off a stream, each bounded by the length it declares.
@@ -30,6 +30,7 @@ use crate::exchange::{ConnInfo, Exchange, Proto, Scheme};
 use crate::interim::Interim;
 use crate::log::debug;
 use crate::msg::{Known, Method, ResponseHead, Status};
+use crate::net::quic::{Connection as QuicConnection, Incoming};
 use crate::observe;
 use crate::pipeline::{self, Response};
 use crate::plan::{ListenerKey, ServerParams};
@@ -45,21 +46,21 @@ use std::sync::Arc;
 use std::task::{Poll, Waker};
 use tokio::sync::Notify;
 
-type Connection = conn::Connection<quinn::Connection>;
-type Request = request::Request<quinn::Connection>;
-type Outgoing = request::Outgoing<quinn::Connection>;
+type Connection = conn::Connection<QuicConnection>;
+type Request = request::Request<QuicConnection>;
+type Outgoing = request::Outgoing<QuicConnection>;
 
 /// The receive half of an h3 request stream that carries a body, lent to the pipeline.
-pub(crate) type H3Body<'a> = request::Body<'a, quinn::Connection>;
+pub(crate) type H3Body<'a> = request::Body<'a, QuicConnection>;
 
 /// QUIC transport settings for the plan's limits: `maxStreams` bounds the request streams a
 /// client may have open at once and `keepAlive` is how long a connection without traffic stays
 /// open.
-pub(crate) fn transport(server: &ServerParams) -> Arc<quinn::TransportConfig> {
-    let mut transport = quinn::TransportConfig::default();
+pub(crate) fn transport(server: &ServerParams) -> Arc<quinn_proto::TransportConfig> {
+    let mut transport = quinn_proto::TransportConfig::default();
     transport
         .max_concurrent_bidi_streams(server.max_streams.into())
-        .max_idle_timeout(quinn::IdleTimeout::try_from(server.keep_alive).ok())
+        .max_idle_timeout(quinn_proto::IdleTimeout::try_from(server.keep_alive).ok())
         // Nothing reads a DATAGRAM frame (RFC 9221), so none is offered: quinn would
         // otherwise advertise max_datagram_frame_size and buffer what a client sends.
         .datagram_receive_buffer_size(None);
@@ -67,7 +68,7 @@ pub(crate) fn transport(server: &ServerParams) -> Arc<quinn::TransportConfig> {
 }
 
 /// Serves one QUIC connection from handshake to close.
-pub(crate) async fn serve(core: Rc<Core>, incoming: quinn::Incoming, listener: ListenerKey) {
+pub(crate) async fn serve(core: Rc<Core>, incoming: Incoming, listener: ListenerKey) {
     let server = core.snapshot().plan.server.clone();
     let info = ConnInfo {
         remote: incoming.remote_address(),
@@ -77,7 +78,7 @@ pub(crate) async fn serve(core: Rc<Core>, incoming: quinn::Incoming, listener: L
         listener,
     };
     let start = async {
-        let quic = incoming.await.map_err(|e| e.to_string())?;
+        let quic = incoming.accept().await.map_err(|e| e.to_string())?;
         let conn = Connection::open(quic.clone(), server.max_head_bytes.into())
             .await
             .map_err(|_| "closed before its streams opened")?;
@@ -102,7 +103,7 @@ pub(crate) async fn serve(core: Rc<Core>, incoming: quinn::Incoming, listener: L
 /// connection afterwards closes it with H3_NO_ERROR.
 async fn accept(
     core: &Rc<Core>,
-    quic: &quinn::Connection,
+    quic: &QuicConnection,
     conn: &mut Connection,
     info: ConnInfo,
     streams: &Rc<Streams>,
@@ -225,7 +226,7 @@ async fn run(core: Rc<Core>, runner: Rc<Runner>) {
 /// connection discards whatever response bytes are not acknowledged yet, and the streams
 /// that carried them are gone by now, so the connection's own counters are what is left to
 /// watch.
-async fn delivered(quic: &quinn::Connection) {
+async fn delivered(quic: &QuicConnection) {
     let sent = || {
         let frames = quic.stats().frame_tx;
         frames.stream + frames.ping

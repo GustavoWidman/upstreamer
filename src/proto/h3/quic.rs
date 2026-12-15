@@ -1,9 +1,12 @@
 //! What HTTP/3 asks of QUIC (RFC 9114 section 2): streams of bytes in order, each ended or
 //! aborted with an error code, and a connection that closes with one.
 //!
-//! The layer is written against [`Quic`], [`RecvStream`] and [`SendStream`], which `quinn` implements
-//! here. The fuzz harness implements them over memory, so it drives the same code.
+//! The layer is written against [`Quic`], [`RecvStream`] and [`SendStream`], implemented here by
+//! the core's QUIC connections ([`crate::net::quic`]). The fuzz harness implements them over
+//! memory, so it drives the same code.
 
+use crate::net::quic;
+pub(crate) use crate::net::quic::Gone;
 use bytes::Bytes;
 
 /// The error codes this side sends (RFC 9114 section 8.1, RFC 9204 section 6).
@@ -27,16 +30,11 @@ pub(crate) enum Code {
     QpackDecoderStreamError = 0x202,
 }
 
-impl From<Code> for quinn::VarInt {
-    fn from(code: Code) -> quinn::VarInt {
-        quinn::VarInt::from_u32(code as u32)
+impl From<Code> for quinn_proto::VarInt {
+    fn from(code: Code) -> quinn_proto::VarInt {
+        quinn_proto::VarInt::from_u32(code as u32)
     }
 }
-
-/// The stream or its connection is over: the peer reset or stopped the stream, or the
-/// connection closed.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Gone;
 
 /// The receiving side of a stream.
 pub(crate) trait RecvStream {
@@ -81,70 +79,56 @@ pub(crate) trait Quic: 'static {
     fn is_closed(&self) -> bool;
 }
 
-impl RecvStream for quinn::RecvStream {
+impl RecvStream for quic::RecvStream {
     async fn read(&mut self) -> Result<Option<[Bytes; 2]>, Gone> {
-        // With room past the first chunk Quinn can see its FIN, too. A head
-        // that ends the request then takes just one connection lock.
-        let mut chunks = [Bytes::new(), Bytes::new()];
-        match self.read_chunks(&mut chunks).await {
-            Ok(Some(_)) => Ok(Some(chunks)),
-            Ok(None) => Ok(None),
-            Err(_) => Err(Gone),
-        }
+        quic::RecvStream::read(self).await
     }
 
     fn stop(&mut self, code: Code) {
-        // An error says the stream is stopped or over already.
-        let _ = quinn::RecvStream::stop(self, code.into());
+        quic::RecvStream::stop(self, code.into());
     }
 }
 
-impl SendStream for quinn::SendStream {
+impl SendStream for quic::SendStream {
     async fn write(&mut self, bytes: Bytes) -> Result<(), Gone> {
-        self.write_chunk(bytes).await.map_err(|_| Gone)
+        self.write_until(bytes, 0).await.map(drop)
     }
 
-    async fn write_head(&mut self, mut bytes: Bytes, body: usize) -> Result<Bytes, Gone> {
-        while bytes.len() > body {
-            self.write_chunks(std::slice::from_mut(&mut bytes))
-                .await
-                .map_err(|_| Gone)?;
-        }
-        Ok(bytes)
+    async fn write_head(&mut self, bytes: Bytes, body: usize) -> Result<Bytes, Gone> {
+        self.write_until(bytes, body).await
     }
 
     fn finish(&mut self) -> Result<(), Gone> {
-        quinn::SendStream::finish(self).map_err(|_| Gone)
+        quic::SendStream::finish(self)
     }
 
     fn reset(&mut self, code: Code) {
-        // An error says the stream is finished or reset already.
-        let _ = quinn::SendStream::reset(self, code.into());
+        quic::SendStream::reset(self, code.into());
     }
 }
 
-impl Quic for quinn::Connection {
-    type RecvStream = quinn::RecvStream;
-    type SendStream = quinn::SendStream;
+impl Quic for quic::Connection {
+    type RecvStream = quic::RecvStream;
+    type SendStream = quic::SendStream;
 
     async fn accept_bi(&self) -> Result<(Self::SendStream, Self::RecvStream), Gone> {
-        quinn::Connection::accept_bi(self).await.map_err(|_| Gone)
+        quic::Connection::accept_bi(self).await
     }
 
     async fn accept_uni(&self) -> Result<Self::RecvStream, Gone> {
-        quinn::Connection::accept_uni(self).await.map_err(|_| Gone)
+        quic::Connection::accept_uni(self).await
     }
 
     async fn open_uni(&self) -> Result<Self::SendStream, Gone> {
-        quinn::Connection::open_uni(self).await.map_err(|_| Gone)
+        quic::Connection::open_uni(self).await
     }
 
     fn close(&self, code: Code) {
-        quinn::Connection::close(self, code.into(), &[]);
+        quic::Connection::close(self, code.into(), &[]);
     }
 
     fn is_closed(&self) -> bool {
-        self.close_reason().is_some()
+        quic::Connection::is_closed(self)
     }
 }
 
