@@ -371,6 +371,7 @@ impl<'a> SendStream<'a> {
         // credit based on the final offset communicated in the RESET_STREAM frame we send.
         self.state.buffered_data -= stream.pending.buffered();
         stream.reset();
+        self.state.pending.remove(self.id);
         self.pending.reset_stream.push((self.id, error_code));
 
         // Don't reopen an already-closed stream we haven't forgotten yet
@@ -467,8 +468,20 @@ impl PendingStreamsQueue {
         self.streams.clear();
     }
 
-    fn iter(&self) -> impl Iterator<Item = &PendingStream> {
-        self.next.iter().chain(self.streams.iter())
+    /// Remove a stream that will no longer produce STREAM frames
+    fn remove(&mut self, id: StreamId) {
+        if self.next.as_ref().is_some_and(|stream| stream.id == id) {
+            self.next = None;
+        }
+        if self.streams.iter().any(|stream| stream.id == id) {
+            let mut streams = std::mem::take(&mut self.streams).into_vec();
+            streams.retain(|stream| stream.id != id);
+            self.streams = BinaryHeap::from(streams);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.next.is_none() && self.streams.is_empty()
     }
 
     #[cfg(test)]
