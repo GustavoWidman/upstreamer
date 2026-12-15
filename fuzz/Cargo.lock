@@ -536,26 +536,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "quinn"
-version = "0.11.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4051e23e9185c255a7e33ef59cdbca87a22d359052eecd22fc6b901fb37d9d11"
-dependencies = [
- "bytes",
- "cfg_aliases",
- "pin-project-lite",
- "quinn-proto",
- "quinn-udp",
- "rustc-hash",
- "rustls",
- "socket2",
- "thiserror",
- "tokio",
- "tracing",
- "web-time",
-]
-
-[[package]]
 name = "quinn-proto"
 version = "0.11.19"
 source = "git+https://github.com/quinn-rs/quinn?rev=71e4f567f7c52c4671d59fbd8efc68fb2b9d2030#71e4f567f7c52c4671d59fbd8efc68fb2b9d2030"
@@ -587,7 +567,6 @@ dependencies = [
  "libc",
  "once_cell",
  "socket2",
- "tracing",
  "windows-sys 0.61.2",
 ]
 
@@ -1049,8 +1028,8 @@ dependencies = [
  "libmimalloc-sys",
  "memchr",
  "mimalloc",
- "quinn",
  "quinn-proto",
+ "quinn-udp",
  "rcgen",
  "regex-automata",
  "ring",
