@@ -32,6 +32,82 @@ fn a_thousand_requests_reuse_one_upstream_connection() {
     assert_eq!(origin.connections(), 1, "one upstream connection");
 }
 
+/// Sends a request over each client before any is answered, then reads the answers.
+fn burst(clients: &mut [Client]) {
+    for client in &mut *clients {
+        client.send(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n").unwrap();
+    }
+    for client in clients {
+        assert_eq!(client.response(false).expect("an answer").status, 200);
+    }
+}
+
+#[test]
+fn a_burst_reuses_the_connections_of_the_burst_before() {
+    const BURST: usize = 300;
+    let all_in_flight = std::sync::Barrier::new(BURST);
+    let origin = Origin::answering(move |_| {
+        all_in_flight.wait();
+        ok("pooled")
+    });
+    let proxy = Proxy::start_with(
+        site(json!([{ "proxy": origin.url() }])),
+        json!({ "workers": 1 }),
+    );
+    let mut clients: Vec<Client> = (0..BURST).map(|_| proxy.client()).collect();
+    for _ in 0..3 {
+        burst(&mut clients);
+    }
+    assert_eq!(
+        origin.connections(),
+        BURST,
+        "one connection for each request of a burst"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn idle_origin_connections_give_their_descriptors_to_clients() {
+    const BURST: usize = 100;
+    let all_in_flight = std::sync::Barrier::new(BURST);
+    let origin = Origin::answering(move |_| {
+        all_in_flight.wait();
+        ok("pooled")
+    });
+    let proxy = Proxy::start_with(
+        site(json!([
+            { "when": { "path": ["/held"] }, "respond": { "status": 200 } },
+            { "proxy": origin.url() },
+        ])),
+        json!({ "workers": 1 }),
+    );
+    let open = std::fs::read_dir(format!("/proc/{}/fd", proxy.pid()))
+        .unwrap()
+        .count() as u64;
+    // Room for the burst's clients and origin connections, and for half as many clients more.
+    let limit = open + 2 * BURST as u64 + BURST as u64 / 2;
+    let limit = libc::rlimit {
+        rlim_cur: limit,
+        rlim_max: limit,
+    };
+    // SAFETY: `limit` outlives the call, which writes nothing back.
+    let set = unsafe {
+        libc::prlimit(
+            proxy.pid() as libc::pid_t,
+            libc::RLIMIT_NOFILE,
+            &limit,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+    let mut first: Vec<Client> = (0..BURST).map(|_| proxy.client()).collect();
+    burst(&mut first);
+    let mut more: Vec<Client> = (0..BURST).map(|_| proxy.client()).collect();
+    for client in &mut more {
+        assert_eq!(client.get("/held").status, 200);
+    }
+}
+
 #[test]
 fn the_origin_gets_the_clients_request_with_forwarding_fields() {
     let origin = Origin::answering(|request| ok(&request.head));

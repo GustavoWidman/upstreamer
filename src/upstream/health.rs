@@ -372,7 +372,6 @@ mod tests {
                 addr: crate::plan::OriginAddr::Ip("10.0.0.1:80".parse().unwrap()),
                 tls: None,
                 idle: Duration::from_secs(60),
-                max_idle_per_core: 4,
                 probe: None,
             },
             health: Arc::default(),

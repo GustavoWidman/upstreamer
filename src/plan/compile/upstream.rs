@@ -9,7 +9,7 @@
 //! passive checks on with `maxFails` 3 and `cooldown` 10s; a probe every 10s with a 2s
 //! timeout, passing on 2xx and 3xx, healthy after 2 passes and unhealthy after 3 failures.
 
-use super::{Compiler, MAX_IDLE_PER_CORE, Where, fmt_duration, parse_origin};
+use super::{Compiler, Where, fmt_duration, parse_origin};
 use crate::config::{ActiveSpec, BalanceSpec, HealthSpec, Member, Members, ProxyFull, ProxySpec};
 use crate::plan::template::Scope;
 use crate::plan::{
@@ -557,7 +557,6 @@ impl Compiler<'_> {
             addr: origin.addr,
             tls,
             idle,
-            max_idle_per_core: MAX_IDLE_PER_CORE,
             probe: probe.map(|p| p.plan(&host_header)),
         };
         let key = spec.key();

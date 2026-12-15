@@ -1197,6 +1197,9 @@ async fn tick(core: Rc<Core>) {
     }
 }
 
+/// Connections the sweep closes before the core's other tasks get their turn.
+const CLOSES_PER_TURN: usize = 32;
+
 /// Closes upstream connections idle past their origin's limit.
 async fn sweep(core: Rc<Core>) {
     let mut every = tokio::time::interval(Duration::from_secs(5));
@@ -1205,7 +1208,12 @@ async fn sweep(core: Rc<Core>) {
         every.tick().await;
         let snap = core.snapshot();
         if !snap.upstreams.origins().is_empty() {
-            core.upstreams.sweep(&snap.upstreams, Instant::now());
+            let mut swept = core.upstreams.sweep(&snap.upstreams, Instant::now());
+            // A close takes microseconds and a burst may have left thousands of connections.
+            while !swept.is_empty() {
+                swept.truncate(swept.len().saturating_sub(CLOSES_PER_TURN));
+                tokio::task::yield_now().await;
+            }
         }
     }
 }
@@ -1219,6 +1227,9 @@ async fn accept_loop(core: Rc<Core>, listener: Listener) {
             Ok(accepted) => accepted,
             Err(e) => {
                 if out_of_resources(&e) {
+                    if core.upstreams.shed() {
+                        continue;
+                    }
                     // The queue keeps the connection; retrying at once would spin.
                     warning!("core {}: accept on {}: {e}", core.index, key.addr);
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1246,7 +1257,7 @@ async fn accept_loop(core: Rc<Core>, listener: Listener) {
     }
 }
 
-fn out_of_resources(e: &io::Error) -> bool {
+pub(crate) fn out_of_resources(e: &io::Error) -> bool {
     matches!(
         e.raw_os_error(),
         Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)

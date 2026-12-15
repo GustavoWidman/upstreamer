@@ -483,7 +483,6 @@ pub(crate) struct OriginSpec {
     pub addr: OriginAddr,
     pub tls: Option<UpstreamTls>,
     pub idle: Duration,
-    pub max_idle_per_core: u16,
     /// The origin's active check, if a step gave it one.
     pub probe: Option<ProbePlan>,
 }

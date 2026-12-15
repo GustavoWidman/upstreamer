@@ -3,7 +3,11 @@
 //! only by tasks of its core, synchronously, so a `RefCell` borrow never spans an await.
 //!
 //! Idle connections sit in one LIFO stack per origin: the most recently used connection is the
-//! warmest and the least likely to have been closed by the origin.
+//! warmest and the least likely to have been closed by the origin. Nothing bounds their number
+//! but their age. The stack leaves the connections a lighter load does not need untouched, so
+//! those reach the idle limit, while a core whose requests come in bursts keeps one for each
+//! request of a burst. Closing them between bursts would cost a dial each and, for the minute a
+//! closed connection holds its local port, run the host out of ports to the origin.
 //!
 //! Origins are indexed by the [`OriginId`]s of one `Upstreams` epoch. A request that started
 //! under an older epoch still holds that epoch's ids, which may name other origins now, so
@@ -46,13 +50,12 @@ struct Origins {
     slots: Vec<Slot>,
 }
 
+/// An idle connection, in the box it travels in.
+type Idle = Box<UpstreamConn>;
+
 #[derive(Default)]
 struct Slot {
-    #[expect(
-        clippy::vec_box,
-        reason = "a connection leaves the pool as the box it travels in"
-    )]
-    idle: Vec<Box<UpstreamConn>>,
+    idle: Vec<Idle>,
     resolved: Option<Resolved>,
     local: Rc<OriginLocal>,
 }
@@ -135,17 +138,14 @@ impl Pools {
     }
 
     /// Keeps a connection whose last response was fully read and allowed reuse, unless it
-    /// was dialled under another epoch than the pools are indexed by. Over the origin's
-    /// `max_idle_per_core`, the oldest is closed. Drops the connection's busy guard.
-    pub fn checkin(&self, mut conn: Box<UpstreamConn>, origin: &Origin) {
+    /// was dialled under another epoch than the pools are indexed by. Drops the connection's
+    /// busy guard.
+    pub fn checkin(&self, mut conn: Box<UpstreamConn>) {
         conn.busy = None;
         let Some(mut slot) = self.slot(conn.origin, conn.epoch) else {
             return;
         };
         conn.idle_since = self.now.get();
-        if slot.idle.len() >= usize::from(origin.spec.max_idle_per_core) {
-            slot.idle.remove(0);
-        }
         slot.idle.push(conn);
     }
 
@@ -206,26 +206,39 @@ impl Pools {
         self.pools.borrow_mut().clear();
     }
 
-    /// Closes connections idle past their origin's limit, those the origin closed, and every
-    /// idle connection to an origin failing its probe (when it passes again, requests start
-    /// on fresh connections). Run by a core-local timer every few seconds, with the table the
-    /// core serves.
-    pub fn sweep(&self, upstreams: &Upstreams, now: Instant) {
+    /// Takes out connections idle past their origin's limit, those the origin closed, and
+    /// every idle connection to an origin failing its probe (when it passes again, requests
+    /// start on fresh connections). Run by a core-local timer every few seconds, with the table
+    /// the core serves. Dropping a connection closes it; the ones a burst left age out
+    /// together, so the caller spreads the drops.
+    #[must_use]
+    pub fn sweep(&self, upstreams: &Upstreams, now: Instant) -> Vec<Idle> {
         self.now.set(now);
+        let mut swept = Vec::new();
         let mut origins = self.origins.borrow_mut();
         if origins.epoch != Some(upstreams.epoch) {
-            return;
+            return swept;
         }
         for (slot, origin) in origins.slots.iter_mut().zip(upstreams.origins()) {
-            if origin.health.probe_down() {
-                slot.idle.clear();
-                continue;
-            }
-            slot.idle.retain(|conn| {
-                now.duration_since(conn.idle_since) < origin.spec.idle
-                    && !conn.io.hung_up_or_readable()
-            });
+            let down = origin.health.probe_down();
+            swept.extend(slot.idle.extract_if(.., |conn| {
+                down || now.duration_since(conn.idle_since) >= origin.spec.idle
+                    || conn.io.hung_up_or_readable()
+            }));
         }
+        swept
+    }
+
+    /// Closes every idle connection, for a process out of file descriptors: one that may be
+    /// used again is worth less than one a client or a request waits for. False when there was
+    /// none.
+    pub fn shed(&self) -> bool {
+        let mut shed = false;
+        for slot in &mut self.origins.borrow_mut().slots {
+            shed |= !slot.idle.is_empty();
+            slot.idle.clear();
+        }
+        shed
     }
 
     /// On a new table: re-indexes by origin identity, keeping each staying origin's idle
@@ -382,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn the_newest_idle_connection_is_used_first_and_the_oldest_dropped_over_the_cap() {
+    fn every_connection_of_a_burst_is_kept_and_the_newest_used_first() {
         block_on(async {
             let peer = Peer::new();
             let up = table(&mut Registry::new(1), &[peer.addr]);
@@ -392,25 +405,37 @@ mod tests {
 
             let mut remotes = Vec::new();
             let mut locals = Vec::new();
-            for _ in 0..usize::from(origin.spec.max_idle_per_core) + 1 {
+            for _ in 0..300 {
                 let (conn, remote) = peer.connect(&up, 0).await;
                 locals.push(conn.io_local_port());
                 remotes.push(remote);
-                pools.checkin(conn, origin);
+                pools.checkin(conn);
             }
-            let newest = pools.checkout(origin, OriginId(0), epoch).unwrap();
-            assert_eq!(newest.io_local_port(), *locals.last().unwrap());
-            let mut left = 1;
-            let mut oldest_kept = newest.io_local_port();
-            while let Some(conn) = pools.checkout(origin, OriginId(0), epoch) {
-                left += 1;
-                oldest_kept = conn.io_local_port();
+            let reused: Vec<u16> =
+                std::iter::from_fn(|| pools.checkout(origin, OriginId(0), epoch))
+                    .map(|conn| conn.io_local_port())
+                    .collect();
+            locals.reverse();
+            assert_eq!(reused, locals);
+        });
+    }
+
+    #[test]
+    fn shedding_closes_the_idle_connections_of_every_origin() {
+        block_on(async {
+            let (a, b) = (Peer::new(), Peer::new());
+            let up = table(&mut Registry::new(1), &[a.addr, b.addr]);
+            let pools = Pools::default();
+            assert!(!pools.shed(), "there is nothing to close");
+            let (to_a, mut at_a) = a.connect(&up, 0).await;
+            let (to_b, mut at_b) = b.connect(&up, 1).await;
+            pools.checkin(to_a);
+            pools.checkin(to_b);
+            assert!(pools.shed());
+            for remote in [&mut at_a, &mut at_b] {
+                assert_eq!(std::io::Read::read(remote, &mut [0; 1]).unwrap(), 0);
             }
-            assert_eq!(left, usize::from(origin.spec.max_idle_per_core));
-            assert_eq!(
-                oldest_kept, locals[1],
-                "the first one checked in was closed"
-            );
+            assert!(!pools.shed());
         });
     }
 
@@ -425,9 +450,9 @@ mod tests {
             let quiet_port = quiet.io_local_port();
             let (closed, closed_remote) = peer.connect(&up, 0).await;
             let (chatty, mut chatty_remote) = peer.connect(&up, 0).await;
-            pools.checkin(quiet, origin);
-            pools.checkin(closed, origin);
-            pools.checkin(chatty, origin);
+            pools.checkin(quiet);
+            pools.checkin(closed);
+            pools.checkin(chatty);
             drop(closed_remote);
             std::io::Write::write_all(&mut chatty_remote, b"HTTP/1.1 408 Request Timeout\r\n\r\n")
                 .unwrap();
@@ -453,8 +478,8 @@ mod tests {
             let pools = Pools::default();
             let (to_a, mut a_remote) = a.connect(&old, 0).await;
             let (to_b, _b_remote) = b.connect(&old, 1).await;
-            pools.checkin(to_a, old.origin(OriginId(0)));
-            pools.checkin(to_b, old.origin(OriginId(1)));
+            pools.checkin(to_a);
+            pools.checkin(to_b);
 
             pools.adopt(&old, &new);
             let mut end = [0u8; 1];
@@ -482,7 +507,7 @@ mod tests {
             assert_eq!((kept.origin, kept.epoch), (OriginId(1), new.epoch));
 
             let (stale, mut stale_remote) = a.connect(&old, 0).await;
-            pools.checkin(stale, old.origin(OriginId(0)));
+            pools.checkin(stale);
             assert_eq!(
                 std::io::Read::read(&mut stale_remote, &mut end).unwrap(),
                 0,
@@ -543,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sweep_closes_connections_idle_past_the_origins_limit() {
+    fn a_sweep_takes_out_connections_idle_past_the_origins_limit() {
         block_on(async {
             let peer = Peer::new();
             let up = table(&mut Registry::new(1), &[peer.addr]);
@@ -551,19 +576,17 @@ mod tests {
             let idle = origin.spec.idle;
             let pools = Pools::default();
             let start = Instant::now();
-            pools.sweep(&up, start);
+            assert!(pools.sweep(&up, start).is_empty());
             let (conn, _remote) = peer.connect(&up, 0).await;
-            pools.checkin(conn, origin);
-            pools.sweep(&up, start + idle - Duration::from_secs(1));
+            pools.checkin(conn);
+            let swept = pools.sweep(&up, start + idle - Duration::from_secs(1));
+            assert!(swept.is_empty());
             let conn = pools
                 .checkout(origin, OriginId(0), epoch)
                 .expect("still fresh");
-            pools.checkin(conn, origin);
-            pools.sweep(&up, start + 2 * idle);
-            assert!(
-                pools.checkout(origin, OriginId(0), epoch).is_none(),
-                "closed by the sweep"
-            );
+            pools.checkin(conn);
+            assert_eq!(pools.sweep(&up, start + 2 * idle).len(), 1);
+            assert!(pools.checkout(origin, OriginId(0), epoch).is_none());
         });
     }
 

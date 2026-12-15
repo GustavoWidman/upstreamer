@@ -44,7 +44,7 @@ use crate::pipeline::Response;
 use crate::plan::{OriginAddr, OriginId, PoolId, ProxyPlan, Target};
 use crate::proto::h1::client;
 use crate::proto::h1::codec::{self, Limits, OutFraming, Parsed};
-use crate::runtime::{Core, CoreSnapshot};
+use crate::runtime::{Core, CoreSnapshot, out_of_resources};
 use crate::upstream::Upstreams;
 use crate::upstream::balance::{self, Tried};
 use crate::upstream::health::{self, Outcome};
@@ -101,11 +101,7 @@ impl UpstreamBody {
         if !reusable || !track.ended() || leftover {
             return;
         }
-        let snap = core.snapshot();
-        if conn.epoch == snap.upstreams.epoch {
-            let origin = snap.upstreams.origin(conn.origin);
-            core.upstreams.checkin(conn, origin);
-        }
+        core.upstreams.checkin(conn);
     }
 
     /// The next piece of body data, without chunk syntax; `None` at the end.
@@ -830,16 +826,25 @@ fn up_framing(body: &RequestBody<'_>) -> OutFraming {
 
 /// Dials origin `id` of `upstreams` within `timeout`: resolve (core cache, `getaddrinfo` on
 /// the blocking pool on a miss), TCP connect with TCP_NODELAY, TLS handshake when the origin
-/// has TLS (sessions resume through the client config's cache). Takes the table rather than
-/// the origin and its epoch: the dial future is part of every proxied request's future, and
-/// one reference is smaller than three arguments.
+/// has TLS (sessions resume through the client config's cache). When the process is out of file
+/// descriptors, this core's idle connections give theirs up and the dial starts over. Takes the
+/// table rather than the origin and its epoch: the dial future is part of every proxied
+/// request's future, and one reference is smaller than three arguments.
 pub(crate) async fn dial(
     core: &Core,
     upstreams: &Upstreams,
     id: OriginId,
     timeout: Duration,
 ) -> Result<Box<UpstreamConn>, ProxyError> {
-    let io = tokio::time::timeout(timeout, connect(core, upstreams, id))
+    let connected = async {
+        loop {
+            match connect(core, upstreams, id).await {
+                Err(ProxyError::Dial(e)) if out_of_resources(&e) && core.upstreams.shed() => {}
+                done => break done,
+            }
+        }
+    };
+    let io = tokio::time::timeout(timeout, connected)
         .await
         .map_err(|_| ProxyError::DialTimeout)??;
     Ok(Box::new(UpstreamConn {
