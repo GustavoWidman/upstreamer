@@ -7,7 +7,8 @@
 //! filled, so it is zeroed once, when it first leaves the pool filled, not on every loan.
 //!
 //! A [`Lender`] reads into large buffers of a pool of its thread and lends their bytes out as
-//! `Bytes` that own the buffer, for a writer that keeps what it is given after the write.
+//! `Bytes` that own the buffer, for a writer that keeps what it is given after the write. It
+//! has a third size, 256 KiB, for bodies that fill the large one.
 
 use crate::spare::Spare;
 use bytes::{Bytes, BytesMut};
@@ -17,15 +18,18 @@ use std::ops::Range;
 
 pub(crate) const SMALL: usize = 16 * 1024;
 pub(crate) const LARGE: usize = 64 * 1024;
+const LONG: usize = 4 * LARGE;
 
 /// Free buffers kept per class: a burst of 1000 connections must not pin 16 MiB afterwards.
 /// What a burst leaves below the cap goes at the next ticks ([`BufPool::trim`]).
 const KEEP_SMALL: usize = 256;
 const KEEP_LARGE: usize = 64;
+const KEEP_LONG: usize = KEEP_LARGE / 4;
 
 pub(crate) struct BufPool {
     small: RefCell<Spare<BytesMut>>,
     large: RefCell<Large>,
+    long: RefCell<Spare<BytesMut>>,
 }
 
 /// Small buffers a trim leaves: a proxied request holds two at once, the client's reads and
@@ -38,6 +42,8 @@ impl Default for BufPool {
         BufPool {
             small: RefCell::new(Spare::keeping(FLOOR_SMALL)),
             large: RefCell::default(),
+            // Few bodies are long, and a core at rest keeps no buffer for one.
+            long: RefCell::new(Spare::keeping(0)),
         }
     }
 }
@@ -65,6 +71,7 @@ impl BufPool {
         self.small.borrow_mut().trim_with(drop)
             + large.cleared.trim_with(drop)
             + large.filled.trim_with(drop)
+            + self.long.borrow_mut().trim_with(drop)
     }
     pub fn take(&self) -> BytesMut {
         self.small
@@ -78,6 +85,12 @@ impl BufPool {
             .cleared
             .pop()
             .unwrap_or_else(|| BytesMut::with_capacity(LARGE))
+    }
+    fn take_long(&self) -> BytesMut {
+        self.long
+            .borrow_mut()
+            .pop()
+            .unwrap_or_else(|| BytesMut::with_capacity(LONG))
     }
     /// A large buffer of `LARGE` initialised bytes, whose contents are unspecified. Taken from
     /// the filled ones first; a cleared one is zeroed. Give it back with
@@ -143,6 +156,12 @@ impl BufPool {
                     large.cleared.push(buf);
                 }
             }
+            LONG => {
+                let mut long = self.long.borrow_mut();
+                if long.len() < KEEP_LONG {
+                    long.push(buf);
+                }
+            }
             _ => {}
         }
     }
@@ -182,7 +201,7 @@ pub(crate) struct Lender {
 impl Lender {
     /// A lender with a buffer from this thread's pool, holding `start`.
     pub fn new(start: &[u8]) -> Lender {
-        let mut buf = take_lending();
+        let mut buf = take_lending(BufPool::take_large, LARGE);
         buf.extend_from_slice(start);
         Lender {
             buf,
@@ -198,8 +217,16 @@ impl Lender {
     /// Lends the `data` ranges of the buffer's bytes, each as `Bytes` that own the buffer, to
     /// be taken in order with [`Lender::next_lent`]. The bytes from `rest` on move to another
     /// buffer from the pool, which takes the reads from here on.
+    ///
+    /// Reads that fill a large buffer go on in one four times as long, which takes as many
+    /// fewer of them and as many fewer loans. Once one does not, they are back in a large one:
+    /// a loan holds its whole buffer however little of it was read.
     pub fn lend(&mut self, data: &[Range<usize>], rest: usize) {
-        let mut next = take_lending();
+        let mut next = if self.buf.len() >= LARGE {
+            take_lending(BufPool::take_long, LONG)
+        } else {
+            take_lending(BufPool::take_large, LARGE)
+        };
         next.extend_from_slice(&self.buf[rest..]);
         let buf = std::mem::replace(&mut self.buf, next);
         let home = LENDING.try_with(home).unwrap_or(0);
@@ -256,10 +283,11 @@ pub(crate) fn trim_lending() -> usize {
     LENDING.try_with(BufPool::trim).unwrap_or(0)
 }
 
-fn take_lending() -> BytesMut {
+/// A buffer of `size` bytes, which `take` gets out of this thread's lending pool.
+fn take_lending(take: fn(&BufPool) -> BytesMut, size: usize) -> BytesMut {
     LENDING
-        .try_with(BufPool::take_large)
-        .unwrap_or_else(|_| BytesMut::with_capacity(LARGE))
+        .try_with(take)
+        .unwrap_or_else(|_| BytesMut::with_capacity(size))
 }
 
 /// Puts `buf` in this thread's lending pool, if that is `home` (any, for `None`).
@@ -269,7 +297,7 @@ fn give_back(mut buf: BytesMut, home_pool: Option<usize>) {
             // Moves the cursor of a buffer whose front was consumed back to its start, so
             // `put` sorts it by its whole allocation.
             buf.clear();
-            let _ = buf.try_reclaim(LARGE);
+            let _ = buf.try_reclaim(LONG) || buf.try_reclaim(LARGE);
             pool.put(buf);
         }
     });
@@ -328,6 +356,34 @@ mod tests {
             before + 1,
             "the lender gives its buffer back"
         );
+    }
+
+    /// A body that fills the buffers is read into long ones, which come back to the pool, and
+    /// one that does not is read into large ones.
+    #[test]
+    fn reads_that_fill_a_buffer_get_a_longer_one() {
+        let mut lender = Lender::new(b"");
+        let mut read = |len: usize| {
+            let capacity = lender.buf().capacity();
+            assert!(len <= capacity);
+            lender.buf().extend_from_slice(&vec![b'x'; len]);
+            lender.lend(std::slice::from_ref(&(0..len)), len);
+            assert_eq!(lender.next_lent().unwrap().len(), len);
+            capacity
+        };
+        assert_eq!(read(LARGE - 1), LARGE);
+        assert_eq!(read(LARGE), LARGE);
+        assert_eq!(read(LARGE), LONG);
+        assert_eq!(read(LONG), LONG);
+        assert_eq!(read(100), LONG);
+        assert_eq!(read(100), LARGE);
+        drop(lender);
+        let long = || LENDING.with(|pool| pool.long.borrow().len());
+        assert_eq!(long(), 2, "one to read into while the other is lent");
+        for _ in 0..3 {
+            trim_lending();
+        }
+        assert_eq!(long(), 0);
     }
 
     #[test]
