@@ -580,8 +580,16 @@ fn with_own_hashing(suite: rustls::SupportedCipherSuite) -> rustls::SupportedCip
         },
         hkdf_provider: hkdf,
         aead_alg: s.aead_alg,
-        quic: s.quic,
+        quic: ring_quic(s.common.suite).or(s.quic),
     })))
+}
+
+/// How the suite protects QUIC packets in rustls's ring provider. ring seals and opens AES-GCM
+/// faster than aws-lc on most CPUs, for the reason [`record`] gives.
+fn ring_quic(suite: rustls::CipherSuite) -> Option<&'static dyn rustls::quic::Algorithm> {
+    let suites = rustls::crypto::ring::ALL_CIPHER_SUITES.iter();
+    let mut tls13 = suites.filter_map(rustls::SupportedCipherSuite::tls13);
+    tls13.find(|s| s.common.suite == suite)?.quic
 }
 
 fn base_server_config(
@@ -1276,6 +1284,56 @@ mod tests {
             quinn::crypto::rustls::QuicServerConfig::try_from(config).is_ok(),
             "quinn accepts the QUIC server config"
         );
+    }
+
+    /// A packet sealed by either provider's QUIC keys opens with the other's, and both know the
+    /// same limits.
+    #[test]
+    fn quic_packets_are_the_same_from_ring_and_aws_lc() {
+        use rustls::Side;
+        use rustls::quic::{Keys, Version};
+        let tls13 = SERVER_CIPHER_SUITES.iter().filter_map(|s| s.tls13());
+        for suite in tls13 {
+            let name = suite.common.suite;
+            let algorithms = [ring_quic(name), suite.quic].map(Option::unwrap);
+            let keys =
+                |algorithm, side| Keys::initial(Version::V1, suite, algorithm, b"8 bytes.", side);
+            for [from, to] in [algorithms, [algorithms[1], algorithms[0]]] {
+                let (sender, receiver) = (keys(from, Side::Client), keys(to, Side::Server));
+                let (seal, open) = (sender.local.packet, receiver.remote.packet);
+                let limits = |key: &dyn rustls::quic::PacketKey| {
+                    (key.confidentiality_limit(), key.integrity_limit())
+                };
+                assert_eq!(limits(&*seal), limits(&*open), "{name:?}");
+                for len in [4, 100, 1400] {
+                    let mut packet = [&[0x43, 0, 0, 1, 2][..], &vec![7; len]].concat();
+                    let (header, payload) = packet.split_at_mut(5);
+                    let tag = seal.encrypt_in_place(258, header, payload).unwrap();
+                    packet.extend_from_slice(tag.as_ref());
+
+                    let sample: [u8; 16] = packet[5..21].try_into().unwrap();
+                    let (first, rest) = packet.split_at_mut(1);
+                    let masked = sender.local.header.encrypt_in_place(
+                        &sample,
+                        &mut first[0],
+                        &mut rest[..4],
+                    );
+                    masked.unwrap();
+                    assert_ne!(packet[1..5], [0, 0, 1, 2]);
+                    let (first, rest) = packet.split_at_mut(1);
+                    let unmasked = receiver.remote.header.decrypt_in_place(
+                        &sample,
+                        &mut first[0],
+                        &mut rest[..4],
+                    );
+                    unmasked.unwrap();
+
+                    let (header, payload) = packet.split_at_mut(5);
+                    let opened = open.decrypt_in_place(258, header, payload).unwrap();
+                    assert!(opened.len() == len && opened.iter().all(|byte| *byte == 7));
+                }
+            }
+        }
     }
 
     fn store_a() -> Arc<CertStore> {
