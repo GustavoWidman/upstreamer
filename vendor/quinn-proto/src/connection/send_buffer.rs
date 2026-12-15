@@ -83,7 +83,8 @@ impl SendBuffer {
         debug_assert!(max_len >= 8 + 8);
         let mut encode_length = false;
 
-        if let Some(range) = self.retransmits.pop_min() {
+        if !self.retransmits.is_empty() {
+            let range = self.retransmits.pop_min().unwrap();
             // Retransmit sent data
 
             // When the offset is known, we know how many bytes are required to encode it.
@@ -148,15 +149,15 @@ impl SendBuffer {
             },
         };
         while let Some(segment) = self.unacked_segments.get(cursor.index) {
-            if offsets.start < cursor.offset + segment.len() as u64 {
+            let segment_len = segment.len() as u64;
+            if offsets.start < cursor.offset + segment_len {
                 self.cursor = cursor;
-                let segment = &self.unacked_segments[cursor.index];
                 let start = (offsets.start - cursor.offset) as usize;
                 let end = (offsets.end - cursor.offset) as usize;
 
                 return &segment[start..end.min(segment.len())];
             }
-            cursor.offset += segment.len() as u64;
+            cursor.offset += segment_len;
             cursor.index += 1;
         }
 
