@@ -38,8 +38,8 @@ from .tools import tool
 MIX_REPS = 3
 CALIBRATION_REPS = 3
 # Rungs a mix climb is expected to reach, and calibration's, for estimates.
-EXPECTED_RUNGS = 4.5
-EXPECTED_CALIBRATION_RUNGS = 8
+EXPECTED_RUNGS = 7
+EXPECTED_CALIBRATION_RUNGS = 13
 
 
 @dataclass(frozen=True)
@@ -407,5 +407,5 @@ def add_parsers(sub, prepare_upstreamer) -> None:
     sp = sub.add_parser("calibrate", help="the client's ceiling per path and protocol, written as ladders")
     common_args(sp, "calibration", CALIBRATION_REPS)
     sp.add_argument("--from", dest="start", type=float, default=ladder.GRID_BASE, help="first grid rate of the climb")
-    sp.add_argument("--steps", type=int, default=ladder.CALIBRATION_STEPS, help="doublings above --from at most")
+    sp.add_argument("--steps", type=int, default=ladder.CALIBRATION_STEPS, help="grid points above --from at most")
     sp.set_defaults(func=lambda a: cmd_calibrate(a, prepare_upstreamer))

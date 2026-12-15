@@ -15,14 +15,14 @@ from harness.tests.records import rung
 
 class Ladder(unittest.TestCase):
     def test_grid(self):
-        self.assertEqual(ladder.grid_floor(1000), 1000)
-        self.assertEqual(ladder.grid_floor(3999), 2000)
-        self.assertEqual(ladder.grid_floor(4000), 4000)
-        self.assertEqual(ladder.grid_floor(600), 500)
-        self.assertEqual(ladder.grid_climb(1500, 3), [1000, 2000, 4000, 8000])
+        for rate, floor in [(1000, 1000), (1499, 1000), (1500, 1500), (3999, 3000), (4000, 4000), (600, 500), (800, 750)]:
+            self.assertEqual(ladder.grid_point(ladder.grid_index(rate)), floor)
+        self.assertEqual(ladder.grid_climb(1500, 3), [1500, 2000, 3000, 4000])
 
-    def test_ladder_halves_down_from_the_top(self):
-        self.assertEqual(ladder.ladder_from_top(64000), [2000, 4000, 8000, 16000, 32000, 64000])
+    def test_a_ladder_is_the_ten_rates_up_to_its_top(self):
+        self.assertEqual(ladder.ladder_from_top(64000),
+                         [3000, 4000, 6000, 8000, 12000, 16000, 24000, 32000, 48000, 64000])
+        self.assertEqual(ladder.ladder_from_top(24000)[-3:], [12000, 16000, 24000])
         self.assertEqual(len(ladder.ladder_from_top(1000)), ladder.RUNGS)
 
     def test_client_ceiling_is_the_lowest_top_of_every_repetition(self):
@@ -37,7 +37,7 @@ class Ladder(unittest.TestCase):
     def test_entries_and_missing_cells(self):
         data = {"ladders": {}}
         ladder.put(data, "fleet", "lan", "h1", 8000, {"session": "s"})
-        self.assertEqual(ladder.rungs(data, "fleet", "lan", "h1"), [250, 500, 1000, 2000, 4000, 8000])
+        self.assertEqual(ladder.rungs(data, "fleet", "lan", "h1"), [375, 500, 750, 1000, 1500, 2000, 3000, 4000, 6000, 8000])
         self.assertEqual(ladder.missing(data, "fleet", ["lan", "inet"], ["h1", "h2"]),
                          [("lan", "h2"), ("inet", "h1"), ("inet", "h2")])
         self.assertIn("--paths lan,inet --protocols h2,h1", ladder.calibrate_command("fleet", [("lan", "h2"), ("inet", "h1")]))

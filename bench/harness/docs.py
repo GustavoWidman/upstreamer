@@ -100,8 +100,8 @@ def cells_section(summary: dict) -> list[str]:
              "held to the path instead: the requests of the sessions that started in the window must complete, "
              "the client waiting as long as the last of them could take, 40 round trips and its bytes at the "
              "path's loss-limited rate, and the request p99 may reach twice what the client measures against "
-             "its own sink there. That leaves the fixed rule to `lan`. The ladder doubles up to the highest "
-             "rate the client itself sustains against a sink "
+             "its own sink there. That leaves the fixed rule to `lan`. Each rung offers a third or a half more "
+             "than the one before, up to the highest rate the client itself sustains against a sink "
              "(`direct`); a server that sustains the top rung is shown as at least that rate.", "",
              "The first tables compare servers at equal offered load: only the rungs every server with a "
              "capacity sustained. Proxy CPU per request is the cgroup's CPU time over the requests completed "
