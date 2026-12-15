@@ -1,8 +1,8 @@
 use std::{
     cmp,
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     mem,
-    ops::{Bound, Index, IndexMut, Range},
+    ops::{Bound, Index, IndexMut, Range, RangeBounds},
 };
 
 use rand::{Rng, RngExt};
@@ -38,8 +38,9 @@ pub(super) struct PacketSpace {
     /// Number of packets in `sent_packets` with numbers above `largest_ack_eliciting_sent`
     pub(super) unacked_non_ack_eliciting_tail: u64,
     /// Transmitted but not acked
-    // We use a BTreeMap here so we can efficiently query by range on ACK and for loss detection
-    pub(super) sent_packets: BTreeMap<u64, SentPacket>,
+    // We keep these in a ring because packet numbers mostly increase by one, and query by range
+    // on ACK and for loss detection.
+    pub(super) sent_packets: SentPackets,
     /// Number of explicit congestion notification codepoints seen on incoming packets
     pub(super) ecn_counters: frame::EcnCounts,
     /// Recent ECN counters sent by the peer in ACK frames
@@ -84,7 +85,7 @@ impl PacketSpace {
             largest_acked_packet_sent: now,
             largest_ack_eliciting_sent: 0,
             unacked_non_ack_eliciting_tail: 0,
-            sent_packets: BTreeMap::new(),
+            sent_packets: SentPackets::default(),
             ecn_counters: frame::EcnCounts::ZERO,
             ecn_feedback: frame::EcnCounts::ZERO,
 
@@ -229,7 +230,7 @@ impl PacketSpace {
             self.unacked_non_ack_eliciting_tail = 0;
             self.largest_ack_eliciting_sent = number;
         } else if self.unacked_non_ack_eliciting_tail > MAX_UNACKED_NON_ACK_ELICTING_TAIL {
-            let oldest_after_ack_eliciting = *self
+            let oldest_after_ack_eliciting = self
                 .sent_packets
                 .range((
                     Bound::Excluded(self.largest_ack_eliciting_sent),
@@ -275,6 +276,139 @@ impl Index<SpaceId> for [PacketSpace; 3] {
 impl IndexMut<SpaceId> for [PacketSpace; 3] {
     fn index_mut(&mut self, space: SpaceId) -> &mut PacketSpace {
         &mut self.as_mut()[space as usize]
+    }
+}
+
+/// Packets that have been sent and not yet acknowledged or lost
+///
+/// Packet numbers grow by one at a time, so the entries are stored in blocks of a ring indexed by
+/// packet number. Blocks are released as their packets are acknowledged, so an empty set holds no
+/// allocation.
+#[derive(Debug, Default)]
+pub(super) struct SentPackets {
+    /// Packet numbers `first_block * BLOCK..` hold the entries of `blocks[0]`
+    first_block: u64,
+    blocks: VecDeque<Box<SentPacketBlock>>,
+}
+
+/// Entries per block in [`SentPackets`]
+const SENT_PACKET_BLOCK: usize = 32;
+
+#[derive(Debug)]
+struct SentPacketBlock {
+    entries: [Option<SentPacket>; SENT_PACKET_BLOCK],
+    live: usize,
+}
+
+impl SentPackets {
+    fn new_block() -> Box<SentPacketBlock> {
+        Box::new(SentPacketBlock {
+            entries: std::array::from_fn(|_| None),
+            live: 0,
+        })
+    }
+
+    pub(super) fn get(&self, number: &u64) -> Option<&SentPacket> {
+        let block = number / SENT_PACKET_BLOCK as u64;
+        let block_index = block.checked_sub(self.first_block)? as usize;
+        self.blocks.get(block_index)?.entries[(number % SENT_PACKET_BLOCK as u64) as usize].as_ref()
+    }
+
+    pub(super) fn insert(&mut self, number: u64, packet: SentPacket) {
+        let block_index = number / SENT_PACKET_BLOCK as u64;
+        if self.blocks.is_empty() {
+            self.first_block = block_index;
+            self.blocks.push_back(Self::new_block());
+        } else {
+            debug_assert!(block_index >= self.first_block);
+            let end_block = self.first_block + self.blocks.len() as u64;
+            for _ in end_block..=block_index {
+                self.blocks.push_back(Self::new_block());
+            }
+        }
+        let block = &mut self.blocks[(block_index - self.first_block) as usize];
+        let slot = &mut block.entries[(number % SENT_PACKET_BLOCK as u64) as usize];
+        debug_assert!(slot.is_none());
+        *slot = Some(packet);
+        block.live += 1;
+    }
+
+    pub(super) fn remove(&mut self, number: &u64) -> Option<SentPacket> {
+        let block = number / SENT_PACKET_BLOCK as u64;
+        let block_index = block.checked_sub(self.first_block)? as usize;
+        let block = self.blocks.get_mut(block_index)?;
+        let packet = block.entries[(number % SENT_PACKET_BLOCK as u64) as usize].take()?;
+        block.live -= 1;
+        while self.blocks.front().is_some_and(|block| block.live == 0) {
+            self.blocks.pop_front();
+            self.first_block += 1;
+        }
+        if self.blocks.is_empty() {
+            self.first_block = 0;
+        }
+        Some(packet)
+    }
+
+    pub(super) fn range<R: RangeBounds<u64>>(
+        &self,
+        range: R,
+    ) -> impl Iterator<Item = (u64, &SentPacket)> + '_ {
+        let base = self.first_block * SENT_PACKET_BLOCK as u64;
+        let len = self.blocks.len() * SENT_PACKET_BLOCK;
+        let start = match range.start_bound() {
+            Bound::Included(&number) if number > base => (number - base) as usize,
+            Bound::Excluded(&number) if number >= base => (number - base) as usize + 1,
+            _ => 0,
+        }
+        .min(len);
+        let end = match range.end_bound() {
+            Bound::Included(&number) if number >= base => (number - base) as usize + 1,
+            Bound::Excluded(&number) if number > base => (number - base) as usize,
+            Bound::Unbounded => len,
+            _ => 0,
+        }
+        .min(len);
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(move |(i, _)| {
+                start < end
+                    && (*i as u64) >= (start / SENT_PACKET_BLOCK) as u64
+                    && (*i as u64) <= ((end - 1) / SENT_PACKET_BLOCK) as u64
+            })
+            .flat_map(move |(i, block)| {
+                let block_offset = i * SENT_PACKET_BLOCK;
+                let lo = start.saturating_sub(block_offset);
+                let hi = end.saturating_sub(block_offset).min(SENT_PACKET_BLOCK);
+                let block_base = base + block_offset as u64;
+                block.entries[lo..hi]
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(j, entry)| {
+                        entry
+                            .as_ref()
+                            .map(|packet| (block_base + (lo + j) as u64, packet))
+                    })
+            })
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &SentPacket> {
+        self.blocks
+            .iter()
+            .flat_map(|block| block.entries.iter().filter_map(Option::as_ref))
+    }
+
+    pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut SentPacket> {
+        self.blocks
+            .iter_mut()
+            .flat_map(|block| block.entries.iter_mut().filter_map(Option::as_mut))
+    }
+
+    pub(super) fn into_values(self) -> impl Iterator<Item = SentPacket> {
+        self.blocks.into_iter().flat_map(|block| {
+            let SentPacketBlock { entries, .. } = *block;
+            entries.into_iter().flatten()
+        })
     }
 }
 
@@ -1110,6 +1244,74 @@ mod test {
         acks.insert_one(2, t3);
         acks.packet_received(t3, 2, true, &dedup);
         assert_eq!(acks.ack_delay(t3), Duration::from_millis(5));
+    }
+
+    #[test]
+    fn sent_packets_track_ranges_and_release_blocks() {
+        fn packet(number: u64) -> SentPacket {
+            SentPacket {
+                path_generation: 0,
+                time_sent: Instant::now(),
+                size: number as u16,
+                ack_eliciting: true,
+                largest_acked: None,
+                retransmits: ThinRetransmits::default(),
+                stream_frames: frame::StreamMetaVec::new(),
+            }
+        }
+
+        let mut sent = SentPackets::default();
+        for number in (0..100).filter(|number| number % 17 != 5) {
+            sent.insert(number, packet(number));
+        }
+        assert!(sent.get(&5).is_none());
+        assert_eq!(sent.get(&42).unwrap().size, 42);
+
+        let mut removed = Vec::new();
+        for number in (0..100).filter(|number| number % 2 == 0 && number % 17 != 5) {
+            let packet = sent.remove(&number).unwrap();
+            assert_eq!(packet.size, number as u16);
+            removed.push(number);
+        }
+        assert_eq!(
+            removed,
+            (0..100)
+                .filter(|number| number % 2 == 0 && number % 17 != 5)
+                .collect::<Vec<_>>()
+        );
+
+        let ranged: Vec<u64> = sent.range(10..50).map(|(number, _)| number).collect();
+        let expected: Vec<u64> = (10..50)
+            .filter(|number| number % 2 == 1 && number % 17 != 5)
+            .collect();
+        assert_eq!(ranged, expected);
+        assert_eq!(
+            sent.range(50..=70)
+                .map(|(number, _)| number)
+                .collect::<Vec<_>>(),
+            (50..=70)
+                .filter(|number| number % 2 == 1 && number % 17 != 5)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(sent.range(0..3).count(), 1);
+
+        let remaining: Vec<u64> = sent.range(..).map(|(number, _)| number).collect();
+        for number in remaining {
+            sent.remove(&number).unwrap();
+        }
+        assert!(sent.values().next().is_none());
+        assert_eq!(sent.range(..).count(), 0);
+        assert!(sent.blocks.is_empty());
+
+        sent.insert(1000, packet(1000));
+        sent.insert(1001, packet(1001));
+        assert_eq!(sent.get(&1000).unwrap().size, 1000);
+        assert_eq!(
+            sent.into_values()
+                .map(|packet| packet.size)
+                .collect::<Vec<_>>(),
+            vec![1000, 1001]
+        );
     }
 
     #[test]
