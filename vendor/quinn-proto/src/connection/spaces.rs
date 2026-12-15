@@ -267,13 +267,21 @@ impl PacketSpace {
 impl Index<SpaceId> for [PacketSpace; 3] {
     type Output = PacketSpace;
     fn index(&self, space: SpaceId) -> &PacketSpace {
-        &self.as_ref()[space as usize]
+        match space {
+            SpaceId::Initial => &self[0],
+            SpaceId::Handshake => &self[1],
+            SpaceId::Data => &self[2],
+        }
     }
 }
 
 impl IndexMut<SpaceId> for [PacketSpace; 3] {
     fn index_mut(&mut self, space: SpaceId) -> &mut PacketSpace {
-        &mut self.as_mut()[space as usize]
+        match space {
+            SpaceId::Initial => &mut self[0],
+            SpaceId::Handshake => &mut self[1],
+            SpaceId::Data => &mut self[2],
+        }
     }
 }
 
