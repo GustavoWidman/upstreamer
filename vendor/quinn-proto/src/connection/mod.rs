@@ -546,7 +546,7 @@ impl Connection {
                 segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
 
             // Is there data or a close message to send in this space?
-            let can_send = self.space_can_send(space_id, frame_space_1rtt);
+            let (can_send, pending_empty) = self.space_can_send(space_id, frame_space_1rtt);
             if can_send.is_empty() && (!close || self.spaces[space_id].crypto.is_none()) {
                 space_idx += 1;
                 continue;
@@ -703,7 +703,11 @@ impl Connection {
                         if space_id == SpaceId::Data {
                             let frame_space_1rtt =
                                 segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
-                            if self.space_can_send(space_id, frame_space_1rtt).is_empty() {
+                            if self
+                                .space_can_send(space_id, frame_space_1rtt)
+                                .0
+                                .is_empty()
+                            {
                                 break;
                             }
                         }
@@ -887,8 +891,14 @@ impl Connection {
                 }
             }
 
-            let sent =
-                self.populate_packet(now, space_id, buf, builder.max_size, builder.exact_number);
+            let sent = self.populate_packet(
+                now,
+                space_id,
+                buf,
+                builder.max_size,
+                builder.exact_number,
+                pending_empty,
+            );
 
             // ACK-only packets should only be sent when explicitly allowed. If we write them due to
             // any other reason, there is a bug which leads to one component announcing write
@@ -1086,21 +1096,23 @@ impl Connection {
         })
     }
 
-    /// Indicate what types of frames are ready to send for the given space
-    fn space_can_send(&self, space_id: SpaceId, frame_space_1rtt: usize) -> SendableFrames {
+    /// Indicate what types of frames are ready to send for the given space, and whether its
+    /// pending control-frame queues are empty
+    fn space_can_send(&self, space_id: SpaceId, frame_space_1rtt: usize) -> (SendableFrames, bool) {
         if self.spaces[space_id].crypto.is_none()
             && (space_id != SpaceId::Data
                 || self.zero_rtt_crypto.is_none()
                 || self.side.is_server())
         {
             // No keys available for this space
-            return SendableFrames::empty();
+            return (SendableFrames::empty(), true);
         }
-        let mut can_send = self.spaces[space_id].can_send(&self.streams);
+        let pending_empty = self.spaces[space_id].pending.is_empty(&self.streams);
+        let mut can_send = self.spaces[space_id].can_send(pending_empty);
         if space_id == SpaceId::Data {
             can_send.other |= self.can_send_1rtt(frame_space_1rtt);
         }
-        can_send
+        (can_send, pending_empty)
     }
 
     /// The delay to wait after sending an ACK before bundling the next one.
@@ -3198,6 +3210,7 @@ impl Connection {
         buf: &mut Vec<u8>,
         max_size: usize,
         pn: u64,
+        pending_empty: bool,
     ) -> SentFrames {
         let mut sent = SentFrames::default();
         let space = &mut self.spaces[space_id];
@@ -3207,7 +3220,7 @@ impl Connection {
         let pre_payload_len = buf.len();
 
         // HANDSHAKE_DONE
-        if !is_0rtt && mem::replace(&mut space.pending.handshake_done, false) {
+        if !is_0rtt && !pending_empty && mem::replace(&mut space.pending.handshake_done, false) {
             buf.write(frame::FrameType::HANDSHAKE_DONE);
             sent.retransmits.get_or_create().handshake_done = true;
             // This is just a u8 counter and the frame is typically just sent once
@@ -3245,7 +3258,7 @@ impl Connection {
         }
 
         // ACK_FREQUENCY
-        if mem::replace(&mut space.pending.ack_frequency, false) {
+        if !pending_empty && mem::replace(&mut space.pending.ack_frequency, false) {
             let sequence_number = self.ack_frequency.next_sequence_number();
 
             // Safe to unwrap because this is always provided when ACK frequency is enabled
@@ -3302,7 +3315,7 @@ impl Connection {
         }
 
         // CRYPTO
-        while buf.len() + frame::Crypto::SIZE_BOUND < max_size && !is_0rtt {
+        while !pending_empty && buf.len() + frame::Crypto::SIZE_BOUND < max_size && !is_0rtt {
             let mut frame = match space.pending.crypto.pop_front() {
                 Some(x) => x,
                 None => break,
@@ -3343,7 +3356,12 @@ impl Connection {
             }
         }
 
-        if space_id == SpaceId::Data {
+        if space_id == SpaceId::Data
+            && (!pending_empty
+                || space.pending.data_blocked
+                || !space.pending.max_stream_data.is_empty()
+                || !space.pending.stream_data_blocked.is_empty())
+        {
             self.streams.write_control_frames(
                 buf,
                 &mut space.pending,
@@ -3354,7 +3372,7 @@ impl Connection {
         }
 
         // NEW_CONNECTION_ID
-        while buf.len() + NewConnectionId::SIZE_BOUND < max_size {
+        while !pending_empty && buf.len() + NewConnectionId::SIZE_BOUND < max_size {
             let issued = match space.pending.new_cids.pop() {
                 Some(x) => x,
                 None => break,
@@ -3376,7 +3394,7 @@ impl Connection {
         }
 
         // RETIRE_CONNECTION_ID
-        while buf.len() + frame::RETIRE_CONNECTION_ID_SIZE_BOUND < max_size {
+        while !pending_empty && buf.len() + frame::RETIRE_CONNECTION_ID_SIZE_BOUND < max_size {
             let seq = match space.pending.retire_cids.pop() {
                 Some(x) => x,
                 None => break,
@@ -3406,7 +3424,10 @@ impl Connection {
         }
 
         // NEW_TOKEN
-        while let Some(remote_addr) = space.pending.new_tokens.pop() {
+        while !pending_empty {
+            let Some(remote_addr) = space.pending.new_tokens.pop() else {
+                break;
+            };
             debug_assert_eq!(space_id, SpaceId::Data);
             let ConnectionSide::Server { server_config } = &self.side else {
                 panic!("NEW_TOKEN frames should not be enqueued by clients");

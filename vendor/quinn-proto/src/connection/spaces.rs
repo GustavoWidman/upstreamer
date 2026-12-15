@@ -163,10 +163,9 @@ impl PacketSpace {
         x
     }
 
-    pub(super) fn can_send(&self, streams: &StreamsState) -> SendableFrames {
+    pub(super) fn can_send(&self, pending_empty: bool) -> SendableFrames {
         let acks = self.pending_acks.can_send();
-        let other =
-            !self.pending.is_empty(streams) || self.ping_pending || self.immediate_ack_pending;
+        let other = !pending_empty || self.ping_pending || self.immediate_ack_pending;
 
         SendableFrames { acks, other }
     }
