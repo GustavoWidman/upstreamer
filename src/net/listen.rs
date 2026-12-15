@@ -177,7 +177,7 @@ fn keepalive() -> TcpKeepalive {
 }
 
 #[cfg(target_os = "linux")]
-fn setsockopt_int(
+pub(super) fn setsockopt_int(
     sock: &socket2::Socket,
     level: libc::c_int,
     name: libc::c_int,
