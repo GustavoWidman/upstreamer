@@ -542,6 +542,9 @@ impl Connection {
         let mut pad_datagram_to_mtu = false;
         let mut congestion_blocked = false;
         let mut loss_timer_dirty = false;
+        // Pending frames are only drained while a transmit is built, so an empty queue stays
+        // empty until the next call.
+        let mut pending_empty_cache = [false; 3];
 
         // Iterate over all spaces and find data to send
         let mut space_idx = 0;
@@ -565,7 +568,10 @@ impl Connection {
             };
 
             // Is there data or a close message to send in this space?
-            let (can_send, pending_empty) = self.space_can_send(space_id, frame_space_1rtt);
+            let pending_empty = pending_empty_cache[space_id as usize]
+                || self.spaces[space_id].pending.is_empty(&self.streams);
+            pending_empty_cache[space_id as usize] |= pending_empty;
+            let can_send = self.space_can_send(space_id, frame_space_1rtt, pending_empty);
             if can_send.is_empty() && (!close || self.spaces[space_id].crypto.is_none()) {
                 space_idx += 1;
                 continue;
@@ -721,7 +727,10 @@ impl Connection {
                             let pn_len = PacketNumber::new(pn, largest_acked_1rtt).len();
                             let frame_space_1rtt = segment_size
                                 .saturating_sub(1 + dst_cid.len() + pn_len + tag_len_1rtt);
-                            if self.space_can_send(space_id, frame_space_1rtt).0.is_empty() {
+                            if self
+                                .space_can_send(space_id, frame_space_1rtt, pending_empty)
+                                .is_empty()
+                            {
                                 break;
                             }
                         }
@@ -1117,23 +1126,26 @@ impl Connection {
         })
     }
 
-    /// Indicate what types of frames are ready to send for the given space, and whether its
-    /// pending control-frame queues are empty
-    fn space_can_send(&self, space_id: SpaceId, frame_space_1rtt: usize) -> (SendableFrames, bool) {
+    /// Indicate what types of frames are ready to send for the given space
+    fn space_can_send(
+        &self,
+        space_id: SpaceId,
+        frame_space_1rtt: usize,
+        pending_empty: bool,
+    ) -> SendableFrames {
         if self.spaces[space_id].crypto.is_none()
             && (space_id != SpaceId::Data
                 || self.zero_rtt_crypto.is_none()
                 || self.side.is_server())
         {
             // No keys available for this space
-            return (SendableFrames::empty(), true);
+            return SendableFrames::empty();
         }
-        let pending_empty = self.spaces[space_id].pending.is_empty(&self.streams);
         let mut can_send = self.spaces[space_id].can_send(pending_empty);
         if space_id == SpaceId::Data {
             can_send.other |= self.can_send_1rtt(frame_space_1rtt);
         }
-        (can_send, pending_empty)
+        can_send
     }
 
     /// The delay to wait after sending an ACK before bundling the next one.
