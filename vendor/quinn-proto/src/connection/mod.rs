@@ -473,9 +473,10 @@ impl Connection {
         // Position in `buf` of the first byte of the current UDP datagram. When coalescing QUIC
         // packets, this can be earlier than the start of the current QUIC packet.
         let mut datagram_start = 0;
-        let mut segment_size = usize::from(self.path.current_mtu());
+        let current_mtu = self.path.current_mtu();
+        let mut segment_size = usize::from(current_mtu);
         // The peer's maximum UDP payload size can reduce the path MTU below our configured minimum.
-        let min_mtu = Ord::min(self.config.min_mtu, self.path.current_mtu());
+        let min_mtu = Ord::min(self.config.min_mtu, current_mtu);
 
         if let Some(challenge) = self.send_path_challenge(now, buf) {
             return Some(challenge);
@@ -534,6 +535,8 @@ impl Connection {
         };
         let tag_len_1rtt = crypto_params_1rtt.map_or(16, |(_, tag_len)| tag_len);
         let largest_acked_1rtt = self.spaces[SpaceId::Data].largest_acked_packet.unwrap_or(0);
+        let smoothed_rtt = self.path.rtt.get();
+        let congestion_window = self.path.congestion.window();
 
         let mut coalesce = true;
         let mut builder_storage: Option<PacketBuilder> = None;
@@ -593,10 +596,10 @@ impl Connection {
                 buf.len()
             };
 
-            let tag_len = if let Some(ref crypto) = self.spaces[space_id].crypto {
-                crypto.packet.local.tag_len()
-            } else if space_id == SpaceId::Data {
+            let tag_len = if space_id == SpaceId::Data {
                 tag_len_1rtt
+            } else if let Some(ref crypto) = self.spaces[space_id].crypto {
+                crypto.packet.local.tag_len()
             } else {
                 unreachable!("tried to send {:?} packet without keys", space_id)
             };
@@ -635,7 +638,7 @@ impl Connection {
                     debug_assert!(untracked_bytes <= segment_size as u64);
 
                     let bytes_to_send = segment_size as u64 + untracked_bytes;
-                    if self.path.in_flight.bytes + bytes_to_send >= self.path.congestion.window() {
+                    if self.path.in_flight.bytes + bytes_to_send >= congestion_window {
                         space_idx += 1;
                         congestion_blocked = true;
                         // We continue instead of breaking here in order to avoid
@@ -645,12 +648,11 @@ impl Connection {
                     }
 
                     // Check whether the next datagram is blocked by pacing
-                    let smoothed_rtt = self.path.rtt.get();
                     if let Some(delay) = self.path.pacing.delay(
                         smoothed_rtt,
                         bytes_to_send,
-                        self.path.current_mtu(),
-                        self.path.congestion.window(),
+                        current_mtu,
+                        congestion_window,
                         now,
                     ) {
                         self.timers.set(Timer::Pacing, delay);
@@ -3323,20 +3325,18 @@ impl Connection {
         }
 
         // PATH_CHALLENGE
-        if space_id == SpaceId::Data
-            && self.path.challenge.is_some()
-            && buf.len() + 9 < max_size
-        {
+        if space_id == SpaceId::Data && buf.len() + 9 < max_size {
             // Transmit challenges with every outgoing frame on an unvalidated path
-            let token = self.path.challenge.unwrap();
-            // But only send a packet solely for that purpose at most once
-            self.path.challenge_pending = false;
-            sent.non_retransmits = true;
-            sent.requires_padding = true;
-            trace!("PATH_CHALLENGE {:08x}", token);
-            buf.write(frame::FrameType::PATH_CHALLENGE);
-            buf.write(token);
-            self.stats.frame_tx.path_challenge += 1;
+            if let Some(token) = self.path.challenge {
+                // But only send a packet solely for that purpose at most once
+                self.path.challenge_pending = false;
+                sent.non_retransmits = true;
+                sent.requires_padding = true;
+                trace!("PATH_CHALLENGE {:08x}", token);
+                buf.write(frame::FrameType::PATH_CHALLENGE);
+                buf.write(token);
+                self.stats.frame_tx.path_challenge += 1;
+            }
         }
 
         // PATH_RESPONSE
@@ -3467,10 +3467,7 @@ impl Connection {
         }
 
         // NEW_TOKEN
-        while !pending_empty {
-            let Some(remote_addr) = space.pending.new_tokens.pop() else {
-                break;
-            };
+        while let Some(remote_addr) = space.pending.new_tokens.pop() {
             debug_assert_eq!(space_id, SpaceId::Data);
             let ConnectionSide::Server { server_config } = &self.side else {
                 panic!("NEW_TOKEN frames should not be enqueued by clients");
