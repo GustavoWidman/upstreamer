@@ -94,6 +94,7 @@ pkgs.runCommand "upstreamer.profdata"
     load 300000 -c16 -m8 --sni=localhost https://127.0.0.1:18443/bytes/1024
     load 1300000 -c16 -m8 --sni=localhost https://127.0.0.1:18444/small.html
     load 160000 -c16 -m8 --sni=localhost --alpn-list=h3 https://127.0.0.1:18443/bytes/1024
+    load 5000 -c16 --sni=localhost --alpn-list=h3 https://127.0.0.1:18443/bytes/1048576
 
     kill -TERM $proxy
     wait $proxy
