@@ -32,6 +32,7 @@ impl PacketBuilder {
     ///
     /// Marks the connection drained and returns `None` if the confidentiality limit would be
     /// violated, or an Initial token leaves insufficient space for frames.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         now: Instant,
         space_id: SpaceId,
@@ -40,6 +41,7 @@ impl PacketBuilder {
         buffer_capacity: usize,
         datagram_start: usize,
         ack_eliciting: bool,
+        crypto_params: Option<(usize, usize)>,
         conn: &mut Connection,
     ) -> Option<Self> {
         let version = conn.version;
@@ -128,7 +130,9 @@ impl PacketBuilder {
             buffer[partial_encode.start] ^= FIXED_BIT;
         }
 
-        let (sample_size, tag_len) = if let Some(ref crypto) = space.crypto {
+        let (sample_size, tag_len) = if let Some(params) = crypto_params {
+            params
+        } else if let Some(ref crypto) = space.crypto {
             (
                 crypto.header.local.sample_size(),
                 crypto.packet.local.tag_len(),
@@ -282,7 +286,7 @@ impl PacketBuilder {
             "Mismatching crypto tag len"
         );
 
-        buffer.resize(buffer.len() + packet_crypto.tag_len(), 0);
+        buffer.resize(buffer.len() + self.tag_len, 0);
         let encode_start = self.partial_encode.start;
         let packet_buf = &mut buffer[encode_start..];
         self.partial_encode.finish(

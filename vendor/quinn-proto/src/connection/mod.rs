@@ -519,6 +519,21 @@ impl Connection {
         // allowed to write more than `segment_size`. Therefore the maximum capacity is tracked
         // separately.
         let mut buf_capacity = 0;
+        // These do not change while a transmit is built.
+        let dst_cid = self.rem_cids.active();
+        let crypto_params_1rtt = match (
+            &self.spaces[SpaceId::Data].crypto,
+            &self.zero_rtt_crypto,
+        ) {
+            (Some(crypto), _) => Some((
+                crypto.header.local.sample_size(),
+                crypto.packet.local.tag_len(),
+            )),
+            (None, Some(crypto)) => Some((crypto.header.sample_size(), crypto.packet.tag_len())),
+            (None, None) => None,
+        };
+        let tag_len_1rtt = crypto_params_1rtt.map_or(16, |(_, tag_len)| tag_len);
+        let largest_acked_1rtt = self.spaces[SpaceId::Data].largest_acked_packet.unwrap_or(0);
 
         let mut coalesce = true;
         let mut builder_storage: Option<PacketBuilder> = None;
@@ -542,8 +557,12 @@ impl Connection {
             // don't account for coalesced packets potentially occupying space because frames can
             // always spill into the next datagram.
             let pn = self.packet_number_filter.peek(&self.spaces[SpaceId::Data]);
-            let frame_space_1rtt =
-                segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
+            let frame_space_1rtt = if space_id == SpaceId::Data {
+                let pn_len = PacketNumber::new(pn, largest_acked_1rtt).len();
+                segment_size.saturating_sub(1 + dst_cid.len() + pn_len + tag_len_1rtt)
+            } else {
+                0
+            };
 
             // Is there data or a close message to send in this space?
             let (can_send, pending_empty) = self.space_can_send(space_id, frame_space_1rtt);
@@ -571,9 +590,7 @@ impl Connection {
             let tag_len = if let Some(ref crypto) = self.spaces[space_id].crypto {
                 crypto.packet.local.tag_len()
             } else if space_id == SpaceId::Data {
-                self.zero_rtt_crypto.as_ref().expect(
-                    "sending packets in the application data space requires known 0-RTT or 1-RTT keys",
-                ).packet.tag_len()
+                tag_len_1rtt
             } else {
                 unreachable!("tried to send {:?} packet without keys", space_id)
             };
@@ -701,13 +718,10 @@ impl Connection {
                         // that time we haven't determined whether we're going to coalesce with the
                         // first datagram or potentially pad it to `min_mtu`.
                         if space_id == SpaceId::Data {
-                            let frame_space_1rtt =
-                                segment_size.saturating_sub(self.predict_1rtt_overhead(Some(pn)));
-                            if self
-                                .space_can_send(space_id, frame_space_1rtt)
-                                .0
-                                .is_empty()
-                            {
+                            let pn_len = PacketNumber::new(pn, largest_acked_1rtt).len();
+                            let frame_space_1rtt = segment_size
+                                .saturating_sub(1 + dst_cid.len() + pn_len + tag_len_1rtt);
+                            if self.space_can_send(space_id, frame_space_1rtt).0.is_empty() {
                                 break;
                             }
                         }
@@ -783,11 +797,16 @@ impl Connection {
             let builder = builder_storage.insert(PacketBuilder::new(
                 now,
                 space_id,
-                self.rem_cids.active(),
+                dst_cid,
                 buf,
                 buf_capacity,
                 datagram_start,
                 ack_eliciting,
+                if space_id == SpaceId::Data {
+                    crypto_params_1rtt
+                } else {
+                    None
+                },
                 self,
             )?);
             coalesce = coalesce && !builder.short_header;
@@ -984,6 +1003,7 @@ impl Connection {
                 buf_capacity,
                 0,
                 true,
+                None,
                 self,
             )?;
 
@@ -1071,6 +1091,7 @@ impl Connection {
             buf_capacity,
             0,
             false,
+            None,
             self,
         )?;
         trace!("validating previous path with PATH_CHALLENGE {:08x}", token);
