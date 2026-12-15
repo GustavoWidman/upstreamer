@@ -33,15 +33,16 @@ quinn-udp = { version = "0.5.16", default-features = false }
 
 # TLS: rustls on aws-lc-rs; certificates from PEM files, a self-signed stand-in per name
 # while a pair is missing.
-rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs", "prefer-post-quantum"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws_lc_rs", "ring", "prefer-post-quantum"] }
 rustls-pki-types = { version = "1.16", features = ["std"] }
 aws-lc-rs = "1.19"
 # aws-lc's SHA-256 and SHA-384 states, which the TLS 1.3 key schedule keeps as HMAC keys
 # (src/tls/hkdf.rs), and `CRYPTO_set_mem_functions` (src/main.rs). The same aws-lc build
 # aws-lc-rs links.
 aws-lc-sys = { version = "0.47", default-features = false }
-# The record layer's AEAD (src/tls/record.rs): ring seals and opens AES-GCM with VAES and
-# VPCLMULQDQ on 256-bit registers where the CPU has them, which aws-lc does only with AVX-512.
+# The AEAD of the record layer (src/tls/record.rs) and, through rustls's ring provider, of QUIC
+# packets: ring seals and opens AES-GCM with VAES and VPCLMULQDQ on 256-bit registers where the
+# CPU has them, which aws-lc does only with AVX-512.
 ring = { version = "0.17.14", default-features = false }
 # Wipes buffers that held key material.
 zeroize = "1.9"

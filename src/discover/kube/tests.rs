@@ -1066,7 +1066,7 @@ mod tls {
         let (client_cert_pem, client_key_pem) = leaf(&issuer, ExtendedKeyUsagePurpose::ClientAuth);
 
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let builder = rustls::ServerConfig::builder_with_provider(provider)
+        let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()
             .unwrap();
         let builder = if require_client_auth {
@@ -1076,9 +1076,12 @@ mod tls {
                     .filter_map(Result::ok),
             );
             builder.with_client_cert_verifier(
-                rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
-                    .build()
-                    .unwrap(),
+                rustls::server::WebPkiClientVerifier::builder_with_provider(
+                    Arc::new(roots),
+                    provider,
+                )
+                .build()
+                .unwrap(),
             )
         } else {
             builder.with_no_client_auth()
