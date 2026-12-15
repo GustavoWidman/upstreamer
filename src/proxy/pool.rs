@@ -26,9 +26,13 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
 /// How long a resolved origin name is used before it is resolved again.
 const NAME_TTL: Duration = Duration::from_secs(30);
+/// How long after a dial found every local port taken the next one is tried. Such a dial has
+/// searched the whole range, some 2 ms of CPU.
+const NO_PORT_RETRY: Duration = Duration::from_millis(250);
 
 pub(crate) struct Pools {
     origins: RefCell<Origins>,
@@ -60,13 +64,59 @@ struct Slot {
     local: Rc<OriginLocal>,
 }
 
-/// This core's counters of one origin.
+impl Slot {
+    /// Pops the newest idle connection that is still usable; closes the dead ones above it.
+    fn newest(&mut self) -> Option<Idle> {
+        while let Some(conn) = self.idle.pop() {
+            if !conn.io.hung_up_or_readable() {
+                return Some(conn);
+            }
+        }
+        None
+    }
+}
+
+/// This core's state of one origin.
 #[derive(Debug, Default)]
 pub(crate) struct OriginLocal {
     /// Checked-out connections of pool targets: requests in flight on this core.
     pub in_flight: Cell<u32>,
     /// Consecutive failed attempts on this core (passive health).
     pub fails: Cell<u8>,
+    /// This core's connections to the origin, idle or not.
+    open: Cell<u32>,
+    /// Until when a dial is not worth trying: the last one found no free local port.
+    no_port_until: Cell<Option<Instant>>,
+    /// Requests waiting for a connection because there is no port for another.
+    waiting: Cell<u32>,
+    /// Wakes one of them for each connection checked in.
+    returned: Notify,
+}
+
+/// Held by a connection; counts it as open until it is closed.
+#[derive(Debug)]
+pub(crate) struct Open(Rc<OriginLocal>);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.open.set(self.0.open.get() - 1);
+    }
+}
+
+/// Held by a request that waits for a connection.
+struct Waiting<'a>(&'a OriginLocal);
+
+impl<'a> Waiting<'a> {
+    fn new(local: &'a OriginLocal) -> Waiting<'a> {
+        local.waiting.set(local.waiting.get() + 1);
+        Waiting(local)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.set(self.0.waiting.get() - 1);
+    }
 }
 
 /// Held by a checked-out connection of a pool target; counts it in flight until it is checked
@@ -129,11 +179,55 @@ impl Pools {
     ) -> Option<Box<UpstreamConn>> {
         let _ = origin;
         let mut slot = self.slot(id, epoch)?;
-        while let Some(conn) = slot.idle.pop() {
-            if !conn.io.hung_up_or_readable() {
+        // The idle connections are those a waiting request was woken for.
+        if slot.local.waiting.get() > 0 {
+            return None;
+        }
+        slot.newest()
+    }
+
+    /// Counts a new connection to `id`. `None` for another epoch.
+    pub fn open(&self, id: OriginId, epoch: Epoch) -> Option<Open> {
+        let local = self.local(id, epoch)?;
+        local.open.set(local.open.get() + 1);
+        Some(Open(local))
+    }
+
+    /// Records that a dial to `id` found no local port, and says whether to wait for a
+    /// connection instead. Without one open on this core none can be returned, and the dial
+    /// has failed: the same error says that the host has no address to dial from.
+    pub fn found_no_port(&self, id: OriginId, epoch: Epoch) -> bool {
+        let Some(local) = self.local(id, epoch).filter(|local| local.open.get() > 0) else {
+            return false;
+        };
+        local
+            .no_port_until
+            .set(Some(Instant::now() + NO_PORT_RETRY));
+        true
+    }
+
+    /// Whether the last dial to `id` found no local port, as far as this core knows.
+    pub fn out_of_ports(&self, id: OriginId, epoch: Epoch) -> bool {
+        self.local(id, epoch)
+            .is_some_and(|local| local.no_port_until.get().is_some())
+    }
+
+    /// While dials to `id` find no local port, waits for a connection to be checked in, the
+    /// longest-waiting request first. `None` once a dial is worth trying.
+    pub async fn returned(&self, id: OriginId, epoch: Epoch) -> Option<Box<UpstreamConn>> {
+        let local = &*self.local(id, epoch)?;
+        let _waiting = Waiting::new(local);
+        while let Some(until) = local.no_port_until.get()
+            && Instant::now() < until
+        {
+            let woken = tokio::time::timeout_at(until.into(), local.returned.notified()).await;
+            if woken.is_ok()
+                && let Some(conn) = self.slot(id, epoch)?.newest()
+            {
                 return Some(conn);
             }
         }
+        local.no_port_until.set(None);
         None
     }
 
@@ -142,11 +236,15 @@ impl Pools {
     /// busy guard.
     pub fn checkin(&self, mut conn: Box<UpstreamConn>) {
         conn.busy = None;
+        conn.reused = true;
         let Some(mut slot) = self.slot(conn.origin, conn.epoch) else {
             return;
         };
         conn.idle_since = self.now.get();
         slot.idle.push(conn);
+        if slot.local.waiting.get() > 0 {
+            slot.local.returned.notify_one();
+        }
     }
 
     /// The guard a pool target's connection carries while checked out: counts one request in
@@ -367,6 +465,8 @@ mod tests {
                 epoch: table.epoch,
                 busy: None,
                 idle_since: Instant::now(),
+                reused: false,
+                open: None,
                 watch: Deadline::default(),
             });
             (conn, remote)
@@ -436,6 +536,64 @@ mod tests {
                 assert_eq!(std::io::Read::read(remote, &mut [0; 1]).unwrap(), 0);
             }
             assert!(!pools.shed());
+        });
+    }
+
+    #[test]
+    fn without_a_free_port_requests_get_returned_connections_in_their_order() {
+        block_on(async {
+            let peer = Peer::new();
+            let up = table(&mut Registry::new(1), &[peer.addr]);
+            let (origin, id, epoch) = (up.origin(OriginId(0)), OriginId(0), up.epoch);
+            let pools = Pools::default();
+            assert!(
+                !pools.found_no_port(id, epoch),
+                "no connection can be returned"
+            );
+            let (mut conn, _remote) = peer.connect(&up, 0).await;
+            conn.open = pools.open(id, epoch);
+            assert!(pools.found_no_port(id, epoch));
+            assert!(pools.out_of_ports(id, epoch));
+
+            let served = RefCell::new(Vec::new());
+            let request = async |name| {
+                let conn = pools.returned(id, epoch).await.expect("a connection");
+                served.borrow_mut().push(name);
+                tokio::task::yield_now().await;
+                pools.checkin(conn);
+            };
+            let holder = async {
+                tokio::task::yield_now().await;
+                pools.checkin(conn);
+                assert!(
+                    pools.checkout(origin, id, epoch).is_none(),
+                    "it belongs to a request that waits"
+                );
+            };
+            tokio::join!(
+                request("first"),
+                request("second"),
+                request("third"),
+                holder
+            );
+            assert_eq!(*served.borrow(), ["first", "second", "third"]);
+            assert!(pools.checkout(origin, id, epoch).is_some());
+        });
+    }
+
+    #[test]
+    fn a_request_that_waits_for_a_port_dials_again_after_a_while() {
+        block_on(async {
+            let peer = Peer::new();
+            let up = table(&mut Registry::new(1), &[peer.addr]);
+            let (id, epoch) = (OriginId(0), up.epoch);
+            let pools = Pools::default();
+            let _open = pools.open(id, epoch);
+            assert!(pools.found_no_port(id, epoch));
+            let waited = Instant::now();
+            assert!(pools.returned(id, epoch).await.is_none());
+            assert!(waited.elapsed() >= NO_PORT_RETRY - Duration::from_millis(1));
+            assert!(!pools.out_of_ports(id, epoch));
         });
     }
 

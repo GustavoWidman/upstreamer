@@ -28,6 +28,11 @@ pub(crate) struct UpstreamConn {
     /// `Some` while a pool target's request holds the connection.
     pub busy: Option<super::pool::Busy>,
     pub idle_since: Instant,
+    /// Whether it has carried a request: its origin may have closed it meanwhile, so a
+    /// request that fails on it may go again on another.
+    pub reused: bool,
+    /// Counts it among its core's connections to the origin.
+    pub open: Option<super::pool::Open>,
     /// Response-header timeout, then tunnel idle timeout.
     pub watch: Deadline,
 }
