@@ -284,7 +284,6 @@ fn discovered(source: &SourceSpec, addr: SocketAddr) -> (OriginSpec, Arc<str>) {
                     verify: k.verify,
                 }),
                 idle: k.idle,
-                max_idle_per_core: crate::plan::compile::MAX_IDLE_PER_CORE,
                 probe: k.probe.clone(),
             },
             Arc::from(&*k.label),
