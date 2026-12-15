@@ -144,6 +144,17 @@ in
     with subtest("a WebSocket upgrade is proxied both ways"):
         client.succeed(f"python3 ${./websocket.py} wss://${host}/ws {ca}")
 
+    with subtest("more requests at once than local ports to the backend are all answered"):
+        ports = server.succeed("sysctl -n net.ipv4.ip_local_port_range").strip()
+        server.succeed("sysctl -w net.ipv4.ip_local_port_range='40000 40031'")
+        codes = client.succeed(
+            "curl -s --http1.1 --parallel --parallel-immediate --parallel-max 200 --max-time 30"
+            f" --cacert {ca} -o /dev/null -w '%{{http_code}}\\n' '{url}/[1-200]?wait=0.2'"
+            " | sort | uniq -c"
+        )
+        server.succeed(f"sysctl -w net.ipv4.ip_local_port_range='{ports}'")
+        assert codes.split() == ["200", "200"], codes
+
     with subtest("a config switch reloads the proxy without failing a request"):
         client.fail(f"curl -sf --cacert {ca} {url}/extra | grep -x extra")
         pid = unit("MainPID")
