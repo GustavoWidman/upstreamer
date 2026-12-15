@@ -88,10 +88,8 @@ impl Cubic {
     fn minimum_window(&self) -> u64 {
         2 * self.current_mtu
     }
-}
 
-impl Controller for Cubic {
-    fn on_ack(
+    fn on_ack_packet(
         &mut self,
         now: Instant,
         sent: Instant,
@@ -161,6 +159,48 @@ impl Controller for Cubic {
                 self.window += self.current_mtu;
                 self.cubic_state.cwnd_inc = 0;
             }
+        }
+    }
+}
+
+impl Controller for Cubic {
+    #[allow(unused_variables)]
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.on_ack_packet(now, sent, bytes, app_limited, rtt);
+    }
+
+    fn on_acks(
+        &mut self,
+        now: Instant,
+        acks: &[(Instant, u64)],
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        if app_limited {
+            return;
+        }
+        if self.recovery_start_time.is_none() && self.window < self.ssthresh {
+            if let Some(total) = acks
+                .iter()
+                .try_fold(0u64, |sum, &(_, bytes)| sum.checked_add(bytes))
+            {
+                if let Some(window) = self.window.checked_add(total) {
+                    if window < self.ssthresh {
+                        self.window = window;
+                        return;
+                    }
+                }
+            }
+        }
+        for &(sent, bytes) in acks {
+            self.on_ack_packet(now, sent, bytes, app_limited, rtt);
         }
     }
 
@@ -317,5 +357,51 @@ mod tests {
         cubic.on_ack(later, later, BASE_DATAGRAM_SIZE, false, &rtt);
 
         assert_eq!(cubic.window, window + BASE_DATAGRAM_SIZE);
+    }
+
+    #[test]
+    fn batch_ack_matches_single_packet_acks() {
+        fn assert_same(a: &Cubic, b: &Cubic) {
+            assert_eq!(a.window, b.window);
+            assert_eq!(a.ssthresh, b.ssthresh);
+            assert_eq!(a.recovery_start_time, b.recovery_start_time);
+            assert_eq!(a.cubic_state.w_max.to_bits(), b.cubic_state.w_max.to_bits());
+            assert_eq!(a.cubic_state.k.to_bits(), b.cubic_state.k.to_bits());
+            assert_eq!(a.cubic_state.cwnd_inc, b.cubic_state.cwnd_inc);
+        }
+
+        let start = Instant::now();
+        let rtt = RttEstimator::new(Duration::from_millis(25));
+        let config = Arc::new(CubicConfig::default());
+        let mut single = Cubic::new(config.clone(), start, BASE_DATAGRAM_SIZE as u16);
+        let mut batched = single.clone();
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed >> 33
+        };
+        let mut now = start;
+
+        for step in 0..500u32 {
+            now += Duration::from_micros(100 + next() % 2000);
+            if step % 37 == 11 {
+                let sent = now - Duration::from_millis(5);
+                single.on_congestion_event(now, sent, step % 5 == 0, 0);
+                batched.on_congestion_event(now, sent, step % 5 == 0, 0);
+            }
+            let count = 1 + (next() % 80) as usize;
+            let mut batch = Vec::with_capacity(count);
+            for _ in 0..count {
+                let sent = now - Duration::from_micros((next() % 20000) as u64);
+                let bytes = 1 + next() % 1472;
+                batch.push((sent, bytes));
+            }
+            let app_limited = next() % 10 == 0;
+            for &(sent, bytes) in &batch {
+                single.on_ack(now, sent, bytes, app_limited, &rtt);
+            }
+            batched.on_acks(now, &batch, app_limited, &rtt);
+            assert_same(&single, &batched);
+        }
     }
 }

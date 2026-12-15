@@ -1503,6 +1503,10 @@ impl Connection {
         }
 
         let mut ack_eliciting_acked = false;
+        let app_limited = self.app_limited;
+        let mut acked = [(now, 0u64); 64];
+        let mut acked_len = 0;
+        let mut stream_ack: Option<frame::StreamMeta> = None;
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
                 if let Some(acked) = info.largest_acked {
@@ -1518,6 +1522,15 @@ impl Connection {
                 // Notify MTU discovery that a packet was acked, because it might be an MTU probe
                 let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
                 if mtu_updated {
+                    if acked_len != 0 {
+                        self.path.congestion.on_acks(
+                            now,
+                            &acked[..acked_len],
+                            app_limited,
+                            &self.path.rtt,
+                        );
+                        acked_len = 0;
+                    }
                     self.path
                         .congestion
                         .on_mtu_update(self.path.mtud.current_mtu());
@@ -1526,8 +1539,56 @@ impl Connection {
                 // Notify ack frequency that a packet was acked, because it might contain an ACK_FREQUENCY frame
                 self.ack_frequency.on_acked(packet);
 
-                self.on_packet_acked(now, info);
+                self.remove_in_flight(&info);
+                if info.ack_eliciting && self.path.challenge.is_none() {
+                    acked[acked_len] = (info.time_sent, info.size.into());
+                    acked_len += 1;
+                    if acked_len == acked.len() {
+                        self.path.congestion.on_acks(
+                            now,
+                            &acked,
+                            app_limited,
+                            &self.path.rtt,
+                        );
+                        acked_len = 0;
+                    }
+                }
+
+                // Update state for confirmed delivery of frames
+                if let Some(retransmits) = info.retransmits.get() {
+                    for (id, _) in retransmits.reset_stream.iter() {
+                        if let Some(pending) = stream_ack.take() {
+                            self.streams.received_ack_of(pending);
+                        }
+                        self.streams.reset_acked(*id);
+                    }
+                }
+                for frame in info.stream_frames {
+                    match &mut stream_ack {
+                        Some(pending)
+                            if pending.id == frame.id
+                                && pending.offsets.end == frame.offsets.start =>
+                        {
+                            pending.offsets.end = frame.offsets.end;
+                            pending.fin |= frame.fin;
+                        }
+                        _ => {
+                            if let Some(pending) = stream_ack.take() {
+                                self.streams.received_ack_of(pending);
+                            }
+                            stream_ack = Some(frame);
+                        }
+                    }
+                }
             }
+        }
+        if let Some(pending) = stream_ack {
+            self.streams.received_ack_of(pending);
+        }
+        if acked_len != 0 {
+            self.path
+                .congestion
+                .on_acks(now, &acked[..acked_len], app_limited, &self.path.rtt);
         }
 
         self.path.congestion.on_end_acks(

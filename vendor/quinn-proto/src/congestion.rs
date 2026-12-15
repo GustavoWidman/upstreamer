@@ -34,6 +34,22 @@ pub trait Controller: Send + Sync {
     ) {
     }
 
+    /// Several packets were confirmed delivered by one ACK frame, in packet number order
+    ///
+    /// The default forwards each packet to [`on_ack`](Self::on_ack).
+    #[allow(unused_variables)]
+    fn on_acks(
+        &mut self,
+        now: Instant,
+        acks: &[(Instant, u64)],
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        for &(sent, bytes) in acks {
+            self.on_ack(now, sent, bytes, app_limited, rtt);
+        }
+    }
+
     /// Packets are acked in batches, all with the same `now` argument. This indicates one of those batches has completed.
     #[allow(unused_variables)]
     fn on_end_acks(
