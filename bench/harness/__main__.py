@@ -24,7 +24,7 @@ import sys
 import time
 from pathlib import Path
 
-from . import client, counts, docs, full, mix, netcheck, report, upstreamer
+from . import charts, client, counts, docs, full, mix, netcheck, report, upstreamer
 from . import topology as t
 from .network import LOOPBACK, PATHS, open_network, path_profile
 from .loadgen import h2load_flags as loadgen_flags
@@ -135,6 +135,9 @@ def cmd_report(a: argparse.Namespace) -> None:
         loopback = json.loads(a.loopback_summary.read_text()) if a.loopback_summary else None
         a.markdown.write_text(docs.page(summary, a.repo, loopback))
         print(f"wrote {a.markdown}")
+    if a.charts:
+        for f in charts.write(summary, a.charts):
+            print(f"wrote {f}")
 
 
 def cmd_refresh(a: argparse.Namespace) -> None:
@@ -380,6 +383,7 @@ def main() -> None:
     sp = sub.add_parser("report", help="summarize stored results")
     sp.add_argument("--label", default=None)
     sp.add_argument("--markdown", type=Path, help="also write the benchmarks page (docs/benchmarks.md) to this file")
+    sp.add_argument("--charts", type=Path, help="also write the lan micro-scenarios as SVG charts to this directory")
     sp.add_argument("--summary", type=Path, help="build the page from this summary JSON instead of the stored results")
     sp.add_argument("--loopback-summary", type=Path, help="a loopback run's summary JSON, shown as a historical section")
     sp.set_defaults(func=cmd_report)

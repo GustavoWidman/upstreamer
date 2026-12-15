@@ -32,7 +32,7 @@ Results go to `--out` (default `$BENCH_OUT`, else `./bench-results`).
 | `nix run .#bench -- calibrate --profile fleet` | Measures bench/client's own ceiling against its sink on each mix cell and writes the cell's ladder to `bench/ladders.json`: see [Mix cells](#mix-cells). |
 | `nix run .#bench -- mix --profile fleet` | Every server climbs every mix cell's ladder, three interleaved repetitions. |
 | `nix run .#bench -- full --plan` | The whole benchmark in one command: netcheck, calibration where a ladder is missing, the mix cells, the micro-scenarios on `lan` and idle-tls. `--plan` prints the runs and their time; `--deadline 06:30` starts nothing that could end later. See [The full run](#the-full-run). |
-| `nix run .#bench -- report --label full --markdown docs/benchmarks.md` | Writes the benchmarks page from a run's results. |
+| `nix run .#bench -- report --label full --markdown docs/benchmarks.md --charts docs/img` | Writes the benchmarks page and the readme's charts from a run's results. |
 
 `--scenarios` takes `all`, `core` (the scenarios without proxy features),
 `features` (the feature scenarios and `h1-hdr`, their keyed reference), or a
@@ -565,9 +565,11 @@ On the bench host:
 
     nix run .#bench -- full --plan
     nix run .#bench -- full --deadline 06:30
-    nix run .#bench -- report --label full --markdown docs/benchmarks.md
+    nix run .#bench -- report --label full --markdown docs/benchmarks.md --charts docs/img
 
-`report --markdown` writes the benchmarks page; `--summary FILE` builds it from
+`report --charts DIR` draws the `lan` micro-scenarios as SVG bars, one panel per
+scenario and one file per page theme (`benchmarks-light.svg`,
+`benchmarks-dark.svg`). `report --markdown` writes the benchmarks page; `--summary FILE` builds it from
 a stored summary JSON, and `--loopback-summary FILE` adds an earlier loopback
 run's closed-loop tables as a historical section.
 
