@@ -10,11 +10,12 @@ against its sink at calibration's first rung, the path's own (client.py); a clim
 takes its first rung's.
 
 Repetitions are interleaved: the repetition loop runs outside the path, protocol and server
-loops, and the server order rotates by one each repetition. Before each climb the quiet gate
-waits for the host to settle; a climb holding a run the host or the network disturbed, or that
-failed, is run again at the end, up to `retries` more times, and every attempt stays in the
-session's mix.jsonl. A climb that completed cleanly in an earlier session with the same label
-and results directory is not run again, so an interrupted session resumes where it stopped.
+loops, and the server order rotates by one each repetition. Before each climb the harness waits
+for the host to be quiet and for the ports that an earlier server's closed connections hold; a
+climb holding a run the host or the network disturbed, or that failed, is run again at the end,
+up to `retries` more times, and every attempt stays in the session's mix.jsonl. A climb that
+completed cleanly in an earlier session with the same label and results directory is not run
+again, so an interrupted session resumes where it stopped.
 """
 
 import itertools
@@ -28,7 +29,7 @@ from pathlib import Path
 from . import client, ladder, upstreamer
 from . import topology as t
 from .network import open_network, path_profile
-from .runner import QUIET_WAIT_MAX_S, Origin, Runner, RunSpec, Session, now, pin_harness, rotate, wait_quiet
+from .runner import QUIET_WAIT_MAX_S, Origin, Runner, RunSpec, Session, now, pin_harness, rotate, settle
 from .scenarios import lookup
 from .schedule import Gate, climb_s
 from .servers import registry
@@ -179,7 +180,7 @@ def run_climb(st: Settings, net, runner: Runner, c: Climb, attempt: int, sink) -
                    slo_p99_ms=c.slo_p99_ms)
         for i, rate in enumerate(c.rates):
             rec = client.run_one(ctx, c.protocol, rate, c.rep)
-            rec.update(base, rung=i)
+            rec.update(base, rung=i, ports_held=net.ports_held("proxy", (t.ORIGIN_PORT, t.ORIGIN_PORT2)))
             if client.delayed(net.profile) and not ctx["slo_p99_ms"]:
                 ctx["slo_p99_ms"] = rec.get("slo_p99_ms")
             write(rec)
@@ -225,7 +226,7 @@ def run_climbs(st: Settings, climbs: list[Climb], gate: Gate) -> tuple[list[dict
                         need = c.worst_s()
                         if not gate.allows(need):
                             break
-                        runner.quiet = wait_quiet(st.profile, st.progress, gate.quiet_wait(need, st.quiet_wait_s))
+                        runner.quiet = settle(net, st.profile, st.progress, gate.quiet_wait(need, st.quiet_wait_s))
                         if not gate.allows(need):
                             break
                         recs = run_climb(st, net, runner, c, attempt, sink)

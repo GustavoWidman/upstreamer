@@ -39,6 +39,11 @@ PROXY_IDLE_MAX = 0.10
 PROXY_FOREIGN_MAX = 0.10
 PROXY_STEAL_MAX = 0.05
 QUIET_WAIT_MAX_S = 3600
+# A run starts once at most this many of the proxy's ports are held by connections an earlier
+# run closed, of the 28,232 Linux hands out by default.
+PORTS_HELD_MAX = 500
+# Linux frees the port of a closed connection after 60 s.
+PORTS_WAIT_MAX_S = 75
 # Flags that say the host, not the server, moved the number: such runs are
 # invalid and re-queued at the end of the matrix.
 NOISE = frozenset({"foreign_load", "steal"})
@@ -236,6 +241,27 @@ def wait_quiet(profile: t.Profile, progress=print, max_wait_s: float = QUIET_WAI
             progress(f"host busy ({busy:.1f} cores of foreign work); waiting for quiet")
             announced = True
         time.sleep(8)
+
+
+def wait_ports(net: Network, progress=print, max_wait_s: float = PORTS_WAIT_MAX_S) -> dict:
+    """Block until the proxy's ports are free of the connections an earlier run closed. Every
+    server reaches the origin from one address, so a server that closed many connections leaves
+    the next one few ports or none, and its requests fail with EADDRNOTAVAIL."""
+    origin = (t.ORIGIN_PORT, t.ORIGIN_PORT2)
+    start = time.monotonic()
+    before = held = net.ports_held("proxy", origin)
+    if held > PORTS_HELD_MAX:
+        progress(f"closed connections still hold {held} ports; waiting for them")
+    while held > PORTS_HELD_MAX and time.monotonic() - start < max_wait_s:
+        time.sleep(1)
+        held = net.ports_held("proxy", origin)
+    return {"ports_held_before": before, "ports_held": held, "ports_waited_s": time.monotonic() - start}
+
+
+def settle(net: Network, profile: t.Profile, progress, max_wait_s: float) -> dict:
+    """Block until nothing an earlier run or another process did can move the next run."""
+    ports = wait_ports(net, progress, min(PORTS_WAIT_MAX_S, max_wait_s))
+    return ports | wait_quiet(profile, progress, max(0.0, max_wait_s - ports["ports_waited_s"]))
 
 
 @dataclass
@@ -700,7 +726,7 @@ def matrix(
                     if gate and not gate.allows(need):
                         progress(f"deadline: {sc.name} {server.name} rep{rep} and the runs after it do not fit")
                         break
-                    runner.quiet = wait_quiet(profile, progress, gate.quiet_wait(need, quiet_wait_s) if gate else quiet_wait_s)
+                    runner.quiet = settle(net, profile, progress, gate.quiet_wait(need, quiet_wait_s) if gate else quiet_wait_s)
                     if gate and not gate.allows(need):
                         break
                     rec = runner.run(RunSpec(server, sc, profile, mode, rate, rep, warmup_s, duration_s))

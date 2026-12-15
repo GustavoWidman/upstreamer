@@ -7,7 +7,7 @@ from pathlib import Path
 from harness import ladder
 from harness import client
 from harness.client import disturbed, sustained
-from harness.network import path_profile
+from harness.network import path_profile, time_wait
 from harness.report import capacity_index, rung_sustained
 from harness.schedule import Gate, climb_s, parse_deadline
 from harness.tests.records import rung
@@ -195,6 +195,19 @@ class Paths(unittest.TestCase):
         for bad in ("loopback:gro=on", "inet:rtt=5", "inet:gro=yes", "inet:wire=on", "nowhere"):
             with self.assertRaises(SystemExit, msg=bad):
                 path_profile(bad)
+
+    def test_held_ports_are_the_closed_connections_to_the_origin(self):
+        tcp = """\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100480A:4BF3 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1
+   1: 0100480A:8000 0200480A:46A0 06 00000000:00000000 03:000016F4 00000000     0        0 0 3
+   2: 0100480A:8001 0200480A:46A1 06 00000000:00000000 03:000016F4 00000000     0        0 0 3
+   3: 0100480A:8002 0200480A:46A0 01 00000000:00000000 00:00000000 00000000  1000        0 2 1
+   4: 0100470A:4BF3 0200470A:46A0 06 00000000:00000000 03:000016F4 00000000     0        0 0 3
+   5: 0100470A:4BF3 0200470A:9C40 06 00000000:00000000 03:000016F4 00000000     0        0 0 3
+"""
+        self.assertEqual(time_wait(tcp.splitlines(), (18080, 18081)), 3)
+        self.assertEqual(time_wait(tcp.splitlines(), (18081,)), 1)
 
 
 if __name__ == "__main__":

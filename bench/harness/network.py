@@ -230,6 +230,15 @@ def softnet_dropped() -> int:
     return total
 
 
+def time_wait(tcp, ports) -> int:
+    """The connections to a remote port of `ports` in TIME_WAIT, of the lines of a
+    /proc/PID/net/tcp or tcp6. The third column is the remote address, the fourth the state,
+    in hex."""
+    suffixes = tuple(f":{port:04X}" for port in ports)
+    rows = (line.split(maxsplit=4) for line in tcp)
+    return sum(row[3] == "06" and row[2].endswith(suffixes) for row in rows)
+
+
 class Network:
     """The loopback network: every role uses 127.0.0.1 in the host's own namespaces, and
     commands run as they are."""
@@ -274,6 +283,15 @@ class Network:
                         if time.monotonic() > deadline:
                             raise RuntimeError(f"port {port} is still in use")
                         time.sleep(0.2)
+
+    def ports_held(self, role: str, ports) -> int:
+        """Local ports of `role`'s namespace that closed connections to `ports` still hold."""
+        proc = Path(f"/proc/{self.pid(role) or 'self'}/net")
+        return sum(time_wait((proc / table).read_text().splitlines(), ports) for table in ("tcp", "tcp6"))
+
+    def pid(self, role: str) -> int | None:
+        """A process in `role`'s namespace; None for the harness's own."""
+        return None
 
     def counters(self) -> dict | None:
         return None
