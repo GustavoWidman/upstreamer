@@ -98,7 +98,7 @@ def comparison_section(summary: dict, profile: str = "fleet") -> list[str]:
                            for s, v in cell["servers"].items() if s != "direct" and v["capacity_rate"]}
                 loads.append(_compared(f"{PROTOCOL_NAMES[protocol]}, {PATH_NAMES[path]}", results))
     single = []
-    for name, title in charts.SCENARIOS:
+    for name, title in (("h1", "http/1.1 without tls"), *charts.SCENARIOS):
         g = groups.get(name)
         if g:
             memory = name == "idle-tls"
@@ -368,6 +368,12 @@ def method_section() -> list[str]:
             "QPACK uses no dynamic table, so HTTP/3 headers are larger than a browser's for every server.",
             "- **TLS resumption** at 40% helps servers that issue and accept tickets, as their deployments "
             "would; a server configured without tickets pays full handshakes.",
+            "- **Ports to the origin.** Every proxy has one address to reach the origin's one address from, so it has "
+            "28,232 local ports, and one whose connection closed stays taken for a minute. sozu opens an origin "
+            "connection for each client connection. In the page loads over HTTP/1.1 it runs out of ports, marks the "
+            "origin as down and fails requests, so its number there is that limit and not its speed.",
+            "- **h2o in `h3`.** Its cores are idle about 95% of the time there: each of the 256 requests in flight "
+            "takes about 25 ms. The page loads over HTTP/3 show what it does when many connections come and go.",
             "- **The client's ceiling.** The ladder stops at the highest rate the client sustains against its "
             "own sink, measured through the proxy's namespace. How late the client sends also depends on how a server "
             "paces its responses, so it can fall behind below that rate. Either way the capacity is a lower bound.",

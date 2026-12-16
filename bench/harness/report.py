@@ -34,15 +34,12 @@ def load(root: Path, sessions: list[str] | None = None, label: str | None = None
     return records
 
 
-def load_sessions(root: Path, label: str | None = None) -> list[dict]:
-    """When, where and with which tools each session that holds results ran, oldest first."""
-    sessions = []
-    for path in sorted((root / "sessions").glob("*/session.json")):
-        session = json.loads(path.read_text())
-        kept = any(f.exists() and f.stat().st_size for f in (path.with_name("results.jsonl"), path.with_name("mix.jsonl")))
-        if kept and (label is None or session.get("label") == label):
-            sessions.append({k: session.get(k) for k in ("id", "started", "bench_git", "host", "tools")})
-    return sessions
+def load_sessions(root: Path, records: list[dict]) -> list[dict]:
+    """When, where and with which tools the sessions of `records` ran, oldest first."""
+    ids = sorted({r["session"] for r in records if r.get("session")})
+    files = [root / "sessions" / i / "session.json" for i in ids]
+    sessions = [json.loads(f.read_text()) for f in files if f.exists()]
+    return [{k: s.get(k) for k in ("id", "started", "bench_git", "host", "tools")} for s in sessions]
 
 
 @dataclass
