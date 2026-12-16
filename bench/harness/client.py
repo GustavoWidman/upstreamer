@@ -74,6 +74,8 @@ SLO_P99_MS = 1000
 # On a path with delay or loss, the latency limit is this many times the request p99 of the
 # client against its own sink on the cell, and never under SLO_P99_MS.
 SLO_FLOOR_FACTOR = 2
+# On a path with delay or loss, the client may lag its schedule by this share of a round trip.
+LAG_RTT_SHARE = 1 / 20
 # The trace's largest response: bench/client/inputs.json caps every type at 4 MiB. A delayed
 # path's drain allows a session at most this many bytes beyond the base drain.
 DRAIN_BYTES_MAX = 4 * 2**20
@@ -111,6 +113,15 @@ def slo_p99_ms(path, floor_p99_ms: float | None) -> float:
     if not delayed(path) or floor_p99_ms is None:
         return SLO_P99_MS
     return max(SLO_P99_MS, SLO_FLOOR_FACTOR * floor_p99_ms)
+
+
+def lag_limit_us(path, base_us: int) -> int:
+    """The send lag p99 above which the client fell behind its schedule, in µs: `base_us`, and on
+    a delayed path at least a twentieth of its round trip, since a request there takes one or
+    more."""
+    if not delayed(path):
+        return base_us
+    return max(base_us, int(LAG_RTT_SHARE * path.rtt_ms * 1e3))
 
 
 def drain_s(path, sessions, window_end_s: float, base_s: float) -> float:
@@ -326,8 +337,9 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
     host = net.origin_host if not server.launches else net.server_host
     out = run_dir / f"result-{tag}.json"
     try:
-        rc, cpu_total = replay(net, profile.loadgen, trace, host, t.TLS_PORT, a.warmup, drain, a.lag_limit_us, a.stall_us,
-                               out, run_dir / f"client-{tag}.log", mark)
+        rc, cpu_total = replay(net, profile.loadgen, trace, host, t.TLS_PORT, a.warmup, drain,
+                               lag_limit_us(path, a.lag_limit_us), a.stall_us, out, run_dir / f"client-{tag}.log",
+                               mark)
     finally:
         if memory:
             memory.stop()
@@ -527,7 +539,7 @@ def add_parser(sub, prepare_upstreamer) -> None:
     sp.add_argument("--warmup", type=float, default=2, help="seconds of sessions before the window, not measured")
     sp.add_argument("--drain", type=float, default=10, help="seconds the client waits for sessions still running at the end")
     sp.add_argument("--lag-limit-us", type=int, default=1000,
-                    help="send lag p99 above which a run is flagged loadgen_lagged")
+                    help="send lag p99 above which a run is flagged loadgen_lagged; on a path with delay at least a twentieth of its round trip")
     sp.add_argument("--stall-us", type=int, default=0,
                     help="have the client list task polls and wake-ups this many us long or late (0: off)")
     sp.add_argument("--reps", type=int, default=1)
