@@ -84,10 +84,11 @@ def prepare_upstreamer(servers: list, a: argparse.Namespace) -> None:
 
 
 def write_report(root: Path, label: str | None) -> dict:
-    summary = report.summarize(report.load(root, label=label))
-    summary["mix"] = report.summarize_mix(report.load_mix(root, label=label))
+    records, mix_records = report.load(root, label=label), report.load_mix(root, label=label)
+    summary = report.summarize(records)
+    summary["mix"] = report.summarize_mix(mix_records)
     summary["inputs"] = report.mix_inputs(root, label)
-    summary["sessions"] = report.load_sessions(root, label)
+    summary["sessions"] = report.load_sessions(root, records + mix_records)
     name = f"summary-{label}" if label else "summary"
     md, js = report.write(root, summary, name)
     print(f"wrote {md} and {js}")
