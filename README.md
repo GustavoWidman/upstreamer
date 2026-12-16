@@ -23,22 +23,38 @@ a feature no step names is absent from the compiled plan. a config with one orig
 
 ## how fast
 
-upstreamer 0.10.0 against nginx, haproxy, caddy, envoy, traefik, h2o, apache httpd, lighttpd, sozu and ferron, measured with `nix run .#bench` on an i9-13900K running nixos. the proxy gets two cores, like the machines it runs on in production, and the origin and the load generator get cores of their own. every server presents the same certificate and runs the settings its vendor documents, and every proxy forwards to the same origin. each cell is the median of five interleaved runs, in requests per second except the last row.
+upstreamer against nginx, haproxy, caddy, envoy, traefik, h2o, apache httpd, lighttpd, sozu and ferron, measured with `nix run .#bench` on an i9-13900K running nixos. the proxy gets two cores, like the machines it runs on in production, and the origin and the load generator get cores of their own. every server presents the same certificate and runs the settings its vendor documents, and every proxy forwards to the same origin. upstreamer is built from commit `d0f20f2d`, which is newer than release 0.10.1.
+
+the first test loads pages. simulated browsers connect, fetch a page's worth of files of mixed sizes and leave. the load goes up in steps until the server fails requests, falls behind or gets slow. the bar is the highest load it sustained.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/page-load-dark.svg">
+  <img alt="bar charts of the page requests per second each server sustained, for http/1.1, http/2 and http/3, on the same network and 40 ms away. upstreamer is first in five of the six, and h2o is ahead of it over http/2 from 40 ms away, where both are lower bounds." src="docs/img/page-load-light.svg">
+</picture>
+
+≥ means the test client reached its own limit first, so the server can do at least that much. over http/2 from 40 ms away that happened with both h2o and upstreamer, so that panel has no winner.
+
+the second test repeats one kind of request as fast as the server answers it.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/benchmarks-dark.svg">
+  <img alt="bar charts of every server's requests per second in eight tests and its memory for 10,000 idle connections. upstreamer is first in all nine." src="docs/img/benchmarks-light.svg">
+</picture>
 
 | what | upstreamer | best of the rest | difference |
 |---|--:|--:|--:|
-| http/1.1 | 226,588 | 203,980 (nginx) | +11.1% |
-| http/1.1 over tls | 214,248 | 178,499 (sozu) | +20.0% |
-| http/2 | 365,027 | 273,944 (h2o) | +33.2% |
-| http/3 | 274,684 | 189,473 (nginx) | +45.0% |
-| static file, http/2 | 1,734,910 | 1,423,325 (h2o) | +21.9% |
-| a new tls connection per request | 23,942 | 18,694 (h2o) | +28.1% |
-| 1 MiB responses, http/1.1 over tls | 4,820 | 4,527 (h2o) | +6.5% |
-| 1 MiB responses, http/3 | 2,392 | 3,648 (nginx) | -34.4% |
-| 1 MiB uploads, http/1.1 over tls | 5,703 | 4,503 (h2o) | +26.7% |
-| memory for 10,000 idle tls connections | 66.4 MiB | 64.7 MiB (h2o) | 2.7% more memory |
+| http/1.1 | 420,270 | 353,052 (nginx) | +19% |
+| http/1.1 over tls | 386,125 | 278,268 (sozu) | +39% |
+| http/2 | 664,121 | 388,624 (h2o) | +71% |
+| http/3 | 501,118 | 361,468 (nginx) | +39% |
+| static file, http/2 | ≥ 1,793,277 | 1,577,410 (h2o) | at least +14% |
+| a new tls connection per request | 30,919 | 21,857 (h2o) | +41% |
+| 1 MiB uploads, http/1.1 over tls | 8,191 | 5,348 (sozu) | +53% |
+| 1 MiB responses, http/1.1 over tls | 8,270 | 5,703 (sozu) | +45% |
+| 1 MiB responses, http/3 | 4,424 | 3,585 (nginx) | +23% |
+| memory for 10,000 idle tls connections | 19.7 MiB | 67.0 MiB (h2o) | 71% less |
 
-it loses two rows. a 1 MiB response over http/3 costs upstreamer 628 µs of cpu and nginx 415. 10,000 idle tls connections take 1.7 MiB more in upstreamer than in h2o. [docs/benchmarks.md](docs/benchmarks.md) has every server's numbers with their latency and cpu per request, the same run on four cores, and how to run it yourself.
+each number is the median of three runs, in requests per second except the last row. two bars say less about the server than they seem to. sozu opens an origin connection for every client connection, so it runs out of local ports in the page loads. h2o sits about 95% idle in the http/3 test and does much better with http/3 pages. [docs/benchmarks.md](docs/benchmarks.md) has every server's numbers with their latency, cpu and memory, the machine and the versions, and how to run it yourself.
 
 ## nixos
 
