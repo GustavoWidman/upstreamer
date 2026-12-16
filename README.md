@@ -23,7 +23,7 @@ a feature no step names is absent from the compiled plan. a config with one orig
 
 ## how fast
 
-upstreamer against nginx, haproxy, caddy, envoy, traefik, h2o, apache httpd, lighttpd, sozu and ferron, measured with `nix run .#bench` on an i9-13900K running nixos. the proxy gets two cores, like the machines it runs on in production, and the origin and the load generator get cores of their own. every server presents the same certificate and runs the settings its vendor documents, and every proxy forwards to the same origin. upstreamer is built from commit `d0f20f2d`, which is newer than release 0.10.1.
+upstreamer against nginx, haproxy, caddy, envoy, traefik, h2o, apache httpd, lighttpd, sozu and ferron, measured with `nix run .#bench` on an i9-13900K running nixos. the proxy gets two cores, like the machines it runs on in production, and the origin and the load generator get cores of their own. every server presents the same certificate and runs the settings its vendor documents, and every proxy forwards to the same origin. upstreamer is built from commit `d0f20f2d`, which has the same proxy code as release 0.11.0.
 
 the first test loads pages. simulated browsers connect, fetch a page's worth of files of mixed sizes and leave. the load goes up in steps until the server fails requests, falls behind or gets slow. the bar is the highest load it sustained.
 
