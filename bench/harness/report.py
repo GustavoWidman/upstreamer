@@ -457,7 +457,7 @@ def mix_inputs(root: Path, label: str | None = None) -> dict | None:
     return None
 
 
-def _rate(r: float) -> str:
+def rate_label(r: float) -> str:
     return f"{r / 1000:g}k" if r >= 1000 else f"{r:g}"
 
 
@@ -472,8 +472,8 @@ def _cell(st: dict | None, fmt: str, scale: float = 1.0) -> str:
 
 def capacity_text(v: dict, ladder: list[float]) -> str:
     if v["capacity_index"] < 0:
-        return f"< {_rate(ladder[0])}"
-    rate = _rate(v["capacity_rate"])
+        return f"< {rate_label(ladder[0])}"
+    rate = rate_label(v["capacity_rate"])
     return f"≥ {rate} (ladder top)" if v["censored"] else rate
 
 
@@ -491,7 +491,7 @@ def mix_markdown(cells: list[dict], level: str = "##") -> list[str]:
         ladder = c["rungs"]
         where = c["profile"] + f" / {c['path']} path"
         lines += [f"{level} {c['cell']} / {where}", ""]
-        lines.append(f"Ladder: {', '.join(_rate(r) for r in ladder)} req/s. Medians over repetitions, range in brackets.")
+        lines.append(f"Ladder: {', '.join(rate_label(r) for r in ladder)} req/s. Medians over repetitions, range in brackets.")
         if c.get("delayed"):
             limits = c.get("slo_p99_ms") or [SLO_P99_MS]
             lines.append(f"A rung is sustained with request p99 up to {' or '.join(f'{x:,.0f}' for x in limits)} ms: twice "
@@ -503,7 +503,7 @@ def mix_markdown(cells: list[dict], level: str = "##") -> list[str]:
         if eq:
             for title, key, fmt, scale in MIX_TABLES:
                 lines += [f"{level}# {title} at equal offered load", ""]
-                lines.append("| server | " + " | ".join(f"{_rate(ladder[i])}/s" for i in eq) + " |")
+                lines.append("| server | " + " | ".join(f"{rate_label(ladder[i])}/s" for i in eq) + " |")
                 lines.append("|---|" + "---:|" * len(eq))
                 for s in names:
                     rungs = c["servers"][s]["rungs"]
@@ -519,13 +519,13 @@ def mix_markdown(cells: list[dict], level: str = "##") -> list[str]:
                   "|---|---:|---|---:|---:|"]
         for s in names:
             v = c["servers"][s]
-            per = ", ".join("-" if x is None else _rate(x) for x in v["capacity_per_rep"])
+            per = ", ".join("-" if x is None else rate_label(x) for x in v["capacity_per_rep"])
             lines.append(f"| {s} | {capacity_text(v, ladder)} | {per} | {v['reps']} | {v['disturbed_climbs']} |")
         for s in c["no_clean_climb"]:
             lines.append(f"| {s} | no clean climb | | 0 | |")
         lines.append("")
         lines += [f"{level}# Memory against load: peak cgroup memory / PSS (MiB)", ""]
-        lines.append("| server | " + " | ".join(f"{_rate(r)}/s" for r in ladder) + " |")
+        lines.append("| server | " + " | ".join(f"{rate_label(r)}/s" for r in ladder) + " |")
         lines.append("|---|" + "---:|" * len(ladder))
         for s in names:
             rungs = c["servers"][s]["rungs"]

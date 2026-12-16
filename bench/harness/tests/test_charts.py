@@ -2,11 +2,18 @@ import unittest
 import xml.etree.ElementTree as ET
 
 from harness import charts
+from harness.report import summarize_mix
+from harness.tests.records import climb
 
 
 def group(scenario, medians, path="lan", fallback=()):
     servers = {s: {"median": v, "fallback": "loadgen_bound" if s in fallback else None} for s, v in medians.items()}
     return {"mode": "closed", "profile": "fleet", "path": path, "scenario": scenario, "servers": servers}
+
+
+def drawn(panels):
+    svg = ET.fromstring(charts.figure(panels, "dark"))
+    return [t.text for t in svg.iter("{http://www.w3.org/2000/svg}text")]
 
 
 class Charts(unittest.TestCase):
@@ -21,10 +28,15 @@ class Charts(unittest.TestCase):
 
     def test_figure_is_xml_and_draws_the_path_asked_for(self):
         summary = {"groups": [group("h3", {"upstreamer": 3e5, "nginx": 2e5}), group("h2-tls", {"caddy": 4e4}, path="loopback")]}
-        svg = ET.fromstring(charts.figure(summary, "lan", "fleet", "dark"))
-        texts = [t.text for t in svg.iter("{http://www.w3.org/2000/svg}text")]
+        texts = drawn(charts.micro_panels(summary, "lan", "fleet"))
         self.assertIn("http/3", texts)
         self.assertNotIn("caddy", texts)
+
+    def test_capacities_show_the_ladders_bounds(self):
+        recs = climb("upstreamer", 0, 6, "u") + climb("nginx", 0, 3, "n") + climb("sozu", 0, 0, "s") + climb("direct", 0, 6, "d")
+        (panel,) = charts.mix_panels({"mix": summarize_mix(recs)}, "fleet")
+        self.assertEqual([(s, t) for s, _, t in panel[2]], [("upstreamer", "≥32k"), ("nginx", "4k"), ("sozu", "<1k")])
+        self.assertIn("http/1.1, same network", drawn([panel]))
 
 
 if __name__ == "__main__":

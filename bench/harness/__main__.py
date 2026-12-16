@@ -383,7 +383,7 @@ def main() -> None:
     sp = sub.add_parser("report", help="summarize stored results")
     sp.add_argument("--label", default=None)
     sp.add_argument("--markdown", type=Path, help="also write the benchmarks page (docs/benchmarks.md) to this file")
-    sp.add_argument("--charts", type=Path, help="also write the lan micro-scenarios as SVG charts to this directory")
+    sp.add_argument("--charts", type=Path, help="also draw the lan micro-scenarios and the mix cells' capacities as SVG charts in this directory")
     sp.add_argument("--summary", type=Path, help="build the page from this summary JSON instead of the stored results")
     sp.add_argument("--loopback-summary", type=Path, help="a loopback run's summary JSON, shown as a historical section")
     sp.set_defaults(func=cmd_report)
