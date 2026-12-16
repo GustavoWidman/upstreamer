@@ -461,6 +461,10 @@ class Namespaces(Network):
             {"role": "client", "argv": [ip, "route", "add", "default", "via", ADDRESSES["proxy", EDGE]]},
             {"role": "origin", "argv": [ip, "route", "add", "default", "via", ADDRESSES["proxy", BACK]]},
             {"role": "proxy", "write": "/proc/sys/net/ipv4/ip_forward", "value": "1"},
+            # A port whose connection closed over a second ago takes a new one, as the kernel
+            # allows by default on loopback alone. oha connects from one address, and a server
+            # that lets the client close first would use up its ports within seconds.
+            {"role": "client", "write": "/proc/sys/net/ipv4/tcp_tw_reuse", "value": "1"},
         ]
         if p.netem:
             netem = ["netem", "limit", str(NETEM_LIMIT)]
