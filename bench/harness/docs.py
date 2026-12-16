@@ -1,24 +1,53 @@
 """docs/benchmarks.md from a run's summary (`bench report --markdown PATH`).
 
-The page covers the paths and why each one, the request mix and its sources, the mix cells
-(proxy CPU and latency at equal offered load, capacity, memory against load), the
-micro-scenarios on `lan`, and the method and what it favours. Every number comes from the
-summary; the prose around them is fixed here. A loopback summary from an earlier run, if given,
-adds its closed-loop tables as a historical section.
+The page opens with the charts (charts.py) and upstreamer against the best other server of each
+test, then says how the numbers are made: the machine, the versions, the paths and why each one,
+the request mix and its sources. Every server's numbers follow, and last what the method favours.
+Every number comes from the summary; the prose around them is fixed here. A loopback summary from
+an earlier run, if given, adds its closed-loop tables as a historical section.
 """
 
 import json
+from datetime import datetime
 from pathlib import Path
 
-from . import report
+from . import charts, report
+from . import topology as t
 from .network import PATHS
+from .scenarios import SCENARIOS
+from .servers import registry
 
 PROTOCOL_NAMES = {"h1": "HTTP/1.1 over TLS", "h2": "HTTP/2", "h3": "HTTP/3"}
+PATH_NAMES = {"lan": "same network", "inet": "40 ms away", "inet-tail": "80 ms away, 0.2% loss"}
 TYPE_ORDER = ("html", "css", "font", "js", "image")
+OWN = "upstreamer"
+# The load tools of the version table, with what each drives.
+LOAD_TOOLS = (
+    ("client", "page loads (`bench/client`)"),
+    ("wrk", "HTTP/1.1"),
+    ("h2load", "HTTP/2 and HTTP/3"),
+    ("oha", "full handshakes"),
+)
 
 
 def _kib(b: float) -> str:
     return f"{b / 1024:.2f}".rstrip("0").rstrip(".")
+
+
+def _table(head: list[str], align: str, rows: list[list[str]]) -> list[str]:
+    """A Markdown table; `align` has an l or an r per column."""
+    rule = "|" + "|".join("---" if a == "l" else "--:" for a in align) + "|"
+    return ["| " + " | ".join(head) + " |", rule, *("| " + " | ".join(r) + " |" for r in rows), ""]
+
+
+def _bold(server: str) -> str:
+    return f"**{server}**" if server == OWN else server
+
+
+def _sentence(title: str) -> str:
+    """A chart's lowercase title as the page writes it."""
+    title = title.replace("http/", "HTTP/").replace("tls", "TLS")
+    return title[0].upper() + title[1:]
 
 
 def mix_inputs(summary: dict, repo: Path) -> dict | None:
@@ -28,6 +57,107 @@ def mix_inputs(summary: dict, repo: Path) -> dict | None:
         return summary["inputs"]
     f = repo / "bench" / "client" / "inputs.json"
     return json.loads(f.read_text()) if f.exists() else None
+
+
+def _figure(name: str, alt: str) -> list[str]:
+    return ["<picture>",
+            f'  <source media="(prefers-color-scheme: dark)" srcset="img/{name}-dark.svg">',
+            f'  <img alt="{alt}" src="img/{name}-light.svg">',
+            "</picture>", ""]
+
+
+# A result to compare: (value, shown as, whether it is a lower bound).
+Result = tuple[float, str, bool]
+
+
+def _compared(title: str, results: dict[str, Result], less: bool = False) -> list[str] | None:
+    """A row of the comparison: upstreamer, the best other server and the difference, which is a
+    bound itself when one of the two numbers is, and unknown when both are."""
+    others = {s: r for s, r in results.items() if s != OWN}
+    if OWN not in results or not others:
+        return None
+    own = results[OWN]
+    name, best = min(others.items(), key=lambda kv: kv[1][0] if less else -kv[1][0])
+    if own[2] and best[2]:
+        diff = "unknown"
+    else:
+        diff = ("at least " if own[2] else "at most " if best[2] else "") + f"{100 * (own[0] / best[0] - 1):+.0f}%"
+    return [title, own[1], f"{best[1]} ({name})", diff]
+
+
+def comparison_section(summary: dict, profile: str = "fleet") -> list[str]:
+    cells = {(c["path"], c["protocol"]): c for c in summary.get("mix", []) if c["profile"] == profile}
+    groups = {g["scenario"]: g for g in summary.get("groups", [])
+              if g["mode"] == "closed" and g.get("path") == "lan" and g["profile"] == profile}
+    loads = []
+    for path, _ in charts.PATHS:
+        for protocol in PROTOCOL_NAMES:
+            cell = cells.get((path, protocol))
+            if cell:
+                results = {s: (v["capacity_rate"], ("≥ " if v["censored"] else "") + f"{v['capacity_rate']:,.0f}", v["censored"])
+                           for s, v in cell["servers"].items() if s != "direct" and v["capacity_rate"]}
+                loads.append(_compared(f"{PROTOCOL_NAMES[protocol]}, {PATH_NAMES[path]}", results))
+    single = []
+    for name, title in charts.SCENARIOS:
+        g = groups.get(name)
+        if g:
+            memory = name == "idle-tls"
+            results = {}
+            for s, v in g["servers"].items():
+                if s != "direct" and v.get("median") is not None:
+                    bound = v.get("fallback") == "loadgen_bound"
+                    text = f"{v['median'] / 2**20:,.1f} MiB" if memory else ("≥ " if bound else "") + f"{v['median']:,.0f}"
+                    results[s] = (v["median"], text, bound)
+            single.append(_compared(_sentence(title), results, less=memory))
+    loads, single = [r for r in loads if r], [r for r in single if r]
+    lines = []
+    if loads:
+        lines += ["## Page loads", "",
+                  "Simulated browsers open connections, load a page's worth of mixed files and leave. The offered load "
+                  "rises in steps until the server fails more than one request in 10,000, completes less than 95% of "
+                  "them or gets slow. The number is the highest load it sustained, in requests per second.", "",
+                  *_figure("page-load", "the highest page-load rate each server sustained, per protocol, on the same network and 40 ms away"),
+                  *_table(["page loads", "upstreamer", "best of the rest", "difference"], "lrrr", loads),
+                  "A number with ≥ is a lower bound: the test client reached its own limit before the server did."
+                  + (" Where both servers outlasted the client, the difference is unknown." if any(r[3] == "unknown" for r in loads) else ""), ""]
+    if single:
+        lines += ["## One thing at a time", "",
+                  "Each test repeats one kind of request as fast as the server answers it, so it shows what that one "
+                  "thing costs. Requests per second, except the last row, which is memory.", "",
+                  *_figure("benchmarks", "requests per second of each server in eight tests, and its memory for 10,000 idle connections"),
+                  *_table(["test", "upstreamer", "best of the rest", "difference"], "lrrr", single)]
+    return lines
+
+
+def machine_section(summary: dict, build: str | None, profile: str = "fleet") -> list[str]:
+    layout = {p.name: p for p in t.DESKTOP}[profile]
+    sessions = summary.get("sessions") or []
+    kernels = sorted({s["host"]["kernel"] for s in sessions})
+    tools = sessions[-1]["tools"] if sessions else {}
+    lines = ["## The machine", "",
+             "`desktop-nixos` is a bare-metal Intel i9-13900K running NixOS"
+             + (f" with Linux {' and '.join(kernels)}" if kernels else "")
+             + ". CPUs 0-15 are its P-cores as SMT sibling pairs, and CPUs 16-31 are its E-cores. Every CPU runs the "
+             "performance governor with turbo on, and the kernel's BPF JIT is on. Each role has CPUs of its own, "
+             "pinned with `taskset`:", "",
+             *_table(["role", "CPUs"], "ll", [["proxy", t.cpulist(layout.proxy)],
+                                              ["origin", f"{layout.origin[0]}-{layout.origin[-1]}"],
+                                              ["load generator", f"{layout.loadgen[0]}-{layout.loadgen[-1]}"]]),
+             "The proxy gets two P-cores, one thread on each, like the two-core hosts upstreamer runs on. Their SMT "
+             "siblings stay idle. The harness runs on CPUs 0 and 1.", "",
+             "Every server presents the same ECDSA P-256 certificate over TLS 1.3, and every proxy forwards to the "
+             "same origin, a small HTTP/1.1 server in `bench/origin` that answers with the number of bytes asked for. "
+             "Each competitor runs the settings its vendor documents for production, and "
+             "`nix run .#bench -- tuning` prints them with their sources.", ""]
+    versions = [[s.name, tools[s.name]] for s in registry().values() if s.name in tools]
+    if build:
+        versions.insert(0, [_bold(OWN), build])
+    if versions:
+        lines += _table(["server", "version"], "ll", versions)
+    used = [[f"{name} {tools[name]}", what] for name, what in LOAD_TOOLS if name in tools]
+    if used:
+        lines += _table(["load generator", "drives"], "ll", used)
+    return lines
 
 
 def paths_section(summary: dict) -> list[str]:
@@ -45,11 +175,12 @@ def paths_section(summary: dict) -> list[str]:
               "`lan` is a client next to the proxy, or a CDN or load balancer in front of it: Cloudflare (2025) "
               "measured a path MTU of 1,500 bytes at the median and at p90. `inet` is the median user: half of "
               "the sessions Facebook's edge saw in 2019 had a MinRTT under 39 ms, and Google's QUIC deployment "
-              "(2017) saw no TCP retransmissions at the median. `inet-tail` is the user at the 80th percentile: "
-              "a MinRTT of 78 ms at Facebook's edge, and the loss a light flow sees, which the FCC's Measuring "
-              "Broadband America panel (2023) puts under 0.4% over a round trip for at least 85% of every ISP's "
-              "panelists at peak hours. Loss is Bernoulli, each packet on its own. No mobile profile is "
-              "included: no recent published split between fixed and mobile round trips was found.", ""]
+              "(2017) saw no TCP retransmissions at the median."
+              + (" `inet-tail` is the user at the 80th percentile: a MinRTT of 78 ms at Facebook's edge, and the loss a "
+                 "light flow sees, which the FCC's Measuring Broadband America panel (2023) puts under 0.4% over a round "
+                 "trip for at least 85% of every ISP's panelists at peak hours. Loss is Bernoulli, each packet on its own."
+                 if "inet-tail" in used else "")
+              + " No mobile profile is included: no recent published split between fixed and mobile round trips was found.", ""]
     return lines
 
 
@@ -87,43 +218,126 @@ def mix_section(inputs: dict | None) -> list[str]:
     return lines
 
 
+# The tables of a mix cell: title, metric, format, scale.
+CELL_TABLES = (
+    ("Request p99, in ms", "request_p99_ms", ",.1f", 1.0),
+    ("Proxy CPU per request, in µs", "proxy_cpu_us_per_req", ",.1f", 1.0),
+    ("Peak proxy memory (PSS), in MiB", "pss_peak_bytes", ",.0f", 1 / 2**20),
+)
+
+
+def _climb_end(v: dict, ladder: list[float]) -> str:
+    if v["capacity_index"] < 0:
+        return f"< {ladder[0]:,.0f}"
+    return ("≥ " if v["censored"] else "") + f"{v['capacity_rate']:,.0f}"
+
+
+def cell_tables(cell: dict) -> list[str]:
+    """A mix cell: what each server sustained, then each metric at every rate, with a dash where
+    the server did not sustain it."""
+    ladder, servers = cell["rungs"], {s: v for s, v in cell["servers"].items() if s != "direct"}
+    order = sorted(servers, key=lambda s: (-servers[s]["capacity_index"], not servers[s]["censored"], s))
+    lines = [f"### {PROTOCOL_NAMES.get(cell['protocol'], cell['protocol'])}, {PATH_NAMES.get(cell['path'], cell['path'])} (`{cell['path']}`)", ""]
+    lines += _table(
+        ["server", "sustained, req/s", "each climb"], "lrr",
+        [[_bold(s), _climb_end(servers[s], ladder),
+          ", ".join(f"< {report.rate_label(ladder[0])}" if x is None else report.rate_label(x) for x in servers[s]["capacity_per_rep"])]
+         for s in order])
+    top = max((servers[s]["capacity_index"] for s in order), default=-1)
+    for title, key, fmt, scale in CELL_TABLES:
+        rows = []
+        for s in order:
+            if servers[s]["capacity_index"] < 0:
+                continue
+            row = [_bold(s)]
+            for i in range(top + 1):
+                st = (servers[s]["rungs"].get(str(i)) or {}).get(key)
+                row.append(f"{st['median'] * scale:{fmt}}" if st and i <= servers[s]["capacity_index"] else "-")
+            rows.append(row)
+        lines += [f"{title}, at each rate:", "",
+                  *_table(["server", *(f"{report.rate_label(r)}/s" for r in ladder[: top + 1])], "l" + "r" * (top + 1), rows)]
+    return lines
+
+
 def cells_section(summary: dict) -> list[str]:
     cells = summary.get("mix", [])
     if not cells:
         return []
-    lines = ["## Mix cells", "",
-             "Each server starts once per cell and repetition and climbs the cell's ladder of offered rates "
-             "without restarting: 2 s to settle, 8 s measured per rung, until a rung is not sustained. A rung is "
-             "sustained when at least 95% of its offered requests completed in the window, at most one in 10,000 failed, the "
-             "request p99 stayed at or under 1 s, and nothing flagged the load generator, the host or the "
-             "network. On a path with delay or loss the path sets much of each request's time, so a rung is "
-             "held to the path instead: the requests of the sessions that started in the window must complete, "
-             "the client waiting as long as the last of them could take, 40 round trips and its bytes at the "
-             "path's loss-limited rate, and the request p99 may reach twice what the client measures against "
-             "its own sink there. That leaves the fixed rule to `lan`. Each rung offers a third or a half more "
-             "than the one before, up to the highest rate the client itself sustains against a sink "
-             "(`direct`). A server that sustains the top rung, or whose climb ended only because the client "
-             "fell behind its own schedule, is shown as at least that rate.", "",
-             "The first tables compare servers at equal offered load: only the rungs every server with a "
-             "capacity sustained. Proxy CPU per request is the cgroup's CPU time over the requests completed "
-             "in the window; the kernel's packet work in softirq is charged to no cgroup and is not in it.", ""]
+    lines = ["## Every server's page loads", "",
+             "Each server starts once per test and repetition and climbs a ladder of offered rates without "
+             "restarting: 2 seconds to settle and 8 measured per rate, until it does not sustain one. Each rate is a "
+             "third or a half more than the one before. The number is the median of three climbs.", "",
+             "A rate is sustained when at least 95% of its offered requests completed in the window, at most one in "
+             "10,000 failed, the request p99 stayed within its limit, and nothing flagged the load generator, the host "
+             "or the network. The limit is 1 second on `lan`. On a path with delay the path sets much of each request's "
+             "time, so the limit is twice what the client measures against its own sink there, if that is more, and "
+             "the client waits for the window's sessions to end before it counts their requests.", "",
+             "The ladder stops at the highest rate the client itself sustains against a sink. A server that sustains "
+             "that rate, or whose climb ended only because the client fell behind its own schedule, could do more, "
+             "and its number carries ≥.", "",
+             "Proxy CPU is the CPU time of the proxy's processes over the requests completed in the window. The "
+             "kernel's packet work in softirq is charged to no process, so it is not in it.", ""]
     order = {"lan": 0, "inet": 1, "inet-tail": 2}
-    cells = sorted(cells, key=lambda c: (c["profile"], order.get(c["path"], 9), c["path"], c["protocol"]))
-    for c in cells:
-        c = dict(c, cell=f"{PROTOCOL_NAMES.get(c['protocol'], c['protocol'])} ({c['cell']})")
-        lines += report.mix_markdown([c], level="###")
+    for c in sorted(cells, key=lambda c: (c["profile"], order.get(c["path"], 9), c["path"], c["protocol"])):
+        lines += cell_tables(c)
     return lines
 
 
+def _micro_rows(g: dict) -> tuple[list[list[str]], set[str]]:
+    """The rows of a micro-scenario, best first, and the marks they carry."""
+    memory = g["scenario"] == "idle-tls"
+    rows, used = [], set()
+    ranked = sorted(((s, v) for s, v in g["servers"].items() if v.get("median") is not None),
+                    key=lambda kv: (kv[0] != "direct", kv[1]["median"] if memory else -kv[1]["median"]))
+    for s, v in ranked:
+        most = v["runs"] / 2
+        mark = ("†" if v.get("fallback") == "loadgen_bound"
+                else "\\*" if v["flags"].get("proxy_below_saturation", 0) > most else "")
+        name = "direct (no proxy)" if s == "direct" else _bold(s)
+        if mark:
+            used.add(mark)
+            name += f" {mark}"
+        if memory:
+            per = v.get("pss_per_conn_bytes_median")
+            rows.append([name, *(f"{v[k] / 2**20:,.1f} MiB" for k in ("median", "min", "max")), f"{per / 1024:.1f} KiB" if per else ""])
+            continue
+        cpu, p99 = v.get("proxy_cpu_us_per_req_median"), v.get("p99_ms_median")
+        rows.append([name, f"{v['median']:,.0f}", f"{v['min']:,.0f}", f"{v['max']:,.0f}", f"{p99:,.2f}" if p99 is not None else "",
+                     f"{cpu:,.1f}" if cpu and s != "direct" else ""])
+    return rows, used
+
+
+MARKS = {
+    "†": "† the load generator saturated in every run, so this is a lower bound.",
+    "\\*": "\\* its cores were more than 10% idle in most runs, so something other than its CPU set its number.",
+}
+
+
 def micro_section(summary: dict, path: str, title: str, intro: str) -> list[str]:
-    groups = [g for g in summary.get("groups", []) if g.get("path", "loopback") == path and g["mode"] == "closed"]
+    groups = {g["scenario"]: g for g in summary.get("groups", [])
+              if g.get("path", "loopback") == path and g["mode"] == "closed"}
     if not groups:
         return []
-    md = report.markdown({"groups": groups, "rates": {}, "not_applicable": {}})
-    body = md.split("\n", 2)[2]
-    body = body.split("## Not applicable")[0].rstrip()
-    body = body.replace("\n## ", "\n### ")
-    return [f"## {title}", "", intro, "", body, ""]
+    lines = [f"## {title}", "", intro, ""]
+    for scenario in SCENARIOS.values():
+        g = groups.get(scenario.name)
+        if not g:
+            continue
+        rows, marks = _micro_rows(g)
+        lines += [f"### `{scenario.name}`", "", f"{scenario.description}.", ""]
+        if scenario.idle:
+            lines += _table(["server", "proxy memory (PSS)", "lowest", "highest", "per connection"], "lrrrr", rows)
+        else:
+            lines += _table(["server", "req/s", "lowest", "highest", "p99 ms", "proxy CPU µs/req"], "lrrrrr", rows)
+        for mark, text in MARKS.items():
+            if mark in marks:
+                lines += [text, ""]
+        missing = {s: why[scenario.name] for s, why in sorted(summary.get("not_applicable", {}).items())
+                   if scenario.name in why and s != "direct"}
+        missing |= {s: "no run passed its checks" for s, v in sorted(g["servers"].items()) if v.get("median") is None}
+        if missing:
+            lines += _table(["left out", "why"], "ll", [[s, why] for s, why in missing.items()])
+    return lines
 
 
 def method_section() -> list[str]:
@@ -160,30 +374,35 @@ def method_section() -> list[str]:
             ""]
 
 
-def page(summary: dict, repo: Path, loopback: dict | None = None) -> str:
+def page(summary: dict, repo: Path, loopback: dict | None = None, build: str | None = None) -> str:
+    days = sorted({datetime.fromisoformat(s["started"]).date().isoformat() for s in summary.get("sessions") or []})
+    when = f" on {days[0]}" if len(days) == 1 else f" between {days[0]} and {days[-1]}" if days else ""
     lines = ["# Benchmarks", "",
-             "upstreamer against the other web servers and reverse proxies in `bench/`, over emulated network "
-             "paths, with a browser-shaped request mix. [bench/README.md](../bench/README.md) describes every "
-             "check a run must pass and how each competitor is configured.", ""]
+             "upstreamer against ten other web servers and reverse proxies, measured on one machine" + when + ". "
+             "Every server gets the same two cores, the same network and the same requests. The harness lives in "
+             "`bench/`, and [bench/README.md](../bench/README.md) describes every check a run must pass and how each "
+             "competitor is configured.", ""]
+    lines += comparison_section(summary)
+    lines += machine_section(summary, build)
     lines += paths_section(summary)
     lines += mix_section(mix_inputs(summary, repo))
     lines += cells_section(summary)
     lines += micro_section(
-        summary, "lan", "Micro-scenarios on `lan`",
-        "Each isolates one cost: handshakes, large bodies, uploads, idle connections, header keys, "
-        "balancing, limits and metrics. Closed loop, three interleaved repetitions: each connection sends "
-        "its next request as soon as the answer arrives, so requests per second is the most the server "
-        "delivers at that concurrency. On `lan` the 1,500-byte MTU applies and no delay caps the loop.")
+        summary, "lan", "Every server, one thing at a time",
+        "Each number is the median of three runs on `lan`, 10 seconds each after 3 of warm-up. The load is closed "
+        "loop: each connection sends its next request as soon as the answer arrives, so requests per second is the "
+        "most the server delivers at that concurrency. A run counts only if every request succeeded with the "
+        "expected size, the origin saw as many requests as were sent, and nothing else used the machine.")
     if loopback:
         lines += micro_section(
             loopback, "loopback", "Loopback (historical)",
             "Earlier closed-loop numbers over the host's loopback, 65,536-byte packets and no namespaces, "
             "kept for continuity with published results.")
     lines += method_section()
-    lines += ["## Running it", "", "```",
-              "# everything above; prints the plan and its time first with --plan",
-              "nix run .#bench -- full --deadline 06:30",
-              "# this page from the results",
-              "nix run .#bench -- report --label full --markdown docs/benchmarks.md",
+    lines += ["## Running it", "", "```sh",
+              "# every test on this page; --plan prints the runs and their time first",
+              "nix run .#bench -- full --paths lan,inet --deadline 06:30",
+              "# this page and its charts from the results",
+              "nix run .#bench -- report --label full --markdown docs/benchmarks.md --charts docs/img",
               "```", ""]
     return "\n".join(lines)

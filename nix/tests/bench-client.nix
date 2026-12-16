@@ -305,7 +305,7 @@ in
 
         print(machine.succeed(bench("report --label vmmix --markdown /home/bench/benchmarks.md")))
         page = machine.succeed("cat /home/bench/benchmarks.md")
-        for want in ("## Mix cells", "HTTP/1.1 over TLS (h1-mix)", "### Capacity", "| upstreamer |", "| nginx |"):
+        for want in ("## Every server's page loads", "### HTTP/1.1 over TLS, same network (`lan`)", "| sustained, req/s |", "| **upstreamer** |", "| nginx |"):
             assert want in page, f"{want!r} not in the page:\n{page}"
   '';
 }
