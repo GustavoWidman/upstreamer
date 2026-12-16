@@ -102,7 +102,8 @@ def cells_section(summary: dict) -> list[str]:
              "path's loss-limited rate, and the request p99 may reach twice what the client measures against "
              "its own sink there. That leaves the fixed rule to `lan`. Each rung offers a third or a half more "
              "than the one before, up to the highest rate the client itself sustains against a sink "
-             "(`direct`); a server that sustains the top rung is shown as at least that rate.", "",
+             "(`direct`). A server that sustains the top rung, or whose climb ended only because the client "
+             "fell behind its own schedule, is shown as at least that rate.", "",
              "The first tables compare servers at equal offered load: only the rungs every server with a "
              "capacity sustained. Proxy CPU per request is the cgroup's CPU time over the requests completed "
              "in the window; the kernel's packet work in softirq is charged to no cgroup and is not in it.", ""]
@@ -154,7 +155,8 @@ def method_section() -> list[str]:
             "- **TLS resumption** at 40% helps servers that issue and accept tickets, as their deployments "
             "would; a server configured without tickets pays full handshakes.",
             "- **The client's ceiling.** The ladder stops at the highest rate the client sustains against its "
-            "own sink, measured through the proxy's namespace; a capacity at the top rung is a lower bound.",
+            "own sink, measured through the proxy's namespace. How late the client sends also depends on how a server "
+            "paces its responses, so it can fall behind below that rate. Either way the capacity is a lower bound.",
             ""]
 
 

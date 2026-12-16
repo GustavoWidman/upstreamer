@@ -525,9 +525,10 @@ repetition, and gives medians over repetitions with their range:
 
 - proxy CPU per request and latency at the rungs every server with a capacity
   sustained (equal load);
-- capacity: the median repetition's highest sustained rung, with "≥" at the
-  ladder's top, and "< " the first rung for a server that did not sustain its
-  first rung;
+- capacity: the median repetition's highest sustained rung, and "< " the first
+  rung for a server that did not sustain its first rung. It carries "≥" where
+  the server could do more: at the ladder's top, and where the next rung failed
+  only because the load client fell behind its own schedule;
 - peak memory and PSS at every rung each server sustained.
 
 ## The full run

@@ -87,8 +87,9 @@ def micro_panels(summary: dict, path: str, profile: str) -> list[Panel]:
 
 
 def capacity_bars(cell: dict) -> list[tuple[str, float, str]]:
-    """The highest offered rate each server sustained in a mix cell. One that sustained the
-    ladder's top could do more, and one below its first rung has no bar, only the bound."""
+    """The highest offered rate each server sustained in a mix cell: a lower bound where the
+    ladder or the load client ended first. A server below the first rung has no bar, only the
+    bound."""
     out = []
     for server, s in cell["servers"].items():
         if server == "direct":

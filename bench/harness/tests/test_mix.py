@@ -37,6 +37,24 @@ class EqualLoad(unittest.TestCase):
         self.assertTrue(v["censored"])
         self.assertIn("≥ 32k (ladder top)", "\n".join(mix_markdown(summarize_mix(recs))))
 
+    def test_a_climb_the_client_ended_censors_capacity(self):
+        def ended(rep, *flags):
+            *held, last = climb("a", rep, 4, f"a{rep}")
+            return [*held, last | {"flags": sorted(flags)}]
+
+        # Two climbs of three end at rung 4: the median is above rung 3 if the client alone failed there.
+        for flags, text in (
+            (("loadgen_lagged",), "≥ 8k (the load client fell behind)"),
+            (("loadgen_lagged", "slo_missed"), "| 8k |"),
+        ):
+            recs = ended(0, *flags) + ended(1, *flags) + climb("a", 2, 5, "a2")
+            (c,) = summarize_mix(recs)
+            self.assertEqual(c["servers"]["a"]["capacity_rate"], LADDER[3])
+            self.assertIn(text, "\n".join(mix_markdown([c])))
+        # One of three leaves the median where it is.
+        recs = ended(0, "loadgen_lagged") + climb("a", 1, 4, "a1") + climb("a", 2, 4, "a2")
+        self.assertFalse(cell_of(summarize_mix(recs))["servers"]["a"]["censored"])
+
     def test_server_below_the_ladder_is_named_not_compared(self):
         recs = climb("a", 0, 3, "a0") + climb("z", 0, 0, "z0")
         c = cell_of(summarize_mix(recs))
