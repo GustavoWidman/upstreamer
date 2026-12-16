@@ -3,6 +3,7 @@ server's valid runs, the winner, and upstreamer's margin to the best
 competitor against the combined spread."""
 
 import json
+import math
 import statistics
 from collections import defaultdict
 from dataclasses import dataclass
@@ -309,6 +310,8 @@ UNSUSTAINED = frozenset({"rate_missed", "slo_missed"})
 SLO_P99_MS = 1000
 # Every flag that makes a client run invalid (client.CLIENT_INVALID).
 CLIENT_INVALID = INVALID | {"loadgen_lagged"}
+# The flags that say the load client gave out, not the server.
+CLIENT_CEILING = frozenset({"loadgen_lagged", "loadgen_saturated"})
 
 
 def load_mix(root: Path, label: str | None = None) -> list[dict]:
@@ -346,6 +349,17 @@ def capacity_index(rungs: list[dict]) -> int:
             break
         top = r["rung"]
     return top
+
+
+def open_ended(rungs: list[dict]) -> bool:
+    """Whether the server could sustain more than the climb shows: it sustained the ladder's top,
+    or the rung that ended the climb failed on the load client's limits alone."""
+    i = capacity_index(rungs) + 1
+    end = next((r for r in rungs if r["rung"] == i), None)
+    if end is None:
+        return i == len(rungs[0]["rungs"])
+    failed = (CLIENT_INVALID | UNSUSTAINED) & set(end.get("flags", []))
+    return end.get("status") == "ok" and bool(failed) and failed <= CLIENT_CEILING
 
 
 def _stat(values: list[float | None]) -> dict | None:
@@ -387,10 +401,10 @@ RUNG_METRICS = {
 
 def summarize_mix(records: list[dict]) -> list[dict]:
     """Per mix cell (profile, path, protocol and ladder), per server, over its repetitions (the
-    last clean climb of each): the capacity, the highest rung sustained, censored when it is the
-    ladder's top; each metric's median and range at every rung, over the repetitions that
-    sustained it; and the rungs every server with a capacity sustained, the equal offered loads
-    the cell compares servers at."""
+    last clean climb of each): the capacity, the highest rung sustained, censored when the median
+    would be higher had every open-ended climb gone on (open_ended); each metric's median and
+    range at every rung, over the repetitions that sustained it; and the rungs every server with
+    a capacity sustained, the equal offered loads the cell compares servers at."""
     climbs: dict[str, list[dict]] = defaultdict(list)
     for r in records:
         climbs[r["climb"]].append(r)
@@ -411,6 +425,7 @@ def summarize_mix(records: list[dict]) -> list[dict]:
         for server, reps in sorted(chosen.get(cell, {}).items()):
             caps = sorted(capacity_index(rs) for rs in reps.values())
             cap = statistics.median_low(caps)
+            limit = statistics.median_low([math.inf if open_ended(rs) else capacity_index(rs) for rs in reps.values()])
             per_rung = {}
             for i in range(len(ladder)):
                 held = [next(r for r in rs if r["rung"] == i) for rs in reps.values() if capacity_index(rs) >= i]
@@ -420,7 +435,7 @@ def summarize_mix(records: list[dict]) -> list[dict]:
                 "reps": len(reps),
                 "capacity_index": cap,
                 "capacity_rate": ladder[cap] if cap >= 0 else None,
-                "censored": cap == len(ladder) - 1,
+                "censored": limit > cap,
                 "capacity_per_rep": [ladder[c] if c >= 0 else None for c in caps],
                 "disturbed_climbs": failed.get(cell, {}).get(server, 0),
                 "rungs": per_rung,
@@ -474,7 +489,10 @@ def capacity_text(v: dict, ladder: list[float]) -> str:
     if v["capacity_index"] < 0:
         return f"< {rate_label(ladder[0])}"
     rate = rate_label(v["capacity_rate"])
-    return f"≥ {rate} (ladder top)" if v["censored"] else rate
+    if not v["censored"]:
+        return rate
+    top = v["capacity_index"] == len(ladder) - 1
+    return f"≥ {rate} ({'ladder top' if top else 'the load client fell behind'})"
 
 
 MIX_TABLES = [
