@@ -1,0 +1,288 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 784" width="900" height="784" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>upstreamer against other web servers and reverse proxies</title>
+<text x="0" y="18" font-size="14" font-weight="600" fill="#191919">http/1.1 over tls</text>
+<text x="0" y="35" font-size="11" fill="#666666">requests per second</text>
+<path d="M73.5 48V246" stroke="#d8dbe0"/>
+<text x="66" y="61" font-size="11" text-anchor="end" fill="#191919" font-weight="600">upstreamer</text>
+<path d="M74 51h146.3a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-146.3z" fill="#257de0"/>
+<text x="228.3" y="61" font-size="11" fill="#191919" font-weight="600">386k</text>
+<text x="66" y="79" font-size="11" text-anchor="end" fill="#666666">sozu</text>
+<path d="M74 69h104.6a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-104.6z" fill="#c4c8ce"/>
+<text x="186.6" y="79" font-size="11" fill="#666666">278k</text>
+<text x="66" y="97" font-size="11" text-anchor="end" fill="#666666">nginx</text>
+<path d="M74 87h103.5a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-103.5z" fill="#c4c8ce"/>
+<text x="185.5" y="97" font-size="11" fill="#666666">275k</text>
+<text x="66" y="115" font-size="11" text-anchor="end" fill="#666666">h2o</text>
+<path d="M74 105h99.8a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-99.8z" fill="#c4c8ce"/>
+<text x="181.8" y="115" font-size="11" fill="#666666">266k</text>
+<text x="66" y="133" font-size="11" text-anchor="end" fill="#666666">haproxy</text>
+<path d="M74 123h74.8a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-74.8z" fill="#c4c8ce"/>
+<text x="156.8" y="133" font-size="11" fill="#666666">201k</text>
+<text x="66" y="151" font-size="11" text-anchor="end" fill="#666666">ferron</text>
+<path d="M74 141h44.0a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-44.0z" fill="#c4c8ce"/>
+<text x="126.0" y="151" font-size="11" fill="#666666">121k</text>
+<text x="66" y="169" font-size="11" text-anchor="end" fill="#666666">lighttpd</text>
+<path d="M74 159h43.8a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-43.8z" fill="#c4c8ce"/>
+<text x="125.8" y="169" font-size="11" fill="#666666">121k</text>
+<text x="66" y="187" font-size="11" text-anchor="end" fill="#666666">envoy</text>
+<path d="M74 177h35.9a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-35.9z" fill="#c4c8ce"/>
+<text x="117.9" y="187" font-size="11" fill="#666666">101k</text>
+<text x="66" y="205" font-size="11" text-anchor="end" fill="#666666">httpd</text>
+<path d="M74 195h33.0a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-33.0z" fill="#c4c8ce"/>
+<text x="115.0" y="205" font-size="11" fill="#666666">93.2k</text>
+<text x="66" y="223" font-size="11" text-anchor="end" fill="#666666">traefik</text>
+<path d="M74 213h23.6a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-23.6z" fill="#c4c8ce"/>
+<text x="105.6" y="223" font-size="11" fill="#666666">68.7k</text>
+<text x="66" y="241" font-size="11" text-anchor="end" fill="#666666">caddy</text>
+<path d="M74 231h21.5a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-21.5z" fill="#c4c8ce"/>
+<text x="103.5" y="241" font-size="11" fill="#666666">63.4k</text>
+<text x="309.333" y="18" font-size="14" font-weight="600" fill="#191919">http/2</text>
+<text x="309.333" y="35" font-size="11" fill="#666666">requests per second</text>
+<path d="M382.833 48V228" stroke="#d8dbe0"/>
+<text x="375.333" y="61" font-size="11" text-anchor="end" fill="#191919" font-weight="600">upstreamer</text>
+<path d="M383.333 51h146.3a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-146.3z" fill="#257de0"/>
+<text x="537.7" y="61" font-size="11" fill="#191919" font-weight="600">664k</text>
+<text x="375.333" y="79" font-size="11" text-anchor="end" fill="#666666">h2o</text>
+<path d="M383.333 69h84.4a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-84.4z" fill="#c4c8ce"/>
+<text x="475.7" y="79" font-size="11" fill="#666666">389k</text>
+<text x="375.333" y="97" font-size="11" text-anchor="end" fill="#666666">nginx</text>
+<path d="M383.333 87h68.9a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-68.9z" fill="#c4c8ce"/>
+<text x="460.2" y="97" font-size="11" fill="#666666">320k</text>
+<text x="375.333" y="115" font-size="11" text-anchor="end" fill="#666666">haproxy</text>
+<path d="M383.333 105h49.8a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-49.8z" fill="#c4c8ce"/>
+<text x="441.1" y="115" font-size="11" fill="#666666">235k</text>
+<text x="375.333" y="133" font-size="11" text-anchor="end" fill="#666666">lighttpd</text>
+<path d="M383.333 123h28.7a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-28.7z" fill="#c4c8ce"/>
+<text x="420.1" y="133" font-size="11" fill="#666666">141k</text>
+<text x="375.333" y="151" font-size="11" text-anchor="end" fill="#666666">envoy</text>
+<path d="M383.333 141h22.1a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-22.1z" fill="#c4c8ce"/>
+<text x="413.4" y="151" font-size="11" fill="#666666">111k</text>
+<text x="375.333" y="169" font-size="11" text-anchor="end" fill="#666666">ferron</text>
+<path d="M383.333 159h14.7a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-14.7z" fill="#c4c8ce"/>
+<text x="406.0" y="169" font-size="11" fill="#666666">78.6k</text>
+<text x="375.333" y="187" font-size="11" text-anchor="end" fill="#666666">httpd</text>
+<path d="M383.333 177h14.4a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-14.4z" fill="#c4c8ce"/>
+<text x="405.7" y="187" font-size="11" fill="#666666">77.2k</text>
+<text x="375.333" y="205" font-size="11" text-anchor="end" fill="#666666">traefik</text>
+<path d="M383.333 195h9.0a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-9.0z" fill="#c4c8ce"/>
+<text x="400.4" y="205" font-size="11" fill="#666666">53.5k</text>
+<text x="375.333" y="223" font-size="11" text-anchor="end" fill="#666666">caddy</text>
+<path d="M383.333 213h7.9a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-7.9z" fill="#c4c8ce"/>
+<text x="399.3" y="223" font-size="11" fill="#666666">48.6k</text>
+<text x="618.667" y="18" font-size="14" font-weight="600" fill="#191919">http/3</text>
+<text x="618.667" y="35" font-size="11" fill="#666666">requests per second</text>
+<path d="M692.167 48V174" stroke="#d8dbe0"/>
+<text x="684.667" y="61" font-size="11" text-anchor="end" fill="#191919" font-weight="600">upstreamer</text>
+<path d="M692.667 51h146.3a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-146.3z" fill="#257de0"/>
+<text x="847.0" y="61" font-size="11" fill="#191919" font-weight="600">501k</text>
+<text x="684.667" y="79" font-size="11" text-anchor="end" fill="#666666">nginx</text>
+<path d="M692.667 69h104.7a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-104.7z" fill="#c4c8ce"/>
+<text x="805.4" y="79" font-size="11" fill="#666666">361k</text>
+<text x="684.667" y="97" font-size="11" text-anchor="end" fill="#666666">haproxy</text>
+<path d="M692.667 87h52.8a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-52.8z" fill="#c4c8ce"/>
+<text x="753.4" y="97" font-size="11" fill="#666666">187k</text>
+<text x="684.667" y="115" font-size="11" text-anchor="end" fill="#666666">traefik</text>
+<path d="M692.667 105h14.8a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-14.8z" fill="#c4c8ce"/>
+<text x="715.5" y="115" font-size="11" fill="#666666">59.9k</text>
+<text x="684.667" y="133" font-size="11" text-anchor="end" fill="#666666">envoy</text>
+<path d="M692.667 123h12.6a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-12.6z" fill="#c4c8ce"/>
+<text x="713.2" y="133" font-size="11" fill="#666666">52.2k</text>
+<text x="684.667" y="151" font-size="11" text-anchor="end" fill="#666666">caddy</text>
+<path d="M692.667 141h10.9a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-10.9z" fill="#c4c8ce"/>
+<text x="711.5" y="151" font-size="11" fill="#666666">46.5k</text>
+<text x="684.667" y="169" font-size="11" text-anchor="end" fill="#666666">h2o</text>
+<path d="M692.667 159h0.3a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-0.3z" fill="#c4c8ce"/>
+<text x="701.0" y="169" font-size="11" fill="#666666">11.0k</text>
+<text x="0" y="284" font-size="14" font-weight="600" fill="#191919">static file, http/2</text>
+<text x="0" y="301" font-size="11" fill="#666666">requests per second</text>
+<path d="M73.5 314V440" stroke="#d8dbe0"/>
+<text x="66" y="327" font-size="11" text-anchor="end" fill="#191919" font-weight="600">upstreamer</text>
+<path d="M74 317h146.3a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-146.3z" fill="#257de0"/>
+<text x="228.3" y="327" font-size="11" fill="#191919" font-weight="600">≥1.79M</text>
+<text x="66" y="345" font-size="11" text-anchor="end" fill="#666666">h2o</text>
+<path d="M74 335h128.4a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-128.4z" fill="#c4c8ce"/>
+<text x="210.4" y="345" font-size="11" fill="#666666">1.58M</text>
+<text x="66" y="363" font-size="11" text-anchor="end" fill="#666666">lighttpd</text>
+<path d="M74 353h109.7a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-109.7z" fill="#c4c8ce"/>
+<text x="191.7" y="363" font-size="11" fill="#666666">1.35M</text>
+<text x="66" y="381" font-size="11" text-anchor="end" fill="#666666">nginx</text>
+<path d="M74 371h32.2a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-32.2z" fill="#c4c8ce"/>
+<text x="114.2" y="381" font-size="11" fill="#666666">423k</text>
+<text x="66" y="399" font-size="11" text-anchor="end" fill="#666666">httpd</text>
+<path d="M74 389h4.9a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-4.9z" fill="#c4c8ce"/>
+<text x="86.9" y="399" font-size="11" fill="#666666">94.4k</text>
+<text x="66" y="417" font-size="11" text-anchor="end" fill="#666666">ferron</text>
+<path d="M74 407h4.3a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-4.3z" fill="#c4c8ce"/>
+<text x="86.3" y="417" font-size="11" fill="#666666">87.2k</text>
+<text x="66" y="435" font-size="11" text-anchor="end" fill="#666666">caddy</text>
+<path d="M74 425h2.2a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-2.2z" fill="#c4c8ce"/>
+<text x="84.2" y="435" font-size="11" fill="#666666">62.8k</text>
+<text x="309.333" y="284" font-size="14" font-weight="600" fill="#191919">a new tls connection per request</text>
+<text x="309.333" y="301" font-size="11" fill="#666666">requests per second</text>
+<path d="M382.833 314V512" stroke="#d8dbe0"/>
+<text x="375.333" y="327" font-size="11" text-anchor="end" fill="#191919" font-weight="600">upstreamer</text>
+<path d="M383.333 317h146.3a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-146.3z" fill="#257de0"/>
+<text x="537.7" y="327" font-size="11" fill="#191919" font-weight="600">30.9k</text>
+<text x="375.333" y="345" font-size="11" text-anchor="end" fill="#666666">h2o</text>
+<path d="M383.333 335h102.6a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-102.6z" fill="#c4c8ce"/>
+<text x="493.9" y="345" font-size="11" fill="#666666">21.9k</text>
+<text x="375.333" y="363" font-size="11" text-anchor="end" fill="#666666">sozu</text>
+<path d="M383.333 353h91.9a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-91.9z" fill="#c4c8ce"/>
+<text x="483.2" y="363" font-size="11" fill="#666666">19.6k</text>
+<text x="375.333" y="381" font-size="11" text-anchor="end" fill="#666666">envoy</text>
+<path d="M383.333 371h79.6a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-79.6z" fill="#c4c8ce"/>
+<text x="470.9" y="381" font-size="11" fill="#666666">17.1k</text>
+<text x="375.333" y="399" font-size="11" text-anchor="end" fill="#666666">ferron</text>
+<path d="M383.333 389h68.6a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-68.6z" fill="#c4c8ce"/>
+<text x="459.9" y="399" font-size="11" fill="#666666">14.8k</text>
+<text x="375.333" y="417" font-size="11" text-anchor="end" fill="#666666">lighttpd</text>
+<path d="M383.333 407h60.4a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-60.4z" fill="#c4c8ce"/>
+<text x="451.7" y="417" font-size="11" fill="#666666">13.1k</text>
+<text x="375.333" y="435" font-size="11" text-anchor="end" fill="#666666">nginx</text>
+<path d="M383.333 425h56.3a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-56.3z" fill="#c4c8ce"/>
+<text x="447.7" y="435" font-size="11" fill="#666666">12.3k</text>
+<text x="375.333" y="453" font-size="11" text-anchor="end" fill="#666666">traefik</text>
+<path d="M383.333 443h45.7a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-45.7z" fill="#c4c8ce"/>
+<text x="437.0" y="453" font-size="11" fill="#666666">10.1k</text>
+<text x="375.333" y="471" font-size="11" text-anchor="end" fill="#666666">caddy</text>
+<path d="M383.333 461h44.9a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-44.9z" fill="#c4c8ce"/>
+<text x="436.2" y="471" font-size="11" fill="#666666">9,909</text>
+<text x="375.333" y="489" font-size="11" text-anchor="end" fill="#666666">haproxy</text>
+<path d="M383.333 479h44.7a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-44.7z" fill="#c4c8ce"/>
+<text x="436.1" y="489" font-size="11" fill="#666666">9,886</text>
+<text x="375.333" y="507" font-size="11" text-anchor="end" fill="#666666">httpd</text>
+<path d="M383.333 497h42.2a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-42.2z" fill="#c4c8ce"/>
+<text x="433.5" y="507" font-size="11" fill="#666666">9,350</text>
+<text x="618.667" y="284" font-size="14" font-weight="600" fill="#191919">1 MiB uploads</text>
+<text x="618.667" y="301" font-size="11" fill="#666666">requests per second</text>
+<path d="M692.167 314V512" stroke="#d8dbe0"/>
+<text x="684.667" y="327" font-size="11" text-anchor="end" fill="#191919" font-weight="600">upstreamer</text>
+<path d="M692.667 317h146.3a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-146.3z" fill="#257de0"/>
+<text x="847.0" y="327" font-size="11" fill="#191919" font-weight="600">8,191</text>
+<text x="684.667" y="345" font-size="11" text-anchor="end" fill="#666666">sozu</text>
+<path d="M692.667 335h94.5a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-94.5z" fill="#c4c8ce"/>
+<text x="795.2" y="345" font-size="11" fill="#666666">5,348</text>
+<text x="684.667" y="363" font-size="11" text-anchor="end" fill="#666666">envoy</text>
+<path d="M692.667 353h91.7a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-91.7z" fill="#c4c8ce"/>
+<text x="792.3" y="363" font-size="11" fill="#666666">5,193</text>
+<text x="684.667" y="381" font-size="11" text-anchor="end" fill="#666666">h2o</text>
+<path d="M692.667 371h88.0a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-88.0z" fill="#c4c8ce"/>
+<text x="788.7" y="381" font-size="11" fill="#666666">4,992</text>
+<text x="684.667" y="399" font-size="11" text-anchor="end" fill="#666666">haproxy</text>
+<path d="M692.667 389h82.0a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-82.0z" fill="#c4c8ce"/>
+<text x="782.6" y="399" font-size="11" fill="#666666">4,660</text>
+<text x="684.667" y="417" font-size="11" text-anchor="end" fill="#666666">traefik</text>
+<path d="M692.667 407h75.5a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-75.5z" fill="#c4c8ce"/>
+<text x="776.1" y="417" font-size="11" fill="#666666">4,305</text>
+<text x="684.667" y="435" font-size="11" text-anchor="end" fill="#666666">caddy</text>
+<path d="M692.667 425h71.5a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-71.5z" fill="#c4c8ce"/>
+<text x="772.2" y="435" font-size="11" fill="#666666">4,087</text>
+<text x="684.667" y="453" font-size="11" text-anchor="end" fill="#666666">nginx</text>
+<path d="M692.667 443h70.5a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-70.5z" fill="#c4c8ce"/>
+<text x="771.2" y="453" font-size="11" fill="#666666">4,033</text>
+<text x="684.667" y="471" font-size="11" text-anchor="end" fill="#666666">ferron</text>
+<path d="M692.667 461h63.5a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-63.5z" fill="#c4c8ce"/>
+<text x="764.2" y="471" font-size="11" fill="#666666">3,650</text>
+<text x="684.667" y="489" font-size="11" text-anchor="end" fill="#666666">httpd</text>
+<path d="M692.667 479h55.1a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-55.1z" fill="#c4c8ce"/>
+<text x="755.7" y="489" font-size="11" fill="#666666">3,185</text>
+<text x="684.667" y="507" font-size="11" text-anchor="end" fill="#666666">lighttpd</text>
+<path d="M692.667 497h32.6a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-32.6z" fill="#c4c8ce"/>
+<text x="733.3" y="507" font-size="11" fill="#666666">1,953</text>
+<text x="0" y="550" font-size="14" font-weight="600" fill="#191919">1 MiB responses, http/1.1 over tls</text>
+<text x="0" y="567" font-size="11" fill="#666666">requests per second</text>
+<path d="M73.5 580V778" stroke="#d8dbe0"/>
+<text x="66" y="593" font-size="11" text-anchor="end" fill="#191919" font-weight="600">upstreamer</text>
+<path d="M74 583h146.3a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-146.3z" fill="#257de0"/>
+<text x="228.3" y="593" font-size="11" fill="#191919" font-weight="600">8,270</text>
+<text x="66" y="611" font-size="11" text-anchor="end" fill="#666666">sozu</text>
+<path d="M74 601h100.0a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-100.0z" fill="#c4c8ce"/>
+<text x="182.0" y="611" font-size="11" fill="#666666">5,703</text>
+<text x="66" y="629" font-size="11" text-anchor="end" fill="#666666">h2o</text>
+<path d="M74 619h94.0a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-94.0z" fill="#c4c8ce"/>
+<text x="176.0" y="629" font-size="11" fill="#666666">5,372</text>
+<text x="66" y="647" font-size="11" text-anchor="end" fill="#666666">traefik</text>
+<path d="M74 637h86.2a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-86.2z" fill="#c4c8ce"/>
+<text x="168.2" y="647" font-size="11" fill="#666666">4,939</text>
+<text x="66" y="665" font-size="11" text-anchor="end" fill="#666666">nginx</text>
+<path d="M74 655h79.8a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-79.8z" fill="#c4c8ce"/>
+<text x="161.8" y="665" font-size="11" fill="#666666">4,586</text>
+<text x="66" y="683" font-size="11" text-anchor="end" fill="#666666">caddy</text>
+<path d="M74 673h79.2a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-79.2z" fill="#c4c8ce"/>
+<text x="161.2" y="683" font-size="11" fill="#666666">4,554</text>
+<text x="66" y="701" font-size="11" text-anchor="end" fill="#666666">ferron</text>
+<path d="M74 691h78.5a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-78.5z" fill="#c4c8ce"/>
+<text x="160.5" y="701" font-size="11" fill="#666666">4,515</text>
+<text x="66" y="719" font-size="11" text-anchor="end" fill="#666666">envoy</text>
+<path d="M74 709h74.9a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-74.9z" fill="#c4c8ce"/>
+<text x="156.9" y="719" font-size="11" fill="#666666">4,316</text>
+<text x="66" y="737" font-size="11" text-anchor="end" fill="#666666">lighttpd</text>
+<path d="M74 727h69.5a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-69.5z" fill="#c4c8ce"/>
+<text x="151.5" y="737" font-size="11" fill="#666666">4,014</text>
+<text x="66" y="755" font-size="11" text-anchor="end" fill="#666666">haproxy</text>
+<path d="M74 745h64.2a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-64.2z" fill="#c4c8ce"/>
+<text x="146.2" y="755" font-size="11" fill="#666666">3,723</text>
+<text x="66" y="773" font-size="11" text-anchor="end" fill="#666666">httpd</text>
+<path d="M74 763h56.5a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-56.5z" fill="#c4c8ce"/>
+<text x="138.5" y="773" font-size="11" fill="#666666">3,295</text>
+<text x="309.333" y="550" font-size="14" font-weight="600" fill="#191919">1 MiB responses, http/3</text>
+<text x="309.333" y="567" font-size="11" fill="#666666">requests per second</text>
+<path d="M382.833 580V706" stroke="#d8dbe0"/>
+<text x="375.333" y="593" font-size="11" text-anchor="end" fill="#191919" font-weight="600">upstreamer</text>
+<path d="M383.333 583h146.3a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-146.3z" fill="#257de0"/>
+<text x="537.7" y="593" font-size="11" fill="#191919" font-weight="600">4,424</text>
+<text x="375.333" y="611" font-size="11" text-anchor="end" fill="#666666">nginx</text>
+<path d="M383.333 601h118.0a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-118.0z" fill="#c4c8ce"/>
+<text x="509.3" y="611" font-size="11" fill="#666666">3,585</text>
+<text x="375.333" y="629" font-size="11" text-anchor="end" fill="#666666">h2o</text>
+<path d="M383.333 619h104.7a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-104.7z" fill="#c4c8ce"/>
+<text x="496.1" y="629" font-size="11" fill="#666666">3,191</text>
+<text x="375.333" y="647" font-size="11" text-anchor="end" fill="#666666">caddy</text>
+<path d="M383.333 637h63.5a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-63.5z" fill="#c4c8ce"/>
+<text x="454.8" y="647" font-size="11" fill="#666666">1,970</text>
+<text x="375.333" y="665" font-size="11" text-anchor="end" fill="#666666">haproxy</text>
+<path d="M383.333 655h61.7a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-61.7z" fill="#c4c8ce"/>
+<text x="453.0" y="665" font-size="11" fill="#666666">1,915</text>
+<text x="375.333" y="683" font-size="11" text-anchor="end" fill="#666666">traefik</text>
+<path d="M383.333 673h58.3a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-58.3z" fill="#c4c8ce"/>
+<text x="449.7" y="683" font-size="11" fill="#666666">1,817</text>
+<text x="375.333" y="701" font-size="11" text-anchor="end" fill="#666666">envoy</text>
+<path d="M383.333 691h54.0a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-54.0z" fill="#c4c8ce"/>
+<text x="445.3" y="701" font-size="11" fill="#666666">1,688</text>
+<text x="618.667" y="550" font-size="14" font-weight="600" fill="#191919">10,000 idle tls connections</text>
+<text x="618.667" y="567" font-size="11" fill="#666666">memory, less is better</text>
+<path d="M692.167 580V778" stroke="#d8dbe0"/>
+<text x="684.667" y="593" font-size="11" text-anchor="end" fill="#191919" font-weight="600">upstreamer</text>
+<path d="M692.667 583h0.0a2.65622 2.65622 0 0 1 2.65622 2.65622v6.68757a2.65622 2.65622 0 0 1 -2.65622 2.65622h-0.0z" fill="#257de0"/>
+<text x="700.3" y="593" font-size="11" fill="#191919" font-weight="600">20 MiB</text>
+<text x="684.667" y="611" font-size="11" text-anchor="end" fill="#666666">h2o</text>
+<path d="M692.667 601h6.0a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-6.0z" fill="#c4c8ce"/>
+<text x="706.7" y="611" font-size="11" fill="#666666">67 MiB</text>
+<text x="684.667" y="629" font-size="11" text-anchor="end" fill="#666666">sozu</text>
+<path d="M692.667 619h24.9a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-24.9z" fill="#c4c8ce"/>
+<text x="725.6" y="629" font-size="11" fill="#666666">207 MiB</text>
+<text x="684.667" y="647" font-size="11" text-anchor="end" fill="#666666">envoy</text>
+<path d="M692.667 637h30.4a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-30.4z" fill="#c4c8ce"/>
+<text x="731.1" y="647" font-size="11" fill="#666666">248 MiB</text>
+<text x="684.667" y="665" font-size="11" text-anchor="end" fill="#666666">lighttpd</text>
+<path d="M692.667 655h32.3a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-32.3z" fill="#c4c8ce"/>
+<text x="732.9" y="665" font-size="11" fill="#666666">262 MiB</text>
+<text x="684.667" y="683" font-size="11" text-anchor="end" fill="#666666">haproxy</text>
+<path d="M692.667 673h40.7a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-40.7z" fill="#c4c8ce"/>
+<text x="741.3" y="683" font-size="11" fill="#666666">324 MiB</text>
+<text x="684.667" y="701" font-size="11" text-anchor="end" fill="#666666">nginx</text>
+<path d="M692.667 691h44.1a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-44.1z" fill="#c4c8ce"/>
+<text x="744.7" y="701" font-size="11" fill="#666666">349 MiB</text>
+<text x="684.667" y="719" font-size="11" text-anchor="end" fill="#666666">caddy</text>
+<path d="M692.667 709h54.2a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-54.2z" fill="#c4c8ce"/>
+<text x="754.8" y="719" font-size="11" fill="#666666">424 MiB</text>
+<text x="684.667" y="737" font-size="11" text-anchor="end" fill="#666666">ferron</text>
+<path d="M692.667 727h62.1a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-62.1z" fill="#c4c8ce"/>
+<text x="762.8" y="737" font-size="11" fill="#666666">483 MiB</text>
+<text x="684.667" y="755" font-size="11" text-anchor="end" fill="#666666">traefik</text>
+<path d="M692.667 745h71.3a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-71.3z" fill="#c4c8ce"/>
+<text x="772.0" y="755" font-size="11" fill="#666666">551 MiB</text>
+<text x="684.667" y="773" font-size="11" text-anchor="end" fill="#666666">httpd</text>
+<path d="M692.667 763h146.3a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-146.3z" fill="#c4c8ce"/>
+<text x="847.0" y="773" font-size="11" fill="#666666">1,108 MiB</text>
+</svg>
