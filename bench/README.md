@@ -567,9 +567,10 @@ On the bench host:
     nix run .#bench -- full --deadline 06:30
     nix run .#bench -- report --label full --markdown docs/benchmarks.md --charts docs/img
 
-`report --charts DIR` draws the `lan` micro-scenarios as SVG bars, one panel per
-scenario and one file per page theme (`benchmarks-light.svg`,
-`benchmarks-dark.svg`). `report --markdown` writes the benchmarks page; `--summary FILE` builds it from
+`report --charts DIR` draws two figures as SVG bars, each in one file per page
+theme: the `lan` micro-scenarios, a panel per scenario (`benchmarks-light.svg`,
+`benchmarks-dark.svg`), and the highest rate each server sustained in the `lan`
+and `inet` mix cells (`page-load-light.svg`, `page-load-dark.svg`). `report --markdown` writes the benchmarks page; `--summary FILE` builds it from
 a stored summary JSON, and `--loopback-summary FILE` adds an earlier loopback
 run's closed-loop tables as a historical section.
 

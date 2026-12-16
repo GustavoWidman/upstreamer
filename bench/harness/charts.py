@@ -1,15 +1,18 @@
-"""SVG charts of a run's closed-loop results (`bench report --charts DIR`).
+"""SVG charts of a run's results (`bench report --charts DIR`).
 
-One figure, small multiples: a panel per scenario, a bar per server, upstreamer's in the accent
-color and every other server's in gray. Bars start at zero and each panel has a scale of its own.
-Every server with a result is drawn, whoever wins. GitHub shows an image without its page's
-styles, so each figure is written twice, for a light and a dark page.
+Two figures of small multiples: the micro-scenarios, a panel each, and the mix cells' capacities,
+a panel per path and protocol. A panel has a bar per server, upstreamer's in the accent color and
+every other server's in gray. Bars start at zero and each panel has a scale of its own. Every
+server with a result is drawn, whoever wins. GitHub shows an image without its page's styles, so
+each figure is written twice, for a light and a dark page.
 """
 
 from html import escape
 from pathlib import Path
 
-PANELS = (
+from .report import rate_label
+
+SCENARIOS = (
     ("h1-tls", "http/1.1 over tls"),
     ("h2-tls", "http/2"),
     ("h3", "http/3"),
@@ -20,6 +23,8 @@ PANELS = (
     ("large-response-h3", "1 MiB responses, http/3"),
     ("idle-tls", "10,000 idle tls connections"),
 )
+PATHS = (("lan", "same network"), ("inet", "40 ms away"))
+PROTOCOLS = (("h1", "http/1.1"), ("h2", "http/2"), ("h3", "http/3"))
 COLUMNS = 3
 WIDTH = 900
 GUTTER = 28
@@ -46,8 +51,12 @@ def number(v: float) -> str:
     return f"{v:,.0f}"
 
 
+# A panel: its title, its unit and, the best first, each server's (name, value, label).
+Panel = tuple[str, str, list[tuple[str, float, str]]]
+
+
 def bars(group: dict) -> list[tuple[str, float, str]]:
-    """(server, value, label) of every server that has a result, the best first."""
+    """The bars of a micro-scenario."""
     memory = group["scenario"] == "idle-tls"
     out = []
     for server, s in group["servers"].items():
@@ -64,10 +73,47 @@ def bars(group: dict) -> list[tuple[str, float, str]]:
     return sorted(out, key=lambda b: b[1], reverse=not memory)
 
 
-def panel(title: str, group: dict, x: float, y: float, width: float, c: dict) -> list[str]:
-    rows = bars(group)
-    top = max(v for _, v, _ in rows)
-    unit = "memory, less is better" if group["scenario"] == "idle-tls" else "requests per second"
+def micro_panels(summary: dict, path: str, profile: str) -> list[Panel]:
+    groups = {
+        g["scenario"]: bars(g)
+        for g in summary.get("groups", [])
+        if g["mode"] == "closed" and g.get("path") == path and g["profile"] == profile
+    }
+    return [
+        (title, "memory, less is better" if s == "idle-tls" else "requests per second", groups[s])
+        for s, title in SCENARIOS
+        if groups.get(s)
+    ]
+
+
+def capacity_bars(cell: dict) -> list[tuple[str, float, str]]:
+    """The highest offered rate each server sustained in a mix cell. One that sustained the
+    ladder's top could do more, and one below its first rung has no bar, only the bound."""
+    out = []
+    for server, s in cell["servers"].items():
+        if server == "direct":
+            continue
+        rate = s["capacity_rate"]
+        if rate is None:
+            out.append((server, 0.0, "<" + rate_label(cell["rungs"][0])))
+        else:
+            out.append((server, rate, ("≥" if s["censored"] else "") + rate_label(rate)))
+    return sorted(out, key=lambda b: (-b[1], b[0]))
+
+
+def mix_panels(summary: dict, profile: str) -> list[Panel]:
+    cells = {(c["path"], c["protocol"]): capacity_bars(c) for c in summary.get("mix", []) if c["profile"] == profile}
+    return [
+        (f"{title}, {where}", "page requests per second, sustained", cells[path, protocol])
+        for path, where in PATHS
+        for protocol, title in PROTOCOLS
+        if cells.get((path, protocol))
+    ]
+
+
+def draw(panel: Panel, x: float, y: float, width: float, c: dict) -> list[str]:
+    title, unit, rows = panel
+    top = max(v for _, v, _ in rows) or 1.0
     x0 = x + LABEL + 8
     span = width - LABEL - 8 - VALUE
     out = [
@@ -90,21 +136,15 @@ def panel(title: str, group: dict, x: float, y: float, width: float, c: dict) ->
     return out
 
 
-def figure(summary: dict, path: str, profile: str, theme: str) -> str:
+def figure(panels: list[Panel], theme: str) -> str:
     c = THEMES[theme]
-    groups = {
-        g["scenario"]: g
-        for g in summary["groups"]
-        if g["mode"] == "closed" and g.get("path") == path and g["profile"] == profile and bars(g)
-    }
-    shown = [(title, groups[s]) for s, title in PANELS if s in groups]
     width = (WIDTH - GUTTER * (COLUMNS - 1)) / COLUMNS
     body, y = [], 4.0
-    for i in range(0, len(shown), COLUMNS):
-        line = shown[i : i + COLUMNS]
-        for k, (title, g) in enumerate(line):
-            body += panel(title, g, k * (width + GUTTER), y, width, c)
-        y += HEAD + ROW * max(len(bars(g)) for _, g in line) + FOOT
+    for i in range(0, len(panels), COLUMNS):
+        line = panels[i : i + COLUMNS]
+        for k, p in enumerate(line):
+            body += draw(p, k * (width + GUTTER), y, width, c)
+        y += HEAD + ROW * max(len(rows) for _, _, rows in line) + FOOT
     height = y - FOOT + 4
     return "\n".join(
         [
@@ -119,10 +159,12 @@ def figure(summary: dict, path: str, profile: str, theme: str) -> str:
 
 
 def write(summary: dict, directory: Path, path: str = "lan", profile: str = "fleet") -> list[Path]:
+    """Writes the figures that have a result to draw."""
     directory.mkdir(parents=True, exist_ok=True)
     files = []
-    for theme in THEMES:
-        f = directory / f"benchmarks-{theme}.svg"
-        f.write_text(figure(summary, path, profile, theme))
-        files.append(f)
+    for name, panels in (("benchmarks", micro_panels(summary, path, profile)), ("page-load", mix_panels(summary, profile))):
+        for theme in THEMES if panels else ():
+            f = directory / f"{name}-{theme}.svg"
+            f.write_text(figure(panels, theme))
+            files.append(f)
     return files
