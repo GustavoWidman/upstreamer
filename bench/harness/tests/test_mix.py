@@ -152,16 +152,31 @@ class Page(unittest.TestCase):
     def test_page_from_the_fixture_summary(self):
         summary = json.loads((FIXTURES / "summary.json").read_text())
         page = docs.page(summary, REPO)
-        for want in ("## The network paths", "## The request mix", "## Mix cells",
-                     "HTTP/1.1 over TLS (h1-mix) / fleet / lan path", "Proxy CPU per request (µs, cgroup) at equal offered load",
-                     "### Capacity", "≥ 32k (ladder top)", "Memory against load", "## Micro-scenarios on `lan`",
-                     "### h1 v", "## Method and fairness", "| html | 5.3% |"):
+        for want in ("## Page loads", "img/page-load-dark.svg", "## The network paths", "## The request mix",
+                     "### HTTP/1.1 over TLS, same network (`lan`)", "| ≥ 32,000 |", "Proxy CPU per request, in µs, at each rate:",
+                     "## Every server, one thing at a time", "### `h1`", "## Method and fairness", "| html | 5.3% |"):
             self.assertIn(want, page)
         self.assertNotIn("Loopback (historical)", page)
         loop = json.loads((FIXTURES / "summary.json").read_text())
         for g in loop["groups"]:
             g["path"] = "loopback"
         self.assertIn("## Loopback (historical)", docs.page(summary, REPO, loop))
+
+    def test_the_machine_section_names_the_run(self):
+        session = {"started": "2026-12-16T10:00:00+00:00", "host": {"kernel": "7.3.8"}, "tools": {"nginx": "1.29.7", "wrk": "4.2.0"}}
+        page = docs.page({"sessions": [session]}, REPO, build="commit `abc`")
+        for want in ("on 2026-12-16", "Linux 7.3.8", "| **upstreamer** | commit `abc` |", "| nginx | 1.29.7 |", "| wrk 4.2.0 | HTTP/1.1 |"):
+            self.assertIn(want, page)
+
+    def test_a_difference_between_lower_bounds_is_one_or_unknown(self):
+        def row(own, best, less=False):
+            return docs._compared("t", {"upstreamer": own, "h2o": best, "caddy": (best[0] * (2 if less else 0.5), "x", False)}, less)[2:]
+
+        self.assertEqual(row((150, "150", False), (100, "100", False)), ["100 (h2o)", "+50%"])
+        self.assertEqual(row((150, "≥ 150", True), (100, "100", False)), ["100 (h2o)", "at least +50%"])
+        self.assertEqual(row((75, "75", False), (100, "≥ 100", True)), ["≥ 100 (h2o)", "at most -25%"])
+        self.assertEqual(row((75, "≥ 75", True), (100, "≥ 100", True)), ["≥ 100 (h2o)", "unknown"])
+        self.assertEqual(row((20, "20", False), (80, "80", False), less=True), ["80 (h2o)", "-75%"])
 
 
 if __name__ == "__main__":

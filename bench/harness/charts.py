@@ -91,7 +91,7 @@ def capacity_bars(cell: dict) -> list[tuple[str, float, str]]:
     ladder or the load client ended first. A server below the first rung has no bar, only the
     bound."""
     out = []
-    for server, s in cell["servers"].items():
+    for server, s in sorted(cell["servers"].items(), key=lambda kv: (not kv[1]["censored"], kv[0])):
         if server == "direct":
             continue
         rate = s["capacity_rate"]
@@ -99,7 +99,7 @@ def capacity_bars(cell: dict) -> list[tuple[str, float, str]]:
             out.append((server, 0.0, "<" + rate_label(cell["rungs"][0])))
         else:
             out.append((server, rate, ("≥" if s["censored"] else "") + rate_label(rate)))
-    return sorted(out, key=lambda b: (-b[1], b[0]))
+    return sorted(out, key=lambda b: -b[1])
 
 
 def mix_panels(summary: dict, profile: str) -> list[Panel]:

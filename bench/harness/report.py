@@ -34,6 +34,17 @@ def load(root: Path, sessions: list[str] | None = None, label: str | None = None
     return records
 
 
+def load_sessions(root: Path, label: str | None = None) -> list[dict]:
+    """When, where and with which tools each session that holds results ran, oldest first."""
+    sessions = []
+    for path in sorted((root / "sessions").glob("*/session.json")):
+        session = json.loads(path.read_text())
+        kept = any(f.exists() and f.stat().st_size for f in (path.with_name("results.jsonl"), path.with_name("mix.jsonl")))
+        if kept and (label is None or session.get("label") == label):
+            sessions.append({k: session.get(k) for k in ("id", "started", "bench_git", "host", "tools")})
+    return sessions
+
+
 @dataclass
 class Stat:
     metric: str
