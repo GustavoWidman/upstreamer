@@ -130,6 +130,13 @@ namespace forwards between the two, so `direct` crosses the same edge link.
 Every server sees the same network: the paths change nothing in their
 configs except the addresses they listen on, proxy to and trust.
 
+The client's namespace sets `net.ipv4.tcp_tw_reuse=1`: a local port whose
+connection closed more than a second ago takes a new one. Linux does this on
+loopback by default and not on other links. oha connects from one address, so
+in `tls-handshake` a server that lets the client close first (nginx, lighttpd,
+sozu) would leave it without free ports after two or three seconds. The
+proxy's and the origin's namespaces keep the kernel's defaults.
+
 `inet-tail`'s loss is the path's own: what a light flow loses, as the FCC's
 panel measures it by echoing about 2,000 small UDP packets an hour from each
 home. Under 0.4% over a round trip at p80 is under 0.2% each way. A TCP

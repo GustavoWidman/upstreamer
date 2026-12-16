@@ -175,7 +175,7 @@ SCENARIOS = {
         ),
         Scenario(
             "tls-handshake",
-            2,
+            3,
             "HTTP/1.1 over TLS 1.3, full handshake per request (new connection each time)",
             Endpoint.TLS,
             Protocol.H1,
