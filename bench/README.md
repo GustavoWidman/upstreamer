@@ -338,7 +338,8 @@ lag well above it means the thread had other work ready, wake lag itself means
 the thread was not running. A request the server's stream limit holds back is
 in no lag: that wait is the server's, and its latency already shows it. The
 run is flagged `loadgen_lagged` when send lag's p99 exceeds 1 ms
-(`--lag-limit-us`). The result also carries the client's user and system time
+(`--lag-limit-us`), or a twentieth of the path's round trip where that is more:
+2 ms on `inet`, where no request takes under 40 ms. The result also carries the client's user and system time
 and its voluntary and involuntary context switches over the window, and the
 harness adds each role's CPUs' softirq share and softirqs per second.
 

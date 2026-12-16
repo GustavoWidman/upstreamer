@@ -99,6 +99,10 @@ class DelayedPath(unittest.TestCase):
             self.assertEqual(client.slo_p99_ms(p, None), 1000)
         self.assertEqual(client.slo_p99_ms(self.inet, 532), 1064)
 
+    def test_lag_limit_follows_the_round_trip(self):
+        self.assertEqual([client.lag_limit_us(p, 1000) for p in (self.lan, self.inet, self.tail)], [1000, 2000, 4000])
+        self.assertEqual(client.lag_limit_us(self.inet, 100_000), 100_000)
+
     def test_delayed_completion_counts_the_window_sessions(self):
         for p in (self.inet, self.tail):
             # Completions inside the window lag the offered rate; the window's sessions all completed.

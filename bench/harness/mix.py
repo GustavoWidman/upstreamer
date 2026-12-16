@@ -389,7 +389,7 @@ def common_args(sp, label: str, reps: int) -> None:
     sp.add_argument("--duration", type=float, default=8, help="seconds measured per rung")
     sp.add_argument("--warmup", type=float, default=2, help="seconds of settling per rung")
     sp.add_argument("--drain", type=float, default=10, help="seconds the client waits for sessions still open")
-    sp.add_argument("--lag-limit-us", type=int, default=1000, help="send lag p99 above which a run is flagged loadgen_lagged")
+    sp.add_argument("--lag-limit-us", type=int, default=1000, help="send lag p99 above which a run is flagged loadgen_lagged; on a path with delay at least a twentieth of its round trip")
     sp.add_argument("--seed", type=int, default=1, help="trace seed; repetition r uses seed + r")
     sp.add_argument("--inputs", type=Path, help="trace inputs JSON (default: bench/client/inputs.json, built in)")
     sp.add_argument("--quiet-wait", type=float, default=QUIET_WAIT_MAX_S, help="max seconds to wait for a quiet host")
