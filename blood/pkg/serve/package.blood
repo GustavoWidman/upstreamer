@@ -13,6 +13,8 @@ Package {
         Dep { name: "sys", allow_ffi: true }
         Dep { name: "h1" }
         Dep { name: "h2" }
+        Dep { name: "h3" }
+        Dep { name: "quic", caps: [.Fs] }
         Dep { name: "route" }
         Dep { name: "files", allow_ffi: true }
         Dep { name: "encode" }

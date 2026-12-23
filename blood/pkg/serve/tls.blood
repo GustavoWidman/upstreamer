@@ -42,16 +42,19 @@ linear struct GenTls {
     trust: Option<std.sync.Shared<tls13.Trust>>,
     /// Fresh random bytes for the core's `Rng`.
     seed: [u8; 32],
+    /// What the cores share for QUIC.
+    steer: Option<Steer>,
 }
 
 fn GenTls.none() -> GenTls {
-    GenTls { certs: secure.Certs.new(tls13.TicketKeys.new([0; 4], [0; 32], 0)), trust: .None, seed: [0; 32] }
+    GenTls { certs: secure.Certs.new(tls13.TicketKeys.new([0; 4], [0; 32], 0)), trust: .None, seed: [0; 32], steer: .None }
 }
 
 fn GenTls.release(move t: GenTls) {
-    let GenTls { certs, trust, .. } = move t
+    let GenTls { certs, trust, steer, .. } = move t
     certs.wipe()
     match move trust { .Some(x) => std.sync.Shared.release(move x), .None => {} }
+    match move steer { .Some(x) => Steer.release(move x), .None => {} }
 }
 
 /// Gives the generation the certificates, the roots origins are checked against, and 32 fresh
@@ -59,8 +62,10 @@ fn GenTls.release(move t: GenTls) {
 /// them.
 pub fn Generation.with_tls(move g: Generation, move certs: secure.Certs, move trust: Option<std.sync.Shared<tls13.Trust>>, seed: [u8; 32]) -> Generation {
     let Generation { plan, limits, up, obs, tls } = move g
-    GenTls.release(move tls)
-    Generation { plan: move plan, limits: move limits, up: move up, obs: move obs, tls: GenTls { certs: move certs, trust: move trust, seed } }
+    let GenTls { certs: old, trust: roots, steer, .. } = move tls
+    old.wipe()
+    match move roots { .Some(x) => std.sync.Shared.release(move x), .None => {} }
+    Generation { plan: move plan, limits: move limits, up: move up, obs: move obs, tls: GenTls { certs: move certs, trust: move trust, seed, steer: move steer } }
 }
 
 /// How a handshake with an origin stands.

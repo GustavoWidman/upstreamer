@@ -706,6 +706,27 @@ closes the core's idle connections to origins, for a dial as for an accept.
 `Rt.rng.next()` gives 32 bytes that no peer can guess, without a system call: seeds and keys of
 handshakes come from it.
 
+### QUIC listeners
+
+A QUIC listener is, on each core, one UDP socket and one `quic.Endpoint` (`H3Sock`), and each of
+its connections a `Client` without a descriptor whose `h3` holds its `h3.Engine`. One run of
+`h3_event` reads the socket, runs the endpoint's timers, gives every event of the endpoint to the
+engine of its connection, takes that connection's turn, and sends what the endpoint has. A job
+that moves at another time takes its connection's turn at once and queues the socket's run
+(`h3_queue`) for the end of the loop's turn. The endpoint's deadline is one entry of the core's
+timers; the engines' deadlines are those of their clients.
+
+The kernel picks a core's socket by a datagram's addresses, so a client whose address changed may
+reach a core that does not have its connection. With a `Steer`, the endpoints issue connection ids
+that name their core (`quic.Config.core`), a socket that reads a datagram with a short header and
+another core's id appends it to that core's inbox and wakes it, and the owner takes its inbox when
+its poller is woken (`h3_mail`). A handshake stays where its first packet arrived.
+
+A listener that the plan drops, or a core that drains, stops taking connections
+(`Endpoint.set_accepting`) and keeps its socket until the endpoint's last connection is gone. A
+listener that comes back meanwhile takes the same socket again. The endpoint is built when the
+socket is bound, with the stream limit and the idle timeout of the plan of that moment.
+
 ### What the control loop sees of a core
 
 ```
@@ -722,6 +743,10 @@ Generation.with_observe(move g, move l: observe.Local) -> Generation needs { sys
 Generation.with_tls(move g, move certs: secure.Certs, move trust: Option<Shared<tls13.Trust>>, seed: [u8; 32]) -> Generation
     this core's copy of the certificates and ticket keys (`g.tls.certs.tls` is the `tls13.Context` of a
     server handshake), the roots for origins, and random bytes for the core's `Rng`
+serve.Steer.new(secret: [u8; 32]) / share(s) -> Steer / release(move s)         one for the life of the process
+Generation.with_steer(move g, move s: serve.Steer) -> Generation
+    a share of what the cores share for QUIC: the secret their connection ids are made under and
+    the inboxes through which they pass each other datagrams
 serve.now_ns() -> u64
 ```
 

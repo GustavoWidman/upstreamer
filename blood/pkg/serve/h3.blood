@@ -1,60 +1,860 @@
 namespace serve
 
-// The HTTP/3 driver, on `pkg/h3`: one `Client` per connection, one `Job` per stream. What
-// the pipeline and the proxy ask of it is written in drivers.blood.
+// The HTTP/3 driver, on `pkg/quic` and `pkg/h3`: one `Client` per QUIC connection, one `Job` per
+// stream. What the pipeline and the proxy ask of it is written in drivers.blood, and what a job
+// does on its stream in stream.blood.
+//
+// A QUIC listener is one UDP socket of this core and one `quic.Endpoint`. Its socket, its timer
+// or its entry on the ready list bring one run of `h3_event`:
+//
+// 1. Read datagrams and give them to the endpoint. The kernel picks a core's socket by a
+//    datagram's addresses, so a client whose address changed may reach a core that does not
+//    have its connection: a datagram whose connection id another core issued is passed to that
+//    core (`Steer`).
+// 2. Run the endpoint's timers and act on its events. Each goes to the engine of its
+//    connection, whose turn follows: the engine's operations are done to the endpoint and its
+//    events to the jobs, until it has neither.
+// 3. Send what the endpoint has, one connection after the other. What the socket has no room
+//    for stays in the socket's buffer until the poller reports room.
+// 4. Arm the endpoint's next deadline on the core's timers.
+//
+// A job that moves outside such a run, because its origin answered or its timer ran, gives its
+// connection a turn at once and queues the socket's run for the end of the loop's turn, so that
+// what several jobs made leaves together.
 
-/// A connection's engine, its streams by job, and what each stream still has to send.
-struct H3Conn {}
+/// Receives of one socket before what its connections answer is sent.
+const H3_READS: u64 = 4
+/// Rounds of receiving and sending one run of a socket takes before the core's other work gets
+/// its turn.
+const H3_ROUNDS: u64 = 8
+/// Operations and events one turn of a connection takes before the others get theirs.
+const H3_STEPS: u64 = 512
+/// Datagrams one send carries at most: what segmentation offload takes of the largest ones.
+const H3_SEND_DATAGRAMS: u64 = 40
+/// Bytes one run of a socket sends before the core's other work gets its turn.
+const H3_TURN_SEND: u64 = 1 << 20
+/// How long a connection has had no stream before the memory its busiest moment took is let go.
+const H3_TRIM_AFTER: u64 = 1_000_000_000
+/// Bytes of datagrams from other cores that wait for one core. A sender that outruns the
+/// owner loses datagrams here, as it would in the socket's own buffer.
+const PASS_MAX: u64 = 1 << 20
+/// What leads a passed datagram: the listener's address, the sender's, the address it was sent
+/// to, the ECN bits and its length.
+const PASS_HEAD: u64 = 58
 
-fn H3Conn.new() -> H3Conn { H3Conn {} }
-
-/// The connection's socket, timer or ready-list entry has something: `c` is out of its slab,
-/// and goes back with `k.rt.settle_client(ci, move c)`, which closes it once `c.s.dead`. Every
-/// job of a connection that ends is ended first (`job_ended`, `Rt.free_job`). A draining core
-/// (`k.rt.draining`) sends GOAWAY and closes the connection when its last stream ended.
-fn h3_run(mut k: Core, ci: u32, move c: Client) needs { sys.Os } {
-    c.s.dead = true
-    k.rt.settle_client(ci, move c)
+impl Mux for h3.Engine {
+    fn send_interim(mut e: h3.Engine, stream: u64, head: msg.ResponseHead) { h3.Engine.send_interim(mut e, stream, head) }
+    fn send_head(mut e: h3.Engine, stream: u64, head: msg.ResponseHead, length: Option<u64>, date: Option<[u8]>, end: bool) {
+        h3.Engine.send_head(mut e, stream, head, length, date, end)
+    }
+    fn room(mut e: h3.Engine, stream: u64) -> u64 { h3.Engine.room(mut e, stream) }
+    fn send_body(mut e: h3.Engine, stream: u64, d: [u8], end: bool) -> u64 { h3.Engine.send_body(mut e, stream, d, end) }
+    fn begin_data(mut e: h3.Engine, stream: u64) -> u64 { h3.Engine.begin_data(mut e, stream) }
+    fn take_out(mut e: h3.Engine) -> std.bytes.Bytes { std.mem.take(mut e.out) }
+    fn put_out(mut e: h3.Engine, move out: std.bytes.Bytes) { e.out = move out }
+    fn end_data(mut e: h3.Engine, stream: u64, end: bool) { h3.Engine.end_data(mut e, stream, end) }
+    fn read_body(mut e: h3.Engine, stream: u64, mut out: std.bytes.Bytes, max: u64) -> u64 { h3.Engine.read_body(mut e, stream, mut out, max) }
+    fn is_body_read(e: h3.Engine, stream: u64) -> bool { h3.Engine.is_body_read(e, stream) }
+    fn abort(mut e: h3.Engine, stream: u64) { h3.Engine.reset(mut e, stream, .InternalError) }
 }
 
-/// The token of job `ji` of connection `ci` ran: its origin has bytes or room, its name was
-/// looked up, or a deadline of its attempt passed. Calls `proxy_run` with both out of their
-/// slabs and the job's generation (`Core.take_gen`, `put_gen`).
-fn h3_run_job(mut k: Core, ci: u32, ji: u32) needs { sys.Os } {}
+/// The datagrams other cores read for the connections of one core, one after the other, each
+/// behind `PASS_HEAD` bytes.
+struct Inbox {
+    /// Wakes the core. Absent until the core serves.
+    waker: Option<sys.Waker>,
+    mail: std.bytes.Bytes,
+}
 
-fn h3_respond(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {}
+/// What the cores share for QUIC: the secret their connection ids are made under, so that an
+/// id names its core to every other one, and each core's inbox. The control loop makes one for
+/// the life of the process and gives every generation of every core a share.
+pub linear struct Steer {
+    priv secret: [u8; 32],
+    priv boxes: std.sync.Shared<std.sync.Mutex<Vec<Inbox>>>,
+}
 
-fn h3_request_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {}
+/// `secret` is 32 random bytes.
+pub fn Steer.new(secret: [u8; 32]) -> Steer {
+    let boxes: Vec<Inbox> = []
+    Steer { secret, boxes: std.sync.Shared.new_mutex(move boxes) }
+}
 
-fn h3_response_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {}
+pub fn Steer.share(s: Steer) -> Steer { Steer { secret: s.secret, boxes: s.boxes.share() } }
 
-fn h3_left(mut r: Rt, mut c: Client, mut j: Job) -> bool { false }
+pub fn Steer.release(move s: Steer) {
+    let Steer { boxes, .. } = move s
+    std.sync.Shared.release_mutex(move boxes)
+}
 
-fn h3_abort(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {}
+/// Gives the generation a share of what the cores share for QUIC. Without one a core issues
+/// connection ids that name no core, and a client whose address changes may lose its connection.
+pub fn Generation.with_steer(move g: Generation, move s: Steer) -> Generation {
+    let Generation { plan, limits, up, obs, tls } = move g
+    let GenTls { certs, trust, seed, steer } = move tls
+    match move steer { .Some(x) => Steer.release(move x), .None => {} }
+    Generation { plan: move plan, limits: move limits, up: move up, obs: move obs, tls: GenTls { certs: move certs, trust: move trust, seed, steer: .Some(move s) } }
+}
 
-/// Passes the origin's 103 in `j.resp` on, unless the request has passed on `MAX_HINTS` or its
-/// field section is larger than `max_head_bytes`. False when it did not go.
-fn h3_hint(mut r: Rt, mut c: Client, mut j: Job, max_head_bytes: u32) -> bool { false }
+/// Core `core` serves: datagrams passed to it wake it through `waker`.
+fn Steer.serve(s: Steer, core: u16, waker: sys.Waker) {
+    let i = core.to_u64()
+    std.sync.Shared.with_mutex(s.boxes) { mut boxes =>
+        while boxes.len() <= i { boxes.push(Inbox { waker: .None, mail: std.bytes.Bytes.new() }) }
+        boxes[i].waker = .Some(waker)
+    }
+}
 
-/// What a core keeps for QUIC: its UDP sockets by listener, the connections by their IDs.
-/// A connection is a `Client` whose `s.fd` is -1.
-struct H3Rt {}
+fn put_addr(mut out: std.bytes.Bytes, a: quic.Addr) {
+    out.push_u64_be(a.hi)
+    out.push_u64_be(a.lo)
+    out.push_u16_be(a.port)
+}
 
-fn H3Rt.new() -> H3Rt { H3Rt {} }
+fn load_addr(d: [u8], at: u64) -> quic.Addr {
+    quic.Addr { hi: std.bytes.load_u64_be(d, at), lo: std.bytes.load_u64_be(d, at + 8), port: std.bytes.load_u16_be(d, at + 16) }
+}
+
+/// Leaves the datagram `d`, which came from `from` to `to` on the listener `listener`, for
+/// `core`. False when no such core serves: the datagram is the reader's to answer.
+fn Steer.pass(s: Steer, core: u8, listener: quic.Addr, from: quic.Addr, to: quic.Addr, ecn: u8, d: [u8]) -> bool needs { sys.Os } {
+    let i = core.to_u64()
+    let known = true
+    let wake: Option<sys.Waker> = std.sync.Shared.with_mutex(s.boxes) { mut boxes =>
+        if i >= boxes.len() || boxes[i].waker is .None {
+            known = false
+            .None
+        } else if d.len() > 0xffff || boxes[i].mail.len() + PASS_HEAD + d.len() > PASS_MAX {
+            .None
+        } else {
+            // The owner takes all that waits at once, so only the first datagram wakes it.
+            let first = boxes[i].mail.len() == 0
+            put_addr(mut boxes[i].mail, listener)
+            put_addr(mut boxes[i].mail, from)
+            put_addr(mut boxes[i].mail, to)
+            boxes[i].mail.push_u16_be(ecn.to_u16())
+            boxes[i].mail.push_u16_be(d.len().to_u16())
+            boxes[i].mail.push_bytes(d)
+            if first { boxes[i].waker } else { .None }
+        }
+    }
+    if wake is .Some(w) { w.wake() }
+    known
+}
+
+/// Exchanges what waits for `core` with `spare`, which is empty.
+fn Steer.take(s: Steer, core: u16, mut spare: std.bytes.Bytes) {
+    let i = core.to_u64()
+    std.sync.Shared.with_mutex(s.boxes) { mut boxes =>
+        if i < boxes.len() && boxes[i].mail.len() > 0 { std.mem.swap(mut boxes[i].mail, mut spare) }
+    }
+}
+
+/// A connection's engine and the jobs of its streams. What a stream still has to send is in
+/// its job (`source`) and in its origin's connection (`Up.pending`).
+struct H3Conn {
+    /// The engine, made when the handshake is done. One element of a `Vec`, so that it is
+    /// changed where it lies.
+    e: Vec<h3.Engine>,
+    streams: Streams,
+    conn: quic.Handle,
+    /// The socket of the connection's listener: an index into `H3Rt.socks`.
+    sock: u32,
+    /// The engine was told that the core drains.
+    leaving: bool,
+    /// The connection is among `H3Sock.leaving`.
+    parting: bool,
+    /// Since when the connection has had no stream, 0 once its memory was let go.
+    quiet_at: u64,
+}
+
+fn H3Conn.new() -> H3Conn {
+    H3Conn { e: [], streams: Streams.new(), conn: quic.Handle { index: 0, gen: 0 }, sock: NONE, leaving: false, parting: false, quiet_at: 0 }
+}
+
+/// How a send ended.
+@derive(Copy, Eq)
+enum Sent {
+    /// The endpoint has nothing more.
+    All,
+    /// The socket is full: what did not leave waits for its room.
+    Full,
+    /// Enough for one run: the endpoint has more.
+    More,
+}
+
+/// A QUIC listener of this core: its socket and its endpoint. They outlive the listener for as
+/// long as the endpoint has connections.
+struct H3Sock {
+    /// The socket and the endpoint, each the one element of its `Vec`, and none once closed.
+    udp: Vec<sys.Udp>,
+    q: Vec<quic.Endpoint>,
+    key: plan.ListenerKey,
+    /// The address of `key`, which names the listener to the other cores.
+    local: quic.Addr,
+    /// The listener's place in `Rt.listeners`.
+    li: u32,
+    /// The plan has the listener: new connections are taken.
+    bound: bool,
+    /// An edge was seen and no receive has found the socket empty since.
+    can_read: bool,
+    /// The poller watches for room to write.
+    wants_room: bool,
+    /// The socket's token is on the ready list.
+    queued: bool,
+    /// The time of the earliest entry in the core's timers, 0 without one.
+    armed: u64,
+    /// The client of each connection, by the index of its handle.
+    clients: Vec<u32>,
+    /// Connections that have said everything and close once the client has all of it.
+    leaving: Vec<quic.Handle>,
+    /// The datagrams of `sending`.
+    out: std.bytes.Bytes,
+    /// A send in progress, and how many of its bytes have left.
+    sending: Option<quic.Transmit>,
+    sent: u64,
+}
+
+/// The client slot of a connection, `NONE` when it has none.
+fn H3Sock.client_of(s: H3Sock, conn: quic.Handle) -> u32 {
+    let i = conn.index.to_u64()
+    if i < s.clients.len() { s.clients[i] } else { NONE }
+}
+
+fn H3Sock.forget(mut s: H3Sock, conn: quic.Handle) {
+    let i = conn.index.to_u64()
+    if i < s.clients.len() { s.clients[i] = NONE }
+}
+
+/// Sends the endpoint's datagrams until it has none, the socket is full, or enough left for
+/// one run.
+fn H3Sock.send(mut s: H3Sock, now: u64) -> Sent needs { sys.Os } {
+    let left: u64 = 0
+    while true {
+        if s.sending is .Some(t) {
+            while s.sent < t.len {
+                let full = false
+                let n = try {
+                    s.udp[0].send(t.to.socket(), t.from.ip(), t.ecn, s.out.view_range(s.sent, t.len), t.segment)?
+                } catch { _ => { full = true; 0 } }
+                if full { return .Full }
+                if n == 0 { break }
+                s.sent += n
+            }
+            s.sending = .None
+        }
+        if left >= H3_TURN_SEND { return .More }
+        let t = s.q[0].transmit(now, H3_SEND_DATAGRAMS, mut s.out) ?? return .All
+        left += t.len
+        s.sending = .Some(t)
+        s.sent = 0
+    }
+    .All
+}
+
+/// What a core keeps for QUIC: its UDP sockets and their endpoints. A connection is a `Client`
+/// whose `s.fd` is -1.
+struct H3Rt {
+    /// A closed socket keeps its place, for the listener that comes back.
+    socks: Vec<H3Sock>,
+    /// Scratch for one read of a stream.
+    buf: std.bytes.Bytes,
+    /// Wakes this core's poller.
+    waker: Option<sys.Waker>,
+    /// The cores share `secret`, and connection ids name their core.
+    steered: bool,
+    /// What connection ids, stateless resets and address validation tokens are made under.
+    secret: [u8; 32],
+    /// Datagrams other cores passed on, while they are taken.
+    mail: std.bytes.Bytes,
+}
+
+fn H3Rt.new() -> H3Rt {
+    H3Rt { socks: [], buf: std.bytes.Bytes.new(), waker: .None, steered: false, secret: [0; 32], mail: std.bytes.Bytes.new() }
+}
+
+/// Takes what a generation brings for QUIC, before its listeners are bound: the secret the cores
+/// share, once, and this core's place among them.
+fn h3_adopt(mut r: Rt, tls: GenTls) {
+    if r.h3.steered { return }
+    let .Some(s) = tls.steer else { return }
+    // A connection id has one byte for its core.
+    if r.cores > 256 { return }
+    let .Some(waker) = r.h3.waker else { return }
+    s.serve(r.index, waker)
+    r.h3.secret = s.secret
+    r.h3.steered = true
+}
 
 /// Opens the UDP socket of listener `li` on `addr` and registers it with a `KIND_UDP` token.
 /// Answers its descriptor, or the negated errno.
-fn h3_bind(mut r: Rt, li: u32, addr: std.sys.SocketAddr) -> i32 needs { sys.Os } { 0 }
+fn h3_bind(mut r: Rt, li: u32, addr: std.sys.SocketAddr) -> i32 needs { sys.Os } {
+    let si = r.h3.socks.len()
+    for i in 0..r.h3.socks.len() { if r.h3.socks[i].li == li { si = i } }
+    if si < r.h3.socks.len() && r.h3.socks[si].udp.len() > 0 {
+        // The socket outlived its listener for the connections it had.
+        r.h3.socks[si].bound = true
+        r.h3.socks[si].q[0].set_accepting(true)
+        return r.h3.socks[si].udp[0].fd()
+    }
+    let errno: i32 = 0
+    let opened: Vec<sys.Udp> = []
+    try { opened.push(sys.Udp.open(addr)?) } catch { e => { errno = e.code } }
+    if errno != 0 { return 0 - errno }
+    let fd = opened[0].fd()
+    try { r.poll.add_reader(fd, token(KIND_UDP, 0, si.to_u32()))? } catch { e => { errno = e.code } }
+    if errno != 0 {
+        sys.close(fd)
+        return 0 - errno
+    }
+    let alpn: Vec<Vec<u8>> = []
+    alpn.push([b for b in tls13.ALPN_H3[1..tls13.ALPN_H3.len()]])
+    let epoch = r.wall_offset / 1_000_000
+    let cfg = quic.Config {
+        core: if r.h3.steered { .Some(r.index.to_u8()) } else { .None },
+        secret: if r.h3.steered { r.h3.secret } else { r.rng.next() },
+        seed: r.rng.next(),
+        max_idle_timeout_ms: r.server.keep_alive,
+        max_bidi_streams: r.server.max_streams.to_u64(),
+        alpn: move alpn,
+        epoch_ms: if epoch > 0 { epoch.to_u64() } else { 0 },
+    }
+    let q: Vec<quic.Endpoint> = []
+    q.push(quic.Endpoint.new(move cfg))
+    let s = H3Sock {
+        udp: move opened, q: move q, key: plan.ListenerKey { addr, kind: .Quic }, local: quic.Addr.from_socket(addr), li,
+        bound: true, can_read: true, wants_room: false, queued: false, armed: 0, clients: [], leaving: [],
+        out: std.bytes.Bytes.new(), sending: .None, sent: 0,
+    }
+    if si == r.h3.socks.len() { r.h3.socks.push(move s) } else { r.h3.socks[si] = move s }
+    fd
+}
 
-/// Closes the socket of listener `li`, which the plan dropped or the core stops serving. Its
-/// connections live on until they end.
-fn h3_unbind(mut r: Rt, li: u32) needs { sys.Os } {}
+/// The plan dropped listener `li`, or the core stops serving: no connection is taken on it any
+/// more. Its socket stays for the connections it has, and closes with the last of them.
+fn h3_unbind(mut r: Rt, li: u32) needs { sys.Os } {
+    for si in 0..r.h3.socks.len() {
+        if r.h3.socks[si].li != li || r.h3.socks[si].udp.len() == 0 { continue }
+        r.h3.socks[si].bound = false
+        r.h3.socks[si].q[0].set_accepting(false)
+        h3_settle(mut r, si)
+    }
+}
 
-/// A UDP socket has datagrams, or a QUIC timer is due: `t` is its `KIND_UDP` token.
-fn h3_event(mut k: Core, t: u64, f: u8) needs { sys.Os } {}
+/// After anything was done to a socket's endpoint: arms its next deadline, and closes a socket
+/// whose listener is gone with the last of its connections.
+fn h3_settle(mut r: Rt, si: u64) needs { sys.Os } {
+    if !r.h3.socks[si].bound && r.h3.socks[si].q[0].connections() == 0 {
+        r.poll.remove(r.h3.socks[si].udp[0].fd())
+        while true {
+            let u = r.h3.socks[si].udp.pop() ?? break
+            sys.Udp.close(move u)
+        }
+        r.h3.socks[si].q.clear()
+        r.h3.socks[si].clients = []
+        r.h3.socks[si].leaving = []
+        r.h3.socks[si].out = std.bytes.Bytes.new()
+        r.h3.socks[si].sending = .None
+        return
+    }
+    let .Some(at) = r.h3.socks[si].q[0].deadline() else { return }
+    let armed = r.h3.socks[si].armed
+    if armed == 0 || at < armed {
+        r.h3.socks[si].armed = at
+        r.timers.push(at, token(KIND_UDP, 0, si.to_u32()))
+    }
+}
 
-/// The core drains: every connection gets a GOAWAY and closes when its last stream ended.
-fn h3_drain(mut k: Core) needs { sys.Os } {}
+/// Has the socket run before the loop next waits.
+fn h3_queue(mut r: Rt, si: u64) {
+    if si >= r.h3.socks.len() || r.h3.socks[si].queued { return }
+    r.h3.socks[si].queued = true
+    r.wake(token(KIND_UDP, 0, si.to_u32()))
+}
 
-/// The core ends: closes what is still open.
-fn h3_end(mut r: Rt) needs { sys.Os } {}
+/// A UDP socket has datagrams or room, a QUIC timer is due, or work was queued for the socket:
+/// `t` is its `KIND_UDP` token.
+fn h3_event(mut k: Core, t: u64, f: u8) needs { sys.Os } {
+    let si = token_index(t).to_u64()
+    if si >= k.rt.h3.socks.len() || k.rt.h3.socks[si].udp.len() == 0 { return }
+    let now = k.rt.now_ns
+    if f & READABLE != 0 { k.rt.h3.socks[si].can_read = true }
+    if k.rt.h3.socks[si].armed != 0 && k.rt.h3.socks[si].armed <= now { k.rt.h3.socks[si].armed = 0 }
+    k.rt.h3.socks[si].queued = false
+    let rounds: u64 = 0
+    while true {
+        let got: u64 = 0
+        if k.rt.h3.socks[si].can_read {
+            if k.gens[k.rt.cur.to_u64()] is .Some(g) { got = h3_receive(mut k.rt, g, si) }
+        }
+        h3_serve(mut k, si)
+        let sent = k.rt.h3.socks[si].send(now)
+        h3_sent(mut k.rt, si, sent)
+        rounds += 1
+        if got == 0 || !(sent is .All) { break }
+        if rounds == H3_ROUNDS {
+            h3_queue(mut k.rt, si)
+            break
+        }
+    }
+    h3_settle(mut k.rt, si)
+}
+
+/// Follows a send up: a full socket is watched for room, and an endpoint that has more runs
+/// again.
+fn h3_sent(mut r: Rt, si: u64, sent: Sent) needs { sys.Os } {
+    let wants = sent is .Full
+    if wants != r.h3.socks[si].wants_room {
+        let fd = r.h3.socks[si].udp[0].fd()
+        let ok = try { r.poll.modify(fd, token(KIND_UDP, 0, si.to_u32()), true, wants)?; true } catch { _ => false }
+        if ok { r.h3.socks[si].wants_room = wants }
+    }
+    if sent is .More { h3_queue(mut r, si) }
+}
+
+/// Reads the socket a few times and gives each datagram to the endpoint, or to the core whose
+/// connection id it carries. Answers how many datagrams came.
+fn h3_receive(mut r: Rt, g: Gen, si: u64) -> u64 needs { sys.Os } {
+    let now = r.now_ns
+    let steered = r.h3.steered
+    let secret = r.h3.secret
+    let me = r.index
+    let total: u64 = 0
+    for _n in 0..H3_READS {
+        let empty = false
+        let n = try { r.h3.socks[si].udp[0].receive()? } catch { _ => { empty = true; 0 } }
+        if empty {
+            // Nothing waits, or an error of an earlier send: the next datagram is a new edge.
+            r.h3.socks[si].can_read = false
+            break
+        }
+        total += n
+        for i in 0..n {
+            let d = r.h3.socks[si].udp[0].datagram(i)
+            if steered && r.h3.socks[si].pass(g.tls, secret, me, d) { continue }
+            r.h3.socks[si].take(now, d, g.tls.certs.tls)
+        }
+    }
+    total
+}
+
+/// Passes datagram `d` of the last receive on when its connection id names another core.
+fn H3Sock.pass(mut s: H3Sock, tls: GenTls, secret: [u8; 32], me: u16, d: sys.Datagram) -> bool needs { sys.Os } {
+    let .Some(core) = quic.core_of(secret, s.udp[0].data(d)) else { return false }
+    if core.to_u16() == me { return false }
+    let .Some(steer) = tls.steer else { return false }
+    steer.pass(core, s.local, quic.Addr.from_socket(d.from), quic.Addr.from_socket(d.to), d.ecn, s.udp[0].data(d))
+}
+
+/// Gives datagram `d` of the last receive to the endpoint.
+fn H3Sock.take(mut s: H3Sock, now: u64, d: sys.Datagram, certs: tls13.Context) {
+    s.q[0].receive(now, quic.Addr.from_socket(d.from), quic.Addr.from_socket(d.to), d.ecn, mut s.udp[0].data(d), certs)
+}
+
+/// Other cores passed datagrams on: each goes to the endpoint of its listener.
+fn h3_mail(mut k: Core) needs { sys.Os } {
+    if !k.rt.h3.steered { return }
+    let mail = std.mem.take(mut k.rt.h3.mail)
+    mail.clear()
+    if k.gens[k.rt.cur.to_u64()] is .Some(g) {
+        if g.tls.steer is .Some(s) { s.take(k.rt.index, mut mail) }
+        let now = k.rt.now_ns
+        let at: u64 = 0
+        while at + PASS_HEAD <= mail.len() {
+            let listener = load_addr(mail, at)
+            let from = load_addr(mail, at + 18)
+            let to = load_addr(mail, at + 36)
+            let ecn = (std.bytes.load_u16_be(mail, at + 54) & 3).to_u8()
+            let len = std.bytes.load_u16_be(mail, at + 56).to_u64()
+            at += PASS_HEAD
+            if len > mail.len() - at { break }
+            for si in 0..k.rt.h3.socks.len() {
+                if k.rt.h3.socks[si].udp.len() == 0 || k.rt.h3.socks[si].local != listener { continue }
+                k.rt.h3.socks[si].q[0].receive(now, from, to, ecn, mut mail.slice_mut(at, at + len), g.tls.certs.tls)
+                h3_queue(mut k.rt, si)
+                break
+            }
+            at += len
+        }
+    }
+    mail.clear()
+    k.rt.h3.mail = move mail
+}
+
+/// Runs the endpoint's timers, acts on its events until it has none, and closes the
+/// connections that have said everything and were heard.
+fn h3_serve(mut k: Core, si: u64) needs { sys.Os } {
+    let now = k.rt.now_ns
+    if k.rt.h3.socks[si].q[0].deadline() is .Some(at) {
+        if at <= now { k.rt.h3.socks[si].q[0].expire(now) }
+    }
+    while true {
+        let event = k.rt.h3.socks[si].q[0].next_event() ?? break
+        match event {
+            .Connected { conn } => h3_connected(mut k, si, conn),
+            .Readable { conn, .. } => h3_stream_event(mut k, si, conn, event),
+            .Writable { conn, .. } => h3_stream_event(mut k, si, conn, event),
+            .Stopped { conn, .. } => h3_stream_event(mut k, si, conn, event),
+            .Reset { conn, .. } => h3_stream_event(mut k, si, conn, event),
+            .Closed { conn, .. } => {
+                let ci = k.rt.h3.socks[si].client_of(conn)
+                let c = match k.rt.clients.take(ci) { .Some(c) => c, .None => continue }
+                if c.kind is .H3 && c.h3.conn == conn { h3_gone(mut k, mut c) }
+                k.rt.settle_client(ci, move c)
+            },
+        }
+    }
+    h3_part(mut k, si)
+}
+
+/// A handshake is done: the connection gets its client and its engine.
+fn h3_connected(mut k: Core, si: u64, conn: quic.Handle) needs { sys.Os } {
+    let .Some(remote) = k.rt.h3.socks[si].q[0].remote(conn) else { return }
+    let key = k.rt.h3.socks[si].key
+    let info = exchange.ConnInfo { remote: remote.socket(), local_port: key.addr.port(), scheme: .Https, proto: .H3, listener: key }
+    let ci = k.rt.clients.reserve()
+    let c = Client.new(-1, info)
+    c.kind = .H3
+    c.h3.conn = conn
+    c.h3.sock = si.to_u32()
+    let s = k.rt.server
+    let cfg = h3.Config {
+        max_fields: s.max_header_fields.to_u32(), max_head: s.max_head_bytes.to_u64(),
+        header_timeout_ms: s.header_timeout, keep_alive_ms: s.keep_alive,
+    }
+    c.h3.e.push(h3.Engine.new(cfg, k.rt.now_ms()))
+    let at = conn.index.to_u64()
+    while k.rt.h3.socks[si].clients.len() <= at { k.rt.h3.socks[si].clients.push(NONE) }
+    k.rt.h3.socks[si].clients[at] = ci
+    if k.gens[k.rt.cur.to_u64()] is .Some(g) { obs_accepted(mut k.rt, g, key) }
+    h3_turn(mut k, ci, mut c)
+    k.rt.settle_client(ci, move c)
+}
+
+/// An event of a stream goes to the engine of its connection, whose turn follows.
+fn h3_stream_event(mut k: Core, si: u64, conn: quic.Handle, event: quic.Event) needs { sys.Os } {
+    let ci = k.rt.h3.socks[si].client_of(conn)
+    let c = match k.rt.clients.take(ci) { .Some(c) => c, .None => return }
+    if c.kind is .H3 && c.h3.conn == conn && !c.s.dead {
+        match event {
+            .Readable { stream, .. } => c.h3.e[0].readable(stream),
+            .Writable { stream, .. } => c.h3.e[0].writable(stream),
+            .Stopped { stream, .. } => c.h3.e[0].peer_stopped(stream),
+            .Reset { stream, .. } => {
+                let failed = false
+                try { c.h3.e[0].peer_reset(stream)? } catch { _ => { failed = true } }
+                // The engine's next operation closes the connection. No stream is answered any more.
+                if failed { h3_drop(mut k, mut c) }
+            },
+            _ => {},
+        }
+        h3_turn(mut k, ci, mut c)
+    }
+    k.rt.settle_client(ci, move c)
+}
+
+/// Closes the connections that have said everything once the client has acknowledged all of
+/// it: a close would drop what QUIC still has to send or repeat.
+fn h3_part(mut k: Core, si: u64) needs { sys.Os } {
+    let at: u64 = 0
+    while at < k.rt.h3.socks[si].leaving.len() {
+        let conn = k.rt.h3.socks[si].leaving[at]
+        let ci = k.rt.h3.socks[si].client_of(conn)
+        let gone = true
+        match k.rt.clients.take(ci) {
+            .Some(c) => {
+                if c.kind is .H3 && c.h3.conn == conn && !c.s.dead {
+                    gone = false
+                    if k.rt.h3.socks[si].q[0].is_delivered(conn) {
+                        k.rt.h3.socks[si].q[0].close(conn, h3.Code.NoError.value(), "")
+                        h3_gone(mut k, mut c)
+                        gone = true
+                    }
+                }
+                k.rt.settle_client(ci, move c)
+            },
+            .None => {},
+        }
+        if !gone {
+            at += 1
+            continue
+        }
+        let last = k.rt.h3.socks[si].leaving.len() - 1
+        k.rt.h3.socks[si].leaving[at] = k.rt.h3.socks[si].leaving[last]
+        k.rt.h3.socks[si].leaving.truncate(last)
+    }
+}
+
+/// The connection's timer or ready-list entry has something: `c` is out of its slab, and goes
+/// back with `k.rt.settle_client(ci, move c)`, which frees it once `c.s.dead`.
+fn h3_run(mut k: Core, ci: u32, move c: Client) needs { sys.Os } {
+    let si = c.h3.sock.to_u64()
+    h3_turn(mut k, ci, mut c)
+    k.rt.settle_client(ci, move c)
+    h3_queue(mut k.rt, si)
+}
+
+/// The token of job `ji` of connection `ci` ran: its origin has bytes or room, its name was
+/// looked up, or a deadline of its attempt or of its request body passed.
+fn h3_run_job(mut k: Core, ci: u32, ji: u32) needs { sys.Os } {
+    let c = match k.rt.clients.take(ci) { .Some(c) => c, .None => return }
+    let si = c.h3.sock.to_u64()
+    if !c.s.dead { h3_job(mut k, mut c, ji) }
+    h3_turn(mut k, ci, mut c)
+    k.rt.settle_client(ci, move c)
+    h3_queue(mut k.rt, si)
+}
+
+fn h3_respond(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {
+    stream_respond(mut r, mut c.h3.e[0], mut j)
+}
+
+fn h3_request_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {
+    stream_request_body(mut r, mut c.h3.e[0], mut j, mut u)
+}
+
+fn h3_response_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {
+    match stream_response_body(mut r, mut c.h3.e[0], mut j, mut u) {
+        .Waiting => {},
+        .Finished => finish_response(mut r, mut c, mut j, mut u),
+        .Broken => break_response(mut r, mut c, mut j, mut u),
+    }
+}
+
+/// A job whose stream the client reset is ended when the engine says so, and a connection
+/// that ended takes its jobs with it: a job that still runs has a client that waits.
+fn h3_left(mut r: Rt, mut c: Client, mut j: Job) -> bool { c.s.dead }
+
+fn h3_abort(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {
+    c.h3.e[0].abort(j.stream)
+}
+
+/// Passes the origin's 103 in `j.resp` on. False when it did not go.
+fn h3_hint(mut r: Rt, mut c: Client, mut j: Job, max_head_bytes: u32) -> bool {
+    stream_hint(mut c.h3.e[0], mut j, max_head_bytes)
+}
+
+/// Does everything the connection can do at this moment: its engine's timers, the drain, and
+/// the engine's operations and events until it has neither.
+fn h3_turn(mut k: Core, ci: u32, mut c: Client) needs { sys.Os } {
+    if c.s.dead { return }
+    let now = k.rt.now_ns
+    let now_ms = k.rt.now_ms()
+    let si = c.h3.sock.to_u64()
+    let due = c.h3.e[0].deadline() ?? 0xffff_ffff_ffff_ffff
+    if now_ms >= due { c.h3.e[0].expire(now_ms) } else { c.h3.e[0].set_now(now_ms) }
+    if k.rt.draining && !c.h3.leaving {
+        c.h3.leaving = true
+        c.h3.e[0].go_away(now_ms)
+    }
+    h3_steps(mut k, ci, mut c)
+    if c.s.dead { return }
+    // Every answer is with QUIC, which may still have to send or repeat it.
+    if c.h3.e[0].is_over() && !c.h3.parting {
+        c.h3.parting = true
+        k.rt.h3.socks[si].leaving.push(c.h3.conn)
+    }
+    let at = match c.h3.e[0].deadline() { .Some(t) => t * 1_000_000, .None => 0 }
+    // A connection without a stream gives back, after a while, the memory its busiest moment took.
+    if !c.h3.e[0].is_idle() {
+        c.h3.quiet_at = 0
+    } else if c.served {
+        if c.h3.quiet_at == 0 { c.h3.quiet_at = now }
+        let trim = c.h3.quiet_at + H3_TRIM_AFTER
+        if now >= trim {
+            c.h3.e[0].trim()
+            c.served = false
+        } else if at == 0 || trim < at {
+            at = trim
+        }
+    }
+    c.deadline = at
+}
+
+/// Alternates the engine's operations, which are done to the endpoint, and its events, which
+/// go to the jobs, until it has neither.
+fn h3_steps(mut k: Core, ci: u32, mut c: Client) needs { sys.Os } {
+    let si = c.h3.sock.to_u64()
+    let conn = c.h3.conn
+    let now_ms = k.rt.now_ms()
+    let steps: u64 = 0
+    while true {
+        let before = steps
+        while true {
+            let op = c.h3.e[0].next_op() ?? break
+            steps += 1
+            match op {
+                .Open => {
+                    let opened = k.rt.h3.socks[si].q[0].open_uni(conn)
+                    c.h3.e[0].opened(opened)
+                },
+                .Read { stream, max } => {
+                    let buf = std.mem.take(mut k.rt.h3.buf)
+                    buf.clear()
+                    let got = k.rt.h3.socks[si].q[0].read(conn, stream, mut buf, max)
+                    let failed = false
+                    try { c.h3.e[0].receive(stream, buf, got.end, now_ms)? } catch { _ => { failed = true } }
+                    k.rt.h3.buf = move buf
+                    // The engine's next operation closes the connection. No stream is answered any more.
+                    if failed { h3_drop(mut k, mut c) }
+                },
+                .Write { stream } => {
+                    let n = k.rt.h3.socks[si].q[0].write(conn, stream, c.h3.e[0].output(stream))
+                    c.h3.e[0].wrote(stream, n)
+                },
+                .Finish { stream } => k.rt.h3.socks[si].q[0].finish(conn, stream),
+                .Reset { stream, code } => k.rt.h3.socks[si].q[0].reset(conn, stream, code),
+                .Stop { stream, code } => k.rt.h3.socks[si].q[0].stop(conn, stream, code),
+                .Close { code } => {
+                    k.rt.h3.socks[si].q[0].close(conn, code, "")
+                    h3_gone(mut k, mut c)
+                    return
+                },
+            }
+        }
+        while true {
+            let event = c.h3.e[0].next_event() ?? break
+            steps += 1
+            match event {
+                .Request { stream, end, length, refused } => h3_request(mut k, ci, mut c, stream, end, length, refused),
+                .Body { stream, .. } => {
+                    let ji = c.h3.streams.job(stream)
+                    if ji != NONE { h3_job(mut k, mut c, ji) }
+                },
+                .Room { stream } => {
+                    let ji = c.h3.streams.job(stream)
+                    if ji != NONE { h3_job(mut k, mut c, ji) }
+                },
+                .Reset { stream } => {
+                    let ji = c.h3.streams.remove(stream)
+                    if ji != NONE { h3_end(mut k, ji) }
+                },
+            }
+        }
+        if steps == before { return }
+        // A connection this busy lets the others run.
+        if steps >= H3_STEPS {
+            k.rt.wake_client(ci)
+            return
+        }
+    }
+}
+
+/// Starts the job of a request and runs it as far as it gets without waiting.
+fn h3_request(mut k: Core, ci: u32, mut c: Client, stream: u64, end: bool, length: Option<u64>, refused: Option<u16>) needs { sys.Os } {
+    let ji = k.rt.open_job(ci, c.info)
+    let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => return }
+    c.h3.e[0].take_head(stream, mut j.x.req)
+    j.stream = stream
+    // A body goes to an origin with the length its request declared, which the engine holds
+    // the client to, and in chunks otherwise.
+    j.req_framing = if end { .None } else { match length { .Some(n) => .Length(n), .None => .Chunked } }
+    c.h3.streams.add(stream, ji)
+    c.served = true
+    c.h3.quiet_at = 0
+    match move k.take_gen(j.gen) {
+        .Some(g) => {
+            match refused {
+                // Refused before it could be routed: no site, so no site headers.
+                .Some(status) => {
+                    bare(mut j, status)
+                    respond(mut k.rt, mut g, mut c, mut j)
+                },
+                .None => handle(mut k.rt, mut g, mut c, mut j),
+            }
+            if j.done { job_ended(mut k.rt, mut g, mut j) }
+            k.put_gen(j.gen, move g)
+        },
+        .None => { j.done = true },
+    }
+    h3_keep(mut k.rt, mut c, ji, move j)
+}
+
+/// Moves job `ji` on: its proxying, or what is left of its local body.
+fn h3_job(mut k: Core, mut c: Client, ji: u32) needs { sys.Os } {
+    let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => return }
+    match move k.take_gen(j.gen) {
+        .Some(g) => {
+            if !proxy_run(mut k.rt, mut g, mut c, mut j) && !j.done && j.head_sent {
+                stream_body(mut k.rt, mut c.h3.e[0], mut j)
+            }
+            if j.done { job_ended(mut k.rt, mut g, mut j) }
+            k.put_gen(j.gen, move g)
+        },
+        .None => { j.done = true },
+    }
+    h3_keep(mut k.rt, mut c, ji, move j)
+}
+
+/// Puts a job back after its step with the deadline of its request body armed, or frees a job
+/// that is done.
+fn h3_keep(mut r: Rt, mut c: Client, ji: u32, move j: Job) needs { sys.Os } {
+    if j.done {
+        // A job that ended without the end of its response leaves a stream that waits for one.
+        c.h3.e[0].abort(j.stream)
+        let _ = c.h3.streams.remove(j.stream)
+        r.free_job(ji, move j)
+        return
+    }
+    let at = ji.to_u64()
+    if j.idle != 0 && (r.jobs.armed[at] <= r.now_ns || j.idle < r.jobs.armed[at]) {
+        r.jobs.armed[at] = j.idle
+        r.timers.push(j.idle, token(KIND_JOB, r.jobs.gens[at], ji))
+    }
+    r.jobs.put(ji, move j)
+}
+
+/// Ends a job whose stream is over: what it holds of an origin is closed, never pooled.
+fn h3_end(mut k: Core, ji: u32) needs { sys.Os } {
+    let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => return }
+    match move k.take_gen(j.gen) {
+        .Some(g) => {
+            job_ended(mut k.rt, mut g, mut j)
+            k.put_gen(j.gen, move g)
+        },
+        .None => {},
+    }
+    k.rt.free_job(ji, move j)
+}
+
+/// Ends every job of the connection.
+fn h3_drop(mut k: Core, mut c: Client) needs { sys.Os } {
+    while true {
+        let ji = c.h3.streams.pop() ?? break
+        h3_end(mut k, ji)
+    }
+}
+
+/// The connection is over, whatever ended it: its jobs end, and its slot is freed when its
+/// client is settled.
+fn h3_gone(mut k: Core, mut c: Client) needs { sys.Os } {
+    h3_drop(mut k, mut c)
+    let si = c.h3.sock.to_u64()
+    if si < k.rt.h3.socks.len() { k.rt.h3.socks[si].forget(c.h3.conn) }
+    c.s.dead = true
+}
+
+/// The core ends: the streams still open are cut, and those that were answered leave their
+/// record.
+fn h3_stop(mut k: Core) needs { sys.Os } {
+    for i in 0..k.rt.clients.items.len() {
+        let c = match k.rt.clients.take(i.to_u32()) { .Some(c) => c, .None => continue }
+        if c.kind is .H3 { h3_drop(mut k, mut c) }
+        k.rt.clients.put(i.to_u32(), move c)
+    }
+}
+
+/// The core ends: every connection still open is closed, so that its client learns of it at
+/// once and not after its idle timeout, and the sockets close.
+fn h3_close(mut r: Rt) needs { sys.Os } {
+    let now = r.now_ns
+    for si in 0..r.h3.socks.len() {
+        if r.h3.socks[si].udp.len() == 0 { continue }
+        r.h3.socks[si].q[0].close_all(h3.Code.NoError.value(), "")
+        let _ = r.h3.socks[si].send(now)
+        while true {
+            let u = r.h3.socks[si].udp.pop() ?? break
+            sys.Udp.close(move u)
+        }
+    }
+}

@@ -75,6 +75,7 @@ pub fn run(index: u16, cores: u16, inbox: Mailbox, reports: std.sync.Channel<Fro
     }
     inbox.waker.with { mut w => { w = .Some(waker) } }
     let k = Core { rt: Rt.new(index, cores, move poll), gens: Vec.new_linear(), lookups: sys.Lookups.new(waker) }
+    k.rt.h3.waker = .Some(waker)
     k.rt.clock()
     let generation = g.plan.generation
     let failed = install(mut k, move g, reports)
@@ -95,6 +96,7 @@ pub fn run(index: u16, cores: u16, inbox: Mailbox, reports: std.sync.Channel<Fro
 fn cut_clients(mut k: Core) needs { sys.Os } {
     if k.rt.clients.live > 0 { observe.log.warn("core ${k.rt.index}: ${k.rt.clients.live} connections cut at the shutdown deadline") }
     h2_stop(mut k)
+    h3_stop(mut k)
     for i in 0..k.rt.clients.items.len() {
         let ci = i.to_u32()
         let c = match k.rt.clients.take(ci) { .Some(c) => c, .None => continue }
@@ -117,7 +119,7 @@ fn Core.finish(move k: Core) needs { sys.Os } {
 fn Rt.end(move r: Rt) needs { sys.Os } {
     for l in r.listeners { if l.fd >= 0 { sys.close(l.fd) } }
     for c in r.clients.items { if c is .Some(x) { if x.s.fd >= 0 { sys.close(x.s.fd) } } }
-    h3_end(mut r)
+    h3_close(mut r)
     for u in r.ups.items { if u is .Some(x) { sys.close(x.s.fd) } }
     r.catalog.clear()
     let Rt { poll, .. } = move r
@@ -128,9 +130,12 @@ fn Rt.end(move r: Rt) needs { sys.Os } {
 /// listeners could not be bound.
 fn install(mut k: Core, move from: Generation, reports: std.sync.Channel<FromCore>) -> u32 needs { sys.Os } {
     let Generation { plan, limits, up, obs, tls } = move from
-    let failed = sync_listeners(mut k.rt, plan, reports)
+    // A QUIC listener is bound with the plan's limits, the core's random bytes and what the
+    // cores share.
     k.rt.server = plan.server
     k.rt.rng.absorb(tls.seed)
+    h3_adopt(mut k.rt, tls)
+    let failed = sync_listeners(mut k.rt, plan, reports)
     k.rt.tickets.clear()
     k.rt.vars = plan.var_names.len()
     // Idle connections to origins the plan dropped or changed are closed.
@@ -377,6 +382,7 @@ fn turn(mut k: Core, inbox: Mailbox, reports: std.sync.Channel<FromCore>, questi
     if mail {
         read_mailbox(mut k, inbox, reports)
         read_answers(mut k)
+        h3_mail(mut k)
     }
     while k.rt.names.asks.len() > 0 {
         let a = k.rt.names.asks.pop() ?? break
@@ -469,7 +475,6 @@ fn start_drain(mut k: Core, deadline_ns: u64) needs { sys.Os } {
         if k.rt.listeners[i].key.kind is .Quic { h3_unbind(mut k.rt, i.to_u32()) } else { sys.close(fd) }
         k.rt.listeners[i].fd = -1
     }
-    h3_drain(mut k)
     probes_stop(mut k.rt)
     for i in 0..k.rt.clients.items.len() {
         if k.rt.clients.items[i] is .Some(_) {
