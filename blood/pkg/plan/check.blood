@@ -1,0 +1,134 @@
+namespace plan
+
+/// The ports a firewall opens for the config.
+pub struct ExpectedPorts { tcp: Vec<u16>, udp: Vec<u16> }
+
+pub enum CheckInput {
+    Config { path: str, expect: Option<ExpectedPorts> },
+    /// The absolute path of a fragment, compiled as if one site included it.
+    Fragment(str),
+}
+
+/// What each feature of a config costs while it runs.
+@derive(Copy, Eq)
+pub struct Costs {
+    pools: u64 = 0,
+    origins: u64 = 0,
+    /// Origins with an active health check.
+    probed: u64 = 0,
+    limits: u64 = 0,
+    /// Memory of the limits' bucket tables.
+    limit_bytes: u64 = 0,
+    /// Metric series, when some site has a `metrics` step.
+    series: Option<u64> = .None,
+}
+
+pub struct CheckReport { sites: u64, steps: u64, warnings: Vec<Diagnostic>, costs: Costs }
+
+/// Compiles without opening a certificate, a root or a socket.
+pub fn check(input: CheckInput) -> CheckReport needs { Files } fails { Invalid } {
+    match input {
+        .Config { path, expect } => {
+            let Loaded { plan, warnings } = load(path, 0)?
+            if expect is .Some(ports) && ports_differ(plan, ports) is .Some(message) {
+                fail invalid(path, "", message)
+            }
+            report(plan, warnings, false)
+        }
+        .Fragment(path) => {
+            let data = try { Files.read(path)? } catch {
+                Unreadable { why } => fail invalid(path, "", "cannot read: $why"),
+            }
+            let given = GivenFile { path: path.clone(), data }
+            let Compiled { plan, warnings } = compile_given(including(path), 0, .Some(given))?
+            report(plan, warnings, true)
+        }
+    }
+}
+
+/// A config whose one site is the fragment at `path`.
+fn including(path: str) -> config.Config {
+    let step = config.Step { name: .None, when: .None, action: .Include(path.clone()) }
+    let site = config.Site {
+        name: "", hosts: ["*"], tls: .None, listen: .None, headers: [], routes: [step], errors: [],
+        access_log: .None,
+    }
+    config.Config {
+        version: 1, workers: .None, listen: config.ListenDefaults { http: [], https: [] }, http3: true,
+        timeouts: config.ServerTimeouts {}, limits: config.Limits {}, trusted_proxies: .None, acme: .None,
+        sites: [site],
+    }
+}
+
+fn report(p: Plan, warnings: Vec<Diagnostic>, fragment: bool) -> CheckReport {
+    let steps: u64 = 0
+    for i in 0..p.user_sites.to_u64() {
+        steps = steps + count_steps(p.sites[i].routes)
+        for e in p.sites[i].errors { steps = steps + count_steps(e.routes) }
+    }
+    CheckReport {
+        sites: if fragment { 0 } else { p.user_sites.to_u64() }, steps, warnings: warnings.clone(),
+        costs: p.costs(),
+    }
+}
+
+fn count_steps(b: Block) -> u64 {
+    let n = b.steps.len()
+    for s in b.steps { if s.action is .Block(nested) { n = n + count_steps(nested) } }
+    n
+}
+
+pub fn Plan.costs(p: Plan) -> Costs {
+    let costs = Costs { pools: p.pools.len(), origins: p.origins.len(), limits: p.limits.len() }
+    for o in p.origins { if o.probe.is_some() { costs.probed = costs.probed + 1 } }
+    for l in p.limits { costs.limit_bytes = costs.limit_bytes + l.slots.to_u64() * 8 }
+    if p.metrics { costs.series = .Some(p.series()) }
+    costs
+}
+
+/// The most series the plan exposes, each histogram counted with its buckets, sum and count: 21
+/// for a route, 29 for an origin, 2 for a limit, 4 for an https listener and 2 for another, and
+/// 11 of the process.
+fn Plan.series(p: Plan) -> u64 {
+    let labels: Vec<str> = []
+    for o in p.origins {
+        let label = o.label()
+        if !labels.contains(label) { labels.push(label) }
+    }
+    let listeners: u64 = 0
+    for l in p.listeners { listeners = listeners + (if l.key.kind is .Https { 4 } else { 2 }) }
+    p.routes.len() * 21 + p.limits.len() * 2 + labels.len() * 29 + listeners + 11
+}
+
+/// What `check` prints for a config without errors. A feature the config does not use is not
+/// mentioned.
+pub fn CheckReport.summary(r: CheckReport) -> str {
+    let line = "ok: ${r.sites} sites, ${r.steps} steps"
+    let c = r.costs
+    if c.pools > 0 { line.push(", ${counted(c.pools, "pool")} (${counted(c.origins, "origin")}, ${c.probed} probed)") }
+    if c.limits > 0 { line.push(", ${counted(c.limits, "limit")} (${(c.limit_bytes + 1023) / 1024} KiB)") }
+    if c.series is .Some(n) { line.push(", metrics on ($n series)") }
+    line
+}
+
+fn counted(n: u64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
+
+/// How the ports the listeners use differ from the ones `expect` opens.
+fn ports_differ(p: Plan, expect: ExpectedPorts) -> Option<str> {
+    let tcp = port_set([l.key.addr.port() for l in p.listeners if !(l.key.kind is .Quic)])
+    let udp = port_set([l.key.addr.port() for l in p.listeners if l.key.kind is .Quic])
+    let want_tcp = port_set(expect.tcp)
+    let want_udp = port_set(expect.udp)
+    if tcp == want_tcp && udp == want_udp { return .None }
+    .Some("the firewall opens TCP ${port_list(want_tcp)} and UDP ${port_list(want_udp)}, but the sites listen on TCP ${port_list(tcp)} and UDP ${port_list(udp)}")
+}
+
+fn port_list(ports: Vec<u16>) -> str {
+    if ports.len() == 0 { return "none" }
+    let out = ""
+    for p in ports {
+        if out.len() > 0 { out.push(", ") }
+        out.push("$p")
+    }
+    out
+}
