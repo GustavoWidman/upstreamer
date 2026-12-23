@@ -84,6 +84,87 @@ priv fn span(src: [u8], s: std.bytes.Span) -> [u8] from { src } {
     src[from..to]
 }
 
+/// Whether `line` is the boundary that starts with `lead` and names `label`. Anything may follow
+/// the dashes that close it.
+priv fn pem_boundary(line: [u8], lead: [u8], label: [u8]) -> bool {
+    let n: u64 = lead.len + label.len
+    line.len >= n + 5 && std.bytes.eq(line[0..lead.len], lead) && std.bytes.eq(line[lead.len..n], label)
+        && std.bytes.eq(line[n..n + 5], "-----")
+}
+
+/// Appends to `out` the blocks of `pem` that are asked for, each as its three parts on lines of
+/// their own: every CERTIFICATE block, or with `key` the first block of a private key. Text
+/// outside the blocks and blocks under any other label are passed over, since the files
+/// `openssl` writes carry both: a certificate printed above its block, `EC PARAMETERS` before
+/// an EC key, a key and its chain in one file. Fails `BadPem` for a BEGIN line that does not
+/// end in five dashes and for a block without its END line, and `EncryptedKey` when the one
+/// key there is has a passphrase.
+priv fn pem_pick(pem: [u8], key: bool, mut out: std.bytes.Bytes) fails { tls.ServerConfigError } {
+    let begin: [u8] = "-----BEGIN "
+    let encrypted: bool = false
+    let found: bool = false
+    // The label of the block the walk is inside, as a range of `pem`, and whether it is kept.
+    let inside: bool = false
+    let keep: bool = false
+    let from: u64 = 0
+    let to: u64 = 0
+    let at: u64 = 0
+    while at < pem.len {
+        let eol: u64 = std.bytes.find_byte(pem, at, pem.len, 0x0a)
+        let end: u64 = eol
+        while end > at && (pem[end - 1] == 0x0d || pem[end - 1] == 0x20 || pem[end - 1] == 0x09) { end = end - 1 }
+        let start: u64 = at
+        let line: [u8] = pem[start..end]
+        at = if eol < pem.len { eol + 1 } else { eol }
+        if inside {
+            if pem_boundary(line, "-----END ", pem[from..to]) {
+                if keep {
+                    out.push_bytes("-----END ")
+                    out.push_bytes(pem[from..to])
+                    out.push_bytes("-----\n")
+                    if key { return }
+                }
+                inside = false
+            } else if line.len >= begin.len && std.bytes.eq(line[0..begin.len], begin) {
+                fail bad_pem()
+            } else if keep {
+                out.push_bytes(line)
+                out.push_byte(0x0a)
+            }
+            continue
+        }
+        if line.len < begin.len || !std.bytes.eq(line[0..begin.len], begin) { continue }
+        let dashes: u64 = 0
+        while dashes < line.len - begin.len && line[line.len - 1 - dashes] == 0x2d { dashes = dashes + 1 }
+        if dashes != 5 { fail bad_pem() }
+        from = start + begin.len
+        to = end - 5
+        let label: [u8] = pem[from..to]
+        inside = true
+        keep = if key {
+            std.bytes.eq(label, "PRIVATE KEY") || std.bytes.eq(label, "EC PRIVATE KEY") || std.bytes.eq(label, "RSA PRIVATE KEY")
+        } else {
+            std.bytes.eq(label, "CERTIFICATE")
+        }
+        if std.bytes.eq(label, "ENCRYPTED PRIVATE KEY") { encrypted = true }
+        if keep {
+            found = true
+            out.push_bytes(line)
+            out.push_byte(0x0a)
+        }
+    }
+    if inside { fail bad_pem() }
+    if key && !found { fail if encrypted { tls.ServerConfigError.EncryptedKey } else { bad_pem() } }
+}
+
+/// The certificates of a PEM text, in the order they come: its CERTIFICATE blocks, whatever
+/// else the text holds. Fails `EmptyChain` for none and `BadPem` for armor that is broken.
+pub fn chain_from_pem(pem: [u8]) -> Vec<Vec<u8>> fails { tls.ServerConfigError } {
+    let text = std.bytes.Bytes.with_capacity(pem.len)
+    pem_pick(pem, false, mut text)?
+    tls.cfg_chain_pem(text.view_of())?
+}
+
 /// The base64 body of the first PEM block of `pem`, decoded, and whether its label is `label`.
 priv fn pem_first(pem: [u8], mut label: std.bytes.Bytes) -> Vec<u8> fails { tls.ServerConfigError } {
     let begin: [u8] = "-----BEGIN "
@@ -158,9 +239,15 @@ priv fn key_secret(kind: KeyKind, label: [u8], der: [u8]) -> Vec<u8> fails { tls
     }
 }
 
-/// The key of an unencrypted PEM block: PKCS#8 (Ed25519, P-256, P-384, RSA), SEC 1 (P-256,
-/// P-384) or PKCS#1 (RSA). RSA keys are two-prime, 2048 to 4096 bits.
-pub fn Key.from_pem(pem: [u8]) -> Key fails { tls.ServerConfigError } {
+/// The key of the first private key block of a PEM text, unencrypted: PKCS#8 (Ed25519, P-256,
+/// P-384, RSA), SEC 1 (P-256, P-384) or PKCS#1 (RSA). RSA keys are two-prime, 2048 to 4096
+/// bits. What else the text holds is passed over.
+pub fn Key.from_pem(text: [u8]) -> Key fails { tls.ServerConfigError } {
+    // Reserved once, so that no copy of the key is left behind by a buffer that grew.
+    let block = std.bytes.Bytes.with_capacity(text.len + 1)
+    defer block.zeroize()
+    pem_pick(text, true, mut block)?
+    let pem: [u8] = block.view_of()
     // The `tls` package judges the key: its sizes, its curve, the relations of an RSA key.
     let judged: tls.ServerKey = tls.ServerKey.from_pem(pem)?
     let kind: KeyKind = match judged.kind() {
@@ -357,12 +444,13 @@ priv fn Key.matches(k: Key, public: [u8]) -> bool {
     }
 }
 
-/// A chain of PEM certificates, the leaf first, with the PEM key that matches the leaf. Fails
+/// The certificates of one PEM text, the leaf first, with the key of another that matches the
+/// leaf; the two may be the same text. Each is read as `chain_from_pem` and `Key.from_pem` do. Fails
 /// `EmptyChain` for no certificate, `BadPem` for armor or DER that does not parse,
 /// `EncryptedKey` and `UnsupportedKey` for keys it cannot use, and `KeyMismatch` when the key is
 /// not the leaf's.
 pub fn Identity.from_pem(chain_pem: [u8], key_pem: [u8]) -> Identity fails { tls.ServerConfigError } {
-    let chain: Vec<Vec<u8>> = tls.cfg_chain_pem(chain_pem)?
+    let chain: Vec<Vec<u8>> = chain_from_pem(chain_pem)?
     let key: Key = Key.from_pem(key_pem)?
     let matched: bool = try {
         let leaf: [u8] = chain[0].view_of()

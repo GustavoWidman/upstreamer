@@ -108,6 +108,31 @@ test "every kind of key file is read" {
     assert serves(with_chain, "chain.test", der_of(fx_p256_cert()).view_of())
 }
 
+test "the files openssl writes are served, not stood in for" {
+    // A certificate printed above its block, and the key under the attributes of an export.
+    let printed = std.bytes.Bytes.new()
+    printed.push_bytes("Certificate:\n    Data:\n        Version: 3 (0x2)\n")
+    printed.push_bytes(fx_p256_cert())
+    let bagged = std.bytes.Bytes.new()
+    bagged.push_bytes("Bag Attributes\n    localKeyID: 4A 5B\nKey Attributes: <No Attributes>\n")
+    bagged.push_bytes(fx_p256_key())
+    // The key after its curve, then its certificate and the issuer, in one file given twice.
+    let one = std.bytes.Bytes.new()
+    one.push_bytes("-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n")
+    one.push_bytes(fx_p256_sec1_key())
+    one.push_bytes(fx_p256_cert())
+    one.push_bytes(fx_ca())
+    let sources: Vec<Pair> = [
+        Pair { names: ["text.test"], cert_path: "c", key_path: "k", cert: .Ok(printed.into_vec()), key: .Ok(bagged.into_vec()) },
+        Pair { names: ["one.test"], cert_path: "both.pem", key_path: "both.pem", cert: .Ok(one.view_of().to_vec()), key: .Ok(one.view_of().to_vec()) },
+    ]
+    let (store, problems) = loaded(sources, nothing(), 3)
+    assert problems.len() == 0 && store.tls.identities.len() == 2
+    let leaf: Vec<u8> = der_of(fx_p256_cert())
+    assert serves(store, "text.test", leaf.view_of()) && serves(store, "one.test", leaf.view_of())
+    assert store.tls.identities[1].chain.len() == 2
+}
+
 test "a missing pair serves a self-signed certificate for its name only" {
     let sources: Vec<Pair> = [fx_pair(["real.test"], fx_p256_cert(), fx_p256_key()), absent(["new.test", "*.new.test"])]
     let (store, problems) = loaded(sources, nothing(), 3)

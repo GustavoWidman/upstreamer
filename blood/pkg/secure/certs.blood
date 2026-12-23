@@ -117,7 +117,7 @@ priv fn read_pair(p: Pair) -> Result<tls13.Identity, str> {
         .Ok(bytes) => bytes.view_of()
         .Err(why) => return .Err("${p.key_path}: $why")
     }
-    let chain: Option<tls.ServerConfigError> = try { let _ = tls.cfg_chain_pem(cert)?; .None } catch { e => .Some(e) }
+    let chain: Option<tls.ServerConfigError> = try { let _ = tls13.chain_from_pem(cert)?; .None } catch { e => .Some(e) }
     if chain is .Some(e) { return .Err("${p.cert_path}: ${config_fault(e)}") }
     let alone: Option<tls.ServerConfigError> = try {
         let k: tls13.Key = tls13.Key.from_pem(key)?

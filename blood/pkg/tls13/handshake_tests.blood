@@ -7,7 +7,9 @@ fn fx_seed(n: u8) -> [u8; 32] {
 }
 
 /// A context with one identity, answering `example.test` and `*.wild.test`.
-fn fx_context(cert: str, key: str) -> Context {
+fn fx_context(cert: str, key: str) -> Context { fx_context_of(cert, key) }
+
+fn fx_context_of(cert: [u8], key: [u8]) -> Context {
     let ctx = Context.new(TicketKeys.new([1, 2, 3, 4], fx_seed(9), 43200))
     let identity: Identity = Identity.from_pem(cert, key) catch { _ => { assert false; return ctx } }
     let index: u32 = ctx.push(move identity)
@@ -79,4 +81,92 @@ test "a key that is not the leaf's is refused" {
     assert got == tls.ServerConfigError.KeyMismatch
     let other = try { let _ = Identity.from_pem(fx_rsa_cert(), fx_p256_key())?; tls.ServerConfigError.BadPem } catch { e => e }
     assert other == tls.ServerConfigError.KeyMismatch
+}
+
+/// `text` with every line ended by CR LF.
+fn crlf(text: str) -> Vec<u8> {
+    let src: [u8] = text
+    let out: Vec<u8> = []
+    for b in src {
+        if b == 0x0a { out.push(0x0d) }
+        out.push(b)
+    }
+    out
+}
+
+fn joined(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in a { out.push(x) }
+    for x in b { out.push(x) }
+    for x in c { out.push(x) }
+    out
+}
+
+/// What loading `chain` with `key` fails with, or `None`.
+fn load_fault(chain: [u8], key: [u8]) -> Option<tls.ServerConfigError> {
+    try {
+        let id: Identity = Identity.from_pem(chain, key)?
+        id.key.wipe()
+        .None
+    } catch { e => .Some(e) }
+}
+
+const FX_BAG: str = "Bag Attributes\n    localKeyID: 4A 5B\nKey Attributes: <No Attributes>\n"
+const FX_EC_PARAMETERS: str = "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n"
+
+test "certificates and keys are found among whatever else their files hold" {
+    // A certificate printed above its block, and words after it.
+    let printed: Vec<u8> = joined("Certificate:\n    Data:\n        Version: 3 (0x2)\n", fx_p256_cert(), "\nissued for a test\n")
+    assert load_fault(printed.view_of(), fx_p256_key()) is .None
+    // The attributes a PKCS #12 export writes above a key.
+    assert load_fault(fx_p256_cert(), joined(FX_BAG, fx_p256_key(), "").view_of()) is .None
+    // The curve of an EC key in a block before it.
+    let named: Vec<u8> = joined(FX_EC_PARAMETERS, fx_p256_sec1_key(), "")
+    assert load_fault(fx_p256_cert(), named.view_of()) is .None
+    // The key, its certificate and the issuer in one file, in either order, given as both.
+    let key_first: Vec<u8> = joined(named.view_of(), fx_p256_cert(), fx_ca())
+    assert load_fault(key_first.view_of(), key_first.view_of()) is .None
+    let key_last: Vec<u8> = joined(fx_rsa_cert(), fx_ca(), fx_rsa_pkcs1_key())
+    assert load_fault(key_last.view_of(), key_last.view_of()) is .None
+    let chain: Vec<Vec<u8>> = try { chain_from_pem(key_first.view_of())? } catch { _ => [] }
+    assert chain.len() == 2
+    // Lines that end in CR LF, and blanks after a boundary.
+    assert load_fault(crlf(fx_p384_cert()).view_of(), crlf(fx_p384_key()).view_of()) is .None
+    // Only the first key of a file is the key.
+    let two: Vec<u8> = joined(fx_p384_key(), fx_p256_key(), "")
+    assert load_fault(fx_p384_cert(), two.view_of()) is .None
+    assert load_fault(fx_p256_cert(), two.view_of()) is .Some(e) && e == tls.ServerConfigError.KeyMismatch
+}
+
+test "a handshake under a key and chain loaded from one file" {
+    let one: Vec<u8> = joined(FX_EC_PARAMETERS, fx_p256_sec1_key(), joined(FX_BAG, fx_p256_cert(), fx_ca()).view_of())
+    let ctx = fx_context_of(one.view_of(), one.view_of())
+    let trust = fx_trust()
+    let c = Client.new(fx_seed(71), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, .None)
+    let s = Server.new(fx_seed(72), FX_NOW_MS, ALPN_H2_H1, false)
+    let code: u8 = try { pump(mut c, mut s, ctx, trust)?; 0u8 } catch { Alert { code } => code }
+    assert code == 0 && c.is_complete() && s.is_complete()
+}
+
+test "files without what is looked for, or with broken armor, are refused by what is wrong" {
+    let bad: tls.ServerConfigError = tls.ServerConfigError.BadPem
+    assert load_fault(fx_p256_key(), fx_p256_key()) is .Some(e) && e == tls.ServerConfigError.EmptyChain
+    assert load_fault("only words\n", fx_p256_key()) is .Some(e) && e == tls.ServerConfigError.EmptyChain
+    assert load_fault(fx_p256_cert(), fx_p256_cert()) is .Some(e) && e == bad
+    assert load_fault(fx_p256_cert(), FX_EC_PARAMETERS) is .Some(e) && e == bad
+    assert load_fault(fx_p256_cert(), "") is .Some(e) && e == bad
+    let locked: str = "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49\n-----END ENCRYPTED PRIVATE KEY-----\n"
+    assert load_fault(fx_p256_cert(), locked) is .Some(e) && e == tls.ServerConfigError.EncryptedKey
+    // A block that never ends, one that ends under another label, and a boundary cut short.
+    let cert: [u8] = fx_p256_cert()
+    let open: [u8] = cert[0..cert.len - 26]
+    assert load_fault(open, fx_p256_key()) is .Some(e) && e == bad
+    assert load_fault(joined(open, "-----END PRIVATE KEY-----\n", "").view_of(), fx_p256_key()) is .Some(e) && e == bad
+    assert load_fault(joined("-----BEGIN CERTIFICATE----\n", cert, "").view_of(), fx_p256_key()) is .Some(e) && e == bad
+    assert load_fault(joined("-----BEGIN CERTIFICATE------\n", cert, "").view_of(), fx_p256_key()) is .Some(e) && e == bad
+    // A block of another label that never ends hides nothing after it.
+    assert load_fault(joined("-----BEGIN X509 CRL-----\nAAAA\n", cert, "").view_of(), fx_p256_key()) is .Some(e) && e == bad
+    // Base64 that does not decode, in a block that is wanted.
+    let torn: Vec<u8> = joined("-----BEGIN CERTIFICATE-----\nMIIB*jCC\n-----END CERTIFICATE-----\n", cert, "")
+    assert load_fault(torn.view_of(), fx_p256_key()) is .Some(e) && e == bad
 }
