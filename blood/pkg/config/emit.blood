@@ -1,0 +1,349 @@
+namespace config
+
+// Writing a value tree as JSON or TOML. The one value TOML lacks is `null`. The schema reads
+// `null` and an absent key alike everywhere except in a header map, where `null` removes the
+// header and `false` says the same thing, so `null` is written as `false` inside `headers` and
+// `requestHeaders` and dropped everywhere else. A `null` in an array has no TOML spelling and is
+// an error.
+
+/// The keys a reader looks for first come first; the rest follow alphabetically.
+priv const FIRST: [str; 8] = ["version", "name", "hosts", "tls", "listen", "when", "to", "rate"]
+
+priv fn rank(key: str) -> u64 {
+    for i in 0..FIRST.len() { if FIRST[i] == key { return i } }
+    FIRST.len()
+}
+
+priv fn error_text(message: str) -> Error { Error { pointer: "", message: message.clone(), line: .None, column: .None } }
+
+/// A copy of `v` with every object's keys in the order they are written in, the last of equal
+/// keys kept, and for TOML without `null`. `key` is the key `v` stands under.
+priv fn arranged(v: Value, key: str, to: Format, mut path: std.bytes.Bytes) -> Value fails { Error } {
+    let mark = path.len()
+    match v {
+        .Array(items) => {
+            let out: Vec<Node> = []
+            for i in 0..items.len() {
+                path.push_byte('/')
+                path.push_u64(i)
+                if to == .Toml && items[i].is_null() {
+                    fail error_text("${std.text.from_utf8_lossy(path)}: TOML has no null, and an array element cannot be left out")
+                }
+                out.push(Node { at: 0, end: 0, value: arranged(items[i].value, "", to, mut path)? })
+                path.truncate(mark)
+            }
+            .Array(move out)
+        },
+        .Object(entries) => {
+            let removes = key == "headers" || key == "requestHeaders"
+            let order = Vec.from_fn(entries.len(), { i => i })
+            order.sort_by({ (a: u64, b: u64) -> Ordering => written_first(entries, a, b) })
+            let out: Vec<Entry> = []
+            for i in 0..order.len() {
+                let e = entries[order[i]]
+                if i > 0 && entries[order[i - 1]].key == e.key { continue }
+                push_token(mut path, e.key)
+                let value: Option<Value> = if to == .Json || !e.node.is_null() { .Some(arranged(e.node.value, e.key, to, mut path)?) }
+                    else if removes { .Some(.Bool(false)) }
+                    else { .None }
+                path.truncate(mark)
+                if move value is .Some(value) {
+                    out.push(Entry { key: e.key.clone(), key_end: 0, node: Node { at: 0, end: 0, value: move value } })
+                }
+            }
+            .Object(move out)
+        },
+        _ => v.clone(),
+    }
+}
+
+/// Order of two entries: by rank, by key, and the later of two equal keys first.
+priv fn written_first(entries: Vec<Entry>, a: u64, b: u64) -> Ordering {
+    let by_rank = rank(entries[a].key).cmp(rank(entries[b].key))
+    if by_rank != .Equal { return by_rank }
+    let by_key = entries[a].key.cmp(entries[b].key)
+    if by_key != .Equal { by_key } else { b.cmp(a) }
+}
+
+/// A JSON document, indented.
+priv fn emit_json(v: Value) -> str fails { Error } {
+    let path = std.bytes.Bytes.new()
+    let v = arranged(v, "", .Json, mut path)?
+    let out = std.bytes.Bytes.new()
+    write_json(mut out, v, 0)
+    out.push_byte('\n')
+    text_of(move out)
+}
+
+priv fn indent(mut out: std.bytes.Bytes, depth: u64) { for _ in 0..depth { out.push_str("  ") } }
+
+priv fn write_json(mut out: std.bytes.Bytes, v: Value, depth: u64) {
+    match v {
+        .Null => out.push_str("null"),
+        .Array(items) => {
+            if items.len() == 0 {
+                out.push_str("[]")
+                return
+            }
+            out.push_str("[\n")
+            for i in 0..items.len() {
+                indent(mut out, depth + 1)
+                write_json(mut out, items[i].value, depth + 1)
+                out.push_str(if i + 1 < items.len() { ",\n" } else { "\n" })
+            }
+            indent(mut out, depth)
+            out.push_byte(']')
+        },
+        .Object(entries) => {
+            if entries.len() == 0 {
+                out.push_str("{}")
+                return
+            }
+            out.push_str("{\n")
+            for i in 0..entries.len() {
+                indent(mut out, depth + 1)
+                write_json_string(mut out, entries[i].key)
+                out.push_str(": ")
+                write_json(mut out, entries[i].node.value, depth + 1)
+                out.push_str(if i + 1 < entries.len() { ",\n" } else { "\n" })
+            }
+            indent(mut out, depth)
+            out.push_byte('}')
+        },
+        .Str(s) => write_json_string(mut out, s),
+        .Float(x) => out.push_str(json_float(x)),
+        _ => write_plain(mut out, v),
+    }
+}
+
+/// A boolean or a number as TOML has it. JSON differs in floats alone.
+priv fn write_plain(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Bool(b) => out.push_str(if b { "true" } else { "false" }),
+        .Int(n) => out.push_i64(n),
+        .Uint(n) => out.push_u64(n),
+        .Float(x) => out.push_str(float_text(x)),
+        _ => {},
+    }
+}
+
+/// The shortest decimal that reads back as `x`, always with a point or an exponent.
+priv fn float_text(x: f64) -> str {
+    let s = ""
+    s.push_f64_shortest(x)
+    s
+}
+
+/// A float as JSON and diagnostics have it: a positive exponent has its sign.
+priv fn json_float(x: f64) -> str {
+    let s = float_text(x)
+    for i in 0..s.len() {
+        if s.byte(i) == 'e' && s.byte(i + 1) != '-' { return "${s[0..i]}e+${s[i + 1..s.len()]}" }
+    }
+    s
+}
+
+priv fn write_json_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        match s.byte(i) {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            b => if b < 0x20 {
+                out.push_str("\\u")
+                out.push_hex(b.to_u64(), 4, .Lower)
+            } else { out.push_byte(b) },
+        }
+    }
+    out.push_byte('"')
+}
+
+/// A line may be this wide before a value moves to a table of its own, or an array onto several
+/// lines.
+priv const WIDTH: u64 = 100
+
+/// A document as TOML text. It must be an object.
+priv fn emit_toml(v: Value) -> str fails { Error } {
+    if !(v is .Object(_)) { fail error_text("a config is an object at the top level") }
+    let path = std.bytes.Bytes.new()
+    let v = arranged(v, "", .Toml, mut path)?
+    let out = std.bytes.Bytes.new()
+    path.clear()
+    if v is .Object(entries) { write_table(mut out, mut path, entries, false) }
+    text_of(move out)
+}
+
+/// How a key's value is written under its table.
+@derive(Copy, Eq)
+priv enum Form {
+    /// `key = value` on one line, or an array over several.
+    Inline,
+    /// `[path.key]`.
+    Table,
+    /// One `[[path.key]]` per element.
+    Tables,
+}
+
+priv fn form(e: Entry) -> Form {
+    match e.node.value {
+        .Object(_) => if fits(e) { .Inline } else { .Table },
+        .Array(items) => {
+            if items.len() == 0 { return .Inline }
+            for item in items { if !(item.value is .Object(_)) { return .Inline } }
+            if fits(e) { .Inline } else { .Tables }
+        },
+        _ => .Inline,
+    }
+}
+
+priv fn fits(e: Entry) -> bool {
+    let line = std.bytes.Bytes.new()
+    write_key(mut line, e.key)
+    line.push_str(" = ")
+    write_inline(mut line, e.node.value)
+    line.len() <= WIDTH
+}
+
+/// `path` is the table's dotted path as text.
+priv fn write_table(mut out: std.bytes.Bytes, mut path: std.bytes.Bytes, entries: Vec<Entry>, header: bool) {
+    if header {
+        out.push_byte('[')
+        out.push_bytes(path)
+        out.push_str("]\n")
+    }
+    let forms = [form(e) for e in entries]
+    for i in 0..entries.len() { if forms[i] == .Inline { write_pair(mut out, entries[i]) } }
+    let mark = path.len()
+    for i in 0..entries.len() {
+        if forms[i] == .Inline { continue }
+        if mark > 0 { path.push_byte('.') }
+        write_key(mut path, entries[i].key)
+        match entries[i].node.value {
+            .Object(inner) => {
+                blank_line(mut out)
+                // A table that holds only tables needs no header of its own.
+                let pairs = false
+                for e in inner { if form(e) == .Inline { pairs = true } }
+                write_table(mut out, mut path, inner, pairs)
+            },
+            .Array(items) => for item in items {
+                if item.value is .Object(inner) {
+                    blank_line(mut out)
+                    out.push_str("[[")
+                    out.push_bytes(path)
+                    out.push_str("]]\n")
+                    write_table(mut out, mut path, inner, false)
+                }
+            },
+            _ => {},
+        }
+        path.truncate(mark)
+    }
+}
+
+priv fn blank_line(mut out: std.bytes.Bytes) {
+    let n = out.len()
+    if n > 0 && !(n > 1 && out.byte(n - 1) == '\n' && out.byte(n - 2) == '\n') { out.push_byte('\n') }
+}
+
+priv fn write_pair(mut out: std.bytes.Bytes, e: Entry) {
+    write_key(mut out, e.key)
+    out.push_str(" = ")
+    if e.node.value is .Array(items) {
+        if items.len() > 0 && !fits(e) {
+            out.push_str("[\n")
+            for item in items {
+                out.push_str("  ")
+                write_inline(mut out, item.value)
+                out.push_str(",\n")
+            }
+            out.push_str("]\n")
+            return
+        }
+    }
+    write_inline(mut out, e.node.value)
+    out.push_byte('\n')
+}
+
+priv fn write_key(mut out: std.bytes.Bytes, key: str) {
+    let bare = key.len() > 0
+    for i in 0..key.len() { if !is_bare(key.byte(i)) { bare = false } }
+    if bare { out.push_str(key) } else { write_basic(mut out, key) }
+}
+
+/// A value on one line.
+priv fn write_inline(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Str(s) => {
+            // A literal string when it needs no escape, so templates and regexes read as written.
+            if is_literal(s) {
+                out.push_byte('\'')
+                out.push_str(s)
+                out.push_byte('\'')
+            } else { write_basic(mut out, s) }
+        },
+        .Array(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_str(", ") }
+                write_inline(mut out, items[i].value)
+            }
+            out.push_byte(']')
+        },
+        .Object(entries) => {
+            if entries.len() == 0 {
+                out.push_str("{}")
+                return
+            }
+            out.push_str("{ ")
+            for i in 0..entries.len() {
+                if i > 0 { out.push_str(", ") }
+                write_key(mut out, entries[i].key)
+                out.push_str(" = ")
+                write_inline(mut out, entries[i].node.value)
+            }
+            out.push_str(" }")
+        },
+        _ => write_plain(mut out, v),
+    }
+}
+
+/// The control character at byte `i` of UTF-8 text, C1 controls included.
+priv fn control_at(s: [u8], i: u64) -> Option<u8> {
+    let b = s[i]
+    if b < 0x20 || b == 0x7f { return .Some(b) }
+    let next = byte_at(s, i + 1)
+    if b == 0xc2 && next >= 0x80 && next < 0xa0 { .Some(next) } else { .None }
+}
+
+priv fn is_literal(s: [u8]) -> bool {
+    for i in 0..s.len() {
+        if s[i] == '\'' || s[i] != '\t' && control_at(s, i).is_some() { return false }
+    }
+    true
+}
+
+priv fn write_basic(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if control_at(s, i) is .Some(c) {
+            out.push_str("\\u")
+            out.push_hex(c.to_u64(), 4, .Upper)
+            if b == 0xc2 { i += 1 }
+        } else { out.push_byte(b) }
+        i += 1
+    }
+    out.push_byte('"')
+}
