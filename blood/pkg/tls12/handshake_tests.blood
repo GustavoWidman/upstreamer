@@ -422,6 +422,16 @@ test "an ECDSA certificate goes only to a client that lists its curve" {
     assert refusal(o.hello().view_of(), p384, true) == 0
 }
 
+test "a server refuses what comes behind a ClientHello before its own flight" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let run = std.bytes.Bytes.new()
+    run.push_bytes(offer("example.test").hello().view_of())
+    assert refusal(run.view_of(), ctx, true) == 0
+    // The first byte of a key exchange, which cannot answer a group not yet chosen.
+    run.push_byte(HS_CLIENT_KEY_EXCHANGE)
+    assert refusal(run.view_of(), ctx, true) == tls13.UNEXPECTED_MESSAGE
+}
+
 /// A handshake up to the point where the server waits for the client's change of keys.
 fn half_way(mut c: Client, mut s: Server, hello: [u8], ctx: tls13.Context, trust: tls13.Trust) -> bool {
     try {

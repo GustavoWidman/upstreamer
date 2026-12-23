@@ -106,8 +106,9 @@ priv fn Server.accept(mut h: Server, d: [u8], ctx: tls13.Context) fails { tls13.
         let done = try { h.message(inbox.view_of()[0..n], ctx)?; true } catch { err => { inbox.zeroize(); fail err } }
         inbox.consume(n)
         h.inbox = inbox
-        if h.state == ServerState.CipherChange || h.state == ServerState.Complete {
-            // No message straddles a change of keys, and none follows the last.
+        if h.state == ServerState.KeyExchange || h.state == ServerState.CipherChange || h.state == ServerState.Complete {
+            // The client's key exchange answers the server's flight, no message straddles a
+            // change of keys, and none follows the last.
             if h.inbox.len() > 0 { fail alert(tls13.UNEXPECTED_MESSAGE) }
             break
         }
