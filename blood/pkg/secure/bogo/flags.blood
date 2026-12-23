@@ -5,6 +5,7 @@ namespace bogo_shim
 struct Want {
     host: str
     alpn: Vec<u8>
+    verify_peer: bool
     verify_fail: bool
     cert: str
     key: str
@@ -26,6 +27,7 @@ struct Want {
     expect_alpn: Option<str>
     expect_curve: u64
     expect_suite: u64
+    expect_version: u64
     expect_retry: Option<bool>
 }
 
@@ -46,20 +48,19 @@ const UNCHECKED: [str; 7] = [
     "-expect-peer-cert-file", "-expect-selected-credential", "-expect-no-session-id", "-expect-verify-result",
 ]
 
-/// Flags that name a way of calling BoringSSL, or a version older than TLS 1.3 beside it, and
+/// Flags that name a way of calling BoringSSL, or a version older than TLS 1.2 to leave out, and
 /// change nothing here.
-const NEUTRAL: [str; 10] = [
-    "-implicit-handshake", "-no-tls1", "-no-tls11", "-no-tls12", "-renegotiate-freely",
-    "-expect-ticket-renewal", "-expect-no-offer-early-data", "-verify-peer", "-expect-no-peer-cert",
-    "-reverify-on-resume",
+const NEUTRAL: [str; 8] = [
+    "-implicit-handshake", "-no-tls1", "-no-tls11", "-renegotiate-freely", "-expect-ticket-renewal",
+    "-expect-no-offer-early-data", "-expect-no-peer-cert", "-use-custom-verify-callback",
 ]
 
 fn Want.new() -> Want {
     Want {
-        host: "test", alpn: [], verify_fail: false, cert: "", key: "", no_ticket: false, async: false,
+        host: "127.0.0.1", alpn: [], verify_peer: false, verify_fail: false, cert: "", key: "", no_ticket: false, async: false,
         write_first: false, unfinished: false, greeting: "hello", greetings: 1, sizes: false, shuts_down: false,
         check_close: false, never_done: false, delay: 0, session_miss: false, no_session: false, expect_name: .None,
-        expect_alpn: .None, expect_curve: 0, expect_suite: 0, expect_retry: .None,
+        expect_alpn: .None, expect_curve: 0, expect_suite: 0, expect_version: 0, expect_retry: .None,
     }
 }
 
@@ -83,14 +84,14 @@ fn number(s: [u8]) -> Option<u64> {
 
 /// Applies a flag that stands alone. False for one that is not known.
 fn Want.switch(mut w: Want, server: bool, flag: str) -> bool {
-    if among(NEUTRAL, flag) {
-        // A server that verifies its peer asks for a client certificate, which none here does.
-        return !(server && (flag == "-verify-peer" || flag == "-reverify-on-resume"))
-    }
+    // A server that verifies its peer asks for a client certificate, which none here does.
+    if server && flag == "-verify-peer" { return false }
+    if among(NEUTRAL, flag) { return true }
     if flag == "-expect-no-session-id" || flag == "-expect-verify-result" { return true }
     match flag {
         "-async" => w.async = true
         "-no-ticket" => w.no_ticket = true
+        "-verify-peer" => w.verify_peer = true
         "-verify-fail" => w.verify_fail = true
         "-shim-writes-first" => w.write_first = true
         "-read-with-unfinished-write" => w.unfinished = true
@@ -139,8 +140,10 @@ fn Want.value(mut w: Want, server: bool, flag: str, v: str) -> bool {
                 "-resumption-delay" => w.delay = n
                 "-expect-curve-id" => w.expect_curve = n
                 "-expect-cipher" => w.expect_suite = n
-                "-expect-version" | "-max-version" => return n == 0x0304
-                "-min-version" => return n <= 0x0304
+                "-expect-version" => w.expect_version = n
+                // `secure` speaks TLS 1.2 and 1.3 and cannot be told to leave either out.
+                "-max-version" => return n == 0x0304
+                "-min-version" => return n <= 0x0303
                 "-expect-peer-signature-algorithm" | "-read-size" => return true
                 "-expect-selected-credential" => return n == 0
                 // The groups and the signature schemes are fixed. A flag that names some of them

@@ -61,9 +61,17 @@ func listTests(path string) {
 	out := json.NewEncoder(f)
 	for i := range testCases {
 		t := &testCases[i]
+		var resumeMax, resumeVersion uint16
+		if t.resumeConfig != nil {
+			resumeMax = t.resumeConfig.MaxVersion
+		}
+		if t.resumeExpectations != nil {
+			resumeVersion = t.resumeExpectations.version
+		}
 		out.Encode(map[string]any{
 			"name": t.name, "protocol": t.protocol.String(), "server": t.testType == serverTest,
-			"max": t.config.MaxVersion, "version": t.expectations.version, "flags": t.flags,
+			"versions": []uint16{t.config.MaxVersion, t.expectations.version, resumeMax, resumeVersion},
+			"flags": t.flags,
 		})
 	}
 }
@@ -134,7 +142,7 @@ def older(test, oldest):
     flags = test["flags"] or []
     if (flag_value(flags, "-min-version") or 0) >= 0x0304 or ("-no-tls12" in flags and "-no-tls13" not in flags):
         return False
-    versions = [test["max"], test["version"], flag_value(flags, "-max-version"), flag_value(flags, "-expect-version")]
+    versions = test["versions"] + [flag_value(flags, "-max-version"), flag_value(flags, "-expect-version")]
     return "-no-tls13" in flags or any(v and v < oldest for v in versions)
 
 
@@ -154,6 +162,17 @@ def turned_off(config, tests):
     return off
 
 
+def other_alert(config, name, result):
+    """The reason for which a test that failed did so by the alert alone, if config.json has one: it
+    had to fail, and did, with the alert named there instead of BoringSSL's."""
+    for pattern, (alert, reason) in config["Alerts"].items():
+        if fnmatch.fnmatchcase(name, pattern):
+            error = result.get("error", "")
+            if error.startswith("unexpected error") and f"stderr:\n\t\t{alert}\n" in error:
+                return reason
+    return None
+
+
 def main():
     p = argparse.ArgumentParser(usage=__doc__)
     p.add_argument("--work", default=os.path.expanduser("~/.cache/upstreamer-blood/work/bogo"))
@@ -161,6 +180,7 @@ def main():
     p.add_argument("--test", default="")
     p.add_argument("--all", action="store_true")
     p.add_argument("--list", action="store_true")
+    p.add_argument("--shim", help=argparse.SUPPRESS)
     p.add_argument("-v", action="store_true")
     a = p.parse_args()
     work = os.path.abspath(a.work)
@@ -170,14 +190,14 @@ def main():
     build_runner(work)
     build_shim(work)
 
-    base = [f"{work}/runner", "-shim-path", f"{work}/shim"]
+    base = [f"{work}/runner", "-shim-path", a.shim or f"{work}/shim"]
     at = f"{work}/boringssl/{RUNNER}"
     run(base, cwd=at, env=dict(os.environ, BOGO_LIST=f"{work}/tests.jsonl"))
     with open(f"{work}/tests.jsonl") as f:
         tests = [json.loads(line) for line in f]
     off = turned_off(config, tests)
     reasons = collections.Counter(off.values())
-    unmatched = [w for w in config["DisabledTests"] if not any(fnmatch.fnmatchcase(t["name"], w) for t in tests)]
+    unmatched = [w for w in [*config["DisabledTests"], *config["Alerts"]] if not any(fnmatch.fnmatchcase(t["name"], w) for t in tests)]
     for pattern in unmatched:
         print(f"config.json: no test is named {pattern}")
     if a.list:
@@ -203,6 +223,9 @@ def main():
     by = collections.defaultdict(list)
     for name, r in results.items():
         by[r["actual"]].append(name)
+    others = {n: other_alert(config, n, results[n]) for n in by["FAIL"]}
+    others = {n: reason for n, reason in others.items() if reason}
+    by["FAIL"] = [n for n in by["FAIL"] if n not in others]
     for name in sorted(by["FAIL"]):
         print(f"FAILED {name}")
         if a.v:
@@ -212,6 +235,9 @@ def main():
     partly = sum(1 for name in by["PASS"] if flags[name] & unchecked)
     print(f"{len(tests)} tests known to the runner at {COMMIT[:12]}")
     print(f"{len(by['PASS']):6} passed, {partly} of them with an expectation that the shim cannot check")
+    print(f"{len(others):6} refused what they had to, with another alert than BoringSSL's:")
+    for reason, n in collections.Counter(others.values()).most_common():
+        print(f"{n:12} {reason}")
     print(f"{len(by['FAIL']):6} failed")
     print(f"{len(by['SKIP']):6} skipped: the shim does not take a flag of theirs")
     if not a.all:

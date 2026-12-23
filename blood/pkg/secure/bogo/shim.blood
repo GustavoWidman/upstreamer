@@ -88,8 +88,8 @@ fn read_hello(wire: [u8]) -> Hello {
 struct Lasting {
     tickets: tls13.TicketKeys
     ticket: Option<tls13.Ticket>
-    /// How far the clock was moved, in milliseconds.
-    ahead_ms: u64
+    /// The time of the connection, in milliseconds: it moves only when the runner says so.
+    now_ms: u64
 }
 
 fn send(fd: std.os.Fd, d: [u8]) -> bool needs { std.sys.Net } {
@@ -124,6 +124,7 @@ fn check_ready(s: secure.Session, w: Want, server: bool, resuming: bool, hello: 
     if server && w.expect_name is .Some(n) && !std.bytes.eq(s.server_name(), n) { return .Some("another server name") }
     if w.expect_curve != 0 && hello.group != w.expect_curve { return .Some("the group is ${hello.group}") }
     if w.expect_retry is .Some(r) && r != hello.retried { return .Some("a HelloRetryRequest is ${hello.retried}") }
+    if w.expect_version != 0 && s.version().to_u64() != w.expect_version { return .Some("the version is ${s.version()}") }
     if w.expect_suite != 0 && !(s.suite() is .Some(c) && c.code().to_u64() == w.expect_suite) { return .Some("another cipher suite") }
     .None
 }
@@ -209,7 +210,8 @@ fn talk(mut s: secure.Session, fd: std.os.Fd, w: Want, server: bool, resuming: b
 
 /// The certificates of a server that answers every name the runner asks for with one pair.
 fn load(w: Want, tickets: tls13.TicketKeys) -> Option<secure.Certs> needs { std.sys.Random, std.sys.Clock, std.sys.Fs } {
-    let names: Vec<str> = ["test", "example.com"]
+    // "sni" is the name in the hellos that the runner replays from JDK 11.
+    let names: Vec<str> = ["test", "example.com", "sni"]
     if w.expect_name is .Some(n) { names.push(n.clone()) }
     let pair = secure.Pair {
         names, cert_path: w.cert.clone(), key_path: w.key.clone(),
@@ -235,9 +237,8 @@ fn connection(a: Args, w: Want, resuming: bool, mut l: Lasting) -> u8 needs { st
     // The runner's own certificates break RFC 5280 §4.1.2.6 (an empty subject beside a
     // subjectAltName that is not critical), which `verifying` refuses whatever the roots are, so
     // `-trust-cert` changes nothing here: the chain is not judged, the CertificateVerify is.
-    let trust: tls13.Trust = if w.verify_fail { secure.verifying(tls.TrustStore.new()) } else { secure.unverified() }
-    let now: u64 = now_ms() + l.ahead_ms
-    let s: secure.Session = secure.Session.server(seed(), now)
+    let trust: tls13.Trust = if w.verify_peer && w.verify_fail { secure.verifying(tls.TrustStore.new()) } else { secure.unverified() }
+    let s: secure.Session = secure.Session.server(seed(), l.now_ms)
     if !a.server {
         let .Some(name) = secure.origin_name(.Some(w.host.clone()), "") else {
             std.sys.Stdio.eprintln("not supported: the name ${w.host}")
@@ -248,7 +249,7 @@ fn connection(a: Args, w: Want, resuming: bool, mut l: Lasting) -> u8 needs { st
             std.sys.Stdio.eprintln("no ticket to resume with")
             return 1
         }
-        s = secure.Session.client(seed(), now, name, w.alpn.view_of(), move ticket)
+        s = secure.Session.client(seed(), l.now_ms, name, w.alpn.view_of(), move ticket)
     }
     let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(a.port.to_u16()), .None) catch {
         _ => {
@@ -261,12 +262,13 @@ fn connection(a: Args, w: Want, resuming: bool, mut l: Lasting) -> u8 needs { st
     for i in 0..8 { id[i] = ((a.id >> (8 * i)) & 0xff).to_u8() }
     let _ = send(fd, id)
     let wrong: Option<str> = talk(mut s, fd, w, a.server, resuming, certs, trust)
+    let older: bool = s.version() == 0x0303
     drain(fd)
     std.sys.Net.close_quiet(move fd)
     if wrong is .None && !a.server {
         l.ticket = s.take_ticket()
         // A TLS 1.3 server of the runner sends a ticket on every connection it does not cut short.
-        if !w.shuts_down && (l.ticket is .None) != w.no_session {
+        if older { l.ticket = .None } else if !w.shuts_down && (l.ticket is .None) != w.no_session {
             wrong = .Some(if w.no_session { "a ticket came" } else { "no ticket came" })
         }
     }
@@ -295,12 +297,12 @@ pub fn main() -> u8 needs { std.sys.Host } {
             return UNIMPLEMENTED
         }
     }
-    let l = Lasting { tickets: tls13.TicketKeys.new([0, 0, 0, 1], seed(), 43_200), ticket: .None, ahead_ms: 0 }
+    let l = Lasting { tickets: tls13.TicketKeys.new([0, 0, 0, 1], seed(), 43_200), ticket: .None, now_ms: now_ms() }
     for i in 0..a.resumes + 1 {
         let w: Want = if i == 0 { a.first.clone() } else { a.resume.clone() }
         let code: u8 = connection(a, w, i > 0, mut l)
         if code != 0 { return code }
-        l.ahead_ms = l.ahead_ms + w.delay * 1000
+        l.now_ms = l.now_ms + w.delay * 1000
     }
     0
 }
