@@ -159,7 +159,8 @@ fn Rt.open_job(mut r: Rt, ci: u32, info: exchange.ConnInfo) -> u32 {
     j.head_sent = false
     j.keep = false
     j.encoded = false
-    j.stream = .None
+    j.coder = .None
+    j.made_at = 0
     j.in_error = false
     j.from_files = false
     j.sent = 0
@@ -194,8 +195,9 @@ fn job_ended(mut r: Rt, mut g: Gen, mut j: Job) needs { sys.Os } {
 /// the next.
 fn Rt.free_job(mut r: Rt, ji: u32, move j: Job) needs { sys.Os } {
     j.drop_source(mut r.catalog)
-    if j.stream is .Some(s) { r.encoders.abandon(s) }
-    j.stream = .None
+    if j.coder is .Some(s) { r.encoders.abandon(s) }
+    j.coder = .None
+    r.spare_buf(std.mem.take(mut j.made))
     let slot = j.gen.to_u64()
     r.gen_jobs[slot] -= 1
     if r.gen_jobs[slot] == 0 && j.gen != r.cur { r.retired.push(j.gen) }
@@ -338,7 +340,7 @@ fn up_framing(mut j: Job, head_only: bool) -> h1.Framing {
     j.rewrite = .Raw
     if head_only {
         if j.resp.fields.has_token(.TransferEncoding, "chunked") { return .Chunked }
-        return .Length(declared_len(j.resp.fields) ?? return .None)
+        return .Length(declared_length(j.resp.fields) ?? return .None)
     }
     let v10 = j.x.req.version is .Http10
     match j.resp_framing {
@@ -369,7 +371,7 @@ fn Job.source_len(j: Job) -> u64 {
 /// Sends `head` and the job's body as far as the socket takes them. A cached file goes from the
 /// catalog's memory and an open one through `sendfile`, both without a copy.
 fn h1_body(mut r: Rt, mut c: Client, mut j: Job, head: [u8]) needs { sys.Os } {
-    if j.stream is .Some(_) && j.source is .File { .. } {
+    if j.encoded && j.source is .File { .. } {
         h1_compressed_file(mut r, mut c, mut j, head)
         return
     }

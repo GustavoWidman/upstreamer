@@ -100,6 +100,7 @@ fn declared_length(f: msg.Fields) -> Option<u64> {
 /// body would have been for HEAD, nothing for 1xx and 204, and for 304 only what an origin
 /// declared: a 304 made here has no representation at hand to measure.
 fn stream_length(j: Job, head_only: bool) -> Option<u64> {
+    if j.encoded { return .None }
     if head_only {
         let status = j.resp.status
         if status < 200 || status == 204 { return .None }
@@ -144,6 +145,10 @@ fn stream_respond<E: Mux>(mut r: Rt, mut e: E, mut j: Job) needs { sys.Os } {
 /// stream that had none, and the driver calls this again. A cached file goes from the catalog's
 /// memory and an open one is read straight into the engine's output.
 fn stream_body<E: Mux>(mut r: Rt, mut e: E, mut j: Job) needs { sys.Os } {
+    if j.encoded && j.source is .File { .. } {
+        stream_compressed_file(mut r, mut e, mut j)
+        return
+    }
     match j.source {
         .None => {
             let _ = e.send_body(j.stream, "", true)
@@ -197,6 +202,70 @@ fn stream_body<E: Mux>(mut r: Rt, mut e: E, mut j: Job) needs { sys.Os } {
         },
         .Up => {},
     }
+}
+
+/// Sends the compressed bytes that are made, as far as the stream has room, and the end of the
+/// body after the last of them. True when none is left.
+fn stream_made<E: Mux>(mut e: E, mut j: Job) -> bool {
+    let last = j.coder is .None
+    let left = j.made.len() - j.made_at
+    if left == 0 && !last { return true }
+    let took = e.send_body(j.stream, j.made.view_range(j.made_at, j.made.len()), last)
+    j.sent += took
+    j.made_at += took
+    if took < left { return false }
+    j.made.clear()
+    j.made_at = 0
+    true
+}
+
+/// Sends a compressed file as far as its stream has room.
+fn stream_compressed_file<E: Mux>(mut r: Rt, mut e: E, mut j: Job) needs { sys.Os } {
+    let pieces: u64 = 0
+    while stream_made(mut e, mut j) {
+        if j.coder is .None {
+            j.drop_source(mut r.catalog)
+            j.done = true
+            return
+        }
+        if e.room(j.stream) == 0 { return }
+        if pieces == TURN_COMPRESSED / RELAY_SIZE {
+            r.wake(token(KIND_JOB, r.jobs.gens[j.id.to_u64()], j.id))
+            return
+        }
+        pieces += 1
+        let out = if j.made.cap() == 0 { r.buf() } else { std.mem.take(mut j.made) }
+        let p = compress_file(mut r, mut j, mut out)
+        j.made = move out
+        if p is .Broken {
+            e.abort(j.stream)
+            j.drop_source(mut r.catalog)
+            j.done = true
+            return
+        }
+    }
+}
+
+/// Passes an origin's response body on compressed, and reads the origin only while the stream
+/// has room.
+fn stream_compressed_up<E: Mux>(mut r: Rt, mut e: E, mut j: Job, mut u: Up) -> Relayed needs { sys.Os } {
+    let pieces: u64 = 0
+    let dry = false
+    while stream_made(mut e, mut j) {
+        if j.coder is .None { return .Finished }
+        if dry || e.room(j.stream) == 0 { return .Waiting }
+        if pieces == TURN_READS {
+            r.wake(token(KIND_JOB, r.jobs.gens[j.id.to_u64()], j.id))
+            return .Waiting
+        }
+        pieces += 1
+        let out = if j.made.cap() == 0 { r.buf() } else { std.mem.take(mut j.made) }
+        let p = compress_up(mut r, mut j, mut u, mut out)
+        j.made = move out
+        if p is .Broken { return .Broken }
+        dry = p is .Wait
+    }
+    .Waiting
 }
 
 /// Room at the front of a chunk for its size line: eight digits and CRLF.
@@ -276,6 +345,7 @@ enum Relayed {
 /// the data at the front of `rx` that the stream has not taken.
 fn stream_response_body<E: Mux>(mut r: Rt, mut e: E, mut j: Job, mut u: Up) -> Relayed needs { sys.Os } {
     if j.head_only { return .Finished }
+    if j.encoded { return stream_compressed_up(mut r, mut e, mut j, mut u) }
     let reads: u64 = 0
     while true {
         if u.pending > 0 {

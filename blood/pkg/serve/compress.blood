@@ -3,7 +3,7 @@ namespace serve
 // Compression of responses as they are sent (`encode` steps). The pipeline decides once per
 // response, after the header edits. A body in memory is compressed there and has a length to
 // announce. Any other is compressed piece by piece as its driver asks for it, and keeps a
-// compressor of the core for as long: `j.stream`.
+// compressor of the core for as long: `j.coder`.
 
 /// Compressed bytes of files one connection makes in one turn, counted before compression: they
 /// take this core's time, which the other connections share.
@@ -63,8 +63,8 @@ fn start_compressed(mut r: Rt, mut j: Job, e: plan.Encoding) -> bool needs { sys
             done
         },
         .File { .. } | .Up => {
-            j.stream = r.encoders.open(e)
-            j.encoded = j.stream is .Some(_)
+            j.coder = r.encoders.open(e)
+            j.encoded = j.coder is .Some(_)
             j.encoded
         },
     }
@@ -74,7 +74,7 @@ fn start_compressed(mut r: Rt, mut j: Job, e: plan.Encoding) -> bool needs { sys
 /// HEAD without the body: there it is the length the origin declared.
 fn Job.representation_len(j: Job) -> Option<u64> {
     if !(j.source is .Up) { return .Some(j.source_len()) }
-    if j.x.req.method is .Head { return declared_len(j.resp.fields) }
+    if j.x.req.method is .Head { return declared_length(j.resp.fields) }
     match j.resp_framing {
         .Length(n) => .Some(n),
         .None => .Some(0),
@@ -82,22 +82,10 @@ fn Job.representation_len(j: Job) -> Option<u64> {
     }
 }
 
-/// The value of Content-Length, when it is one number.
-fn declared_len(f: msg.Fields) -> Option<u64> {
-    let v = f.get(.ContentLength)?
-    if v.len() == 0 { return .None }
-    let n: u64 = 0
-    for b in v {
-        if b < '0' || b > '9' || n > 0x00ff_ffff_ffff_ffff { return .None }
-        n = n * 10 + (b - '0').to_u64()
-    }
-    .Some(n)
-}
-
-/// The next piece of a compressed file (`j.source` is a `File`, `j.stream` is set), appended to
+/// The next piece of a compressed file (`j.source` is a `File`, `j.coder` is set), appended to
 /// `out`.
 fn compress_file(mut r: Rt, mut j: Job, mut out: std.bytes.Bytes) -> Piece needs { sys.Os } {
-    let s = j.stream ?? return .End
+    let s = j.coder ?? return .End
     let .File { entry, fd, at, end } = j.source else { return .End }
     let want = std.num.min(end - at, RELAY_SIZE)
     let d = r.buf()
@@ -108,14 +96,14 @@ fn compress_file(mut r: Rt, mut j: Job, mut out: std.bytes.Bytes) -> Piece needs
     if n < want { return .Broken }
     if at + n < end { return .More }
     r.encoders.finish(s, mut out)
-    j.stream = .None
+    j.coder = .None
     .End
 }
 
-/// The next piece of a compressed response of an origin (`j.source` is `Up`, `j.stream` is set),
+/// The next piece of a compressed response of an origin (`j.source` is `Up`, `j.coder` is set),
 /// appended to `out`: what `u` holds of the body, and at most one read.
 fn compress_up(mut r: Rt, mut j: Job, mut u: Up, mut out: std.bytes.Bytes) -> Piece needs { sys.Os } {
-    let s = j.stream ?? return .End
+    let s = j.coder ?? return .End
     if u.s.rx.len() > 0 {
         let bad = false
         let at: u64 = 0
@@ -139,7 +127,7 @@ fn compress_up(mut r: Rt, mut j: Job, mut u: Up, mut out: std.bytes.Bytes) -> Pi
         if !u.body.ends_at_close() { return .Broken }
     }
     r.encoders.finish(s, mut out)
-    j.stream = .None
+    j.coder = .None
     .End
 }
 

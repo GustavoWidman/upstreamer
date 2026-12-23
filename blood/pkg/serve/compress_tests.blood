@@ -305,3 +305,96 @@ test "compressing allocates nothing once warm" {
         w.end()
     }
 }
+
+/// One stream whose client opens its window as the test says.
+priv struct Window { room: u64, got: std.bytes.Bytes, length: Option<u64>, ended: bool, aborted: bool }
+
+priv impl Mux for Window {
+    fn send_interim(mut e: Self, _stream: u64, _head: msg.ResponseHead) {}
+    fn send_head(mut e: Self, _stream: u64, _head: msg.ResponseHead, length: Option<u64>, _date: Option<[u8]>, end: bool) {
+        e.length = length
+        e.ended = end
+    }
+    fn room(mut e: Self, _stream: u64) -> u64 { e.room }
+    fn send_body(mut e: Self, _stream: u64, d: [u8], end: bool) -> u64 {
+        let n = std.num.min(d.len(), e.room)
+        e.got.push_bytes(d[0..n])
+        e.room -= n
+        if end && n == d.len() { e.ended = true }
+        n
+    }
+    fn begin_data(mut e: Self, _stream: u64) -> u64 { e.room }
+    fn take_out(mut e: Self) -> std.bytes.Bytes { std.bytes.Bytes.new() }
+    fn put_out(mut e: Self, move _out: std.bytes.Bytes) {}
+    fn end_data(mut e: Self, _stream: u64, _end: bool) {}
+    fn read_body(mut e: Self, _stream: u64, mut out: std.bytes.Bytes, _max: u64) -> u64 { 0 }
+    fn is_body_read(e: Self, _stream: u64) -> bool { true }
+    fn abort(mut e: Self, _stream: u64) { e.aborted = true }
+}
+
+/// Answers `request` from the files of the current plan on a stream.
+priv fn World.on_stream(mut w: World, mut e: Window, request: str) -> u32 needs { sys.Os } {
+    let info = exchange.ConnInfo { remote: LOOPBACK, local_port: 0, scheme: .Http, proto: .H2, listener: w.k.rt.listeners[0].key }
+    let ji = w.k.rt.open_job(0, info)
+    let j = match w.k.rt.jobs.take(ji) { .Some(j) => j, .None => return NONE }
+    let _ = try h1.parse_request(std.bytes.of_str(request), h1.Limits { max_head_bytes: 65536, max_header_fields: 100 }, mut j.x.req)
+    match move w.k.take_gen(j.gen) {
+        .Some(g) => {
+            j.x.site = .Some(0)
+            let outcome = route_run(g.plan, 0, mut j.x, mut w.k.rt.fx, mut w.k.rt.catalog, g.limits, w.k.rt.now_ns)
+            if outcome is .Files { step, root } && route.step_at(g.plan, step) is .Some(s) {
+                if s.action is .Answer { terminal: .Files(f), .. } { let _ = answer_files(mut w.k.rt, mut j, f, root) }
+            }
+            finalize(mut w.k.rt, g.plan.sites[0], mut j)
+            stream_respond(mut w.k.rt, mut e, mut j)
+            w.k.put_gen(j.gen, move g)
+        },
+        .None => {},
+    }
+    w.k.rt.jobs.put(ji, move j)
+    ji
+}
+
+test "a compressed body waits for the window of its stream" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let large = page(20000)
+        std.sys.Fs.write("${dir.path()}/large.html", std.bytes.of_str(large))?
+        let w = World.new("", "[{'encode':['gzip']},{'files':{'root':'${dir.path()}'}}]")?
+        for step in [1000u64, 16384, 10_000_000] {
+            let e = Window { room: 0, got: std.bytes.Bytes.new(), length: .None, ended: false, aborted: false }
+            let ji = w.on_stream(mut e, ask("/large.html", ""))
+            assert e.length is .None
+            let rounds: u64 = 0
+            while !e.ended && rounds < 10000 {
+                rounds += 1
+                e.room = step
+                let j = match w.k.rt.jobs.take(ji) { .Some(j) => j, .None => break }
+                stream_body(mut w.k.rt, mut e, mut j)
+                assert j.done == e.ended
+                assert j.made.len() <= 2 * RELAY_SIZE
+                w.k.rt.jobs.put(ji, move j)
+            }
+            assert decoded("gzip", e.got) == large
+            assert !e.aborted
+            assert w.compressing() == 0
+            let sent: u64 = 0
+            if w.k.rt.jobs.take(ji) is .Some(j) { sent = j.sent; w.k.rt.free_job(ji, move j) }
+            assert sent == e.got.len()
+        }
+        // The stream is reset before its body ends.
+        let e = Window { room: 100, got: std.bytes.Bytes.new(), length: .None, ended: false, aborted: false }
+        let ji = w.on_stream(mut e, ask("/large.html", ""))
+        assert w.compressing() == 1
+        if w.k.rt.jobs.take(ji) is .Some(j) { w.k.rt.free_job(ji, move j) }
+        assert w.compressing() == 0
+        // A HEAD ends with its head, which names no length.
+        let h = Window { room: 100, got: std.bytes.Bytes.new(), length: .Some(1), ended: false, aborted: false }
+        let hi = w.on_stream(mut h, ask("/large.html", "").replace("GET", "HEAD"))
+        assert h.ended && h.length is .None && h.got.len() == 0
+        if w.k.rt.jobs.take(hi) is .Some(j) { w.k.rt.free_job(hi, move j) }
+        assert w.until_quiet()
+        w.end()
+    }
+}

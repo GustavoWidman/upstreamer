@@ -627,7 +627,7 @@ that was cut off, without it.
 
 When `client_respond` runs, `j.source` says where the body comes from and the rest is decided:
 
-| `j.encoded` | `j.stream` | the driver |
+| `j.encoded` | `j.coder` | the driver |
 | --- | --- | --- |
 | false | none | sends the source; its length is `j.source_len()`, or the framing of `Source.Up` |
 | true | set | announces no length and sends what `compress_file` or `compress_up` make |
@@ -644,7 +644,8 @@ Each call appends one piece to `out`, made of at most `RELAY_SIZE` bytes of the 
 `r.wake` the job. `Wait`: the origin has nothing now, and everything it sent is in `out`; the job's
 token runs when more comes. `End`: `out` has the end of the body. `Broken`: the body cannot be
 completed. `out` is the driver's: a client that takes nothing keeps no more than one piece waiting
-when the driver calls only with `out` sent. `Rt.free_job` gives the compressor of a body that did
+when the driver calls only with `out` sent. What a stream of HTTP/2 or HTTP/3 has no room for waits in
+`j.made`. `Rt.free_job` gives the compressor of a body that did
 not end back.
 
 `Rt.rng.next()` gives 32 bytes that no peer can guess, without a system call: seeds and keys of

@@ -128,7 +128,10 @@ struct Job {
     /// not known.
     encoded: bool,
     /// The compressor of a body compressed as it is sent, until its last piece is made.
-    stream: Option<encode.Stream>,
+    coder: Option<encode.Stream>,
+    /// Compressed bytes a stream had no room for, the first `made_at` of them sent.
+    made: std.bytes.Bytes,
+    made_at: u64,
     /// The request is in its error route: a failure there answers bare.
     in_error: bool,
     from_files: bool,
@@ -187,7 +190,7 @@ fn Job.new(info: exchange.ConnInfo) -> Job {
     Job {
         x: exchange.Exchange.new(info, 0), gen: 0, client: NONE, keep_alive: false, upgrade: false,
         resp: msg.ResponseHead.new(200), local: true, source: .None, head_sent: false, keep: false,
-        encoded: false, stream: .None, in_error: false, from_files: false, sent: 0, done: false, id: NONE, deadline: 0,
+        encoded: false, coder: .None, made: std.bytes.Bytes.new(), made_at: 0, in_error: false, from_files: false, sent: 0, done: false, id: NONE, deadline: 0,
         up: NONE, px: Px { to: .Origin(plan.NONE), dial_timeout: 0, header_timeout: .None, tunnel_idle: .None, early_hints: false },
         attempts: upstream.Attempts.new(), req_head: std.bytes.Bytes.new(), req_framing: .None, resp_framing: .None, hash: .None,
         slot: NONE, counted: false, body_read: false, req_done: false, resolving: false, lookup: 0, unresolved: false,

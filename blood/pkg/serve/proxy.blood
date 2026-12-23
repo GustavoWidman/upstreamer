@@ -654,7 +654,7 @@ fn h1_response_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up, head: [u8])
         finish_response(mut r, mut c, mut j, mut u)
         return
     }
-    if j.stream is .Some(_) {
+    if j.encoded {
         h1_compressed_up(mut r, mut c, mut j, mut u, head)
         return
     }
