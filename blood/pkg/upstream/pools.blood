@@ -251,19 +251,26 @@ pub fn Pools.unwait(mut l: Pools, slot: u32, job: u64) -> bool {
     true
 }
 
-/// The addresses of the origin's name, the one that last took a connection first. Empty when
-/// they are not known or no longer fresh.
+/// The addresses of the origin's name, in the order to dial them. Empty when they are not known
+/// or no longer fresh.
 pub fn Pools.resolved(l: Pools, slot: u32, now_ms: u64) -> [std.sys.SocketAddr] {
     let s = l.slots[slot.to_u64()]
     if now_ms < s.resolved_at + NAME_TTL_MS { s.names } else { s.names[0..0] }
 }
 
-/// Remembers what the origin's name resolved to, `first` being the address that took a
-/// connection, or forgets it when `addrs` is empty because none did.
-pub fn Pools.remember(mut l: Pools, slot: u32, addrs: [std.sys.SocketAddr], first: u64, now_ms: u64) {
+/// Remembers what the origin's name resolved to. Connections made to an address do not extend the
+/// time it is used, so a name that moved is noticed while its old address still answers.
+pub fn Pools.remember(mut l: Pools, slot: u32, addrs: [std.sys.SocketAddr], now_ms: u64) {
     let i = slot.to_u64()
     l.slots[i].names.clear()
     for a in addrs { l.slots[i].names.push(a) }
-    if first > 0 && first < addrs.len() { l.slots[i].names.swap(0, first) }
     l.slots[i].resolved_at = now_ms
+}
+
+/// Forgets an address of the origin's name that took no connection: the next dial starts with the
+/// one after it, and asks for the name again when there is none.
+pub fn Pools.refused(mut l: Pools, slot: u32, addr: std.sys.SocketAddr) {
+    let i = slot.to_u64()
+    let at = l.slots[i].names.find_index({ a => a == addr }) ?? return
+    let _ = l.slots[i].names.remove(at) ?? addr
 }

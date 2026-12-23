@@ -468,7 +468,8 @@ upstream.Pools: what a core keeps of its origins for as long as it lives
     sweep(mut l, current: Table, now_ms, mut closing)      shed(mut l, mut closing) -> bool
     found_no_port(mut l, slot, now_ms) -> bool      held_back(mut l, slot, now_ms) -> Option<u64>
     wait(mut l, slot, job)     unwait(mut l, slot, job) -> bool
-    resolved(l, slot, now_ms) -> [SocketAddr]       remember(mut l, slot, addrs, first, now_ms)
+    resolved(l, slot, now_ms) -> [SocketAddr]       remember(mut l, slot, addrs, now_ms)
+    refused(mut l, slot, addr)                      an address of the name that took no connection
 upstream.Table: linear; one generation on one core. Table.slot(t, origin: u16) -> u32 is what connections carry
     pick(mut t, l: Pools, pool: u16, tried: [u16], hash: Option<u64>, now_s) -> Origin(u16) | None { retry_after }
         `hash` is route.key_hash(k, x, 0) under a `.Hash(k)` policy

@@ -393,7 +393,7 @@ fn read_answers(mut k: Core) needs { sys.Os } {
         if !k.rt.jobs.is_current(ji, token_gen(a.tag)) { continue }
         let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => continue }
         if j.resolving {
-            if a.addrs.len() > 0 { k.rt.pools.remember(j.slot, a.addrs, 0, k.rt.now_ms()) } else { j.unresolved = true }
+            if a.addrs.len() > 0 { k.rt.pools.remember(j.slot, a.addrs, k.rt.now_ms()) } else { j.unresolved = true }
         }
         k.rt.jobs.put(ji, move j)
         k.rt.wake(a.tag)

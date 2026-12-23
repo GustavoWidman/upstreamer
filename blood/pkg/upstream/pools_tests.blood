@@ -129,10 +129,12 @@ test "resolved names are fresh for a while and forgotten by a reload" {
     let s = f.t.slot(0)
     let addrs = [std.sys.SocketAddr.localhost(80), std.sys.SocketAddr.localhost(81), std.sys.SocketAddr.localhost(82)]
     assert f.l.resolved(s, 0).len() == 0
-    // The address that took a connection comes first.
-    f.l.remember(s, addrs, 2, 1000)
+    f.l.remember(s, addrs, 1000)
+    // An address that took no connection is not dialled again.
+    f.l.refused(s, addrs[0])
+    f.l.refused(s, addrs[0])
     let known = f.l.resolved(s, 1000 + NAME_TTL_MS - 1).to_vec()
-    assert [a.port() for a in known] == [82, 81, 80]
+    assert [a.port() for a in known] == [81, 82]
     assert f.l.resolved(s, 1000 + NAME_TTL_MS).len() == 0
     let closing: Vec<u64> = []
     let next = reload(mut f, hosts(1), [], mut closing)
