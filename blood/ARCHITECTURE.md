@@ -548,7 +548,13 @@ serve.run(index: u16, inbox: serve.Mailbox, reports: std.sync.Channel<serve.From
 serve.Mailbox.new() / post(b, move m: ToCore) needs { sys.Os } / close(move b)
 serve.Generation.new(move p: plan.Plan) / release(move g)
 serve.now_ns() -> u64
+```
 
+A core that looks names up takes a fourth argument, `questions: std.sync.Channel<sys.Question>`, for
+`sys.Lookups.ask`. The control loop holds that queue as `Group.questions`, runs
+`sys.answer_questions` on it in a thread of the cores' group, and closes it when every core has ended.
+
+```
 linear enum ToCore { Install(Generation), Drain { deadline_ns: u64 }, Stop }
 enum FromCore {
     Listening { core, generation }, BindFailed { core, generation, addr, errno },
