@@ -221,7 +221,14 @@ priv fn Client.server_hello(mut h: Client, msg: [u8]) fails { tls13.Alert } requ
                     if rd_left(body) != 0 { fail alert(tls13.DECODE_ERROR) }
                     h.extended = true
                 }
-                EXT_EC_POINT_FORMATS => if offered.formats is .None { fail alert(tls13.UNSUPPORTED_EXTENSION) }
+                EXT_EC_POINT_FORMATS => {
+                    if offered.formats is .None { fail alert(tls13.UNSUPPORTED_EXTENSION) }
+                    // Points are sent uncompressed (RFC 8422 §5.1.2).
+                    let b: Rd = body
+                    let formats: Rd = rd_vec(mut b, msg, 1)?
+                    rd_done(b)?
+                    if std.bytes.find_byte(msg, formats.at, formats.end, 0) == formats.end { fail alert(tls13.ILLEGAL_PARAMETER) }
+                }
                 EXT_ALPN => {
                     if offered.alpn is .None || h.offer_len == 0 { fail alert(tls13.UNSUPPORTED_EXTENSION) }
                     // Exactly one protocol, and one that was offered (RFC 7301 §3.1).

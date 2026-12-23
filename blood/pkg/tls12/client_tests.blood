@@ -1,0 +1,208 @@
+namespace tls12
+
+/// The alert a client of `hello` answers the server's `flight` with, or zero.
+fn client_end(hello: [u8], flight: [u8], trust: tls13.Trust) -> u8 {
+    let c = Client.new(fx_seed(1), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello)
+    try { c.feed(flight, trust)?; 0u8 } catch { tls13.Alert { code } => code }
+}
+
+/// `flight` with the byte at `at` replaced.
+fn patched(flight: [u8], at: u64, b: u8) -> Vec<u8> {
+    let out: Vec<u8> = std.slice.to_vec(flight)
+    out[at] = b
+    out
+}
+
+test "a client refuses a ServerHello that selects what it did not offer" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let trust = fx_trust()
+    let o = offer("example.test")
+    o.suites = [0xc02b, 0xc02f]
+    let hello: Vec<u8> = o.hello()
+    let flight = flight_for(hello.view_of(), ctx, true)
+    let f: [u8] = flight.view_of()
+    assert client_end(hello.view_of(), f, trust) == 0
+
+    // Its version: older ones are not spoken, and no other is this handshake's.
+    assert client_end(hello.view_of(), patched(f, 5, 2).view_of(), trust) == tls13.PROTOCOL_VERSION
+    assert client_end(hello.view_of(), patched(f, 5, 0).view_of(), trust) == tls13.PROTOCOL_VERSION
+    assert client_end(hello.view_of(), patched(f, 5, 4).view_of(), trust) == tls13.ILLEGAL_PARAMETER
+    // A suite that was not offered, one that is not known, and compression.
+    assert client_end(hello.view_of(), patched(f, 40, 0x2c).view_of(), trust) == tls13.ILLEGAL_PARAMETER
+    assert client_end(hello.view_of(), patched(f, 40, 0x13).view_of(), trust) == tls13.ILLEGAL_PARAMETER
+    assert client_end(hello.view_of(), patched(f, 41, 1).view_of(), trust) == tls13.ILLEGAL_PARAMETER
+    // Points in a form that was not offered.
+    let formats: u64 = 0
+    while !std.bytes.eq(f[formats..formats + 6], [0u8, 11, 0, 2, 1, 0]) { formats = formats + 1 }
+    assert client_end(hello.view_of(), patched(f, formats + 5, 1).view_of(), trust) == tls13.ILLEGAL_PARAMETER
+
+    // An extension that answers nothing the hello carried.
+    let p = offer("example.test")
+    p.extended = false
+    assert client_end(p.hello().view_of(), f, trust) == tls13.UNSUPPORTED_EXTENSION
+    let q = offer("example.test")
+    q.alpn = []
+    assert client_end(q.hello().view_of(), f, trust) == tls13.UNSUPPORTED_EXTENSION
+    let asked = offer("example.test")
+    asked.with_ticket = true
+    let ticketed = flight_for(asked.hello().view_of(), ctx, true)
+    assert client_end(hello.view_of(), ticketed.view_of(), trust) == tls13.UNSUPPORTED_EXTENSION
+}
+
+test "a client that offered TLS 1.3 refuses the mark of a downgrade" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let trust = fx_trust()
+    let both: Vec<u8> = both_hello("example.test")
+    assert client_end(both.view_of(), flight_for(both.view_of(), ctx, false).view_of(), trust) == 0
+    let marked = flight_for(both.view_of(), ctx, true)
+    assert client_end(both.view_of(), marked.view_of(), trust) == tls13.ILLEGAL_PARAMETER
+    // The mark of a server that negotiates something older than TLS 1.2.
+    assert client_end(both.view_of(), patched(marked.view_of(), 37, 0).view_of(), trust) == tls13.ILLEGAL_PARAMETER
+    // A client of TLS 1.2 alone was not downgraded.
+    let old: Vec<u8> = offer("example.test").hello()
+    assert client_end(old.view_of(), flight_for(old.view_of(), ctx, true).view_of(), trust) == 0
+}
+
+test "a client verifies the certificate and the signature of the key exchange" {
+    let ctx = fx_context(fx_rsa_cert(), fx_rsa_key())
+    let trust = fx_trust()
+    let hello: Vec<u8> = offer("example.test").hello()
+    let flight = flight_for(hello.view_of(), ctx, true)
+    let f: [u8] = flight.view_of()
+    assert client_end(hello.view_of(), f, trust) == 0
+    let ske: u64 = message_at(f, HS_SERVER_KEY_EXCHANGE)
+    let done: u64 = message_at(f, HS_SERVER_HELLO_DONE)
+    // The server's key, the random it signed with it, and the signature itself.
+    assert client_end(hello.view_of(), patched(f, ske + 10, f[ske + 10] ^ 1).view_of(), trust) == tls13.DECRYPT_ERROR
+    assert client_end(hello.view_of(), patched(f, 10, f[10] ^ 1).view_of(), trust) == tls13.DECRYPT_ERROR
+    assert client_end(hello.view_of(), patched(f, done - 1, f[done - 1] ^ 1).view_of(), trust) == tls13.DECRYPT_ERROR
+    // A curve that is not named, a group and a scheme that were not offered.
+    assert client_end(hello.view_of(), patched(f, ske + 4, 1).view_of(), trust) == tls13.ILLEGAL_PARAMETER
+    assert client_end(hello.view_of(), patched(f, ske + 6, 0x1e).view_of(), trust) == tls13.ILLEGAL_PARAMETER
+    let narrow = offer("example.test")
+    narrow.schemes = [0x0401]
+    assert client_end(narrow.hello().view_of(), f, trust) == tls13.ILLEGAL_PARAMETER
+    narrow.schemes = [0x0804]
+    narrow.groups = [0x0017]
+    assert client_end(narrow.hello().view_of(), f, trust) == tls13.ILLEGAL_PARAMETER
+    // A suite of the other kind of key than the certificate's.
+    assert client_end(hello.view_of(), patched(f, 40, 0x2b).view_of(), trust) == tls13.ILLEGAL_PARAMETER
+
+    // The certificate: its issuer, its name, and a client that verifies neither.
+    assert client_end(hello.view_of(), f, tls13.Trust { roots: tls.TrustStore.new(), verify: true }) == tls13.UNKNOWN_CA
+    let other = Client.new(fx_seed(1), FX_NOW_MS, fx_name("other.test"), tls13.ALPN_H2_H1, hello.view_of())
+    assert try { other.feed(f, trust)?; 0u8 } catch { tls13.Alert { code } => code } == tls13.BAD_CERTIFICATE
+    assert client_end(hello.view_of(), f, tls13.Trust { roots: tls.TrustStore.new(), verify: false }) == 0
+    assert client_end(hello.view_of(), patched(f, ske + 10, f[ske + 10] ^ 1).view_of(), tls13.Trust { roots: tls.TrustStore.new(), verify: false }) == tls13.DECRYPT_ERROR
+    let late = Client.new(fx_seed(1), FX_NOW_MS + 20 * 365 * 86_400_000, fx_name("example.test"), tls13.ALPN_H2_H1, hello.view_of())
+    assert try { late.feed(f, trust)?; 0u8 } catch { tls13.Alert { code } => code } == tls13.CERTIFICATE_EXPIRED
+}
+
+test "a client takes the messages of a flight in their order alone" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let trust = fx_trust()
+    let hello: Vec<u8> = offer("example.test").hello()
+    let flight = flight_for(hello.view_of(), ctx, false)
+    let f: [u8] = flight.view_of()
+    let cert: u64 = message_at(f, HS_CERTIFICATE)
+    let ske: u64 = message_at(f, HS_SERVER_KEY_EXCHANGE)
+    let done: u64 = message_at(f, HS_SERVER_HELLO_DONE)
+    // No certificate, no key exchange, and a second hello.
+    let c = Client.new(fx_seed(1), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello.view_of())
+    assert try { c.feed(f[0..cert], trust)?; c.feed(f[ske..f.len], trust)?; 0u8 } catch { tls13.Alert { code } => code } == tls13.UNEXPECTED_MESSAGE
+    let d = Client.new(fx_seed(1), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello.view_of())
+    assert try { d.feed(f[0..ske], trust)?; d.feed(f[done..f.len], trust)?; 0u8 } catch { tls13.Alert { code } => code } == tls13.UNEXPECTED_MESSAGE
+    let e = Client.new(fx_seed(1), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello.view_of())
+    assert try { e.feed(f[0..cert], trust)?; e.feed(f[0..cert], trust)?; 0u8 } catch { tls13.Alert { code } => code } == tls13.UNEXPECTED_MESSAGE
+    // Bytes after ServerHelloDone, and a Finished before the server's change of keys.
+    let g = Client.new(fx_seed(1), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello.view_of())
+    assert try { g.feed(f, trust)?; g.feed([HS_FINISHED, 0, 0, 12], trust)?; 0u8 } catch { tls13.Alert { code } => code } == tls13.UNEXPECTED_MESSAGE
+    let h = Client.new(fx_seed(1), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello.view_of())
+    assert try { h.feed(f[0..ske], trust)?; h.cipher_change()?; 0u8 } catch { tls13.Alert { code } => code } == tls13.UNEXPECTED_MESSAGE
+    // A Finished that does not verify.
+    let i = Client.new(fx_seed(1), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello.view_of())
+    assert try { i.feed(f, trust)?; i.cipher_change()?; 0u8 } catch { tls13.Alert { code } => code } == 0
+    assert try { i.feed([HS_FINISHED, 0, 0, 12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], trust)?; 0u8 } catch { tls13.Alert { code } => code } == tls13.DECRYPT_ERROR
+    assert !i.is_complete() && i.keys() is .None
+    // What is no ClientHello makes a client that takes nothing.
+    assert client_end(f, f, trust) == tls13.INTERNAL_ERROR
+    assert client_end(hello.view_of()[0..30], f, trust) == tls13.INTERNAL_ERROR
+}
+
+test "a request for a certificate is answered with none, and a HelloRequest with nothing" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let trust = fx_trust()
+    let hello: Vec<u8> = offer("example.test").hello()
+    let s = Server.new(fx_seed(2), FX_NOW_MS, tls13.ALPN_H2_H1, false)
+    let _ = try { s.feed(hello.view_of(), ctx)?; true } catch { tls13.Alert { .. } => false }
+    let flight = std.bytes.Bytes.new()
+    s.take(mut flight)
+    let f: [u8] = flight.view_of()
+    let done: u64 = message_at(f, HS_SERVER_HELLO_DONE)
+
+    // A HelloRequest between the messages is no part of the handshake: both sides finish.
+    let asked = std.bytes.Bytes.new()
+    asked.push_bytes([HS_HELLO_REQUEST, 0, 0, 0])
+    asked.push_bytes(f[0..done])
+    asked.push_bytes([HS_HELLO_REQUEST, 0, 0, 0])
+    asked.push_bytes(f[done..f.len])
+    let c = Client.new(fx_seed(1), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello.view_of())
+    let wire = std.bytes.Bytes.new()
+    let ok: bool = try {
+        c.feed(asked.view_of(), trust)?
+        c.take(mut wire)
+        s.feed(wire.view_of(), ctx)?
+        s.cipher_change()?
+        wire.clear()
+        c.take_finished(mut wire)
+        s.feed(wire.view_of(), ctx)?
+        c.cipher_change()?
+        wire.clear()
+        s.take_finished(mut wire)
+        c.feed(wire.view_of(), trust)?
+        true
+    } catch { tls13.Alert { .. } => false }
+    assert ok && c.is_complete() && s.is_complete()
+
+    // CertificateRequest: an empty Certificate goes in front of the key exchange. A second is refused.
+    let request: [u8; 12] = [HS_CERTIFICATE_REQUEST, 0, 0, 8, 1, 64, 0, 2, 4, 3, 0, 0]
+    let wanted = std.bytes.Bytes.new()
+    wanted.push_bytes(f[0..done])
+    wanted.push_bytes(request)
+    let d = Client.new(fx_seed(1), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello.view_of())
+    assert try { d.feed(wanted.view_of(), trust)?; d.feed(f[done..f.len], trust)?; 0u8 } catch { tls13.Alert { code } => code } == 0
+    wire.clear()
+    d.take(mut wire)
+    assert std.bytes.eq(wire.view_of()[0..7], [HS_CERTIFICATE, 0, 0, 3, 0, 0, 0]) && wire.byte(7) == HS_CLIENT_KEY_EXCHANGE
+    let e = Client.new(fx_seed(1), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello.view_of())
+    assert try { e.feed(wanted.view_of(), trust)?; e.feed(request, trust)?; 0u8 } catch { tls13.Alert { code } => code } == tls13.UNEXPECTED_MESSAGE
+}
+
+test "the version a hello offers and the version a ServerHello selects" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let both: Vec<u8> = both_hello("example.test")
+    let old: Vec<u8> = offer("example.test").hello()
+    assert offers_tls13(both.view_of()) && !offers_tls13(old.view_of())
+    let listed = offer("example.test")
+    listed.versions = [0x0303, 0x0302]
+    assert !offers_tls13(listed.hello().view_of())
+    listed.versions = [0x0303, 0x0304]
+    assert offers_tls13(listed.hello().view_of())
+    // What is no whole ClientHello is for the engine of TLS 1.3 to refuse.
+    assert offers_tls13(old.view_of()[0..old.len() - 1]) && offers_tls13("") && offers_tls13([2, 0, 0, 0])
+
+    let flight = flight_for(old.view_of(), ctx, true)
+    let f: [u8] = flight.view_of()
+    let hello: [u8] = f[0..message_at(f, HS_CERTIFICATE)]
+    assert selects_tls12(hello)
+    assert !selects_tls12(hello[0..hello.len - 1]) && !selects_tls12("") && !selects_tls12(old.view_of())
+    // A HelloRetryRequest, and a ServerHello with supported_versions.
+    let retry: Vec<u8> = std.slice.to_vec(hello)
+    for i in 0..32 { retry[6 + i] = RETRY_RANDOM[i] }
+    assert !selects_tls12(retry.view_of())
+    let s = tls13.Server.new(fx_seed(2), FX_NOW_MS, tls13.ALPN_H2_H1, false)
+    let _ = try { s.feed(.Initial, both.view_of(), ctx)?; true } catch { tls13.Alert { .. } => false }
+    let newer = std.bytes.Bytes.new()
+    s.take(.Initial, mut newer)
+    assert newer.len() > 0 && !selects_tls12(newer.view_of())
+}

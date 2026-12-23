@@ -1,0 +1,118 @@
+namespace tls12
+
+/// xorshift64: the same bytes on every run.
+fn next(mut x: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+/// `src` with up to three bytes changed, and now and then cut short.
+fn mutated(src: [u8], mut rng: u64) -> Vec<u8> {
+    let out: Vec<u8> = std.slice.to_vec(src)
+    let changes: u64 = 1 + next(mut rng) % 3
+    for _ in 0..changes {
+        let at: u64 = next(mut rng) % out.len()
+        out[at] = (next(mut rng) & 0xff).to_u8()
+    }
+    if next(mut rng) % 8 == 0 { out.truncate(next(mut rng) % out.len()) }
+    out
+}
+
+test "no change to a ClientHello makes the server do anything but answer or refuse" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let plain: Vec<u8> = offer("example.test").hello()
+    let first: Kept = hand_full(asking("example.test", "").hello().view_of(), FX_NOW_MS, ctx)
+    let resuming: Vec<u8> = asking("example.test", first.ticket.view_of()).hello()
+    let both: Vec<u8> = both_hello("example.test")
+    let rng: u64 = 0x9e3779b97f4a7c15
+    let refused: u64 = 0
+    let resumed: u64 = 0
+    for round in 0..900 {
+        let base: [u8] = match round % 3 {
+            0 => plain.view_of()
+            1 => resuming.view_of()
+            _ => both.view_of()
+        }
+        let hello: Vec<u8> = mutated(base, mut rng)
+        let s = Server.new(fx_seed(92), FX_NOW_MS, tls13.ALPN_H2_H1, round % 2 == 0)
+        let code: u8 = try { s.feed(hello.view_of(), ctx)?; 0u8 } catch { tls13.Alert { code } => code }
+        if code != 0 { refused = refused + 1 }
+        if s.resumed() { resumed = resumed + 1 }
+        assert code != tls13.INTERNAL_ERROR
+        let _ = offers_tls13(hello.view_of())
+    }
+    assert refused > 100 && resumed > 20
+    // Every prefix of a hello waits for the rest.
+    for end in 0..resuming.len() {
+        let s = Server.new(fx_seed(92), FX_NOW_MS, tls13.ALPN_H2_H1, true)
+        let code: u8 = try { s.feed(resuming.view_of()[0..end], ctx)?; 0u8 } catch { tls13.Alert { code } => code }
+        let out = std.bytes.Bytes.new()
+        s.take(mut out)
+        assert code == 0 && out.len() == 0
+    }
+}
+
+test "no change to a server's flight makes the client do anything but go on or refuse" {
+    let trust = fx_trust()
+    let hello: Vec<u8> = offer("example.test").hello()
+    let ecdsa = flight_for(hello.view_of(), fx_context(fx_p256_cert(), fx_p256_key()), false)
+    let rsa = flight_for(hello.view_of(), fx_context(fx_rsa_cert(), fx_rsa_key()), false)
+    let rng: u64 = 0x2545f4914f6cdd1d
+    let went_on: u64 = 0
+    for round in 0..500 {
+        let base: [u8] = if round % 2 == 0 { ecdsa.view_of() } else { rsa.view_of() }
+        let changed: Vec<u8> = mutated(base, mut rng)
+        let c = Client.new(fx_seed(93), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello.view_of())
+        let code: u8 = try { c.feed(changed.view_of(), trust)?; 0u8 } catch { tls13.Alert { code } => code }
+        assert code != tls13.INTERNAL_ERROR
+        let _ = selects_tls12(changed.view_of())
+        // What is not refused waits for the rest of a message, or is a flight whose Finished
+        // will not verify.
+        if code == 0 { went_on = went_on + 1 }
+    }
+    assert went_on < 100
+    // Every prefix of a flight waits for the rest.
+    for end in 0..ecdsa.len() {
+        let c = Client.new(fx_seed(93), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello.view_of())
+        let code: u8 = try { c.feed(ecdsa.view_of()[0..end], trust)?; 0u8 } catch { tls13.Alert { code } => code }
+        assert code == 0 && c.keys() is .None
+    }
+}
+
+test "no bytes after a key exchange or in place of a Finished do anything but end the handshake" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let trust = fx_trust()
+    let hello: Vec<u8> = offer("example.test").hello()
+    let c = Client.new(fx_seed(1), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello.view_of())
+    let s = Server.new(fx_seed(2), FX_NOW_MS, tls13.ALPN_H2_H1, true)
+    assert half_way(mut c, mut s, hello.view_of(), ctx, trust)
+    let exchange = std.bytes.Bytes.new()
+    let d = Client.new(fx_seed(1), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello.view_of())
+    let _ = try { d.feed(flight_for(hello.view_of(), ctx, true).view_of(), trust)?; true } catch { tls13.Alert { .. } => false }
+    d.take(mut exchange)
+    let fin = std.bytes.Bytes.new()
+    d.take_finished(mut fin)
+    let rng: u64 = 0x6a09e667f3bcc909
+    for round in 0..300 {
+        let t = Server.new(fx_seed(2), FX_NOW_MS, tls13.ALPN_H2_H1, true)
+        let _ = try { t.feed(hello.view_of(), ctx)?; true } catch { tls13.Alert { .. } => false }
+        if round % 2 == 0 {
+            let changed: Vec<u8> = mutated(exchange.view_of(), mut rng)
+            let code: u8 = try { t.feed(changed.view_of(), ctx)?; 0u8 } catch { tls13.Alert { code } => code }
+            assert code != tls13.INTERNAL_ERROR
+        } else {
+            let changed: Vec<u8> = mutated(fin.view_of(), mut rng)
+            let code: u8 = try {
+                t.feed(exchange.view_of(), ctx)?
+                t.cipher_change()?
+                t.feed(changed.view_of(), ctx)?
+                0u8
+            } catch { tls13.Alert { code } => code }
+            assert code != tls13.INTERNAL_ERROR
+            // Only the client's own Finished completes the handshake.
+            assert t.is_complete() == std.bytes.eq(changed.view_of(), fin.view_of())
+        }
+    }
+}
