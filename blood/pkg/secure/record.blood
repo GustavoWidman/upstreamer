@@ -90,7 +90,7 @@ fn Half.at_limit(h: Half) -> bool {
 }
 
 /// The nonce of the next record (§5.3): the IV with the record count folded into its end.
-priv fn Half.nonce(h: Half) -> [u8; 12] {
+fn Half.nonce(h: Half) -> [u8; 12] {
     let nonce: [u8; 12] = h.iv
     let count: [u8; 8] = [0; 8]
     std.bytes.store_u64_be_slice(mut count, 0, h.seq)

@@ -1,0 +1,253 @@
+namespace secure
+
+fn hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b: [u8] = s
+    let at: u64 = 0
+    while at + 1 < b.len {
+        let hi: u8 = std.enc.hex_nibble(b[at]) ?? 0
+        let lo: u8 = std.enc.hex_nibble(b[at + 1]) ?? 0
+        out.push((hi << 4) | lo)
+        at = at + 2
+    }
+    out
+}
+
+fn is_hex(got: [u8], want: str) -> bool { std.bytes.eq(got, hex(want).view_of()) }
+
+/// A direction under the 32-byte secret `secret`, given in hex.
+fn half_of(suite: tls.CipherSuite, secret: str) -> Half {
+    let s: [u8; 48] = [0; 48]
+    let raw: Vec<u8> = hex(secret)
+    let _ = std.slice.copy_bytes(mut s[0..raw.len()], raw.view_of())
+    let h = Half.new()
+    h.install(suite, s)
+    h
+}
+
+fn half_filled(suite: tls.CipherSuite, fill: u8) -> Half {
+    let h = Half.new()
+    h.install(suite, [fill; 48])
+    h
+}
+
+/// The outcome of opening one record: the inner type, or the alert that refuses it.
+fn opened(mut h: Half, record: [u8], mut out: std.bytes.Bytes) -> (u8, u8) {
+    try { (h.open(record[0..5], record[5..record.len], mut out)?, 0u8) } catch { c => (0u8, c.alert) }
+}
+
+const CLIENT_APPLICATION: str = "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5"
+const CLIENT_HANDSHAKE: str = "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21"
+const CLIENT_FINISHED_RECORD: str = "170303003575ec4dc238cce60b298044a71e219c56cc77b0517fe9b93c7a4bfc44d87f38f80338ac98fc46deb384bd1caeacab6867d726c40546"
+const CLIENT_DATA_RECORD: str = "1703030043a23f7054b62c94d0affafe8228ba55cbefacea42f914aa66bcab3f2b9819a8a5b46b395bd54a9a20441e2b62974e1f5a6292a2977014bd1e3deae63aeebb21694915e4"
+const CLIENT_CLOSE_RECORD: str = "1703030013c9872760655666b74d7ff1153efd6db6d0b0e3"
+
+test "records are sealed as RFC 8448 section 3 has them, byte for byte" {
+    let tx = std.bytes.Bytes.new()
+    let hs = half_of(tls.CipherSuite.Aes128GcmSha256, CLIENT_HANDSHAKE)
+    hs.seal(HANDSHAKE, hex("14000020a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61").view_of(), mut tx)
+    assert is_hex(tx.view_of(), CLIENT_FINISHED_RECORD)
+    tx.clear()
+    let app = half_of(tls.CipherSuite.Aes128GcmSha256, CLIENT_APPLICATION)
+    let data: Vec<u8> = []
+    for i in 0..50 { data.push(i.to_u8()) }
+    app.seal(APPLICATION_DATA, data.view_of(), mut tx)
+    assert is_hex(tx.view_of(), CLIENT_DATA_RECORD)
+    tx.clear()
+    app.seal(ALERT, [1, 0], mut tx)
+    assert is_hex(tx.view_of(), CLIENT_CLOSE_RECORD)
+}
+
+test "the records of RFC 8448 section 3 open" {
+    let out = std.bytes.Bytes.new()
+    let hs = half_of(tls.CipherSuite.Aes128GcmSha256, CLIENT_HANDSHAKE)
+    assert opened(mut hs, hex(CLIENT_FINISHED_RECORD).view_of(), mut out) == (HANDSHAKE, 0u8)
+    assert is_hex(out.view_of(), "14000020a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61")
+    out.clear()
+    let app = half_of(tls.CipherSuite.Aes128GcmSha256, CLIENT_APPLICATION)
+    assert opened(mut app, hex(CLIENT_DATA_RECORD).view_of(), mut out) == (APPLICATION_DATA, 0u8)
+    assert out.len() == 50 && out.byte(49) == 49
+    assert opened(mut app, hex(CLIENT_CLOSE_RECORD).view_of(), mut out) == (ALERT, 0u8)
+    assert out.len() == 52 && out.byte(50) == 1 && out.byte(51) == 0
+    // The same record again is under another nonce.
+    assert opened(mut app, hex(CLIENT_CLOSE_RECORD).view_of(), mut out) == (0u8, tls13.BAD_RECORD_MAC)
+    assert out.len() == 52
+}
+
+test "a record crosses in every suite, at every size that matters" {
+    for suite in tls.SUITES {
+        let a = half_filled(suite, 7)
+        let b = half_filled(suite, 7)
+        let tx = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        let data = std.bytes.Bytes.new()
+        for size in [0u64, 1, 15, 16, 17, 127, 128, 129, 1000, 16383, 16384] {
+            data.clear()
+            for i in 0..size { data.push_byte((i * 7 + size).wrapping_mul(31).to_u8()) }
+            tx.clear()
+            out.clear()
+            a.seal(APPLICATION_DATA, data.view_of(), mut tx)
+            assert tx.len() == 5 + size + 1 + 16
+            assert tx.byte(0) == APPLICATION_DATA && tx.byte(1) == 3 && tx.byte(2) == 3
+            assert std.bytes.load_u16_be(tx.view_of(), 3).to_u64() == size + 17
+            assert opened(mut b, tx.view_of(), mut out) == (APPLICATION_DATA, 0u8)
+            assert std.bytes.eq(out.view_of(), data.view_of())
+        }
+        assert a.seq == 11 && b.seq == 11
+    }
+}
+
+test "a record that was changed does not open, and leaves nothing behind" {
+    for suite in tls.SUITES {
+        let a = half_filled(suite, 9)
+        let tx = std.bytes.Bytes.new()
+        a.seal(APPLICATION_DATA, "GET / HTTP/1.1\r\n", mut tx)
+        let out = std.bytes.Bytes.new()
+        out.push_bytes("kept")
+        for at in 0..tx.len() {
+            let b = half_filled(suite, 9)
+            let changed = std.bytes.Bytes.new()
+            changed.push_bytes(tx.view_of())
+            changed.set(at, changed.byte(at) ^ 1)
+            let got = opened(mut b, changed.view_of(), mut out)
+            assert got.0 == 0 && got.1 == tls13.BAD_RECORD_MAC
+            assert std.bytes.eq(out.view_of(), "kept") && b.seq == 0
+        }
+        // Another secret, and a record shorter than its tag.
+        let other = half_filled(suite, 10)
+        assert opened(mut other, tx.view_of(), mut out).1 == tls13.BAD_RECORD_MAC
+        let short = half_filled(suite, 9)
+        assert opened(mut short, [23, 3, 3, 0, 3, 1, 2, 3], mut out).1 == tls13.BAD_RECORD_MAC
+    }
+}
+
+/// A record whose inner plaintext is `content`, the type byte `ty` and `padding` zero bytes,
+/// sealed without the checks of `Half.seal`.
+fn raw_record(mut h: Half, content: [u8], ty: u8, padding: u64) -> Vec<u8> {
+    let inner = std.bytes.Bytes.new()
+    inner.push_bytes(content)
+    if ty != 0 { inner.push_byte(ty) }
+    for _ in 0..padding { inner.push_byte(0) }
+    let len: u64 = inner.len() + 16
+    let header: [u8; 5] = [23, 3, 3, (len >> 8).to_u8(), (len & 0xff).to_u8()]
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(header)
+    let nonce: [u8; 12] = h.nonce()
+    if h.suite.aead() is tls.AeadAlg.ChaCha20Poly1305 {
+        try { std.crypto.chacha20_poly1305_seal(h.chacha, nonce, header, inner.view_of(), mut out)? } catch { _ => () }
+    } else {
+        try { h.aes.seal(nonce, header, inner.view_of(), mut out)? } catch { _ => () }
+    }
+    h.seq = h.seq + 1
+    out.into_vec()
+}
+
+test "padding is taken off, and a record is held to its limits" {
+    for suite in tls.SUITES {
+        let a = half_filled(suite, 3)
+        let b = half_filled(suite, 3)
+        let out = std.bytes.Bytes.new()
+        assert opened(mut b, raw_record(mut a, "padded", APPLICATION_DATA, 300).view_of(), mut out) == (APPLICATION_DATA, 0u8)
+        assert std.bytes.eq(out.view_of(), "padded")
+        out.clear()
+        // Content of 2^14 bytes with its type is the most a record holds.
+        let full = std.bytes.Bytes.zeroed(16384)
+        full.set(16383, 1)
+        assert opened(mut b, raw_record(mut a, full.view_of(), HANDSHAKE, 0).view_of(), mut out) == (HANDSHAKE, 0u8)
+        assert out.len() == 16384
+        out.clear()
+        let over = std.bytes.Bytes.zeroed(16385)
+        assert opened(mut b, raw_record(mut a, over.view_of(), APPLICATION_DATA, 0).view_of(), mut out) == (0u8, tls13.RECORD_OVERFLOW)
+        assert out.len() == 0
+        // The record before was refused: its number is still the next one.
+        a.seq = b.seq
+        assert opened(mut b, raw_record(mut a, "a", APPLICATION_DATA, 16385).view_of(), mut out) == (0u8, tls13.RECORD_OVERFLOW)
+        a.seq = b.seq
+        // No byte but padding: there is no type.
+        assert opened(mut b, raw_record(mut a, "", 0, 16).view_of(), mut out) == (0u8, tls13.UNEXPECTED_MESSAGE)
+        a.seq = b.seq
+        assert opened(mut b, raw_record(mut a, "", 0, 0).view_of(), mut out) == (0u8, tls13.UNEXPECTED_MESSAGE)
+        a.seq = b.seq
+        // An empty record of a type is a record.
+        assert opened(mut b, raw_record(mut a, "", APPLICATION_DATA, 0).view_of(), mut out) == (APPLICATION_DATA, 0u8)
+        assert out.len() == 0
+    }
+}
+
+test "both sides move to the same next keys" {
+    for suite in tls.SUITES {
+        let a = half_filled(suite, 4)
+        let b = half_filled(suite, 4)
+        let tx = std.bytes.Bytes.new()
+        let out = std.bytes.Bytes.new()
+        for round in 0..3 {
+            a.seal(APPLICATION_DATA, "before", mut tx)
+            a.update()
+            a.seal(APPLICATION_DATA, "after", mut tx)
+            assert a.seq == 1
+            let first: u64 = 5 + 6 + 17
+            assert opened(mut b, tx.view_of()[0..first], mut out) == (APPLICATION_DATA, 0u8)
+            // The old keys do not open what the new ones sealed.
+            let stale = half_filled(suite, 4)
+            for _ in 0..round { stale.update() }
+            stale.seq = 1
+            assert opened(mut stale, tx.view_of()[first..tx.len()], mut out).1 == tls13.BAD_RECORD_MAC
+            b.update()
+            assert opened(mut b, tx.view_of()[first..tx.len()], mut out) == (APPLICATION_DATA, 0u8)
+            assert std.bytes.eq(out.view_of(), "beforeafter")
+            tx.clear()
+            out.clear()
+        }
+    }
+}
+
+test "the next keys are HKDF-Expand-Label of the secret with traffic upd" {
+    let h = half_of(tls.CipherSuite.Aes128GcmSha256, CLIENT_APPLICATION)
+    let want: [u8; 32] = [0; 32]
+    tls.hkdf_expand_label(tls.HashAlg.Sha256, hex(CLIENT_APPLICATION).view_of(), "traffic upd", "", mut want)
+    h.update()
+    assert std.bytes.eq(h.secret[0..32], want)
+    assert is_hex(half_of(tls.CipherSuite.Aes128GcmSha256, CLIENT_APPLICATION).iv, "5b78923dee08579033e523d9")
+}
+
+test "AES-GCM keys are replaced before they seal too much" {
+    let aes = half_filled(tls.CipherSuite.Aes256GcmSha384, 1)
+    assert !aes.at_limit()
+    aes.seq = AES_GCM_SEAL_LIMIT - 2
+    assert !aes.at_limit()
+    aes.seq = AES_GCM_SEAL_LIMIT - 1
+    assert aes.at_limit()
+    let chacha = half_filled(tls.CipherSuite.ChaCha20Poly1305Sha256, 1)
+    chacha.seq = AES_GCM_SEAL_LIMIT * 16
+    assert !chacha.at_limit()
+}
+
+@budget(max_heap_allocs: 0)
+fn steady(mut a: Half, mut b: Half, data: [u8], mut tx: std.bytes.Bytes, mut out: std.bytes.Bytes) -> bool {
+    let ok: bool = true
+    for _ in 0..64 {
+        tx.clear()
+        out.clear()
+        a.seal(APPLICATION_DATA, data, mut tx)
+        let got = opened(mut b, tx.view_of(), mut out)
+        ok = ok && got.0 == APPLICATION_DATA && out.len() == data.len
+    }
+    ok
+}
+
+test "sealing and opening allocate nothing once the buffers have grown" {
+    let data = std.bytes.Bytes.zeroed(16384)
+    for suite in tls.SUITES {
+        let a = half_filled(suite, 6)
+        let b = half_filled(suite, 6)
+        let tx = std.bytes.Bytes.with_capacity(17000)
+        let out = std.bytes.Bytes.with_capacity(17000)
+        for size in [16384u64, 1, 700] {
+            tx.clear()
+            out.clear()
+            a.seal(APPLICATION_DATA, data.view_of()[0..size], mut tx)
+            let _ = opened(mut b, tx.view_of(), mut out)
+            assert steady(mut a, mut b, data.view_of()[0..size], mut tx, mut out)
+        }
+    }
+}
