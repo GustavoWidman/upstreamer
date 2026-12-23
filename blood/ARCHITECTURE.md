@@ -176,13 +176,48 @@ secure.Session: one TLS connection over TCP, either side
 
 ### quic
 
+`pkg/quic/api.blood` holds the types and `pkg/quic/endpoint.blood` the calls, as below. A
+`Handle` is an index and a generation; a stream is its QUIC id (`u64`).
+
 ```
-quic.Endpoint.new(cfg) ; receive(mut e, now_ns, from, to, ecn, d: mut [u8], certs) ; transmit(mut e, now_ns, mut out: Bytes) -> Option<Transmit>
-deadline(e) -> Option<u64> ; expire(mut e, now_ns) ; next_event(mut e) -> Option<Event>
-    Connected / Readable { conn, stream } / Writable { conn, stream } / Stopped / Reset / Closed
-read(mut e, conn, stream, mut out: Bytes, max) -> Read { n, end } ; write(mut e, conn, stream, d) -> u64
-finish / reset / stop / open_uni / close
+quic.Config { core: Option<u8>, secret: [u8; 32], seed: [u8; 32], max_idle_timeout_ms, max_bidi_streams,
+    max_uni_streams, stream_receive_window, receive_window, send_window, max_connections, retry_above,
+    crypto_buffer_size, max_udp_payload, alpn: Vec<Vec<u8>> }           every field has quinn's default
+quic.Addr { hi: u64, lo: u64, port: u16 }        Addr.v4(a, b, c, d, port) / Addr.v6(ip: [u8; 16], port) / is_v4
+quic.Transmit { to: Addr, from: Addr, ecn: u8, len: u64, segment: u64 }  len bytes of out, cut every segment bytes
+quic.Read { n: u64, end: bool }
+
+Endpoint.new(move cfg: Config) -> Endpoint
+Endpoint.receive(mut e, now_ns: u64, from: Addr, to: Addr, ecn: u8, mut d: [u8], certs)     one datagram
+Endpoint.transmit(mut e, now_ns: u64, max_datagrams: u64, mut out: Bytes) -> Option<Transmit>
+Endpoint.deadline(e) -> Option<u64>              Endpoint.expire(mut e, now_ns: u64)
+Endpoint.next_event(mut e) -> Option<Event>
+    Connected { conn }                           the handshake finished
+    Readable { conn, stream }                    once until a read returns nothing; the first one opens a client's stream
+    Writable { conn, stream }                    after a write that took less than it was given
+    Stopped { conn, stream, code }               STOP_SENDING; the stream is reset without a call
+    Reset { conn, stream, code }                 RESET_STREAM
+    Closed { conn, reason: quic.Reason }         TimedOut, Peer { code, application }, Local, Reset, Error { code }
+Endpoint.read(mut e, conn, stream, mut out: Bytes, max: u64) -> Read
+Endpoint.write(mut e, conn, stream, d: [u8]) -> u64          Endpoint.room(e, conn, stream) -> u64
+Endpoint.finish(mut e, conn, stream)             Endpoint.reset(mut e, conn, stream, code: u64)
+Endpoint.stop(mut e, conn, stream, code: u64)    Endpoint.open_uni(mut e, conn) / open_bidi -> Option<u64>
+Endpoint.close(mut e, conn, code: u64, reason: [u8])         Endpoint.close_all(mut e, code, reason)
+Endpoint.set_accepting(mut e, bool)              Endpoint.connections(e) -> u64
+Endpoint.remote(e, conn) -> Option<Addr>         Endpoint.server_name(e, conn, mut out: Bytes) / alpn -> bool
+quic.core_of(secret: [u8; 32], d: [u8]) -> Option<u8>        the core a short-header datagram belongs to
+quic.is_bidi(stream) / quic.by_client(stream) -> bool
 ```
+
+The time is nanoseconds of a monotonic clock. `transmit` serves the connections that have
+something to send in turn, one call each; the caller repeats it until `.None`, then sleeps until
+`deadline`. `certs` goes to `tls13.Server.feed` as it is.
+
+What `quic` asks of `tls13.Server`: handshake bytes in and out per encryption level (Initial,
+Handshake, 1-RTT), with partial messages kept inside and bounded; the cipher suite and both
+traffic secrets of a level as soon as they exist; the client's `quic_transport_parameters`
+extension as bytes, and ours given at construction; the ALPN and server name; whether the
+handshake is complete; an alert code on failure. No 0-RTT and no early data.
 
 ### upstream
 
