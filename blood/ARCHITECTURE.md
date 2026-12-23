@@ -123,6 +123,8 @@ enum Outcome {
 
 `probe` gets a root and a path below it and answers whether a file is there. The caller passes
 `{ root, path => catalog.probe(root, path, now_ns) }`, so `route` needs neither `files` nor `sys`.
+A closure borrows the whole struct it reads a field of, so `catalog` and `fx` have to be separate
+`mut` parameters of the function that calls `route.run`, not two fields of one.
 
 Routes that end without an answer give `Error(404)`. A `Redirect` holds the expansion as it is:
 the caller answers 400 to one that starts with `//` or `/\` or holds a control character.
