@@ -1,0 +1,82 @@
+namespace tls13
+
+fn fx_seed(n: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0; 32]
+    for i in 0..32 { s[i] = n ^ i.to_u8().wrapping_mul(37) }
+    s
+}
+
+/// A context with one identity, answering `example.test` and `*.wild.test`.
+fn fx_context(cert: str, key: str) -> Context {
+    let ctx = Context.new(TicketKeys.new([1, 2, 3, 4], fx_seed(9), 43200))
+    let identity: Identity = Identity.from_pem(cert, key) catch { _ => { assert false; return ctx } }
+    let index: u32 = ctx.push(move identity)
+    ctx.name("example.test", index)
+    ctx.name("*.wild.test", index)
+    ctx
+}
+
+fn fx_trust() -> Trust {
+    let roots = tls.TrustStore.from_pem(fx_ca()) catch { _ => tls.TrustStore.new() }
+    Trust { roots, verify: true }
+}
+
+fn fx_name(host: str) -> tls.ServerName {
+    tls.ServerName.parse(host) catch { _ => tls.ServerName.Dns { name: host.clone() } }
+}
+
+/// Carries what each side has to say to the other until neither has more, one level after
+/// another.
+fn pump(mut c: Client, mut s: Server, ctx: Context, trust: Trust) fails { Alert } {
+    let wire = std.bytes.Bytes.new()
+    for _ in 0..8 {
+        let moved: bool = false
+        for level in [Level.Initial, Level.Handshake] {
+            wire.clear()
+            c.take(level, mut wire)
+            if wire.len() > 0 {
+                moved = true
+                s.feed(level, wire.view_of(), ctx)?
+            }
+            wire.clear()
+            s.take(level, mut wire)
+            if wire.len() > 0 {
+                moved = true
+                c.feed(level, wire.view_of(), trust)?
+            }
+        }
+        if !moved { break }
+    }
+}
+
+fn same(a: Option<Secrets>, b: Option<Secrets>) -> bool {
+    let .Some(x) = a else { return false }
+    let .Some(y) = b else { return false }
+    x.suite == y.suite && std.bytes.eq(x.client, y.client) && std.bytes.eq(x.server, y.server)
+}
+
+fn full(cert: str, key: str) -> bool {
+    let ctx = fx_context(cert, key)
+    let trust = fx_trust()
+    let c = Client.new(fx_seed(1), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, .None)
+    let s = Server.new(fx_seed(2), FX_NOW_MS, ALPN_H2_H1, false)
+    let ok: bool = try { pump(mut c, mut s, ctx, trust)?; true } catch { Alert { code } => { dbg(code); false } }
+    ok && c.is_complete() && s.is_complete() && !s.resumed() && same(c.secrets(.Application), s.secrets(.Application))
+        && std.bytes.eq(c.alpn(), "h2") && std.bytes.eq(s.alpn(), "h2") && std.bytes.eq(s.server_name(), "example.test")
+}
+
+test "a full handshake with each kind of certificate key" {
+    assert full(fx_p256_cert(), fx_p256_key())
+    assert full(fx_p256_cert(), fx_p256_sec1_key())
+    assert full(fx_p384_cert(), fx_p384_key())
+    assert full(fx_ed25519_cert(), fx_ed25519_key())
+    assert full(fx_rsa_cert(), fx_rsa_key())
+    assert full(fx_rsa_cert(), fx_rsa_pkcs1_key())
+}
+
+test "a key that is not the leaf's is refused" {
+    let got = try { let _ = Identity.from_pem(fx_p256_cert(), fx_p384_key())?; tls.ServerConfigError.BadPem } catch { e => e }
+    assert got == tls.ServerConfigError.KeyMismatch
+    let other = try { let _ = Identity.from_pem(fx_rsa_cert(), fx_p256_key())?; tls.ServerConfigError.BadPem } catch { e => e }
+    assert other == tls.ServerConfigError.KeyMismatch
+}

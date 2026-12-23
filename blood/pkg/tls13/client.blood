@@ -26,10 +26,57 @@ pub struct Resumption {
     priv secret: [u8; 48]
 }
 
+@derive(Eq, Copy)
+priv enum ClientState {
+    /// No ClientHello written yet.
+    Start
+    ServerHello
+    EncryptedExtensions
+    /// Certificate, or one CertificateRequest before it.
+    Certificate
+    CertificateVerify
+    Finished
+    Complete
+    Failed
+}
+
 /// The client side of one handshake.
 pub struct Client {
-    priv done: bool
-    priv out: std.bytes.Bytes
+    priv state: ClientState
+    priv seed: [u8; 32]
+    priv now_ms: u64
+    priv name: tls.ServerName
+    priv quic: bool
+    priv offer: [u8; 32]
+    priv offer_len: u64
+    priv alpn_at: u64
+    priv alpn_len: u64
+    priv ticket: Option<Ticket>
+    /// Whether the last ClientHello offered the ticket.
+    priv offered_psk: bool
+    priv suite: tls.CipherSuite
+    priv group: tls.Group
+    /// The ClientHello, kept until ServerHello names the hash of the transcript.
+    priv hello: std.bytes.Bytes
+    priv cookie: std.bytes.Bytes
+    priv transcript: Transcript
+    priv schedule: Schedule
+    priv handshake: Secrets
+    priv application: Secrets
+    priv has_handshake: bool
+    priv has_application: bool
+    priv resumption: [u8; 48]
+    priv inbox: std.bytes.Bytes
+    priv out_initial: std.bytes.Bytes
+    priv out_handshake: std.bytes.Bytes
+    priv params: std.bytes.Bytes
+    priv peer_params: std.bytes.Bytes
+    /// The server's leaf certificate, and its key as ranges of it.
+    priv leaf: Vec<u8>
+    priv leaf_key: Option<tls.PublicKey>
+    priv retried: bool
+    priv resumed: bool
+    priv cert_requested: bool
 }
 
 /// A handshake with the server `name`. `seed` is 32 fresh random bytes and `now_ms` the Unix
@@ -37,58 +84,690 @@ pub struct Client {
 /// each name led by its length; empty offers none. `ticket` resumes an earlier session when the
 /// server accepts it. `quic` makes it the handshake of RFC 9001.
 pub fn Client.new(seed: [u8; 32], now_ms: u64, move name: tls.ServerName, alpn: [u8], quic: bool, move ticket: Option<Ticket>) -> Client requires alpn.len <= 32 {
-    Client { done: false, out: std.bytes.Bytes.new() }
+    let offer: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut offer[0..alpn.len], alpn)
+    let suite = tls.CipherSuite.Aes128GcmSha256
+    let blank = Secrets { suite, client: [0; 48], server: [0; 48] }
+    Client {
+        state: ClientState.Start, seed, now_ms, name, quic, offer, offer_len: alpn.len, alpn_at: 0, alpn_len: 0,
+        ticket, offered_psk: false, suite, group: GROUPS[0], hello: std.bytes.Bytes.new(), cookie: std.bytes.Bytes.new(),
+        transcript: Transcript.new(tls.HashAlg.Sha256), schedule: Schedule { hash: tls.HashAlg.Sha256, secret: [0; 48] },
+        handshake: blank, application: blank, has_handshake: false, has_application: false, resumption: [0; 48],
+        inbox: std.bytes.Bytes.new(), out_initial: std.bytes.Bytes.new(), out_handshake: std.bytes.Bytes.new(),
+        params: std.bytes.Bytes.new(), peer_params: std.bytes.Bytes.new(), leaf: [], leaf_key: .None,
+        retried: false, resumed: false, cert_requested: false,
+    }
 }
 
 /// QUIC: the transport parameters this client sends in its ClientHello, to be set before the
 /// first `take`.
-pub fn Client.set_transport_params(mut h: Client, d: [u8]) { () }
+pub fn Client.set_transport_params(mut h: Client, d: [u8]) {
+    h.params.clear()
+    h.params.push_bytes(d)
+}
 
-/// Takes handshake bytes that arrived at `level`, split in any way.
+/// Whether the ticket is still within its lifetime at `now_ms`.
+pub fn Ticket.is_fresh(t: Ticket, now_ms: u64) -> bool {
+    now_ms >= t.received_ms && (now_ms - t.received_ms) / 1000 < t.lifetime_secs.to_u64()
+}
+
+pub fn Ticket.wipe(mut t: Ticket) { zero(mut t.psk) }
+
+/// Writes the ClientHello (§4.1.2) into `hello`, with a share for the current group, the cookie
+/// a HelloRetryRequest gave, and the ticket when `with_psk`. `prefix` is the transcript before
+/// this hello, which a binder covers: empty for the first hello.
+priv fn Client.write_hello(mut h: Client, with_psk: bool, prefix: Option<Transcript>) {
+    let out = std.mem.take(mut h.hello)
+    out.clear()
+    let random: [u8; 32] = [0; 32]
+    seed_bytes(h.seed, "client random", mut random)
+    let body: u64 = open_message(mut out, HS_CLIENT_HELLO)
+    out.push_u16_be(LEGACY_VERSION)
+    out.push_bytes(random)
+    if h.quic {
+        out.push_byte(0)
+    } else {
+        // A session id makes middleboxes take the handshake for a resumption (§D.4).
+        seed_bytes(h.seed, "session id", mut random)
+        out.push_byte(32)
+        out.push_bytes(random)
+    }
+    out.push_u16_be(6)
+    for s in tls.SUITES { out.push_u16_be(s.code()) }
+    out.push_byte(1)
+    out.push_byte(0)
+    let exts: u64 = open_len(mut out, 2)
+    if h.name is tls.ServerName.Dns { name } {
+        let ext: u64 = open_ext(mut out, EXT_SERVER_NAME)
+        let list: u64 = open_len(mut out, 2)
+        out.push_byte(0)
+        let host: u64 = open_len(mut out, 2)
+        out.push_str(name)
+        close_len(mut out, host, 2)
+        close_len(mut out, list, 2)
+        close_len(mut out, ext, 2)
+    }
+    let ver: u64 = open_ext(mut out, EXT_SUPPORTED_VERSIONS)
+    out.push_byte(2)
+    out.push_u16_be(TLS13)
+    close_len(mut out, ver, 2)
+    let groups: u64 = open_ext(mut out, EXT_SUPPORTED_GROUPS)
+    out.push_u16_be((2 * GROUPS.len).to_u16())
+    for g in GROUPS { out.push_u16_be(g.code()) }
+    close_len(mut out, groups, 2)
+    let sigs: u64 = open_ext(mut out, EXT_SIGNATURE_ALGORITHMS)
+    let schemes: u64 = open_len(mut out, 2)
+    for s in tls.SIG_SCHEMES { out.push_u16_be(s.code()) }
+    for code in tls.SIG_CERT_ONLY { out.push_u16_be(code) }
+    close_len(mut out, schemes, 2)
+    close_len(mut out, sigs, 2)
+    let ks: u64 = open_ext(mut out, EXT_KEY_SHARE)
+    let shares: u64 = open_len(mut out, 2)
+    out.push_u16_be(h.group.code())
+    let share: u64 = open_len(mut out, 2)
+    let eph: Ephemeral = Ephemeral.new(h.seed, h.group)
+    eph.push_share(mut out)
+    eph.wipe()
+    close_len(mut out, share, 2)
+    close_len(mut out, shares, 2)
+    close_len(mut out, ks, 2)
+    if h.offer_len > 0 {
+        let ext: u64 = open_ext(mut out, EXT_ALPN)
+        out.push_u16_be(h.offer_len.to_u16())
+        out.push_bytes(h.offer[0..h.offer_len])
+        close_len(mut out, ext, 2)
+    }
+    // Resumption always comes with a key exchange (§4.2.9).
+    let modes: u64 = open_ext(mut out, EXT_PSK_MODES)
+    out.push_byte(1)
+    out.push_byte(1)
+    close_len(mut out, modes, 2)
+    if h.quic {
+        let ext: u64 = open_ext(mut out, EXT_QUIC_TRANSPORT_PARAMETERS)
+        out.push_bytes(h.params.view_of())
+        close_len(mut out, ext, 2)
+    }
+    if h.cookie.len() > 0 {
+        let ext: u64 = open_ext(mut out, EXT_COOKIE)
+        let held: u64 = open_len(mut out, 2)
+        out.push_bytes(h.cookie.view_of())
+        close_len(mut out, held, 2)
+        close_len(mut out, ext, 2)
+    }
+    h.offered_psk = false
+    if with_psk && h.ticket is .Some(t) {
+        let hash: tls.HashAlg = t.suite.hash()
+        let n: u64 = hash.len()
+        // pre_shared_key is last (§4.2.11): one identity, then one binder over all before it.
+        let ext: u64 = open_ext(mut out, EXT_PRE_SHARED_KEY)
+        let ids: u64 = open_len(mut out, 2)
+        out.push_u16_be(t.identity.len().to_u16())
+        out.push_bytes(t.identity.view_of())
+        let age_ms: u64 = if h.now_ms >= t.received_ms { h.now_ms - t.received_ms } else { 0 }
+        out.push_u32_be(((age_ms + t.age_add.to_u64()) & 0xffffffff).to_u32())
+        close_len(mut out, ids, 2)
+        let truncated: u64 = out.len()
+        out.push_u16_be((n + 1).to_u16())
+        out.push_byte(n.to_u8())
+        let binder_at: u64 = out.len()
+        for _ in 0..n { out.push_byte(0) }
+        close_len(mut out, ext, 2)
+        close_len(mut out, exts, 2)
+        close_len(mut out, body, 3)
+        let early: Schedule = Schedule.early(hash, t.psk[0..n])
+        let binder_key: [u8; 48] = [0; 48]
+        early.derive_empty("res binder", mut binder_key)
+        early.wipe()
+        let partial: Transcript = match prefix {
+            .Some(p) => p
+            .None => Transcript.new(hash)
+        }
+        partial.update(out.view_of()[0..truncated])
+        let digest: [u8; 48] = [0; 48]
+        partial.hash(mut digest)
+        let mac: [u8; 48] = [0; 48]
+        finished_mac(hash, binder_key[0..n], digest[0..n], mut mac)
+        zero(mut binder_key)
+        for i in 0..n { out.set(binder_at + i, mac[i]) }
+        h.offered_psk = true
+    } else {
+        close_len(mut out, exts, 2)
+        close_len(mut out, body, 3)
+    }
+    h.out_initial.push_bytes(out.view_of())
+    h.hello = out
+}
+
+/// Takes handshake bytes that arrived at `level`, split in any way. On failure the connection
+/// ends with the alert, and the engine takes no more.
 pub fn Client.feed(mut h: Client, level: Level, d: [u8], trust: Trust) fails { Alert } {
-    fail Alert { code: INTERNAL_ERROR }
+    try {
+        h.accept(level, d, trust)?
+    } catch { err => {
+        h.wipe()
+        h.state = ClientState.Failed
+        fail err
+    } }
+}
+
+priv fn Client.accept(mut h: Client, level: Level, d: [u8], trust: Trust) fails { Alert } {
+    let want: Level = match h.state {
+        ClientState.Start => fail alert(UNEXPECTED_MESSAGE)
+        ClientState.ServerHello => Level.Initial
+        ClientState.Complete => fail alert(UNEXPECTED_MESSAGE)
+        ClientState.Failed => fail alert(INTERNAL_ERROR)
+        _ => Level.Handshake
+    }
+    if d.len == 0 { return }
+    if level != want { fail alert(UNEXPECTED_MESSAGE) }
+    if h.inbox.len() + d.len > MESSAGE_MAX + 4 { fail alert(DECODE_ERROR) }
+    h.inbox.push_bytes(d)
+    while true {
+        let .Some(n) = message_ready(h.inbox.view_of())? else { break }
+        let inbox = std.mem.take(mut h.inbox)
+        let initial: bool = h.state == ClientState.ServerHello
+        let done = try { h.message(inbox.view_of()[0..n], trust)?; true } catch { err => { inbox.zeroize(); fail err } }
+        inbox.consume(n)
+        h.inbox = inbox
+        // A message may not straddle a change of keys (§5.1): after ServerHello, and after the
+        // server's Finished.
+        let changed: bool = (initial && h.state != ClientState.ServerHello) || h.state == ClientState.Complete
+        if changed && h.inbox.len() > 0 { fail alert(UNEXPECTED_MESSAGE) }
+        if h.state == ClientState.Complete { break }
+    }
+}
+
+priv fn Client.message(mut h: Client, msg: [u8], trust: Trust) fails { Alert } requires msg.len >= 4 {
+    let ty: u8 = msg[0]
+    match h.state {
+        ClientState.ServerHello => {
+            if ty != HS_SERVER_HELLO { fail alert(UNEXPECTED_MESSAGE) }
+            h.server_hello(msg)?
+        }
+        ClientState.EncryptedExtensions => {
+            if ty != HS_ENCRYPTED_EXTENSIONS { fail alert(UNEXPECTED_MESSAGE) }
+            h.encrypted_extensions(msg)?
+        }
+        ClientState.Certificate => {
+            if ty == HS_CERTIFICATE_REQUEST && !h.cert_requested {
+                h.certificate_request(msg)?
+            } else if ty == HS_CERTIFICATE {
+                h.certificate(msg, trust)?
+            } else {
+                fail alert(UNEXPECTED_MESSAGE)
+            }
+        }
+        ClientState.CertificateVerify => {
+            if ty != HS_CERTIFICATE_VERIFY { fail alert(UNEXPECTED_MESSAGE) }
+            h.certificate_verify(msg)?
+        }
+        ClientState.Finished => {
+            if ty != HS_FINISHED { fail alert(UNEXPECTED_MESSAGE) }
+            h.server_finished(msg)?
+        }
+        _ => fail alert(UNEXPECTED_MESSAGE)
+    }
+}
+
+priv fn Client.server_hello(mut h: Client, msg: [u8]) fails { Alert } requires msg.len >= 4 {
+    let r: Rd = rd_over(msg, 4)
+    let version: u16 = rd_u16(mut r, msg)?
+    let random_at: u64 = rd_take(mut r, 32)?
+    let session_id: Rd = rd_vec(mut r, msg, 1)?
+    let suite_code: u16 = rd_u16(mut r, msg)?
+    let compression: u8 = rd_u8(mut r, msg)?
+    let is_retry: bool = std.bytes.eq(msg[random_at..random_at + 32], RETRY_RANDOM)
+    let selected_version: Option<u16> = .None
+    let share: Option<Rd> = .None
+    let psk: Option<u16> = .None
+    let cookie: Option<Rd> = .None
+    if rd_left(r) > 0 {
+        let exts: Rd = rd_vec(mut r, msg, 2)?
+        rd_done(r)?
+        let seen = Seen.new()
+        while rd_left(exts) > 0 {
+            let ty: u16 = rd_u16(mut exts, msg)?
+            let body: Rd = rd_vec(mut exts, msg, 2)?
+            seen.note(ty)?
+            match ty {
+                EXT_SUPPORTED_VERSIONS => {
+                    let b: Rd = body
+                    selected_version = .Some(rd_u16(mut b, msg)?)
+                    rd_done(b)?
+                }
+                EXT_KEY_SHARE => share = .Some(body)
+                EXT_PRE_SHARED_KEY => {
+                    if is_retry { fail alert(UNSUPPORTED_EXTENSION) }
+                    let b: Rd = body
+                    psk = .Some(rd_u16(mut b, msg)?)
+                    rd_done(b)?
+                }
+                EXT_COOKIE => {
+                    if !is_retry { fail alert(UNSUPPORTED_EXTENSION) }
+                    let b: Rd = body
+                    let held: Rd = rd_vec(mut b, msg, 2)?
+                    rd_done(b)?
+                    if rd_left(held) == 0 { fail alert(DECODE_ERROR) }
+                    cookie = .Some(held)
+                }
+                // A server answers only what was offered (§4.2).
+                _ => fail alert(UNSUPPORTED_EXTENSION)
+            }
+        }
+    }
+    // A server that selects no version with supported_versions speaks TLS 1.2 or older, which
+    // this client does not.
+    let .Some(v) = selected_version else { fail alert(PROTOCOL_VERSION) }
+    if v != TLS13 { fail alert(ILLEGAL_PARAMETER) }
+    if version != LEGACY_VERSION { fail alert(ILLEGAL_PARAMETER) }
+    if compression != 0 { fail alert(ILLEGAL_PARAMETER) }
+    // The session id is echoed (§4.1.3): 32 bytes from byte 39 of the hello, or none over QUIC.
+    let sent_id: [u8] = if h.quic { h.hello.view_of()[0..0] } else { h.hello.view_range(39, 71) }
+    if !std.bytes.eq(msg[session_id.at..session_id.end], sent_id) { fail alert(ILLEGAL_PARAMETER) }
+    let .Some(suite) = tls.CipherSuite.from_code(suite_code) else { fail alert(ILLEGAL_PARAMETER) }
+    let hash: tls.HashAlg = suite.hash()
+    let n: u64 = hash.len()
+
+    if is_retry {
+        if h.retried { fail alert(UNEXPECTED_MESSAGE) }
+        let .Some(body) = share else { fail alert(ILLEGAL_PARAMETER) }
+        let b: Rd = body
+        let code: u16 = rd_u16(mut b, msg)?
+        rd_done(b)?
+        // The request must change the share: a group of ours that was not sent (§4.1.4).
+        let .Some(group) = group_of(code) else { fail alert(ILLEGAL_PARAMETER) }
+        if group == h.group { fail alert(ILLEGAL_PARAMETER) }
+        h.retried = true
+        h.suite = suite
+        h.group = group
+        if cookie is .Some(c) { h.cookie.push_bytes(msg[c.at..c.end]) }
+        h.transcript = Transcript.new(hash)
+        h.transcript.update(h.hello.view_of())
+        h.transcript.retry()
+        h.transcript.update(msg)
+        // The ticket is offered again only under the hash it belongs to (§4.2.11).
+        let keep: bool = match h.ticket {
+            .Some(t) => h.offered_psk && t.suite.hash() == hash
+            .None => false
+        }
+        h.write_hello(keep, .Some(h.transcript.clone()))
+        h.transcript.update(h.hello.view_of())
+        return
+    }
+
+    if h.retried {
+        // ServerHello repeats the suite of the HelloRetryRequest (§4.1.4).
+        if suite != h.suite { fail alert(ILLEGAL_PARAMETER) }
+    } else {
+        h.transcript = Transcript.new(hash)
+        h.transcript.update(h.hello.view_of())
+    }
+    h.suite = suite
+    h.transcript.update(msg)
+
+    let accepted: bool = match psk {
+        .Some(index) => {
+            // Only the one identity offered can be selected, under its own hash (§4.2.11).
+            if !h.offered_psk || index != 0 { fail alert(ILLEGAL_PARAMETER) }
+            true
+        }
+        .None => false
+    }
+    h.schedule = Schedule.early(hash, "")
+    if accepted {
+        if h.ticket is .Some(t) {
+            if t.suite.hash() != hash { fail alert(ILLEGAL_PARAMETER) }
+            h.schedule = Schedule.early(hash, t.psk[0..n])
+        }
+    }
+    h.resumed = accepted
+
+    let .Some(body) = share else { fail alert(MISSING_EXTENSION) }
+    let b: Rd = body
+    let code: u16 = rd_u16(mut b, msg)?
+    let key: Rd = rd_vec(mut b, msg, 2)?
+    rd_done(b)?
+    if code != h.group.code() { fail alert(ILLEGAL_PARAMETER) }
+    let eph: Ephemeral = Ephemeral.new(h.seed, h.group)
+    let shared: [u8; 48] = [0; 48]
+    let shared_len: u64 = try { eph.shared(msg[key.at..key.end], mut shared)? } catch { err => { eph.wipe(); fail err } }
+    eph.wipe()
+    h.schedule.advance(shared[0..shared_len])
+    zero(mut shared)
+
+    let digest: [u8; 48] = [0; 48]
+    h.transcript.hash(mut digest)
+    h.handshake.suite = suite
+    h.schedule.derive("c hs traffic", digest[0..n], mut h.handshake.client)
+    h.schedule.derive("s hs traffic", digest[0..n], mut h.handshake.server)
+    h.has_handshake = true
+    h.hello.clear()
+    h.state = ClientState.EncryptedExtensions
+}
+
+priv fn Client.encrypted_extensions(mut h: Client, msg: [u8]) fails { Alert } requires msg.len >= 4 {
+    let r: Rd = rd_over(msg, 4)
+    let exts: Rd = rd_vec(mut r, msg, 2)?
+    rd_done(r)?
+    let seen = Seen.new()
+    let has_params: bool = false
+    while rd_left(exts) > 0 {
+        let ty: u16 = rd_u16(mut exts, msg)?
+        let body: Rd = rd_vec(mut exts, msg, 2)?
+        seen.note(ty)?
+        match ty {
+            EXT_SERVER_NAME => if !(h.name is tls.ServerName.Dns { .. }) { fail alert(UNSUPPORTED_EXTENSION) }
+            EXT_SUPPORTED_GROUPS => ()
+            EXT_ALPN => {
+                if h.offer_len == 0 { fail alert(UNSUPPORTED_EXTENSION) }
+                // Exactly one protocol, and one that was offered (RFC 7301 §3.1).
+                let b: Rd = body
+                let list: Rd = rd_vec(mut b, msg, 2)?
+                rd_done(b)?
+                let name: Rd = rd_vec(mut list, msg, 1)?
+                rd_done(list)?
+                if rd_left(name) == 0 { fail alert(DECODE_ERROR) }
+                let at: u64 = 0
+                let found: bool = false
+                while at < h.offer_len && !found {
+                    let len: u64 = h.offer[at].to_u64()
+                    if at + 1 + len > h.offer_len { break }
+                    if std.bytes.eq(h.offer[at + 1..at + 1 + len], msg[name.at..name.end]) {
+                        h.alpn_at = at + 1
+                        h.alpn_len = len
+                        found = true
+                    }
+                    at = at + 1 + len
+                }
+                if !found { fail alert(ILLEGAL_PARAMETER) }
+            }
+            EXT_QUIC_TRANSPORT_PARAMETERS => {
+                if !h.quic { fail alert(UNSUPPORTED_EXTENSION) }
+                has_params = true
+                h.peer_params.clear()
+                h.peer_params.push_bytes(msg[body.at..body.end])
+            }
+            _ => fail alert(UNSUPPORTED_EXTENSION)
+        }
+    }
+    if h.quic {
+        if !has_params { fail alert(MISSING_EXTENSION) }
+        // RFC 9001 §8.1: a QUIC handshake negotiates a protocol.
+        if h.offer_len > 0 && h.alpn_len == 0 { fail alert(NO_APPLICATION_PROTOCOL) }
+    }
+    h.transcript.update(msg)
+    h.state = if h.resumed { ClientState.Finished } else { ClientState.Certificate }
+}
+
+/// A CertificateRequest (§4.3.2), which this client answers with an empty Certificate.
+priv fn Client.certificate_request(mut h: Client, msg: [u8]) fails { Alert } requires msg.len >= 4 {
+    let r: Rd = rd_over(msg, 4)
+    let context: Rd = rd_vec(mut r, msg, 1)?
+    // In the handshake the context is empty (§4.3.2).
+    if rd_left(context) != 0 { fail alert(ILLEGAL_PARAMETER) }
+    let exts: Rd = rd_vec(mut r, msg, 2)?
+    rd_done(r)?
+    let seen = Seen.new()
+    let has_schemes: bool = false
+    while rd_left(exts) > 0 {
+        let ty: u16 = rd_u16(mut exts, msg)?
+        let _ = rd_vec(mut exts, msg, 2)?
+        seen.note(ty)?
+        if ty == EXT_SIGNATURE_ALGORITHMS { has_schemes = true }
+    }
+    if !has_schemes { fail alert(MISSING_EXTENSION) }
+    h.cert_requested = true
+    h.transcript.update(msg)
+}
+
+priv const OID_RSA: [u8; 9] = [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]
+priv const OID_EC: [u8; 7] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+priv const OID_P256: [u8; 8] = [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+priv const OID_P384: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x22]
+priv const OID_ED25519: [u8; 3] = [0x2b, 0x65, 0x70]
+priv const DER_OID: u8 = 0x06
+
+/// The public key of a certificate, read from its SubjectPublicKeyInfo alone and judged by
+/// nothing else: what a client that does not verify certificates checks the handshake's
+/// signature under.
+priv fn leaf_key_unverified(der: [u8]) -> tls.PublicKey fails { tls.BadDer } {
+    if der.len > 0xffffff { fail tls.BadDer { at: 0 } }
+    let top: tls.DerReader = tls.DerReader.new(der)
+    let cert: tls.DerItem = top.expect(der, DER_SEQUENCE)?
+    let parts: tls.DerReader = top.enter(cert)?
+    let tbs: tls.DerItem = parts.expect(der, DER_SEQUENCE)?
+    let fields: tls.DerReader = parts.enter(tbs)?
+    if fields.peek(der) is .Some(tag) && tag == 0xa0 { let _ = fields.next(der)? }
+    for _ in 0..5 { let _ = fields.next(der)? }
+    let spki: tls.DerItem = fields.expect(der, DER_SEQUENCE)?
+    let inner: tls.DerReader = fields.enter(spki)?
+    let alg_item: tls.DerItem = inner.expect(der, DER_SEQUENCE)?
+    let alg: tls.DerReader = inner.enter(alg_item)?
+    let oid: [u8] = span(der, tls.der_oid(der, alg.expect(der, DER_OID)?)?)
+    let bits: tls.DerBits = tls.der_bits(der, inner.expect(der, DER_BIT_STRING)?)?
+    if bits.unused != 0 { fail tls.BadDer { at: 0 } }
+    if std.bytes.eq(oid, OID_ED25519) {
+        if bits.bytes.len != 32 { fail tls.BadDer { at: 0 } }
+        return tls.PublicKey.Ed25519 { key: bits.bytes }
+    }
+    if std.bytes.eq(oid, OID_EC) {
+        let curve: [u8] = span(der, tls.der_oid(der, alg.expect(der, DER_OID)?)?)
+        if std.bytes.eq(curve, OID_P256) && bits.bytes.len == 65 { return tls.PublicKey.P256 { point: bits.bytes } }
+        if std.bytes.eq(curve, OID_P384) && bits.bytes.len == 97 { return tls.PublicKey.P384 { point: bits.bytes } }
+        fail tls.BadDer { at: 0 }
+    }
+    if std.bytes.eq(oid, OID_RSA) {
+        let outer: tls.DerReader = inner.over(bits.bytes)?
+        let seq: tls.DerItem = outer.expect(der, DER_SEQUENCE)?
+        let pair: tls.DerReader = outer.enter(seq)?
+        let n: std.bytes.Span = tls.der_uint(der, pair.expect(der, DER_INTEGER)?)?
+        let e: std.bytes.Span = tls.der_uint(der, pair.expect(der, DER_INTEGER)?)?
+        return tls.PublicKey.Rsa { n, e, form: tls.RsaForm.Rsae }
+    }
+    fail tls.BadDer { at: 0 }
+}
+
+priv fn Client.certificate(mut h: Client, msg: [u8], trust: Trust) fails { Alert } requires msg.len >= 4 {
+    let r: Rd = rd_over(msg, 4)
+    let context: Rd = rd_vec(mut r, msg, 1)?
+    if rd_left(context) != 0 { fail alert(ILLEGAL_PARAMETER) }
+    let list: Rd = rd_vec(mut r, msg, 3)?
+    rd_done(r)?
+    let certs: Vec<std.bytes.Span> = []
+    while rd_left(list) > 0 {
+        let cert: Rd = rd_vec(mut list, msg, 3)?
+        if rd_left(cert) == 0 { fail alert(DECODE_ERROR) }
+        let exts: Rd = rd_vec(mut list, msg, 2)?
+        let seen = Seen.new()
+        while rd_left(exts) > 0 {
+            let ty: u16 = rd_u16(mut exts, msg)?
+            let _ = rd_vec(mut exts, msg, 2)?
+            seen.note(ty)?
+        }
+        if certs.len() < 16 { certs.push(std.bytes.Span { off: cert.at.to_u32(), len: rd_left(cert).to_u32() }) }
+    }
+    // A server always sends a certificate (§4.4.2).
+    if certs.len() == 0 { fail alert(DECODE_ERROR) }
+    let leaf: [u8] = msg[certs[0].off.to_u64()..certs[0].off.to_u64() + certs[0].len.to_u64()]
+    let key: tls.PublicKey = if trust.verify {
+        let now = std.time.Timestamp { ns: (h.now_ms & 0x1fffffffffff).to_i64() * 1000000 }
+        let verified: tls.Verified = try {
+            tls.verify_server_chain(trust.roots, msg, certs, h.name, now)?
+        } catch { tls.CertRejected { fault, .. } => fail alert(fault.alert().code()) }
+        verified.leaf.key
+    } else {
+        try { leaf_key_unverified(leaf)? } catch { tls.BadDer { .. } => fail alert(BAD_CERTIFICATE) }
+    }
+    h.leaf = leaf.to_vec()
+    h.leaf_key = .Some(key)
+    h.transcript.update(msg)
+    h.state = ClientState.CertificateVerify
+}
+
+priv fn Client.certificate_verify(mut h: Client, msg: [u8]) fails { Alert } requires msg.len >= 4 {
+    let r: Rd = rd_over(msg, 4)
+    let code: u16 = rd_u16(mut r, msg)?
+    let sig: Rd = rd_vec(mut r, msg, 2)?
+    rd_done(r)?
+    // A scheme that was offered and that the leaf's key signs with (§4.4.3).
+    let .Some(scheme) = tls.SigScheme.from_code(code) else { fail alert(ILLEGAL_PARAMETER) }
+    let .Some(key) = h.leaf_key else { fail alert(INTERNAL_ERROR) }
+    if !scheme.takes(key) { fail alert(ILLEGAL_PARAMETER) }
+    let n: u64 = h.suite.hash().len()
+    let digest: [u8; 48] = [0; 48]
+    h.transcript.hash(mut digest)
+    let input: [u8; 146] = [0; 146]
+    let input_len: u64 = verify_input(true, digest[0..n], mut input)
+    try {
+        tls.verify_signature(scheme.alg(), key, h.leaf.view_of(), input[0..input_len], msg[sig.at..sig.end])?
+    } catch { tls.BadSignature { .. } => fail alert(DECRYPT_ERROR) }
+    h.leaf = []
+    h.leaf_key = .None
+    h.transcript.update(msg)
+    h.state = ClientState.Finished
+}
+
+priv fn Client.server_finished(mut h: Client, msg: [u8]) fails { Alert } requires msg.len >= 4 {
+    let hash: tls.HashAlg = h.suite.hash()
+    let n: u64 = hash.len()
+    let digest: [u8; 48] = [0; 48]
+    h.transcript.hash(mut digest)
+    let want: [u8; 48] = [0; 48]
+    finished_mac(hash, h.handshake.server[0..n], digest[0..n], mut want)
+    let same: bool = std.crypto.ct_eq(want[0..n], msg[4..msg.len])
+    zero(mut want)
+    if msg.len != 4 + n { fail alert(DECODE_ERROR) }
+    if !same { fail alert(DECRYPT_ERROR) }
+    h.transcript.update(msg)
+
+    h.schedule.to_master()
+    h.transcript.hash(mut digest)
+    h.application.suite = h.suite
+    h.schedule.derive("c ap traffic", digest[0..n], mut h.application.client)
+    h.schedule.derive("s ap traffic", digest[0..n], mut h.application.server)
+    h.has_application = true
+
+    if h.cert_requested {
+        // An empty Certificate: this client has none (§4.4.2).
+        let at: u64 = h.out_handshake.len()
+        h.out_handshake.push_bytes([HS_CERTIFICATE, 0, 0, 4, 0, 0, 0, 0])
+        h.transcript.update(h.out_handshake.view_of()[at..h.out_handshake.len()])
+    }
+    h.transcript.hash(mut digest)
+    let mac: [u8; 48] = [0; 48]
+    finished_mac(hash, h.handshake.client[0..n], digest[0..n], mut mac)
+    let at: u64 = h.out_handshake.len()
+    h.out_handshake.push_bytes([HS_FINISHED, 0, 0, n.to_u8()])
+    h.out_handshake.push_bytes(mac[0..n])
+    h.transcript.update(h.out_handshake.view_of()[at..h.out_handshake.len()])
+
+    h.transcript.hash(mut digest)
+    h.schedule.derive("res master", digest[0..n], mut h.resumption)
+    h.schedule.wipe()
+    h.state = ClientState.Complete
 }
 
 /// Appends to `out` the handshake bytes to send at `level`, and forgets them. The first call
 /// for `Initial` gives the ClientHello.
-pub fn Client.take(mut h: Client, level: Level, mut out: std.bytes.Bytes) { () }
+pub fn Client.take(mut h: Client, level: Level, mut out: std.bytes.Bytes) {
+    if h.state == ClientState.Start && level == Level.Initial {
+        let offer: bool = match h.ticket {
+            .Some(t) => t.is_fresh(h.now_ms)
+            .None => false
+        }
+        h.write_hello(offer, .None)
+        h.state = ClientState.ServerHello
+    }
+    match level {
+        Level.Initial => { out.push_bytes(h.out_initial.view_of()); h.out_initial.clear() }
+        Level.Handshake => { out.push_bytes(h.out_handshake.view_of()); h.out_handshake.clear() }
+        Level.Application => ()
+    }
+}
 
-pub fn Client.pending(h: Client, level: Level) -> u64 { 0 }
+pub fn Client.pending(h: Client, level: Level) -> u64 {
+    match level {
+        Level.Initial => if h.state == ClientState.Start { 1 } else { h.out_initial.len() }
+        Level.Handshake => h.out_handshake.len()
+        Level.Application => 0
+    }
+}
 
 /// The secrets of `level`: `Handshake` once ServerHello is read, `Application` once the server's
 /// Finished verified.
-pub fn Client.secrets(h: Client, level: Level) -> Option<Secrets> { .None }
+pub fn Client.secrets(h: Client, level: Level) -> Option<Secrets> {
+    match level {
+        Level.Initial => .None
+        Level.Handshake => if h.has_handshake { .Some(h.handshake) } else { .None }
+        Level.Application => if h.has_application { .Some(h.application) } else { .None }
+    }
+}
 
 /// Whether the server's Finished verified and the client's is written.
-pub fn Client.is_complete(h: Client) -> bool { h.done }
+pub fn Client.is_complete(h: Client) -> bool { h.state == ClientState.Complete }
 
 /// The ALPN protocol the server chose, empty when it chose none.
-pub fn Client.alpn(h: Client) -> [u8] from { h } { h.out.view_of() }
+pub fn Client.alpn(h: Client) -> [u8] from { h } { h.offer[h.alpn_at..h.alpn_at + h.alpn_len] }
 
 /// QUIC: the body of the server's `quic_transport_parameters`.
-pub fn Client.peer_transport_params(h: Client) -> [u8] from { h } { h.out.view_of() }
+pub fn Client.peer_transport_params(h: Client) -> [u8] from { h } { h.peer_params.view_of() }
 
-pub fn Client.suite(h: Client) -> tls.CipherSuite { tls.CipherSuite.Aes128GcmSha256 }
+pub fn Client.suite(h: Client) -> tls.CipherSuite { h.suite }
 
 /// Whether the server accepted the ticket.
-pub fn Client.resumed(h: Client) -> bool { false }
+pub fn Client.resumed(h: Client) -> bool { h.resumed }
 
 /// Whether a HelloRetryRequest was answered: on TCP the change_cipher_spec record of RFC 8446
 /// §D.4 goes out before the second ClientHello.
-pub fn Client.retried(h: Client) -> bool { false }
+pub fn Client.retried(h: Client) -> bool { h.retried }
 
 /// What turns the NewSessionTickets of this session into `Ticket`s, once it is complete.
-pub fn Client.resumption(h: Client) -> Option<Resumption> { .None }
+pub fn Client.resumption(h: Client) -> Option<Resumption> {
+    if h.state == ClientState.Complete { .Some(Resumption { suite: h.suite, secret: h.resumption }) } else { .None }
+}
 
-pub fn Client.wipe(mut h: Client) { () }
+pub fn Client.wipe(mut h: Client) {
+    zero(mut h.seed)
+    h.schedule.wipe()
+    zero(mut h.handshake.client)
+    zero(mut h.handshake.server)
+    zero(mut h.application.client)
+    zero(mut h.application.server)
+    zero(mut h.resumption)
+    h.has_handshake = false
+    h.has_application = false
+    h.inbox.zeroize()
+    let ticket: Option<Ticket> = std.mem.replace(mut h.ticket, .None)
+    if ticket is .Some(t) {
+        let held: Ticket = t
+        held.wipe()
+    }
+}
 
 /// The ticket of one NewSessionTicket message (RFC 8446 §4.6.1), header included, received at
 /// `now_ms`. `None` for one that cannot be used: a lifetime of zero.
 pub fn Resumption.ticket(r: Resumption, msg: [u8], now_ms: u64) -> Option<Ticket> fails { Alert } {
-    .None
+    if msg.len < 4 || msg[0] != HS_NEW_SESSION_TICKET { fail alert(UNEXPECTED_MESSAGE) }
+    let rd: Rd = rd_over(msg, 4)
+    if std.bytes.load_u24_be(msg, 1).to_u64() != rd_left(rd) { fail alert(DECODE_ERROR) }
+    let lifetime: u32 = rd_u32(mut rd, msg)?
+    let age_add: u32 = rd_u32(mut rd, msg)?
+    let nonce: Rd = rd_vec(mut rd, msg, 1)?
+    let identity: Rd = rd_vec(mut rd, msg, 2)?
+    if rd_left(identity) == 0 { fail alert(DECODE_ERROR) }
+    let exts: Rd = rd_vec(mut rd, msg, 2)?
+    rd_done(rd)?
+    let seen = Seen.new()
+    while rd_left(exts) > 0 {
+        let ty: u16 = rd_u16(mut exts, msg)?
+        let _ = rd_vec(mut exts, msg, 2)?
+        seen.note(ty)?
+    }
+    // §4.6.1: a lifetime over seven days is not allowed, and zero means discard at once.
+    if lifetime > TICKET_LIFETIME_MAX { fail alert(ILLEGAL_PARAMETER) }
+    if lifetime == 0 { return .None }
+    let hash: tls.HashAlg = r.suite.hash()
+    let psk: [u8; 48] = [0; 48]
+    ticket_psk(hash, r.secret[0..hash.len()], msg[nonce.at..nonce.end], mut psk)
+    .Some(Ticket { suite: r.suite, psk, age_add, lifetime_secs: lifetime, received_ms: now_ms, identity: msg[identity.at..identity.end].to_vec() })
 }
-
-/// Whether the ticket is still within its lifetime at `now_ms`.
-pub fn Ticket.is_fresh(t: Ticket, now_ms: u64) -> bool { false }
-
-pub fn Ticket.wipe(mut t: Ticket) { () }
