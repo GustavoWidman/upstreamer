@@ -33,6 +33,15 @@ fn Client.close_after(mut c: Client, linger: bool) {
 /// Handles a client: whatever its socket, its timer or its job has for it.
 fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
     let c = match k.rt.clients.take(ci) { .Some(c) => c, .None => return }
+    client_turn(mut k, ci, mut c[0])
+    let kind = c[0].kind
+    let si = c[0].h3.sock.to_u64()
+    k.rt.settle_client(ci, move c)
+    if kind is .H3 { h3_queue(mut k.rt, si) }
+}
+
+/// Does everything the connection can do at this moment, by the driver of its protocol.
+fn client_turn(mut k: Core, ci: u32, mut c: Client) needs { sys.Os } {
     let f = k.rt.clients.flags_of(ci)
     c.s.note(f)
     let now = k.rt.now_ns
@@ -42,20 +51,11 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
         if k.has_gen(k.rt.cur) { ready = tls_handshake(mut k.rt, k.gens[k.rt.cur.to_u64()][0], mut c) }
         if c.deadline != 0 && c.deadline <= now { c.s.dead = true }
         if ready || c.s.dead { obs_handshake(mut k.rt, c.info.listener, !c.s.dead) }
-        if !ready || c.s.dead {
-            k.rt.settle_client(ci, move c)
-            return
-        }
+        if !ready || c.s.dead { return }
         c.phase = .Idle
     }
-    if c.kind is .H2 {
-        h2_run(mut k, ci, move c)
-        return
-    }
-    if c.kind is .H3 {
-        h3_run(mut k, ci, move c)
-        return
-    }
+    if c.kind is .H2 { return h2_turn(mut k, ci, mut c) }
+    if c.kind is .H3 { return h3_turn(mut k, ci, mut c) }
     if c.deadline != 0 && c.deadline <= now { h1_timeout(mut k.rt, mut c) }
     let waiting = c.s.unsent() > 0
     c.s.flush()
@@ -88,14 +88,14 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
         if c.phase is .Head | .Busy | .Tunnel {
             let ji = c.job
             let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => { c.s.dead = true; break } }
-            if k.has_gen(j.gen) {
-                let at = j.gen.to_u64()
-                if c.phase is .Head { h1_head(mut k.rt, mut k.gens[at][0], mut c, mut j) }
-                if !(c.phase is .Head) && !j.done { h1_pump(mut k.rt, mut k.gens[at][0], mut c, mut j) }
-                if j.done || c.s.dead { job_ended(mut k.rt, mut k.gens[at][0], mut j) }
+            if k.has_gen(j[0].gen) {
+                let at = j[0].gen.to_u64()
+                if c.phase is .Head { h1_head(mut k.rt, mut k.gens[at][0], mut c, mut j[0]) }
+                if !(c.phase is .Head) && !j[0].done { h1_pump(mut k.rt, mut k.gens[at][0], mut c, mut j[0]) }
+                if j[0].done || c.s.dead { job_ended(mut k.rt, mut k.gens[at][0], mut j[0]) }
             } else { c.s.dead = true }
-            if j.done || c.s.dead {
-                h1_end(mut k.rt, mut c, mut j)
+            if j[0].done || c.s.dead {
+                h1_end(mut k.rt, mut c, mut j[0])
                 k.rt.free_job(ji, move j)
                 continue
             }
@@ -120,9 +120,9 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
         let ji = c.job
         match k.rt.jobs.take(ji) {
             .Some(j) => {
-                if k.has_gen(j.gen) {
-                    let at = j.gen.to_u64()
-                    job_ended(mut k.rt, mut k.gens[at][0], mut j)
+                if k.has_gen(j[0].gen) {
+                    let at = j[0].gen.to_u64()
+                    job_ended(mut k.rt, mut k.gens[at][0], mut j[0])
                 }
                 c.job = NONE
                 k.rt.free_job(ji, move j)
@@ -130,7 +130,6 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
             .None => {},
         }
     }
-    k.rt.settle_client(ci, move c)
 }
 
 /// A job for the request whose first bytes are in `rx`, under the current generation.
@@ -145,37 +144,37 @@ fn Rt.start_job(mut r: Rt, mut c: Client, ci: u32) {
 /// be read into `x.req`. It is in its slab; the driver of the connection keeps its index.
 fn Rt.open_job(mut r: Rt, ci: u32, info: exchange.ConnInfo) -> u32 {
     let ji = r.jobs.reserve()
-    let j = r.spare_jobs.pop() ?? Job.new(info)
-    j.x.begin(info, r.vars)
-    j.gen = r.cur
-    j.client = ci
-    j.keep_alive = false
-    j.upgrade = false
-    j.local = true
-    j.source = .None
-    j.head_sent = false
-    j.keep = false
-    j.encoded = false
-    j.coder = .None
-    j.made_at = 0
-    j.in_error = false
-    j.from_files = false
-    j.sent = 0
-    j.done = false
-    j.id = ji
-    j.deadline = 0
-    j.up = NONE
-    j.slot = NONE
-    j.counted = false
-    j.resolving = false
-    j.unresolved = false
-    j.waiting = false
-    j.head_only = false
-    j.rewrite = .Raw
-    j.stream = 0
-    j.idle = 0
-    j.hints = 0
-    j.obs = JobObs.new()
+    let j = r.spare_jobs.pop() ?? held(Job.new(info))
+    j[0].x.begin(info, r.vars)
+    j[0].gen = r.cur
+    j[0].client = ci
+    j[0].keep_alive = false
+    j[0].upgrade = false
+    j[0].local = true
+    j[0].source = .None
+    j[0].head_sent = false
+    j[0].keep = false
+    j[0].encoded = false
+    j[0].coder = .None
+    j[0].made_at = 0
+    j[0].in_error = false
+    j[0].from_files = false
+    j[0].sent = 0
+    j[0].done = false
+    j[0].id = ji
+    j[0].deadline = 0
+    j[0].up = NONE
+    j[0].slot = NONE
+    j[0].counted = false
+    j[0].resolving = false
+    j[0].unresolved = false
+    j[0].waiting = false
+    j[0].head_only = false
+    j[0].rewrite = .Raw
+    j[0].stream = 0
+    j[0].idle = 0
+    j[0].hints = 0
+    j[0].obs = JobObs.new()
     r.gen_jobs[r.cur.to_u64()] += 1
     r.jobs.put(ji, move j)
     ji
@@ -191,16 +190,16 @@ fn job_ended(mut r: Rt, mut g: Gen, mut j: Job) needs { sys.Os } {
 
 /// Frees a job's slot: gives back what its response still holds, and keeps its buffers for
 /// the next.
-fn Rt.free_job(mut r: Rt, ji: u32, move j: Job) needs { sys.Os } {
-    j.drop_source(mut r.catalog)
-    if j.coder is .Some(s) { r.encoders.abandon(s) }
-    j.coder = .None
-    r.spare_buf(std.mem.take(mut j.made))
-    let slot = j.gen.to_u64()
+fn Rt.free_job(mut r: Rt, ji: u32, move j: Vec<Job>) needs { sys.Os } {
+    j[0].drop_source(mut r.catalog)
+    if j[0].coder is .Some(s) { r.encoders.abandon(s) }
+    j[0].coder = .None
+    r.spare_buf(std.mem.take(mut j[0].made))
+    let slot = j[0].gen.to_u64()
     r.gen_jobs[slot] -= 1
-    if r.gen_jobs[slot] == 0 && j.gen != r.cur { r.retired.push(j.gen) }
+    if r.gen_jobs[slot] == 0 && j[0].gen != r.cur { r.retired.push(j[0].gen) }
     r.jobs.release(ji)
-    if j.x.retained() <= exchange.RETAIN_BYTES { r.spare_jobs.push(move j) }
+    if j[0].x.retained() <= exchange.RETAIN_BYTES { r.spare_jobs.push(move j) }
 }
 
 fn Job.drop_source(mut j: Job, mut catalog: files.Catalog) needs { sys.Os } {

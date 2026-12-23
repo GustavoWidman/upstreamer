@@ -3,14 +3,14 @@ namespace serve
 test "a token of an earlier use of a slot does not match the slot" {
     let s: Slab<u64> = Slab.new()
     let a = s.reserve()
-    s.put(a, 1)
+    s.put(a, held(1))
     let gen = s.gens[a.to_u64()]
     assert s.is_current(a, gen)
     s.raise(a, READABLE | TIMER)
     s.armed[a.to_u64()] = 9
-    assert s.take(a) == .Some(1)
+    assert (s.take(a) ?? [])[0] == 1
     // It is out: nobody else gets it.
-    assert s.take(a) == .None
+    assert s.take(a) is .None
     assert s.out == 1
     s.release(a)
     assert !s.is_current(a, gen)
@@ -19,10 +19,10 @@ test "a token of an earlier use of a slot does not match the slot" {
     let b = s.reserve()
     assert b == a
     assert s.flags_of(b) == 0 && s.armed[b.to_u64()] == 0
-    s.put(b, 2)
+    s.put(b, held(2))
     assert s.is_current(b, gen + 1)
     assert !s.is_current(7, 0)
-    assert s.take(NONE) == .None
+    assert s.take(NONE) is .None
 }
 
 test "the count of uses goes round within the bits a token has for it" {
@@ -47,13 +47,13 @@ test "slots in any order of use hold what was put there" {
         if model.len() == 0 || d.below(5) < 3 && model.len() < 200 {
             let i = s.reserve()
             for m in model { assert m.0 != i }
-            s.put(i, n)
+            s.put(i, held(n))
             model.push((i, n))
         } else {
             let m = model.swap_remove(d.below(model.len())) ?? (NONE, 0)
-            assert s.take(m.0) == .Some(m.1)
+            assert (s.take(m.0) ?? [])[0] == m.1
             if d.below(4) == 0 {
-                s.put(m.0, m.1 + 1)
+                s.put(m.0, held(m.1 + 1))
                 model.push((m.0, m.1 + 1))
             } else { s.release(m.0) }
         }

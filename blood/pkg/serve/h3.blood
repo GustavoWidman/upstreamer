@@ -507,7 +507,7 @@ fn h3_serve(mut k: Core, si: u64) needs { sys.Os } {
             .Closed { conn, .. } => {
                 let ci = k.rt.h3.socks[si].client_of(conn)
                 let c = match k.rt.clients.take(ci) { .Some(c) => c, .None => continue }
-                if c.kind is .H3 && c.h3.conn == conn { h3_gone(mut k, mut c) }
+                if c[0].kind is .H3 && c[0].h3.conn == conn { h3_gone(mut k, mut c[0]) }
                 k.rt.settle_client(ci, move c)
             },
         }
@@ -521,21 +521,21 @@ fn h3_connected(mut k: Core, si: u64, conn: quic.Handle) needs { sys.Os } {
     let key = k.rt.h3.socks[si].key
     let info = exchange.ConnInfo { remote: remote.socket(), local_port: key.addr.port(), scheme: .Https, proto: .H3, listener: key }
     let ci = k.rt.clients.reserve()
-    let c = Client.new(-1, info)
-    c.kind = .H3
-    c.h3.conn = conn
-    c.h3.sock = si.to_u32()
+    let c = held(Client.new(-1, info))
+    c[0].kind = .H3
+    c[0].h3.conn = conn
+    c[0].h3.sock = si.to_u32()
     let s = k.rt.server
     let cfg = h3.Config {
         max_fields: s.max_header_fields.to_u32(), max_head: s.max_head_bytes.to_u64(),
         header_timeout_ms: s.header_timeout, keep_alive_ms: s.keep_alive,
     }
-    c.h3.e.push(h3.Engine.new(cfg, k.rt.now_ms()))
+    c[0].h3.e.push(h3.Engine.new(cfg, k.rt.now_ms()))
     let at = conn.index.to_u64()
     while k.rt.h3.socks[si].clients.len() <= at { k.rt.h3.socks[si].clients.push(NONE) }
     k.rt.h3.socks[si].clients[at] = ci
     if k.has_gen(k.rt.cur) { obs_accepted(mut k.rt, k.gens[k.rt.cur.to_u64()][0], key) }
-    h3_turn(mut k, ci, mut c)
+    h3_turn(mut k, ci, mut c[0])
     k.rt.settle_client(ci, move c)
 }
 
@@ -543,20 +543,20 @@ fn h3_connected(mut k: Core, si: u64, conn: quic.Handle) needs { sys.Os } {
 fn h3_stream_event(mut k: Core, si: u64, conn: quic.Handle, event: quic.Event) needs { sys.Os } {
     let ci = k.rt.h3.socks[si].client_of(conn)
     let c = match k.rt.clients.take(ci) { .Some(c) => c, .None => return }
-    if c.kind is .H3 && c.h3.conn == conn && !c.s.dead {
+    if c[0].kind is .H3 && c[0].h3.conn == conn && !c[0].s.dead {
         match event {
-            .Readable { stream, .. } => c.h3.e[0].readable(stream),
-            .Writable { stream, .. } => c.h3.e[0].writable(stream),
-            .Stopped { stream, .. } => c.h3.e[0].peer_stopped(stream),
+            .Readable { stream, .. } => c[0].h3.e[0].readable(stream),
+            .Writable { stream, .. } => c[0].h3.e[0].writable(stream),
+            .Stopped { stream, .. } => c[0].h3.e[0].peer_stopped(stream),
             .Reset { stream, .. } => {
                 let failed = false
-                try { c.h3.e[0].peer_reset(stream)? } catch { _ => { failed = true } }
+                try { c[0].h3.e[0].peer_reset(stream)? } catch { _ => { failed = true } }
                 // The engine's next operation closes the connection. No stream is answered any more.
-                if failed { h3_drop(mut k, mut c) }
+                if failed { h3_drop(mut k, mut c[0]) }
             },
             _ => {},
         }
-        h3_turn(mut k, ci, mut c)
+        h3_turn(mut k, ci, mut c[0])
     }
     k.rt.settle_client(ci, move c)
 }
@@ -572,18 +572,18 @@ fn h3_part(mut k: Core, si: u64) needs { sys.Os } {
         let gone = true
         match k.rt.clients.take(ci) {
             .Some(c) => {
-                if c.kind is .H3 && c.h3.conn == conn && !c.s.dead {
+                if c[0].kind is .H3 && c[0].h3.conn == conn && !c[0].s.dead {
                     gone = false
                     let over = k.rt.h3.socks[si].q[0].is_delivered(conn)
                     if !over && k.rt.h3.socks[si].q[0].unanswered(conn) >= H3_GONE_PROBES {
                         // The connection's own timer looks again when the client has been
                         // quiet for long enough.
                         let quiet = k.rt.h3.socks[si].q[0].heard(conn) + H3_GONE_QUIET
-                        if k.rt.now_ns >= quiet { over = true } else if c.deadline == 0 || quiet < c.deadline { c.deadline = quiet }
+                        if k.rt.now_ns >= quiet { over = true } else if c[0].deadline == 0 || quiet < c[0].deadline { c[0].deadline = quiet }
                     }
                     if over {
                         k.rt.h3.socks[si].q[0].close(conn, h3.Code.NoError.value(), "")
-                        h3_gone(mut k, mut c)
+                        h3_gone(mut k, mut c[0])
                         gone = true
                     }
                 }
@@ -601,22 +601,13 @@ fn h3_part(mut k: Core, si: u64) needs { sys.Os } {
     }
 }
 
-/// The connection's timer or ready-list entry has something: `c` is out of its slab, and goes
-/// back with `k.rt.settle_client(ci, move c)`, which frees it once `c.s.dead`.
-fn h3_run(mut k: Core, ci: u32, move c: Client) needs { sys.Os } {
-    let si = c.h3.sock.to_u64()
-    h3_turn(mut k, ci, mut c)
-    k.rt.settle_client(ci, move c)
-    h3_queue(mut k.rt, si)
-}
-
 /// The token of job `ji` of connection `ci` ran: its origin has bytes or room, its name was
 /// looked up, or a deadline of its attempt or of its request body passed.
 fn h3_run_job(mut k: Core, ci: u32, ji: u32) needs { sys.Os } {
     let c = match k.rt.clients.take(ci) { .Some(c) => c, .None => return }
-    let si = c.h3.sock.to_u64()
-    if !c.s.dead { h3_job(mut k, mut c, ji) }
-    h3_turn(mut k, ci, mut c)
+    let si = c[0].h3.sock.to_u64()
+    if !c[0].s.dead { h3_job(mut k, mut c[0], ji) }
+    h3_turn(mut k, ci, mut c[0])
     k.rt.settle_client(ci, move c)
     h3_queue(mut k.rt, si)
 }
@@ -760,62 +751,62 @@ fn h3_steps(mut k: Core, ci: u32, mut c: Client) needs { sys.Os } {
 fn h3_request(mut k: Core, ci: u32, mut c: Client, stream: u64, end: bool, length: Option<u64>, refused: Option<u16>) needs { sys.Os } {
     let ji = k.rt.open_job(ci, c.info)
     let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => return }
-    c.h3.e[0].take_head(stream, mut j.x.req)
-    j.stream = stream
+    c.h3.e[0].take_head(stream, mut j[0].x.req)
+    j[0].stream = stream
     // A body goes to an origin with the length its request declared, which the engine holds
     // the client to, and in chunks otherwise.
-    j.req_framing = if end { .None } else { match length { .Some(n) => .Length(n), .None => .Chunked } }
+    j[0].req_framing = if end { .None } else { match length { .Some(n) => .Length(n), .None => .Chunked } }
     c.h3.streams.add(stream, ji)
     c.served = true
     c.h3.quiet_at = 0
-    if k.has_gen(j.gen) {
-        let at = j.gen.to_u64()
+    if k.has_gen(j[0].gen) {
+        let at = j[0].gen.to_u64()
         match refused {
             // Refused before it could be routed: no site, so no site headers.
             .Some(status) => {
-                bare(mut j, status)
-                respond(mut k.rt, mut k.gens[at][0], mut c, mut j)
+                bare(mut j[0], status)
+                respond(mut k.rt, mut k.gens[at][0], mut c, mut j[0])
             },
-            .None => handle(mut k.rt, mut k.gens[at][0], mut c, mut j),
+            .None => handle(mut k.rt, mut k.gens[at][0], mut c, mut j[0]),
         }
-        if j.done { job_ended(mut k.rt, mut k.gens[at][0], mut j) }
-    } else { j.done = true }
+        if j[0].done { job_ended(mut k.rt, mut k.gens[at][0], mut j[0]) }
+    } else { j[0].done = true }
     h3_keep(mut k.rt, mut c, ji, move j)
 }
 
 /// Moves job `ji` on: its proxying, or what is left of its local body.
 fn h3_job(mut k: Core, mut c: Client, ji: u32) needs { sys.Os } {
     let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => return }
-    if k.has_gen(j.gen) {
-        let at = j.gen.to_u64()
-        if !proxy_run(mut k.rt, mut k.gens[at][0], mut c, mut j) && !j.done && j.head_sent {
-            stream_body(mut k.rt, mut c.h3.e[0], mut j)
+    if k.has_gen(j[0].gen) {
+        let at = j[0].gen.to_u64()
+        if !proxy_run(mut k.rt, mut k.gens[at][0], mut c, mut j[0]) && !j[0].done && j[0].head_sent {
+            stream_body(mut k.rt, mut c.h3.e[0], mut j[0])
         }
-        if j.done { job_ended(mut k.rt, mut k.gens[at][0], mut j) }
-    } else { j.done = true }
+        if j[0].done { job_ended(mut k.rt, mut k.gens[at][0], mut j[0]) }
+    } else { j[0].done = true }
     h3_keep(mut k.rt, mut c, ji, move j)
 }
 
 /// Puts a job back after its step with the deadline of its request body armed, or frees a job
 /// that is done.
-fn h3_keep(mut r: Rt, mut c: Client, ji: u32, move j: Job) needs { sys.Os } {
-    if j.done {
+fn h3_keep(mut r: Rt, mut c: Client, ji: u32, move j: Vec<Job>) needs { sys.Os } {
+    if j[0].done {
         // A job that ended without the end of its response leaves a stream that waits for one.
-        c.h3.e[0].abort(j.stream)
-        let _ = c.h3.streams.remove(j.stream)
+        c.h3.e[0].abort(j[0].stream)
+        let _ = c.h3.streams.remove(j[0].stream)
         r.free_job(ji, move j)
         return
     }
-    arm_body(mut r, ji, mut j)
+    arm_body(mut r, ji, mut j[0])
     r.jobs.put(ji, move j)
 }
 
 /// Ends a job whose stream is over: what it holds of an origin is closed, never pooled.
 fn h3_end(mut k: Core, ji: u32) needs { sys.Os } {
     let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => return }
-    if k.has_gen(j.gen) {
-        let at = j.gen.to_u64()
-        job_ended(mut k.rt, mut k.gens[at][0], mut j)
+    if k.has_gen(j[0].gen) {
+        let at = j[0].gen.to_u64()
+        job_ended(mut k.rt, mut k.gens[at][0], mut j[0])
     }
     k.rt.free_job(ji, move j)
 }
@@ -842,7 +833,7 @@ fn h3_gone(mut k: Core, mut c: Client) needs { sys.Os } {
 fn h3_stop(mut k: Core) needs { sys.Os } {
     for i in 0..k.rt.clients.items.len() {
         let c = match k.rt.clients.take(i.to_u32()) { .Some(c) => c, .None => continue }
-        if c.kind is .H3 { h3_drop(mut k, mut c) }
+        if c[0].kind is .H3 { h3_drop(mut k, mut c[0]) }
         k.rt.clients.put(i.to_u32(), move c)
     }
 }

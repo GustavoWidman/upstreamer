@@ -56,10 +56,10 @@ fn probes_adopt(mut r: Rt, g: Gen) needs { sys.Os } {
     r.probing.checks.adopt(g.table, g.plan.origins, r.now_ms())
     for i in 0..r.probing.runs.items.len() {
         let p = match r.probing.runs.take(i.to_u32()) { .Some(p) => p, .None => continue }
-        match g.plan.origins.find_index({ o => o.probe is .Some(_) && o.same(p.spec) }) {
+        match g.plan.origins.find_index({ o => o.probe is .Some(_) && o.same(p[0].spec) }) {
             .Some(at) => {
-                p.origin = at.to_u16()
-                p.u.slot = g.table.slot(p.origin)
+                p[0].origin = at.to_u16()
+                p[0].u.slot = g.table.slot(p[0].origin)
                 r.probing.runs.put(i.to_u32(), move p)
             },
             .None => probe_end(mut r, g, i.to_u32(), move p, false),
@@ -72,7 +72,7 @@ fn probes_adopt(mut r: Rt, g: Gen) needs { sys.Os } {
 fn probes_stop(mut r: Rt) needs { sys.Os } {
     for i in 0..r.probing.runs.items.len() {
         let p = match r.probing.runs.take(i.to_u32()) { .Some(p) => p, .None => continue }
-        r.hang_up(mut p)
+        r.hang_up(mut p[0])
         r.probing.runs.release(i.to_u32())
     }
 }
@@ -103,7 +103,7 @@ fn probe_event(mut r: Rt, g: Gen, t: u64, f: u8) needs { sys.Os } {
     }
     if !r.probing.runs.is_current(i, token_gen(t)) { return }
     let p = match r.probing.runs.take(i) { .Some(p) => p, .None => return }
-    p.u.s.note(f)
+    p[0].u.s.note(f)
     probe_turn(mut r, g, i, move p)
 }
 
@@ -111,12 +111,12 @@ fn probe_event(mut r: Rt, g: Gen, t: u64, f: u8) needs { sys.Os } {
 fn probe_answer(mut r: Rt, g: Gen, id: u64, addrs: [std.sys.SocketAddr]) needs { sys.Os } {
     for i in 0..r.probing.runs.items.len() {
         let waits = false
-        if r.probing.runs.items[i] is .Some(p) { waits = p.lookup == id }
+        if r.probing.runs.items[i] is .Some(p) { waits = p[0].lookup == id }
         if !waits { continue }
         let p = match r.probing.runs.take(i.to_u32()) { .Some(p) => p, .None => continue }
-        p.lookup = 0
-        for a in addrs { p.addrs.push(a) }
-        let _ = probe_dial(mut r, i.to_u32(), mut p)
+        p[0].lookup = 0
+        for a in addrs { p[0].addrs.push(a) }
+        let _ = probe_dial(mut r, i.to_u32(), mut p[0])
         probe_turn(mut r, g, i.to_u32(), move p)
     }
 }
@@ -126,14 +126,14 @@ fn probe_start(mut r: Rt, g: Gen, s: upstream.ProbeStart) needs { sys.Os } {
     let wait: u64 = 0
     if spec.probe is .Some(c) { wait = c.timeout }
     let slot = g.table.slot(s.origin)
-    let p = Run.new(s.ticket, s.origin, spec, slot, r.now_ns + ms(wait))
+    let p = held(Run.new(s.ticket, s.origin, spec, slot, r.now_ns + ms(wait)))
     let i = r.probing.runs.reserve()
-    r.timers.push(p.deadline, token(KIND_PROBE, r.probing.runs.gens[i.to_u64()], i))
+    r.timers.push(p[0].deadline, token(KIND_PROBE, r.probing.runs.gens[i.to_u64()], i))
     match spec.addr {
-        .Some(a) => p.addrs.push(a),
-        .None => for a in r.pools.resolved(slot, r.now_ms()) { p.addrs.push(a) },
+        .Some(a) => p[0].addrs.push(a),
+        .None => for a in r.pools.resolved(slot, r.now_ms()) { p[0].addrs.push(a) },
     }
-    if p.addrs.len() == 0 { p.lookup = r.names.ask(spec.host, spec.port) } else { let _ = probe_dial(mut r, i, mut p) }
+    if p[0].addrs.len() == 0 { p[0].lookup = r.names.ask(spec.host, spec.port) } else { let _ = probe_dial(mut r, i, mut p[0]) }
     probe_turn(mut r, g, i, move p)
 }
 
@@ -159,8 +159,8 @@ fn probe_dial(mut r: Rt, i: u32, mut p: Run) -> bool needs { sys.Os } {
 }
 
 /// Moves a probe on, and puts it back or ends it.
-fn probe_turn(mut r: Rt, g: Gen, i: u32, move p: Run) needs { sys.Os } {
-    match probe_step(mut r, g, i, mut p) {
+fn probe_turn(mut r: Rt, g: Gen, i: u32, move p: Vec<Run>) needs { sys.Os } {
+    match probe_step(mut r, g, i, mut p[0]) {
         .Some(passed) => probe_end(mut r, g, i, move p, passed),
         .None => r.probing.runs.put(i, move p),
     }
@@ -239,10 +239,10 @@ fn Rt.hang_up(mut r: Rt, mut p: Run) needs { sys.Os } {
 }
 
 /// The probe is over: counts its result, and says so when that changes the origin's standing.
-fn probe_end(mut r: Rt, g: Gen, i: u32, move p: Run, passed: bool) needs { sys.Os } {
-    r.hang_up(mut p)
+fn probe_end(mut r: Rt, g: Gen, i: u32, move p: Vec<Run>, passed: bool) needs { sys.Os } {
+    r.hang_up(mut p[0])
     r.probing.runs.release(i)
-    if r.probing.checks.finished(g.table, p.ticket, passed) is .Some(v) {
+    if r.probing.checks.finished(g.table, p[0].ticket, passed) is .Some(v) {
         let label = g.plan.origins[v.origin.to_u64()].label()
         if v.down {
             observe.log.warn("origin $label: failing its health check, out of rotation")

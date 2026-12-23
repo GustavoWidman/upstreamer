@@ -114,8 +114,8 @@ priv fn World.h2(mut w: World) -> Peer needs { sys.Os, std.sys.Clock } {
     while w.k.rt.clients.live == before && std.perf.now_ns() < until { w.step() }
     for i in 0..w.k.rt.clients.items.len() {
         let c = match w.k.rt.clients.take(i.to_u32()) { .Some(c) => c, .None => continue }
-        c.kind = .H2
-        c.info.proto = .H2
+        c[0].kind = .H2
+        c[0].info.proto = .H2
         w.k.rt.clients.put(i.to_u32(), move c)
     }
     let hello = std.bytes.Bytes.new()

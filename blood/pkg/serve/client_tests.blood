@@ -8,7 +8,7 @@ priv const HERE: str = "[{'respond':{'body':'here'}}]"
 
 /// The phase of the core's only client; `Linger` when it has none.
 priv fn World.phase(w: World) -> Phase {
-    for x in w.k.rt.clients.items { if x is .Some(c) { return c.phase } }
+    for x in w.k.rt.clients.items { if x is .Some(c) { return c[0].phase } }
     .Linger
 }
 
@@ -38,7 +38,7 @@ test "a request in pieces is answered once it is whole, and the connection rests
             assert a.whole && std.text.from_utf8_lossy(a.body) == "here"
             assert w.phase() == .Idle
         }
-        for x in w.k.rt.clients.items { if x is .Some(v) { assert v.s.rx.cap() == 0 && v.s.tx.cap() == 0 } }
+        for x in w.k.rt.clients.items { if x is .Some(v) { assert v[0].s.rx.cap() == 0 && v[0].s.tx.cap() == 0 } }
         c.close()
         assert w.until_quiet()
         w.end()

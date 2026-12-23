@@ -120,8 +120,8 @@ fn cut_clients(mut k: Core) needs { sys.Os } {
     for i in 0..k.rt.clients.items.len() {
         let ci = i.to_u32()
         let c = match k.rt.clients.take(ci) { .Some(c) => c, .None => continue }
-        c.s.dead = true
-        let h1 = c.kind is .H1
+        c[0].s.dead = true
+        let h1 = c[0].kind is .H1
         k.rt.clients.put(ci, move c)
         if h1 { run_client(mut k, ci) }
     }
@@ -138,9 +138,9 @@ fn Core.finish(move k: Core) needs { sys.Os } {
 /// Closes what the core still holds.
 fn Rt.end(move r: Rt) needs { sys.Os } {
     for l in r.listeners { if l.fd >= 0 { sys.close(l.fd) } }
-    for c in r.clients.items { if c is .Some(x) { if x.s.fd >= 0 { sys.close(x.s.fd) } } }
+    for c in r.clients.items { if c is .Some(x) { if x[0].s.fd >= 0 { sys.close(x[0].s.fd) } } }
     h3_close(mut r)
-    for u in r.ups.items { if u is .Some(x) { sys.close(x.s.fd) } }
+    for u in r.ups.items { if u is .Some(x) { sys.close(x[0].s.fd) } }
     r.catalog.clear()
     let Rt { poll, .. } = move r
     sys.Poller.close(move poll)
@@ -276,12 +276,12 @@ fn accept(mut k: Core, li: u32) needs { sys.Os } {
             k.rt.clients.release(ci)
             continue
         }
-        let c = Client.new(a.fd, info)
-        c.deadline = k.rt.now_ns + ms(k.rt.server.keep_alive)
+        let c = held(Client.new(a.fd, info))
+        c[0].deadline = k.rt.now_ns + ms(k.rt.server.keep_alive)
         if k.has_gen(k.rt.cur) {
             let cur = k.rt.cur.to_u64()
             obs_accepted(mut k.rt, k.gens[cur][0], l.key)
-            if secure { tls_accept(mut k.rt, k.gens[cur][0], mut c) }
+            if secure { tls_accept(mut k.rt, k.gens[cur][0], mut c[0]) }
         }
         k.rt.settle_client(ci, move c)
         // A listener that defers its accepts hands over a connection with its first bytes.
@@ -351,12 +351,12 @@ fn dispatch(mut k: Core, t: u64, f: u8) needs { sys.Os } {
         let job = NONE
         let idle = false
         if k.rt.ups.items[i.to_u64()] is .Some(u) {
-            job = u.job
+            job = u[0].job
             // A pooled connection has nothing to say: the origin closed it, or broke the protocol.
             // An edge from before it was pooled, such as its room to write, says neither.
-            if u.phase is .Idle {
+            if u[0].phase is .Idle {
                 let seen = k.rt.ups.flags_of(i)
-                if seen & (READABLE | HANGUP) == 0 || sys.is_reusable(u.s.fd) {
+                if seen & (READABLE | HANGUP) == 0 || sys.is_reusable(u[0].s.fd) {
                     k.rt.ups.raise(i, seen & WRITABLE)
                     return
                 }
@@ -376,10 +376,10 @@ fn dispatch(mut k: Core, t: u64, f: u8) needs { sys.Os } {
 /// Runs the connection a job answers on.
 fn run_job(mut k: Core, ji: u32) needs { sys.Os } {
     let ci = NONE
-    if k.rt.jobs.items[ji.to_u64()] is .Some(j) { ci = j.client }
+    if k.rt.jobs.items[ji.to_u64()] is .Some(j) { ci = j[0].client }
     if ci == NONE { return }
     let kind = Kind.H1
-    if k.rt.clients.items[ci.to_u64()] is .Some(c) { kind = c.kind }
+    if k.rt.clients.items[ci.to_u64()] is .Some(c) { kind = c[0].kind }
     match kind {
         .H1 => run_client(mut k, ci),
         .H2 => h2_run_job(mut k, ci, ji),
@@ -518,16 +518,16 @@ fn start_drain(mut k: Core, deadline_ns: u64) needs { sys.Os } {
 }
 
 /// Puts a client back after its handler, with its deadline armed, or closes it.
-fn Rt.settle_client(mut r: Rt, ci: u32, move c: Client) needs { sys.Os } {
-    if c.s.dead {
-        r.closed.push(c.info.listener)
-        let Client { s, .. } = move c
+fn Rt.settle_client(mut r: Rt, ci: u32, move c: Vec<Client>) needs { sys.Os } {
+    if c[0].s.dead {
+        r.closed.push(c[0].info.listener)
+        let Client { s, .. } = try { c.pop()? } catch { _ => return }
         r.end_sock(move s)
         r.clients.release(ci)
         return
     }
     let at = ci.to_u64()
-    let due = if c.deadline == 0 || c.s.stall_at != 0 && c.s.stall_at < c.deadline { c.s.stall_at } else { c.deadline }
+    let due = if c[0].deadline == 0 || c[0].s.stall_at != 0 && c[0].s.stall_at < c[0].deadline { c[0].s.stall_at } else { c[0].deadline }
     if due != 0 && (r.clients.armed[at] == 0 || due < r.clients.armed[at]) {
         r.clients.armed[at] = due
         r.timers.push(due, token(KIND_CLIENT, r.clients.gens[at], ci))
@@ -566,7 +566,7 @@ fn Rt.close_listed(mut r: Rt) needs { sys.Os } {
         let ui = token_index(t)
         if token_kind(t) != KIND_UP || !r.ups.is_current(ui, token_gen(t)) { continue }
         let u = match r.ups.take(ui) { .Some(u) => u, .None => continue }
-        u.s.dead = true
+        u[0].s.dead = true
         r.settle_up(ui, move u)
     }
 }

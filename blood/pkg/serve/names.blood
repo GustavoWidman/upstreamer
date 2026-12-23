@@ -60,12 +60,12 @@ fn read_answers(mut k: Core) needs { sys.Os } {
 fn Rt.jobs_answer(mut r: Rt, id: u64, addrs: [std.sys.SocketAddr]) {
     for i in 0..r.jobs.items.len() {
         let waits = false
-        if r.jobs.items[i] is .Some(j) { waits = j.resolving && j.lookup == id }
+        if r.jobs.items[i] is .Some(j) { waits = j[0].resolving && j[0].lookup == id }
         if !waits { continue }
         let ji = i.to_u32()
         let j = match r.jobs.take(ji) { .Some(j) => j, .None => continue }
-        for a in addrs { j.addrs.push(a) }
-        j.unresolved = addrs.len() == 0
+        for a in addrs { j[0].addrs.push(a) }
+        j[0].unresolved = addrs.len() == 0
         r.jobs.put(ji, move j)
         r.wake(token(KIND_JOB, r.jobs.gens[i], ji))
     }

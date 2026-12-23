@@ -80,7 +80,7 @@ test "answers that are not read stop the reading of further requests" {
             w.step()
         }
         let held: u64 = 0
-        for x in w.k.rt.clients.items { if x is .Some(v) { held = v.s.tx.len() } }
+        for x in w.k.rt.clients.items { if x is .Some(v) { held = v[0].s.tx.len() } }
         assert held <= 65536
         for _i in 0..4 { w.pass(2100) }
         assert w.is_quiet()

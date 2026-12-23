@@ -346,7 +346,7 @@ struct Rt {
     /// Buffers of `BUF_SIZE`, and those that are larger or have grown.
     small: Spare<std.bytes.Bytes>,
     large: Spare<std.bytes.Bytes>,
-    spare_jobs: Spare<Job>,
+    spare_jobs: Spare<Vec<Job>>,
     /// Scratch for a head on its way to a socket.
     out: std.bytes.Bytes,
     /// Scratch for a request's fields as they came, while the head for its origin is written.

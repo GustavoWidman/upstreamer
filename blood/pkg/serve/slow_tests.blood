@@ -4,7 +4,7 @@ namespace serve
 
 /// Bytes the core holds for its only client's socket, sent ones that were not dropped included.
 priv fn World.held(w: World) -> u64 {
-    for x in w.k.rt.clients.items { if x is .Some(c) { return c.s.tx.len() } }
+    for x in w.k.rt.clients.items { if x is .Some(c) { return c[0].s.tx.len() } }
     0
 }
 

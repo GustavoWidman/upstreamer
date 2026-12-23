@@ -337,16 +337,16 @@ priv fn World.on_stream(mut w: World, mut e: Window, request: str) -> u32 needs 
     let info = exchange.ConnInfo { remote: LOOPBACK, local_port: 0, scheme: .Http, proto: .H2, listener: w.k.rt.listeners[0].key }
     let ji = w.k.rt.open_job(0, info)
     let j = match w.k.rt.jobs.take(ji) { .Some(j) => j, .None => return NONE }
-    let _ = try h1.parse_request(std.bytes.of_str(request), h1.Limits { max_head_bytes: 65536, max_header_fields: 100 }, mut j.x.req)
-    if w.k.has_gen(j.gen) {
-        let at = j.gen.to_u64()
-        j.x.site = .Some(0)
-        let outcome = route_run(w.k.gens[at][0].plan, 0, mut j.x, mut w.k.rt.fx, mut w.k.rt.catalog, w.k.gens[at][0].limits, w.k.rt.now_ns)
+    let _ = try h1.parse_request(std.bytes.of_str(request), h1.Limits { max_head_bytes: 65536, max_header_fields: 100 }, mut j[0].x.req)
+    if w.k.has_gen(j[0].gen) {
+        let at = j[0].gen.to_u64()
+        j[0].x.site = .Some(0)
+        let outcome = route_run(w.k.gens[at][0].plan, 0, mut j[0].x, mut w.k.rt.fx, mut w.k.rt.catalog, w.k.gens[at][0].limits, w.k.rt.now_ns)
         if outcome is .Files { step, root } && route.step_at(w.k.gens[at][0].plan, step) is .Some(s) {
-            if s.action is .Answer { terminal: .Files(f), .. } { let _ = answer_files(mut w.k.rt, mut j, f, root) }
+            if s.action is .Answer { terminal: .Files(f), .. } { let _ = answer_files(mut w.k.rt, mut j[0], f, root) }
         }
-        finalize(mut w.k.rt, w.k.gens[at][0].plan.sites[0], mut j)
-        stream_respond(mut w.k.rt, mut e, mut j)
+        finalize(mut w.k.rt, w.k.gens[at][0].plan.sites[0], mut j[0])
+        stream_respond(mut w.k.rt, mut e, mut j[0])
     }
     w.k.rt.jobs.put(ji, move j)
     ji
@@ -368,16 +368,16 @@ test "a compressed body waits for the window of its stream" {
                 rounds += 1
                 e.room = step
                 let j = match w.k.rt.jobs.take(ji) { .Some(j) => j, .None => break }
-                stream_body(mut w.k.rt, mut e, mut j)
-                assert j.done == e.ended
-                assert j.made.len() <= 2 * RELAY_SIZE
+                stream_body(mut w.k.rt, mut e, mut j[0])
+                assert j[0].done == e.ended
+                assert j[0].made.len() <= 2 * RELAY_SIZE
                 w.k.rt.jobs.put(ji, move j)
             }
             assert decoded("gzip", e.got) == large
             assert !e.aborted
             assert w.compressing() == 0
             let sent: u64 = 0
-            if w.k.rt.jobs.take(ji) is .Some(j) { sent = j.sent; w.k.rt.free_job(ji, move j) }
+            if w.k.rt.jobs.take(ji) is .Some(j) { sent = j[0].sent; w.k.rt.free_job(ji, move j) }
             assert sent == e.got.len()
         }
         // The stream is reset before its body ends.

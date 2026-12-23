@@ -243,15 +243,15 @@ fn proxy_connect(mut r: Rt, spec: plan.OriginSpec, mut j: Job, pooled: bool) -> 
         let t = r.pools.checkout(j.slot) ?? break
         let ui = token_index(t)
         let u = match r.ups.take(ui) { .Some(u) => u, .None => continue }
-        u.s.note(r.ups.flags_of(ui))
+        u[0].s.note(r.ups.flags_of(ui))
         // The origin may have closed it, or sent bytes nobody asked for, while it was idle.
-        if !sys.is_reusable(u.s.fd) {
-            u.s.dead = true
+        if !sys.is_reusable(u[0].s.fd) {
+            u[0].s.dead = true
             r.settle_up(ui, move u)
             continue
         }
-        u.job = j.id
-        proxy_reuse(r.now_ns, j, mut u)
+        u[0].job = j.id
+        proxy_reuse(r.now_ns, j, mut u[0])
         j.up = ui
         r.settle_up(ui, move u)
         return true
@@ -317,8 +317,8 @@ fn proxy_hand(mut r: Rt, t: u64, ui: u32, mut u: Up) -> bool {
     let ji = token_index(t)
     if !r.jobs.is_current(ji, token_gen(t)) { return false }
     let j = match r.jobs.take(ji) { .Some(j) => j, .None => return false }
-    j.waiting = false
-    j.up = ui
+    j[0].waiting = false
+    j[0].up = ui
     r.jobs.put(ji, move j)
     u.job = ji
     u.phase = .Handed
@@ -342,13 +342,13 @@ fn proxy_dial(mut r: Rt, mut j: Job) -> bool needs { sys.Os } {
             if !no_port { r.pools.refused(j.slot, addr) }
             continue
         }
-        let u = Up.new(fd, j.slot)
-        u.s.lenient = true
+        let u = held(Up.new(fd, j.slot))
+        u[0].s.lenient = true
         // Neither direction is ready until the connection is made.
-        u.s.can_read = false
-        u.s.can_write = false
-        u.job = j.id
-        u.deadline = j.deadline
+        u[0].s.can_read = false
+        u[0].s.can_write = false
+        u[0].job = j.id
+        u[0].deadline = j.deadline
         r.pools.opened(j.slot)
         j.up = ui
         r.settle_up(ui, move u)
@@ -372,34 +372,34 @@ fn Up.await_head(mut u: Up, now: u64, px: Px) {
 
 /// Puts an origin's connection back after its handler: closed, pooled, or with its deadline
 /// armed.
-fn Rt.settle_up(mut r: Rt, ui: u32, move u: Up) needs { sys.Os } {
+fn Rt.settle_up(mut r: Rt, ui: u32, move u: Vec<Up>) needs { sys.Os } {
     let at = ui.to_u64()
-    if u.park || u.s.dead { r.keep_ticket(u.slot, mut u.s) }
+    if u[0].park || u[0].s.dead { r.keep_ticket(u[0].slot, mut u[0].s) }
     // The poller does not report again that the origin closed: a pooled connection would stay.
-    if u.park && u.s.hup { u.s.dead = true }
-    if !u.s.dead && u.park {
-        u.park = false
-        u.job = NONE
-        u.phase = .Idle
-        u.deadline = 0
-        r.take_back(mut u.s)
+    if u[0].park && u[0].s.hup { u[0].s.dead = true }
+    if !u[0].s.dead && u[0].park {
+        u[0].park = false
+        u[0].job = NONE
+        u[0].phase = .Idle
+        u[0].deadline = 0
+        r.take_back(mut u[0].s)
         // Rounded up, with the age of the turn's clock: an idle connection is kept at least its timeout.
-        match r.pools.checkin(u.slot, token(KIND_UP, r.ups.gens[at], ui), (r.now_ns + 1_999_999) / 1_000_000) {
+        match r.pools.checkin(u[0].slot, token(KIND_UP, r.ups.gens[at], ui), (r.now_ns + 1_999_999) / 1_000_000) {
             .Kept => {},
-            .Handed { job } => { if !proxy_hand(mut r, job, ui, mut u) { u.s.dead = true } },
-            .Close => { u.s.dead = true },
+            .Handed { job } => { if !proxy_hand(mut r, job, ui, mut u[0]) { u[0].s.dead = true } },
+            .Close => { u[0].s.dead = true },
         }
     }
-    if u.s.dead {
-        r.pools.closed(u.slot)
-        let Up { s, .. } = move u
+    if u[0].s.dead {
+        r.pools.closed(u[0].slot)
+        let Up { s, .. } = try { u.pop()? } catch { _ => return }
         r.end_sock(move s)
         r.ups.release(ui)
         return
     }
-    if u.deadline != 0 && (r.ups.armed[at] == 0 || u.deadline < r.ups.armed[at]) {
-        r.ups.armed[at] = u.deadline
-        r.timers.push(u.deadline, token(KIND_UP, r.ups.gens[at], ui))
+    if u[0].deadline != 0 && (r.ups.armed[at] == 0 || u[0].deadline < r.ups.armed[at]) {
+        r.ups.armed[at] = u[0].deadline
+        r.timers.push(u[0].deadline, token(KIND_UP, r.ups.gens[at], ui))
     }
     r.ups.put(ui, move u)
 }
@@ -407,8 +407,8 @@ fn Rt.settle_up(mut r: Rt, ui: u32, move u: Up) needs { sys.Os } {
 /// Closes an origin's connection nobody holds: an idle one, or one whose job ended without it.
 fn Rt.close_up(mut r: Rt, ui: u32) needs { sys.Os } {
     let u = match r.ups.take(ui) { .Some(u) => u, .None => return }
-    if u.phase is .Idle { let _ = r.pools.forget(u.slot, token(KIND_UP, r.ups.gens[ui.to_u64()], ui)) }
-    u.s.dead = true
+    if u[0].phase is .Idle { let _ = r.pools.forget(u[0].slot, token(KIND_UP, r.ups.gens[ui.to_u64()], ui)) }
+    u[0].s.dead = true
     r.settle_up(ui, move u)
 }
 
@@ -934,8 +934,8 @@ fn proxy_abandon(mut r: Rt, mut g: Gen, mut j: Job) needs { sys.Os } {
         match r.ups.take(ui) {
             .Some(u) => {
                 let _ = r.ups.flags_of(ui)
-                u.job = NONE
-                u.s.dead = true
+                u[0].job = NONE
+                u[0].s.dead = true
                 r.settle_up(ui, move u)
             },
             .None => {},
@@ -961,8 +961,8 @@ fn proxy_run(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) -> bool needs { s
     while j.up != NONE && !j.done {
         let ui = j.up
         let u = match r.ups.take(ui) { .Some(u) => u, .None => { j.up = NONE; break } }
-        u.s.note(r.ups.flags_of(ui))
-        proxy_pump(mut r, mut g, mut c, mut j, mut u)
+        u[0].s.note(r.ups.flags_of(ui))
+        proxy_pump(mut r, mut g, mut c, mut j, mut u[0])
         r.settle_up(ui, move u)
         if j.up == ui { return true }
     }

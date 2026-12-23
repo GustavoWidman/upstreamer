@@ -30,14 +30,14 @@ test "an answer goes to the jobs that wait for its lookup and to no other" {
             let j = Job.new(info)
             j.resolving = ji != 3
             j.lookup = lookup
-            r.jobs.put(ji, move j)
+            r.jobs.put(ji, held(move j))
         }
         r.jobs_answer(1, [std.sys.SocketAddr.localhost(5), std.sys.SocketAddr.localhost(6)])
-        let got = [if j is .Some(x) { x.addrs.len() } else { 9 } for j in r.jobs.items]
+        let got = [if j is .Some(x) { x[0].addrs.len() } else { 9 } for j in r.jobs.items]
         assert got == [2, 0, 2, 0]
         assert r.ready == [token(KIND_JOB, 0, 0), token(KIND_JOB, 0, 2)]
         r.jobs_answer(2, [])
-        assert [if j is .Some(x) { x.unresolved } else { false } for j in r.jobs.items] == [false, true, false, false]
+        assert [if j is .Some(x) { x[0].unresolved } else { false } for j in r.jobs.items] == [false, true, false, false]
         r.end()
     }
 }

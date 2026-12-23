@@ -68,13 +68,6 @@ fn H2Conn.new() -> H2Conn {
     H2Conn { e: [], streams: Streams.new(), blocked_at: 0, leaving: false, failed: false, linger_left: 0, quiet_at: 0 }
 }
 
-/// The connection's socket, timer or ready-list entry has something: `c` is out of its slab,
-/// and goes back with `k.rt.settle_client(ci, move c)`, which closes it once `c.s.dead`.
-fn h2_run(mut k: Core, ci: u32, move c: Client) needs { sys.Os } {
-    h2_turn(mut k, ci, mut c)
-    k.rt.settle_client(ci, move c)
-}
-
 /// The token of job `ji` of connection `ci` ran: its origin has bytes or room, its name was
 /// looked up, or a deadline of its attempt or of its request body passed.
 ///
@@ -84,13 +77,13 @@ fn h2_run(mut k: Core, ci: u32, move c: Client) needs { sys.Os } {
 fn h2_run_job(mut k: Core, ci: u32, ji: u32) needs { sys.Os } {
     let c = match k.rt.clients.take(ci) { .Some(c) => c, .None => return }
     let waits = false
-    if c.h2.e.len() > 0 {
+    if c[0].h2.e.len() > 0 {
         // The engine dates what the job does, a stream's end among it, by its own clock.
-        c.h2.e[0].set_now(k.rt.now_ms())
-        h2_job(mut k, mut c, ji)
-        waits = !c.s.dead && !c.h2.e[0].is_congested()
+        c[0].h2.e[0].set_now(k.rt.now_ms())
+        h2_job(mut k, mut c[0], ji)
+        waits = !c[0].s.dead && !c[0].h2.e[0].is_congested()
     }
-    if waits { k.rt.owe_run(ci) } else { h2_turn(mut k, ci, mut c) }
+    if waits { k.rt.owe_run(ci) } else { h2_turn(mut k, ci, mut c[0]) }
     k.rt.settle_client(ci, move c)
 }
 
@@ -263,62 +256,62 @@ fn h2_events(mut k: Core, ci: u32, mut c: Client) needs { sys.Os } {
 fn h2_request(mut k: Core, ci: u32, mut c: Client, stream: u64, end: bool, length: Option<u64>, refused: Option<u16>) needs { sys.Os } {
     let ji = k.rt.open_job(ci, c.info)
     let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => return }
-    c.h2.e[0].take_head(stream, mut j.x.req)
-    j.stream = stream
+    c.h2.e[0].take_head(stream, mut j[0].x.req)
+    j[0].stream = stream
     // A body goes to an origin with the length its request declared, which the engine holds
     // the client to, and in chunks otherwise.
-    j.req_framing = if end { .None } else { match length { .Some(n) => .Length(n), .None => .Chunked } }
+    j[0].req_framing = if end { .None } else { match length { .Some(n) => .Length(n), .None => .Chunked } }
     c.h2.streams.add(stream, ji)
     c.served = true
     c.h2.quiet_at = 0
-    if k.has_gen(j.gen) {
-        let at = j.gen.to_u64()
+    if k.has_gen(j[0].gen) {
+        let at = j[0].gen.to_u64()
         match refused {
             // Refused before it could be routed: no site, so no site headers.
             .Some(status) => {
-                bare(mut j, status)
-                respond(mut k.rt, mut k.gens[at][0], mut c, mut j)
+                bare(mut j[0], status)
+                respond(mut k.rt, mut k.gens[at][0], mut c, mut j[0])
             },
-            .None => handle(mut k.rt, mut k.gens[at][0], mut c, mut j),
+            .None => handle(mut k.rt, mut k.gens[at][0], mut c, mut j[0]),
         }
-        if j.done { job_ended(mut k.rt, mut k.gens[at][0], mut j) }
-    } else { j.done = true }
+        if j[0].done { job_ended(mut k.rt, mut k.gens[at][0], mut j[0]) }
+    } else { j[0].done = true }
     h2_keep(mut k.rt, mut c, ji, move j)
 }
 
 /// Moves job `ji` on: its proxying, or what is left of its local body.
 fn h2_job(mut k: Core, mut c: Client, ji: u32) needs { sys.Os } {
     let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => return }
-    if k.has_gen(j.gen) {
-        let at = j.gen.to_u64()
-        if !proxy_run(mut k.rt, mut k.gens[at][0], mut c, mut j) && !j.done && j.head_sent {
-            stream_body(mut k.rt, mut c.h2.e[0], mut j)
+    if k.has_gen(j[0].gen) {
+        let at = j[0].gen.to_u64()
+        if !proxy_run(mut k.rt, mut k.gens[at][0], mut c, mut j[0]) && !j[0].done && j[0].head_sent {
+            stream_body(mut k.rt, mut c.h2.e[0], mut j[0])
         }
-        if j.done { job_ended(mut k.rt, mut k.gens[at][0], mut j) }
-    } else { j.done = true }
+        if j[0].done { job_ended(mut k.rt, mut k.gens[at][0], mut j[0]) }
+    } else { j[0].done = true }
     h2_keep(mut k.rt, mut c, ji, move j)
 }
 
 /// Puts a job back after its step with the deadline of its request body armed, or frees a job
 /// that is done.
-fn h2_keep(mut r: Rt, mut c: Client, ji: u32, move j: Job) needs { sys.Os } {
-    if j.done {
+fn h2_keep(mut r: Rt, mut c: Client, ji: u32, move j: Vec<Job>) needs { sys.Os } {
+    if j[0].done {
         // A job that ended without the end of its response leaves a stream that waits for one.
-        c.h2.e[0].abort(j.stream)
-        let _ = c.h2.streams.remove(j.stream)
+        c.h2.e[0].abort(j[0].stream)
+        let _ = c.h2.streams.remove(j[0].stream)
         r.free_job(ji, move j)
         return
     }
-    arm_body(mut r, ji, mut j)
+    arm_body(mut r, ji, mut j[0])
     r.jobs.put(ji, move j)
 }
 
 /// Ends a job whose stream is over: what it holds of an origin is closed, never pooled.
 fn h2_end(mut k: Core, ji: u32) needs { sys.Os } {
     let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => return }
-    if k.has_gen(j.gen) {
-        let at = j.gen.to_u64()
-        job_ended(mut k.rt, mut k.gens[at][0], mut j)
+    if k.has_gen(j[0].gen) {
+        let at = j[0].gen.to_u64()
+        job_ended(mut k.rt, mut k.gens[at][0], mut j[0])
     }
     k.rt.free_job(ji, move j)
 }
@@ -336,7 +329,7 @@ fn h2_drop(mut k: Core, mut c: Client) needs { sys.Os } {
 fn h2_stop(mut k: Core) needs { sys.Os } {
     for i in 0..k.rt.clients.items.len() {
         let c = match k.rt.clients.take(i.to_u32()) { .Some(c) => c, .None => continue }
-        h2_drop(mut k, mut c)
+        h2_drop(mut k, mut c[0])
         k.rt.clients.put(i.to_u32(), move c)
     }
 }

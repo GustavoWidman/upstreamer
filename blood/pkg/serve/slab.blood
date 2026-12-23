@@ -13,8 +13,11 @@ const TIMER: u8 = 8
 /// Connections or jobs by index. A handler takes a slot's value out, works on it and puts it
 /// back, so nothing else reaches it meanwhile. What must be written while a value is out, or
 /// without taking it, lives beside the values: readiness flags and the armed timer.
+///
+/// A value lies in a list of one, `held`, and stays where it is: its address is what goes in and
+/// out, and a handler lends `x[0]`.
 struct Slab<T> {
-    items: Vec<Option<T>>,
+    items: Vec<Option<Vec<T>>>,
     /// Counts the uses of a slot, so a token made for an earlier use is told apart.
     gens: Vec<u32>,
     flags: Vec<u8>,
@@ -24,6 +27,13 @@ struct Slab<T> {
     live: u64,
     /// Values taken and not yet put back or freed.
     out: u64,
+}
+
+/// `x` as a slab holds it.
+fn held<T: std.Storable>(move x: T) -> Vec<T> {
+    let v: Vec<T> = Vec.with_capacity(1)
+    v.push(move x)
+    v
 }
 
 fn Slab.new<T>() -> Slab<T> {
@@ -51,7 +61,7 @@ fn Slab.is_current<T>(s: Slab<T>, i: u32, gen: u32) -> bool {
 /// Takes the value out, with the flags raised since the last take. `None` for a slot that is
 /// free or whose value is out already.
 @inline
-fn Slab.take<T: std.Storable>(mut s: Slab<T>, i: u32) -> Option<T> {
+fn Slab.take<T: std.Storable>(mut s: Slab<T>, i: u32) -> Option<Vec<T>> {
     let at = i.to_u64()
     if at >= s.items.len() { return .None }
     let v = std.mem.take(mut s.items[at])
@@ -60,7 +70,7 @@ fn Slab.take<T: std.Storable>(mut s: Slab<T>, i: u32) -> Option<T> {
 }
 
 @inline
-fn Slab.put<T>(mut s: Slab<T>, i: u32, move v: T) {
+fn Slab.put<T>(mut s: Slab<T>, i: u32, move v: Vec<T>) {
     s.out -= 1
     s.items[i.to_u64()] = .Some(move v)
 }

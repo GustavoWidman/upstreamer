@@ -10,7 +10,7 @@ priv fn World.no_port(mut w: World) -> bool { w.k.rt.pools.found_no_port(0, w.k.
 
 priv fn World.waiting(w: World) -> u64 {
     let n: u64 = 0
-    for x in w.k.rt.jobs.items { if x is .Some(j) { if j.waiting { n += 1 } } }
+    for x in w.k.rt.jobs.items { if x is .Some(j) { if j[0].waiting { n += 1 } } }
     n
 }
 
@@ -141,7 +141,7 @@ priv fn World.until_pooled(mut w: World) -> bool needs { sys.Os, std.sys.Clock }
     let until = patience()
     while std.perf.now_ns() < until {
         w.step()
-        for x in w.k.rt.ups.items { if x is .Some(u) { if u.phase is .Idle { return true } } }
+        for x in w.k.rt.ups.items { if x is .Some(u) { if u[0].phase is .Idle { return true } } }
     }
     false
 }
@@ -156,8 +156,8 @@ priv fn World.has_arrived(w: World) -> bool needs { sys.Os } {
     let until = patience()
     while std.perf.now_ns() < until {
         let missing: u64 = 0
-        for x in w.k.rt.clients.items { if x is .Some(c) { if sys.is_reusable(c.s.fd) { missing += 1 } } }
-        for x in w.k.rt.ups.items { if x is .Some(u) { if sys.is_reusable(u.s.fd) { missing += 1 } } }
+        for x in w.k.rt.clients.items { if x is .Some(c) { if sys.is_reusable(c[0].s.fd) { missing += 1 } } }
+        for x in w.k.rt.ups.items { if x is .Some(u) { if sys.is_reusable(u[0].s.fd) { missing += 1 } } }
         if missing == 0 { return true }
     }
     false
