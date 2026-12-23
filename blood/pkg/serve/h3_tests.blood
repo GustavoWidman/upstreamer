@@ -1,0 +1,462 @@
+namespace serve
+
+// The HTTP/3 driver, with a QUIC client that writes HTTP/3 frames by hand to the core's own UDP
+// socket, or leaves its datagrams in the core's inbox as another core would.
+
+priv const H3_DATA: u64 = 0
+priv const H3_HEADERS: u64 = 1
+
+priv fn h3_put_varint(mut out: std.bytes.Bytes, v: u64) {
+    if v < 64 {
+        out.push_byte(v.to_u8())
+    } else if v < 16384 {
+        out.push_u16_be(0x4000 | v.to_u16())
+    } else {
+        out.push_u32_be(0x8000_0000 | v.to_u32())
+    }
+}
+
+priv fn h3_varint(d: [u8], mut at: u64) -> Option<u64> {
+    if at >= d.len() { return .None }
+    let n = 1u64 << (d[at] >> 6).to_u64()
+    if at + n > d.len() { return .None }
+    let v = (d[at] & 0x3f).to_u64()
+    for i in 1..n { v = (v << 8) | d[at + i].to_u64() }
+    at += n
+    .Some(v)
+}
+
+priv fn h3_frame(mut out: std.bytes.Bytes, kind: u64, payload: [u8]) {
+    h3_put_varint(mut out, kind)
+    h3_put_varint(mut out, payload.len())
+    out.push_bytes(payload)
+}
+
+/// The HEADERS frame of a request to `a.test`. Its field section names the static table and
+/// spells the rest out, so that it needs no dynamic table.
+priv fn h3_ask(mut out: std.bytes.Bytes, method: str, path: str) {
+    let block = std.bytes.Bytes.new()
+    block.push_byte(0)
+    block.push_byte(0)
+    block.push_byte(if method == "POST" { 0xc0 | 20 } else { 0xc0 | 17 })
+    block.push_byte(0xc0 | 23)
+    block.push_byte(0x51)
+    block.push_byte(path.len().to_u8())
+    block.push_str(path)
+    block.push_byte(0x50)
+    block.push_byte(6)
+    block.push_str("a.test")
+    h3_frame(mut out, H3_HEADERS, block)
+}
+
+/// A core that serves one site for `a.test` over HTTP/3, with a certificate signed by itself.
+/// `steered` gives it a share of what cores share for QUIC, as the control loop does.
+fn World.h3_new(top: str, routes: str, steered: bool) -> World needs { sys.Os, std.sys.Clock } fails { Broken } {
+    let site = "{'name':'a','hosts':['a.test'],'tls':{'cert':'c','key':'k','redirectHttp':false,'http3':true},'routes':$routes}"
+    let text = "{'version':1,${top}'listen':{'http':[],'https':['127.0.0.1:0']},'sites':[$site]}".replace("'", "\"")
+    let conf = try { config.parse(.Json, text)? } catch { config.Error { message, .. } => fail Broken { why: message.clone() } }
+    let p = provide { NoFiles } {
+        try { plan.compile(conf, 1)?.plan } catch { plan.Invalid { diagnostics } => fail Broken { why: diagnostics[0].text() } }
+    }
+    sys.ignore_sigpipe()
+    let poll = try { sys.Poller.open()? } catch { e => fail broken(e) }
+    let waker = try { poll.waker(token(KIND_WAKE, 0, 0))? } catch { e => { sys.Poller.close(move poll); fail broken(e) } }
+    let k = Core { rt: Rt.new(0, 1, move poll), gens: Vec.new_linear(), lookups: sys.Lookups.new(waker) }
+    k.rt.h3.waker = .Some(waker)
+    k.rt.clock()
+    let reports: std.sync.Channel<FromCore> = std.sync.Channel.unbounded()
+    let g = Generation.new(move p).with_tls(fx_certs(), .None, [9; 32])
+    if steered {
+        let s = Steer.new([3; 32])
+        g = g.with_steer(s.share())
+        Steer.release(move s)
+    }
+    let _ = install(mut k, move g, reports)
+    World { k: move k, inbox: Mailbox.new(), reports: move reports, questions: sys.open_questions(), addr: LOOPBACK }
+}
+
+/// A QUIC connection of a client and what its request streams have brought.
+struct H3Peer {
+    udp: Vec<sys.Udp>,
+    q: Vec<quic.Endpoint>,
+    conn: quic.Handle,
+    /// The core's socket, and this client's.
+    to: quic.Addr,
+    local: quic.Addr,
+    certs: secure.Certs,
+    /// The client's datagrams go to the core's inbox, as from another core, and not to its
+    /// socket.
+    passed: bool,
+    out: std.bytes.Bytes,
+    buf: std.bytes.Bytes,
+    /// By `stream >> 2`.
+    got: Vec<std.bytes.Bytes>,
+    over: Vec<bool>,
+    resets: u64,
+    connected: bool,
+    closed: bool,
+}
+
+fn H3Peer.read(mut p: H3Peer, stream: u64) {
+    while true {
+        p.buf.clear()
+        let got = p.q[0].read(p.conn, stream, mut p.buf, 65536)
+        if stream & 3 == 0 {
+            let k = stream >> 2
+            while p.got.len() <= k {
+                p.got.push(std.bytes.Bytes.new())
+                p.over.push(false)
+            }
+            p.got[k].push_bytes(p.buf)
+            if got.end { p.over[k] = true }
+        }
+        if got.n == 0 || got.end { break }
+    }
+}
+
+fn H3Peer.events(mut p: H3Peer) {
+    while true {
+        let ev = p.q[0].next_event() ?? break
+        if ev is .Connected { .. } {
+            p.connected = true
+        } else if ev is .Closed { .. } {
+            p.closed = true
+        } else if ev is .Reset { stream, .. } {
+            if stream & 3 == 0 { p.resets += 1 }
+        } else if ev is .Readable { stream, .. } {
+            p.read(stream)
+        }
+    }
+}
+
+/// The payloads of the stream's frames of `kind`, one after the other.
+fn H3Peer.frames(p: H3Peer, stream: u64, kind: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let k = stream >> 2
+    if k >= p.got.len() { return out }
+    let d = p.got[k].view_of()
+    let at: u64 = 0
+    while at < d.len() {
+        let .Some(ty) = h3_varint(d, mut at) else { break }
+        let .Some(len) = h3_varint(d, mut at) else { break }
+        let end = if at + len > d.len() { d.len() } else { at + len }
+        if ty == kind { out.push_bytes(d[at..end]) }
+        at = end
+    }
+    out
+}
+
+fn H3Peer.body(p: H3Peer, stream: u64) -> str { std.text.from_utf8_lossy(p.frames(stream, H3_DATA)) }
+
+/// Whether the stream's response is a 200: its field section begins with that line of the
+/// static table.
+fn H3Peer.is_ok(p: H3Peer, stream: u64) -> bool {
+    let head = p.frames(stream, H3_HEADERS)
+    head.len() > 2 && head.byte(2) == 0xc0 | 25
+}
+
+fn H3Peer.answered(p: H3Peer, stream: u64) -> bool { p.frames(stream, H3_HEADERS).len() > 2 }
+
+fn H3Peer.ended(p: H3Peer, stream: u64) -> bool {
+    let k = stream >> 2
+    k < p.over.len() && p.over[k]
+}
+
+/// Sends what the client has to say, lets the core take a turn and takes what came back.
+/// Answers whether a datagram went either way.
+fn World.h3_round(mut w: World, mut p: H3Peer) -> bool needs { sys.Os, std.sys.Clock } {
+    let moved = false
+    let now = w.k.rt.now_ns
+    if p.q[0].deadline() is .Some(t) {
+        if t <= now { p.q[0].expire(now) }
+    }
+    while true {
+        let t = p.q[0].transmit(now, 1, mut p.out) ?? break
+        moved = true
+        if p.passed {
+            // The listener is named by the address of its configuration, whose port is 0 here.
+            let listener = w.k.rt.h3.socks[0].local
+            if w.k.gens[w.k.rt.cur.to_u64()] is .Some(g) {
+                if g.tls.steer is .Some(s) { assert s.pass(0, listener, p.local, p.to, t.ecn, p.out.view_range(0, t.len)) }
+            }
+        } else {
+            let _ = try { p.udp[0].send(t.to.socket(), p.local.ip(), t.ecn, p.out.view_range(0, t.len), t.len)? } catch { _ => 0 }
+        }
+    }
+    w.step()
+    while true {
+        let n = try { p.udp[0].receive()? } catch { _ => 0 }
+        if n == 0 { break }
+        moved = true
+        for i in 0..n {
+            let d = p.udp[0].datagram(i)
+            p.q[0].receive(w.k.rt.now_ns, quic.Addr.from_socket(d.from), quic.Addr.from_socket(d.to), d.ecn, mut p.udp[0].data(d), p.certs.tls)
+        }
+    }
+    p.events()
+    moved
+}
+
+/// Rounds until neither side has had a datagram for the other for a few of them.
+fn World.h3_settle(mut w: World, mut p: H3Peer) needs { sys.Os, std.sys.Clock } {
+    let quiet: u64 = 0
+    let rounds: u64 = 0
+    while quiet < 4 && rounds < 10000 {
+        if w.h3_round(mut p) { quiet = 0 } else { quiet += 1 }
+        rounds += 1
+    }
+    assert rounds < 10000
+}
+
+/// A client whose handshake with the core is done and whose control stream is open.
+fn World.h3(mut w: World, passed: bool) -> H3Peer needs { sys.Os, std.sys.Clock } {
+    let server = w.k.rt.h3.socks[0].udp[0].local()
+    let udp: Vec<sys.Udp> = []
+    try { udp.push(sys.Udp.open(LOOPBACK)?) } catch { _ => {} }
+    assert udp.len() == 1
+    let local = quic.Addr.from_socket(udp[0].local())
+    let alpn: Vec<Vec<u8>> = []
+    alpn.push([b for b in tls13.ALPN_H3[1..tls13.ALPN_H3.len()]])
+    let q: Vec<quic.Endpoint> = []
+    q.push(quic.Endpoint.new(quic.Config { seed: [7; 32], max_idle_timeout_ms: 0, alpn: move alpn }))
+    let to = quic.Addr.from_socket(server)
+    let conn = q[0].connect(w.k.rt.now_ns, to, fx_name(), secure.unverified())
+    let p = H3Peer {
+        udp: move udp, q: move q, conn, to, local, certs: fx_certs(), passed, out: std.bytes.Bytes.new(),
+        buf: std.bytes.Bytes.new(), got: [], over: [], resets: 0, connected: false, closed: false,
+    }
+    w.h3_settle(mut p)
+    assert p.connected
+    // The control stream with its SETTINGS frame, which is empty.
+    let control = p.q[0].open_uni(p.conn) ?? 0
+    assert control == 2 && p.q[0].write(p.conn, control, [0u8, 4, 0]) == 3
+    w.h3_settle(mut p)
+    p
+}
+
+/// Opens a request stream with `d` on it; `end` when the request ends there.
+fn World.h3_open(mut w: World, mut p: H3Peer, d: [u8], end: bool) -> u64 needs { sys.Os, std.sys.Clock } {
+    let stream = p.q[0].open_bidi(p.conn) ?? 1
+    assert stream & 3 == 0
+    w.h3_send(mut p, stream, d, end)
+    stream
+}
+
+fn World.h3_send(mut w: World, mut p: H3Peer, stream: u64, d: [u8], end: bool) needs { sys.Os, std.sys.Clock } {
+    assert p.q[0].write(p.conn, stream, d) == d.len()
+    if end { p.q[0].finish(p.conn, stream) }
+    w.h3_settle(mut p)
+}
+
+/// Rounds until the stream's response has ended.
+fn World.h3_until_ended(mut w: World, mut p: H3Peer, stream: u64) -> bool needs { sys.Os, std.sys.Clock } {
+    let until = patience()
+    while std.perf.now_ns() < until {
+        let _ = w.h3_round(mut p)
+        if p.ended(stream) { return true }
+    }
+    false
+}
+
+/// Closes the connection and the client's socket.
+fn World.h3_close(mut w: World, move p: H3Peer) needs { sys.Os, std.sys.Clock } {
+    p.q[0].close(p.conn, 0x100, "")
+    w.h3_settle(mut p)
+    let H3Peer { udp, .. } = move p
+    while true {
+        let u = udp.pop() ?? break
+        sys.Udp.close(move u)
+    }
+}
+
+test "a request over HTTP/3 is answered, from the socket and from the inbox other cores fill" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        for passed in [false, true] {
+            let w = World.h3_new("", "[{'respond':{'body':'here'}}]", passed)?
+            let p = w.h3(passed)
+            let q = std.bytes.Bytes.new()
+            h3_ask(mut q, "GET", "/")
+            let s = w.h3_open(mut p, q, true)
+            assert w.h3_until_ended(mut p, s)
+            assert p.is_ok(s) && p.body(s) == "here" && p.resets == 0
+            assert w.k.rt.clients.live == 1 && w.k.rt.jobs.live == 0
+            w.h3_close(move p)
+            assert w.until_quiet()
+            w.end()
+        }
+    }
+}
+
+test "over HTTP/3 a request body goes on after the origin has begun to answer, however long it pauses" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.h3_new("'timeouts':{'keepAlive':'1s'},", "[{'proxy':'${url(o)}'}]", false)?
+        let p = w.h3(false)
+        let q = std.bytes.Bytes.new()
+        h3_ask(mut q, "POST", "/")
+        h3_frame(mut q, H3_DATA, "first")
+        let s = w.h3_open(mut p, q, false)
+        let up = w.accepted(o)
+        assert w.until(mut up, "5\r\nfirst\r\n")
+        w.send(mut up, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n")
+        w.h3_settle(mut p)
+        assert p.is_ok(s) && p.body(s) == "one" && !p.ended(s)
+        // Longer than the keep-alive, in which the client says nothing of its body. The origin
+        // says a little, which keeps the QUIC connection from being idle.
+        for _i in 0..4 {
+            w.pass(400)
+            w.send(mut up, "1\r\n.\r\n")
+            w.h3_settle(mut p)
+        }
+        assert w.k.rt.jobs.live == 1 && !p.ended(s) && p.body(s) == "one...."
+        q.clear()
+        h3_frame(mut q, H3_DATA, "second")
+        w.h3_send(mut p, s, q, false)
+        assert w.until(mut up, "6\r\nsecond\r\n")
+        q.clear()
+        h3_frame(mut q, H3_DATA, "last")
+        w.h3_send(mut p, s, q, true)
+        assert w.until(mut up, "4\r\nlast\r\n0\r\n\r\n")
+        w.send(mut up, "3\r\ntwo\r\n0\r\n\r\n")
+        assert w.h3_until_ended(mut p, s)
+        assert p.body(s) == "one....two" && p.resets == 0
+        assert w.k.rt.jobs.live == 0
+        w.h3_close(move p)
+        assert w.until_quiet()
+        up.close()
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "over HTTP/3 a client that stops in its request body is answered, and the core goes on serving" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.h3_new("'timeouts':{'keepAlive':'1s'},", "[{'proxy':'${url(o)}'}],'errors':[{'routes':[{'respond':{'body':'try later'}}]}]", false)?
+        let p = w.h3(false)
+        let q = std.bytes.Bytes.new()
+        h3_ask(mut q, "POST", "/")
+        h3_frame(mut q, H3_DATA, "half")
+        let s = w.h3_open(mut p, q, false)
+        let up = w.accepted(o)
+        assert w.until(mut up, "4\r\nhalf\r\n")
+        // Another request of the connection, so that QUIC does not take the client for idle
+        // when the body has been quiet for the keep-alive.
+        w.pass(600)
+        q.clear()
+        h3_ask(mut q, "GET", "/next")
+        let n = w.h3_open(mut p, q, true)
+        let next = w.accepted(o)
+        assert w.until(mut next, "\r\n\r\n") && next.has("GET /next ")
+        w.send(mut next, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnext")
+        assert w.h3_until_ended(mut p, n) && p.is_ok(n) && p.body(n) == "next"
+        assert !p.answered(s)
+        w.pass(500)
+        assert w.h3_until_ended(mut p, s)
+        assert p.answered(s) && !p.is_ok(s) && p.body(s) == "try later"
+        assert w.until_over(mut up)
+        // The deadline that passed is not armed again: the core comes to rest.
+        w.h3_settle(mut p)
+        assert w.k.rt.jobs.live == 0 && w.k.rt.clients.live == 1
+        w.h3_close(move p)
+        assert w.until_quiet()
+        for fd in [up.fd, next.fd] { sys.close(fd) }
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "a drain closes an HTTP/3 connection once its client has acknowledged the GOAWAY" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let w = World.h3_new("", "[{'respond':{'body':'here'}}]", false)?
+        let p = w.h3(false)
+        let q = std.bytes.Bytes.new()
+        h3_ask(mut q, "GET", "/")
+        let s = w.h3_open(mut p, q, true)
+        assert w.h3_until_ended(mut p, s) && p.body(s) == "here"
+        w.drain(10000)
+        // The client's acknowledgement waits for its timer, 25 ms.
+        let waited: u64 = 0
+        while w.k.rt.clients.live > 0 && waited < 1000 {
+            w.pass(10)
+            w.h3_settle(mut p)
+            waited += 10
+        }
+        assert waited < 200 && w.k.rt.clients.live == 0
+        w.h3_settle(mut p)
+        assert p.closed
+        let H3Peer { udp, .. } = move p
+        while true {
+            let u = udp.pop() ?? break
+            sys.Udp.close(move u)
+        }
+        assert w.until_quiet()
+        w.end()
+    }
+}
+
+test "a drain does not wait for an HTTP/3 client that is gone" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let w = World.h3_new("", "[{'respond':{'body':'here'}}]", false)?
+        let p = w.h3(false)
+        let q = std.bytes.Bytes.new()
+        h3_ask(mut q, "GET", "/")
+        let s = w.h3_open(mut p, q, true)
+        assert w.h3_until_ended(mut p, s) && p.body(s) == "here"
+        w.h3_settle(mut p)
+        // From here on the client takes and says nothing.
+        w.drain(10000)
+        let waited: u64 = 0
+        while w.k.rt.clients.live > 0 && waited < 5000 {
+            w.pass(10)
+            waited += 10
+        }
+        // Three probes without an answer and a second without a packet, not the grace of the
+        // drain and not the idle timeout.
+        assert waited >= 900 && waited < 1500
+        assert w.until_quiet()
+        let H3Peer { udp, .. } = move p
+        while true {
+            let u = udp.pop() ?? break
+            sys.Udp.close(move u)
+        }
+        w.end()
+    }
+}
+
+test "what cores pass to one another waits in order and within a bound, and a core that does not serve takes nothing" {
+    provide { sys.Os } {
+        let poll = sys.Poller.open()?
+        let waker = poll.waker(token(KIND_WAKE, 0, 0))?
+        let s = Steer.new([1; 32])
+        let listener = quic.Addr.v4(127, 0, 0, 1, 443)
+        let from = quic.Addr.v4(10, 0, 0, 2, 5000)
+        let mail = std.bytes.Bytes.new()
+        assert !s.pass(1, listener, from, listener, 0, "early")
+        s.serve(1, waker)
+        assert s.pass(1, listener, from, listener, 2, "first") && s.pass(1, listener, from, listener, 1, "second")
+        // Core 0 has an inbox by now, and nobody who would be woken for it.
+        assert !s.pass(0, listener, from, listener, 0, "lost") && !s.pass(7, listener, from, listener, 0, "lost")
+        s.take(0, mut mail)
+        assert mail.len() == 0
+        s.take(1, mut mail)
+        assert mail.len() == 2 * PASS_HEAD + 11
+        assert load_addr(mail, 0) == listener && load_addr(mail, 18) == from && load_addr(mail, 36) == listener
+        assert std.bytes.load_u16_be(mail, 54) == 2 && std.bytes.load_u16_be(mail, 56) == 5
+        assert std.bytes.eq(mail.view_range(PASS_HEAD, PASS_HEAD + 5), "first")
+        let next = PASS_HEAD + 5
+        assert std.bytes.load_u16_be(mail, next + 54) == 1 && std.bytes.eq(mail.view_range(next + PASS_HEAD, mail.len()), "second")
+        // A sender that outruns the owner loses datagrams, and the inbox stays within its bound.
+        let large = std.bytes.Bytes.new()
+        large.resize(60000, 7)
+        for _i in 0..40 { assert s.pass(1, listener, from, listener, 0, large) }
+        mail.clear()
+        s.take(1, mut mail)
+        assert mail.len() == 17 * (PASS_HEAD + 60000) && mail.len() <= PASS_MAX
+        mail.clear()
+        s.take(1, mut mail)
+        assert mail.len() == 0
+        Steer.release(move s)
+        sys.Poller.close(move poll)
+    }
+}
