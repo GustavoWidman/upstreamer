@@ -298,7 +298,7 @@ test "a ServerHello a client did not ask for is refused" {
     cases.push((ILLEGAL_PARAMETER, edited(h, exts, EXT_SUPPORTED_VERSIONS, true, [3, 3])))
     cases.push((MISSING_EXTENSION, edited(h, exts, EXT_KEY_SHARE, false, "")))
     cases.push((ILLEGAL_PARAMETER, edited(h, exts, EXT_KEY_SHARE, true, [0, 0x17, 0, 1, 4])))
-    cases.push((ILLEGAL_PARAMETER, edited(h, exts, EXT_PRE_SHARED_KEY, true, [0, 0])))
+    cases.push((UNSUPPORTED_EXTENSION, edited(h, exts, EXT_PRE_SHARED_KEY, true, [0, 0])))
     cases.push((UNSUPPORTED_EXTENSION, edited(h, exts, EXT_ALPN, true, [0, 3, 2, 0x68, 0x32])))
     let suite = std.bytes.Bytes.new()
     suite.push_bytes(h)
@@ -324,6 +324,71 @@ test "a ServerHello a client did not ask for is refused" {
         if code != case.0 { dbg(case.0); dbg(code) }
         assert code == case.0
     }
+}
+
+/// The alert a client that verifies nothing answers `msgs` with, after a ServerHello, or zero.
+/// `skip` says how many messages of the server's own flight come first.
+fn flight_refusal(skip: u64, msgs: [u8]) -> u8 {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let trust = Trust { roots: tls.TrustStore.new(), verify: false }
+    let c = Client.new(fx_seed(75), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, .None)
+    let s = Server.new(fx_seed(76), FX_NOW_MS, ALPN_H2_H1, false)
+    let wire = std.bytes.Bytes.new()
+    try {
+        c.take(.Initial, mut wire)
+        s.feed(.Initial, wire.view_of(), ctx)?
+        wire.clear()
+        s.take(.Initial, mut wire)
+        c.feed(.Initial, wire.view_of(), trust)?
+        wire.clear()
+        s.take(.Handshake, mut wire)
+        for _ in 0..skip {
+            let n: u64 = 4 + std.bytes.load_u24_be(wire.view_of(), 1).to_u64()
+            c.feed(.Handshake, wire.view_of()[0..n], trust)?
+            wire.consume(n)
+        }
+        c.feed(.Handshake, msgs, trust)?
+        0u8
+    } catch { Alert { code } => code }
+}
+
+/// A Certificate of `fx_p256_cert` twice, with one extension of type `ty` beside the first or
+/// the second.
+fn certificate_with(ty: u16, second: bool) -> Vec<u8> {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let der: [u8] = ctx.identities[0].chain[0].view_of()
+    let out = std.bytes.Bytes.new()
+    let msg: u64 = open_message(mut out, HS_CERTIFICATE)
+    out.push_byte(0)
+    let list: u64 = open_len(mut out, 3)
+    for i in 0..2 {
+        out.push_u24_be(der.len.to_u32())
+        out.push_bytes(der)
+        if (i == 1) == second {
+            out.push_u16_be(4)
+            out.push_u16_be(ty)
+        }
+        out.push_u16_be(0)
+    }
+    close_len(mut out, list, 3)
+    close_len(mut out, msg, 3)
+    out.into_vec()
+}
+
+test "what a server's flight answers was offered, and is well formed" {
+    // EncryptedExtensions: server_name comes back empty (RFC 6066 §3).
+    assert flight_refusal(0, [HS_ENCRYPTED_EXTENSIONS, 0, 0, 6, 0, 4, 0, 0, 0, 0]) == 0
+    assert flight_refusal(0, [HS_ENCRYPTED_EXTENSIONS, 0, 0, 7, 0, 5, 0, 0, 0, 1, 0]) == DECODE_ERROR
+    // status_request, signed_certificate_timestamp and an unknown type, beside the leaf.
+    for ty in [5u16, 18, 0x7f] {
+        assert flight_refusal(1, certificate_with(ty, false).view_of()) == UNSUPPORTED_EXTENSION
+        assert flight_refusal(1, certificate_with(ty, true).view_of()) == 0
+    }
+    // CertificateRequest: a list of schemes that is whole, and not empty (§4.2.3).
+    assert flight_refusal(1, [HS_CERTIFICATE_REQUEST, 0, 0, 11, 0, 0, 8, 0, 13, 0, 4, 0, 2, 4, 3]) == 0
+    assert flight_refusal(1, [HS_CERTIFICATE_REQUEST, 0, 0, 12, 0, 0, 9, 0, 13, 0, 5, 0, 2, 4, 3, 0]) == DECODE_ERROR
+    assert flight_refusal(1, [HS_CERTIFICATE_REQUEST, 0, 0, 9, 0, 0, 6, 0, 13, 0, 2, 0, 0]) == DECODE_ERROR
+    assert flight_refusal(1, [HS_CERTIFICATE_REQUEST, 0, 0, 3, 0, 0, 0]) == MISSING_EXTENSION
 }
 
 test "the handshake of QUIC carries transport parameters and no compatibility mode" {

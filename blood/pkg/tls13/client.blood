@@ -452,8 +452,10 @@ priv fn Client.server_hello(mut h: Client, msg: [u8]) fails { Alert } requires m
 
     let accepted: bool = match psk {
         .Some(index) => {
+            // An answer to nothing that was offered (§4.2).
+            if !h.offered_psk { fail alert(UNSUPPORTED_EXTENSION) }
             // Only the one identity offered can be selected, under its own hash (§4.2.11).
-            if !h.offered_psk || index != 0 { fail alert(ILLEGAL_PARAMETER) }
+            if index != 0 { fail alert(ILLEGAL_PARAMETER) }
             true
         }
         .None => false
@@ -501,7 +503,11 @@ priv fn Client.encrypted_extensions(mut h: Client, msg: [u8]) fails { Alert } re
         let body: Rd = rd_vec(mut exts, msg, 2)?
         seen.note(ty)?
         match ty {
-            EXT_SERVER_NAME => if !(h.name is tls.ServerName.Dns { .. }) { fail alert(UNSUPPORTED_EXTENSION) }
+            EXT_SERVER_NAME => {
+                if !(h.name is tls.ServerName.Dns { .. }) { fail alert(UNSUPPORTED_EXTENSION) }
+                // The server's is empty (RFC 6066 §3).
+                rd_done(body)?
+            }
             EXT_SUPPORTED_GROUPS => ()
             EXT_ALPN => {
                 if h.offer_len == 0 { fail alert(UNSUPPORTED_EXTENSION) }
@@ -556,9 +562,12 @@ priv fn Client.certificate_request(mut h: Client, msg: [u8]) fails { Alert } req
     let has_schemes: bool = false
     while rd_left(exts) > 0 {
         let ty: u16 = rd_u16(mut exts, msg)?
-        let _ = rd_vec(mut exts, msg, 2)?
+        let body: Rd = rd_vec(mut exts, msg, 2)?
         seen.note(ty)?
-        if ty == EXT_SIGNATURE_ALGORITHMS { has_schemes = true }
+        if ty == EXT_SIGNATURE_ALGORITHMS {
+            let _ = code_list(msg, body, 2)?
+            has_schemes = true
+        }
     }
     if !has_schemes { fail alert(MISSING_EXTENSION) }
     h.cert_requested = true
@@ -632,6 +641,9 @@ priv fn Client.certificate(mut h: Client, msg: [u8], trust: Trust) fails { Alert
             let ty: u16 = rd_u16(mut exts, msg)?
             let _ = rd_vec(mut exts, msg, 2)?
             seen.note(ty)?
+            // The hello offers nothing that is answered beside a certificate (§4.4.2). On the
+            // certificates above the leaf, which nothing here reads further, it is let pass.
+            if certs.len() == 0 { fail alert(UNSUPPORTED_EXTENSION) }
         }
         if certs.len() < 16 { certs.push(std.bytes.Span { off: cert.at.to_u32(), len: rd_left(cert).to_u32() }) }
     }
