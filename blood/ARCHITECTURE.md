@@ -227,3 +227,46 @@ clock is read once per turn.
 
 A generation is owned by its core and counted by the jobs that use it. A job finishes under the
 generation it started with; the next request of a connection takes the current one.
+
+### What the control loop sees of a core
+
+```
+serve.run(index: u16, inbox: serve.Mailbox, reports: std.sync.Channel<serve.FromCore>) -> i32 needs { sys.Os }
+    the body of a core's thread; returns 0 after Drained, an errno when it could not start
+
+serve.Mailbox.new() / post(b, move m: ToCore) needs { std.os.Libc } / close(move b)
+serve.Generation.new(move p: plan.Plan) / release(move g)
+serve.now_ns() -> u64
+
+linear enum ToCore { Install(Generation), Drain { deadline_ns: u64 }, Stop }
+enum FromCore {
+    Listening { core, generation }, BindFailed { core, generation, addr, errno },
+    Adopted { core, generation }, Drained { core },
+}
+```
+
+The control loop makes one `Mailbox` per core and keeps it for the life of the process; the
+core's thread borrows it (`std.tasks.run_workers` with the mailboxes in a `Vec`). `post` queues
+the message and writes one byte to the core's wake descriptor, so a core asleep in its poll reads
+its mailbox at once. A message to a core that has ended is released.
+
+A `Generation` is linear and belongs to one core: its own clone of the plan and its handles on
+what the cores share (limit tables, origin health, the metrics hub, certificates). The control
+loop builds one per core for every load. Parts are added to it with `Generation.with_*`
+functions as their packages exist, so `Generation.new(plan)` alone always works. A core keeps a
+generation until the last request that started under it has ended, then releases it.
+
+The order of a core's life:
+
+1. The control loop posts `Install` with the first generation, then starts the thread. The core
+   binds every listener of the plan with `SO_REUSEPORT` and reports `Listening`, or one
+   `BindFailed` for each address that failed, and then ends: a start fails as a whole.
+2. Each later `Install` makes the listeners match the new plan by `ListenerKey`: new ones are
+   bound, dropped ones are closed and their connections live on. The core reports a
+   `BindFailed` for each address it could not bind (it is tried again by the next install that
+   still names it) and then `Adopted`. Requests in flight end under the generation they began
+   with.
+3. `Drain { deadline_ns }` closes the listeners and the idle connections; a request in flight
+   is answered with `Connection: close` (HTTP/1.1) or after a GOAWAY (HTTP/2, HTTP/3). What is
+   open at `deadline_ns`, a reading of `serve.now_ns()`, is cut. `Stop` is a drain whose
+   deadline has passed. Either ends with `Drained`, the core's last report, and `run` returns.

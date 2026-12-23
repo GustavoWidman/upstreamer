@@ -1,0 +1,90 @@
+namespace serve
+
+// What the control loop sees of a core. A core is a thread that runs `serve.run` with its
+// index, its mailbox and the channel every core reports on. It owns everything else it uses.
+
+/// What a core executes: its own clone of the plan and its handles on what the cores share.
+/// The control loop makes one per core and per load; the core owns it until every request that
+/// started under it has ended, then releases it.
+pub linear struct Generation {
+    plan: plan.Plan,
+}
+
+pub fn Generation.new(move p: plan.Plan) -> Generation { Generation { plan: move p } }
+
+/// Gives back what a generation holds. The shared tables lose one holder.
+pub fn Generation.release(move g: Generation) {
+    let Generation { plan: _p } = move g
+}
+
+/// A message from the control loop to one core.
+pub linear enum ToCore {
+    /// Adopt this generation: bind the listeners its plan adds, close the ones it drops (their
+    /// connections live on), and route every later request by it. The first message a core
+    /// gets must be this one. Answered with one `BindFailed` per listener that could not be
+    /// bound, then `Listening` for the first generation and `Adopted` for a later one.
+    Install(Generation),
+    /// Stop accepting, close idle connections, answer what is in flight with
+    /// `Connection: close` or GOAWAY, and cut what is still open at `deadline_ns`, a reading of
+    /// `serve.now_ns()`. Answered with `Drained`, after which `serve.run` returns.
+    Drain { deadline_ns: u64 },
+    /// Cut every connection at once. Answered with `Drained`, after which `serve.run` returns.
+    Stop,
+}
+
+/// A report from a core to the control loop.
+@derive(Copy, Eq)
+pub enum FromCore {
+    /// The first generation is installed and every listener of it accepts.
+    Listening { core: u16, generation: u64 },
+    /// A listener of the generation could not be bound on this core. For the first generation
+    /// the core then ends without another report; for a later one the listener stays unbound
+    /// until an install that still names it, and `Adopted` follows.
+    BindFailed { core: u16, generation: u64, addr: std.sys.SocketAddr, errno: i32 },
+    /// The generation routes every request that starts from here on.
+    Adopted { core: u16, generation: u64 },
+    /// No connection is left, the generations are released and the thread is about to end.
+    Drained { core: u16 },
+}
+
+/// A core's inbox. The control loop keeps one per core for the life of the process, and the
+/// core's thread borrows it.
+pub linear struct Mailbox {
+    priv inbox: std.sync.Channel<ToCore>,
+    /// The descriptor a byte is written to so the core's poll returns, or -1 while the core
+    /// does not poll yet.
+    priv wake: std.sync.Atomic<i32>,
+}
+
+pub fn Mailbox.new() -> Mailbox {
+    Mailbox { inbox: std.sync.Channel.unbounded(), wake: std.sync.Atomic.new(-1i32) }
+}
+
+/// Queues `m` and interrupts the core's poll. A message to a core that has ended is released.
+pub fn Mailbox.post(b: Mailbox, move m: ToCore) needs { std.os.Libc } {
+    match b.inbox.send(move m) {
+        .Ok(_) => {}
+        .Err(.Closed { item }) => { ToCore.release(move item); return }
+        .Err(.Full { item }) => { ToCore.release(move item); return }
+    }
+    let fd = b.wake.load(.Acquire)
+    if fd >= 0 { let _ = std.os.Libc.write(fd, b"!") ?? 0 }
+}
+
+/// Ends the mailbox once its core's thread has been joined, releasing what was never read.
+pub fn Mailbox.close(move b: Mailbox) {
+    let Mailbox { inbox, wake } = move b
+    let _ = std.sync.Atomic.into_inner(move wake)
+    std.sync.Channel.close_drain(move inbox) { move m => ToCore.release(move m) }
+}
+
+pub fn ToCore.release(move m: ToCore) {
+    match move m {
+        .Install(g) => Generation.release(move g)
+        .Drain { .. } => {}
+        .Stop => {}
+    }
+}
+
+/// Monotonic nanoseconds, the clock of every deadline a core is given.
+pub fn now_ns() -> u64 { std.perf.now_ns() }
