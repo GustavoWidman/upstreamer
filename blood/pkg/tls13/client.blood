@@ -1,0 +1,94 @@
+namespace tls13
+
+/// What a client handshake reads from its surroundings.
+pub struct Trust {
+    /// The anchors a server's certificate path must end at.
+    pub roots: tls.TrustStore
+    /// False accepts any certificate, and still requires the handshake to be signed by the key
+    /// of the certificate presented.
+    pub verify: bool
+}
+
+/// A session a server offered to resume (RFC 8446 §4.6.1), with the key that resumes it.
+pub struct Ticket {
+    priv suite: tls.CipherSuite
+    priv psk: [u8; 48]
+    priv age_add: u32
+    priv lifetime_secs: u32
+    priv received_ms: u64
+    priv identity: Vec<u8>
+}
+
+/// What a finished client handshake keeps to turn a NewSessionTicket into a `Ticket`.
+@derive(Copy)
+pub struct Resumption {
+    priv suite: tls.CipherSuite
+    priv secret: [u8; 48]
+}
+
+/// The client side of one handshake.
+pub struct Client {
+    priv done: bool
+    priv out: std.bytes.Bytes
+}
+
+/// A handshake with the server `name`. `seed` is 32 fresh random bytes and `now_ms` the Unix
+/// time in milliseconds, at which certificates are judged. `alpn` lists the protocols offered,
+/// each name led by its length; empty offers none. `ticket` resumes an earlier session when the
+/// server accepts it. `quic` makes it the handshake of RFC 9001.
+pub fn Client.new(seed: [u8; 32], now_ms: u64, move name: tls.ServerName, alpn: [u8], quic: bool, move ticket: Option<Ticket>) -> Client requires alpn.len <= 32 {
+    Client { done: false, out: std.bytes.Bytes.new() }
+}
+
+/// QUIC: the transport parameters this client sends in its ClientHello, to be set before the
+/// first `take`.
+pub fn Client.set_transport_params(mut h: Client, d: [u8]) { () }
+
+/// Takes handshake bytes that arrived at `level`, split in any way.
+pub fn Client.feed(mut h: Client, level: Level, d: [u8], trust: Trust) fails { Alert } {
+    fail Alert { code: INTERNAL_ERROR }
+}
+
+/// Appends to `out` the handshake bytes to send at `level`, and forgets them. The first call
+/// for `Initial` gives the ClientHello.
+pub fn Client.take(mut h: Client, level: Level, mut out: std.bytes.Bytes) { () }
+
+pub fn Client.pending(h: Client, level: Level) -> u64 { 0 }
+
+/// The secrets of `level`: `Handshake` once ServerHello is read, `Application` once the server's
+/// Finished verified.
+pub fn Client.secrets(h: Client, level: Level) -> Option<Secrets> { .None }
+
+/// Whether the server's Finished verified and the client's is written.
+pub fn Client.is_complete(h: Client) -> bool { h.done }
+
+/// The ALPN protocol the server chose, empty when it chose none.
+pub fn Client.alpn(h: Client) -> [u8] from { h } { h.out.view_of() }
+
+/// QUIC: the body of the server's `quic_transport_parameters`.
+pub fn Client.peer_transport_params(h: Client) -> [u8] from { h } { h.out.view_of() }
+
+pub fn Client.suite(h: Client) -> tls.CipherSuite { tls.CipherSuite.Aes128GcmSha256 }
+
+/// Whether the server accepted the ticket.
+pub fn Client.resumed(h: Client) -> bool { false }
+
+/// Whether a HelloRetryRequest was answered: on TCP the change_cipher_spec record of RFC 8446
+/// §D.4 goes out before the second ClientHello.
+pub fn Client.retried(h: Client) -> bool { false }
+
+/// What turns the NewSessionTickets of this session into `Ticket`s, once it is complete.
+pub fn Client.resumption(h: Client) -> Option<Resumption> { .None }
+
+pub fn Client.wipe(mut h: Client) { () }
+
+/// The ticket of one NewSessionTicket message (RFC 8446 §4.6.1), header included, received at
+/// `now_ms`. `None` for one that cannot be used: a lifetime of zero.
+pub fn Resumption.ticket(r: Resumption, msg: [u8], now_ms: u64) -> Option<Ticket> fails { Alert } {
+    .None
+}
+
+/// Whether the ticket is still within its lifetime at `now_ms`.
+pub fn Ticket.is_fresh(t: Ticket, now_ms: u64) -> bool { false }
+
+pub fn Ticket.wipe(mut t: Ticket) { () }

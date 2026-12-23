@@ -1,0 +1,63 @@
+namespace tls13
+
+/// The server side of one handshake.
+pub struct Server {
+    priv done: bool
+    priv out: std.bytes.Bytes
+}
+
+/// A handshake that waits for a ClientHello. `seed` is 32 fresh random bytes and `now_ms` the
+/// Unix time in milliseconds. `alpn` lists the protocols the server speaks, most preferred first,
+/// each name led by its length (`ALPN_H2_H1`); empty negotiates none. `quic` makes it the
+/// handshake of RFC 9001: `quic_transport_parameters` and ALPN are required of the client, and
+/// the middlebox compatibility of RFC 8446 §D.4 is refused.
+pub fn Server.new(seed: [u8; 32], now_ms: u64, alpn: [u8], quic: bool) -> Server requires alpn.len <= 32 {
+    Server { done: false, out: std.bytes.Bytes.new() }
+}
+
+/// QUIC: the transport parameters this server sends in EncryptedExtensions, to be set before the
+/// ClientHello is fed.
+pub fn Server.set_transport_params(mut h: Server, d: [u8]) { () }
+
+/// Takes handshake bytes that arrived at `level`, split in any way. A message that is not yet
+/// whole is kept. On failure the connection ends with the alert, and the engine takes no more.
+pub fn Server.feed(mut h: Server, level: Level, d: [u8], ctx: Context) fails { Alert } {
+    fail Alert { code: INTERNAL_ERROR }
+}
+
+/// Appends to `out` the handshake bytes to send at `level`, and forgets them. `Initial` holds
+/// ServerHello or HelloRetryRequest, `Handshake` EncryptedExtensions to Finished, `Application`
+/// the NewSessionTicket once the handshake is complete.
+pub fn Server.take(mut h: Server, level: Level, mut out: std.bytes.Bytes) { () }
+
+/// The bytes `take` would append for `level`.
+pub fn Server.pending(h: Server, level: Level) -> u64 { 0 }
+
+/// The secrets of `level`: `Handshake` once ServerHello is written, `Application` once the
+/// server's Finished is. `Initial` has none.
+pub fn Server.secrets(h: Server, level: Level) -> Option<Secrets> { .None }
+
+/// Whether the client's Finished verified.
+pub fn Server.is_complete(h: Server) -> bool { h.done }
+
+/// The negotiated ALPN protocol, empty when none was.
+pub fn Server.alpn(h: Server) -> [u8] from { h } { h.out.view_of() }
+
+/// The SNI name the client asked for, in lowercase.
+pub fn Server.server_name(h: Server) -> [u8] from { h } { h.out.view_of() }
+
+/// QUIC: the body of the client's `quic_transport_parameters`, known once the ClientHello is
+/// accepted.
+pub fn Server.peer_transport_params(h: Server) -> [u8] from { h } { h.out.view_of() }
+
+pub fn Server.suite(h: Server) -> tls.CipherSuite { tls.CipherSuite.Aes128GcmSha256 }
+
+/// Whether a ticket was accepted: the handshake sent no certificate.
+pub fn Server.resumed(h: Server) -> bool { false }
+
+/// Whether the ClientHello carried a legacy_session_id, to which a server on TCP answers with a
+/// change_cipher_spec record after its first flight (RFC 8446 §D.4).
+pub fn Server.compat(h: Server) -> bool { false }
+
+/// Zeroes every secret the engine holds.
+pub fn Server.wipe(mut h: Server) { () }

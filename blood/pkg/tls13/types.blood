@@ -1,0 +1,76 @@
+/// The TLS 1.3 handshake (RFC 8446) as messages. An engine takes the handshake bytes that
+/// arrived at one encryption level and gives the bytes to send at each level, with the traffic
+/// secrets of each level. It knows no records: TLS over TCP wraps the bytes in records
+/// (`pkg/secure`), QUIC carries them in CRYPTO frames (RFC 9001 §4).
+///
+/// An engine reads no clock and no random source. Its caller passes the time and 32 fresh random
+/// bytes, from which every random value of the handshake is derived.
+namespace tls13
+
+/// Which keys protect handshake bytes (RFC 9001 §4.1.4). Over TCP: `Initial` is an unprotected
+/// record, `Handshake` a record under the handshake traffic keys, `Application` one under the
+/// application traffic keys.
+@derive(Eq, Show, Copy)
+pub enum Level { Initial, Handshake, Application }
+
+pub fn Level.index(l: Level) -> u64 {
+    match l {
+        Level.Initial => 0
+        Level.Handshake => 1
+        Level.Application => 2
+    }
+}
+
+/// The fatal alert (RFC 8446 §6.2) the side that failed must send: `code` is the
+/// AlertDescription. Over QUIC it is the CONNECTION_CLOSE error `0x0100 + code` (RFC 9001 §4.8).
+@derive(Eq, Show, Copy)
+pub struct Alert { pub code: u8 }
+
+pub const CLOSE_NOTIFY: u8 = 0
+pub const UNEXPECTED_MESSAGE: u8 = 10
+pub const BAD_RECORD_MAC: u8 = 20
+pub const RECORD_OVERFLOW: u8 = 22
+pub const HANDSHAKE_FAILURE: u8 = 40
+pub const BAD_CERTIFICATE: u8 = 42
+pub const UNSUPPORTED_CERTIFICATE: u8 = 43
+pub const CERTIFICATE_EXPIRED: u8 = 45
+pub const ILLEGAL_PARAMETER: u8 = 47
+pub const UNKNOWN_CA: u8 = 48
+pub const DECODE_ERROR: u8 = 50
+pub const DECRYPT_ERROR: u8 = 51
+pub const PROTOCOL_VERSION: u8 = 70
+pub const INTERNAL_ERROR: u8 = 80
+pub const USER_CANCELED: u8 = 90
+pub const MISSING_EXTENSION: u8 = 109
+pub const UNSUPPORTED_EXTENSION: u8 = 110
+pub const UNRECOGNIZED_NAME: u8 = 112
+pub const NO_APPLICATION_PROTOCOL: u8 = 120
+
+/// The traffic secrets of one level (RFC 8446 §7.1): at `Handshake`,
+/// `client_handshake_traffic_secret` and `server_handshake_traffic_secret`; at `Application`,
+/// `client_application_traffic_secret_0` and `server_application_traffic_secret_0`. Each secret is
+/// the first `suite.hash().len()` bytes of its array.
+@derive(Copy)
+pub struct Secrets {
+    pub suite: tls.CipherSuite
+    pub client: [u8; 48]
+    pub server: [u8; 48]
+}
+
+/// The server's cipher suites in its order of preference, which wins over the client's:
+/// AES-128-GCM, ChaCha20-Poly1305, AES-256-GCM.
+pub const SERVER_SUITES: [tls.CipherSuite; 3] = [
+    tls.CipherSuite.Aes128GcmSha256, tls.CipherSuite.ChaCha20Poly1305Sha256, tls.CipherSuite.Aes256GcmSha384,
+]
+
+/// The key exchange groups of both sides, most preferred first.
+pub const GROUPS: [tls.Group; 3] = [tls.Group.X25519, tls.Group.Secp256r1, tls.Group.Secp384r1]
+
+/// The extension that carries QUIC transport parameters (RFC 9001 §8.2).
+pub const EXT_QUIC_TRANSPORT_PARAMETERS: u16 = 0x39
+
+/// The ALPN protocol lists of the listeners, as the wire spells a ProtocolNameList's entries
+/// (RFC 7301 §3.1): each name led by its length, most preferred first.
+pub const ALPN_H2_H1: [u8; 12] = [2, 0x68, 0x32, 8, 0x68, 0x74, 0x74, 0x70, 0x2f, 0x31, 0x2e, 0x31]
+pub const ALPN_H1: [u8; 9] = [8, 0x68, 0x74, 0x74, 0x70, 0x2f, 0x31, 0x2e, 0x31]
+pub const ALPN_H3: [u8; 3] = [2, 0x68, 0x33]

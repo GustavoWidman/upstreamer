@@ -1,0 +1,102 @@
+namespace tls13
+
+/// The kind of a certificate's private key.
+@derive(Eq, Show, Copy)
+pub enum KeyKind { Ed25519, P256, P384, Rsa }
+
+/// A certificate's private key. A plain value, so the structure that holds it can be dropped;
+/// `wipe` zeroes it in place.
+pub struct Key {
+    priv kind: KeyKind
+    /// Ed25519: the 32-byte seed. P-256, P-384: the scalar, big-endian. RSA: the DER of the
+    /// PKCS#1 RSAPrivateKey.
+    priv secret: Vec<u8>
+}
+
+/// A certificate chain and its key: what a server proves a name with.
+pub struct Identity {
+    /// DER certificates, the leaf first.
+    pub chain: Vec<Vec<u8>>
+    pub key: Key
+}
+
+/// One key that seals session tickets, and the id that tickets sealed with it carry.
+pub struct TicketKey {
+    pub id: [u8; 4]
+    priv secret: [u8; 32]
+    priv aead: std.crypto.AesGcmKey
+}
+
+/// The keys of stateless resumption, the same on every core so that a ticket issued by one
+/// resumes on another. Tickets are sealed with `current`; `previous` still opens those issued
+/// before the last rotation.
+pub struct TicketKeys {
+    pub current: TicketKey
+    pub previous: Option<TicketKey>
+    pub lifetime_secs: u32
+}
+
+/// What a server handshake reads from its surroundings: the identities, the names each one
+/// answers, and the ticket keys.
+pub struct Context {
+    pub identities: Vec<Identity>
+    /// Lowercase names without a trailing dot, sorted, each with the index of its identity.
+    priv exact: Vec<Named>
+    /// `*.example.com` as `example.com`, sorted, matched one label deep.
+    priv wildcard: Vec<Named>
+    pub tickets: TicketKeys
+}
+
+priv struct Named { priv name: Vec<u8>, priv identity: u32 }
+
+pub fn Key.kind(k: Key) -> KeyKind { k.kind }
+
+/// The key of an unencrypted PEM block: PKCS#8 (Ed25519, P-256, P-384, RSA), SEC 1 (P-256,
+/// P-384) or PKCS#1 (RSA).
+pub fn Key.from_pem(pem: [u8]) -> Key fails { tls.ServerConfigError } {
+    fail tls.ServerConfigError.BadPem
+}
+
+pub fn Key.wipe(mut k: Key) { () }
+
+/// A chain of PEM certificates, the leaf first, with the PEM key that matches the leaf.
+pub fn Identity.from_pem(chain_pem: [u8], key_pem: [u8]) -> Identity fails { tls.ServerConfigError } {
+    fail tls.ServerConfigError.BadPem
+}
+
+pub fn TicketKey.new(id: [u8; 4], secret: [u8; 32]) -> TicketKey {
+    TicketKey { id, secret, aead: std.crypto.Wipe.wipe_blank() }
+}
+
+/// The secret, for a process that takes over from this one.
+pub fn TicketKey.secret(k: TicketKey) -> [u8; 32] { k.secret }
+
+/// Keys with no previous key. `id` and `secret` are fresh random bytes.
+pub fn TicketKeys.new(id: [u8; 4], secret: [u8; 32], lifetime_secs: u32) -> TicketKeys {
+    TicketKeys { current: TicketKey.new(id, secret), previous: .None, lifetime_secs }
+}
+
+/// The next rotation: a new current key, and this one's current key kept as previous.
+pub fn TicketKeys.rotated(k: TicketKeys, id: [u8; 4], secret: [u8; 32]) -> TicketKeys {
+    TicketKeys { current: TicketKey.new(id, secret), previous: .Some(TicketKey.new(k.current.id, k.current.secret)), lifetime_secs: k.lifetime_secs }
+}
+
+pub fn Context.new(move tickets: TicketKeys) -> Context {
+    Context { identities: [], exact: [], wildcard: [], tickets }
+}
+
+/// Adds an identity and answers its index.
+pub fn Context.push(mut c: Context, move identity: Identity) -> u32 {
+    c.identities.push(move identity)
+    (c.identities.len() - 1).to_u32()
+}
+
+/// Makes `identity` answer `name`: a DNS name, or `*.suffix` for every name one label under the
+/// suffix. Case and a trailing dot are ignored. The first identity given a name keeps it.
+pub fn Context.name(mut c: Context, name: [u8], identity: u32) { () }
+
+/// The identity that answers the SNI name `sni`: the exact name first, then `*.suffix`.
+pub fn Context.find(c: Context, sni: [u8]) -> Option<u32> { .None }
+
+/// The identity configured for `name` exactly as `Context.name` took it, without SNI matching.
+pub fn Context.configured(c: Context, name: [u8]) -> Option<u32> { .None }

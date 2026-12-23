@@ -1,0 +1,10 @@
+/// The TLS 1.3 handshake (RFC 8446) as messages, without records: server and client, resumption.
+/// `.Fs` is what the `tls` package declares for `TrustStore.system()`, which reads the system's
+/// root certificates; nothing in this package opens a file.
+Package {
+    name: "tls13"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

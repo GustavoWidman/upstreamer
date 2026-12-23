@@ -218,14 +218,48 @@ time.
 
 ### tls13 and secure
 
+`tls13` is the handshake as messages. Its caller says at which level bytes arrived, and takes
+the bytes to send at each level and the secrets of each level. It reads no clock and no random
+source: `seed` is 32 fresh random bytes, `now_ms` the Unix time in milliseconds. `alpn` is a
+protocol list as the wire spells it, each name led by its length (`tls13.ALPN_H2_H1`,
+`tls13.ALPN_H3`).
+
 ```
-tls13.Server.new(...) / feed(mut h, level, d: [u8], certs) fails { tls13.Alert } / take(mut h, level, mut out)
-tls13.Client: the same, for origins
-    secrets per level, ALPN, SNI, the peer's transport parameters, resumption by ticket
-secure.Certs: identities by name, chosen by SNI; loading files, self-signed fallbacks, ticket keys
+enum tls13.Level { Initial, Handshake, Application }        Level.index(l) -> u64
+struct tls13.Alert { code: u8 }                             the alert to send; QUIC closes with 0x0100 + code
+struct tls13.Secrets { suite: tls.CipherSuite, client: [u8; 48], server: [u8; 48] }
+    each secret is the first suite.hash().len() bytes; tls.hkdf_expand_label(suite.hash(), secret, "quic key", "", mut key)
+
+tls13.Server.new(seed: [u8; 32], now_ms: u64, alpn: [u8], quic: bool) -> Server
+Server.set_transport_params(mut h, d: [u8])                 QUIC: ours, before the ClientHello is fed
+Server.feed(mut h, level: Level, d: [u8], ctx: tls13.Context) fails { tls13.Alert }
+Server.take(mut h, level: Level, mut out: Bytes)            appends what to send at the level, and forgets it
+Server.pending(h, level) -> u64
+Server.secrets(h, level) -> Option<Secrets>                 Handshake after the ClientHello, Application with the server Finished
+Server.is_complete(h) -> bool                               the client's Finished verified
+Server.alpn(h) / server_name(h) / peer_transport_params(h) -> [u8]
+Server.suite(h) -> tls.CipherSuite     Server.resumed(h) / compat(h) -> bool     Server.wipe(mut h)
+
+tls13.Client.new(seed, now_ms, move name: tls.ServerName, alpn: [u8], quic: bool, move ticket: Option<tls13.Ticket>) -> Client
+Client.feed(mut h, level, d: [u8], trust: tls13.Trust) fails { tls13.Alert }        Trust { roots: tls.TrustStore, verify: bool }
+Client.take / pending / secrets / is_complete / alpn / peer_transport_params / suite / resumed / wipe, as the server's
+Client.set_transport_params(mut h, d)      Client.retried(h) -> bool
+Client.resumption(h) -> Option<tls13.Resumption>            Resumption.ticket(r, msg: [u8], now_ms) -> Option<Ticket> fails { Alert }
+
+tls13.Context { identities: Vec<Identity>, tickets: TicketKeys, names }             what a server handshake reads
+    Context.new(move tickets) ; push(mut c, move identity) -> u32 ; name(mut c, name: [u8], identity: u32) ; find(c, sni: [u8]) -> Option<u32>
+tls13.Identity { chain: Vec<Vec<u8>>, key: tls13.Key }      Identity.from_pem(chain_pem, key_pem) fails { tls.ServerConfigError }
+tls13.TicketKeys.new(id: [u8; 4], secret: [u8; 32], lifetime_secs: u32) ; rotated(k, id, secret) -> TicketKeys
+
+secure.Certs { tls: tls13.Context, .. }: loading files, self-signed fallbacks, ticket keys; pass `certs.tls` to a feed
 secure.Session: one TLS connection over TCP, either side
-    feed(mut s, mut rx: Bytes, mut plain: Bytes, mut tx: Bytes) fails { ... }   records in; plaintext and answers out
-    seal(mut s, d: [u8], mut tx: Bytes)     close(mut s, mut tx)     is_ready / alpn / server_name
+    Session.server(seed, now_ms) -> Session
+    Session.client(seed, now_ms, move name: tls.ServerName, alpn: [u8], move ticket: Option<tls13.Ticket>) -> Session
+    feed(mut s, mut rx: Bytes, mut plain: Bytes, mut tx: Bytes, ctx: tls13.Context) fails { secure.Closed }      server side
+    feed_client(mut s, mut rx, mut plain, mut tx, trust: tls13.Trust) fails { secure.Closed }                     client side
+        records in; plaintext and answers out. A failure leaves the alert to send in tx.
+    seal(mut s, d: [u8], mut tx: Bytes)     close(mut s, mut tx)     is_ready / alpn / server_name / peer_closed
+    take_ticket(mut s) -> Option<tls13.Ticket>              client side: the session to resume next time
 ```
 
 ### quic
