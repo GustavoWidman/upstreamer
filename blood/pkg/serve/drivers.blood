@@ -9,7 +9,8 @@ namespace serve
 // generation and then `Rt.free_job`.
 
 /// The job's response head is final in `j.resp`, and `j.source` says where its body comes
-/// from. A local body is the driver's to send. For `Source.Up` the driver only writes the
+/// from. A local body is the driver's to send; with `j.encoded` it has no length to announce, and
+/// with `j.stream` it comes compressed from `compress_file` and `compress_up`. For `Source.Up` the driver only writes the
 /// head: HTTP/1.1 leaves it in `r.out` for `response_body`, the others send it.
 fn client_respond(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {
     match c.kind {

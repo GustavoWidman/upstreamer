@@ -604,6 +604,7 @@ points:
 | loop.blood, slab.blood, sock.blood, types.blood, face.blood | the loop, the slabs and timers, a stream socket, the types, the control loop's face |
 | pipeline.blood | `handle`: site, routes, outcome, error routes, the final header edits |
 | proxy.blood | attempts, origin connections, the response head, tunnels |
+| compress.blood | compression of a response, in memory or piece by piece as its driver asks |
 | client.blood | the HTTP/1.1 driver |
 | drivers.blood | what the pipeline and the proxy ask of a client's protocol, by `Client.kind` |
 | h2.blood, h3.blood | the HTTP/2 and HTTP/3 drivers; h3.blood also owns the UDP sockets |
@@ -621,6 +622,30 @@ know whether the bytes are encrypted. It never writes to `tx` itself: over TLS `
 `Rt.take_back(mut c.s)` returns the empty ones when the connection goes idle. `Sock.end` closes a
 connection between two messages, with the closure alert over TLS; setting `dead` alone closes one
 that was cut off, without it.
+
+### A response's body
+
+When `client_respond` runs, `j.source` says where the body comes from and the rest is decided:
+
+| `j.encoded` | `j.stream` | the driver |
+| --- | --- | --- |
+| false | none | sends the source; its length is `j.source_len()`, or the framing of `Source.Up` |
+| true | set | announces no length and sends what `compress_file` or `compress_up` make |
+| true | none | a HEAD: writes the head without a length |
+
+```
+compress_file(mut r, mut j, mut out: Bytes) -> Piece needs { sys.Os }            j.source is File
+compress_up(mut r, mut j, mut u: Up, mut out: Bytes) -> Piece needs { sys.Os }   j.source is Up; in response_body
+enum Piece { More, Wait, End, Broken }
+```
+
+Each call appends one piece to `out`, made of at most `RELAY_SIZE` bytes of the source and of what
+`u.s.rx` holds. `More`: call again while the client takes the body, a few times a turn, then
+`r.wake` the job. `Wait`: the origin has nothing now, and everything it sent is in `out`; the job's
+token runs when more comes. `End`: `out` has the end of the body. `Broken`: the body cannot be
+completed. `out` is the driver's: a client that takes nothing keeps no more than one piece waiting
+when the driver calls only with `out` sent. `Rt.free_job` gives the compressor of a body that did
+not end back.
 
 `Rt.rng.next()` gives 32 bytes that no peer can guess, without a system call: seeds and keys of
 handshakes come from it.

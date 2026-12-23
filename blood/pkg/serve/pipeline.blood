@@ -23,6 +23,7 @@ fn handle(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
     if g.plan.trust is .Some(trust) { route.client_address(trust, mut j.x) }
     obs_start(mut g, mut j)
     let outcome = route_run(g.plan, site, mut j.x, mut r.fx, mut r.catalog, g.limits, r.now_ns)
+    j.x.pending.revalidates = encode.strip_etag_suffix(j.x.pending.encode, mut j.x.req)
     j.from_files = outcome is .Files { .. }
     answer(mut r, mut g, mut c, mut j, outcome)
 }
@@ -135,7 +136,7 @@ fn respond(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
     // The file server's 405 names the methods it does answer (RFC 9110 section 15.5.6). An
     // origin an error route proxied to answered for a resource of its own.
     if j.in_error && j.from_files && j.local && j.resp.status == 405 { j.resp.fields.push("allow", "GET, HEAD") }
-    if j.x.site is .Some(s) { finalize(g.plan.sites[s.to_u64()], mut j) }
+    if j.x.site is .Some(s) { finalize(mut r, g.plan.sites[s.to_u64()], mut j) }
     client_respond(mut r, mut c, mut j)
 }
 
@@ -147,10 +148,11 @@ fn respond(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
 /// 2. the pending edits of the steps, in step order,
 /// 3. `Retry-After` on a 429 or 503 this proxy refused itself, unless an edit set one,
 /// 4. a 304 loses Content-Type,
-/// 5. `Vary: Accept-Encoding` when another Accept-Encoding could have changed the answer.
+/// 5. compression, decided from the head as the edits left it, and `Vary: Accept-Encoding` when
+///    another Accept-Encoding could have changed the answer (`compress`).
 ///
 /// Framing fields are never touched here; the driver writes them.
-fn finalize(site: plan.SitePlan, mut j: Job) {
+fn finalize(mut r: Rt, site: plan.SitePlan, mut j: Job) needs { sys.Os } {
     if !(j.x.conn.proto is .H3) {
         let port = j.x.conn.listener.addr.port()
         for a in site.alt_svc {
@@ -185,7 +187,7 @@ fn finalize(site: plan.SitePlan, mut j: Job) {
         }
     }
     if j.resp.status == 304 { j.resp.fields.remove_known(.ContentType) }
-    if j.resp.vary_accept_encoding { vary_accept_encoding(mut j.resp.fields) }
+    compress(mut r, mut j)
 }
 
 /// Removes every field of a name the router resolved: lowercase, with its tag.
@@ -202,19 +204,4 @@ fn has_named(f: msg.Fields, name: [u8]) -> bool {
         if e.live && msg.eq_ignore_case(e.name.get(f.buf), name) { return true }
     }
     false
-}
-
-/// Adds `Accept-Encoding` to the response's Vary, as one field with what is already there.
-fn vary_accept_encoding(mut f: msg.Fields) {
-    if f.has_token(.Vary, "Accept-Encoding") || f.has_token(.Vary, "*") { return }
-    let vary = std.bytes.Bytes.new()
-    let at: u64 = 0
-    while true {
-        let v = f.next_known(.Vary, mut at) ?? break
-        if v.len() == 0 { continue }
-        vary.push_bytes(v)
-        vary.push_str(", ")
-    }
-    vary.push_str("Accept-Encoding")
-    f.set_known(.Vary, vary)
 }

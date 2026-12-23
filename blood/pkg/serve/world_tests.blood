@@ -10,8 +10,9 @@ priv layer NoFiles: plan.Files {
 
 priv const LOOPBACK: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: 0 }
 
-/// How often a test runs the core and looks again before it gives up on something.
-priv const PATIENCE: u64 = 20000
+/// Until when a test that begins to wait for something runs the core and looks again. In real
+/// time, as the kernel of a busy machine takes its own to pass bytes on.
+fn patience() -> u64 { std.perf.now_ns() + 10_000_000_000 }
 
 linear struct World {
     k: Core,
@@ -115,16 +116,26 @@ fn World.connect(mut w: World) -> Peer needs { sys.Os, std.sys.Clock } {
 /// A client that has sent `request`.
 fn World.client(mut w: World, request: str) -> Peer needs { sys.Os, std.sys.Clock } {
     let p = w.connect()
-    for _i in 0..PATIENCE {
-        if p.send(std.bytes.of_str(request)) == request.len() { break }
+    w.send(mut p, request)
+    p
+}
+
+/// Sends all of `s`, running the core while the socket takes none of it. A connection that is
+/// not made yet takes nothing.
+fn World.send(mut w: World, mut p: Peer, s: str) needs { sys.Os, std.sys.Clock } {
+    let at: u64 = 0
+    let until = patience()
+    while std.perf.now_ns() < until {
+        at += p.send(std.bytes.of_str(s)[at..])
+        if at == s.len() { return }
         w.step()
     }
-    p
 }
 
 /// Runs the core until the peer has read `s`; false when that does not happen.
 fn World.until(mut w: World, mut p: Peer, s: str) -> bool needs { sys.Os, std.sys.Clock } {
-    for _i in 0..PATIENCE {
+    let until = patience()
+    while std.perf.now_ns() < until {
         w.step()
         let n = p.got.len()
         p.read(65536)
@@ -136,7 +147,8 @@ fn World.until(mut w: World, mut p: Peer, s: str) -> bool needs { sys.Os, std.sy
 
 /// Runs the core until the peer has read to the end of its connection.
 fn World.until_over(mut w: World, mut p: Peer) -> bool needs { sys.Os, std.sys.Clock } {
-    for _i in 0..PATIENCE {
+    let until = patience()
+    while std.perf.now_ns() < until {
         w.step()
         p.read(1048576)
         if p.over { return true }
@@ -146,7 +158,8 @@ fn World.until_over(mut w: World, mut p: Peer) -> bool needs { sys.Os, std.sys.C
 
 /// Runs the core until it holds nothing of a client.
 fn World.until_quiet(mut w: World) -> bool needs { sys.Os, std.sys.Clock } {
-    for _i in 0..PATIENCE {
+    let until = patience()
+    while std.perf.now_ns() < until {
         w.step()
         if w.is_quiet() { return true }
     }
@@ -163,7 +176,8 @@ fn url(listener: i32) -> str needs { sys.Os } {
 
 /// The next connection the core makes to an origin; its `fd` is -1 when it makes none.
 fn World.accepted(mut w: World, listener: i32) -> Peer needs { sys.Os, std.sys.Clock } {
-    for _i in 0..PATIENCE {
+    let until = patience()
+    while std.perf.now_ns() < until {
         w.step()
         let fd = try { sys.accept(listener)?.fd } catch { _ => -1 }
         if fd >= 0 { return Peer.of(fd) }
@@ -175,4 +189,61 @@ fn World.accepted(mut w: World, listener: i32) -> Peer needs { sys.Os, std.sys.C
 fn World.is_quiet(w: World) -> bool {
     let r = w.k.rt
     r.clients.live == 0 && r.jobs.live == 0 && r.clients.out == 0 && r.jobs.out == 0 && r.ups.out == 0
+}
+
+/// The response at the front of what a peer has read.
+struct Answer {
+    head: str,
+    /// Without its framing.
+    body: Vec<u8>,
+    /// The body came to its end.
+    whole: bool,
+    /// The bytes of the response, framing included.
+    len: u64,
+}
+
+/// The value of a field of the head, "" without one.
+fn Answer.field(a: Answer, name: str) -> str {
+    for line in a.head.split("\r\n") {
+        let at = line.find(": ") ?? continue
+        if line[0..at] == name { return line[at + 2..].clone() }
+    }
+    ""
+}
+
+/// Reads the response at the front of `p.got`; `head_only` for one to a HEAD.
+fn Peer.answer(p: Peer, head_only: bool) -> Answer {
+    let head = msg.ResponseHead.new(200)
+    let limits = h1.Limits { max_head_bytes: 65536, max_header_fields: 100 }
+    let method: msg.Method = if head_only { .Head } else { .Get }
+    let parsed = try { h1.parse_response(p.got, limits, method, mut head)? } catch { _ => h1.Parsed.Incomplete }
+    let .Head(h) = parsed else { return Answer { head: "", body: [], whole: false, len: 0 } }
+    let body: Vec<u8> = []
+    let r = h1.BodyReader.new(h.framing)
+    let d = p.got.view_range(h.len, p.got.len())
+    let at: u64 = 0
+    while true {
+        let run = try { r.next(d, mut at)? } catch { _ => .None }
+        let (from, to) = run ?? break
+        body.push_bytes(d[from..to])
+    }
+    Answer {
+        head: std.text.from_utf8_lossy(p.got.view_range(0, h.len)), body: move body,
+        whole: r.is_done() || p.over && r.ends_at_close(), len: h.len + at,
+    }
+}
+
+/// Runs the core until the peer has read a whole response, and takes it.
+fn World.answer(mut w: World, mut p: Peer) -> Answer needs { sys.Os, std.sys.Clock } {
+    let until = patience()
+    while std.perf.now_ns() < until {
+        let a = p.answer(false)
+        if a.whole || p.over {
+            p.got.consume(a.len)
+            return a
+        }
+        w.step()
+        p.read(1048576)
+    }
+    p.answer(false)
 }

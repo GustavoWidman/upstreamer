@@ -654,6 +654,10 @@ fn h1_response_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up, head: [u8])
         finish_response(mut r, mut c, mut j, mut u)
         return
     }
+    if j.stream is .Some(_) {
+        h1_compressed_up(mut r, mut c, mut j, mut u, head)
+        return
+    }
     let first = head.len() > 0
     let reads: u64 = 0
     while !c.s.dead {
@@ -751,7 +755,7 @@ fn h1_last_chunk(mut c: Client, mut j: Job) needs { sys.Os } {
 /// Answers the upgrade and turns both connections into a tunnel.
 fn start_tunnel(mut r: Rt, g: Gen, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {
     j.local = false
-    if j.x.site is .Some(s) { finalize(g.plan.sites[s.to_u64()], mut j) }
+    if j.x.site is .Some(s) { finalize(mut r, g.plan.sites[s.to_u64()], mut j) }
     r.out.clear()
     h1.write_response(j.resp, .Http11, .None, true, .None, mut r.out)
     c.s.send2(r.out, "")

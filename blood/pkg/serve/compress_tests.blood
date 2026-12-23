@@ -1,0 +1,307 @@
+namespace serve
+
+/// Text that compresses well, more than a socket buffer of it when `lines` is large.
+priv fn page(lines: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines {
+        out.push_str("<p>paragraph ")
+        out.push_u64(i * 7919 % 100003)
+        out.push_str(" of the page</p>\n")
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// What a coded body holds, "" when it is not whole.
+priv fn decoded(coding: str, d: [u8]) -> str {
+    if coding == "gzip" { return std.text.from_utf8_lossy(try { std.compress.gzip.decompress(d, 1 << 30)? } catch { _ => return "" }) }
+    std.text.from_utf8_lossy(try { std.compress.zstd.decompress(d, 1 << 30)? } catch { _ => return "" })
+}
+
+priv fn World.compressing(w: World) -> u64 { w.k.rt.encoders.live(.Gzip) + w.k.rt.encoders.live(.Zstd) }
+
+priv fn ask(path: str, more: str) -> str { "GET $path HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n$more\r\n" }
+
+test "files are compressed, with a length when they are in memory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let small = page(200)
+        let large = page(20000)
+        std.sys.Fs.write("${dir.path()}/small.html", std.bytes.of_str(small))?
+        std.sys.Fs.write("${dir.path()}/large.html", std.bytes.of_str(large))?
+        std.sys.Fs.write("${dir.path()}/tiny.html", std.bytes.of_str("tiny"))?
+        let w = World.new("", "[{'encode':['zstd','gzip']},{'files':{'root':'${dir.path()}'}}]")?
+        let c = w.connect()
+        for coding in ["gzip", "zstd"] {
+            for round in 0..3 {
+                w.send(mut c, "GET /small.html HTTP/1.1\r\nHost: a\r\nAccept-Encoding: $coding\r\n\r\n")
+                let a = w.answer(mut c)
+                assert a.field("content-encoding") == coding
+                assert a.field("content-length") == "${a.body.len()}"
+                assert a.field("vary") == "Accept-Encoding"
+                assert a.field("etag").ends_with("-$coding\"")
+                assert decoded(coding, a.body) == small
+                w.send(mut c, "GET /large.html HTTP/1.1\r\nHost: a\r\nAccept-Encoding: $coding\r\n\r\n")
+                let b = w.answer(mut c)
+                assert b.field("content-encoding") == coding
+                assert b.field("transfer-encoding") == "chunked"
+                assert b.field("content-length") == ""
+                assert b.field("accept-ranges") == ""
+                assert decoded(coding, b.body) == large
+                assert w.compressing() == 0
+            }
+        }
+        w.send(mut c, ask("/tiny.html", ""))
+        let t = w.answer(mut c)
+        assert t.field("content-encoding") == ""
+        assert t.field("vary") == ""
+        assert std.text.from_utf8_lossy(t.body) == "tiny"
+        c.close()
+        assert w.until_quiet()
+        w.end()
+    }
+}
+
+test "an HTTP/1.0 client gets a compressed body without chunks, ended by the close" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let large = page(20000)
+        std.sys.Fs.write("${dir.path()}/large.html", std.bytes.of_str(large))?
+        let w = World.new("", "[{'encode':['gzip']},{'files':{'root':'${dir.path()}'}}]")?
+        let c = w.client("GET /large.html HTTP/1.0\r\nHost: a\r\nConnection: keep-alive\r\nAccept-Encoding: gzip\r\n\r\n")
+        let a = w.answer(mut c)
+        assert c.over
+        assert a.field("transfer-encoding") == ""
+        assert a.field("connection") == "close"
+        assert decoded("gzip", a.body) == large
+        c.close()
+        assert w.until_quiet()
+        w.end()
+    }
+}
+
+test "HEAD, 304, ranges and If-Match" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write("${dir.path()}/large.html", std.bytes.of_str(page(20000)))?
+        let w = World.new("", "[{'encode':['gzip']},{'files':{'root':'${dir.path()}'}}]")?
+        let c = w.connect()
+        w.send(mut c, ask("/large.html", ""))
+        let tag = w.answer(mut c).field("etag")
+        w.send(mut c, ask("/large.html", "If-None-Match: $tag\r\n"))
+        let same = w.answer(mut c)
+        assert same.head.starts_with("HTTP/1.1 304")
+        assert same.field("etag") == tag
+        assert same.field("vary") == "Accept-Encoding"
+        w.send(mut c, ask("/large.html", "Range: bytes=0-99\r\n"))
+        let part = w.answer(mut c)
+        assert part.head.starts_with("HTTP/1.1 206")
+        assert part.field("content-encoding") == ""
+        assert part.field("vary") == "Accept-Encoding"
+        assert part.body.len() == 100
+        let plain = tag.replace("-gzip", "")
+        w.send(mut c, ask("/large.html", "If-Match: $plain\r\n"))
+        let matched = w.answer(mut c)
+        assert matched.field("content-encoding") == ""
+        assert matched.field("etag") == plain
+        // The fields of the GET, and no body: the next answer follows the head.
+        w.send(mut c, ask("/large.html", "").replace("GET", "HEAD"))
+        assert w.until(mut c, "\r\n\r\n")
+        let head = c.answer(true)
+        assert head.len == c.got.len()
+        assert head.field("content-encoding") == "gzip"
+        assert head.field("etag") == tag
+        assert head.field("content-length") == ""
+        assert head.field("transfer-encoding") == "chunked"
+        assert w.compressing() == 0
+        c.close()
+        assert w.until_quiet()
+        w.end()
+    }
+}
+
+test "an origin's body is compressed whatever its framing" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'encode':['gzip']},{'proxy':'${url(o)}'}]")?
+        let text = page(3000)
+        let half = text.len() / 2
+        let parts = std.bytes.Bytes.new()
+        parts.push_str("Transfer-Encoding: chunked\r\n\r\n")
+        for i in 0..2 {
+            let part = if i == 0 { text[0..half] } else { text[half..] }
+            h1.write_chunk_head(mut parts, part.len())
+            parts.push_str(part)
+            parts.push_str(h1.CHUNK_END)
+        }
+        parts.push_str("0\r\nTrailer: 1\r\n\r\n")
+        let chunks = std.text.from_utf8_lossy(parts)
+        for framed in ["Content-Length: ${text.len()}\r\n\r\n$text", chunks, "Connection: close\r\n\r\n$text"] {
+            let c = w.client(ask("/", ""))
+            let up = w.accepted(o)
+            assert w.until(mut up, "\r\n\r\n")
+            let whole = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n$framed"
+            let sent: u64 = 0
+            while sent < whole.len() {
+                sent += up.send(std.bytes.of_str(whole)[sent..])
+                w.step()
+                c.read(65536)
+            }
+            up.close()
+            let a = w.answer(mut c)
+            assert a.whole
+            assert a.field("content-encoding") == "gzip"
+            assert decoded("gzip", a.body) == text
+            c.close()
+            assert w.until_quiet()
+            assert w.compressing() == 0
+        }
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "what an origin streams reaches the client before the origin goes on" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'encode':['zstd']},{'proxy':'${url(o)}'}]")?
+        let c = w.client(ask("/", "").replace("gzip", "zstd"))
+        let up = w.accepted(o)
+        assert w.until(mut up, "\r\n\r\n")
+        w.send(mut up, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n")
+        assert w.until(mut c, "\r\n\r\n")
+        let z = std.compress.zstd.Decoder.new()
+        let got: Vec<u8> = []
+        let seen: u64 = 0
+        for i in 0..5 {
+            w.send(mut up, "8\r\nevent: $i\r\n")
+            let until = patience()
+            while std.perf.now_ns() < until {
+                w.step()
+                c.read(65536)
+                let b = c.answer(false).body
+                if b.len() > seen {
+                    let _ = try z.push(b[seen..b.len()], mut got)
+                    seen = b.len()
+                }
+                if got.len() == (i + 1) * 8 { break }
+            }
+            assert std.text.from_utf8_lossy(got).ends_with("event: $i")
+        }
+        w.send(mut up, "0\r\n\r\n")
+        assert w.answer(mut c).whole
+        up.close()
+        c.close()
+        assert w.until_quiet()
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "an origin's answer that must not be transformed passes as it is" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'encode':['gzip']},{'proxy':'${url(o)}'}]")?
+        let text = page(100)
+        let c = w.connect()
+        let up = Peer.of(-1)
+        for fields in [
+            "Content-Type: text/html\r\nCache-Control: public, no-transform", "Content-Type: text/html\r\nContent-Encoding: br",
+            "Content-Type: image/png", "Content-Type: text/event-stream",
+        ] {
+            w.send(mut c, ask("/", ""))
+            if up.fd < 0 { up = w.accepted(o) }
+            assert w.until(mut up, "\r\n\r\n")
+            up.got.clear()
+            w.send(mut up, "HTTP/1.1 200 OK\r\n$fields\r\nContent-Length: ${text.len()}\r\n\r\n$text")
+            let a = w.answer(mut c)
+            assert a.field("content-encoding") != "gzip"
+            assert a.field("vary") == ""
+            assert std.text.from_utf8_lossy(a.body) == text
+        }
+        up.close()
+        c.close()
+        assert w.until_quiet()
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "a compressed body that breaks off is not ended, and gives its compressor back" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/large.html"
+        std.sys.Fs.write(path, std.bytes.of_str(page(400000)))?
+        let o = origin()
+        let w = World.new("", "[{'encode':['gzip']},{'when':{'path':'/large.html'},'files':{'root':'${dir.path()}'}},{'proxy':'${url(o)}'}]")?
+        // The origin closes before the length it announced.
+        let c = w.client(ask("/", ""))
+        let up = w.accepted(o)
+        assert w.until(mut up, "\r\n\r\n")
+        w.send(mut up, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5000\r\n\r\n${page(50)}")
+        assert w.until(mut c, "\r\n\r\n")
+        assert w.compressing() == 1
+        up.close()
+        assert w.until_over(mut c)
+        assert !c.answer(false).whole
+        assert w.compressing() == 0
+        c.close()
+        // The client leaves.
+        let d = w.client(ask("/", ""))
+        let up2 = w.accepted(o)
+        assert w.until(mut up2, "\r\n\r\n")
+        w.send(mut up2, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5000\r\n\r\n${page(50)}")
+        assert w.until(mut d, "\r\n\r\n")
+        d.close()
+        assert w.until_quiet()
+        assert w.compressing() == 0
+        up2.close()
+        // The file becomes shorter.
+        let f = w.client(ask("/large.html", ""))
+        assert w.until(mut f, "\r\n\r\n")
+        assert w.compressing() == 1
+        let cut = try sized(path, 1000)
+        assert cut is .Ok(_)
+        assert w.until_over(mut f)
+        assert !f.answer(false).whole
+        assert w.compressing() == 0
+        f.close()
+        assert w.until_quiet()
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "compressing allocates nothing once warm" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write("${dir.path()}/small.html", std.bytes.of_str(page(200)))?
+        std.sys.Fs.write("${dir.path()}/large.html", std.bytes.of_str(page(4000)))?
+        let w = World.new("", "[{'encode':['zstd','gzip']},{'files':{'root':'${dir.path()}'}}]")?
+        let c = w.connect()
+        let requests = [ask("/small.html", ""), ask("/large.html", "")]
+        let used: u64 = 0
+        for round in 0..60 {
+            for q in requests {
+                w.send(mut c, q)
+                let until = patience()
+                while !c.answer(false).whole && std.perf.now_ns() < until {
+                    let before = std.perf.heap_allocs()
+                    w.step()
+                    if round >= 40 { used += std.perf.heap_allocs() - before }
+                    c.read(1048576)
+                }
+                assert c.answer(false).whole
+                c.got.clear()
+            }
+        }
+        assert used == 0
+        c.close()
+        assert w.until_quiet()
+        w.end()
+    }
+}

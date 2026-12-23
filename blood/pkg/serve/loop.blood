@@ -17,7 +17,7 @@ fn Rt.new(index: u16, cores: u16, move poll: sys.Poller) -> Rt {
         timers: Timers.new(), ready: [], ready_spare: [],
         clients: Slab.new(), jobs: Slab.new(), ups: Slab.new(), listeners: [],
         spare_bufs: [], spare_jobs: [], out: std.bytes.Bytes.with_capacity(4096),
-        fx: route.Effects.new(), catalog: files.Catalog.new(std.crypto.SipKey.from_bytes(seed)),
+        fx: route.Effects.new(), catalog: files.Catalog.new(std.crypto.SipKey.from_bytes(seed)), encoders: encode.Encoders.new(),
         cur: 0, gen_jobs: [], vars: 0, retired: [], keep_alive: true, draining: false, drain_deadline: 0,
         stopped: false, server: plan.ServerParams {},
     }

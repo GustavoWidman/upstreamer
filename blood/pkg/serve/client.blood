@@ -158,7 +158,8 @@ fn Rt.open_job(mut r: Rt, ci: u32, info: exchange.ConnInfo) -> u32 {
     j.source = .None
     j.head_sent = false
     j.keep = false
-    j.chunk = false
+    j.encoded = false
+    j.stream = .None
     j.in_error = false
     j.from_files = false
     j.sent = 0
@@ -193,6 +194,8 @@ fn job_ended(mut r: Rt, mut g: Gen, mut j: Job) needs { sys.Os } {
 /// the next.
 fn Rt.free_job(mut r: Rt, ji: u32, move j: Job) needs { sys.Os } {
     j.drop_source(mut r.catalog)
+    if j.stream is .Some(s) { r.encoders.abandon(s) }
+    j.stream = .None
     let slot = j.gen.to_u64()
     r.gen_jobs[slot] -= 1
     if r.gen_jobs[slot] == 0 && j.gen != r.cur { r.retired.push(j.gen) }
@@ -313,6 +316,10 @@ fn h1_respond(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {
         // A body that ends with the connection ends it.
         if !head_only && (framing is .Close || (framing is .Chunked && version is .Http10)) { j.keep = false }
     }
+    if j.encoded {
+        framing = .Chunked
+        if version is .Http10 { j.keep = false }
+    }
     r.out.clear()
     let date: Option<[u8]> = if j.local { .Some(r.date) } else { .None }
     h1.write_response(j.resp, version, framing, j.keep, date, mut r.out)
@@ -331,13 +338,7 @@ fn up_framing(mut j: Job, head_only: bool) -> h1.Framing {
     j.rewrite = .Raw
     if head_only {
         if j.resp.fields.has_token(.TransferEncoding, "chunked") { return .Chunked }
-        let v = j.resp.fields.get(.ContentLength) ?? return .None
-        let n: u64 = 0
-        for b in v {
-            if b < '0' || b > '9' || n > 0x00ff_ffff_ffff_ffff { return .None }
-            n = n * 10 + (b - '0').to_u64()
-        }
-        return if v.len() == 0 { .None } else { .Length(n) }
+        return .Length(declared_len(j.resp.fields) ?? return .None)
     }
     let v10 = j.x.req.version is .Http10
     match j.resp_framing {
@@ -368,6 +369,10 @@ fn Job.source_len(j: Job) -> u64 {
 /// Sends `head` and the job's body as far as the socket takes them. A cached file goes from the
 /// catalog's memory and an open one through `sendfile`, both without a copy.
 fn h1_body(mut r: Rt, mut c: Client, mut j: Job, head: [u8]) needs { sys.Os } {
+    if j.stream is .Some(_) && j.source is .File { .. } {
+        h1_compressed_file(mut r, mut c, mut j, head)
+        return
+    }
     match j.source {
         .None => {
             c.s.send2(head, "")

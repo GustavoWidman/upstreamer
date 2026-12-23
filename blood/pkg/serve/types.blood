@@ -124,8 +124,11 @@ struct Job {
     head_sent: bool,
     /// The connection stays open after this response.
     keep: bool,
-    /// The response body is sent as chunks made here.
-    chunk: bool,
+    /// The body is compressed as it is sent, or would be for the GET of this HEAD: its length is
+    /// not known.
+    encoded: bool,
+    /// The compressor of a body compressed as it is sent, until its last piece is made.
+    stream: Option<encode.Stream>,
     /// The request is in its error route: a failure there answers bare.
     in_error: bool,
     from_files: bool,
@@ -184,7 +187,7 @@ fn Job.new(info: exchange.ConnInfo) -> Job {
     Job {
         x: exchange.Exchange.new(info, 0), gen: 0, client: NONE, keep_alive: false, upgrade: false,
         resp: msg.ResponseHead.new(200), local: true, source: .None, head_sent: false, keep: false,
-        chunk: false, in_error: false, from_files: false, sent: 0, done: false, id: NONE, deadline: 0,
+        encoded: false, stream: .None, in_error: false, from_files: false, sent: 0, done: false, id: NONE, deadline: 0,
         up: NONE, px: Px { to: .Origin(plan.NONE), dial_timeout: 0, header_timeout: .None, tunnel_idle: .None, early_hints: false },
         attempts: upstream.Attempts.new(), req_head: std.bytes.Bytes.new(), req_framing: .None, resp_framing: .None, hash: .None,
         slot: NONE, counted: false, body_read: false, req_done: false, resolving: false, lookup: 0, unresolved: false,
@@ -316,6 +319,7 @@ struct Rt {
     names: Names,
     fx: route.Effects,
     catalog: files.Catalog,
+    encoders: encode.Encoders,
     /// The current generation's slot, and the jobs that run under each slot.
     cur: u32,
     gen_jobs: Vec<u32>,
