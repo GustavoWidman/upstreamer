@@ -212,7 +212,7 @@ fn proxy_attempt(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.O
 /// Records how the attempt ended. True: make another.
 fn proxy_settle(mut r: Rt, mut g: Gen, mut j: Job, ended: upstream.Ended) -> bool needs { sys.Os } {
     let o = j.x.origin ?? plan.NONE
-    let replay = upstream.replayable(j.x.req.method, j.body_read, false)
+    let replay = upstream.replayable(j.x.req.method, j.body_read, j.hints > 0)
     let settled = j.attempts.settle(g.table, mut r.pools, o, ended, replay, r.health_s())
     if settled.ejected_until is .Some(until) {
         observe.log.warn("origin ${g.plan.origins[o.to_u64()].label()}: too many failed attempts in a row, out of rotation for ${until - r.health_s()}s")
@@ -383,7 +383,7 @@ fn attempt_failed(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up, f
         return
     }
     let failure = f
-    let replay = upstream.replayable(j.x.req.method, j.body_read, false)
+    let replay = upstream.replayable(j.x.req.method, j.body_read, j.hints > 0)
     if upstream.redials(f, reused, began, replay) {
         // The origin closed an idle connection: neither a further attempt nor its failure.
         let o = (j.x.origin ?? 0).to_u64()
@@ -530,7 +530,8 @@ fn h1_request_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.
     }
 }
 
-/// Reads the response head. Interim responses are dropped; the final one is answered with.
+/// Reads the response head. Interim responses are dropped, but for the early hints of a step
+/// that passes them on; the final one is answered with.
 fn pump_head(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {
     let limits = h1.Limits { max_head_bytes: r.server.max_head_bytes, max_header_fields: MAX_RESPONSE_FIELDS }
     let reads: u64 = 0
@@ -545,6 +546,7 @@ fn pump_head(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up) needs 
             if parsed is .Head(h) {
                 u.s.rx.consume(h.len)
                 if j.resp.status < 200 && j.resp.status != 101 {
+                    if j.resp.status == 103 && j.px.early_hints { client_hint(mut r, mut g, mut c, mut j) }
                     j.resp.clear(200)
                     continue
                 }

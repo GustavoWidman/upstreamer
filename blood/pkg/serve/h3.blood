@@ -32,6 +32,10 @@ fn h3_left(mut r: Rt, mut c: Client, mut j: Job) -> bool { false }
 
 fn h3_abort(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {}
 
+/// Passes the origin's 103 in `j.resp` on, unless the request has passed on `MAX_HINTS` or its
+/// field section is larger than `max_head_bytes`. False when it did not go.
+fn h3_hint(mut r: Rt, mut c: Client, mut j: Job, max_head_bytes: u32) -> bool { false }
+
 /// What a core keeps for QUIC: its UDP sockets by listener, the connections by their IDs.
 /// A connection is a `Client` whose `s.fd` is -1.
 struct H3Rt {}
