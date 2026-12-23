@@ -630,7 +630,7 @@ fn an_invalid_response_is_answered_502() {
 /// RFC 9110 §15.6.5: an origin that does not take the connection in time is answered 504.
 /// A listener whose accept queue is full drops further connection attempts on Linux, so a
 /// dial to it never completes.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "epitaph"))]
 #[test]
 fn an_origin_that_does_not_take_the_connection_in_time_is_answered_504() {
     use socket2::{Domain, Socket, Type};

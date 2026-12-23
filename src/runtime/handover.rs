@@ -565,7 +565,7 @@ impl Launch {
     /// `None` where a handover is not supported (anything but Linux), or when the running
     /// file cannot be told from another: SIGHUP then always reloads the config.
     pub fn capture() -> Option<Launch> {
-        if !cfg!(target_os = "linux") {
+        if !cfg!(any(target_os = "linux", target_os = "epitaph")) {
             return None;
         }
         let mut args = std::env::args_os();
@@ -602,7 +602,7 @@ pub(crate) use predecessor::{Successor, offer};
 
 /// Without the system calls a handover takes, [`Launch::capture`] finds nothing to hand over
 /// to and no offer is ever made.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "epitaph")))]
 mod predecessor {
     use super::*;
 
@@ -629,7 +629,7 @@ mod predecessor {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "epitaph"))]
 mod predecessor {
     use super::*;
     use std::os::unix::process::CommandExt;
@@ -865,7 +865,7 @@ mod predecessor {
 }
 
 /// Shell scripts that stand in for a successor.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "epitaph")))]
 pub(crate) mod stand_in {
     use super::{FileId, Launch};
 
@@ -1435,7 +1435,7 @@ mod tests {
         assert!(gone.to_string().contains("went away"), "{gone}");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "epitaph"))]
     mod offers {
         use super::*;
         use std::os::unix::fs::PermissionsExt;

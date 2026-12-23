@@ -86,7 +86,7 @@ impl Socket {
             socket2::Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
         sock.set_nonblocking(true)?;
         sock.set_tcp_nodelay(true)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "epitaph"))]
         search_every_port(&sock);
         match sock.connect(&addr.into()) {
             Ok(()) => {}
@@ -359,7 +359,7 @@ async fn drained(fd: &AsyncFd<Fd>) -> io::Result<AsyncFdReadyGuard<'_, Fd>> {
 /// the platform has no such count.
 fn unsent(fd: BorrowedFd<'_>) -> Option<usize> {
     let mut count: libc::c_int = 0;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "epitaph"))]
     // SAFETY: TIOCOUTQ (SIOCOUTQ for a socket) writes one int through the pointer.
     let r = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCOUTQ, &raw mut count) };
     #[cfg(target_vendor = "apple")]
@@ -376,7 +376,7 @@ fn unsent(fd: BorrowedFd<'_>) -> Option<usize> {
             )
         }
     };
-    #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+    #[cfg(not(any(target_os = "linux", target_os = "epitaph", target_vendor = "apple")))]
     let r = {
         let _ = fd;
         -1
@@ -415,7 +415,7 @@ fn sys_writev(fd: RawFd, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
     cvt(unsafe { libc::writev(fd, bufs.as_ptr().cast(), count) })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "epitaph"))]
 fn sys_sendfile(sock: RawFd, file: RawFd, offset: u64, len: usize) -> io::Result<usize> {
     let mut off = offset as libc::off_t;
     // SAFETY: plain syscall on two open descriptors.
@@ -423,7 +423,7 @@ fn sys_sendfile(sock: RawFd, file: RawFd, offset: u64, len: usize) -> io::Result
 }
 
 /// Portable stand-in for development hosts: one pread and one write per call.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "epitaph")))]
 fn sys_sendfile(sock: RawFd, file: RawFd, offset: u64, len: usize) -> io::Result<usize> {
     let mut chunk = [0u8; 16 * 1024];
     let len = len.min(chunk.len());
@@ -1278,7 +1278,7 @@ impl AsyncWrite for Transport {
 /// vain, for half a millisecond of CPU instead of 20 microseconds. A socket with a port range of
 /// its own has both halves searched at once (Linux 6.8), and the range from port 1 is cut to
 /// the system's. An older kernel refuses the option or searches as before.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "epitaph"))]
 fn search_every_port(sock: &socket2::Socket) {
     /// From `linux/in.h`: the lowest port in the low half of a `u32`, the highest in the
     /// other, zero for none.
@@ -1335,7 +1335,7 @@ mod tests {
     }
 
     /// Whether 64 connections `connect` makes to one address leave from odd and even ports.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "epitaph"))]
     fn leaves_from_every_port(connect: impl Fn(SocketAddr) -> u16) -> bool {
         let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = peer.local_addr().unwrap();
@@ -1343,7 +1343,7 @@ mod tests {
         (1..64).contains(&odd)
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "epitaph"))]
     #[test]
     fn a_connection_to_an_origin_leaves_from_an_odd_or_an_even_port() {
         if !leaves_from_every_port(|addr| {

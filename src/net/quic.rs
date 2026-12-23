@@ -40,7 +40,7 @@ use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
 /// Whether a receive that returns fewer datagrams than it had room for has emptied the
 /// socket's queue. True of `recvmmsg`, which quinn-udp calls on Linux; on other systems its
 /// receive may read one datagram however much room it has.
-const SHORT_BATCH_EMPTIES_QUEUE: bool = cfg!(target_os = "linux");
+const SHORT_BATCH_EMPTIES_QUEUE: bool = cfg!(any(target_os = "linux", target_os = "epitaph"));
 
 /// How many datagrams, and receives, the driver goes on for before it turns to the connections,
 /// when there is no end of them.

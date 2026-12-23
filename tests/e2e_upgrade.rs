@@ -4,7 +4,7 @@
 //! happens. A reload is asked for by SIGHUP, or by `upstreamer reload`, which exits with what
 //! came of it.
 
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "epitaph"))]
 
 mod support;
 

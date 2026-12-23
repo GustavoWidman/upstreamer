@@ -65,7 +65,7 @@ fn a_burst_reuses_the_connections_of_the_burst_before() {
     );
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "epitaph"))]
 #[test]
 fn idle_origin_connections_give_their_descriptors_to_clients() {
     const BURST: usize = 100;

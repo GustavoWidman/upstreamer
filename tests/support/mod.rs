@@ -261,7 +261,7 @@ impl Reserved {
 /// connection to such a socket time out instead of refusing it, so there the port is one that
 /// was free a moment ago.
 pub fn closed_addr() -> SocketAddr {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "epitaph"))]
     {
         use socket2::{Domain, Protocol, Socket, Type};
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
@@ -271,7 +271,7 @@ pub fn closed_addr() -> SocketAddr {
         std::mem::forget(socket);
         addr
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "epitaph")))]
     {
         TcpListener::bind("127.0.0.1:0")
             .unwrap()

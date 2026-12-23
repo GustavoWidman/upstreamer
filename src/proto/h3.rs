@@ -757,7 +757,7 @@ mod tests {
             cores.len()
         );
         assert_eq!(per_core.iter().sum::<u64>(), connections);
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "epitaph")) {
             assert!(
                 per_core.iter().all(|&n| n > 0),
                 "the kernel spreads QUIC connections over every core: {per_core:?}"

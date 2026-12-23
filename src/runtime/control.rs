@@ -198,7 +198,7 @@ pub(crate) fn serve(
         }
         if let Some(predecessor) = &mut predecessor {
             let can = handover::Capabilities {
-                tunnels: cfg!(target_os = "linux"),
+                tunnels: cfg!(any(target_os = "linux", target_os = "epitaph")),
             };
             let promoted = match predecessor.ready(can) {
                 Ok(()) => predecessor.promoted().await,
@@ -936,7 +936,7 @@ pub(crate) struct Notifier {
 
 enum NotifyAddr {
     Path(PathBuf),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "epitaph"))]
     Abstract(std::os::unix::net::SocketAddr),
 }
 
@@ -948,7 +948,7 @@ impl Notifier {
         };
         let bytes = value.as_encoded_bytes();
         let addr = match bytes.strip_prefix(b"@") {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "epitaph"))]
             Some(name) => {
                 use std::os::linux::net::SocketAddrExt;
                 match std::os::unix::net::SocketAddr::from_abstract_name(name) {
@@ -985,7 +985,7 @@ impl Notifier {
         };
         let sent = match addr {
             NotifyAddr::Path(path) => sock.send_to(state.as_bytes(), path),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "epitaph"))]
             NotifyAddr::Abstract(addr) => sock.send_to_addr(state.as_bytes(), addr),
         };
         if let Err(e) = sent {
@@ -1004,7 +1004,7 @@ impl Notifier {
         };
         let addr = match addr {
             NotifyAddr::Path(path) => socket2::SockAddr::unix(path),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "epitaph"))]
             NotifyAddr::Abstract(addr) => {
                 use std::os::linux::net::SocketAddrExt;
                 use std::os::unix::ffi::OsStrExt;
@@ -1456,7 +1456,7 @@ mod tests {
         assert!(next.upstreams.epoch != current.upstreams.epoch);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "epitaph"))]
     mod promotion {
         use super::*;
         use crate::runtime::handover::stand_in::{READ, shell};
