@@ -1,0 +1,410 @@
+namespace h3
+
+/// A connection with a GET on stream 0 in the driver's hands.
+priv fn asked() -> Peer {
+    let p = Peer.settled()
+    p.is_holding = true
+    p.send(0, request(GET, b""), .Fin)
+    p.turn()
+    p
+}
+
+/// The bytes written on `stream`.
+fn Peer.written(p: Peer, stream: u64) -> Vec<u8> {
+    let hex = ""
+    for d in p.did {
+        if d.stream == stream && std.text.starts_with(d.what, "wrote ") {
+            let digits: view str = d.what[6..]
+            hex.push(digits)
+        }
+    }
+    unhex(hex)
+}
+
+/// What a client reads in the bytes of an answer: the lines of each field section, the length of
+/// each DATA frame, and with `body` the payloads.
+priv fn read_answer(d: [u8], mut body: std.bytes.Bytes) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < d.len() {
+        let ty = take_varint(d, mut at) ?? 99
+        let len = take_varint(d, mut at) ?? 0
+        if at + len > d.len() {
+            out.push("cut")
+            body.push_bytes(d[at..])
+            return out
+        }
+        let payload = d[at..at + len]
+        if ty == HEADERS { out.push(listed(payload) ?? "undecodable") }
+        else if ty == DATA {
+            out.push("DATA ${len}\n")
+            body.push_bytes(payload)
+        } else { out.push("a frame of type ${ty}\n") }
+        at += len
+    }
+    out
+}
+
+priv fn Peer.answer_on(p: Peer, stream: u64) -> str {
+    let body = std.bytes.Bytes.new()
+    read_answer(p.written(stream), mut body)
+}
+
+test "a response head passes on its end-to-end fields" {
+    let head = msg.ResponseHead.new(404)
+    let fields: Vec<(str, str)> = [
+        ("Content-Type", "text/html"), ("Connection", "close"), ("Keep-Alive", "timeout=5"),
+        ("Transfer-Encoding", "chunked"), ("Content-Length", "10"), ("Set-Cookie", "a=1"),
+        ("Date", "Thu, 10 Dec 2026 21:00:00 GMT"), ("Set-Cookie", "b=2"), ("Server", "x"),
+    ]
+    for f in fields { head.fields.push(f.0, f.1) }
+    head.fields.remove_known(.Server)
+    let p = asked()
+    p.e.send_head(0, head, .None, .None, true)
+    p.turn()
+    assert p.answer_on(0) == ":status: 404\ncontent-type: text/html\nset-cookie: a=1\ndate: Thu, 10 Dec 2026 21:00:00 GMT\nset-cookie: b=2\n"
+    let q = asked()
+    q.e.send_head(0, head, .Some(0), .Some("Fri, 11 Dec 2026 21:00:00 GMT"), true)
+    q.turn()
+    assert q.answer_on(0) == ":status: 404\ncontent-type: text/html\nset-cookie: a=1\nset-cookie: b=2\ncontent-length: 0\ndate: Fri, 11 Dec 2026 21:00:00 GMT\n"
+    assert q.e.is_idle()
+}
+
+/// The length of a HEAD's or a 304's answer is that of a body which does not follow.
+test "a head may declare a length and end the answer" {
+    let p = asked()
+    p.e.send_head(0, msg.ResponseHead.new(304), .Some(18446744073709551615), .None, true)
+    p.turn()
+    assert p.answer_on(0) == ":status: 304\ncontent-length: 18446744073709551615\n"
+    assert std.text.ends_with(p.on(0), "finished")
+}
+
+test "interim responses go ahead of the final one" {
+    let hints = msg.ResponseHead.new(103)
+    hints.fields.push("link", "</a.css>; rel=preload")
+    let p = asked()
+    p.e.send_interim(0, hints)
+    p.turn()
+    assert p.answer_on(0) == ":status: 103\nlink: </a.css>; rel=preload\n"
+    p.e.send_interim(0, hints)
+    p.e.send_head(0, msg.ResponseHead.new(200), .None, .None, false)
+    // None after it.
+    p.e.send_interim(0, hints)
+    assert p.e.send_body(0, "ab", false) == 2 && p.e.send_body(0, "", false) == 0 && p.e.send_body(0, "c", false) == 1
+    assert p.e.send_body(0, "", true) == 0
+    p.turn()
+    assert p.answer_on(0) == ":status: 103\nlink: </a.css>; rel=preload\n:status: 103\nlink: </a.css>; rel=preload\n:status: 200\nDATA 2\nDATA 1\n"
+    assert std.text.ends_with(p.on(0), "finished")
+}
+
+/// SETTINGS_MAX_FIELD_SECTION_SIZE (RFC 9114 section 4.2.2) of 100: `:status` counts 42.
+test "a section larger than the client takes is not sent" {
+    let hints = msg.ResponseHead.new(103)
+    hints.fields.push("link", Vec.filled(60, 0x61u8))
+    for spare in [23u64, 24] {
+        let p = Peer.new()
+        p.is_holding = true
+        p.send(2, unhex("0004 03 064064"), .Open)
+        p.send(0, request(GET, b""), .Fin)
+        p.turn()
+        p.e.send_interim(0, hints)
+        p.turn()
+        assert p.on(0) == ""
+        let head = msg.ResponseHead.new(200)
+        head.fields.push("abc", Vec.filled(spare, 0x61u8))
+        p.e.send_head(0, head, .None, .None, true)
+        p.turn()
+        if spare == 23 { assert std.text.ends_with(p.on(0), "finished") && p.dropped == 0 }
+        else { assert p.on(0) == "reset 102" && p.dropped == 1 }
+        assert p.e.is_idle()
+    }
+}
+
+/// A body of a declared length has its one DATA frame open already, so one of another length
+/// cannot be completed.
+test "a body of another length than promised resets the stream" {
+    for sent in ["ab", "abcd"] {
+        let p = asked()
+        p.e.send_head(0, msg.ResponseHead.new(200), .Some(3), .None, false)
+        assert p.e.send_body(0, sent, true) == sent.len()
+        p.turn()
+        assert std.text.ends_with(p.on(0), "reset 102") && p.dropped == 1 && p.e.is_idle()
+    }
+    // One that is there ahead of its head.
+    let p = asked()
+    assert p.e.send_body(0, "ab", true) == 2
+    p.turn()
+    assert p.on(0) == "reset 102" && p.dropped == 1
+    let q = asked()
+    q.e.reset(0, .InternalError)
+    q.e.reset(0, .InternalError)
+    q.turn()
+    assert q.on(0) == "reset 102" && q.dropped == 0 && q.e.is_idle()
+}
+
+priv fn pattern(n: u64) -> Vec<u8> { [(i * 31 % 251).to_u8() for i in 0..n] }
+
+/// Sends `body` as far as there is room, from `at` on.
+priv fn Peer.pour(mut p: Peer, stream: u64, body: [u8], mut at: u64) {
+    while at < body.len() {
+        let n = p.e.send_body(stream, body[at..], true)
+        at += n
+        if n == 0 { return }
+    }
+}
+
+/// QUIC takes `step` more bytes at a time. The engine holds a bounded part of the body, and
+/// `Room` says when to go on.
+test "a body waits for the client's credit" {
+    let body = pattern(300_000)
+    for length in [Option<u64>.None, .Some(300_000)] {
+        for step in [8u64, 7001, 40_000, 1_000_000] {
+            // Eight bytes at a time would take long for all of it.
+            let sent = if step == 8 { 500 } else { 300_000 }
+            let p = asked()
+            p.credit = 0
+            p.e.send_head(0, msg.ResponseHead.new(200), if length is .Some(_) { .Some(sent) } else { .None }, .None, false)
+            let at: u64 = 0
+            p.pour(0, body[0..sent], mut at)
+            assert at <= OUT_HIGH && at >= min(sent, OUT_HIGH - 64)
+            p.turn()
+            let rounds: u64 = 0
+            while !p.e.is_idle() {
+                p.grant(p.credit + step)
+                while p.e.next_op() is .Some(op) { p.perform(op) }
+                while p.e.next_event() is .Some(event) {
+                    assert event is .Room(_)
+                    p.pour(0, body[0..sent], mut at)
+                }
+                assert p.e.output(0).len() <= OUT_HIGH + 64
+                for slot in p.e.streams { assert slot.out.cap() <= 65_536 }
+                rounds += 1
+                assert rounds < 1000
+            }
+            assert at == sent
+            let got = std.bytes.Bytes.new()
+            let frames = read_answer(p.written(0), mut got)
+            assert std.bytes.eq(got, body[0..sent])
+            if length is .Some(_) { assert frames == ":status: 200\ncontent-length: ${sent}\nDATA ${sent}\n" }
+            assert std.text.ends_with(p.on(0), "finished")
+        }
+    }
+}
+
+test "a driver appends a body to the output itself" {
+    let body = pattern(200_000)
+    for length in [Option<u64>.None, .Some(200_000)] {
+        let p = asked()
+        assert p.e.begin_data(0) == 0
+        p.e.send_head(0, msg.ResponseHead.new(200), length, .None, false)
+        // A frame of nothing is no frame.
+        assert p.e.begin_data(0) > 0
+        p.e.end_data(0, false)
+        let at: u64 = 0
+        while at < 200_000 {
+            let n = min(min(p.e.begin_data(0), 17_000), 200_000 - at)
+            if n == 0 {
+                p.turn()
+                continue
+            }
+            p.e.out.push_bytes(body[at..at + n])
+            at += n
+            p.e.end_data(0, at == 200_000)
+        }
+        p.turn()
+        let got = std.bytes.Bytes.new()
+        let frames = read_answer(p.written(0), mut got)
+        assert std.bytes.eq(got, body)
+        if length is .Some(_) { assert frames == ":status: 200\ncontent-length: 200000\nDATA 200000\n" }
+        assert std.text.ends_with(p.on(0), "finished") && p.e.is_idle()
+    }
+    // More than the frame may carry, and the stream reset with a frame open.
+    let p = asked()
+    p.e.send_head(0, msg.ResponseHead.new(200), .Some(3), .None, false)
+    assert p.e.begin_data(0) == 3
+    p.e.out.push_bytes("abcd")
+    p.e.end_data(0, true)
+    p.turn()
+    assert std.text.ends_with(p.on(0), "reset 102") && p.dropped == 1
+    let q = asked()
+    q.e.send_head(0, msg.ResponseHead.new(200), .None, .None, false)
+    assert q.e.begin_data(0) > 0
+    q.e.out.push_bytes("abcd")
+    q.e.reset(0, .InternalError)
+    q.e.end_data(0, true)
+    q.turn()
+    assert q.on(0) == "reset 102" && q.e.is_idle()
+}
+
+/// A client that takes nothing of an answer for the keep-alive time loses it. One that takes a
+/// little now and then does not.
+test "an answer nobody takes is reset" {
+    let p = asked()
+    p.credit = 0
+    p.e.send_head(0, msg.ResponseHead.new(200), .Some(3), .None, false)
+    assert p.e.send_body(0, "abc", false) == 3
+    p.turn()
+    assert p.e.deadline() == .Some(KEEP_ALIVE)
+    p.now = KEEP_ALIVE - 1
+    p.e.expire(p.now)
+    p.grant(4)
+    p.turn()
+    assert p.e.deadline() == .Some(KEEP_ALIVE - 1 + KEEP_ALIVE)
+    p.settle()
+    assert std.text.ends_with(p.on(0), "reset 102") && p.dropped == 1
+    assert p.now == KEEP_ALIVE - 1 + KEEP_ALIVE && p.e.is_idle()
+    // Once all of it is taken nothing is timed: the origin may be slow.
+    let q = asked()
+    q.e.send_head(0, msg.ResponseHead.new(200), .None, .None, false)
+    q.turn()
+    assert q.e.deadline() is .None
+}
+
+/// The answer may be complete before the request is: the client is asked to send no more, and what
+/// it had sent already is not looked at.
+test "an answer ahead of the request's end stops the request" {
+    let p = Peer.settled()
+    p.is_holding = true
+    p.send(0, join(request(POST, b""), frame(DATA, "hello")), .Open)
+    p.turn()
+    assert p.run == 1 && !p.e.is_body_read(0)
+    p.e.send_head(0, msg.ResponseHead.new(413), .Some(0), .None, true)
+    p.turn()
+    assert std.text.starts_with(p.on(0), "stopped 100 wrote ")
+    assert p.answer_on(0) == ":status: 413\ncontent-length: 0\n" && p.e.is_idle()
+}
+
+/// A body the driver does not read stops the reads of its stream, and of no other.
+test "a body nobody reads is held to a bound" {
+    let body = pattern(500_000)
+    let p = Peer.settled()
+    p.is_holding = true
+    p.send(0, join(request(POST, b""), frame(DATA, body)), .Fin)
+    while p.e.next_op() is .Some(op) { p.perform(op) }
+    let event = p.e.next_event()
+    assert event == .Some(.Request { stream: 0, end: false, length: .None, refused: .None })
+    assert p.sent[1].at <= BODY_HIGH + 64
+    p.send(4, request(GET, b""), .Fin)
+    while p.e.next_op() is .Some(op) { p.perform(op) }
+    let got = std.bytes.Bytes.new()
+    let is_ended = false
+    let is_other_told = false
+    while p.e.next_event() is .Some(event) {
+        match event {
+            .Request { stream, .. } => {
+                assert stream == 4
+                is_other_told = true
+            }
+            .Body { stream, end } => {
+                assert stream == 0 && !is_ended
+                is_ended = end
+                while p.e.read_body(0, mut got, 1000) > 0 {
+                    while p.e.next_op() is .Some(op) { p.perform(op) }
+                    for slot in p.e.streams { assert slot.body.cap() <= 65_536 }
+                }
+            }
+            _ => { assert false }
+        }
+    }
+    assert is_ended && is_other_told && p.e.is_body_read(0)
+    assert std.bytes.eq(got, body)
+}
+
+test "a request and its answer allocate nothing once buffers have grown" {
+    let get = request(GET, line("x-request-id", "0123456789abcdef"))
+    let post = join(request(POST, unhex("54053230303030")), frame(DATA, pattern(20_000)))
+    let head = msg.ResponseHead.new(200)
+    head.fields.push("content-type", "text/html")
+    head.fields.push("etag", "\"v1\"")
+    let hints = msg.ResponseHead.new(103)
+    hints.fields.push("link", "</a.css>; rel=preload")
+    let page = pattern(100_000)
+    let settings = unhex("000400")
+    let e = Engine.new(TEST_CONFIG, 0)
+    let taken = msg.RequestHead.new()
+    let body = std.bytes.Bytes.new()
+    e.receive(2, settings, false, 0)?
+    let own: u64 = 3
+    let before: u64 = 0
+    let answered: u64 = 0
+    let wrote: u64 = 0
+    for round in 0..1500u64 {
+        if round == 500 {
+            before = std.perf.heap_allocs()
+            answered = 0
+        }
+        e.set_now(round)
+        // Three requests at once, one with a body, each read in parts.
+        let first = round * 12
+        let at = [0u64, 0, 0]
+        let sent = [0u64, 0, 0]
+        for k in 0..3u64 { e.readable(first + 4 * k) }
+        let is_busy = true
+        while is_busy {
+            is_busy = false
+            while e.next_op() is .Some(op) {
+                is_busy = true
+                match op {
+                    .Open => {
+                        e.opened(.Some(own))
+                        own += 4
+                    }
+                    .Read { stream, max } => {
+                        if stream == 2 {
+                            e.receive(2, b"", false, round)?
+                            continue
+                        }
+                        let k = (stream - first) / 4
+                        let d: [u8] = if k == 2 { post } else { get }
+                        let n = min(min(max, 9000), d.len() - at[k])
+                        let from = at[k]
+                        at[k] += n
+                        e.receive(stream, d[from..from + n], n == 0, round)?
+                    }
+                    .Write(stream) => {
+                        let n = min(e.output(stream).len(), 12_000)
+                        wrote += n
+                        e.wrote(stream, n)
+                        e.writable(stream)
+                    }
+                    .Finish(_) | .Stop { .. } => {}
+                    .Reset { .. } | .Close(_) => { assert false }
+                }
+            }
+            while e.next_event() is .Some(event) {
+                is_busy = true
+                match event {
+                    .Request { stream, end, .. } => {
+                        e.take_head(stream, mut taken)
+                        if !end { continue }
+                        e.send_interim(stream, hints)
+                        e.send_head(stream, head, .Some(100_000), .Some("Sun, 06 Nov 1994 08:49:37 GMT"), false)
+                        sent[(stream - first) / 4] = e.send_body(stream, page, true)
+                        answered += 1
+                    }
+                    .Body { stream, end } => {
+                        while e.read_body(stream, mut body, 0xffff) > 0 {}
+                        if end {
+                            assert body.len() == 20_000
+                            body.clear()
+                            e.send_head(stream, head, .None, .None, false)
+                            assert e.begin_data(stream) >= 3
+                            e.out.push_bytes("abc")
+                            e.end_data(stream, true)
+                            answered += 1
+                        }
+                    }
+                    .Room(stream) => {
+                        let k = (stream - first) / 4
+                        sent[k] += e.send_body(stream, page[sent[k]..], true)
+                    }
+                    .Reset(_) => { assert false }
+                }
+            }
+        }
+        assert e.is_idle()
+    }
+    let after = std.perf.heap_allocs()
+    assert answered == 3000 && wrote > 200_000 * 1500
+    assert after - before == 0
+}

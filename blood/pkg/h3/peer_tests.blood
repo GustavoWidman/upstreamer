@@ -170,7 +170,7 @@ priv fn Peer.read(mut p: Peer, stream: u64, max: u64) {
     p.e.receive(stream, b"", false, p.now) catch { _ => {} }
 }
 
-priv fn Peer.perform(mut p: Peer, op: Op) {
+fn Peer.perform(mut p: Peer, op: Op) {
     match op {
         .Open => {
             if p.uni_credit == 0 { return p.e.opened(.None) }

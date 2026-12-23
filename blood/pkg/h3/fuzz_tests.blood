@@ -1,0 +1,165 @@
+namespace h3
+
+const FRAME_TYPES: [u64; 12] = [DATA, DATA, DATA, HEADERS, HEADERS, 0x21, 0x40, 0x0a, SETTINGS, GOAWAY, CANCEL_PUSH, MAX_PUSH_ID]
+
+priv fn noise(mut r: Rng, most: u64) -> Vec<u8> {
+    let d: Vec<u8> = []
+    for _ in 0..r.below(most) { d.push(r.below(256).to_u8()) }
+    d
+}
+
+/// Bytes a client might send on a request stream: a request, frames after it or before it, and
+/// often a few of them changed or cut off.
+priv fn stream_of(mut r: Rng) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if r.below(8) > 0 {
+        let more: Vec<u8> = match r.below(5) {
+            0 => unhex("540135"),
+            1 => line("x-anything", noise(mut r, 40)),
+            2 => noise(mut r, 12),
+            _ => line("x-token", "abc"),
+        }
+        out.push_bytes(request(if r.below(3) == 0 { GET } else { POST }, more))
+    }
+    for _ in 0..r.below(4) {
+        let ty = FRAME_TYPES[if r.below(4) == 0 { r.below(12) } else { r.below(8) }]
+        if ty == HEADERS { out.push_bytes(frame(ty, join([0u8, 0], line("x-summed", "1")))) }
+        else if r.below(3) == 0 { out.push_bytes(frame(ty, "hello")) }
+        else { out.push_bytes(frame(ty, noise(mut r, 90))) }
+    }
+    let d = out.into_vec()
+    if d.len() > 0 && r.below(3) == 0 {
+        for _ in 0..1 + r.below(3) { d[r.below(d.len())] = r.below(256).to_u8() }
+    }
+    if r.below(5) == 0 { d.truncate(r.below(d.len() + 1)) }
+    d
+}
+
+/// What became of the connection, or of its first stream: a STOP_SENDING aside, which depends on
+/// whether the end of the stream came along with the bytes before it.
+priv fn outcome(d: [u8], stream: u64, end: End, read_max: u64) -> str {
+    let p = if stream == 2 { Peer.new() } else { Peer.settled() }
+    p.read_max = read_max
+    p.send(stream, d, end)
+    if stream != 0 { p.send(0, request(GET, b""), .Fin) }
+    p.settle()
+    if p.closed is .Some(code) { return "closed ${code}" }
+    let out = "refused ${p.refused}"
+    for did in p.did {
+        if did.stream != 0 || std.text.starts_with(did.what, "stopped") { continue }
+        out.push(" ")
+        out.push(did.what)
+    }
+    out
+}
+
+test "reads of any size give the same outcome" (seed: u64) {
+    let r = Rng.new(seed)
+    let closed: u64 = 0
+    let answered: u64 = 0
+    for _ in 0..400 {
+        let stream = [0u64, 0, 0, 2, 6][r.below(5)]
+        let d = if stream == 0 { stream_of(mut r) } else if stream == 2 {
+            let head: Vec<u8> = unhex("000400")
+            join(head, frame(FRAME_TYPES[r.below(12)], noise(mut r, 4)))
+        } else {
+            let ty = [r.below(5).to_u8()]
+            join(ty, noise(mut r, 12))
+        }
+        let end: End = if r.below(4) == 0 { .Open } else if r.below(6) == 0 { .Reset } else { .Fin }
+        let whole = outcome(d, stream, end, 1_000_000)
+        for read_max in [1u64, 2 + r.below(20)] {
+            // A reset may overtake the bytes before it, so how much of them was seen is chance.
+            if end == .Reset { outcome(d, stream, end, read_max); continue }
+            assert "${std.enc.hex_str(d)}: ${outcome(d, stream, end, read_max)}" == "${std.enc.hex_str(d)}: ${whole}"
+        }
+        if std.text.starts_with(whole, "closed") { closed += 1 } else if std.text.ends_with(whole, "finished") { answered += 1 }
+    }
+    // Both kinds come up, so neither is untested.
+    assert closed > 40 && answered > 40
+}
+
+/// Every call a driver can make, in any order, on streams it knows and streams it does not.
+test "no order of calls traps" (seed: u64) {
+    let r = Rng.new(seed)
+    let hints = msg.ResponseHead.new(103)
+    let page = Vec.filled(70_000, 0x61u8)
+    let scratch = std.bytes.Bytes.new()
+    for _ in 0..60 {
+        let p = if r.below(4) == 0 { Peer.new() } else { Peer.settled() }
+        p.is_holding = true
+        p.read_max = 1 + r.below(200)
+        p.uni_credit = r.below(6)
+        p.credit = r.below(300)
+        for _ in 0..120 {
+            let stream = r.below(12)
+            if r.below(2) == 0 { stream = stream / 4 * 4 }
+            match r.below(24) {
+                0 | 1 | 2 | 3 => {
+                    let d = if stream & 3 == 2 { noise(mut r, 8) } else { stream_of(mut r) }
+                    let end: End = if r.below(3) == 0 { .Fin } else if r.below(9) == 0 { .Reset } else { .Open }
+                    if stream & 1 == 0 { p.send(stream, d, end) }
+                }
+                4 => p.e.readable(stream),
+                5 => p.e.receive(stream, noise(mut r, 30), r.below(4) == 0, p.now) catch { _ => p.work.clear() },
+                6 => if r.below(4) == 0 { p.e.peer_reset(stream) catch { _ => p.work.clear() } },
+                7 => p.e.peer_stopped(stream),
+                8 => p.grant(p.credit + r.below(3000)),
+                9 => p.e.wrote(stream, r.below(100)),
+                10 => p.e.send_interim(stream, hints),
+                11 | 12 => {
+                    let length: Option<u64> = if r.below(2) == 0 { .Some(r.below(2000)) } else { .None }
+                    p.e.send_head(stream, msg.ResponseHead.new(200), length, .None, r.below(4) == 0)
+                }
+                13 | 14 => {
+                    let n = r.below(if r.below(4) == 0 { 70_000 } else { 900 })
+                    assert p.e.send_body(stream, page[0..n], r.below(3) == 0) <= n
+                }
+                15 => {
+                    let n = p.e.begin_data(stream)
+                    p.e.out.push_bytes(page[0..min(n, r.below(3000))])
+                    p.e.end_data(stream, r.below(3) == 0)
+                }
+                16 => p.e.reset(stream, .InternalError),
+                17 => if r.below(6) == 0 { p.e.go_away(p.now) },
+                18 => {
+                    p.now += r.below(2500)
+                    p.e.expire(p.now)
+                }
+                19 => p.e.trim(),
+                20 => {
+                    scratch.clear()
+                    let n = p.e.read_body(stream, mut scratch, r.below(50))
+                    assert n == scratch.len()
+                }
+                21 => p.e.take_head(stream, mut p.head),
+                _ => p.steps(r.below(8)),
+            }
+            if p.e.is_idle() { assert p.e.in_progress() == 0 }
+        }
+        // Whatever happened, the connection comes to an end: every timer runs out.
+        p.steps(1_000_000)
+        p.work.clear()
+        p.uni_credit = 100
+        p.grant(1_000_000_000)
+        for stream in [0u64, 4, 8] { p.e.reset(stream, .InternalError) }
+        p.e.go_away(p.now)
+        p.steps(1_000_000)
+        while p.e.deadline() is .Some(at) {
+            p.now = if at > p.now { at } else { p.now }
+            p.e.expire(p.now)
+            p.steps(1_000_000)
+        }
+    }
+}
+
+/// Carries out up to `most` operations and events, dropping what the driver is told.
+priv fn Peer.steps(mut p: Peer, most: u64) {
+    p.e.set_now(p.now)
+    for _ in 0..most {
+        if p.e.next_op() is .Some(op) {
+            if op is .Close(_) { p.closed = .None }
+            p.perform(op)
+        } else if p.e.next_event() is .None { return }
+    }
+}
