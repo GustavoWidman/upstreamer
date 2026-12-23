@@ -230,6 +230,50 @@ test "a body goes out only as the client's windows open" {
     }
 }
 
+test "what several origins answer in one turn waits for the end of the turn" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'proxy':'${url(o)}'}]")?
+        let c = w.h2()
+        let q = std.bytes.Bytes.new()
+        h2_ask(mut q, 1, "GET", "/a", true)
+        h2_ask(mut q, 3, "GET", "/b", true)
+        w.h2_send(mut c, q)
+        let a = w.accepted(o)
+        let b = w.accepted(o)
+        let until = patience()
+        while !(a.has("\r\n\r\n") && b.has("\r\n\r\n")) && std.perf.now_ns() < until {
+            w.step()
+            a.read(65536)
+            b.read(65536)
+        }
+        w.h2_settle(mut c)
+        c.forget()
+        let _ = a.send(std.bytes.of_str(OK_5))
+        let _ = b.send(std.bytes.of_str(OK_5))
+        // Each job runs as an event of its connection would have it.
+        while w.k.rt.jobs.live > 0 && std.perf.now_ns() < until {
+            for i in 0..w.k.rt.ups.items.len() {
+                dispatch(mut w.k, token(KIND_UP, w.k.rt.ups.gens[i], i.to_u32()), READABLE)
+            }
+        }
+        assert w.k.rt.jobs.live == 0
+        assert w.k.rt.owed.len() == 1
+        c.read(1048576)
+        assert c.got.len() == 0
+        w.step()
+        assert w.k.rt.owed.len() == 0
+        assert w.h2_until_ended(mut c, 1) && w.h2_until_ended(mut c, 3)
+        assert c.body(1) == "hello" && c.body(3) == "hello"
+        a.close()
+        b.close()
+        c.close()
+        assert w.until_quiet()
+        sys.close(o)
+        w.end()
+    }
+}
+
 test "a connection without streams is told to go after the keep-alive, and one with a stream stays" {
     provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
         let o = origin()

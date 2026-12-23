@@ -671,6 +671,10 @@ Backpressure is a rule at both ends: a source is read only while the sink has ro
 output buffer for HTTP/1.1, flow control windows for HTTP/2 and HTTP/3), and a sink that gets
 room again puts its job on the ready queue. No body is ever held whole.
 
+A job of an HTTP/2 connection that its origin moves adds to the connection's output and leaves the
+write to the end of the loop's turn (`Rt.owe_run`), so what many origins answered in one turn goes
+out in one write. Output past the engine's high mark is written at once.
+
 Timers are one wheel of connection and job deadlines, checked once per turn of the loop. The
 clock is read once per turn, but for the times of an observed request, which often begins and ends
 in one turn: observe.blood reads the clock for each.

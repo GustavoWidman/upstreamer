@@ -14,7 +14,7 @@ fn Rt.new(index: u16, cores: u16, move poll: sys.Poller) -> Rt {
     Rt {
         index, poll: move poll, now_ns: a, now_s: 0, date: std.bytes.Bytes.with_capacity(32), next_tick: 0,
         ticked: false, seed: b, rng: Rng.new([0; 32]), tickets: UpTickets.new(), wall_offset: 0, cores, probing: Probing.new(index, cores, b), h3: H3Rt.new(), obs: ObsRt.new(), closed: [], pools: upstream.Pools.new(), closing: [], names: Names.new(),
-        timers: Timers.new(), ready: [], ready_spare: [],
+        timers: Timers.new(), ready: [], ready_spare: [], owed: [],
         clients: Slab.new(), jobs: Slab.new(), ups: Slab.new(), listeners: [],
         spare_bufs: [], spare_jobs: [], out: std.bytes.Bytes.with_capacity(4096),
         fx: route.Effects.new(), catalog: files.Catalog.new(std.crypto.SipKey.from_bytes(seed)), encoders: encode.Encoders.new(),
@@ -53,6 +53,26 @@ fn Rt.wake_client(mut r: Rt, ci: u32) {
     if r.clients.flags[at] & QUEUED != 0 { return }
     r.clients.flags[at] |= QUEUED
     r.ready.push(token(KIND_CLIENT, r.clients.gens[at], ci))
+}
+
+/// Has a client run at the end of this turn of the loop, unless it runs before.
+fn Rt.owe_run(mut r: Rt, ci: u32) {
+    let at = ci.to_u64()
+    if r.clients.flags[at] & OWED != 0 { return }
+    r.clients.flags[at] |= OWED
+    r.owed.push(token(KIND_CLIENT, r.clients.gens[at], ci))
+}
+
+/// Runs the clients that are owed a run. One that ran meanwhile has lost the flag.
+fn run_owed(mut k: Core) needs { sys.Os } {
+    let at: u64 = 0
+    while at < k.rt.owed.len() {
+        let t = k.rt.owed[at]
+        at += 1
+        let i = token_index(t)
+        if k.rt.clients.is_current(i, token_gen(t)) && k.rt.clients.flags[i.to_u64()] & OWED != 0 { run_client(mut k, i) }
+    }
+    k.rt.owed.clear()
 }
 
 fn report(reports: std.sync.Channel<FromCore>, m: FromCore) {
@@ -386,6 +406,7 @@ fn turn(mut k: Core, inbox: Mailbox, reports: std.sync.Channel<FromCore>, questi
         read_answers(mut k)
         h3_mail(mut k)
     }
+    run_owed(mut k)
     while k.rt.names.asks.len() > 0 {
         let a = k.rt.names.asks.pop() ?? break
         k.lookups.ask(questions, a.id, a.host, a.port)

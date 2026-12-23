@@ -23,6 +23,8 @@ fn ms(n: u64) -> u64 { n * 1_000_000 }
 
 /// A slot is queued on the ready list.
 const QUEUED: u8 = 16
+/// A client runs at the end of the loop's turn.
+const OWED: u8 = 32
 
 /// What a client connection is doing.
 @derive(Copy, Eq)
@@ -319,6 +321,9 @@ struct Rt {
     /// Tokens to run before the next wait.
     ready: Vec<u64>,
     ready_spare: Vec<u64>,
+    /// Tokens of clients to run once at the end of this turn of the loop, after what adds to
+    /// their output.
+    owed: Vec<u64>,
     clients: Slab<Client>,
     jobs: Slab<Job>,
     ups: Slab<Up>,

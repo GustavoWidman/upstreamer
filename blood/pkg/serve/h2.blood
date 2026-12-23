@@ -77,14 +77,20 @@ fn h2_run(mut k: Core, ci: u32, move c: Client) needs { sys.Os } {
 
 /// The token of job `ji` of connection `ci` ran: its origin has bytes or room, its name was
 /// looked up, or a deadline of its attempt or of its request body passed.
+///
+/// What the job adds to the output is written by the connection's own run, at the end of the
+/// loop's turn: the responses that many origins gave in one turn leave in one write. Output past
+/// its high mark is written at once, as streams get no more room before it is.
 fn h2_run_job(mut k: Core, ci: u32, ji: u32) needs { sys.Os } {
     let c = match k.rt.clients.take(ci) { .Some(c) => c, .None => return }
+    let waits = false
     if c.h2.e.len() > 0 {
         // The engine dates what the job does, a stream's end among it, by its own clock.
         c.h2.e[0].set_now(k.rt.now_ms())
         h2_job(mut k, mut c, ji)
+        waits = !c.s.dead && !c.h2.e[0].is_congested()
     }
-    h2_turn(mut k, ci, mut c)
+    if waits { k.rt.owe_run(ci) } else { h2_turn(mut k, ci, mut c) }
     k.rt.settle_client(ci, move c)
 }
 
