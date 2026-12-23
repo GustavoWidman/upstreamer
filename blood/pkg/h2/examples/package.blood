@@ -1,0 +1,7 @@
+Package {
+    name: "h2_serve"
+    version: "0.1.0"
+    entry: "h2_serve.main"
+    deps: [Dep { name: "h2" }, Dep { name: "msg" }, Dep { name: "sys", allow_ffi: true }]
+    ffi: Ffi { symbols: [] }
+}

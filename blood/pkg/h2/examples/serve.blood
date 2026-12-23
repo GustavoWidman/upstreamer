@@ -1,0 +1,291 @@
+/// A cleartext HTTP/2 server over the engine, for clients and conformance suites that the unit
+/// tests cannot stand in for: `h2_serve PORT [MAX_STREAMS]` on 127.0.0.1.
+///
+/// `/bytes/N` answers N bytes, `/echo` the request body as it arrives, `/count` its length,
+/// `/hints` sends a 103 first, `/drain` starts a graceful shutdown of its connection, and every
+/// other path answers `hello`.
+///
+/// In a workspace whose members are copies of `h2`, the packages it uses, `sys` and this folder:
+/// `blood build h2_serve.main --release -o h2_serve`
+namespace h2_serve
+
+/// One request being answered.
+struct Work {
+    stream: u64,
+    body: Body,
+    /// `Fill`: bytes left to send. `Count`: bytes received.
+    n: u64,
+    /// `Echo` and `Text`: bytes the engine had no room for.
+    held: std.bytes.Bytes,
+}
+
+/// What an answer is made of.
+@derive(Copy, Eq)
+enum Body { Fill, Echo, Count, Text }
+
+struct Conn {
+    /// Negative while the slot is free.
+    fd: i32,
+    engine: h2.Engine,
+    rx: std.bytes.Bytes,
+    /// The socket may hold bytes that were not read, and may take bytes.
+    is_readable: bool,
+    is_writable: bool,
+    /// When output that the client does not take started to wait.
+    blocked_at: Option<u64>,
+    /// When everything was said. The client's last bytes are then read and dropped for a while:
+    /// a close with input unread resets the connection, which can discard the GOAWAY on its way.
+    ended_at: Option<u64>,
+    work: Vec<Work>,
+    head: msg.RequestHead,
+    answer: msg.ResponseHead,
+}
+
+const READ: u64 = 65_536
+const KEEP_ALIVE_MS: u64 = 60_000
+const LINGER_MS: u64 = 1000
+const LISTENER: u64 = 0xffff_ffff
+const FILL: [u8; 16_384] = ['x'; 16_384]
+
+/// The number at the end of `/bytes/N`.
+fn size_of(path: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 7..path.len() {
+        let c = path[i]
+        if c < '0' || c > '9' || n > 1 << 40 { return 0 }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+fn Conn.start(mut c: Conn, stream: u64, end: bool, refused: Option<u16>, now: u64) {
+    c.engine.take_head(stream, mut c.head)
+    c.answer.clear(refused ?? 200)
+    c.answer.fields.push("content-type", "text/plain")
+    c.answer.fields.push("server", "h2_serve")
+    let date: [u8] = b"Sun, 06 Nov 1994 08:49:37 GMT"
+    let path = c.head.path()
+    if refused is .None && std.bytes.eq(path, "/echo") && !end {
+        c.engine.send_head(stream, c.answer, .None, .Some(date), false)
+        c.work.push(Work { stream, body: .Echo, n: 0, held: std.bytes.Bytes.new() })
+        return
+    }
+    if refused is .None && std.bytes.eq(path, "/count") && !end {
+        c.work.push(Work { stream, body: .Count, n: 0, held: std.bytes.Bytes.new() })
+        return
+    }
+    if std.bytes.eq(path, "/hints") {
+        let hints = msg.ResponseHead.new(103)
+        hints.fields.push("link", "</a.css>; rel=preload")
+        c.engine.send_interim(stream, hints)
+    }
+    if std.bytes.eq(path, "/drain") { c.engine.go_away(now) }
+    if path.len() > 7 && std.bytes.eq(path[0..7], "/bytes/") {
+        let left = size_of(path)
+        let is_empty = left == 0 || c.head.method == .Head
+        c.engine.send_head(stream, c.answer, .Some(left), .Some(date), is_empty)
+        if is_empty { return }
+        c.work.push(Work { stream, body: .Fill, n: left, held: std.bytes.Bytes.new() })
+        c.resume(stream)
+        return
+    }
+    c.engine.send_head(stream, c.answer, .Some(6), .Some(date), c.head.method == .Head)
+    if c.head.method == .Head { return }
+    let held = std.bytes.Bytes.new()
+    held.push_str("hello\n")
+    c.work.push(Work { stream, body: .Text, n: 0, held })
+    c.resume(stream)
+}
+
+/// Sends what is held, which ends the answer. True once all of it went.
+fn Conn.send_text(mut c: Conn, i: u64) -> bool {
+    let took = c.engine.send_body(c.work[i].stream, c.work[i].held, true)
+    c.work[i].held.consume(took)
+    c.work[i].held.len() == 0
+}
+
+/// Goes on with the answer of a stream as far as there is something to do.
+fn Conn.resume(mut c: Conn, stream: u64) {
+    let i: u64 = 0
+    while i < c.work.len() && c.work[i].stream != stream { i += 1 }
+    if i == c.work.len() { return }
+    let is_done = match c.work[i].body {
+        .Fill => {
+            while c.work[i].n > 0 {
+                let n = if c.work[i].n < 16_384 { c.work[i].n } else { 16_384 }
+                let took = c.engine.send_body(stream, FILL[0..n], n == c.work[i].n)
+                c.work[i].n -= took
+                if took < n { break }
+            }
+            c.work[i].n == 0
+        }
+        .Echo => {
+            let is_done = false
+            while !is_done {
+                let is_empty = c.work[i].held.len() == 0
+                if is_empty && c.engine.read_body(stream, mut c.work[i].held, 16_384) == 0 {
+                    is_done = c.engine.is_body_read(stream)
+                    if is_done { let _ = c.engine.send_body(stream, b"", true) }
+                    break
+                }
+                let took = c.engine.send_body(stream, c.work[i].held, false)
+                c.work[i].held.consume(took)
+                if c.work[i].held.len() > 0 { break }
+            }
+            is_done
+        }
+        .Count => {
+            while true {
+                c.work[i].held.clear()
+                let n = c.engine.read_body(stream, mut c.work[i].held, READ)
+                if n == 0 { break }
+                c.work[i].n += n
+            }
+            let is_done = c.engine.is_body_read(stream)
+            if !is_done { return }
+            let text = "${c.work[i].n}\n"
+            c.answer.clear(200)
+            c.engine.send_head(stream, c.answer, .Some(text.len()), .None, false)
+            c.work[i].held.push_str(text)
+            c.work[i].body = .Text
+            c.send_text(i)
+        }
+        .Text => c.send_text(i),
+    }
+    if is_done { c.work.retain { w => w.stream != stream } }
+}
+
+/// Drops what the client still sends. False once it has closed its side.
+fn Conn.linger(mut c: Conn) -> bool needs { sys.Os } {
+    while true {
+        c.rx.clear()
+        let n = try { sys.read(c.fd, mut c.rx, READ)? } catch { e => return sys.would_block(e) }
+        if n == 0 { return false }
+    }
+    true
+}
+
+/// Does everything a connection can do at this moment. False once it is over.
+fn Conn.turn(mut c: Conn, now: u64) -> bool needs { sys.Os } {
+    if c.ended_at is .Some(_) { return c.linger() }
+    c.engine.set_now(now)
+    let is_moving = true
+    while is_moving {
+        is_moving = false
+        if c.is_readable && !c.engine.is_congested() {
+            let n = try { sys.read(c.fd, mut c.rx, READ)? } catch { e => {
+                if !sys.would_block(e) { return false }
+                c.is_readable = false
+                READ
+            } }
+            if n == 0 { return false }
+            if c.is_readable { is_moving = true }
+        }
+        let used = c.engine.receive(c.rx, now) catch {
+            _ => {
+                c.work.clear()
+                c.rx.len()
+            }
+        }
+        c.rx.consume(used)
+        while c.engine.next_event() is .Some(event) {
+            match event {
+                .Request { stream, end, length: _, refused } => c.start(stream, end, refused, now),
+                .Body { stream, end: _ } => c.resume(stream),
+                .Room(stream) => c.resume(stream),
+                .Reset(stream) => c.work.retain { w => w.stream != stream },
+            }
+        }
+        let waiting = c.engine.output().len()
+        if waiting > 0 && c.is_writable {
+            let n = try { sys.write(c.fd, c.engine.output())? } catch { e => {
+                if !sys.would_block(e) { return false }
+                0
+            } }
+            c.engine.wrote(n)
+            c.is_writable = n == waiting
+            if n > 0 { c.blocked_at = .None; is_moving = true }
+        }
+    }
+    if c.engine.output().len() == 0 {
+        if !c.engine.is_over() { return true }
+        c.ended_at = .Some(now)
+        sys.shutdown_write(c.fd) catch { _ => return false }
+        return c.linger()
+    }
+    if c.blocked_at is .None { c.blocked_at = .Some(now) }
+    true
+}
+
+fn Conn.deadline(c: Conn) -> u64 {
+    if c.ended_at is .Some(t) { return t + LINGER_MS }
+    let at = c.engine.deadline() ?? 0xffff_ffff_ffffu64
+    let gives_up = (c.blocked_at ?? 0xffff_ffff_0000u64) + KEEP_ALIVE_MS
+    if gives_up < at { gives_up } else { at }
+}
+
+fn Conn.close(mut c: Conn, slot: u64, mut free: Vec<u64>) needs { sys.Os } {
+    sys.close(c.fd)
+    c.fd = -1
+    c.work.clear()
+    free.push(slot)
+}
+
+fn serve(port: u16, max_streams: u32) needs { sys.Os, std.sys.Stdio } fails { std.os.Errno } {
+    sys.ignore_sigpipe()
+    let listener = sys.listen_tcp(std.sys.SocketAddr.localhost(port))?
+    let poller = sys.Poller.open()?
+    poller.add_reader(listener, LISTENER)?
+    let cfg = h2.Config { max_streams, max_fields: 100, header_timeout_ms: 10_000, keep_alive_ms: KEEP_ALIVE_MS }
+    let conns: Vec<Conn> = []
+    let free: Vec<u64> = []
+    std.sys.Stdio.eprintln("listening on 127.0.0.1:${port}")
+    while true {
+        let n = poller.wait(1000)?
+        let now = sys.monotonic_ns() / 1_000_000
+        for k in 0..n {
+            let event = poller.event(k)
+            if event.token != LISTENER {
+                let i = event.token
+                if conns[i].fd < 0 { continue }
+                if event.readable || event.hangup { conns[i].is_readable = true }
+                if event.writable { conns[i].is_writable = true }
+                if !conns[i].turn(now) { conns[i].close(i, mut free) }
+                continue
+            }
+            while true {
+                let fd = try { sys.accept(listener)?.fd } catch { e => if sys.would_block(e) { -1 } else { fail e } }
+                if fd < 0 { break }
+                let fresh = Conn {
+                    fd, engine: h2.Engine.new(cfg, now), rx: std.bytes.Bytes.new(), is_readable: true,
+                    is_writable: true, blocked_at: .None, ended_at: .None, work: [], head: msg.RequestHead.new(),
+                    answer: msg.ResponseHead.new(200),
+                }
+                let is_new = free.len() == 0
+                let slot = if is_new { conns.len() } else { free[free.len() - 1] }
+                if is_new { conns.push(move fresh) } else {
+                    free.truncate(free.len() - 1)
+                    conns[slot] = move fresh
+                }
+                poller.add(fd, slot)?
+                if !conns[slot].turn(now) { conns[slot].close(slot, mut free) }
+            }
+        }
+        for i in 0..conns.len() {
+            if conns[i].fd < 0 || now < conns[i].deadline() { continue }
+            conns[i].engine.expire(now)
+            let gave_up = conns[i].ended_at is .Some(_) || conns[i].blocked_at is .Some(t) && now >= t + KEEP_ALIVE_MS
+            if gave_up || !conns[i].turn(now) { conns[i].close(i, mut free) }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let port = if args.len() > 0 { args[0].parse_u64() ?? 8080 } else { 8080 }
+    let max_streams = if args.len() > 1 { args[1].parse_u64() ?? 128 } else { 128 }
+    provide { sys.Os } {
+        try { serve(port.to_u16(), max_streams.to_u32())? } catch { e => std.sys.Stdio.eprintln("error ${e.code}") }
+    }
+    1
+}
