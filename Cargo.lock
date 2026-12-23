@@ -3,6 +3,11 @@
 version = 4
 
 [[package]]
+name = "abi"
+version = "0.0.0"
+source = "git+https://github.com/GustavoWidman/epitaph-os?rev=2f3bc6d73408bc7346d274c81831dddcfba3ad63#2f3bc6d73408bc7346d274c81831dddcfba3ad63"
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -393,6 +398,14 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "epitaph"
+version = "0.0.0"
+source = "git+https://github.com/GustavoWidman/epitaph-os?rev=2f3bc6d73408bc7346d274c81831dddcfba3ad63#2f3bc6d73408bc7346d274c81831dddcfba3ad63"
+dependencies = [
+ "abi",
+]
 
 [[package]]
 name = "equivalent"
@@ -1521,6 +1534,7 @@ dependencies = [
  "aws-lc-sys",
  "bytes",
  "criterion",
+ "epitaph",
  "flate2",
  "h2",
  "h3",

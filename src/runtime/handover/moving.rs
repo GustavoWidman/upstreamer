@@ -129,6 +129,10 @@ async fn give(
     let (Some(channel), Some(account)) = (turn.as_mut(), account) else {
         return false;
     };
+    #[cfg(target_os = "epitaph")]
+    if leave_queue(ends).is_err() {
+        return false;
+    }
     let UpstreamIo::Plain(Transport::Plain(origin)) = &*ends.origin else {
         return false;
     };
@@ -160,6 +164,16 @@ async fn give(
             false
         }
     }
+}
+
+/// Takes a tunnel's sockets out of the core's queue. What it had of them goes to the buffers.
+#[cfg(target_os = "epitaph")]
+fn leave_queue(ends: &mut Ends<'_>) -> io::Result<()> {
+    if let UpstreamIo::Plain(origin) = &mut *ends.origin {
+        origin.leave_queue(ends.to_client)?;
+        ends.client.leave_queue(ends.to_origin)?;
+    }
+    Ok(())
 }
 
 /// A successor core's side of a channel: takes the tunnels the predecessor sends on it until

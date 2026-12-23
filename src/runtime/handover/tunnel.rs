@@ -27,7 +27,14 @@ pub(crate) const VERSION: u8 = 1;
 
 /// The most one of a tunnel's four buffers holds. A tunnel reads into a buffer of 64 KiB and
 /// reads again only once it is written, so a buffer in use is far below this.
+#[cfg(not(target_os = "epitaph"))]
 pub(crate) const MAX_BUFFER: usize = 256 * 1024;
+/// The most one of a tunnel's four buffers holds. A tunnel reads again only once its buffer is
+/// written, and one read takes up to the 512 KiB that the kernel lets a core's queue hold of a
+/// connection. The queue may hold as much again by then, which joins the buffer when the
+/// tunnel moves, as may a part of a TLS record.
+#[cfg(target_os = "epitaph")]
+pub(crate) const MAX_BUFFER: usize = 2 * 1024 * 1024;
 /// The most the request's fields of an access log line take.
 pub(crate) const MAX_REQUEST: usize = 64 * 1024;
 /// The longest path of an access log.

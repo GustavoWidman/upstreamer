@@ -1018,7 +1018,14 @@ fn worker_main(
             return;
         }
     };
+    // Before the tasks, which are gone when it closes.
+    #[cfg(target_os = "epitaph")]
+    let queue = crate::net::queue::open(index, crate::net::queue::POOL);
     let local = tokio::task::LocalSet::new();
+    #[cfg(target_os = "epitaph")]
+    if queue.is_some() {
+        local.spawn_local(crate::net::queue::drive());
+    }
     local.block_on(&runtime, async move {
         let core = Rc::new(Core::new(index, &initial));
         // The thread's own pools exist from the start: their first use registers their

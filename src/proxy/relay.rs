@@ -13,6 +13,8 @@ use super::UpstreamBody;
 use super::conn::{UpstreamConn, UpstreamIo, poll_read_buf};
 use super::timer::Deadline;
 use crate::net::buf::{LARGE, SMALL};
+#[cfg(target_os = "epitaph")]
+use crate::net::queue::Queued;
 use crate::net::{Records, Socket, Transport};
 use crate::proto::h1::codec::{Chunked, Framing, ParseError, Scan};
 use crate::proto::h1::server::H1Body;
@@ -265,6 +267,15 @@ pub(crate) async fn copy_response(
         if track.ended() {
             return RelayEnd::Complete;
         }
+        #[cfg(target_os = "epitaph")]
+        if rewrite == Rewrite::Raw
+            && conn.buf.is_empty()
+            && let Some(origin) = conn.io.plain_socket().and_then(|sock| sock.queued())
+            && let Transport::Plain(sock) = &*client
+            && sock.queued().is_some()
+        {
+            return pass_on(origin, track, client, client_buf, &mut conn.buf, sent).await;
+        }
         let long = track.remaining().map_or(full, |n| n > SMALL as u64);
         filled_records = false;
         if long
@@ -302,6 +313,50 @@ pub(crate) async fn copy_response(
             Ok(0) if track.close() => {}
             Ok(0) | Err(_) => return RelayEnd::Broken,
             Ok(_) => {}
+        }
+    }
+}
+
+/// The rest of a response body, between two connections of the core's queue: the client is
+/// sent what the origin sent from where the kernel put it. Bytes after the end of the body go
+/// to `rest`, the origin connection's buffer.
+#[cfg(target_os = "epitaph")]
+async fn pass_on(
+    origin: &Queued,
+    track: &mut Tracker,
+    client: &mut Transport,
+    client_buf: &mut BytesMut,
+    rest: &mut BytesMut,
+    sent: &mut u64,
+) -> RelayEnd {
+    loop {
+        let arrived = tokio::select! {
+            biased;
+            arrived = origin.arrived() => arrived,
+            () = closed(client, client_buf) => return RelayEnd::Broken,
+        };
+        match arrived {
+            Ok(true) => {}
+            Ok(false) if track.close() => return RelayEnd::Complete,
+            Ok(false) | Err(_) => return RelayEnd::Broken,
+        }
+        // While the client does not read, what arrived stays with the core, which can move it.
+        let to = client.socket().queued().expect("the caller looked");
+        if to.room().await.is_err() {
+            return RelayEnd::Broken;
+        }
+        let Some(mut lent) = origin.lent() else {
+            continue;
+        };
+        let Ok(taken) = track.scan(&lent) else {
+            return RelayEnd::Broken;
+        };
+        rest.extend_from_slice(&lent[taken..]);
+        lent.truncate(taken);
+        to.give(lent);
+        *sent += taken as u64;
+        if track.ended() {
+            return RelayEnd::Complete;
         }
     }
 }

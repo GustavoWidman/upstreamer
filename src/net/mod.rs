@@ -8,6 +8,8 @@
 
 pub(crate) mod buf;
 pub(crate) mod listen;
+#[cfg(target_os = "epitaph")]
+pub(crate) mod queue;
 pub(crate) mod quic;
 
 use crate::proxy::timer::Deadline;
@@ -33,8 +35,14 @@ const MIN_SPARE: usize = 4096;
 /// records, so a read takes more than the one record a partial one leaves room for.
 const DIRECT_READ: usize = 2 * MAX_RECORD;
 
+/// A connection as the drivers read and write it.
+#[cfg(not(target_os = "epitaph"))]
+pub(crate) type Socket = Polled;
+#[cfg(target_os = "epitaph")]
+pub(crate) use queue::Socket;
+
 /// A nonblocking TCP socket registered with the core's reactor (edge-triggered).
-pub(crate) struct Socket {
+pub(crate) struct Polled {
     fd: AsyncFd<Fd>,
 }
 
@@ -44,9 +52,16 @@ pub(crate) struct Socket {
 /// future that holds one, moves as few bytes as it can.
 struct Fd {
     fd: OwnedFd,
-    /// How long [`Socket::write_all_vectored`] and [`Socket::sendfile`] wait on a peer that
+    /// How long [`Polled::write_all_vectored`] and [`Polled::sendfile`] wait on a peer that
     /// takes nothing, in milliseconds; 0 waits without bound.
     stall: u32,
+}
+
+impl Fd {
+    fn set_stall(&mut self, limit: Duration) {
+        let millis = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
+        self.stall = millis.max(1);
+    }
 }
 
 impl AsRawFd for Fd {
@@ -61,26 +76,25 @@ impl AsFd for Fd {
     }
 }
 
-impl Socket {
+impl Polled {
     /// Registers an already nonblocking socket with the current core's reactor.
-    pub fn from_fd(fd: OwnedFd) -> io::Result<Socket> {
-        Ok(Socket {
+    pub fn from_fd(fd: OwnedFd) -> io::Result<Polled> {
+        Ok(Polled {
             fd: register(Fd { fd, stall: 0 })?,
         })
     }
-    /// Bounds the wait of [`Socket::write_all_vectored`] and [`Socket::sendfile`] on a peer
+    /// Bounds the wait of [`Polled::write_all_vectored`] and [`Polled::sendfile`] on a peer
     /// that takes nothing: they fail with `TimedOut` once a wait for room has lasted `limit`
     /// and the peer took no byte in the second half of it. A peer that stops reading would
     /// otherwise hold the task that writes to it, and all that task holds, for as long as it
     /// keeps the connection. Poll-based writes are not bounded here: their callers hold
     /// deadlines of their own.
     pub fn set_write_stall(&mut self, limit: Duration) {
-        let millis = u32::try_from(limit.as_millis()).unwrap_or(u32::MAX);
-        self.fd.get_mut().stall = millis.max(1);
+        self.fd.get_mut().set_stall(limit);
     }
     /// Nonblocking connect to an origin, TCP_NODELAY set; resolves when the connection is
     /// established (the caller bounds it with the dial timeout).
-    pub async fn connect(addr: SocketAddr) -> io::Result<Socket> {
+    pub async fn connect(addr: SocketAddr) -> io::Result<Polled> {
         use socket2::{Domain, Protocol, Type};
         let sock =
             socket2::Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
@@ -93,7 +107,7 @@ impl Socket {
             Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
             Err(e) => return Err(e),
         }
-        let sock = Socket::from_fd(sock.into())?;
+        let sock = Polled::from_fd(sock.into())?;
         // Writability (or an error/hang-up event) marks the end of the handshake; SO_ERROR
         // says which.
         let _ready = sock.fd.writable().await?;
@@ -143,7 +157,7 @@ impl Socket {
         while !bufs.is_empty() {
             let mut guard = match room(&self.fd).await {
                 Some(ready) => ready?,
-                None => Box::pin(drained(&self.fd)).await?,
+                None => Box::pin(drained_polled(&self.fd)).await?,
             };
             match sys_writev(guard.get_inner().as_raw_fd(), bufs) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
@@ -189,17 +203,7 @@ impl Socket {
     /// that arrived before the socket was registered, or since the reactor last ran, show only
     /// once it runs again.
     pub fn input_pending(&self) -> bool {
-        let mut byte = 0u8;
-        // SAFETY: one byte into a local, from a socket this owns; MSG_PEEK leaves it queued.
-        let peeked = unsafe {
-            libc::recv(
-                self.fd.get_ref().as_raw_fd(),
-                (&raw mut byte).cast(),
-                1,
-                libc::MSG_PEEK | libc::MSG_DONTWAIT,
-            )
-        };
-        peeked > 0
+        peek(self.fd())
     }
     /// Readiness says the peer closed or sent bytes (pooled upstream liveness check): no
     /// syscall.
@@ -219,7 +223,7 @@ impl Socket {
         while sent < len {
             let mut guard = match room(&self.fd).await {
                 Some(ready) => ready?,
-                None => Box::pin(drained(&self.fd)).await?,
+                None => Box::pin(drained_polled(&self.fd)).await?,
             };
             let chunk = (len - sent).min(1 << 30) as usize;
             match sys_sendfile(
@@ -315,8 +319,14 @@ fn room(fd: &AsyncFd<Fd>) -> impl Future<Output = Option<io::Result<AsyncFdReady
     })
 }
 
-/// Waits until the kernel reports room on a socket whose send buffer is full, for as long as
-/// the peer keeps taking bytes within the socket's stall limit.
+/// [`drained`] for a socket that the reactor polls.
+fn drained_polled(fd: &AsyncFd<Fd>) -> impl Future<Output = io::Result<AsyncFdReadyGuard<'_, Fd>>> {
+    drained(fd.get_ref(), |cx| fd.poll_write_ready(cx))
+}
+
+/// Waits until the kernel reports room on a socket whose send buffer is full, which
+/// `poll_room` asks, for as long as the peer keeps taking bytes within the socket's stall
+/// limit.
 ///
 /// The kernel reports room only once a good part of the send buffer has drained (a third of
 /// it on Linux), which a peer that reads slowly may not do within the limit. So the wait is
@@ -326,19 +336,22 @@ fn room(fd: &AsyncFd<Fd>) -> impl Future<Output = Option<io::Result<AsyncFdReady
 /// The queue goes down when the peer acknowledges bytes, which a peer whose receive buffer is
 /// full does as its reads open its window: one with a large buffer may read for a moment
 /// before the sender is told. A half is far longer than that at any limit near the default.
-async fn drained(fd: &AsyncFd<Fd>) -> io::Result<AsyncFdReadyGuard<'_, Fd>> {
-    let half = Duration::from_millis(u64::from(fd.get_ref().stall)) / 2;
+async fn drained<T>(
+    fd: &Fd,
+    mut poll_room: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,
+) -> io::Result<T> {
+    let half = Duration::from_millis(u64::from(fd.stall)) / 2;
     let mut stalled = Deadline::default();
     stalled.set(Some(half));
     // The bytes queued when the last half ended; `None` in the first half.
     let mut queued: Option<Option<usize>> = None;
     poll_fn(|cx| {
         loop {
-            if let Poll::Ready(ready) = fd.poll_write_ready(cx) {
+            if let Poll::Ready(ready) = poll_room(cx) {
                 return Poll::Ready(ready);
             }
             ready!(stalled.poll_expired(cx));
-            let now = unsent(fd.get_ref().as_fd());
+            let now = unsent(fd.as_fd());
             let taken = match (queued, now) {
                 (None, _) => true,
                 (Some(Some(before)), Some(now)) => now < before,
@@ -382,6 +395,21 @@ fn unsent(fd: BorrowedFd<'_>) -> Option<usize> {
         -1
     };
     (r == 0).then(|| usize::try_from(count).unwrap_or(0))
+}
+
+/// Whether bytes wait in the socket.
+fn peek(fd: BorrowedFd<'_>) -> bool {
+    let mut byte = 0u8;
+    // SAFETY: one byte into a local; MSG_PEEK leaves it queued.
+    let peeked = unsafe {
+        libc::recv(
+            fd.as_raw_fd(),
+            (&raw mut byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    peeked > 0
 }
 
 fn total_len(bufs: &[IoSlice<'_>]) -> usize {
