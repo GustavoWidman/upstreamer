@@ -169,6 +169,13 @@ struct Job {
     /// The response has no body to pass on: a HEAD's, a 204 or a 304.
     head_only: bool,
     rewrite: Rewrite,
+    /// The stream of the request on an HTTP/2 or HTTP/3 connection.
+    stream: u64,
+    /// When a request body the client has stopped sending ends the request. Monotonic
+    /// nanoseconds, 0 for none.
+    idle: u64,
+    /// The origin's 103 responses that went to the client.
+    hints: u8,
     /// The request's record for the metrics and the access log.
     obs: JobObs,
 }
@@ -182,7 +189,7 @@ fn Job.new(info: exchange.ConnInfo) -> Job {
         attempts: upstream.Attempts.new(), req_head: std.bytes.Bytes.new(), req_framing: .None, resp_framing: .None, hash: .None,
         slot: NONE, counted: false, body_read: false, req_done: false, resolving: false, lookup: 0, unresolved: false,
         addrs: [], next_addr: 0,
-        client_gone: false, head_only: false, rewrite: .Raw, obs: JobObs.new(),
+        client_gone: false, head_only: false, rewrite: .Raw, stream: 0, idle: 0, hints: 0, obs: JobObs.new(),
     }
 }
 

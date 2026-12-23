@@ -172,6 +172,9 @@ fn Rt.open_job(mut r: Rt, ci: u32, info: exchange.ConnInfo) -> u32 {
     j.unresolved = false
     j.head_only = false
     j.rewrite = .Raw
+    j.stream = 0
+    j.idle = 0
+    j.hints = 0
     j.obs = JobObs.new()
     r.gen_jobs[r.cur.to_u64()] += 1
     r.jobs.put(ji, move j)

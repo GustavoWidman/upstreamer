@@ -1,0 +1,347 @@
+namespace serve
+
+// What the HTTP/2 and HTTP/3 drivers share: the jobs of a connection by stream, and the work of
+// one stream on an engine of either protocol. A driver owns its connection, its engine's events
+// and its output; what a job sends and reads on its stream is here.
+
+/// The calls for one stream that `h2.Engine` and `h3.Engine` have in common, as
+/// ARCHITECTURE.md lists them. A stream that is over takes every call and does nothing.
+trait Mux {
+    fn send_interim(mut e: Self, stream: u64, head: msg.ResponseHead)
+    fn send_head(mut e: Self, stream: u64, head: msg.ResponseHead, length: Option<u64>, date: Option<[u8]>, end: bool)
+    fn room(mut e: Self, stream: u64) -> u64
+    fn send_body(mut e: Self, stream: u64, d: [u8], end: bool) -> u64
+    fn begin_data(mut e: Self, stream: u64) -> u64
+    /// Moves the output that `begin_data` opened a frame in out of the engine, for its caller to
+    /// append the frame's payload to, and back before `end_data`.
+    fn take_out(mut e: Self) -> std.bytes.Bytes
+    fn put_out(mut e: Self, move out: std.bytes.Bytes)
+    fn end_data(mut e: Self, stream: u64, end: bool)
+    fn read_body(mut e: Self, stream: u64, mut out: std.bytes.Bytes, max: u64) -> u64
+    fn is_body_read(e: Self, stream: u64) -> bool
+    /// Resets a stream whose answer cannot be completed.
+    fn abort(mut e: Self, stream: u64)
+}
+
+/// The most 103 responses one request passes on.
+const MAX_HINTS: u8 = 8
+
+@derive(Copy)
+struct StreamJob { stream: u64, job: u32 }
+
+/// The jobs of a connection's streams, ascending by stream.
+struct Streams { open: Vec<StreamJob> }
+
+fn Streams.new() -> Streams { Streams { open: [] } }
+
+@inline
+fn Streams.len(s: Streams) -> u64 { s.open.len() }
+
+/// Where `stream` is, or would be.
+fn Streams.place(s: Streams, stream: u64) -> u64 {
+    let from: u64 = 0
+    let to = s.open.len()
+    // Streams mostly end in the order they came, and the newest is the one asked for most.
+    if to > 0 && s.open[to - 1].stream < stream { return to }
+    while from < to {
+        let mid = (from + to) / 2
+        if s.open[mid].stream < stream { from = mid + 1 } else { to = mid }
+    }
+    from
+}
+
+/// The job of `stream`, `NONE` when it has none.
+fn Streams.job(s: Streams, stream: u64) -> u32 {
+    let at = s.place(stream)
+    if at < s.open.len() && s.open[at].stream == stream { s.open[at].job } else { NONE }
+}
+
+fn Streams.add(mut s: Streams, stream: u64, job: u32) {
+    let at = s.place(stream)
+    if at < s.open.len() && s.open[at].stream == stream {
+        s.open[at].job = job
+        return
+    }
+    if at == s.open.len() { s.open.push(StreamJob { stream, job }) }
+    else { s.open.insert_copy(at, StreamJob { stream, job }) catch { _ => {} } }
+}
+
+/// Forgets `stream` and answers the job it had.
+fn Streams.remove(mut s: Streams, stream: u64) -> u32 {
+    let at = s.place(stream)
+    if at == s.open.len() || s.open[at].stream != stream { return NONE }
+    let job = s.open[at].job
+    let _ = s.open.remove_copy(at) catch { _ => StreamJob { stream: 0, job: NONE } }
+    job
+}
+
+/// Takes the job of the newest stream.
+fn Streams.pop(mut s: Streams) -> Option<u32> {
+    let n = s.open.len()
+    if n == 0 { return .None }
+    let job = s.open[n - 1].job
+    s.open.truncate(n - 1)
+    .Some(job)
+}
+
+/// The Content-Length a response head declared, when it is a number.
+fn declared_length(f: msg.Fields) -> Option<u64> {
+    let v = f.get(.ContentLength)?
+    if v.len() == 0 { return .None }
+    let n: u64 = 0
+    for b in v {
+        if b < '0' || b > '9' || n > 0x00ff_ffff_ffff_ffff { return .None }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    .Some(n)
+}
+
+/// The length a stream's response head declares. A response sent without a body says what the
+/// body would have been for HEAD, nothing for 1xx and 204, and for 304 only what an origin
+/// declared: a 304 made here has no representation at hand to measure.
+fn stream_length(j: Job, head_only: bool) -> Option<u64> {
+    if head_only {
+        let status = j.resp.status
+        if status < 200 || status == 204 { return .None }
+        if !j.local { return declared_length(j.resp.fields) }
+        if status == 304 { return .None }
+    }
+    match j.source {
+        .None => .Some(0),
+        .Text(s) => .Some(s.len()),
+        .Cached { at, end, .. } => .Some(end - at),
+        .File { at, end, .. } => .Some(end - at),
+        .Up => match j.resp_framing {
+            .Length(n) => .Some(n),
+            .None => .Some(0),
+            _ => .None,
+        },
+    }
+}
+
+/// Sends the head of the job's response on its stream, and as much of a local body as the
+/// stream takes. An origin's body follows through `stream_response_body`.
+fn stream_respond<E: Mux>(mut r: Rt, mut e: E, mut j: Job) needs { sys.Os } {
+    let head_only = j.x.req.method is .Head || !msg.Status.has_body(j.resp.status)
+    let length = stream_length(j, head_only)
+    let empty = head_only || length is .Some(0)
+    let date: Option<[u8]> = if j.local { .Some(r.date) } else { .None }
+    e.send_head(j.stream, j.resp, length, date, empty)
+    j.head_sent = true
+    if j.source is .Up {
+        j.head_only = head_only
+        return
+    }
+    if empty {
+        j.drop_source(mut r.catalog)
+        j.done = true
+        return
+    }
+    stream_body(mut r, mut e, mut j)
+}
+
+/// Sends the job's local body as far as its stream has room. The engine announces room for a
+/// stream that had none, and the driver calls this again. A cached file goes from the catalog's
+/// memory and an open one is read straight into the engine's output.
+fn stream_body<E: Mux>(mut r: Rt, mut e: E, mut j: Job) needs { sys.Os } {
+    match j.source {
+        .None => {
+            let _ = e.send_body(j.stream, "", true)
+            j.done = true
+        },
+        .Text(s) => {
+            let took = e.send_body(j.stream, s.get(j.x.arena), true)
+            j.sent += took
+            if took == s.len() {
+                j.source = .None
+                j.done = true
+            } else {
+                j.source = .Text(msg.Span { start: s.start + took.to_u32(), end: s.end })
+            }
+        },
+        .Cached { entry, at, end } => {
+            let took = e.send_body(j.stream, r.catalog.bytes(entry)[at..end], true)
+            j.sent += took
+            if at + took == end {
+                r.catalog.release(entry)
+                j.source = .None
+                j.done = true
+            } else {
+                j.source = .Cached { entry, at: at + took, end }
+            }
+        },
+        .File { entry, fd, at, end } => {
+            let from = at
+            let short = false
+            while from < end {
+                let room = e.begin_data(j.stream)
+                if room == 0 { break }
+                let out = e.take_out()
+                let got = try { sys.pread(fd, mut out, from, std.num.min(room, end - from))? } catch { _ => 0 }
+                e.put_out(move out)
+                from += got
+                // A file that ended before its length cannot be completed.
+                short = got == 0
+                e.end_data(j.stream, from == end)
+                if short { break }
+            }
+            j.sent += from - at
+            if from == end || short {
+                if short { e.abort(j.stream) }
+                r.catalog.release(entry)
+                j.source = .None
+                j.done = true
+            } else {
+                j.source = .File { entry, fd, at: from, end }
+            }
+        },
+        .Up => {},
+    }
+}
+
+/// Room at the front of a chunk for its size line: eight digits and CRLF.
+const CHUNK_PAD: u64 = 10
+
+/// Writes the size line of a chunk of `n` bytes so that it ends where the chunk's data starts,
+/// at `CHUNK_PAD`, and answers where it begins.
+fn chunk_line(mut b: std.bytes.Bytes, n: u64) -> u64 {
+    b.set(CHUNK_PAD - 1, '\n')
+    b.set(CHUNK_PAD - 2, '\r')
+    let at = CHUNK_PAD - 2
+    let left = n & 0xffff_ffff
+    while true {
+        let d = (left & 15).to_u8()
+        at -= 1
+        b.set(at, if d < 10 { '0' + d } else { 'a' + (d - 10) })
+        left = left >> 4
+        if left == 0 { break }
+    }
+    at
+}
+
+/// Passes what the client has sent of the request body on to the origin, in the framing of
+/// `j.req_framing`. The body is taken from the engine, which opens the client's window again,
+/// only while the origin's socket has taken what was read before. A client that sends nothing
+/// of its body for the keep-alive timeout is gone.
+fn stream_request_body<E: Mux>(mut r: Rt, mut e: E, mut j: Job, mut u: Up) needs { sys.Os } {
+    if j.req_done { return }
+    let chunked = j.req_framing is .Chunked
+    while !u.s.dead && !u.s.wfail {
+        u.s.flush()
+        if u.s.unsent() > 0 { return }
+        let b = std.mem.take(mut r.out)
+        b.clear()
+        if chunked { b.resize(CHUNK_PAD, '0') }
+        let n = e.read_body(j.stream, mut b, RELAY_SIZE)
+        if n == 0 {
+            r.out = move b
+            if e.is_body_read(j.stream) {
+                if chunked { u.s.send2(h1.LAST_CHUNK, "") }
+                j.req_done = true
+                j.idle = 0
+            } else if j.idle == 0 {
+                j.idle = r.now_ns + ms(r.server.keep_alive)
+            } else if j.idle <= r.now_ns {
+                j.client_gone = true
+            }
+            return
+        }
+        j.body_read = true
+        j.idle = r.now_ns + ms(r.server.keep_alive)
+        if chunked {
+            let from = chunk_line(mut b, n)
+            b.push_str(h1.CHUNK_END)
+            u.s.send2(b.view_range(from, b.len()), "")
+        } else {
+            u.s.send2(b, "")
+        }
+        r.out = move b
+    }
+}
+
+/// How passing an origin's body on to a stream stands.
+@derive(Copy, Eq)
+enum Relayed {
+    /// The origin has no more now, or the stream no room: the job's token or the stream's room
+    /// brings it back.
+    Waiting,
+    /// The end of the body is sent: `finish_response`.
+    Finished,
+    /// The body cannot be completed: `break_response`.
+    Broken,
+}
+
+/// Passes on to the job's stream what `u.s.rx` holds of the response body, without the framing
+/// its origin gave it, and reads the origin only while the stream has room. `u.pending` counts
+/// the data at the front of `rx` that the stream has not taken.
+fn stream_response_body<E: Mux>(mut r: Rt, mut e: E, mut j: Job, mut u: Up) -> Relayed needs { sys.Os } {
+    if j.head_only { return .Finished }
+    let reads: u64 = 0
+    while true {
+        if u.pending > 0 {
+            // A body of known length ends with its last byte, in the frame that carries it.
+            let last = u.body.is_done()
+            let took = e.send_body(j.stream, u.s.rx.view_range(0, u.pending), last)
+            u.s.rx.consume(took)
+            u.pending -= took
+            j.sent += took
+            if u.pending > 0 { return .Waiting }
+            if last { return .Finished }
+        }
+        if u.s.rx.len() > 0 {
+            let at: u64 = 0
+            let bad = false
+            let run = try { u.body.next(u.s.rx, mut at)? } catch { _ => { bad = true; .None } }
+            if bad { return .Broken }
+            match run {
+                .Some(found) => {
+                    u.s.rx.consume(found.0)
+                    u.pending = found.1 - found.0
+                    continue
+                },
+                .None => u.s.rx.consume(at),
+            }
+        }
+        if u.body.is_done() {
+            let _ = e.send_body(j.stream, "", true)
+            return .Finished
+        }
+        if e.room(j.stream) == 0 { return .Waiting }
+        if reads == TURN_READS {
+            r.wake(token(KIND_JOB, r.jobs.gens[j.id.to_u64()], j.id))
+            return .Waiting
+        }
+        if u.s.rx.cap() == 0 { u.s.rx = r.buf() }
+        if u.s.fill(RELAY_SIZE) == 0 {
+            if !u.s.eof { return .Waiting }
+            // A body that ends with the connection is whole; any other is cut short.
+            if !u.body.ends_at_close() { return .Broken }
+            let _ = e.send_body(j.stream, "", true)
+            return .Finished
+        }
+        reads += 1
+    }
+    .Waiting
+}
+
+/// The size of the field section an interim response goes out as: `:status` and each field
+/// that is not for one hop, every one counting its name, its value and 32 bytes (RFC 9113
+/// section 6.5.2, RFC 9114 section 4.2.2).
+fn field_section(head: msg.ResponseHead) -> u64 {
+    let size: u64 = 7 + 3 + 32
+    for f in head.fields.table {
+        if !f.live || f.tag.hop_by_hop() || f.tag is .ContentLength { continue }
+        size += f.name.len() + f.value.len() + 32
+    }
+    size
+}
+
+/// Sends the origin's 103 in `j.resp` ahead of the final response, unless the request has
+/// passed on `MAX_HINTS` already or its field section is larger than a head may be. False when
+/// it did not go.
+fn stream_hint<E: Mux>(mut e: E, mut j: Job, max_head_bytes: u32) -> bool {
+    if j.hints >= MAX_HINTS || field_section(j.resp) > max_head_bytes.to_u64() { return false }
+    e.send_interim(j.stream, j.resp)
+    j.hints += 1
+    true
+}
