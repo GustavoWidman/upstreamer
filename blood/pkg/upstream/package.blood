@@ -1,0 +1,11 @@
+/// Which origin a request goes to: member tables, health shared by the cores, a core's
+/// bookkeeping of its connections to origins, retries, and the timetable of active checks.
+Package {
+    name: "upstream"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "msg" }
+        Dep { name: "plan" }
+    ]
+}

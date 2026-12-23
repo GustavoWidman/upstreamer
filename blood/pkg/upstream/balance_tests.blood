@@ -1,0 +1,144 @@
+namespace upstream
+
+test "round robin and weights split 100k picks within one percent" {
+    let f = balanced([1, 1, 1, 1], .RoundRobin)
+    for c in counts(mut f, 100_000) { assert within(c, 100_000, 250, 10) }
+    end(move f)
+
+    let w = balanced([5, 3, 1, 0], .RoundRobin)
+    let c = counts(mut w, 90_000)
+    assert c == [50_000, 30_000, 10_000, 0]
+    end(move w)
+}
+
+test "two choices follow weights and avoid the loaded member" {
+    let f = balanced([1, 1, 1, 1], .P2c)
+    for c in counts(mut f, 100_000) { assert within(c, 100_000, 250, 10) }
+    // Two distinct draws: the loaded member always meets a lighter one.
+    busy(mut f, 0, 10)
+    let c = counts(mut f, 100_000)
+    assert c[0] == 0
+    for i in 1..4u64 { assert within(c[i], 100_000, 333, 10) }
+    end(move f)
+
+    // 2 in flight at weight 3 is lighter than 1 at weight 1.
+    let w = balanced([3, 1], .P2c)
+    busy(mut w, 0, 2)
+    busy(mut w, 1, 1)
+    assert counts(mut w, 10_000) == [10_000, 0]
+    end(move w)
+}
+
+test "least requests picks the lightest and rotates ties" {
+    let f = balanced([1, 1, 1], .LeastRequests)
+    assert counts(mut f, 90_000) == [30_000, 30_000, 30_000]
+    busy(mut f, 0, 3)
+    busy(mut f, 1, 1)
+    busy(mut f, 2, 2)
+    assert counts(mut f, 1000) == [0, 1000, 0]
+    end(move f)
+
+    // 3/4 is lighter than 1/1.
+    let w = balanced([4, 1], .LeastRequests)
+    busy(mut w, 0, 3)
+    busy(mut w, 1, 1)
+    assert counts(mut w, 100) == [100, 0]
+    end(move w)
+}
+
+test "known keys land on known origins" {
+    let f = balanced([1, 1, 1, 1, 1], hash_policy())
+    // The owners of the first slot of every third key.
+    for (k, owner) in [(0u64, 3u16), (3, 0), (6, 3), (9, 3)] {
+        assert picked(mut f, [], .Some(k * 7919), 0) == owner
+    }
+    end(move f)
+}
+
+test "a key keeps its origin and moves only when that origin is out" {
+    let f = balanced([1, 1, 1, 1, 1], hash_policy())
+    let owners: Vec<u16> = []
+    let per: Vec<u64> = Vec.filled(5, 0u64)
+    for user in 0..1000u64 {
+        let first = picked(mut f, [], .Some(user * 977), 0)
+        for _i in 0..5 { assert picked(mut f, [], .Some(user * 977), 0) == first }
+        owners.push(first)
+        per[first.to_u64()] += 1
+    }
+    for c in per { assert within(c, 1000, 200, 50) }
+
+    set_probe(f.t.up, 2, true)
+    for user in 0..1000u64 {
+        let now = picked(mut f, [], .Some(user * 977), 0)
+        assert now != 2
+        if owners[user] != 2 { assert now == owners[user] }
+    }
+    // Without a key: round robin over the healthy ones.
+    assert counts(mut f, 5000) == [1250, 1250, 0, 1250, 1250]
+    end(move f)
+}
+
+test "a key whose origin was tried goes to another one" {
+    let f = balanced([1, 1], hash_policy())
+    for k in 0..200u64 {
+        let first = picked(mut f, [], .Some(k), 0)
+        assert picked(mut f, [first], .Some(k), 0) == 1 - first
+    }
+    end(move f)
+}
+
+test "a retry prefers an untried origin and reuses one when none is left" {
+    for b in 0..4u64 {
+        let policy: plan.Balance = match b { 0 => .RoundRobin, 1 => .LeastRequests, 2 => .P2c, _ => hash_policy() }
+        let f = balanced([1, 1], move policy)
+        for _i in 0..10 { assert picked(mut f, [0], .Some(9), 0) == 1 }
+        assert picked(mut f, [0, 1], .Some(9), 0) != NOBODY
+        end(move f)
+    }
+    let one = balanced([1], .RoundRobin)
+    assert picked(mut one, [0], .None, 0) == 0
+    end(move one)
+}
+
+test "members that fail their probe are never picked and ejected ones only when all are" {
+    let once = plan.Passive { max_fails: 1, cooldown_s: 10 }
+    let f = balanced([1, 1, 1], .RoundRobin)
+    set_probe(f.t.up, 0, true)
+    assert counts(mut f, 300) == [0, 150, 150]
+    fail_times(mut f, 1, once, 1, 0)
+    assert counts(mut f, 10) == [0, 0, 10]
+    // Every member whose probe is up is ejected: all of those come back.
+    fail_times(mut f, 2, once, 1, 0)
+    assert counts(mut f, 10) == [0, 5, 5]
+    set_probe(f.t.up, 1, true)
+    set_probe(f.t.up, 2, true)
+    assert picked(mut f, [], .None, 0) == NOBODY
+    end(move f)
+}
+
+test "with no origin to pick the wait is that of the first one back" {
+    let origins = [probed("a", 30_000), probed("b", 12_000), probed("c", 200), origin("d")]
+    let f = fixture(origins, [pool([1, 1, 0, 0], .RoundRobin), pool([], .RoundRobin), pool([0, 0, 1, 0], .P2c)])
+    for i in 0..3u16 { set_probe(f.t.up, i, true) }
+    assert f.t.pick(f.l, 0, [], .None, 0) == .None { retry_after: 12 }
+    fail_times(mut f, 1, plan.Passive { max_fails: 1, cooldown_s: 20 }, 1, 100)
+    assert f.t.pick(f.l, 0, [], .None, 105) == .None { retry_after: 15 }
+    assert f.t.pick(f.l, 0, [], .None, 115) == .None { retry_after: 12 }
+    assert f.t.pick(f.l, 1, [], .None, 0) == .None { retry_after: 1 }
+    assert f.t.pick(f.l, 2, [], .None, 0) == .None { retry_after: 1 }
+    end(move f)
+}
+
+test "a pick allocates nothing" {
+    for b in 0..4u64 {
+        let policy: plan.Balance = match b { 0 => .RoundRobin, 1 => .LeastRequests, 2 => .P2c, _ => hash_policy() }
+        let f = balanced([1, 2, 3], move policy)
+        let tried = [1u16]
+        let sink: u64 = 0
+        let before = std.perf.heap_allocs()
+        for i in 0..10_000u64 { sink += picked(mut f, tried, .Some(i), 0).to_u64() }
+        assert std.perf.heap_allocs() == before
+        assert sink > 0
+        end(move f)
+    }
+}

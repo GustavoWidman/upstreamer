@@ -1,0 +1,134 @@
+namespace upstream
+
+// Time here is the health clock: whole seconds on a monotonic clock that every core reads alike,
+// so a jump of the wall clock cannot extend an ejection.
+
+/// Ejections in a row past which the cooldown stops doubling: 8x.
+priv const MAX_DOUBLINGS: u8 = 3
+
+/// One origin's health, shared by every core and carried across reloads by identity. It has a
+/// cache line of its own, so a write touches no other origin's.
+@align(64)
+priv struct Cell {
+    /// The second until which passive checks keep the origin out. Of two cores that eject at
+    /// once, one sets it.
+    ejected_until: std.sync.Atomic<u32>,
+    /// Ejections in a row, for the doubling; reset by the first success after one is over.
+    ejections: std.sync.Atomic<u8>,
+    /// The last probe verdict, written only by the core that probes the origin.
+    probe_down: std.sync.Atomic<bool>,
+    id: Identity,
+}
+
+/// What the pools and origins of one plan look like to a balancer.
+priv struct Layout {
+    pools: Vec<Members>,
+    /// Whole seconds between two probes of each origin, 0 without one.
+    probe_s: Vec<u32>,
+}
+
+/// The origins of one generation: their health and the tables their pools pick from. Every core
+/// holds its own `share`, and all shares read and write the same health.
+pub linear struct Upstreams {
+    /// By the index in `plan.Plan.origins`.
+    priv cells: Vec<std.sync.Shared<Cell>>,
+    priv layout: std.sync.Shared<Layout>,
+}
+
+/// No origin and no pool: what the first generation follows.
+pub fn Upstreams.empty() -> Upstreams {
+    Upstreams { cells: Vec.new_linear(), layout: std.sync.Shared.new(Layout { pools: [], probe_s: [] }) }
+}
+
+/// The upstreams of a plan with `origins` and `pools`. An origin that `previous` has keeps its
+/// health; a new one is healthy. Builds every selection table, so it belongs on the control
+/// thread.
+pub fn Upstreams.next(previous: Upstreams, origins: [plan.OriginSpec], pools: [plan.PoolPlan]) -> Upstreams {
+    let cells: Vec<std.sync.Shared<Cell>> = Vec.new_linear()
+    for o in origins {
+        let id = identity(o)
+        match find_cell(previous, id) {
+            .Some(at) => cells.push_linear(previous.cells[at].share())
+            .None => cells.push_linear(std.sync.Shared.new(new_cell(move id)))
+        }
+    }
+    let layout = Layout {
+        pools: [members(p, origins) for p in pools],
+        probe_s: [probe_seconds(o) for o in origins],
+    }
+    Upstreams { cells: move cells, layout: std.sync.Shared.new(move layout) }
+}
+
+priv fn find_cell(up: Upstreams, id: Identity) -> Option<u64> {
+    for i in 0..up.cells.len() {
+        if up.cells[i].with({ c => c.id == id }) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn new_cell(move id: Identity) -> Cell {
+    Cell {
+        ejected_until: std.sync.Atomic.new(0u32),
+        ejections: std.sync.Atomic.new(0u8),
+        probe_down: std.sync.Atomic.new(false),
+        id: move id,
+    }
+}
+
+priv fn probe_seconds(o: plan.OriginSpec) -> u32 {
+    match o.probe { .Some(p) => std.num.min(p.interval / 1000, 0xffff_ffff).to_u32(), .None => 0 }
+}
+
+pub fn Upstreams.share(up: Upstreams) -> Upstreams {
+    let cells: Vec<std.sync.Shared<Cell>> = Vec.new_linear()
+    for i in 0..up.cells.len() { cells.push_linear(up.cells[i].share()) }
+    Upstreams { cells: move cells, layout: up.layout.share() }
+}
+
+pub fn Upstreams.release(move up: Upstreams) {
+    let Upstreams { cells, layout } = move up
+    Vec.drain_with(move cells) { move c => std.sync.Shared.release(move c) }
+    std.sync.Shared.release(move layout)
+}
+
+/// Whether the origin passes its probes and passive checks do not keep it out.
+pub fn Upstreams.eligible(up: Upstreams, origin: u16, now_s: u32) -> bool {
+    !up.probe_down(origin) && up.ejected_until(origin) <= now_s
+}
+
+@inline
+pub fn Upstreams.probe_down(up: Upstreams, origin: u16) -> bool {
+    up.cells[origin.to_u64()].with { c => c.probe_down.load(.Relaxed) }
+}
+
+/// The second an ejection ends; at or before now when there is none.
+@inline
+pub fn Upstreams.ejected_until(up: Upstreams, origin: u16) -> u32 {
+    up.cells[origin.to_u64()].with { c => c.ejected_until.load(.Relaxed) }
+}
+
+priv fn set_probe(up: Upstreams, origin: u16, down: bool) {
+    up.cells[origin.to_u64()].with { c => c.probe_down.store(down, .Relaxed) }
+}
+
+/// Ejects until `now + cooldown * 2^min(ejections, 3)` unless an ejection is running. Answers
+/// when it ends if this one started: only that one counts toward the doubling, so cores that
+/// eject over the same outage double it once.
+priv fn eject(c: Cell, now_s: u32, cooldown_s: u32) -> Option<u32> {
+    let before = c.ejected_until.load(.Relaxed)
+    if before > now_s { return .None }
+    let streak = c.ejections.load(.Relaxed)
+    let length = cooldown_s.to_u64() << std.num.min(streak, MAX_DOUBLINGS).to_u64()
+    let until = std.num.min(now_s.to_u64() + length, 0xffff_ffff).to_u32()
+    let (_, started) = c.ejected_until.compare_exchange(before, until, .Relaxed, .Relaxed)
+    if !started { return .None }
+    if streak < 255 { c.ejections.store(streak + 1, .Relaxed) }
+    .Some(until)
+}
+
+/// A success ends the doubling once the ejection it followed is over. It writes nothing while
+/// nothing was ejected.
+@inline
+priv fn recover(c: Cell, now_s: u32) {
+    if c.ejections.load(.Relaxed) != 0 && c.ejected_until.load(.Relaxed) <= now_s { c.ejections.store(0, .Relaxed) }
+}

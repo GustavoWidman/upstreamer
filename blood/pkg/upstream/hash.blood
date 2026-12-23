@@ -1,0 +1,102 @@
+namespace upstream
+
+/// What an origin is across reloads: equal identities share health, counters and connections.
+@derive(Eq)
+priv struct Identity { hash: u64, host: str, port: u16, tls: Option<plan.OriginTls> }
+
+priv fn identity(o: plan.OriginSpec) -> Identity {
+    Identity { hash: identity_hash(o), host: o.host.clone(), port: o.port, tls: o.tls.clone() }
+}
+
+// An origin's hash orders and places it in Maglev tables and names the core that probes it, so
+// it is the same in every process and on every replica: rustc-hash 2 with seed 0 over whether
+// the origin has TLS, its host, its port, its server name and whether that is verified. A
+// balancer that hashes this way sends each key to the same origin.
+
+priv const K: u64 = 0xf135_7aea_2e62_a9c5
+priv const SEED1: u64 = 0x243f_6a88_85a3_08d3
+priv const SEED2: u64 = 0x1319_8a2e_0370_7344
+priv const NO_COLLAPSE: u64 = 0xa409_3822_299f_31d0
+
+priv fn identity_hash(o: plan.OriginSpec) -> u64 {
+    let h = add(0, if o.tls is .Some { 1 } else { 0 })
+    h = add(add_text(h, o.host), o.port.to_u64())
+    match o.tls {
+        .Some(tls) => {
+            match tls.server_name {
+                .Some(name) => { h = add_text(add(h, 1), name) }
+                .None => { h = add(h, 0) }
+            }
+            h = add(h, if tls.verify { 1 } else { 0 })
+        }
+        .None => { h = add(add(h, 0), 1) }
+    }
+    h.rotate_left(26)
+}
+
+@inline
+priv fn add(h: u64, x: u64) -> u64 { h.wrapping_add(x).wrapping_mul(K) }
+
+/// A string's bytes and the 0xff that ends it.
+priv fn add_text(h: u64, d: [u8]) -> u64 {
+    let n = d.len()
+    let s0 = SEED1
+    let s1 = SEED2
+    if n > 16 {
+        let at: u64 = 0
+        while at < n - 16 {
+            let t = fold(s0 ^ std.bytes.load_u64_le(d, at), NO_COLLAPSE ^ std.bytes.load_u64_le(d, at + 8))
+            s0 = s1
+            s1 = t
+            at += 16
+        }
+        s0 = s0 ^ std.bytes.load_u64_le(d, n - 16)
+        s1 = s1 ^ std.bytes.load_u64_le(d, n - 8)
+    } else if n >= 8 {
+        s0 = s0 ^ std.bytes.load_u64_le(d, 0)
+        s1 = s1 ^ std.bytes.load_u64_le(d, n - 8)
+    } else if n >= 4 {
+        s0 = s0 ^ std.bytes.load_u32_le(d, 0).to_u64()
+        s1 = s1 ^ std.bytes.load_u32_le(d, n - 4).to_u64()
+    } else if n > 0 {
+        s0 = s0 ^ d[0].to_u64()
+        s1 = s1 ^ ((d[n - 1].to_u64() << 8) | d[n / 2].to_u64())
+    }
+    add(add(h, fold(s0, s1) ^ n), 0xff)
+}
+
+@inline
+priv fn fold(a: u64, b: u64) -> u64 { a.wrapping_mul(b) ^ std.u64.mul_hi(a, b) }
+
+/// The 64-bit finaliser of MurmurHash3: hashes that differ in a few low bits get unrelated walks
+/// and slots.
+@inline
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let h = x
+    h = (h ^ (h >> 33)) * 0xff51_afd7_ed55_8ccd
+    h = (h ^ (h >> 33)) * 0xc4ce_b9fe_1a85_ec53
+    h ^ (h >> 33)
+}
+
+/// The step from one derived value to the next, 2^64 divided by the golden ratio.
+priv const GOLDEN: u64 = 0x9e37_79b9_7f4a_7c15
+
+/// xorshift64*, for draws and jitter. Its state is never 0.
+@derive(Copy)
+priv struct Random { state: u64 }
+
+priv fn random(seed: u64) -> Random { Random { state: mix(seed) | 1 } }
+
+@inline
+priv fn draw(mut r: Random) -> u64 {
+    let x = r.state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    r.state = x
+    x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+}
+
+/// A uniformly random part of `n`, below it.
+priv fn part_of(mut r: Random, n: u64) -> u64 { std.u64.mul_hi(draw(mut r), n) }

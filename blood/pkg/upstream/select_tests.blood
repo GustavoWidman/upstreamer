@@ -1,0 +1,107 @@
+namespace upstream
+
+priv fn sum(t: [u16]) -> u64 {
+    let h: u64 = 0
+    for x in t { h = h.wrapping_mul(31).wrapping_add(x.to_u64() + 1) }
+    h
+}
+
+test "identities hash as rustc-hash does" {
+    assert identity_hash(origin("10.0.0.1")) == 8977086816752841400
+    let named = plan.OriginSpec {
+        port: 8443, tls: .Some(plan.OriginTls { server_name: .Some("api.internal.example"), verify: true }),
+        ..origin("api.internal.example")
+    }
+    assert identity_hash(named) == 12954924150496010408
+    let address = plan.OriginSpec {
+        port: 443, tls: .Some(plan.OriginTls { server_name: .None, verify: false }), ..origin("::1")
+    }
+    assert identity_hash(address) == 16826108321873404095
+}
+
+test "known members build a known table" {
+    let hashes = [identity_hash(o) for o in hosts(5)]
+    let even = maglev(hashes, [1, 1, 1, 1, 1], maglev_size(5))
+    assert even.len() == 2053
+    assert sum(even) == 1963296007102914092
+    assert sum(maglev(hashes, [1, 2, 0, 3, 1000], maglev_size(5))) == 10947032723771773571
+}
+
+test "equal weights are one entry each in member order" {
+    assert sequence([1, 1, 1]) == [0, 1, 2]
+    assert sequence([7, 7]) == [0, 1]
+}
+
+test "uneven weights interleave and a drained member never appears" {
+    assert sequence([5, 1, 1]) == [0, 0, 1, 0, 2, 0, 0]
+    assert sequence([2, 0, 1]) == [0, 2, 0]
+}
+
+test "long periods are scaled down keeping every member" {
+    let s = sequence([1000, 999, 1])
+    assert s.len() == 2000
+    assert sum(s) == 5280052507122856031
+    let long = sequence([1000, 999, 998, 997, 996, 1])
+    assert long.len() <= MAX_SEQUENCE + 6
+    assert long.filter({ i => i == 5 }).len() == 1
+}
+
+test "nothing to pick is an empty sequence and an empty table" {
+    assert sequence([]).len() == 0
+    assert sequence([0, 0]).len() == 0
+    assert maglev([1, 2], [0, 0], 1021).len() == 0
+    assert maglev([], [], 1021).len() == 0
+}
+
+test "table sizes are primes in power of two bands" {
+    assert maglev_size(1) == 2053
+    assert maglev_size(20) == 2053
+    assert maglev_size(21) == 4099
+    assert maglev_size(100) == 16411
+    assert maglev_size(1000) == 65537
+    assert maglev_size(65535) == 65537
+}
+
+priv fn keys(n: u64) -> Vec<u64> { [mix(i + 1000) for i in 0..n] }
+
+priv fn ones(n: u64) -> Vec<u16> { Vec.filled(n, 1u16) }
+
+test "every slot is owned and members share by weight" {
+    let t = maglev(keys(4), [1, 1, 2, 0], 1021)
+    assert t.len() == 1021
+    for i in 0..3u64 {
+        let owned = t.filter({ m => m.to_u64() == i }).len()
+        assert within(owned, 1021, if i == 2 { 500 } else { 250 }, 10)
+    }
+    assert t.filter({ m => m > 2 }).len() == 0
+}
+
+/// Thousandths of 100000 keys that two member lists send to different members.
+priv fn moved(a: [u64], b: [u64]) -> u64 {
+    let (ta, tb) = (maglev(a, ones(a.len()), maglev_size(a.len())), maglev(b, ones(b.len()), maglev_size(b.len())))
+    let n: u64 = 0
+    for k in 0..100_000u64 {
+        let h = mix(k)
+        if a[ta[h % ta.len()].to_u64()] != b[tb[h % tb.len()].to_u64()] { n += 1 }
+    }
+    n / 100
+}
+
+test "removing or adding a member moves little more than its keys" {
+    let all = keys(11)
+    let removed = moved(all[..10], all[..9])
+    assert removed >= 90 && removed <= 120
+    let added = moved(all[..10], all)
+    assert added >= 61 && added <= 121
+}
+
+test "permuted members build the same table" {
+    let hashes = keys(7)
+    let weights = [1u16, 2, 1, 3, 1, 1, 5]
+    let order = [6u64, 1, 4, 3, 2, 5, 0]
+    let a = maglev(hashes, weights, 1021)
+    let hashes_there = [hashes[i] for i in order]
+    let weights_there = [weights[i] for i in order]
+    let b = maglev(hashes_there, weights_there, 1021)
+    for i in 0..1021u64 { assert a[i].to_u64() == order[b[i].to_u64()] }
+}

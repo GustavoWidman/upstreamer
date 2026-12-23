@@ -1,0 +1,142 @@
+namespace upstream
+
+priv const NO_CONN: Option<u64> = .None
+
+test "every connection of a burst is kept and the newest used first" {
+    let f = balanced([1], .RoundRobin)
+    let s = f.t.slot(0)
+    assert f.l.checkout(s) == NO_CONN
+    for c in 0..300u64 { assert f.l.checkin(s, c, 0) == .Kept }
+    for c in 0..300u64 { assert f.l.checkout(s) == .Some(299 - c) }
+    assert f.l.checkout(s) == NO_CONN
+    end(move f)
+}
+
+test "shedding takes the idle connections of every origin" {
+    let f = balanced([1, 1], .RoundRobin)
+    let closing: Vec<u64> = []
+    assert !f.l.shed(mut closing)
+    let _ = f.l.checkin(f.t.slot(0), 7, 0)
+    let _ = f.l.checkin(f.t.slot(1), 8, 0)
+    assert f.l.shed(mut closing)
+    assert closing == [7, 8]
+    assert !f.l.shed(mut closing)
+    end(move f)
+}
+
+test "without a free port requests get returned connections in their order" {
+    let f = balanced([1], .RoundRobin)
+    let s = f.t.slot(0)
+    assert !f.l.found_no_port(s, 0)
+    f.l.opened(s)
+    assert f.l.found_no_port(s, 1000)
+    assert f.l.held_back(s, 1000) == .Some(1000 + NO_PORT_RETRY_MS)
+    for job in [11u64, 12, 13, 14] { f.l.wait(s, job) }
+    assert f.l.unwait(s, 12) && !f.l.unwait(s, 12)
+    assert f.l.checkin(s, 5, 1000) == .Handed { job: 11 }
+    assert f.l.checkin(s, 5, 1001) == .Handed { job: 13 }
+    // An idle connection belongs to a request that waits.
+    assert f.l.checkout(s) == NO_CONN
+    assert f.l.checkin(s, 5, 1002) == .Handed { job: 14 }
+    assert f.l.checkin(s, 5, 1003) == .Kept
+    assert f.l.checkout(s) == .Some(5)
+    // After a while a dial is worth trying again.
+    assert f.l.held_back(s, 1249) is .Some
+    assert f.l.held_back(s, 1250) is .None
+    assert f.l.held_back(s, 1249) is .None
+    f.l.closed(s)
+    end(move f)
+}
+
+test "a sweep takes out connections idle past the origin's limit" {
+    let f = balanced([1, 1], .RoundRobin)
+    let s = f.t.slot(0)
+    for c in 0..4u64 { let _ = f.l.checkin(s, c, c * 1000) }
+    let closing: Vec<u64> = []
+    f.l.sweep(f.t, 59_999, mut closing)
+    assert closing.len() == 0
+    f.l.sweep(f.t, 61_000, mut closing)
+    assert closing == [0, 1]
+    assert f.l.checkout(s) == .Some(3)
+    // One used again is young again.
+    let _ = f.l.checkin(s, 3, 61_000)
+    f.l.sweep(f.t, 120_000, mut closing)
+    assert closing == [0, 1, 2]
+    // An origin that fails its probe keeps none.
+    let _ = f.l.checkin(f.t.slot(1), 9, 120_000)
+    set_probe(f.t.up, 0, true)
+    f.l.sweep(f.t, 120_000, mut closing)
+    assert closing == [0, 1, 2, 3]
+    assert f.l.checkout(f.t.slot(1)) == .Some(9)
+    end(move f)
+}
+
+test "an idle connection the origin closed is taken out" {
+    let f = balanced([1], .RoundRobin)
+    let s = f.t.slot(0)
+    for c in 0..3u64 { let _ = f.l.checkin(s, c, 0) }
+    assert f.l.forget(s, 1) && !f.l.forget(s, 1)
+    assert f.l.checkout(s) == .Some(2)
+    assert f.l.checkout(s) == .Some(0)
+    end(move f)
+}
+
+test "a reload keeps connections and counters by origin and gives back those of one that left" {
+    let one = [pool([1, 1], .RoundRobin)]
+    let f = fixture([origin("a"), origin("b")], one)
+    let (a, b) = (f.t.slot(0), f.t.slot(1))
+    for (slot, conn) in [(a, 1u64), (b, 2u64)] {
+        f.l.opened(slot)
+        assert f.l.checkin(slot, conn, 0) == .Kept
+    }
+    // A second connection to a, in use.
+    f.l.opened(a)
+    f.l.began(a)
+    f.l.began(b)
+    fail_times(mut f, 1, PASSIVE, 2, 0)
+
+    let closing: Vec<u64> = []
+    let next = reload(mut f, [origin("c"), origin("b")], one, mut closing)
+    assert closing == [1]
+    f.l.closed(a)
+    let c = next.slot(0)
+    assert next.slot(1) == b && c != a && c != b
+    assert f.l.checkout(c) == NO_CONN
+    assert f.l.in_flight(c) == 0 && f.l.in_flight(b) == 1
+    // The third failure in a row, two of them before the reload.
+    assert count_failure(next, mut f.l, 1, PASSIVE, 0) == .Some(10)
+    assert f.l.checkout(b) == .Some(2)
+
+    // The request on a ends under its own generation: its connection is not kept, and nothing
+    // of c's is touched.
+    assert f.l.checkin(a, 3, 0) == .Close
+    f.l.closed(a)
+    f.l.ended(a)
+    assert f.l.in_flight(c) == 0
+
+    // a's slot is taken again once its generation is gone.
+    let Fixture { l, t } = move f
+    l.retire(move t)
+    let up = Upstreams.next(next.up, [origin("d")], [])
+    let last = l.adopt(move up, [origin("d")], 3, mut closing)
+    assert last.slot(0) == a
+    l.retire(move next)
+    l.retire(move last)
+}
+
+test "resolved names are fresh for a while and forgotten by a reload" {
+    let f = balanced([1], .RoundRobin)
+    let s = f.t.slot(0)
+    let addrs = [std.sys.SocketAddr.localhost(80), std.sys.SocketAddr.localhost(81), std.sys.SocketAddr.localhost(82)]
+    assert f.l.resolved(s, 0).len() == 0
+    // The address that took a connection comes first.
+    f.l.remember(s, addrs, 2, 1000)
+    let known = f.l.resolved(s, 1000 + NAME_TTL_MS - 1).to_vec()
+    assert [a.port() for a in known] == [82, 81, 80]
+    assert f.l.resolved(s, 1000 + NAME_TTL_MS).len() == 0
+    let closing: Vec<u64> = []
+    let next = reload(mut f, hosts(1), [], mut closing)
+    assert f.l.resolved(s, 1001).len() == 0
+    f.l.retire(move next)
+    end(move f)
+}

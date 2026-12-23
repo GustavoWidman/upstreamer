@@ -1,0 +1,125 @@
+namespace upstream
+
+/// Runs the next probe when it is due.
+priv fn run(mut p: Probes, t: Table, passed: bool) -> Option<Verdict> {
+    let due = p.deadline() ?? return .None
+    let start = p.next(due) ?? return .None
+    p.finished(t, start.ticket, passed)
+}
+
+test "results in a row flip the verdict after their thresholds" {
+    let origins = [probed("a", 1000)]
+    let f = fixture(origins, [])
+    let p = Probes.new(0, 1, 9)
+    p.adopt(f.t, origins, 0)
+    let none: Option<Verdict> = .None
+    for passed in [false, false, true, false, false] { assert run(mut p, f.t, passed) == none }
+    assert run(mut p, f.t, false) == .Some(Verdict { origin: 0, down: true })
+    assert f.t.up.probe_down(0)
+    for passed in [false, true, false, true] { assert run(mut p, f.t, passed) == none }
+    assert run(mut p, f.t, true) == .Some(Verdict { origin: 0, down: false })
+    assert !f.t.up.probe_down(0)
+    assert run(mut p, f.t, true) == none
+    end(move f)
+}
+
+test "probes start spread over one interval and repeat within a tenth of it" {
+    let origins = [probed("10.0.0.${i}", 10_000) for i in 0..40u64]
+    let f = fixture(origins, [])
+    let p = Probes.new(0, 1, 3)
+    p.adopt(f.t, origins, 5000)
+    let last: Vec<u64> = Vec.filled(40, 0u64)
+    let (early, late) = (std.u64.MAX, 0u64)
+    for _i in 0..400 {
+        let now = p.deadline() ?? 0
+        let s = p.next(now) ?? ProbeStart { ticket: 0, origin: 0 }
+        let before = last[s.origin.to_u64()]
+        if before == 0 {
+            assert now >= 5000 && now < 15_000
+            early = std.num.min(early, now)
+            late = std.num.max(late, now)
+        } else {
+            assert now - before > 9000 && now - before <= 10_000
+        }
+        last[s.origin.to_u64()] = now
+        assert p.finished(f.t, s.ticket, true) is .None
+    }
+    assert !last.contains(0) && late - early > 5000
+    end(move f)
+}
+
+test "at most sixteen probes run at once and one per origin" {
+    let origins = [probed("10.0.0.${i}", 1000) for i in 0..20u64]
+    let f = fixture(origins, [])
+    let p = Probes.new(0, 1, 3)
+    p.adopt(f.t, origins, 0)
+    let seen: Vec<u16> = []
+    let ticket: u64 = 0
+    while p.next(100_000) is .Some(s) {
+        assert !seen.contains(s.origin)
+        seen.push(s.origin)
+        ticket = s.ticket
+    }
+    assert seen.len() == 16
+    assert p.deadline() is .None
+    let _ = p.finished(f.t, ticket, true)
+    assert p.deadline() is .Some
+    assert p.next(100_000) is .Some && p.next(100_000) is .None
+    end(move f)
+}
+
+test "every origin with a probe belongs to one core and stays with it" {
+    let origins = [probed("10.0.0.${i}", 1000) for i in 0..64u64]
+    origins.push(origin("unprobed"))
+    let f = fixture(origins, [])
+    let owned: u64 = 0
+    for core in 0..4u16 {
+        let p = Probes.new(core, 4, 1)
+        p.adopt(f.t, origins, 0)
+        assert p.streaks.len() > 5
+        for s in p.streaks { assert identity_hash(origins[s.origin.to_u64()]) % 4 == core.to_u64() }
+        owned += p.streaks.len()
+    }
+    assert owned == 64
+    end(move f)
+}
+
+test "a reload keeps results in a row and withdraws a verdict nobody checks" {
+    let before = [probed("a", 1000), probed("b", 1000)]
+    let f = fixture(before, [])
+    let p = Probes.new(0, 1, 9)
+    p.adopt(f.t, before, 0)
+    // Both have failed twice, and a probe of each is running.
+    let tickets: Vec<ProbeStart> = []
+    for round in 0..3u64 {
+        tickets.clear()
+        while p.next((round + 1) * 100_000) is .Some(s) { tickets.push(s) }
+        assert tickets.len() == 2
+        if round < 2 { for s in tickets { assert p.finished(f.t, s.ticket, false) is .None } }
+    }
+    let after = [origin("x"), probed("b", 1000), probed("a", 1000)]
+    let closing: Vec<u64> = []
+    let t = reload(mut f, after, [], mut closing)
+    p.adopt(t, after, 300_000)
+    assert p.next(1u64 << 40) is .None
+    for s in tickets {
+        // The verdict names the origin by its new index.
+        assert p.finished(t, s.ticket, false) == .Some(Verdict { origin: 2 - s.origin, down: true })
+    }
+    assert t.up.probe_down(1) && t.up.probe_down(2) && !t.up.probe_down(0)
+
+    // b is probed no more, and a's result comes after a left.
+    let start = p.next(1u64 << 40) ?? ProbeStart { ticket: 0, origin: 0 }
+    let last = [origin("b")]
+    let up = Upstreams.next(t.up, last, [])
+    let u = f.l.adopt(move up, last, 4, mut closing)
+    assert u.up.probe_down(0)
+    p.adopt(u, last, 400_000)
+    assert !u.up.probe_down(0)
+    assert p.finished(u, start.ticket, false) is .None
+    assert !u.up.probe_down(0)
+    assert p.running == 0 && p.deadline() is .None
+    f.l.retire(move u)
+    f.l.retire(move t)
+    end(move f)
+}

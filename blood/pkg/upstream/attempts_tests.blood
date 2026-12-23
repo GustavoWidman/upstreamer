@@ -1,0 +1,123 @@
+namespace upstream
+
+priv fn failing(retries: u8, weights: [u16]) -> Fixture {
+    let statuses = plan.StatusSet.new()
+    let _ = statuses.insert(503)
+    let p = plan.PoolPlan { retries, fail_statuses: statuses, ..pool(weights, .RoundRobin) }
+    fixture(hosts(weights.len()), [p])
+}
+
+priv fn next(a: Attempts, mut f: Fixture) -> Next { a.next(mut f.t, f.l, .None, 0) }
+
+/// The origin of the next attempt, which there must be.
+priv fn origin_of(a: Attempts, mut f: Fixture) -> u16 {
+    match next(a, mut f) { .Origin(o) => o, .Failed(_) | .NoOrigin { .. } => NOBODY }
+}
+
+priv fn again(mut a: Attempts, mut f: Fixture, origin: u16, ended: Ended, replayable: bool) -> bool {
+    a.settle(f.t, mut f.l, origin, ended, replayable, 0).again
+}
+
+test "a single origin gets one attempt and has no health" {
+    let f = failing(3, [1, 1])
+    let a = Attempts.new()
+    a.start(.Origin(1))
+    assert !a.is_pool()
+    for _i in 0..10 {
+        assert origin_of(a, mut f) == 1
+        assert !again(mut a, mut f, 1, .Failed(.Dial), true)
+    }
+    assert f.t.up.eligible(1, 0)
+    end(move f)
+}
+
+test "a failed attempt moves to another origin while retries are left" {
+    let f = failing(2, [1, 1, 1])
+    let a = Attempts.new()
+    for _i in 0..3 {
+        a.start(.Pool(0))
+        let first = origin_of(a, mut f)
+        assert again(mut a, mut f, first, .Failed(.Dial), true)
+        let second = origin_of(a, mut f)
+        assert again(mut a, mut f, second, .Answered(503), true)
+        let third = origin_of(a, mut f)
+        assert first != second && second != third && first != third
+        // The last answer is passed on, whatever it is.
+        assert !again(mut a, mut f, third, .Answered(503), true)
+        count_success(f.t, mut f.l, 0, 0)
+        count_success(f.t, mut f.l, 1, 0)
+        count_success(f.t, mut f.l, 2, 0)
+    }
+    end(move f)
+}
+
+test "only a failed attempt of a request that can be sent again is repeated" {
+    let f = failing(1, [1, 1])
+    let a = Attempts.new()
+    a.start(.Pool(0))
+    assert !again(mut a, mut f, 0, .Answered(200), true)
+    assert !again(mut a, mut f, 0, .Answered(500), true)
+    assert !again(mut a, mut f, 0, .Failed(.ClientGone), true)
+    assert !again(mut a, mut f, 0, .Failed(.Reset), false)
+    assert again(mut a, mut f, 0, .Failed(.Tls), true)
+    assert !again(mut a, mut f, 1, .Failed(.Tls), true)
+    end(move f)
+}
+
+test "what counts against an origin" {
+    let f = failing(0, [1, 1])
+    let a = Attempts.new()
+    a.start(.Pool(0))
+    let failures: Vec<Failure> = [.Dial, .DialTimeout, .Tls, .HeaderTimeout, .Reset, .BadResponse]
+    for x in failures {
+        for _i in 0..2 { assert a.settle(f.t, mut f.l, 0, .Failed(x), false, 0).ejected_until is .None }
+        // The client's going away neither counts nor breaks the row.
+        let _ = a.settle(f.t, mut f.l, 0, .Failed(.ClientGone), false, 0)
+        assert a.settle(f.t, mut f.l, 0, .Answered(200), false, 0).ejected_until is .None
+        assert f.t.up.eligible(0, 0)
+    }
+    for _i in 0..2 { let _ = a.settle(f.t, mut f.l, 0, .Answered(503), false, 0) }
+    let _ = a.settle(f.t, mut f.l, 0, .Failed(.ClientGone), false, 0)
+    assert a.settle(f.t, mut f.l, 0, .Answered(503), false, 0).ejected_until == .Some(10)
+    assert origin_of(a, mut f) == 1 && origin_of(a, mut f) == 1
+    end(move f)
+}
+
+test "without passive checks nothing is counted" {
+    let p = plan.PoolPlan { passive: .None, ..pool([1], .RoundRobin) }
+    let f = fixture(hosts(1), [p])
+    let a = Attempts.new()
+    a.start(.Pool(0))
+    for _i in 0..20 { let _ = a.settle(f.t, mut f.l, 0, .Failed(.Dial), false, 0) }
+    assert f.t.up.eligible(0, 0)
+    end(move f)
+}
+
+test "with no origin left the last failure is the answer" {
+    let f = failing(1, [1, 1])
+    let a = Attempts.new()
+    a.start(.Pool(0))
+    let first = origin_of(a, mut f)
+    assert again(mut a, mut f, first, .Failed(.DialTimeout), true)
+    set_probe(f.t.up, 0, true)
+    set_probe(f.t.up, 1, true)
+    assert next(a, mut f) == .Failed(.DialTimeout)
+    a.start(.Pool(0))
+    assert next(a, mut f) == .NoOrigin { retry_after: 1 }
+    end(move f)
+}
+
+test "statuses of failures" {
+    assert Failure.Dial.status() == 502 && Failure.Reset.status() == 502 && Failure.BadResponse.status() == 502
+    assert Failure.DialTimeout.status() == 504 && Failure.HeaderTimeout.status() == 504
+}
+
+test "what may be sent again" {
+    assert replayable(.Get, false, false) && replayable(.Delete, false, false)
+    assert !replayable(.Post, false, false) && !replayable(.Get, true, false) && !replayable(.Get, false, true)
+    assert redials(.Reset, true, false, true)
+    assert !redials(.Reset, false, false, true)
+    assert !redials(.Reset, true, true, true)
+    assert !redials(.Reset, true, false, false)
+    assert !redials(.HeaderTimeout, true, false, true)
+}

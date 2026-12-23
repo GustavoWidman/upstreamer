@@ -1,0 +1,181 @@
+namespace upstream
+
+// Choosing an origin for one attempt. A pick reads the pool's members, each candidate's health
+// (relaxed loads) and this core's requests in flight, and writes only this core's cursor and
+// random state. Round robin, two choices and hash cost O(1) when members are healthy, least
+// requests O(n).
+//
+// Passes run in order until one finds a member:
+//   0. probe up, not ejected, not tried by this request;
+//   1. probe up, not ejected: a retry reuses an origin when no other is left;
+//   2. and 3. the same with ejections ignored. They matter only when passive checks have ejected
+//      every member whose probe is up: an outage of every origin at once is more likely a shared
+//      cause than every origin broken, and refusing all traffic would turn a blip into an outage.
+priv const PASSES: u64 = 4
+
+/// Slots of a key that are tried before round robin.
+priv const PROBES: u64 = 8
+
+@derive(Copy, Eq)
+pub enum Pick {
+    Origin(u16),
+    /// Every member fails its probe or weighs nothing. One could be back after `retry_after`
+    /// seconds, at least 1.
+    None { retry_after: u32 },
+}
+
+/// The origin for the next attempt. `tried` are the origins that earlier attempts of the request
+/// used. `hash` is the hash with seed 0 of the request's key under a hash policy; without one,
+/// or once the slots of the key are all out, that policy is round robin.
+///
+/// - Round robin: the next eligible entry of the weighted sequence.
+/// - Least requests: the fewest requests in flight per unit of weight, ties in turn.
+/// - Two choices: two members drawn by weight, the one with fewer in flight per unit of weight.
+/// - Hash: the member that owns the key's Maglev slot, else that of seven more slots.
+pub fn Table.pick(mut t: Table, l: Pools, pool: u16, tried: [u16], hash: Option<u64>, now_s: u32) -> Pick {
+    let s = t.states[pool.to_u64()]
+    let picked = t.up.layout.with { x =>
+        let m = x.pools[pool.to_u64()]
+        match choose(m, t.up, t.slots, l, mut s, tried, hash, now_s) {
+            .Some(i) => Pick.Origin(m.origins[i])
+            .None => Pick.None { retry_after: retry_after(m, x.probe_s, t.up, now_s) }
+        }
+    }
+    t.states[pool.to_u64()] = s
+    picked
+}
+
+priv fn choose(m: Members, up: Upstreams, slots: [u32], l: Pools, mut s: State, tried: [u16], hash: Option<u64>, now_s: u32) -> Option<u64> {
+    match m.policy {
+        .RoundRobin => in_turn(m, up, mut s, tried, now_s)
+        .LeastRequests => least(m, up, slots, l, mut s, tried, now_s)
+        .P2c => two_choices(m, up, slots, l, mut s, tried, now_s)
+        .Hash => {
+            if hash is .Some(h) {
+                if hashed(m, up, tried, h, now_s) is .Some(i) { return .Some(i) }
+            }
+            in_turn(m, up, mut s, tried, now_s)
+        }
+    }
+}
+
+/// Whether member `i` may be picked in `pass`.
+@inline
+priv fn eligible(m: Members, up: Upstreams, tried: [u16], now_s: u32, i: u64, pass: u64) -> bool {
+    let origin = m.origins[i]
+    let out = up.cells[origin.to_u64()].with { c =>
+        c.probe_down.load(.Relaxed) || (pass < 2 && c.ejected_until.load(.Relaxed) > now_s)
+    }
+    if out { return false }
+    if pass % 2 == 0 {
+        for t in tried { if t == origin { return false } }
+    }
+    true
+}
+
+priv fn in_turn(m: Members, up: Upstreams, mut s: State, tried: [u16], now_s: u32) -> Option<u64> {
+    let n = m.sequence.len()
+    if n == 0 { return .None }
+    let start = if s.cursor < n { s.cursor } else { s.cursor % n }
+    for pass in 0..PASSES {
+        let at = start
+        for _k in 0..n {
+            let i = m.sequence[at].to_u64()
+            at = if at + 1 == n { 0 } else { at + 1 }
+            if eligible(m, up, tried, now_s, i, pass) {
+                s.cursor = at
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+/// Requests in flight to member `i` on this core.
+@inline
+priv fn load(m: Members, slots: [u32], l: Pools, i: u64) -> u64 {
+    l.in_flight(slots[m.origins[i].to_u64()]).to_u64()
+}
+
+/// Whether member `a` with `on_a` requests is strictly less loaded per unit of weight than `b`.
+@inline
+priv fn lighter(m: Members, a: u64, on_a: u64, b: u64, on_b: u64) -> bool {
+    on_a * m.weights[b].to_u64() < on_b * m.weights[a].to_u64()
+}
+
+priv fn least(m: Members, up: Upstreams, slots: [u32], l: Pools, mut s: State, tried: [u16], now_s: u32) -> Option<u64> {
+    let n = m.origins.len()
+    if n == 0 { return .None }
+    let start = s.cursor % n
+    s.cursor = start + 1
+    for pass in 0..PASSES {
+        let best = n
+        let on_best: u64 = 0
+        for k in 0..n {
+            let i = if start + k < n { start + k } else { start + k - n }
+            if m.weights[i] == 0 || !eligible(m, up, tried, now_s, i, pass) { continue }
+            let on_i = load(m, slots, l, i)
+            if best == n || lighter(m, i, on_i, best, on_best) {
+                best = i
+                on_best = on_i
+            }
+        }
+        if best < n { return .Some(best) }
+    }
+    .None
+}
+
+priv fn two_choices(m: Members, up: Upstreams, slots: [u32], l: Pools, mut s: State, tried: [u16], now_s: u32) -> Option<u64> {
+    let n = m.sequence.len()
+    if n < 2 { return in_turn(m, up, mut s, tried, now_s) }
+    let r = draw(mut s.random)
+    let at = ((r & 0xffff_ffff) * n) >> 32
+    let a = m.sequence[at].to_u64()
+    // The second draw is among the other positions. A heavy member holds several, so if it drew
+    // itself, the next entry of another member stands in.
+    let from = at + 1 + (((r >> 32) * (n - 1)) >> 32)
+    let b = a
+    for k in 0..n - 1 {
+        b = m.sequence[(from + k) % n].to_u64()
+        if b != a { break }
+    }
+    let ok_a = eligible(m, up, tried, now_s, a, 0)
+    let ok_b = b != a && eligible(m, up, tried, now_s, b, 0)
+    if ok_a && ok_b {
+        .Some(if lighter(m, b, load(m, slots, l, b), a, load(m, slots, l, a)) { b } else { a })
+    } else if ok_a {
+        .Some(a)
+    } else if ok_b {
+        .Some(b)
+    } else {
+        in_turn(m, up, mut s, tried, now_s)
+    }
+}
+
+/// The key's slot and the seven derived from it, healthy and untried members only: a key whose
+/// origin is out goes round robin rather than to the origin of some other key.
+priv fn hashed(m: Members, up: Upstreams, tried: [u16], hash: u64, now_s: u32) -> Option<u64> {
+    let n = m.maglev.len()
+    if n == 0 { return .None }
+    let probe = mix(hash)
+    for _k in 0..PROBES {
+        let i = m.maglev[std.u64.mul_hi(probe, n)].to_u64()
+        if eligible(m, up, tried, now_s, i, 0) { return .Some(i) }
+        probe = probe.wrapping_add(GOLDEN)
+    }
+    .None
+}
+
+/// Seconds until the first member could be picked again, at least 1. One that fails its probe
+/// could be back after a probe interval; one of weight 0 never.
+priv fn retry_after(m: Members, probe_s: [u32], up: Upstreams, now_s: u32) -> u32 {
+    let soonest: Option<u32> = .None
+    for i in 0..m.origins.len() {
+        if m.weights[i] == 0 { continue }
+        let until = up.ejected_until(m.origins[i])
+        let wait: u32 = if until > now_s { until - now_s } else { 0 }
+        if up.probe_down(m.origins[i]) { wait = std.num.max(wait, probe_s[m.origins[i].to_u64()]) }
+        soonest = .Some(if soonest is .Some(s) { std.num.min(s, wait) } else { wait })
+    }
+    std.num.max(soonest ?? 1, 1)
+}

@@ -1,0 +1,171 @@
+namespace upstream
+
+/// What one pool picks from and the tables its policy needs, built once per plan.
+priv struct Members {
+    origins: Vec<u16>,
+    /// As long as `origins`; 0 is never picked.
+    weights: Vec<u16>,
+    policy: Policy,
+    /// Indices into `origins`, interleaved by weight: what round robin walks and two choices
+    /// draw from. Empty for least requests, which reads the weights.
+    sequence: Vec<u16>,
+    /// Maglev's slots, indices into `origins`; empty without a hash policy.
+    maglev: Vec<u16>,
+    retries: u8,
+    fail_statuses: plan.StatusSet,
+    passive: Option<plan.Passive>,
+}
+
+@derive(Copy, Eq)
+priv enum Policy { RoundRobin, LeastRequests, P2c, Hash }
+
+priv fn members(p: plan.PoolPlan, origins: [plan.OriginSpec]) -> Members {
+    let weights = [m.weight for m in p.members]
+    let policy: Policy = match p.balance {
+        .RoundRobin => .RoundRobin,
+        .LeastRequests => .LeastRequests,
+        .P2c => .P2c,
+        .Hash(_) => .Hash,
+    }
+    let slots: Vec<u16> = if policy == .Hash {
+        let hashes = [identity_hash(origins[m.origin.to_u64()]) for m in p.members]
+        maglev(hashes, weights, maglev_size(hashes.len()))
+    } else {
+        []
+    }
+    Members {
+        origins: [m.origin for m in p.members],
+        sequence: if policy == .LeastRequests { [] } else { sequence(weights) },
+        weights: move weights,
+        policy,
+        maglev: move slots,
+        retries: p.retries,
+        fail_statuses: p.fail_statuses,
+        passive: p.passive,
+    }
+}
+
+/// The longest weighted sequence. Larger sums of weights are scaled down to fit, and every
+/// member with a weight keeps an entry.
+priv const MAX_SEQUENCE: u64 = 4096
+
+/// Smooth weighted round robin, unrolled over one period: each member appears `weight` times,
+/// spread out rather than in runs. Weights are divided by their common divisor first. Members of
+/// weight 0 never appear.
+priv fn sequence(weights: [u16]) -> Vec<u16> {
+    let divisor: u64 = 0
+    for w in weights { divisor = gcd(divisor, w.to_u64()) }
+    if divisor == 0 { return [] }
+    let scaled = [w.to_u64() / divisor for w in weights]
+    let total: u64 = 0
+    for w in scaled { total += w }
+    if total > MAX_SEQUENCE {
+        let sum: u64 = 0
+        for i in 0..scaled.len() {
+            if scaled[i] > 0 { scaled[i] = std.num.max(scaled[i] * MAX_SEQUENCE / total, 1) }
+            sum += scaled[i]
+        }
+        total = sum
+    }
+    let credit: Vec<i64> = Vec.filled(scaled.len(), 0i64)
+    let out: Vec<u16> = Vec.with_capacity(total)
+    for _i in 0..total {
+        let best = scaled.len()
+        for i in 0..scaled.len() {
+            if scaled[i] == 0 { continue }
+            credit[i] += scaled[i].to_i64()
+            if best == scaled.len() || credit[i] > credit[best] { best = i }
+        }
+        credit[best] -= total.to_i64()
+        out.push(best.to_u16())
+    }
+    out
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 {
+    let (x, y) = (a, b)
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+// Maglev lookup tables (Eisenbud et al., NSDI 2016). Each member walks its own permutation of
+// the slots, an offset and a skip derived from its identity, and claims the next free slot of it
+// in turn; a member of a larger weight takes turns proportionally more often. Removing one member
+// frees only its slots, which the others claim along their own walks, so keys of the members that
+// remain mostly stay.
+
+/// The largest table: a prime above 2^16.
+priv const MAX_SIZE: u64 = 65537
+/// The smallest: about 1% balance for up to 20 members.
+priv const MIN_SIZE: u64 = 2048
+priv const FREE: u16 = 0xffff
+
+/// The smallest prime at or above 100 slots a member rounded up to a power of two, between 2048
+/// and 65537. The size is part of every key's slot, so it changes only when the member count
+/// crosses such a band.
+priv fn maglev_size(n: u64) -> u64 {
+    let want = std.num.min(n, MAX_SIZE) * 100
+    let size = MIN_SIZE
+    while size < want { size *= 2 }
+    size = std.num.min(size, MAX_SIZE)
+    while !is_prime(size) { size += 1 }
+    size
+}
+
+priv fn is_prime(n: u64) -> bool {
+    let d: u64 = 2
+    while d * d <= n {
+        if n % d == 0 { return false }
+        d += 1
+    }
+    n >= 2
+}
+
+/// A member's walk over the slots.
+@derive(Copy)
+priv struct Walk { hash: u64, member: u16, weight: u64, at: u64, skip: u64, placed: u64 }
+
+/// Slot to index into the members. Identity, not position, seeds each walk and orders the turns,
+/// so replicas that list the same members in another order build the same table. Empty when no
+/// member has a weight.
+priv fn maglev(hashes: [u64], weights: [u16], size: u64) -> Vec<u16> {
+    let walks: Vec<Walk> = []
+    let heaviest: u64 = 0
+    for i in 0..hashes.len() {
+        if weights[i] == 0 { continue }
+        let weight = weights[i].to_u64()
+        heaviest = std.num.max(heaviest, weight)
+        walks.push(Walk {
+            hash: hashes[i],
+            member: i.to_u16(),
+            weight,
+            at: mix(hashes[i] ^ GOLDEN) % size,
+            skip: mix(hashes[i] ^ 0xc2b2_ae3d_27d4_eb4f) % (size - 1) + 1,
+            placed: 0,
+        })
+    }
+    if walks.len() == 0 { return [] }
+    walks.sort_by({ (a: Walk, b: Walk) -> std.Ordering =>
+        if a.hash != b.hash { a.hash.cmp(b.hash) } else { a.member.cmp(b.member) }
+    })
+    let slots: Vec<u16> = Vec.filled(size, FREE)
+    let filled: u64 = 0
+    let round: u64 = 0
+    while filled < size {
+        round += 1
+        for k in 0..walks.len() {
+            // A member takes a turn while its share of the slots is ahead of what it holds:
+            // equal weights alternate.
+            if filled == size || walks[k].placed * heaviest >= round * walks[k].weight { continue }
+            while slots[walks[k].at] != FREE { walks[k].at = (walks[k].at + walks[k].skip) % size }
+            slots[walks[k].at] = walks[k].member
+            walks[k].placed += 1
+            filled += 1
+        }
+    }
+    slots
+}

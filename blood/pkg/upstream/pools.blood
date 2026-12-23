@@ -1,0 +1,269 @@
+namespace upstream
+
+// What one core keeps of the origins it talks to, for as long as it lives: idle connections,
+// requests in flight, failures in a row, resolved names. Connections and requests are the
+// caller's: here they are numbers it chose.
+//
+// Each origin has a slot, found by identity when a generation is adopted and stable while a
+// generation, a connection or a request uses it. A request that started under an older
+// generation therefore counts on its own origin whatever index that has since got.
+//
+// Idle connections are a stack: the most recently used one is the warmest and the least likely
+// to have been closed by the origin. Nothing bounds their number but their age. The stack leaves
+// those a lighter load does not need untouched, so they reach the idle limit, while a core whose
+// requests come in bursts keeps one for each request of a burst. Closing them between bursts
+// would cost a dial each and, for the minute a closed connection holds its local port, run the
+// host out of ports to the origin.
+
+/// How long a resolved name is used before it is resolved again.
+pub const NAME_TTL_MS: u64 = 30_000
+/// How long after a dial that found every local port taken the next one is tried. Such a dial
+/// has searched the whole range.
+pub const NO_PORT_RETRY_MS: u64 = 250
+
+pub struct Pools { priv slots: Vec<Slot> }
+
+priv struct Slot {
+    id: Identity,
+    /// The generations that name the origin.
+    holders: u32 = 0,
+    /// The latest generation names it: a connection given back is kept.
+    current: bool = false,
+    idle_ms: u64 = 0,
+    /// Oldest first.
+    idle: Vec<Idle> = [],
+    /// Requests of pool targets on their way to the origin or answered by it.
+    in_flight: u32 = 0,
+    /// Failed attempts in a row, for passive checks.
+    fails: u8 = 0,
+    /// Connections to the origin, idle or not.
+    open: u32 = 0,
+    /// Until when a dial is not worth trying, as the last one found no free local port.
+    no_port_until: Option<u64> = .None,
+    /// Requests that wait for a connection because there is no port for another, longest first.
+    waiting: Vec<u64> = [],
+    names: Vec<std.sys.SocketAddr> = [],
+    resolved_at: u64 = 0,
+}
+
+@derive(Copy)
+priv struct Idle { conn: u64, since: u64 }
+
+/// What becomes of a connection given back.
+@derive(Copy, Eq)
+pub enum Returned {
+    Kept,
+    /// Request `job` waited for it and owns it.
+    Handed { job: u64 },
+    /// No current generation has the origin: close it.
+    Close,
+}
+
+/// One generation as a core sees it: its share of the upstreams, where its origins are in the
+/// core's `Pools`, and the state of its balancers.
+pub linear struct Table {
+    pub up: Upstreams,
+    /// Slot of each origin, by its index in the plan.
+    priv slots: Vec<u32>,
+    priv states: Vec<State>,
+}
+
+/// A balancer's state on one core.
+@derive(Copy)
+priv struct State {
+    /// Position in the pool's sequence, or its members for least requests. Starts at random so
+    /// cores do not walk in lockstep.
+    cursor: u64,
+    random: Random,
+}
+
+pub fn Pools.new() -> Pools { Pools { slots: [] } }
+
+/// The table of a new generation, which later connections belong to. `origins` are the plan's
+/// that `up` was made for. `seed` should differ by core and generation. Idle connections to
+/// origins that left go to `closing`, for the caller to close. Resolved names are forgotten.
+pub fn Pools.adopt(mut l: Pools, move up: Upstreams, origins: [plan.OriginSpec], seed: u64, mut closing: Vec<u64>) -> Table {
+    for s in mut l.slots { s.current = false }
+    let slots: Vec<u32> = []
+    for o in origins {
+        let at = claim(mut l, identity(o))
+        l.slots[at].holders += 1
+        l.slots[at].current = true
+        l.slots[at].idle_ms = o.idle
+        l.slots[at].names.clear()
+        slots.push(at.to_u32())
+    }
+    for s in mut l.slots { if !s.current { drain(mut s, mut closing) } }
+    let count = up.layout.with { x => x.pools.len() }
+    let states: Vec<State> = []
+    for i in 0..count {
+        let r = random(seed.wrapping_add((i + 1).wrapping_mul(GOLDEN)))
+        states.push(State { cursor: r.state >> 32, random: r })
+    }
+    Table { up: move up, slots: move slots, states: move states }
+}
+
+/// Ends a generation that no request uses any more.
+pub fn Pools.retire(mut l: Pools, move t: Table) {
+    let Table { up, slots, states: _ } = move t
+    for s in slots { l.slots[s.to_u64()].holders -= 1 }
+    Upstreams.release(move up)
+}
+
+/// The slot of the origin with `id`: its own, else an unused one, else a new one.
+priv fn claim(mut l: Pools, move id: Identity) -> u64 {
+    let vacant = l.slots.len()
+    for i in 0..l.slots.len() {
+        if unused(l.slots[i]) { vacant = i } else if l.slots[i].id == id { return i }
+    }
+    let fresh = Slot { id: move id }
+    if vacant < l.slots.len() { l.slots[vacant] = move fresh } else { l.slots.push(move fresh) }
+    vacant
+}
+
+priv fn unused(s: Slot) -> bool { s.holders == 0 && s.open == 0 && s.in_flight == 0 && s.waiting.len() == 0 }
+
+priv fn drain(mut s: Slot, mut closing: Vec<u64>) {
+    for i in s.idle { closing.push(i.conn) }
+    s.idle.clear()
+}
+
+/// The slot of the plan's origin `origin`: what a connection to it carries and the calls below
+/// take.
+@inline
+pub fn Table.slot(t: Table, origin: u16) -> u32 { t.slots[origin.to_u64()] }
+
+/// Counts a new connection.
+pub fn Pools.opened(mut l: Pools, slot: u32) { l.slots[slot.to_u64()].open += 1 }
+
+/// Counts a connection that was closed, whoever closed it. An idle one is taken out with
+/// `Pools.forget` first.
+pub fn Pools.closed(mut l: Pools, slot: u32) { l.slots[slot.to_u64()].open -= 1 }
+
+/// Counts a request in flight to a pool's origin, from before its dial.
+pub fn Pools.began(mut l: Pools, slot: u32) { l.slots[slot.to_u64()].in_flight += 1 }
+
+pub fn Pools.ended(mut l: Pools, slot: u32) { l.slots[slot.to_u64()].in_flight -= 1 }
+
+@inline
+pub fn Pools.in_flight(l: Pools, slot: u32) -> u32 { l.slots[slot.to_u64()].in_flight }
+
+/// Takes the newest idle connection. The caller checks that the origin neither closed it nor
+/// sent bytes meanwhile, else closes it and asks again. None while requests wait for one.
+pub fn Pools.checkout(mut l: Pools, slot: u32) -> Option<u64> {
+    let i = slot.to_u64()
+    if l.slots[i].waiting.len() > 0 { return .None }
+    let n = l.slots[i].idle.len()
+    if n == 0 { return .None }
+    let conn = l.slots[i].idle[n - 1].conn
+    l.slots[i].idle.truncate(n - 1)
+    .Some(conn)
+}
+
+/// Gives back a connection whose last response was fully read and allowed reuse. The request
+/// that has waited longest gets it, if any.
+pub fn Pools.checkin(mut l: Pools, slot: u32, conn: u64, now_ms: u64) -> Returned {
+    let i = slot.to_u64()
+    if l.slots[i].waiting.len() > 0 {
+        let job = l.slots[i].waiting.remove(0) ?? return .Close
+        return .Handed { job }
+    }
+    if !l.slots[i].current { return .Close }
+    l.slots[i].idle.push(Idle { conn, since: now_ms })
+    .Kept
+}
+
+/// Takes one idle connection out, for a poll that found it closed. False when it is not idle.
+pub fn Pools.forget(mut l: Pools, slot: u32, conn: u64) -> bool {
+    let i = slot.to_u64()
+    let at = l.slots[i].idle.len()
+    while at > 0 {
+        at -= 1
+        if l.slots[i].idle[at].conn == conn {
+            let _ = l.slots[i].idle.remove(at) ?? Idle { conn, since: 0 }
+            return true
+        }
+    }
+    false
+}
+
+/// Takes out, for the caller to close, the connections idle past their origin's limit and every
+/// idle one to an origin that fails its probe, so requests start on fresh ones when it passes
+/// again. `t` is the current generation's table. The connections a burst left age out together,
+/// so the caller spreads the closing.
+pub fn Pools.sweep(mut l: Pools, t: Table, now_ms: u64, mut closing: Vec<u64>) {
+    for origin in 0..t.slots.len() {
+        let i = t.slots[origin].to_u64()
+        if t.up.probe_down(origin.to_u16()) {
+            drain(mut l.slots[i], mut closing)
+            continue
+        }
+        let old: u64 = 0
+        for c in l.slots[i].idle {
+            if now_ms < c.since + l.slots[i].idle_ms { break }
+            closing.push(c.conn)
+            old += 1
+        }
+        if old == 0 { continue }
+        let left = l.slots[i].idle.len() - old
+        for k in 0..left { l.slots[i].idle[k] = l.slots[i].idle[k + old] }
+        l.slots[i].idle.truncate(left)
+    }
+}
+
+/// Takes out every idle connection, for a process out of file descriptors: one that may be used
+/// again is worth less than one a client or a request waits for. False when there was none.
+pub fn Pools.shed(mut l: Pools, mut closing: Vec<u64>) -> bool {
+    let before = closing.len()
+    for s in mut l.slots { drain(mut s, mut closing) }
+    closing.len() > before
+}
+
+/// Records that a dial found no local port. True: wait for a connection instead, with
+/// `Pools.wait`. False: this core has no connection to the origin that could be given back, and
+/// the dial has failed, as the same error says that the host has no address to dial from.
+pub fn Pools.found_no_port(mut l: Pools, slot: u32, now_ms: u64) -> bool {
+    let i = slot.to_u64()
+    if l.slots[i].open == 0 { return false }
+    l.slots[i].no_port_until = .Some(now_ms + NO_PORT_RETRY_MS)
+    true
+}
+
+/// Whether to dial. `.Some(until)`: dials find no local port, so wait until that millisecond for
+/// a connection and then ask again.
+pub fn Pools.held_back(mut l: Pools, slot: u32, now_ms: u64) -> Option<u64> {
+    let i = slot.to_u64()
+    if l.slots[i].no_port_until is .Some(until) {
+        if now_ms < until { return .Some(until) }
+        l.slots[i].no_port_until = .None
+    }
+    .None
+}
+
+/// Queues request `job` for the next connection given back.
+pub fn Pools.wait(mut l: Pools, slot: u32, job: u64) { l.slots[slot.to_u64()].waiting.push(job) }
+
+/// Takes `job` out of the queue: it dials, or its client left. False when it did not wait.
+pub fn Pools.unwait(mut l: Pools, slot: u32, job: u64) -> bool {
+    let i = slot.to_u64()
+    let at = l.slots[i].waiting.find_index({ j => j == job }) ?? return false
+    let _ = l.slots[i].waiting.remove(at) ?? 0
+    true
+}
+
+/// The addresses of the origin's name, the one that last took a connection first. Empty when
+/// they are not known or no longer fresh.
+pub fn Pools.resolved(l: Pools, slot: u32, now_ms: u64) -> [std.sys.SocketAddr] {
+    let s = l.slots[slot.to_u64()]
+    if now_ms < s.resolved_at + NAME_TTL_MS { s.names } else { s.names[0..0] }
+}
+
+/// Remembers what the origin's name resolved to, `first` being the address that took a
+/// connection, or forgets it when `addrs` is empty because none did.
+pub fn Pools.remember(mut l: Pools, slot: u32, addrs: [std.sys.SocketAddr], first: u64, now_ms: u64) {
+    let i = slot.to_u64()
+    l.slots[i].names.clear()
+    for a in addrs { l.slots[i].names.push(a) }
+    if first > 0 && first < addrs.len() { l.slots[i].names.swap(0, first) }
+    l.slots[i].resolved_at = now_ms
+}

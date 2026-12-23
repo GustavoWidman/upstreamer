@@ -1,0 +1,86 @@
+namespace upstream
+
+/// One generation of one pool on one core.
+priv linear struct Fixture { l: Pools, t: Table }
+
+priv fn origin(host: str) -> plan.OriginSpec {
+    plan.OriginSpec { host: host.clone(), port: 80, addr: .None, tls: .None, idle: 60_000, probe: .None }
+}
+
+priv fn hosts(n: u64) -> Vec<plan.OriginSpec> { [origin("10.0.0.${i + 1}") for i in 0..n] }
+
+priv fn probe(interval: u64) -> plan.Probe {
+    let expect = plan.StatusSet.new()
+    let _ = expect.insert(200)
+    plan.Probe { request: "GET / HTTP/1.1\r\n\r\n", interval, timeout: 1000, expect, healthy_after: 2, unhealthy_after: 3 }
+}
+
+priv fn probed(host: str, interval: u64) -> plan.OriginSpec { plan.OriginSpec { probe: .Some(probe(interval)), ..origin(host) } }
+
+priv const PASSIVE: plan.Passive = plan.Passive { max_fails: 3, cooldown_s: 10 }
+
+priv fn pool(weights: [u16], move balance: plan.Balance) -> plan.PoolPlan {
+    plan.PoolPlan {
+        members: [plan.Member { origin: i.to_u16(), weight: weights[i] } for i in 0..weights.len()],
+        balance: move balance,
+        retries: 1,
+        fail_statuses: plan.StatusSet.new(),
+        passive: .Some(PASSIVE),
+    }
+}
+
+priv fn hash_policy() -> plan.Balance { .Hash(.RemoteHost) }
+
+priv fn fixture(origins: [plan.OriginSpec], pools: [plan.PoolPlan]) -> Fixture {
+    let none = Upstreams.empty()
+    let up = Upstreams.next(none, origins, pools)
+    Upstreams.release(move none)
+    let l = Pools.new()
+    let closing: Vec<u64> = []
+    let t = l.adopt(move up, origins, 1, mut closing)
+    Fixture { l: move l, t: move t }
+}
+
+priv fn balanced(weights: [u16], move balance: plan.Balance) -> Fixture {
+    fixture(hosts(weights.len()), [pool(weights, move balance)])
+}
+
+priv fn end(move f: Fixture) {
+    let Fixture { l, t } = move f
+    l.retire(move t)
+}
+
+/// The table of the generation after `t`, which stays usable.
+priv fn reload(mut f: Fixture, origins: [plan.OriginSpec], pools: [plan.PoolPlan], mut closing: Vec<u64>) -> Table {
+    let up = Upstreams.next(f.t.up, origins, pools)
+    f.l.adopt(move up, origins, 2, mut closing)
+}
+
+priv const NOBODY: u16 = 0xffff
+
+/// The origin picked, `NOBODY` for none.
+priv fn picked(mut f: Fixture, tried: [u16], hash: Option<u64>, now_s: u32) -> u16 {
+    match f.t.pick(f.l, 0, tried, hash, now_s) { .Origin(o) => o, .None { .. } => NOBODY }
+}
+
+/// Picks per origin over `n` picks without a key.
+priv fn counts(mut f: Fixture, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(f.t.slots.len(), 0u64)
+    for _i in 0..n { out[picked(mut f, [], .None, 0).to_u64()] += 1 }
+    out
+}
+
+priv fn busy(mut f: Fixture, origin: u16, requests: u64) {
+    let slot = f.t.slot(origin)
+    for _i in 0..requests { f.l.began(slot) }
+}
+
+priv fn fail_times(mut f: Fixture, origin: u16, p: plan.Passive, times: u64, now_s: u32) {
+    for _i in 0..times { let _ = count_failure(f.t, mut f.l, origin, p, now_s) }
+}
+
+/// Whether `count` is `share` thousandths of `total`, give or take `off` thousandths.
+priv fn within(count: u64, total: u64, share: u64, off: u64) -> bool {
+    let (got, want) = (count * 1000, share * total)
+    (if got > want { got - want } else { want - got }) <= off * total
+}

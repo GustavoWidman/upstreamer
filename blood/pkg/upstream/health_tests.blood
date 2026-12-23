@@ -1,0 +1,95 @@
+namespace upstream
+
+test "failures in a row on one core eject for the cooldown and repeats double it" {
+    let origins = hosts(1)
+    let a = fixture(origins, [pool([1], .RoundRobin)])
+    let l = Pools.new()
+    let closing: Vec<u64> = []
+    let share = a.t.up.share()
+    let b = Fixture { t: l.adopt(move share, origins, 5, mut closing), l: move l }
+
+    fail_times(mut a, 0, PASSIVE, 2, 100)
+    count_success(a.t, mut a.l, 0, 100)
+    fail_times(mut a, 0, PASSIVE, 2, 100)
+    fail_times(mut b, 0, PASSIVE, 1, 100)
+    // A success breaks the streak, and cores count apart.
+    assert b.t.up.eligible(0, 100)
+    fail_times(mut a, 0, PASSIVE, 1, 100)
+    assert !b.t.up.eligible(0, 100) && !b.t.up.eligible(0, 109) && b.t.up.eligible(0, 110)
+
+    fail_times(mut a, 0, PASSIVE, 3, 110)
+    assert !a.t.up.eligible(0, 129) && a.t.up.eligible(0, 130)
+    fail_times(mut b, 0, PASSIVE, 3, 130)
+    assert !a.t.up.eligible(0, 169) && a.t.up.eligible(0, 170)
+
+    // A success after readmission ends the doubling.
+    count_success(a.t, mut a.l, 0, 170)
+    fail_times(mut a, 0, PASSIVE, 3, 200)
+    assert a.t.up.eligible(0, 210)
+    end(move a)
+    end(move b)
+}
+
+test "the doubling stops at eight times" {
+    let f = balanced([1], .RoundRobin)
+    let now: u32 = 0
+    let lengths: Vec<u32> = []
+    for _i in 0..6 {
+        fail_times(mut f, 0, PASSIVE, 3, now)
+        lengths.push(f.t.up.ejected_until(0) - now)
+        now = f.t.up.ejected_until(0)
+    }
+    assert lengths == [10, 20, 40, 80, 80, 80]
+    end(move f)
+}
+
+test "an ejection at the end of the clock does not wrap" {
+    let f = balanced([1], .RoundRobin)
+    fail_times(mut f, 0, plan.Passive { max_fails: 1, cooldown_s: 0xffff_ffff }, 1, 0xffff_fff0)
+    assert f.t.up.ejected_until(0) == 0xffff_ffff
+    end(move f)
+}
+
+test "cores that eject over one outage at once count one ejection" {
+    provide { std.tasks.PoolTasks } {
+        let none = Upstreams.empty()
+        let up = Upstreams.next(none, hosts(1), [])
+        for round in 0..200u32 {
+            let now = round * 1000
+            let started = std.tasks.run_workers(4, |_i: u64| -> u64 {
+                up.cells[0].with { c => if eject(c, now, 10) is .Some { 1u64 } else { 0u64 } }
+            })
+            let total: u64 = 0
+            for s in started { total += s }
+            assert total == 1
+            let length = 10u32 << std.num.min(round, 3)
+            assert up.ejected_until(0) == now + length
+        }
+        Upstreams.release(move up)
+        Upstreams.release(move none)
+    }
+}
+
+test "health follows an origin's identity across reloads" {
+    let one = [pool([1], .RoundRobin)]
+    let f = fixture([origin("a"), origin("b")], one)
+    set_probe(f.t.up, 1, true)
+    let closing: Vec<u64> = []
+    let tls: Option<plan.OriginTls> = .Some(plan.OriginTls { server_name: .None, verify: true })
+    let next = reload(mut f, [origin("b"), origin("c"), plan.OriginSpec { tls: move tls, ..origin("b") }], one, mut closing)
+    assert next.up.probe_down(0)
+    assert !next.up.probe_down(1) && !next.up.probe_down(2)
+    // Both generations write one cell.
+    set_probe(f.t.up, 1, false)
+    assert !next.up.probe_down(0)
+    set_probe(f.t.up, 0, true)
+    f.l.retire(move next)
+
+    // An origin that left and came back starts healthy.
+    let without = Upstreams.next(f.t.up, [origin("b")], one)
+    let again = Upstreams.next(without, [origin("a")], one)
+    assert !again.probe_down(0)
+    Upstreams.release(move again)
+    Upstreams.release(move without)
+    end(move f)
+}

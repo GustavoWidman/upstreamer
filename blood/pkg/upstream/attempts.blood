@@ -1,0 +1,147 @@
+namespace upstream
+
+// The attempts of one proxied request. A single origin gets one and has no health. A pool gets
+// up to 1 + `retries`, each on the origin that `Table.pick` answers. A failed attempt moves to
+// another origin only when the request can be sent again unchanged. When the last attempt got a
+// status in `failStatuses`, that response is passed on.
+
+/// How an attempt failed.
+@derive(Copy, Eq)
+pub enum Failure {
+    /// Connecting was refused, or the name did not resolve.
+    Dial,
+    DialTimeout,
+    Tls,
+    HeaderTimeout,
+    /// Reset or closed before a whole response head.
+    Reset,
+    BadResponse,
+    /// The client went away, or stopped sending its body: not the origin's fault.
+    ClientGone,
+}
+
+/// The status a request is answered with when its last attempt failed so. With no origin to
+/// pick at all it is 503.
+pub fn Failure.status(f: Failure) -> u16 {
+    match f { .DialTimeout | .HeaderTimeout => 504, .Dial | .Tls | .Reset | .BadResponse | .ClientGone => 502 }
+}
+
+/// How an attempt ended.
+@derive(Copy, Eq)
+pub enum Ended {
+    /// A final response head with this status.
+    Answered(u16),
+    Failed(Failure),
+}
+
+@derive(Copy, Eq)
+pub struct Settled {
+    /// Drop this attempt's response, if any, and make another attempt.
+    again: bool,
+    /// The attempt put its origin out of rotation until this second; worth a log line.
+    ejected_until: Option<u32>,
+}
+
+@derive(Copy, Eq)
+pub enum Next {
+    Origin(u16),
+    /// No origin is left. An earlier attempt failed so: answer with that.
+    Failed(Failure),
+    /// No origin may be picked: 503, and `Retry-After`.
+    NoOrigin { retry_after: u32 },
+}
+
+/// The state of one request, reused by the next.
+pub struct Attempts {
+    priv target: plan.Target,
+    /// Origins of earlier attempts.
+    priv tried: Vec<u16>,
+    priv last: Option<Failure>,
+}
+
+pub fn Attempts.new() -> Attempts { Attempts { target: .Origin(plan.NONE), tried: [], last: .None } }
+
+pub fn Attempts.start(mut a: Attempts, target: plan.Target) {
+    a.target = target
+    a.tried.clear()
+    a.last = .None
+}
+
+/// Whether requests in flight are counted, with `Pools.began` and `Pools.ended`.
+pub fn Attempts.is_pool(a: Attempts) -> bool { a.target is .Pool(_) }
+
+/// The origin of the next attempt. `hash` as for `Table.pick`.
+pub fn Attempts.next(a: Attempts, mut t: Table, l: Pools, hash: Option<u64>, now_s: u32) -> Next {
+    match a.target {
+        .Origin(origin) => .Origin(origin)
+        .Pool(pool) => match t.pick(l, pool, a.tried, hash, now_s) {
+            .Origin(origin) => .Origin(origin)
+            .None { retry_after } => match a.last {
+                .Some(f) => .Failed(f)
+                .None => .NoOrigin { retry_after }
+            }
+        }
+    }
+}
+
+/// Records how the attempt on `origin` ended and decides whether to make another. `replayable`:
+/// see the function of that name.
+pub fn Attempts.settle(mut a: Attempts, t: Table, mut l: Pools, origin: u16, ended: Ended, replayable: bool, now_s: u32) -> Settled {
+    let .Pool(pool) = a.target else { return Settled { again: false, ejected_until: .None } }
+    let (retries, fail_statuses, passive) = t.up.layout.with { x =>
+        let m = x.pools[pool.to_u64()]
+        (m.retries, m.fail_statuses, m.passive)
+    }
+    let failed = match ended {
+        .Answered(status) => fail_statuses.contains(status)
+        .Failed(f) => !(f is .ClientGone)
+    }
+    let until: Option<u32> = .None
+    if passive is .Some(p) {
+        if failed {
+            until = count_failure(t, mut l, origin, p, now_s)
+        } else if ended is .Answered(_) {
+            count_success(t, mut l, origin, now_s)
+        }
+    }
+    let again = failed && replayable && a.tried.len() < retries.to_u64()
+    if again { a.tried.push(origin) }
+    a.last = if ended is .Failed(f) { .Some(f) } else { .None }
+    Settled { again, ejected_until: until }
+}
+
+/// Counts a failed attempt. At `max_fails` in a row on this core the origin is out for every
+/// core, and the second that ends is the answer, if this core is the one that ejected it.
+priv fn count_failure(t: Table, mut l: Pools, origin: u16, p: plan.Passive, now_s: u32) -> Option<u32> {
+    let slot = t.slot(origin).to_u64()
+    // At most `max_fails` - 1 before this one, or more after a reload lowered it.
+    let fails = std.num.min(l.slots[slot].fails, 254) + 1
+    if fails < p.max_fails {
+        l.slots[slot].fails = fails
+        return .None
+    }
+    l.slots[slot].fails = 0
+    t.up.cells[origin.to_u64()].with { c => eject(c, now_s, p.cooldown_s) }
+}
+
+@inline
+priv fn count_success(t: Table, mut l: Pools, origin: u16, now_s: u32) {
+    let slot = t.slot(origin).to_u64()
+    if l.slots[slot].fails != 0 { l.slots[slot].fails = 0 }
+    t.up.cells[origin.to_u64()].with { c => recover(c, now_s) }
+}
+
+/// Whether a request may be sent again: its method is idempotent, none of its body has been
+/// read, and no 103 went to the client, which holds its hints for the response of the origin
+/// that sent them.
+pub fn replayable(m: msg.Method, body_read: bool, hints_sent: bool) -> bool {
+    m.idempotent() && !body_read && !hints_sent
+}
+
+/// Whether to send a request again on a fresh connection to the same origin: a pooled connection
+/// that failed before any byte of a response was most likely closed by the origin while idle.
+/// That is neither a further attempt nor a failure of the origin, so it is asked before
+/// `Attempts.settle`.
+pub fn redials(f: Failure, reused: bool, response_began: bool, replayable: bool) -> bool {
+    f is .Reset && reused && !response_began && replayable
+}

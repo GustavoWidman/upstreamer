@@ -1,0 +1,144 @@
+namespace upstream
+
+// Active checks. Each origin with a probe is probed by one core, chosen by the origin's hash, so
+// it stays with one core across reloads and probes spread over cores. A core asks `Probes.next`
+// what to send, does it, and reports with `Probes.finished`.
+//
+// A probe passes when, within `timeout` for the dial, TLS and the head together, the origin
+// answers `plan.Probe.request` with a final status in `expect`. 1xx heads are skipped, and the
+// connection is closed.
+
+/// Probes at once on one core, at most.
+priv const MAX_RUNNING: u64 = 16
+
+/// Limits of the head a probe reads.
+pub const PROBE_HEAD_BYTES: u32 = 16384
+pub const PROBE_HEAD_FIELDS: u16 = 128
+
+/// One core's active checks, for as long as the core lives.
+pub struct Probes {
+    priv core: u64,
+    priv cores: u64,
+    priv streaks: Vec<Streak>,
+    priv running: u64,
+    priv tickets: u64,
+    priv random: Random,
+}
+
+/// The record of one origin that this core probes.
+priv struct Streak {
+    id: Identity,
+    ticket: u64,
+    /// Its index in the current plan.
+    origin: u16,
+    interval: u64,
+    healthy_after: u8,
+    unhealthy_after: u8,
+    /// Passes and failures in a row; one of them is 0.
+    passes: u8 = 0,
+    fails: u8 = 0,
+    due: u64,
+    running: bool = false,
+}
+
+/// A probe to run: origin `origin` of the current plan, whose `probe` says what to send.
+@derive(Copy, Eq)
+pub struct ProbeStart { ticket: u64, origin: u16 }
+
+/// The checks of an origin changed their mind; worth a log line.
+@derive(Copy, Eq)
+pub struct Verdict { origin: u16, down: bool }
+
+pub fn Probes.new(core: u16, cores: u16, seed: u64) -> Probes {
+    Probes { core: core.to_u64(), cores: std.num.max(cores, 1).to_u64(), streaks: [], running: 0, tickets: 0, random: random(seed) }
+}
+
+/// Follows a new generation, whose table is `t` and whose plan has `origins`. Results in a row
+/// are kept by identity. The verdict on an origin that this core probed and nobody probes any
+/// more is withdrawn: health outlives the check, and a verdict that no probe stands behind would
+/// keep the origin out for good.
+pub fn Probes.adopt(mut p: Probes, t: Table, origins: [plan.OriginSpec], now_ms: u64) {
+    let before = std.mem.take(mut p.streaks)
+    for i in 0..origins.len() {
+        let id = identity(origins[i])
+        let at = before.find_index({ s => s.id == id })
+        if origins[i].probe is .Some(probe) {
+            if id.hash % p.cores != p.core { continue }
+            let first = part_of(mut p.random, probe.interval)
+            p.tickets += 1
+            let s = Streak {
+                id: move id,
+                ticket: p.tickets,
+                origin: i.to_u16(),
+                interval: probe.interval,
+                healthy_after: probe.healthy_after,
+                unhealthy_after: probe.unhealthy_after,
+                due: now_ms + first,
+            }
+            if at is .Some(k) {
+                s.ticket = before[k].ticket
+                s.passes = before[k].passes
+                s.fails = before[k].fails
+                s.due = before[k].due
+                s.running = before[k].running
+            }
+            p.streaks.push(move s)
+        } else if at is .Some(_) {
+            set_probe(t.up, i.to_u16(), false)
+        }
+    }
+}
+
+/// The next probe to run now, until it answers none. Each interval is shortened by up to a tenth
+/// at random, so probes of many origins spread out.
+pub fn Probes.next(mut p: Probes, now_ms: u64) -> Option<ProbeStart> {
+    if p.running >= MAX_RUNNING { return .None }
+    for i in 0..p.streaks.len() {
+        if p.streaks[i].running || p.streaks[i].due > now_ms { continue }
+        let interval = p.streaks[i].interval
+        p.streaks[i].due = now_ms + interval - part_of(mut p.random, interval / 10)
+        p.streaks[i].running = true
+        p.running += 1
+        return .Some(ProbeStart { ticket: p.streaks[i].ticket, origin: p.streaks[i].origin })
+    }
+    .None
+}
+
+/// When to call `Probes.next`: none while nothing is due before a running probe finishes.
+pub fn Probes.deadline(p: Probes) -> Option<u64> {
+    if p.running >= MAX_RUNNING { return .None }
+    let soonest: Option<u64> = .None
+    for s in p.streaks {
+        if s.running { continue }
+        soonest = .Some(if soonest is .Some(d) { std.num.min(d, s.due) } else { s.due })
+    }
+    soonest
+}
+
+/// Counts the result of the probe with `ticket`, whatever generation it started under. `t` is
+/// the current one's table. A verdict that changes is written for every core.
+pub fn Probes.finished(mut p: Probes, t: Table, ticket: u64, passed: bool) -> Option<Verdict> {
+    p.running -= 1
+    let i = p.streaks.find_index({ s => s.ticket == ticket }) ?? return .None
+    p.streaks[i].running = false
+    let origin = p.streaks[i].origin
+    let change = record(mut p.streaks[i], passed, t.up.probe_down(origin))
+    if change is .Some(down) {
+        set_probe(t.up, origin, down)
+        return .Some(Verdict { origin, down })
+    }
+    .None
+}
+
+/// `.Some(down)` when the verdict changes.
+priv fn record(mut s: Streak, passed: bool, down: bool) -> Option<bool> {
+    if passed {
+        s.fails = 0
+        s.passes = std.num.min(s.passes, 254) + 1
+        if down && s.passes >= s.healthy_after { .Some(false) } else { .None }
+    } else {
+        s.passes = 0
+        s.fails = std.num.min(s.fails, 254) + 1
+        if !down && s.fails >= s.unhealthy_after { .Some(true) } else { .None }
+    }
+}
