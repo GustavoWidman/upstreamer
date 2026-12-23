@@ -13,7 +13,7 @@ test "a start is settled once every core serves or has ended, with each failed a
     assert s.failed.len() == 1
     assert s.failed[0].addr == addr
     assert s.gone == [true, true, false]
-    g.close()
+    provide { sys.Os } { g.close() }
 }
 
 test "a reload is settled with a core that could not bind and serves on" {
@@ -24,7 +24,7 @@ test "a reload is settled with a core that could not bind and serves on" {
     let s = g.settle()
     assert s.failed.len() == 1
     assert s.gone == [false]
-    g.close()
+    provide { sys.Os } { g.close() }
 }
 
 test "workers share the CPUs in turn, and there is always one" {
