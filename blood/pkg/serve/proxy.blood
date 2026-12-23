@@ -801,6 +801,9 @@ fn pump_tunnel(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os }
     let client_ended = c.s.eof && c.s.rx.len() == 0 && u.s.unsent() == 0
     let idle = u.deadline != 0 && u.deadline <= r.now_ns && !moved
     if origin_ended || client_ended || c.s.dead || u.s.dead || u.s.wfail || idle {
+        // A side that got all the other sent is told that nothing was cut off.
+        if origin_ended && c.s.sec.on { tls_close(mut c.s) }
+        if client_ended && u.s.sec.on { tls_close(mut u.s) }
         j.done = true
         j.source = .None
         detach(mut r, mut j, mut u)
