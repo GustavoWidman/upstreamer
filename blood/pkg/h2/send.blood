@@ -1,0 +1,295 @@
+namespace h2
+
+/// Heads with more field bytes than this are encoded each time.
+priv const LAST_HEAD_MAX: u64 = 2048
+
+/// The field block of the last response head that was encoded entirely from the table, with what
+/// it was encoded from. A connection that answers the same way again (the same file, the same
+/// origin's response) sends the block as it is.
+struct LastHead {
+    status: u16,
+    length: Option<u64>,
+    /// Empty when the head kept its own Date.
+    date: std.bytes.Bytes,
+    /// The head's fields: their bytes and the table over them.
+    bytes: std.bytes.Bytes,
+    fields: Vec<msg.Field>,
+    /// Empty when no head is kept.
+    block: std.bytes.Bytes,
+    /// The encoder's change count that the block is good for.
+    changes: u64,
+}
+
+fn LastHead.new() -> LastHead {
+    LastHead {
+        status: 0, length: .None, date: std.bytes.Bytes.new(), bytes: std.bytes.Bytes.new(),
+        fields: [], block: std.bytes.Bytes.new(), changes: 0,
+    }
+}
+
+fn LastHead.is(l: LastHead, head: msg.ResponseHead, length: Option<u64>, date: [u8]) -> bool {
+    if l.status != head.status || l.length != length || l.fields.len() != head.fields.table.len()
+        || !std.bytes.eq(l.date, date) || !std.bytes.eq(l.bytes, head.fields.buf) { return false }
+    for i in 0..l.fields.len() {
+        if l.fields[i] != head.fields.table[i] { return false }
+    }
+    true
+}
+
+fn LastHead.keep(mut l: LastHead, head: msg.ResponseHead, length: Option<u64>, date: [u8], block: [u8], changes: u64) {
+    l.status = head.status
+    l.length = length
+    l.date.clear()
+    l.date.push_bytes(date)
+    l.bytes.clear()
+    l.bytes.push_bytes(head.fields.buf)
+    l.fields.clear()
+    l.fields.append_copy(head.fields.table)
+    l.block.clear()
+    l.block.push_bytes(block)
+    l.changes = changes
+}
+
+/// Encodes a response head's fields but those for one hop, Content-Length, which the stream's
+/// framing replaces, and with `has_date` the head's own Date, which the caller sends instead.
+priv fn put_fields(mut encoder: Encoder, mut out: std.bytes.Bytes, fields: msg.Fields, has_date: bool) {
+    for f in fields.table {
+        if !f.live || f.tag == .ContentLength || (has_date && f.tag == .Date) || f.tag.hop_by_hop() { continue }
+        let name = f.name.get(fields.buf)
+        let value = f.value.get(fields.buf)
+        // A cookie is for one client: no table holds it (RFC 7541 7.1.3).
+        if f.tag == .Other && std.bytes.eq(name, "set-cookie") { Encoder.sensitive(mut out, name, value) }
+        else { encoder.field(mut out, name, value) }
+    }
+}
+
+/// Queues a response head: status, the head's end-to-end fields, then `length` as content-length
+/// and `date` (an IMF-fixdate), each when given. A head's own Content-Length is never sent (the
+/// body's length is `length`), nor is its Date when `date` replaces it.
+pub fn Engine.send_head(mut e: Engine, stream: u64, head: msg.ResponseHead, length: Option<u64>, date: Option<[u8]>, end: bool) {
+    let .Some(i) = e.live(stream) else { return }
+    let id = e.streams[i].id
+    let own_date = date ?? b""
+    let has_date = own_date.len() > 0
+    let start = reserve_head(mut e.out)
+    let changes = e.encoder.changes
+    if e.last_head.block.len() > 0 && e.last_head.changes == changes && e.last_head.is(head, length, own_date) {
+        e.out.push_bytes(e.last_head.block)
+    } else {
+        e.encoder.begin(mut e.out)
+        e.encoder.status(mut e.out, head.status)
+        put_fields(mut e.encoder, mut e.out, head.fields, has_date)
+        if length is .Some(n) {
+            let digits = [0u8; 20]
+            let at = put_decimal(mut digits, n)
+            e.encoder.field(mut e.out, "content-length", digits[at..20])
+        }
+        if has_date { e.encoder.field(mut e.out, "date", own_date) }
+        // A block that changed nothing was encoded from the table alone (but for fields no table
+        // holds): the same head gets the same block until the table changes.
+        if e.encoder.changes == changes && head.fields.buf.len() <= LAST_HEAD_MAX {
+            e.last_head.keep(head, length, own_date, e.out.view_range(start + HEADER_LEN, e.out.len()), changes)
+        }
+    }
+    finish_headers(mut e.out, start, id, end)
+    if end { e.finish(i) }
+}
+
+/// Writes `n` at the end of `digits` and answers where it starts.
+priv fn put_decimal(mut digits: [u8; 20], n: u64) -> u64 {
+    let at: u64 = 20
+    let left = n
+    while at == 20 || left > 0 {
+        at -= 1
+        digits[at] = '0' + (left % 10).to_u8()
+        left = left / 10
+    }
+    at
+}
+
+/// Queues an interim response: a HEADERS frame without END_STREAM, ahead of the final head (RFC
+/// 9113 section 8.1).
+pub fn Engine.send_interim(mut e: Engine, stream: u64, head: msg.ResponseHead) {
+    let .Some(i) = e.live(stream) else { return }
+    let start = reserve_head(mut e.out)
+    e.encoder.begin(mut e.out)
+    e.encoder.status(mut e.out, head.status)
+    put_fields(mut e.encoder, mut e.out, head.fields, false)
+    finish_headers(mut e.out, start, e.streams[i].id, false)
+}
+
+/// Whether DATA can be queued as far as the connection is concerned.
+@inline
+fn Engine.has_capacity(e: Engine) -> bool { e.send_window > 0 && !e.is_congested() }
+
+/// The body bytes the stream takes at this moment. After 0 for a stream in progress, `Event.Room`
+/// follows once there is some.
+pub fn Engine.room(mut e: Engine, stream: u64) -> u64 {
+    if e.live(stream) is .Some(i) { e.room_at(i) } else { 0 }
+}
+
+fn Engine.room_at(mut e: Engine, i: u64) -> u64 {
+    let window = e.streams[i].send_window
+    if window <= 0 || !e.has_capacity() {
+        e.wait(i)
+        return 0
+    }
+    e.settle_wait(i)
+    // Whole frames up to the high mark, so what is left of it is not filled with small ones.
+    let frames = (OUT_HIGH - e.unwritten() + MAX_FRAME - 1) / MAX_FRAME
+    min(min(window.to_u64(), e.send_window.to_u64()), frames * MAX_FRAME)
+}
+
+/// Notes that a stream has data it cannot queue.
+fn Engine.wait(mut e: Engine, i: u64) {
+    let has_window = e.streams[i].send_window > 0
+    if (!has_window || e.send_window <= 0) && e.streams[i].stalled_at is .None {
+        e.streams[i].stalled_at = .Some(e.now)
+        e.stalled += 1
+    }
+    let was = e.streams[i].waiting
+    if has_window {
+        if was != .Turn { e.queue.push(i.to_u32()) }
+        e.streams[i].waiting = .Turn
+    } else {
+        if was == .Turn { e.queue.retain { slot => slot.to_u64() != i } }
+        e.streams[i].waiting = .Window
+    }
+}
+
+/// Notes that a stream waits no more.
+fn Engine.settle_wait(mut e: Engine, i: u64) {
+    if e.streams[i].stalled_at is .Some(_) {
+        e.streams[i].stalled_at = .None
+        e.stalled -= 1
+    }
+    if e.streams[i].waiting == .Turn { e.queue.retain { slot => slot.to_u64() != i } }
+    e.streams[i].waiting = .No
+}
+
+/// A stream that waited for its own window gets in line once it has some.
+fn Engine.window_moved(mut e: Engine, i: u64) {
+    if e.streams[i].waiting == .Window && e.streams[i].send_window > 0 {
+        e.streams[i].waiting = .Turn
+        e.queue.push(i.to_u32())
+    }
+}
+
+/// Queues as much of `d` as there is room for as DATA frames, the last one ending the stream
+/// when `end`, and answers how much that was. After less than all of it, `Event.Room` follows
+/// once there is room again, and the stream is not ended. A stream that is over takes everything
+/// and sends nothing.
+pub fn Engine.send_body(mut e: Engine, stream: u64, d: [u8], end: bool) -> u64 {
+    let .Some(i) = e.live(stream) else { return d.len() }
+    let id = e.streams[i].id
+    if d.len() == 0 {
+        if end {
+            put_head(mut e.out, 0, DATA, END_STREAM, id)
+            e.finish(i)
+        }
+        return 0
+    }
+    let at: u64 = 0
+    while at < d.len() {
+        let n = min(min(e.room_at(i), d.len() - at), MAX_FRAME)
+        if n == 0 { return at }
+        let is_last = end && at + n == d.len()
+        e.out.reserve(HEADER_LEN + n)
+        put_head(mut e.out, n, DATA, if is_last { END_STREAM } else { 0 }, id)
+        e.out.push_bytes(d[at..at + n])
+        e.charge(i, n)
+        at += n
+        if is_last { e.finish(i) }
+    }
+    at
+}
+
+fn Engine.charge(mut e: Engine, i: u64, n: u64) {
+    e.streams[i].send_window -= n.to_i64()
+    e.send_window -= n.to_i64()
+}
+
+/// Opens a DATA frame for the driver to append its payload to `out` itself, and answers how much
+/// it may append; 0, as `room`, when there is none, and then no frame is open. `end_data` closes
+/// the frame, before any other call that sends.
+pub fn Engine.begin_data(mut e: Engine, stream: u64) -> u64 {
+    let n = min(e.room(stream), MAX_FRAME)
+    if n == 0 { return 0 }
+    e.out.reserve(HEADER_LEN + n)
+    e.data_frame = .Some((reserve_head(mut e.out), n))
+    n
+}
+
+/// Closes the frame that `begin_data` opened over what was appended since; with nothing appended
+/// and no `end` there is no frame.
+pub fn Engine.end_data(mut e: Engine, stream: u64, end: bool) {
+    let .Some(frame) = e.data_frame else { return }
+    e.data_frame = .None
+    let (start, most) = frame
+    let n = e.out.len() - start - HEADER_LEN
+    let .Some(i) = e.live(stream) else { return e.out.truncate(start) }
+    if n > most {
+        // What was not allowed was appended: the client cannot be sent the rest in order.
+        e.out.truncate(start)
+        return e.reset(stream, Reason.Internal.code())
+    }
+    if n == 0 && !end { return e.out.truncate(start) }
+    set_head(mut e.out, start, n, DATA, if end { END_STREAM } else { 0 }, e.streams[i].id)
+    e.charge(i, n)
+    if end { e.finish(i) }
+}
+
+/// Moves up to `max` bytes of the request body to the end of `out` and answers how many. They
+/// go back to the client's windows, in updates of half a window, so the windows bound what is
+/// buffered for a request.
+pub fn Engine.read_body(mut e: Engine, stream: u64, mut out: std.bytes.Bytes, max: u64) -> u64 {
+    let .Some(i) = e.live(stream) else { return 0 }
+    let from = e.streams[i].body_at
+    let n = min(max, e.streams[i].body.len() - from)
+    if n == 0 { return 0 }
+    out.push_bytes(e.streams[i].body.view_range(from, from + n))
+    if from + n == e.streams[i].body.len() {
+        e.streams[i].body.clear()
+        e.streams[i].body_at = 0
+    } else { e.streams[i].body_at = from + n }
+    e.streams[i].recv_unacked += n.to_u32()
+    let unacked = e.streams[i].recv_unacked
+    if !e.streams[i].recv_end && unacked >= STREAM_WINDOW / 2 {
+        put_window_update(mut e.out, e.streams[i].id, unacked)
+        e.streams[i].recv_window += unacked.to_i64()
+        e.streams[i].recv_unacked = 0
+    }
+    e.credit(n)
+    n
+}
+
+/// Whether the client has sent all of the request body and the driver has read it.
+pub fn Engine.is_body_read(e: Engine, stream: u64) -> bool {
+    let .Some(i) = e.live(stream) else { return true }
+    e.streams[i].recv_end && e.streams[i].body.len() == e.streams[i].body_at
+}
+
+/// Resets a stream whose answer cannot be completed.
+pub fn Engine.reset(mut e: Engine, stream: u64, code: u32) {
+    let .Some(i) = e.live(stream) else { return }
+    put_rst_stream(mut e.out, e.streams[i].id, code)
+    e.close(i, true, false)
+    e.conclude()
+}
+
+/// The answer of a stream is complete: it lingers.
+fn Engine.finish(mut e: Engine, i: u64) {
+    e.settle_wait(i)
+    e.streams[i].is_answered = true
+    // What the driver left unread counts as dropped, like what arrives from here on.
+    let unread = e.streams[i].drop_body()
+    e.streams[i].drained = unread
+    e.active -= 1
+    if e.active == 0 { e.idle_since = e.now }
+    e.credit(unread)
+    e.lingering.push(i.to_u32())
+    if unread > MAX_DRAIN { e.forget(i) }
+    else if e.lingering.len() > LINGER { e.forget(e.lingering[0].to_u64()) }
+    e.release_hold()
+    e.conclude()
+}

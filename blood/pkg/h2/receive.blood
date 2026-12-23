@@ -1,0 +1,361 @@
+namespace h2
+
+/// Handles the whole frames at the front of `d` and answers how many bytes they took. What is
+/// left is a frame that is not whole, or waits for output to be written: the caller keeps it and
+/// offers it again with what follows. After a failure the driver drops the work of every stream,
+/// writes the output and closes.
+pub fn Engine.receive(mut e: Engine, d: [u8], now_ms: u64) -> u64 fails { Fatal } {
+    e.now = now_ms
+    if e.is_dead { return d.len() }
+    let at: u64 = 0
+    while !e.is_congested() {
+        let took = e.step(d[at..d.len()]) catch {
+            reason => {
+                e.fail_with(reason)
+                fail Fatal { reason }
+            }
+        }
+        if took == 0 { break }
+        at += took
+    }
+    if e.continued is .None { e.block_since = .None }
+    else if e.block_since is .None { e.block_since = .Some(now_ms) }
+    e.conclude()
+    at
+}
+
+/// Handles the preface or the frame at the front of `d`, once it is whole, and answers its
+/// length; 0 until then.
+fn Engine.step(mut e: Engine, d: [u8]) -> u64 fails { Reason } {
+    if e.preface {
+        let have = min(d.len(), 24)
+        let preface: [u8] = PREFACE
+        if !std.bytes.eq(d[0..have], preface[0..have]) { fail Reason.Protocol }
+        if have < 24 { return 0 }
+        e.preface = false
+        return 24
+    }
+    let .Some(head) = FrameHead.parse(d, 0) else { return 0 }
+    // Checked on the header alone: an oversized frame is never waited for.
+    if head.len > MAX_FRAME { fail Reason.FrameSize }
+    if !e.settings_seen && (head.kind != SETTINGS || head.has(ACK)) { fail Reason.Protocol }
+    if e.continued is .Some(b) {
+        if head.kind != CONTINUATION || head.stream != b.stream { fail Reason.Protocol }
+    }
+    let len = HEADER_LEN + head.len
+    if d.len() < len { return 0 }
+    let payload = d[HEADER_LEN..len]
+    match head.kind {
+        DATA => e.on_data(head, payload)?,
+        HEADERS => e.on_headers(head, payload)?,
+        PRIORITY => e.on_priority(head, payload)?,
+        RST_STREAM => e.on_rst_stream(head, payload)?,
+        SETTINGS => e.on_settings(head, payload)?,
+        // A client cannot push (RFC 9113 8.4).
+        PUSH_PROMISE => fail Reason.Protocol,
+        PING => e.on_ping(head, payload)?,
+        GOAWAY => e.on_goaway(head, payload)?,
+        WINDOW_UPDATE => e.on_window_update(head, payload)?,
+        CONTINUATION => e.on_continuation(head, payload)?,
+        // Unknown types are ignored (RFC 9113 4.1).
+        _ => e.spend()?,
+    }
+    len
+}
+
+/// Has the driver told that there is request body, or its end, to read.
+fn Engine.announce_body(mut e: Engine, i: u64) {
+    if e.streams[i].is_body_pending { return }
+    e.streams[i].is_body_pending = true
+    e.events.push(.Body { slot: i.to_u32(), id: e.streams[i].id })
+}
+
+fn Engine.on_data(mut e: Engine, head: FrameHead, payload: [u8]) fails { Reason } {
+    if head.stream == 0 { fail Reason.Protocol }
+    let (start, end) = unpad(head, payload)?
+    // The whole payload counts against the windows, padding included (RFC 9113 6.1).
+    e.recv_window -= head.len.to_i64()
+    if e.recv_window < 0 { fail Reason.FlowControl }
+    let .Some(i) = e.slot_of(head.stream.to_u64()) else {
+        e.credit(head.len)
+        if e.is_after_goaway(head.stream) { return }
+        if e.is_idle_id(head.stream) { fail Reason.Protocol }
+        if e.closed(head.stream) == .Some(true) { return }
+        return e.stream_error(head.stream, .StreamClosed)?
+    }
+    let size = end - start
+    let end_stream = head.has(END_STREAM)
+    // A lingering stream's data is dropped as it comes, so its window never fills.
+    if !e.streams[i].is_answered { e.streams[i].recv_window -= head.len.to_i64() }
+    let fault: Option<Reason> = .None
+    if e.streams[i].recv_end { fault = .Some(.StreamClosed) }
+    else if e.streams[i].recv_window < 0 { fault = .Some(.FlowControl) }
+    else if e.streams[i].remaining is .Some(left) {
+        // The data has to add up to the declared content-length (RFC 9113 8.1.1).
+        if size > left || (end_stream && size != left) { fault = .Some(.Protocol) }
+        else { e.streams[i].remaining = .Some(left - size) }
+    }
+    if fault is .Some(reason) {
+        e.credit(head.len)
+        return e.stream_error(head.stream, reason)?
+    }
+    e.streams[i].recv_end = end_stream
+    if e.streams[i].is_answered {
+        e.streams[i].drained += head.len
+        e.credit(head.len)
+        if e.streams[i].drained > MAX_DRAIN { e.forget(i) }
+        return
+    }
+    e.streams[i].recv_unacked += (head.len - size).to_u32()
+    e.credit(head.len - size)
+    if size > 0 {
+        let from = e.streams[i].body_at
+        if from >= BODY_MOVE && from >= e.streams[i].body.len() / 2 {
+            // No more is moved than was read since the last time.
+            e.streams[i].body.consume(from)
+            e.streams[i].body_at = 0
+        }
+        e.streams[i].body.push_bytes(payload[start..end])
+    } else if !end_stream {
+        return e.spend()?
+    }
+    e.announce_body(i)
+}
+
+fn Engine.on_headers(mut e: Engine, head: FrameHead, payload: [u8]) fails { Reason } {
+    if head.stream == 0 { fail Reason.Protocol }
+    let (start, end) = unpad(head, payload)?
+    let is_self_dependent = false
+    if head.has(PRIORITY_FLAG) {
+        if start + 5 > end { fail Reason.FrameSize }
+        is_self_dependent = std.bytes.load_u32_be(payload, start) & MAX_STREAM_ID == head.stream
+        start += 5
+    }
+    let block = Block { stream: head.stream, end_stream: head.has(END_STREAM), is_self_dependent }
+    if head.has(END_HEADERS) { return e.open_block(block, payload[start..end])? }
+    e.block.clear()
+    e.block.push_bytes(payload[start..end])
+    e.continued = .Some(block)
+}
+
+fn Engine.on_continuation(mut e: Engine, head: FrameHead, payload: [u8]) fails { Reason } {
+    let .Some(block) = e.continued else { fail Reason.Protocol }
+    // However the block is cut into frames, it costs the client one token per frame and stays
+    // within the size a field block may have.
+    e.spend()?
+    if e.block.len() + payload.len() > MAX_HEADER_LIST { fail Reason.EnhanceYourCalm }
+    e.block.push_bytes(payload)
+    if !head.has(END_HEADERS) { return }
+    e.continued = .None
+    // A block that needed CONTINUATION is rare and large: its buffer is not kept.
+    let held = std.mem.take(mut e.block)
+    e.open_block(block, held)?
+}
+
+/// Decodes a complete field block: a request's head, or its trailers.
+fn Engine.open_block(mut e: Engine, block: Block, bytes: [u8]) fails { Reason } {
+    e.open_stream(block, bytes)?
+    // A connection's memory follows what its requests usually need, so buffers that a large
+    // block grew are not kept.
+    e.decoder.trim(SCRATCH_KEEP)
+    e.builder.trim(SCRATCH_KEEP)
+}
+
+fn Engine.open_stream(mut e: Engine, block: Block, bytes: [u8]) fails { Reason } {
+    let id = block.stream
+    if e.slot_of(id.to_u64()) is .Some(i) { return e.on_trailers(i, block, bytes)? }
+    if id % 2 == 0 { fail Reason.Protocol }
+    // The block is decoded whatever becomes of the stream: the compression state of every later
+    // block depends on it.
+    if e.is_after_goaway(id) { return e.discard(bytes)? }
+    if id <= e.last_id {
+        // A closed stream (RFC 9113 5.1): fine when the frame crossed this side's reset, an
+        // error when the client had ended the stream itself.
+        let .Some(is_expected) = e.closed(id) else { fail Reason.Protocol }
+        if !is_expected { fail Reason.StreamClosed }
+        return e.discard(bytes)?
+    }
+    e.last_id = id
+    if block.is_self_dependent {
+        e.discard(bytes)?
+        return e.stream_error(id, .Protocol)?
+    }
+    if e.active >= e.cfg.max_streams.to_u64() {
+        e.discard(bytes)?
+        return e.stream_error(id, .RefusedStream)?
+    }
+    if e.free.len() == 0 {
+        e.free.push(e.streams.len().to_u32())
+        e.streams.push(Stream.new())
+    }
+    // The slot is taken off the free list only once the request stands.
+    let i = e.free[e.free.len() - 1].to_u64()
+    e.builder.begin(mut e.streams[i].head, .H2, pseudo.Limits { fields: e.cfg.max_fields, size: MAX_HEADER_LIST })
+    decode_head(mut e.decoder, mut e.builder, mut e.streams[i].head, bytes)?
+    let refused: Option<u16> = .None
+    let length: Option<u64> = .None
+    match e.builder.finish(mut e.streams[i].head) {
+        .Malformed => return e.stream_error(id, .Protocol)?,
+        .Respond(status) => { refused = .Some(status) }
+        .Run { length: declared } => { length = declared }
+    }
+    if block.end_stream && (length ?? 0) != 0 { return e.stream_error(id, .Protocol)? }
+    e.free.truncate(e.free.len() - 1)
+    e.streams[i].start(id, e.peer_window, length, refused, block.end_stream)
+    e.open.push(Open { id, slot: i.to_u32() })
+    e.active += 1
+    e.events.push(.Request { slot: i.to_u32(), id })
+}
+
+priv fn decode_head(mut decoder: Decoder, mut builder: pseudo.Builder, mut head: msg.RequestHead, block: [u8]) fails { Reason } {
+    decoder.decode(block) { name, value, judged =>
+        if judged is .Some(j) { builder.judged_field(mut head, name, value, j) }
+        else { builder.field(mut head, name, value) }
+    } catch { _ => fail Reason.Compression }
+}
+
+fn Engine.discard(mut e: Engine, block: [u8]) fails { Reason } {
+    e.decoder.decode(block) { _name, _value, _judged => () } catch { _ => fail Reason.Compression }
+}
+
+/// A field block on an open stream: the request's trailers, which end it. Their fields are
+/// checked and dropped, as an HTTP/1.1 origin is sent none.
+fn Engine.on_trailers(mut e: Engine, i: u64, block: Block, bytes: [u8]) fails { Reason } {
+    // Trailers hold no pseudo-header (RFC 9113 8.1), and fields as valid as a head's (8.2.1,
+    // 8.2.2), within the size a field block may decode to. Past a fault nothing more is looked
+    // at.
+    let is_malformed = false
+    let size: u64 = 0
+    e.decoder.decode(bytes) { name, value, _judged =>
+        if !is_malformed {
+            size += name.len() + value.len() + 32
+            is_malformed = size > MAX_HEADER_LIST || !pseudo.is_trailer(.H2, name, value)
+        }
+    } catch { _ => fail Reason.Compression }
+    if e.streams[i].recv_end {
+        // After the client's END_STREAM: a stream error while the answer is under way
+        // (half-closed), a connection error once the stream is closed (RFC 9113 5.1).
+        if e.streams[i].is_answered { fail Reason.StreamClosed }
+        return e.stream_error(block.stream, .StreamClosed)?
+    }
+    if is_malformed || !block.end_stream || (e.streams[i].remaining ?? 0) != 0 {
+        return e.stream_error(block.stream, .Protocol)?
+    }
+    e.streams[i].recv_end = true
+    if !e.streams[i].is_answered { e.announce_body(i) }
+}
+
+fn Engine.on_priority(mut e: Engine, head: FrameHead, payload: [u8]) fails { Reason } {
+    if head.stream == 0 { fail Reason.Protocol }
+    e.spend()?
+    let fault: Reason = .FrameSize
+    if payload.len() == 5 {
+        if std.bytes.load_u32_be(payload, 0) & MAX_STREAM_ID != head.stream { return }
+        fault = .Protocol
+    }
+    // A stream error needs a stream: an idle one cannot be reset (RFC 9113 5.1), so there the
+    // connection is at fault; a closed one is past caring.
+    if e.slot_of(head.stream.to_u64()) is .Some(_) { return e.stream_error(head.stream, fault)? }
+    if e.is_idle_id(head.stream) && !e.is_after_goaway(head.stream) { fail fault }
+}
+
+fn Engine.on_rst_stream(mut e: Engine, head: FrameHead, payload: [u8]) fails { Reason } {
+    if payload.len() != 4 { fail Reason.FrameSize }
+    if e.is_after_goaway(head.stream) { return }
+    if head.stream == 0 || e.is_idle_id(head.stream) { fail Reason.Protocol }
+    let .Some(i) = e.slot_of(head.stream.to_u64()) else { return }
+    // A reset of a stream that still had an answer coming throws work away.
+    if !e.streams[i].is_answered { e.spend()? }
+    e.close(i, false, true)
+}
+
+fn Engine.on_settings(mut e: Engine, head: FrameHead, payload: [u8]) fails { Reason } {
+    if head.stream != 0 { fail Reason.Protocol }
+    if head.has(ACK) {
+        if payload.len() != 0 { fail Reason.FrameSize }
+        return
+    }
+    if payload.len() % 6 != 0 { fail Reason.FrameSize }
+    if e.settings_seen { e.spend()? }
+    e.settings_seen = true
+    // The last and the largest SETTINGS_INITIAL_WINDOW_SIZE: a frame may repeat it 2,730 times,
+    // and moving every stream's window for each would cost their product.
+    let window: Option<(i64, i64)> = .None
+    let at: u64 = 0
+    while at < payload.len() {
+        let id = std.bytes.load_u16_be(payload, at)
+        let value = std.bytes.load_u32_be(payload, at + 2)
+        at += 6
+        match id {
+            SETTINGS_HEADER_TABLE_SIZE => e.encoder.set_limit(value),
+            SETTINGS_ENABLE_PUSH => if value > 1 { fail Reason.Protocol },
+            SETTINGS_INITIAL_WINDOW_SIZE => {
+                let v = value.to_i64()
+                if v > MAX_WINDOW { fail Reason.FlowControl }
+                let largest = if window is .Some(w) { if w.1 > v { w.1 } else { v } } else { v }
+                window = .Some((v, largest))
+            }
+            SETTINGS_MAX_FRAME_SIZE => if value < 16_384 || value > 0xff_ffff { fail Reason.Protocol },
+            // RFC 9218 2.1: priority signals are ignored, whichever of the two the client sends.
+            SETTINGS_NO_RFC7540_PRIORITIES => if value > 1 { fail Reason.Protocol },
+            // Frames sent never exceed the smallest SETTINGS_MAX_FRAME_SIZE, nothing is pushed,
+            // and no stream is opened from this side.
+            _ => {}
+        }
+    }
+    if window is .Some(w) { e.set_peer_window(w.0, w.1)? }
+    put_head(mut e.out, 0, SETTINGS, ACK, 0)
+}
+
+/// A new SETTINGS_INITIAL_WINDOW_SIZE, `value`, moves the window of every open stream by the
+/// difference (RFC 9113 6.9.2). The values of a frame apply in order, so it is a flow-control
+/// error if any of them takes a window past the maximum, as the `largest` of them does if any
+/// does.
+fn Engine.set_peer_window(mut e: Engine, value: i64, largest: i64) fails { Reason } {
+    let delta = value - e.peer_window
+    let widest = largest - e.peer_window
+    e.peer_window = value
+    for at in 0..e.open.len() {
+        let i = e.open[at].slot.to_u64()
+        if e.streams[i].send_window + widest > MAX_WINDOW { fail Reason.FlowControl }
+        e.streams[i].send_window += delta
+        e.window_moved(i)
+    }
+}
+
+fn Engine.on_ping(mut e: Engine, head: FrameHead, payload: [u8]) fails { Reason } {
+    if head.stream != 0 { fail Reason.Protocol }
+    if payload.len() != 8 { fail Reason.FrameSize }
+    if !head.has(ACK) {
+        e.spend()?
+        put_ping(mut e.out, ACK, payload)
+    } else if e.shutdown == .Announced && std.bytes.eq(payload, SHUTDOWN_PING) {
+        e.finish_shutdown()
+    }
+}
+
+fn Engine.on_goaway(mut e: Engine, head: FrameHead, payload: [u8]) fails { Reason } {
+    if head.stream != 0 { fail Reason.Protocol }
+    if payload.len() < 8 { fail Reason.FrameSize }
+    e.peer_left = true
+}
+
+fn Engine.on_window_update(mut e: Engine, head: FrameHead, payload: [u8]) fails { Reason } {
+    if payload.len() != 4 { fail Reason.FrameSize }
+    let increment = (std.bytes.load_u32_be(payload, 0) & MAX_STREAM_ID).to_i64()
+    if head.stream == 0 {
+        if increment == 0 { fail Reason.Protocol }
+        e.send_window += increment
+        if e.send_window > MAX_WINDOW { fail Reason.FlowControl }
+        return
+    }
+    let .Some(i) = e.slot_of(head.stream.to_u64()) else {
+        // A closed stream's window no longer matters.
+        if e.is_idle_id(head.stream) && !e.is_after_goaway(head.stream) { fail Reason.Protocol }
+        return
+    }
+    if increment == 0 { return e.stream_error(head.stream, .Protocol)? }
+    e.streams[i].send_window += increment
+    if e.streams[i].send_window > MAX_WINDOW { return e.stream_error(head.stream, .FlowControl)? }
+    e.window_moved(i)
+}

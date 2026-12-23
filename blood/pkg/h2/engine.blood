@@ -1,0 +1,638 @@
+/// The HTTP/2 connection state machine of a server (RFC 9113) without IO: the client's bytes go
+/// in, bytes for the client gather in one buffer, and what the frames ask of the connection's
+/// driver comes back as `Event`s.
+///
+/// The driver owns the work of each stream; the engine owns everything the protocol defines:
+/// stream states, both directions of flow control, SETTINGS, field blocks, its own timers and
+/// the limits below. Requests are announced after the frames that came with them were read, so
+/// those frames meet a stream that is still open, and a request reset in the same read is never
+/// announced.
+///
+/// A stream whose answer is complete stays known for a while (`LINGER` streams, oldest out
+/// first): the client's frames for it were sent before it saw the answer, and are judged as on
+/// any open stream, so an invalid one is still an error and a short rest of a request body is
+/// taken and dropped instead of being refused.
+///
+/// Limits. A client can make this side work or buffer only within these bounds:
+///
+/// - Streams in progress: `max_streams`. The reset of a stream is announced before any request
+///   that came after it, so a reset frees nothing that is still running (CVE-2023-44487).
+/// - Frames that cost more than they carry are paid from one budget (`BUDGET_BURST`, refilled
+///   at `BUDGET_PER_SECOND`): a reset of a stream still being answered, PING and SETTINGS (each
+///   needs a reply), CONTINUATION, PRIORITY, DATA without data on a stream in progress, unknown
+///   frames, and every stream error. A connection that overdraws it ends with
+///   ENHANCE_YOUR_CALM. Frames that are dropped without a reply (on a stream that lingers or
+///   was reset from this side) cost what parsing their header costs, and are not charged.
+/// - A field block: `MAX_HEADER_LIST` bytes on the wire across HEADERS and CONTINUATION
+///   (connection error past it), and the same decoded, counted as RFC 9113 6.5.2 does (431 past
+///   it; the block is still decoded, because the compression state depends on it, but nothing
+///   more of it is stored).
+/// - Request bodies buffered: the stream window per stream, the connection window in total.
+/// - Output queued: a stream has no room at `OUT_HIGH`, and no frame is read while that much is
+///   unwritten, so replies to a client that does not read are bounded by what one frame can ask
+///   for.
+/// - A stream that cannot send for lack of window is reset after the keep-alive timeout.
+namespace h2
+
+/// SETTINGS_INITIAL_WINDOW_SIZE: a 1 MiB request body arrives without a WINDOW_UPDATE wait.
+const STREAM_WINDOW: u32 = 1_048_576
+/// The connection window, shared by every stream's request body.
+const CONNECTION_WINDOW: u32 = 4_194_304
+/// SETTINGS_MAX_HEADER_LIST_SIZE: decoded names and values plus 32 bytes per field. Also the
+/// most a field block may take on the wire.
+const MAX_HEADER_LIST: u64 = 65_536
+/// Unwritten output at which streams wait before adding DATA.
+const OUT_HIGH: u64 = 65_536
+/// Streams a connection may have in progress whatever the config says.
+const MAX_STREAMS: u32 = 4096
+/// Frames the budget covers at once, and per second after that.
+const BUDGET_BURST: u64 = 1000
+const BUDGET_PER_SECOND: u64 = 33
+
+/// Both windows before the peer says otherwise (RFC 9113 6.9.2).
+const DEFAULT_WINDOW: i64 = 65_535
+const MAX_WINDOW: i64 = 0x7fff_ffff
+/// Answered streams kept as they were, so the client's last frames for them are judged like any
+/// other.
+const LINGER: u64 = 8
+/// How much of a request body is taken and dropped after its answer was complete; a longer one
+/// is stopped with RST_STREAM(NO_ERROR) (RFC 9113 8.1).
+const MAX_DRAIN: u64 = 65_536
+/// Closed streams remembered after that, to tell a frame that was on its way from a protocol
+/// error.
+priv const RECENT: u64 = 16
+/// Capacity that the buffers of field block decoding keep between blocks.
+priv const SCRATCH_KEEP: u64 = 4096
+/// Capacity that a stream's body buffer and head keep for the next stream.
+priv const STREAM_KEEP: u64 = 32_768
+/// Read bytes of a body buffer worth moving the rest for.
+priv const BODY_MOVE: u64 = 16_384
+/// The PING written just ahead of the GOAWAY that announces a shutdown; its ACK comes back a
+/// round trip after that GOAWAY left.
+const SHUTDOWN_PING: [u8; 8] = b"shutdown"
+/// How long each step of a shutdown waits: the streams in progress to finish before the GOAWAY,
+/// then the client to acknowledge the GOAWAY that announces it.
+const SHUTDOWN_WAIT_MS: u64 = 1000
+
+@derive(Copy)
+pub struct Config {
+    max_streams: u32,
+    /// Fields of a request, the pseudo-header fields aside.
+    max_fields: u32,
+    /// How long the client's first SETTINGS, and the rest of a field block, may take.
+    header_timeout_ms: u64,
+    /// How long a connection may go without a stream, and a stream without window.
+    keep_alive_ms: u64,
+}
+
+/// A connection error. The GOAWAY that says so is in the output.
+@derive(Copy, Eq)
+pub struct Fatal { reason: Reason }
+
+/// What the client's frames ask of the driver.
+@derive(Copy, Eq)
+pub enum Event {
+    /// A request, whose head `Engine.take_head` moves out. `end`: it has no body. `length`: its
+    /// declared content-length, which its DATA adds up to or the stream is reset. `refused`:
+    /// answer with this status without routing it; its head is incomplete.
+    Request { stream: u64, end: bool, length: Option<u64>, refused: Option<u16> },
+    /// There is request body to read. `end`: the client has sent all of it.
+    Body { stream: u64, end: bool },
+    /// The stream is over: its work is to be dropped.
+    Reset { stream: u64 },
+    /// A stream that was told there is no room has some.
+    Room { stream: u64 },
+}
+
+/// An event not handed out yet. One for a stream that has ended is skipped then.
+@derive(Copy)
+enum Pending {
+    Request { slot: u32, id: u32 },
+    Body { slot: u32, id: u32 },
+    Reset { id: u32 },
+}
+
+/// What a stream that was told there is no room waits for.
+@derive(Copy, Eq)
+enum Waiting {
+    No,
+    /// Its own window.
+    Window,
+    /// Its turn for the connection's window and room in the output: it is in `Engine.queue`.
+    Turn,
+}
+
+struct Stream {
+    /// 0 while the slot is free.
+    id: u32,
+    send_window: i64,
+    recv_window: i64,
+    /// Body bytes the driver took (and padding) not yet given back with WINDOW_UPDATE.
+    recv_unacked: u32,
+    /// Request body bytes the driver has not taken, from `body_at` on.
+    body: std.bytes.Bytes,
+    body_at: u64,
+    /// The declared content-length, and what is left of it.
+    length: Option<u64>,
+    remaining: Option<u64>,
+    refused: Option<u16>,
+    /// The request came without a body.
+    is_bodiless: bool,
+    /// The client ended the stream.
+    recv_end: bool,
+    /// The driver has been told of the request.
+    is_announced: bool,
+    /// A `Pending.Body` is queued.
+    is_body_pending: bool,
+    waiting: Waiting,
+    /// Since when its DATA has waited for window, in milliseconds.
+    stalled_at: Option<u64>,
+    /// Its answer is complete: it lingers.
+    is_answered: bool,
+    /// Request body bytes dropped since.
+    drained: u64,
+    head: msg.RequestHead,
+}
+
+fn Stream.new() -> Stream {
+    Stream {
+        id: 0, send_window: 0, recv_window: 0, recv_unacked: 0, body: std.bytes.Bytes.new(),
+        body_at: 0, length: .None, remaining: .None, refused: .None, is_bodiless: false,
+        recv_end: false, is_announced: false, is_body_pending: false, waiting: .No,
+        stalled_at: .None, is_answered: false, drained: 0, head: msg.RequestHead.new(),
+    }
+}
+
+/// Takes the slot for the stream `id`, whose head is in place.
+fn Stream.start(mut s: Stream, id: u32, send_window: i64, length: Option<u64>, refused: Option<u16>, is_bodiless: bool) {
+    s.id = id
+    s.send_window = send_window
+    s.recv_window = STREAM_WINDOW.to_i64()
+    s.recv_unacked = 0
+    s.length = length
+    s.remaining = length
+    s.refused = refused
+    s.is_bodiless = is_bodiless
+    s.recv_end = is_bodiless
+    s.is_announced = false
+    s.is_body_pending = false
+    s.waiting = .No
+    s.stalled_at = .None
+    s.is_answered = false
+    s.drained = 0
+}
+
+/// Drops the body bytes that were not read and answers how many there were.
+fn Stream.drop_body(mut s: Stream) -> u64 {
+    let unread = s.body.len() - s.body_at
+    if s.body.cap() > STREAM_KEEP { s.body = std.bytes.Bytes.new() } else { s.body.clear() }
+    s.body_at = 0
+    unread
+}
+
+/// A stream in progress or lingering, and its place in `Engine.streams`.
+@derive(Copy)
+struct Open { id: u32, slot: u32 }
+
+/// A closed stream, and whether frames still arriving on it are expected (this side reset it)
+/// or an error (the client ended or reset it).
+@derive(Copy)
+struct Closed { id: u32, is_expected: bool }
+
+/// A HEADERS frame (with its CONTINUATION frames) whose field block is being read.
+@derive(Copy)
+struct Block {
+    stream: u32,
+    end_stream: bool,
+    /// The frame's priority fields name the stream itself (RFC 9113 5.3.1).
+    is_self_dependent: bool,
+}
+
+@derive(Copy, Eq)
+enum Shutdown {
+    No,
+    /// Nothing is said yet: the GOAWAY waits for the streams in progress to finish, and streams
+    /// are still accepted.
+    Holding,
+    /// The shutdown PING and a GOAWAY with the largest stream id are out; streams are still
+    /// accepted until the PING's ACK.
+    Announced,
+    /// GOAWAY with the last stream id is out; later streams are ignored.
+    Final,
+}
+
+pub struct Engine {
+    /// Frames for the client. The bytes before `out_at` are written.
+    out: std.bytes.Bytes,
+    priv out_at: u64,
+    /// Where the DATA frame that `begin_data` opened starts, and the most it may carry.
+    priv data_frame: Option<(u64, u64)>,
+    priv cfg: Config,
+    /// The client's preface is still to come.
+    priv preface: bool,
+    /// The client's first SETTINGS arrived.
+    priv settings_seen: bool,
+
+    priv streams: Vec<Stream>,
+    priv free: Vec<u32>,
+    /// Streams in progress and those that linger, ascending by id.
+    priv open: Vec<Open>,
+    /// Streams in progress.
+    priv active: u64,
+    /// Slots of the answered streams that linger, oldest first.
+    priv lingering: Vec<u32>,
+    /// The highest stream id the client has used.
+    priv last_id: u32,
+    priv recent: [Closed; 16],
+    priv recent_next: u64,
+
+    priv events: Vec<Pending>,
+    priv events_at: u64,
+    /// Slots of the streams whose turn it is not yet, first come first served.
+    priv queue: Vec<u32>,
+
+    priv decoder: Decoder,
+    priv encoder: Encoder,
+    priv last_head: LastHead,
+    priv builder: pseudo.Builder,
+    /// The field block in progress across CONTINUATION frames.
+    priv continued: Option<Block>,
+    priv block: std.bytes.Bytes,
+
+    priv send_window: i64,
+    /// The client's SETTINGS_INITIAL_WINDOW_SIZE.
+    priv peer_window: i64,
+    priv recv_window: i64,
+    priv recv_unacked: u32,
+    /// Streams with a `stalled_at`.
+    priv stalled: u64,
+
+    priv shutdown: Shutdown,
+    /// The client sent GOAWAY.
+    priv peer_left: bool,
+    /// The connection has failed, or its client never said a word: nothing more is read or sent.
+    priv is_dead: bool,
+    /// The frame budget, and the second it was last refilled in.
+    priv budget: u64,
+    priv budget_at: u64,
+
+    priv now: u64,
+    priv started: u64,
+    /// Since when a field block has been waiting for CONTINUATION.
+    priv block_since: Option<u64>,
+    /// Since when the connection has had no stream in progress.
+    priv idle_since: u64,
+    /// When the current step of a shutdown stops waiting.
+    priv shutdown_at: Option<u64>,
+}
+
+/// A connection whose output holds this side's preface: SETTINGS and the connection window.
+pub fn Engine.new(cfg: Config, now_ms: u64) -> Engine {
+    let max_streams = if cfg.max_streams < MAX_STREAMS { cfg.max_streams } else { MAX_STREAMS }
+    let out = std.bytes.Bytes.new()
+    put_head(mut out, 24, SETTINGS, 0, 0)
+    put_setting(mut out, SETTINGS_MAX_CONCURRENT_STREAMS, max_streams)
+    put_setting(mut out, SETTINGS_INITIAL_WINDOW_SIZE, STREAM_WINDOW)
+    put_setting(mut out, SETTINGS_MAX_HEADER_LIST_SIZE, MAX_HEADER_LIST.to_u32())
+    put_setting(mut out, SETTINGS_NO_RFC7540_PRIORITIES, 1)
+    put_window_update(mut out, 0, CONNECTION_WINDOW - DEFAULT_WINDOW.to_u32())
+    Engine {
+        out, out_at: 0, data_frame: .None, cfg: Config { max_streams, ..cfg }, preface: true,
+        settings_seen: false, streams: [], free: [], open: [], active: 0, lingering: [],
+        last_id: 0, recent: [Closed { id: 0, is_expected: false }; 16], recent_next: 0,
+        events: [], events_at: 0, queue: [], decoder: Decoder.new(), encoder: Encoder.new(),
+        last_head: LastHead.new(), builder: pseudo.Builder.new(), continued: .None,
+        block: std.bytes.Bytes.new(), send_window: DEFAULT_WINDOW, peer_window: DEFAULT_WINDOW,
+        recv_window: CONNECTION_WINDOW.to_i64(), recv_unacked: 0, stalled: 0, shutdown: .No,
+        peer_left: false, is_dead: false, budget: BUDGET_BURST, budget_at: now_ms / 1000,
+        now: now_ms, started: now_ms, block_since: .None, idle_since: now_ms,
+        shutdown_at: .None,
+    }
+}
+
+/// The time of a turn that neither receives nor expires, for the timers of what it does.
+pub fn Engine.set_now(mut e: Engine, now_ms: u64) { e.now = now_ms }
+
+/// No stream is in progress.
+pub fn Engine.is_idle(e: Engine) -> bool { e.active == 0 }
+
+/// Streams in progress.
+pub fn Engine.in_progress(e: Engine) -> u64 { e.active }
+
+/// The connection has nothing left to do: it failed, or a side said it is leaving and no stream
+/// is in progress. The driver writes the output and closes.
+pub fn Engine.is_over(e: Engine) -> bool {
+    e.is_dead || ((e.shutdown == .Final || e.peer_left) && e.active == 0)
+}
+
+/// The driver should stop reading its socket until output has been written.
+pub fn Engine.is_congested(e: Engine) -> bool { e.unwritten() >= OUT_HIGH }
+
+@inline
+fn Engine.unwritten(e: Engine) -> u64 { e.out.len() - e.out_at }
+
+/// The bytes for the client that are not written yet.
+pub fn Engine.output(e: Engine) -> [u8] from { e } { e.out.view_range(e.out_at, e.out.len()) }
+
+/// Notes that the first `n` bytes of the output are written, which may have made room for DATA.
+pub fn Engine.wrote(mut e: Engine, n: u64) {
+    e.out_at += min(n, e.unwritten())
+    if e.out_at == e.out.len() {
+        e.out.clear()
+        e.out_at = 0
+    } else if e.out_at >= OUT_HIGH {
+        // The rest is moved once at least as much as the high mark was written.
+        e.out.consume(e.out_at)
+        e.out_at = 0
+    }
+}
+
+/// The next thing the driver has to act on. It asks until there is none after each call that
+/// may make one: `receive`, `wrote`, `expire`.
+pub fn Engine.next_event(mut e: Engine) -> Option<Event> {
+    while e.events_at < e.events.len() {
+        let pending = e.events[e.events_at]
+        e.events_at += 1
+        match pending {
+            .Reset(id) => return .Some(.Reset { stream: id.to_u64() }),
+            .Request { slot, id } => {
+                let i = slot.to_u64()
+                if e.streams[i].id != id { continue }
+                e.streams[i].is_announced = true
+                return .Some(.Request {
+                    stream: id.to_u64(), end: e.streams[i].is_bodiless,
+                    length: e.streams[i].length, refused: e.streams[i].refused,
+                })
+            }
+            .Body { slot, id } => {
+                let i = slot.to_u64()
+                if e.streams[i].id != id { continue }
+                e.streams[i].is_body_pending = false
+                if e.streams[i].is_answered { continue }
+                return .Some(.Body { stream: id.to_u64(), end: e.streams[i].recv_end })
+            }
+        }
+    }
+    e.events.clear()
+    e.events_at = 0
+    // One turn at a time: a stream that uses up the capacity keeps the others waiting, and one
+    // that leaves some passes the turn on.
+    if e.queue.len() > 0 && e.has_capacity() {
+        let slot = e.queue[0]
+        e.queue.drop_front(1)
+        e.streams[slot.to_u64()].waiting = .No
+        return .Some(.Room { stream: e.streams[slot.to_u64()].id.to_u64() })
+    }
+    .None
+}
+
+/// Moves the head of a request out by exchanging it with `head`, whose buffers serve a later
+/// request.
+pub fn Engine.take_head(mut e: Engine, stream: u64, mut head: msg.RequestHead) {
+    if e.slot_of(stream) is .Some(i) { std.mem.swap(mut e.streams[i].head, mut head) }
+}
+
+/// The place of an open stream.
+fn Engine.slot_of(e: Engine, stream: u64) -> Option<u64> {
+    let from: u64 = 0
+    let to = e.open.len()
+    while from < to {
+        let mid = (from + to) / 2
+        let id = e.open[mid].id.to_u64()
+        if id == stream { return .Some(e.open[mid].slot.to_u64()) }
+        if id < stream { from = mid + 1 } else { to = mid }
+    }
+    .None
+}
+
+/// The place of a stream in progress: one whose answer the driver still owes.
+fn Engine.live(e: Engine, stream: u64) -> Option<u64> {
+    if e.is_dead { return .None }
+    let .Some(i) = e.slot_of(stream) else { return .None }
+    if e.streams[i].is_answered { .None } else { .Some(i) }
+}
+
+/// Whether `id` names a stream the client has not opened yet (RFC 9113 5.1.1). Streams a server
+/// would open (even ids) are never opened here.
+fn Engine.is_idle_id(e: Engine, id: u32) -> bool { id % 2 == 0 || id > e.last_id }
+
+/// Whether `id` is a stream the client opened after the last one the final GOAWAY named: its
+/// frames are ignored (RFC 9113 6.8), and `last_id` stays what was named.
+fn Engine.is_after_goaway(e: Engine, id: u32) -> bool {
+    e.shutdown == .Final && id % 2 == 1 && id > e.last_id
+}
+
+/// For a closed stream remembered: whether frames on it are still expected.
+fn Engine.closed(e: Engine, id: u32) -> Option<bool> {
+    for c in e.recent {
+        if c.id == id { return .Some(c.is_expected) }
+    }
+    .None
+}
+
+fn Engine.remember(mut e: Engine, id: u32, is_expected: bool) {
+    e.recent[e.recent_next] = Closed { id, is_expected }
+    e.recent_next = (e.recent_next + 1) % RECENT
+}
+
+/// Pays for a frame that costs more than it carries.
+fn Engine.spend(mut e: Engine) fails { Reason } {
+    let second = e.now / 1000
+    if second > e.budget_at {
+        let refill = min(second - e.budget_at, BUDGET_BURST) * BUDGET_PER_SECOND
+        e.budget = min(e.budget + refill, BUDGET_BURST)
+        e.budget_at = second
+    }
+    if e.budget == 0 { fail Reason.EnhanceYourCalm }
+    e.budget -= 1
+}
+
+/// Gives `n` received bytes back to the connection window, in updates of half a window.
+fn Engine.credit(mut e: Engine, n: u64) {
+    e.recv_unacked += n.to_u32()
+    if e.recv_unacked >= CONNECTION_WINDOW / 2 {
+        put_window_update(mut e.out, 0, e.recv_unacked)
+        e.recv_window += e.recv_unacked.to_i64()
+        e.recv_unacked = 0
+    }
+}
+
+/// Ends a stream: its unread body goes back to the connection window and its slot is free.
+/// `tell`: the driver learns of it, if it knew of the stream and its answer was not complete.
+fn Engine.close(mut e: Engine, i: u64, is_expected: bool, tell: bool) {
+    let id = e.streams[i].id
+    e.settle_wait(i)
+    let unread = e.streams[i].drop_body()
+    if e.streams[i].head.fields.buf.cap() > STREAM_KEEP { e.streams[i].head = msg.RequestHead.new() }
+    if e.streams[i].is_answered {
+        e.lingering.retain { slot => slot.to_u64() != i }
+    } else {
+        e.active -= 1
+        if e.active == 0 { e.idle_since = e.now }
+        if tell && e.streams[i].is_announced { e.events.push(.Reset { id }) }
+    }
+    e.streams[i].id = 0
+    e.open.retain { o => o.id != id }
+    e.free.push(i.to_u32())
+    e.remember(id, is_expected)
+    e.credit(unread)
+    e.release_hold()
+}
+
+/// Lets go of a lingering stream. One whose request never ended is told to stop sending it (RFC
+/// 9113 8.1); what was on its way is then expected.
+fn Engine.forget(mut e: Engine, i: u64) {
+    let is_open = !e.streams[i].recv_end
+    if is_open { put_rst_stream(mut e.out, e.streams[i].id, Reason.NoError.code()) }
+    e.close(i, is_open, false)
+}
+
+/// A stream error (RFC 9113 5.4.2): RST_STREAM, and the stream's work is cancelled if it has
+/// any.
+fn Engine.stream_error(mut e: Engine, id: u32, reason: Reason) fails { Reason } {
+    e.spend()?
+    put_rst_stream(mut e.out, id, reason.code())
+    if e.slot_of(id.to_u64()) is .Some(i) { e.close(i, true, true) } else { e.remember(id, true) }
+}
+
+/// Lets go of buffers a burst left behind. For a connection that has been quiet for a while: a
+/// busy one would allocate them again.
+pub fn Engine.trim(mut e: Engine) {
+    if e.out.len() == 0 { e.out = std.bytes.Bytes.new() }
+    for s in mut e.streams {
+        if s.id == 0 {
+            s.body = std.bytes.Bytes.new()
+            s.head = msg.RequestHead.new()
+        }
+    }
+    if e.events.len() == 0 { e.events = [] }
+    e.decoder.trim(0)
+    e.builder.trim(0)
+    e.last_head = LastHead.new()
+}
+
+/// Starts a graceful shutdown (RFC 9113 6.8). The GOAWAY waits until no stream is in progress,
+/// and then names the last stream served: clients built on Python's `h2` fail every stream a
+/// GOAWAY leaves open, reject any frame but another GOAWAY after one, and retry a request only
+/// when the GOAWAY's last stream id is below its stream. A stream the client opens as that
+/// GOAWAY is on its way is above its last stream id, which tells the client the request was not
+/// processed and is safe to retry (8.7). Streams are accepted while the GOAWAY waits; after
+/// `SHUTDOWN_WAIT_MS` the shutdown is announced instead.
+pub fn Engine.go_away(mut e: Engine, now_ms: u64) {
+    e.now = now_ms
+    if e.shutdown == .No && !e.is_dead {
+        e.shutdown = .Holding
+        e.shutdown_at = .Some(now_ms + SHUTDOWN_WAIT_MS)
+        e.release_hold()
+    }
+}
+
+/// Sends the GOAWAY a shutdown holds back once no stream is in progress.
+fn Engine.release_hold(mut e: Engine) {
+    if e.shutdown == .Holding && e.active == 0 { e.finish_shutdown() }
+}
+
+/// Moves a shutdown on when the wait for its current step is over.
+///
+/// Streams still in progress after the hold get the shutdown announced as 6.8 has it: a GOAWAY
+/// that still admits every stream, so the client opens no more, with the PING just ahead of it.
+/// The PING's ACK comes back a round trip after the GOAWAY left, the time 6.8 asks to leave for
+/// streams the client opened before it read the GOAWAY, and the final GOAWAY follows it. The
+/// PING goes first because a client that takes the connection as closed once it has read a
+/// GOAWAY (Python's `h2`) rejects a PING after it, but answers one before it. A client that has
+/// not answered by the end of the next wait gets the final GOAWAY all the same.
+fn Engine.shutdown_waited(mut e: Engine) {
+    e.shutdown_at = .None
+    match e.shutdown {
+        .Holding => {
+            put_ping(mut e.out, 0, SHUTDOWN_PING)
+            put_goaway(mut e.out, MAX_STREAM_ID, .NoError)
+            e.shutdown = .Announced
+            e.shutdown_at = .Some(e.now + SHUTDOWN_WAIT_MS)
+        }
+        .Announced => e.finish_shutdown(),
+        .No | .Final => {}
+    }
+}
+
+/// Sends the GOAWAY that names the last stream served. Streams opened after it are ignored; the
+/// client retries them elsewhere.
+fn Engine.finish_shutdown(mut e: Engine) {
+    if e.shutdown == .Final { return }
+    put_goaway(mut e.out, e.last_id, .NoError)
+    e.shutdown = .Final
+    e.shutdown_at = .None
+}
+
+/// A client that left gets a GOAWAY before the close too (RFC 9113 6.8), once its streams are
+/// done.
+fn Engine.conclude(mut e: Engine) {
+    if e.peer_left && e.active == 0 && !e.is_dead { e.finish_shutdown() }
+}
+
+/// Ends the connection for a connection error (RFC 9113 5.4.1).
+fn Engine.fail_with(mut e: Engine, reason: Reason) {
+    // A frame that was being written into the output does not go out half made.
+    if e.data_frame is .Some(f) { e.out.truncate(f.0) }
+    e.data_frame = .None
+    put_goaway(mut e.out, e.last_id, reason)
+    e.shutdown = .Final
+    e.is_dead = true
+    e.events.clear()
+    e.events_at = 0
+    e.queue.clear()
+}
+
+/// When the connection next has to act if nothing arrives: the client's preface or the rest of
+/// a field block within the header timeout, a stream or window for a stream within the
+/// keep-alive timeout, the next step of a shutdown.
+pub fn Engine.deadline(e: Engine) -> Option<u64> {
+    if e.is_over() { return .None }
+    let at = 0xffff_ffff_ffff_ffffu64
+    if !e.settings_seen { at = min(at, e.started + e.cfg.header_timeout_ms) }
+    if e.block_since is .Some(t) { at = min(at, t + e.cfg.header_timeout_ms) }
+    if e.active == 0 && e.shutdown == .No { at = min(at, e.idle_since + e.cfg.keep_alive_ms) }
+    if e.shutdown_at is .Some(t) { at = min(at, t) }
+    if e.stalled > 0 {
+        for o in e.open {
+            if e.streams[o.slot.to_u64()].stalled_at is .Some(t) { at = min(at, t + e.cfg.keep_alive_ms) }
+        }
+    }
+    if at == 0xffff_ffff_ffff_ffffu64 { .None } else { .Some(at) }
+}
+
+/// Acts on the deadlines that have passed. Events may follow, and `is_over` may hold.
+pub fn Engine.expire(mut e: Engine, now_ms: u64) {
+    e.now = now_ms
+    if e.is_over() { return }
+    if !e.settings_seen && now_ms >= e.started + e.cfg.header_timeout_ms {
+        e.finish_shutdown()
+        e.is_dead = true
+        return
+    }
+    if e.block_since is .Some(t) {
+        if now_ms >= t + e.cfg.header_timeout_ms { return e.fail_with(.EnhanceYourCalm) }
+    }
+    if e.shutdown_at is .Some(t) {
+        if now_ms >= t { e.shutdown_waited() }
+    }
+    if e.active == 0 && e.shutdown == .No && now_ms >= e.idle_since + e.cfg.keep_alive_ms { e.go_away(now_ms) }
+    e.reset_stalled()
+    e.conclude()
+}
+
+/// Resets the streams whose DATA has waited for window for the keep-alive timeout: a client
+/// that grants no window must not hold a stream's upstream forever.
+fn Engine.reset_stalled(mut e: Engine) {
+    let at = e.open.len()
+    while at > 0 && e.stalled > 0 {
+        at -= 1
+        let o = e.open[at]
+        if e.streams[o.slot.to_u64()].stalled_at is .Some(t) {
+            if e.now >= t + e.cfg.keep_alive_ms {
+                put_rst_stream(mut e.out, o.id, Reason.Cancel.code())
+                e.close(o.slot.to_u64(), true, true)
+            }
+        }
+    }
+}
