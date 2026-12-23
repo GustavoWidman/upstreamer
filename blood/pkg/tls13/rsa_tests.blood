@@ -75,3 +75,37 @@ test "a key that is not laid out as one signs nothing" {
         assert refused && out.len() == 0
     }
 }
+
+test "an RSA key signs a TLS 1.2 key exchange with PKCS #1 v1.5, by the code of its scheme" {
+    let k = rsa_key(fx_rsa_key())
+    let secret: [u8] = k.secret.view_of()
+    let cases: [(u16, tls.HashAlg); 3] = [(0x0401, tls.HashAlg.Sha256), (0x0501, tls.HashAlg.Sha384), (0x0601, tls.HashAlg.Sha512)]
+    for case in cases {
+        let sig = std.bytes.Bytes.new()
+        let signed: bool = try { k.sign_code(case.0, "both randoms and a curve", fx_seed(3), mut sig)?; true } catch { _ => false }
+        assert signed && sig.len() == 256
+        let digest: [u8; 64] = [0; 64]
+        let n: u64 = case.1.len()
+        tls.hash_into(case.1, "both randoms and a curve", mut digest[0..n])
+        assert try { tls.rsa_pkcs1_verify(rsa_secret_n(secret), rsa_secret_e(secret), case.1, digest[0..n], sig.view_of())?; true } catch { _ => false }
+        tls.hash_into(case.1, "both randoms and a curvE", mut digest[0..n])
+        assert !(try { tls.rsa_pkcs1_verify(rsa_secret_n(secret), rsa_secret_e(secret), case.1, digest[0..n], sig.view_of())?; true } catch { _ => false })
+        // The padding has no salt: the signature is the same whatever the seed.
+        let other = std.bytes.Bytes.new()
+        let again: bool = try { k.sign_code(case.0, "both randoms and a curve", fx_seed(4), mut other)?; true } catch { _ => false }
+        assert again && std.bytes.eq(sig.view_of(), other.view_of())
+    }
+    // A code of RSA-PSS signs as its scheme does, and a code that is none signs nothing.
+    let pss = std.bytes.Bytes.new()
+    assert try { k.sign_code(0x0804, "m", fx_seed(3), mut pss)?; true } catch { _ => false }
+    assert pss_holds(k, tls.HashAlg.Sha256, "m", pss.view_of())
+    let none = std.bytes.Bytes.new()
+    assert !(try { k.sign_code(0x0201, "m", fx_seed(3), mut none)?; true } catch { _ => false }) && none.len() == 0
+    // The codes of TLS 1.2 for each kind of key, in the order they are preferred.
+    assert k.scheme12([4, 1, 8, 5, 8, 4]) == .Some(0x0804)
+    assert k.scheme12([6, 1, 5, 1, 4, 3]) == .Some(0x0501)
+    assert k.scheme12([4, 3, 8, 7]) is .None
+    let p256: Key = Key.from_pem(fx_p256_key()) catch { _ => Key { kind: KeyKind.Rsa, secret: [] } }
+    assert p256.scheme12([8, 4, 4, 3]) == .Some(0x0403) && p256.scheme12([5, 3, 8, 7]) is .None
+    assert !(try { p256.sign_code(0x0401, "m", fx_seed(3), mut none)?; true } catch { _ => false })
+}
