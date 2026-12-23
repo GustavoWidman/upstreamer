@@ -387,19 +387,46 @@ Client.set_transport_params(mut h, d)      Client.retried(h) -> bool
 Client.resumption(h) -> Option<tls13.Resumption>            Resumption.ticket(r, msg: [u8], now_ms) -> Option<Ticket> fails { Alert }
 
 tls13.Context { identities: Vec<Identity>, tickets: TicketKeys, names }             what a server handshake reads
-    Context.new(move tickets) ; push(mut c, move identity) -> u32 ; name(mut c, name: [u8], identity: u32) ; find(c, sni: [u8]) -> Option<u32>
+    Context.new(move tickets) ; push(mut c, move identity) -> u32 ; name(mut c, name: [u8], identity: u32)
+    Context.find(c, sni: [u8]) -> Option<u32> ; configured(c, name) -> Option<u32> ; wipe(mut c)
 tls13.Identity { chain: Vec<Vec<u8>>, key: tls13.Key }      Identity.from_pem(chain_pem, key_pem) fails { tls.ServerConfigError }
-tls13.TicketKeys.new(id: [u8; 4], secret: [u8; 32], lifetime_secs: u32) ; rotated(k, id, secret) -> TicketKeys
+tls13.TicketKeys.new(id: [u8; 4], secret: [u8; 32], lifetime_secs: u32) ; rotated(k, id, secret) -> TicketKeys ; wipe(mut k)
+```
 
-secure.Certs { tls: tls13.Context, .. }: loading files, self-signed fallbacks, ticket keys; pass `certs.tls` to a feed
+`secure` is TLS over TCP: records in and out of buffers, with the handshake of `tls13` inside. A
+package that depends on `tls13` or `secure` declares `caps: [.Fs]` and gives the dependency
+`caps: [.Fs]`, as the `tls` package below them asks.
+
+```
 secure.Session: one TLS connection over TCP, either side
-    Session.server(seed, now_ms) -> Session
+    Session.server(seed, now_ms) -> Session                 offers h2 and http/1.1
     Session.client(seed, now_ms, move name: tls.ServerName, alpn: [u8], move ticket: Option<tls13.Ticket>) -> Session
     feed(mut s, mut rx: Bytes, mut plain: Bytes, mut tx: Bytes, ctx: tls13.Context) fails { secure.Closed }      server side
     feed_client(mut s, mut rx, mut plain, mut tx, trust: tls13.Trust) fails { secure.Closed }                     client side
-        records in; plaintext and answers out. A failure leaves the alert to send in tx.
-    seal(mut s, d: [u8], mut tx: Bytes)     close(mut s, mut tx)     is_ready / alpn / server_name / peer_closed
+        whole records leave rx; their plaintext is appended to plain and what must be sent to tx.
+        The first feed_client, with rx empty, writes the ClientHello.
+    open(mut s, mut rx, mut plain, mut tx) fails { secure.Closed }      feed for a session that is ready: no context, no roots
+    seal(mut s, d: [u8], mut tx: Bytes)     seal2(mut s, head: [u8], body: [u8], mut tx)      head and body share records
+    close(mut s, mut tx)                    close_notify; nothing is sealed after it
+    is_ready / peer_closed / resumed -> bool    alpn / server_name -> [u8]    suite -> Option<tls.CipherSuite>    wipe(mut s)
     take_ticket(mut s) -> Option<tls13.Ticket>              client side: the session to resume next time
+struct secure.Closed { alert: u8, from_peer: bool }
+    A failure ends the session. When the alert is ours it is already in tx, protected as the
+    connection stands: write tx, then close. Later calls fail the same way and write nothing.
+
+secure.Certs { tls: tls13.Context, .. }                     pass `certs.tls` to feed
+    Certs.new(move tickets) -> Certs                        no certificate: every handshake is refused
+    Certs.load(sources: Vec<secure.Pair>, previous: Certs, move tickets, seed: [u8; 32], now_ms) -> (Certs, Vec<secure.CertProblem>)
+        Pair { names: Vec<str>, cert_path, key_path: str, cert, key: Result<Vec<u8>, str> }    the caller reads the files
+        CertProblem { source: u64, message: str, kept_previous: Vec<str>, self_signed: Vec<str> }
+    Certs.get(c, sni: [u8]) / configured(c, name: [u8]) -> Option<secure.Slot>      Slot { identity: u32, origin: Origin { Files, SelfSigned } }
+    Certs.set_tickets(mut c, move tickets)      Certs.wipe(mut c)
+secure.self_signed(name: [u8], seed: [u8; 32], now_ms) -> tls13.Identity fails { SelfSignedError }
+
+secure.ROOTS_ENV / ROOTS_FILES                              where the system's roots are looked for, in order
+secure.roots(pem: [u8]) -> tls.TrustStore                   empty for a bundle without a certificate: try the next
+secure.verifying(move roots) -> tls13.Trust     secure.unverified() -> tls13.Trust       tlsSkipVerify
+secure.origin_name(server_name: Option<str>, ip: [u8]) -> Option<tls.ServerName>
 ```
 
 ### quic
