@@ -273,6 +273,21 @@ test "recording requests, ticks included, allocates nothing once warm" {
     }
 }
 
+test "the process's own figures are in the scrape" {
+    provide { sys.Os } {
+        let b = Bench.new(plan_of("a", [""], []))
+        let out = std.bytes.Bytes.new()
+        let p = Process.read()
+        render(mut b.l, 0, p, |_o: u16| -> bool { true }, |_t: u16| -> u64 { 0 }, mut out)
+        b.end()
+        let text = out.to_str()?
+        assert p.cpu_us > 0
+        assert p.resident_bytes is .Some(n) && has(text, "process_resident_memory_bytes $n")
+        assert p.open_fds is .Some(n) && has(text, "process_open_fds $n")
+        assert p.threads is .Some(n) && has(text, "process_threads $n")
+    }
+}
+
 test "a message is one line with its priority" {
     let out = std.bytes.Bytes.new()
     observe.log.push_line(mut out, "<4>", "core 1: 3 lines")

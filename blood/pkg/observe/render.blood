@@ -19,6 +19,14 @@ pub struct Process {
     start_us: Option<u64> = .None,
 }
 
+pub fn Process.read() -> Process needs { sys.Os } {
+    let f = sys.ProcessFacts.read()
+    Process {
+        cpu_us: f.cpu_us, resident_bytes: f.resident_bytes, virtual_bytes: f.virtual_bytes,
+        open_fds: f.open_fds, max_fds: f.max_fds, threads: f.threads, start_us: f.start_us,
+    }
+}
+
 enum Family {
     Requests, RequestDuration, UpstreamResponses, UpstreamFailures, UpstreamResponse,
     UpstreamHealthy, UpstreamInFlight, UpstreamRetries, UpstreamHintsDropped, LimitRejected,

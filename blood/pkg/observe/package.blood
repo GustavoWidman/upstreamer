@@ -2,6 +2,8 @@
 /// lines and their files, and the process's own log lines.
 Package {
     name: "observe"
+    caps: []
+    test_caps: [.Env, .Fs, .Scheduler]
     ffi: Ffi {}
     deps: [
         Dep { name: "msg" }
