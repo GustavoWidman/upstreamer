@@ -144,6 +144,13 @@ test "a client verifies the certificate and the signature of the key exchange" {
     narrow.schemes = [0x0804]
     narrow.groups = [0x0017]
     assert client_end(narrow.hello().view_of(), f, trust) == tls13.ILLEGAL_PARAMETER
+    // A scheme that was offered, of another kind of key than the certificate's.
+    let code: u64 = ske + 8 + f[ske + 7].to_u64()
+    assert std.bytes.load_u16_be(f, code) == 0x0804
+    for wrong in [0x0403u16, 0x0503, 0x0807] {
+        let other: Vec<u8> = patched(patched(f, code, (wrong >> 8).to_u8()).view_of(), code + 1, (wrong & 0xff).to_u8())
+        assert client_end(hello.view_of(), other.view_of(), trust) == tls13.ILLEGAL_PARAMETER
+    }
     // A suite of the other kind of key than the certificate's.
     assert client_end(hello.view_of(), patched(f, 40, 0x2b).view_of(), trust) == tls13.ILLEGAL_PARAMETER
 

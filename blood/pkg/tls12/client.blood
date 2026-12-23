@@ -309,6 +309,12 @@ priv fn Client.certificate(mut h: Client, msg: [u8], trust: tls13.Trust) fails {
 /// How the signature with the code `code` was made (RFC 5246 §7.4.1.4.1, RFC 8446 §4.2.3),
 /// when the key `key` may make one. An ECDSA code of TLS 1.2 names a hash and no curve.
 priv fn signature_alg(code: u16, key: tls.PublicKey) -> Option<tls.SigAlg> {
+    let fits: bool = match code {
+        0x0401 | 0x0501 | 0x0601 => key is tls.PublicKey.Rsa { .. }
+        0x0403 | 0x0503 => key is tls.PublicKey.P256 { .. } || key is tls.PublicKey.P384 { .. }
+        _ => true
+    }
+    if !fits { return .None }
     match code {
         0x0401 => .Some(tls.SigAlg.RsaPkcs1 { hash: tls.HashAlg.Sha256 })
         0x0501 => .Some(tls.SigAlg.RsaPkcs1 { hash: tls.HashAlg.Sha384 })
