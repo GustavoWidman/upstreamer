@@ -97,6 +97,17 @@ test "a client refuses a ServerHello that echoes its session id" {
     assert client_end(h, own.view_of(), trust) == 0
 }
 
+test "a client passes over the groups of a server that lists them" {
+    let trust = fx_trust()
+    let o = offer("example.test")
+    let flight = flight_for(o.hello().view_of(), fx_context(fx_p256_cert(), fx_p256_key()), true)
+    let listed: Vec<u8> = rewritten(flight.view_of(), "", EXT_SUPPORTED_GROUPS, [0, 4, 0, 29, 0, 23])
+    assert client_end(o.hello().view_of(), listed.view_of(), trust) == 0
+    // Not from a client that listed none.
+    o.groups = []
+    assert client_end(o.hello().view_of(), listed.view_of(), trust) == tls13.UNSUPPORTED_EXTENSION
+}
+
 test "a client that offered TLS 1.3 refuses the mark of a downgrade" {
     let ctx = fx_context(fx_p256_cert(), fx_p256_key())
     let trust = fx_trust()

@@ -261,6 +261,9 @@ priv fn Client.server_hello(mut h: Client, msg: [u8]) fails { tls13.Alert } requ
                     }
                     if !found { fail alert(tls13.ILLEGAL_PARAMETER) }
                 }
+                // The groups are the client's to list (RFC 8422 §4), but some servers answer with
+                // theirs. The hello did carry the extension, and nothing is read from the answer.
+                EXT_SUPPORTED_GROUPS => if offered.groups is .None { fail alert(tls13.UNSUPPORTED_EXTENSION) }
                 _ => fail alert(tls13.UNSUPPORTED_EXTENSION)
             }
         }
