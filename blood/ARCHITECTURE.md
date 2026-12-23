@@ -274,16 +274,18 @@ Engine.send_head(mut e, stream, head: msg.ResponseHead, length: Option<u64>, dat
 Engine.room(mut e, stream) -> u64                                body bytes the stream takes now; after 0, Room follows
 Engine.send_body(mut e, stream, d: [u8], end: bool) -> u64       takes what there is room for; after less than all, Room
                                  follows and `end` has not been sent
+Engine.is_body_read(e, stream) -> bool   the client has sent all of the request body and it was read
 Engine.reset(mut e, stream, code)
 Engine.go_away(mut e, now_ms)    a graceful shutdown: streams in progress finish
-Engine.is_idle(e) -> bool        no stream is in progress
+Engine.is_idle(e) -> bool        no stream is in progress; Engine.in_progress(e) -> u64 counts them
 Engine.is_over(e) -> bool        nothing is left to do but write the output and close
 Engine.set_now(mut e, now_ms)    for a turn that only sends
 ```
 
 A stream is over for the driver once it has sent its `end`, reset it, or got `Reset`; calls that name
-it after that do nothing. After `Fatal` the driver drops every stream's work; the reason is in the
-output already.
+it after that do nothing. A request that cannot be answered is `reset`; one that is merely dropped
+stays in progress. After `Fatal { reason }` the driver drops every stream's work; the reason is in
+the output already.
 
 h2 alone has these, as QUIC keeps its own output and timers:
 
@@ -300,7 +302,10 @@ Engine.trim(mut e)                       lets go of the memory a burst left behi
 The bytes `receive` leaves unused are a frame that is not whole, or wait for output to be written:
 the driver keeps them and offers them again with what follows. A driver stops reading its socket
 while `Engine.is_congested(e)`. How long a client may leave written output unread is the driver's to
-time.
+time. Once `is_over` holds and the output is written, the driver shuts its side down and reads what
+the client still sends for up to a second or 64 KiB before it closes: a close with input unread
+resets the connection, which can discard the last frames. `pkg/h2/examples/serve.blood` is a whole
+driver.
 
 ### tls13 and secure
 
