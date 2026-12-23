@@ -5,10 +5,13 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "config" }
+        Dep { name: "secure", caps: [.Fs] }
+        Dep { name: "tls13", caps: [.Fs] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "limit" }
         Dep { name: "observe", allow_ffi: true }
         Dep { name: "plan" }
-        Dep { name: "serve", allow_ffi: true }
+        Dep { name: "serve", allow_ffi: true, caps: [.Fs, .Clock] }
         Dep { name: "sys", allow_ffi: true }
         Dep { name: "upstream" }
     ]

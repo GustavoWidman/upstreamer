@@ -13,7 +13,7 @@ fn Rt.new(index: u16, cores: u16, move poll: sys.Poller) -> Rt {
     }
     Rt {
         index, poll: move poll, now_ns: a, now_s: 0, date: std.bytes.Bytes.with_capacity(32), next_tick: 0,
-        ticked: false, seed: b, cores, probing: Probing.new(index, cores, b), h3: H3Rt.new(), obs: ObsRt.new(), closed: [], pools: upstream.Pools.new(), closing: [], names: Names.new(),
+        ticked: false, seed: b, rng: Rng.new([0; 32]), wall_offset: 0, cores, probing: Probing.new(index, cores, b), h3: H3Rt.new(), obs: ObsRt.new(), closed: [], pools: upstream.Pools.new(), closing: [], names: Names.new(),
         timers: Timers.new(), ready: [], ready_spare: [],
         clients: Slab.new(), jobs: Slab.new(), ups: Slab.new(), listeners: [],
         spare_bufs: [], spare_jobs: [], out: std.bytes.Bytes.with_capacity(4096),
@@ -31,6 +31,7 @@ fn Rt.clock(mut r: Rt) needs { std.sys.Clock } {
         r.next_tick = r.now_ns + TICK_NS
         let wall = std.time.wall_ns()
         r.obs.set_clock(if wall > 0 { wall.to_u64() } else { 0 }, r.now_ns)
+        r.wall_offset = wall - r.now_ns.to_i64()
         let s = wall / 1_000_000_000
         if s != r.now_s || r.date.len() == 0 {
             r.now_s = s
@@ -64,6 +65,7 @@ pub fn run(index: u16, cores: u16, inbox: Mailbox, reports: std.sync.Channel<Fro
     let first = try { inbox.inbox.recv()? } catch { std.sync.ChannelClosed { .. } => return 0 }
     let g = match move first {
         .Install(g) => g,
+        .Tickets(_) => { report(reports, .Drained { core: index }); return 0 },
         .Drain { .. } => { report(reports, .Drained { core: index }); return 0 },
         .Stop => { report(reports, .Drained { core: index }); return 0 },
     }
@@ -107,6 +109,7 @@ fn install(mut k: Core, move from: Generation, reports: std.sync.Channel<FromCor
     let Generation { plan, limits, up, obs, tls } = move from
     let failed = sync_listeners(mut k.rt, plan, reports)
     k.rt.server = plan.server
+    k.rt.rng.absorb(tls.seed)
     k.rt.vars = plan.var_names.len()
     // Idle connections to origins the plan dropped or changed are closed.
     let origins = match move up {
@@ -385,6 +388,16 @@ fn read_mailbox(mut k: Core, inbox: Mailbox, reports: std.sync.Channel<FromCore>
                 let _ = install(mut k, move g, reports)
                 report(reports, .Adopted { core: k.rt.index, generation })
             },
+            .Tickets(keys) => {
+                let cur = k.rt.cur
+                match move k.take_gen(cur) {
+                    .Some(g) => {
+                        g.tls.certs.set_tickets(move keys)
+                        k.put_gen(cur, move g)
+                    },
+                    .None => {},
+                }
+            },
             .Drain { deadline_ns } => start_drain(mut k, deadline_ns),
             .Stop => start_drain(mut k, k.rt.now_ns),
         }
@@ -416,12 +429,9 @@ fn start_drain(mut k: Core, deadline_ns: u64) needs { sys.Os } {
 /// Puts a client back after its handler, with its deadline armed, or closes it.
 fn Rt.settle_client(mut r: Rt, ci: u32, move c: Client) needs { sys.Os } {
     if c.s.dead {
-        if c.s.fd >= 0 { sys.close(c.s.fd) }
         r.closed.push(c.info.listener)
         let Client { s, .. } = move c
-        let Sock { rx, tx, .. } = move s
-        r.spare_buf(move rx)
-        r.spare_buf(move tx)
+        r.end_sock(move s)
         r.clients.release(ci)
         return
     }

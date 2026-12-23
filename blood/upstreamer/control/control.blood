@@ -144,6 +144,8 @@ priv struct Loop {
     signals: i32,
     socket: Option<upstreamer.reload.Listener>,
     notifier: Notifier,
+    /// Where the system's trusted roots may be.
+    bundles: Vec<str>,
     /// A SIGHUP was taken that no reload has answered.
     hangup: bool,
 }
@@ -160,7 +162,7 @@ priv fn Loop.open(r: upstreamer.cli.Run) -> Loop needs { sys.Os, std.sys.Env } f
             socket = .Some(move l)
         }
         let notifier = Notifier.open(std.sys.Env.var("NOTIFY_SOCKET"))
-        Loop { poller, signals, socket, notifier, hangup: false }
+        Loop { poller, signals, socket, notifier, bundles: bundles(), hangup: false }
     } catch {
         std.os.Errno { code } => fail Failure.Runtime(upstreamer.os_error(code)),
         _ => ?,
@@ -168,7 +170,12 @@ priv fn Loop.open(r: upstreamer.cli.Run) -> Loop needs { sys.Os, std.sys.Env } f
 }
 
 /// What ends a wait of the control loop.
-priv enum Turn { Reload(Option<upstreamer.reload.Asker>), Stop }
+priv enum Turn {
+    Reload(Option<upstreamer.reload.Asker>),
+    /// The session ticket keys are due for their rotation.
+    Rotate,
+    Stop,
+}
 
 priv fn Loop.close(move l: Loop) needs { sys.Os } {
     let Loop { poller, signals, socket, notifier, .. } = move l
@@ -183,9 +190,10 @@ priv fn Loop.close(move l: Loop) needs { sys.Os } {
 priv fn Loop.serve(mut l: Loop, path: str, move first: plan.Plan, g: Group) needs { sys.Os, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Failure } {
     let cores = g.inboxes.len()
     let generation: u64 = 1
-    let live = Live.new(move first)
+    let .Some(seed) = entropy() else { fail Failure.Runtime("no random numbers from the system") }
+    let live = Live.new(move first, l.bundles.clone(), seed)
     live.report()
-    g.install(live)
+    g.install(mut live)
     let started = g.settle()
     if started.gone.contains(true) {
         let text = match started.failed.get_view(0) {
@@ -199,8 +207,12 @@ priv fn Loop.serve(mut l: Loop, path: str, move first: plan.Plan, g: Group) need
     observe.log.info("serving generation $generation on $cores cores, ${live.plan.listeners.len()} listeners")
     l.notifier.notify("READY=1\nSTATUS=${live.status()}")
     while true {
-        match l.next() {
+        match l.next(live.tls.rotate_at) {
             .Stop => { break }
+            .Rotate => {
+                live.tls.rotate()
+                for i in 0..cores { g.inboxes[i].tickets(live.tls.certs.tls.tickets.clone()) }
+            }
             .Reload(asker) => {
                 generation = generation + 1
                 let outcome = l.reload(path, generation, mut live, g)
@@ -212,8 +224,8 @@ priv fn Loop.serve(mut l: Loop, path: str, move first: plan.Plan, g: Group) need
     live.release()
 }
 
-/// Waits for a reason to reload or to stop.
-priv fn Loop.next(mut l: Loop) -> Turn needs { sys.Os } {
+/// Waits for a reason to reload or to stop, or until `rotate_at`, in monotonic nanoseconds.
+priv fn Loop.next(mut l: Loop, rotate_at: u64) -> Turn needs { sys.Os } {
     while true {
         while sys.next_signal(l.signals) is .Some(signal) {
             if !(signal is .Hangup) { return .Stop }
@@ -224,10 +236,11 @@ priv fn Loop.next(mut l: Loop) -> Turn needs { sys.Os } {
             l.hangup = false
             return .Reload(.None)
         }
-        let wait: i32 = -1
+        if std.perf.now_ns() >= rotate_at { return .Rotate }
+        let wait = millis_until(rotate_at)
         if std.mem.replace(mut l.socket, .None) is .Some(s) {
             let asked = s.turn(l.poller, ASKERS)
-            if s.deadline() is .Some(at) { wait = millis_until(at) }
+            if s.deadline() is .Some(at) { wait = std.num.min(wait, millis_until(at)) }
             l.socket = .Some(move s)
             if move asked is .Some(asker) { return .Reload(.Some(move asker)) }
         }
@@ -242,7 +255,7 @@ priv fn millis_until(at: u64) -> i32 {
 }
 
 /// Reads the config again and hands it to the cores. `Kept` says why nothing changed.
-priv fn Loop.reload(l: Loop, path: str, generation: u64, mut live: Live, g: Group) -> upstreamer.reload.Outcome needs { sys.Os, std.sys.Fs, std.sys.Random } {
+priv fn Loop.reload(l: Loop, path: str, generation: u64, mut live: Live, g: Group) -> upstreamer.reload.Outcome needs { sys.Os, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     l.notifier.notify("RELOADING=1\nMONOTONIC_USEC=${sys.monotonic_ns() / 1000}")
     let loaded = try { provide { upstreamer.Disk } { plan.load(path, generation)? } } catch { plan.Invalid { diagnostics } => {
         live.hub.reloaded(false)
@@ -256,7 +269,7 @@ priv fn Loop.reload(l: Loop, path: str, generation: u64, mut live: Live, g: Grou
     let workers = live.plan.workers
     live.adopt(move next)
     live.report()
-    g.install(live)
+    g.install(mut live)
     let settled = g.settle()
     for b in settled.failed { observe.log.error(b.text()) }
     if live.plan.workers != workers { observe.log.warn("a changed worker count applies at the next restart") }
@@ -306,11 +319,13 @@ priv linear struct Live {
     origins: upstream.Upstreams,
     files: observe.Files,
     hub: observe.Hub,
+    tls: Tls,
     /// The log files of this generation that could not be opened.
     unopened: Vec<observe.OpenFailure>,
 }
 
-priv fn Live.new(move p: plan.Plan) -> Live needs { sys.Os, std.sys.Clock, std.sys.Random } {
+/// `entropy` is 32 random bytes of the system.
+priv fn Live.new(move p: plan.Plan, move paths: Vec<str>, entropy: [u8; 32]) -> Live needs { sys.Os, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let none = limit.Tables.empty()
     let limits = limit.Tables.next(none, p.limits, serve.now_ns(), seed())
     limit.Tables.release(move none)
@@ -321,10 +336,12 @@ priv fn Live.new(move p: plan.Plan) -> Live needs { sys.Os, std.sys.Clock, std.s
     let files = observe.Files.open(p.access_logs, mut unopened)
     let hub = observe.Hub.new(upstreamer.VERSION, (std.time.wall_ns() / 1000).to_u64())
     hub.serving(p.generation)
-    Live { plan: move p, limits: move limits, origins: move origins, files: move files, hub: move hub, unopened: move unopened }
+    let tls = Tls.new(move paths, entropy)
+    tls.adopt(p)
+    Live { plan: move p, limits: move limits, origins: move origins, files: move files, hub: move hub, tls: move tls, unopened: move unopened }
 }
 
-priv fn Live.adopt(mut l: Live, move next: plan.Plan) needs { sys.Os, std.sys.Random } {
+priv fn Live.adopt(mut l: Live, move next: plan.Plan) needs { sys.Os, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let limits = limit.Tables.next(l.limits, next.limits, serve.now_ns(), seed())
     limit.Tables.release(std.mem.replace(mut l.limits, move limits))
     let origins = upstream.Upstreams.next(l.origins, next.origins, next.pools)
@@ -332,6 +349,7 @@ priv fn Live.adopt(mut l: Live, move next: plan.Plan) needs { sys.Os, std.sys.Ra
     l.unopened.clear()
     let files = observe.Files.open(next.access_logs, mut l.unopened)
     observe.Files.release(std.mem.replace(mut l.files, move files))
+    l.tls.adopt(next)
     l.plan = move next
 }
 
@@ -340,22 +358,24 @@ priv fn Live.report(l: Live) needs { sys.Os } {
     for f in l.unopened {
         observe.log.warn("access log ${f.path}: ${upstreamer.os_error(f.errno)}; its lines are dropped until a reload opens it")
     }
+    l.tls.report()
 }
 
 priv fn Live.release(move l: Live) needs { sys.Os } {
-    let Live { limits, origins, files, hub, .. } = move l
+    let Live { limits, origins, files, hub, tls, .. } = move l
     limit.Tables.release(move limits)
     upstream.Upstreams.release(move origins)
     observe.Files.release(move files)
     observe.Hub.release(move hub)
+    Tls.release(move tls)
 }
 
 /// One core's share of the generation.
-priv fn Live.share(l: Live) -> serve.Generation needs { sys.Os } {
-    serve.Generation.new(l.plan.clone())
+priv fn Live.share(mut l: Live) -> serve.Generation needs { sys.Os } {
+    l.tls.arm(serve.Generation.new(l.plan.clone())
         .with_limits(l.limits.share())
         .with_upstreams(l.origins.share())
-        .with_observe(observe.Local.new(l.hub, l.files, l.plan))
+        .with_observe(observe.Local.new(l.hub, l.files, l.plan)))
 }
 
 priv fn Live.status(l: Live) -> str { "serving generation ${l.plan.generation}" }
@@ -379,7 +399,7 @@ priv fn Unbound.text(b: Unbound) -> str { "cannot bind ${b.addr}: ${upstreamer.o
 struct Settled { failed: Vec<Unbound>, gone: Vec<bool> }
 
 /// Hands every core its own generation.
-fn Group.install(g: Group, live: Live) needs { sys.Os } {
+fn Group.install(g: Group, mut live: Live) needs { sys.Os } {
     for i in 0..g.inboxes.len() { g.inboxes[i].install(live.share()) }
 }
 

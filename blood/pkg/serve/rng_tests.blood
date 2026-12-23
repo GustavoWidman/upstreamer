@@ -1,0 +1,20 @@
+namespace serve
+
+test "every draw differs, and a seed gives one sequence" {
+    let a = Rng.new([7; 32])
+    let b = Rng.new([7; 32])
+    let seen: Vec<[u8; 32]> = []
+    for _i in 0..64u64 {
+        let x = a.next()
+        assert x == b.next()
+        for s in seen { assert s != x }
+        seen.push(x)
+    }
+}
+
+test "what is mixed in changes what follows" {
+    let a = Rng.new([7; 32])
+    let b = Rng.new([7; 32])
+    b.absorb([0; 32])
+    assert a.next() != b.next()
+}

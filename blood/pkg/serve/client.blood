@@ -41,6 +41,7 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
         let ready = false
         if k.gens[k.rt.cur.to_u64()] is .Some(g) { ready = tls_handshake(mut k.rt, g, mut c) }
         if c.deadline != 0 && c.deadline <= now { c.s.dead = true }
+        if ready || c.s.dead { obs_handshake(mut k.rt, c.info.listener, !c.s.dead) }
         if !ready || c.s.dead {
             k.rt.settle_client(ci, move c)
             return
@@ -70,11 +71,11 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
         }
         if c.phase is .Idle {
             if c.s.rx.len() == 0 {
-                if c.s.rx.cap() == 0 && c.s.can_read { c.s.rx = k.rt.buf() }
+                if c.s.can_read { k.rt.lend(mut c.s) }
                 let _ = c.s.fill(READ_SIZE)
             }
             if c.s.rx.len() == 0 {
-                if c.s.eof { c.s.dead = true }
+                if c.s.eof { c.s.end() }
                 else if k.rt.draining { h1_idle_drain(mut k.rt, mut c) }
                 break
             }
@@ -213,7 +214,7 @@ fn h1_timeout(mut r: Rt, mut c: Client) needs { sys.Os } {
         h1_bare(mut r, mut c, 408)
         return
     }
-    c.s.dead = true
+    if c.phase is .Idle { c.s.end() } else { c.s.dead = true }
 }
 
 /// Answers without a request that could be routed: no site, so no site headers.
@@ -232,7 +233,7 @@ fn h1_closing(mut r: Rt, mut c: Client) needs { sys.Os } {
         if c.deadline == 0 { c.deadline = r.now_ns + ms(r.server.keep_alive) }
         return
     }
-    if !c.linger { c.s.dead = true; return }
+    if !c.linger { c.s.end(); return }
     if !c.s.shutdown() { c.s.dead = true; return }
     c.closing = false
     c.phase = .Linger
@@ -243,8 +244,8 @@ fn h1_closing(mut r: Rt, mut c: Client) needs { sys.Os } {
 
 /// An idle connection of a draining core. One that has answered a request closes. One that has
 /// carried none was opened to send one, which may arrive a moment later, so it gets a while.
-fn h1_idle_drain(mut r: Rt, mut c: Client) {
-    if c.served { c.s.dead = true; return }
+fn h1_idle_drain(mut r: Rt, mut c: Client) needs { sys.Os } {
+    if c.served { c.s.end(); return }
     let until = r.now_ns + LINGER_NS
     if c.deadline == 0 || c.deadline > until { c.deadline = until }
 }
@@ -399,7 +400,7 @@ fn h1_body(mut r: Rt, mut c: Client, mut j: Job, head: [u8]) needs { sys.Os } {
             let from = at
             while from < end && !c.s.dead && c.s.unsent() == 0 && c.s.can_write {
                 let short = false
-                let n = if c.s.sec.on { tls_send_file(mut c.s, fd, from, end - from) } else {
+                let n = if c.s.sec.on { tls_send_file(mut r, mut c.s, fd, from, std.num.min(end - from, TURN_SEALED)) } else {
                     try { sys.sendfile(c.s.fd, fd, from, end - from)? } catch { e => { if !sys.would_block(e) { c.s.dead = true }; 0 } }
                 }
                 if n == 0 {
@@ -410,6 +411,8 @@ fn h1_body(mut r: Rt, mut c: Client, mut j: Job, head: [u8]) needs { sys.Os } {
                 }
                 from += n
                 if short { break }
+                // Encrypting takes this core's time, which the other connections share.
+                if c.s.sec.on && from < end && from - at >= TURN_SEALED { r.wake_client(j.client); break }
             }
             j.sent += from - at
             if from == end || c.s.dead {
@@ -452,8 +455,7 @@ fn h1_end(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {
 fn h1_idle(mut r: Rt, mut c: Client) {
     c.phase = .Idle
     c.deadline = r.now_ns + ms(r.server.keep_alive)
-    if c.s.rx.len() == 0 && c.s.rx.cap() > 0 { r.spare_buf(std.mem.take(mut c.s.rx)) }
-    if c.s.unsent() == 0 && c.s.tx.cap() > 0 { r.spare_buf(std.mem.take(mut c.s.tx)) }
+    r.take_back(mut c.s)
 }
 
 /// Reads and drops what is left of an answered request's body.

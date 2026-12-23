@@ -59,6 +59,9 @@ pub linear enum ToCore {
     /// gets must be this one. Answered with one `BindFailed` per listener that could not be
     /// bound, then `Listening` for the first generation and `Adopted` for a later one.
     Install(Generation),
+    /// The session ticket keys rotated: later handshakes seal and open tickets with these. Not
+    /// answered.
+    Tickets(tls13.TicketKeys),
     /// Stop accepting, close idle connections, answer what is in flight with
     /// `Connection: close` or GOAWAY, and cut what is still open at `deadline_ns`, a reading of
     /// `serve.now_ns()`. Answered with `Drained`, after which `serve.run` returns.
@@ -108,6 +111,9 @@ pub fn Mailbox.post(b: Mailbox, move m: ToCore) needs { sys.Os } {
 /// `post` of `Install` with `g`.
 pub fn Mailbox.install(b: Mailbox, move g: Generation) needs { sys.Os } { b.post(ToCore.Install(move g)) }
 
+/// `post` of `Tickets`.
+pub fn Mailbox.tickets(b: Mailbox, move k: tls13.TicketKeys) needs { sys.Os } { b.post(ToCore.Tickets(move k)) }
+
 /// `post` of `Drain`.
 pub fn Mailbox.drain(b: Mailbox, deadline_ns: u64) needs { sys.Os } { b.post(ToCore.Drain { deadline_ns }) }
 
@@ -124,6 +130,7 @@ pub fn Mailbox.close(move b: Mailbox) needs { sys.Os } {
 pub fn ToCore.release(move m: ToCore) needs { sys.Os } {
     match move m {
         .Install(g) => Generation.release(move g)
+        .Tickets(_) => {}
         .Drain { .. } => {}
         .Stop => {}
     }

@@ -1,0 +1,125 @@
+namespace upstreamer.control
+
+// The certificates, the ticket keys and the trusted roots of the process.
+
+/// How often session ticket keys rotate. The previous key still opens tickets for one more period
+/// and a ticket lives one period, so every ticket expires before its key is dropped.
+priv const TICKET_ROTATION_NS: u64 = 12 * 3600 * 1_000_000_000
+priv const TICKET_LIFETIME_SECS: u32 = 12 * 3600
+
+/// What the generations of the process carry over for TLS.
+linear struct Tls {
+    certs: secure.Certs,
+    /// Pairs of the running generation that could not be used.
+    problems: Vec<secure.CertProblem>,
+    /// Where the system's roots may be, in the order they are tried.
+    bundles: Vec<str>,
+    /// The roots, read when a plan first has an origin whose certificate is checked.
+    trust: Option<std.sync.Shared<tls13.Trust>>,
+    /// Keys and seeds come from here.
+    rng: serve.Rng,
+    /// When the ticket keys rotate next, in monotonic nanoseconds.
+    rotate_at: u64,
+}
+
+/// The files the system's roots may be in: those the environment names, then the usual ones.
+fn bundles() -> Vec<str> needs { std.sys.Env } {
+    let paths: Vec<str> = []
+    for name in secure.ROOTS_ENV { if std.sys.Env.var(name) is .Some(path) { paths.push(path) } }
+    for path in secure.ROOTS_FILES { paths.push("$path") }
+    paths
+}
+
+/// 32 bytes of the system's random source.
+fn entropy() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let d = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => return .None }
+    if d.len() != 32 { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32u64 { out[i] = d[i] }
+    .Some(out)
+}
+
+fn Tls.new(move paths: Vec<str>, seed: [u8; 32]) -> Tls {
+    let rng = serve.Rng.new(seed)
+    let (id, secret) = ticket_key(mut rng)
+    let keys = tls13.TicketKeys.new(id, secret, TICKET_LIFETIME_SECS)
+    Tls {
+        certs: secure.Certs.new(move keys), problems: [], bundles: paths, trust: .None, rng: move rng,
+        rotate_at: std.perf.now_ns() + TICKET_ROTATION_NS,
+    }
+}
+
+priv fn ticket_key(mut rng: serve.Rng) -> ([u8; 4], [u8; 32]) {
+    let d = rng.next()
+    ([d[0], d[1], d[2], d[3]], rng.next())
+}
+
+/// Reads every pair of the plan. A name whose pair cannot be used keeps the certificate it had,
+/// or gets a self-signed one. The ticket keys stay.
+fn Tls.adopt(mut t: Tls, p: plan.Plan) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if entropy() is .Some(d) { t.rng.absorb(d) }
+    let pairs = [secure.Pair {
+        names: s.names.clone(), cert_path: s.cert.clone(), key_path: s.key.clone(), cert: read_pem(s.cert), key: read_pem(s.key),
+    } for s in p.certs]
+    let now_ms = (std.time.wall_ns() / 1_000_000).to_u64()
+    let seed = t.rng.next()
+    let (certs, problems) = secure.Certs.load(pairs, t.certs, t.certs.tls.tickets.clone(), seed, now_ms)
+    let old = std.mem.replace(mut t.certs, move certs)
+    old.wipe()
+    t.problems = move problems
+    let verified = false
+    for o in p.origins { if o.tls is .Some(spec) && spec.verify { verified = true } }
+    if verified && t.trust is .None {
+        let roots = std.sync.Shared.new(secure.verifying(system_roots(t.bundles)))
+        match std.mem.replace(mut t.trust, .Some(move roots)) { .Some(x) => std.sync.Shared.release(move x), .None => {} }
+    }
+}
+
+priv fn read_pem(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { kind, .. } => .Err(upstreamer.os_error(upstreamer.errno_of(kind))),
+    }
+}
+
+/// The roots of the first bundle that holds one. With none, no origin's certificate is accepted.
+priv fn system_roots(paths: Vec<str>) -> tls.TrustStore needs { std.sys.Fs } {
+    for path in paths {
+        if read_pem(path) is .Ok(pem) {
+            let found = secure.roots(pem)
+            if found.len() > 0 { return found }
+        }
+    }
+    tls.TrustStore.new()
+}
+
+/// Makes the next ticket key the current one, and answers the keys for the cores.
+fn Tls.rotate(mut t: Tls) {
+    let (id, secret) = ticket_key(mut t.rng)
+    t.certs.set_tickets(t.certs.tls.tickets.rotated(id, secret))
+    t.rotate_at = std.perf.now_ns() + TICKET_ROTATION_NS
+}
+
+/// Gives one core's generation what it needs for TLS.
+fn Tls.arm(mut t: Tls, move g: serve.Generation) -> serve.Generation {
+    let trust: Option<std.sync.Shared<tls13.Trust>> = match t.trust { .Some(x) => .Some(x.share()), .None => .None }
+    g.with_tls(t.certs.clone(), move trust, t.rng.next())
+}
+
+/// Warns of the names that are served another certificate than the config's.
+fn Tls.report(t: Tls) needs { sys.Os } {
+    for p in t.problems {
+        observe.log.warn("certificate ${p.source}: ${p.message}; previous certificate kept for ${listed(p.kept_previous)}, self-signed for ${listed(p.self_signed)}")
+    }
+}
+
+/// `["a.example", "b.example"]`
+priv fn listed(names: Vec<str>) -> str {
+    let quoted = ["\"$n\"" for n in names]
+    "[${std.text.join(quoted, ", ")}]"
+}
+
+fn Tls.release(move t: Tls) {
+    let Tls { certs, trust, .. } = move t
+    certs.wipe()
+    match move trust { .Some(x) => std.sync.Shared.release(move x), .None => {} }
+}

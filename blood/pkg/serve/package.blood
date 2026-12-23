@@ -3,6 +3,9 @@ Package {
     name: "serve"
     ffi: Ffi {}
     deps: [
+        Dep { name: "secure", caps: [.Fs] }
+        Dep { name: "tls13", caps: [.Fs] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "msg" }
         Dep { name: "plan" }
         Dep { name: "exchange" }

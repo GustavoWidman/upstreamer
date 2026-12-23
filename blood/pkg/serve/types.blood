@@ -278,6 +278,10 @@ struct Rt {
     /// The turn is the first of its second: the periodic work runs.
     ticked: bool,
     seed: u64,
+    /// The core's random bytes, seeded by its generations.
+    rng: Rng,
+    /// Unix time less the monotonic clock, in nanoseconds, as the last tick found it.
+    wall_offset: i64,
     /// How many cores the process runs.
     cores: u16,
     probing: Probing,
@@ -343,5 +347,8 @@ linear struct Core {
 /// clock every core reads alike.
 @inline
 fn Rt.now_ms(r: Rt) -> u64 { r.now_ns / 1_000_000 }
+/// Unix time of the turn in milliseconds.
+@inline
+fn Rt.wall_ms(r: Rt) -> u64 { ((r.now_ns.to_i64() + r.wall_offset) / 1_000_000).to_u64() }
 @inline
 fn Rt.health_s(r: Rt) -> u32 { (r.now_ns / 1_000_000_000).to_u32() }

@@ -327,9 +327,7 @@ fn Rt.settle_up(mut r: Rt, ui: u32, move u: Up) needs { sys.Os } {
         u.job = NONE
         u.phase = .Idle
         u.deadline = 0
-        r.spare_buf(std.mem.take(mut u.s.rx))
-        r.spare_buf(std.mem.take(mut u.s.tx))
-        u.s.tx_at = 0
+        r.take_back(mut u.s)
         // Rounded up, with the age of the turn's clock: an idle connection is kept at least its timeout.
         match r.pools.checkin(u.slot, token(KIND_UP, r.ups.gens[at], ui), (r.now_ns + 1_999_999) / 1_000_000) {
             .Kept => {},
@@ -338,12 +336,9 @@ fn Rt.settle_up(mut r: Rt, ui: u32, move u: Up) needs { sys.Os } {
         }
     }
     if u.s.dead {
-        sys.close(u.s.fd)
         r.pools.closed(u.slot)
         let Up { s, .. } = move u
-        let Sock { rx, tx, .. } = move s
-        r.spare_buf(move rx)
-        r.spare_buf(move tx)
+        r.end_sock(move s)
         r.ups.release(ui)
         return
     }
@@ -525,7 +520,7 @@ fn h1_request_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.
             r.wake_client(j.client)
             return
         }
-        if c.s.rx.cap() == 0 { c.s.rx = r.buf() }
+        r.lend(mut c.s)
         if c.s.fill(RELAY_SIZE) == 0 {
             if c.s.eof || c.s.dead { j.client_gone = true }
             return
@@ -555,7 +550,7 @@ fn pump_head(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up) needs 
                 return
             }
         }
-        if u.s.rx.cap() == 0 { u.s.rx = r.buf() }
+        r.lend(mut u.s)
         if u.s.fill(RELAY_SIZE) == 0 {
             if u.s.eof {
                 attempt_failed(mut r, mut g, mut c, mut j, mut u, .Reset)
@@ -667,30 +662,34 @@ fn h1_response_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up, head: [u8])
                     }
                 },
                 .Chunk => {
-                    if first { c.s.tx.push_bytes(head) }
+                    let out = r.buf()
+                    if first { out.push_bytes(head) }
                     let n = try { u.body.scan(u.s.rx)? } catch { _ => { bad = true; 0 } }
                     if n > 0 {
-                        let before = c.s.tx.len()
-                        h1.write_chunk_head(mut c.s.tx, n)
-                        c.s.tx.push_bytes(u.s.rx.view_range(0, n))
-                        c.s.tx.push_str(h1.CHUNK_END)
+                        let before = out.len()
+                        h1.write_chunk_head(mut out, n)
+                        out.push_bytes(u.s.rx.view_range(0, n))
+                        out.push_str(h1.CHUNK_END)
                         u.s.rx.consume(n)
                         // The body counts as framed on the wire.
-                        j.sent += c.s.tx.len() - before
+                        j.sent += out.len() - before
                     }
-                    c.s.flush()
+                    c.s.send2(out, "")
+                    r.spare_buf(move out)
                 },
                 .Unchunk => {
-                    if first { c.s.tx.push_bytes(head) }
+                    let out = r.buf()
+                    if first { out.push_bytes(head) }
                     let at: u64 = 0
                     while !bad {
                         let run = try { u.body.next(u.s.rx, mut at)? } catch { _ => { bad = true; .None } }
                         let (from, to) = run ?? break
-                        c.s.tx.push_bytes(u.s.rx.view_range(from, to))
+                        out.push_bytes(u.s.rx.view_range(from, to))
                         j.sent += to - from
                     }
                     u.s.rx.consume(at)
-                    c.s.flush()
+                    c.s.send2(out, "")
+                    r.spare_buf(move out)
                 },
             }
             first = false
@@ -712,7 +711,7 @@ fn h1_response_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up, head: [u8])
             r.wake_client(j.client)
             return
         }
-        if u.s.rx.cap() == 0 { u.s.rx = r.buf() }
+        r.lend(mut u.s)
         if u.s.fill(RELAY_SIZE) == 0 {
             if !u.s.eof {
                 // Nobody is left to take the rest.
@@ -768,7 +767,7 @@ fn pump_tunnel(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os }
         let progress = false
         // Origin to client.
         if u.s.rx.len() == 0 && c.s.unsent() < HIGH_WATER {
-            if u.s.rx.cap() == 0 && u.s.can_read { u.s.rx = r.buf() }
+            if u.s.can_read { r.lend(mut u.s) }
             let _ = u.s.fill(RELAY_SIZE)
         }
         if u.s.rx.len() > 0 {
@@ -777,7 +776,7 @@ fn pump_tunnel(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os }
         }
         // Client to origin.
         if c.s.rx.len() == 0 && u.s.unsent() < HIGH_WATER {
-            if c.s.rx.cap() == 0 && c.s.can_read { c.s.rx = r.buf() }
+            if c.s.can_read { r.lend(mut c.s) }
             let _ = c.s.fill(RELAY_SIZE)
         }
         if c.s.rx.len() > 0 {
@@ -811,7 +810,7 @@ fn pump_tunnel(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os }
 /// answer.
 fn h1_left(mut r: Rt, mut c: Client) -> bool needs { sys.Os } {
     while c.s.can_read && c.s.rx.len() < RELAY_SIZE {
-        if c.s.rx.cap() == 0 { c.s.rx = r.buf() }
+        r.lend(mut c.s)
         if c.s.fill(READ_SIZE) == 0 { break }
     }
     c.s.eof

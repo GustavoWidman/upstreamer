@@ -612,6 +612,18 @@ points:
 | probes.blood | active health checks |
 | names.blood | lookups of origins' names, and the dial both proxying and probes use |
 
+### Sockets, encrypted or not
+
+A driver reads a `Sock` with `fill` into `rx` and sends with `send_with` or `send2`, and does not
+know whether the bytes are encrypted. It never writes to `tx` itself: over TLS `tx` holds records.
+`Rt.lend(mut c.s)` before a read gives the socket its buffers from the core's spare ones, and
+`Rt.take_back(mut c.s)` returns the empty ones when the connection goes idle. `Sock.end` closes a
+connection between two messages, with the closure alert over TLS; setting `dead` alone closes one
+that was cut off, without it.
+
+`Rt.rng.next()` gives 32 bytes that no peer can guess, without a system call: seeds and keys of
+handshakes come from it.
+
 ### What the control loop sees of a core
 
 ```
@@ -621,9 +633,13 @@ serve.run(index: u16, cores: u16, inbox: serve.Mailbox, reports: std.sync.Channe
 
 serve.Mailbox.new() / close(move b) needs { sys.Os }
 Mailbox.install(b, move g: Generation) / drain(b, deadline_ns: u64) / stop(b)   needs { sys.Os }; each posts one ToCore
+Mailbox.tickets(b, move k: tls13.TicketKeys)                                    the ticket keys rotated
 serve.Generation.new(move p: plan.Plan) / release(move g)
 Generation.with_limits(move g, move t: limit.Tables) / with_upstreams(move g, move up: upstream.Upstreams) -> Generation
 Generation.with_observe(move g, move l: observe.Local) -> Generation needs { sys.Os }       this core's accounting
+Generation.with_tls(move g, move certs: secure.Certs, move trust: Option<Shared<tls13.Trust>>, seed: [u8; 32]) -> Generation
+    this core's copy of the certificates and ticket keys (`g.tls.certs.tls` is the `tls13.Context` of a
+    server handshake), the roots for origins, and random bytes for the core's `Rng`
 serve.now_ns() -> u64
 ```
 
@@ -634,7 +650,7 @@ control loop holds that queue as `Group.questions`, runs `sys.answer_questions` 
 of the cores' group, and closes it when every core has ended.
 
 ```
-linear enum ToCore { Install(Generation), Drain { deadline_ns: u64 }, Stop }
+linear enum ToCore { Install(Generation), Tickets(tls13.TicketKeys), Drain { deadline_ns: u64 }, Stop }
 enum FromCore {
     Listening { core, generation }, BindFailed { core, generation, addr, errno },
     Adopted { core, generation }, Drained { core },

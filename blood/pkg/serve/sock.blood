@@ -97,6 +97,8 @@ fn Sock.send_with(mut s: Sock, head: [u8], body: [u8]) -> u64 needs { sys.Os } {
 
 /// Sends `a` then `b`, keeping what the socket does not take.
 fn Sock.send2(mut s: Sock, a: [u8], b: [u8]) needs { sys.Os } {
+    if s.dead || s.wfail { return }
+    if s.sec.on { tls_send2(mut s, a, b); return }
     let n = s.send_with(a, b)
     if n < b.len() && !s.dead && !s.wfail { s.tx.push_bytes(b[n..]) }
 }
@@ -120,4 +122,10 @@ fn Sock.flush(mut s: Sock) needs { sys.Os } {
 fn Sock.shutdown(mut s: Sock) -> bool needs { sys.Os } {
     if s.sec.on { tls_close(mut s) }
     try { sys.shutdown_write(s.fd)?; true } catch { _ => false }
+}
+
+/// Closes a connection between two messages, where nothing is cut off.
+fn Sock.end(mut s: Sock) needs { sys.Os } {
+    if s.sec.on { tls_close(mut s) }
+    s.dead = true
 }

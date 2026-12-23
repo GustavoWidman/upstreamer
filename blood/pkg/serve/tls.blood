@@ -3,34 +3,102 @@ namespace serve
 // TLS on a stream socket, towards clients and towards origins, through `secure.Session`. A
 // `Sock` whose `sec.on` is set reads and writes through the functions here: `rx` holds
 // plaintext and `tx` records, so the drivers above do not know the difference.
+//
+// Nothing but these functions writes to the `tx` of an encrypted socket: a driver sends with
+// `Sock.send_with` or `Sock.send2`.
+
+/// Plaintext sealed between two writes to the socket: four full records.
+const SEAL_SIZE: u64 = 65536
+/// Bytes of a file one connection encrypts in one turn of the loop.
+const TURN_SEALED: u64 = 1 << 20
 
 /// A socket's TLS session and the records read and not opened yet.
-struct Sec { on: bool }
+struct Sec {
+    on: bool,
+    /// The one session, in memory of its own: a `Sock` moves in and out of its slab with every
+    /// event, and a session is a few kilobytes.
+    session: Vec<secure.Session>,
+    /// This end is the server.
+    server: bool,
+    /// Towards an origin: its certificate is checked.
+    verify: bool,
+    raw: std.bytes.Bytes,
+}
 
-fn Sec.none() -> Sec { Sec { on: false } }
+fn Sec.none() -> Sec { Sec { on: false, session: [], server: false, verify: false, raw: std.bytes.Bytes.new() } }
 
-/// What a generation holds for its handshakes: the certificates by name, the ticket keys, the
-/// trust roots for origins.
-linear struct GenTls {}
+fn Sec.over(move s: secure.Session, server: bool, verify: bool) -> Sec {
+    let session: Vec<secure.Session> = Vec.with_capacity(1)
+    session.push(move s)
+    Sec { on: true, session: move session, server, verify, raw: std.bytes.Bytes.new() }
+}
 
-fn GenTls.none() -> GenTls { GenTls {} }
+/// What a generation holds for its handshakes.
+linear struct GenTls {
+    /// The certificates by name and the ticket keys, this core's own copy. A server handshake,
+    /// over TCP or QUIC, takes `certs.tls`.
+    certs: secure.Certs,
+    /// The system's roots, when the plan has an origin whose certificate is checked.
+    trust: Option<std.sync.Shared<tls13.Trust>>,
+    /// Fresh random bytes for the core's `Rng`.
+    seed: [u8; 32],
+}
 
-fn GenTls.release(move t: GenTls) { let GenTls {} = move t }
+fn GenTls.none() -> GenTls {
+    GenTls { certs: secure.Certs.new(tls13.TicketKeys.new([0; 4], [0; 32], 0)), trust: .None, seed: [0; 32] }
+}
+
+fn GenTls.release(move t: GenTls) {
+    let GenTls { certs, trust, .. } = move t
+    certs.wipe()
+    match move trust { .Some(x) => std.sync.Shared.release(move x), .None => {} }
+}
+
+/// Gives the generation the certificates, the roots origins are checked against, and 32 fresh
+/// random bytes, different for each core. A plan with a TLS listener or an `https` origin needs
+/// them.
+pub fn Generation.with_tls(move g: Generation, move certs: secure.Certs, move trust: Option<std.sync.Shared<tls13.Trust>>, seed: [u8; 32]) -> Generation {
+    let Generation { plan, limits, up, obs, tls } = move g
+    GenTls.release(move tls)
+    Generation { plan: move plan, limits: move limits, up: move up, obs: move obs, tls: GenTls { certs: move certs, trust: move trust, seed } }
+}
 
 /// How a handshake with an origin stands.
 @derive(Copy, Eq)
 enum Shake { More, Ready, Failed }
 
 /// A connection was accepted on an `Https` listener: starts its session and sets
-/// `c.phase = .Handshake` with the deadline of the handshake. Without it the connection is
-/// read as cleartext.
-fn tls_accept(mut r: Rt, g: Gen, mut c: Client) needs { sys.Os } { c.s.dead = true }
+/// `c.phase = .Handshake` with the deadline of the handshake.
+fn tls_accept(mut r: Rt, g: Gen, mut c: Client) needs { sys.Os } {
+    c.s.sec = Sec.over(secure.Session.server(r.rng.next(), r.wall_ms()), true, false)
+    c.phase = .Handshake
+    c.deadline = r.now_ns + ms(g.plan.server.header_timeout)
+}
 
 /// Moves the client's handshake on with what its socket has. True once the session is ready:
 /// `c.kind` then names the protocol of the ALPN (`.H1` or `.H2`), `c.info.proto` with it, and
 /// plaintext that came with the last flight is in `c.s.rx`. A failure sets `c.s.dead` after
 /// the alert is written. `g` is the current generation.
-fn tls_handshake(mut r: Rt, g: Gen, mut c: Client) -> bool needs { sys.Os } { false }
+fn tls_handshake(mut r: Rt, g: Gen, mut c: Client) -> bool needs { sys.Os } {
+    if c.s.can_read { r.lend(mut c.s) }
+    c.s.flush()
+    while !c.s.dead && c.s.read_records(READ_SIZE) {
+        let ok = c.s.open_records(g.tls.certs.tls)
+        c.s.flush()
+        if !ok { c.s.dead = true; break }
+        if !c.s.sec.session[0].is_ready() { continue }
+        if std.bytes.eq(c.s.sec.session[0].alpn(), "h2") {
+            c.kind = .H2
+            c.info.proto = .H2
+        }
+        c.deadline = r.now_ns + ms(r.server.keep_alive)
+        return true
+    }
+    if c.s.eof { c.s.dead = true }
+    // A client that says nothing holds no buffer.
+    r.take_back(mut c.s)
+    false
+}
 
 /// The TCP connection to `origin`, whose spec has `tls`, is made: starts the session on `u.s`.
 fn tls_dial(mut r: Rt, g: Gen, origin: u16, mut u: Up) needs { sys.Os } {}
@@ -38,19 +106,125 @@ fn tls_dial(mut r: Rt, g: Gen, origin: u16, mut u: Up) needs { sys.Os } {}
 /// Moves the handshake with the origin on. After `.Ready` the request is sent through `u.s`.
 fn tls_up_handshake(mut r: Rt, g: Gen, mut u: Up) -> Shake needs { sys.Os } { .Failed }
 
-/// `Sock.fill` of an encrypted socket: one read of records, opened into `s.rx`. Answers the
-/// plaintext bytes added, and keeps `can_read`, `eof` and `dead` as `Sock.fill` does.
-fn tls_fill(mut s: Sock, max: u64) -> u64 needs { sys.Os } { 0 }
+/// One read of at most `max` bytes of records. False when none came: the socket has nothing now,
+/// or its stream ended.
+fn Sock.read_records(mut s: Sock, max: u64) -> bool needs { sys.Os } {
+    if !s.can_read || s.eof { return false }
+    let blocked = false
+    let n = try { sys.read(s.fd, mut s.sec.raw, max)? } catch { e => { blocked = sys.would_block(e); 0 } }
+    if n == 0 {
+        s.can_read = false
+        if !blocked { s.eof = true }
+        return false
+    }
+    if n < max && !s.hup { s.can_read = false }
+    true
+}
 
-/// `Sock.send_with` of an encrypted socket: seals `head` and as much of `body` as the socket
-/// is likely to take into `s.tx` and writes it. Answers the bytes of `body` it took; `head` is
-/// always taken. `Sock.flush` writes what is left of `s.tx`, which holds whole records.
-fn tls_send(mut s: Sock, head: [u8], body: [u8]) -> u64 needs { sys.Os } { 0 }
+/// Opens the whole records of a client. False when the session failed: `tx` then ends with the
+/// alert that says why, unless the client sent one.
+fn Sock.open_records(mut s: Sock, ctx: tls13.Context) -> bool {
+    let ok = try { s.sec.session[0].feed(mut s.sec.raw, mut s.rx, mut s.tx, ctx)?; true } catch { _ => false }
+    if s.sec.session[0].peer_closed() { s.eof = true }
+    ok
+}
 
-/// Queues the closure alert, before the socket's write side is shut.
-fn tls_close(mut s: Sock) needs { sys.Os } {}
+/// `Sock.fill` of an encrypted socket: reads records until one gave plaintext or the socket has
+/// no more. Answers the plaintext bytes added, and keeps `can_read`, `eof` and `dead` as
+/// `Sock.fill` does. A record that is not whole or carries no data ends no read: the socket
+/// would report no further edge for what is left in it. The session bounds how many of those
+/// may follow each other.
+fn tls_fill(mut s: Sock, max: u64) -> u64 needs { sys.Os } {
+    let had = s.rx.len()
+    while s.rx.len() == had && s.read_records(max) {
+        // After the handshake no certificate or ticket key is looked at.
+        let ok = s.open_records(tls13.Context.new(tls13.TicketKeys.new([0; 4], [0; 32], 0)))
+        if !ok {
+            s.flush()
+            s.eof = true
+            s.dead = true
+            return 0
+        }
+    }
+    s.rx.len() - had
+}
+
+/// Seals `d` into `tx`.
+fn Sock.seal(mut s: Sock, d: [u8]) { s.sec.session[0].seal(d, mut s.tx) }
+
+/// `Sock.send_with` of an encrypted socket: seals `head`, and `body` piece by piece for as long
+/// as the socket takes all of it. Answers the bytes of `body` it took; `head` is always taken.
+/// Less than all of `body` means the socket is full. `Sock.flush` writes what is left of `s.tx`,
+/// which holds whole records.
+fn tls_send(mut s: Sock, head: [u8], body: [u8]) -> u64 needs { sys.Os } {
+    let full = s.unsent() > 0 || !s.can_write
+    s.seal(head)
+    if full { return 0 }
+    let took: u64 = 0
+    while true {
+        let n = std.num.min(body.len() - took, SEAL_SIZE)
+        s.seal(body[took..took + n])
+        took += n
+        s.flush()
+        if took == body.len() || s.unsent() > 0 || s.dead || s.wfail { break }
+    }
+    took
+}
+
+/// `Sock.send2` of an encrypted socket: all of `a` and `b` is taken.
+fn tls_send2(mut s: Sock, a: [u8], b: [u8]) needs { sys.Os } {
+    s.seal(a)
+    s.seal(b)
+    s.flush()
+}
+
+/// Sends the closure alert after what is queued, as far as the socket takes it: the peer then
+/// knows that nothing was cut off. Not for a response that was.
+fn tls_close(mut s: Sock) needs { sys.Os } {
+    if s.dead || s.wfail { return }
+    s.sec.session[0].close(mut s.tx)
+    s.flush()
+}
 
 /// Sends at most `len` bytes of the file `fd` from `offset`, as `sys.sendfile` does for a
-/// cleartext socket. Answers the bytes taken; 0 when the socket is full, with `can_write`
-/// cleared, or after a failure, with `dead` set.
-fn tls_send_file(mut s: Sock, fd: i32, offset: u64, len: u64) -> u64 needs { sys.Os } { 0 }
+/// cleartext socket. Answers the bytes taken; fewer when the socket is full, with `can_write`
+/// cleared, or after a failure, with `dead` set. A file shorter than that is one: the response
+/// cannot be completed.
+fn tls_send_file(mut r: Rt, mut s: Sock, fd: i32, offset: u64, len: u64) -> u64 needs { sys.Os } {
+    let block = r.buf()
+    let done: u64 = 0
+    while done < len && s.unsent() == 0 && s.can_write && !s.dead {
+        block.clear()
+        let n = try { sys.pread(fd, mut block, offset + done, std.num.min(len - done, SEAL_SIZE))? } catch { _ => 0 }
+        if n == 0 { s.dead = true; break }
+        done += tls_send(mut s, "", block)
+    }
+    r.spare_buf(move block)
+    done
+}
+
+/// Gives a socket about to be read a buffer for each thing it has none for.
+fn Rt.lend(mut r: Rt, mut s: Sock) {
+    if s.rx.cap() == 0 { s.rx = r.buf() }
+    if !s.sec.on { return }
+    if s.sec.raw.cap() == 0 { s.sec.raw = r.buf() }
+    if s.tx.cap() == 0 { s.tx = r.buf() }
+}
+
+/// Takes back the buffers that hold nothing.
+fn Rt.take_back(mut r: Rt, mut s: Sock) {
+    if s.rx.len() == 0 && s.rx.cap() > 0 { r.spare_buf(std.mem.take(mut s.rx)) }
+    if s.unsent() == 0 && s.tx.cap() > 0 { r.spare_buf(std.mem.take(mut s.tx)); s.tx_at = 0 }
+    if s.sec.raw.len() == 0 && s.sec.raw.cap() > 0 { r.spare_buf(std.mem.take(mut s.sec.raw)) }
+}
+
+/// Ends a socket: closes it, zeroes its keys and keeps its buffers.
+fn Rt.end_sock(mut r: Rt, move s: Sock) needs { sys.Os } {
+    if s.fd >= 0 { sys.close(s.fd) }
+    if s.sec.on { s.sec.session[0].wipe() }
+    let Sock { rx, tx, sec, .. } = move s
+    let Sec { raw, .. } = move sec
+    r.spare_buf(move rx)
+    r.spare_buf(move tx)
+    r.spare_buf(move raw)
+}
