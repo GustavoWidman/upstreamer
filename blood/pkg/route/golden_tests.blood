@@ -1,0 +1,273 @@
+namespace route
+
+// Tables of requests and what routing decides for them, in `tests/fixtures/routing`.
+
+const ROUTING: str = "../tests/fixtures/routing"
+
+/// The texts a table stands in for, and where includes from store paths lie.
+struct Fixtures { out: Option<str>, sources: Vec<(str, str)> }
+
+/// Paths under `/fixtures` name the directory of the tables.
+fn Fixtures.subst(f: Fixtures, s: str) -> str {
+    let s = s.replace("@fixtures@", "/fixtures")
+    match f.out {
+        .Some(out) => s.replace("@out@", "/fixtures/$out"),
+        .None => s,
+    }
+}
+
+fn Fixtures.real(f: Fixtures, path: str) -> str {
+    for i in 0..f.sources.len() {
+        if path.starts_with(f.sources[i].0) { return "$ROUTING/${f.sources[i].1}${path[f.sources[i].0.len()..path.len()]}" }
+    }
+    path.replace("/fixtures", ROUTING)
+}
+
+/// Every included file by its path, read before the compiler asks for it.
+layer Includes(texts: Vec<(str, str)>): plan.Files {
+    fn read(path: str) -> Vec<u8> fails { plan.Unreadable } {
+        for i in 0..texts.len() { if texts[i].0 == path { return std.bytes.of_str(texts[i].1) } }
+        fail plan.Unreadable { why: "missing" }
+    }
+}
+
+/// Reads the files that `include` keys below `n` name.
+fn includes(n: config.Node, f: Fixtures, mut out: Vec<(str, str)>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    match n.value {
+        .Array(items) => for item in items { includes(item, f, mut out)? },
+        .Object(entries) => for e in entries {
+            includes(e.node, f, mut out)?
+            if e.key != "include" { continue }
+            let path = e.node.as_str() ?? ""
+            let text = f.subst(std.sys.Fs.read_text(f.real(path))?)
+            if config.document(.Json, text) is .Some(d) { includes(d.root, f, mut out)? }
+            out.push((path, text))
+        },
+        _ => (),
+    }
+}
+
+fn member(n: config.Node, key: str) -> Option<str> {
+    match n.get(key) {
+        .Some(v) => v.as_str(),
+        .None => .None,
+    }
+}
+
+fn pairs(n: config.Node, key: str) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    let .Some(list) = n.get(key) else { return out }
+    match list.value {
+        .Array(items) => for item in items {
+            if item.value is .Array(two) { out.push((two[0].as_str() ?? "", two[1].as_str())) }
+        },
+        .Object(entries) => for e in entries { out.push((e.key.clone(), e.node.as_str())) },
+        _ => (),
+    }
+    out
+}
+
+fn number(n: config.Node, key: str) -> Option<u16> {
+    let .Some(v) = n.get(key) else { return .None }
+    match v.value {
+        .Int(i) => .Some(i.to_u16()),
+        .Uint(u) => .Some(u.to_u16()),
+        _ => .None,
+    }
+}
+
+/// Fills `x` with `METHOD scheme://host/target`.
+fn ask(mut x: exchange.Exchange, line: str, headers: Vec<(str, Option<str>)>, vars: u64) {
+    let std.text.Pair { before: method, after: url } = line.split_once(" ") ?? return
+    let std.text.Pair { before: scheme, after: rest } = url.split_once("://") ?? return
+    let slash = rest.find("/") ?? rest.len()
+    let conn = conn_from("192.0.2.10", 50000)
+    if scheme == "http" {
+        conn.scheme = .Http
+        conn.local_port = 80
+        conn.listener = plan.ListenerKey { addr: std.sys.SocketAddr.unspecified(80), kind: .Http }
+    }
+    x.begin(conn, vars)
+    try { x.req.set_line(method, rest[slash..rest.len()], .Http11)? } catch { msg.BadPath { .. } => () }
+    x.req.push_field("Host", rest[0..slash])
+    for i in 0..headers.len() { x.req.push_field(headers[i].0, headers[i].1 ?? "") }
+    x.req.set_host(rest[0..slash])
+}
+
+fn site_of(p: plan.Plan, x: exchange.Exchange) -> Option<u16> {
+    for l in p.listeners { if l.key == x.conn.listener { return l.hosts.lookup(x.req.host()) } }
+    .None
+}
+
+/// An outcome as the tables word it.
+fn worded(p: plan.Plan, o: Outcome, x: exchange.Exchange) -> str {
+    let .Proxy { step: at } = o else { return described(o, x) }
+    let .Some(s) = step_at(p, at) else { return "no step" }
+    if s.action is .Answer { terminal: .Proxy(found), .. } {
+        let .Origin(id) = found.to else { return "proxy pool" }
+        let origin: view plan.OriginSpec = p.origins[id.to_u64()]
+        let host = match origin.addr {
+            .Some(a) => a.text(),
+            .None => "${origin.host}:${origin.port}",
+        }
+        let out: str = "proxy ${if origin.tls.is_some() { "https" } else { "http" }}://$host"
+        if origin.tls is .Some(tls) { if !tls.verify { out.push(" insecure") } }
+        if found.response_header_timeout is .Some(ms) { out.push(" responseHeader=${ms / 1000}s") }
+        if found.tunnel_idle is .Some(ms) { out.push(" tunnelIdle=${ms / 1000}s") }
+        if found.early_hints { out.push(" earlyHints") }
+        return out
+    }
+    "no proxy step"
+}
+
+fn differs(mut wrong: Vec<str>, what: str, want: str, got: str) {
+    if want != got { wrong.push("$what: want [$want], got [$got]") }
+}
+
+/// Whether the fixtures have the file, or the directory for a path that ends in `/`.
+fn on_disk(root: [u8], path: [u8]) -> bool needs { std.sys.Fs } {
+    let rel = std.text.from_utf8_lossy(path)
+    let full = std.text.from_utf8_lossy(root).replace("/fixtures", ROUTING)
+    let name = "$full/$rel"
+    let stat = std.sys.Fs.stat(name) ?? return false
+    if rel.ends_with("/") { stat.kind is .Dir } else { stat.kind is .File }
+}
+
+struct Loaded { plan: plan.Plan, table: config.Document, fixtures: Fixtures }
+
+fn load(name: str) -> Loaded needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, plan.Invalid, config.Error } {
+    let source = std.sys.Fs.read_text("$ROUTING/$name.json")?
+    let .Some(table) = config.document(.Json, source) else {
+        fail config.Error { pointer: "", message: "$name.json is not JSON", line: .None, column: .None }
+    }
+    let fixtures = Fixtures { out: member(table.root, "out"), sources: [] }
+    for s in pairs(table.root, "sources") { fixtures.sources.push((s.0.clone(), s.1.clone() ?? "")) }
+    let text = fixtures.subst(std.sys.Fs.read_text("$ROUTING/${member(table.root, "config") ?? ""}")?)
+    let conf = config.parse(.Json, text)?
+    let texts: Vec<(str, str)> = []
+    if config.document(.Json, text) is .Some(d) { includes(d.root, fixtures, mut texts)? }
+    let made = provide { plan.Files = Includes(texts) } { plan.compile(conf, 1)? }
+    Loaded { plan: made.plan, table, fixtures }
+}
+
+/// Checks every case of a table and returns how many it has.
+fn check_table(name: str) -> u64 needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, std.Malformed, plan.Invalid, config.Error } {
+    let t = load(name)?
+    let .Some(list) = t.table.root.get("cases") else { return 0 }
+    let .Array(cases) = list.value else { return 0 }
+    let fx = Effects.new()
+    fx.now_s = NOW
+    let limits = limit.Tables.empty()
+    let vars = t.plan.var_names.len()
+    let x = exchange.Exchange.new(conn_from("192.0.2.10", 50000), vars)
+    let wrong: Vec<str> = []
+    for c in cases {
+        let before = wrong.len()
+        ask(mut x, member(c, "request") ?? "", pairs(c, "headers"), vars)
+        let outcome: str = "none"
+        let then: str = ""
+        if site_of(t.plan, x) is .Some(site) {
+            let o = run(t.plan, site, mut x, mut fx, limits) { root, path => on_disk(root, path) }
+            outcome = worded(t.plan, o, x)
+            let status: Option<u16> = if o is .Error(s) { .Some(s) } else { number(c, "fail") }
+            if status is .Some(s) {
+                x.error = .Some(s)
+                let answer = run_error(t.plan, site, mut x, mut fx, limits) { root, path => on_disk(root, path) }
+                then = match answer {
+                    .Some(e) => worded(t.plan, e, x),
+                    .None => "bare",
+                }
+            }
+        }
+        differs(mut wrong, "outcome", t.fixtures.subst(member(c, "outcome") ?? ""), outcome)
+        if member(c, "then") is .Some(want) { differs(mut wrong, "then", t.fixtures.subst(want), then) }
+        if member(c, "path") is .Some(want) { differs(mut wrong, "path", want, path_of(x)) }
+        if member(c, "target") is .Some(want) {
+            let out = std.bytes.Bytes.new()
+            x.req.write_upstream_target(mut out)
+            differs(mut wrong, "target", want, std.text.from_utf8_lossy(out))
+        }
+        for v in pairs(c, "vars") {
+            let got: str = "unset"
+            for i in 0..vars { if t.plan.var_names[i] == v.0 { got = var_text(x, i.to_u16()) } }
+            differs(mut wrong, "vars.${v.0}", if v.1 is .Some(w) { t.fixtures.subst(w) } else { "unset" }, got)
+        }
+        if c.get("ops").is_some() {
+            let want: str = ""
+            for op in pairs(c, "ops") {
+                want.push(header(op.0).lower)
+                if op.1 is .Some(v) { want.push("=$v") }
+                want.push(";")
+            }
+            differs(mut wrong, "ops", want, pending(x))
+        }
+        if c.get("encode") is .Some(codings) {
+            let want: str = ""
+            if codings.value is .Array(items) { for e in items { want.push("${e.as_str() ?? ""};") } }
+            let got: str = ""
+            for i in 0..x.pending.encode.count.to_u64() {
+                got.push(match x.pending.encode.list[i] { .Br => "br;", .Zstd => "zstd;", .Gzip => "gzip;" })
+            }
+            differs(mut wrong, "encode", want, got)
+        }
+        for h in pairs(c, "requestHeaders") {
+            let got: str = match joined(mut x, header(h.0)) {
+                .Some(v) => std.text.from_utf8_lossy(v),
+                .None => "absent",
+            }
+            differs(mut wrong, "request header ${h.0}", h.1 ?? "absent", got)
+        }
+        if wrong.len() > before { wrong.push("  in: ${member(c, "name") ?? ""}") }
+    }
+    limits.release()
+    assert std.text.join(wrong, "\n") == ""
+    cases.len()
+}
+
+test "the portfolio's table" { provide { std.sys.Host } { assert check_table("portfolio")? >= 60 } }
+
+test "heimdall's table" { provide { std.sys.Host } { assert check_table("heimdall")? >= 20 } }
+
+test "the fleet's edge table" { provide { std.sys.Host } { assert check_table("fleet-edge")? >= 10 } }
+
+test "the fleet's apps table" { provide { std.sys.Host } { assert check_table("fleet-apps")? >= 10 } }
+
+test "the fleet's desktop table" { provide { std.sys.Host } { assert check_table("fleet-desktop")? >= 5 } }
+
+test "the portfolio's routes allocate nothing once warm" {
+    provide { std.sys.Host } {
+        let t = load("portfolio")?
+        let lines = [
+            "GET https://example.org/blog/", "GET https://example.org/index.html?x=1", "GET https://example.org/_md/blog.md",
+            "GET https://example.org/_astro/app.1a2b.css", "GET https://example.org/og/hello.png", "GET https://example.org/a%5Cb",
+            "GET https://blog.example.org/blog/hello", "GET http://example.org/blog?x=1",
+        ]
+        let headers: Vec<(str, Option<str>)> = [
+            ("Accept-Language", .Some("pt-BR,pt;q=0.9")), ("Accept", .Some("text/html, text/markdown, */*")),
+            ("Cookie", .Some("portfolio_lang=en; other=1")), ("User-Agent", .Some("curl/8.5.0")),
+            ("If-Modified-Since", .Some("Tue, 10 Nov 2026 01:09:53 GMT")),
+        ]
+        let fx = Effects.new()
+        fx.now_s = NOW
+        let limits = limit.Tables.empty()
+        let vars = t.plan.var_names.len()
+        let x = exchange.Exchange.new(conn_from("192.0.2.10", 50000), vars)
+        let made: Vec<u64> = Vec.filled(lines.len(), 0u64)
+        for round in 0..20 {
+            for i in 0..lines.len() {
+                ask(mut x, lines[i], headers, vars)
+                let before = std.perf.heap_allocs()
+                if site_of(t.plan, x) is .Some(site) {
+                    let out = run(t.plan, site, mut x, mut fx, limits) { _r, _p => false }
+                    if out is .Error(status) {
+                        x.error = .Some(status)
+                        let _ = run_error(t.plan, site, mut x, mut fx, limits) { _r, _p => false }
+                    }
+                }
+                if round >= 10 { made[i] += std.perf.heap_allocs() - before }
+            }
+        }
+        limits.release()
+        assert made == [0u64, 0, 0, 0, 0, 0, 0, 0]
+    }
+}
