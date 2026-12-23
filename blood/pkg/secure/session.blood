@@ -521,14 +521,16 @@ priv fn Session.rest(mut s: Session) fails { Closed } {
 }
 
 /// One alert of the peer's (§6): close_notify ends what it sends, user_canceled says nothing,
-/// and any other ends the session. Under TLS 1.2 a warning says nothing either (RFC 5246 §7.2).
+/// and any other ends the session. Under TLS 1.2 a warning says nothing either (RFC 5246 §7.2),
+/// nor does one that comes before the version is known: a server of TLS 1.2 that has no such name
+/// may say so ahead of its hello (RFC 6066 §3).
 priv fn Session.alert(mut s: Session, d: [u8]) -> Step fails { Closed } {
     if d.len != 2 { fail refused(tls13.DECODE_ERROR) }
     if d[1] == tls13.CLOSE_NOTIFY {
         s.peer_closed = true
         return Step.Next
     }
-    if d[1] == tls13.USER_CANCELED || (s.version == tls12.VERSION && d[0] == ALERT_WARNING) {
+    if d[1] == tls13.USER_CANCELED || (s.version != NEWER && d[0] == ALERT_WARNING) {
         s.rest()?
         return Step.Next
     }

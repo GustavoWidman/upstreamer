@@ -239,6 +239,32 @@ test "TLS 1.2 alerts: a warning says nothing, a fatal one ends the session" {
     assert l.end_server == .Some(refused(tls13.UNEXPECTED_MESSAGE))
 }
 
+test "a warning ahead of the server's hello says nothing, and an alert that is fatal does" {
+    let certs = fx_certs()
+    for newest in [tls12.VERSION, NEWER] {
+        let l = Link.new()
+        let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+        let s = Session.server(fx_seed(2), FX_NOW_MS)
+        s.newest = newest
+        l.to_client.push_bytes([ALERT, 3, 1, 0, 2, ALERT_WARNING, tls13.UNRECOGNIZED_NAME])
+        l.run(mut c, mut s, certs, fx_trust(), 0)
+        assert l.is_clean() && c.is_ready() && s.is_ready() && c.version() == newest
+    }
+    let l = Link.new()
+    let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    l.to_client.push_bytes([ALERT, 3, 1, 0, 2, ALERT_FATAL, tls13.UNRECOGNIZED_NAME])
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.end_client == .Some(Closed { alert: tls13.UNRECOGNIZED_NAME, from_peer: true })
+    // They do not come without end.
+    let m = Link.new()
+    let d = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let t = Session.server(fx_seed(2), FX_NOW_MS)
+    for _ in 0..MAX_QUIET_RECORDS + 1 { m.to_client.push_bytes([ALERT, 3, 1, 0, 2, ALERT_WARNING, 100]) }
+    m.run(mut d, mut t, certs, fx_trust(), 0)
+    assert m.end_client == .Some(refused(tls13.UNEXPECTED_MESSAGE))
+}
+
 test "a change_cipher_spec out of place ends a TLS 1.2 handshake" {
     let certs = fx_certs()
     let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
