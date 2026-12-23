@@ -1,0 +1,18 @@
+namespace h2
+
+/// A xorshift generator: the same numbers for the same seed.
+struct Rng { state: u64 }
+
+fn Rng.new(seed: u64) -> Rng { Rng { state: (seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) } }
+
+fn Rng.next(mut r: Rng) -> u64 {
+    let x = r.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    r.state = x
+    x
+}
+
+/// A number below `n`.
+fn Rng.below(mut r: Rng, n: u64) -> u64 { (r.next() >> 11) % n }

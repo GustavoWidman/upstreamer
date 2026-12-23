@@ -1,0 +1,366 @@
+namespace h2
+
+priv const DATE_21: str = "Mon, 21 Oct 2013 20:13:21 GMT"
+priv const DATE_22: str = "Mon, 21 Oct 2013 20:13:22 GMT"
+priv const COOKIE: str = "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1"
+
+/// The fields of a block, each as "name=value\n", or "bad" for one that does not decode.
+priv fn decoded(mut d: Decoder, block: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    d.decode(block) { name, value, judged =>
+        if judged is .Some(j) { assert j == pseudo.Judged.of(name, value) }
+        out.push_bytes(name)
+        out.push_str("=")
+        out.push_bytes(value)
+        out.push_str("\n")
+    } catch { _ => return "bad" }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn unhex(s: str) -> Vec<u8> fails { std.Malformed } { std.enc.hex_decode_vec(s)? }
+
+/// The entries of a table, newest first.
+priv fn entries(t: Table) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..t.count {
+        out.push_bytes(t.name(i))
+        out.push_str("=")
+        out.push_bytes(t.value(i))
+        out.push_str("\n")
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "the static table is judged as its fields are" {
+    for i in 0..61 {
+        assert STATIC_JUDGED[i] == pseudo.Judged.of(STATIC_NAMES[i], STATIC_VALUES[i])
+        let at = static_name(STATIC_NAMES[i])
+        assert at == 0 || std.bytes.eq(STATIC_NAMES[at - 1], STATIC_NAMES[i])
+    }
+}
+
+// RFC 7541 C.3 and C.4: three requests on one connection, raw and Huffman-coded.
+test "the RFC's request examples" {
+    let raw = [
+        "828684410f7777772e6578616d706c652e636f6d",
+        "828684be58086e6f2d6361636865",
+        "828785bf400a637573746f6d2d6b65790c637573746f6d2d76616c7565",
+    ]
+    let coded = [
+        "828684418cf1e3c2e5f23a6ba0ab90f4ff",
+        "828684be5886a8eb10649cbf",
+        "828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf",
+    ]
+    let expected = [
+        ":method=GET\n:scheme=http\n:path=/\n:authority=www.example.com\n",
+        ":method=GET\n:scheme=http\n:path=/\n:authority=www.example.com\ncache-control=no-cache\n",
+        ":method=GET\n:scheme=https\n:path=/index.html\n:authority=www.example.com\ncustom-key=custom-value\n",
+    ]
+    for blocks in [raw, coded] {
+        let d = Decoder.new()
+        for i in 0..3 { assert decoded(mut d, unhex(blocks[i])?) == expected[i] }
+        assert entries(d.table) == "custom-key=custom-value\ncache-control=no-cache\n:authority=www.example.com\n"
+        assert d.table.size == 164
+    }
+}
+
+// RFC 7541 C.5 and C.6: three responses with a 256-byte table, so entries are evicted.
+test "the RFC's response examples evict" {
+    let raw = [
+        "4803333032580770726976617465611d4d6f6e2c203231204f637420323031332032303a31333a323120474d546e1768747470733a2f2f7777772e6578616d706c652e636f6d",
+        "4803333037c1c0bf",
+        "88c1611d4d6f6e2c203231204f637420323031332032303a31333a323220474d54c05a04677a69707738666f6f3d4153444a4b48514b425a584f5157454f50495541585157454f49553b206d61782d6167653d333630303b2076657273696f6e3d31",
+    ]
+    let coded = [
+        "488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3",
+        "4883640effc1c0bf",
+        "88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007",
+    ]
+    let location = "location=https://www.example.com\n"
+    let expected = [
+        ":status=302\ncache-control=private\ndate=${DATE_21}\n${location}",
+        ":status=307\ncache-control=private\ndate=${DATE_21}\n${location}",
+        ":status=200\ncache-control=private\ndate=${DATE_22}\n${location}content-encoding=gzip\nset-cookie=${COOKIE}\n",
+    ]
+    for blocks in [raw, coded] {
+        let d = Decoder.new()
+        d.table.set_max(256)
+        for i in 0..3 { assert decoded(mut d, unhex(blocks[i])?) == expected[i] }
+        assert entries(d.table) == "set-cookie=${COOKIE}\ncontent-encoding=gzip\ndate=${DATE_22}\n"
+        assert d.table.size == 215
+    }
+}
+
+/// The integer at the front of `d`, and that it takes all of it.
+priv fn integer(d: [u8], prefix: u32) -> Option<u64> {
+    let pos: u64 = 0
+    let n = read_integer(d, mut pos, prefix) catch { _ => return .None }
+    assert pos == d.len()
+    .Some(n)
+}
+
+// RFC 7541 C.1: 10 in 5 bits, 1337 in 5 bits, 42 in 8 bits.
+test "the RFC's integer examples" {
+    let cases: Vec<(Vec<u8>, u32, u64)> = [([0x0a], 5, 10), ([0x1f, 0x9a, 0x0a], 5, 1337), ([42], 8, 42)]
+    for c in cases {
+        assert integer(c.0, c.1) == .Some(c.2)
+        let out = std.bytes.Bytes.new()
+        put_integer(mut out, c.1, 0, c.2)
+        assert std.bytes.eq(out, c.0)
+    }
+}
+
+test "integers past 32 bits and truncated ones are errors" {
+    assert integer([0x7f, 0xff, 0xff, 0xff, 0xff, 0x7f], 7) is .None
+    assert integer([0x7f, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01], 7) is .None
+    assert integer([0x7f, 0x80], 7) is .None
+    assert integer([0x7f], 7) is .None
+}
+
+test "blocks that break the format are errors" {
+    let cases = [
+        ("80", "index 0"),
+        ("be", "a dynamic index into an empty table"),
+        ("7e00", "a literal named by a missing entry"),
+        ("000561", "a name longer than the block"),
+        ("0001617f", "a truncated value length"),
+        ("8220", "a size update after a field"),
+        ("3fe21f", "a size update above the limit"),
+        ("0081ff00", "a name with bad Huffman padding"),
+        ("40", "a literal without a name"),
+        ("400161", "a literal without a value"),
+    ]
+    for c in cases {
+        let d = Decoder.new()
+        std.test.assert_eq(c.1, decoded(mut d, unhex(c.0)?), "bad")
+    }
+}
+
+test "a size update shrinks and regrows the table" {
+    let d = Decoder.new()
+    assert decoded(mut d, unhex("4001610162")?) == "a=b\n"
+    assert d.table.count == 1
+    // Size 0, then back to 4096.
+    assert decoded(mut d, unhex("203fe11f82")?) == ":method=GET\n"
+    assert d.table.count == 0
+    assert d.table.max == 4096
+}
+
+test "an entry larger than the table empties it" {
+    let d = Decoder.new()
+    d.table.set_max(64)
+    assert decoded(mut d, unhex("4001610162")?) == "a=b\n"
+    let block = std.bytes.Bytes.new()
+    block.push_bytes([0x40, 1, 'n', 40])
+    block.push_str("v".repeat(40))
+    assert decoded(mut d, block) == "n=${"v".repeat(40)}\n"
+    assert d.table.count == 0
+    assert d.table.size == 0
+}
+
+/// A literal that enters the table, named by a string shorter than 127 bytes.
+priv fn indexed(name: str, value: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x40)
+    put_integer(mut out, 7, 0, name.len())
+    out.push_str(name)
+    put_integer(mut out, 7, 0, value.len())
+    out.push_str(value)
+    out
+}
+
+test "the table keeps its buffers bounded under churn" {
+    let d = Decoder.new()
+    let last = ""
+    let tail = "0".repeat(50)
+    for i in 0..10_000 {
+        last = decoded(mut d, indexed("key", "value-${100_000 + i}${tail}"))
+        assert d.table.size <= TABLE_SIZE
+        assert d.table.bytes.len() <= 3 * TABLE_SIZE
+        assert d.table.spare.len() <= 3 * TABLE_SIZE
+    }
+    assert decoded(mut d, [0xbe]) == last
+    // Old entries stay readable.
+    for back in 0..d.table.count {
+        assert std.bytes.eq(d.table.name(back), "key")
+        assert std.bytes.eq(d.table.value(back), "value-${109_999 - back}${tail}")
+    }
+}
+
+test "a literal named by a table entry can evict that entry" {
+    let d = Decoder.new()
+    d.table.set_max(80)
+    assert decoded(mut d, indexed("name", "1")) == "name=1\n"
+    let block = std.bytes.Bytes.new()
+    block.push_bytes([0x7e, 30])
+    block.push_str("x".repeat(30))
+    let expected = "name=${"x".repeat(30)}\n"
+    assert decoded(mut d, block) == expected
+    assert entries(d.table) == expected
+}
+
+test "entries named after an entry share its name" {
+    let d = Decoder.new()
+    let name = "n".repeat(1300)
+    assert decoded(mut d, indexed(name, "")) == "${name}=\n"
+    // Each of these is named by the newest entry; three fit the table.
+    for round in 0..2000 {
+        let digit = '0' + (round % 10).to_u8()
+        assert decoded(mut d, [0x7e, 1, digit]) == "${name}=${round % 10}\n"
+        assert d.table.count == min(3, round + 2)
+        assert d.table.bytes.len() <= 3 * TABLE_SIZE
+    }
+    // A literal without indexing reads the name where it is.
+    assert decoded(mut d, [0x0f, 0x2f, 1, 'z']) == "${name}=z\n"
+    // An entry that evicts every other, the one it is named after too.
+    d.table.set_max(1400)
+    assert decoded(mut d, [0x7e, 2, 'o', 'k']) == "${name}=ok\n"
+    assert entries(d.table) == "${name}=ok\n"
+}
+
+priv fn encoded(mut e: Encoder, status: u16, fields: [(str, str)]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    e.begin(mut out)
+    e.status(mut out, status)
+    for f in fields {
+        if f.0 == "set-cookie" { Encoder.sensitive(mut out, f.0, f.1) } else { e.field(mut out, f.0, f.1) }
+    }
+    out
+}
+
+test "a repeated field becomes one byte and a peer decodes every block" {
+    let e = Encoder.new()
+    let d = Decoder.new()
+    let head = [
+        ("content-type", "text/html; charset=utf-8"), ("etag", "\"abc123\""),
+        ("x-frame-options", "DENY"), ("content-length", "1024"), ("date", DATE_21),
+    ]
+    let expected = ":status=200\n"
+    for f in head { expected.push("${f.0}=${f.1}\n") }
+    let sizes: Vec<u64> = []
+    for _ in 0..4 {
+        let block = encoded(mut e, 200, head)
+        assert decoded(mut d, block) == expected
+        sizes.push(block.len())
+    }
+    // Literals, literals that enter the table, then one byte per field.
+    assert sizes[0] > 80 && sizes[1] > 80
+    assert sizes[2] == 6 && sizes[3] == 6
+    assert entries(e.table) == entries(d.table)
+}
+
+test "fields that never repeat stay out of the table" {
+    let e = Encoder.new()
+    let d = Decoder.new()
+    for i in 0..200 {
+        let block = encoded(mut e, 404, [("content-length", "${i}"), ("set-cookie", COOKIE), ("set-cookie", COOKIE)])
+        assert decoded(mut d, block) == ":status=404\ncontent-length=${i}\nset-cookie=${COOKIE}\nset-cookie=${COOKIE}\n"
+    }
+    assert e.table.count == 0
+    assert d.table.count == 0
+}
+
+test "statuses use the static table or a literal" {
+    let e = Encoder.new()
+    assert std.bytes.eq(encoded(mut e, 200, []), [0x88])
+    assert std.bytes.eq(encoded(mut e, 404, []), [0x8d])
+    assert std.bytes.eq(encoded(mut e, 503, []), [0x08, 3, '5', '0', '3'])
+    let d = Decoder.new()
+    for status in [100u16, 103, 301, 418, 999, 204, 206, 304, 400, 500] {
+        assert decoded(mut d, encoded(mut e, status, [])) == ":status=${status}\n"
+    }
+}
+
+test "a value with a line break or NUL is not sent" {
+    let e = Encoder.new()
+    for bad in ["a\r\nx: y", "a\nb", "a\u{0}b", "a\u{7f}b"] {
+        assert std.bytes.eq(encoded(mut e, 200, [("x-a", bad.clone())]), [0x88])
+        assert std.bytes.eq(encoded(mut e, 200, [("set-cookie", bad.clone())]), [0x88])
+    }
+    // Whitespace around a value is cut.
+    let d = Decoder.new()
+    assert decoded(mut d, encoded(mut e, 200, [("x-a", " tab\there, caf\u{e9}\t ")])) == ":status=200\nx-a=tab\there, caf\u{e9}\n"
+}
+
+test "a smaller peer limit is announced and respected" {
+    let e = Encoder.new()
+    let d = Decoder.new()
+    let head = [("content-type", "text/css"), ("server", "x")]
+    let expected = ":status=200\ncontent-type=text/css\nserver=x\n"
+    for _ in 0..3 { assert decoded(mut d, encoded(mut e, 200, head)) == expected }
+    assert e.table.count == 2
+
+    e.set_limit(0)
+    e.set_limit(100)
+    let block = encoded(mut e, 200, head)
+    // Size 0, then size 100.
+    assert std.bytes.eq(block.view_range(0, 2), [0x20, 0x3f])
+    assert decoded(mut d, block) == expected
+    assert d.table.max == 100
+    for _ in 0..3 {
+        assert decoded(mut d, encoded(mut e, 200, head)) == expected
+        assert e.table.size <= 100
+    }
+    assert entries(e.table) == entries(d.table)
+    e.set_limit(1 << 20)
+    assert e.table.max == TABLE_SIZE
+}
+
+/// Decodes `block`, and encodes what it held as a response would be: a second decoder reads the
+/// same fields back. False when the block is malformed.
+priv fn round_trip(mut d: Decoder, mut e: Encoder, mut peer: Decoder, block: [u8]) -> bool {
+    let fields: Vec<(Vec<u8>, Vec<u8>)> = []
+    let size: u64 = 0
+    let is_bad = false
+    d.decode(block) { name, value, _judged =>
+        size += name.len() + value.len()
+        fields.push((std.slice.to_vec(name), std.slice.to_vec(value)))
+    } catch { _ => is_bad = true }
+    // A string is at most 8/5 of its coded bytes, a table entry at most the table.
+    assert size <= block.len() * 8 / 5 + block.len() * TABLE_SIZE
+    if is_bad { return false }
+    let out = std.bytes.Bytes.new()
+    let expected = std.bytes.Bytes.new()
+    e.begin(mut out)
+    for f in fields {
+        e.field(mut out, f.0, f.1)
+        let value = std.bytes.trim_ascii(f.1)
+        let is_sendable = true
+        for b in value { if (b < 0x20 && b != 9) || b == 0x7f { is_sendable = false } }
+        if !is_sendable { continue }
+        expected.push_bytes(f.0)
+        expected.push_byte(0)
+        expected.push_bytes(value)
+        expected.push_byte(0)
+    }
+    let back = std.bytes.Bytes.new()
+    peer.decode(out) { name, value, _judged =>
+        back.push_bytes(name)
+        back.push_byte(0)
+        back.push_bytes(value)
+        back.push_byte(0)
+    } catch { _ => assert false }
+    assert std.bytes.eq(back, expected)
+    true
+}
+
+test "field blocks survive decoding and encoding" (seed: u64) {
+    let r = Rng.new(seed)
+    let d = Decoder.new()
+    let e = Encoder.new()
+    let peer = Decoder.new()
+    // Bytes that make sense in a block come up more often than others.
+    let likely = [0x82u8, 0x84, 0x88, 0xbe, 0xbf, 0xc0, 0x40, 0x00, 0x01, 0x02, 0x7e, 0x0f, 0x20, 0x3f, 'a', 'k', 0x81, 0x1f]
+    for _ in 0..3000 {
+        let block = std.bytes.Bytes.new()
+        for _ in 0..r.below(40) {
+            block.push_byte(if r.below(3) == 0 { r.below(256).to_u8() } else { likely[r.below(18)] })
+        }
+        if !round_trip(mut d, mut e, mut peer, block) {
+            // The tables are out of step with whatever sent the block.
+            d = Decoder.new()
+            e = Encoder.new()
+            peer = Decoder.new()
+        }
+    }
+}

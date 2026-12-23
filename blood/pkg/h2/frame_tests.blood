@@ -1,0 +1,84 @@
+namespace h2
+
+/// The frames of `d`, as "kind flags len stream" lines, and their payloads joined in `joined`.
+priv fn cut(d: [u8], mut joined: std.bytes.Bytes) -> str {
+    let out = ""
+    let at: u64 = 0
+    while FrameHead.parse(d, at) is .Some(h) {
+        out.push("${h.kind} ${h.flags} ${h.len} ${h.stream}\n")
+        joined.push_bytes(d[at + HEADER_LEN..at + HEADER_LEN + h.len])
+        at += HEADER_LEN + h.len
+    }
+    assert at == d.len()
+    out
+}
+
+test "a header round trips and drops the reserved bit" {
+    let out = std.bytes.Bytes.new()
+    put_head(mut out, 0x0203, HEADERS, END_HEADERS | END_STREAM, 0x7fff_fff1)
+    let .Some(h) = FrameHead.parse(out, 0) else { return std.test.fail_msg("a header") }
+    assert h.len == 0x0203 && h.kind == HEADERS && h.flags == 5 && h.stream == 0x7fff_fff1
+    out.set(5, 0xff)
+    assert FrameHead.parse(out, 0) is .Some(again) && again.stream == 0x7fff_fff1
+    for n in 0..9 { assert FrameHead.parse(out.view_range(0, n), 0) is .None }
+}
+
+priv fn padding(flags: u8, payload: [u8]) -> Option<(u64, u64)> {
+    let h = FrameHead { len: payload.len(), kind: DATA, flags, stream: 1 }
+    let r = unpad(h, payload) catch { reason => { assert reason == .Protocol; return .None } }
+    .Some(r)
+}
+
+test "padding is cut and must fit" {
+    assert padding(PADDED, [2, 'a', 0, 0]) == .Some((1, 2))
+    assert padding(PADDED, [3, 0, 0, 0]) == .Some((1, 1))
+    assert padding(PADDED, [4, 0, 0, 0]) is .None
+    assert padding(PADDED, b"") is .None
+    assert padding(0, [9, 9]) == .Some((0, 2))
+}
+
+test "control frames match their layouts" {
+    let out = std.bytes.Bytes.new()
+    put_head(mut out, 12, SETTINGS, 0, 0)
+    put_setting(mut out, 3, 128)
+    put_setting(mut out, 4, 1 << 20)
+    assert std.enc.hex_str(out) == "00000c040000000000000300000080000400100000"
+    out.clear()
+    put_ping(mut out, ACK, "12345678")
+    assert std.enc.hex_str(out) == "0000080601000000003132333435363738"
+    out.clear()
+    put_rst_stream(mut out, 5, Reason.Cancel.code())
+    assert std.enc.hex_str(out) == "00000403000000000500000008"
+    out.clear()
+    put_window_update(mut out, 0, 65_536)
+    assert std.enc.hex_str(out) == "00000408000000000000010000"
+    out.clear()
+    put_goaway(mut out, 7, .EnhanceYourCalm)
+    assert std.enc.hex_str(out) == "000008070000000000000000070000000b"
+}
+
+test "a block fills one HEADERS frame or continues" {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes("before")
+    let start = reserve_head(mut out)
+    out.push_bytes("block")
+    finish_headers(mut out, start, 3, true)
+    assert std.bytes.eq(out.view_range(0, 6), "before")
+    let joined = std.bytes.Bytes.new()
+    assert cut(out.view_range(6, out.len()), mut joined) == "1 5 5 3\n"
+    assert std.bytes.eq(joined, "block")
+
+    for size in [MAX_FRAME, MAX_FRAME + 1, 2 * MAX_FRAME, 2 * MAX_FRAME + 10] {
+        let block = std.bytes.Bytes.new()
+        for i in 0..size { block.push_byte((i % 251).to_u8()) }
+        out.clear()
+        let at = reserve_head(mut out)
+        out.push_bytes(block)
+        finish_headers(mut out, at, 9, false)
+        joined.clear()
+        let kinds = cut(out, mut joined)
+        if size == 2 * MAX_FRAME + 10 { assert kinds == "1 0 16384 9\n9 0 16384 9\n9 4 10 9\n" }
+        if size == MAX_FRAME { assert kinds == "1 4 16384 9\n" }
+        assert std.bytes.eq(joined, block)
+    }
+}

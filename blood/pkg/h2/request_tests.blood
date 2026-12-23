@@ -1,0 +1,368 @@
+namespace h2
+
+test "the server speaks first and acknowledges the client's settings" {
+    let c = Client.fresh(CONFIG)
+    assert c.sent() == "settings 3=128 4=1048576 6=65536 9=1, window 0 4128769"
+    assert c.feed(PREFACE_TEXT[0..10]) == ""
+    assert c.feed(PREFACE_TEXT[10..24]) == ""
+    assert c.feed(settings([(1, 4096), (3, 100)])) == ""
+    assert c.sent() == "settings ack"
+    assert c.feed(frame(SETTINGS, ACK, 0, b"")) == ""
+    assert c.sent() == ""
+}
+
+// RFC 9218 2.1: any value of SETTINGS_NO_RFC7540_PRIORITIES but 0 and 1 is a connection error.
+test "NO_RFC7540_PRIORITIES is 0 or 1" {
+    for value in [0u32, 1] {
+        let c = Client.new()
+        assert c.feed(settings([(9, value)])) == ""
+    }
+    for value in [2u32, 0xffff_ffff] {
+        let c = Client.new()
+        assert c.feed(settings([(9, value)])) == "fatal 1"
+    }
+}
+
+test "a request is decoded into a head and answered in frames" {
+    let c = Client.new()
+    assert c.request(1, [
+        (":method", "GET"), (":scheme", "https"), (":authority", "Example.com:8443"),
+        (":path", "/a/../b%20c?x=1"), ("cookie", "a=1"), ("accept", "*/*"), ("cookie", "b=2"),
+    ], true) == "request 1 end"
+    assert c.head.method == .Get
+    assert std.bytes.eq(c.head.path(), "/b c")
+    assert std.bytes.eq(c.head.query() ?? b"", "x=1")
+    assert std.bytes.eq(c.head.raw_target(), "/a/../b%20c?x=1")
+    assert std.bytes.eq(c.head.host(), "example.com")
+    // Cookie crumbs are joined and Host comes from :authority.
+    assert std.bytes.eq(c.head.fields.get(.Cookie) ?? b"", "a=1; b=2")
+    assert std.bytes.eq(c.head.fields.get(.Host) ?? b"", "Example.com:8443")
+
+    let head = msg.ResponseHead.new(200)
+    head.fields.push("content-type", "text/plain")
+    head.fields.push("connection", "close")
+    head.fields.push("keep-alive", "timeout=5")
+    head.fields.push("content-length", "999")
+    head.fields.push("date", "the origin's")
+    head.fields.push("set-cookie", "s=1")
+    let date: [u8] = b"Sun, 06 Nov 1994 08:49:37 GMT"
+    c.engine.send_head(1, head, .Some(5), .Some(date), false)
+    assert c.engine.send_body(1, "hello", true) == 5
+    assert c.engine.is_idle()
+    // Framing fields come from the body, and hop-by-hop fields stay behind.
+    assert c.sent() == "headers 1 {:status: 200; content-type: text/plain; set-cookie: s=1; content-length: 5; date: Sun, 06 Nov 1994 08:49:37 GMT}, data 1 5 end"
+}
+
+test "an upstream's Date is kept when none replaces it" {
+    let c = Client.new()
+    c.get(1)
+    let head = msg.ResponseHead.new(404)
+    head.fields.push("date", "the origin's")
+    c.engine.send_head(1, head, .None, .None, true)
+    assert c.sent() == "headers 1 end {:status: 404; date: the origin's}"
+}
+
+test "interim responses go ahead of the final head" {
+    let c = Client.new()
+    c.get(1)
+    let hints = msg.ResponseHead.new(103)
+    hints.fields.push("link", "</a.css>; rel=preload")
+    c.engine.send_interim(1, hints)
+    c.engine.send_interim(1, hints)
+    c.respond(1, 2)
+    assert c.engine.send_body(1, "ok", true) == 2
+    let hint = "headers 1 {:status: 103; link: </a.css>; rel=preload}"
+    assert c.sent() == "${hint}, ${hint}, headers 1 {:status: 200; content-length: 2}, data 1 2 end"
+}
+
+test "malformed requests are reset and the connection goes on" {
+    let cases: Vec<(str, Vec<(str, str)>, bool)> = [
+        ("an uppercase name", plus(GET, [("Accept", "*/*")]), true),
+        ("connection", plus(GET, [("connection", "close")]), true),
+        ("keep-alive", plus(GET, [("keep-alive", "1")]), true),
+        ("proxy-connection", plus(GET, [("proxy-connection", "x")]), true),
+        ("transfer-encoding", plus(GET, [("transfer-encoding", "chunked")]), true),
+        ("upgrade", plus(GET, [("upgrade", "websocket")]), true),
+        ("te other than trailers", plus(GET, [("te", "gzip")]), true),
+        ("a pseudo-header after a field", plus([("accept", "*/*")], GET), true),
+        ("a pseudo-header twice", plus([(":method", "GET")], GET), true),
+        ("an unknown pseudo-header", plus(GET, [(":foo", "x")]), true),
+        ("a response pseudo-header", plus(GET, [(":status", "200")]), true),
+        ("no :method", without(GET, ":method"), true),
+        ("no :scheme", without(GET, ":scheme"), true),
+        ("no :path", without(GET, ":path"), true),
+        ("an empty :path", plus(without(GET, ":path"), [(":path", "")]), true),
+        ("a length that is no number", plus(GET, [("content-length", "1x")]), false),
+        ("an empty length", plus(GET, [("content-length", "")]), false),
+        ("two lengths", plus(GET, [("content-length", "1"), ("content-length", "2")]), false),
+        ("a length without a body", plus(GET, [("content-length", "5")]), true),
+        ("a line break in a value", plus(GET, [("x-a", "a\r\nb: c")]), true),
+        ("a NUL in a value", plus(GET, [("x-a", "a\u{0}b")]), true),
+        ("an empty name", plus(GET, [("", "x")]), true),
+        ("a space in a name", plus(GET, [("a b", "x")]), true),
+        ("a method that is no token", plus([(":method", "GET /admin")], without(GET, ":method")), true),
+        ("an empty method", plus([(":method", "")], without(GET, ":method")), true),
+        // RFC 9113 8.2.1: whitespace around a value, pseudo-header fields included.
+        ("a leading space", plus(GET, [("x-a", " a")]), true),
+        ("a trailing space", plus(GET, [("x-a", "a ")]), true),
+        ("a leading tab", plus(GET, [("x-a", "\ta")]), true),
+        ("a trailing tab", plus(GET, [("x-a", "a\t")]), true),
+        ("a padded :path", plus(without(GET, ":path"), [(":path", "/ ")]), true),
+        ("a padded :authority", plus(without(GET, ":authority"), [(":authority", " example.com")]), true),
+        // RFC 9113 8.5: a CONNECT has an authority and neither a scheme nor a path.
+        ("CONNECT with a :scheme", [(":method", "CONNECT"), (":scheme", "https"), (":authority", "a:443")], true),
+        ("CONNECT with a :path", [(":method", "CONNECT"), (":authority", "a:443"), (":path", "/")], true),
+        ("CONNECT without an authority", [(":method", "CONNECT")], true),
+        ("CONNECT with an empty authority", [(":method", "CONNECT"), (":authority", "")], true),
+    ]
+    let c = Client.new()
+    let stream: u32 = 1
+    for case in cases {
+        std.test.assert_eq(case.0, c.request(stream, case.1, case.2), "")
+        std.test.assert_eq(case.0, c.sent(), "reset ${stream} 1")
+        stream += 2
+    }
+    assert c.engine.is_idle()
+    assert c.request(stream, plus(GET, [("te", "trailers"), ("x-a", "a b\tc")]), true) == "request ${stream} end"
+}
+
+test "requests that cannot be routed start with their status" {
+    let bare = without(GET, ":authority")
+    let pathless = without(GET, ":path")
+    let cases: Vec<(str, Vec<(str, str)>, u16)> = [
+        ("Host names the authority", plus(GET, [("host", "EXAMPLE.com")]), 0),
+        ("Host names another authority", plus(GET, [("host", "other.example")]), 400),
+        ("neither authority nor Host", plus(bare, []), 400),
+        ("Host alone", plus(bare, [("host", "example.com")]), 0),
+        ("a path above the root", plus(pathless, [(":path", "/../x")]), 400),
+        ("a path with a space", plus(pathless, [(":path", "/a b")]), 400),
+        ("a path with a tab", plus(pathless, [(":path", "/a\tb")]), 400),
+        ("a path with a raw non-ASCII byte", plus(pathless, [(":path", "/caf\u{e9}")]), 400),
+        ("a path with a fragment", plus(pathless, [(":path", "/a#/../b")]), 400),
+        ("a query with a fragment", plus(pathless, [(":path", "/a?b#c")]), 400),
+        ("an escaped path", plus(pathless, [(":path", "/caf%C3%A9?q=%20")]), 0),
+        ("an authority with a space", plus(bare, [(":authority", "a b")]), 400),
+        ("an authority with userinfo", plus(bare, [(":authority", "u@example.com")]), 400),
+        ("a Host that is no authority", plus(bare, [("host", "example.com/x")]), 400),
+        ("two Hosts", plus(GET, [("host", "example.com"), ("host", "example.com")]), 400),
+        ("a path that is a URL", plus(pathless, [(":path", "http://x/")]), 400),
+        ("the asterisk on OPTIONS", [(":method", "OPTIONS"), (":scheme", "https"), (":authority", "example.com"), (":path", "*")], 0),
+        ("the asterisk on another method", plus(pathless, [(":path", "*")]), 400),
+        ("CONNECT", [(":method", "CONNECT"), (":authority", "example.com:443")], 501),
+    ]
+    let c = Client.new()
+    let stream: u32 = 1
+    for case in cases {
+        let got = c.request(stream, case.1, true)
+        std.test.assert_eq(case.0, got, if case.2 == 0 { "request ${stream} end" } else { "request ${stream} end refused=${case.2}" })
+        if case.2 == 0 { assert std.bytes.eq(c.head.host(), "example.com") }
+        c.respond(stream.to_u64(), 0)
+        stream += 2
+    }
+
+    let few = Client.with(Config { max_fields: 3, ..CONFIG })
+    let fields = plus(GET, [("a", "1"), ("b", "2"), ("cookie", "c=3")])
+    assert few.request(1, fields, true) == "request 1 end"
+    assert few.request(3, plus(fields, [("d", "4")]), true) == "request 3 end refused=431"
+}
+
+test "a block that expands past the field limit is answered 431 and not stored" {
+    let c = Client.new()
+    let bomb = block_of(GET)
+    // A literal that enters the dynamic table (RFC 7541 6.2.1), then 2000 references to it: 6 KiB
+    // on the wire, 8 MiB decoded.
+    bomb.push_byte(0x40)
+    put_integer(mut bomb, 7, 0, 5)
+    bomb.push_str("x-big")
+    put_integer(mut bomb, 7, 0, 4000)
+    bomb.push_str("v".repeat(4000))
+    for _ in 0..2000 { bomb.push_byte(0xbe) }
+    assert c.feed(frame(HEADERS, END_HEADERS | END_STREAM, 1, bomb)) == "request 1 end refused=431"
+    assert c.head.fields.buf.len() <= MAX_HEADER_LIST + 4096
+
+    // The table took the entry all the same: the next block may refer to it.
+    let next = block_of(GET)
+    next.push_byte(0xbe)
+    assert c.feed(frame(HEADERS, END_HEADERS | END_STREAM, 3, next)) == "request 3 end"
+    let found = false
+    for f in c.head.fields.table {
+        if std.bytes.eq(f.name.get(c.head.fields.buf), "x-big") { found = f.value.get(c.head.fields.buf).len() == 4000 }
+    }
+    assert found
+}
+
+test "trailers end a request body" {
+    let c = Client.new()
+    c.post(1)
+    assert c.feed(data(1, 3, false)) == "body 1"
+    assert c.request(1, [("checksum", "abc")], true) == "body 1 end"
+    assert c.read(1).len() == 3
+    assert c.engine.is_body_read(1)
+
+    c.post(3)
+    // Trailers that do not end the stream.
+    assert c.request(3, [("checksum", "abc")], false) == "reset 3"
+    assert c.sent() == "reset 3 1"
+
+    let bad = [
+        (":path", "/"), ("Checksum", "abc"), ("x", "a\nb"), ("connection", "close"),
+        ("keep-alive", "1"), ("proxy-connection", "x"), ("transfer-encoding", "chunked"),
+        ("upgrade", "h2c"), ("te", "gzip"), ("checksum", " abc"), ("checksum", "abc\t"),
+    ]
+    let stream: u32 = 5
+    for f in bad {
+        c.post(stream)
+        std.test.assert_eq(f.0, c.request(stream, [(f.0.clone(), f.1.clone())], true), "reset ${stream}")
+        assert c.sent() == "reset ${stream} 1"
+        stream += 2
+    }
+    c.post(stream)
+    assert c.request(stream, [("te", "trailers")], true) == "body ${stream} end"
+    assert c.engine.is_body_read(stream.to_u64())
+}
+
+test "trailers that expand past the field limit are a stream error" {
+    let c = Client.new()
+    // A table entry with a 4000-byte name, then trailers that refer to it 4000 times.
+    let first = block_of(POST)
+    first.push_byte(0x40)
+    put_integer(mut first, 7, 0, 4000)
+    first.push_str("n".repeat(4000))
+    first.push_byte(0)
+    assert c.feed(frame(HEADERS, END_HEADERS, 1, first)) == "request 1"
+    let refs = std.bytes.Bytes.new()
+    for _ in 0..4000 { refs.push_byte(0xbe) }
+    assert c.feed(frame(HEADERS, END_HEADERS | END_STREAM, 1, refs)) == "reset 1"
+    assert c.sent() == "reset 1 1"
+}
+
+test "a field block in many frames is bounded in frames and bytes" {
+    let c = Client.new()
+    assert c.feed(frame(HEADERS, END_STREAM, 1, block_of(GET))) == ""
+    for _ in 0..BUDGET_BURST { assert c.feed(frame(CONTINUATION, 0, 1, b"")) == "" }
+    assert c.feed(frame(CONTINUATION, 0, 1, b"")) == "fatal 11"
+
+    // A block of exactly 64 KiB is accepted, and answered 431 as it decodes to more than the
+    // limit; a byte more ends the connection.
+    for size in [1420u64, 1421] {
+        let fields = plus(GET, [])
+        for _ in 0..4 { fields.push(("x-fill", "v".repeat(16_000))) }
+        fields.push(("x-fill", "v".repeat(size)))
+        let block = block_of(fields)
+        assert block.len() == MAX_HEADER_LIST + size - 1420
+        let frames = frame(HEADERS, END_STREAM, 1, block.view_range(0, MAX_FRAME))
+        let at = MAX_FRAME
+        while at < block.len() {
+            let to = min(at + MAX_FRAME, block.len())
+            frames.push_bytes(frame(CONTINUATION, if to == block.len() { END_HEADERS } else { 0 }, 1, block.view_range(at, to)))
+            at = to
+        }
+        let client = Client.new()
+        assert client.feed(frames) == (if size == 1420 { "request 1 end refused=431" } else { "fatal 11" })
+    }
+}
+
+test "a response head larger than a frame continues" {
+    let c = Client.new()
+    c.get(1)
+    let head = msg.ResponseHead.new(200)
+    let big = "\u{7e}".repeat(40_000)
+    head.fields.push("x-big", big)
+    c.engine.send_head(1, head, .None, .None, true)
+    let d = c.written()
+    let at: u64 = 0
+    let kinds = ""
+    let block = std.bytes.Bytes.new()
+    while FrameHead.parse(d, at) is .Some(h) {
+        kinds.push("${h.kind} ${h.flags} ${h.stream}, ")
+        block.push_bytes(d.view_range(at + HEADER_LEN, at + HEADER_LEN + h.len))
+        at += HEADER_LEN + h.len
+    }
+    assert kinds == "1 1 1, 9 0 1, 9 4 1, "
+    assert fields_text(mut c.decoder, block) == ":status: 200; x-big: ${big}"
+}
+
+/// Answers a request with `head`, and checks that a client decodes `expected` from it. Answers
+/// the size of the field block.
+priv fn answer(mut c: Client, mut stream: u32, head: msg.ResponseHead, length: u64, date: [u8], expected: str) -> u64 {
+    c.get(stream)
+    c.engine.send_head(stream.to_u64(), head, .Some(length), .Some(date), true)
+    stream += 2
+    let d = c.written()
+    let .Some(h) = FrameHead.parse(d, 0) else {
+        assert false
+        return 0
+    }
+    assert h.len + HEADER_LEN == d.len()
+    let got = fields_text(mut c.decoder, d.view_range(HEADER_LEN, d.len()))
+    assert got == ":status: ${head.status}; ${expected}; content-length: ${length}; date: ${std.text.from_utf8_lossy(date)}"
+    h.len
+}
+
+priv fn head_of(fields: [(str, str)]) -> msg.ResponseHead {
+    let head = msg.ResponseHead.new(200)
+    for f in fields { head.fields.push(f.0, f.1) }
+    head
+}
+
+test "a repeated head is sent as the same small block and others are not mistaken for it" {
+    let c = Client.new()
+    let stream: u32 = 1
+    let page = head_of([("content-type", "text/html"), ("etag", "\"v1\""), ("x-frame-options", "DENY")])
+    let page_text = "content-type: text/html; etag: \"v1\"; x-frame-options: DENY"
+    let noon: [u8] = b"Sun, 06 Nov 1994 12:00:00 GMT"
+    let later: [u8] = b"Sun, 06 Nov 1994 12:00:01 GMT"
+    assert answer(mut c, mut stream, page, 1024, noon, page_text) > 50
+    answer(mut c, mut stream, page, 1024, noon, page_text)
+    for _ in 0..3 { assert answer(mut c, mut stream, page, 1024, noon, page_text) == 6 }
+
+    let removed = head_of([("content-type", "text/html"), ("etag", "\"v1\""), ("x-frame-options", "DENY")])
+    let etag = removed.fields.table[1]
+    etag.live = false
+    removed.fields.table[1] = etag
+    let missing = head_of([("content-type", "text/html"), ("etag", "\"v1\""), ("x-frame-options", "DENY")])
+    missing.status = 404
+    // Each differs from the kept head in a single respect.
+    let variants: Vec<(msg.ResponseHead, u64, bool, str)> = [
+        (head_of([("content-type", "text/html"), ("etag", "\"v1\""), ("x-frame-options", "DENY")]), 1025, false, page_text.clone()),
+        (head_of([("content-type", "text/html"), ("etag", "\"v1\""), ("x-frame-options", "DENY")]), 1024, true, page_text.clone()),
+        (head_of([("etag", "\"v1\""), ("x-frame-options", "DENY"), ("content-type", "text/css")]), 1024, false, "etag: \"v1\"; x-frame-options: DENY; content-type: text/css"),
+        (head_of([("content-type", "text/html"), ("etag", "\"v2\""), ("x-frame-options", "DENY")]), 1024, false, "content-type: text/html; etag: \"v2\"; x-frame-options: DENY"),
+        // The same bytes, cut into name and value one byte earlier.
+        (head_of([("content-type", "text/html"), ("etag", "\"v1\""), ("x-frame-option", "sDENY")]), 1024, false, "content-type: text/html; etag: \"v1\"; x-frame-option: sDENY"),
+        // A field removed after it was added: its bytes stay.
+        (move removed, 1024, false, "content-type: text/html; x-frame-options: DENY"),
+        (move missing, 1024, false, page_text.clone()),
+    ]
+    for v in variants {
+        for _ in 0..3 { answer(mut c, mut stream, page, 1024, noon, page_text) }
+        assert answer(mut c, mut stream, page, 1024, noon, page_text) == 6
+        answer(mut c, mut stream, v.0, v.1, if v.2 { later } else { noon }, v.3)
+    }
+
+    // A table size the client changes is announced once, in the next block (RFC 7541 4.2).
+    c.feed(settings([(1, 1000)]))
+    c.sent()
+    assert answer(mut c, mut stream, page, 1024, noon, page_text) == 9
+    for _ in 0..3 { assert answer(mut c, mut stream, page, 1024, noon, page_text) == 6 }
+    // Without a table every field is a literal again.
+    c.feed(settings([(1, 0)]))
+    c.sent()
+    for _ in 0..3 { assert answer(mut c, mut stream, page, 1024, noon, page_text) > 50 }
+}
+
+test "the client's table size limit is honoured" {
+    let c = Client.new()
+    c.feed(settings([(1, 0)]))
+    c.sent()
+    let head = head_of([("server", "x")])
+    for stream in [1u32, 3, 5] {
+        c.get(stream)
+        c.engine.send_head(stream.to_u64(), head, .None, .None, true)
+        // A size update to 0 (RFC 7541 6.3) starts the first block after the setting; with no
+        // table the field stays a literal named by static entry 54.
+        let d = c.written()
+        let expected = if stream == 1 { "20880f270178" } else { "880f270178" }
+        assert std.enc.hex_str(d.view_range(HEADER_LEN, d.len())) == expected
+    }
+}

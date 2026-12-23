@@ -1,0 +1,363 @@
+namespace h2
+
+/// The work of one stream, standing in for the driver's: it reads the request body to its end,
+/// then answers with a head and `size` bytes.
+@derive(Copy)
+priv struct Work { stream: u64, is_reading: bool, status: u16, size: u64, sent: u64, is_answering: bool }
+
+/// A driver of the engine, and the client's view of what it writes.
+priv struct Session {
+    c: Client,
+    work: Vec<Work>,
+    /// What the engine wrote and is not cut into frames yet.
+    wire: std.bytes.Bytes,
+    block: std.bytes.Bytes,
+    /// The heads sent and not yet seen by the client, oldest first, with the encoder's table
+    /// (entries, size) after each.
+    heads: Vec<(str, u64, u64)>,
+    /// How much of the output the client takes at a time.
+    takes: u64,
+    is_failed: bool,
+}
+
+priv const BODY: [u8; 4096] = ['x'; 4096]
+
+/// Feeds one read and does what follows from it.
+priv fn Session.read(mut s: Session, d: [u8]) {
+    s.c.rx.push_bytes(d)
+    let used = s.c.engine.receive(s.c.rx, s.c.now) catch {
+        _ => {
+            s.is_failed = true
+            s.work.clear()
+            0
+        }
+    }
+    s.c.rx.consume(used)
+    s.act()
+}
+
+priv fn Session.act(mut s: Session) {
+    while s.c.engine.next_event() is .Some(event) {
+        assert !s.is_failed
+        match event {
+            .Request { stream, end, length: _, refused } => {
+                s.c.engine.take_head(stream, mut s.c.head)
+                for w in s.work { assert w.stream != stream }
+                // The path's length picks the body's size, so inputs reach every way a body is
+                // framed: none, small, larger than a window.
+                let n = s.c.head.path().len()
+                let size = if n < 2 { 0 } else if n < 5 { n * 300 } else { n * 9000 }
+                s.work.push(Work { stream, is_reading: refused is .None && !end, status: refused ?? 200, size, sent: 0, is_answering: false })
+                s.resume(stream)
+            }
+            .Body { stream, end: _ } => s.resume(stream),
+            .Room(stream) => s.resume(stream),
+            .Reset(stream) => {
+                let had = s.work.len()
+                s.work.retain { w => w.stream != stream }
+                assert s.work.len() + 1 == had
+            }
+        }
+    }
+}
+
+priv fn Session.resume(mut s: Session, stream: u64) {
+    let found: Option<u64> = .None
+    for i in 0..s.work.len() { if s.work[i].stream == stream { found = .Some(i) } }
+    let .Some(i) = found else {
+        assert false
+        return
+    }
+    let w = s.work[i]
+    if w.is_reading {
+        let _ = s.c.read(stream)
+        if !s.c.engine.is_body_read(stream) { return }
+        w.is_reading = false
+    }
+    if !w.is_answering {
+        w.is_answering = true
+        let head = msg.ResponseHead.new(w.status)
+        head.fields.push("content-type", "text/plain")
+        head.fields.push("set-cookie", "id=1")
+        s.c.engine.send_head(stream, head, .Some(w.size), .None, w.size == 0)
+        s.heads.push((":status: ${w.status}; content-type: text/plain; set-cookie: id=1; content-length: ${w.size}",
+            s.c.engine.encoder.table.count, s.c.engine.encoder.table.size))
+    }
+    while w.sent < w.size {
+        let n = min(w.size - w.sent, 4096)
+        let took = s.c.engine.send_body(stream, BODY[0..n], w.sent + n == w.size)
+        w.sent += took
+        if took < n { break }
+    }
+    if w.sent == w.size { s.work.retain { o => o.stream != stream } } else { s.work[i] = w }
+}
+
+/// The client takes some of the output and checks it: whole frames, blocks that are not
+/// interleaved and decode to the heads that were sent, tables in step.
+priv fn Session.check(mut s: Session, takes: u64) {
+    s.wire.push_bytes(s.c.written_up_to(takes))
+    let at: u64 = 0
+    while FrameHead.parse(s.wire, at) is .Some(h) {
+        assert h.len <= MAX_FRAME
+        if s.wire.len() - at < HEADER_LEN + h.len { break }
+        if h.kind == HEADERS || h.kind == CONTINUATION {
+            s.block.push_bytes(s.wire.view_range(at + HEADER_LEN, at + HEADER_LEN + h.len))
+            if h.has(END_HEADERS) {
+                assert s.heads.len() > 0
+                assert fields_text(mut s.c.decoder, s.block) == s.heads[0].0
+                assert s.c.decoder.table.count == s.heads[0].1
+                assert s.c.decoder.table.size == s.heads[0].2
+                s.heads.drop_front(1)
+                s.block.clear()
+            }
+        } else { assert s.block.len() == 0 }
+        at += HEADER_LEN + h.len
+    }
+    s.wire.consume(at)
+}
+
+/// Every window is within its bounds, what is buffered within the windows, and the engine's own
+/// books agree.
+priv fn check_windows(e: Engine) {
+    assert e.send_window <= MAX_WINDOW
+    assert e.peer_window >= 0 && e.peer_window <= MAX_WINDOW
+    assert e.recv_window >= 0 && e.recv_window <= CONNECTION_WINDOW.to_i64()
+    let held: u64 = 0
+    let active: u64 = 0
+    let stalled: u64 = 0
+    let last: u32 = 0
+    for o in e.open {
+        assert o.id > last
+        last = o.id
+        let i = o.slot.to_u64()
+        assert e.streams[i].id == o.id
+        assert e.streams[i].send_window <= MAX_WINDOW
+        assert e.streams[i].recv_window <= STREAM_WINDOW.to_i64()
+        let bytes = e.streams[i].body.len() - e.streams[i].body_at
+        assert bytes <= STREAM_WINDOW.to_u64()
+        held += bytes
+        if !e.streams[i].is_answered { active += 1 }
+        if e.streams[i].stalled_at is .Some(_) { stalled += 1 }
+    }
+    assert active == e.active
+    assert stalled == e.stalled
+    assert e.open.len() == active + e.lingering.len()
+    assert e.lingering.len() <= LINGER
+    assert e.free.len() + e.open.len() == e.streams.len()
+    // Every byte the connection's window has lost is buffered or about to be given back.
+    assert e.recv_window + e.recv_unacked.to_i64() + held.to_i64() == CONNECTION_WINDOW.to_i64()
+}
+
+/// Runs a client whose bytes after the preface are `d`, cut into reads of `cut` bytes.
+priv fn converse(d: [u8], cut: u64, reads_output: bool, takes: u64) {
+    let s = Session {
+        c: Client.fresh(Config { max_streams: 4, max_fields: 16, ..CONFIG }), work: [],
+        wire: std.bytes.Bytes.new(), block: std.bytes.Bytes.new(), heads: [], takes, is_failed: false,
+    }
+    s.read(PREFACE_TEXT)
+    s.read(settings([]))
+    let at: u64 = 0
+    while at < d.len() && !s.is_failed {
+        let to = min(at + cut, d.len())
+        s.c.now += 7
+        s.read(d[at..to])
+        at = to
+        assert s.work.len() <= 4
+        assert s.work.len() == s.c.engine.in_progress() || s.is_failed
+        if !s.is_failed { check_windows(s.c.engine) }
+        // One read asks for at most its own size in replies, and streams stop at the high mark.
+        assert s.c.engine.output().len() <= 2 * OUT_HIGH + 256 * 32
+        assert s.c.engine.out.len() <= s.c.engine.output().len() + OUT_HIGH
+        if reads_output {
+            s.check(s.takes)
+            s.act()
+        }
+    }
+    s.check(0xffff_ffff)
+    assert s.wire.len() == 0
+    assert s.heads.len() == 0
+}
+
+/// A frame a client might send: mostly well-formed, on a handful of streams.
+priv fn random_frame(mut r: Rng, mut out: std.bytes.Bytes) {
+    let stream = (if r.below(4) == 0 { r.below(12) } else { 2 * r.below(6) + 1 }).to_u32()
+    match r.below(12) {
+        0 | 1 | 2 => out.push_bytes(frame(HEADERS, (r.below(256) & 5).to_u8(), stream, random_block(mut r))),
+        3 => out.push_bytes(frame(CONTINUATION, (r.below(2) * 4).to_u8(), stream, random_block(mut r))),
+        4 => out.push_bytes(data(stream, r.below(33) * 500, r.below(2) == 0)),
+        5 => out.push_bytes(rst_stream(stream)),
+        6 => {
+            let by: [u32; 4] = [0, 1, 70_000, 0x7fff_ffff]
+            out.push_bytes(window_update(stream, by[r.below(4)]))
+        }
+        7 => {
+            let sizes: [u32; 4] = [0, 1, 65_535, 1 << 20]
+            out.push_bytes(settings([(4, sizes[r.below(4)]), (1, r.below(5000).to_u32())]))
+        }
+        8 => out.push_bytes(ping()),
+        9 => out.push_bytes(frame(PING, ACK, 0, "shutdown")),
+        10 => out.push_bytes(frame(PRIORITY, 0, stream, random_bytes(mut r, 8))),
+        _ => out.push_bytes(random_bytes(mut r, 30)),
+    }
+}
+
+priv fn random_bytes(mut r: Rng, max: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..r.below(max) { out.push_byte(r.below(256).to_u8()) }
+    out
+}
+
+priv fn random_block(mut r: Rng) -> std.bytes.Bytes {
+    match r.below(8) {
+        0 | 1 => block_of(GET),
+        2 => block_of(POST),
+        3 => block_of(plus(without(GET, ":path"), [(":path", "/123456789ab")])),
+        4 => block_of([("trailer", "x")]),
+        5 => std.bytes.Bytes.from_vec([0x82, 0x87, 0x84, 0x41, 1, 'a', 0x40, 1, 'k', 1, 'v']),
+        6 => std.bytes.Bytes.from_vec([0x82, 0x87, 0x84, 0xbe, 0xbf]),
+        _ => random_bytes(mut r, 24),
+    }
+}
+
+test "frames in any order keep the engine within its limits" (seed: u64) {
+    let r = Rng.new(seed)
+    for _ in 0..150 {
+        let d = std.bytes.Bytes.new()
+        for _ in 0..r.below(60) { random_frame(mut r, mut d) }
+        converse(d, 1 + r.below(if r.below(2) == 0 { 200 } else { 20_000 }), r.below(3) > 0, if r.below(2) == 0 { 0xffff_ffff } else { 1 + r.below(3000) })
+    }
+}
+
+/// Requests for a few resources over and over, between changes of the client's table size: every
+/// head decodes to what was sent, whether it was encoded afresh or kept from the last time.
+test "repeated answers decode to what was sent" (seed: u64) {
+    let r = Rng.new(seed + 100)
+    for _ in 0..40 {
+        let d = std.bytes.Bytes.new()
+        for n in 0..r.below(80) {
+            if r.below(9) == 0 {
+                let sizes: [u32; 4] = [0, 60, 200, 4096]
+                d.push_bytes(settings([(1, sizes[r.below(4)]), (4, 1 << 20)]))
+            } else {
+                let paths = ["/", "/ab", "/123456789ab"]
+                d.push_bytes(headers(2 * n.to_u32() + 1, plus(without(GET, ":path"), [(":path", paths[r.below(3)].clone())]), true))
+                d.push_bytes(window_update(0, 1 << 20))
+            }
+        }
+        converse(d, 1 + r.below(200), true, 0xffff_ffff)
+    }
+}
+
+/// A conversation cut short or damaged anywhere never traps.
+test "truncated and damaged input is taken or refused" (seed: u64) {
+    let r = Rng.new(seed + 200)
+    let whole = std.bytes.Bytes.new()
+    whole.push_bytes(headers(1, POST, false))
+    whole.push_bytes(data(1, 300, false))
+    whole.push_bytes(frame(HEADERS, END_STREAM, 3, block_of(GET)))
+    whole.push_bytes(frame(CONTINUATION, END_HEADERS, 3, [0x40, 1, 'k', 1, 'v']))
+    whole.push_bytes(headers(1, [("checksum", "x")], true))
+    whole.push_bytes(settings([(4, 1 << 20), (1, 100)]))
+    for n in 0..whole.len() { if n % 8 == seed { converse(whole.view_range(0, n), 1 + r.below(100), true, 0xffff_ffff) } }
+    for _ in 0..300 {
+        let d = whole.clone()
+        for _ in 0..1 + r.below(4) { d.set(r.below(d.len()), r.below(256).to_u8()) }
+        converse(d, 1 + r.below(400), true, 0xffff_ffff)
+    }
+}
+
+// What the connection's driver does in order: the work of every stream stops when the connection
+// fails, also after a frame of the same read reset one.
+test "a connection error ends the work of every stream" {
+    let d = headers(1, plus(POST, [("content-length", "3")]), false)
+    let cut = d.len()
+    d.push_bytes(data(1, 2, false))
+    d.push_bytes(frame(HEADERS, END_HEADERS, 1, block_of([(":method", "POST")])))
+    d.push_bytes([0, 0x40, 1, DATA, 0, 0, 0, 0, 1])
+    converse(d, cut, true, 0xffff_ffff)
+}
+
+test "a warm connection allocates nothing" {
+    let c = Client.with(Config { max_streams: 128, ..CONFIG })
+    c.feed(settings([(4, 1 << 30)]))
+    c.feed(window_update(0, 1 << 30))
+    let get = headers(1, plus(GET, [("user-agent", "Mozilla/5.0 (X11; Linux x86_64)"), ("cookie", "a=1"), ("cookie", "b=2"), ("x-table", "1")]), true)
+    let post = headers(1, plus(POST, [("content-length", "20000")]), false)
+    let first = data(1, 16_000, false)
+    let last = data(1, 4000, true)
+    // An entry for the table with every request, so its buffers reach their size in the warm-up.
+    let entry = std.bytes.Bytes.new()
+    entry.push_bytes([0x82, 0x87, 0x84, 0x41, 1, 'a', 0x40, 1, 'k', 100])
+    entry.push_str("v".repeat(100))
+    let indexed = frame(HEADERS, END_HEADERS | END_STREAM, 1, entry)
+    let input = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    let head = msg.ResponseHead.new(200)
+    head.fields.push("content-type", "text/html")
+    head.fields.push("etag", "\"v1\"")
+    let hints = msg.ResponseHead.new(103)
+    hints.fields.push("link", "</a.css>; rel=preload")
+    let page = "x".repeat(30_000)
+    let id: u32 = 1
+    let before: u64 = 0
+    let answered: u64 = 0
+    for round in 0..1500 {
+        if round == 500 {
+            before = std.perf.heap_allocs()
+            answered = 0
+        }
+        input.clear()
+        // Three requests at once, one with a body.
+        for f in [0u32, 1, 2] {
+            let at = input.len()
+            if f == 0 { input.push_bytes(get) } else if f == 1 { input.push_bytes(indexed) } else { input.push_bytes(post) }
+            input.put_u32_be(at + 5, id + 2 * f)
+        }
+        for part in [0u32, 1] {
+            let at = input.len()
+            input.push_bytes(if part == 0 { first.view_range(0, first.len()) } else { last.view_range(0, last.len()) })
+            input.put_u32_be(at + 5, id + 4)
+        }
+        input.push_bytes([0, 0, 4, WINDOW_UPDATE, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff])
+        id += 6
+        let used: u64 = 0
+        while used < input.len() || c.engine.output().len() > 0 {
+            used += c.engine.receive(input.view_range(used, input.len()), round) catch {
+                _ => {
+                    assert false
+                    0
+                }
+            }
+            while c.engine.next_event() is .Some(event) {
+                match event {
+                    .Request { stream, end, length: _, refused: _ } => {
+                        c.engine.take_head(stream, mut c.head)
+                        if !end { continue }
+                        c.engine.send_interim(stream, hints)
+                        c.engine.send_head(stream, head, .Some(30_000), .Some(b"Sun, 06 Nov 1994 08:49:37 GMT"), false)
+                        // The rest of a body that finds no room is of no interest here.
+                        if c.engine.send_body(stream, page, true) < 30_000 { c.engine.reset(stream, 8) }
+                        answered += 1
+                    }
+                    .Body { stream, end } => {
+                        while c.engine.read_body(stream, mut body, 0xffff) > 0 {}
+                        if end {
+                            assert body.len() == 20_000
+                            body.clear()
+                            c.engine.send_head(stream, head, .Some(3), .None, false)
+                            assert c.engine.begin_data(stream) >= 3
+                            c.engine.out.push_bytes("abc")
+                            c.engine.end_data(stream, true)
+                            answered += 1
+                        }
+                    }
+                    .Reset(_) | .Room(_) => {}
+                }
+            }
+            c.engine.wrote(c.engine.output().len())
+        }
+    }
+    let after = std.perf.heap_allocs()
+    assert answered == 3000
+    assert after - before == 0
+}

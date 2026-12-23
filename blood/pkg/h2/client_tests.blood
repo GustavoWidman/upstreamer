@@ -1,0 +1,218 @@
+namespace h2
+
+/// A client of an engine, for the tests: it feeds hand-built frames and reads back what the
+/// engine asked of the driver and wrote, both as text that a test compares.
+struct Client {
+    engine: Engine,
+    /// Bytes the engine has not taken yet.
+    rx: std.bytes.Bytes,
+    decoder: Decoder,
+    /// The head of the last request.
+    head: msg.RequestHead,
+    now: u64,
+}
+
+const GET: [(str, str); 4] = [(":method", "GET"), (":scheme", "https"), (":authority", "example.com"), (":path", "/")]
+const POST: [(str, str); 4] = [(":method", "POST"), (":scheme", "https"), (":authority", "example.com"), (":path", "/upload")]
+const CONFIG: Config = Config { max_streams: 128, max_fields: 100, header_timeout_ms: 10_000, keep_alive_ms: 60_000 }
+const PREFACE_TEXT: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+fn Client.fresh(cfg: Config) -> Client {
+    Client {
+        engine: Engine.new(cfg, 0), rx: std.bytes.Bytes.new(), decoder: Decoder.new(),
+        head: msg.RequestHead.new(), now: 0,
+    }
+}
+
+/// A connection past both prefaces.
+fn Client.new() -> Client { Client.with(CONFIG) }
+
+fn Client.with(cfg: Config) -> Client {
+    let c = Client.fresh(cfg)
+    assert c.feed(PREFACE_TEXT) == ""
+    assert c.feed(settings([])) == ""
+    c.sent()
+    c
+}
+
+/// Feeds `d` as one read, and answers the events that follow it: "request ID", with "end",
+/// "length=N" and "refused=STATUS" when they hold; "body ID", with "end"; "reset ID";
+/// "room ID"; or "fatal CODE".
+fn Client.feed(mut c: Client, d: [u8]) -> str {
+    c.rx.push_bytes(d)
+    let used = c.engine.receive(c.rx, c.now) catch { f => return "fatal ${f.reason.code()}" }
+    c.rx.consume(used)
+    c.events()
+}
+
+fn Client.events(mut c: Client) -> str {
+    let out = ""
+    while c.engine.next_event() is .Some(event) {
+        if out.len() > 0 { out.push(", ") }
+        match event {
+            .Request { stream, end, length, refused } => {
+                c.engine.take_head(stream, mut c.head)
+                out.push("request ${stream}")
+                if end { out.push(" end") }
+                if length is .Some(n) { out.push(" length=${n}") }
+                if refused is .Some(status) { out.push(" refused=${status}") }
+            }
+            .Body { stream, end } => out.push(if end { "body ${stream} end" } else { "body ${stream}" }),
+            .Reset(stream) => out.push("reset ${stream}"),
+            .Room(stream) => out.push("room ${stream}"),
+        }
+    }
+    out
+}
+
+/// Feeds the request `fields` on `stream` and answers the events that follow.
+fn Client.request(mut c: Client, stream: u32, fields: [(str, str)], end: bool) -> str {
+    c.feed(headers(stream, fields, end))
+}
+
+fn Client.get(mut c: Client, stream: u32) { assert c.request(stream, GET, true) == "request ${stream} end" }
+
+fn Client.post(mut c: Client, stream: u32) { assert c.request(stream, POST, false) == "request ${stream}" }
+
+/// Takes the engine's output, as a write that the transport accepts whole.
+fn Client.written(mut c: Client) -> std.bytes.Bytes { c.written_up_to(0xffff_ffff) }
+
+fn Client.written_up_to(mut c: Client, max: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let n = min(max, c.engine.output().len())
+    out.push_bytes(c.engine.output()[0..n])
+    c.engine.wrote(n)
+    out
+}
+
+/// What the engine wrote since the last look, frame by frame: "headers ID end {name: value; }",
+/// "data ID LENGTH end", "reset ID CODE", "goaway LAST CODE", "window ID N", "ping OPAQUE",
+/// "ping ack OPAQUE", "settings ID=VALUE", "settings ack".
+fn Client.sent(mut c: Client) -> str {
+    let d = c.written()
+    let out = ""
+    let block = std.bytes.Bytes.new()
+    let is_open = false
+    let is_end = false
+    let at: u64 = 0
+    while at < d.len() {
+        let .Some(h) = FrameHead.parse(d, at) else {
+            assert false
+            return out
+        }
+        assert h.len <= MAX_FRAME
+        let p = d.view_range(at + HEADER_LEN, at + HEADER_LEN + h.len)
+        at += HEADER_LEN + h.len
+        assert is_open == (h.kind == CONTINUATION)
+        let end = if h.has(END_STREAM) { " end" } else { "" }
+        if out.len() > 0 && !is_open { out.push(", ") }
+        match h.kind {
+            HEADERS | CONTINUATION => {
+                if h.kind == HEADERS { is_end = h.has(END_STREAM) }
+                block.push_bytes(p)
+                is_open = !h.has(END_HEADERS)
+                if !is_open {
+                    out.push("headers ${h.stream}${if is_end { " end" } else { "" }} {${fields_text(mut c.decoder, block)}}")
+                    block.clear()
+                }
+            }
+            DATA => out.push("data ${h.stream} ${p.len()}${end}"),
+            RST_STREAM => out.push("reset ${h.stream} ${std.bytes.load_u32_be(p, 0)}"),
+            GOAWAY => out.push("goaway ${std.bytes.load_u32_be(p, 0)} ${std.bytes.load_u32_be(p, 4)}"),
+            WINDOW_UPDATE => out.push("window ${h.stream} ${std.bytes.load_u32_be(p, 0)}"),
+            PING => out.push("ping ${if h.has(ACK) { "ack " } else { "" }}${std.text.from_utf8_lossy(p)}"),
+            SETTINGS => {
+                out.push(if h.has(ACK) { "settings ack" } else { "settings" })
+                for i in 0..p.len() / 6 {
+                    out.push(" ${std.bytes.load_u16_be(p, i * 6)}=${std.bytes.load_u32_be(p, i * 6 + 2)}")
+                }
+            }
+            _ => assert false,
+        }
+    }
+    assert !is_open
+    out
+}
+
+fn fields_text(mut d: Decoder, block: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    d.decode(block) { name, value, _judged =>
+        if out.len() > 0 { out.push_str("; ") }
+        out.push_bytes(name)
+        out.push_str(": ")
+        out.push_bytes(value)
+    } catch { _ => assert false }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Answers with a 200 whose body has `length` bytes.
+fn Client.respond(mut c: Client, stream: u64, length: u64) {
+    c.engine.send_head(stream, msg.ResponseHead.new(200), .Some(length), .None, length == 0)
+}
+
+/// Reads all of a request body there is.
+fn Client.read(mut c: Client, stream: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    while c.engine.read_body(stream, mut out, 20_000) > 0 {}
+    out
+}
+
+fn frame(kind: u8, flags: u8, stream: u32, payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_head(mut out, payload.len(), kind, flags, stream)
+    out.push_bytes(payload)
+    out
+}
+
+/// A field block of literals without indexing and with raw strings (RFC 7541 6.2.2).
+fn block_of(fields: [(str, str)]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for f in fields {
+        out.push_byte(0)
+        put_integer(mut out, 7, 0, f.0.len())
+        out.push_str(f.0)
+        put_integer(mut out, 7, 0, f.1.len())
+        out.push_str(f.1)
+    }
+    out
+}
+
+fn headers(stream: u32, fields: [(str, str)], end: bool) -> std.bytes.Bytes {
+    frame(HEADERS, END_HEADERS | (if end { END_STREAM } else { 0 }), stream, block_of(fields))
+}
+
+fn data(stream: u32, len: u64, end: bool) -> std.bytes.Bytes {
+    frame(DATA, if end { END_STREAM } else { 0 }, stream, "d".repeat(len))
+}
+
+fn rst_stream(stream: u32) -> std.bytes.Bytes { frame(RST_STREAM, 0, stream, [0, 0, 0, 8]) }
+
+fn window_update(stream: u32, by: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_window_update(mut out, stream, by)
+    out
+}
+
+fn settings(values: [(u16, u32)]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    put_head(mut out, values.len() * 6, SETTINGS, 0, 0)
+    for v in values { put_setting(mut out, v.0, v.1) }
+    out
+}
+
+fn ping() -> std.bytes.Bytes { frame(PING, 0, 0, "01234567") }
+
+/// `base` with `rest` after it.
+fn plus(base: [(str, str)], rest: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for f in base { out.push((f.0.clone(), f.1.clone())) }
+    for f in rest { out.push((f.0.clone(), f.1.clone())) }
+    out
+}
+
+/// `base` without the field `name`.
+fn without(base: [(str, str)], name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for f in base { if f.0 != name { out.push((f.0.clone(), f.1.clone())) } }
+    out
+}
