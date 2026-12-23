@@ -1,0 +1,85 @@
+/// HTTP/1.1 without IO (RFC 9112). A head is copied once out of the read buffer into the
+/// `msg` head that names its parts; body bytes stay where they were read.
+///
+/// What makes two readers disagree on where a message ends is refused with 400:
+/// - Content-Length with Transfer-Encoding; Content-Lengths that differ or are not `1*DIGIT`;
+///   Transfer-Encoding without a final `chunked`, with `chunked` twice, or in HTTP/1.0.
+/// - A field name that becomes `content-length` or `transfer-encoding` once `_` is read as `-`.
+/// - Folded lines, a bare CR or LF, whitespace before a colon, control bytes in values.
+/// - An HTTP/1.1 request without exactly one Host, or with one that is not an authority.
+/// - Bare CR, bare LF or control bytes in chunk framing, chunk sizes over 16 digits, chunk
+///   extensions over 4 KiB, trailers over 32 KiB.
+///
+/// The writers never send a hop-by-hop field taken from a head, always write the framing
+/// themselves, and drop a field whose value holds CR, LF or NUL.
+namespace h1
+
+@derive(Copy, Eq)
+pub struct Limits {
+    max_head_bytes: u32,
+    /// More than `MAX_FIELDS` counts as `MAX_FIELDS`.
+    max_header_fields: u16,
+}
+
+pub const MAX_FIELDS: u64 = 256
+
+/// How the body after a head is delimited.
+@derive(Copy, Eq)
+pub enum Framing {
+    None,
+    Length(u64),
+    Chunked,
+    /// Responses only: the body ends with the connection.
+    Close,
+}
+
+@derive(Copy, Eq)
+pub struct Head {
+    /// Bytes of the input that were the head.
+    len: u64,
+    framing: Framing,
+    /// Whether the connection persists after this message.
+    keep_alive: bool,
+    /// The client waits for a 100 before it sends the body.
+    expect_continue: bool,
+    /// `Connection: upgrade` with an Upgrade field, on an HTTP/1.1 request of any method.
+    upgrade: bool,
+}
+
+@derive(Copy, Eq)
+pub enum Parsed {
+    /// The head needs more bytes.
+    Incomplete,
+    Head(Head),
+}
+
+/// Why a message is refused. After one the connection has no known message boundary and must
+/// be closed.
+@derive(Copy, Eq)
+pub enum Bad {
+    Malformed,
+    HeadTooLarge,
+    /// A request line longer than `max_head_bytes`.
+    UriTooLong,
+    TooManyFields,
+    /// The body is framed in a way another reader may take differently.
+    Smuggling,
+    BadPath,
+    /// An expectation other than `100-continue`.
+    ExpectationFailed,
+    UnsupportedVersion,
+    /// A method, transfer coding or request form that is not implemented.
+    NotImplemented,
+}
+
+/// The status a request refused for `b` is answered with.
+pub fn Bad.status(b: Bad) -> u16 {
+    match b {
+        .Malformed | .Smuggling | .BadPath => 400,
+        .UriTooLong => 414,
+        .ExpectationFailed => 417,
+        .HeadTooLarge | .TooManyFields => 431,
+        .NotImplemented => 501,
+        .UnsupportedVersion => 505,
+    }
+}

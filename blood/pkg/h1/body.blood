@@ -1,0 +1,181 @@
+namespace h1
+
+priv const MAX_CHUNK_EXT: u32 = 4096
+priv const MAX_TRAILER: u32 = 32768
+
+@derive(Copy, Eq)
+priv enum BodyState {
+    /// Data up to the end of the connection.
+    Endless,
+    /// `left` bytes of data, then the end.
+    Sized,
+    /// Hex digits of a chunk size.
+    Size,
+    /// After the size: whitespace and `;` extensions, up to CR.
+    Ext,
+    SizeLf,
+    /// `left` bytes of a chunk, then its CRLF.
+    Data,
+    DataCr,
+    DataLf,
+    /// The start of a trailer line, or of the final CRLF.
+    TrailerStart,
+    Trailer,
+    TrailerLf,
+    EndLf,
+    Done,
+}
+
+/// Follows the framing of a message body through the bytes that carry it, in pieces of any
+/// size. Trailers are checked and dropped.
+@derive(Copy, Eq)
+pub struct BodyReader {
+    priv state: BodyState,
+    priv left: u64,
+    /// Digits of the size, bytes of the extension, or bytes of the trailers.
+    priv count: u32,
+}
+
+pub fn BodyReader.new(f: Framing) -> BodyReader {
+    match f {
+        .None | .Length(0) => BodyReader { state: .Done, left: 0, count: 0 },
+        .Length(n) => BodyReader { state: .Sized, left: n, count: 0 },
+        .Chunked => BodyReader { state: .Size, left: 0, count: 0 },
+        .Close => BodyReader { state: .Endless, left: 0, count: 0 },
+    }
+}
+
+/// Whether the message has ended. A body that ends with the connection never is.
+pub fn BodyReader.is_done(b: BodyReader) -> bool { b.state == .Done }
+
+/// Whether the message is whole when the connection ends here.
+pub fn BodyReader.ends_at_close(b: BodyReader) -> bool { b.state is .Done | .Endless }
+
+/// The body bytes still to come, when the framing says so in advance.
+pub fn BodyReader.remaining(b: BodyReader) -> Option<u64> {
+    match b.state {
+        .Done => .Some(0),
+        .Sized => .Some(b.left),
+        _ => .None,
+    }
+}
+
+/// Reads `d` from `at` to the end of the next run of data and gives where the run lies in `d`.
+/// `None` when `d` is used up or the message ended, at `at`: what follows is not the body's.
+///
+///     while b.next(d, mut at)? is .Some(run) { .. d[run.0..run.1] .. }
+pub fn BodyReader.next(mut b: BodyReader, d: [u8], mut at: u64) -> Option<(u64, u64)> fails { Bad } {
+    let s = b
+    let i = at
+    let n = d.len()
+    while i < n {
+        match s.state {
+            .Data | .Sized => {
+                let from = i
+                let take = if s.left < n - i { s.left } else { n - i }
+                i += take
+                s.left -= take
+                if s.left == 0 { s.state = if s.state == .Data { .DataCr } else { .Done } }
+                b = s
+                at = i
+                return .Some((from, i))
+            }
+            .Endless => {
+                at = n
+                return .Some((i, n))
+            }
+            .Done => { break }
+            _ => {
+                s.framing_byte(d[i])?
+                i += 1
+            }
+        }
+    }
+    b = s
+    at = i
+    .None
+}
+
+/// Reads `d` past its framing and its data alike and gives how many bytes belong to the message,
+/// for a body that is passed on as it came.
+pub fn BodyReader.scan(mut b: BodyReader, d: [u8]) -> u64 fails { Bad } {
+    let at: u64 = 0
+    while b.next(d, mut at)? is .Some(_) { }
+    at
+}
+
+priv fn hex_value(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+/// HTAB, visible ASCII or obs-text: what an extension or a trailer line may hold.
+priv fn is_text(b: u8) -> bool { b == '\t' || (b >= ' ' && b != 127) }
+
+priv fn BodyReader.framing_byte(mut s: BodyReader, b: u8) fails { Bad } {
+    match s.state {
+        .Size => {
+            if hex_value(b) is .Some(v) {
+                if s.count == 16 { fail .Malformed }
+                s.count += 1
+                s.left = s.left << 4 | v.to_u64()
+            } else if s.count == 0 { fail .Malformed }
+            else if b == '\r' { s.state = .SizeLf }
+            else if b == ';' || b == ' ' || b == '\t' {
+                s.count = 1
+                s.state = .Ext
+            } else { fail .Malformed }
+        }
+        .Ext => {
+            if b == '\r' { s.state = .SizeLf }
+            else {
+                s.count += 1
+                if !is_text(b) || s.count > MAX_CHUNK_EXT { fail .Malformed }
+            }
+        }
+        .SizeLf => {
+            if b != '\n' { fail .Malformed }
+            s.count = 0
+            s.state = if s.left == 0 { .TrailerStart } else { .Data }
+        }
+        .DataCr => {
+            if b != '\r' { fail .Malformed }
+            s.state = .DataLf
+        }
+        .DataLf => {
+            if b != '\n' { fail .Malformed }
+            s.state = .Size
+        }
+        .TrailerStart => {
+            if b == '\r' { s.state = .EndLf }
+            else {
+                if !msg.is_tchar(b) { fail .Malformed }
+                s.trailer_byte(.Trailer)?
+            }
+        }
+        .Trailer => {
+            if b == '\r' { s.trailer_byte(.TrailerLf)? }
+            else {
+                if !is_text(b) { fail .Malformed }
+                s.trailer_byte(.Trailer)?
+            }
+        }
+        .TrailerLf => {
+            if b != '\n' { fail .Malformed }
+            s.trailer_byte(.TrailerStart)?
+        }
+        .EndLf => {
+            if b != '\n' { fail .Malformed }
+            s.state = .Done
+        }
+        .Data | .Sized | .Endless | .Done => { }
+    }
+}
+
+priv fn BodyReader.trailer_byte(mut s: BodyReader, next: BodyState) fails { Bad } {
+    s.count += 1
+    if s.count > MAX_TRAILER { fail .Malformed }
+    s.state = next
+}

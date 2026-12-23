@@ -1,0 +1,126 @@
+namespace h1
+
+/// Sent when a body is first read whose request had `Expect: 100-continue`.
+pub const CONTINUE: str = "HTTP/1.1 100 Continue\r\n\r\n"
+
+/// Ends the data of a chunk.
+pub const CHUNK_END: str = "\r\n"
+
+/// The last chunk, without trailers.
+pub const LAST_CHUNK: str = "0\r\n\r\n"
+
+/// Appends the size line of a chunk of `n` bytes, which is not 0. `CHUNK_END` follows the data.
+pub fn write_chunk_head(mut out: std.bytes.Bytes, n: u64) {
+    let digits = (67 - n.leading_zeros()) / 4
+    out.push_hex(n, digits, .Lower)
+    out.push_str("\r\n")
+}
+
+/// `Known.bit` of the fields no writer takes from a head: the hop-by-hop ones, and
+/// Content-Length, which is written from the framing.
+priv fn hop_bits() -> u64 {
+    msg.Known.bit(.Connection) | msg.Known.bit(.TransferEncoding) | msg.Known.bit(.Upgrade)
+        | msg.Known.bit(.Te) | msg.Known.bit(.KeepAlive) | msg.Known.bit(.ProxyConnection)
+        | msg.Known.bit(.ContentLength)
+}
+
+priv const NOT_FORWARDED: u64 = hop_bits()
+
+priv fn push_field(mut out: std.bytes.Bytes, name: str, value: [u8]) {
+    out.push_str(name)
+    out.push_str(": ")
+    out.push_bytes(value)
+    out.push_str("\r\n")
+}
+
+/// Appends the fields that may cross this hop, but for those whose bit is in `skip`. A field is
+/// stored as its line, so each run of fields that follow each other goes out in one copy.
+priv fn push_end_to_end(mut out: std.bytes.Bytes, f: msg.Fields, skip: u64) {
+    let from: u64 = 0
+    let to: u64 = 0
+    for i in 0..f.table.len() {
+        let e = f.table[i]
+        if !e.live || e.tag.bit() & skip != 0 || !f.fits_line(i) { continue }
+        let start = e.name.start.to_u64()
+        if start != to {
+            out.push_bytes(f.buf.view_range(from, to))
+            from = start
+        }
+        to = e.value.end.to_u64() + 2
+    }
+    out.push_bytes(f.buf.view_range(from, to))
+}
+
+/// Appends `Connection: upgrade` and the head's Upgrade fields.
+priv fn push_upgrade(mut out: std.bytes.Bytes, f: msg.Fields) {
+    out.push_str("connection: upgrade\r\n")
+    for i in 0..f.table.len() {
+        let e = f.table[i]
+        if e.live && e.tag == .Upgrade && f.fits_line(i) { push_field(mut out, "upgrade", e.value.get(f.buf)) }
+    }
+}
+
+priv fn push_framing(mut out: std.bytes.Bytes, framing: Framing) {
+    match framing {
+        .Length(n) => {
+            out.push_str("content-length: ")
+            out.push_u64(n)
+            out.push_str("\r\n")
+        }
+        .Chunked => { out.push_str("transfer-encoding: chunked\r\n") }
+        .None | .Close => { }
+    }
+}
+
+/// Appends a response head: the status line, the end-to-end fields, the framing, `Connection`,
+/// and `Date` when it is given, in place of any in the head.
+///
+/// `version` is the client's. The status line always says HTTP/1.1 (RFC 9110 section 2.5), but
+/// an HTTP/1.0 client gets no chunked framing: with `Chunked` its head says `Connection: close`,
+/// and the caller sends the data without chunks and closes. So it does with `Close`. A 101
+/// carries `Connection: upgrade` and the head's Upgrade fields instead of a framing. 1xx, 204
+/// and 304 never get a framing field.
+pub fn write_response(
+    head: msg.ResponseHead,
+    version: msg.Version,
+    framing: Framing,
+    keep_alive: bool,
+    date: Option<[u8]>,
+    mut out: std.bytes.Bytes,
+) {
+    if head.status == 200 { out.push_str("HTTP/1.1 200 OK\r\n") }
+    else {
+        out.push_str("HTTP/1.1 ")
+        out.push_u64(head.status.to_u64())
+        out.push_byte(' ')
+        out.push_str(msg.Status.text(head.status))
+        out.push_str("\r\n")
+    }
+    push_end_to_end(mut out, head.fields, NOT_FORWARDED | (if date is .Some(_) { msg.Known.bit(.Date) } else { 0 }))
+    if head.status == 101 { push_upgrade(mut out, head.fields) }
+    else {
+        let to_close = framing == .Close || (framing == .Chunked && version == .Http10)
+        if msg.Status.has_body(head.status) && !to_close { push_framing(mut out, framing) }
+        if !keep_alive || to_close { out.push_str("connection: close\r\n") }
+        else if version == .Http10 { out.push_str("connection: keep-alive\r\n") }
+    }
+    if date is .Some(d) { push_field(mut out, "date", d) }
+    out.push_str("\r\n")
+}
+
+/// Appends an upstream request head: the request line with `write_upstream_target`'s target,
+/// the end-to-end fields but Expect (a 100 is answered by the proxy itself), the framing, and
+/// for an upgrade `Connection: upgrade` with the client's Upgrade fields. HTTP/1.1 needs a Host,
+/// so a head without one sends the routing host, which is empty for an HTTP/1.0 client that
+/// named none. The proxy's header edits are made on `head.fields` before.
+pub fn write_request(head: msg.RequestHead, framing: Framing, upgrade: bool, mut out: std.bytes.Bytes) {
+    out.push_bytes(head.method_bytes())
+    out.push_byte(' ')
+    head.write_upstream_target(mut out)
+    out.push_str(" HTTP/1.1\r\n")
+    if head.fields.get(.Host) is .None { push_field(mut out, "host", head.host()) }
+    push_end_to_end(mut out, head.fields, NOT_FORWARDED | msg.Known.bit(.Expect))
+    if upgrade { push_upgrade(mut out, head.fields) }
+    push_framing(mut out, framing)
+    out.push_str("\r\n")
+}

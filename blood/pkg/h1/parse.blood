@@ -1,0 +1,425 @@
+namespace h1
+
+@derive(Copy, Eq)
+priv enum Stage {
+    /// Before the start line, where empty lines are skipped.
+    Start,
+    StartLf,
+    Method,
+    Target,
+    Version,
+    Status,
+    /// The rest of the start line, up to its CR: the reason of a response.
+    Reason,
+    LineLf,
+    FieldStart,
+    Name,
+    /// The whitespace between a colon and a value.
+    Gap,
+    Value,
+    ValueLf,
+    EndLf,
+    Done,
+}
+
+/// Where the parse of a head stopped, so that more bytes of it go on from there and none is
+/// looked at twice. `head` keeps the fields found so far: the same head goes into every call,
+/// with an input that starts with the bytes of the call before.
+@derive(Copy)
+pub struct Parser {
+    priv stage: Stage,
+    /// The start of the part being read.
+    priv at: u64,
+    /// Bytes before this one are read. Within a part, they are known to belong to it.
+    priv seen: u64,
+    priv method: msg.Span,
+    priv target: msg.Span,
+    priv version: msg.Version,
+    priv status: u16,
+    priv name: msg.Span,
+}
+
+pub fn Parser.new() -> Parser {
+    Parser {
+        stage: .Start, at: 0, seen: 0, method: msg.Span.empty(), target: msg.Span.empty(),
+        version: .Http11, status: 0, name: msg.Span.empty(),
+    }
+}
+
+/// Reads a request head from the start of `d` into `head`. After `Incomplete`, call it again
+/// with the same bytes and more. After a head or a failure the parser is ready for another one.
+pub fn Parser.request(mut p: Parser, d: [u8], limits: Limits, mut head: msg.RequestHead) -> Parsed fails { Bad } {
+    let s = p
+    p = Parser.new()
+    if s.stage == .Start && s.seen == 0 { head.clear() }
+    let w = window(d, limits)
+    if !s.advance(w, limits, true, mut head.fields)? {
+        if w.len() == limits.max_head_bytes.to_u64() { fail oversized_request(w) }
+        p = s
+        return .Incomplete
+    }
+    .Head(finish_request(s, w, mut head)?)
+}
+
+/// Reads the head of the response to a request with `method`, which with the status decides
+/// whether a body follows. It is called as `request` is.
+pub fn Parser.response(mut p: Parser, d: [u8], limits: Limits, method: msg.Method, mut head: msg.ResponseHead) -> Parsed fails { Bad } {
+    let s = p
+    p = Parser.new()
+    if s.stage == .Start && s.seen == 0 { head.clear(200) }
+    let w = window(d, limits)
+    if !s.advance(w, limits, false, mut head.fields)? {
+        if w.len() == limits.max_head_bytes.to_u64() { fail .HeadTooLarge }
+        p = s
+        return .Incomplete
+    }
+    .Head(finish_response(s, w, method, mut head)?)
+}
+
+/// `Parser.request` of a head that is read from its first byte.
+pub fn parse_request(d: [u8], limits: Limits, mut head: msg.RequestHead) -> Parsed fails { Bad } {
+    let p = Parser.new()
+    p.request(d, limits, mut head)?
+}
+
+/// `Parser.response` of a head that is read from its first byte.
+pub fn parse_response(d: [u8], limits: Limits, method: msg.Method, mut head: msg.ResponseHead) -> Parsed fails { Bad } {
+    let p = Parser.new()
+    p.response(d, limits, method, mut head)?
+}
+
+/// The bytes a head may lie in. Its offsets fit a `u32`.
+@inline
+priv fn window(d: [u8], limits: Limits) -> [u8] from { d } {
+    let max = limits.max_head_bytes.to_u64()
+    if d.len() > max { d[0..max] } else { d }
+}
+
+/// What a request head over the limit is refused for (RFC 9112 section 3): a request line that
+/// does not end within it holds a target (414) or, with no space yet, a method (501) longer
+/// than this parser takes; otherwise the fields are too large.
+priv fn oversized_request(d: [u8]) -> Bad {
+    let i: u64 = 0
+    while i < d.len() && (d[i] == '\r' || d[i] == '\n') { i += 1 }
+    if i == d.len() || std.bytes.find_byte(d, i, d.len(), '\n') < d.len() { .HeadTooLarge }
+    else if std.bytes.find_byte(d, i, d.len(), ' ') < d.len() { .UriTooLong }
+    else { .NotImplemented }
+}
+
+/// Reads on until the head ends (`true`) or `d` does. A byte that cannot be where it is fails at
+/// once, whether the rest of the head has come or not.
+priv fn Parser.advance(mut p: Parser, d: [u8], limits: Limits, request: bool, mut fields: msg.Fields) -> bool fails { Bad } {
+    let n = d.len()
+    let max_fields = if limits.max_header_fields.to_u64() < MAX_FIELDS { limits.max_header_fields.to_u64() } else { MAX_FIELDS }
+    let i = p.seen
+    let at = p.at
+    let stage = p.stage
+    while i < n {
+        match stage {
+            .Name => {
+                i = past_token(d, i)
+                if i == n { break }
+                if d[i] != ':' { fail .Malformed }
+                p.name = msg.Span.of(at, i)
+                i += 1
+                at = i
+                stage = .Gap
+                // The usual `: x`, without another turn.
+                if n - i >= 2 && d[i] == ' ' && d[i + 1] > ' ' {
+                    i += 1
+                    at = i
+                    stage = .Value
+                }
+            }
+            .Gap => {
+                while i < n && (d[i] == ' ' || d[i] == '\t') { i += 1 }
+                if i == n { break }
+                at = i
+                stage = .Value
+            }
+            .Value => {
+                i = past_value(d, i)
+                if i == n { break }
+                if d[i] != '\r' { fail .Malformed }
+                if fields.table.len() == max_fields { fail .TooManyFields }
+                let end = i
+                while end > at && (d[end - 1] == ' ' || d[end - 1] == '\t') { end -= 1 }
+                fields.note(p.name, msg.Span.of(at, end))
+                i += 1
+                stage = .ValueLf
+            }
+            .ValueLf | .LineLf => {
+                if d[i] != '\n' { fail .Malformed }
+                i += 1
+                stage = .FieldStart
+            }
+            .FieldStart => {
+                if d[i] == '\r' {
+                    i += 1
+                    stage = .EndLf
+                } else {
+                    if !msg.is_tchar(d[i]) { fail .Malformed }
+                    at = i
+                    stage = .Name
+                }
+            }
+            .EndLf => {
+                if d[i] != '\n' { fail .Malformed }
+                p.at = i + 1
+                p.stage = .Done
+                return true
+            }
+            .Start => {
+                if d[i] == '\r' {
+                    i += 1
+                    stage = .StartLf
+                } else {
+                    at = i
+                    stage = if request { .Method } else { .Version }
+                }
+            }
+            .StartLf => {
+                if d[i] != '\n' { fail .Malformed }
+                i += 1
+                stage = .Start
+            }
+            .Method => {
+                i = past_token(d, i)
+                if i == n { break }
+                if d[i] != ' ' || i == at { fail .Malformed }
+                p.method = msg.Span.of(at, i)
+                i += 1
+                at = i
+                stage = .Target
+            }
+            .Target => {
+                i = past_target(d, i)
+                if i == n { break }
+                if d[i] != ' ' || i == at || !std.bytes.is_valid_utf8(d[at..i]) { fail .Malformed }
+                p.target = msg.Span.of(at, i)
+                i += 1
+                at = i
+                stage = .Version
+            }
+            .Version => {
+                // `HTTP/1.1` and the byte after it, which ends the version.
+                if !version_so_far(d[at..n]) { fail .Malformed }
+                if n - at < 9 { break }
+                if d[at + 8] != (if request { '\r' } else { ' ' }) { fail .Malformed }
+                let major = d[at + 5]
+                let minor = d[at + 7]
+                if major != '1' {
+                    if request { fail .UnsupportedVersion }
+                    fail .Malformed
+                }
+                // A later minor version of HTTP/1 is read as HTTP/1.1, the highest that is
+                // implemented (RFC 9110 section 6.2).
+                if !request && minor > '1' { fail .Malformed }
+                p.version = if minor == '0' { .Http10 } else { .Http11 }
+                i = at + 9
+                at = i
+                stage = if request { .LineLf } else { .Status }
+            }
+            .Status => {
+                let b = d[i]
+                if i - at < 3 {
+                    if b < '0' || b > '9' { fail .Malformed }
+                    p.status = p.status * 10 + (b - '0').to_u16()
+                    i += 1
+                } else if b == ' ' {
+                    i += 1
+                    stage = .Reason
+                } else { stage = .Reason }
+                if stage == .Reason && b != ' ' && b != '\r' { fail .Malformed }
+            }
+            .Reason => {
+                i = past_value(d, i)
+                if i == n { break }
+                if d[i] != '\r' { fail .Malformed }
+                i += 1
+                stage = .LineLf
+            }
+            .Done => { break }
+        }
+    }
+    p.seen = i
+    p.at = at
+    p.stage = stage
+    false
+}
+
+/// Whether `d` starts as `HTTP/D.D` does.
+priv fn version_so_far(d: [u8]) -> bool {
+    let form: [u8] = "HTTP/0.0"
+    let n = if d.len() < form.len() { d.len() } else { form.len() }
+    for i in 0..n {
+        let ok = if form[i] == '0' { d[i] >= '0' && d[i] <= '9' } else { d[i] == form[i] }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn finish_request(p: Parser, d: [u8], mut head: msg.RequestHead) -> Head fails { Bad } {
+    if std.bytes.eq(p.method.get(d), "CONNECT") { fail .NotImplemented }
+    head.fields.receive(d[0..p.at])
+    head.set_line_at(p.method, p.target, p.version) catch { msg.BadPath {} => { fail .BadPath } }
+    refuse_aliases(head.fields)?
+    route_by_host(p, d, mut head)?
+    let framing = declared_framing(head.fields, p.version)? ?? .None
+    let http11 = p.version == .Http11
+    let expects = expects_continue(head.fields)?
+    let h = Head {
+        len: p.at,
+        framing,
+        keep_alive: keep_alive(head.fields, p.version),
+        expect_continue: http11 && expects,
+        upgrade: http11 && head.fields.has_token(.Connection, "upgrade") && has_upgrade(head.fields),
+    }
+    head.fields.drop_connection_named()
+    h
+}
+
+/// Checks Host (RFC 9112 section 3.2) and sets the routing host. The authority of an
+/// absolute-form target replaces Host, so the origin sees the host the request was routed by.
+priv fn route_by_host(p: Parser, d: [u8], mut head: msg.RequestHead) fails { Bad } {
+    let host: Option<msg.Span> = .None
+    if head.fields.may_have(.Host) {
+        for e in head.fields.table {
+            if e.tag == .Host {
+                if host is .Some(_) { fail .Malformed }
+                host = .Some(e.value)
+            }
+        }
+    }
+    if host is .Some(h) {
+        if !msg.is_authority(h.get(head.fields.buf)) { fail .Malformed }
+    } else if p.version == .Http11 { fail .Malformed }
+    let target = p.target.get(d)
+    if target[0] == '/' || target[0] == '*' {
+        if host is .Some(h) { head.set_host_at(h) }
+        return
+    }
+    let from = std.bytes.find(target, 0, target.len(), "://") + 3
+    if from > target.len() { fail .Malformed }
+    let authority = target[from..std.bytes.find_byte2(target, from, target.len(), '/', '?')]
+    if !msg.is_authority(authority) { fail .Malformed }
+    head.fields.remove_known(.Host)
+    head.fields.append_own(.Host, authority)
+}
+
+priv fn finish_response(p: Parser, d: [u8], method: msg.Method, mut head: msg.ResponseHead) -> Head fails { Bad } {
+    if !msg.Status.is_valid(p.status) { fail .Malformed }
+    head.status = p.status
+    head.fields.receive(d[0..p.at])
+    refuse_aliases(head.fields)?
+    let declared = declared_framing(head.fields, p.version)?
+    let framing: Framing = if method == .Head || !msg.Status.has_body(p.status) { .None } else { declared ?? .Close }
+    let h = Head {
+        len: p.at,
+        framing,
+        keep_alive: framing != .Close && keep_alive(head.fields, p.version),
+        expect_continue: false,
+        upgrade: false,
+    }
+    head.fields.drop_connection_named()
+    h
+}
+
+/// Refuses a name that is not a framing field but reads as one with `_` taken for `-`, as some
+/// origins do. Only a name as long as one of them can be.
+priv fn refuse_aliases(f: msg.Fields) fails { Bad } {
+    for e in f.table {
+        let n = e.name.len()
+        if e.tag == .Other && (n == 14 || n == 17) {
+            if is_alias(e.name.get(f.buf), if n == 14 { "content-length" } else { "transfer-encoding" }) {
+                fail .Smuggling
+            }
+        }
+    }
+}
+
+/// `name` and `real` have one length.
+priv fn is_alias(name: [u8], real: [u8]) -> bool {
+    for i in 0..name.len() {
+        if name[i] != real[i] && !(name[i] == '_' && real[i] == '-') { return false }
+    }
+    true
+}
+
+/// What the framing fields of a message say, before the presence of a body is considered.
+/// `None` when it has neither Transfer-Encoding nor Content-Length.
+priv fn declared_framing(f: msg.Fields, version: msg.Version) -> Option<Framing> fails { Bad } {
+    if f.get(.TransferEncoding) is .Some(_) {
+        // Only a final `chunked`, applied once, frames the body (RFC 9112 section 6.3). A coding
+        // before it is one that is not implemented (section 6.1).
+        let last_chunked = false
+        let chunked: u64 = 0
+        let others: u64 = 0
+        let at: u64 = 0
+        while f.next_known(.TransferEncoding, mut at) is .Some(v) {
+            let i: u64 = 0
+            while msg.next_element(v, mut i) is .Some(e) {
+                if e.len() == 0 { continue }
+                last_chunked = msg.eq_ignore_case(e, "chunked")
+                if last_chunked { chunked += 1 } else { others += 1 }
+            }
+        }
+        if !last_chunked || chunked > 1 || version == .Http10 || f.get(.ContentLength) is .Some(_) {
+            fail .Smuggling
+        }
+        if others > 0 { fail .NotImplemented }
+        return .Some(.Chunked)
+    }
+    // A list of identical values is taken as one (RFC 9110 section 8.6), but every element must
+    // be a number.
+    let length: Option<u64> = .None
+    let at: u64 = 0
+    while f.next_known(.ContentLength, mut at) is .Some(v) {
+        let i: u64 = 0
+        while msg.next_element(v, mut i) is .Some(e) {
+            let .Some(n) = parse_length(e) else { fail .Malformed }
+            if length is .Some(l) && l != n { fail .Smuggling }
+            length = .Some(n)
+        }
+    }
+    if length is .Some(n) { .Some(.Length(n)) } else { .None }
+}
+
+/// `1*DIGIT` that fits a `u64`.
+priv fn parse_length(d: [u8]) -> Option<u64> {
+    if d.len() == 0 { return .None }
+    let n: u64 = 0
+    for b in d {
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        // 18446744073709551615 is the largest.
+        if n > 1844674407370955161 || (n == 1844674407370955161 && digit > 5) { return .None }
+        n = n * 10 + digit
+    }
+    .Some(n)
+}
+
+priv fn keep_alive(f: msg.Fields, version: msg.Version) -> bool {
+    if version == .Http10 { f.has_token(.Connection, "keep-alive") }
+    else { !f.has_token(.Connection, "close") }
+}
+
+/// Whether the client expects a 100. Any other expectation is refused: Expect is never
+/// forwarded, so nobody could meet it (RFC 9110 section 10.1.1).
+priv fn expects_continue(f: msg.Fields) -> bool fails { Bad } {
+    let found = false
+    let at: u64 = 0
+    while f.next_known(.Expect, mut at) is .Some(v) {
+        let i: u64 = 0
+        while msg.next_element(v, mut i) is .Some(e) {
+            if e.len() == 0 { continue }
+            if !msg.eq_ignore_case(e, "100-continue") { fail .ExpectationFailed }
+            found = true
+        }
+    }
+    found
+}
+
+priv fn has_upgrade(f: msg.Fields) -> bool {
+    if f.get(.Upgrade) is .Some(v) { v.len() > 0 } else { false }
+}
