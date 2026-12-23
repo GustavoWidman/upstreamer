@@ -570,11 +570,11 @@ fn Rt.settle_client(mut r: Rt, ci: u32, move c: Client) needs { sys.Os } {
 fn Rt.spare_buf(mut r: Rt, move b: std.bytes.Bytes) {
     if b.cap() < READ_SIZE || b.cap() > RELAY_SIZE * 2 { return }
     b.clear()
-    if b.cap() < RELAY_SIZE { r.small.push(move b) } else { r.large.push(move b) }
+    if b.cap() <= BUF_SIZE { r.small.push(move b) } else { r.large.push(move b) }
 }
 
 /// A buffer with room for a read.
-fn Rt.buf(mut r: Rt) -> std.bytes.Bytes { r.small.pop() ?? std.bytes.Bytes.with_capacity(READ_SIZE) }
+fn Rt.buf(mut r: Rt) -> std.bytes.Bytes { r.small.pop() ?? std.bytes.Bytes.with_capacity(BUF_SIZE) }
 
 /// A buffer with room for a read of a long body.
 fn Rt.large_buf(mut r: Rt) -> std.bytes.Bytes { r.large.pop() ?? std.bytes.Bytes.with_capacity(RELAY_SIZE) }

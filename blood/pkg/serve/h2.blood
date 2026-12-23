@@ -158,7 +158,7 @@ fn h2_turn(mut k: Core, ci: u32, mut c: Client) needs { sys.Os } {
         while true {
             h2_receive(mut k, ci, mut c)
             if c.h2.failed || c.h2.e[0].is_congested() || reads == TURN_READS { break }
-            if c.s.rx.cap() == 0 && c.s.can_read { c.s.rx = k.rt.buf() }
+            if c.s.rx.cap() == 0 && c.s.can_read { c.s.rx = k.rt.made_buf() }
             if c.s.fill(READ_SIZE) == 0 { break }
             reads += 1
         }

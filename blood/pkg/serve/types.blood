@@ -6,8 +6,11 @@ const LINGER_NS: u64 = 2_000_000_000
 /// An unread request body up to this size is read and dropped to keep the connection; a longer
 /// one closes it.
 const MAX_DRAIN: u64 = 65536
-/// Bytes one read asks for, and the size of the buffer it goes to.
+/// Bytes one read asks for.
 const READ_SIZE: u64 = 16384
+/// Capacity of a buffer for reads: a whole TLS record fits, and what is left beside the start of
+/// one is no less than `MIN_READ`.
+const BUF_SIZE: u64 = READ_SIZE + 1024
 /// The same for a body with more than `READ_SIZE` to come.
 const RELAY_SIZE: u64 = 65536
 /// A source is not read while its sink holds more unsent bytes than this.
@@ -20,7 +23,7 @@ const TURN_READS: u64 = 8
 /// Connections one listener event takes before the other events of the turn get theirs.
 const ACCEPT_BURST: u64 = 128
 /// A buffer with less room than this grows before a read; one with more is filled as it is.
-const MIN_READ: u64 = 4096
+const MIN_READ: u64 = 512
 /// Spare buffers and jobs a core keeps at most, and what a quiet core keeps of them: what one
 /// proxied request takes.
 const SPARE_SMALL: u64 = 256
@@ -340,7 +343,7 @@ struct Rt {
     jobs: Slab<Job>,
     ups: Slab<Up>,
     listeners: Vec<Listener>,
-    /// Buffers of `READ_SIZE` and more, and of `RELAY_SIZE` and more.
+    /// Buffers of `BUF_SIZE`, and those that are larger or have grown.
     small: Spare<std.bytes.Bytes>,
     large: Spare<std.bytes.Bytes>,
     spare_jobs: Spare<Job>,

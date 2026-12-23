@@ -336,8 +336,8 @@ fn Rt.lend(mut r: Rt, mut s: Sock) {
 /// through large buffers, once the small ones are used up.
 fn Rt.lend_body(mut r: Rt, mut s: Sock, left: Option<u64>) {
     if left is .Some(n) && n <= READ_SIZE { r.lend(mut s); return }
-    if s.rx.len() == 0 && s.rx.cap() < RELAY_SIZE { r.spare_buf(std.mem.replace(mut s.rx, r.large_buf())) }
-    if s.sec.on && s.sec.raw.len() == 0 && s.sec.raw.cap() < RELAY_SIZE { r.spare_buf(std.mem.replace(mut s.sec.raw, r.large_buf())) }
+    if s.rx.len() == 0 && s.rx.cap() <= BUF_SIZE { r.spare_buf(std.mem.replace(mut s.rx, r.large_buf())) }
+    if s.sec.on && s.sec.raw.len() == 0 && s.sec.raw.cap() <= BUF_SIZE { r.spare_buf(std.mem.replace(mut s.sec.raw, r.large_buf())) }
     r.lend(mut s)
 }
 
