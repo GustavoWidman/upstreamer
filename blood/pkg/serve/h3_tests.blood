@@ -176,8 +176,9 @@ fn World.h3_round(mut w: World, mut p: H3Peer) -> bool needs { sys.Os, std.sys.C
         if p.passed {
             // The listener is named by the address of its configuration, whose port is 0 here.
             let listener = w.k.rt.h3.socks[0].local
-            if w.k.gens[w.k.rt.cur.to_u64()] is .Some(g) {
-                if g.tls.steer is .Some(s) { assert s.pass(0, listener, p.local, p.to, t.ecn, p.out.view_range(0, t.len)) }
+            assert w.k.has_gen(w.k.rt.cur)
+            if w.k.gens[w.k.rt.cur.to_u64()][0].tls.steer is .Some(s) {
+                assert s.pass(0, listener, p.local, p.to, t.ecn, p.out.view_range(0, t.len))
             }
         } else {
             let _ = try { p.udp[0].send(t.to.socket(), p.local.ip(), t.ecn, p.out.view_range(0, t.len), t.len)? } catch { _ => 0 }
