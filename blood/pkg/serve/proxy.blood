@@ -164,7 +164,7 @@ fn proxy_begin(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, step: route.Ste
         return
     }
     j.attempts.start(j.px.to)
-    obs_upstream_started(mut j, r.now_ns)
+    obs_upstream_started(mut j)
     j.hash = .None
     if j.px.to is .Pool(p) {
         if g.plan.pools[p.to_u64()].balance is .Hash(key) { j.hash = route.key_hash(key, mut j.x, route.FIXED_SEED) }
@@ -188,6 +188,7 @@ fn proxy_attempt(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.O
             },
             .NoOrigin { retry_after } => {
                 j.x.refused = .Some(exchange.Refused { by: .NoOrigin, retry_after })
+                obs_no_origin(mut j)
                 answer_error(mut r, mut g, mut c, mut j, 503)
                 return
             },
@@ -198,7 +199,6 @@ fn proxy_attempt(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.O
             r.pools.began(j.slot)
             j.counted = true
         }
-        j.x.upstream = exchange.Upstream { status: 0, started: r.now_ns, answered: 0 }
         obs_attempt(mut g, mut j, o, j.attempts.is_pool())
         if proxy_connect(mut r, g.plan.origins[o.to_u64()], mut j, true) { return }
         // The dial failed at once.
@@ -216,8 +216,8 @@ fn proxy_settle(mut r: Rt, mut g: Gen, mut j: Job, ended: upstream.Ended) -> boo
     let settled = j.attempts.settle(g.table, mut r.pools, o, ended, replay, r.health_s())
     if settled.again || ended is .Failed(_) { j.uncount(mut r.pools) }
     match ended {
-        .Answered(status) => obs_answered(mut g, mut j, status, settled.again, r.now_ns),
-        .Failed(f) => obs_failed(mut g, mut j, f, settled.again, r.now_ns),
+        .Answered(status) => obs_answered(mut g, mut j, status, settled.again),
+        .Failed(f) => obs_failed(mut g, mut j, f, settled.again),
     }
     settled.again
 }
@@ -563,8 +563,6 @@ fn pump_head(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up) needs 
 /// The origin answered with a final head.
 fn got_head(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up, h: h1.Head) needs { sys.Os } {
     let status = j.resp.status
-    j.x.upstream.status = status
-    j.x.upstream.answered = r.now_ns
     u.deadline = 0
     u.header_deadline = 0
     u.watching = false
@@ -651,11 +649,13 @@ fn h1_response_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up, head: [u8])
                     if first { c.s.tx.push_bytes(head) }
                     let n = try { u.body.scan(u.s.rx)? } catch { _ => { bad = true; 0 } }
                     if n > 0 {
+                        let before = c.s.tx.len()
                         h1.write_chunk_head(mut c.s.tx, n)
                         c.s.tx.push_bytes(u.s.rx.view_range(0, n))
                         c.s.tx.push_str(h1.CHUNK_END)
                         u.s.rx.consume(n)
-                        j.sent += n
+                        // The body counts as framed on the wire.
+                        j.sent += c.s.tx.len() - before
                     }
                     c.s.flush()
                 },
@@ -682,7 +682,7 @@ fn h1_response_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up, head: [u8])
             if u.pending > 0 { return }
         }
         if u.body.is_done() {
-            if j.rewrite is .Chunk { c.s.send2(h1.LAST_CHUNK, "") }
+            if j.rewrite is .Chunk { h1_last_chunk(mut c, mut j) }
             finish_response(mut r, mut c, mut j, mut u)
             return
         }
@@ -700,7 +700,7 @@ fn h1_response_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up, head: [u8])
             }
             // A body that ends with the connection is whole; any other is cut short.
             if u.body.ends_at_close() {
-                if j.rewrite is .Chunk { c.s.send2(h1.LAST_CHUNK, "") }
+                if j.rewrite is .Chunk { h1_last_chunk(mut c, mut j) }
                 finish_response(mut r, mut c, mut j, mut u)
             } else {
                 break_response(mut r, mut c, mut j, mut u)
@@ -710,6 +710,12 @@ fn h1_response_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up, head: [u8])
         reads += 1
     }
     if c.s.dead { break_response(mut r, mut c, mut j, mut u) }
+}
+
+/// Ends a body whose chunks are made here.
+fn h1_last_chunk(mut c: Client, mut j: Job) needs { sys.Os } {
+    c.s.send2(h1.LAST_CHUNK, "")
+    j.sent += h1.LAST_CHUNK.len()
 }
 
 /// Answers the upgrade and turns both connections into a tunnel.

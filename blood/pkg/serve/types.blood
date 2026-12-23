@@ -279,6 +279,7 @@ struct Rt {
     cores: u16,
     probing: Probing,
     h3: H3Rt,
+    obs: ObsRt,
     /// Listeners of connections that closed since the accounting last took them.
     closed: Vec<plan.ListenerKey>,
     timers: Timers,

@@ -13,7 +13,7 @@ fn Rt.new(index: u16, cores: u16, move poll: sys.Poller) -> Rt {
     }
     Rt {
         index, poll: move poll, now_ns: a, now_s: 0, date: std.bytes.Bytes.with_capacity(32), next_tick: 0,
-        ticked: false, seed: b, cores, probing: Probing.new(index, cores, b), h3: H3Rt.new(), closed: [], pools: upstream.Pools.new(), closing: [], asks: [],
+        ticked: false, seed: b, cores, probing: Probing.new(index, cores, b), h3: H3Rt.new(), obs: ObsRt.new(), closed: [], pools: upstream.Pools.new(), closing: [], asks: [],
         timers: Timers.new(), ready: [], ready_spare: [],
         clients: Slab.new(), jobs: Slab.new(), ups: Slab.new(), listeners: [],
         spare_bufs: [], spare_jobs: [], out: std.bytes.Bytes.with_capacity(4096),
@@ -29,7 +29,9 @@ fn Rt.clock(mut r: Rt) needs { std.sys.Clock } {
     r.ticked = r.now_ns >= r.next_tick
     if r.ticked {
         r.next_tick = r.now_ns + TICK_NS
-        let s = std.time.wall_ns() / 1_000_000_000
+        let wall = std.time.wall_ns()
+        r.obs.set_clock(if wall > 0 { wall.to_u64() } else { 0 }, r.now_ns)
+        let s = wall / 1_000_000_000
         if s != r.now_s || r.date.len() == 0 {
             r.now_s = s
             r.date.clear()
@@ -333,23 +335,22 @@ fn turn(mut k: Core, inbox: Mailbox, reports: std.sync.Channel<FromCore>, questi
         for i in 0..k.gens.len() {
             match move k.take_gen(i.to_u32()) {
                 .Some(g) => {
-                    g.obs.tick(k.rt.now_ns)
+                    g.obs.tick(k.rt.index, k.rt.now_ns)
                     k.put_gen(i.to_u32(), move g)
                 },
                 .None => {},
             }
         }
     }
-    if k.rt.closed.len() > 0 {
+    if k.rt.closed.len() > 0 || k.rt.obs.conns.len() > 0 {
         let cur = k.rt.cur
         match move k.take_gen(cur) {
             .Some(g) => {
-                for key in k.rt.closed { g.obs.closed(key) }
+                g.obs.connections(mut k.rt.obs.conns, mut k.rt.closed)
                 k.put_gen(cur, move g)
             },
             .None => {},
         }
-        k.rt.closed.clear()
     }
     while k.rt.retired.len() > 0 {
         let slot = k.rt.retired.pop() ?? NONE

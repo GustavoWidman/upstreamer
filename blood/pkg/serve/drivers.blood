@@ -60,7 +60,10 @@ fn client_abort(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {
     match c.kind {
         .H1 => {
             // Broken chunk framing is answered before the close; a client that left gets nothing.
-            if !j.head_sent && c.body_bad { h1_bare(mut r, mut c, 400) } else { c.s.dead = true }
+            if !j.head_sent && c.body_bad {
+                j.obs.unanswered = 400
+                h1_bare(mut r, mut c, 400)
+            } else { c.s.dead = true }
         },
         .H2 => h2_abort(mut r, mut c, mut j),
         .H3 => h3_abort(mut r, mut c, mut j),

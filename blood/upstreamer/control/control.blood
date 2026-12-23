@@ -351,8 +351,11 @@ priv fn Live.release(move l: Live) needs { sys.Os } {
 }
 
 /// One core's share of the generation.
-priv fn Live.share(l: Live) -> serve.Generation {
-    serve.Generation.new(l.plan.clone()).with_limits(l.limits.share()).with_upstreams(l.origins.share())
+priv fn Live.share(l: Live) -> serve.Generation needs { sys.Os } {
+    serve.Generation.new(l.plan.clone())
+        .with_limits(l.limits.share())
+        .with_upstreams(l.origins.share())
+        .with_observe(observe.Local.new(l.hub, l.files, l.plan))
 }
 
 priv fn Live.status(l: Live) -> str { "serving generation ${l.plan.generation}" }

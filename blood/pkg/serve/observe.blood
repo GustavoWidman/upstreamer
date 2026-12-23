@@ -3,64 +3,223 @@ namespace serve
 // The accounting of requests: the metrics, the access logs and the `metrics` step. The core
 // calls what is here at fixed points; nothing here is called from another package but
 // `Generation.with_observe`.
+//
+// A request is observed when its site logs or its plan collects metrics. Its times are read from
+// the clock when they are noted and not taken from the turn: a request often begins and ends in
+// one turn of the loop.
 
-/// A generation's accounting on its core. Absent for a generation made without one.
-linear struct GenObs { local: Option<observe.Local> }
+/// A generation's accounting on its core: one `observe.Local`, or none for a generation made
+/// without. A list and not an `Option`, so that it is changed in place.
+linear struct GenObs { locals: Vec<observe.Local> }
 
-fn GenObs.none() -> GenObs { GenObs { local: .None } }
+fn GenObs.none() -> GenObs { GenObs { locals: Vec.new_linear() } }
 
 /// Gives the generation its core's accounting, a `observe.Local.new` of the process's hub and
 /// the generation's log files.
 pub fn Generation.with_observe(move g: Generation, move l: observe.Local) -> Generation needs { sys.Os } {
     let Generation { plan, limits, up, obs, tls } = move g
     GenObs.release(move obs, now_ns())
-    Generation { plan: move plan, limits: move limits, up: move up, obs: GenObs { local: .Some(move l) }, tls: move tls }
+    let locals: Vec<observe.Local> = Vec.new_linear()
+    locals.push_linear(move l)
+    Generation { plan: move plan, limits: move limits, up: move up, obs: GenObs { locals: move locals }, tls: move tls }
 }
 
 /// With the generation: nothing counted is lost.
 fn GenObs.release(move o: GenObs, now_ns: u64) needs { sys.Os } {
-    let GenObs { local } = move o
-    match move local { .Some(l) => observe.Local.release(move l, now_ns), .None => {} }
+    let GenObs { locals } = move o
+    Vec.drain_with(move locals) { move l => observe.Local.release(move l, now_ns) }
 }
 
-/// Once a second, for every generation the core still holds.
-fn GenObs.tick(mut o: GenObs, now_ns: u64) needs { sys.Os } {}
+/// Once a second, for every generation the core still holds: its counts go to the hub and its
+/// lines to their files.
+fn GenObs.tick(mut o: GenObs, core: u16, now_ns: u64) needs { sys.Os } {
+    if o.locals.len() == 0 { return }
+    let dropped = o.locals[0].tick(now_ns)
+    if dropped > 0 { observe.log.warn("core $core: $dropped access log lines dropped") }
+}
 
 /// The core adopted the next generation: no request starts under this one any more.
-fn GenObs.supersede(mut o: GenObs) needs { sys.Os } {}
+fn GenObs.supersede(mut o: GenObs) needs { sys.Os } {
+    if o.locals.len() > 0 { o.locals[0].supersede() }
+}
 
-/// A connection of `listener` closed. Called on the current generation's.
-fn GenObs.closed(mut o: GenObs, listener: plan.ListenerKey) {}
+/// What happened to a connection of a listener.
+@derive(Copy, Eq)
+enum ConnEvent { Accepted, HandshakeDone, HandshakeFailed }
+
+@derive(Copy)
+struct ConnNote { listener: plan.ListenerKey, event: ConnEvent }
+
+/// What the accounting keeps for the whole core.
+struct ObsRt {
+    /// Not counted yet. With `Rt.closed` they go to the current generation once a turn, and
+    /// before a scrape.
+    conns: Vec<ConnNote>,
+    /// Unix nanoseconds at the monotonic clock's zero, modulo 2^64. Read again every second, so
+    /// that lines follow a clock that is set.
+    epoch_ns: u64,
+}
+
+fn ObsRt.new() -> ObsRt { ObsRt { conns: [], epoch_ns: 0 } }
+
+/// Takes a reading of both clocks.
+fn ObsRt.set_clock(mut o: ObsRt, wall_ns: u64, now_ns: u64) { o.epoch_ns = wall_ns.wrapping_sub(now_ns) }
+
+/// Unix milliseconds at a reading of the monotonic clock.
+fn ObsRt.unix_ms(o: ObsRt, now_ns: u64) -> u64 { o.epoch_ns.wrapping_add(now_ns) / 1_000_000 }
 
 /// A connection of `listener` was accepted. Called with the current generation.
-fn obs_accepted(mut r: Rt, g: Gen, listener: plan.ListenerKey) {}
+fn obs_accepted(mut r: Rt, _g: Gen, listener: plan.ListenerKey) {
+    r.obs.conns.push(ConnNote { listener, event: .Accepted })
+}
+
+/// A client's TLS handshake over TCP ended, completed or not: once per connection.
+fn obs_handshake(mut r: Rt, listener: plan.ListenerKey, ok: bool) {
+    r.obs.conns.push(ConnNote { listener, event: if ok { .HandshakeDone } else { .HandshakeFailed } })
+}
+
+/// Counts what the core noted about connections in the accounting of the current generation.
+fn GenObs.connections(mut o: GenObs, mut conns: Vec<ConnNote>, mut closed: Vec<plan.ListenerKey>) {
+    if o.locals.len() > 0 {
+        for c in conns {
+            match c.event {
+                .Accepted => o.locals[0].accepted(c.listener),
+                .HandshakeDone => o.locals[0].handshake(c.listener, true),
+                .HandshakeFailed => o.locals[0].handshake(c.listener, false),
+            }
+        }
+        for key in closed { o.locals[0].closed(key) }
+    }
+    conns.clear()
+    closed.clear()
+}
 
 /// What a job keeps for its record.
-struct JobObs {}
+@derive(Copy)
+struct JobObs {
+    /// Absent for a request that is not observed: its head never came whole, no site took its
+    /// host, or its site neither logs nor counts.
+    started: Option<observe.Started>,
+    /// The origin the request counts as in flight to.
+    in_flight: Option<u16>,
+    /// The status of a request whose response head was not written. An HTTP/1.1 client that
+    /// left while its request was forwarded is a 502, as the failure of the attempt.
+    unanswered: u16,
+}
 
-fn JobObs.new() -> JobObs { JobObs {} }
+fn JobObs.new() -> JobObs { JobObs { started: .None, in_flight: .None, unanswered: 502 } }
 
 /// The request has its site (`j.x.site`) and its client address, and nothing has rewritten it.
-fn obs_start(mut g: Gen, mut j: Job, now_ns: u64) {}
+fn obs_start(mut g: Gen, mut j: Job) {
+    let site = j.x.site ?? return
+    let o = g.plan.sites[site.to_u64()].observe ?? return
+    g.obs.start(o, mut j.x, mut j.obs)
+}
 
-/// The request is about to be proxied: before its first attempt.
-fn obs_upstream_started(mut j: Job, now_ns: u64) {}
+fn GenObs.start(mut g: GenObs, o: plan.Observe, mut x: exchange.Exchange, mut j: JobObs) {
+    if g.locals.len() > 0 { j.started = .Some(observe.start(mut g.locals[0], o, mut x, now_ns())) }
+}
+
+/// The request is about to be proxied: before its first attempt. An error route that proxies
+/// starts over.
+fn obs_upstream_started(mut j: Job) {
+    if j.obs.started is .Some(_) { observe.upstream_started(mut j.x, now_ns()) }
+}
 
 /// An attempt on `origin` starts; `pool` when the step's target is a pool.
-fn obs_attempt(mut g: Gen, mut j: Job, origin: u16, pool: bool) {}
+fn obs_attempt(mut g: Gen, mut j: Job, origin: u16, pool: bool) {
+    if pool { g.obs.began(mut j.obs, origin) }
+}
+
+fn GenObs.began(mut g: GenObs, mut j: JobObs, origin: u16) {
+    g.settled(mut j)
+    if g.locals.len() == 0 { return }
+    g.locals[0].began(origin)
+    j.in_flight = .Some(origin)
+}
+
+/// The request is not in flight any more, if it was.
+fn GenObs.settled(mut g: GenObs, mut j: JobObs) {
+    let origin = j.in_flight ?? return
+    j.in_flight = .None
+    if g.locals.len() > 0 { g.locals[0].ended(origin) }
+}
+
+/// The attempt moves to another origin, if one is left.
+fn GenObs.moved(mut g: GenObs, mut j: JobObs, origin: Option<u16>) {
+    g.settled(mut j)
+    if g.locals.len() > 0 { g.locals[0].retried(origin ?? plan.NONE) }
+}
 
 /// The attempt's origin answered with a head of `status`. With `again` the response is
 /// dropped and another origin is tried.
-fn obs_answered(mut g: Gen, mut j: Job, status: u16, again: bool, now_ns: u64) {}
+fn obs_answered(mut g: Gen, mut j: Job, status: u16, again: bool) {
+    if j.obs.started is .Some(_) { observe.upstream_answered(mut j.x, status, now_ns()) }
+    if again { g.obs.moved(mut j.obs, j.x.origin) }
+}
 
 /// The attempt failed. With `again` another follows; without, the failure's status is answered.
-fn obs_failed(mut g: Gen, mut j: Job, f: upstream.Failure, again: bool, now_ns: u64) {}
+fn obs_failed(mut g: Gen, mut j: Job, f: upstream.Failure, again: bool) {
+    if j.obs.started is .Some(_) { observe.upstream_failed(mut j.x, cause(f), now_ns()) }
+    if again { g.obs.moved(mut j.obs, j.x.origin) } else { g.obs.settled(mut j.obs) }
+}
+
+/// No origin is left for the request, or none could be picked. It counts as a failure to
+/// connect of the origin tried last, if there was one.
+fn obs_no_origin(mut j: Job) {
+    if j.obs.started is .Some(_) { observe.upstream_failed(mut j.x, .Connect, now_ns()) }
+}
+
+/// A 103 of the attempt's origin was not passed on, by a step that passes them on.
+fn obs_hint_dropped(mut g: Gen, j: Job) {
+    if g.obs.locals.len() > 0 { g.obs.locals[0].hint_dropped(j.x.origin ?? plan.NONE) }
+}
+
+fn cause(f: upstream.Failure) -> observe.Cause {
+    match f {
+        .Dial => .Connect,
+        .DialTimeout | .HeaderTimeout => .Timeout,
+        .Tls => .Tls,
+        .Reset | .BadResponse | .ClientGone => .Reset,
+    }
+}
 
 /// The job's response or tunnel ended, or its client is gone: once per job, under the
 /// generation it started with. The status is `j.resp.status` when `j.head_sent`, and
-/// `j.sent` counts the body bytes that went to the client.
-fn obs_finish(mut r: Rt, mut g: Gen, mut j: Job) needs { sys.Os } {}
+/// `j.sent` counts the body bytes that went to the client. A stream of HTTP/2 or HTTP/3 that
+/// ended before its response head leaves no record.
+fn obs_finish(mut r: Rt, mut g: Gen, mut j: Job) needs { sys.Os } {
+    g.obs.settled(mut j.obs)
+    let status = if j.head_sent { j.resp.status } else if j.x.conn.proto is .H1 { j.obs.unanswered } else { return }
+    let now = now_ns()
+    g.obs.finish(mut j.obs, j.x, status, j.sent, now, r.obs.unix_ms(now))
+}
+
+fn GenObs.finish(mut g: GenObs, mut j: JobObs, x: exchange.Exchange, status: u16, sent: u64, now_ns: u64, unix_ms: u64) needs { sys.Os } {
+    let started = j.started ?? return
+    j.started = .None
+    if g.locals.len() > 0 { observe.finish(mut g.locals[0], started, x, status, sent, now_ns, unix_ms) }
+}
 
 /// Answers a `metrics` step: the head in `j.resp` and the body as `j.source`, a `Text` span of
 /// `j.x.arena`. 0, or the status the error routes are to answer.
-fn answer_metrics(mut r: Rt, mut g: Gen, mut j: Job) -> u16 needs { sys.Os } { 404 }
+fn answer_metrics(mut r: Rt, mut g: Gen, mut j: Job) -> u16 needs { sys.Os } {
+    if g.obs.locals.len() == 0 { return 404 }
+    g.obs.connections(mut r.obs.conns, mut r.closed)
+    let at = j.x.arena.len()
+    render(mut g.obs, g.table, g.limits, now_ns(), r.health_s(), mut j.x.arena)
+    j.resp.clear(200)
+    j.resp.fields.append_known(.ContentType, observe.CONTENT_TYPE)
+    j.source = .Text(exchange.text_since(j.x.arena, at))
+    0
+}
+
+fn render(mut o: GenObs, table: upstream.Table, limits: limit.Tables, now_ns: u64, now_s: u32, mut out: std.bytes.Bytes) needs { sys.Os } {
+    let process = observe.Process.read()
+    observe.render(
+        mut o.locals[0], now_ns, process,
+        |origin: u16| -> bool { table.up.eligible(origin, now_s) },
+        |t: u16| -> u64 { limits.evictions(t) },
+        mut out,
+    )
+}

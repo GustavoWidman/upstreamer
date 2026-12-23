@@ -21,7 +21,7 @@ fn handle(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
     }
     j.x.site = .Some(site)
     if g.plan.trust is .Some(trust) { route.client_address(trust, mut j.x) }
-    obs_start(mut g, mut j, r.now_ns)
+    obs_start(mut g, mut j)
     let outcome = route_run(g.plan, site, mut j.x, mut r.fx, mut r.catalog, g.limits, r.now_ns)
     j.from_files = outcome is .Files { .. }
     answer(mut r, mut g, mut c, mut j, outcome)
