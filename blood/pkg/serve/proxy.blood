@@ -563,6 +563,9 @@ fn proxy_pump(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up) needs
         return
     }
     if u.phase is .Body {
+        // An origin may answer while it still reads. The rest of an HTTP/1.1 client's body is not
+        // passed on; a stream's body goes on beside the response.
+        if !(c.kind is .H1) { request_body(mut r, mut c, mut j, mut u) }
         response_body(mut r, mut c, mut j, mut u, "")
         return
     }

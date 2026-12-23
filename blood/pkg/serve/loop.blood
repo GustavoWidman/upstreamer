@@ -367,7 +367,9 @@ fn turn(mut k: Core, inbox: Mailbox, reports: std.sync.Channel<FromCore>, questi
         batch.clear()
         k.rt.ready_spare = move batch
     }
-    while true {
+    // At most as many as there are now: one that a handler arms for this very moment waits for the
+    // next turn, after the sockets and the mailbox.
+    for _i in 0..k.rt.timers.heap.len() {
         let d = k.rt.timers.pop_due(k.rt.now_ns) ?? break
         let i = token_index(d.token).to_u64()
         if token_kind(d.token) == KIND_CLIENT {

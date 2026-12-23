@@ -327,6 +327,81 @@ test "a request body without a length reaches the origin in chunks" {
     }
 }
 
+test "a request body goes on after the origin has begun to answer, however long it pauses" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("'timeouts':{'keepAlive':'1s'},", "[{'proxy':'${url(o)}'}]")?
+        let c = w.h2()
+        let q = std.bytes.Bytes.new()
+        h2_ask(mut q, 1, "POST", "/both", false)
+        h2_frame(mut q, FRAME_DATA, 0, 1, "first")
+        w.h2_send(mut c, q)
+        let up = w.accepted(o)
+        assert w.until(mut up, "5\r\nfirst\r\n")
+        w.send(mut up, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n")
+        w.h2_settle(mut c)
+        assert c.body(1) == "one" && !c.ended(1)
+        // Longer than the keep-alive, in which neither side says anything.
+        for _i in 0..4 {
+            w.pass(400)
+            w.h2_settle(mut c)
+        }
+        assert w.k.rt.jobs.live == 1 && !c.ended(1)
+        q.clear()
+        h2_frame(mut q, FRAME_DATA, 0, 1, "second")
+        w.h2_send(mut c, q)
+        assert w.until(mut up, "6\r\nsecond\r\n")
+        q.clear()
+        h2_frame(mut q, FRAME_DATA, 1, 1, "last")
+        w.h2_send(mut c, q)
+        assert w.until(mut up, "4\r\nlast\r\n0\r\n\r\n")
+        w.send(mut up, "3\r\ntwo\r\n0\r\n\r\n")
+        assert w.h2_until_ended(mut c, 1)
+        assert c.status(1) == 0x88 && c.body(1) == "onetwo" && c.count(FRAME_RST, 1) == 0
+        assert w.k.rt.jobs.live == 0
+        c.close()
+        assert w.until_quiet()
+        up.close()
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "a client that stops in its request body is answered, also one that takes the answer late" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("'timeouts':{'keepAlive':'1s'},", "[{'proxy':'${url(o)}'}],'errors':[{'routes':[{'respond':{'body':'try later'}}]}]")?
+        let c = w.h2()
+        // SETTINGS_INITIAL_WINDOW_SIZE 0: no byte of a response's body may go out.
+        let q = std.bytes.Bytes.new()
+        h2_frame(mut q, FRAME_SETTINGS, 0, 0, [0u8, 4, 0, 0, 0, 0])
+        h2_ask(mut q, 1, "POST", "/", false)
+        h2_frame(mut q, FRAME_DATA, 0, 1, "half")
+        w.h2_send(mut c, q)
+        let up = w.accepted(o)
+        assert w.until(mut up, "4\r\nhalf\r\n")
+        w.pass(1100)
+        w.h2_settle(mut c)
+        assert c.count(FRAME_HEADERS, 1) == 1 && c.status(1) != 0x88
+        assert w.until_over(mut up) && c.data(1).len() == 0 && !c.ended(1)
+        // The core goes on serving while the answer waits for the client.
+        q.clear()
+        h2_ask(mut q, 3, "GET", "/next", true)
+        w.h2_send(mut c, q)
+        let next = w.accepted(o)
+        assert w.until(mut next, "\r\n\r\n") && next.has("GET /next ")
+        q.clear()
+        h2_number(mut q, FRAME_WINDOW, 1, 100)
+        w.h2_send(mut c, q)
+        assert w.h2_until_ended(mut c, 1) && c.body(1) == "try later"
+        c.close()
+        assert w.until_quiet()
+        for p in [up.fd, next.fd] { sys.close(p) }
+        sys.close(o)
+        w.end()
+    }
+}
+
 test "a client that sends what is not HTTP/2 is told why and its connection ends" {
     provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
         let w = World.new("", "[{'respond':{'body':'here'}}]")?

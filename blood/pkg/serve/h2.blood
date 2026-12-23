@@ -307,11 +307,7 @@ fn h2_keep(mut r: Rt, mut c: Client, ji: u32, move j: Job) needs { sys.Os } {
         r.free_job(ji, move j)
         return
     }
-    let at = ji.to_u64()
-    if j.idle != 0 && (r.jobs.armed[at] <= r.now_ns || j.idle < r.jobs.armed[at]) {
-        r.jobs.armed[at] = j.idle
-        r.timers.push(j.idle, token(KIND_JOB, r.jobs.gens[at], ji))
-    }
+    arm_body(mut r, ji, mut j)
     r.jobs.put(ji, move j)
 }
 

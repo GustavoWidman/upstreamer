@@ -291,7 +291,8 @@ fn chunk_line(mut b: std.bytes.Bytes, n: u64) -> u64 {
 /// Passes what the client has sent of the request body on to the origin, in the framing of
 /// `j.req_framing`. The body is taken from the engine, which opens the client's window again,
 /// only while the origin's socket has taken what was read before. A client that sends nothing
-/// of its body for the keep-alive timeout is gone.
+/// of its body for the keep-alive timeout is gone, until the origin begins to answer: from then
+/// on the response has the connection's own deadlines, and the body may take its time.
 fn stream_request_body<E: Mux>(mut r: Rt, mut e: E, mut j: Job, mut u: Up) needs { sys.Os } {
     if j.req_done { return }
     let chunked = j.req_framing is .Chunked
@@ -308,6 +309,8 @@ fn stream_request_body<E: Mux>(mut r: Rt, mut e: E, mut j: Job, mut u: Up) needs
                 if chunked { u.s.send2(h1.LAST_CHUNK, "") }
                 j.req_done = true
                 j.idle = 0
+            } else if !(u.phase is .Head) {
+                j.idle = 0
             } else if j.idle == 0 {
                 j.idle = r.now_ns + ms(r.server.keep_alive)
             } else if j.idle <= r.now_ns {
@@ -316,7 +319,7 @@ fn stream_request_body<E: Mux>(mut r: Rt, mut e: E, mut j: Job, mut u: Up) needs
             return
         }
         j.body_read = true
-        j.idle = r.now_ns + ms(r.server.keep_alive)
+        j.idle = if u.phase is .Head { r.now_ns + ms(r.server.keep_alive) } else { 0 }
         if chunked {
             let from = chunk_line(mut b, n)
             b.push_str(h1.CHUNK_END)
@@ -325,6 +328,19 @@ fn stream_request_body<E: Mux>(mut r: Rt, mut e: E, mut j: Job, mut u: Up) needs
             u.s.send2(b, "")
         }
         r.out = move b
+    }
+}
+
+/// Arms the deadline of a job's request body, before the job goes back to its slot. The step that
+/// just ran has seen a deadline that has passed, so it is given up: armed again it would be due at
+/// once, and the core would run the job for ever.
+fn arm_body(mut r: Rt, ji: u32, mut j: Job) {
+    if j.idle == 0 { return }
+    if j.idle <= r.now_ns { j.idle = 0; return }
+    let at = ji.to_u64()
+    if r.jobs.armed[at] <= r.now_ns || j.idle < r.jobs.armed[at] {
+        r.jobs.armed[at] = j.idle
+        r.timers.push(j.idle, token(KIND_JOB, r.jobs.gens[at], ji))
     }
 }
 
