@@ -1,0 +1,150 @@
+namespace tls13
+
+/// HandshakeType (RFC 8446 §4).
+priv const HS_CLIENT_HELLO: u8 = 1
+priv const HS_SERVER_HELLO: u8 = 2
+priv const HS_NEW_SESSION_TICKET: u8 = 4
+priv const HS_END_OF_EARLY_DATA: u8 = 5
+priv const HS_ENCRYPTED_EXTENSIONS: u8 = 8
+priv const HS_CERTIFICATE: u8 = 11
+priv const HS_CERTIFICATE_REQUEST: u8 = 13
+priv const HS_CERTIFICATE_VERIFY: u8 = 15
+priv const HS_FINISHED: u8 = 20
+priv const HS_KEY_UPDATE: u8 = 24
+/// The synthetic message that stands for the first ClientHello after a HelloRetryRequest (§4.4.1).
+priv const HS_MESSAGE_HASH: u8 = 254
+
+priv const LEGACY_VERSION: u16 = 0x0303
+priv const TLS13: u16 = 0x0304
+
+/// ExtensionType (§4.2).
+priv const EXT_SERVER_NAME: u16 = 0
+priv const EXT_SUPPORTED_GROUPS: u16 = 10
+priv const EXT_SIGNATURE_ALGORITHMS: u16 = 13
+priv const EXT_ALPN: u16 = 16
+priv const EXT_PRE_SHARED_KEY: u16 = 41
+priv const EXT_EARLY_DATA: u16 = 42
+priv const EXT_SUPPORTED_VERSIONS: u16 = 43
+priv const EXT_COOKIE: u16 = 44
+priv const EXT_PSK_MODES: u16 = 45
+priv const EXT_KEY_SHARE: u16 = 51
+
+/// ServerHello.random of a HelloRetryRequest (§4.1.3): SHA-256 of "HelloRetryRequest".
+priv const RETRY_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+]
+
+/// The longest handshake message taken. The largest real one is a Certificate.
+priv const MESSAGE_MAX: u64 = 65536
+
+priv fn alert(code: u8) -> Alert { Alert { code } }
+
+/// A cursor over the bytes `at..end` of a buffer, `end` never past the buffer's length. A read
+/// that would pass `end` is `decode_error`, so no length from the peer indexes before it is
+/// checked.
+@derive(Copy)
+priv struct Rd { priv at: u64, priv end: u64 }
+
+priv fn rd_over(src: [u8], from: u64) -> Rd requires from <= src.len { Rd { at: from, end: src.len } }
+
+priv fn rd_left(r: Rd) -> u64 { r.end - r.at }
+
+priv fn rd_take(mut r: Rd, n: u64) -> u64 fails { Alert } {
+    if r.end - r.at < n { fail alert(DECODE_ERROR) }
+    let at: u64 = r.at
+    r.at = at + n
+    at
+}
+
+priv fn rd_u8(mut r: Rd, src: [u8]) -> u8 fails { Alert } {
+    let at: u64 = rd_take(mut r, 1)?
+    src[at]
+}
+
+priv fn rd_u16(mut r: Rd, src: [u8]) -> u16 fails { Alert } {
+    let at: u64 = rd_take(mut r, 2)?
+    std.bytes.load_u16_be(src, at)
+}
+
+priv fn rd_u32(mut r: Rd, src: [u8]) -> u32 fails { Alert } {
+    let at: u64 = rd_take(mut r, 4)?
+    std.bytes.load_u32_be(src, at)
+}
+
+/// Takes a vector led by its length in `width` bytes (§3.4) and answers a cursor over it.
+priv fn rd_vec(mut r: Rd, src: [u8], width: u64) -> Rd fails { Alert } requires width >= 1 && width <= 3 {
+    let at: u64 = rd_take(mut r, width)?
+    let n: u64 = 0
+    for i in 0..width { n = (n << 8) | src[at + i].to_u64() }
+    let start: u64 = rd_take(mut r, n)?
+    Rd { at: start, end: start + n }
+}
+
+priv fn rd_done(r: Rd) fails { Alert } {
+    if r.at != r.end { fail alert(DECODE_ERROR) }
+}
+
+/// Reserves a `width`-byte length at the end of `out` and answers where the counted bytes start.
+priv fn open_len(mut out: std.bytes.Bytes, width: u64) -> u64 {
+    for _ in 0..width { out.push_byte(0) }
+    out.len()
+}
+
+/// Writes the count of bytes appended since `open_len` answered `body` into the `width` bytes
+/// before it.
+priv fn close_len(mut out: std.bytes.Bytes, body: u64, width: u64)
+    requires width >= 1 && width <= 3 && body >= width && body <= out.len() && (out.len() - body) >> (8 * width) == 0 {
+    let n: u64 = out.len() - body
+    for i in 0..width { out.set(body - 1 - i, ((n >> (8 * i)) & 0xff).to_u8()) }
+}
+
+priv fn open_ext(mut out: std.bytes.Bytes, ty: u16) -> u64 {
+    out.push_u16_be(ty)
+    open_len(mut out, 2)
+}
+
+/// Starts a handshake message and answers where its body starts.
+priv fn open_message(mut out: std.bytes.Bytes, ty: u8) -> u64 {
+    out.push_byte(ty)
+    open_len(mut out, 3)
+}
+
+/// The set of extension types one block has shown. A type that comes twice is
+/// `illegal_parameter` (§4.2), whether it is known or not.
+struct Seen { priv small: [u16; 24], priv count: u64 }
+
+fn Seen.new() -> Seen { Seen { small: [0; 24], count: 0 } }
+
+/// Notes `ty`. A block with more distinct types than any real hello carries is refused.
+fn Seen.note(mut s: Seen, ty: u16) fails { Alert } {
+    for i in 0..s.count {
+        if s.small[i] == ty { fail alert(ILLEGAL_PARAMETER) }
+    }
+    if s.count == 24 { fail alert(DECODE_ERROR) }
+    s.small[s.count] = ty
+    s.count = s.count + 1
+}
+
+/// The length, header included, of the handshake message at the front of `inbox`, or `None`
+/// until all of it is there. A message over `MESSAGE_MAX` is refused from its header.
+priv fn message_ready(inbox: [u8]) -> Option<u64> fails { Alert } {
+    if inbox.len < 4 { return .None }
+    let len: u64 = std.bytes.load_u24_be(inbox, 1).to_u64()
+    if len > MESSAGE_MAX { fail alert(if inbox[0] == HS_CERTIFICATE { BAD_CERTIFICATE } else { DECODE_ERROR }) }
+    if inbox.len < 4 + len { .None } else { .Some(4 + len) }
+}
+
+/// Whether the wire protocol list `list` (names led by their length) holds `name`.
+priv fn alpn_has(list: [u8], name: [u8]) -> bool {
+    let at: u64 = 0
+    while at < list.len {
+        let n: u64 = list[at].to_u64()
+        if list.len - at - 1 < n { return false }
+        if std.bytes.eq(list[at + 1..at + 1 + n], name) { return true }
+        at = at + 1 + n
+    }
+    false
+}
+
+priv fn zero(mut b: [u8]) { std.mem.volatile_zero(mut b) }

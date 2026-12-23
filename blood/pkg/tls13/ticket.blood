@@ -1,0 +1,53 @@
+namespace tls13
+
+/// The longest lifetime a ticket may have (RFC 8446 §4.6.1): seven days.
+priv const TICKET_LIFETIME_MAX: u32 = 604800
+
+/// What a server seals in a ticket: enough to resume the session with no state of its own.
+///
+///   version (1) = 1 | suite (2) | issued, Unix ms (8) | PSK length (1), PSK | SNI length (1), SNI
+priv struct TicketState {
+    priv suite: tls.CipherSuite
+    priv issued_ms: u64
+    priv psk: [u8; 48]
+    priv sni: std.bytes.Span
+}
+
+priv const TICKET_STATE_VERSION: u8 = 1
+
+priv fn ticket_state_write(suite: tls.CipherSuite, issued_ms: u64, psk: [u8], sni: [u8], mut out: std.bytes.Bytes)
+    requires psk.len == suite.hash().len() && sni.len <= 255 {
+    out.push_byte(TICKET_STATE_VERSION)
+    out.push_u16_be(suite.code())
+    out.push_u64_be(issued_ms)
+    out.push_byte(psk.len.to_u8())
+    out.push_bytes(psk)
+    out.push_byte(sni.len.to_u8())
+    out.push_bytes(sni)
+}
+
+/// Reads what `ticket_state_write` wrote. `None` for anything else, though only this server's
+/// own keys can have sealed it.
+priv fn ticket_state_read(plain: [u8]) -> Option<TicketState> {
+    try {
+        let r: Rd = rd_over(plain, 0)
+        if rd_u8(mut r, plain)? != TICKET_STATE_VERSION { return .None }
+        let .Some(suite) = tls.CipherSuite.from_code(rd_u16(mut r, plain)?) else { return .None }
+        let at: u64 = rd_take(mut r, 8)?
+        let issued_ms: u64 = std.bytes.load_u64_be(plain, at)
+        let key: Rd = rd_vec(mut r, plain, 1)?
+        if rd_left(key) != suite.hash().len() { return .None }
+        let psk: [u8; 48] = [0; 48]
+        let _ = std.slice.copy_bytes(mut psk[0..rd_left(key)], plain[key.at..key.end])
+        let name: Rd = rd_vec(mut r, plain, 1)?
+        rd_done(r)?
+        .Some(TicketState { suite, issued_ms, psk, sni: std.bytes.Span { off: name.at.to_u32(), len: rd_left(name).to_u32() } })
+    } catch { Alert { .. } => .None }
+}
+
+/// PSK = HKDF-Expand-Label(resumption_master_secret, "resumption", ticket_nonce, n) (§4.6.1),
+/// in the first `hash.len()` bytes of `out`.
+priv fn ticket_psk(hash: tls.HashAlg, resumption: [u8], nonce: [u8], mut out: [u8; 48])
+    requires resumption.len == hash.len() && nonce.len <= 255 {
+    tls.hkdf_expand_label(hash, resumption, "resumption", nonce, mut out[0..hash.len()])
+}

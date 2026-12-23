@@ -1,0 +1,198 @@
+namespace tls13
+
+/// Transcript-Hash (RFC 8446 §4.4.1) over the handshake messages so far, under the suite's hash.
+struct Transcript {
+    priv alg: tls.HashAlg
+    priv s256: std.crypto.Sha256
+    priv s384: std.crypto.Sha384
+}
+
+fn Transcript.new(alg: tls.HashAlg) -> Transcript requires !(alg is tls.HashAlg.Sha512) {
+    Transcript { alg, s256: std.crypto.Sha256.new(), s384: std.crypto.Sha384.new() }
+}
+
+fn Transcript.update(mut t: Transcript, d: [u8]) {
+    match t.alg {
+        tls.HashAlg.Sha256 => t.s256.update(d)
+        _ => t.s384.update(d)
+    }
+}
+
+/// Writes the hash of everything taken so far into the first `alg.len()` bytes of `out`, and
+/// leaves the transcript open.
+fn Transcript.hash(t: Transcript, mut out: [u8; 48]) {
+    match t.alg {
+        tls.HashAlg.Sha256 => t.s256.finish_into(mut out[0..32])
+        _ => t.s384.finish_into(mut out[0..48])
+    }
+}
+
+/// Starts the transcript again as the synthetic `message_hash` message that stands for
+/// everything taken so far (§4.4.1), which a HelloRetryRequest puts in place of the first
+/// ClientHello.
+fn Transcript.retry(mut t: Transcript) {
+    let n: u64 = t.alg.len()
+    let digest: [u8; 48] = [0; 48]
+    t.hash(mut digest)
+    let fresh = Transcript.new(t.alg)
+    fresh.update([HS_MESSAGE_HASH, 0, 0, n.to_u8()])
+    fresh.update(digest[0..n])
+    t = fresh
+}
+
+/// The key schedule (RFC 8446 §7.1): one secret that moves from Early to Handshake to Master,
+/// in the first `hash.len()` bytes.
+struct Schedule { priv hash: tls.HashAlg, priv secret: [u8; 48] }
+
+/// Early Secret = HKDF-Extract(0, PSK), the PSK being zeros when `psk` is empty.
+fn Schedule.early(hash: tls.HashAlg, psk: [u8]) -> Schedule requires psk.len == 0 || psk.len == hash.len() {
+    let n: u64 = hash.len()
+    let zeros: [u8; 48] = [0; 48]
+    let s = Schedule { hash, secret: [0; 48] }
+    if psk.len == 0 {
+        tls.hkdf_extract(hash, zeros[0..n], zeros[0..n], mut s.secret[0..n])
+    } else {
+        tls.hkdf_extract(hash, zeros[0..n], psk, mut s.secret[0..n])
+    }
+    s
+}
+
+/// Derive-Secret(secret, label, Messages), `transcript_hash` being Transcript-Hash(Messages).
+fn Schedule.derive(s: Schedule, label: str, transcript_hash: [u8], mut out: [u8; 48]) requires transcript_hash.len == s.hash.len() {
+    let n: u64 = s.hash.len()
+    tls.derive_secret(s.hash, s.secret[0..n], label, transcript_hash, mut out[0..n])
+}
+
+/// Derive-Secret(secret, label, ""), over the hash of no messages.
+fn Schedule.derive_empty(s: Schedule, label: str, mut out: [u8; 48]) {
+    let n: u64 = s.hash.len()
+    let empty: [u8; 48] = [0; 48]
+    tls.hash_into(s.hash, "", mut empty[0..n])
+    s.derive(label, empty[0..n], mut out)
+}
+
+/// The next stage: HKDF-Extract(Derive-Secret(secret, "derived", ""), `ikm`), the (EC)DHE
+/// secret on the way to the Handshake Secret and zeros on the way to the Master Secret.
+fn Schedule.advance(mut s: Schedule, ikm: [u8]) {
+    let n: u64 = s.hash.len()
+    let salt: [u8; 48] = [0; 48]
+    s.derive_empty("derived", mut salt)
+    let next: [u8; 48] = [0; 48]
+    tls.hkdf_extract(s.hash, salt[0..n], ikm, mut next[0..n])
+    s.secret = next
+    zero(mut salt)
+    zero(mut next)
+}
+
+fn Schedule.to_master(mut s: Schedule) {
+    let zeros: [u8; 48] = [0; 48]
+    s.advance(zeros[0..s.hash.len()])
+}
+
+fn Schedule.wipe(mut s: Schedule) { zero(mut s.secret) }
+
+/// The verify_data of a Finished or a PSK binder (§4.4.4, §4.2.11.2): HMAC(finished_key,
+/// `transcript_hash`), finished_key being HKDF-Expand-Label(`base`, "finished", "", n). Written
+/// into the first `hash.len()` bytes of `out`.
+priv fn finished_mac(hash: tls.HashAlg, base: [u8], transcript_hash: [u8], mut out: [u8; 48])
+    requires base.len == hash.len() && transcript_hash.len == hash.len() {
+    let n: u64 = hash.len()
+    let key: [u8; 48] = [0; 48]
+    tls.hkdf_expand_label(hash, base, "finished", "", mut key[0..n])
+    tls.hmac_into(hash, key[0..n], transcript_hash, mut out[0..n])
+    zero(mut key)
+}
+
+/// What a CertificateVerify signature covers (§4.4.3): 64 spaces, the context string, a zero
+/// byte and the transcript hash. Answers how many bytes of `out` it wrote.
+priv fn verify_input(server: bool, transcript_hash: [u8], mut out: [u8; 146]) -> u64 requires transcript_hash.len <= 48 {
+    for i in 0..64 { out[i] = 0x20 }
+    let ctx: [u8] = if server { "TLS 1.3, server CertificateVerify" } else { "TLS 1.3, client CertificateVerify" }
+    let _ = std.slice.copy_bytes(mut out[64..64 + ctx.len], ctx)
+    let z: u64 = 64 + ctx.len
+    out[z] = 0
+    let _ = std.slice.copy_bytes(mut out[z + 1..z + 1 + transcript_hash.len], transcript_hash)
+    z + 1 + transcript_hash.len
+}
+
+/// 32 bytes of a handshake's randomness: HKDF-Expand(SHA-256, `seed`, `label`).
+priv fn seed_bytes(seed: [u8; 32], label: str, mut out: [u8]) requires out.len <= 64 {
+    tls.hkdf_expand(tls.HashAlg.Sha256, seed, label, mut out)
+}
+
+/// An ephemeral (EC)DHE key of one group.
+struct Ephemeral { priv group: tls.Group, priv scalar: [u8; 48] }
+
+/// The key of `group` that `seed` gives: for the curves, the first candidate that is a valid
+/// scalar.
+fn Ephemeral.new(seed: [u8; 32], group: tls.Group) -> Ephemeral {
+    let e = Ephemeral { group, scalar: [0; 48] }
+    match group {
+        tls.Group.X25519 => seed_bytes(seed, "x25519", mut e.scalar[0..32])
+        tls.Group.Secp256r1 => {
+            let i: u64 = 0
+            while true {
+                seed_bytes(seed, "p256 $i", mut e.scalar[0..32])
+                if tls.p256_scalar_valid(tls.array32(e.scalar[0..32])) { break }
+                i = i + 1
+            }
+        }
+        tls.Group.Secp384r1 => {
+            let i: u64 = 0
+            while true {
+                seed_bytes(seed, "p384 $i", mut e.scalar)
+                if tls.p384_scalar_valid(e.scalar) { break }
+                i = i + 1
+            }
+        }
+    }
+    e
+}
+
+/// Appends the public key_exchange of the key (§4.2.8.2).
+fn Ephemeral.push_share(e: Ephemeral, mut out: std.bytes.Bytes) {
+    match e.group {
+        tls.Group.X25519 => out.push_bytes(std.crypto.x25519_public(tls.array32(e.scalar[0..32])))
+        tls.Group.Secp256r1 => tls.p256_public(tls.array32(e.scalar[0..32]), mut out)
+        tls.Group.Secp384r1 => tls.p384_public(e.scalar, mut out)
+    }
+}
+
+/// The shared secret with the peer's share (§7.4), in the first bytes of `out`; answers its
+/// length. A share of the wrong length, off its curve, or with an all-zero result is
+/// `illegal_parameter`.
+fn Ephemeral.shared(e: Ephemeral, peer: [u8], mut out: [u8; 48]) -> u64 fails { Alert } {
+    if peer.len != e.group.share_len() { fail alert(ILLEGAL_PARAMETER) }
+    match e.group {
+        tls.Group.X25519 => {
+            try {
+                std.crypto.x25519_shared_into(tls.array32(e.scalar[0..32]), tls.array32(peer), mut out[0..32])?
+            } catch { _ => fail alert(ILLEGAL_PARAMETER) }
+            32
+        }
+        tls.Group.Secp256r1 => {
+            let secret: tls.Secret32 = try { tls.p256_shared(tls.array32(e.scalar[0..32]), peer)? } catch { _ => fail alert(ILLEGAL_PARAMETER) }
+            let bytes: [u8; 32] = secret.expose()
+            secret.wipe()
+            let _ = std.slice.copy_bytes(mut out[0..32], bytes)
+            zero(mut bytes)
+            32
+        }
+        tls.Group.Secp384r1 => {
+            let secret: tls.Secret48 = try { tls.p384_shared(e.scalar, peer)? } catch { _ => fail alert(ILLEGAL_PARAMETER) }
+            let bytes: [u8; 48] = secret.expose()
+            secret.wipe()
+            out = bytes
+            zero(mut bytes)
+            48
+        }
+    }
+}
+
+fn Ephemeral.wipe(mut e: Ephemeral) { zero(mut e.scalar) }
+
+/// The group of a wire code, among `GROUPS`.
+priv fn group_of(code: u16) -> Option<tls.Group> {
+    for g in GROUPS { if g.code() == code { return .Some(g) } }
+    .None
+}
