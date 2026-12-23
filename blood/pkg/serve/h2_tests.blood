@@ -1,0 +1,416 @@
+namespace serve
+
+// The HTTP/2 driver, with a client that writes frames by hand to a connection the test marks as
+// HTTP/2, which the TLS handshake does for a real one.
+
+priv const H2_PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+priv const FRAME_DATA: u8 = 0
+priv const FRAME_HEADERS: u8 = 1
+priv const FRAME_RST: u8 = 3
+priv const FRAME_SETTINGS: u8 = 4
+priv const FRAME_GOAWAY: u8 = 7
+priv const FRAME_WINDOW: u8 = 8
+
+priv fn h2_frame(mut out: std.bytes.Bytes, kind: u8, flags: u8, stream: u32, payload: [u8]) {
+    out.push_u24_be(payload.len().to_u32())
+    out.push_byte(kind)
+    out.push_byte(flags)
+    out.push_u32_be(stream)
+    out.push_bytes(payload)
+}
+
+/// The head of a request to host `a`; `end` when no body follows. Its field section names the
+/// static table and spells the rest out, so that no request adds to the decoder's table.
+priv fn h2_ask(mut out: std.bytes.Bytes, stream: u32, method: str, path: str, end: bool) {
+    let block = std.bytes.Bytes.new()
+    block.push_byte(if method == "POST" { 0x83 } else { 0x82 })
+    block.push_byte(0x86)
+    block.push_byte(0x04)
+    block.push_byte(path.len().to_u8())
+    block.push_str(path)
+    block.push_byte(0x01)
+    block.push_byte(1)
+    block.push_byte('a')
+    h2_frame(mut out, FRAME_HEADERS, if end { 5 } else { 4 }, stream, block)
+}
+
+priv fn h2_number(mut out: std.bytes.Bytes, kind: u8, stream: u32, n: u32) {
+    let payload = std.bytes.Bytes.new()
+    payload.push_u32_be(n)
+    h2_frame(mut out, kind, 0, stream, payload)
+}
+
+/// A frame in what a peer has read: its payload is `got[from..to]`.
+@derive(Copy)
+priv struct Seen { kind: u8, flags: u8, stream: u32, from: u64, to: u64 }
+
+/// The whole frames a peer has read.
+priv fn Peer.frames(p: Peer) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    let at: u64 = 0
+    while at + 9 <= p.got.len() {
+        let n = (p.got.byte(at).to_u64() << 16) | (p.got.byte(at + 1).to_u64() << 8) | p.got.byte(at + 2).to_u64()
+        if at + 9 + n > p.got.len() { break }
+        let stream = ((p.got.byte(at + 5) & 0x7f).to_u32() << 24) | (p.got.byte(at + 6).to_u32() << 16)
+            | (p.got.byte(at + 7).to_u32() << 8) | p.got.byte(at + 8).to_u32()
+        out.push(Seen { kind: p.got.byte(at + 3), flags: p.got.byte(at + 4), stream, from: at + 9, to: at + 9 + n })
+        at += 9 + n
+    }
+    out
+}
+
+/// The frames of one kind a peer has read on a stream.
+priv fn Peer.count(p: Peer, kind: u8, stream: u32) -> u64 {
+    let n: u64 = 0
+    for f in p.frames() { if f.kind == kind && f.stream == stream { n += 1 } }
+    n
+}
+
+/// The body a peer has read on a stream.
+priv fn Peer.data(p: Peer, stream: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for f in p.frames() { if f.kind == FRAME_DATA && f.stream == stream { out.push_bytes(p.got.view_range(f.from, f.to)) } }
+    out
+}
+
+priv fn Peer.body(p: Peer, stream: u32) -> str { std.text.from_utf8_lossy(p.data(stream)) }
+
+/// Whether the response on a stream came to its end.
+priv fn Peer.ended(p: Peer, stream: u32) -> bool {
+    for f in p.frames() { if f.stream == stream && f.kind <= FRAME_HEADERS && (f.flags & 1) != 0 { return true } }
+    false
+}
+
+/// The first byte of the response head on a stream: 0x88 for 200, which the static table holds.
+priv fn Peer.status(p: Peer, stream: u32) -> u8 {
+    for f in p.frames() { if f.stream == stream && f.kind == FRAME_HEADERS && f.to > f.from { return p.got.byte(f.from) } }
+    0
+}
+
+/// Forgets the whole frames a peer has read.
+priv fn Peer.forget(mut p: Peer) {
+    let all = p.frames()
+    if all.len() > 0 { p.got.consume(all[all.len() - 1].to) }
+}
+
+/// Sends all of `d`, running the core while the socket takes none of it.
+priv fn World.h2_send(mut w: World, mut p: Peer, d: std.bytes.Bytes) needs { sys.Os, std.sys.Clock } {
+    let at: u64 = 0
+    let until = patience()
+    while std.perf.now_ns() < until {
+        at += p.send(d.view_range(at, d.len()))
+        if at == d.len() { break }
+        w.step()
+    }
+    w.step()
+}
+
+/// A client that has chosen HTTP/2 and sent its preface.
+priv fn World.h2(mut w: World) -> Peer needs { sys.Os, std.sys.Clock } {
+    let before = w.k.rt.clients.live
+    let p = w.connect()
+    let until = patience()
+    while w.k.rt.clients.live == before && std.perf.now_ns() < until { w.step() }
+    for i in 0..w.k.rt.clients.items.len() {
+        let c = match w.k.rt.clients.take(i.to_u32()) { .Some(c) => c, .None => continue }
+        c.kind = .H2
+        c.info.proto = .H2
+        w.k.rt.clients.put(i.to_u32(), move c)
+    }
+    let hello = std.bytes.Bytes.new()
+    hello.push_str(H2_PREFACE)
+    h2_frame(mut hello, FRAME_SETTINGS, 0, 0, "")
+    w.h2_send(mut p, hello)
+    p
+}
+
+/// Sends a request without a body.
+priv fn World.h2_get(mut w: World, mut p: Peer, stream: u32, path: str) needs { sys.Os, std.sys.Clock } {
+    let q = std.bytes.Bytes.new()
+    h2_ask(mut q, stream, "GET", path, true)
+    w.h2_send(mut p, q)
+}
+
+/// Runs the core until the response on a stream has come to its end.
+priv fn World.h2_until_ended(mut w: World, mut p: Peer, stream: u32) -> bool needs { sys.Os, std.sys.Clock } {
+    let until = patience()
+    while std.perf.now_ns() < until {
+        w.step()
+        p.read(1048576)
+        if p.ended(stream) { return true }
+        if p.over { return false }
+    }
+    false
+}
+
+/// A few turns of the core, with what they make it send read.
+priv fn World.h2_settle(mut w: World, mut p: Peer) needs { sys.Os, std.sys.Clock } {
+    for _i in 0..20 {
+        w.step()
+        p.read(1048576)
+    }
+}
+
+priv const OK_5: str = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+
+test "streams of one connection are answered, each by a job that ends with it" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let w = World.new("", "[{'when':{'path':'/no'},'respond':{'status':404,'body':'nothing'}},{'respond':{'body':'here'}}]")?
+        let c = w.h2()
+        w.h2_get(mut c, 1, "/")
+        assert w.h2_until_ended(mut c, 1)
+        assert c.status(1) == 0x88 && c.body(1) == "here"
+        // Two at once.
+        let q = std.bytes.Bytes.new()
+        h2_ask(mut q, 3, "GET", "/no", true)
+        h2_ask(mut q, 5, "GET", "/", true)
+        w.h2_send(mut c, q)
+        assert w.h2_until_ended(mut c, 3) && w.h2_until_ended(mut c, 5)
+        assert c.status(3) != 0x88 && c.body(3) == "nothing"
+        assert c.status(5) == 0x88 && c.body(5) == "here"
+        assert w.k.rt.jobs.live == 0 && w.k.rt.clients.live == 1
+        assert c.count(FRAME_GOAWAY, 0) == 0 && !c.over
+        c.close()
+        assert w.until_quiet()
+        w.end()
+    }
+}
+
+test "a body goes out only as the client's windows open" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let body: Vec<u8> = []
+        for i in 0..30000u64 { body.push_bytes(std.bytes.of_str("${i} of the file\n")) }
+        let small: Vec<u8> = []
+        small.push_bytes(body[0..100_000])
+        std.sys.Fs.write("${dir.path()}/large", body)?
+        std.sys.Fs.write("${dir.path()}/small", small)?
+        let w = World.new("", "[{'files':{'root':'${dir.path()}'}}]")?
+        let c = w.h2()
+        w.h2_get(mut c, 1, "/large")
+        w.h2_settle(mut c)
+        // The stream's window is the 65,535 bytes a connection starts with.
+        assert c.data(1).len() == 65535
+        assert !c.ended(1) && w.k.rt.jobs.live == 1
+        let more = std.bytes.Bytes.new()
+        h2_number(mut more, FRAME_WINDOW, 1, 1000)
+        w.h2_send(mut c, more)
+        w.h2_settle(mut c)
+        // And so is the connection's.
+        assert c.data(1).len() == 65535
+        more.clear()
+        h2_number(mut more, FRAME_WINDOW, 0, 600)
+        w.h2_send(mut c, more)
+        w.h2_settle(mut c)
+        assert c.data(1).len() == 65535 + 600
+        more.clear()
+        h2_number(mut more, FRAME_WINDOW, 0, 1 << 24)
+        w.h2_send(mut c, more)
+        w.h2_settle(mut c)
+        assert c.data(1).len() == 65535 + 1000
+        assert !c.ended(1)
+        // A second stream has a window of its own.
+        w.h2_get(mut c, 3, "/small")
+        w.h2_settle(mut c)
+        assert c.data(3).len() == 65535
+        assert !c.ended(3) && w.k.rt.jobs.live == 2
+        more.clear()
+        h2_number(mut more, FRAME_WINDOW, 1, 1 << 24)
+        h2_number(mut more, FRAME_WINDOW, 3, 1 << 24)
+        w.h2_send(mut c, more)
+        assert w.h2_until_ended(mut c, 1) && w.h2_until_ended(mut c, 3)
+        assert std.text.from_utf8_lossy(c.data(1)) == std.text.from_utf8_lossy(body)
+        assert std.text.from_utf8_lossy(c.data(3)) == std.text.from_utf8_lossy(small)
+        assert w.k.rt.jobs.live == 0
+        c.close()
+        assert w.until_quiet()
+        w.end()
+    }
+}
+
+test "a connection without streams is told to go after the keep-alive, and one with a stream stays" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("'timeouts':{'keepAlive':'1s'},", "[{'proxy':'${url(o)}'}]")?
+        let c = w.h2()
+        w.h2_get(mut c, 1, "/")
+        let up = w.accepted(o)
+        assert w.until(mut up, "\r\n\r\n")
+        // The origin takes longer than the keep-alive.
+        for _i in 0..4 {
+            w.pass(400)
+            w.h2_settle(mut c)
+        }
+        assert c.count(FRAME_GOAWAY, 0) == 0 && !c.over
+        w.send(mut up, OK_5)
+        assert w.h2_until_ended(mut c, 1)
+        assert c.body(1) == "hello"
+        // The keep-alive counts from the end of the stream.
+        w.pass(900)
+        w.h2_settle(mut c)
+        assert c.count(FRAME_GOAWAY, 0) == 0 && !c.over
+        w.pass(200)
+        assert w.until_over(mut c)
+        assert c.count(FRAME_GOAWAY, 0) == 1
+        c.close()
+        assert w.until_quiet()
+        up.close()
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "a reset stream gives its origin up, and a closed connection every stream's" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'proxy':'${url(o)}'}]")?
+        let c = w.h2()
+        w.h2_get(mut c, 1, "/first")
+        let first = w.accepted(o)
+        assert w.until(mut first, "\r\n\r\n") && first.has("GET /first ")
+        w.h2_get(mut c, 3, "/second")
+        let second = w.accepted(o)
+        assert w.until(mut second, "\r\n\r\n") && second.has("GET /second ")
+        w.h2_get(mut c, 5, "/third")
+        let third = w.accepted(o)
+        assert w.until(mut third, "\r\n\r\n")
+        assert w.k.rt.jobs.live == 3
+        let rst = std.bytes.Bytes.new()
+        h2_number(mut rst, FRAME_RST, 3, 8)
+        w.h2_send(mut c, rst)
+        assert w.until_over(mut second)
+        assert w.k.rt.jobs.live == 2
+        // The others are served as before.
+        w.send(mut first, OK_5)
+        assert w.h2_until_ended(mut c, 1)
+        assert c.body(1) == "hello" && c.count(FRAME_HEADERS, 3) == 0
+        assert w.k.rt.jobs.live == 1
+        c.close()
+        assert w.until_over(mut third)
+        assert w.until_quiet()
+        for p in [first.fd, second.fd, third.fd] { sys.close(p) }
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "a request body without a length reaches the origin in chunks" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'proxy':'${url(o)}'}]")?
+        let c = w.h2()
+        let q = std.bytes.Bytes.new()
+        h2_ask(mut q, 1, "POST", "/in", false)
+        h2_frame(mut q, FRAME_DATA, 0, 1, "hello, ")
+        w.h2_send(mut c, q)
+        let up = w.accepted(o)
+        assert w.until(mut up, "7\r\nhello, \r\n")
+        assert up.has("POST /in ") && up.has("\r\ntransfer-encoding: chunked\r\n")
+        q.clear()
+        h2_frame(mut q, FRAME_DATA, 1, 1, "origin")
+        w.h2_send(mut c, q)
+        assert w.until(mut up, "6\r\norigin\r\n0\r\n\r\n")
+        w.send(mut up, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\none\r\n")
+        w.h2_settle(mut c)
+        assert c.body(1) == "one" && !c.ended(1)
+        w.send(mut up, "3\r\ntwo\r\n0\r\n\r\n")
+        assert w.h2_until_ended(mut c, 1)
+        assert c.status(1) == 0x88 && c.body(1) == "onetwo"
+        assert w.k.rt.jobs.live == 0
+        c.close()
+        assert w.until_quiet()
+        up.close()
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "a client that sends what is not HTTP/2 is told why and its connection ends" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let w = World.new("", "[{'respond':{'body':'here'}}]")?
+        let c = w.h2()
+        // A DATA frame on a stream that was never opened.
+        let bad = std.bytes.Bytes.new()
+        h2_frame(mut bad, FRAME_DATA, 0, 1, "x")
+        w.h2_send(mut c, bad)
+        assert w.until_over(mut c)
+        assert c.count(FRAME_GOAWAY, 0) == 1
+        c.close()
+        assert w.until_quiet()
+        w.end()
+    }
+}
+
+/// Runs the core until `c` has its answer, with an origin behind `o` that answers each request
+/// it is sent, and counts what the core allocates meanwhile. `stream` is 0 for HTTP/1.1.
+priv fn World.allocated(mut w: World, mut c: Peer, o: i32, mut up: Peer, stream: u32) -> u64 needs { sys.Os, std.sys.Clock } {
+    let used: u64 = 0
+    let asked = false
+    let until = patience()
+    while std.perf.now_ns() < until {
+        if stream == 0 { if c.answer(false).whole { break } } else if c.ended(stream) && c.ended(stream + 2) { break }
+        let before = std.perf.heap_allocs()
+        w.step()
+        used += std.perf.heap_allocs() - before
+        c.read(1048576)
+        if up.fd < 0 { up.fd = try { sys.accept(o)?.fd } catch { _ => -1 } }
+        if up.fd >= 0 && !asked {
+            up.read(65536)
+            if up.has("\r\n\r\n") {
+                asked = true
+                up.got.clear()
+                let _ = up.send(std.bytes.of_str(OK_5))
+            }
+        }
+    }
+    used
+}
+
+test "a warm stream allocates nothing here, and with an origin what a request over HTTP/1.1 does" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'when':{'path':'/here'},'respond':{'body':'here'}},{'proxy':'${url(o)}'}]")?
+        let c = w.h2()
+        let up = Peer.of(-1)
+        let local: u64 = 0
+        let proxied: u64 = 0
+        let q = std.bytes.Bytes.new()
+        for round in 0..80u32 {
+            let stream = round * 8 + 1
+            q.clear()
+            h2_ask(mut q, stream, "GET", "/here", true)
+            h2_ask(mut q, stream + 2, "GET", "/here", true)
+            let _ = c.send(q)
+            let n = w.allocated(mut c, o, mut up, stream)
+            if round >= 40 { local += n }
+            assert c.body(stream) == "here" && c.body(stream + 2) == "here"
+            q.clear()
+            h2_ask(mut q, stream + 4, "GET", "/here", true)
+            h2_ask(mut q, stream + 6, "GET", "/there", true)
+            let _ = c.send(q)
+            let m = w.allocated(mut c, o, mut up, stream + 4)
+            if round >= 40 { proxied += m }
+            assert c.body(stream + 4) == "here" && c.body(stream + 6) == "hello"
+            c.forget()
+        }
+        assert local == 0
+        let plain = w.connect()
+        let over_h1: u64 = 0
+        for round in 0..80u32 {
+            w.send(mut plain, "GET /there HTTP/1.1\r\nHost: a\r\n\r\n")
+            let n = w.allocated(mut plain, o, mut up, 0)
+            if round >= 40 { over_h1 += n }
+            assert plain.answer(false).whole
+            plain.got.clear()
+        }
+        assert proxied == over_h1
+        c.close()
+        plain.close()
+        assert w.until_quiet()
+        up.close()
+        sys.close(o)
+        w.end()
+    }
+}
