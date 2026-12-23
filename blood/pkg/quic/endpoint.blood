@@ -1,0 +1,119 @@
+namespace quic
+
+/// Every connection of one UDP socket. It is given datagrams and the time and gives back
+/// datagrams, events and the next time it wants to be called; it reads no clock and no socket.
+pub struct Endpoint {
+    priv cfg: Config,
+    priv events: Vec<Event>,
+    priv accepting: bool,
+    priv open: u64,
+}
+
+pub fn Endpoint.new(move cfg: Config) -> Endpoint {
+    Endpoint { cfg, events: [], accepting: true, open: 0 }
+}
+
+/// Takes one datagram that arrived from `from` on the local address `to` with the ECN bits
+/// `ecn`. The datagram is decrypted in place.
+pub fn Endpoint.receive(mut e: Endpoint, now_ns: u64, from: Addr, to: Addr, ecn: u8, mut d: [u8], certs: Certs) {
+}
+
+/// Fills `out` with the next datagrams to send, at most `max_datagrams` of them, all to one
+/// address. `.None` when nothing is ready at `now_ns`; `deadline` says when to ask again.
+pub fn Endpoint.transmit(mut e: Endpoint, now_ns: u64, max_datagrams: u64, mut out: std.bytes.Bytes) -> Option<Transmit> {
+    .None
+}
+
+/// When `expire` has work, in the clock of `now_ns`.
+pub fn Endpoint.deadline(e: Endpoint) -> Option<u64> {
+    .None
+}
+
+/// Runs the timers that are due at `now_ns`.
+pub fn Endpoint.expire(mut e: Endpoint, now_ns: u64) {
+}
+
+pub fn Endpoint.next_event(mut e: Endpoint) -> Option<Event> {
+    .None
+}
+
+/// Appends up to `max` bytes of the stream to `out`, in order.
+pub fn Endpoint.read(mut e: Endpoint, conn: Handle, stream: u64, mut out: std.bytes.Bytes, max: u64) -> Read {
+    Read { n: 0, end: false }
+}
+
+/// Takes bytes of `d` to send on the stream and answers how many: fewer than `d.len()` when the
+/// client's flow control or the connection's `send_window` leaves no more room, after which a
+/// `Writable` event follows.
+pub fn Endpoint.write(mut e: Endpoint, conn: Handle, stream: u64, d: [u8]) -> u64 {
+    0
+}
+
+/// How many bytes a `write` on the stream takes now.
+pub fn Endpoint.room(e: Endpoint, conn: Handle, stream: u64) -> u64 {
+    0
+}
+
+/// Ends the stream after the bytes written so far.
+pub fn Endpoint.finish(mut e: Endpoint, conn: Handle, stream: u64) {
+}
+
+/// Abandons sending on the stream (RESET_STREAM). Bytes written and not delivered are dropped.
+pub fn Endpoint.reset(mut e: Endpoint, conn: Handle, stream: u64, code: u64) {
+}
+
+/// Asks the client to send no more on the stream (STOP_SENDING) and discards what arrives.
+pub fn Endpoint.stop(mut e: Endpoint, conn: Handle, stream: u64, code: u64) {
+}
+
+/// Opens a stream only this side sends on. `.None` while the client's limit allows none.
+pub fn Endpoint.open_uni(mut e: Endpoint, conn: Handle) -> Option<u64> {
+    .None
+}
+
+/// Opens a stream both sides send on. `.None` while the client's limit allows none.
+pub fn Endpoint.open_bidi(mut e: Endpoint, conn: Handle) -> Option<u64> {
+    .None
+}
+
+/// Closes the connection with an application error code. What was written and not delivered is
+/// lost. A `Closed` event follows once the close has been sent and the draining period is over.
+pub fn Endpoint.close(mut e: Endpoint, conn: Handle, code: u64, reason: [u8]) {
+}
+
+/// Closes every connection and accepts no other.
+pub fn Endpoint.close_all(mut e: Endpoint, code: u64, reason: [u8]) {
+    e.accepting = false
+}
+
+/// Whether connection attempts are accepted. One that is not is refused with CONNECTION_REFUSED.
+pub fn Endpoint.set_accepting(mut e: Endpoint, accepting: bool) {
+    e.accepting = accepting
+}
+
+/// How many connections the endpoint holds, those that are closing among them.
+pub fn Endpoint.connections(e: Endpoint) -> u64 {
+    e.open
+}
+
+/// The client's address, which changes when the client migrates.
+pub fn Endpoint.remote(e: Endpoint, conn: Handle) -> Option<Addr> {
+    .None
+}
+
+/// Appends the server name the client asked for, and answers whether it sent one.
+pub fn Endpoint.server_name(e: Endpoint, conn: Handle, mut out: std.bytes.Bytes) -> bool {
+    false
+}
+
+/// Appends the application protocol the handshake agreed on.
+pub fn Endpoint.alpn(e: Endpoint, conn: Handle, mut out: std.bytes.Bytes) -> bool {
+    false
+}
+
+/// The core that issued the connection id of a datagram, when the datagram has a short header
+/// and an id issued under `secret`. A socket that reads such a datagram for another core passes
+/// it on instead of calling `receive`.
+pub fn core_of(secret: [u8; 32], d: [u8]) -> Option<u8> {
+    .None
+}

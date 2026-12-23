@@ -1,0 +1,5 @@
+/// The QUIC v1 transport of a server (RFC 9000, 9001, 9002), sans-IO.
+Package {
+    name: "quic"
+    caps: []
+}

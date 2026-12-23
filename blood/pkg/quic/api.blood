@@ -1,0 +1,139 @@
+namespace quic
+
+/// A UDP address. An IPv4 address is stored as the IPv4-mapped IPv6 address `::ffff:a.b.c.d`.
+@derive(Copy, Eq)
+pub struct Addr {
+    pub hi: u64,
+    pub lo: u64,
+    pub port: u16,
+}
+
+pub fn Addr.v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> Addr {
+    let lo = 0xffff_0000_0000u64 | (a.to_u64() << 24) | (b.to_u64() << 16) | (c.to_u64() << 8) | d.to_u64()
+    Addr { hi: 0, lo, port }
+}
+
+/// `ip` holds the 16 bytes of an IPv6 address in network order.
+pub fn Addr.v6(ip: [u8; 16], port: u16) -> Addr {
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..8u64 {
+        hi = (hi << 8) | ip[i].to_u64()
+        lo = (lo << 8) | ip[i + 8].to_u64()
+    }
+    Addr { hi, lo, port }
+}
+
+pub fn Addr.is_v4(a: Addr) -> bool {
+    a.hi == 0 && (a.lo >> 32) == 0xffff
+}
+
+/// Names one connection of an endpoint. `gen` tells it from an earlier connection that had the
+/// same `index`.
+@derive(Copy, Eq)
+pub struct Handle {
+    pub index: u32,
+    pub gen: u32,
+}
+
+/// What an endpoint is built with. The defaults are those of quinn-proto 0.11, which the Rust
+/// program runs with; it sets `max_bidi_streams` and `max_idle_timeout_ms` from the plan.
+pub struct Config {
+    /// The index of the core, written into every connection id the endpoint issues so that
+    /// another core's socket can pass a datagram on. `.None` issues ids that name no core.
+    pub core: Option<u8> = .None,
+    /// Drawn once per process and given to every core's endpoint: connection id tags, stateless
+    /// reset tokens and address validation tokens are made under keys derived from it.
+    pub secret: [u8; 32] = [0u8; 32],
+    /// Seeds the endpoint's own random generator. Different for every endpoint.
+    pub seed: [u8; 32] = [0u8; 32],
+    /// How long a connection without traffic stays open. Zero is never.
+    pub max_idle_timeout_ms: u64 = 30000,
+    /// How many streams of each kind the client may have open at once.
+    pub max_bidi_streams: u64 = 100,
+    pub max_uni_streams: u64 = 100,
+    /// Bytes the client may send on one stream beyond what has been read.
+    pub stream_receive_window: u64 = 1250000,
+    /// Bytes the client may send on all streams together beyond what has been read.
+    pub receive_window: u64 = 0x3fff_ffff_ffff_ffff,
+    /// Bytes written and not yet acknowledged that a connection holds, over all its streams.
+    pub send_window: u64 = 10000000,
+    /// Connections the endpoint holds at once. Further attempts are refused.
+    pub max_connections: u64 = 65536,
+    /// Handshakes in progress beyond which a client must prove its address with a Retry.
+    pub retry_above: u64 = 256,
+    /// Handshake bytes of one encryption level held while out of order.
+    pub crypto_buffer_size: u64 = 16384,
+    /// The UDP payload size probed for (RFC 8899). The size before any probe succeeds is 1200.
+    pub max_udp_payload: u64 = 1452,
+    /// The application protocols offered, the most preferred first.
+    pub alpn: Vec<Vec<u8>> = [],
+}
+
+@derive(Copy, Eq)
+pub enum Reason {
+    /// Nothing arrived for the idle timeout, or the handshake did not finish.
+    TimedOut,
+    /// The peer closed with this code: a transport error code, or an application one.
+    Peer { code: u64, application: bool },
+    /// `Endpoint.close` was called.
+    Local,
+    /// The peer sent a stateless reset.
+    Reset,
+    /// The peer broke the protocol and the connection was closed with this transport error code.
+    Error { code: u64 },
+}
+
+@derive(Copy, Eq)
+pub enum Event {
+    /// The handshake finished. `server_name`, `alpn` and `remote` answer for it from here on.
+    Connected { conn: Handle },
+    /// `read` has bytes, the end of the stream, or its reset to give. Sent once until a `read`
+    /// returns nothing. The first one for a stream id of the client's is how the stream opens.
+    Readable { conn: Handle, stream: u64 },
+    /// A `write` that took less than it was given can take more.
+    Writable { conn: Handle, stream: u64 },
+    /// The client asked that no more be sent on the stream (STOP_SENDING). The stream is reset
+    /// with the same code without a call.
+    Stopped { conn: Handle, stream: u64, code: u64 },
+    /// The client abandoned its side of the stream (RESET_STREAM). Bytes not read are gone.
+    Reset { conn: Handle, stream: u64, code: u64 },
+    /// The connection is over and its handle names nothing from here on.
+    Closed { conn: Handle, reason: Reason },
+}
+
+/// What a `read` gave: `n` bytes, and whether the stream ended with them.
+@derive(Copy, Eq)
+pub struct Read {
+    pub n: u64,
+    pub end: bool,
+}
+
+/// Datagrams to send. The first `len` bytes of the buffer `transmit` filled hold them one after
+/// the other, each `segment` bytes long but the last, which may be shorter: the shape UDP
+/// segmentation offload takes. `ecn` is the two ECN bits of the IP header.
+@derive(Copy, Eq)
+pub struct Transmit {
+    pub to: Addr,
+    /// The local address the datagrams answer to; its port is zero when unknown.
+    pub from: Addr,
+    pub ecn: u8,
+    pub len: u64,
+    pub segment: u64,
+}
+
+/// What a TLS handshake needs to pick and prove an identity. Stands for the type
+/// `tls13.Server.feed` takes.
+pub struct Certs {
+    pub none: u8 = 0,
+}
+
+/// Whether a stream id names a stream both sides send on.
+pub fn is_bidi(stream: u64) -> bool {
+    stream & 2 == 0
+}
+
+/// Whether the client opened the stream.
+pub fn by_client(stream: u64) -> bool {
+    stream & 1 == 0
+}
