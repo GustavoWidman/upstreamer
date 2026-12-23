@@ -176,7 +176,14 @@ test "a full socket takes a part, then blocks, then has room again" {
         while q.wait(0)? > 0 {}
         assert read_all(p.client, sent)?.len() == sent
         assert wait_for(mut q, 9, true)?.writable
-        assert sys.unsent(p.server) is .Some(0)
+        // The peer's kernel acknowledges what was read a moment later than the read returns.
+        let held: Option<u64> = sys.unsent(p.server)
+        for _i in 0..200 {
+            if held is .Some(0) { break }
+            let _ = q.wait(5)?
+            held = sys.unsent(p.server)
+        }
+        assert held is .Some(0)
         sys.Poller.close(move q)
         hang_up(p)
     }
