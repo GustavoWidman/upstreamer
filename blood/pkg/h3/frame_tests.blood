@@ -1,0 +1,180 @@
+namespace h3
+
+/// The test stream's rules: HEADERS whole within 64 bytes, DATA in pieces, SETTINGS refused,
+/// anything else skipped.
+priv fn rule(ty: u64) -> Option<Take> {
+    match ty {
+        HEADERS => .Some(.Whole { max: 64 }),
+        DATA => .Some(.Pieces),
+        SETTINGS => .None,
+        _ => .Some(.Skip),
+    }
+}
+
+/// What a reader makes of a stream that arrives in reads of `cuts` bytes, the last of them again
+/// and again: a line per frame taken whole, the bytes taken in pieces between them joined in one,
+/// and where it stands. Where one DATA frame ends and the next begins is not told apart.
+priv fn read(d: [u8], cuts: [u64]) -> str {
+    let r = Reader.new()
+    let out = ""
+    let in_data = false
+    let from: u64 = 0
+    let k: u64 = 0
+    while from < d.len() {
+        let to = min(from + cuts[min(k, cuts.len() - 1)], d.len())
+        k += 1
+        let part = d[from..to]
+        from = to
+        let at: u64 = 0
+        while true {
+            match r.step(part, mut at) {
+                .More => break,
+                .Begins(ty) => {
+                    let .Some(take) = rule(ty) else { return "${out}refused ${ty}" }
+                    r.judged(take)
+                }
+                .TooLong(ty) => return "${out}too long ${ty}",
+                .Whole { ty, from: a, to: b } => {
+                    if in_data { out.push("\n") }
+                    in_data = false
+                    out.push("${ty}:${std.enc.hex_str(part[a..b])}\n")
+                }
+                .Held(ty) => {
+                    if in_data { out.push("\n") }
+                    in_data = false
+                    out.push("${ty}:${std.enc.hex_str(r.held)}\n")
+                    r.release()
+                }
+                .Piece { from: a, to: b } => {
+                    assert b > a
+                    if !in_data { out.push("0:") }
+                    in_data = true
+                    out.push(std.enc.hex_str(part[a..b]))
+                }
+            }
+        }
+        assert at == part.len()
+    }
+    if in_data { out.push("\n") }
+    out.push(if r.is_between_frames() { "between" } else { "inside" })
+    out
+}
+
+priv fn read_once(d: [u8]) -> str { read(d, [1_000_000]) }
+
+test "integers take their shortest form and decode from any" {
+    let cases: Vec<(u64, str)> = [
+        (0, "00"), (37, "25"), (63, "3f"), (64, "4040"), (15_293, "7bbd"), (16_383, "7fff"),
+        (16_384, "80004000"), (494_878_333, "9d7f3e7d"), (1_073_741_824, "c000000040000000"),
+        (151_288_809_941_952_652, "c2197c5eff14e88c"), ((1 << 62) - 1, "ffffffffffffffff"),
+    ]
+    for c in cases {
+        let out = std.bytes.Bytes.new()
+        put_varint(mut out, c.0)
+        assert std.enc.hex_str(out) == c.1
+        let at: u64 = 0
+        assert take_varint(out, mut at) == .Some(c.0)
+        assert at == out.len()
+        for cut in 0..out.len() {
+            at = 0
+            assert take_varint(out.view_range(0, cut), mut at) is .None
+            assert at == 0
+        }
+    }
+    // RFC 9000 section 16: 37 in two bytes, a form longer than it needs.
+    let at: u64 = 0
+    assert take_varint(unhex("4025ff"), mut at) == .Some(37)
+    assert at == 2
+}
+
+test "frames come out the same whatever reads they arrive in" {
+    let s = std.bytes.Bytes.new()
+    s.push_bytes(frame(0x21, "ignored"))
+    s.push_bytes(frame(HEADERS, "a field section"))
+    s.push_bytes(frame(DATA, "hello "))
+    s.push_bytes(frame(DATA, ""))
+    // A type and a length in the longest form of each.
+    s.push_bytes(unhex("c000000000000021 c000000000000003"))
+    s.push_bytes("abc")
+    s.push_bytes(frame(DATA, "world"))
+    s.push_bytes(frame(HEADERS, ""))
+    s.push_bytes(frame(0x40, Vec.filled(300, 7u8)))
+    let nines: Vec<u8> = Vec.filled(64, 9u8)
+    s.push_bytes(frame(HEADERS, nines))
+    let expected = "1:${std.enc.hex_str("a field section")}\n0:${std.enc.hex_str("hello world")}\n1:\n1:${std.enc.hex_str(nines)}\nbetween"
+    assert read_once(s) == expected
+    assert read(s, [1]) == expected
+    for cut in 1..s.len() { assert read(s, [cut, 1_000_000]) == expected }
+}
+
+test "a stream cut inside a frame is not between frames" {
+    for whole in [frame(HEADERS, "fields"), frame(DATA, "data"), frame(0x21, "skipped")] {
+        for cut in 1..whole.len() {
+            assert std.text.ends_with(read_once(whole[0..cut]), "inside")
+            assert std.text.ends_with(read(whole[0..cut], [1]), "inside")
+        }
+        assert std.text.ends_with(read_once(whole), "between")
+    }
+    assert read_once(b"") == "between"
+}
+
+test "a frame is refused by its type and then by its length" {
+    assert read_once(unhex("01 4041")) == "too long 1"
+    assert read_once(unhex("01 ffffffffffffffff")) == "too long 1"
+    assert read_once(unhex("04 ffffffffffffffff")) == "refused 4"
+    // The type alone is enough: a peer that sends no length after it is refused all the same, and
+    // does not hold the stream open waiting for one.
+    assert read_once(unhex("04")) == "refused 4"
+    // In a longer form, over two reads, the type is judged once its last byte is in.
+    assert read_once(unhex("40")) == "inside"
+    assert read(unhex("4004"), [1]) == "refused 4"
+    // The frames before it are read all the same.
+    assert read_once(join(frame(HEADERS, "ok"), unhex("04ff"))) == "1:6f6b\nrefused 4"
+}
+
+test "a payload of any length is skipped or passed on without being held" {
+    let zeros: Vec<u8> = Vec.filled(4096, 0u8)
+    for ty in [0x21u64, DATA] {
+        let r = Reader.new()
+        let start = std.bytes.Bytes.new()
+        put_varint(mut start, ty)
+        put_varint(mut start, (1 << 62) - 1)
+        let at: u64 = 0
+        assert r.step(start, mut at) == .Begins { ty }
+        r.judged(if ty == DATA { .Pieces } else { .Skip })
+        assert r.step(start, mut at) == .More
+        for _ in 0..64 {
+            at = 0
+            if ty == DATA { assert r.step(zeros, mut at) == .Piece { from: 0, to: 4096 } }
+            assert r.step(zeros, mut at) == .More
+            assert at == 4096
+            assert !r.is_between_frames()
+            assert r.held.cap() == 0
+        }
+    }
+}
+
+test "a payload in pieces is held in space that grows with what arrived" {
+    let len: u64 = 9000
+    let r = Reader.new()
+    let start = std.bytes.Bytes.new()
+    put_varint(mut start, HEADERS)
+    put_varint(mut start, len)
+    let at: u64 = 0
+    assert r.step(start, mut at) == .Begins { ty: HEADERS }
+    r.judged(.Whole { max: len })
+    assert r.step(start, mut at) == .More
+    assert r.held.cap() == 0
+    for arrived in 1..len {
+        at = 0
+        assert r.step([1], mut at) == .More
+        assert r.held.cap() <= arrived * 2 || r.held.cap() <= 64
+    }
+    at = 0
+    assert r.step([1], mut at) == .Held { ty: HEADERS }
+    assert std.bytes.eq(r.held, Vec.filled(len, 1u8))
+    // A buffer that a large frame grew goes with it.
+    r.release()
+    assert r.held.cap() == 0
+    assert r.is_between_frames()
+}

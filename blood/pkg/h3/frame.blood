@@ -1,0 +1,208 @@
+/// HTTP/3 frames (RFC 9114 section 7) off a stream of bytes.
+///
+/// A frame is a type, a length and that many bytes of payload. The length is the peer's word, up
+/// to 2^62, so nothing is done for it: the stream's rules judge the frame by its type first, and
+/// a payload is then held whole within a bound, handed on in the pieces it arrives in, or let go
+/// by unread. A frame that declares more than its bound is refused before a byte of its payload
+/// is read.
+namespace h3
+
+const DATA: u64 = 0x00
+const HEADERS: u64 = 0x01
+const CANCEL_PUSH: u64 = 0x03
+const SETTINGS: u64 = 0x04
+const PUSH_PROMISE: u64 = 0x05
+const GOAWAY: u64 = 0x07
+const MAX_PUSH_ID: u64 = 0x0d
+
+/// Whether `ty` is a frame type of HTTP/2 with no counterpart here: PRIORITY, PING,
+/// WINDOW_UPDATE, CONTINUATION. HTTP/3 reserves them, and receiving one is an error (RFC 9114
+/// section 7.2.8).
+fn is_reserved(ty: u64) -> bool { ty == 0x02 || ty == 0x06 || ty == 0x08 || ty == 0x09 }
+
+/// The variable-length integer (RFC 9000 section 16) at `at`, which moves past it; `.None`, and
+/// no move, when `d` ends before the integer does.
+fn take_varint(d: [u8], mut at: u64) -> Option<u64> {
+    if at >= d.len() { return .None }
+    let first = d[at]
+    let len = 1u64 << (first >> 6).to_u64()
+    if d.len() - at < len { return .None }
+    let value = (first & 0x3f).to_u64()
+    for i in 1..len { value = value << 8 | d[at + i].to_u64() }
+    at += len
+    .Some(value)
+}
+
+/// Appends `value`, which is below 2^62, in its shortest form.
+fn put_varint(mut out: std.bytes.Bytes, value: u64) {
+    if value < 0x40 { out.push_byte(value.to_u8()) }
+    else if value < 0x4000 { out.push_u16_be((value | 0x4000).to_u16()) }
+    else if value < 0x4000_0000 { out.push_u32_be((value | 0x8000_0000).to_u32()) }
+    else { out.push_u64_be(value | 0xc000_0000_0000_0000) }
+}
+
+/// What a stream does with a frame, decided from its type before its length is looked at.
+@derive(Copy, Eq)
+enum Take {
+    /// Its payload is needed whole, and is no longer than `max`.
+    Whole { max: u64 },
+    /// Its payload is handed on as it arrives.
+    Pieces,
+    /// A type this side does not know: its payload goes by unread (RFC 9114 section 9).
+    Skip,
+}
+
+/// Where a `Reader` stands in its stream.
+@derive(Copy, Eq)
+priv enum At {
+    /// Between frames, or inside the type of one.
+    Type,
+    /// Past the type of a frame that is not judged yet.
+    Judged { ty: u64 },
+    /// Inside the length of a frame that its stream takes as `take`.
+    Length { ty: u64, take: Take },
+    /// Inside a payload of `len` bytes that is kept whole.
+    Hold { ty: u64, len: u64 },
+    /// Inside a payload handed on in pieces, `left` bytes from its end.
+    Pieces { left: u64 },
+    /// Inside a payload that is let go by, `left` bytes from its end.
+    Skip { left: u64 },
+}
+
+/// What a `Reader` made of the bytes it was given.
+@derive(Copy, Eq)
+enum Step {
+    /// A frame of this type begins: `Reader.judged` says what to do with it.
+    Begins { ty: u64 },
+    /// A frame, whole, whose payload is these bytes of what was given.
+    Whole { ty: u64, from: u64, to: u64 },
+    /// A frame, whole, whose payload came in several reads: it is `Reader.held`, until
+    /// `Reader.release`.
+    Held { ty: u64 },
+    /// The next bytes of a payload taken in pieces, never none.
+    Piece { from: u64, to: u64 },
+    /// A frame of this type declares more than the stream holds of one.
+    TooLong { ty: u64 },
+    /// Everything given is read: the next frame, or the rest of this one, is yet to come.
+    More,
+}
+
+/// Capacity a reader keeps from one held payload to the next.
+const HELD_KEEP: u64 = 4096
+
+/// Cuts a stream's bytes into frames, whatever reads they arrive in.
+///
+/// A payload kept whole is read where it lies when one read brought all of it. One that came in
+/// pieces is copied into a buffer that grows with what arrived, not with what the frame declares,
+/// so what a peer sent is what it costs, twice over at most.
+struct Reader {
+    priv at: At,
+    /// A frame's type or length, when a read ended inside it.
+    priv integer: [u8; 8],
+    priv integer_len: u64,
+    /// The payload of a frame kept whole that comes over several reads.
+    held: std.bytes.Bytes,
+}
+
+fn Reader.new() -> Reader {
+    Reader { at: .Type, integer: [0u8; 8], integer_len: 0, held: std.bytes.Bytes.new() }
+}
+
+/// Starts over for another stream.
+fn Reader.clear(mut r: Reader) {
+    r.at = .Type
+    r.integer_len = 0
+    r.release()
+}
+
+/// Whether the stream may end here: between two frames.
+fn Reader.is_between_frames(r: Reader) -> bool { r.at == .Type && r.integer_len == 0 }
+
+/// Lets go of the payload that a step gave as `Held`.
+fn Reader.release(mut r: Reader) {
+    if r.held.cap() > HELD_KEEP { r.held = std.bytes.Bytes.new() } else { r.held.clear() }
+}
+
+/// Answers `Step.Begins`.
+fn Reader.judged(mut r: Reader, take: Take) {
+    if r.at is .Judged(ty) { r.at = .Length { ty, take } }
+}
+
+/// Reads on in `d` from `at`. It is called until it answers `More`, or the stream is given up.
+fn Reader.step(mut r: Reader, d: [u8], mut at: u64) -> Step {
+    while true {
+        let unread = d.len() - at
+        match r.at {
+            .Type => {
+                let .Some(ty) = r.integer_from(d, mut at) else { return .More }
+                r.at = .Judged { ty }
+                return .Begins { ty }
+            }
+            .Judged(ty) => return .Begins { ty },
+            .Length { ty, take } => {
+                let .Some(len) = r.integer_from(d, mut at) else { return .More }
+                match take {
+                    .Whole(max) => {
+                        if len > max { return .TooLong { ty } }
+                        r.at = .Hold { ty, len }
+                    }
+                    .Pieces => { r.at = .Pieces { left: len } }
+                    .Skip => { r.at = .Skip { left: len } }
+                }
+            }
+            .Hold { ty, len } => {
+                if r.held.len() == 0 && unread >= len {
+                    let from = at
+                    at += len
+                    r.at = .Type
+                    return .Whole { ty, from, to: at }
+                }
+                let have = r.held.len()
+                let n = min(unread, len - have)
+                r.held.push_bytes(d[at..at + n])
+                at += n
+                if have + n < len { return .More }
+                r.at = .Type
+                return .Held { ty }
+            }
+            .Pieces(left) => {
+                if left == 0 { r.at = .Type; continue }
+                if unread == 0 { return .More }
+                let from = at
+                at += min(left, unread)
+                r.at = .Pieces { left: left - (at - from) }
+                return .Piece { from, to: at }
+            }
+            .Skip(left) => {
+                if left == 0 { r.at = .Type; continue }
+                if unread == 0 { return .More }
+                let n = min(left, unread)
+                at += n
+                r.at = .Skip { left: left - n }
+            }
+        }
+    }
+    .More
+}
+
+/// The next variable-length integer, once all of it has arrived.
+priv fn Reader.integer_from(mut r: Reader, d: [u8], mut at: u64) -> Option<u64> {
+    if r.integer_len == 0 {
+        if take_varint(d, mut at) is .Some(value) { return .Some(value) }
+    }
+    // An integer takes eight bytes at most: `integer` holds any.
+    while at < d.len() {
+        r.integer[r.integer_len] = d[at]
+        r.integer_len += 1
+        at += 1
+        let from: u64 = 0
+        if take_varint(r.integer[0..r.integer_len], mut from) is .Some(value) {
+            r.integer_len = 0
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+@inline
+fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }

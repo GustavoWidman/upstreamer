@@ -1,0 +1,74 @@
+namespace h3
+
+/// The bytes that `s` spells in hexadecimal digits, spaces aside.
+fn unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let half: Option<u8> = .None
+    let text: [u8] = s
+    for c in text {
+        if c == ' ' { continue }
+        let digit = if c >= 'a' { c - 'a' + 10 } else { c - '0' }
+        if half is .Some(high) {
+            out.push(high * 16 + digit)
+            half = .None
+        } else { half = .Some(digit) }
+    }
+    out
+}
+
+fn join(a: [u8], b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out.into_vec()
+}
+
+fn frame(ty: u64, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_varint(mut out, ty)
+    put_varint(mut out, payload.len())
+    out.push_bytes(payload)
+    out.into_vec()
+}
+
+/// A HEADERS frame: `method` and `:scheme https` from the static table, `:path /`, `:authority
+/// example.com`, then `more` field lines.
+fn request(method: u8, more: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0u8, 0, method, 0xd7, 0xc1, 0x50, 11])
+    out.push_bytes("example.com")
+    out.push_bytes(more)
+    frame(HEADERS, out)
+}
+
+/// `:method GET` and `:method POST`.
+const GET: u8 = 0xd1
+const POST: u8 = 0xd4
+
+/// A field line with a literal name of seven bytes or more and a literal value.
+fn line(name: [u8], value: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x27)
+    out.push_byte((name.len() - 7).to_u8())
+    out.push_bytes(name)
+    out.push_byte(value.len().to_u8())
+    out.push_bytes(value)
+    out.into_vec()
+}
+
+/// A xorshift generator: the same numbers for the same seed.
+struct Rng { state: u64 }
+
+fn Rng.new(seed: u64) -> Rng { Rng { state: (seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) } }
+
+fn Rng.next(mut r: Rng) -> u64 {
+    let x = r.state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    r.state = x
+    x
+}
+
+/// A number below `n`.
+fn Rng.below(mut r: Rng, n: u64) -> u64 { (r.next() >> 11) % n }

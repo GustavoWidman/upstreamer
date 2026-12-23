@@ -1,0 +1,10 @@
+/// The HTTP/3 connection engine of a server and QPACK, on QUIC streams, without IO.
+Package {
+    name: "h3"
+    caps: []
+    deps: [
+        Dep { name: "msg" }
+        Dep { name: "huffman" }
+        Dep { name: "pseudo" }
+    ]
+}
