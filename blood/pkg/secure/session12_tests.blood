@@ -1,0 +1,336 @@
+namespace secure
+
+/// A client, which offers both versions, and a server of TLS 1.2 alone that have finished
+/// their handshake over `l`.
+fn connected12(mut l: Link, certs: Certs, host: str, chunk: u64) -> (Session, Session) {
+    let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name(host), tls13.ALPN_H1, .None)
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    s.newest = tls12.VERSION
+    l.run(mut c, mut s, certs, fx_trust(), chunk)
+    (c, s)
+}
+
+test "a TLS 1.2 handshake over records, whatever the size of the pieces that arrive" {
+    let certs = fx_certs()
+    for host in ["example.test", "a.wild.test"] {
+        for chunk in [0u64, 1, 7, 100, 1400] {
+            let l = Link.new()
+            let (c, s) = connected12(mut l, certs, host, chunk)
+            assert l.is_clean() && c.is_ready() && s.is_ready()
+            assert c.version() == tls12.VERSION && s.version() == tls12.VERSION
+            assert std.bytes.eq(c.alpn(), "http/1.1") && std.bytes.eq(s.alpn(), "http/1.1")
+            assert std.bytes.eq(s.server_name(), host) && !s.resumed() && !c.resumed()
+            assert s.suite() == .Some(tls.CipherSuite.Aes128GcmSha256) && c.suite() == s.suite()
+            assert l.at_client.len() == 0 && l.at_server.len() == 0 && l.rx_client.len() == 0 && l.rx_server.len() == 0
+            c.seal("GET / HTTP/1.1\r\n\r\n", mut l.to_server)
+            l.run(mut c, mut s, certs, fx_trust(), chunk)
+            assert std.bytes.eq(l.at_server.view_of(), "GET / HTTP/1.1\r\n\r\n")
+            s.seal2("HTTP/1.1 200 OK\r\n\r\n", "body", mut l.to_client)
+            l.run(mut c, mut s, certs, fx_trust(), chunk)
+            assert std.bytes.eq(l.at_client.view_of(), "HTTP/1.1 200 OK\r\n\r\nbody")
+            // No ticket of TLS 1.3 comes of it.
+            assert c.take_ticket() is .None && l.is_clean()
+            s.close(mut l.to_client)
+            c.close(mut l.to_server)
+            l.run(mut c, mut s, certs, fx_trust(), chunk)
+            assert l.is_clean() && c.peer_closed() && s.peer_closed()
+        }
+    }
+}
+
+test "a server that speaks both versions takes the newest a hello offers" {
+    let certs = fx_certs()
+    let l = Link.new()
+    let (c, s) = connected(mut l, certs, "example.test", .None, 0)
+    assert l.is_clean() && c.version() == 0x0304 && s.version() == 0x0304
+    let fresh = Session.server(fx_seed(2), FX_NOW_MS)
+    assert fresh.version() == 0
+}
+
+test "the records of a TLS 1.2 handshake: each side's change_cipher_spec, then its Finished under its keys" {
+    let certs = fx_certs()
+    let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    s.newest = tls12.VERSION
+    let plain = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let hello = std.bytes.Bytes.new()
+    let _ = try { c.feed_client(mut rx, mut plain, mut hello, fx_trust())?; true } catch { _ => false }
+    let flight = std.bytes.Bytes.new()
+    let _ = try { s.feed(mut hello, mut plain, mut flight, certs.tls)?; true } catch { _ => false }
+    // ServerHello to ServerHelloDone in one record, in the clear.
+    assert flight.byte(0) == HANDSHAKE && flight.byte(5) == 2 && std.bytes.load_u16_be(flight.view_of(), 9) == tls12.VERSION
+    assert 5 + std.bytes.load_u16_be(flight.view_of(), 3).to_u64() == flight.len()
+    assert flight.byte(flight.len() - 4) == 14
+    let second = std.bytes.Bytes.new()
+    let _ = try { c.feed_client(mut flight, mut plain, mut second, fx_trust())?; true } catch { _ => false }
+    assert !c.is_ready()
+    // ClientKeyExchange in the clear, one change_cipher_spec, and the Finished: eight bytes of
+    // nonce, sixteen of message, sixteen of tag.
+    let key: u64 = 5 + std.bytes.load_u16_be(second.view_of(), 3).to_u64()
+    assert second.byte(0) == HANDSHAKE && second.byte(5) == 16
+    assert std.bytes.eq(second.view_of()[key..key + 6], COMPAT_RECORD)
+    assert std.bytes.eq(second.view_of()[key + 6..key + 11], [HANDSHAKE, 3, 3, 0, 40]) && second.len() == key + 11 + 40
+    let last = std.bytes.Bytes.new()
+    let done: bool = try { s.feed(mut second, mut plain, mut last, certs.tls)?; true } catch { _ => false }
+    assert done && s.is_ready() && plain.len() == 0
+    assert std.bytes.eq(last.view_of()[0..6], COMPAT_RECORD)
+    assert std.bytes.eq(last.view_of()[6..11], [HANDSHAKE, 3, 3, 0, 40]) && last.len() == 11 + 40
+    let none = std.bytes.Bytes.new()
+    let ok: bool = try { c.feed_client(mut last, mut plain, mut none, fx_trust())?; true } catch { _ => false }
+    assert ok && c.is_ready() && none.len() == 0 && plain.len() == 0
+}
+
+test "TLS 1.2 application data crosses both ways in full records" {
+    let certs = fx_certs()
+    for chunk in [0u64, 1000, 16384 + 29, 40_000] {
+        let l = Link.new()
+        let (c, s) = connected12(mut l, certs, "a.wild.test", 0)
+        let data = pattern(300_000)
+        c.seal(data.view_of(), mut l.to_server)
+        // 18 full records and the rest: 29 bytes around each, and its type in the clear.
+        assert l.to_server.len() == 300_000 + 19 * 29
+        assert l.to_server.byte(0) == APPLICATION_DATA && std.bytes.load_u16_be(l.to_server.view_of(), 3) == 16384 + 24
+        s.seal2(data.view_of()[0..30_000], data.view_of()[30_000..70_000], mut l.to_client)
+        l.run(mut c, mut s, certs, fx_trust(), chunk)
+        assert l.is_clean()
+        assert std.bytes.eq(l.at_server.view_of(), data.view_of())
+        assert std.bytes.eq(l.at_client.view_of(), data.view_of()[0..70_000])
+    }
+}
+
+/// The bytes `l.to_server` holds, with TLS 1.3 struck from the versions its hello offers.
+fn struck(mut hello: std.bytes.Bytes) -> bool {
+    let d: [u8] = hello.view_of()
+    let want: [u8; 9] = [0, 43, 0, 5, 4, 3, 4, 3, 3]
+    for at in 0..d.len - want.len {
+        if std.bytes.eq(d[at..at + want.len], want) {
+            hello.set(at + 6, 3)
+            return true
+        }
+    }
+    false
+}
+
+test "a client refuses a downgrade that a server of both versions tells" {
+    let certs = fx_certs()
+    let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    let l = Link.new()
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let _ = try { c.feed_client(mut rx, mut plain, mut l.to_server, fx_trust())?; true } catch { _ => false }
+    // Someone between the two strikes TLS 1.3 from the hello.
+    assert struck(mut l.to_server)
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.end_client == .Some(refused(tls13.ILLEGAL_PARAMETER))
+    assert l.end_server == .Some(Closed { alert: tls13.ILLEGAL_PARAMETER, from_peer: true })
+    assert !c.is_ready() && !s.is_ready()
+}
+
+test "a TLS 1.2 handshake that is refused: the alert reaches the client" {
+    let certs = fx_certs()
+    for case in [("other.test", tls13.UNRECOGNIZED_NAME), ("127.0.0.1", tls13.MISSING_EXTENSION)] {
+        let l = Link.new()
+        let (c, s) = connected12(mut l, certs, case.0, 0)
+        assert !c.is_ready() && !s.is_ready()
+        assert l.end_server == .Some(refused(case.1)) && l.end_client == .Some(Closed { alert: case.1, from_peer: true })
+    }
+    // A certificate the client does not trust: its alert is in the clear, and the server reads it.
+    let l = Link.new()
+    let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    s.newest = tls12.VERSION
+    l.run(mut c, mut s, certs, verifying(tls.TrustStore.new()), 0)
+    assert l.end_client == .Some(refused(tls13.UNKNOWN_CA))
+    assert l.end_server == .Some(Closed { alert: tls13.UNKNOWN_CA, from_peer: true })
+    let m = Link.new()
+    let d = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let t = Session.server(fx_seed(2), FX_NOW_MS)
+    t.newest = tls12.VERSION
+    m.run(mut d, mut t, certs, unverified(), 0)
+    assert m.is_clean() && d.is_ready() && t.is_ready()
+}
+
+/// One AES-GCM record of TLS 1.2 of type `ty` under the keys of `h`, however long `content` is.
+fn raw_record12(mut h: Half, ty: u8, content: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let len: u64 = content.len + 24
+    out.push_bytes([ty, 3, 3, (len >> 8).to_u8(), (len & 0xff).to_u8()])
+    let aad: [u8; 13] = older_aad(h.seq, ty, 3, 3, content.len)
+    let nonce: [u8; 12] = h.iv
+    for i in 0..8 { nonce[4 + i] = aad[i] }
+    out.push_bytes(aad[0..8])
+    try { h.aes.seal_spans(nonce, aad, content, "", "", mut out)? } catch { _ => () }
+    h.seq = h.seq + 1
+    out.into_vec()
+}
+
+/// How a server of TLS 1.2 ends when a record of type `ty` with `content` follows a finished
+/// handshake (`bytes` as they are, when `ty` is zero), and how its client does.
+fn after_handshake12(certs: Certs, bytes: [u8], ty: u8, content: [u8], flip: bool) -> (Option<Closed>, Option<Closed>) {
+    let l = Link.new()
+    let (c, s) = connected12(mut l, certs, "example.test", 0)
+    if ty != 0 {
+        let record: Vec<u8> = raw_record12(mut c.seal, ty, content)
+        if flip { record[record.len() - 1] = record[record.len() - 1] ^ 1 }
+        l.to_server.push_bytes(record.view_of())
+    } else {
+        l.to_server.push_bytes(bytes)
+    }
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    (l.end_server, l.end_client)
+}
+
+test "malformed TLS 1.2 records end the connection with the alert the RFC names" {
+    let certs = fx_certs()
+    assert refuses(after_handshake12(certs, "", APPLICATION_DATA, "GET / HTTP/1.1\r\n", true), tls13.BAD_RECORD_MAC)
+    let over = std.bytes.Bytes.zeroed(16385)
+    assert refuses(after_handshake12(certs, "", APPLICATION_DATA, over.view_of(), false), tls13.RECORD_OVERFLOW)
+    assert refuses(after_handshake12(certs, [23, 3, 3, 0xff, 0xff], 0, "", false), tls13.RECORD_OVERFLOW)
+    assert refuses(after_handshake12(certs, [23, 3, 3, 0x48, 0x01], 0, "", false), tls13.RECORD_OVERFLOW)
+    assert refuses(after_handshake12(certs, "", 99, "x", false), tls13.UNEXPECTED_MESSAGE)
+    assert refuses(after_handshake12(certs, COMPAT_RECORD, 0, "", false), tls13.UNEXPECTED_MESSAGE)
+    assert refuses(after_handshake12(certs, "", CHANGE_CIPHER_SPEC, [1], false), tls13.UNEXPECTED_MESSAGE)
+    // Too short to hold a nonce and a tag.
+    assert refuses(after_handshake12(certs, [23, 3, 3, 0, 23, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], 0, "", false), tls13.BAD_RECORD_MAC)
+    // A record that says another version authenticates as another record.
+    let l = Link.new()
+    let (c, s) = connected12(mut l, certs, "example.test", 0)
+    c.seal("x", mut l.to_server)
+    l.to_server.set(2, 1)
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.end_server == .Some(refused(tls13.BAD_RECORD_MAC))
+}
+
+test "a handshake is not started again on a TLS 1.2 connection" {
+    let certs = fx_certs()
+    // A ClientHello after the handshake.
+    assert refuses(after_handshake12(certs, "", HANDSHAKE, [1, 0, 0, 0], false), tls13.UNEXPECTED_MESSAGE)
+    assert refuses(after_handshake12(certs, "", HANDSHAKE, [0, 0, 0, 0], false), tls13.UNEXPECTED_MESSAGE)
+    // A client lets a HelloRequest pass, and nothing else.
+    let l = Link.new()
+    let (c, s) = connected12(mut l, certs, "example.test", 0)
+    s.seal.seal(HANDSHAKE, [0, 0, 0, 0], mut l.to_client)
+    s.seal("after", mut l.to_client)
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.is_clean() && std.bytes.eq(l.at_client.view_of(), "after") && l.to_server.len() == 0
+    s.seal.seal(HANDSHAKE, [0, 0, 0, 1, 0], mut l.to_client)
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.end_client == .Some(refused(tls13.UNEXPECTED_MESSAGE))
+    assert l.end_server == .Some(Closed { alert: tls13.UNEXPECTED_MESSAGE, from_peer: true })
+}
+
+test "TLS 1.2 alerts: a warning says nothing, a fatal one ends the session" {
+    let certs = fx_certs()
+    let got = after_handshake12(certs, "", ALERT, [2, 80], false)
+    assert got.0 == .Some(Closed { alert: 80, from_peer: true }) && got.1 is .None
+    let warned = after_handshake12(certs, "", ALERT, [1, 100], false)
+    assert warned.0 is .None && warned.1 is .None
+    assert refuses(after_handshake12(certs, "", ALERT, [1], false), tls13.DECODE_ERROR)
+    // Warnings without end are refused like any records that carry nothing.
+    let l = Link.new()
+    let (c, s) = connected12(mut l, certs, "example.test", 0)
+    for _ in 0..32 { c.seal.seal(ALERT, [1, 100], mut l.to_server) }
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.is_clean()
+    c.seal.seal(APPLICATION_DATA, "", mut l.to_server)
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.end_server == .Some(refused(tls13.UNEXPECTED_MESSAGE))
+}
+
+test "a change_cipher_spec out of place ends a TLS 1.2 handshake" {
+    let certs = fx_certs()
+    let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    s.newest = tls12.VERSION
+    let l = Link.new()
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let _ = try { c.feed_client(mut rx, mut plain, mut l.to_server, fx_trust())?; true } catch { _ => false }
+    // Before the key exchange.
+    l.to_server.push_bytes(COMPAT_RECORD)
+    l.server_reads(mut s, certs, 0)
+    assert l.end_server == .Some(refused(tls13.UNEXPECTED_MESSAGE))
+    // The alert is in the clear, after the server's flight.
+    let n: u64 = l.to_client.len()
+    assert std.bytes.eq(l.to_client.view_of()[n - 7..n], [ALERT, 3, 3, 0, 2, 2, tls13.UNEXPECTED_MESSAGE])
+}
+
+test "TLS 1.2 keys that have sealed all they may end the session with close_notify" {
+    let certs = fx_certs()
+    let l = Link.new()
+    let (c, s) = connected12(mut l, certs, "example.test", 0)
+    s.seal.seq = AES_GCM_SEAL_LIMIT - 3
+    c.open.seq = AES_GCM_SEAL_LIMIT - 3
+    s.seal("a", mut l.to_client)
+    s.seal("b", mut l.to_client)
+    assert s.is_ready() && s.seal.seq == AES_GCM_SEAL_LIMIT - 1
+    // The last record these keys may seal says that no more follows.
+    s.seal("c", mut l.to_client)
+    assert !s.is_ready() && s.version() == 0
+    l.client_reads(mut c, fx_trust(), 0)
+    assert l.end_client is .None && std.bytes.eq(l.at_client.view_of(), "ab") && c.peer_closed()
+    let before: u64 = l.to_client.len()
+    s.seal("d", mut l.to_client)
+    s.close(mut l.to_client)
+    assert l.to_client.len() == before
+    c.seal("more", mut l.to_server)
+    l.server_reads(mut s, certs, 0)
+    assert l.end_server == .Some(refused(tls13.CLOSE_NOTIFY)) && l.at_server.len() == 0
+}
+
+test "no change to the bytes of a TLS 1.2 handshake does anything but end it" {
+    let certs = fx_certs()
+    let rng: u64 = 0x2545f4914f6cdd1d
+    let ended: u64 = 0
+    for round in 0..300 {
+        let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+        let s = Session.server(fx_seed(2), FX_NOW_MS)
+        s.newest = tls12.VERSION
+        let l = Link.new()
+        let rx = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let _ = try { c.feed_client(mut rx, mut plain, mut l.to_server, fx_trust())?; true } catch { _ => false }
+        l.server_reads(mut s, certs, 0)
+        // A third of the rounds change the server's flight, the others the client's second or
+        // the server's last.
+        if round % 3 != 0 {
+            l.client_reads(mut c, fx_trust(), 0)
+            if round % 3 == 2 { l.server_reads(mut s, certs, 0) }
+        }
+        let free: bool = false
+        if round % 3 == 1 {
+            let at: u64 = next(mut rng) % l.to_server.len()
+            l.to_server.set(at, l.to_server.byte(at) ^ (1 + next(mut rng) % 255).to_u8())
+            // The version in the header of a record in the clear is read by no one.
+            let second: u64 = 5 + std.bytes.load_u16_be(l.to_server.view_of(), 3).to_u64()
+            free = at == 1 || at == 2 || at == second + 1 || at == second + 2
+        } else {
+            let at: u64 = next(mut rng) % l.to_client.len()
+            l.to_client.set(at, l.to_client.byte(at) ^ (1 + next(mut rng) % 255).to_u8())
+            free = at == 1 || at == 2
+        }
+        l.run(mut c, mut s, certs, fx_trust(), 0)
+        if !l.is_clean() { ended = ended + 1 }
+        assert (c.is_ready() && s.is_ready()) == free
+    }
+    assert ended > 280
+}
+
+test "a TLS 1.2 session in use allocates nothing once its buffers have grown" {
+    let certs = fx_certs()
+    let l = Link.new()
+    let (c, s) = connected12(mut l, certs, "example.test", 0)
+    let data = pattern(50_000)
+    let wire = std.bytes.Bytes.with_capacity(70_000)
+    let plain = std.bytes.Bytes.with_capacity(70_000)
+    let tx = std.bytes.Bytes.new()
+    c.seal(data.view_of(), mut wire)
+    let _ = try { s.feed(mut wire, mut plain, mut tx, certs.tls)?; true } catch { _ => false }
+    s.seal(data.view_of(), mut wire)
+    let _ = try { c.open(mut wire, mut plain, mut tx)?; true } catch { _ => false }
+    assert c.version() == tls12.VERSION
+    assert steady_session(mut c, mut s, certs, data.view_of(), mut wire, mut plain, mut tx)
+    assert steady_session(mut c, mut s, certs, data.view_of()[0..100], mut wire, mut plain, mut tx)
+}

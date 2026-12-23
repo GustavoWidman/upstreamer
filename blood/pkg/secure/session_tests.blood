@@ -429,10 +429,10 @@ fn clear_alert(got: (Option<Closed>, Vec<u8>), alert: u8) -> bool {
     got.0 == .Some(refused(alert)) && std.bytes.eq(got.1.view_of(), [21, 3, 3, 0, 2, 2, alert])
 }
 
-/// The ClientHello of a client held to TLS 1.2: no supported_versions, suites of that version.
+/// The ClientHello of a client held to TLS 1.1: no supported_versions.
 fn old_hello() -> Vec<u8> {
     let out = std.bytes.Bytes.new()
-    out.push_bytes([22, 3, 1, 0, 0, 1, 0, 0, 0, 3, 3])
+    out.push_bytes([22, 3, 1, 0, 0, 1, 0, 0, 0, 3, 2])
     for i in 0..32 { out.push_byte(i.to_u8()) }
     out.push_bytes([0, 0, 4, 0xc0, 0x2b, 0xc0, 0x2f, 1, 0])
     let exts: [u8; 21] = [0, 0, 0, 17, 0, 15, 0, 0, 12, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x74, 0x65, 0x73, 0x74]
@@ -443,7 +443,7 @@ fn old_hello() -> Vec<u8> {
     out.into_vec()
 }
 
-test "what is not a TLS 1.3 hello is refused in the clear" {
+test "what is no hello of a version that is spoken is refused in the clear" {
     assert clear_alert(first_answer(old_hello().view_of()), tls13.PROTOCOL_VERSION)
     assert clear_alert(first_answer("GET / HTTP/1.1\r\nHost: example.test\r\n\r\n"), tls13.UNEXPECTED_MESSAGE)
     assert clear_alert(first_answer(COMPAT_RECORD), tls13.UNEXPECTED_MESSAGE)
@@ -460,14 +460,14 @@ test "what is not a TLS 1.3 hello is refused in the clear" {
     assert waiting.0 is .None && waiting.1.len() == 0
 }
 
-test "a client refuses a server that answers with TLS 1.2" {
+test "a client refuses a server that answers with TLS 1.1" {
     let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
     let rx = std.bytes.Bytes.new()
     let plain = std.bytes.Bytes.new()
     let hello = std.bytes.Bytes.new()
     let _ = try { c.feed_client(mut rx, mut plain, mut hello, fx_trust())?; true } catch { _ => false }
-    // A TLS 1.2 ServerHello: the session id echoed, no supported_versions.
-    rx.push_bytes([22, 3, 3, 0, 0, 2, 0, 0, 0, 3, 3])
+    // A TLS 1.1 ServerHello: the session id echoed, no supported_versions.
+    rx.push_bytes([22, 3, 2, 0, 0, 2, 0, 0, 0, 3, 2])
     for i in 0..32 { rx.push_byte(i.to_u8()) }
     rx.push_byte(32)
     rx.push_bytes(hello.view_of()[44..76])

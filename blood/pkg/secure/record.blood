@@ -1,5 +1,6 @@
-/// TLS 1.3 record protection (RFC 8446 §5): one direction's key, IV and record count, and the
-/// sealing and opening of single records.
+/// Record protection, of TLS 1.3 (RFC 8446 §5) and of the AEAD suites of TLS 1.2 (RFC 5246
+/// §6.2.3.3): one direction's key, IV and record count, and the sealing and opening of single
+/// records.
 namespace secure
 
 /// The most content one record carries (§5.1).
@@ -15,6 +16,10 @@ priv const APPLICATION_DATA: u8 = 23
 /// Records sealed under one AES-GCM key before it is replaced (§5.5); ChaCha20-Poly1305 has
 /// no limit a connection reaches.
 priv const AES_GCM_SEAL_LIMIT: u64 = 1 << 24
+/// What a protected TLS 1.2 record may add to its content (RFC 5246 §6.2.3).
+priv const OLDER_EXPANSION: u64 = 2048
+/// The nonce bytes an AES-GCM record of TLS 1.2 carries in front (RFC 5288 §3).
+priv const EXPLICIT_NONCE: u64 = 8
 
 priv fn zero(mut b: [u8]) { std.mem.volatile_zero(mut b) }
 
@@ -24,6 +29,9 @@ priv fn refused(code: u8) -> Closed { Closed { alert: code, from_peer: false } }
 /// they have protected.
 struct Half {
     live: bool
+    /// Whether the keys are those of TLS 1.2, whose records show their type and carry no
+    /// padding.
+    older: bool
     suite: tls.CipherSuite
     secret: [u8; 48]
     aes: std.crypto.AesGcmKey
@@ -36,6 +44,7 @@ struct Half {
 fn Half.new() -> Half {
     Half {
         live: false,
+        older: false,
         suite: tls.CipherSuite.Aes128GcmSha256,
         secret: [0; 48],
         aes: std.crypto.Wipe.wipe_blank(),
@@ -63,6 +72,23 @@ fn Half.install(mut h: Half, suite: tls.CipherSuite, secret: [u8; 48]) {
     h.secret = secret
     h.seq = 0
     h.live = true
+    h.older = false
+}
+
+/// Takes a key and an IV of TLS 1.2 (`tls12.Keys`) and counts records from zero. `suite` is
+/// the TLS 1.3 suite with the same AEAD. These keys are never replaced.
+fn Half.install12(mut h: Half, suite: tls.CipherSuite, key: [u8; 32], iv: [u8; 12]) {
+    if suite.aead() is tls.AeadAlg.ChaCha20Poly1305 {
+        h.chacha = key
+    } else {
+        try { h.aes.init_in_place(key[0..suite.aead().key_len()])? } catch { _ => () }
+    }
+    h.iv = iv
+    h.suite = suite
+    zero(mut h.secret)
+    h.seq = 0
+    h.live = true
+    h.older = true
 }
 
 /// Moves to the next generation of keys (§7.2).
@@ -106,6 +132,10 @@ fn Half.seal(mut h: Half, ty: u8, d: [u8], mut tx: std.bytes.Bytes) requires h.l
 /// Appends to `tx` one protected record of inner type `ty` that carries `a` and then `b`,
 /// neither copied on the way.
 fn Half.seal2(mut h: Half, ty: u8, a: [u8], b: [u8], mut tx: std.bytes.Bytes) requires h.live && a.len + b.len <= MAX_PLAINTEXT {
+    if h.older {
+        h.seal12(ty, a, b, mut tx)
+        return
+    }
     let len: u64 = a.len + b.len + 1 + TAG
     let header: [u8; 5] = [APPLICATION_DATA, 3, 3, (len >> 8).to_u8(), (len & 0xff).to_u8()]
     let inner: [u8; 1] = [ty]
@@ -154,4 +184,68 @@ fn Half.open(mut h: Half, header: [u8], body: [u8], mut out: std.bytes.Bytes) ->
     out.truncate(end - 1)
     h.seq = h.seq + 1
     ty
+}
+
+/// What a TLS 1.2 record authenticates beside its content (RFC 5246 §6.2.3.3): the record
+/// count, the type, the version and the length of the content.
+priv fn older_aad(seq: u64, ty: u8, major: u8, minor: u8, len: u64) -> [u8; 13] {
+    let aad: [u8; 13] = [0; 13]
+    std.bytes.store_u64_be_slice(mut aad, 0, seq)
+    aad[8] = ty
+    aad[9] = major
+    aad[10] = minor
+    aad[11] = (len >> 8).to_u8()
+    aad[12] = (len & 0xff).to_u8()
+    aad
+}
+
+/// `seal2` under keys of TLS 1.2. An AES-GCM record carries the eight bytes of its count as
+/// the explicit part of its nonce (RFC 5288 §3); a ChaCha20-Poly1305 record carries none
+/// (RFC 7905 §2).
+priv fn Half.seal12(mut h: Half, ty: u8, a: [u8], b: [u8], mut tx: std.bytes.Bytes) requires h.live && a.len + b.len <= MAX_PLAINTEXT {
+    let n: u64 = a.len + b.len
+    let chacha: bool = h.suite.aead() is tls.AeadAlg.ChaCha20Poly1305
+    let len: u64 = n + TAG + if chacha { 0 } else { EXPLICIT_NONCE }
+    let header: [u8; 5] = [ty, 3, 3, (len >> 8).to_u8(), (len & 0xff).to_u8()]
+    let aad: [u8; 13] = older_aad(h.seq, ty, 3, 3, n)
+    let mark: u64 = tx.len()
+    tx.push_bytes(header)
+    if chacha {
+        let nonce: [u8; 12] = h.nonce()
+        try { std.crypto.chacha20_poly1305_seal_spans(h.chacha, nonce, aad, a, b, "", mut tx)? } catch { _ => tx.truncate(mark) }
+    } else {
+        let nonce: [u8; 12] = h.iv
+        for i in 0..EXPLICIT_NONCE { nonce[4 + i] = aad[i] }
+        tx.push_bytes(aad[0..EXPLICIT_NONCE])
+        try { h.aes.seal_spans(nonce, aad, a, b, "", mut tx)? } catch { _ => tx.truncate(mark) }
+    }
+    h.seq = h.seq + 1
+}
+
+/// Opens the body of the TLS 1.2 record whose five-byte header is `header`, and appends its
+/// content to `out`, which is as it was when the record is refused: `bad_record_mac` for one
+/// that does not authenticate or is too short to, `record_overflow` for one with more content
+/// than a record may carry (RFC 5246 §6.2.3, §7.2.2).
+fn Half.open12(mut h: Half, header: [u8], body: [u8], mut out: std.bytes.Bytes) fails { Closed }
+    requires h.live && h.older && header.len == HEADER {
+    let chacha: bool = h.suite.aead() is tls.AeadAlg.ChaCha20Poly1305
+    let front: u64 = if chacha { 0 } else { EXPLICIT_NONCE }
+    if body.len < front + TAG { fail refused(tls13.BAD_RECORD_MAC) }
+    let n: u64 = body.len - front - TAG
+    if n > MAX_PLAINTEXT { fail refused(tls13.RECORD_OVERFLOW) }
+    let aad: [u8; 13] = older_aad(h.seq, header[0], header[1], header[2], n)
+    let mark: u64 = out.len()
+    let opened: bool = if chacha {
+        let nonce: [u8; 12] = h.nonce()
+        try { std.crypto.chacha20_poly1305_open(h.chacha, nonce, aad, body, mut out)?; true } catch { _ => false }
+    } else {
+        let nonce: [u8; 12] = h.iv
+        for i in 0..EXPLICIT_NONCE { nonce[4 + i] = body[i] }
+        try { h.aes.open(nonce, aad, body[EXPLICIT_NONCE..body.len], mut out)?; true } catch { _ => false }
+    }
+    if !opened {
+        out.truncate(mark)
+        fail refused(tls13.BAD_RECORD_MAC)
+    }
+    h.seq = h.seq + 1
 }

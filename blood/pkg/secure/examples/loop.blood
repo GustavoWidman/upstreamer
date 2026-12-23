@@ -85,6 +85,14 @@ fn suite_name(s: Option<tls.CipherSuite>) -> str {
     }
 }
 
+fn version_name(v: u16) -> str {
+    match v {
+        0x0304 => "1.3"
+        0x0303 => "1.2"
+        _ => "none"
+    }
+}
+
 fn flush(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
     if tx.is_empty() { return true }
     let sent: bool = try { std.sys.Net.send(fd, tx.view_of())?; true } catch { _ => false }
@@ -165,7 +173,7 @@ fn serve_one(fd: std.os.Fd, ctx: tls13.Context) needs { std.sys.Net, std.sys.Std
     }
     let alpn: str = std.bytes.Bytes.from_vec(std.slice.to_vec(s.alpn())).into_str_lossy()
     let name: str = std.bytes.Bytes.from_vec(std.slice.to_vec(s.server_name())).into_str_lossy()
-    std.sys.Stdio.eprintln("server: name=$name suite=${suite_name(s.suite())} resumed=${s.resumed()} alpn=$alpn answered=$answered end=$outcome")
+    std.sys.Stdio.eprintln("server: name=$name tls=${version_name(s.version())} suite=${suite_name(s.suite())} resumed=${s.resumed()} alpn=$alpn answered=$answered end=$outcome")
     s.wipe()
 }
 
@@ -273,7 +281,7 @@ fn connect_once(port: u16, name: tls.ServerName, trust: tls13.Trust, what: str, 
     let shown = std.bytes.Bytes.new()
     for b in line { shown.push_byte(if b < 0x20 || b > 0x7e { '.' } else { b }) }
     let status: str = shown.into_str_lossy()
-    say("client: suite=${suite_name(s.suite())} resumed=${s.resumed()} end=$outcome bytes=$got sha256=${sha256(sum)} first=$status")
+    say("client: tls=${version_name(s.version())} suite=${suite_name(s.suite())} resumed=${s.resumed()} end=$outcome bytes=$got sha256=${sha256(sum)} first=$status")
     let next: Option<tls13.Ticket> = s.take_ticket()
     s.wipe()
     std.sys.Net.close_quiet(move fd)
