@@ -5,7 +5,7 @@ namespace route
 /// The seed of hashes that must agree everywhere: a consistent-hash key reaches the same origin
 /// on every core, after a restart, and on every replica with the same members. Limits use a seed
 /// a client cannot know, so it cannot aim its key at another's bucket.
-pub const FIXED_SEED: u64 = 0
+pub const FIXED_SEED: u64 = msg.FIXED_SEED
 
 /// The hash of a request's key. `.None` for an empty expansion: the request has no key. Every
 /// form hashes the bytes its template would expand to, or the address's own bytes, and constants
@@ -13,24 +13,24 @@ pub const FIXED_SEED: u64 = 0
 pub fn key_hash(k: plan.KeyPlan, mut x: exchange.Exchange, seed: u64) -> Option<u64> {
     match k {
         .RemoteHost => .Some(match canonical(x.client) {
-            .V4(a) => hash_bytes(a.octets(), seed),
-            .V6(a) => hash_bytes(a.octets(), seed),
+            .V4(a) => msg.hash_bytes(a.octets(), seed),
+            .V6(a) => msg.hash_bytes(a.octets(), seed),
         }),
         .RemoteNet => .Some(match canonical(x.client) {
-            .V4(a) => hash_bytes(a.octets(), seed),
+            .V4(a) => msg.hash_bytes(a.octets(), seed),
             .V6(a) => {
                 let octets = a.octets()
-                hash_bytes(octets[0..8], seed)
+                msg.hash_bytes(octets[0..8], seed)
             },
         }),
         .Const(h) => .Some(h),
         .Header(name) => {
             let v = joined(mut x, name) ?? return .None
-            if v.len() == 0 { .None } else { .Some(hash_bytes(v, seed)) }
+            if v.len() == 0 { .None } else { .Some(msg.hash_bytes(v, seed)) }
         },
         .Template(t) => {
             let s = expand(t, mut x)
-            if s.is_empty() { .None } else { .Some(hash_bytes(x.text(s), seed)) }
+            if s.is_empty() { .None } else { .Some(msg.hash_bytes(x.text(s), seed)) }
         },
     }
 }
@@ -44,10 +44,4 @@ fn joined(mut x: exchange.Exchange, name: msg.HeaderName) -> Option<[u8]> from {
     let start = x.arena.len()
     push_joined(x.req.fields, name, mut x.arena)
     .Some(exchange.text_since(x.arena, start).get(x.arena))
-}
-
-/// The 64-bit hash of rustc-hash 2 for one byte string. Not collision resistant without a secret
-/// seed.
-pub fn hash_bytes(d: [u8], seed: u64) -> u64 {
-    seed.wrapping_add(msg.mix_bytes(d)).wrapping_mul(msg.HASH_STEP).rotate_left(26)
 }

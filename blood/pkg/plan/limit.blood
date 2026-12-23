@@ -28,7 +28,7 @@ fn Compiler.key(mut c: Compiler, src: str, at: Where, mut scope: Scope) -> KeyPl
             c.error(at, "a key that is always empty never selects a bucket or an origin")
             fail Reported {}
         }
-        return .Const(std.hash.xxh64(text, 0))
+        return .Const(msg.hash_bytes(text, msg.FIXED_SEED))
     }
     match t.as_placeholder() {
         .Some(.RemoteHost) => .RemoteHost,

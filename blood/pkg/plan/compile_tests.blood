@@ -274,7 +274,7 @@ test "keys are specialised and read the request alone" {
     let c = Compiler.new(.None)
     assert key_of(mut c, "{remote_host}", .None) == .Some(KeyPlan.RemoteHost)
     assert key_of(mut c, "{remote_net}", .None) == .Some(KeyPlan.RemoteNet)
-    assert key_of(mut c, "all", .None) == .Some(KeyPlan.Const(std.hash.xxh64("all", 0)))
+    assert key_of(mut c, "all", .None) == .Some(KeyPlan.Const(msg.hash_bytes("all", msg.FIXED_SEED)))
     assert key_of(mut c, "{header.X-Api-Key}", .None) is .Some(.Header(name)) && name.lower == "x-api-key"
     assert key_of(mut c, "{header.x-api-key}:{remote_net}", .None) is .Some(.Template(_))
     assert c.diags.len() == 0

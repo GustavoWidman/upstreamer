@@ -124,7 +124,6 @@ route.request_headers(ops: Vec<plan.HeaderOp>, mut x: Exchange)      a proxy ste
 route.expand(t: plan.Template, mut x: Exchange) -> msg.Span          into x.arena
 route.expand_field(t, mut x) -> msg.Span                             control bytes become spaces
 route.key_hash(k: plan.KeyPlan, mut x: Exchange, seed) -> Option<u64>
-route.hash_bytes(d: [u8], seed) -> u64                               FIXED_SEED for `.Const` keys
 route.client_address(trust: plan.TrustPlan, mut x: Exchange)         sets x.client and x.trusted_peer
 route.write_forwarded_for(req, conn, trusted_peer, mut out)          the chain a trusted peer sent, then the peer
 

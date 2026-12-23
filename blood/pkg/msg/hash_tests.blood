@@ -1,0 +1,14 @@
+namespace msg
+
+test "the hash is that of rustc-hash" {
+    let cases: Vec<(Vec<u8>, u64)> = [
+        ([], 17606491139363777937),
+        ([0], 5448590020104574886),
+        ([0, 0, 0, 0, 0, 0], 16766921560080789783),
+        ([1], 5922447956811044110),
+        ([2], 5229781508510959783),
+        (std.bytes.of_str("uwu"), 7168164714682931527),
+        (std.bytes.of_str("These are some bytes for testing rustc_hash."), 2349210501944688211),
+    ]
+    for i in 0..cases.len() { assert hash_bytes(cases[i].0, FIXED_SEED) == cases[i].1 }
+}
