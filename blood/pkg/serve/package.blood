@@ -6,10 +6,10 @@ Package {
         Dep { name: "msg" }
         Dep { name: "plan" }
         Dep { name: "exchange" }
-        Dep { name: "sys" }
+        Dep { name: "sys", allow_ffi: true }
         Dep { name: "h1" }
         Dep { name: "route" }
-        Dep { name: "files" }
+        Dep { name: "files", allow_ffi: true }
         Dep { name: "limit" }
     ]
 }

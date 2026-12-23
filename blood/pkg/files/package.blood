@@ -8,6 +8,6 @@ Package {
         Dep { name: "msg" }
         Dep { name: "plan" }
         Dep { name: "exchange" }
-        Dep { name: "sys" }
+        Dep { name: "sys", allow_ffi: true }
     ]
 }
