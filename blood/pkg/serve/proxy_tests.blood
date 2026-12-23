@@ -1,6 +1,6 @@
 namespace serve
 
-priv const GET: str = "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+const GET: str = "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
 
 /// An answer that leaves its connection open.
 priv fn ok(body: str) -> str { "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
@@ -160,6 +160,38 @@ test "a listener that could not accept is tried again, and idle connections make
         let next = w.accepted(o)
         for p in [a.fd, b.fd, up.fd, next.fd] { sys.close(p) }
         assert w.until_quiet()
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "a connection its origin closes with the response does not stay in the pool" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'proxy':'${url(o)}'}]")?
+        let a = w.client(GET)
+        for _i in 0..20 {
+            let up = w.accepted(o)
+            assert w.until(mut up, "\r\n\r\n")
+            w.send(mut up, ok("first"))
+            up.close()
+            // Both reach the core in one event.
+            let wait = std.perf.now_ns() + 1_000_000
+            while std.perf.now_ns() < wait {}
+            assert w.until(mut a, "first")
+            let until = patience()
+            while w.k.rt.ups.live != 0 && std.perf.now_ns() < until { w.step() }
+            assert w.k.rt.ups.live == 0
+            a.got.clear()
+            w.send(mut a, GET)
+        }
+        let last = w.accepted(o)
+        assert w.until(mut last, "\r\n\r\n")
+        a.close()
+        // The client of a request on its way is watched after a while.
+        w.pass(WATCH_CLIENT_AFTER / 1_000_000 + 1)
+        assert w.until_quiet()
+        last.close()
         sys.close(o)
         w.end()
     }

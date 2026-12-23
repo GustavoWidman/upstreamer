@@ -1,0 +1,188 @@
+namespace serve
+
+// Clients and origins that do things in any order: send in pieces, read little or nothing, shut
+// down their side, leave. Whatever they do, the core must neither trap nor keep a slot, a
+// compressor or a descriptor of theirs.
+
+/// Numbers that look random and are the same for the same start, which is not 0.
+struct Dice { x: u64 }
+
+fn Dice.next(mut d: Dice) -> u64 {
+    d.x ^= d.x << 13
+    d.x ^= d.x >> 7
+    d.x ^= d.x << 17
+    d.x >> 11
+}
+
+fn Dice.below(mut d: Dice, n: u64) -> u64 { d.next() % n }
+
+/// A client or an origin, and what it has yet to say.
+priv struct Actor { p: Peer, out: std.bytes.Bytes }
+
+priv fn Actor.of(move p: Peer) -> Actor { Actor { p, out: std.bytes.Bytes.new() } }
+
+/// Says up to `n` more bytes.
+priv fn Actor.say(mut a: Actor, n: u64) needs { sys.Os } {
+    if a.p.fd < 0 { return }
+    let took = a.p.send(a.out.view_range(0, std.num.min(n, a.out.len())))
+    a.out.consume(took)
+}
+
+priv const REQUESTS: [str; 14] = [
+    "GET /text HTTP/1.1\r\nHost: a\r\n\r\n",
+    "GET /big.bin HTTP/1.1\r\nHost: a\r\n\r\n",
+    "GET /page.html HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n\r\n",
+    "GET /page.html HTTP/1.0\r\nHost: a\r\nAccept-Encoding: zstd\r\n\r\n",
+    "HEAD /page.html HTTP/1.1\r\nHost: a\r\nAccept-Encoding: zstd\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: zstd\r\n\r\n",
+    "GET / HTTP/1.0\r\nHost: a\r\nConnection: keep-alive\r\nAccept-Encoding: gzip\r\n\r\n",
+    "HEAD / HTTP/1.1\r\nHost: a\r\n\r\n",
+    "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n0123456789",
+    "PUT / HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+    "PUT / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX",
+    "GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: chat\r\n\r\nbytes of the tunnel",
+    "NONSENSE\r\n\r\n",
+]
+
+priv const RESPONSES: [str; 12] = [
+    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: BIG\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nContent-Length: 50000\r\n\r\ncut short",
+    "HTTP/1.1 304 Not Modified\r\nETag: \"a\"\r\n\r\n",
+    "HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",
+    "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: chat\r\n\r\nbytes back",
+    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok and more than that",
+    "nonsense\r\n\r\n",
+]
+
+/// Queues a response picked by the dice.
+priv fn respond_any(mut d: Dice, mut out: std.bytes.Bytes, filler: str) {
+    let which = d.below(RESPONSES.len())
+    out.push_str(RESPONSES[which].replace("BIG", "${filler.len()}"))
+    if which == 1 || which == 3 { out.push_str(filler) }
+    if which == 2 {
+        for part in 0..3 {
+            h1.write_chunk_head(mut out, filler.len())
+            out.push_str(filler)
+            out.push_str(h1.CHUNK_END)
+        }
+        out.push_str(h1.LAST_CHUNK)
+    }
+}
+
+/// A number for a new descriptor: the lowest that is free.
+priv fn free_descriptor() -> i32 needs { sys.Os } {
+    let fd = origin()
+    sys.close(fd)
+    fd
+}
+
+/// Plays one game of `moves` moves. Answers what the core kept, "" for nothing.
+priv fn play(seed: u64, moves: u64, dir: str, filler: str) -> str needs { sys.Os, std.sys.Clock, std.sys.Clock.TestControl } fails { Broken } {
+    let d = Dice { x: seed }
+    let o = origin()
+    let o2 = origin()
+    let top = "'timeouts':{'header':'3s','keepAlive':'4s'},"
+    let routes = "[{'encode':['zstd','gzip']},{'when':{'path':'/text'},'respond':{'body':'text'}},{'when':{'path':['/big.bin','/page.html']},'files':{'root':'$dir'}},{'proxy':{'to':['${url(o)}','${url(o2)}'],'retries':1,'failStatuses':[503]}}]"
+    let w = World.new(top, routes)?
+    let clients: Vec<Actor> = []
+    let origins: Vec<Actor> = []
+    for _m in 0..moves {
+        let move_ = d.below(20)
+        if move_ < 3 {
+            if clients.len() < 8 { clients.push(Actor.of(w.connect())) }
+        } else if move_ < 10 && clients.len() > 0 {
+            let i = d.below(clients.len())
+            match d.below(8) {
+                0 | 1 => clients[i].out.push_str(REQUESTS[d.below(REQUESTS.len())]),
+                2 | 3 => { let n = d.below(200); clients[i].say(n) },
+                4 => clients[i].say(1_000_000),
+                5 => { let n = 1 + d.below(300_000); clients[i].p.read(n); clients[i].p.got.clear() },
+                6 => { if d.below(4) == 0 { sys.shutdown_write(clients[i].p.fd) ?? () } },
+                _ => { if d.below(3) == 0 { clients[i].p.close(); let _ = try clients.swap_remove(i) } },
+            }
+        } else if move_ < 17 {
+            for l in [o, o2] {
+                let fd = try { sys.accept(l)?.fd } catch { _ => -1 }
+                if fd >= 0 { origins.push(Actor.of(Peer.of(fd))) }
+            }
+            if origins.len() > 0 {
+                let i = d.below(origins.len())
+                match d.below(8) {
+                    0 | 1 | 2 => {
+                        origins[i].p.read(100_000)
+                        if origins[i].p.has("\r\n\r\n") {
+                            origins[i].p.got.clear()
+                            respond_any(mut d, mut origins[i].out, filler)
+                        }
+                    },
+                    3 | 4 => { let n = d.below(5000); origins[i].say(n) },
+                    5 => origins[i].say(10_000_000),
+                    6 => { if d.below(4) == 0 { sys.shutdown_write(origins[i].p.fd) ?? () } },
+                    _ => { if d.below(3) == 0 { origins[i].p.close(); let _ = try origins.swap_remove(i) } },
+                }
+            }
+        } else if move_ == 17 {
+            let n = d.below(1500)
+            w.pass(n)
+        } else if move_ == 18 {
+            match d.below(6) {
+                0 => {
+                    let next = try plan_of(top, routes)
+                    match move next { .Ok(p) => w.reload(move p), .Err(_) => {} }
+                },
+                1 => { let _ = w.k.rt.pools.found_no_port(d.below(2).to_u32(), w.k.rt.now_ms()) },
+                _ => {},
+            }
+        }
+        let n = d.below(4)
+        w.turns(n)
+    }
+    // Everybody leaves. What the core still holds has to go by itself.
+    for i in 0..clients.len() { clients[i].p.close() }
+    for i in 0..origins.len() { origins[i].p.close() }
+    sys.close(o)
+    sys.close(o2)
+    // Some waits are for the clock: a request on its way whose client is not watched yet, a
+    // connection that lingers. None is longer than the timeouts of the config and a dial's.
+    for _i in 0..200 {
+        if w.is_quiet() && w.k.rt.ups.live == 0 { break }
+        w.pass(100)
+        w.turns(50)
+    }
+    let until = patience()
+    while w.k.rt.ups.live != 0 && std.perf.now_ns() < until { w.step() }
+    let quiet = w.is_quiet()
+    let kept = if !quiet { "clients ${w.k.rt.clients.live}, jobs ${w.k.rt.jobs.live}" }
+        else if w.k.rt.ups.live != 0 { "${w.k.rt.ups.live} connections to origins" }
+        else if w.compressing() != 0 { "${w.compressing()} compressors" }
+        else if w.k.rt.names.pending.len() != 0 { "lookups" }
+        else { "" }
+    let held: u64 = 0
+    for i in 0..w.k.gens.len() { if w.k.gens[i] is .Some(_) { held += 1 } }
+    if held != 1 { kept = "$held generations" }
+    for i in 0..2u32 { if w.k.rt.pools.in_flight(i) != 0 { kept = "requests in flight" } }
+    w.end()
+    kept
+}
+
+test "clients and origins in any order leave nothing behind" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        sized("${dir.path()}/big.bin", 3_000_000)?
+        std.sys.Fs.write("${dir.path()}/page.html", std.bytes.of_str("<p>a paragraph</p>\n".repeat(20000)))?
+        let filler = "<p>another paragraph</p>\n".repeat(8000)
+        let free = free_descriptor()
+        for seed in 1..41u64 {
+            let kept = try { play(seed, 1500, "${dir.path()}", filler)? } catch { Broken { why } => why.clone() }
+            assert "seed $seed: $kept" == "seed $seed: "
+            assert free_descriptor() == free
+        }
+    }
+}

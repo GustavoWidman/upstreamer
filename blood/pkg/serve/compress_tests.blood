@@ -17,7 +17,7 @@ priv fn decoded(coding: str, d: [u8]) -> str {
     std.text.from_utf8_lossy(try { std.compress.zstd.decompress(d, 1 << 30)? } catch { _ => return "" })
 }
 
-priv fn World.compressing(w: World) -> u64 { w.k.rt.encoders.live(.Gzip) + w.k.rt.encoders.live(.Zstd) }
+fn World.compressing(w: World) -> u64 { w.k.rt.encoders.live(.Gzip) + w.k.rt.encoders.live(.Zstd) }
 
 priv fn ask(path: str, more: str) -> str { "GET $path HTTP/1.1\r\nHost: a\r\nAccept-Encoding: gzip\r\n$more\r\n" }
 

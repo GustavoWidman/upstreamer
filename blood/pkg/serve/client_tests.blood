@@ -1,0 +1,160 @@
+namespace serve
+
+priv fn World.here(routes: str) -> World needs { sys.Os, std.sys.Clock } fails { Broken } {
+    World.new("'timeouts':{'header':'3s','keepAlive':'10s'},", routes)?
+}
+
+priv const HERE: str = "[{'respond':{'body':'here'}}]"
+
+/// The phase of the core's only client; `Linger` when it has none.
+priv fn World.phase(w: World) -> Phase {
+    for x in w.k.rt.clients.items { if x is .Some(c) { return c.phase } }
+    .Linger
+}
+
+/// Runs the core until its only client is in `phase`.
+priv fn World.reaches(mut w: World, phase: Phase) -> bool needs { sys.Os, std.sys.Clock } {
+    let until = patience()
+    while std.perf.now_ns() < until {
+        if w.k.rt.clients.live > 0 && w.phase() == phase { return true }
+        w.step()
+    }
+    false
+}
+
+test "a request in pieces is answered once it is whole, and the connection rests without buffers" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let w = World.here(HERE)?
+        let c = w.connect()
+        assert w.reaches(.Idle)
+        for round in 0..3 {
+            for i in 0..GET.len() - 1 {
+                w.send(mut c, GET[i..i + 1])
+                w.turns(2)
+            }
+            assert w.reaches(.Head)
+            w.send(mut c, "\n")
+            let a = w.answer(mut c)
+            assert a.whole && std.text.from_utf8_lossy(a.body) == "here"
+            assert w.phase() == .Idle
+        }
+        for x in w.k.rt.clients.items { if x is .Some(v) { assert v.s.rx.cap() == 0 && v.s.tx.cap() == 0 } }
+        c.close()
+        assert w.until_quiet()
+        w.end()
+    }
+}
+
+test "pipelined requests are answered in order, each once" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let w = World.here("[{'respond':{'body':'{path}'}}]")?
+        let all = std.bytes.Bytes.new()
+        for i in 0..50 { all.push_str("GET /$i HTTP/1.1\r\nHost: a\r\n\r\n") }
+        let c = w.client(std.text.from_utf8_lossy(all))
+        for i in 0..50 { assert std.text.from_utf8_lossy(w.answer(mut c).body) == "/$i" }
+        w.turns(10)
+        c.read(1000)
+        assert c.got.len() == 0
+        c.close()
+        assert w.until_quiet()
+        w.end()
+    }
+}
+
+test "a head that does not come whole in time gets a 408, and a connection without one just closes" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let w = World.here(HERE)?
+        let c = w.client("GET / HT")
+        assert w.reaches(.Head)
+        w.pass(2900)
+        w.send(mut c, "TP")
+        w.turns(10)
+        // Further bytes do not extend it.
+        w.pass(200)
+        assert w.until(mut c, "HTTP/1.1 408")
+        c.close()
+        assert w.until_quiet()
+        let d = w.client(GET)
+        assert w.until(mut d, "here")
+        w.pass(9900)
+        assert w.phase() == .Idle
+        w.pass(200)
+        assert w.until_over(mut d)
+        assert !d.has("408")
+        d.close()
+        assert w.until_quiet()
+        w.end()
+    }
+}
+
+test "what is left of a short body is skipped, and a long one ends the connection" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let w = World.here(HERE)?
+        let c = w.client("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n01234")
+        assert w.answer(mut c).whole
+        assert w.reaches(.Discard)
+        w.send(mut c, "56789$GET")
+        assert w.answer(mut c).whole
+        assert w.phase() == .Idle
+        // One that never comes is waited for as long as a head.
+        w.send(mut c, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 10\r\n\r\n")
+        assert w.answer(mut c).whole
+        assert w.reaches(.Discard)
+        w.pass(3100)
+        assert w.until_over(mut c)
+        c.close()
+        assert w.until_quiet()
+        let d = w.client("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1000000\r\n\r\n01234")
+        assert w.until(mut d, "connection: close")
+        assert w.reaches(.Linger)
+        // The client's bytes are read for a while, so that the answer survives them.
+        w.send(mut d, "more")
+        w.turns(10)
+        assert w.phase() == .Linger && w.k.rt.clients.live == 1
+        w.pass(LINGER_NS / 1_000_000 + 1)
+        assert w.until_quiet()
+        d.close()
+        w.end()
+    }
+}
+
+test "a client that ends its side gets the answers to what it sent" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let w = World.here(HERE)?
+        let c = w.client("$GET$GET")
+        sys.shutdown_write(c.fd) ?? ()
+        assert w.until_over(mut c)
+        let first = c.answer(false)
+        assert first.whole
+        c.got.consume(first.len)
+        assert c.answer(false).whole
+        c.close()
+        // Half a head is no request.
+        let d = w.client("GET / HTTP/1.1\r\nHo")
+        sys.shutdown_write(d.fd) ?? ()
+        assert w.until_over(mut d)
+        assert d.got.len() == 0
+        d.close()
+        assert w.until_quiet()
+        w.end()
+    }
+}
+
+test "broken requests are refused and end their connection" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let w = World.here(HERE)?
+        for bad in [
+            "GET / HTTP/1.1\r\n\r\n", "GET  / HTTP/1.1\r\nHost: a\r\n\r\n", "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+        ] {
+            let c = w.client("$bad$GET")
+            assert w.until_over(mut c)
+            let a = c.answer(false)
+            assert a.head.starts_with("HTTP/1.1 400") && a.field("connection") == "close"
+            assert a.len == c.got.len()
+            c.close()
+            assert w.until_quiet()
+        }
+        w.end()
+    }
+}

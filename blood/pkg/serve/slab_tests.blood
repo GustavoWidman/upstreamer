@@ -1,0 +1,94 @@
+namespace serve
+
+test "a token of an earlier use of a slot does not match the slot" {
+    let s: Slab<u64> = Slab.new()
+    let a = s.reserve()
+    s.put(a, 1)
+    let gen = s.gens[a.to_u64()]
+    assert s.is_current(a, gen)
+    s.raise(a, READABLE | TIMER)
+    s.armed[a.to_u64()] = 9
+    assert s.take(a) == .Some(1)
+    // It is out: nobody else gets it.
+    assert s.take(a) == .None
+    assert s.out == 1
+    s.release(a)
+    assert !s.is_current(a, gen)
+    assert s.live == 0 && s.out == 0
+    // The next use starts clean.
+    let b = s.reserve()
+    assert b == a
+    assert s.flags_of(b) == 0 && s.armed[b.to_u64()] == 0
+    s.put(b, 2)
+    assert s.is_current(b, gen + 1)
+    assert !s.is_current(7, 0)
+    assert s.take(NONE) == .None
+}
+
+test "the count of uses goes round within the bits a token has for it" {
+    let s: Slab<u64> = Slab.new()
+    let a = s.reserve()
+    s.gens[a.to_u64()] = 0x0fff_ffff
+    let last = token(KIND_CLIENT, 0x0fff_ffff, a)
+    assert token_kind(last) == KIND_CLIENT && token_gen(last) == 0x0fff_ffff && token_index(last) == a
+    s.release(a)
+    assert s.gens[a.to_u64()] == 0
+    for kind in [KIND_LISTENER, KIND_CLIENT, KIND_UP, KIND_WAKE, KIND_JOB, KIND_PROBE, KIND_UDP] {
+        let t = token(kind, 0x0abc_def0, 0xffff_fffe)
+        assert token_kind(t) == kind && token_gen(t) == 0x0abc_def0 && token_index(t) == 0xffff_fffe
+    }
+}
+
+test "slots in any order of use hold what was put there" {
+    let s: Slab<u64> = Slab.new()
+    let d = Dice { x: 5 }
+    let model: Vec<(u32, u64)> = []
+    for n in 0..20000u64 {
+        if model.len() == 0 || d.below(5) < 3 && model.len() < 200 {
+            let i = s.reserve()
+            for m in model { assert m.0 != i }
+            s.put(i, n)
+            model.push((i, n))
+        } else {
+            let m = model.swap_remove(d.below(model.len())) ?? (NONE, 0)
+            assert s.take(m.0) == .Some(m.1)
+            if d.below(4) == 0 {
+                s.put(m.0, m.1 + 1)
+                model.push((m.0, m.1 + 1))
+            } else { s.release(m.0) }
+        }
+        assert s.live == model.len() && s.out == 0
+    }
+    assert s.items.len() <= 200
+}
+
+test "timers come due in the order of their times, whatever order they were set in" {
+    let t = Timers.new()
+    let d = Dice { x: 11 }
+    assert t.next() == 0
+    assert t.pop_due(0xffff_ffff_ffff_ffff) is .None
+    let set: Vec<u64> = []
+    let now: u64 = 0
+    for _i in 0..5000 {
+        if d.below(3) < 2 {
+            let at = now + 1 + d.below(1000)
+            t.push(at, at * 2)
+            set.push(at)
+        } else {
+            now += d.below(300)
+            let before: u64 = 0
+            while true {
+                let due = t.pop_due(now) ?? break
+                assert due.at <= now && due.at >= before && due.token == due.at * 2
+                before = due.at
+                let at = set.find_index({ x => x == due.at }) ?? set.len()
+                assert at < set.len()
+                let _ = try set.swap_remove(at)
+            }
+            for x in set { assert x > now }
+        }
+        let first: u64 = 0
+        for x in set { if first == 0 || x < first { first = x } }
+        assert t.next() == first
+    }
+}

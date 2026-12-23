@@ -376,6 +376,8 @@ fn Up.await_head(mut u: Up, now: u64, px: Px) {
 fn Rt.settle_up(mut r: Rt, ui: u32, move u: Up) needs { sys.Os } {
     let at = ui.to_u64()
     if u.park || u.s.dead { r.keep_ticket(u.slot, mut u.s) }
+    // The poller does not report again that the origin closed: a pooled connection would stay.
+    if u.park && u.s.hup { u.s.dead = true }
     if !u.s.dead && u.park {
         u.park = false
         u.job = NONE
