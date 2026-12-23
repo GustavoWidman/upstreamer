@@ -1,0 +1,332 @@
+namespace observe
+
+// What a core keeps of the requests of one generation: counters in plain memory, and buffered
+// log lines. A request finishes on the `Local` it started on, so a count and a line always go
+// where the plan it ran under says, whatever was reloaded meanwhile.
+
+/// What is noted about a request until it is over.
+@derive(Copy)
+pub struct Started {
+    at: u64,
+    /// The request's fields in the exchange's arena, formatted while still as received.
+    request: msg.Span,
+    log: Option<u16>,
+    metrics: bool,
+}
+
+/// Where a series' cells begin on the core, and which series of the hub they are.
+@derive(Copy)
+struct Block { cells: u64, series: u64, len: u64 }
+
+pub linear struct Local {
+    priv hub: Hub,
+    priv files: Files,
+    /// The descriptors of `files`.
+    priv fds: Vec<i32>,
+    /// Whole lines, by log.
+    priv pending: Vec<std.bytes.Bytes>,
+    /// Another generation has taken over: lines are written at once.
+    priv superseded: bool,
+    priv dropped: u64,
+    priv stamp: Stamp,
+    priv scratch: str,
+    /// Counts not yet in the hub: a block for each route of the plan, then one for each origin
+    /// label. Empty when the plan collects no metrics.
+    priv cells: Vec<u64>,
+    priv changed: bool,
+    priv blocks: Vec<Block>,
+    priv routes: u64,
+    /// By origin, the first cell of its block. Origins with one label share theirs.
+    priv origins: Vec<u64>,
+    /// By origin, its label as the inside of a JSON string.
+    priv origin_names: Vec<std.bytes.Bytes>,
+    /// By limit table, the labels of the step that owns it.
+    priv limits: Vec<str>,
+    /// Connections are counted whether or not the plan collects metrics: one that closes later
+    /// may do so under a plan that does.
+    priv listeners: Vec<Listener>,
+}
+
+/// One core's accounting of the generation of `p`.
+pub fn Local.new(hub: Hub, files: Files, p: plan.Plan) -> Local {
+    let fds = files.open.with { o => o.fds.clone() }
+    let cells: u64 = 0
+    let blocks: Vec<Block> = []
+    let origins: Vec<u64> = []
+    let names: Vec<std.bytes.Bytes> = []
+    for o in p.origins {
+        let name = std.bytes.Bytes.new()
+        push_escaped(origin_label(o), mut name)
+        names.push(move name)
+    }
+    if p.metrics {
+        hub.totals.with_mutex { mut t =>
+            for r in p.routes {
+                blocks.push(Block { cells, series: t.hold(.Route, route_labels(r.site, r.route)), len: ROUTE_LEN })
+                cells += ROUTE_LEN
+            }
+            let seen: Map<str, u64> = Map.new()
+            for o in p.origins {
+                let labels = origin_labels(origin_label(o))
+                let known = seen.get(labels) ?? cells
+                if known < cells { origins.push(known); continue }
+                blocks.push(Block { cells, series: t.hold(.Upstream, labels), len: UPSTREAM_LEN })
+                origins.push(cells)
+                seen.insert(move labels, cells)
+                cells += UPSTREAM_LEN
+            }
+        }
+    }
+    let pending: Vec<std.bytes.Bytes> = []
+    for _ in 0..fds.len() { pending.push(std.bytes.Bytes.new()) }
+    Local {
+        hub: hub.share(),
+        files: files.share(),
+        fds: move fds,
+        pending: move pending,
+        superseded: false,
+        dropped: 0,
+        stamp: Stamp.new(),
+        scratch: "",
+        cells: Vec.filled(cells, 0u64),
+        changed: false,
+        blocks: move blocks,
+        routes: if p.metrics { p.routes.len() } else { 0 },
+        origins: move origins,
+        origin_names: move names,
+        limits: limit_labels(p),
+        listeners: [],
+    }
+}
+
+/// Ends the accounting of a generation no request uses any more, with everything counted in the
+/// hub and every line written.
+pub fn Local.release(move l: Local, now_ns: u64) needs { sys.Os } {
+    l.flush()
+    if l.dropped > 0 { log.warn("${l.dropped} access log lines dropped") }
+    l.publish(now_ns)
+    let Local { hub, files, blocks, .. } = move l
+    hub.totals.with_mutex { mut t => for b in blocks { t.let_go(b.series, now_ns) } }
+    Hub.release(move hub)
+    Files.release(move files)
+}
+
+/// Adds what was counted to the hub and writes the buffered lines. Answers how many lines were
+/// dropped since the last call. Once a second, for every generation the core holds.
+pub fn Local.tick(mut l: Local, now_ns: u64) -> u64 needs { sys.Os } {
+    l.publish(now_ns)
+    l.flush()
+    let dropped = l.dropped
+    l.dropped = 0
+    dropped
+}
+
+/// The core serves another generation: writes the buffered lines. A line of a request that is
+/// still under way is written as soon as it ends.
+pub fn Local.supersede(mut l: Local) needs { sys.Os } {
+    l.flush()
+    l.superseded = true
+}
+
+fn Local.flush(mut l: Local) needs { sys.Os } {
+    for i in 0..l.pending.len() { if l.pending[i].len() > 0 { l.write_log(i) } }
+}
+
+fn Local.write_log(mut l: Local, i: u64) needs { sys.Os } {
+    let lost = write_lines(l.fds[i], mut l.pending[i])
+    l.dropped += lost
+}
+
+/// Moves the counts of this core to the hub.
+fn Local.publish(mut l: Local, now_ns: u64) {
+    let changed = l.changed
+    l.changed = false
+    let cells = std.mem.take(mut l.cells)
+    let listeners = std.mem.take(mut l.listeners)
+    l.hub.totals.with_mutex { mut t =>
+        t.prune(now_ns)
+        if changed {
+            for b in l.blocks {
+                for i in 0..b.len {
+                    let n = cells[b.cells + i]
+                    if n != 0 {
+                        t.series[b.series].values[i] = t.series[b.series].values[i].wrapping_add(n)
+                        cells[b.cells + i] = 0
+                    }
+                }
+            }
+        }
+        for x in listeners { t.add_listener(x) }
+    }
+    listeners.clear()
+    l.cells = move cells
+    l.listeners = move listeners
+}
+
+/// Notes that a request begins, before anything rewrites it: a site that logs gets the fields of
+/// its line now, as the client sent them.
+pub fn start(mut l: Local, o: plan.Observe, mut x: exchange.Exchange, now_ns: u64) -> Started {
+    let request = if o.log is .Some(_) { request_fields(mut x, mut l.scratch) } else { msg.Span.empty() }
+    Started { at: now_ns, request, log: o.log, metrics: o.metrics }
+}
+
+/// The first attempt of a proxied request begins.
+@inline
+pub fn upstream_started(mut x: exchange.Exchange, now_ns: u64) {
+    x.upstream = exchange.Upstream { status: 0, started: now_ns, answered: 0 }
+}
+
+/// The last attempt got a response head.
+@inline
+pub fn upstream_answered(mut x: exchange.Exchange, status: u16, now_ns: u64) {
+    x.upstream.status = status
+    x.upstream.answered = now_ns
+}
+
+/// The last attempt failed. A cause is kept as a status below 100, which no answer has.
+@inline
+pub fn upstream_failed(mut x: exchange.Exchange, cause: Cause, now_ns: u64) {
+    x.upstream.status = cause.index() + 1
+    x.upstream.answered = now_ns
+}
+
+/// The response or tunnel is over: its line and its counts. `status` and `bytes` are what the
+/// client was sent, `unix_ms` the time of day. The route comes from `x.route`, the origin from
+/// `x.origin`, a limit's refusal from `x.refused`.
+pub fn finish(
+    mut l: Local, s: Started, x: exchange.Exchange, status: u16, bytes: u64, now_ns: u64, unix_ms: u64,
+) needs { sys.Os } {
+    let us = micros(s.at, now_ns)
+    if s.log is .Some(file) { l.log_line(file.to_u64(), s, x, status, bytes, us, unix_ms) }
+    if s.metrics { l.count(x, status, us) }
+}
+
+/// Whole microseconds from one reading of the clock to a later one.
+@inline
+fn micros(from: u64, to: u64) -> u64 { if to > from { (to - from) / 1000 } else { 0 } }
+
+fn Local.log_line(
+    mut l: Local, file: u64, s: Started, x: exchange.Exchange, status: u16, bytes: u64, us: u64, unix_ms: u64,
+) needs { sys.Os } {
+    if file >= l.fds.len() || l.fds[file] < 0 {
+        l.dropped += 1
+        return
+    }
+    if l.pending[file].cap() == 0 { l.pending[file].reserve(CAPACITY) }
+    let origin: u64 = match x.origin { .Some(o) => o.to_u64(), .None => l.origin_names.len() }
+    l.pending[file].push_str("{\"ts\":\"")
+    l.stamp.write(unix_ms, mut l.pending[file])
+    l.pending[file].push_str("\",")
+    l.pending[file].push_bytes(x.text(s.request))
+    l.pending[file].push_str(",\"status\":")
+    l.pending[file].push_u64(status.to_u64())
+    l.pending[file].push_str(",\"bytes\":")
+    l.pending[file].push_u64(bytes)
+    l.pending[file].push_str(",\"duration\":")
+    push_seconds(us, mut l.pending[file])
+    if origin < l.origin_names.len() {
+        l.pending[file].push_str(",\"upstream\":\"")
+        l.pending[file].push_bytes(l.origin_names[origin].view_of())
+        l.pending[file].push_str("\"}\n")
+    } else {
+        l.pending[file].push_str(",\"upstream\":null}\n")
+    }
+    if l.superseded || l.pending[file].len() >= FLUSH_AT { l.write_log(file) }
+}
+
+@inline
+fn Local.add(mut l: Local, cell: u64, n: u64) {
+    l.cells[cell] = l.cells[cell].wrapping_add(n)
+    l.changed = true
+}
+
+/// The series of a finished request, and of its origin when it was proxied.
+fn Local.count(mut l: Local, x: exchange.Exchange, status: u16, us: u64) {
+    if x.route.to_u64() < l.routes {
+        let at = x.route.to_u64() * ROUTE_LEN
+        l.add(at + REQUESTS + class(status), 1)
+        l.add(at + DURATION + bucket(us), 1)
+        l.add(at + DURATION_SUM, us)
+        if x.refused is .Some(r) && r.by == .Limit { l.add(at + REJECTED, 1) }
+    }
+    let answer = x.upstream.status
+    if answer == 0 { return }
+    if l.origin_block(x.origin ?? plan.NONE) is .Some(at) {
+        if answer.to_u64() <= CAUSES {
+            l.add(at + FAILURES + answer.to_u64() - 1, 1)
+        } else {
+            let took = micros(x.upstream.started, x.upstream.answered)
+            l.add(at + RESPONSES + class(answer), 1)
+            l.add(at + RESPONSE + bucket(took), 1)
+            l.add(at + RESPONSE_SUM, took)
+        }
+    }
+}
+
+@inline
+fn Local.origin_block(l: Local, origin: u16) -> Option<u64> {
+    if origin.to_u64() < l.origins.len() { .Some(l.origins[origin.to_u64()]) } else { .None }
+}
+
+/// A request of a pool is on its way to `origin`, or being answered by it.
+pub fn Local.began(mut l: Local, origin: u16) {
+    if l.origin_block(origin) is .Some(at) { l.add(at + IN_FLIGHT, 1) }
+}
+
+pub fn Local.ended(mut l: Local, origin: u16) {
+    if l.origin_block(origin) is .Some(at) { l.add(at + IN_FLIGHT, 0u64.wrapping_sub(1)) }
+}
+
+/// A failed attempt moved from `origin` to another one.
+pub fn Local.retried(mut l: Local, origin: u16) {
+    if l.origin_block(origin) is .Some(at) { l.add(at + RETRIES, 1) }
+}
+
+/// A 103 of `origin` was not passed on.
+pub fn Local.hint_dropped(mut l: Local, origin: u16) {
+    if l.origin_block(origin) is .Some(at) { l.add(at + HINTS_DROPPED, 1) }
+}
+
+/// A TCP or QUIC connection was accepted.
+pub fn Local.accepted(mut l: Local, listener: plan.ListenerKey) { l.connection(listener, ACCEPTED) }
+
+/// A connection that was accepted on `listener` ended.
+pub fn Local.closed(mut l: Local, listener: plan.ListenerKey) { l.connection(listener, CLOSED) }
+
+/// A TLS handshake over TCP ended, completed or not.
+pub fn Local.handshake(mut l: Local, listener: plan.ListenerKey, ok: bool) {
+    l.connection(listener, if ok { HANDSHAKES_OK } else { HANDSHAKES_FAILED })
+}
+
+fn Local.connection(mut l: Local, key: plan.ListenerKey, cell: u64) {
+    let at = l.listeners.len()
+    for i in 0..l.listeners.len() { if l.listeners[i].key == key { at = i; break } }
+    if at == l.listeners.len() { l.listeners.push(Listener { key, cells: [0; 4] }) }
+    l.listeners[at].cells[cell] += 1
+}
+
+/// The labels of each limit table: those its rejections are counted under.
+fn limit_labels(p: plan.Plan) -> Vec<str> {
+    let routes: Vec<u16> = Vec.filled(p.limits.len(), plan.NONE)
+    for s in p.sites { limit_routes(s.routes, mut routes) }
+    let out: Vec<str> = []
+    for i in 0..routes.len() {
+        let r = routes[i].to_u64()
+        out.push(if r < p.routes.len() {
+            route_labels(p.routes[r].site, p.routes[r].route)
+        } else {
+            route_labels(p.limits[i].site, p.limits[i].step)
+        })
+    }
+    out
+}
+
+fn limit_routes(b: plan.Block, mut out: Vec<u16>) {
+    for s in b.steps {
+        match s.action {
+            .Limit(l) => { if l.table.to_u64() < out.len() { out[l.table.to_u64()] = l.route } }
+            .Block(inner) => limit_routes(inner, mut out),
+            _ => {}
+        }
+    }
+}

@@ -1,0 +1,372 @@
+namespace observe
+
+// The text exposition format, version 0.0.4. `FAMILIES` is the one list of metric names, types
+// and help texts. The hub is locked only while its totals are copied; writing them out follows.
+
+pub const CONTENT_TYPE: str = "text/plain; version=0.0.4; charset=utf-8"
+
+/// The process's own figures. One the system does not give is left out.
+@derive(Copy)
+pub struct Process {
+    /// User and system time together.
+    cpu_us: u64 = 0,
+    resident_bytes: Option<u64> = .None,
+    virtual_bytes: Option<u64> = .None,
+    open_fds: Option<u64> = .None,
+    max_fds: Option<u64> = .None,
+    threads: Option<u64> = .None,
+    /// In microseconds since 1970; what the hub was made with when absent.
+    start_us: Option<u64> = .None,
+}
+
+enum Family {
+    Requests, RequestDuration, UpstreamResponses, UpstreamFailures, UpstreamResponse,
+    UpstreamHealthy, UpstreamInFlight, UpstreamRetries, UpstreamHintsDropped, LimitRejected,
+    LimitEvictions, ConnectionsOpen, Connections, Handshakes, DiscoveryEndpoints, DiscoverySynced,
+    Generation, Reloads, Build, ProcessCpu, ProcessResident, ProcessVirtual, ProcessFds,
+    ProcessMaxFds, ProcessStart, ProcessThreads,
+}
+
+struct FamilyText { family: Family, name: str, kind: str, help: str }
+
+const FAMILIES: [FamilyText; 26] = [
+    FamilyText { family: .Requests, name: "upstreamer_requests_total", kind: "counter",
+        help: "Requests answered, by site, nearest named step and status class." },
+    FamilyText { family: .RequestDuration, name: "upstreamer_request_duration_seconds", kind: "histogram",
+        help: "From the site's choice to the end of the response or tunnel." },
+    FamilyText { family: .UpstreamResponses, name: "upstreamer_upstream_responses_total", kind: "counter",
+        help: "Response heads received from an origin, by status class." },
+    FamilyText { family: .UpstreamFailures, name: "upstreamer_upstream_failures_total", kind: "counter",
+        help: "Attempts that got no usable response head, by cause." },
+    FamilyText { family: .UpstreamResponse, name: "upstreamer_upstream_response_seconds", kind: "histogram",
+        help: "From the first attempt to the origin's response head." },
+    FamilyText { family: .UpstreamHealthy, name: "upstreamer_upstream_healthy", kind: "gauge",
+        help: "Origins behind the label that may be picked now (not failing a probe, not ejected): 0 or 1 for an origin from the config, a count for a discovery source." },
+    FamilyText { family: .UpstreamInFlight, name: "upstreamer_upstream_in_flight", kind: "gauge",
+        help: "Requests waiting on or reading from an origin behind the label." },
+    FamilyText { family: .UpstreamRetries, name: "upstreamer_upstream_retries_total", kind: "counter",
+        help: "Attempts made on another origin after a failure." },
+    FamilyText { family: .UpstreamHintsDropped, name: "upstreamer_upstream_early_hints_dropped_total", kind: "counter",
+        help: "103 Early Hints from an origin that a step with earlyHints did not pass on: past the eighth of a request, larger than maxHeadBytes, or refused by the client's stream." },
+    FamilyText { family: .LimitRejected, name: "upstreamer_ratelimit_rejected_total", kind: "counter",
+        help: "Requests a limit step answered with 429." },
+    FamilyText { family: .LimitEvictions, name: "upstreamer_ratelimit_evictions_total", kind: "counter",
+        help: "Live buckets replaced because the table was full." },
+    FamilyText { family: .ConnectionsOpen, name: "upstreamer_connections_open", kind: "gauge",
+        help: "Downstream connections open now." },
+    FamilyText { family: .Connections, name: "upstreamer_connections_total", kind: "counter",
+        help: "Downstream connections accepted." },
+    FamilyText { family: .Handshakes, name: "upstreamer_tls_handshakes_total", kind: "counter",
+        help: "TLS handshakes over TCP, by result." },
+    FamilyText { family: .DiscoveryEndpoints, name: "upstreamer_discovery_endpoints", kind: "gauge",
+        help: "Ready endpoints a discovery source last reported." },
+    FamilyText { family: .DiscoverySynced, name: "upstreamer_discovery_synced", kind: "gauge",
+        help: "1 while the source's watch is connected and listed." },
+    FamilyText { family: .Generation, name: "upstreamer_config_generation", kind: "gauge",
+        help: "The generation being served." },
+    FamilyText { family: .Reloads, name: "upstreamer_config_reloads_total", kind: "counter",
+        help: "Reloads, by result." },
+    FamilyText { family: .Build, name: "upstreamer_build_info", kind: "gauge",
+        help: "The running build." },
+    FamilyText { family: .ProcessCpu, name: "process_cpu_seconds_total", kind: "counter",
+        help: "Total user and system CPU time spent in seconds." },
+    FamilyText { family: .ProcessResident, name: "process_resident_memory_bytes", kind: "gauge",
+        help: "Resident memory size in bytes." },
+    FamilyText { family: .ProcessVirtual, name: "process_virtual_memory_bytes", kind: "gauge",
+        help: "Virtual memory size in bytes." },
+    FamilyText { family: .ProcessFds, name: "process_open_fds", kind: "gauge",
+        help: "Number of open file descriptors." },
+    FamilyText { family: .ProcessMaxFds, name: "process_max_fds", kind: "gauge",
+        help: "Maximum number of open file descriptors." },
+    FamilyText { family: .ProcessStart, name: "process_start_time_seconds", kind: "gauge",
+        help: "Start time of the process since unix epoch in seconds." },
+    FamilyText { family: .ProcessThreads, name: "process_threads", kind: "gauge",
+        help: "Number of OS threads in the process." },
+]
+
+/// Series every plan has whatever its config: the generation, two reload results, the build and
+/// seven process figures.
+const FIXED_SERIES: u64 = 11
+
+const CLASS_LABELS: [str; 5] = ["1xx", "2xx", "3xx", "4xx", "5xx"]
+
+/// One label set of the exposition.
+@derive(Copy)
+struct Row {
+    /// None for a limit whose route has no series.
+    kind: Option<Kind>,
+    /// Into `Scrape.text`.
+    labels: msg.Span,
+    /// Its first value in `Scrape.values`.
+    at: u64,
+    /// The origins behind the label that may be picked; none for a label the plan does not name.
+    healthy: Option<u64>,
+    /// The evictions of the label's limit tables; none without one.
+    evictions: Option<u64>,
+}
+
+/// Everything a scrape writes, by label.
+struct Scrape {
+    text: std.bytes.Bytes,
+    values: Vec<u64>,
+    rows: Vec<Row>,
+    listeners: Vec<Listener>,
+    generation: u64,
+    reloads_ok: u64,
+    reloads_rejected: u64,
+}
+
+/// Appends the exposition of the whole process: this core's counts as of now, those of the
+/// others at most a second old. `healthy` says whether an origin of the plan may be picked, and
+/// `evictions` how many live buckets a limit table of the plan has lost.
+pub fn render(
+    mut l: Local, now_ns: u64, process: Process, healthy: |u16| -> bool, evictions: |u16| -> u64,
+    mut out: std.bytes.Bytes,
+) {
+    l.publish(now_ns)
+    let s = l.gather(healthy, evictions)
+    for f in FAMILIES {
+        out.push_str("# HELP ")
+        out.push_str(f.name)
+        out.push_byte(' ')
+        out.push_str(f.help)
+        out.push_str("\n# TYPE ")
+        out.push_str(f.name)
+        out.push_byte(' ')
+        out.push_str(f.kind)
+        out.push_byte('\n')
+        s.write_family(f, l.hub, process, mut out)
+    }
+}
+
+/// Copies the hub's totals and adds what the generation itself knows, sorted by label.
+fn Local.gather(l: Local, healthy: |u16| -> bool, evictions: |u16| -> u64) -> Scrape {
+    let s = Scrape {
+        text: std.bytes.Bytes.new(), values: [], rows: [], listeners: [],
+        generation: 0, reloads_ok: 0, reloads_rejected: 0,
+    }
+    // By series of the hub, its row.
+    let row_of: Vec<u64> = []
+    l.hub.totals.with_mutex { mut t =>
+        for x in t.series {
+            row_of.push(s.rows.len())
+            if x.labels.len() == 0 { continue }
+            let labels = exchange.push_text(mut s.text, x.labels)
+            s.rows.push(Row { kind: .Some(x.kind), labels, at: s.values.len(), healthy: .None, evictions: .None })
+            for v in x.values { s.values.push(v) }
+        }
+        for x in t.listeners { s.listeners.push(x) }
+        s.generation = t.generation
+        s.reloads_ok = t.reloads_ok
+        s.reloads_rejected = t.reloads_rejected
+    }
+    // By block of this core, how many of its origins are healthy.
+    for i in 0..l.origins.len() {
+        let b = l.blocks[l.routes + (l.origins[i] - l.routes * ROUTE_LEN) / UPSTREAM_LEN]
+        let row = row_of[b.series]
+        s.rows[row].healthy = .Some((s.rows[row].healthy ?? 0) + (if healthy(i.to_u16()) { 1 } else { 0 }))
+    }
+    for i in 0..l.limits.len() {
+        let row = s.rows.len()
+        for r in 0..s.rows.len() {
+            if std.bytes.eq(s.rows[r].labels.get(s.text), l.limits[i]) { row = r; break }
+        }
+        if row == s.rows.len() {
+            let labels = exchange.push_text(mut s.text, l.limits[i])
+            s.rows.push(Row { kind: .None, labels, at: 0, healthy: .None, evictions: .None })
+        }
+        s.rows[row].evictions = .Some((s.rows[row].evictions ?? 0).wrapping_add(evictions(i.to_u16())))
+    }
+    let text = s.text.view_of()
+    s.rows.sort_unstable_by { (a: Row, b: Row) -> std.Ordering => std.bytes.cmp(a.labels.get(text), b.labels.get(text)) }
+    s.listeners.sort_unstable_by { (a: Listener, b: Listener) -> std.Ordering => cmp_listener(a.key, b.key) }
+    s
+}
+
+/// By address, IPv4 first, then by kind.
+fn cmp_listener(a: plan.ListenerKey, b: plan.ListenerKey) -> std.Ordering {
+    let (x, y) = (listener_rank(a), listener_rank(b))
+    for i in 0..6u64 {
+        if x[i] < y[i] { return .Less }
+        if x[i] > y[i] { return .Greater }
+    }
+    .Equal
+}
+
+fn listener_rank(k: plan.ListenerKey) -> [u64; 6] {
+    let kind: u64 = match k.kind { .Http => 0, .Https => 1, .Quic => 2 }
+    match k.addr {
+        .V4 { ip, port } => [0, ip.bits().to_u64(), 0, port.to_u64(), 0, kind],
+        .V6 { ip, port, scope_id } => [1, ip.hi, ip.lo, port.to_u64(), scope_id.to_u64(), kind],
+    }
+}
+
+fn Scrape.labels(s: Scrape, r: Row) -> [u8] from { s } { r.labels.get(s.text) }
+
+fn Scrape.write_family(s: Scrape, f: FamilyText, hub: Hub, p: Process, mut out: std.bytes.Bytes) {
+    let name = f.name
+    match f.family {
+        .Requests => s.classes(name, .Route, REQUESTS, mut out),
+        .RequestDuration => s.histograms(name, .Route, DURATION, mut out),
+        .UpstreamResponses => s.classes(name, .Upstream, RESPONSES, mut out),
+        .UpstreamFailures => for r in s.rows {
+            if r.kind != .Some(.Upstream) { continue }
+            for i in 0..CAUSES {
+                sample(name, "", s.labels(r), "cause", CAUSE_LABELS[i], s.values[r.at + FAILURES + i], mut out)
+            }
+        },
+        .UpstreamResponse => s.histograms(name, .Upstream, RESPONSE, mut out),
+        .UpstreamHealthy => for r in s.rows {
+            if r.healthy is .Some(n) { sample(name, "", s.labels(r), "", "", n, mut out) }
+        },
+        .UpstreamInFlight => for r in s.rows {
+            if r.healthy is .Some(_) {
+                // A core may have added the end of a request whose beginning another
+                // generation has not added yet.
+                let n = s.values[r.at + IN_FLIGHT]
+                sample(name, "", s.labels(r), "", "", if n >> 63 == 0 { n } else { 0 }, mut out)
+            }
+        },
+        .UpstreamRetries => s.positive(name, RETRIES, mut out),
+        .UpstreamHintsDropped => s.positive(name, HINTS_DROPPED, mut out),
+        .LimitRejected => for r in s.rows {
+            let n = if r.kind == .Some(.Route) { s.values[r.at + REJECTED] } else { 0 }
+            if n > 0 || r.evictions is .Some(_) { sample(name, "", s.labels(r), "", "", n, mut out) }
+        },
+        .LimitEvictions => for r in s.rows {
+            if r.evictions is .Some(n) { sample(name, "", s.labels(r), "", "", n, mut out) }
+        },
+        .ConnectionsOpen => for x in s.listeners {
+            let (all, gone) = (x.cells[ACCEPTED], x.cells[CLOSED])
+            listener_sample(name, x.key, "", if all > gone { all - gone } else { 0 }, mut out)
+        },
+        .Connections => for x in s.listeners { listener_sample(name, x.key, "", x.cells[ACCEPTED], mut out) },
+        .Handshakes => for x in s.listeners {
+            if x.key.kind != .Https { continue }
+            listener_sample(name, x.key, "completed", x.cells[HANDSHAKES_OK], mut out)
+            listener_sample(name, x.key, "failed", x.cells[HANDSHAKES_FAILED], mut out)
+        },
+        // No plan of this program has a discovery source.
+        .DiscoveryEndpoints | .DiscoverySynced => {}
+        .Generation => sample(name, "", b"", "", "", s.generation, mut out),
+        .Reloads => {
+            sample(name, "", b"", "result", "ok", s.reloads_ok, mut out)
+            sample(name, "", b"", "result", "rejected", s.reloads_rejected, mut out)
+        },
+        .Build => {
+            out.push_str(name)
+            out.push_str("{version=\"")
+            out.push_str(hub.version)
+            out.push_str("\",features=\"\"} 1\n")
+        },
+        .ProcessCpu => seconds(name, p.cpu_us, mut out),
+        .ProcessResident => optional(name, p.resident_bytes, mut out),
+        .ProcessVirtual => optional(name, p.virtual_bytes, mut out),
+        .ProcessFds => optional(name, p.open_fds, mut out),
+        .ProcessMaxFds => optional(name, p.max_fds, mut out),
+        .ProcessStart => seconds(name, p.start_us ?? hub.started_us, mut out),
+        .ProcessThreads => optional(name, p.threads, mut out),
+    }
+}
+
+/// The status classes with a count, of every series of `kind`.
+fn Scrape.classes(s: Scrape, name: str, kind: Kind, from: u64, mut out: std.bytes.Bytes) {
+    for r in s.rows {
+        if r.kind != .Some(kind) { continue }
+        for i in 0..CLASSES {
+            let n = s.values[r.at + from + i]
+            if n > 0 { sample(name, "", s.labels(r), "code", CLASS_LABELS[i], n, mut out) }
+        }
+    }
+}
+
+/// The histogram at `from` of every series of `kind` that observed anything: cumulative buckets,
+/// sum and count.
+fn Scrape.histograms(s: Scrape, name: str, kind: Kind, from: u64, mut out: std.bytes.Bytes) {
+    for r in s.rows {
+        if r.kind != .Some(kind) { continue }
+        let count: u64 = 0
+        for i in 0..BUCKETS { count = count.wrapping_add(s.values[r.at + from + i]) }
+        if count == 0 { continue }
+        let below: u64 = 0
+        for i in 0..BUCKETS {
+            below = below.wrapping_add(s.values[r.at + from + i])
+            sample(name, "_bucket", s.labels(r), "le", BOUND_LABELS[i], below, mut out)
+        }
+        open_sample(name, "_sum", s.labels(r), "", "", mut out)
+        push_seconds(s.values[r.at + from + BUCKETS], mut out)
+        out.push_byte('\n')
+        sample(name, "_count", s.labels(r), "", "", count, mut out)
+    }
+}
+
+/// A count of the origins that have one.
+fn Scrape.positive(s: Scrape, name: str, cell: u64, mut out: std.bytes.Bytes) {
+    for r in s.rows {
+        if r.kind != .Some(.Upstream) { continue }
+        let n = s.values[r.at + cell]
+        if n > 0 { sample(name, "", s.labels(r), "", "", n, mut out) }
+    }
+}
+
+/// `name suffix {labels,key="value"} n`, without the braces when there is no label at all. An
+/// empty `key` is none.
+fn sample(name: str, suffix: str, labels: [u8], key: str, value: str, n: u64, mut out: std.bytes.Bytes) {
+    open_sample(name, suffix, labels, key, value, mut out)
+    out.push_u64(n)
+    out.push_byte('\n')
+}
+
+fn open_sample(name: str, suffix: str, labels: [u8], key: str, value: str, mut out: std.bytes.Bytes) {
+    out.push_str(name)
+    out.push_str(suffix)
+    if labels.len() > 0 || key.len() > 0 {
+        out.push_byte('{')
+        out.push_bytes(labels)
+        if key.len() > 0 {
+            if labels.len() > 0 { out.push_byte(',') }
+            out.push_str(key)
+            out.push_str("=\"")
+            out.push_str(value)
+            out.push_byte('"')
+        }
+        out.push_byte('}')
+    }
+    out.push_byte(' ')
+}
+
+fn listener_sample(name: str, key: plan.ListenerKey, result: str, n: u64, mut out: std.bytes.Bytes) {
+    out.push_str(name)
+    out.push_str("{listener=\"")
+    out.push_str(key.addr.text())
+    out.push_str(if key.kind == .Quic { "/quic\"" } else { "/tcp\"" })
+    if result.len() > 0 {
+        out.push_str(",result=\"")
+        out.push_str(result)
+        out.push_byte('"')
+    }
+    out.push_str("} ")
+    out.push_u64(n)
+    out.push_byte('\n')
+}
+
+fn seconds(name: str, us: u64, mut out: std.bytes.Bytes) {
+    open_sample(name, "", b"", "", "", mut out)
+    push_seconds(us, mut out)
+    out.push_byte('\n')
+}
+
+fn optional(name: str, value: Option<u64>, mut out: std.bytes.Bytes) {
+    if value is .Some(n) { sample(name, "", b"", "", "", n, mut out) }
+}
+
+/// The most series a plan exposes, each histogram counted with its buckets, sum and count.
+pub fn series(p: plan.Plan) -> u64 {
+    let histogram = BUCKETS + 2
+    let labels: Map<str, u64> = Map.new()
+    for o in p.origins { labels.insert(origin_label(o), 0) }
+    let listeners: u64 = 0
+    for l in p.listeners { listeners += if l.key.kind == .Https { 4 } else { 2 } }
+    p.routes.len() * (CLASSES + histogram) + p.limits.len() * 2
+        + labels.len() * (CLASSES + CAUSES + histogram + 3) + listeners + FIXED_SERIES
+}

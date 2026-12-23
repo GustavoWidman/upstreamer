@@ -1,0 +1,125 @@
+namespace observe
+
+// A core counts in plain memory and adds what it counted to the hub once a second. The hub knows
+// a series by its labels, so counts go on under the same labels whatever index they have in the
+// plan of the day. A generation holds the series it can count in; a series that no generation
+// holds any more keeps its totals for ten minutes, in case the label comes back.
+
+/// How long the totals of a label outlive the last generation that had it.
+const RETIRE_AFTER_NS: u64 = 600_000_000_000
+
+struct Series {
+    kind: Kind,
+    /// The label text it renders with, escaped. Empty in a free slot: no series has empty labels.
+    labels: str,
+    values: Vec<u64>,
+    /// The `Local`s that count in it.
+    holders: u32,
+    /// When the last of them left.
+    left_at: u64,
+}
+
+@derive(Copy)
+struct Listener { key: plan.ListenerKey, cells: [u64; 4] }
+
+struct Totals {
+    /// A series keeps its index while a `Local` holds it.
+    series: Vec<Series>,
+    /// By labels: `site=` and `origin=` tell the kinds apart.
+    index: Map<str, u64>,
+    free: Vec<u64>,
+    /// Series without a holder.
+    left: u64,
+    listeners: Vec<Listener>,
+    generation: u64,
+    reloads_ok: u64,
+    reloads_rejected: u64,
+}
+
+/// What the process has counted. One for its life; every holder adds to the same totals.
+pub linear struct Hub {
+    priv totals: std.sync.Shared<std.sync.Mutex<Totals>>,
+    priv version: str,
+    priv started_us: u64,
+}
+
+/// `version` is the build's, `started_us` when the process started, in microseconds since 1970.
+pub fn Hub.new(version: str, started_us: u64) -> Hub {
+    let totals = Totals {
+        series: [], index: Map.new(), free: [], left: 0, listeners: [],
+        generation: 0, reloads_ok: 0, reloads_rejected: 0,
+    }
+    Hub { totals: std.sync.Shared.new_mutex(move totals), version: version.clone(), started_us }
+}
+
+/// Another holder of the same totals.
+pub fn Hub.share(h: Hub) -> Hub {
+    Hub { totals: h.totals.share(), version: h.version.clone(), started_us: h.started_us }
+}
+
+pub fn Hub.release(move h: Hub) {
+    let Hub { totals, version: _, started_us: _ } = move h
+    std.sync.Shared.release_mutex(move totals)
+}
+
+/// The generation being served.
+pub fn Hub.serving(h: Hub, generation: u64) {
+    h.totals.with_mutex { mut t => t.generation = generation }
+}
+
+/// A reload ended: applied, or rejected.
+pub fn Hub.reloaded(h: Hub, ok: bool) {
+    h.totals.with_mutex { mut t => if ok { t.reloads_ok += 1 } else { t.reloads_rejected += 1 } }
+}
+
+/// The index of the series with `labels`, held by one more `Local`.
+fn Totals.hold(mut t: Totals, kind: Kind, labels: str) -> u64 {
+    let known = t.index.get(labels) ?? t.series.len()
+    if known < t.series.len() {
+        if t.series[known].holders == 0 { t.left -= 1 }
+        t.series[known].holders += 1
+        return known
+    }
+    let fresh = Series { kind, labels: labels.clone(), values: Vec.filled(kind.len(), 0u64), holders: 1, left_at: 0 }
+    let at = t.free.pop() ?? t.series.len()
+    if at < t.series.len() { t.series[at] = move fresh } else { t.series.push(move fresh) }
+    t.index.insert(labels.clone(), at)
+    at
+}
+
+fn Totals.let_go(mut t: Totals, at: u64, now_ns: u64) {
+    t.series[at].holders -= 1
+    if t.series[at].holders > 0 { return }
+    t.left += 1
+    t.series[at].left_at = now_ns
+    let used = false
+    for v in t.series[at].values { if v != 0 { used = true } }
+    if !used { t.drop_series(at) }
+}
+
+fn Totals.drop_series(mut t: Totals, at: u64) {
+    let labels = std.mem.take(mut t.series[at].labels)
+    let _ = t.index.remove(labels)
+    t.series[at].values = []
+    t.free.push(at)
+    t.left -= 1
+}
+
+/// Forgets the labels that no generation has had for ten minutes.
+fn Totals.prune(mut t: Totals, now_ns: u64) {
+    if t.left == 0 { return }
+    for at in 0..t.series.len() {
+        if t.series[at].holders > 0 || t.series[at].labels.len() == 0 { continue }
+        if now_ns >= t.series[at].left_at && now_ns - t.series[at].left_at >= RETIRE_AFTER_NS { t.drop_series(at) }
+    }
+}
+
+fn Totals.add_listener(mut t: Totals, l: Listener) {
+    for mine in mut t.listeners {
+        if mine.key == l.key {
+            for i in 0..4u64 { mine.cells[i] = mine.cells[i].wrapping_add(l.cells[i]) }
+            return
+        }
+    }
+    t.listeners.push(l)
+}

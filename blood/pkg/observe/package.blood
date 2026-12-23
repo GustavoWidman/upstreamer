@@ -1,0 +1,12 @@
+/// What is known of a request once it is over: metric counters and their exposition, access log
+/// lines and their files, and the process's own log lines.
+Package {
+    name: "observe"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "msg" }
+        Dep { name: "plan" }
+        Dep { name: "exchange" }
+        Dep { name: "sys", allow_ffi: true }
+    ]
+}

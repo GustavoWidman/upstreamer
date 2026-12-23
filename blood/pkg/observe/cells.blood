@@ -1,0 +1,124 @@
+namespace observe
+
+// A series is a block of cells: counts by status class, a histogram and its sum, and a few
+// counts of its own. A core keeps the blocks of a generation in one flat list, the hub one block
+// per label.
+
+/// Upper bounds of the latency buckets, in microseconds; `+Inf` is implicit. Padded to a power of
+/// two with bounds nothing exceeds.
+const BOUNDS_US: [u64; 16] = [
+    1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000,
+    5_000_000, 10_000_000, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff,
+]
+
+/// The bounds in seconds, as the `le` label prints them.
+const BOUND_LABELS: [str; 14] = [
+    "0.001", "0.0025", "0.005", "0.01", "0.025", "0.05", "0.1", "0.25", "0.5", "1", "2.5", "5",
+    "10", "+Inf",
+]
+
+/// Buckets of a histogram, `+Inf` included. Cells hold counts per bucket; the exposition makes
+/// them cumulative.
+const BUCKETS: u64 = 14
+/// Status classes `1xx` to `5xx`.
+const CLASSES: u64 = 5
+const CAUSES: u64 = 5
+
+// Cells of a route series.
+const REQUESTS: u64 = 0
+const DURATION: u64 = 5
+const DURATION_SUM: u64 = 19
+/// Requests a `limit` step answered with 429.
+const REJECTED: u64 = 20
+const ROUTE_LEN: u64 = 21
+
+// Cells of an upstream series.
+const RESPONSES: u64 = 0
+const FAILURES: u64 = 5
+const RESPONSE: u64 = 10
+const RESPONSE_SUM: u64 = 24
+/// Attempts moved off this origin to another.
+const RETRIES: u64 = 25
+/// 103 responses of this origin that were not passed on.
+const HINTS_DROPPED: u64 = 26
+/// Requests in flight: the one cell that also goes down, which wrapping sums allow.
+const IN_FLIGHT: u64 = 27
+const UPSTREAM_LEN: u64 = 28
+
+// Cells of a listener.
+const ACCEPTED: u64 = 0
+const CLOSED: u64 = 1
+const HANDSHAKES_OK: u64 = 2
+const HANDSHAKES_FAILED: u64 = 3
+
+/// Why the last attempt of a proxied request failed.
+@derive(Copy, Eq)
+pub enum Cause { Connect, Timeout, Tls, Reset, Status }
+
+const CAUSE_LABELS: [str; 5] = ["connect", "timeout", "tls", "reset", "status"]
+
+@inline
+fn Cause.index(c: Cause) -> u16 {
+    match c { .Connect => 0, .Timeout => 1, .Tls => 2, .Reset => 3, .Status => 4 }
+}
+
+@derive(Copy, Eq)
+enum Kind { Route, Upstream }
+
+@inline
+fn Kind.len(k: Kind) -> u64 { match k { .Route => ROUTE_LEN, .Upstream => UPSTREAM_LEN } }
+
+/// The bucket of a duration: the number of bounds below it, by a binary search of four steps.
+@inline
+fn bucket(us: u64) -> u64 {
+    let at: u64 = 0
+    if us > BOUNDS_US[7] { at = 8 }
+    if us > BOUNDS_US[at + 3] { at += 4 }
+    if us > BOUNDS_US[at + 1] { at += 2 }
+    if us > BOUNDS_US[at] { at += 1 }
+    at
+}
+
+@inline
+fn class(status: u16) -> u64 { std.num.clamp(status.to_u64() / 100, 1, CLASSES) - 1 }
+
+/// `site="..",route=".."`.
+fn route_labels(site: str, route: str) -> str {
+    let out: str = "site=\""
+    escape_label(site, mut out)
+    out.push("\",route=\"")
+    escape_label(route, mut out)
+    out.push("\"")
+    out
+}
+
+/// `origin=".."`.
+fn origin_labels(origin: str) -> str {
+    let out: str = "origin=\""
+    escape_label(origin, mut out)
+    out.push("\"")
+    out
+}
+
+/// A label value as the text format writes it: backslash, double quote and line feed escaped.
+fn escape_label(value: str, mut out: str) {
+    let d: [u8] = value
+    let from: u64 = 0
+    for i in 0..d.len() {
+        let escape: str = match d[i] {
+            '\\' => "\\\\",
+            '"' => "\\\"",
+            '\n' => "\\n",
+            _ => continue,
+        }
+        out.push(value[from..i])
+        out.push(escape)
+        from = i + 1
+    }
+    out.push(value[from..value.len()])
+}
+
+/// The label of an origin: `host:port`, an IPv6 host in brackets.
+fn origin_label(o: plan.OriginSpec) -> str {
+    if o.host.contains(":") && !o.host.starts_with("[") { "[${o.host}]:${o.port}" } else { "${o.host}:${o.port}" }
+}

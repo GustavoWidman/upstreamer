@@ -1,0 +1,235 @@
+namespace observe
+
+// Access logs: one JSON object per line for every finished request or tunnel of a site that logs.
+//
+//     {"ts":"2026-11-14T08:49:37.123Z","remote_ip":"192.0.2.1","remote_port":51234,
+//      "host":"example.com","method":"GET","target":"/a?b=1","proto":"HTTP/1.1",
+//      "user_agent":"curl/8.5.0","referer":null,"status":200,"bytes":1234,"duration":0.000412,
+//      "upstream":"127.0.0.1:8080"}
+//
+// on one line. The order is fixed and every field is always there. The fields of the request are
+// formatted when it starts, as the client sent them, into the exchange's arena; the rest is added
+// when the response ends, into the core's buffer for the file. A buffer holds whole lines only
+// and goes out in one write to a file in append mode, so the lines of two cores never mix. A
+// write that fails or stops short loses the lines it did not write, and they are counted:
+// nothing waits for the disk.
+
+/// A buffer is written once it holds this many bytes.
+pub const FLUSH_AT: u64 = 32768
+/// What a buffer reserves for its first line: room past `FLUSH_AT` for a line of ordinary size.
+const CAPACITY: u64 = 65536
+
+/// The open log files of one generation. Every holder has the same ones, and the last closes them.
+pub linear struct Files { priv open: std.sync.Shared<OpenFiles> }
+
+struct OpenFiles {
+    /// By the index in `plan.Plan.access_logs`; -1 for a file that could not be opened.
+    fds: Vec<i32>,
+    holders: std.sync.Atomic<u64>,
+}
+
+/// A log file that could not be opened. Its lines are dropped until a reload opens it.
+pub struct OpenFailure { path: str, errno: i32 }
+
+/// Opens `paths` for appending and makes the missing files. A reload opens them again, so it
+/// starts new files where logrotate has moved the old ones away.
+pub fn Files.open(paths: [str], mut failures: Vec<OpenFailure>) -> Files needs { sys.Os } {
+    let fds: Vec<i32> = Vec.with_capacity(paths.len())
+    for path in paths {
+        let fd = try { sys.open_append(path)? } catch { e => {
+            failures.push(OpenFailure { path: path.clone(), errno: e.code })
+            -1
+        } }
+        fds.push(fd)
+    }
+    Files { open: std.sync.Shared.new(OpenFiles { fds: move fds, holders: std.sync.Atomic.new(1u64) }) }
+}
+
+pub fn Files.share(f: Files) -> Files {
+    let _ = f.open.with { o => o.holders.fetch_add(1, .Relaxed) }
+    Files { open: f.open.share() }
+}
+
+pub fn Files.release(move f: Files) needs { sys.Os } {
+    let Files { open } = move f
+    if open.with({ o => o.holders.fetch_sub(1, .AcqRel) }) == 1 {
+        let fds = open.with { o => o.fds.clone() }
+        for fd in fds { if fd >= 0 { sys.close(fd) } }
+    }
+    std.sync.Shared.release(move open)
+}
+
+/// The middle of a line, from `remote_ip` to `referer`, appended to the exchange's arena.
+/// `scratch` is empty text whose memory is used again.
+fn request_fields(mut x: exchange.Exchange, mut scratch: str) -> msg.Span {
+    let at = x.arena.len()
+    x.arena.push_str("\"remote_ip\":\"")
+    scratch.clear()
+    std.Show.show(x.client, mut scratch)
+    x.arena.push_str(scratch)
+    x.arena.push_str("\",\"remote_port\":")
+    x.arena.push_u64(x.conn.remote.port().to_u64())
+    x.arena.push_str(",\"host\":")
+    push_json(x.req.host(), mut x.arena)
+    x.arena.push_str(",\"method\":")
+    push_json(x.req.method_bytes(), mut x.arena)
+    x.arena.push_str(",\"target\":")
+    push_json(x.req.raw_target(), mut x.arena)
+    x.arena.push_str(",\"proto\":\"")
+    x.arena.push_str(match x.req.version {
+        .Http10 => "HTTP/1.0",
+        .Http11 => "HTTP/1.1",
+        .H2 => "HTTP/2",
+        .H3 => "HTTP/3",
+    })
+    x.arena.push_str("\",\"user_agent\":")
+    push_field(x.req.fields, b"user-agent", mut x.arena)
+    x.arena.push_str(",\"referer\":")
+    push_field(x.req.fields, b"referer", mut x.arena)
+    exchange.text_since(x.arena, at)
+}
+
+/// The first field called `name`, or `null`.
+fn push_field(f: msg.Fields, name: [u8], mut out: std.bytes.Bytes) {
+    for i in 0..f.table.len() {
+        let field = f.table[i]
+        if field.live && field.name.len() == name.len() && std.bytes.eq(field.name.get(f.buf), name) {
+            push_json(field.value.get(f.buf), mut out)
+            return
+        }
+    }
+    out.push_str("null")
+}
+
+/// The seconds of a line's time, kept as text: most lines share theirs with the one before.
+struct Stamp { second: u64, text: std.bytes.Bytes }
+
+fn Stamp.new() -> Stamp { Stamp { second: 0xffff_ffff_ffff_ffff, text: std.bytes.Bytes.new() } }
+
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+fn Stamp.write(mut s: Stamp, unix_ms: u64, mut out: std.bytes.Bytes) {
+    let second = unix_ms / 1000
+    if second != s.second {
+        s.second = second
+        s.text.clear()
+        push_time(second, mut s.text)
+    }
+    out.push_bytes(s.text.view_of())
+    out.push_byte('.')
+    push_digits(unix_ms % 1000, 3, mut out)
+    out.push_byte('Z')
+}
+
+/// `YYYY-MM-DDTHH:MM:SS` of a unix time.
+fn push_time(second: u64, mut out: std.bytes.Bytes) {
+    // Years start in March, so a leap day is a year's last. An era is 400 years.
+    let z = second / 86_400 + 719_468
+    let doe = z % 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = z / 146_097 * 400 + yoe + (if month <= 2 { 1 } else { 0 })
+    push_digits(year, 4, mut out)
+    out.push_byte('-')
+    push_digits(month, 2, mut out)
+    out.push_byte('-')
+    push_digits(doy - (153 * mp + 2) / 5 + 1, 2, mut out)
+    out.push_byte('T')
+    let s = second % 86_400
+    push_digits(s / 3600, 2, mut out)
+    out.push_byte(':')
+    push_digits(s / 60 % 60, 2, mut out)
+    out.push_byte(':')
+    push_digits(s % 60, 2, mut out)
+}
+
+/// The last `width` digits of `n`, with leading zeroes.
+fn push_digits(n: u64, width: u64, mut out: std.bytes.Bytes) {
+    let unit: u64 = 1
+    for _ in 1..width { unit *= 10 }
+    while unit > 0 {
+        out.push_byte((n / unit % 10).to_u8() + '0')
+        unit /= 10
+    }
+}
+
+/// Microseconds as seconds with six decimals.
+fn push_seconds(us: u64, mut out: std.bytes.Bytes) {
+    out.push_u64(us / 1_000_000)
+    out.push_byte('.')
+    push_digits(us % 1_000_000, 6, mut out)
+}
+
+/// `d` as a JSON string, quotes included.
+fn push_json(d: [u8], mut out: std.bytes.Bytes) {
+    out.push_byte('"')
+    push_escaped(d, mut out)
+    out.push_byte('"')
+}
+
+/// The inside of a JSON string for any bytes: `"` and `\` escaped, control bytes and DEL as
+/// `\u00XX`, and each invalid UTF-8 sequence as `\ufffd`.
+fn push_escaped(d: [u8], mut out: std.bytes.Bytes) {
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        if b >= 32 && b < 127 && b != '"' && b != '\\' {
+            i += 1
+            continue
+        }
+        let len: u64 = 1
+        if b >= 128 {
+            let (n, valid) = sequence(d[i..])
+            if valid {
+                i += n
+                continue
+            }
+            len = n
+        }
+        out.push_bytes(d[from..i])
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b >= 128 {
+            out.push_str("\\ufffd")
+        } else {
+            out.push_str("\\u00")
+            out.push_hex(b.to_u64(), 2, .Lower)
+        }
+        i += len
+        from = i
+    }
+    out.push_bytes(d[from..])
+}
+
+/// The UTF-8 sequence at the start of `d`, whose first byte is not ASCII: its length and whether
+/// it is a character. An invalid one is as long as the part of it that could begin a character.
+fn sequence(d: [u8]) -> (u64, bool) {
+    let b = d[0]
+    let (want, low, high): (u64, u8, u8) =
+        if b >= 0xc2 && b <= 0xdf { (2, 0x80, 0xbf) }
+        else if b == 0xe0 { (3, 0xa0, 0xbf) }
+        else if b == 0xed { (3, 0x80, 0x9f) }
+        else if b >= 0xe1 && b <= 0xef { (3, 0x80, 0xbf) }
+        else if b == 0xf0 { (4, 0x90, 0xbf) }
+        else if b >= 0xf1 && b <= 0xf3 { (4, 0x80, 0xbf) }
+        else if b == 0xf4 { (4, 0x80, 0x8f) }
+        else { return (1, false) }
+    if d.len() < 2 || d[1] < low || d[1] > high { return (1, false) }
+    for i in 2..want {
+        if i >= d.len() || d[i] & 0xc0 != 0x80 { return (i, false) }
+    }
+    (want, true)
+}
+
+/// One write of `buf`, which is empty afterwards. Answers how many lines were not written.
+fn write_lines(fd: i32, mut buf: std.bytes.Bytes) -> u64 needs { sys.Os } {
+    let written = sys.append(fd, buf.view_of()) ?? 0
+    let lost: u64 = 0
+    for b in buf.view_of()[written..] { if b == '\n' { lost += 1 } }
+    buf.clear()
+    lost
+}

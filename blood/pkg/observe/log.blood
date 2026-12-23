@@ -1,0 +1,28 @@
+/// The process's own messages, on stderr with syslog priority prefixes (`<4>...`), which journald
+/// reads as the message's level. A message is one write, so those of two threads do not mix.
+namespace observe.log
+
+pub fn error(text: str) needs { sys.Os } { write("<3>", text) }
+
+pub fn warn(text: str) needs { sys.Os } { write("<4>", text) }
+
+pub fn info(text: str) needs { sys.Os } { write("<6>", text) }
+
+/// For callers that found [[wants_debug]] true at startup: they build no text otherwise.
+pub fn debug(text: str) needs { sys.Os } { write("<7>", text) }
+
+/// Whether the value of `UPSTREAMER_DEBUG` asks for debug messages.
+pub fn wants_debug(value: Option<str>) -> bool { value is .Some(v) && v != "" && v != "0" }
+
+priv fn write(level: str, text: str) needs { sys.Os } {
+    let line = std.bytes.Bytes.with_capacity(text.len() + 4)
+    push_line(mut line, level, text)
+    // Nobody is left to tell when stderr is gone.
+    let _ = sys.append(2, line.view_of()) ?? 0
+}
+
+priv fn push_line(mut out: std.bytes.Bytes, level: str, text: str) {
+    out.push_str(level)
+    out.push_str(text)
+    out.push_byte('\n')
+}
