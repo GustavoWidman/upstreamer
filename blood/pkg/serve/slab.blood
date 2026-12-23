@@ -1,0 +1,160 @@
+namespace serve
+
+/// "No slot": the index a link holds when it names nothing.
+const NONE: u32 = 0xffff_ffff
+
+/// Readiness the poller reported for a slot since its handler last took it.
+const READABLE: u8 = 1
+const WRITABLE: u8 = 2
+const HANGUP: u8 = 4
+/// The slot's timer came due.
+const TIMER: u8 = 8
+
+/// Connections or jobs by index. A handler takes a slot's value out, works on it and puts it
+/// back, so nothing else reaches it meanwhile. What must be written while a value is out, or
+/// without taking it, lives beside the values: readiness flags and the armed timer.
+struct Slab<T> {
+    items: Vec<Option<T>>,
+    /// Counts the uses of a slot, so a token made for an earlier use is told apart.
+    gens: Vec<u32>,
+    flags: Vec<u8>,
+    /// The time of the slot's entry in the timer heap, 0 without one.
+    armed: Vec<u64>,
+    free: Vec<u32>,
+    live: u64,
+    /// Values taken and not yet put back or freed.
+    out: u64,
+}
+
+fn Slab.new<T>() -> Slab<T> {
+    Slab { items: [], gens: [], flags: [], armed: [], free: [], live: 0, out: 0 }
+}
+
+/// A slot for a value its handler holds: it is put there with `put`.
+fn Slab.reserve<T>(mut s: Slab<T>) -> u32 {
+    s.live += 1
+    s.out += 1
+    if s.free.len() > 0 { return s.free.pop() ?? NONE }
+    s.items.push(.None)
+    s.gens.push(0)
+    s.flags.push(0)
+    s.armed.push(0)
+    (s.items.len() - 1).to_u32()
+}
+
+/// Whether slot `i` is in the use that `gen` names.
+@inline
+fn Slab.is_current<T>(s: Slab<T>, i: u32, gen: u32) -> bool {
+    i.to_u64() < s.gens.len() && s.gens[i.to_u64()] == gen
+}
+
+/// Takes the value out, with the flags raised since the last take. `None` for a slot that is
+/// free or whose value is out already.
+@inline
+fn Slab.take<T: std.Storable>(mut s: Slab<T>, i: u32) -> Option<T> {
+    let at = i.to_u64()
+    if at >= s.items.len() { return .None }
+    let v = std.mem.take(mut s.items[at])
+    if v is .Some(_) { s.out += 1 }
+    v
+}
+
+@inline
+fn Slab.put<T>(mut s: Slab<T>, i: u32, move v: T) {
+    s.out -= 1
+    s.items[i.to_u64()] = .Some(move v)
+}
+
+/// Ends the use of a slot whose value is out. Tokens of this use stop matching.
+fn Slab.release<T>(mut s: Slab<T>, i: u32) {
+    let at = i.to_u64()
+    s.out -= 1
+    s.live -= 1
+    s.gens[at] = (s.gens[at] + 1) & 0x0fff_ffff
+    s.flags[at] = 0
+    s.armed[at] = 0
+    s.free.push(i)
+}
+
+@inline
+fn Slab.raise<T>(mut s: Slab<T>, i: u32, f: u8) { s.flags[i.to_u64()] |= f }
+
+/// The flags raised since the last call.
+@inline
+fn Slab.flags_of<T>(mut s: Slab<T>, i: u32) -> u8 {
+    let f = s.flags[i.to_u64()]
+    s.flags[i.to_u64()] = 0
+    f
+}
+
+// Tokens: what the poller and the timer heap know a slot by.
+
+const KIND_LISTENER: u64 = 1
+const KIND_CLIENT: u64 = 2
+const KIND_UP: u64 = 3
+const KIND_WAKE: u64 = 4
+const KIND_JOB: u64 = 5
+
+@inline
+fn token(kind: u64, gen: u32, i: u32) -> u64 { (kind << 60) | (gen.to_u64() << 32) | i.to_u64() }
+@inline
+fn token_kind(t: u64) -> u64 { t >> 60 }
+@inline
+fn token_gen(t: u64) -> u32 { ((t >> 32) & 0x0fff_ffff).to_u32() }
+@inline
+fn token_index(t: u64) -> u32 { (t & 0xffff_ffff).to_u32() }
+
+/// A deadline in the heap.
+@derive(Copy)
+struct Due { at: u64, token: u64 }
+
+/// Deadlines by time. A slot has at most a few entries: one is pushed only when its deadline
+/// moves before its armed entry, and an entry that comes due before the deadline is pushed
+/// again at the deadline. So a deadline that only moves later, as a keep-alive's does with
+/// every request, costs nothing.
+struct Timers { heap: Vec<Due> }
+
+fn Timers.new() -> Timers { Timers { heap: [] } }
+
+fn Timers.push(mut t: Timers, at: u64, token: u64) {
+    t.heap.push(Due { at, token })
+    let i = t.heap.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if t.heap[up].at <= t.heap[i].at { break }
+        let a = t.heap[up]
+        t.heap[up] = t.heap[i]
+        t.heap[i] = a
+        i = up
+    }
+}
+
+/// The earliest deadline, 0 when there is none.
+@inline
+fn Timers.next(t: Timers) -> u64 { if t.heap.len() == 0 { 0 } else { t.heap[0].at } }
+
+/// Takes the earliest entry if it is due at `now`.
+fn Timers.pop_due(mut t: Timers, now: u64) -> Option<Due> {
+    let n = t.heap.len()
+    if n == 0 || t.heap[0].at > now { return .None }
+    let top = t.heap[0]
+    let last = t.heap[n - 1]
+    t.heap.truncate(n - 1)
+    let len = n - 1
+    if len > 0 {
+        t.heap[0] = last
+        let i: u64 = 0
+        while true {
+            let l = i * 2 + 1
+            if l >= len { break }
+            let r = l + 1
+            let m = if r < len && t.heap[r].at < t.heap[l].at { r } else { l }
+            if t.heap[i].at <= t.heap[m].at { break }
+            let a = t.heap[i]
+            t.heap[i] = t.heap[m]
+            t.heap[m] = a
+            i = m
+        }
+    }
+    .Some(top)
+}

@@ -8,13 +8,26 @@ namespace serve
 /// started under it has ended, then releases it.
 pub linear struct Generation {
     plan: plan.Plan,
+    /// The rate-limit tables every core counts in.
+    limits: limit.Tables,
 }
 
-pub fn Generation.new(move p: plan.Plan) -> Generation { Generation { plan: move p } }
+/// A generation that shares nothing: its limit tables are its own and empty.
+pub fn Generation.new(move p: plan.Plan) -> Generation {
+    Generation { plan: move p, limits: limit.Tables.empty() }
+}
+
+/// Replaces the limit tables with a handle on the shared ones.
+pub fn Generation.with_limits(move g: Generation, move t: limit.Tables) -> Generation {
+    let Generation { plan, limits } = move g
+    limit.Tables.release(move limits)
+    Generation { plan: move plan, limits: move t }
+}
 
 /// Gives back what a generation holds. The shared tables lose one holder.
 pub fn Generation.release(move g: Generation) {
-    let Generation { plan: _p } = move g
+    let Generation { plan: _p, limits } = move g
+    limit.Tables.release(move limits)
 }
 
 /// A message from the control loop to one core.
@@ -51,30 +64,29 @@ pub enum FromCore {
 /// core's thread borrows it.
 pub linear struct Mailbox {
     priv inbox: std.sync.Channel<ToCore>,
-    /// The descriptor a byte is written to so the core's poll returns, or -1 while the core
-    /// does not poll yet.
-    priv wake: std.sync.Atomic<i32>,
+    /// Interrupts the core's wait; absent while the core does not poll yet.
+    priv waker: std.sync.Mutex<Option<sys.Waker>>,
 }
 
 pub fn Mailbox.new() -> Mailbox {
-    Mailbox { inbox: std.sync.Channel.unbounded(), wake: std.sync.Atomic.new(-1i32) }
+    Mailbox { inbox: std.sync.Channel.unbounded(), waker: std.sync.Mutex.new(.None) }
 }
 
 /// Queues `m` and interrupts the core's poll. A message to a core that has ended is released.
-pub fn Mailbox.post(b: Mailbox, move m: ToCore) needs { std.os.Libc } {
+pub fn Mailbox.post(b: Mailbox, move m: ToCore) needs { sys.Os } {
     match b.inbox.send(move m) {
         .Ok(_) => {}
         .Err(.Closed { item }) => { ToCore.release(move item); return }
         .Err(.Full { item }) => { ToCore.release(move item); return }
     }
-    let fd = b.wake.load(.Acquire)
-    if fd >= 0 { let _ = std.os.Libc.write(fd, b"!") ?? 0 }
+    let w: Option<sys.Waker> = b.waker.with { mut w => w }
+    if w is .Some(waker) { waker.wake() }
 }
 
 /// Ends the mailbox once its core's thread has been joined, releasing what was never read.
 pub fn Mailbox.close(move b: Mailbox) {
-    let Mailbox { inbox, wake } = move b
-    let _ = std.sync.Atomic.into_inner(move wake)
+    let Mailbox { inbox, waker } = move b
+    let _ = std.sync.Mutex.into_inner(move waker)
     std.sync.Channel.close_drain(move inbox) { move m => ToCore.release(move m) }
 }
 
