@@ -1,0 +1,10 @@
+namespace upstreamer
+
+/// Configs and their fragments from the file system.
+pub layer Disk: plan.Files needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { plan.Unreadable } {
+        try { std.sys.Fs.read(path)? } catch {
+            std.sys.IoError { kind, .. } => fail plan.Unreadable { why: os_error(errno_of(kind)) },
+        }
+    }
+}

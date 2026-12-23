@@ -9,38 +9,36 @@ priv const LINE_LIMIT: u64 = 65536
 /// Asks the process that listens at `path` to reload and waits for the outcome, at most
 /// `patience` milliseconds. Answers the status line of what serves once the reload is done.
 pub fn ask(path: str, patience: u64) -> str needs { sys.Os } fails { Error } {
-    let fd = try { std.os.unix_connect(path)? } catch { e => {
+    // A peer that closed the connection is an error of the write, not the end of this process.
+    sys.ignore_sigpipe()
+    let fd = try { sys.connect_unix(std.bytes.of_str(path))? } catch { e => {
         let why = upstreamer.os_error(e.code)
         if e.code == std.os.ENOENT || e.code == std.os.ECONNREFUSED {
             fail Error.Unreachable("no process listens at $path: $why")
         }
         fail Error.Unreachable("$path: $why")
     } }
-    defer std.os.close_quiet(move fd)
-    let raw = fd.borrow().raw_fd()
-    let poller = try {
-        std.os.set_nonblocking(fd)?
-        sys.Poller.open()?
-    } catch { e => fail Error.Unreachable("$path: ${upstreamer.os_error(e.code)}") }
+    defer sys.close(fd)
+    let poller = try { sys.Poller.open()? } catch { e => fail Error.Unreachable("$path: ${upstreamer.os_error(e.code)}") }
     let link = Link {
-        fd: raw,
+        fd,
         path: path.clone(),
         patience,
         deadline: std.perf.now_ns() + patience * 1_000_000,
         read: std.bytes.Bytes.new(),
         poller: move poller,
     }
-    let reply: Result<str, Error> = try { .Ok(link.exchange(fd)?) } catch { e => .Err(e) }
+    let reply: Result<str, Error> = try { .Ok(link.exchange()?) } catch { e => .Err(e) }
     let Link { poller, .. } = move link
     sys.Poller.close(move poller)
     match move reply { .Ok(status) => status, .Err(e) => fail e }
 }
 
-priv fn Link.exchange(mut link: Link, fd: std.os.Fd) -> str needs { sys.Os } fails { Error } {
+priv fn Link.exchange(mut link: Link) -> str needs { sys.Os } fails { Error } {
     try { link.poller.add_reader(link.fd, 0)? } catch { e => fail link.failed(e, "it greeted") }
     let version = choose(link.line("it greeted")?.view_of())?
     try {
-        std.os.send_all(fd, std.bytes.of_str(request(version)))?
+        let _ = sys.write(link.fd, std.bytes.of_str(request(version)))?
     } catch { e => fail link.failed(e, "it answered") }
     outcome(link.line("it answered")?.view_of())?
 }

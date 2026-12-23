@@ -1,5 +1,8 @@
 namespace upstreamer
 
+/// The version of the program, as metrics show it.
+pub const VERSION: str = "0.11.0"
+
 /// What the system says of an error number: `Address already in use (os error 48)`.
 pub fn os_error(code: i32) -> str { "${(std.os.Errno { code }).message()} (os error $code)" }
 

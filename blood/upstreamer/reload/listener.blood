@@ -1,0 +1,139 @@
+namespace upstreamer.reload
+
+/// How long a client that connected has to send its request, and to take the answer, in
+/// milliseconds.
+pub const REQUEST_PATIENCE: u64 = 5000
+
+/// The socket a running process is asked on. It answers one client at a time: whoever connects
+/// meanwhile waits in the socket's queue.
+pub struct Listener {
+    priv fd: i32,
+    priv patience: u64,
+    /// The connection whose request is being read.
+    priv pending: Option<Pending>,
+}
+
+priv struct Pending { fd: i32, read: std.bytes.Bytes, deadline: u64 }
+
+/// A client that asked for a reload and waits for what comes of it.
+pub struct Asker { priv fd: i32 }
+
+/// Listens at `path`, for its owner alone. A socket file nothing listens on is what a process
+/// that is gone left behind, and is replaced. Any other file is left alone. Fails with why.
+pub fn Listener.open(path: str) -> Listener needs { sys.Os } fails { Error } {
+    let d = std.bytes.of_str(path)
+    let fd = try { sys.listen_unix(d)? } catch { e => {
+        if e.code != std.os.EADDRINUSE { fail Error.Unreachable(upstreamer.os_error(e.code)) }
+        let served = try {
+            sys.close(sys.connect_unix(d)?)
+            true
+        } catch { std.os.Errno { .. } => false }
+        fail Error.Unreachable(if served { "another process listens there" } else { "a file that is not a socket is there" })
+    } }
+    Listener { fd, patience: REQUEST_PATIENCE, pending: .None }
+}
+
+/// Makes `p` report `token` when a client connects or sends.
+pub fn Listener.watch(l: Listener, p: sys.Poller, token: u64) needs { sys.Os } fails { std.os.Errno } {
+    p.add_reader(l.fd, token)?
+}
+
+/// When the client that is being read runs out of time.
+pub fn Listener.deadline(l: Listener) -> Option<u64> {
+    if l.pending is .Some(p) { .Some(p.deadline) } else { .None }
+}
+
+/// Goes on with the clients as far as it can without waiting. Answers the first one that asks
+/// for a reload. A client that asks for anything else is refused, one that asks for nothing in
+/// time is dropped, and the next one is taken.
+pub fn Listener.turn(mut l: Listener, p: sys.Poller, token: u64) -> Option<Asker> needs { sys.Os } {
+    while true {
+        match std.mem.replace(mut l.pending, .None) {
+            .Some(client) => match advance(move client) {
+                .Wait(client) => {
+                    l.pending = .Some(move client)
+                    return .None
+                }
+                .Request { fd, line } => match refused(line.view_of()) {
+                    .None => { return .Some(Asker { fd }) }
+                    .Some(reason) => send(fd, refusal(reason))
+                }
+                .Gone => {}
+            }
+            .None => {
+                let accepted: Option<i32> = try { .Some(sys.accept(l.fd)?.fd) } catch { e => {
+                    if !sys.would_block(e) { observe.log.warn("reload socket: ${upstreamer.os_error(e.code)}") }
+                    .None
+                } }
+                let .Some(fd) = accepted else { return .None }
+                let hello = greeting()
+                let greeted = sys.write(fd, std.bytes.of_str(hello)) ?? 0
+                let watched = try { p.add_reader(fd, token)?; true } catch { std.os.Errno { .. } => false }
+                if greeted < hello.len() || !watched {
+                    sys.close(fd)
+                } else {
+                    let deadline = std.perf.now_ns() + l.patience * 1_000_000
+                    l.pending = .Some(Pending { fd, read: std.bytes.Bytes.new(), deadline })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv enum Progress { Wait(Pending), Request { fd: i32, line: std.bytes.Bytes }, Gone }
+
+/// Reads what the client sent. A client that sends more than a request is dropped.
+priv fn advance(move c: Pending) -> Progress needs { sys.Os } {
+    while true {
+        let size = c.read.len()
+        let end = std.bytes.find_byte(c.read, 0, size, '\n')
+        if end < size {
+            let Pending { fd, read, .. } = move c
+            read.truncate(end)
+            return .Request { fd, line: move read }
+        }
+        let n: Option<u64> = if size > REQUEST_LIMIT || std.perf.now_ns() >= c.deadline { .Some(0) } else {
+            try { .Some(sys.read(c.fd, mut c.read, 256)?) } catch { e => if sys.would_block(e) { .None } else { .Some(0) } }
+        }
+        match n {
+            .None => { return .Wait(move c) }
+            .Some(n) => if n == 0 {
+                sys.close(c.fd)
+                return .Gone
+            }
+        }
+    }
+    .Gone
+}
+
+/// Tells the client what came of the reload.
+pub fn Asker.answer(move a: Asker, outcome: Outcome) needs { sys.Os } { send(a.fd, upstreamer.reload.answer(outcome)) }
+
+/// Writes `line` and closes the connection. A client that left, or that does not read, does not
+/// learn the outcome; the log and the status have it.
+priv fn send(fd: i32, line: str) needs { sys.Os } {
+    try { write_all(fd, std.bytes.of_str(line))? } catch { std.os.Errno { .. } => {} }
+    sys.close(fd)
+}
+
+priv fn write_all(fd: i32, d: [u8]) needs { sys.Os } fails { std.os.Errno } {
+    let sent = sys.write(fd, d)?
+    if sent == d.len() { return }
+    let p = sys.Poller.open()?
+    defer sys.Poller.close(move p)
+    p.add_for(fd, 0, false, true)?
+    let deadline = std.perf.now_ns() + REQUEST_PATIENCE * 1_000_000
+    while sent < d.len() && std.perf.now_ns() < deadline {
+        sent = sent + try { sys.write(fd, d[sent..])? } catch { e => {
+            if !sys.would_block(e) { fail e }
+            let _ = p.wait(100)?
+            0
+        } }
+    }
+}
+
+pub fn Listener.close(move l: Listener) needs { sys.Os } {
+    if l.pending is .Some(p) { sys.close(p.fd) }
+    sys.close(l.fd)
+}

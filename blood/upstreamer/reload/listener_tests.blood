@@ -1,0 +1,148 @@
+namespace upstreamer.reload
+
+/// A listener at a path of its own, and the poller that watches it.
+priv struct Bench { listener: Listener, poller: sys.Poller, path: str }
+
+priv fn Bench.open(path: str) -> Bench needs { sys.Os } fails { Error, std.os.Errno } {
+    sys.ignore_sigpipe()
+    let listener = Listener.open(path)?
+    let poller = sys.Poller.open()?
+    listener.watch(poller, 1)?
+    Bench { listener, poller, path: path.clone() }
+}
+
+/// The first client that asks within `ms` milliseconds.
+priv fn Bench.next(mut b: Bench, ms: u64) -> Option<Asker> needs { sys.Os } {
+    let end = std.perf.now_ns() + ms * 1_000_000
+    while std.perf.now_ns() < end {
+        let asked = b.listener.turn(b.poller, 1)
+        if asked.is_some() { return move asked }
+        let _ = b.poller.wait(5) ?? 0
+    }
+    .None
+}
+
+priv fn Bench.close(move b: Bench) needs { sys.Os } {
+    let Bench { listener, poller, .. } = move b
+    listener.close()
+    sys.Poller.close(move poller)
+}
+
+priv fn connect(path: str, request: str) -> i32 needs { sys.Os } fails { std.os.Errno } {
+    let fd = sys.connect_unix(std.bytes.of_str(path))?
+    if !request.is_empty() { let _ = sys.write(fd, std.bytes.of_str(request))? }
+    fd
+}
+
+/// Everything the server sent until it closed the connection. Closing one with unread bytes
+/// resets it, which ends the read as well.
+priv fn rest(fd: i32) -> str needs { sys.Os } {
+    let read = std.bytes.Bytes.new()
+    let end = std.perf.now_ns() + 2_000_000_000
+    while std.perf.now_ns() < end {
+        let n: Option<u64> = try { .Some(sys.read(fd, mut read, 4096)?) } catch { e =>
+            if sys.would_block(e) { .None } else { .Some(0) }
+        }
+        if n == .Some(0) { break }
+    }
+    sys.close(fd)
+    std.text.from_utf8_lossy(read.view_of())
+}
+
+test "a client is answered with the outcome of the reload it asked for" {
+    provide { sys.Os, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("reload")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let path = dir.join("s")?
+        let b = Bench.open(path)?
+        for outcome in [Outcome.Done("serving generation 2"), Outcome.Kept("still serving generation 2: broken")] {
+            let fd = connect(path, "{\"version\":1,\"request\":\"reload\"}\n")?
+            let .Some(asker) = b.next(2000) else { assert false; return }
+            asker.answer(outcome)
+            assert rest(fd) == "${greeting()}${answer(outcome)}"
+        }
+        b.close()
+    }
+}
+
+test "a request that is not a reload is refused and the next client served" {
+    provide { sys.Os, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("reload")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let path = dir.join("s")?
+        let b = Bench.open(path)?
+        let newer = connect(path, "{\"version\":2,\"request\":\"reload\"}\n")?
+        let other = connect(path, "{\"version\":1,\"request\":\"stop\"}\n")?
+        let long = connect(path, "x".repeat(2 * REQUEST_LIMIT))?
+        sys.close(connect(path, "")?)
+        let asked = connect(path, "{\"version\":1,\"request\":\"reload\"}\n")?
+        let .Some(asker) = b.next(2000) else { assert false; return }
+        asker.answer(.Done("serving generation 2"))
+        assert rest(newer) == "${greeting()}{\"result\":\"refused\",\"reason\":\"version 2 is not one this process speaks (1)\"}\n"
+        assert rest(other) == "${greeting()}{\"result\":\"refused\",\"reason\":\"unknown request \\\"stop\\\"\"}\n"
+        assert !rest(long).contains("result")
+        assert rest(asked) == "${greeting()}${answer(.Done("serving generation 2"))}"
+        b.close()
+    }
+}
+
+test "a client that sends no request is dropped when its time is up" {
+    provide { sys.Os, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("reload")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let path = dir.join("s")?
+        let b = Bench.open(path)?
+        b.listener.patience = 50
+        let silent = connect(path, "")?
+        assert b.next(200).is_none()
+        assert rest(silent) == greeting()
+        b.close()
+    }
+}
+
+test "a request that arrives in pieces is one request" {
+    provide { sys.Os, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("reload")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let path = dir.join("s")?
+        let b = Bench.open(path)?
+        let fd = connect(path, "{\"version\":1,")?
+        assert b.next(50).is_none()
+        let _ = sys.write(fd, b"\"request\":\"reload\"}\n")?
+        assert b.next(2000).is_some()
+        sys.close(fd)
+        b.close()
+    }
+}
+
+test "a socket file left behind is replaced and a served one is not" {
+    provide { sys.Os, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("reload")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let path = dir.join("s")?
+        let first = Bench.open(path)?
+        let why = try { Bench.open(path)?.close(); "listens twice" } catch { Error.Unreachable(why) => why, _ => "else" }
+        assert why == "another process listens there"
+        first.close()
+        Bench.open(path)?.close()
+        let file = dir.join("f")?
+        std.sys.write_text(file, "kept")?
+        let why = try { Bench.open(file)?.close(); "replaced" } catch { Error.Unreachable(why) => why, _ => "else" }
+        assert why == "a file that is not a socket is there"
+        assert std.sys.Fs.read_text(file)? == "kept"
+    }
+}
+
+test "a client says why it could not ask" {
+    provide { sys.Os, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("reload")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let path = dir.join("s")?
+        let why = try { ask(path, 1000)? } catch { e => e.message() }
+        assert why.starts_with("no process listens at $path: ")
+        let fd = sys.listen_unix(std.bytes.of_str(path))?
+        let why = try { ask(path, 1000)? } catch { e => e.message() }
+        assert why == "no answer from the process at $path in 1 s"
+        sys.close(fd)
+    }
+}
