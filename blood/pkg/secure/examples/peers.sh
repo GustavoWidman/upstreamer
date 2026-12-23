@@ -49,6 +49,14 @@ if [ ! -f rsa.pem ]; then
     openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -keyout other.key -out other.csr -subj '/CN=example.test' 2>/dev/null
     openssl x509 -req -in other.csr -CA other-ca.pem -CAkey other-ca.key -CAcreateserial -days 30 -extfile leaf.cnf -out other.pem 2>/dev/null
 fi
+# One file as openssl writes it: an EC key after its curve, the certificate printed above its
+# block, and the issuer.
+if [ ! -f one.pem ]; then
+    openssl ecparam -name prime256v1 -genkey -out one.key 2>/dev/null
+    openssl req -new -key one.key -out one.csr -subj '/CN=example.test' 2>/dev/null
+    openssl x509 -req -in one.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 30 -extfile leaf.cnf -text -out one.crt 2>/dev/null
+    cat one.key one.crt ca.pem >one.pem
+fi
 pattern() { python3 -c 'import sys; n=int(sys.argv[1]); sys.stdout.buffer.write((bytes(range(251))*(n//251+1))[:n])' "$1"; }
 digest() { openssl dgst -sha256 -r | cut -d' ' -f1; }
 BIG=20000000
@@ -63,7 +71,7 @@ OLDER='AES128-GCM-SHA256 AES256-GCM-SHA384 CHACHA20-POLY1305'
 
 "$BIN" server "$PORT" example.test p256.pem p256.key p384.wild.test p384.pem p384.key \
     ed.wild.test ed25519.pem ed25519.key '*.wild.test' rsa.pem rsa.key \
-    self.test none.pem none.key '*.self.test' p256.pem rsa.key 2>server.log &
+    one.wild.test one.pem one.pem self.test none.pem none.key '*.self.test' p256.pem rsa.key 2>server.log &
 SERVER=$!
 trap 'kill $SERVER 2>/dev/null' EXIT
 sleep 0.5
@@ -94,6 +102,8 @@ has 'server: ECDSA P-256 certificate' "$(sc -servername example.test -verify_hos
 has 'server: ECDSA P-384 certificate' "$(sc -servername p384.wild.test -verify_hostname p384.wild.test)" 'Verify return code: 0 (ok)' 'Peer signature type: ecdsa_secp384r1_sha384' '^hello'
 has 'server: Ed25519 certificate' "$(sc -servername ed.wild.test -verify_hostname ed.wild.test)" 'Verify return code: 0 (ok)' 'Peer signature type: ed25519' '^hello'
 has 'server: RSA certificate by wildcard' "$(sc -servername any.wild.test -verify_hostname any.wild.test)" 'Verify return code: 0 (ok)' 'Peer signature type: rsa_pss_rsae_sha256' '^hello'
+has 'server: key, printed certificate and issuer in one file' "$(grep -c -e 'BEGIN EC PARAMETERS' -e 'Signature Algorithm' -e 'BEGIN CERTIFICATE' one.pem)
+$(sc -servername one.wild.test -verify_hostname one.wild.test)" '^[4-9]$' 'Verify return code: 0 (ok)' 'Peer signature type: ecdsa_secp256r1_sha256' '^hello'
 for name in self.test under.self.test; do
     openssl s_client -connect "127.0.0.1:$PORT" -servername $name </dev/null 2>/dev/null | openssl x509 >own.pem 2>/dev/null
     out=$(sc -servername $name -CAfile own.pem -verify_hostname $name)
