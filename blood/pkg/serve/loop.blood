@@ -107,7 +107,16 @@ fn install(mut k: Core, move from: Generation, reports: std.sync.Channel<FromCor
     k.rt.server = plan.server
     k.rt.vars = plan.var_names.len()
     // Idle connections to origins the plan dropped or changed are closed.
-    let table = k.rt.pools.adopt(move up, plan.origins, k.rt.seed, mut k.rt.closing)
+    let origins = match move up {
+        .Some(u) => u,
+        .None => {
+            let none = upstream.Upstreams.empty()
+            let fresh = upstream.Upstreams.next(none, plan.origins, plan.pools)
+            upstream.Upstreams.release(move none)
+            fresh
+        },
+    }
+    let table = k.rt.pools.adopt(move origins, plan.origins, k.rt.seed, mut k.rt.closing)
     k.rt.close_listed()
     let g = Gen { plan: move plan, limits: move limits, table: move table, obs: move obs, tls: move tls }
     probes_adopt(mut k.rt, g)

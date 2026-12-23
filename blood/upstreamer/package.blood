@@ -10,5 +10,6 @@ Package {
         Dep { name: "plan" }
         Dep { name: "serve", allow_ffi: true }
         Dep { name: "sys", allow_ffi: true }
+        Dep { name: "upstream" }
     ]
 }
