@@ -101,22 +101,39 @@ config.Document.place(doc, pointer: str) -> Place { site, step }                
 ### route
 
 ```
-route.run(p: plan.Plan, site: u16, mut x: Exchange, mut fx: route.Effects) -> route.Outcome needs { sys.Os }
-route.run_error(p, site, mut x, mut fx) -> Option<route.Outcome> needs { sys.Os }
+route.run(p: plan.Plan, site: u16, mut x: Exchange, mut fx: route.Effects, limits: limit.Tables,
+          probe: |[u8], [u8]| -> bool) -> route.Outcome
+route.run_error(p, site, mut x, mut fx, limits, probe) -> Option<route.Outcome>   for x.error
+route.step_at(p, at: route.StepRef) -> Option<view plan.Step>
+route.request_headers(ops: Vec<plan.HeaderOp>, mut x: Exchange)      a proxy step's own header edits
 route.expand(t: plan.Template, mut x: Exchange) -> msg.Span          into x.arena
+route.expand_field(t, mut x) -> msg.Span                             control bytes become spaces
 route.key_hash(k: plan.KeyPlan, mut x: Exchange, seed) -> Option<u64>
+route.hash_bytes(d: [u8], seed) -> u64                               FIXED_SEED for `.Const` keys
 route.client_address(trust: plan.TrustPlan, mut x: Exchange)         sets x.client and x.trusted_peer
+route.write_forwarded_for(req, conn, trusted_peer, mut out)          the chain a trusted peer sent, then the peer
 
-struct Effects { now_s: i64, now_ns: u64, catalog: files.Catalog, scratch for regexes }
+struct Effects { now_s: i64, now_ns: u64, scratch for regexes }      one per core, made by Effects.new()
 enum Outcome {
-    Proxy { step: route.StepRef }, Files { step: route.StepRef },
+    Proxy { step: route.StepRef }, Files { step: route.StepRef, root: msg.Span },
     Respond { status: u16, body: msg.Span }, Redirect { status: u16, to: msg.Span },
-    Error(u16), Metrics, NotFound,
+    Error(u16), Metrics,
 }
 ```
 
-A `StepRef` names a terminal inside the plan by indices, and `plan.Plan.proxy_at(ref)` and
-`files_at(ref)` give the step back as a view, since an outcome cannot hold one.
+`probe` gets a root and a path below it and answers whether a file is there. The caller passes
+`{ root, path => catalog.probe(root, path, now_ns) }`, so `route` needs neither `files` nor `sys`.
+
+Routes that end without an answer give `Error(404)`. A `Redirect` holds the expansion as it is:
+the caller answers 400 to one that starts with `//` or `/\` or holds a control character.
+
+A `StepRef` names a step inside the plan by indices, since an outcome cannot hold a view. The
+caller takes the terminal out of the step by a match:
+
+    if step.action is .Answer { terminal: .Proxy(proxy), .. } { .. }
+
+Blocks nest at most `route.MAX_NESTING` (12) deep below a site's routes; a request that reaches a
+deeper one is answered 500.
 
 `limit` steps call `limit.Tables.admit(t: limit.Tables, l: plan.LimitPlan, hash: u64, now_ns: u64) -> Option<u32>`,
 which answers the seconds to wait when the request is refused.
@@ -431,7 +448,7 @@ observe.render(mut l, now_ns, process: observe.Process, healthy: |u16| -> bool, 
                                                         the body of a `metrics` step, of type observe.CONTENT_TYPE;
                                                         `healthy` takes an origin, `evictions` a limit table
 observe.series(p: plan.Plan) -> u64                     the most series a plan exposes, for `check`
-observe.Process { cpu_us, resident_bytes, virtual_bytes, open_fds, max_fds, threads, start_us }      Option but cpu_us
+observe.Process.read() -> Process needs { sys.Os }      the process's own figures, read for each scrape
 
 observe.log.error / warn / info(text: str) needs { sys.Os }     one line on stderr with its journald priority
 observe.log.debug(text)                                 callers ask `observe.log.wants_debug(UPSTREAMER_DEBUG)` once
