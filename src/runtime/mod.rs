@@ -1732,41 +1732,46 @@ mod tests {
     fn each_core_thread_is_pinned_to_its_cpu() {
         let cpus = allowed_cpus().into_iter().rev().take(2).collect::<Vec<_>>();
         let workers = spawn_workers(&cpus, generation(1, &[free_addr()])).unwrap();
-        // The CPU lists of the core threads the process has. Other tests start and stop core
-        // threads meanwhile, on the first CPUs only: threads may vanish mid-scan, and a scan
-        // of a directory whose entries come and go can miss one that stays, so only this
-        // test's CPUs are checked, over as many scans as it takes to see them.
+        // The CPUs that the scheduler allows a thread, none for one that is gone.
+        let cpus_of = |thread: libc::pid_t| -> Vec<usize> {
+            // SAFETY: a zeroed cpu_set_t is the empty set, and sched_getaffinity fills the set
+            // whose size is passed; every index is below that.
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                libc::sched_getaffinity(thread, size_of::<libc::cpu_set_t>(), &mut set);
+                let all = 0..libc::CPU_SETSIZE as usize;
+                all.filter(|&cpu| libc::CPU_ISSET(cpu, &set)).collect()
+            }
+        };
+        // Those of each core thread of the process. Other tests start and stop core threads
+        // meanwhile, on the first CPUs only: threads may vanish mid-scan, and a scan of a
+        // directory whose entries come and go can miss one that stays, so only this test's CPUs
+        // are checked, over as many scans as it takes to see them.
         let scan = || {
-            let mut allowed_lists = Vec::new();
+            let mut allowed = Vec::new();
             for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
-                let dir = task.path();
-                let read = |name| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
-                if read("comm").trim() == "upstreamer-core" {
-                    let status = read("status");
-                    if let Some(list) = status
-                        .lines()
-                        .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
-                    {
-                        allowed_lists.push(list.trim().to_owned());
-                    }
+                let name = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+                if name.trim() == "upstreamer-core" {
+                    let thread = task.file_name().to_str().unwrap().parse().unwrap();
+                    allowed.push(cpus_of(thread));
                 }
             }
-            allowed_lists
+            allowed
         };
-        let pinned = |lists: &[String]| cpus.iter().all(|cpu| lists.contains(&cpu.to_string()));
-        let mut allowed_lists = scan();
+        let pinned = |allowed: &[Vec<usize>]| cpus.iter().all(|&cpu| allowed.contains(&vec![cpu]));
+        let mut allowed = scan();
         for _ in 0..50 {
-            if pinned(&allowed_lists) {
+            if pinned(&allowed) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
-            allowed_lists = scan();
+            allowed = scan();
         }
         stop(workers, Instant::now());
         for cpu in cpus {
             assert!(
-                allowed_lists.contains(&cpu.to_string()),
-                "a core thread allowed only cpu {cpu}: {allowed_lists:?}"
+                allowed.contains(&vec![cpu]),
+                "a core thread allowed only cpu {cpu}: {allowed:?}"
             );
         }
     }
