@@ -411,16 +411,19 @@ priv fn Client.server_hello(mut h: Client, msg: [u8]) fails { Alert } requires m
 
     if is_retry {
         if h.retried { fail alert(UNEXPECTED_MESSAGE) }
-        let .Some(body) = share else { fail alert(ILLEGAL_PARAMETER) }
-        let b: Rd = body
-        let code: u16 = rd_u16(mut b, msg)?
-        rd_done(b)?
-        // The request must change the share: a group of ours that was not sent (§4.1.4).
-        let .Some(group) = group_of(code) else { fail alert(ILLEGAL_PARAMETER) }
-        if group == h.group { fail alert(ILLEGAL_PARAMETER) }
+        // The request must change the hello (§4.1.4): by a group of ours that no share was sent
+        // for, by a cookie, or by both.
+        if share is .None && cookie is .None { fail alert(ILLEGAL_PARAMETER) }
+        if share is .Some(body) {
+            let b: Rd = body
+            let code: u16 = rd_u16(mut b, msg)?
+            rd_done(b)?
+            let .Some(group) = group_of(code) else { fail alert(ILLEGAL_PARAMETER) }
+            if group == h.group { fail alert(ILLEGAL_PARAMETER) }
+            h.group = group
+        }
         h.retried = true
         h.suite = suite
-        h.group = group
         if cookie is .Some(c) { h.cookie.push_bytes(msg[c.at..c.end]) }
         h.transcript = Transcript.new(hash)
         h.transcript.update(h.hello.view_of())

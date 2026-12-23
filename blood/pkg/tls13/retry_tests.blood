@@ -78,6 +78,48 @@ test "a client takes one HelloRetryRequest, and only one that changes its hello"
     assert unlisted == ILLEGAL_PARAMETER
 }
 
+test "a HelloRetryRequest may ask for a cookie alone, and not for nothing" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let trust = fx_trust()
+    let c = Client.new(fx_seed(89), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, .None)
+    let s = Server.new(fx_seed(90), FX_NOW_MS, ALPN_H2_H1, false)
+    let first = std.bytes.Bytes.new()
+    c.take(.Initial, mut first)
+    let retry = std.bytes.Bytes.new()
+    let id: [u8] = first.view_of()[39..71]
+    hello_retry_write(tls.CipherSuite.Aes128GcmSha256, tls.Group.Secp256r1, id, mut retry)
+    let exts: u64 = server_exts(retry.view_of())
+    let empty: Vec<u8> = edited(retry.view_of(), exts, EXT_KEY_SHARE, false, "")
+    let d = Client.new(fx_seed(89), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, .None)
+    let other = std.bytes.Bytes.new()
+    d.take(.Initial, mut other)
+    let nothing: u8 = try { d.feed(.Initial, empty.view_of(), trust)?; 0u8 } catch { Alert { code } => code }
+    assert nothing == ILLEGAL_PARAMETER
+    let asked: Vec<u8> = edited(empty.view_of(), exts, EXT_COOKIE, true, [0, 3, 1, 2, 3])
+    let code: u8 = try { c.feed(.Initial, asked.view_of(), trust)?; 0u8 } catch { Alert { code } => code }
+    assert code == 0 && c.retried() && !c.is_complete()
+    let second = std.bytes.Bytes.new()
+    c.take(.Initial, mut second)
+    // The same hello, with the same share, and the cookie.
+    let again: [u8] = second.view_of()
+    assert std.bytes.eq(client_ext(again, EXT_COOKIE), [0, 3, 1, 2, 3])
+    assert std.bytes.eq(without(again, EXT_COOKIE).view_of(), first.view_of())
+    // The server's side of the exchange, as if it had written that request.
+    s.state = ServerState.Retried
+    s.group = c.group
+    s.transcript = Transcript.new(tls.HashAlg.Sha256)
+    s.transcript.update(first.view_of())
+    s.transcript.retry()
+    s.transcript.update(asked.view_of())
+    let done: u8 = try {
+        s.feed(.Initial, again, ctx)?
+        pump(mut c, mut s, ctx, trust)?
+        0u8
+    } catch { Alert { code } => code }
+    assert done == 0 && c.is_complete() && s.is_complete()
+    assert same(c.secrets(.Application), s.secrets(.Application))
+}
+
 /// What a client answers to a HelloRetryRequest that carries a cookie of `len` bytes: the
 /// alert, or 0 and its second hello.
 fn cookie_answer(len: u64) -> (u8, Vec<u8>) {
