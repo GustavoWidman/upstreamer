@@ -220,7 +220,8 @@ test "every suite negotiates on every group, with either kind of master secret" 
         for group in tls13.GROUPS {
             let o = offer("example.test")
             o.suites = [code]
-            o.groups = [group.code()]
+            // An ECDSA certificate asks for its own curve as well.
+            o.groups = if suite_is_rsa(code) { [group.code()] } else { [group.code(), 0x0017] }
             o.extended = round % 2 == 0
             round = round + 1
             let hello: Vec<u8> = o.hello()
@@ -401,6 +402,24 @@ test "a hello is refused with the alert its fault has" {
     o.suites = [0xc02b, SCSV_FALLBACK]
     assert refusal(o.hello().view_of(), ctx, true) == INAPPROPRIATE_FALLBACK
     assert refusal(o.hello().view_of(), ctx, false) == 0
+}
+
+test "an ECDSA certificate goes only to a client that lists its curve" {
+    let p256 = fx_context(fx_p256_cert(), fx_p256_key())
+    let p384 = fx_context(fx_p384_cert(), fx_p384_key())
+    let o = offer("example.test")
+    o.groups = [0x001d, 0x0018]
+    assert refusal(o.hello().view_of(), p256, true) == tls13.HANDSHAKE_FAILURE
+    assert full(o.hello().view_of(), p384) == 0xc02b
+    o.groups = [0x001d, 0x0017]
+    assert refusal(o.hello().view_of(), p384, true) == tls13.HANDSHAKE_FAILURE
+    assert full(o.hello().view_of(), p256) == 0xc02b
+    // The list says nothing of other kinds of key, and none given leaves every curve open.
+    o.groups = [0x001d]
+    assert full(o.hello().view_of(), fx_context(fx_rsa_cert(), fx_rsa_key())) == 0xc02f
+    assert full(o.hello().view_of(), fx_context(fx_ed25519_cert(), fx_ed25519_key())) == 0xc02b
+    o.groups = []
+    assert refusal(o.hello().view_of(), p384, true) == 0
 }
 
 /// A handshake up to the point where the server waits for the client's change of keys.
