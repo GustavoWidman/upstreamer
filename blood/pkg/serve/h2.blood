@@ -79,7 +79,11 @@ fn h2_run(mut k: Core, ci: u32, move c: Client) needs { sys.Os } {
 /// looked up, or a deadline of its attempt or of its request body passed.
 fn h2_run_job(mut k: Core, ci: u32, ji: u32) needs { sys.Os } {
     let c = match k.rt.clients.take(ci) { .Some(c) => c, .None => return }
-    if c.h2.e.len() > 0 { h2_job(mut k, mut c, ji) }
+    if c.h2.e.len() > 0 {
+        // The engine dates what the job does, a stream's end among it, by its own clock.
+        c.h2.e[0].set_now(k.rt.now_ms())
+        h2_job(mut k, mut c, ji)
+    }
     h2_turn(mut k, ci, mut c)
     k.rt.settle_client(ci, move c)
 }
