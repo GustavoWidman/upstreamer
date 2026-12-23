@@ -1,15 +1,17 @@
 /// A TLS server and a TLS client over blocking sockets on 127.0.0.1, for the peers that unit
 /// tests cannot stand in for: `openssl s_client`, `openssl s_server` and `curl`.
 ///
-/// `secure_loop server PORT NAME CERT KEY [NAME CERT KEY ...]` answers one HTTP/1.1 request per
-/// connection and closes: `/bytes/N` with N bytes, byte `i` being `i % 251`; `/count` with the
-/// length and the FNV-1a hash of the request body; any other path with `hello`. Each connection
-/// leaves a line on standard error.
+/// `secure_loop server PORT NAME CERT KEY [NAME CERT KEY ...]` answers HTTP/1.1 requests, one
+/// after another on a connection: `/bytes/N` with N bytes, byte `i` being `i % 251`; `/count`
+/// with the length and the SHA-256 of the request body; any other path with `hello`. It closes
+/// after a request that says `Connection: close` or HTTP/1.0. Each connection leaves a line on
+/// standard error.
 ///
 /// `secure_loop client PORT NAME TRUST WHAT TIMES` connects TIMES times, each connection
 /// resuming the one before. TRUST is `skip` or the path of the roots as PEM. WHAT is `get:PATH`,
 /// which requests PATH over HTTP/1.0 and reads to the end, or `send:N`, which sends N bytes,
-/// byte `i` being `i % 251`. Each connection leaves a line on standard output.
+/// byte `i` being `i % 251`. Each connection leaves a line on standard output, with the length
+/// and the SHA-256 of what it read.
 ///
 /// In a workspace whose members are copies of `tls13`, `secure` and this folder:
 /// `blood build secure_loop.main --release -o secure_loop`
@@ -17,13 +19,20 @@ namespace secure_loop
 
 const READ: u64 = 65_536
 const CHUNK: u64 = 65_536
-const FNV_OFFSET: u64 = 0xcbf29ce484222325
-const FNV_PRIME: u64 = 0x100000001b3
 
-fn fnv(h: u64, d: [u8]) -> u64 {
-    let x: u64 = h
-    for b in d { x = (x ^ b.to_u64()).wrapping_mul(FNV_PRIME) }
-    x
+fn hex(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in d {
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 15).to_u64()))
+    }
+    out.into_str_lossy()
+}
+
+fn sha256(h: std.crypto.Sha256) -> str {
+    let digest: [u8; 32] = [0; 32]
+    h.finish_into(mut digest)
+    hex(digest)
 }
 
 fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
@@ -76,41 +85,44 @@ fn flush(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
     sent
 }
 
-/// Answers the request in `plain` once all of it is there. True when it did.
-fn answer(mut s: secure.Session, fd: std.os.Fd, plain: [u8], mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
-    let .Some(end) = find(plain, "\r\n\r\n") else { return false }
+/// Answers the request at the front of `plain` once all of it is there, and answers how many
+/// bytes it was and whether the connection ends with it.
+fn answer(mut s: secure.Session, fd: std.os.Fd, plain: [u8], mut tx: std.bytes.Bytes) -> Option<(u64, bool)> needs { std.sys.Net } {
+    let .Some(end) = find(plain, "\r\n\r\n") else { return .None }
     let head: [u8] = plain[0..end]
     let body_at: u64 = end + 4
-    let .Some(sp) = find(head, " ") else { return false }
+    let .Some(sp) = find(head, " ") else { return .Some((body_at, true)) }
     let rest: [u8] = head[sp + 1..head.len]
     let path: [u8] = match find(rest, " ") { .Some(e) => rest[0..e], .None => rest }
+    let last: bool = find(head, "onnection: close") is .Some(_) || find(head, " HTTP/1.0") is .Some(_)
+    let want: u64 = match find(head, "ontent-ength: ") {
+        .Some(at) => number(head[at + 14..head.len])
+        .None => match find(head, "ontent-Length: ") { .Some(at) => number(head[at + 15..head.len]), .None => 0 }
+    }
+    if plain.len - body_at < want { return .None }
     let out = std.bytes.Bytes.new()
     if path.len > 7 && std.bytes.eq(path[0..7], "/bytes/") {
         let n: u64 = number(path[7..path.len])
-        s.seal("HTTP/1.1 200 OK\r\ncontent-length: $n\r\nconnection: close\r\n\r\n", mut tx)
+        s.seal("HTTP/1.1 200 OK\r\ncontent-length: $n\r\n\r\n", mut tx)
         let at: u64 = 0
         while at < n {
             let step: u64 = if n - at < CHUNK { n - at } else { CHUNK }
             pattern(at, step, mut out)
             s.seal(out.view_of(), mut tx)
-            if !flush(fd, mut tx) { return true }
+            if !flush(fd, mut tx) { return .Some((body_at + want, true)) }
             at = at + step
         }
     } else if std.bytes.eq(path, "/count") {
-        let want: u64 = match find(head, "ontent-")  {
-            .Some(at) => match find(head[at..head.len], ": ") { .Some(c) => number(head[at + c + 2..head.len]), .None => 0 }
-            .None => 0
-        }
-        if plain.len - body_at < want { return false }
-        let sum: u64 = fnv(FNV_OFFSET, plain[body_at..body_at + want])
-        let text: str = "$want $sum\n"
-        s.seal("HTTP/1.1 200 OK\r\ncontent-length: ${text.len}\r\nconnection: close\r\n\r\n$text", mut tx)
+        let h = std.crypto.Sha256.new()
+        h.update(plain[body_at..body_at + want])
+        let text: str = "$want ${sha256(h)}\n"
+        s.seal("HTTP/1.1 200 OK\r\ncontent-length: ${text.len}\r\n\r\n$text", mut tx)
     } else {
-        s.seal("HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\nhello\n", mut tx)
+        s.seal("HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\nhello\n", mut tx)
     }
-    s.close(mut tx)
+    if last { s.close(mut tx) }
     let _ = flush(fd, mut tx)
-    true
+    .Some((body_at + want, last))
 }
 
 fn serve_one(fd: std.os.Fd, ctx: tls13.Context) needs { std.sys.Net, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
@@ -118,7 +130,8 @@ fn serve_one(fd: std.os.Fd, ctx: tls13.Context) needs { std.sys.Net, std.sys.Std
     let rx = std.bytes.Bytes.new()
     let plain = std.bytes.Bytes.new()
     let tx = std.bytes.Bytes.new()
-    let answered: bool = false
+    let answered: u64 = 0
+    let done: bool = false
     let outcome: str = "eof"
     while true {
         let n: u64 = try { std.sys.Net.recv_upto(fd, mut rx, READ)? } catch { _ => 0 }
@@ -130,8 +143,15 @@ fn serve_one(fd: std.os.Fd, ctx: tls13.Context) needs { std.sys.Net, std.sys.Std
             break
         }
         if !flush(fd, mut tx) { break }
-        if s.is_ready() && !answered { answered = answer(mut s, fd, plain.view_of(), mut tx) }
+        while s.is_ready() && !done {
+            let .Some((used, last)) = answer(mut s, fd, plain.view_of(), mut tx) else { break }
+            plain.consume(used)
+            answered = answered + 1
+            done = last
+        }
         if s.peer_closed() {
+            s.close(mut tx)
+            let _ = flush(fd, mut tx)
             outcome = "closed"
             break
         }
@@ -192,7 +212,7 @@ fn connect_once(port: u16, name: tls.ServerName, trust: tls13.Trust, what: str, 
     let asked: bool = false
     let outcome: str = "eof"
     let got: u64 = 0
-    let sum: u64 = FNV_OFFSET
+    let sum = std.crypto.Sha256.new()
     let first = std.bytes.Bytes.new()
     while true {
         let failed: Option<secure.Closed> = try { s.feed_client(mut rx, mut plain, mut tx, trust)?; .None } catch { c => .Some(c) }
@@ -207,7 +227,7 @@ fn connect_once(port: u16, name: tls.ServerName, trust: tls13.Trust, what: str, 
             first.push_bytes(plain.view_of()[0..if plain.len() < room { plain.len() } else { room }])
         }
         got = got + plain.len()
-        sum = fnv(sum, plain.view_of())
+        sum.update(plain.view_of())
         plain.clear()
         if s.is_ready() && !asked {
             asked = true
@@ -237,8 +257,10 @@ fn connect_once(port: u16, name: tls.ServerName, trust: tls13.Trust, what: str, 
         if n == 0 { break }
     }
     let line: [u8] = match find(first.view_of(), "\r\n") { .Some(e) => first.view_of()[0..e], .None => first.view_of() }
-    let status: str = std.bytes.Bytes.from_vec(std.slice.to_vec(line)).into_str_lossy()
-    say("client: suite=${suite_name(s.suite())} resumed=${s.resumed()} end=$outcome bytes=$got fnv=$sum first=$status")
+    let shown = std.bytes.Bytes.new()
+    for b in line { shown.push_byte(if b < 0x20 || b > 0x7e { '.' } else { b }) }
+    let status: str = shown.into_str_lossy()
+    say("client: suite=${suite_name(s.suite())} resumed=${s.resumed()} end=$outcome bytes=$got sha256=${sha256(sum)} first=$status")
     let next: Option<tls13.Ticket> = s.take_ticket()
     s.wipe()
     std.sys.Net.close_quiet(move fd)
