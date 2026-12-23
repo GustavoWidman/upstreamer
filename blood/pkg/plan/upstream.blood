@@ -1,0 +1,392 @@
+namespace plan
+
+// A proxy step's target. One origin without `retries`, `failStatuses` or `health` is
+// `Target.Origin`, which keeps no balancing state; every other target is a pool, by value.
+// Defaults: one retry when the pool has two origins or more, passive checks with 3 failures and
+// 10s, and a probe every 10s with a 2s timeout that passes on 2xx and 3xx, brings an origin back
+// after 2 passes and takes it out after 3 failures.
+
+const MAX_WEIGHT: u16 = 1000
+const DEFAULT_MAX_FAILS: u8 = 3
+const DEFAULT_COOLDOWN: u64 = 10_000
+const DEFAULT_PROBE_INTERVAL: u64 = 10_000
+const DEFAULT_PROBE_TIMEOUT: u64 = 2000
+
+/// A checked `health.active`. The request's bytes depend on each origin's host.
+struct ProbeSpec {
+    path: str,
+    host: Option<str>,
+    interval: u64,
+    timeout: u64,
+    expect: StatusSet,
+    healthy_after: u8,
+    unhealthy_after: u8,
+}
+
+fn ProbeSpec.plan(p: ProbeSpec, default_host: str) -> Probe {
+    let host = p.host.clone() ?? default_host.clone()
+    Probe {
+        request: "GET ${p.path} HTTP/1.1\r\nHost: $host\r\nUser-Agent: upstreamer-health-check\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        interval: p.interval, timeout: p.timeout, expect: p.expect,
+        healthy_after: p.healthy_after, unhealthy_after: p.unhealthy_after,
+    }
+}
+
+/// What a proxy step says about each origin it names.
+struct OriginUse {
+    /// Where `tlsSkipVerify` is set, if it is.
+    skip_verify: Option<Where>,
+    idle: u64,
+    idle_at: Where,
+    probe: Option<ProbeSpec>,
+}
+
+fn Compiler.proxy(
+    mut c: Compiler, spec: config.ProxySpec, at: Where, mut scope: Scope,
+) -> ProxyPlan fails { Reported } {
+    let timeouts = config.ProxyTimeouts {}
+    let headers: Vec<config.HeaderEdit> = []
+    let client_address = true
+    let early_hints = false
+    if spec is .Full(full) {
+        timeouts = full.timeouts
+        headers = full.headers.clone()
+        client_address = full.client_address_headers
+        early_hints = full.early_hints
+    }
+    let to = c.target(spec, timeouts.idle ?? DEFAULT_IDLE, at, mut scope)?
+    let client: u16 = 0
+    if client_address {
+        for i in 0..CLIENT_FIELDS.len() {
+            if !names(headers, CLIENT_FIELDS[i]) { client = client | (1u16 << i.to_u16()) }
+        }
+    }
+    let forwarding = Forwarding {
+        forwarded_for: !names(headers, "x-forwarded-for"),
+        forwarded_proto: !names(headers, "x-forwarded-proto"),
+        forwarded_host: !names(headers, "x-forwarded-host"),
+        chain: c.trust.is_some(),
+        client,
+    }
+    ProxyPlan {
+        to, headers: c.header_ops(headers, at.at("headers"), mut scope),
+        dial_timeout: timeouts.dial ?? DEFAULT_DIAL,
+        response_header_timeout: timeouts.response_header,
+        tunnel_idle: timeouts.tunnel_idle,
+        early_hints, forwarding,
+    }
+}
+
+fn names(edits: Vec<config.HeaderEdit>, name: str) -> bool {
+    edits.any({ e => std.text.eq_ignore_ascii_case(e.name, name) })
+}
+
+fn Compiler.target(
+    mut c: Compiler, spec: config.ProxySpec, idle: u64, at: Where, mut scope: Scope,
+) -> Target fails { Reported } {
+    let of = OriginUse { skip_verify: .None, idle, idle_at: at.at("timeouts").at("idle"), probe: .None }
+    match spec {
+        .To(url) => .Origin(c.origin(url, at, of)?),
+        .Full(full) => {
+            if full.tls_skip_verify { of.skip_verify = .Some(at.at("tlsSkipVerify")) }
+            let checked = full.retries.is_some() || full.fail_statuses.len() > 0 || full.health.is_some()
+            if !checked && single(full.to, at.at("to")) is .Some((url, url_at)) {
+                if full.balance.is_some() { c.warn(at.at("balance"), "`balance` has no effect on a single origin") }
+                return .Origin(c.origin(url, url_at, of)?)
+            }
+            c.pool(full, at, mut of, mut scope)?
+        }
+    }
+}
+
+/// The URL of a target that is one origin, and its place.
+fn single(to: config.Members, at: Where) -> Option<(str, Where)> {
+    match to {
+        .One(url) => .Some((url.clone(), at.clone())),
+        .List(list) => if list.len() != 1 { .None } else {
+            match list[0] {
+                .Url(url) => .Some((url.clone(), at.item(0))),
+                .Weighted { url, weight } =>
+                    if weight > 0 { .Some((url.clone(), at.item(0).at("url"))) } else { .None },
+            }
+        },
+        .Kubernetes(_) => .None,
+    }
+}
+
+fn Compiler.pool(
+    mut c: Compiler, full: config.ProxyFull, at: Where, mut of: OriginUse, mut scope: Scope,
+) -> Target fails { Reported } {
+    // Each part reports its own mistakes, so one run shows them all.
+    let balance: Option<Balance> = try { .Some(c.balance(full, at, mut scope)?) } catch { Reported {} => .None }
+    let fail_statuses = StatusSet.new()
+    let valid = c.statuses(full.fail_statuses, mut fail_statuses, at.at("failStatuses"))
+    let own = at.at("health")
+    let passive: Option<Passive> = .Some(Passive { max_fails: DEFAULT_MAX_FAILS, cooldown_s: 10 })
+    if full.health is .Some(health) {
+        if health.passive is .Some(p) {
+            let max_fails = p.max_fails ?? DEFAULT_MAX_FAILS
+            let cooldown = p.cooldown ?? DEFAULT_COOLDOWN
+            if max_fails == 0 { passive = .None }
+            else if cooldown < 1000 {
+                c.error(own.at("passive").at("cooldown"), "an ejection lasts at least 1s")
+                valid = false
+            } else {
+                let whole = std.num.min((cooldown + 999) / 1000, 0xffff_ffff)
+                passive = .Some(Passive { max_fails, cooldown_s: whole.to_u32() })
+            }
+        }
+        if health.active is .Some(active) { of.probe = c.active_check(active, own.at("active")) }
+    }
+    let members: Vec<Member> = []
+    match full.to {
+        .One(url) => members.push(Member { origin: c.origin(url, at.at("to"), of)?, weight: 1 }),
+        .List(list) => { members = c.members(list, at.at("to"), of)? }
+        .Kubernetes(_) => {
+            c.error(at.at("to").at("kubernetes"),
+                "this upstreamer is built without Kubernetes support; use the `kubernetes` package")
+            fail Reported {}
+        }
+    }
+    let .Some(by) = move balance else { fail Reported {} }
+    if !valid { fail Reported {} }
+    let retries = full.retries ?? (if members.len() > 1 { 1 } else { 0 })
+    let pool = PoolPlan { members, balance: by, retries, fail_statuses, passive }
+    if c.pools.find_index({ p => p == pool }) is .Some(i) { return .Pool(i.to_u16()) }
+    c.pools.push(pool)
+    .Pool((c.pools.len() - 1).to_u16())
+}
+
+fn Compiler.balance(
+    mut c: Compiler, full: config.ProxyFull, at: Where, mut scope: Scope,
+) -> Balance fails { Reported } {
+    match full.balance {
+        .None => .RoundRobin,
+        .Some(.RoundRobin) => .RoundRobin,
+        .Some(.LeastRequests) => .LeastRequests,
+        .Some(.P2c) => .P2c,
+        .Some(.Hash(key)) => .Hash(c.key(key, at.at("balance").at("hash"), mut scope)?),
+    }
+}
+
+/// Adds `codes` to `set`. False when one is no status.
+fn Compiler.statuses(mut c: Compiler, codes: Vec<u16>, mut set: StatusSet, at: Where) -> bool {
+    let valid = true
+    for i in 0..codes.len() {
+        if !set.insert(codes[i]) {
+            c.error(at.item(i), "${codes[i]} is not an HTTP status (100 to 599)")
+            valid = false
+        }
+    }
+    valid
+}
+
+fn visible(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if b <= 32 || b >= 127 { return false } }
+    s.len() > 0
+}
+
+fn Compiler.active_check(mut c: Compiler, spec: config.ActiveSpec, at: Where) -> Option<ProbeSpec> {
+    let before = c.diags.len()
+    if !spec.path.starts_with("/") || !visible(spec.path) {
+        c.error(at.at("path"), "${debug(spec.path)} is not a request path: start it with / and leave out spaces")
+    }
+    if spec.host is .Some(host) && !visible(host) {
+        c.error(at.at("host"), "${debug(host)} is not a Host value")
+    }
+    let interval = spec.interval ?? DEFAULT_PROBE_INTERVAL
+    let timeout = spec.timeout ?? DEFAULT_PROBE_TIMEOUT
+    if interval < 100 { c.error(at.at("interval"), "${duration_text(interval)} is shorter than 100ms") }
+    if timeout < 100 { c.error(at.at("timeout"), "${duration_text(timeout)} is shorter than 100ms") }
+    let expect = StatusSet.new()
+    if spec.expect is .Some(codes) {
+        if codes.len() == 0 { c.error(at.at("expect"), "list at least one status") }
+        let _ = c.statuses(codes, mut expect, at.at("expect"))
+    } else {
+        for code in 200..400 { let _ = expect.insert(code.to_u16()) }
+    }
+    let healthy_after = spec.healthy_after ?? 2
+    let unhealthy_after = spec.unhealthy_after ?? 3
+    if healthy_after == 0 { c.error(at.at("healthyAfter"), "count at least 1") }
+    if unhealthy_after == 0 { c.error(at.at("unhealthyAfter"), "count at least 1") }
+    if c.diags.len() > before { return .None }
+    .Some(ProbeSpec {
+        path: spec.path.clone(), host: spec.host.clone(), interval, timeout, expect, healthy_after, unhealthy_after,
+    })
+}
+
+fn Compiler.members(
+    mut c: Compiler, list: Vec<config.Member>, at: Where, of: OriginUse,
+) -> Vec<Member> fails { Reported } {
+    if list.len() == 0 {
+        c.error(at, "list at least one origin")
+        fail Reported {}
+    }
+    let members: Vec<Member> = []
+    let valid = true
+    for i in 0..list.len() {
+        let (url, weight, url_at): (str, u16, Where) = match list[i] {
+            .Url(url) => (url.clone(), 1, at.item(i)),
+            .Weighted { url, weight } => (url.clone(), weight, at.item(i).at("url")),
+        }
+        if weight > MAX_WEIGHT {
+            c.error(at.item(i).at("weight"), "weight $weight is above $MAX_WEIGHT")
+            valid = false
+        }
+        let id: Option<u16> = try { .Some(c.origin(url, url_at, of)?) } catch { Reported {} => .None }
+        let .Some(origin) = id else { valid = false; continue }
+        if members.any({ m => m.origin == origin }) {
+            c.error(url_at, "origin $url is listed twice; give it one entry with a weight")
+            valid = false
+        }
+        members.push(Member { origin, weight })
+    }
+    if valid && !members.any({ m => m.weight > 0 }) {
+        c.error(at, "every origin has weight 0, so none would ever be picked")
+        valid = false
+    }
+    if !valid { fail Reported {} }
+    members
+}
+
+/// Whether both are one origin: a connection to one serves requests for the other.
+pub fn OriginSpec.same(a: OriginSpec, b: OriginSpec) -> bool {
+    a.port == b.port && a.host == b.host && a.tls == b.tls
+}
+
+/// Interns an origin. Steps that name one origin share its idle timeout and its health check.
+fn Compiler.origin(mut c: Compiler, url: str, at: Where, of: OriginUse) -> u16 fails { Reported } {
+    let u = try { parse_origin(url)? } catch {
+        BadOrigin { why } => {
+            c.error(at, "upstream ${debug(url)}: $why")
+            fail Reported {}
+        }
+    }
+    if of.skip_verify is .Some(skip_at) && !u.https {
+        c.error(skip_at, "tlsSkipVerify applies to an https upstream")
+        fail Reported {}
+    }
+    let tls: Option<OriginTls> = .None
+    if u.https {
+        let server_name: Option<str> = if u.addr.is_some() { .None } else { .Some(u.host.clone()) }
+        tls = .Some(OriginTls { server_name, verify: of.skip_verify.is_none() })
+    }
+    let probe: Option<Probe> = .None
+    if of.probe is .Some(p) {
+        let bare = if u.host.contains(":") { "[${u.host}]" } else { u.host.clone() }
+        let default_port: u16 = if u.https { 443 } else { 80 }
+        probe = .Some(p.plan(if u.port == default_port { bare } else { "$bare:${u.port}" }))
+    }
+    let spec = OriginSpec { host: u.host.clone(), port: u.port, addr: u.addr, tls, idle: of.idle, probe }
+    let .Some(i) = c.origins.find_index({ o => o.same(spec) }) else {
+        c.origins.push(spec)
+        return (c.origins.len() - 1).to_u16()
+    }
+    let known = c.origins[i].idle
+    if known != of.idle {
+        c.error(of.idle_at,
+            "origin $url already has idle timeout ${duration_text(known)} from another proxy step, not ${duration_text(of.idle)}; one origin has one idle timeout")
+        fail Reported {}
+    }
+    if spec.probe.is_some() {
+        if c.origins[i].probe.is_none() { c.origins[i].probe = spec.probe.clone() }
+        else if c.origins[i].probe != spec.probe {
+            c.error(at,
+                "origin $url already has another health check from another proxy step; one origin has one health check")
+            fail Reported {}
+        }
+    }
+    i.to_u16()
+}
+
+struct OriginUrl { https: bool, host: str, port: u16, addr: Option<std.sys.SocketAddr> }
+
+struct BadOrigin { why: str }
+
+/// `http://host:port` or `https://host:port`; the port defaults to the scheme's.
+fn parse_origin(to: str) -> OriginUrl fails { BadOrigin } {
+    let sep = std.bytes.find(to, 0, to.len(), "://")
+    let https = std.text.eq_ignore_ascii_case(to[..sep], "https")
+    if sep == to.len() || !(https || std.text.eq_ignore_ascii_case(to[..sep], "http")) {
+        fail BadOrigin { why: "write it as http://host:port or https://host:port" }
+    }
+    let end = if to.len() > sep + 3 && to.ends_with("/") { to.len() - 1 } else { to.len() }
+    let authority = to[sep + 3..end].clone()
+    if authority.contains("/") || authority.contains("?") || authority.contains("#") {
+        fail BadOrigin { why: "an upstream has no path; use `rewrite` or `stripPrefix`" }
+    }
+    if authority.contains("@") { fail BadOrigin { why: "an upstream has no user info" } }
+    let n = authority.len()
+    let bracket = authority.starts_with("[")
+    let host = authority.clone()
+    let port_text: Option<str> = .None
+    if bracket {
+        let close = std.bytes.find_byte(authority, 1, n, ']')
+        if close == n { fail BadOrigin { why: "unclosed `[`" } }
+        host = authority[1..close].clone()
+        if close + 1 < n && authority.byte(close + 1) == ':' { port_text = .Some(authority[close + 2..].clone()) }
+    } else {
+        let colon = n
+        for i in 0..n { if authority.byte(i) == ':' { colon = i } }
+        if colon < n {
+            host = authority[..colon].clone()
+            port_text = .Some(authority[colon + 1..].clone())
+        }
+    }
+    let port: u16 = if https { 443 } else { 80 }
+    if port_text is .Some(text) {
+        let p = std.text.parse_u64(text) ?? 0
+        if p == 0 || p > 65535 { fail BadOrigin { why: "not a port" } }
+        port = p.to_u16()
+    }
+    if host.len() == 0 { fail BadOrigin { why: "no host" } }
+    let ip: Option<std.sys.IpAddr> = try { .Some(std.sys.IpAddr.parse(host)?) } catch { std.Malformed { .. } => .None }
+    let addr: Option<std.sys.SocketAddr> = .None
+    if ip is .Some(a) { addr = .Some(std.sys.SocketAddr.from_ip(a, port)) }
+    else if bracket { fail BadOrigin { why: "not an IPv6 address" } }
+    else if !is_host(host) { fail BadOrigin { why: "not a host name" } }
+    OriginUrl { https, host: std.text.ascii_lower_str(host), port, addr }
+}
+
+fn Compiler.trusted_proxies(
+    mut c: Compiler, spec: config.TrustSpec, at: Where,
+) -> Option<TrustPlan> {
+    let from: Vec<Cidr> = []
+    let valid = true
+    let list = at.at("from")
+    if spec.from.len() == 0 {
+        c.error(list, "`from` names no proxy, so no peer would be trusted; list CIDR ranges or `cloudflare`")
+        valid = false
+    }
+    for i in 0..spec.from.len() {
+        let entry = spec.from[i].clone()
+        let _ = try {
+            if std.text.eq_ignore_ascii_case(entry, "cloudflare") {
+                for range in CLOUDFLARE { from.push(Cidr.parse(range)?) }
+            } else {
+                let range = Cidr.parse(entry)?
+                if range.bits == 0 {
+                    c.warn(list.item(i),
+                        "`$entry` trusts every peer, so any client can choose the address the proxy believes; list the ranges of your proxies")
+                }
+                from.push(range)
+            }
+        } catch {
+            BadCidr { message } => {
+                c.error(list.item(i), message)
+                valid = false
+            }
+        }
+    }
+    let .Some(header) = trust_header(spec.header) else {
+        c.error(at.at("header"),
+            "`${spec.header}` is not a header to read; use `CF-Connecting-IP`, `X-Forwarded-For` or `X-Real-IP`")
+        return .None
+    }
+    if valid { .Some(TrustPlan { from, header }) } else { .None }
+}
+
+/// The origin as metrics and logs name it: `host:port`, an IPv6 address in brackets.
+pub fn OriginSpec.label(o: OriginSpec) -> str {
+    if o.host.contains(":") { "[${o.host}]:${o.port}" } else { "${o.host}:${o.port}" }
+}

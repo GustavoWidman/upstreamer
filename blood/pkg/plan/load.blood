@@ -1,0 +1,95 @@
+namespace plan
+
+/// A plan read from a file, and the warnings about it.
+pub struct Loaded { plan: Plan, warnings: Vec<Diagnostic> }
+
+/// Reads, parses and compiles the config at `path`, JSON or TOML by its extension, with the
+/// fragments it includes. Every diagnostic names its file, site and step, and for TOML ends with
+/// the `(line L, column C)` of the value.
+pub fn load(path: str, generation: u64) -> Loaded needs { Files } fails { Invalid } {
+    let data = try { Files.read(path)? } catch {
+        Unreadable { why } => fail invalid(path, "", "cannot read: $why"),
+    }
+    let format = config.Format.of(path)
+    let doc = config.document(format, data)
+    let conf = try { config.parse(format, data)? } catch {
+        config.Error { pointer, message, line, column } => {
+            let d = problem(path, pointer, with_position(message, line, column))
+            // A position that the error carries is the document's own.
+            if doc is .Some(tree) { if line.is_some() { d.name_place(tree) } else { d.locate(tree) } }
+            fail Invalid { diagnostics: [d] }
+        }
+    }
+    if conf.version != 1 {
+        let d = problem(path, "/version",
+            "unsupported config version ${conf.version}; this upstreamer reads version 1")
+        fail Invalid { diagnostics: in_file(path, [d], doc) }
+    }
+    try {
+        let Compiled { plan, warnings } = compile(conf, generation)?
+        Loaded { plan, warnings: in_file(path, warnings, doc) }
+    } catch {
+        Invalid { diagnostics } => fail Invalid { diagnostics: in_file(path, diagnostics, doc) },
+    }
+}
+
+fn problem(path: str, pointer: str, message: str) -> Diagnostic {
+    Diagnostic {
+        file: .Some(path.clone()), pointer: pointer.clone(), site: .None, step: .None,
+        message: message.clone(), severity: .Error,
+    }
+}
+
+fn invalid(path: str, pointer: str, message: str) -> Invalid {
+    Invalid { diagnostics: [problem(path, pointer, message)] }
+}
+
+fn with_position(message: str, line: Option<u32>, column: Option<u32>) -> str {
+    if line is .Some(l) && column is .Some(col) { return "$message (line $l, column $col)" }
+    message.clone()
+}
+
+/// Gives the diagnostics about the config its path, and locates them in its document.
+fn in_file(path: str, move diagnostics: Vec<Diagnostic>, doc: Option<config.Document>) -> Vec<Diagnostic> {
+    for d in mut diagnostics {
+        if d.file is .Some(f) && f != path { continue }
+        d.file = .Some(path.clone())
+        if doc is .Some(tree) { d.locate(tree) }
+    }
+    diagnostics
+}
+
+fn Diagnostic.name_place(mut d: Diagnostic, doc: config.Document) {
+    let place = doc.place(d.pointer)
+    if place.site.is_some() { d.site = place.site.clone() }
+    d.step = place.step.clone()
+}
+
+/// Names the site and the step the pointer leads through, and the line of a TOML value.
+fn Diagnostic.locate(mut d: Diagnostic, doc: config.Document) {
+    d.name_place(doc)
+    if doc.locate(d.pointer) is .Some((line, column)) {
+        d.message.push(" (line $line, column $column)")
+    }
+}
+
+/// `<file>:<pointer>: <site>/<step>: <message>`, without the parts that are unknown. A warning
+/// starts with `warning: `.
+pub fn Diagnostic.text(d: Diagnostic) -> str {
+    let out: str = if d.severity is .Warning { "warning: " } else { "" }
+    if d.file is .Some(f) {
+        out.push(f)
+        if d.pointer.len() > 0 { out.push(":"); out.push(d.pointer) }
+        out.push(": ")
+    } else if d.pointer.len() > 0 {
+        out.push(d.pointer)
+        out.push(": ")
+    }
+    if d.site is .Some(site) {
+        out.push(site)
+        out.push(if d.step.is_some() { "/" } else { ": " })
+    }
+    if d.step is .Some(step) { out.push(step); out.push(": ") }
+    out.push(d.message)
+    out
+}

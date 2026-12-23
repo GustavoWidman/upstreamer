@@ -1,0 +1,187 @@
+namespace plan
+
+// The sockets a plan listens on, each with the hosts it serves, derived from the sites; and what
+// follows from a site's TLS settings: certificates, HSTS, Alt-Svc and the redirect to HTTPS.
+
+const ALT_SVC_MAX_AGE: u32 = 86400
+/// What the preload list asks for, in seconds.
+const YEAR: u32 = 31_536_000
+
+/// The site that sends the plain HTTP requests of TLS sites to HTTPS, in logs and metrics.
+const REDIRECT_SITE: str = "HTTP->HTTPS redirect"
+const REDIRECT_STEP: str = "redirect_http"
+
+/// A host of a site, as an entry of a listener.
+struct HostUse {
+    pattern: HostPattern,
+    /// The site that answers.
+    site: u16,
+    /// The site that lists the host.
+    owner: u16,
+    at: Where,
+}
+
+struct Listening { key: ListenerKey, hosts: Vec<HostUse> }
+
+/// The name a listener kind has in messages and metrics.
+pub fn ListenerKind.text(k: ListenerKind) -> str {
+    match k { .Http => "http", .Https => "https", .Quic => "quic" }
+}
+
+/// Puts `hosts` on the listener of `addr` and `kind`, which exists from its first use.
+fn listen(mut all: Vec<Listening>, addr: std.sys.SocketAddr, kind: ListenerKind, hosts: Vec<HostUse>) {
+    let key = ListenerKey { addr, kind }
+    let i = all.find_index({ l => l.key == key }) ?? all.len()
+    if i == all.len() { all.push(Listening { key, hosts: [] }) }
+    for h in hosts { all[i].hosts.push(h.clone()) }
+}
+
+fn Compiler.listeners(
+    mut c: Compiler, conf: config.Config, mut sites: Vec<SitePlan>, mut certs: Vec<CertSource>,
+) -> Vec<ListenerSpec> {
+    let all: Vec<Listening> = []
+    let redirected: Vec<HostUse> = []
+    for i in 0..conf.sites.len() {
+        let at = in_config("/sites/$i")
+        let hosts = c.hosts(conf.sites[i].hosts, i.to_u16(), at.at("hosts"))
+        let own = conf.sites[i].listen.clone()
+        if conf.sites[i].tls is .Some(tls) {
+            let addrs = own.clone() ?? conf.listen.https.clone()
+            let http3 = tls.http3 ?? conf.http3
+            for a in addrs {
+                listen(mut all, a, .Https, hosts)
+                if http3 { listen(mut all, a, .Quic, hosts) }
+            }
+            if http3 { sites[i].alt_svc = alt_svc(addrs) }
+            let redirect = tls.redirect_http && own.is_none()
+            sites[i].hsts = c.hsts(tls.hsts, redirect && conf.listen.http.len() > 0, at.at("tls").at("hsts"))
+            if redirect { for h in hosts { redirected.push(h.clone()) } }
+            c.certificate(tls, conf.sites[i].hosts, mut certs, at.at("tls"))
+        } else {
+            for a in own ?? conf.listen.http.clone() { listen(mut all, a, .Http, hosts) }
+        }
+    }
+    if redirected.len() > 0 {
+        let id = sites.len().to_u16()
+        for h in mut redirected { h.site = id }
+        let port: u16 = if conf.listen.https.len() > 0 { conf.listen.https[0].port() } else { 443 }
+        let slot = c.intern_route(REDIRECT_SITE, REDIRECT_STEP)
+        sites.push(redirect_site(port, slot))
+        for a in conf.listen.http { listen(mut all, a, .Http, redirected) }
+    }
+    c.index_hosts(all, conf)
+}
+
+fn Compiler.hosts(mut c: Compiler, names: Vec<str>, site: u16, at: Where) -> Vec<HostUse> {
+    if names.len() == 0 { c.error(at, "a site needs at least one host (`*` for any)") }
+    let out: Vec<HostUse> = []
+    for i in 0..names.len() {
+        if HostPattern.parse(names[i]) is .Some(pattern) {
+            out.push(HostUse { pattern: pattern.clone(), site, owner: site, at: at.item(i) })
+        } else {
+            c.error(at.item(i), "${debug(names[i])} is not a host name, `*.suffix` or `*`")
+        }
+    }
+    out
+}
+
+/// The host index of each listener. A host with two sites on one listener is an error, reported
+/// once, at the first listener that has both.
+fn Compiler.index_hosts(mut c: Compiler, all: Vec<Listening>, conf: config.Config) -> Vec<ListenerSpec> {
+    let specs: Vec<ListenerSpec> = []
+    let reported: Vec<str> = []
+    for l in all {
+        let hosts = HostIndex.new()
+        let unique: Vec<HostUse> = []
+        for h in l.hosts {
+            let .Some(i) = unique.find_index({ u => u.pattern == h.pattern }) else {
+                hosts.insert(h.pattern, h.site)
+                unique.push(h.clone())
+                continue
+            }
+            if reported.contains(h.at.ptr) { continue }
+            reported.push(h.at.ptr.clone())
+            let first = server_text(unique[i], conf)
+            let second = server_text(h, conf)
+            c.error(h.at,
+                "host `${h.pattern.text()}` on ${l.key.kind.text()} ${l.key.addr.text()} is served by both $first and $second")
+        }
+        specs.push(ListenerSpec { key: l.key, hosts })
+    }
+    specs
+}
+
+fn server_text(h: HostUse, conf: config.Config) -> str {
+    let name = conf.sites[h.owner.to_u64()].name.clone()
+    if h.site == h.owner { "site `$name`" } else { "the HTTP->HTTPS redirect of site `$name`" }
+}
+
+fn alt_svc(addrs: Vec<std.sys.SocketAddr>) -> Vec<AltSvc> {
+    [AltSvc { port, value: "h3=\":$port\"; ma=$ALT_SVC_MAX_AGE" } for port in port_set([a.port() for a in addrs])]
+}
+
+/// The distinct ports, sorted.
+fn port_set(ports: Vec<u16>) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for p in ports { if !out.contains(p) { out.push(p) } }
+    out.sort()
+    out
+}
+
+/// The `Strict-Transport-Security` value of a TLS site. Unset, it is on exactly when the site's
+/// names are answered over plain HTTP with a redirect alone: a browser then holds them to HTTPS
+/// on every port (RFC 6797 section 8.3), which breaks no plain service of this proxy.
+fn Compiler.hsts(mut c: Compiler, hsts: Option<config.Hsts>, redirected: bool, at: Where) -> Option<str> {
+    let policy = config.HstsPolicy {}
+    match hsts {
+        .None => if !redirected { return .None },
+        .Some(.Off) => return .None,
+        .Some(.On(own)) => { policy = own }
+    }
+    if policy.preload && (!policy.include_sub_domains || policy.max_age < YEAR) {
+        c.error(at.at("preload"),
+            "the preload list (hstspreload.org) takes only a policy with `includeSubDomains` and a `maxAge` of at least $YEAR (one year)")
+    }
+    let value = "max-age=${policy.max_age}"
+    if policy.include_sub_domains { value.push("; includeSubDomains") }
+    if policy.preload { value.push("; preload") }
+    .Some(value)
+}
+
+/// Adds the site's certificate. Sites with the same files share one source.
+fn Compiler.certificate(mut c: Compiler, tls: config.SiteTls, hosts: Vec<str>, mut certs: Vec<CertSource>, at: Where) {
+    if tls.acme.is_some() {
+        if tls.cert.is_some() || tls.key.is_some() {
+            c.error(at, "a TLS site takes `cert` and `key`, or `acme`, not both")
+        } else {
+            c.error(at.at("acme"), "this upstreamer is built without ACME support; give the site `cert` and `key` files")
+        }
+        return
+    }
+    let .Some(cert) = tls.cert.clone() else { c.no_certificate(at); return }
+    let .Some(key) = tls.key.clone() else { c.no_certificate(at); return }
+    let i = certs.find_index({ s => s.cert == cert && s.key == key }) ?? certs.len()
+    if i == certs.len() { certs.push(CertSource { cert, key, names: [] }) }
+    for h in hosts {
+        let name = std.text.ascii_lower_str(h)
+        if !certs[i].names.contains(name) { certs[i].names.push(name) }
+    }
+}
+
+fn Compiler.no_certificate(mut c: Compiler, at: Where) {
+    c.error(at, "a TLS site needs `cert` and `key` files, or `acme`")
+}
+
+fn redirect_site(https_port: u16, slot: u16) -> SitePlan {
+    let parts: Vec<Part> = [Part.Lit("https://"), Part.Ph(.Host)]
+    if https_port != 443 { parts.push(Part.Lit(":$https_port")) }
+    parts.push(Part.Ph(.Uri))
+    let step = Step {
+        name: .Some(REDIRECT_STEP.clone()), when: .None,
+        action: .Answer { terminal: .Redirect { status: 308, to: Template { parts } }, route: slot },
+    }
+    SitePlan {
+        name: REDIRECT_SITE.clone(), headers: [], routes: Block { kind: .Seq, steps: [step] }, errors: [],
+        alt_svc: [], hsts: .None, observe: .None,
+    }
+}

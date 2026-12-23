@@ -1,0 +1,281 @@
+namespace plan
+
+/// Longer patterns are refused, which bounds the time and memory of compiling one.
+const MAX_PATTERN: u64 = 8192
+
+/// A matcher after its constant parts are gone.
+enum Folded { Always, Never, Cond(Cond) }
+
+/// A regex that `{re.N}` may read, and its groups, group 0 included.
+@derive(Copy)
+struct RegexRef { id: u16, groups: u8 }
+
+/// What testing it costs, in rough steps: cheap tests run first. A group costs what its dearest
+/// member does.
+fn Cond.cost(c: Cond) -> u8 {
+    match c {
+        .All(items) => dearest(items),
+        .Any(items) => dearest(items),
+        .None(items) => dearest(items),
+        .Test(t) => match t {
+            .Path(_) => 0,
+            .Method(_) => 0,
+            .After(_) => 0,
+            .Query { .. } => 1,
+            .ValueIn { .. } => 1,
+            .Header { .. } => 1,
+            .PathRegex { .. } => 2,
+            .HeaderRegex { .. } => 2,
+            .ValueRegex { .. } => 2,
+            .File(_) => 3,
+        },
+    }
+}
+
+fn dearest(items: Vec<Cond>) -> u8 {
+    let most: u8 = 0
+    for c in items { most = std.num.max(most, c.cost()) }
+    most
+}
+
+/// Cheapest first; equally cheap ones keep the config's order.
+fn by_cost(move items: Vec<Cond>) -> Vec<Cond> {
+    let ranks: [Vec<Cond>; 4] = [[], [], [], []]
+    for c in move items {
+        let rank = c.cost().to_u64()
+        ranks[rank].push(c)
+    }
+    let out: Vec<Cond> = []
+    for i in 0..4 { out.append_move(std.mem.take(mut ranks[i])) }
+    out
+}
+
+fn fold_all(move items: Vec<Folded>) -> Folded {
+    let conds: Vec<Cond> = []
+    for item in move items {
+        match move item {
+            .Never => return .Never,
+            .Always => (),
+            .Cond(c) => match move c {
+                .All(inner) => conds.append_move(inner),
+                other => conds.push(other),
+            },
+        }
+    }
+    let sorted = by_cost(move conds)
+    if sorted.len() > 1 { return .Cond(.All(sorted)) }
+    for c in move sorted { return .Cond(c) }
+    .Always
+}
+
+fn fold_any(move items: Vec<Folded>) -> Folded {
+    let conds: Vec<Cond> = []
+    for item in move items {
+        match move item {
+            .Always => return .Always,
+            .Never => (),
+            .Cond(c) => conds.push(c),
+        }
+    }
+    let sorted = by_cost(move conds)
+    if sorted.len() > 1 { return .Cond(.Any(sorted)) }
+    for c in move sorted { return .Cond(c) }
+    .Never
+}
+
+fn fold_none(move items: Vec<Folded>) -> Folded {
+    match move fold_any(move items) {
+        .Always => .Never,
+        .Never => .Always,
+        .Cond(c) => match move c {
+            .Any(conds) => .Cond(.None(conds)),
+            other => .Cond(.None([other])),
+        },
+    }
+}
+
+/// The same matcher, whose tests of `regex` keep the groups they find.
+fn mark_captures(move c: Cond, regex: u16) -> Cond {
+    match move c {
+        .Test(t) => match move t {
+            .PathRegex { regex: r, captures } =>
+                .Test(.PathRegex { regex: r, captures: captures || r == regex }),
+            .ValueRegex { value, regex: r, captures } =>
+                .Test(.ValueRegex { value, regex: r, captures: captures || r == regex }),
+            other => .Test(other),
+        },
+        .All(items) => {
+            let out: Vec<Cond> = []
+            for item in move items { out.push(mark_captures(item, regex)) }
+            .All(out)
+        }
+        other => other,
+    }
+}
+
+fn texts(v: config.OneOrMany) -> Vec<str> {
+    match v { .One(s) => [s.clone()], .Many(list) => list.clone() }
+}
+
+/// The place of element `i` of a value that is one string or a list of them.
+fn element(at: Where, v: config.OneOrMany, i: u64) -> Where {
+    if v is .One(_) { at.clone() } else { at.item(i) }
+}
+
+/// Compiles a matcher. `sources` gathers the regexes `{re.N}` may read: with `top`, the matcher
+/// is a step's `when`, not one inside `all`, `any` or `none`.
+fn Compiler.matcher(
+    mut c: Compiler, m: config.Matcher, at: Where, mut scope: Scope, mut sources: Vec<RegexRef>, top: bool,
+) -> Folded {
+    let parts: Vec<Folded> = []
+    if m.path is .Some(patterns) {
+        let _ = try {
+            if path_patterns(texts(patterns))? is .Some(ps) { parts.push(.Cond(.Test(.Path(ps)))) }
+        } catch {
+            BadPattern { at: i, message } => c.error(element(at.at("path"), patterns, i), message),
+        }
+    }
+    if m.path_regex is .Some(src) && c.regex(src, at.at("pathRegex")) is .Some(r) {
+        if top { sources.push(r) }
+        parts.push(.Cond(.Test(.PathRegex { regex: r.id, captures: false })))
+    }
+    if m.method is .Some(methods) {
+        let set = MethodSet.new()
+        let tokens = texts(methods)
+        for i in 0..tokens.len() {
+            if !msg.is_token(tokens[i]) {
+                c.error(element(at.at("method"), methods, i), "${debug(tokens[i])} is not a method")
+            }
+            set.insert(tokens[i])
+        }
+        parts.push(.Cond(.Test(.Method(set))))
+    }
+    if m.header is .Some(tests) {
+        for h in tests {
+            let .Some(name) = msg.HeaderName.parse(h.name) else {
+                c.error(at.at("header").key(h.name), "not a header field name")
+                continue
+            }
+            let globs: Vec<Glob> = [Glob.new(g) for g in texts(h.values)]
+            parts.push(.Cond(.Test(.Header { name, globs })))
+        }
+    }
+    if m.header_regex is .Some(tests) {
+        for h in tests {
+            let own = at.at("headerRegex").key(h.name)
+            let .Some(name) = msg.HeaderName.parse(h.name) else {
+                c.error(own, "not a header field name")
+                continue
+            }
+            if c.regex(h.regex, own) is .Some(r) {
+                parts.push(.Cond(.Test(.HeaderRegex { name, regex: r.id })))
+            }
+        }
+    }
+    if m.query is .Some(tests) {
+        for q in tests { parts.push(.Cond(.Test(.Query { key: q.name.clone(), values: texts(q.values) }))) }
+    }
+    if c.value_test(m, at, mut scope, mut sources, top) is .Some(f) { parts.push(f) }
+    if m.file is .Some(spec) {
+        let _ = try {
+            let probe = c.probe(spec, at.at("file"), mut scope)?
+            parts.push(.Cond(.Test(.File(probe))))
+        } catch { Reported {} => () }
+    }
+    if m.after is .Some(seconds) { parts.push(.Cond(.Test(.After(seconds)))) }
+    if m.all is .Some(list) { parts.push(fold_all(c.matchers(list, at.at("all"), mut scope))) }
+    if m.any is .Some(list) { parts.push(fold_any(c.matchers(list, at.at("any"), mut scope))) }
+    if m.none is .Some(list) { parts.push(fold_none(c.matchers(list, at.at("none"), mut scope))) }
+    fold_all(move parts)
+}
+
+fn Compiler.matchers(mut c: Compiler, list: Vec<config.Matcher>, at: Where, mut scope: Scope) -> Vec<Folded> {
+    let out: Vec<Folded> = []
+    let unread: Vec<RegexRef> = []
+    for i in 0..list.len() { out.push(c.matcher(list[i], at.item(i), mut scope, mut unread, false)) }
+    out
+}
+
+/// The test of `value` against `in` or `regex`, which is settled here for a constant and a set.
+fn Compiler.value_test(
+    mut c: Compiler, m: config.Matcher, at: Where, mut scope: Scope, mut sources: Vec<RegexRef>, top: bool,
+) -> Option<Folded> {
+    let .Some(src) = m.value.clone() else {
+        if m.in_.is_none() && m.regex.is_none() { return .None }
+        let key = if m.in_.is_some() { "in" } else { "regex" }
+        c.error(at.at(key), "`$key` compares a `value`; add one")
+        return .None
+    }
+    if m.in_.is_some() == m.regex.is_some() {
+        c.error(at.at("value"), "`value` is compared with exactly one of `in` or `regex`")
+        return .None
+    }
+    let value: Option<Template> = try { .Some(c.template(src, at.at("value"), mut scope)?) } catch {
+        Reported {} => .None,
+    }
+    if m.in_ is .Some(set) {
+        let .Some(t) = move value else { return .None }
+        if t.as_const() is .Some(text) {
+            for s in set { if std.bytes.eq(s, text) { return .Some(.Always) } }
+            return .Some(.Never)
+        }
+        return .Some(.Cond(.Test(.ValueIn { value: t, set: set.clone() })))
+    }
+    let .Some(pattern) = m.regex.clone() else { return .None }
+    let .Some(r) = c.regex(pattern, at.at("regex")) else { return .None }
+    let .Some(t) = move value else { return .None }
+    if top { sources.push(r) }
+    .Some(.Cond(.Test(.ValueRegex { value: t, regex: r.id, captures: false })))
+}
+
+/// Interns a regex by its source.
+fn Compiler.regex(mut c: Compiler, src: str, at: Where) -> Option<RegexRef> {
+    let id = c.patterns.find_index({ p => p == src }) ?? c.patterns.len()
+    if id == c.patterns.len() {
+        try {
+            let m = compile_regex(src)?
+            c.patterns.push(src.clone())
+            c.regexes.push(m)
+            c.groups.push(.None)
+        } catch {
+            BadRegex { why } => {
+                c.error(at, "invalid regex: $why")
+                return .None
+            }
+        }
+    }
+    let groups = c.regexes[id].capture_names().len() + 1
+    .Some(RegexRef { id: id.to_u16(), groups: std.num.min(groups, 255).to_u8() })
+}
+
+struct BadRegex { why: str }
+
+/// The engine has a lookahead over one character that the config language does not promise, so
+/// a pattern with one is refused like any other lookaround.
+fn compile_regex(src: str) -> regex.Matcher fails { BadRegex } {
+    if src.len() > MAX_PATTERN {
+        fail BadRegex { why: "the pattern is ${src.len()} bytes long; the longest is $MAX_PATTERN" }
+    }
+    let (matcher, lookaround) = try {
+        let parsed = regex.parse_runtime(src)?
+        let found = parsed.info().has_lookaround
+        (regex.Matcher.compile(src, regex.CompileOptions { budget: .Runtime })?, found)
+    } catch {
+        regex.Refused { from, why, .. } => fail BadRegex { why: "$why (at byte $from of ${debug(src)})" },
+    }
+    if lookaround {
+        fail BadRegex { why: "look-around, including look-ahead and look-behind, is not supported" }
+    }
+    matcher
+}
+
+/// Keeps an engine that finds the groups of regex `id`.
+fn Compiler.need_groups(mut c: Compiler, id: u16) {
+    let i = id.to_u64()
+    if c.groups[i].is_some() { return }
+    let src = c.patterns[i].clone()
+    let pike: Option<regex.Pike> = try { .Some(regex.pike_from_parsed(regex.parse_runtime(src)?)?) } catch {
+        regex.Refused { .. } => .None,
+    }
+    c.groups[i] = pike
+}

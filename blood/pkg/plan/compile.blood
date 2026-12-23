@@ -1,0 +1,589 @@
+namespace plan
+
+// Config to plan, in one walk per site: includes are spliced, vars, regexes, origins and pools
+// interned, templates parsed, matchers folded and ordered cheapest first. Then the listeners and
+// their host indexes are derived from the sites. Every problem is recorded and the walk goes on,
+// so one run shows them all.
+
+const DEFAULT_DIAL: u64 = 5000
+const DEFAULT_IDLE: u64 = 120_000
+
+/// The head parser reads fields into a fixed table, so a larger limit could not be honoured.
+const MAX_HEADER_FIELDS: u16 = 256
+
+/// A plan and the warnings about its config.
+pub struct Compiled { plan: Plan, warnings: Vec<Diagnostic> }
+
+/// A config that has no plan: every problem found, warnings included.
+pub struct Invalid { diagnostics: Vec<Diagnostic> }
+
+/// The value has no compiled form, and its diagnostics are recorded.
+@derive(Copy)
+struct Reported {}
+
+/// A file that was read before the compiler asks for it.
+struct GivenFile { path: str, data: Vec<u8> }
+
+struct Compiler {
+    given: Option<GivenFile>,
+    diags: Vec<Diagnostic>,
+    vars: Vec<str>,
+    /// The source of each regex.
+    patterns: Vec<str>,
+    regexes: Vec<regex.Matcher>,
+    groups: Vec<Option<regex.Pike>>,
+    origins: Vec<OriginSpec>,
+    pools: Vec<PoolPlan>,
+    /// The include files being spliced, outermost first.
+    includes: Vec<str>,
+    /// Every fragment read, with its document when it parses.
+    fragments: Vec<ReadFragment>,
+    access_logs: Vec<str>,
+    limits: Vec<LimitSpec>,
+    routes: Vec<RouteLabel>,
+    metrics: bool,
+    /// Compiled before the sites, because proxy steps read it.
+    trust: Option<TrustPlan>,
+    site: Walk,
+}
+
+struct ReadFragment { path: str, doc: Option<config.Document> }
+
+/// What the walk of one site gathers.
+struct Walk {
+    name: str,
+    /// Where each header was first set.
+    set_headers: Vec<SetHeader>,
+    header_ops: Vec<HeaderOp>,
+    /// Error routes of included fragments, which come after the site's own.
+    fragment_errors: Vec<ErrorRoute>,
+    /// Vars that an earlier `set` assigns.
+    assigned: Vec<u16>,
+    /// Vars already reported as read before any `set`.
+    warned: Vec<u16>,
+    /// Names of the steps around the current one, itself included.
+    named: Vec<str>,
+    /// How many of those steps have a `when`.
+    guarded: u64,
+    /// An address the site listens on that is not loopback.
+    exposed: Option<std.sys.SocketAddr>,
+    /// `limit` steps with a constant key and no `when` on them or around them: they take a token
+    /// from every request that reaches them, scrapes included.
+    unguarded_limits: Vec<Where>,
+}
+
+struct SetHeader { lower: str, at: Where }
+
+fn Walk.new(name: str, exposed: Option<std.sys.SocketAddr>) -> Walk {
+    Walk {
+        name: name.clone(), set_headers: [], header_ops: [], fragment_errors: [], assigned: [],
+        warned: [], named: [], guarded: 0, exposed, unguarded_limits: [],
+    }
+}
+
+/// A value's place: its file (absent: the config) and JSON pointer.
+struct Where { file: Option<str>, ptr: str }
+
+fn in_config(ptr: str) -> Where { Where { file: .None, ptr: ptr.clone() } }
+
+fn Where.at(w: Where, child: str) -> Where { Where { file: w.file.clone(), ptr: "${w.ptr}/$child" } }
+
+fn Where.item(w: Where, i: u64) -> Where { Where { file: w.file.clone(), ptr: "${w.ptr}/$i" } }
+
+/// The value of a key that people choose, escaped as RFC 6901 asks.
+fn Where.key(w: Where, key: str) -> Where { w.at(key.replace("~", "~0").replace("/", "~1")) }
+
+fn Where.text(w: Where) -> str {
+    if w.file is .Some(f) { "$f:${w.ptr}" } else { w.ptr.clone() }
+}
+
+fn Compiler.new(move given: Option<GivenFile>) -> Compiler {
+    Compiler {
+        given, diags: [], vars: [], patterns: [], regexes: [], groups: [], origins: [], pools: [],
+        includes: [], fragments: [], access_logs: [], limits: [],
+        routes: [RouteLabel { site: "", route: "" }],
+        metrics: false, trust: .None, site: Walk.new("", .None),
+    }
+}
+
+fn Compiler.report(mut c: Compiler, at: Where, message: str, severity: Severity) {
+    let site: Option<str> = .None
+    if at.file.is_some() && c.site.name.len() > 0 { site = .Some(c.site.name.clone()) }
+    c.diags.push(Diagnostic {
+        file: at.file.clone(), pointer: at.ptr.clone(), site, step: .None,
+        message: message.clone(), severity,
+    })
+}
+
+fn Compiler.error(mut c: Compiler, at: Where, message: str) { c.report(at, message, .Error) }
+
+fn Compiler.warn(mut c: Compiler, at: Where, message: str) { c.report(at, message, .Warning) }
+
+/// Compiles a parsed config. Diagnostics about the config itself name no file, since the caller
+/// knows its path; those inside an include name it and are located in it.
+pub fn compile(conf: config.Config, generation: u64) -> Compiled needs { Files } fails { Invalid } {
+    compile_given(conf, generation, .None)?
+}
+
+fn compile_given(
+    conf: config.Config, generation: u64, move given: Option<GivenFile>,
+) -> Compiled needs { Files } fails { Invalid } {
+    let c = Compiler.new(move given)
+    if conf.trusted_proxies is .Some(spec) {
+        c.trust = c.trusted_proxies(spec, in_config("/trustedProxies"))
+    }
+    let sites: Vec<SitePlan> = []
+    for i in 0..conf.sites.len() {
+        sites.push(c.compile_site(conf.sites[i], conf.listen, "/sites/$i"))
+    }
+    let certs: Vec<CertSource> = []
+    let listeners = c.listeners(conf, mut sites, mut certs)
+    if conf.limits.max_header_fields is .Some(n) && n > MAX_HEADER_FIELDS {
+        c.error(in_config("/limits/maxHeaderFields"),
+            "maxHeaderFields is $n; the largest supported value is $MAX_HEADER_FIELDS")
+    }
+    c.locate_in_fragments()
+    if c.diags.any({ d => d.severity is .Error }) { fail Invalid { diagnostics: std.mem.take(mut c.diags) } }
+    sites = observed(move sites, c.metrics)
+    let Compiler { diags, vars, regexes, groups, origins, pools, access_logs, limits, routes, metrics, trust, .. } = move c
+    Compiled {
+        plan: Plan {
+            generation, workers: conf.workers, listeners, sites,
+            user_sites: conf.sites.len().to_u16(),
+            origins, pools, limits, routes, metrics, trust, regexes, groups, var_names: vars, certs,
+            access_logs, server: server_params(conf),
+        },
+        warnings: diags,
+    }
+}
+
+fn server_params(conf: config.Config) -> ServerParams {
+    let d = ServerParams {}
+    let t = conf.timeouts
+    let l = conf.limits
+    ServerParams {
+        header_timeout: t.header ?? d.header_timeout,
+        keep_alive: t.keep_alive ?? d.keep_alive,
+        shutdown: t.shutdown ?? d.shutdown,
+        max_head_bytes: l.max_head_bytes ?? d.max_head_bytes,
+        max_header_fields: l.max_header_fields ?? d.max_header_fields,
+        max_streams: l.max_streams ?? d.max_streams,
+    }
+}
+
+/// Names the step, and the TOML line, of every diagnostic inside a fragment.
+fn Compiler.locate_in_fragments(mut c: Compiler) {
+    let diags = std.mem.take(mut c.diags)
+    for d in mut diags {
+        if d.step.is_some() { continue }
+        let .Some(file) = d.file.clone() else { continue }
+        // A fragment that two steps include is read twice, and its document is the same.
+        let .Some(i) = c.fragments.find_index({ f => f.path == file }) else { continue }
+        if c.fragments[i].doc is .Some(doc) { d.locate(doc) }
+    }
+    c.diags = diags
+}
+
+fn Compiler.compile_site(
+    mut c: Compiler, site: config.Site, listen: config.ListenDefaults, ptr: str,
+) -> SitePlan needs { Files } {
+    let exposed = if site.listen is .Some(own) { first_exposed(own) }
+        else if site.tls.is_some() { first_exposed(listen.https) }
+        else { first_exposed(listen.http) }
+    c.site = Walk.new(site.name, exposed)
+    let at = in_config(ptr)
+    c.site_headers(site.headers, at.at("headers"))
+    let routes = c.block(site.routes, .Seq, false, at.at("routes"))
+    let errors = c.error_routes(site.errors, at.at("errors"))
+    errors.append_move(std.mem.take(mut c.site.fragment_errors))
+    let observe: Option<Observe> = .None
+    if site.access_log is .Some(path) {
+        if c.access_log(path, at.at("accessLog")) is .Some(log) {
+            observe = .Some(Observe { log: .Some(log), metrics: false })
+        }
+    }
+    SitePlan {
+        name: site.name.clone(), headers: std.mem.take(mut c.site.header_ops), routes, errors,
+        alt_svc: [], hsts: .None, observe,
+    }
+}
+
+fn first_exposed(addrs: Vec<std.sys.SocketAddr>) -> Option<std.sys.SocketAddr> {
+    for a in addrs { if !is_loopback(a.ip()) { return .Some(a) } }
+    .None
+}
+
+fn is_loopback(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(a) => a.bits() >> 24 == 127,
+        .V6(a) => a.hi == 0 && a.lo == 1,
+    }
+}
+
+/// The log a path names. A relative path would depend on the directory the service starts in.
+fn Compiler.access_log(mut c: Compiler, path: str, at: Where) -> Option<u16> {
+    if !path.starts_with("/") {
+        c.error(at, "the access log path $path is not absolute")
+        return .None
+    }
+    if c.access_logs.find_index({ p => p == path }) is .Some(i) { return .Some(i.to_u16()) }
+    c.access_logs.push(path.clone())
+    .Some((c.access_logs.len() - 1).to_u16())
+}
+
+/// Headers of the site or of a fragment in it. A header set in both is an error.
+fn Compiler.site_headers(mut c: Compiler, edits: Vec<config.HeaderEdit>, at: Where) {
+    let scope = Scope.new(.None, false)
+    let ops = c.header_ops(edits, at, mut scope)
+    for op in move ops {
+        let own = at.key(op.name.name)
+        if c.site.set_headers.find_index({ h => h.lower == op.name.lower }) is .Some(i) {
+            let first = c.site.set_headers[i].at.text()
+            c.error(own, "the site already sets this header ($first); set it in one place")
+            continue
+        }
+        c.site.set_headers.push(SetHeader { lower: op.name.lower.clone(), at: own })
+        c.site.header_ops.push(op)
+    }
+}
+
+fn Compiler.error_routes(
+    mut c: Compiler, routes: Vec<config.ErrorRoute>, at: Where,
+) -> Vec<ErrorRoute> needs { Files } {
+    let out: Vec<ErrorRoute> = []
+    for i in 0..routes.len() {
+        let own = at.item(i)
+        let statuses: Vec<u16> = []
+        if routes[i].status is .Some(codes) {
+            for j in 0..codes.len() {
+                let code = codes[j]
+                if is_error_status(code) { statuses.push(code) } else {
+                    c.error(own.at("status").item(j), "$code is not an error status (400 to 599)")
+                }
+            }
+        }
+        let block = c.block(routes[i].routes, .Seq, true, own.at("routes"))
+        out.push(ErrorRoute { statuses, routes: block })
+    }
+    out
+}
+
+fn is_error_status(code: u16) -> bool { code >= 400 && code <= 599 }
+
+/// Compiles `steps`. `in_error`: they answer an error.
+fn Compiler.block(
+    mut c: Compiler, steps: Vec<config.Step>, kind: BlockKind, in_error: bool, at: Where,
+) -> Block needs { Files } {
+    let out: Vec<Step> = []
+    let ended: Option<str> = .None
+    for i in 0..steps.len() {
+        let own = at.item(i)
+        if ended is .Some(by) {
+            c.warn(own, "unreachable: the step at $by always answers before it")
+        }
+        let before = out.len()
+        let _ = try { c.step(steps[i], kind, in_error, own, mut out)? } catch { Reported {} => () }
+        if ended.is_some() { continue }
+        for j in before..out.len() {
+            if out[j].when is .None && (kind is .First || out[j].action is .Answer { .. }) {
+                ended = .Some(own.ptr.clone())
+            }
+        }
+    }
+    Block { kind, steps: out }
+}
+
+/// Compiles one step into `out`: none when it can never run, several when it includes a fragment.
+fn Compiler.step(
+    mut c: Compiler, step: config.Step, parent: BlockKind, in_error: bool, at: Where, mut out: Vec<Step>,
+) needs { Files } fails { Reported } {
+    let when_scope = Scope.new(.None, in_error)
+    // The regexes that `{re.N}` may read.
+    let sources: Vec<RegexRef> = []
+    let when: Folded = .Always
+    if step.when is .Some(m) { when = c.matcher(m, at.at("when"), mut when_scope, mut sources, true) }
+    if step.name is .Some(n) { c.site.named.push(n.clone()) }
+    if step.when.is_some() { c.site.guarded = c.site.guarded + 1 }
+    let captures: Captures = if sources.len() == 0 { .None }
+        else if sources.len() == 1 { .Groups(sources[0].groups) }
+        else { .Ambiguous }
+    let scope = Scope.new(captures, in_error)
+    let action: Option<Action> = try { .Some(c.action(step.action, in_error, at, mut scope)?) } catch {
+        Reported {} => .None,
+    }
+    if step.when.is_some() { c.site.guarded = c.site.guarded - 1 }
+    if step.name.is_some() { let _ = c.site.named.pop() ?? "" }
+
+    let reads = when_scope.reads.clone()
+    reads.append_copy(scope.reads)
+    c.check_reads(reads, at)
+    if action is .Some(.Set(assigns)) {
+        for a in assigns { c.site.assigned.push(a.var) }
+    }
+    if when is .Never {
+        c.warn(at.at("when"), "this `when` can never hold, so the step never runs")
+        return
+    }
+    let cond: Option<Cond> = match move when {
+        .Cond(x) => .Some(x),
+        _ => .None,
+    }
+    if scope.uses_captures && sources.len() == 1 {
+        let id = sources[0].id
+        if move cond is .Some(x) { cond = .Some(mark_captures(move x, id)) } else { cond = .None }
+        c.need_groups(id)
+    }
+    let .Some(done) = move action else { fail Reported {} }
+    // An include without `when` in a sequence is its steps, in place.
+    if cond is .None && parent is .Seq && step.action is .Include(_) {
+        match move done {
+            .Block(block) => { out.append_move(move block.steps) }
+            _ => (),
+        }
+        return
+    }
+    out.push(Step { name: step.name.clone(), when: cond, action: done })
+}
+
+/// Warns of each var that no `set` before the step at `at` assigns, once per site.
+fn Compiler.check_reads(mut c: Compiler, reads: Vec<u16>, at: Where) {
+    for id in reads {
+        if c.site.assigned.contains(id) || c.site.warned.contains(id) { continue }
+        c.site.warned.push(id)
+        let name = c.vars[id.to_u64()].clone()
+        c.warn(at, "`{vars.$name}` is read before any `set` assigns it, so it expands to nothing")
+    }
+}
+
+fn Compiler.action(
+    mut c: Compiler, action: config.Action, in_error: bool, at: Where, mut scope: Scope,
+) -> Action needs { Files } fails { Reported } {
+    match action {
+        .Set(assigns) => {
+            let own = at.at("set")
+            let out: Vec<Assign> = []
+            for a in assigns {
+                if a.name.len() == 0 {
+                    c.error(own.key(a.name), "a var needs a name")
+                    continue
+                }
+                let value = c.template(a.value, own.key(a.name), mut scope)?
+                out.push(Assign { var: intern(mut c.vars, a.name), value })
+            }
+            .Set(out)
+        }
+        .Rewrite(to) => {
+            let own = at.at("rewrite")
+            let t = c.template(to, own, mut scope)?
+            if t.as_const() is .Some(text) && !std.bytes.starts_with(text, "/") {
+                c.error(own, "a rewrite target is a path starting with `/`")
+                fail Reported {}
+            }
+            .Rewrite(t)
+        }
+        .StripPrefix(prefix) => {
+            if !prefix.starts_with("/") || prefix.contains("*") || prefix.contains("?") || prefix.contains("{") {
+                c.error(at.at("stripPrefix"), "a prefix is a literal path starting with `/`")
+                fail Reported {}
+            }
+            .StripPrefix(prefix.clone())
+        }
+        .TryFiles(spec) => .TryFiles(c.probe(spec, at.at("tryFiles"), mut scope)?),
+        .Headers(edits) => .ResponseHeaders(c.header_ops(edits, at.at("headers"), mut scope)),
+        .RequestHeaders(edits) => .RequestHeaders(c.header_ops(edits, at.at("requestHeaders"), mut scope)),
+        .Encode(names) => .Encode(encodings(names)),
+        .Routes(steps) => .Block(c.block(steps, .Seq, in_error, at.at("routes"))),
+        .FirstOf(steps) => .Block(c.block(steps, .First, in_error, at.at("firstOf"))),
+        .Include(path) => .Block(c.include(path, in_error, at.at("include"))?),
+        .Limit(spec) => .Limit(c.limit(spec, in_error, at.at("limit"), mut scope)?),
+        .Proxy(spec) => {
+            let p = c.proxy(spec, at.at("proxy"), mut scope)?
+            c.answer(.Proxy(p), in_error)
+        }
+        .Files(spec) => {
+            let f = c.files(spec, at.at("files"), mut scope)?
+            c.answer(.Files(f), in_error)
+        }
+        .Respond(spec) => {
+            let own = at.at("respond")
+            if spec.status is .Some(code) && (code < 200 || code > 599) {
+                c.error(own.at("status"), "$code is not a response status (200 to 599)")
+                fail Reported {}
+            }
+            let body = Template.literal("")
+            if spec.body is .Some(text) { body = c.template(text, own.at("body"), mut scope)? }
+            c.answer(.Respond { status: spec.status, body }, in_error)
+        }
+        .Redirect(spec) => {
+            let own = at.at("redirect")
+            let status = spec.status
+            if !(status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                c.error(own.at("status"), "$status is not a redirect status (301, 302, 303, 307, 308)")
+                fail Reported {}
+            }
+            let to = c.template(spec.to, own.at("to"), mut scope)?
+            if to.as_const() is .Some(text) && text.len() == 0 {
+                c.error(own.at("to"), "a redirect needs a location")
+                fail Reported {}
+            }
+            c.answer(.Redirect { status, to }, in_error)
+        }
+        .Error(code) => {
+            if !is_error_status(code) {
+                c.error(at.at("error"), "$code is not an error status (400 to 599)")
+                fail Reported {}
+            }
+            c.answer(.Error(code), in_error)
+        }
+        .Metrics => {
+            c.serve_metrics(at.at("metrics"))
+            c.answer(.Metrics, in_error)
+        }
+    }
+}
+
+/// A terminal with its series label. An error route has none: its answer keeps the label of the
+/// main route that failed.
+fn Compiler.answer(mut c: Compiler, move terminal: Terminal, in_error: bool) -> Action {
+    Action.Answer { terminal, route: if in_error { NONE } else { c.route_slot() } }
+}
+
+fn encodings(names: Vec<config.EncodingName>) -> Encodings {
+    let set = Encodings.new()
+    for n in names { set.insert(match n { .Br => .Br, .Zstd => .Zstd, .Gzip => .Gzip }) }
+    set
+}
+
+fn Compiler.template(mut c: Compiler, src: str, at: Where, mut scope: Scope) -> Template fails { Reported } {
+    try { Template.parse(src, mut c.vars, mut scope)? } catch {
+        TemplateError { offset, message } => {
+            c.error(at, if src.len() > 1 { "$message (at byte $offset of ${debug(src)})" } else { message })
+            fail Reported {}
+        }
+    }
+}
+
+fn Compiler.probe(
+    mut c: Compiler, spec: config.FileProbeSpec, at: Where, mut scope: Scope,
+) -> FileProbe fails { Reported } {
+    let root = c.root(spec.root, at.at("root"), mut scope)?
+    if spec.paths.len() == 0 {
+        c.error(at.at("paths"), "list at least one path to try")
+        fail Reported {}
+    }
+    let paths: Vec<Template> = []
+    for i in 0..spec.paths.len() {
+        paths.push(c.template(spec.paths[i], at.at("paths").item(i), mut scope)?)
+    }
+    FileProbe { root, paths }
+}
+
+fn Compiler.root(mut c: Compiler, src: str, at: Where, mut scope: Scope) -> Template fails { Reported } {
+    let t = c.template(src, at, mut scope)?
+    if t.as_const() is .Some(text) && !std.bytes.starts_with(text, "/") {
+        c.warn(at, "a root is an absolute directory; this one never finds a file")
+    }
+    t
+}
+
+fn Compiler.header_ops(
+    mut c: Compiler, edits: Vec<config.HeaderEdit>, at: Where, mut scope: Scope,
+) -> Vec<HeaderOp> {
+    let out: Vec<HeaderOp> = []
+    for e in edits {
+        let own = at.key(e.name)
+        let .Some(name) = msg.HeaderName.parse(e.name) else {
+            c.error(own, "${debug(e.name)} is not a header field name")
+            continue
+        }
+        if name.tag.framing() || name.tag.hop_by_hop() {
+            c.error(own, "`${e.name}` is a framing or hop-by-hop header, which only the protocol layer writes")
+            continue
+        }
+        let value: Option<Template> = .None
+        if e.value is .Some(text) {
+            if text.contains("\r") || text.contains("\n") || text.contains("\0") {
+                c.error(own, "a header value cannot hold CR, LF or NUL")
+                continue
+            }
+            let t: Option<Template> = try { .Some(c.template(text, own, mut scope)?) } catch { Reported {} => .None }
+            if t is .None { continue }
+            value = t
+        }
+        out.push(HeaderOp { name, value })
+    }
+    out
+}
+
+fn Compiler.read(mut c: Compiler, path: str) -> Vec<u8> needs { Files } fails { Unreadable } {
+    if c.given is .Some(g) && g.path == path { return g.data.clone() }
+    Files.read(path)?
+}
+
+fn Compiler.include(
+    mut c: Compiler, path: str, in_error: bool, at: Where,
+) -> Block needs { Files } fails { Reported } {
+    if !path.starts_with("/") {
+        c.error(at, "an include names an absolute path (a store path)")
+        fail Reported {}
+    }
+    if c.includes.find_index({ p => p == path }) is .Some(i) {
+        let cycle = ""
+        for j in i..c.includes.len() { cycle.push(c.includes[j]); cycle.push(" -> ") }
+        c.error(at, "include cycle: $cycle$path")
+        fail Reported {}
+    }
+    let data = try { c.read(path)? } catch {
+        Unreadable { why } => {
+            c.error(at, "cannot read $path: $why")
+            fail Reported {}
+        }
+    }
+    let format = config.Format.of(path)
+    let file = Where { file: .Some(path.clone()), ptr: "" }
+    c.fragments.push(ReadFragment { path: path.clone(), doc: config.document(format, data) })
+    let fragment = try { config.parse_fragment(format, data)? } catch {
+        config.Error { pointer, message, line, column } => {
+            c.error(Where { file: .Some(path.clone()), ptr: pointer }, with_position(message, line, column))
+            fail Reported {}
+        }
+    }
+    if fragment.fragment != 1 {
+        c.error(file.at("fragment"),
+            "unsupported fragment version ${fragment.fragment}; this upstreamer reads version 1")
+        fail Reported {}
+    }
+    c.includes.push(path.clone())
+    c.site_headers(fragment.headers, file.at("headers"))
+    let block = c.block(fragment.routes, .Seq, in_error, file.at("routes"))
+    let errors = c.error_routes(fragment.errors, file.at("errors"))
+    c.site.fragment_errors.append_move(move errors)
+    let _ = c.includes.pop() ?? ""
+    block
+}
+
+fn Compiler.files(
+    mut c: Compiler, spec: config.FilesSpec, at: Where, mut scope: Scope,
+) -> FilesPlan fails { Reported } {
+    let root = c.root(spec.root, at.at("root"), mut scope)?
+    if spec.etag_sidecar is .Some(ext) {
+        if ext.len() < 2 || !ext.starts_with(".") || ext.contains("/") {
+            c.error(at.at("etagSidecar"), "an ETag sidecar is a file extension such as `.etag`")
+            fail Reported {}
+        }
+    }
+    let index: Vec<str> = ["index.html"]
+    if spec.index is .Some(names) {
+        for i in 0..names.len() {
+            let name: view str = names[i]
+            if name.len() == 0 || name.contains("/") || name == "." || name == ".." {
+                c.error(at.at("index").item(i), "an index is a file name, without `/`")
+                fail Reported {}
+            }
+        }
+        index = names.clone()
+    }
+    FilesPlan {
+        root, precompressed: encodings(spec.precompressed), etag_sidecar: spec.etag_sidecar.clone(), index,
+    }
+}

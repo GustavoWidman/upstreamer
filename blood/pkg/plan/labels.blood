@@ -1,0 +1,61 @@
+namespace plan
+
+// Every terminal and `limit` step of a site's main routes has a label: the name of the nearest
+// step around it that has one, itself included, else "". Labels are interned with their site, so
+// the unnamed steps of a site share one. A plan without a `metrics` step reads none, so its
+// terminals keep none.
+
+fn Compiler.route_slot(mut c: Compiler) -> u16 {
+    let route: str = if c.site.named.len() > 0 { c.site.named[c.site.named.len() - 1].clone() } else { "" }
+    let site = c.site.name.clone()
+    c.intern_route(site, route)
+}
+
+fn Compiler.intern_route(mut c: Compiler, site: str, route: str) -> u16 {
+    let label = RouteLabel { site: site.clone(), route: route.clone() }
+    if c.routes.find_index({ l => l == label }) is .Some(i) { return i.to_u16() }
+    c.routes.push(label)
+    (c.routes.len() - 1).to_u16()
+}
+
+/// A `metrics` step at `at`: the whole plan collects. Warns when anyone may scrape, and of each
+/// earlier `limit` whose one bucket every scrape draws from.
+fn Compiler.serve_metrics(mut c: Compiler, at: Where) {
+    c.metrics = true
+    let limits = std.mem.take(mut c.site.unguarded_limits)
+    for l in limits {
+        c.warn(l, "this limit has one bucket for every request, so it also limits the scrapes of ${at.text()}; add a `when`")
+    }
+    if c.site.guarded == 0 && c.site.exposed is .Some(addr) {
+        c.warn(at, "metrics are served to anyone who reaches ${addr.text()}; add a `when` or listen on loopback")
+    }
+}
+
+/// The sites of a plan that collects metrics, every one observing them, or the sites of one that
+/// does not, whose terminals name no label.
+fn observed(move sites: Vec<SitePlan>, metrics: bool) -> Vec<SitePlan> {
+    for s in mut sites {
+        if metrics {
+            let log: Option<u16> = if s.observe is .Some(o) { o.log } else { .None }
+            s.observe = .Some(Observe { log, metrics: true })
+        } else {
+            s.routes = unlabelled(std.mem.replace(mut s.routes, Block { kind: .Seq, steps: [] }))
+        }
+    }
+    sites
+}
+
+fn unlabelled(move b: Block) -> Block {
+    let Block { kind, steps } = move b
+    let out: Vec<Step> = []
+    for s in move steps {
+        let Step { name, when, action } = move s
+        let bare: Action = match move action {
+            .Answer { terminal, .. } => .Answer { terminal, route: NONE },
+            .Block(nested) => .Block(unlabelled(move nested)),
+            other => other,
+        }
+        out.push(Step { name, when, action: bare })
+    }
+    Block { kind, steps: out }
+}

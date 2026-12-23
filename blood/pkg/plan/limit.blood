@@ -1,0 +1,109 @@
+namespace plan
+
+/// The key of a limit that names none.
+const DEFAULT_KEY: str = "{remote_net}"
+const DEFAULT_KEYS: u32 = 65536
+const MAX_KEYS: u32 = 1 << 24
+const MAX_RATE_PER_SECOND: u64 = 1_000_000
+/// A bucket that takes longer to refill is a block list, not a limit.
+const MAX_REFILL_SECONDS: u64 = 30 * 24 * 3600
+/// Slots of a table whose every request has the same key: one cache line.
+const LINE_SLOTS: u32 = 8
+
+/// An interval of this many units or more keeps the rate within 2^-14 of what was asked.
+const PRECISE: u64 = 1 << 14
+/// A bucket's arrival time is live up to twice `tolerance + interval` ahead of now, and its word
+/// holds 40 bits of units, so `tolerance + interval` stays within 2^37 units.
+const REACH: u64 = 1 << 37
+
+/// Parses a key template and picks its plan. A key reads the request alone: `{re.N}` and
+/// `{err.*}` are errors, and so is a constant that is empty, a key that never exists.
+fn Compiler.key(mut c: Compiler, src: str, at: Where, mut scope: Scope) -> KeyPlan fails { Reported } {
+    let own = Scope.new(.Unavailable, false)
+    let parsed: Option<Template> = try { .Some(c.template(src, at, mut own)?) } catch { Reported {} => .None }
+    scope.reads.append_copy(own.reads)
+    let .Some(t) = move parsed else { fail Reported {} }
+    if t.as_const() is .Some(text) {
+        if text.len() == 0 {
+            c.error(at, "a key that is always empty never selects a bucket or an origin")
+            fail Reported {}
+        }
+        return .Const(std.hash.xxh64(text, 0))
+    }
+    match t.as_placeholder() {
+        .Some(.RemoteHost) => .RemoteHost,
+        .Some(.RemoteNet) => .RemoteNet,
+        .Some(.Header(name)) => .Header(name.clone()),
+        _ => .Template(t),
+    }
+}
+
+/// Rate, burst and key as GCRA constants, and the identity of the table across reloads.
+fn Compiler.limit(
+    mut c: Compiler, spec: config.LimitSpec, in_error: bool, at: Where, mut scope: Scope,
+) -> LimitPlan fails { Reported } {
+    if in_error {
+        c.error(at, "`limit` is not allowed in an error route: the response it would refuse is already an error")
+        fail Reported {}
+    }
+    let count = spec.rate.count.to_u64()
+    let period = spec.rate.per.to_u64()
+    let valid = true
+    if count == 0 {
+        c.error(at.at("rate"), "a rate of 0 admits nothing")
+        valid = false
+    } else if count > MAX_RATE_PER_SECOND * period {
+        c.error(at.at("rate"), "a rate above $MAX_RATE_PER_SECOND requests a second is not supported")
+        valid = false
+    }
+    let burst = std.num.max((count + period - 1) / period, 1)
+    if spec.burst is .Some(n) {
+        burst = n.to_u64()
+        if n == 0 {
+            c.error(at.at("burst"), "a burst of 0 admits nothing; the smallest is 1")
+            valid = false
+            burst = 1
+        }
+    }
+    if count > 0 && burst * period > MAX_REFILL_SECONDS * count {
+        let unit = if period == 1 { "s" } else if period == 60 { "m" } else { "h" }
+        c.error(at.at("burst"), "a burst of $burst at $count/$unit takes more than 30 days to refill")
+        valid = false
+    }
+    let keys = spec.keys ?? DEFAULT_KEYS
+    if keys == 0 {
+        c.error(at.at("keys"), "a table of 0 keys holds nothing")
+        valid = false
+    } else if keys > MAX_KEYS {
+        c.error(at.at("keys"), "$keys keys is above the largest table, $MAX_KEYS")
+        valid = false
+    }
+    let text = spec.key.clone() ?? DEFAULT_KEY.clone()
+    let key = c.key(text, at.at("key"), mut scope)?
+    if !valid { fail Reported {} }
+    let slots = LINE_SLOTS
+    if key is .Const(_) {
+        if c.site.guarded == 0 { c.site.unguarded_limits.push(at.clone()) }
+    } else {
+        while slots < keys { slots = slots * 2 }
+    }
+    let (unit_shift, interval) = limit_unit(count, period, burst)
+    let table = c.limits.len().to_u16()
+    c.limits.push(LimitSpec { site: c.site.name.clone(), step: at.text(), key: text, slots, unit_shift })
+    LimitPlan { table, key, interval, tolerance: interval * burst, route: c.route_slot() }
+}
+
+/// The time unit of a table (`k` of 2^-k seconds) and the emission interval in it, for `count`
+/// requests every `period` seconds: the finest unit that makes the interval `PRECISE` units,
+/// coarsened as far as `burst` needs to keep `tolerance + interval` within `REACH`.
+fn limit_unit(count: u64, period: u64, burst: u64) -> (u8, u64) {
+    let k: u8 = 0
+    while k < 40 && emission(count, period, k) < PRECISE && emission(count, period, k + 1) <= REACH / (burst + 1) {
+        k = k + 1
+    }
+    (k, std.num.max(emission(count, period, k), 1))
+}
+
+/// `period / count` seconds in units of 2^-k, rounded. A period is at most 3600 and `k` at most
+/// 40, so the shift keeps every bit.
+fn emission(count: u64, period: u64, k: u8) -> u64 { ((period << k.to_u64()) + count / 2) / count }

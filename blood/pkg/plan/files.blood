@@ -1,0 +1,11 @@
+namespace plan
+
+/// Where configs and the fragments they include come from. The program reads the disk; tests
+/// read a table.
+pub service Files {
+    /// The whole file at `path`.
+    fn read(path: str) -> Vec<u8> fails { Unreadable }
+}
+
+/// Why a file cannot be read, as the operating system words it.
+pub struct Unreadable { why: str }
