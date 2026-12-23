@@ -230,7 +230,7 @@ fn Conn.frames(mut c: Conn, mut env: Env, now: u64, space: u64, p: [u8], ctx: tl
         }
         if f is .NewConnectionId { seq, retire_prior, at: start, len, token_at } {
             if space != SPACE_APP { fail Close { code: PROTOCOL_VIOLATION, frame: FRAME_NEW_CONNECTION_ID } }
-            c.on_new_cid(seq, retire_prior, p[start..(start + len)], p[token_at..(token_at + 16)])?
+            c.on_new_cid(mut env, seq, retire_prior, p[start..(start + len)], p[token_at..(token_at + 16)])?
             continue
         }
         seen.non_probing = true

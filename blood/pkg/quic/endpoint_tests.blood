@@ -1,0 +1,188 @@
+namespace quic
+
+test "a server with many handshakes in progress asks a client to prove its address" {
+    let cfg = sim_config(1)
+    cfg.retry_above = 0
+    let s = Sim.with(5, Net.clean(), move cfg, sim_config(2))
+    assert s.connect()
+    assert s.client.conns[0].retried && s.server.conns[0].retried
+    // A validated address is under no limit of bytes.
+    assert s.server.conns[0].path.validated
+    s.start(1, 20000)
+    assert s.finish(5000 * MS)
+}
+
+test "a token is good for its address only, and for fifteen seconds" {
+    let env = Env.new(sim_config(1))
+    let a = Addr.v4(10, 0, 0, 2, 40000)
+    let b = Addr.v4(10, 0, 0, 3, 40000)
+    let cid = env.new_cid()
+    let odcid: [u8; 9] = [1u8, 2, 3, 4, 5, 6, 7, 8, 9]
+    let token = std.bytes.Bytes.new()
+    env.put_token(mut token, 1000 * MS, a, cid, odcid)
+    let dcid = Cid.from_key(cid)
+    assert env.open_token(2000 * MS, a, dcid.b[0..8], token.view_of()) == .Some(Cid.from(odcid))
+    assert env.open_token(2000 * MS, b, dcid.b[0..8], token.view_of()) is .None
+    assert env.open_token(17000 * MS, a, dcid.b[0..8], token.view_of()) is .None
+    let other = Cid.from_key(env.new_cid())
+    assert env.open_token(2000 * MS, a, other.b[0..8], token.view_of()) is .None
+    token.set(20, token.byte(20) ^ 1)
+    assert env.open_token(2000 * MS, a, dcid.b[0..8], token.view_of()) is .None
+}
+
+test "a packet of another version is answered with the version spoken here" {
+    let s = Sim.new(6, Net.clean())
+    let d = std.bytes.Bytes.zeroed(1200)
+    d.set(0, 0xc0)
+    d.set(1, 0x0a)
+    d.set(2, 0x0a)
+    d.set(3, 0x0a)
+    d.set(4, 0x0a)
+    d.set(5, 8)
+    for i in 0..8u64 { d.set(6 + i, (0x10 + i).to_u8()) }
+    d.set(14, 4)
+    for i in 0..4u64 { d.set(15 + i, (0x20 + i).to_u8()) }
+    s.server.receive(s.now, s.caddr, s.saddr, 0, mut d.slice_mut(0, 1200), s.ctx)
+    let out = std.bytes.Bytes.new()
+    let .Some(t) = s.server.transmit(s.now, 1, mut out) else { assert false; return }
+    assert t.to == s.caddr && t.len == out.len()
+    let .Some(h) = parse_header(out.view_of(), 0) else { assert false; return }
+    assert h.kind == .Negotiation
+    // The ids come back swapped, and version 1 is among the versions.
+    assert h.dcid_len == 4 && out.byte(h.dcid_at) == 0x20
+    assert h.scid_len == 8 && out.byte(h.scid_at) == 0x10
+    assert std.bytes.load_u32_be(out.view_of(), out.len() - 4) == 1
+    assert s.server.connections() == 0
+    // A short one is not answered: the answer would be larger than what asked for it.
+    s.server.receive(s.now, s.caddr, s.saddr, 0, mut d.slice_mut(0, 600), s.ctx)
+    assert s.server.transmit(s.now, 1, mut out) is .None
+}
+
+test "an endpoint that accepts no connection refuses with a close, and keeps nothing" {
+    let s = Sim.new(7, Net.clean())
+    s.server.set_accepting(false)
+    s.run(1000 * MS)
+    assert !s.connected[0] && !s.connected[1]
+    assert s.server.connections() == 0
+    // The client took the CONNECTION_CLOSE and waits out its last packets.
+    assert s.client.conns.len() == 0 || !s.client.conns[0].live || s.client.conns[0].state == ST_DRAINING
+}
+
+test "idle connections end after the idle timeout, without a packet" {
+    let s = Sim.new(8, Net.clean())
+    assert s.connect()
+    s.run(1000 * MS)
+    let sent = s.datagrams[0] + s.datagrams[1]
+    s.run(40000 * MS)
+    assert s.closed[0] && s.closed[1]
+    assert s.reason[0] == Reason.TimedOut && s.reason[1] == Reason.TimedOut
+    assert s.datagrams[0] + s.datagrams[1] == sent
+    assert s.server.connections() == 0 && s.client.connections() == 0
+    assert s.server.deadline() is .None
+}
+
+test "a close reaches the client with its code, and the server lets go after the closing period" {
+    let s = Sim.new(9, Net.clean())
+    assert s.connect()
+    s.start(1, 1000)
+    assert s.finish(2000 * MS)
+    s.server.close(s.sconn, 0x0100, b"bye")
+    s.app()
+    assert s.closed[1] && s.reason[1] == Reason.Local
+    assert s.server.connections() == 1
+    assert !s.server.is_delivered(s.sconn)
+    assert s.server.write(s.sconn, 0, b"late") == 0
+    s.run(5000 * MS)
+    assert s.closed[0] && s.reason[0] == Reason.Peer { code: 0x0100, application: true }
+    assert s.server.connections() == 0 && s.client.connections() == 0
+}
+
+test "close_all closes every connection and accepts no other" {
+    let s = Sim.new(10, Net.clean())
+    assert s.connect()
+    s.server.close_all(7, b"")
+    s.run(5000 * MS)
+    assert s.closed[0] && s.closed[1]
+    assert s.reason[0] == Reason.Peer { code: 7, application: true }
+    let h = s.client.connect(s.now, s.saddr, sim_name(), sim_trust())
+    s.run(2000 * MS)
+    assert s.server.connections() == 0
+    assert s.client.find(h) is .None
+}
+
+test "is_delivered waits for the last packet when it is lost" {
+    let s = Sim.new(11, Net.clean())
+    assert s.connect()
+    s.run(500 * MS)
+    assert s.server.is_delivered(s.sconn)
+    s.deaf = true
+    let .Some(id) = s.client.open_bidi(s.conn) else { assert false; return }
+    assert s.client.write(s.conn, id, b"GET /\r\n") == 7
+    s.client.finish(s.conn, id)
+    s.run(200 * MS)
+    assert s.unread.len() == 1
+    let buf = std.bytes.Bytes.new()
+    let r = s.server.read(s.sconn, id, mut buf, 100)
+    assert r.n == 7 && r.end
+    assert s.server.write(s.sconn, id, b"the answer") == 10
+    assert !s.server.is_delivered(s.sconn)
+    s.server.finish(s.sconn, id)
+    // The packet with the answer and the stream's end is lost, and so is the first repeat.
+    s.drop_server = 2
+    let start = s.now
+    while !s.server.is_delivered(s.sconn) && s.now < start + 10000 * MS {
+        s.app()
+        assert s.step(start + 10000 * MS)
+    }
+    assert s.server.is_delivered(s.sconn)
+    assert s.drop_server == 0 && s.now > start + 20 * MS
+    buf.clear()
+    let got = s.client.read(s.conn, id, mut buf, 100)
+    assert got.n == 10 && got.end && std.bytes.eq(buf.view_of(), b"the answer")
+    // A reset that is not acknowledged is owed as well.
+    let .Some(next) = s.client.open_bidi(s.conn) else { assert false; return }
+    assert s.client.write(s.conn, next, b"x") == 1
+    s.run(200 * MS)
+    assert s.server.write(s.sconn, next, b"half") == 4
+    s.server.reset(s.sconn, next, 9)
+    assert !s.server.is_delivered(s.sconn)
+    s.run(500 * MS)
+    assert s.server.is_delivered(s.sconn)
+}
+
+test "a server that lost its connections answers with a stateless reset" {
+    let s = Sim.new(12, Net.clean())
+    assert s.connect()
+    s.run(300 * MS)
+    // Another endpoint with the same secret, as after a restart of the core.
+    s.server = Endpoint.new(sim_config(40))
+    s.start(1, 10)
+    s.run(3000 * MS)
+    assert s.closed[0] && s.reason[0] == Reason.Reset
+    assert s.server.connections() == 0
+    // A datagram for another core's id, or for no id of this process, gets no answer.
+    let d = std.bytes.Bytes.zeroed(100)
+    d.set(0, 0x40)
+    s.server.receive(s.now, s.caddr, s.saddr, 0, mut d.slice_mut(0, 100), s.ctx)
+    let out = std.bytes.Bytes.new()
+    assert s.server.transmit(s.now, 1, mut out) is .None
+}
+
+test "connection ids name the core, and only this process's" {
+    let env = Env.new(sim_config(1))
+    let d = std.bytes.Bytes.zeroed(30)
+    d.set(0, 0x40)
+    for _ in 0..50u64 {
+        let id = env.new_cid()
+        d.put_u64_be(1, id)
+        assert core_of(key32(7), d.view_of()) == .Some(3u8)
+        assert core_of(key32(8), d.view_of()) is .None
+        // A long header is not passed on.
+        d.set(0, 0xc0)
+        assert core_of(key32(7), d.view_of()) is .None
+        d.set(0, 0x40)
+        d.put_u64_be(1, id ^ 1)
+        assert core_of(key32(7), d.view_of()) is .None
+    }
+    assert core_of(key32(7), d.view_range(0, 8)) is .None
+}

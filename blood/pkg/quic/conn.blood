@@ -304,8 +304,23 @@ fn Conn.free(mut c: Conn, mut env: Env) {
         if c.lcids[i].live { env.cids.remove(c.lcids[i].key) }
         c.lcids[i].live = false
     }
+    for i in 0..REM_CID_COUNT { c.drop_rcid(mut env, i) }
     c.tls.wipe()
     c.live = false
+}
+
+/// Stops holding the peer's id in slot `i`, and expecting its stateless reset token.
+fn Conn.drop_rcid(mut c: Conn, mut env: Env, i: u64) {
+    if c.rcids[i].live && c.rcids[i].has_token { env.tokens.remove(env.hash_key.hash13(c.rcids[i].token)) }
+    c.rcids[i].live = false
+}
+
+/// Holds an id of the peer with its stateless reset token in slot `i`.
+fn Conn.keep_rcid(mut c: Conn, mut env: Env, i: u64, cid: Cid, seq: u64, token: [u8]) {
+    let t: [u8; 16] = [0u8; 16]
+    for k in 0..16u64 { t[k] = token[k] }
+    c.rcids[i] = RemoteCid { cid, seq, token: t, has_token: true, live: true }
+    env.tokens.insert(env.hash_key.hash13(t), c.handle.index)
 }
 
 /// The earliest time at which `expire` has something to do.
@@ -365,16 +380,13 @@ fn Conn.discard_space(mut c: Conn, mut env: Env, space: u64) {
 }
 
 /// Takes the peer's transport parameters once its first handshake message is read.
-fn Conn.set_peer_params(mut c: Conn, env: Env, p: Params) fails { Close } {
+fn Conn.set_peer_params(mut c: Conn, mut env: Env, p: Params) fails { Close } {
     let bad = Close { code: TRANSPORT_PARAMETER_ERROR, frame: FRAME_CRYPTO }
     if !p.has_initial_scid || p.initial_scid != c.rcids[0].cid { fail bad }
     if c.client {
         if !p.has_original_dcid || p.original_dcid != c.odcid { fail bad }
         if p.has_retry_scid != c.retried || (c.retried && p.retry_scid != c.retry_cid) { fail bad }
-        if p.has_reset_token {
-            c.rcids[0].token = p.reset_token
-            c.rcids[0].has_token = true
-        }
+        if p.has_reset_token { c.keep_rcid(mut env, 0, c.rcids[0].cid, 0, p.reset_token) }
     }
     c.peer = p
     c.has_peer = true
@@ -407,7 +419,7 @@ fn Conn.pull_tls(mut c: Conn, mut env: Env, now: u64) fails { Close } {
             let .Some(p) = Params.decode(env.scratch.view_of(), !c.client) else {
                 fail Close { code: TRANSPORT_PARAMETER_ERROR, frame: FRAME_CRYPTO }
             }
-            c.set_peer_params(env, p)?
+            c.set_peer_params(mut env, p)?
         }
     }
     if !c.have_hs {
@@ -505,7 +517,7 @@ fn Conn.on_crypto(mut c: Conn, mut env: Env, now: u64, space: u64, off: u64, d: 
 }
 
 /// The peer issued a connection id (RFC 9000 section 19.15).
-fn Conn.on_new_cid(mut c: Conn, seq: u64, retire_prior: u64, cid: [u8], token: [u8]) fails { Close } {
+fn Conn.on_new_cid(mut c: Conn, mut env: Env, seq: u64, retire_prior: u64, cid: [u8], token: [u8]) fails { Close } {
     let violation = Close { code: PROTOCOL_VIOLATION, frame: FRAME_NEW_CONNECTION_ID }
     if c.rem.len == 0 || retire_prior > seq { fail violation }
     if seq < c.retire_prior {
@@ -520,7 +532,7 @@ fn Conn.on_new_cid(mut c: Conn, seq: u64, retire_prior: u64, cid: [u8], token: [
         if retire_prior > c.retire_prior {
             for i in 0..REM_CID_COUNT {
                 if c.rcids[i].live && c.rcids[i].seq < retire_prior {
-                    c.rcids[i].live = false
+                    c.drop_rcid(mut env, i)
                     c.retire_q.push(c.rcids[i].seq)
                 }
             }
@@ -531,16 +543,14 @@ fn Conn.on_new_cid(mut c: Conn, seq: u64, retire_prior: u64, cid: [u8], token: [
             if !c.rcids[i].live { slot = i }
         }
         if slot == REM_CID_COUNT { fail Close { code: CONNECTION_ID_LIMIT_ERROR, frame: FRAME_NEW_CONNECTION_ID } }
-        let t: [u8; 16] = [0u8; 16]
-        for i in 0..16u64 { t[i] = token[i] }
-        c.rcids[slot] = RemoteCid { cid: Cid.from(cid), seq, token: t, has_token: true, live: true }
-        if c.rem_seq < c.retire_prior { c.next_rem_cid() }
+        c.keep_rcid(mut env, slot, Cid.from(cid), seq, token)
+        if c.rem_seq < c.retire_prior { c.next_rem_cid(mut env) }
     }
     if c.retire_q.len() > RETIRE_MAX { fail Close { code: CONNECTION_ID_LIMIT_ERROR, frame: FRAME_NEW_CONNECTION_ID } }
 }
 
 /// Sends to another of the peer's ids from here on, when it issued one that is not in use.
-fn Conn.next_rem_cid(mut c: Conn) {
+fn Conn.next_rem_cid(mut c: Conn, mut env: Env) {
     let best = REM_CID_COUNT
     for i in 0..REM_CID_COUNT {
         if !c.rcids[i].live || c.rcids[i].seq == c.rem_seq { continue }
@@ -549,7 +559,7 @@ fn Conn.next_rem_cid(mut c: Conn) {
     if best == REM_CID_COUNT { return }
     for i in 0..REM_CID_COUNT {
         if c.rcids[i].live && c.rcids[i].seq == c.rem_seq {
-            c.rcids[i].live = false
+            c.drop_rcid(mut env, i)
             c.retire_q.push(c.rem_seq)
         }
     }
@@ -606,5 +616,5 @@ fn Conn.migrate(mut c: Conn, mut env: Env, now: u64, from: Addr, to: Addr) {
     p.challenge_pending = true
     p.challenge_deadline = add_capped(now, 3 * c.pto())
     c.path = p
-    c.next_rem_cid()
+    c.next_rem_cid(mut env)
 }

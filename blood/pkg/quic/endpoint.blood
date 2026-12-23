@@ -28,7 +28,6 @@ pub struct Endpoint {
     priv free: Vec<u32>,
     /// The connection of the destination id of a client's first packet, by the id's hash.
     priv initials: IdMap,
-    priv initial_key: std.crypto.SipKey,
     /// A heap of the times the connections asked to be woken at, the earliest first.
     priv timers: Vec<Timer>,
     /// The connections that may have something to send, in turn.
@@ -48,12 +47,10 @@ pub struct Endpoint {
 
 pub fn Endpoint.new(move cfg: Config) -> Endpoint {
     let env = Env.new(move cfg)
-    let k: [u8; 16] = [0u8; 16]
-    for i in 0..16u64 { k[i] = env.rng.byte() }
     let seed = env.rng.u64()
     Endpoint {
         env, conns: [], gens: [], free: [], initials: IdMap.new(seed),
-        initial_key: std.crypto.SipKey.from_bytes(k), timers: [], sendq: [], send_head: 0,
+        timers: [], sendq: [], send_head: 0,
         replies: std.bytes.Bytes.new(), reply_list: [], reply_head: 0, token: std.bytes.Bytes.new(),
         rx: Keys.blank(), tx: Keys.blank(), accepting: true, open: 0, handshakes: 0, now: 0,
     }
@@ -65,7 +62,7 @@ fn Endpoint.lookup(e: Endpoint, d: [u8], h: Header) -> Option<u64> {
     }
     if h.kind != .Short && h.dcid_len >= 8 {
         let dcid = d[h.dcid_at..(h.dcid_at + h.dcid_len)]
-        if e.initials.get(e.initial_key.hash13(dcid)) is .Some(i) {
+        if e.initials.get(e.env.hash_key.hash13(dcid)) is .Some(i) {
             if e.conns[i.to_u64()].live && e.conns[i.to_u64()].odcid.is(dcid) { return .Some(i.to_u64()) }
         }
     }
@@ -199,8 +196,8 @@ fn Endpoint.retry(mut e: Endpoint, now: u64, from: Addr, to: Addr, d: [u8], h: H
 /// the peer gives the connection up (RFC 9000 section 10.3).
 fn Endpoint.stateless_reset(mut e: Endpoint, from: Addr, to: Addr, d: [u8]) {
     // The answer is shorter than what it answers, so two endpoints cannot answer each other
-    // for ever, and no shorter than the shortest packet a reset can pass for.
-    if !e.reply_room() || d.len() < 43 { return }
+    // for ever, and holds at least five bytes before its token.
+    if !e.reply_room() || d.len() < 22 { return }
     let id = std.bytes.load_u64_be(d, 1)
     if !cid_valid(e.env.cid_key, id) { return }
     if e.env.cfg.core is .Some(core) {
@@ -250,7 +247,7 @@ fn Endpoint.on_initial(mut e: Endpoint, now: u64, from: Addr, to: Addr, ecn: u8,
     let handle = Handle { index: slot, gen: e.gens[i] }
     e.conns[i] = Conn.accept(mut e.env, handle, now, from, to, odcid, d[h.dcid_at..(h.dcid_at + h.dcid_len)], d[h.scid_at..(h.scid_at + h.scid_len)], local, retried)
     if !retried {
-        let key = e.initial_key.hash13(d[h.dcid_at..(h.dcid_at + h.dcid_len)])
+        let key = e.env.hash_key.hash13(d[h.dcid_at..(h.dcid_at + h.dcid_len)])
         e.initials.insert(key, slot)
         e.conns[i].odcid_key = key
         e.conns[i].has_odcid_key = true
@@ -281,6 +278,17 @@ pub fn Endpoint.receive(mut e: Endpoint, now_ns: u64, from: Addr, to: Addr, ecn:
         return
     }
     if h.kind == .Short {
+        if d.len() >= 21 {
+            // A packet for no connection may be a peer's word that it lost one of them.
+            if e.env.tokens.get(e.env.hash_key.hash13(d[(d.len() - 16)..d.len()])) is .Some(slot) {
+                let i = slot.to_u64()
+                if e.conns[i].live && e.conns[i].is_reset(d) {
+                    e.conns[i].over(mut e.env, ST_DEAD, .Reset)
+                    e.after(i, now_ns)
+                    return
+                }
+            }
+        }
         e.stateless_reset(from, to, d)
     } else if h.kind == .Initial {
         e.on_initial(now_ns, from, to, ecn, mut d, h, certs)

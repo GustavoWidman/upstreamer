@@ -340,9 +340,10 @@ fn Sim.app(mut s: Sim) {
         if ev is .Connected { .. } {
             s.connected[0] = true
         } else if ev is .Readable { stream, .. } {
-            s.client_read(stream)
+            // A stream the test opened itself is the test's to read.
+            if stream >> 2 < s.got.len() { s.client_read(stream) }
         } else if ev is .Writable { stream, .. } {
-            s.client_write(stream)
+            if stream >> 2 < s.got.len() { s.client_write(stream) }
         } else if ev is .Closed { reason, .. } {
             s.closed[0] = true
             s.reason[0] = reason
