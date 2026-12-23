@@ -332,6 +332,8 @@ struct Rt {
     spare_jobs: Vec<Job>,
     /// Scratch for a head on its way to a socket.
     out: std.bytes.Bytes,
+    /// Scratch for a request's fields as they came, while the head for its origin is written.
+    received: msg.Checkpoint,
     /// What this core keeps of the origins: idle connections, requests in flight, names.
     pools: upstream.Pools,
     /// Tokens of pooled connections to close.

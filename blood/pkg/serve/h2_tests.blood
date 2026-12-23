@@ -487,7 +487,7 @@ priv fn World.allocated(mut w: World, mut c: Peer, o: i32, mut up: Peer, stream:
     used
 }
 
-test "a warm stream allocates nothing here, and with an origin what a request over HTTP/1.1 does" {
+test "a warm request allocates nothing, answered here or by an origin, over HTTP/2 and HTTP/1.1" {
     provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
         let o = origin()
         let w = World.new("", "[{'when':{'path':'/here'},'respond':{'body':'here'}},{'proxy':'${url(o)}'}]")?
@@ -524,7 +524,7 @@ test "a warm stream allocates nothing here, and with an origin what a request ov
             assert plain.answer(false).whole
             plain.got.clear()
         }
-        assert proxied == over_h1
+        assert proxied == 0 && over_h1 == 0
         c.close()
         plain.close()
         assert w.until_quiet()

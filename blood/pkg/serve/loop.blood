@@ -16,7 +16,7 @@ fn Rt.new(index: u16, cores: u16, move poll: sys.Poller) -> Rt {
         ticked: false, seed: b, rng: Rng.new([0; 32]), tickets: UpTickets.new(), wall_offset: 0, cores, probing: Probing.new(index, cores, b), h3: H3Rt.new(), obs: ObsRt.new(), closed: [], pools: upstream.Pools.new(), closing: [], names: Names.new(),
         timers: Timers.new(), ready: [], ready_spare: [], owed: [],
         clients: Slab.new(), jobs: Slab.new(), ups: Slab.new(), listeners: [],
-        spare_bufs: [], spare_jobs: [], out: std.bytes.Bytes.with_capacity(4096),
+        spare_bufs: [], spare_jobs: [], out: std.bytes.Bytes.with_capacity(4096), received: msg.Checkpoint.new(),
         fx: route.Effects.new(), catalog: files.Catalog.new(std.crypto.SipKey.from_bytes(seed)), encoders: encode.Encoders.new(),
         cur: 0, gen_jobs: [], vars: 0, retired: [], keep_alive: true, draining: false, drain_deadline: 0,
         stopped: false, server: plan.ServerParams {},

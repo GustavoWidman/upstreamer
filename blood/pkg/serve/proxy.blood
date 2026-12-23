@@ -120,9 +120,8 @@ fn forwarding(mut x: exchange.Exchange, f: plan.Forwarding) {
 /// Serialises the head every attempt of the job sends: the client's fields, the gateway's Via,
 /// the forwarding fields and the step's own edits. The edits are for this step's origin only
 /// and are taken back once serialised, so an error route that proxies the request again
-/// forwards what the client sent, with one Via.
-fn write_request_head(mut j: Job, px: plan.ProxyPlan) {
-    let received = msg.Checkpoint.new()
+/// forwards what the client sent, with one Via. `received` is scratch.
+fn write_request_head(mut received: msg.Checkpoint, mut j: Job, px: plan.ProxyPlan) {
     j.x.req.fields.checkpoint(mut received)
     j.x.req.fields.push("via", via(j.x.req.version))
     if max_forwards(j.x) is .Some((n, over)) {
@@ -156,7 +155,7 @@ fn proxy_begin(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, step: route.Ste
                 to: px.to, dial_timeout: px.dial_timeout, header_timeout: px.response_header_timeout,
                 tunnel_idle: px.tunnel_idle, early_hints: px.early_hints,
             }
-            write_request_head(mut j, px)
+            write_request_head(mut r.received, mut j, px)
         }
     }
     if !found {
