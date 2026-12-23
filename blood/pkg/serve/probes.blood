@@ -198,7 +198,10 @@ fn probe_step(mut r: Rt, g: Gen, i: u32, mut p: Run) -> Option<bool> needs { sys
     p.u.s.flush()
     while true {
         let verdict = p.verdict()
-        if verdict is .Some(_) { return verdict }
+        if verdict is .Some(_) {
+            r.keep_ticket(p.u.slot, mut p.u.s)
+            return verdict
+        }
         r.lend(mut p.u.s)
         if p.u.s.fill(READ_SIZE) == 0 { return if p.u.s.eof || p.u.s.dead { .Some(false) } else { .None } }
     }
