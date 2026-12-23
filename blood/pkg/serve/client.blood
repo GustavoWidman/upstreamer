@@ -151,7 +151,7 @@ fn Rt.start_job(mut r: Rt, mut c: Client, ci: u32) {
 /// be read into `x.req`. It is in its slab; the driver of the connection keeps its index.
 fn Rt.open_job(mut r: Rt, ci: u32, info: exchange.ConnInfo) -> u32 {
     let ji = r.jobs.reserve()
-    let j = if r.spare_jobs.len() > 0 { r.spare_jobs.pop() ?? Job.new(info) } else { Job.new(info) }
+    let j = r.spare_jobs.pop() ?? Job.new(info)
     j.x.begin(info, r.vars)
     j.gen = r.cur
     j.client = ci
@@ -206,7 +206,7 @@ fn Rt.free_job(mut r: Rt, ji: u32, move j: Job) needs { sys.Os } {
     r.gen_jobs[slot] -= 1
     if r.gen_jobs[slot] == 0 && j.gen != r.cur { r.retired.push(j.gen) }
     r.jobs.release(ji)
-    if r.spare_jobs.len() < SPARE_BUFS && j.x.retained() <= exchange.RETAIN_BYTES { r.spare_jobs.push(move j) }
+    if j.x.retained() <= exchange.RETAIN_BYTES { r.spare_jobs.push(move j) }
 }
 
 fn Job.drop_source(mut j: Job, mut catalog: files.Catalog) needs { sys.Os } {

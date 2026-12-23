@@ -612,7 +612,7 @@ fn h1_request_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.
             r.wake_client(j.client)
             return
         }
-        r.lend(mut c.s)
+        r.lend_body(mut c.s, c.body.remaining())
         if c.s.fill(RELAY_SIZE) == 0 {
             if c.s.eof || c.s.dead { j.client_gone = true }
             return
@@ -818,7 +818,7 @@ fn h1_response_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up, head: [u8])
             r.wake_client(j.client)
             return
         }
-        r.lend(mut u.s)
+        r.lend_body(mut u.s, u.body.remaining())
         if u.s.fill(RELAY_SIZE) == 0 {
             if !u.s.eof {
                 // Nobody is left to take the rest.
@@ -875,7 +875,7 @@ fn pump_tunnel(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os }
         let progress = false
         // Origin to client.
         if u.s.rx.len() == 0 && c.s.unsent() < HIGH_WATER {
-            if u.s.can_read { r.lend(mut u.s) }
+            if u.s.can_read { r.lend_body(mut u.s, .None) }
             let _ = u.s.fill(RELAY_SIZE)
         }
         if u.s.rx.len() > 0 {
@@ -884,7 +884,7 @@ fn pump_tunnel(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os }
         }
         // Client to origin.
         if c.s.rx.len() == 0 && u.s.unsent() < HIGH_WATER {
-            if c.s.can_read { r.lend(mut c.s) }
+            if c.s.can_read { r.lend_body(mut c.s, .None) }
             let _ = c.s.fill(RELAY_SIZE)
         }
         if c.s.rx.len() > 0 {

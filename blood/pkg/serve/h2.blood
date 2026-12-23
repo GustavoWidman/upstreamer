@@ -163,7 +163,7 @@ fn h2_turn(mut k: Core, ci: u32, mut c: Client) needs { sys.Os } {
             reads += 1
         }
         // Records are sealed into `tx`: it takes a buffer that has grown to a write's size before.
-        if c.s.sec.on && c.s.tx.cap() == 0 && c.h2.e[0].output().len() > 0 { c.s.tx = k.rt.buf() }
+        if c.s.sec.on && c.s.tx.cap() == 0 && c.h2.e[0].output().len() > 0 { c.s.tx = k.rt.made_buf() }
         let wrote = h2_flush(mut c)
         if wrote > 0 {
             // The wait for the client starts over with every byte it takes.

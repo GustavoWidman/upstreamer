@@ -64,6 +64,14 @@ fn Sock.write_failed(mut s: Sock) {
     if !s.lenient { s.dead = true }
 }
 
+/// How much one read into `b` asks for: at most `max`, and what `b` has room for, so that no read
+/// makes it grow but one that finds next to no room.
+@inline
+fn read_ask(b: std.bytes.Bytes, max: u64) -> u64 {
+    let room = b.cap() - b.len()
+    std.num.min(max, if room >= MIN_READ { room } else { READ_SIZE })
+}
+
 /// One read of at most `max` bytes into `rx`. Answers the bytes read; none at the end of the
 /// stream, after an error, or when the socket has nothing now.
 fn Sock.fill(mut s: Sock, max: u64) -> u64 needs { sys.Os } {
@@ -71,7 +79,8 @@ fn Sock.fill(mut s: Sock, max: u64) -> u64 needs { sys.Os } {
     if s.sec.on { return tls_fill(mut s, max) }
     let blocked = false
     let failed = false
-    let n = try { sys.read(s.fd, mut s.rx, max)? } catch { e => { blocked = sys.would_block(e); failed = !blocked; 0 } }
+    let ask = read_ask(s.rx, max)
+    let n = try { sys.read(s.fd, mut s.rx, ask)? } catch { e => { blocked = sys.would_block(e); failed = !blocked; 0 } }
     if n == 0 {
         s.can_read = false
         // The end of the stream, or a failure, which ends the reading the same way.
@@ -80,7 +89,7 @@ fn Sock.fill(mut s: Sock, max: u64) -> u64 needs { sys.Os } {
     }
     // A short read emptied the socket, and its next edge is reported. The end of a stream
     // that was already reported comes with no further edge: it is read for.
-    if n < max && !s.hup { s.can_read = false }
+    if n < ask && !s.hup { s.can_read = false }
     n
 }
 

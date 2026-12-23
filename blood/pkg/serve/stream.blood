@@ -405,7 +405,7 @@ fn stream_response_body<E: Mux>(mut r: Rt, mut e: E, mut j: Job, mut u: Up) -> R
             r.wake(token(KIND_JOB, r.jobs.gens[j.id.to_u64()], j.id))
             return .Waiting
         }
-        if u.s.rx.cap() == 0 { u.s.rx = r.buf() }
+        r.lend_body(mut u.s, u.body.remaining())
         if u.s.fill(RELAY_SIZE) == 0 {
             if !u.s.eof { return .Waiting }
             // A body that ends with the connection is whole; any other is cut short.

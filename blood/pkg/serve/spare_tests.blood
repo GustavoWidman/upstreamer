@@ -1,0 +1,56 @@
+namespace serve
+
+test "a trim lets go of what nothing took since the last one" {
+    let s: Spare<u64> = Spare.new(1, 8)
+    for i in 0..10u64 { s.push(i) }
+    assert s.items.len() == 8
+    // A list that was empty at the start of the interval has been used whole.
+    s.trim()
+    assert s.items.len() == 8
+    // Three at a time were taken: five were not.
+    for _round in 0..4 {
+        for _i in 0..3 { assert s.pop() is .Some(_) }
+        for i in 0..3u64 { s.push(i) }
+    }
+    s.trim()
+    assert s.items.len() == 3
+    s.trim()
+    assert s.items.len() == 1
+    s.trim()
+    assert s.pop() is .Some(_)
+    assert s.pop() is .None
+    s.trim()
+    assert s.items.len() == 0
+}
+
+test "a read asks for the room its buffer has, and grows only one that is full" {
+    let b = std.bytes.Bytes.with_capacity(READ_SIZE)
+    assert read_ask(b, RELAY_SIZE) == b.cap()
+    assert read_ask(b, 100) == 100
+    b.resize(b.cap() - MIN_READ, 'x')
+    assert read_ask(b, RELAY_SIZE) == MIN_READ
+    b.push_byte('x')
+    assert read_ask(b, RELAY_SIZE) == READ_SIZE
+    assert read_ask(std.bytes.Bytes.new(), RELAY_SIZE) == READ_SIZE
+}
+
+test "a long body is read through large buffers, which go back to their own list" {
+    let r = provide { sys.Os } { Rt.new(0, 1, sys.Poller.open()?) }
+    let s = Sock.new(-1)
+    r.lend_body(mut s, .Some(READ_SIZE))
+    assert s.rx.cap() < RELAY_SIZE
+    r.lend_body(mut s, .None)
+    assert s.rx.cap() >= RELAY_SIZE
+    assert r.small.items.len() == 1 && r.large.items.len() == 0
+    // What is read and not used stays where it is.
+    r.take_back(mut s)
+    assert r.large.items.len() == 1 && s.rx.cap() == 0
+    r.lend(mut s)
+    s.rx.push_byte('x')
+    r.lend_body(mut s, .None)
+    assert s.rx.len() == 1 && s.rx.cap() < RELAY_SIZE
+    provide { sys.Os } {
+        let Rt { poll, .. } = move r
+        sys.Poller.close(move poll)
+    }
+}

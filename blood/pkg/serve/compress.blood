@@ -88,7 +88,7 @@ fn compress_file(mut r: Rt, mut j: Job, mut out: std.bytes.Bytes) -> Piece needs
     let s = j.coder ?? return .End
     let .File { entry, fd, at, end } = j.source else { return .End }
     let want = std.num.min(end - at, RELAY_SIZE)
-    let d = r.buf()
+    let d = if want > READ_SIZE { r.large_buf() } else { r.buf() }
     let n = try { sys.pread(fd, mut d, at, want)? } catch { _ => 0 }
     r.encoders.push(s, d, mut out)
     r.spare_buf(move d)
@@ -117,7 +117,7 @@ fn compress_up(mut r: Rt, mut j: Job, mut u: Up, mut out: std.bytes.Bytes) -> Pi
     }
     let whole = u.body.is_done()
     if !whole {
-        r.lend(mut u.s)
+        r.lend_body(mut u.s, u.body.remaining())
         if u.s.fill(RELAY_SIZE) > 0 { return .More }
         if !u.s.eof {
             // What came is not held back while the origin is slow with the rest.

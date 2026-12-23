@@ -16,7 +16,7 @@ fn Rt.new(index: u16, cores: u16, move poll: sys.Poller) -> Rt {
         ticked: false, seed: b, rng: Rng.new([0; 32]), tickets: UpTickets.new(), wall_offset: 0, cores, probing: Probing.new(index, cores, b), h3: H3Rt.new(), obs: ObsRt.new(), closed: [], pools: upstream.Pools.new(), closing: [], names: Names.new(),
         timers: Timers.new(), ready: [], ready_spare: [], owed: [],
         clients: Slab.new(), jobs: Slab.new(), ups: Slab.new(), listeners: [],
-        spare_bufs: [], spare_jobs: [], out: std.bytes.Bytes.with_capacity(4096), received: msg.Checkpoint.new(),
+        small: Spare.new(FLOOR_SMALL, SPARE_SMALL), large: Spare.new(1, SPARE_LARGE), spare_jobs: Spare.new(1, SPARE_JOBS), out: std.bytes.Bytes.with_capacity(4096), received: msg.Checkpoint.new(),
         fx: route.Effects.new(), catalog: files.Catalog.new(std.crypto.SipKey.from_bytes(seed)), encoders: encode.Encoders.new(),
         cur: 0, gen_jobs: [], vars: 0, retired: [], keep_alive: true, draining: false, drain_deadline: 0,
         stopped: false, server: plan.ServerParams {},
@@ -450,6 +450,7 @@ fn turn(mut k: Core, inbox: Mailbox, reports: std.sync.Channel<FromCore>, questi
         k.lookups.ask(questions, a.id, a.host, a.port)
     }
     if k.rt.ticked {
+        k.rt.trim()
         if k.gens[k.rt.cur.to_u64()] is .Some(g) { k.rt.pools.sweep(g.table, k.rt.now_ms(), mut k.rt.closing) }
         k.rt.close_listed()
         for i in 0..k.gens.len() {
@@ -567,15 +568,26 @@ fn Rt.settle_client(mut r: Rt, ci: u32, move c: Client) needs { sys.Os } {
 
 /// Keeps a buffer for the next connection that needs one.
 fn Rt.spare_buf(mut r: Rt, move b: std.bytes.Bytes) {
-    if b.cap() == 0 || b.cap() > RELAY_SIZE * 2 || r.spare_bufs.len() >= SPARE_BUFS { return }
+    if b.cap() < READ_SIZE || b.cap() > RELAY_SIZE * 2 { return }
     b.clear()
-    r.spare_bufs.push(move b)
+    if b.cap() < RELAY_SIZE { r.small.push(move b) } else { r.large.push(move b) }
 }
 
 /// A buffer with room for a read.
-fn Rt.buf(mut r: Rt) -> std.bytes.Bytes {
-    if r.spare_bufs.len() > 0 { return r.spare_bufs.pop() ?? std.bytes.Bytes.new() }
-    std.bytes.Bytes.with_capacity(READ_SIZE)
+fn Rt.buf(mut r: Rt) -> std.bytes.Bytes { r.small.pop() ?? std.bytes.Bytes.with_capacity(READ_SIZE) }
+
+/// A buffer with room for a read of a long body.
+fn Rt.large_buf(mut r: Rt) -> std.bytes.Bytes { r.large.pop() ?? std.bytes.Bytes.with_capacity(RELAY_SIZE) }
+
+/// A buffer for what is made to be sent, of a size only the end tells: one that has grown before,
+/// when there is one.
+fn Rt.made_buf(mut r: Rt) -> std.bytes.Bytes { r.large.pop() ?? r.buf() }
+
+/// Lets go of what a burst left in the core's lists.
+fn Rt.trim(mut r: Rt) {
+    r.small.trim()
+    r.large.trim()
+    r.spare_jobs.trim()
 }
 
 /// Closes the pooled connections the pools listed.

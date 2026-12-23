@@ -217,13 +217,14 @@ fn Sock.read_records(mut s: Sock, max: u64) -> bool needs { sys.Os } {
     if !s.can_read || s.eof { return false }
     let blocked = false
     let failed = false
-    let n = try { sys.read(s.fd, mut s.sec.raw, max)? } catch { e => { blocked = sys.would_block(e); failed = !blocked; 0 } }
+    let ask = read_ask(s.sec.raw, max)
+    let n = try { sys.read(s.fd, mut s.sec.raw, ask)? } catch { e => { blocked = sys.would_block(e); failed = !blocked; 0 } }
     if n == 0 {
         s.can_read = false
         if !blocked { s.eof = true; s.cut = failed }
         return false
     }
-    if n < max && !s.hup { s.can_read = false }
+    if n < ask && !s.hup { s.can_read = false }
     true
 }
 
@@ -311,7 +312,7 @@ fn tls_close(mut s: Sock) needs { sys.Os } {
 /// cleared, or after a failure, with `dead` set. A file shorter than that is one: the response
 /// cannot be completed.
 fn tls_send_file(mut r: Rt, mut s: Sock, fd: i32, offset: u64, len: u64) -> u64 needs { sys.Os } {
-    let block = r.buf()
+    let block = if len > READ_SIZE { r.large_buf() } else { r.buf() }
     let done: u64 = 0
     while done < len && s.unsent() == 0 && s.can_write && !s.dead {
         block.clear()
@@ -328,7 +329,16 @@ fn Rt.lend(mut r: Rt, mut s: Sock) {
     if s.rx.cap() == 0 { s.rx = r.buf() }
     if !s.sec.on { return }
     if s.sec.raw.cap() == 0 { s.sec.raw = r.buf() }
-    if s.tx.cap() == 0 { s.tx = r.buf() }
+    if s.tx.cap() == 0 { s.tx = r.made_buf() }
+}
+
+/// `Rt.lend` for a body of which `left` bytes are to come, or an unknown count: a long one is read
+/// through large buffers, once the small ones are used up.
+fn Rt.lend_body(mut r: Rt, mut s: Sock, left: Option<u64>) {
+    if left is .Some(n) && n <= READ_SIZE { r.lend(mut s); return }
+    if s.rx.len() == 0 && s.rx.cap() < RELAY_SIZE { r.spare_buf(std.mem.replace(mut s.rx, r.large_buf())) }
+    if s.sec.on && s.sec.raw.len() == 0 && s.sec.raw.cap() < RELAY_SIZE { r.spare_buf(std.mem.replace(mut s.sec.raw, r.large_buf())) }
+    r.lend(mut s)
 }
 
 /// Takes back the buffers that hold nothing.

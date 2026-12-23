@@ -6,8 +6,9 @@ const LINGER_NS: u64 = 2_000_000_000
 /// An unread request body up to this size is read and dropped to keep the connection; a longer
 /// one closes it.
 const MAX_DRAIN: u64 = 65536
-/// Bytes one read asks for.
+/// Bytes one read asks for, and the size of the buffer it goes to.
 const READ_SIZE: u64 = 16384
+/// The same for a body with more than `READ_SIZE` to come.
 const RELAY_SIZE: u64 = 65536
 /// A source is not read while its sink holds more unsent bytes than this.
 const HIGH_WATER: u64 = 262144
@@ -18,8 +19,14 @@ const TX_SENT_MAX: u64 = 65536
 const TURN_READS: u64 = 8
 /// Connections one listener event takes before the other events of the turn get theirs.
 const ACCEPT_BURST: u64 = 128
-/// Spare buffers and jobs a core keeps.
-const SPARE_BUFS: u64 = 256
+/// A buffer with less room than this grows before a read; one with more is filled as it is.
+const MIN_READ: u64 = 4096
+/// Spare buffers and jobs a core keeps at most, and what a quiet core keeps of them: what one
+/// proxied request takes.
+const SPARE_SMALL: u64 = 256
+const SPARE_LARGE: u64 = 64
+const SPARE_JOBS: u64 = 256
+const FLOOR_SMALL: u64 = 4
 
 @inline
 fn ms(n: u64) -> u64 { n * 1_000_000 }
@@ -333,8 +340,10 @@ struct Rt {
     jobs: Slab<Job>,
     ups: Slab<Up>,
     listeners: Vec<Listener>,
-    spare_bufs: Vec<std.bytes.Bytes>,
-    spare_jobs: Vec<Job>,
+    /// Buffers of `READ_SIZE` and more, and of `RELAY_SIZE` and more.
+    small: Spare<std.bytes.Bytes>,
+    large: Spare<std.bytes.Bytes>,
+    spare_jobs: Spare<Job>,
     /// Scratch for a head on its way to a socket.
     out: std.bytes.Bytes,
     /// Scratch for a request's fields as they came, while the head for its origin is written.

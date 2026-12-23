@@ -1,0 +1,31 @@
+namespace serve
+
+/// Things kept for their next use. After a burst a list sits at its cap while the core uses far
+/// fewer, so it remembers the fewest it has held since the last trim: that many nothing took in
+/// all that time, and a trim, once per tick, lets them go. A steady load takes from the list
+/// between ticks and keeps what it uses.
+struct Spare<T> {
+    items: Vec<T>,
+    low: u64,
+    /// What a trim leaves however long it was unused.
+    floor: u64,
+    max: u64,
+}
+
+fn Spare.new<T>(floor: u64, max: u64) -> Spare<T> { Spare { items: [], low: 0, floor, max } }
+
+fn Spare.pop<T: std.Storable>(mut s: Spare<T>) -> Option<T> {
+    let x = try { s.items.pop()? } catch { _ => return .None }
+    if s.items.len() < s.low { s.low = s.items.len() }
+    .Some(move x)
+}
+
+/// Keeps `x`, unless the list is full.
+fn Spare.push<T>(mut s: Spare<T>, move x: T) { if s.items.len() < s.max { s.items.push(move x) } }
+
+/// Lets go of as many as nothing took since the last trim.
+fn Spare.trim<T: std.Storable>(mut s: Spare<T>) {
+    let n = s.items.len()
+    s.items.truncate(n - std.num.min(s.low, n - std.num.min(s.floor, n)))
+    s.low = s.items.len()
+}
