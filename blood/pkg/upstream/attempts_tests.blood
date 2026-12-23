@@ -107,6 +107,23 @@ test "with no origin left the last failure is the answer" {
     end(move f)
 }
 
+test "the last failure is the answer even when a refused status came after it" {
+    let statuses = plan.StatusSet.new()
+    let _ = statuses.insert(503)
+    let p = plan.PoolPlan { retries: 2, fail_statuses: statuses, ..pool([1, 1], .RoundRobin) }
+    let f = fixture([probed("10.0.0.1", 1000), probed("10.0.0.2", 1000)], [p])
+    let a = Attempts.new()
+    a.start(.Pool(0))
+    let first = origin_of(a, mut f)
+    assert again(mut a, mut f, first, .Failed(.DialTimeout), true)
+    let second = origin_of(a, mut f)
+    assert again(mut a, mut f, second, .Answered(503), true)
+    set_probe(f.t.up, 0, true)
+    set_probe(f.t.up, 1, true)
+    assert next(a, mut f) == .Failed(.DialTimeout)
+    end(move f)
+}
+
 test "statuses of failures" {
     assert Failure.Dial.status() == 502 && Failure.Reset.status() == 502 && Failure.BadResponse.status() == 502
     assert Failure.DialTimeout.status() == 504 && Failure.HeaderTimeout.status() == 504

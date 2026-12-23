@@ -106,7 +106,7 @@ pub fn Attempts.settle(mut a: Attempts, t: Table, mut l: Pools, origin: u16, end
     }
     let again = failed && replayable && a.tried.len() < retries.to_u64()
     if again { a.tried.push(origin) }
-    a.last = if ended is .Failed(f) { .Some(f) } else { .None }
+    if ended is .Failed(f) { a.last = .Some(f) }
     Settled { again, ejected_until: until }
 }
 
