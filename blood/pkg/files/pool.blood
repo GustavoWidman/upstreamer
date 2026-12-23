@@ -1,0 +1,34 @@
+namespace files
+
+/// One representation's bytes, or the descriptor they are sent from, held by a count: one for
+/// the catalog's entry and one for every response being sent. So neither eviction nor a new
+/// version of the file takes away what a driver is sending.
+struct Body {
+    bytes: Vec<u8>,
+    /// Negative for a body in memory.
+    fd: i32,
+    uses: u32,
+}
+
+struct Pool {
+    bodies: Vec<Body>,
+    free: Vec<u32>,
+}
+
+/// Keeps a body, used once. It takes ownership of `fd` when that is not negative.
+fn Pool.add(mut p: Pool, move bytes: Vec<u8>, fd: i32) -> u32 {
+    let body = Body { bytes: move bytes, fd, uses: 1 }
+    let i = p.free.pop() ?? p.bodies.len().to_u32()
+    if i.to_u64() == p.bodies.len() { p.bodies.push(move body) } else { p.bodies[i.to_u64()] = move body }
+    i
+}
+
+/// Ends one use of a body; the last one frees it.
+fn Pool.release(mut p: Pool, i: u32) needs { std.os.Libc } {
+    let at = i.to_u64()
+    p.bodies[at].uses -= 1
+    if p.bodies[at].uses > 0 { return }
+    if p.bodies[at].fd >= 0 { close_file(p.bodies[at].fd) }
+    p.bodies[at] = Body { bytes: [], fd: -1, uses: 0 }
+    p.free.push(i)
+}

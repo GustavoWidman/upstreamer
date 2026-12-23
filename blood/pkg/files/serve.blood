@@ -1,0 +1,160 @@
+namespace files
+
+/// How the answer's body reaches the driver.
+@derive(Copy, Eq)
+pub enum Served {
+    /// The error routes answer with this status: 404, 405, 412 or 501.
+    Status(u16),
+    /// The head is the whole answer: a 304 or a 416.
+    Empty,
+    /// The bytes `start..end` of `Catalog.bytes(entry)`. The driver gives the entry back with
+    /// `Catalog.release`.
+    Bytes { entry: u32, start: u64, end: u64 },
+    /// The bytes `start..end` of the open file `fd`, which stays open until the driver gives the
+    /// entry back with `Catalog.release`.
+    File { entry: u32, fd: i32, start: u64, end: u64 },
+}
+
+/// Answers a request from the file system. `root` is the expanded root, in the exchange's arena;
+/// `now_s` is the unix time the response's Date gives. The answer's head goes to `head` unless
+/// the answer is `Served.Status`.
+///
+/// - A directory answers with its first index file, without a redirect. A file is found by its
+///   name with a trailing slash too. Symlinks are followed.
+/// - A file's own sidecars (its precompressed siblings and ETag files) are missing when asked
+///   for; a `.gz` with no file beside it is an ordinary file.
+/// - HEAD gets what GET gets, body included: the driver sends the head and the body's length.
+/// - One range answers 206 from the identity representation, never from a compressed one.
+///   Several ranges get the whole file.
+/// - In an error route the file has the error's status, whatever the method, and no validators:
+///   an error page's ETag would let a cache revalidate the error. Conditions and ranges are
+///   ignored.
+/// - A modification time ahead of `now_s` counts as `now_s` (RFC 9110 section 8.8.2.1).
+pub fn serve(mut c: Catalog, f: plan.FilesPlan, x: exchange.Exchange, root: msg.Span, now_ns: u64, now_s: i64, mut head: msg.ResponseHead) -> Served needs { std.os.Libc } {
+    let method = x.req.method
+    let get = method is .Get
+    if x.error is .None {
+        if method is .Other { return .Status(501) }
+        if !get && !(method is .Head) { return .Status(405) }
+    }
+    let .File(at) = find(mut c, f, root.get(x.arena), x.req.path(), now_ns) else { return .Status(404) }
+    let .File(file) = c.slots.values_view()[at].node else { return .Status(404) }
+    let fields = x.req.fields
+    let coding = pick_encoding(fields.get(.AcceptEncoding), f.precompressed, file.available)
+
+    let status: u16 = 200
+    let start: u64 = 0
+    let end: Option<u64> = .None
+    if x.error is .Some(error) {
+        status = error
+    } else {
+        let decision = if get {
+            range(fields.get(.Range), fields.get(.IfRange), file.identity.etag, file.identity.len)
+        } else {
+            RangeDecision.Full
+        }
+        if !(decision is .Full) { coding = .None }
+        let etag = file.content(coding).etag.view_of()
+        let modified: Option<i64> = if file.mtime <= 1 { .None } else if file.mtime < now_s { .Some(file.mtime) } else { .Some(now_s) }
+        match conditional(fields, etag, modified) {
+            .Proceed => {},
+            .NotModified => {
+                head.clear(304)
+                head.fields.append_own(.ETag, etag)
+                head.vary_accept_encoding = file.available != 0
+                return .Empty
+            },
+            .PreconditionFailed => return .Status(412),
+        }
+        match decision {
+            .Full => {},
+            .Partial { start: from, end: to } => {
+                status = 206
+                start = from
+                end = .Some(to)
+            },
+            .NotSatisfiable => {
+                head.clear(416)
+                push_content_range(mut head.fields, .None, file.identity.len)
+                return .Empty
+            },
+        }
+    }
+
+    let content = file.content(coding)
+    head.clear(status)
+    head.vary_accept_encoding = file.available != 0
+    head.fields.append_own(.ContentType, file.content_type)
+    if coding is .Some(e) { head.fields.append_own(.ContentEncoding, coding_token(e)) }
+    if x.error is .None {
+        head.fields.append_own(.ETag, content.etag)
+        if file.mtime > now_s && file.mtime > 1 {
+            let _ = head.fields.append_with("last-modified", .LastModified, true) { mut out => msg.date.write(now_s, mut out) }
+        } else if file.mtime > 1 {
+            head.fields.append_own(.LastModified, file.last_modified)
+        }
+        head.fields.push_lowercase("accept-ranges", .Other, "bytes", true)
+        if end is .Some(to) { push_content_range(mut head.fields, .Some((start, to)), content.len) }
+    }
+    c.lend(content.body, start, end ?? content.len)
+}
+
+/// The file for a request path: the path itself, or the first index file of a directory.
+fn find(mut c: Catalog, f: plan.FilesPlan, root: [u8], path: [u8], now_ns: u64) -> Found needs { std.os.Libc } {
+    let etag_ext = etag_sidecar_ext(f)
+    let codings: u8 = 0
+    // A file is found with a trailing slash too, so a sidecar is recognised without one.
+    let name = if path.ends_with(b"/") { path[0..path.len() - 1] } else { path }
+    for i in 0..f.precompressed.count.to_u64() {
+        let coding = f.precompressed.list[i]
+        codings = codings | coding_bit(coding)
+        if c.is_sidecar(root, name, sidecar_ext(coding), now_ns) { return .Missing }
+    }
+    if etag_ext.len() > 0 {
+        if c.is_sidecar(root, name, etag_ext, now_ns) { return .Missing }
+    }
+    let want = Want { codings, etag_ext }
+    let found = c.lookup(root, path, "", .Some(want), now_ns)
+    if !(found is .Dir) { return found }
+    for index in f.index {
+        let page = c.lookup(root, path, index, .Some(want), now_ns)
+        if page is .File(_) { return page }
+    }
+    .Missing
+}
+
+/// The extension of ETag sidecars, empty without them.
+fn etag_sidecar_ext(f: plan.FilesPlan) -> [u8] from { f } {
+    if f.etag_sidecar is .Some(ext) { return ext }
+    ""
+}
+
+/// Whether `name` is the sidecar with extension `ext` of a file.
+fn Catalog.is_sidecar(mut c: Catalog, root: [u8], name: [u8], ext: [u8], now_ns: u64) -> bool needs { std.os.Libc } {
+    if !name.ends_with(ext) { return false }
+    let base = name[0..name.len() - ext.len()]
+    !base.ends_with(b"/") && c.probe(root, base, now_ns)
+}
+
+/// Lends a body to the driver until `Catalog.release`.
+fn Catalog.lend(mut c: Catalog, entry: u32, start: u64, end: u64) -> Served {
+    c.pool.bodies[entry.to_u64()].uses += 1
+    let fd = c.pool.bodies[entry.to_u64()].fd
+    if fd < 0 { .Bytes { entry, start, end } } else { .File { entry, fd, start, end } }
+}
+
+/// `Content-Range: bytes start-last/len`, or `bytes */len` for no part.
+fn push_content_range(mut f: msg.Fields, part: Option<(u64, u64)>, len: u64) {
+    let _ = f.append_with("content-range", .Other, true) { mut out =>
+        out.push_str("bytes ")
+        if part is .Some(p) {
+            out.push_u64(p.0)
+            out.push_byte('-')
+            out.push_u64(p.1 - 1)
+        } else {
+            out.push_byte('*')
+        }
+        out.push_byte('/')
+        out.push_u64(len)
+    }
+}

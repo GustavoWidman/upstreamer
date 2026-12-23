@@ -1,0 +1,393 @@
+namespace files
+
+// What the file server and the `file` and `tryFiles` matchers know about paths. Every core has a
+// catalog of its own.
+//
+// A path under /nix/store never changes while it exists, so its entry never expires, a missing
+// path's included, and a warm request for it makes no system call. Every other entry is read
+// again once it is a second old.
+//
+// The catalog is bounded in entries and in bytes of file contents. It evicts like a clock: an
+// entry used since the last sweep survives it. Files up to 64 KiB and their precompressed
+// siblings are held in memory, larger ones as an open descriptor.
+
+pub const MAX_ENTRIES: u64 = 16384
+pub const MAX_SMALL_BYTES: u64 = 33554432
+/// Files up to this size are read into memory.
+pub const SMALL_FILE: u64 = 65536
+/// An ETag sidecar longer than this holds no ETag.
+const MAX_ETAG: u64 = 256
+/// The longest key a missing path is kept under. A client chooses which missing paths it asks
+/// for, so this bounds the memory of their keys. A longer one is looked up on every request.
+const MAX_MISSING_KEY: u64 = 512
+
+/// Size and lifetime limits.
+pub struct Limits {
+    entries: u64 = MAX_ENTRIES,
+    small_bytes: u64 = MAX_SMALL_BYTES,
+    small_file: u64 = SMALL_FILE,
+    revalidate_ns: u64 = 1_000_000_000,
+    /// Paths under this prefix are immutable.
+    store: str = "/nix/store/",
+}
+
+/// The bytes of one representation of a file, and their validator.
+struct Content {
+    /// Index in the pool.
+    body: u32,
+    len: u64,
+    /// A valid entity-tag of these bytes: the content of the ETag sidecar beside the file that
+    /// holds them, else derived from that file. Each coding has its own: one strong tag on two
+    /// representations would let If-Range or a cache splice their bytes (RFC 9110 section 8.8.3).
+    etag: Vec<u8>,
+}
+
+struct Variant { coding: plan.Encoding, content: Content }
+
+/// A regular file with everything a response needs.
+struct FileEntry {
+    identity: Content,
+    /// The precompressed siblings found, among those looked for.
+    variants: Vec<Variant>,
+    /// The codings of `variants`, as `coding_bit`s.
+    available: u8,
+    mtime: i64,
+    /// Empty when the mtime is at most 1, as on every store path, where a date would lie.
+    last_modified: std.bytes.Bytes,
+    content_type: str,
+    /// The codings whose files were looked for, and the ETag extension used (empty: none).
+    looked_for: u8,
+    etag_ext: Vec<u8>,
+}
+
+/// The representation in `coding`, the identity without one or when it does not exist.
+fn FileEntry.content(f: FileEntry, coding: Option<plan.Encoding>) -> view Content from { f } {
+    if coding is .Some(e) {
+        for i in 0..f.variants.len() {
+            if f.variants[i].coding == e { return f.variants[i].content }
+        }
+    }
+    f.identity
+}
+
+enum Node {
+    /// Absent, unreadable, or neither a regular file nor a directory.
+    Missing,
+    Dir,
+    File(FileEntry),
+}
+
+struct Slot {
+    node: Node,
+    /// When the entry was read, `None` for an immutable path.
+    checked: Option<u64>,
+    referenced: bool,
+    evicted: bool,
+    /// File contents held in memory.
+    bytes: u64,
+}
+
+/// What a lookup finds. The index of a file is valid until the next lookup.
+@derive(Copy, Eq)
+enum Found { Missing, Dir, File(u64) }
+
+/// What to look for beside a file: the precompressed siblings of these codings (`coding_bit`s)
+/// and ETag sidecars with this extension, none when it is empty.
+struct Want { codings: u8, etag_ext: [u8] }
+
+pub struct Catalog {
+    slots: std.SecureMap<Vec<u8>, Slot>,
+    pool: Pool,
+    small_bytes: u64,
+    /// The path of the current lookup.
+    key: Vec<u8>,
+    limits: Limits,
+}
+
+/// An empty catalog. `seed` keys the hash of paths, which clients choose.
+pub fn Catalog.new(seed: std.crypto.SipKey) -> Catalog { Catalog.with_limits(seed, Limits {}) }
+
+pub fn Catalog.with_limits(seed: std.crypto.SipKey, move limits: Limits) -> Catalog {
+    Catalog {
+        slots: std.SecureMap.with_key(seed),
+        pool: Pool { bodies: [], free: [] },
+        small_bytes: 0,
+        key: [],
+        limits: move limits,
+    }
+}
+
+/// Whether `root` + `rel` names a regular file, or a directory when `rel` ends in `/`. A `rel`
+/// with a `..` segment names nothing, so a candidate from the config cannot leave the root.
+pub fn Catalog.probe(mut c: Catalog, root: [u8], rel: [u8], now_ns: u64) -> bool needs { std.os.Libc } {
+    let as_dir = rel.ends_with(b"/")
+    match c.lookup(root, rel, "", .None, now_ns) {
+        .Missing => false,
+        .Dir => as_dir,
+        .File(_) => !as_dir,
+    }
+}
+
+/// The bytes of a `Served.Bytes`, until its `release`.
+pub fn Catalog.bytes(c: Catalog, entry: u32) -> [u8] from { c } { c.pool.bodies[entry.to_u64()].bytes }
+
+/// Gives back a `Served.Bytes` or `Served.File` whose body is sent or abandoned. Each is given
+/// back exactly once.
+pub fn Catalog.release(mut c: Catalog, entry: u32) needs { std.os.Libc } { c.pool.release(entry) }
+
+/// Drops the entries a new plan might see differently: all but the immutable ones, whose facts
+/// do not depend on the config.
+pub fn Catalog.retain_immutable(mut c: Catalog) needs { std.os.Libc } {
+    let slots = c.slots.values_view_mut()
+    for slot in mut slots { slot.evicted = slot.checked is .Some(_) }
+    c.drop_evicted()
+}
+
+/// Drops every entry. Bodies being sent stay until their `release`.
+pub fn Catalog.clear(mut c: Catalog) needs { std.os.Libc } {
+    let slots = c.slots.values_view_mut()
+    for slot in mut slots { slot.evicted = true }
+    c.drop_evicted()
+}
+
+/// What is at `root` + `rel` + `/` + `index`. With a `want`, a file's entry has every sibling it
+/// asks for. A warm lookup allocates nothing and makes no system call.
+fn Catalog.lookup(mut c: Catalog, root: [u8], rel: [u8], index: [u8], want: Option<Want>, now_ns: u64) -> Found needs { std.os.Libc } {
+    c.key.clear()
+    c.key.push_bytes(root)
+    while c.key.len() > 1 && c.key[c.key.len() - 1] == '/' { c.key.truncate(c.key.len() - 1) }
+    if !push_segments(mut c.key, rel) || !push_segments(mut c.key, index) { return .Missing }
+    let at = c.slots.index_of_slice_opt(c.key)
+    if at is .Some(i) {
+        if is_current(c.slots.values_view()[i], want, now_ns, c.limits.revalidate_ns) {
+            let slots = c.slots.values_view_mut()
+            slots[i].referenced = true
+            return found_at(slots[i].node, i)
+        }
+    }
+    c.refresh(at, want, now_ns)
+}
+
+/// Appends the segments of `part` to a path, without repeated and trailing slashes. `false` when
+/// one of them is `..`.
+fn push_segments(mut key: Vec<u8>, part: [u8]) -> bool {
+    let at: u64 = 0
+    while at < part.len() {
+        let end = part.find_byte(at, part.len(), '/')
+        let segment = part[at..end]
+        at = end + 1
+        if segment.len() == 0 { continue }
+        if segment.eq(b"..") { return false }
+        if key.len() == 0 || key[key.len() - 1] != '/' { key.push('/') }
+        key.push_bytes(segment)
+    }
+    true
+}
+
+/// Whether an entry is fresh and has what `want` asks for.
+fn is_current(slot: Slot, want: Option<Want>, now_ns: u64, revalidate_ns: u64) -> bool {
+    if slot.checked is .Some(read) {
+        if now_ns.saturating_sub(read) >= revalidate_ns { return false }
+    }
+    let .Some(w) = want else { return true }
+    let .File(file) = slot.node else { return true }
+    w.codings & ~file.looked_for == 0 && file.etag_ext.view_of().eq(w.etag_ext)
+}
+
+fn found_at(node: Node, i: u64) -> Found {
+    match node {
+        .Missing => .Missing,
+        .Dir => .Dir,
+        .File(_) => .File(i),
+    }
+}
+
+/// Reads the path `c.key` from disk in place of the entry `at`.
+@cold
+fn Catalog.refresh(mut c: Catalog, at: Option<u64>, want: Option<Want>, now_ns: u64) -> Found needs { std.os.Libc } {
+    let codings: u8 = 0
+    let ext: [u8] = ""
+    if want is .Some(w) {
+        codings = w.codings
+        ext = w.etag_ext
+        if at is .Some(i) {
+            if c.slots.values_view()[i].node is .File(old) { codings = codings | old.looked_for }
+        }
+    }
+    let key = std.mem.take(mut c.key)
+    let immutable = key.view_of().starts_with(c.limits.store)
+    let node = load(mut c.pool, key, immutable, codings, ext, c.limits.small_file)
+    if at is .Some(_) {
+        if c.slots.remove(key) is .Some(old) { c.drop_slot(old) }
+    }
+    if node is .Missing && key.len() > MAX_MISSING_KEY {
+        c.key = move key
+        return .Missing
+    }
+    let bytes = held_bytes(c.pool, node)
+    if c.slots.len() >= c.limits.entries || c.small_bytes + bytes > c.limits.small_bytes { c.evict(bytes) }
+    c.small_bytes += bytes
+    let checked: Option<u64> = if immutable { .None } else { .Some(now_ns) }
+    let i = c.slots.put(key.clone(), Slot { node: move node, checked, referenced: true, evicted: false, bytes })
+    c.key = move key
+    found_at(c.slots.values_view()[i].node, i)
+}
+
+fn held_bytes(p: Pool, node: Node) -> u64 {
+    let .File(file) = node else { return 0 }
+    let n = p.bodies[file.identity.body.to_u64()].bytes.len()
+    for v in file.variants { n += p.bodies[v.content.body.to_u64()].bytes.len() }
+    n
+}
+
+/// Forgets the contents of an entry that leaves the table.
+fn Catalog.drop_slot(mut c: Catalog, slot: Slot) needs { std.os.Libc } {
+    c.small_bytes -= slot.bytes
+    release_node(mut c.pool, slot.node)
+}
+
+fn release_node(mut p: Pool, node: Node) needs { std.os.Libc } {
+    let .File(file) = node else { return }
+    p.release(file.identity.body)
+    for v in file.variants { p.release(v.content.body) }
+}
+
+/// Makes room for an entry holding `incoming` bytes, and for an eighth of the entry limit beyond
+/// it so that sweeps stay rare: first entries unused since the last sweep, which clears the mark
+/// of the others, then any until the limits hold.
+fn Catalog.evict(mut c: Catalog, incoming: u64) needs { std.os.Libc } {
+    let eighth = c.limits.entries / 8
+    let max_entries = c.limits.entries.saturating_sub(if eighth > 0 { eighth } else { 1 })
+    let max_bytes = c.limits.small_bytes.saturating_sub(incoming)
+    let entries = c.slots.len()
+    let bytes = c.small_bytes
+    for pass in 0u64..2 {
+        let slots = c.slots.values_view_mut()
+        for slot in mut slots {
+            if entries <= max_entries && bytes <= max_bytes { break }
+            if slot.evicted { continue }
+            if pass == 0 && slot.referenced {
+                slot.referenced = false
+                continue
+            }
+            slot.evicted = true
+            entries -= 1
+            bytes -= slot.bytes
+        }
+    }
+    c.drop_evicted()
+}
+
+fn Catalog.drop_evicted(mut c: Catalog) needs { std.os.Libc } {
+    for slot in c.slots.values_view() {
+        if slot.evicted {
+            c.small_bytes -= slot.bytes
+            release_node(mut c.pool, slot.node)
+        }
+    }
+    c.slots.retain { _, slot => !slot.evicted }
+}
+
+fn load(mut p: Pool, path: [u8], immutable: bool, codings: u8, etag_ext: [u8], small_file: u64) -> Node needs { std.os.Libc } {
+    let .Some(opened) = open_content(mut p, path, immutable, etag_ext, small_file) else {
+        return if is_directory(path) { .Dir } else { .Missing }
+    }
+    let Opened { content, mtime } = move opened
+    let variants: Vec<Variant> = []
+    let available: u8 = 0
+    for coding in [plan.Encoding.Br, plan.Encoding.Zstd, plan.Encoding.Gzip] {
+        if codings & coding_bit(coding) == 0 { continue }
+        let sibling = joined(path, sidecar_ext(coding))
+        if open_content(mut p, sibling, immutable, etag_ext, small_file) is .Some(o) {
+            variants.push(Variant { coding, content: o.content.clone() })
+            available = available | coding_bit(coding)
+        }
+    }
+    let last_modified = std.bytes.Bytes.new()
+    if mtime > 1 { msg.date.write(mtime, mut last_modified) }
+    .File(FileEntry {
+        identity: move content, variants, available, mtime, last_modified,
+        content_type: content_type(path), looked_for: codings, etag_ext: etag_ext.to_vec(),
+    })
+}
+
+fn joined(path: [u8], ext: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(path.len() + ext.len())
+    out.push_bytes(path)
+    out.push_bytes(ext)
+    out
+}
+
+struct Opened { content: Content, mtime: i64 }
+
+/// Opens a regular file as one representation: its bytes when it is small, its descriptor
+/// otherwise, and its ETag. `None` for anything that is not a readable regular file.
+fn open_content(mut p: Pool, path: [u8], immutable: bool, etag_ext: [u8], small_file: u64) -> Option<Opened> needs { std.os.Libc } {
+    let .Some(fd) = open_file(path) else { return .None }
+    let .Some(facts) = file_facts(fd) else {
+        close_file(fd)
+        return .None
+    }
+    let bytes: Vec<u8> = []
+    let len = facts.len
+    let kept = fd
+    if facts.len <= small_file {
+        // A file of a virtual file system says that it is empty and has content.
+        let max = if facts.len > 0 { facts.len } else { small_file }
+        let data = std.bytes.Bytes.new()
+        let ok = read_file(fd, max, mut data)
+        close_file(fd)
+        if !ok { return .None }
+        bytes = data.view_of().to_vec()
+        len = bytes.len()
+        kept = -1
+    }
+    let etag: Option<Vec<u8>> = if etag_ext.len() > 0 { sidecar_etag(joined(path, etag_ext)) } else { .None }
+    .Some(Opened {
+        content: Content { body: p.add(move bytes, kept), len, etag: etag ?? derived_etag(path, facts, immutable) },
+        mtime: facts.mtime_s,
+    })
+}
+
+/// The content of an ETag sidecar, trimmed, when it is one valid entity-tag.
+fn sidecar_etag(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+    let .Some(fd) = open_file(path) else { return .None }
+    let data = std.bytes.Bytes.new()
+    let ok = read_file(fd, MAX_ETAG + 1, mut data)
+    close_file(fd)
+    let tag = data.view_of().trim_ascii()
+    if ok && data.len() <= MAX_ETAG && entity_tag(tag) is .Some(_) { .Some(tag.to_vec()) } else { .None }
+}
+
+/// A store path names its content, so the path and the size identify the bytes (every mtime
+/// there is 1). Elsewhere the mtime and the size do. The hash, FNV-1a, is the same on every core
+/// and across restarts.
+fn derived_etag(path: [u8], facts: Facts, immutable: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    if immutable {
+        out.push_hex(fnv1a(path), 16, .Lower)
+    } else {
+        push_hex(mut out, facts.mtime_s.to_u64())
+        out.push_byte('.')
+        push_hex(mut out, facts.mtime_ns.to_u64())
+    }
+    out.push_byte('-')
+    push_hex(mut out, facts.len)
+    out.push_byte('"')
+    out.into_vec()
+}
+
+@overflow(wrap)
+fn fnv1a(d: [u8]) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for b in d { h = (h ^ b.to_u64()) * 0x100000001b3 }
+    h
+}
+
+/// Appends `n` in hexadecimal without leading zeros.
+fn push_hex(mut out: std.bytes.Bytes, n: u64) {
+    let width: u64 = 1
+    while width < 16 && n >> (width * 4) != 0 { width += 1 }
+    out.push_hex(n, width, .Lower)
+}

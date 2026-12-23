@@ -1,0 +1,348 @@
+namespace files
+
+// HTTP semantics of representations, without IO: the choice of a content coding, conditional
+// requests, ranges and content types.
+
+/// The coding of a precompressed file as Content-Encoding and Accept-Encoding name it.
+pub fn coding_token(e: plan.Encoding) -> str {
+    match e {
+        .Br => "br",
+        .Zstd => "zstd",
+        .Gzip => "gzip",
+    }
+}
+
+/// What a precompressed file adds to the name of the file it holds.
+pub fn sidecar_ext(e: plan.Encoding) -> str {
+    match e {
+        .Br => ".br",
+        .Zstd => ".zst",
+        .Gzip => ".gz",
+    }
+}
+
+/// The index of a coding, and its bit in a set of codings.
+fn coding_index(e: plan.Encoding) -> u64 {
+    match e {
+        .Br => 0,
+        .Zstd => 1,
+        .Gzip => 2,
+    }
+}
+
+fn coding_bit(e: plan.Encoding) -> u8 { 1u8 << coding_index(e).to_u8() }
+
+/// Picks a coding: the q-values of Accept-Encoding decide among `offered`, whose order breaks
+/// ties, restricted to the bits of `available` (`coding_bit`). A coding the header does not name
+/// takes the q of `*`. `None`, the identity, when the header is absent or accepts none of them;
+/// `identity;q=0` still gets the identity, since refusing would only break clients.
+pub fn pick_encoding(accept: Option<[u8]>, offered: plan.Encodings, available: u8) -> Option<plan.Encoding> {
+    let .Some(header) = accept else { return .None }
+    let best_q: u32 = 0
+    let best: Option<plan.Encoding> = .None
+    for i in 0..offered.count.to_u64() {
+        let e = offered.list[i]
+        if available & coding_bit(e) == 0 { continue }
+        let q = accepted_q(header, coding_token(e))
+        if q > best_q {
+            best_q = q
+            best = .Some(e)
+        }
+    }
+    best
+}
+
+/// The q-value, in thousandths, that the header gives `token`, else the one of `*`, else 0. An
+/// element with an invalid q-value is ignored.
+fn accepted_q(header: [u8], token: str) -> u32 {
+    let wildcard: u32 = 0
+    let at: u64 = 0
+    while at <= header.len() {
+        let end = header.find_byte(at, header.len(), ',')
+        let item = header[at..end]
+        at = end + 1
+        let semi = item.find_byte(0, item.len(), ';')
+        let coding = item[0..semi].trim_ascii()
+        let .Some(q) = item_q(item, semi) else { continue }
+        if is_text(coding, token) || (token == "gzip" && is_text(coding, "x-gzip")) { return q }
+        if coding.eq(b"*") { wildcard = q }
+    }
+    wildcard
+}
+
+/// The q-value of a list element whose parameters start at the `;` at `semi`: that of its first
+/// `q` parameter, 1000 without one, `None` when it is invalid.
+fn item_q(item: [u8], semi: u64) -> Option<u32> {
+    let at = semi + 1
+    while at <= item.len() {
+        let end = item.find_byte(at, item.len(), ';')
+        let param = item[at..end].trim_ascii()
+        at = end + 1
+        if param.len() >= 2 && (param[0] | 32) == 'q' && param[1] == '=' {
+            return parse_q(param[2..param.len()])
+        }
+    }
+    .Some(1000)
+}
+
+/// A qvalue (RFC 9110 section 12.4.2): `0`, `1`, `0.xxx` or `1.000`.
+fn parse_q(v: [u8]) -> Option<u32> {
+    if v.len() == 0 || v.len() > 5 { return .None }
+    if v[0] != '0' && v[0] != '1' { return .None }
+    if v.len() > 1 && v[1] != '.' { return .None }
+    let n: u32 = 0
+    for i in 2u64..5 {
+        let d: u8 = if i < v.len() { v[i] } else { '0' }
+        if d < '0' || d > '9' { return .None }
+        n = n * 10 + (d - '0').to_u32()
+    }
+    if v[0] == '0' { return .Some(n) }
+    if n == 0 { .Some(1000) } else { .None }
+}
+
+/// Whether `d` is `text`, ASCII case-insensitively.
+fn is_text(d: [u8], text: str) -> bool { msg.eq_ignore_case(d, text) }
+
+/// What the preconditions of a GET or HEAD decide.
+@derive(Copy, Eq)
+pub enum Conditional { Proceed, NotModified, PreconditionFailed }
+
+/// Evaluates the preconditions of a GET or HEAD in the order of RFC 9110 section 13.2.2 against
+/// the representation the request gets: its entity-tag, and its modification time in unix
+/// seconds when there is one to compare. If-Match (strong comparison), or If-Unmodified-Since
+/// without it, fails the request; then If-None-Match (weak comparison), or If-Modified-Since
+/// without it, answers 304. A field sent on several lines is one list. A date field that is not
+/// exactly one HTTP-date is ignored, as is every date field without a modification time.
+pub fn conditional(f: msg.Fields, etag: [u8], modified: Option<i64>) -> Conditional {
+    if f.get(.IfMatch) is .Some(_) {
+        if !any_tag_matches(f, .IfMatch, etag, true) { return .PreconditionFailed }
+    } else if modified is .Some(ours) {
+        if date_field(f, .IfUnmodifiedSince) is .Some(since) {
+            if ours > since { return .PreconditionFailed }
+        }
+    }
+    if f.get(.IfNoneMatch) is .Some(_) {
+        if any_tag_matches(f, .IfNoneMatch, etag, false) { return .NotModified }
+    } else if modified is .Some(ours) {
+        if date_field(f, .IfModifiedSince) is .Some(since) {
+            if ours <= since { return .NotModified }
+        }
+    }
+    .Proceed
+}
+
+/// Whether a line of the list field `name` is `*` or holds an entity-tag that matches `etag`:
+/// strongly, both tags strong and equal, or weakly, the opaque tags equal (RFC 9110 section
+/// 8.8.3.2).
+fn any_tag_matches(f: msg.Fields, name: msg.Known, etag: [u8], strong: bool) -> bool {
+    let ours = entity_tag(etag)
+    let field: u64 = 0
+    while f.next_known(name, mut field) is .Some(line) {
+        if line.trim_ascii().eq(b"*") { return true }
+        let .Some(o) = ours else { continue }
+        let at: u64 = 0
+        while next_tag(line, mut at) is .Some(t) {
+            if line[t.start..t.end].eq(etag[o.start..o.end]) && (!strong || !(t.weak || o.weak)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The unix time of the date field `name`, when it is one line holding one HTTP-date.
+fn date_field(f: msg.Fields, name: msg.Known) -> Option<i64> {
+    let at: u64 = 0
+    let .Some(line) = f.next_known(name, mut at) else { return .None }
+    if f.next_known(name, mut at) is .Some(_) { return .None }
+    msg.date.parse(line.trim_ascii())
+}
+
+/// An entity-tag inside a field value: the opaque tag with its quotes is `start..end`.
+@derive(Copy, Eq)
+pub struct EntityTag { weak: bool, start: u64, end: u64 }
+
+/// The entity-tag `v` consists of, `"x"` or `W/"x"`. `None` when `v` is anything else.
+pub fn entity_tag(v: [u8]) -> Option<EntityTag> {
+    let at: u64 = 0
+    let .Some(tag) = next_tag(v, mut at) else { return .None }
+    if v[at..v.len()].trim_ascii().len() == 0 { .Some(tag) } else { .None }
+}
+
+/// The next entity-tag of a list from `at`, which moves past it. The list ends at its first
+/// malformed element, so garbage never matches.
+fn next_tag(list: [u8], mut at: u64) -> Option<EntityTag> {
+    let n = list.len()
+    let i = at
+    at = n
+    while i < n && (list[i] == ' ' || list[i] == '\t' || list[i] == ',') { i += 1 }
+    let weak = n - i >= 2 && list[i] == 'W' && list[i + 1] == '/'
+    if weak { i += 2 }
+    if i >= n || list[i] != '"' { return .None }
+    let close = list.find_byte(i + 1, n, '"')
+    if close == n { return .None }
+    for j in i + 1..close {
+        let b = list[j]
+        if b < 0x21 || b == 0x7f { return .None }
+    }
+    at = close + 1
+    .Some(EntityTag { weak, start: i, end: close + 1 })
+}
+
+@derive(Copy, Eq)
+pub enum RangeDecision {
+    /// The whole representation.
+    Full,
+    /// The bytes `start..end`, at least one.
+    Partial { start: u64, end: u64 },
+    NotSatisfiable,
+}
+
+/// Decides one `bytes=a-b`, `a-` or `-n` range of a representation of `len` bytes. Anything else
+/// (several ranges, other units, bad syntax) is `Full`. If-Range must match the strong `etag`,
+/// else `Full`; its date form is `Full`. A suffix of an empty representation is satisfiable (RFC
+/// 9110 section 14.1.1) but no 206 can hold it, so it is `Full` too.
+pub fn range(header: Option<[u8]>, if_range: Option<[u8]>, etag: [u8], len: u64) -> RangeDecision {
+    let .Some(value) = header else { return .Full }
+    if if_range is .Some(condition) {
+        let .Some(theirs) = entity_tag(condition) else { return .Full }
+        let .Some(ours) = entity_tag(etag) else { return .Full }
+        if theirs.weak || ours.weak { return .Full }
+        if !condition[theirs.start..theirs.end].eq(etag[ours.start..ours.end]) { return .Full }
+    }
+    let v = value.trim_ascii()
+    if v.len() < 6 || !std.bytes.eq_ignore_ascii_case(v, 0, 6, "bytes=") { return .Full }
+    let from: u64 = 0
+    let to: u64 = 0
+    let at: u64 = 6
+    while at <= v.len() {
+        let end = v.find_byte(at, v.len(), ',')
+        if v[at..end].trim_ascii().len() > 0 {
+            if to != 0 { return .Full }
+            from = at
+            to = end
+        }
+        at = end + 1
+    }
+    let spec = v[from..to].trim_ascii()
+    let dash = spec.find_byte(0, spec.len(), '-')
+    if dash == spec.len() { return .Full }
+    one_range(spec[0..dash], spec[dash + 1..spec.len()], len)
+}
+
+/// The range `first-last`, either of which may be empty.
+fn one_range(first: [u8], last: [u8], len: u64) -> RangeDecision {
+    if first.len() == 0 {
+        return match parse_digits(last) {
+            .None => .Full,
+            .Some(.Value(0)) => .NotSatisfiable,
+            .Some(_) if len == 0 => .Full,
+            .Some(.Value(n)) => .Partial { start: if n < len { len - n } else { 0 }, end: len },
+            .Some(.Huge) => .Partial { start: 0, end: len },
+        }
+    }
+    let .Some(a) = parse_digits(first) else { return .Full }
+    let open = last.len() == 0
+    let b: Digits = .Huge
+    if !open {
+        let .Some(given) = parse_digits(last) else { return .Full }
+        b = given
+    }
+    let .Value(start) = a else {
+        return if b is .Value(_) { .Full } else { .NotSatisfiable }
+    }
+    if b is .Value(end) {
+        if end < start { return .Full }
+    }
+    if start >= len { return .NotSatisfiable }
+    let end = match b {
+        .Value(n) => if n < len { n + 1 } else { len },
+        .Huge => len,
+    }
+    .Partial { start, end }
+}
+
+@derive(Copy, Eq)
+enum Digits {
+    Value(u64),
+    /// More than a `u64` holds: as a first position never satisfiable, as a last position or a
+    /// suffix length the whole representation.
+    Huge,
+}
+
+fn parse_digits(v: [u8]) -> Option<Digits> {
+    if v.len() == 0 { return .None }
+    let n: u64 = 0
+    let huge = false
+    for b in v {
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if huge || n > (std.u64.MAX - d) / 10 {
+            huge = true
+        } else {
+            n = n * 10 + d
+        }
+    }
+    .Some(if huge { .Huge } else { .Value(n) })
+}
+
+/// The content type a file name's extension gives, with a charset on text types.
+pub fn content_type(path: [u8]) -> str {
+    let unknown = "application/octet-stream"
+    let .Some(dot) = path.rfind_byte('.') else { return unknown }
+    let ext = path[dot + 1..path.len()]
+    if ext.find_byte(0, ext.len(), '/') != ext.len() { return unknown }
+    for t in TYPES {
+        if is_text(ext, t.ext) { return t.media.clone() }
+    }
+    unknown
+}
+
+struct TypeRow { ext: str, media: str }
+
+const TYPES: [TypeRow; 44] = [
+    TypeRow { ext: "html", media: "text/html; charset=utf-8" },
+    TypeRow { ext: "htm", media: "text/html; charset=utf-8" },
+    TypeRow { ext: "css", media: "text/css; charset=utf-8" },
+    TypeRow { ext: "js", media: "text/javascript; charset=utf-8" },
+    TypeRow { ext: "mjs", media: "text/javascript; charset=utf-8" },
+    TypeRow { ext: "cjs", media: "text/javascript; charset=utf-8" },
+    TypeRow { ext: "txt", media: "text/plain; charset=utf-8" },
+    TypeRow { ext: "md", media: "text/markdown; charset=utf-8" },
+    TypeRow { ext: "mdx", media: "text/markdown; charset=utf-8" },
+    TypeRow { ext: "markdown", media: "text/markdown; charset=utf-8" },
+    TypeRow { ext: "xml", media: "text/xml; charset=utf-8" },
+    TypeRow { ext: "csv", media: "text/csv; charset=utf-8" },
+    TypeRow { ext: "json", media: "application/json" },
+    TypeRow { ext: "map", media: "application/json" },
+    TypeRow { ext: "jsonld", media: "application/ld+json" },
+    TypeRow { ext: "webmanifest", media: "application/manifest+json" },
+    TypeRow { ext: "rss", media: "application/rss+xml" },
+    TypeRow { ext: "atom", media: "application/atom+xml" },
+    TypeRow { ext: "wasm", media: "application/wasm" },
+    TypeRow { ext: "pdf", media: "application/pdf" },
+    TypeRow { ext: "zip", media: "application/zip" },
+    TypeRow { ext: "gz", media: "application/gzip" },
+    TypeRow { ext: "zst", media: "application/zstd" },
+    TypeRow { ext: "xz", media: "application/x-xz" },
+    TypeRow { ext: "tar", media: "application/x-tar" },
+    TypeRow { ext: "svg", media: "image/svg+xml" },
+    TypeRow { ext: "png", media: "image/png" },
+    TypeRow { ext: "jpg", media: "image/jpeg" },
+    TypeRow { ext: "jpeg", media: "image/jpeg" },
+    TypeRow { ext: "gif", media: "image/gif" },
+    TypeRow { ext: "webp", media: "image/webp" },
+    TypeRow { ext: "avif", media: "image/avif" },
+    TypeRow { ext: "ico", media: "image/vnd.microsoft.icon" },
+    TypeRow { ext: "woff", media: "font/woff" },
+    TypeRow { ext: "woff2", media: "font/woff2" },
+    TypeRow { ext: "ttf", media: "font/ttf" },
+    TypeRow { ext: "otf", media: "font/otf" },
+    TypeRow { ext: "mp4", media: "video/mp4" },
+    TypeRow { ext: "webm", media: "video/webm" },
+    TypeRow { ext: "mp3", media: "audio/mpeg" },
+    TypeRow { ext: "ogg", media: "audio/ogg" },
+    TypeRow { ext: "opus", media: "audio/ogg" },
+    TypeRow { ext: "wav", media: "audio/wav" },
+    TypeRow { ext: "flac", media: "audio/flac" },
+]

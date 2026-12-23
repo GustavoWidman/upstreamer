@@ -1,0 +1,12 @@
+/// The file catalog, conditional and range requests, content types and precompressed files.
+Package {
+    name: "files"
+    caps: []
+    test_caps: [.Env, .Fs]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "msg" }
+        Dep { name: "plan" }
+        Dep { name: "exchange" }
+    ]
+}
