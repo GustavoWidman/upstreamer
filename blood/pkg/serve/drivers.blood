@@ -58,7 +58,7 @@ fn client_left(mut r: Rt, mut c: Client, mut j: Job) -> bool needs { sys.Os } {
 /// The origin of a step that passes early hints on answered with a 103, which is in `j.resp`.
 /// It goes to the client ahead of the final response, on the request's stream. An HTTP/1.1
 /// client gets none: some mishandle a 1xx (RFC 8297 section 3), and browsers act on early
-/// hints over HTTP/2 and HTTP/3 only. A hint that a stream does not pass on is counted.
+/// hints over HTTP/2 and HTTP/3 only. Nor does an error route pass any on. A hint that a stream does not pass on is counted.
 fn client_hint(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) {
     let limit = g.plan.server.max_head_bytes
     let sent = match c.kind {

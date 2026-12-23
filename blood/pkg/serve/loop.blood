@@ -221,7 +221,7 @@ fn sync_listeners(mut r: Rt, p: plan.Plan, reports: std.sync.Channel<FromCore>) 
             report(reports, .BindFailed { core: r.index, generation: p.generation, addr: spec.key.addr, errno })
             continue
         }
-        if at == r.listeners.len() { r.listeners.push(Listener { key: spec.key, fd }) } else { r.listeners[at].fd = fd }
+        if at == r.listeners.len() { r.listeners.push(Listener { key: spec.key, fd, retry_at: 0 }) } else { r.listeners[at] = Listener { key: spec.key, fd, retry_at: 0 } }
     }
     failed
 }
@@ -231,9 +231,15 @@ fn accept(mut k: Core, li: u32) needs { sys.Os } {
     if li.to_u64() >= k.rt.listeners.len() { return }
     let l = k.rt.listeners[li.to_u64()]
     if l.fd < 0 || k.rt.draining || l.key.kind is .Quic { return }
+    if l.retry_at != 0 && l.retry_at <= k.rt.now_ns { k.rt.listeners[li.to_u64()].retry_at = 0 }
     let secure = l.key.kind is .Https
     for _n in 0..ACCEPT_BURST {
-        let a = try { sys.accept(l.fd)? } catch { _ => return }
+        let failed: Option<std.os.Errno> = .None
+        let a = try { sys.accept(l.fd)? } catch { e => { failed = .Some(e); sys.Accepted { fd: -1, peer: l.key.addr } } }
+        if failed is .Some(e) {
+            if !sys.would_block(e) { k.rt.accept_failed(li, e) }
+            return
+        }
         let info = exchange.ConnInfo {
             remote: a.peer, local_port: l.key.addr.port(), scheme: if secure { .Https } else { .Http }, proto: .H1, listener: l.key,
         }
@@ -255,6 +261,24 @@ fn accept(mut k: Core, li: u32) needs { sys.Os } {
         run_client(mut k, ci)
     }
     k.rt.wake(token(KIND_LISTENER, 0, li))
+}
+
+/// How long after a failure a listener is tried again.
+const ACCEPT_RETRY_NS: u64 = 100_000_000
+
+/// A connection could not be taken, and the listener does not report it again. Out of file
+/// descriptors, the core's idle connections to origins give theirs up and the listener's turn
+/// comes again at once.
+fn Rt.accept_failed(mut r: Rt, li: u32, e: std.os.Errno) needs { sys.Os } {
+    if sys.is_exhausted(e) && r.pools.shed(mut r.closing) {
+        r.close_listed()
+        r.wake(token(KIND_LISTENER, 0, li))
+        return
+    }
+    let at = li.to_u64()
+    if r.listeners[at].retry_at != 0 { return }
+    r.listeners[at].retry_at = r.now_ns + ACCEPT_RETRY_NS
+    r.timers.push(r.listeners[at].retry_at, token(KIND_LISTENER, 0, li))
 }
 
 /// Runs the handler a token names, with `f` raised on its slot.

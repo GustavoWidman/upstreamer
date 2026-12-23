@@ -1,0 +1,166 @@
+namespace serve
+
+priv const GET: str = "GET / HTTP/1.1\r\nHost: a\r\n\r\n"
+
+/// An answer that leaves its connection open.
+priv fn ok(body: str) -> str { "HTTP/1.1 200 OK\r\nContent-Length: ${body.len()}\r\n\r\n$body" }
+
+/// Tells the core that a dial to the first origin found no local port.
+priv fn World.no_port(mut w: World) -> bool { w.k.rt.pools.found_no_port(0, w.k.rt.now_ms()) }
+
+priv fn World.waiting(w: World) -> u64 {
+    let n: u64 = 0
+    for x in w.k.rt.jobs.items { if x is .Some(j) { if j.waiting { n += 1 } } }
+    n
+}
+
+/// Whether the core connects to an origin within a few turns.
+priv fn World.dials(mut w: World, listener: i32) -> i32 needs { sys.Os, std.sys.Clock } {
+    let until = std.perf.now_ns() + 30_000_000
+    while std.perf.now_ns() < until {
+        w.step()
+        let fd = try { sys.accept(listener)?.fd } catch { _ => -1 }
+        if fd >= 0 { return fd }
+    }
+    -1
+}
+
+test "without a local port a request gets the connection another gives back" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'proxy':'${url(o)}'}]")?
+        let a = w.client(GET)
+        let up = w.accepted(o)
+        assert w.until(mut up, "\r\n\r\n")
+        assert w.no_port()
+        let b = w.client(GET)
+        let c = w.client(GET)
+        assert w.dials(o) == -1
+        assert w.waiting() == 2
+        // The one that waited longest first.
+        for n in 1..3u64 {
+            up.got.clear()
+            w.send(mut up, ok("answer $n"))
+            assert w.until(mut up, "\r\n\r\n")
+            assert w.waiting() == 2 - n
+        }
+        w.send(mut up, ok("answer 3"))
+        assert w.until(mut a, "answer 1")
+        assert w.until(mut b, "answer 2")
+        assert w.until(mut c, "answer 3")
+        assert w.k.rt.ups.live == 1
+        for p in [a.fd, b.fd, c.fd, up.fd] { sys.close(p) }
+        assert w.until_quiet()
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "a request that waited for a connection in vain dials again" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'proxy':'${url(o)}'}]")?
+        let a = w.client(GET)
+        let up = w.accepted(o)
+        assert w.until(mut up, "\r\n\r\n")
+        assert w.no_port()
+        let b = w.client(GET)
+        assert w.dials(o) == -1
+        w.pass(upstream.NO_PORT_RETRY_MS + 1)
+        let second = w.accepted(o)
+        assert w.waiting() == 0
+        assert w.until(mut second, "\r\n\r\n")
+        w.send(mut second, ok("second"))
+        assert w.until(mut b, "second")
+        for p in [a.fd, b.fd, up.fd, second.fd] { sys.close(p) }
+        assert w.until_quiet()
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "a request waits for a connection no longer than a dial may take, or its client stays" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'proxy':{'to':'${url(o)}','timeouts':{'dial':'1s'}}}]")?
+        let a = w.client(GET)
+        let up = w.accepted(o)
+        assert w.until(mut up, "\r\n\r\n")
+        assert w.no_port()
+        let b = w.client(GET)
+        let c = w.client(GET)
+        assert w.dials(o) == -1
+        assert w.waiting() == 2
+        c.close()
+        for _i in 0..6 {
+            let _ = w.no_port()
+            w.pass(200)
+        }
+        assert w.until(mut b, "HTTP/1.1 504")
+        assert w.waiting() == 0
+        // Nobody waits any more: the connection goes to the pool.
+        w.send(mut up, ok("first"))
+        assert w.until(mut a, "first")
+        assert w.k.rt.ups.live == 1
+        for p in [a.fd, b.fd, up.fd] { sys.close(p) }
+        assert w.until_quiet()
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "a connection that its origin closes on the way to a waiting request is not used" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'proxy':'${url(o)}'}]")?
+        let a = w.client(GET)
+        let up = w.accepted(o)
+        assert w.until(mut up, "\r\n\r\n")
+        assert w.no_port()
+        let b = w.client(GET)
+        assert w.dials(o) == -1
+        w.send(mut up, ok("first"))
+        up.close()
+        assert w.until(mut a, "first")
+        w.pass(upstream.NO_PORT_RETRY_MS + 1)
+        w.pass(upstream.NO_PORT_RETRY_MS + 1)
+        let second = w.accepted(o)
+        assert w.until(mut second, "\r\n\r\n")
+        w.send(mut second, ok("second"))
+        assert w.until(mut b, "second")
+        for p in [a.fd, b.fd, second.fd] { sys.close(p) }
+        assert w.until_quiet()
+        assert w.waiting() == 0
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "a listener that could not accept is tried again, and idle connections make room" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'proxy':'${url(o)}'}]")?
+        let a = w.client(GET)
+        let up = w.accepted(o)
+        assert w.until(mut up, "\r\n\r\n")
+        w.send(mut up, ok("first"))
+        assert w.until(mut a, "first")
+        assert w.k.rt.ups.live == 1
+        let full = std.os.Errno { code: std.os.EMFILE }
+        w.k.rt.accept_failed(0, full)
+        assert w.k.rt.ups.live == 0
+        assert w.k.rt.listeners[0].retry_at == 0
+        // Nothing is left to close: later, and once however often it fails.
+        let armed = w.k.rt.timers.heap.len()
+        for _i in 0..10 { w.k.rt.accept_failed(0, full) }
+        assert w.k.rt.timers.heap.len() == armed + 1
+        w.pass(101)
+        assert w.k.rt.listeners[0].retry_at == 0
+        let b = w.client(GET)
+        let next = w.accepted(o)
+        for p in [a.fd, b.fd, up.fd, next.fd] { sys.close(p) }
+        assert w.until_quiet()
+        sys.close(o)
+        w.end()
+    }
+}

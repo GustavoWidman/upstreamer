@@ -172,6 +172,7 @@ fn Rt.open_job(mut r: Rt, ci: u32, info: exchange.ConnInfo) -> u32 {
     j.counted = false
     j.resolving = false
     j.unresolved = false
+    j.waiting = false
     j.head_only = false
     j.rewrite = .Raw
     j.stream = 0

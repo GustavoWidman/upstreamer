@@ -675,6 +675,15 @@ when the driver calls only with `out` sent. What a stream of HTTP/2 or HTTP/3 ha
 `j.made`. `Rt.free_job` gives the compressor of a body that did
 not end back.
 
+### A connection to an origin
+
+An attempt has one deadline, `j.deadline`, for the lookup of the name, every address it dials, the TLS
+handshake and the waits below. An address that takes no connection is followed by the next one. When a
+dial finds no free local port (`NO_PORT` of `Rt.dial`) and the core has connections to the origin,
+the job waits in the queue of the pools (`j.waiting`): the next connection given back is its own, in
+`UpPhase.Handed`, and after `NO_PORT_RETRY_MS` it dials again. A process out of file descriptors
+closes the core's idle connections to origins, for a dial as for an accept.
+
 `Rt.rng.next()` gives 32 bytes that no peer can guess, without a system call: seeds and keys of
 handshakes come from it.
 

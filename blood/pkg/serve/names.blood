@@ -70,20 +70,25 @@ fn Rt.jobs_answer(mut r: Rt, id: u64, addrs: [std.sys.SocketAddr]) {
     }
 }
 
+/// What `Rt.dial` answers in place of a descriptor.
+const DIAL_FAILED: i32 = -1
+const NO_PORT: i32 = -2
+
 /// Starts a connection to `addr`, whose socket reports under `t`. Out of file descriptors, the
-/// core's idle connections give theirs up. -1 when it failed at once.
+/// core's idle connections give theirs up. `DIAL_FAILED` when it failed at once, `NO_PORT` when
+/// that was for want of a local port.
 fn Rt.dial(mut r: Rt, addr: std.sys.SocketAddr, t: u64) -> i32 needs { sys.Os } {
-    let exhausted = false
-    let fd = try { sys.connect_tcp(addr)? } catch { e => { exhausted = sys.is_exhausted(e); -1 } }
-    if exhausted && r.pools.shed(mut r.closing) {
+    let errno = std.os.Errno { code: 0 }
+    let fd = try { sys.connect_tcp(addr)? } catch { e => { errno = e; DIAL_FAILED } }
+    if fd < 0 && sys.is_exhausted(errno) && r.pools.shed(mut r.closing) {
         r.close_listed()
-        fd = try { sys.connect_tcp(addr)? } catch { _ => -1 }
+        fd = try { sys.connect_tcp(addr)? } catch { e => { errno = e; DIAL_FAILED } }
     }
-    if fd < 0 { return -1 }
+    if fd < 0 { return if errno.code == std.os.EADDRNOTAVAIL { NO_PORT } else { DIAL_FAILED } }
     let ok = try { r.poll.add(fd, t)?; true } catch { _ => false }
     if !ok {
         sys.close(fd)
-        return -1
+        return DIAL_FAILED
     }
     fd
 }

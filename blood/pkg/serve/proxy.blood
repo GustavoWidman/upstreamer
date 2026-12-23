@@ -234,8 +234,8 @@ fn Job.uncount(mut j: Job, mut pools: upstream.Pools) {
 }
 
 /// Gives the job a connection to its attempt's origin: a pooled one that is still good, or a
-/// new one. True when one is attached or the origin's name is being looked up; false when the
-/// dial failed at once.
+/// new one. True when one is attached, or the job waits for the origin's name or for a connection
+/// of another request; false when the dial failed at once.
 fn proxy_connect(mut r: Rt, spec: plan.OriginSpec, mut j: Job, pooled: bool) -> bool needs { sys.Os } {
     j.resp.clear(200)
     j.resolving = false
@@ -252,16 +252,31 @@ fn proxy_connect(mut r: Rt, spec: plan.OriginSpec, mut j: Job, pooled: bool) -> 
             continue
         }
         u.job = j.id
-        u.reused = true
-        u.park = false
-        u.parser = h1.Parser.new()
-        u.await_head(r.now_ns, j.px)
-        u.s.send2(j.req_head, "")
+        proxy_reuse(r.now_ns, j, mut u)
         j.up = ui
         r.settle_up(ui, move u)
         return true
     }
     j.deadline = r.now_ns + ms(j.px.dial_timeout)
+    proxy_open(mut r, spec, mut j)
+}
+
+/// Sends the job's request on a connection that has carried others.
+fn proxy_reuse(now: u64, j: Job, mut u: Up) needs { sys.Os } {
+    u.reused = true
+    u.park = false
+    u.parser = h1.Parser.new()
+    u.await_head(now, j.px)
+    u.s.send2(j.req_head, "")
+}
+
+/// Makes a connection to the attempt's origin before `j.deadline`, or waits for what that
+/// takes. False when it failed at once.
+fn proxy_open(mut r: Rt, spec: plan.OriginSpec, mut j: Job) -> bool needs { sys.Os } {
+    if r.pools.held_back(j.slot, r.now_ms()) is .Some(until) {
+        proxy_wait(mut r, mut j, until)
+        return true
+    }
     j.addrs.clear()
     j.next_addr = 0
     match spec.addr {
@@ -279,9 +294,44 @@ fn proxy_connect(mut r: Rt, spec: plan.OriginSpec, mut j: Job, pooled: bool) -> 
     proxy_dial(mut r, mut j)
 }
 
+/// Queues the job for the next connection to its origin that is given back, and dials again at
+/// `until_ms` when none was.
+fn proxy_wait(mut r: Rt, mut j: Job, until_ms: u64) {
+    let t = token(KIND_JOB, r.jobs.gens[j.id.to_u64()], j.id)
+    if !j.waiting { r.pools.wait(j.slot, t) }
+    j.waiting = true
+    j.up = NONE
+    j.wait_until = std.num.min(until_ms * 1_000_000, j.deadline)
+    r.timers.push(j.wait_until, t)
+}
+
+/// Takes the job out of the queue it waits in.
+fn proxy_unwait(mut r: Rt, mut j: Job) {
+    if !j.waiting { return }
+    j.waiting = false
+    let _ = r.pools.unwait(j.slot, token(KIND_JOB, r.jobs.gens[j.id.to_u64()], j.id))
+}
+
+/// A connection for the job's origin was given back to the pools, which chose job `t`: it gets
+/// it at its next turn. False when the job is gone.
+fn proxy_hand(mut r: Rt, t: u64, ui: u32, mut u: Up) -> bool {
+    let ji = token_index(t)
+    if !r.jobs.is_current(ji, token_gen(t)) { return false }
+    let j = match r.jobs.take(ji) { .Some(j) => j, .None => return false }
+    j.waiting = false
+    j.up = ui
+    r.jobs.put(ji, move j)
+    u.job = ji
+    u.phase = .Handed
+    r.wake(t)
+    true
+}
+
 /// Dials the next of the attempt's addresses that does not fail at once. False when none is
-/// left.
+/// left. When it was a local port that was missing, the job waits for a connection of another
+/// request, if there are any.
 fn proxy_dial(mut r: Rt, mut j: Job) -> bool needs { sys.Os } {
+    let no_port = false
     while j.next_addr < j.addrs.len() {
         let addr = j.addrs[j.next_addr]
         j.next_addr += 1
@@ -289,7 +339,8 @@ fn proxy_dial(mut r: Rt, mut j: Job) -> bool needs { sys.Os } {
         let fd = r.dial(addr, token(KIND_UP, r.ups.gens[ui.to_u64()], ui))
         if fd < 0 {
             r.ups.release(ui)
-            r.pools.refused(j.slot, addr)
+            no_port = fd == NO_PORT
+            if !no_port { r.pools.refused(j.slot, addr) }
             continue
         }
         let u = Up.new(fd, j.slot)
@@ -304,7 +355,9 @@ fn proxy_dial(mut r: Rt, mut j: Job) -> bool needs { sys.Os } {
         r.settle_up(ui, move u)
         return true
     }
-    false
+    if !no_port || !r.pools.found_no_port(j.slot, r.now_ms()) { return false }
+    proxy_wait(mut r, mut j, r.now_ms() + upstream.NO_PORT_RETRY_MS)
+    true
 }
 
 /// The request is on its way: sets when its response head is due and when the client starts
@@ -332,7 +385,7 @@ fn Rt.settle_up(mut r: Rt, ui: u32, move u: Up) needs { sys.Os } {
         // Rounded up, with the age of the turn's clock: an idle connection is kept at least its timeout.
         match r.pools.checkin(u.slot, token(KIND_UP, r.ups.gens[at], ui), (r.now_ns + 1_999_999) / 1_000_000) {
             .Kept => {},
-            .Handed { .. } => { u.s.dead = true },
+            .Handed { job } => { if !proxy_hand(mut r, job, ui, mut u) { u.s.dead = true } },
             .Close => { u.s.dead = true },
         }
     }
@@ -397,10 +450,20 @@ fn attempt_failed(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up, f
     answer_error(mut r, mut g, mut c, mut j, failure.status())
 }
 
-/// A job that waits for its origin's name: dials once its addresses are there.
+/// A job without a connection: one that waits for its origin's name dials once its addresses are
+/// there, and one that waits for a connection given back dials again after a while.
 fn proxy_resolved(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
     let f: upstream.Failure = if j.deadline <= r.now_ns {
         .DialTimeout
+    } else if j.waiting {
+        if r.now_ns < j.wait_until { return }
+        if r.pools.held_back(j.slot, r.now_ms()) is .Some(until) {
+            proxy_wait(mut r, mut j, until)
+            return
+        }
+        proxy_unwait(mut r, mut j)
+        if proxy_open(mut r, g.plan.origins[(j.x.origin ?? 0).to_u64()], mut j) { return }
+        .Dial
     } else if j.addrs.len() > 0 {
         j.resolving = false
         if proxy_dial(mut r, mut j) { return }
@@ -411,6 +474,7 @@ fn proxy_resolved(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.
         return
     }
     j.resolving = false
+    proxy_unwait(mut r, mut j)
     if proxy_settle(mut r, mut g, mut j, .Failed(f)) {
         proxy_attempt(mut r, mut g, mut c, mut j)
         return
@@ -421,6 +485,19 @@ fn proxy_resolved(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.
 /// Moves a proxied exchange on, with its connection in hand.
 fn proxy_pump(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {
     let now = r.now_ns
+    if u.phase is .Handed {
+        // As with any idle connection, the origin may have closed it meanwhile.
+        if !sys.is_reusable(u.s.fd) {
+            u.s.dead = true
+            u.job = NONE
+            j.up = NONE
+            if !proxy_open(mut r, g.plan.origins[(j.x.origin ?? 0).to_u64()], mut j) {
+                attempt_failed(mut r, mut g, mut c, mut j, mut u, .Dial)
+            }
+            return
+        }
+        proxy_reuse(now, j, mut u)
+    }
     if u.phase is .Connecting {
         if u.deadline != 0 && u.deadline <= now {
             r.pools.refused(j.slot, j.addrs[j.next_addr - 1])
@@ -546,7 +623,7 @@ fn pump_head(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up) needs 
             if parsed is .Head(h) {
                 u.s.rx.consume(h.len)
                 if j.resp.status < 200 && j.resp.status != 101 {
-                    if j.resp.status == 103 && j.px.early_hints { client_hint(mut r, mut g, mut c, mut j) }
+                    if j.resp.status == 103 && j.px.early_hints && !j.in_error { client_hint(mut r, mut g, mut c, mut j) }
                     j.resp.clear(200)
                     continue
                 }
@@ -849,6 +926,10 @@ fn proxy_abandon(mut r: Rt, mut g: Gen, mut j: Job) needs { sys.Os } {
         j.up = NONE
         if !j.head_sent { let _ = proxy_settle(mut r, mut g, mut j, .Failed(.ClientGone)) }
     }
+    if j.waiting {
+        proxy_unwait(mut r, mut j)
+        let _ = proxy_settle(mut r, mut g, mut j, .Failed(.ClientGone))
+    }
     j.uncount(mut r.pools)
     j.resolving = false
 }
@@ -858,7 +939,7 @@ fn proxy_abandon(mut r: Rt, mut g: Gen, mut j: Job) needs { sys.Os } {
 /// that its driver sends what its response holds. Every driver calls it when the job's token
 /// runs, and when the client can take more of the response.
 fn proxy_run(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) -> bool needs { sys.Os } {
-    if j.resolving { proxy_resolved(mut r, mut g, mut c, mut j) }
+    if j.resolving || j.waiting { proxy_resolved(mut r, mut g, mut c, mut j) }
     // An attempt that fails here moves the job to another connection, which is pumped next.
     while j.up != NONE && !j.done {
         let ui = j.up
@@ -868,5 +949,5 @@ fn proxy_run(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) -> bool needs { s
         r.settle_up(ui, move u)
         if j.up == ui { return true }
     }
-    j.resolving
+    j.resolving || j.waiting
 }

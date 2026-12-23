@@ -167,6 +167,10 @@ struct Job {
     lookup: u64,
     /// The lookup answered that the name has no address.
     unresolved: bool,
+    /// No local port is free for another connection to the origin: the job is in the pools' queue
+    /// for one that is given back, until it dials again at `wait_until` (monotonic nanoseconds).
+    waiting: bool,
+    wait_until: u64,
     /// The addresses the attempt may dial; those before `next_addr` were tried.
     addrs: Vec<std.sys.SocketAddr>,
     next_addr: u64,
@@ -193,7 +197,7 @@ fn Job.new(info: exchange.ConnInfo) -> Job {
         encoded: false, coder: .None, made: std.bytes.Bytes.new(), made_at: 0, in_error: false, from_files: false, sent: 0, done: false, id: NONE, deadline: 0,
         up: NONE, px: Px { to: .Origin(plan.NONE), dial_timeout: 0, header_timeout: .None, tunnel_idle: .None, early_hints: false },
         attempts: upstream.Attempts.new(), req_head: std.bytes.Bytes.new(), req_framing: .None, resp_framing: .None, hash: .None,
-        slot: NONE, counted: false, body_read: false, req_done: false, resolving: false, lookup: 0, unresolved: false,
+        slot: NONE, counted: false, body_read: false, req_done: false, resolving: false, lookup: 0, unresolved: false, waiting: false, wait_until: 0,
         addrs: [], next_addr: 0,
         client_gone: false, head_only: false, rewrite: .Raw, stream: 0, idle: 0, hints: 0, obs: JobObs.new(),
     }
@@ -211,6 +215,8 @@ enum UpPhase {
     Body,
     /// In the pool: no job.
     Idle,
+    /// Given back by one request and handed to one that waited, which has not used it yet.
+    Handed,
     /// Bytes pass both ways after a 101.
     Tunnel,
 }
@@ -276,6 +282,8 @@ struct Listener {
     key: plan.ListenerKey,
     /// -1 once the plan dropped the listener; the slot is used again for the same key.
     fd: i32,
+    /// When to accept again after a failure, 0 without one. Monotonic nanoseconds.
+    retry_at: u64,
 }
 
 /// Everything of a core but its generations: what a handler may change while it reads a plan.
