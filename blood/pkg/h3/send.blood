@@ -186,6 +186,7 @@ pub fn Engine.send_body(mut e: Engine, stream: u64, d: [u8], end: bool) -> u64 {
     if d.len() > 0 {
         let n = min(e.room_at(i), d.len())
         if n > 0 {
+            make_room(mut e.streams[i].out, mut e.streams[i].out_at, DATA_HEAD + n)
             if left is .Some(l) { e.streams[i].state.left = .Some(l - n) }
             else {
                 put_varint(mut e.streams[i].out, DATA)
@@ -213,6 +214,7 @@ pub fn Engine.begin_data(mut e: Engine, stream: u64) -> u64 {
     let left = e.streams[i].state.left
     if left is .Some(l) { n = min(n, l) }
     if n == 0 { return 0 }
+    make_room(mut e.streams[i].out, mut e.streams[i].out_at, DATA_HEAD + n)
     e.out.clear()
     std.mem.swap(mut e.out, mut e.streams[i].out)
     e.out.reserve(DATA_HEAD + n)

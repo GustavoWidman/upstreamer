@@ -302,12 +302,7 @@ priv fn Engine.take_data(mut e: Engine, i: u64, d: [u8]) -> bool {
         }
         e.streams[i].state.remaining = .Some(left - d.len())
     }
-    let from = e.streams[i].body_at
-    if from >= BODY_MOVE && from >= e.streams[i].body.len() / 2 {
-        // No more is moved than was read since the last time.
-        e.streams[i].body.consume(from)
-        e.streams[i].body_at = 0
-    }
+    make_room(mut e.streams[i].body, mut e.streams[i].body_at, d.len())
     e.streams[i].body.push_bytes(d)
     if !e.streams[i].state.is_announced { e.announce(i) }
     e.announce_body(i)

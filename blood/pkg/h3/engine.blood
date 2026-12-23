@@ -28,17 +28,16 @@
 namespace h3
 
 /// Unread request body at which a stream is read no further.
-const BODY_HIGH: u64 = 65_536
-/// Unwritten output at which a stream has no room.
-const OUT_HIGH: u64 = 65_536
+const BODY_HIGH: u64 = 32_704
+/// Unwritten output at which a stream has no room. With a frame's header it stays below half of
+/// `STREAM_KEEP`, which `make_room` relies on.
+const OUT_HIGH: u64 = 32_704
 /// The most one read asks for.
-const READ_MAX: u64 = 65_536
+const READ_MAX: u64 = 32_704
 /// Capacity that the buffers of field section decoding keep between sections.
-priv const SCRATCH_KEEP: u64 = 4096
+priv const SCRATCH_KEEP: u64 = 16_384
 /// Capacity that a stream's buffers and head keep for the next stream.
-priv const STREAM_KEEP: u64 = 32_768
-/// Read bytes of a body buffer worth moving the rest for.
-priv const BODY_MOVE: u64 = 16_384
+priv const STREAM_KEEP: u64 = 65_536
 
 /// Unidirectional stream types (RFC 9114 section 6.2, RFC 9204 section 4.2).
 const CONTROL_STREAM: u64 = 0x00
@@ -223,6 +222,16 @@ fn Stream.drop_body(mut s: Stream) {
 /// Empties a buffer, and lets go of it when it has grown past `keep`.
 priv fn empty(mut b: std.bytes.Bytes, keep: u64) {
     if b.cap() > keep { b = std.bytes.Bytes.new() } else { b.clear() }
+}
+
+/// Makes `n` more bytes fit in a buffer whose bytes before `at` are used up. They go first, when
+/// there are as many of them as there are to move, so a buffer of which no more than half of
+/// `STREAM_KEEP` is in use at a time never grows past `STREAM_KEEP`.
+fn make_room(mut b: std.bytes.Bytes, mut at: u64, n: u64) {
+    if at > 0 && b.len() + n > b.cap() && at >= b.len() - at {
+        b.consume(at)
+        at = 0
+    }
 }
 
 /// A request stream in progress, and its place in `Engine.streams`.
