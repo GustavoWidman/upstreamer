@@ -29,7 +29,8 @@ pub struct StepRef {
     error: u16,
     /// Blocks entered below the first one.
     depth: u16,
-    /// The step taken in each block, `depth + 1` of them.
+    /// The step taken in each block, `depth + 1` of them. As long as `MAX_NESTING` + 1: an array's
+    /// length must be a literal.
     path: [u16; 13],
 }
 
