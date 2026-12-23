@@ -1,0 +1,26 @@
+namespace upstreamer.control
+
+/// Tells the service manager named in `NOTIFY_SOCKET` how the process is. Without one, or when
+/// its socket cannot be used, nothing is sent.
+struct Notifier { to: Option<sys.Notifier> }
+
+fn Notifier.open(name: Option<str>) -> Notifier needs { sys.Os } {
+    let .Some(name) = name else { return Notifier { to: .None } }
+    try { Notifier { to: .Some(sys.Notifier.open(std.bytes.of_str(name))?) } } catch { e => {
+        observe.log.warn("NOTIFY_SOCKET: ${upstreamer.os_error(e.code)}")
+        Notifier { to: .None }
+    } }
+}
+
+/// Sends newline-separated `KEY=value` assignments.
+fn Notifier.notify(n: Notifier, state: str) needs { sys.Os } {
+    if n.to is .Some(to) {
+        try { to.notify(std.bytes.of_str(state))? } catch { e => {
+            observe.log.warn("sd_notify: ${upstreamer.os_error(e.code)}")
+        } }
+    }
+}
+
+fn Notifier.close(move n: Notifier) needs { sys.Os } {
+    if move n.to is .Some(to) { to.close() }
+}

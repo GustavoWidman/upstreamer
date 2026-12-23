@@ -8,10 +8,8 @@ priv const INVALID: u8 = 1
 priv const USAGE: u8 = 2
 priv const FAILURE: u8 = 3
 
-pub bundle System = { sys.Os, std.sys.Stdio, std.sys.Env, std.sys.Fs }
-
 pub fn main() -> u8 {
-    provide { sys.Os, std.sys.Host } {
+    provide { sys.Os, std.tasks.PoolTasks, std.sys.Host, Disk } {
         let args = std.os.args()
         let command = try { cli.parse(args)? } catch { cli.Misuse { why } => {
             std.sys.Stdio.eprintln("upstreamer: $why\n${cli.USAGE}")
@@ -22,7 +20,15 @@ pub fn main() -> u8 {
             .Example(name) => example(name)
             .Convert(path) => convert(path)
             .Reload(path) => ask_to_reload(path)
-            .Run(_) | .Check { .. } | .Fragment(_) => FAILURE
+            .Run(r) => run(r)
+            .Check { path, expect } => {
+                let ports: Option<plan.ExpectedPorts> = match move expect {
+                    .Some(p) => .Some(plan.ExpectedPorts { tcp: p.tcp.clone(), udp: p.udp.clone() }),
+                    .None => .None,
+                }
+                check(.Config { path, expect: move ports })
+            }
+            .Fragment(path) => check(.Fragment(absolute(path)))
         }
     }
 }
@@ -33,6 +39,35 @@ priv fn say(text: str) needs { std.sys.Stdio } {
 }
 
 priv fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+priv fn run(r: cli.Run) -> u8 needs { sys.Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    try {
+        control.run(r)?
+        OK
+    } catch {
+        control.Failure.Config(text) => { complain(text); INVALID }
+        control.Failure.Runtime(text) => { complain("upstreamer: $text"); FAILURE }
+    }
+}
+
+priv fn check(input: plan.CheckInput) -> u8 needs { std.sys.Stdio, plan.Files } {
+    try {
+        let report = plan.check(input)?
+        for w in report.warnings { complain(w.text()) }
+        say("${report.summary()}\n")
+        OK
+    } catch { plan.Invalid { diagnostics } => {
+        for d in diagnostics { complain(d.text()) }
+        INVALID
+    } }
+}
+
+/// `path` from the root, when the working directory is known.
+priv fn absolute(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") { return path.clone() }
+    let here = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => { return path.clone() } }
+    "$here/$path"
+}
 
 priv fn example(name: Option<str>) -> u8 needs { std.sys.Stdio } {
     let all = examples.all()

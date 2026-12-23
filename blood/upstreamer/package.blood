@@ -5,6 +5,10 @@ Package {
     ffi: Ffi {}
     deps: [
         Dep { name: "config" }
+        Dep { name: "limit" }
+        Dep { name: "observe" }
+        Dep { name: "plan" }
+        Dep { name: "serve" }
         Dep { name: "sys" }
     ]
 }

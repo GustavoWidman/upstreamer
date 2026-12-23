@@ -1,0 +1,395 @@
+namespace upstreamer.control
+
+// The control loop: start, reload, stop, and what the service manager hears of them.
+//
+// systemd: `Type=notify-reload`. `READY=1` goes out once every core accepts. A reload sends
+// `RELOADING=1` with `MONOTONIC_USEC`, compiles, hands every core the new generation, waits until
+// each routes by it, and sends `READY=1`. SIGTERM and SIGINT drain, and a second one cuts what is
+// left.
+//
+// A reload is asked for by SIGHUP or by a client of the reload socket, who is told what came of
+// it after the `READY=1` that ends the reload: systemd reads its notifications before it sees
+// the client exit, and so knows the reload is over.
+//
+// A reload never makes things worse: a config that cannot be read or compiled keeps the running
+// generation. A failed attempt uses up its generation number.
+
+/// Why the process could not start.
+pub enum Failure {
+    /// Diagnostics, one per line.
+    Config(str),
+    /// Something at run time: a port, a file, a thread.
+    Runtime(str),
+}
+
+/// The tokens of the control loop's poller.
+priv const SIGNALS: u64 = 0
+priv const ASKERS: u64 = 1
+
+/// The most cores a process runs. The control loop needs a thread of the same group of 64.
+priv const MAX_CORES: u64 = 63
+
+/// What the cores and the control loop share: one inbox per core and the channel they report on.
+priv linear struct Group {
+    inboxes: Vec<serve.Mailbox>,
+    reports: std.sync.Channel<serve.FromCore>,
+    /// The error number of a core that could not start for another reason than a listener.
+    fault: std.sync.Atomic<i32>,
+}
+
+priv fn Group.new(cores: u64) -> Group {
+    let inboxes: Vec<serve.Mailbox> = Vec.new_linear()
+    for _i in 0..cores { inboxes.push_linear(serve.Mailbox.new()) }
+    Group { inboxes: move inboxes, reports: std.sync.Channel.unbounded(), fault: std.sync.Atomic.new(0) }
+}
+
+priv fn Group.close(move g: Group) {
+    let Group { inboxes, reports, .. } = move g
+    Vec.drain_with(move inboxes) { move b => serve.Mailbox.close(move b) }
+    std.sync.Channel.release(move reports)
+}
+
+/// Serves the config at `r.config` until SIGTERM or SIGINT.
+pub fn run(r: upstreamer.cli.Run) needs { sys.Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure } {
+    sys.ignore_sigpipe()
+    let run = Loop.open(r)?
+    let first = try { provide { upstreamer.Disk } { plan.load(r.config, 1)? } } catch { plan.Invalid { diagnostics } => {
+        run.close()
+        fail Failure.Config(std.text.join([d.text() for d in diagnostics], "\n"))
+    } }
+    for w in first.warnings { observe.log.warn(w.text()) }
+    let cpus = cpus_for(if r.workers.is_some() { r.workers } else { first.plan.workers })
+    let cores = cpus.len()
+    let group = Group.new(cores)
+    // A blocked task gives its slot to a further thread, and keeps its own when it goes on. So
+    // once every core and the control loop have slept here, each has a thread for good.
+    let alive = std.sync.Atomic.new(0u64)
+    let desk = std.sync.Mutex.new(Desk { run: move run, first: .Some(move first.plan) })
+    let ended = std.tasks.run_workers(cores + 1, |i: u64| -> Option<Failure> {
+        gather(alive, cores + 1)
+        if i > 0 {
+            group.core(i - 1, cpus[i - 1])
+            return .None
+        }
+        lead(desk, r.config, group)
+    })
+    let Desk { run, .. } = std.sync.Mutex.into_inner(move desk)
+    Group.close(move group)
+    run.close()
+    if (ended.swap_remove(0) ?? .None) is .Some(e) { fail e }
+}
+
+/// The life of one core. A core that ends without having served says so itself: `serve.run`
+/// reports `Drained` only for one that did.
+priv fn Group.core(g: Group, index: u64, cpu: u32) needs { sys.Os, std.sys.Clock } {
+    try { sys.pin(cpu)? } catch { e => {
+        observe.log.warn("core $index: cannot pin to cpu $cpu: ${upstreamer.os_error(e.code)}")
+    } }
+    let code = serve.run(index.to_u16(), g.inboxes[index], g.reports)
+    if code != 0 {
+        g.fault.store(code, .Release)
+        let _ = g.reports.send(.Drained { core: index.to_u16() })
+    }
+}
+
+/// What the control loop's thread takes with it: the captures of a group can only be read.
+priv struct Desk { run: Loop, first: Option<plan.Plan> }
+
+priv fn lead(desk: std.sync.Mutex<Desk>, path: str, g: Group) -> Option<Failure> needs { sys.Os, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    desk.with { mut d =>
+        match std.mem.replace(mut d.first, .None) {
+            .Some(first) => try {
+                d.run.serve(path, move first, g)?
+                Option<Failure>.None
+            } catch { e => .Some(e) }
+            .None => .None
+        }
+    }
+}
+
+/// Waits until `all` threads are here.
+priv fn gather(alive: std.sync.Atomic<u64>, all: u64) needs { std.sys.Clock } {
+    let _ = alive.fetch_add(1, .AcqRel)
+    std.sys.Clock.sleep(std.time.millis(1))
+    while alive.load(.Acquire) < all { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+/// One CPU per core: the ones the process may run on, or `workers` of them, again from the
+/// first when there are more workers than CPUs.
+priv fn cpus_for(workers: Option<u16>) -> Vec<u32> needs { sys.Os } {
+    let allowed = sys.allowed_cpus()
+    let wanted = match workers { .Some(n) => n.to_u64(), .None => allowed.len() }
+    [allowed[i % allowed.len()] for i in 0..std.num.clamp(wanted, 1, MAX_CORES)]
+}
+
+/// What the control loop owns: its poller, the signals, the reload socket and the way to the
+/// service manager.
+priv struct Loop {
+    poller: sys.Poller,
+    /// The descriptor signals arrive on.
+    signals: i32,
+    socket: Option<upstreamer.reload.Listener>,
+    notifier: Notifier,
+    /// A SIGHUP was taken that no reload has answered.
+    hangup: bool,
+}
+
+priv fn Loop.open(r: upstreamer.cli.Run) -> Loop needs { sys.Os, std.sys.Env } fails { Failure } {
+    try {
+        let poller = sys.Poller.open()?
+        let signals = sys.open_signals()?
+        poller.add_reader(signals, SIGNALS)?
+        let socket: Option<upstreamer.reload.Listener> = .None
+        if r.reload_socket is .Some(path) {
+            let l = try { upstreamer.reload.Listener.open(path)? } catch { e => fail Failure.Runtime("reload socket $path: ${e.message()}") }
+            l.watch(poller, ASKERS)?
+            socket = .Some(move l)
+        }
+        let notifier = Notifier.open(std.sys.Env.var("NOTIFY_SOCKET"))
+        Loop { poller, signals, socket, notifier, hangup: false }
+    } catch {
+        std.os.Errno { code } => fail Failure.Runtime(upstreamer.os_error(code)),
+        _ => ?,
+    }
+}
+
+/// What ends a wait of the control loop.
+priv enum Turn { Reload(Option<upstreamer.reload.Asker>), Stop }
+
+priv fn Loop.close(move l: Loop) needs { sys.Os } {
+    let Loop { poller, signals, socket, notifier, .. } = move l
+    if move socket is .Some(s) { s.close() }
+    notifier.close()
+    sys.close(signals)
+    sys.Poller.close(move poller)
+}
+
+/// Starts the cores on `first` and answers signals and clients until the process is to stop. The
+/// cores have ended when this returns.
+priv fn Loop.serve(mut l: Loop, path: str, move first: plan.Plan, g: Group) needs { sys.Os, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Failure } {
+    let cores = g.inboxes.len()
+    let generation: u64 = 1
+    let live = Live.new(move first)
+    live.report()
+    g.install(live)
+    let started = g.settle()
+    if started.gone.contains(true) {
+        let text = match started.failed.get_view(0) {
+            .Some(b) => b.text(),
+            .None => upstreamer.os_error(g.fault.load(.Acquire)),
+        }
+        g.stop(started.gone)
+        live.release()
+        fail Failure.Runtime(text)
+    }
+    observe.log.info("serving generation $generation on $cores cores, ${live.plan.listeners.len()} listeners")
+    l.notifier.notify("READY=1\nSTATUS=${live.status()}")
+    while true {
+        match l.next() {
+            .Stop => { break }
+            .Reload(asker) => {
+                generation = generation + 1
+                let outcome = l.reload(path, generation, mut live, g)
+                if move asker is .Some(a) { a.answer(outcome) }
+            }
+        }
+    }
+    l.stop(live.plan.server.shutdown, g)
+    live.release()
+}
+
+/// Waits for a reason to reload or to stop.
+priv fn Loop.next(mut l: Loop) -> Turn needs { sys.Os } {
+    while true {
+        while sys.next_signal(l.signals) is .Some(signal) {
+            if !(signal is .Hangup) { return .Stop }
+            // Hang-ups that arrived together are one reload.
+            l.hangup = true
+        }
+        if l.hangup {
+            l.hangup = false
+            return .Reload(.None)
+        }
+        let wait: i32 = -1
+        if std.mem.replace(mut l.socket, .None) is .Some(s) {
+            let asked = s.turn(l.poller, ASKERS)
+            if s.deadline() is .Some(at) { wait = millis_until(at) }
+            l.socket = .Some(move s)
+            if move asked is .Some(asker) { return .Reload(.Some(move asker)) }
+        }
+        let _ = l.poller.wait(wait) ?? 0
+    }
+    .Stop
+}
+
+priv fn millis_until(at: u64) -> i32 {
+    let now = std.perf.now_ns()
+    if at <= now { 0 } else { std.num.min((at - now) / 1_000_000 + 1, 60_000).to_i32() }
+}
+
+/// Reads the config again and hands it to the cores. `Kept` says why nothing changed.
+priv fn Loop.reload(l: Loop, path: str, generation: u64, mut live: Live, g: Group) -> upstreamer.reload.Outcome needs { sys.Os, std.sys.Fs, std.sys.Random } {
+    l.notifier.notify("RELOADING=1\nMONOTONIC_USEC=${sys.monotonic_ns() / 1000}")
+    let loaded = try { provide { upstreamer.Disk } { plan.load(path, generation)? } } catch { plan.Invalid { diagnostics } => {
+        live.hub.reloaded(false)
+        for d in diagnostics { observe.log.error("reload rejected: ${d.text()}") }
+        let why = "still serving generation ${live.plan.generation}: ${first_error(diagnostics).replace("\n", " ")}"
+        l.notifier.notify("READY=1\nSTATUS=reload failed, $why")
+        return .Kept(why)
+    } }
+    let plan.Loaded { plan: next, warnings } = move loaded
+    for w in warnings { observe.log.warn(w.text()) }
+    let workers = live.plan.workers
+    live.adopt(move next)
+    live.report()
+    g.install(live)
+    let settled = g.settle()
+    for b in settled.failed { observe.log.error(b.text()) }
+    if live.plan.workers != workers { observe.log.warn("a changed worker count applies at the next restart") }
+    live.hub.serving(generation)
+    live.hub.reloaded(true)
+    observe.log.info("serving generation $generation")
+    let status = live.status()
+    if settled.failed.get_view(0) is .Some(b) { status.push("; ${b.text()}") }
+    if live.unopened.get_view(0) is .Some(f) {
+        status.push("; cannot open access log ${f.path}: ${upstreamer.os_error(f.errno)}")
+    }
+    l.notifier.notify("READY=1\nSTATUS=$status")
+    .Done(status)
+}
+
+priv fn first_error(diagnostics: [plan.Diagnostic]) -> str {
+    for d in diagnostics { if d.severity is .Error { return d.text() } }
+    if diagnostics.len() > 0 { diagnostics[0].text() } else { "" }
+}
+
+/// Drains every core for at most `grace` milliseconds. Another signal to stop cuts what is left.
+priv fn Loop.stop(mut l: Loop, grace: u64, g: Group) needs { sys.Os } {
+    l.notifier.notify("STOPPING=1")
+    observe.log.info("draining, at most $grace ms")
+    let deadline_ns = serve.now_ns() + grace * 1_000_000
+    for i in 0..g.inboxes.len() { g.inboxes[i].drain(deadline_ns) }
+    let left = g.inboxes.len()
+    let cut = false
+    while left > 0 {
+        if g.reports.recv_timeout(20_000_000) is .Ok(report) {
+            if report is .Drained { .. } { left = left - 1 }
+        }
+        while sys.next_signal(l.signals) is .Some(signal) {
+            if signal is .Hangup || cut { continue }
+            cut = true
+            for i in 0..g.inboxes.len() { g.inboxes[i].stop() }
+        }
+    }
+}
+
+/// The generation that serves and what the cores share under it. A reload carries the limit tables
+/// over for every limit that stays as it is, opens the log files anew, and counts on in the hub.
+priv linear struct Live {
+    plan: plan.Plan,
+    limits: limit.Tables,
+    files: observe.Files,
+    hub: observe.Hub,
+    /// The log files of this generation that could not be opened.
+    unopened: Vec<observe.OpenFailure>,
+}
+
+priv fn Live.new(move p: plan.Plan) -> Live needs { sys.Os, std.sys.Clock, std.sys.Random } {
+    let none = limit.Tables.empty()
+    let limits = limit.Tables.next(none, p.limits, serve.now_ns(), seed())
+    limit.Tables.release(move none)
+    let unopened: Vec<observe.OpenFailure> = []
+    let files = observe.Files.open(p.access_logs, mut unopened)
+    let hub = observe.Hub.new(upstreamer.VERSION, (std.time.wall_ns() / 1000).to_u64())
+    hub.serving(p.generation)
+    Live { plan: move p, limits: move limits, files: move files, hub: move hub, unopened: move unopened }
+}
+
+priv fn Live.adopt(mut l: Live, move next: plan.Plan) needs { sys.Os, std.sys.Random } {
+    let limits = limit.Tables.next(l.limits, next.limits, serve.now_ns(), seed())
+    limit.Tables.release(std.mem.replace(mut l.limits, move limits))
+    l.unopened.clear()
+    let files = observe.Files.open(next.access_logs, mut l.unopened)
+    observe.Files.release(std.mem.replace(mut l.files, move files))
+    l.plan = move next
+}
+
+/// Warns of what the generation serves without.
+priv fn Live.report(l: Live) needs { sys.Os } {
+    for f in l.unopened {
+        observe.log.warn("access log ${f.path}: ${upstreamer.os_error(f.errno)}; its lines are dropped until a reload opens it")
+    }
+}
+
+priv fn Live.release(move l: Live) needs { sys.Os } {
+    let Live { limits, files, hub, .. } = move l
+    limit.Tables.release(move limits)
+    observe.Files.release(move files)
+    observe.Hub.release(move hub)
+}
+
+/// One core's share of the generation.
+priv fn Live.share(l: Live) -> serve.Generation {
+    serve.Generation.new(l.plan.clone()).with_limits(l.limits.share())
+}
+
+priv fn Live.status(l: Live) -> str { "serving generation ${l.plan.generation}" }
+
+/// A number no client can guess. Without the system's random source, the clock stands in.
+priv fn seed() -> u64 needs { std.sys.Random } {
+    let n: u64 = 0
+    try {
+        for b in std.sys.Random.bytes(8)? { n = (n << 8) | b.to_u64() }
+        n
+    } catch { std.os.Errno { .. } => std.perf.now_ns() }
+}
+
+/// A listener that could not be bound, and why.
+priv struct Unbound { addr: std.sys.SocketAddr, errno: i32 }
+
+priv fn Unbound.text(b: Unbound) -> str { "cannot bind ${b.addr}: ${upstreamer.os_error(b.errno)}" }
+
+/// How an install went: the listeners that could not be bound, each address once, and the cores
+/// that ended because of it.
+priv struct Settled { failed: Vec<Unbound>, gone: Vec<bool> }
+
+/// Hands every core its own generation.
+priv fn Group.install(g: Group, live: Live) needs { sys.Os } {
+    for i in 0..g.inboxes.len() { g.inboxes[i].install(live.share()) }
+}
+
+/// Waits until every core routes by the generation handed out last, or has ended.
+priv fn Group.settle(g: Group) -> Settled {
+    let done = Settled { failed: [], gone: Vec.filled(g.inboxes.len(), false) }
+    let ready: u64 = 0
+    while ready < g.inboxes.len() {
+        let report = g.reports.recv() catch { std.sync.ChannelClosed => { break } }
+        match report {
+            .Listening { .. } | .Adopted { .. } => { ready = ready + 1 }
+            .BindFailed { addr, errno, .. } => {
+                let known = false
+                for b in done.failed { if b.addr == addr { known = true } }
+                if !known { done.failed.push(Unbound { addr, errno }) }
+            }
+            .Drained { core } => {
+                done.gone[core.to_u64()] = true
+                ready = ready + 1
+            }
+        }
+    }
+    done
+}
+
+/// Cuts the cores that did not end by themselves and waits until they have.
+priv fn Group.stop(g: Group, gone: Vec<bool>) needs { sys.Os } {
+    let left: u64 = 0
+    for i in 0..g.inboxes.len() {
+        if gone[i] { continue }
+        g.inboxes[i].stop()
+        left = left + 1
+    }
+    while left > 0 {
+        let report = g.reports.recv() catch { std.sync.ChannelClosed => { return } }
+        if report is .Drained { .. } { left = left - 1 }
+    }
+}
