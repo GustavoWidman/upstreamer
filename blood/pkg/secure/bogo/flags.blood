@@ -1,0 +1,203 @@
+/// The command line of the shim: what the runner's flags ask of one connection.
+namespace bogo_shim
+
+/// What one connection must do and what must hold of it.
+struct Want {
+    host: str
+    alpn: Vec<u8>
+    verify_fail: bool
+    cert: str
+    key: str
+    no_ticket: bool
+    async: bool
+    write_first: bool
+    unfinished: bool
+    greeting: str
+    greetings: u64
+    sizes: bool
+    shuts_down: bool
+    check_close: bool
+    never_done: bool
+    /// Seconds the clock moves by after the connection.
+    delay: u64
+    session_miss: bool
+    no_session: bool
+    expect_name: Option<str>
+    expect_alpn: Option<str>
+    expect_curve: u64
+    expect_suite: u64
+    expect_retry: Option<bool>
+}
+
+struct Args {
+    port: u64
+    id: u64
+    server: bool
+    resumes: u64
+    first: Want
+    resume: Want
+}
+
+/// Expectations of values that the public face of `secure` does not show. The shim takes the
+/// flags and checks nothing: what remains judged is what the runner sees on the wire. `-unchecked`
+/// prints them, for `run.py` to count the tests that passed with one.
+const UNCHECKED: [str; 7] = [
+    "-expect-peer-signature-algorithm", "-expect-advertised-alpn", "-expect-early-data-reason",
+    "-expect-peer-cert-file", "-expect-selected-credential", "-expect-no-session-id", "-expect-verify-result",
+]
+
+/// Flags that name a way of calling BoringSSL, or a version older than TLS 1.3 beside it, and
+/// change nothing here.
+const NEUTRAL: [str; 10] = [
+    "-implicit-handshake", "-no-tls1", "-no-tls11", "-no-tls12", "-renegotiate-freely",
+    "-expect-ticket-renewal", "-expect-no-offer-early-data", "-verify-peer", "-expect-no-peer-cert",
+    "-reverify-on-resume",
+]
+
+fn Want.new() -> Want {
+    Want {
+        host: "test", alpn: [], verify_fail: false, cert: "", key: "", no_ticket: false, async: false,
+        write_first: false, unfinished: false, greeting: "hello", greetings: 1, sizes: false, shuts_down: false,
+        check_close: false, never_done: false, delay: 0, session_miss: false, no_session: false, expect_name: .None,
+        expect_alpn: .None, expect_curve: 0, expect_suite: 0, expect_retry: .None,
+    }
+}
+
+fn among(list: [str], s: str) -> bool {
+    for x in list { if x == s { return true } }
+    false
+}
+
+/// A decimal number, or `None` for anything else.
+fn number(s: [u8]) -> Option<u64> {
+    if s.len == 0 || s.len > 20 { return .None }
+    let n: u64 = 0
+    for c in s {
+        if c < '0' || c > '9' { return .None }
+        let digit: u64 = (c - '0').to_u64()
+        if n > (0xffffffffffffffff - digit) / 10 { return .None }
+        n = n * 10 + digit
+    }
+    .Some(n)
+}
+
+/// Applies a flag that stands alone. False for one that is not known.
+fn Want.switch(mut w: Want, server: bool, flag: str) -> bool {
+    if among(NEUTRAL, flag) {
+        // A server that verifies its peer asks for a client certificate, which none here does.
+        return !(server && (flag == "-verify-peer" || flag == "-reverify-on-resume"))
+    }
+    if flag == "-expect-no-session-id" || flag == "-expect-verify-result" { return true }
+    match flag {
+        "-async" => w.async = true
+        "-no-ticket" => w.no_ticket = true
+        "-verify-fail" => w.verify_fail = true
+        "-shim-writes-first" => w.write_first = true
+        "-read-with-unfinished-write" => w.unfinished = true
+        "-write-different-record-sizes" => w.sizes = true
+        "-shim-shuts-down" => w.shuts_down = true
+        "-check-close-notify" => w.check_close = true
+        "-handshake-never-done" => w.never_done = true
+        "-expect-session-miss" => w.session_miss = true
+        "-expect-no-session" => w.no_session = true
+        "-expect-hrr" => w.expect_retry = .Some(true)
+        "-expect-no-hrr" => w.expect_retry = .Some(false)
+        _ => return false
+    }
+    true
+}
+
+/// Applies a flag with its value. False for a flag that is not known, and for a value that asks
+/// for what `secure` cannot be told to do.
+fn Want.value(mut w: Want, server: bool, flag: str, v: str) -> bool {
+    match flag {
+        "-host-name" => w.host = v.clone()
+        "-advertise-alpn" => {
+            if server || v.len > 32 { return false }
+            w.alpn = std.slice.to_vec(v)
+        }
+        // The server's protocols are fixed: h2, then http/1.1.
+        "-select-alpn" => return v == "h2" || v == "http/1.1"
+        "-trust-cert" => return true
+        // No client certificate is ever sent.
+        "-cert-file" => {
+            if !server { return false }
+            w.cert = v.clone()
+        }
+        "-key-file" => {
+            if !server { return false }
+            w.key = v.clone()
+        }
+        "-shim-initial-write" => w.greeting = v.clone()
+        "-expect-server-name" => w.expect_name = .Some(v.clone())
+        "-expect-alpn" => w.expect_alpn = .Some(v.clone())
+        "-expect-early-data-reason" | "-expect-advertised-alpn" | "-expect-peer-cert-file" => return true
+        _ => {
+            let .Some(n) = number(v) else { return false }
+            match flag {
+                "-repeat-shim-initial-write" => w.greetings = n
+                "-resumption-delay" => w.delay = n
+                "-expect-curve-id" => w.expect_curve = n
+                "-expect-cipher" => w.expect_suite = n
+                "-expect-version" | "-max-version" => return n == 0x0304
+                "-min-version" => return n <= 0x0304
+                "-expect-peer-signature-algorithm" | "-read-size" => return true
+                "-expect-selected-credential" => return n == 0
+                // The groups and the signature schemes are fixed. A flag that names some of them
+                // is taken, since the runner then offers the same ones.
+                "-curves" => return n == 23 || n == 24 || n == 29
+                "-signing-prefs" | "-verify-prefs" => {
+                    return n == 0x0403 || n == 0x0503 || n == 0x0804 || n == 0x0805 || n == 0x0806 || n == 0x0807
+                }
+                _ => return false
+            }
+        }
+    }
+    true
+}
+
+const VALUED: [str; 27] = [
+    "-host-name", "-advertise-alpn", "-select-alpn", "-trust-cert", "-cert-file", "-key-file", "-shim-initial-write",
+    "-expect-server-name", "-expect-alpn", "-expect-early-data-reason", "-expect-advertised-alpn",
+    "-expect-peer-cert-file", "-repeat-shim-initial-write", "-resumption-delay", "-expect-curve-id", "-expect-cipher",
+    "-expect-version", "-max-version", "-min-version", "-expect-peer-signature-algorithm", "-read-size",
+    "-expect-selected-credential", "-curves", "-signing-prefs", "-verify-prefs", "-port", "-shim-id",
+]
+
+/// Reads the command line. The error names what this shim does not do.
+fn parse(args: Vec<str>) -> Result<Args, str> {
+    let a = Args { port: 0, id: 0, server: false, resumes: 0, first: Want.new(), resume: Want.new() }
+    for arg in args { if arg == "-server" { a.server = true } }
+    let credentials: u64 = 0
+    let i: u64 = 0
+    while i < args.len() {
+        let whole: str = args[i].clone()
+        i = i + 1
+        if whole == "-server" { continue }
+        if whole == "-new-x509-credential" {
+            // The first certificate of a name is the one that answers: nothing chooses among several.
+            credentials = credentials + 1
+            if credentials > 1 { return .Err(whole) }
+            continue
+        }
+        let first: bool = !whole.starts_with("-on-resume-")
+        let resume: bool = !whole.starts_with("-on-initial-")
+        let flag: str = if !first { "-${whole[11..whole.len]}" } else if !resume { "-${whole[12..whole.len]}" } else { whole.clone() }
+        if !among(VALUED, flag) && flag != "-resume-count" {
+            if first && !a.first.switch(a.server, flag) { return .Err(whole) }
+            if resume && !a.resume.switch(a.server, flag) { return .Err(whole) }
+            continue
+        }
+        if i == args.len() { return .Err(whole) }
+        let v: str = args[i].clone()
+        i = i + 1
+        if flag == "-port" || flag == "-shim-id" || flag == "-resume-count" {
+            let .Some(n) = number(v) else { return .Err(whole) }
+            if flag == "-port" { a.port = n } else if flag == "-shim-id" { a.id = n } else { a.resumes = n }
+            continue
+        }
+        if first && !a.first.value(a.server, flag, v) { return .Err("$whole $v") }
+        if resume && !a.resume.value(a.server, flag, v) { return .Err("$whole $v") }
+    }
+    .Ok(a)
+}

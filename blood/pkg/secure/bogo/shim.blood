@@ -1,0 +1,306 @@
+/// A shim for BoringSSL's TLS test runner (`ssl/test/runner`, "BoGo") over the public face of
+/// `secure`, the one the proxy serves with. The runner starts it once a test, speaks TLS to it
+/// wrongly on purpose, and compares what it does and says with what the test expects.
+///
+/// The shim connects to 127.0.0.1, sends its id, and is then the server or the client of a TLS
+/// connection that answers every byte `b` with `b ^ 0xff`, as the runner's PORTING.md and
+/// `test_config.cc` describe. It exits with 0 when the connection went as the flags say, with 89 for
+/// a flag that asks for what `secure` does not do, and with 1 otherwise, naming the alert it sent
+/// or got on standard error. `run.py` beside it builds it, runs the runner and counts.
+namespace bogo_shim
+
+const READ: u64 = 65_536
+const UNIMPLEMENTED: u8 = 89
+/// The server's bytes that are kept to read its hello from.
+const HELLO_MAX: u64 = 4096
+/// The write sizes of `-write-different-record-sizes`.
+const SIZES: [u64; 11] = [0, 1, 255, 256, 257, 16383, 16384, 16385, 32767, 32768, 32769]
+
+fn seed() -> [u8; 32] needs { std.sys.Random } {
+    let out: [u8; 32] = [0; 32]
+    let raw: Vec<u8> = std.sys.Random.bytes(32) catch { _ => [] }
+    if raw.len() == 32 { let _ = std.slice.copy_bytes(mut out, raw.view_of()) }
+    out
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+fn alert_name(code: u8) -> str {
+    match code {
+        0 => "close_notify"
+        10 => "unexpected_message"
+        20 => "bad_record_mac"
+        22 => "record_overflow"
+        30 => "decompression_failure"
+        40 => "handshake_failure"
+        42 => "bad_certificate"
+        43 => "unsupported_certificate"
+        45 => "certificate_expired"
+        46 => "certificate_unknown"
+        47 => "illegal_parameter"
+        48 => "unknown_ca"
+        50 => "decode_error"
+        51 => "decrypt_error"
+        70 => "protocol_version"
+        80 => "internal_error"
+        90 => "user_canceled"
+        109 => "missing_extension"
+        110 => "unsupported_extension"
+        112 => "unrecognized_name"
+        120 => "no_application_protocol"
+        _ => "alert $code"
+    }
+}
+
+/// What the server's hello says in the clear: whether a HelloRetryRequest came before it, and
+/// the group of its key share. `secure` tells neither.
+struct Hello { retried: bool, group: u64 }
+
+fn read_hello(wire: [u8]) -> Hello {
+    let out = Hello { retried: false, group: 0 }
+    let hs = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at + 5 <= wire.len {
+        let len: u64 = std.bytes.load_u16_be(wire, at + 3).to_u64()
+        if at + 5 + len > wire.len || wire[at] == 23 { break }
+        if wire[at] == 22 { hs.push_bytes(wire[at + 5..at + 5 + len]) }
+        at = at + 5 + len
+    }
+    let d: [u8] = hs.view_of()
+    let m: u64 = 0
+    while m + 39 <= d.len && d[m] == 2 {
+        let end: u64 = m + 4 + std.bytes.load_u24_be(d, m + 1).to_u64()
+        // The random of a HelloRetryRequest is fixed (RFC 8446 §4.1.3).
+        let retry: bool = std.bytes.load_u32_be(d, m + 6) == 0xcf21ad74
+        if retry { out.retried = true }
+        let e: u64 = m + 39 + d[m + 38].to_u64() + 5
+        while e + 4 <= end && end <= d.len {
+            let size: u64 = std.bytes.load_u16_be(d, e + 2).to_u64()
+            if std.bytes.load_u16_be(d, e) == 51 && size >= 2 && e + 6 <= end && !retry { out.group = std.bytes.load_u16_be(d, e + 4).to_u64() }
+            e = e + 4 + size
+        }
+        m = end
+    }
+    out
+}
+
+/// What lasts from one connection to the next.
+struct Lasting {
+    tickets: tls13.TicketKeys
+    ticket: Option<tls13.Ticket>
+    /// How far the clock was moved, in milliseconds.
+    ahead_ms: u64
+}
+
+fn send(fd: std.os.Fd, d: [u8]) -> bool needs { std.sys.Net } {
+    if d.len == 0 { return true }
+    try { std.sys.Net.send(fd, d)?; true } catch { _ => false }
+}
+
+fn flush(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let sent: bool = send(fd, tx.view_of())
+    tx.clear()
+    sent
+}
+
+/// Ends the sending side and reads what is left, so that the last bytes sent are not lost to a
+/// reset.
+fn drain(fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try { std.sys.Net.shutdown_write(fd)?; true } catch { _ => false }
+    let rest = std.bytes.Bytes.new()
+    while true {
+        let n: u64 = try { std.sys.Net.recv_upto(fd, mut rest, READ)? } catch { _ => 0 }
+        if n == 0 { break }
+        rest.clear()
+    }
+}
+
+/// What must hold once the handshake is complete.
+fn check_ready(s: secure.Session, w: Want, server: bool, resuming: bool, hello: Hello) -> Option<str> {
+    if w.never_done { return .Some("the handshake completed") }
+    let resumed: bool = resuming && !w.session_miss
+    if s.resumed() != resumed { return .Some("resumed is ${s.resumed()}") }
+    if w.expect_alpn is .Some(p) && !std.bytes.eq(s.alpn(), p) { return .Some("another ALPN protocol") }
+    if server && w.expect_name is .Some(n) && !std.bytes.eq(s.server_name(), n) { return .Some("another server name") }
+    if w.expect_curve != 0 && hello.group != w.expect_curve { return .Some("the group is ${hello.group}") }
+    if w.expect_retry is .Some(r) && r != hello.retried { return .Some("a HelloRetryRequest is ${hello.retried}") }
+    if w.expect_suite != 0 && !(s.suite() is .Some(c) && c.code().to_u64() == w.expect_suite) { return .Some("another cipher suite") }
+    .None
+}
+
+/// One connection over `fd`. Answers what went wrong, if anything did.
+fn talk(mut s: secure.Session, fd: std.os.Fd, w: Want, server: bool, resuming: bool, certs: secure.Certs, trust: tls13.Trust) -> Option<str>
+    needs { std.sys.Net } {
+    let raw = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let wire = std.bytes.Bytes.new()
+    let held = std.bytes.Bytes.new()
+    let greeted: bool = false
+    let eof: bool = false
+    // The first turn has nothing to read: a client writes its hello in it.
+    let turn: bool = !server
+    while true {
+        let at: u64 = 0
+        while turn || at < raw.len() {
+            // `-async` hands the bytes over one at a time.
+            let step: u64 = if at == raw.len() { 0 } else if w.async { 1 } else { raw.len() - at }
+            turn = false
+            let part: [u8] = raw.view_of()[at..at + step]
+            rx.push_bytes(part)
+            if !server && wire.len() < HELLO_MAX { wire.push_bytes(part) }
+            at = at + step
+            let failed: Option<secure.Closed> = if server {
+                try { s.feed(mut rx, mut plain, mut tx, certs.tls)?; .None } catch { c => .Some(c) }
+            } else {
+                try { s.feed_client(mut rx, mut plain, mut tx, trust)?; .None } catch { c => .Some(c) }
+            }
+            if server && wire.len() < HELLO_MAX { wire.push_bytes(tx.view_of()) }
+            if failed is .Some(c) {
+                let _ = flush(fd, mut tx)
+                let name: str = alert_name(c.alert)
+                return .Some(if c.from_peer { "got alert $name" } else { "sent alert $name" })
+            }
+            if held.is_empty() && !flush(fd, mut tx) { return .Some("cannot write") }
+            if s.is_ready() && !greeted {
+                greeted = true
+                if check_ready(s, w, server, resuming, read_hello(wire.view_of())) is .Some(why) { return .Some(why) }
+                if w.sizes {
+                    let big = std.bytes.Bytes.new()
+                    for _ in 0..32769 { big.push_byte(0x42) }
+                    for n in SIZES { s.seal(big.view_of()[0..n], mut tx) }
+                }
+                if w.unfinished {
+                    // One byte of the record leaves, and the rest once the peer was heard.
+                    s.seal(w.greeting, mut tx)
+                    if !send(fd, tx.view_of()[0..1]) { return .Some("cannot write") }
+                    held.push_bytes(tx.view_of()[1..tx.len()])
+                    tx.clear()
+                } else if w.write_first {
+                    for _ in 0..w.greetings { s.seal(w.greeting, mut tx) }
+                }
+                if w.shuts_down { s.close(mut tx) }
+                if held.is_empty() && !flush(fd, mut tx) { return .Some("cannot write") }
+                if w.shuts_down && !w.check_close { return .None }
+            }
+            if plain.len() > 0 {
+                if !held.is_empty() {
+                    if !flush(fd, mut held) { return .Some("cannot write") }
+                }
+                for i in 0..plain.len() { plain.set(i, plain.byte(i) ^ 0xff) }
+                if !w.shuts_down { s.seal(plain.view_of(), mut tx) }
+                plain.clear()
+                if !flush(fd, mut tx) { return .Some("cannot write") }
+            }
+            if s.peer_closed() { break }
+        }
+        raw.clear()
+        if s.peer_closed() || eof { break }
+        let n: u64 = try { std.sys.Net.recv_upto(fd, mut raw, READ)? } catch { _ => 0 }
+        eof = n == 0
+    }
+    if !s.is_ready() { return .Some(if s.peer_closed() { "got alert close_notify in the handshake" } else { "the peer left in the handshake" }) }
+    if w.check_close && !s.peer_closed() { return .Some("the peer left without close_notify") }
+    s.close(mut tx)
+    let _ = flush(fd, mut tx)
+    .None
+}
+
+/// The certificates of a server that answers every name the runner asks for with one pair.
+fn load(w: Want, tickets: tls13.TicketKeys) -> Option<secure.Certs> needs { std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    let names: Vec<str> = ["test", "example.com"]
+    if w.expect_name is .Some(n) { names.push(n.clone()) }
+    let pair = secure.Pair {
+        names, cert_path: w.cert.clone(), key_path: w.key.clone(),
+        cert: try { .Ok(std.sys.Fs.read(w.cert)?) } catch { _ => .Err("cannot be read") },
+        key: try { .Ok(std.sys.Fs.read(w.key)?) } catch { _ => .Err("cannot be read") },
+    }
+    let (certs, problems) = secure.Certs.load([pair], secure.Certs.new(tickets.clone()), tickets.clone(), seed(), now_ms())
+    if problems.len() > 0 { .None } else { .Some(certs) }
+}
+
+/// Runs one connection of the test and answers the exit code it asks for, 0 to go on.
+fn connection(a: Args, w: Want, resuming: bool, mut l: Lasting) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    let keys: tls13.TicketKeys = l.tickets.clone()
+    if w.no_ticket { keys.lifetime_secs = 0 }
+    let certs: secure.Certs = secure.Certs.new(keys.clone())
+    if a.server {
+        let .Some(c) = load(w, keys) else {
+            std.sys.Stdio.eprintln("not supported: the certificate or the key ${w.cert}")
+            return UNIMPLEMENTED
+        }
+        certs = c
+    }
+    // The runner's own certificates break RFC 5280 §4.1.2.6 (an empty subject beside a
+    // subjectAltName that is not critical), which `verifying` refuses whatever the roots are, so
+    // `-trust-cert` changes nothing here: the chain is not judged, the CertificateVerify is.
+    let trust: tls13.Trust = if w.verify_fail { secure.verifying(tls.TrustStore.new()) } else { secure.unverified() }
+    let now: u64 = now_ms() + l.ahead_ms
+    let s: secure.Session = secure.Session.server(seed(), now)
+    if !a.server {
+        let .Some(name) = secure.origin_name(.Some(w.host.clone()), "") else {
+            std.sys.Stdio.eprintln("not supported: the name ${w.host}")
+            return UNIMPLEMENTED
+        }
+        let ticket: Option<tls13.Ticket> = std.mem.replace(mut l.ticket, .None)
+        if resuming && ticket is .None {
+            std.sys.Stdio.eprintln("no ticket to resume with")
+            return 1
+        }
+        s = secure.Session.client(seed(), now, name, w.alpn.view_of(), move ticket)
+    }
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(a.port.to_u16()), .None) catch {
+        _ => {
+            std.sys.Stdio.eprintln("cannot connect")
+            return 1
+        }
+    }
+    // The runner knows its shims by an id that opens the connection, little-endian.
+    let id: [u8; 8] = [0; 8]
+    for i in 0..8 { id[i] = ((a.id >> (8 * i)) & 0xff).to_u8() }
+    let _ = send(fd, id)
+    let wrong: Option<str> = talk(mut s, fd, w, a.server, resuming, certs, trust)
+    drain(fd)
+    std.sys.Net.close_quiet(move fd)
+    if wrong is .None && !a.server {
+        l.ticket = s.take_ticket()
+        // A TLS 1.3 server of the runner sends a ticket on every connection it does not cut short.
+        if !w.shuts_down && (l.ticket is .None) != w.no_session {
+            wrong = .Some(if w.no_session { "a ticket came" } else { "no ticket came" })
+        }
+    }
+    s.wipe()
+    if wrong is .Some(why) {
+        std.sys.Stdio.eprintln(why)
+        return 1
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 1 && args[0] == "-is-handshaker-supported" {
+        let _ = try std.sys.Stdio.write_out("No\n")
+        return 0
+    }
+    if args.len() == 1 && args[0] == "-unchecked" {
+        for flag in UNCHECKED { let _ = try std.sys.Stdio.write_out("$flag\n") }
+        return 0
+    }
+    let a: Args = match parse(args) {
+        .Ok(a) => a
+        .Err(what) => {
+            std.sys.Stdio.eprintln("not supported: $what")
+            return UNIMPLEMENTED
+        }
+    }
+    let l = Lasting { tickets: tls13.TicketKeys.new([0, 0, 0, 1], seed(), 43_200), ticket: .None, ahead_ms: 0 }
+    for i in 0..a.resumes + 1 {
+        let w: Want = if i == 0 { a.first.clone() } else { a.resume.clone() }
+        let code: u8 = connection(a, w, i > 0, mut l)
+        if code != 0 { return code }
+        l.ahead_ms = l.ahead_ms + w.delay * 1000
+    }
+    0
+}
