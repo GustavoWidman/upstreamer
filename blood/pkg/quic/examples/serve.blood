@@ -1,0 +1,249 @@
+/// A QUIC server over the endpoint, for the clients the tests cannot stand in for:
+/// `quic_serve PORT [BYTES]` on 127.0.0.1, with a test certificate for `example.test`.
+///
+/// Over `h3` it reads each request to its end and answers 200 with BYTES bytes, without
+/// looking at what was asked: the HTTP/3 here is a control stream, one HEADERS frame and one
+/// DATA frame. Over `hq-interop` it answers `GET /N` with N bytes.
+///
+/// In a workspace whose members are copies of `quic`, `tls13`, `sys` and this folder:
+/// `blood build quic_serve.main --release -o quic_serve`
+namespace quic_serve
+
+fn cert() -> str { "-----BEGIN CERTIFICATE-----\nMIIBrTCCAVKgAwIBAgIUcOtH4EyVTVdiYI/EFjKixumURAMwCgYIKoZIzj0EAwIw\nHzEdMBsGA1UEAwwUdXBzdHJlYW1lciB0ZXN0IHJvb3QwHhcNMjYxMjIzMDQwOTA1\nWhcNMzYxMjIwMDQwOTA1WjAXMRUwEwYDVQQDDAxleGFtcGxlLnRlc3QwKjAFBgMr\nZXADIQDwT9TDKXk47YG+nI6APjPOc2vuXEgAXibrVpjEtSFLNKOBojCBnzAMBgNV\nHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAq\nBgNVHREEIzAhggxleGFtcGxlLnRlc3SCCyoud2lsZC50ZXN0hwR/AAABMB8GA1Ud\nIwQYMBaAFIKmwJJq4iCyXS9jxSlJzSNWnFnoMB0GA1UdDgQWBBQkwE7d3dlDfpvB\n0q4VaGC36OBVWDAKBggqhkjOPQQDAgNJADBGAiEA2o+52RFLccDvk/qR803R94bn\nXS7gmCo/LJpHgJAgW9kCIQCYogNqCasPI4Ss8+VdWfWCfxUwgzsgxLRwNgB09tBQ\ngA==\n-----END CERTIFICATE-----\n" }
+
+fn key() -> str { "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIEi+Wdl96bMJpGPlPUNDq17qklZRFIu9rRz/Xp5rHJul\n-----END PRIVATE KEY-----\n" }
+
+const FILL: [u8; 16_384] = ['x'; 16_384]
+
+/// One answer being written.
+struct Work {
+    stream: u64,
+    /// What is written before the body: the frames of an HTTP/3 answer.
+    head: std.bytes.Bytes,
+    head_at: u64,
+    left: u64,
+}
+
+struct Peer {
+    gen: u32,
+    live: bool,
+    h3: bool,
+    /// The request lines of `hq-interop` streams as far as they arrived.
+    lines: Vec<std.bytes.Bytes>,
+    line_of: Vec<u64>,
+    work: Vec<Work>,
+}
+
+struct Server {
+    q: quic.Endpoint,
+    peers: Vec<Peer>,
+    body: u64,
+    buf: std.bytes.Bytes,
+    served: u64,
+}
+
+fn vec_of(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for b in d { v.push(b) }
+    v
+}
+
+fn put_varint(mut out: std.bytes.Bytes, v: u64) {
+    if v < 64 {
+        out.push_byte(v.to_u8())
+    } else if v < 16384 {
+        out.push_u16_be((v | 0x4000).to_u16())
+    } else if v < 1073741824 {
+        out.push_u32_be((v | 0x8000_0000).to_u32())
+    } else {
+        out.push_u64_be(v | 0xc000_0000_0000_0000)
+    }
+}
+
+fn Server.peer(mut s: Server, conn: quic.Handle) -> Option<u64> {
+    let i = conn.index.to_u64()
+    if i < s.peers.len() && s.peers[i].live && s.peers[i].gen == conn.gen { .Some(i) } else { .None }
+}
+
+fn Server.connected(mut s: Server, conn: quic.Handle) {
+    let i = conn.index.to_u64()
+    while s.peers.len() <= i {
+        s.peers.push(Peer { gen: 0, live: false, h3: false, lines: [], line_of: [], work: [] })
+    }
+    s.buf.clear()
+    let _ = s.q.alpn(conn, mut s.buf)
+    let h3 = std.bytes.eq(s.buf.view_of(), b"h3")
+    s.peers[i] = Peer { gen: conn.gen, live: true, h3, lines: [], line_of: [], work: [] }
+    if h3 {
+        // The control stream: its type, then a SETTINGS frame without settings.
+        if s.q.open_uni(conn) is .Some(control) {
+            let _ = s.q.write(conn, control, [0x00u8, 0x04, 0x00])
+        }
+    }
+}
+
+/// Starts the answer of `n` body bytes on a stream whose request is read.
+fn Server.answer(mut s: Server, conn: quic.Handle, i: u64, stream: u64, n: u64) {
+    let head = std.bytes.Bytes.new()
+    if s.peers[i].h3 {
+        // HEADERS with a field section that is `:status: 200` from the static table, then the
+        // head of the DATA frame.
+        head.push_bytes([0x01u8, 0x03, 0x00, 0x00, 0xd9])
+        head.push_byte(0x00)
+        put_varint(mut head, n)
+    }
+    s.peers[i].work.push(Work { stream, head, head_at: 0, left: n })
+    s.push(conn, i, stream)
+}
+
+/// Writes as much of a stream's answer as the endpoint takes.
+fn Server.push(mut s: Server, conn: quic.Handle, i: u64, stream: u64) {
+    let k: u64 = 0
+    while k < s.peers[i].work.len() && s.peers[i].work[k].stream != stream { k += 1 }
+    if k == s.peers[i].work.len() { return }
+    let at = s.peers[i].work[k].head_at
+    let len = s.peers[i].work[k].head.len()
+    if at < len {
+        let n = s.q.write(conn, stream, s.peers[i].work[k].head.view_range(at, len))
+        s.peers[i].work[k].head_at += n
+        if at + n < len { return }
+    }
+    while s.peers[i].work[k].left > 0 {
+        let want = if s.peers[i].work[k].left < 16_384 { s.peers[i].work[k].left } else { 16_384 }
+        let n = s.q.write(conn, stream, FILL[0..want])
+        s.peers[i].work[k].left -= n
+        if n < want { return }
+    }
+    s.q.finish(conn, stream)
+    s.served += 1
+    try { let _ = s.peers[i].work.swap_remove(k)? } catch { _ => () }
+}
+
+fn Server.readable(mut s: Server, conn: quic.Handle, i: u64, stream: u64) {
+    let request = quic.is_bidi(stream) && quic.by_client(stream)
+    let ended = false
+    let line: u64 = 0
+    if request && !s.peers[i].h3 {
+        while line < s.peers[i].line_of.len() && s.peers[i].line_of[line] != stream { line += 1 }
+        if line == s.peers[i].line_of.len() {
+            s.peers[i].line_of.push(stream)
+            s.peers[i].lines.push(std.bytes.Bytes.new())
+        }
+    }
+    while true {
+        s.buf.clear()
+        let r = s.q.read(conn, stream, mut s.buf, 65_536)
+        if request && !s.peers[i].h3 && s.peers[i].lines[line].len() < 64 { s.peers[i].lines[line].push_bytes(s.buf.view_of()) }
+        if r.end { ended = true }
+        if r.n == 0 || r.end { break }
+    }
+    if !request || !ended { return }
+    let n = s.body
+    if !s.peers[i].h3 {
+        // `GET /N`: the digits after the slash.
+        n = 0
+        let d = s.peers[i].lines[line].view_of()
+        let at: u64 = 5
+        while at < d.len() && d[at] >= '0' && d[at] <= '9' && n < 1 << 40 {
+            n = n * 10 + (d[at] - '0').to_u64()
+            at += 1
+        }
+        s.peers[i].lines[line].clear()
+        s.peers[i].line_of[line] = 0xffff_ffff_ffff_ffff
+    }
+    s.answer(conn, i, stream, n)
+}
+
+fn Server.events(mut s: Server) needs { std.sys.Stdio } {
+    while s.q.next_event() is .Some(ev) {
+        match ev {
+            .Connected { conn } => s.connected(conn)
+            .Readable { conn, stream } => {
+                if s.peer(conn) is .Some(i) { s.readable(conn, i, stream) }
+            }
+            .Writable { conn, stream } => {
+                if s.peer(conn) is .Some(i) { s.push(conn, i, stream) }
+            }
+            .Closed { conn, reason } => {
+                if s.peer(conn) is .Some(i) { s.peers[i].live = false }
+                match reason {
+                    .TimedOut => std.sys.Stdio.eprintln("closed: timed out")
+                    .Peer { code, application } => std.sys.Stdio.eprintln("closed by the client: ${code} application=${application}")
+                    .Local => std.sys.Stdio.eprintln("closed here")
+                    .Reset => std.sys.Stdio.eprintln("closed: reset")
+                    .Error { code } => std.sys.Stdio.eprintln("closed: the client's error ${code}")
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+fn context() -> tls13.Context {
+    let secret: [u8; 32] = [7u8; 32]
+    let ctx = tls13.Context.new(tls13.TicketKeys.new([1, 2, 3, 4], secret, 43_200))
+    let identity: tls13.Identity = tls13.Identity.from_pem(cert(), key()) catch { _ => return ctx }
+    let index: u32 = ctx.push(move identity)
+    ctx.name("example.test", index)
+    ctx
+}
+
+fn random32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32)?
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { out[i] = raw[i] }
+    out
+}
+
+fn serve(port: u16, body: u64) needs { sys.Os, std.sys.Stdio, std.sys.Random } fails { std.os.Errno } {
+    let udp = sys.Udp.open(std.sys.SocketAddr.localhost(port))?
+    let poller = sys.Poller.open()?
+    poller.add_reader(udp.fd(), 0)?
+    let wall = sys.wall_time()
+    let start = sys.monotonic_ns()
+    let cfg = quic.Config {
+        secret: random32()?, seed: random32()?, alpn: [vec_of(b"h3"), vec_of(b"hq-interop")],
+        epoch_ms: wall.s.to_u64() * 1000 + wall.ns.to_u64() / 1_000_000 - start / 1_000_000,
+    }
+    let s = Server { q: quic.Endpoint.new(move cfg), peers: [], body, buf: std.bytes.Bytes.new(), served: 0 }
+    let ctx = context()
+    let out = std.bytes.Bytes.new()
+    std.sys.Stdio.eprintln("listening on 127.0.0.1:${port}")
+    while true {
+        let now = sys.monotonic_ns()
+        let wait: u64 = 1000
+        if s.q.deadline() is .Some(t) {
+            wait = if t <= now { 0 } else if (t - now) / 1_000_000 + 1 < 1000 { (t - now) / 1_000_000 + 1 } else { 1000 }
+        }
+        let _ = poller.wait(wait.to_i32())?
+        now = sys.monotonic_ns()
+        while true {
+            let got = try { udp.receive()? } catch { e => if sys.would_block(e) { 0 } else { fail e } }
+            if got == 0 { break }
+            for k in 0..got {
+                let d = udp.datagram(k)
+                s.q.receive(now, quic.Addr.from_socket(d.from), quic.Addr.from_socket(d.to), d.ecn, mut udp.data(d), ctx)
+            }
+        }
+        s.q.expire(now)
+        s.events()
+        while true {
+            let .Some(t) = s.q.transmit(now, 10, mut out) else { break }
+            let sent: u64 = 0
+            while sent < t.len {
+                let n = try { udp.send(t.to.socket(), t.from.ip(), t.ecn, out.view_range(sent, t.len), t.segment)? } catch { e => if sys.would_block(e) { t.len } else { fail e } }
+                sent += n
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Random } {
+    let args = std.os.args()
+    let port = if args.len() > 0 { args[0].parse_u64() ?? 4433 } else { 4433 }
+    let body = if args.len() > 1 { args[1].parse_u64() ?? 6 } else { 6 }
+    provide { sys.Os } {
+        try { serve(port.to_u16(), body)? } catch { e => std.sys.Stdio.eprintln("error ${e.code}") }
+    }
+    1
+}

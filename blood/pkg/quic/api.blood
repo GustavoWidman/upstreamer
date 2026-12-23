@@ -28,6 +28,33 @@ pub fn Addr.is_v4(a: Addr) -> bool {
     a.hi == 0 && (a.lo >> 32) == 0xffff
 }
 
+/// The address of a socket as the standard library spells it. An IPv6 scope is dropped.
+pub fn Addr.from_socket(a: std.sys.SocketAddr) -> Addr {
+    match a {
+        .V4 { ip, port } => {
+            let o = ip.octets()
+            Addr.v4(o[0], o[1], o[2], o[3], port)
+        }
+        .V6 { ip, port, .. } => Addr.v6(ip.octets(), port)
+    }
+}
+
+pub fn Addr.ip(a: Addr) -> std.sys.IpAddr {
+    if a.is_v4() {
+        return .V4(std.sys.Ipv4Addr.from_octets([(a.lo >> 24).to_u8(), (a.lo >> 16).to_u8(), (a.lo >> 8).to_u8(), a.lo.to_u8()]))
+    }
+    let b: [u8; 16] = [0u8; 16]
+    for i in 0..8u64 {
+        b[i] = (a.hi >> (56 - 8 * i)).to_u8()
+        b[i + 8] = (a.lo >> (56 - 8 * i)).to_u8()
+    }
+    .V6(std.sys.Ipv6Addr.from_octets(b))
+}
+
+pub fn Addr.socket(a: Addr) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.from_ip(a.ip(), a.port)
+}
+
 /// Names one connection of an endpoint. `gen` tells it from an earlier connection that had the
 /// same `index`.
 @derive(Copy, Eq)

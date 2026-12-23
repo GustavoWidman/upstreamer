@@ -1,0 +1,7 @@
+Package {
+    name: "quic_serve"
+    version: "0.1.0"
+    entry: "quic_serve.main"
+    deps: [Dep { name: "quic", caps: [.Fs] }, Dep { name: "tls13", caps: [.Fs] }, Dep { name: "sys", allow_ffi: true }]
+    ffi: Ffi { symbols: [] }
+}
