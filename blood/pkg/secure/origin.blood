@@ -10,10 +10,43 @@ pub const ROOTS_ENV: [str; 2] = ["SSL_CERT_FILE", "NIX_SSL_CERT_FILE"]
 /// one used.
 pub const ROOTS_FILES: [str; 2] = ["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"]
 
-/// The roots of the PEM bundle `pem`, without the certificates that do not parse. A bundle
-/// that holds none gives no root: try the next file.
+/// The roots of the PEM bundle `pem`: each CERTIFICATE block that is whole, decodes and parses
+/// as a certificate. A block that does not is passed over alone, so that one bad block does not
+/// cost the bundle its other roots; so is text outside the blocks and a block under any other
+/// label. A bundle that holds no root gives none: try the next file.
 pub fn roots(pem: [u8]) -> tls.TrustStore {
-    tls.TrustStore.from_pem(pem) catch { _ => tls.TrustStore.new() }
+    let store = tls.TrustStore.new()
+    let begin: [u8] = "-----BEGIN CERTIFICATE-----"
+    let end: [u8] = "-----END CERTIFICATE-----"
+    let text = std.bytes.Bytes.new()
+    let der = std.buf.new<u8>()
+    let inside: bool = false
+    let at: u64 = 0
+    while at < pem.len {
+        let eol: u64 = std.bytes.find_byte2(pem, at, pem.len, 0x0a, 0x0d)
+        let to: u64 = eol
+        while to > at && (pem[to - 1] == 0x20 || pem[to - 1] == 0x09) { to = to - 1 }
+        let line: [u8] = pem[at..to]
+        at = if eol < pem.len { eol + 1 } else { eol }
+        if std.bytes.eq(line, begin) {
+            // A block that begins inside another leaves the first without an end: it is dropped.
+            inside = true
+            text.clear()
+        } else if inside && line.len >= end.len && std.bytes.eq(line[0..end.len], end) {
+            inside = false
+            der.clear()
+            let decoded: bool = try {
+                let _ = std.enc.base64_decode(text.view_of(), std.enc.Base64.Standard, mut der)?
+                true
+            } catch { std.Malformed { .. } => false }
+            if decoded { try { store.insert_der(der.view_of())? } catch { tls.CertRejected { .. } => () } }
+        } else if inside {
+            for b in line {
+                if b != 0x20 && b != 0x09 { text.push_byte(b) }
+            }
+        }
+    }
+    store
 }
 
 /// Trust for origins that are verified: the chain must lead to one of `roots` and name the
