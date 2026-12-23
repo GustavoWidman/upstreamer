@@ -427,6 +427,10 @@
               devDepsEpitaph
               (depsWith epitaphArgs null)
             ];
+            vm-epitaph = [
+              (pkgs.writeText "epitaph-toolchain" epitaphArgs.preConfigure)
+              (depsWith (plainArgs // epitaphArgs) null)
+            ];
             kind = [ (depsWith (plainArgs // kubernetesArgs) null) ];
             unguided = [ (depsWith { } null) ];
             # The binary `bench counts` measures, which check.yml keeps per commit of main so that

@@ -24,7 +24,9 @@
 # - vm-bench-client: bench/client, the open-loop load generator, against upstreamer, nginx and h2o
 #   over HTTP/1.1, HTTP/2 and HTTP/3 on two paths: targets, sizes, requests per connection,
 #   resumption and the send schedule match the trace.
-{ self, ... }:
+# - vm-epitaph (x86_64-linux): the Epitaph build on a released Epitaph kernel, its connections on
+#   the kernel's queues, over HTTP/1.1 and HTTP/2.
+{ self, epitaph, ... }:
 {
   perSystem =
     {
@@ -58,6 +60,12 @@
         vm-bench-client = pkgs.testers.runNixOSTest (
           import ./bench-client.nix (args // { bench = self'.packages.bench-net; })
         );
+      }
+      // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+        vm-epitaph = import ./epitaph.nix {
+          inherit pkgs lib epitaph;
+          package = self'.legacyPackages.plain.epitaph;
+        };
       };
     };
 }
