@@ -495,6 +495,19 @@ test "the alert of a refused handshake reaches the client" {
     l.run(mut c, mut s, certs, verifying(tls.TrustStore.new()), 0)
     assert l.end_client == .Some(refused(tls13.UNKNOWN_CA))
     assert l.end_server == .Some(Closed { alert: tls13.UNKNOWN_CA, from_peer: true })
+    // The alert is all of the client's second flight, so change_cipher_spec goes in front of it.
+    let dialer = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let answerer = Session.server(fx_seed(2), FX_NOW_MS)
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let hello = std.bytes.Bytes.new()
+    let flight = std.bytes.Bytes.new()
+    let second = std.bytes.Bytes.new()
+    let _ = try { dialer.feed_client(mut rx, mut plain, mut hello, unverified())?; true } catch { _ => false }
+    let _ = try { answerer.feed(mut hello, mut plain, mut flight, certs.tls)?; true } catch { _ => false }
+    let taken: bool = try { dialer.feed_client(mut flight, mut plain, mut second, verifying(tls.TrustStore.new()))?; true } catch { _ => false }
+    assert !taken && second.len() == 6 + 5 + 2 + 1 + 16
+    assert std.bytes.eq(second.view_of()[0..6], COMPAT_RECORD) && second.byte(6) == APPLICATION_DATA
     let m = Link.new()
     let d = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
     let t = Session.server(fx_seed(2), FX_NOW_MS)
