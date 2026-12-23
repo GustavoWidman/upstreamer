@@ -1,0 +1,165 @@
+namespace sys
+
+test "the monotonic clock moves forward and the wall clock is of this century" {
+    provide { Os } {
+        let a = monotonic_ns()
+        let p = Poller.open()?
+        assert p.wait(5)? == 0
+        assert monotonic_ns() - a >= 4_000_000
+        assert wall_time().s > 1_577_836_800 && wall_time().ns < 1_000_000_000
+        Poller.close(move p)
+    }
+}
+
+priv fn only(cpu: u32) -> bool needs { Os } { let c = allowed_cpus(); c.len() == 1 && c[0] == cpu }
+
+test "a thread stays on the CPU it is pinned to" {
+    provide { Os } {
+        let cpus = allowed_cpus()
+        assert cpus.len() > 0
+        // A thread of its own: the others of this process keep their CPUs.
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let t = fork {
+                    let last = cpus[cpus.len() - 1]
+                    let was = allowed_cpus()
+                    let ok = try { pin(last)?; !std.os.linux() || only(last) } catch { _ => false }
+                    let set: [u64; 16] = [0; 16]
+                    for c in was { set[(c / 64).to_u64()] = set[(c / 64).to_u64()] | (1u64 << (c % 64).to_u64()) }
+                    if std.os.linux() { let _ = Calls.sched_setaffinity(0, 128, set) ?? 0 }
+                    ok
+                }
+                assert std.tasks.Task.join_ok(move t)
+            }
+        }
+        assert try { pin(5000)?; false } catch { _ => true }
+    }
+}
+
+test "the process knows its size, its descriptors and its age" {
+    provide { Os } {
+        let before = ProcessFacts.read()
+        let a = Poller.open()?
+        let b = Poller.open()?
+        let f = ProcessFacts.read()
+        Poller.close(move a)
+        Poller.close(move b)
+        assert f.cpu_us > 0
+        assert f.resident_bytes is .Some(rss) && rss > 100_000 && rss < 1 << 40
+        assert f.virtual_bytes is .Some(v) && v > 1_000_000
+        assert f.threads is .Some(n) && n >= 1 && n < 10_000
+        assert f.open_fds is .Some(now) && before.open_fds is .Some(then) && now == then + 2
+        let age_us = wall_us().to_i64() - (f.start_us ?? 0).to_i64()
+        assert age_us > -100_000 && age_us < 3_600_000_000
+    }
+}
+
+test "fields of a line are counted between spaces" {
+    assert field(b"12 abc  7\n", 0) is .Some(12)
+    assert field(b"12 abc  7\n", 2) is .Some(7)
+    assert field(b"12 abc  7\n", 3) is .None
+    assert field(b"", 0) is .None
+    assert field(b"99999999999999999999999999999999", 0) is .Some(_)
+}
+
+test "a control socket is its owner's alone and replaces only a dead one" {
+    provide { Os, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t) ?? ()
+        let path: str = t.join("s")?
+        let first = listen_unix(path)?
+        let st = std.sys.stat_of(0, 0)
+        let name: [u8; 1024] = [0; 1024]
+        join_path(path, b"", mut name)?
+        let _ = Calls.stat(name, mut st)?
+        assert (std.sys.stat_mode(st) & 0x1ff) == 0x180
+        assert try { close(listen_unix(path)?); false } catch { e => e.code == std.os.EADDRINUSE }
+
+        let c = connect_unix(path)?
+        // The probe of the second listener waits before it.
+        close(accept(first)?.fd)
+        let s = accept(first)?.fd
+        assert write(c, b"reload\n")? == 7
+        assert read_all(s, 7)?.view_of() == b"reload\n"
+        close(c)
+        close(s)
+
+        close(first)
+        assert try { close(connect_unix(path)?); false } catch { e => is_refused(e) }
+        let second = listen_unix(path)?
+        close(second)
+
+        let file: str = t.join("file")?
+        close(open_append(file)?)
+        assert try { close(listen_unix(file)?); false } catch { e => e.code == std.os.EADDRINUSE }
+        assert facts_at(file, b"")?.kind is .Regular
+        remove_file(file)?
+        assert try { let _ = facts_at(file, b"")?; false } catch { e => is_missing(e) }
+        let long: Vec<u8> = Vec.filled(120, 'a')
+        assert try { close(connect_unix(long)?); false } catch { e => e.code == std.os.ENAMETOOLONG }
+    }
+}
+
+priv fn notified(name: [u8]) -> std.bytes.Bytes needs { Os } fails { std.os.Errno } {
+    let raw: [u8; 110] = [0; 110]
+    let len = encode_unix(name, mut raw)?
+    let manager = open_socket(1, 2)?
+    let _ = Calls.bind(manager, raw, len)?
+    let n = Notifier.open(name)?
+    n.notify(b"READY=1\nSTATUS=x")?
+    Notifier.close(move n)
+    let b = std.bytes.Bytes.new()
+    let _ = read(manager, mut b, 4096)?
+    close(manager)
+    b
+}
+
+test "a service manager is notified at a path or an abstract name" {
+    provide { Os, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t) ?? ()
+        let path: str = t.join("n")?
+        assert notified(path)?.view_of() == b"READY=1\nSTATUS=x"
+        if std.os.linux() {
+            let name: str = "@upstreamer-test-${Calls.getpid()}"
+            assert notified(name)?.view_of() == b"READY=1\nSTATUS=x"
+        }
+        assert try { let n = Notifier.open(b"")?; Notifier.close(move n); false } catch { _ => true }
+    }
+}
+
+test "names are resolved on another thread, which wakes the core that asked" {
+    provide { Os, std.tasks.PoolTasks, std.sys.Dns.Live } {
+        let p = Poller.open()?
+        let w = p.waker(77)?
+        let r = open_questions()
+        let l = Lookups.new(w)
+        let answers: Vec<Answer> = []
+        let woken = true
+        scope {
+            let t = fork { answer_questions(r); 0u8 }
+            for tag in 0..3u64 {
+                l.ask(r, tag, if tag == 2 { "not a name" } else { "127.0.0.1" }, 80)
+                while true {
+                    if l.next() is .Some(a) { answers.push(move a); break }
+                    woken = woken && (p.wait(5000) ?? 0) > 0 && p.event(0).token == 77
+                    if !woken { break }
+                }
+            }
+            r.close()
+            let _ = std.tasks.Task.join_ok(move t)
+        }
+        Lookups.release(move l)
+        release_questions(move r)
+        Poller.close(move p)
+        assert woken && answers.len() == 3
+        assert answers[1].tag == 1 && answers[1].addrs.len() == 1 && answers[1].addrs[0] == std.sys.SocketAddr.localhost(80)
+        assert answers[2].addrs.len() == 0 && answers[2].error == "not a host name"
+    }
+}
+
+test "an address needs no lookup" {
+    assert literal_addr("127.0.0.1", 1) == Option.Some(std.sys.SocketAddr.localhost(1))
+    assert literal_addr("::1", 1) == Option.Some(std.sys.SocketAddr.localhost_v6(1))
+    assert literal_addr("localhost", 1) is .None
+}

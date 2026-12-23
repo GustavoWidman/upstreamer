@@ -1,0 +1,186 @@
+namespace sys
+
+/// The CPUs this process may run on, as `CPUAffinity=`, a cpuset or `taskset` left them.
+pub fn allowed_cpus() -> Vec<u32> needs { Os } {
+    let cpus: Vec<u32> = []
+    if std.os.linux() {
+        let set: [u64; 16] = [0; 16]
+        let ok = try { let _ = Calls.sched_getaffinity(0, 128, mut set)?; true } catch { _ => false }
+        if ok {
+            for cpu in 0..1024u64 {
+                if (set[cpu / 64] >> (cpu % 64)) & 1 == 1 { cpus.push(cpu.to_u32()) }
+            }
+        }
+    }
+    if cpus.len() == 0 {
+        // _SC_NPROCESSORS_ONLN
+        let n = Calls.sysconf(if std.os.linux() { 84 } else { 58 })
+        for cpu in 0..(if n > 0 { n.to_u32() } else { 1 }) { cpus.push(cpu) }
+    }
+    cpus
+}
+
+/// Keeps the calling thread on `cpu`. macOS has no such call, and its threads float.
+pub fn pin(cpu: u32) needs { Os } fails { std.os.Errno } {
+    if cpu >= 1024 { fail std.os.Errno { code: std.os.EINVAL } }
+    if std.os.linux() {
+        let set: [u64; 16] = [0; 16]
+        set[(cpu / 64).to_u64()] = 1u64 << (cpu % 64).to_u64()
+        let _ = Calls.sched_setaffinity(0, 128, set)?
+    }
+}
+
+/// The process as its metrics show it. A figure the system does not give is none.
+@derive(Copy)
+pub struct ProcessFacts {
+    /// User and system time together.
+    cpu_us: u64,
+    resident_bytes: Option<u64>,
+    virtual_bytes: Option<u64>,
+    open_fds: Option<u64>,
+    /// None when there is no limit.
+    max_fds: Option<u64>,
+    threads: Option<u64>,
+    /// When the process started, in microseconds since 1970.
+    start_us: Option<u64>,
+}
+
+pub fn ProcessFacts.read() -> ProcessFacts needs { Os } {
+    let f = ProcessFacts { cpu_us: cpu_time_us(), resident_bytes: .None, virtual_bytes: .None, open_fds: count_fds(), max_fds: fd_limit(), threads: .None, start_us: .None }
+    if std.os.linux() { f.read_proc() } else { f.read_libproc() }
+    f
+}
+
+/// `struct rusage` starts with the user and system times, each seconds and microseconds: the
+/// latter 32 bits wide on macOS, before four zeroes.
+priv fn cpu_time_us() -> u64 needs { Os } {
+    let usage: [u64; 18] = [0; 18]
+    let _ = Calls.getrusage(0, mut usage) ?? 0
+    (usage[0] + usage[2]) * 1_000_000 + (usage[1] & 0xffff_ffff) + (usage[3] & 0xffff_ffff)
+}
+
+priv fn fd_limit() -> Option<u64> needs { Os } {
+    let limit: [u64; 2] = [0; 2]
+    let ok = try { let _ = Calls.getrlimit(if std.os.linux() { 7 } else { 8 }, mut limit)?; true } catch { _ => false }
+    // RLIM_INFINITY is the largest number of 64 bits on Linux and of 63 on macOS.
+    if ok && limit[0] < 0x7fff_ffff_ffff_ffff { .Some(limit[0]) } else { .None }
+}
+
+/// Reads a small file of `/proc`.
+priv fn proc_file(path: [u8], mut b: std.bytes.Bytes) -> bool needs { Os } {
+    b.clear()
+    try {
+        let fd = open_read(path, b"")?
+        defer close(fd)
+        pread(fd, mut b, 0, 4096)? > 0
+    } catch { _ => false }
+}
+
+/// Field `i` of `d`, counted from 0 between spaces, as a number.
+priv fn field(d: [u8], i: u64) -> Option<u64> {
+    let at: u64 = 0
+    let seen: u64 = 0
+    while at < d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), ' ')
+        if end > at {
+            if seen == i {
+                let n: u64 = 0
+                for b in d[at..end] {
+                    if b < '0' || b > '9' || n > 1_000_000_000_000_000_000 { break }
+                    n = n * 10 + (b - '0').to_u64()
+                }
+                return .Some(n)
+            }
+            seen += 1
+        }
+        at = end + 1
+    }
+    .None
+}
+
+priv fn ProcessFacts.read_proc(mut f: ProcessFacts) needs { Os } {
+    if !std.os.linux() { return }
+    let b = std.bytes.Bytes.new()
+    if proc_file(b"/proc/self/statm", mut b) {
+        // _SC_PAGESIZE
+        let page = Calls.sysconf(30)
+        let unit: u64 = if page > 0 { page.to_u64() } else { 4096 }
+        f.virtual_bytes = field(b.view_of(), 0).map { move n => n.saturating_mul(unit) }
+        f.resident_bytes = field(b.view_of(), 1).map { move n => n.saturating_mul(unit) }
+    }
+    if proc_file(b"/proc/self/stat", mut b) {
+        // Fields after the name in parentheses, which may hold spaces and parentheses.
+        if std.bytes.rfind_byte(b.view_of(), ')') is .Some(close) {
+            let rest = b.view_of()[close + 1..]
+            f.threads = field(rest, 17)
+            // The start, in ticks since boot. _SC_CLK_TCK and CLOCK_BOOTTIME.
+            let hz = Calls.sysconf(2)
+            let (up_ns, ok) = read_clock(7)
+            if field(rest, 19) is .Some(ticks) && hz > 0 && ok {
+                let started = ticks.saturating_mul(1_000_000) / hz.to_u64()
+                let now = wall_us()
+                let up = up_ns / 1000
+                if up >= started && now >= up - started { f.start_us = .Some(now - (up - started)) }
+            }
+        }
+    }
+}
+
+priv fn wall_us() -> u64 needs { Os } {
+    let t = wall_time()
+    if t.s < 0 { 0 } else { t.s.to_u64() * 1_000_000 + t.ns.to_u64() / 1000 }
+}
+
+/// Counts the entries of `/proc/self/fd`, or asks libproc for the size of the list. The
+/// descriptor that reads the directory is one of them.
+priv fn count_fds() -> Option<u64> needs { Os } {
+    let block: [u8; 4096] = [0; 4096]
+    if std.os.linux() {
+        let fd = open_read(b"/proc/self/fd", b"") ?? return .None
+        defer close(fd)
+        let number: i64 = if std.os.host_cpu() is .X86_64 { 217 } else { 61 }
+        let count: u64 = 0
+        while true {
+            let n = Calls.getdents64(number, fd, mut block, 4096)
+            if n <= 0 { break }
+            let at: u64 = 0
+            // struct linux_dirent64: inode, offset, record length (2 bytes at 16), type, name
+            while at + 20 <= n.to_u64() {
+                let size = block[at + 16].to_u64() | (block[at + 17].to_u64() << 8)
+                if block[at + 19] != '.' { count += 1 }
+                if size == 0 { break }
+                at += size
+            }
+        }
+        .Some(count)
+    } else {
+        let total: u64 = 0
+        let room: u64 = 4096
+        let list: Vec<u8> = []
+        // PROC_PIDLISTFDS writes 8 bytes for each; a full buffer may have left some out.
+        while room <= 1 << 26 {
+            list = Vec.filled(room, 0u8)
+            let n = Calls.proc_pidinfo(Calls.getpid(), 1, 0, mut list, room.to_i32())
+            if n <= 0 { return .None }
+            total = n.to_u64()
+            if total < room { break }
+            room *= 2
+        }
+        .Some(total / 8)
+    }
+}
+
+priv fn ProcessFacts.read_libproc(mut f: ProcessFacts) needs { Os } {
+    if std.os.linux() { return }
+    let info: [u8; 136] = [0; 136]
+    // PROC_PIDTASKINFO: struct proc_taskinfo of 96 bytes.
+    if Calls.proc_pidinfo(Calls.getpid(), 4, 0, mut info, 96) == 96 {
+        f.virtual_bytes = .Some(std.bytes.load_u64_le(info, 0))
+        f.resident_bytes = .Some(std.bytes.load_u64_le(info, 8))
+        f.threads = .Some(le32(info, 84).to_u64())
+    }
+    // PROC_PIDTBSDINFO: struct proc_bsdinfo of 136 bytes, which ends with the start time.
+    if Calls.proc_pidinfo(Calls.getpid(), 3, 0, mut info, 136) == 136 {
+        f.start_us = .Some(std.bytes.load_u64_le(info, 120).saturating_mul(1_000_000).saturating_add(std.bytes.load_u64_le(info, 128)))
+    }
+}

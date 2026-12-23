@@ -1,0 +1,89 @@
+namespace sys
+
+/// Bytes of a `struct sockaddr_un` on Linux; macOS has 106.
+priv const UNIX_MAX: u64 = 110
+
+/// Writes the address of a Unix socket and answers its length. A name that starts with `@` is
+/// abstract on Linux: a zero byte and the name, with no file and no final zero.
+priv fn encode_unix(path: [u8], mut out: [u8]) -> u32 fails { std.os.Errno } {
+    let room: u64 = if std.os.linux() { 108 } else { 104 }
+    if path.len() == 0 { fail std.os.Errno { code: std.os.EINVAL } }
+    let hidden = std.os.linux() && path[0] == '@'
+    if path.len() > (if hidden { room } else { room - 1 }) { fail std.os.Errno { code: std.os.ENAMETOOLONG } }
+    let len = path.len() + 2 + (if hidden { 0u64 } else { 1 })
+    if std.os.linux() { out[0] = 1; out[1] = 0 } else { out[0] = len.to_u8(); out[1] = 1 }
+    for i in 0..path.len() {
+        if path[i] == 0 { fail std.os.Errno { code: std.os.EINVAL } }
+        out[i + 2] = path[i]
+    }
+    if hidden { out[2] = 0 } else { out[path.len() + 2] = 0 }
+    len.to_u32()
+}
+
+/// Listens on a Unix socket at `path`, for the owner alone (mode 0600). A socket file nothing
+/// listens on is what a process that is gone left behind, and is replaced. Fails with
+/// `EADDRINUSE` when a process listens there or the file is no socket.
+pub fn listen_unix(path: [u8]) -> i32 needs { Os } fails { std.os.Errno } {
+    let raw: [u8; 110] = [0; 110]
+    let len = encode_unix(path, mut raw)?
+    let fd = open_socket(1, 1)?
+    errdefer close(fd)
+    try { let _ = Calls.bind(fd, raw, len)? } catch { e => {
+        if e.code != std.os.EADDRINUSE || !is_stale(path)? { fail e }
+        remove_file(path)?
+        let _ = Calls.bind(fd, raw, len)?
+    } }
+    // Nothing connects before `listen`, so the mode is in place before the first client.
+    let name: [u8; 1024] = [0; 1024]
+    join_path(path, b"", mut name)?
+    let _ = Calls.chmod(name, 0x180)?
+    let _ = Calls.listen(fd, 16)?
+    fd
+}
+
+priv fn is_stale(path: [u8]) -> bool needs { Os } fails { std.os.Errno } {
+    let name: [u8; 1024] = [0; 1024]
+    join_path(path, b"", mut name)?
+    let st = std.sys.stat_of(0, 0)
+    let _ = Calls.lstat(name, mut st)?
+    if !(facts_of(st).kind is .Socket) { return false }
+    let tried: Option<i32> = try { .Some(connect_unix(path)?) } catch { e => if is_refused(e) { .None } else { fail e } }
+    match tried {
+        .Some(fd) => { close(fd); false }
+        .None => true,
+    }
+}
+
+pub fn remove_file(path: [u8]) needs { Os } fails { std.os.Errno } {
+    let name: [u8; 1024] = [0; 1024]
+    join_path(path, b"", mut name)?
+    let _ = Calls.unlink(name)?
+}
+
+/// Connects to a Unix socket. It is connected or refused at once; the descriptor is nonblocking.
+pub fn connect_unix(path: [u8]) -> i32 needs { Os } fails { std.os.Errno } {
+    let raw: [u8; 110] = [0; 110]
+    let len = encode_unix(path, mut raw)?
+    let fd = open_socket(1, 1)?
+    errdefer close(fd)
+    let _ = Calls.connect(fd, raw, len)?
+    fd
+}
+
+/// Sends service notifications (`sd_notify`) to the datagram socket a service manager named in
+/// `NOTIFY_SOCKET`.
+pub struct Notifier { priv fd: i32, priv addr: Vec<u8> }
+
+/// `name` is the value of `NOTIFY_SOCKET`: a path, or `@` and an abstract name.
+pub fn Notifier.open(name: [u8]) -> Notifier needs { Os } fails { std.os.Errno } {
+    let raw: [u8; 110] = [0; 110]
+    let len = encode_unix(name, mut raw)?
+    Notifier { fd: open_socket(1, 2)?, addr: raw[..len.to_u64()].to_vec() }
+}
+
+/// Sends newline-separated `KEY=value` assignments.
+pub fn Notifier.notify(n: Notifier, state: [u8]) needs { Os } fails { std.os.Errno } {
+    let _ = Calls.sendto(n.fd, state, if std.os.linux() { 0x4000 } else { 0 }, n.addr, n.addr.len().to_u32())?
+}
+
+pub fn Notifier.close(move n: Notifier) needs { Os } { sys.close(n.fd) }

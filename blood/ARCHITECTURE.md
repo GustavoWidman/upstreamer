@@ -371,12 +371,46 @@ upstream.Probes: a core's active checks
 ### observe
 
 ```
-observe.Local: a core's counters of one generation; publish(mut l, hub) adds them to the shared ones
-observe.render(hub, mut out: Bytes)
-observe.start(mut l, o: plan.Observe, mut x: Exchange, now_ns) -> Started
-observe.finish(mut l, s: Started, x: Exchange, status: u16, bytes: u64, now_ns)
-observe.Log: buffered lines per file; flush(mut l) needs { sys.Os }
+observe.Hub: linear; the totals of the process, by label, for as long as it runs; every holder adds to the same ones
+Hub.new(version: str, started_us: u64) -> Hub           share(h) -> Hub           release(move h)
+Hub.serving(h, generation: u64)                         before the reload's answer goes out
+Hub.reloaded(h, ok: bool)                               every reload, applied or rejected
+
+observe.Files: linear; the open log files of one generation, by the index in `Plan.access_logs`
+Files.open(paths: [str], mut failures: Vec<observe.OpenFailure>) -> Files needs { sys.Os }     OpenFailure { path, errno }
+Files.share(f) -> Files                                 Files.release(move f) needs { sys.Os }  the last one closes them
+
+observe.Local: linear; one core's accounting of one generation, with or without metrics and logs
+Local.new(hub: Hub, files: Files, p: plan.Plan) -> Local        takes shares of both; the control loop makes one per core
+Local.tick(mut l, now_ns) -> u64 needs { sys.Os }       once a second for every generation a core still holds: adds the
+                                                        counts to the hub, writes the lines, answers how many were dropped
+Local.supersede(mut l) needs { sys.Os }                 when the core adopts the next generation, before its first request:
+                                                        writes what is buffered; later lines are written at once
+Local.release(move l, now_ns) needs { sys.Os }          with the generation; nothing counted is lost
+
+observe.start(mut l, o: plan.Observe, mut x, now_ns) -> Started          Copy; before any rewrite; only for a site with `observe`
+observe.upstream_started(mut x, now_ns)                 before the first attempt
+observe.upstream_answered(mut x, status: u16, now_ns)   the last attempt's response head
+observe.upstream_failed(mut x, cause: observe.Cause, now_ns)             Connect, Timeout, Tls, Reset, Status
+observe.finish(mut l, s: Started, x, status: u16, bytes: u64, now_ns, unix_ms: u64) needs { sys.Os }
+                                                        once, when the response or tunnel ends; the Local of its start
+Local.accepted / closed(mut l, listener: plan.ListenerKey)      Local.handshake(mut l, listener, ok: bool)
+                                                        any Local will do: use the current generation's
+Local.began / ended(mut l, origin: u16)                 a request of a pool in flight; both on the same Local
+Local.retried / hint_dropped(mut l, origin: u16)        an attempt moved off the origin; a 103 not passed on
+
+observe.render(mut l, now_ns, process: observe.Process, healthy: |u16| -> bool, evictions: |u16| -> u64, mut out: Bytes)
+                                                        the body of a `metrics` step, of type observe.CONTENT_TYPE;
+                                                        `healthy` takes an origin, `evictions` a limit table
+observe.series(p: plan.Plan) -> u64                     the most series a plan exposes, for `check`
+observe.Process { cpu_us, resident_bytes, virtual_bytes, open_fds, max_fds, threads, start_us }      Option but cpu_us
+
+observe.log.error / warn / info(text: str) needs { sys.Os }     one line on stderr with its journald priority
+observe.log.debug(text)                                 callers ask `observe.log.wants_debug(UPSTREAMER_DEBUG)` once
 ```
+
+A limit rejection is read from `x.refused`, the request's series from `x.route`, its origin from
+`x.origin`. Counts are plain memory of the core; only `tick`, `release` and `render` lock the hub.
 
 ### sys
 
@@ -396,6 +430,17 @@ sys.sendfile(sock, file, offset, len) -> u64            shutdown_write / close /
 sys.pending(fd) -> Pending { Nothing, Bytes, Closed }   is_reusable(fd) -> bool   unsent(fd) -> Option<u64>
 sys.open_read(root, rel) -> i32    facts(fd) / facts_at(root, rel) -> FileFacts { kind, size, mtime_ns, dev, ino }
 sys.pread(fd, mut b: Bytes, offset, len) -> u64         open_append(path) -> i32   append(fd, d) -> u64
+sys.Udp.open(addr) / fd(u) / local(u)
+Udp.receive(mut u) -> u64          until would_block; datagram(i) -> Datagram { from, to, ecn, start, len }; data(mut u, d) -> [u8]
+Udp.send(mut u, to, from: IpAddr, ecn, d: [u8], segment) -> u64     bytes that left: go on from there
+sys.monotonic_ns() -> u64          wall_time() -> WallTime { s, ns }
+sys.open_signals() -> i32          before any thread starts; next_signal(fd) -> Option<Signal { Hangup, Interrupt, Terminate }>
+sys.listen_unix(path) / connect_unix(path) -> i32       remove_file(path)
+sys.Notifier.open(name) / notify(n, state)              name is the value of NOTIFY_SOCKET
+sys.open_questions() -> Channel<Question>               one per process; answer_questions(q) fills a thread of its own
+sys.Lookups.new(waker) / ask(l, q, tag, host, port) / next(l) -> Option<Answer { tag, addrs, error }>
+sys.literal_addr(host, port) -> Option<SocketAddr>      an address needs no lookup
+sys.allowed_cpus() -> Vec<u32>     pin(cpu)             ProcessFacts.read() -> ProcessFacts
 sys.would_block / is_reset / is_refused / is_exhausted / is_missing (e: std.os.Errno) -> bool
 ```
 

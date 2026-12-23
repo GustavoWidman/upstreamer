@@ -1,0 +1,74 @@
+namespace sys
+
+/// Nanoseconds of a clock that only goes forward, from an arbitrary start.
+@inline
+pub fn monotonic_ns() -> u64 needs { Os } { read_clock(if std.os.linux() { 1 } else { 6 }).0 }
+
+/// A moment as seconds since 1970 and the nanoseconds after them.
+@derive(Copy, Eq)
+pub struct WallTime { s: i64, ns: u32 }
+
+pub fn wall_time() -> WallTime needs { Os } {
+    let t: [Timespec; 1] = [Timespec { sec: 0, nsec: 0 }]
+    let _ = Calls.clock_gettime(0, mut t) ?? 0
+    WallTime { s: t[0].sec, ns: t[0].nsec.to_u32() }
+}
+
+priv fn read_clock(id: i32) -> (u64, bool) needs { Os } {
+    let t: [Timespec; 1] = [Timespec { sec: 0, nsec: 0 }]
+    let ok = try { let _ = Calls.clock_gettime(id, mut t)?; true } catch { _ => false }
+    (t[0].sec.to_u64() * 1_000_000_000 + t[0].nsec.to_u64(), ok)
+}
+
+@derive(Copy, Eq)
+pub enum Signal { Hangup, Interrupt, Terminate }
+
+/// SIGHUP, SIGINT and SIGTERM as a `sigset_t`, which is 4 bytes on macOS and 128 on Linux:
+/// signal `n` is bit `n - 1`.
+priv const WATCHED: [u64; 16] = [0x4003, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Keeps SIGHUP, SIGINT and SIGTERM from ending the process, and answers a descriptor that
+/// becomes readable when one arrives: a signalfd on Linux, a kqueue of its own on macOS.
+///
+/// `main` calls it before it starts a thread: on Linux a thread takes the blocked signals from
+/// the one that starts it, and a thread without them would be ended by the signal.
+pub fn open_signals() -> i32 needs { Os } fails { std.os.Errno } {
+    if std.os.linux() {
+        let _ = Calls.pthread_sigmask(0, WATCHED, 0)
+        // SFD_NONBLOCK | SFD_CLOEXEC
+        Calls.signalfd(-1, WATCHED, 0x80800)?
+    } else {
+        let kq = Calls.kqueue()?
+        errdefer close(kq)
+        set_cloexec(kq)?
+        let none: [Kevent; 1] = [NO_EVENT]
+        for number in [1i32, 2, 15] {
+            // EVFILT_SIGNAL sees a signal that is ignored, and an ignored one does nothing else.
+            let watch: [Kevent; 1] = [Kevent { ident: number.to_u64(), filter: -6, flags: 0x21, fflags: 0, data: 0, udata: 0 }]
+            let _ = Calls.kevent(kq, watch, 1, mut none, 0, NO_WAIT)?
+            let _ = Calls.signal(number, 1)
+        }
+        kq
+    }
+}
+
+/// The next signal that arrived, or none. Several of one kind may count as one.
+pub fn next_signal(fd: i32) -> Option<Signal> needs { Os } {
+    let number: u64 = if std.os.linux() {
+        // struct signalfd_siginfo starts with the number.
+        let info: [u8; 128] = [0; 128]
+        let n = Calls.read(fd, mut info) ?? 0
+        if n < 128 { 0 } else { le32(info, 0).to_u64() }
+    } else {
+        let none: [Kevent; 1] = [NO_EVENT]
+        let got: [Kevent; 1] = [NO_EVENT]
+        let n = Calls.kevent(fd, none, 0, mut got, 1, NO_WAIT) ?? 0
+        if n < 1 { 0 } else { got[0].ident }
+    }
+    match number {
+        1 => .Some(.Hangup),
+        2 => .Some(.Interrupt),
+        15 => .Some(.Terminate),
+        _ => .None,
+    }
+}

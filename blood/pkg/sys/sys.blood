@@ -37,6 +37,16 @@ pub shareable extern service Calls {
     priv fn writev(fd: i32, @ptr iov: [u64], n: i32) -> i64 fails { std.os.Errno } = "writev"
     priv fn ioctl(fd: i32, request: u64, ...@ptr mut value: [i32]) -> i32 fails { std.os.Errno } = "ioctl"
     priv fn signal(number: i32, handler: u64) -> u64 = "signal"
+    priv fn read(fd: i32, mut d: [u8]) -> i64 fails { std.os.Errno } = "read"
+    priv fn sendto(fd: i32, d: [u8], flags: i32, @ptr addr: [u8], len: u32) -> i64 fails { std.os.Errno } = "sendto"
+    priv fn lstat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "lstat"
+    priv fn chmod(@ptr path: [u8], mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    priv fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink"
+    priv fn clock_gettime(id: i32, @ptr mut t: [Timespec]) -> i32 fails { std.os.Errno } = "clock_gettime"
+    priv fn sysconf(name: i32) -> i64 = "sysconf"
+    priv fn getrusage(who: i32, @ptr mut usage: [u64]) -> i32 fails { std.os.Errno } = "getrusage"
+    priv fn getrlimit(what: i32, @ptr mut limit: [u64]) -> i32 fails { std.os.Errno } = "getrlimit"
+    priv fn getpid() -> i32 = "getpid"
     priv fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
     priv fn stat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat"
     priv fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat"
@@ -60,6 +70,21 @@ pub shareable extern service Calls {
     @target(os: "linux")
     priv fn eventfd(value: u32, flags: i32) -> i32 fails { std.os.Errno } = "eventfd"
 
+    /// Blocks the signals of `set` in the calling thread; the mask it had is not asked for.
+    @target(os: "linux")
+    priv fn pthread_sigmask(how: i32, @ptr set: [u64], old: u64) -> i32 = "pthread_sigmask"
+    @target(os: "linux")
+    priv fn signalfd(fd: i32, @ptr set: [u64], flags: i32) -> i32 fails { std.os.Errno } = "signalfd"
+    @target(os: "linux")
+    priv fn sched_getaffinity(pid: i32, len: u64, @ptr mut set: [u64]) -> i32 fails { std.os.Errno } = "sched_getaffinity"
+    @target(os: "linux")
+    priv fn sched_setaffinity(pid: i32, len: u64, @ptr set: [u64]) -> i32 fails { std.os.Errno } = "sched_setaffinity"
+    /// Through `syscall`: musl has no function of this name.
+    @target(os: "linux")
+    priv fn getdents64(number: i64, ...fd: i32, @ptr mut block: [u8], len: u64) -> i64 = "syscall"
+
+    @target(os: "macos")
+    priv fn proc_pidinfo(pid: i32, what: i32, arg: u64, @ptr mut info: [u8], len: i32) -> i32 = "proc_pidinfo"
     @target(os: "macos")
     priv fn accept(fd: i32, @ptr mut addr: [u8], @ptr mut len: [u32]) -> i32 fails { std.os.Errno } = "accept"
     /// `len` goes in as the bytes to send and comes back as the bytes sent, also when the call

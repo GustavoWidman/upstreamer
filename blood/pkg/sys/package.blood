@@ -6,11 +6,13 @@ Package {
     name: "sys"
     ffi: Ffi {
         symbols: [
-            "accept", "accept4", "bind", "close", "connect", "epoll_create1", "epoll_ctl", "epoll_wait",
-            "eventfd", "fcntl", "fstat", "getpeername", "getsockname", "getsockopt", "ioctl", "kevent",
-            "kqueue", "listen", "memmove", "open", "recv", "recvmmsg", "recvmsg", "send",
-            "sendfile", "sendmsg", "setsockopt", "shutdown", "signal",
-            "socket", "stat", "write", "writev",
+            "accept", "accept4", "bind", "chmod", "clock_gettime", "close", "connect",
+            "epoll_create1", "epoll_ctl", "epoll_wait", "eventfd", "fcntl", "fstat", "getpeername",
+            "getpid", "getrlimit", "getrusage", "getsockname", "getsockopt", "ioctl", "kevent",
+            "kqueue", "listen", "lstat", "memmove", "open", "proc_pidinfo", "pthread_sigmask",
+            "read", "recv", "recvmmsg", "recvmsg", "sched_getaffinity", "sched_setaffinity", "send",
+            "sendfile", "sendmsg", "sendto", "setsockopt", "shutdown", "signal", "signalfd",
+            "socket", "stat", "syscall", "sysconf", "unlink", "write", "writev",
         ]
     }
 }

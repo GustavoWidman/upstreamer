@@ -1,0 +1,92 @@
+/// Name lookup away from the cores.
+///
+/// `getaddrinfo` blocks for as long as a name server takes, so a core never calls it. It puts
+/// the name in a queue all cores share and goes on; a thread that does nothing else makes the
+/// call, puts the answer in the core's own queue and wakes the core's poller.
+namespace sys
+
+/// One question on its way to the thread that answers it.
+pub linear struct Question { priv tag: u64, priv host: str, priv port: u16, priv to: std.sync.Sink<Answer>, priv waker: Waker }
+
+pub struct Answer {
+    /// The number the question was asked with.
+    tag: u64,
+    /// In the order the system prefers them; empty when the lookup failed.
+    addrs: Vec<std.sys.SocketAddr>,
+    /// Why there are none.
+    error: str,
+}
+
+/// One core's end: what it asked and the answers that came.
+///
+/// Its own sink keeps the queue open: a queue closes when its last sink is released.
+pub linear struct Lookups { priv answers: std.sync.Channel<Answer>, priv sink: std.sync.Sink<Answer>, priv waker: Waker }
+
+/// The queue of questions, one per process. `main` closes it (`Channel.close`) to end
+/// [[answer_questions]], and gives it to [[release_questions]] when every thread is done with it.
+pub fn open_questions() -> std.sync.Channel<Question> { std.sync.Channel.unbounded<Question>() }
+
+/// Answers questions until the queue is closed. It fills a thread, and more threads that run it
+/// answer more names at a time.
+pub fn answer_questions(questions: std.sync.Channel<Question>) needs { Os, std.sys.Dns } {
+    while true {
+        let ask = try { questions.recv()? } catch { _ => return }
+        let Question { tag, host, port, to, waker } = move ask
+        let answer = try {
+            Answer { tag, addrs: std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(host)?, port)?, error: "" }
+        } catch {
+            std.Malformed { .. } => Answer { tag, addrs: [], error: "the resolver gave no address" },
+            std.sys.DnsError.InvalidHost { .. } => Answer { tag, addrs: [], error: "not a host name" },
+            std.sys.DnsError.NotFound { .. } => Answer { tag, addrs: [], error: "no such host" },
+            std.sys.DnsError.TemporaryFailure { .. } => Answer { tag, addrs: [], error: "no answer from the name server" },
+            std.sys.DnsError.ServerFailure { .. } => Answer { tag, addrs: [], error: "the name server failed" },
+            std.sys.DnsError.OutOfMemory { .. } => Answer { tag, addrs: [], error: "out of memory" },
+            std.sys.DnsError.Platform { code, .. } => Answer { tag, addrs: [], error: "getaddrinfo failed with code $code" },
+        }
+        // A core that is gone wants no answer.
+        let _ = to.send(move answer)
+        std.sync.Sink.release(move to)
+        waker.wake()
+    }
+}
+
+pub fn release_questions(move questions: std.sync.Channel<Question>) {
+    std.sync.Channel.close_drain(move questions) { move ask =>
+        let Question { to, .. } = move ask
+        std.sync.Sink.release(move to)
+    }
+}
+
+pub fn Lookups.new(waker: Waker) -> Lookups {
+    let answers = std.sync.Channel.unbounded<Answer>()
+    let sink = answers.sink()
+    Lookups { answers: move answers, sink: move sink, waker }
+}
+
+/// Asks for the addresses of `host`. The answer comes later under `tag`, and wakes the poller.
+pub fn Lookups.ask(l: Lookups, questions: std.sync.Channel<Question>, tag: u64, host: str, port: u16) {
+    let ask = Question { tag, host: host.clone(), port, to: l.sink.share(), waker: l.waker }
+    match questions.send(move ask) {
+        .Ok(_) => {}
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            let Question { to, .. } = move item
+            std.sync.Sink.release(move to)
+        }
+    }
+}
+
+/// The next answer, or none yet.
+pub fn Lookups.next(l: Lookups) -> Option<Answer> {
+    match l.answers.try_recv() { .Ok(a) => .Some(move a), .Err(_) => .None }
+}
+
+pub fn Lookups.release(move l: Lookups) {
+    let Lookups { answers, sink, .. } = move l
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move answers)
+}
+
+/// The address `host` spells, when it is one: those need no lookup.
+pub fn literal_addr(host: str, port: u16) -> Option<std.sys.SocketAddr> {
+    try { .Some(std.sys.SocketAddr.parse_ip(host, port)?) } catch { _ => .None }
+}

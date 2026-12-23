@@ -34,6 +34,7 @@ pub struct Poller {
 @derive(Copy)
 pub struct Waker { priv fd: i32, priv token: u64 }
 
+priv const NO_EVENT: Kevent = Kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 }
 priv const NO_WAIT: Timespec = Timespec { sec: 0, nsec: 0 }
 
 /// A 32-bit word per part of an `epoll_event`: where the second word, the token, starts.
@@ -50,7 +51,7 @@ pub fn Poller.open() -> Poller needs { Os } fails { std.os.Errno } {
         let words: Vec<u32> = Vec.filled(BATCH * 4, 0u32)
         Poller { fd: Calls.epoll_create1(0x80000)?, words, events: [] }
     } else {
-        let events: Vec<Kevent> = Vec.filled(BATCH, Kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 })
+        let events: Vec<Kevent> = Vec.filled(BATCH, NO_EVENT)
         let fd = Calls.kqueue()?
         set_cloexec(fd)?
         Poller { fd, words: [], events }
@@ -116,7 +117,7 @@ pub fn Waker.wake(w: Waker) needs { Os } {
         let _ = Calls.write(w.fd, one) ?? 0
     } else {
         // NOTE_TRIGGER
-        let none: [Kevent; 1] = [Kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 }]
+        let none: [Kevent; 1] = [NO_EVENT]
         let trigger: [Kevent; 1] = [Kevent { ident: w.token, filter: -10, flags: 0, fflags: 0x0100_0000, data: 0, udata: w.token }]
         let _ = Calls.kevent(w.fd, trigger, 1, mut none, 0, NO_WAIT) ?? 0
     }
@@ -129,7 +130,7 @@ pub fn Poller.wait(mut p: Poller, ms: i32) -> u64 needs { Os } fails { std.os.Er
         if std.os.linux() {
             Calls.epoll_wait(p.fd, mut p.words, BATCH.to_i32(), ms)?
         } else {
-            let none: [Kevent; 1] = [Kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 }]
+            let none: [Kevent; 1] = [NO_EVENT]
             let left: i64 = if ms < 0 { 86_400_000 } else { ms.to_i64() }
             Calls.kevent(p.fd, none, 0, mut p.events, BATCH.to_i32(), Timespec { sec: left / 1000, nsec: left % 1000 * 1_000_000 })?
         }

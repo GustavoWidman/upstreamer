@@ -30,6 +30,9 @@ priv fn connected(first: [u8]) -> Pair needs { sys.Os } fails { std.os.Errno } {
     p.add_reader(listener, 2)?
     let _ = wait_for(mut p, 2, false)?
     let a = sys.accept(listener)?
+    // macOS gives the connection before its bytes.
+    p.add(a.fd, 3)?
+    let _ = wait_for(mut p, 3, false)?
     sys.Poller.close(move p)
     Pair { listener, client, server: a.fd, from: a.peer }
 }
