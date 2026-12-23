@@ -1,0 +1,228 @@
+namespace tls12
+
+/// What a client by hand keeps of a session: `Client` asks for no ticket and resumes none.
+struct Kept { ticket: Vec<u8>, master: [u8; 48], lifetime: u32, ok: bool }
+
+/// A whole handshake by hand for `hello`, with a server at the time `now_ms`. `ok` says that
+/// every message of the server was the one this side computes for itself.
+fn hand_full(hello: [u8], now_ms: u64, ctx: tls13.Context) -> Kept {
+    let s = Server.new(fx_seed(2), now_ms, tls13.ALPN_H2_H1, true)
+    let kept = Kept { ticket: [], master: [0; 48], lifetime: 0, ok: false }
+    try {
+        s.feed(hello, ctx)?
+        let flight = std.bytes.Bytes.new()
+        s.take(mut flight)
+        let f: [u8] = flight.view_of()
+        if s.resumed() || message_at(f, HS_SERVER_HELLO_DONE) == f.len { return kept }
+        let .Some(like) = suite_like(std.bytes.load_u16_be(f, 39 + f[38].to_u64())) else { return kept }
+        let hash: tls.HashAlg = like.hash()
+        let n: u64 = hash.len()
+        let randoms: [u8; 64] = [0; 64]
+        let _ = std.slice.copy_bytes(mut randoms[0..32], hello[6..38])
+        let _ = std.slice.copy_bytes(mut randoms[32..64], f[6..38])
+        let ske: u64 = message_at(f, HS_SERVER_KEY_EXCHANGE)
+        let group: tls.Group = loop (i: u64 = 0) {
+            if i == tls13.GROUPS.len { return kept }
+            if tls13.GROUPS[i].code() == std.bytes.load_u16_be(f, ske + 5) { break tls13.GROUPS[i] }
+            continue(i + 1)
+        }
+        let eph = tls13.Ephemeral.new(fx_seed(3), group)
+        let pre: [u8; 48] = [0; 48]
+        let pre_len: u64 = eph.shared(f[ske + 8..ske + 8 + f[ske + 7].to_u64()], mut pre)?
+        let transcript = tls13.Transcript.new(hash)
+        transcript.update(hello)
+        transcript.update(f)
+        let exchange = std.bytes.Bytes.new()
+        let body: u64 = open_message(mut exchange, HS_CLIENT_KEY_EXCHANGE)
+        let point: u64 = open_len(mut exchange, 1)
+        eph.push_share(mut exchange)
+        close_len(mut exchange, point, 1)
+        close_len(mut exchange, body, 3)
+        transcript.update(exchange.view_of())
+        let digest: [u8; 48] = [0; 48]
+        transcript.hash(mut digest)
+        if server_ext(f, EXT_EXTENDED_MASTER_SECRET) is .Some(_) {
+            master_secret_extended(hash, pre[0..pre_len], digest[0..n], mut kept.master)
+        } else {
+            master_secret(hash, pre[0..pre_len], randoms, mut kept.master)
+        }
+        s.feed(exchange.view_of(), ctx)?
+        s.cipher_change()?
+        let fin = std.bytes.Bytes.new()
+        let data: [u8; 12] = [0; 12]
+        finished_data(hash, kept.master, false, digest[0..n], mut data)
+        fin.push_bytes([HS_FINISHED, 0, 0, 12])
+        fin.push_bytes(data)
+        transcript.update(fin.view_of())
+        s.feed(fin.view_of(), ctx)?
+        let issued = std.bytes.Bytes.new()
+        s.take(mut issued)
+        if issued.len() > 0 {
+            let t: [u8] = issued.view_of()
+            if t[0] != HS_NEW_SESSION_TICKET || t.len != 10 + std.bytes.load_u16_be(t, 8).to_u64() { return kept }
+            kept.lifetime = std.bytes.load_u32_be(t, 4)
+            kept.ticket = std.slice.to_vec(t[10..t.len])
+            transcript.update(t)
+        }
+        let last = std.bytes.Bytes.new()
+        s.take_finished(mut last)
+        transcript.hash(mut digest)
+        finished_data(hash, kept.master, true, digest[0..n], mut data)
+        kept.ok = s.is_complete() && last.len() == 16 && std.bytes.eq(last.view_of()[4..16], data)
+        kept
+    } catch { tls13.Alert { .. } => kept }
+}
+
+/// How a server takes the ticket in a hello.
+@derive(Eq, Show, Copy)
+enum Took {
+    /// It resumed the session of `master`, and every message of it was right.
+    Resumed
+    /// It answered with a full handshake's flight.
+    Full
+    Refused { alert: u8 }
+    Wrong
+}
+
+fn hand_resume(hello: [u8], master: [u8; 48], now_ms: u64, ctx: tls13.Context) -> Took {
+    let s = Server.new(fx_seed(2), now_ms, tls13.ALPN_H2_H1, true)
+    try {
+        s.feed(hello, ctx)?
+        let flight = std.bytes.Bytes.new()
+        s.take(mut flight)
+        let f: [u8] = flight.view_of()
+        if !s.resumed() {
+            return if std.bytes.eq(message_types(f).view_of(), [HS_SERVER_HELLO, HS_CERTIFICATE, HS_SERVER_KEY_EXCHANGE, HS_SERVER_HELLO_DONE]) { Took.Full } else { Took.Wrong }
+        }
+        // One message, which gives the session id back and the name, the ticket and the
+        // point formats no answer.
+        let id: u64 = hello[38].to_u64()
+        if !std.bytes.eq(message_types(f).view_of(), [HS_SERVER_HELLO]) || !std.bytes.eq(f[38..39 + id], hello[38..39 + id]) { return Took.Wrong }
+        if server_ext(f, EXT_SERVER_NAME) is .Some(_) || server_ext(f, EXT_SESSION_TICKET) is .Some(_) || server_ext(f, EXT_EC_POINT_FORMATS) is .Some(_) { return Took.Wrong }
+        let .Some(like) = suite_like(std.bytes.load_u16_be(f, 39 + id)) else { return Took.Wrong }
+        let hash: tls.HashAlg = like.hash()
+        let n: u64 = hash.len()
+        let randoms: [u8; 64] = [0; 64]
+        let _ = std.slice.copy_bytes(mut randoms[0..32], hello[6..38])
+        let _ = std.slice.copy_bytes(mut randoms[32..64], f[6..38])
+        if !same_keys(s.keys(), .Some(key_block(like, master, randoms))) { return Took.Wrong }
+        let transcript = tls13.Transcript.new(hash)
+        transcript.update(hello)
+        transcript.update(f)
+        let digest: [u8; 48] = [0; 48]
+        transcript.hash(mut digest)
+        let data: [u8; 12] = [0; 12]
+        finished_data(hash, master, true, digest[0..n], mut data)
+        let first = std.bytes.Bytes.new()
+        s.take_finished(mut first)
+        if first.len() != 16 || !std.bytes.eq(first.view_of()[4..16], data) { return Took.Wrong }
+        transcript.update(first.view_of())
+        // The client's Finished before its change of keys is refused; after it, it ends the handshake.
+        s.cipher_change()?
+        transcript.hash(mut digest)
+        finished_data(hash, master, false, digest[0..n], mut data)
+        let fin = std.bytes.Bytes.new()
+        fin.push_bytes([HS_FINISHED, 0, 0, 12])
+        fin.push_bytes(data)
+        s.feed(fin.view_of(), ctx)?
+        let more = std.bytes.Bytes.new()
+        s.take(mut more)
+        s.take_finished(mut more)
+        if s.is_complete() && more.len() == 0 { Took.Resumed } else { Took.Wrong }
+    } catch { tls13.Alert { code } => Took.Refused { alert: code } }
+}
+
+fn server_at(now_ms: u64) -> Server { Server.new(fx_seed(2), now_ms, tls13.ALPN_H2_H1, true) }
+
+/// A hello for `name` that asks for a ticket, or offers `ticket` under a session id.
+fn asking(name: str, ticket: [u8]) -> Offer {
+    let o = offer(name)
+    o.with_ticket = true
+    o.ticket = std.slice.to_vec(ticket)
+    if ticket.len > 0 { o.session_id = std.slice.to_vec(fx_seed(40)) }
+    o
+}
+
+test "a ticket resumes its session, for its name, its suite and its lifetime" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let first: Kept = hand_full(asking("example.test", "").hello().view_of(), FX_NOW_MS, ctx)
+    assert first.ok && first.ticket.len() > 0 && first.lifetime == 43200
+    let again: Vec<u8> = asking("example.test", first.ticket.view_of()).hello()
+    assert hand_resume(again.view_of(), first.master, FX_NOW_MS + 1000, ctx) == Took.Resumed
+    // The same ticket once more, and at the end of its life.
+    assert hand_resume(again.view_of(), first.master, FX_NOW_MS + 43_199_000, ctx) == Took.Resumed
+    assert hand_resume(again.view_of(), first.master, FX_NOW_MS + 43_200_000, ctx) == Took.Full
+
+    // Another name of the same certificate.
+    assert hand_resume(asking("a.wild.test", first.ticket.view_of()).hello().view_of(), first.master, FX_NOW_MS, ctx) == Took.Full
+    // A hello that no longer offers the suite of the session.
+    let other = asking("example.test", first.ticket.view_of())
+    other.suites = [0xcca9, 0xc02c]
+    assert hand_resume(other.hello().view_of(), first.master, FX_NOW_MS, ctx) == Took.Full
+    // A ticket that was changed, one that is cut short, and bytes that are none.
+    let changed: Vec<u8> = std.slice.to_vec(first.ticket.view_of())
+    changed[20] = changed[20] ^ 1
+    assert hand_resume(asking("example.test", changed.view_of()).hello().view_of(), first.master, FX_NOW_MS, ctx) == Took.Full
+    assert hand_resume(asking("example.test", first.ticket.view_of()[0..40]).hello().view_of(), first.master, FX_NOW_MS, ctx) == Took.Full
+    assert hand_resume(asking("example.test", "not a ticket").hello().view_of(), first.master, FX_NOW_MS, ctx) == Took.Full
+    // A client that asks for no ticket resumes with one all the same, and is given no new one.
+    let quiet = asking("example.test", first.ticket.view_of())
+    quiet.session_id = []
+    assert hand_resume(quiet.hello().view_of(), first.master, FX_NOW_MS, ctx) == Took.Resumed
+}
+
+test "tickets follow the rotation of their keys, and are issued to those who ask" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let first: Kept = hand_full(asking("example.test", "").hello().view_of(), FX_NOW_MS, ctx)
+    assert first.ok
+    let again: Vec<u8> = asking("example.test", first.ticket.view_of()).hello()
+    ctx.tickets = ctx.tickets.rotated([5, 6, 7, 8], fx_seed(10))
+    assert hand_resume(again.view_of(), first.master, FX_NOW_MS, ctx) == Took.Resumed
+    ctx.tickets = ctx.tickets.rotated([9, 9, 9, 9], fx_seed(11))
+    assert hand_resume(again.view_of(), first.master, FX_NOW_MS, ctx) == Took.Full
+
+    // No ticket for a hello that asks for none, and none from a server that issues none.
+    let plain: Kept = hand_full(offer("example.test").hello().view_of(), FX_NOW_MS, ctx)
+    assert plain.ok && plain.ticket.len() == 0
+    assert server_ext(flight_for(asking("example.test", "").hello().view_of(), ctx, true).view_of(), EXT_SESSION_TICKET) is .Some(_)
+    let none = fx_context(fx_p256_cert(), fx_p256_key())
+    none.tickets.lifetime_secs = 0
+    let refused: Kept = hand_full(asking("example.test", "").hello().view_of(), FX_NOW_MS, none)
+    assert refused.ok && refused.ticket.len() == 0
+    assert server_ext(flight_for(asking("example.test", "").hello().view_of(), none, true).view_of(), EXT_SESSION_TICKET) is .None
+    assert hand_resume(again.view_of(), first.master, FX_NOW_MS, none) == Took.Full
+}
+
+test "a session keeps the kind of master secret it was made with" {
+    let ctx = fx_context(fx_rsa_cert(), fx_rsa_key())
+    let extended: Kept = hand_full(asking("example.test", "").hello().view_of(), FX_NOW_MS, ctx)
+    let o = asking("example.test", "")
+    o.extended = false
+    let plain: Kept = hand_full(o.hello().view_of(), FX_NOW_MS, ctx)
+    assert extended.ok && plain.ok
+
+    let with = asking("example.test", plain.ticket.view_of())
+    let without = asking("example.test", plain.ticket.view_of())
+    without.extended = false
+    assert hand_resume(without.hello().view_of(), plain.master, FX_NOW_MS, ctx) == Took.Resumed
+    // RFC 7627 §5.3: a hello that offers the extension gets a session that uses it.
+    assert hand_resume(with.hello().view_of(), plain.master, FX_NOW_MS, ctx) == Took.Full
+    let lost = asking("example.test", extended.ticket.view_of())
+    lost.extended = false
+    assert hand_resume(lost.hello().view_of(), extended.master, FX_NOW_MS, ctx) == Took.Refused { alert: tls13.HANDSHAKE_FAILURE }
+    assert hand_resume(asking("example.test", extended.ticket.view_of()).hello().view_of(), extended.master, FX_NOW_MS, ctx) == Took.Resumed
+}
+
+test "a resumed session takes no Finished before the change of keys, and none that is wrong" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let first: Kept = hand_full(asking("example.test", "").hello().view_of(), FX_NOW_MS, ctx)
+    let again: Vec<u8> = asking("example.test", first.ticket.view_of()).hello()
+    let s = server_at(FX_NOW_MS)
+    assert try { s.feed(again.view_of(), ctx)?; 0u8 } catch { tls13.Alert { code } => code } == 0
+    assert s.resumed() && s.keys() is .Some(_)
+    assert try { s.feed([HS_FINISHED, 0, 0, 12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], ctx)?; 0u8 } catch { tls13.Alert { code } => code } == tls13.UNEXPECTED_MESSAGE
+    let t = server_at(FX_NOW_MS)
+    assert try { t.feed(again.view_of(), ctx)?; t.cipher_change()?; 0u8 } catch { tls13.Alert { code } => code } == 0
+    assert try { t.feed([HS_FINISHED, 0, 0, 12, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], ctx)?; 0u8 } catch { tls13.Alert { code } => code } == tls13.DECRYPT_ERROR
+    assert !t.is_complete() && t.keys() is .None
+}
