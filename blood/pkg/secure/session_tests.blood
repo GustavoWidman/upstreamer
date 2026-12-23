@@ -1,0 +1,581 @@
+namespace secure
+
+fn fx_seed(n: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0; 32]
+    for i in 0..32 { s[i] = n ^ i.to_u8().wrapping_mul(37) }
+    s
+}
+
+fn fx_tickets() -> tls13.TicketKeys { tls13.TicketKeys.new([1, 2, 3, 4], fx_seed(9), 43200) }
+
+fn fx_pair(move names: Vec<str>, cert: str, key: str) -> Pair {
+    Pair { names, cert_path: "site.crt", key_path: "site.key", cert: .Ok(std.slice.to_vec(cert)), key: .Ok(std.slice.to_vec(key)) }
+}
+
+/// `example.test` with a P-256 certificate and `*.wild.test` with an RSA one.
+fn fx_certs() -> Certs {
+    let sources: Vec<Pair> = [fx_pair(["example.test"], fx_p256_cert(), fx_p256_key()), fx_pair(["*.wild.test"], fx_rsa_cert(), fx_rsa_key())]
+    let (certs, problems) = Certs.load(sources, Certs.new(fx_tickets()), fx_tickets(), fx_seed(8), FX_NOW_MS)
+    assert problems.len() == 0
+    certs
+}
+
+fn fx_trust() -> tls13.Trust { verifying(roots(fx_ca())) }
+
+fn fx_name(host: str) -> tls.ServerName {
+    tls.ServerName.parse(host) catch { _ => tls.ServerName.Dns { name: host.clone() } }
+}
+
+/// What is between a client and a server: the bytes on their way, the bytes that arrived and
+/// are not read yet, the application data each side was handed, and how each side ended.
+struct Link {
+    to_server: std.bytes.Bytes
+    to_client: std.bytes.Bytes
+    rx_server: std.bytes.Bytes
+    rx_client: std.bytes.Bytes
+    at_server: std.bytes.Bytes
+    at_client: std.bytes.Bytes
+    end_server: Option<Closed>
+    end_client: Option<Closed>
+}
+
+fn Link.new() -> Link {
+    Link {
+        to_server: std.bytes.Bytes.new(), to_client: std.bytes.Bytes.new(),
+        rx_server: std.bytes.Bytes.new(), rx_client: std.bytes.Bytes.new(),
+        at_server: std.bytes.Bytes.new(), at_client: std.bytes.Bytes.new(),
+        end_server: .None, end_client: .None,
+    }
+}
+
+fn Link.server_reads(mut l: Link, mut s: Session, certs: Certs, chunk: u64) -> bool {
+    let moved: bool = l.to_server.len() > 0
+    while l.to_server.len() > 0 {
+        let n: u64 = if chunk == 0 || l.to_server.len() < chunk { l.to_server.len() } else { chunk }
+        l.rx_server.push_bytes(l.to_server.view_of()[0..n])
+        l.to_server.consume(n)
+        if l.end_server is .None {
+            let rx = std.mem.take(mut l.rx_server)
+            let plain = std.mem.take(mut l.at_server)
+            let tx = std.mem.take(mut l.to_client)
+            l.end_server = try { s.feed(mut rx, mut plain, mut tx, certs.tls)?; .None } catch { c => .Some(c) }
+            l.rx_server = rx
+            l.at_server = plain
+            l.to_client = tx
+        }
+    }
+    moved
+}
+
+fn Link.client_reads(mut l: Link, mut c: Session, trust: tls13.Trust, chunk: u64) -> bool {
+    let moved: bool = l.to_client.len() > 0
+    while l.to_client.len() > 0 {
+        let n: u64 = if chunk == 0 || l.to_client.len() < chunk { l.to_client.len() } else { chunk }
+        l.rx_client.push_bytes(l.to_client.view_of()[0..n])
+        l.to_client.consume(n)
+        if l.end_client is .None {
+            let rx = std.mem.take(mut l.rx_client)
+            let plain = std.mem.take(mut l.at_client)
+            let tx = std.mem.take(mut l.to_server)
+            l.end_client = try { c.feed_client(mut rx, mut plain, mut tx, trust)?; .None } catch { c => .Some(c) }
+            l.rx_client = rx
+            l.at_client = plain
+            l.to_server = tx
+        }
+    }
+    moved
+}
+
+/// Carries bytes both ways, `chunk` at a time (all at once for zero), until none are left.
+fn Link.run(mut l: Link, mut c: Session, mut s: Session, certs: Certs, trust: tls13.Trust, chunk: u64) {
+    if l.end_client is .None && !c.is_ready() {
+        let rx = std.mem.take(mut l.rx_client)
+        let plain = std.mem.take(mut l.at_client)
+        let tx = std.mem.take(mut l.to_server)
+        l.end_client = try { c.feed_client(mut rx, mut plain, mut tx, trust)?; .None } catch { e => .Some(e) }
+        l.rx_client = rx
+        l.at_client = plain
+        l.to_server = tx
+    }
+    for _ in 0..100_000 {
+        let a: bool = l.server_reads(mut s, certs, chunk)
+        let b: bool = l.client_reads(mut c, trust, chunk)
+        if !a && !b { break }
+    }
+}
+
+fn Link.is_clean(l: Link) -> bool { l.end_client is .None && l.end_server is .None }
+
+/// A client and a server that have finished their handshake over `l`.
+fn connected(mut l: Link, certs: Certs, host: str, move ticket: Option<tls13.Ticket>, chunk: u64) -> (Session, Session) {
+    let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name(host), tls13.ALPN_H1, move ticket)
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    l.run(mut c, mut s, certs, fx_trust(), chunk)
+    (c, s)
+}
+
+fn pattern(n: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { out.push_byte((i % 251).to_u8()) }
+    out
+}
+
+test "a handshake over records, whatever the size of the pieces that arrive" {
+    let certs = fx_certs()
+    for chunk in [0u64, 1, 2, 7, 100, 1400, 16384] {
+        let l = Link.new()
+        let (c, s) = connected(mut l, certs, "example.test", .None, chunk)
+        assert l.is_clean() && c.is_ready() && s.is_ready()
+        assert std.bytes.eq(c.alpn(), "http/1.1") && std.bytes.eq(s.alpn(), "http/1.1")
+        assert std.bytes.eq(s.server_name(), "example.test") && !s.resumed() && !c.resumed()
+        assert s.suite() == .Some(tls.CipherSuite.Aes128GcmSha256) && c.suite() == s.suite()
+        assert l.at_client.len() == 0 && l.at_server.len() == 0
+        assert l.rx_client.len() == 0 && l.rx_server.len() == 0
+        // The ticket waits for the first response.
+        assert l.to_client.len() == 0 && c.take_ticket() is .None
+        c.seal("GET / HTTP/1.1\r\n\r\n", mut l.to_server)
+        l.run(mut c, mut s, certs, fx_trust(), chunk)
+        assert std.bytes.eq(l.at_server.view_of(), "GET / HTTP/1.1\r\n\r\n")
+        s.seal("HTTP/1.1 200 OK\r\n\r\n", mut l.to_client)
+        l.run(mut c, mut s, certs, fx_trust(), chunk)
+        assert std.bytes.eq(l.at_client.view_of(), "HTTP/1.1 200 OK\r\n\r\n")
+        assert c.take_ticket() is .Some(_) && l.is_clean()
+    }
+}
+
+test "the first bytes of a client are one record that says 0x0301 and holds its hello" {
+    let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let ok: bool = try { c.feed_client(mut rx, mut plain, mut tx, fx_trust())?; true } catch { _ => false }
+    assert ok && !c.is_ready()
+    assert tx.byte(0) == HANDSHAKE && tx.byte(1) == 3 && tx.byte(2) == 1
+    assert std.bytes.load_u16_be(tx.view_of(), 3).to_u64() == tx.len() - 5
+    assert tx.byte(5) == 1 && std.bytes.load_u24_be(tx.view_of(), 6).to_u64() == tx.len() - 9
+    // Nothing more until the server answers.
+    let before: u64 = tx.len()
+    let again: bool = try { c.feed_client(mut rx, mut plain, mut tx, fx_trust())?; true } catch { _ => false }
+    assert again && tx.len() == before
+}
+
+test "middlebox compatibility: one change_cipher_spec each way, in the clear" {
+    let certs = fx_certs()
+    let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let hello = std.bytes.Bytes.new()
+    let _ = try { c.feed_client(mut rx, mut plain, mut hello, fx_trust())?; true } catch { _ => false }
+    let flight = std.bytes.Bytes.new()
+    let _ = try { s.feed(mut hello, mut plain, mut flight, certs.tls)?; true } catch { _ => false }
+    // ServerHello, then change_cipher_spec, then protected records.
+    let first: u64 = 5 + std.bytes.load_u16_be(flight.view_of(), 3).to_u64()
+    assert flight.byte(0) == HANDSHAKE && flight.byte(5) == 2
+    assert std.bytes.eq(flight.view_of()[first..first + 6], COMPAT_RECORD)
+    assert flight.byte(first + 6) == APPLICATION_DATA
+    let second = std.bytes.Bytes.new()
+    let _ = try { c.feed_client(mut flight, mut plain, mut second, fx_trust())?; true } catch { _ => false }
+    assert c.is_ready()
+    assert std.bytes.eq(second.view_of()[0..6], COMPAT_RECORD) && second.byte(6) == APPLICATION_DATA
+    let none = std.bytes.Bytes.new()
+    let done: bool = try { s.feed(mut second, mut plain, mut none, certs.tls)?; true } catch { _ => false }
+    assert done && s.is_ready() && none.len() == 0 && plain.len() == 0
+}
+
+test "application data crosses both ways in full records" {
+    let certs = fx_certs()
+    for chunk in [0u64, 1000, 16384 + 22, 40_000] {
+        let l = Link.new()
+        let (c, s) = connected(mut l, certs, "a.wild.test", .None, 0)
+        let data = pattern(300_000)
+        c.seal(data.view_of(), mut l.to_server)
+        // 18 full records and the rest: 22 bytes around each.
+        assert l.to_server.len() == 300_000 + 19 * 22
+        assert std.bytes.load_u16_be(l.to_server.view_of(), 3) == 16384 + 17
+        s.seal(data.view_of()[0..70_000], mut l.to_client)
+        l.run(mut c, mut s, certs, fx_trust(), chunk)
+        assert l.is_clean()
+        assert std.bytes.eq(l.at_server.view_of(), data.view_of())
+        assert std.bytes.eq(l.at_client.view_of(), data.view_of()[0..70_000])
+    }
+}
+
+test "a session resumes from the ticket of the one before" {
+    let certs = fx_certs()
+    let l = Link.new()
+    let (c, s) = connected(mut l, certs, "example.test", .None, 0)
+    s.seal("first", mut l.to_client)
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    let ticket = c.take_ticket()
+    assert ticket is .Some(_) && c.take_ticket() is .None
+    let m = Link.new()
+    let (d, t) = connected(mut m, certs, "example.test", move ticket, 3)
+    assert m.is_clean() && d.is_ready() && t.is_ready() && d.resumed() && t.resumed()
+    d.seal("again", mut m.to_server)
+    t.seal("and back", mut m.to_client)
+    m.run(mut d, mut t, certs, fx_trust(), 3)
+    assert std.bytes.eq(m.at_server.view_of(), "again") && std.bytes.eq(m.at_client.view_of(), "and back")
+    // The resumed session gives a ticket of its own.
+    assert d.take_ticket() is .Some(_)
+}
+
+test "close_notify ends each direction, and nothing is sealed after it" {
+    let certs = fx_certs()
+    let l = Link.new()
+    let (c, s) = connected(mut l, certs, "example.test", .None, 0)
+    c.seal("last words", mut l.to_server)
+    c.close(mut l.to_server)
+    let sent: u64 = l.to_server.len()
+    c.seal("too late", mut l.to_server)
+    c.close(mut l.to_server)
+    assert l.to_server.len() == sent
+    // A record after close_notify is not read.
+    l.to_server.push_bytes([23, 3, 3, 0, 1, 0])
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.is_clean() && s.peer_closed() && !c.peer_closed()
+    assert std.bytes.eq(l.at_server.view_of(), "last words") && l.rx_server.len() == 0
+    // The other direction is still open.
+    s.seal("answer", mut l.to_client)
+    s.close(mut l.to_client)
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.is_clean() && c.peer_closed() && std.bytes.eq(l.at_client.view_of(), "answer")
+}
+
+test "a close before the handshake is done leaves in the clear" {
+    let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let tx = std.bytes.Bytes.new()
+    c.close(mut tx)
+    assert std.bytes.eq(tx.view_of(), [21, 3, 1, 0, 2, 1, 0])
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    let certs = fx_certs()
+    let plain = std.bytes.Bytes.new()
+    let none = std.bytes.Bytes.new()
+    let ok: bool = try { s.feed(mut tx, mut plain, mut none, certs.tls)?; true } catch { _ => false }
+    assert ok && s.peer_closed() && !s.is_ready()
+}
+
+test "nothing is sealed before the handshake is done" {
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    let tx = std.bytes.Bytes.new()
+    s.seal("early", mut tx)
+    assert tx.len() == 0
+}
+
+/// One key update the client asks back, written by hand: a session has no call for it.
+fn ask_update(mut c: Session, request: u8, mut tx: std.bytes.Bytes) {
+    c.seal.seal(HANDSHAKE, [HS_KEY_UPDATE, 0, 0, 1, request], mut tx)
+    c.seal.update()
+}
+
+test "a key update is answered before the next record, and both directions go on" {
+    let certs = fx_certs()
+    let l = Link.new()
+    let (c, s) = connected(mut l, certs, "example.test", .None, 0)
+    s.seal("one", mut l.to_client)
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    for round in 0..3 {
+        ask_update(mut c, 1, mut l.to_server)
+        c.seal("ping", mut l.to_server)
+        l.run(mut c, mut s, certs, fx_trust(), 0)
+        // Nothing is owed on the wire until the server has something to say.
+        assert l.to_client.len() == 0 && s.owe_update
+        s.seal("pong", mut l.to_client)
+        // A KeyUpdate record, then the data under the next keys.
+        assert l.to_client.len() == 5 + 5 + 17 + 5 + 4 + 17
+        assert s.seal.seq == 1 && !s.owe_update
+        l.run(mut c, mut s, certs, fx_trust(), 0)
+        assert l.is_clean() && c.open.seq == 1
+        let _ = round
+    }
+    assert std.bytes.eq(l.at_server.view_of(), "pingpingping") && std.bytes.eq(l.at_client.view_of(), "onepongpongpong")
+    // An update that asks for none back.
+    ask_update(mut c, 0, mut l.to_server)
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.is_clean() && !s.owe_update && s.open.seq == 0
+    // close_notify waits for an owed update as data does.
+    ask_update(mut c, 1, mut l.to_server)
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    s.close(mut l.to_client)
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.is_clean() && c.peer_closed()
+}
+
+test "a key update precedes the record that would reach the sealing limit" {
+    let certs = fx_certs()
+    let l = Link.new()
+    let (c, s) = connected(mut l, certs, "example.test", .None, 0)
+    s.seal("first", mut l.to_client)
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    l.at_client.clear()
+    s.seal.seq = AES_GCM_SEAL_LIMIT - 3
+    c.open.seq = AES_GCM_SEAL_LIMIT - 3
+    s.seal("a", mut l.to_client)
+    assert s.seal.seq == AES_GCM_SEAL_LIMIT - 2
+    s.seal("b", mut l.to_client)
+    assert s.seal.seq == AES_GCM_SEAL_LIMIT - 1
+    // The next record would be the last these keys may seal: they are replaced first.
+    s.seal("c", mut l.to_client)
+    assert s.seal.seq == 1
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.is_clean() && std.bytes.eq(l.at_client.view_of(), "abc") && c.open.seq == 1
+    // The client was not asked to update.
+    assert !c.owe_update
+}
+
+/// How the server ends when `bytes` follow a finished handshake, and what it leaves to send.
+fn after_handshake(certs: Certs, bytes: [u8], make: bool, kind: u8, content: [u8], padding: u64) -> (Option<Closed>, Option<Closed>) {
+    let l = Link.new()
+    let (c, s) = connected(mut l, certs, "example.test", .None, 0)
+    if make {
+        let record: Vec<u8> = raw_record(mut c.seal, content, kind, padding)
+        l.to_server.push_bytes(record.view_of())
+    } else {
+        l.to_server.push_bytes(bytes)
+    }
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    (l.end_server, l.end_client)
+}
+
+fn refuses(got: (Option<Closed>, Option<Closed>), alert: u8) -> bool {
+    got.0 == .Some(Closed { alert, from_peer: false }) && got.1 == .Some(Closed { alert, from_peer: true })
+}
+
+test "malformed records end the connection with the alert the RFC names" {
+    let certs = fx_certs()
+    let over = std.bytes.Bytes.zeroed(16385)
+    assert refuses(after_handshake(certs, "", true, APPLICATION_DATA, over.view_of(), 0), tls13.RECORD_OVERFLOW)
+    assert refuses(after_handshake(certs, "", true, APPLICATION_DATA, "a", 16385), tls13.RECORD_OVERFLOW)
+    assert refuses(after_handshake(certs, [23, 3, 3, 0xff, 0xff], false, 0, "", 0), tls13.RECORD_OVERFLOW)
+    assert refuses(after_handshake(certs, [23, 3, 3, 0x41, 0x01], false, 0, "", 0), tls13.RECORD_OVERFLOW)
+    assert refuses(after_handshake(certs, "", true, 0, "", 16), tls13.UNEXPECTED_MESSAGE)
+    assert refuses(after_handshake(certs, "", true, 99, "x", 0), tls13.UNEXPECTED_MESSAGE)
+    assert refuses(after_handshake(certs, "", true, CHANGE_CIPHER_SPEC, [1], 0), tls13.UNEXPECTED_MESSAGE)
+    assert refuses(after_handshake(certs, COMPAT_RECORD, false, 0, "", 0), tls13.UNEXPECTED_MESSAGE)
+    assert refuses(after_handshake(certs, [22, 3, 3, 0, 1, 0], false, 0, "", 0), tls13.UNEXPECTED_MESSAGE)
+    assert refuses(after_handshake(certs, [21, 3, 3, 0, 2, 1, 0], false, 0, "", 0), tls13.UNEXPECTED_MESSAGE)
+    assert refuses(after_handshake(certs, [99, 3, 3, 0, 1, 0], false, 0, "", 0), tls13.UNEXPECTED_MESSAGE)
+    assert refuses(after_handshake(certs, [23, 3, 3, 0, 20, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20], false, 0, "", 0), tls13.BAD_RECORD_MAC)
+}
+
+test "handshake messages and alerts a server takes from no client once the handshake is done" {
+    let certs = fx_certs()
+    assert refuses(after_handshake(certs, "", true, HANDSHAKE, [HS_KEY_UPDATE, 0, 0, 1, 2], 0), tls13.ILLEGAL_PARAMETER)
+    assert refuses(after_handshake(certs, "", true, HANDSHAKE, [HS_KEY_UPDATE, 0, 0, 2, 0, 0], 0), tls13.UNEXPECTED_MESSAGE)
+    assert refuses(after_handshake(certs, "", true, HANDSHAKE, [HS_KEY_UPDATE, 0, 0, 1, 0, 0], 0), tls13.UNEXPECTED_MESSAGE)
+    assert refuses(after_handshake(certs, "", true, HANDSHAKE, [HS_NEW_SESSION_TICKET, 0, 0, 0], 0), tls13.UNEXPECTED_MESSAGE)
+    assert refuses(after_handshake(certs, "", true, HANDSHAKE, [1, 0, 0, 0], 0), tls13.UNEXPECTED_MESSAGE)
+    assert refuses(after_handshake(certs, "", true, ALERT, [1], 0), tls13.DECODE_ERROR)
+    assert refuses(after_handshake(certs, "", true, ALERT, [1, 0, 0], 0), tls13.DECODE_ERROR)
+}
+
+test "an alert of the peer's ends the session and is answered with nothing" {
+    let certs = fx_certs()
+    let got = after_handshake(certs, "", true, ALERT, [2, 80], 0)
+    assert got.0 == .Some(Closed { alert: 80, from_peer: true }) && got.1 is .None
+    // A warning is as fatal as any alert but the two that are not (RFC 8446 §6).
+    let warned = after_handshake(certs, "", true, ALERT, [1, 42], 0)
+    assert warned.0 == .Some(Closed { alert: 42, from_peer: true }) && warned.1 is .None
+    let canceled = after_handshake(certs, "", true, ALERT, [1, tls13.USER_CANCELED], 0)
+    assert canceled.0 is .None && canceled.1 is .None
+}
+
+test "a failed session stays failed and says nothing more" {
+    let certs = fx_certs()
+    let l = Link.new()
+    let (c, s) = connected(mut l, certs, "example.test", .None, 0)
+    l.to_server.push_bytes(COMPAT_RECORD)
+    l.server_reads(mut s, certs, 0)
+    assert l.end_server == .Some(refused(tls13.UNEXPECTED_MESSAGE))
+    let alert: u64 = l.to_client.len()
+    assert alert == 5 + 2 + 17
+    let rx = std.bytes.Bytes.new()
+    c.seal("more", mut rx)
+    let plain = std.bytes.Bytes.new()
+    let again: Option<Closed> = try { s.feed(mut rx, mut plain, mut l.to_client, certs.tls)?; .None } catch { e => .Some(e) }
+    assert again == .Some(refused(tls13.UNEXPECTED_MESSAGE)) && l.to_client.len() == alert && plain.len() == 0 && rx.len() == 0
+    s.seal("late", mut l.to_client)
+    s.close(mut l.to_client)
+    assert l.to_client.len() == alert && !s.is_ready()
+}
+
+test "records that carry nothing are counted, and data clears the count" {
+    let certs = fx_certs()
+    let l = Link.new()
+    let (c, s) = connected(mut l, certs, "example.test", .None, 0)
+    for _ in 0..32 { l.to_server.push_bytes(raw_record(mut c.seal, "", APPLICATION_DATA, 0).view_of()) }
+    c.seal("x", mut l.to_server)
+    for _ in 0..32 { l.to_server.push_bytes(raw_record(mut c.seal, "", APPLICATION_DATA, 5).view_of()) }
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.is_clean() && std.bytes.eq(l.at_server.view_of(), "x")
+    l.to_server.push_bytes(raw_record(mut c.seal, "", APPLICATION_DATA, 0).view_of())
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.end_server == .Some(refused(tls13.UNEXPECTED_MESSAGE))
+}
+
+/// What a server answers to `bytes` as the first thing it reads: its end, and what it sends.
+fn first_answer(bytes: [u8]) -> (Option<Closed>, Vec<u8>) {
+    let certs = fx_certs()
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(bytes)
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let end: Option<Closed> = try { s.feed(mut rx, mut plain, mut tx, certs.tls)?; .None } catch { e => .Some(e) }
+    (end, tx.into_vec())
+}
+
+fn clear_alert(got: (Option<Closed>, Vec<u8>), alert: u8) -> bool {
+    got.0 == .Some(refused(alert)) && std.bytes.eq(got.1.view_of(), [21, 3, 3, 0, 2, 2, alert])
+}
+
+/// The ClientHello of a client held to TLS 1.2: no supported_versions, suites of that version.
+fn old_hello() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([22, 3, 1, 0, 0, 1, 0, 0, 0, 3, 3])
+    for i in 0..32 { out.push_byte(i.to_u8()) }
+    out.push_bytes([0, 0, 4, 0xc0, 0x2b, 0xc0, 0x2f, 1, 0])
+    let exts: [u8; 21] = [0, 0, 0, 17, 0, 15, 0, 0, 12, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65, 0x2e, 0x74, 0x65, 0x73, 0x74]
+    out.push_u16_be(exts.len.to_u16())
+    out.push_bytes(exts)
+    out.put_u16_be(3, (out.len() - 5).to_u16())
+    out.set(8, (out.len() - 9).to_u8())
+    out.into_vec()
+}
+
+test "what is not a TLS 1.3 hello is refused in the clear" {
+    assert clear_alert(first_answer(old_hello().view_of()), tls13.PROTOCOL_VERSION)
+    assert clear_alert(first_answer("GET / HTTP/1.1\r\nHost: example.test\r\n\r\n"), tls13.UNEXPECTED_MESSAGE)
+    assert clear_alert(first_answer(COMPAT_RECORD), tls13.UNEXPECTED_MESSAGE)
+    assert clear_alert(first_answer([23, 3, 3, 0, 1, 0]), tls13.UNEXPECTED_MESSAGE)
+    assert clear_alert(first_answer([22, 3, 3, 0, 0]), tls13.UNEXPECTED_MESSAGE)
+    assert clear_alert(first_answer([22, 3, 3, 0x40, 0x01]), tls13.RECORD_OVERFLOW)
+    assert clear_alert(first_answer([22, 3, 3, 0, 4, 2, 0, 0, 0]), tls13.UNEXPECTED_MESSAGE)
+    assert clear_alert(first_answer([22, 3, 3, 0, 4, 1, 0, 0, 0]), tls13.DECODE_ERROR)
+    // An alert in the clear ends the session without an answer.
+    let alerted = first_answer([21, 3, 3, 0, 2, 2, 40])
+    assert alerted.0 == .Some(Closed { alert: 40, from_peer: true }) && alerted.1.len() == 0
+    // Less than a record waits for the rest.
+    let waiting = first_answer([22, 3, 1, 0])
+    assert waiting.0 is .None && waiting.1.len() == 0
+}
+
+test "a client refuses a server that answers with TLS 1.2" {
+    let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let hello = std.bytes.Bytes.new()
+    let _ = try { c.feed_client(mut rx, mut plain, mut hello, fx_trust())?; true } catch { _ => false }
+    // A TLS 1.2 ServerHello: the session id echoed, no supported_versions.
+    rx.push_bytes([22, 3, 3, 0, 0, 2, 0, 0, 0, 3, 3])
+    for i in 0..32 { rx.push_byte(i.to_u8()) }
+    rx.push_byte(32)
+    rx.push_bytes(hello.view_of()[44..76])
+    rx.push_bytes([0xc0, 0x2b, 0, 0, 0])
+    rx.put_u16_be(3, (rx.len() - 5).to_u16())
+    rx.set(8, (rx.len() - 9).to_u8())
+    let tx = std.bytes.Bytes.new()
+    let end: Option<Closed> = try { c.feed_client(mut rx, mut plain, mut tx, fx_trust())?; .None } catch { e => .Some(e) }
+    assert end == .Some(refused(tls13.PROTOCOL_VERSION))
+    assert std.bytes.eq(tx.view_of(), [21, 3, 3, 0, 2, 2, tls13.PROTOCOL_VERSION])
+}
+
+test "the alert of a refused handshake reaches the client" {
+    let certs = fx_certs()
+    for case in [("other.test", tls13.UNRECOGNIZED_NAME), ("127.0.0.1", tls13.MISSING_EXTENSION)] {
+        let l = Link.new()
+        let (c, s) = connected(mut l, certs, case.0, .None, 0)
+        assert !c.is_ready() && !s.is_ready()
+        assert l.end_server == .Some(refused(case.1)) && l.end_client == .Some(Closed { alert: case.1, from_peer: true })
+    }
+    // A certificate the client does not trust: its alert is protected, and the server reads it.
+    let l = Link.new()
+    let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    l.run(mut c, mut s, certs, verifying(tls.TrustStore.new()), 0)
+    assert l.end_client == .Some(refused(tls13.UNKNOWN_CA))
+    assert l.end_server == .Some(Closed { alert: tls13.UNKNOWN_CA, from_peer: true })
+    let m = Link.new()
+    let d = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let t = Session.server(fx_seed(2), FX_NOW_MS)
+    m.run(mut d, mut t, certs, unverified(), 0)
+    assert m.is_clean() && d.is_ready() && t.is_ready()
+}
+
+test "a session is used from the side it was made for" {
+    let certs = fx_certs()
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let as_server: Option<Closed> = try { c.feed(mut rx, mut plain, mut tx, certs.tls)?; .None } catch { e => .Some(e) }
+    assert as_server == .Some(refused(tls13.INTERNAL_ERROR))
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    let as_client: Option<Closed> = try { s.feed_client(mut rx, mut plain, mut tx, fx_trust())?; .None } catch { e => .Some(e) }
+    assert as_client == .Some(refused(tls13.INTERNAL_ERROR))
+}
+
+fn next(mut x: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+test "no change to the bytes of a handshake does anything but end it" {
+    let certs = fx_certs()
+    let rng: u64 = 0x9e3779b97f4a7c15
+    let ended: u64 = 0
+    for round in 0..300 {
+        let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+        let s = Session.server(fx_seed(2), FX_NOW_MS)
+        let l = Link.new()
+        let rx = std.bytes.Bytes.new()
+        let plain = std.bytes.Bytes.new()
+        let _ = try { c.feed_client(mut rx, mut plain, mut l.to_server, fx_trust())?; true } catch { _ => false }
+        let free: bool = false
+        // Even rounds change the client's first flight, odd ones the server's.
+        if round % 2 == 0 {
+            let at: u64 = next(mut rng) % l.to_server.len()
+            l.to_server.set(at, (next(mut rng) & 0xff).to_u8())
+        } else {
+            l.server_reads(mut s, certs, 0)
+            let at: u64 = next(mut rng) % l.to_client.len()
+            l.to_client.set(at, l.to_client.byte(at) ^ (1 + next(mut rng) % 255).to_u8())
+            // The version in the header of a record in the clear is read by no one (§5.1):
+            // those of the ServerHello and of change_cipher_spec are the only bytes free to change.
+            let second: u64 = 5 + std.bytes.load_u16_be(l.to_client.view_of(), 3).to_u64()
+            free = at == 1 || at == 2 || at == second + 1 || at == second + 2
+        }
+        l.run(mut c, mut s, certs, fx_trust(), 0)
+        if !l.is_clean() { ended = ended + 1 }
+        if round % 2 == 1 { assert c.is_ready() == free }
+    }
+    assert ended > 200
+}
+
+@budget(max_heap_allocs: 0)
+fn steady_session(mut c: Session, mut s: Session, certs: Certs, data: [u8], mut wire: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool {
+    let ok: bool = true
+    for _ in 0..32 {
+        plain.clear()
+        c.seal(data, mut wire)
+        let fed: bool = try { s.feed(mut wire, mut plain, mut tx, certs.tls)?; true } catch { _ => false }
+        ok = ok && fed && plain.len() == data.len && wire.len() == 0 && tx.len() == 0
+    }
+    ok
+}
+
+test "a session in use allocates nothing once its buffers have grown" {
+    let certs = fx_certs()
+    let l = Link.new()
+    let (c, s) = connected(mut l, certs, "example.test", .None, 0)
+    let data = pattern(50_000)
+    let wire = std.bytes.Bytes.with_capacity(70_000)
+    let plain = std.bytes.Bytes.with_capacity(70_000)
+    let tx = std.bytes.Bytes.new()
+    c.seal(data.view_of(), mut wire)
+    let _ = try { s.feed(mut wire, mut plain, mut tx, certs.tls)?; true } catch { _ => false }
+    assert steady_session(mut c, mut s, certs, data.view_of(), mut wire, mut plain, mut tx)
+    assert steady_session(mut c, mut s, certs, data.view_of()[0..100], mut wire, mut plain, mut tx)
+}
