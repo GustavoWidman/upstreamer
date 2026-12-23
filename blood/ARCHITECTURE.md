@@ -394,6 +394,7 @@ tls13.Context { identities: Vec<Identity>, tickets: TicketKeys, names }         
     Context.new(move tickets) ; push(mut c, move identity) -> u32 ; name(mut c, name: [u8], identity: u32)
     Context.find(c, sni: [u8]) -> Option<u32> ; configured(c, name) -> Option<u32> ; wipe(mut c)
 tls13.Identity { chain: Vec<Vec<u8>>, key: tls13.Key }      Identity.from_pem(chain_pem, key_pem) fails { tls.ServerConfigError }
+tls13.chain_from_pem(pem) -> Vec<Vec<u8>> fails { tls.ServerConfigError }      Key.from_pem(pem) fails { tls.ServerConfigError }
 tls13.TicketKeys.new(id: [u8; 4], secret: [u8; 32], lifetime_secs: u32) ; rotated(k, id, secret) -> TicketKeys ; wipe(mut k)
     TicketKeys.seal(k, plain, nonce: [u8; 12], mut out) ; open(k, ticket, mut plain) -> bool     tickets of either version
 ```
@@ -473,6 +474,43 @@ secure.roots(pem: [u8]) -> tls.TrustStore                   empty for a bundle w
 secure.verifying(move roots) -> tls13.Trust     secure.unverified() -> tls13.Trust       tlsSkipVerify
 secure.origin_name(server_name: Option<str>, ip: [u8]) -> Option<tls.ServerName>
 ```
+
+Certificate and key files are read as the Rust program reads them: a chain is every `CERTIFICATE`
+block of its file and a key the first private key block of its file, whatever text and other blocks
+stand around them. A root bundle loses only the blocks that are not certificates.
+
+The certificates of an origin are judged by `tls.verify_server_chain` of Blood's `tls` package, and
+a path holds at most six certificate authorities between the leaf and its trust anchor
+(`tls13.PATH_MAX`), as in the Rust program. That package reads a certificate by the letter of RFC
+5280, where rustls-webpki, which the Rust program verifies with, reads only what it uses. An origin
+with one of these is verified by the Rust program and refused here, unless it has `tlsSkipVerify`:
+
+- on a leaf or an authority below the anchor:
+  - keyUsage, which webpki does not read: a leaf without digitalSignature or with keyCertSign, an
+    authority without keyCertSign, a value that is not minimal DER;
+  - a leaf whose extKeyUsage is critical, or names anyExtendedKeyUsage beside serverAuth;
+  - an authority whose basicConstraints is not critical, a pathLenConstraint without cA, a BOOLEAN
+    written out as FALSE, an extensions list that is empty, a critical cRLDistributionPoints;
+  - a serial number that is zero, negative or longer than 20 bytes, and a validity before 2050
+    written as GeneralizedTime;
+  - a subject or issuer with a string outside the characters of its type (a PrintableString with
+    `*`, `@`, `_` or `&`) or with an attribute set that is not sorted;
+  - an empty subject without a critical subjectAltName, and a subject beside a critical one;
+  - a subjectAltName with an entry that is empty, not ASCII, or an address of neither 4 nor 16
+    bytes, even when another entry names the origin; nameConstraints on a leaf;
+  - a P-521 or ML-DSA key, and an RSA key with an exponent under 65537 or a modulus whose length
+    in bits is not a multiple of 8;
+  - a wildcard that would stand for a label that begins `xn--`;
+  - a search that needs more than 32 signature checks or 1024 comparisons of name constraints;
+- on a trust anchor, of which webpki reads the name, the key and the name constraints alone: one
+  past its notAfter; one that is version 1 or carries an unknown critical extension, which
+  `secure.roots` leaves out; one that is no authority (no cA, or a keyUsage without keyCertSign)
+  and is not the origin's own certificate; an extKeyUsage without serverAuth; its
+  pathLenConstraint.
+
+The other way round, three things are taken here that the Rust program refuses: a certificate with
+issuerUniqueID or subjectUniqueID, a key under `id-RSASSA-PSS`, and a path whose pathLenConstraint
+holds only because a self-issued authority is not counted against it (RFC 5280 section 6.1.4).
 
 ### quic
 
