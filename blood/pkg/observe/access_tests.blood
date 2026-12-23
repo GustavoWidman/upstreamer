@@ -1,0 +1,232 @@
+namespace observe
+
+fn escaped(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    push_json(d, mut out)
+    out.to_str() ?? "not text"
+}
+
+test "strings escape quotes, backslashes and control bytes" {
+    assert escaped(b"plain/path?q=1") == "\"plain/path?q=1\""
+    assert escaped(b"a\"b\\c") == "\"a\\\"b\\\\c\""
+    assert escaped([0, '\t', '\n', 0x1b, 0x7f]) == "\"\\u0000\\u0009\\u000a\\u001b\\u007f\""
+    assert escaped(b"") == "\"\""
+}
+
+test "invalid UTF-8 becomes one mark for each sequence and valid UTF-8 stays" {
+    assert escaped("caf\u{e9} \u{1f600}") == "\"caf\u{e9} \u{1f600}\""
+    assert escaped(['a', 0xff, 'b', 0xc3]) == "\"a\\ufffdb\\ufffd\""
+    assert escaped([0xe2, 0x82]) == "\"\\ufffd\""
+    assert escaped([0xe2, 0x82, 'x']) == "\"\\ufffdx\""
+    assert escaped([0xf0, 0x9f, 0x98]) == "\"\\ufffd\""
+    assert escaped([0xc0, 0xaf]) == "\"\\ufffd\\ufffd\""
+    // A surrogate, an overlong form and a scalar past the last one: no part of them can begin a
+    // character, so each byte is one mark.
+    assert escaped([0xed, 0xa0, 0x80]) == "\"\\ufffd\\ufffd\\ufffd\""
+    assert escaped([0xe0, 0x80, 0x80]) == "\"\\ufffd\\ufffd\\ufffd\""
+    assert escaped([0xf4, 0x90, 0x80, 0x80]) == "\"\\ufffd\\ufffd\\ufffd\\ufffd\""
+}
+
+test "any bytes make a JSON string of the text they hold" (seed: u64) {
+    // Bytes that begin, continue or break sequences, more often than chance has them.
+    let odd: [u8; 16] = [0xc2, 0xe0, 0xe1, 0xed, 0xef, 0xf0, 0xf1, 0xf4, 0x80, 0x8f, 0x90, 0xa0, 0xbf, '"', '\\', 'a']
+    let state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1
+    for _ in 0..3000 {
+        let d: Vec<u8> = []
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        let word = state
+        for _ in 0..word % 13 {
+            word = (word >> 5) | (word << 59)
+            d.push(if word & 0x10 == 0 { odd[word & 15] } else { ((word >> 8) & 255).to_u8() })
+        }
+        let text = escaped(d)
+        let v = std.json.decode<std.json.Value>(text)?
+        assert v is .Str(s) && s == std.text.from_utf8_lossy(d)
+    }
+}
+
+fn stamp(second: u64, milli: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let s = Stamp.new()
+    s.write(second * 1000 + milli, mut out)
+    out.to_str() ?? "not text"
+}
+
+test "timestamps are RFC 3339 in UTC with milliseconds" {
+    assert stamp(0, 0) == "1970-01-01T00:00:00.000Z"
+    assert stamp(784111777, 123) == "1994-11-06T08:49:37.123Z"
+    assert stamp(951782400, 999) == "2000-02-29T00:00:00.999Z"
+    assert stamp(1709251199, 5) == "2024-02-29T23:59:59.005Z"
+    assert stamp(1798761599, 7) == "2026-12-31T23:59:59.007Z"
+    assert stamp(4107542400, 0) == "2100-03-01T00:00:00.000Z"
+    let out = std.bytes.Bytes.new()
+    let s = Stamp.new()
+    s.write(1000, mut out)
+    s.write(1999, mut out)
+    s.write(2000, mut out)
+    assert out.to_str()? == "1970-01-01T00:00:01.000Z1970-01-01T00:00:01.999Z1970-01-01T00:00:02.000Z"
+}
+
+test "a line has every field as received, whatever is rewritten later" {
+    provide { sys.Os, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("access.log")?
+        let hub = Hub.new("1", 0)
+        let failures: Vec<OpenFailure> = []
+        let files = Files.open([path.clone()], mut failures)
+        let l = Local.new(hub, files, plan_of("s", [""], [("::1", 8080)]))
+        let x = request_from("2001:db8::1", 40000, "App.Example.com:443", "/api/x?q=\"1\"", [
+            ("User-Agent", "curl/8.5.0"), ("Referer", "https://example.com/\u{1}"), ("User-Agent", "second"),
+        ])
+        x.req.version = .H2
+        let s = start(mut l, BOTH, mut x, 1_000)
+        assert x.req.strip_prefix("/api")
+        x.origin = .Some(0)
+        finish(mut l, s, x, 502, 1234, 1_000 + 1_500_042_000, 784111777123)
+        fill(mut x, "b", "/", [])
+        let t = start(mut l, BOTH, mut x, 5)
+        // A clock that reads the same, or a core's earlier reading of it, is no time at all.
+        finish(mut l, t, x, 200, 0, 4, 784111777123)
+        Local.release(move l, 0)
+        Files.release(move files)
+        Hub.release(move hub)
+        same_text(content(path),
+            "{\"ts\":\"1994-11-06T08:49:37.123Z\",\"remote_ip\":\"2001:db8::1\",\"remote_port\":40000,\"host\":\"app.example.com\",\"method\":\"GET\",\"target\":\"/api/x?q=\\\"1\\\"\",\"proto\":\"HTTP/2\",\"user_agent\":\"curl/8.5.0\",\"referer\":\"https://example.com/\\u0001\",\"status\":502,\"bytes\":1234,\"duration\":1.500042,\"upstream\":\"[::1]:8080\"}
+{\"ts\":\"1994-11-06T08:49:37.123Z\",\"remote_ip\":\"2001:db8::1\",\"remote_port\":40000,\"host\":\"b\",\"method\":\"GET\",\"target\":\"/\",\"proto\":\"HTTP/1.1\",\"user_agent\":null,\"referer\":null,\"status\":200,\"bytes\":0,\"duration\":0.000000,\"upstream\":null}
+")
+    }
+}
+
+/// Finishes request number `n` with a line of some 400 bytes in log `log`.
+fn log_one(mut l: Local, log: u16, n: u64) needs { sys.Os } {
+    let x = request_from("127.0.0.1", 1, "h", "/$n", [("User-Agent", std.text.repeat("x", 250))])
+    let s = start(mut l, plan.Observe { log: .Some(log), metrics: false }, mut x, 0)
+    finish(mut l, s, x, 200, 0, 0, 0)
+}
+
+/// The numbers of the lines in a log, each of which must be one whole JSON object.
+fn numbers(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if text.len() > 0 && !text.ends_with("\n") { return [] }
+    for line in std.text.split(text, "\n") {
+        if line == "" { continue }
+        let v = std.json.decode<std.json.Value>(line) ?? std.json.Value.Null
+        let target = v.get("target") ?? std.json.Value.Null
+        if target is .Str(path) { out.push(std.text.parse_u64(path[1..path.len()]) ?? 0xffff_ffff)
+        }
+    }
+    out
+}
+
+test "lines go out in batches of whole lines, each to its file" {
+    provide { sys.Os, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (a, b): (str, str) = (dir.join("a.log")?, dir.join("b.log")?)
+        let hub = Hub.new("1", 0)
+        let failures: Vec<OpenFailure> = []
+        let files = Files.open([a.clone(), b.clone()], mut failures)
+        let l = Local.new(hub, files, plan_of("s", [""], []))
+        for n in 0..50u64 { log_one(mut l, (n % 2).to_u16(), n) }
+        assert content(a) == "" && content(b) == ""
+        for n in 50..1000u64 { log_one(mut l, (n % 2).to_u16(), n) }
+        let early = content(a)
+        assert early.len() >= FLUSH_AT && early.ends_with("\n")
+        assert l.tick(0) == 0
+        assert numbers(content(a)) == [n * 2 for n in 0..500u64]
+        assert numbers(content(b)) == [n * 2 + 1 for n in 0..500u64]
+        Local.release(move l, 0)
+        Files.release(move files)
+        Hub.release(move hub)
+    }
+}
+
+test "a failed write drops its lines and counts them" {
+    provide { sys.Os, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("access.log")?
+        let missing: str = dir.join("no/such/dir.log")?
+        let hub = Hub.new("1", 0)
+        let failures: Vec<OpenFailure> = []
+        let files = Files.open([path.clone(), missing.clone()], mut failures)
+        assert failures.len() == 1 && failures[0].path == missing && failures[0].errno == std.os.ENOENT
+        let l = Local.new(hub, files, plan_of("s", [""], []))
+        // A descriptor that may only be read.
+        let writable = l.fds[0]
+        l.fds[0] = sys.open_read(path, b"") ?? -1
+        for n in 0..3u64 { log_one(mut l, 0, n) }
+        log_one(mut l, 1, 3)
+        assert l.tick(0) == 4
+        assert l.tick(0) == 0
+        sys.close(l.fds[0])
+        l.fds[0] = writable
+        log_one(mut l, 0, 4)
+        assert l.tick(0) == 0
+        assert numbers(content(path)) == [4]
+        Local.release(move l, 0)
+        Files.release(move files)
+        Hub.release(move hub)
+    }
+}
+
+fn is_open(fd: i32) -> bool needs { sys.Os } { try { let _ = sys.facts(fd)?; true } catch { _ => false } }
+
+test "a new generation's files take the lines of its requests and the old ones keep theirs" {
+    provide { sys.Os, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("access.log")?
+        let rotated: str = dir.join("access.log.1")?
+        let hub = Hub.new("1", 0)
+        let failures: Vec<OpenFailure> = []
+        let old_files = Files.open([path.clone()], mut failures)
+        let old = Local.new(hub, old_files, plan_of("s", [""], []))
+        Files.release(move old_files)
+        log_one(mut old, 0, 1)
+        std.sys.Fs.rename(path, rotated) ?? ()
+        let files = Files.open([path.clone()], mut failures)
+        let new = Local.new(hub, files, plan_of("s", [""], []))
+        old.supersede()
+        assert numbers(content(rotated)) == [1]
+        log_one(mut new, 0, 2)
+        log_one(mut old, 0, 3)
+        assert numbers(content(rotated)) == [1, 3]
+        let fd = old.fds[0]
+        assert is_open(fd)
+        Local.release(move old, 0)
+        assert !is_open(fd)
+        Local.release(move new, 0)
+        assert numbers(content(path)) == [2]
+        Files.release(move files)
+        Hub.release(move hub)
+    }
+}
+
+test "lines of cores that write at once stay whole" {
+    provide { sys.Os, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("access.log")?
+        let hub = Hub.new("1", 0)
+        let failures: Vec<OpenFailure> = []
+        let files = Files.open([path.clone()], mut failures)
+        let p = plan_of("s", [""], [])
+        let dropped = std.tasks.run_workers(4, |i: u64| -> u64 {
+            let l = Local.new(hub, files, p)
+            for n in 0..2000u64 { log_one(mut l, 0, i * 2000 + n) }
+            let n = l.tick(0)
+            Local.release(move l, 0)
+            n
+        })
+        for n in dropped { assert n == 0 }
+        let got = numbers(content(path))
+        got.sort_u64()
+        assert got == [n for n in 0..8000u64]
+        Files.release(move files)
+        Hub.release(move hub)
+    }
+}

@@ -1,0 +1,241 @@
+namespace observe
+
+// The exposition and the log of seven requests as the Rust program wrote them, and the same
+// requests counted here.
+
+fn expected_metrics() -> str { "# HELP upstreamer_requests_total Requests answered, by site, nearest named step and status class.
+# TYPE upstreamer_requests_total counter
+upstreamer_requests_total{site=\"a\\\"b\",route=\"api\",code=\"4xx\"} 1
+upstreamer_requests_total{site=\"a\\\"b\",route=\"dead\",code=\"5xx\"} 1
+upstreamer_requests_total{site=\"a\\\"b\",route=\"slow\",code=\"4xx\"} 1
+upstreamer_requests_total{site=\"a\\\"b\",route=\"web\",code=\"2xx\"} 3
+# HELP upstreamer_request_duration_seconds From the site's choice to the end of the response or tunnel.
+# TYPE upstreamer_request_duration_seconds histogram
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"api\",le=\"0.001\"} 0
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"api\",le=\"0.0025\"} 0
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"api\",le=\"0.005\"} 0
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"api\",le=\"0.01\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"api\",le=\"0.025\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"api\",le=\"0.05\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"api\",le=\"0.1\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"api\",le=\"0.25\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"api\",le=\"0.5\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"api\",le=\"1\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"api\",le=\"2.5\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"api\",le=\"5\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"api\",le=\"10\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"api\",le=\"+Inf\"} 1
+upstreamer_request_duration_seconds_sum{site=\"a\\\"b\",route=\"api\"} 0.007049
+upstreamer_request_duration_seconds_count{site=\"a\\\"b\",route=\"api\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"dead\",le=\"0.001\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"dead\",le=\"0.0025\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"dead\",le=\"0.005\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"dead\",le=\"0.01\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"dead\",le=\"0.025\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"dead\",le=\"0.05\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"dead\",le=\"0.1\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"dead\",le=\"0.25\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"dead\",le=\"0.5\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"dead\",le=\"1\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"dead\",le=\"2.5\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"dead\",le=\"5\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"dead\",le=\"10\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"dead\",le=\"+Inf\"} 1
+upstreamer_request_duration_seconds_sum{site=\"a\\\"b\",route=\"dead\"} 0.000086
+upstreamer_request_duration_seconds_count{site=\"a\\\"b\",route=\"dead\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"slow\",le=\"0.001\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"slow\",le=\"0.0025\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"slow\",le=\"0.005\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"slow\",le=\"0.01\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"slow\",le=\"0.025\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"slow\",le=\"0.05\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"slow\",le=\"0.1\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"slow\",le=\"0.25\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"slow\",le=\"0.5\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"slow\",le=\"1\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"slow\",le=\"2.5\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"slow\",le=\"5\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"slow\",le=\"10\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"slow\",le=\"+Inf\"} 1
+upstreamer_request_duration_seconds_sum{site=\"a\\\"b\",route=\"slow\"} 0.000030
+upstreamer_request_duration_seconds_count{site=\"a\\\"b\",route=\"slow\"} 1
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"web\",le=\"0.001\"} 3
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"web\",le=\"0.0025\"} 3
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"web\",le=\"0.005\"} 3
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"web\",le=\"0.01\"} 3
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"web\",le=\"0.025\"} 3
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"web\",le=\"0.05\"} 3
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"web\",le=\"0.1\"} 3
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"web\",le=\"0.25\"} 3
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"web\",le=\"0.5\"} 3
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"web\",le=\"1\"} 3
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"web\",le=\"2.5\"} 3
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"web\",le=\"5\"} 3
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"web\",le=\"10\"} 3
+upstreamer_request_duration_seconds_bucket{site=\"a\\\"b\",route=\"web\",le=\"+Inf\"} 3
+upstreamer_request_duration_seconds_sum{site=\"a\\\"b\",route=\"web\"} 0.000334
+upstreamer_request_duration_seconds_count{site=\"a\\\"b\",route=\"web\"} 3
+# HELP upstreamer_upstream_responses_total Response heads received from an origin, by status class.
+# TYPE upstreamer_upstream_responses_total counter
+upstreamer_upstream_responses_total{origin=\"127.0.0.1:39182\",code=\"4xx\"} 1
+# HELP upstreamer_upstream_failures_total Attempts that got no usable response head, by cause.
+# TYPE upstreamer_upstream_failures_total counter
+upstreamer_upstream_failures_total{origin=\"127.0.0.1:39182\",cause=\"connect\"} 0
+upstreamer_upstream_failures_total{origin=\"127.0.0.1:39182\",cause=\"timeout\"} 0
+upstreamer_upstream_failures_total{origin=\"127.0.0.1:39182\",cause=\"tls\"} 0
+upstreamer_upstream_failures_total{origin=\"127.0.0.1:39182\",cause=\"reset\"} 0
+upstreamer_upstream_failures_total{origin=\"127.0.0.1:39182\",cause=\"status\"} 0
+upstreamer_upstream_failures_total{origin=\"127.0.0.1:39183\",cause=\"connect\"} 1
+upstreamer_upstream_failures_total{origin=\"127.0.0.1:39183\",cause=\"timeout\"} 0
+upstreamer_upstream_failures_total{origin=\"127.0.0.1:39183\",cause=\"tls\"} 0
+upstreamer_upstream_failures_total{origin=\"127.0.0.1:39183\",cause=\"reset\"} 0
+upstreamer_upstream_failures_total{origin=\"127.0.0.1:39183\",cause=\"status\"} 0
+# HELP upstreamer_upstream_response_seconds From the first attempt to the origin's response head.
+# TYPE upstreamer_upstream_response_seconds histogram
+upstreamer_upstream_response_seconds_bucket{origin=\"127.0.0.1:39182\",le=\"0.001\"} 0
+upstreamer_upstream_response_seconds_bucket{origin=\"127.0.0.1:39182\",le=\"0.0025\"} 0
+upstreamer_upstream_response_seconds_bucket{origin=\"127.0.0.1:39182\",le=\"0.005\"} 0
+upstreamer_upstream_response_seconds_bucket{origin=\"127.0.0.1:39182\",le=\"0.01\"} 1
+upstreamer_upstream_response_seconds_bucket{origin=\"127.0.0.1:39182\",le=\"0.025\"} 1
+upstreamer_upstream_response_seconds_bucket{origin=\"127.0.0.1:39182\",le=\"0.05\"} 1
+upstreamer_upstream_response_seconds_bucket{origin=\"127.0.0.1:39182\",le=\"0.1\"} 1
+upstreamer_upstream_response_seconds_bucket{origin=\"127.0.0.1:39182\",le=\"0.25\"} 1
+upstreamer_upstream_response_seconds_bucket{origin=\"127.0.0.1:39182\",le=\"0.5\"} 1
+upstreamer_upstream_response_seconds_bucket{origin=\"127.0.0.1:39182\",le=\"1\"} 1
+upstreamer_upstream_response_seconds_bucket{origin=\"127.0.0.1:39182\",le=\"2.5\"} 1
+upstreamer_upstream_response_seconds_bucket{origin=\"127.0.0.1:39182\",le=\"5\"} 1
+upstreamer_upstream_response_seconds_bucket{origin=\"127.0.0.1:39182\",le=\"10\"} 1
+upstreamer_upstream_response_seconds_bucket{origin=\"127.0.0.1:39182\",le=\"+Inf\"} 1
+upstreamer_upstream_response_seconds_sum{origin=\"127.0.0.1:39182\"} 0.007006
+upstreamer_upstream_response_seconds_count{origin=\"127.0.0.1:39182\"} 1
+# HELP upstreamer_upstream_healthy Origins behind the label that may be picked now (not failing a probe, not ejected): 0 or 1 for an origin from the config, a count for a discovery source.
+# TYPE upstreamer_upstream_healthy gauge
+upstreamer_upstream_healthy{origin=\"127.0.0.1:39182\"} 1
+upstreamer_upstream_healthy{origin=\"127.0.0.1:39183\"} 1
+# HELP upstreamer_upstream_in_flight Requests waiting on or reading from an origin behind the label.
+# TYPE upstreamer_upstream_in_flight gauge
+upstreamer_upstream_in_flight{origin=\"127.0.0.1:39182\"} 0
+upstreamer_upstream_in_flight{origin=\"127.0.0.1:39183\"} 0
+# HELP upstreamer_upstream_retries_total Attempts made on another origin after a failure.
+# TYPE upstreamer_upstream_retries_total counter
+# HELP upstreamer_upstream_early_hints_dropped_total 103 Early Hints from an origin that a step with earlyHints did not pass on: past the eighth of a request, larger than maxHeadBytes, or refused by the client's stream.
+# TYPE upstreamer_upstream_early_hints_dropped_total counter
+# HELP upstreamer_ratelimit_rejected_total Requests a limit step answered with 429.
+# TYPE upstreamer_ratelimit_rejected_total counter
+upstreamer_ratelimit_rejected_total{site=\"a\\\"b\",route=\"slow\"} 1
+# HELP upstreamer_ratelimit_evictions_total Live buckets replaced because the table was full.
+# TYPE upstreamer_ratelimit_evictions_total counter
+upstreamer_ratelimit_evictions_total{site=\"a\\\"b\",route=\"slow\"} 0
+# HELP upstreamer_connections_open Downstream connections open now.
+# TYPE upstreamer_connections_open gauge
+upstreamer_connections_open{listener=\"127.0.0.1:39181/tcp\"} 1
+# HELP upstreamer_connections_total Downstream connections accepted.
+# TYPE upstreamer_connections_total counter
+upstreamer_connections_total{listener=\"127.0.0.1:39181/tcp\"} 7
+# HELP upstreamer_tls_handshakes_total TLS handshakes over TCP, by result.
+# TYPE upstreamer_tls_handshakes_total counter
+# HELP upstreamer_discovery_endpoints Ready endpoints a discovery source last reported.
+# TYPE upstreamer_discovery_endpoints gauge
+# HELP upstreamer_discovery_synced 1 while the source's watch is connected and listed.
+# TYPE upstreamer_discovery_synced gauge
+# HELP upstreamer_config_generation The generation being served.
+# TYPE upstreamer_config_generation gauge
+upstreamer_config_generation 1
+# HELP upstreamer_config_reloads_total Reloads, by result.
+# TYPE upstreamer_config_reloads_total counter
+upstreamer_config_reloads_total{result=\"ok\"} 0
+upstreamer_config_reloads_total{result=\"rejected\"} 0
+# HELP upstreamer_build_info The running build.
+# TYPE upstreamer_build_info gauge
+upstreamer_build_info{version=\"0.11.0\",features=\"\"} 1
+# HELP process_cpu_seconds_total Total user and system CPU time spent in seconds.
+# TYPE process_cpu_seconds_total counter
+process_cpu_seconds_total 0.018453
+# HELP process_resident_memory_bytes Resident memory size in bytes.
+# TYPE process_resident_memory_bytes gauge
+# HELP process_virtual_memory_bytes Virtual memory size in bytes.
+# TYPE process_virtual_memory_bytes gauge
+# HELP process_open_fds Number of open file descriptors.
+# TYPE process_open_fds gauge
+# HELP process_max_fds Maximum number of open file descriptors.
+# TYPE process_max_fds gauge
+process_max_fds 1048576
+# HELP process_start_time_seconds Start time of the process since unix epoch in seconds.
+# TYPE process_start_time_seconds gauge
+process_start_time_seconds 1797998865.925316
+# HELP process_threads Number of OS threads in the process.
+# TYPE process_threads gauge
+" }
+
+fn expected_log() -> str { "{\"ts\":\"2026-12-23T04:07:47.856Z\",\"remote_ip\":\"127.0.0.1\",\"remote_port\":49643,\"host\":\"127.0.0.1\",\"method\":\"GET\",\"target\":\"/\",\"proto\":\"HTTP/1.1\",\"user_agent\":\"ag \\\"x\\\" \\\\ é\",\"referer\":null,\"status\":200,\"bytes\":2,\"duration\":0.000095,\"upstream\":null}
+{\"ts\":\"2026-12-23T04:07:47.873Z\",\"remote_ip\":\"127.0.0.1\",\"remote_port\":49644,\"host\":\"127.0.0.1\",\"method\":\"GET\",\"target\":\"/\",\"proto\":\"HTTP/1.1\",\"user_agent\":\"ag \\\"x\\\" \\\\ é\",\"referer\":null,\"status\":200,\"bytes\":2,\"duration\":0.000026,\"upstream\":null}
+{\"ts\":\"2026-12-23T04:07:47.898Z\",\"remote_ip\":\"127.0.0.1\",\"remote_port\":49646,\"host\":\"127.0.0.1\",\"method\":\"GET\",\"target\":\"/api\",\"proto\":\"HTTP/1.1\",\"user_agent\":\"ag \\\"x\\\" \\\\ é\",\"referer\":null,\"status\":404,\"bytes\":335,\"duration\":0.007049,\"upstream\":\"127.0.0.1:39182\"}
+{\"ts\":\"2026-12-23T04:07:47.913Z\",\"remote_ip\":\"127.0.0.1\",\"remote_port\":49648,\"host\":\"127.0.0.1\",\"method\":\"GET\",\"target\":\"/dead\",\"proto\":\"HTTP/1.1\",\"user_agent\":\"ag \\\"x\\\" \\\\ é\",\"referer\":null,\"status\":502,\"bytes\":0,\"duration\":0.000086,\"upstream\":\"127.0.0.1:39183\"}
+{\"ts\":\"2026-12-23T04:07:48.202Z\",\"remote_ip\":\"127.0.0.1\",\"remote_port\":49650,\"host\":\"127.0.0.1\",\"method\":\"GET\",\"target\":\"/limited\",\"proto\":\"HTTP/1.1\",\"user_agent\":\"ag \\\"x\\\" \\\\ é\",\"referer\":null,\"status\":200,\"bytes\":2,\"duration\":0.000213,\"upstream\":null}
+{\"ts\":\"2026-12-23T04:07:48.226Z\",\"remote_ip\":\"127.0.0.1\",\"remote_port\":49655,\"host\":\"127.0.0.1\",\"method\":\"GET\",\"target\":\"/limited\",\"proto\":\"HTTP/1.1\",\"user_agent\":\"ag \\\"x\\\" \\\\ é\",\"referer\":null,\"status\":429,\"bytes\":0,\"duration\":0.000030,\"upstream\":null}
+{\"ts\":\"2026-12-23T04:07:49.636Z\",\"remote_ip\":\"127.0.0.1\",\"remote_port\":49681,\"host\":\"127.0.0.1\",\"method\":\"GET\",\"target\":\"/metrics\",\"proto\":\"HTTP/1.1\",\"user_agent\":\"curl/8.23.0\",\"referer\":null,\"status\":200,\"bytes\":11688,\"duration\":0.000282,\"upstream\":null}
+" }
+
+/// One request of the reference: its target, what routing and proxying made of it, and what the
+/// client was sent.
+struct Replayed { port: u16, target: str, route: u16, origin: Option<u16>, answer: u16, took: u64, status: u16, bytes: u64, us: u64, unix_ms: u64 }
+
+test "seven requests are counted and logged as the reference does" {
+    provide { sys.Os, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("access.log")?
+        let p = plan_of("a\"b", ["", "scrape", "slow", "api", "dead", "web"], [("127.0.0.1", 39182), ("127.0.0.1", 39183)])
+        p.sites.push(limited_site(2))
+        p.limits.push(plan.LimitSpec { site: "a\"b", step: "slow", key: "{remote_host}", slots: 8, unit_shift: 20 })
+        let hub = Hub.new("0.11.0", 0)
+        let failures: Vec<OpenFailure> = []
+        let files = Files.open([path.clone()], mut failures)
+        assert failures.len() == 0
+        let l = Local.new(hub, files, p)
+        hub.serving(1)
+        let agent = "ag \"x\" \\ é"
+        let requests: Vec<Replayed> = [
+            Replayed { port: 49643, target: "/", route: 5, origin: .None, answer: 0, took: 0, status: 200, bytes: 2, us: 95, unix_ms: 1797998867856 },
+            Replayed { port: 49644, target: "/", route: 5, origin: .None, answer: 0, took: 0, status: 200, bytes: 2, us: 26, unix_ms: 1797998867873 },
+            Replayed { port: 49646, target: "/api", route: 3, origin: .Some(0), answer: 404, took: 7006, status: 404, bytes: 335, us: 7049, unix_ms: 1797998867898 },
+            Replayed { port: 49648, target: "/dead", route: 4, origin: .Some(1), answer: 0, took: 50, status: 502, bytes: 0, us: 86, unix_ms: 1797998867913 },
+            Replayed { port: 49650, target: "/limited", route: 5, origin: .None, answer: 0, took: 0, status: 200, bytes: 2, us: 213, unix_ms: 1797998868202 },
+            Replayed { port: 49655, target: "/limited", route: 2, origin: .None, answer: 0, took: 0, status: 429, bytes: 0, us: 30, unix_ms: 1797998868226 },
+        ]
+        let on = listener("127.0.0.1", 39181, .Http)
+        let now: u64 = 5_000_000_000
+        for r in requests {
+            l.accepted(on)
+            let x = request_from("127.0.0.1", r.port, "127.0.0.1", r.target, [("User-Agent", agent.clone())])
+            let s = start(mut l, BOTH, mut x, now)
+            x.route = r.route
+            x.origin = r.origin
+            if r.origin is .Some(o) {
+                l.began(o)
+                upstream_started(mut x, now + 10_000)
+                if r.answer > 0 { upstream_answered(mut x, r.answer, now + 10_000 + r.took * 1000) }
+                else { upstream_failed(mut x, .Connect, now + 10_000 + r.took * 1000) }
+                l.ended(o)
+            }
+            if r.status == 429 { x.refused = .Some(exchange.Refused { by: .Limit, retry_after: 60 }) }
+            now += r.us * 1000 + 999
+            finish(mut l, s, x, r.status, r.bytes, now, r.unix_ms)
+            l.closed(on)
+        }
+        l.accepted(on)
+        let process = Process { cpu_us: 18453, max_fds: .Some(1048576), start_us: .Some(1797998865925316) }
+        let out = std.bytes.Bytes.new()
+        let x = request_from("127.0.0.1", 49681, "127.0.0.1", "/metrics", [("User-Agent", "curl/8.23.0")])
+        let s = start(mut l, BOTH, mut x, now)
+        render(mut l, now, process, |_o: u16| -> bool { true }, |_t: u16| -> u64 { 0 }, mut out)
+        same_text(out.to_str() ?? "not text", expected_metrics())
+        x.route = 1
+        finish(mut l, s, x, 200, out.len(), now + 282_000, 1797998869636)
+        assert l.tick(now) == 0
+        same_text(content(path), expected_log())
+        Local.release(move l, now)
+        Files.release(move files)
+        Hub.release(move hub)
+    }
+}

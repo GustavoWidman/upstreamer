@@ -1,0 +1,281 @@
+namespace observe
+
+test "a duration lands in the bucket whose bound holds it" {
+    assert bucket(0) == 0
+    for i in 0..13u64 {
+        assert bucket(BOUNDS_US[i] - 1) == i
+        assert bucket(BOUNDS_US[i]) == i
+        assert bucket(BOUNDS_US[i] + 1) == i + 1
+    }
+    assert bucket(0xffff_ffff_ffff_ffff) == 13
+    assert class(200) == 1 && class(404) == 3 && class(100) == 0 && class(599) == 4
+    assert class(0) == 0 && class(999) == 4
+}
+
+test "label values are escaped" {
+    assert route_labels("a\"b", "c\\d\ne") == "site=\"a\\\"b\",route=\"c\\\\d\\ne\""
+    assert origin_labels("é:1") == "origin=\"é:1\""
+}
+
+/// Counts one request of route `route` that took `us`.
+fn count_one(mut l: Local, route: u16, status: u16, us: u64) needs { sys.Os } {
+    let x = request_from("127.0.0.1", 1, "h", "/", [])
+    let s = start(mut l, COUNTED, mut x, 0)
+    x.route = route
+    finish(mut l, s, x, status, 0, us * 1000, 0)
+}
+
+test "generations count under one label whatever its index in their plans" {
+    provide { sys.Os } {
+        let b = Bench.new(plan_of("a", ["", "api"], []))
+        count_one(mut b.l, 1, 200, 1_500)
+        let new = Local.new(b.hub, b.files, plan_of("a", ["", "first", "api"], []))
+        count_one(mut new, 2, 502, 20_000_000)
+        // The scrape of one core sees what another has published.
+        assert b.l.tick(0) == 0
+        let text = scrape(mut new, 0)
+        assert has(text, "upstreamer_requests_total{site=\"a\",route=\"api\",code=\"2xx\"} 1")
+        assert has(text, "upstreamer_requests_total{site=\"a\",route=\"api\",code=\"5xx\"} 1")
+        // A request of the old generation ends after the reload.
+        count_one(mut b.l, 1, 200, 1_500)
+        b.end()
+        text = scrape(mut new, 0)
+        assert has(text, "upstreamer_requests_total{site=\"a\",route=\"api\",code=\"2xx\"} 2")
+        assert has(text, "upstreamer_request_duration_seconds_bucket{site=\"a\",route=\"api\",le=\"0.001\"} 0")
+        assert has(text, "upstreamer_request_duration_seconds_bucket{site=\"a\",route=\"api\",le=\"0.0025\"} 2")
+        assert has(text, "upstreamer_request_duration_seconds_bucket{site=\"a\",route=\"api\",le=\"10\"} 2")
+        assert has(text, "upstreamer_request_duration_seconds_bucket{site=\"a\",route=\"api\",le=\"+Inf\"} 3")
+        assert has(text, "upstreamer_request_duration_seconds_sum{site=\"a\",route=\"api\"} 20.003000")
+        assert has(text, "upstreamer_request_duration_seconds_count{site=\"a\",route=\"api\"} 3")
+        // Rendering counts nothing twice.
+        assert scrape(mut new, 0) == text
+        Local.release(move new, 0)
+    }
+}
+
+test "a label no plan has had for ten minutes is forgotten" {
+    provide { sys.Os } {
+        let b = Bench.new(plan_of("b", ["scrape"], []))
+        let minute: u64 = 60_000_000_000
+        let old = Local.new(b.hub, b.files, plan_of("a", ["api", "unused"], []))
+        count_one(mut old, 0, 200, 1)
+        Local.release(move old, minute)
+        assert b.hub.totals.with_mutex { mut t => t.left } == 1
+        let line = "upstreamer_requests_total{site=\"a\",route=\"api\",code=\"2xx\"} 1"
+        assert has(scrape(mut b.l, 11 * minute - 1), line)
+        // It comes back in time, and the ten minutes begin again when it leaves.
+        Local.release(Local.new(b.hub, b.files, plan_of("a", ["api"], [])), 11 * minute - 1)
+        assert has(scrape(mut b.l, 21 * minute - 2), line)
+        assert !scrape(mut b.l, 21 * minute - 1).contains("route=\"api\"")
+        assert b.hub.totals.with_mutex { mut t => t.free.len() } == 2
+        // The place of a forgotten label serves another one, from zero.
+        let next = Local.new(b.hub, b.files, plan_of("c", ["x"], []))
+        assert b.hub.totals.with_mutex { mut t => t.series.len() } == 3
+        count_one(mut next, 0, 200, 1)
+        assert has(scrape(mut next, 0), "upstreamer_requests_total{site=\"c\",route=\"x\",code=\"2xx\"} 1")
+        Local.release(move next, 0)
+        b.end()
+    }
+}
+
+test "upstream answers count by class, failures by cause, and origins of one label together" {
+    provide { sys.Os } {
+        let b = Bench.new(plan_of("a", [""], [("o", 1), ("p", 2), ("o", 1)]))
+        let x = request_from("127.0.0.1", 1, "h", "/", [])
+        let s = start(mut b.l, COUNTED, mut x, 0)
+        let asked: [(Option<u16>, u16, Option<Cause>); 6] = [
+            (.Some(0), 200, .None), (.Some(2), 304, .None), (.Some(1), 0, .Some(.Timeout)),
+            (.Some(1), 0, .Some(.Status)), (.Some(9), 200, .None), (.None, 200, .None),
+        ]
+        for (origin, status, cause) in asked {
+            x.origin = origin
+            upstream_started(mut x, 1_000)
+            match cause { .Some(c) => upstream_failed(mut x, c, 31_000), .None => upstream_answered(mut x, status, 31_000) }
+            finish(mut b.l, s, x, 200, 0, 40_000, 0)
+        }
+        b.l.retried(1)
+        b.l.hint_dropped(2)
+        b.l.retried(9)
+        b.l.began(0)
+        b.l.began(2)
+        b.l.ended(0)
+        let text = scrape(mut b.l, 0)
+        let o = "{origin=\"o:1\""
+        let p = "{origin=\"p:2\""
+        assert has(text, "upstreamer_upstream_responses_total$o,code=\"2xx\"} 1")
+        assert has(text, "upstreamer_upstream_responses_total$o,code=\"3xx\"} 1")
+        assert has(text, "upstreamer_upstream_response_seconds_sum$o} 0.000060")
+        assert has(text, "upstreamer_upstream_response_seconds_count$o} 2")
+        assert has(text, "upstreamer_upstream_failures_total$p,cause=\"connect\"} 0")
+        assert has(text, "upstreamer_upstream_failures_total$p,cause=\"timeout\"} 1")
+        assert has(text, "upstreamer_upstream_failures_total$p,cause=\"status\"} 1")
+        assert !text.contains("upstreamer_upstream_response_seconds_count$p")
+        assert has(text, "upstreamer_upstream_retries_total$p} 1")
+        assert has(text, "upstreamer_upstream_early_hints_dropped_total$o} 1")
+        assert has(text, "upstreamer_upstream_in_flight$o} 1")
+        assert has(text, "upstreamer_upstream_in_flight$p} 0")
+        assert has(text, "upstreamer_upstream_healthy$o} 2")
+        assert has(text, "upstreamer_requests_total{site=\"\",route=\"\",code=\"2xx\"} 6")
+        b.end()
+    }
+}
+
+test "health comes by origin and evictions by limit table" {
+    provide { sys.Os } {
+        let p = plan_of("a", ["", "limited"], [("o", 1), ("p", 2)])
+        p.sites.push(limited_site(1))
+        for step in ["/x", "/y"] {
+            p.limits.push(plan.LimitSpec { site: "a", step: step.clone(), key: "k", slots: 8, unit_shift: 1 })
+        }
+        let b = Bench.new(p)
+        let out = std.bytes.Bytes.new()
+        render(mut b.l, 0, Process {}, |o: u16| -> bool { o == 1 }, |t: u16| -> u64 { 7 + t.to_u64() }, mut out)
+        let text = out.to_str() ?? "not text"
+        assert has(text, "upstreamer_upstream_healthy{origin=\"o:1\"} 0")
+        assert has(text, "upstreamer_upstream_healthy{origin=\"p:2\"} 1")
+        assert has(text, "upstreamer_ratelimit_rejected_total{site=\"a\",route=\"limited\"} 0")
+        assert has(text, "upstreamer_ratelimit_evictions_total{site=\"a\",route=\"limited\"} 7")
+        // Table 1 belongs to no step of a site: it goes by its own name.
+        assert has(text, "upstreamer_ratelimit_evictions_total{site=\"a\",route=\"/y\"} 8")
+        b.end()
+    }
+}
+
+test "connections count by listener, in order, across generations" {
+    provide { sys.Os } {
+        let quiet = plan_of("a", [""], [])
+        quiet.metrics = false
+        let b = Bench.new(quiet)
+        let web = listener("10.0.0.2", 443, .Https)
+        let v6 = listener("::", 443, .Quic)
+        b.l.accepted(v6)
+        b.l.accepted(web)
+        b.l.accepted(web)
+        b.l.handshake(web, true)
+        b.l.handshake(web, false)
+        b.l.accepted(listener("10.0.0.2", 80, .Http))
+        // They close under a plan that collects metrics.
+        let next = Local.new(b.hub, b.files, plan_of("a", [""], []))
+        b.end()
+        next.closed(web)
+        let text = scrape(mut next, 0)
+        let family = std.text.split(text, "# HELP upstreamer_connections_open")[1]
+        assert family.contains("gauge
+upstreamer_connections_open{listener=\"10.0.0.2:80/tcp\"} 1
+upstreamer_connections_open{listener=\"10.0.0.2:443/tcp\"} 1
+upstreamer_connections_open{listener=\"[::]:443/quic\"} 1
+# HELP")
+        assert has(text, "upstreamer_connections_total{listener=\"10.0.0.2:443/tcp\"} 2")
+        assert family.contains("counter
+upstreamer_tls_handshakes_total{listener=\"10.0.0.2:443/tcp\",result=\"completed\"} 1
+upstreamer_tls_handshakes_total{listener=\"10.0.0.2:443/tcp\",result=\"failed\"} 1
+# HELP")
+        Local.release(move next, 0)
+    }
+}
+
+test "a plan without metrics counts no request, and reloads are counted by result" {
+    provide { sys.Os } {
+        let quiet = plan_of("a", [""], [("o", 1)])
+        quiet.metrics = false
+        let b = Bench.new(quiet)
+        count_one(mut b.l, 0, 200, 1)
+        b.l.began(0)
+        b.hub.serving(3)
+        b.hub.reloaded(true)
+        b.hub.reloaded(true)
+        b.hub.reloaded(false)
+        let text = scrape(mut b.l, 0)
+        assert !text.contains("\nupstreamer_requests_total") && !text.contains("origin=")
+        assert has(text, "upstreamer_config_generation 3")
+        assert has(text, "upstreamer_config_reloads_total{result=\"ok\"} 2")
+        assert has(text, "upstreamer_config_reloads_total{result=\"rejected\"} 1")
+        b.end()
+    }
+}
+
+test "counts are exact when cores publish and reload at once" {
+    provide { sys.Os, std.tasks.PoolTasks } {
+        let b = Bench.new(plan_of("a", ["scrape"], []))
+        let done = std.tasks.run_workers(4, |i: u64| -> bool {
+            let on = listener("0.0.0.0", 80, .Http)
+            for round in 0..60u64 {
+                // The label moves about in the plans of successive generations.
+                let first = round % 2 == 0
+                let l = Local.new(b.hub, b.files, plan_of("a", if first { ["api", "web"] } else { ["web", "api"] }, []))
+                for n in 0..50u64 {
+                    count_one(mut l, if first { 0 } else { 1 }, 200, n)
+                    l.accepted(on)
+                    if n % 20 == i { let _ = l.tick(round) }
+                }
+                for _ in 0..50 { l.closed(on) }
+                Local.release(move l, round)
+            }
+            true
+        })
+        assert done.len() == 4
+        let text = scrape(mut b.l, 60)
+        assert has(text, "upstreamer_requests_total{site=\"a\",route=\"api\",code=\"2xx\"} 12000")
+        assert has(text, "upstreamer_request_duration_seconds_count{site=\"a\",route=\"api\"} 12000")
+        assert has(text, "upstreamer_connections_total{listener=\"0.0.0.0:80/tcp\"} 12000")
+        assert has(text, "upstreamer_connections_open{listener=\"0.0.0.0:80/tcp\"} 0")
+        assert !text.contains("route=\"web\"")
+        b.end()
+    }
+}
+
+test "check counts each route and each origin label once" {
+    let p = plan_of("a", ["", "x"], [("o", 1)])
+    let one = series(p)
+    p.routes.push(plan.RouteLabel { site: "a", route: "y" })
+    // A route: five classes and a histogram of 14 buckets with its sum and count.
+    assert series(p) == one + 21
+    let more = plan_of("a", ["", "x"], [("o", 1), ("p", 1), ("o", 1)])
+    // An origin: five classes, five causes, a histogram, health, in flight and retries.
+    assert series(more) == one + 29
+    assert series(plan_of("a", [], [])) == 11
+}
+
+test "recording requests, ticks included, allocates nothing once warm" {
+    provide { sys.Os, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("access.log")?
+        let hub = Hub.new("1", 0)
+        let failures: Vec<OpenFailure> = []
+        let files = Files.open([path], mut failures)
+        let p = plan_of("s", ["", "api"], [("some.origin.example.com", 8080)])
+        let l = Local.new(hub, files, p)
+        let x = request_from("2001:db8:1111:2222:3333:4444:5555:6666", 40000, "h", "/", [])
+        let on = listener("::", 443, .Https)
+        let agent = std.text.repeat("agent é \"", 30)
+        let (before, used): (u64, u64) = (0, 0)
+        for n in 0..3000u64 {
+            fill(mut x, "example.com", "/some/path?with=query", [("user-agent", agent.clone()), ("referer", "https://example.com/")])
+            before = std.perf.heap_allocs()
+            l.accepted(on)
+            let s = start(mut l, BOTH, mut x, n * 1000)
+            x.route = 1
+            x.origin = .Some(0)
+            l.began(0)
+            upstream_started(mut x, n * 1000)
+            upstream_answered(mut x, 200, n * 2000)
+            l.ended(0)
+            finish(mut l, s, x, 200, 10, n * 3000, n * 50)
+            l.closed(on)
+            if n % 100 == 99 { let _ = l.tick(n) }
+            if n >= 1000 { used += std.perf.heap_allocs() - before }
+        }
+        assert used == 0
+        Local.release(move l, 0)
+        Files.release(move files)
+        Hub.release(move hub)
+    }
+}
+
+test "a message is one line with its priority" {
+    let out = std.bytes.Bytes.new()
+    observe.log.push_line(mut out, "<4>", "core 1: 3 lines")
+    assert out.to_str()? == "<4>core 1: 3 lines\n"
+    assert observe.log.wants_debug(.Some("1")) && !observe.log.wants_debug(.Some("0")) && !observe.log.wants_debug(.Some("")) && !observe.log.wants_debug(.None)
+}

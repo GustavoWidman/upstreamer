@@ -1,0 +1,111 @@
+namespace observe
+
+// What the tests of this package share: small plans and requests.
+
+const BOTH: plan.Observe = plan.Observe { log: .Some(0), metrics: true }
+const COUNTED: plan.Observe = plan.Observe { log: .None, metrics: true }
+
+fn addr(text: str, port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.from_ip(std.sys.IpAddr.parse(text) ?? .V4(std.sys.Ipv4Addr.UNSPECIFIED), port)
+}
+
+fn listener(ip: str, port: u16, kind: plan.ListenerKind) -> plan.ListenerKey {
+    plan.ListenerKey { addr: addr(ip, port), kind }
+}
+
+fn request_from(peer: str, port: u16, host: str, target: str, fields: [(str, str)]) -> exchange.Exchange {
+    let conn = exchange.ConnInfo {
+        remote: addr(peer, port), local_port: 443, scheme: .Https, proto: .H1,
+        listener: listener("::", 443, .Https),
+    }
+    let x = exchange.Exchange.new(conn, 0)
+    fill(mut x, host, target, fields)
+    x
+}
+
+/// Makes a used exchange hold a new request, as a protocol driver does.
+fn fill(mut x: exchange.Exchange, host: str, target: str, fields: [(str, str)]) {
+    let conn = x.conn
+    x.begin(conn, 0)
+    x.req.set_line("GET", target, .Http11) ?? ()
+    x.req.set_host(host)
+    for i in 0..fields.len() { x.req.push_field(fields[i].0, fields[i].1) }
+}
+
+/// A plan that collects metrics, with one route label per name and one origin per address.
+fn plan_of(site: str, routes: [str], origins: [(str, u16)]) -> plan.Plan {
+    plan.Plan {
+        generation: 1,
+        workers: .None,
+        listeners: [],
+        sites: [],
+        user_sites: 0,
+        origins: [plan.OriginSpec { host: o.0.clone(), port: o.1, addr: .None, tls: .None, idle: 0, probe: .None } for o in origins],
+        pools: [],
+        limits: [],
+        routes: [plan.RouteLabel { site: if r == "" { "" } else { site.clone() }, route: r.clone() } for r in routes],
+        metrics: true,
+        trust: .None,
+        regexes: [],
+        groups: [],
+        var_names: [],
+        certs: [],
+        access_logs: [],
+        server: plan.ServerParams {},
+    }
+}
+
+/// A site whose one step, inside a block, is the `limit` of table 0, counted under `route`.
+fn limited_site(route: u16) -> plan.SitePlan {
+    let limit = plan.LimitPlan { table: 0, key: .RemoteHost, interval: 1, tolerance: 1, route }
+    let inner = plan.Block { kind: .First, steps: [plan.Step { name: .None, when: .None, action: .Limit(move limit) }] }
+    plan.SitePlan {
+        name: "s",
+        headers: [],
+        routes: plan.Block { kind: .Seq, steps: [plan.Step { name: .None, when: .None, action: .Block(move inner) }] },
+        errors: [],
+        alt_svc: [],
+        hsts: .None,
+        observe: .Some(BOTH),
+    }
+}
+
+/// Fails at the first line that differs, showing it.
+fn same_text(got: str, want: str) needs { std.test.Asserts } {
+    let (a, b) = (std.text.split(got, "\n"), std.text.split(want, "\n"))
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] != b[i] { std.test.assert_eq("line ${i + 1}", a[i], b[i]); return }
+    }
+    assert a.len() == b.len()
+}
+
+/// A hub, no files and one core's accounting of `p`.
+linear struct Bench { hub: Hub, files: Files, l: Local }
+
+fn Bench.new(p: plan.Plan) -> Bench needs { sys.Os } {
+    let hub = Hub.new("1", 0)
+    let failures: Vec<OpenFailure> = []
+    let none: Vec<str> = []
+    let files = Files.open(none, mut failures)
+    let l = Local.new(hub, files, p)
+    Bench { hub: move hub, files: move files, l: move l }
+}
+
+fn Bench.end(move b: Bench) needs { sys.Os } {
+    let Bench { hub, files, l } = move b
+    Local.release(move l, 0)
+    Files.release(move files)
+    Hub.release(move hub)
+}
+
+/// The scrape through `l`, with every origin healthy.
+fn scrape(mut l: Local, now_ns: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    render(mut l, now_ns, Process {}, |_o: u16| -> bool { true }, |_t: u16| -> u64 { 0 }, mut out)
+    out.to_str() ?? "not text"
+}
+
+/// Whether the scrape has this sample line.
+fn has(text: str, line: str) -> bool { text.contains("\n$line\n") }
+
+fn content(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "unreadable" }

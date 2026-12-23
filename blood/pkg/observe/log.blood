@@ -21,7 +21,7 @@ priv fn write(level: str, text: str) needs { sys.Os } {
     let _ = sys.append(2, line.view_of()) ?? 0
 }
 
-priv fn push_line(mut out: std.bytes.Bytes, level: str, text: str) {
+fn push_line(mut out: std.bytes.Bytes, level: str, text: str) {
     out.push_str(level)
     out.push_str(text)
     out.push_byte('\n')
