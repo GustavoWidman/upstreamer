@@ -430,7 +430,7 @@ tls13.Client.hello(h) -> [u8]          the ClientHello as sent, for tls12.Client
 tls13.Key.scheme12(k, offered: [u8]) -> Option<u16>         Key.sign_code(k, code: u16, msg, seed, mut out) fails { tls.BadSignature }
 tls13.Ephemeral.new(seed, group) ; push_share(e, mut out) ; shared(e, peer, mut out: [u8; 48]) -> u64 fails { Alert } ; wipe
 tls13.Transcript.new(hash) ; update(mut t, d) ; hash(t, mut out: [u8; 48])
-tls13.sni_normal(name: [u8], mut out: Bytes) -> bool        tls13.certificate_key(der: [u8]) -> tls.PublicKey fails { tls.BadDer }
+tls13.sni_normal(name: [u8], mut out: Bytes) -> bool        tls13.certificate_key(der: [u8]) -> tls.PublicKey fails { tls13.Alert }
 ```
 
 `secure` is TLS over TCP: records in and out of buffers, with the handshake of `tls13` or of

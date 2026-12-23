@@ -286,7 +286,7 @@ priv fn Client.certificate(mut h: Client, msg: [u8], trust: tls13.Trust) fails {
         if verified.chain_len > tls13.PATH_MAX { fail alert(tls13.BAD_CERTIFICATE) }
         verified.leaf.key
     } else {
-        try { tls13.certificate_key(leaf)? } catch { tls.BadDer { .. } => fail alert(tls13.BAD_CERTIFICATE) }
+        tls13.certificate_key(leaf)?
     }
     h.leaf = leaf.to_vec()
     h.leaf_key = .Some(key)

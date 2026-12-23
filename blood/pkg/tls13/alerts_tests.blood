@@ -278,6 +278,32 @@ test "a client that does not verify takes any certificate" {
     assert client_refusal(fx_rsa_cert(), fx_rsa_key(), "example.test", false, FX_NOW_MS + 631_152_000_000, "") == 0
 }
 
+/// `der` with every `from` in it written over with `to`, which is as long.
+fn replaced(der: [u8], from: [u8], to: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    while out.len() < der.len {
+        let at: u64 = out.len()
+        if at + from.len <= der.len && std.bytes.eq(der[at..at + from.len], from) { out.push_bytes(to) } else { out.push_byte(der[at]) }
+    }
+    out.into_vec()
+}
+
+fn key_fault(der: [u8]) -> u8 {
+    try { let _ = certificate_key(der)?; 0u8 } catch { Alert { code } => code }
+}
+
+test "a certificate whose key is of another kind is told from one that does not parse" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let ec: [u8] = ctx.identities[0].chain[0].view_of()
+    let other = fx_context(fx_rsa_cert(), fx_rsa_key())
+    let rsa: [u8] = other.identities[0].chain[0].view_of()
+    assert key_fault(ec) == 0 && key_fault(rsa) == 0
+    // secp256k1 is no curve of TLS 1.3, and id-RSASSA-PSS keys sign under schemes not offered.
+    assert key_fault(replaced(ec, OID_P256, [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x08]).view_of()) == UNSUPPORTED_CERTIFICATE
+    assert key_fault(replaced(rsa, OID_RSA, [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0a]).view_of()) == UNSUPPORTED_CERTIFICATE
+    assert key_fault(ec[0..ec.len - 1]) == BAD_CERTIFICATE && key_fault("") == BAD_CERTIFICATE
+}
+
 test "a ServerHello a client did not ask for is refused" {
     let ctx = fx_context(fx_p256_cert(), fx_p256_key())
     let trust = fx_trust()

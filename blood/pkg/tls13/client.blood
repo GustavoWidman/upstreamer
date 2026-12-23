@@ -588,8 +588,16 @@ pub const PATH_MAX: u8 = 7
 
 /// The public key of a certificate, read from its SubjectPublicKeyInfo alone and judged by
 /// nothing else: what a client that does not verify certificates checks the handshake's
-/// signature under.
-pub fn certificate_key(der: [u8]) -> tls.PublicKey fails { tls.BadDer } {
+/// signature under. A key of a kind that signs nothing here is `unsupported_certificate`, and
+/// a certificate that does not parse `bad_certificate` (§6.2).
+pub fn certificate_key(der: [u8]) -> tls.PublicKey fails { Alert } {
+    let read: Option<tls.PublicKey> = try { spki_key(der)? } catch { tls.BadDer { .. } => fail alert(BAD_CERTIFICATE) }
+    let .Some(key) = read else { fail alert(UNSUPPORTED_CERTIFICATE) }
+    key
+}
+
+/// The key of a certificate, or `None` for one of another kind or curve than are spoken.
+priv fn spki_key(der: [u8]) -> Option<tls.PublicKey> fails { tls.BadDer } {
     if der.len > 0xffffff { fail tls.BadDer { at: 0 } }
     let top: tls.DerReader = tls.DerReader.new(der)
     let cert: tls.DerItem = top.expect(der, DER_SEQUENCE)?
@@ -607,13 +615,19 @@ pub fn certificate_key(der: [u8]) -> tls.PublicKey fails { tls.BadDer } {
     if bits.unused != 0 { fail tls.BadDer { at: 0 } }
     if std.bytes.eq(oid, OID_ED25519) {
         if bits.bytes.len != 32 { fail tls.BadDer { at: 0 } }
-        return tls.PublicKey.Ed25519 { key: bits.bytes }
+        return .Some(tls.PublicKey.Ed25519 { key: bits.bytes })
     }
     if std.bytes.eq(oid, OID_EC) {
         let curve: [u8] = span(der, tls.der_oid(der, alg.expect(der, DER_OID)?)?)
-        if std.bytes.eq(curve, OID_P256) && bits.bytes.len == 65 { return tls.PublicKey.P256 { point: bits.bytes } }
-        if std.bytes.eq(curve, OID_P384) && bits.bytes.len == 97 { return tls.PublicKey.P384 { point: bits.bytes } }
-        fail tls.BadDer { at: 0 }
+        if std.bytes.eq(curve, OID_P256) {
+            if bits.bytes.len != 65 { fail tls.BadDer { at: 0 } }
+            return .Some(tls.PublicKey.P256 { point: bits.bytes })
+        }
+        if std.bytes.eq(curve, OID_P384) {
+            if bits.bytes.len != 97 { fail tls.BadDer { at: 0 } }
+            return .Some(tls.PublicKey.P384 { point: bits.bytes })
+        }
+        return .None
     }
     if std.bytes.eq(oid, OID_RSA) {
         let outer: tls.DerReader = inner.over(bits.bytes)?
@@ -621,9 +635,9 @@ pub fn certificate_key(der: [u8]) -> tls.PublicKey fails { tls.BadDer } {
         let pair: tls.DerReader = outer.enter(seq)?
         let n: std.bytes.Span = tls.der_uint(der, pair.expect(der, DER_INTEGER)?)?
         let e: std.bytes.Span = tls.der_uint(der, pair.expect(der, DER_INTEGER)?)?
-        return tls.PublicKey.Rsa { n, e, form: tls.RsaForm.Rsae }
+        return .Some(tls.PublicKey.Rsa { n, e, form: tls.RsaForm.Rsae })
     }
-    fail tls.BadDer { at: 0 }
+    .None
 }
 
 priv fn Client.certificate(mut h: Client, msg: [u8], trust: Trust) fails { Alert } requires msg.len >= 4 {
@@ -659,7 +673,7 @@ priv fn Client.certificate(mut h: Client, msg: [u8], trust: Trust) fails { Alert
         if verified.chain_len > PATH_MAX { fail alert(BAD_CERTIFICATE) }
         verified.leaf.key
     } else {
-        try { certificate_key(leaf)? } catch { tls.BadDer { .. } => fail alert(BAD_CERTIFICATE) }
+        certificate_key(leaf)?
     }
     h.leaf = leaf.to_vec()
     h.leaf_key = .Some(key)
