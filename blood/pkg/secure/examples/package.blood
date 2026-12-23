@@ -1,0 +1,10 @@
+Package {
+    name: "secure_loop"
+    version: "0.1.0"
+    entry: "secure_loop.main"
+    deps: [
+        Dep { name: "secure", caps: [.Fs] }
+        Dep { name: "tls13", caps: [.Fs] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

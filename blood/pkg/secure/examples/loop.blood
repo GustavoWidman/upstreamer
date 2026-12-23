@@ -1,0 +1,276 @@
+/// A TLS server and a TLS client over blocking sockets on 127.0.0.1, for the peers that unit
+/// tests cannot stand in for: `openssl s_client`, `openssl s_server` and `curl`.
+///
+/// `secure_loop server PORT NAME CERT KEY [NAME CERT KEY ...]` answers one HTTP/1.1 request per
+/// connection and closes: `/bytes/N` with N bytes, byte `i` being `i % 251`; `/count` with the
+/// length and the FNV-1a hash of the request body; any other path with `hello`. Each connection
+/// leaves a line on standard error.
+///
+/// `secure_loop client PORT NAME TRUST WHAT TIMES` connects TIMES times, each connection
+/// resuming the one before. TRUST is `skip` or the path of the roots as PEM. WHAT is `get:PATH`,
+/// which requests PATH over HTTP/1.0 and reads to the end, or `send:N`, which sends N bytes,
+/// byte `i` being `i % 251`. Each connection leaves a line on standard output.
+///
+/// In a workspace whose members are copies of `tls13`, `secure` and this folder:
+/// `blood build secure_loop.main --release -o secure_loop`
+namespace secure_loop
+
+const READ: u64 = 65_536
+const CHUNK: u64 = 65_536
+const FNV_OFFSET: u64 = 0xcbf29ce484222325
+const FNV_PRIME: u64 = 0x100000001b3
+
+fn fnv(h: u64, d: [u8]) -> u64 {
+    let x: u64 = h
+    for b in d { x = (x ^ b.to_u64()).wrapping_mul(FNV_PRIME) }
+    x
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+fn seed() -> [u8; 32] needs { std.sys.Random } {
+    let out: [u8; 32] = [0; 32]
+    let raw: Vec<u8> = std.sys.Random.bytes(32) catch { _ => [] }
+    if raw.len() == 32 { let _ = std.slice.copy_bytes(mut out, raw.view_of()) }
+    out
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// Fills `out` with `n` bytes of the pattern that starts at offset `from`.
+fn pattern(from: u64, n: u64, mut out: std.bytes.Bytes) {
+    out.clear()
+    for i in from..from + n { out.push_byte((i % 251).to_u8()) }
+}
+
+fn number(d: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in d {
+        if c < '0' || c > '9' || n > 1 << 40 { return n }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    n
+}
+
+fn find(hay: [u8], needle: [u8]) -> Option<u64> {
+    if hay.len < needle.len { return .None }
+    for i in 0..hay.len - needle.len + 1 {
+        if std.bytes.eq(hay[i..i + needle.len], needle) { return .Some(i) }
+    }
+    .None
+}
+
+fn suite_name(s: Option<tls.CipherSuite>) -> str {
+    match s {
+        .Some(tls.CipherSuite.Aes128GcmSha256) => "TLS_AES_128_GCM_SHA256"
+        .Some(tls.CipherSuite.Aes256GcmSha384) => "TLS_AES_256_GCM_SHA384"
+        .Some(tls.CipherSuite.ChaCha20Poly1305Sha256) => "TLS_CHACHA20_POLY1305_SHA256"
+        .None => "none"
+    }
+}
+
+fn flush(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    if tx.is_empty() { return true }
+    let sent: bool = try { std.sys.Net.send(fd, tx.view_of())?; true } catch { _ => false }
+    tx.clear()
+    sent
+}
+
+/// Answers the request in `plain` once all of it is there. True when it did.
+fn answer(mut s: secure.Session, fd: std.os.Fd, plain: [u8], mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let .Some(end) = find(plain, "\r\n\r\n") else { return false }
+    let head: [u8] = plain[0..end]
+    let body_at: u64 = end + 4
+    let .Some(sp) = find(head, " ") else { return false }
+    let rest: [u8] = head[sp + 1..head.len]
+    let path: [u8] = match find(rest, " ") { .Some(e) => rest[0..e], .None => rest }
+    let out = std.bytes.Bytes.new()
+    if path.len > 7 && std.bytes.eq(path[0..7], "/bytes/") {
+        let n: u64 = number(path[7..path.len])
+        s.seal("HTTP/1.1 200 OK\r\ncontent-length: $n\r\nconnection: close\r\n\r\n", mut tx)
+        let at: u64 = 0
+        while at < n {
+            let step: u64 = if n - at < CHUNK { n - at } else { CHUNK }
+            pattern(at, step, mut out)
+            s.seal(out.view_of(), mut tx)
+            if !flush(fd, mut tx) { return true }
+            at = at + step
+        }
+    } else if std.bytes.eq(path, "/count") {
+        let want: u64 = match find(head, "ontent-")  {
+            .Some(at) => match find(head[at..head.len], ": ") { .Some(c) => number(head[at + c + 2..head.len]), .None => 0 }
+            .None => 0
+        }
+        if plain.len - body_at < want { return false }
+        let sum: u64 = fnv(FNV_OFFSET, plain[body_at..body_at + want])
+        let text: str = "$want $sum\n"
+        s.seal("HTTP/1.1 200 OK\r\ncontent-length: ${text.len}\r\nconnection: close\r\n\r\n$text", mut tx)
+    } else {
+        s.seal("HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\nhello\n", mut tx)
+    }
+    s.close(mut tx)
+    let _ = flush(fd, mut tx)
+    true
+}
+
+fn serve_one(fd: std.os.Fd, ctx: tls13.Context) needs { std.sys.Net, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    let s: secure.Session = secure.Session.server(seed(), now_ms())
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let answered: bool = false
+    let outcome: str = "eof"
+    while true {
+        let n: u64 = try { std.sys.Net.recv_upto(fd, mut rx, READ)? } catch { _ => 0 }
+        if n == 0 { break }
+        let failed: Option<secure.Closed> = try { s.feed(mut rx, mut plain, mut tx, ctx)?; .None } catch { c => .Some(c) }
+        if failed is .Some(c) {
+            let _ = flush(fd, mut tx)
+            outcome = if c.from_peer { "peer alert ${c.alert}" } else { "alert ${c.alert}" }
+            break
+        }
+        if !flush(fd, mut tx) { break }
+        if s.is_ready() && !answered { answered = answer(mut s, fd, plain.view_of(), mut tx) }
+        if s.peer_closed() {
+            outcome = "closed"
+            break
+        }
+    }
+    let alpn: str = std.bytes.Bytes.from_vec(std.slice.to_vec(s.alpn())).into_str_lossy()
+    let name: str = std.bytes.Bytes.from_vec(std.slice.to_vec(s.server_name())).into_str_lossy()
+    std.sys.Stdio.eprintln("server: name=$name suite=${suite_name(s.suite())} resumed=${s.resumed()} alpn=$alpn answered=$answered end=$outcome")
+    s.wipe()
+}
+
+fn server(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    let port: u64 = number(args[1])
+    let key: [u8; 32] = seed()
+    let ctx = tls13.Context.new(tls13.TicketKeys.new([key[0], key[1], key[2], key[3]], seed(), 43200))
+    let at: u64 = 2
+    while at + 2 < args.len() {
+        let cert: Vec<u8> = std.sys.Fs.read(args[at + 1]) catch { _ => [] }
+        let secret: Vec<u8> = std.sys.Fs.read(args[at + 2]) catch { _ => [] }
+        let identity: tls13.Identity = tls13.Identity.from_pem(cert.view_of(), secret.view_of()) catch {
+            _ => {
+                std.sys.Stdio.eprintln("server: ${args[at + 1]} and ${args[at + 2]} are not a usable pair")
+                return 2
+            }
+        }
+        let index: u32 = ctx.push(move identity)
+        ctx.name(args[at], index)
+        at = at + 3
+    }
+    let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 64 }) catch {
+        _ => {
+            std.sys.Stdio.eprintln("server: cannot listen on $port")
+            return 2
+        }
+    }
+    std.sys.Stdio.eprintln("server: listening on $port")
+    while true {
+        let fd: std.os.Fd = std.sys.Net.accept(listener) catch { _ => break }
+        serve_one(fd, ctx)
+        std.sys.Net.close_quiet(move fd)
+    }
+    std.sys.Net.close_quiet(move listener)
+    0
+}
+
+/// One connection of the client. Answers the ticket to resume with next time.
+fn connect_once(port: u16, name: tls.ServerName, trust: tls13.Trust, what: str, move ticket: Option<tls13.Ticket>) -> Option<tls13.Ticket>
+    needs { std.sys.Net, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    let fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) catch {
+        _ => {
+            say("client: cannot connect")
+            return .None
+        }
+    }
+    let s: secure.Session = secure.Session.client(seed(), now_ms(), name.clone(), "", move ticket)
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let asked: bool = false
+    let outcome: str = "eof"
+    let got: u64 = 0
+    let sum: u64 = FNV_OFFSET
+    let first = std.bytes.Bytes.new()
+    while true {
+        let failed: Option<secure.Closed> = try { s.feed_client(mut rx, mut plain, mut tx, trust)?; .None } catch { c => .Some(c) }
+        if failed is .Some(c) {
+            let _ = flush(fd, mut tx)
+            outcome = if c.from_peer { "peer alert ${c.alert}" } else { "alert ${c.alert}" }
+            break
+        }
+        if !flush(fd, mut tx) { break }
+        if first.len() < 64 && plain.len() > 0 {
+            let room: u64 = 64 - first.len()
+            first.push_bytes(plain.view_of()[0..if plain.len() < room { plain.len() } else { room }])
+        }
+        got = got + plain.len()
+        sum = fnv(sum, plain.view_of())
+        plain.clear()
+        if s.is_ready() && !asked {
+            asked = true
+            if what.len > 4 && std.bytes.eq(what[0..4], "get:") {
+                s.seal("GET ${what[4..what.len]} HTTP/1.0\r\n\r\n", mut tx)
+                if !flush(fd, mut tx) { break }
+            } else {
+                let n: u64 = number(what[5..what.len])
+                let out = std.bytes.Bytes.new()
+                let at: u64 = 0
+                while at < n {
+                    let step: u64 = if n - at < CHUNK { n - at } else { CHUNK }
+                    pattern(at, step, mut out)
+                    s.seal(out.view_of(), mut tx)
+                    if !flush(fd, mut tx) { break }
+                    at = at + step
+                }
+                s.close(mut tx)
+                let _ = flush(fd, mut tx)
+            }
+        }
+        if s.peer_closed() {
+            outcome = "closed"
+            break
+        }
+        let n: u64 = try { std.sys.Net.recv_upto(fd, mut rx, READ)? } catch { _ => 0 }
+        if n == 0 { break }
+    }
+    let line: [u8] = match find(first.view_of(), "\r\n") { .Some(e) => first.view_of()[0..e], .None => first.view_of() }
+    let status: str = std.bytes.Bytes.from_vec(std.slice.to_vec(line)).into_str_lossy()
+    say("client: suite=${suite_name(s.suite())} resumed=${s.resumed()} end=$outcome bytes=$got fnv=$sum first=$status")
+    let next: Option<tls13.Ticket> = s.take_ticket()
+    s.wipe()
+    std.sys.Net.close_quiet(move fd)
+    next
+}
+
+fn client(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    let port: u64 = number(args[1])
+    let name: tls.ServerName = tls.ServerName.parse(args[2]) catch {
+        _ => {
+            std.sys.Stdio.eprintln("client: ${args[2]} is not a name")
+            return 2
+        }
+    }
+    let trust: tls13.Trust = if args[3] == "skip" {
+        tls13.Trust { roots: tls.TrustStore.new(), verify: false }
+    } else {
+        let pem: Vec<u8> = std.sys.Fs.read(args[3]) catch { _ => [] }
+        tls13.Trust { roots: tls.TrustStore.from_pem(pem.view_of()) catch { _ => tls.TrustStore.new() }, verify: true }
+    }
+    let times: u64 = number(args[5])
+    let ticket: Option<tls13.Ticket> = .None
+    for _ in 0..times {
+        ticket = connect_once(port.to_u16(), name, trust, args[4], move ticket)
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args: Vec<str> = std.os.args()
+    if args.len() >= 5 && args[0] == "server" { return server(args) }
+    if args.len() == 6 && args[0] == "client" { return client(args) }
+    std.sys.Stdio.eprintln("usage: secure_loop server PORT NAME CERT KEY ... | secure_loop client PORT NAME TRUST WHAT TIMES")
+    2
+}

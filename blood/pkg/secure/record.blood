@@ -1,0 +1,151 @@
+/// TLS 1.3 record protection (RFC 8446 §5): one direction's key, IV and record count, and the
+/// sealing and opening of single records.
+namespace secure
+
+/// The most content one record carries (§5.1).
+pub const MAX_PLAINTEXT: u64 = 16384
+
+priv const HEADER: u64 = 5
+priv const TAG: u64 = 16
+priv const CHANGE_CIPHER_SPEC: u8 = 20
+priv const ALERT: u8 = 21
+priv const HANDSHAKE: u8 = 22
+priv const APPLICATION_DATA: u8 = 23
+
+/// Records sealed under one AES-GCM key before it is replaced (§5.5); ChaCha20-Poly1305 has
+/// no limit a connection reaches.
+priv const AES_GCM_SEAL_LIMIT: u64 = 1 << 24
+
+priv fn zero(mut b: [u8]) { std.mem.volatile_zero(mut b) }
+
+priv fn refused(code: u8) -> Closed { Closed { alert: code, from_peer: false } }
+
+/// One direction of a connection: the key and IV of its traffic secret, and how many records
+/// they have protected.
+struct Half {
+    live: bool
+    suite: tls.CipherSuite
+    secret: [u8; 48]
+    aes: std.crypto.AesGcmKey
+    chacha: [u8; 32]
+    iv: [u8; 12]
+    seq: u64
+}
+
+/// A direction without keys: its records travel in the clear.
+fn Half.new() -> Half {
+    Half {
+        live: false,
+        suite: tls.CipherSuite.Aes128GcmSha256,
+        secret: [0; 48],
+        aes: std.crypto.Wipe.wipe_blank(),
+        chacha: [0; 32],
+        iv: [0; 12],
+        seq: 0,
+    }
+}
+
+/// Takes the key and IV of the traffic secret `secret` (§7.3) and counts records from zero.
+fn Half.install(mut h: Half, suite: tls.CipherSuite, secret: [u8; 48]) {
+    let hash: tls.HashAlg = suite.hash()
+    let n: u64 = hash.len()
+    let key_len: u64 = suite.aead().key_len()
+    let key: [u8; 32] = [0; 32]
+    tls.hkdf_expand_label(hash, secret[0..n], "key", "", mut key[0..key_len])
+    tls.hkdf_expand_label(hash, secret[0..n], "iv", "", mut h.iv)
+    if suite.aead() is tls.AeadAlg.ChaCha20Poly1305 {
+        h.chacha = key
+    } else {
+        try { h.aes.init_in_place(key[0..key_len])? } catch { _ => () }
+    }
+    zero(mut key)
+    h.suite = suite
+    h.secret = secret
+    h.seq = 0
+    h.live = true
+}
+
+/// Moves to the next generation of keys (§7.2).
+fn Half.update(mut h: Half) {
+    let hash: tls.HashAlg = h.suite.hash()
+    let n: u64 = hash.len()
+    let next: [u8; 48] = [0; 48]
+    tls.hkdf_expand_label(hash, h.secret[0..n], "traffic upd", "", mut next[0..n])
+    let suite: tls.CipherSuite = h.suite
+    h.install(suite, next)
+    zero(mut next)
+}
+
+fn Half.wipe(mut h: Half) {
+    zero(mut h.secret)
+    zero(mut h.chacha)
+    zero(mut h.iv)
+    h.aes.wipe()
+    h.live = false
+}
+
+/// Whether the next record is the last these keys may seal.
+fn Half.at_limit(h: Half) -> bool {
+    !(h.suite.aead() is tls.AeadAlg.ChaCha20Poly1305) && h.seq + 1 >= AES_GCM_SEAL_LIMIT
+}
+
+/// The nonce of the next record (§5.3): the IV with the record count folded into its end.
+priv fn Half.nonce(h: Half) -> [u8; 12] {
+    let nonce: [u8; 12] = h.iv
+    let count: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut count, 0, h.seq)
+    for i in 0..8 { nonce[4 + i] = nonce[4 + i] ^ count[i] }
+    nonce
+}
+
+/// Appends to `tx` one protected record of inner type `ty` that carries `d`.
+fn Half.seal(mut h: Half, ty: u8, d: [u8], mut tx: std.bytes.Bytes) requires h.live && d.len <= MAX_PLAINTEXT {
+    let len: u64 = d.len + 1 + TAG
+    let header: [u8; 5] = [APPLICATION_DATA, 3, 3, (len >> 8).to_u8(), (len & 0xff).to_u8()]
+    let inner: [u8; 1] = [ty]
+    let nonce: [u8; 12] = h.nonce()
+    let mark: u64 = tx.len()
+    tx.push_bytes(header)
+    // Neither call fails for a record's worth of bytes.
+    if h.suite.aead() is tls.AeadAlg.ChaCha20Poly1305 {
+        try { std.crypto.chacha20_poly1305_seal_spans(h.chacha, nonce, header, d, "", inner, mut tx)? } catch { _ => tx.truncate(mark) }
+    } else {
+        try { h.aes.seal_spans(nonce, header, d, "", inner, mut tx)? } catch { _ => tx.truncate(mark) }
+    }
+    h.seq = h.seq + 1
+}
+
+/// Opens the body of the protected record whose five-byte header is `header`, appends its
+/// content to `out` and answers its inner type. `out` is as it was when the record is refused:
+/// `bad_record_mac` for one that does not authenticate, `record_overflow` for one too long,
+/// `unexpected_message` for one with no type (§5.2, §5.4).
+fn Half.open(mut h: Half, header: [u8], body: [u8], mut out: std.bytes.Bytes) -> u8 fails { Closed }
+    requires h.live && header.len == HEADER {
+    if body.len > MAX_PLAINTEXT + 256 { fail refused(tls13.RECORD_OVERFLOW) }
+    let mark: u64 = out.len()
+    let nonce: [u8; 12] = h.nonce()
+    let opened: bool = if h.suite.aead() is tls.AeadAlg.ChaCha20Poly1305 {
+        try { std.crypto.chacha20_poly1305_open(h.chacha, nonce, header, body, mut out)?; true } catch { _ => false }
+    } else {
+        try { h.aes.open(nonce, header, body, mut out)?; true } catch { _ => false }
+    }
+    if !opened {
+        out.truncate(mark)
+        fail refused(tls13.BAD_RECORD_MAC)
+    }
+    if out.len() - mark > MAX_PLAINTEXT + 1 {
+        out.truncate_zeroize(mark)
+        fail refused(tls13.RECORD_OVERFLOW)
+    }
+    // The type is the last byte that is not padding.
+    let end: u64 = out.len()
+    while end > mark && out.byte(end - 1) == 0 { end = end - 1 }
+    if end == mark {
+        out.truncate(mark)
+        fail refused(tls13.UNEXPECTED_MESSAGE)
+    }
+    let ty: u8 = out.byte(end - 1)
+    out.truncate(end - 1)
+    h.seq = h.seq + 1
+    ty
+}

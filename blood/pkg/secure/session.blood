@@ -1,0 +1,563 @@
+/// TLS 1.3 over TCP (RFC 8446): the handshake of `tls13` carried in records, then application
+/// data, for a server and for a client. A session reads no socket, clock or random source: its
+/// caller passes the bytes that arrived and writes the bytes it is handed.
+///
+/// TLS 1.2 is not spoken. A client that offers nothing newer is answered with a fatal
+/// `protocol_version` alert, and so is a server that answers with an older version.
+namespace secure
+
+/// Why a session ended.
+@derive(Eq, Show, Copy)
+pub struct Closed {
+    /// The code of the alert (RFC 8446 §6).
+    pub alert: u8
+    /// True for an alert the peer sent. False for the alert that answers what the peer sent:
+    /// the session left it in `tx`, to be written before the socket is closed.
+    pub from_peer: bool
+}
+
+@derive(Eq, Copy)
+priv enum Stage { Handshake, Ready, Failed }
+
+/// What reading one record leaves to do.
+@derive(Eq, Copy)
+priv enum Step {
+    /// The record is not whole yet.
+    Wait
+    /// Nothing: the next record may be read.
+    Next
+    /// `inbox` holds handshake bytes for the engine.
+    Engine
+}
+
+priv const HS_NEW_SESSION_TICKET: u8 = 4
+priv const HS_KEY_UPDATE: u8 = 24
+priv const ALERT_WARNING: u8 = 1
+priv const ALERT_FATAL: u8 = 2
+/// The record a peer in middlebox compatibility mode sends in the handshake (§D.4).
+priv const COMPAT_RECORD: [u8; 6] = [CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1]
+/// How many of those a handshake may hold.
+priv const COMPAT_RECORDS_MAX: u8 = 2
+/// How many records in a row may carry no application data.
+priv const MAX_QUIET_RECORDS: u32 = 32
+/// The longest NewSessionTicket a client keeps bytes for: more than any real ticket.
+priv const TICKET_MESSAGE_MAX: u64 = 16384
+
+/// One TLS connection over TCP, either side.
+pub struct Session {
+    priv is_server: bool
+    priv stage: Stage
+    priv failure: Closed
+    priv server: Option<tls13.Server>
+    priv client: Option<tls13.Client>
+    priv open: Half
+    priv seal: Half
+    /// The level the peer's handshake bytes belong to.
+    priv level: tls13.Level
+    priv application: Option<tls13.Secrets>
+    /// Handshake bytes on their way in: one record's worth during the handshake, the start of
+    /// a message that is not whole after it.
+    priv inbox: std.bytes.Bytes
+    /// Handshake bytes on their way out. After the handshake, the server's NewSessionTicket,
+    /// which leaves in front of the first application data.
+    priv flight: std.bytes.Bytes
+    priv quiet: u32
+    priv owe_update: bool
+    priv began: bool
+    priv hello_out: bool
+    priv compat_out: bool
+    priv compat_in: u8
+    priv peer_closed: bool
+    priv closed: bool
+    priv resumed: bool
+    priv protocol: [u8; 32]
+    priv protocol_len: u64
+    priv name: std.bytes.Bytes
+    priv now_ms: u64
+    priv resumption: Option<tls13.Resumption>
+    priv ticket: Option<tls13.Ticket>
+}
+
+priv fn Session.blank(is_server: bool, now_ms: u64) -> Session {
+    Session {
+        is_server,
+        stage: Stage.Handshake,
+        failure: refused(tls13.INTERNAL_ERROR),
+        server: .None,
+        client: .None,
+        open: Half.new(),
+        seal: Half.new(),
+        level: tls13.Level.Initial,
+        application: .None,
+        inbox: std.bytes.Bytes.new(),
+        flight: std.bytes.Bytes.new(),
+        quiet: 0,
+        owe_update: false,
+        began: false,
+        hello_out: false,
+        compat_out: false,
+        compat_in: 0,
+        peer_closed: false,
+        closed: false,
+        resumed: false,
+        protocol: [0; 32],
+        protocol_len: 0,
+        name: std.bytes.Bytes.new(),
+        now_ms,
+        resumption: .None,
+        ticket: .None,
+    }
+}
+
+/// The server side of a connection that was just accepted. `seed` is 32 fresh random bytes,
+/// `now_ms` the Unix time in milliseconds. It offers `h2` and `http/1.1`, in that order.
+pub fn Session.server(seed: [u8; 32], now_ms: u64) -> Session {
+    let s: Session = Session.blank(true, now_ms)
+    s.server = .Some(tls13.Server.new(seed, now_ms, tls13.ALPN_H2_H1, false))
+    s
+}
+
+/// The client side of a connection to `name`, whose first `feed_client` writes the
+/// ClientHello. `alpn` is the protocol list as the wire spells it, empty for none; `ticket`
+/// is what `take_ticket` gave on an earlier connection to the same origin.
+pub fn Session.client(seed: [u8; 32], now_ms: u64, move name: tls.ServerName, alpn: [u8], move ticket: Option<tls13.Ticket>) -> Session
+    requires alpn.len <= 32 {
+    let s: Session = Session.blank(false, now_ms)
+    s.client = .Some(tls13.Client.new(seed, now_ms, name, alpn, false, ticket))
+    s
+}
+
+/// Whether the handshake is complete: application data may be sealed, and is what `feed`
+/// appends to `plain`.
+pub fn Session.is_ready(s: Session) -> bool { s.stage == Stage.Ready }
+
+/// The ALPN protocol agreed on, empty when there is none.
+pub fn Session.alpn(s: Session) -> [u8] from { s } { s.protocol[0..s.protocol_len] }
+
+/// Server side: the name the client asked for, in lowercase.
+pub fn Session.server_name(s: Session) -> [u8] from { s } { s.name.view_of() }
+
+/// Whether the peer sent close_notify: it sends nothing more.
+pub fn Session.peer_closed(s: Session) -> bool { s.peer_closed }
+
+/// Whether the session resumed an earlier one, without a certificate.
+pub fn Session.resumed(s: Session) -> bool { s.resumed }
+
+/// The cipher suite of the connection, once the handshake is complete.
+pub fn Session.suite(s: Session) -> Option<tls.CipherSuite> {
+    if s.stage == Stage.Ready { .Some(s.seal.suite) } else { .None }
+}
+
+/// Client side: the ticket of the last NewSessionTicket the server sent, to resume with.
+pub fn Session.take_ticket(mut s: Session) -> Option<tls13.Ticket> { std.mem.replace(mut s.ticket, .None) }
+
+/// Zeroes every secret the session holds. It seals and opens nothing afterwards.
+pub fn Session.wipe(mut s: Session) {
+    s.open.wipe()
+    s.seal.wipe()
+    let server: Option<tls13.Server> = std.mem.replace(mut s.server, .None)
+    if server is .Some(h) {
+        let held: tls13.Server = h
+        held.wipe()
+    }
+    let client: Option<tls13.Client> = std.mem.replace(mut s.client, .None)
+    if client is .Some(h) {
+        let held: tls13.Client = h
+        held.wipe()
+    }
+    if s.application is .Some(k) {
+        let held: tls13.Secrets = k
+        zero(mut held.client)
+        zero(mut held.server)
+        s.application = .Some(held)
+    }
+    s.application = .None
+    let ticket: Option<tls13.Ticket> = std.mem.replace(mut s.ticket, .None)
+    if ticket is .Some(t) {
+        let held: tls13.Ticket = t
+        held.wipe()
+    }
+    if s.stage == Stage.Ready { s.stage = Stage.Failed }
+}
+
+/// Server side. Reads the whole records at the front of `rx` and drops them from it; appends
+/// the application data they carry to `plain` and what must be sent to `tx`. A record that is
+/// not whole stays in `rx` for the next call.
+///
+/// A failure ends the session: when it is not an alert of the peer's, the alert to send is in
+/// `tx`. Every later call fails the same way and writes nothing.
+pub fn Session.feed(mut s: Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes, ctx: tls13.Context) fails { Closed } {
+    try { s.serve(mut rx, mut plain, mut tx, ctx)? } catch {
+        c => {
+            s.give_up(c, mut tx)
+            rx.clear()
+            fail c
+        }
+    }
+}
+
+/// Client side: as `feed`. The first call, with nothing in `rx`, writes the ClientHello.
+pub fn Session.feed_client(mut s: Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes, trust: tls13.Trust) fails { Closed } {
+    try { s.dial(mut rx, mut plain, mut tx, trust)? } catch {
+        c => {
+            s.give_up(c, mut tx)
+            rx.clear()
+            fail c
+        }
+    }
+}
+
+/// Appends to `tx` the records that carry `d`, each as full as it can be. Nothing before the
+/// handshake is complete, after `close`, or once the session has failed.
+pub fn Session.seal(mut s: Session, d: [u8], mut tx: std.bytes.Bytes) {
+    if s.stage != Stage.Ready || s.closed || d.len == 0 { return }
+    s.flush(mut tx)
+    let at: u64 = 0
+    while at < d.len {
+        let n: u64 = if d.len - at < MAX_PLAINTEXT { d.len - at } else { MAX_PLAINTEXT }
+        s.update_if_due(mut tx)
+        s.seal.seal(APPLICATION_DATA, d[at..at + n], mut tx)
+        at = at + n
+    }
+}
+
+/// Appends close_notify to `tx`: nothing is sealed after it. What the peer still sends is
+/// read as before.
+pub fn Session.close(mut s: Session, mut tx: std.bytes.Bytes) {
+    if s.closed || s.stage == Stage.Failed { return }
+    if s.stage == Stage.Ready { s.update_if_due(mut tx) }
+    s.write(ALERT, [ALERT_WARNING, tls13.CLOSE_NOTIFY], mut tx)
+    s.closed = true
+}
+
+priv fn Session.serve(mut s: Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes, ctx: tls13.Context) fails { Closed } {
+    if s.stage == Stage.Failed { fail s.failure }
+    if !s.is_server { fail refused(tls13.INTERNAL_ERROR) }
+    let used: u64 = 0
+    while !s.peer_closed {
+        let (len, step) = s.record(rx.view_of()[used..rx.len()], mut plain)?
+        used = used + len
+        if step == Step.Wait { break }
+        if step == Step.Engine { s.server_step(mut tx, ctx)? }
+    }
+    if s.peer_closed { rx.clear() } else { rx.consume(used) }
+}
+
+priv fn Session.dial(mut s: Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes, trust: tls13.Trust) fails { Closed } {
+    if s.stage == Stage.Failed { fail s.failure }
+    if s.is_server { fail refused(tls13.INTERNAL_ERROR) }
+    if !s.hello_out { s.client_step(mut tx, trust)? }
+    let used: u64 = 0
+    while !s.peer_closed {
+        let (len, step) = s.record(rx.view_of()[used..rx.len()], mut plain)?
+        used = used + len
+        if step == Step.Wait { break }
+        if step == Step.Engine { s.client_step(mut tx, trust)? }
+    }
+    if s.peer_closed { rx.clear() } else { rx.consume(used) }
+}
+
+/// Reads the record at the front of `rx`, and answers its length and what it leaves to do.
+priv fn Session.record(mut s: Session, rx: [u8], mut plain: std.bytes.Bytes) -> (u64, Step) fails { Closed } {
+    if rx.len < HEADER { return (0, Step.Wait) }
+    let ty: u8 = rx[0]
+    if ty < CHANGE_CIPHER_SPEC || ty > APPLICATION_DATA { fail refused(tls13.UNEXPECTED_MESSAGE) }
+    let len: u64 = std.bytes.load_u16_be(rx, 3).to_u64()
+    // A record that is too long is refused from its header (§5.1, §5.2).
+    let most: u64 = if s.open.live { MAX_PLAINTEXT + 256 } else { MAX_PLAINTEXT }
+    if len > most { fail refused(tls13.RECORD_OVERFLOW) }
+    if rx.len < HEADER + len { return (0, Step.Wait) }
+    let whole: u64 = HEADER + len
+    let body: [u8] = rx[HEADER..whole]
+    if ty == CHANGE_CIPHER_SPEC {
+        // §5, §D.4: dropped during the handshake, once a hello went by; refused anywhere else.
+        if s.stage != Stage.Handshake || !s.began || len != 1 || body[0] != 1 || s.compat_in == COMPAT_RECORDS_MAX {
+            fail refused(tls13.UNEXPECTED_MESSAGE)
+        }
+        s.compat_in = s.compat_in + 1
+        return (whole, Step.Next)
+    }
+    if !s.open.live {
+        if ty == ALERT { return (whole, s.alert(body)?) }
+        if ty != HANDSHAKE || len == 0 { fail refused(tls13.UNEXPECTED_MESSAGE) }
+        s.inbox.push_bytes(body)
+        return (whole, Step.Engine)
+    }
+    if ty != APPLICATION_DATA { fail refused(tls13.UNEXPECTED_MESSAGE) }
+    if s.stage == Stage.Handshake {
+        let inbox: std.bytes.Bytes = std.mem.take(mut s.inbox)
+        let inner: u8 = try { s.open.open(rx[0..HEADER], body, mut inbox)? } catch { c => fail c }
+        if inner == ALERT {
+            let step: Step = s.alert(inbox.view_of())?
+            return (whole, step)
+        }
+        if inner != HANDSHAKE || inbox.is_empty() { fail refused(tls13.UNEXPECTED_MESSAGE) }
+        s.inbox = inbox
+        return (whole, Step.Engine)
+    }
+    let mark: u64 = plain.len()
+    let inner: u8 = s.open.open(rx[0..HEADER], body, mut plain)?
+    if inner == APPLICATION_DATA {
+        // §5.1: a handshake message does not stop for another kind of record.
+        if !s.inbox.is_empty() { fail refused(tls13.UNEXPECTED_MESSAGE) }
+        if plain.len() == mark { s.rest()? } else { s.quiet = 0 }
+        return (whole, Step.Next)
+    }
+    if inner == ALERT {
+        let step: Result<Step, Closed> = try { .Ok(s.alert(plain.view_of()[mark..plain.len()])?) } catch { c => .Err(c) }
+        plain.truncate(mark)
+        return (whole, step?)
+    }
+    if inner != HANDSHAKE { fail refused(tls13.UNEXPECTED_MESSAGE) }
+    s.inbox.push_bytes(plain.view_of()[mark..plain.len()])
+    plain.truncate(mark)
+    s.after_handshake()?
+    (whole, Step.Next)
+}
+
+/// Counts a record that carried no application data: a peer may not send them without end.
+priv fn Session.rest(mut s: Session) fails { Closed } {
+    s.quiet = s.quiet + 1
+    if s.quiet > MAX_QUIET_RECORDS { fail refused(tls13.UNEXPECTED_MESSAGE) }
+}
+
+/// One alert of the peer's (§6): close_notify ends what it sends, user_canceled says nothing,
+/// and any other ends the session.
+priv fn Session.alert(mut s: Session, d: [u8]) -> Step fails { Closed } {
+    if d.len != 2 { fail refused(tls13.DECODE_ERROR) }
+    if d[1] == tls13.CLOSE_NOTIFY {
+        s.peer_closed = true
+        return Step.Next
+    }
+    if d[1] == tls13.USER_CANCELED {
+        s.rest()?
+        return Step.Next
+    }
+    fail Closed { alert: d[1], from_peer: true }
+}
+
+/// The handshake messages in `inbox`, after the handshake (§4.6): a KeyUpdate from either
+/// side, which must end its record since the keys change after it, and on a client the
+/// server's NewSessionTickets.
+priv fn Session.after_handshake(mut s: Session) fails { Closed } {
+    s.rest()?
+    while s.inbox.len() >= 4 {
+        let ty: u8 = s.inbox.byte(0)
+        let len: u64 = std.bytes.load_u24_be(s.inbox.view_of(), 1).to_u64()
+        if ty == HS_KEY_UPDATE {
+            if len != 1 { fail refused(tls13.UNEXPECTED_MESSAGE) }
+            if s.inbox.len() < 5 { return }
+            if s.inbox.len() != 5 { fail refused(tls13.UNEXPECTED_MESSAGE) }
+            let request: u8 = s.inbox.byte(4)
+            if request > 1 { fail refused(tls13.ILLEGAL_PARAMETER) }
+            s.inbox.clear()
+            s.open.update()
+            if request == 1 { s.owe_update = true }
+            return
+        }
+        if ty != HS_NEW_SESSION_TICKET || s.is_server { fail refused(tls13.UNEXPECTED_MESSAGE) }
+        if len > TICKET_MESSAGE_MAX { fail refused(tls13.DECODE_ERROR) }
+        if s.inbox.len() < 4 + len { return }
+        if s.resumption is .Some(r) {
+            let made: Option<tls13.Ticket> = try { r.ticket(s.inbox.view_of()[0..4 + len], s.now_ms)? } catch {
+                tls13.Alert { code } => fail refused(code),
+            }
+            if made is .Some(t) {
+                let old: Option<tls13.Ticket> = std.mem.replace(mut s.ticket, .Some(t))
+                if old is .Some(o) {
+                    let held: tls13.Ticket = o
+                    held.wipe()
+                }
+            }
+        }
+        s.inbox.consume(4 + len)
+    }
+}
+
+/// Hands the bytes in `inbox` to the server handshake and sends what it answers.
+priv fn Session.server_step(mut s: Session, mut tx: std.bytes.Bytes, ctx: tls13.Context) fails { Closed } {
+    let taken: Option<tls13.Server> = std.mem.replace(mut s.server, .None)
+    let h: tls13.Server = match taken {
+        .Some(h) => h
+        .None => fail refused(tls13.INTERNAL_ERROR)
+    }
+    s.began = true
+    let bad: Option<u8> = try { h.feed(s.level, s.inbox.view_of(), ctx)?; .None } catch { tls13.Alert { code } => .Some(code) }
+    s.inbox.clear()
+    if bad is .Some(code) {
+        h.wipe()
+        fail refused(code)
+    }
+    // ServerHello or HelloRetryRequest, in the clear.
+    if h.pending(tls13.Level.Initial) > 0 {
+        let flight: std.bytes.Bytes = std.mem.take(mut s.flight)
+        h.take(tls13.Level.Initial, mut flight)
+        s.write(HANDSHAKE, flight.view_of(), mut tx)
+        flight.clear()
+        s.flight = flight
+        if h.compat() && !s.compat_out {
+            tx.push_bytes(COMPAT_RECORD)
+            s.compat_out = true
+        }
+    }
+    if !s.seal.live {
+        if h.secrets(tls13.Level.Handshake) is .Some(k) {
+            s.seal.install(k.suite, k.server)
+            s.open.install(k.suite, k.client)
+            s.level = tls13.Level.Handshake
+        }
+    }
+    // EncryptedExtensions to Finished.
+    if h.pending(tls13.Level.Handshake) > 0 {
+        let flight: std.bytes.Bytes = std.mem.take(mut s.flight)
+        h.take(tls13.Level.Handshake, mut flight)
+        s.write(HANDSHAKE, flight.view_of(), mut tx)
+        flight.clear()
+        s.flight = flight
+    }
+    // What follows the server's Finished is sealed under the application keys (§4.4.4).
+    if s.application is .None {
+        if h.secrets(tls13.Level.Application) is .Some(k) {
+            s.seal.install(k.suite, k.server)
+            s.application = .Some(k)
+        }
+    }
+    if !h.is_complete() {
+        s.server = .Some(h)
+        return
+    }
+    if s.application is .Some(k) { s.open.install(k.suite, k.client) }
+    s.forget_application()
+    s.level = tls13.Level.Application
+    s.stage = Stage.Ready
+    s.resumed = h.resumed()
+    s.keep_protocol(h.alpn())
+    s.name.push_bytes(h.server_name())
+    h.take(tls13.Level.Application, mut s.flight)
+    h.wipe()
+}
+
+/// Hands the bytes in `inbox` to the client handshake and sends what it answers.
+priv fn Session.client_step(mut s: Session, mut tx: std.bytes.Bytes, trust: tls13.Trust) fails { Closed } {
+    let taken: Option<tls13.Client> = std.mem.replace(mut s.client, .None)
+    let h: tls13.Client = match taken {
+        .Some(h) => h
+        .None => fail refused(tls13.INTERNAL_ERROR)
+    }
+    if !s.inbox.is_empty() {
+        let bad: Option<u8> = try { h.feed(s.level, s.inbox.view_of(), trust)?; .None } catch { tls13.Alert { code } => .Some(code) }
+        s.inbox.clear()
+        if bad is .Some(code) {
+            // An alert that answers a protected flight is protected too (§6).
+            if !s.seal.live {
+                if h.secrets(tls13.Level.Handshake) is .Some(k) { s.seal.install(k.suite, k.client) }
+            }
+            h.wipe()
+            fail refused(code)
+        }
+    }
+    // The ClientHello, and the one that answers a HelloRetryRequest.
+    if h.pending(tls13.Level.Initial) > 0 {
+        let flight: std.bytes.Bytes = std.mem.take(mut s.flight)
+        h.take(tls13.Level.Initial, mut flight)
+        s.write(HANDSHAKE, flight.view_of(), mut tx)
+        flight.clear()
+        s.flight = flight
+        s.hello_out = true
+        s.began = true
+    }
+    if !s.open.live {
+        if h.secrets(tls13.Level.Handshake) is .Some(k) {
+            s.open.install(k.suite, k.server)
+            s.seal.install(k.suite, k.client)
+            s.level = tls13.Level.Handshake
+        }
+    }
+    // The client's Finished, after a Certificate when the server asked for one.
+    if h.pending(tls13.Level.Handshake) > 0 {
+        let flight: std.bytes.Bytes = std.mem.take(mut s.flight)
+        h.take(tls13.Level.Handshake, mut flight)
+        s.write(HANDSHAKE, flight.view_of(), mut tx)
+        flight.clear()
+        s.flight = flight
+    }
+    if !h.is_complete() {
+        s.client = .Some(h)
+        return
+    }
+    if h.secrets(tls13.Level.Application) is .Some(k) {
+        s.seal.install(k.suite, k.client)
+        s.open.install(k.suite, k.server)
+    }
+    s.level = tls13.Level.Application
+    s.stage = Stage.Ready
+    s.resumed = h.resumed()
+    s.keep_protocol(h.alpn())
+    s.resumption = h.resumption()
+    h.wipe()
+}
+
+priv fn Session.keep_protocol(mut s: Session, name: [u8]) {
+    if name.len > 32 { return }
+    let _ = std.slice.copy_bytes(mut s.protocol[0..name.len], name)
+    s.protocol_len = name.len
+}
+
+priv fn Session.forget_application(mut s: Session) {
+    if s.application is .Some(k) {
+        let held: tls13.Secrets = k
+        zero(mut held.client)
+        zero(mut held.server)
+        s.application = .Some(held)
+    }
+}
+
+/// Appends `d` to `tx` as records of type `ty`, protected once the direction has keys.
+priv fn Session.write(mut s: Session, ty: u8, d: [u8], mut tx: std.bytes.Bytes) {
+    // §D.4: a client in compatibility mode sends change_cipher_spec before its second flight.
+    if !s.is_server && s.hello_out && !s.compat_out {
+        tx.push_bytes(COMPAT_RECORD)
+        s.compat_out = true
+    }
+    // §5.1: the record of a first ClientHello may say 0x0301, for servers that expect it.
+    let minor: u8 = if !s.is_server && !s.hello_out { 1 } else { 3 }
+    let at: u64 = 0
+    while at < d.len {
+        let n: u64 = if d.len - at < MAX_PLAINTEXT { d.len - at } else { MAX_PLAINTEXT }
+        if s.seal.live {
+            s.seal.seal(ty, d[at..at + n], mut tx)
+        } else {
+            tx.push_bytes([ty, 3, minor, (n >> 8).to_u8(), (n & 0xff).to_u8()])
+            tx.push_bytes(d[at..at + n])
+        }
+        at = at + n
+    }
+}
+
+/// Sends the NewSessionTicket that waited for the first application data.
+priv fn Session.flush(mut s: Session, mut tx: std.bytes.Bytes) {
+    if s.flight.is_empty() { return }
+    let flight: std.bytes.Bytes = std.mem.take(mut s.flight)
+    s.write(HANDSHAKE, flight.view_of(), mut tx)
+    flight.clear()
+    s.flight = flight
+}
+
+/// Sends a KeyUpdate and moves to the next sealing keys (§4.6.3), when the peer asked for it
+/// or the keys have sealed all they may (§5.5).
+priv fn Session.update_if_due(mut s: Session, mut tx: std.bytes.Bytes) {
+    if s.seal.at_limit() { s.owe_update = true }
+    if !s.owe_update { return }
+    s.seal.seal(HANDSHAKE, [HS_KEY_UPDATE, 0, 0, 1, 0], mut tx)
+    s.seal.update()
+    s.owe_update = false
+}
+
+/// Ends the session for `c`: the alert that answers the peer goes to `tx`, and the keys go.
+priv fn Session.give_up(mut s: Session, c: Closed, mut tx: std.bytes.Bytes) {
+    if s.stage == Stage.Failed { return }
+    if !c.from_peer { s.write(ALERT, [ALERT_FATAL, c.alert], mut tx) }
+    s.wipe()
+    s.stage = Stage.Failed
+    s.failure = c
+}
