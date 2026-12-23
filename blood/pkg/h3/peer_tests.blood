@@ -1,0 +1,308 @@
+/// An HTTP/3 client and a QUIC connection held in memory, with a driver that serves every request
+/// the way the core does up to the pipeline: a refused request gets its status, any other has its
+/// body read to the end and gets 200.
+namespace h3
+
+const HEADER_TIMEOUT: u64 = 3000
+const KEEP_ALIVE: u64 = 5000
+const TEST_CONFIG: Config = Config {
+    max_fields: 32, max_head: 8192, header_timeout_ms: HEADER_TIMEOUT, keep_alive_ms: KEEP_ALIVE,
+}
+
+/// How a client's stream ends once its bytes are read.
+@derive(Copy, Eq)
+enum End { Fin, Open, Reset }
+
+/// The client's side of a stream: what QUIC has of it and the engine has not read.
+struct Sent {
+    stream: u64,
+    d: std.bytes.Bytes,
+    at: u64,
+    end: End,
+    /// The end was handed over, or the stream was stopped.
+    is_done: bool,
+}
+
+/// One thing the engine did to a stream, in words: `wrote HEX`, `finished`, `reset CODE`,
+/// `stopped CODE`.
+struct Did { stream: u64, what: str }
+
+struct Peer {
+    e: Engine,
+    now: u64,
+    sent: Vec<Sent>,
+    did: Vec<Did>,
+    closed: Option<u64>,
+    /// The next stream `Op.Open` gives, and how many it may still give.
+    next_uni: u64,
+    uni_credit: u64,
+    /// Bytes a read gives at most, and bytes each stream takes in all: `credits` where it names
+    /// the stream, `credit` otherwise.
+    read_max: u64,
+    credit: u64,
+    credits: Vec<(u64, u64)>,
+    taken: Vec<(u64, u64)>,
+    /// Requests run, refused, reset under the driver, and bytes of bodies.
+    run: u64,
+    refused: u64,
+    dropped: u64,
+    body: u64,
+    /// The driver leaves requests unanswered.
+    is_holding: bool,
+    /// The streams in the driver's hands, each with its declared length and the body bytes read.
+    work: Vec<Work>,
+    head: msg.RequestHead,
+}
+
+@derive(Copy)
+struct Work { stream: u64, length: Option<u64>, got: u64 }
+
+fn Peer.new() -> Peer {
+    Peer {
+        e: Engine.new(TEST_CONFIG, 0), now: 0, sent: [], did: [], closed: .None, next_uni: 3,
+        uni_credit: 100, read_max: 1_000_000, credit: 1_000_000_000, credits: [], taken: [],
+        run: 0, refused: 0, dropped: 0, body: 0, is_holding: false, work: [],
+        head: msg.RequestHead.new(),
+    }
+}
+
+/// The client's streams, in hexadecimal codes for the first bytes of a connection: a control
+/// stream with empty SETTINGS.
+fn Peer.settled() -> Peer {
+    let p = Peer.new()
+    p.send(2, [0u8, 0x04, 0x00], .Open)
+    p
+}
+
+/// Has the client send `d` on `stream` and then `end` it.
+fn Peer.send(mut p: Peer, stream: u64, d: [u8], end: End) {
+    for i in 0..p.sent.len() {
+        if p.sent[i].stream == stream {
+            p.sent[i].d.push_bytes(d)
+            p.sent[i].end = end
+            if !p.sent[i].is_done { p.e.readable(stream) }
+            return
+        }
+    }
+    let held = std.bytes.Bytes.new()
+    held.push_bytes(d)
+    p.sent.push(Sent { stream, d: move held, at: 0, end, is_done: false })
+    p.e.readable(stream)
+}
+
+fn Peer.log(mut p: Peer, stream: u64, what: str) { p.did.push(Did { stream, what: what.clone() }) }
+
+/// The three digits of an error code.
+fn code_hex(code: u64) -> str {
+    assert code >= 0x100 && code < 0x1000
+    let hex = std.enc.hex_str([(code >> 8).to_u8(), (code & 0xff).to_u8()])
+    let digits: view str = hex[1..]
+    let out = ""
+    out.push(digits)
+    out
+}
+
+/// What was done to `stream`, in order, its writes joined.
+fn Peer.on(p: Peer, stream: u64) -> str {
+    let out = ""
+    let in_write = false
+    for d in p.did {
+        if d.stream != stream { continue }
+        let is_write = std.text.starts_with(d.what, "wrote ")
+        if is_write && in_write {
+            let hex: view str = d.what[6..]
+            out.push(hex)
+        } else {
+            if out.len() > 0 { out.push(" ") }
+            out.push(d.what)
+        }
+        in_write = is_write
+    }
+    out
+}
+
+/// The code the connection closed with: H3_NO_ERROR when nothing went wrong.
+fn Peer.code(p: Peer) -> u64 { p.closed ?? 0x100 }
+
+priv fn Peer.take_credit(mut p: Peer, stream: u64, want: u64) -> u64 {
+    let limit = p.credit
+    for c in p.credits {
+        if c.0 == stream { limit = c.1 }
+    }
+    for i in 0..p.taken.len() {
+        if p.taken[i].0 == stream {
+            let n = min(want, limit - min(limit, p.taken[i].1))
+            p.taken[i] = (stream, p.taken[i].1 + n)
+            return n
+        }
+    }
+    p.taken.push((stream, min(want, limit)))
+    min(want, limit)
+}
+
+/// Gives every stream `credit` bytes in all, and has those that waited written to again.
+fn Peer.grant(mut p: Peer, credit: u64) {
+    p.credit = credit
+    p.credits.clear()
+    let streams = [t.0 for t in p.taken]
+    for s in streams { p.e.writable(s) }
+}
+
+priv fn Peer.read(mut p: Peer, stream: u64, max: u64) {
+    for i in 0..p.sent.len() {
+        if p.sent[i].stream != stream { continue }
+        if p.sent[i].is_done { return }
+        let from = p.sent[i].at
+        let n = min(min(max, p.read_max), p.sent[i].d.len() - from)
+        if n == 0 && p.sent[i].end == .Reset {
+            p.sent[i].is_done = true
+            p.e.peer_reset(stream) catch { _ => {} }
+            return
+        }
+        let part = p.sent[i].d.view_range(from, from + n).to_vec()
+        p.sent[i].at += n
+        // The end comes in a read of its own, unless there is nothing before it.
+        let end = n == 0 && p.sent[i].end == .Fin
+        p.sent[i].is_done = end
+        p.e.receive(stream, part, end, p.now) catch { _ => p.work.clear() }
+        return
+    }
+    p.e.receive(stream, b"", false, p.now) catch { _ => {} }
+}
+
+priv fn Peer.perform(mut p: Peer, op: Op) {
+    match op {
+        .Open => {
+            if p.uni_credit == 0 { return p.e.opened(.None) }
+            p.uni_credit -= 1
+            p.e.opened(.Some(p.next_uni))
+            p.next_uni += 4
+        }
+        .Read { stream, max } => p.read(stream, max),
+        .Write(stream) => {
+            let part = p.e.output(stream).to_vec()
+            assert part.len() > 0
+            let n = p.take_credit(stream, part.len())
+            if n > 0 { p.log(stream, "wrote ${std.enc.hex_str(part[0..n])}") }
+            p.e.wrote(stream, n)
+        }
+        .Finish(stream) => p.log(stream, "finished"),
+        .Reset { stream, code } => p.log(stream, "reset ${code_hex(code)}"),
+        .Stop { stream, code } => {
+            p.log(stream, "stopped ${code_hex(code)}")
+            for s in mut p.sent {
+                if s.stream == stream { s.is_done = true }
+            }
+        }
+        .Close(code) => {
+            assert p.closed is .None
+            p.closed = .Some(code)
+        }
+    }
+}
+
+fn Peer.answer(mut p: Peer, stream: u64, status: u16) {
+    p.work.retain { w => w.stream != stream }
+    let head = msg.ResponseHead.new(status)
+    p.e.send_head(stream, head, .Some(5), .None, false)
+    // What there is no room for is offered again at `Event.Room`; five bytes always fit.
+    let n = p.e.send_body(stream, "body\n", true)
+    assert n == 5
+}
+
+priv fn Peer.handle(mut p: Peer, event: Event) {
+    match event {
+        .Request { stream, end, length, refused } => {
+            p.e.take_head(stream, mut p.head)
+            if refused is .Some(status) {
+                p.refused += 1
+                assert end
+                return p.answer(stream, status)
+            }
+            p.run += 1
+            assert_routable(p.head)
+            if end && !p.is_holding { return p.answer(stream, 200) }
+            p.work.push(Work { stream, length, got: 0 })
+        }
+        .Body { stream, end } => {
+            let at = p.work.find_index { w => w.stream == stream }
+            assert at is .Some(_)
+            let i = at ?? 0
+            let part = std.bytes.Bytes.new()
+            let w = p.work[i]
+            w.got += p.e.read_body(stream, mut part, 1_000_000)
+            p.work[i] = w
+            p.body += part.len()
+            if end {
+                assert p.e.is_body_read(stream)
+                // An origin promised a length gets a body of it.
+                if w.length is .Some(n) { assert n == w.got }
+                if !p.is_holding { p.answer(stream, 200) }
+            }
+        }
+        .Reset(stream) => {
+            p.dropped += 1
+            p.work.retain { w => w.stream != stream }
+        }
+        .Room(_) => {}
+    }
+}
+
+/// What the routes and an HTTP/1.1 origin rely on in a head that is given out.
+priv fn assert_routable(head: msg.RequestHead) {
+    assert head.path()[0] == '/'
+    let target = std.bytes.Bytes.new()
+    head.write_upstream_target(mut target)
+    assert std.bytes.eq(target, "*") || target.byte(0) == '/'
+    for b in target.view_of() { assert b > ' ' && b != 0x7f && b != '#' }
+    for b in head.host() { assert b > ' ' && b != 0x7f }
+    let size: u64 = 0
+    for f in head.fields.table {
+        let name = f.name.get(head.fields.buf)
+        let value = f.value.get(head.fields.buf)
+        size += name.len() + value.len() + 32
+        assert msg.is_token(name)
+        for b in value { assert b != 0 && b != '\r' && b != '\n' }
+    }
+    // A Host field may stand for the `:authority`, which costs six bytes more.
+    assert size <= TEST_CONFIG.max_head
+}
+
+/// Runs the connection until neither side has anything to do at this moment.
+fn Peer.turn(mut p: Peer) {
+    let is_busy = true
+    p.e.set_now(p.now)
+    while is_busy {
+        is_busy = false
+        while p.e.next_op() is .Some(op) {
+            p.perform(op)
+            is_busy = true
+        }
+        while p.e.next_event() is .Some(event) {
+            p.handle(event)
+            is_busy = true
+        }
+    }
+}
+
+/// Runs the connection until nothing is left to happen: every deadline passes in its time.
+fn Peer.settle(mut p: Peer) {
+    p.turn()
+    while p.e.deadline() is .Some(at) {
+        p.now = at
+        p.e.expire(at)
+        p.turn()
+    }
+}
+
+/// `wrote` for the answer of the test driver, and its end: a HEADERS frame with the status and
+/// `content-length: 5`, the header of a DATA frame of five bytes, the body.
+fn answered(status: str) -> str {
+    let section = unhex("0000${status}540135")
+    "wrote ${std.enc.hex_str(frame(HEADERS, section))}0005626f64790a finished"
+}
+
+/// `:status 200`, static entry 25, and two by the name of entry 24 with three digits.
+const OK: str = "d9"
+const S408: str = "5f0903343038"
+const S431: str = "5f0903343331"

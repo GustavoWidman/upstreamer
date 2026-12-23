@@ -1,0 +1,295 @@
+namespace h3
+
+/// RFC 9114 section 4.1: HEADERS, then DATA, then maybe HEADERS, and frames of unknown types
+/// anywhere. Sections 7.2.3 to 7.2.8: what a request stream never carries.
+test "a request stream takes its frames in the order of a request" {
+    let judged = 0u64
+    for phase in [Phase.Head, Phase.Body, Phase.Trailers] {
+        for ty in [DATA, HEADERS, CANCEL_PUSH, SETTINGS, PUSH_PROMISE, GOAWAY, MAX_PUSH_ID, 0x02, 0x06, 0x08, 0x09, 0x21, 0x40, 0x0a, (1 << 62) - 1] {
+            let expected: Option<Take> = match ty {
+                HEADERS => if phase == .Trailers { .None } else { .Some(.Whole { max: 100 }) },
+                DATA => if phase == .Body { .Some(.Pieces) } else { .None },
+                _ => if ty == 0x21 || ty == 0x40 || ty == 0x0a || ty > 0x100 { .Some(.Skip) } else { .None },
+            }
+            let got: Option<Take> = try { .Some(phase.judge(ty, 100)?) } catch { code => {
+                assert code == .FrameUnexpected
+                .None
+            } }
+            assert got == expected
+            judged += 1
+        }
+    }
+    assert judged == 45
+}
+
+test "trailers are fields as valid as a head's and no pseudo-header" {
+    let scratch = std.bytes.Bytes.new()
+    let section = std.bytes.Bytes.new()
+    section.push_bytes([0u8, 0])
+    assert are_trailers(section, 0, mut scratch)?
+    section.push_bytes(line("x-checksum", "0123456789abcdef"))
+    section.push_bytes(line("x-trailer", "padded "))
+    assert are_trailers(section, 1024, mut scratch)?
+    // 10 + 16 + 32 and 9 + 7 + 32.
+    assert are_trailers(section, 106, mut scratch)?
+    assert !are_trailers(section, 105, mut scratch)?
+    let bad: Vec<(str, str)> = [
+        (":status!", "200"), ("X-Upper-Case", "v"), ("x-space d", "v"), ("x-control", "a\rb"),
+        ("connection", "close"), ("transfer-encoding", "chunked"),
+    ]
+    for b in bad {
+        section.clear()
+        section.push_bytes([0u8, 0])
+        section.push_bytes(line(b.0, b.1))
+        assert !are_trailers(section, 1024, mut scratch)?
+    }
+}
+
+test "a request reaches the driver with its body" {
+    let p = Peer.settled()
+    p.send(0, request(GET, b""), .Fin)
+    // content-length: 5, and the body in two frames.
+    p.send(4, request(POST, unhex("540135")), .Open)
+    p.turn()
+    assert p.run == 1
+    p.send(4, frame(DATA, "hel"), .Open)
+    p.turn()
+    assert p.run == 2
+    p.send(4, frame(DATA, "lo"), .Fin)
+    p.settle()
+    assert p.run == 2 && p.refused == 0 && p.body == 5 && p.dropped == 0
+    assert p.on(0) == answered(OK)
+    assert p.on(4) == answered(OK)
+    assert p.e.is_idle()
+}
+
+test "a malformed head is refused and a late one times out" {
+    let p = Peer.settled()
+    // te: gzip, a connection-specific field.
+    p.send(0, request(GET, unhex("22746504677a6970")), .Fin)
+    p.send(4, request(GET, b"")[0..9], .Open)
+    p.turn()
+    assert p.on(4) == ""
+    p.settle()
+    assert p.now == HEADER_TIMEOUT
+    assert p.run == 0 && p.refused == 1
+    // RFC 9114 section 4.1.2: a malformed request ends both directions of its stream.
+    assert p.on(0) == "stopped 10e reset 10e"
+    // The late one is stopped before it is answered 408: nothing more of it is read.
+    assert p.on(4) == "stopped 100 ${answered(S408)}"
+    // A name that is no token.
+    let q = Peer.settled()
+    q.send(0, request(GET, unhex("23782d220162")), .Fin)
+    q.send(4, request(GET, b""), .Fin)
+    q.settle()
+    assert q.on(0) == "stopped 10e reset 10e" && q.on(4) == answered(OK)
+}
+
+/// RFC 9114 sections 6.2.1 and 7.2.4, RFC 9204 section 4.2.
+test "the server opens its streams with its settings and ends none" {
+    let p = Peer.settled()
+    p.settle()
+    // SETTINGS_MAX_FIELD_SECTION_SIZE 8192, and a reserved setting to be ignored.
+    assert p.on(3) == "wrote 0004050660002100"
+    assert p.on(7) == "wrote 02"
+    assert p.on(11) == "wrote 03"
+    assert p.closed is .None
+    // A client that allows none of them in time has no connection.
+    let q = Peer.new()
+    q.uni_credit = 2
+    q.turn()
+    assert q.on(7) == "wrote 02" && q.e.deadline() == .Some(HEADER_TIMEOUT)
+    q.uni_credit = 1
+    q.turn()
+    assert q.on(11) == "wrote 03" && q.e.deadline() is .None
+    let r = Peer.new()
+    r.uni_credit = 0
+    r.settle()
+    assert r.closed == .Some(0x100) && r.e.is_over()
+}
+
+/// RFC 9114 section 4.1.1: a stream that ends, or is reset, short of a request.
+test "a stream that ends short of a request is reset as incomplete" {
+    let p = Peer.settled()
+    p.send(0, b"", .Fin)
+    p.send(4, request(GET, b"")[0..9], .Reset)
+    // An unknown frame, then the end.
+    p.send(8, frame(0x21, "ignored"), .Fin)
+    p.send(12, request(GET, b""), .Reset)
+    p.settle()
+    for stream in [0u64, 4, 8, 12] { assert p.on(stream) == "reset 10d" }
+    assert p.run == 0 && p.refused == 0 && p.dropped == 0 && p.closed is .None
+}
+
+/// A HEADERS frame that declares more than a head may hold is answered 431 from its length, with
+/// none of its payload read; one byte less is waited for.
+test "a head frame longer than the limit is answered 431 from its length" {
+    let p = Peer.settled()
+    // 8193 bytes declared, and 8192.
+    p.send(0, unhex("016001"), .Open)
+    p.send(4, unhex("016000"), .Open)
+    p.turn()
+    assert p.on(0) == "stopped 100 ${answered(S431)}"
+    p.settle()
+    assert p.on(4) == "stopped 100 ${answered(S408)}"
+}
+
+/// RFC 9114 section 4.2.2: a head whose frame is within the limit and whose fields decode to more
+/// is answered 431 all the same. The frame arrives over many reads.
+test "a head that decodes to more than the limit is answered 431" {
+    // `etag` by the name of static entry 7, with a value of 280 bytes: 284 bytes on the wire, and
+    // 4 + 280 + 32 against the limit. 26 of them are 7384 and 8216.
+    for count in [26u64, 25] {
+        let more = std.bytes.Bytes.new()
+        for _ in 0..count {
+            more.push_bytes(unhex("577f9901"))
+            more.push_bytes(Vec.filled(280, 0x76u8))
+        }
+        let p = Peer.settled()
+        p.read_max = 255
+        p.send(0, request(GET, more), .Fin)
+        p.settle()
+        assert p.on(0) == (if count == 26 { "stopped 100 ${answered(S431)}" } else { answered(OK) })
+    }
+}
+
+/// RFC 9114 section 4.1: a request may end with a HEADERS frame of trailers. They are checked like
+/// a head and dropped.
+test "a request with trailers is run and malformed trailers reset it" {
+    let trailers: Vec<Vec<u8>> = [line("x-checksum", "abc"), line("X-Checksum", "abc"), line("connection", "close"), []]
+    let p = Peer.settled()
+    for k in 0..4u64 {
+        let d = join(request(POST, b""), frame(DATA, "hello"))
+        p.send(k * 4, d, .Open)
+        p.send(k * 4, frame(HEADERS, join([0u8, 0], trailers[k])), .Open)
+        // A frame of an unknown type after the trailers is skipped like any other.
+        p.send(k * 4, if k == 3 { frame(0x21, "ignored") } else { join(b"", b"") }, .Fin)
+    }
+    p.settle()
+    assert p.closed is .None
+    assert p.on(0) == answered(OK) && p.on(12) == answered(OK)
+    assert p.on(4) == "stopped 10e reset 10e" && p.on(8) == "stopped 10e reset 10e"
+    // Trailers larger than any field section taken are malformed from their length alone.
+    let q = Peer.settled()
+    q.is_holding = true
+    q.send(0, join(request(POST, b""), frame(DATA, "hello")), .Open)
+    q.turn()
+    assert q.run == 1 && q.dropped == 0
+    q.send(0, unhex("016001"), .Open)
+    q.settle()
+    assert q.on(0) == "stopped 10e reset 10e" && q.dropped == 1
+}
+
+priv fn closes(stream: u64, d: [u8], end: End) -> u64 {
+    let p = Peer.settled()
+    p.send(stream, d, end)
+    p.settle()
+    // The same whatever reads it arrives in.
+    let q = Peer.settled()
+    q.read_max = 1
+    q.send(stream, d, end)
+    q.settle()
+    assert p.code() == q.code() && p.on(stream) == q.on(stream)
+    if p.closed is .Some(_) {
+        assert p.e.is_over() && p.e.has_failed()
+        assert !std.text.ends_with(p.on(stream), "finished")
+    }
+    p.code()
+}
+
+/// RFC 9114 section 4.1: "Receipt of an invalid sequence of frames MUST be treated as a connection
+/// error of type H3_FRAME_UNEXPECTED", and sections 7.2.3 to 7.2.8.
+test "a frame out of the order of a request closes the connection" {
+    let trailers = frame(HEADERS, [0, 0])
+    let post = request(POST, b"")
+    assert closes(0, frame(DATA, "early"), .Fin) == 0x105
+    assert closes(0, join(join(post, trailers), frame(DATA, "late")), .Fin) == 0x105
+    assert closes(0, join(join(post, trailers), trailers), .Fin) == 0x105
+    for ty in [0x04u64, 0x03, 0x05, 0x07, 0x0d, 0x02] {
+        assert closes(0, frame(ty, [0]), .Fin) == 0x105
+        // For its type, however long it says it is.
+        let long = std.bytes.Bytes.new()
+        put_varint(mut long, ty)
+        put_varint(mut long, 2 << 20)
+        assert closes(0, long, .Open) == 0x105
+    }
+    assert closes(0, join(post, frame(0x08, [0, 0, 0, 0])), .Fin) == 0x105
+}
+
+/// RFC 9114 section 7.1.
+test "a stream that ends inside a frame closes the connection" {
+    let post = request(POST, b"")
+    let wholes: Vec<Vec<u8>> = [
+        request(GET, b""), join(post, frame(DATA, "body")), join(post, frame(HEADERS, [0, 0])),
+        frame(0x21, "ignored"),
+    ]
+    for whole in wholes { assert closes(0, whole[0..whole.len() - 1], .Fin) == 0x106 }
+    assert closes(0, post[0..1], .Fin) == 0x106
+}
+
+priv fn declaring(length: u8, body: [u8]) -> Vec<u8> {
+    join(request(POST, [0x54, 1, length]), frame(DATA, body))
+}
+
+/// RFC 9114 section 4.1.2: a body of another length than its content-length.
+test "a body of another length than declared resets the request" {
+    let p = Peer.settled()
+    p.send(0, declaring('9', "short"), .Open)
+    p.turn()
+    p.send(0, b"", .Fin)
+    p.send(4, declaring('2', "too long"), .Fin)
+    // A length, and no body at all.
+    p.send(8, request(POST, [0x54, 1, '3']), .Fin)
+    p.send(12, declaring('5', "right"), .Fin)
+    p.settle()
+    // A body that ends short is known at the end of its stream, with nothing left to stop; one
+    // that runs long, at the bytes past its length.
+    assert p.on(0) == "reset 10e" && p.on(8) == "reset 10e"
+    assert p.on(4) == "stopped 10e reset 10e"
+    assert p.on(12) == answered(OK)
+    // The driver never heard of the second and the third, and drops the first.
+    assert p.run == 2 && p.dropped == 1
+}
+
+/// A client that sends a head and then neither body nor end.
+test "a request whose body neither starts nor ends is answered 408" {
+    let p = Peer.settled()
+    p.now = 100
+    p.send(0, request(POST, b""), .Open)
+    p.turn()
+    // Frames without a byte of body start none.
+    p.send(0, join(frame(DATA, b""), frame(0x21, "ignored")), .Open)
+    p.settle()
+    assert p.run == 0 && p.refused == 1 && p.now == 100 + KEEP_ALIVE
+    assert p.on(0) == "stopped 100 ${answered(S408)}"
+    // Once it has started, how long it takes is the driver's to judge.
+    let q = Peer.settled()
+    q.send(0, join(request(POST, b""), frame(DATA, "x")), .Open)
+    q.settle()
+    assert q.run == 1 && q.on(0) == "" && q.e.deadline() is .None
+}
+
+test "a request the client gives up is dropped and its answer reset" {
+    let p = Peer.settled()
+    p.is_holding = true
+    p.send(0, join(request(POST, b""), frame(DATA, "x")), .Open)
+    p.turn()
+    p.send(0, b"", .Reset)
+    p.send(4, request(GET, b""), .Fin)
+    p.send(8, join(request(POST, b""), frame(DATA, "x")), .Open)
+    p.settle()
+    assert p.run == 3 && p.dropped == 1 && p.on(0) == "reset 10d"
+    // STOP_SENDING: QUIC resets the stream by itself.
+    p.e.peer_stopped(4)
+    p.e.peer_stopped(8)
+    p.settle()
+    assert p.dropped == 3 && p.on(4) == "" && p.on(8) == "stopped 100"
+    assert p.e.is_idle()
+    // What comes late for a stream that is over changes nothing.
+    p.e.readable(8)
+    p.e.writable(8)
+    p.e.peer_reset(8)?
+    p.e.receive(8, frame(SETTINGS, b""), true, p.now)?
+    p.settle()
+    assert p.e.is_idle() && p.closed is .None && p.on(8) == "stopped 100"
+}

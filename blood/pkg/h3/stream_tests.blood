@@ -1,0 +1,147 @@
+namespace h3
+
+/// The code the connection closes with once the client has sent the streams: `stream bytes`, in
+/// hexadecimal, where `.` ends the stream and `!` resets it.
+priv fn closes_with(settled: bool, streams: [(u64, str)]) -> u64 {
+    let codes: Vec<u64> = []
+    for read_max in [1_000_000u64, 1] {
+        let p = if settled { Peer.settled() } else { Peer.new() }
+        p.read_max = read_max
+        for s in streams {
+            let n = s.1.len()
+            let end: End = if std.text.ends_with(s.1, ".") { .Fin } else if std.text.ends_with(s.1, "!") { .Reset } else { .Open }
+            let digits: view str = if end == .Open { s.1[0..n] } else { s.1[0..n - 1] }
+            p.send(s.0, unhex(digits), end)
+        }
+        p.settle()
+        codes.push(p.code())
+    }
+    assert codes[0] == codes[1]
+    codes[0]
+}
+
+/// RFC 9114 section 6.2 and RFC 9204 section 4.2.
+test "the client's streams are held to their types" {
+    // A second control stream, a push stream, a second QPACK stream of either kind.
+    assert closes_with(true, [(6, "000400")]) == 0x103
+    assert closes_with(true, [(6, "0100")]) == 0x103
+    assert closes_with(true, [(6, "02"), (10, "02")]) == 0x103
+    assert closes_with(true, [(6, "03"), (10, "03")]) == 0x103
+    // QPACK streams that end or are reset, inside an instruction or not.
+    assert closes_with(true, [(6, "02.")]) == 0x104
+    assert closes_with(true, [(6, "03.")]) == 0x104
+    assert closes_with(true, [(6, "023f.")]) == 0x104
+    assert closes_with(true, [(6, "03!")]) == 0x104
+    // An insertion, a capacity past the limit, an acknowledgement, an increment of 0.
+    assert closes_with(true, [(6, "02d10176")]) == 0x201
+    assert closes_with(true, [(6, "023fe1c7afa025")]) == 0x201
+    assert closes_with(true, [(6, "0380")]) == 0x202
+    assert closes_with(true, [(6, "0300")]) == 0x202
+    // A head that refers to the dynamic table, and one of no bytes.
+    assert closes_with(true, [(0, "0103000080.")]) == 0x200
+    assert closes_with(true, [(0, "0100.")]) == 0x200
+    // What a table of capacity 0 allows, and streams that end before their type.
+    assert closes_with(true, [(6, "0220"), (10, "0341"), (14, "."), (18, "40!")]) == 0x100
+}
+
+test "the client's control stream is held to its rules" {
+    let cases: Vec<(str, u64, str)> = [
+        ("00070100", 0x10a, "GOAWAY first"),
+        ("000180800000", 0x10a, "HEADERS first, however long"),
+        ("00040101", 0x106, "SETTINGS cut in a setting"),
+        ("0004000400", 0x105, "SETTINGS twice"),
+        ("0004000100", 0x105, "HEADERS"),
+        ("00040001a0000000", 0x105, "HEADERS, however long"),
+        ("0004000500", 0x105, "PUSH_PROMISE"),
+        ("000400030100", 0x108, "CANCEL_PUSH"),
+        ("0004000d01050d0103", 0x108, "MAX_PUSH_ID 5, then 3"),
+        ("0004000d020500", 0x106, "MAX_PUSH_ID with a byte after it"),
+        ("00040421002100", 0x109, "a setting twice"),
+        ("00044401", 0x107, "SETTINGS of 1025 bytes"),
+        ("00040007a0000000", 0x107, "GOAWAY longer than is held"),
+        ("000400.", 0x104, "a control stream that ends"),
+        ("000400!", 0x104, "a control stream that is reset"),
+        ("00040007.", 0x106, "a control stream that ends inside a frame"),
+        // Section 9: past a frame of an unknown type the connection goes on.
+        ("0004002103010203 0d0105", 0x100, "an unknown frame"),
+    ]
+    for c in cases {
+        let code = closes_with(false, [(2, c.0.clone())])
+        assert "${c.2}: ${code}" == "${c.2}: ${c.1}"
+    }
+}
+
+/// RFC 9114 section 6.2.3.
+test "a stream of an unknown type is stopped and the connection goes on" {
+    let p = Peer.settled()
+    p.send(6, [0x40], .Open)
+    p.turn()
+    p.send(6, [0x21, 0xff, 0xff], .Open)
+    p.send(0, request(GET, b""), .Fin)
+    p.settle()
+    assert p.on(6) == "stopped 103"
+    assert p.on(0) == answered(OK) && p.closed is .None
+    // It is not taken for a new stream when more is heard of it.
+    p.e.readable(6)
+    p.settle()
+    assert p.on(6) == "stopped 103" && p.closed is .None
+}
+
+/// RFC 9114 section 5.2: a GOAWAY carries the id of the first request stream that is not
+/// processed.
+test "a GOAWAY names the first request stream not accepted" {
+    for accepted in [0u64, 2, 20] {
+        let p = Peer.settled()
+        for k in 0..accepted { p.send(k * 4, request(GET, b""), .Fin) }
+        p.is_holding = true
+        p.turn()
+        p.did.clear()
+        p.e.go_away(p.now)
+        p.e.go_away(p.now)
+        p.turn()
+        assert p.on(3) == (if accepted == 0 { "wrote 070100" } else if accepted == 2 { "wrote 070108" } else { "wrote 07024050" })
+        assert p.e.is_over() == (accepted == 0)
+        // A request past it is rejected, once, and those before it are answered.
+        p.send(accepted * 4, request(GET, b""), .Fin)
+        p.turn()
+        assert p.on(accepted * 4) == "stopped 10b reset 10b"
+        for k in 0..accepted { p.answer(k * 4, 200) }
+        p.turn()
+        for k in 0..accepted { assert p.on(k * 4) == answered(OK) }
+        assert p.e.is_over() && !p.e.has_failed() && p.closed is .None
+    }
+}
+
+/// Packets overtake each other: a stream may be heard of before those opened ahead of it.
+test "streams that arrive out of order are all served" {
+    let p = Peer.settled()
+    p.is_holding = true
+    p.send(12, request(GET, b""), .Fin)
+    p.send(4, request(GET, b""), .Fin)
+    p.turn()
+    p.e.go_away(p.now)
+    p.send(0, request(GET, b""), .Fin)
+    p.send(8, request(GET, b""), .Fin)
+    p.send(16, request(GET, b""), .Fin)
+    p.turn()
+    for stream in [0u64, 4, 8, 12] { p.answer(stream, 200) }
+    p.turn()
+    for stream in [0u64, 4, 8, 12] { assert p.on(stream) == answered(OK) }
+    assert p.on(16) == "stopped 10b reset 10b"
+    assert p.e.is_over()
+}
+
+test "a client that holds the GOAWAY back holds back nothing else" {
+    let p = Peer.settled()
+    // The control stream takes its opening and nothing more.
+    p.credits.push((3, 8))
+    p.send(0, request(GET, b""), .Fin)
+    p.turn()
+    p.e.go_away(p.now)
+    p.turn()
+    assert p.on(3) == "wrote 0004050660002100" && p.on(0) == answered(OK)
+    assert p.e.is_over()
+    p.grant(1000)
+    p.turn()
+    assert p.on(3) == "wrote 0004050660002100070104"
+}
