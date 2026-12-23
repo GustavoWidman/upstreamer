@@ -607,6 +607,7 @@ points:
 | client.blood | the HTTP/1.1 driver |
 | drivers.blood | what the pipeline and the proxy ask of a client's protocol, by `Client.kind` |
 | h2.blood, h3.blood | the HTTP/2 and HTTP/3 drivers; h3.blood also owns the UDP sockets |
+| stream.blood | what those two share: a connection's jobs by stream (`Streams`), and one stream's response, bodies and early hints on an engine of either protocol (`Mux`) |
 | tls.blood | `secure.Session` under a `Sock`, towards clients and origins, and what a generation holds for it |
 | observe.blood | request records, the per-generation `observe.Local`, the `metrics` step |
 | probes.blood | active health checks |
