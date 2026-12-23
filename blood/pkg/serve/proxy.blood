@@ -430,6 +430,11 @@ fn attempt_failed(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up, f
     if f is .ClientGone {
         let _ = proxy_settle(mut r, mut g, mut j, .Failed(.ClientGone))
         j.uncount(mut r.pools)
+        // A stream whose request body went silent is still open, and is told so.
+        if !(c.kind is .H1) && !c.s.dead {
+            answer_error(mut r, mut g, mut c, mut j, 502)
+            return
+        }
         // Broken chunk framing is answered before the close; a client that left gets nothing.
         client_abort(mut r, mut c, mut j)
         j.done = true
