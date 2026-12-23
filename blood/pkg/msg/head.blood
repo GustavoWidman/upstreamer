@@ -40,11 +40,20 @@ priv fn past_scheme(target: [u8]) -> Option<u64> {
 /// of the path and forwarded to an origin that may cut the target there (RFC 3986 section 3.5),
 /// so the two would act on different paths.
 pub fn RequestHead.set_line(mut h: RequestHead, method: [u8], target: [u8], version: Version) fails { BadPath } {
-    h.method = Method.from_bytes(method)
+    let m = h.fields.store(method)
+    let t = h.fields.store(target)
+    h.set_line_at(m, t, version)?
+}
+
+/// `set_line` of a method and a target that are in the head's buffer already.
+pub fn RequestHead.set_line_at(mut h: RequestHead, method: Span, raw: Span, version: Version) fails { BadPath } {
+    h.method = Method.from_bytes(method.get(h.fields.buf))
     h.version = version
-    h.method_text = h.fields.store(method)
-    h.raw_target = h.fields.store(target)
+    h.method_text = method
+    h.raw_target = raw
     h.query_text = .None
+    let start = raw.start.to_u64()
+    let target = raw.get(h.fields.buf)
     let n = target.len()
     let from: u64 = 0
     if n == 0 || target[0] != '/' {
@@ -55,23 +64,29 @@ pub fn RequestHead.set_line(mut h: RequestHead, method: [u8], target: [u8], vers
         }
         let .Some(authority) = past_scheme(target) else { fail BadPath {} }
         from = std.bytes.find_byte3(target, authority, n, '/', '?', '#')
-        h.set_host(target[authority..from])
-        if from == n {
+        let bare = from == n
+        if !bare && target[from] != '/' { fail BadPath {} }
+        h.set_host_at(Span.of(start + authority, start + from))
+        if bare {
             h.clean = h.fields.store("/")
             return
         }
-        if target[from] != '/' { fail BadPath {} }
     }
-    let to = std.bytes.find_byte2(target, from, n, '?', '#')
-    let raw = h.raw_target.start.to_u64()
-    if to < n {
-        if target[to] == '#' || std.bytes.find_byte(target, to, n, '#') < n { fail BadPath {} }
-        h.query_text = .Some(Span.of(raw + to + 1, raw + n))
+    h.set_path_at(start + from, start + n)?
+}
+
+/// Takes the path and the query from the buffer's `[from, to)`, which starts with `/`.
+priv fn RequestHead.set_path_at(mut h: RequestHead, from: u64, to: u64) fails { BadPath } {
+    let end = std.bytes.find_byte2(h.fields.buf, from, to, '?', '#')
+    if end < to {
+        if std.bytes.find_byte(h.fields.buf, end, to, '#') < to { fail BadPath {} }
+        h.query_text = .Some(Span.of(end + 1, to))
     }
     // A path that is clean as it came is the span of the target's copy.
-    if is_clean(target[from..to]) { h.clean = Span.of(raw + from, raw + to) }
+    if is_clean(h.fields.buf.view_range(from, end)) { h.clean = Span.of(from, end) }
     else {
-        let .Some(s) = clean_path(target[from..to], mut h.fields.buf) else { fail BadPath {} }
+        let start = extend_within(mut h.fields.buf, from, end).start.to_u64()
+        let .Some(s) = clean_tail(mut h.fields.buf, start) else { fail BadPath {} }
         h.clean = s
     }
 }

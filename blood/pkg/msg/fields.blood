@@ -61,32 +61,34 @@ pub fn Fields.push_lowercase(mut f: Fields, name: [u8], tag: Known, value: [u8],
     f.add(n, v, tag, clean)
 }
 
-/// Copies a received HTTP/1.1 field block to the buffer and gives where it starts there, for
-/// `push_received`.
-pub fn Fields.push_block(mut f: Fields, block: [u8]) -> u64 {
-    let at = f.buf.len()
-    f.buf.push_bytes(block)
-    at
+/// Adds a field that a parser found at `name` and `value` of a head that `receive` will copy.
+/// The value is trimmed and holds no CR, LF or NUL.
+@inline
+pub fn Fields.note(mut f: Fields, name: Span, value: Span) {
+    f.table.push(Field { name, value, tag: .Other, live: true, clean: true })
 }
 
-/// Adds a field of a block that `push_block` copied: `name` and `value` are its parts in the
-/// buffer, from a parser that refuses CR, LF and NUL in values and trims them. The name is
-/// lowercased in place. A line that is not `name: value\r\n` exactly is written again that way
-/// at the end of the buffer.
-pub fn Fields.push_received(mut f: Fields, name: Span, value: Span) {
-    let tag = f.lower_name(name)
-    let n = name.end.to_u64()
-    let v = value.end.to_u64()
-    let as_line = value.start.to_u64() == n + 2 && v + 2 <= f.buf.len()
-        && f.buf.byte(n) == ':' && f.buf.byte(n + 1) == ' '
-        && f.buf.byte(v) == '\r' && f.buf.byte(v + 1) == '\n'
-    if as_line { f.add(name, value, tag, true) }
-    else {
-        let to = extend_within(mut f.buf, name.start.to_u64(), n)
-        f.buf.push_str(": ")
-        let val = extend_within(mut f.buf, value.start.to_u64(), v)
-        f.buf.push_str("\r\n")
-        f.add(to, val, tag, true)
+/// Makes the head `d`, whose fields are the ones noted, the buffer. It is copied once, and names
+/// are lowercased in place. A line that is not `name: value\r\n` exactly is written again that
+/// way after the head.
+pub fn Fields.receive(mut f: Fields, d: [u8]) {
+    f.buf.clear()
+    f.buf.push_bytes(d)
+    for i in 0..f.table.len() {
+        let e = f.table[i]
+        let tag = f.lower_name(e.name)
+        f.tags = f.tags | tag.bit()
+        f.table[i].tag = tag
+        let n = e.name.end.to_u64()
+        let v = e.value.end.to_u64()
+        let as_line = e.value.start.to_u64() == n + 2 && v + 2 <= f.buf.len()
+            && f.buf.byte(n + 1) == ' ' && f.buf.byte(v) == '\r'
+        if !as_line {
+            f.table[i].name = extend_within(mut f.buf, e.name.start.to_u64(), n)
+            f.buf.push_str(": ")
+            f.table[i].value = extend_within(mut f.buf, e.value.start.to_u64(), v)
+            f.buf.push_str("\r\n")
+        }
     }
 }
 

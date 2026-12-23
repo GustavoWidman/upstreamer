@@ -224,13 +224,14 @@ test "list elements" {
     assert seen == "a|b||c||"
 }
 
-test "a received block is stored as its lines" {
+test "a received head is stored as its lines" {
     let f = Fields.new()
-    f.buf.push_str("GET /")
-    let at = f.push_block("Host: a\r\nX-A:  b \r\n")
-    f.push_received(Span.of(at, at + 4), Span.of(at + 6, at + 7))
-    f.push_received(Span.of(at + 9, at + 12), Span.of(at + 15, at + 16))
-    assert listed(f) == "host=a;x-a=b;"
+    f.note(Span.of(5, 9), Span.of(11, 12))
+    f.note(Span.of(14, 17), Span.of(20, 21))
+    f.note(Span.of(24, 27), Span.of(28, 28))
+    f.receive("GET /Host: a\r\nX-A:  b \r\nX-B:\r\n\r\n")
+    assert listed(f) == "host=a;x-a=b;x-b=;"
+    assert opt(f.get(.Host)) == "a"
     for e in f.table {
         let v = e.value.end.to_u64()
         assert std.bytes.eq(f.buf.view_range(v, v + 2), "\r\n")
