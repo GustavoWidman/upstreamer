@@ -249,7 +249,8 @@ fn tls_fill(mut s: Sock, max: u64) -> u64 needs { sys.Os } {
     let had = s.rx.len()
     while s.rx.len() == had && s.read_records(max) {
         // After the handshake no certificate, root or ticket key is looked at.
-        let ok = if !s.sec.server { s.open_origin(secure.unverified()) } else { s.open_records(tls13.Context.new(tls13.TicketKeys.new([0; 4], [0; 32], 0))) }
+        let ok = try { s.sec.session[0].open(mut s.sec.raw, mut s.rx, mut s.tx)?; true } catch { _ => false }
+        if s.sec.session[0].peer_closed() { s.eof = true }
         if !ok {
             s.flush()
             s.eof = true
@@ -260,32 +261,34 @@ fn tls_fill(mut s: Sock, max: u64) -> u64 needs { sys.Os } {
     s.rx.len() - had
 }
 
-/// Seals `d` into `tx`.
-fn Sock.seal(mut s: Sock, d: [u8]) { s.sec.session[0].seal(d, mut s.tx) }
+/// Seals `head` and then `d` into `tx`, as one run of bytes: a record holds the end of one and
+/// the start of the other.
+fn Sock.seal2(mut s: Sock, head: [u8], d: [u8]) { s.sec.session[0].seal2(head, d, mut s.tx) }
 
 /// `Sock.send_with` of an encrypted socket: seals `head`, and `body` piece by piece for as long
-/// as the socket takes all of it. Answers the bytes of `body` it took; `head` is always taken.
-/// Less than all of `body` means the socket is full. `Sock.flush` writes what is left of `s.tx`,
-/// which holds whole records.
+/// as the socket takes all of it, the first piece in the records of `head`. Answers the bytes
+/// of `body` it took; `head` is always taken. Less than all of `body` means the socket is full.
+/// `Sock.flush` writes what is left of `s.tx`, which holds whole records.
 fn tls_send(mut s: Sock, head: [u8], body: [u8]) -> u64 needs { sys.Os } {
-    let full = s.unsent() > 0 || !s.can_write
-    s.seal(head)
-    if full { return 0 }
-    let took: u64 = 0
-    while true {
+    if s.unsent() > 0 || !s.can_write {
+        s.seal2(head, "")
+        return 0
+    }
+    let took: u64 = std.num.min(body.len(), SEAL_SIZE)
+    s.seal2(head, body[0..took])
+    s.flush()
+    while took < body.len() && s.unsent() == 0 && !s.dead && !s.wfail {
         let n = std.num.min(body.len() - took, SEAL_SIZE)
-        s.seal(body[took..took + n])
+        s.seal2(body[took..took + n], "")
         took += n
         s.flush()
-        if took == body.len() || s.unsent() > 0 || s.dead || s.wfail { break }
     }
     took
 }
 
 /// `Sock.send2` of an encrypted socket: all of `a` and `b` is taken.
 fn tls_send2(mut s: Sock, a: [u8], b: [u8]) needs { sys.Os } {
-    s.seal(a)
-    s.seal(b)
+    s.seal2(a, b)
     s.flush()
 }
 
