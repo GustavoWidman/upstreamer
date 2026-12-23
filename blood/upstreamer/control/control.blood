@@ -30,20 +30,20 @@ priv const ASKERS: u64 = 1
 priv const MAX_CORES: u64 = 63
 
 /// What the cores and the control loop share: one inbox per core and the channel they report on.
-priv linear struct Group {
+linear struct Group {
     inboxes: Vec<serve.Mailbox>,
     reports: std.sync.Channel<serve.FromCore>,
     /// The error number of a core that could not start for another reason than a listener.
     fault: std.sync.Atomic<i32>,
 }
 
-priv fn Group.new(cores: u64) -> Group {
+fn Group.new(cores: u64) -> Group {
     let inboxes: Vec<serve.Mailbox> = Vec.new_linear()
     for _i in 0..cores { inboxes.push_linear(serve.Mailbox.new()) }
     Group { inboxes: move inboxes, reports: std.sync.Channel.unbounded(), fault: std.sync.Atomic.new(0) }
 }
 
-priv fn Group.close(move g: Group) {
+fn Group.close(move g: Group) {
     let Group { inboxes, reports, .. } = move g
     Vec.drain_with(move inboxes) { move b => serve.Mailbox.close(move b) }
     std.sync.Channel.release(move reports)
@@ -81,7 +81,7 @@ pub fn run(r: upstreamer.cli.Run) needs { sys.Os, std.tasks.Tasks, std.sys.Clock
 
 /// The life of one core. A core that ends without having served says so itself: `serve.run`
 /// reports `Drained` only for one that did.
-priv fn Group.core(g: Group, index: u64, cpu: u32) needs { sys.Os, std.sys.Clock } {
+fn Group.core(g: Group, index: u64, cpu: u32) needs { sys.Os, std.sys.Clock } {
     try { sys.pin(cpu)? } catch { e => {
         observe.log.warn("core $index: cannot pin to cpu $cpu: ${upstreamer.os_error(e.code)}")
     } }
@@ -345,21 +345,21 @@ priv fn seed() -> u64 needs { std.sys.Random } {
 }
 
 /// A listener that could not be bound, and why.
-priv struct Unbound { addr: std.sys.SocketAddr, errno: i32 }
+struct Unbound { addr: std.sys.SocketAddr, errno: i32 }
 
 priv fn Unbound.text(b: Unbound) -> str { "cannot bind ${b.addr}: ${upstreamer.os_error(b.errno)}" }
 
 /// How an install went: the listeners that could not be bound, each address once, and the cores
 /// that ended because of it.
-priv struct Settled { failed: Vec<Unbound>, gone: Vec<bool> }
+struct Settled { failed: Vec<Unbound>, gone: Vec<bool> }
 
 /// Hands every core its own generation.
-priv fn Group.install(g: Group, live: Live) needs { sys.Os } {
+fn Group.install(g: Group, live: Live) needs { sys.Os } {
     for i in 0..g.inboxes.len() { g.inboxes[i].install(live.share()) }
 }
 
 /// Waits until every core routes by the generation handed out last, or has ended.
-priv fn Group.settle(g: Group) -> Settled {
+fn Group.settle(g: Group) -> Settled {
     let done = Settled { failed: [], gone: Vec.filled(g.inboxes.len(), false) }
     let ready: u64 = 0
     while ready < g.inboxes.len() {
@@ -381,7 +381,7 @@ priv fn Group.settle(g: Group) -> Settled {
 }
 
 /// Cuts the cores that did not end by themselves and waits until they have.
-priv fn Group.stop(g: Group, gone: Vec<bool>) needs { sys.Os } {
+fn Group.stop(g: Group, gone: Vec<bool>) needs { sys.Os } {
     let left: u64 = 0
     for i in 0..g.inboxes.len() {
         if gone[i] { continue }

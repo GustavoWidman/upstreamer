@@ -1,0 +1,39 @@
+namespace upstreamer.control
+
+
+test "a start is settled once every core serves or has ended, with each failed address once" {
+    let addr = std.sys.SocketAddr.parse("127.0.0.1:80")?
+    let g = Group.new(3)
+    let _ = g.reports.send(.BindFailed { core: 0, generation: 1, addr, errno: 48 })
+    let _ = g.reports.send(.BindFailed { core: 1, generation: 1, addr, errno: 48 })
+    let _ = g.reports.send(.Drained { core: 1 })
+    let _ = g.reports.send(.Listening { core: 2, generation: 1 })
+    let _ = g.reports.send(.Drained { core: 0 })
+    let s = g.settle()
+    assert s.failed.len() == 1
+    assert s.failed[0].addr == addr
+    assert s.gone == [true, true, false]
+    g.close()
+}
+
+test "a reload is settled with a core that could not bind and serves on" {
+    let addr = std.sys.SocketAddr.parse("127.0.0.1:80")?
+    let g = Group.new(1)
+    let _ = g.reports.send(.BindFailed { core: 0, generation: 2, addr, errno: 13 })
+    let _ = g.reports.send(.Adopted { core: 0, generation: 2 })
+    let s = g.settle()
+    assert s.failed.len() == 1
+    assert s.gone == [false]
+    g.close()
+}
+
+test "workers share the CPUs in turn, and there is always one" {
+    provide { sys.Os } {
+        let allowed = sys.allowed_cpus()
+        assert cpus_for(.None).len() == std.num.min(allowed.len(), MAX_CORES)
+        assert cpus_for(.Some(0)).len() == 1
+        assert cpus_for(.Some(1000)).len() == MAX_CORES
+        let more = cpus_for(.Some((allowed.len() + 1).to_u16()))
+        if allowed.len() < MAX_CORES { assert more[allowed.len()] == allowed[0] }
+    }
+}
