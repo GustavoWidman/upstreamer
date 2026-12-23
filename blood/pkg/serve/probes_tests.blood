@@ -44,6 +44,9 @@ test "an answer that is not HTTP or never ends its head fails, within the limit 
     many.push_str("HTTP/1.1 200 OK\r\n")
     for _i in 0..200 { many.push_str("A: b\r\n") }
     assert judged(many, 1000) == .Some(false)
+    let interim = std.bytes.Bytes.new()
+    while interim.len() < 20_000 { interim.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+    assert judged(interim, 1000) == .Some(false)
 }
 
 test "random answers never trap" {

@@ -532,6 +532,7 @@ fn h1_request_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.
 /// Reads the response head. Interim responses are dropped; the final one is answered with.
 fn pump_head(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {
     let limits = h1.Limits { max_head_bytes: r.server.max_head_bytes, max_header_fields: MAX_RESPONSE_FIELDS }
+    let reads: u64 = 0
     while true {
         if u.s.rx.len() > 0 {
             let bad = false
@@ -550,6 +551,11 @@ fn pump_head(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up) needs 
                 return
             }
         }
+        // An origin may send interim responses without end: other connections get their turn.
+        if reads == TURN_READS {
+            r.wake(token(KIND_JOB, r.jobs.gens[j.id.to_u64()], j.id))
+            break
+        }
         r.lend(mut u.s)
         if u.s.fill(RELAY_SIZE) == 0 {
             if u.s.eof {
@@ -558,6 +564,7 @@ fn pump_head(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up) needs 
             }
             break
         }
+        reads += 1
     }
     if u.deadline != 0 && u.deadline <= r.now_ns {
         if u.header_deadline != 0 && u.header_deadline <= r.now_ns {

@@ -39,12 +39,14 @@ struct Run {
     /// Its connection; the descriptor is -1 without one.
     u: Up,
     head: msg.ResponseHead,
+    /// Bytes of interim responses read.
+    interim: u64,
 }
 
 fn Run.new(ticket: u64, origin: u16, spec: plan.OriginSpec, slot: u32, deadline: u64) -> Run {
     Run {
         ticket, spec: spec.clone(), origin, deadline, lookup: 0, addrs: [], next: 0,
-        u: Up.new(-1, slot), head: msg.ResponseHead.new(200),
+        u: Up.new(-1, slot), head: msg.ResponseHead.new(200), interim: 0,
     }
 }
 
@@ -70,7 +72,7 @@ fn probes_adopt(mut r: Rt, g: Gen) needs { sys.Os } {
 fn probes_stop(mut r: Rt) needs { sys.Os } {
     for i in 0..r.probing.runs.items.len() {
         let p = match r.probing.runs.take(i.to_u32()) { .Some(p) => p, .None => continue }
-        p.hang_up()
+        r.hang_up(mut p)
         r.probing.runs.release(i.to_u32())
     }
 }
@@ -137,7 +139,7 @@ fn probe_start(mut r: Rt, g: Gen, s: upstream.ProbeStart) needs { sys.Os } {
 
 /// Dials the next address that does not fail at once. False when none is left.
 fn probe_dial(mut r: Rt, i: u32, mut p: Run) -> bool needs { sys.Os } {
-    p.hang_up()
+    r.hang_up(mut p)
     while p.next < p.addrs.len() {
         let addr = p.addrs[p.next]
         p.next += 1
@@ -194,18 +196,11 @@ fn probe_step(mut r: Rt, g: Gen, i: u32, mut p: Run) -> Option<bool> needs { sys
         }
     }
     p.u.s.flush()
-    let reads: u64 = 0
     while true {
         let verdict = p.verdict()
         if verdict is .Some(_) { return verdict }
-        // An origin may send interim responses without end: other work gets its turn.
-        if reads == TURN_READS {
-            r.wake(token(KIND_PROBE, r.probing.runs.gens[i.to_u64()], i))
-            return .None
-        }
-        if p.u.s.rx.cap() == 0 { p.u.s.rx = r.buf() }
+        r.lend(mut p.u.s)
         if p.u.s.fill(READ_SIZE) == 0 { return if p.u.s.eof || p.u.s.dead { .Some(false) } else { .None } }
-        reads += 1
     }
     .None
 }
@@ -217,7 +212,8 @@ fn Run.ask(mut p: Run) needs { sys.Os } {
 }
 
 /// Whether the origin's answer passes, none while its final head is not whole. An answer that
-/// is not HTTP, or whose head is longer than `PROBE_LIMITS`, does not.
+/// is not HTTP does not, nor one whose final head or whose interim responses together are longer
+/// than `PROBE_LIMITS`: an origin may send those without end.
 fn Run.verdict(mut p: Run) -> Option<bool> {
     while p.u.s.rx.len() > 0 {
         let parsed = try { p.u.parser.response(p.u.s.rx, PROBE_LIMITS, .Get, mut p.head)? } catch { _ => return .Some(false) }
@@ -225,22 +221,23 @@ fn Run.verdict(mut p: Run) -> Option<bool> {
         if p.head.status >= 200 {
             return .Some(if p.spec.probe is .Some(c) { c.expect.contains(p.head.status) } else { false })
         }
+        p.interim += h.len
+        if p.interim >= PROBE_LIMITS.max_head_bytes.to_u64() { return .Some(false) }
         p.u.s.rx.consume(h.len)
     }
     .None
 }
 
 /// Closes the probe's connection, if it has one.
-fn Run.hang_up(mut p: Run) needs { sys.Os } {
-    if p.u.s.fd >= 0 { sys.close(p.u.s.fd) }
-    p.u.s.fd = -1
+fn Rt.hang_up(mut r: Rt, mut p: Run) needs { sys.Os } {
+    if p.u.s.fd < 0 { return }
+    let Up { s, .. } = std.mem.replace(mut p.u, Up.new(-1, p.u.slot))
+    r.end_sock(move s)
 }
 
 /// The probe is over: counts its result, and says so when that changes the origin's standing.
 fn probe_end(mut r: Rt, g: Gen, i: u32, move p: Run, passed: bool) needs { sys.Os } {
-    p.hang_up()
-    r.spare_buf(std.mem.take(mut p.u.s.rx))
-    r.spare_buf(std.mem.take(mut p.u.s.tx))
+    r.hang_up(mut p)
     r.probing.runs.release(i)
     if r.probing.checks.finished(g.table, p.ticket, passed) is .Some(v) {
         let label = g.plan.origins[v.origin.to_u64()].label()
