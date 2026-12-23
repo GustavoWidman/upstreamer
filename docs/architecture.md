@@ -96,6 +96,7 @@ command line.
 | `src/tls/schedule.rs` | the TLS 1.3 key schedule after the handshake: the traffic secrets rustls derived, and the keys and secrets that follow from them |
 | `src/tls/ktls.rs` | kernel TLS offload, not wired in: every TLS connection uses the user-space record layer |
 | `src/net/mod.rs` | sockets and transports |
+| `src/net/queue.rs` | connections on a queue of Epitaph's kernel, in builds for Epitaph only |
 | `src/net/listen.rs` | per-core listening sockets |
 | `src/net/quic.rs` | a QUIC listener on one core: the driver of its socket, its timers and its sends, over `quinn-proto` |
 | `src/net/quic/conn.rs`, `steer.rs` | QUIC connections and streams as tasks hold them; the pass of a datagram to the core its connection is on |
@@ -178,6 +179,39 @@ is the part every version shares, so two versions of the program find the highes
 version both speak, or find that there is none before anything is asked. The control thread
 answers one client at a time and accepts the next after the reload; a client that connects
 meanwhile waits in the socket's queue.
+
+## Queues on Epitaph
+
+`net::Socket` is a type alias. In a build for Linux or macOS it names `net::Polled`, a socket
+registered with the core's reactor, and nothing of this section is compiled. In a build for
+Epitaph (`cfg(target_os = "epitaph")`) it names `net::queue::Socket`, which is either a
+connection on the core's queue or a `Polled` one.
+
+A queue is one descriptor for many connections, and a turn is the only call: it takes a list of
+operations (send these bytes, give back this memory, close) and returns a list of events (these
+bytes arrived, this peer is done). Each core opens one queue before its tasks start and spawns
+`queue::drive`, which takes a turn once every task that the last one woke has run. So a round of
+the runtime is one call however many connections had something to do in it.
+
+- Received bytes stay in memory that the kernel lends until the task that read them gives it
+  back. `relay::pass_on` gives the piece of a response body to the client's connection instead,
+  so the body is copied neither into the proxy nor out of it. A chunked body whose framing goes
+  on unchanged takes the same way, as `Tracker::scan` only looks at it.
+- Small writes are copied into the core's arena and leave with the next turn. A large write
+  takes a turn at once, because its bytes belong to the caller.
+- A connection that sends faster than its peer reads is told so (`BEHIND`) and waits for
+  `ROOM`, within the same stall limit as a polled socket.
+- Listeners, QUIC, tunnels that move to another process and everything on the control thread use
+  descriptors and the reactor. A tunnel that moves leaves the queue first: turns go on until all
+  that arrived for it is in the program, and then its descriptor is an ordinary socket again.
+- Clients that do not read must not keep the queue's memory from the others, which then hear
+  nothing. When the kernel asks for turns and has nothing to say several times in a row, unread
+  bytes move to memory of the program, those that wait longest first. It counts them as unread
+  until a task reads them, so a connection never holds more than 512 KiB in both places.
+
+The kernel is asked for a queue once per core. A kernel that has none (Linux says `ENOSYS`), or
+has another revision of the calls, leaves the core with polled sockets, and the first core says
+in the log which of the two is in use.
 
 ## Replacing the running program
 
@@ -438,10 +472,17 @@ The flake is built from these files:
 - `flake.nix` lists the inputs and imports the files below.
 - `nix/toolchain.nix` pins Rust through `rust-toolchain.toml` with fenix.
 - `nix/package.nix` builds the package with crane and defines the test, clippy and rustfmt
-  checks.
+  checks. Its `epitaph` package is the build for Epitaph's target, with the compiler, the
+  standard library and the `epitaph` crate of the flake's `epitaph` input. `Cargo.toml` names
+  the input's commit too, and an evaluation fails while the two differ. To raise it, put the tag
+  of the new release in `flake.nix` and its commit in `Cargo.toml`, run `nix flake lock` and
+  `cargo update -p epitaph`, the latter in `fuzz/` too, and put the hash of the
+  release's kernel in `nix/tests/epitaph.nix`.
 - `nix/shell.nix` is the dev shell.
 - `nix/module.nix` is the NixOS module.
 - `nix/examples/` holds example hosts and the checks that evaluate the module for them.
+- `nix/tests/` holds the NixOS VM tests, and `epitaph.nix`, which boots the Epitaph build on a
+  released Epitaph kernel.
 
 `checks.<system>.module-eval` evaluates each example host without building anything. It
 compares the certificates, groups, unit, firewall, the ports given to `check` and the kernel
