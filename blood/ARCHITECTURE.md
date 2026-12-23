@@ -391,11 +391,49 @@ tls13.Context { identities: Vec<Identity>, tickets: TicketKeys, names }         
     Context.find(c, sni: [u8]) -> Option<u32> ; configured(c, name) -> Option<u32> ; wipe(mut c)
 tls13.Identity { chain: Vec<Vec<u8>>, key: tls13.Key }      Identity.from_pem(chain_pem, key_pem) fails { tls.ServerConfigError }
 tls13.TicketKeys.new(id: [u8; 4], secret: [u8; 32], lifetime_secs: u32) ; rotated(k, id, secret) -> TicketKeys ; wipe(mut k)
+    TicketKeys.seal(k, plain, nonce: [u8; 12], mut out) ; open(k, ticket, mut plain) -> bool     tickets of either version
 ```
 
-`secure` is TLS over TCP: records in and out of buffers, with the handshake of `tls13` inside. A
-package that depends on `tls13` or `secure` declares `caps: [.Fs]` and gives the dependency
-`caps: [.Fs]`, as the `tls` package below them asks.
+`tls12` is the TLS 1.2 handshake (RFC 5246) as messages, for the peers on TCP that speak nothing
+newer; QUIC never meets it. ECDHE on the groups of `tls13.GROUPS`, a certificate with an ECDSA,
+Ed25519 or RSA key (RSA-PSS, or PKCS #1 v1.5 for a client that takes no PSS), AES-128-GCM,
+ChaCha20-Poly1305 or AES-256-GCM in that order whatever the client's, the extended master secret
+and `renegotiation_info` when offered, stateless tickets under the same `TicketKeys` (a ticket
+resumes for its name, its suite and its kind of master secret, and never across versions), no
+compression, and no second handshake on a connection. A server that also speaks TLS 1.3 ends its
+random with the downgrade mark and refuses TLS_FALLBACK_SCSV. An engine has no levels: its caller
+sends `take` in the keys of the moment, then a change_cipher_spec, then `take_finished` under
+`keys`, and tells it when the peer's change_cipher_spec arrived. The client engine starts at the
+ServerHello, from the ClientHello a `tls13.Client` wrote after `offer_tls12`; it asks for no
+ticket and resumes nothing.
+
+```
+tls12.offers_tls13(client_hello: [u8]) -> bool              which engine a server gives the hello to
+tls12.selects_tls12(server_hello: [u8]) -> bool             no supported_versions: the TLS 1.2 client judges it
+tls12.Server.new(seed: [u8; 32], now_ms: u64, alpn: [u8], newer: bool) -> Server      newer: TLS 1.3 is spoken too
+Server.feed(mut h, d: [u8], ctx: tls13.Context) fails { tls13.Alert }
+Server.cipher_change(mut h) fails { tls13.Alert }           the peer's change_cipher_spec; out of place it is unexpected_message
+Server.take(mut h, mut out: Bytes)                          ServerHello to ServerHelloDone; the NewSessionTicket
+Server.take_finished(mut h, mut out: Bytes)                 empty until due: after the client's Finished, or with a resumed ServerHello
+Server.keys(h) -> Option<tls12.Keys>                        Keys { suite: tls.CipherSuite, client_key, server_key: [u8; 32], client_iv, server_iv: [u8; 12] }
+Server.is_complete / resumed -> bool    alpn / server_name -> [u8]    suite -> u16    wipe(mut h)
+tls12.Client.new(seed, now_ms, move name: tls.ServerName, alpn: [u8], hello: [u8]) -> Client
+Client.feed(mut h, d, trust: tls13.Trust) / cipher_change / take / take_finished / keys / is_complete / alpn / suite / wipe
+
+tls13.Client.offer_tls12(mut h)        before the first take: the hello also offers tls13.OLDER_SUITES and version 0x0303
+tls13.Client.hello(h) -> [u8]          the ClientHello as sent, for tls12.Client.new
+tls13.Key.scheme12(k, offered: [u8]) -> Option<u16>         Key.sign_code(k, code: u16, msg, seed, mut out) fails { tls.BadSignature }
+tls13.Ephemeral.new(seed, group) ; push_share(e, mut out) ; shared(e, peer, mut out: [u8; 48]) -> u64 fails { Alert } ; wipe
+tls13.Transcript.new(hash) ; update(mut t, d) ; hash(t, mut out: [u8; 48])
+tls13.sni_normal(name: [u8], mut out: Bytes) -> bool        tls13.certificate_key(der: [u8]) -> tls.PublicKey fails { tls.BadDer }
+```
+
+`secure` is TLS over TCP: records in and out of buffers, with the handshake of `tls13` or of
+`tls12` inside. A server session takes the newest version a ClientHello offers; a client session
+offers both and follows the ServerHello. Nothing older than TLS 1.2 is spoken: it draws
+`protocol_version`. Its caller sees one `Session` whatever the version. A package that depends on
+`tls13`, `tls12` or `secure` declares `caps: [.Fs]` and gives the dependency `caps: [.Fs]`, as
+the `tls` package below them asks.
 
 ```
 secure.Session: one TLS connection over TCP, either side
@@ -409,10 +447,13 @@ secure.Session: one TLS connection over TCP, either side
     seal(mut s, d: [u8], mut tx: Bytes)     seal2(mut s, head: [u8], body: [u8], mut tx)      head and body share records
     close(mut s, mut tx)                    close_notify; nothing is sealed after it
     is_ready / peer_closed / resumed -> bool    alpn / server_name -> [u8]    suite -> Option<tls.CipherSuite>    wipe(mut s)
-    take_ticket(mut s) -> Option<tls13.Ticket>              client side: the session to resume next time
+    version(s) -> u16                       0x0304 or 0x0303 once ready; under TLS 1.2 suite is the TLS 1.3 suite of the same AEAD
+    take_ticket(mut s) -> Option<tls13.Ticket>              client side: the TLS 1.3 session to resume next time
 struct secure.Closed { alert: u8, from_peer: bool }
     A failure ends the session. When the alert is ours it is already in tx, protected as the
     connection stands: write tx, then close. Later calls fail the same way and write nothing.
+    TLS 1.2 keys cannot be replaced: when AES-GCM keys have sealed 2^24 records, seal writes a
+    close_notify in place of the rest and the session fails with Closed { alert: 0 }.
 
 secure.Certs { tls: tls13.Context, .. }                     pass `certs.tls` to feed
     Certs.new(move tickets) -> Certs                        no certificate: every handshake is refused
