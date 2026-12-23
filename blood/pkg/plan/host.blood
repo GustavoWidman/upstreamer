@@ -1,0 +1,87 @@
+namespace plan
+
+/// One host of a site, validated.
+@derive(Eq)
+pub enum HostPattern {
+    Exact(str),
+    /// `*.example.com`, as `.example.com`.
+    Suffix(str),
+    Any,
+}
+
+/// Lowercases and validates a host of the config. `.None` for an empty name, a port, a `*`
+/// anywhere but a whole first label, or a byte that no host has.
+pub fn HostPattern.parse(name: str) -> Option<HostPattern> {
+    let lower = std.text.ascii_lower_str(name)
+    if lower == "*" { return .Some(HostPattern.Any) }
+    let wild = lower.starts_with("*.")
+    let rest: view str = if wild { lower[2..] } else { lower[0..] }
+    let ok = rest.len() > 0 && !rest.starts_with(".") && !rest.ends_with(".") && !rest.contains("..")
+        && is_host(rest)
+    let ip6 = !wild && rest.starts_with("[") && rest.ends_with("]")
+    if !ok && !ip6 { return .None }
+    .Some(if wild { HostPattern.Suffix(".$rest") } else { HostPattern.Exact(rest.to_owned()) })
+}
+
+fn is_host(d: [u8]) -> bool {
+    for b in d {
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_') { return false }
+    }
+    true
+}
+
+/// As the config writes it.
+pub fn HostPattern.text(p: HostPattern) -> str {
+    match p {
+        .Exact(name) => name.clone(),
+        .Suffix(suffix) => "*$suffix",
+        .Any => "*",
+    }
+}
+
+pub fn HostIndex.new() -> HostIndex { HostIndex { exact: [], suffixes: [], any: .None } }
+
+/// Adds a pattern that the index does not hold yet.
+pub fn HostIndex.insert(mut x: HostIndex, p: HostPattern, site: u16) {
+    match p {
+        .Exact(name) => insert_sorted(mut x.exact, name, site),
+        .Suffix(suffix) => insert_sorted(mut x.suffixes, suffix, site),
+        .Any => { if x.any is .None { x.any = .Some(site) } }
+    }
+}
+
+fn insert_sorted(mut v: Vec<HostEntry>, name: str, site: u16) {
+    let at = lower_bound(v, name)
+    v.push(HostEntry { name: name.clone(), site })
+    let i = v.len() - 1
+    while i > at { v.swap(i, i - 1); i = i - 1 }
+}
+
+/// The index of the first entry whose name is not below `name`.
+fn lower_bound(v: Vec<HostEntry>, name: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.bytes.cmp(v[mid].name, name) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+fn find_entry(v: Vec<HostEntry>, name: [u8]) -> Option<u16> {
+    let i = lower_bound(v, name)
+    if i < v.len() && std.bytes.eq(v[i].name, name) { .Some(v[i].site) } else { .None }
+}
+
+/// The site of `host`, which is lowercase, without port or trailing dot: the exact name, then
+/// the wildcard over its first label, then `*`.
+pub fn HostIndex.lookup(x: HostIndex, host: [u8]) -> Option<u16> {
+    if find_entry(x.exact, host) is .Some(site) { return .Some(site) }
+    if x.suffixes.len() > 0 {
+        let dot = std.bytes.find_byte(host, 0, host.len(), '.')
+        if dot > 0 && dot < host.len() {
+            if find_entry(x.suffixes, host[dot..]) is .Some(site) { return .Some(site) }
+        }
+    }
+    x.any
+}

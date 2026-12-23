@@ -1,0 +1,75 @@
+namespace plan
+
+fn cidr(text: str) -> str {
+    try { Cidr.parse(text)?.text() } catch { BadCidr { message } => message }
+}
+
+fn trusting(ranges: Vec<str>) -> TrustPlan fails { BadCidr } {
+    let from: Vec<Cidr> = []
+    for r in ranges { from.push(Cidr.parse(r)?) }
+    TrustPlan { from, header: .XRealIp }
+}
+
+fn trusts(t: TrustPlan, ip: str) -> bool {
+    try { t.trusts(std.sys.IpAddr.parse(ip)?) } catch { std.Malformed { .. } => false }
+}
+
+test "ranges are read strictly" {
+    for (text, want) in [
+        ("10.0.0.0/8", "10.0.0.0/8"),
+        ("192.0.2.7", "192.0.2.7/32"),
+        ("0.0.0.0/0", "0.0.0.0/0"),
+        ("2001:db8::/32", "2001:db8::/32"),
+        ("2001:db8::1", "2001:db8::1/128"),
+        ("::/0", "::/0"),
+        ("::ffff:10.0.0.0/104", "10.0.0.0/8"),
+        ("::ffff:192.0.2.7", "192.0.2.7/32"),
+        ("10.0.0.0/33", "`10.0.0.0/33`: the prefix length must be 0 to 32"),
+        ("10.0.0.0/+8", "`10.0.0.0/+8`: the prefix length must be 0 to 32"),
+        ("10.0.0.0/", "`10.0.0.0/`: the prefix length must be 0 to 32"),
+        ("2001:db8::/129", "`2001:db8::/129`: the prefix length must be 0 to 128"),
+        ("10.0.0.0/8/9", "`10.0.0.0/8/9`: the prefix length must be 0 to 32"),
+        ("10.0.0.1/8", "`10.0.0.1/8` has bits set past its prefix; write `10.0.0.0/8`"),
+        ("2001:db8::1/32", "`2001:db8::1/32` has bits set past its prefix; write `2001:db8::/32`"),
+        ("example.com", "`example.com` is not an IP address or a CIDR range"),
+        ("10.0.0/8", "`10.0.0/8` is not an IP address or a CIDR range"),
+        ("", "`` is not an IP address or a CIDR range"),
+    ] {
+        assert cidr(text) == want
+    }
+}
+
+test "a set of ranges holds its edges and nothing past them" {
+    let t = trusting(["10.0.0.0/9", "10.128.0.0/9", "10.64.0.0/10", "192.0.2.0/24", "2001:db8::/32", "2001:db9::/32", "2001:dbb::/65"])?
+    for inside in [
+        "10.0.0.0", "10.255.255.255", "192.0.2.0", "192.0.2.255", "::ffff:10.1.2.3", "2001:db8::",
+        "2001:db9:ffff:ffff:ffff:ffff:ffff:ffff", "2001:dbb::7fff:ffff:ffff:ffff",
+    ] {
+        assert ("$inside", trusts(t, inside)) == ("$inside", true)
+    }
+    for outside in [
+        "9.255.255.255", "11.0.0.0", "192.0.1.255", "192.0.3.0", "0.0.0.0", "255.255.255.255",
+        "2001:db7:ffff:ffff:ffff:ffff:ffff:ffff", "2001:dba::", "2001:dbb::8000:0:0:0", "::1", "::",
+    ] {
+        assert ("$outside", trusts(t, outside)) == ("$outside", false)
+    }
+    let all = trusting(["0.0.0.0/0", "::/0"])?
+    assert trusts(all, "255.255.255.255") && trusts(all, "ffff::")
+    assert !trusts(trusting(["::/0"])?, "10.0.0.1")
+}
+
+test "the cloudflare preset holds its published ranges" {
+    let t = trusting([r.clone() for r in CLOUDFLARE])?
+    for edge in ["173.245.48.1", "104.16.0.0", "104.23.255.255", "172.71.1.1", "131.0.72.9", "2606:4700::1111", "2a06:98c0::1"] {
+        assert ("$edge", trusts(t, edge)) == ("$edge", true)
+    }
+    for other in ["8.8.8.8", "104.15.255.255", "104.28.0.1", "2001:4860:4860::8888"] { assert ("$other", trusts(t, other)) == ("$other", false) }
+}
+
+test "three headers hold a client" {
+    assert trust_header("cf-connecting-ip") == .Some(TrustHeader.CfConnectingIp)
+    assert trust_header("CF-CONNECTING-IP") == .Some(TrustHeader.CfConnectingIp)
+    assert trust_header("X-Real-IP") == .Some(TrustHeader.XRealIp)
+    assert trust_header("x-forwarded-for") == .Some(TrustHeader.XForwardedFor)
+    for name in ["Forwarded", "True-Client-IP", "Host", ""] { assert ("$name", trust_header(name).is_none()) == ("$name", true) }
+}

@@ -1,0 +1,77 @@
+namespace plan
+
+test "a glob takes any run of bytes at each star" {
+    for (pattern, s, want) in [
+        ("curl/*", "curl/8.5.0", true),
+        ("curl/*", "Wget/1.0", false),
+        ("curl/*", "curl/", true),
+        ("*.etag", "/a/b.etag", true),
+        ("*.etag", "/a/b.etag.html", false),
+        ("/a/*/c", "/a/b/c", true),
+        ("/a/*/c", "/a/b/x/c", true),
+        ("/a/*/c", "/a/c", false),
+        ("*bot*", "Mozilla examplebot/2", true),
+        ("*bot*", "Mozilla", false),
+        ("*bot*", "bot", true),
+        ("a*a", "a", false),
+        ("a*a", "aa", true),
+        ("a*b*c", "a-c-b", false),
+        ("a**c", "abc", true),
+        ("*", "", true),
+        ("*", "anything", true),
+        ("exact", "exact", true),
+        ("exact", "exactly", false),
+        ("exact", "Exact", false),
+        ("", "", true),
+        ("", "x", false),
+    ] {
+        assert ("$pattern on $s", Glob.new(pattern).matches(s, false)) == ("$pattern on $s", want)
+    }
+    assert Glob.new("/A/*/c").matches("/a/B/C", true)
+}
+
+test "path patterns ignore the case of letters in every shape" {
+    let list: Vec<str> = ["/blog", "/api/*", "*.etag", "/a/*/z"]
+    let .Some(ps) = path_patterns(list)? else { assert false; return }
+    assert (ps.exact.len(), ps.prefix.len(), ps.suffix.len(), ps.glob.len()) == (1, 1, 1, 1)
+    for hit in ["/blog", "/BLOG", "/api/", "/API/sync", "/x.ETAG", "/a/b/Z"] { assert ("$hit", ps.matches(hit)) == ("$hit", true) }
+    for miss in ["/blog/", "/api", "/x.etag/", "/a/z", ""] { assert ("$miss", ps.matches(miss)) == ("$miss", false) }
+}
+
+test "a star takes every path, and a pattern starts with a slash or a star" {
+    let any: Vec<str> = ["/x", "*"]
+    assert path_patterns(any)?.is_none()
+    let bad: Vec<str> = ["/x", "api/*"]
+    let message = try { let _ = path_patterns(bad)?; "" } catch { BadPattern { at, message } => "$at $message" }
+    assert message == "1 \"api/*\": a path pattern starts with `/` or `*`"
+}
+
+test "a method set holds known methods by tag and others by text" {
+    let set = MethodSet.new()
+    set.insert("GET")
+    set.insert("PURGE")
+    assert set.contains(.Get, "GET")
+    assert !set.contains(.Head, "HEAD")
+    assert set.contains(.Other, "PURGE")
+    assert !set.contains(.Other, "get")
+}
+
+test "a status set holds 100 to 599" {
+    let set = StatusSet.new()
+    for code in 0..1000 {
+        let c = code.to_u16()
+        assert set.insert(c) == (c >= 100 && c <= 599)
+        assert set.contains(c) == (c >= 100 && c <= 599)
+    }
+    let one = StatusSet.new()
+    assert one.insert(503)
+    for code in 0..1000 { assert one.contains(code.to_u16()) == (code == 503) }
+    assert !one.contains(65535)
+}
+
+test "encodings keep the order they were first named in" {
+    let set = Encodings.new()
+    for e in [Encoding.Gzip, Encoding.Br, Encoding.Gzip, Encoding.Zstd, Encoding.Br] { set.insert(e) }
+    assert set.count == 3
+    assert set.list == [Encoding.Gzip, Encoding.Br, Encoding.Zstd]
+}

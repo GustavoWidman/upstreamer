@@ -1,0 +1,199 @@
+namespace plan
+
+// Placeholders, one spelling each. `{host}`, `{remote_host}` (the client's address: the peer's,
+// or the one a trusted proxy forwarded), `{remote_net}` (the client's IPv4 address, or its IPv6
+// /64), `{peer_host}` (the connection's peer, always), `{remote_port}`, `{scheme}`, `{method}`,
+// `{path}`, `{query}`, `{?query}` (empty, or `?` and the query), `{uri}` (the request-target as it
+// goes upstream), `{query.K}`, `{cookie.K}`, `{header.Name}` (fields joined with ", "),
+// `{vars.k}`, `{re.N}`, `{err.status_code}`, `{err.status_text}` and `{err.retry_after}`.
+// `{{` and `}}` are literal braces, and any other name is an error.
+
+/// What `{re.N}` may refer to in the template being parsed.
+@derive(Copy, Eq)
+pub enum Captures {
+    /// The step's `when` has no `pathRegex` or `regex` at its top level.
+    None,
+    /// Its one regex has this many groups, group 0 (the whole match) included.
+    Groups(u8),
+    /// It has more than one, so `{re.N}` would not say which.
+    Ambiguous,
+    /// A request key, computed from the request alone.
+    Unavailable,
+}
+
+/// Where a template stands, and what the templates parsed there read.
+pub struct Scope {
+    captures: Captures,
+    in_error_route: bool,
+    /// Set when a parsed template holds a `{re.N}`.
+    uses_captures: bool,
+    /// Every var a parsed template reads, in order.
+    reads: Vec<u16>,
+}
+
+pub fn Scope.new(captures: Captures, in_error_route: bool) -> Scope {
+    Scope { captures, in_error_route, uses_captures: false, reads: [] }
+}
+
+pub struct TemplateError { offset: u64, message: str }
+
+/// Parses `src`. New var names join `vars`, whose indices are the var ids.
+pub fn Template.parse(src: str, mut vars: Vec<str>, mut scope: Scope) -> Template fails { TemplateError } {
+    let parts: Vec<Part> = []
+    let lit: str = ""
+    let i: u64 = 0
+    // Where the literal bytes not yet in `lit` start.
+    let run: u64 = 0
+    while i < src.len() {
+        let b = src.byte(i)
+        if b != '{' && b != '}' { i = i + 1; continue }
+        let doubled = i + 1 < src.len() && src.byte(i + 1) == b
+        if doubled {
+            lit.push(src[run..i + 1])
+            i = i + 2
+            run = i
+            continue
+        }
+        if b == '}' {
+            fail TemplateError { offset: i, message: "a lone `}`; write `}}` for a literal brace" }
+        }
+        let end = std.bytes.find_byte(src, i + 1, src.len(), '}')
+        if end == src.len() {
+            fail TemplateError { offset: i, message: "an unclosed `{`; write `{{` for a literal brace" }
+        }
+        let name = src[i + 1..end].clone()
+        let ph = try { placeholder(name, mut vars, mut scope)? } catch {
+            BadPlaceholder { message } => fail TemplateError { offset: i, message },
+        }
+        lit.push(src[run..i])
+        if lit.len() > 0 { parts.push(Part.Lit(std.mem.take(mut lit))) }
+        parts.push(Part.Ph(ph))
+        i = end + 1
+        run = i
+    }
+    lit.push(src[run..])
+    if lit.len() > 0 { parts.push(Part.Lit(lit)) }
+    Template { parts }
+}
+
+/// A template of literal text only.
+pub fn Template.literal(text: str) -> Template {
+    if text.len() == 0 { Template { parts: [] } } else { Template { parts: [Part.Lit(text.clone())] } }
+}
+
+/// The text of a template without placeholders.
+pub fn Template.as_const(t: Template) -> Option<[u8]> from { t } {
+    if t.parts.len() == 0 { return .Some("") }
+    if t.parts.len() == 1 {
+        if t.parts[0] is .Lit(lit) { return .Some(lit) }
+    }
+    .None
+}
+
+/// The single placeholder of a template that is exactly one, such as `{remote_net}`.
+fn Template.as_placeholder(t: Template) -> Option<Placeholder> {
+    if t.parts.len() == 1 {
+        if t.parts[0] is .Ph(ph) { return .Some(ph.clone()) }
+    }
+    .None
+}
+
+struct BadPlaceholder { message: str }
+
+fn placeholder(name: str, mut vars: Vec<str>, mut scope: Scope) -> Placeholder fails { BadPlaceholder } {
+    let dot = std.bytes.find_byte(name, 0, name.len(), '.')
+    if dot == name.len() {
+        return match name {
+            "host" => .Host,
+            "remote_host" => .RemoteHost,
+            "remote_net" => .RemoteNet,
+            "peer_host" => .PeerHost,
+            "remote_port" => .RemotePort,
+            "scheme" => .Scheme,
+            "method" => .Method,
+            "path" => .Path,
+            "query" => .Query,
+            "?query" => .QuerySuffix,
+            "uri" => .Uri,
+            _ => fail unknown(name),
+        }
+    }
+    let head: view str = name[..dot]
+    let arg = name[dot + 1..].clone()
+    match head {
+        "query" => { need(head, arg, "key")?; Placeholder.QueryArg(arg) }
+        "cookie" => { need(head, arg, "name")?; Placeholder.Cookie(arg) }
+        "header" => {
+            need(head, arg, "field name")?
+            let .Some(field) = msg.HeaderName.parse(arg) else {
+                fail BadPlaceholder { message: "`{header.$arg}`: not a header field name" }
+            }
+            Placeholder.Header(field)
+        }
+        "vars" => {
+            need(head, arg, "name")?
+            let id = intern(mut vars, arg)
+            scope.reads.push(id)
+            Placeholder.Var(id)
+        }
+        "re" => {
+            need(head, arg, "group number")?
+            Placeholder.Capture(capture(arg, mut scope)?)
+        }
+        "err" => {
+            let ph: Placeholder = match arg {
+                "status_code" => .ErrStatus,
+                "status_text" => .ErrText,
+                "retry_after" => .ErrRetryAfter,
+                _ => fail unknown(name),
+            }
+            if !scope.in_error_route {
+                fail BadPlaceholder { message: "`{$name}` has a value only inside an error route (`errors`)" }
+            }
+            ph
+        }
+        _ => fail unknown(name),
+    }
+}
+
+fn unknown(name: str) -> BadPlaceholder { BadPlaceholder { message: "unknown placeholder `{$name}`" } }
+
+fn need(head: str, arg: str, what: str) fails { BadPlaceholder } {
+    if arg.len() == 0 { fail BadPlaceholder { message: "`{$head.<$what>}` needs a $what" } }
+}
+
+/// The group of `{re.N}`, checked against what the step's `when` captures.
+fn capture(arg: str, mut scope: Scope) -> u8 fails { BadPlaceholder } {
+    let n = std.text.parse_u64(arg) ?? 256
+    if n > MAX_CAPTURE.to_u64() {
+        fail BadPlaceholder { message: "`{re.$arg}`: the group is a number from 0 to 15" }
+    }
+    match scope.captures {
+        .Groups(groups) => {
+            if n >= groups.to_u64() {
+                let s = if groups == 2 { "" } else { "s" }
+                fail BadPlaceholder {
+                    message: "`{re.$n}`: the regex in this step's `when` has ${groups - 1} capture group$s",
+                }
+            }
+        }
+        .None => fail BadPlaceholder {
+            message: "`{re.$n}` needs a `pathRegex` or `regex` in this step's own `when`",
+        },
+        .Ambiguous => fail BadPlaceholder {
+            message: "`{re.$n}` is ambiguous: this step's `when` has more than one regex",
+        },
+        .Unavailable => fail BadPlaceholder {
+            message: "`{re.$n}` cannot be read in a key, which is computed from the request alone",
+        },
+    }
+    scope.uses_captures = true
+    n.to_u8()
+}
+
+/// The id of a var, which joins `vars` at its first mention.
+fn intern(mut vars: Vec<str>, name: str) -> u16 {
+    if vars.find_index({ v => v == name }) is .Some(i) { return i.to_u16() }
+    vars.push(name.clone())
+    (vars.len() - 1).to_u16()
+}

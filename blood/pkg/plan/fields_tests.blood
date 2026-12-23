@@ -1,0 +1,32 @@
+namespace plan
+
+test "every client field is found by its name and no other name is" {
+    for i in 0..CLIENT_FIELDS.len() { assert ("${CLIENT_FIELDS[i]}", client_field(CLIENT_FIELDS[i])) == ("${CLIENT_FIELDS[i]}", .Some(i.to_u8())) }
+    assert CLIENT_FIELDS[X_REAL_IP.to_u64()] == "x-real-ip"
+    assert CLIENT_FIELDS[FORWARDED.to_u64()] == "forwarded"
+    for name in ["x-forwarded-for", "user-agent", "x-real-ipx", "forwarde", "fastly-client-iq", ""] {
+        assert ("$name", client_field(name).is_none()) == ("$name", true)
+    }
+}
+
+test "an underscore spelling names the field it would be read as" {
+    for i in 0..CLIENT_FIELDS.len() {
+        let name = CLIENT_FIELDS[i].clone()
+        assert ("$name", underscored(name).is_none()) == ("$name", true)
+        if !name.contains("-") { continue }
+        assert ("$name", underscored(name.replace("-", "_"))) == ("$name", .Some(Written.Client(i.to_u8())))
+        let dash = std.bytes.find_byte(name, 0, name.len(), '-')
+        let one = "${name[..dash]}_${name[dash + 1..]}"
+        assert ("$one", underscored(one)) == ("$one", .Some(Written.Client(i.to_u8())))
+    }
+    assert underscored("x_forwarded_for") == .Some(Written.ForwardedFor)
+    assert underscored("x-forwarded_for") == .Some(Written.ForwardedFor)
+    assert underscored("x_forwarded_proto") == .Some(Written.ForwardedProto)
+    assert underscored("x_forwarded-host") == .Some(Written.ForwardedHost)
+    for name in [
+        "x-forwarded-for", "x_forwarded_fo", "x_forwarded_port", "x_real_ipx", "x_request_id", "_", "",
+        "a_name_longer_than_any_field_a_step_writes",
+    ] {
+        assert ("$name", underscored(name).is_none()) == ("$name", true)
+    }
+}

@@ -230,10 +230,13 @@ pub struct Glob { pieces: Vec<str>, anchored_start: bool, anchored_end: bool }
 
 // Templates.
 
+@derive(Eq)
 pub struct Template { parts: Vec<Part> }
 
+@derive(Eq)
 pub enum Part { Lit(str), Ph(Placeholder) }
 
+@derive(Eq)
 pub enum Placeholder {
     Host,
     RemoteHost,
@@ -287,6 +290,7 @@ pub struct LimitSpec {
     unit_shift: u8,
 }
 
+@derive(Eq)
 pub enum KeyPlan {
     RemoteHost,
     RemoteNet,
@@ -329,6 +333,7 @@ pub enum Target {
     Pool(u16),
 }
 
+@derive(Eq)
 pub struct PoolPlan {
     members: Vec<Member>,
     balance: Balance,
@@ -343,6 +348,7 @@ pub struct PoolPlan {
 @derive(Copy, Eq)
 pub struct Member { origin: u16, weight: u16 }
 
+@derive(Eq)
 pub enum Balance { RoundRobin, LeastRequests, P2c, Hash(KeyPlan) }
 
 @derive(Copy, Eq)

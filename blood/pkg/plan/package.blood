@@ -2,7 +2,9 @@
 Package {
     name: "plan"
     deps: [
+        Dep { name: "config" }
         Dep { name: "msg" }
         Dep { name: "regex", source: .Blood }
     ]
+    caps: []
 }

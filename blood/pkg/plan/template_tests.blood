@@ -1,0 +1,55 @@
+namespace plan
+
+fn parse_in(src: str, captures: Captures) -> str {
+    let vars: Vec<str> = []
+    let scope = Scope.new(captures, false)
+    try { let _ = Template.parse(src, mut vars, mut scope)?; "ok" } catch {
+        TemplateError { offset, message } => "$offset $message",
+    }
+}
+
+fn constant(src: str) -> Option<str> {
+    let vars: Vec<str> = []
+    let scope = Scope.new(.None, false)
+    let t = try { Template.parse(src, mut vars, mut scope)? } catch { TemplateError { .. } => return .None }
+    if t.as_const() is .Some(d) { .Some(std.text.from_utf8(d.to_vec()) ?? "") } else { .None }
+}
+
+test "text and doubled braces fold to a constant" {
+    assert constant("/a/b") == .Some("/a/b")
+    assert constant("{{x}}") == .Some("{x}")
+    assert constant("é{{") == .Some("é{")
+    assert constant("") == .Some("")
+    assert constant("/{path}") == .None
+}
+
+test "a template that means nothing says where and why" {
+    for (src, want) in [
+        ("{nope}", "0 unknown placeholder `{nope}`"),
+        ("{err.nope}", "0 unknown placeholder `{err.nope}`"),
+        ("{nope.x}", "0 unknown placeholder `{nope.x}`"),
+        ("a{re.2}", "1 `{re.2}`: the regex in this step's `when` has 1 capture group"),
+        ("{re.16}", "0 `{re.16}`: the group is a number from 0 to 15"),
+        ("{re.x}", "0 `{re.x}`: the group is a number from 0 to 15"),
+        ("{err.status_code}", "0 `{err.status_code}` has a value only inside an error route (`errors`)"),
+        ("{err.retry_after}", "0 `{err.retry_after}` has a value only inside an error route (`errors`)"),
+        ("{header.a b}", "0 `{header.a b}`: not a header field name"),
+        ("{query.}", "0 `{query.<key>}` needs a key"),
+        ("/{path", "1 an unclosed `{`; write `{{` for a literal brace"),
+        ("a}b", "1 a lone `}`; write `}}` for a literal brace"),
+        ("{re.1}{re.0}", "ok"),
+    ] {
+        assert parse_in(src, .Groups(2)) == want
+    }
+    assert parse_in("{re.0}", .None) == "0 `{re.0}` needs a `pathRegex` or `regex` in this step's own `when`"
+    assert parse_in("{re.0}", .Ambiguous) == "0 `{re.0}` is ambiguous: this step's `when` has more than one regex"
+    assert parse_in("{re.0}", .Unavailable) == "0 `{re.0}` cannot be read in a key, which is computed from the request alone"
+}
+
+test "a var has one id wherever it is read" {
+    let vars: Vec<str> = []
+    let scope = Scope.new(.None, false)
+    let _ = Template.parse("{vars.a}{vars.b}{vars.a}", mut vars, mut scope)?
+    assert scope.reads == [0u16, 1, 0]
+    assert vars == ["a", "b"]
+}

@@ -1,0 +1,72 @@
+namespace plan
+
+/// Fields that name the client's address. After X-Real-IP and Forwarded come those that origins
+/// or their libraries read before X-Real-IP, or without reading it, so a client must not choose
+/// their value.
+pub const CLIENT_FIELDS: [str; 10] = [
+    "x-real-ip",
+    "forwarded",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-client-ip",
+    "client-ip",
+    "fastly-client-ip",
+    "x-cluster-client-ip",
+    "x-forwarded",
+    "forwarded-for",
+]
+pub const X_REAL_IP: u8 = 0
+pub const FORWARDED: u8 = 1
+
+/// The index in `CLIENT_FIELDS` of a lowercase field name. The length picks the candidates, so
+/// most names are told apart without reading a byte.
+pub fn client_field(name: [u8]) -> Option<u8> {
+    match name.len() {
+        9 => one_of(name, [0, 1, 5]),
+        11 => one_of(name, [4, 8]),
+        13 => one_of(name, [9]),
+        14 => one_of(name, [3]),
+        16 => one_of(name, [2, 6]),
+        19 => one_of(name, [7]),
+        _ => .None,
+    }
+}
+
+fn one_of(name: [u8], fields: [u8]) -> Option<u8> {
+    for i in fields {
+        if std.bytes.eq(CLIENT_FIELDS[i.to_u64()], name) { return .Some(i) }
+    }
+    .None
+}
+
+/// A field a proxy step writes.
+@derive(Copy, Eq)
+pub enum Written {
+    ForwardedFor,
+    ForwardedProto,
+    ForwardedHost,
+    /// `CLIENT_FIELDS[i]`.
+    Client(u8),
+}
+
+/// Bit `n`: some written field's name is `n` bytes long.
+const WRITTEN_LENGTHS: u32 = 0b1011_1110_1010_0000_0000
+
+/// The field a proxy step writes that `name`, lowercase, spells with a `_` for one or more of
+/// its `-`. A server that hands fields to its application as CGI variables
+/// (`HTTP_X_FORWARDED_FOR`) folds the two bytes into one, so the application would read such a
+/// field from the client as the one the step wrote (the class of CVE-2015-0219). `.None` for a
+/// name without a `_`, which most are: the lengths of the written names and one scan for the
+/// byte settle those.
+pub fn underscored(name: [u8]) -> Option<Written> {
+    let n = name.len()
+    if n > 19 || WRITTEN_LENGTHS & (1u32 << n.to_u32()) == 0 { return .None }
+    if std.bytes.find_byte(name, 0, n, '_') == n { return .None }
+    let dashed: [u8; 19] = [0; 19]
+    for i in 0..n { dashed[i] = if name[i] == '_' { '-' } else { name[i] } }
+    let d = dashed[..n]
+    if std.bytes.eq(d, "x-forwarded-for") { return .Some(Written.ForwardedFor) }
+    if std.bytes.eq(d, "x-forwarded-proto") { return .Some(Written.ForwardedProto) }
+    if std.bytes.eq(d, "x-forwarded-host") { return .Some(Written.ForwardedHost) }
+    if client_field(d) is .Some(i) { .Some(Written.Client(i)) } else { .None }
+}

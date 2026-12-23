@@ -1,0 +1,37 @@
+namespace plan
+
+fn index(patterns: [(str, u16)]) -> HostIndex {
+    let x = HostIndex.new()
+    for (p, site) in patterns { if HostPattern.parse(p) is .Some(h) { x.insert(h, site) } }
+    x
+}
+
+test "an exact name wins over a one-label wildcard, which wins over any" {
+    let x = index([("Example.org", 0), ("*.example.org", 1), ("www.example.org", 2), ("*", 3)])
+    assert x.lookup("example.org") == .Some(0)
+    assert x.lookup("www.example.org") == .Some(2)
+    assert x.lookup("blog.example.org") == .Some(1)
+    assert x.lookup("a.b.example.org") == .Some(3)
+    assert x.lookup(".example.org") == .Some(3)
+    assert x.lookup("") == .Some(3)
+    let one = index([("example.org", 0)])
+    assert one.lookup("other.org") == .None
+    assert one.lookup("") == .None
+}
+
+test "every one of many names is found, whatever the order they were added in" {
+    let x = HostIndex.new()
+    for i in 0..500 {
+        let n = (i * 193) % 500
+        if HostPattern.parse("h$n.example") is .Some(h) { x.insert(h, n.to_u16()) }
+    }
+    for n in 0..500 { assert x.lookup("h$n.example") == .Some(n.to_u16()) }
+    assert x.lookup("h500.example") == .None
+}
+
+test "names that are no host are refused" {
+    for bad in ["", "a:80", "a.*.b", "*a.b", "a..b", ".a", "*.", "a b"] {
+        assert ("$bad", HostPattern.parse(bad).is_none()) == ("$bad", true)
+    }
+    assert HostPattern.parse("[::1]") == .Some(HostPattern.Exact("[::1]"))
+}

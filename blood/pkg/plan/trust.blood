@@ -1,0 +1,110 @@
+namespace plan
+
+struct BadCidr { message: str }
+
+/// Parses `10.0.0.0/8`, `2001:db8::/32` or a bare address, which is a network of one host. An
+/// IPv6 network inside `::ffff:0:0/96` becomes the IPv4 network it maps, because lookups treat
+/// such addresses the same way.
+fn Cidr.parse(text: str) -> Cidr fails { BadCidr } {
+    let slash = std.bytes.find_byte(text, 0, text.len(), '/')
+    let ip = try { std.sys.IpAddr.parse(text[..slash])? } catch {
+        std.Malformed { .. } => fail BadCidr { message: "`$text` is not an IP address or a CIDR range" },
+    }
+    let most: u8 = if ip is .V4(_) { 32 } else { 128 }
+    let bits = most
+    if slash < text.len() {
+        let len = text[slash + 1..]
+        let n: u64 = if len.len() > 3 || !digits(len) { 256 } else { std.text.parse_u64(len) ?? 256 }
+        if n > most.to_u64() {
+            fail BadCidr { message: "`$text`: the prefix length must be 0 to $most" }
+        }
+        bits = n.to_u8()
+    }
+    let c = Cidr { ip, bits }
+    if mapped(ip) is .Some(v4) && bits >= 96 { c = Cidr { ip: .V4(v4), bits: bits - 96 } }
+    let net = c.network()
+    if net != c {
+        fail BadCidr { message: "`$text` has bits set past its prefix; write `${net.text()}`" }
+    }
+    c
+}
+
+fn digits(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if !std.text.is_ascii_digit(b) { return false } }
+    s.len() > 0
+}
+
+/// The IPv4 address that an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) stands for.
+fn mapped(ip: std.sys.IpAddr) -> Option<std.sys.Ipv4Addr> {
+    match ip {
+        .V6(a) => if a.hi == 0 && a.lo >> 32 == 0xffff {
+            .Some(std.sys.Ipv4Addr.from_bits((a.lo & 0xffff_ffff).to_u32()))
+        } else { .None },
+        .V4(_) => .None,
+    }
+}
+
+/// `len` leading ones; `len` past 64 counts as 64.
+fn mask64(len: u8) -> u64 {
+    if len == 0 { 0 } else if len >= 64 { std.u64.MAX } else { std.u64.MAX << (64 - len.to_u64()) }
+}
+
+/// The range with its host bits cleared.
+fn Cidr.network(c: Cidr) -> Cidr {
+    let ip: std.sys.IpAddr = match c.ip {
+        .V4(a) => .V4(std.sys.Ipv4Addr { addr: a.addr & (mask64(c.bits) >> 32).to_u32() }),
+        .V6(a) => .V6(std.sys.Ipv6Addr {
+            hi: a.hi & mask64(c.bits),
+            lo: a.lo & mask64(if c.bits > 64 { c.bits - 64 } else { 0 }),
+        }),
+    }
+    Cidr { ip, bits: c.bits }
+}
+
+/// An IPv4-mapped IPv6 address is looked up as the IPv4 address it maps.
+pub fn Cidr.contains(c: Cidr, ip: std.sys.IpAddr) -> bool {
+    let own: std.sys.IpAddr = if mapped(ip) is .Some(v4) { .V4(v4) } else { ip }
+    if own is .V4(_) && !(c.ip is .V4(_)) { return false }
+    Cidr { ip: own, bits: c.bits }.network() == c
+}
+
+/// Whether some range holds `ip`.
+pub fn TrustPlan.trusts(t: TrustPlan, ip: std.sys.IpAddr) -> bool {
+    for c in t.from { if c.contains(ip) { return true } }
+    false
+}
+
+fn Cidr.text(c: Cidr) -> str { "${c.ip.text()}/${c.bits}" }
+
+fn trust_header(name: str) -> Option<TrustHeader> {
+    if std.text.eq_ignore_ascii_case(name, "X-Forwarded-For") { return .Some(TrustHeader.XForwardedFor) }
+    if std.text.eq_ignore_ascii_case(name, "CF-Connecting-IP") { return .Some(TrustHeader.CfConnectingIp) }
+    if std.text.eq_ignore_ascii_case(name, "X-Real-IP") { return .Some(TrustHeader.XRealIp) }
+    .None
+}
+
+/// The ranges Cloudflare publishes at <https://www.cloudflare.com/ips/>.
+const CLOUDFLARE: [str; 22] = [
+    "173.245.48.0/20",
+    "103.21.244.0/22",
+    "103.22.200.0/22",
+    "103.31.4.0/22",
+    "141.101.64.0/18",
+    "108.162.192.0/18",
+    "190.93.240.0/20",
+    "188.114.96.0/20",
+    "197.234.240.0/22",
+    "198.41.128.0/17",
+    "162.158.0.0/15",
+    "104.16.0.0/13",
+    "104.24.0.0/14",
+    "172.64.0.0/13",
+    "131.0.72.0/22",
+    "2400:cb00::/32",
+    "2606:4700::/32",
+    "2803:f800::/32",
+    "2405:b500::/32",
+    "2405:8100::/32",
+    "2a06:98c0::/29",
+    "2c0f:f248::/32",
+]

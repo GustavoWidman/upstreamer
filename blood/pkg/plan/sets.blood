@@ -1,0 +1,150 @@
+namespace plan
+
+/// `*` matches any run of bytes, `/` included; nothing else is special.
+pub fn Glob.new(pattern: str) -> Glob {
+    Glob {
+        pieces: [p.clone() for p in pattern.split("*") if p.len() > 0],
+        anchored_start: !pattern.starts_with("*"),
+        anchored_end: !pattern.ends_with("*"),
+    }
+}
+
+/// `fold`: compare ASCII letters case-insensitively.
+pub fn Glob.matches(g: Glob, s: [u8], fold: bool) -> bool {
+    let first: u64 = 0
+    let last = g.pieces.len()
+    let from: u64 = 0
+    let to = s.len()
+    // A pattern without a star is one piece, or none when it is empty.
+    if g.anchored_start && g.anchored_end && last <= 1 {
+        return if last == 0 { to == 0 } else { equal(s, g.pieces[0], fold) }
+    }
+    if g.anchored_start {
+        let p: view str = g.pieces[0]
+        if !starts_with(s, p, fold) { return false }
+        from = p.len()
+        first = 1
+    }
+    if g.anchored_end && last > first {
+        last = last - 1
+        let p: view str = g.pieces[last]
+        if to - from < p.len() || !equal(s[to - p.len()..], p, fold) { return false }
+        to = to - p.len()
+    }
+    for i in first..last {
+        let p: view str = g.pieces[i]
+        let at = find(s, from, to, p, fold)
+        if at == to { return false }
+        from = at + p.len()
+    }
+    true
+}
+
+fn equal(a: [u8], b: [u8], fold: bool) -> bool {
+    if fold { msg.eq_ignore_case(a, b) } else { std.bytes.eq(a, b) }
+}
+
+fn starts_with(s: [u8], p: [u8], fold: bool) -> bool {
+    s.len() >= p.len() && equal(s[..p.len()], p, fold)
+}
+
+/// Where `p`, which is not empty, first lies in `s[from..to]`; `to` when it does not.
+fn find(s: [u8], from: u64, to: u64, p: [u8], fold: bool) -> u64 {
+    if !fold { return std.bytes.find(s, from, to, p) }
+    let at = from
+    while to - at >= p.len() {
+        if msg.eq_ignore_case(s[at..at + p.len()], p) { return at }
+        at = at + 1
+    }
+    to
+}
+
+/// Whether some pattern takes `path`. `/API/sync` takes the `/api/*` route, and `/_MD/x` is
+/// refused like `/_md/x`.
+pub fn PathPatterns.matches(ps: PathPatterns, path: [u8]) -> bool {
+    for p in ps.exact { if msg.eq_ignore_case(p, path) { return true } }
+    for p in ps.prefix { if starts_with(path, p, true) { return true } }
+    for p in ps.suffix {
+        if path.len() >= p.len() && msg.eq_ignore_case(path[path.len() - p.len()..], p) { return true }
+    }
+    for g in ps.glob { if g.matches(path, true) { return true } }
+    false
+}
+
+/// A pattern that is none, and its place in the list.
+struct BadPattern { at: u64, message: str }
+
+/// Splits path patterns by shape. `.None`: a `*` pattern matches every path.
+fn path_patterns(patterns: Vec<str>) -> Option<PathPatterns> fails { BadPattern } {
+    let ps = PathPatterns { exact: [], prefix: [], suffix: [], glob: [] }
+    for i in 0..patterns.len() {
+        let p = patterns[i].clone()
+        if !(p.starts_with("/") || p.starts_with("*")) {
+            fail BadPattern { at: i, message: "${debug(p)}: a path pattern starts with `/` or `*`" }
+        }
+        let stars = std.bytes.count_byte(p, '*')
+        if stars == 0 {
+            ps.exact.push(p.clone())
+        } else if p == "*" {
+            return .None
+        } else if stars == 1 && p.ends_with("*") {
+            ps.prefix.push(p[..p.len() - 1].clone())
+        } else if stars == 1 && p.starts_with("*") {
+            ps.suffix.push(p[1..].clone())
+        } else {
+            ps.glob.push(Glob.new(p))
+        }
+    }
+    .Some(ps)
+}
+
+pub fn MethodSet.new() -> MethodSet { MethodSet { known: 0, others: [] } }
+
+fn method_bit(m: msg.Method) -> u16 {
+    match m {
+        .Get => 1, .Head => 2, .Post => 4, .Put => 8, .Delete => 16, .Options => 32,
+        .Patch => 64, .Connect => 128, .Trace => 256, .Other => 512,
+    }
+}
+
+pub fn MethodSet.insert(mut s: MethodSet, token: str) {
+    let m = msg.Method.from_bytes(token)
+    if m is .Other { s.others.push(token.clone()) } else { s.known = s.known | method_bit(m) }
+}
+
+/// `token` is the method's text, which tells the methods with tag `Other` apart.
+pub fn MethodSet.contains(s: MethodSet, m: msg.Method, token: [u8]) -> bool {
+    if !(m is .Other) { return s.known & method_bit(m) != 0 }
+    for o in s.others { if std.bytes.eq(o, token) { return true } }
+    false
+}
+
+pub fn StatusSet.new() -> StatusSet { StatusSet { bits: [0; 8] } }
+
+/// False for a code outside 100 to 599, which no set holds.
+pub fn StatusSet.insert(mut s: StatusSet, code: u16) -> bool {
+    if code < 100 || code > 599 { return false }
+    let bit = (code - 100).to_u64()
+    s.bits[bit / 64] = s.bits[bit / 64] | (1u64 << (bit % 64))
+    true
+}
+
+pub fn StatusSet.contains(s: StatusSet, code: u16) -> bool {
+    if code < 100 || code > 599 { return false }
+    let bit = (code - 100).to_u64()
+    s.bits[bit / 64] & (1u64 << (bit % 64)) != 0
+}
+
+pub fn Encodings.new() -> Encodings { Encodings { list: [.Br; 3], count: 0 } }
+
+/// Adds `e` after the others; a coding named twice keeps its first place.
+pub fn Encodings.insert(mut s: Encodings, e: Encoding) {
+    if s.contains(e) { return }
+    s.list[s.count.to_u64()] = e
+    s.count = s.count + 1
+}
+
+pub fn Encodings.contains(s: Encodings, e: Encoding) -> bool {
+    for i in 0..s.count.to_u64() { if s.list[i] == e { return true } }
+    false
+}
