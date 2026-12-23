@@ -1,0 +1,336 @@
+namespace quic
+
+const MS: u64 = 1000000
+const TIMER_GRANULARITY: u64 = 1000000
+const INITIAL_RTT: u64 = 333000000
+/// A packet is lost once this many later ones are acknowledged (RFC 9002 section 6.1.1).
+const PACKET_THRESHOLD: u64 = 3
+/// How many times the probe timeout doubles at most.
+const MAX_BACKOFF: u64 = 16
+/// How many probe timeouts of loss make congestion persistent (RFC 9002 section 7.6).
+const PERSISTENT_CONGESTION_THRESHOLD: u64 = 3
+
+/// The round-trip time of a path as RFC 9002 section 5 estimates it, in nanoseconds.
+@derive(Copy)
+struct Rtt {
+    latest: u64,
+    smoothed: u64,
+    var: u64,
+    min: u64,
+    /// Whether a sample was taken; before one, `smoothed` is the initial guess.
+    sampled: bool,
+}
+
+fn Rtt.new() -> Rtt {
+    Rtt { latest: 0, smoothed: INITIAL_RTT, var: INITIAL_RTT / 2, min: 0, sampled: false }
+}
+
+fn Rtt.update(mut r: Rtt, ack_delay: u64, sample: u64) {
+    r.latest = sample
+    if !r.sampled {
+        r.sampled = true
+        r.min = sample
+        r.smoothed = sample
+        r.var = sample / 2
+        return
+    }
+    r.min = min_u64(r.min, sample)
+    let adjusted = if r.min + ack_delay <= sample { sample - ack_delay } else { sample }
+    let diff = if r.smoothed > adjusted { r.smoothed - adjusted } else { adjusted - r.smoothed }
+    r.var = (3 * r.var + diff) / 4
+    r.smoothed = (7 * r.smoothed + adjusted) / 8
+}
+
+/// The probe timeout without the peer's ack delay and without backoff.
+fn Rtt.pto_base(r: Rtt) -> u64 {
+    r.smoothed + max_u64(4 * r.var, TIMER_GRANULARITY)
+}
+
+/// How long after it was sent a packet is lost when a later one is acknowledged.
+fn Rtt.loss_delay(r: Rtt) -> u64 {
+    let rtt = max_u64(r.latest, r.smoothed)
+    max_u64(rtt + rtt / 8, TIMER_GRANULARITY)
+}
+
+/// One packet that was sent, until it is acknowledged or lost.
+@derive(Copy)
+struct Sent {
+    time: u64,
+    size: u64,
+    /// One past the packet's last record in its space's ring of records.
+    recs_end: u64,
+    ack_eliciting: bool,
+    /// Counted against the congestion window.
+    in_flight: bool,
+    /// Acknowledged or lost.
+    gone: bool,
+    mtu_probe: bool,
+}
+
+/// The packets of one packet number space that were sent, by packet number: a ring from the
+/// oldest that is still outstanding to the newest.
+struct SentRing {
+    v: Vec<Sent>,
+    head: u64,
+    len: u64,
+    /// The packet number of the oldest entry.
+    base: u64,
+}
+
+fn SentRing.new() -> SentRing {
+    SentRing { v: [], head: 0, len: 0, base: 0 }
+}
+
+fn SentRing.blank() -> Sent {
+    Sent { time: 0, size: 0, recs_end: 0, ack_eliciting: false, in_flight: false, gone: true, mtu_probe: false }
+}
+
+/// Adds the packet that follows the newest one.
+fn SentRing.push(mut r: SentRing, s: Sent) {
+    let cap = r.v.len()
+    if r.len == cap {
+        let next: Vec<Sent> = Vec.filled(if cap == 0 { 32 } else { cap * 2 }, SentRing.blank())
+        for i in 0..r.len {
+            next[i] = r.v[(r.head + i) & (cap - 1)]
+        }
+        r.v = next
+        r.head = 0
+    }
+    let mask = r.v.len() - 1
+    r.v[(r.head + r.len) & mask] = s
+    r.len += 1
+}
+
+/// One past the newest packet number held.
+fn SentRing.end(r: SentRing) -> u64 {
+    r.base + r.len
+}
+
+fn SentRing.index(r: SentRing, pn: u64) -> u64 {
+    (r.head + (pn - r.base)) & (r.v.len() - 1)
+}
+
+/// Drops the oldest entry.
+fn SentRing.pop(mut r: SentRing) {
+    r.head = (r.head + 1) & (r.v.len() - 1)
+    r.len -= 1
+    r.base += 1
+}
+
+const REC_CRYPTO: u8 = 1
+const REC_STREAM: u8 = 2
+const REC_ACK: u8 = 3
+const REC_MAX_DATA: u8 = 4
+const REC_MAX_STREAM_DATA: u8 = 5
+const REC_MAX_STREAMS: u8 = 6
+const REC_RESET_STREAM: u8 = 7
+const REC_STOP_SENDING: u8 = 8
+const REC_NEW_CID: u8 = 9
+const REC_RETIRE_CID: u8 = 10
+const REC_HANDSHAKE_DONE: u8 = 11
+const REC_PING: u8 = 12
+
+/// What a sent packet carried that matters when it is acknowledged or lost. For a stream or
+/// crypto frame, `a` is the stream, `b` the offset and `c` the length.
+@derive(Copy)
+struct Rec {
+    kind: u8,
+    fin: bool,
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+/// The records of the packets in a `SentRing`, in the order they were sent.
+struct RecRing {
+    v: Vec<Rec>,
+    head: u64,
+    len: u64,
+    /// The absolute index of the oldest record.
+    base: u64,
+}
+
+fn RecRing.new() -> RecRing {
+    RecRing { v: [], head: 0, len: 0, base: 0 }
+}
+
+fn RecRing.push(mut r: RecRing, rec: Rec) {
+    let cap = r.v.len()
+    if r.len == cap {
+        let next: Vec<Rec> = Vec.filled(if cap == 0 { 64 } else { cap * 2 }, Rec { kind: 0, fin: false, a: 0, b: 0, c: 0 })
+        for i in 0..r.len {
+            next[i] = r.v[(r.head + i) & (cap - 1)]
+        }
+        r.v = next
+        r.head = 0
+    }
+    let mask = r.v.len() - 1
+    r.v[(r.head + r.len) & mask] = rec
+    r.len += 1
+}
+
+fn RecRing.end(r: RecRing) -> u64 {
+    r.base + r.len
+}
+
+fn RecRing.at(r: RecRing, abs: u64) -> Rec {
+    r.v[(r.head + (abs - r.base)) & (r.v.len() - 1)]
+}
+
+/// Drops the records below the absolute index `abs`.
+fn RecRing.drop_to(mut r: RecRing, abs: u64) {
+    if abs <= r.base { return }
+    let n = min_u64(abs - r.base, r.len)
+    r.head = (r.head + n) & (r.v.len() - 1)
+    r.len -= n
+    r.base += n
+}
+
+const BETA_CUBIC: f64 = 0.7
+const C_CUBIC: f64 = 0.4
+/// The datagram size the initial window is counted in.
+const BASE_DATAGRAM_SIZE: u64 = 1200
+const INITIAL_WINDOW: u64 = 12000
+
+/// The CUBIC congestion controller of RFC 8312 as quinn-proto runs it by default.
+@derive(Copy)
+struct Cubic {
+    window: u64,
+    ssthresh: u64,
+    /// When the last reduction happened; zero before the first.
+    recovery_start: u64,
+    in_recovery: bool,
+    k: f64,
+    w_max: f64,
+    cwnd_inc: u64,
+    mtu: u64,
+}
+
+fn Cubic.new(mtu: u64) -> Cubic {
+    Cubic {
+        window: INITIAL_WINDOW, ssthresh: std.u64.MAX, recovery_start: 0, in_recovery: false,
+        k: 0.0, w_max: 0.0, cwnd_inc: 0, mtu,
+    }
+}
+
+fn Cubic.minimum_window(c: Cubic) -> u64 {
+    2 * c.mtu
+}
+
+fn f64_to_u64(x: f64) -> u64 {
+    if x <= 0.0 { 0 } else if x >= 1.0e18 { 1000000000000000000 } else { x.to_u64() }
+}
+
+/// A packet of `bytes` sent at `sent` was acknowledged at `now`. `rtt` is the smoothed
+/// round-trip time.
+fn Cubic.on_ack(mut c: Cubic, now: u64, sent: u64, bytes: u64, app_limited: bool, rtt: u64) {
+    if app_limited || (c.in_recovery && sent <= c.recovery_start) { return }
+    if c.window < c.ssthresh {
+        c.window += bytes
+        return
+    }
+    if !c.in_recovery {
+        c.in_recovery = true
+        c.recovery_start = now
+        c.w_max = c.window.to_f64()
+        c.k = 0.0
+    }
+    let mtu = c.mtu.to_f64()
+    let t = (now - c.recovery_start).to_f64() / 1.0e9
+    let rtt_s = max_u64(rtt, 1).to_f64() / 1.0e9
+    let w_max = c.w_max / mtu
+    let d = t + rtt_s - c.k
+    let w_cubic = (C_CUBIC * d * d * d + w_max) * mtu
+    let w_est = (w_max * BETA_CUBIC + 3.0 * (1.0 - BETA_CUBIC) / (1.0 + BETA_CUBIC) * t / rtt_s) * mtu
+    let cubic_cwnd = c.window
+    if w_cubic < w_est {
+        cubic_cwnd = max_u64(cubic_cwnd, f64_to_u64(w_est))
+    } else if cubic_cwnd < f64_to_u64(w_cubic) {
+        let inc = (w_cubic - cubic_cwnd.to_f64()) / cubic_cwnd.to_f64() * mtu
+        cubic_cwnd = add_capped(cubic_cwnd, f64_to_u64(inc))
+    }
+    c.cwnd_inc = add_capped(c.cwnd_inc, cubic_cwnd - c.window)
+    if c.cwnd_inc >= c.mtu {
+        c.window = add_capped(c.window, c.mtu)
+        c.cwnd_inc = 0
+    }
+}
+
+/// A packet sent at `sent` was lost, or the peer saw a congestion mark.
+fn Cubic.on_congestion_event(mut c: Cubic, now: u64, sent: u64, persistent: bool) {
+    if c.in_recovery && sent <= c.recovery_start { return }
+    c.in_recovery = true
+    c.recovery_start = now
+    let window = c.window.to_f64()
+    if window < c.w_max {
+        c.w_max = window * (1.0 + BETA_CUBIC) / 2.0
+    } else {
+        c.w_max = window
+    }
+    c.ssthresh = max_u64(f64_to_u64(window * BETA_CUBIC), c.minimum_window())
+    c.window = c.ssthresh
+    c.k = ((c.w_max / c.mtu.to_f64()) * (1.0 - BETA_CUBIC) / C_CUBIC).cbrt()
+    c.cwnd_inc = f64_to_u64(c.cwnd_inc.to_f64() * BETA_CUBIC)
+    if persistent {
+        c.in_recovery = false
+        c.w_max = c.window.to_f64()
+        c.ssthresh = max_u64(f64_to_u64(c.window.to_f64() * BETA_CUBIC), c.minimum_window())
+        c.cwnd_inc = 0
+        c.window = c.minimum_window()
+    }
+}
+
+fn Cubic.on_mtu_update(mut c: Cubic, mtu: u64) {
+    c.mtu = mtu
+    c.window = max_u64(c.window, c.minimum_window())
+}
+
+const BURST_INTERVAL: u64 = 2000000
+const MIN_BURST_SIZE: u64 = 10
+const MAX_BURST_SIZE: u64 = 256
+
+/// A token bucket that spreads a congestion window over a round trip, as quinn-proto's does:
+/// bursts of up to two milliseconds' worth, refilled at 1.25 windows per round trip.
+@derive(Copy)
+struct Pacer {
+    capacity: u64,
+    last_window: u64,
+    last_mtu: u64,
+    tokens: u64,
+    prev: u64,
+}
+
+fn pacer_capacity(rtt: u64, window: u64, mtu: u64) -> u64 {
+    let rtt = max_u64(rtt, 1)
+    // The window in bytes times two million stays far below 2^64.
+    let capacity = min_u64(window, 1u64 << 40) * BURST_INTERVAL / rtt
+    max_u64(MIN_BURST_SIZE * mtu, min_u64(capacity, MAX_BURST_SIZE * mtu))
+}
+
+fn Pacer.new(rtt: u64, window: u64, mtu: u64, now: u64) -> Pacer {
+    let capacity = pacer_capacity(rtt, window, mtu)
+    Pacer { capacity, last_window: window, last_mtu: mtu, tokens: capacity, prev: now }
+}
+
+fn Pacer.on_transmit(mut p: Pacer, bytes: u64) {
+    p.tokens = sub_or_zero(p.tokens, bytes)
+}
+
+/// When `bytes` may be sent: `.None` for now, else the time to wait for.
+fn Pacer.delay(mut p: Pacer, rtt: u64, bytes: u64, mtu: u64, window: u64, now: u64) -> Option<u64> {
+    if window != p.last_window || mtu != p.last_mtu {
+        p.capacity = pacer_capacity(rtt, window, mtu)
+        p.tokens = min_u64(p.capacity, p.tokens)
+        p.last_window = window
+        p.last_mtu = mtu
+    }
+    if p.tokens >= bytes || window > 0xffff_ffff || rtt == 0 { return .None }
+    let elapsed = sub_or_zero(now, p.prev)
+    let new_tokens = window.to_f64() * 1.25 * (elapsed.to_f64() / rtt.to_f64())
+    p.tokens = min_u64(add_capped(p.tokens, f64_to_u64(new_tokens)), p.capacity)
+    p.prev = now
+    if p.tokens >= bytes { return .None }
+    let missing = max_u64(bytes, p.capacity) - p.tokens
+    let unscaled = rtt.to_f64() * missing.to_f64() / window.to_f64()
+    .Some(add_capped(p.prev, f64_to_u64(unscaled * 0.8)))
+}

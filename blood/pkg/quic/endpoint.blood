@@ -110,10 +110,3 @@ pub fn Endpoint.server_name(e: Endpoint, conn: Handle, mut out: std.bytes.Bytes)
 pub fn Endpoint.alpn(e: Endpoint, conn: Handle, mut out: std.bytes.Bytes) -> bool {
     false
 }
-
-/// The core that issued the connection id of a datagram, when the datagram has a short header
-/// and an id issued under `secret`. A socket that reads such a datagram for another core passes
-/// it on instead of calling `receive`.
-pub fn core_of(secret: [u8; 32], d: [u8]) -> Option<u8> {
-    .None
-}

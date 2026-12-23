@@ -1,0 +1,655 @@
+namespace quic
+
+/// The peer broke the protocol: the connection closes with the transport error `code`, which
+/// names the type of the frame at fault.
+@derive(Copy, Eq)
+struct Close {
+    code: u64,
+    frame: u64,
+}
+
+const NO_FIN: u64 = 0xffff_ffff_ffff_ffff
+
+/// One stream of a connection. Its buffers stay with the slot when the stream ends, for the
+/// next stream that takes the slot.
+struct Stream {
+    id: u64,
+    live: bool,
+    has_recv: bool,
+    has_send: bool,
+
+    recv: RecvBuf,
+    /// The size the stream ends at, once the peer said so.
+    fin_at: u64,
+    /// One past the highest offset the peer used.
+    high: u64,
+    /// The limit the peer was told (MAX_STREAM_DATA).
+    recv_max: u64,
+    recv_reset: bool,
+    recv_stopped: bool,
+    stop_code: u64,
+    /// Nothing more is read: the end was read, the peer reset the stream, or it was stopped and
+    /// its size is known.
+    recv_done: bool,
+    /// A `Readable` event is out and no read has come back empty since.
+    notified: bool,
+
+    send: SendBuf,
+    /// The peer's limit (MAX_STREAM_DATA).
+    send_max: u64,
+    fin: bool,
+    fin_sent: bool,
+    fin_acked: bool,
+    reset: bool,
+    reset_code: u64,
+    reset_size: u64,
+    /// Every byte and the end, or the reset, is acknowledged.
+    send_done: bool,
+    /// A write took less than it was given.
+    wants_write: bool,
+
+    in_sendq: bool,
+    in_ctrlq: bool,
+    pend_max: bool,
+    pend_reset: bool,
+    pend_stop: bool,
+}
+
+fn Stream.new() -> Stream {
+    Stream {
+        id: 0, live: false, has_recv: false, has_send: false,
+        recv: RecvBuf.new(), fin_at: NO_FIN, high: 0, recv_max: 0, recv_reset: false,
+        recv_stopped: false, stop_code: 0, recv_done: false, notified: false,
+        send: SendBuf.new(), send_max: 0, fin: false, fin_sent: false, fin_acked: false,
+        reset: false, reset_code: 0, reset_size: 0, send_done: false, wants_write: false,
+        in_sendq: false, in_ctrlq: false, pend_max: false, pend_reset: false, pend_stop: false,
+    }
+}
+
+/// The streams of a connection and its flow control.
+struct Streams {
+    conn: Handle,
+    /// Whether this side is the client.
+    client: bool,
+    slots: Vec<Stream>,
+    free: Vec<u32>,
+    map: IdMap,
+    /// Streams with bytes or an end to send, served in turn.
+    sendq: Vec<u32>,
+    send_head: u64,
+    /// Streams with a control frame to send.
+    ctrlq: Vec<u32>,
+    /// Streams whose last write was cut short.
+    waitq: Vec<u32>,
+
+    // Streams the peer opens, bidirectional then unidirectional: how many it may open in all,
+    // and the index of the lowest it has not opened.
+    remote_max: [u64; 2],
+    remote_next: [u64; 2],
+    pend_max_streams: [bool; 2],
+    // Streams this side opens.
+    local_max: [u64; 2],
+    local_next: [u64; 2],
+
+    /// How far ahead of what was read the peer may send, on a stream and in all.
+    stream_window: u64,
+    recv_window: u64,
+    /// The connection limit the peer was told (MAX_DATA).
+    local_max_data: u64,
+    data_recvd: u64,
+    data_read: u64,
+    pend_max_data: bool,
+    /// The peer's connection limit, and what was written against it.
+    peer_max_data: u64,
+    data_written: u64,
+    /// Bytes written and not acknowledged over all streams, and their bound.
+    unacked: u64,
+    send_window: u64,
+    // The peer's initial limits for streams it opened, bidirectional streams this side opened,
+    // and unidirectional ones.
+    peer_bidi_local: u64,
+    peer_bidi_remote: u64,
+    peer_uni: u64,
+    /// How many separate ranges a stream holds out of order.
+    max_ranges: u64,
+}
+
+/// Ranges of one stream held out of order before a packet that would add another is dropped.
+const STREAM_MAX_RANGES: u64 = 128
+
+fn Streams.new(conn: Handle, client: bool, cfg: Config, map_seed: u64) -> Streams {
+    Streams {
+        conn, client, slots: [], free: [], map: IdMap.new(map_seed),
+        sendq: [], send_head: 0, ctrlq: [], waitq: [],
+        remote_max: [cfg.max_bidi_streams, cfg.max_uni_streams], remote_next: [0u64, 0u64],
+        pend_max_streams: [false, false], local_max: [0u64, 0u64], local_next: [0u64, 0u64],
+        stream_window: cfg.stream_receive_window, recv_window: cfg.receive_window,
+        local_max_data: min_u64(cfg.receive_window, VARINT_MAX), data_recvd: 0, data_read: 0,
+        pend_max_data: false, peer_max_data: 0, data_written: 0, unacked: 0,
+        send_window: cfg.send_window, peer_bidi_local: 0, peer_bidi_remote: 0, peer_uni: 0,
+        max_ranges: STREAM_MAX_RANGES,
+    }
+}
+
+/// Takes the peer's transport parameters, which arrive with its first handshake message.
+fn Streams.set_peer_params(mut st: Streams, p: Params) {
+    st.local_max = [p.initial_max_streams_bidi, p.initial_max_streams_uni]
+    st.peer_max_data = p.initial_max_data
+    st.peer_bidi_local = p.initial_max_stream_data_bidi_local
+    st.peer_bidi_remote = p.initial_max_stream_data_bidi_remote
+    st.peer_uni = p.initial_max_stream_data_uni
+}
+
+/// Gives every page of every stream back to the pool: the connection is over.
+fn Streams.release(mut st: Streams, mut pool: PagePool) {
+    for i in 0..st.slots.len() {
+        st.slots[i].recv.reset(mut pool)
+        st.slots[i].live = false
+    }
+}
+
+fn Streams.by_peer(st: Streams, id: u64) -> bool {
+    (id & 1 == 0) != st.client
+}
+
+fn Streams.create(mut st: Streams, id: u64) -> u32 {
+    let slot: u32 = if st.free.len() > 0 {
+        st.free.pop() ?? 0
+    } else {
+        st.slots.push(Stream.new())
+        (st.slots.len() - 1).to_u32()
+    }
+    let by_peer = st.by_peer(id)
+    let bidi = id & 2 == 0
+    let i = slot.to_u64()
+    st.slots[i].id = id
+    st.slots[i].live = true
+    st.slots[i].has_recv = bidi || by_peer
+    st.slots[i].has_send = bidi || !by_peer
+    st.slots[i].fin_at = NO_FIN
+    st.slots[i].high = 0
+    st.slots[i].recv_max = st.stream_window
+    st.slots[i].recv_reset = false
+    st.slots[i].recv_stopped = false
+    st.slots[i].recv_done = false
+    st.slots[i].notified = false
+    st.slots[i].send_max = if !bidi { st.peer_uni } else if by_peer { st.peer_bidi_local } else { st.peer_bidi_remote }
+    st.slots[i].fin = false
+    st.slots[i].fin_sent = false
+    st.slots[i].fin_acked = false
+    st.slots[i].reset = false
+    st.slots[i].send_done = false
+    st.slots[i].wants_write = false
+    st.slots[i].in_sendq = false
+    st.slots[i].in_ctrlq = false
+    st.slots[i].pend_max = false
+    st.slots[i].pend_reset = false
+    st.slots[i].pend_stop = false
+    st.map.insert(id, slot)
+    slot
+}
+
+/// The slot of the stream a frame of type `frame` names, opening it and every lower stream of
+/// its kind when the peer may. `.None` for a stream that is over.
+fn Streams.slot_for(mut st: Streams, id: u64, frame: u64) -> Option<u32> fails { Close } {
+    let dir = (id >> 1) & 1
+    let index = id >> 2
+    if st.by_peer(id) {
+        if index >= st.remote_max[dir] { fail Close { code: STREAM_LIMIT_ERROR, frame } }
+        while st.remote_next[dir] <= index {
+            let next = (st.remote_next[dir] << 2) | (dir << 1) | (id & 1)
+            let _ = st.create(next)
+            st.remote_next[dir] += 1
+        }
+    } else if index >= st.local_next[dir] {
+        fail Close { code: STREAM_STATE_ERROR, frame }
+    }
+    st.map.get(id)
+}
+
+/// Frees the stream's slot once neither half has anything left to do.
+fn Streams.settle(mut st: Streams, mut pool: PagePool, slot: u32) {
+    let i = slot.to_u64()
+    if !st.slots[i].live { return }
+    if st.slots[i].has_recv && !st.slots[i].recv_done { return }
+    if st.slots[i].has_send && !st.slots[i].send_done { return }
+    let id = st.slots[i].id
+    st.slots[i].recv.reset(mut pool)
+    st.unacked -= st.slots[i].send.unacked()
+    st.slots[i].send.reset()
+    st.slots[i].live = false
+    st.map.remove(id)
+    st.free.push(slot)
+    if st.by_peer(id) {
+        let dir = (id >> 1) & 1
+        st.remote_max[dir] += 1
+        st.pend_max_streams[dir] = true
+    }
+}
+
+fn Streams.queue_ctrl(mut st: Streams, slot: u32) {
+    let i = slot.to_u64()
+    if !st.slots[i].in_ctrlq {
+        st.slots[i].in_ctrlq = true
+        st.ctrlq.push(slot)
+    }
+}
+
+fn Streams.queue_send(mut st: Streams, slot: u32) {
+    let i = slot.to_u64()
+    if !st.slots[i].in_sendq {
+        st.slots[i].in_sendq = true
+        st.sendq.push(slot)
+    }
+}
+
+/// Counts `n` bytes as read from the connection, which moves its flow control window.
+fn Streams.consume(mut st: Streams, n: u64) {
+    st.data_read += n
+    if st.recv_window >= VARINT_MAX { return }
+    let next = st.data_read + st.recv_window
+    if next - st.local_max_data >= st.recv_window / 8 { st.pend_max_data = true }
+}
+
+/// Counts a stream's use of offsets up to `end` against the connection's flow control.
+fn Streams.account(mut st: Streams, slot: u32, end: u64, frame: u64) fails { Close } {
+    let i = slot.to_u64()
+    if end <= st.slots[i].high { return }
+    let delta = end - st.slots[i].high
+    if delta > st.local_max_data - st.data_recvd { fail Close { code: FLOW_CONTROL_ERROR, frame } }
+    st.data_recvd += delta
+    st.slots[i].high = end
+}
+
+/// Takes a STREAM frame. False when its bytes cannot be held: the packet is to count as lost.
+fn Streams.on_stream(mut st: Streams, mut pool: PagePool, mut events: Vec<Event>, id: u64, off: u64, d: [u8], fin: bool) -> bool fails { Close } {
+    let .Some(slot) = st.slot_for(id, FRAME_STREAM)? else { return true }
+    let i = slot.to_u64()
+    if !st.slots[i].has_recv { fail Close { code: STREAM_STATE_ERROR, frame: FRAME_STREAM } }
+    let end = off + d.len()
+    if end > st.slots[i].recv_max { fail Close { code: FLOW_CONTROL_ERROR, frame: FRAME_STREAM } }
+    let fin_at = st.slots[i].fin_at
+    if fin_at != NO_FIN {
+        if end > fin_at || (fin && end != fin_at) { fail Close { code: FINAL_SIZE_ERROR, frame: FRAME_STREAM } }
+    } else if fin && end < st.slots[i].high {
+        fail Close { code: FINAL_SIZE_ERROR, frame: FRAME_STREAM }
+    }
+    if st.slots[i].recv_done { return true }
+    let before = st.slots[i].high
+    st.account(slot, end, FRAME_STREAM)?
+    if fin { st.slots[i].fin_at = end }
+    if st.slots[i].recv_stopped {
+        st.consume(st.slots[i].high - before)
+        if st.slots[i].fin_at != NO_FIN {
+            st.slots[i].recv_done = true
+            st.settle(mut pool, slot)
+        }
+        return true
+    }
+    if d.len() > 0 && !st.slots[i].recv.insert(mut pool, off, d, st.max_ranges) { return false }
+    if !st.slots[i].notified {
+        let ended = st.slots[i].fin_at != NO_FIN && st.slots[i].recv.read == st.slots[i].fin_at
+        if ended || st.slots[i].recv.readable() > 0 {
+            st.slots[i].notified = true
+            events.push(.Readable { conn: st.conn, stream: id })
+        }
+    }
+    true
+}
+
+fn Streams.on_reset_stream(mut st: Streams, mut pool: PagePool, mut events: Vec<Event>, id: u64, code: u64, size: u64) fails { Close } {
+    let .Some(slot) = st.slot_for(id, FRAME_RESET_STREAM)? else { return }
+    let i = slot.to_u64()
+    if !st.slots[i].has_recv { fail Close { code: STREAM_STATE_ERROR, frame: FRAME_RESET_STREAM } }
+    let fin_at = st.slots[i].fin_at
+    if size < st.slots[i].high || (fin_at != NO_FIN && size != fin_at) {
+        fail Close { code: FINAL_SIZE_ERROR, frame: FRAME_RESET_STREAM }
+    }
+    if size > st.slots[i].recv_max { fail Close { code: FLOW_CONTROL_ERROR, frame: FRAME_RESET_STREAM } }
+    if st.slots[i].recv_done { return }
+    let before = st.slots[i].high
+    st.account(slot, size, FRAME_RESET_STREAM)?
+    st.slots[i].fin_at = size
+    // What was not read never will be: the connection's window moves past all of it.
+    if st.slots[i].recv_stopped {
+        st.consume(size - before)
+    } else {
+        st.consume(size - st.slots[i].recv.read)
+        events.push(.Reset { conn: st.conn, stream: id, code })
+    }
+    st.slots[i].recv.reset(mut pool)
+    st.slots[i].recv_reset = true
+    st.slots[i].recv_done = true
+    st.settle(mut pool, slot)
+}
+
+fn Streams.on_stop_sending(mut st: Streams, mut pool: PagePool, mut events: Vec<Event>, id: u64, code: u64) fails { Close } {
+    let .Some(slot) = st.slot_for(id, FRAME_STOP_SENDING)? else { return }
+    let i = slot.to_u64()
+    if !st.slots[i].has_send { fail Close { code: STREAM_STATE_ERROR, frame: FRAME_STOP_SENDING } }
+    if st.slots[i].reset || st.slots[i].send_done { return }
+    st.reset_slot(slot, code)
+    events.push(.Stopped { conn: st.conn, stream: id, code })
+}
+
+fn Streams.on_max_stream_data(mut st: Streams, mut events: Vec<Event>, id: u64, max: u64) fails { Close } {
+    let .Some(slot) = st.slot_for(id, FRAME_MAX_STREAM_DATA)? else { return }
+    let i = slot.to_u64()
+    if !st.slots[i].has_send { fail Close { code: STREAM_STATE_ERROR, frame: FRAME_MAX_STREAM_DATA } }
+    if max <= st.slots[i].send_max { return }
+    st.slots[i].send_max = max
+    st.wake(mut events, slot)
+}
+
+fn Streams.on_max_data(mut st: Streams, mut events: Vec<Event>, max: u64) {
+    if max <= st.peer_max_data { return }
+    st.peer_max_data = max
+    st.wake_all(mut events)
+}
+
+fn Streams.on_max_streams(mut st: Streams, bidi: bool, max: u64) {
+    let dir: u64 = if bidi { 0 } else { 1 }
+    if max > st.local_max[dir] { st.local_max[dir] = max }
+}
+
+/// A frame that names a stream to say its sender is blocked: only the stream's direction is
+/// checked.
+fn Streams.on_stream_data_blocked(mut st: Streams, id: u64) fails { Close } {
+    let .Some(slot) = st.slot_for(id, FRAME_STREAM_DATA_BLOCKED)? else { return }
+    if !st.slots[slot.to_u64()].has_recv { fail Close { code: STREAM_STATE_ERROR, frame: FRAME_STREAM_DATA_BLOCKED } }
+}
+
+/// How many bytes a write on the slot's stream takes now.
+fn Streams.room_of(st: Streams, slot: u32) -> u64 {
+    let i = slot.to_u64()
+    if !st.slots[i].live || !st.slots[i].has_send || st.slots[i].fin || st.slots[i].reset { return 0 }
+    let stream = sub_or_zero(st.slots[i].send_max, st.slots[i].send.end)
+    let conn = sub_or_zero(st.peer_max_data, st.data_written)
+    let window = sub_or_zero(st.send_window, st.unacked)
+    min_u64(stream, min_u64(conn, window))
+}
+
+/// Tells the application that a stream whose write was cut short takes bytes again.
+fn Streams.wake(mut st: Streams, mut events: Vec<Event>, slot: u32) {
+    let i = slot.to_u64()
+    if st.slots[i].wants_write && st.room_of(slot) > 0 {
+        st.slots[i].wants_write = false
+        events.push(.Writable { conn: st.conn, stream: st.slots[i].id })
+    }
+}
+
+fn Streams.wake_all(mut st: Streams, mut events: Vec<Event>) {
+    let n = st.waitq.len()
+    let kept: u64 = 0
+    for k in 0..n {
+        let slot = st.waitq[k]
+        st.wake(mut events, slot)
+        if st.slots[slot.to_u64()].live && st.slots[slot.to_u64()].wants_write {
+            st.waitq[kept] = slot
+            kept += 1
+        }
+    }
+    st.waitq.truncate(kept)
+}
+
+fn Streams.room(st: Streams, id: u64) -> u64 {
+    if st.map.get(id) is .Some(slot) { st.room_of(slot) } else { 0 }
+}
+
+fn Streams.write(mut st: Streams, id: u64, d: [u8]) -> u64 {
+    let .Some(slot) = st.map.get(id) else { return 0 }
+    let i = slot.to_u64()
+    let n = min_u64(d.len(), st.room_of(slot))
+    if n < d.len() && !st.slots[i].fin && !st.slots[i].reset && st.slots[i].has_send && !st.slots[i].wants_write {
+        st.slots[i].wants_write = true
+        st.waitq.push(slot)
+    }
+    if n == 0 { return 0 }
+    st.slots[i].send.write(d[0..n])
+    st.data_written += n
+    st.unacked += n
+    st.queue_send(slot)
+    n
+}
+
+fn Streams.finish(mut st: Streams, id: u64) {
+    let .Some(slot) = st.map.get(id) else { return }
+    let i = slot.to_u64()
+    if !st.slots[i].has_send || st.slots[i].fin || st.slots[i].reset { return }
+    st.slots[i].fin = true
+    st.queue_send(slot)
+}
+
+fn Streams.reset_slot(mut st: Streams, slot: u32, code: u64) {
+    let i = slot.to_u64()
+    if !st.slots[i].has_send || st.slots[i].reset || st.slots[i].send_done { return }
+    st.slots[i].reset = true
+    st.slots[i].reset_code = code
+    st.slots[i].reset_size = st.slots[i].send.sent
+    // Bytes that were never sent give their share of the connection's limit back.
+    st.data_written -= st.slots[i].send.end - st.slots[i].send.sent
+    st.unacked -= st.slots[i].send.unacked()
+    st.slots[i].send.reset()
+    st.slots[i].wants_write = false
+    st.slots[i].pend_reset = true
+    st.queue_ctrl(slot)
+}
+
+fn Streams.reset(mut st: Streams, id: u64, code: u64) {
+    if st.map.get(id) is .Some(slot) { st.reset_slot(slot, code) }
+}
+
+fn Streams.stop(mut st: Streams, mut pool: PagePool, id: u64, code: u64) {
+    let .Some(slot) = st.map.get(id) else { return }
+    let i = slot.to_u64()
+    if !st.slots[i].has_recv || st.slots[i].recv_stopped || st.slots[i].recv_done { return }
+    st.slots[i].recv_stopped = true
+    st.slots[i].stop_code = code
+    st.consume(st.slots[i].high - st.slots[i].recv.read)
+    st.slots[i].recv.reset(mut pool)
+    if st.slots[i].fin_at != NO_FIN {
+        st.slots[i].recv_done = true
+        st.settle(mut pool, slot)
+        return
+    }
+    st.slots[i].pend_stop = true
+    st.queue_ctrl(slot)
+}
+
+fn Streams.read(mut st: Streams, mut pool: PagePool, id: u64, mut out: std.bytes.Bytes, max: u64) -> Read {
+    let .Some(slot) = st.map.get(id) else { return Read { n: 0, end: false } }
+    let i = slot.to_u64()
+    if !st.slots[i].has_recv || st.slots[i].recv_done || st.slots[i].recv_stopped { return Read { n: 0, end: false } }
+    let n = st.slots[i].recv.take(mut pool, mut out, max)
+    let end = st.slots[i].fin_at != NO_FIN && st.slots[i].recv.read == st.slots[i].fin_at
+    if n > 0 {
+        st.consume(n)
+        let next = st.slots[i].recv.read + st.stream_window
+        if st.slots[i].fin_at == NO_FIN && next - st.slots[i].recv_max >= st.stream_window / 8 {
+            st.slots[i].pend_max = true
+            st.queue_ctrl(slot)
+        }
+    }
+    if end {
+        st.slots[i].recv_done = true
+        st.settle(mut pool, slot)
+    } else if n == 0 {
+        st.slots[i].notified = false
+    }
+    Read { n, end }
+}
+
+/// Opens the next stream of this side, when the peer's limit allows one more.
+fn Streams.open(mut st: Streams, bidi: bool) -> Option<u64> {
+    let dir: u64 = if bidi { 0 } else { 1 }
+    if st.local_next[dir] >= st.local_max[dir] { return .None }
+    let id = (st.local_next[dir] << 2) | (dir << 1) | (if st.client { 0 } else { 1 })
+    st.local_next[dir] += 1
+    let _ = st.create(id)
+    .Some(id)
+}
+
+/// Whether a packet of the application space has stream or flow control frames to carry.
+fn Streams.has_pending(st: Streams) -> bool {
+    st.send_head < st.sendq.len() || st.ctrlq.len() > 0 || st.pend_max_data || st.pend_max_streams[0] || st.pend_max_streams[1]
+}
+
+/// Appends the flow control and stream control frames that are due, while `out` stays within
+/// `max` bytes.
+fn Streams.put_control(mut st: Streams, mut out: std.bytes.Bytes, max: u64, mut recs: RecRing) {
+    if st.pend_max_data && out.len() + 9 <= max {
+        st.local_max_data = min_u64(st.data_read + st.recv_window, VARINT_MAX)
+        out.push_byte(FRAME_MAX_DATA.to_u8())
+        put_varint(mut out, st.local_max_data)
+        recs.push(Rec { kind: REC_MAX_DATA, fin: false, a: 0, b: 0, c: 0 })
+        st.pend_max_data = false
+    }
+    for dir in 0..2u64 {
+        if st.pend_max_streams[dir] && out.len() + 9 <= max {
+            out.push_byte(if dir == 0 { FRAME_MAX_STREAMS_BIDI.to_u8() } else { FRAME_MAX_STREAMS_UNI.to_u8() })
+            put_varint(mut out, st.remote_max[dir])
+            recs.push(Rec { kind: REC_MAX_STREAMS, fin: false, a: dir, b: 0, c: 0 })
+            st.pend_max_streams[dir] = false
+        }
+    }
+    while st.ctrlq.len() > 0 {
+        let slot = st.ctrlq[st.ctrlq.len() - 1]
+        let i = slot.to_u64()
+        let id = st.slots[i].id
+        if st.slots[i].live {
+            if st.slots[i].pend_reset {
+                if out.len() + 25 > max { break }
+                out.push_byte(FRAME_RESET_STREAM.to_u8())
+                put_varint(mut out, id)
+                put_varint(mut out, st.slots[i].reset_code)
+                put_varint(mut out, st.slots[i].reset_size)
+                recs.push(Rec { kind: REC_RESET_STREAM, fin: false, a: id, b: 0, c: 0 })
+                st.slots[i].pend_reset = false
+            }
+            if st.slots[i].pend_stop {
+                if out.len() + 17 > max { break }
+                out.push_byte(FRAME_STOP_SENDING.to_u8())
+                put_varint(mut out, id)
+                put_varint(mut out, st.slots[i].stop_code)
+                recs.push(Rec { kind: REC_STOP_SENDING, fin: false, a: id, b: 0, c: 0 })
+                st.slots[i].pend_stop = false
+            }
+            if st.slots[i].pend_max {
+                if out.len() + 17 > max { break }
+                st.slots[i].recv_max = st.slots[i].recv.read + st.stream_window
+                out.push_byte(FRAME_MAX_STREAM_DATA.to_u8())
+                put_varint(mut out, id)
+                put_varint(mut out, st.slots[i].recv_max)
+                recs.push(Rec { kind: REC_MAX_STREAM_DATA, fin: false, a: id, b: 0, c: 0 })
+                st.slots[i].pend_max = false
+            }
+        }
+        st.slots[i].in_ctrlq = false
+        let _ = st.ctrlq.pop() ?? 0
+    }
+}
+
+/// Appends STREAM frames, one stream after the other, while `out` stays within `max` bytes.
+fn Streams.put_data(mut st: Streams, mut out: std.bytes.Bytes, max: u64, mut recs: RecRing) {
+    while st.send_head < st.sendq.len() {
+        let slot = st.sendq[st.send_head]
+        let i = slot.to_u64()
+        let id = st.slots[i].id
+        let sendable = st.slots[i].live && !st.slots[i].reset && st.slots[i].in_sendq
+        let wants_fin = st.slots[i].fin && !st.slots[i].fin_sent
+        if !sendable || (!st.slots[i].send.has_pending() && !wants_fin) {
+            st.slots[i].in_sendq = false
+            st.send_head += 1
+            continue
+        }
+        // The frame's type, its id, an offset of up to eight bytes and a length of two.
+        let overhead = 1 + varint_len(id) + 8 + 2
+        if out.len() + overhead >= max { break }
+        let room = min_u64(max - out.len() - overhead, 16383)
+        let range = st.slots[i].send.next(room)
+        let start = if range is .Some(r) { r.start } else { st.slots[i].send.end }
+        let end = if range is .Some(r) { r.end } else { start }
+        let fin = wants_fin && end == st.slots[i].send.end && !st.slots[i].send.has_pending()
+        if end == start && !fin { break }
+        put_stream_header(mut out, id, start, end - start, fin)
+        if end > start { st.slots[i].send.copy_to(Range { start, end }, mut out) }
+        recs.push(Rec { kind: REC_STREAM, fin, a: id, b: start, c: end - start })
+        if fin { st.slots[i].fin_sent = true }
+        // The stream goes to the back of the queue while it has more.
+        st.send_head += 1
+        st.slots[i].in_sendq = false
+        if st.slots[i].send.has_pending() || (st.slots[i].fin && !st.slots[i].fin_sent) {
+            st.queue_send(slot)
+        }
+    }
+    if st.send_head == st.sendq.len() {
+        st.sendq.clear()
+        st.send_head = 0
+    } else if st.send_head >= 64 && st.send_head * 2 >= st.sendq.len() {
+        st.sendq.drop_front(st.send_head)
+        st.send_head = 0
+    }
+}
+
+/// The peer acknowledged a packet that carried `rec`.
+fn Streams.on_acked(mut st: Streams, mut pool: PagePool, mut events: Vec<Event>, rec: Rec) {
+    if rec.kind != REC_STREAM && rec.kind != REC_RESET_STREAM { return }
+    let .Some(slot) = st.map.get(rec.a) else { return }
+    let i = slot.to_u64()
+    if rec.kind == REC_RESET_STREAM {
+        if st.slots[i].reset {
+            st.slots[i].send_done = true
+            st.settle(mut pool, slot)
+        }
+        return
+    }
+    if st.slots[i].reset { return }
+    let freed = st.slots[i].send.ack(Range { start: rec.b, end: rec.b + rec.c })
+    st.unacked -= freed
+    if rec.fin { st.slots[i].fin_acked = true }
+    if st.slots[i].fin_acked && st.slots[i].send.base == st.slots[i].send.end {
+        st.slots[i].send_done = true
+        st.settle(mut pool, slot)
+    }
+    // Waiting writers go on once a good piece of the window is free again, so that they write
+    // more than one packet's worth at a time.
+    if freed > 0 && st.waitq.len() > 0 {
+        let low = min_u64(st.send_window / 4, 65536)
+        if st.unacked == 0 || st.send_window - st.unacked >= low { st.wake_all(mut events) }
+    }
+}
+
+/// A packet that carried `rec` was lost.
+fn Streams.on_lost(mut st: Streams, rec: Rec) {
+    if rec.kind == REC_MAX_DATA {
+        st.pend_max_data = true
+        return
+    }
+    if rec.kind == REC_MAX_STREAMS {
+        st.pend_max_streams[rec.a & 1] = true
+        return
+    }
+    let .Some(slot) = st.map.get(rec.a) else { return }
+    let i = slot.to_u64()
+    if rec.kind == REC_STREAM {
+        if st.slots[i].reset { return }
+        st.slots[i].send.retransmit(Range { start: rec.b, end: rec.b + rec.c })
+        if rec.fin && !st.slots[i].fin_acked { st.slots[i].fin_sent = false }
+        st.queue_send(slot)
+    } else if rec.kind == REC_RESET_STREAM {
+        if st.slots[i].reset && !st.slots[i].send_done {
+            st.slots[i].pend_reset = true
+            st.queue_ctrl(slot)
+        }
+    } else if rec.kind == REC_STOP_SENDING {
+        if st.slots[i].recv_stopped && !st.slots[i].recv_done {
+            st.slots[i].pend_stop = true
+            st.queue_ctrl(slot)
+        }
+    } else if rec.kind == REC_MAX_STREAM_DATA {
+        if st.slots[i].has_recv && !st.slots[i].recv_done && !st.slots[i].recv_stopped && st.slots[i].fin_at == NO_FIN {
+            st.slots[i].pend_max = true
+            st.queue_ctrl(slot)
+        }
+    }
+}

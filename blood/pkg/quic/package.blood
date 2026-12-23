@@ -1,5 +1,9 @@
-/// The QUIC v1 transport of a server (RFC 9000, 9001, 9002), sans-IO.
+/// The QUIC v1 transport of a server (RFC 9000, 9001, 9002), sans-IO. `.Fs` is what `tls13`
+/// declares for its dependency `tls`; nothing in this package opens a file.
 Package {
     name: "quic"
-    caps: []
+    caps: [.Fs]
+    deps: [
+        Dep { name: "tls13", caps: [.Fs] }
+    ]
 }
