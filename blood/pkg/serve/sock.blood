@@ -127,6 +127,10 @@ fn Sock.flush(mut s: Sock) needs { sys.Os } {
     if s.tx_at == s.tx.len() {
         s.tx.clear()
         s.tx_at = 0
+    } else if s.tx_at >= TX_SENT_MAX && s.tx_at * 2 >= s.tx.len() {
+        // A peer that reads slowly may never empty it, while more is put behind what is left.
+        s.tx.consume(s.tx_at)
+        s.tx_at = 0
     }
 }
 

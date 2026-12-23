@@ -11,6 +11,9 @@ const READ_SIZE: u64 = 16384
 const RELAY_SIZE: u64 = 65536
 /// A source is not read while its sink holds more unsent bytes than this.
 const HIGH_WATER: u64 = 262144
+/// Bytes at the front of an output buffer that were sent, past which they are dropped although
+/// more waits behind them.
+const TX_SENT_MAX: u64 = 65536
 /// Reads of one connection in one turn of the loop, so a fast peer does not starve the others.
 const TURN_READS: u64 = 8
 /// Connections one listener event takes before the other events of the turn get theirs.

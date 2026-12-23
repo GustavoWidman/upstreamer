@@ -1,0 +1,59 @@
+namespace serve
+
+// Peers that take their time: which wait counts against whom, and what it may cost in memory.
+
+/// Bytes the core holds for its only client's socket, sent ones that were not dropped included.
+priv fn World.held(w: World) -> u64 {
+    for x in w.k.rt.clients.items { if x is .Some(c) { return c.s.tx.len() } }
+    0
+}
+
+/// `n` bytes of text.
+priv fn text(n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _i in 0..n / 64 { out.push_str("sixty-four bytes of a body, the last of which ends the line....\n") }
+    out.into_str_lossy()
+}
+
+/// Sends what the peer's socket and the core's take of `s`, until neither takes more.
+priv fn World.stuff(mut w: World, mut p: Peer, s: str) -> u64 needs { sys.Os, std.sys.Clock } {
+    let at: u64 = 0
+    let still: u64 = 0
+    while still < 50 && at < s.len() {
+        let n = p.send(std.bytes.of_str(s)[at..])
+        at += n
+        still = if n == 0 { still + 1 } else { 0 }
+        w.step()
+    }
+    at
+}
+
+test "what a slow client has taken is not kept" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        // A body that ends with its connection is cut into chunks for the client.
+        let w = World.new("", "[{'proxy':'${url(o)}'}]")?
+        let c = w.client(GET)
+        let up = w.accepted(o)
+        assert w.until(mut up, "\r\n\r\n")
+        w.send(mut up, "HTTP/1.1 200 OK\r\n\r\n")
+        let block = text(65536)
+        let sent: u64 = 0
+        let took: u64 = 0
+        let most: u64 = 0
+        for _i in 0..400 {
+            sent += w.stuff(mut up, block)
+            // Never all of what waits.
+            if w.held() > 0 { c.read(32768) }
+            took += c.got.len()
+            c.got.clear()
+            most = std.num.max(most, w.held())
+        }
+        assert took > 4 << 20 && sent > took
+        assert most > HIGH_WATER && most < 4 * HIGH_WATER
+        for p in [c.fd, up.fd] { sys.close(p) }
+        assert w.until_quiet()
+        sys.close(o)
+        w.end()
+    }
+}
