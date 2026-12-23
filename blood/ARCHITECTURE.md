@@ -36,7 +36,7 @@ everywhere:
 | `pkg/limit` | rate-limit tables shared by the cores |
 | `pkg/upstream` | picking an origin, Maglev tables, health cells, passive and active checks |
 | `pkg/files` | the file catalog, conditionals, ranges, content types, precompressed files |
-| `pkg/encode` | streaming br, zstd and gzip, and when to use them |
+| `pkg/encode` | streaming zstd and gzip, and when to use them |
 | `pkg/observe` | metric counters and their exposition, access log lines and writers |
 | `pkg/h1` | HTTP/1.1 heads, framing and serialisation |
 | `pkg/huffman`, `pkg/h2` | the Huffman code of HPACK and QPACK; the HTTP/2 connection engine |
