@@ -1,0 +1,286 @@
+namespace quic
+
+/// The AEAD and hash a connection's packets are protected with (RFC 9001 section 5.3).
+@derive(Copy, Eq)
+pub enum Suite { Aes128Gcm, Aes256Gcm, ChaCha20Poly1305 }
+
+/// How long a traffic secret of the suite is: the output of its hash.
+pub fn Suite.secret_len(s: Suite) -> u64 {
+    if s == .Aes256Gcm { 48 } else { 32 }
+}
+
+fn Suite.key_len(s: Suite) -> u64 {
+    if s == .Aes128Gcm { 16 } else { 32 }
+}
+
+/// How many packets one key may protect (RFC 9001 section 6.6).
+fn Suite.confidentiality_limit(s: Suite) -> u64 {
+    if s == .ChaCha20Poly1305 { 1u64 << 62 } else { 1u64 << 23 }
+}
+
+/// How many packets may fail authentication before the connection must close.
+fn Suite.integrity_limit(s: Suite) -> u64 {
+    if s == .ChaCha20Poly1305 { 1u64 << 36 } else { 1u64 << 52 }
+}
+
+const TAG_LEN: u64 = 16
+/// The longest header a packet is sealed behind: a long header with two connection ids and an
+/// address validation token.
+const HEADER_MAX: u64 = 320
+
+/// HKDF-Expand-Label of TLS 1.3 (RFC 8446 section 7.1) with an empty context, under the hash
+/// of `suite`.
+fn expand_label(suite: Suite, secret: [u8], label: [u8], mut out: [u8]) {
+    let info: [u8; 48] = [0u8; 48]
+    let n = label.len()
+    if n > 32 { return }
+    info[1] = out.len().to_u8()
+    info[2] = (6 + n).to_u8()
+    let prefix: [u8; 6] = b"tls13 "
+    for i in 0..6u64 { info[3 + i] = prefix[i] }
+    for i in 0..n { info[9 + i] = label[i] }
+    let len = 10 + n
+    if suite == .Aes256Gcm {
+        try { std.crypto.hkdf_sha384_expand_into(secret, info[0..len], mut out)? } catch { _ => () }
+    } else {
+        try { std.crypto.hkdf_sha256_expand_into(secret, info[0..len], mut out)? } catch { _ => () }
+    }
+}
+
+/// The key that hides a packet's number and the low bits of its first byte.
+@derive(Copy)
+struct HpKey {
+    aes: AesBlock,
+    chacha: [u8; 32],
+    is_chacha: bool,
+}
+
+fn HpKey.blank() -> HpKey {
+    HpKey { aes: AesBlock { rk: [0u32; 60], rounds: 10 }, chacha: [0u8; 32], is_chacha: false }
+}
+
+/// The five mask bytes for a 16-byte sample of ciphertext (RFC 9001 section 5.4).
+fn HpKey.mask(k: HpKey, sample: [u8]) -> [u8; 5] {
+    let mask: [u8; 5] = [0u8; 5]
+    if k.is_chacha {
+        let nonce: [u8; 12] = [0u8; 12]
+        for i in 0..12u64 { nonce[i] = sample[4 + i] }
+        let block: [u8; 64] = [0u8; 64]
+        std.crypto.chacha20_block(k.chacha, std.bytes.load_u32_le(sample, 0), nonce, mut block)
+        for i in 0..5u64 { mask[i] = block[i] }
+    } else {
+        let block = k.aes.encrypt(sample)
+        for i in 0..5u64 { mask[i] = block[i] }
+    }
+    mask
+}
+
+/// Removes the header protection of the packet that starts at `start` in `d`, whose packet
+/// number starts at `pn_off` and which ends at `end`. Answers how long the packet number is,
+/// or `.None` when the packet is too short to hold a sample.
+fn HpKey.unmask(k: HpKey, mut d: [u8], start: u64, pn_off: u64, end: u64) -> Option<u64> {
+    if end > d.len() || pn_off < start || end < pn_off || end - pn_off < 20 { return .None }
+    let mask = k.mask(d[(pn_off + 4)..(pn_off + 20)])
+    let low: u8 = if d[start] & 0x80 != 0 { 0x0f } else { 0x1f }
+    d[start] = d[start] ^ (mask[0] & low)
+    let pn_len = (d[start] & 3).to_u64() + 1
+    for i in 0..pn_len {
+        d[pn_off + i] = d[pn_off + i] ^ mask[1 + i]
+    }
+    .Some(pn_len)
+}
+
+/// One direction's packet protection of one encryption level.
+struct Keys {
+    suite: Suite,
+    aes: std.crypto.AesGcmKey,
+    chacha: [u8; 32],
+    iv: [u8; 12],
+    hp: HpKey,
+    /// What the keys were derived from, which a key update derives the next secret from.
+    secret: [u8; 48],
+    live: bool,
+}
+
+fn blank_aes() -> std.crypto.AesGcmKey {
+    let zero: [u8; 16] = [0u8; 16]
+    loop {
+        try { break std.crypto.AesGcmKey.new(zero)? } catch { _ => () }
+    }
+}
+
+fn Keys.blank() -> Keys {
+    Keys {
+        suite: .Aes128Gcm, aes: blank_aes(), chacha: [0u8; 32], iv: [0u8; 12], hp: HpKey.blank(),
+        secret: [0u8; 48], live: false,
+    }
+}
+
+fn Keys.discard(mut k: Keys) {
+    k.aes.wipe()
+    k.chacha = [0u8; 32]
+    k.secret = [0u8; 48]
+    k.live = false
+}
+
+/// Derives the AEAD key and IV from the secret the keys hold.
+fn Keys.derive_aead(mut k: Keys) {
+    let n = k.suite.secret_len()
+    let key: [u8; 32] = [0u8; 32]
+    let key_len = k.suite.key_len()
+    expand_label(k.suite, k.secret[0..n], b"quic key", mut key[0..key_len])
+    expand_label(k.suite, k.secret[0..n], b"quic iv", mut k.iv)
+    if k.suite == .ChaCha20Poly1305 {
+        k.chacha = key
+    } else {
+        try { k.aes.init_in_place(key[0..key_len])? } catch { _ => () }
+    }
+}
+
+/// Sets the keys of a traffic secret, whose length must be that of the suite.
+fn Keys.set(mut k: Keys, suite: Suite, secret: [u8]) {
+    let n = suite.secret_len()
+    if secret.len() < n { return }
+    k.suite = suite
+    k.secret = [0u8; 48]
+    for i in 0..n { k.secret[i] = secret[i] }
+    k.derive_aead()
+    let hp: [u8; 32] = [0u8; 32]
+    let key_len = suite.key_len()
+    expand_label(suite, k.secret[0..n], b"quic hp", mut hp[0..key_len])
+    if suite == .ChaCha20Poly1305 {
+        k.hp = HpKey { aes: AesBlock { rk: [0u32; 60], rounds: 10 }, chacha: hp, is_chacha: true }
+    } else {
+        k.hp = HpKey { aes: AesBlock.new(hp[0..key_len]), chacha: [0u8; 32], is_chacha: false }
+    }
+    k.live = true
+}
+
+/// Sets the keys that follow `from` in a key update (RFC 9001 section 6.1): a new secret, AEAD
+/// key and IV, and the same header protection key.
+fn Keys.set_next(mut k: Keys, from: Keys) {
+    let n = from.suite.secret_len()
+    k.suite = from.suite
+    k.secret = [0u8; 48]
+    expand_label(from.suite, from.secret[0..n], b"quic ku", mut k.secret[0..n])
+    k.hp = from.hp
+    k.derive_aead()
+    k.live = from.live
+}
+
+fn Keys.nonce(k: Keys, pn: u64) -> [u8; 12] {
+    let nonce = k.iv
+    for i in 0..8u64 {
+        nonce[11 - i] = nonce[11 - i] ^ (pn >> (8 * i)).to_u8()
+    }
+    nonce
+}
+
+/// Seals `plain` behind the header that `out` ends with, then protects the header. The header
+/// starts at `start`, its packet number of `pn_len` bytes at `pn_off`, and `plain` with the
+/// packet number is at least four bytes long.
+fn Keys.seal(k: Keys, mut out: std.bytes.Bytes, start: u64, pn_off: u64, pn_len: u64, pn: u64, plain: [u8]) {
+    let body = pn_off + pn_len
+    let header_len = body - start
+    let aad: [u8; 320] = [0u8; 320]
+    let _ = std.slice.copy_bytes(mut aad[0..header_len], out.view_range(start, body))
+    let nonce = k.nonce(pn)
+    let end = body + plain.len() + TAG_LEN
+    out.resize(end, 0)
+    if k.suite == .ChaCha20Poly1305 {
+        try {
+            std.crypto.chacha20_poly1305_seal_into(k.chacha, nonce, aad[0..header_len], plain, mut out.slice_mut(body, end))?
+        } catch { _ => () }
+    } else {
+        try { k.aes.seal_into(nonce, aad[0..header_len], plain, mut out.slice_mut(body, end))? } catch { _ => () }
+    }
+    let mask = k.hp.mask(out.view_range(pn_off + 4, pn_off + 20))
+    let first = out.byte(start)
+    let low: u8 = if first & 0x80 != 0 { 0x0f } else { 0x1f }
+    out.set(start, first ^ (mask[0] & low))
+    for i in 0..pn_len {
+        out.set(pn_off + i, out.byte(pn_off + i) ^ mask[1 + i])
+    }
+}
+
+/// Opens the packet `d[start..end]`, whose header ends at `body`, and appends its payload to
+/// `out`. False when the packet does not authenticate.
+fn Keys.open(k: Keys, d: [u8], start: u64, body: u64, end: u64, pn: u64, mut out: std.bytes.Bytes) -> bool {
+    if !k.live || end > d.len() || body < start || end < body || end - body < TAG_LEN { return false }
+    let nonce = k.nonce(pn)
+    if k.suite == .ChaCha20Poly1305 {
+        try {
+            std.crypto.chacha20_poly1305_open(k.chacha, nonce, d[start..body], d[body..end], mut out)?
+            true
+        } catch { _ => false }
+    } else {
+        try {
+            k.aes.open(nonce, d[start..body], d[body..end], mut out)?
+            true
+        } catch { _ => false }
+    }
+}
+
+const INITIAL_SALT: [u8; 20] = [
+    0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17,
+    0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+]
+
+/// Sets the Initial keys of both directions from the destination connection id of the client's
+/// first packet (RFC 9001 section 5.2).
+fn initial_keys(dcid: [u8], mut client: Keys, mut server: Keys) {
+    let initial = std.crypto.hkdf_sha256_extract(INITIAL_SALT, dcid)
+    let secret: [u8; 32] = [0u8; 32]
+    expand_label(.Aes128Gcm, initial, b"client in", mut secret)
+    client.set(.Aes128Gcm, secret)
+    expand_label(.Aes128Gcm, initial, b"server in", mut secret)
+    server.set(.Aes128Gcm, secret)
+}
+
+const RETRY_KEY: [u8; 16] = [
+    0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e,
+]
+const RETRY_NONCE: [u8; 12] = [0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb]
+
+/// The integrity tag of a Retry packet (RFC 9001 section 5.8): `packet` is the Retry without
+/// its tag and `odcid` the destination connection id of the packet it answers. `scratch` is
+/// overwritten.
+fn retry_tag(odcid: [u8], packet: [u8], mut scratch: std.bytes.Bytes) -> [u8; 16] {
+    scratch.clear()
+    scratch.push_byte(odcid.len().to_u8())
+    scratch.push_bytes(odcid)
+    scratch.push_bytes(packet)
+    let aad_len = scratch.len()
+    let tag: [u8; 16] = [0u8; 16]
+    let empty: [u8; 0] = []
+    let sealed = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_seal(RETRY_KEY, RETRY_NONCE, scratch.view_range(0, aad_len), empty, mut sealed)? } catch { _ => () }
+    if sealed.len() == 16 {
+        for i in 0..16u64 { tag[i] = sealed.byte(i) }
+    }
+    tag
+}
+
+/// The packet number a truncated one of `bits` bits stands for, given the largest packet
+/// number received so far in its space (RFC 9000 section A.3).
+fn decode_pn(largest: Option<u64>, truncated: u64, bits: u64) -> u64 {
+    let expected = if largest is .Some(l) { l + 1 } else { 0 }
+    let win = 1u64 << bits
+    let hwin = win / 2
+    let mask = win - 1
+    let candidate = (expected & ~mask) | truncated
+    if expected >= hwin && candidate <= expected - hwin && candidate < (1u64 << 62) - win {
+        return candidate + win
+    }
+    if candidate > expected + hwin && candidate >= win {
+        return candidate - win
+    }
+    candidate
+}
+
+/// How many bytes a packet number takes on the wire so that the receiver decodes it, given the
+/// largest packet number the peer has acknowledged (RFC 9000 section 17.1).
+fn pn_len_for(pn: u64, largest_acked: Option<u64>) -> u64 {
+    let range = if largest_acked is .Some(a) { 2 * (pn - a) } else { 2 * (pn + 1) }
+    if range < 0x100 { 1 } else if range < 0x10000 { 2 } else if range < 0x1000000 { 3 } else { 4 }
+}

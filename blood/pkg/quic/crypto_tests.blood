@@ -1,0 +1,109 @@
+namespace quic
+
+test "AES encrypts the blocks of FIPS 197 appendix C" {
+    let plain = hex("00112233445566778899aabbccddeeff")
+    let k128 = AesBlock.new(hex("000102030405060708090a0b0c0d0e0f"))
+    assert hex_of(k128.encrypt(plain)) == "69c4e0d86a7b0430d8cdb78070b4c55a"
+    let k256 = AesBlock.new(hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+    assert hex_of(k256.encrypt(plain)) == "8ea2b7ca516745bfeafc49904b496089"
+}
+
+test "initial keys are those of RFC 9001 section A.1" {
+    let client = Keys.blank()
+    let server = Keys.blank()
+    initial_keys(hex("8394c8f03e515708"), mut client, mut server)
+    assert hex_of(client.secret[0..32]) == "c00cf151ca5be075ed0ebfb5c80323c42d6b7db67881289af4008f1f6c357aea"
+    assert hex_of(client.iv) == "fa044b2f42a3fd3b46fb255c"
+    assert hex_of(server.secret[0..32]) == "3c199828fd139efd216c155ad844cc81fb82fa8d7446fa7d78be803acdda951b"
+    assert hex_of(server.iv) == "0ac1493ca1905853b0bba03e"
+    // The header protection keys, by the masks of sections A.2 and A.3.
+    assert hex_of(client.hp.mask(hex("d1b1c98dd7689fb8ec11d242b123dc9b"))) == "437b9aec36"
+    assert hex_of(server.hp.mask(hex("2cd0991cd25b0aac406a5816b6394100"))) == "2ec0d8356a"
+}
+
+test "the client Initial of RFC 9001 section A.2 seals and opens" {
+    let client = Keys.blank()
+    let server = Keys.blank()
+    initial_keys(hex("8394c8f03e515708"), mut client, mut server)
+    let frames = rfc9001_client_frames()
+    frames.resize(1162, 0)
+    let out = hex("c300000001088394c8f03e5157080000449e00000002")
+    client.seal(mut out, 0, 18, 4, 2, frames)
+    let want = rfc9001_client_packet()
+    assert out.len() == 1200
+    assert hex_of(out) == hex_of(want)
+
+    let pn_len = client.hp.unmask(mut out.slice_mut(0, 1200), 0, 18, 1200)
+    assert pn_len == .Some(4)
+    assert out.byte(0) == 0xc3
+    let plain = std.bytes.Bytes.new()
+    assert client.open(out, 0, 22, 1200, 2, mut plain)
+    assert hex_of(plain) == hex_of(frames)
+    // One changed bit anywhere fails the tag.
+    out.set(700, out.byte(700) ^ 1)
+    plain.clear()
+    assert !client.open(out, 0, 22, 1200, 2, mut plain)
+    assert !server.open(want, 0, 22, 1200, 2, mut plain)
+}
+
+test "the server Initial of RFC 9001 section A.3 seals" {
+    let client = Keys.blank()
+    let server = Keys.blank()
+    initial_keys(hex("8394c8f03e515708"), mut client, mut server)
+    let out = hex("c1000000010008f067a5502a4262b50040750001")
+    server.seal(mut out, 0, 18, 2, 1, rfc9001_server_frames())
+    assert hex_of(out) == hex_of(rfc9001_server_packet())
+}
+
+test "the Retry of RFC 9001 section A.4 has its integrity tag" {
+    let scratch = std.bytes.Bytes.new()
+    let tag = retry_tag(hex("8394c8f03e515708"), hex("ff000000010008f067a5502a4262b5746f6b656e"), mut scratch)
+    assert hex_of(tag) == "04a265ba2eff4d829058fb3f0f2496ba"
+}
+
+test "the ChaCha20-Poly1305 short header packet of RFC 9001 section A.5 seals and opens" {
+    let keys = Keys.blank()
+    keys.set(.ChaCha20Poly1305, hex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b"))
+    assert hex_of(keys.chacha) == "c6d98ff3441c3fe1b2182094f69caa2ed4b716b65488960a7a984979fb23e1c8"
+    assert hex_of(keys.iv) == "e0459b3474bdd0e44a41c144"
+    assert hex_of(keys.hp.chacha) == "25a282b9e82f06f21f488917a4fc8f1b73573685608597d0efcb076b0ab7a7a4"
+    let out = hex("4200bff4")
+    keys.seal(mut out, 0, 1, 3, 654360564, hex("01"))
+    assert hex_of(out) == "4cfe4189655e5cd55c41f69080575d7999c25a5bfb"
+    assert keys.hp.unmask(mut out.slice_mut(0, 21), 0, 1, 21) == .Some(3)
+    assert hex_of(out.view_range(0, 4)) == "4200bff4"
+    assert decode_pn(.Some(654360563), 0x00bff4, 24) == 654360564
+    let plain = std.bytes.Bytes.new()
+    assert keys.open(out, 0, 4, 21, 654360564, mut plain)
+    assert hex_of(plain) == "01"
+    // The key update of the same secret.
+    let next = Keys.blank()
+    next.set_next(keys)
+    assert hex_of(next.secret[0..32]) == "1223504755036d556342ee9361d253421a826c9ecdf3c7148684b36b714881f9"
+}
+
+test "packet numbers decode as in RFC 9000 section A.3" {
+    assert decode_pn(.Some(0xa82f30ea), 0x9b32, 16) == 0xa82f9b32
+    assert decode_pn(.None, 0, 8) == 0
+    assert decode_pn(.Some(0), 1, 8) == 1
+    assert decode_pn(.Some(255), 0, 8) == 256
+    assert decode_pn(.Some(300), 0xff, 8) == 255
+    assert decode_pn(.Some((1u64 << 62) - 2), 0xff, 8) == (1u64 << 62) - 1
+    assert pn_len_for(0xac5c02, .Some(0xabe8b3)) == 2
+    assert pn_len_for(0xace8fe, .Some(0xabe8b3)) == 3
+    assert pn_len_for(0, .None) == 1
+}
+
+test "header protection refuses a packet too short for a sample" {
+    let keys = Keys.blank()
+    keys.set(.Aes128Gcm, hex("9ac312a7f877468ebe69422748ad00a15443f18203a07d6060f688f30f21632b"))
+    let d = std.bytes.Bytes.zeroed(64)
+    for end in 0..21u64 {
+        assert keys.hp.unmask(mut d.slice_mut(0, 64), 0, 1, end) == .None
+    }
+    assert keys.hp.unmask(mut d.slice_mut(0, 64), 0, 1, 65) == .None
+    assert keys.hp.unmask(mut d.slice_mut(0, 64), 0, 1, 21) is .Some(_)
+    let plain = std.bytes.Bytes.new()
+    assert !keys.open(d, 0, 4, 19, 0, mut plain)
+    assert !keys.open(d, 0, 4, 65, 0, mut plain)
+}
