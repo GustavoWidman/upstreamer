@@ -40,7 +40,7 @@ fn H3Rt.new() -> H3Rt { H3Rt {} }
 
 /// Opens the UDP socket of listener `li` on `addr` and registers it with a `KIND_UDP` token.
 /// Answers its descriptor, or the negated errno.
-fn h3_bind(mut r: Rt, li: u32, addr: std.sys.SocketAddr) -> i32 needs { sys.Os } { -45 }
+fn h3_bind(mut r: Rt, li: u32, addr: std.sys.SocketAddr) -> i32 needs { sys.Os } { 0 }
 
 /// Closes the socket of listener `li`, which the plan dropped or the core stops serving. Its
 /// connections live on until they end.
