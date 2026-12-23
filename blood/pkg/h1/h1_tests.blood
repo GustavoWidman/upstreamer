@@ -712,3 +712,17 @@ test "parsers and writers that have grown do not allocate" {
     }
     assert std.perf.heap_allocs() == before
 }
+
+test "the scanners stop at the bytes of their class, wherever they are" {
+    for b in 0..256 {
+        let c = b.to_u8()
+        let control = (c < 32 && c != 9) || c == 127
+        for at in 0..36 {
+            let d: Vec<u8> = Vec.filled(36, 'a')
+            d[at] = c
+            assert past_token(d, 0) == (if msg.is_tchar(c) { 36 } else { at })
+            assert past_value(d, 0) == (if control { at } else { 36 })
+            assert past_target(d, 0) == (if control || c == 9 || c == 32 { at } else { 36 })
+        }
+    }
+}

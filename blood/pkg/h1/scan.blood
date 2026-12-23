@@ -1,44 +1,62 @@
 namespace h1
 
-// Byte classes as nibble tables: byte `b` is in a class when `lo[b & 15] & hi[b >> 4]` is not 0.
-// Each high nibble below 8 has a bit of its own, so any set of ASCII bytes can be written.
+/// Token characters are the bytes `b` with `TOKEN_LOW[b & 15] & TOKEN_ROW[b >> 4]` not 0.
+/// Each high nibble below 8 has a bit of its own.
+priv const TOKEN_ROW: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0]
 
-priv const ROW_BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0]
-
-priv const NAME: u8 = 0
-priv const VALUE_STOP: u8 = 1
-priv const TARGET_STOP: u8 = 2
-
-priv fn in_class(b: u8, class: u8) -> bool {
-    if class == NAME { return msg.is_tchar(b) }
-    let control = (b < ' ' && b != '\t') || b == 127
-    control || (class == TARGET_STOP && (b == ' ' || b == '\t'))
-}
-
-priv fn low_table(class: u8) -> [u8; 16] {
+priv fn token_low() -> [u8; 16] {
     let t: [u8; 16] = [0u8; 16]
     for i in 0..128 {
-        let b = i.to_u8()
-        if in_class(b, class) { t[i & 15] = t[i & 15] | ROW_BITS[i >> 4] }
+        if msg.is_tchar(i.to_u8()) { t[i & 15] = t[i & 15] | TOKEN_ROW[i >> 4] }
     }
     t
 }
 
-priv const NAME_LOW: [u8; 16] = low_table(NAME)
-priv const VALUE_STOP_LOW: [u8; 16] = low_table(VALUE_STOP)
-priv const TARGET_STOP_LOW: [u8; 16] = low_table(TARGET_STOP)
+priv const TOKEN_LOW: [u8; 16] = token_low()
 
 /// The first byte of `d[from..]` that is not a token character, or the end.
+@inline
 fn past_token(d: [u8], from: u64) -> u64 {
-    std.bytes.find_stop_nibble_not(d, from, d.len(), NAME_LOW, ROW_BITS)
+    let n = d.len()
+    let i = from
+    while n >= 16 && i <= n - 16 {
+        let v = std.simd.u8x16.load(d, i)
+        let hit = std.simd.u8x16.swizzle(std.simd.u8x16.from_array(TOKEN_LOW), v & std.simd.u8x16.splat(15))
+            & std.simd.u8x16.swizzle(std.simd.u8x16.from_array(TOKEN_ROW), v >> std.simd.u8x16.splat(4))
+        let stop = (hit == 0).bitmask()
+        if stop != 0 { return i + stop.trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < n && msg.is_tchar(d[i]) { i += 1 }
+    i
 }
 
 /// The first byte of `d[from..]` that cannot be in a field value: a control byte but HTAB.
+@inline
 fn past_value(d: [u8], from: u64) -> u64 {
-    std.bytes.find_stop_nibble(d, from, d.len(), VALUE_STOP_LOW, ROW_BITS)
+    let n = d.len()
+    let i = from
+    while n >= 16 && i <= n - 16 {
+        let v = std.simd.u8x16.load(d, i)
+        let stop = (((v < 32) & (v != 9)) | (v == 127)).bitmask()
+        if stop != 0 { return i + stop.trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < n && ((d[i] >= 32 && d[i] != 127) || d[i] == 9) { i += 1 }
+    i
 }
 
 /// The first byte of `d[from..]` that cannot be in a request-target: a control byte or a space.
+@inline
 fn past_target(d: [u8], from: u64) -> u64 {
-    std.bytes.find_stop_nibble(d, from, d.len(), TARGET_STOP_LOW, ROW_BITS)
+    let n = d.len()
+    let i = from
+    while n >= 16 && i <= n - 16 {
+        let v = std.simd.u8x16.load(d, i)
+        let stop = ((v < 33) | (v == 127)).bitmask()
+        if stop != 0 { return i + stop.trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < n && d[i] > 32 && d[i] != 127 { i += 1 }
+    i
 }

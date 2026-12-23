@@ -124,7 +124,7 @@ priv fn Parser.advance(mut p: Parser, d: [u8], limits: Limits, request: bool, mu
                 i += 1
                 at = i
                 stage = .Gap
-                // The usual `: x`, without another turn.
+                // The usual `: x`, without a turn for the gap.
                 if n - i >= 2 && d[i] == ' ' && d[i + 1] > ' ' {
                     i += 1
                     at = i
@@ -147,6 +147,12 @@ priv fn Parser.advance(mut p: Parser, d: [u8], limits: Limits, request: bool, mu
                 fields.note(p.name, msg.Span.of(at, end))
                 i += 1
                 stage = .ValueLf
+                // The usual next line that is a field, without a turn for its line feed.
+                if n - i >= 2 && d[i] == '\n' && msg.is_tchar(d[i + 1]) {
+                    i += 1
+                    at = i
+                    stage = .Name
+                }
             }
             .ValueLf | .LineLf => {
                 if d[i] != '\n' { fail .Malformed }
