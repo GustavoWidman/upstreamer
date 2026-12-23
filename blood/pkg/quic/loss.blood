@@ -244,10 +244,14 @@ fn Conn.on_loss_timeout(mut c: Conn, mut env: Env, now: u64) {
         c.set_loss_timer(now)
         return
     }
-    let s = c.pto_space
-    if c.spaces[s].tx.live {
-        c.spaces[s].probes = 2
-        c.requeue_oldest(s)
+    // The peer may hold the keys of one handshake level only, so every level with packets out
+    // is probed, in one datagram where they fit (RFC 9002 section 6.2.4).
+    for s in 0..3u64 {
+        let wanted = s == c.pto_space || (s != SPACE_APP && c.spaces[s].eliciting_in_flight > 0)
+        if wanted && c.spaces[s].tx.live {
+            c.spaces[s].probes = 2
+            c.requeue_oldest(s)
+        }
     }
     if c.pto_count < 32 { c.pto_count += 1 }
     c.set_loss_timer(now)

@@ -31,6 +31,9 @@ struct Space {
     ack_now: bool,
     ack_deadline: u64,
     unacked_eliciting: u64,
+    /// The newest ack-eliciting packet that arrived.
+    largest_eliciting: u64,
+    any_eliciting: bool,
     /// Packets that arrived marked ECT(0), ECT(1) and CE.
     ecn: [u64; 3],
     /// The highest CE count the peer reported.
@@ -49,7 +52,7 @@ fn Space.new() -> Space {
         largest_acked: 0, any_acked: false, crypto_tx: SendBuf.new(), crypto_rx: RecvBuf.new(),
         recvd: Ranges.new(), recvd_floor: 0, largest_recvd: 0, any_recvd: false,
         largest_recvd_time: 0, ack_pending: false, ack_now: false, ack_deadline: NEVER,
-        unacked_eliciting: 0, ecn: [0u64, 0u64, 0u64], peer_ce: 0, loss_time: NEVER,
+        unacked_eliciting: 0, largest_eliciting: 0, any_eliciting: false, ecn: [0u64, 0u64, 0u64], peer_ce: 0, loss_time: NEVER,
         last_eliciting: 0, eliciting_in_flight: 0, probes: 0,
     }
 }
@@ -75,6 +78,10 @@ fn Space.received(mut sp: Space, pn: u64, now: u64, eliciting: bool, ecn: u8, de
     }
     if ecn == 2 { sp.ecn[0] += 1 } else if ecn == 1 { sp.ecn[1] += 1 } else if ecn == 3 { sp.ecn[2] += 1 }
     if !eliciting { return }
+    if !sp.any_eliciting || pn > sp.largest_eliciting {
+        sp.largest_eliciting = pn
+        sp.any_eliciting = true
+    }
     sp.ack_pending = true
     sp.unacked_eliciting += 1
     if immediate || !in_order || ecn == 3 || sp.unacked_eliciting >= 2 {
@@ -98,6 +105,12 @@ fn Space.write_ack(mut sp: Space, mut out: std.bytes.Bytes, now: u64, room: u64,
     sp.ack_deadline = NEVER
     sp.unacked_eliciting = 0
     true
+}
+
+/// Whether the peer has yet to show that it saw an acknowledgement of the newest ack-eliciting
+/// packet. The frame that said so may be lost, and nothing asks for another.
+fn Space.ack_unseen(sp: Space) -> bool {
+    sp.any_eliciting && sp.largest_eliciting >= sp.recvd_floor
 }
 
 /// The peer saw an ACK frame that went up to `largest`: those packets need no further mention.

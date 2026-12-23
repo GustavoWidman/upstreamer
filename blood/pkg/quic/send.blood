@@ -159,8 +159,13 @@ fn Conn.packet(mut c: Conn, mut env: Env, now: u64, mut out: std.bytes.Bytes, st
             put_close(mut env.payload, c.close_code, c.close_frame, c.close_app, c.close_reason.view_of())
         }
     } else {
+        // A packet that asks for an acknowledgement says again what arrived here, until the
+        // peer shows it knows: the one packet that said so may be lost.
+        let repeated = false
         if c.spaces[space].ack_pending {
             let _ = c.spaces[space].write_ack(mut env.payload, now, room, space == SPACE_APP)
+        } else if (data || probe) && c.spaces[space].ack_unseen() {
+            repeated = c.spaces[space].write_ack(mut env.payload, now, room, space == SPACE_APP)
         }
         let recs_from = c.spaces[space].recs.end()
         if data || probe {
@@ -181,12 +186,20 @@ fn Conn.packet(mut c: Conn, mut env: Env, now: u64, mut out: std.bytes.Bytes, st
             c.spaces[space].recs.push(Rec { kind: REC_PING, fin: false, a: 0, b: 0, c: 0 })
             eliciting = true
         }
+        if repeated && !eliciting {
+            env.payload.clear()
+            c.spaces[space].recs.pop_last()
+        }
     }
     if env.payload.len() == 0 {
         if !pad { return 0 }
         env.payload.push_byte(FRAME_PADDING.to_u8())
     }
-    if eliciting && probe { c.spaces[space].probes -= 1 }
+    if eliciting && probe {
+        c.spaces[space].probes -= 1
+        // The second probe carries what the first did, in case only one arrives.
+        if c.spaces[space].probes > 0 { c.requeue_oldest(space) }
+    }
     let full = pad || expand || (space == SPACE_INITIAL && (c.client || eliciting))
     let target: u64 = 0
     if full && last { target = min_u64(MIN_INITIAL_SIZE, limit) }

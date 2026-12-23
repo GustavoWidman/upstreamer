@@ -180,3 +180,40 @@ test "a flood of first packets leaves a bounded number of handshakes and answers
     assert s.server.connections() == 0 && s.server.env.cids.len() == 0 && s.server.initials.len() == 0
     assert s.server.env.pool.used == 0
 }
+
+test "a probe carries the server's whole first flight, whichever of its datagrams arrives" {
+    for lost in 1..3u64 {
+        let s = Sim.new(50 + lost, Net.clean())
+        let start = s.now
+        s.drop_server = lost
+        assert s.connect()
+        // The first probe timeout comes a second after the flight; the next, two seconds later.
+        assert s.now - start < 1500 * MS
+        s.start(1, 20000)
+        assert s.finish(5000 * MS)
+    }
+}
+
+test "an acknowledgement that was lost is said again by the next packet that asks for one" {
+    let s = Sim.new(19, Net.clean())
+    assert s.connect()
+    s.run(200 * MS)
+    s.deaf = true
+    // The client would not send its bytes again for a long while.
+    s.client.conns[0].pto_count = 4
+    s.start(1, 300)
+    s.run(6 * MS)
+    s.drop_server = 1
+    s.run(30 * MS)
+    assert s.drop_server == 0
+    assert s.client.conns[0].spaces[SPACE_APP].eliciting_in_flight > 0
+    assert s.client.conns[0].pto_count == 4
+
+    // Nothing more came from the client, and the server has something of its own to send.
+    s.lenient = true
+    let mine = s.server.open_uni(s.sconn) ?? 0
+    assert s.server.write(s.sconn, mine, b"hello") == 5
+    s.run(8 * MS)
+    assert s.client.conns[0].spaces[SPACE_APP].eliciting_in_flight == 0
+    assert s.client.conns[0].pto_count == 0
+}

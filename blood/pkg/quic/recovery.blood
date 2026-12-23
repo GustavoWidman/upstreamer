@@ -169,6 +169,11 @@ fn RecRing.push(mut r: RecRing, rec: Rec) {
     r.len += 1
 }
 
+/// Takes back the record that was added last.
+fn RecRing.pop_last(mut r: RecRing) {
+    if r.len > 0 { r.len -= 1 }
+}
+
 fn RecRing.end(r: RecRing) -> u64 {
     r.base + r.len
 }
