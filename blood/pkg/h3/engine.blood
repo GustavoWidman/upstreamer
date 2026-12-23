@@ -1,0 +1,626 @@
+/// The HTTP/3 connection state machine of a server (RFC 9114) on the streams of a QUIC connection,
+/// without IO.
+///
+/// The driver stands between the engine and QUIC. What QUIC says goes in (`readable`, `receive`,
+/// `peer_reset`, `peer_stopped`, `writable`), what the engine wants of QUIC comes out of `next_op`
+/// one small operation at a time, and what the client's frames ask of the driver comes back as
+/// `Event`s. The engine owns everything the protocol defines: this side's control and QPACK
+/// streams, the client's, the frames of the request streams, the errors, its own timers and the
+/// limits below. The rest of its face is that of `h2.Engine`.
+///
+/// A fault on a stream every request depends on is a connection error: the engine fails with it,
+/// the work of every stream is to be dropped, and `next_op` gives the `Close`.
+///
+/// No flag on a head says that it has no body: a DATA frame or the end of the stream does. A
+/// request is announced once either has arrived, so `Request.end` can be trusted.
+///
+/// Limits. A client can make this side work or buffer only within these bounds:
+///
+/// - Request streams in progress: what QUIC lets it open.
+/// - A field section: `Config.max_head` bytes on the wire, refused from the length its frame
+///   declares, and the same decoded, counted as section 4.2.2 does.
+/// - A request body buffered: `BODY_HIGH` per stream. No more is read from QUIC until the driver
+///   has taken some, so the client's flow control window closes.
+/// - Output buffered: `OUT_HIGH` per stream, and one response head.
+/// - A head not whole within the header timeout is answered 408, and so is a request of which
+///   neither body nor end follows within the keep-alive timeout. A stream whose client takes
+///   nothing of its output for the keep-alive timeout is reset.
+namespace h3
+
+/// Unread request body at which a stream is read no further.
+const BODY_HIGH: u64 = 65_536
+/// Unwritten output at which a stream has no room.
+const OUT_HIGH: u64 = 65_536
+/// The most one read asks for.
+const READ_MAX: u64 = 65_536
+/// Capacity that the buffers of field section decoding keep between sections.
+priv const SCRATCH_KEEP: u64 = 4096
+/// Capacity that a stream's buffers and head keep for the next stream.
+priv const STREAM_KEEP: u64 = 32_768
+/// Read bytes of a body buffer worth moving the rest for.
+priv const BODY_MOVE: u64 = 16_384
+
+/// Unidirectional stream types (RFC 9114 section 6.2, RFC 9204 section 4.2).
+const CONTROL_STREAM: u64 = 0x00
+const PUSH_STREAM: u64 = 0x01
+const QPACK_ENCODER_STREAM: u64 = 0x02
+const QPACK_DECODER_STREAM: u64 = 0x03
+
+@derive(Copy)
+pub struct Config {
+    /// Fields of a request, the pseudo-header fields aside.
+    max_fields: u32,
+    /// The largest field section, on the wire and decoded: SETTINGS_MAX_FIELD_SECTION_SIZE.
+    max_head: u64,
+    /// How long a request head, and the opening of this side's streams, may take.
+    header_timeout_ms: u64,
+    /// How long the body of a request may take to start, and a stream may take no output.
+    keep_alive_ms: u64,
+}
+
+/// A connection error. The `Op.Close` that says so is next.
+@derive(Copy, Eq)
+pub struct Fatal { code: Code }
+
+/// What the client's frames ask of the driver.
+@derive(Copy, Eq)
+pub enum Event {
+    /// A request, whose head `Engine.take_head` moves out. `end`: it has no body. `length`: its
+    /// declared content-length, which its DATA adds up to or the stream is reset. `refused`:
+    /// answer with this status without routing it; its head may be incomplete.
+    Request { stream: u64, end: bool, length: Option<u64>, refused: Option<u16> },
+    /// There is request body to read. `end`: the client has sent all of it.
+    Body { stream: u64, end: bool },
+    /// The stream is over: its work is to be dropped.
+    Reset { stream: u64 },
+    /// A stream that was told there is no room has some.
+    Room { stream: u64 },
+}
+
+/// What the engine asks of the QUIC connection.
+@derive(Copy, Eq)
+pub enum Op {
+    /// Open a unidirectional stream and pass what that gave to `Engine.opened`.
+    Open,
+    /// Read at most `max` bytes and pass them, if only none, to `Engine.receive`.
+    Read { stream: u64, max: u64 },
+    /// Write `Engine.output(e, stream)` and pass how much was taken to `Engine.wrote`.
+    Write { stream: u64 },
+    /// End this side of the stream.
+    Finish { stream: u64 },
+    /// Abandon this side of the stream (RESET_STREAM).
+    Reset { stream: u64, code: u64 },
+    /// Ask the client to send no more on the stream (STOP_SENDING).
+    Stop { stream: u64, code: u64 },
+    /// Close the connection.
+    Close { code: u64 },
+}
+
+/// An event not handed out yet. One for a stream that has ended is skipped then.
+@derive(Copy)
+enum Pending {
+    Request { stream: u64 },
+    Body { stream: u64 },
+    Reset { stream: u64 },
+    Room { stream: u64 },
+}
+
+/// How far the request on a stream has come.
+@derive(Copy, Eq)
+enum Phase {
+    /// Before the HEADERS frame that is its head.
+    Head,
+    /// Past its head: DATA frames, then maybe a HEADERS frame of trailers.
+    Body,
+    /// Past its trailers: nothing more but the end of the stream.
+    Trailers,
+}
+
+/// What to do with a frame of type `ty` here (RFC 9114 sections 4.1 and 7.2), judged before its
+/// length. `max_section` is the longest field section taken.
+fn Phase.judge(p: Phase, ty: u64, max_section: u64) -> Take fails { Code } {
+    match ty {
+        HEADERS => {
+            if p == .Trailers { fail Code.FrameUnexpected }
+            .Whole { max: max_section }
+        }
+        DATA => {
+            if p != .Body { fail Code.FrameUnexpected }
+            .Pieces
+        }
+        // Frames of the control stream, and a PUSH_PROMISE no client sends.
+        CANCEL_PUSH | SETTINGS | PUSH_PROMISE | GOAWAY | MAX_PUSH_ID => fail Code.FrameUnexpected,
+        _ => {
+            if is_reserved(ty) { fail Code.FrameUnexpected }
+            .Skip
+        }
+    }
+}
+
+@derive(Copy)
+struct State {
+    id: u64,
+    phase: Phase,
+    /// The client has ended or reset its side: there is nothing left to stop.
+    is_ended: bool,
+    /// Nothing more is read of the stream.
+    is_deaf: bool,
+    /// QUIC has more to read.
+    is_readable: bool,
+    is_read_queued: bool,
+    /// The declared content-length, and what is left of it.
+    length: Option<u64>,
+    remaining: Option<u64>,
+    refused: Option<u16>,
+    /// The request came without a body.
+    is_bodiless: bool,
+    /// The client has sent all of the request.
+    is_whole: bool,
+    /// A `Pending.Request` was queued, and the driver has been given it.
+    is_announced: bool,
+    is_told: bool,
+    /// A `Pending.Body` is queued.
+    is_body_pending: bool,
+    is_head_sent: bool,
+    /// What is left of the payload of the one DATA frame that carries a body of a length known
+    /// ahead (RFC 9114 section 7.2.1). `.None`: each piece gets a frame.
+    left: Option<u64>,
+    /// The driver has sent the end of the answer.
+    is_answered: bool,
+    is_write_queued: bool,
+    /// QUIC took less than it was given, and has not said that it takes more.
+    is_blocked: bool,
+    /// The driver waits for `Event.Room`.
+    is_waiting: bool,
+    /// When the request, or its body, is late.
+    due: Option<u64>,
+    /// Since when nothing of the output has been taken.
+    stalled_at: Option<u64>,
+}
+
+fn State.new(id: u64) -> State {
+    State {
+        id, phase: .Head, is_ended: false, is_deaf: false, is_readable: false,
+        is_read_queued: false, length: .None, remaining: .None, refused: .None,
+        is_bodiless: false, is_whole: false, is_announced: false, is_told: false,
+        is_body_pending: false, is_head_sent: false, left: .None, is_answered: false,
+        is_write_queued: false, is_blocked: false, is_waiting: false, due: .None,
+        stalled_at: .None,
+    }
+}
+
+/// A request stream. A slot is used for one after the other and keeps its buffers.
+struct Stream {
+    state: State,
+    reader: Reader,
+    head: msg.RequestHead,
+    /// Request body bytes the driver has not taken, from `body_at` on.
+    body: std.bytes.Bytes,
+    body_at: u64,
+    /// Frames for the client. The bytes before `out_at` are written.
+    out: std.bytes.Bytes,
+    out_at: u64,
+}
+
+fn Stream.new() -> Stream {
+    Stream {
+        state: State.new(0), reader: Reader.new(), head: msg.RequestHead.new(),
+        body: std.bytes.Bytes.new(), body_at: 0, out: std.bytes.Bytes.new(), out_at: 0,
+    }
+}
+
+@inline
+fn Stream.unread(s: Stream) -> u64 { s.body.len() - s.body_at }
+
+@inline
+fn Stream.unwritten(s: Stream) -> u64 { s.out.len() - s.out_at }
+
+fn Stream.drop_body(mut s: Stream) {
+    empty(mut s.body, STREAM_KEEP)
+    s.body_at = 0
+}
+
+/// Empties a buffer, and lets go of it when it has grown past `keep`.
+priv fn empty(mut b: std.bytes.Bytes, keep: u64) {
+    if b.cap() > keep { b = std.bytes.Bytes.new() } else { b.clear() }
+}
+
+/// A request stream in progress, and its place in `Engine.streams`.
+@derive(Copy)
+struct Open { id: u64, slot: u32 }
+
+/// Which streams of one kind the client has opened. Opening a stream opens the lower ones with it
+/// (RFC 9000 section 2.1), so those are owed until their first bytes come; QUIC's limit on open
+/// streams bounds how many.
+struct Ids {
+    /// The lowest id above every stream seen.
+    next: u64,
+    owed: Vec<u64>,
+}
+
+/// Whether the stream `id` is seen for the first time. It is not from then on.
+fn Ids.is_first(mut s: Ids, id: u64) -> bool {
+    if id >= s.next {
+        while s.next < id {
+            s.owed.push(s.next)
+            s.next += 4
+        }
+        s.next += 4
+        return true
+    }
+    for i in 0..s.owed.len() {
+        if s.owed[i] == id {
+            let last = s.owed.len() - 1
+            s.owed[i] = s.owed[last]
+            s.owed.truncate(last)
+            return true
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+enum Kind {
+    /// The stream's type is yet to come.
+    Unknown,
+    Control, Encoder, Decoder,
+}
+
+/// A unidirectional stream of the client's.
+@derive(Copy)
+struct Uni {
+    id: u64,
+    kind: Kind,
+    /// The first bytes of its type.
+    start: [u8; 8],
+    start_len: u64,
+    is_read_queued: bool,
+}
+
+/// A stream this side opened, and what is to be written on it: control, QPACK encoder, QPACK
+/// decoder. All three stay open for as long as the connection. Nothing is written on the QPACK
+/// streams past their types: no section refers to the dynamic table.
+struct Own {
+    id: Option<u64>,
+    out: std.bytes.Bytes,
+    out_at: u64,
+    is_blocked: bool,
+}
+
+fn Own.new(ty: u64) -> Own {
+    let out = std.bytes.Bytes.new()
+    put_varint(mut out, ty)
+    Own { id: .None, out, out_at: 0, is_blocked: false }
+}
+
+pub struct Engine {
+    /// The output of the stream that `begin_data` was called for, until `end_data`: the driver
+    /// appends to it.
+    out: std.bytes.Bytes,
+    /// The stream `begin_data` opened a frame on, where its payload starts, and the most it may
+    /// carry.
+    priv data_frame: Option<(u64, u64, u64)>,
+    priv cfg: Config,
+
+    priv streams: Vec<Stream>,
+    priv free: Vec<u32>,
+    /// Request streams in progress, ascending by id.
+    priv open: Vec<Open>,
+    priv requests: Ids,
+    priv unis: Vec<Uni>,
+    priv uni_ids: Ids,
+    /// This side's streams, in the order they are opened.
+    priv own: Vec<Own>,
+    priv own_open: u64,
+    /// QUIC had no stream to give; it is asked again in a later turn.
+    priv is_open_refused: bool,
+
+    priv events: Vec<Pending>,
+    priv events_at: u64,
+    /// Operations not handed out yet. One for a stream that has ended is skipped then.
+    priv ops: Vec<Op>,
+    priv ops_at: u64,
+
+    priv control: Control,
+    priv control_reader: Reader,
+    priv encoder: Instructions,
+    priv decoder: Instructions,
+    priv builder: pseudo.Builder,
+    /// Strings out of the Huffman code.
+    priv strings: std.bytes.Bytes,
+    /// The field section of a response while it is written.
+    priv section: std.bytes.Bytes,
+
+    /// Set by `go_away`: the first request stream that is not processed.
+    priv goaway: Option<u64>,
+    /// The connection has failed: nothing more is read or sent.
+    priv is_dead: bool,
+    priv now: u64,
+    priv started: u64,
+    /// Streams with a `due` or a `stalled_at`.
+    priv timed: u64,
+}
+
+/// A connection whose streams are yet to be opened: `next_op` asks for them.
+pub fn Engine.new(cfg: Config, now_ms: u64) -> Engine {
+    let settings = std.bytes.Bytes.new()
+    put_varint(mut settings, SETTINGS_MAX_FIELD_SECTION_SIZE)
+    put_varint(mut settings, cfg.max_head)
+    put_varint(mut settings, SETTINGS_RESERVED)
+    put_varint(mut settings, 0)
+    let control = Own.new(CONTROL_STREAM)
+    put_varint(mut control.out, SETTINGS)
+    put_varint(mut control.out, settings.len())
+    control.out.push_bytes(settings)
+    let own: Vec<Own> = []
+    own.push(move control)
+    own.push(Own.new(QPACK_ENCODER_STREAM))
+    own.push(Own.new(QPACK_DECODER_STREAM))
+    Engine {
+        out: std.bytes.Bytes.new(), data_frame: .None, cfg, streams: [], free: [], open: [],
+        requests: Ids { next: 0, owed: [] }, unis: [], uni_ids: Ids { next: 2, owed: [] }, own,
+        own_open: 0, is_open_refused: false, events: [], events_at: 0, ops: [], ops_at: 0,
+        control: Control.new(), control_reader: Reader.new(), encoder: Instructions.new(.Encoder),
+        decoder: Instructions.new(.Decoder), builder: pseudo.Builder.new(),
+        strings: std.bytes.Bytes.new(), section: std.bytes.Bytes.new(), goaway: .None,
+        is_dead: false, now: now_ms, started: now_ms, timed: 0,
+    }
+}
+
+/// The time of a turn, for the timers of what it does.
+pub fn Engine.set_now(mut e: Engine, now_ms: u64) {
+    e.now = now_ms
+    e.is_open_refused = false
+}
+
+/// No request stream is in progress. One is until the last byte of its answer is written.
+pub fn Engine.is_idle(e: Engine) -> bool { e.open.len() == 0 }
+
+/// Request streams in progress.
+pub fn Engine.in_progress(e: Engine) -> u64 { e.open.len() }
+
+/// The connection has nothing left to do: it failed, or it is leaving and no stream is in
+/// progress. After a failure `Op.Close` closes it. Otherwise the driver closes it with
+/// `Code.NoError` once the client has acknowledged what was written, which a close would drop.
+pub fn Engine.is_over(e: Engine) -> bool {
+    e.is_dead || (e.goaway is .Some(_) && e.open.len() == 0)
+}
+
+/// The connection failed.
+pub fn Engine.has_failed(e: Engine) -> bool { e.is_dead }
+
+/// The next thing the driver has to act on. It asks until there is none after each call that may
+/// make one: every call but those that only read.
+pub fn Engine.next_event(mut e: Engine) -> Option<Event> {
+    while e.events_at < e.events.len() {
+        let pending = e.events[e.events_at]
+        e.events_at += 1
+        match pending {
+            .Reset(stream) => return .Some(.Reset { stream }),
+            .Request(stream) => {
+                let .Some(i) = e.slot_of(stream) else { continue }
+                e.streams[i].state.is_told = true
+                let s = e.streams[i].state
+                return .Some(.Request { stream, end: s.is_bodiless, length: s.length, refused: s.refused })
+            }
+            .Body(stream) => {
+                let .Some(i) = e.slot_of(stream) else { continue }
+                e.streams[i].state.is_body_pending = false
+                if e.streams[i].state.is_answered { continue }
+                return .Some(.Body { stream, end: e.streams[i].state.is_whole })
+            }
+            .Room(stream) => {
+                let .Some(i) = e.live(stream) else { continue }
+                return .Some(.Room { stream })
+            }
+        }
+    }
+    e.events.clear()
+    e.events_at = 0
+    .None
+}
+
+/// The next operation for QUIC. The driver asks until there is none, at the end of every turn that
+/// called the engine.
+pub fn Engine.next_op(mut e: Engine) -> Option<Op> {
+    if e.own_open < e.own.len() && !e.is_open_refused && !e.is_dead { return .Some(.Open) }
+    while e.ops_at < e.ops.len() {
+        let op = e.ops[e.ops_at]
+        e.ops_at += 1
+        match op {
+            .Read { stream, .. } => {
+                if e.read_size(stream) is .Some(max) { return .Some(.Read { stream, max }) }
+            }
+            .Write(stream) => {
+                if e.slot_of(stream) is .Some(i) { e.streams[i].state.is_write_queued = false }
+                if e.output(stream).len() > 0 { return .Some(op) }
+            }
+            _ => return .Some(op),
+        }
+    }
+    e.ops.clear()
+    e.ops_at = 0
+    .None
+}
+
+/// Moves the head of a request out by exchanging it with `head`, whose buffers serve a later
+/// request.
+pub fn Engine.take_head(mut e: Engine, stream: u64, mut head: msg.RequestHead) {
+    if e.slot_of(stream) is .Some(i) { std.mem.swap(mut e.streams[i].head, mut head) }
+}
+
+/// The place of a request stream in progress.
+fn Engine.slot_of(e: Engine, stream: u64) -> Option<u64> {
+    let i = e.position(stream)
+    if i < e.open.len() && e.open[i].id == stream { .Some(e.open[i].slot.to_u64()) } else { .None }
+}
+
+/// Where `stream` is, or belongs, in `open`.
+priv fn Engine.position(e: Engine, stream: u64) -> u64 {
+    let from: u64 = 0
+    let to = e.open.len()
+    while from < to {
+        let mid = (from + to) / 2
+        if e.open[mid].id < stream { from = mid + 1 } else { to = mid }
+    }
+    from
+}
+
+/// The place of a stream whose answer the driver still owes.
+fn Engine.live(e: Engine, stream: u64) -> Option<u64> {
+    let .Some(i) = e.slot_of(stream) else { return .None }
+    let s = e.streams[i].state
+    if s.is_told && !s.is_answered { .Some(i) } else { .None }
+}
+
+/// Takes a slot for the request stream `id`.
+fn Engine.start(mut e: Engine, id: u64) {
+    let slot = e.free.pop() catch {
+        _ => {
+            e.streams.push(Stream.new())
+            (e.streams.len() - 1).to_u32()
+        }
+    }
+    let i = slot.to_u64()
+    e.streams[i].state = State.new(id)
+    let at = e.position(id)
+    e.open.push(Open { id, slot })
+    // Streams start in the order of their ids but for packets that overtake each other.
+    let to = e.open.len() - 1
+    while to > at {
+        e.open[to] = e.open[to - 1]
+        to -= 1
+    }
+    e.open[at] = Open { id, slot }
+    e.time(i, .Some(e.now + e.cfg.header_timeout_ms), .None)
+}
+
+/// Sets both timers of a stream.
+fn Engine.time(mut e: Engine, i: u64, due: Option<u64>, stalled_at: Option<u64>) {
+    let was = e.streams[i].state.due is .Some(_) || e.streams[i].state.stalled_at is .Some(_)
+    let is = due is .Some(_) || stalled_at is .Some(_)
+    e.streams[i].state.due = due
+    e.streams[i].state.stalled_at = stalled_at
+    if is && !was { e.timed += 1 }
+    if was && !is { e.timed -= 1 }
+}
+
+/// Reads no more of a stream. The client is told with `code`, unless it has ended its side.
+fn Engine.stop(mut e: Engine, i: u64, code: Code) {
+    if e.streams[i].state.is_deaf { return }
+    e.streams[i].state.is_deaf = true
+    if !e.streams[i].state.is_ended { e.ops.push(.Stop { stream: e.streams[i].state.id, code: code.value() }) }
+    e.streams[i].reader.clear()
+}
+
+/// Ends a stream: its slot is free. `tell`: the driver learns of it, if it knew of the stream and
+/// had not sent the whole answer.
+fn Engine.close(mut e: Engine, i: u64, tell: bool) {
+    let id = e.streams[i].state.id
+    if tell && e.streams[i].state.is_told && !e.streams[i].state.is_answered { e.events.push(.Reset { stream: id }) }
+    e.time(i, .None, .None)
+    e.streams[i].reader.clear()
+    e.streams[i].drop_body()
+    empty(mut e.streams[i].out, STREAM_KEEP)
+    e.streams[i].out_at = 0
+    if e.streams[i].head.fields.buf.cap() > STREAM_KEEP { e.streams[i].head = msg.RequestHead.new() }
+    let at = e.position(id)
+    let last = e.open.len() - 1
+    for k in at..last { e.open[k] = e.open[k + 1] }
+    e.open.truncate(last)
+    e.free.push(i.to_u32())
+}
+
+/// Ends both directions of a stream: the client is asked to stop with `stop`, and the answer is
+/// reset with `code`.
+fn Engine.give_up(mut e: Engine, i: u64, stop: Code, code: Code, tell: bool) {
+    e.stop(i, stop)
+    e.ops.push(.Reset { stream: e.streams[i].state.id, code: code.value() })
+    e.close(i, tell)
+}
+
+/// Ends the connection for a connection error (RFC 9114 section 8).
+fn Engine.fail_with(mut e: Engine, code: Code) {
+    e.is_dead = true
+    e.events.clear()
+    e.events_at = 0
+    e.ops.clear()
+    e.ops_at = 0
+    e.open.clear()
+    e.unis.clear()
+    e.timed = 0
+    e.ops.push(.Close { code: code.value() })
+}
+
+/// Starts a graceful shutdown: tells the client that no request stream past the ones seen will be
+/// processed (GOAWAY, RFC 9114 section 5.2), so it retries those elsewhere. The frame waits for
+/// the control stream's flow control credit, and nothing waits for the frame: a client that gives
+/// none holds back the GOAWAY alone.
+pub fn Engine.go_away(mut e: Engine, now_ms: u64) {
+    e.set_now(now_ms)
+    if e.is_dead || e.goaway is .Some(_) { return }
+    let id = e.requests.next
+    e.goaway = .Some(id)
+    let at: u64 = 0
+    put_varint(mut e.own[at].out, GOAWAY)
+    put_varint(mut e.own[at].out, if id < 0x40 { 1 } else if id < 0x4000 { 2 } else if id < 0x4000_0000 { 4 } else { 8 })
+    put_varint(mut e.own[at].out, id)
+    if e.own[at].id is .Some(stream) && !e.own[at].is_blocked { e.ops.push(.Write { stream }) }
+}
+
+/// When the connection next has to act if nothing arrives.
+pub fn Engine.deadline(e: Engine) -> Option<u64> {
+    if e.is_dead { return .None }
+    let at = 0xffff_ffff_ffff_ffffu64
+    if e.own_open < e.own.len() { at = e.started + e.cfg.header_timeout_ms }
+    if e.timed > 0 {
+        for o in e.open {
+            let s = e.streams[o.slot.to_u64()].state
+            if s.due is .Some(t) { at = min(at, t) }
+            if s.stalled_at is .Some(t) { at = min(at, t + e.cfg.keep_alive_ms) }
+        }
+    }
+    if at == 0xffff_ffff_ffff_ffffu64 { .None } else { .Some(at) }
+}
+
+/// Acts on the deadlines that have passed. Events and operations may follow.
+pub fn Engine.expire(mut e: Engine, now_ms: u64) {
+    e.set_now(now_ms)
+    if e.is_dead { return }
+    if e.own_open < e.own.len() && now_ms >= e.started + e.cfg.header_timeout_ms {
+        return e.fail_with(.NoError)
+    }
+    if e.timed == 0 { return }
+    let at: u64 = 0
+    while at < e.open.len() {
+        let i = e.open[at].slot.to_u64()
+        at += 1
+        let s = e.streams[i].state
+        if s.stalled_at is .Some(t) && now_ms >= t + e.cfg.keep_alive_ms {
+            e.give_up(i, .NoError, .InternalError, true)
+            at -= 1
+        } else if s.due is .Some(t) && now_ms >= t {
+            // HTTP/3 lets the answer come before the request is complete (RFC 9114 section 4.1),
+            // so a late request ends its stream and not the connection.
+            e.refuse(i, 408)
+        }
+    }
+}
+
+/// Lets go of buffers a burst left behind. For a connection that has been quiet for a while: a
+/// busy one would allocate them again.
+pub fn Engine.trim(mut e: Engine) {
+    for slot in e.free { e.streams[slot.to_u64()] = Stream.new() }
+    if e.data_frame is .None { e.out = std.bytes.Bytes.new() }
+    if e.events.len() == 0 { e.events = [] }
+    if e.ops.len() == 0 { e.ops = [] }
+    e.strings = std.bytes.Bytes.new()
+    e.section = std.bytes.Bytes.new()
+    e.builder.trim(0)
+}
+
+/// Lets go of what decoding a large section grew.
+fn Engine.trim_scratch(mut e: Engine) {
+    e.builder.trim(SCRATCH_KEEP)
+    empty(mut e.strings, SCRATCH_KEEP)
+}

@@ -1,0 +1,264 @@
+namespace h3
+
+/// The type and the length of a DATA frame whose length is filled in later, as an integer of four
+/// bytes.
+priv const DATA_HEAD: u64 = 5
+
+/// The answer to `Op.Open`: the stream, or `.None` when the client's limit allows none for now.
+pub fn Engine.opened(mut e: Engine, stream: Option<u64>) {
+    let .Some(id) = stream else {
+        e.is_open_refused = true
+        return
+    }
+    if e.own_open == e.own.len() || e.is_dead { return }
+    e.own[e.own_open].id = .Some(id)
+    e.own_open += 1
+    e.ops.push(.Write { stream: id })
+}
+
+priv fn Engine.own_of(e: Engine, stream: u64) -> Option<u64> {
+    for k in 0..e.own_open {
+        if e.own[k].id == .Some(stream) { return .Some(k) }
+    }
+    .None
+}
+
+/// The bytes for the client on `stream` that are not written yet.
+pub fn Engine.output(e: Engine, stream: u64) -> [u8] from { e } {
+    if e.slot_of(stream) is .Some(i) {
+        return e.streams[i].out.view_range(e.streams[i].out_at, e.streams[i].out.len())
+    }
+    if e.own_of(stream) is .Some(k) {
+        return e.own[k].out.view_range(e.own[k].out_at, e.own[k].out.len())
+    }
+    b""
+}
+
+/// Notes that QUIC took the first `n` bytes of the output of `stream`. When it was not all of it,
+/// the rest waits for `writable`.
+pub fn Engine.wrote(mut e: Engine, stream: u64, n: u64) {
+    let .Some(i) = e.slot_of(stream) else {
+        if e.own_of(stream) is .Some(k) {
+            e.own[k].out_at += min(n, e.own[k].out.len() - e.own[k].out_at)
+            e.own[k].is_blocked = e.own[k].out_at < e.own[k].out.len()
+        }
+        return
+    }
+    let took = min(n, e.streams[i].unwritten())
+    e.streams[i].out_at += took
+    let left = e.streams[i].unwritten()
+    if left == 0 {
+        e.streams[i].out.clear()
+        e.streams[i].out_at = 0
+    }
+    let s = e.streams[i].state
+    e.streams[i].state.is_blocked = left > 0
+    if left > 0 {
+        if took > 0 || s.stalled_at is .None { e.time(i, s.due, .Some(e.now)) }
+    } else if s.stalled_at is .Some(_) { e.time(i, s.due, .None) }
+    if left == 0 && s.is_answered { return e.conclude(i) }
+    if s.is_waiting && left <= OUT_HIGH / 2 {
+        e.streams[i].state.is_waiting = false
+        e.events.push(.Room { stream })
+    }
+}
+
+/// QUIC takes more on a stream than it did.
+pub fn Engine.writable(mut e: Engine, stream: u64) {
+    if e.slot_of(stream) is .Some(i) {
+        e.streams[i].state.is_blocked = false
+        e.want_write(i)
+    } else if e.own_of(stream) is .Some(k) {
+        e.own[k].is_blocked = false
+        e.ops.push(.Write { stream })
+    }
+}
+
+/// Asks for a write of what a stream has to send, unless QUIC takes none.
+fn Engine.want_write(mut e: Engine, i: u64) {
+    let s = e.streams[i].state
+    if s.is_blocked || s.is_write_queued || e.streams[i].unwritten() == 0 { return }
+    e.streams[i].state.is_write_queued = true
+    e.ops.push(.Write { stream: s.id })
+}
+
+/// Writes a head's fields but those for one hop, Content-Length, which the stream's framing
+/// replaces, and with `has_date` the head's own Date, which the caller sends instead. Answers
+/// their size.
+priv fn put_fields(mut out: std.bytes.Bytes, fields: msg.Fields, has_date: bool) -> u64 {
+    let size: u64 = 0
+    for f in fields.table {
+        if !f.live || f.tag == .ContentLength || (has_date && f.tag == .Date) || f.tag.hop_by_hop() { continue }
+        size += put_field(mut out, f.name.get(fields.buf), f.value.get(fields.buf))
+    }
+    size
+}
+
+/// Appends the section just written to the output of a stream as a HEADERS frame. `size` is what
+/// it counts against the client's SETTINGS_MAX_FIELD_SECTION_SIZE: one past that is not sent, and
+/// the answer is false.
+priv fn Engine.send_section(mut e: Engine, i: u64, size: u64) -> bool {
+    if size > e.control.max_field_section { return false }
+    put_varint(mut e.streams[i].out, HEADERS)
+    put_varint(mut e.streams[i].out, e.section.len())
+    e.streams[i].out.push_bytes(e.section)
+    true
+}
+
+/// Queues an interim response: a HEADERS frame ahead of the final one (RFC 9114 section 4.1). One
+/// larger than the client takes is left out.
+pub fn Engine.send_interim(mut e: Engine, stream: u64, head: msg.ResponseHead) {
+    let .Some(i) = e.live(stream) else { return }
+    if e.streams[i].state.is_head_sent { return }
+    e.section.clear()
+    let size = put_status(mut e.section, head.status)
+    size += put_fields(mut e.section, head.fields, false)
+    if e.send_section(i, size) { e.want_write(i) }
+}
+
+/// Queues the response head: status, the head's end-to-end fields, then `length` as content-length
+/// and `date` (an IMF-fixdate), each when given. A head's own Content-Length is never sent (the
+/// body's length is `length`), nor is its Date when `date` replaces it. Without `end`, a body of
+/// `length` bytes follows as one DATA frame, whose header goes with the head; a body that turns
+/// out longer or shorter resets the stream. So does a head larger than the client takes.
+pub fn Engine.send_head(mut e: Engine, stream: u64, head: msg.ResponseHead, length: Option<u64>, date: Option<[u8]>, end: bool) {
+    let .Some(i) = e.live(stream) else { return }
+    if e.streams[i].state.is_head_sent { return }
+    let own_date = date ?? b""
+    let has_date = own_date.len() > 0
+    e.section.clear()
+    let size = put_status(mut e.section, head.status)
+    size += put_fields(mut e.section, head.fields, has_date)
+    if length is .Some(n) {
+        let digits = [0u8; 20]
+        let at = put_decimal(mut digits, n)
+        size += put_field(mut e.section, "content-length", digits[at..20])
+    }
+    if has_date { size += put_field(mut e.section, "date", own_date) }
+    if !e.send_section(i, size) { return e.give_up(i, .NoError, .InternalError, true) }
+    e.streams[i].state.is_head_sent = true
+    if end { return e.finish(i) }
+    if length is .Some(n) {
+        e.streams[i].state.left = .Some(n)
+        if n > 0 {
+            put_varint(mut e.streams[i].out, DATA)
+            put_varint(mut e.streams[i].out, n)
+        }
+    }
+    e.want_write(i)
+}
+
+/// Writes `n` at the end of `digits` and answers where it starts.
+priv fn put_decimal(mut digits: [u8; 20], n: u64) -> u64 {
+    let at: u64 = 20
+    let left = n
+    while at == 20 || left > 0 {
+        at -= 1
+        digits[at] = '0' + (left % 10).to_u8()
+        left = left / 10
+    }
+    at
+}
+
+/// The body bytes the stream takes at this moment. After 0 for a stream in progress, `Event.Room`
+/// follows once there is some.
+pub fn Engine.room(mut e: Engine, stream: u64) -> u64 {
+    if e.live(stream) is .Some(i) { e.room_at(i) } else { 0 }
+}
+
+priv fn Engine.room_at(mut e: Engine, i: u64) -> u64 {
+    let unwritten = e.streams[i].unwritten()
+    if unwritten < OUT_HIGH { return OUT_HIGH - unwritten }
+    e.streams[i].state.is_waiting = true
+    0
+}
+
+/// Queues as much of `d` as there is room for and answers how much that was. `end`: the response
+/// is complete with it. After less than all of it, `Event.Room` follows once there is room again,
+/// and the response is not ended. A stream that is over takes everything and sends nothing.
+pub fn Engine.send_body(mut e: Engine, stream: u64, d: [u8], end: bool) -> u64 {
+    let .Some(i) = e.live(stream) else { return d.len() }
+    let left = e.streams[i].state.left
+    if !e.streams[i].state.is_head_sent || (left is .Some(l) && d.len() > l) {
+        e.give_up(i, .NoError, .InternalError, true)
+        return d.len()
+    }
+    if d.len() > 0 {
+        let n = min(e.room_at(i), d.len())
+        if n > 0 {
+            if left is .Some(l) { e.streams[i].state.left = .Some(l - n) }
+            else {
+                put_varint(mut e.streams[i].out, DATA)
+                put_varint(mut e.streams[i].out, n)
+            }
+            e.streams[i].out.push_bytes(d[0..n])
+            e.want_write(i)
+        }
+        if n < d.len() {
+            e.streams[i].state.is_waiting = true
+            return n
+        }
+    }
+    if end { e.finish(i) }
+    d.len()
+}
+
+/// Opens a DATA frame for the driver to append its payload to `out` itself, and answers how much
+/// it may append; 0, as `room`, when there is none, and then no frame is open. `end_data` closes
+/// the frame, before any other call but `reset`.
+pub fn Engine.begin_data(mut e: Engine, stream: u64) -> u64 {
+    let .Some(i) = e.live(stream) else { return 0 }
+    if !e.streams[i].state.is_head_sent { return 0 }
+    let n = e.room_at(i)
+    let left = e.streams[i].state.left
+    if left is .Some(l) { n = min(n, l) }
+    if n == 0 { return 0 }
+    e.out.clear()
+    std.mem.swap(mut e.out, mut e.streams[i].out)
+    e.out.reserve(DATA_HEAD + n)
+    if left is .None {
+        e.out.push_byte(DATA.to_u8())
+        e.out.push_u32_be(0)
+    }
+    e.data_frame = .Some((stream, e.out.len(), n))
+    n
+}
+
+/// Closes the frame that `begin_data` opened over what was appended since; with nothing appended
+/// there is no frame. `end`: the response is complete.
+pub fn Engine.end_data(mut e: Engine, stream: u64, end: bool) {
+    let .Some(frame) = e.data_frame else { return }
+    e.data_frame = .None
+    let (opened, start, most) = frame
+    let .Some(i) = e.live(stream) else { return }
+    if opened != stream { return }
+    let n = e.out.len() - start
+    std.mem.swap(mut e.out, mut e.streams[i].out)
+    // The client cannot be sent the rest in order once more was appended than allowed.
+    if n > most { return e.give_up(i, .NoError, .InternalError, true) }
+    if e.streams[i].state.left is .Some(l) { e.streams[i].state.left = .Some(l - n) }
+    else if n == 0 { e.streams[i].out.truncate(start - DATA_HEAD) }
+    else { e.streams[i].out.put_u32_be(start - 4, n.to_u32() | 0x8000_0000) }
+    if end { e.finish(i) } else { e.want_write(i) }
+}
+
+/// Resets a stream whose answer cannot be completed.
+pub fn Engine.reset(mut e: Engine, stream: u64, code: Code) {
+    if e.live(stream) is .Some(i) { e.give_up(i, .NoError, code, false) }
+}
+
+/// The answer of a stream is complete. The stream ends once it is written. A client that is still
+/// sending the request is asked to stop (RFC 9114 section 4.1).
+priv fn Engine.finish(mut e: Engine, i: u64) {
+    if (e.streams[i].state.left ?? 0) > 0 { return e.give_up(i, .NoError, .InternalError, true) }
+    e.streams[i].state.is_answered = true
+    e.stop(i, .NoError)
+    e.streams[i].drop_body()
+    if e.streams[i].unwritten() == 0 { e.conclude(i) } else { e.want_write(i) }
+}
+
+/// Ends a stream whose answer is written.
+priv fn Engine.conclude(mut e: Engine, i: u64) {
+    e.ops.push(.Finish { stream: e.streams[i].state.id })
+    e.close(i, false)
+}

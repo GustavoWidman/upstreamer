@@ -1,0 +1,377 @@
+namespace h3
+
+/// QUIC has something to read on `stream`: bytes, or the end. A stream not seen before starts
+/// here.
+pub fn Engine.readable(mut e: Engine, stream: u64) {
+    if e.is_dead { return }
+    e.meet(stream)
+    if stream & 2 == 0 {
+        if e.slot_of(stream) is .Some(i) {
+            e.streams[i].state.is_readable = true
+            e.want_read(i)
+        }
+    } else if e.uni_of(stream) is .Some(k) { e.want_uni(k) }
+}
+
+/// Starts what this side keeps of a stream of the client's when it is seen for the first time.
+priv fn Engine.meet(mut e: Engine, stream: u64) {
+    if stream & 1 != 0 { return }
+    if stream & 2 != 0 {
+        if e.uni_ids.is_first(stream) {
+            e.unis.push(Uni { id: stream, kind: .Unknown, start: [0u8; 8], start_len: 0, is_read_queued: false })
+        }
+        return
+    }
+    if !e.requests.is_first(stream) { return }
+    if e.goaway is .Some(limit) && stream >= limit {
+        // It is not processed, so the client may retry it on a new connection (RFC 9114 sections
+        // 4.1.1 and 5.2).
+        let code = Code.RequestRejected.value()
+        e.ops.push(.Stop { stream, code })
+        e.ops.push(.Reset { stream, code })
+        return
+    }
+    e.start(stream)
+}
+
+priv fn Engine.uni_of(e: Engine, stream: u64) -> Option<u64> {
+    for k in 0..e.unis.len() {
+        if e.unis[k].id == stream { return .Some(k) }
+    }
+    .None
+}
+
+priv fn Engine.want_uni(mut e: Engine, k: u64) {
+    if e.unis[k].is_read_queued { return }
+    e.unis[k].is_read_queued = true
+    e.ops.push(.Read { stream: e.unis[k].id, max: READ_MAX })
+}
+
+/// Asks for a read of a request stream that has more and room for it.
+fn Engine.want_read(mut e: Engine, i: u64) {
+    let s = e.streams[i].state
+    if !s.is_readable || s.is_read_queued || s.is_deaf || e.streams[i].unread() >= BODY_HIGH { return }
+    e.streams[i].state.is_read_queued = true
+    e.ops.push(.Read { stream: s.id, max: READ_MAX })
+}
+
+/// How much the read that was queued for a stream is to take; `.None` when it is not to be read
+/// any more.
+fn Engine.read_size(mut e: Engine, stream: u64) -> Option<u64> {
+    if stream & 2 != 0 {
+        let .Some(k) = e.uni_of(stream) else { return .None }
+        e.unis[k].is_read_queued = false
+        return .Some(READ_MAX)
+    }
+    let .Some(i) = e.slot_of(stream) else { return .None }
+    e.streams[i].state.is_read_queued = false
+    let unread = e.streams[i].unread()
+    if e.streams[i].state.is_deaf || unread >= BODY_HIGH { return .None }
+    .Some(min(READ_MAX, BODY_HIGH - unread))
+}
+
+/// Takes the next bytes of a stream, in the order they were sent; `end`: they are its last. No
+/// bytes and no end say that QUIC has nothing more for now, and `readable` has to come again. All
+/// of `d` is used. After a failure the driver drops the work of every stream.
+pub fn Engine.receive(mut e: Engine, stream: u64, d: [u8], end: bool, now_ms: u64) fails { Fatal } {
+    e.set_now(now_ms)
+    if e.is_dead { return }
+    e.meet(stream)
+    if stream & 2 != 0 {
+        if e.uni_of(stream) is .Some(k) {
+            e.take_uni(k, d, end) catch { code => return e.broken(code)? }
+        }
+    } else if e.slot_of(stream) is .Some(i) {
+        if !e.streams[i].state.is_deaf {
+            e.take_request(i, d, end) catch { code => return e.broken(code)? }
+        }
+    }
+}
+
+/// The client abandoned its side of a stream (RESET_STREAM).
+pub fn Engine.peer_reset(mut e: Engine, stream: u64) fails { Fatal } {
+    if e.is_dead { return }
+    e.meet(stream)
+    if stream & 2 != 0 {
+        let .Some(k) = e.uni_of(stream) else { return }
+        // A stream that is reset before its type is none to hold to anything.
+        if e.unis[k].kind != .Unknown { return e.broken(.ClosedCriticalStream)? }
+        e.drop_uni(k)
+        return
+    }
+    let .Some(i) = e.slot_of(stream) else { return }
+    // Nothing more was wanted of it: the answer goes on.
+    if e.streams[i].state.is_deaf { return }
+    e.streams[i].state.is_ended = true
+    e.give_up(i, .NoError, .RequestIncomplete, true)
+}
+
+/// The client takes no more of a stream (STOP_SENDING), which QUIC has reset for it.
+pub fn Engine.peer_stopped(mut e: Engine, stream: u64) {
+    if e.is_dead { return }
+    e.meet(stream)
+    if e.slot_of(stream) is .Some(i) {
+        e.stop(i, .NoError)
+        e.close(i, true)
+    }
+}
+
+priv fn Engine.broken(mut e: Engine, code: Code) fails { Fatal } {
+    e.fail_with(code)
+    fail Fatal { code }
+}
+
+priv fn Engine.drop_uni(mut e: Engine, k: u64) {
+    let last = e.unis.len() - 1
+    e.unis[k] = e.unis[last]
+    e.unis.truncate(last)
+}
+
+/// One unidirectional stream of the client's, by the type it starts with (RFC 9114 section 6.2).
+/// A critical stream stays open for as long as the connection.
+priv fn Engine.take_uni(mut e: Engine, k: u64, d: [u8], end: bool) fails { Code } {
+    let at: u64 = 0
+    if e.unis[k].kind == .Unknown {
+        let ty: Option<u64> = .None
+        while at < d.len() && ty is .None {
+            let u = e.unis[k]
+            // A type takes eight bytes at most.
+            u.start[u.start_len] = d[at]
+            u.start_len += 1
+            at += 1
+            e.unis[k] = u
+            let from: u64 = 0
+            ty = take_varint(u.start[0..u.start_len], mut from)
+        }
+        let .Some(kind) = ty else {
+            // A stream that ends before its type is none to hold to anything.
+            if end { e.drop_uni(k) } else if d.len() > 0 { e.want_uni(k) }
+            return
+        }
+        match kind {
+            CONTROL_STREAM => e.claim(k, .Control)?,
+            QPACK_ENCODER_STREAM => e.claim(k, .Encoder)?,
+            QPACK_DECODER_STREAM => e.claim(k, .Decoder)?,
+            // Only a server opens a push stream (section 6.2.2).
+            PUSH_STREAM => fail Code.StreamCreationError,
+            // A type this side does not know: its reading is aborted, and the connection goes on
+            // (section 6.2.3).
+            _ => {
+                if !end { e.ops.push(.Stop { stream: e.unis[k].id, code: Code.StreamCreationError.value() }) }
+                e.drop_uni(k)
+                return
+            }
+        }
+    }
+    match e.unis[k].kind {
+        .Control => e.take_control(d[at..d.len()], end)?,
+        .Encoder => if !e.encoder.take(d[at..d.len()]) { fail Code.QpackEncoderStreamError },
+        .Decoder => if !e.decoder.take(d[at..d.len()]) { fail Code.QpackDecoderStreamError },
+        .Unknown => {}
+    }
+    if end { fail Code.ClosedCriticalStream }
+    if d.len() > 0 { e.want_uni(k) }
+}
+
+/// Gives a stream the role of its type, of which a connection has one.
+priv fn Engine.claim(mut e: Engine, k: u64, kind: Kind) fails { Code } {
+    for u in e.unis {
+        if u.kind == kind { fail Code.StreamCreationError }
+    }
+    e.unis[k].kind = kind
+}
+
+priv fn Engine.take_control(mut e: Engine, d: [u8], end: bool) fails { Code } {
+    let at: u64 = 0
+    while true {
+        match e.control_reader.step(d, mut at) {
+            .More => break,
+            .Begins(ty) => e.control_reader.judged(e.control.judge(ty)?),
+            .Whole { ty, from, to } => e.control.take_frame(ty, d[from..to])?,
+            .Held(ty) => {
+                e.control.take_frame(ty, e.control_reader.held)?
+                e.control_reader.release()
+            }
+            .TooLong(_) => fail Code.ExcessiveLoad,
+            // No frame of the control stream is taken in pieces.
+            .Piece { .. } => fail Code.InternalError,
+        }
+    }
+    if end && !e.control_reader.is_between_frames() { fail Code.FrameError }
+}
+
+/// The next bytes of a request stream.
+priv fn Engine.take_request(mut e: Engine, i: u64, d: [u8], end: bool) fails { Code } {
+    e.streams[i].state.is_ended = end
+    e.streams[i].state.is_readable = d.len() > 0 && !end
+    let at: u64 = 0
+    while true {
+        match e.streams[i].reader.step(d, mut at) {
+            .More => break,
+            .Begins(ty) => {
+                let take = e.streams[i].state.phase.judge(ty, e.cfg.max_head)?
+                e.streams[i].reader.judged(take)
+            }
+            .Whole { from, to, .. } => {
+                if !e.take_section(i, d[from..to])? { return }
+            }
+            .Held(_) => {
+                let held = std.mem.take(mut e.streams[i].reader.held)
+                let goes_on = e.take_section(i, held)?
+                e.streams[i].reader.held = move held
+                e.streams[i].reader.release()
+                if !goes_on { return }
+            }
+            .Piece { from, to } => {
+                if !e.take_data(i, d[from..to]) { return }
+            }
+            .TooLong(_) => {
+                // A head answered from the length of its frame alone, or trailers larger than any
+                // field section taken.
+                if e.streams[i].state.phase == .Head { return e.refuse(i, 431) }
+                return e.give_up(i, .MessageError, .MessageError, true)
+            }
+        }
+    }
+    if end { return e.end_request(i)? }
+    e.want_read(i)
+}
+
+/// Takes a field section: the head, or the trailers. Answers whether the stream goes on.
+priv fn Engine.take_section(mut e: Engine, i: u64, section: [u8]) -> bool fails { Code } {
+    if e.streams[i].state.phase == .Body {
+        // Trailers are checked and dropped: an HTTP/1.1 origin is sent none.
+        let ok = are_trailers(section, e.cfg.max_head, mut e.strings) catch { _ => fail Code.QpackDecompressionFailed }
+        e.trim_scratch()
+        e.streams[i].state.phase = .Trailers
+        if !ok { e.give_up(i, .MessageError, .MessageError, true) }
+        return ok
+    }
+    let limits = pseudo.Limits { fields: e.cfg.max_fields, size: e.cfg.max_head }
+    let verdict = decode_head(section, limits, mut e.strings, mut e.builder, mut e.streams[i].head) catch {
+        _ => fail Code.QpackDecompressionFailed
+    }
+    e.trim_scratch()
+    e.streams[i].state.phase = .Body
+    match verdict {
+        .Run(length) => {
+            e.streams[i].state.length = length
+            e.streams[i].state.remaining = length
+            e.time(i, .Some(e.now + e.cfg.keep_alive_ms), .None)
+            true
+        }
+        .Respond(status) => {
+            e.refuse(i, status)
+            false
+        }
+        .Malformed => {
+            e.give_up(i, .MessageError, .MessageError, true)
+            false
+        }
+    }
+}
+
+/// Fills `head` from a field section and judges it.
+fn decode_head(section: [u8], limits: pseudo.Limits, mut strings: std.bytes.Bytes, mut builder: pseudo.Builder, mut head: msg.RequestHead) -> pseudo.Verdict fails { Undecodable } {
+    builder.begin(mut head, .H3, limits)
+    decode_section(section, mut strings) { name, value => builder.field(mut head, name, value) }?
+    builder.finish(mut head)
+}
+
+/// Whether a trailer section is one a request may end with: fields as valid as a head's, none of
+/// them a pseudo-header field, within the size of a field section (RFC 9114 sections 4.1.2, 4.2
+/// and 4.3).
+fn are_trailers(section: [u8], max: u64, mut strings: std.bytes.Bytes) -> bool fails { Undecodable } {
+    let size: u64 = 0
+    let ok = true
+    decode_section(section, mut strings) { name, value =>
+        size += name.len() + value.len() + FIELD_OVERHEAD
+        ok = ok && size <= max && pseudo.is_trailer(.H3, name, value)
+    }?
+    ok
+}
+
+/// Takes bytes of the request's body. Answers whether the stream goes on.
+priv fn Engine.take_data(mut e: Engine, i: u64, d: [u8]) -> bool {
+    if e.streams[i].state.remaining is .Some(left) {
+        // A body of another length than declared is malformed (RFC 9114 section 4.1.2), so an
+        // origin that was promised `n` bytes never gets more or fewer.
+        if d.len() > left {
+            e.give_up(i, .MessageError, .MessageError, true)
+            return false
+        }
+        e.streams[i].state.remaining = .Some(left - d.len())
+    }
+    let from = e.streams[i].body_at
+    if from >= BODY_MOVE && from >= e.streams[i].body.len() / 2 {
+        // No more is moved than was read since the last time.
+        e.streams[i].body.consume(from)
+        e.streams[i].body_at = 0
+    }
+    e.streams[i].body.push_bytes(d)
+    if !e.streams[i].state.is_announced { e.announce(i) }
+    e.announce_body(i)
+    true
+}
+
+/// The end of a request stream.
+priv fn Engine.end_request(mut e: Engine, i: u64) fails { Code } {
+    // A stream that ends inside a frame (RFC 9114 section 7.1).
+    if !e.streams[i].reader.is_between_frames() { fail Code.FrameError }
+    let s = e.streams[i].state
+    // Short of a request (section 4.1.1), or of the length it declared.
+    if s.phase == .Head { return e.give_up(i, .NoError, .RequestIncomplete, true) }
+    if (s.remaining ?? 0) > 0 { return e.give_up(i, .MessageError, .MessageError, true) }
+    e.stop(i, .NoError)
+    e.streams[i].state.is_whole = true
+    if s.is_announced { return e.announce_body(i) }
+    e.streams[i].state.is_bodiless = true
+    e.announce(i)
+}
+
+/// Has the driver told of the request.
+priv fn Engine.announce(mut e: Engine, i: u64) {
+    e.time(i, .None, .None)
+    e.streams[i].state.is_announced = true
+    e.events.push(.Request { stream: e.streams[i].state.id })
+}
+
+/// Has the driver told that there is request body, or its end, to read.
+priv fn Engine.announce_body(mut e: Engine, i: u64) {
+    if e.streams[i].state.is_body_pending { return }
+    e.streams[i].state.is_body_pending = true
+    e.events.push(.Body { stream: e.streams[i].state.id })
+}
+
+/// Has the request answered with `status` without being routed. Nothing more is read of it, and
+/// what is held of its head goes: a client that gives the stream no credit holds the answer back
+/// for as long as it keeps the connection.
+fn Engine.refuse(mut e: Engine, i: u64, status: u16) {
+    e.stop(i, .NoError)
+    e.streams[i].state.refused = .Some(status)
+    e.streams[i].state.length = .None
+    e.streams[i].state.is_bodiless = true
+    e.announce(i)
+}
+
+/// Moves up to `max` bytes of the request body to the end of `out` and answers how many. The
+/// stream is read again once half of what it may buffer is free.
+pub fn Engine.read_body(mut e: Engine, stream: u64, mut out: std.bytes.Bytes, max: u64) -> u64 {
+    let .Some(i) = e.live(stream) else { return 0 }
+    let from = e.streams[i].body_at
+    let n = min(max, e.streams[i].unread())
+    if n == 0 { return 0 }
+    out.push_bytes(e.streams[i].body.view_range(from, from + n))
+    if from + n == e.streams[i].body.len() {
+        e.streams[i].body.clear()
+        e.streams[i].body_at = 0
+    } else { e.streams[i].body_at = from + n }
+    if e.streams[i].unread() <= BODY_HIGH / 2 { e.want_read(i) }
+    n
+}
+
+/// Whether the client has sent all of the request body and the driver has read it.
+pub fn Engine.is_body_read(e: Engine, stream: u64) -> bool {
+    let .Some(i) = e.live(stream) else { return true }
+    e.streams[i].state.is_whole && e.streams[i].unread() == 0
+}
