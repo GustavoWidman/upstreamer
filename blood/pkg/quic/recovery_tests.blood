@@ -1,0 +1,169 @@
+namespace quic
+
+test "the round-trip estimate follows RFC 9002 section 5" {
+    let r = Rtt.new()
+    assert r.smoothed == INITIAL_RTT && r.var == INITIAL_RTT / 2 && !r.sampled
+    assert r.pto_base() == INITIAL_RTT + 2 * INITIAL_RTT
+
+    r.update(5 * MS, 100 * MS)
+    assert r.sampled && r.min == 100 * MS && r.smoothed == 100 * MS && r.var == 50 * MS
+
+    // The peer's delay is taken off a sample that stays above the lowest one seen.
+    r.update(20 * MS, 140 * MS)
+    assert r.latest == 140 * MS && r.min == 100 * MS
+    assert r.var == (3 * 50 * MS + 20 * MS) / 4
+    assert r.smoothed == (7 * 100 * MS + 120 * MS) / 8
+
+    // And is not taken off one that would fall below it.
+    let before = r
+    r.update(30 * MS, 110 * MS)
+    assert r.smoothed == (7 * before.smoothed + 110 * MS) / 8
+
+    r.update(0, 90 * MS)
+    assert r.min == 90 * MS
+    assert r.pto_base() == r.smoothed + 4 * r.var
+    assert r.loss_delay() == r.smoothed + r.smoothed / 8
+
+    // A path with no measurable delay still waits for the clock's grain.
+    let fast = Rtt.new()
+    fast.update(0, 1000)
+    fast.update(0, 1000)
+    assert fast.loss_delay() == TIMER_GRANULARITY
+    assert fast.pto_base() == fast.smoothed + TIMER_GRANULARITY
+}
+
+test "the rings of sent packets and their records keep every entry through growth and wrapping" (seed: u64) {
+    let rng = Rng.new(key32(seed.to_u8()))
+    let sent = SentRing.new()
+    let recs = RecRing.new()
+    let next: u64 = 0
+    let rec_next: u64 = 0
+    for _ in 0..4000u64 {
+        let grow = sent.len < 3 || rng.u64() % 100 < 52
+        if grow {
+            let n = rng.u64() % 4
+            for _ in 0..n {
+                recs.push(Rec { kind: REC_STREAM, fin: false, a: rec_next, b: rec_next * 3, c: 1 })
+                rec_next += 1
+            }
+            sent.push(Sent {
+                time: next * 7, size: next + 1, recs_end: rec_next, ack_eliciting: true,
+                in_flight: true, gone: false, mtu_probe: false,
+            })
+            next += 1
+        } else {
+            let end = sent.v[sent.index(sent.base)].recs_end
+            sent.pop()
+            recs.drop_to(end)
+        }
+        assert sent.end() == next && recs.end() == rec_next
+        let pn = sent.base + rng.u64() % sent.len
+        let s = sent.v[sent.index(pn)]
+        assert s.time == pn * 7 && s.size == pn + 1 && !s.gone
+        if recs.len > 0 {
+            let abs = recs.base + rng.u64() % recs.len
+            let r = recs.at(abs)
+            assert r.a == abs && r.b == abs * 3
+        }
+    }
+    // The records left are those of the packets left.
+    let first = if sent.base == 0 { 0 } else { recs.base }
+    assert recs.base <= sent.v[sent.index(sent.base)].recs_end && first <= rec_next
+}
+
+test "CUBIC starts slowly, cuts its window on a loss and once for one round of losses" {
+    let c = Cubic.new(1200)
+    assert c.window == INITIAL_WINDOW
+
+    // Slow start: the window grows by what is acknowledged.
+    for i in 0..10u64 { c.on_ack(100 * MS, (90 + i) * MS, 1200, false, 50 * MS) }
+    assert c.window == 2 * INITIAL_WINDOW
+
+    // A sender that has nothing to send does not earn a larger window.
+    c.on_ack(100 * MS, 99 * MS, 1200, true, 50 * MS)
+    assert c.window == 2 * INITIAL_WINDOW
+
+    c.on_congestion_event(200 * MS, 150 * MS, false)
+    assert c.window == 16800 && c.ssthresh == 16800
+    // Packets sent before the cut neither cut again nor grow the window.
+    c.on_congestion_event(210 * MS, 190 * MS, false)
+    c.on_ack(210 * MS, 195 * MS, 1200, false, 50 * MS)
+    assert c.window == 16800
+    // One sent after it does.
+    c.on_congestion_event(300 * MS, 250 * MS, false)
+    assert c.window == 11760
+
+    // The window never falls below two datagrams.
+    for i in 0..20u64 { c.on_congestion_event((400 + 100 * i) * MS, (390 + 100 * i) * MS, false) }
+    assert c.window == 2400
+
+    // Persistent congestion starts over from the smallest window, in slow start.
+    let p = Cubic.new(1200)
+    for i in 0..90u64 { p.on_ack(100 * MS, (i + 1) * MS, 1200, false, 50 * MS) }
+    p.on_congestion_event(500 * MS, 400 * MS, true)
+    assert p.window == 2400 && p.window < p.ssthresh && !p.in_recovery
+    p.on_ack(600 * MS, 550 * MS, 1200, false, 50 * MS)
+    assert p.window == 3600
+}
+
+test "CUBIC grows back to the window it lost within the time its curve gives" {
+    let rtt = 50 * MS
+    let c = Cubic.new(1200)
+    for i in 0..90u64 { c.on_ack(1000 * MS, (900 + i) * MS, 1200, false, rtt) }
+    let top = c.window
+    assert top == 120000
+    let cut = 2000 * MS
+    c.on_congestion_event(cut, 1990 * MS, false)
+    assert c.window == 84000
+    // K is the cube root of 100 datagrams times 0.3 over 0.4: a little over four seconds.
+    assert c.k > 4.2 && c.k < 4.3
+
+    let now = cut
+    let back: u64 = 0
+    let last = c.window
+    while now < cut + 6000 * MS {
+        now += rtt
+        let n = c.window / 1200
+        for _ in 0..n { c.on_ack(now, now - rtt, 1200, false, rtt) }
+        assert c.window >= last
+        // No round grows the window by more than half of itself.
+        assert c.window <= last + last / 2
+        last = c.window
+        if back == 0 && c.window >= top { back = now - cut }
+    }
+    assert back > 1000 * MS && back <= 4300 * MS
+    assert c.window > top
+}
+
+test "the pacer lets a burst out and then spreads a window over a round trip" {
+    let rtt = 100 * MS
+    let window: u64 = 120000
+    let mtu: u64 = 1200
+    let p = Pacer.new(rtt, window, mtu, 0)
+    assert p.capacity == 10 * mtu
+
+    let now: u64 = 0
+    let sent: u64 = 0
+    let waits: u64 = 0
+    while now < 10 * rtt {
+        if p.delay(rtt, mtu, mtu, window, now) is .Some(at) {
+            assert at > now && at <= now + rtt
+            now = at
+            waits += 1
+        } else {
+            p.on_transmit(mtu)
+            sent += mtu
+        }
+    }
+    // Ten round trips carry between one window and five quarters of one each.
+    assert sent >= 10 * window && sent <= 10 * window * 5 / 4 + p.capacity + mtu
+    assert waits > 50
+
+    // A window that grows makes the bursts larger, up to 256 datagrams.
+    let big = Pacer.new(rtt, 1u64 << 30, mtu, 0)
+    assert big.capacity == MAX_BURST_SIZE * mtu
+    // A window with no bound is not paced.
+    let free = Pacer.new(rtt, std.u64.MAX, mtu, 0)
+    free.on_transmit(1u64 << 40)
+    assert free.delay(rtt, mtu, mtu, std.u64.MAX, 1) is .None
+}

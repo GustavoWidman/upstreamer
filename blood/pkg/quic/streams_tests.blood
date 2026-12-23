@@ -1,0 +1,397 @@
+namespace quic
+
+/// The streams of a server's connection alone, with what the packets around them would hold.
+struct Sx {
+    st: Streams,
+    pool: PagePool,
+    events: Vec<Event>,
+    recs: RecRing,
+    out: std.bytes.Bytes,
+}
+
+@derive(Copy, Eq)
+struct Piece {
+    id: u64,
+    off: u64,
+    len: u64,
+    fin: bool,
+}
+
+/// A server's streams whose client allows `data` bytes in all, `stream` on each stream, and
+/// ten streams of each kind.
+fn Sx.new(move cfg: Config, data: u64, stream: u64) -> Sx {
+    let st = Streams.new(Handle { index: 0, gen: 0 }, false, cfg, 1)
+    let p = Params.default()
+    p.initial_max_data = data
+    p.initial_max_stream_data_bidi_local = stream
+    p.initial_max_stream_data_bidi_remote = stream
+    p.initial_max_stream_data_uni = stream
+    p.initial_max_streams_bidi = 10
+    p.initial_max_streams_uni = 10
+    st.set_peer_params(p)
+    Sx { st, pool: PagePool.new(), events: [], recs: RecRing.new(), out: std.bytes.Bytes.new() }
+}
+
+fn Sx.plain() -> Sx {
+    Sx.new(sim_config(1), 1u64 << 30, 1u64 << 30)
+}
+
+/// Gives the streams a STREAM frame of `n` bytes; the error it is refused with, if it is.
+fn Sx.data(mut x: Sx, id: u64, off: u64, n: u64, fin: bool) -> Option<u64> {
+    let d = std.bytes.Bytes.new()
+    d.resize(n, 0x61)
+    let r: Option<u64> = try {
+        let _ = x.st.on_stream(mut x.pool, mut x.events, id, off, d.view_range(0, n), fin)?
+        .None
+    } catch { c => .Some(c.code) }
+    r
+}
+
+fn Sx.peer_reset(mut x: Sx, id: u64, size: u64) -> Option<u64> {
+    let r: Option<u64> = try {
+        x.st.on_reset_stream(mut x.pool, mut x.events, id, 3, size)?
+        .None
+    } catch { c => .Some(c.code) }
+    r
+}
+
+fn Sx.write(mut x: Sx, id: u64, n: u64) -> u64 {
+    let d = std.bytes.Bytes.new()
+    d.resize(n, 0x62)
+    x.st.write(id, d.view_range(0, n))
+}
+
+fn Sx.read(mut x: Sx, id: u64, max: u64) -> Read {
+    let buf = std.bytes.Bytes.new()
+    x.st.read(mut x.pool, id, mut buf, max)
+}
+
+/// Writes the frames of one packet of `max` bytes into `out`.
+fn Sx.packet(mut x: Sx, max: u64) {
+    x.out.clear()
+    x.st.put_control(mut x.out, max, mut x.recs)
+    x.st.put_data(mut x.out, max, mut x.recs)
+}
+
+fn Sx.frames(x: Sx) -> Vec<Frame> {
+    let v: Vec<Frame> = []
+    let at: u64 = 0
+    let d = x.out.view_range(0, x.out.len())
+    while at < d.len() {
+        let .Some(f) = read_frame(d, mut at) else {
+            assert false
+            break
+        }
+        v.push(f)
+    }
+    v
+}
+
+fn Sx.pieces(x: Sx) -> Vec<Piece> {
+    let v: Vec<Piece> = []
+    let frames = x.frames()
+    for i in 0..frames.len() {
+        if frames[i] is .Stream { id, off, len, fin, .. } { v.push(Piece { id, off, len, fin }) }
+    }
+    v
+}
+
+fn Sx.ack(mut x: Sx, rec: u64) {
+    x.st.on_acked(mut x.pool, mut x.events, x.recs.at(rec))
+}
+
+test "a stream's bytes and its end are sent, sent again when lost, and done when acknowledged" {
+    let x = Sx.plain()
+    assert x.data(0, 0, 5, true) is .None
+    assert x.events.len() == 1
+    if x.events[0] is .Readable { stream, .. } { assert stream == 0 } else { assert false }
+    let got = x.read(0, 100)
+    assert got.n == 5 && got.end
+
+    assert x.write(0, 5000) == 5000
+    x.st.finish(0)
+    assert !x.st.is_delivered()
+    let sent: Vec<Piece> = []
+    while true {
+        x.packet(1200)
+        let p = x.pieces()
+        if p.len() == 0 { break }
+        assert p.len() == 1 && x.out.len() <= 1200
+        sent.push(p[0])
+    }
+    let n = sent.len()
+    assert n >= 5 && x.recs.end() == n
+    let at: u64 = 0
+    for i in 0..n {
+        assert sent[i].id == 0 && sent[i].off == at && sent[i].fin == (i == n - 1)
+        at += sent[i].len
+    }
+    assert at == 5000
+
+    // The second packet and the last, which carried the end, are lost.
+    x.st.on_lost(x.recs.at(1))
+    x.st.on_lost(x.recs.at(n - 1))
+    x.packet(1200)
+    let again = x.pieces()
+    assert again.len() == 1 && again[0] == sent[1]
+    x.packet(1200)
+    let end = x.pieces()
+    assert end.len() == 1 && end[0] == sent[n - 1]
+    x.packet(1200)
+    assert x.out.len() == 0
+
+    for i in 0..(n + 1) {
+        if i != 1 && i != n - 1 { x.ack(i) }
+    }
+    assert !x.st.is_delivered()
+    x.ack(n + 1)
+    assert x.st.is_delivered()
+    // Both halves are over: the stream is gone and the client may open one more.
+    assert x.st.map.get(0) is .None
+    x.packet(1200)
+    let f = x.frames()
+    assert f.len() == 1
+    if f[0] is .MaxStreams { bidi, max } { assert bidi && max == 101 } else { assert false }
+    // A late copy of the stream's bytes is taken for what it is.
+    assert x.data(0, 0, 5, true) is .None
+    assert x.events.len() == 1
+}
+
+test "streams with bytes to send take turns" {
+    let x = Sx.plain()
+    for k in 0..3u64 {
+        assert x.data(4 * k, 0, 1, false) is .None
+        assert x.write(4 * k, 3000) == 3000
+    }
+    for round in 0..6u64 {
+        x.packet(1200)
+        let p = x.pieces()
+        assert p.len() == 1 && p[0].id == 4 * (round % 3)
+    }
+    // A packet with room for more than one stream carries them together.
+    let y = Sx.plain()
+    for k in 0..3u64 {
+        assert y.data(4 * k, 0, 1, false) is .None
+        assert y.write(4 * k, 100) == 100
+    }
+    y.packet(1200)
+    assert y.pieces().len() == 3
+}
+
+test "a client cannot pass a stream's window, the connection's, or the number of streams" {
+    let cfg = sim_config(1)
+    cfg.stream_receive_window = 1000
+    cfg.receive_window = 1500
+    cfg.max_bidi_streams = 2
+    cfg.max_uni_streams = 1
+    let x = Sx.new(move cfg, 1u64 << 20, 1u64 << 20)
+    assert x.data(0, 0, 1000, false) is .None
+    assert x.data(0, 1000, 1, false) == .Some(FLOW_CONTROL_ERROR)
+    assert x.data(0, 0x3fff_ffff_ffff_fff0, 4, false) == .Some(FLOW_CONTROL_ERROR)
+    // 500 bytes of the connection's 1500 are left.
+    assert x.data(4, 0, 501, false) == .Some(FLOW_CONTROL_ERROR)
+    assert x.data(4, 400, 100, false) is .None
+    assert x.data(2, 0, 1, false) == .Some(FLOW_CONTROL_ERROR)
+    assert x.peer_reset(2, 1) == .Some(FLOW_CONTROL_ERROR)
+
+    assert x.data(8, 0, 0, false) == .Some(STREAM_LIMIT_ERROR)
+    assert x.data(6, 0, 0, false) == .Some(STREAM_LIMIT_ERROR)
+    // A stream that is over makes room for one more.
+    assert x.peer_reset(2, 0) is .None
+    assert x.data(6, 0, 0, false) is .None
+    assert x.data(10, 0, 0, false) == .Some(STREAM_LIMIT_ERROR)
+    // Streams of the server that it never opened, and one it cannot be sent bytes on.
+    assert x.data(1, 0, 1, false) == .Some(STREAM_STATE_ERROR)
+    assert x.data(3, 0, 1, false) == .Some(STREAM_STATE_ERROR)
+    let mine = x.st.open(false) ?? 0
+    assert mine == 3
+    assert x.data(3, 0, 1, false) == .Some(STREAM_STATE_ERROR)
+    assert x.peer_reset(3, 0) == .Some(STREAM_STATE_ERROR)
+}
+
+test "frames for the half of a stream that does not exist close the connection" {
+    let x = Sx.plain()
+    // The client's one-way stream has nothing of the server's to stop or to give room to.
+    assert x.data(2, 0, 1, false) is .None
+    let stop: Option<u64> = try {
+        x.st.on_stop_sending(mut x.pool, mut x.events, 2, 0)?
+        .None
+    } catch { c => .Some(c.code) }
+    assert stop == .Some(STREAM_STATE_ERROR)
+    let max: Option<u64> = try {
+        x.st.on_max_stream_data(mut x.events, 2, 100)?
+        .None
+    } catch { c => .Some(c.code) }
+    assert max == .Some(STREAM_STATE_ERROR)
+    // The server's one-way stream has nothing the client could be blocked on.
+    let mine = x.st.open(false) ?? 0
+    let blocked: Option<u64> = try {
+        x.st.on_stream_data_blocked(mine)?
+        .None
+    } catch { c => .Some(c.code) }
+    assert blocked == .Some(STREAM_STATE_ERROR)
+    assert x.write(2, 10) == 0 && x.write(77, 10) == 0
+}
+
+test "the size a stream ends at cannot change" {
+    let x = Sx.plain()
+    assert x.data(0, 0, 10, true) is .None
+    assert x.data(0, 10, 1, false) == .Some(FINAL_SIZE_ERROR)
+    assert x.data(0, 5, 3, true) == .Some(FINAL_SIZE_ERROR)
+    assert x.peer_reset(0, 9) == .Some(FINAL_SIZE_ERROR)
+    assert x.data(0, 2, 8, true) is .None
+    assert x.peer_reset(0, 10) is .None
+
+    assert x.data(4, 0, 10, false) is .None
+    assert x.data(4, 2, 6, true) == .Some(FINAL_SIZE_ERROR)
+    assert x.peer_reset(4, 5) == .Some(FINAL_SIZE_ERROR)
+    assert x.data(4, 10, 0, true) is .None
+    let got = x.read(4, 100)
+    assert got.n == 10 && got.end
+}
+
+test "reading opens the stream's window and the connection's again, and a lost update is repeated" {
+    let cfg = sim_config(1)
+    cfg.stream_receive_window = 1000
+    cfg.receive_window = 4000
+    let x = Sx.new(move cfg, 1u64 << 20, 1u64 << 20)
+    assert x.data(0, 0, 1000, false) is .None
+    x.packet(1200)
+    assert x.out.len() == 0
+    // A read of little moves nothing: the windows open an eighth at a time.
+    assert x.read(0, 100).n == 100
+    x.packet(1200)
+    assert x.out.len() == 0
+    assert x.read(0, 2000).n == 900
+    assert x.read(0, 2000).n == 0
+
+    for round in 0..2u64 {
+        x.packet(1200)
+        let f = x.frames()
+        assert f.len() == 2
+        if f[0] is .MaxData { max } { assert max == 5000 } else { assert false }
+        if f[1] is .MaxStreamData { id, max } { assert id == 0 && max == 2000 } else { assert false }
+        if round == 0 {
+            x.st.on_lost(x.recs.at(0))
+            x.st.on_lost(x.recs.at(1))
+        }
+    }
+    x.packet(1200)
+    assert x.out.len() == 0
+    assert x.data(0, 1000, 1000, false) is .None
+    assert x.data(0, 2000, 1, false) == .Some(FLOW_CONTROL_ERROR)
+}
+
+test "a write takes what the client's limits and the send window leave, and is told when there is room" {
+    let cfg = sim_config(1)
+    cfg.send_window = 4000
+    let x = Sx.new(move cfg, 3000, 2000)
+    assert x.data(0, 0, 1, false) is .None
+    x.events.clear()
+    assert x.st.room(0) == 2000
+    assert x.write(0, 5000) == 2000
+    assert x.st.room(0) == 0 && x.events.len() == 0
+
+    let ok: Option<u64> = try {
+        x.st.on_max_stream_data(mut x.events, 0, 6000)?
+        .None
+    } catch { c => .Some(c.code) }
+    assert ok is .None && x.events.len() == 1
+    if x.events[0] is .Writable { stream, .. } { assert stream == 0 } else { assert false }
+    // The connection's limit is the nearer one.
+    assert x.write(0, 3000) == 1000
+    x.st.on_max_data(mut x.events, 2000)
+    assert x.events.len() == 1
+    x.st.on_max_data(mut x.events, 100000)
+    assert x.events.len() == 2
+    // And then the bytes that wait for an acknowledgement.
+    assert x.st.room(0) == 1000
+    assert x.write(0, 3000) == 1000
+    assert x.st.room(0) == 0
+
+    while true {
+        x.packet(1200)
+        if x.out.len() == 0 { break }
+    }
+    x.events.clear()
+    for i in 0..x.recs.end() { x.ack(i) }
+    assert x.events.len() == 1 && x.st.room(0) == 2000
+    assert x.st.is_delivered()
+}
+
+test "a reset takes back the bytes that were not sent and is delivered when it is acknowledged" {
+    let x = Sx.new(sim_config(1), 10000, 10000)
+    assert x.data(0, 0, 1, false) is .None
+    assert x.write(0, 3000) == 3000
+    x.packet(1200)
+    let first = x.pieces()
+    assert first.len() == 1 && first[0].len > 1000
+    let sent = first[0].len
+
+    x.st.reset(0, 7)
+    assert x.write(0, 10) == 0 && !x.st.is_delivered()
+    assert x.st.data_written == sent && x.st.unacked == 0
+    for round in 0..2u64 {
+        x.packet(1200)
+        let f = x.frames()
+        assert f.len() == 1
+        if f[0] is .ResetStream { id, code, size } {
+            assert id == 0 && code == 7 && size == sent
+        } else { assert false }
+        if round == 0 { x.st.on_lost(x.recs.at(1)) }
+    }
+    // The acknowledgement of bytes sent before the reset changes nothing.
+    x.ack(0)
+    assert !x.st.is_delivered()
+    x.ack(2)
+    assert x.st.is_delivered()
+
+    // A client that stops a stream is answered with a reset that carries its code.
+    assert x.data(4, 0, 1, false) is .None
+    assert x.write(4, 500) == 500
+    x.events.clear()
+    let stop: Option<u64> = try {
+        x.st.on_stop_sending(mut x.pool, mut x.events, 4, 9)?
+        .None
+    } catch { c => .Some(c.code) }
+    assert stop is .None && x.events.len() == 1
+    if x.events[0] is .Stopped { stream, code, .. } { assert stream == 4 && code == 9 } else { assert false }
+    x.packet(1200)
+    let f = x.frames()
+    assert f.len() == 1
+    if f[0] is .ResetStream { id, code, size } { assert id == 4 && code == 9 && size == 0 } else { assert false }
+}
+
+test "a stream that is no longer read still counts against the connection's window, and ends" {
+    let cfg = sim_config(1)
+    cfg.receive_window = 4000
+    cfg.stream_receive_window = 3000
+    let x = Sx.new(move cfg, 1u64 << 20, 1u64 << 20)
+    assert x.data(2, 0, 600, false) is .None
+    assert x.pool.used > 0
+    x.st.stop(mut x.pool, 2, 5)
+    assert x.pool.used == 0 && x.st.data_read == 600
+    x.packet(1200)
+    let f = x.frames()
+    assert f.len() == 2
+    if f[0] is .MaxData { max } { assert max == 4600 } else { assert false }
+    if f[1] is .StopSending { id, code } { assert id == 2 && code == 5 } else { assert false }
+
+    x.events.clear()
+    assert x.data(2, 600, 400, false) is .None
+    assert x.events.len() == 0 && x.pool.used == 0
+    assert x.st.data_read == 1000 && x.read(2, 100).n == 0
+    assert x.st.map.get(2) is .Some(_)
+    assert x.data(2, 1000, 0, true) is .None
+    assert x.st.map.get(2) is .None
+
+    // A stream the client resets gives its pages back and tells the application once.
+    assert x.data(6, 0, 700, false) is .None
+    x.events.clear()
+    assert x.peer_reset(6, 900) is .None
+    assert x.events.len() == 1 && x.pool.used == 0
+    if x.events[0] is .Reset { stream, code, .. } { assert stream == 6 && code == 3 } else { assert false }
+    assert x.st.data_read == 1900 && x.st.map.get(6) is .None
+    assert x.peer_reset(6, 900) is .None
+    assert x.events.len() == 1
+}
