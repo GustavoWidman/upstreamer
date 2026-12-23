@@ -1,0 +1,326 @@
+namespace encode
+
+/// Decodes a stream as it arrives. The zstd decoder refuses windows above the 8 MiB an HTTP
+/// client may refuse (RFC 9659). `std`'s incremental gzip decoder holds a few bytes back until it
+/// has more input, which would hide a flush that is not complete, so what has arrived is decoded
+/// from its start, closed by an empty last block.
+struct Reader { wire: Vec<u8>, seen: u64, zstd: std.compress.zstd.Decoder, coding: plan.Encoding, got: Vec<u8> }
+
+fn Reader.new(e: plan.Encoding) -> Reader {
+    Reader {
+        wire: [], seen: 0, coding: e, got: [],
+        zstd: std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions.strict_window(1 << 30, 8 << 20)),
+    }
+}
+
+/// Takes `d`, and gives whether it could be decoded; `r.got` is what it added.
+fn Reader.feed(mut r: Reader, d: [u8]) -> bool {
+    r.got.clear()
+    if r.coding == .Zstd { return try { r.zstd.push(d, mut r.got)?; true } catch { _ => false } }
+    r.wire.push_bytes(d)
+    let raw = r.wire[10..r.wire.len()].to_vec()
+    raw.push_bytes([1, 0, 0, 0xff, 0xff])
+    r.take_from(try { std.compress.deflate.inflate_raw(raw, 1 << 30)? } catch { _ => { return false } })
+}
+
+fn Reader.take_from(mut r: Reader, move all: Vec<u8>) -> bool {
+    if all.len() < r.seen { return false }
+    r.got.push_bytes(all[r.seen..all.len()])
+    r.seen = all.len()
+    true
+}
+
+/// Takes the last bytes, and gives whether the stream was whole, checksum and length included.
+fn Reader.end(mut r: Reader, d: [u8]) -> bool {
+    r.got.clear()
+    if r.coding == .Zstd { return try { r.zstd.push(d, mut r.got)?; let _ = r.zstd.finish_reuse(mut r.got)?; true } catch { _ => false } }
+    r.wire.push_bytes(d)
+    r.take_from(try { std.compress.gzip.decompress(r.wire, 1 << 30)? } catch { _ => { return false } })
+}
+
+const BOTH: [plan.Encoding; 2] = [.Zstd, .Gzip]
+
+fn started(mut c: Encoders, e: plan.Encoding) -> Stream {
+    c.open(e) ?? Stream { coding: e, slot: 0xffff_ffff, use: 0 }
+}
+
+fn event(i: u64) -> str { "{\"seq\":$i,\"status\":\"running\",\"host\":\"lab\",\"load\":[0.4,0.3,0.2]}\n" }
+
+@overflow(wrap)
+fn next(mut x: u64) -> u64 {
+    x = x * 6364136223846793005 + 1442695040888963407
+    x >> 33
+}
+
+const WORDS: [str; 12] = [
+    "<div class=\"post\">", "</div>", "upstreamer ", "proxy ", "the ", "\n", "<a href=\"/blog/", "\">", "</a>",
+    "nix ", "store ", "0123456789 ",
+]
+
+/// Words picked by a generator: it compresses like markup rather than like zeros.
+fn text(len: u64, seed: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len + 32)
+    let x = seed
+    while out.len() < len { out.push_str(WORDS[next(mut x) % 12]) }
+    out.truncate(len)
+    out.into_vec()
+}
+
+fn noise(len: u64, seed: u64) -> Vec<u8> {
+    let x = seed
+    let v: Vec<u8> = Vec.with_capacity(len)
+    for _ in 0..len { v.push((next(mut x) & 255).to_u8()) }
+    v
+}
+
+test "every piece of a slow stream decodes before the next is made" {
+    let c = Encoders.new()
+    for e in BOTH {
+        let s = started(mut c, e)
+        let r = Reader.new(e)
+        let out = std.bytes.Bytes.new()
+        for i in 0..200u64 {
+            out.clear()
+            let ev = event(i)
+            c.push(s, ev, mut out)
+            c.flush(s, mut out)
+            assert out.len() > 0
+            assert r.feed(out)
+            assert std.bytes.eq(r.got, ev)
+            let n = out.len()
+            c.flush(s, mut out)
+            assert out.len() == n
+        }
+        out.clear()
+        c.finish(s, mut out)
+        assert r.end(out) && r.got.len() == 0
+        out.clear()
+        c.push(s, "late", mut out)
+        c.flush(s, mut out)
+        c.finish(s, mut out)
+        c.abandon(s)
+        assert out.len() == 0 && c.live(e) == 0
+    }
+}
+
+test "long streams of any piece size" {
+    let input = text(600_000, 7)
+    let c = Encoders.new()
+    for e in BOTH {
+        for size in [1u64, 1000, 16384, 65536, 600_000] {
+            for flushed in [false, true] {
+                let end: u64 = if size == 1 { 20_000 } else { input.len() }
+                let s = started(mut c, e)
+                let out = std.bytes.Bytes.new()
+                let at: u64 = 0
+                while at < end {
+                    let to = std.num.min(at + size, end)
+                    c.push(s, input[at..to], mut out)
+                    if flushed { c.flush(s, mut out) }
+                    at = to
+                }
+                c.finish(s, mut out)
+                let r = Reader.new(e)
+                assert r.end(out)
+                assert std.bytes.eq(r.got, input[0..end])
+                if size >= 16384 || !flushed { assert out.len() * 3 < end }
+            }
+        }
+    }
+}
+
+test "a stream longer than every counter of the match finders" {
+    let input = text(1 << 20, 3)
+    let c = Encoders.new()
+    for e in BOTH {
+        let s = started(mut c, e)
+        let out = std.bytes.Bytes.new()
+        for _ in 0..18u64 {
+            c.push(s, input, mut out)
+            c.flush(s, mut out)
+        }
+        c.finish(s, mut out)
+        let r = Reader.new(e)
+        assert r.end(out)
+        assert r.got.len() == 18 * input.len()
+        for i in 0..18u64 { assert std.bytes.eq(r.got[i * input.len()..(i + 1) * input.len()], input) }
+    }
+}
+
+test "mixed input in random pieces with random flushes" {
+    let c = Encoders.new()
+    for e in BOTH {
+        for seed in 1..25u64 {
+            let x = seed * 7919
+            let s = started(mut c, e)
+            let r = Reader.new(e)
+            let out = std.bytes.Bytes.new()
+            let pending: Vec<u8> = []
+            let good = true
+            for _ in 0..40u64 {
+                let len = next(mut x) % (1u64 << next(mut x) % 17)
+                let piece = match next(mut x) % 4 {
+                    0 => noise(len, x),
+                    1 => Vec.filled(len, (x & 255).to_u8()),
+                    _ => text(len, x),
+                }
+                c.push(s, piece, mut out)
+                pending.push_bytes(piece)
+                if next(mut x) % 3 == 0 {
+                    c.flush(s, mut out)
+                    good = good && r.feed(out) && std.bytes.eq(r.got, pending)
+                    out.clear()
+                    pending.clear()
+                }
+            }
+            c.finish(s, mut out)
+            assert good
+            assert r.end(out)
+            assert std.bytes.eq(r.got, pending)
+        }
+    }
+}
+
+test "a body in memory becomes one complete stream" {
+    let c = Encoders.new()
+    let long = text(100_000, 1)
+    let raw = noise(70_000, 1)
+    let inputs: [[u8]; 6] = ["", "x", "hello", long, raw, long[0..512]]
+    for e in BOTH {
+        for input in inputs {
+            let out = std.bytes.Bytes.new()
+            out.push_str("before")
+            assert c.whole(e, input, mut out)
+            let r = Reader.new(e)
+            assert r.end(out.view_range(6, out.len()))
+            assert std.bytes.eq(r.got, input)
+            assert out.len() < input.len() + input.len() / 256 + 64
+        }
+        assert c.live(e) == 0
+    }
+    let out = std.bytes.Bytes.new()
+    assert !c.whole(.Br, long, mut out) && out.len() == 0
+    assert c.open(.Br) is .None
+}
+
+test "compressors in use are bounded per core" {
+    let c = Encoders.new()
+    for e in BOTH {
+        let most = if e == .Zstd { LIVE_ZSTD } else { LIVE_GZIP }
+        for round in 0..2u64 {
+            let live: Vec<Stream> = []
+            for _ in 0..most { live.push(started(mut c, e)) }
+            assert c.live(e) == most
+            assert c.open(e) is .None
+            // A body in memory holds no compressor after its call.
+            let out = std.bytes.Bytes.new()
+            assert c.whole(e, "hello hello hello", mut out)
+            c.abandon(live[0])
+            c.abandon(live[0])
+            assert c.live(e) == most - 1
+            let again = started(mut c, e)
+            assert c.open(e) is .None
+            // The slot's old handle does not reach the new stream.
+            c.abandon(live[0])
+            assert c.live(e) == most
+            c.finish(live[1], mut out)
+            assert c.live(e) == most - 1
+            c.abandon(again)
+            for i in 2..most { c.abandon(live[i]) }
+            assert c.live(e) == 0 && round < 2
+        }
+        assert c.zstd.idle.len() <= IDLE && c.gzip.idle.len() <= IDLE
+    }
+}
+
+test "a compressor used before starts a fresh stream" {
+    let c = Encoders.new()
+    for e in BOTH {
+        let sink = std.bytes.Bytes.new()
+        let first = std.bytes.Bytes.new()
+        for round in 0..4u64 {
+            let s = started(mut c, e)
+            let out = std.bytes.Bytes.new()
+            c.push(s, text(5000, 4), mut out)
+            c.finish(s, mut out)
+            if round == 0 { first.push_bytes(out) }
+            assert std.bytes.eq(first, out)
+            let gone = started(mut c, e)
+            c.push(gone, text(90_000, 9 + round), mut sink)
+            if round % 2 == 0 { c.flush(gone, mut sink) }
+            c.abandon(gone)
+        }
+    }
+}
+
+test "steady streams allocate nothing, and memory is bounded" {
+    let c = Encoders.new()
+    let input = text(300_000, 11)
+    let out = std.bytes.Bytes.with_capacity(1 << 20)
+    for e in BOTH {
+        for round in 0..3u64 {
+            let s = started(mut c, e)
+            let before = std.perf.heap_allocs()
+            let held = std.perf.heap_bytes()
+            for i in 0..18u64 {
+                out.clear()
+                c.push(s, input[i * 16384..(i + 1) * 16384], mut out)
+                c.flush(s, mut out)
+            }
+            c.finish(s, mut out)
+            if round > 0 { assert std.perf.heap_allocs() == before && std.perf.heap_bytes() == held }
+        }
+        let before = std.perf.heap_bytes()
+        let s = started(mut c, e)
+        let t = started(mut c, e)
+        c.push(s, input, mut out)
+        c.push(t, input, mut out)
+        // The first stream takes the idle compressor; the second is new, and this counts what its
+        // buffers outgrew too.
+        let most: u64 = if e == .Zstd { 2 << 20 } else { 300 << 10 }
+        assert std.perf.heap_bytes() - before <= most
+        c.abandon(s)
+        c.abandon(t)
+    }
+}
+
+/// Whether the codes made for `freq` fill the code space exactly and hold to the limit.
+fn is_complete(mut freq: [u32], limit: u64) -> bool {
+    let order: Vec<u64> = Vec.filled(LIT_CODES, 0u64)
+    let of: Vec<u32> = Vec.filled(freq.len(), 0u32)
+    make_code(mut freq, limit, mut order, mut of)
+    let sum: u64 = 0
+    for i in 0..freq.len() {
+        let l = (of[i] & 15).to_u64()
+        if (l == 0) != (freq[i] == 0) || l > limit { return false }
+        if l > 0 { sum += 1u64 << (limit - l) }
+    }
+    sum == 1u64 << limit
+}
+
+test "codes are complete and no longer than the limit" {
+    let x: u64 = 5
+    for n in [19u64, 30, 286] {
+        let limit: u64 = if n == 19 { 7 } else { 15 }
+        for used in [0u64, 1, 2, 3, 7, n] {
+            for shape in 0..4u64 {
+                let freq: Vec<u32> = Vec.filled(n, 0u32)
+                let a: u32 = 1
+                let b: u32 = 1
+                for i in 0..used {
+                    freq[n - 1 - i] = match shape {
+                        0 => 1,
+                        1 => (next(mut x) % 16384).to_u32() + 1,
+                        2 => (next(mut x) % 3).to_u32() + 1,
+                        // Fibonacci's numbers make the deepest tree.
+                        _ => a,
+                    }
+                    let c = if a < 1_000_000 { a + b } else { a }
+                    a = b
+                    b = c
+                }
+                assert is_complete(mut freq, limit)
+            }
+        }
+    }
+}

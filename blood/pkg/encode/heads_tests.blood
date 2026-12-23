@@ -1,0 +1,204 @@
+namespace encode
+
+fn set_of(list: [plan.Encoding]) -> plan.Encodings {
+    let s = plan.Encodings.new()
+    for e in list { s.insert(e) }
+    s
+}
+
+fn request(method: str, fields: [(str, str)]) -> msg.RequestHead {
+    let h = msg.RequestHead.new()
+    h.set_line(method, "/", .Http11) catch { msg.BadPath {} => { assert false } }
+    h.push_field("Host", "example.com")
+    for f in fields { h.push_field(f.0, f.1) }
+    h
+}
+
+fn response(status: u16, fields: [(str, str)]) -> msg.ResponseHead {
+    let h = msg.ResponseHead.new(status)
+    for f in fields { h.fields.push(f.0, f.1) }
+    h
+}
+
+fn asking(accept: str) -> msg.RequestHead {
+    let h = request("GET", [])
+    h.push_field("Accept-Encoding", accept)
+    h
+}
+
+fn answer(status: u16, name: str, value: str) -> msg.ResponseHead {
+    let h = msg.ResponseHead.new(status)
+    h.fields.push(name, value)
+    h
+}
+
+/// The live fields as `name: value`, one a line.
+fn lines(f: msg.Fields) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..f.table.len() {
+        let e = f.table[i]
+        if e.live {
+            out.push_bytes(e.name.get(f.buf))
+            out.push_str(": ")
+            out.push_bytes(e.value.get(f.buf))
+            out.push_byte('\n')
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn has(f: msg.Fields, tag: msg.Known, want: str) -> bool { f.get(tag) is .Some(v) && std.bytes.eq(v, want) }
+
+fn shown(d: Decision) -> str {
+    match d {
+        .Unchanged => "unchanged",
+        .Identity => "identity",
+        .Encode(e) => files.coding_token(e),
+    }
+}
+
+test "negotiation follows q-values, then the config's order" {
+    let cases: [(str, str); 18] = [
+        ("", "identity"), ("gzip", "gzip"), ("zstd", "zstd"), ("gzip, deflate, br, zstd", "zstd"),
+        ("zstd;q=0.5, gzip", "gzip"), ("zstd;q=0.9, gzip;q=0.8", "zstd"), ("zstd;q=0, gzip", "gzip"),
+        ("zstd;q=0, gzip;q=0", "identity"), ("*", "zstd"), ("*;q=0", "identity"), ("zstd;q=0, *", "gzip"),
+        ("identity", "identity"), ("deflate, br", "identity"), ("x-gzip", "gzip"), ("GZIP", "gzip"),
+        ("gzip;Q=1.0", "gzip"), ("br", "identity"), ("gzip;q=0.001", "gzip"),
+    ]
+    let html = response(200, [("Content-Type", "text/html; charset=utf-8")])
+    let zstd_gzip = set_of([plan.Encoding.Zstd, plan.Encoding.Gzip])
+    for c in cases { assert shown(decide(zstd_gzip, asking(c.0), html, .Some(4096))) == c.1 }
+    assert decide(zstd_gzip, request("GET", []), html, .Some(4096)) == .Identity
+
+    let all = request("GET", [("Accept-Encoding", "gzip, deflate, br, zstd")])
+    assert decide(set_of([plan.Encoding.Gzip, plan.Encoding.Zstd]), all, html, .Some(4096)) == .Encode(.Gzip)
+    assert decide(set_of([plan.Encoding.Gzip]), all, html, .Some(4096)) == .Encode(.Gzip)
+    assert decide(set_of([plan.Encoding.Br, plan.Encoding.Gzip]), all, html, .Some(4096)) == .Encode(.Gzip)
+    // Nothing is compressed on the fly, so nothing varies.
+    assert decide(set_of([plan.Encoding.Br]), all, html, .Some(4096)) == .Unchanged
+    assert decide(plan.Encodings.new(), all, html, .Some(4096)) == .Unchanged
+}
+
+test "lengths, statuses and methods" {
+    let set = set_of([plan.Encoding.Zstd, plan.Encoding.Gzip])
+    let get = request("GET", [("Accept-Encoding", "zstd, gzip")])
+    let head = request("HEAD", [("Accept-Encoding", "zstd, gzip")])
+    let html = response(200, [("Content-Type", "text/html")])
+    assert decide(set, get, html, .None) == .Encode(.Zstd)
+    assert decide(set, get, html, .Some(512)) == .Encode(.Zstd)
+    assert decide(set, get, html, .Some(511)) == .Unchanged
+    assert decide(set, get, html, .Some(0)) == .Unchanged
+    assert decide(set, head, html, .Some(4096)) == .Encode(.Zstd)
+    assert decide(set, head, html, .Some(511)) == .Unchanged
+    let statuses: [(u16, str); 7] = [(404, "zstd"), (502, "zstd"), (204, "unchanged"), (304, "unchanged"), (101, "unchanged"), (206, "identity"), (200, "zstd")]
+    for s in statuses { assert shown(decide(set, get, response(s.0, [("Content-Type", "text/html")]), .None)) == s.1 }
+    // A request for the whole resource could be compressed, however short the range.
+    assert decide(set, get, response(206, [("Content-Type", "text/html")]), .Some(16)) == .Identity
+    let if_match = request("GET", [("Accept-Encoding", "zstd, gzip"), ("If-Match", "\"a\"")])
+    assert decide(set, if_match, html, .Some(4096)) == .Identity
+}
+
+test "fields that forbid it, and media types" {
+    let set = set_of([plan.Encoding.Zstd, plan.Encoding.Gzip])
+    let get = request("GET", [("Accept-Encoding", "zstd, gzip")])
+    let extra: [(str, str, str); 5] = [
+        ("Content-Encoding", "gzip", "unchanged"), ("Content-Encoding", "br", "unchanged"),
+        ("Cache-Control", "public, No-Transform", "unchanged"), ("Cache-Control", "no-cache, max-age=0", "zstd"),
+        ("X-Any", "no-transform", "zstd"),
+    ]
+    for e in extra {
+        let h = answer(200, "Content-Type", "text/html")
+        h.fields.push(e.0, e.1)
+        assert shown(decide(set, get, h, .None)) == e.2
+    }
+    assert decide(set, get, response(200, []), .None) == .Unchanged
+
+    let yes = [
+        "text/css", "Application/JSON; charset=utf-8", "application/javascript", "application/x-ndjson",
+        "application/vnd.api+json", "application/manifest+json", "application/rss+xml", "image/svg+xml",
+        "application/wasm", "font/ttf", "application/toml", "application/x-tar", "image/bmp", "model/gltf+json",
+    ]
+    for t in yes { assert decide(set, get, answer(200, "Content-Type", t), .None) == .Encode(.Zstd) }
+    let no = [
+        "text/event-stream", "Text/Event-Stream; charset=utf-8", "image/png", "image/jpeg", "font/woff2",
+        "application/zip", "application/octet-stream", "video/mp4", "application/+json", "texthtml", "", ";",
+    ]
+    for t in no { assert decide(set, get, answer(200, "Content-Type", t), .None) == .Unchanged }
+}
+
+test "the head of a compressed response" {
+    let h = response(200, [
+        ("Content-Type", "text/html"), ("Content-Length", "2048"), ("ETag", "\"abc\""),
+        ("Accept-Ranges", "bytes"), ("Cache-Control", "max-age=60"),
+    ])
+    encoded(.Gzip, mut h)
+    assert lines(h.fields) == "content-type: text/html\ncache-control: max-age=60\ncontent-encoding: gzip\netag: \"abc-gzip\"\n"
+    assert h.vary_accept_encoding
+    for i in 0..h.fields.table.len() { assert !h.fields.table[i].live || h.fields.fits_line(i) }
+}
+
+test "each coding has a strong tag of its own, and a weak tag stays" {
+    let cases: [(plan.Encoding, str, str); 6] = [
+        (.Gzip, "\"v1\"", "\"v1-gzip\""), (.Zstd, "\"v1\"", "\"v1-zstd\""), (.Zstd, "W/\"v1\"", "W/\"v1\""),
+        (.Gzip, "bare", "bare"), (.Gzip, "\"", "-gzip\""), (.Gzip, "\"\"", "\"-gzip\""),
+    ]
+    for c in cases {
+        let h = answer(200, "ETag", c.1)
+        encoded(c.0, mut h)
+        assert has(h.fields, .ETag, c.2)
+        assert has(h.fields, .ContentEncoding, files.coding_token(c.0))
+    }
+}
+
+test "a revalidation reaches the handler without the suffix" {
+    let set = set_of([plan.Encoding.Zstd, plan.Encoding.Gzip])
+    let cases: [(str, str, str, bool); 9] = [
+        ("gzip", "\"v1-gzip\"", "\"v1\"", true), ("zstd, gzip", "\"v1-zstd\"", "\"v1\"", true),
+        // A gzip tag does not name the zstd representation this request gets.
+        ("zstd", "\"v1-gzip\"", "\"v1-gzip\"", false), ("gzip", "W/\"v1-gzip\"", "W/\"v1-gzip\"", false),
+        ("gzip", "\"v1\"", "\"v1\"", false), ("identity", "\"v1-gzip\"", "\"v1-gzip\"", false),
+        ("gzip", "\"a\", \"b-gzip\"", "\"a\", \"b\"", true), ("gzip", "", "", false), ("gzip", "-gzip\"", "\"", true),
+    ]
+    for c in cases {
+        let r = asking(c.0)
+        r.push_field("If-None-Match", c.1)
+        let e = strip_etag_suffix(set, mut r)
+        assert has(r.fields, .IfNoneMatch, c.2)
+        assert (e is .Some(_)) == c.3
+    }
+    let r = request("GET", [("Accept-Encoding", "gzip"), ("If-None-Match", "\"v1-gzip\"")])
+    assert strip_etag_suffix(plan.Encodings.new(), mut r) == .None
+    assert has(r.fields, .IfNoneMatch, "\"v1-gzip\"")
+    let none = request("GET", [("Accept-Encoding", "gzip")])
+    assert strip_etag_suffix(set, mut none) == .None
+}
+
+test "a 304 names the compressed representation" {
+    let h = response(304, [("ETag", "\"v1\"")])
+    revalidated(.Gzip, mut h)
+    write_vary(mut h)
+    assert lines(h.fields) == "etag: \"v1-gzip\"\nvary: Accept-Encoding\n"
+}
+
+test "Vary joins what the response has" {
+    let cases: [([(str, str)], str); 5] = [
+        ([], "Accept-Encoding"),
+        ([("Vary", "Cookie, Accept")], "Cookie, Accept, Accept-Encoding"),
+        ([("Vary", "Cookie"), ("Vary", ""), ("Vary", "Origin")], "Cookie, Origin, Accept-Encoding"),
+        ([("Vary", "accept-encoding")], "accept-encoding"),
+        ([("Vary", "*")], "*"),
+    ]
+    for c in cases {
+        let h = response(200, c.0)
+        write_vary(mut h)
+        assert h.fields.table.len() == c.0.len()
+        h.vary_accept_encoding = true
+        write_vary(mut h)
+        assert has(h.fields, .Vary, c.1)
+    }
+    let many = msg.ResponseHead.new(200)
+    many.vary_accept_encoding = true
+    for _ in 0..20u64 { many.fields.push("Vary", "Cookie") }
+    write_vary(mut many)
+    assert many.fields.has_token(.Vary, "accept-encoding")
+}
