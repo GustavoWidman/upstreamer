@@ -20,6 +20,8 @@ linear struct Tls {
     rng: serve.Rng,
     /// When the ticket keys rotate next, in monotonic nanoseconds.
     rotate_at: u64,
+    /// What the cores share for QUIC, for as long as the process runs.
+    steer: serve.Steer,
 }
 
 /// The files the system's roots may be in: those the environment names, then the usual ones.
@@ -43,9 +45,10 @@ fn Tls.new(move paths: Vec<str>, seed: [u8; 32]) -> Tls {
     let rng = serve.Rng.new(seed)
     let (id, secret) = ticket_key(mut rng)
     let keys = tls13.TicketKeys.new(id, secret, TICKET_LIFETIME_SECS)
+    let steer = serve.Steer.new(rng.next())
     Tls {
         certs: secure.Certs.new(move keys), problems: [], bundles: paths, trust: .None, rng: move rng,
-        rotate_at: std.perf.now_ns() + TICKET_ROTATION_NS,
+        rotate_at: std.perf.now_ns() + TICKET_ROTATION_NS, steer: move steer,
     }
 }
 
@@ -102,7 +105,7 @@ fn Tls.rotate(mut t: Tls) {
 /// Gives one core's generation what it needs for TLS.
 fn Tls.arm(mut t: Tls, move g: serve.Generation) -> serve.Generation {
     let trust: Option<std.sync.Shared<tls13.Trust>> = match t.trust { .Some(x) => .Some(x.share()), .None => .None }
-    g.with_tls(t.certs.clone(), move trust, t.rng.next())
+    g.with_tls(t.certs.clone(), move trust, t.rng.next()).with_steer(t.steer.share())
 }
 
 /// Warns of the names that are served another certificate than the config's.
@@ -119,7 +122,8 @@ priv fn listed(names: Vec<str>) -> str {
 }
 
 fn Tls.release(move t: Tls) {
-    let Tls { certs, trust, .. } = move t
+    let Tls { certs, trust, steer, .. } = move t
     certs.wipe()
     match move trust { .Some(x) => std.sync.Shared.release(move x), .None => {} }
+    serve.Steer.release(move steer)
 }
