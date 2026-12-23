@@ -1,0 +1,6 @@
+/// Request heads from the pseudo-header fields and fields of HTTP/2 and HTTP/3.
+Package {
+    name: "pseudo"
+    caps: []
+    deps: [Dep { name: "msg" }]
+}

@@ -1,0 +1,219 @@
+namespace pseudo
+
+priv const LIMITS: Limits = Limits { fields: 8, size: 1024 }
+priv const RUN: Verdict = .Run { length: .None }
+priv const BAD_REQUEST: Verdict = .Respond { status: 400 }
+priv const TOO_LARGE: Verdict = .Respond { status: 431 }
+
+/// The verdict on a head of `fields`, filled into `head`.
+priv fn build(wire: Wire, fields: [(str, str)], mut head: msg.RequestHead) -> Verdict {
+    let b = Builder.new()
+    b.begin(mut head, wire, LIMITS)
+    for f in fields {
+        if wire == .H2 {
+            b.judged_field(mut head, f.0, f.1, Judged.of(f.0, f.1))
+        } else {
+            b.field(mut head, f.0, f.1)
+        }
+    }
+    b.finish(mut head)
+}
+
+priv fn verdict(wire: Wire, fields: [(str, str)]) -> Verdict {
+    let head = msg.RequestHead.new()
+    build(wire, fields, mut head)
+}
+
+/// A GET of `/` over https, with `rest` after its pseudo-header fields.
+priv fn get(authority: Option<str>, rest: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [(":method", "GET"), (":scheme", "https"), (":path", "/")]
+    if authority is .Some(a) { out.push((":authority", a.clone())) }
+    for f in rest { out.push((f.0.clone(), f.1.clone())) }
+    out
+}
+
+priv fn listed(head: msg.RequestHead) -> str {
+    let out = std.bytes.Bytes.new()
+    for f in head.fields.table {
+        if !f.live { continue }
+        out.push_bytes(f.name.get(head.fields.buf))
+        out.push_str("=")
+        out.push_bytes(f.value.get(head.fields.buf))
+        out.push_str("|")
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+test "a head is filled from its pseudo-headers and fields" {
+    let fields: Vec<(str, str)> = [
+        (":method", "POST"), (":scheme", "https"), (":authority", "Files.Example:8443"),
+        (":path", "/a/../b%20c?x=1"), ("cookie", "a=1"), ("accept", "*/*"),
+        ("content-length", "12"), ("cookie", "b=2"),
+    ]
+    let cases: Vec<(Wire, msg.Version)> = [(Wire.H2, msg.Version.H2), (Wire.H3, msg.Version.H3)]
+    for c in cases {
+        let head = msg.RequestHead.new()
+        assert build(c.0, fields, mut head) == .Run { length: .Some(12) }
+        assert head.method == .Post
+        assert head.version == c.1
+        assert std.bytes.eq(head.path(), "/b c")
+        assert std.bytes.eq(head.query() ?? b"", "x=1")
+        assert std.bytes.eq(head.raw_target(), "/a/../b%20c?x=1")
+        assert std.bytes.eq(head.host(), "files.example")
+        // Cookie crumbs are joined and Host comes from :authority.
+        assert listed(head) == "accept=*/*|content-length=12|cookie=a=1; b=2|host=Files.Example:8443|"
+    }
+}
+
+test "a Host field names the authority when no pseudo-header does" {
+    for wire in [Wire.H2, Wire.H3] {
+        let head = msg.RequestHead.new()
+        assert build(wire, get(.None, [("host", "B.example")]), mut head) == RUN
+        assert std.bytes.eq(head.host(), "b.example")
+        assert std.bytes.eq(head.fields.get(.Host) ?? b"", "B.example")
+        // The same authority twice.
+        assert verdict(wire, get(.Some("b.example"), [("host", "B.Example")])) == RUN
+    }
+}
+
+/// RFC 9114 section 4.3.1 calls a request without one authority malformed; on HTTP/2 it is
+/// answered 400, as on HTTP/1.1.
+test "a request that names no single authority is refused by its protocol's rule" {
+    let cases: Vec<Vec<(str, str)>> = [
+        get(.None, []),
+        get(.Some("a.example"), [("host", "b.example")]),
+        get(.None, [("host", "a.example"), ("host", "a.example")]),
+    ]
+    for fields in cases {
+        assert verdict(.H2, fields) == BAD_REQUEST
+        assert verdict(.H3, fields) == .Malformed
+    }
+    // An empty :authority counts as none on HTTP/2 and is forbidden on HTTP/3, as is an empty
+    // Host.
+    let empty = get(.Some(""), [("host", "a.example")])
+    assert verdict(.H2, empty) == RUN
+    assert verdict(.H3, empty) == .Malformed
+    assert verdict(.H2, get(.Some(""), [])) == BAD_REQUEST
+    assert verdict(.H3, get(.Some(""), [])) == .Malformed
+    assert verdict(.H3, get(.None, [("host", "")])) == .Malformed
+}
+
+/// What neither protocol routes: an authority with userinfo, which would pick a site by the
+/// text before its first `:`, and a path that climbs out of the root.
+test "an authority or a path that cannot be routed is answered 400" {
+    for wire in [Wire.H2, Wire.H3] {
+        assert verdict(wire, get(.Some("a.example:x@b.example"), [])) == BAD_REQUEST
+        assert verdict(wire, get(.None, [("host", "a.example:x@b.example")])) == BAD_REQUEST
+        for path in ["/../x", "x", "/a b", "/a#b", "http://a.example/"] {
+            let fields: Vec<(str, str)> = [
+                (":method", "GET"), (":scheme", "https"), (":authority", "a.example"),
+                (":path", path.clone()),
+            ]
+            assert verdict(wire, fields) == BAD_REQUEST
+        }
+    }
+}
+
+/// RFC 9113 section 8.2.1 forbids a value that starts or ends with a space or a tab. RFC 9114
+/// has no such rule.
+test "a padded value is malformed on HTTP/2 alone" {
+    for padded in [" v", "v ", "\tv", "v\t"] {
+        let fields = get(.Some("a.example"), [("x-padded", padded.clone())])
+        assert verdict(.H2, fields) == .Malformed
+        assert verdict(.H3, fields) == RUN
+    }
+    for wire in [Wire.H2, Wire.H3] {
+        for control in ["a\rb", "a\nb", "a\0b", "a\x7fb", "a\x01b"] {
+            assert verdict(wire, get(.Some("a.example"), [("x-control", control.clone())])) == .Malformed
+        }
+        assert verdict(wire, get(.Some("a.example"), [("x-tab", "a\tb")])) == RUN
+    }
+}
+
+/// RFC 9113 section 8.3 and RFC 9114 section 4.3: the pseudo-header fields of a request, each
+/// once, ahead of every other field.
+test "pseudo-headers out of their rules are malformed" {
+    let cases: Vec<Vec<(str, str)>> = [
+        [(":scheme", "https"), (":path", "/"), (":authority", "a.example")],
+        [(":method", "GET"), (":path", "/"), (":authority", "a.example")],
+        [(":method", "GET"), (":scheme", "https"), (":authority", "a.example")],
+        [(":method", "GET"), (":scheme", "https"), (":path", ""), (":authority", "a.example")],
+        [(":method", "GET"), (":scheme", "https"), (":path", "/"), (":path", "/"), (":authority", "a.example")],
+        [(":method", "GET"), (":scheme", "https"), (":authority", "a.example"), ("age", "0"), (":path", "/")],
+        [(":method", "GET"), (":scheme", "https"), (":path", "/"), (":authority", "a.example"), (":status", "200")],
+        [(":method", "GET"), (":scheme", "https"), (":path", "/"), (":authority", "a.example"), (":foo", "bar")],
+        [(":method", "G ET"), (":scheme", "https"), (":path", "/"), (":authority", "a.example")],
+        [(":method", ""), (":scheme", "https"), (":path", "/"), (":authority", "a.example")],
+        [(":method", "CONNECT"), (":scheme", "https"), (":path", "/"), (":authority", "a.example")],
+        [(":method", "CONNECT")],
+    ]
+    for wire in [Wire.H2, Wire.H3] {
+        for fields in cases { assert verdict(wire, fields) == .Malformed }
+        // No tunnel is offered.
+        let connect: Vec<(str, str)> = [(":method", "CONNECT"), (":authority", "a.example")]
+        assert verdict(wire, connect) == .Respond { status: 501 }
+    }
+}
+
+test "fields out of their rules are malformed" {
+    let cases: Vec<Vec<(str, str)>> = [
+        [("X-Upper", "v")], [("x-\"", "v")], [("", "v")], [("connection", "close")],
+        [("keep-alive", "timeout=5")], [("proxy-connection", "keep-alive")],
+        [("transfer-encoding", "chunked")], [("upgrade", "websocket")], [("te", "gzip")],
+        [("content-length", "5x")], [("content-length", "+5")], [("content-length", "")],
+        [("content-length", "18446744073709551616")],
+        [("content-length", "5"), ("content-length", "6")],
+    ]
+    for wire in [Wire.H2, Wire.H3] {
+        for rest in cases { assert verdict(wire, get(.Some("a.example"), rest)) == .Malformed }
+        let fine = get(.Some("a.example"), [
+            ("te", "Trailers"), ("content-length", "5"), ("content-length", "5"),
+            ("x-!#$%&'*+.^_`|~0", "v"),
+        ])
+        assert verdict(wire, fine) == .Run { length: .Some(5) }
+        assert verdict(wire, get(.Some("a.example"), [("content-length", "18446744073709551615")]))
+            == .Run { length: .Some(18446744073709551615u64) }
+    }
+}
+
+/// A head of more fields or more bytes than its limits is answered 431, and nothing past the
+/// limit is stored.
+test "a head past its limits is answered 431" {
+    for wire in [Wire.H2, Wire.H3] {
+        let ages: Vec<(str, str)> = []
+        for _i in 0..8u64 { ages.push(("age", "0")) }
+        assert verdict(wire, get(.Some("a.example"), ages)) == RUN
+        ages.push(("age", "0"))
+        let head = msg.RequestHead.new()
+        assert build(wire, get(.Some("a.example"), ages), mut head) == TOO_LARGE
+        assert head.fields.table.len() <= 8
+
+        // The pseudo-header fields count 7 + 3, 7 + 5, 5 + 1 and 10 + 9, each with 32 more; the
+        // last field brings the head to the limit, or one byte past it.
+        let fits: u64 = 1024 - (10 + 12 + 6 + 19) - 4 * 32 - 6 - 32
+        assert verdict(wire, get(.Some("a.example"), [("x-long", "v".repeat(fits))])) == RUN
+        assert verdict(wire, get(.Some("a.example"), [("x-long", "v".repeat(fits + 1))])) == TOO_LARGE
+    }
+}
+
+test "arbitrary fields never trap" {
+    let state: u64 = 0x2545f4914f6cdd1d
+    let names: Vec<str> = [":method", ":path", ":scheme", ":authority", "host", "cookie", "te", "content-length", "x", ""]
+    let values: Vec<str> = ["GET", "/", "*", "https", "a.example", "", "\x00", "/%zz", "/..", "OPTIONS", "7", "CONNECT", "[::", "."]
+    let b = Builder.new()
+    let head = msg.RequestHead.new()
+    for _round in 0..20000u64 {
+        let wire: Wire = if state & 1024 == 0 { .H2 } else { .H3 }
+        b.begin(mut head, wire, LIMITS)
+        for _i in 0..(state % 9) {
+            state = state ^ (state << 13)
+            state = state ^ (state >> 7)
+            state = state ^ (state << 17)
+            b.field(mut head, names[(state >> 8) % names.len()], values[(state >> 24) % values.len()])
+        }
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        if b.finish(mut head) is .Run { .. } { assert head.path().len() > 0 }
+    }
+}

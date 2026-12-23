@@ -1,0 +1,287 @@
+namespace pseudo
+
+/// What a listener and its protocol let a request head hold.
+@derive(Copy, Eq)
+pub struct Limits {
+    /// Fields, the pseudo-header fields aside.
+    fields: u32,
+    /// Names and values plus 32 bytes per field (RFC 9113 section 6.5.2, RFC 9114 section
+    /// 4.2.2).
+    size: u64,
+}
+
+/// What a request's field section amounts to.
+@derive(Copy, Eq)
+pub enum Verdict {
+    /// A request for the pipeline, with its declared content-length.
+    Run { length: Option<u64> },
+    /// A request answered with this status without being routed. Its head is incomplete.
+    Respond { status: u16 },
+    /// Malformed (RFC 9113 8.1.1, RFC 9114 4.1.2): a stream error.
+    Malformed,
+}
+
+@derive(Copy, Eq)
+priv enum Fate { Accept, Reject { status: u16 }, Malformed }
+
+/// Builds a request head from the fields of a section, in the order they are decoded: `begin`,
+/// `field` or `judged_field` for each one, then `finish`, all with the same head. One builder
+/// serves the requests of a connection one after the other and keeps its buffers.
+pub struct Builder {
+    /// Pseudo-header values and the first Host, until the section ends.
+    priv stage: std.bytes.Bytes,
+    /// Cookie fields joined with `; ` into one, as HTTP/1.1 carries them (RFC 9113 8.2.3).
+    priv cookies: std.bytes.Bytes,
+    priv method: Option<msg.Span>,
+    priv path: Option<msg.Span>,
+    priv authority: Option<msg.Span>,
+    priv host: Option<msg.Span>,
+    priv has_scheme: bool,
+    /// The request line is set: every pseudo-header has been seen.
+    priv has_line: bool,
+    priv has_regular: bool,
+    priv count: u32,
+    priv size: u64,
+    priv wire: Wire,
+    priv limits: Limits,
+    priv length: Option<u64>,
+    priv fate: Fate,
+}
+
+pub fn Builder.new() -> Builder {
+    Builder {
+        stage: std.bytes.Bytes.new(), cookies: std.bytes.Bytes.new(), method: .None, path: .None,
+        authority: .None, host: .None, has_scheme: false, has_line: false, has_regular: false,
+        count: 0, size: 0, wire: .H2, limits: Limits { fields: 0, size: 0 }, length: .None,
+        fate: .Accept,
+    }
+}
+
+/// Starts a section that fills `head`, which is cleared.
+pub fn Builder.begin(mut b: Builder, mut head: msg.RequestHead, wire: Wire, limits: Limits) {
+    head.clear()
+    b.stage.clear()
+    b.cookies.clear()
+    b.method = .None
+    b.path = .None
+    b.authority = .None
+    b.host = .None
+    b.has_scheme = false
+    b.has_line = false
+    b.has_regular = false
+    b.count = 0
+    b.size = 0
+    b.wire = wire
+    b.limits = limits
+    b.length = .None
+    b.fate = .Accept
+}
+
+/// Lets go of a buffer that a large section grew past `keep` bytes.
+pub fn Builder.trim(mut b: Builder, keep: u64) {
+    if b.stage.cap() > keep { b.stage = std.bytes.Bytes.new() }
+    if b.cookies.cap() > keep { b.cookies = std.bytes.Bytes.new() }
+}
+
+/// Takes the next field of the section.
+pub fn Builder.field(mut b: Builder, mut head: msg.RequestHead, name: [u8], value: [u8]) {
+    b.take(mut head, name, value, .None)
+}
+
+/// Takes the next field of an HTTP/2 section, with what `Judged.of` made of it.
+pub fn Builder.judged_field(mut b: Builder, mut head: msg.RequestHead, name: [u8], value: [u8], judged: Judged) {
+    b.take(mut head, name, value, .Some(judged))
+}
+
+/// The verdict on the section, once its last field is in. `head` is whole when it is `Run`.
+pub fn Builder.finish(mut b: Builder, mut head: msg.RequestHead) -> Verdict {
+    if !b.has_line { b.set_line(mut head) }
+    if b.fate == .Accept { b.name_authority(mut head) }
+    match b.fate {
+        .Malformed => .Malformed,
+        .Reject(status) => .Respond { status },
+        .Accept => .Run { length: b.length },
+    }
+}
+
+priv fn Builder.reject(mut b: Builder, status: u16) {
+    if b.fate == .Accept { b.fate = .Reject { status } }
+}
+
+priv fn Builder.staged(mut b: Builder, value: [u8]) -> msg.Span {
+    let start = b.stage.len()
+    b.stage.push_bytes(value)
+    msg.Span.of(start, b.stage.len())
+}
+
+/// The fault of a request that does not name one authority. HTTP/3 calls the request malformed
+/// (RFC 9114 4.3.1); on HTTP/2 it is answered 400, as on HTTP/1.1.
+priv fn Builder.unnamed(b: Builder) -> Fate {
+    match b.wire {
+        .H2 => .Reject { status: 400 },
+        .H3 => .Malformed,
+    }
+}
+
+priv fn Builder.take(mut b: Builder, mut head: msg.RequestHead, name: [u8], value: [u8], judged: Option<Judged>) {
+    // Once the request is refused, the rest of its section is decoded for the decoder's sake
+    // only: a field costs nothing more, however large the entry it refers to.
+    if b.fate != .Accept { return }
+    b.size += name.len() + value.len() + 32
+    if b.size > b.limits.size { return b.reject(431) }
+    let clean = if judged is .Some(j) { j.is_clean } else { is_clean(b.wire, value) }
+    if !clean {
+        b.fate = .Malformed
+        return
+    }
+    if name.len() > 0 && name[0] == ':' { return b.pseudo_field(name, value) }
+    b.has_regular = true
+    b.count += 1
+    if b.count > b.limits.fields { return b.reject(431) }
+    let named = if judged is .Some(j) { j.is_name } else { is_name(name) }
+    if !named {
+        b.fate = .Malformed
+        return
+    }
+    let tag = if judged is .Some(j) { j.tag } else { msg.Known.from_lowercase(name) }
+    if is_connection_specific(tag, value) {
+        b.fate = .Malformed
+        return
+    }
+    match tag {
+        .ContentLength => {
+            let .Some(length) = parse_length(value) else {
+                b.fate = .Malformed
+                return
+            }
+            if b.length is .Some(first) {
+                if first != length { b.fate = .Malformed }
+                return
+            }
+            b.length = .Some(length)
+        }
+        .Cookie => {
+            if b.cookies.len() > 0 { b.cookies.push_bytes("; ") }
+            b.cookies.push_bytes(value)
+            return
+        }
+        .Host => {
+            // One Host, naming an authority, as on HTTP/1.1 (RFC 9112 3.2).
+            if b.host is .Some(_) || (value.len() == 0 && b.wire == .H3) {
+                b.fate = b.unnamed()
+                return
+            }
+            if !msg.is_authority(value) { return b.reject(400) }
+            b.host = .Some(b.staged(value))
+        }
+        _ => {}
+    }
+    if !b.has_line { b.set_line(mut head) }
+    if b.fate == .Accept { head.fields.push_lowercase(name, tag, value, true) }
+}
+
+/// Pseudo-headers come before the other fields, each at most once, and a request has only these
+/// four (RFC 9113 8.3, RFC 9114 4.3).
+priv fn Builder.pseudo_field(mut b: Builder, name: [u8], value: [u8]) {
+    if !b.has_regular {
+        if std.bytes.eq(name, ":method") && b.method is .None {
+            b.method = .Some(b.staged(value))
+            return
+        }
+        if std.bytes.eq(name, ":path") && b.path is .None {
+            b.path = .Some(b.staged(value))
+            return
+        }
+        if std.bytes.eq(name, ":authority") && b.authority is .None {
+            b.authority = .Some(b.staged(value))
+            return
+        }
+        if std.bytes.eq(name, ":scheme") && !b.has_scheme {
+            b.has_scheme = true
+            return
+        }
+    }
+    b.fate = .Malformed
+}
+
+/// Whether every byte is a visible ASCII one.
+priv fn is_visible(d: [u8]) -> bool {
+    for c in d {
+        if c < 0x21 || c > 0x7e { return false }
+    }
+    true
+}
+
+/// Sets the request line once the pseudo-headers are complete.
+priv fn Builder.set_line(mut b: Builder, mut head: msg.RequestHead) {
+    b.has_line = true
+    if b.fate != .Accept { return }
+    // The method and the path become the request line an HTTP/1.1 origin reads: a token and a
+    // target without a space, like the ones the HTTP/1.1 parser accepts.
+    let .Some(m) = b.method else {
+        b.fate = .Malformed
+        return
+    }
+    if !msg.is_token(m.get(b.stage)) {
+        b.fate = .Malformed
+        return
+    }
+    // CONNECT names the host and port in :authority and has neither scheme nor path (RFC 9113
+    // 8.5, RFC 9114 4.4). No tunnel is offered: a method not implemented (RFC 9110 9.1).
+    if std.bytes.eq(m.get(b.stage), "CONNECT") {
+        let has_target = if b.authority is .Some(a) { !a.is_empty() } else { false }
+        if !has_target || b.has_scheme || b.path is .Some(_) {
+            b.fate = .Malformed
+            return
+        }
+        return b.reject(501)
+    }
+    let .Some(p) = b.path else {
+        b.fate = .Malformed
+        return
+    }
+    if p.is_empty() || !b.has_scheme {
+        b.fate = .Malformed
+        return
+    }
+    let version: msg.Version = if b.wire == .H2 { .H2 } else { .H3 }
+    let path = p.get(b.stage)
+    let ok = (path[0] == '/' || std.bytes.eq(path, "*")) && is_visible(path)
+    if ok {
+        head.set_line(m.get(b.stage), path, version) catch { _ => { ok = false } }
+    }
+    if !ok { b.reject(400) }
+}
+
+/// Sets the routing host: `:authority`, else Host. A request with neither, or whose Host names
+/// another authority, is refused; without a Host field one is added, so an HTTP/1.1 origin gets
+/// it.
+priv fn Builder.name_authority(mut b: Builder, mut head: msg.RequestHead) {
+    if b.cookies.len() > 0 { head.fields.push_lowercase("cookie", .Cookie, b.cookies, true) }
+    // An empty `:authority` counts as none on HTTP/2; HTTP/3 forbids it (RFC 9114 4.3.1).
+    if b.authority is .Some(a) {
+        if a.is_empty() {
+            if b.wire == .H3 {
+                b.fate = b.unnamed()
+                return
+            }
+        } else {
+            if !msg.is_authority(a.get(b.stage)) { return b.reject(400) }
+            if b.host is .Some(h) {
+                if !msg.eq_ignore_case(a.get(b.stage), h.get(b.stage)) {
+                    b.fate = b.unnamed()
+                    return
+                }
+            } else {
+                head.fields.push_lowercase("host", .Host, a.get(b.stage), true)
+            }
+            head.set_host(a.get(b.stage))
+            return
+        }
+    }
+    let .Some(h) = b.host else {
+        b.fate = b.unnamed()
+        return
+    }
+    head.set_host(h.get(b.stage))
+}

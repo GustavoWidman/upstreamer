@@ -1,0 +1,97 @@
+namespace pseudo
+
+/// The protocol a head arrived over. The two differ in what a field section may decode to, and
+/// in what they make of a few faults.
+@derive(Copy, Eq)
+pub enum Wire { H2, H3 }
+
+priv const NAME: u8 = 1
+priv const CONTROL: u8 = 2
+
+priv fn build_classes() -> [u8; 256] {
+    let t = [0u8; 256]
+    for i in 0..256u64 {
+        let b = i.to_u8()
+        if msg.is_tchar(b) && !(b >= 'A' && b <= 'Z') { t[i] = t[i] | NAME }
+        if (b < 0x20 && b != '\t') || b == 0x7f { t[i] = t[i] | CONTROL }
+    }
+    t
+}
+
+priv const CLASS: [u8; 256] = build_classes()
+
+/// Whether `name` is a field name a request may carry: a token (RFC 9110 5.6.2) without
+/// uppercase letters, which HTTP/2 and HTTP/3 forbid in names (RFC 9113 8.2.1, RFC 9114 4.2).
+pub fn is_name(name: [u8]) -> bool {
+    for b in name {
+        if CLASS[b.to_u64()] & NAME == 0 { return false }
+    }
+    name.len() > 0
+}
+
+/// Whether `value` holds a control byte other than a tab. NUL, CR and LF would let a value end
+/// the field for a peer that forwards it as HTTP/1.1.
+pub fn has_control(value: [u8]) -> bool {
+    let all: u8 = 0
+    for b in value { all = all | CLASS[b.to_u64()] }
+    all & CONTROL != 0
+}
+
+@inline
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// Whether a field value is one `wire` allows: no control byte but a tab, which the HTTP/1.1
+/// parser refuses, since the request is forwarded as HTTP/1.1. HTTP/2 also forbids a space or a
+/// tab at either end (RFC 9113 8.2.1). HTTP/3 has no such rule, and an HTTP/1.1 origin reads
+/// that padding as optional whitespace.
+pub fn is_clean(wire: Wire, value: [u8]) -> bool {
+    let n = value.len()
+    if wire == .H2 && n > 0 && (is_blank(value[0]) || is_blank(value[n - 1])) { return false }
+    !has_control(value)
+}
+
+/// What `Builder` makes of an HTTP/2 field from its bytes alone: whether the name is a
+/// lowercase token, its tag, and whether the value is one HTTP/2 allows. An HPACK table entry
+/// keeps it, so a field sent by index is not judged again on every request that names it.
+@derive(Copy, Eq)
+pub struct Judged {
+    tag: msg.Known,
+    is_name: bool,
+    is_clean: bool,
+}
+
+pub fn Judged.of(name: [u8], value: [u8]) -> Judged {
+    let ok = is_name(name)
+    let tag: msg.Known = if ok { msg.Known.from_lowercase(name) } else { .Other }
+    Judged { tag, is_name: ok, is_clean: is_clean(.H2, value) }
+}
+
+/// Whether a field is one neither protocol's messages may carry: connection-specific, or TE with
+/// another value than "trailers" (RFC 9113 8.2.2, RFC 9114 4.2).
+pub fn is_connection_specific(tag: msg.Known, value: [u8]) -> bool {
+    match tag {
+        .Connection | .KeepAlive | .ProxyConnection | .TransferEncoding | .Upgrade => true,
+        .Te => !msg.eq_ignore_case(value, "trailers"),
+        _ => false,
+    }
+}
+
+/// Whether a trailer field is one a request may carry: no pseudo-header, and as valid as a field
+/// of a head.
+pub fn is_trailer(wire: Wire, name: [u8], value: [u8]) -> bool {
+    is_name(name) && is_clean(wire, value)
+        && !is_connection_specific(msg.Known.from_lowercase(name), value)
+}
+
+/// A content-length: decimal digits only, within 64 bits.
+pub fn parse_length(value: [u8]) -> Option<u64> {
+    if value.len() == 0 { return .None }
+    let n: u64 = 0
+    for b in value {
+        if b < '0' || b > '9' { return .None }
+        let digit = (b - '0').to_u64()
+        if n > (0xffff_ffff_ffff_ffffu64 - digit) / 10 { return .None }
+        n = n * 10 + digit
+    }
+    .Some(n)
+}

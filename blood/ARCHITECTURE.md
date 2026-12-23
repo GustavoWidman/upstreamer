@@ -40,6 +40,7 @@ everywhere:
 | `pkg/observe` | metric counters and their exposition, access log lines and writers |
 | `pkg/h1` | HTTP/1.1 heads, framing and serialisation |
 | `pkg/huffman`, `pkg/h2` | the Huffman code of HPACK and QPACK; the HTTP/2 connection engine |
+| `pkg/pseudo` | request heads from the pseudo-header fields and fields of HTTP/2 and HTTP/3 |
 | `pkg/tls13` | the TLS 1.3 handshake as messages, without records: server and client, resumption |
 | `pkg/secure` | certificates and their selection, TLS records over TCP |
 | `pkg/quic` | the QUIC v1 transport of a server |
