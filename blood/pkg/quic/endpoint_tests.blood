@@ -68,6 +68,29 @@ test "an endpoint that accepts no connection refuses with a close, and keeps not
     assert s.client.conns.len() == 0 || !s.client.conns[0].live || s.client.conns[0].state == ST_DRAINING
 }
 
+test "a handshake that is not done in its time is dropped, however much the client says" {
+    let server = sim_config(1)
+    server.handshake_timeout_ms = 2000
+    let client = sim_config(2)
+    client.handshake_timeout_ms = 0
+    let s = Sim.with(9, Net.clean(), move server, move client)
+    // Nothing the server sends arrives, so the client says its first flight again and again,
+    // which keeps the connection from being idle.
+    s.drop_server = 1000000
+    s.run(1900 * MS)
+    assert s.server.connections() == 1 && !s.connected[1]
+    s.run(200 * MS)
+    assert s.server.connections() == 0 && !s.closed[1]
+    // A handshake that was done in time is not bound by it.
+    let t = Sim.with(9, Net.clean(), sim_config(1), sim_config(2))
+    t.server.env.cfg.handshake_timeout_ms = 2000
+    assert t.connect()
+    t.start(1, 1000)
+    assert t.finish(1000 * MS)
+    t.run(5000 * MS)
+    assert t.server.connections() == 1 && !t.closed[1]
+}
+
 test "idle connections end after the idle timeout, without a packet" {
     let s = Sim.new(8, Net.clean())
     assert s.connect()

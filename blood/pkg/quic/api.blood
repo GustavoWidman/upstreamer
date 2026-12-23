@@ -76,6 +76,9 @@ pub struct Config {
     pub seed: [u8; 32] = [0u8; 32],
     /// How long a connection without traffic stays open. Zero is never.
     pub max_idle_timeout_ms: u64 = 30000,
+    /// How long a handshake may take, from the connection's first datagram until it is done.
+    /// One that takes longer is dropped without a word. Zero is no bound.
+    pub handshake_timeout_ms: u64 = 10000,
     /// How many streams of each kind the client may have open at once.
     pub max_bidi_streams: u64 = 100,
     pub max_uni_streams: u64 = 100,

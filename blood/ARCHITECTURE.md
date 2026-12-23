@@ -319,8 +319,9 @@ Engine.has_failed(e) -> bool             a connection error ended it, and `Op.Cl
 ```
 
 `cfg.max_head` bounds a field section, encoded and decoded. The endpoint's `max_bidi_streams` is the
-listener's limit of streams, its `max_uni_streams` at least 3, and `max_idle_timeout_ms` the
-keep-alive time: the engine does not time a connection without streams.
+listener's limit of streams, its `max_uni_streams` at least 3, `max_idle_timeout_ms` the keep-alive
+time, since the engine does not time a connection without streams, and `handshake_timeout_ms` the
+header timeout: a handshake not done that long after its first datagram is dropped.
 
 An event of the endpoint goes to the engine of its `conn`:
 
@@ -476,8 +477,8 @@ secure.origin_name(server_name: Option<str>, ip: [u8]) -> Option<tls.ServerName>
 `Handle` is an index and a generation; a stream is its QUIC id (`u64`).
 
 ```
-quic.Config { core: Option<u8>, secret: [u8; 32], seed: [u8; 32], max_idle_timeout_ms, max_bidi_streams,
-    max_uni_streams, stream_receive_window, receive_window, send_window, max_connections, retry_above,
+quic.Config { core: Option<u8>, secret: [u8; 32], seed: [u8; 32], max_idle_timeout_ms, handshake_timeout_ms,
+    max_bidi_streams, max_uni_streams, stream_receive_window, receive_window, send_window, max_connections, retry_above,
     crypto_buffer_size, max_udp_payload, alpn: Vec<Vec<u8>>, epoch_ms }  every field has quinn's default
 quic.Addr { hi: u64, lo: u64, port: u16 }        Addr.v4(a, b, c, d, port) / Addr.v6(ip: [u8; 16], port) / is_v4
     Addr.from_socket(std.sys.SocketAddr) -> Addr     a.socket() -> std.sys.SocketAddr     a.ip() -> std.sys.IpAddr

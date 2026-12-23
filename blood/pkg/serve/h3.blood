@@ -315,6 +315,7 @@ fn h3_bind(mut r: Rt, li: u32, addr: std.sys.SocketAddr) -> i32 needs { sys.Os }
         secret: if r.h3.steered { r.h3.secret } else { r.rng.next() },
         seed: r.rng.next(),
         max_idle_timeout_ms: r.server.keep_alive,
+        handshake_timeout_ms: r.server.header_timeout,
         max_bidi_streams: r.server.max_streams.to_u64(),
         alpn: move alpn,
         epoch_ms: if epoch > 0 { epoch.to_u64() } else { 0 },
