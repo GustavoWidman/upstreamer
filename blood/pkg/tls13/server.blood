@@ -42,6 +42,8 @@ pub struct Server {
     priv peer_params: std.bytes.Bytes
     priv compat: bool
     priv resumed: bool
+    /// Whether the last bytes fed ended a ClientHello that early data follows.
+    priv early_data: bool
     /// Whether the client can resume with a key exchange (`psk_dhe_ke`), so a ticket is of use
     /// to it.
     priv wants_ticket: bool
@@ -64,7 +66,7 @@ pub fn Server.new(seed: [u8; 32], now_ms: u64, alpn: [u8], quic: bool) -> Server
         handshake: blank, application: blank, has_handshake: false, has_application: false,
         inbox: std.bytes.Bytes.new(), out_initial: std.bytes.Bytes.new(), out_handshake: std.bytes.Bytes.new(),
         out_application: std.bytes.Bytes.new(), sni: std.bytes.Bytes.new(), params: std.bytes.Bytes.new(),
-        peer_params: std.bytes.Bytes.new(), compat: false, resumed: false, wants_ticket: false,
+        peer_params: std.bytes.Bytes.new(), compat: false, resumed: false, early_data: false, wants_ticket: false,
     }
 }
 
@@ -97,6 +99,7 @@ priv fn Server.accept(mut h: Server, level: Level, d: [u8], ctx: Context) fails 
         ServerState.Failed => fail alert(INTERNAL_ERROR)
     }
     if d.len == 0 { return }
+    h.early_data = false
     if level != want { fail alert(UNEXPECTED_MESSAGE) }
     if h.inbox.len() + d.len > MESSAGE_MAX + 4 { fail alert(DECODE_ERROR) }
     h.inbox.push_bytes(d)
@@ -140,6 +143,7 @@ priv struct Hello {
     priv name: Option<Rd>
     priv params: Option<Rd>
     priv psk_modes: Option<Rd>
+    priv early_data: bool
     /// The body of `pre_shared_key`, which is the last extension when it is there.
     priv psk: Option<Rd>
 }
@@ -158,7 +162,7 @@ priv fn hello_parse(msg: [u8]) -> Hello fails { Alert } requires msg.len >= 4 {
     if rd_left(compression) == 0 { fail alert(DECODE_ERROR) }
     let hello = Hello {
         session_id, suites, versions: .None, groups: .None, shares: .None, schemes: .None, alpn: .None,
-        name: .None, params: .None, psk_modes: .None, psk: .None,
+        name: .None, params: .None, psk_modes: .None, early_data: false, psk: .None,
     }
     // A hello with no extensions is from TLS 1.2 or older.
     if rd_left(r) == 0 { return hello }
@@ -180,6 +184,10 @@ priv fn hello_parse(msg: [u8]) -> Hello fails { Alert } requires msg.len >= 4 {
             EXT_KEY_SHARE => hello.shares = .Some(body)
             EXT_PSK_MODES => hello.psk_modes = .Some(body)
             EXT_PRE_SHARED_KEY => hello.psk = .Some(body)
+            EXT_EARLY_DATA => {
+                rd_done(body)?
+                hello.early_data = true
+            }
             EXT_QUIC_TRANSPORT_PARAMETERS => hello.params = .Some(body)
             _ => ()
         }
@@ -275,6 +283,8 @@ priv fn Server.client_hello(mut h: Server, msg: [u8], ctx: Context) fails { Aler
         fail alert(UNSUPPORTED_EXTENSION)
     }
     h.compat = rd_left(hello.session_id) != 0
+    // The second hello has no early data (§4.1.2).
+    h.early_data = hello.early_data && !retried
 
     let suite: tls.CipherSuite = loop (i: u64 = 0) {
         if i == SERVER_SUITES.len { fail alert(HANDSHAKE_FAILURE) }
@@ -763,6 +773,10 @@ pub fn Server.suite(h: Server) -> tls.CipherSuite { h.suite }
 
 /// Whether a ticket was accepted: the handshake sent no certificate.
 pub fn Server.resumed(h: Server) -> bool { h.resumed }
+
+/// Whether the last bytes fed ended a ClientHello that early data follows (§4.2.10). None is ever
+/// accepted, and it is sealed under keys this side does not have: over TCP the caller drops it.
+pub fn Server.early_data(h: Server) -> bool { h.early_data }
 
 /// Whether the ClientHello carried a legacy_session_id, to which a server on TCP answers with a
 /// change_cipher_spec record after its first flight (RFC 8446 §D.4).

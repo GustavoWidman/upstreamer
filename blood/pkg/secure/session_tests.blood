@@ -542,6 +542,95 @@ test "the alert of a refused handshake reaches the client" {
     assert m.is_clean() && d.is_ready() && t.is_ready()
 }
 
+/// A record of early data of `len` bytes, sealed under keys no one here has.
+fn early_record(len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([APPLICATION_DATA, 3, 3, (len >> 8).to_u8(), (len & 0xff).to_u8()])
+    for i in 0..len { out.push_byte((i % 251).to_u8()) }
+    out.into_vec()
+}
+
+/// A first record that holds the hello of a client for `example.test` with an empty early_data
+/// extension, and its shares taken out when `bare`.
+fn early_hello(bare: bool) -> Vec<u8> {
+    let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let wire = std.bytes.Bytes.new()
+    let _ = try { c.feed_client(mut rx, mut plain, mut wire, fx_trust())?; true } catch { _ => false }
+    let d: [u8] = wire.view_of()
+    // Past the record's header and the message's: version, random, session id, suites, methods.
+    let at: u64 = 9 + 2 + 32
+    at = at + 1 + d[at].to_u64()
+    at = at + 2 + std.bytes.load_u16_be(d, at).to_u64()
+    at = at + 1 + d[at].to_u64()
+    let exts = std.bytes.Bytes.new()
+    let p: u64 = at + 2
+    while p + 4 <= d.len {
+        let end: u64 = p + 4 + std.bytes.load_u16_be(d, p + 2).to_u64()
+        if bare && std.bytes.load_u16_be(d, p) == 51 { exts.push_bytes([0, 51, 0, 2, 0, 0]) } else { exts.push_bytes(d[p..end]) }
+        p = end
+    }
+    exts.push_bytes([0, 42, 0, 0])
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([HANDSHAKE, 3, 1])
+    out.push_u16_be((at - 5 + 2 + exts.len()).to_u16())
+    out.push_byte(1)
+    out.push_u24_be((at - 9 + 2 + exts.len()).to_u32())
+    out.push_bytes(d[9..at])
+    out.push_u16_be(exts.len().to_u16())
+    out.push_bytes(exts.view_of())
+    out.into_vec()
+}
+
+/// How a server ends that reads `records` after an `early_hello`.
+fn after_early_hello(bare: bool, records: Vec<Vec<u8>>) -> Option<Closed> {
+    let certs = fx_certs()
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    rx.push_bytes(early_hello(bare).view_of())
+    for r in records { rx.push_bytes(r.view_of()) }
+    let end: Option<Closed> = try { s.feed(mut rx, mut plain, mut tx, certs.tls)?; .None } catch { c => .Some(c) }
+    assert plain.len() == 0
+    end
+}
+
+test "early data is dropped up to a record's worth, before the client's flight or its second hello" {
+    for bare in [false, true] {
+        assert after_early_hello(bare, []) is .None
+        assert after_early_hello(bare, [early_record(40), early_record(0), early_record(16343)]) is .None
+        let over: u8 = if bare { tls13.UNEXPECTED_MESSAGE } else { tls13.BAD_RECORD_MAC }
+        assert after_early_hello(bare, [early_record(16384), early_record(1)]) == .Some(refused(over))
+        assert after_early_hello(bare, [early_record(16384), early_record(0)]) == .Some(refused(over))
+    }
+    // A second hello that has begun is not interrupted.
+    let begun: Vec<u8> = [HANDSHAKE, 3, 3, 0, 1, 1]
+    assert after_early_hello(true, [early_record(40), begun.clone()]) is .None
+    assert after_early_hello(true, [begun, early_record(40)]) == .Some(refused(tls13.UNEXPECTED_MESSAGE))
+}
+
+test "a handshake goes on after the early data that was dropped, and no record is dropped later" {
+    let certs = fx_certs()
+    let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    let l = Link.new()
+    let rx = std.bytes.Bytes.new()
+    let _ = try { c.feed_client(mut rx, mut l.at_client, mut l.to_server, fx_trust())?; true } catch { _ => false }
+    let _ = l.server_reads(mut s, certs, 0)
+    assert s.early_left == 0
+    s.early_left = EARLY_DATA_MAX
+    l.to_server.push_bytes(early_record(300).view_of())
+    let _ = l.server_reads(mut s, certs, 0)
+    assert s.early_left == EARLY_DATA_MAX - 300
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.is_clean() && c.is_ready() && s.is_ready() && s.early_left == 0
+    l.to_server.push_bytes(early_record(300).view_of())
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.end_server == .Some(refused(tls13.BAD_RECORD_MAC))
+}
+
 test "a session is used from the side it was made for" {
     let certs = fx_certs()
     let rx = std.bytes.Bytes.new()

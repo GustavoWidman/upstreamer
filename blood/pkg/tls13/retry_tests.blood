@@ -137,6 +137,33 @@ test "a HelloRetryRequest may ask for a cookie alone, and not for nothing" {
     assert same(c.secrets(.Application), s.secrets(.Application))
 }
 
+test "a server says that early data follows a first hello, and never after another" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let c = Client.new(fx_seed(93), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, .None)
+    let bare: Vec<u8> = with(bare_hello(mut c).view_of(), EXT_EARLY_DATA, "")
+    let s = Server.new(fx_seed(94), FX_NOW_MS, ALPN_H2_H1, false)
+    c.hello.clear()
+    c.hello.push_bytes(bare.view_of())
+    let half: u64 = bare.len() / 2
+    let retry = std.bytes.Bytes.new()
+    let second = std.bytes.Bytes.new()
+    try {
+        s.feed(.Initial, bare.view_of()[0..half], ctx)?
+        assert !s.early_data()
+        s.feed(.Initial, bare.view_of()[half..bare.len()], ctx)?
+        assert s.early_data()
+        s.take(.Initial, mut retry)
+        c.feed(.Initial, retry.view_of(), fx_trust())?
+        c.take(.Initial, mut second)
+        let again: Vec<u8> = with(second.view_of(), EXT_EARLY_DATA, "")
+        s.feed(.Initial, again.view_of()[0..half], ctx)?
+        assert !s.early_data()
+        s.feed(.Initial, again.view_of()[half..again.len()], ctx)?
+        assert !s.early_data() && s.secrets(.Handshake) is .Some
+    } catch { Alert { .. } => { assert false } }
+    assert refusal(with(bare.view_of(), EXT_EARLY_DATA, [0]).view_of(), false) == DECODE_ERROR
+}
+
 /// What a client answers to a HelloRetryRequest that carries a cookie of `len` bytes: the
 /// alert, or 0 and its second hello.
 fn cookie_answer(len: u64) -> (u8, Vec<u8>) {

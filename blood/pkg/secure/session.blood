@@ -41,6 +41,10 @@ priv const COMPAT_RECORD: [u8; 6] = [CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1]
 priv const COMPAT_RECORDS_MAX: u8 = 2
 /// How many records in a row may carry no application data.
 priv const MAX_QUIET_RECORDS: u32 = 32
+/// How many bytes of early data that no key opens a server drops: a client may hold a ticket
+/// from a server that took early data, and its first flight is then lost, not the connection
+/// (§4.2.10). It is one full record, as in BoringSSL and rustls.
+priv const EARLY_DATA_MAX: u64 = 16384
 /// The longest NewSessionTicket a client keeps bytes for: more than any real ticket.
 priv const TICKET_MESSAGE_MAX: u64 = 16384
 /// The longest hello a session waits for before it lets an engine refuse it.
@@ -78,6 +82,8 @@ pub struct Session {
     /// which leaves in front of the first application data.
     priv flight: std.bytes.Bytes
     priv quiet: u32
+    /// Server side: how many bytes of early data may still be dropped.
+    priv early_left: u64
     priv owe_update: bool
     priv began: bool
     priv hello_out: bool
@@ -116,6 +122,7 @@ priv fn Session.blank(is_server: bool, now_ms: u64) -> Session {
         inbox: std.bytes.Bytes.new(),
         flight: std.bytes.Bytes.new(),
         quiet: 0,
+        early_left: 0,
         owe_update: false,
         began: false,
         hello_out: false,
@@ -371,14 +378,24 @@ priv fn Session.record(mut s: Session, rx: [u8], mut plain: std.bytes.Bytes) -> 
     }
     if !s.open.live {
         if ty == ALERT { return (whole, s.alert(body)?) }
+        // After a HelloRetryRequest, early data goes by until the second ClientHello begins.
+        if ty == APPLICATION_DATA && s.drops_early(len) { return (whole, Step.Next) }
         if ty != HANDSHAKE || len == 0 { fail refused(tls13.UNEXPECTED_MESSAGE) }
+        s.early_left = 0
         s.inbox.push_bytes(body)
         return (whole, Step.Engine)
     }
     if ty != APPLICATION_DATA { fail refused(tls13.UNEXPECTED_MESSAGE) }
     if s.stage == Stage.Handshake {
         let inbox: std.bytes.Bytes = std.mem.take(mut s.inbox)
-        let inner: u8 = try { s.open.open(rx[0..HEADER], body, mut inbox)? } catch { c => fail c }
+        let opened: Result<u8, Closed> = try { .Ok(s.open.open(rx[0..HEADER], body, mut inbox)?) } catch { c => .Err(c) }
+        if opened is .Err(c) && c.alert == tls13.BAD_RECORD_MAC && s.drops_early(len) {
+            s.inbox = inbox
+            return (whole, Step.Next)
+        }
+        // The first record that opens ends the early data.
+        s.early_left = 0
+        let inner: u8 = opened?
         if inner == ALERT {
             let step: Step = s.alert(inbox.view_of())?
             return (whole, step)
@@ -406,6 +423,15 @@ priv fn Session.record(mut s: Session, rx: [u8], mut plain: std.bytes.Bytes) -> 
     plain.truncate(mark)
     s.after_handshake()?
     (whole, Step.Next)
+}
+
+/// Whether a record of `len` bytes that no key opens is early data to drop.
+priv fn Session.drops_early(mut s: Session, len: u64) -> bool {
+    // An empty record is not free, or a client could send them without end.
+    let cost: u64 = if len == 0 { 1 } else { len }
+    if cost > s.early_left { return false }
+    s.early_left = s.early_left - cost
+    true
 }
 
 /// Reads one whole record of a TLS 1.2 connection (RFC 5246 §6.2): its type is in its header,
@@ -699,6 +725,7 @@ priv fn Session.server_step(mut s: Session, mut tx: std.bytes.Bytes, ctx: tls13.
         h.wipe()
         fail refused(code)
     }
+    if h.early_data() && s.level == tls13.Level.Initial { s.early_left = EARLY_DATA_MAX }
     // ServerHello or HelloRetryRequest, in the clear.
     if h.pending(tls13.Level.Initial) > 0 {
         let flight: std.bytes.Bytes = std.mem.take(mut s.flight)
