@@ -244,7 +244,7 @@ fn proxy_connect(mut r: Rt, spec: plan.OriginSpec, mut j: Job, pooled: bool) -> 
         let t = r.pools.checkout(j.slot) ?? break
         let ui = token_index(t)
         let u = match r.ups.take(ui) { .Some(u) => u, .None => continue }
-        let _ = r.ups.flags_of(ui)
+        u.s.note(r.ups.flags_of(ui))
         // The origin may have closed it, or sent bytes nobody asked for, while it was idle.
         if !sys.is_reusable(u.s.fd) {
             u.s.dead = true

@@ -274,9 +274,13 @@ fn dispatch(mut k: Core, t: u64, f: u8) needs { sys.Os } {
         let idle = false
         if k.rt.ups.items[i.to_u64()] is .Some(u) {
             job = u.job
-            idle = u.phase is .Idle
+            // A pooled connection has nothing to say: the origin closed it, or broke the protocol.
+            // An edge from before it was pooled, such as its room to write, says neither.
+            if u.phase is .Idle {
+                if sys.is_reusable(u.s.fd) { return }
+                idle = true
+            }
         }
-        // A pooled connection has nothing to say: the origin closed it, or broke the protocol.
         if idle { k.rt.close_up(i) } else if job != NONE { run_job(mut k, job) }
     } else if kind == KIND_JOB {
         if k.rt.jobs.is_current(i, token_gen(t)) { run_job(mut k, i) }
