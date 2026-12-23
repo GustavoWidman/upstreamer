@@ -100,7 +100,13 @@ fn Half.nonce(h: Half) -> [u8; 12] {
 
 /// Appends to `tx` one protected record of inner type `ty` that carries `d`.
 fn Half.seal(mut h: Half, ty: u8, d: [u8], mut tx: std.bytes.Bytes) requires h.live && d.len <= MAX_PLAINTEXT {
-    let len: u64 = d.len + 1 + TAG
+    h.seal2(ty, d, "", mut tx)
+}
+
+/// Appends to `tx` one protected record of inner type `ty` that carries `a` and then `b`,
+/// neither copied on the way.
+fn Half.seal2(mut h: Half, ty: u8, a: [u8], b: [u8], mut tx: std.bytes.Bytes) requires h.live && a.len + b.len <= MAX_PLAINTEXT {
+    let len: u64 = a.len + b.len + 1 + TAG
     let header: [u8; 5] = [APPLICATION_DATA, 3, 3, (len >> 8).to_u8(), (len & 0xff).to_u8()]
     let inner: [u8; 1] = [ty]
     let nonce: [u8; 12] = h.nonce()
@@ -108,9 +114,9 @@ fn Half.seal(mut h: Half, ty: u8, d: [u8], mut tx: std.bytes.Bytes) requires h.l
     tx.push_bytes(header)
     // Neither call fails for a record's worth of bytes.
     if h.suite.aead() is tls.AeadAlg.ChaCha20Poly1305 {
-        try { std.crypto.chacha20_poly1305_seal_spans(h.chacha, nonce, header, d, "", inner, mut tx)? } catch { _ => tx.truncate(mark) }
+        try { std.crypto.chacha20_poly1305_seal_spans(h.chacha, nonce, header, a, b, inner, mut tx)? } catch { _ => tx.truncate(mark) }
     } else {
-        try { h.aes.seal_spans(nonce, header, d, "", inner, mut tx)? } catch { _ => tx.truncate(mark) }
+        try { h.aes.seal_spans(nonce, header, a, b, inner, mut tx)? } catch { _ => tx.truncate(mark) }
     }
     h.seq = h.seq + 1
 }

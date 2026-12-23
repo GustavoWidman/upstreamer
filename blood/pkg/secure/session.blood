@@ -207,17 +207,37 @@ pub fn Session.feed_client(mut s: Session, mut rx: std.bytes.Bytes, mut plain: s
     }
 }
 
+/// Either side, once the handshake is complete: reads records as `feed` does, without the
+/// certificates or the roots that only a handshake looks at.
+pub fn Session.open(mut s: Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) fails { Closed } {
+    try { s.read(mut rx, mut plain)? } catch {
+        c => {
+            s.give_up(c, mut tx)
+            rx.clear()
+            fail c
+        }
+    }
+}
+
 /// Appends to `tx` the records that carry `d`, each as full as it can be. Nothing before the
 /// handshake is complete, after `close`, or once the session has failed.
-pub fn Session.seal(mut s: Session, d: [u8], mut tx: std.bytes.Bytes) {
-    if s.stage != Stage.Ready || s.closed || d.len == 0 { return }
+pub fn Session.seal(mut s: Session, d: [u8], mut tx: std.bytes.Bytes) { s.seal2(d, "", mut tx) }
+
+/// `seal` of `head` followed by `body`, as one run of bytes: a record takes the end of `head`
+/// and the start of `body` together, and neither is copied on the way.
+pub fn Session.seal2(mut s: Session, head: [u8], body: [u8], mut tx: std.bytes.Bytes) {
+    let total: u64 = head.len + body.len
+    if s.stage != Stage.Ready || s.closed || total == 0 { return }
     s.flush(mut tx)
     let at: u64 = 0
-    while at < d.len {
-        let n: u64 = if d.len - at < MAX_PLAINTEXT { d.len - at } else { MAX_PLAINTEXT }
+    while at < total {
+        let end: u64 = if total - at < MAX_PLAINTEXT { total } else { at + MAX_PLAINTEXT }
         s.update_if_due(mut tx)
-        s.seal.seal(APPLICATION_DATA, d[at..at + n], mut tx)
-        at = at + n
+        let a: [u8] = if at < head.len { head[at..if end < head.len { end } else { head.len }] } else { head[0..0] }
+        let from: u64 = if at > head.len { at - head.len } else { 0 }
+        let to: u64 = if end > head.len { end - head.len } else { 0 }
+        s.seal.seal2(APPLICATION_DATA, a, body[from..to], mut tx)
+        at = end
     }
 }
 
@@ -239,6 +259,20 @@ priv fn Session.serve(mut s: Session, mut rx: std.bytes.Bytes, mut plain: std.by
         used = used + len
         if step == Step.Wait { break }
         if step == Step.Engine { s.server_step(mut tx, ctx)? }
+    }
+    if s.peer_closed { rx.clear() } else { rx.consume(used) }
+}
+
+priv fn Session.read(mut s: Session, mut rx: std.bytes.Bytes, mut plain: std.bytes.Bytes) fails { Closed } {
+    if s.stage == Stage.Failed { fail s.failure }
+    if s.stage != Stage.Ready { fail refused(tls13.INTERNAL_ERROR) }
+    let used: u64 = 0
+    while !s.peer_closed {
+        let (len, step) = s.record(rx.view_of()[used..rx.len()], mut plain)?
+        used = used + len
+        if step == Step.Wait { break }
+        // No record of a finished handshake waits for a handshake step.
+        if step == Step.Engine { fail refused(tls13.INTERNAL_ERROR) }
     }
     if s.peer_closed { rx.clear() } else { rx.consume(used) }
 }

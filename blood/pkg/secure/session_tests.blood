@@ -554,6 +554,62 @@ test "no change to the bytes of a handshake does anything but end it" {
     assert ended > 200
 }
 
+test "a ready session opens records without certificates or roots" {
+    let certs = fx_certs()
+    let l = Link.new()
+    let (c, s) = connected(mut l, certs, "example.test", .None, 0)
+    c.seal("request", mut l.to_server)
+    let got: bool = try { s.open(mut l.to_server, mut l.at_server, mut l.to_client)?; true } catch { _ => false }
+    assert got && std.bytes.eq(l.at_server.view_of(), "request") && l.to_server.len() == 0 && l.to_client.len() == 0
+    // The client reads the ticket and the response, and an answer to a key update is owed as before.
+    s.seal("response", mut l.to_client)
+    let read: bool = try { c.open(mut l.to_client, mut l.at_client, mut l.to_server)?; true } catch { _ => false }
+    assert read && std.bytes.eq(l.at_client.view_of(), "response") && c.take_ticket() is .Some(_)
+    ask_update(mut c, 1, mut l.to_server)
+    c.close(mut l.to_server)
+    let closed: bool = try { s.open(mut l.to_server, mut l.at_server, mut l.to_client)?; true } catch { _ => false }
+    assert closed && s.owe_update && s.peer_closed()
+    // A record that is refused ends the session as in `feed`: the alert is left to send.
+    let m = Link.new()
+    let (d, t) = connected(mut m, certs, "example.test", .None, 0)
+    m.to_server.push_bytes(COMPAT_RECORD)
+    let end: Option<Closed> = try { t.open(mut m.to_server, mut m.at_server, mut m.to_client)?; .None } catch { e => .Some(e) }
+    assert end == .Some(refused(tls13.UNEXPECTED_MESSAGE)) && m.to_client.len() == 5 + 2 + 17 && m.to_server.len() == 0
+    let _ = d
+}
+
+test "a session that is not ready opens nothing" {
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let end: Option<Closed> = try { s.open(mut rx, mut plain, mut tx)?; .None } catch { e => .Some(e) }
+    assert end == .Some(refused(tls13.INTERNAL_ERROR))
+}
+
+test "a head and a body fill records together" {
+    let certs = fx_certs()
+    let data = pattern(40_000)
+    for cut in [0u64, 1, 300, 16_383, 16_384, 16_385, 20_000, 32_768, 39_999, 40_000] {
+        let l = Link.new()
+        let (c, s) = connected(mut l, certs, "example.test", .None, 0)
+        let whole = std.bytes.Bytes.new()
+        c.seal(data.view_of(), mut whole)
+        c.seal.seq = 0
+        c.seal2(data.view_of()[0..cut], data.view_of()[cut..40_000], mut l.to_server)
+        // The same records as the bytes in one piece: two full ones and the rest.
+        assert std.bytes.eq(l.to_server.view_of(), whole.view_of()) && whole.len() == 40_000 + 3 * 22
+        l.run(mut c, mut s, certs, fx_trust(), 0)
+        assert l.is_clean() && std.bytes.eq(l.at_server.view_of(), data.view_of())
+    }
+    let l = Link.new()
+    let (c, _) = connected(mut l, certs, "example.test", .None, 0)
+    c.seal2("", "", mut l.to_server)
+    assert l.to_server.len() == 0
+    c.seal2("HTTP/1.1 200 OK\r\n\r\n", "body", mut l.to_server)
+    assert l.to_server.len() == 19 + 4 + 22
+}
+
 @budget(max_heap_allocs: 0)
 fn steady_session(mut c: Session, mut s: Session, certs: Certs, data: [u8], mut wire: std.bytes.Bytes, mut plain: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool {
     let ok: bool = true
@@ -562,6 +618,11 @@ fn steady_session(mut c: Session, mut s: Session, certs: Certs, data: [u8], mut 
         c.seal(data, mut wire)
         let fed: bool = try { s.feed(mut wire, mut plain, mut tx, certs.tls)?; true } catch { _ => false }
         ok = ok && fed && plain.len() == data.len && wire.len() == 0 && tx.len() == 0
+        // The other direction, a head and a body in one record, read without a context.
+        plain.clear()
+        s.seal2(data[0..data.len / 3], data[data.len / 3..data.len], mut wire)
+        let read: bool = try { c.open(mut wire, mut plain, mut tx)?; true } catch { _ => false }
+        ok = ok && read && plain.len() == data.len && wire.len() == 0 && tx.len() == 0
     }
     ok
 }
@@ -576,6 +637,9 @@ test "a session in use allocates nothing once its buffers have grown" {
     let tx = std.bytes.Bytes.new()
     c.seal(data.view_of(), mut wire)
     let _ = try { s.feed(mut wire, mut plain, mut tx, certs.tls)?; true } catch { _ => false }
+    // The server's first data carries its ticket, which the client keeps.
+    s.seal(data.view_of(), mut wire)
+    let _ = try { c.open(mut wire, mut plain, mut tx)?; true } catch { _ => false }
     assert steady_session(mut c, mut s, certs, data.view_of(), mut wire, mut plain, mut tx)
     assert steady_session(mut c, mut s, certs, data.view_of()[0..100], mut wire, mut plain, mut tx)
 }
