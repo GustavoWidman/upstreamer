@@ -1,0 +1,131 @@
+namespace serve
+
+/// Whether the core has ended, given a few turns.
+priv fn World.stops(mut w: World) -> bool needs { sys.Os, std.sys.Clock } {
+    for _i in 0..50 {
+        w.step()
+        if w.k.rt.stopped { return true }
+    }
+    false
+}
+
+/// Runs the core until it has stopped.
+priv fn World.until_stopped(mut w: World) -> bool needs { sys.Os, std.sys.Clock } {
+    let until = patience()
+    while std.perf.now_ns() < until {
+        w.step()
+        if w.k.rt.stopped { return true }
+    }
+    false
+}
+
+test "a drain closes a connection that rests and lets a request finish, with Connection: close" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'when':{'path':'/here'},'respond':{'body':'here'}},{'proxy':'${url(o)}'}]")?
+        let rests = w.client(GET.replace("GET /", "GET /here"))
+        assert w.until(mut rests, "here")
+        let busy = w.client(GET)
+        let up = w.accepted(o)
+        assert w.until(mut up, "\r\n\r\n")
+        w.drain(10_000)
+        assert w.until_over(mut rests)
+        assert w.k.rt.clients.live == 1
+        assert !w.stops()
+        // Nobody else is let in.
+        let late = sys.connect_tcp(w.addr) ?? -1
+        w.turns(20)
+        assert w.k.rt.clients.live == 1
+        if late >= 0 { sys.close(late) }
+        w.send(mut up, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nlast")
+        assert w.until_over(mut busy)
+        assert busy.has("\r\nconnection: close\r\n") && busy.text().ends_with("last")
+        assert w.until_stopped()
+        for p in [rests.fd, busy.fd, up.fd] { sys.close(p) }
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "a request that arrives as the drain starts is answered" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let w = World.new("", "[{'respond':{'body':'here'}}]")?
+        let c = w.client(GET)
+        assert w.until(mut c, "here")
+        let fresh = w.connect()
+        assert w.k.rt.clients.live <= 2
+        let until = patience()
+        while w.k.rt.clients.live < 2 && std.perf.now_ns() < until { w.step() }
+        c.got.clear()
+        // Sent, and the core has not looked at its sockets since.
+        let _ = c.send(std.bytes.of_str(GET))
+        let _ = fresh.send(std.bytes.of_str(GET))
+        let wait = std.perf.now_ns() + 20_000_000
+        while std.perf.now_ns() < wait {}
+        w.drain(10_000)
+        assert w.until_over(mut c)
+        assert c.has("here") && c.has("connection: close")
+        assert w.until_over(mut fresh)
+        assert fresh.has("here")
+        assert w.until_stopped()
+        c.close()
+        fresh.close()
+        w.end()
+    }
+}
+
+test "a connection that has carried no request does not hold a drain for long" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let w = World.new("", "[{'respond':{'body':'here'}}]")?
+        let c = w.connect()
+        let until = patience()
+        while w.k.rt.clients.live == 0 && std.perf.now_ns() < until { w.step() }
+        w.drain(60_000)
+        assert !w.stops()
+        w.pass(LINGER_NS / 1_000_000 + 1)
+        assert w.stops()
+        c.close()
+        w.end()
+    }
+}
+
+test "the deadline and a second stop cut what still runs, and nothing is left of it" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        for second in [false, true] {
+            let o = origin()
+            let w = World.new("", "[{'proxy':'${url(o)}'}]")?
+            let waits = w.client(GET)
+            let up = w.accepted(o)
+            assert w.until(mut up, "\r\n\r\n")
+            // A tunnel, and a response that has begun.
+            let tunnel = w.client("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: chat\r\n\r\n")
+            let far = w.accepted(o)
+            assert w.until(mut far, "\r\n\r\n")
+            w.send(mut far, "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: chat\r\n\r\n")
+            assert w.until(mut tunnel, "\r\n\r\n")
+            let begun = w.client(GET)
+            let half = w.accepted(o)
+            assert w.until(mut half, "\r\n\r\n")
+            w.send(mut half, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf")
+            assert w.until(mut begun, "half")
+            w.drain(5_000)
+            assert !w.stops()
+            // A tunnel carries on until then.
+            w.send(mut tunnel, "ping")
+            assert w.until(mut far, "ping")
+            assert !w.stops()
+            if second { w.drain(0) } else { w.pass(5_001) }
+            assert w.stops()
+            cut_clients(mut w.k)
+            assert w.is_quiet()
+            assert w.k.rt.ups.live == 0
+            for fd in [waits.fd, tunnel.fd, begun.fd, up.fd, far.fd, half.fd] {
+                let q = Peer.of(fd)
+                assert w.until_over(mut q)
+                q.close()
+            }
+            sys.close(o)
+            w.end()
+        }
+    }
+}

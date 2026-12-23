@@ -81,13 +81,28 @@ pub fn run(index: u16, cores: u16, inbox: Mailbox, reports: std.sync.Channel<Fro
     if failed == 0 {
         report(reports, .Listening { core: index, generation })
         while !k.rt.stopped { turn(mut k, inbox, reports, questions) }
-        h2_stop(mut k)
+        cut_clients(mut k)
         report(reports, .Drained { core: index })
     }
     inbox.waker.with { mut w => { w = .None } }
     std.sync.Channel.close(inbox.inbox)
     k.finish()
     if failed == 0 { 0 } else { 1 }
+}
+
+/// The core ends: the connections still open are cut by their drivers, so that their requests
+/// leave a record and give back what they hold of an origin.
+fn cut_clients(mut k: Core) needs { sys.Os } {
+    if k.rt.clients.live > 0 { observe.log.warn("core ${k.rt.index}: ${k.rt.clients.live} connections cut at the shutdown deadline") }
+    h2_stop(mut k)
+    for i in 0..k.rt.clients.items.len() {
+        let ci = i.to_u32()
+        let c = match k.rt.clients.take(ci) { .Some(c) => c, .None => continue }
+        c.s.dead = true
+        let h1 = c.kind is .H1
+        k.rt.clients.put(ci, move c)
+        if h1 { run_client(mut k, ci) }
+    }
 }
 
 /// Gives back everything the core holds.
@@ -457,7 +472,12 @@ fn start_drain(mut k: Core, deadline_ns: u64) needs { sys.Os } {
     h3_drain(mut k)
     probes_stop(mut k.rt)
     for i in 0..k.rt.clients.items.len() {
-        if k.rt.clients.items[i] is .Some(_) { k.rt.wake_client(i.to_u32()) }
+        if k.rt.clients.items[i] is .Some(_) {
+            // One wait reports a bounded number of sockets, so a request may be there that the
+            // core has not heard of: an idle connection reads before it closes.
+            k.rt.clients.raise(i.to_u32(), READABLE)
+            k.rt.wake_client(i.to_u32())
+        }
     }
 }
 
