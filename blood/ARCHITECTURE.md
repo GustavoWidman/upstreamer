@@ -437,13 +437,15 @@ secure.origin_name(server_name: Option<str>, ip: [u8]) -> Option<tls.ServerName>
 ```
 quic.Config { core: Option<u8>, secret: [u8; 32], seed: [u8; 32], max_idle_timeout_ms, max_bidi_streams,
     max_uni_streams, stream_receive_window, receive_window, send_window, max_connections, retry_above,
-    crypto_buffer_size, max_udp_payload, alpn: Vec<Vec<u8>> }           every field has quinn's default
+    crypto_buffer_size, max_udp_payload, alpn: Vec<Vec<u8>>, epoch_ms }  every field has quinn's default
 quic.Addr { hi: u64, lo: u64, port: u16 }        Addr.v4(a, b, c, d, port) / Addr.v6(ip: [u8; 16], port) / is_v4
+    Addr.from_socket(std.sys.SocketAddr) -> Addr     a.socket() -> std.sys.SocketAddr     a.ip() -> std.sys.IpAddr
 quic.Transmit { to: Addr, from: Addr, ecn: u8, len: u64, segment: u64 }  len bytes of out, cut every segment bytes
 quic.Read { n: u64, end: bool }
 
 Endpoint.new(move cfg: Config) -> Endpoint
-Endpoint.receive(mut e, now_ns: u64, from: Addr, to: Addr, ecn: u8, mut d: [u8], certs)     one datagram
+Endpoint.receive(mut e, now_ns: u64, from: Addr, to: Addr, ecn: u8, mut d: [u8], certs: tls13.Context)
+                                                 one datagram, which is opened in place
 Endpoint.transmit(mut e, now_ns: u64, max_datagrams: u64, mut out: Bytes) -> Option<Transmit>
 Endpoint.deadline(e) -> Option<u64>              Endpoint.expire(mut e, now_ns: u64)
 Endpoint.next_event(mut e) -> Option<Event>
@@ -452,14 +454,15 @@ Endpoint.next_event(mut e) -> Option<Event>
     Writable { conn, stream }                    after a write that took less than it was given
     Stopped { conn, stream, code }               STOP_SENDING; the stream is reset without a call
     Reset { conn, stream, code }                 RESET_STREAM
-    Closed { conn, reason: quic.Reason }         TimedOut, Peer { code, application }, Local, Reset, Error { code }
+    Closed { conn, reason: quic.Reason }         TimedOut, Peer { code, application }, Local, Reset, Error { code };
+                                                 only for a connection that was Connected, and its last event
 Endpoint.read(mut e, conn, stream, mut out: Bytes, max: u64) -> Read
 Endpoint.write(mut e, conn, stream, d: [u8]) -> u64          Endpoint.room(e, conn, stream) -> u64
 Endpoint.finish(mut e, conn, stream)             Endpoint.reset(mut e, conn, stream, code: u64)
 Endpoint.stop(mut e, conn, stream, code: u64)    Endpoint.open_uni(mut e, conn) / open_bidi -> Option<u64>
 Endpoint.close(mut e, conn, code: u64, reason: [u8])         Endpoint.close_all(mut e, code, reason)
 Endpoint.is_delivered(e, conn) -> bool           the peer has acknowledged every stream byte and end written so far
-Endpoint.set_accepting(mut e, bool)              Endpoint.connections(e) -> u64
+Endpoint.set_accepting(mut e, bool)              Endpoint.connections(e) -> u64, those in a handshake or closing too
 Endpoint.remote(e, conn) -> Option<Addr>         Endpoint.server_name(e, conn, mut out: Bytes) / alpn -> bool
 quic.core_of(secret: [u8; 32], d: [u8]) -> Option<u8>        the core a short-header datagram belongs to
 quic.is_bidi(stream) / quic.by_client(stream) -> bool
@@ -467,7 +470,23 @@ quic.is_bidi(stream) / quic.by_client(stream) -> bool
 
 The time is nanoseconds of a monotonic clock. `transmit` serves the connections that have
 something to send in turn, one call each; the caller repeats it until `.None`, then sleeps until
-`deadline`. `certs` goes to `tls13.Server.feed` as it is.
+`deadline` and calls `expire`. `certs` goes to `tls13.Server.feed` as it is. `Config.epoch_ms` is
+the Unix time in milliseconds at the zero of that clock: the handshake dates its tickets with it.
+
+`close` and `close_all` give `Closed` at once and leave the connection sending its
+CONNECTION_CLOSE for three probe timeouts; a call with the handle of a connection that is closed
+does nothing, and `is_delivered` is false for it. A stream's calls do nothing once the stream is
+over. `segment` of a `Transmit` is the size of every datagram in `out` but the last, which may be
+shorter: the buffer goes to the socket in one call with that as its segment size.
+
+An endpoint's connection ids are eight bytes: `Config.core`, three random bytes, and four bytes
+of a keyed hash of the first four, so `core_of` names the core of a short-header datagram without
+a table and nobody else can aim one at a core. For a long header it answers `.None`: a handshake
+stays on the core its first packet arrived at. A datagram for an id this core gave out and no
+longer knows is answered with a stateless reset. With `retry_above` handshakes in progress a
+first packet without a token gets a Retry, and with `max_connections` open or after
+`set_accepting(false)` it is refused. The congestion controller is CUBIC with pacing, as quinn's
+default is.
 
 What `quic` asks of `tls13.Server`: handshake bytes in and out per encryption level (Initial,
 Handshake, 1-RTT), with partial messages kept inside and bounded; the cipher suite and both
