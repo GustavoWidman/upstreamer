@@ -37,6 +37,8 @@ priv const RETRY_RANDOM: [u8; 32] = [
 
 /// The longest handshake message taken. The largest real one is a Certificate.
 priv const MESSAGE_MAX: u64 = 65536
+/// The most bytes the extensions of one hello hold: their length is 16 bits (§4.1.2).
+priv const EXTENSIONS_MAX: u64 = 65535
 
 priv fn alert(code: u8) -> Alert { Alert { code } }
 

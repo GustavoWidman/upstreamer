@@ -128,7 +128,11 @@ pub fn Ticket.wipe(mut t: Ticket) { zero(mut t.psk) }
 /// Writes the ClientHello (§4.1.2) into `hello`, with a share for the current group, the cookie
 /// a HelloRetryRequest gave, and the ticket when `with_psk`. `prefix` is the transcript before
 /// this hello, which a binder covers: empty for the first hello.
-priv fn Client.write_hello(mut h: Client, with_psk: bool, prefix: Option<Transcript>) {
+///
+/// The extensions of a hello are counted in 16 bits. A ticket whose identity does not fit in
+/// what is left is not offered. A cookie that does not fit leaves no hello to send: the answer
+/// is false, and nothing is queued.
+priv fn Client.write_hello(mut h: Client, with_psk: bool, prefix: Option<Transcript>) -> bool {
     let out = std.mem.take(mut h.hello)
     out.clear()
     let random: [u8; 32] = [0; 32]
@@ -205,17 +209,33 @@ priv fn Client.write_hello(mut h: Client, with_psk: bool, prefix: Option<Transcr
     if h.quic {
         let ext: u64 = open_ext(mut out, EXT_QUIC_TRANSPORT_PARAMETERS)
         out.push_bytes(h.params.view_of())
+        if out.len() - exts > EXTENSIONS_MAX {
+            h.hello = out
+            return false
+        }
         close_len(mut out, ext, 2)
     }
+    h.offered_psk = false
+    let room: u64 = EXTENSIONS_MAX - (out.len() - exts)
     if h.cookie.len() > 0 {
+        // The extension's header and the length of the cookie come before it.
+        if room < 6 || h.cookie.len() > room - 6 {
+            h.hello = out
+            return false
+        }
+        room = room - 6 - h.cookie.len()
         let ext: u64 = open_ext(mut out, EXT_COOKIE)
         let held: u64 = open_len(mut out, 2)
         out.push_bytes(h.cookie.view_of())
         close_len(mut out, held, 2)
         close_len(mut out, ext, 2)
     }
-    h.offered_psk = false
-    if with_psk && h.ticket is .Some(t) {
+    // pre_shared_key around an identity: its header, the list with the age, and one binder.
+    let fits: bool = match h.ticket {
+        .Some(t) => room >= 15 + 48 && t.identity.len() <= room - 15 - 48
+        .None => false
+    }
+    if with_psk && fits && h.ticket is .Some(t) {
         let hash: tls.HashAlg = t.suite.hash()
         let n: u64 = hash.len()
         // pre_shared_key is last (§4.2.11): one identity, then one binder over all before it.
@@ -256,6 +276,7 @@ priv fn Client.write_hello(mut h: Client, with_psk: bool, prefix: Option<Transcr
     }
     h.out_initial.push_bytes(out.view_of())
     h.hello = out
+    true
 }
 
 /// Takes handshake bytes that arrived at `level`, split in any way. On failure the connection
@@ -410,7 +431,8 @@ priv fn Client.server_hello(mut h: Client, msg: [u8]) fails { Alert } requires m
             .Some(t) => h.offered_psk && t.suite.hash() == hash
             .None => false
         }
-        h.write_hello(keep, .Some(h.transcript.clone()))
+        // A cookie too long to send back beside the rest of the hello cannot be answered.
+        if !h.write_hello(keep, .Some(h.transcript.clone())) { fail alert(ILLEGAL_PARAMETER) }
         h.transcript.update(h.hello.view_of())
         return
     }
@@ -695,8 +717,7 @@ pub fn Client.take(mut h: Client, level: Level, mut out: std.bytes.Bytes) {
             .Some(t) => t.is_fresh(h.now_ms)
             .None => false
         }
-        h.write_hello(offer, .None)
-        h.state = ClientState.ServerHello
+        h.state = if h.write_hello(offer, .None) { ClientState.ServerHello } else { ClientState.Failed }
     }
     match level {
         Level.Initial => { out.push_bytes(h.out_initial.view_of()); h.out_initial.clear() }

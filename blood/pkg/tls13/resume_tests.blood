@@ -241,3 +241,34 @@ test "a wiped context opens the tickets of neither key" {
     let none: [u8; 32] = [0; 32]
     assert std.bytes.eq(ctx.tickets.current.secret, none) && std.bytes.eq(ctx.tickets.previous.secret, none) && !ctx.tickets.has_previous
 }
+
+/// A NewSessionTicket with an identity of `len` bytes.
+fn ticket_message(len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let body: u64 = open_message(mut out, HS_NEW_SESSION_TICKET)
+    out.push_u32_be(600)
+    out.push_u32_be(7)
+    out.push_byte(1)
+    out.push_byte(9)
+    out.push_u16_be(len.to_u16())
+    for i in 0..len { out.push_byte((i % 199).to_u8()) }
+    out.push_u16_be(0)
+    close_len(mut out, body, 3)
+    out.into_vec()
+}
+
+test "a ticket too long for a hello is kept out of it, and a long one that fits is offered" {
+    let r = Resumption { suite: tls.CipherSuite.Aes256GcmSha384, secret: [3; 48] }
+    for len in [1u64, 4000, 60000, 65400, 65519] {
+        let msg: Vec<u8> = ticket_message(len)
+        let got: Option<Ticket> = try { r.ticket(msg.view_of(), FX_NOW_MS)? } catch { Alert { .. } => .None }
+        assert got is .Some(_)
+        let c = Client.new(fx_seed(91), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, got)
+        let hello = std.bytes.Bytes.new()
+        c.take(.Initial, mut hello)
+        let at: u64 = client_exts(hello.view_of())
+        assert std.bytes.load_u16_be(hello.view_of(), at).to_u64() == hello.len() - at - 2
+        assert c.offered_psk == (len <= 60000)
+        assert (hello.len() > len) == (len <= 60000)
+    }
+}

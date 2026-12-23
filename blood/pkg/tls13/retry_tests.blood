@@ -77,3 +77,54 @@ test "a client takes one HelloRetryRequest, and only one that changes its hello"
     let unlisted: u8 = try { e.feed(.Initial, odd.view_of(), trust)?; 0u8 } catch { Alert { code } => code }
     assert unlisted == ILLEGAL_PARAMETER
 }
+
+/// What a client answers to a HelloRetryRequest that carries a cookie of `len` bytes: the
+/// alert, or 0 and its second hello.
+fn cookie_answer(len: u64) -> (u8, Vec<u8>) {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let c = Client.new(fx_seed(87), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, .None)
+    let s = Server.new(fx_seed(88), FX_NOW_MS, ALPN_H2_H1, false)
+    let bare: Vec<u8> = bare_hello(mut c)
+    let _ = try { s.feed(.Initial, bare.view_of(), ctx)?; true } catch { Alert { .. } => false }
+    let retry = std.bytes.Bytes.new()
+    s.take(.Initial, mut retry)
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(len.to_u16())
+    for i in 0..len { body.push_byte((i % 251).to_u8()) }
+    let asked: Vec<u8> = edited(retry.view_of(), server_exts(retry.view_of()), EXT_COOKIE, true, body.view_of())
+    let code: u8 = try { c.feed(.Initial, asked.view_of(), fx_trust())?; 0u8 } catch { Alert { code } => code }
+    let second = std.bytes.Bytes.new()
+    c.take(.Initial, mut second)
+    (code, second.into_vec())
+}
+
+test "a cookie is sent back whole when the hello has room for it, and refused when it has not" {
+    for len in [1u64, 300, 16384, 60000] {
+        let (code, second): (u8, Vec<u8>) = cookie_answer(len)
+        assert code == 0
+        let hello: [u8] = second.view_of()
+        // The cookie is the last extension of a hello that offers no ticket.
+        let at: u64 = hello.len - len - 6
+        assert std.bytes.load_u16_be(hello, at) == EXT_COOKIE
+        assert std.bytes.load_u16_be(hello, at + 2).to_u64() == len + 2
+        assert std.bytes.load_u16_be(hello, at + 4).to_u64() == len
+        for i in 0..len { assert hello[at + 6 + i] == (i % 251).to_u8() }
+        assert std.bytes.load_u16_be(hello, client_exts(hello)).to_u64() == hello.len - client_exts(hello) - 2
+    }
+    // The longest cookie a HelloRetryRequest of 65536 bytes carries leaves no room for the rest.
+    for len in [65400u64, 65440] {
+        let (code, second): (u8, Vec<u8>) = cookie_answer(len)
+        assert code == ILLEGAL_PARAMETER && second.len() == 0
+    }
+}
+
+test "the longest cookie that fits is the one that fills the extensions of the hello" {
+    let (code, short): (u8, Vec<u8>) = cookie_answer(1)
+    assert code == 0
+    let other: u64 = short.len() - client_exts(short.view_of()) - 2 - 1
+    let most: u64 = 65535 - other
+    let (fits, hello): (u8, Vec<u8>) = cookie_answer(most)
+    assert fits == 0 && std.bytes.load_u16_be(hello.view_of(), client_exts(hello.view_of())) == 0xffff
+    let (over, none): (u8, Vec<u8>) = cookie_answer(most + 1)
+    assert over == ILLEGAL_PARAMETER && none.len() == 0
+}
