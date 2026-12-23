@@ -146,6 +146,9 @@ const MAX_ACK_DELAY: u64 = 25 * MS
 const MTU_SEARCH_STEP: u64 = 20
 /// How many probes of one size are lost before the size counts as too large.
 const MTU_PROBE_TRIES: u64 = 3
+/// More runs of lost large packets than this, with no large packet acknowledged meanwhile, mean
+/// the path stopped carrying large datagrams. One run is what congestion does.
+const BLACK_HOLE_THRESHOLD: u64 = 3
 /// How long after a black hole the path is probed for a larger size again.
 const MTU_RETRY: u64 = 600000 * MS
 
@@ -178,8 +181,10 @@ struct Path {
     mtud_tries: u64,
     mtud_top: bool,
     mtud_next: u64,
-    /// Lost packets larger than the smallest size since one such was acknowledged.
+    /// Runs of lost packets that were all larger than the smallest size, since a packet that
+    /// large was acknowledged, and the number of the last such packet lost.
     big_lost: u64,
+    big_last: u64,
 }
 
 fn Path.new(remote: Addr, local: Addr, now: u64, validated: bool) -> Path {
@@ -190,7 +195,7 @@ fn Path.new(remote: Addr, local: Addr, now: u64, validated: bool) -> Path {
         pacer: Pacer.new(rtt.smoothed, cc.window, MIN_INITIAL_SIZE, now), mtu: MIN_INITIAL_SIZE,
         in_flight: 0, ecn: true, challenge: 0, challenge_pending: false, challenge_deadline: NEVER,
         mtud_lo: MIN_INITIAL_SIZE, mtud_hi: MIN_INITIAL_SIZE, mtud_probe: 0, mtud_tries: 0,
-        mtud_top: true, mtud_next: NEVER, big_lost: 0,
+        mtud_top: true, mtud_next: NEVER, big_lost: 0, big_last: NEVER,
     }
 }
 
@@ -237,4 +242,12 @@ fn Path.black_hole(mut p: Path, now: u64, top: u64) {
     p.mtud_top = true
     p.mtud_next = add_capped(now, MTU_RETRY)
     p.big_lost = 0
+    p.big_last = NEVER
+}
+
+/// Notes the loss of packet `pn` of the application space, which was larger than the smallest
+/// size and no probe.
+fn Path.large_lost(mut p: Path, pn: u64) {
+    if p.big_last == NEVER || pn != p.big_last + 1 { p.big_lost += 1 }
+    p.big_last = pn
 }

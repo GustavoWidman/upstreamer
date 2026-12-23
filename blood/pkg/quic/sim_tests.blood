@@ -17,6 +17,7 @@ fn Net.clean() -> Net {
 
 struct Flight {
     at: u64,
+    seq: u64,
     to_server: bool,
     from: Addr,
     d: std.bytes.Bytes,
@@ -46,6 +47,9 @@ struct Sim {
     bytes: [u64; 2],
     /// Datagrams of the server that are dropped before any other rule.
     drop_server: u64,
+    /// Datagrams larger than this are lost.
+    path_mtu: u64,
+    flights: u64,
     /// The server's application leaves its streams unread.
     deaf: bool,
     unread: Vec<u64>,
@@ -114,7 +118,7 @@ fn Sim.with(seed: u64, net: Net, move server: Config, move client: Config) -> Si
         rng: Rng.new(key32(seed.to_u8())), net, caddr: Addr.v4(10, 0, 0, 2, 40000),
         saddr: Addr.v4(10, 0, 0, 1, 443), buf: std.bytes.Bytes.new(), conn: none, sconn: none,
         connected: [false, false], closed: [false, false], reason: [Reason.TimedOut, Reason.TimedOut],
-        datagrams: [0u64, 0u64], bytes: [0u64, 0u64], drop_server: 0, deaf: false, unread: [],
+        datagrams: [0u64, 0u64], bytes: [0u64, 0u64], drop_server: 0, path_mtu: 65535, flights: 0, deaf: false, unread: [],
         echo: [], echo_at: [], ended: [], finished: [], size: 0, sent: [], got: [], fin: [],
         done: [], completed: 0, resets: 0, stops: 0, allocs: 0,
     }
@@ -139,7 +143,7 @@ fn Sim.send(mut s: Sim, to_server: bool, d: [u8]) {
         s.drop_server -= 1
         return
     }
-    if s.chance(s.net.loss) { return }
+    if d.len() > s.path_mtu || s.chance(s.net.loss) { return }
     let copies: u64 = if s.chance(s.net.dup) { 2 } else { 1 }
     for _ in 0..copies {
         let b = std.bytes.Bytes.new()
@@ -149,7 +153,8 @@ fn Sim.send(mut s: Sim, to_server: bool, d: [u8]) {
             b.set(at, b.byte(at) ^ (1u8 << (s.rng.u64() % 8).to_u8()))
         }
         let late: u64 = if s.chance(s.net.reorder) { s.rng.u64() % (3 * s.net.delay + 1) } else { 0 }
-        s.wire.push(Flight { at: s.now + s.net.delay + late, to_server, from: if to_server { s.caddr } else { s.saddr }, d: b })
+        s.flights += 1
+        s.wire.push(Flight { at: s.now + s.net.delay + late, seq: s.flights, to_server, from: if to_server { s.caddr } else { s.saddr }, d: b })
     }
 }
 
@@ -203,13 +208,11 @@ fn Sim.step(mut s: Sim, until: u64) -> bool {
     }
     s.now = max_u64(s.now, t)
     while true {
+        // The earliest first, and of those that arrive together the one sent first.
         let best = NEVER
-        let at = NEVER
         for i in 0..s.wire.len() {
-            if s.wire[i].at <= s.now && s.wire[i].at < at {
-                best = i
-                at = s.wire[i].at
-            }
+            if s.wire[i].at > s.now { continue }
+            if best == NEVER || s.wire[i].at < s.wire[best].at || (s.wire[i].at == s.wire[best].at && s.wire[i].seq < s.wire[best].seq) { best = i }
         }
         if best == NEVER { break }
         let f = try { s.wire.swap_remove(best)? } catch { _ => break }
@@ -395,5 +398,6 @@ test "a client and a server shake hands and a stream goes there and back" {
     assert s.server.connections() == 1
     s.start(1, 5000)
     assert s.finish(2000 * MS)
+    s.run(200 * MS)
     assert s.server.is_delivered(s.sconn)
 }

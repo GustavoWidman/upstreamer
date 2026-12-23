@@ -294,7 +294,10 @@ fn Conn.transmit(mut c: Conn, mut env: Env, now: u64, max_datagrams: u64, mut ou
                 c.pace_until = max_u64(t, now + 1)
             }
         }
-        let size = c.datagram(mut env, now, mut out, mtu, data, n + 1 < most)
+        // The last probe of a timeout fits the smallest path, in case larger datagrams stopped
+        // arriving.
+        let small = c.spaces[SPACE_APP].probes == 1 && mtu > MIN_INITIAL_SIZE
+        let size = c.datagram(mut env, now, mut out, if small { MIN_INITIAL_SIZE } else { mtu }, data, n + 1 < most && !small)
         if size == 0 { break }
         if !c.path.validated { c.path.sent = add_capped(c.path.sent, size) }
         c.path.pacer.on_transmit(size)

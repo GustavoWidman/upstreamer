@@ -1,0 +1,53 @@
+namespace quic
+
+test "two mebibytes go there and back, and the path's larger datagrams are found" {
+    let s = Sim.new(2, Net.clean())
+    assert s.connect()
+    s.start(1, 2 * 1024 * 1024)
+    assert s.finish(20000 * MS)
+    assert s.server.conns[0].path.mtu == 1452
+    assert s.client.conns[0].path.mtu == 1452
+    // The server has the client's last bytes, not yet the word that its own arrived.
+    s.run(200 * MS)
+    assert s.server.is_delivered(s.sconn)
+    // The handshake's levels are gone, and nothing is held for a stream that is over.
+    assert !s.server.conns[0].spaces[SPACE_INITIAL].tx.live && !s.server.conns[0].spaces[SPACE_HANDSHAKE].tx.live
+    assert s.server.env.pool.used == 0
+    assert s.client.env.pool.used == 0
+}
+
+test "streams come back whole through loss, reordering, duplicates and corruption" (seed: u64) {
+    let net = Net { loss: 30 + seed * 10, dup: 20, corrupt: 20, reorder: 100, delay: (2 + seed) * MS }
+    let s = Sim.new(seed, net)
+    assert s.connect()
+    s.start(4, 150000)
+    assert s.finish(120000 * MS)
+    s.run(2000 * MS)
+    assert s.server.is_delivered(s.sconn)
+    assert !s.closed[0] && !s.closed[1]
+}
+
+test "a hundred streams at once, and more once those are over" {
+    let s = Sim.new(3, Net.clean())
+    assert s.connect()
+    s.start(100, 3000)
+    assert s.client.open_bidi(s.conn) is .None
+    assert s.finish(10000 * MS)
+    s.run(100 * MS)
+    s.start(50, 100)
+    assert s.finish(10000 * MS)
+    assert s.server.conns[0].streams.slots.len() <= 101
+}
+
+test "a path that stops carrying large datagrams is noticed, and the transfer goes on" {
+    let s = Sim.new(4, Net.clean())
+    assert s.connect()
+    s.start(1, 100000)
+    assert s.finish(5000 * MS)
+    assert s.server.conns[0].path.mtu == 1452
+    s.path_mtu = 1300
+    s.start(1, 400000)
+    assert s.finish(120000 * MS)
+    assert s.server.conns[0].path.mtu == 1200 && s.client.conns[0].path.mtu == 1200
+    assert !s.closed[0] && !s.closed[1]
+}

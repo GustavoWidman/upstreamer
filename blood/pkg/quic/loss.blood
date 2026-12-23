@@ -66,7 +66,10 @@ fn Conn.ack_range(mut c: Conn, mut env: Env, now: u64, space: u64, lo: u64, hi: 
         } else if s.in_flight {
             c.path.cc.on_ack(now, s.time, s.size, c.app_limited, c.path.rtt.smoothed)
         }
-        if s.size > MIN_INITIAL_SIZE { c.path.big_lost = 0 }
+        if s.size > MIN_INITIAL_SIZE {
+            c.path.big_lost = 0
+            c.path.big_last = NEVER
+        }
         let r = c.spaces[space].recs_start(pn)
         while r < s.recs_end {
             let rec = c.spaces[space].recs.at(r)
@@ -171,7 +174,7 @@ fn Conn.detect_lost(mut c: Conn, mut env: Env, now: u64, space: u64, due_to_ack:
         if !s.in_flight { continue }
         lost = true
         lost_time = max_u64(lost_time, s.time)
-        if s.size > MIN_INITIAL_SIZE { c.path.big_lost += 1 }
+        if s.size > MIN_INITIAL_SIZE && space == SPACE_APP { c.path.large_lost(pn - 1) }
         if s.ack_eliciting && due_to_ack && c.path.rtt.sampled {
             if run_start == NEVER {
                 run_start = s.time
@@ -181,7 +184,7 @@ fn Conn.detect_lost(mut c: Conn, mut env: Env, now: u64, space: u64, due_to_ack:
         }
     }
     if lost { c.path.cc.on_congestion_event(now, lost_time, persistent) }
-    if c.path.big_lost >= MTU_PROBE_TRIES && c.path.mtu > MIN_INITIAL_SIZE {
+    if c.path.big_lost > BLACK_HOLE_THRESHOLD && c.path.mtu > MIN_INITIAL_SIZE {
         c.path.black_hole(now, c.mtu_top(env))
     }
 }
