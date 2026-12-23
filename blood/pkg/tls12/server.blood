@@ -285,16 +285,6 @@ priv fn Server.client_hello(mut h: Server, msg: [u8], ctx: tls13.Context) fails 
             }
             .None => tls.Group.Secp256r1
         }
-        // The key of an ECDSA certificate is on a curve the client lists, or no suite of these
-        // fits (RFC 8422 §5.3).
-        let curve: Option<tls.Group> = match id.key.kind() {
-            tls13.KeyKind.P256 => .Some(tls.Group.Secp256r1)
-            tls13.KeyKind.P384 => .Some(tls.Group.Secp384r1)
-            _ => .None
-        }
-        if curve is .Some(c) && hello.groups is .Some(body) {
-            if !codes_have(msg, code_list(msg, body, 2)?, c.code()) { fail alert(tls13.HANDSHAKE_FAILURE) }
-        }
         // Points are sent uncompressed (RFC 8422 §5.1.2).
         if hello.formats is .Some(body) {
             let b: Rd = body
