@@ -465,6 +465,8 @@ priv fn Session.record12(mut s: Session, record: [u8], mut plain: std.bytes.Byte
     let mark: u64 = plain.len()
     s.open.open12(record[0..HEADER], body, mut plain)?
     if ty == APPLICATION_DATA {
+        // A handshake message does not stop for another kind of record.
+        if !s.inbox.is_empty() { fail refused(tls13.UNEXPECTED_MESSAGE) }
         if plain.len() == mark { s.rest()? } else { s.quiet = 0 }
         return Step.Next
     }
@@ -474,11 +476,17 @@ priv fn Session.record12(mut s: Session, record: [u8], mut plain: std.bytes.Byte
         return step?
     }
     // A handshake is not started again (RFC 5746 §4.4, RFC 9113 §9.2.1): a client lets a
-    // HelloRequest pass (RFC 5246 §7.4.1.1), and a server refuses a ClientHello.
-    let asked: bool = !s.is_server && std.bytes.eq(plain.view_of()[mark..plain.len()], [0u8, 0, 0, 0])
+    // HelloRequest pass (RFC 5246 §7.4.1.1), and a server refuses a ClientHello. Its four zeros
+    // may come in several records, and several of it in one (§6.2.1).
+    let zeros: bool = !s.is_server && plain.len() > mark
+    for b in plain.view_of()[mark..plain.len()] { if b != 0 { zeros = false } }
+    if zeros { s.inbox.push_bytes(plain.view_of()[mark..plain.len()]) }
     plain.truncate(mark)
-    if !asked { fail refused(tls13.UNEXPECTED_MESSAGE) }
-    s.rest()?
+    if !zeros { fail refused(tls13.UNEXPECTED_MESSAGE) }
+    while s.inbox.len() >= 4 {
+        s.inbox.consume(4)
+        s.rest()?
+    }
     Step.Next
 }
 

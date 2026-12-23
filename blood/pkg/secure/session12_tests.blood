@@ -215,10 +215,33 @@ test "a handshake is not started again on a TLS 1.2 connection" {
     s.seal("after", mut l.to_client)
     l.run(mut c, mut s, certs, fx_trust(), 0)
     assert l.is_clean() && std.bytes.eq(l.at_client.view_of(), "after") && l.to_server.len() == 0
+    // Split over records, and two in one.
+    for part in [1u64, 3, 8] { s.seal.seal(HANDSHAKE, std.bytes.Bytes.zeroed(part).view_of(), mut l.to_client) }
+    s.seal("again", mut l.to_client)
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.is_clean() && std.bytes.eq(l.at_client.view_of(), "afteragain") && l.to_server.len() == 0
     s.seal.seal(HANDSHAKE, [0, 0, 0, 1, 0], mut l.to_client)
     l.run(mut c, mut s, certs, fx_trust(), 0)
     assert l.end_client == .Some(refused(tls13.UNEXPECTED_MESSAGE))
     assert l.end_server == .Some(Closed { alert: tls13.UNEXPECTED_MESSAGE, from_peer: true })
+}
+
+test "a HelloRequest does not stop half way, is not empty, and does not come without end" {
+    let certs = fx_certs()
+    for case in 0..3 {
+        let l = Link.new()
+        let (c, s) = connected12(mut l, certs, "example.test", 0)
+        if case == 0 {
+            s.seal.seal(HANDSHAKE, [0, 0], mut l.to_client)
+            s.seal("data", mut l.to_client)
+        } else if case == 1 {
+            s.seal.seal(HANDSHAKE, "", mut l.to_client)
+        } else {
+            s.seal.seal(HANDSHAKE, std.bytes.Bytes.zeroed(4 * (MAX_QUIET_RECORDS.to_u64() + 1)).view_of(), mut l.to_client)
+        }
+        l.run(mut c, mut s, certs, fx_trust(), 0)
+        assert l.end_client == .Some(refused(tls13.UNEXPECTED_MESSAGE))
+    }
 }
 
 test "TLS 1.2 alerts: a warning says nothing, a fatal one ends the session" {
