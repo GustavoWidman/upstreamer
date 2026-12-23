@@ -30,6 +30,9 @@ pub struct TicketKey {
 /// The keys of stateless resumption, the same on every core so that a ticket issued by one
 /// resumes on another. Tickets are sealed with `current`; `previous` still opens those issued
 /// before the last rotation.
+///
+/// A ticket is the key id (4 bytes), a nonce (12), the AES-256-GCM ciphertext of the session
+/// and its tag (16), with the key id as additional data.
 pub struct TicketKeys {
     pub current: TicketKey
     pub previous: Option<TicketKey>
@@ -49,23 +52,289 @@ pub struct Context {
 
 priv struct Named { priv name: Vec<u8>, priv identity: u32 }
 
+priv const DER_INTEGER: u8 = 0x02
+priv const DER_BIT_STRING: u8 = 0x03
+priv const DER_OCTET_STRING: u8 = 0x04
+priv const DER_SEQUENCE: u8 = 0x30
+
+priv const TICKET_ID_LEN: u64 = 4
+priv const TICKET_NONCE_LEN: u64 = 12
+priv const TICKET_TAG_LEN: u64 = 16
+/// The longest ticket a ClientHello may offer and still be opened.
+priv const TICKET_MAX: u64 = 512
+
 pub fn Key.kind(k: Key) -> KeyKind { k.kind }
 
-/// The key of an unencrypted PEM block: PKCS#8 (Ed25519, P-256, P-384, RSA), SEC 1 (P-256,
-/// P-384) or PKCS#1 (RSA).
-pub fn Key.from_pem(pem: [u8]) -> Key fails { tls.ServerConfigError } {
-    fail tls.ServerConfigError.BadPem
+pub fn Key.ed25519(seed: [u8; 32]) -> Key { Key { kind: KeyKind.Ed25519, secret: std.slice.to_vec(seed) } }
+
+/// A P-256 key from its scalar, which must be valid for the curve.
+pub fn Key.p256(scalar: [u8; 32]) -> Key fails { tls.ServerConfigError } {
+    if !tls.p256_scalar_valid(scalar) { fail tls.ServerConfigError.UnsupportedKey }
+    Key { kind: KeyKind.P256, secret: std.slice.to_vec(scalar) }
 }
 
-pub fn Key.wipe(mut k: Key) { () }
+priv fn bad_pem() -> tls.ServerConfigError { tls.ServerConfigError.BadPem }
 
-/// A chain of PEM certificates, the leaf first, with the PEM key that matches the leaf.
+priv fn span(src: [u8], s: std.bytes.Span) -> [u8] from { src } {
+    let from: u64 = s.off.to_u64()
+    let to: u64 = from + s.len.to_u64()
+    if to > src.len { return src[0..0] }
+    src[from..to]
+}
+
+/// The base64 body of the first PEM block of `pem`, decoded, and whether its label is `label`.
+priv fn pem_first(pem: [u8], mut label: std.bytes.Bytes) -> Vec<u8> fails { tls.ServerConfigError } {
+    let begin: [u8] = "-----BEGIN "
+    let start: u64 = std.bytes.find(pem, 0, pem.len, begin)
+    if start == pem.len { fail bad_pem() }
+    let name_at: u64 = start + begin.len
+    let name_end: u64 = std.bytes.find(pem, name_at, pem.len, "-----")
+    if name_end == pem.len { fail bad_pem() }
+    label.clear()
+    label.push_bytes(pem[name_at..name_end])
+    let body_at: u64 = name_end + 5
+    let body_end: u64 = std.bytes.find(pem, body_at, pem.len, "-----END ")
+    if body_end == pem.len { fail bad_pem() }
+    let text = std.bytes.Bytes.with_capacity(body_end - body_at)
+    for i in body_at..body_end {
+        let b: u8 = pem[i]
+        if b != 0x20 && b != 0x09 && b != 0x0a && b != 0x0d { text.push_byte(b) }
+    }
+    let der = std.buf.new<u8>()
+    let ok: bool = try {
+        let _ = std.enc.base64_decode(text.view_of(), std.enc.Base64.Standard, mut der)?
+        true
+    } catch { std.Malformed { .. } => false }
+    text.zeroize()
+    let out: Vec<u8> = Vec { items: der }
+    if !ok {
+        std.crypto.Wipe.wipe_in_place(mut out)
+        fail bad_pem()
+    }
+    out
+}
+
+/// The private scalar inside a SEC 1 ECPrivateKey (RFC 5915 §3).
+priv fn sec1_scalar(der: [u8]) -> std.bytes.Span fails { tls.BadDer } {
+    let top: tls.DerReader = tls.DerReader.new(der)
+    let seq: tls.DerItem = top.expect(der, DER_SEQUENCE)?
+    let fields: tls.DerReader = top.enter(seq)?
+    let _ = fields.expect(der, DER_INTEGER)?
+    let private: tls.DerItem = fields.expect(der, DER_OCTET_STRING)?
+    private.body
+}
+
+/// The privateKey OCTET STRING's contents inside a PKCS#8 PrivateKeyInfo (RFC 5958 §2).
+priv fn pkcs8_private(der: [u8]) -> std.bytes.Span fails { tls.BadDer } {
+    let top: tls.DerReader = tls.DerReader.new(der)
+    let seq: tls.DerItem = top.expect(der, DER_SEQUENCE)?
+    let fields: tls.DerReader = top.enter(seq)?
+    let _ = fields.expect(der, DER_INTEGER)?
+    let _ = fields.expect(der, DER_SEQUENCE)?
+    let private: tls.DerItem = fields.expect(der, DER_OCTET_STRING)?
+    private.body
+}
+
+/// The secret of a key of `kind` out of the DER of a PEM block labelled `label`, in the form
+/// `Key.secret` holds.
+priv fn key_secret(kind: KeyKind, label: [u8], der: [u8]) -> Vec<u8> fails { tls.BadDer } {
+    if der.len > 0xffff { fail tls.BadDer { at: 0 } }
+    let inner: [u8] = if std.bytes.eq(label, "PRIVATE KEY") { span(der, pkcs8_private(der)?) } else { der }
+    match kind {
+        KeyKind.Ed25519 => {
+            let r: tls.DerReader = tls.DerReader.new(inner)
+            let seed: tls.DerItem = r.expect(inner, DER_OCTET_STRING)?
+            span(inner, seed.body).to_vec()
+        }
+        KeyKind.P256 | KeyKind.P384 => span(inner, sec1_scalar(inner)?).to_vec()
+        KeyKind.Rsa => inner.to_vec()
+    }
+}
+
+/// The key of an unencrypted PEM block: PKCS#8 (Ed25519, P-256, P-384, RSA), SEC 1 (P-256,
+/// P-384) or PKCS#1 (RSA). RSA keys are two-prime, 2048 to 4096 bits.
+pub fn Key.from_pem(pem: [u8]) -> Key fails { tls.ServerConfigError } {
+    // The `tls` package judges the key: its sizes, its curve, the relations of an RSA key.
+    let judged: tls.ServerKey = tls.ServerKey.from_pem(pem)?
+    let kind: KeyKind = match judged.kind() {
+        tls.ServerKeyKind.Ed25519 => KeyKind.Ed25519
+        tls.ServerKeyKind.P256 => KeyKind.P256
+        tls.ServerKeyKind.P384 => KeyKind.P384
+        tls.ServerKeyKind.Rsa => KeyKind.Rsa
+    }
+    judged.wipe()
+    let label = std.bytes.Bytes.new()
+    let der: Vec<u8> = pem_first(pem, mut label)?
+    let secret: Option<Vec<u8>> = try { .Some(key_secret(kind, label.view_of(), der.view_of())?) } catch { tls.BadDer { .. } => .None }
+    std.crypto.Wipe.wipe_in_place(mut der)
+    let .Some(bytes) = secret else { fail bad_pem() }
+    let want: u64 = match kind {
+        KeyKind.Ed25519 | KeyKind.P256 => 32
+        KeyKind.P384 => 48
+        KeyKind.Rsa => bytes.len()
+    }
+    if bytes.len() != want || want == 0 {
+        std.crypto.Wipe.wipe_in_place(mut bytes)
+        fail bad_pem()
+    }
+    Key { kind, secret: bytes }
+}
+
+pub fn Key.wipe(mut k: Key) { std.crypto.Wipe.wipe_in_place(mut k.secret) }
+
+priv fn array48(src: [u8]) -> [u8; 48] requires src.len == 48 {
+    let out: [u8; 48] = [0; 48]
+    let _ = std.slice.copy_bytes(mut out, src)
+    out
+}
+
+/// The parts of a PKCS#1 RSAPrivateKey (RFC 8017 §A.1.2) after its version: n, e, d, p, q, dP,
+/// dQ and qInv.
+priv fn rsa_parts(der: [u8]) -> [std.bytes.Span; 8] fails { tls.BadDer } {
+    let parts: [std.bytes.Span; 8] = [std.bytes.Span { off: 0, len: 0 }; 8]
+    let top: tls.DerReader = tls.DerReader.new(der)
+    let seq: tls.DerItem = top.expect(der, DER_SEQUENCE)?
+    let fields: tls.DerReader = top.enter(seq)?
+    let _ = fields.expect(der, DER_INTEGER)?
+    for i in 0..8 { parts[i] = tls.der_uint(der, fields.expect(der, DER_INTEGER)?)? }
+    parts
+}
+
+/// The scheme this key signs a handshake with among those the peer offered, `offered` being the
+/// body of a `signature_algorithms` list: two bytes a scheme.
+pub fn Key.scheme(k: Key, offered: [u8]) -> Option<tls.SigScheme> {
+    let wanted: [tls.SigScheme; 3] = match k.kind {
+        KeyKind.Ed25519 => [tls.SigScheme.Ed25519, tls.SigScheme.Ed25519, tls.SigScheme.Ed25519]
+        KeyKind.P256 => [tls.SigScheme.EcdsaP256Sha256, tls.SigScheme.EcdsaP256Sha256, tls.SigScheme.EcdsaP256Sha256]
+        KeyKind.P384 => [tls.SigScheme.EcdsaP384Sha384, tls.SigScheme.EcdsaP384Sha384, tls.SigScheme.EcdsaP384Sha384]
+        KeyKind.Rsa => [tls.SigScheme.RsaPssRsaeSha256, tls.SigScheme.RsaPssRsaeSha384, tls.SigScheme.RsaPssRsaeSha512]
+    }
+    for want in wanted {
+        let at: u64 = 0
+        while at + 2 <= offered.len {
+            if std.bytes.load_u16_be(offered, at) == want.code() { return .Some(want) }
+            at = at + 2
+        }
+    }
+    .None
+}
+
+/// Appends the signature of `msg` under `scheme`: ECDSA as DER with the nonce of RFC 6979,
+/// RSA-PSS salted from `seed`, which is 32 fresh random bytes.
+pub fn Key.sign(k: Key, scheme: tls.SigScheme, msg: [u8], seed: [u8; 32], mut out: std.bytes.Bytes) fails { tls.BadSignature } {
+    match k.kind {
+        KeyKind.Ed25519 => {
+            if !(scheme is tls.SigScheme.Ed25519) || k.secret.len() != 32 { fail tls.BadSignature {} }
+            out.push_bytes(std.crypto.ed25519_sign_slice(k.secret.view_of(), msg))
+        }
+        KeyKind.P256 => {
+            if !(scheme is tls.SigScheme.EcdsaP256Sha256) || k.secret.len() != 32 { fail tls.BadSignature {} }
+            let d: [u8; 32] = tls.array32(k.secret.view_of())
+            let digest: [u8; 32] = [0; 32]
+            tls.hash_into(tls.HashAlg.Sha256, msg, mut digest)
+            let sig: Vec<u8> = tls.ecdsa_p256_sign(d, digest)
+            zero(mut d)
+            out.push_bytes(sig.view_of())
+        }
+        KeyKind.P384 => {
+            if !(scheme is tls.SigScheme.EcdsaP384Sha384) || k.secret.len() != 48 { fail tls.BadSignature {} }
+            let d: [u8; 48] = array48(k.secret.view_of())
+            let digest: [u8; 48] = [0; 48]
+            tls.hash_into(tls.HashAlg.Sha384, msg, mut digest)
+            let sig: Vec<u8> = tls.ecdsa_p384_sign(d, digest)
+            zero(mut d)
+            out.push_bytes(sig.view_of())
+        }
+        KeyKind.Rsa => {
+            let der: [u8] = k.secret.view_of()
+            let p: [std.bytes.Span; 8] = try { rsa_parts(der)? } catch { tls.BadDer { .. } => fail tls.BadSignature {} }
+            let signer: tls.ServerKey = try {
+                tls.ServerKey.rsa(span(der, p[0]), span(der, p[1]), span(der, p[2]), span(der, p[3]), span(der, p[4]), span(der, p[5]), span(der, p[6]), span(der, p[7]))?
+            } catch { _ => fail tls.BadSignature {} }
+            let sig: Option<Vec<u8>> = try { .Some(signer.sign_scheme(scheme, msg, seed)?) } catch { tls.BadSignature { .. } => .None }
+            signer.wipe()
+            let .Some(bytes) = sig else { fail tls.BadSignature {} }
+            out.push_bytes(bytes.view_of())
+        }
+    }
+}
+
+/// The subjectPublicKey bits of a certificate (RFC 5280 §4.1): what a key must match.
+priv fn leaf_public(der: [u8]) -> std.bytes.Span fails { tls.BadDer } {
+    if der.len > 0xffffff { fail tls.BadDer { at: 0 } }
+    let top: tls.DerReader = tls.DerReader.new(der)
+    let cert: tls.DerItem = top.expect(der, DER_SEQUENCE)?
+    let parts: tls.DerReader = top.enter(cert)?
+    let tbs: tls.DerItem = parts.expect(der, DER_SEQUENCE)?
+    let fields: tls.DerReader = parts.enter(tbs)?
+    // An explicit version, then serialNumber, signature, issuer, validity and subject.
+    if fields.peek(der) is .Some(tag) && tag == 0xa0 { let _ = fields.next(der)? }
+    for _ in 0..5 { let _ = fields.next(der)? }
+    let spki: tls.DerItem = fields.expect(der, DER_SEQUENCE)?
+    let inner: tls.DerReader = fields.enter(spki)?
+    let _ = inner.expect(der, DER_SEQUENCE)?
+    let bits: tls.DerBits = tls.der_bits(der, inner.expect(der, DER_BIT_STRING)?)?
+    bits.bytes
+}
+
+/// Whether the key is the private half of the subjectPublicKey `public`.
+priv fn Key.matches(k: Key, public: [u8]) -> bool {
+    match k.kind {
+        KeyKind.Ed25519 => k.secret.len() == 32 && std.crypto.ct_eq(std.crypto.ed25519_public_slice(k.secret.view_of()), public)
+        KeyKind.P256 => {
+            if k.secret.len() != 32 { return false }
+            let d: [u8; 32] = tls.array32(k.secret.view_of())
+            let point: [u8; 65] = [0; 65]
+            tls.p256_public_into(d, mut point)
+            zero(mut d)
+            std.crypto.ct_eq(point, public)
+        }
+        KeyKind.P384 => {
+            if k.secret.len() != 48 { return false }
+            let d: [u8; 48] = array48(k.secret.view_of())
+            let point: [u8; 97] = [0; 97]
+            tls.p384_public_into(d, mut point)
+            zero(mut d)
+            std.crypto.ct_eq(point, public)
+        }
+        KeyKind.Rsa => {
+            // RSAPublicKey: SEQUENCE { modulus, publicExponent }.
+            try {
+                let der: [u8] = k.secret.view_of()
+                let p: [std.bytes.Span; 8] = rsa_parts(der)?
+                let top: tls.DerReader = tls.DerReader.new(public)
+                let seq: tls.DerItem = top.expect(public, DER_SEQUENCE)?
+                let fields: tls.DerReader = top.enter(seq)?
+                let n: std.bytes.Span = tls.der_uint(public, fields.expect(public, DER_INTEGER)?)?
+                let e: std.bytes.Span = tls.der_uint(public, fields.expect(public, DER_INTEGER)?)?
+                std.bytes.eq(span(der, p[0]), span(public, n)) && std.bytes.eq(span(der, p[1]), span(public, e))
+            } catch { tls.BadDer { .. } => false }
+        }
+    }
+}
+
+/// A chain of PEM certificates, the leaf first, with the PEM key that matches the leaf. Fails
+/// `EmptyChain` for no certificate, `BadPem` for armor or DER that does not parse,
+/// `EncryptedKey` and `UnsupportedKey` for keys it cannot use, and `KeyMismatch` when the key is
+/// not the leaf's.
 pub fn Identity.from_pem(chain_pem: [u8], key_pem: [u8]) -> Identity fails { tls.ServerConfigError } {
-    fail tls.ServerConfigError.BadPem
+    let chain: Vec<Vec<u8>> = tls.cfg_chain_pem(chain_pem)?
+    let key: Key = Key.from_pem(key_pem)?
+    let matched: bool = try {
+        let leaf: [u8] = chain[0].view_of()
+        key.matches(span(leaf, leaf_public(leaf)?))
+    } catch { tls.BadDer { .. } => { key.wipe(); fail bad_pem() } }
+    if !matched {
+        key.wipe()
+        fail tls.ServerConfigError.KeyMismatch
+    }
+    Identity { chain, key }
 }
 
 pub fn TicketKey.new(id: [u8; 4], secret: [u8; 32]) -> TicketKey {
-    TicketKey { id, secret, aead: std.crypto.Wipe.wipe_blank() }
+    let aead: std.crypto.AesGcmKey = std.crypto.Wipe.wipe_blank()
+    try { aead.init_in_place(secret)? } catch { _ => () }
+    TicketKey { id, secret, aead }
 }
 
 /// The secret, for a process that takes over from this one.
@@ -81,6 +350,32 @@ pub fn TicketKeys.rotated(k: TicketKeys, id: [u8; 4], secret: [u8; 32]) -> Ticke
     TicketKeys { current: TicketKey.new(id, secret), previous: .Some(TicketKey.new(k.current.id, k.current.secret)), lifetime_secs: k.lifetime_secs }
 }
 
+/// Appends the ticket that seals `plain` under the current key. `nonce` must never repeat under
+/// one key: 12 fresh random bytes.
+pub fn TicketKeys.seal(k: TicketKeys, plain: [u8], nonce: [u8; 12], mut out: std.bytes.Bytes) {
+    out.push_bytes(k.current.id)
+    out.push_bytes(nonce)
+    let mark: u64 = out.len()
+    try { k.current.aead.seal(nonce, k.current.id, plain, mut out)? } catch { _ => out.truncate(mark) }
+}
+
+/// Opens a ticket into `plain`. False, with `plain` as it was, for one that is too short or too
+/// long, names neither key, or does not authenticate.
+pub fn TicketKeys.open(k: TicketKeys, ticket: [u8], mut plain: std.bytes.Bytes) -> bool {
+    if ticket.len < TICKET_ID_LEN + TICKET_NONCE_LEN + TICKET_TAG_LEN || ticket.len > TICKET_MAX { return false }
+    let id: [u8] = ticket[0..TICKET_ID_LEN]
+    let nonce: [u8] = ticket[TICKET_ID_LEN..TICKET_ID_LEN + TICKET_NONCE_LEN]
+    let sealed: [u8] = ticket[TICKET_ID_LEN + TICKET_NONCE_LEN..ticket.len]
+    let mark: u64 = plain.len()
+    if std.bytes.eq(id, k.current.id) {
+        return try { k.current.aead.open(nonce, id, sealed, mut plain)?; true } catch { _ => { plain.truncate(mark); false } }
+    }
+    if k.previous is .Some(prev) && std.bytes.eq(id, prev.id) {
+        return try { prev.aead.open(nonce, id, sealed, mut plain)?; true } catch { _ => { plain.truncate(mark); false } }
+    }
+    false
+}
+
 pub fn Context.new(move tickets: TicketKeys) -> Context {
     Context { identities: [], exact: [], wildcard: [], tickets }
 }
@@ -91,12 +386,76 @@ pub fn Context.push(mut c: Context, move identity: Identity) -> u32 {
     (c.identities.len() - 1).to_u32()
 }
 
+/// Where `name` is in the sorted `list`, or where it would go.
+priv fn named_search(list: Vec<Named>, name: [u8]) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi: u64 = list.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        match std.bytes.cmp(list[mid].name.view_of(), name) {
+            std.Ordering.Less => lo = mid + 1
+            std.Ordering.Greater => hi = mid
+            std.Ordering.Equal => return (mid, true)
+        }
+    }
+    (lo, false)
+}
+
+/// `name` in lowercase without a trailing dot, and whether it began with `*.`, which is cut.
+priv fn configured_name(name: [u8], mut out: Vec<u8>) -> bool {
+    let end: u64 = if name.len > 0 && name[name.len - 1] == 0x2e { name.len - 1 } else { name.len }
+    let wild: bool = end >= 2 && name[0] == 0x2a && name[1] == 0x2e
+    let from: u64 = if wild { 2 } else { 0 }
+    out.clear()
+    for i in from..end {
+        let b: u8 = name[i]
+        out.push(if b >= 0x41 && b <= 0x5a { b + 0x20 } else { b })
+    }
+    wild
+}
+
 /// Makes `identity` answer `name`: a DNS name, or `*.suffix` for every name one label under the
 /// suffix. Case and a trailing dot are ignored. The first identity given a name keeps it.
-pub fn Context.name(mut c: Context, name: [u8], identity: u32) { () }
+pub fn Context.name(mut c: Context, name: [u8], identity: u32) {
+    let key: Vec<u8> = []
+    let wild: bool = configured_name(name, mut key)
+    if wild {
+        let found = named_search(c.wildcard, key.view_of())
+        if !found.1 { c.wildcard.insert(found.0, Named { name: key, identity }) ?? () }
+    } else {
+        let found = named_search(c.exact, key.view_of())
+        if !found.1 { c.exact.insert(found.0, Named { name: key, identity }) ?? () }
+    }
+}
 
-/// The identity that answers the SNI name `sni`: the exact name first, then `*.suffix`.
-pub fn Context.find(c: Context, sni: [u8]) -> Option<u32> { .None }
+/// The identity that answers the SNI name `sni`, given in lowercase without a trailing dot: the
+/// exact name first, then `*.suffix` for the name's parent.
+pub fn Context.find(c: Context, sni: [u8]) -> Option<u32> {
+    let exact = named_search(c.exact, sni)
+    if exact.1 { return .Some(c.exact[exact.0].identity) }
+    let dot: u64 = std.bytes.find_byte(sni, 0, sni.len, 0x2e)
+    if dot == sni.len { return .None }
+    let wild = named_search(c.wildcard, sni[dot + 1..sni.len])
+    if wild.1 { .Some(c.wildcard[wild.0].identity) } else { .None }
+}
 
-/// The identity configured for `name` exactly as `Context.name` took it, without SNI matching.
-pub fn Context.configured(c: Context, name: [u8]) -> Option<u32> { .None }
+/// The identity configured for `name` exactly as `Context.name` took it (`*.x` is the wildcard
+/// of `x`), without SNI matching.
+pub fn Context.configured(c: Context, name: [u8]) -> Option<u32> {
+    let key: Vec<u8> = []
+    let wild: bool = configured_name(name, mut key)
+    if wild {
+        let found = named_search(c.wildcard, key.view_of())
+        if found.1 { .Some(c.wildcard[found.0].identity) } else { .None }
+    } else {
+        let found = named_search(c.exact, key.view_of())
+        if found.1 { .Some(c.exact[found.0].identity) } else { .None }
+    }
+}
+
+/// Zeroes every private key and ticket key.
+pub fn Context.wipe(mut c: Context) {
+    for id in mut c.identities { id.key.wipe() }
+    zero(mut c.tickets.current.secret)
+    c.tickets.current.aead.wipe()
+}

@@ -1,9 +1,50 @@
 namespace tls13
 
+@derive(Eq, Copy)
+priv enum ServerState {
+    /// Nothing accepted yet: the next message is a ClientHello.
+    Hello
+    /// A HelloRetryRequest is out: the next message is the second ClientHello.
+    Retried
+    /// The server's flight is out: the next message is the client's Finished.
+    Finished
+    Complete
+    Failed
+}
+
 /// The server side of one handshake.
 pub struct Server {
-    priv done: bool
-    priv out: std.bytes.Bytes
+    priv state: ServerState
+    priv seed: [u8; 32]
+    priv now_ms: u64
+    priv quic: bool
+    /// The protocols this server speaks, as `Server.new` took them.
+    priv offer: [u8; 32]
+    priv offer_len: u64
+    /// Where the negotiated protocol's name is in `offer`.
+    priv alpn_at: u64
+    priv alpn_len: u64
+    priv suite: tls.CipherSuite
+    priv group: tls.Group
+    priv transcript: Transcript
+    priv schedule: Schedule
+    priv handshake: Secrets
+    priv application: Secrets
+    priv has_handshake: bool
+    priv has_application: bool
+    /// Handshake bytes that are not yet a whole message.
+    priv inbox: std.bytes.Bytes
+    priv out_initial: std.bytes.Bytes
+    priv out_handshake: std.bytes.Bytes
+    priv out_application: std.bytes.Bytes
+    priv sni: std.bytes.Bytes
+    priv params: std.bytes.Bytes
+    priv peer_params: std.bytes.Bytes
+    priv compat: bool
+    priv resumed: bool
+    /// Whether the client can resume with a key exchange (`psk_dhe_ke`), so a ticket is of use
+    /// to it.
+    priv wants_ticket: bool
 }
 
 /// A handshake that waits for a ClientHello. `seed` is 32 fresh random bytes and `now_ms` the
@@ -12,52 +53,718 @@ pub struct Server {
 /// handshake of RFC 9001: `quic_transport_parameters` and ALPN are required of the client, and
 /// the middlebox compatibility of RFC 8446 §D.4 is refused.
 pub fn Server.new(seed: [u8; 32], now_ms: u64, alpn: [u8], quic: bool) -> Server requires alpn.len <= 32 {
-    Server { done: false, out: std.bytes.Bytes.new() }
+    let offer: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut offer[0..alpn.len], alpn)
+    let suite = tls.CipherSuite.Aes128GcmSha256
+    let blank = Secrets { suite, client: [0; 48], server: [0; 48] }
+    Server {
+        state: ServerState.Hello, seed, now_ms, quic, offer, offer_len: alpn.len, alpn_at: 0, alpn_len: 0,
+        suite, group: tls.Group.X25519, transcript: Transcript.new(tls.HashAlg.Sha256),
+        schedule: Schedule { hash: tls.HashAlg.Sha256, secret: [0; 48] },
+        handshake: blank, application: blank, has_handshake: false, has_application: false,
+        inbox: std.bytes.Bytes.new(), out_initial: std.bytes.Bytes.new(), out_handshake: std.bytes.Bytes.new(),
+        out_application: std.bytes.Bytes.new(), sni: std.bytes.Bytes.new(), params: std.bytes.Bytes.new(),
+        peer_params: std.bytes.Bytes.new(), compat: false, resumed: false, wants_ticket: false,
+    }
 }
 
 /// QUIC: the transport parameters this server sends in EncryptedExtensions, to be set before the
 /// ClientHello is fed.
-pub fn Server.set_transport_params(mut h: Server, d: [u8]) { () }
+pub fn Server.set_transport_params(mut h: Server, d: [u8]) {
+    h.params.clear()
+    h.params.push_bytes(d)
+}
 
 /// Takes handshake bytes that arrived at `level`, split in any way. A message that is not yet
 /// whole is kept. On failure the connection ends with the alert, and the engine takes no more.
 pub fn Server.feed(mut h: Server, level: Level, d: [u8], ctx: Context) fails { Alert } {
-    fail Alert { code: INTERNAL_ERROR }
+    try {
+        h.accept(level, d, ctx)?
+    } catch { err => {
+        h.wipe()
+        h.state = ServerState.Failed
+        fail err
+    } }
+}
+
+priv fn Server.accept(mut h: Server, level: Level, d: [u8], ctx: Context) fails { Alert } {
+    let want: Level = match h.state {
+        ServerState.Hello | ServerState.Retried => Level.Initial
+        ServerState.Finished => Level.Handshake
+        // A finished server takes no handshake message: it never asks for a client certificate,
+        // and a KeyUpdate belongs to the record layer.
+        ServerState.Complete => fail alert(UNEXPECTED_MESSAGE)
+        ServerState.Failed => fail alert(INTERNAL_ERROR)
+    }
+    if d.len == 0 { return }
+    if level != want { fail alert(UNEXPECTED_MESSAGE) }
+    if h.inbox.len() + d.len > MESSAGE_MAX + 4 { fail alert(DECODE_ERROR) }
+    h.inbox.push_bytes(d)
+    while true {
+        let .Some(n) = message_ready(h.inbox.view_of())? else { break }
+        let inbox = std.mem.take(mut h.inbox)
+        let before: ServerState = h.state
+        let done = try { h.message(inbox.view_of()[0..n], ctx)?; true } catch { err => { inbox.zeroize(); fail err } }
+        inbox.consume(n)
+        h.inbox = inbox
+        // A message may not straddle a change of keys (RFC 8446 §5.1): every state but the wait
+        // for a second ClientHello changes them.
+        if h.state != before && h.state != ServerState.Retried && h.inbox.len() > 0 { fail alert(UNEXPECTED_MESSAGE) }
+        if h.state == ServerState.Complete { break }
+    }
+}
+
+priv fn Server.message(mut h: Server, msg: [u8], ctx: Context) fails { Alert } requires msg.len >= 4 {
+    match h.state {
+        ServerState.Hello | ServerState.Retried => {
+            if msg[0] != HS_CLIENT_HELLO { fail alert(UNEXPECTED_MESSAGE) }
+            h.client_hello(msg, ctx)?
+        }
+        ServerState.Finished => {
+            if msg[0] != HS_FINISHED { fail alert(UNEXPECTED_MESSAGE) }
+            h.client_finished(msg, ctx)?
+        }
+        _ => fail alert(UNEXPECTED_MESSAGE)
+    }
+}
+
+/// What a ClientHello offered, as ranges of the message.
+priv struct Hello {
+    priv session_id: Rd
+    priv suites: Rd
+    priv versions: Option<Rd>
+    priv groups: Option<Rd>
+    priv shares: Option<Rd>
+    priv schemes: Option<Rd>
+    priv alpn: Option<Rd>
+    priv name: Option<Rd>
+    priv params: Option<Rd>
+    priv psk_modes: Option<Rd>
+    /// The body of `pre_shared_key`, which is the last extension when it is there.
+    priv psk: Option<Rd>
+}
+
+/// Reads the framing of a ClientHello (RFC 8446 §4.1.2) and of each extension this server
+/// reads, without judging what they offer.
+priv fn hello_parse(msg: [u8]) -> Hello fails { Alert } requires msg.len >= 4 {
+    let r: Rd = rd_over(msg, 4)
+    let _ = rd_u16(mut r, msg)?
+    let _ = rd_take(mut r, 32)?
+    let session_id: Rd = rd_vec(mut r, msg, 1)?
+    if rd_left(session_id) > 32 { fail alert(DECODE_ERROR) }
+    let suites: Rd = rd_vec(mut r, msg, 2)?
+    if rd_left(suites) < 2 || rd_left(suites) % 2 != 0 { fail alert(DECODE_ERROR) }
+    let compression: Rd = rd_vec(mut r, msg, 1)?
+    if rd_left(compression) == 0 { fail alert(DECODE_ERROR) }
+    let hello = Hello {
+        session_id, suites, versions: .None, groups: .None, shares: .None, schemes: .None, alpn: .None,
+        name: .None, params: .None, psk_modes: .None, psk: .None,
+    }
+    // A hello with no extensions is from TLS 1.2 or older.
+    if rd_left(r) == 0 { return hello }
+    let exts: Rd = rd_vec(mut r, msg, 2)?
+    rd_done(r)?
+    let seen = Seen.new()
+    while rd_left(exts) > 0 {
+        let ty: u16 = rd_u16(mut exts, msg)?
+        let body: Rd = rd_vec(mut exts, msg, 2)?
+        seen.note(ty)?
+        // pre_shared_key is the last extension (§4.2.11).
+        if hello.psk is .Some(_) { fail alert(ILLEGAL_PARAMETER) }
+        match ty {
+            EXT_SERVER_NAME => hello.name = .Some(body)
+            EXT_SUPPORTED_GROUPS => hello.groups = .Some(body)
+            EXT_SIGNATURE_ALGORITHMS => hello.schemes = .Some(body)
+            EXT_ALPN => hello.alpn = .Some(body)
+            EXT_SUPPORTED_VERSIONS => hello.versions = .Some(body)
+            EXT_KEY_SHARE => hello.shares = .Some(body)
+            EXT_PSK_MODES => hello.psk_modes = .Some(body)
+            EXT_PRE_SHARED_KEY => hello.psk = .Some(body)
+            EXT_QUIC_TRANSPORT_PARAMETERS => hello.params = .Some(body)
+            _ => ()
+        }
+    }
+    // TLS 1.3 allows only the null compression method (§4.1.2).
+    if hello.versions is .Some(_) && (rd_left(compression) != 1 || msg[compression.at] != 0) { fail alert(ILLEGAL_PARAMETER) }
+    hello
+}
+
+/// A list of 16-bit codes that fills an extension, led by its length in `width` bytes.
+priv fn code_list(msg: [u8], body: Rd, width: u64) -> Rd fails { Alert } {
+    let b: Rd = body
+    let list: Rd = rd_vec(mut b, msg, width)?
+    rd_done(b)?
+    if rd_left(list) == 0 || rd_left(list) % 2 != 0 { fail alert(DECODE_ERROR) }
+    list
+}
+
+priv fn codes_have(msg: [u8], list: Rd, code: u16) -> bool {
+    let at: u64 = list.at
+    while at + 2 <= list.end {
+        if std.bytes.load_u16_be(msg, at) == code { return true }
+        at = at + 2
+    }
+    false
+}
+
+/// The host_name of a `server_name` extension (RFC 6066 §3), or `None` for a list without one.
+priv fn hello_name(msg: [u8], body: Rd) -> Option<Rd> fails { Alert } {
+    let b: Rd = body
+    let list: Rd = rd_vec(mut b, msg, 2)?
+    rd_done(b)?
+    if rd_left(list) == 0 { fail alert(DECODE_ERROR) }
+    let found: Option<Rd> = .None
+    while rd_left(list) > 0 {
+        let ty: u8 = rd_u8(mut list, msg)?
+        let name: Rd = rd_vec(mut list, msg, 2)?
+        if ty == 0 {
+            // One name of a type (RFC 6066 §3).
+            if found is .Some(_) { fail alert(ILLEGAL_PARAMETER) }
+            if rd_left(name) == 0 { fail alert(DECODE_ERROR) }
+            found = .Some(name)
+        }
+    }
+    found
+}
+
+/// Writes `name` into `out` in lowercase without a trailing dot. False for what is no DNS name:
+/// an address, an empty name, one over 253 bytes, or a byte outside letters, digits, `-`, `_`
+/// and `.`.
+priv fn sni_normal(name: [u8], mut out: std.bytes.Bytes) -> bool {
+    out.clear()
+    let end: u64 = if name.len > 0 && name[name.len - 1] == 0x2e { name.len - 1 } else { name.len }
+    if end == 0 || end > 253 { return false }
+    let letters: bool = false
+    for i in 0..end {
+        let b: u8 = name[i]
+        if b >= 0x41 && b <= 0x5a {
+            out.push_byte(b + 0x20)
+            letters = true
+        } else if (b >= 0x61 && b <= 0x7a) || b == 0x2d || b == 0x5f {
+            out.push_byte(b)
+            letters = true
+        } else if (b >= 0x30 && b <= 0x39) || b == 0x2e {
+            out.push_byte(b)
+        } else {
+            out.clear()
+            return false
+        }
+    }
+    // Digits and dots alone are an IPv4 address, which is no name (RFC 6066 §3).
+    if !letters { out.clear() }
+    letters
+}
+
+priv fn Server.client_hello(mut h: Server, msg: [u8], ctx: Context) fails { Alert } requires msg.len >= 4 {
+    let hello: Hello = hello_parse(msg)?
+    let retried: bool = h.state == ServerState.Retried
+
+    // A client that does not offer TLS 1.3 is refused: no older version is spoken.
+    let .Some(versions_body) = hello.versions else { fail alert(PROTOCOL_VERSION) }
+    let vb: Rd = versions_body
+    let versions: Rd = rd_vec(mut vb, msg, 1)?
+    rd_done(vb)?
+    if rd_left(versions) == 0 || rd_left(versions) % 2 != 0 { fail alert(DECODE_ERROR) }
+    if !codes_have(msg, versions, TLS13) { fail alert(PROTOCOL_VERSION) }
+
+    if h.quic {
+        // RFC 9001 §8.4: no compatibility mode over QUIC.
+        if rd_left(hello.session_id) != 0 { fail alert(ILLEGAL_PARAMETER) }
+    } else if hello.params is .Some(_) {
+        // RFC 9001 §8.2: the extension belongs to QUIC alone.
+        fail alert(UNSUPPORTED_EXTENSION)
+    }
+    h.compat = rd_left(hello.session_id) != 0
+
+    let suite: tls.CipherSuite = loop (i: u64 = 0) {
+        if i == SERVER_SUITES.len { fail alert(HANDSHAKE_FAILURE) }
+        if codes_have(msg, hello.suites, SERVER_SUITES[i].code()) { break SERVER_SUITES[i] }
+        continue(i + 1)
+    }
+    // The second ClientHello offers what the first did (§4.1.2).
+    if retried && suite != h.suite { fail alert(ILLEGAL_PARAMETER) }
+    let hash: tls.HashAlg = suite.hash()
+    let n: u64 = hash.len()
+
+    let .Some(groups_body) = hello.groups else { fail alert(MISSING_EXTENSION) }
+    let groups: Rd = code_list(msg, groups_body, 2)?
+    let .Some(shares_body) = hello.shares else { fail alert(MISSING_EXTENSION) }
+    let sb: Rd = shares_body
+    let shares: Rd = rd_vec(mut sb, msg, 2)?
+    rd_done(sb)?
+    // The group: the first of ours the client sent a share for, else the first it supports,
+    // which costs a HelloRetryRequest.
+    let chosen: Option<tls.Group> = .None
+    let share: Rd = Rd { at: 0, end: 0 }
+    let walk: Rd = shares
+    while rd_left(walk) > 0 {
+        let code: u16 = rd_u16(mut walk, msg)?
+        let key: Rd = rd_vec(mut walk, msg, 2)?
+        if rd_left(key) == 0 { fail alert(DECODE_ERROR) }
+        // A share for a group the client does not list is not allowed (§4.2.8).
+        if !codes_have(msg, groups, code) { fail alert(ILLEGAL_PARAMETER) }
+        let .Some(g) = group_of(code) else { continue }
+        let better: bool = match chosen {
+            .None => true
+            .Some(c) => group_rank(g) < group_rank(c)
+        }
+        if better {
+            chosen = .Some(g)
+            share = key
+        }
+    }
+    if retried {
+        // The second hello carries the one share that was asked for (§4.2.8).
+        if !(chosen is .Some(g) && g == h.group) { fail alert(ILLEGAL_PARAMETER) }
+    }
+
+    if h.offer_len > 0 {
+        match hello.alpn {
+            .Some(body) => h.choose_alpn(msg, body)?
+            // HTTP/3 is known by its ALPN alone (RFC 9001 §8.1).
+            .None => if h.quic { fail alert(NO_APPLICATION_PROTOCOL) }
+        }
+    }
+    if h.quic {
+        let .Some(p) = hello.params else { fail alert(MISSING_EXTENSION) }
+        h.peer_params.clear()
+        h.peer_params.push_bytes(msg[p.at..p.end])
+    }
+
+    // Every certificate is chosen by name.
+    let named: bool = match hello.name {
+        .Some(body) => match hello_name(msg, body)? {
+            .Some(name) => sni_normal(msg[name.at..name.end], mut h.sni)
+            .None => false
+        }
+        .None => false
+    }
+    if !named { fail alert(MISSING_EXTENSION) }
+    let .Some(identity) = ctx.find(h.sni.view_of()) else { fail alert(UNRECOGNIZED_NAME) }
+    if identity.to_u64() >= ctx.identities.len() { fail alert(INTERNAL_ERROR) }
+
+    let .Some(group) = chosen else {
+        // No share of a group in common: ask for one, once.
+        let asked: tls.Group = loop (i: u64 = 0) {
+            if i == GROUPS.len { fail alert(HANDSHAKE_FAILURE) }
+            if codes_have(msg, groups, GROUPS[i].code()) { break GROUPS[i] }
+            continue(i + 1)
+        }
+        h.suite = suite
+        h.group = asked
+        h.transcript = Transcript.new(hash)
+        h.transcript.update(msg)
+        h.transcript.retry()
+        let at: u64 = h.out_initial.len()
+        hello_retry_write(suite, asked, msg[hello.session_id.at..hello.session_id.end], mut h.out_initial)
+        h.transcript.update(h.out_initial.view_of()[at..h.out_initial.len()])
+        h.state = ServerState.Retried
+        return
+    }
+    if !retried {
+        h.transcript = Transcript.new(hash)
+    }
+    h.suite = suite
+    h.group = group
+
+    // Resumption: a ticket of ours, with a key exchange (§4.2.9, §4.2.11).
+    h.schedule = Schedule.early(hash, "")
+    let selected: Option<u16> = .None
+    if hello.psk_modes is .Some(body) {
+        let mb: Rd = body
+        let modes: Rd = rd_vec(mut mb, msg, 1)?
+        rd_done(mb)?
+        if rd_left(modes) == 0 { fail alert(DECODE_ERROR) }
+        for i in modes.at..modes.end { if msg[i] == 1 { h.wants_ticket = true } }
+    }
+    if hello.psk is .Some(body) {
+        // §4.2.9: a client that offers a PSK says how it may be used.
+        if hello.psk_modes is .None { fail alert(MISSING_EXTENSION) }
+        selected = h.accept_psk(msg, body, ctx)?
+    }
+    h.resumed = selected is .Some(_)
+
+    let schemes_body: Rd = match hello.schemes {
+        .Some(b) => b
+        .None => {
+            if !h.resumed { fail alert(MISSING_EXTENSION) }
+            Rd { at: 0, end: 0 }
+        }
+    }
+    h.transcript.update(msg)
+
+    let eph: Ephemeral = Ephemeral.new(h.seed, group)
+    let shared: [u8; 48] = [0; 48]
+    let shared_len: u64 = try { eph.shared(msg[share.at..share.end], mut shared)? } catch { err => { eph.wipe(); fail err } }
+    h.schedule.advance(shared[0..shared_len])
+    zero(mut shared)
+
+    let random: [u8; 32] = [0; 32]
+    seed_bytes(h.seed, "server random", mut random)
+    let at: u64 = h.out_initial.len()
+    let body: u64 = open_message(mut h.out_initial, HS_SERVER_HELLO)
+    h.out_initial.push_u16_be(LEGACY_VERSION)
+    h.out_initial.push_bytes(random)
+    h.out_initial.push_byte(rd_left(hello.session_id).to_u8())
+    h.out_initial.push_bytes(msg[hello.session_id.at..hello.session_id.end])
+    h.out_initial.push_u16_be(suite.code())
+    h.out_initial.push_byte(0)
+    let exts: u64 = open_len(mut h.out_initial, 2)
+    let ver: u64 = open_ext(mut h.out_initial, EXT_SUPPORTED_VERSIONS)
+    h.out_initial.push_u16_be(TLS13)
+    close_len(mut h.out_initial, ver, 2)
+    let ks: u64 = open_ext(mut h.out_initial, EXT_KEY_SHARE)
+    h.out_initial.push_u16_be(group.code())
+    let key: u64 = open_len(mut h.out_initial, 2)
+    eph.push_share(mut h.out_initial)
+    close_len(mut h.out_initial, key, 2)
+    close_len(mut h.out_initial, ks, 2)
+    eph.wipe()
+    if selected is .Some(index) {
+        let psk: u64 = open_ext(mut h.out_initial, EXT_PRE_SHARED_KEY)
+        h.out_initial.push_u16_be(index)
+        close_len(mut h.out_initial, psk, 2)
+    }
+    close_len(mut h.out_initial, exts, 2)
+    close_len(mut h.out_initial, body, 3)
+    h.transcript.update(h.out_initial.view_of()[at..h.out_initial.len()])
+
+    let digest: [u8; 48] = [0; 48]
+    h.transcript.hash(mut digest)
+    h.handshake.suite = suite
+    h.schedule.derive("c hs traffic", digest[0..n], mut h.handshake.client)
+    h.schedule.derive("s hs traffic", digest[0..n], mut h.handshake.server)
+    h.has_handshake = true
+
+    // EncryptedExtensions (§4.3.1).
+    let flight = std.mem.take(mut h.out_handshake)
+    let mark: u64 = flight.len()
+    let ee: u64 = open_message(mut flight, HS_ENCRYPTED_EXTENSIONS)
+    let list: u64 = open_len(mut flight, 2)
+    if !h.resumed {
+        // The name was used to choose the certificate (RFC 6066 §3).
+        let _ = open_ext(mut flight, EXT_SERVER_NAME)
+    }
+    if h.alpn_len > 0 {
+        let ext: u64 = open_ext(mut flight, EXT_ALPN)
+        let names: u64 = open_len(mut flight, 2)
+        flight.push_byte(h.alpn_len.to_u8())
+        flight.push_bytes(h.offer[h.alpn_at..h.alpn_at + h.alpn_len])
+        close_len(mut flight, names, 2)
+        close_len(mut flight, ext, 2)
+    }
+    if h.quic {
+        let ext: u64 = open_ext(mut flight, EXT_QUIC_TRANSPORT_PARAMETERS)
+        flight.push_bytes(h.params.view_of())
+        close_len(mut flight, ext, 2)
+    }
+    close_len(mut flight, list, 2)
+    close_len(mut flight, ee, 3)
+
+    if !h.resumed {
+        let id: view Identity = ctx.identities[identity.to_u64()]
+        let schemes: Rd = code_list(msg, schemes_body, 2)?
+        let .Some(scheme) = id.key.scheme(msg[schemes.at..schemes.end]) else { fail alert(HANDSHAKE_FAILURE) }
+        // Certificate (§4.4.2): an empty request context, then each certificate with no
+        // extensions.
+        let cert: u64 = open_message(mut flight, HS_CERTIFICATE)
+        flight.push_byte(0)
+        let entries: u64 = open_len(mut flight, 3)
+        for der in id.chain {
+            flight.push_u24_be(der.len().to_u32())
+            flight.push_bytes(der.view_of())
+            flight.push_u16_be(0)
+        }
+        close_len(mut flight, entries, 3)
+        close_len(mut flight, cert, 3)
+        h.transcript.update(flight.view_of()[mark..flight.len()])
+        let mark2: u64 = flight.len()
+
+        // CertificateVerify (§4.4.3) over the transcript up to Certificate.
+        h.transcript.hash(mut digest)
+        let input: [u8; 146] = [0; 146]
+        let input_len: u64 = verify_input(true, digest[0..n], mut input)
+        let salt: [u8; 32] = [0; 32]
+        seed_bytes(h.seed, "signature", mut salt)
+        let cv: u64 = open_message(mut flight, HS_CERTIFICATE_VERIFY)
+        flight.push_u16_be(scheme.code())
+        let sig: u64 = open_len(mut flight, 2)
+        let signed: bool = try { id.key.sign(scheme, input[0..input_len], salt, mut flight)?; true } catch { tls.BadSignature { .. } => false }
+        zero(mut salt)
+        if !signed {
+            h.out_handshake = flight
+            fail alert(INTERNAL_ERROR)
+        }
+        close_len(mut flight, sig, 2)
+        close_len(mut flight, cv, 3)
+        h.transcript.update(flight.view_of()[mark2..flight.len()])
+    } else {
+        h.transcript.update(flight.view_of()[mark..flight.len()])
+    }
+
+    // Finished (§4.4.4) over the transcript before it.
+    h.transcript.hash(mut digest)
+    let mac: [u8; 48] = [0; 48]
+    finished_mac(hash, h.handshake.server[0..n], digest[0..n], mut mac)
+    let fin_at: u64 = flight.len()
+    flight.push_bytes([HS_FINISHED, 0, 0, n.to_u8()])
+    flight.push_bytes(mac[0..n])
+    h.transcript.update(flight.view_of()[fin_at..flight.len()])
+    h.out_handshake = flight
+
+    h.schedule.to_master()
+    h.transcript.hash(mut digest)
+    h.application.suite = suite
+    h.schedule.derive("c ap traffic", digest[0..n], mut h.application.client)
+    h.schedule.derive("s ap traffic", digest[0..n], mut h.application.server)
+    h.has_application = true
+    h.state = ServerState.Finished
+}
+
+/// The place of a group in `GROUPS`: lower is preferred.
+priv fn group_rank(g: tls.Group) -> u64 {
+    for i in 0..GROUPS.len { if GROUPS[i] == g { return i } }
+    GROUPS.len
+}
+
+/// Chooses the first protocol of this server's list that the client offers (RFC 7301 §3.2).
+priv fn Server.choose_alpn(mut h: Server, msg: [u8], body: Rd) fails { Alert } {
+    let b: Rd = body
+    let list: Rd = rd_vec(mut b, msg, 2)?
+    rd_done(b)?
+    if rd_left(list) == 0 { fail alert(DECODE_ERROR) }
+    // Check the framing of the whole list before choosing from it.
+    let walk: Rd = list
+    while rd_left(walk) > 0 {
+        let name: Rd = rd_vec(mut walk, msg, 1)?
+        if rd_left(name) == 0 { fail alert(DECODE_ERROR) }
+    }
+    let at: u64 = 0
+    while at < h.offer_len {
+        let len: u64 = h.offer[at].to_u64()
+        if at + 1 + len > h.offer_len { break }
+        if alpn_has(msg[list.at..list.end], h.offer[at + 1..at + 1 + len]) {
+            h.alpn_at = at + 1
+            h.alpn_len = len
+            return
+        }
+        at = at + 1 + len
+    }
+    fail alert(NO_APPLICATION_PROTOCOL)
+}
+
+/// Appends a HelloRetryRequest (§4.1.4): a ServerHello with the fixed random, that names the
+/// group to send a share for.
+priv fn hello_retry_write(suite: tls.CipherSuite, group: tls.Group, session_id: [u8], mut out: std.bytes.Bytes) requires session_id.len <= 32 {
+    let body: u64 = open_message(mut out, HS_SERVER_HELLO)
+    out.push_u16_be(LEGACY_VERSION)
+    out.push_bytes(RETRY_RANDOM)
+    out.push_byte(session_id.len.to_u8())
+    out.push_bytes(session_id)
+    out.push_u16_be(suite.code())
+    out.push_byte(0)
+    let exts: u64 = open_len(mut out, 2)
+    let ver: u64 = open_ext(mut out, EXT_SUPPORTED_VERSIONS)
+    out.push_u16_be(TLS13)
+    close_len(mut out, ver, 2)
+    let ks: u64 = open_ext(mut out, EXT_KEY_SHARE)
+    out.push_u16_be(group.code())
+    close_len(mut out, ks, 2)
+    close_len(mut out, exts, 2)
+    close_len(mut out, body, 3)
+}
+
+/// At most this many offered identities are opened.
+priv const PSK_TRIES: u64 = 2
+
+/// Judges the offered PSKs (§4.2.11): the first identity that is a live ticket of this server,
+/// for this name and a suite of this hash, must carry a binder that verifies, and then becomes
+/// the Early Secret. Answers its index. A ticket that does not open is no error: the handshake
+/// goes on in full.
+priv fn Server.accept_psk(mut h: Server, msg: [u8], body: Rd, ctx: Context) -> Option<u16> fails { Alert } {
+    let hash: tls.HashAlg = h.suite.hash()
+    let n: u64 = hash.len()
+    let b: Rd = body
+    let identities: Rd = rd_vec(mut b, msg, 2)?
+    // The binders are the rest of the message: the binder covers everything before them.
+    let truncated: u64 = b.at
+    let binders: Rd = rd_vec(mut b, msg, 2)?
+    rd_done(b)?
+    if b.end != msg.len { fail alert(ILLEGAL_PARAMETER) }
+    if rd_left(identities) == 0 || rd_left(binders) == 0 { fail alert(DECODE_ERROR) }
+    // Both lists are well formed and as long as each other.
+    let count: u64 = 0
+    let walk: Rd = identities
+    while rd_left(walk) > 0 {
+        let id: Rd = rd_vec(mut walk, msg, 2)?
+        if rd_left(id) == 0 { fail alert(DECODE_ERROR) }
+        let _ = rd_u32(mut walk, msg)?
+        count = count + 1
+    }
+    let binder_count: u64 = 0
+    let bwalk: Rd = binders
+    while rd_left(bwalk) > 0 {
+        let one: Rd = rd_vec(mut bwalk, msg, 1)?
+        if rd_left(one) < 32 { fail alert(DECODE_ERROR) }
+        binder_count = binder_count + 1
+    }
+    if count != binder_count { fail alert(ILLEGAL_PARAMETER) }
+    if !h.wants_ticket || ctx.tickets.lifetime_secs == 0 { return .None }
+
+    let plain = std.bytes.Bytes.new()
+    let ids: Rd = identities
+    let bs: Rd = binders
+    let index: u64 = 0
+    while rd_left(ids) > 0 && index < PSK_TRIES {
+        let id: Rd = rd_vec(mut ids, msg, 2)?
+        let _ = rd_u32(mut ids, msg)?
+        let binder: Rd = rd_vec(mut bs, msg, 1)?
+        plain.clear()
+        if ctx.tickets.open(msg[id.at..id.end], mut plain) {
+            if ticket_state_read(plain.view_of()) is .Some(state) {
+                let age_ms: u64 = if h.now_ms >= state.issued_ms { h.now_ms - state.issued_ms } else { 0 }
+                let live: bool = age_ms / 1000 < ctx.tickets.lifetime_secs.to_u64()
+                let same_name: bool = std.bytes.eq(plain.view_span(state.sni), h.sni.view_of())
+                if live && same_name && state.suite.hash() == hash {
+                    let early: Schedule = Schedule.early(hash, state.psk[0..n])
+                    zero(mut state.psk)
+                    let binder_key: [u8; 48] = [0; 48]
+                    early.derive_empty("res binder", mut binder_key)
+                    let partial: Transcript = h.transcript.clone()
+                    partial.update(msg[0..truncated])
+                    let digest: [u8; 48] = [0; 48]
+                    partial.hash(mut digest)
+                    let want: [u8; 48] = [0; 48]
+                    finished_mac(hash, binder_key[0..n], digest[0..n], mut want)
+                    zero(mut binder_key)
+                    let same: bool = std.crypto.ct_eq(want[0..n], msg[binder.at..binder.end])
+                    zero(mut want)
+                    plain.zeroize()
+                    if !same {
+                        early.wipe()
+                        fail alert(DECRYPT_ERROR)
+                    }
+                    h.schedule = early
+                    return .Some(index.to_u16())
+                }
+                zero(mut state.psk)
+            }
+        }
+        index = index + 1
+    }
+    plain.zeroize()
+    .None
+}
+
+priv fn Server.client_finished(mut h: Server, msg: [u8], ctx: Context) fails { Alert } requires msg.len >= 4 {
+    let hash: tls.HashAlg = h.suite.hash()
+    let n: u64 = hash.len()
+    let digest: [u8; 48] = [0; 48]
+    h.transcript.hash(mut digest)
+    let want: [u8; 48] = [0; 48]
+    finished_mac(hash, h.handshake.client[0..n], digest[0..n], mut want)
+    let same: bool = std.crypto.ct_eq(want[0..n], msg[4..msg.len])
+    zero(mut want)
+    if msg.len != 4 + n { fail alert(DECODE_ERROR) }
+    if !same { fail alert(DECRYPT_ERROR) }
+    h.transcript.update(msg)
+    h.state = ServerState.Complete
+
+    // One ticket (§4.6.1), for a client that can use it.
+    if h.wants_ticket && ctx.tickets.lifetime_secs > 0 {
+        h.transcript.hash(mut digest)
+        let resumption: [u8; 48] = [0; 48]
+        h.schedule.derive("res master", digest[0..n], mut resumption)
+        let ticket_nonce: [u8; 1] = [0]
+        let psk: [u8; 48] = [0; 48]
+        ticket_psk(hash, resumption[0..n], ticket_nonce, mut psk)
+        zero(mut resumption)
+        let state = std.bytes.Bytes.with_capacity(64 + h.sni.len())
+        ticket_state_write(h.suite, h.now_ms, psk[0..n], h.sni.view_of(), mut state)
+        zero(mut psk)
+        let random: [u8; 16] = [0; 16]
+        seed_bytes(h.seed, "ticket", mut random)
+        let nonce: [u8; 12] = [0; 12]
+        let _ = std.slice.copy_bytes(mut nonce, random[0..12])
+        let lifetime: u32 = if ctx.tickets.lifetime_secs > TICKET_LIFETIME_MAX { TICKET_LIFETIME_MAX } else { ctx.tickets.lifetime_secs }
+        let body: u64 = open_message(mut h.out_application, HS_NEW_SESSION_TICKET)
+        h.out_application.push_u32_be(lifetime)
+        h.out_application.push_bytes(random[12..16])
+        h.out_application.push_byte(1)
+        h.out_application.push_bytes(ticket_nonce)
+        let ticket: u64 = open_len(mut h.out_application, 2)
+        ctx.tickets.seal(state.view_of(), nonce, mut h.out_application)
+        close_len(mut h.out_application, ticket, 2)
+        h.out_application.push_u16_be(0)
+        close_len(mut h.out_application, body, 3)
+        state.zeroize()
+    }
+    h.schedule.wipe()
+    zero(mut h.handshake.client)
+    zero(mut h.handshake.server)
 }
 
 /// Appends to `out` the handshake bytes to send at `level`, and forgets them. `Initial` holds
 /// ServerHello or HelloRetryRequest, `Handshake` EncryptedExtensions to Finished, `Application`
 /// the NewSessionTicket once the handshake is complete.
-pub fn Server.take(mut h: Server, level: Level, mut out: std.bytes.Bytes) { () }
+pub fn Server.take(mut h: Server, level: Level, mut out: std.bytes.Bytes) {
+    match level {
+        Level.Initial => { out.push_bytes(h.out_initial.view_of()); h.out_initial.clear() }
+        Level.Handshake => { out.push_bytes(h.out_handshake.view_of()); h.out_handshake.clear() }
+        Level.Application => { out.push_bytes(h.out_application.view_of()); h.out_application.clear() }
+    }
+}
 
 /// The bytes `take` would append for `level`.
-pub fn Server.pending(h: Server, level: Level) -> u64 { 0 }
+pub fn Server.pending(h: Server, level: Level) -> u64 {
+    match level {
+        Level.Initial => h.out_initial.len()
+        Level.Handshake => h.out_handshake.len()
+        Level.Application => h.out_application.len()
+    }
+}
 
-/// The secrets of `level`: `Handshake` once ServerHello is written, `Application` once the
-/// server's Finished is. `Initial` has none.
-pub fn Server.secrets(h: Server, level: Level) -> Option<Secrets> { .None }
+/// The secrets of `level`: `Handshake` once ServerHello is written and until the handshake is
+/// complete, `Application` once the server's Finished is written. `Initial` has none.
+pub fn Server.secrets(h: Server, level: Level) -> Option<Secrets> {
+    match level {
+        Level.Initial => .None
+        Level.Handshake => if h.has_handshake && h.state == ServerState.Finished { .Some(h.handshake) } else { .None }
+        Level.Application => if h.has_application { .Some(h.application) } else { .None }
+    }
+}
 
 /// Whether the client's Finished verified.
-pub fn Server.is_complete(h: Server) -> bool { h.done }
+pub fn Server.is_complete(h: Server) -> bool { h.state == ServerState.Complete }
 
 /// The negotiated ALPN protocol, empty when none was.
-pub fn Server.alpn(h: Server) -> [u8] from { h } { h.out.view_of() }
+pub fn Server.alpn(h: Server) -> [u8] from { h } { h.offer[h.alpn_at..h.alpn_at + h.alpn_len] }
 
 /// The SNI name the client asked for, in lowercase.
-pub fn Server.server_name(h: Server) -> [u8] from { h } { h.out.view_of() }
+pub fn Server.server_name(h: Server) -> [u8] from { h } { h.sni.view_of() }
 
 /// QUIC: the body of the client's `quic_transport_parameters`, known once the ClientHello is
 /// accepted.
-pub fn Server.peer_transport_params(h: Server) -> [u8] from { h } { h.out.view_of() }
+pub fn Server.peer_transport_params(h: Server) -> [u8] from { h } { h.peer_params.view_of() }
 
-pub fn Server.suite(h: Server) -> tls.CipherSuite { tls.CipherSuite.Aes128GcmSha256 }
+pub fn Server.suite(h: Server) -> tls.CipherSuite { h.suite }
 
 /// Whether a ticket was accepted: the handshake sent no certificate.
-pub fn Server.resumed(h: Server) -> bool { false }
+pub fn Server.resumed(h: Server) -> bool { h.resumed }
 
 /// Whether the ClientHello carried a legacy_session_id, to which a server on TCP answers with a
 /// change_cipher_spec record after its first flight (RFC 8446 §D.4).
-pub fn Server.compat(h: Server) -> bool { false }
+pub fn Server.compat(h: Server) -> bool { h.compat }
 
 /// Zeroes every secret the engine holds.
-pub fn Server.wipe(mut h: Server) { () }
+pub fn Server.wipe(mut h: Server) {
+    zero(mut h.seed)
+    h.schedule.wipe()
+    zero(mut h.handshake.client)
+    zero(mut h.handshake.server)
+    zero(mut h.application.client)
+    zero(mut h.application.server)
+    h.has_handshake = false
+    h.has_application = false
+    h.inbox.zeroize()
+}
