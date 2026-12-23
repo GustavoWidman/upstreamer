@@ -20,7 +20,7 @@
 /// and a body: what the server spends on one, opening the request and sealing the response, in
 /// nanoseconds, and how many heap allocations the whole run made.
 ///
-/// In a workspace whose members are copies of `tls13`, `secure` and this folder:
+/// In a workspace whose members are copies of `tls13`, `tls12`, `secure` and this folder:
 /// `blood build secure_loop.main --release -o secure_loop`
 namespace secure_loop
 

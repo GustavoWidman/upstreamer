@@ -1,7 +1,7 @@
 #!/bin/sh
-# Holds secure_loop against openssl and curl on 127.0.0.1: every suite, group and kind of
-# certificate key, HelloRetryRequest, resumption, key updates, large transfers both ways, and
-# the alerts that answer what TLS 1.3 refuses.
+# Holds secure_loop against openssl and curl on 127.0.0.1, under TLS 1.3 and under TLS 1.2:
+# every suite, group and kind of certificate key, HelloRetryRequest, resumption, key updates,
+# large transfers both ways, and the alerts that answer what is refused.
 #
 # usage: peers.sh SECURE_LOOP WORKDIR [PORT]
 # Needs openssl 3.2 or later, curl built on OpenSSL, and python3. Uses PORT and PORT + 1.
@@ -56,6 +56,8 @@ BIG=20000000
 BIG_SHA=$(digest <big.bin)
 
 SUITES='TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256'
+# The suites of TLS 1.2 as openssl names them, by the kind of key that signs the exchange.
+OLDER='AES128-GCM-SHA256 AES256-GCM-SHA384 CHACHA20-POLY1305'
 
 # The server of secure_loop against openssl s_client and curl.
 
@@ -120,8 +122,66 @@ has 'server: ALPN h2 alone' "$(sc -servername example.test -alpn h2)" 'ALPN prot
 has 'server: ALPN prefers h2' "$(sc -servername example.test -alpn http/1.1,h2)" 'ALPN protocol: h2'
 has 'server: ALPN http/1.1' "$(sc -servername example.test -alpn http/1.1)" 'ALPN protocol: http/1.1' '^hello'
 
-has 'server: TLS 1.2 alone draws protocol_version' "$(sc -servername example.test -tls1_2)" 'SSL alert number 70'
-has 'server: TLS 1.2 alone, its own view' "$(last)" 'end=alert 70'
+has 'server: TLS 1.3 for a client that offers both' "$(sc -servername example.test)" 'New, TLSv1.3' '^hello'
+has 'server: TLS 1.3 for a client that offers both, its own view' "$(last)" 'tls=1.3 '
+
+# TLS 1.2, for the clients that speak nothing newer.
+# A client of TLS 1.2 takes an ECDSA certificate only on a curve it lists (RFC 8422 §5.1.1):
+# P-256 stays on the list beside X25519, and the P-384 certificate answers for P-384 alone.
+for cipher in $OLDER; do
+    for case in 'X25519 example.test X25519:P-256 X25519' 'P-256 example.test P-256 prime256v1' 'P-384 p384.wild.test P-384 secp384r1'; do
+        set -- $case
+        out=$(sc -servername "$2" -tls1_2 -cipher "ECDHE-ECDSA-$cipher" -groups "$3")
+        has "server: TLS 1.2 ECDHE-ECDSA-$cipher over $1" "$out" "New, TLSv1.2, Cipher is ECDHE-ECDSA-$cipher" "Peer Temp Key: .*$4" \
+            'Verify return code: 0 (ok)' 'Extended master secret: yes' 'Secure Renegotiation IS supported' '^hello'
+        has "server: TLS 1.2 ECDHE-ECDSA-$cipher over $1, its own view" "$(last)" 'tls=1.2 ' 'resumed=false' 'answered=1 end=closed'
+        out=$(sc -servername any.wild.test -tls1_2 -cipher "ECDHE-RSA-$cipher" -groups "$1")
+        has "server: TLS 1.2 ECDHE-RSA-$cipher over $1" "$out" "New, TLSv1.2, Cipher is ECDHE-RSA-$cipher" "Peer Temp Key: .*$4" 'Verify return code: 0 (ok)' '^hello'
+    done
+done
+has 'server: TLS 1.2 for a client that offers nothing newer' "$(sc -servername example.test -no_tls1_3)" 'New, TLSv1.2' '^hello'
+has 'server: TLS 1.2 ECDSA P-384 certificate' "$(sc -servername p384.wild.test -tls1_2)" 'Verify return code: 0 (ok)' 'Peer signature type: ecdsa_secp384r1_sha384' '^hello'
+has 'server: TLS 1.2 Ed25519 certificate' "$(sc -servername ed.wild.test -tls1_2)" 'Verify return code: 0 (ok)' 'Peer signature type: ed25519' '^hello'
+has 'server: TLS 1.2 RSA certificate signs with RSA-PSS' "$(sc -servername any.wild.test -tls1_2)" 'Verify return code: 0 (ok)' 'Peer signature type: rsa_pss_rsae_sha256' '^hello'
+for hash in sha256 sha384 sha512; do
+    out=$(sc -servername any.wild.test -tls1_2 -sigalgs "rsa_pkcs1_$hash")
+    has "server: TLS 1.2 RSA certificate signs with PKCS #1 and $hash" "$out" 'Verify return code: 0 (ok)' "Peer signature type: rsa_pkcs1_$hash" '^hello'
+done
+has 'server: TLS 1.2 with an ECDSA suite alone for an RSA certificate' "$(sc -servername any.wild.test -tls1_2 -cipher ECDHE-ECDSA-AES128-GCM-SHA256)" 'SSL alert number 40'
+has 'server: TLS 1.2 without an AEAD or forward secrecy' "$(sc -servername any.wild.test -tls1_2 -cipher 'ECDHE-RSA-AES128-SHA:AES128-GCM-SHA256:DHE-RSA-AES128-GCM-SHA256')" 'SSL alert number 40'
+has 'server: TLS 1.2 ALPN prefers h2' "$(sc -servername example.test -tls1_2 -alpn http/1.1,h2)" 'ALPN protocol: h2'
+has 'server: TLS 1.2 ALPN http/1.1' "$(sc -servername example.test -tls1_2 -alpn http/1.1)" 'ALPN protocol: http/1.1' '^hello'
+has 'server: TLS 1.2 no protocol in common' "$(sc -servername example.test -tls1_2 -alpn spdy/3)" 'SSL alert number 120'
+has 'server: TLS 1.2 an unknown name' "$(sc -servername nope.test -tls1_2)" 'SSL alert number 112'
+has 'server: TLS 1.2 no name' "$(sc -noservername -tls1_2)" 'SSL alert number 109'
+has 'server: TLS 1.2 a name in capitals' "$(sc -servername EXAMPLE.test -tls1_2)" '^hello'
+has 'server: TLS 1.2 small records from the client' "$(sc -servername example.test -tls1_2 -max_send_frag 512 -split_send_frag 64)" '^hello'
+has 'server: TLS 1.2 as a fallback is refused' "$(sc -servername example.test -tls1_2 -fallback_scsv)" 'SSL alert number 86'
+has 'server: TLS 1.1 draws protocol_version' "$(sc -servername example.test -tls1_1 -cipher 'DEFAULT:@SECLEVEL=0')" 'SSL alert number 70'
+has 'server: TLS 1.1 draws protocol_version, its own view' "$(last)" 'tls=none ' 'end=alert 70'
+
+for cipher in $OLDER; do
+    sc -servername example.test -tls1_2 -cipher "ECDHE-ECDSA-$cipher" -sess_out "sess12.$cipher" >/dev/null
+    out=$(sc -servername example.test -tls1_2 -sess_in "sess12.$cipher")
+    has "server: TLS 1.2 resumption under $cipher" "$out" "Reused, TLSv1.2, Cipher is ECDHE-ECDSA-$cipher" '^hello'
+    has "server: TLS 1.2 resumption under $cipher, its own view" "$(last)" 'tls=1.2 ' 'resumed=true'
+done
+out=$(sc -servername any.wild.test -tls1_2 -sess_in sess12.AES128-GCM-SHA256)
+has 'server: a TLS 1.2 ticket for another name is a full handshake' "$out" 'New, TLSv1.2' '^hello'
+out=$(sc -servername example.test -tls1_2 -sess_in sess12.AES128-GCM-SHA256 -cipher ECDHE-ECDSA-AES256-GCM-SHA384)
+has 'server: a TLS 1.2 ticket for a suite no longer offered is a full handshake' "$out" 'New, TLSv1.2' '^hello'
+out=$(sc -servername example.test -sess_in sess12.AES128-GCM-SHA256)
+has 'server: a TLS 1.2 ticket resumes nothing under TLS 1.3' "$out" 'New, TLSv1.3' '^hello'
+out=$(sc -servername example.test -tls1_2 -sess_in sess.TLS_AES_128_GCM_SHA256)
+has 'server: a TLS 1.3 ticket resumes nothing under TLS 1.2' "$out" 'New, TLSv1.2' '^hello'
+
+out=$( (
+    printf 'GET /a HTTP/1.1\r\nHost: x\r\n\r\n'; sleep 0.4
+    printf 'R\n'; sleep 0.8
+) | timeout 10 openssl s_client -connect "127.0.0.1:$PORT" -CAfile ca.pem -servername example.test -tls1_2 2>&1)
+has 'server: a TLS 1.2 renegotiation draws unexpected_message' "$out" '^hello' 'RENEGOTIATING' 'SSL alert number 10'
+has 'server: a TLS 1.2 renegotiation, its own view' "$(last)" 'answered=1 end=alert 10'
+
 has 'server: an unknown name draws unrecognized_name' "$(sc -servername nope.test)" 'SSL alert number 112'
 has 'server: no name draws missing_extension' "$(sc -noservername)" 'SSL alert number 109'
 has 'server: no protocol in common draws no_application_protocol' "$(sc -servername example.test -alpn spdy/3)" 'SSL alert number 120'
@@ -157,8 +217,15 @@ has "server: curl sends $BIG bytes" "$got" "^$BIG $BIG_SHA\$"
 got=$($CURL "https://example.test:$PORT/one" "https://example.test:$PORT/two" | grep -c hello)
 [ "$got" = 2 ] && ok 'server: two requests on one connection' || bad 'server: two requests on one connection' "$got"
 has 'server: two requests on one connection, its own view' "$(last)" 'answered=2 end=closed'
-out=$(curl -sS --http1.1 --cacert ca.pem --resolve "example.test:$PORT:127.0.0.1" --tls-max 1.2 "https://example.test:$PORT/" 2>&1)
-has 'server: curl held to TLS 1.2 is refused' "$out" 'protocol version'
+for cipher in $OLDER; do
+    got=$($CURL --tls-max 1.2 --ciphers "ECDHE-ECDSA-$cipher" "https://example.test:$PORT/bytes/$BIG" | digest)
+    [ "$got" = "$BIG_SHA" ] && ok "server: curl reads $BIG bytes under TLS 1.2 and $cipher" || bad "server: curl reads $BIG bytes under TLS 1.2 and $cipher" "$got"
+    has "server: curl reads $BIG bytes under TLS 1.2 and $cipher, its own view" "$(last)" 'tls=1.2 ' 'answered=1'
+done
+got=$($CURL --tls-max 1.2 -H 'Expect:' --data-binary @big.bin "https://example.test:$PORT/count")
+has "server: curl sends $BIG bytes under TLS 1.2" "$got" "^$BIG $BIG_SHA\$"
+got=$($CURL --tls-max 1.2 "https://example.test:$PORT/one" "https://example.test:$PORT/two" | grep -c hello)
+[ "$got" = 2 ] && ok 'server: two requests on one TLS 1.2 connection' || bad 'server: two requests on one TLS 1.2 connection' "$got"
 
 kill $SERVER 2>/dev/null
 wait $SERVER 2>/dev/null
@@ -215,12 +282,58 @@ serve -cert p256.pem -key p256.key -www -num_tickets 0
 has 'client: no ticket, no resumption' "$(cl example.test ca.pem get:/ 2 | tail -1)" 'resumed=false end=closed'
 done_serving
 
-# openssl refuses the hello itself; a server that answered it with TLS 1.2 would get the same alert back.
-openssl s_server -accept "$OPORT" -tls1_2 -cert p256.pem -key p256.key -www >s_server.out 2>s_server.err &
-PEER=$!
-sleep 0.5
-has 'client: a TLS 1.2 server ends in protocol_version' "$(cl example.test ca.pem get:/ 1)" 'suite=none .*alert 70'
+# A server that speaks both versions, and servers held to TLS 1.2.
+serve_any() {
+    openssl s_server -accept "$OPORT" "$@" >s_server.out 2>s_server.err &
+    PEER=$!
+    sleep 0.5
+}
+serve_any -cert p256.pem -key p256.key -www
+has 'client: TLS 1.3 with a server that speaks both' "$(cl example.test ca.pem get:/ 1)" 'tls=1.3 ' 'end=closed' 'first=HTTP/1.0 200 ok'
 done_serving
+
+for kind in p256 p384 ed25519 rsa; do
+    serve_any -tls1_2 -cert $kind.pem -key $kind.key -www
+    has "client: TLS 1.2 with a $kind certificate" "$(cl example.test ca.pem get:/ 1)" 'tls=1.2 ' 'resumed=false end=closed' 'first=HTTP/1.0 200 ok'
+    done_serving
+done
+for cipher in $OLDER; do
+    for group in X25519 P-256 P-384; do
+        serve_any -tls1_2 -cert p256.pem -key p256.key -www -cipher "ECDHE-ECDSA-$cipher" -groups "$group"
+        has "client: TLS 1.2 ECDHE-ECDSA-$cipher over $group" "$(cl example.test ca.pem get:/ 1)" 'tls=1.2 ' 'end=closed' 'first=HTTP/1.0 200 ok'
+        done_serving
+        serve_any -tls1_2 -cert rsa.pem -key rsa.key -www -cipher "ECDHE-RSA-$cipher" -groups "$group"
+        has "client: TLS 1.2 ECDHE-RSA-$cipher over $group" "$(cl example.test ca.pem get:/ 1)" 'tls=1.2 ' 'end=closed' 'first=HTTP/1.0 200 ok'
+        done_serving
+    done
+done
+for sigalg in rsa_pkcs1_sha256 rsa_pkcs1_sha384 rsa_pkcs1_sha512 rsa_pss_rsae_sha384; do
+    serve_any -tls1_2 -cert rsa.pem -key rsa.key -www -sigalgs $sigalg
+    has "client: TLS 1.2 key exchange signed with $sigalg" "$(cl example.test ca.pem get:/ 1)" 'tls=1.2 ' 'end=closed' 'first=HTTP/1.0 200 ok'
+    done_serving
+done
+serve_any -tls1_2 -cert p256.pem -key p256.key -www
+has 'client: TLS 1.2 an address as the name' "$(cl 127.0.0.1 ca.pem get:/ 1)" 'tls=1.2 ' 'end=closed' 'first=HTTP/1.0 200 ok'
+has 'client: TLS 1.2 a name the certificate lacks' "$(cl nope.test ca.pem get:/ 1)" 'end=alert 42'
+has 'client: TLS 1.2 a name the certificate lacks, unverified' "$(cl nope.test skip get:/ 1)" 'end=closed' 'first=HTTP/1.0 200 ok'
+has 'client: TLS 1.2 connections one after another' "$(cl example.test ca.pem get:/ 2 | tail -1)" 'tls=1.2 ' 'resumed=false end=closed' 'first=HTTP/1.0 200 ok'
+done_serving
+serve_any -tls1_2 -cert other.pem -key other.key -www
+has 'client: TLS 1.2 an unknown issuer draws unknown_ca' "$(cl example.test ca.pem get:/ 1)" 'end=alert 48'
+has 'client: TLS 1.2 an unknown issuer, unverified' "$(cl example.test skip get:/ 1)" 'tls=1.2 ' 'end=closed' 'first=HTTP/1.0 200 ok'
+done_serving
+serve_any -tls1_2 -cert p256.pem -key p256.key -www -verify 1
+has 'client: TLS 1.2 a server that asks for a certificate' "$(cl example.test ca.pem get:/ 1)" 'tls=1.2 ' 'end=closed' 'first=HTTP/1.0 200 ok'
+done_serving
+# openssl answers a hello that offers nothing so old with the alert itself.
+serve_any -tls1_1 -cipher 'DEFAULT:@SECLEVEL=0' -cert p256.pem -key p256.key -www
+has 'client: a TLS 1.1 server ends in protocol_version' "$(cl example.test ca.pem get:/ 1)" 'tls=none suite=none .*alert 70'
+done_serving
+for cipher in $OLDER; do
+    serve_any -tls1_2 -cert p256.pem -key p256.key -HTTP -cipher "ECDHE-ECDSA-$cipher"
+    has "client: reads $BIG bytes under TLS 1.2 and $cipher" "$(cl example.test ca.pem get:/big.bin 1)" 'tls=1.2 ' "end=closed bytes=$BIG sha256=$BIG_SHA"
+    done_serving
+done
 
 for extra in '' '-max_send_frag 700' '-record_padding 1024'; do
     serve -cert p256.pem -key p256.key -HTTP $extra
@@ -242,6 +355,19 @@ for suite in $SUITES; do
     kill $HOLD 2>/dev/null
     got=$(digest <got.bin)
     [ "$got" = "$BIG_SHA" ] && ok "client: sends $BIG bytes under $suite" || bad "client: sends $BIG bytes under $suite" "$out $(wc -c <got.bin)"
+done
+for cipher in $OLDER; do
+    sleep 30 >hold &
+    HOLD=$!
+    openssl s_server -accept "$OPORT" -tls1_2 -cert p256.pem -key p256.key -quiet -cipher "ECDHE-ECDSA-$cipher" <hold >got.bin 2>s_server.err &
+    PEER=$!
+    sleep 0.5
+    out=$(cl example.test ca.pem send:$BIG 1)
+    sleep 0.5
+    done_serving
+    kill $HOLD 2>/dev/null
+    got=$(digest <got.bin)
+    [ "$got" = "$BIG_SHA" ] && ok "client: sends $BIG bytes under TLS 1.2 and $cipher" || bad "client: sends $BIG bytes under TLS 1.2 and $cipher" "$out $(wc -c <got.bin)"
 done
 
 echo "$pass passed, $fail failed"
