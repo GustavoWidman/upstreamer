@@ -431,8 +431,9 @@ fn attempt_failed(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up, f
     if f is .ClientGone {
         let _ = proxy_settle(mut r, mut g, mut j, .Failed(.ClientGone))
         j.uncount(mut r.pools)
-        // A stream whose request body went silent is still open, and is told so.
-        if !(c.kind is .H1) && !c.s.dead {
+        // A client whose request body went silent is still there, and is told so.
+        if (!(c.kind is .H1) || c.body_late) && !c.s.dead {
+            j.keep_alive = false
             answer_error(mut r, mut g, mut c, mut j, 502)
             return
         }
@@ -553,7 +554,10 @@ fn proxy_pump(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up) needs
     }
     if u.phase is .Head {
         u.s.flush()
+        let sending = !j.req_done
         request_body(mut r, mut c, mut j, mut u)
+        // The origin's time for its answer starts once it has the whole request.
+        if sending || u.s.unsent() > 0 { u.header_deadline = match j.px.header_timeout { .Some(t) => now + ms(t), .None => 0 } }
         if j.client_gone {
             attempt_failed(mut r, mut g, mut c, mut j, mut u, .ClientGone)
             return
@@ -577,7 +581,7 @@ fn h1_request_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.
     if j.req_done { return }
     let reads: u64 = 0
     while !u.s.dead && !u.s.wfail {
-        if !c.absorb() {
+        if c.body_late || !c.absorb() {
             j.client_gone = true
             return
         }
@@ -587,8 +591,9 @@ fn h1_request_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.
                 c.s.rx.consume(took)
                 c.body_pending -= took
                 j.body_read = true
-                c.deadline = r.now_ns + ms(r.server.keep_alive)
             }
+            // The next wait for the client is a new one; the wait for the origin is not the client's.
+            c.deadline = 0
             if c.body_pending > 0 { return }
             continue
         }
@@ -841,6 +846,7 @@ fn h1_last_chunk(mut c: Client, mut j: Job) needs { sys.Os } {
 /// Answers the upgrade and turns both connections into a tunnel.
 fn start_tunnel(mut r: Rt, g: Gen, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {
     j.local = false
+    if j.resp.fields.get(.Date) is .None { j.resp.fields.append_own(.Date, r.date) }
     if j.x.site is .Some(s) { finalize(mut r, g.plan.sites[s.to_u64()], mut j) }
     r.out.clear()
     h1.write_response(j.resp, .Http11, .None, true, .None, mut r.out)

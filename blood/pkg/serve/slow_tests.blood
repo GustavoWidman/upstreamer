@@ -57,3 +57,131 @@ test "what a slow client has taken is not kept" {
         w.end()
     }
 }
+
+test "an origin that pauses in an upload does not cost the client its request" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("'timeouts':{'keepAlive':'2s'},", "[{'proxy':{'to':['${url(o)}'],'timeouts':{'responseHeader':'1s'}}}]")?
+        let body = text(16 << 20)
+        let c = w.client("PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: ${body.len()}\r\n\r\n")
+        let up = w.accepted(o)
+        let at = w.stuff(mut c, body)
+        assert at < body.len()
+        for _i in 0..5 {
+            w.pass(1000)
+            w.turns(5)
+        }
+        // It reads on, and then takes less than its time to answer.
+        let until = patience()
+        while up.got.len() < body.len() && std.perf.now_ns() < until {
+            up.read(1048576)
+            if at < body.len() { at += c.send(std.bytes.of_str(body)[at..]) }
+            w.step()
+        }
+        w.turns(10)
+        w.pass(900)
+        w.turns(10)
+        w.send(mut up, OK_5)
+        assert w.until(mut c, "hello")
+        assert c.has("HTTP/1.1 200")
+        for p in [c.fd, up.fd] { sys.close(p) }
+        assert w.until_quiet()
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "an origin has its time to answer from the end of the request's body" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'proxy':{'to':['${url(o)}'],'timeouts':{'responseHeader':'1s'}}}]")?
+        let c = w.client("PUT / HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\n\r\n")
+        let up = w.accepted(o)
+        for part in ["ab", "cd", "ef"] {
+            w.pass(900)
+            w.turns(5)
+            w.send(mut c, part)
+            assert w.until(mut up, part)
+        }
+        w.pass(900)
+        w.turns(5)
+        assert c.got.len() == 0
+        w.pass(200)
+        assert w.until(mut c, "HTTP/1.1 504")
+        for p in [c.fd, up.fd] { sys.close(p) }
+        assert w.until_quiet()
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "a client that goes silent in its request body is told so" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("'timeouts':{'keepAlive':'2s'},", "[{'proxy':'${url(o)}'}]")?
+        for head in ["Content-Length: 6\r\n\r\nab", "Transfer-Encoding: chunked\r\n\r\n2\r\nab\r\n"] {
+            let c = w.client("PUT / HTTP/1.1\r\nHost: a\r\n$head")
+            let up = w.accepted(o)
+            assert w.until(mut up, "ab")
+            w.pass(1900)
+            w.turns(5)
+            assert c.got.len() == 0
+            w.pass(200)
+            assert w.until(mut c, "HTTP/1.1 502") && c.has("connection: close")
+            assert w.until_over(mut up)
+            for p in [c.fd, up.fd] { sys.close(p) }
+            assert w.until_quiet()
+        }
+        sys.close(o)
+        w.end()
+    }
+}
+
+test "a head has its whole time however long its connection rested" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let w = World.new("'timeouts':{'header':'3s','keepAlive':'10s'},", "[{'respond':{'body':'here'}}]")?
+        let c = w.client(GET)
+        assert w.until(mut c, "here")
+        c.got.clear()
+        w.pass(9000)
+        w.send(mut c, "GET / HT")
+        w.turns(5)
+        w.pass(2500)
+        w.turns(5)
+        w.send(mut c, "TP/1.1\r\nHost: a\r\n\r\n")
+        assert w.until(mut c, "here") && c.has("HTTP/1.1 200")
+        c.close()
+        assert w.until_quiet()
+        w.end()
+    }
+}
+
+test "a tunnel whose client pauses stays, and its answer has a date" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("'timeouts':{'keepAlive':'2s'},", "[{'proxy':'${url(o)}'}]")?
+        let c = w.client("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: chat\r\n\r\n")
+        let up = w.accepted(o)
+        assert w.until(mut up, "\r\n\r\n")
+        w.send(mut up, "HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: chat\r\n\r\n")
+        assert w.until(mut c, "\r\n\r\n") && c.has("\r\ndate: ")
+        let sent = w.stuff(mut up, text(16 << 20))
+        assert sent < 16 << 20
+        for _i in 0..6 {
+            w.pass(1000)
+            w.turns(5)
+        }
+        assert w.k.rt.clients.live == 1 && w.k.rt.ups.live == 1
+        c.got.clear()
+        let until = patience()
+        while c.got.len() < sent && std.perf.now_ns() < until {
+            c.read(1048576)
+            w.step()
+        }
+        assert c.got.len() == sent
+        for p in [c.fd, up.fd] { sys.close(p) }
+        assert w.until_quiet()
+        sys.close(o)
+        w.end()
+    }
+}

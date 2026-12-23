@@ -88,13 +88,15 @@ struct Client {
     expect: bool,
     /// The body's chunk framing was broken.
     body_bad: bool,
+    /// The client sent nothing of its request body for the keep-alive timeout.
+    body_late: bool,
 }
 
 fn Client.new(fd: i32, info: exchange.ConnInfo) -> Client {
     Client {
         s: Sock.new(fd), info, kind: .H1, h2: H2Conn.new(), h3: H3Conn.new(), phase: .Idle, closing: false, linger: false,
         job: NONE, deadline: 0, served: false,
-        parser: h1.Parser.new(), body: h1.BodyReader.new(.None), body_pending: 0, expect: false, body_bad: false,
+        parser: h1.Parser.new(), body: h1.BodyReader.new(.None), body_pending: 0, expect: false, body_bad: false, body_late: false,
     }
 }
 

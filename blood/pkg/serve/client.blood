@@ -117,7 +117,8 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
             break
         }
     }
-    c.s.watch_stall(now, ms(k.rt.server.keep_alive))
+    // How long a tunnel may rest is its own setting.
+    if !(c.phase is .Tunnel) { c.s.watch_stall(now, ms(k.rt.server.keep_alive)) }
     if c.s.dead && c.job != NONE {
         let ji = c.job
         match k.rt.jobs.take(ji) {
@@ -142,6 +143,8 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
 fn Rt.start_job(mut r: Rt, mut c: Client, ci: u32) {
     c.job = r.open_job(ci, c.info)
     c.phase = .Head
+    // The wait for a request is over, however little of it was left.
+    c.deadline = 0
 }
 
 /// A job of client `ci` under the current generation, for a request whose head is still to
@@ -223,6 +226,8 @@ fn h1_timeout(mut r: Rt, mut c: Client) needs { sys.Os } {
         h1_bare(mut r, mut c, 408)
         return
     }
+    // Only the wait for a request body has a deadline while a request is worked on.
+    if c.phase is .Busy { c.body_late = true; return }
     if c.phase is .Idle { c.s.end() } else { c.s.dead = true }
 }
 
@@ -261,7 +266,6 @@ fn h1_idle_drain(mut r: Rt, mut c: Client) needs { sys.Os } {
 /// and its answer started.
 fn h1_head(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
     let limits = h1.Limits { max_head_bytes: g.plan.server.max_head_bytes, max_header_fields: g.plan.server.max_header_fields }
-    let reads: u64 = 0
     while true {
         if c.s.rx.len() > 0 {
             let bad: u16 = 0
@@ -279,15 +283,13 @@ fn h1_head(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
                 c.body = h1.BodyReader.new(h.framing)
                 c.body_pending = 0
                 c.body_bad = false
+                c.body_late = false
                 c.expect = h.expect_continue
                 break
             }
             // The header timeout runs from the first read that left the head incomplete.
-            if reads == 0 && c.deadline > r.now_ns + ms(g.plan.server.header_timeout) || c.deadline == 0 {
-                c.deadline = r.now_ns + ms(g.plan.server.header_timeout)
-            }
+            if c.deadline == 0 { c.deadline = r.now_ns + ms(g.plan.server.header_timeout) }
         }
-        reads += 1
         if c.s.fill(READ_SIZE) == 0 {
             if c.s.eof { c.s.dead = true }
             return
