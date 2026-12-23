@@ -13,6 +13,10 @@
 /// byte `i` being `i % 251`. Each connection leaves a line on standard output, with the length
 /// and the SHA-256 of what it read.
 ///
+/// `secure_loop cost NAME CERT KEY ROOTS TIMES` runs TIMES handshakes in memory, a client
+/// that verifies against ROOTS and a server with the pair, then as many that resume, and says
+/// what one costs each side in microseconds of one core.
+///
 /// In a workspace whose members are copies of `tls13`, `secure` and this folder:
 /// `blood build secure_loop.main --release -o secure_loop`
 namespace secure_loop
@@ -295,10 +299,75 @@ fn client(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Rand
     0
 }
 
+/// One handshake in memory: the time the client and the server spent, in nanoseconds, and
+/// the ticket the client was given.
+fn shake(certs: secure.Certs, name: tls.ServerName, trust: tls13.Trust, move ticket: Option<tls13.Ticket>) -> (u64, u64, Option<tls13.Ticket>)
+    needs { std.sys.Random, std.sys.Clock } {
+    let c: secure.Session = secure.Session.client(seed(), now_ms(), name.clone(), "", move ticket)
+    let s: secure.Session = secure.Session.server(seed(), now_ms())
+    let to_server = std.bytes.Bytes.new()
+    let to_client = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let client_ns: u64 = 0
+    let server_ns: u64 = 0
+    for _ in 0..8 {
+        let t0: u64 = std.sys.Clock.now()
+        let alive: bool = try { c.feed_client(mut to_client, mut plain, mut to_server, trust)?; true } catch { _ => false }
+        let t1: u64 = std.sys.Clock.now()
+        let served: bool = try { s.feed(mut to_server, mut plain, mut to_client, certs.tls)?; true } catch { _ => false }
+        client_ns = client_ns + (t1 - t0)
+        server_ns = server_ns + (std.sys.Clock.now() - t1)
+        if !alive || !served { return (0, 0, .None) }
+        if c.is_ready() && s.is_ready() { break }
+    }
+    // The ticket leaves with the first data of the server.
+    s.seal("x", mut to_client)
+    let _ = try { c.feed_client(mut to_client, mut plain, mut to_server, trust)?; true } catch { _ => false }
+    (client_ns, server_ns, c.take_ticket())
+}
+
+fn cost(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+    let sources: Vec<secure.Pair> = [secure.Pair {
+        names: [args[1].clone()],
+        cert_path: args[2].clone(),
+        key_path: args[3].clone(),
+        cert: read(args[2]),
+        key: read(args[3]),
+    }]
+    let tickets: tls13.TicketKeys = tls13.TicketKeys.new([0, 0, 0, 1], seed(), 43_200)
+    let (certs, problems) = secure.Certs.load(sources, secure.Certs.new(tickets.clone()), move tickets, seed(), now_ms())
+    for p in problems { std.sys.Stdio.eprintln("cost: ${p.message}") }
+    let name: tls.ServerName = tls.ServerName.parse(args[1]) catch { _ => return 2 }
+    let pem: Vec<u8> = std.sys.Fs.read(args[4]) catch { _ => [] }
+    let trust: tls13.Trust = secure.verifying(secure.roots(pem.view_of()))
+    let times: u64 = number(args[5])
+    if times == 0 { return 2 }
+    let full_client: u64 = 0
+    let full_server: u64 = 0
+    let again_client: u64 = 0
+    let again_server: u64 = 0
+    for _ in 0..times {
+        let (c, s, ticket) = shake(certs, name, trust, .None)
+        if c == 0 || ticket is .None {
+            std.sys.Stdio.eprintln("cost: the handshake failed")
+            return 1
+        }
+        full_client = full_client + c
+        full_server = full_server + s
+        let (rc, rs, _) = shake(certs, name, trust, move ticket)
+        again_client = again_client + rc
+        again_server = again_server + rs
+    }
+    let n: u64 = times * 1000
+    say("full: client ${full_client / n} us, server ${full_server / n} us; resumed: client ${again_client / n} us, server ${again_server / n} us")
+    0
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
     let args: Vec<str> = std.os.args()
     if args.len() >= 5 && args[0] == "server" { return server(args) }
     if args.len() == 6 && args[0] == "client" { return client(args) }
-    std.sys.Stdio.eprintln("usage: secure_loop server PORT NAME CERT KEY ... | secure_loop client PORT NAME TRUST WHAT TIMES")
+    if args.len() == 6 && args[0] == "cost" { return cost(args) }
+    std.sys.Stdio.eprintln("usage: secure_loop server PORT NAME CERT KEY ... | secure_loop client PORT NAME TRUST WHAT TIMES | secure_loop cost NAME CERT KEY ROOTS TIMES")
     2
 }
