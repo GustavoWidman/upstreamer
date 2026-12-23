@@ -17,6 +17,8 @@ struct Sock {
     hup: bool,
     /// The peer closed its side, or reading failed.
     eof: bool,
+    /// It was reading that failed: what came before may not be all the peer sent.
+    cut: bool,
     /// A write failed. Unless `lenient`, that ends the connection.
     wfail: bool,
     /// What the peer sent before a failed write is still read: an origin may answer and close
@@ -35,7 +37,7 @@ struct Sock {
 fn Sock.new(fd: i32) -> Sock {
     Sock {
         fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), tx_at: 0,
-        can_read: true, can_write: true, hup: false, eof: false, wfail: false, lenient: false, dead: false,
+        can_read: true, can_write: true, hup: false, eof: false, cut: false, wfail: false, lenient: false, dead: false,
         stall_at: 0, queued: .None,
         sec: Sec.none(),
     }
@@ -68,11 +70,12 @@ fn Sock.fill(mut s: Sock, max: u64) -> u64 needs { sys.Os } {
     if !s.can_read || s.eof || s.dead { return 0 }
     if s.sec.on { return tls_fill(mut s, max) }
     let blocked = false
-    let n = try { sys.read(s.fd, mut s.rx, max)? } catch { e => { blocked = sys.would_block(e); 0 } }
+    let failed = false
+    let n = try { sys.read(s.fd, mut s.rx, max)? } catch { e => { blocked = sys.would_block(e); failed = !blocked; 0 } }
     if n == 0 {
         s.can_read = false
         // The end of the stream, or a failure, which ends the reading the same way.
-        if !blocked { s.eof = true }
+        if !blocked { s.eof = true; s.cut = failed }
         return 0
     }
     // A short read emptied the socket, and its next edge is reported. The end of a stream

@@ -817,7 +817,7 @@ fn h1_response_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up, head: [u8])
                 return
             }
             // A body that ends with the connection is whole; any other is cut short.
-            if u.body.ends_at_close() {
+            if u.is_whole() {
                 if j.rewrite is .Chunk { h1_last_chunk(mut c, mut j) }
                 finish_response(mut r, mut c, mut j, mut u)
             } else {

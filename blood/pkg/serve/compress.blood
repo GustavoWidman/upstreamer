@@ -124,7 +124,7 @@ fn compress_up(mut r: Rt, mut j: Job, mut u: Up, mut out: std.bytes.Bytes) -> Pi
             r.encoders.flush(s, mut out)
             return .Wait
         }
-        if !u.body.ends_at_close() { return .Broken }
+        if !u.is_whole() { return .Broken }
     }
     r.encoders.finish(s, mut out)
     j.coder = .None

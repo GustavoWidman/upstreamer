@@ -216,10 +216,11 @@ fn Rt.keep_ticket(mut r: Rt, slot: u32, mut s: Sock) {
 fn Sock.read_records(mut s: Sock, max: u64) -> bool needs { sys.Os } {
     if !s.can_read || s.eof { return false }
     let blocked = false
-    let n = try { sys.read(s.fd, mut s.sec.raw, max)? } catch { e => { blocked = sys.would_block(e); 0 } }
+    let failed = false
+    let n = try { sys.read(s.fd, mut s.sec.raw, max)? } catch { e => { blocked = sys.would_block(e); failed = !blocked; 0 } }
     if n == 0 {
         s.can_read = false
-        if !blocked { s.eof = true }
+        if !blocked { s.eof = true; s.cut = failed }
         return false
     }
     if n < max && !s.hup { s.can_read = false }

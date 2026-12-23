@@ -255,6 +255,10 @@ fn Up.new(fd: i32, slot: u32) -> Up {
     }
 }
 
+/// Whether the response body is whole, now that the connection has ended: a body that ends with
+/// its connection is, unless a failure such as a reset ended that.
+fn Up.is_whole(u: Up) -> bool { u.body.ends_at_close() && !u.s.cut }
+
 /// How the response body's framing changes on its way to the client.
 @derive(Copy, Eq)
 enum Rewrite {

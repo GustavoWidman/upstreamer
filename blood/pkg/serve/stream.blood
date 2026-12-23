@@ -385,7 +385,7 @@ fn stream_response_body<E: Mux>(mut r: Rt, mut e: E, mut j: Job, mut u: Up) -> R
         if u.s.fill(RELAY_SIZE) == 0 {
             if !u.s.eof { return .Waiting }
             // A body that ends with the connection is whole; any other is cut short.
-            if !u.body.ends_at_close() { return .Broken }
+            if !u.is_whole() { return .Broken }
             let _ = e.send_body(j.stream, "", true)
             return .Finished
         }

@@ -196,3 +196,26 @@ test "a connection its origin closes with the response does not stay in the pool
         w.end()
     }
 }
+
+test "a body that a reset cuts off is not passed on as whole" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'encode':['gzip']},{'proxy':'${url(o)}'}]")?
+        for coding in ["identity", "gzip"] {
+            let c = w.client("GET / HTTP/1.1\r\nHost: a\r\nAccept-Encoding: $coding\r\n\r\n")
+            let up = w.accepted(o)
+            w.send(mut up, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\npart of the body")
+            assert w.until(mut c, "\r\n\r\n")
+            w.turns(20)
+            // Closed with the request unread, a socket resets its connection.
+            up.close()
+            assert w.until_over(mut c)
+            assert !c.has("\r\n0\r\n\r\n")
+            assert !c.answer(false).whole
+            c.close()
+            assert w.until_quiet()
+        }
+        sys.close(o)
+        w.end()
+    }
+}
