@@ -360,3 +360,70 @@ test "the hello of QUIC is held to RFC 9001" {
     let mixed: Vec<u8> = with(with(tcp.view_of(), EXT_QUIC_TRANSPORT_PARAMETERS, [1]).view_of(), EXT_ALPN, [0, 3, 2, 0x68, 0x33])
     assert refusal(mixed.view_of(), true) == ILLEGAL_PARAMETER
 }
+
+/// The body of the extension `ty` of a ClientHello, which carries it.
+fn client_ext(hello: [u8], ty: u16) -> [u8] from { hello } {
+    let p: u64 = client_exts(hello) + 2
+    while p + 4 <= hello.len {
+        let n: u64 = std.bytes.load_u16_be(hello, p + 2).to_u64()
+        if std.bytes.load_u16_be(hello, p) == ty { return hello[p + 4..p + 4 + n] }
+        p = p + 4 + n
+    }
+    hello[0..0]
+}
+
+/// `hello` with `extra` groups no one knows listed before its own, and a share of one byte
+/// for each before its own shares when `shared`.
+fn crowded(hello: [u8], extra: u64, shared: bool) -> Vec<u8> {
+    let own_groups: [u8] = client_ext(hello, EXT_SUPPORTED_GROUPS)
+    let own_shares: [u8] = client_ext(hello, EXT_KEY_SHARE)
+    let groups = std.bytes.Bytes.new()
+    groups.push_u16_be((2 * extra + own_groups.len - 2).to_u16())
+    for i in 0..extra { groups.push_u16_be((0x4000 + i).to_u16()) }
+    groups.push_bytes(own_groups[2..own_groups.len])
+    let shares = std.bytes.Bytes.new()
+    let count: u64 = if shared { extra } else { 0 }
+    shares.push_u16_be((5 * count + own_shares.len - 2).to_u16())
+    for i in 0..count {
+        shares.push_u16_be((0x4000 + i).to_u16())
+        shares.push_u16_be(1)
+        shares.push_byte(7)
+    }
+    shares.push_bytes(own_shares[2..own_shares.len])
+    let listed: Vec<u8> = with(hello, EXT_SUPPORTED_GROUPS, groups.view_of())
+    with(listed.view_of(), EXT_KEY_SHARE, shares.view_of())
+}
+
+test "a hello with thousands of groups and a share for each is read once, and answered" {
+    let hello: Vec<u8> = hello_for("example.test", ALPN_H2_H1, false)
+    let full: Vec<u8> = crowded(hello.view_of(), 9000, true)
+    assert full.len() > 63000 && refusal(full.view_of(), false) == 0
+    assert refusal(crowded(hello.view_of(), 30000, false).view_of(), false) == 0
+}
+
+test "a group has one share, and a share has a listed group" {
+    let hello: Vec<u8> = hello_for("example.test", ALPN_H2_H1, false)
+    let h: [u8] = hello.view_of()
+    let own: [u8] = client_ext(h, EXT_KEY_SHARE)
+    // The client's share, twice.
+    let twice = std.bytes.Bytes.new()
+    twice.push_u16_be((2 * (own.len - 2)).to_u16())
+    twice.push_bytes(own[2..own.len])
+    twice.push_bytes(own[2..own.len])
+    assert refusal(with(h, EXT_KEY_SHARE, twice.view_of()).view_of(), false) == ILLEGAL_PARAMETER
+    // A share of an unknown group listed once, twice.
+    let odd: Vec<u8> = crowded(h, 1, true)
+    let again = std.bytes.Bytes.new()
+    let had: [u8] = client_ext(odd.view_of(), EXT_KEY_SHARE)
+    again.push_u16_be((had.len - 2 + 5).to_u16())
+    again.push_bytes(had[2..had.len])
+    again.push_bytes([0x40, 0, 0, 1, 7])
+    assert refusal(odd.view_of(), false) == 0
+    assert refusal(with(odd.view_of(), EXT_KEY_SHARE, again.view_of()).view_of(), false) == ILLEGAL_PARAMETER
+    // A share of a group that is not listed.
+    let stray = std.bytes.Bytes.new()
+    stray.push_u16_be((own.len - 2 + 5).to_u16())
+    stray.push_bytes([0x40, 9, 0, 1, 7])
+    stray.push_bytes(own[2..own.len])
+    assert refusal(with(h, EXT_KEY_SHARE, stray.view_of()).view_of(), false) == ILLEGAL_PARAMETER
+}

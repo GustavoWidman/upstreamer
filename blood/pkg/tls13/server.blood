@@ -296,13 +296,25 @@ priv fn Server.client_hello(mut h: Server, msg: [u8], ctx: Context) fails { Aler
     // which costs a HelloRetryRequest.
     let chosen: Option<tls.Group> = .None
     let share: Rd = Rd { at: 0, end: 0 }
+    // One bit for each group the client lists that has no share yet, so that a hello costs
+    // time in proportion to its length however many groups and shares it carries.
+    let open: [u64; 1024] = [0; 1024]
+    let at: u64 = groups.at
+    while at + 2 <= groups.end {
+        let code: u64 = std.bytes.load_u16_be(msg, at).to_u64()
+        open[code >> 6] = open[code >> 6] | (1u64 << (code & 63))
+        at = at + 2
+    }
     let walk: Rd = shares
     while rd_left(walk) > 0 {
         let code: u16 = rd_u16(mut walk, msg)?
         let key: Rd = rd_vec(mut walk, msg, 2)?
         if rd_left(key) == 0 { fail alert(DECODE_ERROR) }
-        // A share for a group the client does not list is not allowed (§4.2.8).
-        if !codes_have(msg, groups, code) { fail alert(ILLEGAL_PARAMETER) }
+        // A share is for a group the client lists, and a group has one share (§4.2.8).
+        let word: u64 = code.to_u64() >> 6
+        let bit: u64 = 1u64 << (code.to_u64() & 63)
+        if open[word] & bit == 0 { fail alert(ILLEGAL_PARAMETER) }
+        open[word] = open[word] & ~bit
         let .Some(g) = group_of(code) else { continue }
         let better: bool = match chosen {
             .None => true
