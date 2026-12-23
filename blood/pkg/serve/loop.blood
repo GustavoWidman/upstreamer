@@ -1,0 +1,320 @@
+namespace serve
+
+/// How often the wall clock is read and the periodic work runs.
+const TICK_NS: u64 = 1_000_000_000
+
+fn Rt.new(index: u16, move poll: sys.Poller) -> Rt {
+    let seed: [u8; 16] = [0u8; 16]
+    let a = std.perf.now_ns()
+    let b = a.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (index.to_u64() << 48)
+    for i in 0..8u64 {
+        seed[i] = ((a >> (i * 8)) & 255).to_u8()
+        seed[i + 8] = ((b >> (i * 8)) & 255).to_u8()
+    }
+    Rt {
+        index, poll: move poll, now_ns: a, now_s: 0, date: std.bytes.Bytes.with_capacity(32), next_tick: 0,
+        timers: Timers.new(), ready: [], ready_spare: [],
+        clients: Slab.new(), jobs: Slab.new(), ups: Slab.new(), listeners: [],
+        spare_bufs: [], spare_jobs: [], out: std.bytes.Bytes.with_capacity(4096),
+        fx: route.Effects.new(), catalog: files.Catalog.new(std.crypto.SipKey.from_bytes(seed)),
+        cur: 0, gen_jobs: [], vars: 0, retired: [], keep_alive: true, draining: false, drain_deadline: 0,
+        stopped: false, server: plan.ServerParams {},
+    }
+}
+
+/// Reads the clocks for a turn of the loop.
+fn Rt.clock(mut r: Rt) needs { std.sys.Clock } {
+    r.now_ns = std.perf.now_ns()
+    if r.now_ns >= r.next_tick {
+        r.next_tick = r.now_ns + TICK_NS
+        let s = std.time.wall_ns() / 1_000_000_000
+        if s != r.now_s || r.date.len() == 0 {
+            r.now_s = s
+            r.date.clear()
+            msg.date.write(s, mut r.date)
+        }
+        r.fx.now_s = s
+    }
+    r.fx.now_ns = r.now_ns
+}
+
+/// Runs `t` before the next wait.
+@inline
+fn Rt.wake(mut r: Rt, t: u64) { r.ready.push(t) }
+
+/// Queues a client once, however often it is asked for before it runs.
+fn Rt.wake_client(mut r: Rt, ci: u32) {
+    let at = ci.to_u64()
+    if r.clients.flags[at] & QUEUED != 0 { return }
+    r.clients.flags[at] |= QUEUED
+    r.ready.push(token(KIND_CLIENT, r.clients.gens[at], ci))
+}
+
+fn report(reports: std.sync.Channel<FromCore>, m: FromCore) {
+    let _ = reports.send(m)
+}
+
+/// The body of a core's thread. Returns 0 once the core has drained, or without a report when
+/// its mailbox closed before a generation came; an errno when the core could not start.
+pub fn run(index: u16, inbox: Mailbox, reports: std.sync.Channel<FromCore>) -> i32 needs { sys.Os, std.sys.Clock } {
+    let first = try { inbox.inbox.recv()? } catch { std.sync.ChannelClosed { .. } => return 0 }
+    let g = match move first {
+        .Install(g) => g,
+        .Drain { .. } => { report(reports, .Drained { core: index }); return 0 },
+        .Stop => { report(reports, .Drained { core: index }); return 0 },
+    }
+    let poll = try { sys.Poller.open()? } catch { e => { Generation.release(move g); return e.code } }
+    let waker = try { poll.waker(token(KIND_WAKE, 0, 0))? } catch {
+        e => { Generation.release(move g); sys.Poller.close(move poll); return e.code }
+    }
+    inbox.waker.with { mut w => { w = .Some(waker) } }
+    let k = Core { rt: Rt.new(index, move poll), gens: Vec.new_linear() }
+    k.rt.clock()
+    let generation = g.plan.generation
+    let failed = install(mut k, move g, reports)
+    if failed == 0 {
+        report(reports, .Listening { core: index, generation })
+        while !k.rt.stopped { turn(mut k, inbox, reports) }
+        report(reports, .Drained { core: index })
+    }
+    inbox.waker.with { mut w => { w = .None } }
+    std.sync.Channel.close(inbox.inbox)
+    let Core { rt, gens } = move k
+    Vec.drain_with(move gens) { move g => { match move g { .Some(x) => Generation.release(move x), .None => {} } } }
+    rt.end()
+    if failed == 0 { 0 } else { 1 }
+}
+
+/// Closes what the core still holds.
+fn Rt.end(move r: Rt) needs { sys.Os } {
+    for l in r.listeners { if l.fd >= 0 { sys.close(l.fd) } }
+    for c in r.clients.items { if c is .Some(x) { sys.close(x.fd) } }
+    for u in r.ups.items { if u is .Some(x) { sys.close(x.fd) } }
+    r.catalog.clear()
+    let Rt { poll, .. } = move r
+    sys.Poller.close(move poll)
+}
+
+/// Makes `g` the generation of every request that starts from here on. Answers how many of its
+/// listeners could not be bound.
+fn install(mut k: Core, move g: Generation, reports: std.sync.Channel<FromCore>) -> u32 needs { sys.Os } {
+    let failed = sync_listeners(mut k.rt, g.plan, reports)
+    k.rt.server = g.plan.server
+    k.rt.vars = g.plan.var_names.len()
+    let first = k.gens.len() == 0
+    let slot: u64 = k.gens.len()
+    for i in 0..k.gens.len() {
+        if k.gens[i] is .None { slot = i; break }
+    }
+    if slot == k.gens.len() {
+        k.gens.push_linear(.Some(move g))
+        k.rt.gen_jobs.push(0)
+    } else {
+        let empty = std.mem.replace(mut k.gens[slot], .Some(move g))
+        match move empty { .Some(x) => Generation.release(move x), .None => {} }
+    }
+    let old = k.rt.cur
+    k.rt.cur = slot.to_u32()
+    if !first {
+        // Files an earlier plan cached are looked at again; only immutable ones are kept.
+        k.rt.catalog.retain_immutable()
+        if k.rt.gen_jobs[old.to_u64()] == 0 { retire(mut k, old) }
+    }
+    failed
+}
+
+/// Releases a generation no job runs under any more.
+fn retire(mut k: Core, slot: u32) {
+    if slot == k.rt.cur || k.rt.gen_jobs[slot.to_u64()] != 0 { return }
+    let old = std.mem.replace(mut k.gens[slot.to_u64()], .None)
+    match move old { .Some(x) => Generation.release(move x), .None => {} }
+}
+
+/// Makes the listening sockets match the plan, by key. Answers how many could not be bound.
+fn sync_listeners(mut r: Rt, p: plan.Plan, reports: std.sync.Channel<FromCore>) -> u32 needs { sys.Os } {
+    for i in 0..r.listeners.len() {
+        let l = r.listeners[i]
+        if l.fd < 0 { continue }
+        let wanted = false
+        for spec in p.listeners { if spec.key == l.key { wanted = true } }
+        if !wanted {
+            sys.close(l.fd)
+            r.listeners[i].fd = -1
+        }
+    }
+    let failed: u32 = 0
+    for spec in p.listeners {
+        if !(spec.key.kind is .Http) { continue }
+        let at = r.listeners.len()
+        for i in 0..r.listeners.len() { if r.listeners[i].key == spec.key { at = i } }
+        if at < r.listeners.len() && r.listeners[at].fd >= 0 { continue }
+        let errno: i32 = 0
+        let fd = try { sys.listen_tcp(spec.key.addr)? } catch { e => { errno = e.code; -1 } }
+        if fd >= 0 {
+            try { r.poll.add_reader(fd, token(KIND_LISTENER, 0, at.to_u32()))? } catch { e => { errno = e.code } }
+            if errno != 0 { sys.close(fd) }
+        }
+        if errno != 0 {
+            failed += 1
+            report(reports, .BindFailed { core: r.index, generation: p.generation, addr: spec.key.addr, errno })
+            continue
+        }
+        if at == r.listeners.len() { r.listeners.push(Listener { key: spec.key, fd }) } else { r.listeners[at].fd = fd }
+    }
+    failed
+}
+
+/// Takes the connections that wait on a listener.
+fn accept(mut k: Core, li: u32) needs { sys.Os } {
+    if li.to_u64() >= k.rt.listeners.len() { return }
+    let l = k.rt.listeners[li.to_u64()]
+    if l.fd < 0 || k.rt.draining { return }
+    for _n in 0..ACCEPT_BURST {
+        let a = try { sys.accept(l.fd)? } catch { _ => return }
+        let info = exchange.ConnInfo {
+            remote: a.peer, local_port: l.key.addr.port(), scheme: .Http, proto: .H1, listener: l.key,
+        }
+        let ci = k.rt.clients.reserve()
+        let ok = try { k.rt.poll.add(a.fd, token(KIND_CLIENT, k.rt.clients.gens[ci.to_u64()], ci))?; true } catch { _ => false }
+        if !ok {
+            sys.close(a.fd)
+            k.rt.clients.release(ci)
+            continue
+        }
+        let c = Client.new(a.fd, info)
+        c.deadline = k.rt.now_ns + ms(k.rt.server.keep_alive)
+        k.rt.settle_client(ci, move c)
+        // A listener that defers its accepts hands over a connection with its first bytes.
+        run_client(mut k, ci)
+    }
+    k.rt.wake(token(KIND_LISTENER, 0, li))
+}
+
+/// Runs the handler a token names, with `f` raised on its slot.
+fn dispatch(mut k: Core, t: u64, f: u8) needs { sys.Os } {
+    let kind = token_kind(t)
+    let i = token_index(t)
+    if kind == KIND_CLIENT {
+        if !k.rt.clients.is_current(i, token_gen(t)) { return }
+        k.rt.clients.raise(i, f)
+        run_client(mut k, i)
+    } else if kind == KIND_LISTENER {
+        accept(mut k, i)
+    }
+}
+
+/// One turn of the loop: wait, then run what the wait, the ready list, the timers and the
+/// mailbox ask for.
+fn turn(mut k: Core, inbox: Mailbox, reports: std.sync.Channel<FromCore>) needs { sys.Os, std.sys.Clock } {
+    let n = try { k.rt.poll.wait(k.rt.wait_ms())? } catch { _ => 0 }
+    k.rt.clock()
+    let mail = false
+    for at in 0..n {
+        let e = k.rt.poll.event(at)
+        if token_kind(e.token) == KIND_WAKE { mail = true; continue }
+        let f: u8 = (if e.readable { READABLE } else { 0 }) | (if e.writable { WRITABLE } else { 0 }) | (if e.hangup { HANGUP } else { 0 })
+        dispatch(mut k, e.token, f)
+    }
+    if k.rt.ready.len() > 0 {
+        let batch = std.mem.replace(mut k.rt.ready, std.mem.take(mut k.rt.ready_spare))
+        for t in batch { dispatch(mut k, t, 0) }
+        batch.clear()
+        k.rt.ready_spare = move batch
+    }
+    while true {
+        let d = k.rt.timers.pop_due(k.rt.now_ns) ?? break
+        let i = token_index(d.token).to_u64()
+        if token_kind(d.token) == KIND_CLIENT {
+            if !k.rt.clients.is_current(i.to_u32(), token_gen(d.token)) || k.rt.clients.armed[i] != d.at { continue }
+            k.rt.clients.armed[i] = 0
+        }
+        dispatch(mut k, d.token, TIMER)
+    }
+    if mail { read_mailbox(mut k, inbox, reports) }
+    while k.rt.retired.len() > 0 {
+        let slot = k.rt.retired.pop() ?? NONE
+        retire(mut k, slot)
+    }
+    if k.rt.draining && (k.rt.clients.live == 0 || k.rt.now_ns >= k.rt.drain_deadline) { k.rt.stopped = true }
+    assert k.rt.clients.out == 0 && k.rt.jobs.out == 0 && k.rt.ups.out == 0
+}
+
+/// Milliseconds the next wait may take: none with work queued, else until the earliest timer,
+/// the drain's deadline or the next tick.
+fn Rt.wait_ms(r: Rt) -> i32 {
+    if r.ready.len() > 0 { return 0 }
+    let until = r.next_tick
+    let t = r.timers.next()
+    if t != 0 && t < until { until = t }
+    if r.draining && r.drain_deadline < until { until = r.drain_deadline }
+    if until <= r.now_ns { return 0 }
+    // Rounded up, so a wait does not end just before its timer and spin.
+    let left = (until - r.now_ns + 999_999) / 1_000_000
+    if left > 1000 { 1000 } else { left.to_i32() }
+}
+
+fn read_mailbox(mut k: Core, inbox: Mailbox, reports: std.sync.Channel<FromCore>) needs { sys.Os } {
+    while true {
+        let got = inbox.inbox.try_recv()
+        let m = match move got { .Ok(m) => m, .Err(_) => break }
+        match move m {
+            .Install(g) => {
+                if k.rt.draining { Generation.release(move g); continue }
+                let generation = g.plan.generation
+                let _ = install(mut k, move g, reports)
+                report(reports, .Adopted { core: k.rt.index, generation })
+            },
+            .Drain { deadline_ns } => start_drain(mut k, deadline_ns),
+            .Stop => start_drain(mut k, k.rt.now_ns),
+        }
+    }
+}
+
+/// Stops accepting, and has every connection look at the drain: an idle one closes.
+fn start_drain(mut k: Core, deadline_ns: u64) needs { sys.Os } {
+    if k.rt.draining {
+        if deadline_ns < k.rt.drain_deadline { k.rt.drain_deadline = deadline_ns }
+        return
+    }
+    k.rt.draining = true
+    k.rt.keep_alive = false
+    k.rt.drain_deadline = deadline_ns
+    for i in 0..k.rt.listeners.len() {
+        let fd = k.rt.listeners[i].fd
+        if fd >= 0 { sys.close(fd); k.rt.listeners[i].fd = -1 }
+    }
+    for i in 0..k.rt.clients.items.len() {
+        if k.rt.clients.items[i] is .Some(_) { k.rt.wake_client(i.to_u32()) }
+    }
+}
+
+/// Puts a client back after its handler, with its deadline armed, or closes it.
+fn Rt.settle_client(mut r: Rt, ci: u32, move c: Client) needs { sys.Os } {
+    if c.dead {
+        sys.close(c.fd)
+        let Client { rx, tx, .. } = move c
+        r.spare_buf(move rx)
+        r.spare_buf(move tx)
+        r.clients.release(ci)
+        return
+    }
+    let at = ci.to_u64()
+    if c.deadline != 0 && (r.clients.armed[at] == 0 || c.deadline < r.clients.armed[at]) {
+        r.clients.armed[at] = c.deadline
+        r.timers.push(c.deadline, token(KIND_CLIENT, r.clients.gens[at], ci))
+    }
+    r.clients.put(ci, move c)
+}
+
+/// Keeps a buffer for the next connection that needs one.
+fn Rt.spare_buf(mut r: Rt, move b: std.bytes.Bytes) {
+    if b.cap() == 0 || b.cap() > RELAY_SIZE * 2 || r.spare_bufs.len() >= SPARE_BUFS { return }
+    b.clear()
+    r.spare_bufs.push(move b)
+}
+
+/// A buffer with room for a read.
+fn Rt.buf(mut r: Rt) -> std.bytes.Bytes {
+    if r.spare_bufs.len() > 0 { return r.spare_bufs.pop() ?? std.bytes.Bytes.new() }
+    std.bytes.Bytes.with_capacity(READ_SIZE)
+}

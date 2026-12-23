@@ -189,6 +189,10 @@ struct Rt {
     /// The current generation's slot, and the jobs that run under each slot.
     cur: u32,
     gen_jobs: Vec<u32>,
+    /// Slots of earlier generations whose last job ended.
+    retired: Vec<u32>,
+    /// Vars of the current plan.
+    vars: u64,
     /// Responses may keep their connection open. Off for good once the core drains.
     keep_alive: bool,
     draining: bool,

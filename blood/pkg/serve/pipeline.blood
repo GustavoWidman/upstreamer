@@ -1,0 +1,215 @@
+namespace serve
+
+// The one request handler every driver calls. It owns three decisions nothing else makes: which
+// site, how an error becomes a response (the error routes, once), and the order of the final
+// header edits.
+
+/// Routes the request of `j` and starts its answer.
+///
+/// 1. Host to site: 421 over TLS and 404 over cleartext when no site takes the host.
+/// 2. The site's routes give an outcome.
+/// 3. The outcome answers: an origin, a file, a response or a redirect of the config.
+/// 4. An error status, from the outcome or from what answered, goes through the site's error
+///    routes once; an error there answers bare.
+/// 5. The final header edits, then the driver writes the response.
+fn handle(mut r: Rt, g: Generation, mut c: Client, mut j: Job) needs { sys.Os } {
+    let site = site_for(g.plan, j.x.conn.listener, j.x.req.host())
+    if site == plan.NONE {
+        bare(mut j, if j.x.conn.scheme is .Https { 421 } else { 404 })
+        respond(mut r, g, mut c, mut j)
+        return
+    }
+    j.x.site = .Some(site)
+    if g.plan.trust is .Some(trust) { route.client_address(trust, mut j.x) }
+    let outcome = route_run(g.plan, site, mut j.x, mut r.fx, mut r.catalog, g.limits, r.now_ns)
+    j.from_files = outcome is .Files { .. }
+    answer(mut r, g, mut c, mut j, outcome)
+}
+
+/// The site that answers `host` on a listener, `plan.NONE` when none does.
+fn site_for(p: plan.Plan, listener: plan.ListenerKey, host: [u8]) -> u16 {
+    for l in p.listeners {
+        if l.key == listener { return l.hosts.lookup(host) ?? plan.NONE }
+    }
+    plan.NONE
+}
+
+/// Executes an outcome. An error status goes to the error routes.
+fn answer(mut r: Rt, g: Generation, mut c: Client, mut j: Job, outcome: route.Outcome) needs { sys.Os } {
+    let failed: u16 = 0
+    match outcome {
+        .Proxy { .. } => { failed = 502 },
+        .Files { step, root } => {
+            failed = 500
+            if route.step_at(g.plan, step) is .Some(s) {
+                if s.action is .Answer { terminal: .Files(f), .. } { failed = answer_files(mut r, mut j, f, root) }
+            }
+        },
+        .Respond { status, body } => {
+            j.resp.clear(status)
+            if body.is_empty() { j.source = .None } else {
+                j.resp.fields.append_known(.ContentType, "text/plain; charset=utf-8")
+                j.source = .Text(body)
+            }
+        },
+        .Redirect { status, to } => {
+            // A location built from request bytes must not send the client to another origin.
+            let d = to.get(j.x.arena)
+            let bad = d.starts_with("//") || d.starts_with("/\\")
+            for b in d { if b < 0x20 || b == 0x7f { bad = true } }
+            if bad { failed = 400 } else {
+                j.resp.clear(status)
+                j.resp.fields.push("location", d)
+                j.source = .None
+            }
+        },
+        .Error(status) => { failed = status },
+        .Metrics => { failed = 404 },
+    }
+    if failed != 0 {
+        answer_error(mut r, g, mut c, mut j, failed)
+        return
+    }
+    j.local = true
+    respond(mut r, g, mut c, mut j)
+}
+
+/// The site's first error route for `status`, else a bare response. Error routes do not run
+/// twice: a failure inside one answers bare, an `error` step there with its own status.
+fn answer_error(mut r: Rt, g: Generation, mut c: Client, mut j: Job, status: u16) needs { sys.Os } {
+    let site = j.x.site ?? plan.NONE
+    if j.in_error || site == plan.NONE {
+        bare(mut j, j.x.error ?? status)
+        respond(mut r, g, mut c, mut j)
+        return
+    }
+    j.in_error = true
+    j.x.error = .Some(status)
+    let outcome = route_run_error(g.plan, site, mut j.x, mut r.fx, mut r.catalog, g.limits, r.now_ns)
+    match outcome {
+        .Some(.Error(named)) => {
+            bare(mut j, named)
+            respond(mut r, g, mut c, mut j)
+        },
+        .Some(o) => answer(mut r, g, mut c, mut j, o),
+        .None => {
+            bare(mut j, status)
+            // The file server's 405 names the methods it does answer (RFC 9110 section 15.5.6).
+            if j.from_files && status == 405 { j.resp.fields.push("allow", "GET, HEAD") }
+            respond(mut r, g, mut c, mut j)
+        },
+    }
+}
+
+/// Runs the site's routes with the core's catalog answering the file probes.
+fn route_run(p: plan.Plan, site: u16, mut x: exchange.Exchange, mut fx: route.Effects, mut catalog: files.Catalog, limits: limit.Tables, now: u64) -> route.Outcome needs { sys.Os } {
+    route.run(p, site, mut x, mut fx, limits) { root, rel => catalog.probe(root, rel, now) }
+}
+
+fn route_run_error(p: plan.Plan, site: u16, mut x: exchange.Exchange, mut fx: route.Effects, mut catalog: files.Catalog, limits: limit.Tables, now: u64) -> Option<route.Outcome> needs { sys.Os } {
+    route.run_error(p, site, mut x, mut fx, limits) { root, rel => catalog.probe(root, rel, now) }
+}
+
+/// Answers from the file system. 0, or the status the error routes are to answer.
+fn answer_files(mut r: Rt, mut j: Job, f: plan.FilesPlan, root: msg.Span) -> u16 needs { sys.Os } {
+    match files.serve(mut r.catalog, f, j.x, root, r.now_ns, r.now_s, mut j.resp) {
+        .Status(s) => return s,
+        .Empty => { j.source = .None },
+        .Bytes { entry, start, end } => { j.source = .Cached { entry, at: start, end } },
+        .File { entry, fd, start, end } => { j.source = .File { entry, fd, at: start, end } },
+    }
+    0
+}
+
+/// A response without a body for a status nothing else answers.
+fn bare(mut j: Job, status: u16) {
+    j.resp.clear(status)
+    j.source = .None
+    j.local = true
+}
+
+/// Finishes the head and hands the response to the connection's driver.
+fn respond(mut r: Rt, g: Generation, mut c: Client, mut j: Job) needs { sys.Os } {
+    if j.x.site is .Some(s) { finalize(g.plan.sites[s.to_u64()], mut j) }
+    h1_respond(mut r, mut c, mut j)
+}
+
+/// The final header edits, in one order for every response of a site:
+/// 0. `Alt-Svc` for HTTP/3 on the connection's port, on HTTP/1.1 and HTTP/2 responses of a site
+///    that serves it, and the site's `Strict-Transport-Security` on a response over TLS that has
+///    none from its origin, so that a site header or a step can still change or remove either,
+/// 1. the site's headers,
+/// 2. the pending edits of the steps, in step order,
+/// 3. `Retry-After` on a 429 or 503 this proxy refused itself, unless an edit set one,
+/// 4. a 304 loses Content-Type,
+/// 5. `Vary: Accept-Encoding` when another Accept-Encoding could have changed the answer.
+///
+/// Framing fields are never touched here; the driver writes them.
+fn finalize(site: plan.SitePlan, mut j: Job) {
+    if !(j.x.conn.proto is .H3) {
+        let port = j.x.conn.listener.addr.port()
+        for a in site.alt_svc {
+            if a.port == port { j.resp.fields.set_known(.AltSvc, a.value); break }
+        }
+    }
+    if j.x.conn.scheme is .Https {
+        if site.hsts is .Some(hsts) {
+            if j.resp.fields.get(.StrictTransportSecurity) is .None { j.resp.fields.append_known(.StrictTransportSecurity, hsts) }
+        }
+    }
+    for op in site.headers {
+        match op.value {
+            .None => j.resp.fields.remove(op.name),
+            .Some(t) => {
+                let v = route.expand_field(t, mut j.x)
+                j.resp.fields.set(op.name, v.get(j.x.arena))
+            },
+        }
+    }
+    for i in 0..j.x.pending.ops.len() {
+        let op = j.x.pending.ops[i]
+        let name = op.name.get(j.x.arena)
+        remove_named(mut j.resp.fields, name, op.tag)
+        if op.value is .Some(v) { j.resp.fields.push_lowercase(name, op.tag, v.get(j.x.arena), false) }
+    }
+    if j.x.refused is .Some(refused) {
+        if (j.resp.status == 429 || j.resp.status == 503) && !has_named(j.resp.fields, "retry-after") {
+            let digits = std.bytes.Bytes.new()
+            digits.push_u64(refused.retry_after.to_u64())
+            j.resp.fields.push("retry-after", digits)
+        }
+    }
+    if j.resp.status == 304 { j.resp.fields.remove_known(.ContentType) }
+    if j.resp.vary_accept_encoding { vary_accept_encoding(mut j.resp.fields) }
+}
+
+/// Removes every field of a name the router resolved: lowercase, with its tag.
+fn remove_named(mut f: msg.Fields, name: [u8], tag: msg.Known) {
+    if !(tag is .Other) { f.remove_known(tag); return }
+    for i in 0..f.table.len() {
+        let e = f.table[i]
+        if e.live && e.tag is .Other && msg.eq_ignore_case(e.name.get(f.buf), name) { f.table[i].live = false }
+    }
+}
+
+fn has_named(f: msg.Fields, name: [u8]) -> bool {
+    for e in f.table {
+        if e.live && msg.eq_ignore_case(e.name.get(f.buf), name) { return true }
+    }
+    false
+}
+
+/// Adds `Accept-Encoding` to the response's Vary, as one field with what is already there.
+fn vary_accept_encoding(mut f: msg.Fields) {
+    if f.has_token(.Vary, "Accept-Encoding") || f.has_token(.Vary, "*") { return }
+    let vary = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while true {
+        let v = f.next_known(.Vary, mut at) ?? break
+        if v.len() == 0 { continue }
+        vary.push_bytes(v)
+        vary.push_str(", ")
+    }
+    vary.push_str("Accept-Encoding")
+    f.set_known(.Vary, vary)
+}
