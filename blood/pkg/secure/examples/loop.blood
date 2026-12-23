@@ -15,7 +15,10 @@
 ///
 /// `secure_loop cost NAME CERT KEY ROOTS TIMES` runs TIMES handshakes in memory, a client
 /// that verifies against ROOTS and a server with the pair, then as many that resume, and says
-/// what one costs each side in microseconds of one core.
+/// what one costs each side in microseconds of one core. Then, on one session, a thousand
+/// times TIMES exchanges of a request of 1024 bytes and a response of 1024 bytes, a head of 200
+/// and a body: what the server spends on one, opening the request and sealing the response, in
+/// nanoseconds, and how many heap allocations the whole run made.
 ///
 /// In a workspace whose members are copies of `tls13`, `secure` and this folder:
 /// `blood build secure_loop.main --release -o secure_loop`
@@ -326,6 +329,45 @@ fn shake(certs: secure.Certs, name: tls.ServerName, trust: tls13.Trust, move tic
     (client_ns, server_ns, c.take_ticket())
 }
 
+/// `rounds` exchanges of 1024 bytes each way on a new session: the nanoseconds the server
+/// spent on one, and the heap allocations of all of them.
+fn exchanges(certs: secure.Certs, name: tls.ServerName, trust: tls13.Trust, rounds: u64) -> (u64, u64)
+    needs { std.sys.Random, std.sys.Clock } {
+    let c: secure.Session = secure.Session.client(seed(), now_ms(), name.clone(), "", .None)
+    let s: secure.Session = secure.Session.server(seed(), now_ms())
+    let to_server = std.bytes.Bytes.with_capacity(4096)
+    let to_client = std.bytes.Bytes.with_capacity(4096)
+    let at_server = std.bytes.Bytes.with_capacity(4096)
+    let at_client = std.bytes.Bytes.with_capacity(4096)
+    for _ in 0..8 {
+        let _ = try { c.feed_client(mut to_client, mut at_client, mut to_server, trust)?; true } catch { _ => false }
+        let _ = try { s.feed(mut to_server, mut at_server, mut to_client, certs.tls)?; true } catch { _ => false }
+        if c.is_ready() && s.is_ready() { break }
+    }
+    let message = std.bytes.Bytes.new()
+    pattern(0, 1024, mut message)
+    let m: [u8] = message.view_of()
+    // The first exchange carries the ticket and grows what has to grow.
+    let spent: u64 = 0
+    let allocs: u64 = 0
+    for round in 0..rounds + 1 {
+        if round == 1 {
+            spent = 0
+            allocs = std.perf.heap_allocs()
+        }
+        at_server.clear()
+        at_client.clear()
+        c.seal(m, mut to_server)
+        let t0: u64 = std.sys.Clock.now()
+        let _ = try { s.open(mut to_server, mut at_server, mut to_client)?; true } catch { _ => false }
+        s.seal2(m[0..200], m[200..1024], mut to_client)
+        spent = spent + (std.sys.Clock.now() - t0)
+        let _ = try { c.open(mut to_client, mut at_client, mut to_server)?; true } catch { _ => false }
+        if at_server.len() != 1024 || at_client.len() != 1024 { return (0, 0) }
+    }
+    (spent / rounds, std.perf.heap_allocs() - allocs)
+}
+
 fn cost(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     let sources: Vec<secure.Pair> = [secure.Pair {
         names: [args[1].clone()],
@@ -360,6 +402,8 @@ fn cost(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Random, std.sys.Clo
     }
     let n: u64 = times * 1000
     say("full: client ${full_client / n} us, server ${full_server / n} us; resumed: client ${again_client / n} us, server ${again_server / n} us")
+    let (each, allocs) = exchanges(certs, name, trust, n)
+    say("1024 bytes in and out: server $each ns, $allocs allocations in $n exchanges")
     0
 }
 
