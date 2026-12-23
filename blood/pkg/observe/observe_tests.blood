@@ -236,6 +236,12 @@ test "check counts each route and each origin label once" {
     assert series(plan_of("a", [], [])) == 11
 }
 
+test "check estimates memory with the number of series exposed" {
+    for p in [plan_of("a", [], []), plan_of("a", ["", "x"], [("o", 1), ("p", 1), ("o", 1)])] {
+        assert p.series() == series(p)
+    }
+}
+
 test "recording requests, ticks included, allocates nothing once warm" {
     provide { sys.Os, std.sys.Host } {
         let dir = std.r#test.TempDir.new()?

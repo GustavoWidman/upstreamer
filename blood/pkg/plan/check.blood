@@ -89,7 +89,7 @@ pub fn Plan.costs(p: Plan) -> Costs {
 /// The most series the plan exposes, each histogram counted with its buckets, sum and count: 21
 /// for a route, 29 for an origin, 2 for a limit, 4 for an https listener and 2 for another, and
 /// 11 of the process.
-fn Plan.series(p: Plan) -> u64 {
+pub fn Plan.series(p: Plan) -> u64 {
     let labels: Vec<str> = []
     for o in p.origins {
         let label = o.label()
