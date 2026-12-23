@@ -57,12 +57,9 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
         return
     }
     if c.deadline != 0 && c.deadline <= now { h1_timeout(mut k.rt, mut c) }
-    if c.s.unsent() > 0 {
-        let before = c.s.unsent()
-        c.s.flush()
-        // A client that takes nothing of a response for the keep-alive timeout is closed.
-        if c.s.unsent() < before && c.s.unsent() > 0 { c.deadline = now + ms(k.rt.server.keep_alive) }
-    }
+    let waiting = c.s.unsent() > 0
+    c.s.flush()
+    if waiting { h1_rest(mut k.rt, mut c) }
     let rounds: u64 = 0
     while !c.s.dead {
         if c.closing {
@@ -70,6 +67,8 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
             break
         }
         if c.phase is .Idle {
+            // A client that sends requests and does not read their answers is not read either.
+            if c.s.unsent() > 0 { break }
             if c.s.rx.len() == 0 {
                 if c.s.can_read { k.rt.lend(mut c.s) }
                 let _ = c.s.fill(READ_SIZE)
@@ -118,6 +117,7 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
             break
         }
     }
+    c.s.watch_stall(now, ms(k.rt.server.keep_alive))
     if c.s.dead && c.job != NONE {
         let ji = c.job
         match k.rt.jobs.take(ji) {
@@ -223,16 +223,14 @@ fn h1_bare(mut r: Rt, mut c: Client, status: u16) needs { sys.Os } {
     r.out.clear()
     h1.write_response(head, .Http11, .Length(0), false, .Some(r.date), mut r.out)
     c.s.send2(r.out, "")
+    c.deadline = 0
     c.close_after(true)
 }
 
 /// A connection that is to close: sends what is left, then closes or half-closes.
 fn h1_closing(mut r: Rt, mut c: Client) needs { sys.Os } {
     c.s.flush()
-    if c.s.dead || c.s.unsent() > 0 {
-        if c.deadline == 0 { c.deadline = r.now_ns + ms(r.server.keep_alive) }
-        return
-    }
+    if c.s.dead || c.s.unsent() > 0 { return }
     if !c.linger { c.s.end(); return }
     if !c.s.shutdown() { c.s.dead = true; return }
     c.closing = false
@@ -302,6 +300,8 @@ fn h1_respond(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {
     let version = j.x.req.version
     let head_only = j.x.req.method is .Head || !msg.Status.has_body(j.resp.status)
     let left = c.discard()
+    // The wait for the request's body, which the answer ends.
+    c.deadline = 0
     let framing = h1.Framing.Length(j.source_len())
     j.keep = j.keep_alive && j.x.site is .Some(_) && r.keep_alive && !(left is .Long)
     if j.source is .Up {
@@ -399,19 +399,12 @@ fn h1_body(mut r: Rt, mut c: Client, mut j: Job, head: [u8]) needs { sys.Os } {
             c.s.send2(head, "")
             let from = at
             while from < end && !c.s.dead && c.s.unsent() == 0 && c.s.can_write {
-                let short = false
-                let n = if c.s.sec.on { tls_send_file(mut r, mut c.s, fd, from, std.num.min(end - from, TURN_SEALED)) } else {
-                    try { sys.sendfile(c.s.fd, fd, from, end - from)? } catch { e => { if !sys.would_block(e) { c.s.dead = true }; 0 } }
-                }
-                if n == 0 {
-                    // The socket is full, or the file ended before its length: the response cannot be completed.
-                    if !c.s.dead && sys.pending(c.s.fd) is .Closed { c.s.dead = true }
-                    c.s.can_write = false
-                    short = true
-                }
-                from += n
-                if short { break }
                 // Encrypting takes this core's time, which the other connections share.
+                let n = c.s.send_file(mut r, fd, from, if c.s.sec.on { std.num.min(end - from, TURN_SEALED) } else { end - from })
+                // The file ended before the length that was announced: the client has to see
+                // that the response is cut short.
+                if n == 0 && c.s.can_write { c.s.dead = true }
+                from += n
                 if c.s.sec.on && from < end && from - at >= TURN_SEALED { r.wake_client(j.client); break }
             }
             j.sent += from - at
@@ -445,7 +438,7 @@ fn h1_end(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {
         .None => h1_idle(mut r, mut c),
         .Short => {
             c.phase = .Discard
-            c.deadline = r.now_ns + ms(r.server.header_timeout)
+            h1_rest(mut r, mut c)
         },
         .Long => c.close_after(true),
     }
@@ -454,8 +447,15 @@ fn h1_end(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {
 /// The connection waits for its next request. Without bytes of one it holds no buffer.
 fn h1_idle(mut r: Rt, mut c: Client) {
     c.phase = .Idle
-    c.deadline = r.now_ns + ms(r.server.keep_alive)
+    h1_rest(mut r, mut c)
     r.take_back(mut c.s)
+}
+
+/// Sets how long a connection may wait for its client between two requests, from the moment the
+/// last response is sent whole. Until then the client is bound by `Sock.watch_stall`.
+fn h1_rest(mut r: Rt, mut c: Client) {
+    let wait = if c.phase is .Idle { r.server.keep_alive } else if c.phase is .Discard { r.server.header_timeout } else { return }
+    c.deadline = if c.s.unsent() > 0 { 0 } else { r.now_ns + ms(wait) }
 }
 
 /// Reads and drops what is left of an answered request's body.

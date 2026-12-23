@@ -1,0 +1,178 @@
+namespace serve
+
+// A core that a test runs turn by turn, with real sockets on the loopback interface and a clock
+// the test moves.
+
+/// Test configs name no files.
+priv layer NoFiles: plan.Files {
+    fn read(_path: str) -> Vec<u8> fails { plan.Unreadable } { fail plan.Unreadable { why: "no files here" } }
+}
+
+priv const LOOPBACK: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: 0 }
+
+/// How often a test runs the core and looks again before it gives up on something.
+priv const PATIENCE: u64 = 20000
+
+linear struct World {
+    k: Core,
+    inbox: Mailbox,
+    reports: std.sync.Channel<FromCore>,
+    questions: std.sync.Channel<sys.Question>,
+    addr: std.sys.SocketAddr,
+}
+
+/// What a test may fail with; `why` names what never happened.
+struct Broken { why: str }
+
+fn broken(e: std.os.Errno) -> Broken { Broken { why: "errno ${e.code}" } }
+
+/// The plan of a config with one site for every host. JSON with single quotes: `top` holds
+/// members beside `sites`, each followed by a comma.
+fn plan_of(top: str, routes: str) -> plan.Plan fails { Broken } {
+    let text = "{'version':1,${top}'listen':{'http':['127.0.0.1:0'],'https':[]},'sites':[{'name':'a','hosts':['*'],'routes':$routes}]}".replace("'", "\"")
+    let conf = try { config.parse(.Json, text)? } catch { config.Error { message, .. } => fail Broken { why: message.clone() } }
+    provide { NoFiles } {
+        try { plan.compile(conf, 1)?.plan } catch { plan.Invalid { diagnostics } => fail Broken { why: diagnostics[0].text() } }
+    }
+}
+
+/// A core that serves the config.
+fn World.new(top: str, routes: str) -> World needs { sys.Os, std.sys.Clock } fails { Broken } {
+    let p = plan_of(top, routes)?
+    sys.ignore_sigpipe()
+    let poll = try { sys.Poller.open()? } catch { e => fail broken(e) }
+    let waker = try { poll.waker(token(KIND_WAKE, 0, 0))? } catch { e => { sys.Poller.close(move poll); fail broken(e) } }
+    let k = Core { rt: Rt.new(0, 1, move poll), gens: Vec.new_linear(), lookups: sys.Lookups.new(waker) }
+    k.rt.clock()
+    let reports: std.sync.Channel<FromCore> = std.sync.Channel.unbounded()
+    let _ = install(mut k, Generation.new(move p), reports)
+    let addr = if k.rt.listeners.len() > 0 { sys.local_addr(k.rt.listeners[0].fd) ?? LOOPBACK } else { LOOPBACK }
+    World { k: move k, inbox: Mailbox.new(), reports: move reports, questions: sys.open_questions(), addr }
+}
+
+/// One turn of the core's loop that does not sleep.
+fn World.step(mut w: World) needs { sys.Os, std.sys.Clock } {
+    w.k.rt.wake(0)
+    turn(mut w.k, w.inbox, w.reports, w.questions)
+}
+
+fn World.turns(mut w: World, n: u64) needs { sys.Os, std.sys.Clock } { for _i in 0..n { w.step() } }
+
+/// Moves the clock on by `n` milliseconds and lets the core see it.
+fn World.pass(mut w: World, n: u64) needs { sys.Os, std.sys.Clock, std.sys.Clock.TestControl } {
+    std.sys.Clock.Test.advance(std.time.Duration { ns: n.to_i64() * 1_000_000 })
+    w.turns(2)
+}
+
+/// A generation that replaces the current one.
+fn World.reload(mut w: World, move p: plan.Plan) needs { sys.Os } {
+    let _ = install(mut w.k, Generation.new(move p), w.reports)
+}
+
+fn World.drain(mut w: World, grace_ms: u64) needs { sys.Os } { start_drain(mut w.k, w.k.rt.now_ns + ms(grace_ms)) }
+
+/// Ends the core as `run` does.
+fn World.end(move w: World) needs { sys.Os } {
+    let World { k, inbox, reports, questions, addr: _a } = move w
+    k.finish()
+    Mailbox.close(move inbox)
+    let _ = std.sync.Channel.into_vec(move reports)
+    sys.release_questions(move questions)
+}
+
+/// One end of a connection that a test holds: a client's, or an origin's.
+struct Peer { fd: i32, got: std.bytes.Bytes, over: bool }
+
+fn Peer.of(fd: i32) -> Peer { Peer { fd, got: std.bytes.Bytes.new(), over: false } }
+
+/// Sends what the socket takes of `d`; answers how much.
+fn Peer.send(mut p: Peer, d: [u8]) -> u64 needs { sys.Os } { sys.write(p.fd, d) ?? 0 }
+
+/// Reads what has come, up to `max` bytes. The end of the stream and a reset set `over`.
+fn Peer.read(mut p: Peer, max: u64) needs { sys.Os } {
+    if p.over || p.fd < 0 { return }
+    let blocked = false
+    let n = try { sys.read(p.fd, mut p.got, max)? } catch { e => { blocked = sys.would_block(e); 0 } }
+    if n == 0 && !blocked { p.over = true }
+}
+
+fn Peer.text(p: Peer) -> str { std.text.from_utf8_lossy(p.got) }
+
+fn Peer.has(p: Peer, s: str) -> bool { p.text().contains(s) }
+
+fn Peer.close(mut p: Peer) needs { sys.Os } {
+    if p.fd >= 0 { sys.close(p.fd) }
+    p.fd = -1
+}
+
+/// A new connection to the core.
+fn World.connect(mut w: World) -> Peer needs { sys.Os, std.sys.Clock } {
+    let fd = sys.connect_tcp(w.addr) ?? -1
+    w.step()
+    Peer.of(fd)
+}
+
+/// A client that has sent `request`.
+fn World.client(mut w: World, request: str) -> Peer needs { sys.Os, std.sys.Clock } {
+    let p = w.connect()
+    for _i in 0..PATIENCE {
+        if p.send(std.bytes.of_str(request)) == request.len() { break }
+        w.step()
+    }
+    p
+}
+
+/// Runs the core until the peer has read `s`; false when that does not happen.
+fn World.until(mut w: World, mut p: Peer, s: str) -> bool needs { sys.Os, std.sys.Clock } {
+    for _i in 0..PATIENCE {
+        w.step()
+        let n = p.got.len()
+        p.read(65536)
+        if p.got.len() > n && p.has(s) { return true }
+        if p.over { return p.has(s) }
+    }
+    p.has(s)
+}
+
+/// Runs the core until the peer has read to the end of its connection.
+fn World.until_over(mut w: World, mut p: Peer) -> bool needs { sys.Os, std.sys.Clock } {
+    for _i in 0..PATIENCE {
+        w.step()
+        p.read(1048576)
+        if p.over { return true }
+    }
+    false
+}
+
+/// Runs the core until it holds nothing of a client.
+fn World.until_quiet(mut w: World) -> bool needs { sys.Os, std.sys.Clock } {
+    for _i in 0..PATIENCE {
+        w.step()
+        if w.is_quiet() { return true }
+    }
+    false
+}
+
+/// An origin's listening socket.
+fn origin() -> i32 needs { sys.Os } { sys.listen_tcp(LOOPBACK) ?? -1 }
+
+fn url(listener: i32) -> str needs { sys.Os } {
+    let a = sys.local_addr(listener) ?? LOOPBACK
+    "http://127.0.0.1:${a.port()}"
+}
+
+/// The next connection the core makes to an origin; its `fd` is -1 when it makes none.
+fn World.accepted(mut w: World, listener: i32) -> Peer needs { sys.Os, std.sys.Clock } {
+    for _i in 0..PATIENCE {
+        w.step()
+        let fd = try { sys.accept(listener)?.fd } catch { _ => -1 }
+        if fd >= 0 { return Peer.of(fd) }
+    }
+    Peer.of(-1)
+}
+
+/// Whether the core holds no client and no job.
+fn World.is_quiet(w: World) -> bool {
+    let r = w.k.rt
+    r.clients.live == 0 && r.jobs.live == 0 && r.clients.out == 0 && r.jobs.out == 0 && r.ups.out == 0
+}

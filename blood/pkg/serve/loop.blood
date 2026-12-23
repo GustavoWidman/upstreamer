@@ -25,7 +25,7 @@ fn Rt.new(index: u16, cores: u16, move poll: sys.Poller) -> Rt {
 
 /// Reads the clocks for a turn of the loop.
 fn Rt.clock(mut r: Rt) needs { std.sys.Clock } {
-    r.now_ns = std.perf.now_ns()
+    r.now_ns = std.sys.Clock.now()
     r.ticked = r.now_ns >= r.next_tick
     if r.ticked {
         r.next_tick = r.now_ns + TICK_NS
@@ -85,11 +85,16 @@ pub fn run(index: u16, cores: u16, inbox: Mailbox, reports: std.sync.Channel<Fro
     }
     inbox.waker.with { mut w => { w = .None } }
     std.sync.Channel.close(inbox.inbox)
+    k.finish()
+    if failed == 0 { 0 } else { 1 }
+}
+
+/// Gives back everything the core holds.
+fn Core.finish(move k: Core) needs { sys.Os } {
     let Core { rt, gens, lookups } = move k
     sys.Lookups.release(move lookups)
     Vec.drain_with(move gens) { move g => { match move g { .Some(x) => rt.release_gen(move x), .None => {} } } }
     rt.end()
-    if failed == 0 { 0 } else { 1 }
 }
 
 /// Closes what the core still holds.
@@ -436,9 +441,10 @@ fn Rt.settle_client(mut r: Rt, ci: u32, move c: Client) needs { sys.Os } {
         return
     }
     let at = ci.to_u64()
-    if c.deadline != 0 && (r.clients.armed[at] == 0 || c.deadline < r.clients.armed[at]) {
-        r.clients.armed[at] = c.deadline
-        r.timers.push(c.deadline, token(KIND_CLIENT, r.clients.gens[at], ci))
+    let due = if c.deadline == 0 || c.s.stall_at != 0 && c.s.stall_at < c.deadline { c.s.stall_at } else { c.deadline }
+    if due != 0 && (r.clients.armed[at] == 0 || due < r.clients.armed[at]) {
+        r.clients.armed[at] = due
+        r.timers.push(due, token(KIND_CLIENT, r.clients.gens[at], ci))
     }
     r.clients.put(ci, move c)
 }

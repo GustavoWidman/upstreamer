@@ -1,0 +1,90 @@
+namespace serve
+
+/// More than the socket buffers of both ends of a loopback connection hold.
+priv const BIG: u64 = 16_000_000
+
+/// Gives `path` `n` bytes, in place: a descriptor that is open sees them.
+priv fn sized(path: str, n: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, n)?
+}
+
+test "a client that reads nothing of a file is closed after the keep-alive timeout" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        sized("${dir.path()}/big.bin", BIG)?
+        let w = World.new("'timeouts':{'keepAlive':'4s'},", "[{'files':{'root':'${dir.path()}'}}]")?
+        let c = w.client("GET /big.bin HTTP/1.1\r\nHost: a\r\n\r\n")
+        assert w.until(mut c, "HTTP/1.1 200")
+        w.turns(200)
+        assert w.k.rt.clients.live == 1
+        w.pass(1900)
+        assert w.k.rt.clients.live == 1
+        for _i in 0..3 { w.pass(2100) }
+        assert w.is_quiet()
+        c.close()
+        w.end()
+    }
+}
+
+test "a client that reads a file slowly keeps its connection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        sized("${dir.path()}/big.bin", BIG)?
+        let w = World.new("'timeouts':{'keepAlive':'4s'},", "[{'files':{'root':'${dir.path()}'}}]")?
+        let c = w.client("GET /big.bin HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+        while !c.over {
+            let before = c.got.len()
+            for _i in 0..8 { c.read(262144) }
+            w.pass(1500)
+            if c.got.len() == before { w.turns(50) }
+        }
+        assert c.got.len() > BIG
+        assert w.is_quiet()
+        c.close()
+        w.end()
+    }
+}
+
+test "a file that shrinks while it is sent ends the connection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = "${dir.path()}/big.bin"
+        sized(path, BIG)?
+        let w = World.new("", "[{'files':{'root':'${dir.path()}'}}]")?
+        let c = w.client("GET /big.bin HTTP/1.1\r\nHost: a\r\n\r\n")
+        assert w.until(mut c, "HTTP/1.1 200")
+        w.turns(50)
+        let shrunk = try sized(path, BIG / 2)
+        assert shrunk is .Ok(_)
+        assert w.until_over(mut c)
+        assert c.got.len() < BIG
+        assert w.is_quiet()
+        c.close()
+        w.end()
+    }
+}
+
+test "answers that are not read stop the reading of further requests" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let body = "x".repeat(4000)
+        let w = World.new("'timeouts':{'keepAlive':'4s'},", "[{'respond':{'body':'$body'}}]")?
+        let c = w.connect()
+        let ask = "GET / HTTP/1.1\r\nHost: a\r\n\r\n".repeat(100)
+        for _i in 0..5000 {
+            let _ = c.send(std.bytes.of_str(ask))
+            w.step()
+        }
+        let held: u64 = 0
+        for x in w.k.rt.clients.items { if x is .Some(v) { held = v.s.tx.len() } }
+        assert held <= 65536
+        for _i in 0..4 { w.pass(2100) }
+        assert w.is_quiet()
+        c.close()
+        w.end()
+    }
+}

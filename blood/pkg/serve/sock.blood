@@ -24,6 +24,10 @@ struct Sock {
     lenient: bool,
     /// The connection is over: its handler closes the socket and frees the slot.
     dead: bool,
+    /// While the socket is full: when to look whether the peer took anything, 0 while it has
+    /// room, and what the kernel held for it at the last look.
+    stall_at: u64,
+    queued: Option<u64>,
     /// The TLS session, when the stream is encrypted: `rx` is then plaintext and `tx` records.
     sec: Sec,
 }
@@ -32,6 +36,7 @@ fn Sock.new(fd: i32) -> Sock {
     Sock {
         fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), tx_at: 0,
         can_read: true, can_write: true, hup: false, eof: false, wfail: false, lenient: false, dead: false,
+        stall_at: 0, queued: .None,
         sec: Sec.none(),
     }
 }
@@ -41,7 +46,11 @@ fn Sock.new(fd: i32) -> Sock {
 fn Sock.note(mut s: Sock, f: u8) {
     if f & (READABLE | HANGUP) != 0 { s.can_read = true }
     if f & HANGUP != 0 { s.hup = true }
-    if f & WRITABLE != 0 { s.can_write = true }
+    if f & WRITABLE != 0 {
+        s.can_write = true
+        s.stall_at = 0
+        s.queued = .None
+    }
 }
 
 @inline
@@ -116,6 +125,42 @@ fn Sock.flush(mut s: Sock) needs { sys.Os } {
         s.tx.clear()
         s.tx_at = 0
     }
+}
+
+/// Sends at most `len` bytes of the file `fd` from `offset`, without a copy where the kernel can.
+/// Answers the bytes taken. 0 is one of three things: the socket is full, with `can_write`
+/// cleared; the connection failed, with `dead` set; or, with neither, the file ended before
+/// `offset + len`.
+fn Sock.send_file(mut s: Sock, mut r: Rt, fd: i32, offset: u64, len: u64) -> u64 needs { sys.Os } {
+    if s.dead || s.wfail || !s.can_write { return 0 }
+    if s.sec.on { return tls_send_file(mut r, mut s, fd, offset, len) }
+    try { sys.sendfile(s.fd, fd, offset, len)? } catch {
+        e => {
+            if sys.would_block(e) { s.can_write = false } else { s.dead = true }
+            0
+        }
+    }
+}
+
+/// Ends the connection to a peer that takes nothing of what is sent for `limit` nanoseconds.
+/// Every handler calls it last. A full socket gets room again only once a good part of its
+/// buffer has drained, which a slow peer may not manage within the limit, so the wait goes in
+/// halves of it: at the end of each, bytes the kernel holds must have become fewer than at the
+/// end of the one before.
+fn Sock.watch_stall(mut s: Sock, now: u64, limit: u64) needs { sys.Os } {
+    if s.dead { return }
+    if s.can_write { return }
+    if s.stall_at != 0 {
+        if s.stall_at > now { return }
+        let held = sys.unsent(s.fd)
+        if s.queued is .Some(before) && !(held is .Some(h) && h < before) {
+            s.dead = true
+            return
+        }
+        // Where the system does not say, the limit stands for the whole wait.
+        s.queued = .Some(held ?? 0)
+    }
+    s.stall_at = now + limit / 2
 }
 
 /// Ends the sending side: what the peer still sends can be read.
