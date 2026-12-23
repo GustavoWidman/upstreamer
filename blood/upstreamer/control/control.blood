@@ -26,9 +26,12 @@ pub enum Failure {
 priv const SIGNALS: u64 = 0
 priv const ASKERS: u64 = 1
 
-/// The most cores a process runs. The control loop and the resolver need a thread each of the same
+/// Threads that look names up. A name whose server does not answer holds one for as long as the
+/// system waits for it, some seconds, and the others go on.
+priv const RESOLVERS: u64 = 4
+/// The most cores a process runs. The control loop and the resolvers need a thread each of the same
 /// group of 64.
-priv const MAX_CORES: u64 = 62
+priv const MAX_CORES: u64 = 59
 
 /// What the cores and the control loop share: one inbox per core and the channel they report on.
 linear struct Group {
@@ -65,11 +68,11 @@ pub fn run(r: upstreamer.cli.Run) needs { sys.Os, std.tasks.Tasks, std.sys.Clock
     let cores = cpus.len()
     let group = Group.new(cores)
     // A blocked task gives its slot to a further thread, and keeps its own when it goes on. So
-    // once every core, the control loop and the resolver have slept here, each has a thread for good.
+    // once every core, the control loop and every resolver have slept here, each has a thread for good.
     let alive = std.sync.Atomic.new(0u64)
     let desk = std.sync.Mutex.new(Desk { run: move run, first: .Some(move first.plan) })
-    let ended = std.tasks.run_workers(cores + 2, |i: u64| -> Option<Failure> {
-        gather(alive, cores + 2)
+    let ended = std.tasks.run_workers(cores + 1 + RESOLVERS, |i: u64| -> Option<Failure> {
+        gather(alive, cores + 1 + RESOLVERS)
         if i > cores {
             sys.answer_questions(group.questions)
             return .None
@@ -79,7 +82,7 @@ pub fn run(r: upstreamer.cli.Run) needs { sys.Os, std.tasks.Tasks, std.sys.Clock
             return .None
         }
         let failed = lead(desk, r.config, group)
-        // Ends the resolver.
+        // Ends the resolvers.
         group.questions.close()
         failed
     })

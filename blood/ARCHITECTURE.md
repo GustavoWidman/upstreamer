@@ -621,8 +621,8 @@ serve.now_ns() -> u64
 ```
 
 `questions` is where a core asks for the addresses of an origin's name (`sys.Lookups.ask`). The
-control loop holds that queue as `Group.questions`, runs `sys.answer_questions` on it in a thread of
-the cores' group, and closes it when every core has ended.
+control loop holds that queue as `Group.questions`, runs `sys.answer_questions` on it in four threads
+of the cores' group, and closes it when every core has ended.
 
 ```
 linear enum ToCore { Install(Generation), Drain { deadline_ns: u64 }, Stop }
