@@ -13,7 +13,12 @@
 # defined once, in upstreamer's Rust config types, and the config file is validated at build
 # time by `upstreamer check`, so a bad route fails `nixos-rebuild build` with the option's
 # JSON pointer and step name.
-{ self, nixpkgs, ... }:
+{
+  self,
+  nixpkgs,
+  epitaph,
+  ...
+}:
 {
   flake.nixosModules.default =
     {
@@ -608,9 +613,11 @@
           default =
             if cfg.kubernetes.enable then
               self.packages.${pkgs.stdenv.hostPlatform.system}.kubernetes
+            else if config.boot.epitaph.compiled.enable or false then
+              self.packages.${pkgs.stdenv.hostPlatform.system}.epitaph
             else
               self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-          defaultText = lib.literalExpression "upstreamer.packages.\${system}.default, or .kubernetes when `kubernetes.enable` is set";
+          defaultText = lib.literalExpression "upstreamer.packages.\${system}.default, .kubernetes when `kubernetes.enable` is set, or .epitaph in the system that `boot.epitaph.enable` adds for Epitaph's kernel";
           description = ''
             The upstreamer package (also runs `upstreamer check` at build time). A switch to a
             configuration with another package does not restart the proxy: the new program takes
@@ -1058,7 +1065,12 @@
     }:
     {
       checks = import ./examples {
-        inherit pkgs lib nixpkgs;
+        inherit
+          pkgs
+          lib
+          nixpkgs
+          epitaph
+          ;
         module = self.nixosModules.default;
         # `upstreamer check` behaves the same in a plain build.
         package = self'.legacyPackages.plain.upstreamer;

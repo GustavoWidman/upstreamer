@@ -19,6 +19,7 @@
   pkgs,
   lib,
   nixpkgs,
+  epitaph,
   module,
   package,
   # The flake's packages by system, which the module's `package` defaults to.
@@ -708,25 +709,46 @@ let
 
   # The module's default package, evaluated without a package set by the host.
   defaultPackage =
-    settings:
+    extra:
     (nixpkgs.lib.nixosSystem {
       modules = [
         module
         ./common.nix
-        {
-          nixpkgs.hostPlatform = hostPlatform;
-          services.upstreamer = settings;
-        }
+        { nixpkgs.hostPlatform = hostPlatform; }
+        extra
       ];
     }).config.services.upstreamer.package;
 
   packageProblems =
     lib.optional (
-      (defaultPackage { kubernetes.enable = true; }).drvPath != packages.${hostPlatform}.kubernetes.drvPath
+      (defaultPackage { services.upstreamer.kubernetes.enable = true; }).drvPath != packages.${hostPlatform}.kubernetes.drvPath
     ) "kubernetes.enable does not default package to the flake's kubernetes package"
     ++ lib.optional (
       (defaultPackage { }).drvPath != packages.${hostPlatform}.default.drvPath
-    ) "package does not default to the flake's default package";
+    ) "package does not default to the flake's default package"
+    # A host with `boot.epitaph.enable` is two systems, one for each kernel. Epitaph's module
+    # builds its own with `compiled.enable` and what nixos/epitaph.nix declares.
+    ++ lib.optional (
+      (defaultPackage {
+        imports = [ "${epitaph}/nixos/epitaph.nix" ];
+        boot.epitaph.compiled.enable = true;
+      }).drvPath != packages.${hostPlatform}.epitaph.drvPath
+    ) "package does not default to the flake's epitaph package on Epitaph's kernel"
+    ++ lib.optional (
+      (defaultPackage {
+        imports = [ epitaph.nixosModules.default ];
+        boot.epitaph.enable = true;
+      }).drvPath != packages.${hostPlatform}.default.drvPath
+    ) "package does not default to the flake's default package on Linux beside Epitaph"
+    ++ lib.optional (
+      (defaultPackage {
+        options.boot.epitaph.compiled.enable = lib.mkEnableOption "Epitaph's units";
+        config = {
+          boot.epitaph.compiled.enable = true;
+          services.upstreamer.package = packages.${hostPlatform}.default;
+        };
+      }).drvPath != packages.${hostPlatform}.default.drvPath
+    ) "package on Epitaph's kernel is not the one the host sets";
 
   problems =
     packageProblems
