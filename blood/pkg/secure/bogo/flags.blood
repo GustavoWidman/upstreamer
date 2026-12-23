@@ -29,6 +29,7 @@ struct Want {
     expect_suite: u64
     expect_version: u64
     expect_retry: Option<bool>
+    extended: bool
 }
 
 struct Args {
@@ -49,9 +50,10 @@ const UNCHECKED: [str; 7] = [
 ]
 
 /// Flags that name a way of calling BoringSSL, or a version older than TLS 1.2 to leave out, and
-/// change nothing here.
-const NEUTRAL: [str; 8] = [
-    "-implicit-handshake", "-no-tls1", "-no-tls11", "-renegotiate-freely", "-expect-ticket-renewal",
+/// change nothing here. A client of `secure` lets every HelloRequest pass: `-renegotiate-ignore` is
+/// what it does, and the tests with `-renegotiate-freely` that do ask for it are turned off.
+const NEUTRAL: [str; 9] = [
+    "-implicit-handshake", "-no-tls1", "-no-tls11", "-renegotiate-freely", "-renegotiate-ignore", "-expect-ticket-renewal",
     "-expect-no-offer-early-data", "-expect-no-peer-cert", "-use-custom-verify-callback",
 ]
 
@@ -60,7 +62,7 @@ fn Want.new() -> Want {
         host: "127.0.0.1", alpn: [], verify_peer: false, verify_fail: false, cert: "", key: "", no_ticket: false, async: false,
         write_first: false, unfinished: false, greeting: "hello", greetings: 1, sizes: false, shuts_down: false,
         check_close: false, never_done: false, delay: 0, session_miss: false, no_session: false, expect_name: .None,
-        expect_alpn: .None, expect_curve: 0, expect_suite: 0, expect_version: 0, expect_retry: .None,
+        expect_alpn: .None, expect_curve: 0, expect_suite: 0, expect_version: 0, expect_retry: .None, extended: false,
     }
 }
 
@@ -101,6 +103,7 @@ fn Want.switch(mut w: Want, server: bool, flag: str) -> bool {
         "-handshake-never-done" => w.never_done = true
         "-expect-session-miss" => w.session_miss = true
         "-expect-no-session" => w.no_session = true
+        "-expect-extended-master-secret" => w.extended = true
         "-expect-hrr" => w.expect_retry = .Some(true)
         "-expect-no-hrr" => w.expect_retry = .Some(false)
         _ => return false
@@ -145,12 +148,14 @@ fn Want.value(mut w: Want, server: bool, flag: str, v: str) -> bool {
                 "-max-version" => return n == 0x0304
                 "-min-version" => return n <= 0x0303
                 "-expect-peer-signature-algorithm" | "-read-size" => return true
-                "-expect-selected-credential" => return n == 0
+                "-expect-selected-credential" | "-expect-total-renegotiations" => return n == 0
                 // The groups and the signature schemes are fixed. A flag that names some of them
                 // is taken, since the runner then offers the same ones.
                 "-curves" => return n == 23 || n == 24 || n == 29
                 "-signing-prefs" | "-verify-prefs" => {
-                    return n == 0x0403 || n == 0x0503 || n == 0x0804 || n == 0x0805 || n == 0x0806 || n == 0x0807
+                    // RSA with PKCS #1 is for TLS 1.2 alone.
+                    let older: bool = n == 0x0401 || n == 0x0501 || n == 0x0601
+                    return older || n == 0x0403 || n == 0x0503 || n == 0x0804 || n == 0x0805 || n == 0x0806 || n == 0x0807
                 }
                 _ => return false
             }
@@ -159,12 +164,13 @@ fn Want.value(mut w: Want, server: bool, flag: str, v: str) -> bool {
     true
 }
 
-const VALUED: [str; 27] = [
+const VALUED: [str; 28] = [
     "-host-name", "-advertise-alpn", "-select-alpn", "-trust-cert", "-cert-file", "-key-file", "-shim-initial-write",
     "-expect-server-name", "-expect-alpn", "-expect-early-data-reason", "-expect-advertised-alpn",
     "-expect-peer-cert-file", "-repeat-shim-initial-write", "-resumption-delay", "-expect-curve-id", "-expect-cipher",
     "-expect-version", "-max-version", "-min-version", "-expect-peer-signature-algorithm", "-read-size",
     "-expect-selected-credential", "-curves", "-signing-prefs", "-verify-prefs", "-port", "-shim-id",
+    "-expect-total-renegotiations",
 ]
 
 /// Reads the command line. The error names what this shim does not do.

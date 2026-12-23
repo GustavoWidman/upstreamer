@@ -52,12 +52,13 @@ fn alert_name(code: u8) -> str {
     }
 }
 
-/// What the server's hello says in the clear: whether a HelloRetryRequest came before it, and
-/// the group of its key share. `secure` tells neither.
-struct Hello { retried: bool, group: u64 }
+/// What the server says in the clear: whether a HelloRetryRequest came before its hello, the group
+/// of its key share, or of its ServerKeyExchange under TLS 1.2, and whether the master secret of
+/// TLS 1.2 is the extended one (RFC 7627). `secure` tells none of it.
+struct Hello { retried: bool, group: u64, extended: bool }
 
 fn read_hello(wire: [u8]) -> Hello {
-    let out = Hello { retried: false, group: 0 }
+    let out = Hello { retried: false, group: 0, extended: false }
     let hs = std.bytes.Bytes.new()
     let at: u64 = 0
     while at + 5 <= wire.len {
@@ -68,8 +69,15 @@ fn read_hello(wire: [u8]) -> Hello {
     }
     let d: [u8] = hs.view_of()
     let m: u64 = 0
-    while m + 39 <= d.len && d[m] == 2 {
+    while m + 8 <= d.len {
         let end: u64 = m + 4 + std.bytes.load_u24_be(d, m + 1).to_u64()
+        if d[m] == 11 || d[m] == 12 {
+            // A curve that is named, and its code (RFC 8422 §5.4).
+            if d[m] == 12 && d[m + 4] == 3 { out.group = std.bytes.load_u16_be(d, m + 5).to_u64() }
+            m = end
+            continue
+        }
+        if d[m] != 2 || m + 39 > d.len { break }
         // The random of a HelloRetryRequest is fixed (RFC 8446 §4.1.3).
         let retry: bool = std.bytes.load_u32_be(d, m + 6) == 0xcf21ad74
         if retry { out.retried = true }
@@ -77,6 +85,7 @@ fn read_hello(wire: [u8]) -> Hello {
         while e + 4 <= end && end <= d.len {
             let size: u64 = std.bytes.load_u16_be(d, e + 2).to_u64()
             if std.bytes.load_u16_be(d, e) == 51 && size >= 2 && e + 6 <= end && !retry { out.group = std.bytes.load_u16_be(d, e + 4).to_u64() }
+            if std.bytes.load_u16_be(d, e) == 23 { out.extended = true }
             e = e + 4 + size
         }
         m = end
@@ -88,6 +97,8 @@ fn read_hello(wire: [u8]) -> Hello {
 struct Lasting {
     tickets: tls13.TicketKeys
     ticket: Option<tls13.Ticket>
+    /// Whether the connection was one of TLS 1.2, whose sessions a client does not keep.
+    older: bool
     /// The time of the connection, in milliseconds: it moves only when the runner says so.
     now_ms: u64
 }
@@ -122,7 +133,11 @@ fn check_ready(s: secure.Session, w: Want, server: bool, resuming: bool, hello: 
     if s.resumed() != resumed { return .Some("resumed is ${s.resumed()}") }
     if w.expect_alpn is .Some(p) && !std.bytes.eq(s.alpn(), p) { return .Some("another ALPN protocol") }
     if server && w.expect_name is .Some(n) && !std.bytes.eq(s.server_name(), n) { return .Some("another server name") }
-    if w.expect_curve != 0 && hello.group != w.expect_curve { return .Some("the group is ${hello.group}") }
+    // Under TLS 1.2 a session that is resumed agrees on no group.
+    let grouped: bool = s.version() != 0x0303 || !s.resumed()
+    if w.expect_curve != 0 && grouped && hello.group != w.expect_curve { return .Some("the group is ${hello.group}") }
+    // TLS 1.3 has no other kind of master secret, and nothing in its hello to say so.
+    if w.extended && s.version() == 0x0303 && !hello.extended { return .Some("the master secret is not extended") }
     if w.expect_retry is .Some(r) && r != hello.retried { return .Some("a HelloRetryRequest is ${hello.retried}") }
     if w.expect_version != 0 && s.version().to_u64() != w.expect_version { return .Some("the version is ${s.version()}") }
     if w.expect_suite != 0 && !(s.suite() is .Some(c) && c.code().to_u64() == w.expect_suite) { return .Some("another cipher suite") }
@@ -245,7 +260,11 @@ fn connection(a: Args, w: Want, resuming: bool, mut l: Lasting) -> u8 needs { st
             return UNIMPLEMENTED
         }
         let ticket: Option<tls13.Ticket> = std.mem.replace(mut l.ticket, .None)
-        if resuming && ticket is .None {
+        if resuming && l.older && !w.session_miss {
+            std.sys.Stdio.eprintln("not supported: a client that resumes a session of TLS 1.2")
+            return UNIMPLEMENTED
+        }
+        if resuming && !l.older && ticket is .None {
             std.sys.Stdio.eprintln("no ticket to resume with")
             return 1
         }
@@ -262,13 +281,13 @@ fn connection(a: Args, w: Want, resuming: bool, mut l: Lasting) -> u8 needs { st
     for i in 0..8 { id[i] = ((a.id >> (8 * i)) & 0xff).to_u8() }
     let _ = send(fd, id)
     let wrong: Option<str> = talk(mut s, fd, w, a.server, resuming, certs, trust)
-    let older: bool = s.version() == 0x0303
+    l.older = s.version() == 0x0303
     drain(fd)
     std.sys.Net.close_quiet(move fd)
     if wrong is .None && !a.server {
         l.ticket = s.take_ticket()
         // A TLS 1.3 server of the runner sends a ticket on every connection it does not cut short.
-        if older { l.ticket = .None } else if !w.shuts_down && (l.ticket is .None) != w.no_session {
+        if !l.older && !w.shuts_down && (l.ticket is .None) != w.no_session {
             wrong = .Some(if w.no_session { "a ticket came" } else { "no ticket came" })
         }
     }
@@ -297,7 +316,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             return UNIMPLEMENTED
         }
     }
-    let l = Lasting { tickets: tls13.TicketKeys.new([0, 0, 0, 1], seed(), 43_200), ticket: .None, now_ms: now_ms() }
+    let l = Lasting { tickets: tls13.TicketKeys.new([0, 0, 0, 1], seed(), 43_200), ticket: .None, older: false, now_ms: now_ms() }
     for i in 0..a.resumes + 1 {
         let w: Want = if i == 0 { a.first.clone() } else { a.resume.clone() }
         let code: u8 = connection(a, w, i > 0, mut l)

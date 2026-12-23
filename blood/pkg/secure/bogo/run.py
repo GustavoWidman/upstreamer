@@ -11,7 +11,7 @@ with the runner's own account of each failure.
 --test   only the tests whose names match, `;` between patterns
 --all    also the tests that config.json turns off by name
 --list   run nothing: say what is turned off, and why
--v       the account of each failure
+-v       the account of each failure, and every flag that skipped a test
 
 Needs git and python3, `go` or `nix` for the runner, and `blood` as `blood/build.sh` does. The runner
 listens on 127.0.0.1 alone. Exits with 1 when a test failed.
@@ -21,6 +21,7 @@ import collections
 import fnmatch
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -32,19 +33,24 @@ COMMIT = "887a56d68bdec6e6b5c7e50d8039aa0a6b958a68"
 RUNNER = "ssl/test/runner"
 
 # The runner is compiled with these changes laid over its sources, which stay as they were cloned:
-# it listens on 127.0.0.1 instead of [::1], and lists its tests when BOGO_LIST names a file. None
-# touches what it sends or expects.
+# it listens on 127.0.0.1 instead of [::1], lists its tests when BOGO_LIST names a file, and prints
+# what the shim says of a test it does not take. None touches what it sends or expects.
 CHANGES = {
-    "shim_dispatcher.go": (
+    "shim_dispatcher.go": [(
         'net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv6loopback})',
         'net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IP{127, 0, 0, 1}})',
-    ),
-    "runner.go": (
+    )],
+    "runner.go": [(
         "\tcheckTests()\n\n",
         '\tcheckTests()\n\tif path := os.Getenv("BOGO_LIST"); path != "" {\n'
         "\t\tlistTests(path)\n\t\tos.RemoveAll(tmpDir)\n\t\treturn\n\t}\n\n",
-    ),
+    ), (
+        "\t\tcase 89:\n\t\t\treturn errUnimplemented\n",
+        '\t\tcase 89:\n\t\t\tfmt.Printf("SKIPPED %s %s\\n", test.name, strings.TrimSpace(shim.stderr.String()))\n'
+        "\t\t\treturn errUnimplemented\n",
+    )],
 }
+SKIPPED = re.compile(r"SKIPPED (\S+) not supported: (.*)")
 LIST = """package runner
 
 import (
@@ -96,12 +102,13 @@ def build_runner(work):
     over = f"{work}/overlay"
     os.makedirs(over, exist_ok=True)
     laid = {}
-    for name, (old, new) in CHANGES.items():
+    for name, changes in CHANGES.items():
         with open(f"{src}/{RUNNER}/{name}") as f:
-            text = f.read()
-        if text.count(old) != 1:
-            sys.exit(f"run.py: {name} of the runner is not what CHANGES expects")
-        laid[name] = text.replace(old, new)
+            laid[name] = f.read()
+        for old, new in changes:
+            if laid[name].count(old) != 1:
+                sys.exit(f"run.py: {name} of the runner is not what CHANGES expects")
+            laid[name] = laid[name].replace(old, new)
     laid["list.go"] = LIST
     for name, text in laid.items():
         with open(f"{over}/{name}", "w") as f:
@@ -143,7 +150,9 @@ def older(test, oldest):
     if (flag_value(flags, "-min-version") or 0) >= 0x0304 or ("-no-tls12" in flags and "-no-tls13" not in flags):
         return False
     versions = test["versions"] + [flag_value(flags, "-max-version"), flag_value(flags, "-expect-version")]
-    return "-no-tls13" in flags or any(v and v < oldest for v in versions)
+    if "-no-tls13" in flags:
+        versions.append(0x0302 if "-no-tls12" in flags else 0x0303)
+    return any(v and v < oldest for v in versions)
 
 
 def turned_off(config, tests, by_name):
@@ -161,6 +170,16 @@ def turned_off(config, tests, by_name):
             if fnmatch.fnmatchcase(t["name"], pattern):
                 off.setdefault(t["name"], reason)
     return off
+
+
+def cause(said):
+    """The flag that the shim does not take, without what it is told to do to one connection alone.
+    A version or a group is kept: another value may be one it takes."""
+    words = said.split()
+    if words[0].startswith("-"):
+        words[0] = re.sub("^-on-(initial|resume)", "", words[0])
+        return " ".join(words[:2] if words[0] in ("-max-version", "-min-version", "-curves") else words[:1])
+    return "the certificate or the key" if said.startswith("the certificate") else said
 
 
 def other_alert(config, name, result):
@@ -240,7 +259,13 @@ def main():
     for reason, n in collections.Counter(others.values()).most_common():
         print(f"{n:12} {reason}")
     print(f"{len(by['FAIL']):6} failed")
-    print(f"{len(by['SKIP']):6} skipped: the shim does not take a flag of theirs")
+    print(f"{len(by['SKIP']):6} skipped: the shim does not take a flag of theirs, the first of which is")
+    said = dict(SKIPPED.findall(done.stdout))
+    causes = collections.Counter(cause(said.get(n, "not said")) for n in by["SKIP"])
+    for flag, n in causes.most_common(None if a.v else 12):
+        print(f"{n:12} {flag}")
+    if len(causes) > 12 and not a.v:
+        print(f"{sum(causes.values()) - sum(n for _, n in causes.most_common(12)):12} {len(causes) - 12} others, which -v lists")
     print(f"{len(off):6} turned off by config.json:")
     for reason, n in reasons.most_common():
         print(f"{n:12} {reason}")
