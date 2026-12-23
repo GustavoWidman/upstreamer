@@ -280,6 +280,10 @@ Engine.go_away(mut e, now_ms)    a graceful shutdown: streams in progress finish
 Engine.is_idle(e) -> bool        no stream is in progress; Engine.in_progress(e) -> u64 counts them
 Engine.is_over(e) -> bool        nothing is left to do but write the output and close
 Engine.set_now(mut e, now_ms)    for a turn that only sends
+Engine.begin_data(mut e, stream) -> u64  the room of one DATA frame, 0 as with `room`: the driver appends at most that
+Engine.end_data(mut e, stream, end)      many bytes to `e.out` itself, so a file is read straight into the output
+Engine.deadline(e) -> Option<u64>        when to call Engine.expire(mut e, now_ms)
+Engine.trim(mut e)                       lets go of the memory a burst left behind
 ```
 
 A stream is over for the driver once it has sent its `end`, reset it, or got `Reset`; calls that name
@@ -287,16 +291,12 @@ it after that do nothing. A request that cannot be answered is `reset`; one that
 stays in progress. After `Fatal { reason }` the driver drops every stream's work; the reason is in
 the output already.
 
-h2 alone has these, as QUIC keeps its own output and timers:
+h2 has one output, for the socket:
 
 ```
 h2.Engine.new(cfg: h2.Config { max_streams, max_fields, header_timeout_ms, keep_alive_ms }, now_ms)
 Engine.output(e) -> [u8]                 bytes for the socket, unwritten
 Engine.wrote(mut e, n)                   the first n of them are written; events may follow, and receive takes bytes again
-Engine.begin_data(mut e, stream) -> u64  the room of one DATA frame, 0 as with `room`: the driver appends at most that
-Engine.end_data(mut e, stream, end)      many bytes to `e.out` itself, so a file is read straight into the output
-Engine.deadline(e) -> Option<u64>        when to call Engine.expire(mut e, now_ms)
-Engine.trim(mut e)                       lets go of the memory a burst left behind
 ```
 
 The bytes `receive` leaves unused are a frame that is not whole, or wait for output to be written:
@@ -306,6 +306,56 @@ time. Once `is_over` holds and the output is written, the driver shuts its side 
 the client still sends for up to a second or 64 KiB before it closes: a close with input unread
 resets the connection, which can discard the last frames. `pkg/h2/examples/serve.blood` is a whole
 driver.
+
+h3 has one engine per QUIC connection, made at `Connected` when the ALPN is `h3`. It names the
+operations it wants done to streams, and the driver does them with `quic.Endpoint`. `receive` is per
+stream and answers nothing, as it uses every byte; `Fatal` holds a `code`, and `reset` takes an
+`h3.Code`.
+
+```
+h3.Engine.new(cfg: h3.Config { max_fields, max_head, header_timeout_ms, keep_alive_ms }, now_ms)
+Engine.next_op(mut e) -> Option<Op>      until it answers None, at the end of every turn that called the engine
+Engine.receive(mut e, stream, d: [u8], end: bool, now_ms) fails { Fatal }
+Engine.has_failed(e) -> bool             a connection error ended it, and `Op.Close` says so
+```
+
+`cfg.max_head` bounds a field section, encoded and decoded. The endpoint's `max_bidi_streams` is the
+listener's limit of streams, its `max_uni_streams` at least 3, and `max_idle_timeout_ms` the
+keep-alive time: the engine does not time a connection without streams.
+
+An event of the endpoint goes to the engine of its `conn`:
+
+```
+Readable { stream }        e.readable(stream)
+Reset { stream, .. }       e.peer_reset(stream)            may fail with Fatal
+Stopped { stream, .. }     e.peer_stopped(stream)
+Writable { stream }        e.writable(stream)
+Closed                     drop the engine and the work of all its streams, whatever the reason
+```
+
+Then the driver alternates `next_op` and `next_event` until both answer None. With `q` the endpoint:
+
+```
+Open                       e.opened(q.open_uni(conn))      None is an answer too: it asks again in a later turn
+Read { stream, max }       buf.clear(); let got = q.read(conn, stream, mut buf, max)
+                           e.receive(stream, buf, got.end, now_ms), also when nothing was read
+Write { stream }           let n = q.write(conn, stream, e.output(stream)); e.wrote(stream, n)
+                           after less than all of it the engine waits for `writable`
+Finish { stream }          q.finish(conn, stream)
+Reset { stream, code }     q.reset(conn, stream, code)
+Stop { stream, code }      q.stop(conn, stream, code)
+Close { code }             q.close(conn, code, "")
+```
+
+After `Fatal` the driver drops every stream's work and goes on with `next_op`, whose one answer is
+`Close`. A turn that begins with `expire` or with work of the driver's own (`set_now`) ends with the
+same loop, and `Endpoint.transmit` follows when all connections had their turn. The earlier of
+`e.deadline()` and `q.deadline()` wakes the driver; the first is in milliseconds.
+
+Once `is_over` holds without `has_failed`, every answer was handed to QUIC, which may still have to
+send or repeat it, and `close` would drop it. The driver looks at `q.is_delivered(conn)` after each
+turn and calls `q.close(conn, h3.Code.NoError.value(), "")` once it holds. A client that is gone ends
+the wait with `Closed`, at the idle timeout at the latest.
 
 ### tls13 and secure
 
@@ -382,6 +432,7 @@ Endpoint.write(mut e, conn, stream, d: [u8]) -> u64          Endpoint.room(e, co
 Endpoint.finish(mut e, conn, stream)             Endpoint.reset(mut e, conn, stream, code: u64)
 Endpoint.stop(mut e, conn, stream, code: u64)    Endpoint.open_uni(mut e, conn) / open_bidi -> Option<u64>
 Endpoint.close(mut e, conn, code: u64, reason: [u8])         Endpoint.close_all(mut e, code, reason)
+Endpoint.is_delivered(e, conn) -> bool           the peer has acknowledged every stream byte and end written so far
 Endpoint.set_accepting(mut e, bool)              Endpoint.connections(e) -> u64
 Endpoint.remote(e, conn) -> Option<Addr>         Endpoint.server_name(e, conn, mut out: Bytes) / alpn -> bool
 quic.core_of(secret: [u8; 32], d: [u8]) -> Option<u8>        the core a short-header datagram belongs to
