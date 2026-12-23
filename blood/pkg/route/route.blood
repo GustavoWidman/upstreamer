@@ -19,7 +19,7 @@ pub fn Effects.new() -> Effects {
 }
 
 /// Blocks inside blocks that a step can lie in, the site's own block not counted.
-pub const MAX_NESTING: u64 = 12
+pub const MAX_NESTING: u64 = plan.MAX_NESTING
 
 /// The place of a step that ends routing, by index. It holds for the plan that gave it.
 @derive(Copy, Eq)

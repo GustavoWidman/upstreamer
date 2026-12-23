@@ -65,6 +65,8 @@ struct Walk {
     named: Vec<str>,
     /// How many of those steps have a `when`.
     guarded: u64,
+    /// How many blocks are open around the current step, below the first.
+    depth: u64,
     /// An address the site listens on that is not loopback.
     exposed: Option<std.sys.SocketAddr>,
     /// `limit` steps with a constant key and no `when` on them or around them: they take a token
@@ -77,7 +79,7 @@ struct SetHeader { lower: str, at: Where }
 fn Walk.new(name: str, exposed: Option<std.sys.SocketAddr>) -> Walk {
     Walk {
         name: name.clone(), set_headers: [], header_ops: [], fragment_errors: [], assigned: [],
-        warned: [], named: [], guarded: 0, exposed, unguarded_limits: [],
+        warned: [], named: [], guarded: 0, depth: 0, exposed, unguarded_limits: [],
     }
 }
 
@@ -251,6 +253,9 @@ fn Compiler.error_routes(
     mut c: Compiler, routes: Vec<config.ErrorRoute>, at: Where,
 ) -> Vec<ErrorRoute> needs { Files } {
     let out: Vec<ErrorRoute> = []
+    // The error routes of a fragment start anew, however deep its include stands.
+    let depth = c.site.depth
+    c.site.depth = 0
     for i in 0..routes.len() {
         let own = at.item(i)
         let statuses: Vec<u16> = []
@@ -265,6 +270,7 @@ fn Compiler.error_routes(
         let block = c.block(routes[i].routes, .Seq, true, own.at("routes"))
         out.push(ErrorRoute { statuses, routes: block })
     }
+    c.site.depth = depth
     out
 }
 
@@ -308,9 +314,17 @@ fn Compiler.step(
         else if sources.len() == 1 { .Groups(sources[0].groups) }
         else { .Ambiguous }
     let scope = Scope.new(captures, in_error)
-    let action: Option<Action> = try { .Some(c.action(step.action, in_error, at, mut scope)?) } catch {
-        Reported {} => .None,
-    }
+    let spliced = when is .Always && parent is .Seq && step.action is .Include(_)
+    let opened: Option<str> = if spliced { .None } else { block_key(step.action) }
+    if opened.is_some() { c.site.depth = c.site.depth + 1 }
+    let action: Option<Action> = try {
+        if opened is .Some(key) && c.site.depth > MAX_NESTING {
+            c.error(at.at(key), "blocks nest more than $MAX_NESTING deep here; `routes`, `firstOf` and an `include` that is not spliced each open one")
+            fail Reported {}
+        }
+        .Some(c.action(step.action, in_error, at, mut scope)?)
+    } catch { Reported {} => .None }
+    if opened.is_some() { c.site.depth = c.site.depth - 1 }
     if step.when.is_some() { c.site.guarded = c.site.guarded - 1 }
     if step.name.is_some() { let _ = c.site.named.pop() ?? "" }
 
@@ -335,7 +349,7 @@ fn Compiler.step(
     }
     let .Some(done) = move action else { fail Reported {} }
     // An include without `when` in a sequence is its steps, in place.
-    if cond is .None && parent is .Seq && step.action is .Include(_) {
+    if spliced {
         match move done {
             .Block(block) => { out.append_move(move block.steps) }
             _ => (),
@@ -343,6 +357,16 @@ fn Compiler.step(
         return
     }
     out.push(Step { name: step.name.clone(), when: cond, action: done })
+}
+
+/// The key of an action that holds a block.
+fn block_key(a: config.Action) -> Option<str> {
+    match a {
+        .Routes(_) => .Some("routes"),
+        .FirstOf(_) => .Some("firstOf"),
+        .Include(_) => .Some("include"),
+        _ => .None,
+    }
 }
 
 /// Warns of each var that no `set` before the step at `at` assigns, once per site.

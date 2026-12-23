@@ -351,3 +351,50 @@ test "a clone is a plan of its own, on its own thread" {
         }
     }
 }
+
+/// A step inside `levels` blocks, `routes` and `firstOf` in turn.
+fn nested(levels: u64, step: str) -> str {
+    let out = step.clone()
+    for i in 0..levels {
+        out = if i % 2 == 0 { "{'routes':[$out]}" } else { "{'firstOf':[$out]}" }
+    }
+    out
+}
+
+/// The pointer of the block at `depth` in `nested(levels, ..)`.
+fn nested_at(levels: u64, depth: u64) -> str {
+    let out = "/sites/0/routes/0"
+    for d in 1..depth + 1 {
+        if d > 1 { out.push("/0") }
+        out.push(if (levels - d) % 2 == 0 { "/routes" } else { "/firstOf" })
+    }
+    out
+}
+
+const TOO_DEEP: str = "blocks nest more than 12 deep here; `routes`, `firstOf` and an `include` that is not spliced each open one"
+
+test "blocks nest twelve deep and no deeper" {
+    assert MAX_NESTING == 12
+    let answer = "{'respond':{}}"
+    assert errors(site("[${nested(12, answer)}]")) == ["compiled"]
+    assert errors(site("[${nested(13, answer)}]")) == ["${nested_at(13, 13)}: $TOO_DEEP"]
+    // The first block that is too deep is reported, and nothing inside it.
+    assert errors(site("[${nested(20, answer)}]")) == ["${nested_at(20, 13)}: $TOO_DEEP"]
+    // Blocks side by side do not add up.
+    assert errors(site("[${nested(12, answer)},${nested(12, answer)}]")) == ["compiled"]
+}
+
+test "an include counts as a block unless its steps are spliced" {
+    let answer = "{'respond':{}}"
+    let list = files([
+        ("/f.json", "{'fragment':1,'routes':[${nested(1, answer)}],'errors':[{'routes':[${nested(12, answer)}]}]}"),
+    ])
+    // `nested(11, ..)` puts the include in a `routes`, where it is spliced without a `when`.
+    assert errors_with(site("[${nested(11, "{'include':'/f.json'}")}]"), list) == ["compiled"]
+    assert errors_with(site("[${nested(11, "{'when':{'path':'*'},'include':'/f.json'}")}]"), list) == ["compiled"]
+    assert errors_with(site("[${nested(11, "{'when':{'path':'/a'},'include':'/f.json'}")}]"), list)
+        == ["/f.json:/routes/0/routes: a/0: $TOO_DEEP"]
+    // Error routes nest on their own.
+    assert errors("{'version':1,'sites':[{'name':'a','hosts':['a'],'errors':[{'routes':[${nested(13, answer)}]}]}]}")
+        == ["${nested_at(13, 13).replace("/sites/0/routes", "/sites/0/errors/0/routes")}: $TOO_DEEP"]
+}

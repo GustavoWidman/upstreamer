@@ -122,6 +122,10 @@ pub enum BlockKind {
     First,
 }
 
+/// Blocks a step may stand in below the first of its site or error route. A step is named by its
+/// index in each of them, in a list of fixed size.
+pub const MAX_NESTING: u64 = 12
+
 pub struct Block { kind: BlockKind, steps: Vec<Step> }
 
 pub struct Step {
