@@ -1,0 +1,210 @@
+namespace files
+
+fn codings(list: [plan.Encoding]) -> plan.Encodings {
+    let e = plan.Encodings { list: [plan.Encoding.Br; 3], count: list.len().to_u8() }
+    for i in 0..list.len() { e.list[i] = list[i] }
+    e
+}
+
+/// The coding picked among `offered`, all of them available, or `-`.
+fn picked(accept: Option<[u8]>, offered: [plan.Encoding]) -> str {
+    match pick_encoding(accept, codings(offered), 7) {
+        .Some(e) => coding_token(e),
+        .None => "-",
+    }
+}
+
+test "coding by q-value, then by config order" {
+    let all = [plan.Encoding.Br, plan.Encoding.Zstd, plan.Encoding.Gzip]
+    let zstd_gzip = [plan.Encoding.Zstd, plan.Encoding.Gzip]
+    assert picked(.Some("gzip, br"), all) == "br"
+    assert picked(.Some("gzip, br;q=0.5"), all) == "gzip"
+    assert picked(.Some("zstd, gzip"), [plan.Encoding.Gzip, plan.Encoding.Zstd]) == "gzip"
+    assert picked(.Some("br;q=0, gzip;q=0.001"), all) == "gzip"
+    assert picked(.Some("*"), zstd_gzip) == "zstd"
+    assert picked(.Some("*;q=0.2, gzip;q=0.1"), zstd_gzip) == "zstd"
+    assert picked(.Some("x-gzip"), all) == "gzip"
+    assert picked(.Some("GZIP;Q=1.0"), all) == "gzip"
+    assert picked(.Some("gzip;level=1; q=0.5, zstd;q=0.4"), all) == "gzip"
+    assert picked(.Some("*, br;q=0"), all) == "zstd"
+    assert picked(.Some("gzip;q=1.000, br;q=0.999"), all) == "gzip"
+}
+
+test "the identity when nothing is acceptable" {
+    let all = [plan.Encoding.Br, plan.Encoding.Gzip]
+    assert picked(.None, all) == "-"
+    let refused = ["", "identity", "br;q=0", "identity;q=0", "br;q=2", "br;q=", "br;q=1.001", "br;q=0.1234", "br;q=.5", "*;q=0", ";,;", "compress, deflate"]
+    for accept in refused { assert picked(.Some(accept), all) == "-" }
+    assert picked(.Some("gzip"), []) == "-"
+}
+
+test "only available codings" {
+    let offered = codings([plan.Encoding.Br, plan.Encoding.Gzip])
+    assert pick_encoding(.Some("br, gzip"), offered, coding_bit(.Gzip)) == .Some(plan.Encoding.Gzip)
+    assert pick_encoding(.Some("br, gzip"), offered, 0) == .None
+}
+
+/// The request fields `lines` evaluated against a representation.
+fn evaluate(lines: [(str, str)], etag: str, modified: Option<i64>) -> Conditional {
+    let f = msg.Fields.new()
+    for line in lines { f.push(line.0, line.1) }
+    conditional(f, etag, modified)
+}
+
+const DATE: str = "Sun, 06 Nov 1994 08:49:37 GMT"
+const DATED: i64 = 784111777
+const A: str = "\"a\""
+const B: str = "\"b\""
+
+test "If-Match compares strongly" {
+    assert evaluate([("If-Match", A)], A, .None) is .Proceed
+    assert evaluate([("If-Match", "\"b\", \"a\"")], A, .None) is .Proceed
+    assert evaluate([("If-Match", "*")], A, .None) is .Proceed
+    assert evaluate([("If-Match", "W/\"a\"")], A, .None) is .PreconditionFailed
+    assert evaluate([("If-Match", A)], "W/\"a\"", .None) is .PreconditionFailed
+    assert evaluate([("If-Match", "\"b\"")], A, .None) is .PreconditionFailed
+    assert evaluate([("If-Match", "a")], A, .None) is .PreconditionFailed
+}
+
+test "If-Unmodified-Since only without If-Match" {
+    assert evaluate([("If-Unmodified-Since", DATE)], A, .Some(DATED)) is .Proceed
+    assert evaluate([("If-Unmodified-Since", DATE)], A, .Some(DATED + 1)) is .PreconditionFailed
+    assert evaluate([("If-Unmodified-Since", DATE)], A, .None) is .Proceed
+    assert evaluate([("If-Match", A), ("If-Unmodified-Since", DATE)], A, .Some(DATED + 1)) is .Proceed
+    assert evaluate([("If-Unmodified-Since", "yesterday")], A, .Some(7)) is .Proceed
+}
+
+test "preconditions in order and over several lines" {
+    assert evaluate([("If-Match", B), ("If-None-Match", A)], A, .None) is .PreconditionFailed
+    assert evaluate([("If-Match", A), ("If-None-Match", A)], A, .None) is .NotModified
+    assert evaluate([("If-Unmodified-Since", DATE), ("If-None-Match", A)], A, .Some(DATED + 1)) is .PreconditionFailed
+    assert evaluate([("If-None-Match", B), ("If-None-Match", A)], A, .None) is .NotModified
+    assert evaluate([("If-Match", B), ("If-Match", A)], A, .None) is .Proceed
+    // A date field of two members is ignored.
+    assert evaluate([("If-Modified-Since", DATE), ("If-Modified-Since", DATE)], A, .Some(DATED)) is .Proceed
+}
+
+test "If-None-Match compares weakly" {
+    assert evaluate([("If-None-Match", A)], A, .None) is .NotModified
+    assert evaluate([("If-None-Match", "W/\"a\"")], A, .None) is .NotModified
+    assert evaluate([("If-None-Match", A)], "W/\"a\"", .None) is .NotModified
+    assert evaluate([("If-None-Match", "\"b\", \"a\"")], A, .None) is .NotModified
+    assert evaluate([("If-None-Match", "\"b\"")], A, .None) is .Proceed
+    assert evaluate([("If-None-Match", "*")], A, .None) is .NotModified
+    assert evaluate([("If-None-Match", "\"a,b\"")], "\"a,b\"", .None) is .NotModified
+    assert evaluate([("If-None-Match", A)], "\"a,b\"", .None) is .Proceed
+    // An unquoted tag is not an entity-tag, and the list ends at a malformed one.
+    assert evaluate([("If-None-Match", "a")], "a", .None) is .Proceed
+    assert evaluate([("If-None-Match", "\"a")], A, .None) is .Proceed
+    assert evaluate([("If-None-Match", "x, \"a\"")], A, .None) is .Proceed
+}
+
+test "If-Modified-Since only without If-None-Match" {
+    assert evaluate([("If-Modified-Since", DATE)], A, .Some(DATED)) is .NotModified
+    assert evaluate([("If-Modified-Since", DATE)], A, .Some(DATED - 77)) is .NotModified
+    assert evaluate([("If-Modified-Since", DATE)], A, .Some(DATED + 1)) is .Proceed
+    assert evaluate([("If-None-Match", "\"b\""), ("If-Modified-Since", DATE)], A, .Some(DATED - 77)) is .Proceed
+    assert evaluate([("If-Modified-Since", DATE)], A, .None) is .Proceed
+    assert evaluate([("If-Modified-Since", "Sunday, 06-Nov-94 08:49:37 GMT")], A, .Some(7)) is .NotModified
+    assert evaluate([], A, .Some(7)) is .Proceed
+}
+
+fn ranged(header: str, len: u64) -> RangeDecision { range(.Some(header), .None, "\"e\"", len) }
+
+fn part(start: u64, end: u64) -> RangeDecision { .Partial { start, end } }
+
+test "single byte ranges" {
+    assert ranged("bytes=0-499", 10000) == part(0, 500)
+    assert ranged("bytes=500-999", 10000) == part(500, 1000)
+    assert ranged("bytes=-500", 10000) == part(9500, 10000)
+    assert ranged("bytes=9500-", 10000) == part(9500, 10000)
+    assert ranged("bytes=0-0", 10000) == part(0, 1)
+    assert ranged("bytes=-1", 10000) == part(9999, 10000)
+    assert ranged("bytes=0-99999", 10000) == part(0, 10000)
+    assert ranged("bytes=-20000", 10000) == part(0, 10000)
+    assert ranged("BYTES=0-1", 10000) == part(0, 2)
+    assert ranged("bytes= 0-1 ,", 10000) == part(0, 2)
+    assert ranged("bytes=0-99999999999999999999999", 10) == part(0, 10)
+    assert ranged("bytes=0-18446744073709551615", 10) == part(0, 10)
+    assert ranged("bytes=-18446744073709551616", 10) == part(0, 10)
+    assert ranged("bytes=0-", std.u64.MAX) == part(0, std.u64.MAX)
+    assert ranged("bytes=5-18446744073709551615", std.u64.MAX) == part(5, std.u64.MAX)
+}
+
+test "unsatisfiable ranges" {
+    for header in ["bytes=10000-", "bytes=10000-10001", "bytes=-0", "bytes=99999999999999999999999-"] {
+        assert ranged(header, 10000) is .NotSatisfiable
+    }
+    assert ranged("bytes=0-", 0) is .NotSatisfiable
+    assert ranged("bytes=-0", 0) is .NotSatisfiable
+}
+
+test "ignored ranges get the whole representation" {
+    let ignored = [
+        "bytes=0-0,-1", "bytes=500-499", "items=0-1", "bytes=a-b", "bytes=-", "bytes=5", "bytes=+1-2",
+        "bytes=", "bytes=,", "bytes", "", "bytes=99999999999999999999999-5", "bytes=1-2-3", "bytes=1 - 2",
+    ]
+    for header in ignored { assert ranged(header, 10000) is .Full }
+    assert ranged("bytes=-5", 0) is .Full
+    assert range(.None, .None, "\"e\"", 10) is .Full
+}
+
+test "If-Range needs the strong ETag" {
+    let bytes: Option<[u8]> = .Some("bytes=0-1")
+    assert range(bytes, .Some("\"e\""), "\"e\"", 10) == part(0, 2)
+    assert range(bytes, .Some("\"f\""), "\"e\"", 10) is .Full
+    assert range(bytes, .Some("W/\"e\""), "\"e\"", 10) is .Full
+    assert range(bytes, .Some("\"e\""), "W/\"e\"", 10) is .Full
+    assert range(bytes, .Some(DATE), "\"e\"", 10) is .Full
+}
+
+test "content types by extension" {
+    let cases = [
+        ("/index.html", "text/html; charset=utf-8"),
+        ("/_app/immutable/entry/app.ABC.JS", "text/javascript; charset=utf-8"),
+        ("/_astro/index.Bx1.css", "text/css; charset=utf-8"),
+        ("/_md/blog.md", "text/markdown; charset=utf-8"),
+        ("/robots.txt", "text/plain; charset=utf-8"),
+        ("/manifest.webmanifest", "application/manifest+json"),
+        ("/fonts/inter.woff2", "font/woff2"),
+        ("/og/post.avif", "image/avif"),
+        ("/favicon.ico", "image/vnd.microsoft.icon"),
+        ("/sitemap.xml", "text/xml; charset=utf-8"),
+        ("/app.wasm", "application/wasm"),
+        ("/README", "application/octet-stream"),
+        ("/dir.d/README", "application/octet-stream"),
+        ("/dir.html/README", "application/octet-stream"),
+        ("/x.averyveryverylongextension", "application/octet-stream"),
+        ("/x.unknown", "application/octet-stream"),
+        ("/x.", "application/octet-stream"),
+        ("", "application/octet-stream"),
+    ]
+    for c in cases { assert content_type(c.0) == c.1 }
+}
+
+/// Field values a client sends are arbitrary: none may trap, and a part lies in its file.
+test "arbitrary field values" (seed: u64) {
+    let alphabet: [u8] = "bytes=0123456789-, \t\"W/*;q.gzipbr\\xz"
+    let rng = std.rand.seeded(seed)
+    let text = std.bytes.Bytes.new()
+    for _ in 0u64..3000 {
+        text.clear()
+        let shape = rng.below(4)
+        if shape == 0 { text.push_str("bytes=") } else if shape == 1 { text.push_str("gzip;q=") } else if shape == 2 { text.push_str("W/\"") }
+        for _ in 0..rng.below(24) {
+            let b = if rng.below(12) == 0 { rng.below(256).to_u8() } else { alphabet[rng.below(alphabet.len())] }
+            text.push_byte(b)
+        }
+        let len = rng.below(40)
+        if range(.Some(text), .None, "\"e\"", len) is .Partial { start, end } { assert start < end && end <= len }
+        let _ = range(.Some("bytes=0-"), .Some(text), "\"e\"", len)
+        let _ = pick_encoding(.Some(text), codings([plan.Encoding.Gzip, plan.Encoding.Br]), 7)
+        if entity_tag(text) is .Some(t) { assert t.start < t.end && t.end <= text.len() }
+        let f = msg.Fields.new()
+        f.push("if-match", text)
+        f.push("if-none-match", text)
+        f.push("if-modified-since", text)
+        let _ = conditional(f, "\"e\"", .Some(5))
+        let _ = content_type(text)
+    }
+}
