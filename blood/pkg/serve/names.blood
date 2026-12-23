@@ -41,15 +41,16 @@ fn read_answers(mut k: Core) needs { sys.Os } {
     while true {
         let a = k.lookups.next() ?? break
         let asked = k.rt.names.answered(a.tag) ?? continue
-        if k.gens[k.rt.cur.to_u64()] is .Some(g) {
+        if k.has_gen(k.rt.cur) {
+            let cur = k.rt.cur.to_u64()
             if a.addrs.len() > 0 {
                 let now = k.rt.now_ms()
-                for i in 0..g.plan.origins.len() {
-                    if g.plan.origins[i].addr is .Some(_) || g.plan.origins[i].port != asked.port || g.plan.origins[i].host != asked.host { continue }
-                    k.rt.pools.remember(g.table.slot(i.to_u16()), a.addrs, now)
+                for i in 0..k.gens[cur][0].plan.origins.len() {
+                    if k.gens[cur][0].plan.origins[i].addr is .Some(_) || k.gens[cur][0].plan.origins[i].port != asked.port || k.gens[cur][0].plan.origins[i].host != asked.host { continue }
+                    k.rt.pools.remember(k.gens[cur][0].table.slot(i.to_u16()), a.addrs, now)
                 }
             }
-            probe_answer(mut k.rt, g, a.tag, a.addrs)
+            probe_answer(mut k.rt, k.gens[cur][0], a.tag, a.addrs)
         }
         k.rt.jobs_answer(a.tag, a.addrs)
     }

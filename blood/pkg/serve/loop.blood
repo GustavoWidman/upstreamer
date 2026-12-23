@@ -131,7 +131,7 @@ fn cut_clients(mut k: Core) needs { sys.Os } {
 fn Core.finish(move k: Core) needs { sys.Os } {
     let Core { rt, gens, lookups } = move k
     sys.Lookups.release(move lookups)
-    Vec.drain_with(move gens) { move g => { match move g { .Some(x) => rt.release_gen(move x), .None => {} } } }
+    Vec.drain_with(move gens) { move one => Vec.drain_with(move one) { move g => rt.release_gen(move g) } }
     rt.end()
 }
 
@@ -175,25 +175,17 @@ fn install(mut k: Core, move from: Generation, reports: std.sync.Channel<FromCor
     let first = k.gens.len() == 0
     let slot: u64 = k.gens.len()
     for i in 0..k.gens.len() {
-        if k.gens[i] is .None { slot = i; break }
+        if k.gens[i].len_linear() == 0 { slot = i; break }
     }
     if slot == k.gens.len() {
-        k.gens.push_linear(.Some(move g))
+        k.gens.push_linear(Vec.new_linear())
         k.rt.gen_jobs.push(0)
-    } else {
-        let empty = std.mem.replace(mut k.gens[slot], .Some(move g))
-        match move empty { .Some(x) => k.rt.release_gen(move x), .None => {} }
     }
+    k.gens[slot].push_linear(move g)
     let old = k.rt.cur
     k.rt.cur = slot.to_u32()
     if !first {
-        match move k.take_gen(old) {
-            .Some(x) => {
-                x.obs.supersede()
-                k.put_gen(old, move x)
-            },
-            .None => {},
-        }
+        if k.has_gen(old) { k.gens[old.to_u64()][0].obs.supersede() }
         // Files an earlier plan cached are looked at again; only immutable ones are kept.
         k.rt.catalog.retain_immutable()
         if k.rt.gen_jobs[old.to_u64()] == 0 { retire(mut k, old) }
@@ -204,8 +196,7 @@ fn install(mut k: Core, move from: Generation, reports: std.sync.Channel<FromCor
 /// Releases a generation no job runs under any more.
 fn retire(mut k: Core, slot: u32) needs { sys.Os } {
     if slot == k.rt.cur || k.rt.gen_jobs[slot.to_u64()] != 0 { return }
-    let old = std.mem.replace(mut k.gens[slot.to_u64()], .None)
-    match move old { .Some(x) => k.rt.release_gen(move x), .None => {} }
+    try { k.rt.release_gen(k.gens[slot.to_u64()].pop_linear()?) } catch { _ => {} }
 }
 
 /// Gives back what a generation holds.
@@ -217,15 +208,10 @@ fn Rt.release_gen(mut r: Rt, move g: Gen) needs { sys.Os } {
     GenTls.release(move tls)
 }
 
-/// Takes a generation out of its slot for a handler that changes it, and puts it back.
-fn Core.take_gen(mut k: Core, slot: u32) -> Option<Gen> {
-    std.mem.replace(mut k.gens[slot.to_u64()], .None)
-}
-
-fn Core.put_gen(mut k: Core, slot: u32, move g: Gen) needs { sys.Os } {
-    let empty = std.mem.replace(mut k.gens[slot.to_u64()], .Some(move g))
-    match move empty { .Some(x) => k.rt.release_gen(move x), .None => {} }
-}
+/// Whether slot `slot` holds a generation, which is then `k.gens[slot][0]`: a handler is lent it
+/// there, beside `k.rt`.
+@inline
+fn Core.has_gen(k: Core, slot: u32) -> bool { k.gens[slot.to_u64()].len_linear() > 0 }
 
 /// Makes the listening sockets match the plan, by key. Answers how many could not be bound.
 fn sync_listeners(mut r: Rt, p: plan.Plan, reports: std.sync.Channel<FromCore>) -> u32 needs { sys.Os } {
@@ -292,9 +278,10 @@ fn accept(mut k: Core, li: u32) needs { sys.Os } {
         }
         let c = Client.new(a.fd, info)
         c.deadline = k.rt.now_ns + ms(k.rt.server.keep_alive)
-        if k.gens[k.rt.cur.to_u64()] is .Some(g) {
-            obs_accepted(mut k.rt, g, l.key)
-            if secure { tls_accept(mut k.rt, g, mut c) }
+        if k.has_gen(k.rt.cur) {
+            let cur = k.rt.cur.to_u64()
+            obs_accepted(mut k.rt, k.gens[cur][0], l.key)
+            if secure { tls_accept(mut k.rt, k.gens[cur][0], mut c) }
         }
         k.rt.settle_client(ci, move c)
         // A listener that defers its accepts hands over a connection with its first bytes.
@@ -380,7 +367,7 @@ fn dispatch(mut k: Core, t: u64, f: u8) needs { sys.Os } {
     } else if kind == KIND_JOB {
         if k.rt.jobs.is_current(i, token_gen(t)) { run_job(mut k, i) }
     } else if kind == KIND_PROBE {
-        if k.gens[k.rt.cur.to_u64()] is .Some(g) { probe_event(mut k.rt, g, t, f) }
+        if k.has_gen(k.rt.cur) { probe_event(mut k.rt, k.gens[k.rt.cur.to_u64()][0], t, f) }
     } else if kind == KIND_UDP {
         h3_event(mut k, t, f)
     }
@@ -451,27 +438,15 @@ fn turn(mut k: Core, inbox: Mailbox, reports: std.sync.Channel<FromCore>, questi
     }
     if k.rt.ticked {
         k.rt.trim()
-        if k.gens[k.rt.cur.to_u64()] is .Some(g) { k.rt.pools.sweep(g.table, k.rt.now_ms(), mut k.rt.closing) }
+        if k.has_gen(k.rt.cur) { k.rt.pools.sweep(k.gens[k.rt.cur.to_u64()][0].table, k.rt.now_ms(), mut k.rt.closing) }
         k.rt.close_listed()
         for i in 0..k.gens.len() {
-            match move k.take_gen(i.to_u32()) {
-                .Some(g) => {
-                    g.obs.tick(k.rt.index, k.rt.now_ns)
-                    k.put_gen(i.to_u32(), move g)
-                },
-                .None => {},
-            }
+            if k.has_gen(i.to_u32()) { k.gens[i][0].obs.tick(k.rt.index, k.rt.now_ns) }
         }
     }
     if k.rt.closed.len() > 0 || k.rt.obs.conns.len() > 0 {
         let cur = k.rt.cur
-        match move k.take_gen(cur) {
-            .Some(g) => {
-                g.obs.connections(mut k.rt.obs.conns, mut k.rt.closed)
-                k.put_gen(cur, move g)
-            },
-            .None => {},
-        }
+        if k.has_gen(cur) { k.gens[cur.to_u64()][0].obs.connections(mut k.rt.obs.conns, mut k.rt.closed) }
     }
     while k.rt.retired.len() > 0 {
         let slot = k.rt.retired.pop() ?? NONE
@@ -508,13 +483,7 @@ fn read_mailbox(mut k: Core, inbox: Mailbox, reports: std.sync.Channel<FromCore>
             },
             .Tickets(keys) => {
                 let cur = k.rt.cur
-                match move k.take_gen(cur) {
-                    .Some(g) => {
-                        g.tls.certs.set_tickets(move keys)
-                        k.put_gen(cur, move g)
-                    },
-                    .None => {},
-                }
+                if k.has_gen(cur) { k.gens[cur.to_u64()][0].tls.certs.set_tickets(move keys) }
             },
             .Drain { deadline_ns } => start_drain(mut k, deadline_ns),
             .Stop => start_drain(mut k, k.rt.now_ns),

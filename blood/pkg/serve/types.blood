@@ -390,7 +390,7 @@ linear struct Gen {
 /// older one stays until its last job ended.
 linear struct Core {
     rt: Rt,
-    gens: Vec<Option<Gen>>,
+    gens: Vec<Vec<Gen>>,
     lookups: sys.Lookups,
 }
 

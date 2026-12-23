@@ -164,7 +164,7 @@ priv fn play(seed: u64, moves: u64, dir: str, filler: str) -> str needs { sys.Os
         else if w.k.rt.names.pending.len() != 0 { "lookups" }
         else { "" }
     let held: u64 = 0
-    for i in 0..w.k.gens.len() { if w.k.gens[i] is .Some(_) { held += 1 } }
+    for i in 0..w.k.gens.len() { if w.k.has_gen(i.to_u32()) { held += 1 } }
     if held != 1 { kept = "$held generations" }
     for i in 0..2u32 { if w.k.rt.pools.in_flight(i) != 0 { kept = "requests in flight" } }
     w.end()

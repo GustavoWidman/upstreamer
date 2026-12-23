@@ -39,7 +39,7 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
     if c.phase is .Handshake {
         // The handshake names the protocol, and so the driver of everything after it.
         let ready = false
-        if k.gens[k.rt.cur.to_u64()] is .Some(g) { ready = tls_handshake(mut k.rt, g, mut c) }
+        if k.has_gen(k.rt.cur) { ready = tls_handshake(mut k.rt, k.gens[k.rt.cur.to_u64()][0], mut c) }
         if c.deadline != 0 && c.deadline <= now { c.s.dead = true }
         if ready || c.s.dead { obs_handshake(mut k.rt, c.info.listener, !c.s.dead) }
         if !ready || c.s.dead {
@@ -88,15 +88,12 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
         if c.phase is .Head | .Busy | .Tunnel {
             let ji = c.job
             let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => { c.s.dead = true; break } }
-            match move k.take_gen(j.gen) {
-                .Some(g) => {
-                    if c.phase is .Head { h1_head(mut k.rt, mut g, mut c, mut j) }
-                    if !(c.phase is .Head) && !j.done { h1_pump(mut k.rt, mut g, mut c, mut j) }
-                    if j.done || c.s.dead { job_ended(mut k.rt, mut g, mut j) }
-                    k.put_gen(j.gen, move g)
-                },
-                .None => { c.s.dead = true },
-            }
+            if k.has_gen(j.gen) {
+                let at = j.gen.to_u64()
+                if c.phase is .Head { h1_head(mut k.rt, mut k.gens[at][0], mut c, mut j) }
+                if !(c.phase is .Head) && !j.done { h1_pump(mut k.rt, mut k.gens[at][0], mut c, mut j) }
+                if j.done || c.s.dead { job_ended(mut k.rt, mut k.gens[at][0], mut j) }
+            } else { c.s.dead = true }
             if j.done || c.s.dead {
                 h1_end(mut k.rt, mut c, mut j)
                 k.rt.free_job(ji, move j)
@@ -123,12 +120,9 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
         let ji = c.job
         match k.rt.jobs.take(ji) {
             .Some(j) => {
-                match move k.take_gen(j.gen) {
-                    .Some(g) => {
-                        job_ended(mut k.rt, mut g, mut j)
-                        k.put_gen(j.gen, move g)
-                    },
-                    .None => {},
+                if k.has_gen(j.gen) {
+                    let at = j.gen.to_u64()
+                    job_ended(mut k.rt, mut k.gens[at][0], mut j)
                 }
                 c.job = NONE
                 k.rt.free_job(ji, move j)

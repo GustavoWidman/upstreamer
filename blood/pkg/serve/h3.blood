@@ -392,7 +392,7 @@ fn h3_event(mut k: Core, t: u64, f: u8) needs { sys.Os } {
     while true {
         let got: u64 = 0
         if k.rt.h3.socks[si].can_read {
-            if k.gens[k.rt.cur.to_u64()] is .Some(g) { got = h3_receive(mut k.rt, g, si) }
+            if k.has_gen(k.rt.cur) { got = h3_receive(mut k.rt, k.gens[k.rt.cur.to_u64()][0], si) }
         }
         h3_serve(mut k, si)
         let sent = k.rt.h3.socks[si].send(now)
@@ -463,8 +463,9 @@ fn h3_mail(mut k: Core) needs { sys.Os } {
     if !k.rt.h3.steered { return }
     let mail = std.mem.take(mut k.rt.h3.mail)
     mail.clear()
-    if k.gens[k.rt.cur.to_u64()] is .Some(g) {
-        if g.tls.steer is .Some(s) { s.take(k.rt.index, mut mail) }
+    if k.has_gen(k.rt.cur) {
+        let cur = k.rt.cur.to_u64()
+        if k.gens[cur][0].tls.steer is .Some(s) { s.take(k.rt.index, mut mail) }
         let now = k.rt.now_ns
         let at: u64 = 0
         while at + PASS_HEAD <= mail.len() {
@@ -477,7 +478,7 @@ fn h3_mail(mut k: Core) needs { sys.Os } {
             if len > mail.len() - at { break }
             for si in 0..k.rt.h3.socks.len() {
                 if k.rt.h3.socks[si].udp.len() == 0 || k.rt.h3.socks[si].local != listener { continue }
-                k.rt.h3.socks[si].q[0].receive(now, from, to, ecn, mut mail.slice_mut(at, at + len), g.tls.certs.tls)
+                k.rt.h3.socks[si].q[0].receive(now, from, to, ecn, mut mail.slice_mut(at, at + len), k.gens[cur][0].tls.certs.tls)
                 h3_queue(mut k.rt, si)
                 break
             }
@@ -533,7 +534,7 @@ fn h3_connected(mut k: Core, si: u64, conn: quic.Handle) needs { sys.Os } {
     let at = conn.index.to_u64()
     while k.rt.h3.socks[si].clients.len() <= at { k.rt.h3.socks[si].clients.push(NONE) }
     k.rt.h3.socks[si].clients[at] = ci
-    if k.gens[k.rt.cur.to_u64()] is .Some(g) { obs_accepted(mut k.rt, g, key) }
+    if k.has_gen(k.rt.cur) { obs_accepted(mut k.rt, k.gens[k.rt.cur.to_u64()][0], key) }
     h3_turn(mut k, ci, mut c)
     k.rt.settle_client(ci, move c)
 }
@@ -767,37 +768,31 @@ fn h3_request(mut k: Core, ci: u32, mut c: Client, stream: u64, end: bool, lengt
     c.h3.streams.add(stream, ji)
     c.served = true
     c.h3.quiet_at = 0
-    match move k.take_gen(j.gen) {
-        .Some(g) => {
-            match refused {
-                // Refused before it could be routed: no site, so no site headers.
-                .Some(status) => {
-                    bare(mut j, status)
-                    respond(mut k.rt, mut g, mut c, mut j)
-                },
-                .None => handle(mut k.rt, mut g, mut c, mut j),
-            }
-            if j.done { job_ended(mut k.rt, mut g, mut j) }
-            k.put_gen(j.gen, move g)
-        },
-        .None => { j.done = true },
-    }
+    if k.has_gen(j.gen) {
+        let at = j.gen.to_u64()
+        match refused {
+            // Refused before it could be routed: no site, so no site headers.
+            .Some(status) => {
+                bare(mut j, status)
+                respond(mut k.rt, mut k.gens[at][0], mut c, mut j)
+            },
+            .None => handle(mut k.rt, mut k.gens[at][0], mut c, mut j),
+        }
+        if j.done { job_ended(mut k.rt, mut k.gens[at][0], mut j) }
+    } else { j.done = true }
     h3_keep(mut k.rt, mut c, ji, move j)
 }
 
 /// Moves job `ji` on: its proxying, or what is left of its local body.
 fn h3_job(mut k: Core, mut c: Client, ji: u32) needs { sys.Os } {
     let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => return }
-    match move k.take_gen(j.gen) {
-        .Some(g) => {
-            if !proxy_run(mut k.rt, mut g, mut c, mut j) && !j.done && j.head_sent {
-                stream_body(mut k.rt, mut c.h3.e[0], mut j)
-            }
-            if j.done { job_ended(mut k.rt, mut g, mut j) }
-            k.put_gen(j.gen, move g)
-        },
-        .None => { j.done = true },
-    }
+    if k.has_gen(j.gen) {
+        let at = j.gen.to_u64()
+        if !proxy_run(mut k.rt, mut k.gens[at][0], mut c, mut j) && !j.done && j.head_sent {
+            stream_body(mut k.rt, mut c.h3.e[0], mut j)
+        }
+        if j.done { job_ended(mut k.rt, mut k.gens[at][0], mut j) }
+    } else { j.done = true }
     h3_keep(mut k.rt, mut c, ji, move j)
 }
 
@@ -818,12 +813,9 @@ fn h3_keep(mut r: Rt, mut c: Client, ji: u32, move j: Job) needs { sys.Os } {
 /// Ends a job whose stream is over: what it holds of an origin is closed, never pooled.
 fn h3_end(mut k: Core, ji: u32) needs { sys.Os } {
     let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => return }
-    match move k.take_gen(j.gen) {
-        .Some(g) => {
-            job_ended(mut k.rt, mut g, mut j)
-            k.put_gen(j.gen, move g)
-        },
-        .None => {},
+    if k.has_gen(j.gen) {
+        let at = j.gen.to_u64()
+        job_ended(mut k.rt, mut k.gens[at][0], mut j)
     }
     k.rt.free_job(ji, move j)
 }

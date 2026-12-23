@@ -271,37 +271,31 @@ fn h2_request(mut k: Core, ci: u32, mut c: Client, stream: u64, end: bool, lengt
     c.h2.streams.add(stream, ji)
     c.served = true
     c.h2.quiet_at = 0
-    match move k.take_gen(j.gen) {
-        .Some(g) => {
-            match refused {
-                // Refused before it could be routed: no site, so no site headers.
-                .Some(status) => {
-                    bare(mut j, status)
-                    respond(mut k.rt, mut g, mut c, mut j)
-                },
-                .None => handle(mut k.rt, mut g, mut c, mut j),
-            }
-            if j.done { job_ended(mut k.rt, mut g, mut j) }
-            k.put_gen(j.gen, move g)
-        },
-        .None => { j.done = true },
-    }
+    if k.has_gen(j.gen) {
+        let at = j.gen.to_u64()
+        match refused {
+            // Refused before it could be routed: no site, so no site headers.
+            .Some(status) => {
+                bare(mut j, status)
+                respond(mut k.rt, mut k.gens[at][0], mut c, mut j)
+            },
+            .None => handle(mut k.rt, mut k.gens[at][0], mut c, mut j),
+        }
+        if j.done { job_ended(mut k.rt, mut k.gens[at][0], mut j) }
+    } else { j.done = true }
     h2_keep(mut k.rt, mut c, ji, move j)
 }
 
 /// Moves job `ji` on: its proxying, or what is left of its local body.
 fn h2_job(mut k: Core, mut c: Client, ji: u32) needs { sys.Os } {
     let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => return }
-    match move k.take_gen(j.gen) {
-        .Some(g) => {
-            if !proxy_run(mut k.rt, mut g, mut c, mut j) && !j.done && j.head_sent {
-                stream_body(mut k.rt, mut c.h2.e[0], mut j)
-            }
-            if j.done { job_ended(mut k.rt, mut g, mut j) }
-            k.put_gen(j.gen, move g)
-        },
-        .None => { j.done = true },
-    }
+    if k.has_gen(j.gen) {
+        let at = j.gen.to_u64()
+        if !proxy_run(mut k.rt, mut k.gens[at][0], mut c, mut j) && !j.done && j.head_sent {
+            stream_body(mut k.rt, mut c.h2.e[0], mut j)
+        }
+        if j.done { job_ended(mut k.rt, mut k.gens[at][0], mut j) }
+    } else { j.done = true }
     h2_keep(mut k.rt, mut c, ji, move j)
 }
 
@@ -322,12 +316,9 @@ fn h2_keep(mut r: Rt, mut c: Client, ji: u32, move j: Job) needs { sys.Os } {
 /// Ends a job whose stream is over: what it holds of an origin is closed, never pooled.
 fn h2_end(mut k: Core, ji: u32) needs { sys.Os } {
     let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => return }
-    match move k.take_gen(j.gen) {
-        .Some(g) => {
-            job_ended(mut k.rt, mut g, mut j)
-            k.put_gen(j.gen, move g)
-        },
-        .None => {},
+    if k.has_gen(j.gen) {
+        let at = j.gen.to_u64()
+        job_ended(mut k.rt, mut k.gens[at][0], mut j)
     }
     k.rt.free_job(ji, move j)
 }

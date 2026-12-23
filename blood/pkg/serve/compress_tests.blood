@@ -338,18 +338,15 @@ priv fn World.on_stream(mut w: World, mut e: Window, request: str) -> u32 needs 
     let ji = w.k.rt.open_job(0, info)
     let j = match w.k.rt.jobs.take(ji) { .Some(j) => j, .None => return NONE }
     let _ = try h1.parse_request(std.bytes.of_str(request), h1.Limits { max_head_bytes: 65536, max_header_fields: 100 }, mut j.x.req)
-    match move w.k.take_gen(j.gen) {
-        .Some(g) => {
-            j.x.site = .Some(0)
-            let outcome = route_run(g.plan, 0, mut j.x, mut w.k.rt.fx, mut w.k.rt.catalog, g.limits, w.k.rt.now_ns)
-            if outcome is .Files { step, root } && route.step_at(g.plan, step) is .Some(s) {
-                if s.action is .Answer { terminal: .Files(f), .. } { let _ = answer_files(mut w.k.rt, mut j, f, root) }
-            }
-            finalize(mut w.k.rt, g.plan.sites[0], mut j)
-            stream_respond(mut w.k.rt, mut e, mut j)
-            w.k.put_gen(j.gen, move g)
-        },
-        .None => {},
+    if w.k.has_gen(j.gen) {
+        let at = j.gen.to_u64()
+        j.x.site = .Some(0)
+        let outcome = route_run(w.k.gens[at][0].plan, 0, mut j.x, mut w.k.rt.fx, mut w.k.rt.catalog, w.k.gens[at][0].limits, w.k.rt.now_ns)
+        if outcome is .Files { step, root } && route.step_at(w.k.gens[at][0].plan, step) is .Some(s) {
+            if s.action is .Answer { terminal: .Files(f), .. } { let _ = answer_files(mut w.k.rt, mut j, f, root) }
+        }
+        finalize(mut w.k.rt, w.k.gens[at][0].plan.sites[0], mut j)
+        stream_respond(mut w.k.rt, mut e, mut j)
     }
     w.k.rt.jobs.put(ji, move j)
     ji
