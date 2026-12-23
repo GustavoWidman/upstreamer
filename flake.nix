@@ -10,6 +10,12 @@
     crane.url = "github:ipetkov/crane";
     flake-parts.url = "github:hercules-ci/flake-parts";
     devshell.url = "github:numtide/devshell";
+    # The toolchain of Epitaph's targets and the crate for its queues. A release and no branch, as
+    # Cargo.toml names its commit too: both move together, by hand.
+    epitaph = {
+      url = "github:GustavoWidman/epitaph-os/v0.249.0";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     # The benchmark's load generators and competing proxies, held at the revision the stored
     # competitor medians were measured with; moving it means refreshing those medians.
     nixpkgs-bench.url = "github:nixos/nixpkgs/6368eda62c9775c38ef7f714b2555a741c20c72d";

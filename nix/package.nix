@@ -1,7 +1,18 @@
-{ crane, fenix, ... }:
+{
+  crane,
+  epitaph,
+  fenix,
+  ...
+}:
 {
   perSystem =
-    { pkgs, lib, ... }:
+    {
+      pkgs,
+      lib,
+      self',
+      system,
+      ...
+    }:
     let
       toolchain = import ./toolchain.nix { inherit fenix pkgs; };
       craneLib = (crane.mkLib pkgs).overrideToolchain toolchain;
@@ -32,6 +43,22 @@
           );
         };
         strictDeps = true;
+        cargoVendorDir = vendor;
+      };
+
+      # The crates of the lockfile, one directory for every build. The epitaph crate, which only
+      # Epitaph's targets compile, is taken from the flake input: a build fetches the input and
+      # never the repository again, and the crate is of the commit its toolchain is of.
+      vendor = craneLib.vendorCargoDeps {
+        inherit (args) src;
+        overrideVendorGitCheckout =
+          crates: checkout:
+          if lib.any (crate: crate.name == "epitaph") crates then
+            assert lib.assertMsg (lib.all (crate: lib.hasSuffix "#${epitaph.rev}" crate.source) crates)
+              "Cargo.lock takes the epitaph crate from another commit than flake.lock (${epitaph.rev})";
+            checkout.overrideAttrs { src = epitaph; }
+          else
+            checkout;
       };
 
       # The dependency build sees upstreamer itself at version 0.0.0: the manifest loses its
@@ -77,7 +104,6 @@
               cleanCargoTomlFilter =
                 path: lib.concatStringsSep "." path != "package.version" && craneLib.filters.cargoTomlDefault path;
             };
-            cargoVendorDir = craneLib.vendorCargoDeps { inherit (args) src; };
           }
         );
 
@@ -133,6 +159,16 @@
       };
       kubernetes = variant kubernetesArgs;
 
+      # The build for hosts that run the Epitaph kernel: its target, compiled by its toolchain,
+      # with the connections on the kernel's queues (src/net/queue.rs). Its standard library
+      # has no profiler runtime, so the build cannot be instrumented, and the Linux build's
+      # counters name other symbols and hold none for the queues: it is not profile-guided.
+      # Everything else is the release profile.
+      epitaphArgs = {
+        CARGO_BUILD_TARGET = "${pkgs.stdenv.hostPlatform.parsed.cpu.name}-unknown-epitaph";
+        preConfigure = epitaph.devShells.${system}.epitaph.shellHook;
+      };
+
       # The same programs built plainly: the release profile without profile guidance or
       # link-time optimisation, one parallel compile where a guided build is an instrumented build,
       # a training run and an optimised build linked as one unit. The NixOS VM tests, the kind
@@ -144,6 +180,9 @@
       plain = {
         upstreamer = packageWith plainArgs null;
         kubernetes = packageWith (plainArgs // kubernetesArgs) null;
+      }
+      // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        epitaph = packageWith (plainArgs // epitaphArgs) null;
       };
 
       # Tests and lints check the code, not the optimiser: in the dev profile, with line tables
@@ -157,6 +196,7 @@
         };
       devDeps = depsWith (dev { }) null;
       devDepsKubernetes = depsWith (dev kubernetesArgs) null;
+      devDepsEpitaph = depsWith (dev epitaphArgs) null;
 
       # What the tests drive besides the proxy: Caddy for the differential suite, h2load, curl
       # over HTTP/3, pebble, promtool, h2spec, h3spec, and httpx over Python's h2. A test whose
@@ -219,6 +259,7 @@
         default = upstreamer;
       }
       // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        epitaph = packageWith epitaphArgs null;
         # The `kubernetes` variant, built plainly, as a container image: tests/kubernetes runs it
         # as a pod.
         kubernetes-image = pkgs.dockerTools.buildLayeredImage {
@@ -295,6 +336,30 @@
           }
         );
         upstreamer-fmt = craneLib.cargoFmt { inherit (args) src; };
+      }
+      // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+        inherit (self'.packages) epitaph;
+        # The tests of the Epitaph build on this machine's kernel: on Linux, which has no queues,
+        # it serves with epoll. The targets are named because Cargo would run rustdoc's tests
+        # too, of which there are none: rustdoc does not know Epitaph's targets.
+        upstreamer-test-epitaph = craneLib.cargoTest (
+          args
+          // dev epitaphArgs
+          // {
+            cargoArtifacts = devDepsEpitaph;
+            doInstallCargoArtifacts = false;
+            cargoTestExtraArgs = "--lib --bins --tests";
+          }
+        );
+        upstreamer-clippy-epitaph = craneLib.cargoClippy (
+          args
+          // dev epitaphArgs
+          // {
+            cargoArtifacts = devDepsEpitaph;
+            doInstallCargoArtifacts = false;
+            cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+          }
+        );
       };
 
       # plain, and what each CI job builds that no public cache holds: the toolchain, the
@@ -312,7 +377,6 @@
         };
         ci =
           let
-            vendor = craneLib.vendorCargoDeps { inherit (args) src; };
             plainDeps = depsWith plainArgs null;
             # pgo.nix's h2load and the origin it trains against.
             inherit (profileOf { }) h2load origin;
@@ -355,6 +419,13 @@
               h2load
               origin
               (pkgs.callPackage ./bench-client.nix { })
+            ];
+            # Epitaph's compiler and standard library, and what they built. A text file with the
+            # variables that name them keeps them in the entry.
+            epitaph = [
+              (pkgs.writeText "epitaph-toolchain" epitaphArgs.preConfigure)
+              devDepsEpitaph
+              (depsWith epitaphArgs null)
             ];
             kind = [ (depsWith (plainArgs // kubernetesArgs) null) ];
             unguided = [ (depsWith { } null) ];
