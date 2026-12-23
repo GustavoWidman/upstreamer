@@ -1,0 +1,8 @@
+/// One request and what routing, the handlers and the accounting know about it.
+Package {
+    name: "exchange"
+    deps: [
+        Dep { name: "msg" }
+        Dep { name: "plan" }
+    ]
+}

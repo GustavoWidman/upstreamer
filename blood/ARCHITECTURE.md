@@ -1,0 +1,218 @@
+# Architecture of the Blood implementation
+
+This directory holds upstreamer written in [Blood](https://blood-lang.org). It reads the same
+config, takes the same command line and answers requests the same way as the Rust program in
+`../src`, and the black-box tests in `../tests` judge both. `../docs/config.md` is the
+specification of its behaviour.
+
+Out of scope: certificates issued in process (`tls.acme`), Kubernetes discovery, and replacing
+the running program without a restart. `check` names the first two as unsupported.
+
+## Shape
+
+One thread per CPU. Each core has its own `SO_REUSEPORT` sockets, event loop, connections,
+upstream pools, file catalog and plan. Cores share only tables of atomics: rate-limit buckets,
+origin health and metric counters. The control loop is a thread of the same group; it compiles
+plans, loads certificates and sends each core a generation it owns.
+
+Blood has no `async`, and a struct cannot hold a borrow. Two rules follow, and they hold
+everywhere:
+
+- Protocol code is sans-IO. An engine takes bytes and gives bytes and events, and never touches
+  a socket or a clock. The core moves bytes between engines and sockets.
+- Data refers to data by span or index. A head owns one buffer and spans into it; expansions
+  live in the exchange's arena; connections, exchanges and upstream connections live in slabs
+  and name each other by index and generation.
+
+## Packages
+
+| package | owns |
+|---|---|
+| `pkg/msg` | request and response heads, fields, clean paths, statuses, HTTP dates |
+| `pkg/plan` | the compiled plan's types, the compiler from a config, the host index, template parsing, the summary of `check` |
+| `pkg/config` | JSON and TOML with positions, the strict schema, conversion between both |
+| `pkg/exchange` | one request's state from its head to its accounting |
+| `pkg/route` | matchers, template expansion, the step interpreter, trusted proxies, request keys |
+| `pkg/limit` | rate-limit tables shared by the cores |
+| `pkg/upstream` | picking an origin, Maglev tables, health cells, passive and active checks |
+| `pkg/files` | the file catalog, conditionals, ranges, content types, precompressed files |
+| `pkg/encode` | streaming br, zstd and gzip, and when to use them |
+| `pkg/observe` | metric counters and their exposition, access log lines and writers |
+| `pkg/h1` | HTTP/1.1 heads, framing and serialisation |
+| `pkg/huffman`, `pkg/h2` | the Huffman code of HPACK and QPACK; the HTTP/2 connection engine |
+| `pkg/tls13` | the TLS 1.3 handshake as messages, without records: server and client, resumption |
+| `pkg/secure` | certificates and their selection, TLS records over TCP |
+| `pkg/quic` | the QUIC v1 transport of a server |
+| `pkg/h3` | HTTP/3 and QPACK on QUIC streams |
+| `pkg/sys` | the operating system: sockets, polling, signals, files, clocks |
+| `pkg/serve` | the core: event loop, connection drivers, pipeline, proxying, relays |
+| `upstreamer` | command line, control loop, reload, notifications |
+
+A package's `caps` is `[]` unless it is `sys`, `serve`, `upstreamer`, or names the reason it
+needs more.
+
+## Seams
+
+The types of `msg`, `plan` and `exchange` are fixed in their `types.blood` and
+`exchange.blood`. The functions the packages call on each other are these. `needs { sys.Os }`
+marks the ones that make system calls; nothing else does.
+
+### msg
+
+```
+msg.Status.text(code: u16) -> str                       msg.Method.from_bytes(d: [u8]) -> Method
+msg.Known.from_lowercase(d: [u8]) -> Known              msg.HeaderName.parse(name: str) -> Option<HeaderName>
+msg.Known.hop_by_hop(k) / framing(k) -> bool
+
+RequestHead.new() / clear(mut h)
+RequestHead.set_line(mut h, method: [u8], target: [u8], version) fails { msg.BadPath }
+RequestHead.push_field(mut h, name: [u8], value: [u8])
+RequestHead.set_host(mut h, authority: [u8])
+RequestHead.path(h) / host(h) / raw_target(h) / method_bytes(h) -> [u8]      query(h) -> Option<[u8]>
+RequestHead.rewrite_parts(mut h, path: [u8], query: Option<[u8]>) fails { msg.BadPath }
+RequestHead.strip_prefix(mut h, prefix: [u8]) -> bool
+RequestHead.write_upstream_target(h, mut out: Bytes)
+
+Fields.get(f, tag: Known) -> Option<[u8]>               Fields.values: visit each live value
+Fields.set / append / remove by HeaderName, set_known / append_known / remove_known by tag
+Fields.has_token(f, tag, token: [u8]) -> bool           Fields.drop_connection_named(mut f)
+ResponseHead.new(status) / clear(mut h, status)
+
+msg.date.write(unix_s: i64, mut out: Bytes)             msg.date.parse(d: [u8]) -> Option<i64>
+```
+
+### route
+
+```
+route.run(p: plan.Plan, site: u16, mut x: Exchange, mut fx: route.Effects) -> route.Outcome needs { sys.Os }
+route.run_error(p, site, mut x, mut fx) -> Option<route.Outcome> needs { sys.Os }
+route.expand(t: plan.Template, mut x: Exchange) -> msg.Span          into x.arena
+route.key_hash(k: plan.KeyPlan, mut x: Exchange, seed) -> Option<u64>
+route.client_address(trust: plan.TrustPlan, mut x: Exchange)         sets x.client and x.trusted_peer
+
+struct Effects { now_s: i64, now_ns: u64, catalog: files.Catalog, scratch for regexes }
+enum Outcome {
+    Proxy { step: route.StepRef }, Files { step: route.StepRef },
+    Respond { status: u16, body: msg.Span }, Redirect { status: u16, to: msg.Span },
+    Error(u16), Metrics, NotFound,
+}
+```
+
+A `StepRef` names a terminal inside the plan by indices, and `plan.Plan.proxy_at(ref)` and
+`files_at(ref)` give the step back as a view, since an outcome cannot hold one.
+
+`limit` steps call `limit.Tables.admit(t: limit.Tables, l: plan.LimitPlan, hash: u64, now_ns: u64) -> Option<u32>`,
+which answers the seconds to wait when the request is refused.
+
+### files
+
+```
+files.Catalog.probe(mut c, root: [u8], rel: [u8], now_ns) -> bool needs { sys.Os }
+files.serve(mut c, f: plan.FilesPlan, mut x: Exchange, root: msg.Span, now_ns, mut head: msg.ResponseHead)
+    -> files.Served needs { sys.Os }
+
+enum Served { Status(u16), Empty, Bytes { entry: u32, start: u64, end: u64 }, File { fd: i32, start: u64, end: u64 } }
+```
+
+### encode
+
+```
+encode.decide(set: plan.Encodings, req: msg.RequestHead, mut head: msg.ResponseHead, len: Option<u64>, mut x) -> Option<plan.Encoding>
+encode.Stream.open(e: plan.Encoding, len: Option<u64>) -> Stream
+encode.Stream.push(mut s, d: [u8], mut out: Bytes)     encode.Stream.flush(mut s, mut out)     encode.Stream.finish(mut s, mut out)
+```
+
+### h1
+
+```
+h1.parse_request(d: [u8], limits: h1.Limits, mut head: msg.RequestHead) -> h1.Parsed fails { h1.Bad }
+h1.parse_response(d: [u8], limits, method: msg.Method, mut head: msg.ResponseHead) -> h1.Parsed fails { h1.Bad }
+    Parsed: Incomplete, or Head { len, framing: h1.Framing, keep_alive, expect_continue, upgrade }
+enum Framing { None, Length(u64), Chunked, Close }
+h1.BodyReader: push bytes in, get the spans of data in them, know when the body ended; strict chunk syntax
+h1.write_response / h1.write_request / h1.write_chunk_head / h1.LAST_CHUNK
+```
+
+### h2, h3
+
+Both engines have the same face, so one driver shape serves them:
+
+```
+Engine.receive(mut e, d: [u8], now_ms) fails { Fatal }          bytes from the client
+Engine.next_event(mut e) -> Option<Event>
+    Request { stream, end }      its head moves out with Engine.take_head(mut e, stream, mut head: msg.RequestHead)
+    Body { stream, end }         its bytes come with Engine.read_body(mut e, stream, mut out: Bytes, max) -> u64
+    Reset { stream }             the client gave up
+    Room { stream }              the stream may be written to again
+Engine.send_head(mut e, stream, head: msg.ResponseHead, end: bool)
+Engine.room(e, stream) -> u64                                    body bytes the stream takes now
+Engine.send_body(mut e, stream, d: [u8], end: bool)
+Engine.reset(mut e, stream, code)     Engine.go_away(mut e)     Engine.is_idle(e) -> bool
+Engine.output(mut e) -> mut Bytes                                h2 only: bytes for the socket
+```
+
+### tls13 and secure
+
+```
+tls13.Server.new(...) / feed(mut h, level, d: [u8], certs) fails { tls13.Alert } / take(mut h, level, mut out)
+tls13.Client: the same, for origins
+    secrets per level, ALPN, SNI, the peer's transport parameters, resumption by ticket
+secure.Certs: identities by name, chosen by SNI; loading files, self-signed fallbacks, ticket keys
+secure.Session: one TLS connection over TCP, either side
+    feed(mut s, mut rx: Bytes, mut plain: Bytes, mut tx: Bytes) fails { ... }   records in; plaintext and answers out
+    seal(mut s, d: [u8], mut tx: Bytes)     close(mut s, mut tx)     is_ready / alpn / server_name
+```
+
+### quic
+
+```
+quic.Endpoint.new(cfg) ; receive(mut e, now_ns, from, to, ecn, d: mut [u8], certs) ; transmit(mut e, now_ns, mut out: Bytes) -> Option<Transmit>
+deadline(e) -> Option<u64> ; expire(mut e, now_ns) ; next_event(mut e) -> Option<Event>
+    Connected / Readable { conn, stream } / Writable { conn, stream } / Stopped / Reset / Closed
+read(mut e, conn, stream, mut out: Bytes, max) -> Read { n, end } ; write(mut e, conn, stream, d) -> u64
+finish / reset / stop / open_uni / close
+```
+
+### upstream
+
+```
+upstream.Table.pick(mut t, pool: u16, tried: upstream.Tried, hash: Option<u64>, now_s: u32) -> upstream.Pick
+    Pick: Origin(u16), or None { retry_after }
+upstream.Table.began / ended / succeeded / failed (mut t, origin: u16, ...)
+upstream.Health: one cell of atomics per origin, shared by the cores, kept across reloads by origin identity
+```
+
+### observe
+
+```
+observe.Local: a core's counters of one generation; publish(mut l, hub) adds them to the shared ones
+observe.render(hub, mut out: Bytes)
+observe.start(mut l, o: plan.Observe, mut x: Exchange, now_ns) -> Started
+observe.finish(mut l, s: Started, x: Exchange, status: u16, bytes: u64, now_ns)
+observe.Log: buffered lines per file; flush(mut l) needs { sys.Os }
+```
+
+## The core
+
+`serve.Core` owns every slab. An event handler takes the boxes it works on out of their slabs
+(`Vec.replace` with `.None`), passes them down by `mut`, and puts them back when it returns. So
+a function's arguments say exactly what it can touch, and nothing calls back into a connection
+that is being handled: work for another connection goes on the core's ready queue, which the
+loop drains before it polls again.
+
+- `Client`: a socket, its transport (cleartext or `secure.Session`), its protocol (HTTP/1.1
+  state, an `h2.Engine`, or a tunnel), bytes read and not used, bytes made and not sent.
+- `Job`: an `exchange.Exchange`, where its response comes from (nothing, bytes, a file, an
+  upstream connection), its compressor, its deadlines and its accounting. HTTP/1.1 has one at a
+  time, HTTP/2 and HTTP/3 one per stream.
+- `Up`: a socket to an origin, its transport, the parser of its response, and the job it serves.
+
+Backpressure is a rule at both ends: a source is read only while the sink has room (a bounded
+output buffer for HTTP/1.1, flow control windows for HTTP/2 and HTTP/3), and a sink that gets
+room again puts its job on the ready queue. No body is ever held whole.
+
+Timers are one wheel of connection and job deadlines, checked once per turn of the loop. The
+clock is read once per turn.
+
+A generation is owned by its core and counted by the jobs that use it. A job finishes under the
+generation it started with; the next request of a connection takes the current one.

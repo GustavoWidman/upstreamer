@@ -1,0 +1,8 @@
+/// The compiled plan the cores execute, and the compiler from a config to it.
+Package {
+    name: "plan"
+    deps: [
+        Dep { name: "msg" }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

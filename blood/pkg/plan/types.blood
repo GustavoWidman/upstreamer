@@ -1,0 +1,405 @@
+namespace plan
+
+// Everything a config names by string is an index in the plan: vars, regexes, origins, pools and
+// sites. Includes are spliced and templates parsed, so routing hashes no name and sees no config
+// type. What the config does not name is absent, so the request path never tests for it.
+//
+// The control thread compiles a plan and gives every core a clone, which the core alone owns.
+// Durations are in milliseconds unless a name says otherwise.
+
+/// Index of "no such thing" in the fields that hold an id without an `Option`.
+pub const NONE: u16 = 0xffff
+
+pub struct Plan {
+    /// Grows by one with every load of the process.
+    generation: u64,
+    workers: Option<u16>,
+    listeners: Vec<ListenerSpec>,
+    /// `sites[..user_sites]` are the config's, in order; the rest answer the redirect to HTTPS.
+    sites: Vec<SitePlan>,
+    user_sites: u16,
+    /// Origins by identity (`OriginSpec.same`).
+    origins: Vec<OriginSpec>,
+    /// Every distinct target with more than one bare origin, by value.
+    pools: Vec<PoolPlan>,
+    limits: Vec<LimitSpec>,
+    /// Labels of the request series. Slot 0 is ("", "").
+    routes: Vec<RouteLabel>,
+    /// Some site has a `metrics` step.
+    metrics: bool,
+    trust: Option<TrustPlan>,
+    regexes: Vec<regex.Matcher>,
+    var_names: Vec<str>,
+    certs: Vec<CertSource>,
+    /// Access log files, each path once however many sites write to it.
+    access_logs: Vec<str>,
+    server: ServerParams,
+}
+
+@derive(Copy, Eq)
+pub struct ServerParams {
+    header_timeout: u64 = 10_000,
+    keep_alive: u64 = 75_000,
+    shutdown: u64 = 10_000,
+    max_head_bytes: u32 = 32768,
+    max_header_fields: u16 = 100,
+    max_streams: u32 = 128,
+}
+
+@derive(Copy, Eq)
+pub enum ListenerKind {
+    /// Cleartext TCP: plain sites and the redirect to HTTPS.
+    Http,
+    /// TLS over TCP, ALPN h2 and http/1.1.
+    Https,
+    /// QUIC on UDP, ALPN h3.
+    Quic,
+}
+
+/// Identity of a listening socket: the address as bound and its kind.
+@derive(Copy, Eq)
+pub struct ListenerKey { addr: std.sys.SocketAddr, kind: ListenerKind }
+
+pub struct ListenerSpec { key: ListenerKey, hosts: HostIndex }
+
+/// Host to site. The request's host is lowercase without port or trailing dot.
+pub struct HostIndex {
+    /// Sorted by name.
+    exact: Vec<HostEntry>,
+    /// `.suffix` with its leading dot, one label deep.
+    suffixes: Vec<HostEntry>,
+    any: Option<u16>,
+}
+
+pub struct HostEntry { name: str, site: u16 }
+
+pub struct CertSource {
+    cert: str,
+    key: str,
+    /// Exact names or `*.suffix`, selected by SNI.
+    names: Vec<str>,
+}
+
+pub struct SitePlan {
+    name: str,
+    /// Applied to every response first.
+    headers: Vec<HeaderOp>,
+    routes: Block,
+    errors: Vec<ErrorRoute>,
+    /// One `h3=":<port>"; ma=86400` per port of the site's TLS addresses.
+    alt_svc: Vec<AltSvc>,
+    hsts: Option<str>,
+    /// Present exactly when the site logs or the plan collects metrics.
+    observe: Option<Observe>,
+}
+
+pub struct AltSvc { port: u16, value: str }
+
+@derive(Copy, Eq)
+pub struct Observe {
+    /// Index into `Plan.access_logs`.
+    log: Option<u16>,
+    metrics: bool,
+}
+
+@derive(Eq)
+pub struct RouteLabel { site: str, route: str }
+
+pub struct ErrorRoute {
+    /// Empty: every status.
+    statuses: Vec<u16>,
+    routes: Block,
+}
+
+@derive(Copy, Eq)
+pub enum BlockKind {
+    /// Every step whose `when` holds runs, in order, until one answers.
+    Seq,
+    /// Only the first step whose `when` holds runs.
+    First,
+}
+
+pub struct Block { kind: BlockKind, steps: Vec<Step> }
+
+pub struct Step {
+    name: Option<str>,
+    /// Absent: always.
+    when: Option<Cond>,
+    action: Action,
+}
+
+pub enum Action {
+    /// Every template is expanded before any var is written.
+    Set(Vec<Assign>),
+    Rewrite(Template),
+    StripPrefix(str),
+    TryFiles(FileProbe),
+    ResponseHeaders(Vec<HeaderOp>),
+    RequestHeaders(Vec<HeaderOp>),
+    Encode(Encodings),
+    Block(Block),
+    /// Takes a token or answers 429. Never inside error routes.
+    Limit(LimitPlan),
+    /// Ends the routing. `route` is the series label, `NONE` when nothing is stored.
+    Answer { terminal: Terminal, route: u16 },
+}
+
+pub struct Assign { var: u16, value: Template }
+
+pub enum Terminal {
+    Proxy(ProxyPlan),
+    Files(FilesPlan),
+    Respond { status: Option<u16>, body: Template },
+    /// An expansion that starts with `//` or `/\` or holds a control character answers 400.
+    Redirect { status: u16, to: Template },
+    Error(u16),
+    Metrics,
+}
+
+/// A content coding, in the bit order of `Encodings`.
+@derive(Copy, Eq)
+pub enum Encoding { Br, Zstd, Gzip }
+
+/// Codings in preference order, `count` of them.
+@derive(Copy, Eq)
+pub struct Encodings { list: [Encoding; 3], count: u8 }
+
+pub struct HeaderOp {
+    name: msg.HeaderName,
+    /// Absent: remove the field.
+    value: Option<Template>,
+}
+
+pub struct FileProbe { root: Template, paths: Vec<Template> }
+
+pub struct FilesPlan {
+    root: Template,
+    precompressed: Encodings,
+    etag_sidecar: Option<str>,
+    index: Vec<str>,
+}
+
+// Matchers.
+
+pub enum Cond {
+    All(Vec<Cond>),
+    Any(Vec<Cond>),
+    /// None of them holds.
+    None(Vec<Cond>),
+    Test(Test),
+}
+
+pub enum Test {
+    Path(PathPatterns),
+    /// With `captures` the groups go to the exchange's arena.
+    PathRegex { regex: u16, captures: bool },
+    Method(MethodSet),
+    /// Globs over the values joined with ", ". An absent field never matches.
+    Header { name: msg.HeaderName, globs: Vec<Glob> },
+    HeaderRegex { name: msg.HeaderName, regex: u16 },
+    /// Some percent-decoded value of `key` is one of `values`.
+    Query { key: str, values: Vec<str> },
+    ValueIn { value: Template, set: Vec<str> },
+    ValueRegex { value: Template, regex: u16, captures: bool },
+    File(FileProbe),
+    /// Unix seconds.
+    After(i64),
+}
+
+pub struct MethodSet {
+    /// Bit `i`: the method with tag `i` of `msg.Method`.
+    known: u16,
+    others: Vec<str>,
+}
+
+/// Patterns by shape. Letters compare ASCII case-insensitively.
+pub struct PathPatterns {
+    exact: Vec<str>,
+    /// `/api/*` is `/api/`.
+    prefix: Vec<str>,
+    /// `*.etag` is `.etag`.
+    suffix: Vec<str>,
+    glob: Vec<Glob>,
+}
+
+/// A `*`-only glob, split at the stars.
+pub struct Glob { pieces: Vec<str>, anchored_start: bool, anchored_end: bool }
+
+// Templates.
+
+pub struct Template { parts: Vec<Part> }
+
+pub enum Part { Lit(str), Ph(Placeholder) }
+
+pub enum Placeholder {
+    Host,
+    RemoteHost,
+    RemoteNet,
+    PeerHost,
+    /// The default X-Forwarded-For behind trusted proxies: the chain a trusted peer sent, then
+    /// the peer. No template spells it.
+    ForwardedFor,
+    RemotePort,
+    Scheme,
+    Method,
+    Path,
+    Query,
+    QuerySuffix,
+    Uri,
+    QueryArg(str),
+    Cookie(str),
+    Header(msg.HeaderName),
+    Var(u16),
+    /// A group of the regex in the same step's `when`.
+    Capture(u8),
+    ErrStatus,
+    ErrText,
+    ErrRetryAfter,
+}
+
+/// `{re.N}` reads at most this group.
+pub const MAX_CAPTURE: u8 = 15
+
+// Limits and keys.
+
+pub struct LimitPlan {
+    /// Index into `Plan.limits`.
+    table: u16,
+    key: KeyPlan,
+    /// Emission interval and burst tolerance in the table's time unit.
+    interval: u64,
+    tolerance: u64,
+    route: u16,
+}
+
+/// What a limit table is across reloads: equal specs keep their buckets.
+@derive(Eq)
+pub struct LimitSpec {
+    site: str,
+    step: str,
+    key: str,
+    /// Buckets, a power of two of at least 8.
+    slots: u32,
+    /// `k` of the time unit, 2^-k seconds.
+    unit_shift: u8,
+}
+
+pub enum KeyPlan {
+    RemoteHost,
+    RemoteNet,
+    Header(msg.HeaderName),
+    /// One bucket, one hash value.
+    Const(u64),
+    /// An empty expansion is "no key".
+    Template(Template),
+}
+
+// Proxying.
+
+pub struct ProxyPlan {
+    to: Target,
+    /// The config's request header edits, applied after `forwarding`.
+    headers: Vec<HeaderOp>,
+    dial_timeout: u64,
+    response_header_timeout: Option<u64>,
+    tunnel_idle: Option<u64>,
+    early_hints: bool,
+    forwarding: Forwarding,
+}
+
+/// The fields a proxy step writes itself, each only when `headers` does not name it.
+@derive(Copy, Eq)
+pub struct Forwarding {
+    forwarded_for: bool,
+    forwarded_proto: bool,
+    forwarded_host: bool,
+    /// X-Forwarded-For extends the chain a trusted peer sent.
+    chain: bool,
+    /// Bit `i`: `CLIENT_FIELDS[i]` is the step's.
+    client: u16,
+}
+
+@derive(Copy, Eq)
+pub enum Target {
+    /// One origin without balancing or health: one retry when a pooled connection was dead.
+    Origin(u16),
+    Pool(u16),
+}
+
+pub struct PoolPlan {
+    members: Vec<Member>,
+    balance: Balance,
+    /// Further attempts of a request that may be replayed.
+    retries: u8,
+    fail_statuses: StatusSet,
+    /// Absent with `maxFails = 0`.
+    passive: Option<Passive>,
+}
+
+/// Weight 0 is never picked.
+@derive(Copy, Eq)
+pub struct Member { origin: u16, weight: u16 }
+
+pub enum Balance { RoundRobin, LeastRequests, P2c, Hash(KeyPlan) }
+
+@derive(Copy, Eq)
+pub struct Passive { max_fails: u8, cooldown_s: u32 }
+
+pub struct OriginSpec {
+    host: str,
+    port: u16,
+    /// A literal address; a name is resolved when it is dialled.
+    addr: Option<std.sys.SocketAddr>,
+    tls: Option<OriginTls>,
+    idle: u64,
+    probe: Option<Probe>,
+}
+
+@derive(Eq)
+pub struct OriginTls {
+    /// Absent for an address: no SNI.
+    server_name: Option<str>,
+    verify: bool,
+}
+
+/// An origin's active health check.
+@derive(Eq)
+pub struct Probe {
+    /// The whole request, `Connection: close` included.
+    request: str,
+    interval: u64,
+    timeout: u64,
+    expect: StatusSet,
+    healthy_after: u8,
+    unhealthy_after: u8,
+}
+
+/// Statuses 100 to 599 as bits.
+@derive(Copy, Eq)
+pub struct StatusSet { bits: [u64; 8] }
+
+/// Peers whose word about the client's address is believed.
+pub struct TrustPlan { from: Vec<Cidr>, header: TrustHeader }
+
+@derive(Copy, Eq)
+pub struct Cidr { ip: std.sys.IpAddr, bits: u8 }
+
+@derive(Copy, Eq)
+pub enum TrustHeader { CfConnectingIp, XRealIp, XForwardedFor }
+
+// Diagnostics.
+
+@derive(Copy, Eq)
+pub enum Severity { Error, Warning }
+
+/// A config problem at the value that caused it.
+pub struct Diagnostic {
+    file: Option<str>,
+    /// JSON pointer (RFC 6901) into `file`; empty for the document.
+    pointer: str,
+    site: Option<str>,
+    /// The step's names or indices from the site down: `rewrites/try_files`, `errors[0]/2`.
+    step: Option<str>,
+    message: str,
+    severity: Severity,
+}

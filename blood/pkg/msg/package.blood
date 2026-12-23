@@ -1,0 +1,5 @@
+/// Protocol-neutral request and response heads, header fields, clean paths and dates.
+Package {
+    name: "msg"
+    caps: []
+}

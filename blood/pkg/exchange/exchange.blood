@@ -1,0 +1,77 @@
+namespace exchange
+
+@derive(Copy, Eq)
+pub enum Scheme { Http, Https }
+
+@derive(Copy, Eq)
+pub enum Proto { H1, H2, H3 }
+
+/// Facts about the client's connection, fixed for its life.
+@derive(Copy, Eq)
+pub struct ConnInfo {
+    remote: std.sys.SocketAddr,
+    local_port: u16,
+    scheme: Scheme,
+    proto: Proto,
+    /// By identity, so host lookup stays right after a reload renumbers the listeners.
+    listener: plan.ListenerKey,
+}
+
+/// A response header edit resolved during routing.
+@derive(Copy, Eq)
+pub struct PendingOp {
+    name: msg.Span,
+    tag: msg.Known,
+    /// Absent: remove.
+    value: Option<msg.Span>,
+}
+
+/// What routing decided about the response before a handler made it.
+pub struct Pending {
+    ops: Vec<PendingOp>,
+    encode: plan.Encodings,
+    /// The coding whose suffix came off the client's If-None-Match: a 304 names it again.
+    revalidates: Option<plan.Encoding>,
+}
+
+@derive(Copy, Eq)
+pub enum RefusedBy { Limit, NoOrigin }
+
+/// The proxy refused the request itself. Becomes `Retry-After` and `{err.retry_after}`.
+@derive(Copy, Eq)
+pub struct Refused { by: RefusedBy, retry_after: u32 }
+
+/// The upstream attempt as metrics see it.
+@derive(Copy, Eq)
+pub struct Upstream {
+    /// Status of the answer, 0 without one.
+    status: u16,
+    /// Monotonic nanoseconds at the attempt's start and at its response head.
+    started: u64,
+    answered: u64,
+}
+
+pub struct Exchange {
+    req: msg.RequestHead,
+    conn: ConnInfo,
+    /// The client's address: the peer's, or the one a trusted proxy forwarded.
+    client: std.sys.IpAddr,
+    trusted_peer: bool,
+    /// Index into `Plan.sites`.
+    site: Option<u16>,
+    /// By var index, sized to the plan's vars.
+    vars: Vec<Option<msg.Span>>,
+    /// Groups of the regex in the current step's `when`; cleared before every step.
+    captures: Vec<Option<msg.Span>>,
+    /// Text made for this request: expansions, captures, log fields. Spans point into it.
+    arena: std.bytes.Bytes,
+    pending: Pending,
+    /// The status being handled, once the request is in an error route.
+    error: Option<u16>,
+    /// Index into `Plan.routes`.
+    route: u16,
+    /// The origin of the last attempt.
+    origin: Option<u16>,
+    refused: Option<Refused>,
+    upstream: Upstream,
+}

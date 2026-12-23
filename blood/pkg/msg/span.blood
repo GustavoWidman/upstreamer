@@ -1,0 +1,18 @@
+namespace msg
+
+/// A byte range into the buffer that owns the text.
+@derive(Copy, Eq)
+pub struct Span {
+    start: u32,
+    end: u32,
+}
+
+pub fn Span.of(start: u64, end: u64) -> Span { Span { start: start.to_u32(), end: end.to_u32() } }
+
+pub fn Span.empty() -> Span { Span { start: 0, end: 0 } }
+
+pub fn Span.len(s: Span) -> u64 { (s.end - s.start).to_u64() }
+
+pub fn Span.is_empty(s: Span) -> bool { s.start == s.end }
+
+pub fn Span.get(s: Span, d: [u8]) -> [u8] { d[s.start.to_u64()..s.end.to_u64()] }

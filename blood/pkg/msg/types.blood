@@ -1,0 +1,74 @@
+namespace msg
+
+/// Methods are case-sensitive (RFC 9110 section 9.1): `get` is `Other`.
+@derive(Copy, Eq)
+pub enum Method { Get, Head, Post, Put, Delete, Options, Patch, Connect, Trace, Other }
+
+@derive(Copy, Eq)
+pub enum Version { Http10, Http11, H2, H3 }
+
+/// Fields the proxy interprets, assigned once when a field is added, from its lowercase name.
+@derive(Copy, Eq)
+pub enum Known {
+    Host, Connection, ContentLength, TransferEncoding, Upgrade, Te, Trailer, KeepAlive,
+    ProxyConnection, Expect, MaxForwards, AcceptEncoding, IfMatch, IfNoneMatch, IfModifiedSince,
+    IfUnmodifiedSince, IfRange, Range, Cookie, ContentType, ContentEncoding, CacheControl, Vary,
+    ETag, LastModified, Date, Server, AltSvc, StrictTransportSecurity, XForwardedFor,
+    XForwardedProto, XForwardedHost, Other,
+}
+
+/// A validated field name as the config writes it, with its lowercase spelling and its tag.
+@derive(Eq)
+pub struct HeaderName {
+    /// As it goes on an HTTP/1.1 wire.
+    name: str,
+    lower: str,
+    tag: Known,
+}
+
+/// One field of a head: spans into the head's buffer.
+@derive(Copy, Eq)
+pub struct Field {
+    name: Span,
+    value: Span,
+    tag: Known,
+    /// A removed field stays in the table and is skipped.
+    live: bool,
+}
+
+/// The fields of a head and the buffer that holds every byte the head refers to.
+pub struct Fields {
+    buf: std.bytes.Bytes,
+    table: Vec<Field>,
+}
+
+/// Which bytes go upstream as the request-target.
+@derive(Copy, Eq)
+pub enum Target {
+    /// The client's own bytes, so a signed request keeps its signature.
+    Original,
+    /// The clean path and query, percent-encoded again.
+    Rebuilt,
+}
+
+/// A request head in the shape every protocol fills and the router reads. `fields.buf` holds
+/// the start line, the decoded path, the host and the fields; the spans point into it.
+pub struct RequestHead {
+    fields: Fields,
+    method: Method,
+    version: Version,
+    method_text: Span,
+    raw_target: Span,
+    /// Decoded, without `.` or `..` segments; starts with `/`. Only `clean_path` and the
+    /// head's own edits write it, so a file root joined with it cannot be escaped.
+    priv clean: Span,
+    priv query_text: Option<Span>,
+    /// Lowercase, without the port or a trailing dot.
+    priv host_text: Span,
+    target: Target,
+}
+
+pub struct ResponseHead {
+    status: u16,
+    fields: Fields,
+}
