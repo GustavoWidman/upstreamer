@@ -1,0 +1,139 @@
+namespace serve
+
+/// A stream that counts what is sent on it.
+priv struct Tap { interims: u64 }
+
+priv impl Mux for Tap {
+    fn send_interim(mut e: Self, _stream: u64, _head: msg.ResponseHead) { e.interims += 1 }
+    fn send_head(mut e: Self, _stream: u64, _head: msg.ResponseHead, _length: Option<u64>, _date: Option<[u8]>, _end: bool) {}
+    fn room(mut e: Self, _stream: u64) -> u64 { 0 }
+    fn send_body(mut e: Self, _stream: u64, _d: [u8], _end: bool) -> u64 { 0 }
+    fn begin_data(mut e: Self, _stream: u64) -> u64 { 0 }
+    fn take_out(mut e: Self) -> std.bytes.Bytes { std.bytes.Bytes.new() }
+    fn put_out(mut e: Self, move _out: std.bytes.Bytes) {}
+    fn end_data(mut e: Self, _stream: u64, _end: bool) {}
+    fn read_body(mut e: Self, _stream: u64, mut _out: std.bytes.Bytes, _max: u64) -> u64 { 0 }
+    fn is_body_read(e: Self, _stream: u64) -> bool { true }
+    fn abort(mut e: Self, _stream: u64) {}
+}
+
+priv fn stream_job() -> Job {
+    let key = plan.ListenerKey { addr: LOOPBACK, kind: .Https }
+    Job.new(exchange.ConnInfo { remote: LOOPBACK, local_port: 0, scheme: .Https, proto: .H2, listener: key })
+}
+
+test "the jobs of a connection's streams are found, replaced and forgotten in any order" {
+    let s = Streams.new()
+    // What each stream holds, `NONE` for none.
+    let model: Vec<u32> = []
+    for _i in 0..64u64 { model.push(NONE) }
+    let live: u64 = 0
+    let x: u64 = 0x9e37_79b9_7f4a_7c15
+    for round in 0..20000u64 {
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        let stream = (x >> 8) % 64
+        let had = model[stream]
+        assert s.job(stream) == had
+        if (x & 3) != 0 {
+            s.add(stream, round.to_u32())
+            model[stream] = round.to_u32()
+            if had == NONE { live += 1 }
+        } else {
+            assert s.remove(stream) == had
+            model[stream] = NONE
+            if had != NONE { live -= 1 }
+        }
+        assert s.len() == live
+        for i in 1..s.open.len() { assert s.open[i - 1].stream < s.open[i].stream }
+    }
+    // The newest stream goes first.
+    let last: u64 = 64
+    while s.pop() is .Some(job) {
+        let top = last
+        for i in 0..last { if model[i] != NONE { top = i } }
+        assert top < last && model[top] == job
+        last = top
+    }
+    assert s.len() == 0
+}
+
+test "the size line of a chunk ends where the chunk's data starts" {
+    let sizes: [(u64, str)] = [(1, "1"), (9, "9"), (10, "a"), (255, "ff"), (4096, "1000"), (65536, "10000"), (0xffff_ffff, "ffffffff")]
+    for (n, hex) in sizes {
+        let b = std.bytes.Bytes.new()
+        b.resize(CHUNK_PAD, '0')
+        b.push_str("data")
+        let from = chunk_line(mut b, n)
+        assert std.text.from_utf8_lossy(b.view_range(from, b.len())) == "${hex}\r\ndata"
+    }
+}
+
+test "a declared length is a number or nothing" {
+    let cases: [(str, Option<u64>)] = [
+        ("0", .Some(0)), ("17", .Some(17)), ("72057594037927935", .Some(72057594037927935)),
+        ("99999999999999999999999999", .None), ("1x", .None), ("-1", .None), ("+1", .None), ("0x10", .None),
+    ]
+    for (text, want) in cases {
+        let f = msg.Fields.new()
+        f.push("content-length", text)
+        assert declared_length(f) == want
+    }
+    assert declared_length(msg.Fields.new()) is .None
+}
+
+test "a response without a body declares what the body would be" {
+    let j = stream_job()
+    j.source = .Text(msg.Span { start: 0, end: 5 })
+    assert stream_length(j, false) == .Some(5)
+    // HEAD: the length of the body that is not sent.
+    assert stream_length(j, true) == .Some(5)
+    j.resp.status = 304
+    assert stream_length(j, true) is .None
+    j.resp.status = 204
+    assert stream_length(j, true) is .None
+    j.resp.status = 200
+    j.source = .None
+    assert stream_length(j, false) == .Some(0)
+    // An origin's response: what its framing says, and for a HEAD what it declared.
+    j.local = false
+    j.source = .Up
+    j.resp_framing = .Length(9)
+    assert stream_length(j, false) == .Some(9)
+    j.resp_framing = .Chunked
+    assert stream_length(j, false) is .None
+    j.resp_framing = .None
+    assert stream_length(j, false) == .Some(0)
+    assert stream_length(j, true) is .None
+    j.resp.fields.push("content-length", "1234")
+    assert stream_length(j, true) == .Some(1234)
+    j.resp.status = 304
+    assert stream_length(j, true) == .Some(1234)
+    // A body that is compressed on the way has no length to declare.
+    j.resp.status = 200
+    j.encoded = true
+    assert stream_length(j, false) is .None
+    assert stream_length(j, true) is .None
+}
+
+test "a request passes on eight hints, each within the size of a head" {
+    let j = stream_job()
+    j.resp.status = 103
+    assert field_section(j.resp) == 42
+    j.resp.fields.push("link", "</a.css>; rel=preload")
+    assert field_section(j.resp) == 42 + 4 + 21 + 32
+    // Fields for one hop are not sent, so they do not count.
+    j.resp.fields.push("connection", "close")
+    j.resp.fields.push("content-length", "0")
+    assert field_section(j.resp) == 99
+    let e = Tap { interims: 0 }
+    assert !stream_hint(mut e, mut j, 98)
+    assert e.interims == 0 && j.hints == 0
+    for n in 0..MAX_HINTS {
+        assert stream_hint(mut e, mut j, 99)
+        assert j.hints == n + 1
+    }
+    assert !stream_hint(mut e, mut j, 99)
+    assert e.interims == MAX_HINTS.to_u64() && j.hints == MAX_HINTS
+}
