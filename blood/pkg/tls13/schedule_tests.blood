@@ -1,0 +1,108 @@
+namespace tls13
+
+fn hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b: [u8] = s
+    let at: u64 = 0
+    while at + 1 < b.len {
+        let hi: u8 = std.enc.hex_nibble(b[at]) ?? 0
+        let lo: u8 = std.enc.hex_nibble(b[at + 1]) ?? 0
+        out.push((hi << 4) | lo)
+        at = at + 2
+    }
+    out
+}
+
+fn is_hex(got: [u8], want: str) -> bool { std.bytes.eq(got, hex(want).view_of()) }
+
+fn derived(s: Schedule, label: str, transcript_hash: str) -> [u8; 48] {
+    let out: [u8; 48] = [0; 48]
+    s.derive(label, hex(transcript_hash).view_of(), mut out)
+    out
+}
+
+test "the key schedule reproduces the secrets of RFC 8448 section 3" {
+    let hello: str = "860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8"
+    let finished: str = "9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13"
+    let s = Schedule.early(tls.HashAlg.Sha256, "")
+    assert is_hex(s.secret[0..32], "33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a")
+    s.advance(hex("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d").view_of())
+    assert is_hex(s.secret[0..32], "1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac")
+    assert is_hex(derived(s, "c hs traffic", hello)[0..32], "b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21")
+    assert is_hex(derived(s, "s hs traffic", hello)[0..32], "b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38")
+    s.to_master()
+    assert is_hex(s.secret[0..32], "18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919")
+    assert is_hex(derived(s, "c ap traffic", finished)[0..32], "9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5")
+    assert is_hex(derived(s, "s ap traffic", finished)[0..32], "a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643")
+    assert is_hex(derived(s, "exp master", finished)[0..32], "fe22f881176eda18eb8f44529e6792c50c9a3f89452f68d8ae311b4309d3cf50")
+    let resumption: [u8; 48] = derived(s, "res master", "209145a96ee8e2a122ff810047cc952684658d6049e86429426db87c54ad143d")
+    assert is_hex(resumption[0..32], "7df235f2031d2a051287d02b0241b0bfdaf86cc856231f2d5aba46c434ec196c")
+    // The PSK of the ticket that RFC 8448 section 4 resumes with: its nonce is two zero bytes.
+    let psk: [u8; 48] = [0; 48]
+    ticket_psk(tls.HashAlg.Sha256, resumption[0..32], [0, 0], mut psk)
+    assert is_hex(psk[0..32], "4ecd0eb6ec3b4d87f5d6028f922ca4c5851a277fd41311c9e62d2c9492e1c4f3")
+    let early = Schedule.early(tls.HashAlg.Sha256, psk[0..32])
+    assert is_hex(early.secret[0..32], "9b2188e9b2fc6d64d71dc329900e20bb41915000f678aa839cbb797cb7d8332c")
+}
+
+test "both Finished messages of RFC 8448 section 3" {
+    let out: [u8; 48] = [0; 48]
+    finished_mac(tls.HashAlg.Sha256, hex("b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38").view_of(),
+        hex("edb7725fa7a3473b031ec8ef65a2485493900138a2b91291407d7951a06110ed").view_of(), mut out)
+    assert is_hex(out[0..32], "9b9b141d906337fbd2cbdce71df4deda4ab42c309572cb7fffee5454b78f0718")
+    finished_mac(tls.HashAlg.Sha256, hex("b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21").view_of(),
+        hex("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13").view_of(), mut out)
+    assert is_hex(out[0..32], "a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61")
+}
+
+test "the transcript of a retried hello starts with its message_hash" {
+    let t = Transcript.new(tls.HashAlg.Sha256)
+    t.update("first hello")
+    let first: [u8; 48] = [0; 48]
+    t.hash(mut first)
+    t.retry()
+    let direct = Transcript.new(tls.HashAlg.Sha256)
+    direct.update([254, 0, 0, 32])
+    direct.update(first[0..32])
+    let a: [u8; 48] = [0; 48]
+    let b: [u8; 48] = [0; 48]
+    t.hash(mut a)
+    direct.hash(mut b)
+    assert std.bytes.eq(a, b)
+}
+
+test "what CertificateVerify signs" {
+    let out: [u8; 146] = [0; 146]
+    let n: u64 = verify_input(true, [7, 7, 7], mut out)
+    assert n == 64 + 33 + 1 + 3
+    assert out[0] == 0x20 && out[63] == 0x20
+    assert std.bytes.eq(out[64..97], "TLS 1.3, server CertificateVerify")
+    assert out[97] == 0 && out[98] == 7 && out[100] == 7
+    let m: u64 = verify_input(false, [9], mut out)
+    assert std.bytes.eq(out[64..97], "TLS 1.3, client CertificateVerify") && m == 99
+}
+
+test "an ephemeral key agrees with its peer in every group" {
+    for group in GROUPS {
+        let a = Ephemeral.new(fx_seed(3), group)
+        let b = Ephemeral.new(fx_seed(4), group)
+        let pa = std.bytes.Bytes.new()
+        let pb = std.bytes.Bytes.new()
+        a.push_share(mut pa)
+        b.push_share(mut pb)
+        let sa: [u8; 48] = [0; 48]
+        let sb: [u8; 48] = [0; 48]
+        let na: u64 = a.shared(pb.view_of(), mut sa) catch { _ => 0 }
+        let nb: u64 = b.shared(pa.view_of(), mut sb) catch { _ => 1 }
+        assert na == nb && na >= 32
+        assert std.bytes.eq(sa[0..na], sb[0..nb])
+        // A share of the wrong length, and a point that is not on the curve.
+        let short: u8 = try { let _ = a.shared(pb.view_of()[0..pb.len() - 1], mut sa)?; 0u8 } catch { Alert { code } => code }
+        assert short == ILLEGAL_PARAMETER
+        if !(group is tls.Group.X25519) {
+            pb.set(pb.len() - 1, pb.byte(pb.len() - 1) ^ 1)
+            let off: u8 = try { let _ = a.shared(pb.view_of(), mut sa)?; 0u8 } catch { Alert { code } => code }
+            assert off == ILLEGAL_PARAMETER
+        }
+    }
+}

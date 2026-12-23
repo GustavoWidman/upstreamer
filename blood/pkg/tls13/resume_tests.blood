@@ -1,0 +1,227 @@
+namespace tls13
+
+/// A handshake between a fresh client and a fresh server, each with its own clock.
+fn shake(ctx: Context, host: str, move ticket: Option<Ticket>, client_now: u64, server_now: u64) -> Option<(Client, Server)> {
+    let trust = fx_trust()
+    let c = Client.new(fx_seed(11), client_now, fx_name(host), ALPN_H2_H1, false, move ticket)
+    let s = Server.new(fx_seed(12), server_now, ALPN_H2_H1, false)
+    let ok: bool = try { pump(mut c, mut s, ctx, trust)?; true } catch { Alert { .. } => false }
+    if ok && c.is_complete() && s.is_complete() && same(c.secrets(.Application), s.secrets(.Application)) { .Some((c, s)) } else { .None }
+}
+
+/// The ticket the server of a finished handshake sends, as its client keeps it.
+fn ticket_from(c: Client, mut s: Server, now_ms: u64) -> Option<Ticket> {
+    let msg = std.bytes.Bytes.new()
+    s.take(.Application, mut msg)
+    let r: Resumption = c.resumption()?
+    try { r.ticket(msg.view_of(), now_ms)? } catch { Alert { .. } => .None }
+}
+
+fn first_ticket(ctx: Context, host: str) -> Option<Ticket> {
+    let (c, s) = shake(ctx, host, .None, FX_NOW_MS, FX_NOW_MS)?
+    ticket_from(c, mut s, FX_NOW_MS)
+}
+
+/// Whether a handshake that offers `ticket` to `ctx` for `host` completes, and whether both
+/// sides say it resumed.
+fn resumes(ctx: Context, host: str, move ticket: Option<Ticket>, server_now: u64) -> (bool, bool) {
+    match shake(ctx, host, move ticket, FX_NOW_MS, server_now) {
+        .Some((c, s)) => (true, c.resumed() && s.resumed())
+        .None => (false, false)
+    }
+}
+
+test "a ticket resumes, and the resumed handshake sends no certificate" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let ticket = first_ticket(ctx, "example.test")
+    assert ticket is .Some(_)
+    let trust = fx_trust()
+    let c = Client.new(fx_seed(21), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, move ticket)
+    let s = Server.new(fx_seed(22), FX_NOW_MS, ALPN_H2_H1, false)
+    let wire = std.bytes.Bytes.new()
+    c.take(.Initial, mut wire)
+    let fed: bool = try { s.feed(.Initial, wire.view_of(), ctx)?; true } catch { Alert { .. } => false }
+    assert fed
+    let flight = std.bytes.Bytes.new()
+    s.take(.Handshake, mut flight)
+    // EncryptedExtensions, then Finished: no Certificate and no CertificateVerify.
+    let kinds: Vec<u8> = []
+    let at: u64 = 0
+    while at + 4 <= flight.len() {
+        kinds.push(flight.byte(at))
+        at = at + 4 + std.bytes.load_u24_be(flight.view_of(), at + 1).to_u64()
+    }
+    assert kinds.len() == 2 && kinds[0] == HS_ENCRYPTED_EXTENSIONS && kinds[1] == HS_FINISHED
+    assert s.resumed()
+}
+
+test "a ticket from one context resumes under another that holds the same keys" {
+    let one = fx_context(fx_p256_cert(), fx_p256_key())
+    let other = fx_context(fx_p256_cert(), fx_p256_key())
+    let got = resumes(other, "example.test", first_ticket(one, "example.test"), FX_NOW_MS)
+    assert got.0 && got.1
+}
+
+test "a ticket sealed under other keys is a full handshake" {
+    let one = fx_context(fx_p256_cert(), fx_p256_key())
+    let other = fx_context(fx_p256_cert(), fx_p256_key())
+    other.tickets = TicketKeys.new([9, 9, 9, 9], fx_seed(77), 43200)
+    let got = resumes(other, "example.test", first_ticket(one, "example.test"), FX_NOW_MS)
+    assert got.0 && !got.1
+    // The same id over another secret: the ticket does not open.
+    other.tickets = TicketKeys.new([1, 2, 3, 4], fx_seed(78), 43200)
+    let again = resumes(other, "example.test", first_ticket(one, "example.test"), FX_NOW_MS)
+    assert again.0 && !again.1
+}
+
+test "a ticket survives one rotation of the keys but not two" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let ticket = first_ticket(ctx, "example.test")
+    let kept = first_ticket(ctx, "example.test")
+    ctx.tickets = ctx.tickets.rotated([5, 5, 5, 5], fx_seed(50))
+    let once = resumes(ctx, "example.test", move ticket, FX_NOW_MS)
+    assert once.0 && once.1
+    ctx.tickets = ctx.tickets.rotated([6, 6, 6, 6], fx_seed(60))
+    let twice = resumes(ctx, "example.test", move kept, FX_NOW_MS)
+    assert twice.0 && !twice.1
+}
+
+test "a ticket past its lifetime is a full handshake" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let live = resumes(ctx, "example.test", first_ticket(ctx, "example.test"), FX_NOW_MS + 43_199_000)
+    assert live.0 && live.1
+    let late = resumes(ctx, "example.test", first_ticket(ctx, "example.test"), FX_NOW_MS + 43_201_000)
+    assert late.0 && !late.1
+    // A ticket from a clock that runs ahead of this server's is as good as new.
+    let early = resumes(ctx, "example.test", first_ticket(ctx, "example.test"), FX_NOW_MS - 5000)
+    assert early.0 && early.1
+}
+
+test "a client does not offer a ticket past its lifetime" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let ticket = first_ticket(ctx, "example.test")
+    let c = Client.new(fx_seed(31), FX_NOW_MS + 43_201_000, fx_name("example.test"), ALPN_H2_H1, false, move ticket)
+    let hello = std.bytes.Bytes.new()
+    c.take(.Initial, mut hello)
+    assert !c.offered_psk
+}
+
+test "a ticket resumes only for the name it was made for" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let other = resumes(ctx, "a.wild.test", first_ticket(ctx, "example.test"), FX_NOW_MS)
+    assert other.0 && !other.1
+    let same_name = resumes(ctx, "a.wild.test", first_ticket(ctx, "a.wild.test"), FX_NOW_MS)
+    assert same_name.0 && same_name.1
+}
+
+test "a ticket that was changed is a full handshake" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    for at in [0u64, 5, 20, 40] {
+        let .Some(ticket) = first_ticket(ctx, "example.test") else {
+            assert false
+            return
+        }
+        let changed: Ticket = ticket
+        changed.identity[at] = changed.identity[at] ^ 1
+        let got = resumes(ctx, "example.test", .Some(changed), FX_NOW_MS)
+        assert got.0 && !got.1
+    }
+}
+
+test "a binder that does not verify is decrypt_error" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let ticket = first_ticket(ctx, "example.test")
+    let c = Client.new(fx_seed(41), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, move ticket)
+    let hello = std.bytes.Bytes.new()
+    c.take(.Initial, mut hello)
+    assert c.offered_psk
+    // The binder is the end of the hello.
+    hello.set(hello.len() - 1, hello.byte(hello.len() - 1) ^ 1)
+    let s = Server.new(fx_seed(42), FX_NOW_MS, ALPN_H2_H1, false)
+    let code: u8 = try { s.feed(.Initial, hello.view_of(), ctx)?; 0u8 } catch { Alert { code } => code }
+    assert code == DECRYPT_ERROR
+}
+
+test "a wrong PSK under a ticket that opens is decrypt_error" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let .Some(ticket) = first_ticket(ctx, "example.test") else {
+        assert false
+        return
+    }
+    let wrong: Ticket = ticket
+    wrong.psk[0] = wrong.psk[0] ^ 1
+    let c = Client.new(fx_seed(43), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, .Some(wrong))
+    let hello = std.bytes.Bytes.new()
+    c.take(.Initial, mut hello)
+    let s = Server.new(fx_seed(44), FX_NOW_MS, ALPN_H2_H1, false)
+    let code: u8 = try { s.feed(.Initial, hello.view_of(), ctx)?; 0u8 } catch { Alert { code } => code }
+    assert code == DECRYPT_ERROR
+}
+
+test "a NewSessionTicket lives twelve hours and allows no early data" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let .Some((c, s)) = shake(ctx, "example.test", .None, FX_NOW_MS, FX_NOW_MS) else {
+        assert false
+        return
+    }
+    let msg = std.bytes.Bytes.new()
+    s.take(.Application, mut msg)
+    let m: [u8] = msg.view_of()
+    assert m[0] == HS_NEW_SESSION_TICKET
+    assert std.bytes.load_u24_be(m, 1).to_u64() == m.len - 4
+    assert std.bytes.load_u32_be(m, 4) == 43200
+    let nonce_end: u64 = 13 + m[12].to_u64()
+    let ticket_end: u64 = nonce_end + 2 + std.bytes.load_u16_be(m, nonce_end).to_u64()
+    // One ticket, without extensions.
+    assert ticket_end + 2 == m.len && m[ticket_end] == 0 && m[ticket_end + 1] == 0
+    assert s.pending(.Application) == 0
+    assert c.is_complete()
+}
+
+fn ticket_fault(msg: [u8]) -> u8 {
+    let r = Resumption { suite: tls.CipherSuite.Aes128GcmSha256, secret: [3; 48] }
+    try {
+        match r.ticket(msg, FX_NOW_MS)? {
+            .Some(_) => 1u8
+            .None => 0u8
+        }
+    } catch { Alert { code } => code }
+}
+
+test "a NewSessionTicket is read strictly" {
+    // lifetime, age_add, nonce, ticket, extensions
+    let good: [u8; 22] = [4, 0, 0, 18, 0, 0, 0x0e, 0x10, 1, 2, 3, 4, 1, 9, 0, 4, 5, 6, 7, 8, 0, 0]
+    assert ticket_fault(good) == 1
+    let zero: [u8; 22] = [4, 0, 0, 18, 0, 0, 0, 0, 1, 2, 3, 4, 1, 9, 0, 4, 5, 6, 7, 8, 0, 0]
+    assert ticket_fault(zero) == 0
+    let long: [u8; 22] = [4, 0, 0, 18, 0, 9, 0x3a, 0x81, 1, 2, 3, 4, 1, 9, 0, 4, 5, 6, 7, 8, 0, 0]
+    assert ticket_fault(long) == ILLEGAL_PARAMETER
+    assert ticket_fault(good[0..21]) == DECODE_ERROR
+    assert ticket_fault(good[0..3]) == UNEXPECTED_MESSAGE
+    let other: [u8; 22] = [8, 0, 0, 18, 0, 0, 0x0e, 0x10, 1, 2, 3, 4, 1, 9, 0, 4, 5, 6, 7, 8, 0, 0]
+    assert ticket_fault(other) == UNEXPECTED_MESSAGE
+    let empty: [u8; 18] = [4, 0, 0, 14, 0, 0, 0x0e, 0x10, 1, 2, 3, 4, 1, 9, 0, 0, 0, 0]
+    assert ticket_fault(empty) == DECODE_ERROR
+}
+
+test "tickets round trip and reject tampering" {
+    let keys = TicketKeys.new([1, 2, 3, 4], fx_seed(5), 3600)
+    let sealed = std.bytes.Bytes.new()
+    keys.seal("session state", [7; 12], mut sealed)
+    assert sealed.len() == 4 + 12 + 13 + 16
+    let plain = std.bytes.Bytes.new()
+    assert keys.open(sealed.view_of(), mut plain)
+    assert std.bytes.eq(plain.view_of(), "session state")
+    for at in 0..sealed.len() {
+        let changed = std.bytes.Bytes.new()
+        changed.push_bytes(sealed.view_of())
+        changed.set(at, changed.byte(at) ^ 1)
+        plain.clear()
+        assert !keys.open(changed.view_of(), mut plain)
+        assert plain.len() == 0
+    }
+    assert !keys.open(sealed.view_of()[0..31], mut plain)
+    assert !keys.open("", mut plain)
+    let huge = std.bytes.Bytes.zeroed(4096)
+    assert !keys.open(huge.view_of(), mut plain)
+}
