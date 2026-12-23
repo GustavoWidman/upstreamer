@@ -1,0 +1,1306 @@
+{
+ "binary": "/nix/store/vc6wz0hra1x9szh9nvpm6dzlcgsyvczy-upstreamer-0.11.0/bin/upstreamer",
+ "sha256": "712efdcfdb26f3f27142a5665f58aea66bbbc0fb3ed50062fe432a5154c7c07b",
+ "system": "Linux 7.3.4 x86_64",
+ "started": "2026-12-23T06:14:39+00:00",
+ "jobs": 4,
+ "threads": 4,
+ "seconds": [
+  48.0,
+  46.0,
+  45.1
+ ],
+ "programs": {
+  "access_log": [
+   3.4,
+   3.4,
+   3.3
+  ],
+  "check": [
+   0.4,
+   0.3,
+   0.2
+  ],
+  "cli": [
+   0.3,
+   0.2,
+   0.2
+  ],
+  "conformance_files": [
+   1.3,
+   1.2,
+   1.2
+  ],
+  "conformance_h1": [
+   7.6,
+   7.4,
+   6.9
+  ],
+  "conformance_h2": [
+   4.0,
+   3.4,
+   3.3
+  ],
+  "conformance_h3": [
+   3.6,
+   2.7,
+   2.5
+  ],
+  "conformance_hsts": [
+   0.7,
+   0.7,
+   0.5
+  ],
+  "conformance_interactions": [
+   2.1,
+   2.1,
+   2.1
+  ],
+  "conformance_proxy": [
+   2.2,
+   1.8,
+   1.6
+  ],
+  "conformance_tls": [
+   5.5,
+   3.1,
+   2.7
+  ],
+  "differential": [
+   32.9,
+   32.7,
+   32.9
+  ],
+  "e2e_acme": [
+   17.4,
+   16.5,
+   17.2
+  ],
+  "e2e_balance": [
+   3.8,
+   3.7,
+   3.5
+  ],
+  "e2e_h2": [
+   8.2,
+   6.9,
+   5.8
+  ],
+  "e2e_h3": [
+   16.9,
+   14.8,
+   16.1
+  ],
+  "e2e_limit": [
+   0.4,
+   0.3,
+   0.3
+  ],
+  "e2e_metrics": [
+   2.0,
+   1.9,
+   1.7
+  ],
+  "e2e_proxy": [
+   6.4,
+   6.5,
+   6.5
+  ],
+  "e2e_sites": [
+   0.4,
+   0.3,
+   0.2
+  ],
+  "e2e_trust": [
+   1.7,
+   1.4,
+   1.2
+  ],
+  "e2e_upgrade": [
+   30.2,
+   30.2,
+   30.3
+  ],
+  "h2spec": [
+   2.5,
+   3.8,
+   1.8
+  ],
+  "h3spec": [
+   5.0,
+   5.2,
+   5.0
+  ],
+  "lifecycle": [
+   5.8,
+   6.2,
+   5.9
+  ]
+ },
+ "short_of_ports": [],
+ "selected": [],
+ "tests": {
+  "access_log::a_burst_from_every_core_writes_only_whole_lines": {
+   "outcome": "passed"
+  },
+  "access_log::a_log_that_cannot_be_opened_is_reported_and_the_reload_still_applies": {
+   "outcome": "passed"
+  },
+  "access_log::a_proxied_request_names_its_origin_and_the_target_as_received": {
+   "outcome": "passed"
+  },
+  "access_log::a_reload_after_a_rename_starts_a_new_file": {
+   "outcome": "passed"
+  },
+  "access_log::a_websocket_tunnel_is_logged_once_it_closes": {
+   "outcome": "passed"
+  },
+  "access_log::an_unreachable_origin_is_logged_with_its_status_and_origin": {
+   "outcome": "passed"
+  },
+  "access_log::h1_requests_are_logged_and_a_site_without_a_log_writes_nothing": {
+   "outcome": "passed"
+  },
+  "access_log::h2_and_h3_requests_are_logged_with_their_protocol": {
+   "outcome": "passed"
+  },
+  "check::a_capture_group_the_regex_does_not_have_is_rejected": {
+   "outcome": "passed"
+  },
+  "check::a_capture_without_a_regex_in_its_own_step_is_rejected": {
+   "outcome": "passed"
+  },
+  "check::a_duplicate_host_on_a_listener_is_rejected": {
+   "outcome": "passed"
+  },
+  "check::a_firewall_that_disagrees_with_the_listeners_is_rejected": {
+   "outcome": "passed"
+  },
+  "check::a_framing_header_op_is_rejected": {
+   "outcome": "passed"
+  },
+  "check::a_missing_file_is_a_diagnostic": {
+   "outcome": "passed"
+  },
+  "check::a_schema_error_names_its_pointer_site_and_step": {
+   "outcome": "passed"
+  },
+  "check::a_step_with_two_actions_is_rejected": {
+   "outcome": "passed"
+  },
+  "check::a_toml_diagnostic_names_the_line_and_column_of_its_value": {
+   "outcome": "passed"
+  },
+  "check::a_toml_offset_date_time_is_an_after_matcher": {
+   "outcome": "passed"
+  },
+  "check::a_toml_syntax_error_names_its_line": {
+   "outcome": "passed"
+  },
+  "check::a_toml_time_without_a_zone_is_rejected_at_its_position": {
+   "outcome": "passed"
+  },
+  "check::an_include_cycle_is_rejected": {
+   "outcome": "passed"
+  },
+  "check::an_unknown_placeholder_is_rejected": {
+   "outcome": "passed"
+  },
+  "check::an_unknown_site_key_is_rejected": {
+   "outcome": "passed"
+  },
+  "check::another_config_version_is_rejected": {
+   "outcome": "passed"
+  },
+  "check::conflicting_idle_timeouts_on_one_origin_are_rejected": {
+   "outcome": "passed"
+  },
+  "check::emitted_configs_pass": {
+   "outcome": "passed"
+  },
+  "check::every_example_passes": {
+   "outcome": "passed"
+  },
+  "check::every_problem_of_a_config_is_reported_at_once": {
+   "outcome": "passed"
+  },
+  "check::generated_fragments_pass": {
+   "outcome": "passed"
+  },
+  "check::http_01_validation_without_a_plain_listener_is_rejected": {
+   "outcome": "passed"
+  },
+  "check::routing_fixtures_pass": {
+   "outcome": "passed"
+  },
+  "check::the_same_mistake_gives_the_same_diagnostics_in_json_and_toml": {
+   "outcome": "passed"
+  },
+  "check::warnings_do_not_fail_a_check": {
+   "outcome": "passed"
+  },
+  "cli::an_example_is_a_config_that_check_accepts": {
+   "outcome": "passed"
+  },
+  "cli::an_unknown_example_is_a_usage_error": {
+   "outcome": "passed"
+  },
+  "cli::check_accepts_a_fragment": {
+   "outcome": "passed"
+  },
+  "cli::check_accepts_a_valid_config": {
+   "outcome": "passed"
+  },
+  "cli::check_reads_toml_by_extension": {
+   "outcome": "passed"
+  },
+  "cli::check_rejects_a_firewall_that_disagrees_with_the_listeners": {
+   "outcome": "passed"
+  },
+  "cli::check_rejects_invalid_toml_on_stderr_with_status_1": {
+   "outcome": "passed"
+  },
+  "cli::check_reports_an_invalid_config_on_stderr_with_status_1": {
+   "outcome": "passed"
+  },
+  "cli::convert_and_example_usage_errors_exit_2": {
+   "outcome": "passed"
+  },
+  "cli::convert_cannot_write_a_null_inside_an_array": {
+   "outcome": "passed"
+  },
+  "cli::convert_names_the_line_of_a_toml_mistake_and_exits_1": {
+   "outcome": "passed"
+  },
+  "cli::convert_turns_json_into_a_toml_that_means_the_same": {
+   "outcome": "passed"
+  },
+  "cli::convert_turns_toml_into_json_with_the_names_first": {
+   "outcome": "passed"
+  },
+  "cli::every_example_file_is_listed_and_printable": {
+   "outcome": "passed"
+  },
+  "cli::help_exits_0": {
+   "outcome": "passed"
+  },
+  "cli::reload_fails_when_the_running_process_goes_without_an_answer": {
+   "outcome": "passed"
+  },
+  "cli::reload_leaves_a_process_it_cannot_ask_to_the_service_manager_s_signal": {
+   "outcome": "passed"
+  },
+  "cli::reload_usage_errors_exit_2": {
+   "outcome": "passed"
+  },
+  "cli::the_extension_alone_picks_the_format": {
+   "outcome": "passed"
+  },
+  "cli::usage_errors_exit_2": {
+   "outcome": "passed"
+  },
+  "conformance_files::a_206_carries_the_fields_its_200_would": {
+   "outcome": "passed"
+  },
+  "conformance_files::a_304_carries_the_fields_its_200_would_and_no_other_metadata": {
+   "outcome": "passed"
+  },
+  "conformance_files::a_changed_file_is_answered_with_its_new_validators": {
+   "outcome": "passed"
+  },
+  "conformance_files::a_directory_answers_with_its_index_and_without_a_redirect": {
+   "outcome": "passed"
+  },
+  "conformance_files::a_file_dated_in_the_future_is_last_modified_when_it_is_sent": {
+   "outcome": "passed"
+  },
+  "conformance_files::a_file_without_a_modification_date_has_no_last_modified_and_ignores_dates": {
+   "outcome": "passed"
+  },
+  "conformance_files::a_file_without_sidecars_does_not_vary": {
+   "outcome": "passed"
+  },
+  "conformance_files::a_head_gets_the_fields_of_its_get": {
+   "outcome": "passed"
+  },
+  "conformance_files::a_method_no_server_knows_gets_501": {
+   "outcome": "passed"
+  },
+  "conformance_files::a_precondition_sent_on_several_lines_is_one_field": {
+   "outcome": "passed"
+  },
+  "conformance_files::a_range_is_ignored_when_preconditions_answer_304": {
+   "outcome": "passed"
+  },
+  "conformance_files::a_range_is_served_from_the_identity_representation": {
+   "outcome": "passed"
+  },
+  "conformance_files::a_request_path_cannot_leave_the_root": {
+   "outcome": "passed"
+  },
+  "conformance_files::a_suffix_range_of_an_empty_file_gets_the_empty_file": {
+   "outcome": "passed"
+  },
+  "conformance_files::a_symlink_under_the_root_is_followed": {
+   "outcome": "passed"
+  },
+  "conformance_files::content_types_by_extension_with_a_charset_on_text": {
+   "outcome": "passed"
+  },
+  "conformance_files::each_representation_has_a_strong_tag_of_its_own": {
+   "outcome": "passed"
+  },
+  "conformance_files::if_match_compares_with_the_tag_of_the_representation_sent": {
+   "outcome": "passed"
+  },
+  "conformance_files::if_match_sends_the_file_only_for_a_current_strong_tag": {
+   "outcome": "passed"
+  },
+  "conformance_files::if_modified_since_answers_304_unless_the_file_changed_after_it": {
+   "outcome": "passed"
+  },
+  "conformance_files::if_modified_since_reads_every_http_date_format": {
+   "outcome": "passed"
+  },
+  "conformance_files::if_none_match_compares_weakly_and_answers_get_and_head_with_304": {
+   "outcome": "passed"
+  },
+  "conformance_files::if_range_sends_the_range_only_for_the_current_strong_tag": {
+   "outcome": "passed"
+  },
+  "conformance_files::if_unmodified_since_sends_the_file_only_if_unchanged_since": {
+   "outcome": "passed"
+  },
+  "conformance_files::methods_the_file_server_does_not_answer_get_405_with_allow": {
+   "outcome": "passed"
+  },
+  "conformance_files::precompressed_sidecars_follow_accept_encoding": {
+   "outcome": "passed"
+  },
+  "conformance_files::preconditions_and_ranges_are_ignored_where_the_answer_is_no_2xx": {
+   "outcome": "passed"
+  },
+  "conformance_files::preconditions_are_evaluated_in_the_order_of_rfc_9110": {
+   "outcome": "passed"
+  },
+  "conformance_files::ranges_the_file_server_does_not_serve_get_the_whole_file": {
+   "outcome": "passed"
+  },
+  "conformance_files::single_byte_ranges_in_every_form": {
+   "outcome": "passed"
+  },
+  "conformance_files::the_file_servers_own_sidecars_are_never_served": {
+   "outcome": "passed"
+  },
+  "conformance_files::unsatisfiable_ranges_get_416_with_the_current_length": {
+   "outcome": "passed"
+  },
+  "conformance_h1::a_chunked_body_with_extensions_and_trailers_is_read_to_its_end": {
+   "outcome": "passed"
+  },
+  "conformance_h1::a_client_that_takes_nothing_of_a_response_is_closed_after_the_keep_alive_timeout": {
+   "outcome": "passed"
+  },
+  "conformance_h1::a_request_hidden_in_a_body_is_never_served": {
+   "outcome": "passed"
+  },
+  "conformance_h1::a_request_that_asks_to_close_is_the_last_served": {
+   "outcome": "passed"
+  },
+  "conformance_h1::a_tls_connection_ends_with_a_closure_alert": {
+   "outcome": "passed"
+  },
+  "conformance_h1::an_8000_octet_request_line_is_served": {
+   "outcome": "passed"
+  },
+  "conformance_h1::an_absolute_form_target_replaces_host": {
+   "outcome": "passed"
+  },
+  "conformance_h1::an_http_1_0_client_gets_no_interim_response": {
+   "outcome": "passed"
+  },
+  "conformance_h1::empty_lines_before_a_request_are_ignored": {
+   "outcome": "passed"
+  },
+  "conformance_h1::host_may_be_absent_in_http_1_0_and_empty": {
+   "outcome": "passed"
+  },
+  "conformance_h1::malformed_and_ambiguous_heads_get_400_and_a_close": {
+   "outcome": "passed"
+  },
+  "conformance_h1::responses_without_content_carry_no_framing": {
+   "outcome": "passed"
+  },
+  "conformance_h2::a_client_that_never_acknowledges_settings_is_served": {
+   "outcome": "passed"
+  },
+  "conformance_h2::a_client_that_reads_nothing_holds_bounded_memory_and_is_closed": {
+   "outcome": "passed"
+  },
+  "conformance_h2::a_field_block_left_unfinished_ends_the_connection_at_the_header_timeout": {
+   "outcome": "passed"
+  },
+  "conformance_h2::a_field_block_that_never_ends_is_bounded_in_frames_and_bytes": {
+   "outcome": "passed"
+  },
+  "conformance_h2::a_request_for_a_host_without_a_site_is_misdirected": {
+   "outcome": "passed"
+  },
+  "conformance_h2::a_settings_frame_of_window_changes_costs_its_settings_plus_its_streams": {
+   "outcome": "passed"
+  },
+  "conformance_h2::a_stream_without_window_is_reset_after_the_keep_alive_timeout": {
+   "outcome": "passed"
+  },
+  "conformance_h2::a_window_opened_a_byte_at_a_time_gets_a_byte_at_a_time": {
+   "outcome": "passed"
+  },
+  "conformance_h2::cookie_crumbs_reach_the_origin_as_one_field": {
+   "outcome": "passed"
+  },
+  "conformance_h2::extended_connect_is_not_offered": {
+   "outcome": "passed"
+  },
+  "conformance_h2::field_blocks_that_decode_past_the_limits_are_refused_unkept": {
+   "outcome": "passed"
+  },
+  "conformance_h2::floods_of_frames_that_cost_more_than_they_carry_end_at_the_budget": {
+   "outcome": "passed"
+  },
+  "conformance_h2::h2c_is_not_negotiated_over_tls": {
+   "outcome": "passed"
+  },
+  "conformance_h2::made_you_reset_ends_the_connection_having_started_little_work": {
+   "outcome": "passed"
+  },
+  "conformance_h2::rapid_reset_ends_the_connection_having_started_little_work": {
+   "outcome": "passed"
+  },
+  "conformance_h2::streams_past_the_limit_are_refused_and_the_connection_goes_on": {
+   "outcome": "passed"
+  },
+  "conformance_h2::the_preface_on_a_cleartext_listener_is_answered_505": {
+   "outcome": "passed"
+  },
+  "conformance_h3::a_connect_request_is_not_implemented": {
+   "outcome": "passed"
+  },
+  "conformance_h3::a_connection_without_packets_closes_after_keep_alive": {
+   "outcome": "passed"
+  },
+  "conformance_h3::a_drain_closes_a_connection_whose_client_holds_the_goaway_back": {
+   "outcome": "passed"
+  },
+  "conformance_h3::a_field_name_that_is_no_token_resets_the_request": {
+   "outcome": "passed"
+  },
+  "conformance_h3::a_frame_out_of_place_is_refused_for_its_type_however_long": {
+   "outcome": "passed"
+  },
+  "conformance_h3::a_request_whose_body_neither_starts_nor_ends_is_answered_408_after_keep_alive": {
+   "outcome": "passed"
+  },
+  "conformance_h3::a_resumed_connection_sends_no_early_data": {
+   "outcome": "passed"
+  },
+  "conformance_h3::a_stream_whose_client_takes_nothing_is_reset_after_keep_alive": {
+   "outcome": "passed"
+  },
+  "conformance_h3::a_unidirectional_stream_of_unknown_type_is_stopped_and_the_connection_goes_on": {
+   "outcome": "passed"
+  },
+  "conformance_h3::an_early_hint_its_client_does_not_take_resets_the_stream_after_keep_alive": {
+   "outcome": "passed"
+  },
+  "conformance_h3::an_http2_frame_type_closes_the_connection_with_h3_frame_unexpected": {
+   "outcome": "passed"
+  },
+  "conformance_h3::connection_specific_fields_of_an_origin_stay_off_h3_responses": {
+   "outcome": "passed"
+  },
+  "conformance_h3::early_data_from_a_previous_hop_reaches_the_origin": {
+   "outcome": "passed"
+  },
+  "conformance_h3::malformed_pseudo_headers_and_names_reset_the_request": {
+   "outcome": "passed"
+  },
+  "conformance_h3::the_proxy_offers_no_datagrams": {
+   "outcome": "passed"
+  },
+  "conformance_hsts::a_redirected_site_sends_hsts_on_every_secure_response": {
+   "outcome": "passed"
+  },
+  "conformance_hsts::a_site_policy_is_sent_as_written": {
+   "outcome": "passed"
+  },
+  "conformance_hsts::a_site_without_the_redirect_sends_hsts_only_when_set": {
+   "outcome": "passed"
+  },
+  "conformance_hsts::an_origins_hsts_is_kept_and_a_headers_step_has_the_last_word": {
+   "outcome": "passed"
+  },
+  "conformance_hsts::max_age_zero_is_sent_to_end_a_policy": {
+   "outcome": "passed"
+  },
+  "conformance_hsts::the_plain_http_redirect_carries_no_hsts": {
+   "outcome": "passed"
+  },
+  "conformance_interactions::a_hash_balance_keys_on_the_client_a_trusted_proxy_names": {
+   "outcome": "passed"
+  },
+  "conformance_interactions::a_refused_request_that_expects_100_continue_never_gets_it": {
+   "outcome": "passed"
+  },
+  "conformance_interactions::a_step_cannot_label_a_body_with_a_coding_compression_did_not_apply": {
+   "outcome": "passed"
+  },
+  "conformance_interactions::a_tunnel_open_at_a_stop_runs_until_the_shutdown_deadline": {
+   "outcome": "passed"
+  },
+  "conformance_interactions::a_tunnel_outlives_a_reload_and_the_next_request_sees_the_new_config": {
+   "outcome": "passed"
+  },
+  "conformance_interactions::an_absolute_form_target_picks_the_site_and_the_host_its_origin_reads": {
+   "outcome": "passed"
+  },
+  "conformance_interactions::an_error_route_that_proxies_keeps_the_failed_requests_body_from_its_origin": {
+   "outcome": "passed"
+  },
+  "conformance_interactions::an_http_1_0_client_gets_a_compressed_body_delimited_by_the_close": {
+   "outcome": "passed"
+  },
+  "conformance_interactions::an_upgrade_a_local_route_answers_gets_the_page_and_keeps_its_connection": {
+   "outcome": "passed"
+  },
+  "conformance_interactions::an_upgrade_moves_to_the_next_origin_of_a_pool_when_one_refuses": {
+   "outcome": "passed"
+  },
+  "conformance_interactions::an_upgrade_through_an_encode_step_tunnels_uncompressed": {
+   "outcome": "passed"
+  },
+  "conformance_interactions::compression_leaves_encoded_partial_and_no_transform_answers_as_they_are": {
+   "outcome": "passed"
+  },
+  "conformance_interactions::the_client_a_trusted_proxy_names_has_a_rate_limit_bucket_of_its_own": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::a_103_after_the_final_response_is_dropped": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::a_103_passed_on_loses_the_fields_for_one_hop": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::a_body_cut_short_by_the_origin_is_not_presented_as_complete": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::a_post_without_a_body_does_not_move_to_another_origin": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::a_post_without_a_body_is_not_retried_on_a_fresh_connection": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::a_proxy_that_forwards_to_itself_ends_the_loop": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::a_request_passes_on_eight_103s_each_within_max_head_bytes": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::a_request_that_passed_a_103_on_stays_on_its_origin": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::a_response_marked_no_transform_is_not_compressed": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::a_step_with_early_hints_passes_a_103_on_before_the_final_response": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::a_steps_headers_override_the_client_address_fields": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::a_tunnel_delivers_what_a_side_sent_before_it_closed": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::an_absolute_form_target_replaces_the_host": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::an_error_route_answers_after_the_103_of_the_step_that_failed": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::an_http10_request_without_a_host_reaches_the_origin_with_one": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::an_http11_client_gets_no_103": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::an_http2_request_whose_host_disagrees_with_its_authority_is_refused": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::an_invalid_response_is_answered_502": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::an_origin_that_does_not_take_the_connection_in_time_is_answered_504": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::an_origin_that_refuses_the_connection_is_answered_502": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::an_origins_early_hints_are_not_forwarded": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::an_upgrade_in_an_http10_request_is_ignored": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::an_upgrade_to_h2c_is_not_forwarded": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::bytes_past_an_origins_content_length_are_not_forwarded": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::client_address_headers_off_passes_the_clients_fields_unchanged": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::early_hints_are_not_passed_on_by_default": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::end_to_end_request_fields_pass_in_order": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::fields_for_one_hop_do_not_reach_http2_and_http3_clients": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::fields_for_one_hop_do_not_reach_the_client": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::fields_for_one_hop_do_not_reach_the_origin": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::forged_client_address_fields_reach_the_origin_as_the_clients_address": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::http2_and_http3_requests_reach_an_http11_origin_with_host_and_one_cookie": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::only_x_real_ip_is_added_to_a_request_without_client_address_fields": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::the_gateway_speaks_its_own_http_version_both_ways": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::the_steps_that_edit_a_response_leave_its_103s_alone": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::underscore_spellings_of_forwarding_fields_do_not_reach_the_origin": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::underscore_spellings_pass_with_the_fields_a_step_does_not_write": {
+   "outcome": "passed"
+  },
+  "conformance_proxy::via_names_the_protocol_the_client_spoke": {
+   "outcome": "passed"
+  },
+  "conformance_tls::a_key_update_is_answered_and_both_directions_move_to_new_keys": {
+   "outcome": "passed"
+  },
+  "conformance_tls::a_name_matches_whatever_its_case_and_a_trailing_dot": {
+   "outcome": "passed"
+  },
+  "conformance_tls::a_renegotiation_is_refused_with_a_fatal_alert": {
+   "outcome": "passed"
+  },
+  "conformance_tls::a_tls_1_3_ticket_lives_twelve_hours_and_allows_no_early_data": {
+   "outcome": "passed"
+  },
+  "conformance_tls::alpn_prefers_h2_and_refuses_a_client_with_no_protocol_in_common": {
+   "outcome": "passed"
+  },
+  "conformance_tls::an_address_as_the_name_is_refused_like_no_name": {
+   "outcome": "passed"
+  },
+  "conformance_tls::an_unknown_name_draws_unrecognized_name_and_no_name_missing_extension": {
+   "outcome": "passed"
+  },
+  "conformance_tls::compression_is_never_negotiated": {
+   "outcome": "passed"
+  },
+  "conformance_tls::ecdhe_rsa_aes_128_gcm_on_p256_serves_http2_and_both_curves_negotiate": {
+   "outcome": "passed"
+  },
+  "conformance_tls::every_offered_suite_negotiates_and_serves": {
+   "outcome": "passed"
+  },
+  "conformance_tls::malformed_records_end_the_connection_with_the_alert_the_rfc_names": {
+   "outcome": "passed"
+  },
+  "conformance_tls::sessions_resume_only_for_the_name_they_were_made_for": {
+   "outcome": "passed"
+  },
+  "conformance_tls::sslkeylogfile_in_the_environment_gets_no_key": {
+   "outcome": "passed"
+  },
+  "conformance_tls::suites_without_aead_or_forward_secrecy_are_refused": {
+   "outcome": "passed"
+  },
+  "conformance_tls::the_certificate_is_chosen_by_name_exact_before_wildcard": {
+   "outcome": "passed"
+  },
+  "conformance_tls::the_server_prefers_aes_128_gcm_over_the_clients_order": {
+   "outcome": "passed"
+  },
+  "conformance_tls::tls_1_2_acknowledges_secure_renegotiation_and_the_extended_master_secret": {
+   "outcome": "passed"
+  },
+  "conformance_tls::tls_1_3_is_preferred_and_tls_1_2_carries_the_downgrade_sentinel": {
+   "outcome": "passed"
+  },
+  "conformance_tls::versions_before_tls_1_2_are_refused_with_protocol_version": {
+   "outcome": "passed"
+  },
+  "differential::a_broken_route_differs": {
+   "outcome": "passed"
+  },
+  "differential::apps": {
+   "outcome": "passed"
+  },
+  "differential::desktop": {
+   "outcome": "passed"
+  },
+  "differential::edge": {
+   "outcome": "passed"
+  },
+  "e2e_acme::a_bad_nonce_is_retried_with_the_refusals_nonce_and_an_invalid_one_is_ignored": {
+   "outcome": "passed"
+  },
+  "e2e_acme::a_certificate_is_renewed_two_thirds_into_its_life": {
+   "outcome": "passed"
+  },
+  "e2e_acme::a_chain_with_anything_but_certificates_is_rejected": {
+   "outcome": "passed"
+  },
+  "e2e_acme::a_rate_limited_order_is_retried_when_the_ca_says": {
+   "outcome": "passed"
+  },
+  "e2e_acme::a_renewal_that_cannot_write_its_chain_leaves_the_pair_on_disk_whole": {
+   "outcome": "passed"
+  },
+  "e2e_acme::a_retry_after_given_as_a_date_is_followed": {
+   "outcome": "passed"
+  },
+  "e2e_acme::a_tls_alpn01_validation_gets_its_certificate_and_ends_with_the_handshake": {
+   "outcome": "passed"
+  },
+  "e2e_acme::acme_tls_1_is_negotiated_only_for_a_pending_validation": {
+   "outcome": "passed"
+  },
+  "e2e_acme::an_http01_token_is_answered_while_its_validation_runs_and_withdrawn_after": {
+   "outcome": "passed"
+  },
+  "e2e_acme::an_order_is_fetched_again_no_sooner_than_a_long_retry_after": {
+   "outcome": "passed"
+  },
+  "e2e_acme::an_order_the_ca_is_still_issuing_is_fetched_again_only_when_the_ca_said": {
+   "outcome": "passed"
+  },
+  "e2e_acme::before_issuance_a_site_serves_a_self_signed_certificate_and_the_redirect": {
+   "outcome": "passed"
+  },
+  "e2e_acme::every_request_to_the_ca_carries_accept_language": {
+   "outcome": "passed"
+  },
+  "e2e_acme::http01_and_tls_alpn01_issue_and_the_state_directory_survives_a_restart": {
+   "outcome": "passed"
+  },
+  "e2e_acme::requests_are_signed_and_sent_as_rfc_8555_asks": {
+   "outcome": "passed"
+  },
+  "e2e_acme::the_authorization_is_polled_only_once_the_ca_has_asked_for_the_token": {
+   "outcome": "passed"
+  },
+  "e2e_acme::the_downloaded_chain_is_served_whole_and_the_keys_kept_private": {
+   "outcome": "passed"
+  },
+  "e2e_balance::a_fail_status_is_retried_and_the_last_one_is_passed_through": {
+   "outcome": "passed"
+  },
+  "e2e_balance::a_get_moves_to_another_origin_when_one_refuses_connections": {
+   "outcome": "passed"
+  },
+  "e2e_balance::a_hash_key_keeps_each_client_on_one_origin": {
+   "outcome": "passed"
+  },
+  "e2e_balance::a_pool_with_no_origin_left_answers_503_with_retry_after_through_an_error_route": {
+   "outcome": "passed"
+  },
+  "e2e_balance::a_post_with_a_body_is_not_retried_on_another_origin": {
+   "outcome": "passed"
+  },
+  "e2e_balance::an_active_check_takes_a_failing_origin_out_and_brings_it_back": {
+   "outcome": "passed"
+  },
+  "e2e_balance::an_origin_a_reload_stops_probing_comes_back_into_rotation": {
+   "outcome": "passed"
+  },
+  "e2e_balance::least_requests_and_p2c_send_to_every_origin": {
+   "outcome": "passed"
+  },
+  "e2e_balance::passive_checks_eject_a_refusing_origin_and_readmit_it_after_the_cooldown": {
+   "outcome": "passed"
+  },
+  "e2e_balance::round_robin_alternates_two_origins_and_weights_split_by_share": {
+   "outcome": "passed"
+  },
+  "e2e_h2::a_connection_the_proxy_closes_ends_with_its_goaway": {
+   "outcome": "passed"
+  },
+  "e2e_h2::a_hundred_streams_run_at_once_on_one_connection": {
+   "outcome": "passed"
+  },
+  "e2e_h2::a_proxied_response_without_a_date_is_forwarded_with_one": {
+   "outcome": "passed"
+  },
+  "e2e_h2::a_python_h2_client_loses_no_request_across_a_drain": {
+   "outcome": "passed"
+  },
+  "e2e_h2::an_event_stream_flows_event_by_event_and_a_reset_closes_its_origin": {
+   "outcome": "passed"
+  },
+  "e2e_h2::an_idle_connection_closes_and_an_open_stream_keeps_it": {
+   "outcome": "passed"
+  },
+  "e2e_h2::connect_is_not_implemented": {
+   "outcome": "passed"
+  },
+  "e2e_h2::curl_speaks_h2_to_the_binary": {
+   "outcome": "passed"
+  },
+  "e2e_h2::head_sends_the_length_and_no_body": {
+   "outcome": "passed"
+  },
+  "e2e_h2::heimdall_answers_the_same_over_h2_as_over_h1": {
+   "outcome": "passed"
+  },
+  "e2e_h2::one_mebibyte_bodies_cross_both_ways_under_flow_control": {
+   "outcome": "passed"
+  },
+  "e2e_h2::portfolio_answers_the_same_over_h2_as_over_h1": {
+   "outcome": "passed"
+  },
+  "e2e_h2::rst_stream_cancels_the_upstream_request": {
+   "outcome": "passed"
+  },
+  "e2e_h2::sigterm_sends_goaway_and_lets_open_streams_finish": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_body_left_unread_while_more_is_coming_leaves_the_core_serving": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_buffered_response_across_stream_windows": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_connection_outlives_the_changes_of_its_clients_address": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_data_frame_cut_short_by_the_end_of_the_stream_closes_with_h3_frame_error": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_frame_after_the_trailers_closes_with_h3_frame_unexpected": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_frame_cut_inside_its_fields_or_on_the_wrong_stream_closes_with_its_code": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_head_answered_408_is_released_while_the_client_holds_the_408_back": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_head_frame_longer_than_any_head_is_refused_unread": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_head_frame_longer_than_max_head_bytes_draws_431_before_its_payload": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_head_of_many_thousand_fields_is_refused_and_the_proxy_goes_on": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_head_with_too_many_fields_is_refused": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_long_unknown_frame_on_a_request_stream_is_skipped_unbuffered": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_long_unknown_frame_on_the_control_stream_is_skipped_unbuffered": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_megabyte_streams_both_ways_with_and_without_a_length": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_packet_of_a_connection_the_proxy_closed_draws_a_stateless_reset": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_pseudo_header_or_host_repeated_or_out_of_order_resets_the_request": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_qpack_stream_that_ends_or_carries_a_refused_instruction_closes_the_connection": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_request_past_the_goaway_is_reset_with_h3_request_rejected": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_response_sent_before_the_end_of_a_body_stops_it_with_h3_no_error": {
+   "outcome": "passed"
+  },
+  "e2e_h3::a_stream_that_ends_before_a_request_is_reset_with_h3_request_incomplete": {
+   "outcome": "passed"
+  },
+  "e2e_h3::alt_svc_on_tls_responses_of_http3_sites_only": {
+   "outcome": "passed"
+  },
+  "e2e_h3::an_address_not_validated_draws_three_times_what_it_sent_at_most": {
+   "outcome": "passed"
+  },
+  "e2e_h3::an_authority_with_userinfo_is_refused_before_it_picks_a_site": {
+   "outcome": "passed"
+  },
+  "e2e_h3::curl_gets_and_moves_a_megabyte_both_ways_over_h3": {
+   "outcome": "passed"
+  },
+  "e2e_h3::drain_sends_goaway_and_finishes_open_requests": {
+   "outcome": "passed"
+  },
+  "e2e_h3::each_address_of_an_http3_site_advertises_its_own_port": {
+   "outcome": "passed"
+  },
+  "e2e_h3::events_arrive_one_by_one": {
+   "outcome": "passed"
+  },
+  "e2e_h3::heads_sent_a_byte_at_a_time_cost_what_arrived_and_end_at_the_header_timeout": {
+   "outcome": "passed"
+  },
+  "e2e_h3::malformed_requests_are_reset_with_h3_message_error": {
+   "outcome": "passed"
+  },
+  "e2e_h3::many_connections_with_many_streams_each": {
+   "outcome": "passed"
+  },
+  "e2e_h3::push_the_proxy_never_offered_closes_the_connection": {
+   "outcome": "passed"
+  },
+  "e2e_h3::reload_under_load_loses_no_request": {
+   "outcome": "passed"
+  },
+  "e2e_h3::settings_repeated_or_past_any_use_close_the_connection": {
+   "outcome": "passed"
+  },
+  "e2e_h3::the_datagram_size_follows_what_the_path_carries": {
+   "outcome": "passed"
+  },
+  "e2e_h3::the_udp_port_reserved_for_the_proxy_goes_to_no_other_socket": {
+   "outcome": "passed"
+  },
+  "e2e_h3::trailers_are_checked_and_kept_from_the_origin": {
+   "outcome": "passed"
+  },
+  "e2e_limit::a_client_over_its_burst_gets_429_with_retry_after_and_the_error_route_sees_it": {
+   "outcome": "passed"
+  },
+  "e2e_limit::a_refused_client_is_admitted_again_after_the_wait_it_was_told": {
+   "outcome": "passed"
+  },
+  "e2e_limit::a_reload_keeps_the_buckets_of_an_unchanged_limit_and_resets_a_changed_one": {
+   "outcome": "passed"
+  },
+  "e2e_limit::clients_have_buckets_of_their_own_and_a_request_without_a_key_is_never_limited": {
+   "outcome": "passed"
+  },
+  "e2e_limit::every_connection_draws_on_the_same_bucket": {
+   "outcome": "passed"
+  },
+  "e2e_limit::only_the_steps_that_guard_a_limit_are_limited": {
+   "outcome": "passed"
+  },
+  "e2e_limit::the_default_key_is_the_clients_network": {
+   "outcome": "passed"
+  },
+  "e2e_metrics::counts_stay_exact_while_four_clients_run_through_fifty_reloads": {
+   "outcome": "passed"
+  },
+  "e2e_metrics::the_exposition_passes_promtool": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_405_from_files_names_the_methods_files_answer_only_when_answered_locally": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_burst_reuses_the_connections_of_the_burst_before": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_chunked_request_passes_through_byte_identical": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_chunked_response_passes_through_byte_identical": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_client_that_leaves_mid_download_closes_the_upstream_connection": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_client_that_leaves_mid_upload_closes_the_upstream_connection": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_client_that_leaves_while_the_origin_is_silent_closes_the_upstream_connection": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_close_delimited_origin_does_not_cost_the_client_its_connection": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_connection_the_origin_closed_while_idle_is_not_used": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_head_request_gets_the_head_only": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_megabyte_goes_up_and_down_intact": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_post_that_asks_to_upgrade_tunnels_bytes_both_ways": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_reload_keeps_the_pooled_connections_of_origins_that_stay": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_request_body_with_broken_chunk_framing_gets_400": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_request_for_no_site_or_with_a_bad_head_is_refused": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_request_that_dies_on_a_reused_connection_is_not_retried_for_post": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_request_that_dies_on_a_reused_connection_is_retried_for_get": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_response_without_a_date_is_forwarded_with_one": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_slow_request_head_is_cut_at_the_header_timeout": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_stripped_prefix_is_cut_from_the_forwarded_target": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_thousand_requests_reuse_one_upstream_connection": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_tls_upload_leaves_the_next_request_intact": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::a_websocket_echoes_through_the_proxy": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::an_error_route_forwards_the_clients_request_with_one_via": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::an_error_route_proxies_an_upgrade_request_without_the_upgrade": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::an_error_step_inside_an_error_route_answers_the_status_it_names": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::an_http_1_0_client_gets_a_body_it_can_read": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::an_https_origin_with_a_self_signed_certificate_is_reached_when_verification_is_off": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::an_idle_connection_is_closed_at_the_keep_alive_timeout": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::an_idle_upstream_connection_is_closed_after_its_idle_timeout": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::an_origin_that_answers_before_the_upload_ends_is_heard": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::an_oversized_head_gets_431": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::an_unread_request_body_is_skipped_to_keep_the_connection": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::an_upgrade_to_another_protocol_tunnels_bytes_both_ways": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::curl_moves_a_megabyte_up_and_down": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::expect_100_continue_is_answered_before_the_body_is_read": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::idle_origin_connections_give_their_descriptors_to_clients": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::large_bodies_cross_a_tls_connection_byte_identical": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::max_forwards_counts_down_on_trace_and_options_and_stops_at_zero": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::pipelined_requests_are_answered_in_order": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::reloads_under_keep_alive_load_lose_no_request": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::server_sent_events_arrive_one_by_one": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::strace_proxied_load": {
+   "outcome": "ignored",
+   "message": "run under strace on Linux"
+  },
+  "e2e_proxy::the_origin_gets_the_clients_request_with_forwarding_fields": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::the_trailer_field_passes_with_the_trailers_it_announces": {
+   "outcome": "passed"
+  },
+  "e2e_proxy::upstream_failures_go_through_the_error_routes": {
+   "outcome": "passed"
+  },
+  "e2e_sites::a_304_names_the_compressed_representation_it_revalidates": {
+   "outcome": "passed"
+  },
+  "e2e_sites::a_head_gets_the_compression_fields_of_its_get_from_a_file_and_from_an_origin": {
+   "outcome": "passed"
+  },
+  "e2e_sites::a_large_page_is_compressed_on_the_fly_and_a_large_file_is_sent_whole": {
+   "outcome": "passed"
+  },
+  "e2e_sites::heimdall_event_stream_is_not_buffered_or_compressed": {
+   "outcome": "passed"
+  },
+  "e2e_sites::heimdall_serves_its_app_shell_assets_and_api": {
+   "outcome": "passed"
+  },
+  "e2e_sites::portfolio_pages_are_negotiated_compressed_and_varied": {
+   "outcome": "passed"
+  },
+  "e2e_sites::the_heimdall_routing_table_holds_through_the_binary": {
+   "outcome": "passed"
+  },
+  "e2e_sites::the_portfolio_routing_table_holds_through_the_binary": {
+   "outcome": "passed"
+  },
+  "e2e_trust::a_trusted_peer_that_sends_no_usable_address_is_its_own_client": {
+   "outcome": "passed"
+  },
+  "e2e_trust::a_trusted_peers_cf_connecting_ip_is_the_client": {
+   "outcome": "passed"
+  },
+  "e2e_trust::an_untrusted_peers_headers_change_nothing": {
+   "outcome": "passed"
+  },
+  "e2e_trust::client_address_fields_name_the_client_a_trusted_peer_vouched_for": {
+   "outcome": "passed"
+  },
+  "e2e_trust::http2_requests_resolve_the_client_too": {
+   "outcome": "passed"
+  },
+  "e2e_trust::the_access_log_names_the_forwarded_client": {
+   "outcome": "passed"
+  },
+  "e2e_trust::without_trusted_proxies_the_peer_is_the_client": {
+   "outcome": "passed"
+  },
+  "e2e_trust::x_forwarded_for_gives_its_rightmost_untrusted_address": {
+   "outcome": "passed"
+  },
+  "e2e_trust::x_real_ip_is_the_client_of_a_trusted_peer": {
+   "outcome": "passed"
+  },
+  "e2e_upgrade::a_cleartext_tunnel_moves_to_the_new_process_with_what_it_holds": {
+   "outcome": "passed"
+  },
+  "e2e_upgrade::a_connection_made_after_a_handover_is_reported_is_served_by_the_new_process": {
+   "outcome": "passed"
+  },
+  "e2e_upgrade::a_program_that_cannot_take_over_leaves_the_running_one_serving": {
+   "outcome": "passed"
+  },
+  "e2e_upgrade::a_program_that_never_gets_ready_fails_the_reload_command_when_its_time_is_up": {
+   "outcome": "passed"
+  },
+  "e2e_upgrade::a_replaced_program_takes_over_under_load_without_failing_a_request": {
+   "outcome": "passed"
+  },
+  "e2e_upgrade::a_second_handover_leaves_the_udp_sockets_with_the_first_process_until_it_lets_go": {
+   "outcome": "passed"
+  },
+  "e2e_upgrade::a_stop_during_a_handover_stops_both_processes": {
+   "outcome": "passed"
+  },
+  "e2e_upgrade::a_tls12_tunnel_moves_to_the_new_process_with_what_it_holds": {
+   "outcome": "passed"
+  },
+  "e2e_upgrade::a_tls13_tunnel_moves_to_the_new_process_and_updates_its_keys_there": {
+   "outcome": "passed"
+  },
+  "e2e_upgrade::a_tls_session_of_the_old_process_resumes_on_the_new_one": {
+   "outcome": "passed"
+  },
+  "e2e_upgrade::a_tunnel_stays_in_the_old_process_when_the_new_program_takes_none": {
+   "outcome": "passed"
+  },
+  "e2e_upgrade::a_tunnel_the_new_process_refuses_stays_in_the_old_one": {
+   "outcome": "passed"
+  },
+  "e2e_upgrade::a_tunnel_to_a_tls_origin_stays_in_the_old_process": {
+   "outcome": "passed"
+  },
+  "e2e_upgrade::requests_in_flight_finish_on_the_old_process_while_the_new_one_serves": {
+   "outcome": "passed"
+  },
+  "e2e_upgrade::the_reload_command_cannot_ask_a_process_that_is_not_there": {
+   "outcome": "passed"
+  },
+  "e2e_upgrade::the_reload_command_succeeds_once_the_config_is_applied_or_the_new_program_serves": {
+   "outcome": "passed"
+  },
+  "h2spec::h2spec_passes_on_a_local_route_and_a_proxied_route": {
+   "outcome": "passed"
+  },
+  "h2spec::junit_reports_number_cases_within_their_section": {
+   "outcome": "passed"
+  },
+  "h3spec::h3spec_passes": {
+   "outcome": "passed"
+  },
+  "h3spec::reports_list_each_case_with_its_outcome": {
+   "outcome": "passed"
+  },
+  "lifecycle::a_first_request_that_follows_its_handshake_during_a_stop_is_answered": {
+   "outcome": "passed"
+  },
+  "lifecycle::a_reload_adds_and_removes_listeners_while_other_connections_keep_working": {
+   "outcome": "passed"
+  },
+  "lifecycle::a_tls_handshake_is_bounded_by_the_header_timeout": {
+   "outcome": "passed"
+  },
+  "lifecycle::a_tls_handshake_under_way_when_sigterm_arrives_gets_its_request_answered": {
+   "outcome": "passed"
+  },
+  "lifecycle::certificates_rotate_on_reload_and_a_broken_pair_keeps_the_last_good_one": {
+   "outcome": "passed"
+  },
+  "lifecycle::fifty_reloads_under_mixed_h1_h2_h3_load_fail_no_request": {
+   "outcome": "passed"
+  },
+  "lifecycle::reload_and_stop_follow_the_notify_reload_protocol": {
+   "outcome": "passed"
+  },
+  "lifecycle::sigterm_cuts_what_is_still_running_at_the_shutdown_deadline_and_exits_0": {
+   "outcome": "passed"
+  },
+  "lifecycle::sigterm_finishes_requests_in_flight_on_every_protocol_and_exits_0": {
+   "outcome": "passed"
+  }
+ }
+}
