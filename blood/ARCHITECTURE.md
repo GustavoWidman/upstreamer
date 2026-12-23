@@ -333,11 +333,39 @@ handshake is complete; an alert code on failure. No 0-RTT and no early data.
 
 ### upstream
 
+Connections and requests are the core's: here they are `u64`s it chose. Times are the core's
+monotonic milliseconds, and `now_s` whole seconds of a monotonic clock that all cores read alike.
+
 ```
-upstream.Table.pick(mut t, pool: u16, tried: upstream.Tried, hash: Option<u64>, now_s: u32) -> upstream.Pick
-    Pick: Origin(u16), or None { retry_after }
-upstream.Table.began / ended / succeeded / failed (mut t, origin: u16, ...)
-upstream.Health: one cell of atomics per origin, shared by the cores, kept across reloads by origin identity
+upstream.Upstreams: linear; the origins' health and the pools' tables, one holder per core, health shared between them
+    Upstreams.empty() / next(previous, origins: [plan.OriginSpec], pools: [plan.PoolPlan]) -> Upstreams   on the control thread
+    share(up) -> Upstreams / release(move up)     eligible(up, origin: u16, now_s) -> bool
+
+upstream.Pools: what a core keeps of its origins for as long as it lives
+    Pools.new()
+    adopt(mut l, move up, origins, seed, mut closing: Vec<u64>) -> Table      a new generation; close what is in `closing`
+    retire(mut l, move t: Table)                                              once no request uses the generation
+    opened / closed(mut l, slot)      every connection          began / ended(mut l, slot)      every attempt of a pool target
+    checkout(mut l, slot) -> Option<u64>      checkin(mut l, slot, conn, now_ms) -> Kept | Handed { job } | Close
+    forget(mut l, slot, conn) -> bool         an idle connection the poll found closed
+    sweep(mut l, current: Table, now_ms, mut closing)      shed(mut l, mut closing) -> bool
+    found_no_port(mut l, slot, now_ms) -> bool      held_back(mut l, slot, now_ms) -> Option<u64>
+    wait(mut l, slot, job)     unwait(mut l, slot, job) -> bool
+    resolved(l, slot, now_ms) -> [SocketAddr]       remember(mut l, slot, addrs, first, now_ms)
+upstream.Table: linear; one generation on one core. Table.slot(t, origin: u16) -> u32 is what connections carry
+    pick(mut t, l: Pools, pool: u16, tried: [u16], hash: Option<u64>, now_s) -> Origin(u16) | None { retry_after }
+        `hash` is route.key_hash(k, x, 0) under a `.Hash(k)` policy
+
+upstream.Attempts: one request's attempts
+    start(mut a, target: plan.Target)     is_pool(a) -> bool
+    next(a, mut t, l, hash, now_s) -> Origin(u16) | Failed(Failure) | NoOrigin { retry_after }
+    settle(mut a, t, mut l, origin, ended: Answered(status) | Failed(Failure), replayable, now_s) -> Settled { again, ejected_until }
+upstream.replayable(method, body_read, hints_sent)     redials(failure, reused, response_began, replayable)     Failure.status(f) -> u16
+
+upstream.Probes: a core's active checks
+    Probes.new(core, cores, seed)     adopt(mut p, t, origins, now_ms)     deadline(p) -> Option<u64>
+    next(mut p, now_ms) -> Option<ProbeStart { ticket, origin }>             until it answers none
+    finished(mut p, current: Table, ticket, passed) -> Option<Verdict { origin, down }>
 ```
 
 ### observe
