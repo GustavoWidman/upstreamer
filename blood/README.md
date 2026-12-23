@@ -32,6 +32,11 @@ The black-box tests take the program from `UPSTREAMER_BIN`. `suite/run.py run --
 they need. `suite/in-process.json` names the tests that call the Rust library and so say nothing
 about another program.
 
+    python3 pkg/secure/bogo/run.py    # BoringSSL's TLS test runner against pkg/secure; needs nix or Go
+
+It fetches BoringSSL at a fixed commit into a cache folder, and takes well under a minute once that
+is there. `pkg/secure/bogo/config.json` says which of the runner's tests are turned off, and why.
+
 ## Run
 
     OUT check config.json

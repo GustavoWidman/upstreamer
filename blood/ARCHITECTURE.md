@@ -383,6 +383,7 @@ Server.secrets(h, level) -> Option<Secrets>                 Handshake after the 
 Server.is_complete(h) -> bool                               the client's Finished verified
 Server.alpn(h) / server_name(h) / peer_transport_params(h) -> [u8]
 Server.suite(h) -> tls.CipherSuite     Server.resumed(h) / compat(h) -> bool     Server.wipe(mut h)
+Server.early_data(h) -> bool                                early data follows the ClientHello just fed: TCP drops it
 
 tls13.Client.new(seed, now_ms, move name: tls.ServerName, alpn: [u8], quic: bool, move ticket: Option<tls13.Ticket>) -> Client
 Client.feed(mut h, level, d: [u8], trust: tls13.Trust) fails { tls13.Alert }        Trust { roots: tls.TrustStore, verify: bool }
