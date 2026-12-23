@@ -1,0 +1,363 @@
+namespace msg
+
+fn text(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
+
+fn opt(d: Option<[u8]>) -> str { if d is .Some(v) { text(v) } else { "none" } }
+
+fn head(method: str, target: str, host: str) -> RequestHead {
+    let h = RequestHead.new()
+    h.set_line(method, target, .Http11) catch { BadPath {} => { h.push_field("refused", "") } }
+    h.push_field("Host", host)
+    h.push_field("Accept-Encoding", " br, gzip ")
+    h.push_field("X-Custom", "one")
+    h.push_field("x-custom", "two")
+    h.set_host(host)
+    h
+}
+
+fn line_ok(mut h: RequestHead, method: [u8], target: [u8], version: Version) -> bool {
+    h.set_line(method, target, version) catch { BadPath {} => { return false } }
+    true
+}
+
+fn rewrite_ok(mut h: RequestHead, uri: [u8]) -> bool {
+    h.rewrite(uri) catch { BadPath {} => { return false } }
+    true
+}
+
+fn upstream(h: RequestHead) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    h.write_upstream_target(mut out)
+    text(out)
+}
+
+fn listed(f: Fields) -> str {
+    let s = ""
+    for e in f.table {
+        if e.live {
+            s.push(text(e.name.get(f.buf)))
+            s.push("=")
+            s.push(text(e.value.get(f.buf)))
+            s.push(";")
+        }
+    }
+    s
+}
+
+test "the path and query of a clean target are its own bytes" {
+    let cases = [
+        ("/a/b?x=1", "/a/b", "x=1"),
+        ("/a//b?x", "/a/b", "x"),
+        ("/a?", "/a", ""),
+        ("http://h.example/p?q", "/p", "q"),
+        ("http://h.example", "/", "none"),
+        ("/", "/", "none"),
+    ]
+    for c in cases {
+        let h = head("GET", c.0, "h.example")
+        assert text(h.path()) == c.1
+        assert opt(h.query()) == c.2
+        assert text(h.raw_target()) == c.0
+    }
+    assert text(head("OPTIONS", "*", "h.example").path()) == "/"
+}
+
+test "request line and host" {
+    let h = head("GET", "/a/../b%20c?x=1&y", "Example.COM:8443")
+    assert h.method == .Get
+    assert text(h.method_bytes()) == "GET"
+    assert text(h.path()) == "/b c"
+    assert opt(h.query()) == "x=1&y"
+    assert text(h.host()) == "example.com"
+    assert text(h.raw_target()) == "/a/../b%20c?x=1&y"
+    assert h.target == .Original
+    let p = head("PURGE", "/", "[::1]:80")
+    assert p.method == .Other
+    assert text(p.method_bytes()) == "PURGE"
+    assert text(p.host()) == "[::1]"
+    assert p.query() is .None
+    assert Method.from_bytes("get") == .Other
+}
+
+test "hosts lose their port and trailing dot" {
+    let cases = [
+        ("a.example.:80", "a.example"), ("A.b", "a.b"), ("", ""), (":80", ""), (".", ""),
+        ("[::1", "[::1"), ("[::1].", "[::1]"), ("[", "["), ("a", "a"),
+    ]
+    for c in cases {
+        let h = RequestHead.new()
+        h.set_host(c.0)
+        assert text(h.host()) == c.1
+        h.fields.push("host", c.0)
+        h.set_host_at(h.fields.table[0].value)
+        assert text(h.host()) == c.1
+    }
+}
+
+test "absolute form sets the host" {
+    let h = RequestHead.new()
+    assert line_ok(mut h, "GET", "http://Example.org:80/x?q", .Http11)
+    assert text(h.host()) == "example.org"
+    assert text(h.path()) == "/x"
+    assert opt(h.query()) == "q"
+    for bad in ["ftp://x/", "", "x", "http:/", "http://", "http://a?q", "http://a#", "/a#b", "/a?b#c", "/../x"] {
+        h.clear()
+        assert line_ok(mut h, "GET", bad, .Http11) == (bad == "http://")
+    }
+}
+
+test "the asterisk is a target for OPTIONS only" {
+    let versions: [Version; 3] = [.Http11, .H2, .H3]
+    for v in versions {
+        let h = RequestHead.new()
+        assert line_ok(mut h, "OPTIONS", "*", v)
+        assert text(h.raw_target()) == "*"
+        for m in ["GET", "POST", "options"] {
+            h.clear()
+            assert !line_ok(mut h, m, "*", v)
+        }
+    }
+}
+
+test "fields by tag and name" {
+    let h = head("GET", "/", "a")
+    assert opt(h.fields.get(.AcceptEncoding)) == "br, gzip"
+    let .Some(custom) = HeaderName.parse("X-Custom") else {
+        assert false
+        return
+    }
+    let seen = ""
+    h.fields.values(custom) { v =>
+        seen.push(text(v))
+        seen.push(";")
+    }
+    assert seen == "one;two;"
+    h.fields.set(custom, "three")
+    let at: u64 = 0
+    assert opt(h.fields.next_value(custom, mut at)) == "three"
+    assert h.fields.next_value(custom, mut at) is .None
+    h.fields.remove(custom)
+    assert h.fields.get_named(custom) is .None
+    assert text(h.path()) == "/"
+    h.fields.set_known(.Vary, "Accept-Encoding")
+    h.fields.set_known(.Vary, "Cookie")
+    assert listed(h.fields) == "host=a;accept-encoding=br, gzip;vary=Cookie;"
+}
+
+test "a rollback restores the fields of its checkpoint" {
+    let f = Fields.new()
+    for i in 0..70 {
+        let n = "x-"
+        n.push("${i}")
+        f.push(n, "v")
+    }
+    let before = listed(f)
+    let c = Checkpoint.new()
+    f.checkpoint(mut c)
+    for n in ["x-3", "x-65"] {
+        if HeaderName.parse(n) is .Some(name) { f.remove(name) }
+    }
+    if HeaderName.parse("x-69") is .Some(name) { f.set(name, "edited") }
+    f.push("via", "1.1 upstreamer")
+    assert listed(f) != before
+    f.rollback(c)
+    assert listed(f) == before
+}
+
+test "header names are validated" {
+    let .Some(n) = HeaderName.parse("Cache-Control") else {
+        assert false
+        return
+    }
+    assert n.tag == .CacheControl && n.name == "Cache-Control" && n.lower == "cache-control"
+    for bad in ["", "bad name", "bad:name", "é"] { assert HeaderName.parse(bad) is .None }
+}
+
+test "every known tag is found by its name and has a bit of its own" {
+    let names = [
+        "host", "connection", "content-length", "transfer-encoding", "upgrade", "te", "trailer",
+        "keep-alive", "proxy-connection", "expect", "max-forwards", "accept-encoding", "if-match",
+        "if-none-match", "if-modified-since", "if-unmodified-since", "if-range", "range", "cookie",
+        "content-type", "content-encoding", "cache-control", "vary", "etag", "last-modified", "date",
+        "server", "alt-svc", "strict-transport-security", "x-forwarded-for", "x-forwarded-proto",
+        "x-forwarded-host",
+    ]
+    let bits = Known.bit(.Other)
+    for n in names {
+        let k = Known.from_lowercase(n)
+        assert k.name() == n && bits & k.bit() == 0
+        bits = bits | k.bit()
+        let miss = n.clone()
+        miss.push("x")
+        assert Known.from_lowercase(miss) == .Other
+    }
+    assert names.len() == 32
+}
+
+test "connection tokens" {
+    let f = Fields.new()
+    f.push("Connection", "keep-alive, Upgrade")
+    assert f.has_token(.Connection, "upgrade")
+    assert !f.has_token(.Connection, "close")
+}
+
+test "the fields a Connection names are dropped" {
+    let f = Fields.new()
+    f.push("Connection", "close, X-Hop,, content-length, Host")
+    f.push("x-hop", "1")
+    f.push("host", "h")
+    f.push("Content-Length", "3")
+    f.push("Cookie", "c")
+    f.push("x-stay", "2")
+    f.push("connection", "transfer-encoding, COOKIE")
+    f.drop_connection_named()
+    assert listed(f) == "connection=close, X-Hop,, content-length, Host;host=h;content-length=3;x-stay=2;connection=transfer-encoding, COOKIE;"
+}
+
+test "list elements" {
+    let seen = ""
+    let at: u64 = 0
+    while next_element(" a , b\t,,c,", mut at) is .Some(e) {
+        seen.push(text(e))
+        seen.push("|")
+    }
+    assert seen == "a|b||c||"
+}
+
+test "a received block is stored as its lines" {
+    let f = Fields.new()
+    f.buf.push_str("GET /")
+    let at = f.push_block("Host: a\r\nX-A:  b \r\n")
+    f.push_received(Span.of(at, at + 4), Span.of(at + 6, at + 7))
+    f.push_received(Span.of(at + 9, at + 12), Span.of(at + 15, at + 16))
+    assert listed(f) == "host=a;x-a=b;"
+    for e in f.table {
+        let v = e.value.end.to_u64()
+        assert std.bytes.eq(f.buf.view_range(v, v + 2), "\r\n")
+        assert std.bytes.eq(f.buf.view_range(e.name.end.to_u64(), e.value.start.to_u64()), ": ")
+    }
+}
+
+test "a value with a line break does not fit a line" {
+    let f = Fields.new()
+    f.append_known(.Vary, "a\r\nb: c")
+    f.append_known(.Server, "s")
+    f.append_known(.ETag, "a\0")
+    assert !f.fits_line(0) && f.fits_line(1) && !f.fits_line(2)
+}
+
+test "rewrite replaces the path and maybe the query" {
+    let h = head("GET", "/blog/post.mdx?x=1", "a")
+    assert rewrite_ok(mut h, "/_md/blog/post.md")
+    assert text(h.path()) == "/_md/blog/post.md"
+    assert opt(h.query()) == "x=1"
+    assert h.target == .Rebuilt
+    assert rewrite_ok(mut h, "/vnc.html?autoconnect=1")
+    assert opt(h.query()) == "autoconnect=1"
+    assert rewrite_ok(mut h, "/a%20b")
+    assert text(h.path()) == "/a%20b"
+    assert !rewrite_ok(mut h, "/../x")
+    assert !rewrite_ok(mut h, "")
+    assert text(h.path()) == "/a%20b"
+}
+
+test "strip_prefix ignores ASCII case" {
+    let h = head("GET", "/DAEMON/x?a=1", "a")
+    assert h.strip_prefix("/daemon")
+    assert text(h.path()) == "/x"
+    assert upstream(h) == "/x?a=1"
+    let other = head("GET", "/daemonx", "a")
+    assert !other.strip_prefix("/daemon")
+}
+
+test "strip_prefix keeps the raw target past the prefix" {
+    let h = head("GET", "/daemon/socket.io/?EIO=4&t=a%2Fb", "a")
+    assert h.strip_prefix("/daemon")
+    assert text(h.path()) == "/socket.io/"
+    assert h.target == .Original
+    assert upstream(h) == "/socket.io/?EIO=4&t=a%2Fb"
+
+    let whole = head("GET", "/daemon", "a")
+    assert whole.strip_prefix("/daemon/")
+    assert text(whole.path()) == "/" && whole.target == .Rebuilt
+
+    let boundary = head("GET", "/daemonx", "a")
+    assert !boundary.strip_prefix("/daemon")
+    assert text(boundary.path()) == "/daemonx"
+
+    let escaped = head("GET", "/%64aemon/x", "a")
+    assert escaped.strip_prefix("/daemon")
+    assert escaped.target == .Rebuilt
+}
+
+test "strip_prefix forwards the path the routes saw" {
+    let rebuilt = [
+        ("/dir/../dir/..QQYQlrtat", "/..QQYQlrtat", "/..QQYQlrtat"),
+        ("/dir/../dir/x?q=1", "/x", "/x?q=1"),
+        ("/dir/%2e%2e/dir/x", "/x", "/x"),
+    ]
+    for c in rebuilt {
+        let h = head("GET", c.0, "a")
+        assert h.strip_prefix("/dir")
+        assert text(h.path()) == c.1 && h.target == .Rebuilt && upstream(h) == c.2
+    }
+    // Bytes past the prefix that clean to the same path are kept as the client sent them.
+    for c in [("/dir//a%2Bb?sig=x%2F", "//a%2Bb?sig=x%2F"), ("/dir/./x", "/./x")] {
+        let h = head("GET", c.0, "a")
+        assert h.strip_prefix("/dir")
+        assert h.target == .Original && upstream(h) == c.1
+    }
+}
+
+test "the upstream target is raw until rebuilt" {
+    let h = head("GET", "/nix-cache-1/a%2Bb?X-Amz-Signature=x", "a")
+    assert upstream(h) == "/nix-cache-1/a%2Bb?X-Amz-Signature=x"
+    assert rewrite_ok(mut h, "/café x/")
+    assert upstream(h) == "/caf%C3%A9%20x/?X-Amz-Signature=x"
+}
+
+test "a server-wide OPTIONS goes on as an asterisk" {
+    assert upstream(head("OPTIONS", "*", "a")) == "*"
+    assert upstream(head("OPTIONS", "https://a:8", "a")) == "*"
+    assert upstream(head("OPTIONS", "http://a/", "a")) == "/"
+    assert upstream(head("GET", "http://a", "a")) == "/"
+}
+
+test "status text and bounds" {
+    assert Status.text(404) == "Not Found" && Status.text(599) == ""
+    assert !Status.is_valid(99) && !Status.is_valid(1000)
+    assert !Status.has_body(304) && !Status.has_body(103) && Status.has_body(200)
+}
+
+test "a head that has grown takes the next request without allocating" {
+    let h = head("GET", "/a/../b%20c?x=1&y", "Example.COM:8443")
+    let before = std.perf.heap_allocs()
+    for _ in 0..100 {
+        h.clear()
+        let _ = line_ok(mut h, "GET", "/a/../b%20c?x=1&y", .Http11)
+        h.push_field("Host", "Example.COM:8443")
+        h.push_field("Accept-Encoding", "br")
+        h.push_field("X-Custom", "one")
+        h.set_host("Example.COM:8443")
+        h.fields.set_known(.Vary, "x")
+        h.fields.drop_connection_named()
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "random edits of a random target never trap" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let alphabet: [u8] = "//..%2f?#aA:[]"
+    for _ in 0..3000 {
+        let t: Vec<u8> = []
+        if r.below(4) == 0 { t = std.bytes.of_str("http://") }
+        for _ in 0..r.below(16) { t.push(alphabet[r.below(alphabet.len())]) }
+        let h = RequestHead.new()
+        if !line_ok(mut h, "GET", t, .Http11) { continue }
+        assert h.path()[0] == '/'
+        let _ = h.strip_prefix(t.view_of()[0..r.below(t.len() + 1)])
+        assert h.path()[0] == '/'
+        let _ = rewrite_ok(mut h, t)
+        assert upstream(h).len() > 0
+    }
+}

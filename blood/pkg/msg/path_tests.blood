@@ -1,0 +1,138 @@
+namespace msg
+
+fn clean(raw: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("junk")
+    if clean_path(raw, mut out) is .Some(s) {
+        if s.end.to_u64() != out.len() { "not at the end" }
+        else { std.text.from_utf8_lossy(s.get(out)) }
+    } else if out.len() == 4 { "refused" }
+    else { "left bytes behind" }
+}
+
+test "clean_path resolves dot segments" {
+    assert clean("/") == "/"
+    assert clean("/a/b") == "/a/b"
+    assert clean("/a/./b") == "/a/b"
+    assert clean("/a/../b") == "/b"
+    assert clean("/a/b/..") == "/a/"
+    assert clean("/a/.") == "/a/"
+    assert clean("/a/..") == "/"
+    assert clean("/a/b/../../c/d") == "/c/d"
+}
+
+test "clean_path merges slashes and keeps a trailing one" {
+    assert clean("//a///b") == "/a/b"
+    assert clean("/blog/") == "/blog/"
+    assert clean("/blog//") == "/blog/"
+    assert clean("//") == "/"
+}
+
+test "clean_path decodes before it resolves" {
+    assert clean("/a/%2e%2e/b") == "/b"
+    assert clean("/a%2F..%2Fb") == "/b"
+    assert clean("/caf%C3%A9") == "/café"
+    assert clean("/a%20b") == "/a b"
+}
+
+test "clean_path refuses escapes above the root and bad input" {
+    let bad = ["/..", "/a/../..", "/%2e%2e/etc/passwd", "/%zz", "/%2", "/%", "a/b", "", "%2fa/../.."]
+    for raw in bad { assert clean(raw) == "refused" }
+}
+
+test "clean_path keeps control bytes for matchers" {
+    assert clean("/a%00b") == "/a\0b"
+}
+
+test "a path taken as clean is its own clean path" {
+    let paths = [
+        "/", "/a", "/a/", "/a/b", "/a.b/c.", "/a-b_c~d", "//", "/a//b", "/.", "/..", "/./a", "/a/.",
+        "/a/..", "/a/.b", "/.well-known/x", "/%41", "/a%2Fb", "/a/b/", "a", "", "/a b", "/a\0b",
+    ]
+    for raw in paths {
+        if is_clean(raw) { assert clean(raw) == raw }
+    }
+    assert is_clean("/1k") && is_clean("/a/b/") && is_clean("/")
+    assert !is_clean("/a//b") && !is_clean("/a/./b") && !is_clean("/%61") && !is_clean("a")
+}
+
+test "clean_path traversal cases" {
+    let bad = [
+        "/%2E%2E/etc/passwd", "/%2e%2E/", "/a/%2e%2e/%2e%2e/b", "/..%2f", "/a/..%2F..%2Fb",
+        "/./../x", "//..//x", "/a/b/../../../c", "/.%2e",
+    ]
+    for raw in bad { assert clean(raw) == "refused" }
+    // Escapes decode once: a double-encoded or overlong dot is a name, not a dot segment.
+    assert clean("/%252e%252e/x") == "/%2e%2e/x"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let .Some(s) = clean_path("/%c0%ae%c0%ae/x", mut out) else { assert false
+        return }
+    assert std.bytes.eq(s.get(out), [47u8, 0xc0, 0xae, 0xc0, 0xae, 47, 120])
+    assert clean("/..;/x") == "/..;/x"
+    assert clean("/...") == "/..."
+    assert clean("/a\\..\\b") == "/a\\..\\b"
+    assert clean("/a/b/%2e/./c/%2E%2E") == "/a/b/"
+    let deep = ""
+    for _ in 0..40 { deep.push("/a") }
+    for _ in 0..40 { deep.push("/..") }
+    assert clean(deep) == "/"
+    deep.push("/..")
+    assert clean(deep) == "refused"
+}
+
+/// The rules of `clean_path` with a list of segments, to compare with.
+fn clean_by_segments(raw: [u8]) -> Option<Vec<u8>> {
+    let d: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '%' {
+            if raw.len() - i < 3 { return .None }
+            d.push(hex(raw[i + 1])? * 16 + hex(raw[i + 2])?)
+            i += 3
+        } else {
+            d.push(raw[i])
+            i += 1
+        }
+    }
+    if d.len() == 0 || d[0] != '/' { return .None }
+    let segments: Vec<Vec<u8>> = []
+    let trailing = false
+    let from: u64 = 1
+    for at in 1..d.len() + 1 {
+        if at == d.len() || d[at] == '/' {
+            let s = d.view_of()[from..at].to_vec()
+            from = at + 1
+            let up = std.bytes.eq(s, "..")
+            trailing = up || s.len() == 0 || std.bytes.eq(s, ".")
+            if up {
+                if segments.len() == 0 { return .None }
+                segments.truncate(segments.len() - 1)
+            } else if !trailing { segments.push(move s) }
+        }
+    }
+    let out: Vec<u8> = []
+    for s in segments {
+        out.push('/')
+        for b in s { out.push(b) }
+    }
+    if trailing || out.len() == 0 { out.push('/') }
+    .Some(move out)
+}
+
+test "random paths clean as their segments say" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let alphabet: [u8] = "//..%2eEfF5a\0"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..4000 {
+        let raw: Vec<u8> = ['/']
+        for _ in 0..r.below(14) { raw.push(alphabet[r.below(alphabet.len())]) }
+        out.clear()
+        let got = clean_path(raw, mut out)
+        if clean_by_segments(raw) is .Some(want) {
+            let .Some(s) = got else { assert false
+        return }
+            assert std.bytes.eq(s.get(out), want)
+            if is_clean(raw) { assert std.bytes.eq(raw, want) }
+        } else { assert got is .None && out.len() == 0 }
+    }
+}

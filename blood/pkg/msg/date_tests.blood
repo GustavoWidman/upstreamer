@@ -1,0 +1,58 @@
+namespace msg.date
+
+fn written(t: i64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write(t, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+test "HTTP dates" {
+    assert written(784111777) == "Sun, 06 Nov 1994 08:49:37 GMT"
+    assert written(0) == "Thu, 01 Jan 1970 00:00:00 GMT"
+    assert written(951782400) == "Tue, 29 Feb 2000 00:00:00 GMT"
+    assert written(253402300799) == "Fri, 31 Dec 9999 23:59:59 GMT"
+    assert written(-1) == "Wed, 31 Dec 1969 23:59:59 GMT"
+    assert parse("Sun, 06 Nov 1994 08:49:37 GMT") == .Some(784111777)
+    assert parse("Tue, 29 Feb 2000 00:00:00 GMT") == .Some(951782400)
+    assert parse("Sunday, 06-Nov-94 08:49:37 GMT") == .Some(784111777)
+    assert parse("Sun Nov  6 08:49:37 1994") == .Some(784111777)
+    assert parse("Sun Nov 06 08:49:37 1994") == .Some(784111777)
+    let bad = [
+        "Sun, 06 Nov 1994 08:49:37 UTC", "Sun, 06 Nov 1994 24:49:37 GMT", "Sun, 06 Xyz 1994 08:49:37 GMT",
+        "Sun, 06-Nov-94 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 UTC", "Sun Nov  6 08:49:37 94",
+        "Xyz Nov  6 08:49:37 1994", "", ",", "Sun,",
+    ]
+    for b in bad { assert parse(b) is .None }
+}
+
+test "a time out of range is written as the nearest year" {
+    assert written(-9223372036854775808) == "Sat, 01 Jan 0000 00:00:00 GMT"
+    assert written(9223372036854775807) == "Fri, 31 Dec 9999 23:59:59 GMT"
+}
+
+test "two-digit years are at most 50 years ahead" {
+    assert two_digit_year(94, 2026) == 1994
+    assert two_digit_year(37, 2026) == 2037
+    assert two_digit_year(76, 2026) == 2076
+    assert two_digit_year(77, 2026) == 1977
+    assert two_digit_year(0, 2099) == 2100
+}
+
+test "what is written is read back" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for _ in 0..2000 {
+        let t = r.range_i64(-62167219200, 253402300799)
+        assert parse(written(t)) == .Some(t)
+    }
+}
+
+test "damaged dates never trap" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    let good = ["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994"]
+    for _ in 0..3000 {
+        let d = std.bytes.of_str(good[r.below(3)])
+        d[r.below(d.len())] = r.below(256).to_u8()
+        let _ = parse(d.view_of()[0..r.below(d.len() + 1)])
+        let _ = parse(d)
+    }
+}
