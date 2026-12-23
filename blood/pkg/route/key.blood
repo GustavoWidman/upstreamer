@@ -46,41 +46,8 @@ fn joined(mut x: exchange.Exchange, name: msg.HeaderName) -> Option<[u8]> from {
     .Some(exchange.text_since(x.arena, start).get(x.arena))
 }
 
-// The 64-bit hash of rustc-hash 2 for one byte string: a wyhash-like mix of 16-byte blocks, then
-// one step of a multiplicative hash that takes the seed. Not collision resistant without a
-// secret seed.
-
-priv const K: u64 = 0xf135_7aea_2e62_a9c5
-priv const SEED1: u64 = 0x243f_6a88_85a3_08d3
-priv const SEED2: u64 = 0x1319_8a2e_0370_7344
-priv const NO_COLLAPSE: u64 = 0xa409_3822_299f_31d0
-
+/// The 64-bit hash of rustc-hash 2 for one byte string. Not collision resistant without a secret
+/// seed.
 pub fn hash_bytes(d: [u8], seed: u64) -> u64 {
-    let n = d.len()
-    let s0 = SEED1
-    let s1 = SEED2
-    if n > 16 {
-        let at: u64 = 0
-        while at < n - 16 {
-            let t = fold(s0 ^ std.bytes.load_u64_le(d, at), NO_COLLAPSE ^ std.bytes.load_u64_le(d, at + 8))
-            s0 = s1
-            s1 = t
-            at = at + 16
-        }
-        s0 = s0 ^ std.bytes.load_u64_le(d, n - 16)
-        s1 = s1 ^ std.bytes.load_u64_le(d, n - 8)
-    } else if n >= 8 {
-        s0 = s0 ^ std.bytes.load_u64_le(d, 0)
-        s1 = s1 ^ std.bytes.load_u64_le(d, n - 8)
-    } else if n >= 4 {
-        s0 = s0 ^ std.bytes.load_u32_le(d, 0).to_u64()
-        s1 = s1 ^ std.bytes.load_u32_le(d, n - 4).to_u64()
-    } else if n > 0 {
-        s0 = s0 ^ d[0].to_u64()
-        s1 = s1 ^ ((d[n - 1].to_u64() << 8) | d[n / 2].to_u64())
-    }
-    seed.wrapping_add(fold(s0, s1) ^ n).wrapping_mul(K).rotate_left(26)
+    seed.wrapping_add(msg.mix_bytes(d)).wrapping_mul(msg.HASH_STEP).rotate_left(26)
 }
-
-@inline
-fn fold(a: u64, b: u64) -> u64 { a.wrapping_mul(b) ^ std.u64.mul_hi(a, b) }

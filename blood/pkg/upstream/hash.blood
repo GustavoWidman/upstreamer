@@ -13,11 +13,6 @@ priv fn identity(o: plan.OriginSpec) -> Identity {
 // the origin has TLS, its host, its port, its server name and whether that is verified. A
 // balancer that hashes this way sends each key to the same origin.
 
-priv const K: u64 = 0xf135_7aea_2e62_a9c5
-priv const SEED1: u64 = 0x243f_6a88_85a3_08d3
-priv const SEED2: u64 = 0x1319_8a2e_0370_7344
-priv const NO_COLLAPSE: u64 = 0xa409_3822_299f_31d0
-
 priv fn identity_hash(o: plan.OriginSpec) -> u64 {
     let h = add(0, if o.tls is .Some { 1 } else { 0 })
     h = add(add_text(h, o.host), o.port.to_u64())
@@ -35,38 +30,11 @@ priv fn identity_hash(o: plan.OriginSpec) -> u64 {
 }
 
 @inline
-priv fn add(h: u64, x: u64) -> u64 { h.wrapping_add(x).wrapping_mul(K) }
+priv fn add(h: u64, x: u64) -> u64 { h.wrapping_add(x).wrapping_mul(msg.HASH_STEP) }
 
 /// A string's bytes and the 0xff that ends it.
-priv fn add_text(h: u64, d: [u8]) -> u64 {
-    let n = d.len()
-    let s0 = SEED1
-    let s1 = SEED2
-    if n > 16 {
-        let at: u64 = 0
-        while at < n - 16 {
-            let t = fold(s0 ^ std.bytes.load_u64_le(d, at), NO_COLLAPSE ^ std.bytes.load_u64_le(d, at + 8))
-            s0 = s1
-            s1 = t
-            at += 16
-        }
-        s0 = s0 ^ std.bytes.load_u64_le(d, n - 16)
-        s1 = s1 ^ std.bytes.load_u64_le(d, n - 8)
-    } else if n >= 8 {
-        s0 = s0 ^ std.bytes.load_u64_le(d, 0)
-        s1 = s1 ^ std.bytes.load_u64_le(d, n - 8)
-    } else if n >= 4 {
-        s0 = s0 ^ std.bytes.load_u32_le(d, 0).to_u64()
-        s1 = s1 ^ std.bytes.load_u32_le(d, n - 4).to_u64()
-    } else if n > 0 {
-        s0 = s0 ^ d[0].to_u64()
-        s1 = s1 ^ ((d[n - 1].to_u64() << 8) | d[n / 2].to_u64())
-    }
-    add(add(h, fold(s0, s1) ^ n), 0xff)
-}
-
 @inline
-priv fn fold(a: u64, b: u64) -> u64 { a.wrapping_mul(b) ^ std.u64.mul_hi(a, b) }
+priv fn add_text(h: u64, d: [u8]) -> u64 { add(add(h, msg.mix_bytes(d)), 0xff) }
 
 /// The 64-bit finaliser of MurmurHash3: hashes that differ in a few low bits get unrelated walks
 /// and slots.
