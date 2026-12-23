@@ -1,0 +1,131 @@
+namespace h2
+
+/// Pairs remembered from their first sending, by hash.
+priv const SEEN: u64 = 32
+
+/// The encoder of response field blocks (RFC 7541). It indexes a field the second time a
+/// connection sends it, so a field that never repeats (a length, a validator of one resource)
+/// costs its literal once and never evicts a field that does repeat.
+struct Encoder {
+    table: Table,
+    /// The smallest table size in use since the last block, when it changed: announced at the
+    /// start of the next block (RFC 7541 4.2).
+    priv shrunk_to: Option<u64>,
+    priv seen: [u32; 32],
+    priv seen_next: u64,
+    /// Stays the same exactly as long as a block encoded now may be sent again byte for byte:
+    /// the table is unchanged, and nothing in the block would be encoded shorter a second time.
+    changes: u64,
+}
+
+fn Encoder.new() -> Encoder {
+    Encoder { table: Table.new(), shrunk_to: .None, seen: [0u32; 32], seen_next: 0, changes: 0 }
+}
+
+/// Applies the peer's SETTINGS_HEADER_TABLE_SIZE: the table never grows past `TABLE_SIZE`, and
+/// shrinks to a smaller limit.
+fn Encoder.set_limit(mut e: Encoder, limit: u32) {
+    let max = min(limit.to_u64(), TABLE_SIZE)
+    if max == e.table.max { return }
+    e.shrunk_to = .Some(if e.shrunk_to is .Some(low) { min(low, max) } else { max })
+    e.table.set_max(max)
+    e.changes += 1
+}
+
+/// Starts a field block: announces a changed table size.
+fn Encoder.begin(mut e: Encoder, mut out: std.bytes.Bytes) {
+    if e.shrunk_to is .Some(low) {
+        if low < e.table.max { put_integer(mut out, 5, 0x20, low) }
+        put_integer(mut out, 5, 0x20, e.table.max)
+        e.shrunk_to = .None
+        e.changes += 1
+    }
+}
+
+/// Appends `:status`.
+fn Encoder.status(mut e: Encoder, mut out: std.bytes.Bytes, code: u16) {
+    let index: u8 = match code {
+        200 => 8,
+        204 => 9,
+        206 => 10,
+        304 => 11,
+        400 => 12,
+        404 => 13,
+        500 => 14,
+        _ => {
+            let digits: [u8; 3] = [
+                '0' + (code / 100 % 10).to_u8(), '0' + (code / 10 % 10).to_u8(), '0' + (code % 10).to_u8(),
+            ]
+            return e.field(mut out, ":status", digits)
+        }
+    }
+    out.push_byte(0x80 | index)
+}
+
+/// Appends a field: as an index when the table has the pair, else as a literal, which enters the
+/// table when the connection has sent the pair before. Whitespace around the value is cut, and a
+/// value a field may not hold is left out (RFC 9113 8.2.1).
+fn Encoder.field(mut e: Encoder, mut out: std.bytes.Bytes, name: [u8], untrimmed: [u8]) {
+    let value = std.bytes.trim_ascii(untrimmed)
+    let hash = pair_hash(name, value)
+    if e.table.find(hash, name, value) is .Some(back) {
+        return put_integer(mut out, 7, 0x80, STATIC_LEN + 1 + back)
+    }
+    if pseudo.has_control(value) { return }
+    e.changes += 1
+    let named = static_name(name)
+    let fits = name.len() + value.len() + ENTRY_OVERHEAD <= e.table.max / 2
+    if fits && e.seen_before(hash) {
+        put_integer(mut out, 6, 0x40, named)
+        e.table.insert(name, value, hash, .None)
+    } else {
+        put_integer(mut out, 4, 0x00, named)
+    }
+    put_literal(mut out, named, name, value)
+}
+
+/// Appends a field no table should hold (RFC 7541 7.1.3): a literal never indexed.
+fn Encoder.sensitive(mut out: std.bytes.Bytes, name: [u8], untrimmed: [u8]) {
+    let value = std.bytes.trim_ascii(untrimmed)
+    if pseudo.has_control(value) { return }
+    let named = static_name(name)
+    put_integer(mut out, 4, 0x10, named)
+    put_literal(mut out, named, name, value)
+}
+
+priv fn Encoder.seen_before(mut e: Encoder, hash: u32) -> bool {
+    for h in e.seen {
+        if h == hash { return true }
+    }
+    e.seen[e.seen_next] = hash
+    e.seen_next = (e.seen_next + 1) % SEEN
+    false
+}
+
+/// The name (unless the representation before it carried its static index) and the value, as raw
+/// strings.
+priv fn put_literal(mut out: std.bytes.Bytes, named: u64, name: [u8], value: [u8]) {
+    if named == 0 {
+        put_integer(mut out, 7, 0, name.len())
+        out.push_bytes(name)
+    }
+    put_integer(mut out, 7, 0, value.len())
+    out.push_bytes(value)
+}
+
+fn put_integer(mut out: std.bytes.Bytes, prefix: u32, flags: u8, value: u64) {
+    let mask = (1u64 << prefix) - 1
+    if value < mask { return out.push_byte(flags | value.to_u8()) }
+    out.push_byte(flags | mask.to_u8())
+    let rest = value - mask
+    while rest >= 0x80 {
+        out.push_byte((rest & 0x7f).to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+priv fn pair_hash(name: [u8], value: [u8]) -> u32 {
+    let h = std.hash.wyhash(value, std.hash.wyhash(name, 0))
+    ((h ^ (h >> 32)) & 0xffff_ffff).to_u32()
+}

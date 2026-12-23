@@ -1,0 +1,72 @@
+/// The static table of HPACK (RFC 7541 Appendix A).
+namespace h2
+
+/// Its entries: indices 1 to 61 of the protocol.
+priv const STATIC_LEN: u64 = 61
+
+priv const STATIC_NAMES: [[u8]; 61] = [
+    b":authority", b":method", b":method", b":path",
+    b":path", b":scheme", b":scheme", b":status",
+    b":status", b":status", b":status", b":status",
+    b":status", b":status", b"accept-charset", b"accept-encoding",
+    b"accept-language", b"accept-ranges", b"accept", b"access-control-allow-origin",
+    b"age", b"allow", b"authorization", b"cache-control",
+    b"content-disposition", b"content-encoding", b"content-language", b"content-length",
+    b"content-location", b"content-range", b"content-type", b"cookie",
+    b"date", b"etag", b"expect", b"expires",
+    b"from", b"host", b"if-match", b"if-modified-since",
+    b"if-none-match", b"if-range", b"if-unmodified-since", b"last-modified",
+    b"link", b"location", b"max-forwards", b"proxy-authenticate",
+    b"proxy-authorization", b"range", b"referer", b"refresh",
+    b"retry-after", b"server", b"set-cookie", b"strict-transport-security",
+    b"transfer-encoding", b"user-agent", b"vary", b"via",
+    b"www-authenticate",
+]
+
+priv const STATIC_VALUES: [[u8]; 61] = [
+    b"", b"GET", b"POST", b"/", b"/index.html", b"http", b"https", b"200",
+    b"204", b"206", b"304", b"400", b"404", b"500", b"", b"gzip, deflate",
+    b"", b"", b"", b"", b"", b"", b"", b"",
+    b"", b"", b"", b"", b"", b"", b"", b"",
+    b"", b"", b"", b"", b"", b"", b"", b"",
+    b"", b"", b"", b"", b"", b"", b"", b"",
+    b"", b"", b"", b"", b"", b"", b"", b"",
+    b"", b"", b"", b"", b"",
+]
+
+priv fn judge_static() -> [pseudo.Judged; 61] {
+    let t = [pseudo.Judged.of("", ""); 61]
+    for i in 0..STATIC_LEN { t[i] = pseudo.Judged.of(STATIC_NAMES[i], STATIC_VALUES[i]) }
+    t
+}
+
+/// The entries judged, as a dynamic entry is when it is added, so a field sent by a static
+/// index is not judged again on every request.
+priv const STATIC_JUDGED: [pseudo.Judged; 61] = judge_static()
+
+/// The static index of a field name a response may carry; 0 when it has none.
+fn static_name(name: [u8]) -> u64 {
+    let at: u64 = match name.len() {
+        3 => if std.bytes.eq(name, "age") { 21 } else { 60 },
+        4 => if std.bytes.eq(name, "date") { 33 } else if std.bytes.eq(name, "etag") { 34 }
+            else if std.bytes.eq(name, "vary") { 59 } else { 45 },
+        5 => 22,
+        6 => 54,
+        7 => if std.bytes.eq(name, "expires") { 36 } else if std.bytes.eq(name, "refresh") { 52 } else { 8 },
+        8 => 46,
+        10 => 55,
+        11 => 53,
+        12 => 31,
+        13 => if std.bytes.eq(name, "cache-control") { 24 } else if std.bytes.eq(name, "accept-ranges") { 18 }
+            else if std.bytes.eq(name, "content-range") { 30 } else { 44 },
+        14 => 28,
+        16 => if std.bytes.eq(name, "content-encoding") { 26 } else if std.bytes.eq(name, "content-language") { 27 }
+            else if std.bytes.eq(name, "content-location") { 29 } else { 61 },
+        18 => 48,
+        19 => 25,
+        25 => 56,
+        27 => 20,
+        _ => return 0,
+    }
+    if std.bytes.eq(name, STATIC_NAMES[at - 1]) { at } else { 0 }
+}

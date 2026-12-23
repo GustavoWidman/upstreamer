@@ -1,0 +1,172 @@
+/// HTTP/2 frame layout (RFC 9113 sections 4 and 6): the 9-byte header, the payload pieces a
+/// server reads, and the frames it writes.
+namespace h2
+
+/// Octets of a frame header.
+const HEADER_LEN: u64 = 9
+/// The largest payload accepted and sent: the protocol's initial SETTINGS_MAX_FRAME_SIZE, which
+/// this server never raises and every peer accepts.
+const MAX_FRAME: u64 = 16_384
+/// What a client sends first (RFC 9113 3.4).
+const PREFACE: [u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+/// The largest stream identifier.
+const MAX_STREAM_ID: u32 = 0x7fff_ffff
+
+const DATA: u8 = 0
+const HEADERS: u8 = 1
+const PRIORITY: u8 = 2
+const RST_STREAM: u8 = 3
+const SETTINGS: u8 = 4
+const PUSH_PROMISE: u8 = 5
+const PING: u8 = 6
+const GOAWAY: u8 = 7
+const WINDOW_UPDATE: u8 = 8
+const CONTINUATION: u8 = 9
+
+const END_STREAM: u8 = 0x1
+const ACK: u8 = 0x1
+const END_HEADERS: u8 = 0x4
+const PADDED: u8 = 0x8
+const PRIORITY_FLAG: u8 = 0x20
+
+const SETTINGS_HEADER_TABLE_SIZE: u16 = 1
+const SETTINGS_ENABLE_PUSH: u16 = 2
+const SETTINGS_MAX_CONCURRENT_STREAMS: u16 = 3
+const SETTINGS_INITIAL_WINDOW_SIZE: u16 = 4
+const SETTINGS_MAX_FRAME_SIZE: u16 = 5
+const SETTINGS_MAX_HEADER_LIST_SIZE: u16 = 6
+/// RFC 9218 2.1: this endpoint ignores RFC 7540 stream priorities.
+const SETTINGS_NO_RFC7540_PRIORITIES: u16 = 9
+
+/// Error codes (RFC 9113 section 7).
+@derive(Copy, Eq)
+pub enum Reason {
+    NoError, Protocol, Internal, FlowControl, StreamClosed, FrameSize, RefusedStream, Cancel,
+    Compression, EnhanceYourCalm,
+}
+
+pub fn Reason.code(r: Reason) -> u32 {
+    match r {
+        .NoError => 0,
+        .Protocol => 1,
+        .Internal => 2,
+        .FlowControl => 3,
+        .StreamClosed => 5,
+        .FrameSize => 6,
+        .RefusedStream => 7,
+        .Cancel => 8,
+        .Compression => 9,
+        .EnhanceYourCalm => 11,
+    }
+}
+
+@derive(Copy, Eq)
+struct FrameHead {
+    /// Octets of payload after the header.
+    len: u64,
+    kind: u8,
+    flags: u8,
+    stream: u32,
+}
+
+/// The header at `at` in `d`, once all 9 octets are there.
+fn FrameHead.parse(d: [u8], at: u64) -> Option<FrameHead> {
+    if at > d.len() || d.len() - at < HEADER_LEN { return .None }
+    .Some(FrameHead {
+        len: std.bytes.load_u24_be(d, at).to_u64(),
+        kind: d[at + 3],
+        flags: d[at + 4],
+        stream: std.bytes.load_u32_be(d, at + 5) & MAX_STREAM_ID,
+    })
+}
+
+@inline
+fn FrameHead.has(h: FrameHead, flag: u8) -> bool { h.flags & flag != 0 }
+
+fn put_head(mut out: std.bytes.Bytes, len: u64, kind: u8, flags: u8, stream: u32) {
+    out.push_u24_be(len.to_u32())
+    out.push_byte(kind)
+    out.push_byte(flags)
+    out.push_u32_be(stream)
+}
+
+/// Writes a header over the 9 octets reserved at `at`.
+fn set_head(mut out: std.bytes.Bytes, at: u64, len: u64, kind: u8, flags: u8, stream: u32) {
+    out.put_u24_be(at, len.to_u32())
+    out.set(at + 3, kind)
+    out.set(at + 4, flags)
+    out.put_u32_be(at + 5, stream)
+}
+
+/// Reserves the 9 octets of a header and answers where they are.
+fn reserve_head(mut out: std.bytes.Bytes) -> u64 {
+    let at = out.len()
+    put_head(mut out, 0, 0, 0, 0)
+    at
+}
+
+/// The range of a DATA or HEADERS payload left once its padding is taken off (RFC 9113 6.1):
+/// with PADDED, the first octet counts the padding at the end. Padding that does not fit the
+/// payload is a connection error.
+fn unpad(head: FrameHead, payload: [u8]) -> (u64, u64) fails { Reason } {
+    let n = payload.len()
+    if !head.has(PADDED) { return (0, n) }
+    if n == 0 { fail Reason.Protocol }
+    let padding = payload[0].to_u64()
+    if padding >= n { fail Reason.Protocol }
+    (1, n - padding)
+}
+
+fn put_setting(mut out: std.bytes.Bytes, id: u16, value: u32) {
+    out.push_u16_be(id)
+    out.push_u32_be(value)
+}
+
+fn put_ping(mut out: std.bytes.Bytes, flags: u8, opaque: [u8]) {
+    put_head(mut out, 8, PING, flags, 0)
+    out.push_bytes(opaque)
+}
+
+fn put_rst_stream(mut out: std.bytes.Bytes, stream: u32, code: u32) {
+    put_head(mut out, 4, RST_STREAM, 0, stream)
+    out.push_u32_be(code)
+}
+
+fn put_window_update(mut out: std.bytes.Bytes, stream: u32, increment: u32) {
+    put_head(mut out, 4, WINDOW_UPDATE, 0, stream)
+    out.push_u32_be(increment)
+}
+
+fn put_goaway(mut out: std.bytes.Bytes, last_stream: u32, reason: Reason) {
+    put_head(mut out, 8, GOAWAY, 0, 0)
+    out.push_u32_be(last_stream)
+    out.push_u32_be(reason.code())
+}
+
+/// Turns the field block after the 9 octets reserved at `start` into a HEADERS frame, followed
+/// by CONTINUATION frames when the block exceeds one frame.
+fn finish_headers(mut out: std.bytes.Bytes, start: u64, stream: u32, end_stream: bool) {
+    let flags = if end_stream { END_STREAM } else { 0 }
+    let block = out.len() - start - HEADER_LEN
+    if block <= MAX_FRAME {
+        return set_head(mut out, start, block, HEADERS, flags | END_HEADERS, stream)
+    }
+    // Room for a header before each further piece is made from the last piece to the first.
+    let more = (block - 1) / MAX_FRAME
+    out.resize(out.len() + more * HEADER_LEN, 0)
+    let first = start + HEADER_LEN
+    let piece = more
+    while piece > 0 {
+        let from = first + piece * MAX_FRAME
+        let len = min(block - piece * MAX_FRAME, MAX_FRAME)
+        let to = from + piece * HEADER_LEN
+        out.copy_within(to, from, len)
+        let last = if piece == more { END_HEADERS } else { 0 }
+        set_head(mut out, to - HEADER_LEN, len, CONTINUATION, last, stream)
+        piece -= 1
+    }
+    set_head(mut out, start, MAX_FRAME, HEADERS, flags, stream)
+}
+
+@inline
+fn min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }

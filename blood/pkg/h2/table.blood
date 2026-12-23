@@ -1,0 +1,166 @@
+namespace h2
+
+/// What an entry adds to a table's size beyond its name and value (RFC 7541 4.1).
+priv const ENTRY_OVERHEAD: u64 = 32
+
+/// SETTINGS_HEADER_TABLE_SIZE before any SETTINGS frame, which is also what this server keeps
+/// for both of its tables.
+const TABLE_SIZE: u64 = 4096
+
+/// Where a table's text lies in its buffer. A text is shorter than the table.
+@derive(Copy, Eq)
+priv struct Text16 { at: u32, len: u16 }
+
+priv fn Text16.get(t: Text16, d: [u8]) -> [u8] from { d } { d[t.at.to_u64()..t.at.to_u64() + t.len.to_u64()] }
+
+@derive(Copy)
+priv struct Entry {
+    name: Text16,
+    value: Text16,
+    /// The encoder's hash of the pair; unused by the decoder.
+    hash: u32,
+    /// The decoder's judgement of the pair; absent in the encoder's table.
+    judged: Option<pseudo.Judged>,
+}
+
+/// A dynamic table. Names and values sit in one buffer, appended as entries are added; an entry
+/// named after another shares that entry's bytes, so adding it costs its value alone. Evicted
+/// entries leave their bytes behind until the buffer has outgrown the table twice over, when the
+/// live entries are copied out to the other buffer. Each buffer stays under three times the
+/// table's size.
+struct Table {
+    bytes: std.bytes.Bytes,
+    /// The other buffer of the pair the entries move between.
+    spare: std.bytes.Bytes,
+    /// A ring whose length is zero or a power of two; `count` entries from `first` on, oldest
+    /// first.
+    priv ring: Vec<Entry>,
+    priv first: u64,
+    count: u64,
+    /// The sum of the entries' sizes as RFC 7541 4.1 counts them.
+    size: u64,
+    max: u64,
+}
+
+fn Table.new() -> Table {
+    Table {
+        bytes: std.bytes.Bytes.new(), spare: std.bytes.Bytes.new(), ring: [], first: 0, count: 0,
+        size: 0, max: TABLE_SIZE,
+    }
+}
+
+/// The place in the ring of the entry `back` insertions back; 0 is the newest.
+@inline
+priv fn Table.place(t: Table, back: u64) -> u64 {
+    (t.first + t.count - 1 - back) & (t.ring.len() - 1)
+}
+
+/// The name of the entry `back` insertions back, which must be in the table.
+fn Table.name(t: Table, back: u64) -> [u8] from { t } { t.ring[t.place(back)].name.get(t.bytes) }
+
+fn Table.value(t: Table, back: u64) -> [u8] from { t } { t.ring[t.place(back)].value.get(t.bytes) }
+
+fn Table.judged(t: Table, back: u64) -> Option<pseudo.Judged> { t.ring[t.place(back)].judged }
+
+fn Table.evict_to(mut t: Table, size: u64) {
+    while t.size > size && t.count > 0 {
+        let e = t.ring[t.first]
+        t.first = (t.first + 1) & (t.ring.len() - 1)
+        t.count -= 1
+        t.size -= e.name.len.to_u64() + e.value.len.to_u64() + ENTRY_OVERHEAD
+    }
+}
+
+fn Table.set_max(mut t: Table, max: u64) {
+    t.max = max
+    t.evict_to(max)
+    if t.count == 0 { t.bytes.clear() }
+}
+
+/// Evicts what an entry of `size` needs. An entry larger than the table empties it and is not
+/// added (RFC 7541 4.4): false.
+priv fn Table.make_room(mut t: Table, size: u64) -> bool {
+    if size > t.max {
+        t.evict_to(0)
+        t.bytes.clear()
+        return false
+    }
+    t.evict_to(t.max - size)
+    true
+}
+
+/// Adds an entry, evicting the oldest ones to make room.
+fn Table.insert(mut t: Table, name: [u8], value: [u8], hash: u32, judged: Option<pseudo.Judged>) {
+    if !t.make_room(name.len() + value.len() + ENTRY_OVERHEAD) { return }
+    if t.count == 0 { t.bytes.clear() }
+    let at = t.bytes.len()
+    t.bytes.push_bytes(name)
+    t.push(Text16 { at: at.to_u32(), len: name.len().to_u16() }, value, hash, judged)
+}
+
+/// Adds an entry named as the one `back` insertions back is, which must be in the table.
+fn Table.insert_named(mut t: Table, back: u64, value: [u8], hash: u32, judged: Option<pseudo.Judged>) {
+    // Taken before eviction: the bytes of an evicted entry stay where they are.
+    let name = t.ring[t.place(back)].name
+    let len = name.len.to_u64()
+    if !t.make_room(len + value.len() + ENTRY_OVERHEAD) { return }
+    if t.count == 0 {
+        // Making room took every entry, the one with the name too: its bytes are all the buffer
+        // keeps.
+        t.bytes.copy_within(0, name.at.to_u64(), len)
+        t.bytes.truncate(len)
+        name.at = 0
+    }
+    t.push(name, value, hash, judged)
+}
+
+priv fn Table.push(mut t: Table, name: Text16, value: [u8], hash: u32, judged: Option<pseudo.Judged>) {
+    let at = t.bytes.len()
+    t.bytes.push_bytes(value)
+    let e = Entry { name, value: Text16 { at: at.to_u32(), len: value.len().to_u16() }, hash, judged }
+    if t.count == t.ring.len() { t.grow() }
+    t.count += 1
+    let place = t.place(0)
+    t.ring[place] = e
+    t.size += name.len.to_u64() + value.len() + ENTRY_OVERHEAD
+    if t.bytes.len() > 2 * t.max { t.compact() }
+}
+
+@cold
+priv fn Table.grow(mut t: Table) {
+    let none = Text16 { at: 0, len: 0 }
+    let ring = Vec.filled(if t.count == 0 { 8 } else { t.count * 2 }, Entry { name: none, value: none, hash: 0, judged: .None })
+    for i in 0..t.count { ring[i] = t.ring[(t.first + i) & (t.ring.len() - 1)] }
+    t.ring = ring
+    t.first = 0
+}
+
+/// Copies the live entries to the spare buffer and swaps the two. At most the table's size is
+/// copied, after at least as much was appended.
+priv fn Table.compact(mut t: Table) {
+    t.spare.clear()
+    for i in 0..t.count {
+        let at = (t.first + i) & (t.ring.len() - 1)
+        let e = t.ring[at]
+        let name_at = t.spare.len()
+        t.spare.push_bytes(e.name.get(t.bytes))
+        let value_at = t.spare.len()
+        t.spare.push_bytes(e.value.get(t.bytes))
+        t.ring[at].name.at = name_at.to_u32()
+        t.ring[at].value.at = value_at.to_u32()
+    }
+    std.mem.swap(mut t.bytes, mut t.spare)
+}
+
+/// How many insertions back the pair is, if it is in the table.
+fn Table.find(t: Table, hash: u32, name: [u8], value: [u8]) -> Option<u64> {
+    for back in 0..t.count {
+        let place = t.place(back)
+        if t.ring[place].hash == hash {
+            if std.bytes.eq(t.name(back), name) && std.bytes.eq(t.value(back), value) {
+                return .Some(back)
+            }
+        }
+    }
+    .None
+}

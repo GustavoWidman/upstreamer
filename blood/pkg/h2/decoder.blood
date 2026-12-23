@@ -1,0 +1,141 @@
+namespace h2
+
+/// A field block that does not decode: a connection error of type COMPRESSION_ERROR.
+@derive(Copy, Eq)
+struct BadBlock { }
+
+/// An integer with an `n`-bit prefix (RFC 7541 5.1), from `block[pos..]`, within 32 bits.
+fn read_integer(block: [u8], mut pos: u64, prefix: u32) -> u64 fails { BadBlock } {
+    if pos >= block.len() { fail BadBlock {} }
+    let mask = (1u64 << prefix) - 1
+    let value = block[pos].to_u64() & mask
+    pos += 1
+    if value < mask { return value }
+    let shift: u32 = 0
+    while true {
+        if pos >= block.len() || shift > 28 { fail BadBlock {} }
+        let byte = block[pos].to_u64()
+        pos += 1
+        value += (byte & 0x7f) << shift
+        if byte & 0x80 == 0 { break }
+        shift += 7
+    }
+    if value > 0xffff_ffff { fail BadBlock {} }
+    value
+}
+
+/// Where a decoded string's bytes are.
+@derive(Copy)
+priv enum Text {
+    /// The name of the dynamic table entry this many insertions back.
+    Table { back: u64 },
+    /// A raw string, in the block.
+    Block { from: u64, to: u64 },
+    /// A decoded Huffman string or a static table entry's name, in the decoder's scratch.
+    Scratch { from: u64, to: u64 },
+}
+
+/// The decoder of the client's field blocks (RFC 7541). It bounds its own work by the size of
+/// the block: a string is at most 8/5 of its coded bytes, a table entry at most the table's
+/// size. What a block may expand to in total is the caller's limit, enforced where the fields
+/// are stored.
+struct Decoder {
+    table: Table,
+    priv scratch: std.bytes.Bytes,
+}
+
+fn Decoder.new() -> Decoder { Decoder { table: Table.new(), scratch: std.bytes.Bytes.new() } }
+
+/// The bytes of a string that is not a dynamic table entry's.
+priv fn literal_text(t: Text, block: [u8], scratch: [u8]) -> [u8] from { block, scratch } {
+    match t {
+        .Block { from, to } => block[from..to],
+        .Scratch { from, to } => scratch[from..to],
+        .Table(_) => block[0..0],
+    }
+}
+
+/// Decodes one whole field block, handing on each field's name and value in order, with its
+/// judgement when a table entry keeps one or the field becomes an entry. After an error the
+/// table no longer matches the peer's and the connection has to end.
+fn Decoder.decode(mut d: Decoder, block: [u8], emit: |[u8], [u8], Option<pseudo.Judged>| -> ()) fails { BadBlock } {
+    let pos: u64 = 0
+    let has_field = false
+    while pos < block.len() {
+        let first = block[pos]
+        if first & 0x80 != 0 {
+            let index = read_integer(block, mut pos, 7)?
+            if index == 0 { fail BadBlock {} }
+            if index <= STATIC_LEN {
+                emit(STATIC_NAMES[index - 1], STATIC_VALUES[index - 1], .Some(STATIC_JUDGED[index - 1]))
+            } else {
+                let back = index - STATIC_LEN - 1
+                if back >= d.table.count { fail BadBlock {} }
+                emit(d.table.name(back), d.table.value(back), d.table.judged(back))
+            }
+            has_field = true
+        } else if first & 0xc0 == 0x40 {
+            let (name, value) = d.literal(block, mut pos, 6)?
+            // Only a name can be a table entry's.
+            if name is .Table(back) {
+                let v = literal_text(value, block, d.scratch)
+                let judged = pseudo.Judged.of(d.table.name(back), v)
+                emit(d.table.name(back), v, .Some(judged))
+                d.table.insert_named(back, v, 0, .Some(judged))
+            } else {
+                let n = literal_text(name, block, d.scratch)
+                let v = literal_text(value, block, d.scratch)
+                let judged = pseudo.Judged.of(n, v)
+                emit(n, v, .Some(judged))
+                d.table.insert(n, v, 0, .Some(judged))
+            }
+            has_field = true
+        } else if first & 0xe0 == 0x20 {
+            // A size update belongs before the block's first field (RFC 7541 4.2) and within the
+            // limit this side set (6.3).
+            let max = read_integer(block, mut pos, 5)?
+            if has_field || max > TABLE_SIZE { fail BadBlock {} }
+            d.table.set_max(max)
+        } else {
+            let (name, value) = d.literal(block, mut pos, 4)?
+            let v = literal_text(value, block, d.scratch)
+            if name is .Table(back) { emit(d.table.name(back), v, .None) }
+            else { emit(literal_text(name, block, d.scratch), v, .None) }
+            has_field = true
+        }
+    }
+}
+
+/// Lets go of a scratch buffer that a long string grew past `keep` bytes.
+fn Decoder.trim(mut d: Decoder, keep: u64) {
+    if d.scratch.cap() > keep { d.scratch = std.bytes.Bytes.new() }
+}
+
+/// A literal field: its name by index or as a string, then its value. The scratch holds the
+/// strings of one field at a time.
+priv fn Decoder.literal(mut d: Decoder, block: [u8], mut pos: u64, prefix: u32) -> (Text, Text) fails { BadBlock } {
+    d.scratch.clear()
+    let index = read_integer(block, mut pos, prefix)?
+    let name: Text = if index == 0 { d.string(block, mut pos)? }
+        else if index <= STATIC_LEN {
+            d.scratch.push_bytes(STATIC_NAMES[index - 1])
+            .Scratch { from: 0, to: d.scratch.len() }
+        }
+        else if index - STATIC_LEN - 1 < d.table.count { .Table { back: index - STATIC_LEN - 1 } }
+        else { fail BadBlock {} }
+    let value = d.string(block, mut pos)?
+    (name, value)
+}
+
+priv fn Decoder.string(mut d: Decoder, block: [u8], mut pos: u64) -> Text fails { BadBlock } {
+    if pos >= block.len() { fail BadBlock {} }
+    let is_coded = block[pos] & 0x80 != 0
+    let len = read_integer(block, mut pos, 7)?
+    if len > block.len() - pos { fail BadBlock {} }
+    let from = pos
+    pos += len
+    if !is_coded { return .Block { from, to: pos } }
+    let start = d.scratch.len()
+    huffman.decode(block[from..pos], mut d.scratch) catch { _ => fail BadBlock {} }
+    .Scratch { from: start, to: d.scratch.len() }
+}

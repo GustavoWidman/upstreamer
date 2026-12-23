@@ -1,0 +1,10 @@
+/// The HTTP/2 connection engine of a server, without IO.
+Package {
+    name: "h2"
+    caps: []
+    deps: [
+        Dep { name: "msg" }
+        Dep { name: "huffman" }
+        Dep { name: "pseudo" }
+    ]
+}
