@@ -1,0 +1,291 @@
+namespace msg
+
+pub fn Fields.new() -> Fields { Fields { buf: std.bytes.Bytes.new(), table: [], tags: 0 } }
+
+/// Empties the fields and keeps what they have allocated.
+pub fn Fields.clear(mut f: Fields) {
+    f.buf.clear()
+    f.table.clear()
+    f.tags = 0
+}
+
+/// Copies `d` to the head's buffer.
+fn Fields.store(mut f: Fields, d: [u8]) -> Span {
+    let at = f.buf.len()
+    f.buf.push_bytes(d)
+    Span.of(at, f.buf.len())
+}
+
+@inline
+priv fn Fields.add(mut f: Fields, name: Span, value: Span, tag: Known, clean: bool) {
+    f.tags = f.tags | tag.bit()
+    f.table.push(Field { name, value, tag, live: true, clean })
+}
+
+/// Whether a field tagged `tag` may be in the table: `false` means that none is.
+@inline
+pub fn Fields.may_have(f: Fields, tag: Known) -> bool { f.tags & tag.bit() != 0 }
+
+/// Appends the line `name: value\r\n` and gives where its two parts lie.
+priv fn write_line(mut buf: std.bytes.Bytes, name: [u8], value: [u8]) -> (Span, Span) {
+    let at = buf.len()
+    buf.reserve(name.len() + value.len() + 4)
+    buf.push_bytes(name)
+    buf.push_byte(':')
+    buf.push_byte(' ')
+    buf.push_bytes(value)
+    buf.push_byte('\r')
+    buf.push_byte('\n')
+    let v = at + name.len() + 2
+    (Span.of(at, at + name.len()), Span.of(v, v + value.len()))
+}
+
+/// Appends a field with a wire name of any case. The value is trimmed.
+pub fn Fields.push(mut f: Fields, name: [u8], value: [u8]) {
+    let (n, v) = write_line(mut f.buf, name, trim_ows(value))
+    let tag = f.lower_name(n)
+    f.add(n, v, tag, false)
+}
+
+/// Lowercases the name at `n` in place and gives its tag.
+@inline
+priv fn Fields.lower_name(mut f: Fields, n: Span) -> Known {
+    make_lowercase(mut f.buf.slice_mut(n.start.to_u64(), n.end.to_u64()))
+    Known.from_lowercase(n.get(f.buf))
+}
+
+/// Appends a field whose name is lowercase already and tagged `tag`, as HTTP/2 and HTTP/3 carry
+/// them. The value is trimmed. `clean`: it holds no CR, LF or NUL.
+pub fn Fields.push_lowercase(mut f: Fields, name: [u8], tag: Known, value: [u8], clean: bool) {
+    let (n, v) = write_line(mut f.buf, name, trim_ows(value))
+    f.add(n, v, tag, clean)
+}
+
+/// Copies a received HTTP/1.1 field block to the buffer and gives where it starts there, for
+/// `push_received`.
+pub fn Fields.push_block(mut f: Fields, block: [u8]) -> u64 {
+    let at = f.buf.len()
+    f.buf.push_bytes(block)
+    at
+}
+
+/// Adds a field of a block that `push_block` copied: `name` and `value` are its parts in the
+/// buffer, from a parser that refuses CR, LF and NUL in values and trims them. The name is
+/// lowercased in place. A line that is not `name: value\r\n` exactly is written again that way
+/// at the end of the buffer.
+pub fn Fields.push_received(mut f: Fields, name: Span, value: Span) {
+    let tag = f.lower_name(name)
+    let n = name.end.to_u64()
+    let v = value.end.to_u64()
+    let as_line = value.start.to_u64() == n + 2 && v + 2 <= f.buf.len()
+        && f.buf.byte(n) == ':' && f.buf.byte(n + 1) == ' '
+        && f.buf.byte(v) == '\r' && f.buf.byte(v + 1) == '\n'
+    if as_line { f.add(name, value, tag, true) }
+    else {
+        let to = extend_within(mut f.buf, name.start.to_u64(), n)
+        f.buf.push_str(": ")
+        let val = extend_within(mut f.buf, value.start.to_u64(), v)
+        f.buf.push_str("\r\n")
+        f.add(to, val, tag, true)
+    }
+}
+
+/// Appends a field the proxy writes from bytes of its own, which hold no CR, LF or NUL. `tag`
+/// is not `Other`.
+pub fn Fields.append_own(mut f: Fields, tag: Known, value: [u8]) {
+    let (n, v) = write_line(mut f.buf, tag.name(), value)
+    f.add(n, v, tag, true)
+}
+
+/// Appends a field named `name` (lowercase, tagged `tag`) whose value `write` appends to the
+/// buffer it is given, and gives where the value lies. `clean`: it holds no CR, LF or NUL.
+pub fn Fields.append_with(mut f: Fields, name: [u8], tag: Known, clean: bool, write: |mut std.bytes.Bytes| -> ()) -> Span {
+    let n = f.store(name)
+    f.buf.push_str(": ")
+    let at = f.buf.len()
+    write(mut f.buf)
+    let v = Span.of(at, f.buf.len())
+    f.buf.push_str("\r\n")
+    f.add(n, v, tag, clean)
+    v
+}
+
+/// Appends a field named `name` (lowercase, tagged `tag`) whose value is a copy of the buffer's
+/// bytes at `value`, such as another field's value.
+pub fn Fields.append_copy(mut f: Fields, name: [u8], tag: Known, value: Span, clean: bool) {
+    let n = f.store(name)
+    f.buf.push_str(": ")
+    let v = extend_within(mut f.buf, value.start.to_u64(), value.end.to_u64())
+    f.buf.push_str("\r\n")
+    f.add(n, v, tag, clean)
+}
+
+@inline
+priv fn Fields.matches(f: Fields, i: u64, tag: Known, lower: [u8]) -> bool {
+    let e = f.table[i]
+    e.live && e.tag == tag && (tag != .Other || std.bytes.eq(e.name.get(f.buf), lower))
+}
+
+/// The table index of the first live field at or after `at` with this tag (and, for `Other`,
+/// this lowercase name), or the table's length.
+priv fn Fields.find(f: Fields, tag: Known, lower: [u8], at: u64) -> u64 {
+    let n = f.table.len()
+    if !f.may_have(tag) { return n }
+    let i = at
+    while i < n && !f.matches(i, tag, lower) { i += 1 }
+    i
+}
+
+@inline
+priv fn Fields.next_at(f: Fields, tag: Known, lower: [u8], mut at: u64) -> Option<[u8]> from { f } {
+    let i = f.find(tag, lower, at)
+    at = i + 1
+    if i < f.table.len() { .Some(f.table[i].value.get(f.buf)) } else { .None }
+}
+
+/// The value of the first live field with this tag, which is not `Other`.
+pub fn Fields.get(f: Fields, tag: Known) -> Option<[u8]> from { f } {
+    let at: u64 = 0
+    f.next_at(tag, "", mut at)
+}
+
+/// The value of the first live field with this name.
+pub fn Fields.get_named(f: Fields, name: HeaderName) -> Option<[u8]> from { f } {
+    let at: u64 = 0
+    f.next_at(name.tag, name.lower, mut at)
+}
+
+/// The values of the live fields with this tag, one a call. `at` starts at 0.
+///
+///     let at: u64 = 0
+///     while f.next_known(.Cookie, mut at) is .Some(v) { .. }
+pub fn Fields.next_known(f: Fields, tag: Known, mut at: u64) -> Option<[u8]> from { f } {
+    f.next_at(tag, "", mut at)
+}
+
+/// The values of the live fields with this name, one a call. `at` starts at 0.
+pub fn Fields.next_value(f: Fields, name: HeaderName, mut at: u64) -> Option<[u8]> from { f } {
+    f.next_at(name.tag, name.lower, mut at)
+}
+
+/// Calls `visit` with the value of each live field with this name.
+pub fn Fields.values(f: Fields, name: HeaderName, visit: |[u8]| -> ()) {
+    let at: u64 = 0
+    while f.next_at(name.tag, name.lower, mut at) is .Some(v) { visit(v) }
+}
+
+priv fn Fields.remove_all(mut f: Fields, tag: Known, lower: [u8]) {
+    let i = f.find(tag, lower, 0)
+    while i < f.table.len() {
+        f.table[i].live = false
+        i = f.find(tag, lower, i + 1)
+    }
+}
+
+pub fn Fields.remove(mut f: Fields, name: HeaderName) { f.remove_all(name.tag, name.lower) }
+
+/// Removes the fields with this tag, which is not `Other`.
+pub fn Fields.remove_known(mut f: Fields, tag: Known) { f.remove_all(tag, "") }
+
+/// Replaces every field of this name with one that holds `value`.
+pub fn Fields.set(mut f: Fields, name: HeaderName, value: [u8]) {
+    f.remove(name)
+    f.append(name, value)
+}
+
+pub fn Fields.set_known(mut f: Fields, tag: Known, value: [u8]) {
+    f.remove_known(tag)
+    f.append_known(tag, value)
+}
+
+pub fn Fields.append(mut f: Fields, name: HeaderName, value: [u8]) {
+    let (n, v) = write_line(mut f.buf, name.lower, value)
+    f.add(n, v, name.tag, false)
+}
+
+/// Appends a field with this tag, which is not `Other`.
+pub fn Fields.append_known(mut f: Fields, tag: Known, value: [u8]) {
+    let (n, v) = write_line(mut f.buf, tag.name(), value)
+    f.add(n, v, tag, false)
+}
+
+/// Whether the comma-separated fields with this tag list `token`, in any case, as in
+/// `Connection: keep-alive, Upgrade`.
+pub fn Fields.has_token(f: Fields, tag: Known, token: [u8]) -> bool {
+    let at: u64 = 0
+    while f.next_known(tag, mut at) is .Some(v) {
+        let i: u64 = 0
+        while next_element(v, mut i) is .Some(e) {
+            if eq_ignore_case(e, token) { return true }
+        }
+    }
+    false
+}
+
+/// The tag of a name in any case.
+priv fn known_ignore_case(name: [u8]) -> Known {
+    let lower: [u8; 32] = [0u8; 32]
+    if name.len() > 32 { return .Other }
+    for i in 0..name.len() { lower[i] = to_lower(name[i]) }
+    Known.from_lowercase(lower[0..name.len()])
+}
+
+/// Removes the fields a received `Connection` names (RFC 9110 section 7.6.1), so they never
+/// cross this hop. Hop-by-hop fields stay for the codec to read (the writers never send them),
+/// and so do Host and the framing fields, which the codec has interpreted already. `close` is
+/// the connection option of RFC 9112 section 9.6, never a field name: the writers send it
+/// themselves.
+pub fn Fields.drop_connection_named(mut f: Fields) {
+    let c = f.find(.Connection, "", 0)
+    while c < f.table.len() {
+        let list = f.table[c].value
+        let at: u64 = 0
+        while next_element(list.get(f.buf), mut at) is .Some(e) {
+            if e.len() == 0 || eq_ignore_case(e, "close") { continue }
+            let tag = known_ignore_case(e)
+            if tag.hop_by_hop() || tag is .Host | .ContentLength { continue }
+            for i in 0..f.table.len() {
+                let x = f.table[i]
+                if x.live && x.tag == tag && eq_ignore_case(x.name.get(f.buf), e) {
+                    f.table[i].live = false
+                }
+            }
+        }
+        c = f.find(.Connection, "", c + 1)
+    }
+}
+
+/// What `Fields.rollback` restores. Kept by its owner so that the next checkpoint reuses it.
+pub struct Checkpoint {
+    priv buf: u64,
+    /// The `live` of each field of the table.
+    priv live: Vec<bool>,
+}
+
+pub fn Checkpoint.new() -> Checkpoint { Checkpoint { buf: 0, live: [] } }
+
+/// Notes the fields as they are.
+pub fn Fields.checkpoint(f: Fields, mut c: Checkpoint) {
+    c.buf = f.buf.len()
+    c.live.clear()
+    for e in f.table { c.live.push(e.live) }
+}
+
+/// Undoes every edit made since `c` was noted on these fields.
+pub fn Fields.rollback(mut f: Fields, c: Checkpoint) {
+    f.table.truncate(c.live.len())
+    f.buf.truncate(c.buf)
+    for i in 0..f.table.len() { f.table[i].live = c.live[i] }
+}
+
+/// Whether the value of field `i` can go on a field line: it holds no CR, LF or NUL.
+@inline
+pub fn Fields.fits_line(f: Fields, i: u64) -> bool {
+    let e = f.table[i]
+    if e.clean { return true }
+    let v = e.value.get(f.buf)
+    std.bytes.find_byte3(v, 0, v.len(), '\r', '\n', 0) == v.len()
+}
+
+/// Bytes the buffer and the table keep allocated.
+pub fn Fields.retained(f: Fields) -> u64 { f.buf.cap() + f.table.cap() * 20 }

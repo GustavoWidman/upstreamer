@@ -1,0 +1,141 @@
+/// HTTP dates (RFC 9110 section 5.6.7).
+namespace msg.date
+
+priv const DAY_NAMES: str = "ThuFriSatSunMonTueWed"
+priv const MONTH_NAMES: str = "JanFebMarAprMayJunJulAugSepOctNovDec"
+priv const FIRST: i64 = -62167219200
+priv const LAST: i64 = 253402300799
+/// 2026-01-01.
+priv const REFERENCE: i64 = 1767225600
+
+/// Year, month and day of a day counted from 1970-01-01.
+priv fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    // Years start in March, so a leap day is a year's last. An era is 400 years.
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    (year, month, doy - (153 * mp + 2) / 5 + 1)
+}
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+}
+
+/// `a / b` rounded down, for `b` above 0.
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+priv fn put2(mut out: std.bytes.Bytes, n: i64) {
+    out.push_byte((n / 10 % 10).to_u8() + '0')
+    out.push_byte((n % 10).to_u8() + '0')
+}
+
+/// Appends the IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`, 29 bytes) of a unix time. A time
+/// outside the years 0 to 9999 is written as the nearest one inside.
+pub fn write(unix_s: i64, mut out: std.bytes.Bytes) {
+    let t = if unix_s < FIRST { FIRST } else if unix_s > LAST { LAST } else { unix_s }
+    let days = floor_div(t, 86400)
+    let secs = t - days * 86400
+    let (year, month, day) = civil_from_days(days)
+    let week = (days - floor_div(days, 7) * 7).to_u64() * 3
+    let m = (month - 1).to_u64() * 3
+    out.push_str_range(DAY_NAMES, week, 3)
+    out.push_str(", ")
+    put2(mut out, day)
+    out.push_byte(' ')
+    out.push_str_range(MONTH_NAMES, m, 3)
+    out.push_byte(' ')
+    put2(mut out, year / 100)
+    put2(mut out, year % 100)
+    out.push_byte(' ')
+    put2(mut out, secs / 3600)
+    out.push_byte(':')
+    put2(mut out, secs / 60 % 60)
+    out.push_byte(':')
+    put2(mut out, secs % 60)
+    out.push_str(" GMT")
+}
+
+/// The unix time of an HTTP date in any of its three formats: IMF-fixdate (`Sun, 06 Nov 1994
+/// 08:49:37 GMT`), and the obsolete RFC 850 (`Sunday, 06-Nov-94 08:49:37 GMT`) and asctime
+/// (`Sun Nov  6 08:49:37 1994`). `None` for anything else. The two-digit year of an RFC 850
+/// date is read as of 2026; `parse_at` reads it as of a given time.
+pub fn parse(d: [u8]) -> Option<i64> { parse_at(d, REFERENCE) }
+
+/// `parse` at the unix time `now_s`: an RFC 850 year more than 50 years ahead of it is one of
+/// the century before (RFC 9110 section 5.6.7).
+pub fn parse_at(d: [u8], now_s: i64) -> Option<i64> {
+    let comma = std.bytes.find_byte(d, 0, d.len(), ',')
+    // `06 Nov 1994 08:49:37 GMT`, `06-Nov-94 08:49:37 GMT` or `Nov  6 08:49:37 1994`.
+    if comma == d.len() {
+        if d.len() != 24 || index_of(DAY_NAMES, d[0..3]) is .None || d[3] != ' ' || d[7] != ' '
+            || d[10] != ' ' || d[19] != ' ' { return .None }
+        let day = if d[8] == ' ' { digits(d[9..10])? } else { digits(d[8..10])? }
+        return to_unix(digits(d[20..24])?, d[4..7], day, d[11..19])
+    }
+    let gmt = std.bytes.ends_with(d, " GMT")
+    if comma == 3 {
+        if d.len() != 29 || !gmt || d[4] != ' ' || d[7] != ' ' || d[11] != ' ' || d[16] != ' ' {
+            return .None
+        }
+        return to_unix(digits(d[12..16])?, d[8..11], digits(d[5..7])?, d[17..25])
+    }
+    if !is_long_day(d[0..comma]) { return .None }
+    let v = d[comma..d.len()]
+    if v.len() != 24 || !gmt || v[1] != ' ' || v[4] != '-' || v[8] != '-' || v[11] != ' ' { return .None }
+    let year = two_digit_year(digits(v[9..11])?, civil_from_days(floor_div(now_s, 86400)).0)
+    to_unix(year, v[5..8], digits(v[2..4])?, v[12..20])
+}
+
+priv fn is_long_day(d: [u8]) -> bool {
+    std.bytes.eq(d, "Monday") || std.bytes.eq(d, "Tuesday") || std.bytes.eq(d, "Wednesday")
+        || std.bytes.eq(d, "Thursday") || std.bytes.eq(d, "Friday") || std.bytes.eq(d, "Saturday")
+        || std.bytes.eq(d, "Sunday")
+}
+
+/// `time` is `08:49:37`.
+priv fn to_unix(year: i64, month: [u8], day: i64, time: [u8]) -> Option<i64> {
+    let m = index_of(MONTH_NAMES, month)?
+    if time[2] != ':' || time[5] != ':' { return .None }
+    let hour = digits(time[0..2])?
+    let minute = digits(time[3..5])?
+    let second = digits(time[6..8])?
+    if day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 { return .None }
+    .Some(days_from_civil(year, m + 1, day) * 86400 + hour * 3600 + minute * 60 + second)
+}
+
+/// Which of the three-letter names in `names` is `d`.
+priv fn index_of(names: [u8], d: [u8]) -> Option<i64> {
+    for i in 0..names.len() / 3 {
+        if std.bytes.eq(names[i * 3..i * 3 + 3], d) { return .Some(i.to_i64()) }
+    }
+    .None
+}
+
+/// At most four digits.
+priv fn digits(d: [u8]) -> Option<i64> {
+    let n: i64 = 0
+    for b in d {
+        if b < '0' || b > '9' { return .None }
+        n = n * 10 + (b - '0').to_i64()
+    }
+    .Some(n)
+}
+
+/// The year that ends in `yy` and is at most 50 years after `this_year`.
+priv fn two_digit_year(yy: i64, this_year: i64) -> i64 {
+    let ahead = this_year + 50 - yy
+    this_year + 50 - (ahead - floor_div(ahead, 100) * 100)
+}

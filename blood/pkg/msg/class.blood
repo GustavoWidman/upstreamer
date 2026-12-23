@@ -1,0 +1,119 @@
+namespace msg
+
+priv const TOKEN: u8 = 1
+priv const AUTHORITY: u8 = 2
+/// Written as they are in a path of a request-target; the rest are percent-encoded.
+priv const PATH_KEEP: u8 = 4
+/// The same for a query, where `%` stays: escapes already in it are not encoded twice.
+priv const QUERY_KEEP: u8 = 8
+
+priv fn holds(set: str, b: u8) -> bool {
+    for i in 0..set.len() {
+        if set.byte(i) == b { return true }
+    }
+    false
+}
+
+priv fn build_classes() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for i in 0..256 {
+        let b = i.to_u8()
+        let word = (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        let c: u8 = 0
+        if word || holds("!#$%&'*+-.^_`|~", b) { c = c | TOKEN }
+        if word || holds("-._~!$&'()*+,;=:[]%", b) { c = c | AUTHORITY }
+        if word || holds("-._~!$&'()*+,;=:@/", b) { c = c | PATH_KEEP }
+        if word || holds("-._~!$&'()*+,;=:@/?%", b) { c = c | QUERY_KEEP }
+        t[i] = c
+    }
+    t
+}
+
+priv const CLASS: [u8; 256] = build_classes()
+
+priv fn all_in(d: [u8], class: u8) -> bool {
+    for i in 0..d.len() {
+        if CLASS[d[i].to_u64()] & class == 0 { return false }
+    }
+    true
+}
+
+/// RFC 9110 `tchar`.
+@inline
+pub fn is_tchar(b: u8) -> bool { CLASS[b.to_u64()] & TOKEN != 0 }
+
+/// A token of at least one byte.
+pub fn is_token(d: [u8]) -> bool { d.len() > 0 && all_in(d, TOKEN) }
+
+/// Whether `d` consists of RFC 3986 authority characters (reg-name, IP literal, port), without
+/// userinfo: the routing host is the text before its first `:`, and an origin reads the same
+/// text as its Host.
+pub fn is_authority(d: [u8]) -> bool { all_in(d, AUTHORITY) }
+
+@inline
+priv fn is_ows(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// `d` without the spaces and tabs around it.
+@inline
+pub fn trim_ows(d: [u8]) -> [u8] from { d } {
+    let to = d.len()
+    while to > 0 && is_ows(d[to - 1]) { to -= 1 }
+    let from: u64 = 0
+    while from < to && is_ows(d[from]) { from += 1 }
+    d[from..to]
+}
+
+/// The elements of a comma-separated list from `at` on, one a call, trimmed. Empty ones are
+/// given too.
+///
+///     let at: u64 = 0
+///     while msg.next_element(v, mut at) is .Some(e) { .. }
+pub fn next_element(d: [u8], mut at: u64) -> Option<[u8]> from { d } {
+    // Past the end by one once the last element is out, so that `a,` ends in an empty one.
+    if at > d.len() { return .None }
+    let end = std.bytes.find_byte(d, at, d.len(), ',')
+    let e = trim_ows(d[at..end])
+    at = end + 1
+    .Some(e)
+}
+
+@inline
+priv fn to_lower(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b | 32 } else { b } }
+
+/// Whether `a` and `b` are the same but for the case of ASCII letters.
+pub fn eq_ignore_case(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if to_lower(a[i]) != to_lower(b[i]) { return false }
+    }
+    true
+}
+
+/// Lowercases the ASCII letters of `d` in place.
+@inline
+pub fn make_lowercase(mut d: [u8]) {
+    for i in 0..d.len() { d[i] = to_lower(d[i]) }
+}
+
+/// Appends `d` percent-encoded, but for the bytes in `class`.
+priv fn push_encoded(mut out: std.bytes.Bytes, d: [u8], class: u8) {
+    let from: u64 = 0
+    for i in 0..d.len() {
+        let b = d[i]
+        if CLASS[b.to_u64()] & class == 0 {
+            out.push_bytes(d[from..i])
+            out.push_byte('%')
+            out.push_hex(b.to_u64(), 2, .Upper)
+            from = i + 1
+        }
+    }
+    out.push_bytes(d[from..d.len()])
+}
+
+/// Appends `buf[from..to]` to `buf` itself.
+priv fn extend_within(mut buf: std.bytes.Bytes, from: u64, to: u64) -> Span {
+    let at = buf.len()
+    buf.resize(at + (to - from), 0)
+    buf.copy_within(at, from, to - from)
+    Span.of(at, buf.len())
+}

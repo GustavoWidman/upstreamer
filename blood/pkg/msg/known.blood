@@ -1,0 +1,170 @@
+namespace msg
+
+/// The tag of a lowercase field name.
+pub fn Known.from_lowercase(d: [u8]) -> Known {
+    match d.len() {
+        2 => if std.bytes.eq(d, "te") { .Te } else { .Other },
+        4 => {
+            if std.bytes.eq(d, "host") { .Host }
+            else if std.bytes.eq(d, "vary") { .Vary }
+            else if std.bytes.eq(d, "etag") { .ETag }
+            else if std.bytes.eq(d, "date") { .Date }
+            else { .Other }
+        }
+        5 => if std.bytes.eq(d, "range") { .Range } else { .Other },
+        6 => {
+            if std.bytes.eq(d, "expect") { .Expect }
+            else if std.bytes.eq(d, "cookie") { .Cookie }
+            else if std.bytes.eq(d, "server") { .Server }
+            else { .Other }
+        }
+        7 => {
+            if std.bytes.eq(d, "upgrade") { .Upgrade }
+            else if std.bytes.eq(d, "trailer") { .Trailer }
+            else if std.bytes.eq(d, "alt-svc") { .AltSvc }
+            else { .Other }
+        }
+        8 => {
+            if std.bytes.eq(d, "if-match") { .IfMatch }
+            else if std.bytes.eq(d, "if-range") { .IfRange }
+            else { .Other }
+        }
+        10 => {
+            if std.bytes.eq(d, "connection") { .Connection }
+            else if std.bytes.eq(d, "keep-alive") { .KeepAlive }
+            else { .Other }
+        }
+        12 => {
+            if std.bytes.eq(d, "max-forwards") { .MaxForwards }
+            else if std.bytes.eq(d, "content-type") { .ContentType }
+            else { .Other }
+        }
+        13 => {
+            if std.bytes.eq(d, "if-none-match") { .IfNoneMatch }
+            else if std.bytes.eq(d, "cache-control") { .CacheControl }
+            else if std.bytes.eq(d, "last-modified") { .LastModified }
+            else { .Other }
+        }
+        14 => if std.bytes.eq(d, "content-length") { .ContentLength } else { .Other },
+        15 => {
+            if std.bytes.eq(d, "accept-encoding") { .AcceptEncoding }
+            else if std.bytes.eq(d, "x-forwarded-for") { .XForwardedFor }
+            else { .Other }
+        }
+        16 => {
+            if std.bytes.eq(d, "proxy-connection") { .ProxyConnection }
+            else if std.bytes.eq(d, "content-encoding") { .ContentEncoding }
+            else if std.bytes.eq(d, "x-forwarded-host") { .XForwardedHost }
+            else { .Other }
+        }
+        17 => {
+            if std.bytes.eq(d, "transfer-encoding") { .TransferEncoding }
+            else if std.bytes.eq(d, "if-modified-since") { .IfModifiedSince }
+            else if std.bytes.eq(d, "x-forwarded-proto") { .XForwardedProto }
+            else { .Other }
+        }
+        19 => if std.bytes.eq(d, "if-unmodified-since") { .IfUnmodifiedSince } else { .Other },
+        25 => if std.bytes.eq(d, "strict-transport-security") { .StrictTransportSecurity } else { .Other },
+        _ => .Other,
+    }
+}
+
+/// The lowercase name; empty for `Other`.
+pub fn Known.name(k: Known) -> str {
+    match k {
+        .Host => "host",
+        .Connection => "connection",
+        .ContentLength => "content-length",
+        .TransferEncoding => "transfer-encoding",
+        .Upgrade => "upgrade",
+        .Te => "te",
+        .Trailer => "trailer",
+        .KeepAlive => "keep-alive",
+        .ProxyConnection => "proxy-connection",
+        .Expect => "expect",
+        .MaxForwards => "max-forwards",
+        .AcceptEncoding => "accept-encoding",
+        .IfMatch => "if-match",
+        .IfNoneMatch => "if-none-match",
+        .IfModifiedSince => "if-modified-since",
+        .IfUnmodifiedSince => "if-unmodified-since",
+        .IfRange => "if-range",
+        .Range => "range",
+        .Cookie => "cookie",
+        .ContentType => "content-type",
+        .ContentEncoding => "content-encoding",
+        .CacheControl => "cache-control",
+        .Vary => "vary",
+        .ETag => "etag",
+        .LastModified => "last-modified",
+        .Date => "date",
+        .Server => "server",
+        .AltSvc => "alt-svc",
+        .StrictTransportSecurity => "strict-transport-security",
+        .XForwardedFor => "x-forwarded-for",
+        .XForwardedProto => "x-forwarded-proto",
+        .XForwardedHost => "x-forwarded-host",
+        .Other => "",
+    }
+}
+
+/// One bit per tag, for `Fields.tags`.
+@inline
+pub fn Known.bit(k: Known) -> u64 {
+    match k {
+        .Host => 0x1,
+        .Connection => 0x2,
+        .ContentLength => 0x4,
+        .TransferEncoding => 0x8,
+        .Upgrade => 0x10,
+        .Te => 0x20,
+        .Trailer => 0x40,
+        .KeepAlive => 0x80,
+        .ProxyConnection => 0x100,
+        .Expect => 0x200,
+        .MaxForwards => 0x400,
+        .AcceptEncoding => 0x800,
+        .IfMatch => 0x1000,
+        .IfNoneMatch => 0x2000,
+        .IfModifiedSince => 0x4000,
+        .IfUnmodifiedSince => 0x8000,
+        .IfRange => 0x10000,
+        .Range => 0x20000,
+        .Cookie => 0x40000,
+        .ContentType => 0x80000,
+        .ContentEncoding => 0x100000,
+        .CacheControl => 0x200000,
+        .Vary => 0x400000,
+        .ETag => 0x800000,
+        .LastModified => 0x1000000,
+        .Date => 0x2000000,
+        .Server => 0x4000000,
+        .AltSvc => 0x8000000,
+        .StrictTransportSecurity => 0x10000000,
+        .XForwardedFor => 0x20000000,
+        .XForwardedProto => 0x40000000,
+        .XForwardedHost => 0x80000000,
+        .Other => 0x100000000,
+    }
+}
+
+/// Never forwarded, whatever the config says: the fields RFC 9110 section 7.6.1 has an
+/// intermediary remove. Trailer is not one of them (section 6.6.2).
+@inline
+pub fn Known.hop_by_hop(k: Known) -> bool {
+    k is .Connection | .TransferEncoding | .Upgrade | .Te | .KeepAlive | .ProxyConnection
+}
+
+/// Fields the config may not set, because the codecs own them.
+@inline
+pub fn Known.framing(k: Known) -> bool {
+    k is .ContentLength | .TransferEncoding | .Connection | .ContentEncoding
+}
+
+/// `None` when `name` is empty or holds a byte that is not a token character.
+pub fn HeaderName.parse(name: str) -> Option<HeaderName> {
+    if !is_token(name) { return .None }
+    let lower = name.ascii_lower_str()
+    let tag = Known.from_lowercase(lower)
+    .Some(HeaderName { name: name.clone(), lower, tag })
+}

@@ -1,0 +1,241 @@
+namespace msg
+
+/// A request-target or a rewrite that cannot be made into a clean path. Answered with 400.
+@derive(Copy, Eq)
+pub struct BadPath { }
+
+pub fn RequestHead.new() -> RequestHead {
+    RequestHead {
+        fields: Fields.new(), method: .Get, version: .Http11, method_text: Span.empty(),
+        raw_target: Span.empty(), clean: Span.empty(), query_text: .None,
+        host_text: Span.empty(), target: .Original,
+    }
+}
+
+/// Resets the head for the next request and keeps what it has allocated. A head is filled by
+/// `clear`, `set_line`, `push_field` for each field, then `set_host`.
+pub fn RequestHead.clear(mut h: RequestHead) {
+    h.fields.clear()
+    h.method = .Get
+    h.version = .Http11
+    h.method_text = Span.empty()
+    h.raw_target = Span.empty()
+    h.clean = Span.empty()
+    h.query_text = .None
+    h.host_text = Span.empty()
+    h.target = .Original
+}
+
+/// The offset past `http://` or `https://`, in any case.
+priv fn past_scheme(target: [u8]) -> Option<u64> {
+    if target.len() >= 7 && eq_ignore_case(target[0..7], "http://") { .Some(7) }
+    else if target.len() >= 8 && eq_ignore_case(target[0..8], "https://") { .Some(8) }
+    else { .None }
+}
+
+/// The request line. `target` is origin-form (`/p?q`), absolute-form (`http://host/p?q`, whose
+/// authority becomes the host) or, for OPTIONS only, `*`, whose path is `/` (RFC 9112 section
+/// 3.2.4, RFC 9113 section 8.3.1). The path is cleaned into the buffer; the raw target is kept
+/// for forwarding. A target with a raw `#` is refused: it would be routed with the `#` as a byte
+/// of the path and forwarded to an origin that may cut the target there (RFC 3986 section 3.5),
+/// so the two would act on different paths.
+pub fn RequestHead.set_line(mut h: RequestHead, method: [u8], target: [u8], version: Version) fails { BadPath } {
+    h.method = Method.from_bytes(method)
+    h.version = version
+    h.method_text = h.fields.store(method)
+    h.raw_target = h.fields.store(target)
+    h.query_text = .None
+    let n = target.len()
+    let from: u64 = 0
+    if n == 0 || target[0] != '/' {
+        if std.bytes.eq(target, "*") {
+            if h.method != .Options { fail BadPath {} }
+            h.clean = h.fields.store("/")
+            return
+        }
+        let .Some(authority) = past_scheme(target) else { fail BadPath {} }
+        from = std.bytes.find_byte3(target, authority, n, '/', '?', '#')
+        h.set_host(target[authority..from])
+        if from == n {
+            h.clean = h.fields.store("/")
+            return
+        }
+        if target[from] != '/' { fail BadPath {} }
+    }
+    let to = std.bytes.find_byte2(target, from, n, '?', '#')
+    let raw = h.raw_target.start.to_u64()
+    if to < n {
+        if target[to] == '#' || std.bytes.find_byte(target, to, n, '#') < n { fail BadPath {} }
+        h.query_text = .Some(Span.of(raw + to + 1, raw + n))
+    }
+    // A path that is clean as it came is the span of the target's copy.
+    if is_clean(target[from..to]) { h.clean = Span.of(raw + from, raw + to) }
+    else {
+        let .Some(s) = clean_path(target[from..to], mut h.fields.buf) else { fail BadPath {} }
+        h.clean = s
+    }
+}
+
+/// Appends a field with a wire name of any case. The value is trimmed.
+pub fn RequestHead.push_field(mut h: RequestHead, name: [u8], value: [u8]) { h.fields.push(name, value) }
+
+/// The length of the bracketed address, or of the text before the first `:`, without a trailing
+/// dot.
+priv fn host_len(authority: [u8]) -> u64 {
+    let n = authority.len()
+    if n == 0 { return 0 }
+    let end = if authority[0] == '[' {
+        let at = std.bytes.find_byte(authority, 0, n, ']')
+        if at < n { at + 1 } else { n }
+    } else { std.bytes.find_byte(authority, 0, n, ':') }
+    if end > 0 && authority[end - 1] == '.' { end - 1 } else { end }
+}
+
+/// Sets the routing host from an authority (`Host` or `:authority`): lowercase, without the port
+/// and a trailing dot, IPv6 brackets kept.
+pub fn RequestHead.set_host(mut h: RequestHead, authority: [u8]) {
+    let s = h.fields.store(authority[0..host_len(authority)])
+    make_lowercase(mut h.fields.buf.slice_mut(s.start.to_u64(), s.end.to_u64()))
+    h.host_text = s
+}
+
+/// `set_host` from an authority already in the head's buffer, such as the value of its Host
+/// field. Only a host with an uppercase letter is copied.
+pub fn RequestHead.set_host_at(mut h: RequestHead, authority: Span) {
+    let from = authority.start.to_u64()
+    let to = from + host_len(authority.get(h.fields.buf))
+    let upper = false
+    for b in h.fields.buf.view_range(from, to) { upper = upper || (b >= 'A' && b <= 'Z') }
+    if !upper {
+        h.host_text = Span.of(from, to)
+        return
+    }
+    let s = extend_within(mut h.fields.buf, from, to)
+    make_lowercase(mut h.fields.buf.slice_mut(s.start.to_u64(), s.end.to_u64()))
+    h.host_text = s
+}
+
+/// The clean path: decoded, starting with `/`, without `.` or `..` segments.
+pub fn RequestHead.path(h: RequestHead) -> [u8] from { h } { h.clean.get(h.fields.buf) }
+
+/// The query as sent, without `?`. `None` when the target had no `?`.
+pub fn RequestHead.query(h: RequestHead) -> Option<[u8]> from { h } {
+    if h.query_text is .Some(q) { .Some(q.get(h.fields.buf)) } else { .None }
+}
+
+/// The routing host: lowercase, without port.
+pub fn RequestHead.host(h: RequestHead) -> [u8] from { h } { h.host_text.get(h.fields.buf) }
+
+/// Where `path`, `query` and `host` lie in `fields.buf`.
+pub fn RequestHead.path_span(h: RequestHead) -> Span { h.clean }
+
+pub fn RequestHead.query_span(h: RequestHead) -> Option<Span> { h.query_text }
+
+pub fn RequestHead.host_span(h: RequestHead) -> Span { h.host_text }
+
+pub fn RequestHead.method_bytes(h: RequestHead) -> [u8] from { h } { h.method_text.get(h.fields.buf) }
+
+/// The request-target as the client sent it, past a prefix that `strip_prefix` cut.
+pub fn RequestHead.raw_target(h: RequestHead) -> [u8] from { h } { h.raw_target.get(h.fields.buf) }
+
+/// Replaces the path and, when `query` is given, the query. `path` is taken as decoded and only
+/// normalised; a `?` in it is a byte of the path. A failure changes nothing.
+pub fn RequestHead.rewrite_parts(mut h: RequestHead, path: [u8], query: Option<[u8]>) fails { BadPath } {
+    let start = h.fields.buf.len()
+    h.fields.buf.push_bytes(path)
+    let .Some(s) = normalize(mut h.fields.buf, start) else { fail BadPath {} }
+    h.clean = s
+    if query is .Some(q) { h.query_text = .Some(h.fields.store(q)) }
+    h.target = .Rebuilt
+}
+
+/// `rewrite_parts` of `path[?query]`: a `?` replaces the query, and without one it is kept.
+pub fn RequestHead.rewrite(mut h: RequestHead, uri: [u8]) fails { BadPath } {
+    let at = std.bytes.find_byte(uri, 0, uri.len(), '?')
+    if at == uri.len() { h.rewrite_parts(uri, .None)? }
+    else { h.rewrite_parts(uri[0..at], .Some(uri[at + 1..uri.len()]))? }
+}
+
+/// Prefixes compare without case, like the `path` matcher that selects them.
+priv fn starts_with_ignore_case(d: [u8], prefix: [u8]) -> bool {
+    d.len() >= prefix.len() && eq_ignore_case(d[0..prefix.len()], prefix)
+}
+
+/// Cuts a literal prefix at a segment boundary from the clean path; what is left starts with
+/// `/`, or is `/`. The raw target is cut too when its bytes start with the same prefix at a
+/// boundary and what is left of them cleans to the path that is left, so the forwarded target
+/// keeps its bytes past the prefix and names the path the routes saw. Otherwise the target is
+/// marked rebuilt. `false`, and no change, when the path does not start with the prefix.
+pub fn RequestHead.strip_prefix(mut h: RequestHead, prefix: [u8]) -> bool {
+    let cut = prefix.len()
+    if cut > 0 && prefix[cut - 1] == '/' { cut -= 1 }
+    if cut == 0 { return true }
+    let p = prefix[0..cut]
+    let clean = h.path()
+    if !starts_with_ignore_case(clean, p) { return false }
+    if clean.len() == cut { h.clean = h.fields.store("/") }
+    else if clean[cut] == '/' { h.clean = Span { start: h.clean.start + cut.to_u32(), end: h.clean.end } }
+    else { return false }
+    if h.target == .Original {
+        // `/a/../a/x` cleans to `/a/x`, but its bytes past `/a` are `/../a/x`: an origin would
+        // read another path than `/x`, or none.
+        let raw = h.raw_target()
+        if starts_with_ignore_case(raw, p) && raw.len() > cut && raw[cut] == '/' && h.raw_cleans(cut) {
+            h.raw_target = Span { start: h.raw_target.start + cut.to_u32(), end: h.raw_target.end }
+        } else { h.target = .Rebuilt }
+    }
+    true
+}
+
+/// Whether the path of the raw target from byte `cut` on cleans to the head's path. The buffer's
+/// tail is the scratch space.
+priv fn RequestHead.raw_cleans(mut h: RequestHead, cut: u64) -> bool {
+    let from = h.raw_target.start.to_u64() + cut
+    let to = std.bytes.find_byte(h.fields.buf, from, h.raw_target.end.to_u64(), '?')
+    let start = h.fields.buf.len()
+    let _ = extend_within(mut h.fields.buf, from, to)
+    let same = if clean_tail(mut h.fields.buf, start) is .Some(s) {
+        std.bytes.eq(s.get(h.fields.buf), h.path())
+    } else { false }
+    h.fields.buf.truncate(start)
+    same
+}
+
+/// Appends the request-target to send upstream: the raw bytes when `target` is `Original`, else
+/// the clean path percent-encoded and the query. A server-wide OPTIONS, `*` or an absolute-form
+/// target with an empty path and no query, goes on as `*` (RFC 9112 section 3.2.4).
+pub fn RequestHead.write_upstream_target(h: RequestHead, mut out: std.bytes.Bytes) {
+    if h.target == .Original {
+        let raw = h.raw_target()
+        if raw.len() > 0 && raw[0] == '/' {
+            out.push_bytes(raw)
+            return
+        }
+        if h.method == .Options && is_server_wide(raw) {
+            out.push_byte('*')
+            return
+        }
+    }
+    push_encoded(mut out, h.path(), PATH_KEEP)
+    if h.query() is .Some(q) {
+        out.push_byte('?')
+        push_encoded(mut out, q, QUERY_KEEP)
+    }
+}
+
+priv fn is_server_wide(raw: [u8]) -> bool {
+    if std.bytes.eq(raw, "*") { return true }
+    if past_scheme(raw) is .Some(at) { std.bytes.find_byte2(raw, at, raw.len(), '/', '?') == raw.len() }
+    else { false }
+}
+
+pub fn ResponseHead.new(status: u16) -> ResponseHead { 
+    ResponseHead { status, fields: Fields.new(), vary_accept_encoding: false }
+}
+
+/// Resets the head for the next response and keeps what it has allocated.
+pub fn ResponseHead.clear(mut h: ResponseHead, status: u16) {
+    h.status = status
+    h.fields.clear()
+    h.vary_accept_encoding = false
+}

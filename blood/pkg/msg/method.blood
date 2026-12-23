@@ -1,0 +1,20 @@
+namespace msg
+
+pub fn Method.from_bytes(d: [u8]) -> Method {
+    if std.bytes.eq(d, "GET") { .Get }
+    else if std.bytes.eq(d, "HEAD") { .Head }
+    else if std.bytes.eq(d, "POST") { .Post }
+    else if std.bytes.eq(d, "PUT") { .Put }
+    else if std.bytes.eq(d, "DELETE") { .Delete }
+    else if std.bytes.eq(d, "OPTIONS") { .Options }
+    else if std.bytes.eq(d, "PATCH") { .Patch }
+    else if std.bytes.eq(d, "CONNECT") { .Connect }
+    else if std.bytes.eq(d, "TRACE") { .Trace }
+    else { .Other }
+}
+
+/// Safe to send again on a fresh upstream connection when a pooled one failed before any byte
+/// of the response arrived.
+pub fn Method.idempotent(m: Method) -> bool {
+    m is .Get | .Head | .Options | .Put | .Delete | .Trace
+}
