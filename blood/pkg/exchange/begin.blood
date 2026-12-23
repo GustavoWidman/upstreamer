@@ -1,0 +1,88 @@
+namespace exchange
+
+/// An exchange whose buffers grew past this is dropped after its request instead of kept, so
+/// one huge head does not hold its memory for the life of the process.
+pub const RETAIN_BYTES: u64 = 131072
+/// Free exchanges a core keeps.
+pub const RETAIN_COUNT: u64 = 1024
+
+/// A fresh exchange for a request on `conn` under a plan with `vars` vars.
+pub fn Exchange.new(conn: ConnInfo, vars: u64) -> Exchange {
+    Exchange {
+        req: msg.RequestHead.new(),
+        conn,
+        client: conn.remote.ip(),
+        trusted_peer: false,
+        site: .None,
+        vars: Vec.filled(vars, .None),
+        captures: Vec.new(),
+        arena: std.bytes.Bytes.new(),
+        pending: Pending { ops: Vec.new(), encode: no_encodings(), revalidates: .None },
+        error: .None,
+        route: 0,
+        origin: .None,
+        refused: .None,
+        upstream: Upstream { status: 0, started: 0, answered: 0 },
+    }
+}
+
+/// Prepares a used exchange for a new request: clears everything and keeps the capacities.
+pub fn Exchange.begin(mut x: Exchange, conn: ConnInfo, vars: u64) {
+    x.req.clear()
+    x.conn = conn
+    x.client = conn.remote.ip()
+    x.trusted_peer = false
+    x.site = .None
+    x.vars.clear()
+    for _ in 0..vars { x.vars.push(.None) }
+    x.captures.clear()
+    x.arena.clear()
+    x.pending.ops.clear()
+    x.pending.encode = no_encodings()
+    x.pending.revalidates = .None
+    x.error = .None
+    x.route = 0
+    x.origin = .None
+    x.refused = .None
+    x.upstream = Upstream { status: 0, started: 0, answered: 0 }
+}
+
+/// Bytes the exchange's text buffers keep allocated between requests; compared with
+/// `RETAIN_BYTES`.
+pub fn Exchange.retained(x: Exchange) -> u64 {
+    x.req.fields.buf.cap() + x.arena.cap()
+}
+
+/// The text of a span of the arena.
+pub fn Exchange.text(x: Exchange, s: msg.Span) -> [u8] { s.get(x.arena) }
+
+/// The value of a var, absent until a step sets it.
+pub fn Exchange.var(x: Exchange, id: u16) -> Option<[u8]> {
+    match x.vars[id.to_u64()] {
+        .Some(s) => .Some(s.get(x.arena)),
+        .None => .None,
+    }
+}
+
+// The arena's helpers take the arena and not the exchange, so their input may be a view of
+// another field, such as the request's path.
+
+/// Appends `d` to an arena and returns where it lies.
+pub fn push_text(mut arena: std.bytes.Bytes, d: [u8]) -> msg.Span {
+    let at = arena.len()
+    arena.push_bytes(d)
+    msg.Span.of(at, arena.len())
+}
+
+/// Appends a copy of the arena's own text at `s`.
+pub fn push_copy(mut arena: std.bytes.Bytes, s: msg.Span) {
+    let at = arena.len()
+    let n = s.len()
+    arena.resize(at + n, 0)
+    arena.copy_within(at, s.start.to_u64(), n)
+}
+
+/// What was appended to an arena since it was `at` bytes long.
+pub fn text_since(arena: std.bytes.Bytes, at: u64) -> msg.Span { msg.Span.of(at, arena.len()) }
+
+fn no_encodings() -> plan.Encodings { plan.Encodings { list: [.Br, .Br, .Br], count: 0 } }

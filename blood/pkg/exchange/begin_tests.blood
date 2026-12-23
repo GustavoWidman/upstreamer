@@ -1,0 +1,70 @@
+namespace exchange
+
+fn conn() -> ConnInfo {
+    let local = std.sys.SocketAddr.unspecified(80)
+    ConnInfo {
+        remote: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0xc000_0201), 5000),
+        local_port: 80,
+        scheme: .Http,
+        proto: .H1,
+        listener: plan.ListenerKey { addr: local, kind: .Http },
+    }
+}
+
+test "arena spans" {
+    let arena = std.bytes.Bytes.new()
+    let a = push_text(mut arena, "hello")
+    let at = arena.len()
+    push_copy(mut arena, a)
+    arena.push_str(" world")
+    let b = text_since(arena, at)
+    assert std.bytes.eq(a.get(arena), "hello")
+    assert std.bytes.eq(b.get(arena), "hello world")
+    let none = push_text(mut arena, "")
+    assert none.is_empty()
+    push_copy(mut arena, none)
+    assert arena.len() == 16
+}
+
+test "a reused exchange is reset" {
+    let x = Exchange.new(conn(), 2)
+    x.vars[1] = .Some(push_text(mut x.arena, "x"))
+    assert x.var(0) is .None
+    assert x.var(1) is .Some(v) && std.bytes.eq(v, "x")
+    x.req.set_line("GET", "/a", .Http11)?
+    x.error = .Some(404)
+    x.client = .V4(std.sys.Ipv4Addr.from_bits(0xcb00_7109))
+    x.trusted_peer = true
+    x.site = .Some(1)
+    x.route = 3
+    x.origin = .Some(1)
+    x.refused = .Some(Refused { by: .Limit, retry_after: 2 })
+    x.captures.push(.Some(msg.Span.of(0, 1)))
+    x.pending.ops.push(PendingOp { name: msg.Span.of(0, 1), tag: .Other, value: .None })
+    x.pending.encode.count = 1
+    x.pending.revalidates = .Some(.Gzip)
+    x.upstream.status = 200
+    x.begin(conn(), 3)
+    assert x.vars.len() == 3
+    for i in 0u16..3u16 { assert x.var(i) is .None }
+    assert x.error is .None && x.site is .None && x.origin is .None && x.refused is .None
+    assert x.client == conn().remote.ip()
+    assert !x.trusted_peer && x.route == 0
+    assert x.captures.len() == 0 && x.arena.len() == 0 && x.pending.ops.len() == 0
+    assert x.pending.encode.count == 0 && x.pending.revalidates is .None
+    assert x.upstream.status == 0
+    assert x.req.path().len() == 0
+}
+
+test "beginning again allocates nothing" {
+    let x = Exchange.new(conn(), 4)
+    let text = std.bytes.Bytes.zeroed(500)
+    let before = 0u64
+    for round in 0..20 {
+        if round == 2 { before = std.perf.heap_allocs() }
+        x.begin(conn(), 4)
+        x.vars[3] = .Some(push_text(mut x.arena, text))
+    }
+    assert std.perf.heap_allocs() == before
+    assert x.retained() >= 500 && x.retained() <= RETAIN_BYTES
+}
