@@ -1,0 +1,388 @@
+namespace config
+
+// The wire schema: the single definition of the config language. JSON comes from the NixOS module
+// and from fragment generators, TOML from people. Both become one value tree and go through one
+// schema, so a TOML file cannot mean something a JSON file could not.
+//
+// Only the plan compiler reads these types. Field names are the snake_case of the config's
+// camelCase keys. Maps are vectors sorted by name, each name once. Durations are milliseconds, at
+// most `MAX_DURATION`. Paths are `str`.
+
+/// How a document is written.
+@derive(Copy, Eq)
+pub enum Format { Json, Toml }
+
+/// A document that is not valid JSON or TOML, or does not fit the schema.
+@derive(Eq)
+pub struct Error {
+    /// JSON pointer (RFC 6901) of the value that failed, empty for the document itself.
+    pointer: str,
+    /// What was wrong, without the position.
+    message: str,
+    /// 1-based. Known for JSON errors and for TOML syntax errors. For a TOML document that does
+    /// not fit the schema, `locate` finds the position of `pointer`.
+    line: Option<u32>,
+    column: Option<u32>,
+}
+
+/// The longest duration a config holds, in milliseconds: a hundred years. A longer one is read as
+/// this one, so a duration added to a clock reading in nanoseconds cannot overflow.
+pub const MAX_DURATION: u64 = 3_153_600_000_000
+
+/// Top level. `version` must be 1, which the plan compiler checks.
+pub struct Config {
+    version: u32,
+    workers: Option<u16>,
+    listen: ListenDefaults,
+    /// HTTP/3 on every https address for sites that do not turn it off. Default true.
+    http3: bool,
+    timeouts: ServerTimeouts,
+    limits: Limits,
+    /// Peers whose forwarded client address is believed (a CDN, a load balancer).
+    trusted_proxies: Option<TrustSpec>,
+    /// Settings shared by every site whose certificate comes from in-process ACME.
+    acme: Option<AcmeSettings>,
+    sites: Vec<Site>,
+}
+
+/// Addresses used by sites that do not list their own. Plain sites and the redirect to HTTPS use
+/// `http`; TLS sites use `https` (TCP, plus UDP for HTTP/3). Each list has its own default: the
+/// wildcards of both families on port 80 and on port 443.
+pub struct ListenDefaults {
+    http: Vec<std.sys.SocketAddr>,
+    https: Vec<std.sys.SocketAddr>,
+}
+
+/// Downstream timeouts. Defaults: header 10s, keepAlive 75s, shutdown 10s.
+@derive(Copy, Eq)
+pub struct ServerTimeouts {
+    /// From the first byte of a request to the end of its head.
+    header: Option<u64> = .None,
+    /// How long a connection with no request in flight stays open.
+    keep_alive: Option<u64> = .None,
+    /// How long in-flight requests and tunnels may run after SIGTERM.
+    shutdown: Option<u64> = .None,
+}
+
+/// Defaults: head 32 KiB, 100 header fields, 128 streams per HTTP/2 or HTTP/3 connection.
+@derive(Copy, Eq)
+pub struct Limits {
+    max_head_bytes: Option<u32> = .None,
+    max_header_fields: Option<u16> = .None,
+    max_streams: Option<u32> = .None,
+}
+
+/// Which peers may tell this proxy the client's address, and in which header.
+pub struct TrustSpec {
+    /// CIDR ranges, or `cloudflare` for Cloudflare's published ranges.
+    from: Vec<str>,
+    /// `CF-Connecting-IP`, `X-Real-IP` or `X-Forwarded-For`.
+    header: str,
+}
+
+pub struct AcmeSettings { state_directory: Option<str> }
+
+/// One virtual host.
+pub struct Site {
+    /// Used in diagnostics and logs only.
+    name: str,
+    /// Exact names, `*.suffix` wildcards, or `*`. Matched case-insensitively, without the port.
+    hosts: Vec<str>,
+    /// Absent: plain HTTP on the `http` addresses.
+    tls: Option<SiteTls>,
+    /// Overrides the default addresses for this site.
+    listen: Option<Vec<std.sys.SocketAddr>>,
+    /// Edits of every response the site sends, applied before the steps' own.
+    headers: Vec<HeaderEdit>,
+    routes: Vec<Step>,
+    errors: Vec<ErrorRoute>,
+    /// The file this site's access log is appended to. Absent: the site logs nothing.
+    access_log: Option<str>,
+}
+
+/// A certificate from a `cert` and `key` pair of files, or from `acme`. The compiler checks that
+/// it is exactly one of the two.
+pub struct SiteTls {
+    cert: Option<str>,
+    key: Option<str>,
+    acme: Option<SiteAcme>,
+    /// Default true.
+    redirect_http: bool,
+    http3: Option<bool>,
+    /// Absent: on, with the default policy, exactly when plain HTTP requests are redirected.
+    hsts: Option<Hsts>,
+}
+
+/// `true` (the default policy), `false`, or the policy as an object.
+@derive(Copy, Eq)
+pub enum Hsts { Off, On(HstsPolicy) }
+
+/// RFC 6797 section 6.1 directives, and the `preload` token of hstspreload.org.
+@derive(Copy, Eq)
+pub struct HstsPolicy {
+    /// Seconds. 0 tells a browser to forget the policy.
+    max_age: u32 = 31_536_000,
+    include_sub_domains: bool = false,
+    preload: bool = false,
+}
+
+pub struct SiteAcme {
+    /// The account's contact address.
+    email: str,
+    /// The CA's directory URL. Default: Let's Encrypt's production directory.
+    directory: Option<str>,
+    /// Default `Http01`.
+    challenge: Option<Challenge>,
+}
+
+/// `http-01` (RFC 8555 section 8.3) or `tls-alpn-01` (RFC 8737).
+@derive(Copy, Eq)
+pub enum Challenge { Http01, TlsAlpn01 }
+
+/// A route fragment file, named by an `include` step. `fragment` must be 1, which the plan
+/// compiler checks.
+pub struct Fragment {
+    fragment: u32,
+    /// Joined with the including site's headers; the same name in both is an error.
+    headers: Vec<HeaderEdit>,
+    routes: Vec<Step>,
+    /// Appended to the including site's error routes.
+    errors: Vec<ErrorRoute>,
+}
+
+/// `{ name?, when?, <exactly one action> }`.
+pub struct Step {
+    name: Option<str>,
+    when: Option<Matcher>,
+    action: Action,
+}
+
+/// Non-terminal actions fall through to the next step; terminal ones answer the request.
+pub enum Action {
+    // Non-terminal.
+    /// Assigns vars from templates. All templates of one `set` see the vars as they were before
+    /// the step.
+    Set(Vec<Assign>),
+    /// Replaces the path (and the query, if the template has a `?`).
+    Rewrite(str),
+    /// Removes a literal prefix from the path and from the forwarded target.
+    StripPrefix(str),
+    /// Rewrites the path to the first candidate that exists under `root`; no change if none.
+    TryFiles(FileProbeSpec),
+    /// Response header edits, applied after the handler wrote its headers.
+    Headers(Vec<HeaderEdit>),
+    /// Request header edits, applied before the handler runs.
+    RequestHeaders(Vec<HeaderEdit>),
+    /// Encodings the response may be compressed with, in preference order.
+    Encode(Vec<EncodingName>),
+    /// Runs the nested steps in order.
+    Routes(Vec<Step>),
+    /// Runs only the first nested step whose `when` holds.
+    FirstOf(Vec<Step>),
+    /// Splices the routes of the fragment at this path here.
+    Include(str),
+    /// Takes a token from the bucket of the request's key, or answers 429.
+    Limit(LimitSpec),
+    // Terminal.
+    Proxy(ProxySpec),
+    Files(FilesSpec),
+    Respond(RespondSpec),
+    Redirect(RedirectSpec),
+    Error(u16),
+    /// The Prometheus exposition of the whole process.
+    Metrics,
+}
+
+/// `name = "template"` of a `set` step.
+@derive(Eq)
+pub struct Assign { name: str, value: str }
+
+/// A string sets the field, `null` or `false` removes it (`value` is absent).
+@derive(Eq)
+pub struct HeaderEdit { name: str, value: Option<str> }
+
+/// All present keys must hold.
+pub struct Matcher {
+    /// Exact (`/blog`), prefix (`/api/*`), suffix (`*.etag`) or glob patterns.
+    path: Option<OneOrMany> = .None,
+    /// Regex over the clean path; capture groups are `{re.N}` in this step's action.
+    path_regex: Option<str> = .None,
+    method: Option<OneOrMany> = .None,
+    /// Globs over each header's field values joined with ", ".
+    header: Option<Vec<NamedPatterns>> = .None,
+    header_regex: Option<Vec<NamedRegex>> = .None,
+    /// Any value of the key equals one of the given values.
+    query: Option<Vec<NamedPatterns>> = .None,
+    /// A template, compared with `in_` (equals one of) or `regex`.
+    value: Option<str> = .None,
+    /// The key `in`.
+    in_: Option<Vec<str>> = .None,
+    regex: Option<str> = .None,
+    file: Option<FileProbeSpec> = .None,
+    /// Unix seconds after which the matcher holds.
+    after: Option<i64> = .None,
+    all: Option<Vec<Matcher>> = .None,
+    any: Option<Vec<Matcher>> = .None,
+    none: Option<Vec<Matcher>> = .None,
+}
+
+/// A string or a list of strings. The two differ in the pointer of an element: `/path` or
+/// `/path/0`.
+@derive(Eq)
+pub enum OneOrMany { One(str), Many(Vec<str>) }
+
+@derive(Eq)
+pub struct NamedPatterns { name: str, values: OneOrMany }
+
+@derive(Eq)
+pub struct NamedRegex { name: str, regex: str }
+
+@derive(Eq)
+pub struct FileProbeSpec { root: str, paths: Vec<str> }
+
+@derive(Copy, Eq)
+pub enum EncodingName { Br, Zstd, Gzip }
+
+/// `"http://127.0.0.1:7979"` or the full object.
+pub enum ProxySpec { To(str), Full(ProxyFull) }
+
+pub struct ProxyFull {
+    to: Members,
+    /// Default `RoundRobin`. Ignored for a single origin.
+    balance: Option<BalanceSpec>,
+    /// Further attempts on other origins for a request that may be replayed. Default 1 when the
+    /// pool can hold more than one origin, else 0.
+    retries: Option<u8>,
+    /// Origin statuses that count as a failed attempt.
+    fail_statuses: Vec<u16>,
+    health: Option<HealthSpec>,
+    tls_skip_verify: bool,
+    /// Pass the origin's 103 Early Hints on to HTTP/2 and HTTP/3 clients.
+    early_hints: bool,
+    /// Set `X-Real-IP` to the client's address, replace the other client address fields a request
+    /// carries with it, and drop `Forwarded`. Default true.
+    client_address_headers: bool,
+    /// Edits of the request to the origin, after the fields the proxy writes itself.
+    headers: Vec<HeaderEdit>,
+    timeouts: ProxyTimeouts,
+}
+
+/// `"http://a:1"`, `["http://a:1", { url = "http://b:1", weight = 2 }]`, or
+/// `{ kubernetes = { .. } }`.
+pub enum Members { One(str), List(Vec<Member>), Kubernetes(KubernetesSource) }
+
+@derive(Eq)
+pub enum Member { Url(str), Weighted { url: str, weight: u16 } }
+
+@derive(Eq)
+pub enum BalanceSpec {
+    RoundRobin,
+    /// Fewest requests in flight on this worker, ties broken round robin.
+    LeastRequests,
+    /// Two random origins, the one with fewer requests in flight on this worker.
+    P2c,
+    /// Consistent hashing of the expanded template.
+    Hash(str),
+}
+
+pub struct HealthSpec { passive: Option<PassiveSpec>, active: Option<ActiveSpec> }
+
+/// Defaults for a pool: maxFails 3, cooldown 10s. `maxFails = 0` turns passive checks off.
+@derive(Copy, Eq)
+pub struct PassiveSpec {
+    /// Consecutive failed attempts on one worker that eject the origin from every worker.
+    max_fails: Option<u8>,
+    /// How long an ejection lasts; doubles for each ejection in a row, up to 8x.
+    cooldown: Option<u64>,
+}
+
+/// An origin's probe.
+@derive(Eq)
+pub struct ActiveSpec {
+    /// Request path (with query, if any) of a `GET`.
+    path: str,
+    /// Host header of the probe. Default: the origin's host.
+    host: Option<str>,
+    /// Default 10s, jittered by up to 10%.
+    interval: Option<u64>,
+    /// Default 2s; dial, TLS and response head together.
+    timeout: Option<u64>,
+    /// Statuses that pass. Default: any 2xx or 3xx.
+    expect: Option<Vec<u16>>,
+    /// Consecutive passes that bring a failing origin back. Default 2.
+    healthy_after: Option<u8>,
+    /// Consecutive failures that take an origin out. Default 3.
+    unhealthy_after: Option<u8>,
+}
+
+@derive(Eq)
+pub struct KubernetesSource {
+    /// The key `namespace`.
+    namespace_: str,
+    /// Exactly one of `service` and `selector`, which the compiler checks.
+    service: Option<str>,
+    selector: Option<str>,
+    port: PortRef,
+    /// `http` (default) or `https`.
+    scheme: Option<str>,
+    /// SNI and certificate name for `https` members.
+    server_name: Option<str>,
+}
+
+@derive(Eq)
+pub enum PortRef { Number(u16), Name(str) }
+
+@derive(Eq)
+pub struct LimitSpec {
+    rate: Rate,
+    /// Requests a key may make at once after being idle. Default: the rate per second rounded up,
+    /// at least 1.
+    burst: Option<u32>,
+    /// A template; each distinct expansion has its own bucket. Default `{remote_net}`.
+    key: Option<str>,
+    /// Buckets kept. Default 65536.
+    keys: Option<u32>,
+}
+
+/// `"<count>/(s|m|h)"`: `count` requests each `per` seconds (1, 60 or 3600).
+@derive(Copy, Eq)
+pub struct Rate { count: u32, per: u32 }
+
+/// Defaults: dial 5s, idle 2m, responseHeader none, tunnelIdle none.
+@derive(Copy, Eq)
+pub struct ProxyTimeouts {
+    dial: Option<u64> = .None,
+    /// From the end of the request head to the end of the response head.
+    response_header: Option<u64> = .None,
+    /// Lifetime of a pooled idle connection. Belongs to the origin.
+    idle: Option<u64> = .None,
+    /// How long an upgraded connection may carry nothing either way.
+    tunnel_idle: Option<u64> = .None,
+}
+
+@derive(Eq)
+pub struct FilesSpec {
+    root: str,
+    /// Sidecars tried in this order when the client accepts the encoding.
+    precompressed: Vec<EncodingName>,
+    /// Extension of the ETag sidecar (`.etag`): its content is the file's ETag.
+    etag_sidecar: Option<str>,
+    /// Directory index names. Default `["index.html"]`.
+    index: Option<Vec<str>>,
+}
+
+@derive(Eq)
+pub struct RespondSpec {
+    /// Default: 200, or the error's status inside an error route.
+    status: Option<u16>,
+    body: Option<str>,
+}
+
+@derive(Eq)
+pub struct RedirectSpec { to: str, status: u16 }
+
+pub struct ErrorRoute {
+    /// Statuses this route handles; absent: every error.
+    status: Option<Vec<u16>>,
+    routes: Vec<Step>,
+}

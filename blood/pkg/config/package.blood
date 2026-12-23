@@ -1,0 +1,6 @@
+/// The config language: JSON and TOML read into one value tree with positions, the strict typed
+/// schema both go through, and the conversion between the two formats.
+Package {
+    name: "config"
+    caps: []
+}

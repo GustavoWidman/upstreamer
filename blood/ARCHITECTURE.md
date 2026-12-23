@@ -81,6 +81,17 @@ ResponseHead.new(status) / clear(mut h, status)
 msg.date.write(unix_s: i64, mut out: Bytes)             msg.date.parse(d: [u8]) -> Option<i64>
 ```
 
+### config
+
+```
+config.Format.of(path: str) -> Format                   config.parse(format, d: [u8]) -> Config fails { config.Error }
+config.convert(from: Format, d: [u8]) -> str fails { config.Error }
+config.parse_fragment(format, d: [u8]) -> Fragment fails { config.Error }
+config.document(format, d: [u8]) -> Option<Document>    config.locate(format, d, pointer: str) -> Option<(line, column)>
+config.Document.locate(doc, pointer: str) -> Option<(line, column)>             TOML only
+config.Document.place(doc, pointer: str) -> Place { site, step }                the names in a diagnostic
+```
+
 ### route
 
 ```

@@ -1,0 +1,44 @@
+namespace config
+
+/// `.toml` is TOML, anything else JSON.
+pub fn Format.of(path: str) -> Format {
+    let n = path.len()
+    if n <= 5 || path.byte(n - 6) == '/' { return .Json }
+    let extension = ".toml"
+    for i in 0..5 {
+        if std.text.ascii_lower(path.byte(n - 5 + i)) != extension.byte(i) { return .Json }
+    }
+    .Toml
+}
+
+/// Reads a config file.
+pub fn parse(format: Format, d: [u8]) -> Config fails { Error } {
+    fail Error { pointer: "", message: "unsupported format", line: .None, column: .None }
+}
+
+/// Reads a route fragment file, the target of an `include` step.
+pub fn parse_fragment(format: Format, d: [u8]) -> Fragment fails { Error } {
+    fail Error { pointer: "", message: "unsupported format", line: .None, column: .None }
+}
+
+/// A TOML document as JSON text, a JSON document as TOML text. Only the syntax is converted. The
+/// error's message is complete: it names the position itself, and `line` and `column` are absent.
+pub fn convert(from: Format, d: [u8]) -> str fails { Error } {
+    fail Error { pointer: "", message: "unsupported format", line: .None, column: .None }
+}
+
+/// The document of `d` alone, for locating diagnostics. `None` when it does not parse as `format`.
+pub fn document(format: Format, d: [u8]) -> Option<Document> { .None }
+
+/// Line and column, 1-based, of the value at `pointer` in a TOML document, or of its nearest
+/// ancestor that has a position. `None` for JSON, whose diagnostics name the pointer alone.
+pub fn Document.locate(doc: Document, pointer: str) -> Option<(u32, u32)> { .None }
+
+/// The names a person gave the site and the steps that `pointer` leads through.
+pub fn Document.place(doc: Document, pointer: str) -> Place { Place { site: .None, step: .None } }
+
+/// `Document.locate` in the document of `d`.
+pub fn locate(format: Format, d: [u8], pointer: str) -> Option<(u32, u32)> {
+    let .Some(doc) = document(format, d) else { return .None }
+    doc.locate(pointer)
+}

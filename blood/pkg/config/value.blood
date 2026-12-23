@@ -1,0 +1,46 @@
+namespace config
+
+/// A value of a document. An integer is `Uint` when it is above the greatest `i64`.
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Uint(u64),
+    Float(f64),
+    Str(str),
+    Array(Vec<Node>),
+    /// JSON: in document order, repeated keys included, of which the last counts. TOML: sorted.
+    Object(Vec<Entry>),
+}
+
+/// A value and where it stands in the text, as byte offsets.
+pub struct Node {
+    /// The value's first byte. A TOML table is at its header, or at the key that opens it.
+    at: u64,
+    /// JSON only: past the value's last byte.
+    end: u64,
+    value: Value,
+}
+
+pub struct Entry {
+    key: str,
+    /// JSON only: past the key's closing quote.
+    key_end: u64,
+    node: Node,
+}
+
+/// A parsed document and what diagnostics need to point into it.
+pub struct Document {
+    format: Format,
+    root: Node,
+    /// Offsets of the line feeds of the text.
+    line_feeds: Vec<u64>,
+}
+
+/// The site and the step a pointer leads through, by name or index.
+@derive(Eq)
+pub struct Place {
+    site: Option<str>,
+    /// `rewrites/try_files`, `errors[0]/2`.
+    step: Option<str>,
+}
