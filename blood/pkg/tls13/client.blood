@@ -569,6 +569,10 @@ priv const OID_P384: [u8; 5] = [0x2b, 0x81, 0x04, 0x00, 0x22]
 priv const OID_ED25519: [u8; 3] = [0x2b, 0x65, 0x70]
 priv const DER_OID: u8 = 0x06
 
+/// The most certificates a verified path holds below its trust anchor: the leaf and six
+/// certificate authorities.
+pub const PATH_MAX: u8 = 7
+
 /// The public key of a certificate, read from its SubjectPublicKeyInfo alone and judged by
 /// nothing else: what a client that does not verify certificates checks the handshake's
 /// signature under.
@@ -636,6 +640,7 @@ priv fn Client.certificate(mut h: Client, msg: [u8], trust: Trust) fails { Alert
         let verified: tls.Verified = try {
             tls.verify_server_chain(trust.roots, msg, certs, h.name, now)?
         } catch { tls.CertRejected { fault, .. } => fail alert(fault.alert().code()) }
+        if verified.chain_len > PATH_MAX { fail alert(BAD_CERTIFICATE) }
         verified.leaf.key
     } else {
         try { certificate_key(leaf)? } catch { tls.BadDer { .. } => fail alert(BAD_CERTIFICATE) }

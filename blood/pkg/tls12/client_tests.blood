@@ -206,3 +206,23 @@ test "the version a hello offers and the version a ServerHello selects" {
     s.take(.Initial, mut newer)
     assert newer.len() > 0 && !selects_tls12(newer.view_of())
 }
+
+/// The alert a client that trusts `roots` answers the flight of a server of the deep chain of
+/// `count` authorities with, or zero.
+fn deep_end(count: u64, roots: str) -> u8 {
+    let ctx = tls13.Context.new(tls13.TicketKeys.new([1, 2, 3, 4], fx_seed(9), 43200))
+    let chain: Vec<u8> = fx_deep_chain(count)
+    let identity: tls13.Identity = tls13.Identity.from_pem(chain.view_of(), fx_deep_key()) catch { _ => return 255 }
+    let index: u32 = ctx.push(move identity)
+    ctx.name("example.test", index)
+    let hello: Vec<u8> = offer("example.test").hello()
+    let flight = flight_for(hello.view_of(), ctx, true)
+    let trust = tls13.Trust { roots: tls.TrustStore.from_pem(roots) catch { _ => tls.TrustStore.new() }, verify: true }
+    client_end(hello.view_of(), flight.view_of(), trust)
+}
+
+test "a path holds six certificates between the leaf and its trust anchor, and no more" {
+    assert deep_end(6, fx_deep_root()) == 0
+    assert deep_end(7, fx_deep_root()) == tls13.BAD_CERTIFICATE
+    assert deep_end(7, fx_deep_ca(1)) == 0
+}

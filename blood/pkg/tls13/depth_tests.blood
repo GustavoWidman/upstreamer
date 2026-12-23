@@ -1,0 +1,16 @@
+namespace tls13
+
+/// The alert a client that trusts `roots` ends with against a server of the deep chain of
+/// `count` authorities, or zero.
+fn deep_refusal(count: u64, roots: str) -> u8 {
+    let chain: Vec<u8> = fx_deep_chain(count)
+    client_refusal_of(fx_context_of(chain.view_of(), fx_deep_key()), "example.test", true, FX_NOW_MS, roots)
+}
+
+test "a path holds six certificates between the leaf and its trust anchor, and no more" {
+    assert deep_refusal(6, fx_deep_root()) == 0
+    assert deep_refusal(7, fx_deep_root()) == BAD_CERTIFICATE
+    // With the first authority trusted, the same chain is one certificate shorter.
+    assert deep_refusal(7, fx_deep_ca(1)) == 0
+    assert deep_refusal(6, fx_ca()) == UNKNOWN_CA
+}

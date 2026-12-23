@@ -238,7 +238,10 @@ test "a Finished that does not verify is decrypt_error, on both sides" {
 
 /// The alert a client for `host` ends with against a server of `cert`, or zero.
 fn client_refusal(cert: str, key: str, host: str, verify: bool, now_ms: u64, roots: str) -> u8 {
-    let ctx = fx_context(cert, key)
+    client_refusal_of(fx_context(cert, key), host, verify, now_ms, roots)
+}
+
+fn client_refusal_of(ctx: Context, host: str, verify: bool, now_ms: u64, roots: str) -> u8 {
     let trust = Trust { roots: tls.TrustStore.from_pem(roots) catch { _ => tls.TrustStore.new() }, verify }
     let c = Client.new(fx_seed(67), now_ms, fx_name(host), ALPN_H2_H1, false, .None)
     let s = Server.new(fx_seed(68), FX_NOW_MS, ALPN_H2_H1, false)
