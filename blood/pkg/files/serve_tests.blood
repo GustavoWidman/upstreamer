@@ -231,12 +231,13 @@ test "the answer varies by the codings its own step offers, whoever filled the c
         let c = store_catalog(base)
         let plain = files_plan([], .None)
         let gzip = files_plan([plan.Encoding.Gzip], .None)
-        for step in [(plain, false), (gzip, true), (plain, false)] {
-            let a = get(mut c, step.0, root, "/app/a.Bk3d.js", [])
-            assert a.head.vary_accept_encoding == step.1
+        for offers in [false, true, false] {
+            let f = if offers { gzip.clone() } else { plain.clone() }
+            let a = get(mut c, f, root, "/app/a.Bk3d.js", [])
+            assert a.head.vary_accept_encoding == offers
             let tag = a.field("etag")
-            let again = get(mut c, step.0, root, "/app/a.Bk3d.js", [("if-none-match", tag)])
-            assert again.status == 304 && again.head.vary_accept_encoding == step.1
+            let again = get(mut c, f, root, "/app/a.Bk3d.js", [("if-none-match", tag)])
+            assert again.status == 304 && again.head.vary_accept_encoding == offers
         }
         c.clear()
     }
