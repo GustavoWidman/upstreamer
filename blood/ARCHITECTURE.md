@@ -115,6 +115,16 @@ A `StepRef` names a terminal inside the plan by indices, and `plan.Plan.proxy_at
 `limit` steps call `limit.Tables.admit(t: limit.Tables, l: plan.LimitPlan, hash: u64, now_ns: u64) -> Option<u32>`,
 which answers the seconds to wait when the request is refused.
 
+### limit
+
+```
+limit.Tables: linear, one holder per core, the buckets shared between them
+limit.Tables.empty() / share(t) -> Tables / release(move t)
+limit.Tables.next(previous: Tables, specs: [plan.LimitSpec], now_ns, seed: u64) -> Tables      the next generation's
+limit.Tables.seed(t, l: plan.LimitPlan) -> u64          what route.key_hash is given for this step's key
+limit.Tables.evictions(t, table: u16) -> u64
+```
+
 ### files
 
 ```
@@ -144,23 +154,66 @@ h1.BodyReader: push bytes in, get the spans of data in them, know when the body 
 h1.write_response / h1.write_request / h1.write_chunk_head / h1.LAST_CHUNK
 ```
 
+### huffman and pseudo
+
+```
+huffman.decode(coded: [u8], mut out: Bytes) fails { huffman.Error }     encode(plain: [u8], mut out: Bytes)     coded_len(plain: [u8]) -> u64
+
+pseudo.Builder: a request head from the fields of an h2 or h3 field section, in order
+    begin(mut b, mut head: msg.RequestHead, wire: .H2 | .H3, limits: pseudo.Limits { fields, size })
+    field(mut b, mut head, name: [u8], value: [u8])     finish(mut b, mut head) -> pseudo.Verdict
+enum Verdict { Run { length: Option<u64> }, Respond { status: u16 }, Malformed }
+pseudo.is_trailer(wire, name, value) -> bool
+```
+
 ### h2, h3
 
-Both engines have the same face, so one driver shape serves them:
+Both engines have the same face, so one driver shape serves them. A stream is named by its id, a
+`u64`.
 
 ```
-Engine.receive(mut e, d: [u8], now_ms) fails { Fatal }          bytes from the client
-Engine.next_event(mut e) -> Option<Event>
-    Request { stream, end }      its head moves out with Engine.take_head(mut e, stream, mut head: msg.RequestHead)
-    Body { stream, end }         its bytes come with Engine.read_body(mut e, stream, mut out: Bytes, max) -> u64
-    Reset { stream }             the client gave up
+Engine.receive(mut e, d: [u8], now_ms) -> u64 fails { Fatal }    bytes from the client; answers how many were used
+Engine.next_event(mut e) -> Option<Event>                        until it answers None, after every call that may make one
+    Request { stream, end, length: Option<u64>, refused: Option<u16> }
+                                 its head moves out with Engine.take_head(mut e, stream, mut head: msg.RequestHead);
+                                 `length` is the declared content-length; with `refused`, answer that status without routing
+    Body { stream, end }         its bytes come with Engine.read_body(mut e, stream, mut out: Bytes, max) -> u64;
+                                 `end`: the client has sent all of it, and what is buffered is the rest
+    Reset { stream }             the client gave up, or the engine gave up on it: drop its work
     Room { stream }              the stream may be written to again
-Engine.send_head(mut e, stream, head: msg.ResponseHead, end: bool)
-Engine.room(e, stream) -> u64                                    body bytes the stream takes now
-Engine.send_body(mut e, stream, d: [u8], end: bool)
-Engine.reset(mut e, stream, code)     Engine.go_away(mut e)     Engine.is_idle(e) -> bool
-Engine.output(mut e) -> mut Bytes                                h2 only: bytes for the socket
+Engine.send_interim(mut e, stream, head: msg.ResponseHead)       a 1xx ahead of the final head
+Engine.send_head(mut e, stream, head: msg.ResponseHead, length: Option<u64>, date: Option<[u8]>, end: bool)
+                                 the head's own Content-Length is replaced by `length`, its Date by `date`
+Engine.room(mut e, stream) -> u64                                body bytes the stream takes now; after 0, Room follows
+Engine.send_body(mut e, stream, d: [u8], end: bool) -> u64       takes what there is room for; after less than all, Room
+                                 follows and `end` has not been sent
+Engine.reset(mut e, stream, code)
+Engine.go_away(mut e, now_ms)    a graceful shutdown: streams in progress finish
+Engine.is_idle(e) -> bool        no stream is in progress
+Engine.is_over(e) -> bool        nothing is left to do but write the output and close
+Engine.set_now(mut e, now_ms)    for a turn that only sends
 ```
+
+A stream is over for the driver once it has sent its `end`, reset it, or got `Reset`; calls that name
+it after that do nothing. After `Fatal` the driver drops every stream's work; the reason is in the
+output already.
+
+h2 alone has these, as QUIC keeps its own output and timers:
+
+```
+h2.Engine.new(cfg: h2.Config { max_streams, max_fields, header_timeout_ms, keep_alive_ms }, now_ms)
+Engine.output(e) -> [u8]                 bytes for the socket, unwritten
+Engine.wrote(mut e, n)                   the first n of them are written; events may follow, and receive takes bytes again
+Engine.begin_data(mut e, stream) -> u64  the room of one DATA frame, 0 as with `room`: the driver appends at most that
+Engine.end_data(mut e, stream, end)      many bytes to `e.out` itself, so a file is read straight into the output
+Engine.deadline(e) -> Option<u64>        when to call Engine.expire(mut e, now_ms)
+Engine.trim(mut e)                       lets go of the memory a burst left behind
+```
+
+The bytes `receive` leaves unused are a frame that is not whole, or wait for output to be written:
+the driver keeps them and offers them again with what follows. A driver stops reading its socket
+while `Engine.is_congested(e)`. How long a client may leave written output unread is the driver's to
+time.
 
 ### tls13 and secure
 

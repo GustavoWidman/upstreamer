@@ -1,0 +1,10 @@
+/// Rate limits: one table of GCRA states per `limit` step, shared by every core and exact
+/// across them.
+Package {
+    name: "limit"
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [
+        Dep { name: "plan" }
+    ]
+}

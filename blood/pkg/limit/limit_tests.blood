@@ -1,0 +1,314 @@
+namespace limit
+
+priv const NONE: Option<u32> = .None
+
+priv fn spec(slots: u32, unit_shift: u8) -> plan.LimitSpec {
+    plan.LimitSpec { site: "a", step: "/sites/0/routes/0/limit", key: "{remote_net}", slots, unit_shift }
+}
+
+priv fn table(slots: u32, unit_shift: u8) -> Table { new_table(spec(slots, unit_shift), 0, 7) }
+
+priv fn step(table: u16, interval: u64, tolerance: u64) -> plan.LimitPlan {
+    plan.LimitPlan { table, key: .RemoteNet, interval, tolerance, route: plan.NONE }
+}
+
+/// `n` hashes that land on the first line with different fingerprints.
+priv fn colliding(t: Table, n: u64) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let prints: Vec<u64> = []
+    let hash = 0u64
+    while found.len() < n {
+        let mixed = hash.wrapping_mul(MIX)
+        let print = (mixed >> 8) & FP_MASK
+        if (mixed >> 32) & t.mask == 0 && print != 0 && !prints.contains(print) {
+            found.push(hash)
+            prints.push(print)
+        }
+        hash += 1
+    }
+    found
+}
+
+priv fn prints(t: Table) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let lines = t.lines.view_of()
+    for i in 0..SLOTS { out.push(lines[0].slots[i].load(.Relaxed) >> TAT_BITS) }
+    out
+}
+
+priv fn evicted(t: Table) -> u64 { t.evictions.load(.Relaxed) }
+
+/// xorshift64*.
+@derive(Copy)
+priv struct Random { state: u64 }
+
+@overflow(wrap)
+priv fn Random.below(mut r: Random, n: u64) -> u64 {
+    let x = r.state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    r.state = x
+    (x * 0x2545_f491_4f6c_dd1d) % n
+}
+
+test "admission matches the textbook algorithm with one unbounded arrival time per key" {
+    let r = Random { state: 0x1234_5678_9abc_def1 }
+    for _case in 0..400u64 {
+        let interval = 1 + r.below(4999)
+        let tolerance = interval * (1 + r.below(19))
+        let k = r.below(30)
+        let t = table(64, k.to_u8())
+        let keys = colliding(t, 4)
+        let tats: Vec<u64> = Vec.filled(4, 0u64)
+        let now = r.below(1u64 << 41)
+        for _i in 0..200u64 {
+            let key = r.below(4)
+            now += if r.below(10) == 0 { r.below(1u64 << 34) } else { r.below(3000) }
+            let after = std.num.max(tats[key], now) + interval
+            let want: Option<u32> = if after - now > tolerance {
+                let over = after - now - tolerance
+                .Some(((over + (1u64 << k) - 1) / (1u64 << k)).to_u32())
+            } else {
+                tats[key] = after
+                .None
+            }
+            assert admit_at(t, keys[key], now & TAT_MASK, interval, tolerance) == want
+        }
+        assert evicted(t) == 0
+    }
+}
+
+test "a burst of two at one a second refuses the third for a second" {
+    let t = table(8, 10)
+    assert admit_at(t, 7, 0, 1024, 2048) == NONE
+    assert admit_at(t, 7, 0, 1024, 2048) == NONE
+    assert admit_at(t, 7, 0, 1024, 2048) == .Some(1)
+    // Half a second later it still waits for the rest of the interval.
+    assert admit_at(t, 7, 500, 1024, 2048) == .Some(1)
+    assert admit_at(t, 7, 1024, 1024, 2048) == NONE
+    assert admit_at(t, 7, 1024, 1024, 2048) == .Some(1)
+    // Idle time refills the bucket.
+    assert admit_at(t, 7, 6 * 1024, 1024, 2048) == NONE
+}
+
+test "a long wait is reported in whole seconds rounded up" {
+    let t = table(8, 10)
+    let minute = 60u64 * 1024
+    assert admit_at(t, 3, 0, minute, minute) == NONE
+    assert admit_at(t, 3, 0, minute, minute) == .Some(60)
+    assert admit_at(t, 3, 1024 * 20 + 1, minute, minute) == .Some(40)
+}
+
+test "a refusal changes nothing" {
+    let t = table(8, 10)
+    assert admit_at(t, 1, 0, 1024, 1024) == NONE
+    for _i in 0..1000 { assert admit_at(t, 1, 100, 1024, 1024) == .Some(1) }
+    assert admit_at(t, 1, 1024, 1024, 1024) == NONE
+}
+
+test "a slot idle for longer than the clock wraps is a full bucket" {
+    let t = table(8, 10)
+    for _i in 0..4 { assert admit_at(t, 9, 10, 1024, 4096) == NONE }
+    assert admit_at(t, 9, 10, 1024, 4096) == .Some(1)
+    // The 40-bit difference to the old arrival time reads as one far in the future.
+    let later = (10 + (1u64 << 39) + 100) & TAT_MASK
+    let admitted = 0u64
+    while admit_at(t, 9, later, 1024, 4096) is .None { admitted += 1 }
+    assert admitted == 4
+}
+
+test "a core whose clock reading is old does not refill a bucket in use" {
+    let t = table(8, 20)
+    // 1000 a second, one at once: a millisecond is 1048 units.
+    let late = 1u64 << 20
+    assert admit_at(t, 5, late, 1048, 1048) == NONE
+    assert admit_at(t, 5, late - 50 * 1048, 1048, 1048) is .Some
+    assert admit_at(t, 5, late, 1048, 1048) == .Some(1)
+    assert admit_at(t, 5, late + 1048, 1048, 1048) == NONE
+}
+
+test "the smallest arrival time is replaced when every slot of a line is live" {
+    let t = table(8, 10)
+    let keys = colliding(t, 9)
+    for i in 0..8u64 { assert admit_at(t, keys[i], 10 + i, 1000, 2000) == NONE }
+    assert evicted(t) == 0
+    let before = prints(t)
+    assert admit_at(t, keys[8], 30, 1000, 2000) == NONE
+    assert evicted(t) == 1
+    let after = prints(t)
+    let changed = [i for i in 0..8u64 if before[i] != after[i]]
+    assert changed.len() == 1
+    assert !after.contains(before[changed[0]])
+    // The first key to arrive lost its state, and starts with a full bucket.
+    assert admit_at(t, keys[0], 31, 1000, 2000) == NONE
+    assert admit_at(t, keys[0], 31, 1000, 2000) == NONE
+    // A kept key has used one of its two.
+    assert admit_at(t, keys[7], 31, 1000, 2000) == NONE
+    assert admit_at(t, keys[7], 31, 1000, 2000) == .Some(1)
+}
+
+test "stale slots are taken before live ones are evicted" {
+    let t = table(8, 10)
+    let keys = colliding(t, 10)
+    for i in 0..8u64 { assert admit_at(t, keys[i], 10 + i, 1000, 2000) == NONE }
+    for i in 8..10u64 { assert admit_at(t, keys[i], 100_000, 1000, 2000) == NONE }
+    assert evicted(t) == 0
+}
+
+test "real time converts to the table's unit" {
+    for k in [0u8, 10, 24, 27, 28, 38] {
+        let t = table(8, k)
+        for seconds in [1u64, 90, 3600] {
+            let measured = units(t, seconds * 1_000_000_000)
+            let off = ahead(measured, (seconds << k.to_u64()) & TAT_MASK)
+            assert off >= -1 && off <= 1
+        }
+    }
+}
+
+priv fn keyed(key: str) -> plan.LimitSpec { plan.LimitSpec { key: key.clone(), ..spec(64, 10) } }
+
+test "a reload keeps the buckets of an unchanged spec and resets a changed one" {
+    let hour = 3600u64 << 10
+    let none = Tables.empty()
+    let specs = [keyed("{header.x-key}"), keyed("{remote_host}")]
+    let first = Tables.next(none, specs, 0, 1)
+    let (a, b) = (step(0, hour, 2 * hour), step(1, hour, hour))
+    assert first.admit(a, 5, 1000) == NONE
+    assert first.admit(a, 5, 1000) == NONE
+    assert first.admit(a, 5, 1000) == .Some(3600)
+    assert first.admit(b, 5, 1000) == NONE
+    assert first.seed(a) != first.seed(b)
+
+    // Steps that swap places keep their buckets.
+    let swapped = [keyed("{remote_host}"), keyed("{header.x-key}")]
+    let same = Tables.next(first, swapped, 2000, 2)
+    assert same.seed(step(1, hour, hour)) == first.seed(a)
+    assert same.admit(step(1, hour, 2 * hour), 5, 2000) is .Some
+    assert same.admit(step(0, hour, hour), 5, 2000) is .Some
+
+    let changed = [keyed("{header.x-other}"), plan.LimitSpec { unit_shift: 11, ..keyed("{remote_host}") }]
+    let reset = Tables.next(same, changed, 3000, 3)
+    assert reset.admit(a, 5, 3000) == NONE
+    assert reset.admit(step(1, hour, hour), 5, 3000) == NONE
+    Tables.release(move reset)
+    Tables.release(move same)
+    Tables.release(move first)
+    Tables.release(move none)
+}
+
+test "equal specs keep a table each" {
+    let none = Tables.empty()
+    let specs = [spec(8, 10), spec(8, 10)]
+    let first = Tables.next(none, specs, 0, 1)
+    let next = Tables.next(first, specs, 0, 2)
+    for i in 0..2u16 { assert next.seed(step(i, 1, 1)) == first.seed(step(i, 1, 1)) }
+    assert next.seed(step(0, 1, 1)) != next.seed(step(1, 1, 1))
+    Tables.release(move next)
+    Tables.release(move first)
+    Tables.release(move none)
+}
+
+test "admission allocates nothing" {
+    let none = Tables.empty()
+    let t = Tables.next(none, [spec(64, 10)], 0, 1)
+    let l = step(0, 1024, 4096)
+    let before = std.perf.heap_allocs()
+    for i in 0..10_000u64 { let _ = t.admit(l, i, i * 1000) }
+    assert std.perf.heap_allocs() == before
+    Tables.release(move t)
+    Tables.release(move none)
+}
+
+/// What one thread that asks without a pause saw.
+@derive(Copy)
+priv struct Asked {
+    admitted: u64,
+    /// Its first and last clock readings, and the longest time between two.
+    first: u64,
+    end: u64,
+    away: u64,
+}
+
+priv fn ask(t: Tables, l: plan.LimitPlan, hash: u64, until: u64) -> Asked {
+    let first = std.perf.now_ns()
+    let out = Asked { admitted: 0, first, end: first, away: 0 }
+    while out.end < until {
+        let now = std.perf.now_ns()
+        out.away = std.num.max(out.away, now - out.end)
+        out.end = now
+        if t.admit(l, hash, now) is .None { out.admitted += 1 }
+    }
+    out
+}
+
+/// Whole intervals, in units of 2^-30 seconds, that `ns` nanoseconds hold.
+priv fn intervals(ns: u64, interval: u64) -> u64 { ns * (1u64 << 30) / 1_000_000_000 / interval }
+
+/// Four threads ask for a second, on one key or on one each. A key gets its burst and one
+/// admission per interval, and no more. It gets no less either while some thread never paused
+/// for as long as the bucket takes to fill, but for what a pause just before the end left in it.
+priv fn hammer(rate: u64, burst: u64, shared: bool) needs { std.tasks.Tasks, std.test.Asserts } {
+    let interval = ((1u64 << 30) + rate / 2) / rate
+    let l = step(0, interval, interval * burst)
+    let none = Tables.empty()
+    let start = std.perf.now_ns()
+    let t = Tables.next(none, [spec(64, 30)], start, 1)
+    let keys = t.tables[0].with { x => colliding(x, 4) }
+    let asked = std.tasks.run_workers(4, |i: u64| -> Asked {
+        ask(t, l, keys[if shared { 0 } else { i }], start + 1_000_000_000)
+    })
+    for g in 0..(if shared { 1u64 } else { 4u64 }) {
+        let mine = [i for i in 0..4u64 if shared || i == g]
+        let admitted = 0u64
+        let end = start
+        for i in mine {
+            admitted += asked[i].admitted
+            end = std.num.max(end, asked[i].end)
+        }
+        assert admitted <= burst + intervals(end - start, interval) + 1
+        for i in mine {
+            if asked[i].away < burst * 1_000_000_000 / rate / 2 {
+                assert admitted + 2 + intervals(asked[i].away, interval) >= burst + intervals(asked[i].end - asked[i].first, interval)
+            }
+        }
+    }
+    Tables.release(move t)
+    Tables.release(move none)
+}
+
+test "four threads on one key get the burst plus the rate and no more" {
+    provide { std.tasks.PoolTasks } { hammer(100, 20, true) }
+}
+
+test "four threads on one key at a high rate lose and double no admission" {
+    provide { std.tasks.PoolTasks } { hammer(20_000, 2_000, true) }
+}
+
+test "four clients on four threads each get their own allowance" {
+    provide { std.tasks.PoolTasks } { hammer(100, 20, false) }
+}
+
+test "four threads on one key within its burst are all admitted" {
+    provide { std.tasks.PoolTasks } {
+        let none = Tables.empty()
+        let t = Tables.next(none, [spec(64, 24)], std.perf.now_ns(), 1)
+        let l = step(0, 1000, 1000 * 4 * 50_000)
+        let refused = std.tasks.run_workers(4, |_i: u64| -> u64 {
+            let refused = 0u64
+            for _n in 0..50_000 { if t.admit(l, 77, std.perf.now_ns()) is .Some { refused += 1 } }
+            refused
+        })
+        for r in refused { assert r == 0 }
+        // 200000 intervals of 1000 units are 12 seconds: the bucket is close to empty, so few
+        // more fit, and any admission that was lost shows as one too many here.
+        let more = 0u64
+        let now = std.perf.now_ns()
+        while t.admit(l, 77, now) is .None { more += 1 }
+        let spent = t.tables[0].with { x => units(x, now - x.origin) / 1000 }
+        assert more <= spent + 1
+        Tables.release(move t)
+        Tables.release(move none)
+    }
+}

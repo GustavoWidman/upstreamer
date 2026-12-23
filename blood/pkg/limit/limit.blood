@@ -1,0 +1,226 @@
+namespace limit
+
+// GCRA keeps one number per key, the theoretical arrival time (TAT). A slot is one word: a
+// 24-bit fingerprint of the key's hash in the top bits and a 40-bit TAT in the table's time unit
+// (2^-k seconds, wrapping). Admission loads one line and makes one compare-and-swap on one slot:
+//
+//     tat' = max(tat, now) + interval
+//     admit  iff  tat' - now <= tolerance        (tolerance = burst x interval)
+//     else Retry-After = ceil((tat' - now - tolerance) / 1 s), at least 1
+//
+// A refusal writes nothing, so a client that keeps hammering gains nothing.
+//
+// A TAT is never further ahead of the time it was written at than the tolerance. A slot whose
+// TAT is not within reach of now is stale, whether it is in the past or has wrapped: it holds
+// the state of a key never seen, a full bucket, and is free to take. No sweeper is needed.
+//
+// A key's hash picks one line of 8 slots. A key takes, in order: the slot with its fingerprint,
+// the first stale slot, the slot with the smallest TAT. The last loses a live bucket, the one
+// closest to full, and is counted as an eviction.
+//
+// Two keys on one line with one fingerprint share a bucket: about 5e-7 per new key. The hash is
+// seeded per table, so a client cannot aim for it.
+
+priv const SLOTS: u64 = 8
+priv const TAT_BITS: u64 = 40
+priv const TAT_MASK: u64 = 0xff_ffff_ffff
+priv const FP_MASK: u64 = 0xff_ffff
+/// 2^91 / 10^9: with a shift of 91 - k, nanoseconds become units of 2^-k s without a division
+/// and with a relative error below 2^-60.
+priv const NS_TO_UNIT: u64 = 2475880078570760549
+/// Spreads a hash's entropy over its high bits before the line and the fingerprint are cut
+/// from it, and one seed into one per table.
+priv const MIX: u64 = 0x9E37_79B9_7F4A_7C15
+
+/// One cache line of buckets.
+@align(64)
+priv struct Line { slots: [std.sync.Atomic<u64>; 8] }
+
+/// One `limit` step's buckets.
+pub struct Table {
+    priv spec: plan.LimitSpec,
+    priv lines: Vec<Line>,
+    /// `lines.len() - 1`, a power of two less one.
+    priv mask: u64,
+    priv seed: u64,
+    /// The monotonic nanosecond the table's TATs count from.
+    priv origin: u64,
+    /// Live buckets replaced to make room for a new key.
+    priv evictions: std.sync.Atomic<u64>,
+}
+
+/// The tables of one generation, by the index in `plan.Plan.limits`. Every core holds its own
+/// `share` of them, and all shares read and write the same buckets.
+pub linear struct Tables { priv tables: Vec<std.sync.Shared<Table>> }
+
+pub fn Tables.empty() -> Tables { Tables { tables: Vec.new_linear() } }
+
+/// The tables for `specs`, with the table of `previous` for every spec both have, so buckets
+/// survive a reload. `seed` must be unpredictable to clients; every new table derives its own
+/// from it. `now_ns` is on the monotonic clock that `Tables.admit` gets.
+pub fn Tables.next(previous: Tables, specs: [plan.LimitSpec], now_ns: u64, seed: u64) -> Tables {
+    let taken: Vec<bool> = Vec.filled(previous.tables.len(), false)
+    let tables: Vec<std.sync.Shared<Table>> = Vec.new_linear()
+    for i in 0..specs.len() {
+        match previous.find(specs[i], taken) {
+            .Some(at) => {
+                taken[at] = true
+                tables.push_linear(previous.tables[at].share())
+            }
+            .None => {
+                let own = mix(seed.wrapping_add(i.wrapping_mul(MIX)))
+                tables.push_linear(std.sync.Shared.new(new_table(specs[i], now_ns, own)))
+            }
+        }
+    }
+    Tables { tables: move tables }
+}
+
+priv fn Tables.find(t: Tables, spec: plan.LimitSpec, taken: Vec<bool>) -> Option<u64> {
+    for at in 0..t.tables.len() {
+        if !taken[at] && t.tables[at].with({ x => x.spec == spec }) { return .Some(at) }
+    }
+    .None
+}
+
+/// Another holder of the same tables, for another core.
+pub fn Tables.share(t: Tables) -> Tables {
+    let tables: Vec<std.sync.Shared<Table>> = Vec.new_linear()
+    for i in 0..t.tables.len() { tables.push_linear(t.tables[i].share()) }
+    Tables { tables: move tables }
+}
+
+pub fn Tables.release(move t: Tables) {
+    let Tables { tables } = move t
+    Vec.drain_with(move tables) { move s => std.sync.Shared.release(move s) }
+}
+
+pub fn Tables.len(t: Tables) -> u64 { t.tables.len() }
+
+/// The seed that the hash of a key in `l`'s table starts from.
+pub fn Tables.seed(t: Tables, l: plan.LimitPlan) -> u64 {
+    t.tables[l.table.to_u64()].with { x => x.seed }
+}
+
+/// Live buckets that table `table` gave to new keys.
+pub fn Tables.evictions(t: Tables, table: u16) -> u64 {
+    t.tables[table.to_u64()].with { x => x.evictions.load(.Relaxed) }
+}
+
+/// Takes one token of the key with `hash`. Answers the seconds to wait, at least 1, when the
+/// request is refused. `now_ns` may be up to a second behind the clock of another core.
+@inline
+pub fn Tables.admit(t: Tables, l: plan.LimitPlan, hash: u64, now_ns: u64) -> Option<u32> {
+    t.tables[l.table.to_u64()].with { x =>
+        admit_at(x, hash, units(x, if now_ns > x.origin { now_ns - x.origin } else { 0 }), l.interval, l.tolerance)
+    }
+}
+
+priv fn new_table(spec: plan.LimitSpec, now_ns: u64, seed: u64) -> Table {
+    let count = std.num.max(spec.slots.to_u64() / SLOTS, 1)
+    let lines: Vec<Line> = Vec.with_capacity(count)
+    for _i in 0..count { lines.push(new_line()) }
+    Table {
+        spec: spec.clone(),
+        lines: move lines,
+        mask: count - 1,
+        seed,
+        origin: now_ns,
+        evictions: std.sync.Atomic.new(0u64),
+    }
+}
+
+priv fn new_line() -> Line {
+    Line { slots: [
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+        std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64),
+    ] }
+}
+
+/// Nanoseconds since the origin as units of 2^-k seconds, modulo 2^40.
+@overflow(wrap)
+priv fn units(t: Table, nanos: u64) -> u64 {
+    let shift = 91 - t.spec.unit_shift.to_u64()
+    let high = std.u64.mul_hi(nanos, NS_TO_UNIT)
+    let scaled = if shift >= 64 {
+        high >> (shift - 64)
+    } else {
+        (high << (64 - shift)) | ((nanos * NS_TO_UNIT) >> shift)
+    }
+    scaled & TAT_MASK
+}
+
+/// The GCRA step at `now`, in the table's units modulo 2^40. Retries while another core changes
+/// the same slot.
+///
+/// `now` can be behind the clock that wrote a slot, since a core reads its clock once for many
+/// requests. A TAT up to a second past the reach is therefore live: taking it for a wrapped one
+/// would refill a bucket that is in use.
+priv fn admit_at(t: Table, hash: u64, now: u64, interval: u64, tolerance: u64) -> Option<u32> {
+    let k = t.spec.unit_shift.to_u64()
+    let mixed = hash.wrapping_mul(MIX)
+    let lines = t.lines.view_of()
+    let line = (mixed >> 32) & t.mask
+    let fingerprint = (mixed >> 8) & FP_MASK
+    let lag = if k > TAT_BITS - 2 { 1u64 << (TAT_BITS - 2) } else { 1u64 << k }
+    let reach = (2 * (tolerance + interval) + lag).to_i64()
+    let stored = false
+    while !stored {
+        // The slot is chosen from one load of each word, and the exchange verifies the chosen
+        // one, so two cores cannot place one key twice.
+        let slot = 0u64
+        let word = 0u64
+        let held = 0i64
+        let least = std.i64.MAX
+        for i in 0..SLOTS {
+            let w = lines[line].slots[i].load(.Relaxed)
+            let ahead = live(w, now, reach)
+            if w >> TAT_BITS == fingerprint {
+                slot = i
+                word = w
+                held = ahead
+                least = 0
+                break
+            }
+            if ahead < least {
+                slot = i
+                word = w
+                least = ahead
+            }
+        }
+        let after = held.to_u64() + interval
+        if after > tolerance {
+            let seconds = (after - tolerance + (1u64 << k) - 1) >> k
+            return .Some(std.num.min(std.num.max(seconds, 1), 0xffff_ffff).to_u32())
+        }
+        let next = (fingerprint << TAT_BITS) | ((now + after) & TAT_MASK)
+        let (_, won) = lines[line].slots[slot].compare_exchange(word, next, .Relaxed, .Relaxed)
+        if won && least > 0 { let _ = t.evictions.fetch_add(1, .Relaxed) }
+        stored = won
+    }
+    .None
+}
+
+/// How far ahead of `now` the TAT in `word` is, 0 when the slot is stale.
+@inline
+priv fn live(word: u64, now: u64, reach: i64) -> i64 {
+    let a = ahead(word, now)
+    if a > 0 && a <= reach { a } else { 0 }
+}
+
+/// Units from `now` to the TAT in `word`, negative when it is in the past: the 40-bit
+/// difference, sign-extended.
+@inline
+@overflow(wrap)
+priv fn ahead(word: u64, now: u64) -> i64 {
+    (((word - now) & TAT_MASK) << (64 - TAT_BITS)).to_i64() >> (64 - TAT_BITS).to_i64()
+}
+
+/// The 64-bit finaliser of MurmurHash3.
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let h = x
+    h = (h ^ (h >> 33)) * 0xff51_afd7_ed55_8ccd
+    h = (h ^ (h >> 33)) * 0xc4ce_b9fe_1a85_ec53
+    h ^ (h >> 33)
+}
