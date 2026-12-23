@@ -185,9 +185,15 @@ fn Stream.start(mut s: Stream, id: u32, send_window: i64, length: Option<u64>, r
 /// Drops the body bytes that were not read and answers how many there were.
 fn Stream.drop_body(mut s: Stream) -> u64 {
     let unread = s.body.len() - s.body_at
+    s.empty_body()
+    unread
+}
+
+/// Empties the body buffer, and lets go of one that a backlog has grown: a stream whose body was
+/// read may wait long for its answer.
+fn Stream.empty_body(mut s: Stream) {
     if s.body.cap() > STREAM_KEEP { s.body = std.bytes.Bytes.new() } else { s.body.clear() }
     s.body_at = 0
-    unread
 }
 
 /// A stream in progress or lingering, and its place in `Engine.streams`.

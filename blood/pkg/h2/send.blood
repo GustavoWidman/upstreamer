@@ -249,8 +249,7 @@ pub fn Engine.read_body(mut e: Engine, stream: u64, mut out: std.bytes.Bytes, ma
     if n == 0 { return 0 }
     out.push_bytes(e.streams[i].body.view_range(from, from + n))
     if from + n == e.streams[i].body.len() {
-        e.streams[i].body.clear()
-        e.streams[i].body_at = 0
+        e.streams[i].empty_body()
     } else { e.streams[i].body_at = from + n }
     e.streams[i].recv_unacked += n.to_u32()
     let unacked = e.streams[i].recv_unacked

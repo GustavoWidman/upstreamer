@@ -115,11 +115,24 @@ fn Engine.on_data(mut e: Engine, head: FrameHead, payload: [u8]) fails { Reason 
             e.streams[i].body.consume(from)
             e.streams[i].body_at = 0
         }
-        e.streams[i].body.push_bytes(payload[start..end])
+        let left = e.streams[i].remaining
+        append_body(mut e.streams[i].body, payload[start..end], left)
     } else if !end_stream {
         return e.spend()?
     }
     e.announce_body(i)
+}
+
+/// Appends `d` to a body of which `left` bytes are to come after it. The buffer doubles when it is
+/// full, but not past what that body can still fill.
+priv fn append_body(mut b: std.bytes.Bytes, d: [u8], left: Option<u64>) {
+    let want = b.len() + d.len()
+    if want > b.cap() && b.len() > 0 && left is .Some(n) && n < b.cap() && want + n < b.cap() * 2 {
+        let grown = std.bytes.Bytes.with_capacity(want + n)
+        grown.push_bytes(b)
+        b = move grown
+    }
+    b.push_bytes(d)
 }
 
 fn Engine.on_headers(mut e: Engine, head: FrameHead, payload: [u8]) fails { Reason } {
