@@ -1,0 +1,94 @@
+namespace h3
+
+/// What the control stream makes of frames, given as `type payload` in hexadecimal, in order: the
+/// code it refuses one with.
+priv fn refused(frames: [str]) -> Option<Code> {
+    let c = Control.new()
+    for f in frames {
+        let d = unhex(f)
+        offer(mut c, d[0].to_u64(), d[1..d.len()]) catch { code => return .Some(code) }
+    }
+    .None
+}
+
+priv fn offer(mut c: Control, ty: u64, payload: [u8]) fails { Code } {
+    if c.judge(ty)? is .Whole(max) {
+        if payload.len() > max { fail Code.ExcessiveLoad }
+        c.take_frame(ty, payload)?
+    }
+}
+
+priv fn settings_code(payload: [u8]) -> Option<Code> {
+    let _ = read_settings(payload) catch { code => return .Some(code) }
+    .None
+}
+
+/// RFC 9114 section 6.2.1: SETTINGS first, and section 7.2.4: once.
+test "the control stream starts with SETTINGS and carries them once" {
+    assert refused(["04"]) is .None
+    for first in ["0000", "0100", "0300", "0700", "0d00", "0200", "2100"] {
+        assert refused([first.clone()]) == .Some(.MissingSettings)
+    }
+    assert refused(["04", "04"]) == .Some(.FrameUnexpected)
+}
+
+/// Sections 7.2.1, 7.2.2, 7.2.5 and 7.2.8: frames of request streams, a PUSH_PROMISE, and the
+/// frames HTTP/2 has and HTTP/3 does not. Frames of unknown types are skipped.
+test "the control stream refuses frames that belong elsewhere" {
+    for ty in ["00", "01", "05", "02", "06", "08", "09"] {
+        assert refused(["04", ty.clone()]) == .Some(.FrameUnexpected)
+    }
+    assert refused(["04", "21010203", "40"]) is .None
+}
+
+/// Section 7.2.4: the payload is pairs of integers, and section 7.2.4.1 names what a pair may not
+/// be.
+test "settings are read by the RFC" {
+    // SETTINGS_MAX_FIELD_SECTION_SIZE 16384, between two settings to ignore, one of them with a
+    // four-byte identifier.
+    assert read_settings(unhex("2107 0680004000 8001000000"))? == 16_384
+    assert read_settings(b"")? == UNLIMITED
+    let cases: Vec<(str, Code, str)> = [
+        ("01", Code.FrameError, "an identifier without a value"),
+        ("0640", Code.FrameError, "a value cut short"),
+        ("40", Code.FrameError, "an identifier cut short"),
+        ("0200", Code.SettingsError, "HTTP/2's ENABLE_PUSH"),
+        ("0320", Code.SettingsError, "HTTP/2's MAX_CONCURRENT_STREAMS"),
+        ("0400", Code.SettingsError, "HTTP/2's INITIAL_WINDOW_SIZE"),
+        ("0500", Code.SettingsError, "HTTP/2's MAX_FRAME_SIZE"),
+        ("0000", Code.SettingsError, "identifier 0"),
+        ("21000200", Code.SettingsError, "an HTTP/2 setting after one to ignore"),
+        ("06010601", Code.SettingsError, "a setting twice"),
+        ("404000404000", Code.SettingsError, "an unknown setting twice"),
+        ("2100402100", Code.SettingsError, "a setting twice, in two forms of its identifier"),
+    ]
+    for c in cases {
+        if settings_code(unhex(c.0)) != .Some(c.1) { std.test.fail_msg(c.2) }
+    }
+}
+
+test "a SETTINGS frame holds a bounded number of settings" {
+    let payload = std.bytes.Bytes.new()
+    for id in 0..MAX_SETTINGS {
+        put_varint(mut payload, 0x1000 + id)
+        put_varint(mut payload, 1 << 40)
+    }
+    assert payload.len() <= MAX_CONTROL_FRAME
+    assert settings_code(payload) is .None
+    put_varint(mut payload, 0x2000)
+    put_varint(mut payload, 0)
+    assert settings_code(payload) == .Some(.ExcessiveLoad)
+}
+
+/// Sections 5.2, 7.2.3, 7.2.6 and 7.2.7: what the frames that carry an identifier may say to a
+/// server that pushes nothing.
+test "push and GOAWAY identifiers are held to their rules" {
+    assert refused(["04", "0d03", "0d03", "0d4005", "0708", "0708", "0700"]) is .None
+    assert refused(["04", "0301"]) == .Some(.IdError)
+    assert refused(["04", "0d05", "0d03"]) == .Some(.IdError)
+    assert refused(["04", "0704", "0708"]) == .Some(.IdError)
+    // A byte after the identifier, an identifier cut short, and none.
+    for bad in ["0d0500", "0740", "07", "03", "030102"] {
+        assert refused(["04", bad.clone()]) == .Some(.FrameError)
+    }
+}

@@ -1,0 +1,112 @@
+/// The client's control stream (RFC 9114 sections 6.2.1 and 7.2).
+namespace h3
+
+const SETTINGS_MAX_FIELD_SECTION_SIZE: u64 = 0x06
+/// An identifier reserved to be ignored (section 7.2.4.1), sent so that a client which fails on a
+/// setting it does not know shows it at once.
+const SETTINGS_RESERVED: u64 = 0x21
+
+/// The settings a SETTINGS frame may hold. There are fewer than twenty registered; a frame of
+/// more is not a peer stating its settings.
+const MAX_SETTINGS: u64 = 64
+/// The longest payload held of a frame on the control stream: `MAX_SETTINGS` settings in their
+/// longest form. The other frames a client sends there carry one integer.
+const MAX_CONTROL_FRAME: u64 = MAX_SETTINGS * 16
+
+/// The largest field section that is no limit at all.
+const UNLIMITED: u64 = 0xffff_ffff_ffff_ffff
+
+/// Reads the payload of a SETTINGS frame (RFC 9114 section 7.2.4) and answers the largest field
+/// section the client takes, names and values plus 32 bytes per field: unlimited unless it says
+/// so.
+fn read_settings(payload: [u8]) -> u64 fails { Code } {
+    let seen = [0u64; 64]
+    let count: u64 = 0
+    let max_field_section = UNLIMITED
+    let at: u64 = 0
+    while at < payload.len() {
+        // A frame that ends inside a setting has no valid length.
+        let .Some(id) = take_varint(payload, mut at) else { fail Code.FrameError }
+        let .Some(value) = take_varint(payload, mut at) else { fail Code.FrameError }
+        // Settings of HTTP/2 that HTTP/3 has no use for are reserved, and an error to send
+        // (section 7.2.4.1).
+        if id == 0x00 || (id >= 0x02 && id <= 0x05) { fail Code.SettingsError }
+        for i in 0..count {
+            if seen[i] == id { fail Code.SettingsError }
+        }
+        if count == MAX_SETTINGS { fail Code.ExcessiveLoad }
+        seen[count] = id
+        count += 1
+        if id == SETTINGS_MAX_FIELD_SECTION_SIZE { max_field_section = value }
+    }
+    max_field_section
+}
+
+/// The one integer a CANCEL_PUSH, GOAWAY or MAX_PUSH_ID frame carries. A payload that ends inside
+/// it or goes on past it has no valid length (RFC 9114 section 7.1).
+priv fn read_identifier(payload: [u8]) -> u64 fails { Code } {
+    let at: u64 = 0
+    let .Some(id) = take_varint(payload, mut at) else { fail Code.FrameError }
+    if at != payload.len() { fail Code.FrameError }
+    id
+}
+
+/// The control stream by what it has carried.
+@derive(Copy, Eq)
+struct Control {
+    /// Past its SETTINGS frame, which comes first.
+    is_open: bool,
+    /// The identifier of the client's last GOAWAY: the pushes it still takes.
+    goaway: Option<u64>,
+    /// The client's last MAX_PUSH_ID.
+    max_push: Option<u64>,
+    /// The client's SETTINGS_MAX_FIELD_SECTION_SIZE, unlimited until its SETTINGS arrive.
+    max_field_section: u64,
+}
+
+fn Control.new() -> Control {
+    Control { is_open: false, goaway: .None, max_push: .None, max_field_section: UNLIMITED }
+}
+
+/// What to do with a frame of type `ty`, judged before its length: a frame out of place is
+/// refused as that, however long it says it is.
+fn Control.judge(c: Control, ty: u64) -> Take fails { Code } {
+    let whole: Take = .Whole { max: MAX_CONTROL_FRAME }
+    if !c.is_open {
+        if ty != SETTINGS { fail Code.MissingSettings }
+        return whole
+    }
+    match ty {
+        CANCEL_PUSH | GOAWAY | MAX_PUSH_ID => whole,
+        // A second SETTINGS, frames of request streams, and a PUSH_PROMISE no client sends.
+        SETTINGS | DATA | HEADERS | PUSH_PROMISE => fail Code.FrameUnexpected,
+        _ => {
+            if is_reserved(ty) { fail Code.FrameUnexpected }
+            .Skip
+        }
+    }
+}
+
+/// Takes a frame that `judge` asked for whole.
+fn Control.take_frame(mut c: Control, ty: u64, payload: [u8]) fails { Code } {
+    if !c.is_open {
+        c.max_field_section = read_settings(payload)?
+        c.is_open = true
+        return
+    }
+    let id = read_identifier(payload)?
+    match ty {
+        // The identifier of a GOAWAY never grows (section 5.2), and the push limit never shrinks
+        // (section 7.2.7).
+        GOAWAY => {
+            if c.goaway is .Some(last) && id > last { fail Code.IdError }
+            c.goaway = .Some(id)
+        }
+        MAX_PUSH_ID => {
+            if c.max_push is .Some(last) && id < last { fail Code.IdError }
+            c.max_push = .Some(id)
+        }
+        // This side promises no push, so there is none to cancel (section 7.2.3).
+        _ => fail Code.IdError,
+    }
+}
