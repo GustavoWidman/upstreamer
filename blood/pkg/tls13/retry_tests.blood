@@ -35,6 +35,23 @@ test "a hello without a share is retried, and the handshake completes" {
     assert std.bytes.eq(s.alpn(), "h2") && std.bytes.eq(c.alpn(), "h2")
 }
 
+test "nothing follows a hello that is retried, nor the retry" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let c = Client.new(fx_seed(91), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, .None)
+    let s = Server.new(fx_seed(92), FX_NOW_MS, ALPN_H2_H1, false)
+    let bare: Vec<u8> = bare_hello(mut c)
+    let more: Vec<u8> = joined(bare.view_of(), [HS_CLIENT_HELLO], "")
+    let early: u8 = try { s.feed(.Initial, more.view_of(), ctx)?; 0u8 } catch { Alert { code } => code }
+    assert early == UNEXPECTED_MESSAGE
+    let t = Server.new(fx_seed(92), FX_NOW_MS, ALPN_H2_H1, false)
+    let _ = try { t.feed(.Initial, bare.view_of(), ctx)?; true } catch { Alert { .. } => false }
+    let retry = std.bytes.Bytes.new()
+    t.take(.Initial, mut retry)
+    retry.push_byte(HS_SERVER_HELLO)
+    let late: u8 = try { c.feed(.Initial, retry.view_of(), fx_trust())?; 0u8 } catch { Alert { code } => code }
+    assert late == UNEXPECTED_MESSAGE
+}
+
 test "a second hello that still has no usable share is refused" {
     let ctx = fx_context(fx_p256_cert(), fx_p256_key())
     let c = Client.new(fx_seed(83), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, .None)

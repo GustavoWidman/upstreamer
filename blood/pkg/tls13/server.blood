@@ -107,9 +107,9 @@ priv fn Server.accept(mut h: Server, level: Level, d: [u8], ctx: Context) fails 
         let done = try { h.message(inbox.view_of()[0..n], ctx)?; true } catch { err => { inbox.zeroize(); fail err } }
         inbox.consume(n)
         h.inbox = inbox
-        // A message may not straddle a change of keys (RFC 8446 §5.1): every state but the wait
-        // for a second ClientHello changes them.
-        if h.state != before && h.state != ServerState.Retried && h.inbox.len() > 0 { fail alert(UNEXPECTED_MESSAGE) }
+        // A message may not straddle a change of keys (RFC 8446 §5.1), and nothing sent before a
+        // HelloRetryRequest answers it.
+        if h.state != before && h.inbox.len() > 0 { fail alert(UNEXPECTED_MESSAGE) }
         if h.state == ServerState.Complete { break }
     }
 }

@@ -307,12 +307,13 @@ priv fn Client.accept(mut h: Client, level: Level, d: [u8], trust: Trust) fails 
         let .Some(n) = message_ready(h.inbox.view_of())? else { break }
         let inbox = std.mem.take(mut h.inbox)
         let initial: bool = h.state == ClientState.ServerHello
+        let retried: bool = h.retried
         let done = try { h.message(inbox.view_of()[0..n], trust)?; true } catch { err => { inbox.zeroize(); fail err } }
         inbox.consume(n)
         h.inbox = inbox
         // A message may not straddle a change of keys (§5.1): after ServerHello, and after the
-        // server's Finished.
-        let changed: bool = (initial && h.state != ClientState.ServerHello) || h.state == ClientState.Complete
+        // server's Finished. Nor does a server say more before the second ClientHello.
+        let changed: bool = (initial && h.state != ClientState.ServerHello) || h.state == ClientState.Complete || h.retried != retried
         if changed && h.inbox.len() > 0 { fail alert(UNEXPECTED_MESSAGE) }
         if h.state == ClientState.Complete { break }
     }
