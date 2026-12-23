@@ -208,7 +208,11 @@ priv fn Client.server_hello(mut h: Client, msg: [u8]) fails { tls13.Alert } requ
             seen_note(mut seen, ty)?
             // An extension answers one that was offered (RFC 5246 §7.4.1.4).
             match ty {
-                EXT_SERVER_NAME => if offered.name is .None { fail alert(tls13.UNSUPPORTED_EXTENSION) }
+                EXT_SERVER_NAME => {
+                    if offered.name is .None { fail alert(tls13.UNSUPPORTED_EXTENSION) }
+                    // The answer to a name is empty (RFC 6066 §3).
+                    if rd_left(body) != 0 { fail alert(tls13.DECODE_ERROR) }
+                }
                 EXT_RENEGOTIATION_INFO => {
                     if offered.renegotiation is .None && !codes_have(hello, offered.suites, SCSV_RENEGOTIATION) {
                         fail alert(tls13.UNSUPPORTED_EXTENSION)
