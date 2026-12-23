@@ -1,0 +1,296 @@
+namespace config
+
+priv fn step_of(json: str) -> Step fails { Error } {
+    let root = parse_json(json)?
+    let r = Reader.new(.Json, json)
+    r.step(root)?
+}
+
+priv fn config_of(json: str) -> Config fails { Error } { parse(.Json, json)? }
+
+/// The pointer and message `json` is refused with as a config, `": "` between them.
+priv fn refusal(json: str) -> str {
+    try { let _ = config_of(json)?; "accepted" } catch { Error { pointer, message, .. } => "$pointer: $message" }
+}
+
+/// The same as a step.
+priv fn step_refusal(json: str) -> str {
+    try { let _ = step_of(json)?; "accepted" } catch { Error { pointer, message, .. } => "$pointer: $message" }
+}
+
+/// The message of a refused step alone.
+priv fn step_message(json: str) -> str {
+    try { let _ = step_of(json)?; "accepted" } catch { Error { message, .. } => message }
+}
+
+/// A config with one site whose steps are `routes`.
+priv fn routed(routes: str) -> str {
+    "{\"version\":1,\"sites\":[{\"name\":\"a\",\"hosts\":[\"a.example\"],\"routes\":$routes}]}"
+}
+
+priv fn proxy_of(json: str) -> ProxyFull fails { Error } {
+    let step = step_of("{\"proxy\":$json}")?
+    let .Proxy(spec) = move step.action else { fail error_text("not a proxy step") }
+    let .Full(full) = move spec else { fail error_text("not a full proxy step") }
+    full
+}
+
+test "durations" {
+    assert parse_duration("300ms") == .Some(300)
+    assert parse_duration("300s") == .Some(300_000)
+    assert parse_duration("2m") == .Some(120_000)
+    assert parse_duration("1h") == .Some(3_600_000)
+    for bad in ["5", "s", "5 s", "-5s", "", "ms", "99999999999999999999s", "18446744073709551615h"] {
+        assert parse_duration(bad).is_none()
+    }
+}
+
+priv fn hsts_of(value: str) -> Option<Hsts> fails { Error } {
+    let c = config_of("{\"version\":1,\"sites\":[{\"name\":\"a\",\"hosts\":[\"a.example\"],\"tls\":{\"cert\":\"/a\",\"key\":\"/b\",\"hsts\":$value}}]}")?
+    if c.sites[0].tls is .Some(tls) { tls.hsts } else { .None }
+}
+
+priv fn hsts_refusal(value: str) -> str {
+    try { let _ = hsts_of(value)?; "accepted" } catch { Error { pointer, message, .. } => "$pointer: $message" }
+}
+
+test "hsts is a boolean or a policy" {
+    let usual = Hsts.On(HstsPolicy { max_age: 31_536_000, include_sub_domains: false, preload: false })
+    assert hsts_of("null")?.is_none()
+    assert hsts_of("true")? == .Some(usual)
+    assert hsts_of("false")? == .Some(Hsts.Off)
+    assert hsts_of("{}")? == .Some(usual)
+    assert hsts_of("{\"maxAge\":0}")? == .Some(Hsts.On(HstsPolicy { max_age: 0, include_sub_domains: false, preload: false }))
+    assert hsts_of("{\"maxAge\":63072000,\"includeSubDomains\":true,\"preload\":true}")?
+        == .Some(Hsts.On(HstsPolicy { max_age: 63_072_000, include_sub_domains: true, preload: true }))
+    assert hsts_refusal("{\"maxage\":1}").starts_with("/sites/0/tls/hsts/maxage: ")
+    assert hsts_refusal("{\"maxAge\":-1}").starts_with("/sites/0/tls/hsts/maxAge: ")
+    let e = hsts_refusal("\"max-age=1\"")
+    assert e.starts_with("/sites/0/tls/hsts: ") && e.contains("true, false, or {")
+}
+
+test "step actions" {
+    let s = step_of("{\"name\":\"api\",\"when\":{\"path\":\"/api/*\"},\"proxy\":\"http://127.0.0.1:1\"}")?
+    assert s.name == .Some("api")
+    assert s.action is .Proxy(spec) && spec is .To(to) && to == "http://127.0.0.1:1"
+    assert proxy_of("{\"to\":\"https://127.0.0.1:2\",\"tlsSkipVerify\":true}")?.tls_skip_verify
+    let s = step_of("{\"firstOf\":[{\"error\":404}]}")?
+    assert s.action is .FirstOf(steps) && steps.len() == 1
+}
+
+test "a step has one known action" {
+    assert step_refusal("{\"proxy\":\"http://a:1\",\"files\":{\"root\":\"/srv\"}}") == ": a step has exactly one action, found `proxy` and `files`"
+    let actions = "(set, rewrite, stripPrefix, tryFiles, headers, requestHeaders, encode, routes, firstOf, include, limit, proxy, files, respond, redirect, error, metrics)"
+    assert step_refusal("{\"name\":\"x\",\"when\":{\"path\":\"/\"}}") == ": a step needs one action $actions"
+    assert step_refusal("{\"proxi\":\"http://a:1\"}") == ": unknown key `proxi` in a step; expected `name`, `when` or one action $actions"
+}
+
+test "an error pointer reaches a nested value" {
+    let got = refusal("{\"version\":1,\"sites\":[{\"name\":\"a\",\"hosts\":[\"a\"],\"routes\":[{\"routes\":[{\"when\":{\"path\":7},\"error\":404}]}]}]}")
+    assert got == "/sites/0/routes/0/routes/0/when/path: invalid type: integer `7`, expected a string or a list of strings"
+}
+
+test "one idle timeout and one stream limit for every protocol" {
+    let c = config_of("{\"version\":1,\"sites\":[],\"timeouts\":{\"keepAlive\":\"30s\"},\"limits\":{\"maxStreams\":64}}")?
+    assert c.timeouts.keep_alive == .Some(30_000)
+    assert c.limits.max_streams == .Some(64)
+    assert refusal("{\"version\":1,\"sites\":[],\"timeouts\":{\"h2Idle\":\"5m\"}}").starts_with("/timeouts/h2Idle: unknown field")
+    assert refusal("{\"version\":1,\"sites\":[],\"limits\":{\"h2MaxStreams\":64}}").starts_with("/limits/h2MaxStreams: unknown field")
+}
+
+test "trailing bytes are rejected" {
+    assert refusal("{\"version\":1,\"sites\":[]} x") == ": trailing characters"
+}
+
+test "false or null removes a header and true is an error" {
+    let c = config_of("{\"version\":1,\"sites\":[{\"name\":\"a\",\"hosts\":[\"*\"],
+        \"headers\":{\"Server\":false,\"X-Powered-By\":null,\"X-Frame-Options\":\"DENY\"},
+        \"routes\":[{\"headers\":{\"Server\":false}},{\"requestHeaders\":{\"Cookie\":false}},
+                    {\"proxy\":{\"to\":\"http://a:1\",\"headers\":{\"X-Real-IP\":false}}}]}]}")?
+    let headers = c.sites[0].headers
+    assert headers.len() == 3
+    assert headers[0].name == "Server" && headers[0].value.is_none()
+    assert headers[1].name == "X-Frame-Options" && headers[1].value == .Some("DENY")
+    assert headers[2].name == "X-Powered-By" && headers[2].value.is_none()
+    let routes = c.sites[0].routes
+    assert routes[0].action is .Headers(h) && h[0].name == "Server" && h[0].value.is_none()
+    assert routes[1].action is .RequestHeaders(h) && h[0].name == "Cookie" && h[0].value.is_none()
+    assert routes[2].action is .Proxy(spec) && spec is .Full(p) && p.headers[0].name == "X-Real-IP" && p.headers[0].value.is_none()
+    let e = step_refusal("{\"headers\":{\"Server\":true}}")
+    assert e.starts_with("/headers/Server: ") && e.contains("`false` or `null`")
+}
+
+test "the last of equal names in a map wins" {
+    let s = step_of("{\"set\":{\"b\":\"1\",\"a\":\"2\",\"b\":\"3\"}}")?
+    assert s.action is .Set(vars) && vars.len() == 2 && vars[0].name == "a" && vars[1].name == "b" && vars[1].value == "3"
+}
+
+test "each listen list has its own default" {
+    let c = config_of("{\"version\":1,\"listen\":{\"http\":[\"0.0.0.0:8080\"]},\"sites\":[]}")?
+    assert c.listen.http.len() == 1 && c.listen.http[0] == std.sys.SocketAddr.parse("0.0.0.0:8080")?
+    assert c.listen.https.len() == 2
+    assert c.listen.https[0] == std.sys.SocketAddr.parse("0.0.0.0:443")?
+    assert c.listen.https[1] == std.sys.SocketAddr.parse("[::]:443")?
+}
+
+priv fn after_of(json: str) -> Option<i64> {
+    let s = try { step_of("{\"when\":{\"after\":$json},\"error\":404}")? } catch { Error { .. } => return .None }
+    if s.when is .Some(when) { when.after } else { .None }
+}
+
+test "after reads unix seconds or RFC 3339" {
+    assert after_of("1796083200") == .Some(1_796_083_200)
+    assert after_of("\"2026-12-01T00:00:00Z\"") == .Some(1_796_083_200)
+    assert after_of("\"1994-11-06T08:49:37+01:00\"") == .Some(784_108_177)
+    assert after_of("\"2000-02-29t23:59:59.25-05:30\"") == .Some(951_888_599)
+    for bad in [
+        "\"2026-12-01\"", "\"2026-12-01T00:00:00\"", "\"2026-02-29T00:00:00Z\"", "\"2026-13-01T00:00:00Z\"",
+        "\"2026-12-01T24:00:00Z\"", "\"2026-12-01T00:00:00.Z\"", "\"2026-12-01T00:00:00+\"",
+        "\"2026-12-01T00:00:00+01\"", "\"2026-12-01T00:00:00+0100\"", "true",
+    ] { assert after_of(bad).is_none() }
+}
+
+test "proxy targets take one origin, a list or a source" {
+    assert proxy_of("{\"to\":\"http://a:1\"}")?.to is .One(u) && u == "http://a:1"
+    let p = proxy_of("{\"to\":[\"http://a:1\",{\"url\":\"http://b:1\",\"weight\":2}]}")?
+    assert p.to is .List(list) && list.len() == 2
+        && list[0] is .Url(a) && a == "http://a:1"
+        && list[1] is .Weighted { url, weight } && url == "http://b:1" && weight == 2
+    let p = proxy_of("{\"to\":{\"kubernetes\":{\"namespace\":\"web\",\"service\":\"shop\",\"port\":\"http\",\"scheme\":\"https\",\"serverName\":\"shop.web.svc\"}}}")?
+    assert p.to is .Kubernetes(k) && k.namespace_ == "web" && k.service == .Some("shop") && k.selector.is_none()
+        && k.port is .Name(name) && name == "http" && k.scheme == .Some("https") && k.server_name == .Some("shop.web.svc")
+    let p = proxy_of("{\"to\":{\"kubernetes\":{\"namespace\":\"web\",\"selector\":\"app=shop\",\"port\":8080}}}")?
+    assert p.to is .Kubernetes(k) && k.port is .Number(port) && port == 8080
+    assert step_refusal("{\"proxy\":{\"to\":{\"consul\":{}}}}") == "/proxy/to: unknown origin source `consul`; expected `kubernetes`"
+    assert step_refusal("{\"proxy\":{\"to\":[\"http://a:1\",{\"url\":\"http://b:1\",\"weight\":2,\"backup\":true}]}}") == "/proxy/to/1/backup: unknown field `backup`, expected `url` or `weight`"
+    assert step_refusal("{\"proxy\":{\"to\":{\"kubernetes\":{\"namespace\":\"web\",\"port\":80,\"service\":\"a\"},\"dns\":{}}}}") == "/proxy/to: an origin source names one kind, found another key `dns`"
+}
+
+test "balancing, retries and health sit beside the target" {
+    let p = proxy_of("{\"to\":[\"http://a:1\",\"http://b:1\"],\"balance\":\"leastRequests\",\"retries\":2,
+        \"failStatuses\":[502,503],
+        \"health\":{\"passive\":{\"maxFails\":5,\"cooldown\":\"15s\"},
+                    \"active\":{\"path\":\"/healthz\",\"host\":\"a.internal\",\"interval\":\"5s\",\"timeout\":\"1s\",
+                                \"expect\":[200],\"healthyAfter\":2,\"unhealthyAfter\":4}}}")?
+    assert p.balance is .Some(b) && b is .LeastRequests
+    assert p.retries == .Some(2)
+    assert p.fail_statuses.len() == 2 && p.fail_statuses[0] == 502 && p.fail_statuses[1] == 503
+    let .Some(health) = p.health else { assert false; return }
+    assert health.passive is .Some(passive) && passive.max_fails == .Some(5) && passive.cooldown == .Some(15_000)
+    let .Some(active) = health.active else { assert false; return }
+    assert active.path == "/healthz" && active.host == .Some("a.internal")
+    assert active.interval == .Some(5_000) && active.timeout == .Some(1_000)
+    assert active.expect is .Some(statuses) && statuses.len() == 1 && statuses[0] == 200
+    assert active.healthy_after == .Some(2) && active.unhealthy_after == .Some(4)
+
+    assert proxy_of("{\"to\":\"http://a:1\",\"balance\":\"roundRobin\"}")?.balance is .Some(b) && b is .RoundRobin
+    assert proxy_of("{\"to\":\"http://a:1\",\"balance\":\"p2c\"}")?.balance is .Some(b) && b is .P2c
+    assert proxy_of("{\"to\":\"http://a:1\",\"balance\":{\"hash\":\"{cookie.cart}\"}}")?.balance is .Some(b) && b is .Hash(key) && key == "{cookie.cart}"
+    assert step_refusal("{\"proxy\":{\"to\":\"http://a:1\",\"balance\":\"leastConnections\"}}")
+        == "/proxy/balance: unknown variant `leastConnections`, expected one of `roundRobin`, `leastRequests`, `p2c`, `hash`"
+}
+
+test "limit and metrics are steps" {
+    let s = step_of("{\"name\":\"api\",\"limit\":{\"rate\":\"50/s\",\"burst\":100,\"key\":\"{header.CF-Connecting-IP}\",\"keys\":200000}}")?
+    assert s.action is .Limit(l) && l.rate == Rate { count: 50, per: 1 } && l.burst == .Some(100)
+        && l.key == .Some("{header.CF-Connecting-IP}") && l.keys == .Some(200_000)
+    let s = step_of("{\"limit\":{\"rate\":\"5/m\"}}")?
+    assert s.action is .Limit(l) && l.rate.per == 60 && l.burst.is_none() && l.key.is_none() && l.keys.is_none()
+    assert parse_rate("1/h") == .Some(Rate { count: 1, per: 3600 })
+    assert step_refusal("{\"limit\":{\"rate\":\"5/min\"}}") == "/limit/rate: invalid rate \"5/min\": want <integer>/(s|m|h)"
+    for bad in ["/s", "x/s", "-1/s", "5", "5/", ""] { assert parse_rate(bad).is_none() }
+    assert step_of("{\"when\":{\"path\":\"/metrics\"},\"metrics\":{}}")?.action is .Metrics
+    assert step_refusal("{\"metrics\":{\"path\":\"/m\"}}") == "/metrics/path: unknown field `path`, there are no fields"
+}
+
+test "a TLS site names files or ACME" {
+    let c = config_of("{\"version\":1,\"sites\":[
+        {\"name\":\"files\",\"hosts\":[\"a\"],\"tls\":{\"cert\":\"/c.pem\",\"key\":\"/k.pem\"}},
+        {\"name\":\"acme\",\"hosts\":[\"b\"],\"tls\":{\"acme\":{\"email\":\"ops@example.com\"}}}]}")?
+    assert c.sites[0].tls is .Some(tls) && tls.cert == .Some("/c.pem") && tls.acme.is_none()
+    assert c.sites[1].tls is .Some(tls) && tls.acme.is_some() && tls.cert.is_none() && tls.key.is_none()
+}
+
+test "format follows the extension" {
+    assert Format.of("/etc/upstreamer/config.json") == .Json
+    assert Format.of("upstreamer.toml") == .Toml
+    assert Format.of("UPSTREAMER.TOML") == .Toml
+    assert Format.of("config") == .Json
+    assert Format.of("/etc/.toml") == .Json
+    assert Format.of("") == .Json
+}
+
+/// `json` is refused with a message that starts with `want`, and as TOML with the same message
+/// and a position.
+priv fn refused_alike(json: str, want: str) -> bool {
+    let from_json = refusal(json)
+    let toml = try { convert(.Json, json)? } catch { Error { message, .. } => return false }
+    let (from_toml, placed) = try { let _ = parse(.Toml, toml)?; ("accepted", false) } catch {
+        Error { pointer, message, .. } => ("$pointer: $message", locate(.Toml, toml, pointer).is_some()),
+    }
+    if from_json.starts_with(want) && from_json == from_toml && placed { return true }
+    dbg(from_json)
+    dbg(from_toml)
+    false
+}
+
+test "a mistake gives the same words in JSON and TOML" {
+    assert refused_alike("{\"version\":1,\"lisen\":{},\"sites\":[]}", "/lisen: unknown field `lisen`, expected one of `version`, `workers`, `listen`, `http3`, `timeouts`, `limits`, `trustedProxies`, `acme`, `sites`")
+    assert refused_alike("{\"version\":1,\"sites\":[{\"name\":\"a\",\"hosts\":[\"a.example\"],\"tsl\":{}}]}", "/sites/0/tsl: unknown field `tsl`, expected one of ")
+    assert refused_alike("{\"version\":1,\"sites\":[{\"name\":\"a\",\"hosts\":\"a.example\"}]}", "/sites/0/hosts: invalid type: string \"a.example\", expected a sequence")
+    assert refused_alike("{\"version\":1,\"sites\":[{\"hosts\":[\"a.example\"]}]}", "/sites/0: missing field `name`")
+    assert refused_alike(routed("[{\"error\":404,\"proxy\":\"http://127.0.0.1:1\"}]"), "/sites/0/routes/0: a step has exactly one action, found `error` and `proxy`")
+    assert refused_alike(routed("[{\"name\":\"x\",\"when\":{\"path\":\"/\"}}]"), "/sites/0/routes/0: a step needs one action (")
+    assert refused_alike(routed("[{\"proxi\":\"http://127.0.0.1:1\"}]"), "/sites/0/routes/0: unknown key `proxi` in a step; expected `name`, `when` or one action (")
+    assert refused_alike("{\"version\":1,\"timeouts\":{\"keepAlive\":\"5\"},\"sites\":[]}", "/timeouts/keepAlive: invalid duration \"5\": want <integer>(ms|s|m|h)")
+    assert refused_alike("{\"version\":1,\"sites\":[{\"name\":\"a\",\"hosts\":[\"a.example\"],\"listen\":[\"0.0.0.0\"]}]}", "/sites/0/listen/0: invalid socket address syntax")
+    assert refused_alike(routed("[{\"encode\":[\"lz4\"]}]"), "/sites/0/routes/0/encode/0: unknown variant `lz4`, expected one of `br`, `zstd`, `gzip`")
+    assert refused_alike(routed("[{\"headers\":{\"Server\":true}}]"), "/sites/0/routes/0/headers/Server: invalid value: boolean `true`, expected a header value, or `false` or `null` to remove the header")
+    assert refused_alike(routed("[{\"proxy\":{\"to\":\"http://127.0.0.1:1\",\"balance\":\"leastConnections\"}}]"), "/sites/0/routes/0/proxy/balance: unknown variant `leastConnections`, expected one of `roundRobin`, `leastRequests`, `p2c`, `hash`")
+    assert refused_alike(routed("[{\"limit\":{\"rate\":\"5/min\"}}]"), "/sites/0/routes/0/limit/rate: invalid rate \"5/min\": want <integer>/(s|m|h)")
+    assert refused_alike(routed("[{\"when\":{\"after\":\"2026-12-01T00:00:00\"},\"error\":404}]"), "/sites/0/routes/0/when/after: invalid value: string \"2026-12-01T00:00:00\", expected unix seconds or an RFC 3339 date-time such as 2026-12-01T00:00:00Z")
+}
+
+test "JSON is stricter than its value tree" {
+    assert refusal("{\"version\":1,\"version\":1,\"sites\":[]}") == ": duplicate field `version`"
+    assert refusal("{\"sites\":[]}") == ": missing field `version`"
+    assert refusal("[]").starts_with(": invalid type: sequence, expected struct Config")
+    assert refusal("{\"version\":-1,\"sites\":[]}") == "/version: invalid value: integer `-1`, expected u32"
+    assert refusal("{\"version\":1.5,\"sites\":[]}") == "/version: invalid type: floating point `1.5`, expected u32"
+    assert refusal("{\"version\":1,\"workers\":65536,\"sites\":[]}") == "/workers: invalid value: integer `65536`, expected u16"
+    assert refusal("{\"version\":1,\"timeouts\":null,\"sites\":[]}") == "/timeouts: invalid type: null, expected struct ServerTimeouts"
+}
+
+test "a fragment holds steps" {
+    let f = parse_fragment(.Toml, "fragment = 1\nroutes = [{ error = 404 }]\n[headers]\nServer = false\n")?
+    assert f.fragment == 1 && f.routes.len() == 1 && f.headers.len() == 1 && f.errors.len() == 0
+    let got = try { let _ = parse_fragment(.Json, "{\"fragment\":1}")?; "accepted" } catch { Error { message, .. } => message }
+    assert got == "missing field `routes`"
+}
+
+test "a place carries the names of the site and the steps" {
+    let d = "{\"version\":1,\"sites\":[{\"name\":\"a\",\"routes\":[{\"error\":1},{\"name\":\"api\",\"firstOf\":[{\"proxy\":5}]}],\"errors\":[{\"routes\":[{\"error\":2}]}]},{}]}"
+    let .Some(doc) = document(.Json, d) else { assert false; return }
+    assert doc.place("/sites/0/routes/0/error") == Place { site: .Some("a"), step: .Some("0") }
+    assert doc.place("/sites/0/routes/1/firstOf/0/proxy") == Place { site: .Some("a"), step: .Some("api/0") }
+    assert doc.place("/sites/0/errors/0/routes/0") == Place { site: .Some("a"), step: .Some("errors[0]/0") }
+    assert doc.place("/sites/1") == Place { site: .Some("sites[1]"), step: .None }
+    assert doc.place("/version") == Place { site: .None, step: .None }
+    assert doc.locate("/version").is_none()
+}
+
+test "the examples are configs, and conversion keeps them" {
+    provide { std.sys.Host } {
+        for name in ["acme", "cloudflare", "kubernetes", "load-balanced", "metrics", "minimal", "rate-limited-api"] {
+            let text = std.sys.Fs.read_text("../examples/$name.toml")?
+            assert parse(.Toml, text)?.sites.len() > 0
+            let json = convert(.Toml, text)?
+            assert parse(.Json, json)?.sites.len() > 0
+            assert convert(.Toml, convert(.Json, json)?)? == json
+        }
+        for name in ["apps", "custom", "desktop", "edge", "observed"] {
+            let toml = convert(.Json, std.sys.Fs.read_text("../tests/fixtures/config/$name.json")?)?
+            assert convert(.Json, convert(.Toml, toml)?)? == toml
+        }
+    }
+}

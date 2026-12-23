@@ -3,4 +3,5 @@
 Package {
     name: "config"
     caps: []
+    test_caps: [.Fs]
 }

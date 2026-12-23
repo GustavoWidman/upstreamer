@@ -1,0 +1,123 @@
+namespace config
+
+/// The tree of a TOML document as compact JSON, keys in reading order.
+priv fn read_toml(text: str) -> str fails { Error } { emit_json(parse_toml(text)?.value)? }
+
+/// A JSON text in the same layout.
+priv fn json(text: str) -> str fails { Error } { emit_json(parse_json(text)?.value)? }
+
+priv fn toml_refusal(d: [u8]) -> Error {
+    try { let _ = parse_toml(d)?; error_text("accepted") } catch { Error { pointer, message, line, column } => Error { pointer, message, line, column } }
+}
+
+priv fn convert_refusal(from: Format, d: [u8]) -> str {
+    try { let _ = convert(from, d)?; "accepted" } catch { Error { message, .. } => message }
+}
+
+test "a TOML syntax error names its line and column" {
+    let e = toml_refusal("version = 1\n[[sites]\n")
+    assert e.pointer == "" && e.line == .Some(2) && e.column is .Some(c) && c > 0
+}
+
+test "a missing key points at its table" {
+    let .Some(doc) = document(.Toml, "version = 1\n[[sites]]\nname = 'a'\n") else { assert false; return }
+    assert doc.locate("/sites/0/hosts") == .Some((2, 1))
+    assert doc.locate("/version") == .Some((1, 11))
+    assert doc.locate("/nope").is_none()
+}
+
+test "tables, arrays and scalars convert" {
+    let got = read_toml("version = 1\nok = true\nratio = 0.5\n[[sites]]\nname = \"a\"\nhosts = [\"x\", \"y\"]\n[sites.tls]\ncert = \"/c\"\n")?
+    assert got == json("{\"version\":1,\"ok\":true,\"ratio\":0.5,\"sites\":[{\"name\":\"a\",\"hosts\":[\"x\",\"y\"],\"tls\":{\"cert\":\"/c\"}}]}")?
+}
+
+test "an offset date-time is its RFC 3339 string" {
+    assert read_toml("a = 2026-12-01T00:00:00Z\nb = 1994-11-06 08:49:37+01:00\n")? == json("{\"a\":\"2026-12-01T00:00:00Z\",\"b\":\"1994-11-06T08:49:37+01:00\"}")?
+}
+
+test "a local time is an error at its position" {
+    for text in ["a = 2026-12-01\n", "a = 07:32:00\n", "a = 2026-12-01T00:00:00\n"] {
+        let e = toml_refusal(text)
+        assert e.line == .Some(1) && e.column == .Some(5) && e.message.contains("no time zone")
+    }
+    assert convert_refusal(.Toml, "version = 1\nafter = 2026-12-01\n").ends_with("(line 2, column 9)")
+}
+
+test "values are located by JSON pointer" {
+    let .Some(doc) = document(.Toml, "version = 1\n[[sites]]\nname = \"a\"\nproxy.to.kubernetes = { port = 1 }\ntls = { cert = \"/c\" }\n") else { assert false; return }
+    assert doc.locate("/version") == .Some((1, 11))
+    assert doc.locate("/sites") == .Some((2, 1))
+    assert doc.locate("/sites/0") == .Some((2, 1))
+    assert doc.locate("/sites/0/name") == .Some((3, 8))
+    assert doc.locate("/sites/0/proxy") == .Some((4, 1))
+    assert doc.locate("/sites/0/proxy/to/kubernetes") == .Some((4, 23))
+    assert doc.locate("/sites/0/tls/cert") == .Some((5, 16))
+    let step = "version = 1\n[[sites]]\nname = 'a'\nhosts = ['a']\nroutes = [{ proxi = 'x' }]\n"
+    assert locate(.Toml, step, "/sites/0/routes/0") == .Some((5, 11))
+}
+
+test "null is false in header maps and dropped elsewhere" {
+    let text = convert(.Json, "{\"version\":1,\"sites\":[{\"name\":\"a\",\"tls\":null,\"headers\":{\"Server\":null,\"X-A\":\"b\"},\"routes\":[{\"requestHeaders\":{\"Cookie\":null}},{\"proxy\":{\"to\":\"http://a:1\",\"headers\":{\"X-Real-IP\":null}}}]}]}")?
+    assert read_toml(text)? == json("{\"version\":1,\"sites\":[{\"name\":\"a\",\"headers\":{\"Server\":false,\"X-A\":\"b\"},\"routes\":[{\"requestHeaders\":{\"Cookie\":false}},{\"proxy\":{\"to\":\"http://a:1\",\"headers\":{\"X-Real-IP\":false}}}]}]}")?
+    assert convert_refusal(.Json, "{\"x\":[1,null]}").starts_with("/x/1: TOML has no null")
+}
+
+test "emitted text reads back as the same value" {
+    let source = "{\"version\":1,\"listen\":{\"http\":[\"0.0.0.0:8080\"]},\"sites\":[
+        {\"name\":\"app\",\"hosts\":[\"*\"],\"routes\":[{\"proxy\":\"http://127.0.0.1:3000\"}]},
+        {\"name\":\"api\",\"hosts\":[\"api.example.com\"],\"tls\":{\"cert\":\"/etc/ssl/a.pem\",\"key\":\"/etc/ssl/a.key\"},
+         \"routes\":[{\"name\":\"login\",\"when\":{\"path\":\"/v1/login\",\"method\":\"POST\"},\"limit\":{\"rate\":\"5/m\",\"burst\":5}},
+            {\"proxy\":{\"to\":[\"http://10.0.1.11:8080\",{\"url\":\"http://10.0.1.12:8080\",\"weight\":2}],\"balance\":{\"hash\":\"{cookie.cart}\"},
+                        \"health\":{\"active\":{\"path\":\"/healthz\",\"interval\":\"5s\",\"expect\":[200]}}}},
+            {\"respond\":{\"body\":\"{{\\\"a\\\":\\\"it's\\\"}}\\nline two\\ttab\"}}],
+         \"errors\":[{\"status\":[429],\"routes\":[{\"respond\":{\"status\":429}}]}]}],
+        \"odd key/with~chars\":{\"a.b\":1,\"\":2},
+        \"numbers\":[0,-1,9223372036854775807,-9223372036854775808,0.1,-2.5e300,1e-7,3.0],
+        \"text\":[\"\",\"\\u0000\\u007f\",\"é😀\",\"'''\",\"\\\"\\\"\\\"\",\"\\r\\n\",\"\\\\\"]}"
+    let text = convert(.Json, source)?
+    assert read_toml(text)? == json(source)?
+}
+
+test "the TOML layout is readable" {
+    let got = convert(.Json, "{\"version\":1,\"sites\":[{\"name\":\"app\",\"hosts\":[\"*\"],\"routes\":[{\"proxy\":\"http://127.0.0.1:3000\"}],\"tls\":{\"cert\":\"/c\",\"key\":\"/k\"}}]}")?
+    assert got == "version = 1\n\n[[sites]]\nname = 'app'\nhosts = ['*']\ntls = { cert = '/c', key = '/k' }\nroutes = [{ proxy = 'http://127.0.0.1:3000' }]\n"
+}
+
+test "JSON output is indented and puts the names first" {
+    assert json("{\"sites\":[{\"hosts\":[\"a\"],\"name\":\"x\",\"routes\":[]}],\"version\":1}")?
+        == "{\n  \"version\": 1,\n  \"sites\": [\n    {\n      \"name\": \"x\",\n      \"hosts\": [\n        \"a\"\n      ],\n      \"routes\": []\n    }\n  ]\n}\n"
+}
+
+test "a top level that is not an object is refused" {
+    assert convert_refusal(.Json, "[1]") != "accepted"
+}
+
+test "conversion errors name their position" {
+    assert convert_refusal(.Json, "{\"a\":\n tru}") == "expected ident at line 2 column 5"
+    assert convert_refusal(.Json, "version = 1\n") == "expected value at line 1 column 1"
+    assert convert_refusal(.Json, "{\"a\":1") == "EOF while parsing an object at line 1 column 6"
+    assert convert_refusal(.Json, [0xff]) != "accepted"
+    assert convert_refusal(.Toml, [0xff]) != "accepted"
+}
+
+test "TOML refuses what it does not define" {
+    for bad in [
+        "a = 1\na = 2\n", "[a]\n[a]\n", "a = 1\n[a]\n", "a = {b = 1}\n[a.c]\n", "a = [1]\n[[a]]\n", "a.b = 1\n[a]\n",
+        "a = 01\n", "a = 1__0\n", "a = _1\n", "a = .5\n", "a = 5.\n", "a = 0x\n", "a = +0x1\n", "a = 9223372036854775808\n",
+        "a = \"\\q\"\n", "a = \"\\ud800\"\n", "a = 'x\n'\n", "a = \"\"\"x", "a = 1 b = 2\n", "a\n", "= 1\n", "[]\n", "[a", "a = [1 2]\n",
+        "a = {b = 1 c = 2}\n", "a = \n", "a = tru\n", "a = \"\x01\"\n", "# \x01\n", "a = nan\n", "a = -inf\n",
+    ] {
+        let refused = try { let _ = parse_toml(bad)?; dbg(bad.clone()); false } catch { Error { .. } => true }
+        assert refused
+    }
+}
+
+test "TOML spellings of the same values" {
+    let got = read_toml("# c\r\nhex = 0xDEAD_beef\noct = 0o17\nbin = 0b101\nplus = +1_000\nexp = 5e+2\n'q k'.\"r\\u00e9\" = '''\n\\n'''\nm = \"\"\"\na \\\n   b\"\"\"\narr = [ # c\n 1,\n 2, ]\n[x.y]\nz = {}\n[x]\nw = 1\n")?
+    assert got == json("{\"hex\":3735928559,\"oct\":15,\"bin\":5,\"plus\":1000,\"exp\":500.0,\"q k\":{\"ré\":\"\\\\n\"},\"m\":\"a b\",\"arr\":[1,2],\"x\":{\"y\":{\"z\":{}},\"w\":1}}")?
+}
+
+test "an inline table may span lines" {
+    assert read_toml("a = { b # c\n = # d\n 1 \n , \n c.d = 2, }\n")? == json("{\"a\":{\"b\":1,\"c\":{\"d\":2}}}")?
+    assert toml_refusal("a = { b\n . c = 1 }\n").line == .Some(2)
+}

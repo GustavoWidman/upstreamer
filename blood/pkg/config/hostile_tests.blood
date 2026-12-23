@@ -1,0 +1,74 @@
+namespace config
+
+// Input that no person wrote: every entry point answers it, with a value or an error.
+
+priv const JSON_SEED: str = "{\"version\":1,\"listen\":{\"http\":[\"0.0.0.0:80\"]},\"timeouts\":{\"header\":\"10s\"},\"sites\":[{\"name\":\"a\\u00e9\\ud83d\\ude00\",\"hosts\":[\"a\"],\"tls\":{\"hsts\":{\"maxAge\":1}},\"headers\":{\"S\":null},\"routes\":[{\"when\":{\"after\":\"2026-12-01T00:00:00.5+01:00\",\"path\":[\"/\"]},\"limit\":{\"rate\":\"5/m\"}},{\"proxy\":{\"to\":{\"kubernetes\":{\"namespace\":\"w\",\"port\":80}},\"balance\":{\"hash\":\"k\"}}},{\"error\":-1.5e3}]}]}"
+
+priv const TOML_SEED: str = "version = 1 # c\nlisten.http = [\"0.0.0.0:80\"]\nx = [0x1f, 1_0, -1.5e3, true,\n]\n[[sites]]\nname = \"a\\u00e9\"\nhosts = ['a']\nbody = '''\nx'''\nm = \"\"\"a \\\n b\"\"\"\ntls = { hsts = { maxAge = 1 } }\nroutes = [{ when = { after = 2026-12-01T00:00:00.5+01:00 }, limit = { rate = \"5/m\" } }]\n[sites.headers]\n\"S\" = false\n"
+
+/// Every entry point on one input. The answer is whether each document that converts gives one
+/// that converts back.
+priv fn holds(d: [u8]) -> bool {
+    for format in [Format.Json, .Toml] {
+        let pointer = try { let _ = parse(format, d)?; "/sites/0/routes/1/proxy" } catch { Error { pointer, .. } => pointer }
+        if document(format, d) is .Some(doc) {
+            let _ = doc.locate(pointer)
+            let _ = doc.place(pointer)
+        }
+        let _ = try { parse_fragment(format, d)?.fragment } catch { Error { .. } => 0 }
+        let other: Format = if format == .Json { .Toml } else { .Json }
+        let text = try { convert(format, d)? } catch { Error { .. } => continue }
+        let back = try { convert(other, text)? } catch { Error { .. } => return false }
+        // What JSON says of a TOML document is what it says after a round trip.
+        if format == .Toml {
+            let again = try { convert(.Toml, convert(.Json, text)?)? } catch { Error { .. } => return false }
+            if again != text || back.is_empty() && text != "{}\n" { return false }
+        }
+    }
+    true
+}
+
+test "truncated input is answered" {
+    for seed in [JSON_SEED, TOML_SEED] {
+        let d = std.bytes.of_str(seed)
+        for n in 0..d.len() + 1 { assert holds(d[0..n]) }
+    }
+}
+
+test "damaged input is answered" (seed: u64) {
+    let x = seed * 0x9e37_79b9 + 1
+    let marks = std.bytes.of_str("{}[]\",:=.'\\#\n\r\t -+eE0_~/tu\x00\x7f")
+    for round in 0u64..300 {
+        let d = if round % 2 == 0 { std.bytes.of_str(JSON_SEED) } else { std.bytes.of_str(TOML_SEED) }
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        let y = x
+        for _ in 0..y % 4 + 1 {
+            let at = (y >> 8) % d.len()
+            d[at] = if y & 16 == 0 { marks[(y >> 24) % marks.len()] } else { (y >> 32 & 0xff).to_u8() }
+            y = y >> 5 ^ y << 23
+        }
+        assert holds(d)
+    }
+}
+
+test "nesting is bounded" {
+    for part in ["[", "{\"a\":", "a=[", "a={a=", "[[", "a."] {
+        let d = std.bytes.Bytes.new()
+        for _ in 0..50_000 { d.push_str(part) }
+        assert holds(d)
+    }
+    let long = "a"
+    for _ in 0..5_000 { long.push(".a") }
+    long.push(" = 1\n")
+    assert holds(long)
+}
+
+test "numbers out of range are answered" {
+    for n in ["1e999", "-1e999", "1e-999", "18446744073709551615", "18446744073709551616", "-9223372036854775809", "99999999999999999999999999999999"] {
+        // TOML integers end where `i64` does.
+        assert holds("{\"version\":$n,\"sites\":[]}") == (n != "18446744073709551615")
+        assert holds("version = $n\nsites = []\n")
+    }
+}
