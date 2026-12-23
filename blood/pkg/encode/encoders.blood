@@ -11,8 +11,9 @@ pub const LIVE_GZIP: u64 = 256
 /// little behind.
 const IDLE: u64 = 4
 
-/// A 512 KiB window: well under the 8 MiB an HTTP client must accept (RFC 9659).
-const ZSTD_WINDOW_LOG: u64 = 19
+/// A 128 KiB window, the size at which `std` finds the most matches in web text and which keeps a
+/// stream under 2 MiB. HTTP clients must accept up to 8 MiB (RFC 9659).
+const ZSTD_WINDOW_LOG: u64 = 17
 
 /// One compressed body in progress, by its place in the core's `Encoders`. A handle whose stream
 /// ended does nothing.
