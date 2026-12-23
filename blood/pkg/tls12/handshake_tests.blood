@@ -1,0 +1,466 @@
+namespace tls12
+
+fn fx_seed(n: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0; 32]
+    for i in 0..32 { s[i] = n ^ i.to_u8().wrapping_mul(37) }
+    s
+}
+
+/// A context with one identity, answering `example.test` and `*.wild.test`.
+fn fx_context(cert: str, key: str) -> tls13.Context {
+    let ctx = tls13.Context.new(tls13.TicketKeys.new([1, 2, 3, 4], fx_seed(9), 43200))
+    let identity: tls13.Identity = tls13.Identity.from_pem(cert, key) catch { _ => { assert false; return ctx } }
+    let index: u32 = ctx.push(move identity)
+    ctx.name("example.test", index)
+    ctx.name("*.wild.test", index)
+    ctx
+}
+
+fn fx_trust() -> tls13.Trust {
+    let roots = tls.TrustStore.from_pem(fx_ca()) catch { _ => tls.TrustStore.new() }
+    tls13.Trust { roots, verify: true }
+}
+
+fn fx_name(host: str) -> tls.ServerName {
+    tls.ServerName.parse(host) catch { _ => tls.ServerName.Dns { name: host.clone() } }
+}
+
+/// The ClientHello of a client that offers TLS 1.3 and TLS 1.2 to `host`.
+fn both_hello(host: str) -> Vec<u8> {
+    let c = tls13.Client.new(fx_seed(61), FX_NOW_MS, fx_name(host), tls13.ALPN_H2_H1, false, .None)
+    c.offer_tls12()
+    let out = std.bytes.Bytes.new()
+    c.take(.Initial, mut out)
+    out.into_vec()
+}
+
+/// What a hand-written ClientHello holds. An empty list leaves its extension out.
+struct Offer {
+    version: u16
+    versions: Vec<u16>
+    session_id: Vec<u8>
+    suites: Vec<u16>
+    compression: Vec<u8>
+    name: str
+    groups: Vec<u16>
+    formats: Vec<u8>
+    schemes: Vec<u16>
+    alpn: Vec<u8>
+    extended: bool
+    renegotiation: Vec<u8>
+    with_renegotiation: bool
+    ticket: Vec<u8>
+    with_ticket: bool
+}
+
+/// A hello of TLS 1.2 alone for `name`, as a current client writes it.
+fn offer(name: str) -> Offer {
+    Offer {
+        version: VERSION, versions: [], session_id: [], suites: [0xc02b, 0xc02f, 0xcca9, 0xcca8, 0xc02c, 0xc030],
+        compression: [0], name: name.clone(), groups: [0x001d, 0x0017, 0x0018], formats: [0],
+        schemes: [0x0403, 0x0503, 0x0807, 0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601],
+        alpn: std.slice.to_vec(tls13.ALPN_H2_H1), extended: true, renegotiation: [], with_renegotiation: true,
+        ticket: [], with_ticket: false,
+    }
+}
+
+fn Offer.hello(o: Offer) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let body: u64 = open_message(mut out, HS_CLIENT_HELLO)
+    out.push_u16_be(o.version)
+    out.push_bytes(fx_seed(77))
+    out.push_byte(o.session_id.len().to_u8())
+    out.push_bytes(o.session_id.view_of())
+    out.push_u16_be((2 * o.suites.len()).to_u16())
+    for s in o.suites { out.push_u16_be(s) }
+    out.push_byte(o.compression.len().to_u8())
+    out.push_bytes(o.compression.view_of())
+    let exts: u64 = open_len(mut out, 2)
+    let name: [u8] = o.name
+    if name.len > 0 {
+        let ext: u64 = open_ext(mut out, EXT_SERVER_NAME)
+        let list: u64 = open_len(mut out, 2)
+        out.push_byte(0)
+        out.push_u16_be(name.len.to_u16())
+        out.push_bytes(name)
+        close_len(mut out, list, 2)
+        close_len(mut out, ext, 2)
+    }
+    if o.versions.len() > 0 {
+        let ext: u64 = open_ext(mut out, EXT_SUPPORTED_VERSIONS)
+        out.push_byte((2 * o.versions.len()).to_u8())
+        for v in o.versions { out.push_u16_be(v) }
+        close_len(mut out, ext, 2)
+    }
+    if o.groups.len() > 0 {
+        let ext: u64 = open_ext(mut out, EXT_SUPPORTED_GROUPS)
+        out.push_u16_be((2 * o.groups.len()).to_u16())
+        for g in o.groups { out.push_u16_be(g) }
+        close_len(mut out, ext, 2)
+    }
+    if o.formats.len() > 0 {
+        let ext: u64 = open_ext(mut out, EXT_EC_POINT_FORMATS)
+        out.push_byte(o.formats.len().to_u8())
+        out.push_bytes(o.formats.view_of())
+        close_len(mut out, ext, 2)
+    }
+    if o.schemes.len() > 0 {
+        let ext: u64 = open_ext(mut out, EXT_SIGNATURE_ALGORITHMS)
+        out.push_u16_be((2 * o.schemes.len()).to_u16())
+        for s in o.schemes { out.push_u16_be(s) }
+        close_len(mut out, ext, 2)
+    }
+    if o.alpn.len() > 0 {
+        let ext: u64 = open_ext(mut out, EXT_ALPN)
+        out.push_u16_be(o.alpn.len().to_u16())
+        out.push_bytes(o.alpn.view_of())
+        close_len(mut out, ext, 2)
+    }
+    if o.extended { let _ = open_ext(mut out, EXT_EXTENDED_MASTER_SECRET) }
+    if o.with_renegotiation {
+        let ext: u64 = open_ext(mut out, EXT_RENEGOTIATION_INFO)
+        out.push_byte(o.renegotiation.len().to_u8())
+        out.push_bytes(o.renegotiation.view_of())
+        close_len(mut out, ext, 2)
+    }
+    if o.with_ticket {
+        let ext: u64 = open_ext(mut out, EXT_SESSION_TICKET)
+        out.push_bytes(o.ticket.view_of())
+        close_len(mut out, ext, 2)
+    }
+    close_len(mut out, exts, 2)
+    close_len(mut out, body, 3)
+    out.into_vec()
+}
+
+/// The alert a server answers `hello` with, or zero when it answers with its flight.
+fn refusal(hello: [u8], ctx: tls13.Context, newer: bool) -> u8 {
+    let s = Server.new(fx_seed(2), FX_NOW_MS, tls13.ALPN_H2_H1, newer)
+    try { s.feed(hello, ctx)?; 0u8 } catch { tls13.Alert { code } => code }
+}
+
+/// Carries a whole handshake between a server and the client of `hello`, the changes of keys
+/// included. Leaves in `ticket` the NewSessionTicket message, which this client did not ask
+/// for and is not shown.
+fn pump(mut c: Client, mut s: Server, hello: [u8], ctx: tls13.Context, trust: tls13.Trust, mut ticket: std.bytes.Bytes) fails { tls13.Alert } {
+    let wire = std.bytes.Bytes.new()
+    s.feed(hello, ctx)?
+    s.take(mut wire)
+    c.feed(wire.view_of(), trust)?
+    wire.clear()
+    c.take(mut wire)
+    s.feed(wire.view_of(), ctx)?
+    s.cipher_change()?
+    wire.clear()
+    c.take_finished(mut wire)
+    s.feed(wire.view_of(), ctx)?
+    s.take(mut ticket)
+    c.cipher_change()?
+    wire.clear()
+    s.take_finished(mut wire)
+    c.feed(wire.view_of(), trust)?
+}
+
+fn same_keys(a: Option<Keys>, b: Option<Keys>) -> bool {
+    let .Some(x) = a else { return false }
+    let .Some(y) = b else { return false }
+    x.suite == y.suite && std.bytes.eq(x.client_key, y.client_key) && std.bytes.eq(x.server_key, y.server_key)
+        && std.bytes.eq(x.client_iv, y.client_iv) && std.bytes.eq(x.server_iv, y.server_iv)
+        && !std.bytes.eq(x.client_key, y.server_key)
+}
+
+/// A whole handshake for `hello`; answers the suite negotiated, or zero.
+fn full(hello: [u8], ctx: tls13.Context) -> u16 {
+    let trust = fx_trust()
+    let c = Client.new(fx_seed(1), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello)
+    let s = Server.new(fx_seed(2), FX_NOW_MS, tls13.ALPN_H2_H1, false)
+    let ticket = std.bytes.Bytes.new()
+    let keys: Option<Keys> = .None
+    let ok: bool = try {
+        let wire = std.bytes.Bytes.new()
+        s.feed(hello, ctx)?
+        s.take(mut wire)
+        c.feed(wire.view_of(), trust)?
+        wire.clear()
+        c.take(mut wire)
+        s.feed(wire.view_of(), ctx)?
+        keys = s.keys()
+        if !same_keys(c.keys(), keys) { return 0 }
+        s.cipher_change()?
+        wire.clear()
+        c.take_finished(mut wire)
+        s.feed(wire.view_of(), ctx)?
+        s.take(mut ticket)
+        c.cipher_change()?
+        wire.clear()
+        s.take_finished(mut wire)
+        c.feed(wire.view_of(), trust)?
+        true
+    } catch { tls13.Alert { code } => { dbg(code); false } }
+    if !ok || !c.is_complete() || !s.is_complete() || s.resumed() { return 0 }
+    if !std.bytes.eq(c.alpn(), "h2") || !std.bytes.eq(s.alpn(), "h2") || !std.bytes.eq(s.server_name(), "example.test") { return 0 }
+    if c.suite() != s.suite() { return 0 }
+    s.suite()
+}
+
+test "a client that offers both versions completes TLS 1.2 with each kind of certificate key" {
+    let hello: Vec<u8> = both_hello("example.test")
+    assert offers_tls13(hello.view_of())
+    assert full(hello.view_of(), fx_context(fx_p256_cert(), fx_p256_key())) == 0xc02b
+    assert full(hello.view_of(), fx_context(fx_p384_cert(), fx_p384_key())) == 0xc02b
+    assert full(hello.view_of(), fx_context(fx_ed25519_cert(), fx_ed25519_key())) == 0xc02b
+    assert full(hello.view_of(), fx_context(fx_rsa_cert(), fx_rsa_key())) == 0xc02f
+}
+
+test "every suite negotiates on every group, with either kind of master secret" {
+    let ecdsa = fx_context(fx_p256_cert(), fx_p256_key())
+    let rsa = fx_context(fx_rsa_cert(), fx_rsa_key())
+    let round: u64 = 0
+    for code in tls13.OLDER_SUITES {
+        for group in tls13.GROUPS {
+            let o = offer("example.test")
+            o.suites = [code]
+            o.groups = [group.code()]
+            o.extended = round % 2 == 0
+            round = round + 1
+            let hello: Vec<u8> = o.hello()
+            assert !offers_tls13(hello.view_of())
+            if suite_is_rsa(code) {
+                assert full(hello.view_of(), rsa) == code
+                assert refusal(hello.view_of(), ecdsa, true) == tls13.HANDSHAKE_FAILURE
+            } else {
+                assert full(hello.view_of(), ecdsa) == code
+                assert refusal(hello.view_of(), rsa, true) == tls13.HANDSHAKE_FAILURE
+            }
+        }
+    }
+}
+
+test "the server's order of suites wins over the client's" {
+    let o = offer("example.test")
+    o.suites = [0xc030, 0xc02c, 0xcca8, 0xcca9, 0xc02f, 0xc02b]
+    let hello: Vec<u8> = o.hello()
+    assert full(hello.view_of(), fx_context(fx_p256_cert(), fx_p256_key())) == 0xc02b
+    assert full(hello.view_of(), fx_context(fx_rsa_cert(), fx_rsa_key())) == 0xc02f
+    o.suites = [0xc02c, 0xcca9]
+    assert full(o.hello().view_of(), fx_context(fx_p256_cert(), fx_p256_key())) == 0xcca9
+}
+
+test "an RSA key signs with PKCS #1 for a client that takes no RSA-PSS" {
+    let rsa = fx_context(fx_rsa_cert(), fx_rsa_key())
+    for scheme in [0x0401u16, 0x0501, 0x0601, 0x0805] {
+        let o = offer("example.test")
+        o.schemes = [0x0403, scheme]
+        let hello: Vec<u8> = o.hello()
+        assert full(hello.view_of(), rsa) == 0xc02f
+        let s = Server.new(fx_seed(2), FX_NOW_MS, tls13.ALPN_H2_H1, true)
+        let _ = try { s.feed(hello.view_of(), rsa)?; true } catch { tls13.Alert { .. } => false }
+        let flight = std.bytes.Bytes.new()
+        s.take(mut flight)
+        // ServerKeyExchange names the scheme after its curve and its key.
+        let at: u64 = message_at(flight.view_of(), HS_SERVER_KEY_EXCHANGE)
+        assert std.bytes.load_u16_be(flight.view_of(), at + 4 + 4 + flight.byte(at + 7).to_u64()) == scheme
+    }
+}
+
+/// Where the first message of type `ty` starts in a run of handshake messages, or its end.
+fn message_at(flight: [u8], ty: u8) -> u64 {
+    let at: u64 = 0
+    while at + 4 <= flight.len {
+        if flight[at] == ty { return at }
+        at = at + 4 + std.bytes.load_u24_be(flight, at + 1).to_u64()
+    }
+    flight.len
+}
+
+/// The types of the messages in a run of handshake messages.
+fn message_types(flight: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at + 4 <= flight.len {
+        out.push(flight[at])
+        at = at + 4 + std.bytes.load_u24_be(flight, at + 1).to_u64()
+    }
+    out
+}
+
+/// The body of the extension `ty` of the ServerHello at the front of `flight`.
+fn server_ext(flight: [u8], ty: u16) -> Option<Vec<u8>> {
+    let end: u64 = 4 + std.bytes.load_u24_be(flight, 1).to_u64()
+    let at: u64 = 4 + 2 + 32 + 1 + flight[38].to_u64() + 3 + 2
+    while at + 4 <= end {
+        let n: u64 = std.bytes.load_u16_be(flight, at + 2).to_u64()
+        if std.bytes.load_u16_be(flight, at) == ty { return .Some(std.slice.to_vec(flight[at + 4..at + 4 + n])) }
+        at = at + 4 + n
+    }
+    .None
+}
+
+fn flight_for(hello: [u8], ctx: tls13.Context, newer: bool) -> std.bytes.Bytes {
+    let s = Server.new(fx_seed(2), FX_NOW_MS, tls13.ALPN_H2_H1, newer)
+    let _ = try { s.feed(hello, ctx)?; true } catch { tls13.Alert { .. } => false }
+    let flight = std.bytes.Bytes.new()
+    s.take(mut flight)
+    flight
+}
+
+test "a ServerHello answers what the hello offered, and tells a downgrade" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let o = offer("example.test")
+    o.suites = [0xc02b, SCSV_RENEGOTIATION]
+    o.with_renegotiation = false
+    o.compression = [1, 0]
+    o.session_id = std.slice.to_vec(fx_seed(5))
+    let flight = flight_for(o.hello().view_of(), ctx, true)
+    let f: [u8] = flight.view_of()
+    assert std.bytes.eq(message_types(f).view_of(), [HS_SERVER_HELLO, HS_CERTIFICATE, HS_SERVER_KEY_EXCHANGE, HS_SERVER_HELLO_DONE])
+    assert std.bytes.load_u16_be(f, 4) == VERSION
+    assert std.bytes.eq(f[6 + 24..6 + 32], "DOWNGRD\x01")
+    // No session id in a handshake that is not resumed, and no compression.
+    assert f[38] == 0 && std.bytes.load_u16_be(f, 39) == 0xc02b && f[41] == 0
+    assert server_ext(f, EXT_RENEGOTIATION_INFO) is .Some(v) && std.bytes.eq(v.view_of(), [0u8])
+    assert server_ext(f, EXT_EXTENDED_MASTER_SECRET) is .Some(v) && v.len() == 0
+    assert server_ext(f, EXT_SERVER_NAME) is .Some(v) && v.len() == 0
+    assert server_ext(f, EXT_EC_POINT_FORMATS) is .Some(v) && std.bytes.eq(v.view_of(), [1u8, 0])
+    assert server_ext(f, EXT_ALPN) is .Some(v) && std.bytes.eq(v.view_of(), [0u8, 3, 2, 0x68, 0x32])
+    assert server_ext(f, EXT_SESSION_TICKET) is .None
+    assert server_ext(f, EXT_SUPPORTED_VERSIONS) is .None
+
+    // A server of TLS 1.2 alone, and a hello that asks for less.
+    let p = offer("example.test")
+    p.extended = false
+    p.with_renegotiation = false
+    p.formats = []
+    p.alpn = []
+    let plain = flight_for(p.hello().view_of(), ctx, false)
+    assert !std.bytes.eq(plain.view_of()[6 + 24..6 + 31], "DOWNGRD")
+    assert server_ext(plain.view_of(), EXT_RENEGOTIATION_INFO) is .None
+    assert server_ext(plain.view_of(), EXT_EXTENDED_MASTER_SECRET) is .None
+    assert server_ext(plain.view_of(), EXT_EC_POINT_FORMATS) is .None
+    assert server_ext(plain.view_of(), EXT_ALPN) is .None
+}
+
+test "a hello is refused with the alert its fault has" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    assert refusal(offer("example.test").hello().view_of(), ctx, true) == 0
+
+    for version in [0x0300u16, 0x0301, 0x0302] {
+        let o = offer("example.test")
+        o.version = version
+        assert refusal(o.hello().view_of(), ctx, true) == tls13.PROTOCOL_VERSION
+    }
+    let o = offer("example.test")
+    o.versions = [0x0302, 0x0301]
+    assert refusal(o.hello().view_of(), ctx, true) == tls13.PROTOCOL_VERSION
+    o.versions = [0x0302, 0x0303]
+    assert refusal(o.hello().view_of(), ctx, true) == 0
+    // A newer legacy version with no list of versions is TLS 1.2 (RFC 8446 §D.1).
+    o = offer("example.test")
+    o.version = 0x0304
+    assert refusal(o.hello().view_of(), ctx, true) == 0
+
+    o = offer("example.test")
+    o.compression = [1]
+    assert refusal(o.hello().view_of(), ctx, true) == tls13.ILLEGAL_PARAMETER
+
+    assert refusal(offer("").hello().view_of(), ctx, true) == tls13.MISSING_EXTENSION
+    assert refusal(offer("127.0.0.1").hello().view_of(), ctx, true) == tls13.MISSING_EXTENSION
+    assert refusal(offer("other.test").hello().view_of(), ctx, true) == tls13.UNRECOGNIZED_NAME
+    assert refusal(offer("EXAMPLE.Test.").hello().view_of(), ctx, true) == 0
+    assert refusal(offer("a.wild.test").hello().view_of(), ctx, true) == 0
+    assert refusal(offer("a.b.wild.test").hello().view_of(), ctx, true) == tls13.UNRECOGNIZED_NAME
+
+    // No AEAD suite with forward secrecy on offer.
+    for suite in [0x009cu16, 0x009e, 0xc013, 0xc027, 0xc009, 0x000a, 0xc011, 0x003b, 0xc006, 0x1301] {
+        o = offer("example.test")
+        o.suites = [suite]
+        assert refusal(o.hello().view_of(), ctx, true) == tls13.HANDSHAKE_FAILURE
+    }
+    o = offer("example.test")
+    o.groups = [0x0019, 0x0100]
+    assert refusal(o.hello().view_of(), ctx, true) == tls13.HANDSHAKE_FAILURE
+    o.groups = []
+    assert refusal(o.hello().view_of(), ctx, true) == 0
+    o = offer("example.test")
+    o.schemes = [0x0401, 0x0804, 0x0203]
+    assert refusal(o.hello().view_of(), ctx, true) == tls13.HANDSHAKE_FAILURE
+    o.schemes = []
+    assert refusal(o.hello().view_of(), ctx, true) == tls13.HANDSHAKE_FAILURE
+    o = offer("example.test")
+    o.formats = [1, 2]
+    assert refusal(o.hello().view_of(), ctx, true) == tls13.ILLEGAL_PARAMETER
+    o = offer("example.test")
+    o.renegotiation = [1, 9]
+    assert refusal(o.hello().view_of(), ctx, true) == tls13.HANDSHAKE_FAILURE
+    o = offer("example.test")
+    o.alpn = [2, 0x68, 0x33]
+    assert refusal(o.hello().view_of(), ctx, true) == tls13.NO_APPLICATION_PROTOCOL
+
+    // A fallback from a version the server speaks.
+    o = offer("example.test")
+    o.suites = [0xc02b, SCSV_FALLBACK]
+    assert refusal(o.hello().view_of(), ctx, true) == INAPPROPRIATE_FALLBACK
+    assert refusal(o.hello().view_of(), ctx, false) == 0
+}
+
+/// A handshake up to the point where the server waits for the client's change of keys.
+fn half_way(mut c: Client, mut s: Server, hello: [u8], ctx: tls13.Context, trust: tls13.Trust) -> bool {
+    try {
+        let wire = std.bytes.Bytes.new()
+        s.feed(hello, ctx)?
+        s.take(mut wire)
+        c.feed(wire.view_of(), trust)?
+        wire.clear()
+        c.take(mut wire)
+        s.feed(wire.view_of(), ctx)?
+        true
+    } catch { tls13.Alert { .. } => false }
+}
+
+test "a server refuses a wrong Finished, a change of keys out of place and a second handshake" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let trust = fx_trust()
+    let hello: Vec<u8> = offer("example.test").hello()
+
+    // A change of keys before the key exchange.
+    let early = Server.new(fx_seed(2), FX_NOW_MS, tls13.ALPN_H2_H1, true)
+    let _ = try { early.feed(hello.view_of(), ctx)?; true } catch { tls13.Alert { .. } => false }
+    assert try { early.cipher_change()?; 0u8 } catch { tls13.Alert { code } => code } == tls13.UNEXPECTED_MESSAGE
+    assert try { early.feed([HS_FINISHED, 0, 0, 0], ctx)?; 0u8 } catch { tls13.Alert { code } => code } == tls13.INTERNAL_ERROR
+
+    // A Finished before the change of keys.
+    let c = Client.new(fx_seed(1), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello.view_of())
+    let s = Server.new(fx_seed(2), FX_NOW_MS, tls13.ALPN_H2_H1, true)
+    assert half_way(mut c, mut s, hello.view_of(), ctx, trust)
+    let fin = std.bytes.Bytes.new()
+    c.take_finished(mut fin)
+    assert fin.len() == 16
+    assert try { s.feed(fin.view_of(), ctx)?; 0u8 } catch { tls13.Alert { code } => code } == tls13.UNEXPECTED_MESSAGE
+
+    // A Finished that does not verify.
+    let d = Client.new(fx_seed(1), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello.view_of())
+    let t = Server.new(fx_seed(2), FX_NOW_MS, tls13.ALPN_H2_H1, true)
+    assert half_way(mut d, mut t, hello.view_of(), ctx, trust)
+    assert try { t.cipher_change()?; 0u8 } catch { tls13.Alert { code } => code } == 0
+    fin.set(15, fin.byte(15) ^ 1)
+    assert try { t.feed(fin.view_of(), ctx)?; 0u8 } catch { tls13.Alert { code } => code } == tls13.DECRYPT_ERROR
+    assert t.keys() is .None
+
+    // A key exchange with a point off the curve.
+    let o = offer("example.test")
+    o.groups = [0x0017]
+    let u = Server.new(fx_seed(2), FX_NOW_MS, tls13.ALPN_H2_H1, true)
+    let _ = try { u.feed(o.hello().view_of(), ctx)?; true } catch { tls13.Alert { .. } => false }
+    let bad = std.bytes.Bytes.new()
+    bad.push_bytes([HS_CLIENT_KEY_EXCHANGE, 0, 0, 66, 65, 4])
+    for _ in 0..64 { bad.push_byte(7) }
+    assert try { u.feed(bad.view_of(), ctx)?; 0u8 } catch { tls13.Alert { code } => code } == tls13.ILLEGAL_PARAMETER
+
+    // A ClientHello after the handshake: nothing is renegotiated.
+    let e = Client.new(fx_seed(1), FX_NOW_MS, fx_name("example.test"), tls13.ALPN_H2_H1, hello.view_of())
+    let v = Server.new(fx_seed(2), FX_NOW_MS, tls13.ALPN_H2_H1, true)
+    let ticket = std.bytes.Bytes.new()
+    assert try { pump(mut e, mut v, hello.view_of(), ctx, trust, mut ticket)?; 0u8 } catch { tls13.Alert { code } => code } == 0
+    assert v.is_complete() && e.is_complete()
+    assert try { v.feed(hello.view_of(), ctx)?; 0u8 } catch { tls13.Alert { code } => code } == tls13.UNEXPECTED_MESSAGE
+}

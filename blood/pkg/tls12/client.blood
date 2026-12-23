@@ -1,0 +1,473 @@
+namespace tls12
+
+@derive(Eq, Copy)
+priv enum ClientState {
+    ServerHello
+    Certificate
+    KeyExchange
+    /// ServerHelloDone, or one CertificateRequest before it.
+    HelloDone
+    /// The server changes keys before its Finished.
+    CipherChange
+    Finished
+    Complete
+    Failed
+}
+
+/// The client side of one handshake, from the ServerHello on: the ClientHello is the one a
+/// `tls13.Client` wrote with `offer_tls12`, to a server that then selected TLS 1.2.
+pub struct Client {
+    priv state: ClientState
+    priv seed: [u8; 32]
+    priv now_ms: u64
+    priv name: tls.ServerName
+    priv offer: [u8; 32]
+    priv offer_len: u64
+    priv alpn_at: u64
+    priv alpn_len: u64
+    /// The ClientHello, and what it offered as ranges of it.
+    priv hello: std.bytes.Bytes
+    priv offered: Hello
+    /// Whether the hello offered TLS 1.3 too.
+    priv newer: bool
+    priv code: u16
+    priv like: tls.CipherSuite
+    priv transcript: tls13.Transcript
+    /// ClientHello.random, then ServerHello.random.
+    priv randoms: [u8; 64]
+    priv pre: [u8; 48]
+    priv pre_len: u64
+    /// This side's public key of the exchange.
+    priv share: std.bytes.Bytes
+    priv master: [u8; 48]
+    priv keys: Keys
+    priv has_keys: bool
+    priv extended: bool
+    /// The server's leaf certificate, and its key as ranges of it.
+    priv leaf: Vec<u8>
+    priv leaf_key: Option<tls.PublicKey>
+    priv cert_requested: bool
+    priv inbox: std.bytes.Bytes
+    priv out: std.bytes.Bytes
+    priv fin: std.bytes.Bytes
+}
+
+/// A handshake with the server `name` that waits for the ServerHello. `hello` is the
+/// ClientHello message that was sent, and `alpn` the protocols it offered. `seed` is 32 fresh
+/// random bytes and `now_ms` the Unix time in milliseconds, at which certificates are judged.
+pub fn Client.new(seed: [u8; 32], now_ms: u64, move name: tls.ServerName, alpn: [u8], hello: [u8]) -> Client requires alpn.len <= 32 {
+    let offer: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut offer[0..alpn.len], alpn)
+    let blank = Hello {
+        version: 0, random: 0, session_id: Rd { at: 0, end: 0 }, suites: Rd { at: 0, end: 0 }, compression: Rd { at: 0, end: 0 },
+        versions: .None, groups: .None, formats: .None, schemes: .None, alpn: .None, name: .None, ticket: .None,
+        renegotiation: .None, extended: false,
+    }
+    let h = Client {
+        state: ClientState.Failed, seed, now_ms, name, offer, offer_len: alpn.len, alpn_at: 0, alpn_len: 0,
+        hello: std.bytes.Bytes.new(), offered: blank, newer: false, code: 0, like: tls.CipherSuite.Aes128GcmSha256,
+        transcript: tls13.Transcript.new(tls.HashAlg.Sha256), randoms: [0; 64], pre: [0; 48], pre_len: 0,
+        share: std.bytes.Bytes.new(), master: [0; 48], keys: keys_blank(), has_keys: false, extended: false,
+        leaf: [], leaf_key: .None, cert_requested: false,
+        inbox: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), fin: std.bytes.Bytes.new(),
+    }
+    if hello.len < 4 || hello[0] != HS_CLIENT_HELLO { return h }
+    let parsed: Option<Hello> = try { .Some(hello_parse(hello)?) } catch { tls13.Alert { .. } => .None }
+    let .Some(offered) = parsed else { return h }
+    h.hello.push_bytes(hello)
+    h.offered = offered
+    h.newer = offers_tls13(hello)
+    let _ = std.slice.copy_bytes(mut h.randoms[0..32], hello[offered.random..offered.random + 32])
+    h.state = ClientState.ServerHello
+    h
+}
+
+/// Whether the ServerHello message `msg` selects TLS 1.2 or older: it carries no
+/// `supported_versions`. False as well for a HelloRetryRequest and for what is no well-formed
+/// ServerHello, which the engine of TLS 1.3 then judges.
+pub fn selects_tls12(msg: [u8]) -> bool {
+    if msg.len < 4 || msg[0] != HS_SERVER_HELLO { return false }
+    try {
+        let r: Rd = rd_over(msg, 4)
+        let _ = rd_u16(mut r, msg)?
+        let random: u64 = rd_take(mut r, 32)?
+        if std.bytes.eq(msg[random..random + 32], RETRY_RANDOM) { return false }
+        let _ = rd_vec(mut r, msg, 1)?
+        let _ = rd_take(mut r, 3)?
+        if rd_left(r) == 0 { return true }
+        let exts: Rd = rd_vec(mut r, msg, 2)?
+        while rd_left(exts) > 0 {
+            let ty: u16 = rd_u16(mut exts, msg)?
+            let _ = rd_vec(mut exts, msg, 2)?
+            if ty == EXT_SUPPORTED_VERSIONS { return false }
+        }
+        true
+    } catch { tls13.Alert { .. } => false }
+}
+
+/// Takes handshake bytes, split in any way. On failure the connection ends with the alert, and
+/// the engine takes no more.
+pub fn Client.feed(mut h: Client, d: [u8], trust: tls13.Trust) fails { tls13.Alert } {
+    try {
+        h.accept(d, trust)?
+    } catch { err => {
+        h.wipe()
+        h.state = ClientState.Failed
+        fail err
+    } }
+}
+
+priv fn Client.accept(mut h: Client, d: [u8], trust: tls13.Trust) fails { tls13.Alert } {
+    match h.state {
+        ClientState.Failed => fail alert(tls13.INTERNAL_ERROR)
+        ClientState.CipherChange | ClientState.Complete => fail alert(tls13.UNEXPECTED_MESSAGE)
+        _ => ()
+    }
+    if d.len == 0 { return }
+    if h.inbox.len() + d.len > MESSAGE_MAX + 4 { fail alert(tls13.DECODE_ERROR) }
+    h.inbox.push_bytes(d)
+    while true {
+        let .Some(n) = message_ready(h.inbox.view_of())? else { break }
+        let inbox = std.mem.take(mut h.inbox)
+        let done = try { h.message(inbox.view_of()[0..n], trust)?; true } catch { err => { inbox.zeroize(); fail err } }
+        inbox.consume(n)
+        h.inbox = inbox
+        if h.state == ClientState.CipherChange || h.state == ClientState.Complete {
+            // No message straddles a change of keys, and none follows the last.
+            if h.inbox.len() > 0 { fail alert(tls13.UNEXPECTED_MESSAGE) }
+            break
+        }
+    }
+}
+
+priv fn Client.message(mut h: Client, msg: [u8], trust: tls13.Trust) fails { tls13.Alert } requires msg.len >= 4 {
+    let ty: u8 = msg[0]
+    // A HelloRequest in a handshake is ignored, and no part of its transcript (RFC 5246
+    // §7.4.1.1).
+    if ty == HS_HELLO_REQUEST {
+        if msg.len != 4 { fail alert(tls13.DECODE_ERROR) }
+        return
+    }
+    match h.state {
+        ClientState.ServerHello => {
+            if ty != HS_SERVER_HELLO { fail alert(tls13.UNEXPECTED_MESSAGE) }
+            h.server_hello(msg)?
+        }
+        ClientState.Certificate => {
+            if ty != HS_CERTIFICATE { fail alert(tls13.UNEXPECTED_MESSAGE) }
+            h.certificate(msg, trust)?
+        }
+        ClientState.KeyExchange => {
+            if ty != HS_SERVER_KEY_EXCHANGE { fail alert(tls13.UNEXPECTED_MESSAGE) }
+            h.key_exchange(msg)?
+        }
+        ClientState.HelloDone => {
+            if ty == HS_CERTIFICATE_REQUEST && !h.cert_requested {
+                h.certificate_request(msg)?
+            } else if ty == HS_SERVER_HELLO_DONE {
+                h.hello_done(msg)?
+            } else {
+                fail alert(tls13.UNEXPECTED_MESSAGE)
+            }
+        }
+        ClientState.Finished => {
+            if ty != HS_FINISHED { fail alert(tls13.UNEXPECTED_MESSAGE) }
+            h.server_finished(msg)?
+        }
+        _ => fail alert(tls13.UNEXPECTED_MESSAGE)
+    }
+}
+
+priv fn Client.server_hello(mut h: Client, msg: [u8]) fails { tls13.Alert } requires msg.len >= 4 {
+    let hello: [u8] = h.hello.view_of()
+    let offered: Hello = h.offered
+    let r: Rd = rd_over(msg, 4)
+    let version: u16 = rd_u16(mut r, msg)?
+    let random: u64 = rd_take(mut r, 32)?
+    let session_id: Rd = rd_vec(mut r, msg, 1)?
+    if rd_left(session_id) > 32 { fail alert(tls13.DECODE_ERROR) }
+    let code: u16 = rd_u16(mut r, msg)?
+    let compression: u8 = rd_u8(mut r, msg)?
+    // TLS 1.2 is the oldest version spoken (RFC 8996).
+    if version < VERSION { fail alert(tls13.PROTOCOL_VERSION) }
+    if version != VERSION { fail alert(tls13.ILLEGAL_PARAMETER) }
+    // RFC 8446 §4.1.3: a server that speaks TLS 1.3 says so here, and was not offered less.
+    if h.newer && std.bytes.eq(msg[random + 24..random + 31], DOWNGRADE[0..7]) && msg[random + 31] <= 1 {
+        fail alert(tls13.ILLEGAL_PARAMETER)
+    }
+    let .Some(like) = suite_like(code) else { fail alert(tls13.ILLEGAL_PARAMETER) }
+    if !codes_have(hello, offered.suites, code) { fail alert(tls13.ILLEGAL_PARAMETER) }
+    if compression != 0 { fail alert(tls13.ILLEGAL_PARAMETER) }
+    if rd_left(r) > 0 {
+        let exts: Rd = rd_vec(mut r, msg, 2)?
+        rd_done(r)?
+        let seen: Seen = seen_new()
+        while rd_left(exts) > 0 {
+            let ty: u16 = rd_u16(mut exts, msg)?
+            let body: Rd = rd_vec(mut exts, msg, 2)?
+            seen_note(mut seen, ty)?
+            // An extension answers one that was offered (RFC 5246 §7.4.1.4).
+            match ty {
+                EXT_SERVER_NAME => if offered.name is .None { fail alert(tls13.UNSUPPORTED_EXTENSION) }
+                EXT_RENEGOTIATION_INFO => {
+                    if offered.renegotiation is .None && !codes_have(hello, offered.suites, SCSV_RENEGOTIATION) {
+                        fail alert(tls13.UNSUPPORTED_EXTENSION)
+                    }
+                    // RFC 5746 §3.4: nothing is renegotiated in a first handshake.
+                    if rd_left(body) != 1 || msg[body.at] != 0 { fail alert(tls13.HANDSHAKE_FAILURE) }
+                }
+                EXT_EXTENDED_MASTER_SECRET => {
+                    if !offered.extended { fail alert(tls13.UNSUPPORTED_EXTENSION) }
+                    if rd_left(body) != 0 { fail alert(tls13.DECODE_ERROR) }
+                    h.extended = true
+                }
+                EXT_EC_POINT_FORMATS => if offered.formats is .None { fail alert(tls13.UNSUPPORTED_EXTENSION) }
+                EXT_ALPN => {
+                    if offered.alpn is .None || h.offer_len == 0 { fail alert(tls13.UNSUPPORTED_EXTENSION) }
+                    // Exactly one protocol, and one that was offered (RFC 7301 §3.1).
+                    let b: Rd = body
+                    let list: Rd = rd_vec(mut b, msg, 2)?
+                    rd_done(b)?
+                    let name: Rd = rd_vec(mut list, msg, 1)?
+                    rd_done(list)?
+                    if rd_left(name) == 0 { fail alert(tls13.DECODE_ERROR) }
+                    let at: u64 = 0
+                    let found: bool = false
+                    while at < h.offer_len && !found {
+                        let len: u64 = h.offer[at].to_u64()
+                        if at + 1 + len > h.offer_len { break }
+                        if std.bytes.eq(h.offer[at + 1..at + 1 + len], msg[name.at..name.end]) {
+                            h.alpn_at = at + 1
+                            h.alpn_len = len
+                            found = true
+                        }
+                        at = at + 1 + len
+                    }
+                    if !found { fail alert(tls13.ILLEGAL_PARAMETER) }
+                }
+                _ => fail alert(tls13.UNSUPPORTED_EXTENSION)
+            }
+        }
+    }
+    h.code = code
+    h.like = like
+    let _ = std.slice.copy_bytes(mut h.randoms[32..64], msg[random..random + 32])
+    h.transcript = tls13.Transcript.new(like.hash())
+    h.transcript.update(hello)
+    h.transcript.update(msg)
+    h.state = ClientState.Certificate
+}
+
+priv fn Client.certificate(mut h: Client, msg: [u8], trust: tls13.Trust) fails { tls13.Alert } requires msg.len >= 4 {
+    let r: Rd = rd_over(msg, 4)
+    let list: Rd = rd_vec(mut r, msg, 3)?
+    rd_done(r)?
+    let certs: Vec<std.bytes.Span> = []
+    while rd_left(list) > 0 {
+        let cert: Rd = rd_vec(mut list, msg, 3)?
+        if rd_left(cert) == 0 { fail alert(tls13.DECODE_ERROR) }
+        if certs.len() < 16 { certs.push(std.bytes.Span { off: cert.at.to_u32(), len: rd_left(cert).to_u32() }) }
+    }
+    // A server of these suites always sends a certificate (RFC 5246 §7.4.2).
+    if certs.len() == 0 { fail alert(tls13.DECODE_ERROR) }
+    let leaf: [u8] = msg[certs[0].off.to_u64()..certs[0].off.to_u64() + certs[0].len.to_u64()]
+    let key: tls.PublicKey = if trust.verify {
+        let now = std.time.Timestamp { ns: (h.now_ms & 0x1fffffffffff).to_i64() * 1000000 }
+        let verified: tls.Verified = try {
+            tls.verify_server_chain(trust.roots, msg, certs, h.name, now)?
+        } catch { tls.CertRejected { fault, .. } => fail alert(fault.alert().code()) }
+        verified.leaf.key
+    } else {
+        try { tls13.certificate_key(leaf)? } catch { tls.BadDer { .. } => fail alert(tls13.BAD_CERTIFICATE) }
+    }
+    h.leaf = leaf.to_vec()
+    h.leaf_key = .Some(key)
+    h.transcript.update(msg)
+    h.state = ClientState.KeyExchange
+}
+
+/// How the signature with the code `code` was made (RFC 5246 §7.4.1.4.1, RFC 8446 §4.2.3),
+/// when the key `key` may make one. An ECDSA code of TLS 1.2 names a hash and no curve.
+priv fn signature_alg(code: u16, key: tls.PublicKey) -> Option<tls.SigAlg> {
+    match code {
+        0x0401 => .Some(tls.SigAlg.RsaPkcs1 { hash: tls.HashAlg.Sha256 })
+        0x0501 => .Some(tls.SigAlg.RsaPkcs1 { hash: tls.HashAlg.Sha384 })
+        0x0601 => .Some(tls.SigAlg.RsaPkcs1 { hash: tls.HashAlg.Sha512 })
+        0x0403 => .Some(tls.SigAlg.Ecdsa { hash: tls.HashAlg.Sha256 })
+        0x0503 => .Some(tls.SigAlg.Ecdsa { hash: tls.HashAlg.Sha384 })
+        _ => match tls.SigScheme.from_code(code) {
+            .Some(scheme) => if scheme.takes(key) { .Some(scheme.alg()) } else { .None }
+            .None => .None
+        }
+    }
+}
+
+/// ServerKeyExchange (RFC 8422 §5.4): the curve and the server's ephemeral key, signed by the
+/// key of its certificate with both randoms in front.
+priv fn Client.key_exchange(mut h: Client, msg: [u8]) fails { tls13.Alert } requires msg.len >= 4 {
+    let hello: [u8] = h.hello.view_of()
+    let offered: Hello = h.offered
+    let r: Rd = rd_over(msg, 4)
+    let params: u64 = r.at
+    if rd_u8(mut r, msg)? != 3 { fail alert(tls13.ILLEGAL_PARAMETER) }
+    let group_code: u16 = rd_u16(mut r, msg)?
+    let point: Rd = rd_vec(mut r, msg, 1)?
+    let params_end: u64 = r.at
+    let code: u16 = rd_u16(mut r, msg)?
+    let sig: Rd = rd_vec(mut r, msg, 2)?
+    rd_done(r)?
+    // A group and a signature algorithm that were offered.
+    let group: tls.Group = loop (i: u64 = 0) {
+        if i == tls13.GROUPS.len { fail alert(tls13.ILLEGAL_PARAMETER) }
+        if tls13.GROUPS[i].code() == group_code { break tls13.GROUPS[i] }
+        continue(i + 1)
+    }
+    let .Some(groups_body) = offered.groups else { fail alert(tls13.ILLEGAL_PARAMETER) }
+    if !codes_have(hello, code_list(hello, groups_body, 2)?, group_code) { fail alert(tls13.ILLEGAL_PARAMETER) }
+    let .Some(schemes_body) = offered.schemes else { fail alert(tls13.ILLEGAL_PARAMETER) }
+    if !codes_have(hello, code_list(hello, schemes_body, 2)?, code) { fail alert(tls13.ILLEGAL_PARAMETER) }
+    let .Some(key) = h.leaf_key else { fail alert(tls13.INTERNAL_ERROR) }
+    let .Some(alg) = signature_alg(code, key) else { fail alert(tls13.ILLEGAL_PARAMETER) }
+    // The suite names the kind of key that signs.
+    if (key is tls.PublicKey.Rsa { .. }) != suite_is_rsa(h.code) { fail alert(tls13.ILLEGAL_PARAMETER) }
+    let signed = std.bytes.Bytes.with_capacity(64 + params_end - params)
+    signed.push_bytes(h.randoms)
+    signed.push_bytes(msg[params..params_end])
+    try {
+        tls.verify_signature(alg, key, h.leaf.view_of(), signed.view_of(), msg[sig.at..sig.end])?
+    } catch { tls.BadSignature { .. } => fail alert(tls13.DECRYPT_ERROR) }
+    h.leaf = []
+    h.leaf_key = .None
+
+    let kx: [u8; 32] = [0; 32]
+    seed_bytes(h.seed, "tls12 key exchange", mut kx)
+    let eph: tls13.Ephemeral = tls13.Ephemeral.new(kx, group)
+    zero(mut kx)
+    h.share.clear()
+    eph.push_share(mut h.share)
+    let pre: [u8; 48] = [0; 48]
+    let pre_len: u64 = try { eph.shared(msg[point.at..point.end], mut pre)? } catch { err => { eph.wipe(); fail err } }
+    eph.wipe()
+    h.pre = pre
+    h.pre_len = pre_len
+    zero(mut pre)
+    h.transcript.update(msg)
+    h.state = ClientState.HelloDone
+}
+
+/// A CertificateRequest (RFC 5246 §7.4.4), which this client answers with an empty Certificate.
+priv fn Client.certificate_request(mut h: Client, msg: [u8]) fails { tls13.Alert } requires msg.len >= 4 {
+    let r: Rd = rd_over(msg, 4)
+    let types: Rd = rd_vec(mut r, msg, 1)?
+    if rd_left(types) == 0 { fail alert(tls13.DECODE_ERROR) }
+    let algs: Rd = rd_vec(mut r, msg, 2)?
+    if rd_left(algs) % 2 != 0 { fail alert(tls13.DECODE_ERROR) }
+    let _ = rd_vec(mut r, msg, 2)?
+    rd_done(r)?
+    h.cert_requested = true
+    h.transcript.update(msg)
+}
+
+/// ServerHelloDone: the client's key exchange leaves, and its Finished waits for the change of
+/// keys.
+priv fn Client.hello_done(mut h: Client, msg: [u8]) fails { tls13.Alert } requires msg.len >= 4 {
+    if msg.len != 4 { fail alert(tls13.DECODE_ERROR) }
+    h.transcript.update(msg)
+    let at: u64 = h.out.len()
+    if h.cert_requested { h.out.push_bytes([HS_CERTIFICATE, 0, 0, 3, 0, 0, 0]) }
+    let body: u64 = open_message(mut h.out, HS_CLIENT_KEY_EXCHANGE)
+    let point: u64 = open_len(mut h.out, 1)
+    h.out.push_bytes(h.share.view_of())
+    close_len(mut h.out, point, 1)
+    close_len(mut h.out, body, 3)
+    h.transcript.update(h.out.view_of()[at..h.out.len()])
+
+    let hash: tls.HashAlg = h.like.hash()
+    let n: u64 = hash.len()
+    let pre: [u8; 48] = h.pre
+    let randoms: [u8; 64] = h.randoms
+    let master: [u8; 48] = [0; 48]
+    let digest: [u8; 48] = [0; 48]
+    h.transcript.hash(mut digest)
+    if h.extended {
+        master_secret_extended(hash, pre[0..h.pre_len], digest[0..n], mut master)
+    } else {
+        master_secret(hash, pre[0..h.pre_len], randoms, mut master)
+    }
+    zero(mut pre)
+    zero(mut h.pre)
+    h.keys = key_block(h.like, master, randoms)
+    h.has_keys = true
+    let data: [u8; 12] = [0; 12]
+    finished_data(hash, master, false, digest[0..n], mut data)
+    h.fin.push_bytes([HS_FINISHED, 0, 0, VERIFY_LEN.to_u8()])
+    h.fin.push_bytes(data)
+    h.transcript.update(h.fin.view_of())
+    h.master = master
+    zero(mut master)
+    h.state = ClientState.CipherChange
+}
+
+priv fn Client.server_finished(mut h: Client, msg: [u8]) fails { tls13.Alert } requires msg.len >= 4 {
+    if msg.len != 4 + VERIFY_LEN { fail alert(tls13.DECODE_ERROR) }
+    let hash: tls.HashAlg = h.like.hash()
+    let master: [u8; 48] = h.master
+    let digest: [u8; 48] = [0; 48]
+    h.transcript.hash(mut digest)
+    let want: [u8; 12] = [0; 12]
+    finished_data(hash, master, true, digest[0..hash.len()], mut want)
+    zero(mut master)
+    let same: bool = std.crypto.ct_eq(want, msg[4..msg.len])
+    zero(mut want)
+    if !same { fail alert(tls13.DECRYPT_ERROR) }
+    zero(mut h.master)
+    h.state = ClientState.Complete
+}
+
+/// The server's change_cipher_spec arrived: its Finished comes under its keys. Anywhere but
+/// after this side's own Finished it is `unexpected_message`.
+pub fn Client.cipher_change(mut h: Client) fails { tls13.Alert } {
+    if h.state != ClientState.CipherChange || h.inbox.len() > 0 {
+        let failed: bool = h.state == ClientState.Failed
+        h.wipe()
+        h.state = ClientState.Failed
+        fail alert(if failed { tls13.INTERNAL_ERROR } else { tls13.UNEXPECTED_MESSAGE })
+    }
+    h.state = ClientState.Finished
+}
+
+/// Appends to `out` the handshake bytes to send in the clear, and forgets them: the
+/// ClientKeyExchange, after an empty Certificate when the server asked for one.
+pub fn Client.take(mut h: Client, mut out: std.bytes.Bytes) {
+    out.push_bytes(h.out.view_of())
+    h.out.clear()
+}
+
+/// Appends to `out` the client's Finished, and forgets it: the first message under the
+/// client's keys, sent after what `take` gives and a change_cipher_spec. Empty until it is due.
+pub fn Client.take_finished(mut h: Client, mut out: std.bytes.Bytes) {
+    out.push_bytes(h.fin.view_of())
+    h.fin.clear()
+}
+
+/// The record keys, from ServerHelloDone until `wipe`.
+pub fn Client.keys(h: Client) -> Option<Keys> { if h.has_keys { .Some(h.keys) } else { .None } }
+
+/// Whether the server's Finished verified.
+pub fn Client.is_complete(h: Client) -> bool { h.state == ClientState.Complete }
+
+/// The negotiated ALPN protocol, empty when none was.
+pub fn Client.alpn(h: Client) -> [u8] from { h } { h.offer[h.alpn_at..h.alpn_at + h.alpn_len] }
+
+/// The code of the negotiated suite (`tls13.OLDER_SUITES`).
+pub fn Client.suite(h: Client) -> u16 { h.code }
+
+/// Zeroes every secret the engine holds.
+pub fn Client.wipe(mut h: Client) {
+    zero(mut h.seed)
+    zero(mut h.pre)
+    zero(mut h.master)
+    keys_wipe(mut h.keys)
+    h.has_keys = false
+    h.inbox.zeroize()
+}
