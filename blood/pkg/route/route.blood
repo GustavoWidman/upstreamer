@@ -1,0 +1,301 @@
+namespace route
+
+/// What routing reads besides the plan and the exchange, owned by a core. The core sets the
+/// clocks once per turn of its loop; the rest is scratch space that grows to what the plan needs.
+pub struct Effects {
+    /// Unix seconds.
+    now_s: i64,
+    /// Monotonic nanoseconds.
+    now_ns: u64,
+    priv search: regex.Scratch,
+    /// One at most, made by the first search for groups and grown by later ones.
+    priv groups: Vec<regex.PikeWork>,
+    /// The values of one `set` step, before any var is written.
+    priv values: Vec<msg.Span>,
+}
+
+pub fn Effects.new() -> Effects {
+    Effects { now_s: 0, now_ns: 0, search: regex.Scratch.new(), groups: [], values: [] }
+}
+
+/// Blocks inside blocks that a step can lie in, the site's own block not counted.
+pub const MAX_NESTING: u64 = 12
+
+/// The place of a step that ends routing, by index. It holds for the plan that gave it.
+@derive(Copy, Eq)
+pub struct StepRef {
+    site: u16,
+    /// Index into `SitePlan.errors`; `plan.NONE` for a step of the main routes.
+    error: u16,
+    /// Blocks entered below the first one.
+    depth: u16,
+    /// The step taken in each block, `depth + 1` of them.
+    path: [u16; 13],
+}
+
+/// What answers the request, with every template expanded into the exchange's arena.
+@derive(Copy, Eq)
+pub enum Outcome {
+    /// `step_at` gives the step.
+    Proxy { step: StepRef },
+    Files { step: StepRef, root: msg.Span },
+    Respond { status: u16, body: msg.Span },
+    Redirect { status: u16, to: msg.Span },
+    Error(u16),
+    Metrics,
+}
+
+/// Runs the routes of a site. `Error(404)` when they end without an answer.
+///
+/// `probe` answers whether the root, then the path below it, name an existing file. Its effect
+/// is the caller's, so routing needs no service. The other effect outside the exchange is a
+/// `limit` step's: it takes a token from tables all cores share.
+pub fn run(p: plan.Plan, site: u16, mut x: exchange.Exchange, mut fx: Effects, limits: limit.Tables, probe: |[u8], [u8]| -> bool) -> Outcome {
+    let at = StepRef { site, error: plan.NONE, depth: 0, path: [0; 13] }
+    run_block(p, p.sites[site.to_u64()].routes, mut x, mut fx, limits, at, probe) ?? Outcome.Error(404)
+}
+
+/// Runs the first error route that takes `x.error`. The header edits that the main routes left
+/// pending are dropped, since they describe the answer those routes meant to give; the vars are
+/// kept. `.None` when no error route takes the status, or the one that does ends without an
+/// answer: the response is then the bare status.
+pub fn run_error(p: plan.Plan, site: u16, mut x: exchange.Exchange, mut fx: Effects, limits: limit.Tables, probe: |[u8], [u8]| -> bool) -> Option<Outcome> {
+    let .Some(status) = x.error else { return .None }
+    x.pending.ops.clear()
+    let errors: view Vec<plan.ErrorRoute> = p.sites[site.to_u64()].errors
+    for i in 0..errors.len() {
+        if errors[i].statuses.len() > 0 && !errors[i].statuses.contains(status) { continue }
+        let at = StepRef { site, error: i.to_u16(), depth: 0, path: [0; 13] }
+        return run_block(p, errors[i].routes, mut x, mut fx, limits, at, probe)
+    }
+    .None
+}
+
+/// The step an outcome names; `.None` when the plan has no such step. The caller takes the
+/// proxy or files step out of it by a match, which borrows from the plan:
+///
+///     if step.action is .Answer { terminal: .Proxy(proxy), .. } { .. }
+pub fn step_at(p: plan.Plan, at: StepRef) -> Option<view plan.Step> from { p } {
+    let site = at.site.to_u64()
+    if site >= p.sites.len() { return .None }
+    if at.error == plan.NONE { return step_in(p.sites[site].routes.steps, at, 0) }
+    let error = at.error.to_u64()
+    if error >= p.sites[site].errors.len() { return .None }
+    step_in(p.sites[site].errors[error].routes.steps, at, 0)
+}
+
+fn step_in(steps: [plan.Step], at: StepRef, depth: u64) -> Option<view plan.Step> from { steps } {
+    let i = at.path[depth].to_u64()
+    if i >= steps.len() { return .None }
+    if depth == at.depth.to_u64() { return .Some(steps[i]) }
+    match steps[i].action {
+        .Block(inner) => step_in(inner.steps, at, depth + 1),
+        _ => .None,
+    }
+}
+
+/// `.None`: the block ended without an answer.
+fn run_block(p: plan.Plan, block: plan.Block, mut x: exchange.Exchange, mut fx: Effects, limits: limit.Tables, at: StepRef, probe: |[u8], [u8]| -> bool) -> Option<Outcome> {
+    let here = at
+    for i in 0..block.steps.len() {
+        let step: view plan.Step = block.steps[i]
+        x.captures.clear()
+        if step.when is .Some(cond) {
+            if !holds(p, cond, mut x, mut fx, probe) { continue }
+        }
+        here.path[here.depth.to_u64()] = i.to_u16()
+        let answer: Option<Outcome> = match step.action {
+            .Answer { terminal, route } => {
+                if route != plan.NONE { x.route = route }
+                return .Some(answer(terminal, mut x, here))
+            },
+            .Block(inner) => {
+                if here.depth.to_u64() == MAX_NESTING { return .Some(.Error(500)) }
+                let below = here
+                below.depth = below.depth + 1
+                run_block(p, inner, mut x, mut fx, limits, below, probe)
+            },
+            _ => transform(step.action, mut x, mut fx, limits, probe),
+        }
+        if answer is .Some(_) { return answer }
+        if block.kind is .First { break }
+    }
+    .None
+}
+
+fn answer(t: plan.Terminal, mut x: exchange.Exchange, step: StepRef) -> Outcome {
+    match t {
+        .Proxy(_) => .Proxy { step },
+        .Files(f) => .Files { step, root: expand(f.root, mut x) },
+        .Respond { status, body } => .Respond { status: status ?? x.error ?? 200, body: expand(body, mut x) },
+        .Redirect { status, to } => .Redirect { status, to: expand(to, mut x) },
+        .Error(status) => .Error(status),
+        .Metrics => .Metrics,
+    }
+}
+
+/// The steps that do not end routing by themselves.
+fn transform(action: plan.Action, mut x: exchange.Exchange, mut fx: Effects, limits: limit.Tables, probe: |[u8], [u8]| -> bool) -> Option<Outcome> {
+    match action {
+        .Set(assigns) => {
+            fx.values.clear()
+            for a in assigns { fx.values.push(expand(a.value, mut x)) }
+            for i in 0..assigns.len() { x.vars[assigns[i].var.to_u64()] = .Some(fx.values[i]) }
+        },
+        .Rewrite(t) => {
+            let uri = expand_uri(t, mut x)
+            let text = uri.text.get(x.arena)
+            let ok = match uri.query {
+                .Some(mark) => rewrite(mut x.req, text[0..mark], .Some(text[mark + 1..text.len()])),
+                .None => rewrite(mut x.req, text, .None),
+            }
+            if !ok { return .Some(.Error(400)) }
+        },
+        .StripPrefix(prefix) => { let _ = x.req.strip_prefix(prefix) },
+        .TryFiles(files) => {
+            if first_file(files, mut x, probe) is .Some(found) {
+                if !rewrite(mut x.req, found.get(x.arena), .None) { return .Some(.Error(400)) }
+            }
+        },
+        .ResponseHeaders(ops) => {
+            for op in ops {
+                let name = exchange.push_text(mut x.arena, op.name.lower)
+                let value: Option<msg.Span> = match op.value {
+                    .Some(t) => .Some(expand_field(t, mut x)),
+                    .None => .None,
+                }
+                x.pending.ops.push(exchange.PendingOp { name, tag: op.name.tag, value })
+            }
+        },
+        .RequestHeaders(ops) => request_headers(ops, mut x),
+        .Encode(set) => { x.pending.encode = set },
+        .Limit(l) => {
+            if key_hash(l.key, mut x, limits.seed(l)) is .Some(hash) {
+                if limits.admit(l, hash, fx.now_ns) is .Some(retry_after) {
+                    x.refused = .Some(exchange.Refused { by: .Limit, retry_after })
+                    x.route = l.route
+                    return .Some(.Error(429))
+                }
+            }
+        },
+        // `run_block` takes these.
+        .Block(_) | .Answer { .. } => (),
+    }
+    .None
+}
+
+fn rewrite(mut req: msg.RequestHead, path: [u8], query: Option<[u8]>) -> bool {
+    try {
+        req.rewrite_parts(path, query)?
+        true
+    } catch { msg.BadPath { .. } => false }
+}
+
+/// Applies header edits to the request, in order: a `requestHeaders` step's, or those of a proxy
+/// step before its head is written.
+pub fn request_headers(ops: Vec<plan.HeaderOp>, mut x: exchange.Exchange) {
+    for op in ops {
+        match op.value {
+            .Some(t) => {
+                let s = expand_field(t, mut x)
+                x.req.fields.set(op.name, s.get(x.arena))
+            },
+            .None => x.req.fields.remove(op.name),
+        }
+    }
+}
+
+// Matchers.
+
+/// Stops at the first test that decides. The compiler puts the cheapest tests first.
+fn holds(p: plan.Plan, c: plan.Cond, mut x: exchange.Exchange, mut fx: Effects, probe: |[u8], [u8]| -> bool) -> bool {
+    match c {
+        .All(list) => {
+            for i in 0..list.len() { if !holds(p, list[i], mut x, mut fx, probe) { return false } }
+            true
+        },
+        .Any(list) => {
+            for i in 0..list.len() { if holds(p, list[i], mut x, mut fx, probe) { return true } }
+            false
+        },
+        .None(list) => {
+            for i in 0..list.len() { if holds(p, list[i], mut x, mut fx, probe) { return false } }
+            true
+        },
+        .Test(t) => passes(p, t, mut x, mut fx, probe),
+    }
+}
+
+fn passes(p: plan.Plan, t: plan.Test, mut x: exchange.Exchange, mut fx: Effects, probe: |[u8], [u8]| -> bool) -> bool {
+    match t {
+        .Path(patterns) => patterns.matches(x.req.path()),
+        .PathRegex { regex, captures } => {
+            if !captures { return is_match(p, regex, x.req.path(), mut fx) }
+            let s = exchange.push_text(mut x.arena, x.req.path())
+            capture(p, regex, s, mut x, mut fx)
+        },
+        .Method(set) => set.contains(x.req.method, x.req.method_bytes()),
+        .Header { name, globs } => {
+            let .Some(v) = joined(mut x, name) else { return false }
+            for g in globs { if g.matches(v, false) { return true } }
+            false
+        },
+        .HeaderRegex { name, regex } => {
+            let .Some(v) = joined(mut x, name) else { return false }
+            is_match(p, regex, v, mut fx)
+        },
+        .Query { key, values } => {
+            let .Some(q) = x.req.query() else { return false }
+            let at: u64 = 0
+            while next_query_value(q, key, mut at) is .Some(v) {
+                for want in values { if decoded_eq(v, want) { return true } }
+            }
+            false
+        },
+        .ValueIn { value, set } => {
+            let s = expand(value, mut x)
+            let v = x.text(s)
+            for want in set { if std.bytes.eq(v, want) { return true } }
+            false
+        },
+        .ValueRegex { value, regex, captures } => {
+            let s = expand(value, mut x)
+            if captures { capture(p, regex, s, mut x, mut fx) } else { is_match(p, regex, x.text(s), mut fx) }
+        },
+        .File(files) => first_file(files, mut x, probe) is .Some(_),
+        .After(t) => fx.now_s >= t,
+    }
+}
+
+fn is_match(p: plan.Plan, id: u16, d: [u8], mut fx: Effects) -> bool {
+    p.regexes[id.to_u64()].is_match_bytes_at_scratch(d, 0, mut fx.search)
+}
+
+/// Searches the arena's text at `s` and, on a match, records the groups as spans of the arena.
+fn capture(p: plan.Plan, id: u16, s: msg.Span, mut x: exchange.Exchange, mut fx: Effects) -> bool {
+    let d = s.get(x.arena)
+    // The matcher's tables turn most requests away and find the start; the slower engine then
+    // runs from there.
+    let .Some(m) = p.regexes[id.to_u64()].find_bytes_at_scratch(d, 0, mut fx.search) else { return false }
+    let .Some(engine) = p.groups[id.to_u64()] else { return false }
+    if fx.groups.len() == 0 { fx.groups.push(engine.work()) }
+    let .Some(found) = regex.captures_bytes(engine, mut fx.groups[0], d, m.lo) else { return false }
+    x.captures.clear()
+    for i in 0..std.num.min(found.len(), plan.MAX_CAPTURE.to_u64() + 1) {
+        x.captures.push(match found.get(i) {
+            .Some(g) => .Some(msg.Span { start: s.start + g.lo.to_u32(), end: s.start + g.hi.to_u32() }),
+            .None => .None,
+        })
+    }
+    true
+}
+
+/// The first of the paths that names a file under the root, as text of the arena.
+fn first_file(files: plan.FileProbe, mut x: exchange.Exchange, probe: |[u8], [u8]| -> bool) -> Option<msg.Span> {
+    let root = expand(files.root, mut x)
+    for t in files.paths {
+        let path = expand(t, mut x)
+        if probe(x.text(root), x.text(path)) { return .Some(path) }
+    }
+    .None
+}
