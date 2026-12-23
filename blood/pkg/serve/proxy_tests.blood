@@ -281,6 +281,25 @@ test "a connection its origin closes with the response does not stay in the pool
     }
 }
 
+test "a client of HTTP/1.0 gets nothing of a response that begins with broken chunks" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'proxy':'${url(o)}'}]")?
+        for (body, whole) in [("5\r\nhello\r\n0\r\n\r\n", true), ("5\r\nhello\r\nzz\r\n", false)] {
+            let c = w.client("GET / HTTP/1.0\r\nHost: a\r\n\r\n")
+            let up = w.accepted(o)
+            assert w.until(mut up, "\r\n\r\n")
+            w.send(mut up, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$body")
+            assert w.until_over(mut c)
+            assert if whole { c.text().ends_with("\r\n\r\nhello") } else { c.got.len() == 0 }
+            for p in [c.fd, up.fd] { sys.close(p) }
+            assert w.until_quiet()
+        }
+        sys.close(o)
+        w.end()
+    }
+}
+
 test "a body that a reset cuts off is not passed on as whole" {
     provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
         let o = origin()

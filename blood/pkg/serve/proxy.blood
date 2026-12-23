@@ -793,7 +793,9 @@ fn h1_response_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up, head: [u8])
                         j.sent += to - from
                     }
                     u.s.rx.consume(at)
-                    c.s.send2(out, "")
+                    // The client takes the end of the connection for the end of the body, so what
+                    // comes with a broken chunk is not passed on.
+                    if !bad { c.s.send2(out, "") }
                     r.spare_buf(move out)
                 },
             }
