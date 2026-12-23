@@ -1,0 +1,108 @@
+namespace route
+
+/// An expanded rewrite target.
+@derive(Copy, Eq)
+pub struct Uri {
+    text: msg.Span,
+    /// Where the `?` that starts the query lies in `text`. Only a `?` the template writes
+    /// itself, in a literal or with `{?query}` or `{uri}`, starts one. A `?` that request data
+    /// brings, such as a decoded `%3F` in `{path}`, is a byte of the path, so a client cannot
+    /// move the end of the path.
+    query: Option<u64>,
+}
+
+/// Expands `t` into the exchange's arena. A placeholder without a value (an unset var, an
+/// absent header or cookie) expands to nothing. The span is always fresh text.
+pub fn expand(t: plan.Template, mut x: exchange.Exchange) -> msg.Span { expand_uri(t, mut x).text }
+
+/// Expands a field value. A placeholder can carry decoded bytes that no field value may hold
+/// (`{path}`, `{query.k}`, `{re.N}`): each control byte but HTAB becomes a space (RFC 9110
+/// section 5.5), so request data can neither end the field nor make the head invalid.
+pub fn expand_field(t: plan.Template, mut x: exchange.Exchange) -> msg.Span {
+    let s = expand(t, mut x)
+    let d = x.arena.slice_mut(s.start.to_u64(), s.end.to_u64())
+    for i in 0..d.len() { if is_control(d[i]) { d[i] = ' ' } }
+    s
+}
+
+@inline
+fn is_control(b: u8) -> bool { (b < 32 && b != '\t') || b == 127 }
+
+pub fn expand_uri(t: plan.Template, mut x: exchange.Exchange) -> Uri {
+    let start = x.arena.len()
+    let query: Option<u64> = .None
+    for i in 0..t.parts.len() {
+        let at = x.arena.len()
+        let may_query = match t.parts[i] {
+            .Lit(lit) => {
+                x.arena.push_str(lit)
+                true
+            },
+            .Ph(ph) => {
+                push_placeholder(ph, mut x)
+                ph is .QuerySuffix | .Uri
+            },
+        }
+        if may_query && query is .None {
+            let end = x.arena.len()
+            let mark = std.bytes.find_byte(x.arena, at, end, '?')
+            if mark < end { query = .Some(mark - start) }
+        }
+    }
+    Uri { text: exchange.text_since(x.arena, start), query }
+}
+
+fn push_placeholder(ph: plan.Placeholder, mut x: exchange.Exchange) {
+    match ph {
+        .Host => x.arena.push_bytes(x.req.host()),
+        .RemoteHost => write_ip(x.client, mut x.arena),
+        .RemoteNet => write_net(x.client, mut x.arena),
+        .PeerHost => write_ip(x.conn.remote.ip(), mut x.arena),
+        .ForwardedFor => write_forwarded_for(x.req, x.conn, x.trusted_peer, mut x.arena),
+        .RemotePort => x.arena.push_u64(x.conn.remote.port().to_u64()),
+        .Scheme => x.arena.push_str(match x.conn.scheme { .Http => "http", .Https => "https" }),
+        .Method => x.arena.push_bytes(x.req.method_bytes()),
+        .Path => x.arena.push_bytes(x.req.path()),
+        .Query => { if x.req.query() is .Some(q) { x.arena.push_bytes(q) } },
+        .QuerySuffix => {
+            if x.req.query() is .Some(q) {
+                if q.len() > 0 {
+                    x.arena.push_byte('?')
+                    x.arena.push_bytes(q)
+                }
+            }
+        },
+        .Uri => x.req.write_upstream_target(mut x.arena),
+        .QueryArg(key) => {
+            if x.req.query() is .Some(q) {
+                let at: u64 = 0
+                if next_query_value(q, key, mut at) is .Some(v) { decode_into(v, mut x.arena) }
+            }
+        },
+        .Cookie(name) => { if cookie(x.req.fields, name) is .Some(v) { x.arena.push_bytes(v) } },
+        .Header(name) => push_joined(x.req.fields, name, mut x.arena),
+        .Var(id) => {
+            if x.vars[id.to_u64()] is .Some(s) { exchange.push_copy(mut x.arena, s) }
+        },
+        .Capture(n) => {
+            let n = n.to_u64()
+            if n < x.captures.len() {
+                if x.captures[n] is .Some(s) { exchange.push_copy(mut x.arena, s) }
+            }
+        },
+        .ErrStatus => { if x.error is .Some(code) { x.arena.push_u64(code.to_u64()) } },
+        .ErrText => { if x.error is .Some(code) { x.arena.push_str(msg.Status.text(code)) } },
+        .ErrRetryAfter => { if x.refused is .Some(r) { x.arena.push_u64(r.retry_after.to_u64()) } },
+    }
+}
+
+/// The values of the fields named `name`, joined with ", ".
+fn push_joined(f: msg.Fields, name: msg.HeaderName, mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    let first = true
+    while f.next_value(name, mut at) is .Some(v) {
+        if !first { out.push_str(", ") }
+        first = false
+        out.push_bytes(v)
+    }
+}

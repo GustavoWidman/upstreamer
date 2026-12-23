@@ -1,0 +1,116 @@
+namespace route
+
+/// Sets the client's address from the forwarded one when the peer is a trusted proxy. Called
+/// once for each request of a plan with `trustedProxies`, before anything reads the address.
+///
+/// Without a usable address (the header is absent, repeated where one is expected, or not an
+/// address) the peer stays the client: a value that cannot be read is not replaced by a guess.
+pub fn client_address(trust: plan.TrustPlan, mut x: exchange.Exchange) {
+    if !trust.trusts(x.conn.remote.ip()) { return }
+    x.trusted_peer = true
+    let client = match trust.header {
+        .CfConnectingIp => single(x.req.fields, "cf-connecting-ip"),
+        .XRealIp => single(x.req.fields, "x-real-ip"),
+        .XForwardedFor => rightmost_untrusted(trust, x.req.fields),
+    }
+    if client is .Some(ip) { x.client = ip }
+}
+
+/// The address in the only field with this lowercase name.
+fn single(f: msg.Fields, name: [u8]) -> Option<std.sys.IpAddr> {
+    let found: Option<msg.Span> = .None
+    for i in 0..f.table.len() {
+        let field = f.table[i]
+        if !field.live || !(field.tag is .Other) || !std.bytes.eq(field.name.get(f.buf), name) { continue }
+        if found is .Some(_) { return .None }
+        found = .Some(field.value)
+    }
+    match found {
+        .Some(v) => parse_client(v.get(f.buf)),
+        .None => .None,
+    }
+}
+
+/// The client of an X-Forwarded-For chain: the rightmost address that is not a trusted proxy.
+/// Each trusted hop appended the address it received from, so what lies left of the first
+/// untrusted address is only a claim. When every address is a trusted proxy, the chain started
+/// inside the trusted network and its leftmost address is the client. A value that is not an
+/// address hides everything to its left.
+fn rightmost_untrusted(trust: plan.TrustPlan, f: msg.Fields) -> Option<std.sys.IpAddr> {
+    let leftmost: Option<std.sys.IpAddr> = .None
+    let untrusted: Option<std.sys.IpAddr> = .None
+    let hidden = false
+    let line: u64 = 0
+    while f.next_known(.XForwardedFor, mut line) is .Some(v) {
+        let at: u64 = 0
+        while msg.next_element(v, mut at) is .Some(e) {
+            if e.len() == 0 { continue }
+            match parse_client(e) {
+                .Some(ip) => {
+                    if leftmost is .None { leftmost = .Some(ip) }
+                    if !trust.trusts(ip) {
+                        untrusted = .Some(ip)
+                        hidden = false
+                    }
+                },
+                .None => {
+                    untrusted = .None
+                    hidden = true
+                },
+            }
+        }
+    }
+    if hidden { return .None }
+    if untrusted is .Some(_) { untrusted } else { leftmost }
+}
+
+/// An address as a proxy writes it: `192.0.2.1`, `2001:db8::1`, and with a port `192.0.2.1:443`,
+/// `[2001:db8::1]:443` or `[2001:db8::1]`. A mapped address becomes its IPv4 address. Anything
+/// else (`unknown`, an obfuscated token, a zone, a list) is `.None`.
+pub fn parse_client(d: [u8]) -> Option<std.sys.IpAddr> {
+    let n = d.len()
+    if n == 0 { return .None }
+    if d[0] == '[' {
+        let close = std.bytes.find_byte(d, 0, n, ']')
+        if close == n { return .None }
+        if close + 1 < n && (d[close + 1] != ':' || !is_port(d[close + 2..n])) { return .None }
+        let a = std.sys.Ipv6Addr.parse_bytes(d[1..close]) ?? return .None
+        return .Some(canonical(.V6(a)))
+    }
+    let colon = std.bytes.find_byte(d, 0, n, ':')
+    if colon == n || std.bytes.find_byte(d, colon + 1, n, ':') == n {
+        if colon < n && !is_port(d[colon + 1..n]) { return .None }
+        let a = std.sys.Ipv4Addr.parse_bytes(d[0..colon]) ?? return .None
+        return .Some(.V4(a))
+    }
+    let a = std.sys.Ipv6Addr.parse_bytes(d) ?? return .None
+    .Some(canonical(.V6(a)))
+}
+
+/// Decimal digits up to 65535, leading zeros included.
+fn is_port(d: [u8]) -> bool {
+    if d.len() == 0 { return false }
+    let port: u64 = 0
+    for b in d {
+        if b < '0' || b > '9' { return false }
+        port = port * 10 + (b - '0').to_u64()
+        if port > 65535 { return false }
+    }
+    true
+}
+
+/// The X-Forwarded-For that a plan with trusted proxies sends upstream: from a trusted peer, the
+/// chain that peer sent and then the peer; the peer alone otherwise, so an untrusted peer cannot
+/// plant addresses. A trusted peer's chain is kept even when its client header named nothing
+/// usable, since the hops it lists are still the ones that peer vouches for.
+pub fn write_forwarded_for(req: msg.RequestHead, conn: exchange.ConnInfo, trusted_peer: bool, mut out: std.bytes.Bytes) {
+    if trusted_peer {
+        let at: u64 = 0
+        while req.fields.next_known(.XForwardedFor, mut at) is .Some(v) {
+            if msg.trim_ows(v).len() == 0 { continue }
+            out.push_bytes(v)
+            out.push_str(", ")
+        }
+    }
+    write_ip(canonical(conn.remote.ip()), mut out)
+}

@@ -1,0 +1,17 @@
+/// Routing: matchers, template expansion, the step interpreter, trusted proxies and request
+/// keys. Touches no file or socket: the caller of `route.run` answers whether a file exists.
+Package {
+    name: "route"
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "msg" }
+        Dep { name: "plan" }
+        Dep { name: "exchange" }
+        Dep { name: "limit" }
+        Dep { name: "regex", source: .Blood }
+    ]
+    test_deps: [
+        Dep { name: "config" }
+    ]
+}

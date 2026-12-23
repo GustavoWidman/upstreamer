@@ -1,0 +1,81 @@
+namespace route
+
+// Lookups in the query and in Cookie fields, over the raw bytes.
+
+/// The raw value of the next `key=value` pair of `query` whose decoded key is `key`. `at` starts
+/// at 0; one call gives one value.
+pub fn next_query_value(query: [u8], key: [u8], mut at: u64) -> Option<[u8]> from { query } {
+    while at < query.len() {
+        let end = std.bytes.find_byte(query, at, query.len(), '&')
+        let pair = query[at..end]
+        at = end + 1
+        if pair.len() == 0 { continue }
+        let eq = std.bytes.find_byte(pair, 0, pair.len(), '=')
+        if decoded_eq(pair[0..eq], key) {
+            return .Some(if eq < pair.len() { pair[eq + 1..pair.len()] } else { pair[eq..eq] })
+        }
+    }
+    .None
+}
+
+/// Whether the form-urlencoded `raw` decodes to `want`.
+pub fn decoded_eq(raw: [u8], want: [u8]) -> bool {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < raw.len() {
+        let b = next_decoded(raw, mut at)
+        if n >= want.len() || want[n] != b { return false }
+        n = n + 1
+    }
+    n == want.len()
+}
+
+/// Decodes the form-urlencoded `raw` into `out`. A malformed escape is kept as it is.
+pub fn decode_into(raw: [u8], mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < raw.len() { out.push_byte(next_decoded(raw, mut at)) }
+}
+
+@inline
+fn next_decoded(raw: [u8], mut at: u64) -> u8 {
+    let b = raw[at]
+    if b == '%' && raw.len() - at > 2 {
+        let hi = hex(raw[at + 1])
+        let lo = hex(raw[at + 2])
+        if hi < 16 && lo < 16 {
+            at = at + 3
+            return (hi << 4) | lo
+        }
+    }
+    at = at + 1
+    if b == '+' { ' ' } else { b }
+}
+
+/// The value of a hex digit; 255 for any other byte.
+@inline
+fn hex(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    let l = b | 32
+    if l >= 'a' && l <= 'f' { l - 'a' + 10 } else { 255 }
+}
+
+/// The value of the first cookie named `name` in the Cookie fields (`a=1; b=2`), without the
+/// double quotes a value may be wrapped in.
+pub fn cookie(f: msg.Fields, name: [u8]) -> Option<[u8]> from { f } {
+    let field: u64 = 0
+    while f.next_known(.Cookie, mut field) is .Some(line) {
+        let at: u64 = 0
+        while at < line.len() {
+            let end = std.bytes.find_byte(line, at, line.len(), ';')
+            let pair = line[at..end]
+            at = end + 1
+            let eq = std.bytes.find_byte(pair, 0, pair.len(), '=')
+            if eq == pair.len() || !std.bytes.eq(std.bytes.trim_ascii(pair[0..eq]), name) { continue }
+            let v = std.bytes.trim_ascii(pair[eq + 1..pair.len()])
+            let n = v.len()
+            if n >= 2 && v[0] == '"' && v[n - 1] == '"' { return .Some(v[1..n - 1]) }
+            return .Some(v)
+        }
+    }
+    .None
+}

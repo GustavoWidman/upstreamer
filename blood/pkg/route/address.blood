@@ -1,0 +1,68 @@
+namespace route
+
+/// The IPv4 address that an IPv4-mapped IPv6 address stands for; any other address as it is.
+@inline
+pub fn canonical(ip: std.sys.IpAddr) -> std.sys.IpAddr {
+    if ip is .V6(a) {
+        if a.hi == 0 && a.lo >> 32 == 0xffff { return .V4(std.sys.Ipv4Addr.from_bits((a.lo & 0xffff_ffff).to_u32())) }
+    }
+    ip
+}
+
+/// Writes an address in its standard text form (RFC 5952 for IPv6). `IpAddr.text` allocates for
+/// most IPv6 addresses; this does not.
+pub fn write_ip(ip: std.sys.IpAddr, mut out: std.bytes.Bytes) {
+    match ip {
+        .V4(a) => out.push_str(a.text()),
+        .V6(a) => {
+            if canonical(ip) is .V4(mapped) {
+                out.push_str("::ffff:")
+                out.push_str(mapped.text())
+            } else { write_v6(a, mut out) }
+        },
+    }
+}
+
+/// `{remote_net}`: an IPv4 address as it is, an IPv6 address with its low 64 bits cleared and
+/// `/64` after it. A mapped address is its IPv4 address.
+pub fn write_net(ip: std.sys.IpAddr, mut out: std.bytes.Bytes) {
+    match canonical(ip) {
+        .V4(a) => out.push_str(a.text()),
+        .V6(a) => {
+            write_v6(std.sys.Ipv6Addr { hi: a.hi, lo: 0 }, mut out)
+            out.push_str("/64")
+        },
+    }
+}
+
+fn group(a: std.sys.Ipv6Addr, i: u64) -> u64 {
+    let word = if i < 4 { a.hi } else { a.lo }
+    (word >> (48 - 16 * (i % 4))) & 0xffff
+}
+
+fn write_v6(a: std.sys.Ipv6Addr, mut out: std.bytes.Bytes) {
+    // The first of the longest runs of two or more zero groups is written `::`.
+    let run_at: u64 = 8
+    let run: u64 = 1
+    let zeros: u64 = 0
+    for i in 0..8 {
+        zeros = if group(a, i) == 0 { zeros + 1 } else { 0 }
+        if zeros > run {
+            run = zeros
+            run_at = i + 1 - zeros
+        }
+    }
+    let i: u64 = 0
+    while i < 8 {
+        if i == run_at {
+            out.push_str("::")
+            i = i + run
+            continue
+        }
+        if i > 0 && i != run_at + run { out.push_byte(':') }
+        let g = group(a, i)
+        let digits: u64 = if g > 0xfff { 4 } else if g > 0xff { 3 } else if g > 0xf { 2 } else { 1 }
+        out.push_hex(g, digits, .Lower)
+        i = i + 1
+    }
+}
