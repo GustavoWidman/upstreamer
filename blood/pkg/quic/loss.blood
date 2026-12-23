@@ -189,9 +189,25 @@ fn Conn.detect_lost(mut c: Conn, mut env: Env, now: u64, space: u64, due_to_ack:
     }
 }
 
+/// The smallest datagram worth making: the header and tag of a packet with a PATH_CHALLENGE and
+/// an acknowledgement in it.
+const MIN_DATAGRAM: u64 = 64
+
+/// How large the next datagram to the path's address may be, zero for none. An address that
+/// was not validated draws three times what came from it at most (RFC 9000 section 8). While
+/// the handshake runs a datagram may have to reach 1200 bytes, so room for less than a whole
+/// one is no room. After it a smaller datagram answers a peer that said little from its new
+/// address, and carries the challenge that validates it (RFC 9000 section 8.2.1).
+fn Conn.datagram_limit(c: Conn) -> u64 {
+    let room = c.path.budget()
+    if room >= c.path.mtu { return c.path.mtu }
+    if c.complete && room >= MIN_DATAGRAM { return room }
+    0
+}
+
 /// Whether the server may not send for want of bytes from an address it has not validated.
 fn Conn.amplification_blocked(c: Conn) -> bool {
-    c.path.budget() < c.path.mtu
+    c.datagram_limit() == 0
 }
 
 /// Sets the timer of loss detection (RFC 9002 appendix A.8).

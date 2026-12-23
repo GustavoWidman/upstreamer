@@ -30,6 +30,25 @@ test "a client behind a new port keeps what was learnt about the path" {
     assert s.server.conns[0].path.rtt.smoothed < 2 * rtt
 }
 
+test "a client that says little from a new address is answered there" {
+    let s = Sim.new(17, Net.clean())
+    assert s.connect()
+    s.start(1, 20000)
+    assert s.finish(5000 * MS)
+    s.run(500 * MS)
+    // A request shorter than a third of a datagram: the answer and the challenge fit what the
+    // new address may draw, and the client's reply to the challenge validates it.
+    s.caddr = Addr.v4(10, 0, 0, 9, 50124)
+    let before = s.bytes[1]
+    s.start(1, 20)
+    // The answer takes the way there and back and waits for no timer of either side.
+    assert s.finish(15 * MS)
+    s.run(50 * MS)
+    assert s.server.remote(s.sconn) == .Some(s.caddr)
+    assert s.server.conns[0].path.validated && !s.server.conns[0].has_prev
+    assert s.bytes[1] - before < 6000
+}
+
 test "an address that never answers does not keep the connection" {
     let s = Sim.new(15, Net.clean())
     assert s.connect()
