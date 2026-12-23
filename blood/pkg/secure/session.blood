@@ -515,7 +515,7 @@ priv fn Session.forget_application(mut s: Session) {
 /// Appends `d` to `tx` as records of type `ty`, protected once the direction has keys.
 priv fn Session.write(mut s: Session, ty: u8, d: [u8], mut tx: std.bytes.Bytes) {
     // §D.4: a client in compatibility mode sends change_cipher_spec before its second flight.
-    if !s.is_server && s.hello_out && !s.compat_out {
+    if ty == HANDSHAKE && !s.is_server && s.hello_out && !s.compat_out {
         tx.push_bytes(COMPAT_RECORD)
         s.compat_out = true
     }
