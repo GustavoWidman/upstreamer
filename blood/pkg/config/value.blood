@@ -44,3 +44,84 @@ pub struct Place {
     /// `rewrites/try_files`, `errors[0]/2`.
     step: Option<str>,
 }
+
+/// Containers nested deeper than this are refused in both formats, so every walk of a value tree
+/// has a bounded stack.
+priv const MAX_DEPTH: u64 = 127
+
+pub fn Node.is_null(n: Node) -> bool { n.value is .Null }
+
+/// The value under `key` of an object.
+pub fn Node.get(n: Node, key: str) -> Option<view Node> {
+    let .Object(entries) = n.value else { return .None }
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        if entries[i].key == key { return .Some(entries[i].node) }
+    }
+    .None
+}
+
+/// The text of a string value.
+pub fn Node.as_str(n: Node) -> Option<str> {
+    if n.value is .Str(s) { .Some(s.clone()) } else { .None }
+}
+
+/// The byte at `i`, or 0 past the end.
+priv fn byte_at(d: [u8], i: u64) -> u8 { if i < d.len() { d[i] } else { 0 } }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn narrow(n: u64) -> u32 { if n > 0xffff_ffff { 0xffff_ffff } else { n.to_u32() } }
+
+/// 1-based line and column of byte `at`.
+priv fn line_column(d: [u8], at: u64) -> (u32, u32) {
+    let end = std.num.min(at, d.len())
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..end {
+        if d[i] == '\n' {
+            line += 1
+            start = i + 1
+        }
+    }
+    (narrow(line), narrow(end - start + 1))
+}
+
+/// `key` as a reference token of a JSON pointer.
+priv fn push_token(mut out: std.bytes.Bytes, key: str) {
+    out.push_byte('/')
+    for i in 0..key.len() {
+        match key.byte(i) {
+            '~' => out.push_str("~0"),
+            '/' => out.push_str("~1"),
+            b => out.push_byte(b),
+        }
+    }
+}
+
+/// A finished text. Every buffer here is filled from valid UTF-8.
+priv fn text_of(move out: std.bytes.Bytes) -> str { out.into_str_lossy() }
+
+/// Why `d` is not UTF-8, in the words of Rust's `Utf8Error`.
+priv fn utf8_error(d: [u8]) -> Option<str> {
+    let at = try {
+        std.bytes.validate_utf8(d)?
+        return .None
+    } catch { std.Malformed { at } => at }
+    let first = byte_at(d, at)
+    let width: u64 = if first >= 0xc2 && first < 0xe0 { 2 }
+        else if first >= 0xe0 && first < 0xf0 { 3 }
+        else if first >= 0xf0 && first < 0xf5 { 4 }
+        else { 1 }
+    let bad: u64 = 1
+    while bad < width {
+        if at + bad >= d.len() { return .Some("not UTF-8: incomplete utf-8 byte sequence from index $at") }
+        let b = d[at + bad]
+        let low: u8 = if bad > 1 { 0x80 } else if first == 0xe0 { 0xa0 } else if first == 0xf0 { 0x90 } else { 0x80 }
+        let high: u8 = if bad > 1 { 0xbf } else if first == 0xed { 0x9f } else if first == 0xf4 { 0x8f } else { 0xbf }
+        if b < low || b > high { break }
+        bad += 1
+    }
+    .Some("not UTF-8: invalid utf-8 sequence of $bad bytes from index $at")
+}

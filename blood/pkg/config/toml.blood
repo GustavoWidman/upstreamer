@@ -1,0 +1,625 @@
+namespace config
+
+// A TOML 1.1 reader into the value tree JSON has:
+// - tables become objects with sorted keys, arrays arrays, strings, integers, floats and booleans
+//   themselves;
+// - an offset date-time becomes its RFC 3339 string (`after` reads unix seconds and RFC 3339
+//   alike);
+// - a local date, time or date-time is an error at its position: the schema has no value for a
+//   time without a zone. So is a float that is not finite.
+//
+// Tables live in one vector and name each other by index while the document is read, since a
+// header may reach into any table that came before it.
+
+priv struct Toml { at: u64, tables: Vec<Table> }
+
+priv struct Table {
+    /// The header's `[`, an inline table's `{`, or the key that opened the table.
+    at: u64,
+    /// Containers around the table, itself included.
+    depth: u64,
+    /// Opened by a longer header or a dotted key, not by a header or braces of its own.
+    implicit: bool,
+    /// Opened or extended by dotted keys, so no header may name it.
+    dotted: bool,
+    slots: Vec<Slot>,
+    /// Indices into `slots`, sorted by key.
+    order: Vec<u32>,
+}
+
+priv struct Slot { key: str, item: Item }
+
+priv enum Item { Value(Node), Table(u32), Tables(Vec<u32>) }
+
+priv struct Key { at: u64, text: str }
+
+priv fn toml_error(d: [u8], message: str, at: u64) -> Error {
+    let (line, column) = line_column(d, at)
+    Error { pointer: "", message: message.clone(), line: .Some(line), column: .Some(column) }
+}
+
+priv fn parse_toml(d: [u8]) -> Node fails { Error } {
+    if utf8_error(d) is .Some(message) { fail Error { pointer: "", message: message.clone(), line: .None, column: .None } }
+    let p = Toml { at: 0, tables: [] }
+    let root = p.open(0, 1, false, false)
+    let current = root
+    if d.len() >= 3 && d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf { p.at = 3 }
+    while true {
+        p.skip_trivia(d)?
+        if p.at >= d.len() { break }
+        if d[p.at] == '[' { current = p.header(d, root)? } else { p.pair(d, current, false)? }
+        p.end_line(d)?
+    }
+    p.finish(root)
+}
+
+priv fn Toml.open(mut p: Toml, at: u64, depth: u64, implicit: bool, dotted: bool) -> u32 {
+    let id = p.tables.len().to_u32()
+    p.tables.push(Table { at, depth, implicit, dotted, slots: [], order: [] })
+    id
+}
+
+/// Moves a table and all it holds out of the reader.
+priv fn Toml.finish(mut p: Toml, id: u32) -> Node {
+    let gone = Table { at: 0, depth: 0, implicit: false, dotted: false, slots: [], order: [] }
+    let table = std.mem.replace(mut p.tables[id.to_u64()], move gone)
+    let Table { at, slots, .. } = move table
+    let entries: Vec<Entry> = []
+    for slot in move slots {
+        let Slot { key, item } = move slot
+        let node = match move item {
+            .Value(node) => node,
+            .Table(child) => p.finish(child),
+            .Tables(children) => {
+                let items: Vec<Node> = []
+                for child in children { items.push(p.finish(child)) }
+                let first = if items.len() > 0 { items[0].at } else { 0 }
+                Node { at: first, end: 0, value: .Array(move items) }
+            },
+        }
+        entries.push(Entry { key: move key, key_end: 0, node: move node })
+    }
+    entries.sort_by({ (a: Entry, b: Entry) -> Ordering => a.key.cmp(b.key) })
+    Node { at, end: 0, value: .Object(move entries) }
+}
+
+/// Where `key` stands in the table's order, and its slot when the table has it.
+priv fn Table.find(t: Table, key: str) -> (u64, Option<u64>) {
+    let low: u64 = 0
+    let high = t.order.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        let slot = t.order[middle].to_u64()
+        match t.slots[slot].key.cmp(key) {
+            .Less => low = middle + 1,
+            .Greater => high = middle,
+            .Equal => return (middle, .Some(slot)),
+        }
+    }
+    (low, .None)
+}
+
+/// Puts `item` under a key the table lacks. `place` is from `Table.find`.
+priv fn Table.put(mut t: Table, place: u64, key: str, move item: Item) {
+    let slot = t.slots.len().to_u32()
+    t.slots.push(Slot { key: key.clone(), item: move item })
+    let _ = t.order.insert(place, slot) ?? ()
+}
+
+/// The table that `key` names in table `from`, for a longer header or a dotted key.
+priv fn Toml.descend(mut p: Toml, d: [u8], from: u32, key: Key, dotted: bool) -> u32 fails { Error } {
+    let (place, slot) = p.tables[from.to_u64()].find(key.text)
+    let .Some(slot) = slot else {
+        let depth = p.tables[from.to_u64()].depth + 1
+        if depth > MAX_DEPTH { fail toml_error(d, TOO_DEEP, key.at) }
+        let id = p.open(key.at, depth, true, dotted)
+        p.tables[from.to_u64()].put(place, key.text, .Table(id))
+        return id
+    }
+    let next: u32 = match p.tables[from.to_u64()].slots[slot].item {
+        .Table(id) => id,
+        .Tables(ids) => {
+            if dotted { fail toml_error(d, "duplicate key", key.at) }
+            ids[ids.len() - 1]
+        },
+        .Value(node) => fail toml_error(d, "cannot extend value of type ${type_name(node.value)} with a dotted key", key.at),
+    }
+    if dotted {
+        if !p.tables[next.to_u64()].implicit { fail toml_error(d, "duplicate key", key.at) }
+        p.tables[next.to_u64()].dotted = true
+    }
+    next
+}
+
+priv const TOO_DEEP: str = "cannot recurse further; max recursion depth met"
+
+priv fn type_name(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool(_) => "boolean",
+        .Int(_) | .Uint(_) => "integer",
+        .Float(_) => "float",
+        .Str(_) => "string",
+        .Array(_) => "array",
+        .Object(_) => "inline table",
+    }
+}
+
+/// `[a.b]` or `[[a.b]]`. The table it opens.
+priv fn Toml.header(mut p: Toml, d: [u8], root: u32) -> u32 fails { Error } {
+    let at = p.at
+    let array = byte_at(d, at + 1) == '['
+    p.at += if array { 2 } else { 1 }
+    let path = p.keys(d)?
+    if array {
+        if byte_at(d, p.at) != ']' { fail toml_error(d, "unclosed array table, expected `]]`", p.at) }
+        if byte_at(d, p.at + 1) != ']' { fail toml_error(d, "unclosed array table, expected `]`", p.at + 1) }
+        p.at += 2
+    } else {
+        if byte_at(d, p.at) != ']' { fail toml_error(d, "unclosed table, expected `]`", p.at) }
+        p.at += 1
+    }
+    let parent = root
+    let last = path.len() - 1
+    for i in 0..last { parent = p.descend(d, parent, path[i], false)? }
+    let depth = p.tables[parent.to_u64()].depth + if array { 2 } else { 1 }
+    if depth > MAX_DEPTH { fail toml_error(d, TOO_DEEP, path[last].at) }
+    let (place, slot) = p.tables[parent.to_u64()].find(path[last].text)
+    let .Some(slot) = slot else {
+        let id = p.open(at, depth, false, false)
+        let item: Item = if array { .Tables([id]) } else { .Table(id) }
+        p.tables[parent.to_u64()].put(place, path[last].text, move item)
+        return id
+    }
+    let existing: Option<u32> = if p.tables[parent.to_u64()].slots[slot].item is .Table(id) { .Some(id) } else { .None }
+    if array && p.tables[parent.to_u64()].slots[slot].item is .Tables(_) {
+        let id = p.open(at, depth, false, false)
+        let elements = std.mem.replace(mut p.tables[parent.to_u64()].slots[slot].item, .Table(id))
+        if move elements is .Tables(ids) {
+            ids.push(id)
+            p.tables[parent.to_u64()].slots[slot].item = .Tables(move ids)
+        }
+        return id
+    }
+    if existing is .Some(id) && !array {
+        let table = id.to_u64()
+        if p.tables[table].implicit && !p.tables[table].dotted {
+            p.tables[table].implicit = false
+            p.tables[table].at = at
+            return id
+        }
+    }
+    fail toml_error(d, "duplicate key", path[last].at)
+}
+
+/// `key = value` into table `into`. In an inline table, line ends and comments may stand around
+/// the `=`.
+priv fn Toml.pair(mut p: Toml, d: [u8], into: u32, inline: bool) fails { Error } {
+    let path = p.keys(d)?
+    if inline { p.skip_trivia(d)? }
+    if byte_at(d, p.at) != '=' {
+        let b = byte_at(d, p.at)
+        let ends = p.at >= d.len() || b == '\n' || b == '\r' || b == '#'
+        let glued = is_bare(byte_at(d, p.at - 1))
+        fail toml_error(d, if inline && p.at >= d.len() { "unclosed inline table, expected `}`" }
+            else if ends { "key with no value, expected `=`" }
+            else if glued { "invalid unquoted key, expected letters, numbers, `-`, `_`" }
+            else { "missing assignment between key-value pairs, expected `=`" }, p.at)
+    }
+    p.at += 1
+    if inline { p.skip_trivia(d)? }
+    let table = into
+    let last = path.len() - 1
+    for i in 0..last { table = p.descend(d, table, path[i], true)? }
+    let depth = p.tables[table.to_u64()].depth
+    let node = p.value(d, depth)?
+    let (place, slot) = p.tables[table.to_u64()].find(path[last].text)
+    if slot.is_some() { fail toml_error(d, "duplicate key", path[last].at) }
+    p.tables[table.to_u64()].put(place, path[last].text, .Value(move node))
+}
+
+/// One key or several joined by dots, and the blanks around them.
+priv fn Toml.keys(mut p: Toml, d: [u8]) -> Vec<Key> fails { Error } {
+    let path: Vec<Key> = []
+    while true {
+        p.skip_blanks(d)
+        let at = p.at
+        let b = byte_at(d, at)
+        let text = if b == '"' || b == '\'' {
+            if byte_at(d, at + 1) == b && byte_at(d, at + 2) == b {
+                fail toml_error(d, "invalid key, expected letters, numbers, `-`, `_`", at)
+            }
+            p.string(d)?
+        } else {
+            while is_bare(byte_at(d, p.at)) { p.at += 1 }
+            if p.at == at { fail toml_error(d, "invalid key, expected letters, numbers, `-`, `_`", at) }
+            std.text.from_utf8_lossy(d[at..p.at])
+        }
+        path.push(Key { at, text: move text })
+        p.skip_blanks(d)
+        if byte_at(d, p.at) != '.' { break }
+        p.at += 1
+    }
+    path
+}
+
+priv fn is_bare(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' || b == '_' }
+
+priv fn Toml.skip_blanks(mut p: Toml, d: [u8]) {
+    while byte_at(d, p.at) == ' ' || byte_at(d, p.at) == '\t' { p.at += 1 }
+}
+
+/// Blanks, line ends and comments.
+priv fn Toml.skip_trivia(mut p: Toml, d: [u8]) fails { Error } {
+    while true {
+        p.skip_blanks(d)
+        let b = byte_at(d, p.at)
+        if b == '#' { p.comment(d)? }
+        else if b == '\n' { p.at += 1 }
+        else if b == '\r' { p.carriage_return(d)? }
+        else { break }
+    }
+}
+
+priv fn Toml.carriage_return(mut p: Toml, d: [u8]) fails { Error } {
+    p.at += 1
+    if byte_at(d, p.at) != '\n' { fail toml_error(d, "carriage return must be followed by newline, expected newline", p.at) }
+    p.at += 1
+}
+
+/// A comment up to its line end.
+priv fn Toml.comment(mut p: Toml, d: [u8]) fails { Error } {
+    while p.at < d.len() && d[p.at] != '\n' && d[p.at] != '\r' {
+        if is_control(d[p.at]) { fail toml_error(d, "invalid comment, expected printable characters", p.at) }
+        p.at += 1
+    }
+}
+
+/// A byte no string or comment holds as it is. Line ends are the caller's to allow.
+priv fn is_control(b: u8) -> bool { b < 0x20 && b != '\t' || b == 0x7f }
+
+/// What may follow a header or a pair on its line.
+priv fn Toml.end_line(mut p: Toml, d: [u8]) fails { Error } {
+    p.skip_blanks(d)
+    if byte_at(d, p.at) == '#' { p.comment(d)? }
+    if p.at >= d.len() { return }
+    if d[p.at] == '\n' { p.at += 1 }
+    else if d[p.at] == '\r' { p.carriage_return(d)? }
+    else { fail toml_error(d, "unexpected key or value, expected newline, `#`", p.at) }
+}
+
+/// A value inside `depth` containers.
+priv fn Toml.value(mut p: Toml, d: [u8], depth: u64) -> Node fails { Error } {
+    let after = p.at
+    p.skip_blanks(d)
+    let at = p.at
+    let b = byte_at(d, at)
+    let value: Value = if b == '"' || b == '\'' {
+        .Str(p.string(d)?)
+    } else if b == '[' {
+        if depth >= MAX_DEPTH { fail toml_error(d, TOO_DEEP, at) }
+        .Array(p.array(d, depth + 1)?)
+    } else if b == '{' {
+        if depth >= MAX_DEPTH { fail toml_error(d, TOO_DEEP, at) }
+        return p.inline_table(d, depth + 1)?
+    } else {
+        p.scalar_end(d)
+        if p.at == at {
+            if at >= d.len() || b == '\n' || b == '\r' || b == '#' { fail toml_error(d, "missing value, expected value", after) }
+            fail toml_error(d, "string values must be quoted, expected literal string", at)
+        }
+        scalar(d, d[at..p.at], at)?
+    }
+    Node { at, end: 0, value: move value }
+}
+
+priv fn Toml.array(mut p: Toml, d: [u8], depth: u64) -> Vec<Node> fails { Error } {
+    p.at += 1
+    let items: Vec<Node> = []
+    while true {
+        p.skip_trivia(d)?
+        let b = byte_at(d, p.at)
+        if p.at >= d.len() { fail toml_error(d, "unclosed array, expected `]`", p.at) }
+        if b == ']' { break }
+        if b == ',' { fail toml_error(d, "extra comma in array, expected value", p.at) }
+        if b == '=' { fail toml_error(d, "unexpected `=` in array, expected value, `]`", p.at) }
+        items.push(p.value(d, depth)?)
+        p.skip_trivia(d)?
+        if p.at >= d.len() { fail toml_error(d, "unclosed array, expected `]`", p.at) }
+        if d[p.at] == ']' { break }
+        if d[p.at] != ',' { fail toml_error(d, "missing comma between array elements, expected `,`", p.at) }
+        p.at += 1
+    }
+    p.at += 1
+    items
+}
+
+priv fn Toml.inline_table(mut p: Toml, d: [u8], depth: u64) -> Node fails { Error } {
+    let id = p.open(p.at, depth, false, false)
+    p.at += 1
+    while true {
+        p.skip_trivia(d)?
+        if p.at >= d.len() { fail toml_error(d, "unclosed inline table, expected `}`", p.at) }
+        if d[p.at] == '}' { break }
+        if d[p.at] == ',' { fail toml_error(d, "extra comma in inline table, expected key", p.at) }
+        p.pair(d, id, true)?
+        p.skip_trivia(d)?
+        if p.at >= d.len() { fail toml_error(d, "unclosed inline table, expected `}`", p.at) }
+        if d[p.at] == '}' { break }
+        if d[p.at] != ',' { fail toml_error(d, "missing comma between key-value pairs, expected `,`", p.at) }
+        p.at += 1
+    }
+    p.at += 1
+    let node = p.finish(id)
+    p.tables.truncate(id.to_u64())
+    node
+}
+
+/// A string of any of the four kinds, from its opening quote.
+priv fn Toml.string(mut p: Toml, d: [u8]) -> str fails { Error } {
+    let quote = d[p.at]
+    let basic = quote == '"'
+    let long = byte_at(d, p.at + 1) == quote && byte_at(d, p.at + 2) == quote
+    p.at += if long { 3 } else { 1 }
+    if long {
+        if byte_at(d, p.at) == '\n' { p.at += 1 }
+        else if byte_at(d, p.at) == '\r' && byte_at(d, p.at + 1) == '\n' { p.at += 2 }
+    }
+    let kind = if long { if basic { "multi-line basic" } else { "multi-line literal" } } else if basic { "basic" } else { "literal" }
+    let out = std.bytes.Bytes.new()
+    while true {
+        let i = p.at
+        while i < d.len() && d[i] != quote && d[i] != '\\' && !is_control(d[i]) { i += 1 }
+        out.push_bytes(d[p.at..i])
+        p.at = i
+        let b = byte_at(d, i)
+        if i < d.len() && b == quote {
+            if !long {
+                p.at += 1
+                break
+            }
+            let run: u64 = 1
+            while run < 5 && byte_at(d, i + run) == quote { run += 1 }
+            p.at += run
+            // Up to two quotes may stand right before the closing three.
+            let kept = if run >= 3 { run - 3 } else { run }
+            for _ in 0..kept { out.push_byte(quote) }
+            if run >= 3 { break }
+        } else if b == '\\' {
+            p.at += 1
+            if basic { p.escape(d, long, mut out)? } else { out.push_byte(b) }
+        } else if long && b == '\n' {
+            out.push_byte(b)
+            p.at += 1
+        } else if long && b == '\r' {
+            p.carriage_return(d)?
+            out.push_str("\r\n")
+        } else if i >= d.len() || b == '\n' || b == '\r' {
+            fail toml_error(d, "invalid $kind string, expected `${if basic { "\"" } else { "'" }}`", i)
+        } else {
+            fail toml_error(d, "invalid $kind string, expected printable characters", i)
+        }
+    }
+    text_of(move out)
+}
+
+/// An escape of a basic string, from the byte after its backslash.
+priv fn Toml.escape(mut p: Toml, d: [u8], long: bool, mut out: std.bytes.Bytes) fails { Error } {
+    let at = p.at
+    let b = byte_at(d, at)
+    if long && (b == ' ' || b == '\t' || b == '\r' || b == '\n') {
+        p.skip_blanks(d)
+        if byte_at(d, p.at) != '\n' && byte_at(d, p.at) != '\r' {
+            fail toml_error(d, "invalid multi-line basic string, expected newline", p.at)
+        }
+        while true {
+            p.skip_blanks(d)
+            if byte_at(d, p.at) == '\n' { p.at += 1 }
+            else if byte_at(d, p.at) == '\r' { p.carriage_return(d)? }
+            else { break }
+        }
+        return
+    }
+    p.at += 1
+    let digits: u64 = match b {
+        'b' => { out.push_byte(0x08); 0 },
+        'e' => { out.push_byte(0x1b); 0 },
+        'f' => { out.push_byte(0x0c); 0 },
+        'n' => { out.push_byte('\n'); 0 },
+        'r' => { out.push_byte('\r'); 0 },
+        't' => { out.push_byte('\t'); 0 },
+        '\\' => { out.push_byte('\\'); 0 },
+        '"' => { out.push_byte('"'); 0 },
+        'x' => 2,
+        'u' => 4,
+        'U' => 8,
+        _ => fail toml_error(d, "missing escaped value, expected `b`, `e`, `f`, `n`, `r`, `\\`, `\"`, `x`, `u`, `U`", at),
+    }
+    if digits == 0 { return }
+    let start = p.at
+    while p.at - start < digits && std.num.digit_value(byte_at(d, p.at)) < 16 { p.at += 1 }
+    if p.at - start < digits { fail toml_error(d, "too few unicode value digits, expected unicode hexadecimal value", p.at) }
+    let code = hex_digits(d[start..p.at]) ?? 0xffff_ffff
+    if code > 0x10_ffff || code >= 0xd800 && code <= 0xdfff {
+        fail toml_error(d, "invalid value, expected unicode hexadecimal value", start)
+    }
+    let _ = out.push_scalar(code)
+}
+
+/// Moves past a number, a boolean or a date-time, whose date and time a space may part.
+priv fn Toml.scalar_end(mut p: Toml, d: [u8]) {
+    let start = p.at
+    while is_scalar(byte_at(d, p.at)) { p.at += 1 }
+    if p.at - start != 10 || d[start + 4] != '-' || d[start + 7] != '-' { return }
+    if byte_at(d, p.at) != ' ' || !is_digit(byte_at(d, p.at + 1)) { return }
+    p.at += 1
+    while is_scalar(byte_at(d, p.at)) { p.at += 1 }
+}
+
+priv fn is_scalar(b: u8) -> bool { is_bare(b) || b == '+' || b == '.' || b == ':' }
+
+/// The value of `s`, which stands at `at`.
+priv fn scalar(d: [u8], s: [u8], at: u64) -> Value fails { Error } {
+    if std.bytes.eq(s, b"true") { return .Bool(true) }
+    if std.bytes.eq(s, b"false") { return .Bool(false) }
+    let signed = s[0] == '+' || s[0] == '-'
+    let body = if signed { s[1..s.len()] } else { s }
+    if std.bytes.eq(body, b"inf") || std.bytes.eq(body, b"nan") { fail toml_error(d, "not a finite number", at) }
+    if body.len() == 0 || !is_digit(body[0]) {
+        let message = match s[0] {
+            't' | 'T' => "invalid boolean, expected `true`",
+            'f' | 'F' => "invalid boolean, expected `false`",
+            '+' | '-' | '.' | '_' => "invalid number",
+            _ => "string values must be quoted, expected literal string",
+        }
+        fail toml_error(d, message, at)
+    }
+    let digits: u64 = 0
+    while is_digit(byte_at(body, digits)) { digits += 1 }
+    if !signed && (byte_at(body, digits) == '-' || byte_at(body, digits) == ':') { return .Str(date_time(d, s, at)?) }
+    let radix: u8 = if body[0] != '0' { 10 } else {
+        match byte_at(body, 1) { 'x' => 16, 'o' => 8, 'b' => 2, _ => 10 }
+    }
+    let plain = std.bytes.Bytes.new()
+    if radix != 10 {
+        if signed { fail toml_error(d, "integers with a radix cannot be signed, expected nothing", at) }
+        if take_digits(body, 2, radix, mut plain) != body.len() { fail toml_error(d, "invalid integer number", at) }
+        let n: u64 = 0
+        for i in 0..plain.len() {
+            let digit = std.num.digit_value(plain.byte(i)).to_u64()
+            if n > (I64_MAX - digit) / radix.to_u64() { fail toml_error(d, "integer number overflowed", at) }
+            n = n * radix.to_u64() + digit
+        }
+        return .Int(n.to_i64())
+    }
+    if s[0] == '-' { plain.push_byte('-') }
+    let i = take_digits(body, 0, 10, mut plain)
+    if digits > 1 && body[0] == '0' || body[0] == '0' && byte_at(body, 1) == '_' {
+        fail toml_error(d, "unexpected leading zero, expected nothing", at + if signed { 1 } else { 0 })
+    }
+    if i == body.len() {
+        let from: u64 = if s[0] == '-' { 1 } else { 0 }
+        if decimal(plain.view_range(from, plain.len())) is .Some(n) {
+            if n <= I64_MAX { return .Int(if from == 1 { 0 - n.to_i64() } else { n.to_i64() }) }
+            if from == 1 && n == I64_MAX + 1 { return .Int(std.i64.MIN) }
+        }
+        fail toml_error(d, "integer number overflowed", at)
+    }
+    let fraction = byte_at(body, i) == '.'
+    if i > 0 && fraction {
+        plain.push_byte('.')
+        i = take_digits(body, i + 1, 10, mut plain)
+    }
+    if i > 0 && (byte_at(body, i) == 'e' || byte_at(body, i) == 'E') {
+        plain.push_byte('e')
+        i += 1
+        if byte_at(body, i) == '+' || byte_at(body, i) == '-' {
+            plain.push_byte(body[i])
+            i += 1
+        }
+        i = take_digits(body, i, 10, mut plain)
+    }
+    if i != body.len() { fail toml_error(d, "invalid number", at) }
+    let .Some(x) = finite(plain) else { fail toml_error(d, "floating-point number overflowed", at) }
+    .Float(x)
+}
+
+/// Appends the digits of `s` from `from`, single underscores between them left out. Where they
+/// end, or 0 when there is none or an underscore is not between two digits.
+priv fn take_digits(s: [u8], from: u64, radix: u8, mut out: std.bytes.Bytes) -> u64 {
+    let i = from
+    while std.num.digit_value(byte_at(s, i)) < radix {
+        out.push_byte(s[i])
+        i += 1
+        if byte_at(s, i) == '_' {
+            if std.num.digit_value(byte_at(s, i + 1)) >= radix { return 0 }
+            i += 1
+        }
+    }
+    if i == from { 0 } else { i }
+}
+
+/// The RFC 3339 text of an offset date-time.
+priv fn date_time(d: [u8], s: [u8], at: u64) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let dated = byte_at(s, 4) == '-'
+    if dated {
+        if !valid_date(s) { fail toml_error(d, "invalid date", at) }
+        out.push_bytes(s[0..10])
+        i = 10
+    } else if byte_at(s, 2) != ':' {
+        fail toml_error(d, "invalid datetime, expected `-` (YYYY-MM) or `:` (HH:MM)", at)
+    }
+    let zoned = false
+    if i < s.len() {
+        if dated {
+            if s[i] != 'T' && s[i] != 't' && s[i] != ' ' { fail toml_error(d, "invalid date-time, expected `T` between date and time", at) }
+            out.push_byte('T')
+            i += 1
+        }
+        let (hour, minute) = (two(s, i), two(s, i + 3))
+        if hour > 23 || byte_at(s, i + 2) != ':' || minute > 59 { fail toml_error(d, "invalid time", at) }
+        out.push_bytes(s[i..i + 5])
+        i += 5
+        if byte_at(s, i) == ':' {
+            if two(s, i + 1) > 60 { fail toml_error(d, "invalid time", at) }
+            out.push_bytes(s[i..i + 3])
+            i += 3
+            if byte_at(s, i) == '.' {
+                let from = i + 1
+                i = from
+                while is_digit(byte_at(s, i)) { i += 1 }
+                if i == from { fail toml_error(d, "invalid time, expected nanosecond", at) }
+                // Nanoseconds, without the zeros that end them.
+                let end = std.num.min(i, from + 9)
+                while end > from + 1 && s[end - 1] == '0' { end -= 1 }
+                out.push_byte('.')
+                out.push_bytes(s[from..end])
+            }
+        }
+        if dated && i < s.len() {
+            zoned = true
+            if s[i] == 'Z' || s[i] == 'z' {
+                out.push_byte('Z')
+                i += 1
+            } else {
+                let sign = s[i]
+                let (hour, minute) = (two(s, i + 1), two(s, i + 4))
+                if sign != '+' && sign != '-' || hour > 23 || byte_at(s, i + 3) != ':' || minute > 59 {
+                    fail toml_error(d, "invalid offset, expected `Z`, +OFFSET, -OFFSET", at)
+                }
+                out.push_byte(if hour + minute == 0 { '+' } else { sign })
+                out.push_bytes(s[i + 1..i + 6])
+                i += 6
+            }
+        }
+    }
+    if i != s.len() { fail toml_error(d, "invalid datetime", at) }
+    let text = text_of(move out)
+    if !zoned {
+        fail toml_error(d, "`$text` has no time zone; write an offset date-time such as 2026-12-01T00:00:00Z", at)
+    }
+    text
+}
+
+/// Two digits at `i`, or 255.
+priv fn two(s: [u8], i: u64) -> u8 {
+    let (a, b) = (byte_at(s, i), byte_at(s, i + 1))
+    if is_digit(a) && is_digit(b) { (a - '0') * 10 + (b - '0') } else { 255 }
+}
+
+/// Whether `s` starts with a date `YYYY-MM-DD` that exists.
+priv fn valid_date(s: [u8]) -> bool {
+    let (century, rest, month, day) = (two(s, 0), two(s, 2), two(s, 5), two(s, 8))
+    if century > 99 || rest > 99 || byte_at(s, 4) != '-' || byte_at(s, 7) != '-' { return false }
+    let year = century.to_u64() * 100 + rest.to_u64()
+    let leap = year % 4 == 0 && year % 100 != 0 || year % 400 == 0
+    let days: u8 = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if leap { 29 } else { 28 },
+        _ => 0,
+    }
+    day >= 1 && day <= days
+}

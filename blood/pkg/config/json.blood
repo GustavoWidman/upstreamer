@@ -1,0 +1,281 @@
+namespace config
+
+// A JSON reader (RFC 8259) that reports what serde_json reports, at the place it reports it.
+// serde_json counts a column as the bytes of the line read so far; `at` in an error is that
+// count's end.
+
+priv struct Json {
+    at: u64,
+    depth: u64,
+    /// Pointer of the value being read.
+    path: std.bytes.Bytes,
+}
+
+/// An error whose position is given as serde_json gives it: `read` bytes were consumed.
+priv fn json_error(d: [u8], pointer: str, message: str, read: u64) -> Error {
+    let (line, column) = line_column(d, read)
+    Error { pointer: pointer.clone(), message: message.clone(), line: .Some(line), column: .Some(column - 1) }
+}
+
+priv fn parse_json(d: [u8]) -> Node fails { Error } {
+    let p = Json { at: 0, depth: 0, path: std.bytes.Bytes.new() }
+    let root = p.value(d)?
+    p.at = skip_space(d, p.at)
+    if p.at < d.len() { fail p.peeked(d, "trailing characters") }
+    root
+}
+
+priv fn skip_space(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && (d[i] == ' ' || d[i] == '\n' || d[i] == '\t' || d[i] == '\r') { i += 1 }
+    i
+}
+
+/// An error at the last byte consumed.
+priv fn Json.error(p: Json, d: [u8], message: str) -> Error {
+    json_error(d, std.text.from_utf8_lossy(p.path), message, p.at)
+}
+
+/// An error at the byte that comes next.
+priv fn Json.peeked(p: Json, d: [u8], message: str) -> Error {
+    json_error(d, std.text.from_utf8_lossy(p.path), message, std.num.min(p.at + 1, d.len()))
+}
+
+priv fn Json.value(mut p: Json, d: [u8]) -> Node fails { Error } {
+    p.at = skip_space(d, p.at)
+    if p.at >= d.len() { fail p.peeked(d, "EOF while parsing a value") }
+    let at = p.at
+    let b = d[at]
+    let value: Value = if b == '"' {
+        p.at += 1
+        .Str(p.text(d)?)
+    } else if b == '{' || b == '[' {
+        p.depth += 1
+        if p.depth > MAX_DEPTH { fail p.peeked(d, "recursion limit exceeded") }
+        p.at += 1
+        let container: Value = if b == '{' { .Object(p.members(d)?) } else { .Array(p.elements(d)?) }
+        p.depth -= 1
+        container
+    } else if b == 'n' {
+        p.word(d, "null")?
+        .Null
+    } else if b == 't' {
+        p.word(d, "true")?
+        .Bool(true)
+    } else if b == 'f' {
+        p.word(d, "false")?
+        .Bool(false)
+    } else if b == '-' || is_digit(b) {
+        p.number(d)?
+    } else {
+        fail p.peeked(d, "expected value")
+    }
+    Node { at, end: p.at, value }
+}
+
+priv fn Json.word(mut p: Json, d: [u8], word: str) fails { Error } {
+    p.at += 1
+    for i in 1..word.len() {
+        if p.at >= d.len() { fail p.error(d, "EOF while parsing a value") }
+        p.at += 1
+        if d[p.at - 1] != word.byte(i) { fail p.error(d, "expected ident") }
+    }
+}
+
+priv fn Json.elements(mut p: Json, d: [u8]) -> Vec<Node> fails { Error } {
+    let items: Vec<Node> = []
+    while true {
+        p.at = skip_space(d, p.at)
+        if p.at >= d.len() { fail p.peeked(d, "EOF while parsing a list") }
+        if d[p.at] == ']' {
+            p.at += 1
+            break
+        }
+        if items.len() > 0 {
+            if d[p.at] != ',' { fail p.peeked(d, "expected `,` or `]`") }
+            p.at = skip_space(d, p.at + 1)
+            if p.at >= d.len() { fail p.peeked(d, "EOF while parsing a value") }
+            if d[p.at] == ']' { fail p.peeked(d, "trailing comma") }
+        }
+        let mark = p.path.len()
+        p.path.push_byte('/')
+        p.path.push_u64(items.len())
+        items.push(p.value(d)?)
+        p.path.truncate(mark)
+    }
+    items
+}
+
+priv fn Json.members(mut p: Json, d: [u8]) -> Vec<Entry> fails { Error } {
+    let entries: Vec<Entry> = []
+    while true {
+        p.at = skip_space(d, p.at)
+        if p.at >= d.len() { fail p.peeked(d, "EOF while parsing an object") }
+        if d[p.at] == '}' {
+            p.at += 1
+            break
+        }
+        if entries.len() > 0 {
+            if d[p.at] != ',' { fail p.peeked(d, "expected `,` or `}`") }
+            p.at = skip_space(d, p.at + 1)
+            if p.at >= d.len() { fail p.peeked(d, "EOF while parsing a value") }
+            if d[p.at] == '}' { fail p.peeked(d, "trailing comma") }
+        }
+        if d[p.at] != '"' { fail p.peeked(d, "key must be a string") }
+        p.at += 1
+        let key = p.text(d)?
+        let key_end = p.at
+        p.at = skip_space(d, p.at)
+        if p.at >= d.len() { fail p.peeked(d, "EOF while parsing an object") }
+        if d[p.at] != ':' { fail p.peeked(d, "expected `:`") }
+        p.at += 1
+        let mark = p.path.len()
+        push_token(mut p.path, key)
+        let node = p.value(d)?
+        p.path.truncate(mark)
+        entries.push(Entry { key, key_end, node })
+    }
+    entries
+}
+
+/// A string, from the byte after its opening quote.
+priv fn Json.text(mut p: Json, d: [u8]) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    while true {
+        let i = p.at
+        while i < d.len() && d[i] != '"' && d[i] != '\\' && d[i] >= 0x20 { i += 1 }
+        out.push_bytes(d[p.at..i])
+        p.at = i
+        if i >= d.len() { fail p.error(d, "EOF while parsing a string") }
+        p.at += 1
+        if d[i] == '"' { break }
+        if d[i] != '\\' { fail p.error(d, "control character (\\u0000-\\u001F) found while parsing a string") }
+        p.escape(d, mut out)?
+    }
+    let valid = try {
+        std.bytes.validate_utf8(out)?
+        out.len()
+    } catch { std.Malformed { at } => at }
+    let rest = out.len() - valid
+    if rest > 0 {
+        p.at -= std.num.min(rest, p.at)
+        fail p.error(d, "invalid unicode code point")
+    }
+    text_of(move out)
+}
+
+priv fn Json.escape(mut p: Json, d: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if p.at >= d.len() { fail p.error(d, "EOF while parsing a string") }
+    p.at += 1
+    match d[p.at - 1] {
+        '"' => out.push_byte('"'),
+        '\\' => out.push_byte('\\'),
+        '/' => out.push_byte('/'),
+        'b' => out.push_byte(0x08),
+        'f' => out.push_byte(0x0c),
+        'n' => out.push_byte('\n'),
+        'r' => out.push_byte('\r'),
+        't' => out.push_byte('\t'),
+        'u' => {
+            let high = p.hex4(d)?
+            if high < 0xd800 || high > 0xdfff {
+                let _ = out.push_scalar(high)
+                return
+            }
+            if high >= 0xdc00 { fail p.error(d, "lone leading surrogate in hex escape") }
+            for want in b"\\u" {
+                if p.at >= d.len() { fail p.error(d, "EOF while parsing a string") }
+                p.at += 1
+                if d[p.at - 1] != want { fail p.error(d, "unexpected end of hex escape") }
+            }
+            let low = p.hex4(d)?
+            if low < 0xdc00 || low > 0xdfff { fail p.error(d, "lone leading surrogate in hex escape") }
+            let _ = out.push_scalar(0x1_0000 + ((high - 0xd800) << 10) + (low - 0xdc00))
+        },
+        _ => fail p.error(d, "invalid escape"),
+    }
+}
+
+priv fn Json.hex4(mut p: Json, d: [u8]) -> u32 fails { Error } {
+    if d.len() - p.at < 4 {
+        p.at = d.len()
+        fail p.error(d, "EOF while parsing a string")
+    }
+    let n = hex_digits(d[p.at..p.at + 4])
+    p.at += 4
+    let .Some(n) = n else { fail p.error(d, "invalid escape") }
+    n
+}
+
+/// Up to eight hexadecimal digits.
+priv fn hex_digits(d: [u8]) -> Option<u32> {
+    let n: u32 = 0
+    for b in d {
+        let v = std.num.digit_value(b)
+        if v > 15 { return .None }
+        n = n << 4 | v.to_u32()
+    }
+    .Some(n)
+}
+
+priv fn Json.number(mut p: Json, d: [u8]) -> Value fails { Error } {
+    let start = p.at
+    let negative = d[start] == '-'
+    if negative { p.at += 1 }
+    if p.at >= d.len() { fail p.error(d, "EOF while parsing a value") }
+    let first = p.at
+    p.at += 1
+    if !is_digit(d[first]) { fail p.error(d, "invalid number") }
+    if d[first] == '0' {
+        if is_digit(byte_at(d, p.at)) { fail p.peeked(d, "invalid number") }
+    } else {
+        while is_digit(byte_at(d, p.at)) { p.at += 1 }
+    }
+    let integer = true
+    if byte_at(d, p.at) == '.' {
+        integer = false
+        p.at += 1
+        if p.at >= d.len() { fail p.peeked(d, "EOF while parsing a value") }
+        if !is_digit(d[p.at]) { fail p.peeked(d, "invalid number") }
+        while is_digit(byte_at(d, p.at)) { p.at += 1 }
+    }
+    if byte_at(d, p.at) == 'e' || byte_at(d, p.at) == 'E' {
+        integer = false
+        p.at += 1
+        if byte_at(d, p.at) == '+' || byte_at(d, p.at) == '-' { p.at += 1 }
+        if p.at >= d.len() { fail p.error(d, "EOF while parsing a value") }
+        p.at += 1
+        if !is_digit(d[p.at - 1]) { fail p.error(d, "invalid number") }
+        while is_digit(byte_at(d, p.at)) { p.at += 1 }
+    }
+    if integer {
+        if decimal(d[first..p.at]) is .Some(n) {
+            if !negative { return if n <= I64_MAX { .Int(n.to_i64()) } else { .Uint(n) } }
+            if n > 0 && n <= I64_MAX { return .Int(0 - n.to_i64()) }
+            if n == I64_MAX + 1 { return .Int(std.i64.MIN) }
+        }
+    }
+    let .Some(x) = finite(d[start..p.at]) else { fail p.error(d, "number out of range") }
+    .Float(x)
+}
+
+priv const I64_MAX: u64 = 0x7fff_ffff_ffff_ffff
+
+/// The number that decimal digits write. `None` without a digit, with another byte, or past `u64`.
+priv fn decimal(d: [u8]) -> Option<u64> {
+    if d.len() == 0 { return .None }
+    let n: u64 = 0
+    for b in d {
+        if !is_digit(b) { return .None }
+        let digit = (b - '0').to_u64()
+        if n > (std.u64.MAX - digit) / 10 { return .None }
+        n = n * 10 + digit
+    }
+    .Some(n)
+}
+
+/// A decimal float that is not too large for `f64`.
+priv fn finite(d: [u8]) -> Option<f64> {
+    let x = std.num.parse_f64_bytes(d) ?? return .None
+    if x > 1.7976931348623157e308 || x < -1.7976931348623157e308 { .None } else { .Some(x) }
+}
