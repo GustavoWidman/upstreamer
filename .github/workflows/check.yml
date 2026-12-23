@@ -93,6 +93,18 @@ jobs:
             system: aarch64-darwin
             builds: package
             checks: upstreamer
+          # The build for hosts on Epitaph's kernel: its tests run on the runner's Linux, where
+          # it serves with epoll, and vm epitaph boots the kernel it is for.
+          - name: epitaph x86_64
+            runner: ubuntu-24.04
+            system: x86_64-linux
+            builds: epitaph
+            checks: epitaph upstreamer-clippy-epitaph upstreamer-test-epitaph
+          - name: epitaph aarch64
+            runner: ubuntu-24.04-arm
+            system: aarch64-linux
+            builds: epitaph
+            checks: epitaph upstreamer-clippy-epitaph upstreamer-test-epitaph
           - name: vm acme
             runner: ubuntu-24.04
             system: x86_64-linux
@@ -135,6 +147,12 @@ jobs:
             builds: vm-bench-client
             kvm: true
             checks: vm-bench-client bench-harness
+          - name: vm epitaph
+            runner: ubuntu-24.04
+            system: x86_64-linux
+            builds: vm-epitaph
+            kvm: true
+            checks: vm-epitaph
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/nix

@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # Uploads a built upstreamer to the cache and pins it, so the cache's garbage collection
-# keeps it: upstreamer-<system> names the newest build, and three rotating revision pins
+# keeps it: upstreamer-<target> names the newest build, and three rotating revision pins
 # keep the builds before it for hosts that have not updated yet.
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
-  printf 'usage: %s <system> <store-path>\n' "$0" >&2
+  printf 'usage: %s <target> <store-path>\n' "$0" >&2
   exit 64
 fi
 
 case "$1" in
-  x86_64-linux|aarch64-linux|aarch64-darwin) ;;
-  *) printf 'unsupported system: %s\n' "$1" >&2; exit 64 ;;
+  x86_64-linux|aarch64-linux|aarch64-darwin|x86_64-epitaph|aarch64-epitaph) ;;
+  *) printf 'unsupported target: %s\n' "$1" >&2; exit 64 ;;
 esac
 
 : "${NIKS3_BIN:?missing niks3 binary}"
