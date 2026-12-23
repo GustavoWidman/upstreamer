@@ -83,6 +83,20 @@ test "the answer to a server name is empty" {
     assert client_end(hello.view_of(), named.view_of(), trust) == tls13.DECODE_ERROR
 }
 
+test "a client refuses a ServerHello that echoes its session id" {
+    let trust = fx_trust()
+    let hello: Vec<u8> = both_hello("example.test")
+    let h: [u8] = hello.view_of()
+    assert h[38] == 32
+    let flight = flight_for(h, fx_context(fx_p256_cert(), fx_p256_key()), false)
+    let echoed: Vec<u8> = rewritten(flight.view_of(), h[39..71], EXT_SERVER_NAME, "")
+    assert client_end(h, echoed.view_of(), trust) == tls13.ILLEGAL_PARAMETER
+    // A session id of the server's own offers a resumption that this client does not take up. The
+    // signature of the key exchange covers neither.
+    let own: Vec<u8> = rewritten(flight.view_of(), fx_seed(8), EXT_SERVER_NAME, "")
+    assert client_end(h, own.view_of(), trust) == 0
+}
+
 test "a client that offered TLS 1.3 refuses the mark of a downgrade" {
     let ctx = fx_context(fx_p256_cert(), fx_p256_key())
     let trust = fx_trust()
