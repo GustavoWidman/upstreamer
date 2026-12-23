@@ -83,6 +83,15 @@ pub fn Mailbox.post(b: Mailbox, move m: ToCore) needs { sys.Os } {
     if w is .Some(waker) { waker.wake() }
 }
 
+/// `post` of `Install` with `g`.
+pub fn Mailbox.install(b: Mailbox, move g: Generation) needs { sys.Os } { b.post(ToCore.Install(move g)) }
+
+/// `post` of `Drain`.
+pub fn Mailbox.drain(b: Mailbox, deadline_ns: u64) needs { sys.Os } { b.post(ToCore.Drain { deadline_ns }) }
+
+/// `post` of `Stop`.
+pub fn Mailbox.stop(b: Mailbox) needs { sys.Os } { b.post(ToCore.Stop) }
+
 /// Ends the mailbox once its core's thread has been joined, releasing what was never read.
 pub fn Mailbox.close(move b: Mailbox) {
     let Mailbox { inbox, waker } = move b
