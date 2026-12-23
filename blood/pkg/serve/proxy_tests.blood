@@ -136,6 +136,90 @@ test "a connection that its origin closes on the way to a waiting request is not
     }
 }
 
+/// Runs the core until an idle connection to the origin is in the pool.
+priv fn World.until_pooled(mut w: World) -> bool needs { sys.Os, std.sys.Clock } {
+    let until = patience()
+    while std.perf.now_ns() < until {
+        w.step()
+        for x in w.k.rt.ups.items { if x is .Some(u) { if u.phase is .Idle { return true } } }
+    }
+    false
+}
+
+/// Runs the first client's handler without a wait, so that nothing the poller has to say is known.
+priv fn World.run_unheard(mut w: World) needs { sys.Os } {
+    dispatch(mut w.k, token(KIND_CLIENT, w.k.rt.clients.gens[0], 0), READABLE)
+}
+
+/// Waits until every connection of the core has bytes to read.
+priv fn World.has_arrived(w: World) -> bool needs { sys.Os } {
+    let until = patience()
+    while std.perf.now_ns() < until {
+        let missing: u64 = 0
+        for x in w.k.rt.clients.items { if x is .Some(c) { if sys.is_reusable(c.s.fd) { missing += 1 } } }
+        for x in w.k.rt.ups.items { if x is .Some(u) { if sys.is_reusable(u.s.fd) { missing += 1 } } }
+        if missing == 0 { return true }
+    }
+    false
+}
+
+test "a pooled connection that closed since the last wait loses no request" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        for ask in [GET, "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhi"] {
+            let o = origin()
+            let w = World.new("", "[{'proxy':'${url(o)}'}]")?
+            let a = w.client(GET)
+            let up = w.accepted(o)
+            assert w.until(mut up, "\r\n\r\n")
+            w.send(mut up, ok("first"))
+            assert w.until(mut a, "first")
+            assert w.until_pooled()
+            up.close()
+            let _ = a.send(std.bytes.of_str(ask))
+            let until = patience()
+            while w.k.rt.jobs.live == 0 && std.perf.now_ns() < until { w.run_unheard() }
+            let second = w.accepted(o)
+            assert w.until(mut second, if ask == GET { "\r\n\r\n" } else { "hi" })
+            w.send(mut second, ok("second"))
+            assert w.until(mut a, "second")
+            assert !a.has("502")
+            a.close()
+            assert w.until_quiet()
+            second.close()
+            sys.close(o)
+            w.end()
+        }
+    }
+}
+
+test "a pooled connection with bytes nobody asked for is not used" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'proxy':'${url(o)}'}]")?
+        let a = w.client(GET)
+        let up = w.accepted(o)
+        assert w.until(mut up, "\r\n\r\n")
+        w.send(mut up, ok("first"))
+        assert w.until(mut a, "first")
+        assert w.until_pooled()
+        let _ = a.send(std.bytes.of_str(GET))
+        let _ = up.send(std.bytes.of_str(ok("stray")))
+        // The kernel lets bytes be read a moment before the poller reports them, so readiness alone
+        // does not show them: the connection is asked.
+        assert w.has_arrived()
+        let second = w.accepted(o)
+        assert second.fd >= 0
+        assert w.until(mut second, "\r\n\r\n")
+        w.send(mut second, ok("second"))
+        assert w.until(mut a, "second")
+        assert !a.has("stray")
+        for p in [a.fd, up.fd, second.fd] { sys.close(p) }
+        assert w.until_quiet()
+        sys.close(o)
+        w.end()
+    }
+}
+
 test "a listener that could not accept is tried again, and idle connections make room" {
     provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
         let o = origin()
