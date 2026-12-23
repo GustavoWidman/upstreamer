@@ -13,29 +13,119 @@ pub fn Format.of(path: str) -> Format {
 
 /// Reads a config file.
 pub fn parse(format: Format, d: [u8]) -> Config fails { Error } {
-    fail Error { pointer: "", message: "unsupported format", line: .None, column: .None }
+    let root = read(format, d)?
+    let r = Reader.new(format, d)
+    r.config(root)?
 }
 
 /// Reads a route fragment file, the target of an `include` step.
 pub fn parse_fragment(format: Format, d: [u8]) -> Fragment fails { Error } {
-    fail Error { pointer: "", message: "unsupported format", line: .None, column: .None }
+    let root = read(format, d)?
+    let r = Reader.new(format, d)
+    r.fragment(root)?
 }
 
 /// A TOML document as JSON text, a JSON document as TOML text. Only the syntax is converted. The
 /// error's message is complete: it names the position itself, and `line` and `column` are absent.
 pub fn convert(from: Format, d: [u8]) -> str fails { Error } {
-    fail Error { pointer: "", message: "unsupported format", line: .None, column: .None }
+    if utf8_error(d) is .Some(message) { fail error_text(message) }
+    let root = try { read(from, d)? } catch {
+        Error { message, line, column, .. } => {
+            let .Some(line) = line else { fail error_text(message) }
+            let column = column ?? 0
+            fail error_text(if from == .Toml { "$message (line $line, column $column)" } else { "$message at line $line column $column" })
+        },
+    }
+    match from {
+        .Toml => emit_json(root.value)?,
+        .Json => emit_toml(root.value)?,
+    }
+}
+
+priv fn read(format: Format, d: [u8]) -> Node fails { Error } {
+    match format { .Json => parse_json(d)?, .Toml => parse_toml(d)? }
 }
 
 /// The document of `d` alone, for locating diagnostics. `None` when it does not parse as `format`.
-pub fn document(format: Format, d: [u8]) -> Option<Document> { .None }
+pub fn document(format: Format, d: [u8]) -> Option<Document> {
+    let root = read(format, d) ?? return .None
+    let line_feeds = [i for i in 0..d.len() if d[i] == '\n']
+    .Some(Document { format, root, line_feeds })
+}
+
+/// The next reference token of `pointer` from `at`, unescaped, and where the one after it starts.
+priv fn next_token(pointer: str, mut at: u64) -> Option<str> {
+    if at >= pointer.len() { return .None }
+    let out = std.bytes.Bytes.new()
+    at += 1
+    while at < pointer.len() && pointer.byte(at) != '/' {
+        let b = pointer.byte(at)
+        let next = if at + 1 < pointer.len() { pointer.byte(at + 1) } else { 0 }
+        if b == '~' && (next == '0' || next == '1') {
+            out.push_byte(if next == '0' { '~' } else { '/' })
+            at += 1
+        } else { out.push_byte(b) }
+        at += 1
+    }
+    .Some(text_of(move out))
+}
+
+/// The child that a reference token names.
+priv fn Node.child(n: Node, token: str) -> Option<view Node> {
+    if n.value is .Array(items) {
+        let i = decimal(token) ?? return .None
+        return if i < items.len() { .Some(items[i]) } else { .None }
+    }
+    n.get(token)
+}
 
 /// Line and column, 1-based, of the value at `pointer` in a TOML document, or of its nearest
 /// ancestor that has a position. `None` for JSON, whose diagnostics name the pointer alone.
-pub fn Document.locate(doc: Document, pointer: str) -> Option<(u32, u32)> { .None }
+pub fn Document.locate(doc: Document, pointer: str) -> Option<(u32, u32)> {
+    if doc.format == .Json { return .None }
+    let node: view Node = doc.root
+    let at: u64 = 0
+    let found = false
+    while next_token(pointer, mut at) is .Some(token) {
+        let .Some(child) = node.child(token) else { break }
+        node = child
+        found = true
+    }
+    if !found { return .None }
+    let low: u64 = 0
+    let high = doc.line_feeds.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if doc.line_feeds[middle] < node.at { low = middle + 1 } else { high = middle }
+    }
+    let start = if low > 0 { doc.line_feeds[low - 1] + 1 } else { 0 }
+    .Some((narrow(low + 1), narrow(node.at - start + 1)))
+}
 
 /// The names a person gave the site and the steps that `pointer` leads through.
-pub fn Document.place(doc: Document, pointer: str) -> Place { Place { site: .None, step: .None } }
+pub fn Document.place(doc: Document, pointer: str) -> Place {
+    let site: Option<str> = .None
+    let step: Option<str> = .None
+    let node: view Node = doc.root
+    let under = ""
+    let depth: u64 = 0
+    let at: u64 = 0
+    while next_token(pointer, mut at) is .Some(token) {
+        let .Some(child) = node.child(token) else { break }
+        if node.value is .Array(_) {
+            let name: Option<str> = if child.get("name") is .Some(n) { n.as_str() } else { .None }
+            if under == "sites" && depth == 1 { site = .Some(name ?? "sites[$token]") }
+            else if under == "routes" || under == "firstOf" || under == "errors" {
+                let part = if under == "errors" { "errors[$token]" } else { name ?? token.clone() }
+                step = .Some(if step is .Some(before) { "$before/$part" } else { move part })
+            }
+        }
+        under = token
+        node = child
+        depth += 1
+    }
+    Place { site, step }
+}
 
 /// `Document.locate` in the document of `d`.
 pub fn locate(format: Format, d: [u8], pointer: str) -> Option<(u32, u32)> {

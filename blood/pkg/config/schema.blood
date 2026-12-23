@@ -1,0 +1,700 @@
+namespace config
+
+// One reader per schema type. A member that no type names, a repeated one, a value of another
+// type and a missing member are errors at their own pointer.
+
+priv fn wildcards(port: u16) -> Vec<std.sys.SocketAddr> {
+    [std.sys.SocketAddr.unspecified(port), std.sys.SocketAddr.unspecified_v6(port)]
+}
+
+pub fn Reader.config(mut r: Reader, n: Node) -> Config fails { Error } {
+    let names = ["version", "workers", "listen", "http3", "timeouts", "limits", "trustedProxies", "acme", "sites"]
+    let version: Option<u32> = .None
+    let workers: Option<u16> = .None
+    let listen = ListenDefaults { http: wildcards(80), https: wildcards(443) }
+    let http3 = true
+    let timeouts = ServerTimeouts {}
+    let limits = Limits {}
+    let trusted_proxies: Option<TrustSpec> = .None
+    let acme: Option<AcmeSettings> = .None
+    let sites: Option<Vec<Site>> = .None
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct Config")? {
+        match r.field(e, names, mut seen)? {
+            0 => version = .Some(r.u32(e.node)?),
+            1 => workers = r.opt_u16(e.node)?,
+            2 => listen = r.listen(e.node)?,
+            3 => http3 = r.flag(e.node)?,
+            4 => timeouts = r.server_timeouts(e.node)?,
+            5 => limits = r.limits(e.node)?,
+            6 => trusted_proxies = if e.node.is_null() { .None } else { .Some(r.trust(e.node)?) },
+            7 => acme = if e.node.is_null() { .None } else { .Some(r.acme_settings(e.node)?) },
+            _ => sites = .Some(r.list(e.node, { mut r, x => r.site(x)? })?),
+        }
+        r.path.truncate(mark)
+    }
+    let .Some(version) = version else { fail r.missing(n, "version") }
+    let .Some(sites) = move sites else { fail r.missing(n, "sites") }
+    Config { version, workers, listen, http3, timeouts, limits, trusted_proxies, acme, sites }
+}
+
+pub fn Reader.addresses(mut r: Reader, n: Node) -> Vec<std.sys.SocketAddr> fails { Error } {
+    r.list(n, { mut r, x => r.address(x)? })?
+}
+
+pub fn Reader.texts(mut r: Reader, n: Node) -> Vec<str> fails { Error } {
+    r.list(n, { mut r, x => r.text(x)? })?
+}
+
+pub fn Reader.opt_texts(mut r: Reader, n: Node) -> Option<Vec<str>> fails { Error } {
+    if n.is_null() { .None } else { .Some(r.texts(n)?) }
+}
+
+pub fn Reader.statuses(mut r: Reader, n: Node) -> Vec<u16> fails { Error } {
+    r.list(n, { mut r, x => r.u16(x)? })?
+}
+
+pub fn Reader.steps(mut r: Reader, n: Node) -> Vec<Step> fails { Error } {
+    r.list(n, { mut r, x => r.step(x)? })?
+}
+
+pub fn Reader.error_routes(mut r: Reader, n: Node) -> Vec<ErrorRoute> fails { Error } {
+    r.list(n, { mut r, x => r.error_route(x)? })?
+}
+
+pub fn Reader.listen(mut r: Reader, n: Node) -> ListenDefaults fails { Error } {
+    let out = ListenDefaults { http: wildcards(80), https: wildcards(443) }
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct ListenDefaults")? {
+        match r.field(e, ["http", "https"], mut seen)? {
+            0 => out.http = r.addresses(e.node)?,
+            _ => out.https = r.addresses(e.node)?,
+        }
+        r.path.truncate(mark)
+    }
+    out
+}
+
+pub fn Reader.server_timeouts(mut r: Reader, n: Node) -> ServerTimeouts fails { Error } {
+    let out = ServerTimeouts {}
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct ServerTimeouts")? {
+        match r.field(e, ["header", "keepAlive", "shutdown"], mut seen)? {
+            0 => out.header = r.opt_duration(e.node)?,
+            1 => out.keep_alive = r.opt_duration(e.node)?,
+            _ => out.shutdown = r.opt_duration(e.node)?,
+        }
+        r.path.truncate(mark)
+    }
+    out
+}
+
+pub fn Reader.limits(mut r: Reader, n: Node) -> Limits fails { Error } {
+    let out = Limits {}
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct Limits")? {
+        match r.field(e, ["maxHeadBytes", "maxHeaderFields", "maxStreams"], mut seen)? {
+            0 => out.max_head_bytes = r.opt_u32(e.node)?,
+            1 => out.max_header_fields = r.opt_u16(e.node)?,
+            _ => out.max_streams = r.opt_u32(e.node)?,
+        }
+        r.path.truncate(mark)
+    }
+    out
+}
+
+pub fn Reader.trust(mut r: Reader, n: Node) -> TrustSpec fails { Error } {
+    let from: Option<Vec<str>> = .None
+    let header: Option<str> = .None
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct TrustSpec")? {
+        match r.field(e, ["from", "header"], mut seen)? {
+            0 => from = .Some(r.texts(e.node)?),
+            _ => header = .Some(r.text(e.node)?),
+        }
+        r.path.truncate(mark)
+    }
+    let .Some(from) = move from else { fail r.missing(n, "from") }
+    let .Some(header) = move header else { fail r.missing(n, "header") }
+    TrustSpec { from, header }
+}
+
+pub fn Reader.acme_settings(mut r: Reader, n: Node) -> AcmeSettings fails { Error } {
+    let state_directory: Option<str> = .None
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct AcmeSettings")? {
+        let _ = r.field(e, ["stateDirectory"], mut seen)?
+        state_directory = r.opt_file(e.node)?
+        r.path.truncate(mark)
+    }
+    AcmeSettings { state_directory }
+}
+
+pub fn Reader.site(mut r: Reader, n: Node) -> Site fails { Error } {
+    let names = ["name", "hosts", "tls", "listen", "headers", "routes", "errors", "accessLog"]
+    let name: Option<str> = .None
+    let hosts: Option<Vec<str>> = .None
+    let tls: Option<SiteTls> = .None
+    let listen: Option<Vec<std.sys.SocketAddr>> = .None
+    let headers: Vec<HeaderEdit> = []
+    let routes: Vec<Step> = []
+    let errors: Vec<ErrorRoute> = []
+    let access_log: Option<str> = .None
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct Site")? {
+        match r.field(e, names, mut seen)? {
+            0 => name = .Some(r.text(e.node)?),
+            1 => hosts = .Some(r.texts(e.node)?),
+            2 => tls = if e.node.is_null() { .None } else { .Some(r.site_tls(e.node)?) },
+            3 => listen = if e.node.is_null() { .None } else { .Some(r.addresses(e.node)?) },
+            4 => headers = r.header_edits(e.node)?,
+            5 => routes = r.steps(e.node)?,
+            6 => errors = r.error_routes(e.node)?,
+            _ => access_log = r.opt_file(e.node)?,
+        }
+        r.path.truncate(mark)
+    }
+    let .Some(name) = move name else { fail r.missing(n, "name") }
+    let .Some(hosts) = move hosts else { fail r.missing(n, "hosts") }
+    Site { name, hosts, tls, listen, headers, routes, errors, access_log }
+}
+
+pub fn Reader.site_tls(mut r: Reader, n: Node) -> SiteTls fails { Error } {
+    let out = SiteTls { cert: .None, key: .None, acme: .None, redirect_http: true, http3: .None, hsts: .None }
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct SiteTls")? {
+        match r.field(e, ["cert", "key", "acme", "redirectHttp", "http3", "hsts"], mut seen)? {
+            0 => out.cert = r.opt_file(e.node)?,
+            1 => out.key = r.opt_file(e.node)?,
+            2 => out.acme = if e.node.is_null() { .None } else { .Some(r.site_acme(e.node)?) },
+            3 => out.redirect_http = r.flag(e.node)?,
+            4 => out.http3 = r.opt_flag(e.node)?,
+            _ => out.hsts = if e.node.is_null() { .None } else { .Some(r.hsts(e.node)?) },
+        }
+        r.path.truncate(mark)
+    }
+    out
+}
+
+pub fn Reader.hsts(mut r: Reader, n: Node) -> Hsts fails { Error } {
+    match n.value {
+        .Bool(on) => if on { .On(HstsPolicy {}) } else { .Off },
+        .Object(entries) => {
+            let out = HstsPolicy {}
+            let seen: u64 = 0
+            let mark = r.path.len()
+            for e in entries {
+                match r.field(e, ["maxAge", "includeSubDomains", "preload"], mut seen)? {
+                    0 => out.max_age = r.u32(e.node)?,
+                    1 => out.include_sub_domains = r.flag(e.node)?,
+                    _ => out.preload = r.flag(e.node)?,
+                }
+                r.path.truncate(mark)
+            }
+            .On(out)
+        },
+        _ => fail r.no_shape(n, "true, false, or { maxAge?, includeSubDomains?, preload? }"),
+    }
+}
+
+pub fn Reader.site_acme(mut r: Reader, n: Node) -> SiteAcme fails { Error } {
+    let email: Option<str> = .None
+    let directory: Option<str> = .None
+    let challenge: Option<Challenge> = .None
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct SiteAcme")? {
+        match r.field(e, ["email", "directory", "challenge"], mut seen)? {
+            0 => email = .Some(r.text(e.node)?),
+            1 => directory = r.opt_text(e.node)?,
+            _ => if e.node.is_null() { challenge = .None } else {
+                challenge = .Some(if r.variant(e.node, ["http-01", "tls-alpn-01"], .None)?.0 == 0 { .Http01 } else { .TlsAlpn01 })
+            },
+        }
+        r.path.truncate(mark)
+    }
+    let .Some(email) = move email else { fail r.missing(n, "email") }
+    SiteAcme { email, directory, challenge }
+}
+
+pub fn Reader.fragment(mut r: Reader, n: Node) -> Fragment fails { Error } {
+    let fragment: Option<u32> = .None
+    let headers: Vec<HeaderEdit> = []
+    let routes: Option<Vec<Step>> = .None
+    let errors: Vec<ErrorRoute> = []
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct Fragment")? {
+        match r.field(e, ["fragment", "headers", "routes", "errors"], mut seen)? {
+            0 => fragment = .Some(r.u32(e.node)?),
+            1 => headers = r.header_edits(e.node)?,
+            2 => routes = .Some(r.steps(e.node)?),
+            _ => errors = r.error_routes(e.node)?,
+        }
+        r.path.truncate(mark)
+    }
+    let .Some(fragment) = fragment else { fail r.missing(n, "fragment") }
+    let .Some(routes) = move routes else { fail r.missing(n, "routes") }
+    Fragment { fragment, headers, routes, errors }
+}
+
+pub fn Reader.error_route(mut r: Reader, n: Node) -> ErrorRoute fails { Error } {
+    let status: Option<Vec<u16>> = .None
+    let routes: Option<Vec<Step>> = .None
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct ErrorRoute")? {
+        match r.field(e, ["status", "routes"], mut seen)? {
+            0 => status = if e.node.is_null() { .None } else { .Some(r.statuses(e.node)?) },
+            _ => routes = .Some(r.steps(e.node)?),
+        }
+        r.path.truncate(mark)
+    }
+    let .Some(routes) = move routes else { fail r.missing(n, "routes") }
+    ErrorRoute { status, routes }
+}
+
+pub fn Reader.header_edits(mut r: Reader, n: Node) -> Vec<HeaderEdit> fails { Error } {
+    r.map(n, { mut r, e => HeaderEdit { name: e.key.clone(), value: r.header_value(e.node)? } })?
+}
+
+pub fn Reader.header_value(r: Reader, n: Node) -> Option<str> fails { Error } {
+    let expected = "a header value, or `false` or `null` to remove the header"
+    match n.value {
+        .Str(s) => .Some(s.clone()),
+        .Null => .None,
+        .Bool(b) => if b { fail r.bad_value(n, expected) } else { .None },
+        _ => fail r.no_shape(n, expected),
+    }
+}
+
+// Steps.
+
+/// Every action key, in the order diagnostics list them.
+priv const ACTIONS: [str; 17] = [
+    "set", "rewrite", "stripPrefix", "tryFiles", "headers", "requestHeaders", "encode", "routes",
+    "firstOf", "include", "limit", "proxy", "files", "respond", "redirect", "error", "metrics",
+]
+
+priv fn action_list() -> str {
+    let out = ""
+    for i in 0..ACTIONS.len() {
+        if i > 0 { out.push(", ") }
+        out.push(ACTIONS[i])
+    }
+    out
+}
+
+pub fn Reader.step(mut r: Reader, n: Node) -> Step fails { Error } {
+    let name: Option<str> = .None
+    let when: Option<Matcher> = .None
+    let action: Option<Action> = .None
+    let first = ""
+    let mark = r.path.len()
+    for e in r.object(n, "a route step: { name?, when?, <one action> }")? {
+        if e.key == "name" {
+            push_token(mut r.path, e.key)
+            name = .Some(r.text(e.node)?)
+        } else if e.key == "when" {
+            push_token(mut r.path, e.key)
+            when = .Some(r.matcher(e.node)?)
+        } else {
+            let kind: u64 = 0
+            while kind < ACTIONS.len() && ACTIONS[kind] != e.key { kind += 1 }
+            if kind == ACTIONS.len() {
+                fail r.member_error("unknown key `${e.key}` in a step; expected `name`, `when` or one action (${action_list()})", e.key_end)
+            }
+            if action.is_some() {
+                fail r.member_error("a step has exactly one action, found `$first` and `${e.key}`", e.key_end)
+            }
+            push_token(mut r.path, e.key)
+            action = .Some(r.action(kind, e.node)?)
+            first = e.key.clone()
+        }
+        r.path.truncate(mark)
+    }
+    let .Some(action) = move action else { fail r.error("a step needs one action (${action_list()})", n.end) }
+    Step { name, when, action }
+}
+
+/// `kind` is an index into `ACTIONS`.
+pub fn Reader.action(mut r: Reader, kind: u64, n: Node) -> Action fails { Error } {
+    match kind {
+        0 => .Set(r.map(n, { mut r, e => Assign { name: e.key.clone(), value: r.text(e.node)? } })?),
+        1 => .Rewrite(r.text(n)?),
+        2 => .StripPrefix(r.text(n)?),
+        3 => .TryFiles(r.file_probe(n)?),
+        4 => .Headers(r.header_edits(n)?),
+        5 => .RequestHeaders(r.header_edits(n)?),
+        6 => .Encode(r.encodings(n)?),
+        7 => .Routes(r.steps(n)?),
+        8 => .FirstOf(r.steps(n)?),
+        9 => .Include(r.file(n)?),
+        10 => .Limit(r.limit(n)?),
+        11 => .Proxy(r.proxy(n)?),
+        12 => .Files(r.files(n)?),
+        13 => .Respond(r.respond(n)?),
+        14 => .Redirect(r.redirect(n)?),
+        15 => .Error(r.u16(n)?),
+        _ => {
+            let seen: u64 = 0
+            for e in r.object(n, "struct MetricsSpec")? { let _ = r.field(e, [], mut seen)? }
+            .Metrics
+        },
+    }
+}
+
+pub fn Reader.encodings(mut r: Reader, n: Node) -> Vec<EncodingName> fails { Error } {
+    r.list(n, { mut r, x => match r.variant(x, ["br", "zstd", "gzip"], .None)?.0 { 0 => EncodingName.Br, 1 => .Zstd, _ => .Gzip } })?
+}
+
+pub fn Reader.matchers(mut r: Reader, n: Node) -> Option<Vec<Matcher>> fails { Error } {
+    if n.is_null() { .None } else { .Some(r.list(n, { mut r, x => r.matcher(x)? })?) }
+}
+
+pub fn Reader.matcher(mut r: Reader, n: Node) -> Matcher fails { Error } {
+    let names = [
+        "path", "pathRegex", "method", "header", "headerRegex", "query", "value", "in", "regex",
+        "file", "after", "all", "any", "none",
+    ]
+    let out = Matcher {}
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct Matcher")? {
+        let i = r.field(e, names, mut seen)?
+        // An absent matcher and a `null` one are the same.
+        if !e.node.is_null() {
+            match i {
+                0 => out.path = .Some(r.one_or_many(e.node)?),
+                1 => out.path_regex = r.opt_text(e.node)?,
+                2 => out.method = .Some(r.one_or_many(e.node)?),
+                3 => out.header = .Some(r.named_patterns(e.node)?),
+                4 => out.header_regex = .Some(r.map(e.node, { mut r, e => NamedRegex { name: e.key.clone(), regex: r.text(e.node)? } })?),
+                5 => out.query = .Some(r.named_patterns(e.node)?),
+                6 => out.value = r.opt_text(e.node)?,
+                7 => out.in_ = r.opt_texts(e.node)?,
+                8 => out.regex = r.opt_text(e.node)?,
+                9 => out.file = .Some(r.file_probe(e.node)?),
+                10 => out.after = .Some(r.after(e.node)?),
+                11 => out.all = r.matchers(e.node)?,
+                12 => out.any = r.matchers(e.node)?,
+                _ => out.none = r.matchers(e.node)?,
+            }
+        }
+        r.path.truncate(mark)
+    }
+    out
+}
+
+pub fn Reader.one_or_many(mut r: Reader, n: Node) -> OneOrMany fails { Error } {
+    match n.value {
+        .Str(s) => .One(s.clone()),
+        .Array(_) => .Many(r.texts(n)?),
+        _ => fail r.no_shape(n, "a string or a list of strings"),
+    }
+}
+
+pub fn Reader.named_patterns(mut r: Reader, n: Node) -> Vec<NamedPatterns> fails { Error } {
+    r.map(n, { mut r, e => NamedPatterns { name: e.key.clone(), values: r.one_or_many(e.node)? } })?
+}
+
+pub fn Reader.file_probe(mut r: Reader, n: Node) -> FileProbeSpec fails { Error } {
+    let root: Option<str> = .None
+    let paths: Option<Vec<str>> = .None
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct FileProbeSpec")? {
+        match r.field(e, ["root", "paths"], mut seen)? {
+            0 => root = .Some(r.text(e.node)?),
+            _ => paths = .Some(r.texts(e.node)?),
+        }
+        r.path.truncate(mark)
+    }
+    let .Some(root) = move root else { fail r.missing(n, "root") }
+    let .Some(paths) = move paths else { fail r.missing(n, "paths") }
+    FileProbeSpec { root, paths }
+}
+
+pub fn Reader.limit(mut r: Reader, n: Node) -> LimitSpec fails { Error } {
+    let rate: Option<Rate> = .None
+    let burst: Option<u32> = .None
+    let key: Option<str> = .None
+    let keys: Option<u32> = .None
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct LimitSpec")? {
+        match r.field(e, ["rate", "burst", "key", "keys"], mut seen)? {
+            0 => rate = .Some(r.rate(e.node)?),
+            1 => burst = r.opt_u32(e.node)?,
+            2 => key = r.opt_text(e.node)?,
+            _ => keys = r.opt_u32(e.node)?,
+        }
+        r.path.truncate(mark)
+    }
+    let .Some(rate) = rate else { fail r.missing(n, "rate") }
+    LimitSpec { rate, burst, key, keys }
+}
+
+pub fn Reader.files(mut r: Reader, n: Node) -> FilesSpec fails { Error } {
+    let root: Option<str> = .None
+    let precompressed: Vec<EncodingName> = []
+    let etag_sidecar: Option<str> = .None
+    let index: Option<Vec<str>> = .None
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct FilesSpec")? {
+        match r.field(e, ["root", "precompressed", "etagSidecar", "index"], mut seen)? {
+            0 => root = .Some(r.text(e.node)?),
+            1 => precompressed = r.encodings(e.node)?,
+            2 => etag_sidecar = r.opt_text(e.node)?,
+            _ => index = r.opt_texts(e.node)?,
+        }
+        r.path.truncate(mark)
+    }
+    let .Some(root) = move root else { fail r.missing(n, "root") }
+    FilesSpec { root, precompressed, etag_sidecar, index }
+}
+
+pub fn Reader.respond(mut r: Reader, n: Node) -> RespondSpec fails { Error } {
+    let out = RespondSpec { status: .None, body: .None }
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct RespondSpec")? {
+        match r.field(e, ["status", "body"], mut seen)? {
+            0 => out.status = r.opt_u16(e.node)?,
+            _ => out.body = r.opt_text(e.node)?,
+        }
+        r.path.truncate(mark)
+    }
+    out
+}
+
+pub fn Reader.redirect(mut r: Reader, n: Node) -> RedirectSpec fails { Error } {
+    let to: Option<str> = .None
+    let status: Option<u16> = .None
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct RedirectSpec")? {
+        match r.field(e, ["to", "status"], mut seen)? {
+            0 => to = .Some(r.text(e.node)?),
+            _ => status = .Some(r.u16(e.node)?),
+        }
+        r.path.truncate(mark)
+    }
+    let .Some(to) = move to else { fail r.missing(n, "to") }
+    let .Some(status) = status else { fail r.missing(n, "status") }
+    RedirectSpec { to, status }
+}
+
+// Proxying.
+
+pub fn Reader.proxy(mut r: Reader, n: Node) -> ProxySpec fails { Error } {
+    match n.value {
+        .Str(s) => .To(s.clone()),
+        .Object(_) => .Full(r.proxy_full(n)?),
+        _ => fail r.no_shape(n, "an upstream URL or { to, balance?, retries?, failStatuses?, health?, tlsSkipVerify?, earlyHints?, clientAddressHeaders?, headers?, timeouts? }"),
+    }
+}
+
+pub fn Reader.proxy_full(mut r: Reader, n: Node) -> ProxyFull fails { Error } {
+    let names = [
+        "to", "balance", "retries", "failStatuses", "health", "tlsSkipVerify", "earlyHints",
+        "clientAddressHeaders", "headers", "timeouts",
+    ]
+    let to: Option<Members> = .None
+    let balance: Option<BalanceSpec> = .None
+    let retries: Option<u8> = .None
+    let fail_statuses: Vec<u16> = []
+    let health: Option<HealthSpec> = .None
+    let tls_skip_verify = false
+    let early_hints = false
+    let client_address_headers = true
+    let headers: Vec<HeaderEdit> = []
+    let timeouts = ProxyTimeouts {}
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct ProxyFull")? {
+        match r.field(e, names, mut seen)? {
+            0 => to = .Some(r.members(e.node)?),
+            1 => balance = if e.node.is_null() { .None } else { .Some(r.balance(e.node)?) },
+            2 => retries = r.opt_u8(e.node)?,
+            3 => fail_statuses = r.statuses(e.node)?,
+            4 => health = if e.node.is_null() { .None } else { .Some(r.health(e.node)?) },
+            5 => tls_skip_verify = r.flag(e.node)?,
+            6 => early_hints = r.flag(e.node)?,
+            7 => client_address_headers = r.flag(e.node)?,
+            8 => headers = r.header_edits(e.node)?,
+            _ => timeouts = r.proxy_timeouts(e.node)?,
+        }
+        r.path.truncate(mark)
+    }
+    let .Some(to) = move to else { fail r.missing(n, "to") }
+    ProxyFull {
+        to, balance, retries, fail_statuses, health, tls_skip_verify, early_hints,
+        client_address_headers, headers, timeouts,
+    }
+}
+
+pub fn Reader.members(mut r: Reader, n: Node) -> Members fails { Error } {
+    match n.value {
+        .Str(s) => .One(s.clone()),
+        .Array(_) => .List(r.list(n, { mut r, x => r.member(x)? })?),
+        .Object(entries) => {
+            if entries.len() == 0 { fail r.error("an origin source names one kind", n.end) }
+            if entries[0].key != "kubernetes" {
+                fail r.member_error("unknown origin source `${entries[0].key}`; expected `kubernetes`", entries[0].key_end)
+            }
+            let mark = r.path.len()
+            push_token(mut r.path, entries[0].key)
+            let source = r.kubernetes(entries[0].node)?
+            r.path.truncate(mark)
+            if entries.len() > 1 {
+                fail r.member_error("an origin source names one kind, found another key `${entries[1].key}`", entries[1].key_end)
+            }
+            .Kubernetes(source)
+        },
+        _ => fail r.no_shape(n, "an origin URL, a list of origins, or { kubernetes = { .. } }"),
+    }
+}
+
+pub fn Reader.member(mut r: Reader, n: Node) -> Member fails { Error } {
+    match n.value {
+        .Str(s) => .Url(s.clone()),
+        .Object(entries) => {
+            let url: Option<str> = .None
+            let weight: Option<u16> = .None
+            let seen: u64 = 0
+            let mark = r.path.len()
+            for e in entries {
+                match r.field(e, ["url", "weight"], mut seen)? {
+                    0 => url = .Some(r.text(e.node)?),
+                    _ => weight = .Some(r.u16(e.node)?),
+                }
+                r.path.truncate(mark)
+            }
+            let .Some(url) = move url else { fail r.missing(n, "url") }
+            let .Some(weight) = weight else { fail r.missing(n, "weight") }
+            .Weighted { url, weight }
+        },
+        _ => fail r.no_shape(n, "an origin URL or { url, weight }"),
+    }
+}
+
+pub fn Reader.balance(mut r: Reader, n: Node) -> BalanceSpec fails { Error } {
+    let (i, content) = r.variant(n, ["roundRobin", "leastRequests", "p2c", "hash"], .Some(3))?
+    if content is .Some(key) { return .Hash(r.text(key)?) }
+    match i { 0 => .RoundRobin, 1 => .LeastRequests, _ => .P2c }
+}
+
+pub fn Reader.health(mut r: Reader, n: Node) -> HealthSpec fails { Error } {
+    let out = HealthSpec { passive: .None, active: .None }
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct HealthSpec")? {
+        match r.field(e, ["passive", "active"], mut seen)? {
+            0 => out.passive = if e.node.is_null() { .None } else { .Some(r.passive(e.node)?) },
+            _ => out.active = if e.node.is_null() { .None } else { .Some(r.active(e.node)?) },
+        }
+        r.path.truncate(mark)
+    }
+    out
+}
+
+pub fn Reader.passive(mut r: Reader, n: Node) -> PassiveSpec fails { Error } {
+    let out = PassiveSpec { max_fails: .None, cooldown: .None }
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct PassiveSpec")? {
+        match r.field(e, ["maxFails", "cooldown"], mut seen)? {
+            0 => out.max_fails = r.opt_u8(e.node)?,
+            _ => out.cooldown = r.opt_duration(e.node)?,
+        }
+        r.path.truncate(mark)
+    }
+    out
+}
+
+pub fn Reader.active(mut r: Reader, n: Node) -> ActiveSpec fails { Error } {
+    let names = ["path", "host", "interval", "timeout", "expect", "healthyAfter", "unhealthyAfter"]
+    let path: Option<str> = .None
+    let host: Option<str> = .None
+    let interval: Option<u64> = .None
+    let timeout: Option<u64> = .None
+    let expect: Option<Vec<u16>> = .None
+    let healthy_after: Option<u8> = .None
+    let unhealthy_after: Option<u8> = .None
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct ActiveSpec")? {
+        match r.field(e, names, mut seen)? {
+            0 => path = .Some(r.text(e.node)?),
+            1 => host = r.opt_text(e.node)?,
+            2 => interval = r.opt_duration(e.node)?,
+            3 => timeout = r.opt_duration(e.node)?,
+            4 => expect = if e.node.is_null() { .None } else { .Some(r.statuses(e.node)?) },
+            5 => healthy_after = r.opt_u8(e.node)?,
+            _ => unhealthy_after = r.opt_u8(e.node)?,
+        }
+        r.path.truncate(mark)
+    }
+    let .Some(path) = move path else { fail r.missing(n, "path") }
+    ActiveSpec { path, host, interval, timeout, expect, healthy_after, unhealthy_after }
+}
+
+pub fn Reader.kubernetes(mut r: Reader, n: Node) -> KubernetesSource fails { Error } {
+    let namespace_: Option<str> = .None
+    let service: Option<str> = .None
+    let selector: Option<str> = .None
+    let port: Option<PortRef> = .None
+    let scheme: Option<str> = .None
+    let server_name: Option<str> = .None
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct KubernetesSource")? {
+        match r.field(e, ["namespace", "service", "selector", "port", "scheme", "serverName"], mut seen)? {
+            0 => namespace_ = .Some(r.text(e.node)?),
+            1 => service = r.opt_text(e.node)?,
+            2 => selector = r.opt_text(e.node)?,
+            3 => port = .Some(r.port(e.node)?),
+            4 => scheme = r.opt_text(e.node)?,
+            _ => server_name = r.opt_text(e.node)?,
+        }
+        r.path.truncate(mark)
+    }
+    let .Some(namespace_) = move namespace_ else { fail r.missing(n, "namespace") }
+    let .Some(port) = move port else { fail r.missing(n, "port") }
+    KubernetesSource { namespace_, service, selector, port, scheme, server_name }
+}
+
+pub fn Reader.port(r: Reader, n: Node) -> PortRef fails { Error } {
+    match n.value {
+        .Int(x) => if x >= 0 && x <= 0xffff { return .Number(x.to_u16()) },
+        .Str(s) => return .Name(s.clone()),
+        _ => {},
+    }
+    fail r.member_error("data did not match any variant of untagged enum PortRef", n.end)
+}
+
+pub fn Reader.proxy_timeouts(mut r: Reader, n: Node) -> ProxyTimeouts fails { Error } {
+    let out = ProxyTimeouts {}
+    let seen: u64 = 0
+    let mark = r.path.len()
+    for e in r.object(n, "struct ProxyTimeouts")? {
+        match r.field(e, ["dial", "responseHeader", "idle", "tunnelIdle"], mut seen)? {
+            0 => out.dial = r.opt_duration(e.node)?,
+            1 => out.response_header = r.opt_duration(e.node)?,
+            2 => out.idle = r.opt_duration(e.node)?,
+            _ => out.tunnel_idle = r.opt_duration(e.node)?,
+        }
+        r.path.truncate(mark)
+    }
+    out
+}

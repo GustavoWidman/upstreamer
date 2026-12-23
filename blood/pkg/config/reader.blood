@@ -1,0 +1,349 @@
+namespace config
+
+// The parts every type of the schema is read with. Messages are the ones serde writes for the
+// same mistake, and a JSON error stands where serde_json, which reads the text as a stream, would
+// have been when it noticed.
+
+struct Reader {
+    json: bool,
+    /// The document, for the positions of JSON errors.
+    text: Vec<u8>,
+    /// Pointer of the value being read.
+    path: std.bytes.Bytes,
+}
+
+pub fn Reader.new(format: Format, d: [u8]) -> Reader {
+    let json = format == .Json
+    Reader { json, text: if json { d.to_vec() } else { [] }, path: std.bytes.Bytes.new() }
+}
+
+/// An error noticed right after byte `read`.
+pub fn Reader.error(r: Reader, message: str, read: u64) -> Error {
+    let pointer = std.text.from_utf8_lossy(r.path)
+    if r.json { return json_error(r.text, pointer, message, read) }
+    Error { pointer, message: message.clone(), line: .None, column: .None }
+}
+
+/// An error in a member of an object, noticed after byte `read`: the reader has looked for the
+/// end of the object by the time it reports it.
+pub fn Reader.member_error(r: Reader, message: str, read: u64) -> Error {
+    r.error(message, r.past_close(read, '}'))
+}
+
+/// Past the blanks at `from`, and past `close` when it is what follows.
+pub fn Reader.past_close(r: Reader, from: u64, close: u8) -> u64 {
+    let i = skip_space(r.text, from)
+    if byte_at(r.text, i) == close { i + 1 } else { i }
+}
+
+/// A value of a type that its place does not take, where one type is expected.
+pub fn Reader.mismatch(r: Reader, n: Node, expected: str) -> Error {
+    let read = if n.value is .Array(_) | .Object(_) { n.at } else { n.end }
+    r.error("invalid type: ${described(n.value)}, expected $expected", read)
+}
+
+/// The same where the type of the value picks between several shapes.
+pub fn Reader.no_shape(r: Reader, n: Node, expected: str) -> Error {
+    let read = match n.value {
+        .Array(_) => r.past_close(n.at + 1, ']'),
+        .Object(_) => r.past_close(n.at + 1, '}'),
+        _ => n.end,
+    }
+    r.error("invalid type: ${described(n.value)}, expected $expected", read)
+}
+
+pub fn Reader.bad_value(r: Reader, n: Node, expected: str) -> Error {
+    r.error("invalid value: ${described(n.value)}, expected $expected", n.end)
+}
+
+pub fn Reader.missing(r: Reader, n: Node, name: str) -> Error { r.error("missing field `$name`", n.end) }
+
+priv fn described(v: Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool(b) => if b { "boolean `true`" } else { "boolean `false`" },
+        .Int(n) => "integer `$n`",
+        .Uint(n) => "integer `$n`",
+        .Float(x) => "floating point `${json_float(x)}`",
+        .Str(s) => "string ${quoted(s)}",
+        .Array(_) => "sequence",
+        .Object(_) => "map",
+    }
+}
+
+/// `s` in double quotes, escaped as Rust's `Debug` does.
+priv fn quoted(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = s
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < d.len() {
+        let b = d[i]
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b == 0 { out.push_str("\\0") }
+        else if control_at(d, i) is .Some(c) {
+            out.push_str("\\u{")
+            out.push_str(std.text.fmt_hex_u64(c.to_u64(), 1))
+            out.push_byte('}')
+            if b == 0xc2 { i += 1 }
+        } else { out.push_byte(b) }
+        i += 1
+    }
+    out.push_byte('"')
+    text_of(move out)
+}
+
+/// ``one of `a`, `b`, `c` ``, ``` `a` or `b` ``` or `` `a` ``.
+priv fn one_of(names: [str]) -> str {
+    if names.len() == 1 { return "`${names[0]}`" }
+    if names.len() == 2 { return "`${names[0]}` or `${names[1]}`" }
+    let out = "one of "
+    for i in 0..names.len() {
+        if i > 0 { out.push(", ") }
+        out.push("`${names[i]}`")
+    }
+    out
+}
+
+/// The members of an object of the schema type `expected`.
+pub fn Reader.object(r: Reader, n: Node, expected: str) -> [Entry] from { n } fails { Error } {
+    let .Object(entries) = n.value else { fail r.mismatch(n, expected) }
+    entries
+}
+
+/// Which of `names` the member `e` is, noting it in `seen`. The reader's path then names it; the
+/// caller cuts the path back.
+pub fn Reader.field(mut r: Reader, e: Entry, names: [str], mut seen: u64) -> u64 fails { Error } {
+    for i in 0..names.len() {
+        if names[i] == e.key {
+            if seen >> i & 1 == 1 { fail r.member_error("duplicate field `${e.key}`", e.key_end) }
+            seen = seen | 1 << i
+            push_token(mut r.path, e.key)
+            return i
+        }
+    }
+    push_token(mut r.path, e.key)
+    let expected = if names.len() == 0 { "there are no fields" } else { "expected ${one_of(names)}" }
+    fail r.member_error("unknown field `${e.key}`, $expected", e.key_end)
+}
+
+/// Which of `names` a variant without content is. `with_content` is the index of the one variant
+/// that has a content, given as `{ name = .. }`, whose node is then in the answer.
+pub fn Reader.variant(mut r: Reader, n: Node, names: [str], with_content: Option<u64>) -> (u64, Option<view Node>) from { n } fails { Error } {
+    if n.value is .Str(name) {
+        let i = r.variant_index(name, names, n.end)?
+        if with_content == .Some(i) {
+            push_token(mut r.path, name)
+            fail r.member_error("invalid type: unit variant, expected newtype variant", n.end)
+        }
+        return (i, .None)
+    }
+    let .Object(entries) = n.value else {
+        if r.json { fail r.error("expected value", n.at + 1) }
+        fail r.mismatch(n, "string or map")
+    }
+    let single = entries.len() == 1
+    if !single && !r.json { fail r.error("invalid value: map, expected map with a single key", n.at) }
+    if entries.len() == 0 { fail r.error("expected value", r.past_close(n.at + 1, '}')) }
+    let i = r.variant_index(entries[0].key, names, entries[0].key_end)?
+    if !single { fail r.error("expected value", skip_space(r.text, entries[0].node.end)) }
+    push_token(mut r.path, entries[0].key)
+    if with_content == .Some(i) { return (i, .Some(entries[0].node)) }
+    if !entries[0].node.is_null() { fail r.mismatch(entries[0].node, "unit") }
+    (i, .None)
+}
+
+pub fn Reader.variant_index(r: Reader, name: str, names: [str], read: u64) -> u64 fails { Error } {
+    for i in 0..names.len() { if names[i] == name { return i } }
+    fail r.error("unknown variant `$name`, expected ${one_of(names)}", read)
+}
+
+// Scalars. The `opt_` readers take `null` as absent.
+
+pub fn Reader.text(r: Reader, n: Node) -> str fails { Error } {
+    let .Str(s) = n.value else { fail r.mismatch(n, "a string") }
+    s.clone()
+}
+
+pub fn Reader.opt_text(r: Reader, n: Node) -> Option<str> fails { Error } {
+    if n.is_null() { .None } else { .Some(r.text(n)?) }
+}
+
+pub fn Reader.file(r: Reader, n: Node) -> str fails { Error } {
+    let .Str(s) = n.value else { fail r.mismatch(n, "path string") }
+    s.clone()
+}
+
+pub fn Reader.opt_file(r: Reader, n: Node) -> Option<str> fails { Error } {
+    if n.is_null() { .None } else { .Some(r.file(n)?) }
+}
+
+pub fn Reader.flag(r: Reader, n: Node) -> bool fails { Error } {
+    let .Bool(b) = n.value else { fail r.mismatch(n, "a boolean") }
+    b
+}
+
+pub fn Reader.opt_flag(r: Reader, n: Node) -> Option<bool> fails { Error } {
+    if n.is_null() { .None } else { .Some(r.flag(n)?) }
+}
+
+pub fn Reader.unsigned(r: Reader, n: Node, max: u64, expected: str) -> u64 fails { Error } {
+    match n.value {
+        .Int(x) => if x >= 0 && x.to_u64() <= max { x.to_u64() } else { fail r.bad_value(n, expected) },
+        .Uint(_) => fail r.bad_value(n, expected),
+        _ => fail r.mismatch(n, expected),
+    }
+}
+
+pub fn Reader.u16(r: Reader, n: Node) -> u16 fails { Error } { r.unsigned(n, 0xffff, "u16")?.to_u16() }
+
+pub fn Reader.u32(r: Reader, n: Node) -> u32 fails { Error } { r.unsigned(n, 0xffff_ffff, "u32")?.to_u32() }
+
+pub fn Reader.opt_u8(r: Reader, n: Node) -> Option<u8> fails { Error } {
+    if n.is_null() { .None } else { .Some(r.unsigned(n, 0xff, "u8")?.to_u8()) }
+}
+
+pub fn Reader.opt_u16(r: Reader, n: Node) -> Option<u16> fails { Error } {
+    if n.is_null() { .None } else { .Some(r.u16(n)?) }
+}
+
+pub fn Reader.opt_u32(r: Reader, n: Node) -> Option<u32> fails { Error } {
+    if n.is_null() { .None } else { .Some(r.u32(n)?) }
+}
+
+pub fn Reader.opt_duration(r: Reader, n: Node) -> Option<u64> fails { Error } {
+    if n.is_null() { return .None }
+    let s = r.text(n)?
+    let ms = parse_duration(s)
+    if ms.is_none() { fail r.member_error("invalid duration ${quoted(s)}: want <integer>(ms|s|m|h)", n.end) }
+    ms
+}
+
+/// Milliseconds of `"300ms"`, `"5s"`, `"2m"` or `"1h"`, at most `MAX_DURATION`.
+priv fn parse_duration(s: [u8]) -> Option<u64> {
+    let digits: u64 = 0
+    while is_digit(byte_at(s, digits)) { digits += 1 }
+    let n = decimal(s[0..digits]) ?? return .None
+    let unit = s[digits..s.len()]
+    let ms: u64 = if std.bytes.eq(unit, b"ms") { 1 }
+        else if std.bytes.eq(unit, b"s") { 1000 }
+        else if std.bytes.eq(unit, b"m") { 60_000 }
+        else if std.bytes.eq(unit, b"h") { 3_600_000 }
+        else { return .None }
+    // The count of seconds has to fit too, or the number is taken for a mistake.
+    if ms > 1000 && n > std.u64.MAX / (ms / 1000) { return .None }
+    .Some(if n > MAX_DURATION / ms { MAX_DURATION } else { n * ms })
+}
+
+pub fn Reader.rate(r: Reader, n: Node) -> Rate fails { Error } {
+    let s = r.text(n)?
+    let .Some(rate) = parse_rate(s) else {
+        fail r.member_error("invalid rate ${quoted(s)}: want <integer>/(s|m|h)", n.end)
+    }
+    rate
+}
+
+priv fn parse_rate(s: [u8]) -> Option<Rate> {
+    let slash = std.bytes.find_byte(s, 0, s.len(), '/')
+    if s.len() - slash != 2 { return .None }
+    let per: u32 = match s[slash + 1] { 's' => 1, 'm' => 60, 'h' => 3600, _ => return .None }
+    let count = decimal(s[0..slash]) ?? return .None
+    if count > 0xffff_ffff { .None } else { .Some(Rate { count: count.to_u32(), per }) }
+}
+
+pub fn Reader.address(r: Reader, n: Node) -> std.sys.SocketAddr fails { Error } {
+    let .Str(s) = n.value else { fail r.mismatch(n, "socket address") }
+    let address: Option<std.sys.SocketAddr> = try { .Some(std.sys.SocketAddr.parse(s)?) } catch { std.Malformed { .. } => .None }
+    let .Some(address) = address else { fail r.error("invalid socket address syntax", n.end) }
+    address
+}
+
+/// Unix seconds, or an RFC 3339 date-time with an offset.
+pub fn Reader.after(r: Reader, n: Node) -> i64 fails { Error } {
+    let expected = "unix seconds or an RFC 3339 date-time such as 2026-12-01T00:00:00Z"
+    match n.value {
+        .Int(x) => x,
+        .Str(s) => {
+            let .Some(x) = rfc3339(s) else { fail r.bad_value(n, expected) }
+            x
+        },
+        .Uint(_) => fail r.bad_value(n, expected),
+        _ => fail r.no_shape(n, expected),
+    }
+}
+
+/// Unix seconds of `YYYY-MM-DDTHH:MM:SS[.fraction](Z|+HH:MM|-HH:MM)`; the fraction is dropped.
+priv fn rfc3339(s: [u8]) -> Option<i64> {
+    if s.len() < 20 || !valid_date(s) { return .None }
+    if s[10] != 'T' && s[10] != 't' && s[10] != ' ' || s[13] != ':' || s[16] != ':' { return .None }
+    let (hour, minute, second) = (two(s, 11), two(s, 14), two(s, 17))
+    if hour > 23 || minute > 59 || second > 60 { return .None }
+    let i: u64 = 19
+    if s[i] == '.' {
+        i += 1
+        while is_digit(byte_at(s, i)) { i += 1 }
+        if i == 20 { return .None }
+    }
+    let offset: i64 = 0
+    let zone = byte_at(s, i)
+    if zone == '+' || zone == '-' {
+        let (h, m) = (two(s, i + 1), two(s, i + 4))
+        if s.len() - i != 6 || h > 23 || s[i + 3] != ':' || m > 59 { return .None }
+        offset = h.to_i64() * 3600 + m.to_i64() * 60
+        if zone == '-' { offset = 0 - offset }
+    } else if zone != 'Z' && zone != 'z' || s.len() - i != 1 {
+        return .None
+    }
+    let year = two(s, 0).to_i64() * 100 + two(s, 2).to_i64()
+    let days = days_from_civil(year, two(s, 5).to_i64(), two(s, 8).to_i64())
+    .Some(days * 86_400 + hour.to_i64() * 3600 + minute.to_i64() * 60 + second.to_i64() - offset)
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date in the years 0 to 9999 (Howard Hinnant's
+/// algorithm, with the years moved up by one era so that nothing is negative).
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year + 400 - if month <= 2 { 1 } else { 0 }
+    let era = y / 400
+    let of_era = y - era * 400
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1
+    (era - 1) * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+}
+
+/// Reads each element of a list with `one`.
+pub fn Reader.list<T: std.Storable>(mut r: Reader, n: Node, one: |mut Reader, Node| -> T fails E) -> Vec<T> fails { Error, E } {
+    let .Array(items) = n.value else { fail r.mismatch(n, "a sequence") }
+    let out: Vec<T> = []
+    let mark = r.path.len()
+    for i in 0..items.len() {
+        r.path.push_byte('/')
+        r.path.push_u64(i)
+        out.push(one(mut r, items[i])?)
+        r.path.truncate(mark)
+    }
+    out
+}
+
+/// Reads each member of a map with `one`, in document order. The answer is sorted by name and has
+/// the last of equal names.
+pub fn Reader.map<T: std.Storable>(mut r: Reader, n: Node, one: |mut Reader, Entry| -> T fails E) -> Vec<T> fails { Error, E } {
+    let .Object(entries) = n.value else { fail r.mismatch(n, "a map") }
+    let read: Vec<Option<T>> = []
+    let mark = r.path.len()
+    for e in entries {
+        push_token(mut r.path, e.key)
+        read.push(.Some(one(mut r, e)?))
+        r.path.truncate(mark)
+    }
+    let order = Vec.from_fn(entries.len(), { i => i })
+    order.sort_by({ (a: u64, b: u64) -> Ordering => match entries[a].key.cmp(entries[b].key) { .Equal => b.cmp(a), o => o } })
+    let out: Vec<T> = []
+    for i in 0..order.len() {
+        if i > 0 && entries[order[i - 1]].key == entries[order[i]].key { continue }
+        if std.mem.replace(mut read[order[i]], .None) is .Some(x) { out.push(move x) }
+    }
+    out
+}
