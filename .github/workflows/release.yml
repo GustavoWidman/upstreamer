@@ -1,7 +1,7 @@
 name: release
 
 # A push to main that brings a version with no release yet is checked, built for each
-# system, and pushed to the cache, where upstreamer-<system> pins the newest build, then
+# target, and pushed to the cache, where upstreamer-<target> pins the newest build, then
 # tagged and released at that commit, and the stable branch moved to it, so a flake that
 # follows stable only ever gets a build the cache holds. A push that releases nothing, such
 # as a pull request labeled no-release, builds nothing here; check.yml still checks it.
@@ -76,7 +76,7 @@ jobs:
       skip-nix: ${{ needs.checked.outputs.run != '' }}
 
   cache:
-    name: Cache ${{ matrix.system }}
+    name: Cache ${{ matrix.target }}
     needs: validate
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -86,19 +86,33 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - system: x86_64-linux
+          - target: x86_64-linux
             runner: ubuntu-24.04
-          - system: aarch64-linux
+            package: default
+            builds: package
+          - target: aarch64-linux
             runner: ubuntu-24.04-arm
-          - system: aarch64-darwin
+            package: default
+            builds: package
+          - target: aarch64-darwin
             runner: macos-15
+            package: default
+            builds: package
+          - target: x86_64-epitaph
+            runner: ubuntu-24.04
+            package: epitaph
+            builds: epitaph
+          - target: aarch64-epitaph
+            runner: ubuntu-24.04-arm
+            package: epitaph
+            builds: epitaph
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
       - uses: ./.github/actions/nix
         with:
-          builds: package
+          builds: ${{ matrix.builds }}
       - name: Configure the niks3 cache
         id: cache
         uses: Mic92/niks3-action@v1
@@ -124,16 +138,16 @@ jobs:
             sleep $((attempt * 15))
           done
           exit 1
-      - run: nix build .#default --print-build-logs
+      - run: nix build ".#${{ matrix.package }}" --print-build-logs
       - uses: ./.github/actions/nix/save
         with:
-          builds: package
+          builds: ${{ matrix.builds }}
       - name: Publish and pin upstreamer
         env:
           NIKS3_BIN: ${{ steps.cache.outputs.binary-dir }}/niks3
           NIKS3_AUTH_TOKEN_SCRIPT: ${{ steps.cache.outputs.auth-token-script }}
           NIKS3_SERVER_URL: https://cache.r3dlust.com
-        run: .github/scripts/publish-cache "${{ matrix.system }}" "$(readlink result)"
+        run: .github/scripts/publish-cache "${{ matrix.target }}" "$(readlink result)"
 
   release:
     needs: cache
