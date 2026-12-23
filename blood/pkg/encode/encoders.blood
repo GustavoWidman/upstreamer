@@ -1,0 +1,189 @@
+namespace encode
+
+// The compressors of one core. A body that streams keeps its compressor until its last byte, and
+// the client decides how fast it takes them and how many streams it opens; without a bound the
+// compressors of slow streams add up to whatever memory the host has.
+
+/// Compressors in use at once per core. A response past the bound goes out as it is.
+pub const LIVE_ZSTD: u64 = 32
+pub const LIVE_GZIP: u64 = 256
+/// Idle compressors kept per core and coding: steady traffic allocates none, and a burst leaves
+/// little behind.
+const IDLE: u64 = 4
+
+/// A 512 KiB window: well under the 8 MiB an HTTP client must accept (RFC 9659).
+const ZSTD_WINDOW_LOG: u64 = 19
+
+/// One compressed body in progress, by its place in the core's `Encoders`. A handle whose stream
+/// ended does nothing.
+@derive(Copy, Eq)
+pub struct Stream { coding: plan.Encoding, slot: u32, use: u32 }
+
+pub struct Encoders {
+    priv zstd: Pool<std.compress.zstd.Encoder>,
+    priv gzip: Pool<Gzip>,
+    priv scratch: std.compress.zstd.CompressScratch,
+}
+
+/// The compressors of one coding: the ones in use by slot, and the idle ones.
+priv struct Pool<T> {
+    slots: Vec<Option<T>>,
+    /// Counts the uses of a slot, so a handle of an earlier use is told apart.
+    uses: Vec<u32>,
+    free: Vec<u32>,
+    idle: Vec<T>,
+}
+
+fn Pool.new<T>() -> Pool<T> { Pool { slots: [], uses: [], free: [], idle: [] } }
+
+fn Pool.live<T>(p: Pool<T>) -> u64 { p.slots.len() - p.free.len() }
+
+/// A slot that holds `v`.
+fn Pool.put<T>(mut p: Pool<T>, move v: T) -> u32 {
+    if p.free.len() > 0 {
+        let at = p.free.pop() ?? 0
+        p.slots[at.to_u64()] = .Some(move v)
+        return at
+    }
+    p.slots.push(.Some(move v))
+    p.uses.push(0)
+    (p.slots.len() - 1).to_u32()
+}
+
+/// Takes the compressor of a stream out of its slot. `None` when the stream has ended.
+fn Pool.take<T: std.Storable>(mut p: Pool<T>, s: Stream) -> Option<T> {
+    let at = s.slot.to_u64()
+    if at >= p.uses.len() || p.uses[at] != s.use { return .None }
+    std.mem.take(mut p.slots[at])
+}
+
+/// Frees the slot of a stream whose compressor is taken out, and keeps the compressor when few
+/// are idle.
+fn Pool.retire<T>(mut p: Pool<T>, s: Stream, move v: T) {
+    let at = s.slot.to_u64()
+    p.uses[at] = p.uses[at].wrapping_add(1)
+    p.free.push(s.slot)
+    if p.idle.len() < IDLE { p.idle.push(move v) }
+}
+
+pub fn Encoders.new() -> Encoders {
+    Encoders { zstd: Pool.new(), gzip: Pool.new(), scratch: std.compress.zstd.CompressScratch.new() }
+}
+
+fn new_zstd() -> std.compress.zstd.Encoder {
+    std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions { window_log: ZSTD_WINDOW_LOG, checksum: false })
+}
+
+/// Starts a compressed body. `None` when the core has as many of the coding in progress as it
+/// allows, and for brotli: the response then goes out as it is, its head untouched.
+pub fn Encoders.open(mut c: Encoders, e: plan.Encoding) -> Option<Stream> {
+    match e {
+        .Br => .None,
+        .Zstd => {
+            if c.zstd.live() >= LIVE_ZSTD { return .None }
+            let z = c.zstd.idle.pop() ?? new_zstd()
+            let slot = c.zstd.put(move z)
+            .Some(Stream { coding: e, slot, use: c.zstd.uses[slot.to_u64()] })
+        }
+        .Gzip => {
+            if c.gzip.live() >= LIVE_GZIP { return .None }
+            let g = c.gzip.idle.pop() ?? Gzip.new()
+            let slot = c.gzip.put(move g)
+            .Some(Stream { coding: e, slot, use: c.gzip.uses[slot.to_u64()] })
+        }
+    }
+}
+
+/// Compresses `d` after what the stream has had. Bytes for the client are appended to `out` as
+/// blocks fill; the rest waits inside for the next `push`, `flush` or `finish`.
+pub fn Encoders.push(mut c: Encoders, s: Stream, d: [u8], mut out: std.bytes.Bytes) {
+    if s.coding == .Gzip {
+        let .Some(g) = c.gzip.take(s) else { return }
+        g.push(d, mut out)
+        c.gzip.slots[s.slot.to_u64()] = .Some(move g)
+        return
+    }
+    let .Some(z) = c.zstd.take(s) else { return }
+    let v = std.mem.take(mut out).into_vec()
+    z.push(d, mut v)
+    out = std.bytes.Bytes.from_vec(move v)
+    c.zstd.slots[s.slot.to_u64()] = .Some(move z)
+}
+
+/// Appends what is still inside, so that `out` decodes to everything pushed. Does nothing when
+/// nothing was pushed since the last flush.
+pub fn Encoders.flush(mut c: Encoders, s: Stream, mut out: std.bytes.Bytes) {
+    if s.coding == .Gzip {
+        let .Some(g) = c.gzip.take(s) else { return }
+        g.flush(mut out)
+        c.gzip.slots[s.slot.to_u64()] = .Some(move g)
+        return
+    }
+    let .Some(z) = c.zstd.take(s) else { return }
+    let v = std.mem.take(mut out).into_vec()
+    z.flush(mut v)
+    out = std.bytes.Bytes.from_vec(move v)
+    c.zstd.slots[s.slot.to_u64()] = .Some(move z)
+}
+
+/// Appends the rest and the end of the coding, and gives the compressor back.
+pub fn Encoders.finish(mut c: Encoders, s: Stream, mut out: std.bytes.Bytes) {
+    if s.coding == .Gzip {
+        let .Some(g) = c.gzip.take(s) else { return }
+        g.finish(mut out)
+        c.gzip.retire(s, move g)
+        return
+    }
+    let .Some(z) = c.zstd.take(s) else { return }
+    let v = std.mem.take(mut out).into_vec()
+    // Fails only for a declared content size, which these streams have not.
+    z.finish_reuse(mut v) catch { std.compress.zstd.EncodeError.ContentSizeMismatch => {} }
+    out = std.bytes.Bytes.from_vec(move v)
+    z.reset()
+    c.zstd.retire(s, move z)
+}
+
+/// Gives the compressor of a body that is given up before its end back. A stream that ended
+/// already is left alone, so every path out of a response may call it.
+pub fn Encoders.abandon(mut c: Encoders, s: Stream) {
+    if s.coding == .Gzip {
+        let .Some(g) = c.gzip.take(s) else { return }
+        g.reset()
+        c.gzip.retire(s, move g)
+        return
+    }
+    let .Some(z) = c.zstd.take(s) else { return }
+    z.reset()
+    c.zstd.retire(s, move z)
+}
+
+/// How many bodies of a coding are in progress.
+pub fn Encoders.live(c: Encoders, e: plan.Encoding) -> u64 {
+    match e {
+        .Br => 0,
+        .Zstd => c.zstd.live(),
+        .Gzip => c.gzip.live(),
+    }
+}
+
+/// Appends a complete compressed body that holds `d`, which is in memory already, such as a small
+/// file of the catalog: its length can be announced. It holds no compressor after the call, so
+/// the bounds do not count it. `false`, with nothing appended, for brotli.
+pub fn Encoders.whole(mut c: Encoders, e: plan.Encoding, d: [u8], mut out: std.bytes.Bytes) -> bool {
+    match e {
+        .Br => false,
+        .Zstd => {
+            let v = std.mem.take(mut out).into_vec()
+            let _ = std.compress.zstd.compress_with_scratch_into(d, mut c.scratch, mut v)
+            out = std.bytes.Bytes.from_vec(move v)
+            true
+        }
+        .Gzip => {
+            let g = c.gzip.idle.pop() ?? Gzip.new()
+            g.push(d, mut out)
+            g.finish(mut out)
+            if c.gzip.idle.len() < IDLE { c.gzip.idle.push(move g) }
+            true
+        }
+    }
+}

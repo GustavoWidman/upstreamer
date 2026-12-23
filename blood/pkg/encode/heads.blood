@@ -1,0 +1,212 @@
+namespace encode
+
+// Whether a response is compressed, and what its head says when it is. Decided once per
+// response, after the header edits, from the `encode` steps the request passed and the response's
+// head. Without IO.
+
+/// Responses with a known length below this are sent as they are: the coding's framing would eat
+/// most of the gain.
+pub const MIN_LENGTH: u64 = 512
+
+/// What compression makes of one response.
+@derive(Copy, Eq)
+pub enum Decision {
+    /// Sent as it is, whatever the client accepts.
+    Unchanged,
+    /// Sent as it is to this client, though another Accept-Encoding would get it compressed: the
+    /// answer varies on Accept-Encoding (RFC 9110 section 12.5.5).
+    Identity,
+    Encode(plan.Encoding),
+}
+
+/// The codings a response can be compressed with as it is sent, as the bits `files.pick_encoding`
+/// takes: zstd and gzip. Brotli is served from precompressed files only.
+const DYNAMIC: u8 = 6
+
+fn is_dynamic(set: plan.Encodings) -> bool { set.contains(.Zstd) || set.contains(.Gzip) }
+
+/// Whether and with what to compress a response. `len` is the length of the representation: for
+/// a HEAD the one its GET would have, `.None` when it is not known.
+///
+/// Never compressed: a response that has a Content-Encoding or `Cache-Control: no-transform`, one
+/// whose type is not worth it or is `text/event-stream`, one shorter than `MIN_LENGTH`, and a
+/// status without a body. A 206 is sent as it is too, but a request for the whole resource could
+/// be compressed, however short the range. So is the answer to an If-Match: the handler compared
+/// its tag with the representation it gave, which is the one to send (RFC 9110 section 13.1.1).
+pub fn decide(set: plan.Encodings, req: msg.RequestHead, head: msg.ResponseHead, len: Option<u64>) -> Decision {
+    let partial = head.status == 206
+    if !is_dynamic(set) || !has_body(head.status) { return .Unchanged }
+    if !partial && len is .Some(n) && n < MIN_LENGTH { return .Unchanged }
+    if head.fields.get(.ContentEncoding) is .Some(_) { return .Unchanged }
+    if head.fields.has_token(.CacheControl, "no-transform") { return .Unchanged }
+    let .Some(media) = head.fields.get(.ContentType) else { return .Unchanged }
+    if !is_compressible(media) { return .Unchanged }
+    if partial || req.fields.get(.IfMatch) is .Some(_) { return .Identity }
+    match negotiated(set, req) {
+        .Some(e) => .Encode(e),
+        .None => .Identity,
+    }
+}
+
+fn has_body(status: u16) -> bool { status >= 200 && status != 204 && status != 304 }
+
+/// The coding `set` and the client's Accept-Encoding agree on.
+fn negotiated(set: plan.Encodings, req: msg.RequestHead) -> Option<plan.Encoding> {
+    files.pick_encoding(req.fields.get(.AcceptEncoding), set, DYNAMIC)
+}
+
+/// A compressed response has the strong tag `"<tag>-<coding>"`, which neither the file server nor
+/// an origin knows. A strong If-None-Match that ends in the suffix of the coding this request
+/// negotiates goes to them as the tag they gave, `"<tag>"`, so a revalidation of the compressed
+/// answer can still end in 304. Only the field's last tag is looked at, as Caddy does.
+///
+/// Gives the coding whose suffix came off: the client holds that representation, which a 304 then
+/// names (`revalidated`).
+pub fn strip_etag_suffix(set: plan.Encodings, mut req: msg.RequestHead) -> Option<plan.Encoding> {
+    if !is_dynamic(set) { return .None }
+    let at = field_index(req.fields, .IfNoneMatch)
+    if at == req.fields.table.len() { return .None }
+    let value = req.fields.table[at].value
+    let .Some(e) = negotiated(set, req) else { return .None }
+    let .Some(cut) = without_suffix(value.get(req.fields.buf), files.coding_token(e)) else { return .None }
+    let start = value.start.to_u64()
+    req.fields.remove_known(.IfNoneMatch)
+    let _ = req.fields.append_with("if-none-match", .IfNoneMatch, false) { out =>
+        push_within(mut out, start, start + cut)
+        out.push_byte('"')
+    }
+    .Some(e)
+}
+
+/// How many bytes of the strong tag `value` come before `-<token>"`.
+fn without_suffix(value: [u8], token: str) -> Option<u64> {
+    let tail = token.len() + 2
+    if value.starts_with("W/") || value.len() < tail { return .None }
+    let cut = value.len() - tail
+    let ends = value[cut] == '-' && value[value.len() - 1] == '"' && std.bytes.eq(value[cut + 1..value.len() - 1], token)
+    if ends { .Some(cut) } else { .None }
+}
+
+/// Makes a 304 name the compressed representation the client revalidated, as a 200 would have:
+/// the handler's ETag with the coding's suffix, and `Vary: Accept-Encoding` (RFC 9110 section
+/// 15.4.5).
+pub fn revalidated(e: plan.Encoding, mut head: msg.ResponseHead) {
+    suffix_etag(e, mut head.fields)
+    head.vary_accept_encoding = true
+}
+
+/// Edits the head of a response that is sent compressed, or of a HEAD whose GET would be: names
+/// the coding, drops Content-Length and Accept-Ranges (ranges would address the identity
+/// representation), and gives a strong ETag the coding as a suffix, so each representation keeps
+/// a strong tag of its own.
+pub fn encoded(e: plan.Encoding, mut head: msg.ResponseHead) {
+    head.fields.remove_known(.ContentEncoding)
+    head.fields.append_own(.ContentEncoding, files.coding_token(e))
+    head.fields.remove_known(.ContentLength)
+    suffix_etag(e, mut head.fields)
+    for i in 0..head.fields.table.len() {
+        let f = head.fields.table[i]
+        if f.tag == .Other && std.bytes.eq(f.name.get(head.fields.buf), "accept-ranges") { head.fields.table[i].live = false }
+    }
+    head.vary_accept_encoding = true
+}
+
+/// A strong ETag `"<tag>"` becomes `"<tag>-<coding>"`.
+fn suffix_etag(e: plan.Encoding, mut f: msg.Fields) {
+    let at = field_index(f, .ETag)
+    if at == f.table.len() { return }
+    let field = f.table[at]
+    let value = field.value.get(f.buf)
+    if value.len() == 0 || value[value.len() - 1] != '"' || value.starts_with("W/") { return }
+    f.remove_known(.ETag)
+    let _ = f.append_with("etag", .ETag, field.clean) { out =>
+        push_within(mut out, field.value.start.to_u64(), field.value.end.to_u64() - 1)
+        out.push_byte('-')
+        out.push_str(files.coding_token(e))
+        out.push_byte('"')
+    }
+}
+
+/// Writes the Vary that `vary_accept_encoding` asks for: `Accept-Encoding` after what the
+/// response's Vary fields hold, as one field. For the end of the header edits.
+pub fn write_vary(mut head: msg.ResponseHead) {
+    if !head.vary_accept_encoding { return }
+    if head.fields.has_token(.Vary, "accept-encoding") || head.fields.has_token(.Vary, "*") { return }
+    let count = head.fields.table.len()
+    let clean = true
+    for i in 0..count {
+        let f = head.fields.table[i]
+        if f.live && f.tag == .Vary && !f.clean { clean = false }
+    }
+    // The spans stay right while the new field is written: the buffer only grows.
+    let old: [msg.Span; 8] = [msg.Span.empty(); 8]
+    let n: u64 = 0
+    for i in 0..count {
+        let f = head.fields.table[i]
+        if f.live && f.tag == .Vary && !f.value.is_empty() && n < 8 {
+            old[n] = f.value
+            n += 1
+        }
+    }
+    if n == 8 { return write_vary_of_many(mut head) }
+    head.fields.remove_known(.Vary)
+    let _ = head.fields.append_with("vary", .Vary, clean) { out =>
+        for i in 0..n {
+            push_within(mut out, old[i].start.to_u64(), old[i].end.to_u64())
+            out.push_str(", ")
+        }
+        out.push_str("Accept-Encoding")
+    }
+}
+
+/// With so many Vary fields, one more is simplest.
+fn write_vary_of_many(mut head: msg.ResponseHead) { head.fields.append_own(.Vary, "Accept-Encoding") }
+
+/// The index of the first live field tagged `tag`, or the table's length.
+fn field_index(f: msg.Fields, tag: msg.Known) -> u64 {
+    let n = f.table.len()
+    if !f.may_have(tag) { return n }
+    let i: u64 = 0
+    while i < n && !(f.table[i].live && f.table[i].tag == tag) { i += 1 }
+    i
+}
+
+/// Appends a copy of the buffer's own bytes `from..to`.
+fn push_within(mut b: std.bytes.Bytes, from: u64, to: u64) {
+    let at = b.len()
+    b.resize(at + to - from, 0)
+    b.copy_within(at, from, to - from)
+}
+
+/// Whether a media type is worth compressing: text except event streams, the structured `+json`
+/// and `+xml` types, and the application, image and font formats that are not compressed already.
+/// Wider than `files.compressible`, which is about files on disk and their types.
+fn is_compressible(content_type: [u8]) -> bool {
+    let media = content_type[0..content_type.find_byte(0, content_type.len(), ';')].trim_ascii()
+    let slash = media.find_byte(0, media.len(), '/')
+    if slash == media.len() { return false }
+    let kind = media[0..slash]
+    let subtype = media[slash + 1..media.len()]
+    if msg.eq_ignore_case(kind, "text") { return !msg.eq_ignore_case(subtype, "event-stream") }
+    if ends_in(subtype, "+json") || ends_in(subtype, "+xml") { return true }
+    if msg.eq_ignore_case(kind, "application") { return is_one_of(subtype, APPLICATION) }
+    if msg.eq_ignore_case(kind, "image") { return is_one_of(subtype, IMAGE) }
+    msg.eq_ignore_case(kind, "font") && is_one_of(subtype, FONT)
+}
+
+const APPLICATION: [str; 17] = [
+    "json", "javascript", "x-javascript", "ecmascript", "xml", "wasm", "x-ndjson", "graphql",
+    "vnd.ms-fontobject", "x-font-ttf", "x-font-opentype", "rtf", "x-sh", "x-tar", "x-yaml", "yaml", "toml",
+]
+const IMAGE: [str; 3] = ["bmp", "x-icon", "vnd.microsoft.icon"]
+const FONT: [str; 3] = ["ttf", "otf", "collection"]
+
+fn is_one_of(d: [u8], names: [str]) -> bool {
+    for name in names { if msg.eq_ignore_case(d, name) { return true } }
+    false
+}
+
+/// Whether `d` is longer than `suffix` and ends in it, in any case.
+fn ends_in(d: [u8], suffix: str) -> bool {
+    d.len() > suffix.len() && msg.eq_ignore_case(d[d.len() - suffix.len()..d.len()], suffix)
+}

@@ -159,10 +159,38 @@ is written unless the answer is a `Status`, which goes through the error routes.
 ### encode
 
 ```
-encode.decide(set: plan.Encodings, req: msg.RequestHead, mut head: msg.ResponseHead, len: Option<u64>, mut x) -> Option<plan.Encoding>
-encode.Stream.open(e: plan.Encoding, len: Option<u64>) -> Stream
-encode.Stream.push(mut s, d: [u8], mut out: Bytes)     encode.Stream.flush(mut s, mut out)     encode.Stream.finish(mut s, mut out)
+encode.strip_etag_suffix(set: plan.Encodings, mut req: msg.RequestHead) -> Option<plan.Encoding>
+                                                        once routing is done and before the terminal; into x.pending.revalidates
+encode.revalidated(e: plan.Encoding, mut head)          for a 304 with x.pending.revalidates
+encode.decide(set: plan.Encodings, req: msg.RequestHead, head: msg.ResponseHead, len: Option<u64>) -> encode.Decision
+enum Decision { Unchanged, Identity, Encode(plan.Encoding) }
+encode.encoded(e: plan.Encoding, mut head)              Content-Encoding, ETag suffix; no Content-Length, no Accept-Ranges
+encode.write_vary(mut head)                             writes the Vary that head.vary_accept_encoding asks for
+
+encode.Encoders: the compressors of one core
+    Encoders.new()
+    open(mut c, e) -> Option<Stream>                    `.None`: 32 zstd or 256 gzip bodies are in progress already
+    push(mut c, s: Stream, d: [u8], mut out: Bytes)     compresses; appends what fills a block
+    flush(mut c, s, mut out)                            everything pushed is decodable from `out`
+    finish(mut c, s, mut out)                           the end of the body; the compressor goes back
+    abandon(mut c, s)                                   the same without an end; nothing after `finish`
+    whole(mut c, e, d: [u8], mut out) -> bool           a body in memory, at once, with a length to announce
+    live(c, e) -> u64
+struct Stream                                           Copy; a job keeps it beside its source
 ```
+
+After the header edits, `decide` with `x.pending.encode`; `len` is the length of the representation,
+so for a HEAD proxied to an origin the Content-Length it declared. Then:
+
+- `Unchanged`: nothing. `Identity`: `head.vary_accept_encoding = true`.
+- `Encode(e)` for a HEAD: `encoded(e, head)`, and the length is unknown (no Content-Length).
+- `Encode(e)` for a body in memory: `whole`, `encoded`, and the length of the output.
+- `Encode(e)` for a file or an origin's body: `open`; `.None` leaves the response and its head as
+  they are, else `encoded` and a body of unknown length.
+
+`write_vary` comes last in every case. A driver pushes each piece of the source it reads and calls
+`flush` before it waits for more of the source; while more is at hand it need not. It calls
+`abandon` when the job ends early.
 
 ### h1
 

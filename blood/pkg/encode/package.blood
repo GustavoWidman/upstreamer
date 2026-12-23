@@ -1,0 +1,11 @@
+/// Compressed responses: when a response is compressed, what its head says then, and the
+/// streaming zstd and gzip encoders.
+Package {
+    name: "encode"
+    caps: []
+    deps: [
+        Dep { name: "msg" }
+        Dep { name: "plan" }
+        Dep { name: "files", allow_ffi: true }
+    ]
+}

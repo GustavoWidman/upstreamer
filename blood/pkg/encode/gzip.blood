@@ -1,0 +1,49 @@
+namespace encode
+
+/// Header of a member without a name, a time or a comment (RFC 1952).
+const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]
+const STORED_MAX: u64 = 65535
+
+/// A gzip stream.
+struct Gzip {
+    started: bool,
+    crc: u32,
+    /// Input bytes modulo 2^32.
+    size: u32,
+}
+
+fn Gzip.new() -> Gzip { Gzip { started: false, crc: 0, size: 0 } }
+
+fn Gzip.reset(mut g: Gzip) {
+    g.started = false
+    g.crc = 0
+    g.size = 0
+}
+
+fn Gzip.push(mut g: Gzip, d: [u8], mut out: std.bytes.Bytes) {
+    if !g.started {
+        g.started = true
+        out.push_bytes(GZIP_HEADER)
+    }
+    g.crc = std.hash.crc32_from(g.crc, d)
+    g.size = g.size.wrapping_add((d.len() & 0xffff_ffff).to_u32())
+    let at: u64 = 0
+    while at < d.len() {
+        let end = std.num.min(at + STORED_MAX, d.len())
+        out.push_byte(0)
+        out.push_u16_le((end - at).to_u16())
+        out.push_u16_le((STORED_MAX - (end - at)).to_u16())
+        out.push_bytes(d[at..end])
+        at = end
+    }
+}
+
+fn Gzip.flush(mut g: Gzip, mut out: std.bytes.Bytes) { if !g.started { g.push([], mut out) } }
+
+fn Gzip.finish(mut g: Gzip, mut out: std.bytes.Bytes) {
+    g.flush(mut out)
+    out.push_bytes([1, 0, 0, 0xff, 0xff])
+    out.push_u32_le(g.crc)
+    out.push_u32_le(g.size)
+    g.reset()
+}
