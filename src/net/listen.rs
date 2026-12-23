@@ -80,7 +80,7 @@ fn tune(sock: &socket2::Socket, transport: SocketKind) -> io::Result<()> {
             // Accepted sockets inherit these from the listener, so accept costs no setsockopt.
             sock.set_tcp_nodelay(true)?;
             sock.set_tcp_keepalive(&keepalive())?;
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "epitaph"))]
             {
                 setsockopt_int(sock, libc::IPPROTO_TCP, libc::TCP_DEFER_ACCEPT, 1)?;
                 // Best effort: the sysctl may disable server-side Fast Open.
@@ -125,7 +125,7 @@ impl Inherited {
             .as_socket()
             .filter(|addr| addr.port() != 0)
             .ok_or_else(|| io::Error::other("not bound to an IP address and port"))?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "epitaph"))]
         if transport == SocketKind::Tcp
             && getsockopt_int(&sock, libc::SOL_SOCKET, libc::SO_ACCEPTCONN)? == 0
         {
@@ -176,7 +176,7 @@ fn keepalive() -> TcpKeepalive {
         .with_retries(KEEPALIVE_PROBES)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "epitaph"))]
 pub(super) fn setsockopt_int(
     sock: &socket2::Socket,
     level: libc::c_int,
@@ -200,7 +200,7 @@ pub(super) fn setsockopt_int(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "epitaph"))]
 fn getsockopt_int(
     sock: &socket2::Socket,
     level: libc::c_int,
@@ -253,7 +253,7 @@ impl Listener {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "epitaph"))]
 fn accept(listener: std::os::fd::RawFd) -> io::Result<(OwnedFd, SockAddr)> {
     // SAFETY: `try_init` hands a zeroed storage and its length to accept4.
     unsafe {
@@ -274,7 +274,7 @@ fn accept(listener: std::os::fd::RawFd) -> io::Result<(OwnedFd, SockAddr)> {
 }
 
 /// Development hosts without accept4: accept, then flag the descriptor.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "epitaph")))]
 fn accept(listener: std::os::fd::RawFd) -> io::Result<(OwnedFd, SockAddr)> {
     // SAFETY: `try_init` hands a zeroed storage and its length to accept.
     let (fd, addr) = unsafe {
@@ -374,7 +374,7 @@ mod tests {
         let file = tempfile::tempfile().unwrap();
         assert!(Inherited::identify(file.into()).is_err(), "not a socket");
 
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "epitaph")) {
             let bound =
                 socket2::Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
             let any: SocketAddr = "127.0.0.1:0".parse().unwrap();

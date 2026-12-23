@@ -1133,7 +1133,7 @@ async fn control(core: Rc<Core>, mut rx: mpsc::UnboundedReceiver<ToCore>, ended:
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "epitaph"))]
 fn pin(cpu: usize) -> io::Result<()> {
     // SAFETY: a zeroed cpu_set_t is the empty set; the size passed is the set's.
     unsafe {
@@ -1147,14 +1147,14 @@ fn pin(cpu: usize) -> io::Result<()> {
 }
 
 /// Other systems have no affinity API this crate uses; their threads float.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "epitaph")))]
 fn pin(_cpu: usize) -> io::Result<()> {
     Ok(())
 }
 
 /// The CPUs this process may run on (systemd `CPUAffinity=`, cgroup cpusets, `taskset`).
 pub(crate) fn allowed_cpus() -> Vec<usize> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "epitaph"))]
     {
         // SAFETY: sched_getaffinity fills the set whose size is passed.
         unsafe {
@@ -1718,7 +1718,7 @@ mod tests {
             "connections per core over {} cores: {per_core:?}",
             cores.len()
         );
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", target_os = "epitaph")) {
             assert!(
                 per_core.iter().all(|&n| n > 0),
                 "the kernel spreads connections over every core: {per_core:?}"
@@ -1727,7 +1727,7 @@ mod tests {
         assert_eq!(per_core.iter().sum::<u64>(), 400);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "epitaph"))]
     #[test]
     fn each_core_thread_is_pinned_to_its_cpu() {
         let cpus = allowed_cpus().into_iter().rev().take(2).collect::<Vec<_>>();

@@ -267,7 +267,7 @@ fn an_answer_goes_out_with_the_acknowledgement() {
 }
 
 /// Every datagram of a receive is handled, however many the kernel joined in its buffers.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "epitaph"))]
 #[test]
 fn no_datagram_of_a_long_receive_is_lost() {
     const SENDS: usize = 15;
@@ -577,7 +577,7 @@ fn a_blocked_send_goes_out() {
 
 /// A batch that comes back short leaves the socket unreadable without a receive to find that
 /// out, and a full batch leaves it readable, since more may wait.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "epitaph"))]
 #[tokio::test]
 async fn a_short_batch_gives_up_the_readiness() {
     let (fd, addr) = socket();

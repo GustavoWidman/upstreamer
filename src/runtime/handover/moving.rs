@@ -404,7 +404,7 @@ fn connected(fd: BorrowedFd<'_>) -> io::Result<()> {
     if sock.local_addr()?.as_socket().is_none() {
         return no("not an IP socket");
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "epitaph"))]
     if sock.protocol()? != Some(socket2::Protocol::TCP) {
         return no("not a TCP socket");
     }

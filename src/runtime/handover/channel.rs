@@ -203,9 +203,9 @@ fn receive(sock: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<us
         iov_base: buf.as_mut_ptr().cast(),
         iov_len: buf.len(),
     };
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "epitaph"))]
     let flags = libc::MSG_CMSG_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "epitaph")))]
     let flags = 0;
     // SAFETY: the message header points at the two buffers above, with their sizes, for the
     // duration of the call; every descriptor the kernel put into the control buffer is new
@@ -227,7 +227,7 @@ fn receive(sock: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<us
                 let data = libc::CMSG_DATA(header).cast::<RawFd>();
                 for i in 0..bytes / size_of::<RawFd>() {
                     let fd = OwnedFd::from_raw_fd(data.add(i).read_unaligned());
-                    #[cfg(not(target_os = "linux"))]
+                    #[cfg(not(any(target_os = "linux", target_os = "epitaph")))]
                     libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
                     fds.push(fd);
                 }
