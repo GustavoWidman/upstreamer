@@ -284,3 +284,21 @@ fn pn_len_for(pn: u64, largest_acked: Option<u64>) -> u64 {
     let range = if largest_acked is .Some(a) { 2 * (pn - a) } else { 2 * (pn + 1) }
     if range < 0x100 { 1 } else if range < 0x10000 { 2 } else if range < 0x1000000 { 3 } else { 4 }
 }
+
+/// Makes the keys those of `from`.
+fn Keys.assign(mut k: Keys, from: Keys) {
+    k.suite = from.suite
+    k.secret = from.secret
+    k.hp = from.hp
+    k.live = from.live
+    if from.live { k.derive_aead() }
+}
+
+/// Moves the keys one key update on (RFC 9001 section 6.1).
+fn Keys.advance(mut k: Keys) {
+    let n = k.suite.secret_len()
+    let next: [u8; 48] = [0u8; 48]
+    expand_label(k.suite, k.secret[0..n], b"quic ku", mut next[0..n])
+    k.secret = next
+    k.derive_aead()
+}

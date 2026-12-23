@@ -1,89 +1,444 @@
 namespace quic
 
+@derive(Copy)
+struct Timer {
+    at: u64,
+    conn: u32,
+    gen: u32,
+}
+
+/// A datagram the endpoint itself answers with, to a client that has no connection.
+@derive(Copy)
+struct Reply {
+    to: Addr,
+    from: Addr,
+    at: u64,
+    len: u64,
+}
+
+/// Answers of the endpoint itself that wait to be sent. A flood gets no more than these.
+const REPLY_MAX: u64 = 64
+
 /// Every connection of one UDP socket. It is given datagrams and the time and gives back
 /// datagrams, events and the next time it wants to be called; it reads no clock and no socket.
 pub struct Endpoint {
-    priv cfg: Config,
-    priv events: Vec<Event>,
+    priv env: Env,
+    priv conns: Vec<Conn>,
+    priv gens: Vec<u32>,
+    priv free: Vec<u32>,
+    /// The connection of the destination id of a client's first packet, by the id's hash.
+    priv initials: IdMap,
+    priv initial_key: std.crypto.SipKey,
+    /// A heap of the times the connections asked to be woken at, the earliest first.
+    priv timers: Vec<Timer>,
+    /// The connections that may have something to send, in turn.
+    priv sendq: Vec<u32>,
+    priv send_head: u64,
+    priv replies: std.bytes.Bytes,
+    priv reply_list: Vec<Reply>,
+    priv reply_head: u64,
+    priv token: std.bytes.Bytes,
+    priv rx: Keys,
+    priv tx: Keys,
     priv accepting: bool,
     priv open: u64,
+    priv handshakes: u64,
+    priv now: u64,
 }
 
 pub fn Endpoint.new(move cfg: Config) -> Endpoint {
-    Endpoint { cfg, events: [], accepting: true, open: 0 }
+    let env = Env.new(move cfg)
+    let k: [u8; 16] = [0u8; 16]
+    for i in 0..16u64 { k[i] = env.rng.byte() }
+    let seed = env.rng.u64()
+    Endpoint {
+        env, conns: [], gens: [], free: [], initials: IdMap.new(seed),
+        initial_key: std.crypto.SipKey.from_bytes(k), timers: [], sendq: [], send_head: 0,
+        replies: std.bytes.Bytes.new(), reply_list: [], reply_head: 0, token: std.bytes.Bytes.new(),
+        rx: Keys.blank(), tx: Keys.blank(), accepting: true, open: 0, handshakes: 0, now: 0,
+    }
+}
+
+fn Endpoint.lookup(e: Endpoint, d: [u8], h: Header) -> Option<u64> {
+    if h.dcid_len == CID_LEN {
+        if e.env.cids.get(std.bytes.load_u64_be(d, h.dcid_at)) is .Some(i) { return .Some(i.to_u64()) }
+    }
+    if h.kind != .Short && h.dcid_len >= 8 {
+        let dcid = d[h.dcid_at..(h.dcid_at + h.dcid_len)]
+        if e.initials.get(e.initial_key.hash13(dcid)) is .Some(i) {
+            if e.conns[i.to_u64()].live && e.conns[i.to_u64()].odcid.is(dcid) { return .Some(i.to_u64()) }
+        }
+    }
+    .None
+}
+
+fn Endpoint.alloc(mut e: Endpoint) -> u32 {
+    if e.free.len() > 0 { return e.free.pop() ?? 0 }
+    e.conns.push(Conn.dead())
+    e.gens.push(0)
+    (e.conns.len() - 1).to_u32()
+}
+
+/// Gives a dead connection's slot back.
+fn Endpoint.release(mut e: Endpoint, i: u64) {
+    e.conns[i].free(mut e.env)
+    if e.conns[i].has_odcid_key { e.initials.remove(e.conns[i].odcid_key) }
+    if e.conns[i].counted { e.handshakes -= 1 }
+    e.conns[i] = Conn.dead()
+    e.gens[i] = if e.gens[i] == 0xffff_ffff { 0 } else { e.gens[i] + 1 }
+    e.free.push(i.to_u32())
+    e.open -= 1
+}
+
+fn Endpoint.timer_push(mut e: Endpoint, t: Timer) {
+    e.timers.push(t)
+    let i = e.timers.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if e.timers[up].at <= e.timers[i].at { break }
+        let x = e.timers[up]
+        e.timers[up] = e.timers[i]
+        e.timers[i] = x
+        i = up
+    }
+}
+
+fn Endpoint.timer_pop(mut e: Endpoint) -> Timer {
+    let top = e.timers[0]
+    let last = e.timers.len() - 1
+    e.timers[0] = e.timers[last]
+    e.timers.truncate(last)
+    let i: u64 = 0
+    while true {
+        let l = 2 * i + 1
+        if l >= last { break }
+        let m = if l + 1 < last && e.timers[l + 1].at < e.timers[l].at { l + 1 } else { l }
+        if e.timers[i].at <= e.timers[m].at { break }
+        let x = e.timers[m]
+        e.timers[m] = e.timers[i]
+        e.timers[i] = x
+        i = m
+    }
+    top
+}
+
+/// Looks at a connection after anything was done to it: a dead one is let go of, another is
+/// woken when it asks. Answers whether the connection is still there.
+fn Endpoint.settle(mut e: Endpoint, i: u64, now: u64) -> bool {
+    if e.conns[i].counted && (e.conns[i].complete || e.conns[i].state >= ST_CLOSING) {
+        e.conns[i].counted = false
+        e.handshakes -= 1
+    }
+    if e.conns[i].state == ST_DEAD {
+        e.release(i)
+        return false
+    }
+    let t = e.conns[i].deadline()
+    if t == NEVER || t >= e.conns[i].scheduled { return true }
+    // A time that is past is run by the next `expire`, not by the one that may be running.
+    if t <= now { t = now + 1 }
+    e.conns[i].scheduled = t
+    e.timer_push(Timer { at: t, conn: i.to_u32(), gen: e.gens[i] })
+    true
+}
+
+/// Settles a connection that may have something to send, and queues it to.
+fn Endpoint.after(mut e: Endpoint, i: u64, now: u64) {
+    if e.settle(i, now) { e.wake(i) }
+}
+
+fn Endpoint.wake(mut e: Endpoint, i: u64) {
+    if !e.conns[i].in_sendq {
+        e.conns[i].in_sendq = true
+        e.sendq.push(i.to_u32())
+    }
+}
+
+/// Room for one more answer of the endpoint's own: where it starts in `replies`.
+fn Endpoint.reply_room(e: Endpoint) -> bool {
+    e.reply_list.len() - e.reply_head < REPLY_MAX
+}
+
+/// Answers a packet of a version that is not spoken here (RFC 9000 section 6).
+fn Endpoint.negotiate(mut e: Endpoint, from: Addr, to: Addr, d: [u8], h: Header) {
+    if !e.reply_room() || h.dcid_len > 255 || h.scid_len > 255 { return }
+    let at = e.replies.len()
+    let random = e.env.rng.byte()
+    put_version_negotiation(mut e.replies, d[h.dcid_at..(h.dcid_at + h.dcid_len)], d[h.scid_at..(h.scid_at + h.scid_len)], random)
+    e.reply_list.push(Reply { to: from, from: to, at, len: e.replies.len() - at })
+}
+
+/// Answers a client's first packet with a CONNECTION_CLOSE and keeps nothing of it.
+fn Endpoint.refuse(mut e: Endpoint, from: Addr, to: Addr, d: [u8], h: Header, code: u64) {
+    if !e.reply_room() { return }
+    let dcid = d[h.dcid_at..(h.dcid_at + h.dcid_len)]
+    initial_keys(dcid, mut e.rx, mut e.tx)
+    e.env.payload.clear()
+    put_close(mut e.env.payload, code, 0, false, b"")
+    let at = e.replies.len()
+    let len_at = put_long_header(mut e.replies, .Initial, Cid.from(d[h.scid_at..(h.scid_at + h.scid_len)]), Cid.from(dcid), b"", 0, 1)
+    set_length(mut e.replies, len_at, 1 + e.env.payload.len() + TAG_LEN)
+    e.tx.seal(mut e.replies, at, len_at + 2, 1, 0, e.env.payload.view_of())
+    e.reply_list.push(Reply { to: from, from: to, at, len: e.replies.len() - at })
+}
+
+/// Asks a client to show that it receives at its address (RFC 9000 section 8.1.2).
+fn Endpoint.retry(mut e: Endpoint, now: u64, from: Addr, to: Addr, d: [u8], h: Header) {
+    if !e.reply_room() { return }
+    let dcid = d[h.dcid_at..(h.dcid_at + h.dcid_len)]
+    let cid = e.env.new_cid()
+    e.token.clear()
+    e.env.put_token(mut e.token, now, from, cid, dcid)
+    let at = e.replies.len()
+    let random = e.env.rng.byte()
+    put_retry(mut e.replies, dcid, d[h.scid_at..(h.scid_at + h.scid_len)], Cid.from_key(cid), e.token.view_of(), random, mut e.env.scratch)
+    e.reply_list.push(Reply { to: from, from: to, at, len: e.replies.len() - at })
+}
+
+/// Answers a packet for a connection this endpoint issued an id to and no longer has, so that
+/// the peer gives the connection up (RFC 9000 section 10.3).
+fn Endpoint.stateless_reset(mut e: Endpoint, from: Addr, to: Addr, d: [u8]) {
+    // The answer is shorter than what it answers, so two endpoints cannot answer each other
+    // for ever, and no shorter than the shortest packet a reset can pass for.
+    if !e.reply_room() || d.len() < 43 { return }
+    let id = std.bytes.load_u64_be(d, 1)
+    if !cid_valid(e.env.cid_key, id) { return }
+    if e.env.cfg.core is .Some(core) {
+        if (id >> 56) != core.to_u64() { return }
+    }
+    let most = d.len() - TAG_LEN - 1
+    let pad = if most <= 38 { most } else { 38 + e.env.rng.u64() % min_u64(most - 38, 64) }
+    let at = e.replies.len()
+    e.replies.push_byte(0x40 | (e.env.rng.byte() & 0x3f))
+    for _ in 1..pad { e.replies.push_byte(e.env.rng.byte()) }
+    let token = e.env.reset_token(id)
+    e.replies.push_bytes(token)
+    e.reply_list.push(Reply { to: from, from: to, at, len: e.replies.len() - at })
+}
+
+/// A client's first packet for which there is no connection.
+fn Endpoint.on_initial(mut e: Endpoint, now: u64, from: Addr, to: Addr, ecn: u8, mut d: [u8], h: Header, certs: tls13.Context) {
+    if d.len() < MIN_INITIAL_SIZE || h.dcid_len < 8 { return }
+    if !e.accepting || e.open >= e.env.cfg.max_connections {
+        e.refuse(from, to, d, h, CONNECTION_REFUSED)
+        return
+    }
+    let odcid = Cid.from(d[h.dcid_at..(h.dcid_at + h.dcid_len)])
+    let retried = false
+    let local: u64 = 0
+    // Only a Retry packet hands out a token, and names an id of this endpoint for the client
+    // to send it to. Any other token is as good as none.
+    if h.token_len > 0 && h.dcid_len == CID_LEN && cid_valid(e.env.cid_key, odcid.key()) {
+        let opened = e.env.open_token(now, from, d[h.dcid_at..(h.dcid_at + h.dcid_len)], d[h.token_at..(h.token_at + h.token_len)])
+        let .Some(original) = opened else {
+            e.refuse(from, to, d, h, INVALID_TOKEN)
+            return
+        }
+        local = odcid.key()
+        odcid = original
+        retried = true
+    }
+    if !retried {
+        if e.handshakes >= e.env.cfg.retry_above {
+            e.retry(now, from, to, d, h)
+            return
+        }
+        local = e.env.new_cid()
+    }
+    let slot = e.alloc()
+    let i = slot.to_u64()
+    let handle = Handle { index: slot, gen: e.gens[i] }
+    e.conns[i] = Conn.accept(mut e.env, handle, now, from, to, odcid, d[h.dcid_at..(h.dcid_at + h.dcid_len)], d[h.scid_at..(h.scid_at + h.scid_len)], local, retried)
+    if !retried {
+        let key = e.initial_key.hash13(d[h.dcid_at..(h.dcid_at + h.dcid_len)])
+        e.initials.insert(key, slot)
+        e.conns[i].odcid_key = key
+        e.conns[i].has_odcid_key = true
+    }
+    e.open += 1
+    e.handshakes += 1
+    e.conns[i].counted = true
+    e.conns[i].receive(mut e.env, now, from, to, ecn, mut d, certs)
+    // What was no packet of a handshake leaves nothing behind.
+    if !e.conns[i].rx_any { e.conns[i].state = ST_DEAD }
+    e.after(i, now)
 }
 
 /// Takes one datagram that arrived from `from` on the local address `to` with the ECN bits
-/// `ecn`. The datagram is decrypted in place.
-pub fn Endpoint.receive(mut e: Endpoint, now_ns: u64, from: Addr, to: Addr, ecn: u8, mut d: [u8], certs: Certs) {
+/// `ecn`. The datagram is decrypted in place. `certs` is what the TLS handshake of a new
+/// connection picks its certificate from.
+pub fn Endpoint.receive(mut e: Endpoint, now_ns: u64, from: Addr, to: Addr, ecn: u8, mut d: [u8], certs: tls13.Context) {
+    e.now = max_u64(e.now, now_ns)
+    let .Some(h) = parse_header(d, 0) else { return }
+    if h.kind == .Negotiation { return }
+    if h.kind == .Unsupported {
+        if d.len() >= MIN_INITIAL_SIZE { e.negotiate(from, to, d, h) }
+        return
+    }
+    if e.lookup(d, h) is .Some(i) {
+        e.conns[i].receive(mut e.env, now_ns, from, to, ecn, mut d, certs)
+        e.after(i, now_ns)
+        return
+    }
+    if h.kind == .Short {
+        e.stateless_reset(from, to, d)
+    } else if h.kind == .Initial {
+        e.on_initial(now_ns, from, to, ecn, mut d, h, certs)
+    }
 }
 
 /// Fills `out` with the next datagrams to send, at most `max_datagrams` of them, all to one
 /// address. `.None` when nothing is ready at `now_ns`; `deadline` says when to ask again.
 pub fn Endpoint.transmit(mut e: Endpoint, now_ns: u64, max_datagrams: u64, mut out: std.bytes.Bytes) -> Option<Transmit> {
+    e.now = max_u64(e.now, now_ns)
+    out.clear()
+    if e.reply_head < e.reply_list.len() {
+        let r = e.reply_list[e.reply_head]
+        e.reply_head += 1
+        out.push_bytes(e.replies.view_range(r.at, r.at + r.len))
+        if e.reply_head == e.reply_list.len() {
+            e.reply_list.clear()
+            e.replies.clear()
+            e.reply_head = 0
+        }
+        return .Some(Transmit { to: r.to, from: r.from, ecn: 0, len: r.len, segment: r.len })
+    }
+    while e.send_head < e.sendq.len() {
+        let i = e.sendq[e.send_head].to_u64()
+        e.send_head += 1
+        if !e.conns[i].live { continue }
+        e.conns[i].in_sendq = false
+        let sent = e.conns[i].transmit(mut e.env, now_ns, max_datagrams, mut out)
+        if sent is .Some(t) {
+            // It may have more: it goes to the back, behind the others that wait.
+            e.after(i, now_ns)
+            return .Some(t)
+        }
+        let _ = e.settle(i, now_ns)
+    }
+    e.sendq.clear()
+    e.send_head = 0
     .None
 }
 
 /// When `expire` has work, in the clock of `now_ns`.
 pub fn Endpoint.deadline(e: Endpoint) -> Option<u64> {
-    .None
+    if e.timers.len() > 0 { .Some(e.timers[0].at) } else { .None }
 }
 
 /// Runs the timers that are due at `now_ns`.
 pub fn Endpoint.expire(mut e: Endpoint, now_ns: u64) {
+    e.now = max_u64(e.now, now_ns)
+    while e.timers.len() > 0 && e.timers[0].at <= now_ns {
+        let t = e.timer_pop()
+        let i = t.conn.to_u64()
+        if !e.conns[i].live || e.gens[i] != t.gen { continue }
+        if t.at >= e.conns[i].scheduled { e.conns[i].scheduled = NEVER }
+        e.conns[i].expire(mut e.env, now_ns)
+        e.after(i, now_ns)
+    }
 }
 
 pub fn Endpoint.next_event(mut e: Endpoint) -> Option<Event> {
-    .None
+    if e.env.event_head >= e.env.events.len() { return .None }
+    let ev = e.env.events[e.env.event_head]
+    e.env.event_head += 1
+    if e.env.event_head == e.env.events.len() {
+        e.env.events.clear()
+        e.env.event_head = 0
+    }
+    .Some(ev)
+}
+
+/// The slot of a connection that is open: one that was `Connected` and is not `Closed`.
+fn Endpoint.find(e: Endpoint, conn: Handle) -> Option<u64> {
+    let i = conn.index.to_u64()
+    if i >= e.conns.len() || !e.conns[i].live || e.gens[i] != conn.gen || e.conns[i].state != ST_OPEN { return .None }
+    .Some(i)
 }
 
 /// Appends up to `max` bytes of the stream to `out`, in order.
 pub fn Endpoint.read(mut e: Endpoint, conn: Handle, stream: u64, mut out: std.bytes.Bytes, max: u64) -> Read {
-    Read { n: 0, end: false }
+    let .Some(i) = e.find(conn) else { return Read { n: 0, end: false } }
+    let got = e.conns[i].streams.read(mut e.env.pool, stream, mut out, max)
+    e.wake(i)
+    got
 }
 
 /// Takes bytes of `d` to send on the stream and answers how many: fewer than `d.len()` when the
 /// client's flow control or the connection's `send_window` leaves no more room, after which a
 /// `Writable` event follows.
 pub fn Endpoint.write(mut e: Endpoint, conn: Handle, stream: u64, d: [u8]) -> u64 {
-    0
+    let .Some(i) = e.find(conn) else { return 0 }
+    let n = e.conns[i].streams.write(stream, d)
+    e.wake(i)
+    n
 }
 
 /// How many bytes a `write` on the stream takes now.
 pub fn Endpoint.room(e: Endpoint, conn: Handle, stream: u64) -> u64 {
-    0
+    let .Some(i) = e.find(conn) else { return 0 }
+    e.conns[i].streams.room(stream)
 }
 
 /// Ends the stream after the bytes written so far.
 pub fn Endpoint.finish(mut e: Endpoint, conn: Handle, stream: u64) {
+    let .Some(i) = e.find(conn) else { return }
+    e.conns[i].streams.finish(stream)
+    e.wake(i)
 }
 
 /// Abandons sending on the stream (RESET_STREAM). Bytes written and not delivered are dropped.
 pub fn Endpoint.reset(mut e: Endpoint, conn: Handle, stream: u64, code: u64) {
+    let .Some(i) = e.find(conn) else { return }
+    e.conns[i].streams.reset(stream, min_u64(code, VARINT_MAX))
+    e.wake(i)
 }
 
 /// Asks the client to send no more on the stream (STOP_SENDING) and discards what arrives.
 pub fn Endpoint.stop(mut e: Endpoint, conn: Handle, stream: u64, code: u64) {
+    let .Some(i) = e.find(conn) else { return }
+    e.conns[i].streams.stop(mut e.env.pool, stream, min_u64(code, VARINT_MAX))
+    e.wake(i)
 }
 
 /// Opens a stream only this side sends on. `.None` while the client's limit allows none.
 pub fn Endpoint.open_uni(mut e: Endpoint, conn: Handle) -> Option<u64> {
-    .None
+    let i = e.find(conn)?
+    e.conns[i].streams.open(false)
 }
 
 /// Opens a stream both sides send on. `.None` while the client's limit allows none.
 pub fn Endpoint.open_bidi(mut e: Endpoint, conn: Handle) -> Option<u64> {
-    .None
+    let i = e.find(conn)?
+    e.conns[i].streams.open(true)
 }
 
 /// Closes the connection with an application error code. What was written and not delivered is
-/// lost. A `Closed` event follows once the close has been sent and the draining period is over.
+/// lost: `is_delivered` says when nothing is. `Closed` follows at once, and the client is told
+/// for as long as it keeps sending, up to three probe timeouts.
 pub fn Endpoint.close(mut e: Endpoint, conn: Handle, code: u64, reason: [u8]) {
+    let .Some(i) = e.find(conn) else { return }
+    e.conns[i].close(mut e.env, e.now, min_u64(code, VARINT_MAX), 0, true, reason, .Local)
+    e.after(i, e.now)
 }
 
 /// Closes every connection and accepts no other.
 pub fn Endpoint.close_all(mut e: Endpoint, code: u64, reason: [u8]) {
     e.accepting = false
+    for i in 0..e.conns.len() {
+        if !e.conns[i].live || e.conns[i].state >= ST_CLOSING { continue }
+        e.conns[i].close(mut e.env, e.now, min_u64(code, VARINT_MAX), 0, true, reason, .Local)
+        e.after(i, e.now)
+    }
+}
+
+/// Whether the client has acknowledged every byte written to the connection's streams and
+/// every end and reset asked for, so that a `close` loses nothing. False for a connection
+/// that is not open.
+pub fn Endpoint.is_delivered(e: Endpoint, conn: Handle) -> bool {
+    let .Some(i) = e.find(conn) else { return false }
+    e.conns[i].streams.is_delivered()
 }
 
 /// Whether connection attempts are accepted. One that is not is refused with CONNECTION_REFUSED.
@@ -91,22 +446,40 @@ pub fn Endpoint.set_accepting(mut e: Endpoint, accepting: bool) {
     e.accepting = accepting
 }
 
-/// How many connections the endpoint holds, those that are closing among them.
+/// How many connections the endpoint holds: those whose handshake is not done and those that
+/// are closing among them.
 pub fn Endpoint.connections(e: Endpoint) -> u64 {
     e.open
 }
 
 /// The client's address, which changes when the client migrates.
 pub fn Endpoint.remote(e: Endpoint, conn: Handle) -> Option<Addr> {
-    .None
+    let i = e.find(conn)?
+    .Some(e.conns[i].path.remote)
 }
 
 /// Appends the server name the client asked for, and answers whether it sent one.
 pub fn Endpoint.server_name(e: Endpoint, conn: Handle, mut out: std.bytes.Bytes) -> bool {
-    false
+    let .Some(i) = e.find(conn) else { return false }
+    e.conns[i].tls.put_server_name(mut out)
 }
 
 /// Appends the application protocol the handshake agreed on.
 pub fn Endpoint.alpn(e: Endpoint, conn: Handle, mut out: std.bytes.Bytes) -> bool {
-    false
+    let .Some(i) = e.find(conn) else { return false }
+    e.conns[i].tls.put_alpn(mut out)
+}
+
+/// Starts a connection to a server at `to`, as a client: what the tests of this package talk
+/// to a server endpoint with. Its handle is good for `Endpoint`'s calls once `Connected`.
+fn Endpoint.connect(mut e: Endpoint, now_ns: u64, to: Addr, move name: tls.ServerName, move trust: tls13.Trust) -> Handle {
+    e.now = max_u64(e.now, now_ns)
+    let slot = e.alloc()
+    let i = slot.to_u64()
+    let handle = Handle { index: slot, gen: e.gens[i] }
+    let local = e.env.new_cid()
+    e.conns[i] = Conn.connect(mut e.env, handle, now_ns, to, local, move name, move trust)
+    e.open += 1
+    e.after(i, now_ns)
+    handle
 }

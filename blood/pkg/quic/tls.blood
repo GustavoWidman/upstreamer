@@ -1,0 +1,102 @@
+namespace quic
+
+/// The TLS handshake of a connection, a server's or a client's: the list of its side holds it.
+struct Tls {
+    server: Vec<tls13.Server>,
+    client: Vec<tls13.Client>,
+    /// What a client verifies the server's certificate against.
+    trust: Vec<tls13.Trust>,
+}
+
+fn Tls.none() -> Tls {
+    Tls { server: [], client: [], trust: [] }
+}
+
+fn Tls.wipe(mut t: Tls) {
+    if t.server.len() > 0 { t.server[0].wipe() }
+    if t.client.len() > 0 { t.client[0].wipe() }
+    t.server.clear()
+    t.client.clear()
+    t.trust.clear()
+}
+
+fn level_of(space: u64) -> tls13.Level {
+    if space == SPACE_INITIAL { .Initial } else if space == SPACE_HANDSHAKE { .Handshake } else { .Application }
+}
+
+fn suite_of(s: tls.CipherSuite) -> Suite {
+    if s == tls.CipherSuite.Aes256GcmSha384 {
+        .Aes256Gcm
+    } else if s == tls.CipherSuite.ChaCha20Poly1305Sha256 {
+        .ChaCha20Poly1305
+    } else {
+        .Aes128Gcm
+    }
+}
+
+/// Gives the handshake the bytes that arrived at the level of `space`. Answers the alert it
+/// failed with.
+fn Tls.feed(mut t: Tls, space: u64, d: [u8], ctx: tls13.Context) -> Option<u8> {
+    let level = level_of(space)
+    if t.server.len() > 0 {
+        return try { t.server[0].feed(level, d, ctx)?; .None } catch { tls13.Alert { code } => .Some(code) }
+    }
+    if t.client.len() > 0 && t.trust.len() > 0 {
+        return try { t.client[0].feed(level, d, t.trust[0])?; .None } catch { tls13.Alert { code } => .Some(code) }
+    }
+    .Some(80)
+}
+
+/// Appends what the handshake has to send at the level of `space`.
+fn Tls.take(mut t: Tls, space: u64, mut out: std.bytes.Bytes) {
+    if t.server.len() > 0 {
+        t.server[0].take(level_of(space), mut out)
+    } else if t.client.len() > 0 {
+        t.client[0].take(level_of(space), mut out)
+    }
+}
+
+fn Tls.secrets(t: Tls, space: u64) -> Option<tls13.Secrets> {
+    if t.server.len() > 0 {
+        t.server[0].secrets(level_of(space))
+    } else if t.client.len() > 0 {
+        t.client[0].secrets(level_of(space))
+    } else {
+        .None
+    }
+}
+
+fn Tls.is_complete(t: Tls) -> bool {
+    if t.server.len() > 0 {
+        t.server[0].is_complete()
+    } else if t.client.len() > 0 {
+        t.client[0].is_complete()
+    } else {
+        false
+    }
+}
+
+/// Appends the peer's transport parameters, which are empty until its first message is read.
+fn Tls.put_peer_params(t: Tls, mut out: std.bytes.Bytes) {
+    if t.server.len() > 0 {
+        out.push_bytes(t.server[0].peer_transport_params())
+    } else if t.client.len() > 0 {
+        out.push_bytes(t.client[0].peer_transport_params())
+    }
+}
+
+fn Tls.put_alpn(t: Tls, mut out: std.bytes.Bytes) -> bool {
+    let before = out.len()
+    if t.server.len() > 0 {
+        out.push_bytes(t.server[0].alpn())
+    } else if t.client.len() > 0 {
+        out.push_bytes(t.client[0].alpn())
+    }
+    out.len() > before
+}
+
+fn Tls.put_server_name(t: Tls, mut out: std.bytes.Bytes) -> bool {
+    let before = out.len()
+    if t.server.len() > 0 { out.push_bytes(t.server[0].server_name()) }
+    out.len() > before
+}

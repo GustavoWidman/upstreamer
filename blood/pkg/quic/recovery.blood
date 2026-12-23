@@ -334,3 +334,4 @@ fn Pacer.delay(mut p: Pacer, rtt: u64, bytes: u64, mtu: u64, window: u64, now: u
     let unscaled = rtt.to_f64() * missing.to_f64() / window.to_f64()
     .Some(add_capped(p.prev, f64_to_u64(unscaled * 0.8)))
 }
+const REC_PATH_CHALLENGE: u8 = 13

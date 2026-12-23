@@ -1,0 +1,274 @@
+namespace quic
+
+/// What the frames of one packet amounted to.
+struct Seen {
+    eliciting: bool,
+    /// A frame that is more than a probe of the path was among them (RFC 9000 section 9.1).
+    non_probing: bool,
+    /// False for a packet whose bytes could not be held: it counts as one that never arrived.
+    keep: bool,
+    challenge: u64,
+    has_challenge: bool,
+}
+
+/// Takes one datagram for this connection.
+fn Conn.receive(mut c: Conn, mut env: Env, now: u64, from: Addr, to: Addr, ecn: u8, mut d: [u8], ctx: tls13.Context) {
+    if c.state == ST_DEAD || c.state == ST_DRAINING { return }
+    let plain = std.bytes.Bytes.new()
+    std.mem.swap(mut plain, mut env.plain)
+    c.packets(mut env, mut plain, now, from, to, ecn, mut d, ctx)
+    std.mem.swap(mut plain, mut env.plain)
+    if c.state < ST_CLOSING { c.set_loss_timer(now) }
+}
+
+fn Conn.packets(mut c: Conn, mut env: Env, mut plain: std.bytes.Bytes, now: u64, from: Addr, to: Addr, ecn: u8, mut d: [u8], ctx: tls13.Context) {
+    let same = from == c.path.remote
+    // Only a client whose handshake is done may come from another address (RFC 9000 section 9).
+    if !same && (c.client || !c.complete) { return }
+    if same && !c.path.validated { c.path.received = add_capped(c.path.received, d.len()) }
+    let at: u64 = 0
+    let count: u64 = 0
+    let first_at: u64 = 0
+    let first_len: u64 = 0
+    while at < d.len() {
+        let .Some(h) = parse_header(d, at) else { break }
+        if h.kind == .Negotiation || h.kind == .Unsupported { break }
+        if h.kind == .Retry {
+            c.on_retry(mut env, d, at, h)
+            break
+        }
+        // Every packet of a datagram is for one connection (RFC 9000 section 12.2).
+        if count == 0 {
+            first_at = h.dcid_at
+            first_len = h.dcid_len
+        } else if h.dcid_len != first_len || !std.bytes.eq(d[h.dcid_at..(h.dcid_at + h.dcid_len)], d[first_at..(first_at + first_len)]) {
+            break
+        }
+        count += 1
+        let start = at
+        let end = h.end
+        at = end
+        if h.kind == .ZeroRtt { continue }
+        let space: u64 = if h.kind == .Initial { SPACE_INITIAL } else if h.kind == .Handshake { SPACE_HANDSHAKE } else { SPACE_APP }
+        if !c.spaces[space].rx.live || (space == SPACE_APP && !c.complete) { continue }
+        let .Some(pn_len) = c.spaces[space].rx.hp.unmask(mut d, start, h.pn_off, end) else { continue }
+        let first = d[start]
+        let truncated: u64 = 0
+        for i in 0..pn_len { truncated = (truncated << 8) | d[h.pn_off + i].to_u64() }
+        let largest: Option<u64> = if c.spaces[space].any_recvd { .Some(c.spaces[space].largest_recvd) } else { .None }
+        let pn = decode_pn(largest, truncated, 8 * pn_len)
+        let body = h.pn_off + pn_len
+        plain.clear()
+        let ok = false
+        let rotate = false
+        let current = true
+        if space == SPACE_APP {
+            current = (first & 0x04 != 0) == c.phase
+            if current {
+                ok = c.spaces[space].rx.open(d, start, body, end, pn, mut plain)
+            } else if c.rx_prev.live && pn < c.rx_first {
+                ok = c.rx_prev.open(d, start, body, end, pn, mut plain)
+            } else if c.rx_next.live && c.confirmed {
+                ok = c.rx_next.open(d, start, body, end, pn, mut plain)
+                rotate = ok
+            }
+        } else {
+            ok = c.spaces[space].rx.open(d, start, body, end, pn, mut plain)
+        }
+        if !ok {
+            if space == SPACE_APP && c.is_reset(d[start..end]) {
+                c.over(mut env, ST_DEAD, .Reset)
+                return
+            }
+            c.auth_failures += 1
+            if c.auth_failures >= c.spaces[space].rx.suite.integrity_limit() {
+                c.fail(mut env, now, AEAD_LIMIT_REACHED, 0)
+                return
+            }
+            continue
+        }
+        let reserved: u8 = if space == SPACE_APP { first & 0x18 } else { first & 0x0c }
+        if reserved != 0 || plain.len() == 0 {
+            c.fail(mut env, now, PROTOCOL_VIOLATION, 0)
+            return
+        }
+        if rotate {
+            c.rotate_keys(now)
+            c.rx_first = pn
+        } else if space == SPACE_APP && current {
+            c.rx_first = min_u64(c.rx_first, pn)
+        }
+        c.rx_any = true
+        if c.state == ST_CLOSING {
+            // A peer that keeps sending is told again, ever less often.
+            c.close_seen += 1
+            if (c.close_seen & (c.close_seen - 1)) == 0 { c.close_pending = true }
+            continue
+        }
+        if c.spaces[space].is_duplicate(pn) { continue }
+        if c.client && !c.rem_known && space == SPACE_INITIAL {
+            c.rem = Cid.from(d[h.scid_at..(h.scid_at + h.scid_len)])
+            c.rcids[0].cid = c.rem
+            c.rem_known = true
+        }
+        if !c.client && space == SPACE_HANDSHAKE {
+            // Only a client that got the Initial packet has the keys of this one.
+            c.path.validated = true
+            if c.spaces[SPACE_INITIAL].rx.live { c.discard_space(mut env, SPACE_INITIAL) }
+        }
+        let seen = Seen { eliciting: false, non_probing: false, keep: true, challenge: 0, has_challenge: false }
+        let fine = try {
+            c.frames(mut env, now, space, plain.view_of(), ctx, mut seen)?
+            true
+        } catch {
+            Close { code, frame } => {
+                c.fail(mut env, now, code, frame)
+                false
+            }
+        }
+        if !fine || c.state >= ST_CLOSING { return }
+        if !seen.keep { continue }
+        c.spaces[space].received(pn, now, seen.eliciting, ecn, MAX_ACK_DELAY, space != SPACE_APP)
+        c.restart_idle(now)
+        if !same && seen.non_probing && pn == c.spaces[space].largest_recvd {
+            c.migrate(mut env, now, from, to)
+            c.path.received = d.len()
+            same = true
+        }
+        if seen.has_challenge {
+            if same {
+                c.response = seen.challenge
+                c.response_pending = true
+            } else {
+                c.reply = seen.challenge
+                c.reply_to = from
+                c.reply_from = to
+                c.reply_pending = true
+            }
+        }
+    }
+}
+
+/// A client takes the server's Retry packet (RFC 9000 section 17.2.5): it sends its first
+/// flight again with the packet's token, to the packet's source id.
+fn Conn.on_retry(mut c: Conn, mut env: Env, d: [u8], at: u64, h: Header) {
+    if !c.client || c.retried || c.rx_any || h.token_len == 0 { return }
+    let n = d.len()
+    let tag = retry_tag(c.odcid.b[0..c.odcid.len], d[at..(n - TAG_LEN)], mut env.scratch)
+    let diff: u8 = 0
+    for i in 0..TAG_LEN { diff = diff | (tag[i] ^ d[n - TAG_LEN + i]) }
+    if diff != 0 { return }
+    let scid = Cid.from(d[h.scid_at..(h.scid_at + h.scid_len)])
+    c.retried = true
+    c.retry_cid = scid
+    c.rem = scid
+    c.rcids[0].cid = scid
+    c.token.clear()
+    c.token.push_bytes(d[h.token_at..(h.token_at + h.token_len)])
+    initial_keys(scid.b[0..scid.len], mut c.spaces[0].tx, mut c.spaces[0].rx)
+    let pn = c.spaces[0].sent.base
+    let end = c.spaces[0].sent.end()
+    while pn < end {
+        let s = c.spaces[0].sent.v[c.spaces[0].sent.index(pn)]
+        if !s.gone && s.in_flight { c.path.in_flight = sub_or_zero(c.path.in_flight, s.size) }
+        pn += 1
+    }
+    c.spaces[0].sent.len = 0
+    c.spaces[0].sent.head = 0
+    c.spaces[0].sent.base = c.spaces[0].next_pn
+    c.spaces[0].recs.drop_to(c.spaces[0].recs.end())
+    c.spaces[0].eliciting_in_flight = 0
+    c.spaces[0].crypto_tx.retransmit_all()
+}
+
+/// Moves to the next keys of the application level (RFC 9001 section 6).
+fn Conn.rotate_keys(mut c: Conn, now: u64) {
+    c.rx_prev.assign(c.spaces[SPACE_APP].rx)
+    c.spaces[SPACE_APP].rx.assign(c.rx_next)
+    c.rx_next.advance()
+    c.spaces[SPACE_APP].tx.advance()
+    c.phase = !c.phase
+    c.rx_first = NEVER
+    c.tx_first = c.spaces[SPACE_APP].next_pn
+    c.tx_count = 0
+    c.update_now = false
+    c.prev_until = add_capped(now, 3 * c.pto())
+}
+
+/// Takes the frames of one packet's payload.
+fn Conn.frames(mut c: Conn, mut env: Env, now: u64, space: u64, p: [u8], ctx: tls13.Context, mut seen: Seen) fails { Close } {
+    let at: u64 = 0
+    while at < p.len() {
+        let .Some(f) = read_frame(p, mut at) else { fail Close { code: FRAME_ENCODING_ERROR, frame: 0 } }
+        if f is .Padding { continue }
+        if f is .Ack { largest, delay, first, count, at: ranges, ecn, ce, .. } {
+            c.on_ack(mut env, now, space, p, largest, delay, first, count, ranges, ecn, ce)?
+            seen.non_probing = true
+            continue
+        }
+        if f is .Close { code, application, .. } {
+            if application && space != SPACE_APP { fail Close { code: PROTOCOL_VIOLATION, frame: FRAME_APPLICATION_CLOSE } }
+            c.drain(mut env, now, .Peer { code, application })
+            return
+        }
+        seen.eliciting = true
+        if f is .PathChallenge { data } {
+            if space != SPACE_APP { fail Close { code: PROTOCOL_VIOLATION, frame: FRAME_PATH_CHALLENGE } }
+            seen.challenge = data
+            seen.has_challenge = true
+            continue
+        }
+        if f is .PathResponse { data } {
+            if space != SPACE_APP { fail Close { code: PROTOCOL_VIOLATION, frame: FRAME_PATH_RESPONSE } }
+            if !c.path.validated && data == c.path.challenge {
+                c.path.validated = true
+                c.path.challenge_pending = false
+                c.path.challenge_deadline = NEVER
+                c.has_prev = false
+            }
+            continue
+        }
+        if f is .NewConnectionId { seq, retire_prior, at: start, len, token_at } {
+            if space != SPACE_APP { fail Close { code: PROTOCOL_VIOLATION, frame: FRAME_NEW_CONNECTION_ID } }
+            c.on_new_cid(seq, retire_prior, p[start..(start + len)], p[token_at..(token_at + 16)])?
+            continue
+        }
+        seen.non_probing = true
+        if f is .Ping { continue }
+        if f is .Crypto { off, at: start, len } {
+            if !c.on_crypto(mut env, now, space, off, p[start..(start + len)], ctx)? {
+                seen.keep = false
+                return
+            }
+            continue
+        }
+        if space != SPACE_APP { fail Close { code: PROTOCOL_VIOLATION, frame: 0 } }
+        match f {
+            .ResetStream { id, code, size } => c.streams.on_reset_stream(mut env.pool, mut env.events, id, code, size)?
+            .StopSending { id, code } => c.streams.on_stop_sending(mut env.pool, mut env.events, id, code)?
+            .Stream { id, off, at: start, len, fin } => {
+                if !c.streams.on_stream(mut env.pool, mut env.events, id, off, p[start..(start + len)], fin)? {
+                    seen.keep = false
+                    return
+                }
+            }
+            .MaxData { max } => c.streams.on_max_data(mut env.events, max)
+            .MaxStreamData { id, max } => c.streams.on_max_stream_data(mut env.events, id, max)?
+            .MaxStreams { bidi, max } => c.streams.on_max_streams(bidi, max)
+            .StreamDataBlocked { id, .. } => c.streams.on_stream_data_blocked(id)?
+            .RetireConnectionId { seq } => c.on_retire_cid(mut env, seq)?
+            .NewToken { .. } => {
+                if !c.client { fail Close { code: PROTOCOL_VIOLATION, frame: FRAME_NEW_TOKEN } }
+            }
+            .HandshakeDone => {
+                if !c.client { fail Close { code: PROTOCOL_VIOLATION, frame: FRAME_HANDSHAKE_DONE } }
+                if !c.confirmed {
+                    c.confirmed = true
+                    c.discard_space(mut env, SPACE_HANDSHAKE)
+                    c.path.mtud_next = now
+                }
+            }
+            _ => ()
+        }
+    }
+}

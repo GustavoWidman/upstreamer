@@ -1,0 +1,272 @@
+namespace quic
+
+/// What the ranges of one ACK frame acknowledged for the first time.
+struct Acked {
+    count: u64,
+    eliciting: bool,
+    /// The frame's largest packet number is among them, sent at `largest_time`.
+    largest: bool,
+    largest_time: u64,
+}
+
+/// The peer acknowledged a packet that carried `rec`.
+fn Conn.on_rec_acked(mut c: Conn, mut env: Env, space: u64, rec: Rec) {
+    if rec.kind == REC_CRYPTO {
+        let _ = c.spaces[space].crypto_tx.ack(Range { start: rec.b, end: rec.b + rec.c })
+    } else if rec.kind == REC_ACK {
+        c.spaces[space].acks_seen(rec.a)
+    } else if rec.kind == REC_STREAM || rec.kind == REC_RESET_STREAM {
+        if c.state < ST_CLOSING { c.streams.on_acked(mut env.pool, mut env.events, rec) }
+    }
+}
+
+/// A packet that carried `rec` was lost: what it said is said again while it still holds.
+fn Conn.on_rec_lost(mut c: Conn, space: u64, rec: Rec) {
+    if rec.kind == REC_CRYPTO {
+        c.spaces[space].crypto_tx.retransmit(Range { start: rec.b, end: rec.b + rec.c })
+    } else if rec.kind == REC_HANDSHAKE_DONE {
+        c.done_pending = true
+    } else if rec.kind == REC_NEW_CID {
+        for i in 0..LOC_CID_COUNT {
+            if c.lcids[i].live && c.lcids[i].seq == rec.a { c.lcids[i].pend = true }
+        }
+    } else if rec.kind == REC_RETIRE_CID {
+        if c.retire_q.len() < RETIRE_MAX { c.retire_q.push(rec.a) }
+    } else if rec.kind == REC_PATH_CHALLENGE {
+        if !c.path.validated && c.path.challenge == rec.a { c.path.challenge_pending = true }
+    } else if rec.kind != REC_ACK && rec.kind != REC_PING {
+        if c.state < ST_CLOSING { c.streams.on_lost(rec) }
+    }
+}
+
+/// Marks the packets `lo..=hi` that are outstanding as acknowledged.
+fn Conn.ack_range(mut c: Conn, mut env: Env, now: u64, space: u64, lo: u64, hi: u64, largest: u64, mut got: Acked) {
+    let pn = max_u64(lo, c.spaces[space].sent.base)
+    let end = min_u64(hi, c.spaces[space].sent.end() - 1) + 1
+    while pn < end {
+        let i = c.spaces[space].sent.index(pn)
+        let s = c.spaces[space].sent.v[i]
+        if s.gone {
+            pn += 1
+            continue
+        }
+        c.spaces[space].sent.v[i].gone = true
+        got.count += 1
+        if s.in_flight { c.path.in_flight = sub_or_zero(c.path.in_flight, s.size) }
+        if s.ack_eliciting {
+            got.eliciting = true
+            c.spaces[space].eliciting_in_flight = sub_or_zero(c.spaces[space].eliciting_in_flight, 1)
+        }
+        if pn == largest {
+            got.largest = true
+            got.largest_time = s.time
+        }
+        if s.mtu_probe {
+            c.path.probe_acked(s.size)
+        } else if s.in_flight {
+            c.path.cc.on_ack(now, s.time, s.size, c.app_limited, c.path.rtt.smoothed)
+        }
+        if s.size > MIN_INITIAL_SIZE { c.path.big_lost = 0 }
+        let r = c.spaces[space].recs_start(pn)
+        while r < s.recs_end {
+            let rec = c.spaces[space].recs.at(r)
+            c.on_rec_acked(mut env, space, rec)
+            r += 1
+        }
+        pn += 1
+    }
+}
+
+/// Takes an ACK frame (RFC 9002 appendix A.7). `p` is the payload it was read from, and `at`
+/// where the ranges after its first one start.
+fn Conn.on_ack(mut c: Conn, mut env: Env, now: u64, space: u64, p: [u8], largest: u64, delay: u64, first: u64, count: u64, at: u64, ecn: bool, ce: u64) fails { Close } {
+    if largest >= c.spaces[space].next_pn { fail Close { code: PROTOCOL_VIOLATION, frame: FRAME_ACK } }
+    let got = Acked { count: 0, eliciting: false, largest: false, largest_time: 0 }
+    let hi = largest
+    let lo = largest - first
+    let pos = at
+    let k: u64 = 0
+    while true {
+        if c.spaces[space].sent.len > 0 { c.ack_range(mut env, now, space, lo, hi, largest, mut got) }
+        if k == count { break }
+        let gap = get_varint(p, mut pos) ?? 0
+        let len = get_varint(p, mut pos) ?? 0
+        // The frame's reader checked that the ranges stay at or above zero.
+        if lo < gap + 2 || lo - gap - 2 < len { break }
+        hi = lo - gap - 2
+        lo = hi - len
+        k += 1
+    }
+    if got.count == 0 { return }
+    if !c.spaces[space].any_acked || largest > c.spaces[space].largest_acked {
+        c.spaces[space].largest_acked = largest
+        c.spaces[space].any_acked = true
+    }
+    if got.largest && got.eliciting {
+        let waited: u64 = 0
+        if space == SPACE_APP {
+            waited = (min_u64(delay, 1u64 << 32) << c.peer.ack_delay_exponent) * 1000
+            if c.confirmed { waited = min_u64(waited, c.max_ack_delay) }
+        }
+        c.path.rtt.update(waited, sub_or_zero(now, got.largest_time))
+    }
+    if ecn {
+        if ce > c.spaces[space].peer_ce {
+            c.spaces[space].peer_ce = ce
+            c.path.cc.on_congestion_event(now, got.largest_time, false)
+        }
+    } else if got.eliciting {
+        // A path or a peer that does not report the marks gets none (RFC 9000 section 13.4.2).
+        c.path.ecn = false
+    }
+    c.detect_lost(mut env, now, space, true)
+    if !c.client || c.confirmed || c.spaces[SPACE_HANDSHAKE].any_acked { c.pto_count = 0 }
+    c.spaces[space].pop_sent()
+    c.set_loss_timer(now)
+}
+
+/// Declares lost what was sent long enough before an acknowledged packet (RFC 9002 section 6.1
+/// and appendix A.10), and tells the congestion controller.
+fn Conn.detect_lost(mut c: Conn, mut env: Env, now: u64, space: u64, due_to_ack: bool) {
+    c.spaces[space].loss_time = NEVER
+    if !c.spaces[space].any_acked { return }
+    let delay = c.path.rtt.loss_delay()
+    let largest = c.spaces[space].largest_acked
+    let period = c.pto() * PERSISTENT_CONGESTION_THRESHOLD
+    let lost = false
+    let lost_time: u64 = 0
+    let persistent = false
+    let run_start = NEVER
+    let pn = c.spaces[space].sent.base
+    let end = min_u64(largest + 1, c.spaces[space].sent.end())
+    while pn < end {
+        let i = c.spaces[space].sent.index(pn)
+        let s = c.spaces[space].sent.v[i]
+        pn += 1
+        if s.gone {
+            run_start = NEVER
+            continue
+        }
+        if s.time + delay > now && largest < pn - 1 + PACKET_THRESHOLD {
+            c.spaces[space].loss_time = min_u64(c.spaces[space].loss_time, s.time + delay)
+            run_start = NEVER
+            continue
+        }
+        c.spaces[space].sent.v[i].gone = true
+        if s.in_flight { c.path.in_flight = sub_or_zero(c.path.in_flight, s.size) }
+        if s.ack_eliciting {
+            c.spaces[space].eliciting_in_flight = sub_or_zero(c.spaces[space].eliciting_in_flight, 1)
+        }
+        let r = c.spaces[space].recs_start(pn - 1)
+        while r < s.recs_end {
+            let rec = c.spaces[space].recs.at(r)
+            c.on_rec_lost(space, rec)
+            r += 1
+        }
+        if s.mtu_probe {
+            // A probe that is too large for the path says nothing about congestion.
+            c.path.probe_lost(s.size)
+            continue
+        }
+        if !s.in_flight { continue }
+        lost = true
+        lost_time = max_u64(lost_time, s.time)
+        if s.size > MIN_INITIAL_SIZE { c.path.big_lost += 1 }
+        if s.ack_eliciting && due_to_ack && c.path.rtt.sampled {
+            if run_start == NEVER {
+                run_start = s.time
+            } else if s.time - run_start > period {
+                persistent = true
+            }
+        }
+    }
+    if lost { c.path.cc.on_congestion_event(now, lost_time, persistent) }
+    if c.path.big_lost >= MTU_PROBE_TRIES && c.path.mtu > MIN_INITIAL_SIZE {
+        c.path.black_hole(now, c.mtu_top(env))
+    }
+}
+
+/// Whether the server may not send for want of bytes from an address it has not validated.
+fn Conn.amplification_blocked(c: Conn) -> bool {
+    c.path.budget() < c.path.mtu
+}
+
+/// Sets the timer of loss detection (RFC 9002 appendix A.8).
+fn Conn.set_loss_timer(mut c: Conn, now: u64) {
+    let t = NEVER
+    for s in 0..3u64 { t = min_u64(t, c.spaces[s].loss_time) }
+    if t != NEVER {
+        c.loss_timer = t
+        c.loss_is_pto = false
+        return
+    }
+    c.loss_is_pto = true
+    c.loss_timer = NEVER
+    if c.amplification_blocked() { return }
+    let eliciting = c.spaces[0].eliciting_in_flight + c.spaces[1].eliciting_in_flight + c.spaces[2].eliciting_in_flight
+    let peer_validated = !c.client || c.confirmed || c.spaces[SPACE_HANDSHAKE].any_acked
+    if eliciting == 0 && peer_validated { return }
+    let backoff = 1u64 << min_u64(c.pto_count, MAX_BACKOFF)
+    let duration = min_u64(c.path.rtt.pto_base(), 1u64 << 40) * backoff
+    if eliciting == 0 {
+        // A client keeps probing until the server shows it may send (RFC 9002 section 6.2.2.1).
+        c.loss_timer = add_capped(now, duration)
+        c.pto_space = if c.spaces[SPACE_HANDSHAKE].tx.live { SPACE_HANDSHAKE } else { SPACE_INITIAL }
+        return
+    }
+    for s in 0..3u64 {
+        if c.spaces[s].eliciting_in_flight == 0 { continue }
+        let d = duration
+        if s == SPACE_APP {
+            if !c.complete { continue }
+            d = add_capped(d, c.max_ack_delay * backoff)
+        }
+        let when = add_capped(c.spaces[s].last_eliciting, d)
+        if when < t {
+            t = when
+            c.pto_space = s
+        }
+    }
+    c.loss_timer = t
+}
+
+fn Conn.on_loss_timeout(mut c: Conn, mut env: Env, now: u64) {
+    if !c.loss_is_pto {
+        for s in 0..3u64 {
+            if c.spaces[s].loss_time <= now {
+                c.detect_lost(mut env, now, s, false)
+                c.spaces[s].pop_sent()
+            }
+        }
+        c.set_loss_timer(now)
+        return
+    }
+    let s = c.pto_space
+    if c.spaces[s].tx.live {
+        c.spaces[s].probes = 2
+        c.requeue_oldest(s)
+    }
+    if c.pto_count < 32 { c.pto_count += 1 }
+    c.set_loss_timer(now)
+    // A timer that cannot move on would fire for ever.
+    if c.loss_timer <= now { c.loss_timer = now + TIMER_GRANULARITY }
+}
+
+/// Queues again what the oldest outstanding packet of the space carried, for a probe to carry.
+fn Conn.requeue_oldest(mut c: Conn, space: u64) {
+    let pn = c.spaces[space].sent.base
+    let end = c.spaces[space].sent.end()
+    while pn < end {
+        let s = c.spaces[space].sent.v[c.spaces[space].sent.index(pn)]
+        if !s.gone && s.ack_eliciting {
+            let r = c.spaces[space].recs_start(pn)
+            while r < s.recs_end {
+                let rec = c.spaces[space].recs.at(r)
+                c.on_rec_lost(space, rec)
+                r += 1
+            }
+            return
+        }
+        pn += 1
+    }
+}

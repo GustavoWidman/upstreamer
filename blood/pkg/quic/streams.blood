@@ -47,6 +47,8 @@ struct Stream {
     send_done: bool,
     /// A write took less than it was given.
     wants_write: bool,
+    /// The stream's end or reset was asked for and is not acknowledged.
+    end_owed: bool,
 
     in_sendq: bool,
     in_ctrlq: bool,
@@ -62,6 +64,7 @@ fn Stream.new() -> Stream {
         recv_stopped: false, stop_code: 0, recv_done: false, notified: false,
         send: SendBuf.new(), send_max: 0, fin: false, fin_sent: false, fin_acked: false,
         reset: false, reset_code: 0, reset_size: 0, send_done: false, wants_write: false,
+        end_owed: false,
         in_sendq: false, in_ctrlq: false, pend_max: false, pend_reset: false, pend_stop: false,
     }
 }
@@ -112,6 +115,8 @@ struct Streams {
     peer_uni: u64,
     /// How many separate ranges a stream holds out of order.
     max_ranges: u64,
+    /// Streams whose end or reset is not acknowledged.
+    ends_owed: u64,
 }
 
 /// Ranges of one stream held out of order before a packet that would add another is dropped.
@@ -127,7 +132,7 @@ fn Streams.new(conn: Handle, client: bool, cfg: Config, map_seed: u64) -> Stream
         local_max_data: min_u64(cfg.receive_window, VARINT_MAX), data_recvd: 0, data_read: 0,
         pend_max_data: false, peer_max_data: 0, data_written: 0, unacked: 0,
         send_window: cfg.send_window, peer_bidi_local: 0, peer_bidi_remote: 0, peer_uni: 0,
-        max_ranges: STREAM_MAX_RANGES,
+        max_ranges: STREAM_MAX_RANGES, ends_owed: 0,
     }
 }
 
@@ -180,6 +185,7 @@ fn Streams.create(mut st: Streams, id: u64) -> u32 {
     st.slots[i].reset = false
     st.slots[i].send_done = false
     st.slots[i].wants_write = false
+    st.slots[i].end_owed = false
     st.slots[i].in_sendq = false
     st.slots[i].in_ctrlq = false
     st.slots[i].pend_max = false
@@ -225,6 +231,32 @@ fn Streams.settle(mut st: Streams, mut pool: PagePool, slot: u32) {
         st.remote_max[dir] += 1
         st.pend_max_streams[dir] = true
     }
+}
+
+/// Counts the stream among those that owe the peer an end.
+fn Streams.owe_end(mut st: Streams, slot: u32) {
+    let i = slot.to_u64()
+    if !st.slots[i].end_owed {
+        st.slots[i].end_owed = true
+        st.ends_owed += 1
+    }
+}
+
+/// The peer has the stream's end or its reset: the sending half is over.
+fn Streams.sent_all(mut st: Streams, mut pool: PagePool, slot: u32) {
+    let i = slot.to_u64()
+    st.slots[i].send_done = true
+    if st.slots[i].end_owed {
+        st.slots[i].end_owed = false
+        st.ends_owed -= 1
+    }
+    st.settle(mut pool, slot)
+}
+
+/// Whether the peer has acknowledged every byte written to a stream and every end and reset
+/// asked for.
+fn Streams.is_delivered(st: Streams) -> bool {
+    st.unacked == 0 && st.ends_owed == 0
 }
 
 fn Streams.queue_ctrl(mut st: Streams, slot: u32) {
@@ -417,6 +449,7 @@ fn Streams.finish(mut st: Streams, id: u64) {
     let i = slot.to_u64()
     if !st.slots[i].has_send || st.slots[i].fin || st.slots[i].reset { return }
     st.slots[i].fin = true
+    st.owe_end(slot)
     st.queue_send(slot)
 }
 
@@ -432,6 +465,7 @@ fn Streams.reset_slot(mut st: Streams, slot: u32, code: u64) {
     st.slots[i].send.reset()
     st.slots[i].wants_write = false
     st.slots[i].pend_reset = true
+    st.owe_end(slot)
     st.queue_ctrl(slot)
 }
 
@@ -597,10 +631,7 @@ fn Streams.on_acked(mut st: Streams, mut pool: PagePool, mut events: Vec<Event>,
     let .Some(slot) = st.map.get(rec.a) else { return }
     let i = slot.to_u64()
     if rec.kind == REC_RESET_STREAM {
-        if st.slots[i].reset {
-            st.slots[i].send_done = true
-            st.settle(mut pool, slot)
-        }
+        if st.slots[i].reset { st.sent_all(mut pool, slot) }
         return
     }
     if st.slots[i].reset { return }
@@ -608,8 +639,7 @@ fn Streams.on_acked(mut st: Streams, mut pool: PagePool, mut events: Vec<Event>,
     st.unacked -= freed
     if rec.fin { st.slots[i].fin_acked = true }
     if st.slots[i].fin_acked && st.slots[i].send.base == st.slots[i].send.end {
-        st.slots[i].send_done = true
-        st.settle(mut pool, slot)
+        st.sent_all(mut pool, slot)
     }
     // Waiting writers go on once a good piece of the window is free again, so that they write
     // more than one packet's worth at a time.

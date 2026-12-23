@@ -1,0 +1,309 @@
+namespace quic
+
+/// A packet that others follow in its datagram leaves each of them this much room.
+const MIN_PACKET_ROOM: u64 = 128
+
+fn Conn.cid_pending(c: Conn) -> bool {
+    for i in 0..LOC_CID_COUNT {
+        if c.lcids[i].live && c.lcids[i].pend { return true }
+    }
+    false
+}
+
+/// Whether the application space has a frame to send that is not an ACK.
+fn Conn.has_app_data(c: Conn) -> bool {
+    if !c.complete { return false }
+    c.done_pending || c.response_pending || c.path.challenge_pending || c.retire_q.len() > 0 || c.cid_pending() || c.streams.has_pending()
+}
+
+/// Whether there is anything to send that the congestion window and the pacer hold back.
+fn Conn.wants_data(c: Conn) -> bool {
+    for s in 0..3u64 {
+        if c.spaces[s].tx.live && c.spaces[s].crypto_tx.has_pending() { return true }
+    }
+    c.has_app_data()
+}
+
+/// Whether a packet of `space` is due. `data` says frames other than ACKs may be sent.
+fn Conn.wants(c: Conn, space: u64, now: u64, data: bool) -> bool {
+    if !c.spaces[space].tx.live { return false }
+    if c.state == ST_CLOSING {
+        // Before the handshake is done the peer may hold only the keys of the early levels.
+        return c.close_pending && (space == SPACE_APP) == c.complete
+    }
+    if c.state > ST_CLOSING { return false }
+    if c.spaces[space].ack_now || (c.spaces[space].ack_pending && c.spaces[space].ack_deadline <= now) { return true }
+    if c.spaces[space].probes > 0 { return true }
+    if !data { return false }
+    if c.spaces[space].crypto_tx.has_pending() { return true }
+    space == SPACE_APP && c.has_app_data()
+}
+
+/// How long the header of the next packet of `space` is.
+fn Conn.header_len(c: Conn, space: u64) -> u64 {
+    let pn = c.spaces[space].next_pn
+    let acked: Option<u64> = if c.spaces[space].any_acked { .Some(c.spaces[space].largest_acked) } else { .None }
+    let pn_len = pn_len_for(pn, acked)
+    if space == SPACE_APP { return 1 + c.rem.len + pn_len }
+    let token: u64 = if space == SPACE_INITIAL { varint_len(c.token.len()) + c.token.len() } else { 0 }
+    1 + 4 + 1 + c.rem.len + 1 + c.scid.len + token + 2 + pn_len
+}
+
+/// Appends the next packet of `space` to `out`, with `env.payload` as its payload, and notes
+/// that it was sent. A packet that is not `tracked` is forgotten at once.
+fn Conn.seal(mut c: Conn, mut env: Env, now: u64, mut out: std.bytes.Bytes, space: u64, eliciting: bool, mtu_probe: bool) {
+    let pn = c.spaces[space].next_pn
+    let acked: Option<u64> = if c.spaces[space].any_acked { .Some(c.spaces[space].largest_acked) } else { .None }
+    let pn_len = pn_len_for(pn, acked)
+    if pn_len + env.payload.len() < 4 { env.payload.resize(4 - pn_len, 0) }
+    let at = out.len()
+    let pn_off: u64 = 0
+    if space == SPACE_APP {
+        put_short_header(mut out, c.rem, pn, pn_len, c.phase, false)
+        pn_off = at + 1 + c.rem.len
+        c.tx_count += 1
+    } else {
+        let kind: Kind = if space == SPACE_INITIAL { .Initial } else { .Handshake }
+        let len_at = put_long_header(mut out, kind, c.rem, c.scid, c.token.view_of(), pn, pn_len)
+        set_length(mut out, len_at, pn_len + env.payload.len() + TAG_LEN)
+        pn_off = len_at + 2
+    }
+    c.spaces[space].tx.seal(mut out, at, pn_off, pn_len, pn, env.payload.view_of())
+    let size = out.len() - at
+    c.spaces[space].sent.push(Sent {
+        time: now, size, recs_end: c.spaces[space].recs.end(), ack_eliciting: eliciting,
+        in_flight: eliciting, gone: !eliciting, mtu_probe,
+    })
+    c.spaces[space].next_pn += 1
+    if eliciting {
+        c.spaces[space].eliciting_in_flight += 1
+        c.spaces[space].last_eliciting = now
+        c.path.in_flight += size
+        if !c.idle_armed {
+            c.restart_idle(now)
+            c.idle_armed = true
+        }
+    } else {
+        c.spaces[space].pop_sent()
+    }
+}
+
+/// Appends the application space's frames that are due to `env.payload`, within `room` bytes.
+/// Answers whether one of them makes its datagram one of at least 1200 bytes.
+fn Conn.app_frames(mut c: Conn, mut env: Env, room: u64) -> bool {
+    let expand = false
+    if c.done_pending && env.payload.len() < room {
+        env.payload.push_byte(FRAME_HANDSHAKE_DONE.to_u8())
+        c.spaces[SPACE_APP].recs.push(Rec { kind: REC_HANDSHAKE_DONE, fin: false, a: 0, b: 0, c: 0 })
+        c.done_pending = false
+    }
+    if c.response_pending && env.payload.len() + 9 <= room {
+        env.payload.push_byte(FRAME_PATH_RESPONSE.to_u8())
+        env.payload.push_u64_be(c.response)
+        c.spaces[SPACE_APP].recs.push(Rec { kind: REC_PING, fin: false, a: 0, b: 0, c: 0 })
+        c.response_pending = false
+        expand = true
+    }
+    if c.path.challenge_pending && env.payload.len() + 9 <= room {
+        env.payload.push_byte(FRAME_PATH_CHALLENGE.to_u8())
+        env.payload.push_u64_be(c.path.challenge)
+        c.spaces[SPACE_APP].recs.push(Rec { kind: REC_PATH_CHALLENGE, fin: false, a: c.path.challenge, b: 0, c: 0 })
+        c.path.challenge_pending = false
+        expand = true
+    }
+    for i in 0..LOC_CID_COUNT {
+        if !c.lcids[i].live || !c.lcids[i].pend || env.payload.len() + 36 > room { continue }
+        env.payload.push_byte(FRAME_NEW_CONNECTION_ID.to_u8())
+        put_varint(mut env.payload, c.lcids[i].seq)
+        put_varint(mut env.payload, 0)
+        env.payload.push_byte(CID_LEN.to_u8())
+        env.payload.push_u64_be(c.lcids[i].key)
+        let token = env.reset_token(c.lcids[i].key)
+        env.payload.push_bytes(token)
+        c.spaces[SPACE_APP].recs.push(Rec { kind: REC_NEW_CID, fin: false, a: c.lcids[i].seq, b: 0, c: 0 })
+        c.lcids[i].pend = false
+    }
+    while c.retire_q.len() > 0 && env.payload.len() + 9 <= room {
+        let seq = c.retire_q.pop() ?? 0
+        env.payload.push_byte(FRAME_RETIRE_CONNECTION_ID.to_u8())
+        put_varint(mut env.payload, seq)
+        c.spaces[SPACE_APP].recs.push(Rec { kind: REC_RETIRE_CID, fin: false, a: seq, b: 0, c: 0 })
+    }
+    if c.state == ST_OPEN {
+        c.streams.put_control(mut env.payload, room, mut c.spaces[SPACE_APP].recs)
+        c.streams.put_data(mut env.payload, room, mut c.spaces[SPACE_APP].recs)
+    }
+    expand
+}
+
+/// Appends one packet of `space` to the datagram that starts at `start` in `out` and may grow
+/// to `limit` bytes. `pad` says the datagram must reach 1200 bytes, so a packet is made in any
+/// case; `last` that no packet follows; `fill` that the datagram is to be as large as `limit`
+/// while stream bytes wait. Answers 0 when nothing was appended, 2 when the packet makes the
+/// datagram one that must reach 1200 bytes, else 1.
+fn Conn.packet(mut c: Conn, mut env: Env, now: u64, mut out: std.bytes.Bytes, start: u64, limit: u64, space: u64, data: bool, last: bool, pad: bool, fill: bool) -> u64 {
+    let header = c.header_len(space)
+    let used = out.len() - start
+    if limit < used + header + TAG_LEN + 16 { return 0 }
+    let room = limit - used - header - TAG_LEN
+    env.payload.clear()
+    let eliciting = false
+    let expand = false
+    let probe = c.spaces[space].probes > 0
+    if c.state == ST_CLOSING {
+        if space != SPACE_APP && c.close_app {
+            // An application's close before the handshake is done says nothing of the
+            // application (RFC 9000 section 10.2.3).
+            put_close(mut env.payload, APPLICATION_ERROR, 0, false, b"")
+        } else {
+            put_close(mut env.payload, c.close_code, c.close_frame, c.close_app, c.close_reason.view_of())
+        }
+    } else {
+        if c.spaces[space].ack_pending {
+            let _ = c.spaces[space].write_ack(mut env.payload, now, room, space == SPACE_APP)
+        }
+        let recs_from = c.spaces[space].recs.end()
+        if data || probe {
+            while c.spaces[space].crypto_tx.has_pending() && env.payload.len() + 24 < room {
+                let max = min_u64(room - env.payload.len() - 11, 16383)
+                let .Some(r) = c.spaces[space].crypto_tx.next(max) else { break }
+                env.payload.push_byte(FRAME_CRYPTO.to_u8())
+                put_varint(mut env.payload, r.start)
+                put_varint2(mut env.payload, r.end - r.start)
+                c.spaces[space].crypto_tx.copy_to(r, mut env.payload)
+                c.spaces[space].recs.push(Rec { kind: REC_CRYPTO, fin: false, a: 0, b: r.start, c: r.end - r.start })
+            }
+            if space == SPACE_APP && c.complete { expand = c.app_frames(mut env, room) }
+        }
+        eliciting = c.spaces[space].recs.end() > recs_from
+        if !eliciting && probe && env.payload.len() < room {
+            env.payload.push_byte(FRAME_PING.to_u8())
+            c.spaces[space].recs.push(Rec { kind: REC_PING, fin: false, a: 0, b: 0, c: 0 })
+            eliciting = true
+        }
+    }
+    if env.payload.len() == 0 {
+        if !pad { return 0 }
+        env.payload.push_byte(FRAME_PADDING.to_u8())
+    }
+    if eliciting && probe { c.spaces[space].probes -= 1 }
+    let full = pad || expand || (space == SPACE_INITIAL && (c.client || eliciting))
+    let target: u64 = 0
+    if full && last { target = min_u64(MIN_INITIAL_SIZE, limit) }
+    if fill && space == SPACE_APP && c.streams.send_head < c.streams.sendq.len() { target = limit }
+    let total = used + header + max_u64(env.payload.len(), 3) + TAG_LEN
+    if total < target { env.payload.resize(env.payload.len() + target - total, 0) }
+    c.seal(mut env, now, mut out, space, eliciting, false)
+    if full { 2 } else { 1 }
+}
+
+/// Appends one datagram of at most `limit` bytes to `out` and answers its size, zero for none.
+fn Conn.datagram(mut c: Conn, mut env: Env, now: u64, mut out: std.bytes.Bytes, limit: u64, data: bool, fill: bool) -> u64 {
+    let start = out.len()
+    let w: [bool; 3] = [c.wants(0, now, data), c.wants(1, now, data), c.wants(2, now, data)]
+    let pad = false
+    for space in 0..3u64 {
+        if !w[space] { continue }
+        let later: u64 = 0
+        for t in (space + 1)..3u64 {
+            if w[t] { later += 1 }
+        }
+        let made = c.packet(mut env, now, mut out, start, limit - MIN_PACKET_ROOM * later, space, data, later == 0, pad, fill)
+        if made == 2 { pad = true }
+        if made != 0 && c.client && space == SPACE_HANDSHAKE && c.spaces[SPACE_INITIAL].tx.live {
+            // A client is done with the first level once it sends at the second.
+            c.discard_space(mut env, SPACE_INITIAL)
+        }
+    }
+    out.len() - start
+}
+
+/// Starts a key update when the keys have sealed their share of packets, once the peer has
+/// acknowledged a packet under them (RFC 9001 section 6.6).
+fn Conn.maybe_update_keys(mut c: Conn, now: u64) {
+    if !c.confirmed || !c.spaces[SPACE_APP].tx.live { return }
+    let limit = c.spaces[SPACE_APP].tx.suite.confidentiality_limit() / 2
+    if !c.update_now && c.tx_count < limit { return }
+    if !c.spaces[SPACE_APP].any_acked || c.spaces[SPACE_APP].largest_acked < c.tx_first { return }
+    c.rotate_keys(now)
+}
+
+/// The size to probe the path with now, zero for none.
+fn Conn.probe_size(c: Conn, now: u64) -> u64 {
+    if c.state != ST_OPEN || !c.confirmed || !c.path.validated || c.path.mtud_probe != 0 || now < c.path.mtud_next { return 0 }
+    let size = c.path.next_probe()
+    if size == 0 || c.path.in_flight + size > c.path.cc.window { return 0 }
+    size
+}
+
+/// Fills `out` with the next datagrams to send, at most `max_datagrams` of one size but the
+/// last, which may be shorter.
+fn Conn.transmit(mut c: Conn, mut env: Env, now: u64, max_datagrams: u64, mut out: std.bytes.Bytes) -> Option<Transmit> {
+    out.clear()
+    if c.state == ST_DEAD || c.state == ST_DRAINING { return .None }
+    let ecn: u8 = if c.path.ecn { 2 } else { 0 }
+    if c.state == ST_CLOSING {
+        if !c.close_pending || c.amplification_blocked() { return .None }
+        let size = c.datagram(mut env, now, mut out, MIN_INITIAL_SIZE, false, false)
+        c.close_pending = false
+        if size == 0 { return .None }
+        if !c.path.validated { c.path.sent = add_capped(c.path.sent, size) }
+        return .Some(Transmit { to: c.path.remote, from: c.path.local, ecn: 0, len: size, segment: size })
+    }
+    if c.reply_pending {
+        c.reply_pending = false
+        if c.complete && c.spaces[SPACE_APP].tx.live {
+            // An answer to a probe from an address that is not the peer's: it goes there alone.
+            env.payload.clear()
+            env.payload.push_byte(FRAME_PATH_RESPONSE.to_u8())
+            env.payload.push_u64_be(c.reply)
+            let total = c.header_len(SPACE_APP) + env.payload.len() + TAG_LEN
+            env.payload.resize(env.payload.len() + MIN_INITIAL_SIZE - total, 0)
+            c.seal(mut env, now, mut out, SPACE_APP, false, false)
+            return .Some(Transmit { to: c.reply_to, from: c.reply_from, ecn: 0, len: out.len(), segment: out.len() })
+        }
+    }
+    c.maybe_update_keys(now)
+    let mtu = c.path.mtu
+    let probe = c.probe_size(now)
+    if probe > 0 {
+        env.payload.clear()
+        env.payload.push_byte(FRAME_PING.to_u8())
+        env.payload.resize(probe - c.header_len(SPACE_APP) - TAG_LEN, 0)
+        c.spaces[SPACE_APP].recs.push(Rec { kind: REC_PING, fin: false, a: 0, b: 0, c: 0 })
+        c.seal(mut env, now, mut out, SPACE_APP, true, true)
+        c.path.mtud_probe = out.len()
+        c.path.pacer.on_transmit(out.len())
+        c.set_loss_timer(now)
+        return .Some(Transmit { to: c.path.remote, from: c.path.local, ecn, len: out.len(), segment: out.len() })
+    }
+    let most = max_u64(max_datagrams, 1)
+    let n: u64 = 0
+    let segment: u64 = 0
+    let held = false
+    while n < most {
+        if c.path.budget() < mtu { break }
+        let data = true
+        if c.path.in_flight + mtu > c.path.cc.window {
+            data = false
+            held = true
+        } else if c.wants_data() {
+            if c.path.pacer.delay(c.path.rtt.smoothed, mtu, mtu, c.path.cc.window, now) is .Some(t) {
+                data = false
+                held = true
+                c.pace_until = max_u64(t, now + 1)
+            }
+        }
+        let size = c.datagram(mut env, now, mut out, mtu, data, n + 1 < most)
+        if size == 0 { break }
+        if !c.path.validated { c.path.sent = add_capped(c.path.sent, size) }
+        c.path.pacer.on_transmit(size)
+        n += 1
+        if n == 1 { segment = size }
+        if size != segment || size < mtu { break }
+    }
+    c.app_limited = !held
+    c.set_loss_timer(now)
+    if n == 0 { return .None }
+    .Some(Transmit { to: c.path.remote, from: c.path.local, ecn, len: out.len(), segment })
+}

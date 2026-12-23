@@ -1,0 +1,399 @@
+namespace quic
+
+/// What the simulated network does to datagrams: each chance is out of a thousand.
+@derive(Copy)
+struct Net {
+    loss: u64,
+    dup: u64,
+    corrupt: u64,
+    reorder: u64,
+    /// How long a datagram takes one way.
+    delay: u64,
+}
+
+fn Net.clean() -> Net {
+    Net { loss: 0, dup: 0, corrupt: 0, reorder: 0, delay: 5 * MS }
+}
+
+struct Flight {
+    at: u64,
+    to_server: bool,
+    from: Addr,
+    d: std.bytes.Bytes,
+}
+
+/// A server endpoint and a client endpoint with a network between them, and an application on
+/// each: the client writes a pattern to its streams, the server sends back what it reads.
+struct Sim {
+    server: Endpoint,
+    client: Endpoint,
+    ctx: tls13.Context,
+    none: tls13.Context,
+    now: u64,
+    wire: Vec<Flight>,
+    rng: Rng,
+    net: Net,
+    caddr: Addr,
+    saddr: Addr,
+    buf: std.bytes.Bytes,
+    conn: Handle,
+    sconn: Handle,
+    connected: [bool; 2],
+    closed: [bool; 2],
+    reason: [Reason; 2],
+    /// Datagrams and bytes each side sent, the client first.
+    datagrams: [u64; 2],
+    bytes: [u64; 2],
+    /// Datagrams of the server that are dropped before any other rule.
+    drop_server: u64,
+    /// The server's application leaves its streams unread.
+    deaf: bool,
+    unread: Vec<u64>,
+    // The server's streams: bytes read and not written back, and how far they are written.
+    echo: Vec<std.bytes.Bytes>,
+    echo_at: Vec<u64>,
+    ended: Vec<bool>,
+    finished: Vec<bool>,
+    // The client's streams.
+    size: u64,
+    sent: Vec<u64>,
+    got: Vec<u64>,
+    fin: Vec<bool>,
+    done: Vec<bool>,
+    completed: u64,
+    resets: u64,
+    stops: u64,
+    /// Heap allocations made inside the server endpoint's calls.
+    allocs: u64,
+}
+
+fn key32(n: u8) -> [u8; 32] {
+    let s: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 { s[i] = n ^ (i * 37).to_u8() }
+    s
+}
+
+fn vec_of(d: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for b in d { v.push(b) }
+    v
+}
+
+fn sim_context(with_identity: bool) -> tls13.Context {
+    let ctx = tls13.Context.new(tls13.TicketKeys.new([1, 2, 3, 4], key32(9), 43200))
+    if !with_identity { return ctx }
+    let identity: tls13.Identity = tls13.Identity.from_pem(fx_ed25519_cert(), fx_ed25519_key()) catch { _ => { assert false; return ctx } }
+    let index: u32 = ctx.push(move identity)
+    ctx.name("example.test", index)
+    ctx
+}
+
+fn sim_trust() -> tls13.Trust {
+    let roots = tls.TrustStore.from_pem(fx_ca()) catch { _ => tls.TrustStore.new() }
+    tls13.Trust { roots, verify: true }
+}
+
+fn sim_name() -> tls.ServerName {
+    let host: str = "example.test"
+    tls.ServerName.parse(host) catch { _ => tls.ServerName.Dns { name: host.clone() } }
+}
+
+fn sim_config(seed: u8) -> Config {
+    Config { core: .Some(3), secret: key32(7), seed: key32(seed), alpn: [vec_of(b"hq-interop")], epoch_ms: FX_NOW_MS }
+}
+
+fn echo_byte(stream: u64, off: u64) -> u8 {
+    (stream * 31 + off * 7 + (off >> 8)).to_u8()
+}
+
+fn Sim.with(seed: u64, net: Net, move server: Config, move client: Config) -> Sim {
+    let none = Handle { index: 0, gen: 0 }
+    let s = Sim {
+        server: Endpoint.new(move server), client: Endpoint.new(move client),
+        ctx: sim_context(true), none: sim_context(false), now: 1000 * MS, wire: [],
+        rng: Rng.new(key32(seed.to_u8())), net, caddr: Addr.v4(10, 0, 0, 2, 40000),
+        saddr: Addr.v4(10, 0, 0, 1, 443), buf: std.bytes.Bytes.new(), conn: none, sconn: none,
+        connected: [false, false], closed: [false, false], reason: [Reason.TimedOut, Reason.TimedOut],
+        datagrams: [0u64, 0u64], bytes: [0u64, 0u64], drop_server: 0, deaf: false, unread: [],
+        echo: [], echo_at: [], ended: [], finished: [], size: 0, sent: [], got: [], fin: [],
+        done: [], completed: 0, resets: 0, stops: 0, allocs: 0,
+    }
+    s.conn = s.client.connect(s.now, s.saddr, sim_name(), sim_trust())
+    s
+}
+
+fn Sim.new(seed: u64, net: Net) -> Sim {
+    Sim.with(seed, net, sim_config(1), sim_config(2))
+}
+
+fn Sim.chance(mut s: Sim, per_mille: u64) -> bool {
+    per_mille > 0 && s.rng.u64() % 1000 < per_mille
+}
+
+/// Puts one datagram on the wire, with what the network does to it.
+fn Sim.send(mut s: Sim, to_server: bool, d: [u8]) {
+    let side: u64 = if to_server { 0 } else { 1 }
+    s.datagrams[side] += 1
+    s.bytes[side] += d.len()
+    if !to_server && s.drop_server > 0 {
+        s.drop_server -= 1
+        return
+    }
+    if s.chance(s.net.loss) { return }
+    let copies: u64 = if s.chance(s.net.dup) { 2 } else { 1 }
+    for _ in 0..copies {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(d)
+        if s.chance(s.net.corrupt) {
+            let at = s.rng.u64() % b.len()
+            b.set(at, b.byte(at) ^ (1u8 << (s.rng.u64() % 8).to_u8()))
+        }
+        let late: u64 = if s.chance(s.net.reorder) { s.rng.u64() % (3 * s.net.delay + 1) } else { 0 }
+        s.wire.push(Flight { at: s.now + s.net.delay + late, to_server, from: if to_server { s.caddr } else { s.saddr }, d: b })
+    }
+}
+
+/// Lets both endpoints send everything they have.
+fn Sim.flush(mut s: Sim) {
+    let out = std.bytes.Bytes.new()
+    for side in 0..2u64 {
+        while true {
+            let sent = if side == 0 {
+                s.client.transmit(s.now, 10, mut out)
+            } else {
+                let before = std.perf.heap_allocs()
+                let t = s.server.transmit(s.now, 10, mut out)
+                s.allocs += std.perf.heap_allocs() - before
+                t
+            }
+            let .Some(t) = sent else { break }
+            assert t.len == out.len() && t.segment > 0 && t.len > 0
+            let at: u64 = 0
+            while at < t.len {
+                let n = min_u64(t.segment, t.len - at)
+                s.send(side == 0, out.view_range(at, at + n))
+                at += n
+            }
+        }
+    }
+}
+
+fn Sim.deliver(mut s: Sim, move f: Flight) {
+    let n = f.d.len()
+    if f.to_server {
+        let before = std.perf.heap_allocs()
+        s.server.receive(s.now, f.from, s.saddr, 0, mut f.d.slice_mut(0, n), s.ctx)
+        s.allocs += std.perf.heap_allocs() - before
+    } else {
+        s.client.receive(s.now, f.from, s.caddr, 0, mut f.d.slice_mut(0, n), s.none)
+    }
+}
+
+/// Moves the time to the next thing that happens, no further than `until`, and lets it happen.
+/// False once nothing happens before `until`.
+fn Sim.step(mut s: Sim, until: u64) -> bool {
+    s.flush()
+    let t = NEVER
+    for i in 0..s.wire.len() { t = min_u64(t, s.wire[i].at) }
+    if s.client.deadline() is .Some(x) { t = min_u64(t, x) }
+    if s.server.deadline() is .Some(x) { t = min_u64(t, x) }
+    if t > until {
+        s.now = max_u64(s.now, until)
+        return false
+    }
+    s.now = max_u64(s.now, t)
+    while true {
+        let best = NEVER
+        let at = NEVER
+        for i in 0..s.wire.len() {
+            if s.wire[i].at <= s.now && s.wire[i].at < at {
+                best = i
+                at = s.wire[i].at
+            }
+        }
+        if best == NEVER { break }
+        let f = try { s.wire.swap_remove(best)? } catch { _ => break }
+        s.deliver(move f)
+    }
+    s.client.expire(s.now)
+    let before = std.perf.heap_allocs()
+    s.server.expire(s.now)
+    s.allocs += std.perf.heap_allocs() - before
+    true
+}
+
+fn Sim.slot(mut s: Sim, stream: u64) -> u64 {
+    let k = stream >> 2
+    while s.echo.len() <= k {
+        s.echo.push(std.bytes.Bytes.new())
+        s.echo_at.push(0)
+        s.ended.push(false)
+        s.finished.push(false)
+    }
+    k
+}
+
+fn Sim.server_read(mut s: Sim, stream: u64) {
+    let k = s.slot(stream)
+    while true {
+        s.buf.clear()
+        let before = std.perf.heap_allocs()
+        let r = s.server.read(s.sconn, stream, mut s.buf, 65536)
+        s.allocs += std.perf.heap_allocs() - before
+        assert r.n == s.buf.len()
+        s.echo[k].push_bytes(s.buf.view_of())
+        if r.end { s.ended[k] = true }
+        if r.n == 0 || r.end { break }
+    }
+    s.server_write(stream)
+}
+
+fn Sim.server_write(mut s: Sim, stream: u64) {
+    let k = s.slot(stream)
+    let before = std.perf.heap_allocs()
+    let n = s.server.write(s.sconn, stream, s.echo[k].view_range(s.echo_at[k], s.echo[k].len()))
+    s.echo_at[k] += n
+    if s.echo_at[k] == s.echo[k].len() {
+        s.echo[k].clear()
+        s.echo_at[k] = 0
+        if s.ended[k] && !s.finished[k] {
+            s.server.finish(s.sconn, stream)
+            s.finished[k] = true
+        }
+    }
+    s.allocs += std.perf.heap_allocs() - before
+}
+
+/// Opens `streams` streams on the client, each to carry `size` bytes there and back.
+fn Sim.start(mut s: Sim, streams: u64, size: u64) {
+    s.size = size
+    for _ in 0..streams {
+        let .Some(id) = s.client.open_bidi(s.conn) else { assert false; return }
+        assert id >> 2 == s.sent.len()
+        s.sent.push(0)
+        s.got.push(0)
+        s.fin.push(false)
+        s.done.push(false)
+        s.client_write(id)
+    }
+}
+
+fn Sim.client_write(mut s: Sim, stream: u64) {
+    let k = stream >> 2
+    while s.sent[k] < s.size {
+        let n = min_u64(s.size - s.sent[k], 4096)
+        s.buf.clear()
+        for i in 0..n { s.buf.push_byte(echo_byte(stream, s.sent[k] + i)) }
+        let took = s.client.write(s.conn, stream, s.buf.view_of())
+        s.sent[k] += took
+        if took < n { break }
+    }
+    if s.sent[k] == s.size && !s.fin[k] {
+        s.client.finish(s.conn, stream)
+        s.fin[k] = true
+    }
+}
+
+fn Sim.client_read(mut s: Sim, stream: u64) {
+    let k = stream >> 2
+    while true {
+        s.buf.clear()
+        let r = s.client.read(s.conn, stream, mut s.buf, 65536)
+        for i in 0..r.n { assert s.buf.byte(i) == echo_byte(stream, s.got[k] + i) }
+        s.got[k] += r.n
+        if r.end {
+            assert s.got[k] == s.size && !s.done[k]
+            s.done[k] = true
+            s.completed += 1
+        }
+        if r.n == 0 || r.end { break }
+    }
+}
+
+/// Runs both applications on the events that wait.
+fn Sim.app(mut s: Sim) {
+    while true {
+        let before = std.perf.heap_allocs()
+        let next = s.server.next_event()
+        s.allocs += std.perf.heap_allocs() - before
+        let .Some(ev) = next else { break }
+        if ev is .Connected { conn } {
+            s.sconn = conn
+            s.connected[1] = true
+        } else if ev is .Readable { stream, .. } {
+            if s.deaf { s.unread.push(stream) } else { s.server_read(stream) }
+        } else if ev is .Writable { stream, .. } {
+            s.server_write(stream)
+        } else if ev is .Closed { reason, .. } {
+            s.closed[1] = true
+            s.reason[1] = reason
+        } else if ev is .Reset { .. } {
+            s.resets += 1
+        } else if ev is .Stopped { .. } {
+            s.stops += 1
+        }
+    }
+    while s.client.next_event() is .Some(ev) {
+        if ev is .Connected { .. } {
+            s.connected[0] = true
+        } else if ev is .Readable { stream, .. } {
+            s.client_read(stream)
+        } else if ev is .Writable { stream, .. } {
+            s.client_write(stream)
+        } else if ev is .Closed { reason, .. } {
+            s.closed[0] = true
+            s.reason[0] = reason
+        } else if ev is .Reset { .. } {
+            s.resets += 1
+        } else if ev is .Stopped { .. } {
+            s.stops += 1
+        }
+    }
+}
+
+/// Runs for `span` nanoseconds.
+fn Sim.run(mut s: Sim, span: u64) {
+    let until = s.now + span
+    while true {
+        s.app()
+        if !s.step(until) { break }
+    }
+    s.app()
+}
+
+/// Runs until every stream came back whole, or for `span` nanoseconds.
+fn Sim.finish(mut s: Sim, span: u64) -> bool {
+    let until = s.now + span
+    while s.completed < s.sent.len() {
+        s.app()
+        if !s.step(until) { break }
+    }
+    s.app()
+    s.completed == s.sent.len()
+}
+
+fn Sim.connect(mut s: Sim) -> bool {
+    let until = s.now + 20000 * MS
+    while !(s.connected[0] && s.connected[1]) {
+        s.app()
+        if !s.step(until) { break }
+    }
+    s.app()
+    s.connected[0] && s.connected[1]
+}
+
+test "a client and a server shake hands and a stream goes there and back" {
+    let s = Sim.new(1, Net.clean())
+    assert s.connect()
+    let name = std.bytes.Bytes.new()
+    assert s.server.server_name(s.sconn, mut name)
+    assert std.bytes.eq(name.view_of(), b"example.test")
+    name.clear()
+    assert s.server.alpn(s.sconn, mut name)
+    assert std.bytes.eq(name.view_of(), b"hq-interop")
+    assert s.server.remote(s.sconn) == .Some(s.caddr)
+    assert s.server.connections() == 1
+    s.start(1, 5000)
+    assert s.finish(2000 * MS)
+    assert s.server.is_delivered(s.sconn)
+}

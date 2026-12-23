@@ -68,6 +68,9 @@ pub struct Config {
     pub max_udp_payload: u64 = 1452,
     /// The application protocols offered, the most preferred first.
     pub alpn: Vec<Vec<u8>> = [],
+    /// The Unix time in milliseconds at the zero of the clock the endpoint's calls are given.
+    /// The TLS handshake needs the time of day, for tickets.
+    pub epoch_ms: u64 = 0,
 }
 
 @derive(Copy, Eq)
@@ -98,7 +101,8 @@ pub enum Event {
     Stopped { conn: Handle, stream: u64, code: u64 },
     /// The client abandoned its side of the stream (RESET_STREAM). Bytes not read are gone.
     Reset { conn: Handle, stream: u64, code: u64 },
-    /// The connection is over and its handle names nothing from here on.
+    /// The connection is over and its handle names nothing from here on. Only a connection that
+    /// was `Connected` is `Closed`.
     Closed { conn: Handle, reason: Reason },
 }
 
@@ -120,12 +124,6 @@ pub struct Transmit {
     pub ecn: u8,
     pub len: u64,
     pub segment: u64,
-}
-
-/// What a TLS handshake needs to pick and prove an identity. Stands for the type
-/// `tls13.Server.feed` takes.
-pub struct Certs {
-    pub none: u8 = 0,
 }
 
 /// Whether a stream id names a stream both sides send on.

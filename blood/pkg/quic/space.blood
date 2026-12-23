@@ -1,0 +1,240 @@
+namespace quic
+
+/// A time that never comes: a timer that is not set.
+const NEVER: u64 = 0xffff_ffff_ffff_ffff
+/// How many ranges of packet numbers an ACK frame names at most, as quinn-proto's.
+const MAX_ACK_RANGES: u64 = 64
+/// Ranges of handshake bytes held out of order before a packet that adds one is dropped.
+const CRYPTO_MAX_RANGES: u64 = 32
+
+/// One packet number space with the keys of its encryption level (RFC 9000 section 12.3).
+struct Space {
+    rx: Keys,
+    tx: Keys,
+    sent: SentRing,
+    recs: RecRing,
+    next_pn: u64,
+    largest_acked: u64,
+    any_acked: bool,
+    /// The handshake's bytes of this level, to send and as they arrive.
+    crypto_tx: SendBuf,
+    crypto_rx: RecvBuf,
+    /// The packet numbers that arrived and that the peer does not know were seen.
+    recvd: Ranges,
+    /// Packet numbers below it are not tracked any more and count as seen.
+    recvd_floor: u64,
+    largest_recvd: u64,
+    any_recvd: bool,
+    largest_recvd_time: u64,
+    /// An ack-eliciting packet arrived that no ACK frame covers yet.
+    ack_pending: bool,
+    ack_now: bool,
+    ack_deadline: u64,
+    unacked_eliciting: u64,
+    /// Packets that arrived marked ECT(0), ECT(1) and CE.
+    ecn: [u64; 3],
+    /// The highest CE count the peer reported.
+    peer_ce: u64,
+    loss_time: u64,
+    /// When the last ack-eliciting packet was sent.
+    last_eliciting: u64,
+    eliciting_in_flight: u64,
+    /// Probe packets a timeout asked for.
+    probes: u64,
+}
+
+fn Space.new() -> Space {
+    Space {
+        rx: Keys.blank(), tx: Keys.blank(), sent: SentRing.new(), recs: RecRing.new(), next_pn: 0,
+        largest_acked: 0, any_acked: false, crypto_tx: SendBuf.new(), crypto_rx: RecvBuf.new(),
+        recvd: Ranges.new(), recvd_floor: 0, largest_recvd: 0, any_recvd: false,
+        largest_recvd_time: 0, ack_pending: false, ack_now: false, ack_deadline: NEVER,
+        unacked_eliciting: 0, ecn: [0u64, 0u64, 0u64], peer_ce: 0, loss_time: NEVER,
+        last_eliciting: 0, eliciting_in_flight: 0, probes: 0,
+    }
+}
+
+fn Space.is_duplicate(sp: Space, pn: u64) -> bool {
+    pn < sp.recvd_floor || sp.recvd.contains(pn)
+}
+
+/// Notes that packet `pn` arrived at `now`. An ack-eliciting one is acknowledged at once when
+/// `immediate`, when it is out of order or marked CE, or when it is the second since the last
+/// ACK; else within `delay`.
+fn Space.received(mut sp: Space, pn: u64, now: u64, eliciting: bool, ecn: u8, delay: u64, immediate: bool) {
+    let in_order = !sp.any_recvd || pn == sp.largest_recvd + 1
+    let _ = sp.recvd.insert(pn, pn + 1)
+    if sp.recvd.count() > MAX_ACK_RANGES {
+        sp.recvd.keep_top(MAX_ACK_RANGES)
+        if sp.recvd.first() is .Some(r) { sp.recvd_floor = max_u64(sp.recvd_floor, r.start) }
+    }
+    if !sp.any_recvd || pn > sp.largest_recvd {
+        sp.largest_recvd = pn
+        sp.largest_recvd_time = now
+        sp.any_recvd = true
+    }
+    if ecn == 2 { sp.ecn[0] += 1 } else if ecn == 1 { sp.ecn[1] += 1 } else if ecn == 3 { sp.ecn[2] += 1 }
+    if !eliciting { return }
+    sp.ack_pending = true
+    sp.unacked_eliciting += 1
+    if immediate || !in_order || ecn == 3 || sp.unacked_eliciting >= 2 {
+        sp.ack_now = true
+    } else if sp.ack_deadline == NEVER {
+        sp.ack_deadline = now + delay
+    }
+}
+
+/// Appends an ACK frame for what arrived, within `room` bytes. `delayed` says the frame
+/// carries how long the newest packet waited, which the application space does.
+fn Space.write_ack(mut sp: Space, mut out: std.bytes.Bytes, now: u64, room: u64, delayed: bool) -> bool {
+    if sp.recvd.is_empty() { return false }
+    let waited = sub_or_zero(now, sp.largest_recvd_time) / 1000
+    let delay = if delayed { waited >> ACK_DELAY_EXPONENT } else { 0 }
+    let ecn = sp.ecn[0] + sp.ecn[1] + sp.ecn[2] > 0
+    if !put_ack(mut out, sp.recvd, delay, ecn, sp.ecn[0], sp.ecn[1], sp.ecn[2], room, MAX_ACK_RANGES) { return false }
+    sp.recs.push(Rec { kind: REC_ACK, fin: false, a: sp.largest_recvd, b: 0, c: 0 })
+    sp.ack_pending = false
+    sp.ack_now = false
+    sp.ack_deadline = NEVER
+    sp.unacked_eliciting = 0
+    true
+}
+
+/// The peer saw an ACK frame that went up to `largest`: those packets need no further mention.
+fn Space.acks_seen(mut sp: Space, largest: u64) {
+    sp.recvd.remove(0, largest + 1)
+    sp.recvd_floor = max_u64(sp.recvd_floor, largest + 1)
+}
+
+/// Where the records of packet `pn`, which the ring holds, start.
+fn Space.recs_start(sp: Space, pn: u64) -> u64 {
+    if pn == sp.sent.base { sp.recs.base } else { sp.sent.v[sp.sent.index(pn - 1)].recs_end }
+}
+
+/// Drops the packets at the front that are acknowledged or lost, with their records.
+fn Space.pop_sent(mut sp: Space) {
+    while sp.sent.len > 0 && sp.sent.v[sp.sent.head].gone {
+        let end = sp.sent.v[sp.sent.head].recs_end
+        sp.sent.pop()
+        sp.recs.drop_to(end)
+    }
+}
+
+/// Forgets the keys and everything that was sent or arrived: the level is over.
+fn Space.discard(mut sp: Space, mut pool: PagePool) {
+    sp.rx.discard()
+    sp.tx.discard()
+    sp.sent.len = 0
+    sp.sent.head = 0
+    sp.sent.base = sp.next_pn
+    sp.recs.drop_to(sp.recs.end())
+    sp.crypto_rx.reset(mut pool)
+    sp.crypto_tx.reset()
+    sp.recvd.clear()
+    sp.ack_pending = false
+    sp.ack_now = false
+    sp.ack_deadline = NEVER
+    sp.loss_time = NEVER
+    sp.eliciting_in_flight = 0
+    sp.probes = 0
+}
+
+/// The exponent this side's ACK delays are scaled by, and the longest it waits to acknowledge.
+const ACK_DELAY_EXPONENT: u64 = 3
+const MAX_ACK_DELAY: u64 = 25 * MS
+/// Probing stops once the sizes that may still work are this close together.
+const MTU_SEARCH_STEP: u64 = 20
+/// How many probes of one size are lost before the size counts as too large.
+const MTU_PROBE_TRIES: u64 = 3
+/// How long after a black hole the path is probed for a larger size again.
+const MTU_RETRY: u64 = 600000 * MS
+
+/// The network path to the peer's address, with what was learnt about it.
+@derive(Copy)
+struct Path {
+    remote: Addr,
+    local: Addr,
+    /// The peer was shown to receive at `remote`. Until then at most three times the bytes that
+    /// came from there are sent to it (RFC 9000 section 8).
+    validated: bool,
+    received: u64,
+    sent: u64,
+    rtt: Rtt,
+    cc: Cubic,
+    pacer: Pacer,
+    /// The largest datagram sent.
+    mtu: u64,
+    in_flight: u64,
+    /// Whether datagrams are marked ECT(0).
+    ecn: bool,
+    challenge: u64,
+    challenge_pending: bool,
+    challenge_deadline: u64,
+    // The search for a larger datagram size (RFC 8899): a size that works, the largest that
+    // may, and the probe that is out.
+    mtud_lo: u64,
+    mtud_hi: u64,
+    mtud_probe: u64,
+    mtud_tries: u64,
+    mtud_top: bool,
+    mtud_next: u64,
+    /// Lost packets larger than the smallest size since one such was acknowledged.
+    big_lost: u64,
+}
+
+fn Path.new(remote: Addr, local: Addr, now: u64, validated: bool) -> Path {
+    let rtt = Rtt.new()
+    let cc = Cubic.new(MIN_INITIAL_SIZE)
+    Path {
+        remote, local, validated, received: 0, sent: 0, rtt, cc,
+        pacer: Pacer.new(rtt.smoothed, cc.window, MIN_INITIAL_SIZE, now), mtu: MIN_INITIAL_SIZE,
+        in_flight: 0, ecn: true, challenge: 0, challenge_pending: false, challenge_deadline: NEVER,
+        mtud_lo: MIN_INITIAL_SIZE, mtud_hi: MIN_INITIAL_SIZE, mtud_probe: 0, mtud_tries: 0,
+        mtud_top: true, mtud_next: NEVER, big_lost: 0,
+    }
+}
+
+/// How many bytes may be sent to the path's address now.
+fn Path.budget(p: Path) -> u64 {
+    if p.validated { return NEVER }
+    sub_or_zero(add_capped(add_capped(p.received, p.received), p.received), p.sent)
+}
+
+/// The size of the next probe for a larger datagram, zero when the search is over.
+fn Path.next_probe(p: Path) -> u64 {
+    if p.mtud_hi < p.mtud_lo + MTU_SEARCH_STEP { return 0 }
+    if p.mtud_top { p.mtud_hi } else { (p.mtud_lo + p.mtud_hi + 1) / 2 }
+}
+
+fn Path.probe_acked(mut p: Path, size: u64) {
+    if size != p.mtud_probe { return }
+    p.mtud_probe = 0
+    p.mtud_tries = 0
+    p.mtud_lo = size
+    p.mtu = size
+    p.cc.on_mtu_update(size)
+}
+
+fn Path.probe_lost(mut p: Path, size: u64) {
+    if size != p.mtud_probe { return }
+    p.mtud_probe = 0
+    p.mtud_tries += 1
+    if p.mtud_tries >= MTU_PROBE_TRIES {
+        p.mtud_tries = 0
+        p.mtud_top = false
+        p.mtud_hi = size - 1
+    }
+}
+
+/// Larger datagrams stopped arriving: back to the smallest size, and a new search later.
+fn Path.black_hole(mut p: Path, now: u64, top: u64) {
+    p.mtu = MIN_INITIAL_SIZE
+    p.cc.on_mtu_update(MIN_INITIAL_SIZE)
+    p.mtud_lo = MIN_INITIAL_SIZE
+    p.mtud_hi = top
+    p.mtud_probe = 0
+    p.mtud_tries = 0
+    p.mtud_top = true
+    p.mtud_next = add_capped(now, MTU_RETRY)
+    p.big_lost = 0
+}

@@ -198,3 +198,7 @@ fn put_retry(mut out: std.bytes.Bytes, odcid: [u8], client: [u8], scid: Cid, tok
     let tag = retry_tag(odcid, out.view_range(start, out.len()), mut scratch)
     out.push_bytes(tag)
 }
+
+const SPACE_INITIAL: u64 = 0
+const SPACE_HANDSHAKE: u64 = 1
+const SPACE_APP: u64 = 2

@@ -1,0 +1,610 @@
+namespace quic
+
+const ST_HANDSHAKE: u8 = 0
+const ST_OPEN: u8 = 1
+/// A CONNECTION_CLOSE was sent, and is sent again to a peer that keeps sending.
+const ST_CLOSING: u8 = 2
+/// The peer closed: nothing is sent while its last packets arrive.
+const ST_DRAINING: u8 = 3
+const ST_DEAD: u8 = 4
+
+/// Connection ids issued to the peer at once at most, as quinn-proto's `LOC_CID_COUNT`.
+const LOC_CID_COUNT: u64 = 8
+/// Connection ids of the peer held at once, the `active_connection_id_limit` it is told.
+const REM_CID_COUNT: u64 = 5
+/// Sequence numbers of the peer's ids that wait to be retired before the peer is at fault.
+const RETIRE_MAX: u64 = 32
+const REASON_MAX: u64 = 128
+
+@derive(Copy)
+struct LocalCid {
+    key: u64,
+    seq: u64,
+    live: bool,
+    /// Its NEW_CONNECTION_ID frame is to be sent.
+    pend: bool,
+}
+
+@derive(Copy)
+struct RemoteCid {
+    cid: Cid,
+    seq: u64,
+    token: [u8; 16],
+    has_token: bool,
+    live: bool,
+}
+
+/// One connection, of a server or of a client.
+struct Conn {
+    live: bool,
+    handle: Handle,
+    client: bool,
+    state: u8,
+    tls: Tls,
+    spaces: Vec<Space>,
+    streams: Streams,
+    path: Path,
+    /// The path before the peer's address changed, until the new one is validated.
+    prev: Path,
+    has_prev: bool,
+
+    /// The local id the handshake's packets name as their source.
+    scid: Cid,
+    /// The destination id of the client's first Initial packet.
+    odcid: Cid,
+    /// The key of `odcid` in the endpoint's table of first packets, while it is there.
+    odcid_key: u64,
+    has_odcid_key: bool,
+    /// The source id of the Retry packet, when there was one.
+    retry_cid: Cid,
+    retried: bool,
+    /// A client's token from a Retry packet.
+    token: std.bytes.Bytes,
+    lcids: [LocalCid; 8],
+    next_lseq: u64,
+    lcid_limit: u64,
+    rcids: [RemoteCid; 5],
+    /// The peer's id that packets are sent to.
+    rem: Cid,
+    rem_seq: u64,
+    rem_known: bool,
+    retire_prior: u64,
+    retire_q: Vec<u64>,
+    peer: Params,
+    has_peer: bool,
+    max_ack_delay: u64,
+
+    have_hs: bool,
+    have_app: bool,
+    /// The TLS handshake finished.
+    complete: bool,
+    /// Both sides know it finished (RFC 9001 section 4.1.2).
+    confirmed: bool,
+    done_pending: bool,
+    /// `Connected` was given, so `Closed` is owed.
+    connected: bool,
+    /// Counted among the endpoint's handshakes in progress.
+    counted: bool,
+    /// A packet of the peer was accepted.
+    rx_any: bool,
+
+    idle_timeout: u64,
+    idle_deadline: u64,
+    /// An ack-eliciting packet was sent since the last packet arrived.
+    idle_armed: bool,
+    loss_timer: u64,
+    loss_is_pto: bool,
+    pto_space: u64,
+    pto_count: u64,
+    close_deadline: u64,
+    pace_until: u64,
+    /// The time of the endpoint's earliest timer entry for this connection.
+    scheduled: u64,
+    in_sendq: bool,
+
+    close_code: u64,
+    close_frame: u64,
+    close_app: bool,
+    close_reason: std.bytes.Bytes,
+    close_pending: bool,
+    close_seen: u64,
+
+    /// The key phase bit of the packets sent and expected.
+    phase: bool,
+    rx_next: Keys,
+    rx_prev: Keys,
+    prev_until: u64,
+    /// The lowest packet number that arrived under the current keys.
+    rx_first: u64,
+    /// The first packet number sent under the current keys, and how many were.
+    tx_first: u64,
+    tx_count: u64,
+    auth_failures: u64,
+    update_now: bool,
+
+    /// A PATH_RESPONSE for the current path.
+    response: u64,
+    response_pending: bool,
+    /// A PATH_RESPONSE for an address that is not the current path's.
+    reply: u64,
+    reply_to: Addr,
+    reply_from: Addr,
+    reply_pending: bool,
+    app_limited: bool,
+}
+
+fn Conn.dead() -> Conn {
+    let zero = Addr { hi: 0, lo: 0, port: 0 }
+    let handle = Handle { index: 0, gen: 0 }
+    let cfg = Config {}
+    Conn {
+        live: false, handle, client: false, state: ST_DEAD, tls: Tls.none(), spaces: [],
+        streams: Streams.new(handle, false, cfg, 0), path: Path.new(zero, zero, 0, false),
+        prev: Path.new(zero, zero, 0, false), has_prev: false, scid: Cid.empty(), odcid: Cid.empty(), odcid_key: 0,
+        has_odcid_key: false, retry_cid: Cid.empty(), retried: false, token: std.bytes.Bytes.new(),
+        lcids: [LocalCid { key: 0, seq: 0, live: false, pend: false }; 8], next_lseq: 0, lcid_limit: 2,
+        rcids: [RemoteCid { cid: Cid.empty(), seq: 0, token: [0u8; 16], has_token: false, live: false }; 5],
+        rem: Cid.empty(), rem_seq: 0, rem_known: false, retire_prior: 0, retire_q: [],
+        peer: Params.default(), has_peer: false, max_ack_delay: MAX_ACK_DELAY,
+        have_hs: false, have_app: false, complete: false, confirmed: false, done_pending: false,
+        connected: false, counted: false, rx_any: false, idle_timeout: 0, idle_deadline: NEVER,
+        idle_armed: false, loss_timer: NEVER, loss_is_pto: false, pto_space: 0, pto_count: 0,
+        close_deadline: NEVER, pace_until: NEVER, scheduled: NEVER, in_sendq: false,
+        close_code: 0, close_frame: 0, close_app: false, close_reason: std.bytes.Bytes.new(),
+        close_pending: false, close_seen: 0, phase: false, rx_next: Keys.blank(),
+        rx_prev: Keys.blank(), prev_until: NEVER, rx_first: NEVER, tx_first: 0, tx_count: 0,
+        auth_failures: 0, update_now: false, response: 0, response_pending: false, reply: 0,
+        reply_to: zero, reply_from: zero, reply_pending: false, app_limited: false,
+    }
+}
+
+/// A connection in its first state, of either side, with the local id `scid`.
+fn Conn.fresh(mut env: Env, handle: Handle, now: u64, client: bool, remote: Addr, local: Addr, scid: u64, validated: bool) -> Conn {
+    let c = Conn.dead()
+    c.live = true
+    c.handle = handle
+    c.client = client
+    c.state = ST_HANDSHAKE
+    for _ in 0..3u64 { c.spaces.push(Space.new()) }
+    c.streams = Streams.new(handle, client, env.cfg, env.rng.u64())
+    c.path = Path.new(remote, local, now, validated)
+    c.scid = Cid.from_key(scid)
+    c.lcids[0] = LocalCid { key: scid, seq: 0, live: true, pend: false }
+    c.next_lseq = 1
+    env.cids.insert(scid, handle.index)
+    c.idle_timeout = min_u64(env.cfg.max_idle_timeout_ms, 1u64 << 32) * MS
+    c.restart_idle(now)
+    c
+}
+
+/// What this side tells the peer in its handshake.
+fn Conn.local_params(c: Conn, env: Env) -> Params {
+    let p = Params.default()
+    p.max_idle_timeout_ms = env.cfg.max_idle_timeout_ms
+    p.initial_max_data = min_u64(env.cfg.receive_window, VARINT_MAX)
+    p.initial_max_stream_data_bidi_local = env.cfg.stream_receive_window
+    p.initial_max_stream_data_bidi_remote = env.cfg.stream_receive_window
+    p.initial_max_stream_data_uni = env.cfg.stream_receive_window
+    p.initial_max_streams_bidi = env.cfg.max_bidi_streams
+    p.initial_max_streams_uni = env.cfg.max_uni_streams
+    p.ack_delay_exponent = ACK_DELAY_EXPONENT
+    p.max_ack_delay_ms = MAX_ACK_DELAY / MS
+    p.active_connection_id_limit = REM_CID_COUNT
+    p.initial_scid = Cid.from_key(c.lcids[0].key)
+    p.has_initial_scid = true
+    if !c.client {
+        p.original_dcid = c.odcid
+        p.has_original_dcid = true
+        if c.retried {
+            p.retry_scid = c.retry_cid
+            p.has_retry_scid = true
+        }
+        p.reset_token = env.reset_token(c.lcids[0].key)
+        p.has_reset_token = true
+    }
+    p
+}
+
+/// The server's side of a connection whose first Initial packet had the destination id `dcid`
+/// and the source id `scid`. `odcid` is the destination id before a Retry.
+fn Conn.accept(mut env: Env, handle: Handle, now: u64, from: Addr, to: Addr, odcid: Cid, dcid: [u8], scid: [u8], local: u64, retried: bool) -> Conn {
+    let c = Conn.fresh(mut env, handle, now, false, from, to, local, retried)
+    c.odcid = odcid
+    c.retried = retried
+    if retried { c.retry_cid = Cid.from(dcid) }
+    c.rem = Cid.from(scid)
+    c.rem_known = true
+    c.rcids[0] = RemoteCid { cid: c.rem, seq: 0, token: [0u8; 16], has_token: false, live: true }
+    initial_keys(dcid, mut c.spaces[0].rx, mut c.spaces[0].tx)
+    let seed = env.rng.seed()
+    c.tls.server.push(tls13.Server.new(seed, env.cfg.epoch_ms + now / MS, env.alpn.view_of(), true))
+    let params = c.local_params(env)
+    env.scratch.clear()
+    params.encode(mut env.scratch)
+    c.tls.server[0].set_transport_params(env.scratch.view_of())
+    c
+}
+
+/// The client's side of a new connection to `to`.
+fn Conn.connect(mut env: Env, handle: Handle, now: u64, to: Addr, local: u64, move name: tls.ServerName, move trust: tls13.Trust) -> Conn {
+    let zero = Addr { hi: 0, lo: 0, port: 0 }
+    let c = Conn.fresh(mut env, handle, now, true, to, zero, local, true)
+    c.odcid = Cid.from_key(env.rng.u64())
+    c.rem = c.odcid
+    c.rcids[0] = RemoteCid { cid: c.rem, seq: 0, token: [0u8; 16], has_token: false, live: true }
+    initial_keys(c.odcid.b[0..c.odcid.len], mut c.spaces[0].tx, mut c.spaces[0].rx)
+    let seed = env.rng.seed()
+    c.tls.trust.push(move trust)
+    c.tls.client.push(tls13.Client.new(seed, env.cfg.epoch_ms + now / MS, move name, env.alpn.view_of(), true, .None))
+    let params = c.local_params(env)
+    env.scratch.clear()
+    params.encode(mut env.scratch)
+    c.tls.client[0].set_transport_params(env.scratch.view_of())
+    env.scratch.clear()
+    c.tls.take(SPACE_INITIAL, mut env.scratch)
+    c.spaces[0].crypto_tx.write(env.scratch.view_of())
+    c
+}
+
+/// One probe timeout, with the longest the peer waits to acknowledge.
+fn Conn.pto(c: Conn) -> u64 {
+    c.path.rtt.pto_base() + c.max_ack_delay
+}
+
+fn Conn.restart_idle(mut c: Conn, now: u64) {
+    c.idle_armed = false
+    if c.idle_timeout == 0 {
+        c.idle_deadline = NEVER
+        return
+    }
+    c.idle_deadline = add_capped(now, max_u64(c.idle_timeout, 3 * c.pto()))
+}
+
+/// Ends the connection without a packet: `Closed` is given when it is owed, and every stream's
+/// memory goes back.
+fn Conn.over(mut c: Conn, mut env: Env, state: u8, why: Reason) {
+    if c.state < ST_CLOSING {
+        if c.connected { env.events.push(.Closed { conn: c.handle, reason: why }) }
+        c.streams.release(mut env.pool)
+    }
+    c.state = state
+}
+
+/// Closes with a CONNECTION_CLOSE frame, which is sent until three probe timeouts have passed.
+fn Conn.close(mut c: Conn, mut env: Env, now: u64, code: u64, frame: u64, application: bool, reason: [u8], why: Reason) {
+    if c.state >= ST_CLOSING { return }
+    c.over(mut env, ST_CLOSING, why)
+    c.close_code = code
+    c.close_frame = frame
+    c.close_app = application
+    c.close_reason.clear()
+    c.close_reason.push_bytes(reason[0..min_u64(reason.len(), REASON_MAX)])
+    c.close_pending = true
+    c.close_deadline = add_capped(now, 3 * c.pto())
+}
+
+/// The peer broke the protocol.
+fn Conn.fail(mut c: Conn, mut env: Env, now: u64, code: u64, frame: u64) {
+    c.close(mut env, now, code, frame, false, b"", .Error { code })
+}
+
+/// The peer closed.
+fn Conn.drain(mut c: Conn, mut env: Env, now: u64, why: Reason) {
+    if c.state >= ST_DRAINING { return }
+    c.over(mut env, ST_DRAINING, why)
+    c.close_pending = false
+    c.close_deadline = add_capped(now, 3 * c.pto())
+}
+
+/// Gives the endpoint's pages and ids back. The endpoint calls it once the state is `ST_DEAD`.
+fn Conn.free(mut c: Conn, mut env: Env) {
+    for i in 0..c.spaces.len() { c.spaces[i].crypto_rx.reset(mut env.pool) }
+    c.streams.release(mut env.pool)
+    for i in 0..LOC_CID_COUNT {
+        if c.lcids[i].live { env.cids.remove(c.lcids[i].key) }
+        c.lcids[i].live = false
+    }
+    c.tls.wipe()
+    c.live = false
+}
+
+/// The earliest time at which `expire` has something to do.
+fn Conn.deadline(c: Conn) -> u64 {
+    if c.state == ST_DEAD { return 0 }
+    if c.state >= ST_CLOSING { return c.close_deadline }
+    let t = min_u64(c.idle_deadline, c.loss_timer)
+    t = min_u64(t, c.pace_until)
+    t = min_u64(t, c.prev_until)
+    t = min_u64(t, c.path.challenge_deadline)
+    if c.spaces[SPACE_APP].ack_pending { t = min_u64(t, c.spaces[SPACE_APP].ack_deadline) }
+    t
+}
+
+fn Conn.expire(mut c: Conn, mut env: Env, now: u64) {
+    if c.state == ST_DEAD { return }
+    if c.state >= ST_CLOSING {
+        if now >= c.close_deadline { c.state = ST_DEAD }
+        return
+    }
+    if now >= c.idle_deadline {
+        c.over(mut env, ST_DEAD, .TimedOut)
+        return
+    }
+    if now >= c.loss_timer { c.on_loss_timeout(mut env, now) }
+    if now >= c.spaces[SPACE_APP].ack_deadline {
+        c.spaces[SPACE_APP].ack_now = true
+        c.spaces[SPACE_APP].ack_deadline = NEVER
+    }
+    if now >= c.pace_until { c.pace_until = NEVER }
+    if now >= c.prev_until {
+        c.rx_prev.discard()
+        c.prev_until = NEVER
+    }
+    if now >= c.path.challenge_deadline {
+        // The new address did not answer: the peer is taken to be where it was.
+        c.path.challenge_deadline = NEVER
+        c.path.challenge_pending = false
+        if c.has_prev {
+            c.path = c.prev
+            c.has_prev = false
+        }
+    }
+}
+
+/// Forgets a packet number space whose keys are no longer needed (RFC 9001 section 4.9).
+fn Conn.discard_space(mut c: Conn, mut env: Env, space: u64) {
+    let pn = c.spaces[space].sent.base
+    let end = c.spaces[space].sent.end()
+    while pn < end {
+        let s = c.spaces[space].sent.v[c.spaces[space].sent.index(pn)]
+        if !s.gone && s.in_flight { c.path.in_flight = sub_or_zero(c.path.in_flight, s.size) }
+        pn += 1
+    }
+    c.spaces[space].discard(mut env.pool)
+    c.pto_count = 0
+}
+
+/// Takes the peer's transport parameters once its first handshake message is read.
+fn Conn.set_peer_params(mut c: Conn, env: Env, p: Params) fails { Close } {
+    let bad = Close { code: TRANSPORT_PARAMETER_ERROR, frame: FRAME_CRYPTO }
+    if !p.has_initial_scid || p.initial_scid != c.rcids[0].cid { fail bad }
+    if c.client {
+        if !p.has_original_dcid || p.original_dcid != c.odcid { fail bad }
+        if p.has_retry_scid != c.retried || (c.retried && p.retry_scid != c.retry_cid) { fail bad }
+        if p.has_reset_token {
+            c.rcids[0].token = p.reset_token
+            c.rcids[0].has_token = true
+        }
+    }
+    c.peer = p
+    c.has_peer = true
+    c.streams.set_peer_params(p)
+    c.max_ack_delay = p.max_ack_delay_ms * MS
+    c.lcid_limit = min_u64(p.active_connection_id_limit, LOC_CID_COUNT)
+    let ours = min_u64(env.cfg.max_idle_timeout_ms, 1u64 << 32)
+    let theirs = min_u64(p.max_idle_timeout_ms, 1u64 << 32)
+    let idle = if ours == 0 { theirs } else if theirs == 0 { ours } else { min_u64(ours, theirs) }
+    c.idle_timeout = idle * MS
+    c.path.mtud_hi = c.mtu_top(env)
+}
+
+/// The largest datagram size the path is probed for.
+fn Conn.mtu_top(c: Conn, env: Env) -> u64 {
+    let top = min_u64(min_u64(env.cfg.max_udp_payload, MAX_DATAGRAM), c.peer.max_udp_payload_size)
+    max_u64(top, MIN_INITIAL_SIZE)
+}
+
+/// A datagram larger than this is never sent: a long header's Length is written in two bytes.
+const MAX_DATAGRAM: u64 = 16000
+
+/// Moves what the handshake produced since the last call to where it is used: the peer's
+/// parameters, the secrets of new levels and the bytes to send.
+fn Conn.pull_tls(mut c: Conn, mut env: Env, now: u64) fails { Close } {
+    if !c.has_peer {
+        env.scratch.clear()
+        c.tls.put_peer_params(mut env.scratch)
+        if env.scratch.len() > 0 {
+            let .Some(p) = Params.decode(env.scratch.view_of(), !c.client) else {
+                fail Close { code: TRANSPORT_PARAMETER_ERROR, frame: FRAME_CRYPTO }
+            }
+            c.set_peer_params(env, p)?
+        }
+    }
+    if !c.have_hs {
+        if c.tls.secrets(SPACE_HANDSHAKE) is .Some(s) {
+            c.install(SPACE_HANDSHAKE, s)
+            c.have_hs = true
+        }
+    }
+    if !c.have_app {
+        if c.tls.secrets(SPACE_APP) is .Some(s) {
+            // A handshake without transport parameters is not QUIC's (RFC 9001 section 8.2).
+            if !c.has_peer { fail Close { code: CRYPTO_ERROR + 109, frame: FRAME_CRYPTO } }
+            c.install(SPACE_APP, s)
+            c.have_app = true
+            c.rx_next.assign(c.spaces[SPACE_APP].rx)
+            c.rx_next.advance()
+        }
+    }
+    for space in 0..3u64 {
+        env.scratch.clear()
+        c.tls.take(space, mut env.scratch)
+        if env.scratch.len() > 0 && (c.spaces[space].tx.live || space == SPACE_INITIAL) {
+            c.spaces[space].crypto_tx.write(env.scratch.view_of())
+        }
+    }
+    if !c.complete && c.tls.is_complete() { c.on_complete(mut env, now) }
+}
+
+fn Conn.install(mut c: Conn, space: u64, s: tls13.Secrets) {
+    let suite = suite_of(s.suite)
+    let n = suite.secret_len()
+    if c.client {
+        c.spaces[space].tx.set(suite, s.client[0..n])
+        c.spaces[space].rx.set(suite, s.server[0..n])
+    } else {
+        c.spaces[space].tx.set(suite, s.server[0..n])
+        c.spaces[space].rx.set(suite, s.client[0..n])
+    }
+}
+
+/// The TLS handshake finished: the application's streams may be used.
+fn Conn.on_complete(mut c: Conn, mut env: Env, now: u64) {
+    c.complete = true
+    c.state = ST_OPEN
+    if !c.client {
+        // A server knows at once that both sides are done, and says so (RFC 9001 section 4.1.2).
+        c.confirmed = true
+        c.done_pending = true
+        c.discard_space(mut env, SPACE_HANDSHAKE)
+        c.path.mtud_next = now
+    }
+    c.issue_cids(mut env)
+    c.restart_idle(now)
+    c.connected = true
+    env.events.push(.Connected { conn: c.handle })
+}
+
+/// Issues connection ids until the peer holds as many as it takes.
+fn Conn.issue_cids(mut c: Conn, mut env: Env) {
+    let live: u64 = 0
+    for i in 0..LOC_CID_COUNT {
+        if c.lcids[i].live { live += 1 }
+    }
+    for i in 0..LOC_CID_COUNT {
+        if live >= c.lcid_limit { break }
+        if c.lcids[i].live { continue }
+        let key = env.new_cid()
+        env.cids.insert(key, c.handle.index)
+        c.lcids[i] = LocalCid { key, seq: c.next_lseq, live: true, pend: true }
+        c.next_lseq += 1
+        live += 1
+    }
+}
+
+/// Takes the handshake bytes of a CRYPTO frame and runs the handshake on what is in order.
+fn Conn.on_crypto(mut c: Conn, mut env: Env, now: u64, space: u64, off: u64, d: [u8], ctx: tls13.Context) -> bool fails { Close } {
+    let end = off + d.len()
+    if end > c.spaces[space].crypto_rx.read + env.cfg.crypto_buffer_size {
+        fail Close { code: CRYPTO_BUFFER_EXCEEDED, frame: FRAME_CRYPTO }
+    }
+    if !c.spaces[space].crypto_rx.insert(mut env.pool, off, d, CRYPTO_MAX_RANGES) { return false }
+    while true {
+        env.scratch.clear()
+        let n = c.spaces[space].crypto_rx.take(mut env.pool, mut env.scratch, PAGE)
+        if n == 0 { break }
+        // What a server says once the handshake is done are tickets, which a client that
+        // resumes no session has no use for.
+        if c.client && space == SPACE_APP { continue }
+        if c.tls.feed(space, env.scratch.view_of(), ctx) is .Some(alert) {
+            fail Close { code: CRYPTO_ERROR + alert.to_u64(), frame: FRAME_CRYPTO }
+        }
+        c.pull_tls(mut env, now)?
+    }
+    true
+}
+
+/// The peer issued a connection id (RFC 9000 section 19.15).
+fn Conn.on_new_cid(mut c: Conn, seq: u64, retire_prior: u64, cid: [u8], token: [u8]) fails { Close } {
+    let violation = Close { code: PROTOCOL_VIOLATION, frame: FRAME_NEW_CONNECTION_ID }
+    if c.rem.len == 0 || retire_prior > seq { fail violation }
+    if seq < c.retire_prior {
+        c.retire_q.push(seq)
+    } else {
+        for i in 0..REM_CID_COUNT {
+            if c.rcids[i].live && c.rcids[i].seq == seq {
+                if !c.rcids[i].cid.is(cid) { fail violation }
+                return
+            }
+        }
+        if retire_prior > c.retire_prior {
+            for i in 0..REM_CID_COUNT {
+                if c.rcids[i].live && c.rcids[i].seq < retire_prior {
+                    c.rcids[i].live = false
+                    c.retire_q.push(c.rcids[i].seq)
+                }
+            }
+            c.retire_prior = retire_prior
+        }
+        let slot = REM_CID_COUNT
+        for i in 0..REM_CID_COUNT {
+            if !c.rcids[i].live { slot = i }
+        }
+        if slot == REM_CID_COUNT { fail Close { code: CONNECTION_ID_LIMIT_ERROR, frame: FRAME_NEW_CONNECTION_ID } }
+        let t: [u8; 16] = [0u8; 16]
+        for i in 0..16u64 { t[i] = token[i] }
+        c.rcids[slot] = RemoteCid { cid: Cid.from(cid), seq, token: t, has_token: true, live: true }
+        if c.rem_seq < c.retire_prior { c.next_rem_cid() }
+    }
+    if c.retire_q.len() > RETIRE_MAX { fail Close { code: CONNECTION_ID_LIMIT_ERROR, frame: FRAME_NEW_CONNECTION_ID } }
+}
+
+/// Sends to another of the peer's ids from here on, when it issued one that is not in use.
+fn Conn.next_rem_cid(mut c: Conn) {
+    let best = REM_CID_COUNT
+    for i in 0..REM_CID_COUNT {
+        if !c.rcids[i].live || c.rcids[i].seq == c.rem_seq { continue }
+        if best == REM_CID_COUNT || c.rcids[i].seq < c.rcids[best].seq { best = i }
+    }
+    if best == REM_CID_COUNT { return }
+    for i in 0..REM_CID_COUNT {
+        if c.rcids[i].live && c.rcids[i].seq == c.rem_seq {
+            c.rcids[i].live = false
+            c.retire_q.push(c.rem_seq)
+        }
+    }
+    c.rem = c.rcids[best].cid
+    c.rem_seq = c.rcids[best].seq
+}
+
+/// The peer stops using one of the ids it was issued, and gets another.
+fn Conn.on_retire_cid(mut c: Conn, mut env: Env, seq: u64) fails { Close } {
+    if seq >= c.next_lseq { fail Close { code: PROTOCOL_VIOLATION, frame: FRAME_RETIRE_CONNECTION_ID } }
+    for i in 0..LOC_CID_COUNT {
+        if c.lcids[i].live && c.lcids[i].seq == seq {
+            env.cids.remove(c.lcids[i].key)
+            c.lcids[i].live = false
+        }
+    }
+    if c.complete { c.issue_cids(mut env) }
+}
+
+/// Whether the last sixteen bytes of a packet that does not open are the stateless reset token
+/// of an id of the peer (RFC 9000 section 10.3.1).
+fn Conn.is_reset(c: Conn, d: [u8]) -> bool {
+    if d.len() < 21 { return false }
+    let at = d.len() - 16
+    for i in 0..REM_CID_COUNT {
+        if !c.rcids[i].live || !c.rcids[i].has_token { continue }
+        let diff: u8 = 0
+        for k in 0..16u64 { diff = diff | (c.rcids[i].token[k] ^ d[at + k]) }
+        if diff == 0 { return true }
+    }
+    false
+}
+
+/// The peer's address changed (RFC 9000 section 9): the new one is sent to, and challenged.
+fn Conn.migrate(mut c: Conn, mut env: Env, now: u64, from: Addr, to: Addr) {
+    let old = c.path
+    if !c.has_prev {
+        c.prev = old
+        c.has_prev = true
+    }
+    let p = Path.new(from, to, now, false)
+    if from.hi == old.remote.hi && from.lo == old.remote.lo {
+        // The same host behind another port keeps what was learnt about the way to it.
+        p.rtt = old.rtt
+        p.cc = old.cc
+        p.pacer = old.pacer
+        p.mtu = old.mtu
+        p.mtud_lo = old.mtud_lo
+    }
+    p.mtud_hi = old.mtud_hi
+    p.mtud_next = now
+    p.in_flight = old.in_flight
+    p.challenge = env.rng.u64()
+    p.challenge_pending = true
+    p.challenge_deadline = add_capped(now, 3 * c.pto())
+    c.path = p
+    c.next_rem_cid()
+}
