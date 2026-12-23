@@ -1,0 +1,113 @@
+namespace route
+
+test "addresses are written in their standard text form" {
+    let texts = [
+        "0.0.0.0", "255.255.255.255", "10.0.9.99", "100.101.110.200", "::", "::1", "1::", "2001:db8::1",
+        "::ffff:192.0.2.1", "2001:db8:0:1:1:1:1:1", "2001:0:0:1::1", "1:2:3:4:5:6:7:8", "fe80::abcd:0:0:12",
+        "::2:3:4:5:6:7:8", "1:2:3:4:5:6:7::", "::102:304",
+    ]
+    for i in 0..texts.len() {
+        let out = std.bytes.Bytes.new()
+        write_ip(addr(texts[i]), mut out)
+        assert out.to_str()? == addr(texts[i]).text()
+    }
+}
+
+test "addresses match the standard writer" (seed: u64) {
+    let word = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1
+    for _ in 0..500 {
+        let halves = [0u64, 0u64]
+        for h in 0..2 {
+            word = word ^ (word << 13)
+            word = word ^ (word >> 7)
+            word = word ^ (word << 17)
+            // Clears some groups, so that runs of zeros of every length come up.
+            let mask = 0u64
+            for g in 0u64..4u64 { if (word >> (50 + g)) & 1 == 1 { mask = mask | (0xffffu64 << (16 * g)) } }
+            halves[h] = word.rotate_left(29) & mask
+        }
+        let ip: std.sys.IpAddr = .V6(std.sys.Ipv6Addr { hi: halves[0], lo: halves[1] })
+        let out = std.bytes.Bytes.new()
+        write_ip(ip, mut out)
+        assert out.to_str()? == ip.text()
+        assert parse_client(out) is .Some(back) && back == canonical(ip)
+    }
+}
+
+test "query lookup" {
+    let q = "a=1&lang=p%74&x&&lang=en&l%61ng=de+x"
+    let want = ["p%74", "en", "de+x"]
+    let at: u64 = 0
+    for i in 0..3 { assert next_query_value(q, "lang", mut at) is .Some(v) && std.bytes.eq(v, want[i]) }
+    assert next_query_value(q, "lang", mut at) is .None
+    at = 0
+    assert next_query_value(q, "x", mut at) is .Some(v) && v.len() == 0
+    let out = std.bytes.Bytes.new()
+    decode_into("de+x%2F%zz%4", mut out)
+    assert out.to_str()? == "de x/%zz%4"
+    assert decoded_eq("p%74", "pt")
+    assert !decoded_eq("p%74", "p")
+    assert !decoded_eq("p", "pt")
+}
+
+test "cookie lookup" {
+    let x = request("192.0.2.1", "/", [("Cookie", "a=1; site_lang=\"pt\""), ("cookie", "b=2;q=\"; e=")], 0)
+    assert cookie(x.req.fields, "site_lang") is .Some(v) && std.bytes.eq(v, "pt")
+    assert cookie(x.req.fields, "b") is .Some(v) && std.bytes.eq(v, "2")
+    assert cookie(x.req.fields, "q") is .Some(v) && std.bytes.eq(v, "\"")
+    assert cookie(x.req.fields, "e") is .Some(v) && v.len() == 0
+    assert cookie(x.req.fields, "c") is .None
+}
+
+test "placeholders of the connection" {
+    let x = exchange.Exchange.new(conn_from("198.51.100.7", 40000), 0)
+    x.client = addr("203.0.113.9")
+    assert expanded("{remote_host} {peer_host} {remote_port} {scheme}", mut x) == "203.0.113.9 198.51.100.7 40000 https"
+    assert expanded("{remote_net}", mut x) == "203.0.113.9"
+    x.client = addr("2001:db8:1:2:aaaa:bbbb:cccc:dddd")
+    assert expanded("{remote_net}", mut x) == "2001:db8:1:2::/64"
+    x.client = addr("::ffff:192.0.2.1")
+    assert expanded("{remote_net}", mut x) == "192.0.2.1"
+}
+
+test "placeholders of the request" {
+    let x = request("192.0.2.1", "/a%20b?k=v%21&e=", [("X-A", "1"), ("x-a", "2"), ("Cookie", "c=3")], 2)
+    assert expanded("{method} {host} {path} {query}{?query} {uri}", mut x) == "GET example.com /a b k=v%21&e=?k=v%21&e= /a%20b?k=v%21&e="
+    assert expanded("[{query.k}{query.e}{query.no}]", mut x) == "[v!]"
+    assert expanded("[{header.X-A}][{header.no}][{cookie.c}][{cookie.d}]", mut x) == "[1, 2][][3][]"
+    assert expanded("{{{vars.v0}}}", mut x) == "{}"
+    x.vars[0] = .Some(exchange.push_text(mut x.arena, "var"))
+    assert expanded("{{{vars.v0}{vars.v0}{vars.v1}}}", mut x) == "{varvar}"
+    x.captures.push(.Some(msg.Span.of(0, 0)))
+    x.captures.push(x.vars[0])
+    x.captures.push(.None)
+    assert expanded("[{re.0}{re.1}{re.2}{re.3}]", mut x) == "[var]"
+    assert expanded("", mut x) == ""
+}
+
+test "error placeholders are empty without an error" {
+    let x = request("192.0.2.1", "/", [], 0)
+    assert expanded("[{err.status_code}{err.status_text}{err.retry_after}]", mut x) == "[]"
+    x.error = .Some(429)
+    x.refused = .Some(exchange.Refused { by: .Limit, retry_after: 7 })
+    assert expanded("[{err.status_code} {err.status_text} {err.retry_after}]", mut x) == "[429 Too Many Requests 7]"
+}
+
+test "control bytes become spaces in a field value" {
+    let x = request("192.0.2.1", "/?a=%0D%0AX-Evil:%201%0F%7F%09%00", [], 0)
+    let s = expand_field(template("{query.a}"), mut x)
+    assert std.bytes.eq(x.text(s), "  X-Evil: 1  \t ")
+}
+
+test "only the template's own question mark starts the query" {
+    let x = request("192.0.2.1", "/a%3Fb?k=v", [("X-Q", "?")], 0)
+    let cases = [
+        ("/x?y", 2u64), ("/x{path}?y", 6), ("/x{path}{?query}", 6), ("{uri}", 6), ("{header.x-q}{uri}?", 7), ("?{?query}", 0),
+    ]
+    for i in 0..cases.len() {
+        assert expand_uri(template(cases[i].0), mut x).query is .Some(at) && at == cases[i].1
+    }
+    assert expand_uri(template("/x{path}{query}{header.x-q}"), mut x).query is .None
+    begin(mut x, "GET", "/a%3Fb", [])
+    assert expand_uri(template("/x{path}{?query}{uri}"), mut x).query is .None
+}

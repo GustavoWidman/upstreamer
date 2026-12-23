@@ -1,0 +1,125 @@
+namespace route
+
+// What the tests of this package share: requests, templates and small plans.
+
+fn addr(text: str) -> std.sys.IpAddr {
+    try { std.sys.IpAddr.parse(text)? } catch { std.Malformed { .. } => .V4(std.sys.Ipv4Addr.UNSPECIFIED) }
+}
+
+fn conn_from(peer: str, port: u16) -> exchange.ConnInfo {
+    exchange.ConnInfo {
+        remote: std.sys.SocketAddr.from_ip(addr(peer), port),
+        local_port: 443,
+        scheme: .Https,
+        proto: .H1,
+        listener: plan.ListenerKey { addr: std.sys.SocketAddr.unspecified(443), kind: .Https },
+    }
+}
+
+/// Fills `x` as a protocol driver does.
+fn begin(mut x: exchange.Exchange, method: str, target: str, fields: [(str, str)]) {
+    let vars = x.vars.len()
+    let conn = x.conn.clone()
+    x.begin(conn, vars)
+    try { x.req.set_line(method, target, .Http11)? } catch { msg.BadPath { .. } => () }
+    x.req.set_host("example.com:8443")
+    for i in 0..fields.len() { x.req.push_field(fields[i].0, fields[i].1) }
+}
+
+fn request(peer: str, target: str, fields: [(str, str)], vars: u64) -> exchange.Exchange {
+    let x = exchange.Exchange.new(conn_from(peer, 40000), vars)
+    begin(mut x, "GET", target, fields)
+    x
+}
+
+/// Parses a template of the vars `v0`, `v1`, ... as an error route's step with a regex would.
+fn template(src: str) -> plan.Template {
+    let vars: Vec<str> = ["v0", "v1", "v2", "v3"]
+    let scope = plan.Scope.new(plan.Captures.Groups(16), true)
+    try { plan.Template.parse(src, mut vars, mut scope)? } catch {
+        plan.TemplateError { message, .. } => plan.Template.literal("bad template: $message"),
+    }
+}
+
+fn header(name: str) -> msg.HeaderName {
+    msg.HeaderName.parse(name) ?? msg.HeaderName { name: "bad", lower: "bad", tag: .Other }
+}
+
+fn expanded(src: str, mut x: exchange.Exchange) -> str {
+    let s = expand(template(src), mut x)
+    std.text.from_utf8_lossy(x.text(s))
+}
+
+fn path_of(x: exchange.Exchange) -> str { std.text.from_utf8_lossy(x.req.path()) }
+
+fn query_of(x: exchange.Exchange) -> str {
+    match x.req.query() {
+        .Some(q) => std.text.from_utf8_lossy(q),
+        .None => "none",
+    }
+}
+
+fn step(when: Option<plan.Cond>, move action: plan.Action) -> plan.Step {
+    plan.Step { name: .None, when: when.clone(), action: move action }
+}
+
+fn always(move action: plan.Action) -> plan.Step { plan.Step { name: .None, when: .None, action: move action } }
+
+fn seq(move steps: Vec<plan.Step>) -> plan.Block { plan.Block { kind: .Seq, steps: move steps } }
+
+fn respond(status: u16, body: str) -> plan.Action {
+    .Answer { terminal: .Respond { status: .Some(status), body: template(body) }, route: plan.NONE }
+}
+
+fn proxy(origin: u16, route: u16) -> plan.Action {
+    .Answer {
+        terminal: .Proxy(plan.ProxyPlan {
+            to: .Origin(origin),
+            headers: [],
+            dial_timeout: 5000,
+            response_header_timeout: .None,
+            tunnel_idle: .None,
+            early_hints: false,
+            forwarding: plan.Forwarding { forwarded_for: true, forwarded_proto: true, forwarded_host: true, chain: false, client: 0 },
+        }),
+        route,
+    }
+}
+
+fn path_when(pattern: str) -> Option<plan.Cond> {
+    let p = plan.PathPatterns { exact: [], prefix: [], suffix: [], glob: [] }
+    p.glob.push(plan.Glob.new(pattern))
+    .Some(.Test(.Path(p)))
+}
+
+/// A plan of one site.
+fn one_site(move routes: plan.Block, move errors: Vec<plan.ErrorRoute>) -> plan.Plan {
+    plan.Plan {
+        generation: 1,
+        workers: .None,
+        listeners: [],
+        sites: [plan.SitePlan {
+            name: "t",
+            headers: [],
+            routes: move routes,
+            errors: move errors,
+            alt_svc: [],
+            hsts: .None,
+            observe: .None,
+        }],
+        user_sites: 1,
+        origins: [],
+        pools: [],
+        limits: [],
+        routes: [],
+        metrics: false,
+        trust: .None,
+        regexes: [],
+        groups: [],
+        var_names: [],
+        certs: [],
+        access_logs: [],
+        server: plan.ServerParams {},
+    }
+}
+

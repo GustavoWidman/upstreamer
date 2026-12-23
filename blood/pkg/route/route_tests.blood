@@ -1,0 +1,469 @@
+namespace route
+
+const NOW: i64 = 1794272993
+
+/// Routes `x` with files named by `files`, as `root|path`, and describes the outcome.
+fn routed(p: plan.Plan, mut x: exchange.Exchange, files: [str]) -> str {
+    let fx = Effects.new()
+    fx.now_s = NOW
+    let limits = limit.Tables.empty()
+    let out = run(p, 0, mut x, mut fx, limits) { root, path => exists(files, root, path) }
+    limits.release()
+    described(out, x)
+}
+
+fn routed_error(p: plan.Plan, mut x: exchange.Exchange, status: u16) -> str {
+    x.error = .Some(status)
+    let fx = Effects.new()
+    let limits = limit.Tables.empty()
+    let out = run_error(p, 0, mut x, mut fx, limits) { _root, _path => false }
+    limits.release()
+    match out {
+        .Some(o) => described(o, x),
+        .None => "bare",
+    }
+}
+
+fn exists(files: [str], root: [u8], path: [u8]) -> bool {
+    let name = std.bytes.Bytes.new()
+    name.push_bytes(root)
+    name.push_bytes("|")
+    name.push_bytes(path)
+    for f in files { if std.bytes.eq(f, name) { return true } }
+    false
+}
+
+fn described(o: Outcome, x: exchange.Exchange) -> str {
+    match o {
+        .Proxy { step } => "proxy ${step.depth}",
+        .Files { root, .. } => "files ${std.text.from_utf8_lossy(x.text(root))}",
+        .Respond { status, body } => "respond $status ${std.text.from_utf8_lossy(x.text(body))}",
+        .Redirect { status, to } => "redirect $status ${std.text.from_utf8_lossy(x.text(to))}",
+        .Error(status) => "error $status",
+        .Metrics => "metrics",
+    }
+}
+
+fn pending(x: exchange.Exchange) -> str {
+    let out = ""
+    for i in 0..x.pending.ops.len() {
+        let op = x.pending.ops[i]
+        out.push(std.text.from_utf8_lossy(x.text(op.name)))
+        if op.value is .Some(v) { out.push("=${std.text.from_utf8_lossy(x.text(v))}") }
+        out.push(";")
+    }
+    out
+}
+
+fn var_text(x: exchange.Exchange, id: u16) -> str {
+    match x.var(id) {
+        .Some(v) => std.text.from_utf8_lossy(v),
+        .None => "unset",
+    }
+}
+
+fn edit(name: str, value: str) -> plan.HeaderOp { plan.HeaderOp { name: header(name), value: .Some(template(value)) } }
+
+fn drop(name: str) -> plan.HeaderOp { plan.HeaderOp { name: header(name), value: .None } }
+
+fn set(id: u16, value: str) -> plan.Assign { plan.Assign { var: id, value: template(value) } }
+
+fn test_of(move t: plan.Test) -> Option<plan.Cond> { .Some(.Test(move t)) }
+
+fn glob_header(name: str, glob: str) -> plan.Test { .Header { name: header(name), globs: [plan.Glob.new(glob)] } }
+
+/// Appends a regex with its groups to the plan.
+fn add_regex(mut p: plan.Plan, pattern: str) -> u16 fails { regex.Refused } {
+    p.regexes.push(regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })?)
+    p.groups.push(.Some(regex.pike_from_parsed(regex.parse_runtime(pattern)?)?))
+    p.regexes.len().to_u16() - 1
+}
+
+/// Whether `t` passes for `x`.
+fn matched(move t: plan.Test, mut x: exchange.Exchange) -> bool {
+    let p = one_site(seq([step(test_of(move t), respond(200, "yes"))]), [])
+    routed(p, mut x, ["/srv|/there"]) == "respond 200 yes"
+}
+
+test "the first answer ends routing and a route without one is a 404" {
+    let p = one_site(seq([
+        step(path_when("/a*"), respond(201, "a")),
+        step(path_when("/ab*"), respond(202, "ab")),
+        step(path_when("/r*"), .Answer { terminal: .Redirect { status: 308, to: template("https://{host}{uri}") }, route: plan.NONE }),
+        step(path_when("/f*"), .Answer { terminal: .Files(plan.FilesPlan {
+            root: template("/srv/{host}"), precompressed: plan.Encodings.new(), etag_sidecar: .None, index: [],
+        }), route: 3 }),
+        step(path_when("/e*"), .Answer { terminal: .Error(410), route: plan.NONE }),
+        step(path_when("/m*"), .Answer { terminal: .Metrics, route: plan.NONE }),
+        step(path_when("/s*"), .Answer { terminal: .Respond { status: .None, body: template("{path}") }, route: plan.NONE }),
+    ]), [])
+    let cases = [
+        ("/abc", "respond 201 a"), ("/r?x=%20", "redirect 308 https://example.com/r?x=%20"), ("/f", "files /srv/example.com"),
+        ("/e", "error 410"), ("/m", "metrics"), ("/s%20t", "respond 200 /s t"), ("/", "error 404"),
+    ]
+    for i in 0..cases.len() {
+        let x = request("192.0.2.1", cases[i].0, [], 0)
+        assert routed(p, mut x, []) == cases[i].1
+    }
+    let x = request("192.0.2.1", "/f", [], 0)
+    let _ = routed(p, mut x, [])
+    assert x.route == 3
+}
+
+test "a First block runs one step only" {
+    let inner = plan.Block { kind: .First, steps: [
+        step(path_when("/a*"), .Set([set(0, "a")])),
+        step(path_when("/ab*"), .Set([set(0, "ab")])),
+        always(.Set([set(0, "other")])),
+    ] }
+    let p = one_site(seq([always(.Block(move inner)), always(respond(200, "{vars.v0}"))]), [])
+    let cases = [("/ab", "respond 200 a"), ("/z", "respond 200 other")]
+    for i in 0..cases.len() {
+        let x = request("192.0.2.1", cases[i].0, [], 1)
+        assert routed(p, mut x, []) == cases[i].1
+    }
+}
+
+test "set expands every value before it writes a var" {
+    let p = one_site(seq([
+        always(.Set([set(0, "a"), set(1, "b")])),
+        always(.Set([set(0, "{vars.v1}"), set(1, "{vars.v0}"), set(2, "{vars.v2}")])),
+    ]), [])
+    let x = request("192.0.2.1", "/", [], 4)
+    let _ = routed(p, mut x, [])
+    assert var_text(x, 0) == "b"
+    assert var_text(x, 1) == "a"
+    assert var_text(x, 2) == ""
+    assert var_text(x, 3) == "unset"
+}
+
+test "a question mark from the request stays in the rewritten path" {
+    let p = one_site(seq([
+        step(path_when("/a/*"), .Rewrite(template("/b{path}"))),
+        step(path_when("/q/*"), .Rewrite(template("/c{path}?x=1"))),
+        step(path_when("/s/*"), .Rewrite(template("/d{path}{?query}"))),
+        always(respond(200, "")),
+    ]), [])
+    let cases = [
+        ("/a/q%3Fx.html?k=v", "/b/a/q?x.html", "k=v"), ("/a/q%3F", "/b/a/q?", "none"),
+        ("/q/r%3Fs?k=v", "/c/q/r?s", "x=1"), ("/s/t%3Fu?k=v", "/d/s/t?u", "k=v"), ("/s/t%3Fu", "/d/s/t?u", "none"),
+    ]
+    for i in 0..cases.len() {
+        let x = request("192.0.2.1", cases[i].0, [], 0)
+        let _ = routed(p, mut x, [])
+        assert path_of(x) == cases[i].1
+        assert query_of(x) == cases[i].2
+    }
+}
+
+test "a rewrite to no path answers 400" {
+    let p = one_site(seq([always(.Rewrite(template("{query.to}"))), always(respond(200, "{path}"))]), [])
+    let cases = [("/?to=/x", "respond 200 /x"), ("/?to=x", "error 400"), ("/", "error 400")]
+    for i in 0..cases.len() {
+        let x = request("192.0.2.1", cases[i].0, [], 0)
+        assert routed(p, mut x, []) == cases[i].1
+    }
+}
+
+test "a stripped prefix and the later path tests" {
+    let p = one_site(seq([always(.StripPrefix("/api")), step(path_when("/v1/*"), respond(200, "{uri}"))]), [])
+    let cases = [("/api/v1/x?q", "respond 200 /v1/x?q"), ("/v1/x", "respond 200 /v1/x"), ("/apiv1/x", "error 404")]
+    for i in 0..cases.len() {
+        let x = request("192.0.2.1", cases[i].0, [], 0)
+        assert routed(p, mut x, []) == cases[i].1
+    }
+}
+
+test "tryFiles takes the first path that names a file" {
+    let p = one_site(seq([
+        always(.TryFiles(plan.FileProbe { root: template("/srv/{host}"), paths: [template("{path}"), template("{path}.html")] })),
+        always(respond(200, "")),
+    ]), [])
+    let files = ["/srv/example.com|/q?x.html", "/srv/example.com|/both", "/srv/example.com|/both.html", "/other|/no"]
+    let cases = [("/q%3Fx?k=v", "/q?x.html", "k=v"), ("/both", "/both", "none"), ("/no", "/no", "none")]
+    for i in 0..cases.len() {
+        let x = request("192.0.2.1", cases[i].0, [], 0)
+        assert routed(p, mut x, files) == "respond 200 "
+        assert path_of(x) == cases[i].1
+        assert query_of(x) == cases[i].2
+    }
+}
+
+test "control bytes become spaces in every header a template writes" {
+    let p = one_site(seq([
+        always(.ResponseHeaders([edit("X-Resp", "{query.a}"), drop("Server")])),
+        always(.RequestHeaders([edit("X-Req", "{query.a}")])),
+        always(proxy(0, plan.NONE)),
+    ]), [])
+    let x = request("192.0.2.1", "/?a=%0D%0AX-Evil:%201%0F%7F", [], 0)
+    assert routed(p, mut x, []) == "proxy 0"
+    assert pending(x) == "x-resp=  X-Evil: 1  ;server;"
+    assert joined(mut x, header("X-Req")) is .Some(v) && std.bytes.eq(v, "  X-Evil: 1  ")
+    assert joined(mut x, header("X-Evil")) is .None
+}
+
+test "request header edits apply in order" {
+    let x = request("192.0.2.1", "/", [("X-A", "1"), ("X-B", "2"), ("x-a", "3")], 0)
+    request_headers([edit("X-C", "{header.x-a}"), drop("X-A"), edit("X-B", "[{header.x-a}{header.x-b}]"), drop("X-No")], mut x)
+    assert expanded("{header.x-a}|{header.x-b}|{header.x-c}", mut x) == "|[2]|1, 3"
+}
+
+test "matchers of the head" {
+    let x = request("192.0.2.1", "/There?lang=p%74&n=1&lang=en", [("Accept", "text/html"), ("accept", "*/*"), ("Host", "h")], 0)
+    let methods = plan.MethodSet.new()
+    methods.insert("GET")
+    methods.insert("PURGE")
+    assert matched(.Method(methods.clone()), mut x)
+    assert matched(glob_header("Accept", "text/*, *"), mut x)
+    assert !matched(glob_header("Accept", "TEXT/*"), mut x)
+    assert !matched(glob_header("X-No", "*"), mut x)
+    assert matched(.Query { key: "lang", values: ["en"] }, mut x)
+    assert matched(.Query { key: "lang", values: ["fr", "pt"] }, mut x)
+    assert !matched(.Query { key: "lang", values: ["p%74"] }, mut x)
+    assert !matched(.Query { key: "no", values: [""] }, mut x)
+    assert matched(.ValueIn { value: template("{query.n}{scheme}"), set: ["1", "1https"] }, mut x)
+    assert !matched(.ValueIn { value: template("{query.n}"), set: ["11", ""] }, mut x)
+    assert matched(.After(NOW), mut x)
+    assert !matched(.After(NOW + 1), mut x)
+    assert matched(.File(plan.FileProbe { root: template("/srv"), paths: [template("/x"), template("/there")] }), mut x)
+    assert !matched(.File(plan.FileProbe { root: template("/srv"), paths: [template("{path}")] }), mut x)
+    begin(mut x, "PURGE", "/", [])
+    assert matched(.Method(methods.clone()), mut x)
+    assert !matched(.Query { key: "lang", values: [""] }, mut x)
+    begin(mut x, "purge", "/", [])
+    assert !matched(.Method(methods.clone()), mut x)
+}
+
+test "all, any and none" {
+    let yes = plan.Cond.Test(.After(0))
+    let no = plan.Cond.Test(.After(NOW + 1))
+    let cases: Vec<(plan.Cond, bool)> = [
+        (.All([]), true), (.All([yes.clone(), yes.clone()]), true), (.All([yes.clone(), no.clone()]), false),
+        (.Any([]), false), (.Any([no.clone(), yes.clone()]), true), (.Any([no.clone()]), false),
+        (.None([]), true), (.None([no.clone(), no.clone()]), true), (.None([no.clone(), yes.clone()]), false),
+        (.None([.All([yes.clone(), no.clone()])]), true),
+    ]
+    for i in 0..cases.len() {
+        let p = one_site(seq([step(.Some(cases[i].0.clone()), respond(200, ""))]), [])
+        let x = request("192.0.2.1", "/", [], 0)
+        assert (routed(p, mut x, []) == "respond 200 ") == cases[i].1
+    }
+}
+
+test "regex groups belong to the step that matched" {
+    let p = one_site(seq([]), [])
+    let post = add_regex(mut p, "^/(blog|notes)/([^/]+)(/)?$")?
+    let lang = add_regex(mut p, "lang=([a-z]+)")?
+    let html = add_regex(mut p, "html")?
+    p.sites[0].routes = seq([
+        step(test_of(.PathRegex { regex: post, captures: true }), .Set([set(0, "{re.1}:{re.2}:{re.3}:{re.0}")])),
+        step(test_of(.ValueRegex { value: template("{query}"), regex: lang, captures: true }), .Set([set(1, "{re.1}")])),
+        step(test_of(.HeaderRegex { name: header("Accept"), regex: html }), .Set([set(2, "html")])),
+        step(test_of(.PathRegex { regex: post, captures: false }), .Set([set(3, "[{re.1}]")])),
+        always(respond(200, "")),
+    ])
+    let x = request("192.0.2.1", "/blog/caf%C3%A9?x&lang=pt", [("Accept", "text/html")], 4)
+    let _ = routed(p, mut x, [])
+    assert var_text(x, 0) == "blog:café::/blog/café"
+    assert var_text(x, 1) == "pt"
+    assert var_text(x, 2) == "html"
+    assert var_text(x, 3) == "[]"
+    begin(mut x, "GET", "/blog/%FF%FE/", [])
+    let _ = routed(p, mut x, [])
+    // A class matches characters, and these bytes are none.
+    assert x.var(0) is .None
+    assert x.var(1) is .None
+    begin(mut x, "GET", "/blog/", [])
+    let _ = routed(p, mut x, [])
+    assert x.var(0) is .None
+}
+
+test "error routes take their statuses, keep the vars and drop pending headers" {
+    let p = one_site(
+        seq([
+            always(.Set([set(0, "kept")])),
+            always(.ResponseHeaders([edit("X-Main", "1")])),
+            always(.Answer { terminal: .Error(503), route: plan.NONE }),
+        ]),
+        [
+            plan.ErrorRoute { statuses: [404, 410], routes: seq([always(respond(404, "gone"))]) },
+            plan.ErrorRoute { statuses: [502], routes: seq([step(path_when("/x"), respond(200, "x"))]) },
+            plan.ErrorRoute { statuses: [], routes: seq([
+                always(.ResponseHeaders([edit("X-Error", "{err.status_code}")])),
+                always(.Answer { terminal: .Respond { status: .None, body: template("{err.status_text} {vars.v0}") }, route: plan.NONE }),
+            ]) },
+        ],
+    )
+    let x = request("192.0.2.1", "/", [], 1)
+    assert routed(p, mut x, []) == "error 503"
+    assert pending(x) == "x-main=1;"
+    assert routed_error(p, mut x, 503) == "respond 503 Service Unavailable kept"
+    assert pending(x) == "x-error=503;"
+    assert routed_error(p, mut x, 410) == "respond 404 gone"
+    // The route that takes the status ends without an answer: no other one is tried.
+    assert routed_error(p, mut x, 502) == "bare"
+    let bare = one_site(seq([]), [])
+    assert routed_error(bare, mut x, 500) == "bare"
+}
+
+/// The origin of the proxy step an outcome names, 99 for any other.
+fn origin(p: plan.Plan, o: Outcome) -> u16 {
+    if o is .Proxy { step: at } {
+        if step_at(p, at) is .Some(s) {
+            if s.action is .Answer { terminal: .Proxy(found), .. } {
+                if found.to is .Origin(id) { return id }
+            }
+        }
+    }
+    99
+}
+
+test "an outcome names its step" {
+    let blocks = plan.Block { kind: .First, steps: [
+        step(path_when("/no"), proxy(1, 5)),
+        always(.Block(seq([always(.Set([])), always(proxy(2, 6))]))),
+    ] }
+    let p = one_site(
+        seq([always(.Set([])), step(path_when("/in"), .Block(move blocks)), always(proxy(3, 7))]),
+        [plan.ErrorRoute { statuses: [404], routes: seq([]) }, plan.ErrorRoute { statuses: [], routes: seq([always(proxy(4, 8))]) }],
+    )
+    let fx = Effects.new()
+    let limits = limit.Tables.empty()
+    let x = request("192.0.2.1", "/in", [], 0)
+    assert origin(p, run(p, 0, mut x, mut fx, limits) { _r, _p => false }) == 2
+    assert x.route == 6
+    begin(mut x, "GET", "/out", [])
+    let out = run(p, 0, mut x, mut fx, limits) { _r, _p => false }
+    assert origin(p, out) == 3
+    x.error = .Some(502)
+    let failed = run_error(p, 0, mut x, mut fx, limits) { _r, _p => false }
+    assert origin(p, failed ?? .Metrics) == 4
+    limits.release()
+    // A place that the plan does not have.
+    if out is .Proxy { step: at } {
+        let empty = one_site(seq([]), [])
+        assert step_at(empty, at) is .None
+    }
+}
+
+fn nested(levels: u64) -> plan.Plan {
+    let steps = seq([always(proxy(0, plan.NONE))])
+    for _ in 0..levels { steps = seq([always(.Block(move steps))]) }
+    one_site(move steps, [])
+}
+
+test "blocks nested to the limit run and deeper ones answer 500" {
+    let x = request("192.0.2.1", "/", [], 0)
+    assert routed(nested(MAX_NESTING), mut x, []) == "proxy 12"
+    assert routed(nested(MAX_NESTING + 1), mut x, []) == "error 500"
+}
+
+test "a limit step refuses with 429 once its burst is spent" {
+    let spec = plan.LimitSpec { site: "t", step: "l", key: "remote_host", slots: 64, unit_shift: 20 }
+    // One request per second, bursts of two.
+    let step_limit = plan.LimitPlan { table: 0, key: .Header(header("X-Key")), interval: 1 << 20, tolerance: 2 << 20, route: 9 }
+    let p = one_site(seq([always(.Limit(move step_limit)), always(respond(200, "ok"))]), [])
+    let fx = Effects.new()
+    let none = limit.Tables.empty()
+    let limits = limit.Tables.next(none, [spec], 0, 42)
+    none.release()
+    let answers = ""
+    for key in ["a", "a", "b", "a", "", "", ""] {
+        let x = request("192.0.2.1", "/", [("X-Key", key.clone())], 0)
+        fx.now_ns = 1_000_000_000
+        let out = run(p, 0, mut x, mut fx, limits) { _r, _p => false }
+        answers.push("${described(out, x)};")
+        if out is .Error(_) {
+            assert x.refused is .Some(r) && r.by is .Limit && r.retry_after == 1
+            assert x.route == 9
+        }
+    }
+    limits.release()
+    assert answers == "respond 200 ok;respond 200 ok;respond 200 ok;error 429;respond 200 ok;respond 200 ok;respond 200 ok;"
+}
+
+/// A site that uses the common steps and a request that takes all of them to its proxy step.
+fn busy_plan() -> plan.Plan fails { regex.Refused } {
+    let p = one_site(seq([]), [plan.ErrorRoute { statuses: [], routes: seq([always(respond(500, "{err.status_text}"))]) }])
+    let post = add_regex(mut p, "^/blog/([^/]+)$")?
+    let bot = add_regex(mut p, "(?i)bot|crawler")?
+    let methods = plan.MethodSet.new()
+    methods.insert("GET")
+    p.sites[0].routes = seq([
+        step(path_when("/admin/*"), respond(403, "")),
+        step(.Some(.All([.Test(.Method(move methods)), .Any([
+            .Test(.HeaderRegex { name: header("User-Agent"), regex: bot }),
+            .Test(glob_header("Accept", "*text/html*")),
+        ])])), .Set([set(0, "{cookie.lang}"), set(1, "{remote_net} {query.x} {header.accept}")])),
+        step(test_of(.PathRegex { regex: post, captures: true }), .Rewrite(template("/posts/{re.1}{?query}"))),
+        always(.ResponseHeaders([edit("Vary", "Accept"), edit("X-Lang", "{vars.v0}"), drop("Server")])),
+        always(.RequestHeaders([edit("X-Real-IP", "{remote_host}"), edit("X-Forwarded-Proto", "{scheme}"), drop("Cookie")])),
+        always(.Block(seq([step(test_of(.ValueIn { value: template("{vars.v0}"), set: ["pt"] }), proxy(0, 1))]))),
+    ])
+    p
+}
+
+test "routing allocates nothing once warm" {
+    let p = busy_plan()?
+    let fx = Effects.new()
+    let limits = limit.Tables.empty()
+    let fields = [
+        ("Accept", "text/html, */*"), ("Cookie", "a=1; lang=pt"), ("User-Agent", "Mozilla/5.0"), ("X-Real-IP", "1.1.1.1"),
+    ]
+    let targets = ["/blog/hello?x=1", "/blog/a%20much-longer-name", "/admin/x"]
+    let x = request("2001:db8::1", "/", fields, 2)
+    let made = 0u64
+    let proxied = 0u64
+    for round in 0..200 {
+        for target in targets {
+            begin(mut x, "GET", target, fields)
+            let before = std.perf.heap_allocs()
+            let out = run(p, 0, mut x, mut fx, limits) { _r, _p => false }
+            if round >= 2 { made += std.perf.heap_allocs() - before }
+            if out is .Proxy { .. } { proxied += 1 }
+        }
+    }
+    limits.release()
+    assert proxied == 400
+    assert made == 0
+    begin(mut x, "GET", targets[0], fields)
+    assert routed(p, mut x, []) == "proxy 1"
+    assert path_of(x) == "/posts/hello"
+    assert query_of(x) == "x=1"
+    assert pending(x) == "vary=Accept;x-lang=pt;server;"
+    assert expanded("{header.x-real-ip} {header.cookie}", mut x) == "2001:db8::1 "
+}
+
+test "no request traps routing" (seed: u64) {
+    let p = busy_plan()?
+    let word = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1
+    let alphabet: [u8] = "/blog%2Fa?=&;,\"\\ .{}~"
+    let fx = Effects.new()
+    let limits = limit.Tables.empty()
+    let x = request("192.0.2.1", "/", [], 2)
+    for _ in 0..500 {
+        let parts: Vec<std.bytes.Bytes> = []
+        for part in 0..3 {
+            let s = std.bytes.Bytes.new()
+            if part == 0 { s.push_bytes("/blog/") }
+            word = word ^ (word << 13)
+            word = word ^ (word >> 7)
+            word = word ^ (word << 17)
+            for i in 0..word % 30 {
+                let b = alphabet[(word.rotate_left(5 * i % 64) >> 7) % alphabet.len()]
+                s.push_byte(if b == 0x7e { 0xff } else { b })
+            }
+            parts.push(move s)
+        }
+        x.begin(conn_from("192.0.2.1", 1), 2)
+        try { x.req.set_line("GET", parts[0], .Http11)? } catch { msg.BadPath { .. } => continue }
+        x.req.push_field("Cookie", parts[1])
+        x.req.push_field("Accept", parts[2])
+        let out = run(p, 0, mut x, mut fx, limits) { _r, _p => false }
+        if out is .Error(status) {
+            x.error = .Some(status)
+            let _ = run_error(p, 0, mut x, mut fx, limits) { _r, _p => false }
+        }
+    }
+    limits.release()
+}
