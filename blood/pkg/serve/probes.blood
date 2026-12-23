@@ -1,0 +1,23 @@
+namespace serve
+
+// Active health checks: requests this core sends to origins on its own, whose outcome every
+// core reads through the generation's `upstream.Table`. Their sockets and timers carry
+// `KIND_PROBE` tokens, which the loop hands to `probe_event`.
+
+/// What a core keeps of its probes: `upstream.Probes`, the connections of those under way.
+struct Probing {}
+
+/// `core` of `cores` cores; `seed` differs between cores.
+fn Probing.new(core: u16, cores: u16, seed: u64) -> Probing { Probing {} }
+
+/// `g` is the generation of every probe from here on: called at each install, after the
+/// origins' pools adopted it. The first probe's timer is armed here (`r.timers.push`).
+fn probes_adopt(mut r: Rt, g: Gen) {}
+
+/// A socket of a probe is ready (`f` holds READABLE, WRITABLE, HANGUP) or a probe's timer is
+/// due (`TIMER`). `t` is the token it was registered or armed with; `g` the current generation.
+fn probe_event(mut r: Rt, g: Gen, t: u64, f: u8) needs { sys.Os } {}
+
+/// The addresses of a name asked for with `r.asks.push(Ask { tag, .. })` and a `KIND_PROBE`
+/// tag; none when the name has no address.
+fn probe_answer(mut r: Rt, g: Gen, tag: u64, addrs: [std.sys.SocketAddr]) needs { sys.Os } {}

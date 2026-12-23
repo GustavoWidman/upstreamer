@@ -590,17 +590,33 @@ clock is read once per turn.
 A generation is owned by its core and counted by the jobs that use it. A job finishes under the
 generation it started with; the next request of a connection takes the current one.
 
+The package is cut so that each part has a file of its own, whose functions the rest calls at fixed
+points:
+
+| file | part |
+| --- | --- |
+| loop.blood, slab.blood, sock.blood, types.blood, face.blood | the loop, the slabs and timers, a stream socket, the types, the control loop's face |
+| pipeline.blood | `handle`: site, routes, outcome, error routes, the final header edits |
+| proxy.blood | attempts, origin connections, the response head, tunnels |
+| client.blood | the HTTP/1.1 driver |
+| drivers.blood | what the pipeline and the proxy ask of a client's protocol, by `Client.kind` |
+| h2.blood, h3.blood | the HTTP/2 and HTTP/3 drivers; h3.blood also owns the UDP sockets |
+| tls.blood | `secure.Session` under a `Sock`, towards clients and origins, and what a generation holds for it |
+| observe.blood | request records, the per-generation `observe.Local`, the `metrics` step |
+| probes.blood | active health checks |
+
 ### What the control loop sees of a core
 
 ```
-serve.run(index: u16, inbox: serve.Mailbox, reports: std.sync.Channel<serve.FromCore>,
+serve.run(index: u16, cores: u16, inbox: serve.Mailbox, reports: std.sync.Channel<serve.FromCore>,
           questions: std.sync.Channel<sys.Question>) -> i32 needs { sys.Os, std.sys.Clock }
-    the body of a core's thread; returns 0 after Drained, an errno when it could not start
+    the body of core `index` of `cores`; returns 0 after Drained, an errno when it could not start
 
-serve.Mailbox.new() / close(move b)
+serve.Mailbox.new() / close(move b) needs { sys.Os }
 Mailbox.install(b, move g: Generation) / drain(b, deadline_ns: u64) / stop(b)   needs { sys.Os }; each posts one ToCore
 serve.Generation.new(move p: plan.Plan) / release(move g)
 Generation.with_limits(move g, move t: limit.Tables) / with_upstreams(move g, move up: upstream.Upstreams) -> Generation
+Generation.with_observe(move g, move l: observe.Local) -> Generation needs { sys.Os }       this core's accounting
 serve.now_ns() -> u64
 ```
 

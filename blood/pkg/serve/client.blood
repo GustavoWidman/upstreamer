@@ -36,6 +36,25 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
     let f = k.rt.clients.flags_of(ci)
     c.s.note(f)
     let now = k.rt.now_ns
+    if c.phase is .Handshake {
+        // The handshake names the protocol, and so the driver of everything after it.
+        let ready = false
+        if k.gens[k.rt.cur.to_u64()] is .Some(g) { ready = tls_handshake(mut k.rt, g, mut c) }
+        if c.deadline != 0 && c.deadline <= now { c.s.dead = true }
+        if !ready || c.s.dead {
+            k.rt.settle_client(ci, move c)
+            return
+        }
+        c.phase = .Idle
+    }
+    if c.kind is .H2 {
+        h2_run(mut k, ci, move c)
+        return
+    }
+    if c.kind is .H3 {
+        h3_run(mut k, ci, move c)
+        return
+    }
     if c.deadline != 0 && c.deadline <= now { h1_timeout(mut k.rt, mut c) }
     if c.s.unsent() > 0 {
         let before = c.s.unsent()
@@ -73,7 +92,7 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
                 .Some(g) => {
                     if c.phase is .Head { h1_head(mut k.rt, mut g, mut c, mut j) }
                     if !(c.phase is .Head) && !j.done { h1_pump(mut k.rt, mut g, mut c, mut j) }
-                    if c.s.dead && !j.done { proxy_abandon(mut k.rt, mut g, mut j) }
+                    if j.done || c.s.dead { job_ended(mut k.rt, mut g, mut j) }
                     k.put_gen(j.gen, move g)
                 },
                 .None => { c.s.dead = true },
@@ -104,7 +123,7 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
             .Some(j) => {
                 match move k.take_gen(j.gen) {
                     .Some(g) => {
-                        proxy_abandon(mut k.rt, mut g, mut j)
+                        job_ended(mut k.rt, mut g, mut j)
                         k.put_gen(j.gen, move g)
                     },
                     .None => {},
@@ -120,9 +139,16 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
 
 /// A job for the request whose first bytes are in `rx`, under the current generation.
 fn Rt.start_job(mut r: Rt, mut c: Client, ci: u32) {
+    c.job = r.open_job(ci, c.info)
+    c.phase = .Head
+}
+
+/// A job of client `ci` under the current generation, for a request whose head is still to
+/// be read into `x.req`. It is in its slab; the driver of the connection keeps its index.
+fn Rt.open_job(mut r: Rt, ci: u32, info: exchange.ConnInfo) -> u32 {
     let ji = r.jobs.reserve()
-    let j = if r.spare_jobs.len() > 0 { r.spare_jobs.pop() ?? Job.new(c.info) } else { Job.new(c.info) }
-    j.x.begin(c.info, r.vars)
+    let j = if r.spare_jobs.len() > 0 { r.spare_jobs.pop() ?? Job.new(info) } else { Job.new(info) }
+    j.x.begin(info, r.vars)
     j.gen = r.cur
     j.client = ci
     j.keep_alive = false
@@ -145,13 +171,22 @@ fn Rt.start_job(mut r: Rt, mut c: Client, ci: u32) {
     j.unresolved = false
     j.head_only = false
     j.rewrite = .Raw
+    j.obs = JobObs.new()
     r.gen_jobs[r.cur.to_u64()] += 1
     r.jobs.put(ji, move j)
-    c.job = ji
-    c.phase = .Head
+    ji
 }
 
-/// Ends a job: gives back what its response still holds, and keeps its buffers for the next.
+/// A job's response or tunnel ended, or its client is gone: what it holds of an origin is
+/// given back and its record is written. Every driver calls it once, under the job's
+/// generation, before `Rt.free_job`.
+fn job_ended(mut r: Rt, mut g: Gen, mut j: Job) needs { sys.Os } {
+    if !j.done { proxy_abandon(mut r, mut g, mut j) }
+    obs_finish(mut r, mut g, mut j)
+}
+
+/// Frees a job's slot: gives back what its response still holds, and keeps its buffers for
+/// the next.
 fn Rt.free_job(mut r: Rt, ji: u32, move j: Job) needs { sys.Os } {
     j.drop_source(mut r.catalog)
     let slot = j.gen.to_u64()
@@ -198,8 +233,7 @@ fn h1_closing(mut r: Rt, mut c: Client) needs { sys.Os } {
         return
     }
     if !c.linger { c.s.dead = true; return }
-    let ok = try { sys.shutdown_write(c.s.fd)?; true } catch { _ => false }
-    if !ok { c.s.dead = true; return }
+    if !c.s.shutdown() { c.s.dead = true; return }
     c.closing = false
     c.phase = .Linger
     c.s.rx.clear()
@@ -258,17 +292,7 @@ fn h1_head(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
 
 /// Moves a job's response on: its head and as much of its body as the socket takes.
 fn h1_pump(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
-    if j.resolving { proxy_resolved(mut r, mut g, mut c, mut j) }
-    // An attempt that fails here moves the job to another connection, which is pumped next.
-    while j.up != NONE && !j.done {
-        let ui = j.up
-        let u = match r.ups.take(ui) { .Some(u) => u, .None => { j.up = NONE; break } }
-        u.s.note(r.ups.flags_of(ui))
-        proxy_pump(mut r, mut g, mut c, mut j, mut u)
-        r.settle_up(ui, move u)
-        if j.up == ui { return }
-    }
-    if j.done || j.resolving || !j.head_sent { return }
+    if proxy_run(mut r, mut g, mut c, mut j) || j.done || !j.head_sent { return }
     h1_body(mut r, mut c, mut j, "")
 }
 
@@ -375,7 +399,9 @@ fn h1_body(mut r: Rt, mut c: Client, mut j: Job, head: [u8]) needs { sys.Os } {
             let from = at
             while from < end && !c.s.dead && c.s.unsent() == 0 && c.s.can_write {
                 let short = false
-                let n = try { sys.sendfile(c.s.fd, fd, from, end - from)? } catch { e => { if !sys.would_block(e) { c.s.dead = true }; 0 } }
+                let n = if c.s.sec.on { tls_send_file(mut c.s, fd, from, end - from) } else {
+                    try { sys.sendfile(c.s.fd, fd, from, end - from)? } catch { e => { if !sys.would_block(e) { c.s.dead = true }; 0 } }
+                }
                 if n == 0 {
                     // The socket is full, or the file ended before its length: the response cannot be completed.
                     if !c.s.dead && sys.pending(c.s.fd) is .Closed { c.s.dead = true }

@@ -12,5 +12,6 @@ Package {
         Dep { name: "files", allow_ffi: true }
         Dep { name: "limit" }
         Dep { name: "upstream" }
+        Dep { name: "observe", allow_ffi: true }
     ]
 }

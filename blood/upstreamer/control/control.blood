@@ -46,7 +46,7 @@ fn Group.new(cores: u64) -> Group {
     Group { inboxes: move inboxes, reports: std.sync.Channel.unbounded(), questions: sys.open_questions(), fault: std.sync.Atomic.new(0) }
 }
 
-fn Group.close(move g: Group) {
+fn Group.close(move g: Group) needs { sys.Os } {
     let Group { inboxes, reports, questions, .. } = move g
     Vec.drain_with(move inboxes) { move b => serve.Mailbox.close(move b) }
     std.sync.Channel.release(move reports)
@@ -95,7 +95,7 @@ fn Group.core(g: Group, index: u64, cpu: u32) needs { sys.Os, std.sys.Clock } {
     try { sys.pin(cpu)? } catch { e => {
         observe.log.warn("core $index: cannot pin to cpu $cpu: ${upstreamer.os_error(e.code)}")
     } }
-    let code = serve.run(index.to_u16(), g.inboxes[index], g.reports, g.questions)
+    let code = serve.run(index.to_u16(), g.inboxes.len().to_u16(), g.inboxes[index], g.reports, g.questions)
     if code != 0 {
         g.fault.store(code, .Release)
         let _ = g.reports.send(.Drained { core: index.to_u16() })

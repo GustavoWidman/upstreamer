@@ -12,6 +12,10 @@ pub linear struct Generation {
     limits: limit.Tables,
     /// The health of the plan's origins, which every core reads and writes.
     up: upstream.Upstreams,
+    /// This core's accounting, for the metrics and the access logs.
+    obs: GenObs,
+    /// The certificates and what a handshake needs beside them.
+    tls: GenTls,
 }
 
 /// A generation that shares nothing: its limit tables are its own and empty, and its origins'
@@ -20,29 +24,31 @@ pub fn Generation.new(move p: plan.Plan) -> Generation {
     let none = upstream.Upstreams.empty()
     let up = upstream.Upstreams.next(none, p.origins, p.pools)
     upstream.Upstreams.release(move none)
-    Generation { plan: move p, limits: limit.Tables.empty(), up: move up }
+    Generation { plan: move p, limits: limit.Tables.empty(), up: move up, obs: GenObs.none(), tls: GenTls.none() }
 }
 
 /// Replaces the limit tables with a handle on the shared ones.
 pub fn Generation.with_limits(move g: Generation, move t: limit.Tables) -> Generation {
-    let Generation { plan, limits, up } = move g
+    let Generation { plan, limits, up, obs, tls } = move g
     limit.Tables.release(move limits)
-    Generation { plan: move plan, limits: move t, up: move up }
+    Generation { plan: move plan, limits: move t, up: move up, obs: move obs, tls: move tls }
 }
 
 /// Replaces the origins' health with a share of the process's, made by `Upstreams.next` for
 /// this plan.
 pub fn Generation.with_upstreams(move g: Generation, move shared: upstream.Upstreams) -> Generation {
-    let Generation { plan, limits, up } = move g
+    let Generation { plan, limits, up, obs, tls } = move g
     upstream.Upstreams.release(move up)
-    Generation { plan: move plan, limits: move limits, up: move shared }
+    Generation { plan: move plan, limits: move limits, up: move shared, obs: move obs, tls: move tls }
 }
 
 /// Gives back what a generation holds. The shared tables lose one holder.
-pub fn Generation.release(move g: Generation) {
-    let Generation { plan: _p, limits, up } = move g
+pub fn Generation.release(move g: Generation) needs { sys.Os } {
+    let Generation { plan: _p, limits, up, obs, tls } = move g
     limit.Tables.release(move limits)
     upstream.Upstreams.release(move up)
+    GenObs.release(move obs, now_ns())
+    GenTls.release(move tls)
 }
 
 /// A message from the control loop to one core.
@@ -108,13 +114,13 @@ pub fn Mailbox.drain(b: Mailbox, deadline_ns: u64) needs { sys.Os } { b.post(ToC
 pub fn Mailbox.stop(b: Mailbox) needs { sys.Os } { b.post(ToCore.Stop) }
 
 /// Ends the mailbox once its core's thread has been joined, releasing what was never read.
-pub fn Mailbox.close(move b: Mailbox) {
+pub fn Mailbox.close(move b: Mailbox) needs { sys.Os } {
     let Mailbox { inbox, waker } = move b
     let _ = std.sync.Mutex.into_inner(move waker)
     std.sync.Channel.close_drain(move inbox) { move m => ToCore.release(move m) }
 }
 
-pub fn ToCore.release(move m: ToCore) {
+pub fn ToCore.release(move m: ToCore) needs { sys.Os } {
     match move m {
         .Install(g) => Generation.release(move g)
         .Drain { .. } => {}

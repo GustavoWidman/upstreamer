@@ -1,0 +1,68 @@
+namespace serve
+
+// What the pipeline and the proxy ask of a client's protocol. `Client.kind` chooses the driver:
+// HTTP/1.1 in client.blood and proxy.blood, HTTP/2 in h2.blood, HTTP/3 in h3.blood.
+//
+// A driver reads a request head into a job (`Rt.open_job`), calls `handle` once the head is
+// whole, and from then on `proxy_run` whenever the job's token runs or its client can take
+// more. When the job is `done`, or its client is gone, it calls `job_ended` under the job's
+// generation and then `Rt.free_job`.
+
+/// The job's response head is final in `j.resp`, and `j.source` says where its body comes
+/// from. A local body is the driver's to send. For `Source.Up` the driver only writes the
+/// head: HTTP/1.1 leaves it in `r.out` for `response_body`, the others send it.
+fn client_respond(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {
+    match c.kind {
+        .H1 => h1_respond(mut r, mut c, mut j),
+        .H2 => h2_respond(mut r, mut c, mut j),
+        .H3 => h3_respond(mut r, mut c, mut j),
+    }
+}
+
+/// Passes on to `u.s` what the client has sent of the request body, in the framing of
+/// `j.req_framing`, without waiting. Sets `j.body_read` once a byte went, `j.req_done` at the
+/// end of the body, and `j.client_gone` when the client left or its body is broken. It runs
+/// again when the origin's socket takes more and when the job's token runs.
+fn request_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {
+    match c.kind {
+        .H1 => h1_request_body(mut r, mut c, mut j, mut u),
+        .H2 => h2_request_body(mut r, mut c, mut j, mut u),
+        .H3 => h3_request_body(mut r, mut c, mut j, mut u),
+    }
+}
+
+/// Passes on to the client what `u.s.rx` holds of the response body, which `u.body` frames,
+/// and reads the origin (`u.s.fill`) only while the client takes it. `head` is the serialised
+/// head on the first call for HTTP/1.1 and empty otherwise. It ends with `finish_response` at
+/// the body's end, at once when `j.head_only`, or with `break_response` when the body cannot
+/// be completed. It runs again from `proxy_run`.
+fn response_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up, head: [u8]) needs { sys.Os } {
+    match c.kind {
+        .H1 => h1_response_body(mut r, mut c, mut j, mut u, head),
+        .H2 => h2_response_body(mut r, mut c, mut j, mut u),
+        .H3 => h3_response_body(mut r, mut c, mut j, mut u),
+    }
+}
+
+/// Whether nobody waits for the job's response any more: the connection ended, or the stream
+/// was reset.
+fn client_left(mut r: Rt, mut c: Client, mut j: Job) -> bool needs { sys.Os } {
+    match c.kind {
+        .H1 => h1_left(mut r, mut c),
+        .H2 => h2_left(mut r, mut c, mut j),
+        .H3 => h3_left(mut r, mut c, mut j),
+    }
+}
+
+/// The job's response cannot be completed, or cannot be started because the request body is
+/// broken: HTTP/1.1 ends the connection, the others reset the stream.
+fn client_abort(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {
+    match c.kind {
+        .H1 => {
+            // Broken chunk framing is answered before the close; a client that left gets nothing.
+            if !j.head_sent && c.body_bad { h1_bare(mut r, mut c, 400) } else { c.s.dead = true }
+        },
+        .H2 => h2_abort(mut r, mut c, mut j),
+        .H3 => h3_abort(mut r, mut c, mut j),
+    }
+}

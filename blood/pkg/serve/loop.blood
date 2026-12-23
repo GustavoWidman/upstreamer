@@ -3,7 +3,7 @@ namespace serve
 /// How often the wall clock is read and the periodic work runs.
 const TICK_NS: u64 = 1_000_000_000
 
-fn Rt.new(index: u16, move poll: sys.Poller) -> Rt {
+fn Rt.new(index: u16, cores: u16, move poll: sys.Poller) -> Rt {
     let seed: [u8; 16] = [0u8; 16]
     let a = std.perf.now_ns()
     let b = a.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (index.to_u64() << 48)
@@ -13,7 +13,7 @@ fn Rt.new(index: u16, move poll: sys.Poller) -> Rt {
     }
     Rt {
         index, poll: move poll, now_ns: a, now_s: 0, date: std.bytes.Bytes.with_capacity(32), next_tick: 0,
-        ticked: false, seed: b, pools: upstream.Pools.new(), closing: [], asks: [],
+        ticked: false, seed: b, cores, probing: Probing.new(index, cores, b), h3: H3Rt.new(), closed: [], pools: upstream.Pools.new(), closing: [], asks: [],
         timers: Timers.new(), ready: [], ready_spare: [],
         clients: Slab.new(), jobs: Slab.new(), ups: Slab.new(), listeners: [],
         spare_bufs: [], spare_jobs: [], out: std.bytes.Bytes.with_capacity(4096),
@@ -58,7 +58,7 @@ fn report(reports: std.sync.Channel<FromCore>, m: FromCore) {
 
 /// The body of a core's thread. Returns 0 once the core has drained, or without a report when
 /// its mailbox closed before a generation came; an errno when the core could not start.
-pub fn run(index: u16, inbox: Mailbox, reports: std.sync.Channel<FromCore>, questions: std.sync.Channel<sys.Question>) -> i32 needs { sys.Os, std.sys.Clock } {
+pub fn run(index: u16, cores: u16, inbox: Mailbox, reports: std.sync.Channel<FromCore>, questions: std.sync.Channel<sys.Question>) -> i32 needs { sys.Os, std.sys.Clock } {
     let first = try { inbox.inbox.recv()? } catch { std.sync.ChannelClosed { .. } => return 0 }
     let g = match move first {
         .Install(g) => g,
@@ -70,7 +70,7 @@ pub fn run(index: u16, inbox: Mailbox, reports: std.sync.Channel<FromCore>, ques
         e => { Generation.release(move g); sys.Poller.close(move poll); return e.code }
     }
     inbox.waker.with { mut w => { w = .Some(waker) } }
-    let k = Core { rt: Rt.new(index, move poll), gens: Vec.new_linear(), lookups: sys.Lookups.new(waker) }
+    let k = Core { rt: Rt.new(index, cores, move poll), gens: Vec.new_linear(), lookups: sys.Lookups.new(waker) }
     k.rt.clock()
     let generation = g.plan.generation
     let failed = install(mut k, move g, reports)
@@ -91,7 +91,8 @@ pub fn run(index: u16, inbox: Mailbox, reports: std.sync.Channel<FromCore>, ques
 /// Closes what the core still holds.
 fn Rt.end(move r: Rt) needs { sys.Os } {
     for l in r.listeners { if l.fd >= 0 { sys.close(l.fd) } }
-    for c in r.clients.items { if c is .Some(x) { sys.close(x.s.fd) } }
+    for c in r.clients.items { if c is .Some(x) { if x.s.fd >= 0 { sys.close(x.s.fd) } } }
+    h3_end(mut r)
     for u in r.ups.items { if u is .Some(x) { sys.close(x.s.fd) } }
     r.catalog.clear()
     let Rt { poll, .. } = move r
@@ -101,14 +102,15 @@ fn Rt.end(move r: Rt) needs { sys.Os } {
 /// Makes `g` the generation of every request that starts from here on. Answers how many of its
 /// listeners could not be bound.
 fn install(mut k: Core, move from: Generation, reports: std.sync.Channel<FromCore>) -> u32 needs { sys.Os } {
-    let Generation { plan, limits, up } = move from
+    let Generation { plan, limits, up, obs, tls } = move from
     let failed = sync_listeners(mut k.rt, plan, reports)
     k.rt.server = plan.server
     k.rt.vars = plan.var_names.len()
     // Idle connections to origins the plan dropped or changed are closed.
     let table = k.rt.pools.adopt(move up, plan.origins, k.rt.seed, mut k.rt.closing)
     k.rt.close_listed()
-    let g = Gen { plan: move plan, limits: move limits, table: move table }
+    let g = Gen { plan: move plan, limits: move limits, table: move table, obs: move obs, tls: move tls }
+    probes_adopt(mut k.rt, g)
     let first = k.gens.len() == 0
     let slot: u64 = k.gens.len()
     for i in 0..k.gens.len() {
@@ -124,6 +126,13 @@ fn install(mut k: Core, move from: Generation, reports: std.sync.Channel<FromCor
     let old = k.rt.cur
     k.rt.cur = slot.to_u32()
     if !first {
+        match move k.take_gen(old) {
+            .Some(x) => {
+                x.obs.supersede()
+                k.put_gen(old, move x)
+            },
+            .None => {},
+        }
         // Files an earlier plan cached are looked at again; only immutable ones are kept.
         k.rt.catalog.retain_immutable()
         if k.rt.gen_jobs[old.to_u64()] == 0 { retire(mut k, old) }
@@ -132,17 +141,19 @@ fn install(mut k: Core, move from: Generation, reports: std.sync.Channel<FromCor
 }
 
 /// Releases a generation no job runs under any more.
-fn retire(mut k: Core, slot: u32) {
+fn retire(mut k: Core, slot: u32) needs { sys.Os } {
     if slot == k.rt.cur || k.rt.gen_jobs[slot.to_u64()] != 0 { return }
     let old = std.mem.replace(mut k.gens[slot.to_u64()], .None)
     match move old { .Some(x) => k.rt.release_gen(move x), .None => {} }
 }
 
 /// Gives back what a generation holds.
-fn Rt.release_gen(mut r: Rt, move g: Gen) {
-    let Gen { plan: _p, limits, table } = move g
+fn Rt.release_gen(mut r: Rt, move g: Gen) needs { sys.Os } {
+    let Gen { plan: _p, limits, table, obs, tls } = move g
     limit.Tables.release(move limits)
     r.pools.retire(move table)
+    GenObs.release(move obs, r.now_ns)
+    GenTls.release(move tls)
 }
 
 /// Takes a generation out of its slot for a handler that changes it, and puts it back.
@@ -150,7 +161,7 @@ fn Core.take_gen(mut k: Core, slot: u32) -> Option<Gen> {
     std.mem.replace(mut k.gens[slot.to_u64()], .None)
 }
 
-fn Core.put_gen(mut k: Core, slot: u32, move g: Gen) {
+fn Core.put_gen(mut k: Core, slot: u32, move g: Gen) needs { sys.Os } {
     let empty = std.mem.replace(mut k.gens[slot.to_u64()], .Some(move g))
     match move empty { .Some(x) => k.rt.release_gen(move x), .None => {} }
 }
@@ -163,21 +174,26 @@ fn sync_listeners(mut r: Rt, p: plan.Plan, reports: std.sync.Channel<FromCore>) 
         let wanted = false
         for spec in p.listeners { if spec.key == l.key { wanted = true } }
         if !wanted {
-            sys.close(l.fd)
+            if l.key.kind is .Quic { h3_unbind(mut r, i.to_u32()) } else { sys.close(l.fd) }
             r.listeners[i].fd = -1
         }
     }
     let failed: u32 = 0
     for spec in p.listeners {
-        if !(spec.key.kind is .Http) { continue }
         let at = r.listeners.len()
         for i in 0..r.listeners.len() { if r.listeners[i].key == spec.key { at = i } }
         if at < r.listeners.len() && r.listeners[at].fd >= 0 { continue }
         let errno: i32 = 0
-        let fd = try { sys.listen_tcp(spec.key.addr)? } catch { e => { errno = e.code; -1 } }
-        if fd >= 0 {
-            try { r.poll.add_reader(fd, token(KIND_LISTENER, 0, at.to_u32()))? } catch { e => { errno = e.code } }
-            if errno != 0 { sys.close(fd) }
+        let fd: i32 = -1
+        if spec.key.kind is .Quic {
+            fd = h3_bind(mut r, at.to_u32(), spec.key.addr)
+            if fd < 0 { errno = 0 - fd }
+        } else {
+            fd = try { sys.listen_tcp(spec.key.addr)? } catch { e => { errno = e.code; -1 } }
+            if fd >= 0 {
+                try { r.poll.add_reader(fd, token(KIND_LISTENER, 0, at.to_u32()))? } catch { e => { errno = e.code } }
+                if errno != 0 { sys.close(fd) }
+            }
         }
         if errno != 0 {
             failed += 1
@@ -193,11 +209,12 @@ fn sync_listeners(mut r: Rt, p: plan.Plan, reports: std.sync.Channel<FromCore>) 
 fn accept(mut k: Core, li: u32) needs { sys.Os } {
     if li.to_u64() >= k.rt.listeners.len() { return }
     let l = k.rt.listeners[li.to_u64()]
-    if l.fd < 0 || k.rt.draining { return }
+    if l.fd < 0 || k.rt.draining || l.key.kind is .Quic { return }
+    let secure = l.key.kind is .Https
     for _n in 0..ACCEPT_BURST {
         let a = try { sys.accept(l.fd)? } catch { _ => return }
         let info = exchange.ConnInfo {
-            remote: a.peer, local_port: l.key.addr.port(), scheme: .Http, proto: .H1, listener: l.key,
+            remote: a.peer, local_port: l.key.addr.port(), scheme: if secure { .Https } else { .Http }, proto: .H1, listener: l.key,
         }
         let ci = k.rt.clients.reserve()
         let ok = try { k.rt.poll.add(a.fd, token(KIND_CLIENT, k.rt.clients.gens[ci.to_u64()], ci))?; true } catch { _ => false }
@@ -208,6 +225,10 @@ fn accept(mut k: Core, li: u32) needs { sys.Os } {
         }
         let c = Client.new(a.fd, info)
         c.deadline = k.rt.now_ns + ms(k.rt.server.keep_alive)
+        if k.gens[k.rt.cur.to_u64()] is .Some(g) {
+            obs_accepted(mut k.rt, g, l.key)
+            if secure { tls_accept(mut k.rt, g, mut c) }
+        }
         k.rt.settle_client(ci, move c)
         // A listener that defers its accepts hands over a connection with its first bytes.
         run_client(mut k, ci)
@@ -238,6 +259,10 @@ fn dispatch(mut k: Core, t: u64, f: u8) needs { sys.Os } {
         if idle { k.rt.close_up(i) } else if job != NONE { run_job(mut k, job) }
     } else if kind == KIND_JOB {
         if k.rt.jobs.is_current(i, token_gen(t)) { run_job(mut k, i) }
+    } else if kind == KIND_PROBE {
+        if k.gens[k.rt.cur.to_u64()] is .Some(g) { probe_event(mut k.rt, g, t, f) }
+    } else if kind == KIND_UDP {
+        h3_event(mut k, t, f)
     }
 }
 
@@ -245,7 +270,14 @@ fn dispatch(mut k: Core, t: u64, f: u8) needs { sys.Os } {
 fn run_job(mut k: Core, ji: u32) needs { sys.Os } {
     let ci = NONE
     if k.rt.jobs.items[ji.to_u64()] is .Some(j) { ci = j.client }
-    if ci != NONE { run_client(mut k, ci) }
+    if ci == NONE { return }
+    let kind = Kind.H1
+    if k.rt.clients.items[ci.to_u64()] is .Some(c) { kind = c.kind }
+    match kind {
+        .H1 => run_client(mut k, ci),
+        .H2 => h2_run_job(mut k, ci, ji),
+        .H3 => h3_run_job(mut k, ci, ji),
+    }
 }
 
 /// One turn of the loop: wait, then run what the wait, the ready list, the timers and the
@@ -289,6 +321,26 @@ fn turn(mut k: Core, inbox: Mailbox, reports: std.sync.Channel<FromCore>, questi
     if k.rt.ticked {
         if k.gens[k.rt.cur.to_u64()] is .Some(g) { k.rt.pools.sweep(g.table, k.rt.now_ms(), mut k.rt.closing) }
         k.rt.close_listed()
+        for i in 0..k.gens.len() {
+            match move k.take_gen(i.to_u32()) {
+                .Some(g) => {
+                    g.obs.tick(k.rt.now_ns)
+                    k.put_gen(i.to_u32(), move g)
+                },
+                .None => {},
+            }
+        }
+    }
+    if k.rt.closed.len() > 0 {
+        let cur = k.rt.cur
+        match move k.take_gen(cur) {
+            .Some(g) => {
+                for key in k.rt.closed { g.obs.closed(key) }
+                k.put_gen(cur, move g)
+            },
+            .None => {},
+        }
+        k.rt.closed.clear()
     }
     while k.rt.retired.len() > 0 {
         let slot = k.rt.retired.pop() ?? NONE
@@ -334,6 +386,10 @@ fn read_answers(mut k: Core) needs { sys.Os } {
     while true {
         let a = k.lookups.next() ?? break
         let ji = token_index(a.tag)
+        if token_kind(a.tag) == KIND_PROBE {
+            if k.gens[k.rt.cur.to_u64()] is .Some(g) { probe_answer(mut k.rt, g, a.tag, a.addrs) }
+            continue
+        }
         if !k.rt.jobs.is_current(ji, token_gen(a.tag)) { continue }
         let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => continue }
         if j.resolving {
@@ -355,8 +411,11 @@ fn start_drain(mut k: Core, deadline_ns: u64) needs { sys.Os } {
     k.rt.drain_deadline = deadline_ns
     for i in 0..k.rt.listeners.len() {
         let fd = k.rt.listeners[i].fd
-        if fd >= 0 { sys.close(fd); k.rt.listeners[i].fd = -1 }
+        if fd < 0 { continue }
+        if k.rt.listeners[i].key.kind is .Quic { h3_unbind(mut k.rt, i.to_u32()) } else { sys.close(fd) }
+        k.rt.listeners[i].fd = -1
     }
+    h3_drain(mut k)
     for i in 0..k.rt.clients.items.len() {
         if k.rt.clients.items[i] is .Some(_) { k.rt.wake_client(i.to_u32()) }
     }
@@ -365,7 +424,8 @@ fn start_drain(mut k: Core, deadline_ns: u64) needs { sys.Os } {
 /// Puts a client back after its handler, with its deadline armed, or closes it.
 fn Rt.settle_client(mut r: Rt, ci: u32, move c: Client) needs { sys.Os } {
     if c.s.dead {
-        sys.close(c.s.fd)
+        if c.s.fd >= 0 { sys.close(c.s.fd) }
+        r.closed.push(c.info.listener)
         let Client { s, .. } = move c
         let Sock { rx, tx, .. } = move s
         r.spare_buf(move rx)

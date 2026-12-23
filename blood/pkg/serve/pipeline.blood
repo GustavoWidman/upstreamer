@@ -21,6 +21,7 @@ fn handle(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
     }
     j.x.site = .Some(site)
     if g.plan.trust is .Some(trust) { route.client_address(trust, mut j.x) }
+    obs_start(mut g, mut j, r.now_ns)
     let outcome = route_run(g.plan, site, mut j.x, mut r.fx, mut r.catalog, g.limits, r.now_ns)
     j.from_files = outcome is .Files { .. }
     answer(mut r, mut g, mut c, mut j, outcome)
@@ -67,7 +68,7 @@ fn answer(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, outcome: route.Outco
             }
         },
         .Error(status) => { failed = status },
-        .Metrics => { failed = 404 },
+        .Metrics => { failed = answer_metrics(mut r, mut g, mut j) },
     }
     if failed != 0 {
         answer_error(mut r, mut g, mut c, mut j, failed)
@@ -97,8 +98,6 @@ fn answer_error(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, status: u16) n
         .Some(o) => answer(mut r, mut g, mut c, mut j, o),
         .None => {
             bare(mut j, status)
-            // The file server's 405 names the methods it does answer (RFC 9110 section 15.5.6).
-            if j.from_files && status == 405 { j.resp.fields.push("allow", "GET, HEAD") }
             respond(mut r, mut g, mut c, mut j)
         },
     }
@@ -133,8 +132,11 @@ fn bare(mut j: Job, status: u16) {
 
 /// Finishes the head and hands the response to the connection's driver.
 fn respond(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
+    // The file server's 405 names the methods it does answer (RFC 9110 section 15.5.6). An
+    // origin an error route proxied to answered for a resource of its own.
+    if j.in_error && j.from_files && j.local && j.resp.status == 405 { j.resp.fields.push("allow", "GET, HEAD") }
     if j.x.site is .Some(s) { finalize(g.plan.sites[s.to_u64()], mut j) }
-    h1_respond(mut r, mut c, mut j)
+    client_respond(mut r, mut c, mut j)
 }
 
 /// The final header edits, in one order for every response of a site:

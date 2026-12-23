@@ -1,0 +1,66 @@
+namespace serve
+
+// The accounting of requests: the metrics, the access logs and the `metrics` step. The core
+// calls what is here at fixed points; nothing here is called from another package but
+// `Generation.with_observe`.
+
+/// A generation's accounting on its core. Absent for a generation made without one.
+linear struct GenObs { local: Option<observe.Local> }
+
+fn GenObs.none() -> GenObs { GenObs { local: .None } }
+
+/// Gives the generation its core's accounting, a `observe.Local.new` of the process's hub and
+/// the generation's log files.
+pub fn Generation.with_observe(move g: Generation, move l: observe.Local) -> Generation needs { sys.Os } {
+    let Generation { plan, limits, up, obs, tls } = move g
+    GenObs.release(move obs, now_ns())
+    Generation { plan: move plan, limits: move limits, up: move up, obs: GenObs { local: .Some(move l) }, tls: move tls }
+}
+
+/// With the generation: nothing counted is lost.
+fn GenObs.release(move o: GenObs, now_ns: u64) needs { sys.Os } {
+    let GenObs { local } = move o
+    match move local { .Some(l) => observe.Local.release(move l, now_ns), .None => {} }
+}
+
+/// Once a second, for every generation the core still holds.
+fn GenObs.tick(mut o: GenObs, now_ns: u64) needs { sys.Os } {}
+
+/// The core adopted the next generation: no request starts under this one any more.
+fn GenObs.supersede(mut o: GenObs) needs { sys.Os } {}
+
+/// A connection of `listener` closed. Called on the current generation's.
+fn GenObs.closed(mut o: GenObs, listener: plan.ListenerKey) {}
+
+/// A connection of `listener` was accepted. Called with the current generation.
+fn obs_accepted(mut r: Rt, g: Gen, listener: plan.ListenerKey) {}
+
+/// What a job keeps for its record.
+struct JobObs {}
+
+fn JobObs.new() -> JobObs { JobObs {} }
+
+/// The request has its site (`j.x.site`) and its client address, and nothing has rewritten it.
+fn obs_start(mut g: Gen, mut j: Job, now_ns: u64) {}
+
+/// The request is about to be proxied: before its first attempt.
+fn obs_upstream_started(mut j: Job, now_ns: u64) {}
+
+/// An attempt on `origin` starts; `pool` when the step's target is a pool.
+fn obs_attempt(mut g: Gen, mut j: Job, origin: u16, pool: bool) {}
+
+/// The attempt's origin answered with a head of `status`. With `again` the response is
+/// dropped and another origin is tried.
+fn obs_answered(mut g: Gen, mut j: Job, status: u16, again: bool, now_ns: u64) {}
+
+/// The attempt failed. With `again` another follows; without, the failure's status is answered.
+fn obs_failed(mut g: Gen, mut j: Job, f: upstream.Failure, again: bool, now_ns: u64) {}
+
+/// The job's response or tunnel ended, or its client is gone: once per job, under the
+/// generation it started with. The status is `j.resp.status` when `j.head_sent`, and
+/// `j.sent` counts the body bytes that went to the client.
+fn obs_finish(mut r: Rt, mut g: Gen, mut j: Job) needs { sys.Os } {}
+
+/// Answers a `metrics` step: the head in `j.resp` and the body as `j.source`, a `Text` span of
+/// `j.x.arena`. 0, or the status the error routes are to answer.
+fn answer_metrics(mut r: Rt, mut g: Gen, mut j: Job) -> u16 needs { sys.Os } { 404 }

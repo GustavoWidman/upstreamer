@@ -1,0 +1,56 @@
+namespace serve
+
+// TLS on a stream socket, towards clients and towards origins, through `secure.Session`. A
+// `Sock` whose `sec.on` is set reads and writes through the functions here: `rx` holds
+// plaintext and `tx` records, so the drivers above do not know the difference.
+
+/// A socket's TLS session and the records read and not opened yet.
+struct Sec { on: bool }
+
+fn Sec.none() -> Sec { Sec { on: false } }
+
+/// What a generation holds for its handshakes: the certificates by name, the ticket keys, the
+/// trust roots for origins.
+linear struct GenTls {}
+
+fn GenTls.none() -> GenTls { GenTls {} }
+
+fn GenTls.release(move t: GenTls) { let GenTls {} = move t }
+
+/// How a handshake with an origin stands.
+@derive(Copy, Eq)
+enum Shake { More, Ready, Failed }
+
+/// A connection was accepted on an `Https` listener: starts its session and sets
+/// `c.phase = .Handshake` with the deadline of the handshake. Without it the connection is
+/// read as cleartext.
+fn tls_accept(mut r: Rt, g: Gen, mut c: Client) needs { sys.Os } { c.s.dead = true }
+
+/// Moves the client's handshake on with what its socket has. True once the session is ready:
+/// `c.kind` then names the protocol of the ALPN (`.H1` or `.H2`), `c.info.proto` with it, and
+/// plaintext that came with the last flight is in `c.s.rx`. A failure sets `c.s.dead` after
+/// the alert is written. `g` is the current generation.
+fn tls_handshake(mut r: Rt, g: Gen, mut c: Client) -> bool needs { sys.Os } { false }
+
+/// The TCP connection to `origin`, whose spec has `tls`, is made: starts the session on `u.s`.
+fn tls_dial(mut r: Rt, g: Gen, origin: u16, mut u: Up) needs { sys.Os } {}
+
+/// Moves the handshake with the origin on. After `.Ready` the request is sent through `u.s`.
+fn tls_up_handshake(mut r: Rt, g: Gen, mut u: Up) -> Shake needs { sys.Os } { .Failed }
+
+/// `Sock.fill` of an encrypted socket: one read of records, opened into `s.rx`. Answers the
+/// plaintext bytes added, and keeps `can_read`, `eof` and `dead` as `Sock.fill` does.
+fn tls_fill(mut s: Sock, max: u64) -> u64 needs { sys.Os } { 0 }
+
+/// `Sock.send_with` of an encrypted socket: seals `head` and as much of `body` as the socket
+/// is likely to take into `s.tx` and writes it. Answers the bytes of `body` it took; `head` is
+/// always taken. `Sock.flush` writes what is left of `s.tx`, which holds whole records.
+fn tls_send(mut s: Sock, head: [u8], body: [u8]) -> u64 needs { sys.Os } { 0 }
+
+/// Queues the closure alert, before the socket's write side is shut.
+fn tls_close(mut s: Sock) needs { sys.Os } {}
+
+/// Sends at most `len` bytes of the file `fd` from `offset`, as `sys.sendfile` does for a
+/// cleartext socket. Answers the bytes taken; 0 when the socket is full, with `can_write`
+/// cleared, or after a failure, with `dead` set.
+fn tls_send_file(mut s: Sock, fd: i32, offset: u64, len: u64) -> u64 needs { sys.Os } { 0 }

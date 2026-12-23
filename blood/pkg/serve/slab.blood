@@ -94,6 +94,10 @@ const KIND_CLIENT: u64 = 2
 const KIND_UP: u64 = 3
 const KIND_WAKE: u64 = 4
 const KIND_JOB: u64 = 5
+/// A socket or a timer of the active health checks.
+const KIND_PROBE: u64 = 6
+/// A UDP socket or a timer of the HTTP/3 driver.
+const KIND_UDP: u64 = 7
 
 @inline
 fn token(kind: u64, gen: u32, i: u32) -> u64 { (kind << 60) | (gen.to_u64() << 32) | i.to_u64() }

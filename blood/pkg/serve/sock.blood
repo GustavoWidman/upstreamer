@@ -13,6 +13,8 @@ struct Sock {
     /// come back short since.
     can_read: bool,
     can_write: bool,
+    /// The poller saw the peer close: the end of the stream is still to be read.
+    hup: bool,
     /// The peer closed its side, or reading failed.
     eof: bool,
     /// A write failed. Unless `lenient`, that ends the connection.
@@ -22,12 +24,15 @@ struct Sock {
     lenient: bool,
     /// The connection is over: its handler closes the socket and frees the slot.
     dead: bool,
+    /// The TLS session, when the stream is encrypted: `rx` is then plaintext and `tx` records.
+    sec: Sec,
 }
 
 fn Sock.new(fd: i32) -> Sock {
     Sock {
         fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), tx_at: 0,
-        can_read: true, can_write: true, eof: false, wfail: false, lenient: false, dead: false,
+        can_read: true, can_write: true, hup: false, eof: false, wfail: false, lenient: false, dead: false,
+        sec: Sec.none(),
     }
 }
 
@@ -35,6 +40,7 @@ fn Sock.new(fd: i32) -> Sock {
 @inline
 fn Sock.note(mut s: Sock, f: u8) {
     if f & (READABLE | HANGUP) != 0 { s.can_read = true }
+    if f & HANGUP != 0 { s.hup = true }
     if f & WRITABLE != 0 { s.can_write = true }
 }
 
@@ -51,6 +57,7 @@ fn Sock.write_failed(mut s: Sock) {
 /// stream, after an error, or when the socket has nothing now.
 fn Sock.fill(mut s: Sock, max: u64) -> u64 needs { sys.Os } {
     if !s.can_read || s.eof || s.dead { return 0 }
+    if s.sec.on { return tls_fill(mut s, max) }
     let blocked = false
     let n = try { sys.read(s.fd, mut s.rx, max)? } catch { e => { blocked = sys.would_block(e); 0 } }
     if n == 0 {
@@ -59,7 +66,9 @@ fn Sock.fill(mut s: Sock, max: u64) -> u64 needs { sys.Os } {
         if !blocked { s.eof = true }
         return 0
     }
-    if n < max { s.can_read = false }
+    // A short read emptied the socket, and its next edge is reported. The end of a stream
+    // that was already reported comes with no further edge: it is read for.
+    if n < max && !s.hup { s.can_read = false }
     n
 }
 
@@ -68,6 +77,7 @@ fn Sock.fill(mut s: Sock, max: u64) -> u64 needs { sys.Os } {
 /// keeps the rest.
 fn Sock.send_with(mut s: Sock, head: [u8], body: [u8]) -> u64 needs { sys.Os } {
     if s.dead || s.wfail { return 0 }
+    if s.sec.on { return tls_send(mut s, head, body) }
     if s.unsent() > 0 || !s.can_write {
         s.tx.push_bytes(head)
         return 0
@@ -104,4 +114,10 @@ fn Sock.flush(mut s: Sock) needs { sys.Os } {
         s.tx.clear()
         s.tx_at = 0
     }
+}
+
+/// Ends the sending side: what the peer still sends can be read.
+fn Sock.shutdown(mut s: Sock) -> bool needs { sys.Os } {
+    if s.sec.on { tls_close(mut s) }
+    try { sys.shutdown_write(s.fd)?; true } catch { _ => false }
 }

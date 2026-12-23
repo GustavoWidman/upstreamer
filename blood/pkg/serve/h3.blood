@@ -1,0 +1,56 @@
+namespace serve
+
+// The HTTP/3 driver, on `pkg/h3`: one `Client` per connection, one `Job` per stream. What
+// the pipeline and the proxy ask of it is written in drivers.blood.
+
+/// A connection's engine, its streams by job, and what each stream still has to send.
+struct H3Conn {}
+
+fn H3Conn.new() -> H3Conn { H3Conn {} }
+
+/// The connection's socket, timer or ready-list entry has something: `c` is out of its slab,
+/// and goes back with `k.rt.settle_client(ci, move c)`, which closes it once `c.s.dead`. Every
+/// job of a connection that ends is ended first (`job_ended`, `Rt.free_job`). A draining core
+/// (`k.rt.draining`) sends GOAWAY and closes the connection when its last stream ended.
+fn h3_run(mut k: Core, ci: u32, move c: Client) needs { sys.Os } {
+    c.s.dead = true
+    k.rt.settle_client(ci, move c)
+}
+
+/// The token of job `ji` of connection `ci` ran: its origin has bytes or room, its name was
+/// looked up, or a deadline of its attempt passed. Calls `proxy_run` with both out of their
+/// slabs and the job's generation (`Core.take_gen`, `put_gen`).
+fn h3_run_job(mut k: Core, ci: u32, ji: u32) needs { sys.Os } {}
+
+fn h3_respond(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {}
+
+fn h3_request_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {}
+
+fn h3_response_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {}
+
+fn h3_left(mut r: Rt, mut c: Client, mut j: Job) -> bool { false }
+
+fn h3_abort(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {}
+
+/// What a core keeps for QUIC: its UDP sockets by listener, the connections by their IDs.
+/// A connection is a `Client` whose `s.fd` is -1.
+struct H3Rt {}
+
+fn H3Rt.new() -> H3Rt { H3Rt {} }
+
+/// Opens the UDP socket of listener `li` on `addr` and registers it with a `KIND_UDP` token.
+/// Answers its descriptor, or the negated errno.
+fn h3_bind(mut r: Rt, li: u32, addr: std.sys.SocketAddr) -> i32 needs { sys.Os } { -45 }
+
+/// Closes the socket of listener `li`, which the plan dropped or the core stops serving. Its
+/// connections live on until they end.
+fn h3_unbind(mut r: Rt, li: u32) needs { sys.Os } {}
+
+/// A UDP socket has datagrams, or a QUIC timer is due: `t` is its `KIND_UDP` token.
+fn h3_event(mut k: Core, t: u64, f: u8) needs { sys.Os } {}
+
+/// The core drains: every connection gets a GOAWAY and closes when its last stream ended.
+fn h3_drain(mut k: Core) needs { sys.Os } {}
+
+/// The core ends: closes what is still open.
+fn h3_end(mut r: Rt) needs { sys.Os } {}
