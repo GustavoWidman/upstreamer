@@ -474,6 +474,9 @@ observe.log.debug(text)                                 callers ask `observe.log
 A limit rejection is read from `x.refused`, the request's series from `x.route`, its origin from
 `x.origin`. Counts are plain memory of the core; only `tick`, `release` and `render` lock the hub.
 
+A package that uses it writes `Dep { name: "observe", allow_ffi: true }`, without which the tests of
+`observe` may not provide `sys.Os`.
+
 ### sys
 
 `provide { sys.Os }` stands in `main` and in tests only, and a package that has it needs

@@ -44,7 +44,8 @@ pub struct Refused { by: RefusedBy, retry_after: u32 }
 /// The upstream attempt as metrics see it.
 @derive(Copy, Eq)
 pub struct Upstream {
-    /// Status of the answer, 0 without one.
+    /// Status of the answer, 0 without one; below 100 the cause of a failure, which
+    /// `observe.upstream_failed` writes.
     status: u16,
     /// Monotonic nanoseconds at the attempt's start and at its response head.
     started: u64,
