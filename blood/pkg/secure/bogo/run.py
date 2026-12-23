@@ -9,7 +9,7 @@ was turned off, out of all that the runner knows. DIR/results.json holds the out
 with the runner's own account of each failure.
 
 --test   only the tests whose names match, `;` between patterns
---all    also the tests that config.json turns off
+--all    also the tests that config.json turns off by name
 --list   run nothing: say what is turned off, and why
 -v       the account of each failure
 
@@ -146,8 +146,9 @@ def older(test, oldest):
     return "-no-tls13" in flags or any(v and v < oldest for v in versions)
 
 
-def turned_off(config, tests):
-    """The tests the configuration turns off, each with the first reason that holds."""
+def turned_off(config, tests, by_name):
+    """The tests the configuration turns off, each with the first reason that holds. Those it names
+    one by one are among them when `by_name`."""
     off = {}
     for t in tests:
         for protocol, reason in config["Protocols"].items():
@@ -156,7 +157,7 @@ def turned_off(config, tests):
         for oldest, reason in config["OlderThan"].items():
             if older(t, int(oldest, 16)):
                 off.setdefault(t["name"], reason)
-        for pattern, reason in config["DisabledTests"].items():
+        for pattern, reason in config["DisabledTests"].items() if by_name else ():
             if fnmatch.fnmatchcase(t["name"], pattern):
                 off.setdefault(t["name"], reason)
     return off
@@ -195,7 +196,7 @@ def main():
     run(base, cwd=at, env=dict(os.environ, BOGO_LIST=f"{work}/tests.jsonl"))
     with open(f"{work}/tests.jsonl") as f:
         tests = [json.loads(line) for line in f]
-    off = turned_off(config, tests)
+    off = turned_off(config, tests, not a.all)
     reasons = collections.Counter(off.values())
     unmatched = [w for w in [*config["DisabledTests"], *config["Alerts"]] if not any(fnmatch.fnmatchcase(t["name"], w) for t in tests)]
     for pattern in unmatched:
@@ -207,7 +208,7 @@ def main():
         return 0
 
     with open(f"{work}/shim-config.json", "w") as f:
-        json.dump({"DisabledTests": {} if a.all else off, "ErrorMap": config["ErrorMap"]}, f, indent=1)
+        json.dump({"DisabledTests": off, "ErrorMap": config["ErrorMap"]}, f, indent=1)
     cmd = base + ["-shim-config", f"{work}/shim-config.json", "-num-workers", str(a.workers), "-allow-unimplemented",
                   "-pipe", "-json-output", f"{work}/results.json"]
     if a.test:
@@ -240,11 +241,10 @@ def main():
         print(f"{n:12} {reason}")
     print(f"{len(by['FAIL']):6} failed")
     print(f"{len(by['SKIP']):6} skipped: the shim does not take a flag of theirs")
-    if not a.all:
-        print(f"{len(off):6} turned off by config.json:")
-        for reason, n in reasons.most_common():
-            print(f"{n:12} {reason}")
-    rest = len(tests) - len(results) - (0 if a.all else len(off))
+    print(f"{len(off):6} turned off by config.json:")
+    for reason, n in reasons.most_common():
+        print(f"{n:12} {reason}")
+    rest = len(tests) - len(results) - len(off)
     if rest:
         print(f"{rest:6} not run: --test left them out")
     return 1 if by["FAIL"] else 0
