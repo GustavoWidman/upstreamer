@@ -1,10 +1,14 @@
 //! The `upstreamer` command line: exit codes and where its output goes.
 
+#[path = "support/binary.rs"]
+mod binary;
+
+use binary::upstreamer_bin;
 use std::path::Path;
 use std::process::{Command, Output};
 
 fn upstreamer(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_upstreamer"))
+    Command::new(upstreamer_bin())
         .args(args)
         .output()
         .unwrap()
@@ -404,7 +408,7 @@ fn reload_greeted_with(greeting: &'static str, main_pid: Option<&str>) -> Output
         let (mut stream, _) = listener.accept().unwrap();
         stream.write_all(greeting.as_bytes()).unwrap();
     });
-    let mut command = Command::new(env!("CARGO_BIN_EXE_upstreamer"));
+    let mut command = Command::new(upstreamer_bin());
     command.args(["reload", "--reload-socket"]).arg(&socket);
     match main_pid {
         Some(pid) => command.env("MAINPID", pid),

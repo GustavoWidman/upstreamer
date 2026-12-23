@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use support::clients::{self, H2, H3, Reply, reserve_udp};
-use support::{Client, Origin, PATIENCE, Proxy, Reserved, ok};
+use support::{Client, Origin, PATIENCE, Proxy, Reserved, ok, upstreamer_bin};
 
 const HOST: &str = "upgraded.test";
 
@@ -32,7 +32,7 @@ impl Program {
     fn install() -> Program {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("upstreamer");
-        std::fs::copy(env!("CARGO_BIN_EXE_upstreamer"), &path).unwrap();
+        std::fs::copy(upstreamer_bin(), &path).unwrap();
         settle(&path);
         Program { path, _dir: dir }
     }
@@ -40,7 +40,7 @@ impl Program {
     /// Puts another copy of the program at the path: a different file with the same content.
     fn replace(&self) {
         let next = self.path.with_extension("next");
-        std::fs::copy(env!("CARGO_BIN_EXE_upstreamer"), &next).unwrap();
+        std::fs::copy(upstreamer_bin(), &next).unwrap();
         settle(&next);
         std::fs::rename(next, &self.path).unwrap();
     }
@@ -187,11 +187,11 @@ struct Asked {
 }
 
 /// Runs `upstreamer reload` on the proxy's reload socket until it exits. The command is the
-/// program the tests are built with, whatever file is at the proxy's start path: a program
-/// that cannot serve may still be able to ask.
+/// program under test, whatever file is at the proxy's start path: a program that cannot serve
+/// may still be able to ask.
 fn ask(proxy: &Proxy) -> Asked {
     let started = Instant::now();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_upstreamer"))
+    let out = std::process::Command::new(upstreamer_bin())
         .arg("reload")
         .arg("--reload-socket")
         .arg(&proxy.reload_socket)
@@ -1227,7 +1227,7 @@ eval "exec $n<\"\$doc\""
 rm -f "$doc"
 UPSTREAMER_HANDOVER=$n exec "{}" "$@"
 "#,
-            env!("CARGO_BIN_EXE_upstreamer")
+            upstreamer_bin().display()
         ),
         0o755,
     );
@@ -1632,7 +1632,7 @@ fn the_reload_command_cannot_ask_a_process_that_is_not_there() {
     let proxy = Proxy::start_program(&program.path, plain_site("one"), json!({}));
     let socket = proxy.reload_socket.clone();
     drop(proxy);
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_upstreamer"))
+    let out = std::process::Command::new(upstreamer_bin())
         .args(["reload", "--reload-socket"])
         .arg(&socket)
         .output()

@@ -4,8 +4,10 @@
 
 #![allow(dead_code)]
 
+mod binary;
 pub mod clients;
 
+pub use binary::upstreamer_bin;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -48,7 +50,7 @@ impl Proxy {
     /// Like [`Proxy::start`], with more top-level config keys (`timeouts`, `limits`,
     /// `workers`).
     pub fn start_with(sites: Value, top: Value) -> Proxy {
-        Proxy::start_program(env!("CARGO_BIN_EXE_upstreamer").as_ref(), sites, top)
+        Proxy::start_program(&upstreamer_bin(), sites, top)
     }
 
     /// Like [`Proxy::start_with`], running the program file at `binary`.
@@ -58,7 +60,7 @@ impl Proxy {
 
     /// Like [`Proxy::start_with`], with `env` added to the proxy's environment.
     pub fn start_in(sites: Value, top: Value, env: &[(&str, &std::path::Path)]) -> Proxy {
-        Proxy::start_program_in(env!("CARGO_BIN_EXE_upstreamer").as_ref(), sites, top, env)
+        Proxy::start_program_in(&upstreamer_bin(), sites, top, env)
     }
 
     fn start_program_in(

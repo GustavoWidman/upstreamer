@@ -4,8 +4,12 @@
 //! stands for the site package's store path). Then one config per diagnostic the compiler
 //! reports, each located by its JSON pointer.
 
+#[path = "support/binary.rs"]
+mod binary;
+
 use std::path::{Path, PathBuf};
 
+use binary::upstreamer_bin;
 use upstreamer::{CheckInput, ExpectedPorts, check};
 
 fn fixtures(dir: &str) -> Vec<PathBuf> {
@@ -417,14 +421,12 @@ fn warnings_do_not_fail_a_check() {
     );
 }
 
-const UPSTREAMER: &str = env!("CARGO_BIN_EXE_upstreamer");
-
 /// The same document as TOML, through `upstreamer convert`.
 fn convert_to_toml(json: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
     std::fs::write(&path, json).unwrap();
-    let out = std::process::Command::new(UPSTREAMER)
+    let out = std::process::Command::new(upstreamer_bin())
         .arg("convert")
         .arg(&path)
         .output()

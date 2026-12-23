@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use support::clients::{h1_tls_get, served_chain};
-use support::{PATIENCE, Reserved};
+use support::{PATIENCE, Reserved, upstreamer_bin};
 
 /// How long issuance may take: pebble validates at once, and a failed order is retried a minute later.
 const ISSUANCE: Duration = Duration::from_secs(90);
@@ -75,7 +75,7 @@ impl Upstreamer {
         let _ = std::fs::remove_file(&notify_path);
         let notify = UnixDatagram::bind(&notify_path).unwrap();
         notify.set_read_timeout(Some(PATIENCE)).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_upstreamer"));
+        let mut command = Command::new(upstreamer_bin());
         command
             .arg("run")
             .arg(&config)
