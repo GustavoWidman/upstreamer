@@ -10,6 +10,8 @@ priv const FAILURE: u8 = 3
 
 pub fn main() -> u8 {
     provide { sys.Os, std.tasks.PoolTasks, std.sys.Host, Disk } {
+        // A peer that closed the connection is an error of the write, not the end of this process.
+        sys.ignore_sigpipe()
         let args = std.os.args()
         let command = try { cli.parse(args)? } catch { cli.Misuse { why } => {
             std.sys.Stdio.eprintln("upstreamer: $why\n${cli.USAGE}")
@@ -40,7 +42,7 @@ priv fn say(text: str) needs { std.sys.Stdio } {
 
 priv fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
 
-priv fn run(r: cli.Run) -> u8 needs { sys.Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+priv fn run(r: cli.Run) -> u8 needs { sys.Os, std.tasks.Tasks, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     try {
         control.run(r)?
         OK

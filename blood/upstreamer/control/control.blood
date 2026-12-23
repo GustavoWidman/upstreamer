@@ -26,13 +26,16 @@ pub enum Failure {
 priv const SIGNALS: u64 = 0
 priv const ASKERS: u64 = 1
 
-/// The most cores a process runs. The control loop needs a thread of the same group of 64.
-priv const MAX_CORES: u64 = 63
+/// The most cores a process runs. The control loop and the resolver need a thread each of the same
+/// group of 64.
+priv const MAX_CORES: u64 = 62
 
 /// What the cores and the control loop share: one inbox per core and the channel they report on.
 linear struct Group {
     inboxes: Vec<serve.Mailbox>,
     reports: std.sync.Channel<serve.FromCore>,
+    /// The names the cores want looked up.
+    questions: std.sync.Channel<sys.Question>,
     /// The error number of a core that could not start for another reason than a listener.
     fault: std.sync.Atomic<i32>,
 }
@@ -40,18 +43,18 @@ linear struct Group {
 fn Group.new(cores: u64) -> Group {
     let inboxes: Vec<serve.Mailbox> = Vec.new_linear()
     for _i in 0..cores { inboxes.push_linear(serve.Mailbox.new()) }
-    Group { inboxes: move inboxes, reports: std.sync.Channel.unbounded(), fault: std.sync.Atomic.new(0) }
+    Group { inboxes: move inboxes, reports: std.sync.Channel.unbounded(), questions: sys.open_questions(), fault: std.sync.Atomic.new(0) }
 }
 
 fn Group.close(move g: Group) {
-    let Group { inboxes, reports, .. } = move g
+    let Group { inboxes, reports, questions, .. } = move g
     Vec.drain_with(move inboxes) { move b => serve.Mailbox.close(move b) }
     std.sync.Channel.release(move reports)
+    sys.release_questions(move questions)
 }
 
 /// Serves the config at `r.config` until SIGTERM or SIGINT.
-pub fn run(r: upstreamer.cli.Run) needs { sys.Os, std.tasks.Tasks, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure } {
-    sys.ignore_sigpipe()
+pub fn run(r: upstreamer.cli.Run) needs { sys.Os, std.tasks.Tasks, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Random } fails { Failure } {
     let run = Loop.open(r)?
     let first = try { provide { upstreamer.Disk } { plan.load(r.config, 1)? } } catch { plan.Invalid { diagnostics } => {
         run.close()
@@ -62,16 +65,23 @@ pub fn run(r: upstreamer.cli.Run) needs { sys.Os, std.tasks.Tasks, std.sys.Clock
     let cores = cpus.len()
     let group = Group.new(cores)
     // A blocked task gives its slot to a further thread, and keeps its own when it goes on. So
-    // once every core and the control loop have slept here, each has a thread for good.
+    // once every core, the control loop and the resolver have slept here, each has a thread for good.
     let alive = std.sync.Atomic.new(0u64)
     let desk = std.sync.Mutex.new(Desk { run: move run, first: .Some(move first.plan) })
-    let ended = std.tasks.run_workers(cores + 1, |i: u64| -> Option<Failure> {
-        gather(alive, cores + 1)
+    let ended = std.tasks.run_workers(cores + 2, |i: u64| -> Option<Failure> {
+        gather(alive, cores + 2)
+        if i > cores {
+            sys.answer_questions(group.questions)
+            return .None
+        }
         if i > 0 {
             group.core(i - 1, cpus[i - 1])
             return .None
         }
-        lead(desk, r.config, group)
+        let failed = lead(desk, r.config, group)
+        // Ends the resolver.
+        group.questions.close()
+        failed
     })
     let Desk { run, .. } = std.sync.Mutex.into_inner(move desk)
     Group.close(move group)

@@ -45,4 +45,4 @@ SIGHUP reloads, SIGTERM and SIGINT drain, a second one of those stops at once.
 - ACME: a site with `tls.acme` is rejected. Give it `cert` and `key` files.
 - Kubernetes discovery: a target that names it is rejected.
 - Handing over to a new program file without closing connections, and systemd's descriptor store.
-- More than 63 workers.
+- More than 62 workers.

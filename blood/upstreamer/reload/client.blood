@@ -9,8 +9,6 @@ priv const LINE_LIMIT: u64 = 65536
 /// Asks the process that listens at `path` to reload and waits for the outcome, at most
 /// `patience` milliseconds. Answers the status line of what serves once the reload is done.
 pub fn ask(path: str, patience: u64) -> str needs { sys.Os } fails { Error } {
-    // A peer that closed the connection is an error of the write, not the end of this process.
-    sys.ignore_sigpipe()
     let fd = try { sys.connect_unix(std.bytes.of_str(path))? } catch { e => {
         let why = upstreamer.os_error(e.code)
         if e.code == std.os.ENOENT || e.code == std.os.ECONNREFUSED {
