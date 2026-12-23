@@ -1,0 +1,105 @@
+namespace sys
+
+@derive(Copy, Eq)
+pub enum FileKind { Regular, Directory, Socket, Other }
+
+/// What a file is. `dev` and `ino` name it for as long as it exists; with `mtime_ns` and `size`
+/// they tell whether it is still the file that was read before.
+@derive(Copy, Eq)
+pub struct FileFacts { kind: FileKind, size: u64, mtime_ns: i64, dev: u64, ino: u64 }
+
+/// Bytes of a path, its final zero included, both systems take.
+priv const PATH_MAX: u64 = 1024
+
+/// Writes `root`, a slash and `rel` to `out` as a C string. Fails with `ENOENT` for a path with
+/// a zero byte, which no file has.
+priv fn join_path(root: [u8], rel: [u8], mut out: [u8]) fails { std.os.Errno } {
+    let n: u64 = 0
+    // Checked piece by piece: a sum of the lengths could overflow.
+    if root.len() >= out.len() || rel.len() >= out.len() || root.len() + rel.len() + 2 > out.len() {
+        fail std.os.Errno { code: std.os.ENAMETOOLONG }
+    }
+    for b in root {
+        if b == 0 { fail std.os.Errno { code: std.os.ENOENT } }
+        out[n] = b
+        n += 1
+    }
+    if rel.len() > 0 && n > 0 && out[n - 1] != '/' && rel[0] != '/' { out[n] = '/'; n += 1 }
+    for b in rel {
+        if b == 0 { fail std.os.Errno { code: std.os.ENOENT } }
+        out[n] = b
+        n += 1
+    }
+    out[n] = 0
+}
+
+/// Opens the file `rel` under `root` for reading; an empty `rel` is `root` itself. Symbolic
+/// links are followed, and `..` is not looked at: `rel` is a clean path. A FIFO does not block.
+pub fn open_read(root: [u8], rel: [u8]) -> i32 needs { Os } fails { std.os.Errno } {
+    // O_CLOEXEC | O_NOCTTY | O_NONBLOCK
+    open_path(root, rel, if std.os.linux() { 0x80900 } else { 0x102_0004 }, 0)?
+}
+
+/// Opens a log file: made with mode 0640 when it is not there, and written at its end.
+pub fn open_append(path: [u8]) -> i32 needs { Os } fails { std.os.Errno } {
+    // O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOCTTY
+    open_path(path, b"", if std.os.linux() { 0x80541 } else { 0x102_0209 }, 0x1a0)?
+}
+
+priv fn open_path(root: [u8], rel: [u8], flags: i32, mode: u32) -> i32 needs { Os } fails { std.os.Errno } {
+    let path: [u8; 1024] = [0; 1024]
+    join_path(root, rel, mut path)?
+    loop {
+        break try { Calls.open(path, flags, mode)? } catch { e => if interrupted(e) { continue } else { fail e } }
+    }
+}
+
+/// Facts of an open file.
+pub fn facts(fd: i32) -> FileFacts needs { Os } fails { std.os.Errno } {
+    let st = std.sys.stat_of(0, 0)
+    let _ = Calls.fstat(fd, mut st)?
+    facts_of(st)
+}
+
+/// Facts of the file `rel` under `root`, without opening it. Symbolic links are followed.
+pub fn facts_at(root: [u8], rel: [u8]) -> FileFacts needs { Os } fails { std.os.Errno } {
+    let path: [u8; 1024] = [0; 1024]
+    join_path(root, rel, mut path)?
+    let st = std.sys.stat_of(0, 0)
+    let _ = Calls.stat(path, mut st)?
+    facts_of(st)
+}
+
+priv fn facts_of(st: std.sys.CStat) -> FileFacts {
+    // S_IFMT
+    let kind: FileKind = match std.sys.stat_mode(st) & 0xf000 {
+        0x8000 => .Regular,
+        0x4000 => .Directory,
+        0xc000 => .Socket,
+        _ => .Other,
+    }
+    let size = std.sys.stat_size(st)
+    let m = std.sys.stat_mtime(st)
+    FileFacts {
+        kind,
+        size: if size > 0 { size.to_u64() } else { 0 },
+        mtime_ns: m.sec.saturating_mul(1_000_000_000).saturating_add(m.nsec),
+        dev: std.sys.stat_dev(st),
+        ino: std.sys.stat_ino(st),
+    }
+}
+
+/// Appends up to `len` bytes of a file from `offset` to `b` and answers how many; fewer only at
+/// the end of the file.
+pub fn pread(fd: i32, mut b: std.bytes.Bytes, offset: u64, len: u64) -> u64 needs { Os } fails { std.os.Errno } {
+    b.read_at(fd, offset, len)?
+}
+
+/// One `write` to a file or a pipe, and how many bytes it took. Of a file opened by
+/// [[open_append]], one write is one piece: lines of other processes go before or after it.
+pub fn append(fd: i32, d: [u8]) -> u64 needs { Os } fails { std.os.Errno } {
+    loop {
+        let n = try { Calls.write(fd, d)? } catch { e => if interrupted(e) { continue } else { fail e } }
+        break n.to_u64()
+    }
+}

@@ -1,0 +1,199 @@
+namespace sys
+
+/// Two `struct iovec` side by side.
+@repr(C) @derive(Copy)
+priv struct Iov2 { a: u64, a_len: u64, b: u64, b_len: u64 }
+
+@repr(C) @derive(Copy)
+priv struct Timespec { sec: i64, nsec: i64 }
+
+/// `struct kevent` of macOS.
+@repr(C) @derive(Copy)
+priv struct Kevent { ident: u64, filter: i16, flags: u16, fflags: u32, data: i64, udata: u64 }
+
+/// Every C function this package calls. A call that fails answers its errno.
+@target(os: "linux", os: "macos")
+pub shareable extern service Calls {
+    /// Copies nothing and returns its first argument: the address of `d`.
+    priv fn address(@ptr d: [u8], from: u64, n: u64) -> Option<std.ffi.Ptr<u8>> = "memmove"
+
+    priv fn socket(family: i32, kind: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
+    priv fn bind(fd: i32, @ptr addr: [u8], len: u32) -> i32 fails { std.os.Errno } = "bind"
+    priv fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    priv fn connect(fd: i32, @ptr addr: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect"
+    priv fn getsockname(fd: i32, @ptr mut addr: [u8], @ptr mut len: [u32]) -> i32 fails { std.os.Errno } = "getsockname"
+    priv fn getpeername(fd: i32, @ptr mut addr: [u8], @ptr mut len: [u32]) -> i32 fails { std.os.Errno } = "getpeername"
+    priv fn setsockopt(fd: i32, level: i32, name: i32, @ptr val: [i32], len: u32) -> i32 fails { std.os.Errno } = "setsockopt"
+    priv fn getsockopt(fd: i32, level: i32, name: i32, @ptr mut val: [i32], @ptr mut len: [u32]) -> i32 fails { std.os.Errno } = "getsockopt"
+    priv fn shutdown(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "shutdown"
+    priv fn fcntl(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    priv fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    priv fn send(fd: i32, d: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send"
+    priv fn recv(fd: i32, mut d: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv"
+    priv fn write(fd: i32, d: [u8]) -> i64 fails { std.os.Errno } = "write"
+    priv fn writev2(fd: i32, iov: Iov2, n: i32) -> i64 fails { std.os.Errno } = "writev"
+    priv fn writev(fd: i32, @ptr iov: [u64], n: i32) -> i64 fails { std.os.Errno } = "writev"
+    priv fn ioctl(fd: i32, request: u64, ...@ptr mut value: [i32]) -> i32 fails { std.os.Errno } = "ioctl"
+    priv fn signal(number: i32, handler: u64) -> u64 = "signal"
+    priv fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open"
+    priv fn stat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat"
+    priv fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat"
+
+    @target(os: "linux")
+    priv fn accept4(fd: i32, @ptr mut addr: [u8], @ptr mut len: [u32], flags: i32) -> i32 fails { std.os.Errno } = "accept4"
+    @target(os: "linux")
+    priv fn sendfile_linux(out: i32, file: i32, mut offset: i64, n: u64) -> i64 fails { std.os.Errno } = "sendfile"
+    @target(os: "linux")
+    priv fn epoll_create1(flags: i32) -> i32 fails { std.os.Errno } = "epoll_create1"
+    @target(os: "linux")
+    priv fn epoll_ctl(ep: i32, op: i32, fd: i32, @ptr event: [u32]) -> i32 fails { std.os.Errno } = "epoll_ctl"
+    @target(os: "linux")
+    priv fn epoll_wait(ep: i32, @ptr mut events: [u32], max: i32, timeout_ms: i32) -> i32 fails { std.os.Errno } = "epoll_wait"
+    @target(os: "linux")
+    priv fn eventfd(value: u32, flags: i32) -> i32 fails { std.os.Errno } = "eventfd"
+
+    @target(os: "macos")
+    priv fn accept(fd: i32, @ptr mut addr: [u8], @ptr mut len: [u32]) -> i32 fails { std.os.Errno } = "accept"
+    /// `len` goes in as the bytes to send and comes back as the bytes sent, also when the call
+    /// fails: a slice, whose memory C writes in place, keeps it.
+    @target(os: "macos")
+    priv fn sendfile_macos(file: i32, out: i32, offset: i64, @ptr mut len: [i64], headers: u64, flags: i32) -> i32 fails { std.os.Errno } = "sendfile"
+    @target(os: "macos")
+    priv fn kqueue() -> i32 fails { std.os.Errno } = "kqueue"
+    @target(os: "macos")
+    priv fn kevent(kq: i32, @ptr changes: [Kevent], n: i32, @ptr mut events: [Kevent], max: i32, timeout: Timespec) -> i32 fails { std.os.Errno } = "kevent"
+}
+
+/// What a function that makes system calls needs. `std.os.Libc` is here for the one thing only
+/// `std` can do: read into the spare capacity of a `Bytes` without filling it first.
+pub bundle Os = { Calls, std.os.Libc }
+
+@inline
+priv fn address(d: [u8]) -> u64 needs { Os } {
+    match Calls.address(d, 0, 0) { .Some(p) => p.raw(), .None => 0 }
+}
+
+/// Makes a write to a closed peer fail with `EPIPE` in the whole process, where the default is
+/// a signal that ends it. `main` calls it before it opens a socket.
+pub fn ignore_sigpipe() needs { Os } {
+    let _ = Calls.signal(13, 1)
+}
+
+/// The socket has nothing to give or no room: wait for the poller.
+@inline
+pub fn would_block(e: std.os.Errno) -> bool { e.code == std.os.EAGAIN }
+
+@inline
+priv fn interrupted(e: std.os.Errno) -> bool { e.code == std.os.EINTR }
+
+/// The peer is gone: it reset the connection, or closed it before a write.
+pub fn is_reset(e: std.os.Errno) -> bool {
+    let c = e.code
+    c == std.os.ECONNRESET || c == std.os.EPIPE || c == std.os.ECONNABORTED || c == std.os.ENOTCONN || c == std.os.ETIMEDOUT
+}
+
+/// Nothing listens at the address that was dialed.
+pub fn is_refused(e: std.os.Errno) -> bool { e.code == std.os.ECONNREFUSED }
+
+/// The process or the system has no descriptor or socket memory left: closing something helps,
+/// trying again at once does not.
+pub fn is_exhausted(e: std.os.Errno) -> bool {
+    let c = e.code
+    c == std.os.EMFILE || c == std.os.ENFILE || c == std.os.ENOBUFS || c == std.os.ENOMEM
+}
+
+/// Nothing is at the path, or its directory is not one.
+pub fn is_missing(e: std.os.Errno) -> bool { e.code == std.os.ENOENT || e.code == std.os.ENOTDIR }
+
+pub fn close(fd: i32) needs { Os } {
+    // Both systems release the descriptor whatever `close` answers.
+    let _ = Calls.close(fd) ?? 0
+}
+
+priv fn set_nonblocking(fd: i32) needs { Os } fails { std.os.Errno } {
+    let _ = Calls.fcntl(fd, 4, if std.os.linux() { 0x800 } else { 4 })?
+}
+
+priv fn set_cloexec(fd: i32) needs { Os } fails { std.os.Errno } {
+    let _ = Calls.fcntl(fd, 2, 1)?
+}
+
+/// Bytes that hold any IP socket address.
+priv const ADDR_MAX: u64 = 28
+
+@inline
+priv fn family(a: std.sys.SocketAddr) -> i32 {
+    if a.is_v4() { 2 } else if std.os.linux() { 10 } else { 30 }
+}
+
+/// Writes the C form of `a` to `out` and answers its length.
+priv fn encode_addr(a: std.sys.SocketAddr, mut out: [u8]) -> u32 {
+    let len: u32 = if a.is_v4() { 16 } else { 28 }
+    let kind = family(a).to_u8()
+    if std.os.linux() { out[0] = kind; out[1] = 0 } else { out[0] = len.to_u8(); out[1] = kind }
+    let port = a.port()
+    out[2] = (port >> 8).to_u8()
+    out[3] = (port & 255).to_u8()
+    match a {
+        .V4 { ip, .. } => {
+            put_be32(mut out, 4, ip.bits())
+            for i in 8..16u64 { out[i] = 0 }
+        }
+        .V6 { ip, scope_id, .. } => {
+            put_be32(mut out, 4, 0)
+            put_be32(mut out, 8, (ip.hi >> 32).to_u32())
+            put_be32(mut out, 12, (ip.hi & 0xffff_ffff).to_u32())
+            put_be32(mut out, 16, (ip.lo >> 32).to_u32())
+            put_be32(mut out, 20, (ip.lo & 0xffff_ffff).to_u32())
+            put_le32(mut out, 24, scope_id)
+        }
+    }
+    len
+}
+
+/// The address a system call wrote to `d`; `0.0.0.0:0` for one that is not IP.
+priv fn decode_addr(d: [u8]) -> std.sys.SocketAddr {
+    let kind: u8 = if std.os.linux() { d[0] } else { d[1] }
+    let port = (d[2].to_u16() << 8) | d[3].to_u16()
+    if kind == 2 {
+        .V4 { ip: std.sys.Ipv4Addr.from_bits(be32(d, 4)), port }
+    } else if kind == (if std.os.linux() { 10u8 } else { 30u8 }) {
+        .V6 { ip: v6_at(d, 8), port, scope_id: le32(d, 24) }
+    } else {
+        .V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: 0 }
+    }
+}
+
+priv fn v6_at(d: [u8], at: u64) -> std.sys.Ipv6Addr {
+    std.sys.Ipv6Addr {
+        hi: (be32(d, at).to_u64() << 32) | be32(d, at + 4).to_u64(),
+        lo: (be32(d, at + 8).to_u64() << 32) | be32(d, at + 12).to_u64(),
+    }
+}
+
+@inline
+priv fn be32(d: [u8], at: u64) -> u32 { std.bytes.load_u32_be(d, at) }
+@inline
+priv fn le32(d: [u8], at: u64) -> u32 { std.bytes.load_u32_le(d, at) }
+
+@inline
+priv fn put_be32(mut d: [u8], at: u64, v: u32) {
+    d[at] = (v >> 24).to_u8()
+    d[at + 1] = ((v >> 16) & 255).to_u8()
+    d[at + 2] = ((v >> 8) & 255).to_u8()
+    d[at + 3] = (v & 255).to_u8()
+}
+
+@inline
+priv fn put_le32(mut d: [u8], at: u64, v: u32) {
+    d[at] = (v & 255).to_u8()
+    d[at + 1] = ((v >> 8) & 255).to_u8()
+    d[at + 2] = ((v >> 16) & 255).to_u8()
+    d[at + 3] = (v >> 24).to_u8()
+}
+
+@inline
+priv fn put_le64(mut d: [u8], at: u64, v: u64) {
+    put_le32(mut d, at, (v & 0xffff_ffff).to_u32())
+    put_le32(mut d, at + 4, (v >> 32).to_u32())
+}

@@ -1,0 +1,311 @@
+namespace sys
+
+priv const BACKLOG: i32 = 4096
+/// Pending TCP Fast Open requests per listener.
+priv const FASTOPEN_QUEUE: i32 = 256
+/// Keepalive probes notice a vanished peer of a silent connection, such as a tunnel's, within
+/// about two minutes: seconds before the first probe, seconds between probes, and probes.
+priv const KEEPALIVE_IDLE: i32 = 60
+priv const KEEPALIVE_INTERVAL: i32 = 15
+priv const KEEPALIVE_PROBES: i32 = 4
+
+priv const IPPROTO_IP: i32 = 0
+priv const IPPROTO_TCP: i32 = 6
+priv const IPPROTO_IPV6: i32 = 41
+priv const TCP_NODELAY: i32 = 1
+
+@inline
+priv fn sol_socket() -> i32 { if std.os.linux() { 1 } else { 0xffff } }
+
+priv fn set_option(fd: i32, level: i32, name: i32, value: i32) needs { Os } fails { std.os.Errno } {
+    let v: [i32; 1] = [value]
+    let _ = Calls.setsockopt(fd, level, name, v, 4)?
+}
+
+priv fn option(fd: i32, level: i32, name: i32) -> i32 needs { Os } fails { std.os.Errno } {
+    let v: [i32; 1] = [0]
+    let len: [u32; 1] = [4]
+    let _ = Calls.getsockopt(fd, level, name, mut v, mut len)?
+    v[0]
+}
+
+/// A nonblocking socket that programs this process starts do not inherit.
+priv fn open_socket(family: i32, kind: i32) -> i32 needs { Os } fails { std.os.Errno } {
+    if std.os.linux() { return Calls.socket(family, kind | 0x80800, 0)? }
+    let fd = Calls.socket(family, kind, 0)?
+    errdefer close(fd)
+    set_nonblocking(fd)?
+    set_cloexec(fd)?
+    fd
+}
+
+/// A socket bound to `addr` that shares the address with the other cores' sockets.
+priv fn open_bound(addr: std.sys.SocketAddr, kind: i32) -> i32 needs { Os } fails { std.os.Errno } {
+    let fd = open_socket(family(addr), kind)?
+    errdefer close(fd)
+    set_option(fd, sol_socket(), if std.os.linux() { 2 } else { 4 }, 1)?
+    set_option(fd, sol_socket(), if std.os.linux() { 15 } else { 0x200 }, 1)?
+    if addr.is_v6() { set_option(fd, IPPROTO_IPV6, if std.os.linux() { 26 } else { 27 }, 1)? }
+    let raw: [u8; 28] = [0; 28]
+    let len = encode_addr(addr, mut raw)
+    let _ = Calls.bind(fd, raw, len)?
+    fd
+}
+
+/// Binds one core's listening socket. The kernel spreads connections over the sockets of an
+/// address. `[::]` takes IPv6 only.
+///
+/// Accepted sockets inherit TCP_NODELAY and keepalive from the listener, so an accept costs no
+/// call to set them. On Linux a connection is accepted once its first bytes are there.
+pub fn listen_tcp(addr: std.sys.SocketAddr) -> i32 needs { Os } fails { std.os.Errno } {
+    let fd = open_bound(addr, 1)?
+    errdefer close(fd)
+    set_nodelay(fd)?
+    set_keepalive(fd)?
+    if std.os.linux() {
+        // TCP_DEFER_ACCEPT, then TCP_FASTOPEN, which a sysctl may forbid.
+        set_option(fd, IPPROTO_TCP, 9, 1)?
+        set_option(fd, IPPROTO_TCP, 23, FASTOPEN_QUEUE) ?? ()
+    }
+    let _ = Calls.listen(fd, BACKLOG)?
+    fd
+}
+
+pub fn set_nodelay(fd: i32) needs { Os } fails { std.os.Errno } { set_option(fd, IPPROTO_TCP, TCP_NODELAY, 1)? }
+
+pub fn set_keepalive(fd: i32) needs { Os } fails { std.os.Errno } {
+    set_option(fd, sol_socket(), if std.os.linux() { 9 } else { 8 }, 1)?
+    set_option(fd, IPPROTO_TCP, if std.os.linux() { 4 } else { 0x10 }, KEEPALIVE_IDLE)?
+    set_option(fd, IPPROTO_TCP, if std.os.linux() { 5 } else { 0x101 }, KEEPALIVE_INTERVAL)?
+    set_option(fd, IPPROTO_TCP, if std.os.linux() { 6 } else { 0x102 }, KEEPALIVE_PROBES)?
+}
+
+@derive(Copy)
+pub struct Accepted {
+    fd: i32,
+    /// `0.0.0.0:0` for a client of a Unix socket.
+    peer: std.sys.SocketAddr,
+}
+
+/// Takes one connection from a listener, nonblocking. `would_block` when none waits. A client
+/// that left while it waited is passed over.
+pub fn accept(listener: i32) -> Accepted needs { Os } fails { std.os.Errno } {
+    let raw: [u8; 128] = [0; 128]
+    loop {
+        let len: [u32; 1] = [128]
+        let fd = try {
+            if std.os.linux() { Calls.accept4(listener, mut raw, mut len, 0x80800)? } else { Calls.accept(listener, mut raw, mut len)? }
+        } catch { e => if interrupted(e) || e.code == std.os.ECONNABORTED { continue } else { fail e } }
+        if !std.os.linux() {
+            errdefer close(fd)
+            set_nonblocking(fd)?
+            set_cloexec(fd)?
+        }
+        break Accepted { fd, peer: decode_addr(raw) }
+    }
+}
+
+/// Starts a connection, with TCP_NODELAY set. The socket becomes writable when it is
+/// established or has failed, and [[connect_result]] says which.
+pub fn connect_tcp(addr: std.sys.SocketAddr) -> i32 needs { Os } fails { std.os.Errno } {
+    let fd = open_socket(family(addr), 1)?
+    errdefer close(fd)
+    set_nodelay(fd)?
+    if std.os.linux() {
+        // IP_LOCAL_PORT_RANGE from port 1, which the kernel cuts to the system's range. By
+        // default it tries the ports of one parity first, so past about 14,000 connections to
+        // one address every further one searches that half in vain; a socket with a range of
+        // its own has both halves searched at once (Linux 6.8). Older kernels refuse it.
+        set_option(fd, IPPROTO_IP, 51, 1) ?? ()
+    }
+    let raw: [u8; 28] = [0; 28]
+    let len = encode_addr(addr, mut raw)
+    try { let _ = Calls.connect(fd, raw, len)? } catch {
+        e => if e.code != std.os.EINPROGRESS && !interrupted(e) { fail e }
+    }
+    fd
+}
+
+/// How a connection attempt ended: fails with the reason when it did not succeed.
+pub fn connect_result(fd: i32) needs { Os } fails { std.os.Errno } {
+    let code = option(fd, sol_socket(), if std.os.linux() { 4 } else { 0x1007 })?
+    if code != 0 { fail std.os.Errno { code } }
+}
+
+/// Appends at most `max` bytes to `b` and answers how many; 0 is the end of the stream. A count
+/// below `max` means the socket is drained.
+pub fn read(fd: i32, mut b: std.bytes.Bytes, max: u64) -> u64 needs { Os } fails { std.os.Errno } {
+    let owned = std.os.from_raw(fd)
+    let got: Result<u64, std.os.Errno> = try { .Ok(b.read_from_fd_upto(owned, max)?) } catch { e => .Err(e) }
+    let _ = std.os.into_raw(move owned)
+    match got { .Ok(n) => n, .Err(e) => fail e }
+}
+
+/// Sends from the start of `d` and answers how many bytes the socket took. A count below
+/// `d.len()` means its buffer is full.
+pub fn write(fd: i32, d: [u8]) -> u64 needs { Os } fails { std.os.Errno } {
+    loop {
+        // MSG_NOSIGNAL
+        let n = try { Calls.send(fd, d, if std.os.linux() { 0x4000 } else { 0 })? } catch {
+            e => if interrupted(e) { continue } else { fail e }
+        }
+        break n.to_u64()
+    }
+}
+
+/// [[write]] of `a` followed by `b`, in one call.
+pub fn write2(fd: i32, a: [u8], b: [u8]) -> u64 needs { Os } fails { std.os.Errno } {
+    if a.len() == 0 { return write(fd, b)? }
+    if b.len() == 0 { return write(fd, a)? }
+    let iov = Iov2 { a: address(a), a_len: a.len(), b: address(b), b_len: b.len() }
+    loop {
+        let n = try { Calls.writev2(fd, iov, 2)? } catch {
+            e => if interrupted(e) { continue } else { fail e }
+        }
+        break n.to_u64()
+    }
+}
+
+/// Slices to send in one call.
+///
+/// It keeps their addresses, not the slices: what was pushed must stay where it is, unchanged,
+/// until the write or [[Gather.clear]]. Build one, write it and clear it in one place.
+pub struct Gather {
+    /// `struct iovec` after `struct iovec`: an address and a length each.
+    priv words: Vec<u64>,
+    priv total: u64,
+}
+
+/// Slices one call takes on both systems.
+priv const GATHER_MAX: u64 = 1024
+
+pub fn Gather.new() -> Gather { Gather { words: [], total: 0 } }
+
+pub fn Gather.clear(mut g: Gather) { g.words.clear(); g.total = 0 }
+
+/// Bytes pushed.
+pub fn Gather.len(g: Gather) -> u64 { g.total }
+
+pub fn Gather.push(mut g: Gather, d: [u8]) needs { Os } {
+    if d.len() == 0 { return }
+    g.words.push(address(d))
+    g.words.push(d.len())
+    g.total += d.len()
+}
+
+/// Sends from the first slice on and answers how many bytes the socket took, 0 when there are
+/// none. Past 1024 slices the count is short although the socket has room: a writer goes on
+/// until `would_block`.
+pub fn Gather.write(g: Gather, fd: i32) -> u64 needs { Os } fails { std.os.Errno } {
+    if g.total == 0 { return 0 }
+    let count = g.words.len() / 2
+    let n: i32 = (if count > GATHER_MAX { GATHER_MAX } else { count }).to_i32()
+    loop {
+        let sent = try { Calls.writev(fd, g.words, n)? } catch {
+            e => if interrupted(e) { continue } else { fail e }
+        }
+        break sent.to_u64()
+    }
+}
+
+/// Bytes one sendfile call is asked for at most.
+priv const SENDFILE_MAX: u64 = 1 << 30
+
+/// Sends up to `len` bytes of `file` from `offset`, without copying them through the process,
+/// and answers how many went; 0 is the end of the file. A short count is a full socket or the
+/// end of the file: the next call tells which. A file the kernel cannot send this way is read
+/// and written.
+pub fn sendfile(sock: i32, file: i32, offset: u64, len: u64) -> u64 needs { Os } fails { std.os.Errno } {
+    let want = if len > SENDFILE_MAX { SENDFILE_MAX } else { len }
+    if want == 0 { return 0 }
+    loop {
+        let moved: [i64; 1] = [want.to_i64()]
+        let sent = try {
+            if std.os.linux() {
+                let from = offset.to_i64()
+                Calls.sendfile_linux(sock, file, mut from, want)?
+            } else {
+                let _ = Calls.sendfile_macos(file, sock, offset.to_i64(), mut moved, 0, 0)?
+                moved[0]
+            }
+        } catch { e => {
+            let refused = e.code == std.os.EINVAL || e.code == std.os.ENOSYS || e.code == std.os.ENOTSUP
+            if refused { return copy_file(sock, file, offset, want)? }
+            // macOS reports a full socket or a signal as an error after it sent some.
+            if !std.os.linux() && (would_block(e) || interrupted(e)) && moved[0] > 0 { moved[0] }
+            else if interrupted(e) { continue }
+            else { fail e }
+        } }
+        break sent.to_u64()
+    }
+}
+
+/// One read and one write, for a file `sendfile` refuses.
+priv fn copy_file(sock: i32, file: i32, offset: u64, len: u64) -> u64 needs { Os } fails { std.os.Errno } {
+    let block = std.bytes.Bytes.new()
+    let n = pread(file, mut block, offset, if len > 65536 { 65536 } else { len })?
+    if n == 0 { return 0 }
+    write(sock, block.view_of())?
+}
+
+/// Tells the peer that nothing more comes, and leaves the other direction open. No error when
+/// the peer is gone already.
+pub fn shutdown_write(fd: i32) needs { Os } fails { std.os.Errno } {
+    try { let _ = Calls.shutdown(fd, 1)? } catch { e => if e.code != std.os.ENOTCONN { fail e } }
+}
+
+/// The address a socket is bound to: the port the kernel picked, for one bound to port 0.
+pub fn local_addr(fd: i32) -> std.sys.SocketAddr needs { Os } fails { std.os.Errno } {
+    let raw: [u8; 128] = [0; 128]
+    let len: [u32; 1] = [128]
+    let _ = Calls.getsockname(fd, mut raw, mut len)?
+    decode_addr(raw)
+}
+
+pub fn peer_addr(fd: i32) -> std.sys.SocketAddr needs { Os } fails { std.os.Errno } {
+    let raw: [u8; 128] = [0; 128]
+    let len: [u32; 1] = [128]
+    let _ = Calls.getpeername(fd, mut raw, mut len)?
+    decode_addr(raw)
+}
+
+@derive(Copy, Eq)
+pub enum Pending {
+    /// Nothing to read, and the peer is still there.
+    Nothing,
+    Bytes,
+    /// The peer closed the connection or it failed.
+    Closed,
+}
+
+/// What a read would find, without reading.
+pub fn pending(fd: i32) -> Pending needs { Os } {
+    let one: [u8; 1] = [0]
+    // MSG_PEEK | MSG_DONTWAIT
+    loop {
+        let n = try { Calls.recv(fd, mut one, if std.os.linux() { 0x42 } else { 0x82 })? } catch {
+            e => if interrupted(e) { continue } else if would_block(e) { return .Nothing } else { return .Closed }
+        }
+        break if n > 0 { .Bytes } else { .Closed }
+    }
+}
+
+/// Whether a pooled connection to an origin may carry another request: the origin neither
+/// closed it nor sent bytes nobody asked for.
+pub fn is_reusable(fd: i32) -> bool needs { Os } { pending(fd) is .Nothing }
+
+/// Bytes the socket holds that its peer has not acknowledged, sent or not. While they go down,
+/// a peer that takes no new bytes is slow and not stalled.
+pub fn unsent(fd: i32) -> Option<u64> needs { Os } {
+    try {
+        let n = if std.os.linux() {
+            let count: [i32; 1] = [0]
+            // TIOCOUTQ, which is SIOCOUTQ for a socket
+            let _ = Calls.ioctl(fd, 0x5411, mut count)?
+            count[0]
+        } else {
+            option(fd, sol_socket(), 0x1024)?
+        }
+        .Some(if n > 0 { n.to_u64() } else { 0 })
+    } catch { _ => .None }
+}

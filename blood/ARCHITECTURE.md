@@ -326,6 +326,27 @@ observe.finish(mut l, s: Started, x: Exchange, status: u16, bytes: u64, now_ns)
 observe.Log: buffered lines per file; flush(mut l) needs { sys.Os }
 ```
 
+### sys
+
+`provide { sys.Os }` stands in `main` and in tests only, and a package that has it needs
+`Dep { name: "sys", allow_ffi: true }` and, in `package.blood`, `ffi: Ffi {}`.
+
+```
+sys.ignore_sigpipe()                                    first thing in main
+Poller.open() / add(fd, token) / add_reader / modify / remove / wait(mut p, ms) -> u64 / event(i) -> Event
+    Event { token, readable, writable, hangup }         edge-triggered
+Poller.waker(p, token) -> Waker                         Copy; Waker.wake(w) from any thread
+sys.listen_tcp(addr) -> i32        accept(listener) -> Accepted { fd, peer }
+sys.connect_tcp(addr) -> i32       connect_result(fd) once it is writable
+sys.read(fd, mut b: Bytes, max) -> u64      write(fd, d) / write2(fd, a, b) -> u64
+sys.Gather: push slices, then write(g, fd) -> u64
+sys.sendfile(sock, file, offset, len) -> u64            shutdown_write / close / local_addr / peer_addr
+sys.pending(fd) -> Pending { Nothing, Bytes, Closed }   is_reusable(fd) -> bool   unsent(fd) -> Option<u64>
+sys.open_read(root, rel) -> i32    facts(fd) / facts_at(root, rel) -> FileFacts { kind, size, mtime_ns, dev, ino }
+sys.pread(fd, mut b: Bytes, offset, len) -> u64         open_append(path) -> i32   append(fd, d) -> u64
+sys.would_block / is_reset / is_refused / is_exhausted / is_missing (e: std.os.Errno) -> bool
+```
+
 ## The core
 
 `serve.Core` owns every slab. An event handler takes the boxes it works on out of their slabs

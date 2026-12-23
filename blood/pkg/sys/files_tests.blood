@@ -1,0 +1,77 @@
+namespace sys
+
+priv fn missing(root: [u8], rel: [u8]) -> bool needs { sys.Os } {
+    try { sys.close(sys.open_read(root, rel)?); false } catch { e => sys.is_missing(e) }
+}
+
+test "a file is opened under its root, described and read in ranges" {
+    provide { sys.Os, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t) ?? ()
+        let root: str = t.path()
+        let log: str = t.join("access.log")?
+        let w = sys.open_append(log)?
+        assert sys.append(w, b"0123456789")? == 10
+        sys.close(w)
+        let again = sys.open_append(log)?
+        assert sys.append(again, b"abc")? == 3
+        sys.close(again)
+
+        let fd = sys.open_read(root, b"access.log")?
+        let f = sys.facts(fd)?
+        assert f.kind is .Regular && f.size == 13
+        // 2020-01-01 as a floor for the clock of any machine that runs this.
+        assert f.mtime_ns > 1_577_836_800_000_000_000
+        assert f == sys.facts_at(root, b"/access.log")?
+        let b = std.bytes.Bytes.new()
+        assert sys.pread(fd, mut b, 8, 100)? == 5
+        assert sys.pread(fd, mut b, 0, 2)? == 2
+        assert sys.pread(fd, mut b, 13, 10)? == 0
+        assert b.view_of() == b"89abc01"
+        sys.close(fd)
+
+        assert sys.facts_at(root, b"")?.kind is .Directory
+        assert missing(root, b"nothing")
+        assert missing(root, b"access.log/x")
+        assert missing(root, b"access.log\0")
+        let long: Vec<u8> = Vec.filled(5000, 'a')
+        assert try { let _ = sys.open_read(root, long)?; false } catch { e => e.code == std.os.ENAMETOOLONG }
+    }
+}
+
+test "sendfile sends a range and stops at the end of the file" {
+    provide { sys.Os, std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t) ?? ()
+        let path: str = t.join("big")?
+        let body: Vec<u8> = Vec.with_capacity(3_000_000)
+        for i in 0..3_000_000u64 { body.push((i % 251).to_u8()) }
+        let w = sys.open_append(path)?
+        assert sys.append(w, body)? == 3_000_000
+        sys.close(w)
+        let file = sys.open_read(path, b"")?
+
+        let c = connected(b"x")?
+        let p = sys.Poller.open()?
+        p.add(c.server, 1)?
+        p.add(c.client, 2)?
+        let got = std.bytes.Bytes.new()
+        let at: u64 = 1000
+        let blocked: u64 = 0
+        while got.len() < 2_999_000 {
+            let n: Option<u64> = try { .Some(sys.sendfile(c.server, file, at, 5_000_000)?) } catch { e => if sys.would_block(e) { .None } else { fail e } }
+            match n {
+                .Some(sent) => { at += sent }
+                .None => { blocked += 1 }
+            }
+            try { let _ = sys.read(c.client, mut got, 100_000)? } catch { e => if sys.would_block(e) { let _ = p.wait(100)? } else { fail e } }
+        }
+        assert at == 3_000_000 && blocked > 0
+        assert sys.sendfile(c.server, file, 3_000_000, 10)? == 0
+        assert got.view_of() == body.view_of()[1000..]
+        assert copy_file(c.server, file, 2_999_990, 100)? == 10
+        sys.close(file)
+        sys.Poller.close(move p)
+        hang_up(c)
+    }
+}

@@ -1,0 +1,228 @@
+namespace sys
+
+priv const LOOPBACK: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001 }, port: 0 }
+
+@derive(Copy)
+priv struct Pair { listener: i32, client: i32, server: i32, from: std.sys.SocketAddr }
+
+priv fn wait_for(mut p: sys.Poller, token: u64, write: bool) -> sys.Event needs { sys.Os } fails { std.os.Errno } {
+    for _turn in 0..100 {
+        let n = p.wait(50)?
+        for i in 0..n {
+            let e = p.event(i)
+            if e.token == token && (if write { e.writable } else { e.readable }) { return e }
+        }
+    }
+    fail std.os.Errno { code: std.os.ETIMEDOUT }
+}
+
+/// A connected pair over loopback. The client speaks first: a listener on Linux gives a
+/// connection only once it has bytes.
+priv fn connected(first: [u8]) -> Pair needs { sys.Os } fails { std.os.Errno } {
+    sys.ignore_sigpipe()
+    let listener = sys.listen_tcp(LOOPBACK)?
+    let client = sys.connect_tcp(sys.local_addr(listener)?)?
+    let p = sys.Poller.open()?
+    p.add(client, 1)?
+    let _ = wait_for(mut p, 1, true)?
+    sys.connect_result(client)?
+    assert sys.write(client, first)? == first.len()
+    p.add_reader(listener, 2)?
+    let _ = wait_for(mut p, 2, false)?
+    let a = sys.accept(listener)?
+    sys.Poller.close(move p)
+    Pair { listener, client, server: a.fd, from: a.peer }
+}
+
+priv fn hang_up(p: Pair) needs { sys.Os } {
+    sys.close(p.client)
+    sys.close(p.server)
+    sys.close(p.listener)
+}
+
+/// Reads until `want` bytes are there or the stream ends.
+priv fn read_all(fd: i32, want: u64) -> std.bytes.Bytes needs { sys.Os } fails { std.os.Errno } {
+    let p = sys.Poller.open()?
+    p.add_reader(fd, 7)?
+    let b = std.bytes.Bytes.new()
+    while b.len() < want {
+        let n: Option<u64> = try { .Some(sys.read(fd, mut b, 65536)?) } catch {
+            e => if sys.would_block(e) { let _ = p.wait(1000)?; .None } else { fail e }
+        }
+        if n is .Some(got) && got == 0 { break }
+    }
+    sys.Poller.close(move p)
+    b
+}
+
+test "a connection is accepted with its peer's address and carries bytes both ways" {
+    provide { sys.Os } {
+        let p = connected(b"hello")?
+        assert p.from == sys.local_addr(p.client)?
+        assert sys.peer_addr(p.client)? == sys.local_addr(p.server)?
+        assert read_all(p.server, 5)?.view_of() == b"hello"
+        assert sys.write2(p.server, b"HTTP/1.1 200 OK\r\n", b"body")? == 21
+        assert read_all(p.client, 21)?.view_of() == b"HTTP/1.1 200 OK\r\nbody"
+        assert sys.write2(p.server, b"", b"b")? == 1
+        assert sys.write2(p.server, b"a", b"")? == 1
+        assert read_all(p.client, 2)?.view_of() == b"ba"
+        hang_up(p)
+    }
+}
+
+test "an accepted socket has the listener's options" {
+    provide { sys.Os } {
+        let p = connected(b"x")?
+        assert option(p.server, 6, 1)? != 0
+        assert option(p.server, sol_socket(), if std.os.linux() { 9 } else { 8 })? != 0
+        // macOS passes on that probes are sent, not when.
+        assert !std.os.linux() || option(p.server, 6, 4)? == 60
+        hang_up(p)
+    }
+}
+
+test "a drained socket would block, and says so after it gave its bytes" {
+    provide { sys.Os } {
+        let p = connected(b"abc")?
+        let b = std.bytes.Bytes.new()
+        assert sys.read(p.server, mut b, 2)? == 2
+        assert sys.read(p.server, mut b, 4096)? == 1
+        assert b.view_of() == b"abc"
+        let blocked = try { let _ = sys.read(p.server, mut b, 4096)?; false } catch { e => sys.would_block(e) }
+        assert blocked
+        assert b.len() == 3
+        assert !(try { let _ = sys.accept(p.listener)?; true } catch { e => !sys.would_block(e) })
+        hang_up(p)
+    }
+}
+
+test "two cores listen on one address" {
+    provide { sys.Os } {
+        let a = sys.listen_tcp(LOOPBACK)?
+        let b = sys.listen_tcp(sys.local_addr(a)?)?
+        assert sys.local_addr(a)? == sys.local_addr(b)?
+        sys.close(a)
+        sys.close(b)
+    }
+}
+
+test "the IPv6 wildcard leaves IPv4 alone" {
+    provide { sys.Os } {
+        let fd = sys.listen_tcp(.V6 { ip: std.sys.Ipv6Addr.UNSPECIFIED, port: 0, scope_id: 0 })?
+        let bound = sys.local_addr(fd)?
+        assert bound.is_v6() && bound.port() != 0
+        assert option(fd, 41, if std.os.linux() { 26 } else { 27 })? != 0
+        sys.close(fd)
+    }
+}
+
+test "nobody listening is a refused connection" {
+    provide { sys.Os } {
+        let taken = sys.listen_tcp(LOOPBACK)?
+        let nobody = sys.local_addr(taken)?
+        sys.close(taken)
+        let refused = try {
+            let fd = sys.connect_tcp(nobody)?
+            let p = sys.Poller.open()?
+            p.add(fd, 1)?
+            let e = wait_for(mut p, 1, true)?
+            assert e.hangup
+            sys.connect_result(fd)?
+            false
+        } catch { e => sys.is_refused(e) }
+        assert refused
+    }
+}
+
+test "a gathered write sends every slice in order" {
+    provide { sys.Os } {
+        let p = connected(b"x")?
+        let g = sys.Gather.new()
+        assert g.write(p.server)? == 0
+        g.push(b"one ")
+        g.push(b"")
+        g.push(b"two ")
+        g.push(b"three")
+        assert g.len() == 13
+        assert g.write(p.server)? == 13
+        g.clear()
+        g.push(b"!")
+        assert g.write(p.server)? == 1
+        assert read_all(p.client, 14)?.view_of() == b"one two three!"
+        hang_up(p)
+    }
+}
+
+test "a full socket takes a part, then blocks, then has room again" {
+    provide { sys.Os } {
+        let p = connected(b"x")?
+        let q = sys.Poller.open()?
+        q.add(p.server, 9)?
+        let block = std.bytes.Bytes.zeroed(1 << 20)
+        let sent: u64 = 0
+        let full = false
+        for _i in 0..64 {
+            let n = try { sys.write(p.server, block.view_of())? } catch { e => if sys.would_block(e) { full = true; 0 } else { fail e } }
+            sent += n
+            if full { break }
+        }
+        assert full
+        assert sys.unsent(p.server) is .Some(held) && held > 0
+        // The first edge says the socket was writable when it was added; the next one must come
+        // from the peer's reads.
+        while q.wait(0)? > 0 {}
+        assert read_all(p.client, sent)?.len() == sent
+        assert wait_for(mut q, 9, true)?.writable
+        assert sys.unsent(p.server) is .Some(0)
+        sys.Poller.close(move q)
+        hang_up(p)
+    }
+}
+
+test "a write to a peer that is gone fails and raises no signal" {
+    provide { sys.Os } {
+        let p = connected(b"x")?
+        sys.close(p.client)
+        let reset = false
+        for _i in 0..200 {
+            reset = try { let _ = sys.write2(p.server, b"a", b"b")?; false } catch { e => sys.is_reset(e) }
+            if reset { break }
+        }
+        assert reset
+        sys.close(p.server)
+        sys.close(p.listener)
+    }
+}
+
+test "an idle connection can be used again until its peer sends or leaves" {
+    provide { sys.Os } {
+        let p = connected(b"x")?
+        assert sys.is_reusable(p.client)
+        let q = sys.Poller.open()?
+        q.add(p.client, 3)?
+        assert sys.write(p.server, b"y")? == 1
+        let _ = wait_for(mut q, 3, false)?
+        assert sys.pending(p.client) is .Bytes
+        assert !sys.is_reusable(p.client)
+        let _ = read_all(p.client, 1)?
+        assert sys.is_reusable(p.client)
+        // Closed with a byte of the client's unread, which resets the connection.
+        sys.close(p.server)
+        assert wait_for(mut q, 3, false)?.hangup
+        assert sys.pending(p.client) is .Closed
+        sys.Poller.close(move q)
+        sys.close(p.client)
+        sys.close(p.listener)
+    }
+}
+
+test "a side that is done sending still receives" {
+    provide { sys.Os } {
+        let p = connected(b"request")?
+        sys.shutdown_write(p.client)?
+        assert read_all(p.server, 100)?.view_of() == b"request"
+        assert sys.write(p.server, b"response")? == 8
+        assert read_all(p.client, 8)?.view_of() == b"response"
+        hang_up(p)
+    }
+}

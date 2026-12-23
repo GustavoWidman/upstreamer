@@ -1,0 +1,182 @@
+namespace sys
+
+/// What the kernel reports of one descriptor.
+@derive(Copy, Eq)
+pub struct Event {
+    /// The number the descriptor was added with.
+    token: u64,
+    /// A read gives bytes, the end of the stream or an error.
+    readable: bool,
+    writable: bool,
+    /// The peer closed its side or the connection failed. Bytes may still wait to be read.
+    hangup: bool,
+}
+
+/// Events one wait takes at most.
+priv const BATCH: u64 = 512
+
+/// One readiness queue: epoll on Linux, kqueue on macOS.
+///
+/// Edge-triggered: an event says that something changed, once. A reader reads until a short read
+/// or `would_block`, a writer writes until a short write or `would_block`, and only then waits.
+/// A closed descriptor leaves the queue by itself.
+///
+/// On macOS the two directions of a descriptor come as two events.
+pub struct Poller {
+    priv fd: i32,
+    /// `struct epoll_event` is 12 bytes on x86-64 and 16 elsewhere, so events are read as words.
+    priv words: Vec<u32>,
+    priv events: Vec<Kevent>,
+}
+
+/// Wakes the poller it came from, from any thread. A copy is as good as the original, for as
+/// long as the poller lives.
+@derive(Copy)
+pub struct Waker { priv fd: i32, priv token: u64 }
+
+priv const NO_WAIT: Timespec = Timespec { sec: 0, nsec: 0 }
+
+/// A 32-bit word per part of an `epoll_event`: where the second word, the token, starts.
+@inline
+priv fn token_at() -> u64 { if std.os.host_cpu() is .X86_64 { 1 } else { 2 } }
+
+priv fn epoll_flags(read: bool, write: bool) -> u32 {
+    // EPOLLET, then EPOLLIN | EPOLLRDHUP, then EPOLLOUT.
+    0x8000_0000u32 | (if read { 0x2001u32 } else { 0 }) | (if write { 4u32 } else { 0 })
+}
+
+pub fn Poller.open() -> Poller needs { Os } fails { std.os.Errno } {
+    if std.os.linux() {
+        let words: Vec<u32> = Vec.filled(BATCH * 4, 0u32)
+        Poller { fd: Calls.epoll_create1(0x80000)?, words, events: [] }
+    } else {
+        let events: Vec<Kevent> = Vec.filled(BATCH, Kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 })
+        let fd = Calls.kqueue()?
+        set_cloexec(fd)?
+        Poller { fd, words: [], events }
+    }
+}
+
+pub fn Poller.close(move p: Poller) needs { Os } { sys.close(p.fd) }
+
+/// Adds a socket for both directions, which is all a connection ever needs: one call in its life.
+pub fn Poller.add(p: Poller, fd: i32, token: u64) needs { Os } fails { std.os.Errno } {
+    p.add_for(fd, token, true, true)?
+}
+
+/// Adds a descriptor that is only read: a listener, or what [[open_signals]] gives.
+pub fn Poller.add_reader(p: Poller, fd: i32, token: u64) needs { Os } fails { std.os.Errno } {
+    p.add_for(fd, token, true, false)?
+}
+
+pub fn Poller.add_for(p: Poller, fd: i32, token: u64, read: bool, write: bool) needs { Os } fails { std.os.Errno } {
+    if std.os.linux() { p.control(1, fd, token, epoll_flags(read, write))? } else { p.filters(fd, token, read, write)? }
+}
+
+/// Changes the token or the directions of a descriptor. What is ready at that moment is reported
+/// again.
+pub fn Poller.modify(p: Poller, fd: i32, token: u64, read: bool, write: bool) needs { Os } fails { std.os.Errno } {
+    if std.os.linux() {
+        p.control(3, fd, token, epoll_flags(read, write))?
+    } else {
+        p.remove(fd)
+        p.filters(fd, token, read, write)?
+    }
+}
+
+/// Takes out a descriptor that stays open. One that is not there is no error.
+pub fn Poller.remove(p: Poller, fd: i32) needs { Os } {
+    if std.os.linux() {
+        p.control(2, fd, 0, 0) ?? ()
+    } else {
+        p.change(Kevent { ident: fd.to_u64(), filter: -1, flags: 2, fflags: 0, data: 0, udata: 0 }) ?? ()
+        p.change(Kevent { ident: fd.to_u64(), filter: -2, flags: 2, fflags: 0, data: 0, udata: 0 }) ?? ()
+    }
+}
+
+/// A waker whose events carry `token`.
+pub fn Poller.waker(p: Poller, token: u64) -> Waker needs { Os } fails { std.os.Errno } {
+    if std.os.linux() {
+        // Each write to an eventfd is an edge of its own, so its count is never read.
+        let fd = Calls.eventfd(0, 0x80800)?
+        p.add_reader(fd, token)?
+        Waker { fd, token }
+    } else {
+        // EVFILT_USER, EV_ADD | EV_CLEAR
+        p.change(Kevent { ident: token, filter: -10, flags: 0x21, fflags: 0, data: 0, udata: token })?
+        Waker { fd: p.fd, token }
+    }
+}
+
+/// Makes the poller's present or next wait report the waker's token. Wakes before that wait are
+/// one event.
+pub fn Waker.wake(w: Waker) needs { Os } {
+    if std.os.linux() {
+        let one: [u8; 8] = [1, 0, 0, 0, 0, 0, 0, 0]
+        let _ = Calls.write(w.fd, one) ?? 0
+    } else {
+        // NOTE_TRIGGER
+        let none: [Kevent; 1] = [Kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 }]
+        let trigger: [Kevent; 1] = [Kevent { ident: w.token, filter: -10, flags: 0, fflags: 0x0100_0000, data: 0, udata: w.token }]
+        let _ = Calls.kevent(w.fd, trigger, 1, mut none, 0, NO_WAIT) ?? 0
+    }
+}
+
+/// Waits up to `ms` milliseconds, or without end when `ms` is negative, and answers how many
+/// events there are for [[Poller.event]]. A signal ends a wait early, with none.
+pub fn Poller.wait(mut p: Poller, ms: i32) -> u64 needs { Os } fails { std.os.Errno } {
+    let n = try {
+        if std.os.linux() {
+            Calls.epoll_wait(p.fd, mut p.words, BATCH.to_i32(), ms)?
+        } else {
+            let none: [Kevent; 1] = [Kevent { ident: 0, filter: 0, flags: 0, fflags: 0, data: 0, udata: 0 }]
+            let left: i64 = if ms < 0 { 86_400_000 } else { ms.to_i64() }
+            Calls.kevent(p.fd, none, 0, mut p.events, BATCH.to_i32(), Timespec { sec: left / 1000, nsec: left % 1000 * 1_000_000 })?
+        }
+    } catch { e => if interrupted(e) { 0 } else { fail e } }
+    n.to_u64()
+}
+
+/// Event `i` of the last wait.
+@inline
+pub fn Poller.event(p: Poller, i: u64) -> Event {
+    if std.os.linux() {
+        let first = token_at()
+        let at = i * (first + 2)
+        let flags = p.words[at]
+        let token = p.words[at + first].to_u64() | (p.words[at + first + 1].to_u64() << 32)
+        // EPOLLHUP | EPOLLERR is ready both ways: the next call on the socket tells the error.
+        Event { token, readable: (flags & 0x2019) != 0, writable: (flags & 0x1c) != 0, hangup: (flags & 0x2018) != 0 }
+    } else {
+        let e = p.events[i]
+        Event { token: e.udata, readable: e.filter != -2, writable: e.filter == -2, hangup: (e.flags & 0x8000) != 0 }
+    }
+}
+
+priv fn Poller.control(p: Poller, op: i32, fd: i32, token: u64, flags: u32) needs { Os } fails { std.os.Errno } {
+    let low = (token & 0xffff_ffff).to_u32()
+    let high = (token >> 32).to_u32()
+    let event: [u32; 4] = if token_at() == 1 { [flags, low, high, 0] } else { [flags, 0, low, high] }
+    if std.os.linux() { let _ = Calls.epoll_ctl(p.fd, op, fd, event)? }
+}
+
+priv fn Poller.filters(p: Poller, fd: i32, token: u64, read: bool, write: bool) needs { Os } fails { std.os.Errno } {
+    // EV_ADD | EV_CLEAR
+    let r = Kevent { ident: fd.to_u64(), filter: -1, flags: 0x21, fflags: 0, data: 0, udata: token }
+    let w = Kevent { filter: -2, ..r }
+    if read && write {
+        let none: [Kevent; 1] = [r]
+        let both: [Kevent; 2] = [r, w]
+        if !std.os.linux() { let _ = Calls.kevent(p.fd, both, 2, mut none, 0, NO_WAIT)? }
+    } else if read {
+        p.change(r)?
+    } else if write {
+        p.change(w)?
+    }
+}
+
+priv fn Poller.change(p: Poller, e: Kevent) needs { Os } fails { std.os.Errno } {
+    let none: [Kevent; 1] = [e]
+    let one: [Kevent; 1] = [e]
+    if !std.os.linux() { let _ = Calls.kevent(p.fd, one, 1, mut none, 0, NO_WAIT)? }
+}

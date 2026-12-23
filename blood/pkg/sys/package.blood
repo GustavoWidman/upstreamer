@@ -1,0 +1,15 @@
+/// The operating system: sockets, readiness, files, clocks, signals and process facts.
+///
+/// The only package that makes system calls. Callers write `needs { sys.Os }`; `main` and tests
+/// write `provide { sys.Os }`.
+Package {
+    name: "sys"
+    ffi: Ffi {
+        symbols: [
+            "accept", "accept4", "bind", "close", "connect", "epoll_create1", "epoll_ctl", "epoll_wait",
+            "eventfd", "fcntl", "fstat", "getpeername", "getsockname", "getsockopt", "ioctl", "kevent",
+            "kqueue", "listen", "memmove", "open", "recv", "send", "sendfile", "setsockopt", "shutdown", "signal",
+            "socket", "stat", "write", "writev",
+        ]
+    }
+}

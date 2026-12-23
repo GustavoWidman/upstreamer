@@ -1,0 +1,66 @@
+namespace sys
+
+test "a waker ends a wait, and wakes before the wait are one event" {
+    provide { sys.Os } {
+        let p = sys.Poller.open()?
+        let w = p.waker(0xffff_ffff_0000_0001)?
+        assert p.wait(0)? == 0
+        for _round in 0..3 {
+            w.wake()
+            w.wake()
+            assert p.wait(1000)? == 1
+            assert p.event(0).token == 0xffff_ffff_0000_0001
+            assert p.event(0).readable
+            assert p.wait(0)? == 0
+        }
+        sys.Poller.close(move p)
+    }
+}
+
+test "a waker works from another thread" {
+    provide { sys.Os, std.tasks.PoolTasks } {
+        let p = sys.Poller.open()?
+        let w = p.waker(5)?
+        scope {
+            let t = fork { w.wake(); 0u64 }
+            let n = p.wait(5000) ?? 0
+            let _ = std.tasks.Task.join_ok(move t)
+            assert n == 1
+        }
+        assert p.event(0).token == 5
+        sys.Poller.close(move p)
+    }
+}
+
+test "readiness is reported once for each change" {
+    provide { sys.Os } {
+        let c = connected(b"x")?
+        let p = sys.Poller.open()?
+        p.add(c.server, 1 << 40)?
+        assert wait_for(mut p, 1 << 40, false)?.readable
+        while p.wait(0)? > 0 {}
+        assert p.wait(10)? == 0
+        assert sys.write(c.client, b"y")? == 1
+        let e = wait_for(mut p, 1 << 40, false)?
+        assert e.readable && !e.hangup
+        hang_up(c)
+        sys.Poller.close(move p)
+    }
+}
+
+test "a modified descriptor has its new token, a removed one is silent" {
+    provide { sys.Os } {
+        let c = connected(b"x")?
+        let p = sys.Poller.open()?
+        p.add(c.server, 1)?
+        p.modify(c.server, 2, true, false)?
+        let e = wait_for(mut p, 2, false)?
+        assert e.token == 2 && !e.writable
+        p.remove(c.server)
+        p.remove(c.server)
+        assert sys.write(c.client, b"y")? == 1
+        assert p.wait(20)? == 0
+        hang_up(c)
+        sys.Poller.close(move p)
+    }
+}
