@@ -1,0 +1,62 @@
+namespace serve
+
+fn checked(port: u16, interval: u64, timeout: u64) -> plan.OriginSpec {
+    let expect = plan.StatusSet.new()
+    let _ = expect.insert(200)
+    plan.OriginSpec {
+        host: "127.0.0.1", port, addr: .Some(std.sys.SocketAddr.localhost(port)), tls: .None, idle: 60_000,
+        probe: .Some(plan.Probe { request: "GET /up HTTP/1.1\r\n\r\n", interval, timeout, expect, healthy_after: 1, unhealthy_after: 1 }),
+    }
+}
+
+/// The verdict on `answer` when it comes `step` bytes at a time.
+fn judged(answer: [u8], step: u64) -> Option<bool> {
+    let p = Run.new(1, 0, checked(80, 1000, 1000), 0, 0)
+    let at: u64 = 0
+    while at < answer.len() {
+        let end = std.num.min(at + step, answer.len())
+        p.u.s.rx.push_bytes(answer[at..end])
+        let v = p.verdict()
+        if v is .Some(_) { return v }
+        at = end
+    }
+    .None
+}
+
+test "a final status in the expected set passes, whatever comes before it and however it is cut" {
+    for step in [1u64, 7, 1000] {
+        assert judged("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", step) == .Some(true)
+        assert judged("HTTP/1.1 503 No\r\n\r\n", step) == .Some(false)
+        assert judged("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: x\r\n\r\nHTTP/1.1 200 OK\r\n\r\n", step) == .Some(true)
+        assert judged("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 500 No\r\n\r\n", step) == .Some(false)
+        assert judged("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n", step) is .None
+    }
+}
+
+test "an answer that is not HTTP or never ends its head fails, within the limit of a head" {
+    assert judged("SSH-2.0-OpenSSH_9.9\r\n", 1) == .Some(false)
+    assert judged("HTTP/1.1 2000 OK\r\n\r\n", 5) == .Some(false)
+    let long = std.bytes.Bytes.new()
+    long.push_str("HTTP/1.1 200 OK\r\nX: ")
+    while long.len() < 20_000 { long.push_byte('a') }
+    assert judged(long, 1000) == .Some(false)
+    let many = std.bytes.Bytes.new()
+    many.push_str("HTTP/1.1 200 OK\r\n")
+    for _i in 0..200 { many.push_str("A: b\r\n") }
+    assert judged(many, 1000) == .Some(false)
+}
+
+test "random answers never trap" {
+    let seed: u64 = 0x9e37_79b9_7f4a_7c15
+    let base = b"HTTP/1.1 100 Continue\r\nA: b\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+    for _i in 0..3000 {
+        let d = base.to_vec()
+        for _k in 0..3 {
+            seed = seed ^ (seed << 13)
+            seed = seed ^ (seed >> 7)
+            seed = seed ^ (seed << 17)
+            d[seed % d.len()] = ((seed >> 40) & 255).to_u8()
+        }
+        let _ = judged(d, seed % 40 + 1)
+    }
+}

@@ -210,10 +210,13 @@ fn proxy_attempt(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.O
 }
 
 /// Records how the attempt ended. True: make another.
-fn proxy_settle(mut r: Rt, mut g: Gen, mut j: Job, ended: upstream.Ended) -> bool {
+fn proxy_settle(mut r: Rt, mut g: Gen, mut j: Job, ended: upstream.Ended) -> bool needs { sys.Os } {
     let o = j.x.origin ?? plan.NONE
     let replay = upstream.replayable(j.x.req.method, j.body_read, false)
     let settled = j.attempts.settle(g.table, mut r.pools, o, ended, replay, r.health_s())
+    if settled.ejected_until is .Some(until) {
+        observe.log.warn("origin ${g.plan.origins[o.to_u64()].label()}: too many failed attempts in a row, out of rotation for ${until - r.health_s()}s")
+    }
     if settled.again || ended is .Failed(_) { j.uncount(mut r.pools) }
     match ended {
         .Answered(status) => obs_answered(mut g, mut j, status, settled.again),
@@ -237,7 +240,6 @@ fn proxy_connect(mut r: Rt, spec: plan.OriginSpec, mut j: Job, pooled: bool) -> 
     j.resp.clear(200)
     j.resolving = false
     j.unresolved = false
-    j.deadline = 0
     while pooled {
         let t = r.pools.checkout(j.slot) ?? break
         let ui = token_index(t)
@@ -259,38 +261,50 @@ fn proxy_connect(mut r: Rt, spec: plan.OriginSpec, mut j: Job, pooled: bool) -> 
         r.settle_up(ui, move u)
         return true
     }
-    let addr = match spec.addr {
-        .Some(a) => a,
+    j.deadline = r.now_ns + ms(j.px.dial_timeout)
+    j.addrs.clear()
+    j.next_addr = 0
+    match spec.addr {
+        .Some(a) => j.addrs.push(a),
         .None => {
-            let known = r.pools.resolved(j.slot, r.now_ms())
-            if known.len() == 0 {
-                r.asks.push(Ask { tag: token(KIND_JOB, r.jobs.gens[j.id.to_u64()], j.id), host: spec.host.clone(), port: spec.port })
+            for a in r.pools.resolved(j.slot, r.now_ms()) { j.addrs.push(a) }
+            if j.addrs.len() == 0 {
+                j.lookup = r.names.ask(spec.host, spec.port)
                 j.resolving = true
-                j.deadline = r.now_ns + ms(j.px.dial_timeout)
+                r.timers.push(j.deadline, token(KIND_JOB, r.jobs.gens[j.id.to_u64()], j.id))
                 return true
             }
-            known[0]
         },
     }
-    let fd = try { sys.connect_tcp(addr)? } catch { _ => return false }
-    let ui = r.ups.reserve()
-    let ok = try { r.poll.add(fd, token(KIND_UP, r.ups.gens[ui.to_u64()], ui))?; true } catch { _ => false }
-    if !ok {
-        sys.close(fd)
-        r.ups.release(ui)
-        return false
+    proxy_dial(mut r, mut j)
+}
+
+/// Dials the next of the attempt's addresses that does not fail at once. False when none is
+/// left.
+fn proxy_dial(mut r: Rt, mut j: Job) -> bool needs { sys.Os } {
+    while j.next_addr < j.addrs.len() {
+        let addr = j.addrs[j.next_addr]
+        j.next_addr += 1
+        let ui = r.ups.reserve()
+        let fd = r.dial(addr, token(KIND_UP, r.ups.gens[ui.to_u64()], ui))
+        if fd < 0 {
+            r.ups.release(ui)
+            r.pools.refused(j.slot, addr)
+            continue
+        }
+        let u = Up.new(fd, j.slot)
+        u.s.lenient = true
+        // Neither direction is ready until the connection is made.
+        u.s.can_read = false
+        u.s.can_write = false
+        u.job = j.id
+        u.deadline = j.deadline
+        r.pools.opened(j.slot)
+        j.up = ui
+        r.settle_up(ui, move u)
+        return true
     }
-    let u = Up.new(fd, j.slot)
-    u.s.lenient = true
-    // Neither direction is ready until the connection is made.
-    u.s.can_read = false
-    u.s.can_write = false
-    u.job = j.id
-    u.deadline = r.now_ns + ms(j.px.dial_timeout)
-    r.pools.opened(j.slot)
-    j.up = ui
-    r.settle_up(ui, move u)
-    true
+    false
 }
 
 /// The request is on its way: sets when its response head is due and when the client starts
@@ -387,21 +401,20 @@ fn attempt_failed(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up, f
     answer_error(mut r, mut g, mut c, mut j, failure.status())
 }
 
-/// A job that waits for its origin's name: dials once the name is known.
+/// A job that waits for its origin's name: dials once its addresses are there.
 fn proxy_resolved(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
-    let o = (j.x.origin ?? 0).to_u64()
-    let failure: Option<upstream.Failure> = .None
-    if r.pools.resolved(j.slot, r.now_ms()).len() > 0 {
-        if proxy_connect(mut r, g.plan.origins[o], mut j, false) && !j.resolving { return }
-        failure = .Some(.Dial)
+    let f: upstream.Failure = if j.deadline <= r.now_ns {
+        .DialTimeout
+    } else if j.addrs.len() > 0 {
+        j.resolving = false
+        if proxy_dial(mut r, mut j) { return }
+        .Dial
     } else if j.unresolved {
-        failure = .Some(.Dial)
-    } else if j.deadline != 0 && j.deadline <= r.now_ns {
-        failure = .Some(.DialTimeout)
+        .Dial
+    } else {
+        return
     }
-    let f = failure ?? return
     j.resolving = false
-    j.deadline = 0
     if proxy_settle(mut r, mut g, mut j, .Failed(f)) {
         proxy_attempt(mut r, mut g, mut c, mut j)
         return
@@ -414,12 +427,20 @@ fn proxy_pump(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up) needs
     let now = r.now_ns
     if u.phase is .Connecting {
         if u.deadline != 0 && u.deadline <= now {
+            r.pools.refused(j.slot, j.addrs[j.next_addr - 1])
             attempt_failed(mut r, mut g, mut c, mut j, mut u, .DialTimeout)
             return
         }
         if !u.s.can_write { return }
         let ok = try { sys.connect_result(u.s.fd)?; true } catch { _ => false }
         if !ok {
+            r.pools.refused(j.slot, j.addrs[j.next_addr - 1])
+            // The origin's name may have further addresses, which belong to the same attempt.
+            if proxy_dial(mut r, mut j) {
+                u.s.dead = true
+                u.job = NONE
+                return
+            }
             attempt_failed(mut r, mut g, mut c, mut j, mut u, .Dial)
             return
         }

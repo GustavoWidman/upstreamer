@@ -1,0 +1,89 @@
+namespace serve
+
+// Looking up the names of origins. A core asks for a name once however many requests and probes
+// wait for it, and an answer is known by the lookup it belongs to: whoever stopped waiting, or
+// waits for another name by then, does not take it for its own. An answer nobody waits for any
+// more still serves the requests that follow.
+
+/// A name the resolver is to be asked for, or has been.
+struct Ask { id: u64, host: str, port: u16 }
+
+struct Names {
+    /// To hand to the resolver before the next wait.
+    asks: Vec<Ask>,
+    /// Handed over, not answered: at most one of each name.
+    pending: Vec<Ask>,
+    /// The last lookup's number. None has 0.
+    last: u64,
+}
+
+fn Names.new() -> Names { Names { asks: [], pending: [], last: 0 } }
+
+/// Asks for the addresses of `host`. Answers the lookup's number, which is that of the one
+/// under way when the name was asked for already.
+fn Names.ask(mut n: Names, host: str, port: u16) -> u64 {
+    for p in n.pending { if p.port == port && p.host == host { return p.id } }
+    n.last += 1
+    n.asks.push(Ask { id: n.last, host: host.clone(), port })
+    n.pending.push(Ask { id: n.last, host: host.clone(), port })
+    n.last
+}
+
+/// Takes the lookup `id` off the list: its answer came.
+fn Names.answered(mut n: Names, id: u64) -> Option<Ask> {
+    let at = n.pending.find_index({ p => p.id == id })?
+    .Some(n.pending.swap_remove(at) ?? return .None)
+}
+
+/// Takes the resolver's answers: the origins of the current plan that have the name keep its
+/// addresses, and the jobs and probes that wait for it go on.
+fn read_answers(mut k: Core) needs { sys.Os } {
+    while true {
+        let a = k.lookups.next() ?? break
+        let asked = k.rt.names.answered(a.tag) ?? continue
+        if k.gens[k.rt.cur.to_u64()] is .Some(g) {
+            if a.addrs.len() > 0 {
+                let now = k.rt.now_ms()
+                for i in 0..g.plan.origins.len() {
+                    if g.plan.origins[i].addr is .Some(_) || g.plan.origins[i].port != asked.port || g.plan.origins[i].host != asked.host { continue }
+                    k.rt.pools.remember(g.table.slot(i.to_u16()), a.addrs, now)
+                }
+            }
+            probe_answer(mut k.rt, g, a.tag, a.addrs)
+        }
+        k.rt.jobs_answer(a.tag, a.addrs)
+    }
+}
+
+/// Gives the addresses to every job that waits for lookup `id`. None: the name has no address.
+fn Rt.jobs_answer(mut r: Rt, id: u64, addrs: [std.sys.SocketAddr]) {
+    for i in 0..r.jobs.items.len() {
+        let waits = false
+        if r.jobs.items[i] is .Some(j) { waits = j.resolving && j.lookup == id }
+        if !waits { continue }
+        let ji = i.to_u32()
+        let j = match r.jobs.take(ji) { .Some(j) => j, .None => continue }
+        for a in addrs { j.addrs.push(a) }
+        j.unresolved = addrs.len() == 0
+        r.jobs.put(ji, move j)
+        r.wake(token(KIND_JOB, r.jobs.gens[i], ji))
+    }
+}
+
+/// Starts a connection to `addr`, whose socket reports under `t`. Out of file descriptors, the
+/// core's idle connections give theirs up. -1 when it failed at once.
+fn Rt.dial(mut r: Rt, addr: std.sys.SocketAddr, t: u64) -> i32 needs { sys.Os } {
+    let exhausted = false
+    let fd = try { sys.connect_tcp(addr)? } catch { e => { exhausted = sys.is_exhausted(e); -1 } }
+    if exhausted && r.pools.shed(mut r.closing) {
+        r.close_listed()
+        fd = try { sys.connect_tcp(addr)? } catch { _ => -1 }
+    }
+    if fd < 0 { return -1 }
+    let ok = try { r.poll.add(fd, t)?; true } catch { _ => false }
+    if !ok {
+        sys.close(fd)
+        return -1
+    }
+    fd
+}

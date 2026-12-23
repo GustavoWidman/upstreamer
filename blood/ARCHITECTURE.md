@@ -610,6 +610,7 @@ points:
 | tls.blood | `secure.Session` under a `Sock`, towards clients and origins, and what a generation holds for it |
 | observe.blood | request records, the per-generation `observe.Local`, the `metrics` step |
 | probes.blood | active health checks |
+| names.blood | lookups of origins' names, and the dial both proxying and probes use |
 
 ### What the control loop sees of a core
 
@@ -626,7 +627,9 @@ Generation.with_observe(move g, move l: observe.Local) -> Generation needs { sys
 serve.now_ns() -> u64
 ```
 
-`questions` is where a core asks for the addresses of an origin's name (`sys.Lookups.ask`). The
+`questions` is where a core asks for the addresses of an origin's name (`sys.Lookups.ask`). Inside
+the core, `r.names.ask(host, port)` answers the number of a lookup, one per name at a time, and
+`read_answers` gives its addresses to every job (`j.lookup`) and probe that waits for that number. The
 control loop holds that queue as `Group.questions`, runs `sys.answer_questions` on it in four threads
 of the cores' group, and closes it when every core has ended.
 

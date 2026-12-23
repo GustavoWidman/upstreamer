@@ -3,21 +3,252 @@ namespace serve
 // Active health checks: requests this core sends to origins on its own, whose outcome every
 // core reads through the generation's `upstream.Table`. Their sockets and timers carry
 // `KIND_PROBE` tokens, which the loop hands to `probe_event`.
+//
+// `upstream.Probes` says when to probe what. A probe has a connection of its own, which never
+// comes from the pool nor goes back to it, and one deadline for the lookup, the dial, TLS and the
+// response head. It lives in a slot; the timer that starts probes has the index `NONE`.
 
-/// What a core keeps of its probes: `upstream.Probes`, the connections of those under way.
-struct Probing {}
+const PROBE_LIMITS: h1.Limits = h1.Limits { max_head_bytes: upstream.PROBE_HEAD_BYTES, max_header_fields: upstream.PROBE_HEAD_FIELDS }
+
+/// What a core keeps of its probes.
+struct Probing {
+    checks: upstream.Probes,
+    runs: Slab<Run>,
+    /// When the timer that starts probes is due, 0 for never.
+    armed: u64,
+}
 
 /// `core` of `cores` cores; `seed` differs between cores.
-fn Probing.new(core: u16, cores: u16, seed: u64) -> Probing { Probing {} }
+fn Probing.new(core: u16, cores: u16, seed: u64) -> Probing {
+    Probing { checks: upstream.Probes.new(core, cores, seed), runs: Slab.new(), armed: 0 }
+}
+
+/// A probe under way.
+struct Run {
+    ticket: u64,
+    /// The origin as the plan that started the probe has it, and its index in the current one.
+    spec: plan.OriginSpec,
+    origin: u16,
+    /// Monotonic nanoseconds.
+    deadline: u64,
+    /// The lookup it waits for, 0 for none.
+    lookup: u64,
+    /// The addresses to dial; those before `next` were tried.
+    addrs: Vec<std.sys.SocketAddr>,
+    next: u64,
+    /// Its connection; the descriptor is -1 without one.
+    u: Up,
+    head: msg.ResponseHead,
+}
+
+fn Run.new(ticket: u64, origin: u16, spec: plan.OriginSpec, slot: u32, deadline: u64) -> Run {
+    Run {
+        ticket, spec: spec.clone(), origin, deadline, lookup: 0, addrs: [], next: 0,
+        u: Up.new(-1, slot), head: msg.ResponseHead.new(200),
+    }
+}
 
 /// `g` is the generation of every probe from here on: called at each install, after the
-/// origins' pools adopted it. The first probe's timer is armed here (`r.timers.push`).
-fn probes_adopt(mut r: Rt, g: Gen) {}
+/// origins' pools adopted it. A probe under way goes on when its origin is still there.
+fn probes_adopt(mut r: Rt, g: Gen) needs { sys.Os } {
+    r.probing.checks.adopt(g.table, g.plan.origins, r.now_ms())
+    for i in 0..r.probing.runs.items.len() {
+        let p = match r.probing.runs.take(i.to_u32()) { .Some(p) => p, .None => continue }
+        match g.plan.origins.find_index({ o => o.probe is .Some(_) && o.same(p.spec) }) {
+            .Some(at) => {
+                p.origin = at.to_u16()
+                p.u.slot = g.table.slot(p.origin)
+                r.probing.runs.put(i.to_u32(), move p)
+            },
+            .None => probe_end(mut r, g, i.to_u32(), move p, false),
+        }
+    }
+    r.arm_probes()
+}
+
+/// Ends every probe and starts no more: the core drains.
+fn probes_stop(mut r: Rt) needs { sys.Os } {
+    for i in 0..r.probing.runs.items.len() {
+        let p = match r.probing.runs.take(i.to_u32()) { .Some(p) => p, .None => continue }
+        p.hang_up()
+        r.probing.runs.release(i.to_u32())
+    }
+}
+
+/// Sets the timer for the next probe, unless it is due before that anyway.
+fn Rt.arm_probes(mut r: Rt) {
+    let at = ms(r.probing.checks.deadline() ?? return)
+    if r.probing.armed != 0 && r.probing.armed <= at { return }
+    r.probing.armed = at
+    r.timers.push(at, token(KIND_PROBE, 0, NONE))
+}
 
 /// A socket of a probe is ready (`f` holds READABLE, WRITABLE, HANGUP) or a probe's timer is
 /// due (`TIMER`). `t` is the token it was registered or armed with; `g` the current generation.
-fn probe_event(mut r: Rt, g: Gen, t: u64, f: u8) needs { sys.Os } {}
+fn probe_event(mut r: Rt, g: Gen, t: u64, f: u8) needs { sys.Os } {
+    if r.draining { return }
+    let i = token_index(t)
+    if i == NONE {
+        // An entry the timer was moved before is due after it, when it may be set again.
+        if r.probing.armed == 0 || r.probing.armed > r.now_ns { return }
+        r.probing.armed = 0
+        while true {
+            let s = r.probing.checks.next(r.now_ms()) ?? break
+            probe_start(mut r, g, s)
+        }
+        r.arm_probes()
+        return
+    }
+    if !r.probing.runs.is_current(i, token_gen(t)) { return }
+    let p = match r.probing.runs.take(i) { .Some(p) => p, .None => return }
+    p.u.s.note(f)
+    probe_turn(mut r, g, i, move p)
+}
 
-/// The addresses of a name asked for with `r.asks.push(Ask { tag, .. })` and a `KIND_PROBE`
-/// tag; none when the name has no address.
-fn probe_answer(mut r: Rt, g: Gen, tag: u64, addrs: [std.sys.SocketAddr]) needs { sys.Os } {}
+/// The addresses lookup `id` found; none when the name has no address.
+fn probe_answer(mut r: Rt, g: Gen, id: u64, addrs: [std.sys.SocketAddr]) needs { sys.Os } {
+    for i in 0..r.probing.runs.items.len() {
+        let waits = false
+        if r.probing.runs.items[i] is .Some(p) { waits = p.lookup == id }
+        if !waits { continue }
+        let p = match r.probing.runs.take(i.to_u32()) { .Some(p) => p, .None => continue }
+        p.lookup = 0
+        for a in addrs { p.addrs.push(a) }
+        let _ = probe_dial(mut r, i.to_u32(), mut p)
+        probe_turn(mut r, g, i.to_u32(), move p)
+    }
+}
+
+fn probe_start(mut r: Rt, g: Gen, s: upstream.ProbeStart) needs { sys.Os } {
+    let spec = g.plan.origins[s.origin.to_u64()]
+    let wait: u64 = 0
+    if spec.probe is .Some(c) { wait = c.timeout }
+    let slot = g.table.slot(s.origin)
+    let p = Run.new(s.ticket, s.origin, spec, slot, r.now_ns + ms(wait))
+    let i = r.probing.runs.reserve()
+    r.timers.push(p.deadline, token(KIND_PROBE, r.probing.runs.gens[i.to_u64()], i))
+    match spec.addr {
+        .Some(a) => p.addrs.push(a),
+        .None => for a in r.pools.resolved(slot, r.now_ms()) { p.addrs.push(a) },
+    }
+    if p.addrs.len() == 0 { p.lookup = r.names.ask(spec.host, spec.port) } else { let _ = probe_dial(mut r, i, mut p) }
+    probe_turn(mut r, g, i, move p)
+}
+
+/// Dials the next address that does not fail at once. False when none is left.
+fn probe_dial(mut r: Rt, i: u32, mut p: Run) -> bool needs { sys.Os } {
+    p.hang_up()
+    while p.next < p.addrs.len() {
+        let addr = p.addrs[p.next]
+        p.next += 1
+        let fd = r.dial(addr, token(KIND_PROBE, r.probing.runs.gens[i.to_u64()], i))
+        if fd >= 0 {
+            p.u = Up.new(fd, p.u.slot)
+            p.u.s.lenient = true
+            // Neither direction is ready until the connection is made.
+            p.u.s.can_read = false
+            p.u.s.can_write = false
+            p.u.deadline = p.deadline
+            return true
+        }
+        r.pools.refused(p.u.slot, addr)
+    }
+    false
+}
+
+/// Moves a probe on, and puts it back or ends it.
+fn probe_turn(mut r: Rt, g: Gen, i: u32, move p: Run) needs { sys.Os } {
+    match probe_step(mut r, g, i, mut p) {
+        .Some(passed) => probe_end(mut r, g, i, move p, passed),
+        .None => r.probing.runs.put(i, move p),
+    }
+}
+
+/// Whether the probe passed, none while it is under way.
+fn probe_step(mut r: Rt, g: Gen, i: u32, mut p: Run) -> Option<bool> needs { sys.Os } {
+    if p.deadline <= r.now_ns {
+        if p.u.s.fd >= 0 && p.u.phase is .Connecting { r.pools.refused(p.u.slot, p.addrs[p.next - 1]) }
+        return .Some(false)
+    }
+    if p.u.s.fd < 0 { return if p.lookup != 0 { .None } else { .Some(false) } }
+    if p.u.phase is .Connecting {
+        if !p.u.s.can_write { return .None }
+        let ok = try { sys.connect_result(p.u.s.fd)?; true } catch { _ => false }
+        if !ok {
+            r.pools.refused(p.u.slot, p.addrs[p.next - 1])
+            return if probe_dial(mut r, i, mut p) { .None } else { .Some(false) }
+        }
+        p.u.s.can_read = true
+        if p.spec.tls is .Some(_) {
+            p.u.phase = .Handshake
+            tls_dial(mut r, g, p.origin, mut p.u)
+        } else {
+            p.ask()
+        }
+    }
+    if p.u.phase is .Handshake {
+        match tls_up_handshake(mut r, g, mut p.u) {
+            .More => return .None,
+            .Failed => return .Some(false),
+            .Ready => p.ask(),
+        }
+    }
+    p.u.s.flush()
+    let reads: u64 = 0
+    while true {
+        let verdict = p.verdict()
+        if verdict is .Some(_) { return verdict }
+        // An origin may send interim responses without end: other work gets its turn.
+        if reads == TURN_READS {
+            r.wake(token(KIND_PROBE, r.probing.runs.gens[i.to_u64()], i))
+            return .None
+        }
+        if p.u.s.rx.cap() == 0 { p.u.s.rx = r.buf() }
+        if p.u.s.fill(READ_SIZE) == 0 { return if p.u.s.eof || p.u.s.dead { .Some(false) } else { .None } }
+        reads += 1
+    }
+    .None
+}
+
+/// Sends the request on the connection that was made.
+fn Run.ask(mut p: Run) needs { sys.Os } {
+    p.u.phase = .Head
+    if p.spec.probe is .Some(c) { p.u.s.send2(c.request, "") }
+}
+
+/// Whether the origin's answer passes, none while its final head is not whole. An answer that
+/// is not HTTP, or whose head is longer than `PROBE_LIMITS`, does not.
+fn Run.verdict(mut p: Run) -> Option<bool> {
+    while p.u.s.rx.len() > 0 {
+        let parsed = try { p.u.parser.response(p.u.s.rx, PROBE_LIMITS, .Get, mut p.head)? } catch { _ => return .Some(false) }
+        let .Head(h) = parsed else { return .None }
+        if p.head.status >= 200 {
+            return .Some(if p.spec.probe is .Some(c) { c.expect.contains(p.head.status) } else { false })
+        }
+        p.u.s.rx.consume(h.len)
+    }
+    .None
+}
+
+/// Closes the probe's connection, if it has one.
+fn Run.hang_up(mut p: Run) needs { sys.Os } {
+    if p.u.s.fd >= 0 { sys.close(p.u.s.fd) }
+    p.u.s.fd = -1
+}
+
+/// The probe is over: counts its result, and says so when that changes the origin's standing.
+fn probe_end(mut r: Rt, g: Gen, i: u32, move p: Run, passed: bool) needs { sys.Os } {
+    p.hang_up()
+    r.spare_buf(std.mem.take(mut p.u.s.rx))
+    r.spare_buf(std.mem.take(mut p.u.s.tx))
+    r.probing.runs.release(i)
+    if r.probing.checks.finished(g.table, p.ticket, passed) is .Some(v) {
+        let label = g.plan.origins[v.origin.to_u64()].label()
+        if v.down {
+            observe.log.warn("origin $label: failing its health check, out of rotation")
+        } else {
+            observe.log.info("origin $label: passing its health check again")
+        }
+    }
+    r.arm_probes()
+}

@@ -134,7 +134,8 @@ struct Job {
     done: bool,
     /// The job's own slot.
     id: u32,
-    /// Monotonic nanoseconds, 0 for none: the wait for a name.
+    /// When the attempt has to have its connection, the lookup of the origin's name included.
+    /// Monotonic nanoseconds.
     deadline: u64,
     // What follows is the state of a proxied request.
     up: u32,
@@ -155,10 +156,14 @@ struct Job {
     body_read: bool,
     /// The whole request body is forwarded.
     req_done: bool,
-    /// The origin's name is being looked up.
+    /// The origin's name is being looked up, by lookup `lookup`.
     resolving: bool,
+    lookup: u64,
     /// The lookup answered that the name has no address.
     unresolved: bool,
+    /// The addresses the attempt may dial; those before `next_addr` were tried.
+    addrs: Vec<std.sys.SocketAddr>,
+    next_addr: u64,
     /// The client left, or its body was broken, while the request was on its way.
     client_gone: bool,
     /// The response has no body to pass on: a HEAD's, a 204 or a 304.
@@ -175,7 +180,8 @@ fn Job.new(info: exchange.ConnInfo) -> Job {
         chunk: false, in_error: false, from_files: false, sent: 0, done: false, id: NONE, deadline: 0,
         up: NONE, px: Px { to: .Origin(plan.NONE), dial_timeout: 0, header_timeout: .None, tunnel_idle: .None, early_hints: false },
         attempts: upstream.Attempts.new(), req_head: std.bytes.Bytes.new(), req_framing: .None, resp_framing: .None, hash: .None,
-        slot: NONE, counted: false, body_read: false, req_done: false, resolving: false, unresolved: false,
+        slot: NONE, counted: false, body_read: false, req_done: false, resolving: false, lookup: 0, unresolved: false,
+        addrs: [], next_addr: 0,
         client_gone: false, head_only: false, rewrite: .Raw, obs: JobObs.new(),
     }
 }
@@ -251,9 +257,6 @@ struct Px {
     early_hints: bool,
 }
 
-/// A name the resolver is to be asked for.
-struct Ask { tag: u64, host: str, port: u16 }
-
 /// A listening socket of this core.
 @derive(Copy)
 struct Listener {
@@ -298,8 +301,7 @@ struct Rt {
     pools: upstream.Pools,
     /// Tokens of pooled connections to close.
     closing: Vec<u64>,
-    /// Names to ask the resolver for before the next wait.
-    asks: Vec<Ask>,
+    names: Names,
     fx: route.Effects,
     catalog: files.Catalog,
     /// The current generation's slot, and the jobs that run under each slot.
