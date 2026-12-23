@@ -1,0 +1,380 @@
+namespace encode
+
+// Blocks of DEFLATE: Huffman codes for a block's tokens and the smallest of its three forms
+// (RFC 1951 section 3.2).
+
+const LIT_CODES: u64 = 286
+const DIST_CODES: u64 = 30
+const LENGTHS_CODES: u64 = 19
+const END: u64 = 256
+const STORED_MAX: u64 = 65535
+
+const LENGTH_BASE: [u16; 29] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 255]
+const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const DIST_BASE: [u16; 30] = [0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576]
+const DIST_EXTRA: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+const LENGTHS_ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// The length code of a match, by its length less 3.
+const LENGTH_CODE: [u8; 256] = length_codes()
+
+fn length_codes() -> [u8; 256] {
+    let t = [0u8; 256]
+    let code: u64 = 0
+    for i in 0..256u64 {
+        while code + 1 < 29 && LENGTH_BASE[code + 1].to_u64() <= i { code += 1 }
+        t[i] = code.to_u8()
+    }
+    t
+}
+
+/// The distance code of a distance from 1 to 32768.
+@inline(always)
+@overflow(wrap)
+fn dist_code(dist: u64) -> u64 {
+    let d = dist - 1
+    if d < 4 { return d }
+    let top = 63 - d.leading_zeros()
+    2 * top + ((d >> (top - 1)) & 1)
+}
+
+/// Bits on their way to the output, the first one lowest.
+@derive(Copy)
+struct BitOut { acc: u64, n: u64 }
+
+fn BitOut.new() -> BitOut { BitOut { acc: 0, n: 0 } }
+
+/// Appends the low `n` bits of `v`, which has no others; `n` is at most 32.
+@inline(always)
+@overflow(wrap)
+fn BitOut.put(mut b: BitOut, mut out: std.bytes.Bytes, v: u64, n: u64) {
+    b.acc |= v << b.n
+    b.n += n
+    if b.n >= 32 {
+        out.push_u32_le((b.acc & 0xffff_ffff).to_u32())
+        b.acc >>= 32
+        b.n -= 32
+    }
+}
+
+/// Fills the last byte with zeros and appends everything.
+fn BitOut.align(mut b: BitOut, mut out: std.bytes.Bytes) {
+    while b.n > 0 {
+        out.push_byte((b.acc & 255).to_u8())
+        b.acc >>= 8
+        b.n = b.n.saturating_sub(8)
+    }
+    b.acc = 0
+}
+
+/// The codes of a block, and room to make them.
+struct Huff {
+    lit: Code,
+    dist: Code,
+    lens: Code,
+    fixed_lit: Code,
+    fixed_dist: Code,
+    /// Symbols by frequency, `freq << 9 | symbol`.
+    order: Vec<u64>,
+    /// The code lengths of the block's two codes, run-length coded: `symbol | extra << 8`.
+    runs: Vec<u16>,
+}
+
+/// A canonical code by symbol: `reversed code << 4 | length`, 0 for a symbol without one.
+struct Code { of: Vec<u32> }
+
+fn Code.new(n: u64) -> Code { Code { of: Vec.filled(n, 0u32) } }
+
+@inline(always)
+fn Code.len(c: Code, i: u64) -> u64 { (c.of[i] & 15).to_u64() }
+
+fn Huff.new() -> Huff {
+    let h = Huff {
+        lit: Code.new(LIT_CODES), dist: Code.new(DIST_CODES), lens: Code.new(LENGTHS_CODES),
+        fixed_lit: Code.new(288), fixed_dist: Code.new(DIST_CODES),
+        order: Vec.filled(LIT_CODES, 0u64), runs: Vec.with_capacity(LIT_CODES + DIST_CODES),
+    }
+    for i in 0..288u64 { h.fixed_lit.of[i] = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 } }
+    for i in 0..DIST_CODES { h.fixed_dist.of[i] = 5 }
+    assign(mut h.fixed_lit.of)
+    assign(mut h.fixed_dist.of)
+    h
+}
+
+/// Turns code lengths into the canonical codes, bits reversed as they are sent.
+fn assign(mut of: [u32]) {
+    let next = [0u32; 16]
+    for i in 0..of.len() { next[(of[i] & 15).to_u64()] += 1 }
+    next[0] = 0
+    let code: u32 = 0
+    for l in 1..16u64 {
+        let here = next[l]
+        next[l] = code
+        code = (code + here) << 1
+    }
+    for i in 0..of.len() {
+        let l = of[i] & 15
+        if l == 0 {
+            of[i] = 0
+            continue
+        }
+        let c = next[l.to_u64()]
+        next[l.to_u64()] += 1
+        of[i] = ((c.reverse_bits() >> (32 - l)) << 4) | l
+    }
+}
+
+/// Gives every symbol with a frequency a code of at most `limit` bits. Two symbols always have
+/// one: decoders disagree on codes with fewer.
+fn make_code(mut freq: [u32], limit: u64, mut order: [u64], mut of: [u32]) {
+    let used: u64 = 0
+    for i in 0..freq.len() { if freq[i] != 0 { used += 1 } }
+    for i in 0..2u64 {
+        if used < 2 && freq[i] == 0 {
+            freq[i] = 1
+            used += 1
+        }
+    }
+    let n: u64 = 0
+    for i in 0..freq.len() {
+        of[i] = 0
+        if freq[i] != 0 {
+            order[n] = (freq[i].to_u64() << 9) | i
+            n += 1
+        }
+    }
+    sort(mut order[0..n])
+    // How many codes there are of each length.
+    let at = [0u16; 16]
+    count_lengths(order[0..n], limit, mut at)
+    // The rarest symbols get the longest codes.
+    let i: u64 = 0
+    let l = limit
+    while l > 0 {
+        for _ in 0..at[l].to_u64() {
+            of[order[i] & 511] = l.to_u32()
+            i += 1
+        }
+        l -= 1
+    }
+    assign(mut of)
+}
+
+/// Sorts a few hundred numbers.
+@overflow(wrap)
+fn sort(mut v: [u64]) {
+    let gap: u64 = 1
+    while gap < v.len() / 3 { gap = gap * 3 + 1 }
+    while gap > 0 {
+        for i in gap..v.len() {
+            let x = v[i]
+            let j = i
+            while j >= gap && v[j - gap] > x {
+                v[j] = v[j - gap]
+                j -= gap
+            }
+            v[j] = x
+        }
+        gap /= 3
+    }
+}
+
+/// How many codes an optimal code has of each length, none longer than `limit`, for at least two
+/// symbols sorted by frequency (Moffat and Katajainen's in-place method, then Kraft's sum is
+/// brought back to one).
+@overflow(wrap)
+fn count_lengths(order: [u64], limit: u64, mut at: [u16; 16]) {
+    let n = order.len()
+    let a = [0u64; 286]
+    for i in 0..n { a[i] = order[i] >> 9 }
+    a[0] += a[1]
+    let root: u64 = 0
+    let leaf: u64 = 2
+    for next in 1..n - 1 {
+        if leaf >= n || a[root] < a[leaf] {
+            a[next] = a[root]
+            a[root] = next
+            root += 1
+        } else {
+            a[next] = a[leaf]
+            leaf += 1
+        }
+        if leaf >= n || (root < next && a[root] < a[leaf]) {
+            a[next] += a[root]
+            a[root] = next
+            root += 1
+        } else {
+            a[next] += a[leaf]
+            leaf += 1
+        }
+    }
+    // Parents become depths, and depths counts of leaves.
+    a[n - 2] = 0
+    let k = n - 2
+    while k > 0 {
+        k -= 1
+        a[k] = a[a[k]] + 1
+    }
+    let free: u64 = 1
+    let inner: u64 = 0
+    let depth: u64 = 0
+    let r = n - 1
+    let left = n
+    while free > 0 {
+        while r > 0 && a[r - 1] == depth {
+            inner += 1
+            r -= 1
+        }
+        let leaves = std.num.min(free - inner, left)
+        at[std.num.min(depth, limit)] += leaves.to_u16()
+        left -= leaves
+        free = 2 * inner
+        depth += 1
+        inner = 0
+    }
+    let sum: u64 = 0
+    for l in 1..limit + 1 { sum += at[l].to_u64() << (limit - l) }
+    while sum > (1u64 << limit) {
+        // One code of the full length goes under a shorter one, which becomes a pair.
+        at[limit] -= 1
+        let l = limit - 1
+        while at[l] == 0 { l -= 1 }
+        at[l] -= 1
+        at[l + 1] += 2
+        sum -= 1
+    }
+}
+
+/// Appends one block: the smallest of a stored one, one with the fixed codes and one with codes
+/// of its own. `input` is what the tokens stand for, when it is still at hand.
+fn write_block(
+    mut h: Huff, mut bits: BitOut, tokens: [u32], mut lit_freq: [u32], mut dist_freq: [u32],
+    input: Option<[u8]>, last: bool, mut out: std.bytes.Bytes,
+) {
+    let final: u64 = if last { 1 } else { 0 }
+    lit_freq[END] = 1
+    let extra: u64 = 0
+    for i in 0..29u64 { extra += lit_freq[257 + i].to_u64() * LENGTH_EXTRA[i].to_u64() }
+    for i in 0..DIST_CODES { extra += dist_freq[i].to_u64() * DIST_EXTRA[i].to_u64() }
+    let fixed = 3 + extra + cost(h.fixed_lit, lit_freq) + cost(h.fixed_dist, dist_freq)
+
+    make_code(mut lit_freq, 15, mut h.order, mut h.lit.of)
+    make_code(mut dist_freq, 15, mut h.order, mut h.dist.of)
+    let lits = LIT_CODES
+    while h.lit.of[lits - 1] == 0 { lits -= 1 }
+    let dists = DIST_CODES
+    while h.dist.of[dists - 1] == 0 { dists -= 1 }
+    let runs_freq = [0u32; 19]
+    h.run_lengths(lits, dists, mut runs_freq)
+    make_code(mut runs_freq, 7, mut h.order, mut h.lens.of)
+    let lens = LENGTHS_CODES
+    while h.lens.of[LENGTHS_ORDER[lens - 1].to_u64()] == 0 { lens -= 1 }
+    let own = 3 + 14 + 3 * lens + extra + cost(h.lit, lit_freq) + cost(h.dist, dist_freq) + cost(h.lens, runs_freq)
+        + 2 * runs_freq[16].to_u64() + 3 * runs_freq[17].to_u64() + 7 * runs_freq[18].to_u64()
+
+    if input is .Some(d) {
+        // Each part has three bits, up to seven to align, and two lengths.
+        let parts = d.len() / STORED_MAX + 1
+        let stored = 8 * d.len() + parts * 42
+        if stored < own && stored < fixed {
+            write_stored(mut bits, d, final, mut out)
+            return
+        }
+    }
+    if fixed <= own {
+        bits.put(mut out, final | 2, 3)
+        write_tokens(h.fixed_lit.of, h.fixed_dist.of, mut bits, tokens, mut out)
+        return
+    }
+    bits.put(mut out, final | 4, 3)
+    bits.put(mut out, (lits - 257) | ((dists - 1) << 5) | ((lens - 4) << 10), 14)
+    for i in 0..lens { bits.put(mut out, h.lens.len(LENGTHS_ORDER[i].to_u64()), 3) }
+    for i in 0..h.runs.len() {
+        let r = h.runs[i].to_u64()
+        let sym = r & 255
+        let c = h.lens.of[sym].to_u64()
+        bits.put(mut out, c >> 4, c & 15)
+        if sym >= 16 { bits.put(mut out, r >> 8, if sym == 16 { 2 } else if sym == 17 { 3 } else { 7 }) }
+    }
+    write_tokens(h.lit.of, h.dist.of, mut bits, tokens, mut out)
+}
+
+/// The bits `freq` takes in a code.
+fn cost(c: Code, freq: [u32]) -> u64 {
+    let n: u64 = 0
+    for i in 0..freq.len() { n += freq[i].to_u64() * c.len(i) }
+    n
+}
+
+/// Run-length codes the lengths of both codes into `runs`.
+fn Huff.run_lengths(mut h: Huff, lits: u64, dists: u64, mut freq: [u32; 19]) {
+    h.runs.clear()
+    let n = lits + dists
+    let i: u64 = 0
+    while i < n {
+        let l = h.length_at(lits, i)
+        let same: u64 = 1
+        while i + same < n && h.length_at(lits, i + same) == l { same += 1 }
+        i += same
+        if l != 0 {
+            h.runs.push(l.to_u16())
+            freq[l] += 1
+            same -= 1
+        }
+        while same >= 3 {
+            let most: u64 = if l != 0 { 6 } else { 138 }
+            let take = std.num.min(same, most)
+            let (sym, base): (u64, u64) = if l != 0 { (16, 3) } else if take <= 10 { (17, 3) } else { (18, 11) }
+            h.runs.push((sym | ((take - base) << 8)).to_u16())
+            freq[sym] += 1
+            same -= take
+        }
+        for _ in 0..same {
+            h.runs.push(l.to_u16())
+            freq[l] += 1
+        }
+    }
+}
+
+@inline
+fn Huff.length_at(h: Huff, lits: u64, i: u64) -> u64 { if i < lits { h.lit.len(i) } else { h.dist.len(i - lits) } }
+
+fn write_stored(mut bits: BitOut, d: [u8], final: u64, mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while true {
+        let end = std.num.min(at + STORED_MAX, d.len())
+        bits.put(mut out, if end == d.len() { final } else { 0 }, 3)
+        bits.align(mut out)
+        out.push_u16_le((end - at).to_u16())
+        out.push_u16_le((STORED_MAX - (end - at)).to_u16())
+        out.push_bytes(d[at..end])
+        at = end
+        if at == d.len() { return }
+    }
+}
+
+@overflow(wrap)
+fn write_tokens(lit: [u32], dist: [u32], mut bits: BitOut, tokens: [u32], mut out: std.bytes.Bytes) {
+    let b = bits
+    for i in 0..tokens.len() {
+        let t = tokens[i].to_u64()
+        let d = t >> 8
+        if d == 0 {
+            let c = lit[t].to_u64()
+            b.put(mut out, c >> 4, c & 15)
+            continue
+        }
+        let l = t & 255
+        let lc = LENGTH_CODE[l].to_u64()
+        let c = lit[257 + lc].to_u64()
+        let n = c & 15
+        b.put(mut out, (c >> 4) | ((l - LENGTH_BASE[lc].to_u64()) << n), n + LENGTH_EXTRA[lc].to_u64())
+        let dc = dist_code(d)
+        let e = dist[dc].to_u64()
+        let m = e & 15
+        b.put(mut out, (e >> 4) | ((d - 1 - DIST_BASE[dc].to_u64()) << m), m + DIST_EXTRA[dc].to_u64())
+    }
+    let end = lit[END].to_u64()
+    b.put(mut out, end >> 4, end & 15)
+    bits = b
+}

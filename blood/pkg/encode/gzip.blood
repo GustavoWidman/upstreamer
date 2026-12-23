@@ -1,49 +1,305 @@
 namespace encode
 
-/// Header of a member without a name, a time or a comment (RFC 1952).
-const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]
-const STORED_MAX: u64 = 65535
+// gzip as a stream (RFC 1951 and 1952): a 32 KiB window, hash chains of four-byte strings with
+// lazy matching, and one Huffman table per block. Its memory is fixed: 64 KiB of window, 128 KiB
+// of chains and 64 KiB of tokens.
 
-/// A gzip stream.
+/// Header of a member without a name, a time or a comment.
+const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]
+/// The buffer holds the 32 KiB a match may reach back to and the input not compressed yet.
+const WINDOW: u64 = 32768
+const BUFFER: u64 = 65536
+/// Read past the end of the input by eight-byte loads.
+const SLACK: u64 = 8
+const HASH_BITS: u64 = 15
+const MAX_TOKENS: u64 = 16384
+const MIN_MATCH: u64 = 4
+const MAX_MATCH: u64 = 258
+/// Input kept back while more may come, so that a match is not cut at the end of a push.
+const LOOKAHEAD: u64 = 262
+/// Candidates a search looks at, fewer once it has a good match, and the length that ends it.
+const CHAIN: u64 = 24
+const GOOD_CHAIN: u64 = 6
+const GOOD_MATCH: u64 = 8
+const NICE_MATCH: u64 = 64
+/// A match this long is taken without looking for a longer one a byte further.
+const LAZY_MATCH: u64 = 16
+
 struct Gzip {
     started: bool,
     crc: u32,
     /// Input bytes modulo 2^32.
     size: u32,
+    win: Vec<u8>,
+    /// Bytes of input in `win`.
+    fill: u64,
+    /// Where the next token starts, and the next string to enter in the chains.
+    at: u64,
+    hashed: u64,
+    /// Where the block's input starts; without `raw` the start has left the buffer.
+    block: u64,
+    raw: bool,
+    /// The last place with a hash, 0 for none, and the one before a place, by its low bits.
+    head: Vec<u16>,
+    prev: Vec<u16>,
+    /// The block's tokens: a byte, or `distance << 8 | length - 3`.
+    tokens: Vec<u32>,
+    count: u64,
+    lit_freq: Vec<u32>,
+    dist_freq: Vec<u32>,
+    huff: Huff,
+    bits: BitOut,
+    /// Input came after the last flush.
+    dirty: bool,
 }
 
-fn Gzip.new() -> Gzip { Gzip { started: false, crc: 0, size: 0 } }
+fn Gzip.new() -> Gzip {
+    Gzip {
+        started: false, crc: 0, size: 0, win: Vec.filled(BUFFER + SLACK, 0u8), fill: 0, at: 0, hashed: 0,
+        block: 0, raw: true, head: Vec.filled(1u64 << HASH_BITS, 0u16), prev: Vec.filled(WINDOW, 0u16),
+        tokens: Vec.filled(MAX_TOKENS, 0u32), count: 0, lit_freq: Vec.filled(LIT_CODES, 0u32),
+        dist_freq: Vec.filled(DIST_CODES, 0u32), huff: Huff.new(), bits: BitOut.new(), dirty: false,
+    }
+}
 
+/// Ready for the next stream.
 fn Gzip.reset(mut g: Gzip) {
     g.started = false
     g.crc = 0
     g.size = 0
+    g.fill = 0
+    g.at = 0
+    g.hashed = 0
+    g.block = 0
+    g.raw = true
+    zero(mut g.head)
+    g.clear_block()
+    g.bits = BitOut.new()
+    g.dirty = false
+}
+
+fn zero(mut places: [u16]) { for i in 0..places.len() { places[i] = 0 } }
+
+fn Gzip.clear_block(mut g: Gzip) {
+    g.count = 0
+    for i in 0..LIT_CODES { g.lit_freq[i] = 0 }
+    for i in 0..DIST_CODES { g.dist_freq[i] = 0 }
 }
 
 fn Gzip.push(mut g: Gzip, d: [u8], mut out: std.bytes.Bytes) {
-    if !g.started {
-        g.started = true
-        out.push_bytes(GZIP_HEADER)
-    }
+    if d.len() == 0 { return }
+    g.start(mut out)
+    g.dirty = true
     g.crc = std.hash.crc32_from(g.crc, d)
     g.size = g.size.wrapping_add((d.len() & 0xffff_ffff).to_u32())
-    let at: u64 = 0
-    while at < d.len() {
-        let end = std.num.min(at + STORED_MAX, d.len())
-        out.push_byte(0)
-        out.push_u16_le((end - at).to_u16())
-        out.push_u16_le((STORED_MAX - (end - at)).to_u16())
-        out.push_bytes(d[at..end])
-        at = end
+    let from: u64 = 0
+    while from < d.len() {
+        if g.fill == BUFFER {
+            g.compress(BUFFER - LOOKAHEAD, mut out)
+            g.slide()
+        }
+        let n = std.num.min(BUFFER - g.fill, d.len() - from)
+        g.win.copy_from_slice(g.fill, d, from, n)
+        g.fill += n
+        from += n
     }
 }
 
-fn Gzip.flush(mut g: Gzip, mut out: std.bytes.Bytes) { if !g.started { g.push([], mut out) } }
+fn Gzip.start(mut g: Gzip, mut out: std.bytes.Bytes) {
+    if g.started { return }
+    g.started = true
+    out.push_bytes(GZIP_HEADER)
+}
+
+/// Drops the older half of the buffer.
+fn Gzip.slide(mut g: Gzip) {
+    g.win.copy_within(0, WINDOW, g.fill - WINDOW)
+    g.fill -= WINDOW
+    g.at -= WINDOW
+    g.hashed -= WINDOW
+    if g.block >= WINDOW { g.block -= WINDOW } else { g.raw = false }
+    move_back(mut g.head)
+    move_back(mut g.prev)
+}
+
+fn move_back(mut places: [u16]) {
+    for i in 0..places.len() { places[i] = if places[i] > 0x8000 { places[i] - 0x8000 } else { 0 } }
+}
+
+/// Ends the block and aligns the output with an empty stored block (a sync flush).
+fn Gzip.flush(mut g: Gzip, mut out: std.bytes.Bytes) {
+    if !g.dirty { return }
+    g.dirty = false
+    g.compress(g.fill, mut out)
+    if g.count > 0 { g.end_block(false, mut out) }
+    g.bits.put(mut out, 0, 3)
+    g.bits.align(mut out)
+    out.push_bytes([0, 0, 0xff, 0xff])
+}
 
 fn Gzip.finish(mut g: Gzip, mut out: std.bytes.Bytes) {
-    g.flush(mut out)
-    out.push_bytes([1, 0, 0, 0xff, 0xff])
+    g.start(mut out)
+    g.compress(g.fill, mut out)
+    g.end_block(true, mut out)
+    g.bits.align(mut out)
     out.push_u32_le(g.crc)
     out.push_u32_le(g.size)
     g.reset()
+}
+
+/// Turns the input up to about `limit` into tokens, and full blocks of them into output.
+fn Gzip.compress(mut g: Gzip, limit: u64, mut out: std.bytes.Bytes) {
+    while g.at < limit {
+        g.count = tokenize(
+            g.win, g.fill, limit, mut g.at, mut g.hashed, mut g.head, mut g.prev, mut g.tokens, g.count,
+            mut g.lit_freq, mut g.dist_freq,
+        )
+        if g.count + 2 > MAX_TOKENS { g.end_block(false, mut out) }
+    }
+}
+
+fn Gzip.end_block(mut g: Gzip, last: bool, mut out: std.bytes.Bytes) {
+    let input: Option<[u8]> = if g.raw { .Some(g.win[g.block..g.at]) } else { .None }
+    write_block(mut g.huff, mut g.bits, g.tokens[0..g.count], mut g.lit_freq, mut g.dist_freq, input, last, mut out)
+    g.clear_block()
+    g.block = g.at
+    g.raw = true
+}
+
+@inline(always)
+@overflow(wrap)
+fn hash4(w: [u8], at: u64) -> u64 { ((std.bytes.load_u32_le(w, at).to_u64() * 0x9e37_79b1) & 0xffff_ffff) >> (32 - HASH_BITS) }
+
+/// Enters the string at `at` in the chains, and gives the last one before it with its hash.
+@inline(always)
+@overflow(wrap)
+fn enter(w: [u8], at: u64, mut head: [u16], mut prev: [u16]) -> u64 {
+    let h = hash4(w, at)
+    let before = head[h]
+    prev[at & (WINDOW - 1)] = before
+    head[h] = at.to_u16()
+    before.to_u64()
+}
+
+/// How many bytes at `a` and `b`, at most `max`, are the same. `a < b`, and eight bytes past
+/// `b + max` can be read.
+@inline(always)
+@overflow(wrap)
+fn common(w: [u8], a: u64, b: u64, max: u64) -> u64 {
+    let n: u64 = 0
+    while n < max {
+        let x = std.bytes.load_u64_le(w, a + n) ^ std.bytes.load_u64_le(w, b + n)
+        if x != 0 { return std.num.min(n + (x.trailing_zeros() >> 3), max) }
+        n += 8
+    }
+    max
+}
+
+/// The longest match for the string at `at` among the chain that starts at `from`, longer than
+/// `best`: its length and distance, or `(best, 0)`.
+@overflow(wrap)
+fn longest(w: [u8], end: u64, at: u64, from: u64, prev: [u16], best: u64, tries: u64) -> (u64, u64) {
+    let max = std.num.min(MAX_MATCH, end - at)
+    if best >= max { return (best, 0) }
+    let nice = std.num.min(NICE_MATCH, max)
+    let lowest = if at >= WINDOW { at - WINDOW + 1 } else { 0 }
+    let len = best
+    let dist: u64 = 0
+    let c = from
+    let left = tries
+    let first = std.bytes.load_u32_le(w, at)
+    // A longer match has the same four bytes that end one past the best.
+    let tail_at = if len >= MIN_MATCH { len - 3 } else { 0 }
+    let tail = std.bytes.load_u32_le(w, at + tail_at)
+    while c > lowest && left > 0 {
+        if std.bytes.load_u32_le(w, c + tail_at) == tail && std.bytes.load_u32_le(w, c) == first {
+            let n = common(w, c, at, max)
+            if n > len {
+                len = n
+                dist = at - c
+                if n >= nice { break }
+                tail_at = n - 3
+                tail = std.bytes.load_u32_le(w, at + tail_at)
+            }
+        }
+        c = prev[c & (WINDOW - 1)].to_u64()
+        left -= 1
+    }
+    (len, dist)
+}
+
+/// Tokens for the input from `at` to about `limit`, until the buffer of tokens is full; gives how
+/// many there are. `end` is where the input ends.
+@overflow(wrap)
+fn tokenize(
+    w: [u8], end: u64, limit: u64, mut at: u64, mut hashed: u64, mut head: [u16], mut prev: [u16],
+    mut tokens: [u32], have: u64, mut lit_freq: [u32], mut dist_freq: [u32],
+) -> u64 {
+    let count = have
+    let p = at
+    // Strings may be entered up to here: their four bytes are known.
+    let whole = if end >= MIN_MATCH { end - MIN_MATCH + 1 } else { 0 }
+    // The strings that ended past the input of the last call.
+    let q = hashed
+    while q < p && q < whole {
+        let _ = enter(w, q, mut head, mut prev)
+        q += 1
+    }
+    let len: u64 = 0
+    let dist: u64 = 0
+    let searched = false
+    while p < limit && count + 2 <= MAX_TOKENS {
+        if !searched {
+            len = 0
+            if p < whole {
+                let from = enter(w, p, mut head, mut prev)
+                q = p + 1
+                if from != 0 {
+                    let (n, back) = longest(w, end, p, from, prev, MIN_MATCH - 1, CHAIN)
+                    len = n
+                    dist = back
+                }
+            }
+        }
+        searched = false
+        if len < MIN_MATCH || dist == 0 {
+            let b = w[p].to_u64()
+            tokens[count] = b.to_u32()
+            lit_freq[b] += 1
+            count += 1
+            p += 1
+            continue
+        }
+        // A longer match one byte further is worth a literal.
+        if len < LAZY_MATCH && p + 1 < limit && p + 1 < whole {
+            let from = enter(w, p + 1, mut head, mut prev)
+            q = p + 2
+            let tries = if len >= GOOD_MATCH { GOOD_CHAIN } else { CHAIN }
+            let (longer, back) = if from != 0 { longest(w, end, p + 1, from, prev, len, tries) } else { (len, 0u64) }
+            if back != 0 {
+                let b = w[p].to_u64()
+                tokens[count] = b.to_u32()
+                lit_freq[b] += 1
+                count += 1
+                p += 1
+                len = longer
+                dist = back
+                searched = true
+                continue
+            }
+        }
+        tokens[count] = ((dist << 8) | (len - 3)).to_u32()
+        count += 1
+        lit_freq[257 + LENGTH_CODE[len - 3].to_u64()] += 1
+        dist_freq[dist_code(dist)] += 1
+        p += len
+        let stop = std.num.min(p, whole)
+        while q < stop {
+            let _ = enter(w, q, mut head, mut prev)
+            q += 1
+        }
+    }
+    at = p
+    hashed = q
+    count
 }
