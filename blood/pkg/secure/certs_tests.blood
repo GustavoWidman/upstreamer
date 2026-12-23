@@ -1,0 +1,341 @@
+namespace secure
+
+/// A P-256 key that is the key of no certificate here.
+fn other_p256_key() -> str { "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgef5nLffMaX+Aji86\nw2k+OEiiaDMJT0LvkoePCGgv+WyhRANCAASVfE7iG9nMVJCb2daLSs2dqqmDkjoD\notMQG3KAwqrl4vVVb06/h8FPPUXfwB9oNxw9bfNwsSEnhrKYVKrvh86D\n-----END PRIVATE KEY-----\n" }
+
+/// A source whose files are not there.
+fn absent(move names: Vec<str>) -> Pair {
+    Pair { names, cert_path: "site.crt", key_path: "site.key", cert: .Err("No such file or directory"), key: .Err("No such file or directory") }
+}
+
+fn loaded(sources: Vec<Pair>, previous: Certs, seed: u8) -> (Certs, Vec<CertProblem>) {
+    Certs.load(sources, previous, fx_tickets(), fx_seed(seed), FX_NOW_MS)
+}
+
+fn nothing() -> Certs { Certs.new(fx_tickets()) }
+
+/// The DER of the first certificate in `pem`.
+fn der_of(pem: str) -> Vec<u8> {
+    let chain: Vec<Vec<u8>> = tls.cfg_chain_pem(pem) catch { _ => return [] }
+    chain[0].clone()
+}
+
+/// Whether the SNI name `sni` is answered with the certificate `der`.
+fn serves(c: Certs, sni: str, der: [u8]) -> bool {
+    let .Some(slot) = c.get(sni) else { return false }
+    std.bytes.eq(c.tls.identities[slot.identity.to_u64()].chain[0].view_of(), der)
+}
+
+fn leaf(c: Certs, sni: str) -> Vec<u8> {
+    let .Some(slot) = c.get(sni) else { return [] }
+    c.tls.identities[slot.identity.to_u64()].chain[0].clone()
+}
+
+fn origin_of(c: Certs, sni: str) -> Option<Origin> {
+    let slot: Slot = c.get(sni)?
+    .Some(slot.origin)
+}
+
+fn same_names(got: Vec<str>, want: Vec<str>) -> bool {
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() { if got[i] != want[i] { return false } }
+    true
+}
+
+test "SNI selects the exact name, then the wildcard one label up" {
+    let sources: Vec<Pair> = [
+        fx_pair(["example.test"], fx_p256_cert(), fx_p256_key()),
+        fx_pair(["*.example.test"], fx_p384_cert(), fx_p384_key()),
+        fx_pair(["api.example.test"], fx_ed25519_cert(), fx_ed25519_key()),
+    ]
+    let (store, problems) = loaded(sources, nothing(), 3)
+    assert problems.len() == 0
+    assert serves(store, "example.test", der_of(fx_p256_cert()).view_of())
+    assert serves(store, "api.example.test", der_of(fx_ed25519_cert()).view_of())
+    assert serves(store, "www.example.test", der_of(fx_p384_cert()).view_of())
+    assert serves(store, "www.example.test.", der_of(fx_p384_cert()).view_of())
+    // A wildcard covers one label only, and not the bare suffix of another wildcard.
+    assert store.get("a.b.example.test") is .None
+    assert store.get("test") is .None && store.get("") is .None && store.get(".") is .None
+    // The name of a handshake arrives in lowercase.
+    assert store.get("EXAMPLE.test") is .None
+    assert origin_of(store, "example.test") == .Some(Origin.Files)
+    assert store.configured("*.example.test") is .Some(_) && store.configured("www.example.test") is .None
+}
+
+test "the names of a source are read in lowercase and without a trailing dot" {
+    let sources: Vec<Pair> = [fx_pair(["Mixed.TEST.", "*.Wild.test"], fx_p256_cert(), fx_p256_key())]
+    let (store, problems) = loaded(sources, nothing(), 3)
+    let der = der_of(fx_p256_cert())
+    assert problems.len() == 0
+    assert serves(store, "mixed.test", der.view_of()) && serves(store, "x.wild.test", der.view_of())
+    // Both names share one identity.
+    assert store.tls.identities.len() == 1
+}
+
+test "the first source that lists a name answers it" {
+    let sources: Vec<Pair> = [
+        fx_pair(["a.test", "b.test"], fx_p256_cert(), fx_p256_key()),
+        fx_pair(["B.test", "c.test"], fx_p384_cert(), fx_p384_key()),
+        absent(["a.test", "c.test", "d.test"]),
+    ]
+    let (store, problems) = loaded(sources, nothing(), 3)
+    assert serves(store, "a.test", der_of(fx_p256_cert()).view_of())
+    assert serves(store, "b.test", der_of(fx_p256_cert()).view_of())
+    assert serves(store, "c.test", der_of(fx_p384_cert()).view_of())
+    // The source without files stands in for the one name no other source has.
+    assert problems.len() == 1 && same_names(problems[0].self_signed, ["d.test"])
+    assert origin_of(store, "d.test") == .Some(Origin.SelfSigned)
+}
+
+test "every kind of key file is read" {
+    let sources: Vec<Pair> = [
+        fx_pair(["sec1.test"], fx_p256_cert(), fx_p256_sec1_key()),
+        fx_pair(["rsa.test"], fx_rsa_cert(), fx_rsa_key()),
+        fx_pair(["pkcs1.test"], fx_rsa_cert(), fx_rsa_pkcs1_key()),
+        fx_pair(["ed.test"], fx_ed25519_cert(), fx_ed25519_key()),
+        fx_pair(["p384.test"], fx_p384_cert(), fx_p384_key()),
+    ]
+    let (store, problems) = loaded(sources, nothing(), 3)
+    assert problems.len() == 0 && store.tls.identities.len() == 5
+    // A chain of several certificates is kept whole, the leaf first.
+    let chained = std.bytes.Bytes.new()
+    chained.push_bytes(fx_p256_cert())
+    chained.push_bytes(fx_ca())
+    let both: Vec<Pair> = [Pair { names: ["chain.test"], cert_path: "c", key_path: "k", cert: .Ok(chained.into_vec()), key: .Ok(std.slice.to_vec(fx_p256_key())) }]
+    let (with_chain, none) = loaded(both, nothing(), 3)
+    assert none.len() == 0 && with_chain.tls.identities[0].chain.len() == 2
+    assert serves(with_chain, "chain.test", der_of(fx_p256_cert()).view_of())
+}
+
+test "a missing pair serves a self-signed certificate for its name only" {
+    let sources: Vec<Pair> = [fx_pair(["real.test"], fx_p256_cert(), fx_p256_key()), absent(["new.test", "*.new.test"])]
+    let (store, problems) = loaded(sources, nothing(), 3)
+    assert problems.len() == 1 && problems[0].source == 1
+    assert same_names(problems[0].self_signed, ["new.test", "*.new.test"]) && problems[0].kept_previous.len() == 0
+    assert problems[0].message == "site.crt: No such file or directory"
+    assert serves(store, "real.test", der_of(fx_p256_cert()).view_of())
+    assert origin_of(store, "new.test") == .Some(Origin.SelfSigned) && origin_of(store, "x.new.test") == .Some(Origin.SelfSigned)
+    // Each name has a certificate of its own.
+    let apex = leaf(store, "new.test")
+    let wild = leaf(store, "x.new.test")
+    assert !std.bytes.eq(apex.view_of(), wild.view_of())
+
+    // A client that trusts exactly that certificate accepts it for exactly its name.
+    for case in [("new.test", true), ("x.new.test", false)] {
+        let roots = tls.TrustStore.new()
+        let added: bool = try { roots.insert_der(apex.view_of())?; true } catch { _ => false }
+        assert added
+        let l = Link.new()
+        let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name(case.0), "", .None)
+        let s = Session.server(fx_seed(2), FX_NOW_MS)
+        l.run(mut c, mut s, store, verifying(move roots), 0)
+        assert c.is_ready() == case.1
+        if !case.1 { assert l.end_client == .Some(refused(tls13.UNKNOWN_CA)) }
+    }
+    let roots = tls.TrustStore.new()
+    let added: bool = try { roots.insert_der(wild.view_of())?; true } catch { _ => false }
+    assert added
+    let l = Link.new()
+    let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("x.new.test"), "", .None)
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    l.run(mut c, mut s, store, verifying(move roots), 0)
+    assert l.is_clean() && c.is_ready()
+}
+
+test "a self-signed certificate is refused by a client that verifies, and taken by one that does not" {
+    let sources: Vec<Pair> = [absent(["adguard.lan"])]
+    let (store, _) = loaded(sources, nothing(), 3)
+    let l = Link.new()
+    let c = Session.client(fx_seed(1), FX_NOW_MS, fx_name("adguard.lan"), "", .None)
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    l.run(mut c, mut s, store, fx_trust(), 0)
+    assert l.end_client == .Some(refused(tls13.UNKNOWN_CA)) && !c.is_ready()
+    let m = Link.new()
+    let d = Session.client(fx_seed(1), FX_NOW_MS, fx_name("adguard.lan"), "", .None)
+    let t = Session.server(fx_seed(2), FX_NOW_MS)
+    m.run(mut d, mut t, store, unverified(), 0)
+    assert m.is_clean() && d.is_ready() && t.is_ready()
+}
+
+/// How a client at `now_ms` that trusts `der` ends against a server that presents it.
+fn judged(store: Certs, der: [u8], now_ms: u64) -> Option<Closed> {
+    let roots = tls.TrustStore.new()
+    let _ = try { roots.insert_der(der)?; true } catch { _ => false }
+    let l = Link.new()
+    let c = Session.client(fx_seed(1), now_ms, fx_name("late.test"), "", .None)
+    let s = Session.server(fx_seed(2), FX_NOW_MS)
+    l.run(mut c, mut s, store, verifying(move roots), 0)
+    l.end_client
+}
+
+test "a self-signed certificate is valid from the start of its day for a year" {
+    let day: u64 = 86_400_000
+    let noon: u64 = FX_NOW_MS - FX_NOW_MS % day + day / 2
+    let sources: Vec<Pair> = [absent(["late.test"])]
+    let (store, _) = Certs.load(sources, nothing(), fx_tickets(), fx_seed(3), noon)
+    let der = leaf(store, "late.test")
+    assert judged(store, der.view_of(), noon) is .None
+    assert judged(store, der.view_of(), noon - day / 2) is .None
+    assert judged(store, der.view_of(), noon - day / 2 - 1000) == .Some(refused(tls13.CERTIFICATE_EXPIRED))
+    assert judged(store, der.view_of(), noon + 360 * day) is .None
+    assert judged(store, der.view_of(), noon + 367 * day) == .Some(refused(tls13.CERTIFICATE_EXPIRED))
+}
+
+test "the date of a day count" {
+    assert civil(0) == (1970, 1, 1)
+    assert civil(59) == (1970, 3, 1)
+    assert civil(11_016) == (2000, 2, 29)
+    assert civil(11_017) == (2000, 3, 1)
+    assert civil(19_782) == (2024, 2, 29)
+    assert civil(20_088) == (2024, 12, 31)
+    assert civil(20_089) == (2025, 1, 1)
+    assert civil(47_540) == (2100, 2, 28)
+    assert civil(47_541) == (2100, 3, 1)
+}
+
+test "a self-signed certificate comes from its seed and its name" {
+    let a: Vec<u8> = try { self_signed("one.test", fx_seed(1), FX_NOW_MS)?.chain[0].clone() } catch { _ => [] }
+    let again: Vec<u8> = try { self_signed("one.test", fx_seed(1), FX_NOW_MS)?.chain[0].clone() } catch { _ => [] }
+    let other_name: Vec<u8> = try { self_signed("two.test", fx_seed(1), FX_NOW_MS)?.chain[0].clone() } catch { _ => [] }
+    let other_seed: Vec<u8> = try { self_signed("one.test", fx_seed(2), FX_NOW_MS)?.chain[0].clone() } catch { _ => [] }
+    assert a.len() > 200 && std.bytes.eq(a.view_of(), again.view_of())
+    assert !std.bytes.eq(a.view_of(), other_name.view_of()) && !std.bytes.eq(a.view_of(), other_seed.view_of())
+    // The longest name still gives a certificate.
+    let long = std.bytes.Bytes.new()
+    for i in 0..253 { long.push_byte(if i % 60 == 59 { '.' } else { 'a' }) }
+    let made: u64 = try { self_signed(long.view_of(), fx_seed(1), FX_NOW_MS)?.chain[0].len() } catch { _ => 0 }
+    assert made > 253 * 3
+}
+
+test "no self-signed certificate for what is not a DNS name" {
+    for bad in ["", "a b.test", "a/b", "caf\u{e9}.test", "a\0.test", "a:443"] {
+        let refused_it: bool = try { let _ = self_signed(bad, fx_seed(1), FX_NOW_MS)?; false } catch { _ => true }
+        assert refused_it
+    }
+    let sources: Vec<Pair> = [absent(["good.test", "not a name"])]
+    let (store, problems) = loaded(sources, nothing(), 3)
+    assert same_names(problems[0].self_signed, ["good.test"])
+    assert problems[0].message == "site.crt: No such file or directory; no self-signed certificate for not a name: not a DNS name"
+    assert store.configured("not a name") is .None && store.tls.identities.len() == 1
+}
+
+test "a pair that appears is served after a reload" {
+    let missing: Vec<Pair> = [absent(["late.test"])]
+    let (first, _) = loaded(missing, nothing(), 3)
+    // Another seed: a stand-in made anew would differ.
+    let (second, problems) = loaded(missing, first, 4)
+    assert same_names(problems[0].self_signed, ["late.test"]) && problems[0].kept_previous.len() == 0
+    assert std.bytes.eq(leaf(first, "late.test").view_of(), leaf(second, "late.test").view_of())
+    assert origin_of(second, "late.test") == .Some(Origin.SelfSigned)
+
+    let issued: Vec<Pair> = [fx_pair(["late.test"], fx_p256_cert(), fx_p256_key())]
+    let (third, none) = loaded(issued, second, 5)
+    assert none.len() == 0 && origin_of(third, "late.test") == .Some(Origin.Files)
+    assert serves(third, "late.test", der_of(fx_p256_cert()).view_of())
+}
+
+/// A good pair, then a load in which `cert` and `key` are what its files hold.
+fn reload_keeps_previous(move cert: Result<Vec<u8>, str>, move key: Result<Vec<u8>, str>, message: str) -> bool {
+    let good: Vec<Pair> = [fx_pair(["kept.test", "*.kept.test"], fx_p256_cert(), fx_p256_key())]
+    let (before, _) = loaded(good, nothing(), 3)
+    let broken: Vec<Pair> = [Pair { names: ["kept.test", "*.kept.test"], cert_path: "site.crt", key_path: "site.key", cert, key }]
+    let (after, problems) = loaded(broken, before, 4)
+    let der = der_of(fx_p256_cert())
+    problems.len() == 1 && problems[0].message == message && problems[0].self_signed.len() == 0 && same_names(problems[0].kept_previous, ["kept.test", "*.kept.test"]) && origin_of(after, "kept.test") == .Some(Origin.Files) && serves(after, "kept.test", der.view_of()) && serves(after, "a.kept.test", der.view_of()) && after.tls.identities.len() == 1
+}
+
+fn held(text: str) -> Result<Vec<u8>, str> { .Ok(std.slice.to_vec(text)) }
+
+test "a pair that stops being usable keeps the certificate of the load before" {
+    assert reload_keeps_previous(held("-----BEGIN CERTIFICATE-----\nnot base64!\n-----END CERTIFICATE-----\n"), held(fx_p256_key()), "site.crt: not valid PEM")
+    assert reload_keeps_previous(held(""), held(fx_p256_key()), "site.crt: no certificate in PEM")
+    assert reload_keeps_previous(held(fx_p256_cert()), held(other_p256_key()), "site.crt with site.key: the private key is not the certificate's")
+    assert reload_keeps_previous(held(fx_p256_cert()), held(fx_ed25519_key()), "site.crt with site.key: the private key is not the certificate's")
+    assert reload_keeps_previous(held(fx_p256_cert()), held(fx_p256_cert()), "site.key: not valid PEM")
+    assert reload_keeps_previous(held(fx_p256_cert()), .Err("Permission denied"), "site.key: Permission denied")
+    assert reload_keeps_previous(.Err("Is a directory"), held(fx_p256_key()), "site.crt: Is a directory")
+}
+
+test "a key that is not the certificate's, with no load before, is self-signed" {
+    let sources: Vec<Pair> = [fx_pair(["fresh.test"], fx_p256_cert(), other_p256_key())]
+    let (store, problems) = loaded(sources, nothing(), 3)
+    assert same_names(problems[0].self_signed, ["fresh.test"])
+    assert origin_of(store, "fresh.test") == .Some(Origin.SelfSigned)
+    assert !serves(store, "fresh.test", der_of(fx_p256_cert()).view_of())
+}
+
+test "the ticket keys of a store are replaced without its certificates" {
+    let sources: Vec<Pair> = [fx_pair(["example.test"], fx_p256_cert(), fx_p256_key())]
+    let (store, _) = loaded(sources, nothing(), 3)
+    let l = Link.new()
+    let (c, s) = connected(mut l, store, "example.test", .None, 0)
+    s.seal("x", mut l.to_client)
+    l.run(mut c, mut s, store, fx_trust(), 0)
+    let first = c.take_ticket()
+    let again = first.clone()
+    // The same keys one rotation on still open the ticket; keys of another start do not.
+    store.set_tickets(fx_tickets().rotated([5, 6, 7, 8], fx_seed(7)))
+    let m = Link.new()
+    let (d, _) = connected(mut m, store, "example.test", move first, 0)
+    assert d.is_ready() && d.resumed()
+    store.set_tickets(tls13.TicketKeys.new([9, 9, 9, 9], fx_seed(6), 43200))
+    let n = Link.new()
+    let (e, _) = connected(mut n, store, "example.test", move again, 0)
+    assert e.is_ready() && !e.resumed()
+}
+
+test "a wiped store signs nothing" {
+    let store = fx_certs()
+    store.wipe()
+    let l = Link.new()
+    let (c, s) = connected(mut l, store, "example.test", .None, 0)
+    assert !c.is_ready() && !s.is_ready()
+}
+
+test "the name an origin is verified by" {
+    assert origin_name(.Some("Example.Test"), [10, 0, 0, 1]) == .Some(fx_name("example.test"))
+    assert origin_name(.Some("192.0.2.7"), [10, 0, 0, 1]) == .Some(tls.ServerName.Ip4 { addr: 0xc0000207 })
+    assert origin_name(.None, [10, 0, 0, 1]) == .Some(tls.ServerName.Ip4 { addr: 0x0a000001 })
+    let six: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+    assert origin_name(.None, six) == .Some(tls.ServerName.Ip6 { hi: 0x20010db800000000, lo: 1 })
+    assert origin_name(.Some("not a name"), [10, 0, 0, 1]) is .None
+    assert origin_name(.Some(""), [10, 0, 0, 1]) is .None
+    assert origin_name(.None, [1, 2, 3]) is .None && origin_name(.None, "") is .None
+}
+
+test "roots come from a PEM bundle, and a bundle without certificates gives none" {
+    let bundle = std.bytes.Bytes.new()
+    bundle.push_bytes("# a comment\n")
+    bundle.push_bytes(fx_ca())
+    bundle.push_bytes(fx_p256_key())
+    assert roots(bundle.view_of()).len() == 1
+    assert roots("").len() == 0 && roots("no certificate here\n").len() == 0
+    assert roots("-----BEGIN CERTIFICATE-----\nnot base64!\n-----END CERTIFICATE-----\n").len() == 0
+    assert ROOTS_ENV[0] == "SSL_CERT_FILE" && ROOTS_ENV[1] == "NIX_SSL_CERT_FILE"
+    assert verifying(roots(fx_ca())).verify && !unverified().verify && unverified().roots.len() == 0
+}
+
+fn holds(hay: [u8], needle: [u8]) -> bool {
+    if needle.len > hay.len { return false }
+    for at in 0..hay.len - needle.len + 1 {
+        if std.bytes.eq(hay[at..at + needle.len], needle) { return true }
+    }
+    false
+}
+
+test "the hello to an origin without a name carries no name" {
+    let named = Session.client(fx_seed(1), FX_NOW_MS, fx_name("example.test"), "", .None)
+    let .Some(ip) = origin_name(.None, [127, 0, 0, 1]) else { assert false; return }
+    let bare = Session.client(fx_seed(1), FX_NOW_MS, move ip, "", .None)
+    let rx = std.bytes.Bytes.new()
+    let plain = std.bytes.Bytes.new()
+    let with_name = std.bytes.Bytes.new()
+    let without = std.bytes.Bytes.new()
+    let _ = try { named.feed_client(mut rx, mut plain, mut with_name, fx_trust())?; true } catch { _ => false }
+    let ok: bool = try { bare.feed_client(mut rx, mut plain, mut without, fx_trust())?; true } catch { _ => false }
+    // An address is no server_name (RFC 6066 §3): the extension is left out, 4 bytes of
+    // extension, 5 of list and entry, and the name.
+    assert ok && holds(with_name.view_of(), "example.test") && !holds(without.view_of(), "127.0.0.1")
+    assert with_name.len() - without.len() == 9 + 12
+}
