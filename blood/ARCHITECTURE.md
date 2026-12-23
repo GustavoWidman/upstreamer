@@ -585,7 +585,13 @@ output buffer for HTTP/1.1, flow control windows for HTTP/2 and HTTP/3), and a s
 room again puts its job on the ready queue. No body is ever held whole.
 
 Timers are one wheel of connection and job deadlines, checked once per turn of the loop. The
-clock is read once per turn.
+clock is read once per turn, but for the times of an observed request, which often begins and ends
+in one turn: observe.blood reads the clock for each.
+
+What only a driver knows it tells the accounting: `obs_handshake(r, listener, ok)` once for every TLS
+handshake over TCP, `obs_hint_dropped(g, j)` for a 103 that a step with `earlyHints` did not pass on,
+and `Rt.closed` gets the listener of every connection that ends. `j.sent` counts body bytes as
+HTTP/1.1 frames them on the wire, and as DATA payload in HTTP/2 and HTTP/3.
 
 A generation is owned by its core and counted by the jobs that use it. A job finishes under the
 generation it started with; the next request of a connection takes the current one.
