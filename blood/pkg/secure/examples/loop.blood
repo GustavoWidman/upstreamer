@@ -5,7 +5,7 @@
 /// after another on a connection: `/bytes/N` with N bytes, byte `i` being `i % 251`; `/count`
 /// with the length and the SHA-256 of the request body; any other path with `hello`. It closes
 /// after a request that says `Connection: close` or HTTP/1.0. Each connection leaves a line on
-/// standard error.
+/// standard error. A name whose files cannot be used is answered with a self-signed certificate.
 ///
 /// `secure_loop client PORT NAME TRUST WHAT TIMES` connects TIMES times, each connection
 /// resuming the one before. TRUST is `skip` or the path of the roots as PEM. WHAT is `get:PATH`,
@@ -162,23 +162,29 @@ fn serve_one(fd: std.os.Fd, ctx: tls13.Context) needs { std.sys.Net, std.sys.Std
     s.wipe()
 }
 
+fn read(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    try { .Ok(std.sys.Fs.read(path)?) } catch { _ => .Err("cannot be read") }
+}
+
 fn server(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Fs } {
     let port: u64 = number(args[1])
     let key: [u8; 32] = seed()
-    let ctx = tls13.Context.new(tls13.TicketKeys.new([key[0], key[1], key[2], key[3]], seed(), 43200))
+    let sources: Vec<secure.Pair> = []
     let at: u64 = 2
     while at + 2 < args.len() {
-        let cert: Vec<u8> = std.sys.Fs.read(args[at + 1]) catch { _ => [] }
-        let secret: Vec<u8> = std.sys.Fs.read(args[at + 2]) catch { _ => [] }
-        let identity: tls13.Identity = tls13.Identity.from_pem(cert.view_of(), secret.view_of()) catch {
-            _ => {
-                std.sys.Stdio.eprintln("server: ${args[at + 1]} and ${args[at + 2]} are not a usable pair")
-                return 2
-            }
-        }
-        let index: u32 = ctx.push(move identity)
-        ctx.name(args[at], index)
+        sources.push(secure.Pair {
+            names: [args[at].clone()],
+            cert_path: args[at + 1].clone(),
+            key_path: args[at + 2].clone(),
+            cert: read(args[at + 1]),
+            key: read(args[at + 2]),
+        })
         at = at + 3
+    }
+    let tickets = tls13.TicketKeys.new([key[0], key[1], key[2], key[3]], seed(), 43200)
+    let (certs, problems) = secure.Certs.load(sources, secure.Certs.new(tickets.clone()), move tickets, seed(), now_ms())
+    for problem in problems {
+        std.sys.Stdio.eprintln("server: ${problem.message}; self-signed for ${problem.self_signed.len()} names")
     }
     let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions { backlog: 64 }) catch {
         _ => {
@@ -189,7 +195,7 @@ fn server(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Rand
     std.sys.Stdio.eprintln("server: listening on $port")
     while true {
         let fd: std.os.Fd = std.sys.Net.accept(listener) catch { _ => break }
-        serve_one(fd, ctx)
+        serve_one(fd, certs.tls)
         std.sys.Net.close_quiet(move fd)
     }
     std.sys.Net.close_quiet(move listener)

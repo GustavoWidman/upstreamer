@@ -1,0 +1,37 @@
+/// What a client session to an `https://` origin is given: the roots it trusts and the name it
+/// verifies.
+namespace secure
+
+/// The environment variables that name the system's root certificates as a PEM bundle, in the
+/// order they are tried.
+pub const ROOTS_ENV: [str; 2] = ["SSL_CERT_FILE", "NIX_SSL_CERT_FILE"]
+
+/// Where the bundle is looked for after them. The first file that holds a certificate is the
+/// one used.
+pub const ROOTS_FILES: [str; 2] = ["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"]
+
+/// The roots of the PEM bundle `pem`, without the certificates that do not parse. A bundle
+/// that holds none gives no root: try the next file.
+pub fn roots(pem: [u8]) -> tls.TrustStore {
+    tls.TrustStore.from_pem(pem) catch { _ => tls.TrustStore.new() }
+}
+
+/// Trust for origins that are verified: the chain must lead to one of `roots` and name the
+/// origin. With no root, every origin is refused.
+pub fn verifying(move roots: tls.TrustStore) -> tls13.Trust { tls13.Trust { roots, verify: true } }
+
+/// Trust for origins with `tlsSkipVerify`: any certificate is accepted, but the handshake must
+/// still be signed by the key in it.
+pub fn unverified() -> tls13.Trust { tls13.Trust { roots: tls.TrustStore.new(), verify: false } }
+
+/// The name an origin's certificate is verified by: `server_name` when the origin has one (a
+/// DNS name or an address), else the address that was dialed, `ip` being its 4 or 16 bytes.
+/// `None` for a name that is neither.
+pub fn origin_name(server_name: Option<str>, ip: [u8]) -> Option<tls.ServerName> {
+    if server_name is .Some(name) {
+        return try { .Some(tls.ServerName.parse(name)?) } catch { _ => .None }
+    }
+    if ip.len == 4 { return .Some(tls.ServerName.Ip4 { addr: std.bytes.load_u32_be(ip, 0) }) }
+    if ip.len == 16 { return .Some(tls.ServerName.Ip6 { hi: std.bytes.load_u64_be(ip, 0), lo: std.bytes.load_u64_be(ip, 8) }) }
+    .None
+}

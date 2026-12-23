@@ -60,7 +60,8 @@ SUITES='TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA2
 # The server of secure_loop against openssl s_client and curl.
 
 "$BIN" server "$PORT" example.test p256.pem p256.key p384.wild.test p384.pem p384.key \
-    ed.wild.test ed25519.pem ed25519.key '*.wild.test' rsa.pem rsa.key 2>server.log &
+    ed.wild.test ed25519.pem ed25519.key '*.wild.test' rsa.pem rsa.key \
+    self.test none.pem none.key '*.self.test' p256.pem rsa.key 2>server.log &
 SERVER=$!
 trap 'kill $SERVER 2>/dev/null' EXIT
 sleep 0.5
@@ -91,6 +92,12 @@ has 'server: ECDSA P-256 certificate' "$(sc -servername example.test -verify_hos
 has 'server: ECDSA P-384 certificate' "$(sc -servername p384.wild.test -verify_hostname p384.wild.test)" 'Verify return code: 0 (ok)' 'Peer signature type: ecdsa_secp384r1_sha384' '^hello'
 has 'server: Ed25519 certificate' "$(sc -servername ed.wild.test -verify_hostname ed.wild.test)" 'Verify return code: 0 (ok)' 'Peer signature type: ed25519' '^hello'
 has 'server: RSA certificate by wildcard' "$(sc -servername any.wild.test -verify_hostname any.wild.test)" 'Verify return code: 0 (ok)' 'Peer signature type: rsa_pss_rsae_sha256' '^hello'
+for name in self.test under.self.test; do
+    openssl s_client -connect "127.0.0.1:$PORT" -servername $name </dev/null 2>/dev/null | openssl x509 >own.pem 2>/dev/null
+    out=$(sc -servername $name -CAfile own.pem -verify_hostname $name)
+    has "server: a self-signed certificate for $name" "$out" 'Verify return code: 0 (ok)' '^hello'
+done
+has 'server: the self-signed certificate of a wildcard' "$(openssl x509 -in own.pem -noout -subject -ext subjectAltName -dates)" 'CN=\*.self.test' 'DNS:\*.self.test' 'notBefore=.* 00:00:00'
 has 'server: a name in capitals' "$(sc -servername EXAMPLE.test)" '^hello'
 
 for suite in $SUITES; do

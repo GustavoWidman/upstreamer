@@ -1,0 +1,196 @@
+/// The certificates of a server: one for every name of every source, from the source's files
+/// or, while no usable pair was ever loaded for a name, made in memory and signed by itself.
+namespace secure
+
+/// Where a name's certificate comes from.
+@derive(Eq, Show, Copy)
+pub enum Origin {
+    /// Read from the source's PEM files, at this load or an earlier one.
+    Files
+    /// Made in memory for this one name, because no usable pair for it was ever loaded. Kept
+    /// from load to load until the files appear, and never written to disk.
+    SelfSigned
+}
+
+/// One name's certificate: its index in `Certs.tls.identities`, and where it comes from.
+@derive(Eq, Show, Copy)
+pub struct Slot {
+    pub identity: u32
+    pub origin: Origin
+}
+
+/// One source with its two files as they were read: what each holds, or why it could not be
+/// read.
+pub struct Pair {
+    /// The names the source answers: DNS names, or `*.suffix` for one label under the suffix.
+    pub names: Vec<str>
+    pub cert_path: str
+    pub key_path: str
+    pub cert: Result<Vec<u8>, str>
+    pub key: Result<Vec<u8>, str>
+}
+
+/// A source whose pair could not be used at this load.
+pub struct CertProblem {
+    /// The index of the source.
+    pub source: u64
+    pub message: str
+    /// Names that still answer with the certificate an earlier load read from files.
+    pub kept_previous: Vec<str>
+    /// Names that answer with a self-signed certificate until a load reads the pair.
+    pub self_signed: Vec<str>
+}
+
+/// The certificates of one load. Built once and then only read; a reload builds another.
+pub struct Certs {
+    /// What a server handshake reads: pass it to `Session.feed`. Its ticket keys are replaced
+    /// with `set_tickets` when they rotate.
+    pub tls: tls13.Context
+    /// The origin of each identity of `tls`.
+    priv origins: Vec<Origin>
+}
+
+/// No certificate at all: every handshake is refused.
+pub fn Certs.new(move tickets: tls13.TicketKeys) -> Certs {
+    Certs { tls: tls13.Context.new(move tickets), origins: [] }
+}
+
+/// The certificate that answers the SNI name `name`, given in lowercase: the exact name first,
+/// then the wildcard one label up (`a.example.com` is answered by `*.example.com`).
+pub fn Certs.get(c: Certs, name: [u8]) -> Option<Slot> {
+    let end: u64 = if name.len > 0 && name[name.len - 1] == '.' { name.len - 1 } else { name.len }
+    let identity: u32 = c.tls.find(name[0..end])?
+    .Some(Slot { identity, origin: c.origins[identity.to_u64()] })
+}
+
+/// The certificate configured for `name` as a source writes it (`*.x` is the wildcard of `x`).
+pub fn Certs.configured(c: Certs, name: [u8]) -> Option<Slot> {
+    let identity: u32 = c.tls.configured(name)?
+    .Some(Slot { identity, origin: c.origins[identity.to_u64()] })
+}
+
+/// Replaces the ticket keys, on every core alike.
+pub fn Certs.set_tickets(mut c: Certs, move tickets: tls13.TicketKeys) { c.tls.tickets = tickets }
+
+/// Zeroes every private key and ticket key.
+pub fn Certs.wipe(mut c: Certs) { c.tls.wipe() }
+
+priv fn Certs.push(mut c: Certs, move identity: tls13.Identity, origin: Origin) -> u32 {
+    c.origins.push(origin)
+    c.tls.push(move identity)
+}
+
+/// `name` as a source means it: lowercase, without a trailing dot.
+priv fn shown(name: [u8]) -> str {
+    let end: u64 = if name.len > 0 && name[name.len - 1] == '.' { name.len - 1 } else { name.len }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        let b: u8 = name[i]
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 0x20 } else { b })
+    }
+    out.into_str_lossy()
+}
+
+priv fn config_fault(e: tls.ServerConfigError) -> str {
+    match e {
+        tls.ServerConfigError.EmptyChain => "no certificate in PEM"
+        tls.ServerConfigError.ChainTooLarge => "too many certificates"
+        tls.ServerConfigError.BadPem => "not valid PEM"
+        tls.ServerConfigError.EncryptedKey => "the private key is encrypted"
+        tls.ServerConfigError.UnsupportedKey => "a private key of a kind that is not supported"
+        tls.ServerConfigError.KeyMismatch => "the private key is not the certificate's"
+        _ => "not usable"
+    }
+}
+
+/// The identity of a source: its chain is not empty, its key parses and is the key of the
+/// leaf. Otherwise, what is wrong and with which file.
+priv fn read_pair(p: Pair) -> Result<tls13.Identity, str> {
+    let cert: [u8] = match p.cert {
+        .Ok(bytes) => bytes.view_of()
+        .Err(why) => return .Err("${p.cert_path}: $why")
+    }
+    let key: [u8] = match p.key {
+        .Ok(bytes) => bytes.view_of()
+        .Err(why) => return .Err("${p.key_path}: $why")
+    }
+    let chain: Option<tls.ServerConfigError> = try { let _ = tls.cfg_chain_pem(cert)?; .None } catch { e => .Some(e) }
+    if chain is .Some(e) { return .Err("${p.cert_path}: ${config_fault(e)}") }
+    let alone: Option<tls.ServerConfigError> = try {
+        let k: tls13.Key = tls13.Key.from_pem(key)?
+        k.wipe()
+        .None
+    } catch { e => .Some(e) }
+    if alone is .Some(e) { return .Err("${p.key_path}: ${config_fault(e)}") }
+    try { .Ok(tls13.Identity.from_pem(cert, key)?) } catch {
+        e => .Err("${p.cert_path} with ${p.key_path}: ${config_fault(e)}"),
+    }
+}
+
+/// The certificates of `sources`. For each source:
+/// - its pair parses, its chain is not empty and its key is the leaf's: every name gets it;
+/// - otherwise a `CertProblem`, and each name keeps the certificate `previous` had for it
+///   from files, else the self-signed one `previous` had, else gets a new self-signed one.
+///
+/// A name that more than one source lists is answered by the first of them. `previous` is the
+/// load before this one, `Certs.new` for none; `seed` is 32 fresh random bytes and `now_ms` the
+/// Unix time in milliseconds, for the self-signed certificates.
+pub fn Certs.load(sources: Vec<Pair>, previous: Certs, move tickets: tls13.TicketKeys, seed: [u8; 32], now_ms: u64) -> (Certs, Vec<CertProblem>) {
+    let store: Certs = Certs.new(move tickets)
+    let problems: Vec<CertProblem> = []
+    for index in 0..sources.len() {
+        match read_pair(sources[index]) {
+            .Ok(identity) => {
+                let at: Option<u32> = .None
+                for name in sources[index].names {
+                    if store.tls.configured(name) is .Some(_) { continue }
+                    let identity_at: u32 = match at {
+                        .Some(i) => i
+                        .None => store.push(identity.clone(), Origin.Files)
+                    }
+                    at = .Some(identity_at)
+                    store.tls.name(name, identity_at)
+                }
+                identity.key.wipe()
+            }
+            .Err(message) => {
+                let problem = CertProblem { source: index, message, kept_previous: [], self_signed: [] }
+                // The identities of `previous` already copied for this source, with their new index.
+                let copied: Vec<(u32, u32)> = []
+                for name in sources[index].names {
+                    if store.tls.configured(name) is .Some(_) { continue }
+                    let text: str = shown(name)
+                    match previous.configured(name) {
+                        .Some(slot) => {
+                            let at: Option<u32> = .None
+                            for pair in copied { if pair.0 == slot.identity { at = .Some(pair.1) } }
+                            let identity_at: u32 = match at {
+                                .Some(i) => i
+                                .None => {
+                                    let i: u32 = store.push(previous.tls.identities[slot.identity.to_u64()].clone(), slot.origin)
+                                    copied.push((slot.identity, i))
+                                    i
+                                }
+                            }
+                            store.tls.name(name, identity_at)
+                            if slot.origin == Origin.Files { problem.kept_previous.push(text) } else { problem.self_signed.push(text) }
+                        }
+                        .None => {
+                            let made: Option<tls13.Identity> = try { .Some(self_signed(text, seed, now_ms)?) } catch { _ => .None }
+                            match made {
+                                .Some(identity) => {
+                                    let identity_at: u32 = store.push(move identity, Origin.SelfSigned)
+                                    store.tls.name(name, identity_at)
+                                    problem.self_signed.push(text)
+                                }
+                                .None => problem.message.push("; no self-signed certificate for $text: not a DNS name")
+                            }
+                        }
+                    }
+                }
+                problems.push(move problem)
+            }
+        }
+    }
+    (store, problems)
+}
