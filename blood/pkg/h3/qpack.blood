@@ -1,0 +1,272 @@
+/// QPACK (RFC 9204) with the static table alone: field sections written and decoded, and the
+/// peer's encoder and decoder streams held to that.
+///
+/// A section written here refers to the static table and carries every other name and value as a
+/// literal, never to the dynamic table: it is whole in its HEADERS frame, the client decodes it
+/// without waiting on the encoder stream, and one stream cannot block another (section 2.1.2).
+/// Literals take the Huffman code of HPACK (section 4.1.2) where that is shorter. The client's
+/// sections are held to the same: its table has capacity 0.
+namespace h3
+
+/// What a field costs against SETTINGS_MAX_FIELD_SECTION_SIZE beyond its name and value (RFC
+/// 9114 section 4.2.2).
+const FIELD_OVERHEAD: u64 = 32
+
+/// Indexed field line, static table (section 4.5.2): `1`, `T` = 1, a 6-bit index.
+const INDEXED: u8 = 0b1100_0000
+/// Literal field line with name reference, static table (section 4.5.4): `01`, `N` = 0, `T` = 1,
+/// a 4-bit index, then the value.
+const NAME_REFERENCE: u8 = 0b0101_0000
+/// Literal field line with literal name (section 4.5.6): `001`, `N` = 0, then the name with a
+/// 3-bit length and the value.
+const LITERAL_NAME: u8 = 0b0010_0000
+
+/// Starts a response's field section with its status. Like `put_field`, it answers what it adds
+/// to the section's size as SETTINGS_MAX_FIELD_SECTION_SIZE counts it.
+fn put_status(mut out: std.bytes.Bytes, status: u16) -> u64 {
+    // Required Insert Count 0 and Base 0 (section 4.5.1): no dynamic table entry is used.
+    out.push_byte(0)
+    out.push_byte(0)
+    let size = 7 + 3 + FIELD_OVERHEAD
+    let index: u64 = match status {
+        103 => 24,
+        200 => 25,
+        304 => 26,
+        404 => 27,
+        503 => 28,
+        100 => 63,
+        204 => 64,
+        206 => 65,
+        302 => 66,
+        400 => 67,
+        403 => 68,
+        421 => 69,
+        425 => 70,
+        500 => 71,
+        _ => {
+            let digits: [u8; 3] = [
+                '0' + (status / 100 % 10).to_u8(), '0' + (status / 10 % 10).to_u8(),
+                '0' + (status % 10).to_u8(),
+            ]
+            put_integer(mut out, 4, NAME_REFERENCE, STATUS)
+            put_string(mut out, 7, 0, digits)
+            return size
+        }
+    }
+    put_integer(mut out, 6, INDEXED, index)
+    size
+}
+
+/// Appends a field and answers its size. A field that may not be sent is left out: a name that is
+/// not a lowercase token (RFC 9114 section 4.2) or a value with a control byte but a tab.
+fn put_field(mut out: std.bytes.Bytes, name: [u8], value: [u8]) -> u64 {
+    if !pseudo.is_clean(.H3, value) { return 0 }
+    let size = name.len() + value.len() + FIELD_OVERHEAD
+    let .Some(first) = static_name(name) else {
+        // The names of the static table are lowercase tokens; only another one is judged.
+        if !pseudo.is_name(name) { return 0 }
+        put_string(mut out, 3, LITERAL_NAME, name)
+        put_string(mut out, 7, 0, value)
+        return size
+    }
+    let at = first
+    while !std.bytes.eq(STATIC_VALUES[at], value) {
+        let next = STATIC_NEXT[at]
+        if next == NO_ENTRY {
+            put_integer(mut out, 4, NAME_REFERENCE, first)
+            put_string(mut out, 7, 0, value)
+            return size
+        }
+        at = next.to_u64()
+    }
+    put_integer(mut out, 6, INDEXED, at)
+    size
+}
+
+/// Appends a prefixed integer (RFC 7541 section 5.1) under `flags`.
+priv fn put_integer(mut out: std.bytes.Bytes, prefix: u32, flags: u8, value: u64) {
+    let mask = (1u64 << prefix) - 1
+    if value < mask { return out.push_byte(flags | value.to_u8()) }
+    out.push_byte(flags | mask.to_u8())
+    let rest = value - mask
+    while rest >= 0x80 {
+        out.push_byte((rest & 0x7f).to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    out.push_byte(rest.to_u8())
+}
+
+/// Appends a string literal (section 4.1.2) under `flags`: the `H` bit above a length of `prefix`
+/// bits, then the string, in the Huffman code when that is shorter.
+fn put_string(mut out: std.bytes.Bytes, prefix: u32, flags: u8, plain: [u8]) {
+    let coded_flags = flags | (1u64 << prefix).to_u8()
+    if plain.len() < (1u64 << prefix) - 1 {
+        // Either form has a one-byte length if it is the one chosen, so the length is filled in
+        // after encoding and the input is read once.
+        let start = out.len()
+        out.push_byte(coded_flags)
+        huffman.encode(plain, mut out)
+        let coded = out.len() - start - 1
+        if coded < plain.len() { return out.set(start, coded_flags | coded.to_u8()) }
+        out.truncate(start)
+    } else {
+        let coded = huffman.coded_len(plain)
+        if coded < plain.len() {
+            put_integer(mut out, prefix, coded_flags, coded)
+            return huffman.encode(plain, mut out)
+        }
+    }
+    put_integer(mut out, prefix, flags, plain.len())
+    out.push_bytes(plain)
+}
+
+/// A field section that cannot be decoded: a connection error of type
+/// QPACK_DECOMPRESSION_FAILED (RFC 9204 section 6).
+@derive(Copy, Eq)
+struct Undecodable { }
+
+/// Decodes a field section and hands its fields to `emit` in order. `scratch` holds the strings
+/// that came in the Huffman code, at most 8/5 of the section.
+///
+/// The peer's encoder is given a dynamic table of capacity 0, the default of
+/// SETTINGS_QPACK_MAX_TABLE_CAPACITY (RFC 9204 section 5), so a section has the static table and
+/// literals to draw on. One that claims an insertion (a Required Insert Count other than 0) or
+/// refers to the dynamic table refers to an entry that cannot exist.
+fn decode_section(section: [u8], mut scratch: std.bytes.Bytes, emit: |[u8], [u8]| -> ()) fails { Undecodable } {
+    let pos: u64 = 0
+    // Section 4.5.1: the Required Insert Count, then a sign and the Delta Base. With no insertion
+    // the Base is the Delta Base, and a sign would make it negative.
+    if take_integer(section, mut pos, 8)? != 0 { fail Undecodable {} }
+    if pos >= section.len() || section[pos] & 0x80 != 0 { fail Undecodable {} }
+    let _ = take_integer(section, mut pos, 7)?
+    while pos < section.len() {
+        let first = section[pos]
+        scratch.clear()
+        // The `N` bit of a literal says an intermediary may not index it, and none is here.
+        if first & 0b1100_0000 == INDEXED {
+            let index = take_integer(section, mut pos, 6)?
+            if index >= STATIC_LEN { fail Undecodable {} }
+            emit(STATIC_NAMES[index], STATIC_VALUES[index])
+        } else if first & 0b1101_0000 == NAME_REFERENCE {
+            let index = take_integer(section, mut pos, 4)?
+            if index >= STATIC_LEN { fail Undecodable {} }
+            let value = take_string(section, mut pos, 7, mut scratch)?
+            emit(STATIC_NAMES[index], value.get(section, scratch))
+        } else if first & 0b1110_0000 == LITERAL_NAME {
+            let name = take_string(section, mut pos, 3, mut scratch)?
+            let value = take_string(section, mut pos, 7, mut scratch)?
+            emit(name.get(section, scratch), value.get(section, scratch))
+        } else {
+            // A dynamic table entry, by its index or relative to the Base (sections 4.5.2 to
+            // 4.5.5).
+            fail Undecodable {}
+        }
+    }
+}
+
+/// A prefixed integer (RFC 7541 section 5.1) at `pos`, within 32 bits.
+priv fn take_integer(section: [u8], mut pos: u64, prefix: u32) -> u64 fails { Undecodable } {
+    if pos >= section.len() { fail Undecodable {} }
+    let mask = (1u64 << prefix) - 1
+    let value = section[pos].to_u64() & mask
+    pos += 1
+    if value < mask { return value }
+    let shift: u32 = 0
+    while true {
+        if pos >= section.len() || shift > 28 { fail Undecodable {} }
+        let byte = section[pos].to_u64()
+        pos += 1
+        value += (byte & 0x7f) << shift
+        if byte & 0x80 == 0 { break }
+        shift += 7
+    }
+    if value > 0xffff_ffff { fail Undecodable {} }
+    value
+}
+
+/// Where a decoded string lies: in the section as it came, or in the scratch space once taken out
+/// of the Huffman code.
+@derive(Copy)
+struct Text { is_coded: bool, from: u64, to: u64 }
+
+@inline
+fn Text.get(t: Text, section: [u8], scratch: [u8]) -> [u8] from { section, scratch } {
+    if t.is_coded { scratch[t.from..t.to] } else { section[t.from..t.to] }
+}
+
+/// A string literal (section 4.1.2) at `pos`: the `H` bit above a length of `prefix` bits, then
+/// the string.
+fn take_string(section: [u8], mut pos: u64, prefix: u32, mut scratch: std.bytes.Bytes) -> Text fails { Undecodable } {
+    if pos >= section.len() { fail Undecodable {} }
+    let is_coded = section[pos].to_u64() & 1u64 << prefix != 0
+    let len = take_integer(section, mut pos, prefix)?
+    if len > section.len() - pos { fail Undecodable {} }
+    let from = pos
+    pos += len
+    if !is_coded { return Text { is_coded, from, to: pos } }
+    let start = scratch.len()
+    huffman.decode(section[from..pos], mut scratch) catch { _ => fail Undecodable {} }
+    Text { is_coded, from: start, to: scratch.len() }
+}
+
+/// One of the peer's two QPACK streams (RFC 9204 section 4.2).
+@derive(Copy, Eq)
+enum Role {
+    /// Carries the peer's encoder instructions, which change its dynamic table.
+    Encoder,
+    /// Carries the peer's decoder instructions, which acknowledge this side's table.
+    Decoder,
+}
+
+/// The instructions on one of the peer's QPACK streams, checked as their bytes arrive.
+///
+/// Both dynamic tables have capacity 0: the peer's because that is what it is allowed, this
+/// side's because nothing here inserts. So the peer's encoder may say one thing, that its table
+/// has capacity 0 (section 4.3.1), and every insertion is an entry the table cannot hold. Its
+/// decoder may cancel a stream (section 4.4.2); an acknowledgement or an Insert Count Increment
+/// answers an insertion that was never made (sections 4.4.1 and 4.4.3).
+@derive(Copy)
+struct Instructions {
+    role: Role,
+    /// Inside the integer of an instruction the table allows: whether it is 0 so far, and which
+    /// of its bytes comes next.
+    priv is_inside: bool,
+    priv is_zero: bool,
+    priv bytes: u8,
+}
+
+fn Instructions.new(role: Role) -> Instructions {
+    Instructions { role, is_inside: false, is_zero: true, bytes: 0 }
+}
+
+/// Takes the next bytes of the stream and answers whether the table allows them. An instruction
+/// cut short by their end is judged once the rest arrives.
+fn Instructions.take(mut s: Instructions, d: [u8]) -> bool {
+    for byte in d {
+        if !s.is_inside {
+            let mask: u8 = match s.role {
+                // Set Dynamic Table Capacity: `001`, a 5-bit capacity.
+                .Encoder => {
+                    if byte & 0b1110_0000 != 0b0010_0000 { return false }
+                    0b0001_1111
+                }
+                // Stream Cancellation: `01`, a 6-bit stream ID.
+                .Decoder => {
+                    if byte & 0b1100_0000 != 0b0100_0000 { return false }
+                    0b0011_1111
+                }
+            }
+            s.is_zero = byte & mask == 0
+            s.is_inside = byte & mask == mask
+            s.bytes = 0
+        } else {
+            // Nine more bytes hold any 62-bit stream ID; a tenth is past every value an
+            // instruction can mean.
+            if s.bytes == 9 { return false }
+            s.bytes += 1
+            s.is_inside = byte & 0x80 != 0
+        }
+        if !s.is_inside && s.role == .Encoder && !s.is_zero { return false }
+    }
+    true
+}

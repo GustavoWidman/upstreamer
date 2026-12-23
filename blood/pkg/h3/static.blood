@@ -1,0 +1,106 @@
+/// The static table of QPACK (RFC 9204 Appendix A).
+namespace h3
+
+/// Its entries: indices 0 to 98 of the protocol.
+const STATIC_LEN: u64 = 99
+/// The first entry named `:status`.
+const STATUS: u64 = 24
+
+const STATIC_NAMES: [[u8]; 99] = [
+    b":authority", b":path", b"age", b"content-disposition", b"content-length", b"cookie", b"date",
+    b"etag", b"if-modified-since", b"if-none-match", b"last-modified", b"link", b"location",
+    b"referer", b"set-cookie", b":method", b":method", b":method", b":method", b":method",
+    b":method", b":method", b":scheme", b":scheme", b":status", b":status", b":status", b":status",
+    b":status", b"accept", b"accept", b"accept-encoding", b"accept-ranges",
+    b"access-control-allow-headers", b"access-control-allow-headers",
+    b"access-control-allow-origin", b"cache-control", b"cache-control", b"cache-control",
+    b"cache-control", b"cache-control", b"cache-control", b"content-encoding", b"content-encoding",
+    b"content-type", b"content-type", b"content-type", b"content-type", b"content-type",
+    b"content-type", b"content-type", b"content-type", b"content-type", b"content-type",
+    b"content-type", b"range", b"strict-transport-security", b"strict-transport-security",
+    b"strict-transport-security", b"vary", b"vary", b"x-content-type-options", b"x-xss-protection",
+    b":status", b":status", b":status", b":status", b":status", b":status", b":status", b":status",
+    b":status", b"accept-language", b"access-control-allow-credentials",
+    b"access-control-allow-credentials", b"access-control-allow-headers",
+    b"access-control-allow-methods", b"access-control-allow-methods",
+    b"access-control-allow-methods", b"access-control-expose-headers",
+    b"access-control-request-headers", b"access-control-request-method",
+    b"access-control-request-method", b"alt-svc", b"authorization", b"content-security-policy",
+    b"early-data", b"expect-ct", b"forwarded", b"if-range", b"origin", b"purpose", b"server",
+    b"timing-allow-origin", b"upgrade-insecure-requests", b"user-agent", b"x-forwarded-for",
+    b"x-frame-options", b"x-frame-options",
+]
+
+const STATIC_VALUES: [[u8]; 99] = [
+    b"", b"/", b"0", b"", b"0", b"", b"", b"", b"", b"", b"", b"", b"", b"", b"", b"CONNECT",
+    b"DELETE", b"GET", b"HEAD", b"OPTIONS", b"POST", b"PUT", b"http", b"https", b"103", b"200",
+    b"304", b"404", b"503", b"*/*", b"application/dns-message", b"gzip, deflate, br", b"bytes",
+    b"cache-control", b"content-type", b"*", b"max-age=0", b"max-age=2592000", b"max-age=604800",
+    b"no-cache", b"no-store", b"public, max-age=31536000", b"br", b"gzip",
+    b"application/dns-message", b"application/javascript", b"application/json",
+    b"application/x-www-form-urlencoded", b"image/gif", b"image/jpeg", b"image/png", b"text/css",
+    b"text/html; charset=utf-8", b"text/plain", b"text/plain;charset=utf-8", b"bytes=0-",
+    b"max-age=31536000", b"max-age=31536000; includesubdomains",
+    b"max-age=31536000; includesubdomains; preload", b"accept-encoding", b"origin", b"nosniff",
+    b"1; mode=block", b"100", b"204", b"206", b"302", b"400", b"403", b"421", b"425", b"500", b"",
+    b"FALSE", b"TRUE", b"*", b"get", b"get, post, options", b"options", b"content-length",
+    b"content-type", b"get", b"post", b"clear", b"",
+    b"script-src 'none'; object-src 'none'; base-uri 'none'", b"1", b"", b"", b"", b"", b"prefetch",
+    b"", b"*", b"1", b"", b"", b"deny", b"sameorigin",
+]
+
+/// `STATIC_NEXT` of the last entry of a name, and an empty place of `NAME_TABLE`.
+const NO_ENTRY: u8 = 0xff
+
+priv const NAME_SLOTS: u64 = 128
+
+/// Where the search for a name of one byte or more starts in `NAME_TABLE`.
+@inline
+priv fn name_slot(name: [u8]) -> u64 {
+    let n = name.len()
+    ((n & 0xff) * 7 + name[0].to_u64() * 3 + name[n - 1].to_u64() * 13) % NAME_SLOTS
+}
+
+/// The first entry of every name but the pseudo-headers', by `name_slot`, with linear probing.
+priv fn build_names() -> [u8; 128] {
+    let t = [NO_ENTRY; 128]
+    for i in 0..STATIC_LEN {
+        let name = STATIC_NAMES[i]
+        if name[0] == ':' { continue }
+        let at = name_slot(name)
+        while t[at] != NO_ENTRY && !std.bytes.eq(STATIC_NAMES[t[at].to_u64()], name) { at = (at + 1) % NAME_SLOTS }
+        if t[at] == NO_ENTRY { t[at] = i.to_u8() }
+    }
+    t
+}
+
+priv fn build_next() -> [u8; 99] {
+    let t = [NO_ENTRY; 99]
+    for i in 0..STATIC_LEN {
+        for j in i + 1..STATIC_LEN {
+            if std.bytes.eq(STATIC_NAMES[i], STATIC_NAMES[j]) {
+                t[i] = j.to_u8()
+                break
+            }
+        }
+    }
+    t
+}
+
+priv const NAME_TABLE: [u8; 128] = build_names()
+
+/// The next entry with the same name.
+const STATIC_NEXT: [u8; 99] = build_next()
+
+/// The lowest entry of a field name; `STATIC_NEXT` leads to its others. Pseudo-headers are left
+/// out: `:status` is written apart, and a response holds no other.
+fn static_name(name: [u8]) -> Option<u64> {
+    if name.len() == 0 { return .None }
+    let at = name_slot(name)
+    while NAME_TABLE[at] != NO_ENTRY {
+        let i = NAME_TABLE[at].to_u64()
+        if std.bytes.eq(STATIC_NAMES[i], name) { return .Some(i) }
+        at = (at + 1) % NAME_SLOTS
+    }
+    .None
+}

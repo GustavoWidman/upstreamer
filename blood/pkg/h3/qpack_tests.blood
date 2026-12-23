@@ -1,0 +1,265 @@
+namespace h3
+
+priv struct Section { bytes: std.bytes.Bytes, size: u64 }
+
+priv fn section_of(status: u16, fields: [(str, str)]) -> Section {
+    let out = std.bytes.Bytes.new()
+    let size = put_status(mut out, status)
+    for f in fields { size += put_field(mut out, f.0, f.1) }
+    Section { bytes: out, size }
+}
+
+/// The fields of a section, a `name: value` line each; `.None` when it does not decode.
+fn listed(section: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    decode_section(section, mut scratch) { name, value =>
+        out.push_bytes(name)
+        out.push_str(": ")
+        out.push_bytes(value)
+        out.push_byte('\n')
+    } catch { _ => return .None }
+    .Some(std.text.from_utf8_lossy(out))
+}
+
+priv fn lines(fields: [(str, str)]) -> str {
+    let out = ""
+    for f in fields { out.push("${f.0}: ${f.1}\n") }
+    out
+}
+
+priv fn hex_of(status: u16, fields: [(str, str)]) -> str { std.enc.hex_str(section_of(status, fields).bytes) }
+
+/// Entries of the static table, checked against RFC 9204 Appendix A by hand.
+test "the static table is the RFC's" {
+    let cases: Vec<(u64, str, str)> = [
+        (0, ":authority", ""), (1, ":path", "/"), (4, "content-length", "0"), (6, "date", ""),
+        (14, "set-cookie", ""), (17, ":method", "GET"), (23, ":scheme", "https"),
+        (24, ":status", "103"), (25, ":status", "200"), (28, ":status", "503"),
+        (31, "accept-encoding", "gzip, deflate, br"), (32, "accept-ranges", "bytes"),
+        (39, "cache-control", "no-cache"), (43, "content-encoding", "gzip"),
+        (46, "content-type", "application/json"), (52, "content-type", "text/html; charset=utf-8"),
+        (54, "content-type", "text/plain;charset=utf-8"), (59, "vary", "accept-encoding"),
+        (61, "x-content-type-options", "nosniff"), (63, ":status", "100"), (71, ":status", "500"),
+        (72, "accept-language", ""), (83, "alt-svc", "clear"), (92, "server", ""),
+        (95, "user-agent", ""), (98, "x-frame-options", "sameorigin"),
+    ]
+    for c in cases {
+        assert std.bytes.eq(STATIC_NAMES[c.0], c.1)
+        assert std.bytes.eq(STATIC_VALUES[c.0], c.2)
+    }
+}
+
+/// Every name leads to all of its static entries, and the pseudo-headers to none.
+test "a name finds its static entries" {
+    for i in 0..STATIC_LEN {
+        let name = STATIC_NAMES[i]
+        let found = false
+        let at = static_name(name)
+        if name[0] == ':' { assert at is .None; continue }
+        while at is .Some(k) {
+            assert std.bytes.eq(STATIC_NAMES[k], name)
+            if k == i { found = true }
+            at = if STATIC_NEXT[k] == NO_ENTRY { .None } else { .Some(STATIC_NEXT[k].to_u64()) }
+        }
+        assert found
+    }
+    assert static_name("x-unknown") is .None
+    assert static_name("") is .None
+}
+
+/// The wire form of each kind of field line (RFC 9204 sections 4.5.2, 4.5.4, 4.5.6).
+test "field lines are encoded by the RFC" {
+    // Indexed, below and above the 6-bit prefix.
+    assert hex_of(200, []) == "0000d9"
+    assert hex_of(500, []) == "0000ff08"
+    assert hex_of(200, [("content-type", "application/json")]) == "0000d9ee"
+    // A status the table lacks: the name of entry 24, past the 4-bit prefix, and digits, which the
+    // Huffman code shortens when two of them are below 3.
+    assert hex_of(418, []) == "00005f0903343138"
+    assert hex_of(501, []) == "00005f09826c01"
+    // A name reference with a Huffman-coded value: "no-store" would be entry 40, "private" is not
+    // in the table (RFC 7541 Appendix C.6.2 has its code).
+    assert hex_of(200, [("cache-control", "private")]) == "0000d95f1585aec3771a4b"
+    // A literal name and value, both Huffman-coded (RFC 7541 Appendix C.4.3).
+    assert hex_of(200, [("custom-key", "custom-value")]) == "0000d92f0125a849e95ba97d7f8925a849e95bb8e8b4bf"
+    // A value the Huffman code would lengthen goes as it is.
+    assert hex_of(200, [("etag", "\"{}\"")]) == "0000d95704227b7d22"
+}
+
+test "strings use the shorter form across prefix boundaries" {
+    for prefix in [3u32, 7] {
+        for len in [0u64, 1, 6, 7, 8, 126, 127, 128, 256] {
+            for byte in [0x61u8, 0x5a, 0xff] {
+                let plain: Vec<u8> = Vec.filled(len, byte)
+                let out = std.bytes.Bytes.new()
+                out.push_byte(42)
+                put_string(mut out, prefix, if prefix == 3 { LITERAL_NAME } else { 0 }, plain)
+                assert out.byte(0) == 42
+                let is_coded = out.byte(1).to_u64() & 1u64 << prefix != 0
+                assert is_coded == (huffman.coded_len(plain) < len)
+                let scratch = std.bytes.Bytes.new()
+                let at: u64 = 1
+                let text = take_string(out, mut at, prefix, mut scratch)?
+                assert std.bytes.eq(text.get(out, scratch), plain)
+                assert at == out.len()
+            }
+        }
+    }
+}
+
+test "a section decodes to its fields in order" {
+    let long = std.text.from_utf8_lossy(Vec.filled(300, 0x76u8))
+    let fields: Vec<(str, str)> = [
+        ("content-type", "text/html; charset=utf-8"), ("content-type", "text/x-other"),
+        ("date", "Thu, 10 Dec 2026 21:00:00 GMT"), ("server", "origin/1.0"),
+        ("set-cookie", "a=1; Path=/"), ("set-cookie", "b=2"), ("x-request-id", "0123456789abcdef"),
+        ("x-empty", ""), ("etag", ""), ("x-long", long), ("x-bytes", "é\tü"),
+        ("content-length", "1024"), ("content-length", "0"),
+    ]
+    let status_free: u64 = 0
+    for f in fields {
+        let name: [u8] = f.0
+        let value: [u8] = f.1
+        status_free += name.len() + value.len() + 32
+    }
+    for status in [200u16, 204, 299, 301, 404, 418, 503, 599] {
+        let s = section_of(status, fields)
+        assert listed(s.bytes) == .Some(":status: ${status}\n${lines(fields)}")
+        assert s.size == status_free + 42
+    }
+}
+
+/// RFC 9114 section 4.2: names are lowercase tokens, and a value holds no control byte that could
+/// end it elsewhere.
+test "a field that may not be sent is left out" {
+    let s = section_of(200, [
+        ("Upper", "v"), ("sp ace", "v"), (":status", "500"), ("", "v"), ("x-crlf", "a\r\nb: c"),
+        ("x-nul", "a\0b"), ("x-del", "a\x7fb"), ("date", "a\rb"), ("content-type", "a\x7fb"),
+        ("x-kept", "a\tb"),
+    ])
+    assert listed(s.bytes) == .Some(":status: 200\nx-kept: a\tb\n")
+    assert s.size == (7 + 3 + 32) + (6 + 3 + 32)
+}
+
+/// What a client may send that this side's sections never hold: the `N` bit, a Delta Base, names
+/// and values in either form.
+test "a section from a client decodes by the RFC" {
+    let d = unhex("0005 d1ff23 71022f62 5182607f 33782d610162 2f0125a849e95ba97d7f8925a849e95bb8e8b4bf 5500")
+    assert listed(d) == .Some(lines([
+        (":method", "GET"), ("x-frame-options", "sameorigin"), (":path", "/b"), (":path", "/a"),
+        ("x-a", "b"), ("custom-key", "custom-value"), ("cookie", ""),
+    ]))
+    assert listed([0, 0]) == .Some("")
+}
+
+/// RFC 9204 section 2.2: what a decoder with an empty dynamic table cannot make fields of.
+test "a section that needs the dynamic table or breaks the format is refused" {
+    let cases: Vec<(str, str)> = [
+        ("", "no prefix"),
+        ("00", "a prefix cut after the Required Insert Count"),
+        ("0100d1", "a Required Insert Count of 1"),
+        ("0080d1", "a negative Base"),
+        ("0000ff24", "static index 99, one past the table"),
+        ("000080", "an indexed line of the dynamic table"),
+        ("000010", "an indexed line past the Base"),
+        ("0000400176", "a name of the dynamic table"),
+        ("00005f540176", "a name past the table"),
+        ("0000000176", "a name past the Base"),
+        ("0000ff", "an index cut short"),
+        ("000050", "a name reference without its value"),
+        ("0000500561", "a value longer than the section"),
+        ("00002378", "a name longer than the section"),
+        ("00002178", "a literal name without its value"),
+        ("00005081ff", "a value with bad Huffman padding"),
+        ("000029ff0000", "a name with bad Huffman padding"),
+        ("0000ffffffffff7f", "an index past 32 bits"),
+        ("0000ff808080808001", "more continuation bytes than 32 bits need"),
+    ]
+    for c in cases {
+        if listed(unhex(c.0)) is .Some(_) { std.test.fail_msg(c.1) }
+    }
+}
+
+test "what is written decodes whatever its bytes" {
+    for b in 0..256u64 {
+        let c = b.to_u8()
+        if (c < 0x20 && c != '\t') || c == 0x7f { continue }
+        let value: [u8; 4] = [c, 'a', c, c]
+        let out = std.bytes.Bytes.new()
+        let _ = put_status(mut out, 200)
+        let _ = put_field(mut out, "x-any", value)
+        let _ = put_field(mut out, "etag", value)
+        let count: u64 = 0
+        let scratch = std.bytes.Bytes.new()
+        decode_section(out, mut scratch) { name, got =>
+            if count > 0 { assert std.bytes.eq(got, value) }
+            count += 1
+        }?
+        assert count == 3
+    }
+}
+
+priv fn takes(role: Role, d: [u8]) -> bool {
+    let whole = Instructions.new(role)
+    let verdict = whole.take(d)
+    // The verdict on a stream is the same wherever a read ends.
+    for cut in 0..d.len() + 1 {
+        let s = Instructions.new(role)
+        assert (s.take(d[0..cut]) && s.take(d[cut..d.len()])) == verdict
+    }
+    verdict
+}
+
+/// RFC 9204 section 4.3: with a table of capacity 0, an encoder says that its capacity is 0 and
+/// nothing else.
+test "an encoder stream may set a capacity of zero and nothing else" {
+    assert takes(.Encoder, b"")
+    assert takes(.Encoder, [0x20, 0x20, 0x20])
+    let cases: Vec<(str, str)> = [
+        ("21", "a capacity of 1"), ("3f00", "a capacity of 31"),
+        ("3fe1c7afa025", "a capacity of 10,000,000,000"),
+        ("d10176", "an insertion with a static name"),
+        ("416e0176", "an insertion with a literal name"),
+        ("00", "a duplicate"), ("2000", "a duplicate after a capacity"),
+    ]
+    for c in cases {
+        if takes(.Encoder, unhex(c.0)) { std.test.fail_msg(c.1) }
+    }
+}
+
+/// Section 4.4: a decoder may cancel a stream. It has no section to acknowledge and no insertion
+/// to count.
+test "a decoder stream may cancel streams and nothing else" {
+    assert takes(.Decoder, unhex("41407e"))
+    assert takes(.Decoder, unhex("7f810141"))
+    // Stream 4,611,686,018,427,387,903, the largest: 63, then nine bytes.
+    assert takes(.Decoder, unhex("7fc0ffffffffffffff3f44"))
+    let cases: Vec<(str, str)> = [
+        ("80", "a Section Acknowledgment"), ("00", "an Insert Count Increment of 0"),
+        ("01", "an Insert Count Increment of 1"),
+        ("4481", "an acknowledgement after a cancellation"),
+        ("7f80808080808080808080", "a stream ID of more bytes than any has"),
+    ]
+    for c in cases {
+        if takes(.Decoder, unhex(c.0)) { std.test.fail_msg(c.1) }
+    }
+}
+
+test "sections of random bytes never trap" (seed: u64) {
+    let r = Rng.new(seed)
+    let whole = section_of(418, [("cache-control", "private"), ("custom-key", "custom-value"), ("etag", "\"{}\"")])
+    for round in 0..4000u64 {
+        let d: Vec<u8> = []
+        if round % 2 == 0 {
+            d.push(0)
+            d.push(0)
+            for _ in 0..r.below(24) { d.push(r.below(256).to_u8()) }
+        } else {
+            d.append_copy(whole.bytes.view_of().to_vec())
+            for _ in 0..1 + r.below(3) { d[r.below(d.len())] = r.below(256).to_u8() }
+            d.truncate(r.below(d.len() + 1))
+        }
+        let _ = listed(d)
+    }
+}
