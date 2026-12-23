@@ -10,11 +10,12 @@ fn Client.unsent(c: Client) -> u64 { c.tx.len() - c.tx_at }
 /// stream, after an error, or when the socket has nothing now.
 fn Client.fill(mut c: Client, max: u64) -> u64 needs { sys.Os } {
     if !c.can_read || c.eof || c.dead { return 0 }
-    let failed = false
-    let n = try { sys.read(c.fd, mut c.rx, max)? } catch { e => { failed = !sys.would_block(e); 0 } }
+    let blocked = false
+    let n = try { sys.read(c.fd, mut c.rx, max)? } catch { e => { blocked = sys.would_block(e); 0 } }
     if n == 0 {
         c.can_read = false
-        if failed { c.eof = true } else if c.rx.len() == 0 || true { c.eof = !failed && c.eof }
+        // The end of the stream, or a failure, which ends the reading the same way.
+        if !blocked { c.eof = true }
         return 0
     }
     if n < max { c.can_read = false }
