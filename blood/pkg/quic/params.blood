@@ -1,0 +1,163 @@
+namespace quic
+
+/// The transport parameters of one side (RFC 9000 section 18.2).
+@derive(Copy)
+struct Params {
+    max_idle_timeout_ms: u64,
+    max_udp_payload_size: u64,
+    initial_max_data: u64,
+    initial_max_stream_data_bidi_local: u64,
+    initial_max_stream_data_bidi_remote: u64,
+    initial_max_stream_data_uni: u64,
+    initial_max_streams_bidi: u64,
+    initial_max_streams_uni: u64,
+    ack_delay_exponent: u64,
+    max_ack_delay_ms: u64,
+    disable_active_migration: bool,
+    active_connection_id_limit: u64,
+    original_dcid: Cid,
+    has_original_dcid: bool,
+    initial_scid: Cid,
+    has_initial_scid: bool,
+    retry_scid: Cid,
+    has_retry_scid: bool,
+    reset_token: [u8; 16],
+    has_reset_token: bool,
+}
+
+/// What a side that sends no parameter has.
+fn Params.default() -> Params {
+    Params {
+        max_idle_timeout_ms: 0, max_udp_payload_size: 65527, initial_max_data: 0,
+        initial_max_stream_data_bidi_local: 0, initial_max_stream_data_bidi_remote: 0,
+        initial_max_stream_data_uni: 0, initial_max_streams_bidi: 0, initial_max_streams_uni: 0,
+        ack_delay_exponent: 3, max_ack_delay_ms: 25, disable_active_migration: false,
+        active_connection_id_limit: 2, original_dcid: Cid.empty(), has_original_dcid: false,
+        initial_scid: Cid.empty(), has_initial_scid: false, retry_scid: Cid.empty(),
+        has_retry_scid: false, reset_token: [0u8; 16], has_reset_token: false,
+    }
+}
+
+fn put_param(mut out: std.bytes.Bytes, id: u64, v: u64) {
+    put_varint(mut out, id)
+    put_varint(mut out, varint_len(v))
+    put_varint(mut out, v)
+}
+
+fn put_param_cid(mut out: std.bytes.Bytes, id: u64, c: Cid) {
+    put_varint(mut out, id)
+    put_varint(mut out, c.len)
+    c.put(mut out)
+}
+
+/// Appends the parameters as the body of the `quic_transport_parameters` extension.
+fn Params.encode(p: Params, mut out: std.bytes.Bytes) {
+    if p.has_original_dcid { put_param_cid(mut out, 0x00, p.original_dcid) }
+    if p.max_idle_timeout_ms != 0 { put_param(mut out, 0x01, p.max_idle_timeout_ms) }
+    if p.has_reset_token {
+        put_varint(mut out, 0x02)
+        put_varint(mut out, 16)
+        out.push_bytes(p.reset_token)
+    }
+    if p.max_udp_payload_size != 65527 { put_param(mut out, 0x03, p.max_udp_payload_size) }
+    if p.initial_max_data != 0 { put_param(mut out, 0x04, p.initial_max_data) }
+    if p.initial_max_stream_data_bidi_local != 0 { put_param(mut out, 0x05, p.initial_max_stream_data_bidi_local) }
+    if p.initial_max_stream_data_bidi_remote != 0 { put_param(mut out, 0x06, p.initial_max_stream_data_bidi_remote) }
+    if p.initial_max_stream_data_uni != 0 { put_param(mut out, 0x07, p.initial_max_stream_data_uni) }
+    if p.initial_max_streams_bidi != 0 { put_param(mut out, 0x08, p.initial_max_streams_bidi) }
+    if p.initial_max_streams_uni != 0 { put_param(mut out, 0x09, p.initial_max_streams_uni) }
+    if p.ack_delay_exponent != 3 { put_param(mut out, 0x0a, p.ack_delay_exponent) }
+    if p.max_ack_delay_ms != 25 { put_param(mut out, 0x0b, p.max_ack_delay_ms) }
+    if p.disable_active_migration {
+        put_varint(mut out, 0x0c)
+        put_varint(mut out, 0)
+    }
+    if p.active_connection_id_limit != 2 { put_param(mut out, 0x0e, p.active_connection_id_limit) }
+    if p.has_initial_scid { put_param_cid(mut out, 0x0f, p.initial_scid) }
+    if p.has_retry_scid { put_param_cid(mut out, 0x10, p.retry_scid) }
+}
+
+/// The one integer that fills the value `d[at..end]` of a parameter.
+fn param_value(d: [u8], at: u64, end: u64) -> Option<u64> {
+    let pos = at
+    let v = get_varint(d[0..end], mut pos)?
+    if pos != end { return .None }
+    .Some(v)
+}
+
+/// Reads the parameters a peer sent. `.None` is a TRANSPORT_PARAMETER_ERROR: a parameter that
+/// is cut short, repeated or out of its range, or one a client must not send.
+fn Params.decode(d: [u8], from_client: bool) -> Option<Params> {
+    let p = Params.default()
+    let seen: u64 = 0
+    let at: u64 = 0
+    while at < d.len() {
+        let id = get_varint(d, mut at)?
+        let len = get_varint(d, mut at)?
+        let start = get_span(d, mut at, len)?
+        let end = start + len
+        if id > 0x10 { continue }
+        let bit = 1u64 << id
+        if seen & bit != 0 { return .None }
+        seen = seen | bit
+        if id == 0x00 || id == 0x0f || id == 0x10 {
+            if len > MAX_CID_LEN { return .None }
+            let cid = Cid.from(d[start..end])
+            if id == 0x00 {
+                p.original_dcid = cid
+                p.has_original_dcid = true
+            } else if id == 0x0f {
+                p.initial_scid = cid
+                p.has_initial_scid = true
+            } else {
+                p.retry_scid = cid
+                p.has_retry_scid = true
+            }
+        } else if id == 0x02 {
+            if len != 16 { return .None }
+            for i in 0..16u64 { p.reset_token[i] = d[start + i] }
+            p.has_reset_token = true
+        } else if id == 0x0c {
+            if len != 0 { return .None }
+            p.disable_active_migration = true
+        } else if id == 0x0d {
+            // A preferred address is read by no part of this endpoint.
+            if len < 41 { return .None }
+        } else {
+            let v = param_value(d, start, end)?
+            if id == 0x01 {
+                p.max_idle_timeout_ms = v
+            } else if id == 0x03 {
+                if v < 1200 { return .None }
+                p.max_udp_payload_size = v
+            } else if id == 0x04 {
+                p.initial_max_data = v
+            } else if id == 0x05 {
+                p.initial_max_stream_data_bidi_local = v
+            } else if id == 0x06 {
+                p.initial_max_stream_data_bidi_remote = v
+            } else if id == 0x07 {
+                p.initial_max_stream_data_uni = v
+            } else if id == 0x08 {
+                if v > MAX_STREAM_COUNT { return .None }
+                p.initial_max_streams_bidi = v
+            } else if id == 0x09 {
+                if v > MAX_STREAM_COUNT { return .None }
+                p.initial_max_streams_uni = v
+            } else if id == 0x0a {
+                if v > 20 { return .None }
+                p.ack_delay_exponent = v
+            } else if id == 0x0b {
+                if v >= 16384 { return .None }
+                p.max_ack_delay_ms = v
+            } else if id == 0x0e {
+                if v < 2 { return .None }
+                p.active_connection_id_limit = v
+            }
+        }
+    }
+    if from_client && (p.has_original_dcid || p.has_retry_scid || p.has_reset_token || seen & (1u64 << 0x0d) != 0) {
+        return .None
+    }
+    .Some(p)
+}

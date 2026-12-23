@@ -1,0 +1,136 @@
+namespace quic
+
+/// The bytes written to a stream that the peer has not acknowledged, and which of them are to
+/// be sent: a ring that holds the offsets `base..end`.
+struct SendBuf {
+    ring: std.bytes.Bytes,
+    /// Every byte below is acknowledged.
+    base: u64,
+    /// One past the last byte written.
+    end: u64,
+    /// One past the last byte sent at least once.
+    sent: u64,
+    /// Acknowledged ranges above `base`.
+    acked: Ranges,
+    /// Ranges sent and lost, to be sent again.
+    lost: Ranges,
+}
+
+/// A ring is given up when its stream ends, unless it is at most this large.
+const SEND_RING_KEEP: u64 = 65536
+
+fn SendBuf.new() -> SendBuf {
+    SendBuf { ring: std.bytes.Bytes.new(), base: 0, end: 0, sent: 0, acked: Ranges.new(), lost: Ranges.new() }
+}
+
+/// Forgets everything for the next stream that uses the buffer.
+fn SendBuf.reset(mut s: SendBuf) {
+    if s.ring.len() > SEND_RING_KEEP { s.ring = std.bytes.Bytes.new() }
+    s.base = 0
+    s.end = 0
+    s.sent = 0
+    s.acked.clear()
+    s.lost.clear()
+}
+
+fn SendBuf.unacked(s: SendBuf) -> u64 {
+    s.end - s.base
+}
+
+/// Whether there are bytes to send, for the first time or again.
+fn SendBuf.has_pending(s: SendBuf) -> bool {
+    s.sent < s.end || !s.lost.is_empty()
+}
+
+fn SendBuf.grow(mut s: SendBuf, need: u64) {
+    let cap: u64 = if s.ring.len() == 0 { 1024 } else { s.ring.len() }
+    while cap < need { cap = cap * 2 }
+    let next = std.bytes.Bytes.zeroed(cap)
+    let old = s.ring.len()
+    if old > 0 {
+        let off = s.base
+        while off < s.end {
+            let from = off & (old - 1)
+            let to = off & (cap - 1)
+            let n = min_u64(min_u64(old - from, cap - to), s.end - off)
+            next.copy_from_slice(to, s.ring, from, n)
+            off += n
+        }
+    }
+    s.ring = next
+}
+
+/// Appends `d` to the stream.
+fn SendBuf.write(mut s: SendBuf, d: [u8]) {
+    let need = s.end - s.base + d.len()
+    if need > s.ring.len() { s.grow(need) }
+    let cap = s.ring.len()
+    let done: u64 = 0
+    while done < d.len() {
+        let to = (s.end + done) & (cap - 1)
+        let n = min_u64(cap - to, d.len() - done)
+        s.ring.copy_from_slice(to, d, done, n)
+        done += n
+    }
+    s.end += d.len()
+}
+
+/// The next range to send, at most `max` bytes: what was lost first, then what is new. The
+/// range counts as sent from here on.
+fn SendBuf.next(mut s: SendBuf, max: u64) -> Option<Range> {
+    if max == 0 { return .None }
+    if s.lost.pop_front(max) is .Some(r) { return .Some(r) }
+    if s.sent >= s.end { return .None }
+    let n = min_u64(max, s.end - s.sent)
+    let r = Range { start: s.sent, end: s.sent + n }
+    s.sent += n
+    .Some(r)
+}
+
+/// Appends the bytes of `r`, which lies within `base..end`.
+fn SendBuf.copy_to(s: SendBuf, r: Range, mut out: std.bytes.Bytes) {
+    let cap = s.ring.len()
+    let off = r.start
+    while off < r.end {
+        let from = off & (cap - 1)
+        let n = min_u64(cap - from, r.end - off)
+        out.push_bytes(s.ring.view_range(from, from + n))
+        off += n
+    }
+}
+
+/// The peer acknowledged `r`. Answers how many bytes the buffer let go of.
+fn SendBuf.ack(mut s: SendBuf, r: Range) -> u64 {
+    let start = max_u64(r.start, s.base)
+    let end = min_u64(r.end, s.sent)
+    if start >= end { return 0 }
+    s.lost.remove(start, end)
+    let _ = s.acked.insert(start, end)
+    if s.acked.first() is .Some(low) {
+        if low.start <= s.base {
+            let freed = low.end - s.base
+            s.base = low.end
+            s.acked.remove_at(0, 1)
+            return freed
+        }
+    }
+    0
+}
+
+/// A packet that carried `r` was lost: what of it is not acknowledged is sent again.
+fn SendBuf.retransmit(mut s: SendBuf, r: Range) {
+    let start = max_u64(r.start, s.base)
+    let end = min_u64(r.end, s.sent)
+    if start >= end { return }
+    let _ = s.lost.insert(start, end)
+    for i in 0..s.acked.count() {
+        let a = s.acked.at(i)
+        if a.start >= end { break }
+        s.lost.remove(a.start, a.end)
+    }
+}
+
+/// Queues everything sent and not acknowledged to be sent again.
+fn SendBuf.retransmit_all(mut s: SendBuf) {
+    s.retransmit(Range { start: s.base, end: s.sent })
+}

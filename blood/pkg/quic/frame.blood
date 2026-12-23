@@ -1,0 +1,290 @@
+namespace quic
+
+// Transport error codes (RFC 9000 section 20.1).
+pub const NO_ERROR: u64 = 0x00
+pub const INTERNAL_ERROR: u64 = 0x01
+pub const CONNECTION_REFUSED: u64 = 0x02
+pub const FLOW_CONTROL_ERROR: u64 = 0x03
+pub const STREAM_LIMIT_ERROR: u64 = 0x04
+pub const STREAM_STATE_ERROR: u64 = 0x05
+pub const FINAL_SIZE_ERROR: u64 = 0x06
+pub const FRAME_ENCODING_ERROR: u64 = 0x07
+pub const TRANSPORT_PARAMETER_ERROR: u64 = 0x08
+pub const CONNECTION_ID_LIMIT_ERROR: u64 = 0x09
+pub const PROTOCOL_VIOLATION: u64 = 0x0a
+pub const INVALID_TOKEN: u64 = 0x0b
+pub const APPLICATION_ERROR: u64 = 0x0c
+pub const CRYPTO_BUFFER_EXCEEDED: u64 = 0x0d
+pub const KEY_UPDATE_ERROR: u64 = 0x0e
+pub const AEAD_LIMIT_REACHED: u64 = 0x0f
+/// A TLS alert `a` is the error `CRYPTO_ERROR + a` (RFC 9001 section 4.8).
+pub const CRYPTO_ERROR: u64 = 0x0100
+
+const FRAME_PADDING: u64 = 0x00
+const FRAME_PING: u64 = 0x01
+const FRAME_ACK: u64 = 0x02
+const FRAME_ACK_ECN: u64 = 0x03
+const FRAME_RESET_STREAM: u64 = 0x04
+const FRAME_STOP_SENDING: u64 = 0x05
+const FRAME_CRYPTO: u64 = 0x06
+const FRAME_NEW_TOKEN: u64 = 0x07
+const FRAME_STREAM: u64 = 0x08
+const FRAME_MAX_DATA: u64 = 0x10
+const FRAME_MAX_STREAM_DATA: u64 = 0x11
+const FRAME_MAX_STREAMS_BIDI: u64 = 0x12
+const FRAME_MAX_STREAMS_UNI: u64 = 0x13
+const FRAME_DATA_BLOCKED: u64 = 0x14
+const FRAME_STREAM_DATA_BLOCKED: u64 = 0x15
+const FRAME_STREAMS_BLOCKED_BIDI: u64 = 0x16
+const FRAME_STREAMS_BLOCKED_UNI: u64 = 0x17
+const FRAME_NEW_CONNECTION_ID: u64 = 0x18
+const FRAME_RETIRE_CONNECTION_ID: u64 = 0x19
+const FRAME_PATH_CHALLENGE: u64 = 0x1a
+const FRAME_PATH_RESPONSE: u64 = 0x1b
+const FRAME_CONNECTION_CLOSE: u64 = 0x1c
+const FRAME_APPLICATION_CLOSE: u64 = 0x1d
+const FRAME_HANDSHAKE_DONE: u64 = 0x1e
+
+/// The most streams of one kind a connection may ever open (RFC 9000 section 4.6).
+const MAX_STREAM_COUNT: u64 = 1u64 << 60
+
+/// One frame of a packet's payload. An `at` is an offset into the payload.
+@derive(Copy)
+enum Frame {
+    Padding,
+    Ping,
+    /// `at` is where the gaps and ranges after the first range start; there are `count` pairs,
+    /// all of them checked to stay at or above zero.
+    Ack { largest: u64, delay: u64, first: u64, count: u64, at: u64, ecn: bool, ect0: u64, ect1: u64, ce: u64 },
+    ResetStream { id: u64, code: u64, size: u64 },
+    StopSending { id: u64, code: u64 },
+    Crypto { off: u64, at: u64, len: u64 },
+    NewToken { at: u64, len: u64 },
+    Stream { id: u64, off: u64, at: u64, len: u64, fin: bool },
+    MaxData { max: u64 },
+    MaxStreamData { id: u64, max: u64 },
+    MaxStreams { bidi: bool, max: u64 },
+    DataBlocked { limit: u64 },
+    StreamDataBlocked { id: u64, limit: u64 },
+    StreamsBlocked { bidi: bool, limit: u64 },
+    NewConnectionId { seq: u64, retire_prior: u64, at: u64, len: u64, token_at: u64 },
+    RetireConnectionId { seq: u64 },
+    PathChallenge { data: u64 },
+    PathResponse { data: u64 },
+    Close { code: u64, frame: u64, application: bool, at: u64, len: u64 },
+    HandshakeDone,
+}
+
+/// A frame that cannot be read, or that no frame type names: the connection closes with `code`.
+@derive(Copy, Eq)
+struct BadFrame {
+    code: u64,
+}
+
+/// Reads the frame at `at` and moves `at` past it.
+fn parse_frame(d: [u8], mut at: u64) -> Frame fails { BadFrame } {
+    let pos = at
+    if read_frame(d, mut pos) is .Some(f) {
+        at = pos
+        return f
+    }
+    fail BadFrame { code: FRAME_ENCODING_ERROR }
+}
+
+/// `.None` for a frame that ends past the payload, has a value out of its range, or has a type
+/// that is none of QUIC version 1.
+fn read_frame(d: [u8], mut at: u64) -> Option<Frame> {
+    let ty = get_varint(d, mut at)?
+    if ty == FRAME_PADDING { return .Some(.Padding) }
+    if ty == FRAME_PING { return .Some(.Ping) }
+    if ty == FRAME_ACK || ty == FRAME_ACK_ECN {
+        let largest = get_varint(d, mut at)?
+        let delay = get_varint(d, mut at)?
+        let count = get_varint(d, mut at)?
+        let first = get_varint(d, mut at)?
+        if first > largest { return .None }
+        let ranges_at = at
+        let smallest = largest - first
+        for i in 0..count {
+            let gap = get_varint(d, mut at)?
+            let len = get_varint(d, mut at)?
+            if smallest < gap + 2 { return .None }
+            let top = smallest - gap - 2
+            if len > top { return .None }
+            smallest = top - len
+        }
+        let f = Frame.Ack { largest, delay, first, count, at: ranges_at, ecn: false, ect0: 0, ect1: 0, ce: 0 }
+        if ty == FRAME_ACK_ECN {
+            let ect0 = get_varint(d, mut at)?
+            let ect1 = get_varint(d, mut at)?
+            let ce = get_varint(d, mut at)?
+            f = Frame.Ack { largest, delay, first, count, at: ranges_at, ecn: true, ect0, ect1, ce }
+        }
+        return .Some(f)
+    }
+    if ty == FRAME_RESET_STREAM {
+        let id = get_varint(d, mut at)?
+        let code = get_varint(d, mut at)?
+        let size = get_varint(d, mut at)?
+        return .Some(.ResetStream { id, code, size })
+    }
+    if ty == FRAME_STOP_SENDING {
+        let id = get_varint(d, mut at)?
+        let code = get_varint(d, mut at)?
+        return .Some(.StopSending { id, code })
+    }
+    if ty == FRAME_CRYPTO {
+        let off = get_varint(d, mut at)?
+        let len = get_varint(d, mut at)?
+        let start = get_span(d, mut at, len)?
+        if off + len > VARINT_MAX { return .None }
+        return .Some(.Crypto { off, at: start, len })
+    }
+    if ty == FRAME_NEW_TOKEN {
+        let len = get_varint(d, mut at)?
+        let start = get_span(d, mut at, len)?
+        if len == 0 { return .None }
+        return .Some(.NewToken { at: start, len })
+    }
+    if ty >= FRAME_STREAM && ty < FRAME_STREAM + 8 {
+        let id = get_varint(d, mut at)?
+        let off: u64 = 0
+        if ty & 0x04 != 0 { off = get_varint(d, mut at)? }
+        let len = d.len() - at
+        if ty & 0x02 != 0 { len = get_varint(d, mut at)? }
+        let start = get_span(d, mut at, len)?
+        if off + len > VARINT_MAX { return .None }
+        return .Some(.Stream { id, off, at: start, len, fin: ty & 0x01 != 0 })
+    }
+    if ty == FRAME_MAX_DATA {
+        let max = get_varint(d, mut at)?
+        return .Some(.MaxData { max })
+    }
+    if ty == FRAME_MAX_STREAM_DATA {
+        let id = get_varint(d, mut at)?
+        let max = get_varint(d, mut at)?
+        return .Some(.MaxStreamData { id, max })
+    }
+    if ty == FRAME_MAX_STREAMS_BIDI || ty == FRAME_MAX_STREAMS_UNI {
+        let max = get_varint(d, mut at)?
+        if max > MAX_STREAM_COUNT { return .None }
+        return .Some(.MaxStreams { bidi: ty == FRAME_MAX_STREAMS_BIDI, max })
+    }
+    if ty == FRAME_DATA_BLOCKED {
+        let limit = get_varint(d, mut at)?
+        return .Some(.DataBlocked { limit })
+    }
+    if ty == FRAME_STREAM_DATA_BLOCKED {
+        let id = get_varint(d, mut at)?
+        let limit = get_varint(d, mut at)?
+        return .Some(.StreamDataBlocked { id, limit })
+    }
+    if ty == FRAME_STREAMS_BLOCKED_BIDI || ty == FRAME_STREAMS_BLOCKED_UNI {
+        let limit = get_varint(d, mut at)?
+        if limit > MAX_STREAM_COUNT { return .None }
+        return .Some(.StreamsBlocked { bidi: ty == FRAME_STREAMS_BLOCKED_BIDI, limit })
+    }
+    if ty == FRAME_NEW_CONNECTION_ID {
+        let seq = get_varint(d, mut at)?
+        let retire_prior = get_varint(d, mut at)?
+        let len = get_uint(d, mut at, 1)?
+        if len == 0 || len > MAX_CID_LEN || retire_prior > seq { return .None }
+        let start = get_span(d, mut at, len)?
+        let token_at = get_span(d, mut at, 16)?
+        return .Some(.NewConnectionId { seq, retire_prior, at: start, len, token_at })
+    }
+    if ty == FRAME_RETIRE_CONNECTION_ID {
+        let seq = get_varint(d, mut at)?
+        return .Some(.RetireConnectionId { seq })
+    }
+    if ty == FRAME_PATH_CHALLENGE {
+        let data = get_uint(d, mut at, 8)?
+        return .Some(.PathChallenge { data })
+    }
+    if ty == FRAME_PATH_RESPONSE {
+        let data = get_uint(d, mut at, 8)?
+        return .Some(.PathResponse { data })
+    }
+    if ty == FRAME_CONNECTION_CLOSE || ty == FRAME_APPLICATION_CLOSE {
+        let code = get_varint(d, mut at)?
+        let frame: u64 = 0
+        if ty == FRAME_CONNECTION_CLOSE { frame = get_varint(d, mut at)? }
+        let len = get_varint(d, mut at)?
+        let start = get_span(d, mut at, len)?
+        return .Some(.Close { code, frame, application: ty == FRAME_APPLICATION_CLOSE, at: start, len })
+    }
+    if ty == FRAME_HANDSHAKE_DONE { return .Some(.HandshakeDone) }
+    .None
+}
+
+/// Appends an ACK frame for the packet numbers of `ranges`, the highest first, with as many
+/// ranges as fit in `room` bytes and at most `max_ranges`. `delay` is already scaled by the
+/// ack delay exponent. Answers false, with nothing appended, when not even the first range fits.
+fn put_ack(mut out: std.bytes.Bytes, ranges: Ranges, delay: u64, ecn: bool, ect0: u64, ect1: u64, ce: u64, room: u64, max_ranges: u64) -> bool {
+    let n = ranges.count()
+    if n == 0 { return false }
+    let top = ranges.at(n - 1)
+    let largest = top.end - 1
+    let first = top.end - 1 - top.start
+    let ecn_len: u64 = if ecn { varint_len(ect0) + varint_len(ect1) + varint_len(ce) } else { 0 }
+    let fixed = 1 + varint_len(largest) + varint_len(delay) + 8 + varint_len(first) + ecn_len
+    if fixed > room { return false }
+    let start = out.len()
+    out.push_byte(if ecn { FRAME_ACK_ECN.to_u8() } else { FRAME_ACK.to_u8() })
+    put_varint(mut out, largest)
+    put_varint(mut out, delay)
+    // The count is written in the widest form, since it is known only after the ranges.
+    let count_at = out.len()
+    out.push_u64_be(0xc000_0000_0000_0000)
+    put_varint(mut out, first)
+    let count: u64 = 0
+    let smallest = top.start
+    let i = n - 1
+    while i > 0 && count < max_ranges {
+        i -= 1
+        let r = ranges.at(i)
+        let gap = smallest - r.end - 1
+        let len = r.end - 1 - r.start
+        if out.len() - start + varint_len(gap) + varint_len(len) + ecn_len > room { break }
+        put_varint(mut out, gap)
+        put_varint(mut out, len)
+        smallest = r.start
+        count += 1
+    }
+    out.put_u64_be(count_at, 0xc000_0000_0000_0000 | count)
+    if ecn {
+        put_varint(mut out, ect0)
+        put_varint(mut out, ect1)
+        put_varint(mut out, ce)
+    }
+    true
+}
+
+/// How many bytes the header of a STREAM frame takes that carries an explicit length.
+fn stream_frame_overhead(id: u64, off: u64, len: u64) -> u64 {
+    1 + varint_len(id) + (if off > 0 { varint_len(off) } else { 0 }) + varint_len(len)
+}
+
+/// Appends the header of a STREAM frame with an explicit length; `len` bytes follow it.
+fn put_stream_header(mut out: std.bytes.Bytes, id: u64, off: u64, len: u64, fin: bool) {
+    let ty: u8 = 0x0a
+    if off > 0 { ty = ty | 0x04 }
+    if fin { ty = ty | 0x01 }
+    out.push_byte(ty)
+    put_varint(mut out, id)
+    if off > 0 { put_varint(mut out, off) }
+    put_varint(mut out, len)
+}
+
+fn put_close(mut out: std.bytes.Bytes, code: u64, frame: u64, application: bool, reason: [u8]) {
+    if application {
+        out.push_byte(FRAME_APPLICATION_CLOSE.to_u8())
+        put_varint(mut out, code)
+    } else {
+        out.push_byte(FRAME_CONNECTION_CLOSE.to_u8())
+        put_varint(mut out, code)
+        put_varint(mut out, frame)
+    }
+    put_varint(mut out, reason.len())
+    out.push_bytes(reason)
+}

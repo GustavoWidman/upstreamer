@@ -1,0 +1,229 @@
+namespace quic
+
+fn pattern(off: u64) -> u8 {
+    ((off * 31 + (off >> 8) * 7) & 0xff).to_u8()
+}
+
+fn pattern_bytes(off: u64, n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for i in 0..n { b.push_byte(pattern(off + i)) }
+    b
+}
+
+test "a receive buffer gives bytes back in order whatever order they came in" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let pool = PagePool.new()
+    let buf = RecvBuf.new()
+    let total: u64 = 40000
+    let out = std.bytes.Bytes.new()
+    let got: u64 = 0
+    let steps: u64 = 0
+    while got < total {
+        steps += 1
+        assert steps < 100000
+        // Mostly random pieces within a window above what was read, sometimes the next piece.
+        let off = if rng.below(4) == 0 { buf.read + buf.readable() } else { buf.read + rng.below(9000) }
+        let n = min_u64(1 + rng.below(1500), sub_or_zero(total, off))
+        let _ = buf.insert(mut pool, off, pattern_bytes(off, n), 8)
+        assert buf.got.count() <= 8
+        if rng.below(3) == 0 {
+            out.clear()
+            let n = buf.take(mut pool, mut out, 1 + rng.below(6000))
+            assert n == out.len()
+            for i in 0..n { assert out.byte(i) == pattern(got + i) }
+            got += n
+        }
+        assert buf.pages.len() <= 9000 / PAGE + 3
+    }
+    assert buf.readable() == 0
+    assert pool.used == 0
+}
+
+test "a receive buffer refuses a ninth separate range and takes what joins" {
+    let pool = PagePool.new()
+    let buf = RecvBuf.new()
+    for i in 0..8u64 {
+        assert buf.insert(mut pool, 100 + i * 10, pattern_bytes(100 + i * 10, 5), 8)
+    }
+    assert !buf.insert(mut pool, 500, pattern_bytes(500, 5), 8)
+    assert buf.insert(mut pool, 105, pattern_bytes(105, 5), 8)
+    assert buf.insert(mut pool, 0, pattern_bytes(0, 10), 8)
+    assert buf.readable() == 10
+    assert buf.high() == 175
+    // Bytes that were read already are dropped without a complaint.
+    let out = std.bytes.Bytes.new()
+    assert buf.take(mut pool, mut out, 4) == 4
+    assert buf.insert(mut pool, 0, pattern_bytes(0, 4), 8)
+    assert buf.insert(mut pool, 2, pattern_bytes(2, 4), 8)
+    assert buf.readable() == 6
+    buf.reset(mut pool)
+    assert pool.used == 0
+}
+
+test "a send buffer sends lost ranges again until every byte is acknowledged" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let s = SendBuf.new()
+    let total: u64 = 60000
+    let written: u64 = 0
+    // Ranges in flight, each either acknowledged or lost later.
+    let flight: Vec<Range> = []
+    let out = std.bytes.Bytes.new()
+    let steps: u64 = 0
+    while s.base < total {
+        steps += 1
+        assert steps < 200000
+        if written < total && s.unacked() < 20000 && rng.below(2) == 0 {
+            let n = min_u64(1 + rng.below(3000), total - written)
+            s.write(pattern_bytes(written, n))
+            written += n
+        }
+        if s.next(1 + rng.below(1200)) is .Some(r) {
+            out.clear()
+            s.copy_to(r, mut out)
+            assert out.len() == r.end - r.start
+            for i in 0..out.len() { assert out.byte(i) == pattern(r.start + i) }
+            flight.push(r)
+        }
+        if flight.len() > 0 && rng.below(2) == 0 {
+            let r = flight.swap_remove(rng.below(flight.len())) ?? Range { start: 0, end: 0 }
+            if rng.below(4) == 0 {
+                s.retransmit(r)
+            } else {
+                let _ = s.ack(r)
+            }
+        }
+        assert s.base <= s.sent && s.sent <= s.end
+        assert s.ring.len() <= 32768
+    }
+    assert !s.has_pending()
+    assert s.acked.is_empty() && s.lost.is_empty()
+}
+
+test "an id map finds what was put in and not what was taken out" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let m = IdMap.new(rng.next())
+    let model: Map<u64, u32> = Map.new()
+    for step in 0..3000u64 {
+        let key = rng.below(300) * 4
+        if rng.below(3) == 0 {
+            m.remove(key)
+            let _ = model.remove(key)
+        } else {
+            let v = rng.below(1000).to_u32()
+            m.insert(key, v)
+            model.insert(key, v)
+        }
+        assert m.len() == model.len()
+        let probe = rng.below(300) * 4
+        assert m.get(probe) == model.lookup(probe)
+    }
+}
+
+test "transport parameters round trip and refuse what is out of range" {
+    let p = Params.default()
+    p.max_idle_timeout_ms = 30000
+    p.initial_max_data = VARINT_MAX
+    p.initial_max_stream_data_bidi_local = 1250000
+    p.initial_max_stream_data_bidi_remote = 1250000
+    p.initial_max_stream_data_uni = 1250000
+    p.initial_max_streams_bidi = 100
+    p.initial_max_streams_uni = 100
+    p.active_connection_id_limit = 5
+    p.original_dcid = Cid.from(hex("8394c8f03e515708"))
+    p.has_original_dcid = true
+    p.initial_scid = Cid.from(hex("0011223344556677"))
+    p.has_initial_scid = true
+    p.has_reset_token = true
+    p.reset_token[3] = 9
+    let out = std.bytes.Bytes.new()
+    p.encode(mut out)
+    let .Some(q) = Params.decode(out, false) else { assert false; return }
+    assert q.max_idle_timeout_ms == 30000 && q.initial_max_data == VARINT_MAX
+    assert q.initial_max_streams_bidi == 100 && q.active_connection_id_limit == 5
+    assert q.has_original_dcid && q.original_dcid == p.original_dcid
+    assert q.has_initial_scid && q.initial_scid == p.initial_scid
+    assert q.has_reset_token && q.reset_token[3] == 9
+    assert q.max_ack_delay_ms == 25 && q.ack_delay_exponent == 3 && q.max_udp_payload_size == 65527
+    // A client may send none of the server's own parameters.
+    assert Params.decode(out, true) is .None
+    // The parameters of the ClientHello of RFC 9001 section A.2.
+    let rfc = hex("0408ffffffffffffffff05048000ffff07048000ffff0801100104800075300901100f088394c8f03e51570806048000ffff")
+    let .Some(c) = Params.decode(rfc, true) else { assert false; return }
+    assert c.initial_max_data == VARINT_MAX && c.initial_max_streams_bidi == 16 && c.max_idle_timeout_ms == 30000
+    assert c.initial_scid.is(hex("8394c8f03e515708"))
+    // Repeated, cut short, and out of range.
+    assert Params.decode(hex("01011e01011e"), true) is .None
+    assert Params.decode(hex("0104"), true) is .None
+    assert Params.decode(hex("0a0115"), true) is .None
+    assert Params.decode(hex("0e0101"), true) is .None
+    assert Params.decode(hex("03024000"), true) is .None
+    assert Params.decode(hex("0b0480004000"), true) is .None
+    assert Params.decode(hex("0c0100"), true) is .None
+    assert Params.decode(hex("01021e"), true) is .None
+    // An unknown parameter is skipped.
+    assert Params.decode(hex("7f0301aa"), true) is .Some(_)
+}
+
+test "random bytes never trap the header, frame and parameter readers" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let d = std.bytes.Bytes.new()
+    for round in 0..3000u64 {
+        d.clear()
+        let n = rng.below(80)
+        for i in 0..n {
+            // Small values are length fields more often than not.
+            d.push_byte(if rng.below(3) == 0 { rng.below(8).to_u8() } else { rng.below(256).to_u8() })
+        }
+        if parse_header(d, 0) is .Some(h) {
+            assert h.end <= d.len() && h.pn_off <= h.end
+            assert h.dcid_at + h.dcid_len <= d.len() && h.scid_at + h.scid_len <= d.len()
+            assert h.token_at + h.token_len <= d.len()
+        }
+        let at: u64 = 0
+        while at < d.len() {
+            let before = at
+            if read_frame(d, mut at) is .Some(f) {
+                assert at > before && at <= d.len()
+                if f is .Stream { at: start, len, .. } { assert start + len <= d.len() }
+                if f is .Crypto { at: start, len, .. } { assert start + len <= d.len() }
+            } else {
+                break
+            }
+        }
+        let _ = Params.decode(d, rng.below(2) == 0)
+    }
+}
+
+test "an ACK frame is read back as the ranges it was written from" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let ranges = Ranges.new()
+    let at: u64 = rng.below(5)
+    for i in 0..(1 + rng.below(40)) {
+        let len = 1 + rng.below(4)
+        let _ = ranges.insert(at, at + len)
+        at += len + 1 + rng.below(300)
+    }
+    let out = std.bytes.Bytes.new()
+    let room = 20 + rng.below(200)
+    assert put_ack(mut out, ranges, 77, true, 1, 2, 3, room, 64)
+    assert out.len() <= room
+    let pos: u64 = 0
+    let .Some(f) = read_frame(out, mut pos) else { assert false; return }
+    assert pos == out.len()
+    let Frame.Ack { largest, delay, first, count, at: ranges_at, ecn, ect0, ect1, ce } = f else { assert false; return }
+    assert delay == 77 && ecn && ect0 == 1 && ect1 == 2 && ce == 3
+    let n = ranges.count()
+    assert largest == ranges.at(n - 1).end - 1
+    assert largest - first == ranges.at(n - 1).start
+    let smallest = largest - first
+    let p = ranges_at
+    for i in 0..count {
+        let gap = get_varint(out, mut p) ?? 0
+        let len = get_varint(out, mut p) ?? 0
+        let top = smallest - gap - 2
+        let r = ranges.at(n - 2 - i)
+        assert top == r.end - 1 && top - len == r.start
+        smallest = top - len
+    }
+    assert count == n - 1 || out.len() + 16 > room
+}

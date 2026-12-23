@@ -1,0 +1,98 @@
+namespace quic
+
+const NO_SLOT: u32 = 0xffff_ffff
+
+/// A map from u64 keys to u32 values with open addressing. The keys are spread by a multiplier
+/// the owner draws at random, so a peer cannot choose keys that pile up.
+struct IdMap {
+    keys: Vec<u64>,
+    vals: Vec<u32>,
+    count: u64,
+    mult: u64,
+}
+
+fn IdMap.new(seed: u64) -> IdMap {
+    IdMap { keys: [], vals: [], count: 0, mult: seed | 1 }
+}
+
+fn IdMap.len(m: IdMap) -> u64 {
+    m.count
+}
+
+@overflow(wrap)
+fn IdMap.home(m: IdMap, key: u64) -> u64 {
+    let h = key * m.mult
+    (h ^ (h >> 32)) & (m.keys.len() - 1)
+}
+
+fn IdMap.get(m: IdMap, key: u64) -> Option<u32> {
+    if m.count == 0 { return .None }
+    let mask = m.keys.len() - 1
+    let i = m.home(key)
+    while m.vals[i] != NO_SLOT {
+        if m.keys[i] == key { return .Some(m.vals[i]) }
+        i = (i + 1) & mask
+    }
+    .None
+}
+
+fn IdMap.grow(mut m: IdMap) {
+    let old_keys = std.mem.take(mut m.keys)
+    let old_vals = std.mem.take(mut m.vals)
+    let cap = if old_keys.len() == 0 { 16 } else { old_keys.len() * 2 }
+    m.keys = Vec.filled(cap, 0u64)
+    m.vals = Vec.filled(cap, NO_SLOT)
+    m.count = 0
+    for i in 0..old_keys.len() {
+        if old_vals[i] != NO_SLOT {
+            m.insert(old_keys[i], old_vals[i])
+        }
+    }
+}
+
+/// Sets the value of `key`, which must not be `NO_SLOT`.
+fn IdMap.insert(mut m: IdMap, key: u64, val: u32) {
+    if (m.count + 1) * 2 > m.keys.len() { m.grow() }
+    let mask = m.keys.len() - 1
+    let i = m.home(key)
+    while m.vals[i] != NO_SLOT {
+        if m.keys[i] == key {
+            m.vals[i] = val
+            return
+        }
+        i = (i + 1) & mask
+    }
+    m.keys[i] = key
+    m.vals[i] = val
+    m.count += 1
+}
+
+fn IdMap.remove(mut m: IdMap, key: u64) {
+    if m.count == 0 { return }
+    let mask = m.keys.len() - 1
+    let i = m.home(key)
+    while m.vals[i] != NO_SLOT && m.keys[i] != key {
+        i = (i + 1) & mask
+    }
+    if m.vals[i] == NO_SLOT { return }
+    m.count -= 1
+    // Entries that were pushed past the hole move back into it.
+    let j = i
+    while true {
+        j = (j + 1) & mask
+        if m.vals[j] == NO_SLOT { break }
+        let k = m.home(m.keys[j])
+        let stays = if i <= j { i < k && k <= j } else { i < k || k <= j }
+        if !stays {
+            m.keys[i] = m.keys[j]
+            m.vals[i] = m.vals[j]
+            i = j
+        }
+    }
+    m.vals[i] = NO_SLOT
+}
+
+fn IdMap.clear(mut m: IdMap) {
+    for i in 0..m.vals.len() { m.vals[i] = NO_SLOT }
+    m.count = 0
+}

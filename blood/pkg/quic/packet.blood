@@ -1,0 +1,200 @@
+namespace quic
+
+const VERSION_1: u64 = 1
+/// How long the connection ids this endpoint issues are.
+const CID_LEN: u64 = 8
+const MAX_CID_LEN: u64 = 20
+/// The smallest datagram a client's Initial packet may arrive in, and the largest any datagram
+/// may be before the path is known to carry more (RFC 9000 section 14).
+const MIN_INITIAL_SIZE: u64 = 1200
+
+/// A connection id of either side: up to 20 bytes.
+@derive(Copy, Eq)
+struct Cid {
+    len: u64,
+    b: [u8; 20],
+}
+
+fn Cid.empty() -> Cid {
+    Cid { len: 0, b: [0u8; 20] }
+}
+
+/// The connection id in `d`, cut at 20 bytes.
+fn Cid.from(d: [u8]) -> Cid {
+    let c = Cid.empty()
+    c.len = min_u64(d.len(), MAX_CID_LEN)
+    for i in 0..c.len { c.b[i] = d[i] }
+    c
+}
+
+fn Cid.is(c: Cid, d: [u8]) -> bool {
+    if c.len != d.len() { return false }
+    for i in 0..c.len {
+        if c.b[i] != d[i] { return false }
+    }
+    true
+}
+
+fn Cid.put(c: Cid, mut out: std.bytes.Bytes) {
+    out.push_bytes(c.b[0..c.len])
+}
+
+/// The eight bytes of a connection id this endpoint issued, as one integer.
+fn Cid.key(c: Cid) -> u64 {
+    std.bytes.load_u64_be(c.b, 0)
+}
+
+fn Cid.from_key(key: u64) -> Cid {
+    let c = Cid.empty()
+    c.len = CID_LEN
+    for i in 0..8u64 { c.b[i] = (key >> (56 - 8 * i)).to_u8() }
+    c
+}
+
+@derive(Copy, Eq)
+enum Kind { Initial, ZeroRtt, Handshake, Retry, Short, Negotiation, Unsupported }
+
+/// What the unprotected part of a packet's header says. The `_at` fields are offsets into the
+/// datagram.
+@derive(Copy)
+struct Header {
+    kind: Kind,
+    version: u64,
+    dcid_at: u64,
+    dcid_len: u64,
+    scid_at: u64,
+    scid_len: u64,
+    token_at: u64,
+    token_len: u64,
+    /// Where the packet number starts.
+    pn_off: u64,
+    /// Where the packet ends. Another packet may follow a long header's.
+    end: u64,
+}
+
+/// Reads the header of the packet that starts at `start`. `.None` for what is no packet of
+/// QUIC version 1 and no packet of another version either.
+fn parse_header(d: [u8], start: u64) -> Option<Header> {
+    let n = d.len()
+    if start >= n { return .None }
+    let first = d[start]
+    let h = Header {
+        kind: .Short, version: 0, dcid_at: 0, dcid_len: 0, scid_at: 0, scid_len: 0,
+        token_at: 0, token_len: 0, pn_off: 0, end: n,
+    }
+    if first & 0x80 == 0 {
+        if first & 0x40 == 0 || n - start < 1 + CID_LEN { return .None }
+        h.dcid_at = start + 1
+        h.dcid_len = CID_LEN
+        h.pn_off = start + 1 + CID_LEN
+        return .Some(h)
+    }
+    let at = start + 1
+    h.version = get_uint(d, mut at, 4)?
+    h.dcid_len = get_uint(d, mut at, 1)?
+    h.dcid_at = get_span(d, mut at, h.dcid_len)?
+    h.scid_len = get_uint(d, mut at, 1)?
+    h.scid_at = get_span(d, mut at, h.scid_len)?
+    if h.version == 0 {
+        h.kind = .Negotiation
+        h.pn_off = at
+        return .Some(h)
+    }
+    if h.version != VERSION_1 {
+        h.kind = .Unsupported
+        return .Some(h)
+    }
+    if h.dcid_len > MAX_CID_LEN || h.scid_len > MAX_CID_LEN || first & 0x40 == 0 { return .None }
+    let ty = (first >> 4) & 3
+    if ty == 3 {
+        if n - at < TAG_LEN { return .None }
+        h.kind = .Retry
+        h.token_at = at
+        h.token_len = n - at - TAG_LEN
+        h.pn_off = n
+        return .Some(h)
+    }
+    if ty == 0 {
+        h.kind = .Initial
+        h.token_len = get_varint(d, mut at)?
+        h.token_at = get_span(d, mut at, h.token_len)?
+    } else if ty == 1 {
+        h.kind = .ZeroRtt
+    } else {
+        h.kind = .Handshake
+    }
+    let len = get_varint(d, mut at)?
+    if n - at < len { return .None }
+    h.pn_off = at
+    h.end = at + len
+    .Some(h)
+}
+
+fn put_pn(mut out: std.bytes.Bytes, pn: u64, pn_len: u64) {
+    for i in 0..pn_len {
+        out.push_byte((pn >> (8 * (pn_len - 1 - i))).to_u8())
+    }
+}
+
+/// Appends the header of an Initial or Handshake packet and answers where its Length field is:
+/// two bytes that `set_length` fills once the payload is known.
+fn put_long_header(mut out: std.bytes.Bytes, kind: Kind, dcid: Cid, scid: Cid, token: [u8], pn: u64, pn_len: u64) -> u64 {
+    let ty: u8 = if kind == .Initial { 0 } else { 2 }
+    out.push_byte(0xc0 | (ty << 4) | (pn_len - 1).to_u8())
+    out.push_u32_be(VERSION_1.to_u32())
+    out.push_byte(dcid.len.to_u8())
+    dcid.put(mut out)
+    out.push_byte(scid.len.to_u8())
+    scid.put(mut out)
+    if kind == .Initial {
+        put_varint(mut out, token.len())
+        out.push_bytes(token)
+    }
+    let len_at = out.len()
+    out.push_u16_be(0x4000)
+    put_pn(mut out, pn, pn_len)
+    len_at
+}
+
+/// Writes the Length of a long header: the packet number, the payload and the tag.
+fn set_length(mut out: std.bytes.Bytes, len_at: u64, len: u64) {
+    out.put_u16_be(len_at, ((len & 0x3fff) | 0x4000).to_u16())
+}
+
+fn put_short_header(mut out: std.bytes.Bytes, dcid: Cid, pn: u64, pn_len: u64, key_phase: bool, spin: bool) {
+    let first: u8 = 0x40 | (pn_len - 1).to_u8()
+    if key_phase { first = first | 0x04 }
+    if spin { first = first | 0x20 }
+    out.push_byte(first)
+    dcid.put(mut out)
+    put_pn(mut out, pn, pn_len)
+}
+
+/// Appends a Version Negotiation packet (RFC 9000 section 17.2.1) that answers a packet with
+/// the connection ids `dcid` and `scid`. `random` fills the bits that carry nothing.
+fn put_version_negotiation(mut out: std.bytes.Bytes, dcid: [u8], scid: [u8], random: u8) {
+    out.push_byte(0x80 | (random & 0x7f))
+    out.push_u32_be(0)
+    out.push_byte(scid.len().to_u8())
+    out.push_bytes(scid)
+    out.push_byte(dcid.len().to_u8())
+    out.push_bytes(dcid)
+    // A version reserved to exercise negotiation (section 15), then the one spoken here.
+    out.push_u32_be(0x0a1a2a3a)
+    out.push_u32_be(VERSION_1.to_u32())
+}
+
+/// Appends a Retry packet (section 17.2.5) to a client whose Initial had the destination id
+/// `odcid` and the source id `client`. `scratch` is overwritten.
+fn put_retry(mut out: std.bytes.Bytes, odcid: [u8], client: [u8], scid: Cid, token: [u8], random: u8, mut scratch: std.bytes.Bytes) {
+    let start = out.len()
+    out.push_byte(0xf0 | (random & 0x0f))
+    out.push_u32_be(VERSION_1.to_u32())
+    out.push_byte(client.len().to_u8())
+    out.push_bytes(client)
+    out.push_byte(scid.len.to_u8())
+    scid.put(mut out)
+    out.push_bytes(token)
+    let tag = retry_tag(odcid, out.view_range(start, out.len()), mut scratch)
+    out.push_bytes(tag)
+}

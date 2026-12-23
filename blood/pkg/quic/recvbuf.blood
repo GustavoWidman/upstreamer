@@ -1,0 +1,170 @@
+namespace quic
+
+/// How many bytes a page of received stream data holds.
+const PAGE: u64 = 4096
+const SLAB_PAGES: u64 = 64
+const NO_PAGE: u32 = 0xffff_ffff
+
+/// The pages every stream of an endpoint keeps received bytes in until they are read. A page
+/// that is given back is the next one handed out, so the pool is as large as the most bytes
+/// that were ever held at once.
+struct PagePool {
+    slabs: Vec<std.bytes.Bytes>,
+    free: Vec<u32>,
+    /// Pages handed out.
+    used: u64,
+}
+
+fn PagePool.new() -> PagePool {
+    PagePool { slabs: [], free: [], used: 0 }
+}
+
+fn PagePool.take(mut p: PagePool) -> u32 {
+    if p.free.len() == 0 {
+        let first = p.slabs.len() * SLAB_PAGES
+        p.slabs.push(std.bytes.Bytes.zeroed(SLAB_PAGES * PAGE))
+        let i = SLAB_PAGES
+        while i > 0 {
+            i -= 1
+            p.free.push((first + i).to_u32())
+        }
+    }
+    p.used += 1
+    p.free.pop() ?? 0
+}
+
+fn PagePool.give(mut p: PagePool, page: u32) {
+    p.used -= 1
+    p.free.push(page)
+}
+
+fn PagePool.write(mut p: PagePool, page: u32, at: u64, d: [u8], from: u64, n: u64) {
+    let id = page.to_u64()
+    p.slabs[id / SLAB_PAGES].copy_from_slice((id % SLAB_PAGES) * PAGE + at, d, from, n)
+}
+
+fn PagePool.read(p: PagePool, page: u32, at: u64, n: u64, mut out: std.bytes.Bytes) {
+    let id = page.to_u64()
+    let start = (id % SLAB_PAGES) * PAGE + at
+    out.push_bytes(p.slabs[id / SLAB_PAGES].view_range(start, start + n))
+}
+
+/// The bytes of a stream that arrived and were not read yet, in any order they came.
+struct RecvBuf {
+    /// The page of each `PAGE` bytes from offset `first * PAGE` on; `NO_PAGE` where none arrived.
+    pages: Vec<u32>,
+    first: u64,
+    /// The offset the next read starts at.
+    read: u64,
+    /// What arrived at or above `read`.
+    got: Ranges,
+}
+
+fn RecvBuf.new() -> RecvBuf {
+    RecvBuf { pages: [], first: 0, read: 0, got: Ranges.new() }
+}
+
+/// Gives every page back and forgets everything, for the next stream that uses the buffer.
+fn RecvBuf.reset(mut b: RecvBuf, mut pool: PagePool) {
+    for page in b.pages {
+        if page != NO_PAGE { pool.give(page) }
+    }
+    b.pages.clear()
+    b.first = 0
+    b.read = 0
+    b.got.clear()
+}
+
+/// One past the highest offset that arrived.
+fn RecvBuf.high(b: RecvBuf) -> u64 {
+    if b.got.last() is .Some(r) { r.end } else { b.read }
+}
+
+/// How many bytes a read can take now.
+fn RecvBuf.readable(b: RecvBuf) -> u64 {
+    if b.got.first() is .Some(r) {
+        if r.start <= b.read { return r.end - b.read }
+    }
+    0
+}
+
+/// Whether every byte below `end` arrived.
+fn RecvBuf.complete_to(b: RecvBuf, end: u64) -> bool {
+    b.read + b.readable() >= end
+}
+
+/// Whether `start..end` overlaps or touches a range that arrived, or the read offset.
+fn RecvBuf.joins(b: RecvBuf, start: u64, end: u64) -> bool {
+    if start <= b.read { return true }
+    let i = b.got.count()
+    while i > 0 {
+        i -= 1
+        let r = b.got.at(i)
+        if r.end < start { return false }
+        if r.start <= end { return true }
+    }
+    false
+}
+
+/// Stores `d`, which arrived at offset `off`. False, with nothing stored, when the bytes would
+/// be a separate range and `max_ranges` are held already: the caller treats their packet as lost.
+fn RecvBuf.insert(mut b: RecvBuf, mut pool: PagePool, off: u64, d: [u8], max_ranges: u64) -> bool {
+    let end = off + d.len()
+    if end <= b.read { return true }
+    let skip = sub_or_zero(b.read, off)
+    let start = off + skip
+    if b.got.count() >= max_ranges && !b.joins(start, end) { return false }
+    if b.pages.len() == 0 { b.first = b.read / PAGE }
+    let at = start
+    while at < end {
+        let index = at / PAGE - b.first
+        while b.pages.len() <= index { b.pages.push(NO_PAGE) }
+        if b.pages[index] == NO_PAGE { b.pages[index] = pool.take() }
+        let in_page = at % PAGE
+        let n = min_u64(PAGE - in_page, end - at)
+        pool.write(b.pages[index], in_page, d, at - off, n)
+        at += n
+    }
+    let _ = b.got.insert(start, end)
+    true
+}
+
+/// Appends up to `max` bytes to `out` in stream order and answers how many.
+fn RecvBuf.take(mut b: RecvBuf, mut pool: PagePool, mut out: std.bytes.Bytes, max: u64) -> u64 {
+    let n = min_u64(max, b.readable())
+    if n == 0 { return 0 }
+    let end = b.read + n
+    let at = b.read
+    while at < end {
+        let index = at / PAGE - b.first
+        let in_page = at % PAGE
+        let take = min_u64(PAGE - in_page, end - at)
+        pool.read(b.pages[index], in_page, take, mut out)
+        at += take
+    }
+    b.skip(mut pool, n)
+    n
+}
+
+/// Drops the next `n` bytes, which must be readable.
+fn RecvBuf.skip(mut b: RecvBuf, mut pool: PagePool, n: u64) {
+    let end = b.read + n
+    b.got.remove(b.read, end)
+    b.read = end
+    let done = min_u64(end / PAGE - b.first, b.pages.len())
+    if done > 0 {
+        for i in 0..done {
+            if b.pages[i] != NO_PAGE { pool.give(b.pages[i]) }
+        }
+        b.pages.drop_front(done)
+        b.first += done
+    }
+    if b.got.is_empty() {
+        // Nothing is held: a stream that waits for more keeps no page meanwhile.
+        for page in b.pages {
+            if page != NO_PAGE { pool.give(page) }
+        }
+        b.pages.clear()
+    }
+    if b.pages.len() == 0 { b.first = b.read / PAGE }
+}
