@@ -53,6 +53,6 @@ test "damaged dates never trap" (seed: u64) {
         let d = std.bytes.of_str(good[r.below(3)])
         d[r.below(d.len())] = r.below(256).to_u8()
         let _ = parse(d.view_of()[0..r.below(d.len() + 1)])
-        let _ = parse(d)
+        if parse(d) is .Some(t) { assert t > -62200000000 && t < 253402400000 }
     }
 }

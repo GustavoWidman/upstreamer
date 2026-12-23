@@ -362,3 +362,14 @@ test "random edits of a random target never trap" (seed: u64) {
         assert upstream(h).len() > 0
     }
 }
+
+test "make_lowercase lowers ASCII letters alone, at every length" {
+    for n in 0..40 {
+        for b in 0..256 {
+            let d: Vec<u8> = Vec.filled(n, b.to_u8())
+            let want = if b >= 65 && b <= 90 { b + 32 } else { b }
+            make_lowercase(mut d.view_of_mut())
+            for x in d { assert x.to_u64() == want }
+        }
+    }
+}

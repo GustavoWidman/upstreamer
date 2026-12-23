@@ -90,9 +90,47 @@ pub fn eq_ignore_case(a: [u8], b: [u8]) -> bool {
 }
 
 /// Lowercases the ASCII letters of `d` in place.
-@inline
 pub fn make_lowercase(mut d: [u8]) {
-    for i in 0..d.len() { d[i] = to_lower(d[i]) }
+    let n = d.len()
+    if n < 8 {
+        if n >= 4 {
+            lower_half(mut d, 0)
+            lower_half(mut d, n - 4)
+            return
+        }
+        for i in 0..n { d[i] = to_lower(d[i]) }
+        return
+    }
+    let i: u64 = 0
+    while n - i > 8 {
+        lower_word(mut d, i)
+        i += 8
+    }
+    // The last word may lie over the one before it: lowercase stays as it is.
+    lower_word(mut d, n - 8)
+}
+
+/// Lowercases `d[at..at + 4]`.
+@inline
+priv fn lower_half(mut d: [u8], at: u64) {
+    std.bytes.store_u32_le_slice(mut d, at, lower_lanes(std.bytes.load_u32_le(d, at).to_u64()).to_u32())
+}
+
+/// Lowercases `d[at..at + 8]`.
+@inline
+priv fn lower_word(mut d: [u8], at: u64) {
+    std.bytes.store_u64_le_slice(mut d, at, lower_lanes(std.bytes.load_u64_le(d, at)))
+}
+
+/// Lowercases eight bytes at once.
+@inline
+@overflow(wrap)
+priv fn lower_lanes(w: u64) -> u64 {
+    let low = w & 0x7f7f7f7f7f7f7f7f
+    // The top bit of a lane: from `A` on, and past `Z`, of the low seven bits.
+    let from_a = low + 0x3f3f3f3f3f3f3f3f
+    let past_z = low + 0x2525252525252525
+    w | ((from_a & ~past_z & ~w & 0x8080808080808080) >> 2)
 }
 
 /// Appends `d` percent-encoded, but for the bytes in `class`.
