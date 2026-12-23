@@ -121,11 +121,11 @@ priv fn seed_bytes(seed: [u8; 32], label: str, mut out: [u8]) requires out.len <
 }
 
 /// An ephemeral (EC)DHE key of one group.
-struct Ephemeral { priv group: tls.Group, priv scalar: [u8; 48] }
+pub struct Ephemeral { priv group: tls.Group, priv scalar: [u8; 48] }
 
 /// The key of `group` that `seed` gives: for the curves, the first candidate that is a valid
 /// scalar.
-fn Ephemeral.new(seed: [u8; 32], group: tls.Group) -> Ephemeral {
+pub fn Ephemeral.new(seed: [u8; 32], group: tls.Group) -> Ephemeral {
     let e = Ephemeral { group, scalar: [0; 48] }
     match group {
         tls.Group.X25519 => seed_bytes(seed, "x25519", mut e.scalar[0..32])
@@ -149,8 +149,9 @@ fn Ephemeral.new(seed: [u8; 32], group: tls.Group) -> Ephemeral {
     e
 }
 
-/// Appends the public key_exchange of the key (§4.2.8.2).
-fn Ephemeral.push_share(e: Ephemeral, mut out: std.bytes.Bytes) {
+/// Appends the public key_exchange of the key (§4.2.8.2), which is also the public value TLS 1.2
+/// sends for the group (RFC 8422 §5.4).
+pub fn Ephemeral.push_share(e: Ephemeral, mut out: std.bytes.Bytes) {
     match e.group {
         tls.Group.X25519 => out.push_bytes(std.crypto.x25519_public(tls.array32(e.scalar[0..32])))
         tls.Group.Secp256r1 => tls.p256_public(tls.array32(e.scalar[0..32]), mut out)
@@ -161,7 +162,7 @@ fn Ephemeral.push_share(e: Ephemeral, mut out: std.bytes.Bytes) {
 /// The shared secret with the peer's share (§7.4), in the first bytes of `out`; answers its
 /// length. A share of the wrong length, off its curve, or with an all-zero result is
 /// `illegal_parameter`.
-fn Ephemeral.shared(e: Ephemeral, peer: [u8], mut out: [u8; 48]) -> u64 fails { Alert } {
+pub fn Ephemeral.shared(e: Ephemeral, peer: [u8], mut out: [u8; 48]) -> u64 fails { Alert } {
     if peer.len != e.group.share_len() { fail alert(ILLEGAL_PARAMETER) }
     match e.group {
         tls.Group.X25519 => {
@@ -189,7 +190,7 @@ fn Ephemeral.shared(e: Ephemeral, peer: [u8], mut out: [u8; 48]) -> u64 fails { 
     }
 }
 
-fn Ephemeral.wipe(mut e: Ephemeral) { zero(mut e.scalar) }
+pub fn Ephemeral.wipe(mut e: Ephemeral) { zero(mut e.scalar) }
 
 /// The group of a wire code, among `GROUPS`.
 priv fn group_of(code: u16) -> Option<tls.Group> {

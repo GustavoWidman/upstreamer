@@ -230,7 +230,7 @@ priv fn hello_name(msg: [u8], body: Rd) -> Option<Rd> fails { Alert } {
 /// Writes `name` into `out` in lowercase without a trailing dot. False for what is no DNS name:
 /// an address, an empty name, one over 253 bytes, or a byte outside letters, digits, `-`, `_`
 /// and `.`.
-priv fn sni_normal(name: [u8], mut out: std.bytes.Bytes) -> bool {
+pub fn sni_normal(name: [u8], mut out: std.bytes.Bytes) -> bool {
     out.clear()
     let end: u64 = if name.len > 0 && name[name.len - 1] == 0x2e { name.len - 1 } else { name.len }
     if end == 0 || end > 253 { return false }

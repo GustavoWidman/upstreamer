@@ -226,6 +226,44 @@ pub fn Key.scheme(k: Key, offered: [u8]) -> Option<tls.SigScheme> {
     .None
 }
 
+/// The code of the scheme this key signs a TLS 1.2 key exchange with (RFC 5246 §7.4.3) among
+/// those the client offered, `offered` being the body of a `signature_algorithms` list. An RSA
+/// key signs with RSA-PSS when the client takes it, and with PKCS #1 v1.5 otherwise.
+pub fn Key.scheme12(k: Key, offered: [u8]) -> Option<u16> {
+    let wanted: [u16; 6] = match k.kind {
+        KeyKind.Ed25519 => [0x0807, 0x0807, 0x0807, 0x0807, 0x0807, 0x0807]
+        KeyKind.P256 => [0x0403, 0x0403, 0x0403, 0x0403, 0x0403, 0x0403]
+        KeyKind.P384 => [0x0503, 0x0503, 0x0503, 0x0503, 0x0503, 0x0503]
+        KeyKind.Rsa => [0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]
+    }
+    for want in wanted {
+        let at: u64 = 0
+        while at + 2 <= offered.len {
+            if std.bytes.load_u16_be(offered, at) == want { return .Some(want) }
+            at = at + 2
+        }
+    }
+    .None
+}
+
+/// `sign` under the scheme with the wire code `code`, which may also be `rsa_pkcs1_sha256`,
+/// `_sha384` or `_sha512`: what TLS 1.2 still signs a key exchange with.
+pub fn Key.sign_code(k: Key, code: u16, msg: [u8], seed: [u8; 32], mut out: std.bytes.Bytes) fails { tls.BadSignature } {
+    if tls.SigScheme.from_code(code) is .Some(scheme) {
+        k.sign(scheme, msg, seed, mut out)?
+        return
+    }
+    let hash: tls.HashAlg = match code {
+        0x0401 => tls.HashAlg.Sha256
+        0x0501 => tls.HashAlg.Sha384
+        0x0601 => tls.HashAlg.Sha512
+        _ => fail tls.BadSignature {}
+    }
+    if k.kind != KeyKind.Rsa { fail tls.BadSignature {} }
+    let sig: Vec<u8> = rsa_pkcs1_sign_message_secret(k.secret.view_of(), hash, msg, seed)?
+    out.push_bytes(sig.view_of())
+}
+
 /// Appends the signature of `msg` under `scheme`: ECDSA as DER with the nonce of RFC 6979,
 /// RSA-PSS salted from `seed`, which is 32 fresh random bytes.
 pub fn Key.sign(k: Key, scheme: tls.SigScheme, msg: [u8], seed: [u8; 32], mut out: std.bytes.Bytes) fails { tls.BadSignature } {

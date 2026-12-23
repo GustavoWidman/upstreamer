@@ -1214,6 +1214,53 @@ priv fn rsa_pss_sign_secret(secret: [u8], hash: tls.HashAlg, digest: [u8], salt:
     signature
 }
 
+priv const RSA_DIGEST_INFO_SHA256: [u8; 19] = [0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20]
+priv const RSA_DIGEST_INFO_SHA384: [u8; 19] = [0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30]
+priv const RSA_DIGEST_INFO_SHA512: [u8; 19] = [0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40]
+
+/// RSASSA-PKCS1-v1_5-SIGN (RFC 8017 §8.2.1) of `msg` hashed with `hash`. `blind_seed` is 32
+/// fresh random bytes for the blinding of the exponentiation. As with PSS, a signature that
+/// does not verify under the public key never leaves.
+priv fn rsa_pkcs1_sign_message_secret(secret: [u8], hash: tls.HashAlg, msg: [u8], blind_seed: [u8; 32]) -> Vec<u8> fails { tls.BadSignature } {
+    if !rsa_secret_wellformed(secret) { fail tls.BadSignature {} }
+    let k: u64 = rsa_secret_k(secret)
+    let n: [u8] = rsa_secret_n(secret)
+    let e: [u8] = rsa_secret_e(secret)
+    let hlen: u64 = hash.len()
+    let info: [u8; 19] = match hash {
+        tls.HashAlg.Sha256 => RSA_DIGEST_INFO_SHA256
+        tls.HashAlg.Sha384 => RSA_DIGEST_INFO_SHA384
+        _ => RSA_DIGEST_INFO_SHA512
+    }
+    // EMSA-PKCS1-v1_5 (§9.2): 00 01 FF.. 00 DigestInfo. A well-formed key has 256 bytes or more.
+    let padded: [u8; 512] = [0; 512]
+    defer zeroize_bytes(mut padded)
+    let digest_at: u64 = k - hlen
+    let info_at: u64 = digest_at - 19
+    padded[1] = 1
+    for i in 2..info_at - 1 { padded[i] = 0xff }
+    let _ = std.slice.copy_bytes(mut padded[info_at..digest_at], info)
+    tls.hash_into(hash, msg, mut padded[digest_at..k])
+    let signature: Vec<u8> = rsa_crt_sign(secret, padded[0..k], blind_seed)?
+    let check: [u8; 512] = [0; 512]
+    defer zeroize_bytes(mut check[0..k])
+    let ok: bool = tls.rsa_key_ok(n, e) && rsa_below(signature.view_of(), n)
+    if ok {
+        match rsa_exponent(e) {
+            Option.Some(exp) => {
+                rsa_ct_pub_modpow_into(signature.view_of(), exp, n, mut check[0..k])
+                ok = std.crypto.ct_eq_fixed(check[0..k], padded[0..k])
+            }
+            Option.None => { ok = false }
+        }
+    }
+    if !ok {
+        std.crypto.Wipe.wipe_in_place(mut signature)
+        fail tls.BadSignature {}
+    }
+    signature
+}
+
 priv fn rsa_pss_sign_message_secret(secret: [u8], hash: tls.HashAlg, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { tls.BadSignature } {
     let n: u64 = hash.len()
     let digest: [u8; 64] = [0; 64]
