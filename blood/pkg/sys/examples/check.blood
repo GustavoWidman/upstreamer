@@ -1,0 +1,194 @@
+/// Exercises every group of system calls once and prints what it saw: for a target the tests do
+/// not run on, such as a static musl binary on another host, and for signals, which would end
+/// the test runner.
+///
+/// It is a package of its own because `sys.Os` can only be provided from outside `sys`. In a
+/// workspace whose members are copies of `sys` and of this folder:
+/// `blood build sys_check.main --target x86_64-unknown-linux-musl -o check`
+namespace sys_check
+
+@target(os: "linux", os: "macos")
+priv shareable extern service Kill {
+    fn kill(pid: i32, signal: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn getpid() -> i32 = "getpid"
+}
+
+priv fn say(ok: bool, what: str, mut failed: u64) needs { std.sys.Stdio } {
+    if !ok { failed += 1 }
+    std.sys.Stdio.eprintln("${if ok { "ok  " } else { "FAIL" }} $what")
+}
+
+/// Waits until `fd` gives `want` bytes.
+priv fn gather(fd: i32, want: u64) -> std.bytes.Bytes needs { sys.Os } fails { std.os.Errno } {
+    let p = sys.Poller.open()?
+    p.add_reader(fd, 1)?
+    let b = std.bytes.Bytes.new()
+    while b.len() < want {
+        if p.wait(3000)? == 0 { break }
+        while true {
+            let n = try { sys.read(fd, mut b, 65536)? } catch { e => if sys.would_block(e) { 0 } else { fail e } }
+            if n < 65536 { break }
+        }
+    }
+    sys.Poller.close(move p)
+    b
+}
+
+priv fn tcp(at: std.sys.SocketAddr, mut failed: u64) needs { sys.Os, std.sys.Stdio } fails { std.os.Errno } {
+    let l = sys.listen_tcp(at)?
+    let c = sys.connect_tcp(sys.local_addr(l)?)?
+    let p = sys.Poller.open()?
+    p.add(c, 5 << 32)?
+    say(p.wait(2000)? > 0 && p.event(0).token == 5 << 32 && p.event(0).writable, "connect to ${sys.local_addr(l)?.text()}", mut failed)
+    sys.connect_result(c)?
+    let _ = sys.write2(c, b"one ", b"two ")?
+    p.add_reader(l, 6)?
+    let _ = p.wait(2000)?
+    let s = sys.accept(l)?
+    say(s.peer == sys.local_addr(c)?, "accept with the peer's address", mut failed)
+    let g = sys.Gather.new()
+    g.push(b"three ")
+    g.push(b"four")
+    let _ = g.write(c)?
+    say(gather(s.fd, 18)?.view_of() == b"one two three four", "gathered writes and reads", mut failed)
+    let file = sys.open_read(b"/etc/passwd", b"")?
+    let size = sys.facts(file)?.size
+    let at: u64 = 0
+    while at < size {
+        let n = sys.sendfile(s.fd, file, at, size - at)?
+        if n == 0 { break }
+        at += n
+    }
+    let whole = std.bytes.Bytes.new()
+    let _ = sys.pread(file, mut whole, 0, size)?
+    say(size > 0 && at == size && gather(c, size)?.view_of() == whole.view_of(), "sendfile of $size bytes", mut failed)
+    say(sys.unsent(s.fd) is .Some(_), "bytes not acknowledged", mut failed)
+    say(sys.is_reusable(c), "an idle connection is reusable", mut failed)
+    sys.close(s.fd)
+    let gone = false
+    while !gone {
+        let n = p.wait(2000)?
+        if n == 0 { break }
+        for i in 0..n { gone = gone || (p.event(i).token == 5 << 32 && p.event(i).hangup) }
+    }
+    say(gone, "the poller tells of a close", mut failed)
+    say(!sys.is_reusable(c), "a closed one is not", mut failed)
+    let broken = false
+    for _i in 0..100 {
+        broken = try { let _ = sys.write2(c, b"x", b"y")?; false } catch { e => sys.is_reset(e) }
+        if broken { break }
+    }
+    say(broken, "a write to it fails without a signal", mut failed)
+    sys.close(file)
+    sys.close(c)
+    sys.close(l)
+    sys.Poller.close(move p)
+}
+
+priv fn udp(bound: std.sys.SocketAddr, host: std.sys.SocketAddr, mut failed: u64) needs { sys.Os, std.sys.Stdio } fails { std.os.Errno } {
+    let s = sys.Udp.open(bound)?
+    let c = sys.Udp.open(host.with_port(0))?
+    let to = host.with_port(s.local().port())
+    let body: Vec<u8> = Vec.filled(10_000, 9u8)
+    let sent = c.send(to, c.local().ip(), 2, body, 1200)?
+    let n: u64 = 0
+    let good = true
+    let p = sys.Poller.open()?
+    p.add_reader(s.fd(), 1)?
+    while n < 9 && p.wait(2000)? > 0 {
+        let more = try { s.receive()? } catch { e => if sys.would_block(e) { 0 } else { fail e } }
+        for i in 0..more {
+            let d = s.datagram(i)
+            good = good && d.from == c.local() && d.to == to && d.ecn == 2 && d.len == (if n == 8 { 400u64 } else { 1200 })
+            n += 1
+        }
+    }
+    say(sent == 10_000 && n == 9 && good, "9 datagrams in one send to ${to.text()}, with addresses and ECN", mut failed)
+    let _ = s.send(c.local(), to.ip(), 0, b"pong", 0)?
+    p.add_reader(c.fd(), 2)?
+    let _ = p.wait(2000)?
+    say(c.receive()? == 1 && c.datagram(0).from == to, "the answer comes from ${to.text()}", mut failed)
+    sys.Udp.close(move s)
+    sys.Udp.close(move c)
+    sys.Poller.close(move p)
+}
+
+priv fn signals(fd: i32, mut failed: u64) needs { sys.Os, Kill, std.sys.Stdio } fails { std.os.Errno } {
+    let p = sys.Poller.open()?
+    p.add_reader(fd, 1)?
+    for number in [1i32, 2, 15] {
+        let _ = Kill.kill(Kill.getpid(), number)?
+        let woken = p.wait(2000)? == 1
+        let got = sys.next_signal(fd)
+        let want: sys.Signal = if number == 1 { .Hangup } else if number == 2 { .Interrupt } else { .Terminate }
+        say(woken && got == Option.Some(want) && sys.next_signal(fd) is .None, "signal $number arrives at the poller", mut failed)
+    }
+    sys.Poller.close(move p)
+}
+
+priv fn system(mut failed: u64) needs { sys.Os, std.sys.Stdio } fails { std.os.Errno } {
+    let cpus = sys.allowed_cpus()
+    let last = cpus[cpus.len() - 1]
+    sys.pin(last)?
+    say(!std.os.linux() || sys.allowed_cpus().len() == 1, "pinned to CPU $last of ${cpus.len()}", mut failed)
+    let f = sys.ProcessFacts.read()
+    let age = sys.wall_time().s - (f.start_us ?? 0).to_i64() / 1_000_000
+    say(f.resident_bytes is .Some(r) && r > 0, "resident ${f.resident_bytes ?? 0}, virtual ${f.virtual_bytes ?? 0}", mut failed)
+    say(f.open_fds is .Some(n) && n >= 3 && f.threads is .Some(t) && t > 0, "${f.open_fds ?? 0} descriptors of ${f.max_fds ?? 0}, ${f.threads ?? 0} threads, ${f.cpu_us} us of CPU", mut failed)
+    say(age >= -1 && age < 60, "started $age s ago", mut failed)
+}
+
+/// Asks for `localhost` and answers how the lookup ended.
+priv fn lookup() -> str needs { sys.Os, std.sys.Dns, std.tasks.Tasks } fails { std.os.Errno } {
+    let p = sys.Poller.open()?
+    let w = p.waker(9)?
+    let q = sys.open_questions()
+    let l = sys.Lookups.new(w)
+    let out: str = "no answer"
+    scope {
+        let t = fork { sys.answer_questions(q); 0u8 }
+        l.ask(q, 1, "localhost", 80)
+        for _i in 0..5 {
+            let _ = p.wait(1000) ?? 0
+            if l.next() is .Some(a) {
+                out = if a.addrs.len() > 0 { "ok" } else { a.error.clone() }
+                break
+            }
+        }
+        q.close()
+        let _ = std.tasks.Task.join_ok(move t)
+    }
+    sys.Lookups.release(move l)
+    sys.release_questions(move q)
+    sys.Poller.close(move p)
+    out
+}
+
+priv fn all(signal_fd: i32, mut failed: u64) needs { sys.Os, Kill, std.sys.Stdio, std.sys.Dns, std.tasks.Tasks } fails { std.os.Errno } {
+    let v6 = std.sys.SocketAddr.localhost_v6(0)
+    signals(signal_fd, mut failed)?
+    tcp(std.sys.SocketAddr.localhost(0), mut failed)?
+    tcp(v6, mut failed)?
+    udp(std.sys.SocketAddr.localhost(0), std.sys.SocketAddr.localhost(0), mut failed)?
+    udp(std.sys.SocketAddr.unspecified(0), std.sys.SocketAddr.localhost(0), mut failed)?
+    udp(std.sys.SocketAddr.unspecified_v6(0), v6, mut failed)?
+    let found = lookup()?
+    say(found == "ok", "localhost resolved on another thread: $found", mut failed)
+    system(mut failed)?
+}
+
+priv fn run() -> u8 needs { std.sys.Stdio, sys.Os, Kill, std.sys.Dns, std.tasks.Tasks } {
+    sys.ignore_sigpipe()
+    let failed: u64 = 0
+    try {
+        let fd = sys.open_signals()?
+        all(fd, mut failed)?
+    } catch { e => {
+        say(false, "${e.name()}: ${e.message()}", mut failed)
+    } }
+    if failed == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { sys.Os, Kill, std.sys.Dns.Live, std.tasks.PoolTasks } { run() }
+}

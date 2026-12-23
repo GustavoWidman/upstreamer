@@ -1,0 +1,7 @@
+Package {
+    name: "sys_check"
+    version: "0.1.0"
+    entry: "sys_check.main"
+    deps: [Dep { name: "sys", allow_ffi: true }]
+    ffi: Ffi { symbols: ["getpid", "kill"] }
+}
