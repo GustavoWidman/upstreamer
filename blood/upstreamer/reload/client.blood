@@ -1,0 +1,91 @@
+namespace upstreamer.reload
+
+/// How long a client waits for the whole exchange, in milliseconds.
+pub const PATIENCE: u64 = 75_000
+
+/// The longest line a client reads.
+priv const LINE_LIMIT: u64 = 65536
+
+/// Asks the process that listens at `path` to reload and waits for the outcome, at most
+/// `patience` milliseconds. Answers the status line of what serves once the reload is done.
+pub fn ask(path: str, patience: u64) -> str needs { sys.Os } fails { Error } {
+    let fd = try { std.os.unix_connect(path)? } catch { e => {
+        let why = upstreamer.os_error(e.code)
+        if e.code == std.os.ENOENT || e.code == std.os.ECONNREFUSED {
+            fail Error.Unreachable("no process listens at $path: $why")
+        }
+        fail Error.Unreachable("$path: $why")
+    } }
+    defer std.os.close_quiet(move fd)
+    let raw = fd.borrow().raw_fd()
+    let poller = try {
+        std.os.set_nonblocking(fd)?
+        sys.Poller.open()?
+    } catch { e => fail Error.Unreachable("$path: ${upstreamer.os_error(e.code)}") }
+    let link = Link {
+        fd: raw,
+        path: path.clone(),
+        patience,
+        deadline: std.perf.now_ns() + patience * 1_000_000,
+        read: std.bytes.Bytes.new(),
+        poller: move poller,
+    }
+    let reply: Result<str, Error> = try { .Ok(link.exchange(fd)?) } catch { e => .Err(e) }
+    let Link { poller, .. } = move link
+    sys.Poller.close(move poller)
+    match move reply { .Ok(status) => status, .Err(e) => fail e }
+}
+
+priv fn Link.exchange(mut link: Link, fd: std.os.Fd) -> str needs { sys.Os } fails { Error } {
+    try { link.poller.add_reader(link.fd, 0)? } catch { e => fail link.failed(e, "it greeted") }
+    let version = choose(link.line("it greeted")?.view_of())?
+    try {
+        std.os.send_all(fd, std.bytes.of_str(request(version)))?
+    } catch { e => fail link.failed(e, "it answered") }
+    outcome(link.line("it answered")?.view_of())?
+}
+
+priv struct Link { fd: i32, path: str, patience: u64, deadline: u64, read: std.bytes.Bytes, poller: sys.Poller }
+
+/// The next line, without its end. A connection that closes inside a line ends the line.
+priv fn Link.line(mut k: Link, before: str) -> std.bytes.Bytes needs { sys.Os } fails { Error } {
+    while true {
+        let size = k.read.len()
+        let end = std.bytes.find_byte(k.read, 0, size, '\n')
+        if end < size || size > LINE_LIMIT {
+            let line = std.bytes.Bytes.new()
+            line.push_bytes(k.read.view_of()[..end])
+            k.read.consume(std.num.min(end + 1, size))
+            return move line
+        }
+        let now = std.perf.now_ns()
+        if now >= k.deadline { fail k.silent() }
+        let n = try {
+            sys.read(k.fd, mut k.read, 4096)?
+        } catch { e => {
+            if !sys.would_block(e) { fail k.failed(e, before) }
+            // A turn at least every second, so the deadline holds however the wait ends.
+            let left = std.num.min((k.deadline - now) / 1_000_000 + 1, 1000)
+            let _ = k.poller.wait(left.to_i32()) ?? 0
+            continue
+        } }
+        if n == 0 {
+            if size == 0 { fail k.gone(before) }
+            return std.mem.take(mut k.read)
+        }
+    }
+    fail k.silent()
+}
+
+priv fn Link.silent(k: Link) -> Error {
+    .Unreachable("no answer from the process at ${k.path} in ${k.patience / 1000} s")
+}
+
+priv fn Link.gone(k: Link, before: str) -> Error {
+    .Unreachable("the process at ${k.path} closed the connection before $before; if it handed over meanwhile, ask again")
+}
+
+priv fn Link.failed(k: Link, e: std.os.Errno, before: str) -> Error {
+    if e.code == std.os.EPIPE || sys.is_reset(e) { return k.gone(before) }
+    .Unreachable("${k.path}: ${upstreamer.os_error(e.code)}")
+}

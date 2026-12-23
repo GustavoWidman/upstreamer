@@ -1,3 +1,82 @@
 namespace upstreamer
 
-pub fn main() -> u8 { 0 }
+// Exit codes: 0 done, 1 an invalid config or a reload that failed, 2 misuse, 3 a failure at run
+// time. Results go to stdout, everything else to stderr.
+
+priv const OK: u8 = 0
+priv const INVALID: u8 = 1
+priv const USAGE: u8 = 2
+priv const FAILURE: u8 = 3
+
+pub bundle System = { sys.Os, std.sys.Stdio, std.sys.Env, std.sys.Fs }
+
+pub fn main() -> u8 {
+    provide { sys.Os, std.sys.Host } {
+        let args = std.os.args()
+        let command = try { cli.parse(args)? } catch { cli.Misuse { why } => {
+            std.sys.Stdio.eprintln("upstreamer: $why\n${cli.USAGE}")
+            return USAGE
+        } }
+        match move command {
+            .Help => { say("${cli.USAGE}\n"); OK }
+            .Example(name) => example(name)
+            .Convert(path) => convert(path)
+            .Reload(path) => ask_to_reload(path)
+            .Run(_) | .Check { .. } | .Fragment(_) => FAILURE
+        }
+    }
+}
+
+/// Writes to stdout. A reader that went away is not a failure.
+priv fn say(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+priv fn example(name: Option<str>) -> u8 needs { std.sys.Stdio } {
+    let all = examples.all()
+    let .Some(name) = name else {
+        say(all[0].text)
+        return OK
+    }
+    if name == "--list" {
+        for e in all { say("${e.name}${" ".repeat(18 - e.name.len())}${e.about}\n") }
+        return OK
+    }
+    for e in all {
+        if e.name == name {
+            say(e.text)
+            return OK
+        }
+    }
+    let names = std.text.join([e.name.clone() for e in all], ", ")
+    complain("upstreamer: no example named ${cli.quote(name)}; the examples are $names")
+    USAGE
+}
+
+priv fn convert(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let d = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { kind, .. } => {
+        complain("$path: cannot read: ${os_error(errno_of(kind))}")
+        return FAILURE
+    } }
+    try {
+        say(config.convert(config.Format.of(path), d)?)
+        OK
+    } catch { config.Error { message, .. } => {
+        complain("$path: $message")
+        INVALID
+    } }
+}
+
+priv fn ask_to_reload(path: str) -> u8 needs { sys.Os, std.sys.Stdio, std.sys.Env } {
+    try {
+        say("${reload.ask(path, reload.PATIENCE)?}\n")
+        OK
+    } catch { e => {
+        // systemd gives a service's reload command the service's main process in MAINPID.
+        let (text, code) = reload.report(e, std.sys.Env.var("MAINPID") is .Some(_))
+        complain("upstreamer: $text")
+        code
+    } }
+}

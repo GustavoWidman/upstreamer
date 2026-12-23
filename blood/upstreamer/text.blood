@@ -1,0 +1,22 @@
+namespace upstreamer
+
+/// What the system says of an error number: `Address already in use (os error 48)`.
+pub fn os_error(code: i32) -> str { "${(std.os.Errno { code }).message()} (os error $code)" }
+
+/// The error number behind a failure of `std.sys`.
+pub fn errno_of(kind: std.sys.IoKind) -> i32 {
+    match kind {
+        .NotFound => std.os.ENOENT,
+        .Denied => std.os.EACCES,
+        .Exists => std.os.EEXIST,
+        .NotDir => std.os.ENOTDIR,
+        .IsDir => std.os.EISDIR,
+        .Invalid => std.os.EINVAL,
+        .NotEmpty => std.os.ENOTEMPTY,
+        .TimedOut => std.os.ETIMEDOUT,
+        .BrokenPipe => std.os.EPIPE,
+        .UnexpectedEof => std.os.EIO,
+        .WouldBlock => std.os.EAGAIN,
+        .Other { code } => code,
+    }
+}

@@ -2,4 +2,9 @@
 Package {
     name: "upstreamer"
     entry: "upstreamer.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "config" }
+        Dep { name: "sys" }
+    ]
 }
