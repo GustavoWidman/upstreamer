@@ -1,0 +1,179 @@
+namespace plan
+
+/// A plan whose route `i`, for the path `/i`, proxies as the `i`th of `proxies` says.
+fn proxied(proxies: Vec<str>) -> Compiled fails { Refused } {
+    let routes = ""
+    for i in 0..proxies.len() {
+        if i > 0 { routes.push(",") }
+        routes.push("{'when':{'path':'/$i'},'proxy':${proxies[i]}}")
+    }
+    built(site("[$routes]"))?
+}
+
+fn proxy_step(p: Plan, i: u64) -> ProxyPlan fails { Refused } {
+    if p.sites[0].routes.steps[i].action is .Answer { terminal: .Proxy(x), .. } { return x.clone() }
+    fail Refused { messages: ["no proxy"] }
+}
+
+fn pool_of(p: Plan, i: u64) -> PoolPlan fails { Refused } {
+    let .Pool(id) = proxy_step(p, i)?.to else { fail Refused { messages: ["no pool"] } }
+    p.pools[id.to_u64()].clone()
+}
+
+fn origin_text(url: str) -> str {
+    try {
+        let o = parse_origin(url)?
+        "${o.https} ${o.host} ${o.port} ${if o.addr is .Some(a) { a.text() } else { "name" }}"
+    } catch { BadOrigin { why } => why }
+}
+
+test "origins" {
+    for (url, want) in [
+        ("http://127.0.0.1:7979", "false 127.0.0.1 7979 127.0.0.1:7979"),
+        ("https://[::1]", "true ::1 443 [::1]:443"),
+        ("HTTP://Storage:9000/", "false storage 9000 name"),
+        ("127.0.0.1:80", "write it as http://host:port or https://host:port"),
+        ("ftp://a", "write it as http://host:port or https://host:port"),
+        ("http://", "no host"),
+        ("http:///", "no host"),
+        ("http://a:0", "not a port"),
+        ("http://a:65536", "not a port"),
+        ("http://a/x", "an upstream has no path; use `rewrite` or `stripPrefix`"),
+        ("http://u@a", "an upstream has no user info"),
+        ("http://:80", "no host"),
+        ("http://[zz]:1", "not an IPv6 address"),
+        ("http://[::1", "unclosed `[`"),
+        ("http://a b", "not a host name"),
+    ] {
+        assert origin_text(url) == want
+    }
+}
+
+test "a list is a pool with every default" {
+    let p = proxied(["{'to':['http://10.0.0.1:80','http://10.0.0.2:80']}"])?.plan
+    assert pool_of(p, 0)? == PoolPlan {
+        members: [Member { origin: 0, weight: 1 }, Member { origin: 1, weight: 1 }],
+        balance: .RoundRobin, retries: 1, fail_statuses: StatusSet.new(),
+        passive: .Some(Passive { max_fails: 3, cooldown_s: 10 }),
+    }
+    assert p.origins[0].probe.is_none() && p.origins[1].probe.is_none()
+}
+
+test "a single origin has no pool unless a health or retry setting names it" {
+    let c = proxied([
+        "{'to':'http://10.0.0.1:80','balance':'p2c'}",
+        "{'to':['http://10.0.0.1:80']}",
+        "{'to':'http://10.0.0.1:80','retries':2}",
+        "{'to':'http://10.0.0.1:80','health':{}}",
+    ])?
+    assert proxy_step(c.plan, 0)?.to == Target.Origin(0)
+    assert proxy_step(c.plan, 1)?.to == Target.Origin(0)
+    assert pool_of(c.plan, 2)?.retries == 2
+    assert pool_of(c.plan, 3)?.retries == 0
+    assert c.plan.pools.len() == 2 && c.plan.origins.len() == 1
+    assert lines(c.warnings) == ["warning: /sites/0/routes/0/proxy/balance: `balance` has no effect on a single origin"]
+}
+
+test "equal origins and equal pools are one" {
+    let p = proxied([
+        "'http://127.0.0.1:9000'",
+        "{'to':'http://127.0.0.1:9000/','headers':{'X-A':false}}",
+        "{'to':['http://a:1','http://b:1']}",
+        "{'to':['http://A:1','http://b:1']}",
+        "'https://a:1'",
+    ])?.plan
+    assert proxy_step(p, 1)?.to == Target.Origin(0)
+    assert p.pools.len() == 1 && p.origins.len() == 4
+    let x = proxy_step(p, 1)?
+    assert x.headers.len() == 1 && x.headers[0].name.lower == "x-a" && x.headers[0].value.is_none()
+    assert x.dial_timeout == 5000 && x.response_header_timeout.is_none() && x.tunnel_idle.is_none() && !x.early_hints
+    assert p.origins[0].idle == 120_000
+    assert p.origins[3].tls == .Some(OriginTls { server_name: .Some("a"), verify: true })
+}
+
+test "a step writes the fields its headers do not name" {
+    let p = proxied([
+        "'http://a:1'",
+        "{'to':'http://a:1','headers':{'X-Forwarded-For':'x','X-Real-IP':null}}",
+        "{'to':'http://a:1','clientAddressHeaders':false}",
+    ])?.plan
+    let f = proxy_step(p, 0)?.forwarding
+    assert f == Forwarding { forwarded_for: true, forwarded_proto: true, forwarded_host: true, chain: false, client: 0x3ff }
+    let named = proxy_step(p, 1)?.forwarding
+    assert !named.forwarded_for && named.forwarded_host && named.client == 0x3fe
+    assert proxy_step(p, 2)?.forwarding.client == 0
+}
+
+test "weights, policies, fail statuses and hash keys" {
+    let p = proxied(["{'to':[{'url':'http://10.0.0.1:80','weight':5},{'url':'http://10.0.0.2:80','weight':0}],'balance':{'hash':'{remote_host}'},'failStatuses':[502,503],'retries':3,'health':{'passive':{'maxFails':0}}}"])?.plan
+    let x = pool_of(p, 0)?
+    assert x.members == [Member { origin: 0, weight: 5 }, Member { origin: 1, weight: 0 }]
+    assert x.balance == Balance.Hash(.RemoteHost)
+    assert x.fail_statuses.contains(503) && !x.fail_statuses.contains(500)
+    assert x.retries == 3 && x.passive.is_none()
+    let q = proxied([
+        "{'to':['http://a:1','http://b:1'],'balance':'leastRequests'}",
+        "{'to':['http://a:1','http://b:1'],'balance':'p2c'}",
+        "{'to':['http://a:1','http://b:1'],'balance':'roundRobin','health':{'passive':{'cooldown':'1500ms'}}}",
+    ])?.plan
+    assert pool_of(q, 0)?.balance == Balance.LeastRequests
+    assert pool_of(q, 1)?.balance == Balance.P2c
+    assert pool_of(q, 2)?.balance == Balance.RoundRobin
+    assert pool_of(q, 2)?.passive == .Some(Passive { max_fails: 3, cooldown_s: 2 })
+}
+
+fn probe_of(p: Plan, i: u64) -> Probe fails { Refused } {
+    let .Some(x) = p.origins[i].probe.clone() else { fail Refused { messages: ["no probe"] } }
+    x
+}
+
+test "an active check belongs to each origin with its own host" {
+    let p = proxied(["{'to':['http://10.0.0.1:8080','https://storage.lan','http://[::1]:80'],'health':{'active':{'path':'/healthz?full=1','expect':[200,204]}}}"])?.plan
+    let x = probe_of(p, 0)?
+    assert x.request == "GET /healthz?full=1 HTTP/1.1\r\nHost: 10.0.0.1:8080\r\nUser-Agent: upstreamer-health-check\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    assert probe_of(p, 1)?.request.contains("\r\nHost: storage.lan\r\n")
+    assert probe_of(p, 2)?.request.contains("\r\nHost: [::1]\r\n")
+    assert x.interval == 10_000 && x.timeout == 2000 && x.healthy_after == 2 && x.unhealthy_after == 3
+    assert x.expect.contains(204) && !x.expect.contains(301)
+    let q = proxied(["{'to':['http://10.0.0.1:80','http://10.0.0.2:80'],'health':{'active':{'path':'/','host':'app.internal'}}}"])?.plan
+    let y = probe_of(q, 0)?
+    assert y.request.contains("\r\nHost: app.internal\r\n")
+    assert y.expect.contains(302) && !y.expect.contains(404)
+}
+
+test "one origin has one health check" {
+    let a = "{'to':['http://10.0.0.1:80','http://10.0.0.2:80'],'health':{'active':{'path':'/a'}}}"
+    let b = "{'to':['http://10.0.0.1:80','http://10.0.0.3:80'],'health':{'active':{'path':'/b'}}}"
+    let got = try { let _ = proxied([a.clone(), b])?; fine() } catch { Refused { messages } => messages }
+    assert got == ["/sites/0/routes/1/proxy/to/0: origin http://10.0.0.1:80 already has another health check from another proxy step; one origin has one health check"]
+    assert proxied(["'http://10.0.0.1:80'", a.clone(), a.clone()])?.plan.origins[0].probe.is_some()
+}
+
+test "targets that mean nothing are refused at their pointer" {
+    for (proxy, want) in [
+        ("{'to':[]}", "to: list at least one origin"),
+        ("{'to':[{'url':'http://a:1','weight':1001},'http://b:1']}", "to/0/weight: weight 1001 is above 1000"),
+        ("{'to':[{'url':'http://a:1','weight':0},{'url':'http://b:1','weight':0}]}",
+            "to: every origin has weight 0, so none would ever be picked"),
+        ("{'to':['http://a:1','http://A:1/']}", "to/1: origin http://A:1/ is listed twice; give it one entry with a weight"),
+        ("{'to':['http://a:1','http://b:1'],'failStatuses':[503,600]}", "failStatuses/1: 600 is not an HTTP status (100 to 599)"),
+        ("{'to':['http://a:1','http://b:1'],'balance':{'hash':'{re.1}'}}", "balance/hash: "),
+        ("{'to':['http://a:1','http://b:1'],'health':{'passive':{'cooldown':'500ms'}}}",
+            "health/passive/cooldown: an ejection lasts at least 1s"),
+        ("{'to':['http://a:1','http://b:1'],'health':{'active':{'path':'health'}}}",
+            "health/active/path: \"health\" is not a request path: start it with / and leave out spaces"),
+        ("{'to':['http://a:1','http://b:1'],'health':{'active':{'path':'/','expect':[700]}}}",
+            "health/active/expect/0: 700 is not an HTTP status (100 to 599)"),
+        ("{'to':['http://a:1','http://b:1'],'health':{'active':{'path':'/','unhealthyAfter':0}}}",
+            "health/active/unhealthyAfter: count at least 1"),
+        ("{'to':['http://a:1','http://b:1'],'health':{'active':{'path':'/','timeout':'50ms'}}}",
+            "health/active/timeout: 50ms is shorter than 100ms"),
+        ("{'to':['http://a:1','https://b:1'],'tlsSkipVerify':true}", "tlsSkipVerify: tlsSkipVerify applies to an https upstream"),
+        ("{'to':{'kubernetes':{'namespace':'n','service':'s','port':80}}}",
+            "to/kubernetes: this upstreamer is built without Kubernetes support; use the `kubernetes` package"),
+    ] {
+        let got = errors(site("[{'proxy':$proxy}]"))
+        assert got.len() == 1
+        assert got[0].starts_with("/sites/0/routes/0/proxy/$want")
+    }
+}

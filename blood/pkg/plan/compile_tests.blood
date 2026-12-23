@@ -1,0 +1,353 @@
+namespace plan
+
+fn hsts_of(top: str, own: str) -> Option<str> fails { Refused } {
+    built("{'version':1,$top'sites':[{'name':'a','hosts':['a.example'],$own}]}")?.plan.sites[0].hsts.clone()
+}
+
+fn files_tls(more: str) -> str { "'tls':{'cert':'/a','key':'/b'$more}" }
+
+test "HSTS is on by default exactly where plain HTTP is redirected" {
+    assert hsts_of("", files_tls(""))? == .Some("max-age=31536000")
+    assert hsts_of("", files_tls(",'redirectHttp':false"))?.is_none()
+    assert hsts_of("", "${files_tls("")},'listen':['127.0.0.1:8443']")?.is_none()
+    assert hsts_of("'listen':{'http':[]},", files_tls(""))?.is_none()
+    assert hsts_of("", "'routes':[]")?.is_none()
+}
+
+test "HSTS set on a site overrides the default" {
+    assert hsts_of("", files_tls(",'hsts':false"))?.is_none()
+    assert hsts_of("", files_tls(",'redirectHttp':false,'hsts':true"))? == .Some("max-age=31536000")
+    assert hsts_of("", "${files_tls(",'hsts':{'maxAge':0}")},'listen':['127.0.0.1:8443']")? == .Some("max-age=0")
+    assert hsts_of("", files_tls(",'hsts':{'maxAge':600,'includeSubDomains':true}"))?
+        == .Some("max-age=600; includeSubDomains")
+    assert hsts_of("", files_tls(",'hsts':{'maxAge':63072000,'includeSubDomains':true,'preload':true}"))?
+        == .Some("max-age=63072000; includeSubDomains; preload")
+}
+
+fn hsts_site(hsts: str) -> str {
+    "{'version':1,'sites':[{'name':'a','hosts':['a.example'],'tls':{'cert':'/a','key':'/b','hsts':$hsts}}]}"
+}
+
+test "HSTS preload needs includeSubDomains and a year" {
+    let refused = "/sites/0/tls/hsts/preload: the preload list (hstspreload.org) takes only a policy with `includeSubDomains` and a `maxAge` of at least 31536000 (one year)"
+    assert errors(hsts_site("{'preload':true}")) == ["$refused"]
+    assert errors(hsts_site("{'preload':true,'includeSubDomains':true,'maxAge':31535999}")) == ["$refused"]
+    assert errors(hsts_site("{'preload':true,'includeSubDomains':true,'maxAge':31536000}")) == ["compiled"]
+}
+
+test "the header field limit is capped at the parser's table" {
+    assert built("{'version':1,'limits':{'maxHeaderFields':256},'sites':[]}")?.plan.server.max_header_fields == 256
+    assert errors("{'version':1,'limits':{'maxHeaderFields':257},'sites':[]}")
+        == ["/limits/maxHeaderFields: maxHeaderFields is 257; the largest supported value is 256"]
+}
+
+test "server settings have their defaults" {
+    let p = built("{'version':1,'workers':3,'timeouts':{'header':'3s'},'limits':{'maxStreams':7},'sites':[]}")?.plan
+    assert p.server == ServerParams { header_timeout: 3000, max_streams: 7 }
+    assert p.workers == .Some(3)
+    assert p.generation == 1
+}
+
+test "constant matchers fold" {
+    let c = built(site("[{'when':{'value':'x','in':['x']},'set':{'a':'1'}},{'when':{'path':'*','method':'GET'},'set':{'b':'1'}},{'when':{'value':'x','in':['y']},'set':{'c':'1'}},{'when':{'none':[{'path':'*'}]},'set':{'d':'1'}},{'error':404}]"))?
+    assert c.plan.sites[0].routes.steps.len() == 3
+    assert c.plan.sites[0].routes.steps[0].when.is_none()
+    assert c.plan.sites[0].routes.steps[1].when is .Some(.Test(.Method(_)))
+    assert c.warnings.len() == 2
+    assert c.warnings[0].text().contains("can never hold")
+}
+
+test "the tests of a matcher run cheapest first" {
+    let p = built(site("[{'when':{'file':{'root':'/srv','paths':['{path}']},'pathRegex':'^/a','query':{'k':'v'},'path':'/a*','any':[{'pathRegex':'b'},{'path':'/c'}]},'error':404}]"))?.plan
+    let costs: Vec<u8> = []
+    if p.sites[0].routes.steps[0].when is .Some(.All(tests)) { costs = [t.cost() for t in tests] }
+    assert costs == [0u8, 1, 2, 2, 3]
+    if p.sites[0].routes.steps[0].when is .Some(.All(tests)) {
+        assert tests[2] is .Test(.PathRegex { .. })
+        assert tests[3] is .Any(items) && items[0] is .Test(.Path(_))
+    }
+}
+
+test "groups are kept only by the regex whose step reads them" {
+    let p = built(site("[{'when':{'pathRegex':'^/(a)$$'},'rewrite':'/{re.1}'},{'when':{'pathRegex':'^/(a)$$'},'rewrite':'/b'},{'when':{'path':'/x*','value':'{host}','regex':'(b)'},'rewrite':'/{re.1}'}]"))?.plan
+    assert p.sites[0].routes.steps[0].when is .Some(.Test(.PathRegex { captures: true, .. }))
+    assert p.sites[0].routes.steps[1].when is .Some(.Test(.PathRegex { captures: false, .. }))
+    assert p.sites[0].routes.steps[2].when is .Some(.All(tests)) && tests[1] is .Test(.ValueRegex { captures: true, .. })
+    assert p.regexes.len() == 2 && p.groups.len() == 2
+    assert p.groups[0].is_some() && p.groups[1].is_some()
+    let none = built(site("[{'when':{'pathRegex':'^/(a)$$'},'rewrite':'/b'}]"))?.plan
+    assert none.groups.len() == 1 && none.groups[0].is_none()
+}
+
+test "matchers that say nothing are refused at their key" {
+    for (when, want) in [
+        ("{'path':'x'}", "path: \"x\": a path pattern starts with `/` or `*`"),
+        ("{'path':['/a','x']}", "path/1: \"x\": a path pattern starts with `/` or `*`"),
+        ("{'method':'G T'}", "method: \"G T\" is not a method"),
+        ("{'method':['GET','']}", "method/1: \"\" is not a method"),
+        ("{'header':{'a b':'x'}}", "header/a b: not a header field name"),
+        ("{'headerRegex':{'a/b':'x'}}", "headerRegex/a~1b: not a header field name"),
+        ("{'value':'x'}", "value: `value` is compared with exactly one of `in` or `regex`"),
+        ("{'value':'x','in':['x'],'regex':'x'}", "value: `value` is compared with exactly one of `in` or `regex`"),
+        ("{'in':['x']}", "in: `in` compares a `value`; add one"),
+        ("{'regex':'x'}", "regex: `regex` compares a `value`; add one"),
+        ("{'file':{'root':'/srv','paths':[]}}", "file/paths: list at least one path to try"),
+        ("{'any':[{'path':'/a'},{'path':'x'}]}", "any/1/path: \"x\": a path pattern starts with `/` or `*`"),
+    ] {
+        assert errors(site("[{'when':$when,'error':404}]")) == ["/sites/0/routes/0/when/$want"]
+    }
+}
+
+test "an include's steps, headers and error routes join the site's" {
+    let c = built_with(
+        "{'version':1,'sites':[{'name':'a','hosts':['a.example'],'headers':{'X-A':'1'},'errors':[{'status':[500],'routes':[{'respond':{}}]}],'routes':[{'include':'/f.json'},{'error':410}]}]}",
+        files([("/f.json", "{'fragment':1,'headers':{'X-B':'2'},'routes':[{'set':{'v':'1'}},{'set':{'w':'2'}}],'errors':[{'routes':[{'respond':{}}]}]}")]),
+    )?
+    let s = c.plan.sites[0].clone()
+    assert s.routes.steps.len() == 3
+    assert s.headers.len() == 2
+    assert s.errors.len() == 2
+    assert s.errors[0].statuses == [500u16]
+    assert s.errors[1].statuses.len() == 0
+}
+
+test "a header set by the site and by a fragment is an error" {
+    let got = errors_with(
+        "{'version':1,'sites':[{'name':'a','hosts':['a.example'],'headers':{'X-A':'1'},'routes':[{'include':'/f.json'}]}]}",
+        files([("/f.json", "{'fragment':1,'headers':{'x-a':'2'},'routes':[]}")]),
+    )
+    assert got == ["/f.json:/headers/x-a: a: the site already sets this header (/sites/0/headers/X-A); set it in one place"]
+}
+
+test "a problem inside a fragment names the fragment and the site" {
+    let got = errors_with(site("[{'include':'/f.json'}]"),
+        files([("/f.json", "{'fragment':1,'routes':[{'name':'x','rewrite':'{nope}'}]}")]))
+    assert got == ["/f.json:/routes/0/rewrite: a/x: unknown placeholder `{nope}` (at byte 0 of \"{nope}\")"]
+}
+
+test "includes that cannot be spliced say why" {
+    assert errors(site("[{'include':'f.json'}]")) == ["/sites/0/routes/0/include: an include names an absolute path (a store path)"]
+    assert errors(site("[{'include':'/f.json'}]")) == ["/sites/0/routes/0/include: cannot read /f.json: No such file or directory (os error 2)"]
+    assert errors_with(site("[{'include':'/f.json'}]"), files([("/f.json", "{'fragment':2,'routes':[]}")]))
+        == ["/f.json:/fragment: a: unsupported fragment version 2; this upstreamer reads version 1"]
+}
+
+test "a conditional include keeps its block" {
+    let c = built_with(site("[{'name':'n','when':{'path':'/a/*'},'include':'/f.json'}]"),
+        files([("/f.json", "{'fragment':1,'routes':[{'set':{'v':'1'}},{'set':{'w':'2'}}]}")]))?
+    assert c.plan.sites[0].routes.steps.len() == 1
+    assert c.plan.sites[0].routes.steps[0].action is .Block(b) && b.steps.len() == 2
+}
+
+test "listeners and certificates are derived from the sites" {
+    let p = built("{'version':1,'http3':false,'sites':[{'name':'a','hosts':['a.example','www.a.example'],'tls':{'cert':'/c/a.pem','key':'/c/a.key','http3':true},'routes':[]},{'name':'b','hosts':['b.example'],'tls':{'cert':'/c/a.pem','key':'/c/a.key'},'routes':[]},{'name':'c','hosts':['*'],'routes':[]}]}")?.plan
+    let keys: Vec<str> = ["${l.key.addr.text()} ${l.key.kind.text()}" for l in p.listeners]
+    assert keys == ["0.0.0.0:443 https", "0.0.0.0:443 quic", "[::]:443 https", "[::]:443 quic", "0.0.0.0:80 http", "[::]:80 http"]
+    assert p.certs.len() == 1
+    assert p.certs[0].names == ["a.example", "www.a.example", "b.example"]
+    assert p.sites.len() == 4 && p.user_sites == 3
+    assert p.sites[0].alt_svc.len() == 1
+    assert p.sites[0].alt_svc[0].port == 443 && p.sites[0].alt_svc[0].value == "h3=\":443\"; ma=86400"
+    assert p.sites[1].alt_svc.len() == 0
+    assert p.listeners[4].hosts.lookup("a.example") == .Some(3)
+    assert p.listeners[4].hosts.lookup("other") == .Some(2)
+    assert p.listeners[1].hosts.lookup("b.example").is_none()
+}
+
+test "the redirect names the https port when it is not 443" {
+    let p = built("{'version':1,'listen':{'https':['0.0.0.0:8443']},'sites':[{'name':'a','hosts':['a.example'],'tls':{'cert':'/c','key':'/k'}}]}")?.plan
+    assert p.sites[1].name == "HTTP->HTTPS redirect"
+    assert p.sites[1].routes.steps[0].action is .Answer { terminal: .Redirect { status, to }, .. }
+        && status == 308 && to == Template { parts: [Part.Lit("https://"), Part.Ph(.Host), Part.Lit(":8443"), Part.Ph(.Uri)] }
+}
+
+test "sites that name one access log share it" {
+    let p = built("{'version':1,'sites':[{'name':'a','hosts':['a.example'],'accessLog':'/var/log/x.log'},{'name':'b','hosts':['b.example']},{'name':'c','hosts':['c.example'],'accessLog':'/var/log/y.log','tls':{'cert':'/c.crt','key':'/c.key'}},{'name':'d','hosts':['d.example'],'accessLog':'/var/log/x.log'}]}")?.plan
+    let logs: Vec<u16> = [if s.observe is .Some(o) { o.log ?? 98 } else { 99 } for s in p.sites]
+    assert logs == [0u16, 99, 1, 0, 99]
+    assert p.access_logs == ["/var/log/x.log", "/var/log/y.log"]
+    assert errors("{'version':1,'sites':[{'name':'a','hosts':['a.example'],'accessLog':'access.log'}]}")
+        == ["/sites/0/accessLog: the access log path access.log is not absolute"]
+}
+
+/// Every terminal of `b`, as its label or `-`.
+fn labels(p: Plan, b: Block) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in b.steps {
+        match s.action {
+            .Answer { route, .. } => out.push(if route == NONE { "-" } else {
+                let l = p.routes[route.to_u64()].clone()
+                "${l.site}/${l.route}"
+            }),
+            .Block(nested) => out.append_move(labels(p, nested)),
+            _ => (),
+        }
+    }
+    out
+}
+
+fn labelled(metrics: bool) -> Plan fails { Refused } {
+    let scrape = if metrics { ",{'name':'m','hosts':['*'],'listen':['127.0.0.1:9100'],'routes':[{'name':'scrape','metrics':{}}]}" } else { "" }
+    built("{'version':1,'sites':[{'name':'a','hosts':['a.example'],'routes':[{'name':'api','routes':[{'when':{'path':'/x'},'respond':{}},{'name':'up','when':{'path':'/up'},'proxy':'http://127.0.0.1:9'}]},{'error':404}],'errors':[{'routes':[{'respond':{}}]}]}$scrape]}")?.plan
+}
+
+test "a terminal is labelled by its nearest named step when metrics are collected" {
+    let p = labelled(true)?
+    assert p.metrics
+    assert labels(p, p.sites[0].routes) == ["a/api", "a/up", "a/"]
+    assert labels(p, p.sites[0].errors[0].routes) == ["-"]
+    assert labels(p, p.sites[1].routes) == ["m/scrape"]
+    assert p.sites[1].routes.steps[0].action is .Answer { terminal: .Metrics, .. }
+    for s in p.sites { assert s.observe == .Some(Observe { log: .None, metrics: true }) }
+    assert p.routes[0] == RouteLabel { site: "", route: "" }
+}
+
+test "without a metrics step no label is stored and no site observes" {
+    let p = labelled(false)?
+    assert !p.metrics
+    assert labels(p, p.sites[0].routes) == ["-", "-", "-"]
+    for s in p.sites { assert s.observe.is_none() }
+}
+
+test "a constant limit without a when before a metrics step warns" {
+    let limit = "{'limit':{'rate':'100/s','key':'all'}}"
+    let scrape = "{'name':'m','when':{'path':'/metrics'},'metrics':{}}"
+    assert warnings("[$limit,$scrape,{'respond':{}}]")?
+        == ["warning: /sites/0/routes/0/limit: this limit has one bucket for every request, so it also limits the scrapes of /sites/0/routes/1/metrics; add a `when`"]
+    assert warnings("[{'routes':[$limit]},{'routes':[$scrape]},{'respond':{}}]")?.len() == 1
+    for quiet in [
+        "[$scrape,$limit,{'respond':{}}]",
+        "[{'when':{'path':'/api/*'},'limit':{'rate':'100/s','key':'all'}},$scrape,{'respond':{}}]",
+        "[{'when':{'path':'/api/*'},'routes':[$limit]},$scrape,{'respond':{}}]",
+        "[{'limit':{'rate':'100/s'}},$scrape,{'respond':{}}]",
+        "[$limit,{'respond':{}}]",
+    ] {
+        assert warnings(quiet)?.len() == 0
+    }
+}
+
+/// The site of `site`, on every address.
+fn open(routes: str) -> str {
+    site(routes).replace("'hosts':['a.example']", "'hosts':['a.example'],'listen':['0.0.0.0:9100']")
+}
+
+test "metrics open to any address warn unless a when guards them" {
+    assert lines(built(open("[{'name':'m','metrics':{}}]"))?.warnings)
+        == ["warning: /sites/0/routes/0/metrics: metrics are served to anyone who reaches 0.0.0.0:9100; add a `when` or listen on loopback"]
+    assert built(open("[{'when':{'path':'/metrics'},'metrics':{}}]"))?.warnings.len() == 0
+    assert built(open("[{'when':{'header':{'x-token':'t'}},'routes':[{'metrics':{}}]}]"))?.warnings.len() == 0
+    assert built(open("[{'metrics':{}}]").replace("0.0.0.0", "127.0.0.9"))?.warnings.len() == 0
+}
+
+test "a var assigned earlier in the site is not reported" {
+    assert warnings("[{'set':{'a':'1'}},{'rewrite':'/{vars.a}'},{'error':404}]")?.len() == 0
+    assert warnings("[{'set':{'a':'{vars.a}'}},{'rewrite':'/{vars.a}/{vars.b}'},{'rewrite':'/{vars.b}'},{'error':404}]")? == [
+        "warning: /sites/0/routes/0: `{vars.a}` is read before any `set` assigns it, so it expands to nothing",
+        "warning: /sites/0/routes/1: `{vars.b}` is read before any `set` assigns it, so it expands to nothing",
+    ]
+}
+
+fn tls_errors(tls: str) -> Vec<str> {
+    errors("{'version':1,'sites':[{'name':'a','hosts':['a.example'],'tls':$tls}]}")
+}
+
+test "a TLS site names a certificate and a key" {
+    assert tls_errors("{'cert':'/c.pem'}") == ["/sites/0/tls: a TLS site needs `cert` and `key` files, or `acme`"]
+    assert tls_errors("{'cert':'/c.pem','key':'/k.pem','acme':{'email':'ops@example.com'}}")
+        == ["/sites/0/tls: a TLS site takes `cert` and `key`, or `acme`, not both"]
+    assert tls_errors("{'acme':{'email':'ops@example.com'}}")
+        == ["/sites/0/tls/acme: this upstreamer is built without ACME support; give the site `cert` and `key` files"]
+}
+
+test "hosts that are none are refused" {
+    assert errors("{'version':1,'sites':[{'name':'a','hosts':[]}]}") == ["/sites/0/hosts: a site needs at least one host (`*` for any)"]
+    assert errors("{'version':1,'sites':[{'name':'a','hosts':['a','b:80']}]}")
+        == ["/sites/0/hosts/1: \"b:80\" is not a host name, `*.suffix` or `*`"]
+}
+
+fn key_of(mut c: Compiler, src: str, captures: Captures) -> Option<KeyPlan> {
+    let scope = Scope.new(captures, true)
+    try { .Some(c.key(src, in_config("/k"), mut scope)?) } catch { Reported {} => .None }
+}
+
+test "keys are specialised and read the request alone" {
+    let c = Compiler.new(.None)
+    assert key_of(mut c, "{remote_host}", .None) == .Some(KeyPlan.RemoteHost)
+    assert key_of(mut c, "{remote_net}", .None) == .Some(KeyPlan.RemoteNet)
+    assert key_of(mut c, "all", .None) == .Some(KeyPlan.Const(std.hash.xxh64("all", 0)))
+    assert key_of(mut c, "{header.X-Api-Key}", .None) is .Some(.Header(name)) && name.lower == "x-api-key"
+    assert key_of(mut c, "{header.x-api-key}:{remote_net}", .None) is .Some(.Template(_))
+    assert c.diags.len() == 0
+    assert key_of(mut c, "{re.1}", .Groups(2)).is_none()
+    assert key_of(mut c, "{err.status_code}", .None).is_none()
+    assert key_of(mut c, "", .None).is_none()
+    assert [d.message.clone() for d in c.diags] == [
+        "`{re.1}` cannot be read in a key, which is computed from the request alone (at byte 0 of \"{re.1}\")",
+        "`{err.status_code}` has a value only inside an error route (`errors`) (at byte 0 of \"{err.status_code}\")",
+        "a key that is always empty never selects a bucket or an origin",
+    ]
+}
+
+fn trusted(spec: str) -> (bool, Vec<str>) {
+    try {
+        let c = built("{'version':1,'trustedProxies':$spec,'sites':[]}")?
+        (c.plan.trust.is_some(), lines(c.warnings))
+    } catch { Refused { messages } => (false, messages) }
+}
+
+test "trusted proxies compile, and each mistake is named" {
+    for spec in [
+        "{'from':['cloudflare'],'header':'CF-Connecting-IP'}",
+        "{'from':['10.0.0.0/8','2001:db8::/32','192.0.2.7'],'header':'x-forwarded-for'}",
+        "{'from':['Cloudflare','127.0.0.1'],'header':'X-Real-IP'}",
+    ] {
+        let (compiled, messages) = trusted(spec)
+        assert compiled && messages.len() == 0
+    }
+    for (spec, want) in [
+        ("{'from':[],'header':'CF-Connecting-IP'}",
+            "/trustedProxies/from: `from` names no proxy, so no peer would be trusted; list CIDR ranges or `cloudflare`"),
+        ("{'from':['10.0.0.0/8','10.0.0.1/8'],'header':'X-Real-IP'}",
+            "/trustedProxies/from/1: `10.0.0.1/8` has bits set past its prefix; write `10.0.0.0/8`"),
+        ("{'from':['cloudflare','example.com'],'header':'X-Real-IP'}",
+            "/trustedProxies/from/1: `example.com` is not an IP address or a CIDR range"),
+        ("{'from':['cloudflare'],'header':'Forwarded'}",
+            "/trustedProxies/header: `Forwarded` is not a header to read; use `CF-Connecting-IP`, `X-Forwarded-For` or `X-Real-IP`"),
+    ] {
+        let (compiled, messages) = trusted(spec)
+        assert !compiled && messages == ["$want"]
+    }
+    let (_, all) = trusted("{'from':['x','y'],'header':'z'}")
+    assert all.len() == 3
+    for any in ["0.0.0.0/0", "::/0"] {
+        let (compiled, messages) = trusted("{'from':['$any'],'header':'X-Forwarded-For'}")
+        assert compiled && messages.len() == 1
+        assert messages[0].starts_with("warning: /trustedProxies/from/0: `$any` trusts every peer")
+    }
+    assert built("{'version':1,'sites':[]}")?.plan.trust.is_none()
+}
+
+fn rich() -> Plan fails { Refused } {
+    built("{'version':1,'trustedProxies':{'from':['cloudflare'],'header':'X-Real-IP'},'sites':[{'name':'a','hosts':['*.example'],'tls':{'cert':'/c','key':'/k'},'routes':[{'when':{'pathRegex':'^/(a+)$$'},'rewrite':'/{re.1}'},{'limit':{'rate':'5/s'}},{'proxy':{'to':['http://a:1','http://b:1'],'balance':{'hash':'{cookie.s}'}}}]}]}")?.plan
+}
+
+/// What a core reads on its way to a site and through its first matcher.
+fn walk(p: Plan) -> str {
+    let site = p.listeners[0].hosts.lookup("x.example") ?? NONE
+    let regex_id = if p.sites[site.to_u64()].routes.steps[0].when is .Some(.Test(.PathRegex { regex, captures: true })) { regex } else { NONE }
+    let hit = p.regexes[regex_id.to_u64()].is_match_bytes_at("/aaa", 0)
+    "$site $regex_id $hit ${p.pools.len()} ${p.limits.len()} ${p.costs().origins}"
+}
+
+test "a clone is a plan of its own, on its own thread" {
+    let p = rich()?
+    assert walk(p) == "0 0 true 1 1 2"
+    let q = p.clone()
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let t = fork { walk(q) == "0 0 true 1 1 2" }
+            assert walk(p) == "0 0 true 1 1 2"
+            assert std.tasks.Task.join_ok(move t)
+        }
+    }
+}

@@ -1,0 +1,66 @@
+namespace plan
+
+/// What `pattern` finds in `text`, as the plan's two engines see it: `-` for no match, else the
+/// whole match and each group.
+fn found(pattern: str, text: [u8]) -> str {
+    let m = try { compile_regex(pattern)? } catch { BadRegex { why } => return "refused: $why" }
+    let p = try { regex.pike_from_parsed(regex.parse_runtime(pattern)?)? } catch { regex.Refused { why, .. } => return "refused: $why" }
+    let w = p.work()
+    let caps = regex.captures_bytes(p, mut w, text, 0)
+    if caps.is_some() != m.is_match_bytes_at(text, 0) { return "the engines differ" }
+    let .Some(c) = caps else { return "-" }
+    let out = ""
+    for i in 0..m.capture_names().len() + 1 {
+        if i > 0 { out.push("|") }
+        if c.get(i) is .Some(s) { out.push(std.text.from_utf8(text[s.lo..s.hi].to_vec()) ?? "?") }
+    }
+    out
+}
+
+test "patterns mean what the config language promises" {
+    for (pattern, text, want) in [
+        // Unanchored, and the first alternative that matches wins over a longer one.
+        ("^/old/(.*)$$", "/old/a/b", "/old/a/b|a/b"),
+        ("b+", "aabbb", "bbb"),
+        ("a|ab", "xab", "a"),
+        ("(a|ab)(c|bcd)?", "abcd", "abcd|a|bcd"),
+        ("(a*?)b", "aab", "aab|aa"),
+        ("(?:a)(b)?", "ac", "a|"),
+        ("(?P<y>\\d{4})-(?<m>\\d\\d)", "on 2026-12", "2026-12|2026|12"),
+        ("", "x", ""),
+        // `$$` is the end of the text alone, `.` is no line feed, classes are Unicode's.
+        ("^/a$$", "/a\n", "-"),
+        ("(?m)^b$$", "a\nb\nc", "b"),
+        (".", "\n", "-"),
+        ("(?s)^.$$", "\n", "\n"),
+        ("^.$$", "é", "é"),
+        ("\\w+", "é", "é"),
+        ("\\d", "٣", "٣"),
+        ("\\p{Lu}", "aB", "B"),
+        ("(?i)^/API", "/api/x", "/api"),
+        ("\\bfoo\\b", "a foo b", "foo"),
+        ("[a-z&&[^b]]+", "bcd", "cd"),
+        ("(?x) a b # c", "ab", "ab"),
+        ("(?U)a+", "aaa", "a"),
+        ("\\x41\\u{e9}", "Aé", "Aé"),
+    ] {
+        assert found(pattern, text) == want
+    }
+}
+
+test "a byte that is not UTF-8 matches no character" {
+    let text: [u8] = [0x2f, 0xff, 0x61]
+    for (pattern, want) in [("^/.", "-"), ("a$$", "a"), ("[^x]a", "-"), ("^/(.*)", "/|")] {
+        assert found(pattern, text) == want
+    }
+}
+
+test "patterns outside the language are refused" {
+    for pattern in ["(", "a{3,2}", "[b-a]", "\\q", "(?=a)", "(?!a)b", "(?<!a)b", "(a)\\1", "(?>a)", "\\Z", "((a{0,250}){0,250}){0,250}"] {
+        assert found(pattern, "a").starts_with("refused: ")
+    }
+    let long = "a".repeat(MAX_PATTERN)
+    assert !found(long, "b").starts_with("refused")
+    long.push("a")
+    assert found(long, "b") == "refused: the pattern is 8193 bytes long; the longest is 8192"
+}

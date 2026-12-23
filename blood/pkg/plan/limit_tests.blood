@@ -1,0 +1,80 @@
+namespace plan
+
+struct Limited { step: LimitPlan, table: LimitSpec }
+
+/// The first limit of a site that limits by `spec` and then answers.
+fn limited(spec: str) -> Limited fails { Refused } {
+    let p = built(site("[{'limit':$spec},{'respond':{}}]"))?.plan
+    let table = p.limits[0].clone()
+    let .Limit(step) = p.sites[0].routes.steps[0].action.clone() else { fail Refused { messages: ["no limit"] } }
+    Limited { step, table }
+}
+
+test "the burst defaults to the rate per second rounded up, the key to the network" {
+    for (rate, burst) in [("50/s", 50u64), ("1/s", 1), ("90/m", 2), ("5/m", 1), ("7200/h", 2)] {
+        let l = limited("{'rate':'$rate'}")?
+        assert l.step.tolerance == l.step.interval * burst
+        assert l.step.key == KeyPlan.RemoteNet
+        assert l.table.key == "{remote_net}" && l.table.slots == 65536
+    }
+}
+
+test "an interval is the period over the count in the table's unit" {
+    for (rate, count, period) in [("50/s", 50u64, 1u64), ("1000000/s", 1_000_000, 1), ("3/m", 3, 60), ("1/h", 1, 3600), ("7/h", 7, 3600)] {
+        let l = limited("{'rate':'$rate','burst':3}")?
+        // interval * count / 2^k is the period within one part in 4096.
+        let got = l.step.interval * count
+        let want = period << l.table.unit_shift.to_u64()
+        let off = if got > want { got - want } else { want - got }
+        assert off <= want / 4096
+    }
+}
+
+test "a huge burst coarsens the unit to keep the tolerance inside the word" {
+    let l = limited("{'rate':'1000000/s','burst':4000000000}")?
+    assert l.step.tolerance + l.step.interval < 1u64 << 37
+    assert l.step.interval >= 32
+}
+
+test "a constant key gets one line and other keys a power of two of slots" {
+    let one = limited("{'rate':'5/s','key':'everyone'}")?
+    assert one.step.key is .Const(_)
+    assert one.table.slots == 8 && one.table.key == "everyone"
+    assert limited("{'rate':'5/s','keys':1000}")?.table.slots == 1024
+    assert limited("{'rate':'5/s','keys':1}")?.table.slots == 8
+    assert limited("{'rate':'5/s','keys':16777216}")?.table.slots == 1 << 24
+}
+
+test "a table is named by its site, step, key, slots and unit" {
+    let l = limited("{'rate':'5/s','key':'{header.x-api-key}','keys':100}")?
+    assert l.table.site == "a" && l.table.step == "/sites/0/routes/0/limit"
+    assert l.table.key == "{header.x-api-key}" && l.table.slots == 128
+    let p = built(site("[{'limit':{'rate':'1/s'}},{'limit':{'rate':'1/s'}},{'respond':{}}]"))?.plan
+    assert p.limits.len() == 2 && p.limits[0] != p.limits[1]
+}
+
+test "a limit that means nothing is refused at the key that is wrong" {
+    for (spec, want) in [
+        ("{'rate':'0/s'}", "/rate: a rate of 0 admits nothing"),
+        ("{'rate':'1000001/s'}", "/rate: a rate above 1000000 requests a second is not supported"),
+        ("{'rate':'60000001/m'}", "/rate: a rate above 1000000 requests a second is not supported"),
+        ("{'rate':'1/s','burst':0}", "/burst: a burst of 0 admits nothing; the smallest is 1"),
+        ("{'rate':'1/h','burst':721}", "/burst: a burst of 721 at 1/h takes more than 30 days to refill"),
+        ("{'rate':'1/s','keys':0}", "/keys: a table of 0 keys holds nothing"),
+        ("{'rate':'1/s','keys':16777217}", "/keys: 16777217 keys is above the largest table, 16777216"),
+        ("{'rate':'1/s','key':'{re.1}'}", "/key: "),
+        ("{'rate':'1/s','key':'{err.status_code}'}", "/key: "),
+        ("{'rate':'1/s','key':''}", "/key: a key that is always empty never selects a bucket or an origin"),
+    ] {
+        let got = errors(site("[{'limit':$spec}]"))
+        assert got.len() == 1
+        assert got[0].starts_with("/sites/0/routes/0/limit$want")
+    }
+    assert errors(site("[{'limit':{'rate':'720/h','burst':720}},{'respond':{}}]")) == ["compiled"]
+    assert errors(site("[{'limit':{'rate':'0/s','burst':0,'keys':0}}]")).len() == 3
+}
+
+test "a limit in an error route is an error" {
+    let got = errors("{'version':1,'sites':[{'name':'a','hosts':['a.example'],'routes':[],'errors':[{'routes':[{'limit':{'rate':'1/s'}},{'respond':{}}]}]}]}")
+    assert got == ["/sites/0/errors/0/routes/0/limit: `limit` is not allowed in an error route: the response it would refuse is already an error"]
+}

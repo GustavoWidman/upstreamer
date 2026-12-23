@@ -1,0 +1,67 @@
+namespace plan
+
+/// A file of a test: path and text.
+struct Entry { path: str, text: str }
+
+/// Files from a table.
+priv layer Table(files: Vec<Entry>): Files {
+    fn read(path: str) -> Vec<u8> fails { Unreadable } {
+        for f in files { if f.path == path { return std.bytes.of_str(f.text).clone() } }
+        fail Unreadable { why: "No such file or directory (os error 2)" }
+    }
+}
+
+/// JSON written with single quotes.
+fn json(text: str) -> str { text.replace("'", "\"") }
+
+fn files(list: [(str, str)]) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for (path, text) in list { out.push(Entry { path: path.clone(), text: json(text) }) }
+    out
+}
+
+/// A config with one site, whose steps are `routes`.
+fn site(routes: str) -> str {
+    "{'version':1,'sites':[{'name':'a','hosts':['a.example'],'routes':$routes}]}"
+}
+
+struct Refused { messages: Vec<str> }
+
+/// The outcome of a config that compiles, where the others are diagnostics.
+fn fine() -> Vec<str> { ["compiled"] }
+
+fn lines(diagnostics: Vec<Diagnostic>) -> Vec<str> { [d.text() for d in diagnostics] }
+
+fn built_with(text: str, list: Vec<Entry>) -> Compiled fails { Refused } {
+    let conf = try { config.parse(.Json, json(text))? } catch {
+        config.Error { pointer, message, .. } => fail Refused { messages: ["schema: $pointer: $message"] },
+    }
+    provide { Table(list) } {
+        try { compile(conf, 1)? } catch { Invalid { diagnostics } => fail Refused { messages: lines(diagnostics) } }
+    }
+}
+
+fn built(text: str) -> Compiled fails { Refused } { built_with(text, [])? }
+
+fn errors_with(text: str, list: Vec<Entry>) -> Vec<str> {
+    try { let _ = built_with(text, list)?; fine() } catch { Refused { messages } => messages }
+}
+
+fn errors(text: str) -> Vec<str> { errors_with(text, []) }
+
+fn warnings(routes: str) -> Vec<str> fails { Refused } { lines(built(site(routes))?.warnings) }
+
+/// What `check` says of `text` as the config `/t/config.<extension>`: its diagnostics, or its
+/// summary. Paths under `/t` are the other files.
+fn checked(extension: str, text: str, others: Vec<Entry>, expect: Option<ExpectedPorts>) -> Vec<str> {
+    let list = others.clone()
+    let path = "/t/config.$extension"
+    list.push(Entry { path: path.clone(), text: text.clone() })
+    provide { Table(list) } {
+        try { [check(.Config { path, expect: expect.clone() })?.summary()] } catch {
+            Invalid { diagnostics } => lines(diagnostics),
+        }
+    }
+}
+
+fn check_json(text: str) -> Vec<str> { checked("json", json(text), [], .None) }

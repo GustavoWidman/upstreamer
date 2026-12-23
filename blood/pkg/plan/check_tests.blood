@@ -1,0 +1,253 @@
+namespace plan
+
+test "a schema error names its pointer, site and step" {
+    let got = check_json("{'version':1,'sites':[{'name':'a','hosts':['a.example'],'routes':[]},{'name':'b','hosts':['b.example'],'routes':[{'name':'rewrites','firstOf':[{'rewrite':'/x'},{'name':'api','proxy':5}]}]}]}")
+    assert got.len() == 1
+    assert got[0].starts_with("/t/config.json:/sites/1/routes/0/firstOf/1/proxy: b/rewrites/api: invalid type: integer `5`")
+    let two = check_json("{'version':1,'sites':[{'name':'a','hosts':['a.example'],'routes':[{'proxy':'http://127.0.0.1:1','error':404}]}]}")
+    assert two[0].starts_with("/t/config.json:/sites/0/routes/0: a/0: a step has exactly one action, found `proxy` and `error`")
+    let key = check_json("{'version':1,'sites':[{'name':'a','hosts':['a.example'],'tsl':null}]}")
+    assert key[0].contains(":/sites/0/tsl: a: unknown field `tsl`")
+}
+
+test "another config version is refused" {
+    assert check_json("{'version':2,'sites':[]}")
+        == ["/t/config.json:/version: unsupported config version 2; this upstreamer reads version 1"]
+}
+
+test "a missing file is a diagnostic" {
+    provide { Table([]) } {
+        let fragment = try { let _ = check(.Fragment("/t/f.json"))?; fine() } catch { Invalid { diagnostics } => lines(diagnostics) }
+        assert fragment == ["/t/f.json: cannot read: No such file or directory (os error 2)"]
+        let conf = try { let _ = load("/t/c.json", 0)?; fine() } catch { Invalid { diagnostics } => lines(diagnostics) }
+        assert conf == ["/t/c.json: cannot read: No such file or directory (os error 2)"]
+    }
+}
+
+test "templates and headers that a step cannot use" {
+    for (routes, want) in [
+        ("[{'set':{'lang':'en'}},{'name':'tree','set':{'tree':'/srv/{vars.lang}/{lang}'}}]",
+            "1/set/tree: a/tree: unknown placeholder `{lang}` (at byte 17 of \"/srv/{vars.lang}/{lang}\")"),
+        ("[{'name':'old','when':{'pathRegex':'^/old/(.*)$$'},'redirect':{'to':'/{re.2}','status':301}}]",
+            "0/redirect/to: a/old: `{re.2}`: the regex in this step's `when` has 1 capture group (at byte 1 of \"/{re.2}\")"),
+        ("[{'when':{'pathRegex':'^/(a)$$'},'routes':[{'rewrite':'/{re.1}'}]}]",
+            "0/routes/0/rewrite: a/0/0: `{re.1}` needs a `pathRegex` or `regex` in this step's own `when` (at byte 1 of \"/{re.1}\")"),
+        ("[{'name':'len','headers':{'Content-Length':'0'}}]",
+            "0/headers/Content-Length: a/len: `Content-Length` is a framing or hop-by-hop header, which only the protocol layer writes"),
+        ("[{'requestHeaders':{'Transfer-Encoding':null}}]",
+            "0/requestHeaders/Transfer-Encoding: a/0: `Transfer-Encoding` is a framing or hop-by-hop header, which only the protocol layer writes"),
+    ] {
+        assert check_json(site(routes)) == ["/t/config.json:/sites/0/routes/$want"]
+    }
+}
+
+test "a host with two sites on one listener is refused once" {
+    assert check_json("{'version':1,'sites':[{'name':'a','hosts':['a.example'],'tls':{'cert':'/c','key':'/k'},'routes':[]},{'name':'b','hosts':['b.example','A.example'],'tls':{'cert':'/c','key':'/k'},'routes':[]},{'name':'plain','hosts':['b.example'],'routes':[]}]}") == [
+        "/t/config.json:/sites/1/hosts/1: b: host `a.example` on https 0.0.0.0:443 is served by both site `a` and site `b`",
+        "/t/config.json:/sites/1/hosts/0: b: host `b.example` on http 0.0.0.0:80 is served by both site `plain` and the HTTP->HTTPS redirect of site `b`",
+    ]
+}
+
+test "an include cycle is refused" {
+    let got = checked("json", json(site("[{'include':'/t/one.json'}]")), files([
+        ("/t/one.json", "{'fragment':1,'routes':[{'name':'two','include':'/t/two.json'}]}"),
+        ("/t/two.json", "{'fragment':1,'routes':[{'name':'back','include':'/t/one.json'}]}"),
+    ]), .None)
+    assert got == ["/t/two.json:/routes/0/include: a/back: include cycle: /t/one.json -> /t/two.json -> /t/one.json"]
+}
+
+test "a problem inside a TOML fragment names its line" {
+    let got = checked("json", json(site("[{'include':'/t/f.toml'}]")), [
+        Entry { path: "/t/f.toml", text: "fragment = 1\n[[routes]]\nname = 'x'\nrewrite = 'x'\n" },
+    ], .None)
+    assert got == ["/t/f.toml:/routes/0/rewrite: a/x: a rewrite target is a path starting with `/` (line 4, column 11)"]
+}
+
+test "a firewall that disagrees with the listeners is refused" {
+    let text = json("{'version':1,'sites':[{'name':'a','hosts':['a.example'],'tls':{'cert':'/c','key':'/k'},'routes':[]},{'name':'lab','hosts':['*'],'listen':['0.0.0.0:8080'],'routes':[]}]}")
+    assert checked("json", text, [], .Some(ExpectedPorts { tcp: [443, 80], udp: [] }))
+        == ["/t/config.json: the firewall opens TCP 80, 443 and UDP none, but the sites listen on TCP 80, 443, 8080 and UDP 443"]
+    assert checked("json", text, [], .Some(ExpectedPorts { tcp: [8080, 443, 80, 80], udp: [443] })) == ["ok: 2 sites, 0 steps"]
+}
+
+test "one origin has one idle timeout" {
+    assert check_json(site("[{'when':{'path':'/a/*'},'proxy':{'to':'http://127.0.0.1:9000','timeouts':{'idle':'30s'}}},{'name':'rest','proxy':'http://127.0.0.1:9000'}]"))
+        == ["/t/config.json:/sites/0/routes/1/proxy/timeouts/idle: a/rest: origin http://127.0.0.1:9000 already has idle timeout 30s from another proxy step, not 2m; one origin has one idle timeout"]
+}
+
+test "every problem of a config is reported at once" {
+    assert check_json(site("[{'redirect':{'to':'/','status':200}},{'error':200},{'respond':{'status':42}},{'rewrite':'x'}]")) == [
+        "/t/config.json:/sites/0/routes/0/redirect/status: a/0: 200 is not a redirect status (301, 302, 303, 307, 308)",
+        "/t/config.json:/sites/0/routes/1/error: a/1: 200 is not an error status (400 to 599)",
+        "/t/config.json:/sites/0/routes/2/respond/status: a/2: 42 is not a response status (200 to 599)",
+        "/t/config.json:/sites/0/routes/3/rewrite: a/3: a rewrite target is a path starting with `/`",
+    ]
+}
+
+test "warnings do not fail a check" {
+    let text = json(site("[{'name':'all','proxy':'http://127.0.0.1:1'},{'name':'late','rewrite':'/{vars.never}'}]"))
+    provide { Table([Entry { path: "/t/config.json", text }]) } {
+        let r = check(.Config { path: "/t/config.json", expect: .None })?
+        assert lines(r.warnings) == [
+            "warning: /t/config.json:/sites/0/routes/1: a/late: unreachable: the step at /sites/0/routes/0 always answers before it",
+            "warning: /t/config.json:/sites/0/routes/1: a/late: `{vars.never}` is read before any `set` assigns it, so it expands to nothing",
+        ]
+    }
+}
+
+/// A mistake, the pointer it is reported at, and what the diagnostic says after it.
+struct Mistake { text: str, want: str }
+
+fn corpus() -> Vec<Mistake> {
+    let out: Vec<Mistake> = []
+    for (text, want) in [
+        ("{'version':1,'lisen':{},'sites':[]}", "/lisen: unknown field `lisen`, expected one of "),
+        ("{'version':1,'sites':[{'name':'a','hosts':['a.example'],'tsl':{}}]}", "/sites/0/tsl: a: unknown field `tsl`, expected one of "),
+        ("{'version':1,'sites':[{'name':'a','hosts':'a.example'}]}", "/sites/0/hosts: a: invalid type: string \"a.example\", expected a sequence"),
+        ("{'version':1,'sites':[{'hosts':['a.example']}]}", "/sites/0: sites[0]: missing field `name`"),
+        ("{'version':1,'timeouts':{'keepAlive':'5'},'sites':[]}", "/timeouts/keepAlive: invalid duration \"5\": want <integer>(ms|s|m|h)"),
+        ("{'version':1,'sites':[{'name':'a','hosts':['a.example'],'listen':['0.0.0.0']}]}", "/sites/0/listen/0: a: invalid socket address syntax"),
+        ("{'version':2,'sites':[]}", "/version: unsupported config version 2; this upstreamer reads version 1"),
+    ] {
+        out.push(Mistake { text: json(text), want: want.clone() })
+    }
+    for (routes, want) in [
+        ("[{'error':404,'proxy':'http://127.0.0.1:1'}]", ": a/0: a step has exactly one action, found `error` and `proxy`"),
+        ("[{'name':'x','when':{'path':'/'}}]", ": a/x: a step needs one action ("),
+        ("[{'proxi':'http://127.0.0.1:1'}]", ": a/0: unknown key `proxi` in a step; expected `name`, `when` or one action ("),
+        ("[{'name':'tree','set':{'tree':'/srv/{lang}'}}]", "/set/tree: a/tree: unknown placeholder `{lang}` (at byte 5 of \"/srv/{lang}\")"),
+        ("[{'name':'old','when':{'pathRegex':'^/old/(.*)$$'},'redirect':{'to':'/{re.2}','status':301}}]",
+            "/redirect/to: a/old: `{re.2}`: the regex in this step's `when` has 1 capture group"),
+        ("[{'name':'len','headers':{'Content-Length':'0'}}]", "/headers/Content-Length: a/len: `Content-Length` is a framing or hop-by-hop header"),
+        ("[{'name':'re','when':{'pathRegex':'('},'error':404}]", "/when/pathRegex: a/re: invalid regex: "),
+        ("[{'redirect':{'to':'/','status':200}}]", "/redirect/status: a/0: 200 is not a redirect status (301, 302, 303, 307, 308)"),
+        ("[{'encode':['lz4']}]", "/encode/0: a/0: unknown variant `lz4`, expected one of `br`, `zstd`, `gzip`"),
+        ("[{'headers':{'Server':true}}]", "/headers/Server: a/0: invalid value: boolean `true`, expected a header value, or `false` or `null` to remove the header"),
+        ("[{'proxy':{'to':'http://127.0.0.1:1','balance':'leastConnections'}}]",
+            "/proxy/balance: a/0: unknown variant `leastConnections`, expected one of `roundRobin`, `leastRequests`, `p2c`, `hash`"),
+        ("[{'limit':{'rate':'5/min'}}]", "/limit/rate: a/0: invalid rate \"5/min\": want <integer>/(s|m|h)"),
+        ("[{'when':{'after':'2026-12-01T00:00:00'},'error':404}]",
+            "/when/after: a/0: invalid value: string \"2026-12-01T00:00:00\", expected unix seconds or an RFC 3339 date-time such as 2026-12-01T00:00:00Z"),
+    ] {
+        out.push(Mistake { text: json(site(routes)), want: "/sites/0/routes/0$want" })
+    }
+    out
+}
+
+/// The diagnostic without its file and without its position at the end.
+fn bare(line: str) -> str {
+    let n = line.len()
+    let from = std.bytes.find(line, 0, n, ":/")
+    let start = if from == n { 0 } else { from + 1 }
+    let end = std.bytes.find(line, start, n, " (line ")
+    line[start..end].clone()
+}
+
+test "the same mistake gives the same diagnostics in JSON and TOML" {
+    let all = corpus()
+    assert all.len() == 20
+    for m in all {
+        let from_json = checked("json", m.text, [], .None)
+        let from_toml = checked("toml", config.convert(.Json, m.text)?, [], .None)
+        assert from_json.len() == from_toml.len()
+        assert bare(from_json[0]) == bare(from_toml[0])
+        assert bare(from_toml[0])[..std.num.min(m.want.len(), bare(from_toml[0]).len())] == m.want
+        assert from_toml[0].contains(" (line ")
+    }
+}
+
+/// ` (line L, column C)` of the first `needle` in `text`.
+fn position(text: str, needle: str) -> str {
+    let at = std.bytes.find(text, 0, text.len(), needle)
+    let line: u64 = 1
+    let start: u64 = 0
+    for i in 0..at { if text.byte(i) == '\n' { line = line + 1; start = i + 1 } }
+    " (line $line, column ${at - start + 1})"
+}
+
+test "a TOML diagnostic names the line and column of its value" {
+    let head = "version = 1\n[[sites]]\nname = 'a'\nhosts = ['a.example']\n"
+    for (text, pointer, at) in [
+        ("$head\n[[sites.routes]]\nname = 'web'\nproxy.to = 'http://127.0.0.1:1'\nproxy.balance = 'leastConnections'\n",
+            "/sites/0/routes/0/proxy/balance", "'leastConnections'"),
+        ("${head}routes = [\n  { when.path = '/a', proxy = 'http://127.0.0.1:1' },\n  { redirect = { to = '/', status = 200 } },\n]\n",
+            "/sites/0/routes/1/redirect/status", "200 }"),
+        ("${head}tls = { cert = '/c.pem' }\n", "/sites/0/tls", "{ cert"),
+        ("version = 1\n[[sites]]\nhosts = ['a.example']\n", "/sites/0", "[[sites]]"),
+        ("$head\n[sites.tls]\ncert = '/c.pem'\nkye = '/k.pem'\n", "/sites/0/tls/kye", "'/k.pem'"),
+        ("$head\n[[sites.routes]]\nname = 'old'\nwhen.pathRegex = '^/old/(.*)$$'\nredirect = { to = '/{re.2}', status = 301 }\n",
+            "/sites/0/routes/0/redirect/to", "'/{re.2}'"),
+    ] {
+        let got = checked("toml", text, [], .None)
+        assert bare(got[0]).starts_with("$pointer: ")
+        assert got[0].ends_with(position(text, at))
+    }
+    let syntax = checked("toml", "version = 1\n[[sites]\nname = 'a'\n", [], .None)
+    assert syntax.len() == 1 && syntax[0].contains(" (line 2, column ")
+}
+
+test "a TOML time needs its zone" {
+    let head = "version = 1\n[[sites]]\nname = 'a'\nhosts = ['a']\n"
+    let without = "${head}routes = [{ when = { after = 2026-12-01T00:00:00 }, error = 404 }]\n"
+    let got = checked("toml", without, [], .None)
+    assert got[0].contains("has no time zone") && got[0].ends_with(position(without, "2026-12-01"))
+    assert checked("toml", "${head}routes = [{ when = { after = 2026-12-01T00:00:00Z }, error = 404 }]\n", [], .None)
+        == ["ok: 1 sites, 1 steps"]
+}
+
+test "check says what the features cost" {
+    let p = built("{'version':1,'sites':[{'name':'a','hosts':['*'],'listen':['127.0.0.1:8080'],'routes':[{'when':{'path':'/metrics'},'metrics':{}},{'when':{'path':'/a'},'proxy':'http://127.0.0.1:9000'},{'proxy':'http://127.0.0.1:9001'}]}]}")?.plan
+    // Slot 0 and the site's one label, two origins, one plain listener.
+    assert p.costs() == Costs { origins: 2, series: .Some(2 * 21 + 2 * 29 + 2 + 11) }
+    assert built("{'version':1,'sites':[{'name':'a','hosts':['*'],'routes':[{'error':404}]}]}")?.plan.costs() == Costs {}
+}
+
+fn summary_of(costs: Costs) -> str { CheckReport { sites: 3, steps: 14, warnings: [], costs }.summary() }
+
+test "the summary counts what is used and nothing else" {
+    assert summary_of(Costs {}) == "ok: 3 sites, 14 steps"
+    assert summary_of(Costs { pools: 3, origins: 7, probed: 2, limits: 2, limit_bytes: 265 * 1024, series: .Some(212) })
+        == "ok: 3 sites, 14 steps, 3 pools (7 origins, 2 probed), 2 limits (265 KiB), metrics on (212 series)"
+    assert summary_of(Costs { limits: 1, limit_bytes: 1025 }) == "ok: 3 sites, 14 steps, 1 limit (2 KiB)"
+}
+
+/// Files of the repository, whose root is `/repo`, where the fragments of the fixture configs, which name them by the path
+/// they are installed at, are the copies beside the configs.
+priv layer Fixtures(): Files needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { Unreadable } {
+        let mark = "-example-site-fragments"
+        let at = std.bytes.find(path, 0, path.len(), mark)
+        let real = if at < path.len() { "../tests/fixtures/site/upstreamer${path[at + mark.len()..]}" } else { path.replace("/repo/", "../") }
+        let text = std.sys.Fs.read_text(real) ?? ""
+        if text.len() == 0 { fail Unreadable { why: "no $real" } }
+        std.bytes.of_str(text).clone()
+    }
+}
+
+fn report_of(input: CheckInput) -> str needs { Files } {
+    try { check(input)?.summary() } catch { Invalid { diagnostics } => std.text.join(lines(diagnostics), "\n") }
+}
+
+test "the examples compile" {
+    provide { std.sys.Host, Fixtures() } {
+        for name in ["minimal", "metrics", "cloudflare", "load-balanced", "rate-limited-api"] {
+            assert report_of(.Config { path: "/repo/examples/$name.toml", expect: .None }).starts_with("ok: ")
+        }
+        assert report_of(.Config { path: "/repo/examples/kubernetes.toml", expect: .None }).contains("built without Kubernetes support")
+        assert report_of(.Config { path: "/repo/examples/acme.toml", expect: .None }).contains("built without ACME support")
+    }
+}
+
+test "the fixture configs and fragments compile" {
+    provide { std.sys.Host, Fixtures() } {
+        for name in ["apps", "custom", "desktop", "edge", "observed"] {
+            assert report_of(.Config { path: "/repo/tests/fixtures/config/$name.json", expect: .None }).starts_with("ok: ")
+        }
+        for name in ["main", "blog"] {
+            let r = check(.Fragment("/repo/tests/fixtures/routing/portfolio/$name.json"))?
+            assert r.steps > 30 && r.sites == 0
+        }
+        let ports = ExpectedPorts { tcp: [80, 443], udp: [443] }
+        assert report_of(.Config { path: "/repo/tests/fixtures/routing/heimdall/config.json", expect: .Some(ports) }).starts_with("ok: 1 sites")
+    }
+}
