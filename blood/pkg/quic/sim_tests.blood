@@ -70,8 +70,11 @@ struct Sim {
     completed: u64,
     resets: u64,
     stops: u64,
-    /// Heap allocations made inside the server endpoint's calls.
+    /// Heap allocations made inside the server endpoint's calls, and by which call: transmit,
+    /// receive, expire, read, write and next_event.
     allocs: u64,
+    allocs_by: [u64; 6],
+    out: std.bytes.Bytes,
 }
 
 fn key32(n: u8) -> [u8; 32] {
@@ -123,7 +126,8 @@ fn Sim.with(seed: u64, net: Net, move server: Config, move client: Config) -> Si
         connected: [false, false], closed: [false, false], reason: [Reason.TimedOut, Reason.TimedOut],
         datagrams: [0u64, 0u64], bytes: [0u64, 0u64], drop_server: 0, path_mtu: 65535, flights: 0, deaf: false, lenient: false, unread: [],
         echo: [], echo_at: [], ended: [], finished: [], size: 0, sent: [], got: [], fin: [],
-        done: [], completed: 0, resets: 0, stops: 0, allocs: 0,
+        done: [], completed: 0, resets: 0, stops: 0, allocs: 0, allocs_by: [0u64; 6],
+        out: std.bytes.Bytes.new(),
     }
     s.conn = s.client.connect(s.now, s.saddr, sim_name(), sim_trust())
     s
@@ -131,6 +135,12 @@ fn Sim.with(seed: u64, net: Net, move server: Config, move client: Config) -> Si
 
 fn Sim.new(seed: u64, net: Net) -> Sim {
     Sim.with(seed, net, sim_config(1), sim_config(2))
+}
+
+fn Sim.count(mut s: Sim, call: u64, before: u64) {
+    let n = std.perf.heap_allocs() - before
+    s.allocs += n
+    s.allocs_by[call] += n
 }
 
 fn Sim.chance(mut s: Sim, per_mille: u64) -> bool {
@@ -164,6 +174,7 @@ fn Sim.send(mut s: Sim, to_server: bool, to: Addr, d: [u8]) {
 /// Lets both endpoints send everything they have.
 fn Sim.flush(mut s: Sim) {
     let out = std.bytes.Bytes.new()
+    std.mem.swap(mut out, mut s.out)
     for side in 0..2u64 {
         while true {
             let sent = if side == 0 {
@@ -171,7 +182,7 @@ fn Sim.flush(mut s: Sim) {
             } else {
                 let before = std.perf.heap_allocs()
                 let t = s.server.transmit(s.now, 10, mut out)
-                s.allocs += std.perf.heap_allocs() - before
+                s.count(0, before)
                 t
             }
             let .Some(t) = sent else { break }
@@ -184,6 +195,7 @@ fn Sim.flush(mut s: Sim) {
             }
         }
     }
+    std.mem.swap(mut out, mut s.out)
 }
 
 fn Sim.deliver(mut s: Sim, move f: Flight) {
@@ -191,7 +203,7 @@ fn Sim.deliver(mut s: Sim, move f: Flight) {
     if f.to_server {
         let before = std.perf.heap_allocs()
         s.server.receive(s.now, f.from, s.saddr, 0, mut f.d.slice_mut(0, n), s.ctx)
-        s.allocs += std.perf.heap_allocs() - before
+        s.count(1, before)
     } else if f.to == s.caddr {
         // What was sent to an address the client is not at arrives nowhere.
         s.client.receive(s.now, f.from, s.caddr, 0, mut f.d.slice_mut(0, n), s.none)
@@ -225,7 +237,7 @@ fn Sim.step(mut s: Sim, until: u64) -> bool {
     s.client.expire(s.now)
     let before = std.perf.heap_allocs()
     s.server.expire(s.now)
-    s.allocs += std.perf.heap_allocs() - before
+    s.count(2, before)
     true
 }
 
@@ -246,7 +258,7 @@ fn Sim.server_read(mut s: Sim, stream: u64) {
         s.buf.clear()
         let before = std.perf.heap_allocs()
         let r = s.server.read(s.sconn, stream, mut s.buf, 65536)
-        s.allocs += std.perf.heap_allocs() - before
+        s.count(3, before)
         assert r.n == s.buf.len()
         s.echo[k].push_bytes(s.buf.view_of())
         if r.end { s.ended[k] = true }
@@ -268,7 +280,7 @@ fn Sim.server_write(mut s: Sim, stream: u64) {
             s.finished[k] = true
         }
     }
-    s.allocs += std.perf.heap_allocs() - before
+    s.count(4, before)
 }
 
 /// Opens `streams` streams on the client, each to carry `size` bytes there and back.
@@ -324,7 +336,7 @@ fn Sim.app(mut s: Sim) {
     while true {
         let before = std.perf.heap_allocs()
         let next = s.server.next_event()
-        s.allocs += std.perf.heap_allocs() - before
+        s.count(5, before)
         let .Some(ev) = next else { break }
         if ev is .Connected { conn } {
             s.sconn = conn

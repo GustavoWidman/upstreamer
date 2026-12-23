@@ -1,11 +1,14 @@
 namespace quic
 
+/// A connection in the heap of timers, and the time it is woken at. A connection is in the heap
+/// once: its `timer_pos` says where.
 @derive(Copy)
 struct Timer {
     at: u64,
     conn: u32,
-    gen: u32,
 }
+
+const NO_TIMER: u32 = 0xffff_ffff
 
 /// A datagram the endpoint itself answers with, to a client that has no connection.
 @derive(Copy)
@@ -28,7 +31,7 @@ pub struct Endpoint {
     priv free: Vec<u32>,
     /// The connection of the destination id of a client's first packet, by the id's hash.
     priv initials: IdMap,
-    /// A heap of the times the connections asked to be woken at, the earliest first.
+    /// A heap of the times the connections are woken at, the earliest first.
     priv timers: Vec<Timer>,
     /// The connections that may have something to send, in turn.
     priv sendq: Vec<u32>,
@@ -79,6 +82,7 @@ fn Endpoint.alloc(mut e: Endpoint) -> u32 {
 /// Gives a dead connection's slot back.
 fn Endpoint.release(mut e: Endpoint, i: u64) {
     e.conns[i].free(mut e.env)
+    e.timer_remove(i)
     if e.conns[i].has_odcid_key { e.initials.remove(e.conns[i].odcid_key) }
     if e.conns[i].counted { e.handshakes -= 1 }
     e.conns[i] = Conn.dead()
@@ -87,36 +91,54 @@ fn Endpoint.release(mut e: Endpoint, i: u64) {
     e.open -= 1
 }
 
-fn Endpoint.timer_push(mut e: Endpoint, t: Timer) {
-    e.timers.push(t)
-    let i = e.timers.len() - 1
-    while i > 0 {
-        let up = (i - 1) / 2
-        if e.timers[up].at <= e.timers[i].at { break }
-        let x = e.timers[up]
-        e.timers[up] = e.timers[i]
-        e.timers[i] = x
-        i = up
-    }
+fn Endpoint.timer_place(mut e: Endpoint, p: u64, t: Timer) {
+    e.timers[p] = t
+    e.conns[t.conn.to_u64()].timer_pos = p.to_u32()
 }
 
-fn Endpoint.timer_pop(mut e: Endpoint) -> Timer {
-    let top = e.timers[0]
-    let last = e.timers.len() - 1
-    e.timers[0] = e.timers[last]
-    e.timers.truncate(last)
-    let i: u64 = 0
-    while true {
-        let l = 2 * i + 1
-        if l >= last { break }
-        let m = if l + 1 < last && e.timers[l + 1].at < e.timers[l].at { l + 1 } else { l }
-        if e.timers[i].at <= e.timers[m].at { break }
-        let x = e.timers[m]
-        e.timers[m] = e.timers[i]
-        e.timers[i] = x
-        i = m
+/// Puts the entry at `at` where the heap's order wants it, towards the top or away from it.
+fn Endpoint.timer_sift(mut e: Endpoint, at: u64) {
+    let t = e.timers[at]
+    let n = e.timers.len()
+    let p = at
+    while p > 0 {
+        let up = (p - 1) / 2
+        if e.timers[up].at <= t.at { break }
+        e.timer_place(p, e.timers[up])
+        p = up
     }
-    top
+    while true {
+        let l = 2 * p + 1
+        if l >= n { break }
+        let m = if l + 1 < n && e.timers[l + 1].at < e.timers[l].at { l + 1 } else { l }
+        if t.at <= e.timers[m].at { break }
+        e.timer_place(p, e.timers[m])
+        p = m
+    }
+    e.timer_place(p, t)
+}
+
+fn Endpoint.timer_set(mut e: Endpoint, i: u64, at: u64) {
+    let p = e.conns[i].timer_pos
+    if p == NO_TIMER {
+        e.timers.push(Timer { at, conn: i.to_u32() })
+        e.timer_sift(e.timers.len() - 1)
+        return
+    }
+    e.timers[p.to_u64()].at = at
+    e.timer_sift(p.to_u64())
+}
+
+fn Endpoint.timer_remove(mut e: Endpoint, i: u64) {
+    let p = e.conns[i].timer_pos
+    if p == NO_TIMER { return }
+    e.conns[i].timer_pos = NO_TIMER
+    let last = e.timers.len() - 1
+    let t = e.timers[last]
+    e.timers.truncate(last)
+    if p.to_u64() == last { return }
+    e.timers[p.to_u64()] = t
+    e.timer_sift(p.to_u64())
 }
 
 /// Looks at a connection after anything was done to it: a dead one is let go of, another is
@@ -131,11 +153,12 @@ fn Endpoint.settle(mut e: Endpoint, i: u64, now: u64) -> bool {
         return false
     }
     let t = e.conns[i].deadline()
-    if t == NEVER || t >= e.conns[i].scheduled { return true }
+    if t == NEVER { return true }
     // A time that is past is run by the next `expire`, not by the one that may be running.
     if t <= now { t = now + 1 }
-    e.conns[i].scheduled = t
-    e.timer_push(Timer { at: t, conn: i.to_u32(), gen: e.gens[i] })
+    // A time that moved away is found when the earlier one comes: most packets move one.
+    let p = e.conns[i].timer_pos
+    if p == NO_TIMER || t < e.timers[p.to_u64()].at { e.timer_set(i, t) }
     true
 }
 
@@ -338,10 +361,14 @@ pub fn Endpoint.deadline(e: Endpoint) -> Option<u64> {
 pub fn Endpoint.expire(mut e: Endpoint, now_ns: u64) {
     e.now = max_u64(e.now, now_ns)
     while e.timers.len() > 0 && e.timers[0].at <= now_ns {
-        let t = e.timer_pop()
-        let i = t.conn.to_u64()
-        if !e.conns[i].live || e.gens[i] != t.gen { continue }
-        if t.at >= e.conns[i].scheduled { e.conns[i].scheduled = NEVER }
+        let i = e.timers[0].conn.to_u64()
+        let t = e.conns[i].deadline()
+        if t > now_ns && t != NEVER {
+            e.timer_set(i, t)
+            continue
+        }
+        e.timer_remove(i)
+        if t == NEVER { continue }
         e.conns[i].expire(mut e.env, now_ns)
         e.after(i, now_ns)
     }

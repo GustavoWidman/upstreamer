@@ -1,0 +1,30 @@
+namespace quic
+
+test "small requests and a bulk transfer allocate nothing in the server once it is warm" {
+    let s = Sim.new(30, Net.clean())
+    assert s.connect()
+    // Warm: a bulk transfer, and enough small streams for every list to have grown.
+    s.start(1, 3 * 1024 * 1024)
+    assert s.finish(30000 * MS)
+    s.start(20, 300)
+    assert s.finish(5000 * MS)
+    s.run(200 * MS)
+    let warm = s.allocs
+    for _ in 0..50u64 {
+        s.start(1, 300)
+        assert s.finish(5000 * MS)
+        s.run(20 * MS)
+    }
+    assert s.allocs == warm
+    assert s.server.timers.len() == 1
+    // The second bulk transfer, once its stream's buffers have grown as far as the first's.
+    s.start(1, 3 * 1024 * 1024)
+    let k = s.sent.len() - 1
+    while s.got[k] < 1024 * 1024 {
+        s.app()
+        assert s.step(s.now + 30000 * MS)
+    }
+    let mid = s.allocs
+    assert s.finish(30000 * MS)
+    assert s.allocs == mid
+}

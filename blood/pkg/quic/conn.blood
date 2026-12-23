@@ -98,8 +98,8 @@ struct Conn {
     pto_count: u64,
     close_deadline: u64,
     pace_until: u64,
-    /// The time of the endpoint's earliest timer entry for this connection.
-    scheduled: u64,
+    /// Where the connection is in the endpoint's heap of timers.
+    timer_pos: u32,
     in_sendq: bool,
 
     close_code: u64,
@@ -149,7 +149,7 @@ fn Conn.dead() -> Conn {
         have_hs: false, have_app: false, complete: false, confirmed: false, done_pending: false,
         connected: false, counted: false, rx_any: false, idle_timeout: 0, idle_deadline: NEVER,
         idle_armed: false, loss_timer: NEVER, loss_is_pto: false, pto_space: 0, pto_count: 0,
-        close_deadline: NEVER, pace_until: NEVER, scheduled: NEVER, in_sendq: false,
+        close_deadline: NEVER, pace_until: NEVER, timer_pos: NO_TIMER, in_sendq: false,
         close_code: 0, close_frame: 0, close_app: false, close_reason: std.bytes.Bytes.new(),
         close_pending: false, close_seen: 0, phase: false, rx_next: Keys.blank(),
         rx_prev: Keys.blank(), prev_until: NEVER, rx_first: NEVER, tx_first: 0, tx_count: 0,
