@@ -20,6 +20,7 @@ struct Flight {
     seq: u64,
     to_server: bool,
     from: Addr,
+    to: Addr,
     d: std.bytes.Bytes,
 }
 
@@ -135,7 +136,7 @@ fn Sim.chance(mut s: Sim, per_mille: u64) -> bool {
 }
 
 /// Puts one datagram on the wire, with what the network does to it.
-fn Sim.send(mut s: Sim, to_server: bool, d: [u8]) {
+fn Sim.send(mut s: Sim, to_server: bool, to: Addr, d: [u8]) {
     let side: u64 = if to_server { 0 } else { 1 }
     s.datagrams[side] += 1
     s.bytes[side] += d.len()
@@ -154,7 +155,7 @@ fn Sim.send(mut s: Sim, to_server: bool, d: [u8]) {
         }
         let late: u64 = if s.chance(s.net.reorder) { s.rng.u64() % (3 * s.net.delay + 1) } else { 0 }
         s.flights += 1
-        s.wire.push(Flight { at: s.now + s.net.delay + late, seq: s.flights, to_server, from: if to_server { s.caddr } else { s.saddr }, d: b })
+        s.wire.push(Flight { at: s.now + s.net.delay + late, seq: s.flights, to_server, from: if to_server { s.caddr } else { s.saddr }, to, d: b })
     }
 }
 
@@ -176,7 +177,7 @@ fn Sim.flush(mut s: Sim) {
             let at: u64 = 0
             while at < t.len {
                 let n = min_u64(t.segment, t.len - at)
-                s.send(side == 0, out.view_range(at, at + n))
+                s.send(side == 0, t.to, out.view_range(at, at + n))
                 at += n
             }
         }
@@ -189,7 +190,8 @@ fn Sim.deliver(mut s: Sim, move f: Flight) {
         let before = std.perf.heap_allocs()
         s.server.receive(s.now, f.from, s.saddr, 0, mut f.d.slice_mut(0, n), s.ctx)
         s.allocs += std.perf.heap_allocs() - before
-    } else {
+    } else if f.to == s.caddr {
+        // What was sent to an address the client is not at arrives nowhere.
         s.client.receive(s.now, f.from, s.caddr, 0, mut f.d.slice_mut(0, n), s.none)
     }
 }

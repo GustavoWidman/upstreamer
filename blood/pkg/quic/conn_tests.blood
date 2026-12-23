@@ -1,0 +1,182 @@
+namespace quic
+
+test "a client that moves to another address is followed once the address answers" {
+    let s = Sim.new(13, Net.clean())
+    assert s.connect()
+    s.start(1, 50000)
+    assert s.finish(5000 * MS)
+    let old = s.caddr
+    let cid = s.server.conns[0].rem
+    s.caddr = Addr.v4(10, 0, 0, 9, 50123)
+    s.start(1, 300000)
+    assert s.finish(10000 * MS)
+    assert s.server.remote(s.sconn) == .Some(s.caddr)
+    assert s.server.conns[0].path.validated && !s.server.conns[0].has_prev
+    // The new address is not linked to the old one by the id that is sent to (RFC 9000 section 9.5).
+    assert s.server.conns[0].rem != cid
+    assert old != s.caddr
+}
+
+test "a client behind a new port keeps what was learnt about the path" {
+    let s = Sim.new(14, Net.clean())
+    assert s.connect()
+    s.start(1, 50000)
+    assert s.finish(5000 * MS)
+    let rtt = s.server.conns[0].path.rtt.smoothed
+    s.caddr = Addr.v4(10, 0, 0, 2, 40001)
+    s.start(1, 20000)
+    assert s.finish(10000 * MS)
+    assert s.server.conns[0].path.mtu == 1452 && s.server.conns[0].path.rtt.sampled
+    assert s.server.conns[0].path.rtt.smoothed < 2 * rtt
+}
+
+test "an address that never answers does not keep the connection" {
+    let s = Sim.new(15, Net.clean())
+    assert s.connect()
+    s.start(1, 20000)
+    assert s.finish(5000 * MS)
+    s.run(500 * MS)
+    let home = s.caddr
+    // One datagram of the client arrives from somewhere else, as if someone replayed it from
+    // there, and the client says nothing after it.
+    s.caddr = Addr.v4(203, 0, 113, 7, 9)
+    s.start(1, 100)
+    s.flush()
+    s.caddr = home
+    let before = s.bytes[1]
+    s.run(40 * MS)
+    assert s.server.remote(s.sconn) == .Some(Addr.v4(203, 0, 113, 7, 9))
+    assert !s.server.conns[0].path.validated
+    // The server gives the address up and answers where the client was.
+    assert s.finish(10000 * MS)
+    assert s.server.remote(s.sconn) == .Some(home)
+    assert s.server.conns[0].path.validated
+    // What went to the other address stays within three times what came from it.
+    assert s.bytes[1] - before < 6000
+}
+
+test "keys are updated by either side and the streams go on" {
+    let s = Sim.new(16, Net { loss: 20, dup: 0, corrupt: 0, reorder: 50, delay: 3 * MS })
+    assert s.connect()
+    s.start(1, 100000)
+    assert s.finish(20000 * MS)
+    assert !s.client.conns[0].phase && !s.server.conns[0].phase
+    s.client.conns[0].update_now = true
+    s.start(1, 100000)
+    assert s.finish(20000 * MS)
+    assert s.client.conns[0].phase && s.server.conns[0].phase
+    s.server.conns[0].update_now = true
+    s.start(2, 100000)
+    assert s.finish(20000 * MS)
+    assert !s.client.conns[0].phase && !s.server.conns[0].phase
+    s.run(3000 * MS)
+    assert !s.server.conns[0].rx_prev.live
+    assert !s.closed[0] && !s.closed[1]
+}
+
+test "a stream that is not read stops its sender at the window, and goes on when it is read" {
+    let s = Sim.new(17, Net.clean())
+    assert s.connect()
+    s.deaf = true
+    s.start(1, 3000000)
+    s.run(5000 * MS)
+    // The stream's window is 1,250,000 bytes: no more arrived, and the client holds no more
+    // than it may send.
+    assert s.sent[0] == 1250000
+    assert s.server.conns[0].streams.data_recvd == 1250000
+    assert s.server.env.pool.used <= 1250000 / PAGE + 2
+    s.deaf = false
+    let stream = s.unread[0]
+    s.server_read(stream)
+    assert s.finish(30000 * MS)
+}
+
+test "a connection's unacknowledged bytes stay within the send window" {
+    let cfg = sim_config(1)
+    cfg.send_window = 100000
+    let s = Sim.with(18, Net.clean(), sim_config(1), move cfg)
+    assert s.connect()
+    s.start(3, 400000)
+    assert s.client.conns[0].streams.unacked == 100000
+    assert s.sent[0] + s.sent[1] + s.sent[2] == 100000
+    assert s.finish(30000 * MS)
+}
+
+test "a reset and a stop reach the other side's application" {
+    let s = Sim.new(19, Net.clean())
+    assert s.connect()
+    s.deaf = true
+    let .Some(a) = s.client.open_bidi(s.conn) else { assert false; return }
+    assert s.client.write(s.conn, a, b"some bytes") == 10
+    s.run(100 * MS)
+    s.client.reset(s.conn, a, 77)
+    s.run(100 * MS)
+    assert s.resets == 1
+    let buf = std.bytes.Bytes.new()
+    let r = s.server.read(s.sconn, a, mut buf, 100)
+    assert r.n == 0 && !r.end
+    // The server asks the client to stop: the client's stream is reset without a call.
+    let .Some(b) = s.client.open_bidi(s.conn) else { assert false; return }
+    assert s.client.write(s.conn, b, b"more bytes") == 10
+    s.run(100 * MS)
+    s.server.stop(s.sconn, b, 88)
+    s.run(100 * MS)
+    assert s.stops == 1
+    assert s.client.write(s.conn, b, b"x") == 0
+    // Both streams are over on the server once it ends its own halves.
+    s.server.finish(s.sconn, a)
+    s.server.finish(s.sconn, b)
+    s.run(200 * MS)
+    assert s.server.conns[0].streams.map.len() == 0
+    assert s.server.env.pool.used == 0
+    assert s.server.is_delivered(s.sconn)
+}
+
+test "a server sends an address it has not validated no more than three times what came from it" {
+    let s = Sim.new(20, Net.clean())
+    // The client's first datagram arrives and nothing else of it ever does.
+    s.flush()
+    assert s.wire.len() == 1 && s.wire[0].d.len() == 1200
+    let f = try { s.wire.swap_remove(0)? } catch { _ => return }
+    s.now += 5 * MS
+    s.deliver(move f)
+    let out = std.bytes.Bytes.new()
+    let total: u64 = 0
+    for _ in 0..2000u64 {
+        while s.server.transmit(s.now, 10, mut out) is .Some(t) { total += t.len }
+        let .Some(t) = s.server.deadline() else { break }
+        s.now = max_u64(s.now, t)
+        s.server.expire(s.now)
+    }
+    assert total > 1200 && total <= 3600
+    assert s.server.connections() == 0
+}
+
+test "a flood of first packets leaves a bounded number of handshakes and answers" {
+    let cfg = sim_config(1)
+    cfg.retry_above = 8
+    cfg.max_connections = 100
+    let s = Sim.with(21, Net.clean(), move cfg, sim_config(2))
+    s.flush()
+    let first = try { s.wire.swap_remove(0)? } catch { _ => return }
+    let d = std.bytes.Bytes.new()
+    for n in 0..500u64 {
+        // The same valid packet under ever new ids from ever new addresses: each is a packet
+        // that does not open, or opens to a handshake that never goes on.
+        d.clear()
+        d.push_bytes(first.d.view_of())
+        if n % 2 == 0 { d.set(8, n.to_u8()) }
+        let from = Addr.v4(198, 51, (n >> 8).to_u8(), n.to_u8(), 1000)
+        s.server.receive(s.now, from, s.saddr, 0, mut d.slice_mut(0, d.len()), s.ctx)
+    }
+    assert s.server.connections() <= 9
+    assert s.server.reply_list.len() <= REPLY_MAX
+    let out = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    while s.server.transmit(s.now, 10, mut out) is .Some(t) { sent += 1 }
+    assert sent <= REPLY_MAX + 9 * 3
+    s.now += 40000 * MS
+    s.server.expire(s.now)
+    assert s.server.connections() == 0 && s.server.env.cids.len() == 0 && s.server.initials.len() == 0
+    assert s.server.env.pool.used == 0
+}
