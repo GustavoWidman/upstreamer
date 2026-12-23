@@ -8,8 +8,8 @@ pub enum KeyKind { Ed25519, P256, P384, Rsa }
 /// `wipe` zeroes it in place.
 pub struct Key {
     priv kind: KeyKind
-    /// Ed25519: the 32-byte seed. P-256, P-384: the scalar, big-endian. RSA: the DER of the
-    /// PKCS#1 RSAPrivateKey.
+    /// Ed25519: the 32-byte seed. P-256, P-384: the scalar, big-endian. RSA: the parts of the
+    /// key with the constants its signing needs, as `rsa_secret` lays them out.
     priv secret: Vec<u8>
 }
 
@@ -147,7 +147,12 @@ priv fn key_secret(kind: KeyKind, label: [u8], der: [u8]) -> Vec<u8> fails { tls
             span(inner, seed.body).to_vec()
         }
         KeyKind.P256 | KeyKind.P384 => span(inner, sec1_scalar(inner)?).to_vec()
-        KeyKind.Rsa => inner.to_vec()
+        KeyKind.Rsa => {
+            let p: [std.bytes.Span; 8] = rsa_parts(inner)?
+            let laid: Option<Vec<u8>> = rsa_secret(span(inner, p[0]), span(inner, p[1]), span(inner, p[2]), span(inner, p[3]), span(inner, p[4]), span(inner, p[5]), span(inner, p[6]), span(inner, p[7]))
+            let .Some(secret) = laid else { fail tls.BadDer { at: 0 } }
+            secret
+        }
     }
 }
 
@@ -246,15 +251,14 @@ pub fn Key.sign(k: Key, scheme: tls.SigScheme, msg: [u8], seed: [u8; 32], mut ou
             out.push_bytes(sig.view_of())
         }
         KeyKind.Rsa => {
-            let der: [u8] = k.secret.view_of()
-            let p: [std.bytes.Span; 8] = try { rsa_parts(der)? } catch { tls.BadDer { .. } => fail tls.BadSignature {} }
-            let signer: tls.ServerKey = try {
-                tls.ServerKey.rsa(span(der, p[0]), span(der, p[1]), span(der, p[2]), span(der, p[3]), span(der, p[4]), span(der, p[5]), span(der, p[6]), span(der, p[7]))?
-            } catch { _ => fail tls.BadSignature {} }
-            let sig: Option<Vec<u8>> = try { .Some(signer.sign_scheme(scheme, msg, seed)?) } catch { tls.BadSignature { .. } => .None }
-            signer.wipe()
-            let .Some(bytes) = sig else { fail tls.BadSignature {} }
-            out.push_bytes(bytes.view_of())
+            let hash: tls.HashAlg = match scheme {
+                tls.SigScheme.RsaPssRsaeSha256 => tls.HashAlg.Sha256
+                tls.SigScheme.RsaPssRsaeSha384 => tls.HashAlg.Sha384
+                tls.SigScheme.RsaPssRsaeSha512 => tls.HashAlg.Sha512
+                _ => fail tls.BadSignature {}
+            }
+            let sig: Vec<u8> = rsa_pss_sign_message_secret(k.secret.view_of(), hash, msg, seed)?
+            out.push_bytes(sig.view_of())
         }
     }
 }
@@ -300,14 +304,14 @@ priv fn Key.matches(k: Key, public: [u8]) -> bool {
         KeyKind.Rsa => {
             // RSAPublicKey: SEQUENCE { modulus, publicExponent }.
             try {
-                let der: [u8] = k.secret.view_of()
-                let p: [std.bytes.Span; 8] = rsa_parts(der)?
+                let secret: [u8] = k.secret.view_of()
+                if !rsa_secret_wellformed(secret) { return false }
                 let top: tls.DerReader = tls.DerReader.new(public)
                 let seq: tls.DerItem = top.expect(public, DER_SEQUENCE)?
                 let fields: tls.DerReader = top.enter(seq)?
                 let n: std.bytes.Span = tls.der_uint(public, fields.expect(public, DER_INTEGER)?)?
                 let e: std.bytes.Span = tls.der_uint(public, fields.expect(public, DER_INTEGER)?)?
-                std.bytes.eq(span(der, p[0]), span(public, n)) && std.bytes.eq(span(der, p[1]), span(public, e))
+                std.bytes.eq(rsa_secret_n(secret), span(public, n)) && std.bytes.eq(rsa_secret_e(secret), span(public, e))
             } catch { tls.BadDer { .. } => false }
         }
     }

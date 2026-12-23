@@ -1,0 +1,1244 @@
+/// RSA-PSS signing (RFC 8017) over CRT with constant-time Montgomery arithmetic, on a private
+/// key held as plain bytes in the layout `rsa_secret` writes.
+///
+/// A key is judged once, when it is read (`tls.ServerKey.from_pem`: its sizes, the relations of
+/// its parts, the primality of its factors), and `rsa_secret` then lays it out with the
+/// Montgomery constants of its factors, so that a signature costs the two exponentiations and
+/// nothing else.
+///
+/// Everything below `rsa_secret` is the signing code of Blood's `tls` package (pkg/tls/mont.blood,
+/// rsa.blood and rsa_sign.blood), which keeps it private. It is under the MIT License,
+/// Copyright (c) 2026 Anomaly:
+///
+/// Permission is hereby granted, free of charge, to any person obtaining a copy of this
+/// software and associated documentation files (the "Software"), to deal in the Software
+/// without restriction, including without limitation the rights to use, copy, modify, merge,
+/// publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons
+/// to whom the Software is furnished to do so, subject to the following conditions: The above
+/// copyright notice and this permission notice shall be included in all copies or substantial
+/// portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+/// EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+/// FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+/// HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+/// CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE
+/// USE OR OTHER DEALINGS IN THE SOFTWARE.
+namespace tls13
+
+priv fn rsa_push_slot(mut out: std.bytes.Bytes, value: [u8], k: u64) {
+    for _ in value.len..k { out.push_byte(0) }
+    out.push_bytes(value)
+}
+
+/// The secret of an RSA `Key` from the parts of a two-prime private key that
+/// `tls.ServerKey.from_pem` accepted, each without leading zeros: the modulus of `k` bytes, the
+/// public exponent in 8, then `d`, `p`, `q`, `dP`, `dQ` and `qInv` in `k` bytes each, then the
+/// Montgomery constants of `p` and `q`. `None` for parts of sizes no accepted key has.
+priv fn rsa_secret(n: [u8], e: [u8], d: [u8], p: [u8], q: [u8], dp: [u8], dq: [u8], q_inv: [u8]) -> Option<Vec<u8>> {
+    let k: u64 = n.len
+    if k < 256 || k > 512 || e.len == 0 || e.len > 8 { return .None }
+    if d.len == 0 || d.len > k || dp.len == 0 || dp.len > k || dq.len == 0 || dq.len > k || q_inv.len == 0 || q_inv.len > k { return .None }
+    let k_crt: u64 = rsa_crt_limbs(k)
+    if p.len == 0 || q.len == 0 || p.len > 8 * k_crt || q.len > 8 * k_crt || 2 * k_crt > RSA_CT_LIMBS { return .None }
+    if p[p.len - 1] & 1 == 0 || q[q.len - 1] & 1 == 0 { return .None }
+    let pa: [u64; 66] = [0; 66]
+    let qa: [u64; 66] = [0; 66]
+    let rrp: [u64; 66] = [0; 66]
+    let rrq: [u64; 66] = [0; 66]
+    defer rsa_ct_wipe(mut pa)
+    defer rsa_ct_wipe(mut qa)
+    defer rsa_ct_wipe(mut rrp)
+    defer rsa_ct_wipe(mut rrq)
+    mont_load_be(mut pa, p)
+    mont_load_be(mut qa, q)
+    let n0p: u64 = mont_n0inv(pa[0])
+    let n0q: u64 = mont_n0inv(qa[0])
+    rsa_ct_rr(mut rrp, pa, k_crt)
+    rsa_ct_rr(mut rrq, qa, k_crt)
+    let secret = std.bytes.Bytes.with_capacity(rsa_secret_len(k))
+    secret.push_byte(((k >> 8) & 0xff).to_u8())
+    secret.push_byte((k & 0xff).to_u8())
+    secret.push_bytes(n)
+    for _ in e.len..8 { secret.push_byte(0) }
+    secret.push_bytes(e)
+    rsa_push_slot(mut secret, d, k)
+    rsa_push_slot(mut secret, p, k)
+    rsa_push_slot(mut secret, q, k)
+    rsa_push_slot(mut secret, dp, k)
+    rsa_push_slot(mut secret, dq, k)
+    rsa_push_slot(mut secret, q_inv, k)
+    mont_store_be(rrp, 8 * k_crt, mut secret)
+    mont_store_be(rrq, 8 * k_crt, mut secret)
+    rsa_push_be64(mut secret, n0p)
+    rsa_push_be64(mut secret, n0q)
+    .Some(secret.into_vec())
+}
+
+/// `a + b + carry` for a carry of `0` or `1`: sum in `lo`, carry out in `hi`.
+/// Callers must pass only `0` or `1` for `carry` (nonzero `carry` is treated as `1` via
+/// `carry != 0u64`; no runtime `requires` guard on a secret carry).
+/// Lowers through [[std.u64.carrying_add]] (`BirOp.CarryArith`, matching
+/// [[std.crypto.ct_add_carry_u64]]) instead of an extra cross-shard `@inline(always)` hop,
+/// widening `cout` via `std.u64.carrying_add(0u64, 0u64, cout)`, with zero conditional branches
+/// even under `--opt 0`/`--dev` and the direct native backends (`--release` folds to
+/// `add`/`adc`/`setb` and `adds`/`adcs`/`cset`).
+@inline(always)
+priv fn mont_adc(a: u64, b: u64, carry: u64) -> std.u64.Wide {
+    let (lo, cout) = std.u64.carrying_add(a, b, carry != 0u64)
+    let (hi, _) = std.u64.carrying_add(0u64, 0u64, cout)
+    std.u64.Wide { hi, lo }
+}
+
+/// `a - b - borrow` for a borrow of `0` or `1`: difference in `lo`, borrow out in `hi`.
+/// Callers must pass only `0` or `1` for `borrow` (nonzero `borrow` is treated as `1` via
+/// `borrow != 0u64`; no runtime `requires` guard on a secret borrow).
+/// Lowers through [[std.u64.borrowing_sub]] (`BirOp.CarryArith`), widening `bout` via
+/// `std.u64.carrying_add(0u64, 0u64, bout)`, with zero conditional branches even under
+/// `--opt 0`/`--dev` and the direct native backends (`--release` folds to `sub`/`sbb`/`setb` and
+/// `subs`/`sbcs`/`cset`).
+@inline(always)
+priv fn mont_sbb(a: u64, b: u64, borrow: u64) -> std.u64.Wide {
+    let (lo, bout) = std.u64.borrowing_sub(a, b, borrow != 0u64)
+    let (hi, _) = std.u64.carrying_add(0u64, 0u64, bout)
+    std.u64.Wide { hi, lo }
+}
+
+/// `acc + a * b + carry` as a 128-bit result with branchless carries.
+/// Always fits: `(2^64 - 1)^2 + 2(2^64 - 1) = 2^128 - 1`.
+/// Runs two separate zero-carry adds because `carry` is a full 64-bit limb (both adds may carry).
+@inline(always)
+@overflow(wrap)
+priv fn mont_mac(acc: u64, a: u64, b: u64, carry: u64) -> std.u64.Wide {
+    let prod: std.u64.Wide = a.mul_wide(b)
+    let (sum, c1) = std.u64.carrying_add(prod.lo, acc, false)
+    let (out, c2) = std.u64.carrying_add(sum, carry, false)
+    let (hi0, _) = std.u64.carrying_add(prod.hi, 0u64, c1)
+    let (hi, _) = std.u64.carrying_add(hi0, 0u64, c2)
+    std.u64.Wide { hi, lo: out }
+}
+
+/// `-1 / n0 mod 2^64` for an odd `n0`, via five branchless Newton steps `x <- x(2 - n0 * x)`.
+/// Since `n0^2 = 1 (mod 8)`, `x = n0` starts with 3 accurate bits and five doublings pass 64.
+priv fn mont_n0inv(n0: u64) -> u64 requires n0 & 1 == 1 {
+    let x: u64 = n0
+    for _: u64 in 0..5 { x = x.wrapping_mul(2u64.wrapping_sub(n0.wrapping_mul(x))) }
+    0u64.wrapping_sub(x)
+}
+
+/// `out[0..k] = a[0..k] + b[0..k]`, returning the carry out (`0` or `1`).
+@inline
+priv fn mont_add_into(mut out: [u64], a: [u64], b: [u64], k: u64) -> u64
+    requires out.len >= k && a.len >= k && b.len >= k {
+    let carry: u64 = 0
+    for i in 0..k {
+        let w: std.u64.Wide = mont_adc(a[i], b[i], carry)
+        out[i] = w.lo
+        carry = w.hi
+    }
+    carry
+}
+
+/// `out[0..k] = a[0..k] - b[0..k]`, returning the borrow out (`0` or `1`; `1` iff `a < b`).
+@inline
+priv fn mont_sub_into(mut out: [u64], a: [u64], b: [u64], k: u64) -> u64
+    requires out.len >= k && a.len >= k && b.len >= k {
+    let borrow: u64 = 0
+    for i in 0..k {
+        let w: std.u64.Wide = mont_sbb(a[i], b[i], borrow)
+        out[i] = w.lo
+        borrow = w.hi
+    }
+    borrow
+}
+
+/// Copies `src[0..k]` over `dst[0..k]` when `bit` is `1`, leaving `dst` unchanged when `0`.
+@inline
+priv fn mont_copy_if(bit: u64, mut dst: [u64], src: [u64], k: u64)
+    requires dst.len >= k && src.len >= k {
+    let mask: u64 = std.crypto.ct_mask_u64(bit)
+    for i in 0..k { dst[i] = std.crypto.ct_pick_u64(mask, src[i], dst[i]) }
+}
+
+/// Writes `a[0..k]` when `bit` is `1` and `b[0..k]` when `0` into `out[0..k]`.
+@inline
+priv fn mont_select_into(bit: u64, mut out: [u64], a: [u64], b: [u64], k: u64)
+    requires out.len >= k && a.len >= k && b.len >= k {
+    let mask: u64 = std.crypto.ct_mask_u64(bit)
+    for i in 0..k { out[i] = std.crypto.ct_pick_u64(mask, a[i], b[i]) }
+}
+
+/// `1` when all of `a[0..k]` are zero, `0` otherwise, without branching.
+priv fn mont_is_zero(a: [u64], k: u64) -> u64 requires a.len >= k {
+    let acc: u64 = 0
+    for i in 0..k { acc = acc | a[i] }
+    std.crypto.ct_is_zero_u64(acc)
+}
+
+/// Clears `x` and loads the big-endian unsigned magnitude `be` into `x`, least-significant limb first.
+priv fn mont_load_be(mut x: [u64], be: [u8]) requires be.len <= 8 * x.len {
+    let full: u64 = be.len >> 3
+    let rem: u64 = be.len & 7
+    let used: u64 = full + if rem != 0 { 1u64 } else { 0u64 }
+    for i in used..x.len { x[i] = 0 }
+    for w in 0..full {
+        x[w] = std.bytes.load_u64_be(be, be.len - 8 * (w + 1))
+    }
+    if rem != 0 {
+        let top: u64 = 0
+        for i in 0..rem { top = (top << 8) | be[i].to_u64() }
+        x[full] = top
+    }
+}
+
+/// Writes the low `out.len` bytes of `x`, most-significant byte first.
+priv fn mont_store_be_slice(x: [u64], mut out: [u8]) requires out.len <= 8 * x.len {
+    let full: u64 = out.len >> 3
+    let rem: u64 = out.len & 7
+    if rem != 0 {
+        // `out.len <= 8 * x.len` with `rem != 0` implies `full < x.len`.
+        let top: u64 = x[full]
+        for i in 0..rem { out[i] = ((top >> (8 * (rem - 1 - i))) & 0xff).to_u8() }
+    }
+    for w in 0..full {
+        std.bytes.store_u64_be_slice(mut out, out.len - 8 * (w + 1), x[w])
+    }
+}
+
+/// Appends the low `len` bytes of `x`, most-significant byte first.
+priv fn mont_store_be(x: [u64], len: u64, mut out: std.bytes.Bytes) requires len <= 8 * x.len {
+    out.reserve(len)
+    let full: u64 = len >> 3
+    let rem: u64 = len & 7
+    if rem != 0 {
+        // `len <= 8 * x.len` with `rem != 0` implies `full < x.len`.
+        let top: u64 = x[full]
+        for i in 0..rem { out.push_byte(((top >> (8 * (rem - 1 - i))) & 0xff).to_u8()) }
+    }
+    let tmp: [u8; 8] = [0; 8]
+    let w: u64 = full
+    while w > 0 {
+        w -= 1
+        std.bytes.store_u64_be_slice(mut tmp, 0, x[w])
+        out.push_bytes(tmp)
+    }
+    std.mem.volatile_zero(mut tmp)
+}
+
+/// Inline add-with-carry returning `(lo, carry)` without cross-shard hops; shared across `tls`.
+/// Callers must pass only `0` or `1` for `carry` (nonzero `carry` is treated as `1` via
+/// `carry != 0u64`; no runtime `requires` guard on a secret carry).
+/// Lowers through [[std.u64.carrying_add]] (`BirOp.CarryArith`), widening `cout` via
+/// `std.u64.carrying_add(0u64, 0u64, cout)` (matching [[mont_adc]] and
+/// [[std.crypto.ct_add_carry_u64]]), with zero conditional branches even under `--opt 0`/`--dev`
+/// and the direct native backends (`--release` folds to `add`/`adc`/`setb` and `adds`/`adcs`/`cset`).
+@inline(always)
+priv fn mont_adc2(a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let (lo, cout) = std.u64.carrying_add(a, b, carry != 0u64)
+    let (c, _) = std.u64.carrying_add(0u64, 0u64, cout);
+    (lo, c)
+}
+
+/// One branchless 4-limb two-pass multiply-accumulate step using `std.u64.carrying_add`
+/// (`BirOp.CarryArith`, zero conditional branches even under `--opt 0`/`--dev`).
+/// Writes `dst[at..at + 4] + m * src[at..at + 4] + carry` into `dst[out..out + 4]` (where `out <= at`)
+/// and returns the carry limb `< 2^64`.
+@inline(always) @overflow(wrap)
+priv fn mont_addmul4(mut dst: [u64], out: u64, at: u64, src: [u64], m: u64, carry: u64) -> u64
+    requires out <= at && at + 4 <= dst.len && at + 4 <= src.len {
+    // Read all four limbs before writing so shifted out < at never observes a store from this step.
+    let d0 = dst[at]; let d1 = dst[at + 1]; let d2 = dst[at + 2]; let d3 = dst[at + 3]
+    let p0 = m.mul_wide(src[at]); let p1 = m.mul_wide(src[at + 1])
+    let p2 = m.mul_wide(src[at + 2]); let p3 = m.mul_wide(src[at + 3])
+    let (r0, c) = std.u64.carrying_add(d0, p0.lo, false)
+    let (r1, c) = std.u64.carrying_add(d1, p1.lo, c)
+    let (r2, c) = std.u64.carrying_add(d2, p2.lo, c)
+    let (r3, c) = std.u64.carrying_add(d3, p3.lo, c)
+    let (r4, _) = std.u64.carrying_add(p3.hi, 0u64, c)
+    let (u0, c) = std.u64.carrying_add(r0, carry, false)
+    let (u1, c) = std.u64.carrying_add(r1, p0.hi, c)
+    let (u2, c) = std.u64.carrying_add(r2, p1.hi, c)
+    let (u3, c) = std.u64.carrying_add(r3, p2.hi, c)
+    let (next, _) = std.u64.carrying_add(r4, 0u64, c)
+    dst[out] = u0; dst[out + 1] = u1; dst[out + 2] = u2; dst[out + 3] = u3
+    next
+}
+
+/// Constant-time `dst[0..k] += m * src[0..k]` in 4-limb two-pass chunks, returning carry `< 2^64`.
+@inline(always) @overflow(wrap)
+priv fn mont_addmul_row(mut dst: [u64], src: [u64], m: u64, k: u64) -> u64
+    requires dst.len >= k && src.len >= k {
+    let carry: u64 = 0; let j: u64 = 0
+    while j + 4 <= k { carry = mont_addmul4(mut dst, j, j, src, m, carry); j += 4 }
+    while j < k { let w = mont_mac(dst[j], src[j], m, carry); dst[j] = w.lo; carry = w.hi; j += 1 }
+    carry
+}
+
+/// Constant-time `(t[0..k] + q * n[0..k]) >> 64` (low word cancels to 0), writing `t[0..k - 1]`.
+@inline(always) @overflow(wrap)
+priv fn mont_red_shift_row(mut t: [u64], n: [u64], q: u64, k: u64) -> u64
+    requires t.len >= k && n.len >= k && k >= 1 {
+    let carry: u64 = mont_mac(t[0], q, n[0], 0u64).hi; let j: u64 = 1
+    while j + 4 <= k { carry = mont_addmul4(mut t, j - 1, j, n, q, carry); j += 4 }
+    while j < k { let w = mont_mac(t[j], q, n[j], carry); t[j - 1] = w.lo; carry = w.hi; j += 1 }
+    carry
+}
+
+/// Constant-time CIOS Montgomery product: `t[0..=k] = a * b / R mod n` (unreduced, `< 2n`) for
+/// `R = 2^(64k)`, `n0inv = mont_n0inv(n[0])`, and at least one of `a`, `b` below `n`.
+/// Finish with [[mont_reduce]]. `t` must not alias `a`, `b`, or `n`.
+@inline
+@overflow(wrap)
+priv fn mont_mul_raw(mut t: [u64], a: [u64], b: [u64], n: [u64], k: u64, n0inv: u64)
+    requires k >= 1 && a.len >= k && b.len >= k && n.len >= k && t.len > k {
+    let b0: u64 = b[0]
+    let c0: u64 = 0
+    for j in 0..k {
+        let p = a[j].mul_wide(b0)
+        let (lo, c) = mont_adc2(p.lo, c0, 0u64)
+        t[j] = lo
+        c0 = p.hi + c
+    }
+    let q0: u64 = t[0] * n0inv
+    let rc0: u64 = mont_red_shift_row(mut t, n, q0, k)
+    let (e0, eh0) = mont_adc2(c0, rc0, 0u64)
+    t[k - 1] = e0
+    t[k] = eh0
+    for i in 1..k {
+        let carry: u64 = mont_addmul_row(mut t, a, b[i], k)
+        let (top_lo, top_hi) = mont_adc2(t[k], carry, 0u64)
+        let q: u64 = t[0] * n0inv
+        let rc: u64 = mont_red_shift_row(mut t, n, q, k)
+        let (end_lo, end_hi) = mont_adc2(top_lo, rc, 0u64)
+        t[k - 1] = end_lo
+        t[k] = top_hi + end_hi
+    }
+}
+
+/// Constant-time SOS Montgomery square: `w[k..=2k] = a^2 / R mod n` (unreduced, `< 2n`) for
+/// `a < n`, using caller scratch `w` (`w.len >= 2 * k + 1`). Finish with `mont_reduce` on `w[k..]`.
+@overflow(wrap)
+priv fn mont_sqr_raw(mut w: [u64], a: [u64], n: [u64], k: u64, n0inv: u64)
+    requires k >= 1 && a.len >= k && n.len >= k && w.len > 2 * k {
+    w[0] = 0
+    if k > 1 {
+        let a0: u64 = a[0]
+        let c: u64 = 0
+        for j in 1..k {
+            let p = a0.mul_wide(a[j])
+            let (lo, k1) = mont_adc2(p.lo, c, 0u64)
+            w[j] = lo
+            c = p.hi + k1
+        }
+        w[k] = c
+        for i in 1..k - 1 {
+            let rem: u64 = k - i - 1
+            let ci: u64 = mont_addmul_row(mut w[2 * i + 1..2 * i + 1 + rem], a[i + 1..k], a[i], rem)
+            w[i + k] = ci
+        }
+    }
+    w[2 * k - 1] = 0
+    let sh: u64 = 0
+    let dc: u64 = 0
+    for i in 0..k {
+        let d = a[i].mul_wide(a[i])
+        let v0: u64 = w[2 * i]
+        let (l0, c1) = mont_adc2((v0 << 1) | sh, d.lo, dc)
+        sh = v0 >> 63
+        let v1: u64 = w[2 * i + 1]
+        let (l1, c2) = mont_adc2((v1 << 1) | sh, d.hi, c1)
+        sh = v1 >> 63
+        w[2 * i] = l0
+        w[2 * i + 1] = l1
+        dc = c2
+    }
+    let ov: u64 = 0
+    for i in 0..k {
+        let q: u64 = w[i] * n0inv
+        let c: u64 = mont_addmul_row(mut w[i..i + k], n, q, k)
+        let (s, o1) = mont_adc2(w[i + k], c, ov)
+        w[i + k] = s
+        ov = o1
+    }
+    w[2 * k] = ov
+}
+
+/// Constant-time Montgomery exit: `t[0..=k] = a / R mod n` (unreduced, `< 2n`) for `a < n`.
+@overflow(wrap)
+priv fn mont_reduce_one(mut t: [u64], a: [u64], n: [u64], k: u64, n0inv: u64)
+    requires k >= 1 && a.len >= k && n.len >= k && t.len > k {
+    for i in 0..k { t[i] = a[i] }
+    t[k] = 0
+    for _: u64 in 0..k {
+        let q: u64 = t[0] * n0inv
+        let rc: u64 = mont_red_shift_row(mut t, n, q, k)
+        let (lo, hi) = mont_adc2(t[k], rc, 0u64)
+        t[k - 1] = lo
+        t[k] = hi
+    }
+}
+
+/// Branchless reduction `out = t[0..=k] mod n` for `t < 2n`, clearing `out[k..out.len]`.
+/// `out` must not alias `t` or `n`.
+@inline
+priv fn mont_reduce(mut out: [u64], t: [u64], n: [u64], k: u64)
+    requires out.len >= k && t.len > k && n.len >= k {
+    let borrow: u64 = mont_sub_into(mut out, t, n, k)
+    let keep_t: u64 = std.crypto.ct_is_zero_u64(t[k]) & borrow
+    mont_copy_if(keep_t, mut out, t, k)
+    for i in k..out.len { out[i] = 0 }
+}
+
+/// Branchless `x = 2x mod n` for `x < n`, using caller scratch `t` (`t.len > k`).
+@inline
+priv fn mont_double_mod(mut x: [u64], n: [u64], mut t: [u64], k: u64)
+    requires x.len >= k && n.len >= k && t.len > k {
+    let carry: u64 = 0
+    for i in 0..k {
+        let hi: u64 = x[i] >> 63
+        t[i] = (x[i] << 1) | carry
+        carry = hi
+    }
+    t[k] = carry
+    mont_reduce(mut x, t, n, k)
+}
+
+/// The least public exponent taken on peer keys, F4 = 2^16 + 1, the least taken on trusted
+/// legacy root anchors (3, e.g. Starfield/GoDaddy Class 2 and NetLock Arany), and the bit cap.
+priv const RSA_MIN_E: u64 = 65537
+
+priv const RSA_E_MAX_BITS: u64 = 33
+
+/// `e` as a number when it is a public exponent at least `min_e`: no leading zero byte, odd,
+/// and `min_e` <= e < 2^`RSA_E_MAX_BITS`.
+priv fn rsa_exponent_min(e: [u8], min_e: u64) -> Option<u64> {
+    if e.len == 0 || e.len > (RSA_E_MAX_BITS + 7) / 8 || e[0] == 0 { return Option.None }
+    let v: u64 = be_uint(e, 0, e.len)
+    if v & 1 == 1 && v >= min_e && v >> RSA_E_MAX_BITS == 0 { Option.Some(v) } else { Option.None }
+}
+
+priv fn rsa_exponent(e: [u8]) -> Option<u64> { rsa_exponent_min(e, RSA_MIN_E) }
+
+/// The bit length of a big-endian magnitude that has no leading zero byte. Computes the leading
+/// zeros of `n[0]` branchlessly so SSE2-only `generic` builds without LZCNT never emit a
+/// zero-check branch around `bsr` on secret prime bytes when called across a shard boundary.
+@inline
+priv fn rsa_bits(n: [u8]) -> u64 requires n.len > 0 {
+    let b: u64 = n[0].to_u64()
+    let z4: u64 = std.crypto.ct_is_zero_u64(b & 0xf0u64)
+    let lz4: u64 = z4 << 2
+    let b4: u64 = std.crypto.ct_select_u64(z4, b, b >> 4)
+    let z2: u64 = std.crypto.ct_is_zero_u64(b4 & 0x0cu64)
+    let lz2: u64 = lz4 | (z2 << 1)
+    let b2: u64 = std.crypto.ct_select_u64(z2, b4, b4 >> 2)
+    let z1: u64 = std.crypto.ct_is_zero_u64(b2 & 0x02u64)
+    let lz1: u64 = lz2 | z1
+    let b1: u64 = std.crypto.ct_select_u64(z1, b2, b2 >> 1)
+    let lz: u64 = lz1.wrapping_add(std.crypto.ct_is_zero_u64(b1))
+    (8 * n.len).wrapping_sub(lz)
+}
+
+/// Whether a < b, for big-endian magnitudes of one length.
+priv fn rsa_below(a: [u8], b: [u8]) -> bool requires a.len == b.len {
+    for i in 0..a.len { if a[i] != b[i] { break a[i] < b[i] } } else { false }
+}
+
+/// acc = x^exp in Montgomery form, for an `x` below n in that form: squares and multiplies from
+/// the bit under the top one of `exp` down. `w` is scratch for `mont_sqr_raw` and `mont_mul_raw` (`w.len > 2 * n.len`).
+priv fn rsa_mont_pow(mut acc: [u64], x: [u64], exp: u64, n: [u64], n0inv: u64, mut w: [u64])
+    requires exp > 0 && w.len > 2 * n.len {
+    let k: u64 = n.len
+    for i in 0..k { acc[i] = x[i] }
+    let top: u64 = 63 - exp.leading_zeros()
+    for i in 0..top {
+        mont_sqr_raw(mut w, acc, n, k, n0inv)
+        mont_reduce(mut acc, w[k..2 * k + 1], n, k)
+        if (exp >> (top - 1 - i)) & 1 == 1 {
+            mont_mul_raw(mut w[0..k + 1], acc, x, n, k, n0inv)
+            mont_reduce(mut acc, w[0..k + 1], n, k)
+        }
+    }
+}
+
+priv const RSA_CT_LIMBS: u64 = 66
+
+priv const RSA_BLIND_MAX_TRIES: u64 = 2
+
+@inline
+priv fn rsa_ct_wipe(mut a: [u64; 66]) { std.mem.volatile_zero_slice(mut a) }
+
+/// Subtracts one from `a` over `limbs` limbs; answers the borrow out (0 unless `a` was zero).
+priv fn rsa_ct_minus_one(mut a: [u64; 66], limbs: u64) -> u64 {
+    let borrow: u64 = 1
+    for i in 0..limbs {
+        let w: std.u64.Wide = mont_sbb(a[i], 0, borrow)
+        a[i] = w.lo
+        borrow = w.hi
+    }
+    borrow
+}
+
+/// `out = a * b` over `al` and `bl` limbs, with branchless carries.
+priv fn rsa_ct_mul_big(mut out: [u64; 66], a: [u64; 66], b: [u64; 66], al: u64, bl: u64) {
+    for i in 0..RSA_CT_LIMBS { out[i] = 0 }
+    for i in 0..al {
+        let carry: u64 = 0
+        for j in 0..bl {
+            let w: std.u64.Wide = mont_mac(out[i + j], a[i], b[j], carry)
+            out[i + j] = w.lo
+            carry = w.hi
+        }
+        out[i + bl] = carry
+    }
+}
+
+/// `out = a * m` for a small `m`, with branchless carries.
+priv fn rsa_ct_mul_small(mut out: [u64; 66], a: [u64; 66], al: u64, m: u64) {
+    for i in 0..RSA_CT_LIMBS { out[i] = 0 }
+    let carry: u64 = 0
+    for i in 0..al {
+        let w: std.u64.Wide = mont_mac(0, a[i], m, carry)
+        out[i] = w.lo
+        carry = w.hi
+    }
+    out[al] = carry
+}
+
+/// a * b / R mod n using caller-owned scratch `t`, constant time. `t` must not alias `a`, `b`, `n`, or `out`.
+@inline
+priv fn rsa_ct_mul_scratch(mut out: [u64; 66], a: [u64; 66], b: [u64; 66], n: [u64; 66], k: u64, n0inv: u64, mut t: [u64; 66]) {
+    mont_mul_raw(mut t, a, b, n, k, n0inv)
+    mont_reduce(mut out, t, n, k)
+}
+
+/// a * b / R mod n, constant time.
+priv fn rsa_ct_mul_mod(mut out: [u64; 66], a: [u64; 66], b: [u64; 66], n: [u64; 66], k: u64, n0inv: u64) {
+    let t: [u64; 66] = [0; 66]
+    defer rsa_ct_wipe(mut t)
+    rsa_ct_mul_scratch(mut out, a, b, n, k, n0inv, mut t)
+}
+
+/// R^2 mod n, computed by branchless doubling from one and written over `out`, wiping scratch once.
+priv fn rsa_ct_rr(mut out: [u64; 66], n: [u64; 66], k: u64) {
+    let x: [u64; 66] = [0; 66]
+    let t: [u64; 66] = [0; 66]
+    defer rsa_ct_wipe(mut x)
+    defer rsa_ct_wipe(mut t)
+    x[0] = 1
+    for _: u64 in 0..128 * k { mont_double_mod(mut x, n, mut t, k) }
+    for i in 0..RSA_CT_LIMBS { out[i] = x[i] }
+}
+
+/// Extracts `width` bits (`1..=4`) of `exp` starting at bit index `lo`, scanning no secret indices.
+@inline
+priv fn rsa_ct_exp_window(exp: [u64; 66], lo: u64, width: u64) -> u64 {
+    let w: u64 = 0
+    for b in 0..width {
+        let bp: u64 = lo + b
+        w = w | (((exp[bp >> 6] >> (bp & 63)) & 1) << b)
+    }
+    w
+}
+
+/// Constant-time full-table select: writes `tab[idx][0..k]` into `sel[0..k]` for `0 <= idx < 16`.
+priv fn rsa_ct_select16(tab: [[u64; 66]; 16], idx: u64, mut sel: [u64; 66], k: u64) {
+    let target: u64 = idx.black_box()
+    for i in 0..RSA_CT_LIMBS { sel[i] = 0 }
+    for j in 0u64..16u64 {
+        mont_copy_if(std.crypto.ct_is_zero_u64(target ^ j), mut sel, tab[j], k)
+    }
+}
+
+/// Public limb-count crossover at which SOS `mont_sqr_raw` beats CIOS `mont_mul_raw` (at least 24
+/// limbs: keeps RSA-2048 CRT `k_crt = 17` on CIOS; enables SOS for RSA-3072 `25` and RSA-4096 `33`).
+priv const RSA_SQR_MIN_LIMBS: u64 = 24
+
+/// Constant-time 4-bit fixed-window exponentiation `base^exp mod n` in Montgomery form (`exp_bits > 0`).
+/// Scans all 16 precomputed powers on every window and wipes the table and scratch on exit.
+priv fn rsa_ct_exp_window4(
+    mut acc: [u64; 66], r_one: [u64; 66], base: [u64; 66], exp: [u64; 66], exp_bits: u64,
+    n: [u64; 66], k: u64, n0inv: u64, mut t: [u64; 66], mut w: [u64; 133],
+) requires k >= 1 && k < RSA_CT_LIMBS {
+    let tab: [[u64; 66]; 16] = [[0; 66]; 16]
+    let sel: [u64; 66] = [0; 66]
+    let tmp: [u64; 66] = [0; 66]
+    defer {
+        for j in 0..16 { rsa_ct_wipe(mut tab[j]) }
+        rsa_ct_wipe(mut sel)
+        rsa_ct_wipe(mut tmp)
+    }
+    for i in 0..k { tab[0][i] = r_one[i]; tab[1][i] = base[i] }
+    for j in 2..16 {
+        rsa_ct_mul_scratch(mut tmp, tab[j - 1], base, n, k, n0inv, mut t)
+        for i in 0..k { tab[j][i] = tmp[i] }
+    }
+    let rem: u64 = exp_bits & 3
+    let first_w: u64 = if rem != 0 { rem } else { 4 }
+    let full: u64 = (exp_bits - first_w) >> 2
+    rsa_ct_select16(tab, rsa_ct_exp_window(exp, exp_bits - first_w, first_w), mut acc, k)
+    for w_ix in 0..full {
+        rsa_ct_sqr_scratch(mut tmp, acc, n, k, n0inv, mut t, mut w)
+        rsa_ct_sqr_scratch(mut acc, tmp, n, k, n0inv, mut t, mut w)
+        rsa_ct_sqr_scratch(mut tmp, acc, n, k, n0inv, mut t, mut w)
+        rsa_ct_sqr_scratch(mut acc, tmp, n, k, n0inv, mut t, mut w)
+        let lo: u64 = (full - 1 - w_ix) << 2
+        rsa_ct_select16(tab, rsa_ct_exp_window(exp, lo, 4), mut sel, k)
+        rsa_ct_mul_scratch(mut tmp, acc, sel, n, k, n0inv, mut t)
+        for i in 0..k { acc[i] = tmp[i] }
+    }
+}
+
+/// out = a^exp mod n in and out of Montgomery form, reusing scratch buffers across all products.
+/// `exp_bits` is public and may exceed `64 * k`: short exponents (`<= 32` bits, such as `e = 65537`)
+/// use a fixed-length square-and-multiply ladder; longer exponents use a constant-time 4-bit fixed
+/// window scanning all 16 precomputed powers on every step.
+priv fn rsa_ct_exp_mod_bits(
+    mut out: [u64; 66], base_plain: [u64; 66], exp: [u64; 66], exp_bits: u64, n: [u64; 66], k: u64, rr: [u64; 66], n0inv: u64,
+) requires k >= 1 && k < RSA_CT_LIMBS {
+    let base: [u64; 66] = [0; 66]
+    let acc: [u64; 66] = [0; 66]
+    let t: [u64; 66] = [0; 66]
+    let w: [u64; 133] = [0; 133]
+    defer rsa_ct_wipe(mut base)
+    defer rsa_ct_wipe(mut acc)
+    defer rsa_ct_wipe(mut t)
+    defer std.mem.volatile_zero_slice(mut w)
+    rsa_ct_mul_scratch(mut base, base_plain, rr, n, k, n0inv, mut t)
+    rsa_ct_exit_scratch(mut acc, rr, n, k, n0inv, mut t)
+    if exp_bits <= 32 {
+        let sq: [u64; 66] = [0; 66]
+        let prod: [u64; 66] = [0; 66]
+        defer rsa_ct_wipe(mut sq)
+        defer rsa_ct_wipe(mut prod)
+        for step in 0..exp_bits {
+            rsa_ct_sqr_scratch(mut sq, acc, n, k, n0inv, mut t, mut w)
+            rsa_ct_mul_scratch(mut prod, sq, base, n, k, n0inv, mut t)
+            let bitpos: u64 = exp_bits - 1 - step
+            let bit: u64 = (exp[bitpos >> 6] >> (bitpos & 63)) & 1
+            mont_select_into(bit, mut acc, prod, sq, k)
+        }
+    } else {
+        let r_one: [u64; 66] = [0; 66]
+        defer rsa_ct_wipe(mut r_one)
+        for i in 0..k { r_one[i] = acc[i] }
+        rsa_ct_exp_window4(mut acc, r_one, base, exp, exp_bits, n, k, n0inv, mut t, mut w)
+    }
+    rsa_ct_exit_scratch(mut out, acc, n, k, n0inv, mut t)
+}
+
+/// Branchless remainder of `a` (left in `a_bits` bits) modulo `m` over `ml` limbs.
+priv fn rsa_ct_mod_bits(mut out: [u64; 66], a: [u64; 66], a_bits: u64, m: [u64; 66], ml: u64) {
+    let rem: [u64; 66] = [0; 66]
+    let scratch: [u64; 66] = [0; 66]
+    defer rsa_ct_wipe(mut rem)
+    defer rsa_ct_wipe(mut scratch)
+    for step in 0..a_bits {
+        let bitpos: u64 = a_bits - 1 - step
+        let bit: u64 = (a[bitpos / 64] >> (bitpos % 64)) & 1
+        let carry: u64 = bit
+        for i in 0..ml + 1 {
+            let next: u64 = rem[i] >> 63
+            rem[i] = (rem[i] << 1) | carry
+            carry = next
+        }
+        let borrow: u64 = mont_sub_into(mut scratch, rem, m, ml + 1)
+        mont_copy_if(borrow ^ 1, mut rem, scratch, ml + 1)
+    }
+    for i in 0..ml + 1 { out[i] = rem[i] }
+    for i in ml + 1..RSA_CT_LIMBS { out[i] = 0 }
+}
+
+/// Branchless `out = a mod m` in `[0, m)` for odd `m` of `k` limbs with `rr = R^2 mod m < m` and
+/// `n0inv = -m^-1 mod 2^64` (`R = 2^(64k)`), when `a` occupies `a_limbs` limbs.
+///
+/// For `a_limbs <= 2 * k`, splits `a = lo + hi * R` with `lo, hi < R` and evaluates
+/// `((rr * lo / R) * 1 / R) + (rr * hi / R) mod m` using constant-time CIOS Montgomery products.
+/// Passing `rr` (`< m`) as the first operand keeps the CIOS accumulator strictly below `2 * m` on
+/// every limb step even when `lo` or `hi` equals `R - 1`. Falls back to [[rsa_ct_mod_bits]] when
+/// `a_limbs > 2 * k` (e.g. `k == 1` toy moduli with 3-limb blinded samples). Wipes all locals.
+priv fn rsa_ct_mod_mont(
+    mut out: [u64; 66], a: [u64; 66], a_limbs: u64, m: [u64; 66], k: u64, rr: [u64; 66], n0inv: u64,
+) requires k >= 1 && k + 2 <= RSA_CT_LIMBS && a_limbs <= RSA_CT_LIMBS {
+    if a_limbs > 2 * k {
+        rsa_ct_mod_bits(mut out, a, 64 * a_limbs, m, k)
+        return
+    }
+    let lo: [u64; 66] = [0; 66]
+    let hi: [u64; 66] = [0; 66]
+    let tmp: [u64; 66] = [0; 66]
+    let t0: [u64; 66] = [0; 66]
+    let t1: [u64; 66] = [0; 66]
+    let sum: [u64; 66] = [0; 66]
+    let diff: [u64; 66] = [0; 66]
+    let scratch: [u64; 66] = [0; 66]
+    defer rsa_ct_wipe(mut lo)
+    defer rsa_ct_wipe(mut hi)
+    defer rsa_ct_wipe(mut tmp)
+    defer rsa_ct_wipe(mut t0)
+    defer rsa_ct_wipe(mut t1)
+    defer rsa_ct_wipe(mut sum)
+    defer rsa_ct_wipe(mut diff)
+    defer rsa_ct_wipe(mut scratch)
+    let lo_n: u64 = if a_limbs < k { a_limbs } else { k }
+    for i in 0..lo_n { lo[i] = a[i] }
+    rsa_ct_mul_scratch(mut tmp, rr, lo, m, k, n0inv, mut scratch)
+    rsa_ct_exit_scratch(mut t0, tmp, m, k, n0inv, mut scratch)
+    if a_limbs > k {
+        for i in k..a_limbs { hi[i - k] = a[i] }
+        rsa_ct_mul_scratch(mut t1, rr, hi, m, k, n0inv, mut scratch)
+        let carry: u64 = mont_add_into(mut sum, t0, t1, k)
+        let borrow: u64 = mont_sub_into(mut diff, sum, m, k)
+        mont_select_into(carry | (borrow ^ 1), mut out, diff, sum, k)
+    } else {
+        for i in 0..k { out[i] = t0[i] }
+    }
+    for i in k..RSA_CT_LIMBS { out[i] = 0 }
+}
+
+/// out = a - b mod n for a and b below n, branchless.
+priv fn rsa_ct_sub_mod(mut out: [u64; 66], a: [u64; 66], b: [u64; 66], n: [u64; 66], k: u64) {
+    let sum: [u64; 66] = [0; 66]
+    defer rsa_ct_wipe(mut sum)
+    let borrow: u64 = mont_sub_into(mut out, a, b, k)
+    let _ = mont_add_into(mut sum, out, n, k)
+    mont_copy_if(borrow, mut out, sum, k)
+    for i in k..RSA_CT_LIMBS { out[i] = 0 }
+}
+
+/// Fixed public CRT limb width for a `k`-byte RSA modulus (`k` in 256..=512).
+priv fn rsa_crt_limbs(k: u64) -> u64 { ((k + 7) / 8) / 2 + 1 }
+
+/// Total packed length of the secret of an RSA `Key` for a `k`-byte modulus.
+priv fn rsa_secret_len(k: u64) -> u64 { 10 + 7 * k + 16 * rsa_crt_limbs(k) + 16 }
+
+priv fn rsa_push_be64(mut out: std.bytes.Bytes, v: u64) {
+    for i: u64 in 0..8 { out.push_byte(((v >> (8 * (7 - i))) & 0xff).to_u8()) }
+}
+
+/// Layout of an RSA private key in `Key.secret`: u16 k, n (k), e (8, big-endian),
+/// six k-byte slots (d, p, q, dp, dq, q_inv), then the cached CRT Montgomery parameters:
+/// rrp (8 * k_crt), rrq (8 * k_crt), n0p (8), n0q (8), all big-endian.
+priv fn rsa_secret_k(secret: [u8]) -> u64 {
+    if secret.len < 10 { 0 } else { be_uint(secret, 0, 2) }
+}
+
+priv fn rsa_secret_n(secret: [u8]) -> [u8] {
+    let k: u64 = rsa_secret_k(secret)
+    secret[2..2 + k]
+}
+
+priv fn rsa_secret_e(secret: [u8]) -> [u8] {
+    let k: u64 = rsa_secret_k(secret)
+    let off: u64 = 2 + k
+    let at: u64 = 0
+    while at < 7 && secret[off + at] == 0 { at += 1 }
+    secret[off + at..off + 8]
+}
+
+priv fn rsa_secret_slot(secret: [u8], idx: u64) -> [u8] {
+    let k: u64 = rsa_secret_k(secret)
+    let off: u64 = 10 + k + idx * k
+    secret[off..off + k]
+}
+
+priv fn rsa_secret_wellformed(secret: [u8]) -> bool {
+    if secret.len < 10 { return false }
+    let k: u64 = be_uint(secret, 0, 2)
+    if k < 256 || k > 512 { return false }
+    if secret.len != rsa_secret_len(k) { return false }
+    let n: [u8] = secret[2..2 + k]
+    if n[0] == 0 || n[k - 1] & 1 == 0 { return false }
+    let bits: u64 = rsa_bits(n)
+    bits >= 2048 && bits <= 4096
+}
+
+/// `1` when `a[0..k]` equals `b[0..k]`, `0` otherwise, scanning every limb.
+priv fn rsa_ct_eq_bit(a: [u64; 66], b: [u64; 66], k: u64) -> u64 {
+    let diff: u64 = 0
+    for i in 0..k { diff = diff | (a[i] ^ b[i]) }
+    std.crypto.ct_is_zero_u64(diff)
+}
+
+/// `1` when `a[0..k] < b[0..k]`, `0` otherwise, scanning every limb with branchless borrows.
+priv fn rsa_ct_less_bit(a: [u64; 66], b: [u64; 66], k: u64) -> u64 {
+    let borrow: u64 = 0
+    for i in 0..k { borrow = mont_sbb(a[i], b[i], borrow).hi }
+    borrow
+}
+
+/// a^2 / R mod n using caller-owned scratch, constant time for public `k` and `a < n`.
+@inline
+priv fn rsa_ct_sqr_scratch(
+    mut out: [u64; 66], a: [u64; 66], n: [u64; 66], k: u64, n0inv: u64, mut t: [u64; 66], mut w: [u64; 133],
+) requires k >= 1 && k < RSA_CT_LIMBS {
+    if k >= RSA_SQR_MIN_LIMBS {
+        mont_sqr_raw(mut w, a, n, k, n0inv)
+        mont_reduce(mut out, w[k..2 * k + 1], n, k)
+    } else {
+        rsa_ct_mul_scratch(mut out, a, a, n, k, n0inv, mut t)
+    }
+}
+
+/// a / R mod n using caller-owned scratch `t`, constant time (`a < n`).
+@inline
+priv fn rsa_ct_exit_scratch(mut out: [u64; 66], a: [u64; 66], n: [u64; 66], k: u64, n0inv: u64, mut t: [u64; 66])
+    requires k >= 1 && k < RSA_CT_LIMBS {
+    mont_reduce_one(mut t, a, n, k, n0inv)
+    mont_reduce(mut out, t, n, k)
+}
+
+/// `out = a * b mod n` for plain integers `a, b < n`, constant time.
+priv fn rsa_ct_mul_plain_mod(mut out: [u64; 66], a: [u64; 66], b: [u64; 66], n: [u64; 66], k: u64, rr: [u64; 66], n0inv: u64) {
+    let a_m: [u64; 66] = [0; 66]
+    defer rsa_ct_wipe(mut a_m)
+    rsa_ct_mul_mod(mut a_m, a, rr, n, k, n0inv)
+    rsa_ct_mul_mod(mut out, a_m, b, n, k, n0inv)
+}
+
+/// Computes `R^2 mod n` (for `R = 2^(64 * k)`) over an odd public modulus `n` of `n_bits` bits
+/// (`2 <= n_bits <= 64 * k`, so `2^(n_bits - 1) < n`) with `n0inv = mont_n0inv(n[0])`.
+priv fn rsa_pub_rr_n(mut out: [u64; 66], n: [u64; 66], k: u64, n_bits: u64, n0inv: u64)
+    requires k >= 1 && k <= 64 && n_bits >= 2 && n_bits <= 64 * k {
+    let word: [u64; 66] = [0; 66]
+    let acc: [u64; 66] = [0; 66]
+    let sq: [u64; 66] = [0; 66]
+    let prod: [u64; 66] = [0; 66]
+    let t: [u64; 66] = [0; 66]
+    defer rsa_ct_wipe(mut word)
+    defer rsa_ct_wipe(mut acc)
+    defer rsa_ct_wipe(mut sq)
+    defer rsa_ct_wipe(mut prod)
+    defer rsa_ct_wipe(mut t)
+    let top_bit: u64 = n_bits - 1
+    word[top_bit >> 6] = 1u64 << (top_bit & 63)
+    for _: u64 in top_bit..64 * k + 64 { mont_double_mod(mut word, n, mut t, k) }
+    for i in 0..k { acc[i] = word[i] }
+    let exp_top: u64 = 63 - k.leading_zeros()
+    for i in 0..exp_top {
+        rsa_ct_mul_mod(mut sq, acc, acc, n, k, n0inv)
+        for j in 0..k { acc[j] = sq[j] }
+        if ((k >> (exp_top - 1 - i)) & 1) == 1 {
+            rsa_ct_mul_mod(mut prod, acc, word, n, k, n0inv)
+            for j in 0..k { acc[j] = prod[j] }
+        }
+    }
+    for i in 0..k { out[i] = acc[i] }
+    for i in k..RSA_CT_LIMBS { out[i] = 0 }
+}
+
+/// Constant-time Garner CRT recombination: given `m1 < p` and `m2 < q` with
+/// `q * q_inv == 1 (mod p)`, writes the unique `x` in `[0, p * q)` with `x == m1 (mod p)` and
+/// `x == m2 (mod q)` into `out[0..kn_limbs]`, zeroing higher limbs.
+priv fn rsa_ct_garner(
+    mut out: [u64; 66], m1: [u64; 66], m2: [u64; 66],
+    pa: [u64; 66], qa: [u64; 66], qia: [u64; 66], rrp: [u64; 66], n0p: u64,
+    k_crt: u64, kn_limbs: u64,
+) requires k_crt >= 1 && k_crt <= kn_limbs && 2 * k_crt <= RSA_CT_LIMBS {
+    let m2p: [u64; 66] = [0; 66]
+    let diff: [u64; 66] = [0; 66]
+    let h: [u64; 66] = [0; 66]
+    defer rsa_ct_wipe(mut m2p)
+    defer rsa_ct_wipe(mut diff)
+    defer rsa_ct_wipe(mut h)
+    rsa_ct_mod_mont(mut m2p, m2, k_crt, pa, k_crt, rrp, n0p)
+    rsa_ct_sub_mod(mut diff, m1, m2p, pa, k_crt)
+    rsa_ct_mul_plain_mod(mut h, diff, qia, pa, k_crt, rrp, n0p)
+    rsa_ct_mul_big(mut out, h, qa, k_crt, k_crt)
+    let carry: u64 = 0
+    for i in 0..k_crt {
+        let w: std.u64.Wide = mont_adc(out[i], m2[i], carry)
+        out[i] = w.lo
+        carry = w.hi
+    }
+    for i in k_crt..kn_limbs {
+        let w: std.u64.Wide = mont_adc(out[i], 0, carry)
+        out[i] = w.lo
+        carry = w.hi
+    }
+    for i in kn_limbs..RSA_CT_LIMBS { out[i] = 0 }
+}
+
+/// Computes `out = base^(exp + b * (prime - 1)) mod prime` using an independent 64-bit blinding
+/// word `b` drawn from `prk` under `b_info`. Both `exp` and `prime` fit in `k_crt` limbs, so
+/// `exp + b * (prime - 1)` fits in `k_crt + 1` limbs without carrying out.
+priv fn rsa_ct_blind_exp_mod_p(
+    mut out: [u64; 66], base: [u64; 66], exp: [u64; 66], prime: [u64; 66], k_crt: u64,
+    rr: [u64; 66], n0inv: u64, prk: [u8], b_info: [u8],
+) requires k_crt >= 1 && k_crt + 1 <= RSA_CT_LIMBS {
+    let b_raw: [u8; 8] = [0; 8]
+    let pm: [u64; 66] = [0; 66]
+    let prod: [u64; 66] = [0; 66]
+    let exp_blind: [u64; 66] = [0; 66]
+    defer zeroize_bytes(mut b_raw)
+    defer rsa_ct_wipe(mut pm)
+    defer rsa_ct_wipe(mut prod)
+    defer rsa_ct_wipe(mut exp_blind)
+    tls.hkdf_expand(tls.HashAlg.Sha256, prk, b_info, mut b_raw)
+    let b: u64 = be64(b_raw, 0)
+    for i in 0..k_crt { pm[i] = prime[i] }
+    let _ = rsa_ct_minus_one(mut pm, k_crt)
+    rsa_ct_mul_small(mut prod, pm, k_crt, b)
+    b = 0u64.black_box()
+    let _b: u64 = b.black_box()
+    let _ = mont_add_into(mut exp_blind, exp, prod, k_crt + 1)
+    rsa_ct_exp_mod_bits(mut out, base, exp_blind, 64 * (k_crt + 1), prime, k_crt, rr, n0inv)
+}
+
+/// Samples a blinding factor `r` in `[2, n - 1]` with `gcd(r, n) == 1` across `RSA_BLIND_MAX_TRIES`
+/// fixed constant-time attempts derived from `prk`, using 128 extra bits before reducing modulo `n`
+/// (with precomputed Montgomery constants `rr* = R^2 mod * < *` and `n0* = -*^-1 mod 2^64`)
+/// (statistical distance `<= 2^-128` from uniform). Writes the first valid `r`, `r_p = r mod p`,
+/// and `r_q = r mod q` without secret-dependent branches; returns `1` on success and `0` when every
+/// attempt fell outside `[2, n - 1]` or shared a factor with `n` (probability `< 2^-2000` for
+/// 2048-bit RSA under the ideal-PRF model for HKDF).
+priv fn rsa_ct_sample_blind_n(
+    prk: [u8], na: [u64; 66], rrn: [u64; 66], n0n: u64, kn_limbs: u64,
+    pa: [u64; 66], rrp: [u64; 66], n0p: u64, qa: [u64; 66], rrq: [u64; 66], n0q: u64, k_crt: u64,
+    mut r: [u64; 66], mut r_p: [u64; 66], mut r_q: [u64; 66],
+) -> u64 requires kn_limbs >= 1 && kn_limbs + 2 <= RSA_CT_LIMBS && k_crt >= 1 && k_crt <= kn_limbs {
+    let r_raw: [u8; 528] = [0; 528]
+    let r_info: [u8; 14] = [0; 14]
+    let rl: [u64; 66] = [0; 66]
+    let cand: [u64; 66] = [0; 66]
+    let cand_p: [u64; 66] = [0; 66]
+    let cand_q: [u64; 66] = [0; 66]
+    let one: [u64; 66] = [0; 66]
+    defer zeroize_bytes(mut r_raw)
+    defer rsa_ct_wipe(mut rl)
+    defer rsa_ct_wipe(mut cand)
+    defer rsa_ct_wipe(mut cand_p)
+    defer rsa_ct_wipe(mut cand_q)
+    defer rsa_ct_wipe(mut one)
+    one[0] = 1
+    let prefix: str = "rsa blind r n"
+    for i: u64 in 0..13 { r_info[i] = prefix.byte(i) }
+    for i in 0..RSA_CT_LIMBS { r[i] = 0; r_p[i] = 0; r_q[i] = 0 }
+    let r_limbs: u64 = kn_limbs + 2
+    let r_len: u64 = 8 * r_limbs
+    let found: u64 = 0
+    for attempt: u64 in 0..RSA_BLIND_MAX_TRIES {
+        r_info[13] = attempt.to_u8()
+        tls.hkdf_expand(tls.HashAlg.Sha256, prk, r_info, mut r_raw[0..r_len])
+        mont_load_be(mut rl, r_raw[0..r_len])
+        rsa_ct_mod_mont(mut cand, rl, r_limbs, na, kn_limbs, rrn, n0n)
+        let in_range: u64 = (mont_is_zero(cand, kn_limbs) | rsa_ct_eq_bit(cand, one, kn_limbs)) ^ 1
+        rsa_ct_mod_mont(mut cand_p, cand, kn_limbs, pa, k_crt, rrp, n0p)
+        rsa_ct_mod_mont(mut cand_q, cand, kn_limbs, qa, k_crt, rrq, n0q)
+        let coprime: u64 = (mont_is_zero(cand_p, k_crt) | mont_is_zero(cand_q, k_crt)) ^ 1
+        let good: u64 = in_range & coprime
+        let take: u64 = good & (found ^ 1)
+        mont_copy_if(take, mut r, cand, kn_limbs)
+        mont_copy_if(take, mut r_p, cand_p, k_crt)
+        mont_copy_if(take, mut r_q, cand_q, k_crt)
+        found = found | good
+    }
+    found
+}
+
+/// Blinds a plain message representative `m < n` modulo the public modulus `n` before any CRT
+/// reduction: `m_blind = m * r^e mod n`.
+priv fn rsa_ct_blind_n_base(
+    r: [u64; 66], e_bytes: [u8], m: [u64; 66],
+    na: [u64; 66], kn_limbs: u64, rrn: [u64; 66], n0n: u64,
+    mut m_blind: [u64; 66],
+) requires e_bytes.len > 0 && e_bytes.len <= 8 {
+    let ea: [u64; 66] = [0; 66]
+    let r_e: [u64; 66] = [0; 66]
+    defer rsa_ct_wipe(mut ea)
+    defer rsa_ct_wipe(mut r_e)
+    ea[0] = be_uint(e_bytes, 0, e_bytes.len)
+    rsa_ct_exp_mod_bits(mut r_e, r, ea, rsa_bits(e_bytes), na, kn_limbs, rrn, n0n)
+    rsa_ct_mul_plain_mod(mut m_blind, m, r_e, na, kn_limbs, rrn, n0n)
+}
+
+/// Computes `r_inv = r^-1 mod n` in constant time via exponent-blinded Fermat inversion modulo `p`
+/// (`r_p^(p - 2 + b_ip * (p - 1)) mod p`) and `q` (`r_q^(q - 2 + b_iq * (q - 1)) mod q`), followed
+/// by constant-time Garner recombination.
+priv fn rsa_ct_inv_crt_mod_n(
+    prk: [u8], r_p: [u64; 66], r_q: [u64; 66],
+    pa: [u64; 66], qa: [u64; 66], qia: [u64; 66],
+    rrp: [u64; 66], rrq: [u64; 66], n0p: u64, n0q: u64,
+    k_crt: u64, kn_limbs: u64, mut r_inv: [u64; 66],
+) requires k_crt >= 1 && k_crt <= kn_limbs && 2 * k_crt <= RSA_CT_LIMBS {
+    let pm2: [u64; 66] = [0; 66]
+    let qm2: [u64; 66] = [0; 66]
+    let r_inv_p: [u64; 66] = [0; 66]
+    let r_inv_q: [u64; 66] = [0; 66]
+    defer rsa_ct_wipe(mut pm2)
+    defer rsa_ct_wipe(mut qm2)
+    defer rsa_ct_wipe(mut r_inv_p)
+    defer rsa_ct_wipe(mut r_inv_q)
+    for i in 0..k_crt { pm2[i] = pa[i]; qm2[i] = qa[i] }
+    let _ = rsa_ct_minus_one(mut pm2, k_crt)
+    let _ = rsa_ct_minus_one(mut pm2, k_crt)
+    let _ = rsa_ct_minus_one(mut qm2, k_crt)
+    let _ = rsa_ct_minus_one(mut qm2, k_crt)
+    rsa_ct_blind_exp_mod_p(mut r_inv_p, r_p, pm2, pa, k_crt, rrp, n0p, prk, "rsa blind bi p")
+    rsa_ct_blind_exp_mod_p(mut r_inv_q, r_q, qm2, qa, k_crt, rrq, n0q, prk, "rsa blind bi q")
+    rsa_ct_garner(mut r_inv, r_inv_p, r_inv_q, pa, qa, qia, rrp, n0p, k_crt, kn_limbs)
+}
+
+/// Computes `em^d mod n` as `k` big-endian bytes using constant-time full mod-`n` base blinding
+/// (Kocher 1996) and exponent-blinded CRT. Samples invertible `r` in `[2, n - 1]` from a PRK over
+/// `blind_seed`, `secret`, and `em`, blinds `m_blind = em * r^e mod n` before any reduction modulo
+/// `p`/`q`, runs exponent-blinded CRT exponentiation and Garner recombination to obtain
+/// `s_blind = m_blind^d mod n`, and unblinds afterward via `s = s_blind * r^-1 mod n` after
+/// verifying `r * r^-1 == 1 (mod n)`. Fails closed with `tls.BadSignature` when `em >= n`, when the
+/// blinding factor cannot be inverted, or when cached CRT parameters are inconsistent.
+priv fn rsa_crt_sign(secret: [u8], em: [u8], blind_seed: [u8; 32]) -> Vec<u8> fails { tls.BadSignature } {
+    if !rsa_secret_wellformed(secret) { fail tls.BadSignature {} }
+    let k: u64 = rsa_secret_k(secret)
+    let n_bytes: [u8] = rsa_secret_n(secret)
+    let e_bytes: [u8] = rsa_secret_e(secret)
+    if em.len != k || !tls.rsa_key_ok(n_bytes, e_bytes) { fail tls.BadSignature {} }
+    let p_bytes: [u8] = rsa_secret_slot(secret, 1)
+    let q_bytes: [u8] = rsa_secret_slot(secret, 2)
+    let dp_bytes: [u8] = rsa_secret_slot(secret, 3)
+    let dq_bytes: [u8] = rsa_secret_slot(secret, 4)
+    let qi_bytes: [u8] = rsa_secret_slot(secret, 5)
+
+    let na: [u64; 66] = [0; 66]
+    let rrn: [u64; 66] = [0; 66]
+    let ema: [u64; 66] = [0; 66]
+    let zero: [u64; 66] = [0; 66]
+    let one: [u64; 66] = [0; 66]
+    let pa: [u64; 66] = [0; 66]
+    let qa: [u64; 66] = [0; 66]
+    let dpa: [u64; 66] = [0; 66]
+    let dqa: [u64; 66] = [0; 66]
+    let qia: [u64; 66] = [0; 66]
+    let rrp: [u64; 66] = [0; 66]
+    let rrq: [u64; 66] = [0; 66]
+    let r: [u64; 66] = [0; 66]
+    let r_p: [u64; 66] = [0; 66]
+    let r_q: [u64; 66] = [0; 66]
+    let r_inv: [u64; 66] = [0; 66]
+    let inv_check: [u64; 66] = [0; 66]
+    let m_blind: [u64; 66] = [0; 66]
+    let cp: [u64; 66] = [0; 66]
+    let cq: [u64; 66] = [0; 66]
+    let m1: [u64; 66] = [0; 66]
+    let m2: [u64; 66] = [0; 66]
+    let s_blind: [u64; 66] = [0; 66]
+    let s: [u64; 66] = [0; 66]
+    defer rsa_ct_wipe(mut na)
+    defer rsa_ct_wipe(mut rrn)
+    defer rsa_ct_wipe(mut ema)
+    defer rsa_ct_wipe(mut zero)
+    defer rsa_ct_wipe(mut one)
+    defer rsa_ct_wipe(mut pa)
+    defer rsa_ct_wipe(mut qa)
+    defer rsa_ct_wipe(mut dpa)
+    defer rsa_ct_wipe(mut dqa)
+    defer rsa_ct_wipe(mut qia)
+    defer rsa_ct_wipe(mut rrp)
+    defer rsa_ct_wipe(mut rrq)
+    defer rsa_ct_wipe(mut r)
+    defer rsa_ct_wipe(mut r_p)
+    defer rsa_ct_wipe(mut r_q)
+    defer rsa_ct_wipe(mut r_inv)
+    defer rsa_ct_wipe(mut inv_check)
+    defer rsa_ct_wipe(mut m_blind)
+    defer rsa_ct_wipe(mut cp)
+    defer rsa_ct_wipe(mut cq)
+    defer rsa_ct_wipe(mut m1)
+    defer rsa_ct_wipe(mut m2)
+    defer rsa_ct_wipe(mut s_blind)
+    defer rsa_ct_wipe(mut s)
+
+    mont_load_be(mut na, n_bytes)
+    mont_load_be(mut ema, em)
+    mont_load_be(mut pa, p_bytes)
+    mont_load_be(mut qa, q_bytes)
+    mont_load_be(mut dpa, dp_bytes)
+    mont_load_be(mut dqa, dq_bytes)
+    mont_load_be(mut qia, qi_bytes)
+    one[0] = 1
+    let kn_limbs: u64 = (k + 7) / 8
+    let k_crt: u64 = rsa_crt_limbs(k)
+    let n0n: u64 = mont_n0inv(na[0])
+    rsa_pub_rr_n(mut rrn, na, kn_limbs, rsa_bits(n_bytes), n0n)
+    let cache_off: u64 = 10 + 7 * k
+    let rr_len: u64 = 8 * k_crt
+    mont_load_be(mut rrp, secret[cache_off..cache_off + rr_len])
+    mont_load_be(mut rrq, secret[cache_off + rr_len..cache_off + 2 * rr_len])
+    let n0p: u64 = be64(secret, cache_off + 2 * rr_len)
+    let n0q: u64 = be64(secret, cache_off + 2 * rr_len + 8)
+
+    // RFC 8017 §5.2.1: keep inputs below `n` branchlessly; reject `em >= n` in `all_ok`.
+    let em_ok: u64 = rsa_ct_less_bit(ema, na, kn_limbs)
+    mont_copy_if(em_ok ^ 1, mut ema, zero, kn_limbs)
+
+    let ikm: [u8; 32] = [0; 32]
+    let prk: [u8; 32] = [0; 32]
+    defer zeroize_bytes(mut ikm)
+    defer zeroize_bytes(mut prk)
+    let sha: std.crypto.Sha256 = std.crypto.Sha256.new()
+    sha.update(secret)
+    sha.update(em)
+    sha.finish_into_wipe(mut ikm)
+    tls.hkdf_extract(tls.HashAlg.Sha256, blind_seed, ikm, mut prk)
+
+    // Full mod-n base blinding before any mod-p / mod-q reduction or Montgomery entry.
+    let r_ok: u64 = rsa_ct_sample_blind_n(prk, na, rrn, n0n, kn_limbs, pa, rrp, n0p, qa, rrq, n0q, k_crt, mut r, mut r_p, mut r_q)
+    rsa_ct_blind_n_base(r, e_bytes, ema, na, kn_limbs, rrn, n0n, mut m_blind)
+    rsa_ct_inv_crt_mod_n(prk, r_p, r_q, pa, qa, qia, rrp, rrq, n0p, n0q, k_crt, kn_limbs, mut r_inv)
+    rsa_ct_mul_plain_mod(mut inv_check, r, r_inv, na, kn_limbs, rrn, n0n)
+    let inv_ok: u64 = rsa_ct_eq_bit(inv_check, one, kn_limbs)
+
+    rsa_ct_mod_mont(mut cp, m_blind, kn_limbs, pa, k_crt, rrp, n0p)
+    rsa_ct_mod_mont(mut cq, m_blind, kn_limbs, qa, k_crt, rrq, n0q)
+    rsa_ct_blind_exp_mod_p(mut m1, cp, dpa, pa, k_crt, rrp, n0p, prk, "rsa blind b dp")
+    rsa_ct_blind_exp_mod_p(mut m2, cq, dqa, qa, k_crt, rrq, n0q, prk, "rsa blind b dq")
+    rsa_ct_garner(mut s_blind, m1, m2, pa, qa, qia, rrp, n0p, k_crt, kn_limbs)
+    rsa_ct_mul_plain_mod(mut s, s_blind, r_inv, na, kn_limbs, rrn, n0n)
+
+    let n0p_ok: u64 = std.crypto.ct_is_zero_u64(pa[0].wrapping_mul(n0p) ^ 0xffffffffffffffffu64)
+    let n0q_ok: u64 = std.crypto.ct_is_zero_u64(qa[0].wrapping_mul(n0q) ^ 0xffffffffffffffffu64)
+    let all_ok: u64 = (n0p_ok & n0q_ok & em_ok & r_ok & inv_ok).black_box()
+    if all_ok == 0 {
+        fail tls.BadSignature {}
+    }
+    let sig = std.bytes.Bytes.with_capacity(k)
+    mont_store_be(s, k, mut sig)
+    sig.into_vec()
+}
+
+/// EMSA-PSS-ENCODE (RFC 8017 §9.1.1) with `sLen = hLen` written directly into `em` (zero heap
+/// allocation, one-shot `tls.hash_into` over wiped stack scratch, in-place MGF1 XOR).
+priv fn rsa_pss_em_into(hash: tls.HashAlg, digest: [u8], salt: [u8], em_len: u64, em_bits: u64, mut em: [u8])
+    requires digest.len == hash.len() && salt.len == hash.len() && em.len == em_len
+        && em_len <= 512 && em_len >= digest.len + salt.len + 2 && 8 * em_len >= em_bits && 8 * em_len - em_bits < 8 {
+    let hlen: u64 = hash.len()
+    let db_len: u64 = em_len - hlen - 1
+    let ps_len: u64 = db_len - hlen - 1
+    let m_prime: [u8; 136] = [0; 136]
+    let seed: [u8; 68] = [0; 68]
+    let block: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut m_prime)
+    defer zeroize_bytes(mut seed)
+    defer zeroize_bytes(mut block)
+    let _ = std.slice.copy_bytes(mut m_prime[8..8 + hlen], digest)
+    let _ = std.slice.copy_bytes(mut m_prime[8 + hlen..8 + 2 * hlen], salt)
+    tls.hash_into(hash, m_prime[0..8 + 2 * hlen], mut seed[0..hlen])
+    for i in 0..ps_len { em[i] = 0 }
+    em[ps_len] = 0x01
+    let _ = std.slice.copy_bytes(mut em[ps_len + 1..db_len], salt)
+    let off: u64 = 0
+    let ctr: u32 = 0
+    while off < db_len {
+        std.bytes.store_u32_be_slice(mut seed, hlen, ctr)
+        tls.hash_into(hash, seed[0..hlen + 4], mut block[0..hlen])
+        let n: u64 = std.num.min<u64>(hlen, db_len - off)
+        for i in 0..n { em[off + i] = em[off + i] ^ block[i] }
+        off += n
+        ctr += 1
+    }
+    em[0] = em[0] & (0xff >> (8 * em_len - em_bits).to_u8())
+    let _ = std.slice.copy_bytes(mut em[db_len..db_len + hlen], seed[0..hlen])
+    em[db_len + hlen] = 0xbc
+}
+
+/// Writes the deterministic PSS salt derived from `seed` and `digest` into `out` (`hash.len()` bytes).
+priv fn rsa_pss_salt_into(seed: [u8; 32], hash: tls.HashAlg, digest: [u8], mut out: [u8])
+    requires out.len == hash.len() {
+    if digest.len <= 64 {
+        let info: [u8; 80] = [0; 80]
+        defer zeroize_bytes(mut info)
+        let _ = std.slice.copy_bytes(mut info[0..12], "rsa pss salt")
+        info[12] = hash.len().to_u8()
+        if digest.len > 0 { let _ = std.slice.copy_bytes(mut info[13..13 + digest.len], digest) }
+        tls.hkdf_expand(tls.HashAlg.Sha256, seed, info[0..13 + digest.len], mut out)
+    } else {
+        let info = std.bytes.Bytes.with_capacity(13 + digest.len)
+        defer info.zeroize()
+        info.push_str("rsa pss salt")
+        info.push_byte(hash.len().to_u8())
+        info.push_bytes(digest)
+        tls.hkdf_expand(tls.HashAlg.Sha256, seed, info.view_of(), mut out)
+    }
+}
+
+/// Computes `base^exp mod n` without branching on `base` (branches depend only on public `n` and
+/// `exp`), wiping all `base`-derived stack scratch on exit. Used by the Bellcore consistency check
+/// in `rsa_pss_sign_secret` so a faulted signature is never inspected by variable-time reduction.
+priv fn rsa_ct_pub_modpow_into(base: [u8], exp: u64, n: [u8], mut out: [u8])
+    requires base.len == n.len && n.len >= 1 && n[0] != 0 && (n[n.len - 1] & 1) == 1 && n.len <= 512 && out.len == n.len && exp > 0 {
+    let k: u64 = (n.len + 7) / 8
+    let m: [u64; 66] = [0; 66]
+    let x: [u64; 66] = [0; 66]
+    let rr: [u64; 66] = [0; 66]
+    let acc: [u64; 66] = [0; 66]
+    let w: [u64; 133] = [0; 133]
+    defer rsa_ct_wipe(mut x)
+    defer rsa_ct_wipe(mut acc)
+    defer std.mem.volatile_zero_slice(mut w)
+    mont_load_be(mut m[0..k], n)
+    mont_load_be(mut x[0..k], base)
+    let n0inv: u64 = mont_n0inv(m[0])
+    rsa_pub_rr_n(mut rr, m, k, rsa_bits(n), n0inv)
+    mont_mul_raw(mut w[0..k + 1], rr[0..k], x[0..k], m[0..k], k, n0inv)
+    mont_reduce(mut x[0..k], w[0..k + 1], m[0..k], k)
+    rsa_mont_pow(mut acc[0..k], x[0..k], exp, m[0..k], n0inv, mut w)
+    mont_reduce_one(mut w[0..k + 1], acc[0..k], m[0..k], k, n0inv)
+    mont_reduce(mut x[0..k], w[0..k + 1], m[0..k], k)
+    mont_store_be_slice(x[0..k], mut out)
+}
+
+priv fn rsa_pss_sign_secret(secret: [u8], hash: tls.HashAlg, digest: [u8], salt: [u8], blind_seed: [u8; 32]) -> Vec<u8> fails { tls.BadSignature }
+    requires digest.len == hash.len() && salt.len == hash.len() {
+    if !rsa_secret_wellformed(secret) { fail tls.BadSignature {} }
+    let k: u64 = rsa_secret_k(secret)
+    let n: [u8] = rsa_secret_n(secret)
+    let e: [u8] = rsa_secret_e(secret)
+    let em_bits: u64 = rsa_bits(n) - 1
+    let em_len: u64 = (em_bits + 7) / 8
+    let padded: [u8; 512] = [0; 512]
+    defer zeroize_bytes(mut padded)
+    rsa_pss_em_into(hash, digest, salt, em_len, em_bits, mut padded[k - em_len..k])
+    let signature: Vec<u8> = rsa_crt_sign(secret, padded[0..k], blind_seed)?
+    let check: [u8; 512] = [0; 512]
+    defer zeroize_bytes(mut check[0..k])
+    let ok: bool = tls.rsa_key_ok(n, e) && k <= 512 && rsa_below(signature.view_of(), n)
+    if ok {
+        match rsa_exponent(e) {
+            Option.Some(exp) => {
+                rsa_ct_pub_modpow_into(signature.view_of(), exp, n, mut check[0..k])
+                ok = std.crypto.ct_eq_fixed(check[0..k], padded[0..k])
+            }
+            Option.None => { ok = false }
+        }
+    }
+    if !ok {
+        std.crypto.Wipe.wipe_in_place(mut signature)
+        fail tls.BadSignature {}
+    }
+    signature
+}
+
+priv fn rsa_pss_sign_message_secret(secret: [u8], hash: tls.HashAlg, msg: [u8], seed: [u8; 32]) -> Vec<u8> fails { tls.BadSignature } {
+    let n: u64 = hash.len()
+    let digest: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut digest)
+    tls.hash_into(hash, msg, mut digest[0..n])
+    let salt: [u8; 64] = [0; 64]
+    defer zeroize_bytes(mut salt)
+    rsa_pss_salt_into(seed, hash, digest[0..n], mut salt[0..n])
+    rsa_pss_sign_secret(secret, hash, digest[0..n], salt[0..n], seed)?
+}
+
+/// Overwrites `b` with zeros using a volatile memset (`std.mem.volatile_zero`) that LLVM cannot
+/// eliminate as a dead store.
+priv fn zeroize_bytes(mut b: [u8]) {
+    std.mem.volatile_zero(mut b)
+}
+
+@inline
+priv fn be64(d: [u8], at: u64) -> u64 requires at + 8 <= d.len {
+    std.bytes.load_u64_be(d, at)
+}
+
+/// Variable-width big-endian unsigned integer (`0..=8` bytes) starting at `at`.
+priv fn be_uint(d: [u8], at: u64, n: u64) -> u64 requires n <= 8 && at + n <= d.len {
+    let v: u64 = 0
+    for i in 0..n { v = (v << 8) | d[at + i].to_u64() }
+    v
+}

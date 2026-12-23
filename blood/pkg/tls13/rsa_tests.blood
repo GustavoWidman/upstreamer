@@ -1,0 +1,77 @@
+namespace tls13
+
+fn rsa_key(pem: str) -> Key {
+    Key.from_pem(pem) catch { _ => Key { kind: KeyKind.Rsa, secret: [] } }
+}
+
+/// Whether `sig` is the RSA-PSS signature of `msg` under the public half of `k`.
+fn pss_holds(k: Key, hash: tls.HashAlg, msg: [u8], sig: [u8]) -> bool {
+    let digest: [u8; 64] = [0; 64]
+    let n: u64 = hash.len()
+    tls.hash_into(hash, msg, mut digest[0..n])
+    let secret: [u8] = k.secret.view_of()
+    try { tls.rsa_pss_verify(rsa_secret_n(secret), rsa_secret_e(secret), hash, digest[0..n], sig)?; true } catch { _ => false }
+}
+
+test "an RSA key signs under each PSS scheme, and a verifier of its public half agrees" {
+    let k = rsa_key(fx_rsa_key())
+    assert k.secret.len() == rsa_secret_len(256)
+    let cases: [(tls.SigScheme, tls.HashAlg); 3] = [
+        (tls.SigScheme.RsaPssRsaeSha256, tls.HashAlg.Sha256),
+        (tls.SigScheme.RsaPssRsaeSha384, tls.HashAlg.Sha384),
+        (tls.SigScheme.RsaPssRsaeSha512, tls.HashAlg.Sha512),
+    ]
+    for case in cases {
+        let sig = std.bytes.Bytes.new()
+        let signed: bool = try { k.sign(case.0, "what a handshake signs", fx_seed(3), mut sig)?; true } catch { _ => false }
+        assert signed && sig.len() == 256
+        assert pss_holds(k, case.1, "what a handshake signs", sig.view_of())
+        assert !pss_holds(k, case.1, "what a handshake signed", sig.view_of())
+        // The salt comes from the seed: another seed, another signature of the same message.
+        let other = std.bytes.Bytes.new()
+        let again: bool = try { k.sign(case.0, "what a handshake signs", fx_seed(4), mut other)?; true } catch { _ => false }
+        assert again && !std.bytes.eq(sig.view_of(), other.view_of())
+        assert pss_holds(k, case.1, "what a handshake signs", other.view_of())
+    }
+    // No scheme of another kind of key.
+    let none = std.bytes.Bytes.new()
+    let refused: bool = try { k.sign(tls.SigScheme.EcdsaP256Sha256, "m", fx_seed(3), mut none)?; false } catch { _ => true }
+    assert refused && none.len() == 0
+}
+
+test "PKCS#8 and PKCS#1 hold the same RSA key" {
+    let a = rsa_key(fx_rsa_key())
+    let b = rsa_key(fx_rsa_pkcs1_key())
+    assert a.secret.len() > 0 && std.bytes.eq(a.secret.view_of(), b.secret.view_of())
+}
+
+test "a key that is not laid out as one signs nothing" {
+    let k = rsa_key(fx_rsa_key())
+    let whole: u64 = k.secret.len()
+    let out = std.bytes.Bytes.new()
+    for len in [0u64, 1, 9, 10, 300, whole - 1, whole + 1] {
+        let short = Key { kind: KeyKind.Rsa, secret: [] }
+        for i in 0..len { short.secret.push(if i < whole { k.secret[i] } else { 0 }) }
+        let refused: bool = try { short.sign(tls.SigScheme.RsaPssRsaeSha256, "m", fx_seed(3), mut out)?; false } catch { _ => true }
+        assert refused && out.len() == 0
+    }
+    // An even modulus, and a modulus that says another size.
+    let even = k.clone()
+    even.secret[2 + 255] = even.secret[2 + 255] & 0xfe
+    let sized = k.clone()
+    sized.secret[1] = 1
+    for bad in [even, sized] {
+        let refused: bool = try { bad.sign(tls.SigScheme.RsaPssRsaeSha256, "m", fx_seed(3), mut out)?; false } catch { _ => true }
+        assert refused && out.len() == 0
+    }
+    // A changed prime, CRT exponent or coefficient gives a signature that does not verify, so
+    // none leaves: each fills the last 128 bytes of its slot of 256.
+    let rng: u64 = 0x2545f4914f6cdd1d
+    for round in 0..10 {
+        let bent = k.clone()
+        let at: u64 = 10 + 256 + (1 + round % 5) * 256 + 128 + next(mut rng) % 128
+        bent.secret[at] = bent.secret[at] ^ 0x10
+        let refused: bool = try { bent.sign(tls.SigScheme.RsaPssRsaeSha256, "m", fx_seed(3), mut out)?; false } catch { _ => true }
+        assert refused && out.len() == 0
+    }
+}
