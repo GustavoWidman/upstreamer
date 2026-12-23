@@ -77,9 +77,14 @@ RequestHead.write_upstream_target(h, mut out: Bytes)
 Fields.get(f, tag: Known) -> Option<[u8]>               Fields.values: visit each live value
 Fields.set / append / remove by HeaderName, set_known / append_known / remove_known by tag
 Fields.has_token(f, tag, token: [u8]) -> bool           Fields.drop_connection_named(mut f)
+Fields.next_known(f, tag, mut at) / next_value(f, name, mut at) -> Option<[u8]>      one value a call
+Fields.append_with(mut f, name, tag, clean) { out => .. } / append_own / append_copy
+Fields.checkpoint(f, mut c: msg.Checkpoint) / rollback(mut f, c)
+msg.next_element(list: [u8], mut at) -> Option<[u8]>    msg.eq_ignore_case / trim_ows / is_token / is_authority
 ResponseHead.new(status) / clear(mut h, status)
 
-msg.date.write(unix_s: i64, mut out: Bytes)             msg.date.parse(d: [u8]) -> Option<i64>
+msg.date.write(unix_s: i64, mut out: Bytes)             msg.date.parse_at(d: [u8], now_s: i64) -> Option<i64>
+                                                        msg.date.parse(d): the same, as of 2026
 ```
 
 ### config
@@ -162,12 +167,16 @@ encode.Stream.push(mut s, d: [u8], mut out: Bytes)     encode.Stream.flush(mut s
 ### h1
 
 ```
-h1.parse_request(d: [u8], limits: h1.Limits, mut head: msg.RequestHead) -> h1.Parsed fails { h1.Bad }
-h1.parse_response(d: [u8], limits, method: msg.Method, mut head: msg.ResponseHead) -> h1.Parsed fails { h1.Bad }
-    Parsed: Incomplete, or Head { len, framing: h1.Framing, keep_alive, expect_continue, upgrade }
-enum Framing { None, Length(u64), Chunked, Close }
-h1.BodyReader: push bytes in, get the spans of data in them, know when the body ended; strict chunk syntax
-h1.write_response / h1.write_request / h1.write_chunk_head / h1.LAST_CHUNK
+h1.Parser.new()        a head in pieces: the same head and the bytes from its start go into every call
+h1.Parser.request(mut p, d: [u8], limits: h1.Limits, mut head: msg.RequestHead) -> h1.Parsed fails { h1.Bad }
+h1.Parser.response(mut p, d: [u8], limits, method: msg.Method, mut head: msg.ResponseHead) -> h1.Parsed fails { h1.Bad }
+h1.parse_request(d, limits, mut head) / parse_response(d, limits, method, mut head)      a head from its first byte
+    Parsed: Incomplete, or Head(h1.Head { len, framing: h1.Framing, keep_alive, expect_continue, upgrade })
+enum Framing { None, Length(u64), Chunked, Close }      h1.Bad.status(b) -> u16
+h1.BodyReader.new(f: Framing) / next(mut b, d: [u8], mut at: u64) -> Option<(u64, u64)> fails { Bad }
+    the next run of data in d, framing left out; scan(mut b, d) -> u64 passes over both; is_done, ends_at_close
+h1.write_response(head, version, framing, keep_alive, date: Option<[u8]>, mut out)
+h1.write_request(head, framing, upgrade, mut out)       h1.write_chunk_head(mut out, n) / CHUNK_END / LAST_CHUNK / CONTINUE
 ```
 
 ### huffman and pseudo
@@ -393,7 +402,7 @@ generation it started with; the next request of a connection takes the current o
 serve.run(index: u16, inbox: serve.Mailbox, reports: std.sync.Channel<serve.FromCore>) -> i32 needs { sys.Os }
     the body of a core's thread; returns 0 after Drained, an errno when it could not start
 
-serve.Mailbox.new() / post(b, move m: ToCore) needs { std.os.Libc } / close(move b)
+serve.Mailbox.new() / post(b, move m: ToCore) needs { sys.Os } / close(move b)
 serve.Generation.new(move p: plan.Plan) / release(move g)
 serve.now_ns() -> u64
 
@@ -406,7 +415,7 @@ enum FromCore {
 
 The control loop makes one `Mailbox` per core and keeps it for the life of the process; the
 core's thread borrows it (`std.tasks.run_workers` with the mailboxes in a `Vec`). `post` queues
-the message and writes one byte to the core's wake descriptor, so a core asleep in its poll reads
+the message and wakes the core's poller, so a core asleep in its wait reads
 its mailbox at once. A message to a core that has ended is released.
 
 A `Generation` is linear and belongs to one core: its own clone of the plan and its handles on
