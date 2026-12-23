@@ -306,3 +306,27 @@ fn answered(status: str) -> str {
 const OK: str = "d9"
 const S408: str = "5f0903343038"
 const S431: str = "5f0903343331"
+
+test "a request refused without a head of its own shows no other request's" {
+    let p = Peer.settled()
+    p.send(0, request(GET, line("authorization", "Bearer secret")), .Fin)
+    p.turn()
+    assert p.head.fields.table.len() == 2
+    // Two of each kind: the first takes the head the driver gave back, which it must not show.
+    for stream in [4u64, 8] {
+        // A HEADERS frame of 8193 bytes, one more than a head may have.
+        p.send(stream, [0x01u8, 0x60, 0x01], .Open)
+        p.turn()
+        assert p.head.fields.table.len() == 0 && p.head.path().is_empty()
+    }
+    for stream in [12u64, 16] {
+        // The type of a HEADERS frame, and nothing more until the timeout.
+        p.send(stream, [0x01u8], .Open)
+        p.turn()
+        p.now += HEADER_TIMEOUT
+        p.e.expire(p.now)
+        p.turn()
+        assert p.head.fields.table.len() == 0 && p.head.path().is_empty()
+    }
+    assert p.refused == 4
+}

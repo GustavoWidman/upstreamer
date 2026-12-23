@@ -492,6 +492,8 @@ fn Engine.start(mut e: Engine, id: u64) {
     }
     let i = slot.to_u64()
     e.streams[i].state = State.new(id)
+    // What `take_head` left there is another request's, and a refusal may come before any head.
+    e.streams[i].head.clear()
     let at = e.position(id)
     e.open.push(Open { id, slot })
     // Streams start in the order of their ids but for packets that overtake each other.
