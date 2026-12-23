@@ -129,6 +129,7 @@ priv fn gather(alive: std.sync.Atomic<u64>, all: u64) needs { std.sys.Clock } {
 priv fn cpus_for(workers: Option<u16>) -> Vec<u32> needs { sys.Os } {
     let allowed = sys.allowed_cpus()
     let wanted = match workers { .Some(n) => n.to_u64(), .None => allowed.len() }
+    if wanted > MAX_CORES { observe.log.warn("$wanted workers are more than this program can run; it runs $MAX_CORES") }
     [allowed[i % allowed.len()] for i in 0..std.num.clamp(wanted, 1, MAX_CORES)]
 }
 
