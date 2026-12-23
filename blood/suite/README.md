@@ -30,6 +30,8 @@ varies is `flaky`. `--jobs` and `--threads` bound the test programs at a time an
 A test program that exceeds `--timeout` or dies loses the tests it had not finished; each of those
 runs again in a process of its own, for at most `--test-timeout`. Every process a test program
 leaves behind is killed. A test that lacks a tool, and passes without checking, is `skipped`.
+`lifecycle` opens enough connections to use up the loopback ports of macOS for 30 s, so it runs
+alone at the end; `run` waits for free ports and names the test files that ran short of them.
 
 `in-process.json` lists the tests that pass whatever program is named: they call the Rust library
 (most of `check.rs`) or test the test code. `compare` leaves them out.

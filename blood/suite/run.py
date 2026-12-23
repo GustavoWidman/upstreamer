@@ -23,8 +23,13 @@ TOOLS = os.environ.get("SUITE_TOOLS", "")
 OUTCOMES = ["passed", "failed", "flaky", "timed out", "skipped", "ignored"]
 BAD = {"failed", "flaky", "timed out"}
 # Started first, so that the run does not end with one of them on its own.
-SLOW = ["differential", "e2e_upgrade", "e2e_acme", "e2e_h3", "conformance_h1", "lifecycle"]
+SLOW = ["differential", "e2e_upgrade", "e2e_acme", "e2e_h3", "conformance_h1"]
+# Run after all others and one at a time: it opens so many connections that macOS runs out of ports.
+LAST = ["lifecycle"]
 MESSAGE_LINES = 8
+# The TCP sockets macOS may hold, closing ones included, and the seconds to wait for fewer.
+PORTS = 12000
+PORTS_WAIT = 120
 RESULT = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)(?:, (.*))?$", re.M)
 SECTION = re.compile(r"^---- (\S+) stdout ----$", re.M)
 # What a test prints that lacks a program it needs and returns early.
@@ -106,6 +111,15 @@ def sweep(mark):
                 pass
 
 
+def ports_short():
+    """Whether macOS is about to run out of loopback ports: it hands out 16,384, a closed
+    connection keeps its port for 30 s, and the load of `lifecycle` alone uses them all up."""
+    if sys.platform != "darwin":
+        return False
+    out = subprocess.run(["sysctl", "-n", "net.inet.tcp.pcbcount"], capture_output=True, text=True)
+    return int(out.stdout or 0) > PORTS
+
+
 def first_lines(text):
     lines = [line.rstrip()[:300] for line in text.splitlines() if line.strip()]
     return "\n".join(line for line in lines if "RUST_BACKTRACE" not in line)[:4000].splitlines()[:MESSAGE_LINES]
@@ -143,6 +157,8 @@ class Runner:
             )
         self.marks = set()
         self.stopped = False
+        # The programs beside which the machine was short of ports.
+        self.short = set()
 
     def execute(self, program, tests, timeout):
         """One process of the program: its results, and whether it ran out of time."""
@@ -187,6 +203,9 @@ class Runner:
     def program(self, program, tests, whole):
         """All results of a program's tests. A program that runs out of time or dies takes the
         tests it had not finished with it; each of those then runs in a process of its own."""
+        patience = time.monotonic() + PORTS_WAIT
+        while ports_short() and time.monotonic() < patience and not self.stopped:
+            time.sleep(1)
         started = time.monotonic()
         results, _, _ = self.execute(program, None if whole else tests, self.args.timeout)
         results = {name: result for name, result in results.items() if name in tests}
@@ -206,27 +225,34 @@ class Runner:
 
         with concurrent.futures.ThreadPoolExecutor(self.args.threads) as pool:
             results.update(zip(rest, pool.map(alone, rest)))
-        return results, time.monotonic() - started
+        seconds = time.monotonic() - started
+        if program not in LAST and ports_short():
+            self.short.add(program)
+        return results, seconds
 
     def suite(self, chosen, whole):
         order = sorted(chosen, key=lambda p: (SLOW.index(p) if p in SLOW else len(SLOW), -len(chosen[p])))
         results, seconds = {}, {}
-        with concurrent.futures.ThreadPoolExecutor(self.args.jobs) as pool:
-            try:
-                running = {pool.submit(self.program, p, chosen[p], whole): p for p in order}
-                for done in concurrent.futures.as_completed(running):
-                    program = running[done]
-                    found, seconds[program] = done.result()
-                    results.update({f"{program}::{name}": r for name, r in found.items()})
-                    count = collections.Counter(outcome for outcome, _ in found.values())
-                    counts = ", ".join(f"{count[o]} {o}" for o in OUTCOMES if count[o])
-                    print(f"{seconds[program]:6.1f} s  {program}: {counts}", flush=True)
-            except BaseException:
-                self.stopped = True
-                pool.shutdown(wait=False, cancel_futures=True)
-                for mark in list(self.marks):
-                    sweep(mark)
-                raise
+        for jobs, part in (
+            (self.args.jobs, [p for p in order if p not in LAST]),
+            (1, [p for p in order if p in LAST]),
+        ):
+            with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+                try:
+                    running = {pool.submit(self.program, p, chosen[p], whole): p for p in part}
+                    for done in concurrent.futures.as_completed(running):
+                        program = running[done]
+                        found, seconds[program] = done.result()
+                        results.update({f"{program}::{name}": r for name, r in found.items()})
+                        count = collections.Counter(outcome for outcome, _ in found.values())
+                        counts = ", ".join(f"{count[o]} {o}" for o in OUTCOMES if count[o])
+                        print(f"{seconds[program]:6.1f} s  {program}: {counts}", flush=True)
+                except BaseException:
+                    self.stopped = True
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    for mark in list(self.marks):
+                        sweep(mark)
+                    raise
         return results, seconds
 
 
@@ -277,6 +303,7 @@ def run(args):
         "threads": args.threads,
         "seconds": [round(total, 1) for _, _, total in runs],
         "programs": {p: [round(s[p], 1) for _, s, _ in runs] for p in sorted(chosen)},
+        "short_of_ports": sorted(runner.short),
         "selected": args.tests,
         "tests": tests,
     }
@@ -289,6 +316,9 @@ def run(args):
         print(f"\n{entry['outcome']}: {name}")
         print("    " + entry.get("message", "").replace("\n", "\n    "))
     count = collections.Counter(entry["outcome"] for entry in tests.values())
+    if bad and runner.short:
+        print("\nThe machine ran short of ports beside: " + ", ".join(sorted(runner.short)))
+        print("Failures to connect there may not be the program's; run those again.")
     print("\n" + ", ".join(f"{count[o]} {o}" for o in OUTCOMES if count[o]), end="")
     print(f" in {' + '.join(str(s) for s in document['seconds'])} s")
     return 1 if bad else 0
