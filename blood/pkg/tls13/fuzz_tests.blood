@@ -1,0 +1,140 @@
+namespace tls13
+
+/// xorshift64: the same bytes on every run.
+fn next(mut x: u64) -> u64 {
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    x
+}
+
+/// `src` with up to three bytes changed, and now and then cut short.
+fn mutated(src: [u8], mut rng: u64) -> Vec<u8> {
+    let out: Vec<u8> = std.slice.to_vec(src)
+    let changes: u64 = 1 + next(mut rng) % 3
+    for _ in 0..changes {
+        let at: u64 = next(mut rng) % out.len()
+        out[at] = (next(mut rng) & 0xff).to_u8()
+    }
+    if next(mut rng) % 8 == 0 { out.truncate(next(mut rng) % out.len()) }
+    out
+}
+
+test "no change to a ClientHello makes the server do anything but answer or refuse" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let plain: Vec<u8> = hello_for("example.test", ALPN_H2_H1, false)
+    let ticket = first_ticket(ctx, "example.test")
+    let c = Client.new(fx_seed(91), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, move ticket)
+    let resuming = std.bytes.Bytes.new()
+    c.take(.Initial, mut resuming)
+    let rng: u64 = 0x9e3779b97f4a7c15
+    let refused: u64 = 0
+    for round in 0..600 {
+        let base: [u8] = if round % 2 == 0 { plain.view_of() } else { resuming.view_of() }
+        let hello: Vec<u8> = mutated(base, mut rng)
+        let s = Server.new(fx_seed(92), FX_NOW_MS, ALPN_H2_H1, false)
+        let code: u8 = try { s.feed(.Initial, hello.view_of(), ctx)?; 0u8 } catch { Alert { code } => code }
+        if code != 0 { refused = refused + 1 }
+        assert code != INTERNAL_ERROR
+    }
+    assert refused > 100
+    // Every prefix of a hello waits for the rest, or is refused.
+    for end in 0..plain.len() {
+        let s = Server.new(fx_seed(92), FX_NOW_MS, ALPN_H2_H1, false)
+        let code: u8 = try { s.feed(.Initial, plain.view_of()[0..end], ctx)?; 0u8 } catch { Alert { code } => code }
+        assert code == 0 && s.pending(.Initial) == 0
+    }
+}
+
+test "no change to a server's flight makes the client do anything but go on or refuse" {
+    let ctx = fx_context(fx_rsa_cert(), fx_rsa_key())
+    let trust = fx_trust()
+    let s = Server.new(fx_seed(94), FX_NOW_MS, ALPN_H2_H1, false)
+    let wire = std.bytes.Bytes.new()
+    let c = Client.new(fx_seed(93), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, .None)
+    c.take(.Initial, mut wire)
+    let _ = try { s.feed(.Initial, wire.view_of(), ctx)?; true } catch { Alert { .. } => false }
+    let hello = std.bytes.Bytes.new()
+    s.take(.Initial, mut hello)
+    let flight = std.bytes.Bytes.new()
+    s.take(.Handshake, mut flight)
+    let rng: u64 = 0x2545f4914f6cdd1d
+    let completed: u64 = 0
+    for round in 0..400 {
+        let d = Client.new(fx_seed(93), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, .None)
+        wire.clear()
+        d.take(.Initial, mut wire)
+        let code: u8 = if round % 4 == 0 {
+            let changed: Vec<u8> = mutated(hello.view_of(), mut rng)
+            try { d.feed(.Initial, changed.view_of(), trust)?; 0u8 } catch { Alert { code } => code }
+        } else {
+            let changed: Vec<u8> = mutated(flight.view_of(), mut rng)
+            try {
+                d.feed(.Initial, hello.view_of(), trust)?
+                d.feed(.Handshake, changed.view_of(), trust)?
+                0u8
+            } catch { Alert { code } => code }
+        }
+        assert code != INTERNAL_ERROR
+        if d.is_complete() { completed = completed + 1 }
+    }
+    // The Finished covers every byte of the flight: no changed flight completes a handshake.
+    assert completed == 0
+}
+
+test "no bytes make the readers of tickets and keys do anything but refuse" {
+    let keys = TicketKeys.new([1, 2, 3, 4], fx_seed(5), 3600)
+    let r = Resumption { suite: tls.CipherSuite.Aes256GcmSha384, secret: [5; 48] }
+    let rng: u64 = 0x853c49e6748fea9b
+    let plain = std.bytes.Bytes.new()
+    let state = std.bytes.Bytes.new()
+    let psk: [u8; 32] = [7; 32]
+    ticket_state_write(tls.CipherSuite.Aes128GcmSha256, FX_NOW_MS, psk, "example.test", mut state)
+    assert ticket_state_read(state.view_of()) is .Some(_)
+    let message: [u8; 22] = [4, 0, 0, 18, 0, 0, 0x0e, 0x10, 1, 2, 3, 4, 1, 9, 0, 4, 5, 6, 7, 8, 0, 0]
+    for _ in 0..2000 {
+        let n: u64 = next(mut rng) % 96
+        let junk: Vec<u8> = []
+        for _ in 0..n { junk.push((next(mut rng) & 0xff).to_u8()) }
+        plain.clear()
+        assert !keys.open(junk.view_of(), mut plain)
+        let _ = ticket_state_read(junk.view_of())
+        let _ = ticket_state_read(mutated(state.view_of(), mut rng).view_of())
+        let _ = try { r.ticket(junk.view_of(), FX_NOW_MS)? } catch { Alert { .. } => .None }
+        let _ = try { r.ticket(mutated(message, mut rng).view_of(), FX_NOW_MS)? } catch { Alert { .. } => .None }
+    }
+    let pems: [str; 4] = [fx_p256_key(), fx_rsa_key(), fx_ed25519_key(), fx_p256_sec1_key()]
+    for round in 0..200 {
+        let pem: Vec<u8> = mutated(pems[round % 4], mut rng)
+        let _ = try { let k: Key = Key.from_pem(pem.view_of())?; k.wipe(); true } catch { _ => false }
+        let chain: Vec<u8> = mutated(fx_p384_cert(), mut rng)
+        let _ = try { let _ = Identity.from_pem(chain.view_of(), fx_p384_key())?; true } catch { _ => false }
+    }
+}
+
+test "names are found exactly, then one label under a wildcard" {
+    let ctx = Context.new(TicketKeys.new([1, 2, 3, 4], fx_seed(9), 43200))
+    let apex: u32 = ctx.push(Identity.from_pem(fx_p256_cert(), fx_p256_key()) catch { _ => { assert false; return } })
+    let wild: u32 = ctx.push(Identity.from_pem(fx_p384_cert(), fx_p384_key()) catch { _ => { assert false; return } })
+    let api: u32 = ctx.push(Identity.from_pem(fx_ed25519_cert(), fx_ed25519_key()) catch { _ => { assert false; return } })
+    ctx.name("example.test", apex)
+    ctx.name("*.example.test", wild)
+    ctx.name("api.example.test", api)
+    ctx.name("Mixed.TEST.", apex)
+    ctx.name("*.Wild.test", wild)
+    // The first identity given a name keeps it.
+    ctx.name("example.test", api)
+    assert ctx.find("example.test") == .Some(apex)
+    assert ctx.find("api.example.test") == .Some(api)
+    assert ctx.find("www.example.test") == .Some(wild)
+    assert ctx.find("a.b.example.test") is .None
+    assert ctx.find("test") is .None
+    assert ctx.find("") is .None
+    assert ctx.find("mixed.test") == .Some(apex)
+    assert ctx.find("x.wild.test") == .Some(wild)
+    assert ctx.find("wild.test") is .None
+    // A name is looked up as the handshake hands it over: in lowercase.
+    assert ctx.find("EXAMPLE.test") is .None
+    assert ctx.configured("*.EXAMPLE.test.") == .Some(wild)
+    assert ctx.configured("www.example.test") is .None
+}

@@ -1,0 +1,79 @@
+namespace tls13
+
+/// A client that begins with a P-256 share, and its hello with the share taken out, as a client
+/// that leaves the choice of group to the server sends it (RFC 8446 §4.2.8).
+fn bare_hello(mut c: Client) -> Vec<u8> {
+    c.group = tls.Group.Secp256r1
+    let wire = std.bytes.Bytes.new()
+    c.take(.Initial, mut wire)
+    let bare: Vec<u8> = with(wire.view_of(), EXT_KEY_SHARE, [0, 0])
+    c.hello.clear()
+    c.hello.push_bytes(bare.view_of())
+    bare
+}
+
+test "a hello without a share is retried, and the handshake completes" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let trust = fx_trust()
+    let c = Client.new(fx_seed(81), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, .None)
+    let s = Server.new(fx_seed(82), FX_NOW_MS, ALPN_H2_H1, false)
+    let bare: Vec<u8> = bare_hello(mut c)
+    let fed: u8 = try { s.feed(.Initial, bare.view_of(), ctx)?; 0u8 } catch { Alert { code } => code }
+    assert fed == 0
+    let retry = std.bytes.Bytes.new()
+    s.take(.Initial, mut retry)
+    // A HelloRetryRequest is a ServerHello with a fixed random (§4.1.3), and brings no keys.
+    assert retry.byte(0) == HS_SERVER_HELLO && std.bytes.eq(retry.view_of()[6..38], RETRY_RANDOM)
+    assert s.secrets(.Handshake) is .None && s.pending(.Handshake) == 0
+    let code: u8 = try {
+        c.feed(.Initial, retry.view_of(), trust)?
+        pump(mut c, mut s, ctx, trust)?
+        0u8
+    } catch { Alert { code } => code }
+    assert code == 0 && c.retried() && c.is_complete() && s.is_complete()
+    assert same(c.secrets(.Application), s.secrets(.Application))
+    assert std.bytes.eq(s.alpn(), "h2") && std.bytes.eq(c.alpn(), "h2")
+}
+
+test "a second hello that still has no usable share is refused" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let c = Client.new(fx_seed(83), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, .None)
+    let s = Server.new(fx_seed(84), FX_NOW_MS, ALPN_H2_H1, false)
+    let bare: Vec<u8> = bare_hello(mut c)
+    let code: u8 = try {
+        s.feed(.Initial, bare.view_of(), ctx)?
+        s.feed(.Initial, bare.view_of(), ctx)?
+        0u8
+    } catch { Alert { code } => code }
+    assert code == ILLEGAL_PARAMETER
+}
+
+test "a client takes one HelloRetryRequest, and only one that changes its hello" {
+    let ctx = fx_context(fx_p256_cert(), fx_p256_key())
+    let trust = fx_trust()
+    let c = Client.new(fx_seed(85), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, .None)
+    let s = Server.new(fx_seed(86), FX_NOW_MS, ALPN_H2_H1, false)
+    let bare: Vec<u8> = bare_hello(mut c)
+    let _ = try { s.feed(.Initial, bare.view_of(), ctx)?; true } catch { Alert { .. } => false }
+    let retry = std.bytes.Bytes.new()
+    s.take(.Initial, mut retry)
+    let twice: u8 = try {
+        c.feed(.Initial, retry.view_of(), trust)?
+        c.feed(.Initial, retry.view_of(), trust)?
+        0u8
+    } catch { Alert { code } => code }
+    assert twice == UNEXPECTED_MESSAGE
+    // A retry that asks for the group the client already sent a share of.
+    let d = Client.new(fx_seed(85), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, .None)
+    let wire = std.bytes.Bytes.new()
+    d.take(.Initial, mut wire)
+    let same_group: u8 = try { d.feed(.Initial, retry.view_of(), trust)?; 0u8 } catch { Alert { code } => code }
+    assert same_group == ILLEGAL_PARAMETER
+    // A retry that asks for a group the client did not list.
+    let e = Client.new(fx_seed(85), FX_NOW_MS, fx_name("example.test"), ALPN_H2_H1, false, .None)
+    wire.clear()
+    e.take(.Initial, mut wire)
+    let odd: Vec<u8> = edited(retry.view_of(), server_exts(retry.view_of()), EXT_KEY_SHARE, true, [0, 0x1e])
+    let unlisted: u8 = try { e.feed(.Initial, odd.view_of(), trust)?; 0u8 } catch { Alert { code } => code }
+    assert unlisted == ILLEGAL_PARAMETER
+}
