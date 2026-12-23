@@ -321,6 +321,33 @@ fn Rt.accept_failed(mut r: Rt, li: u32, e: std.os.Errno) needs { sys.Os } {
     r.timers.push(r.listeners[at].retry_at, token(KIND_LISTENER, 0, li))
 }
 
+@inline
+fn event_flags(e: sys.Event) -> u8 {
+    (if e.readable { READABLE } else { 0 }) | (if e.writable { WRITABLE } else { 0 }) | (if e.hangup { HANGUP } else { 0 })
+}
+
+/// Raises what the poller reported of a connection on its slot.
+fn Rt.note_event(mut r: Rt, t: u64, f: u8) {
+    let i = token_index(t)
+    if token_kind(t) == KIND_CLIENT {
+        if r.clients.is_current(i, token_gen(t)) { r.clients.raise(i, f) }
+    } else if token_kind(t) == KIND_UP {
+        if r.ups.is_current(i, token_gen(t)) { r.ups.raise(i, f) }
+    }
+}
+
+/// Whether what the poller reported of a connection is still to be handled: a handler that ran
+/// since took all of it.
+fn Rt.has_event(r: Rt, t: u64) -> bool {
+    let i = token_index(t)
+    let flags: u8 = if token_kind(t) == KIND_CLIENT {
+        if r.clients.is_current(i, token_gen(t)) { r.clients.flags[i.to_u64()] } else { 0 }
+    } else {
+        if r.ups.is_current(i, token_gen(t)) { r.ups.flags[i.to_u64()] } else { 0 }
+    }
+    flags & (READABLE | WRITABLE | HANGUP) != 0
+}
+
 /// Runs the handler a token names, with `f` raised on its slot.
 fn dispatch(mut k: Core, t: u64, f: u8) needs { sys.Os } {
     let kind = token_kind(t)
@@ -341,7 +368,11 @@ fn dispatch(mut k: Core, t: u64, f: u8) needs { sys.Os } {
             // A pooled connection has nothing to say: the origin closed it, or broke the protocol.
             // An edge from before it was pooled, such as its room to write, says neither.
             if u.phase is .Idle {
-                if sys.is_reusable(u.s.fd) { return }
+                let seen = k.rt.ups.flags_of(i)
+                if seen & (READABLE | HANGUP) == 0 || sys.is_reusable(u.s.fd) {
+                    k.rt.ups.raise(i, seen & WRITABLE)
+                    return
+                }
                 idle = true
             }
         }
@@ -375,11 +406,18 @@ fn turn(mut k: Core, inbox: Mailbox, reports: std.sync.Channel<FromCore>, questi
     let n = try { k.rt.poll.wait(k.rt.wait_ms())? } catch { _ => 0 }
     k.rt.clock()
     let mail = false
+    // Every handler sees what the whole wait reported, whichever event runs it.
     for at in 0..n {
         let e = k.rt.poll.event(at)
-        if token_kind(e.token) == KIND_WAKE { mail = true; continue }
-        let f: u8 = (if e.readable { READABLE } else { 0 }) | (if e.writable { WRITABLE } else { 0 }) | (if e.hangup { HANGUP } else { 0 })
-        dispatch(mut k, e.token, f)
+        if token_kind(e.token) == KIND_WAKE { mail = true } else { k.rt.note_event(e.token, event_flags(e)) }
+    }
+    for at in 0..n {
+        let e = k.rt.poll.event(at)
+        let kind = token_kind(e.token)
+        if kind == KIND_WAKE { continue }
+        if kind == KIND_CLIENT || kind == KIND_UP {
+            if k.rt.has_event(e.token) { dispatch(mut k, e.token, 0) }
+        } else { dispatch(mut k, e.token, event_flags(e)) }
     }
     if k.rt.ready.len() > 0 {
         let batch = std.mem.replace(mut k.rt.ready, std.mem.take(mut k.rt.ready_spare))
