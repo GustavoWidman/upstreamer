@@ -211,7 +211,8 @@ fn Catalog.refresh(mut c: Catalog, at: Option<u64>, want: Option<Want>, now_ns: 
         codings = w.codings
         ext = w.etag_ext
         if at is .Some(i) {
-            if c.slots.values_view()[i].node is .File(old) { codings = codings | old.looked_for }
+            let slots = c.slots.values_view()
+            if slots[i].node is .File(old) { codings = codings | old.looked_for }
         }
     }
     let key = std.mem.take(mut c.key)

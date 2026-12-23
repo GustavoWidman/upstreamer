@@ -38,7 +38,8 @@ pub fn serve(mut c: Catalog, f: plan.FilesPlan, x: exchange.Exchange, root: msg.
         if !get && !(method is .Head) { return .Status(405) }
     }
     let .File(at) = find(mut c, f, root.get(x.arena), x.req.path(), now_ns) else { return .Status(404) }
-    let .File(file) = c.slots.values_view()[at].node else { return .Status(404) }
+    let slots = c.slots.values_view()
+    let .File(file) = slots[at].node else { return .Status(404) }
     let fields = x.req.fields
     let coding = pick_encoding(fields.get(.AcceptEncoding), f.precompressed, file.available)
 

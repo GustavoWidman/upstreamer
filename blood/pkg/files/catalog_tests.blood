@@ -1,0 +1,180 @@
+namespace files
+
+test "probes see files and directories" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        put_site(base)?
+        let root = "${base}/site"
+        let c = Catalog.new(seed())
+        assert c.probe(root, "/blog/hello/index.html", 0)
+        assert c.probe(root, "blog/hello/index.html", 0)
+        assert c.probe(root, "//blog/hello//index.html", 0)
+        assert c.probe(root, "/blog/hello/", 0)
+        assert !c.probe(root, "/blog/hello", 0)
+        assert !c.probe(root, "/index.html/", 0)
+        assert !c.probe(root, "/missing", 0)
+        assert !c.probe(root, "/blog/../index.html", 0)
+        assert !c.probe(root, "/..", 0)
+        c.clear()
+    }
+}
+
+test "a long missing path is not kept" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        let c = Catalog.with_limits(seed(), Limits { revalidate_ns: 0 })
+        assert !c.probe(base, "/missing", 0)
+        assert c.slots.len() == 1
+        let long = std.bytes.Bytes.new()
+        for i in 0u64..600 { long.push_byte(if i % 200 == 0 { '/' } else { 'a' }) }
+        let rel = long.to_str()?
+        assert !c.probe(base, rel, 0)
+        assert c.slots.len() == 1
+        // The tree bounds the paths that exist, so those are kept.
+        put(base, rel, "x")?
+        assert c.probe(base, rel, 0)
+        assert c.slots.len() == 2 && c.small_bytes == 1
+        std.sys.Fs.remove("${base}${rel}")?
+        assert !c.probe(base, rel, 0)
+        assert c.slots.len() == 1 && c.small_bytes == 0
+        c.clear()
+    }
+}
+
+test "store entries never expire, others after a second" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        put_site(base)?
+        let root = "${base}/site"
+        let second: u64 = 1000000000
+        let f = tagged_plan()
+        let store = store_catalog(base)
+        let other = Catalog.new(seed())
+        let page = asked(root, "GET", "/", [("accept-encoding", "br")])
+        let missing = asked(root, "GET", "/missing.js", [])
+        let sidecar = asked(root, "GET", "/index.html.etag", [])
+        for c in [0u64, 1] {
+            let _ = answer(mut store, f, page, c)
+            let _ = answer(mut store, f, missing, c)
+            let _ = answer(mut store, f, sidecar, c)
+        }
+        let _ = answer(mut other, f, page, 0)
+        std.sys.Fs.remove_tree(root)?
+        for now in [0u64, 100 * second] {
+            let a = answer(mut store, f, page, now)
+            assert a.text() == "brotli index" && a.field("etag") == BR_TAG
+            assert answer(mut store, f, missing, now).status == 404
+            assert answer(mut store, f, sidecar, now).status == 404
+            store.retain_immutable()
+        }
+        assert answer(mut other, f, page, second - 1).text() == "brotli index"
+        assert answer(mut other, f, page, second).status == 404
+        // A new plan reads mutable paths again.
+        put(base, "site/index.html", "new")?
+        assert answer(mut other, f, page, second).status == 404
+        other.retain_immutable()
+        assert other.slots.len() == 0
+        assert answer(mut other, f, page, second).text() == "new"
+        store.clear()
+        other.clear()
+    }
+}
+
+test "eviction keeps answers right and the limits" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        put_site(base)?
+        for i in 0u64..12 { put(base, "site/n${i}.txt", "number ${i} of the files")? }
+        let c = Catalog.with_limits(seed(), Limits { entries: 5, small_bytes: 100, store: "${base}/" })
+        let f = tagged_plan()
+        for _ in 0u64..3 {
+            for i in 0u64..12 {
+                assert get(mut c, f, "${base}/site", "/n${i}.txt", []).text() == "number ${i} of the files"
+                assert get(mut c, f, "${base}/site", "/blog/hello", []).text() == "hello"
+                assert c.slots.len() <= 5 && c.small_bytes <= 100
+            }
+        }
+        let held: u64 = 0
+        for b in c.pool.bodies { held += b.bytes.len() }
+        assert held == c.small_bytes && lent(c) == 0
+        c.clear()
+    }
+}
+
+/// Entries used since the last sweep survive it.
+test "eviction spares what is in use" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        put(base, "hot.txt", "hot")?
+        for i in 0u64..40 { put(base, "n${i}.txt", "x")? }
+        let c = Catalog.with_limits(seed(), Limits { entries: 8, store: "${base}/" })
+        let kept: u64 = 0
+        for i in 0u64..40 {
+            if c.probe(base, "/hot.txt", 0) { kept += 1 }
+            assert c.probe(base, "/n${i}.txt", 0)
+        }
+        assert kept == 40
+        // The first sweep found every entry in use; later ones do not.
+        std.sys.Fs.remove("${base}/hot.txt")?
+        assert c.probe(base, "/hot.txt", 0)
+        c.clear()
+    }
+}
+
+test "a warm request allocates nothing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        put_site(base)?
+        touch("${base}/site/index.html", DATED)?
+        let root = "${base}/site"
+        let f = tagged_plan()
+        let c = Catalog.new(seed())
+        let requests = [
+            asked(root, "GET", "/", [("accept-encoding", "gzip, br")]),
+            asked(root, "GET", "/index.html", [("range", "bytes=0-4")]),
+            asked(root, "GET", "/index.html", [("if-none-match", INDEX_TAG)]),
+            asked(root, "GET", "/index.html", [("if-modified-since", DATE)]),
+            asked(root, "GET", "/app/a.Bk3d.js", []),
+            asked(root, "GET", "/missing.js", []),
+            asked(root, "GET", "/index.html.br", []),
+        ]
+        let head = msg.ResponseHead.new(0)
+        let seen: u64 = 0
+        let allocs: u64 = 0
+        for round in 0u64..102 {
+            // Two rounds fill the catalog and the head.
+            if round == 2 {
+                // Nothing is on disk from here on: an answer that needed it would be a 404.
+                std.sys.Fs.remove_tree(root)?
+                allocs = std.perf.heap_allocs()
+            }
+            for x in requests {
+                match serve(mut c, f, x, msg.Span.of(0, x.arena.len()), round, NOW_S, mut head) {
+                    .Bytes { entry, start, end } => {
+                        seen += c.bytes(entry)[start..end].len()
+                        c.release(entry)
+                    },
+                    .Empty => seen += 1,
+                    _ => {},
+                }
+            }
+        }
+        let made = std.perf.heap_allocs() - allocs
+        assert made == 0
+        // 12 brotli bytes, 5 of a range, two 304s and 9 of the asset.
+        assert seen == 102 * 28
+        c.clear()
+    }
+}

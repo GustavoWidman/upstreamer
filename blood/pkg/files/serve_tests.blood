@@ -1,0 +1,494 @@
+namespace files
+
+const INDEX: str = "<!doctype html><title>index</title>"
+const INDEX_TAG: str = "\"Vh2c1Qx0aZ3kLm9PqR7sT4uW\""
+const BR_TAG: str = "\"Br4kQ9mXv2LpT7cN1sW6yZ0e\""
+const NOW_S: i64 = 1900000000
+
+/// Writes `base` + `rel` with an mtime of 1 second, as every store path has.
+fn put(base: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${base}/${rel}"
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? base)?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+    touch(path, 1)?
+}
+
+fn touch(path: str, unix_s: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = std.sys.FileTime.At { value: std.time.Timestamp { ns: unix_s * 1000000000 } }
+    std.sys.Fs.set_times(path, at, at)?
+}
+
+/// A site with an index in three representations, each with an ETag sidecar, and an asset with
+/// two that have none.
+fn put_site(base: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put(base, "site/index.html", INDEX)?
+    put(base, "site/index.html.br", "brotli index")?
+    put(base, "site/index.html.gz", "gzip index")?
+    put(base, "site/index.html.etag", "${INDEX_TAG}\n")?
+    put(base, "site/index.html.br.etag", BR_TAG)?
+    put(base, "site/index.html.gz.etag", "\"gz\"")?
+    put(base, "site/app/a.Bk3d.js", "let a = 1")?
+    put(base, "site/app/a.Bk3d.js.br", "brotli js")?
+    put(base, "site/app/a.Bk3d.js.zst", "zstd js")?
+    put(base, "site/app/a.Bk3d.js.gz", "gzip js")?
+    put(base, "site/blog/hello/index.html", "hello")?
+}
+
+fn seed() -> std.crypto.SipKey { std.crypto.SipKey.from_bytes([7u8; 16]) }
+
+/// A catalog to which every path under `base` is a store path.
+fn store_catalog(base: str) -> Catalog { Catalog.with_limits(seed(), Limits { store: "${base}/" }) }
+
+fn files_plan(precompressed: [plan.Encoding], etag_sidecar: Option<str>) -> plan.FilesPlan {
+    plan.FilesPlan {
+        root: plan.Template { parts: [] },
+        precompressed: codings(precompressed),
+        etag_sidecar: etag_sidecar.clone(),
+        index: ["index.html"],
+    }
+}
+
+/// `br` and `gzip` siblings, and `.etag` files.
+fn tagged_plan() -> plan.FilesPlan { files_plan([plan.Encoding.Br, plan.Encoding.Gzip], .Some(".etag")) }
+
+fn asked(root: str, method: str, target: str, lines: [(str, str)]) -> exchange.Exchange {
+    let any = std.sys.SocketAddr.unspecified(80)
+    let x = exchange.Exchange.new(exchange.ConnInfo {
+        remote: any, local_port: 80, scheme: .Http, proto: .H1,
+        listener: plan.ListenerKey { addr: any, kind: .Http },
+    }, 0)
+    let ok = try { x.req.set_line(method, target, .Http11)?; true } catch { msg.BadPath { .. } => false }
+    assert ok
+    for line in lines { x.req.push_field(line.0, line.1) }
+    x.arena.push_str(root)
+    x
+}
+
+struct Answer { status: u16, head: msg.ResponseHead, body: std.bytes.Bytes, from_fd: bool }
+
+/// Serves `x`, whose arena holds the root, and gives the body back.
+fn answer(mut c: Catalog, f: plan.FilesPlan, x: exchange.Exchange, now_ns: u64) -> Answer needs { std.os.Libc } {
+    let head = msg.ResponseHead.new(0)
+    let body = std.bytes.Bytes.new()
+    let from_fd = false
+    let root = msg.Span.of(0, x.arena.len())
+    let status = match serve(mut c, f, x, root, now_ns, NOW_S, mut head) {
+        .Status(code) => code,
+        .Empty => head.status,
+        .Bytes { entry, start, end } => {
+            body.push_bytes(c.bytes(entry)[start..end])
+            c.release(entry)
+            head.status
+        },
+        .File { entry, fd, start, end } => {
+            from_fd = true
+            let n = try { body.read_at(fd, start, end - start)? } catch { std.os.Errno { .. } => 0 }
+            assert n == end - start
+            c.release(entry)
+            head.status
+        },
+    }
+    Answer { status, head, body, from_fd }
+}
+
+fn get(mut c: Catalog, f: plan.FilesPlan, root: str, target: str, lines: [(str, str)]) -> Answer needs { std.os.Libc } {
+    answer(mut c, f, asked(root, "GET", target, lines), 0)
+}
+
+/// The value of a field of the answer, `-` without one.
+fn Answer.field(a: Answer, name: str) -> str {
+    for f in a.head.fields.table {
+        if f.live && std.bytes.eq(f.name.get(a.head.fields.buf), name) {
+            return std.text.from_utf8_lossy(f.value.get(a.head.fields.buf))
+        }
+    }
+    "-"
+}
+
+fn Answer.text(a: Answer) -> str { std.text.from_utf8_lossy(a.body) }
+
+/// Bodies in use beyond those of the entries: none once every answer is given back.
+fn lent(c: Catalog) -> u64 {
+    let n: u64 = 0
+    for b in c.pool.bodies { n += b.uses.to_u64() }
+    for s in c.slots.values_view() {
+        if s.node is .File(f) { n -= 1 + f.variants.len() }
+    }
+    n
+}
+
+test "each coding has its own body and ETag" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        put_site(base)?
+        let root = "${base}/site"
+        let c = store_catalog(base)
+        let f = tagged_plan()
+        let br = get(mut c, f, root, "/index.html", [("accept-encoding", "br")])
+        assert br.status == 200
+        assert br.field("content-encoding") == "br"
+        assert br.text() == "brotli index"
+        assert br.field("content-type") == "text/html; charset=utf-8"
+        assert br.field("etag") == BR_TAG
+        assert br.field("accept-ranges") == "bytes"
+        assert br.field("last-modified") == "-"
+        assert br.head.vary_accept_encoding
+        assert !br.from_fd
+
+        let gzip = get(mut c, f, root, "/index.html", [("accept-encoding", "gzip, deflate")])
+        assert gzip.field("content-encoding") == "gzip"
+        assert gzip.text() == "gzip index"
+        assert gzip.field("etag") == "\"gz\""
+
+        let plain = get(mut c, f, root, "/index.html", [])
+        assert plain.field("content-encoding") == "-"
+        assert plain.text() == INDEX
+        assert plain.field("etag") == INDEX_TAG
+        assert plain.head.vary_accept_encoding
+        assert lent(c) == 0
+        c.clear()
+    }
+}
+
+test "a directory answers with its index and revalidates by its tag" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        put_site(base)?
+        let root = "${base}/site/"
+        let c = store_catalog(base)
+        let f = tagged_plan()
+        let br = get(mut c, f, root, "/", [("accept-encoding", "br"), ("if-none-match", BR_TAG)])
+        assert br.status == 304
+        assert br.field("etag") == BR_TAG
+        assert br.head.fields.table.len() == 1
+        assert br.body.len() == 0
+        assert br.head.vary_accept_encoding
+        assert get(mut c, f, root, "/", [("if-none-match", INDEX_TAG)]).status == 304
+        // The identity's tag does not validate the brotli bytes.
+        let switched = get(mut c, f, root, "/", [("accept-encoding", "br"), ("if-none-match", INDEX_TAG)])
+        assert switched.status == 200 && switched.field("etag") == BR_TAG
+        assert get(mut c, f, root, "/", [("if-none-match", "\"other\"")]).text() == INDEX
+        assert get(mut c, f, root, "/", [("if-match", "\"other\"")]).status == 412
+
+        for path in ["/blog/hello", "/blog/hello/", "/blog/hello/index.html", "/blog/hello/index.html/"] {
+            let page = get(mut c, f, root, path, [("accept-encoding", "br")])
+            assert page.status == 200 && page.text() == "hello"
+            assert page.field("content-encoding") == "-"
+            assert !page.head.vary_accept_encoding
+        }
+        for path in ["/blog", "/blog/", "/blog/missing", "/missing"] {
+            assert get(mut c, f, root, path, []).status == 404
+        }
+        c.clear()
+    }
+}
+
+test "precompressed files follow q-values, then config order" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        put_site(base)?
+        let root = "${base}/site"
+        let c = store_catalog(base)
+        let f = files_plan([plan.Encoding.Br, plan.Encoding.Zstd, plan.Encoding.Gzip], .None)
+        let cases = [
+            ("gzip, deflate, br, zstd", "br", "brotli js"),
+            ("gzip, zstd", "zstd", "zstd js"),
+            ("zstd;q=0.5, gzip", "gzip", "gzip js"),
+            ("deflate", "-", "let a = 1"),
+        ]
+        let tags: Vec<str> = []
+        for k in cases {
+            let a = get(mut c, f, root, "/app/a.Bk3d.js", [("accept-encoding", k.0.clone())])
+            assert a.field("content-encoding") == k.1
+            assert a.text() == k.2
+            assert a.field("content-type") == "text/javascript; charset=utf-8"
+            let tag = a.field("etag")
+            assert entity_tag(tag) is .Some(_) && !tag.starts_with("W/") && !tags.contains(tag)
+            tags.push(tag)
+        }
+        // Another core derives the same tags.
+        let other = store_catalog(base)
+        let again = get(mut other, f, root, "/app/a.Bk3d.js", [("if-none-match", tags[3].clone())])
+        assert again.status == 304
+        other.clear()
+        c.clear()
+    }
+}
+
+test "a file's own sidecars are missing" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        put_site(base)?
+        put(base, "site/notes.tar.gz", "archive")?
+        let root = "${base}/site"
+        let c = store_catalog(base)
+        let f = tagged_plan()
+        for path in ["/index.html.etag", "/index.html.br", "/index.html.gz", "/index.html.br.etag", "/app/a.Bk3d.js.gz"] {
+            assert get(mut c, f, root, path, []).status == 404
+            assert get(mut c, f, root, "${path}/", []).status == 404
+        }
+        // Without a file beside it, a compressed file is an ordinary one.
+        let archive = get(mut c, f, root, "/notes.tar.gz", [("accept-encoding", "gzip")])
+        assert archive.status == 200 && archive.text() == "archive"
+        assert archive.field("content-type") == "application/gzip"
+        assert archive.field("content-encoding") == "-"
+        // zstd is not among the plan's codings.
+        assert get(mut c, f, root, "/app/a.Bk3d.js.zst", []).status == 200
+        c.clear()
+    }
+}
+
+test "an error page keeps the error's status" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        put_site(base)?
+        let root = "${base}/site"
+        let c = store_catalog(base)
+        let f = tagged_plan()
+        let x = asked(root, "POST", "/index.html", [("accept-encoding", "br"), ("if-none-match", BR_TAG), ("range", "bytes=0-2")])
+        x.error = .Some(404)
+        let page = answer(mut c, f, x, 0)
+        assert page.status == 404
+        assert page.text() == "brotli index"
+        assert page.field("content-encoding") == "br"
+        assert page.field("content-type") == "text/html; charset=utf-8"
+        for name in ["etag", "content-range", "accept-ranges", "last-modified"] { assert page.field(name) == "-" }
+        assert page.head.vary_accept_encoding
+        let missing = asked(root, "GET", "/nope.html", [])
+        missing.error = .Some(500)
+        assert answer(mut c, f, missing, 0).status == 404
+        c.clear()
+    }
+}
+
+test "ranges come from the identity representation" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        put_site(base)?
+        put(base, "site/empty.txt", "")?
+        let root = "${base}/site"
+        let c = store_catalog(base)
+        let f = tagged_plan()
+        let n = INDEX.len()
+        let first = get(mut c, f, root, "/index.html", [("accept-encoding", "br"), ("range", "bytes=0-9")])
+        assert first.status == 206
+        assert first.field("content-encoding") == "-"
+        assert first.field("content-range") == "bytes 0-9/${n}"
+        assert first.field("etag") == INDEX_TAG
+        assert first.text() == INDEX[0..10]
+        let tail = get(mut c, f, root, "/index.html", [("range", "bytes=-5")])
+        assert tail.field("content-range") == "bytes ${n - 5}-${n - 1}/${n}"
+        assert tail.text() == INDEX[n - 5..n]
+
+        let past = get(mut c, f, root, "/index.html", [("range", "bytes=${n}-")])
+        assert past.status == 416
+        assert past.field("content-range") == "bytes */${n}"
+        assert past.body.len() == 0
+        // Preconditions come before the range.
+        assert get(mut c, f, root, "/index.html", [("range", "bytes=${n}-"), ("if-none-match", INDEX_TAG)]).status == 304
+        assert get(mut c, f, root, "/index.html", [("range", "bytes=0-1"), ("if-match", BR_TAG)]).status == 412
+
+        let several = get(mut c, f, root, "/index.html", [("accept-encoding", "br"), ("range", "bytes=0-1,5-6")])
+        assert several.status == 200 && several.field("content-encoding") == "br"
+        assert get(mut c, f, root, "/index.html", [("range", "bytes=0-9"), ("if-range", "\"old\"")]).text() == INDEX
+        assert get(mut c, f, root, "/index.html", [("range", "bytes=0-9"), ("if-range", INDEX_TAG)]).status == 206
+        let head = answer(mut c, f, asked(root, "HEAD", "/index.html", [("range", "bytes=0-9")]), 0)
+        assert head.status == 200 && head.body.len() == n
+        let empty = get(mut c, f, root, "/empty.txt", [("range", "bytes=-1")])
+        assert empty.status == 200 && empty.body.len() == 0
+        assert get(mut c, f, root, "/empty.txt", [("range", "bytes=0-")]).status == 416
+        assert lent(c) == 0
+        c.clear()
+    }
+}
+
+test "only GET and HEAD" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        put_site(base)?
+        let root = "${base}/site"
+        let c = store_catalog(base)
+        let f = tagged_plan()
+        for method in ["POST", "PUT", "DELETE", "OPTIONS", "PATCH"] {
+            assert answer(mut c, f, asked(root, method, "/index.html", []), 0).status == 405
+        }
+        assert answer(mut c, f, asked(root, "BREW", "/index.html", []), 0).status == 501
+        c.clear()
+    }
+}
+
+test "a large file is sent from its descriptor, which outlives its entry" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        let data = std.bytes.Bytes.new()
+        for i in 0u64..204800 { data.push_byte((i % 251).to_u8()) }
+        std.sys.Fs.write("${base}/disk.img", data.view_of().to_vec())?
+        let c = store_catalog(base)
+        let f = files_plan([], .None)
+        let whole = get(mut c, f, base, "/disk.img", [])
+        assert whole.from_fd
+        assert whole.body.view_of().eq(data)
+        let x = asked(base, "GET", "/disk.img", [("range", "bytes=150000-150009")])
+        let head = msg.ResponseHead.new(0)
+        let served = serve(mut c, f, x, msg.Span.of(0, x.arena.len()), 0, NOW_S, mut head)
+        assert head.status == 206
+        let .File { entry, fd, start, end } = served else { return }
+        assert start == 150000 && end == 150010
+        c.clear()
+        assert c.slots.len() == 0
+        let part = std.bytes.Bytes.new()
+        assert part.read_at(fd, start, end - start)? == 10
+        assert part.view_of().eq(data.view_of()[150000..150010])
+        c.release(entry)
+        assert !(file_facts(fd) is .Some(_))
+    }
+}
+
+test "bytes being sent outlive their entry" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        put(base, "a.txt", "one")?
+        let c = Catalog.with_limits(seed(), Limits { revalidate_ns: 0 })
+        let f = files_plan([], .None)
+        let x = asked(base, "GET", "/a.txt", [])
+        let root = msg.Span.of(0, x.arena.len())
+        let head = msg.ResponseHead.new(0)
+        let .Bytes { entry: old, .. } = serve(mut c, f, x, root, 0, NOW_S, mut head) else { return }
+        put(base, "a.txt", "two!")?
+        let .Bytes { entry: new, .. } = serve(mut c, f, x, root, 0, NOW_S, mut head) else { return }
+        assert old != new
+        assert std.bytes.eq(c.bytes(old), "one") && std.bytes.eq(c.bytes(new), "two!")
+        c.release(old)
+        c.release(new)
+        assert lent(c) == 0 && c.small_bytes == 4
+        // The freed body is used again.
+        assert get(mut c, f, base, "/a.txt", []).text() == "two!"
+        assert c.pool.bodies.len() == 2
+        c.clear()
+        assert c.small_bytes == 0 && c.pool.free.len() == 2
+    }
+}
+
+test "a mutable file has a date and is conditional on it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        put(base, "page.html", "<p>hi</p>")?
+        touch("${base}/page.html", DATED)?
+        put(base, "ahead.html", "later")?
+        touch("${base}/ahead.html", NOW_S + 1000)?
+        let c = Catalog.new(seed())
+        let f = files_plan([], .None)
+        let page = get(mut c, f, base, "/page.html", [])
+        assert page.field("last-modified") == DATE
+        assert page.field("etag") == "\"2ebc98a1.0-9\""
+        assert get(mut c, f, base, "/page.html", [("if-modified-since", DATE)]).status == 304
+        assert get(mut c, f, base, "/page.html", [("if-modified-since", "Sat, 05 Nov 1994 08:49:37 GMT")]).status == 200
+        assert get(mut c, f, base, "/page.html", [("if-unmodified-since", "Sat, 05 Nov 1994 08:49:37 GMT")]).status == 412
+        // A date ahead of the clock is the clock's.
+        let now = std.bytes.Bytes.new()
+        msg.date.write(NOW_S, mut now)
+        let ahead = get(mut c, f, base, "/ahead.html", [])
+        assert std.bytes.eq(now, ahead.field("last-modified"))
+        assert get(mut c, f, base, "/ahead.html", [("if-modified-since", ahead.field("last-modified"))]).status == 304
+        c.clear()
+    }
+}
+
+test "an invalid ETag sidecar is ignored" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        let long = std.bytes.Bytes.new()
+        long.push_byte('"')
+        for _ in 0u64..256 { long.push_byte('x') }
+        long.push_byte('"')
+        for k in [("a", "not quoted\n"), ("b", "\"b\"\r\nSet-Cookie: x=1"), ("c", ""), ("d", long.to_str()?)] {
+            put(base, "${k.0}.txt", "text")?
+            put(base, "${k.0}.txt.etag", k.1)?
+        }
+        let c = store_catalog(base)
+        for name in ["a", "b", "c", "d"] {
+            let tag = get(mut c, tagged_plan(), base, "/${name}.txt", []).field("etag")
+            assert entity_tag(tag) is .Some(_)
+            assert tag.len() == 20 && tag.ends_with("-4\"")
+        }
+        c.clear()
+    }
+}
+
+test "names that are no file" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        put(base, "secret", "outside")?
+        put(base, "site/plain.txt", "plain")?
+        std.sys.Fs.symlink("../secret", "${base}/site/link.txt")?
+        std.sys.Fs.symlink("nowhere", "${base}/site/dangling")?
+        let root = "${base}/site"
+        let c = Catalog.new(seed())
+        let f = files_plan([], .None)
+        assert get(mut c, f, root, "/link.txt", []).text() == "outside"
+        assert get(mut c, f, root, "/plain.txt/", []).text() == "plain"
+        for path in ["/dangling", "/plain.txt%00", "/plain.txt%00.html", "/%252e%252e/secret", "/plain.txt/x", "/"] {
+            assert get(mut c, f, root, path, []).status == 404
+        }
+        assert get(mut c, f, "${base}/none", "/plain.txt", []).status == 404
+        assert get(mut c, f, "", "/plain.txt", []).status == 404
+        c.clear()
+    }
+}
+
+/// The parts of a request that a client controls: whatever they are, the answer is bytes of a
+/// file under the root, and a part lies within it.
+test "arbitrary requests stay under the root" (seed: u64) {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        put_site(base)?
+        put(base, "secret", "SECRET")?
+        put(base, "site-evil/x", "SECRET")?
+        let root = "${base}/site"
+        let c = Catalog.with_limits(std.crypto.SipKey.from_bytes([9u8; 16]), Limits { entries: 6, small_bytes: 90 })
+        let f = tagged_plan()
+        let rng = std.rand.seeded(seed)
+        let pieces = ["/", "..", "%2e%2e", "%2f", "index.html", ".br", ".etag", "app", "a.Bk3d.js", "secret", "-evil/x", "%00", ".", "blog/hello", "%ff", "\\"]
+        let ranges = ["bytes=0-3", "bytes=-4", "bytes=9-", "bytes=0-1,2-3", "bytes=99999999999999999999-", "x"]
+        for step in 0u64..400 {
+            let target = "/"
+            for _ in 0..rng.below(6) { target.push(pieces[rng.below(pieces.len())]) }
+            let x = asked(root, "GET", "/", [("range", ranges[rng.below(ranges.len())].clone()), ("accept-encoding", "br")])
+            let clean = try { x.req.set_line("GET", target, .Http11)?; true } catch { msg.BadPath { .. } => false }
+            if !clean { continue }
+            if rng.below(2) == 0 { x.req.push_field("range", ranges[rng.below(ranges.len())]) }
+            let a = answer(mut c, f, x, step * 300000000)
+            assert !a.text().contains("SECRET")
+            assert a.status == 200 || a.status == 206 || a.status == 404 || a.status == 416
+            if a.status == 206 { assert a.body.len() > 0 && a.field("content-range") != "-" }
+            assert c.slots.len() <= 6 && lent(c) == 0
+        }
+        c.clear()
+    }
+}
