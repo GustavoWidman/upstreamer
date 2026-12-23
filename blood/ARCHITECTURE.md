@@ -98,6 +98,21 @@ config.Document.locate(doc, pointer: str) -> Option<(line, column)>             
 config.Document.place(doc, pointer: str) -> Place { site, step }                the names in a diagnostic
 ```
 
+### plan
+
+```
+plan.load(path: str, generation: u64) -> Loaded { plan, warnings } needs { plan.Files } fails { plan.Invalid { diagnostics } }
+plan.check(CheckInput { Config { path, expect: Option<ExpectedPorts { tcp, udp }> }, Fragment(path) }) -> CheckReport needs { plan.Files } fails { plan.Invalid }
+plan.CheckReport.summary(r) -> str                      plan.Diagnostic.text(d) -> str
+plan.HostIndex.lookup(x, host: [u8]) -> Option<u16>     plan.ListenerKind.text(k) -> str
+plan.OriginSpec.same(a, b) -> bool / label(o) -> str    plan.TrustPlan.trusts(t, ip) -> bool
+plan.client_field(name: [u8]) -> Option<u8>             plan.underscored(name: [u8]) -> Option<Written>
+PathPatterns.matches(ps, path) / Glob.matches(g, s, fold) / MethodSet.contains(s, m, token) / StatusSet.contains(s, code) -> bool
+
+service plan.Files { fn read(path: str) -> Vec<u8> fails { plan.Unreadable { why } } }      the program reads the disk
+```
+A fragment's path is absolute.
+
 ### route
 
 ```
