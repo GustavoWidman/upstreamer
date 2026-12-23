@@ -1,0 +1,24 @@
+namespace upstreamer.control
+
+fn fx_opens(t: Tls, ticket: [u8]) -> bool {
+    let plain = std.bytes.Bytes.new()
+    t.certs.tls.tickets.open(ticket, mut plain)
+}
+
+test "a ticket outlives one rotation of the keys and not two" {
+    let t = Tls.new([], [7; 32])
+    let ticket = std.bytes.Bytes.new()
+    t.certs.tls.tickets.seal("session", [1; 12], mut ticket)
+    assert fx_opens(t, ticket)
+    let due = t.rotate_at
+    t.rotate()
+    assert fx_opens(t, ticket) && t.rotate_at >= due
+    t.rotate()
+    assert !fx_opens(t, ticket)
+    Tls.release(move t)
+}
+
+test "names are listed in quotes" {
+    assert listed([]) == "[]"
+    assert listed(["a.example", "*.b.example"]) == "[\"a.example\", \"*.b.example\"]"
+}
