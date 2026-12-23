@@ -1,0 +1,107 @@
+namespace huffman
+
+priv fn unhex(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let half: Option<u8> = .None
+    let text: [u8] = s
+    for c in text {
+        if c == ' ' { continue }
+        let digit = if c >= 'a' { c - 'a' + 10 } else { c - '0' }
+        if half is .Some(high) {
+            out.push_byte(high * 16 + digit)
+            half = .None
+        } else {
+            half = .Some(digit)
+        }
+    }
+    out
+}
+
+/// The decoded text, or `.None` for a bad code.
+priv fn decoded(coded: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    decode(coded, mut out) catch { _ => return .None }
+    .Some(out.into_vec())
+}
+
+priv fn decodes_to(coded: [u8], plain: [u8]) -> bool {
+    if decoded(coded) is .Some(got) { std.bytes.eq(got, plain) } else { false }
+}
+
+test "RFC 7541 C.4 and C.6 examples decode and encode" {
+    let examples: Vec<(str, str)> = [
+        ("f1e3 c2e5 f23a 6ba0 ab90 f4ff", "www.example.com"),
+        ("a8eb 1064 9cbf", "no-cache"),
+        ("25a8 49e9 5ba9 7d7f", "custom-key"),
+        ("25a8 49e9 5bb8 e8b4 bf", "custom-value"),
+        ("6402", "302"),
+        ("aec3 771a 4b", "private"),
+        ("d07a be94 1054 d444 a820 0595 040b 8166 e082 a62d 1bff", "Mon, 21 Oct 2013 20:13:21 GMT"),
+        ("9d29 ad17 1863 c78f 0b97 c8e9 ae82 ae43 d3", "https://www.example.com"),
+        ("640e ff", "307"),
+        ("9bd9 ab", "gzip"),
+        ("94e7 821d d7f2 e6c7 b335 dfdf cd5b 3960 d5af 2708 7f36 72c1 ab27 0fb5 291f 9587 3160 65c0 03ed 4ee5 b106 3d50 07",
+            "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1"),
+    ]
+    for e in examples {
+        let coded = unhex(e.0)
+        assert decodes_to(coded, e.1)
+        let out = std.bytes.Bytes.new()
+        encode(e.1, mut out)
+        assert std.bytes.eq(out, coded)
+        assert coded_len(e.1) == coded.len()
+    }
+}
+
+test "every byte survives a round trip" {
+    let all = std.bytes.Bytes.new()
+    for i in 0..256u64 { all.push_byte(i.to_u8()) }
+    let coded = std.bytes.Bytes.new()
+    encode(all, mut coded)
+    assert decodes_to(coded, all)
+    for i in 0..256u64 {
+        coded.clear()
+        encode(all.view_range(i, i + 1), mut coded)
+        assert decodes_to(coded, all.view_range(i, i + 1))
+        assert coded.len() == coded_len(all.view_range(i, i + 1))
+    }
+    assert decodes_to(b"", b"")
+}
+
+test "padding must be short and all ones" {
+    // 'a' is 00011 (5 bits).
+    assert decodes_to(unhex("1f"), b"a")
+    assert decoded(unhex("18")) is .None
+    assert decoded(unhex("1fff")) is .None
+    assert decoded(unhex("ff")) is .None
+}
+
+test "EOS inside a string is an error" {
+    assert decoded(unhex("ffffffff")) is .None
+    assert decoded(unhex("1fffffffff")) is .None
+}
+
+test "arbitrary input never traps, and what decodes encodes back" {
+    let state: u64 = 0x9e3779b97f4a7c15
+    let input = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    let again = std.bytes.Bytes.new()
+    for round in 0..20000u64 {
+        input.clear()
+        for _i in 0..(round % 12) {
+            state = state ^ (state << 13)
+            state = state ^ (state >> 7)
+            state = state ^ (state << 17)
+            input.push_byte((state >> 32 & 255).to_u8())
+        }
+        out.clear()
+        let ok = true
+        decode(input, mut out) catch { _ => { ok = false } }
+        assert out.len() <= input.len() * 8 / 5
+        if ok {
+            again.clear()
+            encode(out, mut again)
+            assert std.bytes.eq(again, input)
+        }
+    }
+}

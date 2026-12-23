@@ -1,0 +1,5 @@
+/// The Huffman code that HPACK and QPACK share.
+Package {
+    name: "huffman"
+    caps: []
+}
