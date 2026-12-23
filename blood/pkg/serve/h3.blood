@@ -35,6 +35,12 @@ const H3_SEND_DATAGRAMS: u64 = 40
 const H3_TURN_SEND: u64 = 1 << 20
 /// How long a connection has had no stream before the memory its busiest moment took is let go.
 const H3_TRIM_AFTER: u64 = 1_000_000_000
+/// A connection that has said everything is closed with some of it unacknowledged once its
+/// client is taken to be gone: this many probe timeouts in a row drew no acknowledgement, and
+/// nothing at all arrived from it for `H3_GONE_QUIET`. A client on a path that loses packets
+/// answers one of the probes, and one that pauses is heard again within that time.
+const H3_GONE_PROBES: u64 = 3
+const H3_GONE_QUIET: u64 = 1_000_000_000
 /// Bytes of datagrams from other cores that wait for one core. A sender that outruns the
 /// owner loses datagrams here, as it would in the socket's own buffer.
 const PASS_MAX: u64 = 1 << 20
@@ -555,7 +561,8 @@ fn h3_stream_event(mut k: Core, si: u64, conn: quic.Handle, event: quic.Event) n
 }
 
 /// Closes the connections that have said everything once the client has acknowledged all of
-/// it: a close would drop what QUIC still has to send or repeat.
+/// it: a close would drop what QUIC still has to send or repeat. A client that is gone
+/// acknowledges nothing, and is not waited for once it is taken to be gone.
 fn h3_part(mut k: Core, si: u64) needs { sys.Os } {
     let at: u64 = 0
     while at < k.rt.h3.socks[si].leaving.len() {
@@ -566,7 +573,14 @@ fn h3_part(mut k: Core, si: u64) needs { sys.Os } {
             .Some(c) => {
                 if c.kind is .H3 && c.h3.conn == conn && !c.s.dead {
                     gone = false
-                    if k.rt.h3.socks[si].q[0].is_delivered(conn) {
+                    let over = k.rt.h3.socks[si].q[0].is_delivered(conn)
+                    if !over && k.rt.h3.socks[si].q[0].unanswered(conn) >= H3_GONE_PROBES {
+                        // The connection's own timer looks again when the client has been
+                        // quiet for long enough.
+                        let quiet = k.rt.h3.socks[si].q[0].heard(conn) + H3_GONE_QUIET
+                        if k.rt.now_ns >= quiet { over = true } else if c.deadline == 0 || quiet < c.deadline { c.deadline = quiet }
+                    }
+                    if over {
                         k.rt.h3.socks[si].q[0].close(conn, h3.Code.NoError.value(), "")
                         h3_gone(mut k, mut c)
                         gone = true

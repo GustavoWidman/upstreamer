@@ -130,6 +130,7 @@ fn Conn.packets(mut c: Conn, mut env: Env, mut plain: std.bytes.Bytes, now: u64,
         if !seen.keep { continue }
         c.spaces[space].received(pn, now, seen.eliciting, ecn, MAX_ACK_DELAY, space != SPACE_APP)
         c.restart_idle(now)
+        c.heard = now
         if !same && seen.non_probing && pn == c.spaces[space].largest_recvd {
             c.migrate(mut env, now, from, to)
             c.path.received = d.len()

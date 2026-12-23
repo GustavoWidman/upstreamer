@@ -91,6 +91,8 @@ struct Conn {
     idle_timeout: u64,
     /// When a handshake that is not done is given up.
     handshake_deadline: u64,
+    /// When the last packet of the peer arrived.
+    heard: u64,
     idle_deadline: u64,
     /// An ack-eliciting packet was sent since the last packet arrived.
     idle_armed: bool,
@@ -149,7 +151,7 @@ fn Conn.dead() -> Conn {
         rem: Cid.empty(), rem_seq: 0, rem_known: false, retire_prior: 0, retire_q: [],
         peer: Params.default(), has_peer: false, max_ack_delay: MAX_ACK_DELAY,
         have_hs: false, have_app: false, complete: false, confirmed: false, done_pending: false,
-        connected: false, counted: false, rx_any: false, idle_timeout: 0, handshake_deadline: NEVER, idle_deadline: NEVER,
+        connected: false, counted: false, rx_any: false, idle_timeout: 0, handshake_deadline: NEVER, heard: 0, idle_deadline: NEVER,
         idle_armed: false, loss_timer: NEVER, loss_is_pto: false, pto_space: 0, pto_count: 0,
         close_deadline: NEVER, pace_until: NEVER, timer_pos: NO_TIMER, in_sendq: false,
         close_code: 0, close_frame: 0, close_app: false, close_reason: std.bytes.Bytes.new(),
@@ -176,6 +178,7 @@ fn Conn.fresh(mut env: Env, handle: Handle, now: u64, client: bool, remote: Addr
     env.cids.insert(scid, handle.index)
     c.idle_timeout = min_u64(env.cfg.max_idle_timeout_ms, 1u64 << 32) * MS
     c.restart_idle(now)
+    c.heard = now
     let bound = min_u64(env.cfg.handshake_timeout_ms, 1u64 << 32) * MS
     if bound > 0 { c.handshake_deadline = add_capped(now, bound) }
     c

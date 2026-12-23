@@ -91,6 +91,29 @@ test "a handshake that is not done in its time is dropped, however much the clie
     assert t.server.connections() == 1 && !t.closed[1]
 }
 
+test "a client that stopped answering is told apart from one that is heard" {
+    let s = Sim.new(21, Net.clean())
+    assert s.connect()
+    s.run(200 * MS)
+    assert s.server.unanswered(s.sconn) == 0 && s.server.is_delivered(s.sconn)
+    // Nothing arrives either way any more, and the server has something to say.
+    s.net.loss = 1000
+    let at = s.now
+    let .Some(id) = s.server.open_uni(s.sconn) else {
+        assert false
+        return
+    }
+    assert s.server.write(s.sconn, id, b"last words") == 10
+    s.run(2000 * MS)
+    assert s.server.unanswered(s.sconn) >= 3 && s.server.heard(s.sconn) <= at
+    assert !s.server.is_delivered(s.sconn)
+    // The client is back: its first acknowledgement starts the count over.
+    s.net.loss = 0
+    s.run(4000 * MS)
+    assert s.server.unanswered(s.sconn) == 0 && s.server.heard(s.sconn) > at
+    assert s.server.is_delivered(s.sconn)
+}
+
 test "idle connections end after the idle timeout, without a packet" {
     let s = Sim.new(8, Net.clean())
     assert s.connect()

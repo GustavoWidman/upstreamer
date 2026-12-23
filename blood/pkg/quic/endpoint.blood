@@ -476,6 +476,20 @@ pub fn Endpoint.is_delivered(e: Endpoint, conn: Handle) -> bool {
     e.conns[i].streams.is_delivered()
 }
 
+/// How many probe timeouts in a row the client has left without an acknowledgement: zero while
+/// it answers, and for a connection that is not open. A client that is gone lets it grow.
+pub fn Endpoint.unanswered(e: Endpoint, conn: Handle) -> u64 {
+    let .Some(i) = e.find(conn) else { return 0 }
+    e.conns[i].pto_count
+}
+
+/// When the last packet of the client arrived, in the clock of `now_ns`. Zero for a connection
+/// that is not open.
+pub fn Endpoint.heard(e: Endpoint, conn: Handle) -> u64 {
+    let .Some(i) = e.find(conn) else { return 0 }
+    e.conns[i].heard
+}
+
 /// Whether connection attempts are accepted. One that is not is refused with CONNECTION_REFUSED.
 pub fn Endpoint.set_accepting(mut e: Endpoint, accepting: bool) {
     e.accepting = accepting

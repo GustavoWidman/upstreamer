@@ -354,8 +354,11 @@ same loop, and `Endpoint.transmit` follows when all connections had their turn. 
 
 Once `is_over` holds without `has_failed`, every answer was handed to QUIC, which may still have to
 send or repeat it, and `close` would drop it. The driver looks at `q.is_delivered(conn)` after each
-turn and calls `q.close(conn, h3.Code.NoError.value(), "")` once it holds. A client that is gone ends
-the wait with `Closed`, at the idle timeout at the latest.
+turn and calls `q.close(conn, h3.Code.NoError.value(), "")` once it holds. A client that is gone
+never acknowledges: the driver closes as well once `q.unanswered(conn)` is 3, three probe timeouts
+in a row with no acknowledgement, and `q.heard(conn)` is a second old. A client on a path that loses
+packets answers one probe of three rounds, one that pauses is heard again within the second, and
+both keep the connection until the answer is whole.
 
 ### tls13 and secure
 
@@ -504,6 +507,8 @@ Endpoint.finish(mut e, conn, stream)             Endpoint.reset(mut e, conn, str
 Endpoint.stop(mut e, conn, stream, code: u64)    Endpoint.open_uni(mut e, conn) / open_bidi -> Option<u64>
 Endpoint.close(mut e, conn, code: u64, reason: [u8])         Endpoint.close_all(mut e, code, reason)
 Endpoint.is_delivered(e, conn) -> bool           the peer has acknowledged every stream byte and end written so far
+Endpoint.unanswered(e, conn) -> u64              probe timeouts in a row with no acknowledgement from the peer
+Endpoint.heard(e, conn) -> u64                   when the peer's last packet arrived
 Endpoint.set_accepting(mut e, bool)              Endpoint.connections(e) -> u64, those in a handshake or closing too
 Endpoint.remote(e, conn) -> Option<Addr>         Endpoint.server_name(e, conn, mut out: Bytes) / alpn -> bool
 quic.core_of(secret: [u8; 32], d: [u8]) -> Option<u8>        the core a short-header datagram belongs to
