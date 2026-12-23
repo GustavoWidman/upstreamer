@@ -34,12 +34,22 @@ pub struct Field {
     tag: Known,
     /// A removed field stays in the table and is skipped.
     live: bool,
+    /// The value holds no CR, LF or NUL: a parser that refuses them read it, or the proxy wrote
+    /// it from bytes of its own. A writer checks every other value before it sends it.
+    clean: bool,
 }
 
 /// The fields of a head and the buffer that holds every byte the head refers to.
+///
+/// Edits append to the buffer or clear `live`; nothing is moved, so spans stay valid. Names are
+/// lowercase. Each field is stored as the HTTP/1.1 line it is sent as, `name: value\r\n`, so
+/// fields that follow each other in the buffer are written in one copy.
 pub struct Fields {
     buf: std.bytes.Bytes,
     table: Vec<Field>,
+    /// `Known.bit` of every tag the table has had, live or not: a tag whose bit is clear needs
+    /// no walk of the table.
+    tags: u64,
 }
 
 /// Which bytes go upstream as the request-target.
@@ -71,4 +81,7 @@ pub struct RequestHead {
 pub struct ResponseHead {
     status: u16,
     fields: Fields,
+    /// The answer depends on Accept-Encoding. Vary names it after the config's header edits, so
+    /// none of them can drop it.
+    vary_accept_encoding: bool = false,
 }
