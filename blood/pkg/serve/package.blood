@@ -1,6 +1,7 @@
 /// The core: one thread's event loop, connection drivers, pipeline and proxying.
 Package {
     name: "serve"
+    test_caps: [.Env, .Fs]
     ffi: Ffi {}
     deps: [
         Dep { name: "secure", caps: [.Fs] }

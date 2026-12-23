@@ -1,0 +1,232 @@
+namespace serve
+
+fn on() -> plan.ListenerKey {
+    plan.ListenerKey { addr: std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.UNSPECIFIED), 80), kind: .Http }
+}
+
+fn observed_plan(logs: [str], metrics: bool) -> plan.Plan {
+    let site = plan.SitePlan {
+        name: "s", headers: [], routes: plan.Block { kind: .First, steps: [] }, errors: [], alt_svc: [], hsts: .None,
+        observe: .Some(plan.Observe { log: if logs.len() > 0 { .Some(0) } else { .None }, metrics }),
+    }
+    plan.Plan {
+        generation: 1, workers: .None, listeners: [], sites: [move site], user_sites: 1,
+        origins: [plan.OriginSpec { host: h.clone(), port: 80, addr: .None, tls: .None, idle: 0, probe: .None } for h in ["a", "b"]],
+        pools: [], limits: [], routes: [plan.RouteLabel { site: "s", route: "r" }], metrics, trust: .None,
+        regexes: [], groups: [], var_names: [], certs: [], access_logs: [l.clone() for l in logs], server: plan.ServerParams {},
+    }
+}
+
+/// A core's runtime, a generation with accounting and a job, without a socket.
+linear struct ObsBench { r: Rt, g: Gen, hub: observe.Hub }
+
+fn ObsBench.new(logs: [str], metrics: bool) -> ObsBench needs { sys.Os } fails { std.os.Errno } {
+    let r = Rt.new(0, 1, sys.Poller.open()?)
+    let hub = observe.Hub.new("1", 0)
+    let failures: Vec<observe.OpenFailure> = []
+    let p = observed_plan(logs, metrics)
+    let log_files = observe.Files.open(p.access_logs, mut failures)
+    let l = observe.Local.new(hub, log_files, p)
+    observe.Files.release(move log_files)
+    let none = upstream.Upstreams.empty()
+    let origins = upstream.Upstreams.next(none, p.origins, p.pools)
+    upstream.Upstreams.release(move none)
+    let table = r.pools.adopt(move origins, p.origins, 1, mut r.closing)
+    let locals: Vec<observe.Local> = Vec.new_linear()
+    locals.push_linear(move l)
+    ObsBench { r: move r, g: Gen { plan: move p, limits: limit.Tables.empty(), table: move table, obs: GenObs { locals: move locals }, tls: GenTls.none() }, hub: move hub }
+}
+
+fn ObsBench.end(move b: ObsBench) needs { sys.Os } {
+    let ObsBench { r, g, hub } = move b
+    r.release_gen(move g)
+    r.end()
+    observe.Hub.release(move hub)
+}
+
+fn ObsBench.scrape(mut b: ObsBench) -> str needs { sys.Os } {
+    let j = blank_job()
+    let status = answer_metrics(mut b.r, mut b.g, mut j)
+    if status != 0 { return "status $status" }
+    match j.source { .Text(s) => std.text.from_utf8_lossy(s.get(j.x.arena)), _ => "no body" }
+}
+
+fn blank_job() -> Job {
+    Job.new(exchange.ConnInfo {
+        remote: std.sys.SocketAddr.from_ip(.V4(std.sys.Ipv4Addr.UNSPECIFIED), 40000), local_port: 80, scheme: .Http, proto: .H1, listener: on(),
+    })
+}
+
+/// Makes a used job hold a new request, as a driver does.
+fn begin_job(mut j: Job, target: str, agent: str) {
+    let conn = j.x.conn
+    j.x.begin(conn, 0)
+    j.obs = JobObs.new()
+    j.head_sent = false
+    j.sent = 0
+    j.x.req.set_line("GET", target, .Http11) ?? ()
+    j.x.req.set_host("h")
+    j.x.req.push_field("user-agent", agent)
+    j.x.site = .Some(0)
+}
+
+fn answered(mut j: Job, status: u16, sent: u64) {
+    j.resp.clear(status)
+    j.head_sent = true
+    j.sent = sent
+}
+
+fn sampled(text: str, line: str) -> bool { text.contains("\n$line\n") }
+
+test "a request that moves to another origin counts once, for the last one" {
+    provide { sys.Os } {
+        let b = ObsBench.new([], true)?
+        let j = blank_job()
+        begin_job(mut j, "/", "x")
+        obs_start(mut b.g, mut j)
+        obs_upstream_started(mut j)
+        j.x.origin = .Some(0)
+        obs_attempt(mut b.g, mut j, 0, true)
+        assert sampled(b.scrape(), "upstreamer_upstream_in_flight{origin=\"a:80\"} 1")
+        obs_failed(mut b.g, mut j, .Dial, true)
+        j.x.origin = .Some(1)
+        obs_attempt(mut b.g, mut j, 1, true)
+        obs_answered(mut b.g, mut j, 200, false)
+        let during = b.scrape()
+        assert sampled(during, "upstreamer_upstream_in_flight{origin=\"a:80\"} 0")
+        assert sampled(during, "upstreamer_upstream_in_flight{origin=\"b:80\"} 1")
+        answered(mut j, 200, 2)
+        obs_finish(mut b.r, mut b.g, mut j)
+        // A second end changes nothing.
+        obs_finish(mut b.r, mut b.g, mut j)
+        let after = b.scrape()
+        assert sampled(after, "upstreamer_upstream_in_flight{origin=\"b:80\"} 0")
+        assert sampled(after, "upstreamer_upstream_retries_total{origin=\"a:80\"} 1")
+        assert sampled(after, "upstreamer_upstream_responses_total{origin=\"b:80\",code=\"2xx\"} 1")
+        assert sampled(after, "upstreamer_requests_total{site=\"s\",route=\"r\",code=\"2xx\"} 1")
+        assert !after.contains("upstreamer_upstream_failures_total{origin=\"a:80\",cause=\"connect\"} 1")
+        b.end()
+    }
+}
+
+test "a retry that finds no origin is a failure to connect of the one before" {
+    provide { sys.Os } {
+        let b = ObsBench.new([], true)?
+        let j = blank_job()
+        begin_job(mut j, "/", "x")
+        obs_start(mut b.g, mut j)
+        obs_upstream_started(mut j)
+        j.x.origin = .Some(0)
+        obs_attempt(mut b.g, mut j, 0, true)
+        obs_answered(mut b.g, mut j, 503, true)
+        obs_no_origin(mut j)
+        answered(mut j, 503, 0)
+        obs_finish(mut b.r, mut b.g, mut j)
+        let text = b.scrape()
+        assert sampled(text, "upstreamer_upstream_failures_total{origin=\"a:80\",cause=\"connect\"} 1")
+        assert !text.contains("upstreamer_upstream_responses_total{origin=\"a:80\",code=\"5xx\"} 1")
+        assert sampled(text, "upstreamer_upstream_in_flight{origin=\"a:80\"} 0")
+        b.end()
+    }
+}
+
+test "each way an attempt fails has its cause" {
+    let named: [(upstream.Failure, observe.Cause)] = [
+        (.Dial, .Connect), (.DialTimeout, .Timeout), (.HeaderTimeout, .Timeout), (.Tls, .Tls),
+        (.Reset, .Reset), (.BadResponse, .Reset), (.ClientGone, .Reset),
+    ]
+    for i in 0..named.len() { assert cause(named[i].0) == named[i].1 }
+}
+
+test "lines hold their own request, and a request without a head has none" {
+    provide { sys.Os, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("access.log")?
+        let b = ObsBench.new([path.clone()], false)?
+        let j = blank_job()
+        begin_job(mut j, "/first", "earlier \"agent\"")
+        obs_start(mut b.g, mut j)
+        answered(mut j, 200, 5)
+        obs_finish(mut b.r, mut b.g, mut j)
+        // The same job for a head that never came whole: no site, so nothing started.
+        begin_job(mut j, "/second", "x")
+        j.x.site = .None
+        obs_start(mut b.g, mut j)
+        obs_finish(mut b.r, mut b.g, mut j)
+        // A client that left while its request was forwarded, and one whose body was broken.
+        begin_job(mut j, "/gone", "x")
+        obs_start(mut b.g, mut j)
+        obs_finish(mut b.r, mut b.g, mut j)
+        begin_job(mut j, "/broken", "x")
+        obs_start(mut b.g, mut j)
+        j.obs.unanswered = 400
+        obs_finish(mut b.r, mut b.g, mut j)
+        b.g.obs.supersede()
+        let text = std.sys.Fs.read_text(path)?
+        let lines = std.text.split(text, "\n")
+        assert lines.len() == 4 && lines[3] == ""
+        assert lines[0].contains("\"target\":\"/first\"") && lines[0].contains("\"user_agent\":\"earlier \\\"agent\\\"\"")
+        assert lines[0].contains("\"status\":200,\"bytes\":5,")
+        assert lines[1].contains("\"target\":\"/gone\"") && lines[1].contains("\"status\":502,\"bytes\":0,")
+        assert lines[2].contains("\"target\":\"/broken\"") && lines[2].contains("\"status\":400,")
+        assert !lines[1].contains("earlier") && !text.contains("/second")
+        b.end()
+    }
+}
+
+test "a scrape counts the connections of its own turn" {
+    provide { sys.Os } {
+        let b = ObsBench.new([], true)?
+        for _ in 0..3 { obs_accepted(mut b.r, b.g, on()) }
+        obs_handshake(mut b.r, on(), true)
+        obs_handshake(mut b.r, on(), false)
+        b.r.closed.push(on())
+        let text = b.scrape()
+        assert sampled(text, "upstreamer_connections_total{listener=\"0.0.0.0:80/tcp\"} 3")
+        assert sampled(text, "upstreamer_connections_open{listener=\"0.0.0.0:80/tcp\"} 2")
+        assert b.r.obs.conns.len() == 0 && b.r.closed.len() == 0
+        b.end()
+    }
+}
+
+test "the time of day follows the wall clock, whatever it says" {
+    let o = ObsRt.new()
+    o.set_clock(1_700_000_000_123_000_000, 5_000_000_000)
+    assert o.unix_ms(6_000_000_000) == 1_700_000_001_123
+    // A clock set to before the machine started.
+    o.set_clock(0, 5_000_000_000)
+    assert o.unix_ms(5_002_000_000) == 2
+}
+
+test "recording a request allocates nothing once warm" {
+    provide { sys.Os, std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = dir.join("access.log")?
+        let b = ObsBench.new([path], true)?
+        let j = blank_job()
+        let used: u64 = 0
+        for n in 0..3000u64 {
+            begin_job(mut j, "/some/path?with=query", "agent \"x\"")
+            let before = std.perf.heap_allocs()
+            obs_accepted(mut b.r, b.g, on())
+            obs_start(mut b.g, mut j)
+            obs_upstream_started(mut j)
+            j.x.origin = .Some(0)
+            obs_attempt(mut b.g, mut j, 0, true)
+            obs_failed(mut b.g, mut j, .Reset, true)
+            j.x.origin = .Some(1)
+            obs_attempt(mut b.g, mut j, 1, true)
+            obs_answered(mut b.g, mut j, 200, false)
+            j.head_sent = true
+            obs_finish(mut b.r, mut b.g, mut j)
+            b.r.closed.push(on())
+            b.g.obs.connections(mut b.r.obs.conns, mut b.r.closed)
+            if n % 100 == 99 { b.g.obs.tick(0, n) }
+            if n >= 1000 { used += std.perf.heap_allocs() - before }
+        }
+        assert used == 0
+        b.end()
+    }
+}
