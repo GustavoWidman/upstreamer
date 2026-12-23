@@ -1,0 +1,262 @@
+namespace upstreamer.examples
+
+// Written by embed.py from the files in ../../examples. Do not edit.
+
+pub struct Example { name: str, about: str, text: str }
+
+/// The configs `upstreamer example` prints. The first is the default.
+pub fn all() -> Vec<Example> {
+    [
+        Example { name: "minimal", about: "one origin on port 8080", text: "# upstreamer.toml: the smallest useful config.
+#
+#   upstreamer check --config upstreamer.toml   # validates; names the line of any mistake
+#   upstreamer run   --config upstreamer.toml   # serves; `kill -HUP` reloads without dropping connections
+#
+# The file is the same schema the NixOS module writes as JSON. Every key is documented in
+# docs/config.md; a misspelt key is an error, never ignored.
+
+version = 1
+
+# Without this, plain HTTP sites listen on port 80 and TLS sites on 443.
+listen.http = [\"0.0.0.0:8080\"]
+
+[[sites]]
+name = \"app\"
+hosts = [\"*\"]              # any host name; or [\"app.example.com\", \"*.example.com\"]
+routes = [
+  # Steps run top to bottom. This one answers every request by proxying it.
+  { proxy = \"http://127.0.0.1:3000\" },
+]
+
+# Next steps, when you need them:
+#
+#   tls = { acme = { email = \"ops@example.com\" } }
+#       serve HTTPS (and HTTP/3) with a certificate this process gets from Let's Encrypt
+#       (see acme.toml); or tls = { cert = \"...\", key = \"...\" } for certificate files.
+#       Plain HTTP is redirected to HTTPS, and HTTPS responses carry HSTS (tls.hsts).
+#   { when.path = \"/assets/*\", files.root = \"/srv/app\" }
+#       serve files for part of the site, before the proxy step.
+#   proxy = { to = [\"http://10.0.0.1:3000\", \"http://10.0.0.2:3000\"] }
+#       load balance across several origins (see load-balanced.toml).
+" },
+        Example { name: "acme", about: "HTTPS with certificates issued by upstreamer itself", text: "# HTTPS with certificates issued and renewed by upstreamer itself (ACME, RFC 8555), no other
+# tool needed. The CA is Let's Encrypt unless `directory` names another.
+#
+# - Both names must resolve to this host, and port 80 must be reachable from the internet: the
+#   CA proves control of each name by fetching a token over HTTP (`http-01`, the default).
+#   Plain HTTP requests are redirected to HTTPS as usual; the token path is answered first.
+# - `challenge = \"tls-alpn-01\"` proves control over port 443 instead, for hosts that cannot
+#   open port 80.
+# - Until a certificate is issued, clients get a self-signed one for the name; the real one
+#   replaces it without a reload and is renewed before it expires.
+# - Wildcard names and IP addresses cannot be issued this way; `upstreamer check` rejects them.
+# - HTTPS responses carry `Strict-Transport-Security: max-age=31536000`, so a browser that has
+#   been here once never tries plain HTTP for these names again, on any port. `tls.hsts`
+#   tunes it (below) or turns it off (`false`).
+# - The account key and the issued certificates live in `stateDirectory`, which the process
+#   must be able to write.
+
+version = 1
+
+acme.stateDirectory = \"/var/lib/upstreamer\"
+
+[[sites]]
+name = \"app\"
+hosts = [\"app.example.com\", \"www.example.com\"]
+tls.acme.email = \"ops@example.com\"
+# To try it against Let's Encrypt's staging CA (certificates no browser trusts, generous
+# limits) before going live:
+# tls.acme.directory = \"https://acme-staging-v02.api.letsencrypt.org/directory\"
+# Two years, covering every name under these too:
+# tls.hsts = { maxAge = 63072000, includeSubDomains = true }
+routes = [
+  { proxy = \"http://127.0.0.1:3000\" },
+]
+" },
+        Example { name: "load-balanced", about: "balancing, retries and health checks over several origins", text: "# A load-balanced shop with passive and active health checks, sticky carts, and a
+# maintenance answer when every origin is down.
+
+version = 1
+
+[[sites]]
+name = \"shop\"
+hosts = [\"shop.example.com\", \"www.shop.example.com\"]
+tls = { cert = \"/etc/ssl/shop/fullchain.pem\", key = \"/etc/ssl/shop/key.pem\" }
+headers = { Server = false }          # `false` removes a header (TOML has no null)
+
+# The cart service keeps sessions in memory: the same session cookie always reaches the same
+# origin while it is healthy (Maglev consistent hashing; adding or removing an origin moves
+# only that origin's share of sessions). Requests without the cookie are spread round robin.
+[[sites.routes]]
+name = \"cart\"
+when.path = \"/cart/*\"
+proxy.to = [\"http://10.0.1.11:8080\", \"http://10.0.1.12:8080\"]
+proxy.balance.hash = \"{cookie.cart_session}\"
+proxy.health.active = { path = \"/healthz\", interval = \"5s\" }
+
+# Everything else: the origin with the fewest requests in flight on this worker wins. The
+# third origin has twice the capacity, so it takes twice the share.
+[[sites.routes]]
+name = \"web\"
+[sites.routes.proxy]
+to = [
+  \"http://10.0.1.21:8080\",
+  \"http://10.0.1.22:8080\",
+  { url = \"http://10.0.1.23:8080\", weight = 2 },
+]
+balance = \"leastRequests\"
+retries = 2                     # idempotent requests move to another origin on a failed connect
+failStatuses = [502, 503]       # an origin answering these counts as failed, and is retried
+health.passive = { maxFails = 3, cooldown = \"15s\" }
+health.active = { path = \"/healthz\", interval = \"5s\", timeout = \"1s\", expect = [200], healthyAfter = 2, unhealthyAfter = 3 }
+
+# No origin left (all failing their probes): 503 with Retry-After, answered here.
+[[sites.errors]]
+status = [502, 503, 504]
+routes = [
+  { headers = { Cache-Control = \"no-store\" } },
+  { respond = { body = \"The shop is being updated. Try again in a minute.\\n\" } },
+]
+" },
+        Example { name: "rate-limited-api", about: "a rate limit that answers 429 with Retry-After", text: "# A rate-limited API. `limit` is a route step: it holds for the requests its `when` matches,
+# takes one token from the bucket of the request's key, and answers 429 (with Retry-After)
+# through the site's error routes when the bucket is empty. Limits are exact across every
+# worker: a client gets its rate however many connections it opens.
+
+version = 1
+
+[[sites]]
+name = \"api\"
+hosts = [\"api.example.com\"]
+tls = { cert = \"/etc/ssl/api/fullchain.pem\", key = \"/etc/ssl/api/key.pem\" }
+
+# Logins: 5 per minute per client network (an IPv4 address, or an IPv6 /64), at most 5 at once.
+[[sites.routes]]
+name = \"login\"
+when = { path = \"/v1/login\", method = \"POST\" }
+limit = { rate = \"5/m\", burst = 5 }
+
+# Behind Cloudflare the connection comes from Cloudflare, so the key here is the client address
+# Cloudflare forwards (`trustedProxies` in cloudflare.toml makes the default key right without
+# naming the header). Any template works as a key: \"{header.X-Api-Key}\", \"{cookie.sid}\", or a
+# constant like \"all\" for one bucket shared by every client.
+[[sites.routes]]
+name = \"api\"
+limit = { rate = \"50/s\", burst = 100, key = \"{header.CF-Connecting-IP}\", keys = 200000 }
+
+[[sites.routes]]
+proxy = \"http://127.0.0.1:9000\"
+
+[[sites.errors]]
+status = [429]
+routes = [
+  { headers = { Content-Type = \"application/json\" } },
+  # `{{` and `}}` are literal braces in a template.
+  { respond = { body = '{{\"error\":\"rate_limited\",\"retry_after\":{err.retry_after}}}' } },
+]
+" },
+        Example { name: "metrics", about: "a Prometheus endpoint on a loopback listener", text: "# Prometheus metrics. `metrics` is a route step that answers with the exposition text, so the
+# endpoint is an ordinary site: here on its own loopback listener. Collection runs only while
+# some site has a `metrics` step; without one, no request pays for it.
+
+version = 1
+
+[[sites]]
+name = \"metrics\"
+hosts = [\"*\"]
+listen = [\"127.0.0.1:9100\", \"[::1]:9100\"]
+routes = [
+  { when.path = \"/metrics\", metrics = {} },
+]
+
+# Request series are labelled by site, by the nearest enclosing named step (\"route\"), and by
+# status class. Unnamed steps share route=\"\". Name the steps you want to see apart:
+[[sites]]
+name = \"blog\"
+hosts = [\"blog.example.com\"]
+tls = { cert = \"/etc/ssl/blog/fullchain.pem\", key = \"/etc/ssl/blog/key.pem\" }
+routes = [
+  { name = \"api\",    when.path = \"/api/*\", proxy = \"http://127.0.0.1:4000\" },
+  { name = \"static\", files.root = \"/srv/blog\" },
+]
+
+# Serving metrics on a public listener instead, behind a bearer token:
+#
+# [[sites]]
+# name = \"status\"
+# hosts = [\"status.example.com\"]
+# tls = { cert = \"...\", key = \"...\" }
+# routes = [
+#   { when = { path = \"/metrics\", header.Authorization = \"Bearer s3cr3t\" }, metrics = {} },
+#   { error = 404 },
+# ]
+#
+# `upstreamer check` warns when a `metrics` step without a `when` is reachable on a
+# non-loopback address.
+" },
+        Example { name: "cloudflare", about: "the client address behind Cloudflare or another proxy", text: "# A host behind Cloudflare (or another proxy that reports the client's address in a header).
+#
+# The TCP peer is then a Cloudflare edge address, so `{remote_host}`, the access log, rate-limit
+# keys and hash balancing would all see Cloudflare. `trustedProxies` says which peers may
+# report a client address and in which header. For a request from a trusted peer, the address
+# in the header replaces the peer's as the client's: it is what `{remote_host}` expands to, what
+# the access log and metrics record, and what `limit` and `balance.hash` keys see.
+# Requests from any other peer keep their own address; their header is ignored. The peer
+# stays available as `{peer_host}`.
+
+version = 1
+
+# `cloudflare` stands for Cloudflare's published address ranges. Any CIDR can be listed beside
+# it, for a load balancer of your own.
+trustedProxies = { from = [\"cloudflare\", \"10.0.0.0/8\"], header = \"CF-Connecting-IP\" }
+
+[[sites]]
+name = \"app\"
+hosts = [\"app.example.com\"]
+tls = { cert = \"/etc/ssl/app/fullchain.pem\", key = \"/etc/ssl/app/key.pem\" }
+routes = [
+  # The default key is the client's network (`{remote_net}`): now the visitor's, not Cloudflare's.
+  { name = \"api\", when.path = \"/api/*\", limit = { rate = \"20/s\", burst = 40 } },
+  { proxy = \"http://127.0.0.1:3000\" },
+]
+" },
+        Example { name: "kubernetes", about: "origins discovered from Kubernetes EndpointSlices", text: "# Origins discovered from Kubernetes. Needs a build with `--features kubernetes`
+# (the flake's `packages.<system>.kubernetes`); a build without it fails `check` with:
+#   /sites/0/routes/0/proxy/to/kubernetes: this upstreamer is built without Kubernetes support
+#
+# Credentials: the pod's service account when this runs in a cluster, else the kubeconfig named
+# by $$KUBECONFIG (a bearer token or a client certificate; exec and OIDC plugins are not supported).
+# RBAC: see docs/kubernetes-rbac.yaml (get/list/watch on endpointslices in each namespace).
+#
+# Members are the ready endpoints of the Service's EndpointSlices, by pod IP, so requests go to
+# pods directly (no kube-proxy hop) and connections to a pod are pooled per worker. When the API
+# server is unreachable the last known endpoints keep serving; health checks still eject dead
+# pods. Before the first successful list a discovered pool has no member and answers 503.
+
+version = 1
+
+[[sites]]
+name = \"web\"
+hosts = [\"app.example.com\"]
+tls = { cert = \"/etc/ssl/app/fullchain.pem\", key = \"/etc/ssl/app/key.pem\" }
+
+[[sites.routes]]
+name = \"web\"
+proxy.to.kubernetes = { namespace = \"shop\", service = \"web\", port = \"http\" }
+proxy.balance = \"p2c\"
+proxy.health.active = { path = \"/readyz\", interval = \"5s\" }
+
+# Every Service labelled upstreamer.example/pool=api in namespace \"shop\", merged into one pool,
+# over TLS to the pods with the name their certificates carry.
+[[sites.routes]]
+name = \"api\"
+when.path = \"/api/*\"
+[sites.routes.proxy.to.kubernetes]
+namespace = \"shop\"
+selector = \"upstreamer.example/pool=api\"
+port = 8443
+scheme = \"https\"
+serverName = \"api.shop.svc\"
+" },
+    ]
+}

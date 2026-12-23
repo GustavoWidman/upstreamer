@@ -1,0 +1,68 @@
+namespace upstreamer.reload
+
+test "each message has its documented wire form" {
+    assert greeting() == "{\"versions\":[1]}\n"
+    assert request(1) == "{\"version\":1,\"request\":\"reload\"}\n"
+    assert answer(.Done("serving generation 7")) == "{\"result\":\"done\",\"status\":\"serving generation 7\"}\n"
+    assert answer(.Kept("first\nsecond")) == "{\"result\":\"failed\",\"reason\":\"first\\nsecond\"}\n"
+    assert refusal("unknown request \"stop\"") == "{\"result\":\"refused\",\"reason\":\"unknown request \\\"stop\\\"\"}\n"
+}
+
+test "a request is admitted in a version this build speaks and for a reload only" {
+    assert refused(b"{\"version\":1,\"request\":\"reload\"}") is .None
+    assert refused(b"{\"version\":1,\"request\":\"reload\",\"later\":{\"x\":1}}") is .None
+    assert refused(b"{\"version\":2,\"request\":\"reload\"}") == .Some("version 2 is not one this process speaks (1)")
+    assert refused(b"{\"version\":1,\"request\":\"stop\"}") == .Some("unknown request \"stop\"")
+    for bad in ["reload", "{\"request\":\"reload\"}", "", "[1]", "{\"version\":-1,\"request\":\"reload\"}"] {
+        let why = refused(std.bytes.of_str(bad)) ?? "admitted"
+        assert why.starts_with("not a request: ")
+    }
+}
+
+priv fn chosen(text: str) -> Result<u32, Error> {
+    try { .Ok(choose(std.bytes.of_str(text))?) } catch { e => .Err(e) }
+}
+
+test "a client asks in the highest version both ends speak" {
+    assert chosen("{\"versions\":[1]}") is .Ok(1)
+    assert chosen("{\"versions\":[3,1,2]}\n") is .Ok(1)
+    assert chosen("{\"versions\":[1,2],\"later\":true}") is .Ok(1)
+    let .Err(e) = chosen("{\"versions\":[2,3]}") else { assert false; return }
+    assert e == Error.Incompatible { ours: [1], theirs: [2, 3] }
+    assert e.message() == "the running process speaks reload protocol version 2, 3, this program 1"
+    for bad in ["HTTP/1.1 400 Bad Request", "{\"version\":1}", "", "{\"versions\":[-1]}"] {
+        let .Err(.Unreachable(why)) = chosen(bad) else { assert false; return }
+        assert why.starts_with("not a reload socket's greeting: ")
+    }
+}
+
+priv fn made_of(line: str) -> Result<str, Error> {
+    try { .Ok(outcome(std.bytes.of_str(line))?) } catch { e => .Err(e) }
+}
+
+test "an answer comes back as the outcome it was made from" {
+    let .Ok(status) = made_of(answer(.Done("serving generation 2"))) else { assert false; return }
+    assert status == "serving generation 2"
+    let .Err(e) = made_of(answer(.Kept("still serving generation 1: broken"))) else { assert false; return }
+    assert e.message() == "reload failed, still serving generation 1: broken"
+    let .Err(e) = made_of(refusal("unknown request \"stop\"")) else { assert false; return }
+    assert e == Error.Unreachable("the running process refused the request: unknown request \"stop\"")
+    assert made_of("{}") is .Err(.Unreachable(_))
+    assert made_of("{\"result\":\"done\"}") is .Err(.Unreachable(_))
+}
+
+test "reload exits with what came of the reload" {
+    for managed in [false, true] {
+        let (text, code) = report(Error.Failed("still serving generation 2: broken"), managed)
+        assert code == 1 && text == "reload failed, still serving generation 2: broken"
+        let (text, code) = report(Error.Unreachable("no process listens at /x"), managed)
+        assert code == 3 && text == "no process listens at /x"
+    }
+    let e = Error.Incompatible { ours: [1], theirs: [2] }
+    let (text, code) = report(e, true)
+    assert code == 0
+    assert text == "the running process speaks reload protocol version 2, this program 1; leaving the reload to the service manager's signal, after which only the service's status says whether it failed"
+    let (text, code) = report(e, false)
+    assert code == 3
+    assert text == "the running process speaks reload protocol version 2, this program 1; send it SIGHUP to reload it"
+}

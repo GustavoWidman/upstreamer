@@ -1,0 +1,72 @@
+namespace upstreamer.cli
+
+priv fn misuse(args: [str]) -> str {
+    try { let _ = parse(args)?; "accepted" } catch { Misuse { why } => why }
+}
+
+test "a command line without a command, or with an unknown one, is misuse" {
+    let none: [str; 0] = []
+    assert misuse(none) == "missing command"
+    assert misuse(["serve"]) == "unknown command \"serve\""
+    assert misuse(["serve", "--now"]) == "unknown command \"serve\""
+}
+
+test "help wins wherever it stands" {
+    assert parse(["--help"])? is .Help
+    assert parse(["-h"])? is .Help
+    assert parse(["help"])? is .Help
+    assert parse(["run", "a", "--help"])? is .Help
+    assert parse(["example", "-h"])? is .Help
+}
+
+test "run takes a config, a worker count and a reload socket" {
+    let .Run(r) = parse(["run", "--config", "a.json", "--workers", "4", "--reload-socket", "/r"])? else { assert false; return }
+    assert r.config == "a.json"
+    assert r.workers == .Some(4)
+    assert r.reload_socket == .Some("/r")
+    let .Run(r) = parse(["run", "a.json"])? else { assert false; return }
+    assert r.workers is .None && r.reload_socket is .None
+}
+
+test "run says what is wrong with its arguments" {
+    assert misuse(["run"]) == "run needs a config file"
+    assert misuse(["run", "a", "b"]) == "more than one a config file"
+    assert misuse(["run", "--bogus"]) == "unknown option --bogus"
+    assert misuse(["run", "x", "--reload-socket"]) == "--reload-socket needs a value"
+    for bad in ["0", "", "x", "-1", "65536", "99999999999999999999"] {
+        assert misuse(["run", "--workers", bad.clone(), "x"]) == "--workers: not a positive number: \"$bad\""
+    }
+}
+
+test "check takes a config or a fragment" {
+    let .Check { path, expect } = parse(["check", "a", "--expect-tcp", "80, 443,", "--expect-udp", ""])? else { assert false; return }
+    assert path == "a"
+    let .Some(p) = expect else { assert false; return }
+    assert p.tcp == [80, 443] && p.udp.is_empty()
+    assert parse(["check", "--fragment", "f"])? is .Fragment(_)
+    assert misuse(["check"]) == "check needs a config file or --fragment <file>"
+    assert misuse(["check", "a", "--fragment", "f"]) == "check takes a config or a fragment, not both"
+    assert misuse(["check", "--fragment", "f", "--expect-tcp", "80"]) == "--expect-tcp/--expect-udp apply to a config, not a fragment"
+    assert misuse(["check", "a", "--expect-tcp", "80,http"]) == "not a port: \"http\""
+}
+
+test "example, convert and reload check their arguments" {
+    assert parse(["example"])? is .Example(.None)
+    let .Example(.Some(name)) = parse(["example", "--list"])? else { assert false; return }
+    assert name == "--list"
+    assert misuse(["example", "a", "b"]) == "more than one an example name"
+    assert misuse(["example", "--bogus"]) == "unknown option --bogus"
+    assert misuse(["convert"]) == "convert needs a file"
+    assert misuse(["convert", "a", "b"]) == "more than one a file"
+    assert misuse(["convert", "--to", "yaml", "a"]) == "unknown option --to"
+    assert misuse(["reload"]) == "reload needs --reload-socket <path>"
+    assert misuse(["reload", "/run/x"]) == "unexpected \"/run/x\""
+    assert misuse(["reload", "--reload-socket", "a", "--reload-socket", "b"]) == "more than one a reload socket"
+}
+
+test "quoted text stays on one line" {
+    assert quote("a\"b\\c\nd\te") == "\"a\\\"b\\\\c\\nd\\te\""
+    let raw = std.text.from_utf8_lossy([0x1bu8, 0x00, 0x7f])
+    assert quote(raw) == "\"\\u{1b}\\0\\u{7f}\""
+    assert quote("olá") == "\"olá\""
+}

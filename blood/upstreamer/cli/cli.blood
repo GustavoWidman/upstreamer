@@ -1,0 +1,191 @@
+namespace upstreamer.cli
+
+// The command line as a value. Parsing touches nothing; `upstreamer.main` acts on the command.
+
+pub const USAGE: str = "usage:
+  upstreamer run [--config] <file> [--workers N] [--reload-socket PATH]
+  upstreamer reload --reload-socket PATH
+  upstreamer check [--config] <file> [--expect-tcp PORT,..] [--expect-udp PORT,..]
+  upstreamer check --fragment <file>
+  upstreamer example [NAME | --list]
+  upstreamer convert <file>
+
+A config is JSON, or TOML when its name ends in .toml.
+`reload` asks the process that runs with the same --reload-socket to reload, waits until it
+has, and fails when the reload did.
+`example` prints a commented config to start from; `convert` prints a JSON file as TOML, or
+a TOML file as JSON."
+
+pub struct Run {
+    config: str,
+    workers: Option<u16>,
+    /// Where to listen for `upstreamer reload`. Absent: SIGHUP only.
+    reload_socket: Option<str>,
+}
+
+/// Ports a firewall opens, from `--expect-tcp` and `--expect-udp`.
+pub struct Ports { tcp: Vec<u16>, udp: Vec<u16> }
+
+pub enum Command {
+    Run(Run),
+    Reload(str),
+    Check { path: str, expect: Option<Ports> },
+    Fragment(str),
+    /// Absent: the first example. `--list` lists them.
+    Example(Option<str>),
+    Convert(str),
+    Help,
+}
+
+/// A command line that names no command. `why` goes before the usage text.
+pub struct Misuse { why: str }
+
+/// Reads the arguments after the program's name.
+pub fn parse(args: [str]) -> Command fails { Misuse } {
+    if args.len() == 0 { fail Misuse { why: "missing command" } }
+    let command = args[0].clone()
+    let file: Option<str> = .None
+    let fragment: Option<str> = .None
+    let workers: Option<u16> = .None
+    let reload_socket: Option<str> = .None
+    let expect: Option<Ports> = .None
+    let checks = command == "check"
+    let takes_config = checks || command == "run"
+    let at: u64 = 1
+    while at < args.len() {
+        let arg = args[at].clone()
+        at = at + 1
+        if arg == "-h" || arg == "--help" { return .Help }
+        let option = arg.starts_with("-")
+        if command == "example" || command == "convert" {
+            let listed = command == "example" && arg == "--list"
+            if option && !listed { fail Misuse { why: "unknown option $arg" } }
+            set_once(mut file, arg, if command == "example" { "an example name" } else { "a file" })?
+        } else if takes_config && arg == "--config" {
+            set_once(mut file, value(args, mut at, arg)?, "a config file")?
+        } else if command == "run" && arg == "--workers" {
+            let given = value(args, mut at, arg)?
+            let n = parse_u16(given) ?? 0
+            if n == 0 { fail Misuse { why: "--workers: not a positive number: ${quote(given)}" } }
+            workers = .Some(n)
+        } else if (command == "run" || command == "reload") && arg == "--reload-socket" {
+            set_once(mut reload_socket, value(args, mut at, arg)?, "a reload socket")?
+        } else if command == "reload" {
+            fail Misuse { why: "unexpected ${quote(arg)}" }
+        } else if checks && arg == "--fragment" {
+            set_once(mut fragment, value(args, mut at, arg)?, "a fragment file")?
+        } else if checks && arg == "--expect-tcp" {
+            let tcp = ports(value(args, mut at, arg)?)?
+            let udp: Vec<u16> = if expect is .Some(e) { e.udp.clone() } else { [] }
+            expect = .Some(Ports { tcp, udp })
+        } else if checks && arg == "--expect-udp" {
+            let udp = ports(value(args, mut at, arg)?)?
+            let tcp: Vec<u16> = if expect is .Some(e) { e.tcp.clone() } else { [] }
+            expect = .Some(Ports { tcp, udp })
+        } else if takes_config {
+            if option { fail Misuse { why: "unknown option $arg" } }
+            set_once(mut file, arg, "a config file")?
+        } else {
+            break
+        }
+    }
+    if command == "-h" || command == "--help" || command == "help" { return .Help }
+    if command == "example" { return .Example(move file) }
+    if command == "convert" { return .Convert(needed(move file, "convert needs a file")?) }
+    if command == "run" {
+        let config = needed(move file, "run needs a config file")?
+        return .Run(Run { config, workers, reload_socket })
+    }
+    if command == "reload" {
+        return .Reload(needed(move reload_socket, "reload needs --reload-socket <path>")?)
+    }
+    if !checks { fail Misuse { why: "unknown command ${quote(command)}" } }
+    if fragment is .Some(path) {
+        if file is .Some(_) { fail Misuse { why: "check takes a config or a fragment, not both" } }
+        if expect is .Some(_) {
+            fail Misuse { why: "--expect-tcp/--expect-udp apply to a config, not a fragment" }
+        }
+        return .Fragment(path.clone())
+    }
+    let path = needed(move file, "check needs a config file or --fragment <file>")?
+    .Check { path, expect }
+}
+
+priv fn value(args: [str], mut at: u64, flag: str) -> str fails { Misuse } {
+    if at >= args.len() { fail Misuse { why: "$flag needs a value" } }
+    let given = args[at].clone()
+    at = at + 1
+    given
+}
+
+priv fn needed(move given: Option<str>, why: str) -> str fails { Misuse } {
+    match move given {
+        .Some(v) => v,
+        .None => fail Misuse { why: why.clone() },
+    }
+}
+
+priv fn set_once(mut slot: Option<str>, given: str, what: str) fails { Misuse } {
+    if slot is .Some(_) { fail Misuse { why: "more than one $what" } }
+    slot = .Some(given.clone())
+}
+
+/// `80,443`. Empty means no ports.
+priv fn ports(list: str) -> Vec<u16> fails { Misuse } {
+    let found: Vec<u16> = []
+    for item in list.split(",") {
+        let port = item.trim()
+        if port.is_empty() { continue }
+        match parse_u16(port) {
+            .Some(n) => found.push(n),
+            .None => fail Misuse { why: "not a port: ${quote(port)}" },
+        }
+    }
+    found
+}
+
+/// Decimal digits after an optional plus sign.
+priv fn parse_u16(text: str) -> Option<u16> {
+    let at: u64 = if text.starts_with("+") { 1 } else { 0 }
+    if at == text.len() { return .None }
+    let n: u32 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u32()
+        if n > 65535 { return .None }
+        at = at + 1
+    }
+    .Some(n.to_u16())
+}
+
+/// `text` in double quotes on one line, its control characters escaped.
+pub fn quote(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 2)
+    out.push_byte('"')
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c == 0 {
+            out.push_str("\\0")
+        } else if c < 0x20 || c == 0x7f {
+            let hex = "0123456789abcdef"
+            out.push_str("\\u{")
+            if c >= 16 { out.push_byte(hex.byte((c / 16).to_u64())) }
+            out.push_byte(hex.byte((c % 16).to_u64()))
+            out.push_str("}")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+    std.text.from_utf8_lossy(out.view_of())
+}

@@ -1,0 +1,196 @@
+namespace upstreamer.reload
+
+// Asking a running process to reload, over a Unix socket, one JSON object per line:
+//
+//     server  {"versions":[1]}                                    once a connection is accepted
+//     client  {"version":1,"request":"reload"}
+//     server  {"result":"done","status":"serving generation 7"}   the reload is done
+//           | {"result":"failed","reason":"..."}                  it was tried; what ran still runs
+//           | {"result":"refused","reason":"..."}                 nothing was tried
+//
+// The two ends are often two versions of this program. The greeting is what every version shares.
+// The client names the highest version both speak, and everything after the greeting belongs to
+// that version. A reader ignores a field it does not know.
+
+/// The protocol versions this build speaks, ascending.
+pub const VERSIONS: [u32; 1] = [1]
+
+/// The longest request line a server reads.
+pub const REQUEST_LIMIT: u64 = 1024
+
+/// What came of a reload: the status of what serves, or why what ran before still runs.
+@derive(Eq)
+pub enum Outcome { Done(str), Kept(str) }
+
+/// Why asking for a reload did not end with the reload done.
+@derive(Eq)
+pub enum Error {
+    /// The running process tried, and serves what it served before.
+    Failed(str),
+    /// The running process speaks none of this build's versions, so it was not asked.
+    Incompatible { ours: Vec<u32>, theirs: Vec<u32> },
+    /// The running process could not be asked, or did not answer.
+    Unreachable(str),
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Failed(reason) => "reload failed, $reason",
+        .Incompatible { ours, theirs } => "the running process speaks reload protocol version ${list(theirs)}, this program ${list(ours)}",
+        .Unreachable(reason) => reason.clone(),
+    }
+}
+
+/// What `upstreamer reload` prints for `e`, and its exit code.
+///
+/// A process that speaks no common version was not asked. As the reload command of a
+/// `Type=notify-reload` unit, success leaves the reload to the signal systemd sends next, which
+/// reloads but cannot say that it failed. Anywhere else nothing would follow, so it is a failure.
+pub fn report(e: Error, under_service_manager: bool) -> (str, u8) {
+    let text = e.message()
+    match e {
+        .Failed(_) => (move text, 1),
+        .Unreachable(_) => (move text, 3),
+        .Incompatible { .. } => if under_service_manager {
+            ("$text; leaving the reload to the service manager's signal, after which only the service's status says whether it failed", 0)
+        } else {
+            ("$text; send it SIGHUP to reload it", 3)
+        },
+    }
+}
+
+priv fn list(versions: [u32]) -> str {
+    let out = ""
+    for v in versions {
+        if !out.is_empty() { out.push(", ") }
+        out.push_u64(v.to_u64())
+    }
+    out
+}
+
+pub fn greeting() -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.key("versions")
+        w.array { mut w => for v in VERSIONS { w.u64(v.to_u64()) } }
+    }
+    line(move w)
+}
+
+pub fn request(version: u32) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.key("version")
+        w.u64(version.to_u64())
+        w.key("request")
+        w.str("reload")
+    }
+    line(move w)
+}
+
+pub fn answer(outcome: Outcome) -> str {
+    match outcome {
+        .Done(status) => reply("done", "status", status),
+        .Kept(reason) => reply("failed", "reason", reason),
+    }
+}
+
+pub fn refusal(reason: str) -> str { reply("refused", "reason", reason) }
+
+priv fn reply(result: str, key: str, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.object { mut w =>
+        w.key("result")
+        w.str(result)
+        w.key(key)
+        w.str(text)
+    }
+    line(move w)
+}
+
+priv fn line(move w: std.json.Writer) -> str {
+    let text = w.finish()
+    text.push("\n")
+    text
+}
+
+/// Checks a request line. `Some` is the reason it is refused.
+pub fn refused(d: [u8]) -> Option<str> {
+    let (version, asked) = match read_request(d) {
+        .Ok(r) => (r.0, r.1.clone()),
+        .Err(why) => { return .Some("not a request: $why") }
+    }
+    let known = false
+    for v in VERSIONS { if v.to_u64() == version { known = true } }
+    if !known { return .Some("version $version is not one this process speaks (${list(VERSIONS)})") }
+    if asked != "reload" { return .Some("unknown request ${upstreamer.cli.quote(asked)}") }
+    .None
+}
+
+priv fn read_request(d: [u8]) -> Result<(u64, str), str> {
+    let doc = match object(d) { .Ok(v) => v.clone(), .Err(why) => { return .Err(why.clone()) } }
+    let .Some(version) = number(doc, "version") else { return .Err("missing field `version`") }
+    let .Some(asked) = text(doc, "request") else { return .Err("missing field `request`") }
+    .Ok((version, asked))
+}
+
+/// The version to ask in: the highest one both ends speak.
+pub fn choose(d: [u8]) -> u32 fails { Error } {
+    let doc = match object(d) {
+        .Ok(v) => v.clone(),
+        .Err(why) => { fail Error.Unreachable("not a reload socket's greeting: $why") }
+    }
+    let theirs: Vec<u32> = []
+    let listed = doc.root().get("versions")
+    let valid = false
+    if listed is .Some(node) {
+        valid = node.is_array()
+        let elems = node.elems()
+        while elems.next(node) is .Some(v) {
+            let n = v.as_u64() ?? std.u64.MAX
+            if n > 0xffff_ffff { valid = false } else { theirs.push(n.to_u32()) }
+        }
+    }
+    if !valid { fail Error.Unreachable("not a reload socket's greeting: missing field `versions`") }
+    let best: Option<u32> = .None
+    for v in VERSIONS { if theirs.contains(v) { best = .Some(v) } }
+    match best {
+        .Some(v) => v,
+        .None => fail Error.Incompatible { ours: VERSIONS.to_vec(), theirs },
+    }
+}
+
+/// What a client makes of the server's answer: the status of a reload that is done.
+pub fn outcome(d: [u8]) -> str fails { Error } {
+    let doc = match object(d) {
+        .Ok(v) => v.clone(),
+        .Err(why) => { fail Error.Unreachable("not an answer: $why") }
+    }
+    let result = text(doc, "result") ?? ""
+    if result == "done" {
+        if text(doc, "status") is .Some(status) { return status.clone() }
+    } else if text(doc, "reason") is .Some(reason) {
+        if result == "failed" { fail Error.Failed(reason.clone()) }
+        if result == "refused" {
+            fail Error.Unreachable("the running process refused the request: $reason")
+        }
+    }
+    fail Error.Unreachable("not an answer: unknown result ${upstreamer.cli.quote(result)}")
+}
+
+priv fn object(d: [u8]) -> Result<std.json.Doc, str> {
+    let doc = try { std.json.Doc.parse_bytes(d)? } catch { b => { return .Err(b.format_in(d)) } }
+    if !doc.root().is_object() { return .Err("not an object") }
+    .Ok(move doc)
+}
+
+priv fn number(doc: std.json.Doc, key: str) -> Option<u64> {
+    let .Some(node) = doc.root().get(key) else { return .None }
+    let n = node.as_u64()?
+    if n > 0xffff_ffff { .None } else { .Some(n) }
+}
+
+priv fn text(doc: std.json.Doc, key: str) -> Option<str> {
+    let .Some(node) = doc.root().get(key) else { return .None }
+    node.as_str()
+}

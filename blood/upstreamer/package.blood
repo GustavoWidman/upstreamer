@@ -1,10 +1,5 @@
-/// The program: command line, control thread and cores.
+/// The program: command line, control loop and cores.
 Package {
     name: "upstreamer"
     entry: "upstreamer.main"
-    deps: [
-        Dep { name: "msg" }
-        Dep { name: "exchange" }
-        Dep { name: "plan" }
-    ]
 }
