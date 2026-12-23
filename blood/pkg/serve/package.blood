@@ -12,6 +12,7 @@ Package {
         Dep { name: "exchange" }
         Dep { name: "sys", allow_ffi: true }
         Dep { name: "h1" }
+        Dep { name: "h2" }
         Dep { name: "route" }
         Dep { name: "files", allow_ffi: true }
         Dep { name: "limit" }

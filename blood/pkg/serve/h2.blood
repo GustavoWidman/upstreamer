@@ -1,33 +1,388 @@
 namespace serve
 
 // The HTTP/2 driver, on `pkg/h2`: one `Client` per connection, one `Job` per stream. What
-// the pipeline and the proxy ask of it is written in drivers.blood.
+// the pipeline and the proxy ask of it is written in drivers.blood, and what a job does on its
+// stream in stream.blood.
+//
+// One run of a connection:
+//
+// 1. Read what the socket has and give it to the engine, which answers with events. A request
+//    starts its job there and then: work that never waits (files, respond, redirect, errors)
+//    is finished with its HEADERS and DATA in the engine's output, and work that waits (an
+//    origin, room to send) stays in its slab until its token or its stream's room runs it.
+// 2. Write the engine's output. What the socket does not take stays in the engine, which
+//    then gives streams no room and reads no frames, so a client that does not read holds a
+//    bounded amount of memory.
+// 3. Set the connection's deadline: the engine's next one, and the keep-alive timeout for
+//    output the client leaves unread.
 
-/// A connection's engine, its streams by job, and what each stream still has to send.
-struct H2Conn {}
+/// How long a connection that has said everything is read from before it closes, and how much
+/// is read. A close with input unread resets the connection, which can discard the last frames
+/// on their way to the client.
+const H2_LINGER_NS: u64 = 1_000_000_000
+const H2_LINGER_BYTES: u64 = 65536
+/// Rounds of reading and writing one run of a connection takes before other connections get
+/// theirs.
+const H2_ROUNDS: u64 = 8
+/// How long a connection has had no stream before the memory its busiest moment took is let go.
+const H2_TRIM_AFTER: u64 = 1_000_000_000
 
-fn H2Conn.new() -> H2Conn { H2Conn {} }
+impl Mux for h2.Engine {
+    fn send_interim(mut e: h2.Engine, stream: u64, head: msg.ResponseHead) { h2.Engine.send_interim(mut e, stream, head) }
+    fn send_head(mut e: h2.Engine, stream: u64, head: msg.ResponseHead, length: Option<u64>, date: Option<[u8]>, end: bool) {
+        h2.Engine.send_head(mut e, stream, head, length, date, end)
+    }
+    fn room(mut e: h2.Engine, stream: u64) -> u64 { h2.Engine.room(mut e, stream) }
+    fn send_body(mut e: h2.Engine, stream: u64, d: [u8], end: bool) -> u64 { h2.Engine.send_body(mut e, stream, d, end) }
+    fn begin_data(mut e: h2.Engine, stream: u64) -> u64 { h2.Engine.begin_data(mut e, stream) }
+    fn take_out(mut e: h2.Engine) -> std.bytes.Bytes { std.mem.take(mut e.out) }
+    fn put_out(mut e: h2.Engine, move out: std.bytes.Bytes) { e.out = move out }
+    fn end_data(mut e: h2.Engine, stream: u64, end: bool) { h2.Engine.end_data(mut e, stream, end) }
+    fn read_body(mut e: h2.Engine, stream: u64, mut out: std.bytes.Bytes, max: u64) -> u64 { h2.Engine.read_body(mut e, stream, mut out, max) }
+    fn is_body_read(e: h2.Engine, stream: u64) -> bool { h2.Engine.is_body_read(e, stream) }
+    fn abort(mut e: h2.Engine, stream: u64) { h2.Engine.reset(mut e, stream, h2.Reason.Internal.code()) }
+}
+
+/// A connection's engine and the jobs of its streams. What a stream still has to send is in
+/// its job (`source`) and in its origin's connection (`Up.pending`).
+struct H2Conn {
+    /// The engine, made by the connection's first run. One element of a `Vec`, so that it is
+    /// changed where it lies.
+    e: Vec<h2.Engine>,
+    streams: Streams,
+    /// Since when output has waited for the client to take any of it. Monotonic nanoseconds,
+    /// 0 while none waits.
+    blocked_at: u64,
+    /// The engine was told that the core drains.
+    leaving: bool,
+    /// A connection error ended the connection: nothing more is read, and what is left to
+    /// write has `H2_LINGER_NS`.
+    failed: bool,
+    /// Bytes a connection that has shut its side down may still read.
+    linger_left: u64,
+    /// Since when the connection has had no stream, 0 once its memory was let go.
+    quiet_at: u64,
+}
+
+fn H2Conn.new() -> H2Conn {
+    H2Conn { e: [], streams: Streams.new(), blocked_at: 0, leaving: false, failed: false, linger_left: 0, quiet_at: 0 }
+}
 
 /// The connection's socket, timer or ready-list entry has something: `c` is out of its slab,
-/// and goes back with `k.rt.settle_client(ci, move c)`, which closes it once `c.s.dead`. Every
-/// job of a connection that ends is ended first (`job_ended`, `Rt.free_job`). A draining core
-/// (`k.rt.draining`) sends GOAWAY and closes the connection when its last stream ended.
+/// and goes back with `k.rt.settle_client(ci, move c)`, which closes it once `c.s.dead`.
 fn h2_run(mut k: Core, ci: u32, move c: Client) needs { sys.Os } {
-    c.s.dead = true
+    h2_turn(mut k, ci, mut c)
     k.rt.settle_client(ci, move c)
 }
 
 /// The token of job `ji` of connection `ci` ran: its origin has bytes or room, its name was
-/// looked up, or a deadline of its attempt passed. Calls `proxy_run` with both out of their
-/// slabs and the job's generation (`Core.take_gen`, `put_gen`).
-fn h2_run_job(mut k: Core, ci: u32, ji: u32) needs { sys.Os } {}
+/// looked up, or a deadline of its attempt or of its request body passed.
+fn h2_run_job(mut k: Core, ci: u32, ji: u32) needs { sys.Os } {
+    let c = match k.rt.clients.take(ci) { .Some(c) => c, .None => return }
+    if c.h2.e.len() > 0 { h2_job(mut k, mut c, ji) }
+    h2_turn(mut k, ci, mut c)
+    k.rt.settle_client(ci, move c)
+}
 
-fn h2_respond(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {}
+fn h2_respond(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {
+    stream_respond(mut r, mut c.h2.e[0], mut j)
+}
 
-fn h2_request_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {}
+fn h2_request_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {
+    stream_request_body(mut r, mut c.h2.e[0], mut j, mut u)
+}
 
-fn h2_response_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {}
+fn h2_response_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {
+    match stream_response_body(mut r, mut c.h2.e[0], mut j, mut u) {
+        .Waiting => {},
+        .Finished => finish_response(mut r, mut c, mut j, mut u),
+        .Broken => break_response(mut r, mut c, mut j, mut u),
+    }
+}
 
-fn h2_left(mut r: Rt, mut c: Client, mut j: Job) -> bool { false }
+/// A job whose stream the client reset is ended when the engine says so, and a connection
+/// that ended takes its jobs with it: a job that still runs has a client that waits.
+fn h2_left(mut r: Rt, mut c: Client, mut j: Job) -> bool { c.s.dead }
 
-fn h2_abort(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {}
+fn h2_abort(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {
+    c.h2.e[0].abort(j.stream)
+}
+
+/// Passes the origin's 103 in `j.resp` on. False when it did not go.
+fn h2_hint(mut r: Rt, mut c: Client, mut j: Job, max_head_bytes: u32) -> bool {
+    stream_hint(mut c.h2.e[0], mut j, max_head_bytes)
+}
+
+/// Does everything the connection can do at this moment.
+fn h2_turn(mut k: Core, ci: u32, mut c: Client) needs { sys.Os } {
+    let now = k.rt.now_ns
+    let now_ms = k.rt.now_ms()
+    if c.phase is .Linger {
+        h2_linger(mut k.rt, ci, mut c)
+        return
+    }
+    if c.h2.e.len() == 0 {
+        let s = k.rt.server
+        let cfg = h2.Config {
+            max_streams: s.max_streams, max_fields: s.max_header_fields.to_u32(),
+            header_timeout_ms: s.header_timeout, keep_alive_ms: s.keep_alive,
+        }
+        c.h2.e.push(h2.Engine.new(cfg, now_ms))
+        c.info.proto = .H2
+    }
+    let due = c.h2.e[0].deadline() ?? 0xffff_ffff_ffff_ffff
+    if now_ms >= due { c.h2.e[0].expire(now_ms) } else { c.h2.e[0].set_now(now_ms) }
+    if k.rt.draining && !c.h2.leaving {
+        c.h2.leaving = true
+        c.h2.e[0].go_away(now_ms)
+    }
+    // A client that takes nothing of the output for the keep-alive timeout is gone, and one
+    // that was told of a connection error has a moment to read it.
+    if c.h2.blocked_at != 0 {
+        let patience = if c.h2.failed { H2_LINGER_NS } else { ms(k.rt.server.keep_alive) }
+        if now >= c.h2.blocked_at + patience { c.s.dead = true }
+    }
+    let rounds: u64 = 0
+    while !c.s.dead && rounds < H2_ROUNDS {
+        let reads: u64 = 0
+        while true {
+            h2_receive(mut k, ci, mut c)
+            if c.h2.failed || c.h2.e[0].is_congested() || reads == TURN_READS { break }
+            if c.s.rx.cap() == 0 && c.s.can_read { c.s.rx = k.rt.buf() }
+            if c.s.fill(READ_SIZE) == 0 { break }
+            reads += 1
+        }
+        let wrote = h2_flush(mut c)
+        if wrote > 0 {
+            // The wait for the client starts over with every byte it takes.
+            c.h2.blocked_at = 0
+            // What was written may have made room for streams that had none.
+            h2_events(mut k, ci, mut c)
+        }
+        if reads == 0 && wrote == 0 { break }
+        rounds += 1
+    }
+    // A connection this busy lets the others run.
+    if rounds == H2_ROUNDS { k.rt.wake_client(ci) }
+    // The end of the client's stream: nobody reads an answer.
+    if c.s.eof { c.s.dead = true }
+    if c.s.dead {
+        h2_drop(mut k, mut c)
+        return
+    }
+    let unwritten = c.h2.e[0].output().len() + c.s.unsent()
+    if unwritten == 0 {
+        c.h2.blocked_at = 0
+        if c.h2.e[0].is_over() {
+            h2_close(mut k, mut c)
+            return
+        }
+    } else if c.h2.blocked_at == 0 {
+        c.h2.blocked_at = now
+    }
+    h2_rest(mut k.rt, mut c)
+    let at = match c.h2.e[0].deadline() { .Some(t) => t * 1_000_000, .None => 0 }
+    if c.h2.blocked_at != 0 {
+        let gives_up = c.h2.blocked_at + (if c.h2.failed { H2_LINGER_NS } else { ms(k.rt.server.keep_alive) })
+        if at == 0 || gives_up < at { at = gives_up }
+    }
+    c.deadline = at
+}
+
+/// A connection without a stream holds no read buffer, and after a while none of the memory
+/// its busiest moment took.
+fn h2_rest(mut r: Rt, mut c: Client) {
+    if !c.h2.e[0].is_idle() {
+        c.h2.quiet_at = 0
+        return
+    }
+    if c.s.rx.len() == 0 && c.s.rx.cap() > 0 { r.spare_buf(std.mem.take(mut c.s.rx)) }
+    if c.s.unsent() == 0 && c.s.tx.cap() > 0 { r.spare_buf(std.mem.take(mut c.s.tx)) }
+    if !c.served { return }
+    if c.h2.quiet_at == 0 {
+        c.h2.quiet_at = r.now_ns
+    } else if r.now_ns >= c.h2.quiet_at + H2_TRIM_AFTER {
+        c.h2.e[0].trim()
+        c.served = false
+    }
+}
+
+/// Gives the engine the bytes read and acts on what they ask for. The bytes it leaves are a
+/// frame that is not whole, or wait for output to be written.
+fn h2_receive(mut k: Core, ci: u32, mut c: Client) needs { sys.Os } {
+    if c.s.rx.len() > 0 && !c.h2.failed {
+        let failed = false
+        let used = try { c.h2.e[0].receive(c.s.rx, k.rt.now_ms())? } catch { _ => { failed = true; 0 } }
+        if failed {
+            // The reason is in the output. No stream is answered any more.
+            c.h2.failed = true
+            c.s.rx.clear()
+            h2_drop(mut k, mut c)
+            return
+        }
+        c.s.rx.consume(used)
+    }
+    h2_events(mut k, ci, mut c)
+}
+
+/// Acts on the engine's events until it has none.
+fn h2_events(mut k: Core, ci: u32, mut c: Client) needs { sys.Os } {
+    while true {
+        let event = c.h2.e[0].next_event() ?? break
+        match event {
+            .Request { stream, end, length, refused } => h2_request(mut k, ci, mut c, stream, end, length, refused),
+            .Body { stream, .. } => {
+                let ji = c.h2.streams.job(stream)
+                if ji != NONE { h2_job(mut k, mut c, ji) }
+            },
+            .Room { stream } => {
+                let ji = c.h2.streams.job(stream)
+                if ji != NONE { h2_job(mut k, mut c, ji) }
+            },
+            .Reset { stream } => {
+                let ji = c.h2.streams.remove(stream)
+                if ji != NONE { h2_end(mut k, ji) }
+            },
+        }
+    }
+}
+
+/// Starts the job of a request and runs it as far as it gets without waiting.
+fn h2_request(mut k: Core, ci: u32, mut c: Client, stream: u64, end: bool, length: Option<u64>, refused: Option<u16>) needs { sys.Os } {
+    let ji = k.rt.open_job(ci, c.info)
+    let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => return }
+    c.h2.e[0].take_head(stream, mut j.x.req)
+    j.stream = stream
+    // A body goes to an origin with the length its request declared, which the engine holds
+    // the client to, and in chunks otherwise.
+    j.req_framing = if end { .None } else { match length { .Some(n) => .Length(n), .None => .Chunked } }
+    c.h2.streams.add(stream, ji)
+    c.served = true
+    c.h2.quiet_at = 0
+    match move k.take_gen(j.gen) {
+        .Some(g) => {
+            match refused {
+                // Refused before it could be routed: no site, so no site headers.
+                .Some(status) => {
+                    bare(mut j, status)
+                    respond(mut k.rt, mut g, mut c, mut j)
+                },
+                .None => handle(mut k.rt, mut g, mut c, mut j),
+            }
+            if j.done { job_ended(mut k.rt, mut g, mut j) }
+            k.put_gen(j.gen, move g)
+        },
+        .None => { j.done = true },
+    }
+    h2_keep(mut k.rt, mut c, ji, move j)
+}
+
+/// Moves job `ji` on: its proxying, or what is left of its local body.
+fn h2_job(mut k: Core, mut c: Client, ji: u32) needs { sys.Os } {
+    let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => return }
+    match move k.take_gen(j.gen) {
+        .Some(g) => {
+            if !proxy_run(mut k.rt, mut g, mut c, mut j) && !j.done && j.head_sent {
+                stream_body(mut k.rt, mut c.h2.e[0], mut j)
+            }
+            if j.done { job_ended(mut k.rt, mut g, mut j) }
+            k.put_gen(j.gen, move g)
+        },
+        .None => { j.done = true },
+    }
+    h2_keep(mut k.rt, mut c, ji, move j)
+}
+
+/// Puts a job back after its step with the deadline of its request body armed, or frees a job
+/// that is done.
+fn h2_keep(mut r: Rt, mut c: Client, ji: u32, move j: Job) needs { sys.Os } {
+    if j.done {
+        // A job that ended without the end of its response leaves a stream that waits for one.
+        c.h2.e[0].abort(j.stream)
+        let _ = c.h2.streams.remove(j.stream)
+        r.free_job(ji, move j)
+        return
+    }
+    let at = ji.to_u64()
+    if j.idle != 0 && (r.jobs.armed[at] <= r.now_ns || j.idle < r.jobs.armed[at]) {
+        r.jobs.armed[at] = j.idle
+        r.timers.push(j.idle, token(KIND_JOB, r.jobs.gens[at], ji))
+    }
+    r.jobs.put(ji, move j)
+}
+
+/// Ends a job whose stream is over: what it holds of an origin is closed, never pooled.
+fn h2_end(mut k: Core, ji: u32) needs { sys.Os } {
+    let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => return }
+    match move k.take_gen(j.gen) {
+        .Some(g) => {
+            job_ended(mut k.rt, mut g, mut j)
+            k.put_gen(j.gen, move g)
+        },
+        .None => {},
+    }
+    k.rt.free_job(ji, move j)
+}
+
+/// Ends every job of the connection.
+fn h2_drop(mut k: Core, mut c: Client) needs { sys.Os } {
+    while true {
+        let ji = c.h2.streams.pop() ?? break
+        h2_end(mut k, ji)
+    }
+}
+
+/// The core ends: the streams still open are cut, and those that were answered leave their
+/// record.
+fn h2_stop(mut k: Core) needs { sys.Os } {
+    for i in 0..k.rt.clients.items.len() {
+        let c = match k.rt.clients.take(i.to_u32()) { .Some(c) => c, .None => continue }
+        h2_drop(mut k, mut c)
+        k.rt.clients.put(i.to_u32(), move c)
+    }
+}
+
+/// Writes the engine's output as far as the socket takes it, and answers how much went.
+fn h2_flush(mut c: Client) -> u64 needs { sys.Os } {
+    let wrote: u64 = 0
+    c.s.flush()
+    while c.s.unsent() == 0 && c.s.can_write && !c.s.dead {
+        let waiting = c.h2.e[0].output().len()
+        if waiting == 0 { break }
+        let n = c.s.send_with("", c.h2.e[0].output())
+        c.h2.e[0].wrote(n)
+        wrote += n
+        if n < waiting { break }
+    }
+    wrote
+}
+
+/// Everything is said and written: the write side is shut, and what the client still sends is
+/// read and dropped for a moment before the close.
+fn h2_close(mut k: Core, mut c: Client) needs { sys.Os } {
+    h2_drop(mut k, mut c)
+    c.h2.e.clear()
+    if !c.s.shutdown() {
+        c.s.dead = true
+        return
+    }
+    c.phase = .Linger
+    c.s.rx.clear()
+    c.h2.linger_left = H2_LINGER_BYTES
+    c.deadline = k.rt.now_ns + H2_LINGER_NS
+}
+
+fn h2_linger(mut r: Rt, ci: u32, mut c: Client) needs { sys.Os } {
+    let reads: u64 = 0
+    while reads < TURN_READS {
+        if c.s.rx.cap() == 0 && c.s.can_read { c.s.rx = r.buf() }
+        c.s.rx.clear()
+        let n = c.s.fill(READ_SIZE)
+        if n == 0 { break }
+        c.h2.linger_left -= std.num.min(n, c.h2.linger_left)
+        reads += 1
+    }
+    c.s.rx.clear()
+    if c.s.eof || c.h2.linger_left == 0 || c.deadline <= r.now_ns { c.s.dead = true }
+    else if reads == TURN_READS { r.wake_client(ci) }
+}

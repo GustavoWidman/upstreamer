@@ -81,6 +81,7 @@ pub fn run(index: u16, cores: u16, inbox: Mailbox, reports: std.sync.Channel<Fro
     if failed == 0 {
         report(reports, .Listening { core: index, generation })
         while !k.rt.stopped { turn(mut k, inbox, reports, questions) }
+        h2_stop(mut k)
         report(reports, .Drained { core: index })
     }
     inbox.waker.with { mut w => { w = .None } }
