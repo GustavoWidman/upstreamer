@@ -1,0 +1,112 @@
+namespace tls12
+
+/// The record keys of a connection (RFC 5246 §6.3): each key is the first
+/// `suite.aead().key_len()` bytes of its array.
+@derive(Copy)
+pub struct Keys {
+    /// The TLS 1.3 suite with the AEAD and the hash of the one negotiated.
+    pub suite: tls.CipherSuite
+    pub client_key: [u8; 32]
+    pub server_key: [u8; 32]
+    /// AES-GCM: the four implicit bytes of a nonce, which the eight a record carries follow
+    /// (RFC 5288 §3). ChaCha20-Poly1305: the twelve bytes a record's number is folded into
+    /// (RFC 7905 §2).
+    pub client_iv: [u8; 12]
+    pub server_iv: [u8; 12]
+}
+
+priv fn keys_blank() -> Keys {
+    Keys { suite: tls.CipherSuite.Aes128GcmSha256, client_key: [0; 32], server_key: [0; 32], client_iv: [0; 12], server_iv: [0; 12] }
+}
+
+priv fn keys_wipe(mut k: Keys) {
+    zero(mut k.client_key)
+    zero(mut k.server_key)
+    zero(mut k.client_iv)
+    zero(mut k.server_iv)
+}
+
+/// The TLS 1.3 suite with the AEAD and the hash of the TLS 1.2 suite `code`, for the suites of
+/// `tls13.OLDER_SUITES`.
+priv fn suite_like(code: u16) -> Option<tls.CipherSuite> {
+    match code {
+        0xc02b | 0xc02f => .Some(tls.CipherSuite.Aes128GcmSha256)
+        0xcca9 | 0xcca8 => .Some(tls.CipherSuite.ChaCha20Poly1305Sha256)
+        0xc02c | 0xc030 => .Some(tls.CipherSuite.Aes256GcmSha384)
+        _ => .None
+    }
+}
+
+/// Whether the suite's key exchange is signed by an RSA key (ECDHE_RSA), not an ECDSA or
+/// Ed25519 one (ECDHE_ECDSA, RFC 8422 §5.10).
+priv fn suite_is_rsa(code: u16) -> bool { code == 0xc02f || code == 0xcca8 || code == 0xc030 }
+
+/// The server's order for each kind of key, which wins over the client's: AES-128-GCM,
+/// ChaCha20-Poly1305, AES-256-GCM.
+priv const SUITES_ECDSA: [u16; 3] = [0xc02b, 0xcca9, 0xc02c]
+priv const SUITES_RSA: [u16; 3] = [0xc02f, 0xcca8, 0xc030]
+
+/// PRF(secret, label, seed) (RFC 5246 §5) under HMAC with `hash`, the seed being `a` followed
+/// by `b`: fills `out`.
+priv fn prf(hash: tls.HashAlg, secret: [u8], label: [u8], a: [u8], b: [u8], mut out: [u8])
+    requires !(hash is tls.HashAlg.Sha512) && label.len + a.len + b.len <= 112 {
+    let n: u64 = hash.len()
+    let m: u64 = label.len + a.len + b.len
+    // A(i), then the label and the seed.
+    let buf: [u8; 160] = [0; 160]
+    let _ = std.slice.copy_bytes(mut buf[n..n + label.len], label)
+    let _ = std.slice.copy_bytes(mut buf[n + label.len..n + label.len + a.len], a)
+    let _ = std.slice.copy_bytes(mut buf[n + label.len + a.len..n + m], b)
+    let chain: [u8; 48] = [0; 48]
+    tls.hmac_into(hash, secret, buf[n..n + m], mut chain[0..n])
+    let block: [u8; 48] = [0; 48]
+    let at: u64 = 0
+    while at < out.len {
+        let _ = std.slice.copy_bytes(mut buf[0..n], chain[0..n])
+        tls.hmac_into(hash, secret, buf[0..n + m], mut block[0..n])
+        let take: u64 = if out.len - at < n { out.len - at } else { n }
+        let _ = std.slice.copy_bytes(mut out[at..at + take], block[0..take])
+        at = at + take
+        tls.hmac_into(hash, secret, buf[0..n], mut chain[0..n])
+    }
+    zero(mut buf)
+    zero(mut chain)
+    zero(mut block)
+}
+
+/// master_secret = PRF(pre_master_secret, "master secret", client_random + server_random)
+/// (§8.1), `randoms` being both in that order.
+priv fn master_secret(hash: tls.HashAlg, pre: [u8], randoms: [u8; 64], mut out: [u8; 48]) {
+    prf(hash, pre, "master secret", randoms, "", mut out)
+}
+
+/// master_secret = PRF(pre_master_secret, "extended master secret", session_hash)
+/// (RFC 7627 §4), the session hash covering the handshake up to the ClientKeyExchange.
+priv fn master_secret_extended(hash: tls.HashAlg, pre: [u8], session_hash: [u8], mut out: [u8; 48]) requires session_hash.len <= 48 {
+    prf(hash, pre, "extended master secret", session_hash, "", mut out)
+}
+
+/// The keys of both directions: PRF(master_secret, "key expansion", server_random +
+/// client_random) cut into the two keys and then the two IVs (RFC 5246 §6.3). An AEAD suite
+/// has no MAC keys.
+priv fn key_block(suite: tls.CipherSuite, master: [u8; 48], randoms: [u8; 64]) -> Keys {
+    let key_len: u64 = suite.aead().key_len()
+    let iv_len: u64 = if suite.aead() is tls.AeadAlg.ChaCha20Poly1305 { 12 } else { 4 }
+    let block: [u8; 88] = [0; 88]
+    let total: u64 = 2 * key_len + 2 * iv_len
+    prf(suite.hash(), master, "key expansion", randoms[32..64], randoms[0..32], mut block[0..total])
+    let keys: Keys = keys_blank()
+    keys.suite = suite
+    let _ = std.slice.copy_bytes(mut keys.client_key[0..key_len], block[0..key_len])
+    let _ = std.slice.copy_bytes(mut keys.server_key[0..key_len], block[key_len..2 * key_len])
+    let _ = std.slice.copy_bytes(mut keys.client_iv[0..iv_len], block[2 * key_len..2 * key_len + iv_len])
+    let _ = std.slice.copy_bytes(mut keys.server_iv[0..iv_len], block[2 * key_len + iv_len..total])
+    zero(mut block)
+    keys
+}
+
+/// verify_data = PRF(master_secret, finished_label, Hash(handshake_messages)) (§7.4.9).
+priv fn finished_data(hash: tls.HashAlg, master: [u8; 48], server: bool, transcript_hash: [u8], mut out: [u8; 12]) requires transcript_hash.len <= 48 {
+    let label: [u8] = if server { "server finished" } else { "client finished" }
+    prf(hash, master, label, transcript_hash, "", mut out)
+}

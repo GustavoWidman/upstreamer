@@ -1,0 +1,11 @@
+/// The TLS 1.2 handshake (RFC 5246) as messages, without records: server and client, for the
+/// peers that speak nothing newer. `.Fs` is what `tls13` declares for its dependency `tls`;
+/// nothing in this package opens a file.
+Package {
+    name: "tls12"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls13", caps: [.Fs] }
+    ]
+}

@@ -1,17 +1,17 @@
 namespace tls13
 
 /// Transcript-Hash (RFC 8446 §4.4.1) over the handshake messages so far, under the suite's hash.
-struct Transcript {
+pub struct Transcript {
     priv alg: tls.HashAlg
     priv s256: std.crypto.Sha256
     priv s384: std.crypto.Sha384
 }
 
-fn Transcript.new(alg: tls.HashAlg) -> Transcript requires !(alg is tls.HashAlg.Sha512) {
+pub fn Transcript.new(alg: tls.HashAlg) -> Transcript requires !(alg is tls.HashAlg.Sha512) {
     Transcript { alg, s256: std.crypto.Sha256.new(), s384: std.crypto.Sha384.new() }
 }
 
-fn Transcript.update(mut t: Transcript, d: [u8]) {
+pub fn Transcript.update(mut t: Transcript, d: [u8]) {
     match t.alg {
         tls.HashAlg.Sha256 => t.s256.update(d)
         _ => t.s384.update(d)
@@ -20,7 +20,7 @@ fn Transcript.update(mut t: Transcript, d: [u8]) {
 
 /// Writes the hash of everything taken so far into the first `alg.len()` bytes of `out`, and
 /// leaves the transcript open.
-fn Transcript.hash(t: Transcript, mut out: [u8; 48]) {
+pub fn Transcript.hash(t: Transcript, mut out: [u8; 48]) {
     match t.alg {
         tls.HashAlg.Sha256 => t.s256.finish_into(mut out[0..32])
         _ => t.s384.finish_into(mut out[0..48])

@@ -1,0 +1,55 @@
+namespace tls12
+
+priv fn hex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b: [u8] = s
+    let at: u64 = 0
+    while at + 2 <= b.len {
+        let hi: u8 = if b[at] >= 0x61 { b[at] - 0x57 } else { b[at] - 0x30 }
+        let lo: u8 = if b[at + 1] >= 0x61 { b[at + 1] - 0x57 } else { b[at + 1] - 0x30 }
+        out.push((hi << 4) | lo)
+        at = at + 2
+    }
+    out
+}
+
+test "the PRF gives the known answer under SHA-256" {
+    let secret = hex("9bbe436ba940f017b17652849a71db35")
+    let seed = hex("a0ba9f936cda311827a6f796ffd5198c")
+    let want = hex("e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff70187347b66")
+    let out: [u8; 100] = [0; 100]
+    prf(tls.HashAlg.Sha256, secret.view_of(), "test label", seed.view_of(), "", mut out)
+    assert std.bytes.eq(out, want.view_of())
+    // The seed in two parts is the same seed.
+    let again: [u8; 100] = [0; 100]
+    prf(tls.HashAlg.Sha256, secret.view_of(), "test label", seed.view_of()[0..5], seed.view_of()[5..16], mut again)
+    assert std.bytes.eq(again, want.view_of())
+}
+
+test "the PRF gives the known answer under SHA-384" {
+    let secret = hex("b80b733d6ceefcdc71566ea48e5567df")
+    let seed = hex("cd665cf6a8447dd6ff8b27555edb7465")
+    let want = hex("7b0c18e9ced410ed1804f2cfa34a336a1c14dffb4900bb5fd7942107e81c83cde9ca0faa60be9fe34f82b1233c9146a0e534cb400fed2700884f9dc236f80edd8bfa961144c9e8d792eca722a7b32fc3d416d473ebc2c5fd4abfdad05d9184259b5bf8cd4d90fa0d31e2dec479e4f1a26066f2eea9a69236a3e52655c9e9aee691c8f3a26854308d5eaa3be85e0990703d73e56f")
+    let out: [u8; 148] = [0; 148]
+    prf(tls.HashAlg.Sha384, secret.view_of(), "test label", seed.view_of(), "", mut out)
+    assert std.bytes.eq(out, want.view_of())
+}
+
+test "a key block is two keys and then two IVs, as long as the suite's" {
+    let master: [u8; 48] = [7; 48]
+    let randoms: [u8; 64] = [0; 64]
+    for i in 0..64 { randoms[i] = i.to_u8() }
+    let block: [u8; 88] = [0; 88]
+    prf(tls.HashAlg.Sha256, master, "key expansion", randoms[32..64], randoms[0..32], mut block)
+    let gcm: Keys = key_block(tls.CipherSuite.Aes128GcmSha256, master, randoms)
+    assert std.bytes.eq(gcm.client_key[0..16], block[0..16])
+    assert std.bytes.eq(gcm.server_key[0..16], block[16..32])
+    assert std.bytes.eq(gcm.client_iv[0..4], block[32..36])
+    assert std.bytes.eq(gcm.server_iv[0..4], block[36..40])
+    assert std.bytes.eq(gcm.client_iv[4..12], [0, 0, 0, 0, 0, 0, 0, 0])
+    let chacha: Keys = key_block(tls.CipherSuite.ChaCha20Poly1305Sha256, master, randoms)
+    assert std.bytes.eq(chacha.client_key, block[0..32])
+    assert std.bytes.eq(chacha.server_key, block[32..64])
+    assert std.bytes.eq(chacha.client_iv, block[64..76])
+    assert std.bytes.eq(chacha.server_iv, block[76..88])
+}

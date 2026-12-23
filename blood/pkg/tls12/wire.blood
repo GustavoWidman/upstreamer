@@ -1,0 +1,184 @@
+/// The TLS 1.2 handshake (RFC 5246) for peers that speak nothing newer: ECDHE with an ECDSA,
+/// Ed25519 or RSA certificate, and AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305 (RFC 9325
+/// §4.2). An engine takes handshake bytes and gives the bytes to send, as `tls13` does; its
+/// caller carries them in records and moves the change_cipher_spec of each side (RFC 5246
+/// §7.1), which is no handshake message.
+///
+/// A handshake is never started again on a connection: there is no renegotiation.
+namespace tls12
+
+pub const VERSION: u16 = 0x0303
+priv const TLS13: u16 = 0x0304
+
+/// HandshakeType (RFC 5246 §7.4).
+priv const HS_HELLO_REQUEST: u8 = 0
+priv const HS_CLIENT_HELLO: u8 = 1
+priv const HS_SERVER_HELLO: u8 = 2
+priv const HS_NEW_SESSION_TICKET: u8 = 4
+priv const HS_CERTIFICATE: u8 = 11
+priv const HS_SERVER_KEY_EXCHANGE: u8 = 12
+priv const HS_CERTIFICATE_REQUEST: u8 = 13
+priv const HS_SERVER_HELLO_DONE: u8 = 14
+priv const HS_CLIENT_KEY_EXCHANGE: u8 = 16
+priv const HS_FINISHED: u8 = 20
+
+/// ExtensionType.
+priv const EXT_SERVER_NAME: u16 = 0
+priv const EXT_SUPPORTED_GROUPS: u16 = 10
+priv const EXT_EC_POINT_FORMATS: u16 = 11
+priv const EXT_SIGNATURE_ALGORITHMS: u16 = 13
+priv const EXT_ALPN: u16 = 16
+priv const EXT_EXTENDED_MASTER_SECRET: u16 = 23
+priv const EXT_SESSION_TICKET: u16 = 35
+priv const EXT_SUPPORTED_VERSIONS: u16 = 43
+priv const EXT_RENEGOTIATION_INFO: u16 = 0xff01
+
+/// TLS_EMPTY_RENEGOTIATION_INFO_SCSV (RFC 5746 §3.3) and TLS_FALLBACK_SCSV (RFC 7507 §2).
+priv const SCSV_RENEGOTIATION: u16 = 0x00ff
+priv const SCSV_FALLBACK: u16 = 0x5600
+priv const INAPPROPRIATE_FALLBACK: u8 = 86
+
+/// The length of a Finished message's verify_data (RFC 5246 §7.4.9).
+priv const VERIFY_LEN: u64 = 12
+
+/// The end of the ServerHello.random of a server that also speaks TLS 1.3 and negotiates
+/// TLS 1.2 (RFC 8446 §4.1.3): "DOWNGRD" and 1. With 0 it negotiates something older.
+priv const DOWNGRADE: [u8; 8] = [0x44, 0x4f, 0x57, 0x4e, 0x47, 0x52, 0x44, 0x01]
+
+/// ServerHello.random of a TLS 1.3 HelloRetryRequest.
+priv const RETRY_RANDOM: [u8; 32] = [
+    0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65, 0xb8, 0x91,
+    0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+]
+
+/// The longest handshake message taken. The largest real one is a Certificate.
+priv const MESSAGE_MAX: u64 = 65536
+
+priv fn alert(code: u8) -> tls13.Alert { tls13.Alert { code } }
+
+/// A cursor over the bytes `at..end` of a buffer, `end` never past the buffer's length. A read
+/// that would pass `end` is `decode_error`, so no length from the peer indexes before it is
+/// checked.
+@derive(Copy)
+struct Rd { at: u64, end: u64 }
+
+priv fn rd_over(src: [u8], from: u64) -> Rd requires from <= src.len { Rd { at: from, end: src.len } }
+
+priv fn rd_left(r: Rd) -> u64 { r.end - r.at }
+
+priv fn rd_take(mut r: Rd, n: u64) -> u64 fails { tls13.Alert } {
+    if r.end - r.at < n { fail alert(tls13.DECODE_ERROR) }
+    let at: u64 = r.at
+    r.at = at + n
+    at
+}
+
+priv fn rd_u8(mut r: Rd, src: [u8]) -> u8 fails { tls13.Alert } {
+    let at: u64 = rd_take(mut r, 1)?
+    src[at]
+}
+
+priv fn rd_u16(mut r: Rd, src: [u8]) -> u16 fails { tls13.Alert } {
+    let at: u64 = rd_take(mut r, 2)?
+    std.bytes.load_u16_be(src, at)
+}
+
+/// Takes a vector led by its length in `width` bytes and answers a cursor over it.
+priv fn rd_vec(mut r: Rd, src: [u8], width: u64) -> Rd fails { tls13.Alert } requires width >= 1 && width <= 3 {
+    let at: u64 = rd_take(mut r, width)?
+    let n: u64 = 0
+    for i in 0..width { n = (n << 8) | src[at + i].to_u64() }
+    let start: u64 = rd_take(mut r, n)?
+    Rd { at: start, end: start + n }
+}
+
+priv fn rd_done(r: Rd) fails { tls13.Alert } {
+    if r.at != r.end { fail alert(tls13.DECODE_ERROR) }
+}
+
+/// Reserves a `width`-byte length at the end of `out` and answers where the counted bytes start.
+priv fn open_len(mut out: std.bytes.Bytes, width: u64) -> u64 {
+    for _ in 0..width { out.push_byte(0) }
+    out.len()
+}
+
+/// Writes the count of bytes appended since `open_len` answered `body` into the `width` bytes
+/// before it.
+priv fn close_len(mut out: std.bytes.Bytes, body: u64, width: u64)
+    requires width >= 1 && width <= 3 && body >= width && body <= out.len() && (out.len() - body) >> (8 * width) == 0 {
+    let n: u64 = out.len() - body
+    for i in 0..width { out.set(body - 1 - i, ((n >> (8 * i)) & 0xff).to_u8()) }
+}
+
+priv fn open_ext(mut out: std.bytes.Bytes, ty: u16) -> u64 {
+    out.push_u16_be(ty)
+    open_len(mut out, 2)
+}
+
+/// Starts a handshake message and answers where its body starts.
+priv fn open_message(mut out: std.bytes.Bytes, ty: u8) -> u64 {
+    out.push_byte(ty)
+    open_len(mut out, 3)
+}
+
+/// The set of extension types one hello has shown: a type that comes twice is refused
+/// (RFC 5246 §7.4.1.4), whether it is known or not.
+struct Seen { small: [u16; 32], count: u64 }
+
+priv fn seen_new() -> Seen { Seen { small: [0; 32], count: 0 } }
+
+/// Notes `ty`. A hello with more distinct types than any real one carries is refused.
+priv fn seen_note(mut s: Seen, ty: u16) fails { tls13.Alert } {
+    for i in 0..s.count {
+        if s.small[i] == ty { fail alert(tls13.ILLEGAL_PARAMETER) }
+    }
+    if s.count == 32 { fail alert(tls13.DECODE_ERROR) }
+    s.small[s.count] = ty
+    s.count = s.count + 1
+}
+
+/// The length, header included, of the handshake message at the front of `inbox`, or `None`
+/// until all of it is there. A message over `MESSAGE_MAX` is refused from its header.
+priv fn message_ready(inbox: [u8]) -> Option<u64> fails { tls13.Alert } {
+    if inbox.len < 4 { return .None }
+    let len: u64 = std.bytes.load_u24_be(inbox, 1).to_u64()
+    if len > MESSAGE_MAX { fail alert(if inbox[0] == HS_CERTIFICATE { tls13.BAD_CERTIFICATE } else { tls13.DECODE_ERROR }) }
+    if inbox.len < 4 + len { .None } else { .Some(4 + len) }
+}
+
+priv fn codes_have(msg: [u8], list: Rd, code: u16) -> bool {
+    let at: u64 = list.at
+    while at + 2 <= list.end {
+        if std.bytes.load_u16_be(msg, at) == code { return true }
+        at = at + 2
+    }
+    false
+}
+
+/// A list of 16-bit codes that fills an extension, led by its length in `width` bytes.
+priv fn code_list(msg: [u8], body: Rd, width: u64) -> Rd fails { tls13.Alert } {
+    let b: Rd = body
+    let list: Rd = rd_vec(mut b, msg, width)?
+    rd_done(b)?
+    if rd_left(list) == 0 || rd_left(list) % 2 != 0 { fail alert(tls13.DECODE_ERROR) }
+    list
+}
+
+/// Whether the wire protocol list `list` (names led by their length) holds `name`.
+priv fn alpn_has(list: [u8], name: [u8]) -> bool {
+    let at: u64 = 0
+    while at < list.len {
+        let n: u64 = list[at].to_u64()
+        if list.len - at - 1 < n { return false }
+        if std.bytes.eq(list[at + 1..at + 1 + n], name) { return true }
+        at = at + 1 + n
+    }
+    false
+}
+
+priv fn zero(mut b: [u8]) { std.mem.volatile_zero(mut b) }
+
+/// Bytes of a handshake's randomness: HKDF-Expand(SHA-256, `seed`, `label`).
+priv fn seed_bytes(seed: [u8; 32], label: str, mut out: [u8]) requires out.len <= 64 {
+    tls.hkdf_expand(tls.HashAlg.Sha256, seed, label, mut out)
+}
