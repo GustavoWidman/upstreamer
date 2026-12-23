@@ -42,6 +42,7 @@ pub fn serve(mut c: Catalog, f: plan.FilesPlan, x: exchange.Exchange, root: msg.
     let .File(file) = slots[at].node else { return .Status(404) }
     let fields = x.req.fields
     let coding = pick_encoding(fields.get(.AcceptEncoding), f.precompressed, file.available)
+    let varies = offers_any(f.precompressed, file.available)
 
     let status: u16 = 200
     let start: u64 = 0
@@ -62,7 +63,7 @@ pub fn serve(mut c: Catalog, f: plan.FilesPlan, x: exchange.Exchange, root: msg.
             .NotModified => {
                 head.clear(304)
                 head.fields.append_own(.ETag, etag)
-                head.vary_accept_encoding = file.available != 0
+                head.vary_accept_encoding = varies
                 return .Empty
             },
             .PreconditionFailed => return .Status(412),
@@ -84,7 +85,7 @@ pub fn serve(mut c: Catalog, f: plan.FilesPlan, x: exchange.Exchange, root: msg.
 
     let content = file.content(coding)
     head.clear(status)
-    head.vary_accept_encoding = file.available != 0
+    head.vary_accept_encoding = varies
     head.fields.append_own(.ContentType, file.content_type)
     if coding is .Some(e) { head.fields.append_own(.ContentEncoding, coding_token(e)) }
     if x.error is .None {

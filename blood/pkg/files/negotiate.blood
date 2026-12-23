@@ -52,6 +52,14 @@ pub fn pick_encoding(accept: Option<[u8]>, offered: plan.Encodings, available: u
     best
 }
 
+/// Whether a coding of `offered` is available. Steps that offer different ones can share a file.
+fn offers_any(offered: plan.Encodings, available: u8) -> bool {
+    for i in 0..offered.count.to_u64() {
+        if available & coding_bit(offered.list[i]) != 0 { return true }
+    }
+    false
+}
+
 /// The q-value, in thousandths, that the header gives `token`, else the one of `*`, else 0. An
 /// element with an invalid q-value is ignored.
 fn accepted_q(header: [u8], token: str) -> u32 {

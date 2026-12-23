@@ -221,6 +221,27 @@ test "precompressed files follow q-values, then config order" {
     }
 }
 
+test "the answer varies by the codings its own step offers, whoever filled the cache" {
+    provide { std.sys.Host, sys.Os } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base = dir.path()
+        put_site(base)?
+        let root = "${base}/site"
+        let c = store_catalog(base)
+        let plain = files_plan([], .None)
+        let gzip = files_plan([plan.Encoding.Gzip], .None)
+        for step in [(plain, false), (gzip, true), (plain, false)] {
+            let a = get(mut c, step.0, root, "/app/a.Bk3d.js", [])
+            assert a.head.vary_accept_encoding == step.1
+            let tag = a.field("etag")
+            let again = get(mut c, step.0, root, "/app/a.Bk3d.js", [("if-none-match", tag)])
+            assert again.status == 304 && again.head.vary_accept_encoding == step.1
+        }
+        c.clear()
+    }
+}
+
 test "a file's own sidecars are missing" {
     provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
