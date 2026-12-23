@@ -1,0 +1,109 @@
+namespace quic
+
+fn ranges_of(r: Ranges) -> str {
+    let s = ""
+    for x in r.v {
+        std.text.push_u64(mut s, x.start)
+        s.push("-")
+        std.text.push_u64(mut s, x.end)
+        s.push(" ")
+    }
+    s
+}
+
+test "ranges merge what overlaps or touches" {
+    let r = Ranges.new()
+    assert r.insert(5, 7)
+    assert r.insert(10, 12)
+    assert ranges_of(r) == "5-7 10-12 "
+    assert !r.insert(5, 6)
+    assert !r.insert(3, 3)
+    assert r.insert(7, 8)
+    assert ranges_of(r) == "5-8 10-12 "
+    assert r.insert(1, 2)
+    assert r.insert(8, 10)
+    assert ranges_of(r) == "1-2 5-12 "
+    assert r.insert(0, 20)
+    assert ranges_of(r) == "0-20 "
+    assert r.insert(30, 40) && r.insert(50, 60) && r.insert(70, 80)
+    assert r.insert(35, 75)
+    assert ranges_of(r) == "0-20 30-80 "
+    assert r.contains(0) && r.contains(19) && !r.contains(20) && r.contains(79) && !r.contains(80)
+    assert r.total() == 70
+}
+
+test "ranges remove, split and pop" {
+    let r = Ranges.new()
+    let _ = r.insert(0, 100)
+    r.remove(10, 20)
+    assert ranges_of(r) == "0-10 20-100 "
+    r.remove(0, 5)
+    r.remove(95, 200)
+    assert ranges_of(r) == "5-10 20-95 "
+    r.remove(8, 30)
+    assert ranges_of(r) == "5-8 30-95 "
+    r.remove(0, 8)
+    assert ranges_of(r) == "30-95 "
+    assert r.pop_front(10) == .Some(Range { start: 30, end: 40 })
+    assert r.pop_front(100) == .Some(Range { start: 40, end: 95 })
+    assert r.pop_front(1) == .None
+    for i in 0..10u64 {
+        let _ = r.insert(i * 10, i * 10 + 5)
+    }
+    r.keep_top(3)
+    assert ranges_of(r) == "70-75 80-85 90-95 "
+}
+
+test "ranges agree with a bitmap under random edits" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let r = Ranges.new()
+    let bits: Vec<bool> = Vec.filled(200, false)
+    for step in 0..400u64 {
+        let a = rng.below(200)
+        let b = a + rng.below(20)
+        let end = min_u64(b, 200)
+        if rng.below(3) == 0 {
+            r.remove(a, end)
+            for i in a..end { bits[i] = false }
+        } else {
+            let any = false
+            for i in a..end {
+                if !bits[i] { any = true }
+                bits[i] = true
+            }
+            assert r.insert(a, end) == any
+        }
+        let count: u64 = 0
+        for i in 0..200u64 {
+            assert r.contains(i) == bits[i]
+            if bits[i] { count += 1 }
+        }
+        assert r.total() == count
+        for i in 1..r.count() {
+            assert r.at(i - 1).end < r.at(i).start
+        }
+    }
+}
+
+test "varints round trip at every length" {
+    let out = std.bytes.Bytes.new()
+    let values: [u64; 9] = [0, 63, 64, 16383, 16384, 1073741823, 1073741824, VARINT_MAX, 37]
+    for v in values {
+        out.clear()
+        put_varint(mut out, v)
+        assert out.len() == varint_len(v)
+        let at: u64 = 0
+        assert get_varint(out, mut at) == .Some(v)
+        assert at == out.len()
+        let short: u64 = 0
+        assert get_varint(out.view_range(0, out.len() - 1), mut short) == .None
+        assert short == 0
+    }
+    // RFC 9000 section A.1.
+    let at: u64 = 0
+    let d: [u8; 8] = [0xc2, 0x19, 0x7c, 0x5e, 0xff, 0x14, 0xe8, 0x8c]
+    assert get_varint(d, mut at) == .Some(151288809941952652)
+    let two: [u8; 2] = [0x40, 0x25]
+    at = 0
+    assert get_varint(two, mut at) == .Some(37)
+}
