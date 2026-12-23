@@ -400,7 +400,8 @@ priv fn Session.record(mut s: Session, rx: [u8], mut plain: std.bytes.Bytes) -> 
         plain.truncate(mark)
         return (whole, step?)
     }
-    if inner != HANDSHAKE { fail refused(tls13.UNEXPECTED_MESSAGE) }
+    // §5.1: no fragment of a handshake message is empty.
+    if inner != HANDSHAKE || plain.len() == mark { fail refused(tls13.UNEXPECTED_MESSAGE) }
     s.inbox.push_bytes(plain.view_of()[mark..plain.len()])
     plain.truncate(mark)
     s.after_handshake()?
@@ -510,9 +511,9 @@ priv fn Session.alert(mut s: Session, d: [u8]) -> Step fails { Closed } {
 
 /// The handshake messages in `inbox`, after the handshake (§4.6): a KeyUpdate from either
 /// side, which must end its record since the keys change after it, and on a client the
-/// server's NewSessionTickets.
+/// server's NewSessionTickets. A KeyUpdate counts as a record without application data; the
+/// records a message is split into do not, for each brings the end of the message nearer.
 priv fn Session.after_handshake(mut s: Session) fails { Closed } {
-    s.rest()?
     while s.inbox.len() >= 4 {
         let ty: u8 = s.inbox.byte(0)
         let len: u64 = std.bytes.load_u24_be(s.inbox.view_of(), 1).to_u64()
@@ -522,6 +523,7 @@ priv fn Session.after_handshake(mut s: Session) fails { Closed } {
             if s.inbox.len() != 5 { fail refused(tls13.UNEXPECTED_MESSAGE) }
             let request: u8 = s.inbox.byte(4)
             if request > 1 { fail refused(tls13.ILLEGAL_PARAMETER) }
+            s.rest()?
             s.inbox.clear()
             s.open.update()
             if request == 1 { s.owe_update = true }

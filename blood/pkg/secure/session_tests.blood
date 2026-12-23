@@ -413,6 +413,33 @@ test "records that carry nothing are counted, and data clears the count" {
     assert l.end_server == .Some(refused(tls13.UNEXPECTED_MESSAGE))
 }
 
+test "a message after the handshake may come in records of one byte" {
+    let certs = fx_certs()
+    let l = Link.new()
+    let (c, s) = connected(mut l, certs, "example.test", .None, 0)
+    let ticket: std.bytes.Bytes = std.mem.take(mut s.flight)
+    assert ticket.len() > 32
+    for i in 0..ticket.len() { s.seal.seal(HANDSHAKE, ticket.view_of()[i..i + 1], mut l.to_client) }
+    // Nor does a ticket take from what records without data may be.
+    for _ in 0..32 { s.seal.seal(APPLICATION_DATA, "", mut l.to_client) }
+    s.seal("x", mut l.to_client)
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.is_clean() && std.bytes.eq(l.at_client.view_of(), "x") && c.take_ticket() is .Some
+}
+
+test "key updates without end are refused, and so is an empty piece of a message" {
+    let certs = fx_certs()
+    let l = Link.new()
+    let (c, s) = connected(mut l, certs, "example.test", .None, 0)
+    for _ in 0..32 { ask_update(mut c, 0, mut l.to_server) }
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.is_clean()
+    ask_update(mut c, 0, mut l.to_server)
+    l.run(mut c, mut s, certs, fx_trust(), 0)
+    assert l.end_server == .Some(refused(tls13.UNEXPECTED_MESSAGE))
+    assert refuses(after_handshake(certs, "", true, HANDSHAKE, "", 0), tls13.UNEXPECTED_MESSAGE)
+}
+
 /// What a server answers to `bytes` as the first thing it reads: its end, and what it sends.
 fn first_answer(bytes: [u8]) -> (Option<Closed>, Vec<u8>) {
     let certs = fx_certs()
