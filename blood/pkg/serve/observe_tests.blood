@@ -163,7 +163,7 @@ test "lines hold their own request, and a request without a head has none" {
         j.obs.unanswered = 400
         obs_finish(mut b.r, mut b.g, mut j)
         b.g.obs.supersede()
-        let text = std.sys.Fs.read_text(path)?
+        let text = std.sys.Fs.read_text(path) ?? "unreadable"
         let lines = std.text.split(text, "\n")
         assert lines.len() == 4 && lines[3] == ""
         assert lines[0].contains("\"target\":\"/first\"") && lines[0].contains("\"user_agent\":\"earlier \\\"agent\\\"\"")
