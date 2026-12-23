@@ -709,7 +709,10 @@ async fn read_head(
             }
         }
         let wait = async {
+            #[cfg(not(target_os = "epitaph"))]
             let read = io.read(buf);
+            #[cfg(target_os = "epitaph")]
+            let read = io.read_head(buf);
             tokio::pin!(read);
             let gone = async {
                 match &mut client {

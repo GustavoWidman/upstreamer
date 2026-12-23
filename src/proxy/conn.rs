@@ -54,6 +54,16 @@ impl UpstreamIo {
         }
     }
 
+    /// [`UpstreamIo::read`] for the head of a response, which may leave its body for
+    /// [`crate::net::queue::Queued::lent`].
+    #[cfg(target_os = "epitaph")]
+    pub async fn read_head(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
+        match self.plain_socket() {
+            Some(sock) => sock.read_head(buf).await,
+            None => self.read(buf).await,
+        }
+    }
+
     pub async fn write_all_vectored(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
         match self {
             UpstreamIo::Plain(io) => io.write_all_vectored(bufs).await,
