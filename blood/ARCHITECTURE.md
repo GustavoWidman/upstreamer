@@ -129,12 +129,27 @@ limit.Tables.evictions(t, table: u16) -> u64
 ### files
 
 ```
+files.Catalog.new(seed: std.crypto.SipKey) -> Catalog
 files.Catalog.probe(mut c, root: [u8], rel: [u8], now_ns) -> bool needs { sys.Os }
-files.serve(mut c, f: plan.FilesPlan, mut x: Exchange, root: msg.Span, now_ns, mut head: msg.ResponseHead)
+files.serve(mut c, f: plan.FilesPlan, x: Exchange, root: msg.Span, now_ns, now_s: i64, mut head: msg.ResponseHead)
     -> files.Served needs { sys.Os }
+files.Catalog.bytes(c, entry: u32) -> [u8]                 the whole body a Served.Bytes takes its range from
+files.Catalog.release(mut c, entry: u32) needs { sys.Os }  exactly once for every Served.Bytes and Served.File
+files.Catalog.retain_immutable(mut c) needs { sys.Os }     on a new plan
+files.Catalog.clear(mut c) needs { sys.Os }                before the catalog is dropped: closes its descriptors
+files.pick_encoding(accept: Option<[u8]>, offered: plan.Encodings, available: u8) -> Option<plan.Encoding>
+files.compressible(content_type: [u8]) -> bool
 
-enum Served { Status(u16), Empty, Bytes { entry: u32, start: u64, end: u64 }, File { fd: i32, start: u64, end: u64 } }
+enum Served {
+    Status(u16), Empty,
+    Bytes { entry: u32, start: u64, end: u64 }, File { entry: u32, fd: i32, start: u64, end: u64 },
+}
 ```
+
+A body stays readable, and a descriptor open, until its `release`, whatever the catalog evicts or
+reads again meanwhile. HEAD gets the body of its GET: the driver sends the length alone. The head
+is written unless the answer is a `Status`, which goes through the error routes.
+`head.vary_accept_encoding` asks the pipeline for `Vary: Accept-Encoding` after the header edits.
 
 ### encode
 

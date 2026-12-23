@@ -1,46 +1,24 @@
 namespace files
 
-// Every system call of this package. A failure of any kind means "not there" to the catalog, so
-// none of these say why.
+// To the catalog a file that cannot be opened or read is not there, whatever the reason.
 
-/// What `fstat` says about an open file.
-@derive(Copy)
-struct Facts { len: u64, mtime_s: i64, mtime_ns: i64 }
-
-/// `st_mode` bits: the mask of the file type, and two of its values.
-const S_IFMT: u16 = 0o170000
-const S_IFREG: u16 = 0o100000
-const S_IFDIR: u16 = 0o040000
-
-/// Opens a file to read, following symlinks. Non-blocking, so that a FIFO without a writer
-/// cannot stop the core; regular files ignore it.
-fn open_file(path: [u8]) -> Option<i32> needs { std.os.Libc } {
-    try {
-        let fd = std.os.open_bytes(path, std.os.O_RDONLY | std.os.O_NONBLOCK, 0)?
-        .Some(std.os.into_raw(move fd))
-    } catch {
-        std.os.Errno { .. } => .None,
-    }
+/// Opens a file to read, following symlinks.
+fn open_file(path: [u8]) -> Option<i32> needs { sys.Os } {
+    try { .Some(sys.open_read(path, "")?) } catch { std.os.Errno { .. } => .None }
 }
-
-fn close_file(raw: i32) needs { std.os.Libc } { std.os.close_quiet(std.os.from_raw(raw)) }
 
 /// The facts of an open regular file, `None` for anything else.
-fn file_facts(raw: i32) -> Option<Facts> needs { std.os.Libc } {
-    let st = std.sys.zero_stat()
-    let ok = try { std.os.Libc.fstat(raw, mut st)? == 0 } catch { std.os.Errno { .. } => false }
-    if !ok || std.sys.stat_mode(st) & S_IFMT != S_IFREG { return .None }
-    let size = std.sys.stat_size(st)
-    let at = std.sys.stat_mtime(st)
-    .Some(Facts { len: if size > 0 { size.to_u64() } else { 0 }, mtime_s: at.sec, mtime_ns: at.nsec })
+fn file_facts(fd: i32) -> Option<sys.FileFacts> needs { sys.Os } {
+    let facts = try { sys.facts(fd)? } catch { std.os.Errno { .. } => return .None }
+    if facts.kind is .Regular { .Some(facts) } else { .None }
 }
 
-fn is_directory(path: [u8]) -> bool needs { std.os.Libc } {
-    try { std.sys.stat_mode(std.os.stat_bytes(path)?) & S_IFMT == S_IFDIR } catch { std.os.Errno { .. } => false }
+fn is_directory(path: [u8]) -> bool needs { sys.Os } {
+    try { sys.facts_at(path, "")?.kind is .Directory } catch { std.os.Errno { .. } => false }
 }
 
 /// Appends the first `max` bytes of a file, or all of it when it is shorter. `false` when a read
 /// fails.
-fn read_file(raw: i32, max: u64, mut out: std.bytes.Bytes) -> bool needs { std.os.Libc } {
-    try { let _ = out.read_at(raw, 0, max)?; true } catch { std.os.Errno { .. } => false }
+fn read_file(fd: i32, max: u64, mut out: std.bytes.Bytes) -> bool needs { sys.Os } {
+    try { let _ = sys.pread(fd, mut out, 0, max)?; true } catch { std.os.Errno { .. } => false }
 }

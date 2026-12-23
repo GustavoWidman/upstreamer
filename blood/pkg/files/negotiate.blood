@@ -346,3 +346,35 @@ const TYPES: [TypeRow; 44] = [
     TypeRow { ext: "wav", media: "audio/wav" },
     TypeRow { ext: "flac", media: "audio/flac" },
 ]
+
+/// Whether a content type is worth compressing: text, JSON, scripts, XML, wasm and the fonts and
+/// images that are not compressed already. Never `text/event-stream`. Parameters and case do not
+/// count.
+pub fn compressible(content_type: [u8]) -> bool {
+    let media = content_type[0..content_type.find_byte(0, content_type.len(), ';')].trim_ascii()
+    let slash = media.find_byte(0, media.len(), '/')
+    if slash == media.len() || is_text(media, "text/event-stream") { return false }
+    let kind = media[0..slash]
+    let subtype = media[slash + 1..media.len()]
+    if is_text(kind, "text") { return true }
+    if is_text(kind, "application") {
+        return is_one_of(subtype, APPLICATION) || has_suffix(subtype, "+json") || has_suffix(subtype, "+xml")
+    }
+    if is_text(kind, "image") { return is_one_of(subtype, IMAGE) }
+    is_text(kind, "font") && is_one_of(subtype, FONT)
+}
+
+const APPLICATION: [str; 8] = ["json", "javascript", "x-javascript", "ecmascript", "xml", "wasm", "x-ndjson", "vnd.ms-fontobject"]
+const IMAGE: [str; 4] = ["svg+xml", "x-icon", "vnd.microsoft.icon", "bmp"]
+const FONT: [str; 3] = ["ttf", "otf", "collection"]
+
+fn is_one_of(d: [u8], names: [str]) -> bool {
+    for name in names {
+        if is_text(d, name) { return true }
+    }
+    false
+}
+
+fn has_suffix(d: [u8], suffix: str) -> bool {
+    d.len() >= suffix.len() && is_text(d[d.len() - suffix.len()..d.len()], suffix)
+}

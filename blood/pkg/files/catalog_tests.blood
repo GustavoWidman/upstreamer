@@ -1,7 +1,7 @@
 namespace files
 
 test "probes see files and directories" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()
@@ -22,7 +22,7 @@ test "probes see files and directories" {
 }
 
 test "a long missing path is not kept" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()
@@ -46,7 +46,7 @@ test "a long missing path is not kept" {
 }
 
 test "store entries never expire, others after a second" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()
@@ -87,7 +87,7 @@ test "store entries never expire, others after a second" {
 }
 
 test "eviction keeps answers right and the limits" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()
@@ -111,20 +111,18 @@ test "eviction keeps answers right and the limits" {
 
 /// Entries used since the last sweep survive it.
 test "eviction spares what is in use" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()
         put(base, "hot.txt", "hot")?
         for i in 0u64..40 { put(base, "n${i}.txt", "x")? }
         let c = Catalog.with_limits(seed(), Limits { entries: 8, store: "${base}/" })
-        let kept: u64 = 0
         for i in 0u64..40 {
-            if c.probe(base, "/hot.txt", 0) { kept += 1 }
+            assert c.probe(base, "/hot.txt", 0)
             assert c.probe(base, "/n${i}.txt", 0)
         }
-        assert kept == 40
-        // The first sweep found every entry in use; later ones do not.
+        // Only its entry can still answer for the file.
         std.sys.Fs.remove("${base}/hot.txt")?
         assert c.probe(base, "/hot.txt", 0)
         c.clear()
@@ -132,7 +130,7 @@ test "eviction spares what is in use" {
 }
 
 test "a warm request allocates nothing" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()

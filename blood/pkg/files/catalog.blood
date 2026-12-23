@@ -21,6 +21,8 @@ const MAX_ETAG: u64 = 256
 /// for, so this bounds the memory of their keys. A longer one is looked up on every request.
 const MAX_MISSING_KEY: u64 = 512
 
+const NS: i64 = 1_000_000_000
+
 /// Size and lifetime limits.
 pub struct Limits {
     entries: u64 = MAX_ENTRIES,
@@ -119,7 +121,7 @@ pub fn Catalog.with_limits(seed: std.crypto.SipKey, move limits: Limits) -> Cata
 
 /// Whether `root` + `rel` names a regular file, or a directory when `rel` ends in `/`. A `rel`
 /// with a `..` segment names nothing, so a candidate from the config cannot leave the root.
-pub fn Catalog.probe(mut c: Catalog, root: [u8], rel: [u8], now_ns: u64) -> bool needs { std.os.Libc } {
+pub fn Catalog.probe(mut c: Catalog, root: [u8], rel: [u8], now_ns: u64) -> bool needs { sys.Os } {
     let as_dir = rel.ends_with(b"/")
     match c.lookup(root, rel, "", .None, now_ns) {
         .Missing => false,
@@ -133,18 +135,18 @@ pub fn Catalog.bytes(c: Catalog, entry: u32) -> [u8] from { c } { c.pool.bodies[
 
 /// Gives back a `Served.Bytes` or `Served.File` whose body is sent or abandoned. Each is given
 /// back exactly once.
-pub fn Catalog.release(mut c: Catalog, entry: u32) needs { std.os.Libc } { c.pool.release(entry) }
+pub fn Catalog.release(mut c: Catalog, entry: u32) needs { sys.Os } { c.pool.release(entry) }
 
 /// Drops the entries a new plan might see differently: all but the immutable ones, whose facts
 /// do not depend on the config.
-pub fn Catalog.retain_immutable(mut c: Catalog) needs { std.os.Libc } {
+pub fn Catalog.retain_immutable(mut c: Catalog) needs { sys.Os } {
     let slots = c.slots.values_view_mut()
     for slot in mut slots { slot.evicted = slot.checked is .Some(_) }
     c.drop_evicted()
 }
 
 /// Drops every entry. Bodies being sent stay until their `release`.
-pub fn Catalog.clear(mut c: Catalog) needs { std.os.Libc } {
+pub fn Catalog.clear(mut c: Catalog) needs { sys.Os } {
     let slots = c.slots.values_view_mut()
     for slot in mut slots { slot.evicted = true }
     c.drop_evicted()
@@ -152,7 +154,7 @@ pub fn Catalog.clear(mut c: Catalog) needs { std.os.Libc } {
 
 /// What is at `root` + `rel` + `/` + `index`. With a `want`, a file's entry has every sibling it
 /// asks for. A warm lookup allocates nothing and makes no system call.
-fn Catalog.lookup(mut c: Catalog, root: [u8], rel: [u8], index: [u8], want: Option<Want>, now_ns: u64) -> Found needs { std.os.Libc } {
+fn Catalog.lookup(mut c: Catalog, root: [u8], rel: [u8], index: [u8], want: Option<Want>, now_ns: u64) -> Found needs { sys.Os } {
     c.key.clear()
     c.key.push_bytes(root)
     while c.key.len() > 1 && c.key[c.key.len() - 1] == '/' { c.key.truncate(c.key.len() - 1) }
@@ -204,7 +206,7 @@ fn found_at(node: Node, i: u64) -> Found {
 
 /// Reads the path `c.key` from disk in place of the entry `at`.
 @cold
-fn Catalog.refresh(mut c: Catalog, at: Option<u64>, want: Option<Want>, now_ns: u64) -> Found needs { std.os.Libc } {
+fn Catalog.refresh(mut c: Catalog, at: Option<u64>, want: Option<Want>, now_ns: u64) -> Found needs { sys.Os } {
     let codings: u8 = 0
     let ext: [u8] = ""
     if want is .Some(w) {
@@ -242,12 +244,12 @@ fn held_bytes(p: Pool, node: Node) -> u64 {
 }
 
 /// Forgets the contents of an entry that leaves the table.
-fn Catalog.drop_slot(mut c: Catalog, slot: Slot) needs { std.os.Libc } {
+fn Catalog.drop_slot(mut c: Catalog, slot: Slot) needs { sys.Os } {
     c.small_bytes -= slot.bytes
     release_node(mut c.pool, slot.node)
 }
 
-fn release_node(mut p: Pool, node: Node) needs { std.os.Libc } {
+fn release_node(mut p: Pool, node: Node) needs { sys.Os } {
     let .File(file) = node else { return }
     p.release(file.identity.body)
     for v in file.variants { p.release(v.content.body) }
@@ -256,7 +258,7 @@ fn release_node(mut p: Pool, node: Node) needs { std.os.Libc } {
 /// Makes room for an entry holding `incoming` bytes, and for an eighth of the entry limit beyond
 /// it so that sweeps stay rare: first entries unused since the last sweep, which clears the mark
 /// of the others, then any until the limits hold.
-fn Catalog.evict(mut c: Catalog, incoming: u64) needs { std.os.Libc } {
+fn Catalog.evict(mut c: Catalog, incoming: u64) needs { sys.Os } {
     let eighth = c.limits.entries / 8
     let max_entries = c.limits.entries.saturating_sub(if eighth > 0 { eighth } else { 1 })
     let max_bytes = c.limits.small_bytes.saturating_sub(incoming)
@@ -279,7 +281,7 @@ fn Catalog.evict(mut c: Catalog, incoming: u64) needs { std.os.Libc } {
     c.drop_evicted()
 }
 
-fn Catalog.drop_evicted(mut c: Catalog) needs { std.os.Libc } {
+fn Catalog.drop_evicted(mut c: Catalog) needs { sys.Os } {
     for slot in c.slots.values_view() {
         if slot.evicted {
             c.small_bytes -= slot.bytes
@@ -289,7 +291,7 @@ fn Catalog.drop_evicted(mut c: Catalog) needs { std.os.Libc } {
     c.slots.retain { _, slot => !slot.evicted }
 }
 
-fn load(mut p: Pool, path: [u8], immutable: bool, codings: u8, etag_ext: [u8], small_file: u64) -> Node needs { std.os.Libc } {
+fn load(mut p: Pool, path: [u8], immutable: bool, codings: u8, etag_ext: [u8], small_file: u64) -> Node needs { sys.Os } {
     let .Some(opened) = open_content(mut p, path, immutable, etag_ext, small_file) else {
         return if is_directory(path) { .Dir } else { .Missing }
     }
@@ -323,21 +325,21 @@ struct Opened { content: Content, mtime: i64 }
 
 /// Opens a regular file as one representation: its bytes when it is small, its descriptor
 /// otherwise, and its ETag. `None` for anything that is not a readable regular file.
-fn open_content(mut p: Pool, path: [u8], immutable: bool, etag_ext: [u8], small_file: u64) -> Option<Opened> needs { std.os.Libc } {
+fn open_content(mut p: Pool, path: [u8], immutable: bool, etag_ext: [u8], small_file: u64) -> Option<Opened> needs { sys.Os } {
     let .Some(fd) = open_file(path) else { return .None }
     let .Some(facts) = file_facts(fd) else {
-        close_file(fd)
+        sys.close(fd)
         return .None
     }
     let bytes: Vec<u8> = []
-    let len = facts.len
+    let len = facts.size
     let kept = fd
-    if facts.len <= small_file {
+    if facts.size <= small_file {
         // A file of a virtual file system says that it is empty and has content.
-        let max = if facts.len > 0 { facts.len } else { small_file }
+        let max = if facts.size > 0 { facts.size } else { small_file }
         let data = std.bytes.Bytes.new()
         let ok = read_file(fd, max, mut data)
-        close_file(fd)
+        sys.close(fd)
         if !ok { return .None }
         bytes = data.view_of().to_vec()
         len = bytes.len()
@@ -346,16 +348,16 @@ fn open_content(mut p: Pool, path: [u8], immutable: bool, etag_ext: [u8], small_
     let etag: Option<Vec<u8>> = if etag_ext.len() > 0 { sidecar_etag(joined(path, etag_ext)) } else { .None }
     .Some(Opened {
         content: Content { body: p.add(move bytes, kept), len, etag: etag ?? derived_etag(path, facts, immutable) },
-        mtime: facts.mtime_s,
+        mtime: facts.mtime_ns.div_floor(NS),
     })
 }
 
 /// The content of an ETag sidecar, trimmed, when it is one valid entity-tag.
-fn sidecar_etag(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
+fn sidecar_etag(path: [u8]) -> Option<Vec<u8>> needs { sys.Os } {
     let .Some(fd) = open_file(path) else { return .None }
     let data = std.bytes.Bytes.new()
     let ok = read_file(fd, MAX_ETAG + 1, mut data)
-    close_file(fd)
+    sys.close(fd)
     let tag = data.view_of().trim_ascii()
     if ok && data.len() <= MAX_ETAG && entity_tag(tag) is .Some(_) { .Some(tag.to_vec()) } else { .None }
 }
@@ -363,18 +365,18 @@ fn sidecar_etag(path: [u8]) -> Option<Vec<u8>> needs { std.os.Libc } {
 /// A store path names its content, so the path and the size identify the bytes (every mtime
 /// there is 1). Elsewhere the mtime and the size do. The hash, FNV-1a, is the same on every core
 /// and across restarts.
-fn derived_etag(path: [u8], facts: Facts, immutable: bool) -> Vec<u8> {
+fn derived_etag(path: [u8], facts: sys.FileFacts, immutable: bool) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_byte('"')
     if immutable {
         out.push_hex(fnv1a(path), 16, .Lower)
     } else {
-        push_hex(mut out, facts.mtime_s.to_u64())
+        push_hex(mut out, facts.mtime_ns.div_floor(NS).to_u64())
         out.push_byte('.')
-        push_hex(mut out, facts.mtime_ns.to_u64())
+        push_hex(mut out, facts.mtime_ns.rem_floor(NS).to_u64())
     }
     out.push_byte('-')
-    push_hex(mut out, facts.len)
+    push_hex(mut out, facts.size)
     out.push_byte('"')
     out.into_vec()
 }

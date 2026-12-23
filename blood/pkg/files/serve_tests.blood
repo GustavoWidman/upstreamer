@@ -67,7 +67,7 @@ fn asked(root: str, method: str, target: str, lines: [(str, str)]) -> exchange.E
 struct Answer { status: u16, head: msg.ResponseHead, body: std.bytes.Bytes, from_fd: bool }
 
 /// Serves `x`, whose arena holds the root, and gives the body back.
-fn answer(mut c: Catalog, f: plan.FilesPlan, x: exchange.Exchange, now_ns: u64) -> Answer needs { std.os.Libc } {
+fn answer(mut c: Catalog, f: plan.FilesPlan, x: exchange.Exchange, now_ns: u64) -> Answer needs { sys.Os } {
     let head = msg.ResponseHead.new(0)
     let body = std.bytes.Bytes.new()
     let from_fd = false
@@ -91,7 +91,7 @@ fn answer(mut c: Catalog, f: plan.FilesPlan, x: exchange.Exchange, now_ns: u64) 
     Answer { status, head, body, from_fd }
 }
 
-fn get(mut c: Catalog, f: plan.FilesPlan, root: str, target: str, lines: [(str, str)]) -> Answer needs { std.os.Libc } {
+fn get(mut c: Catalog, f: plan.FilesPlan, root: str, target: str, lines: [(str, str)]) -> Answer needs { sys.Os } {
     answer(mut c, f, asked(root, "GET", target, lines), 0)
 }
 
@@ -118,7 +118,7 @@ fn lent(c: Catalog) -> u64 {
 }
 
 test "each coding has its own body and ETag" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()
@@ -153,7 +153,7 @@ test "each coding has its own body and ETag" {
 }
 
 test "a directory answers with its index and revalidates by its tag" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()
@@ -188,7 +188,7 @@ test "a directory answers with its index and revalidates by its tag" {
 }
 
 test "precompressed files follow q-values, then config order" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()
@@ -222,7 +222,7 @@ test "precompressed files follow q-values, then config order" {
 }
 
 test "a file's own sidecars are missing" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()
@@ -247,7 +247,7 @@ test "a file's own sidecars are missing" {
 }
 
 test "an error page keeps the error's status" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()
@@ -272,7 +272,7 @@ test "an error page keeps the error's status" {
 }
 
 test "ranges come from the identity representation" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()
@@ -315,7 +315,7 @@ test "ranges come from the identity representation" {
 }
 
 test "only GET and HEAD" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()
@@ -332,7 +332,7 @@ test "only GET and HEAD" {
 }
 
 test "a large file is sent from its descriptor, which outlives its entry" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()
@@ -361,7 +361,7 @@ test "a large file is sent from its descriptor, which outlives its entry" {
 }
 
 test "bytes being sent outlive their entry" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()
@@ -388,7 +388,7 @@ test "bytes being sent outlive their entry" {
 }
 
 test "a mutable file has a date and is conditional on it" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()
@@ -415,7 +415,7 @@ test "a mutable file has a date and is conditional on it" {
 }
 
 test "an invalid ETag sidecar is ignored" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()
@@ -438,7 +438,7 @@ test "an invalid ETag sidecar is ignored" {
 }
 
 test "names that are no file" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()
@@ -463,7 +463,7 @@ test "names that are no file" {
 /// The parts of a request that a client controls: whatever they are, the answer is bytes of a
 /// file under the root, and a part lies within it.
 test "arbitrary requests stay under the root" (seed: u64) {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, sys.Os } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
         let base = dir.path()

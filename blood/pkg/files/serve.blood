@@ -30,7 +30,7 @@ pub enum Served {
 ///   an error page's ETag would let a cache revalidate the error. Conditions and ranges are
 ///   ignored.
 /// - A modification time ahead of `now_s` counts as `now_s` (RFC 9110 section 8.8.2.1).
-pub fn serve(mut c: Catalog, f: plan.FilesPlan, x: exchange.Exchange, root: msg.Span, now_ns: u64, now_s: i64, mut head: msg.ResponseHead) -> Served needs { std.os.Libc } {
+pub fn serve(mut c: Catalog, f: plan.FilesPlan, x: exchange.Exchange, root: msg.Span, now_ns: u64, now_s: i64, mut head: msg.ResponseHead) -> Served needs { sys.Os } {
     let method = x.req.method
     let get = method is .Get
     if x.error is .None {
@@ -101,7 +101,7 @@ pub fn serve(mut c: Catalog, f: plan.FilesPlan, x: exchange.Exchange, root: msg.
 }
 
 /// The file for a request path: the path itself, or the first index file of a directory.
-fn find(mut c: Catalog, f: plan.FilesPlan, root: [u8], path: [u8], now_ns: u64) -> Found needs { std.os.Libc } {
+fn find(mut c: Catalog, f: plan.FilesPlan, root: [u8], path: [u8], now_ns: u64) -> Found needs { sys.Os } {
     let etag_ext = etag_sidecar_ext(f)
     let codings: u8 = 0
     // A file is found with a trailing slash too, so a sidecar is recognised without one.
@@ -131,7 +131,7 @@ fn etag_sidecar_ext(f: plan.FilesPlan) -> [u8] from { f } {
 }
 
 /// Whether `name` is the sidecar with extension `ext` of a file.
-fn Catalog.is_sidecar(mut c: Catalog, root: [u8], name: [u8], ext: [u8], now_ns: u64) -> bool needs { std.os.Libc } {
+fn Catalog.is_sidecar(mut c: Catalog, root: [u8], name: [u8], ext: [u8], now_ns: u64) -> bool needs { sys.Os } {
     if !name.ends_with(ext) { return false }
     let base = name[0..name.len() - ext.len()]
     !base.ends_with(b"/") && c.probe(root, base, now_ns)

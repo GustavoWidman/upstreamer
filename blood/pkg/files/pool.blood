@@ -24,11 +24,11 @@ fn Pool.add(mut p: Pool, move bytes: Vec<u8>, fd: i32) -> u32 {
 }
 
 /// Ends one use of a body; the last one frees it.
-fn Pool.release(mut p: Pool, i: u32) needs { std.os.Libc } {
+fn Pool.release(mut p: Pool, i: u32) needs { sys.Os } {
     let at = i.to_u64()
     p.bodies[at].uses -= 1
     if p.bodies[at].uses > 0 { return }
-    if p.bodies[at].fd >= 0 { close_file(p.bodies[at].fd) }
+    if p.bodies[at].fd >= 0 { sys.close(p.bodies[at].fd) }
     p.bodies[at] = Body { bytes: [], fd: -1, uses: 0 }
     p.free.push(i)
 }

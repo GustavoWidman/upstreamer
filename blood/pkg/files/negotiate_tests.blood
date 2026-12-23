@@ -182,6 +182,19 @@ test "content types by extension" {
     for c in cases { assert content_type(c.0) == c.1 }
 }
 
+test "compressible types" {
+    let yes = [
+        "text/html; charset=utf-8", "Text/CSS", "application/json", "application/rss+xml",
+        "application/manifest+json", "image/svg+xml", "application/wasm", "font/ttf", " text/plain ;x",
+    ]
+    for t in yes { assert compressible(t) }
+    let no = [
+        "text/event-stream", "Text/Event-Stream; charset=utf-8", "image/png", "font/woff2",
+        "application/octet-stream", "application/zip", "", "text", "/", ";",
+    ]
+    for t in no { assert !compressible(t) }
+}
+
 /// Field values a client sends are arbitrary: none may trap, and a part lies in its file.
 test "arbitrary field values" (seed: u64) {
     let alphabet: [u8] = "bytes=0123456789-, \t\"W/*;q.gzipbr\\xz"
@@ -206,5 +219,6 @@ test "arbitrary field values" (seed: u64) {
         f.push("if-modified-since", text)
         let _ = conditional(f, "\"e\"", .Some(5))
         let _ = content_type(text)
+        let _ = compressible(text)
     }
 }
