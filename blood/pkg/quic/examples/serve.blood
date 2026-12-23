@@ -7,6 +7,12 @@
 ///
 /// In a workspace whose members are copies of `quic`, `tls13`, `sys` and this folder:
 /// `blood build quic_serve.main --release -o quic_serve`
+///
+/// Clients it was fetched from with, on port 4433:
+/// `curl --http3-only -k --resolve example.test:4433:127.0.0.1 https://example.test:4433/`,
+/// `h2load --h3 -n 20000 -c 50 -m 10 --connect-to=127.0.0.1:4433 https://example.test:4433/`
+/// (a client that sends no server name is refused by the handshake), `hq_client.py` with
+/// aioquic, and curl through `lossy_relay.py`.
 namespace quic_serve
 
 fn cert() -> str { "-----BEGIN CERTIFICATE-----\nMIIBrTCCAVKgAwIBAgIUcOtH4EyVTVdiYI/EFjKixumURAMwCgYIKoZIzj0EAwIw\nHzEdMBsGA1UEAwwUdXBzdHJlYW1lciB0ZXN0IHJvb3QwHhcNMjYxMjIzMDQwOTA1\nWhcNMzYxMjIwMDQwOTA1WjAXMRUwEwYDVQQDDAxleGFtcGxlLnRlc3QwKjAFBgMr\nZXADIQDwT9TDKXk47YG+nI6APjPOc2vuXEgAXibrVpjEtSFLNKOBojCBnzAMBgNV\nHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAq\nBgNVHREEIzAhggxleGFtcGxlLnRlc3SCCyoud2lsZC50ZXN0hwR/AAABMB8GA1Ud\nIwQYMBaAFIKmwJJq4iCyXS9jxSlJzSNWnFnoMB0GA1UdDgQWBBQkwE7d3dlDfpvB\n0q4VaGC36OBVWDAKBggqhkjOPQQDAgNJADBGAiEA2o+52RFLccDvk/qR803R94bn\nXS7gmCo/LJpHgJAgW9kCIQCYogNqCasPI4Ss8+VdWfWCfxUwgzsgxLRwNgB09tBQ\ngA==\n-----END CERTIFICATE-----\n" }
