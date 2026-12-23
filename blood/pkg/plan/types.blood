@@ -29,6 +29,9 @@ pub struct Plan {
     metrics: bool,
     trust: Option<TrustPlan>,
     regexes: Vec<regex.Matcher>,
+    /// By regex, the same pattern as an engine that finds groups in bytes: present for every
+    /// regex a `captures: true` test names. The patterns' group names are not needed.
+    groups: Vec<Option<regex.Pike>>,
     var_names: Vec<str>,
     certs: Vec<CertSource>,
     /// Access log files, each path once however many sites write to it.
