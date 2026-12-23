@@ -298,7 +298,11 @@ fn stream_request_body<E: Mux>(mut r: Rt, mut e: E, mut j: Job, mut u: Up) needs
     let chunked = j.req_framing is .Chunked
     while !u.s.dead && !u.s.wfail {
         u.s.flush()
-        if u.s.unsent() > 0 { return }
+        if u.s.unsent() > 0 {
+            // The wait is for the origin, not for the client.
+            j.idle = 0
+            return
+        }
         let b = std.mem.take(mut r.out)
         b.clear()
         if chunked { b.resize(CHUNK_PAD, '0') }
@@ -306,7 +310,11 @@ fn stream_request_body<E: Mux>(mut r: Rt, mut e: E, mut j: Job, mut u: Up) needs
         if n == 0 {
             r.out = move b
             if e.is_body_read(j.stream) {
-                if chunked { u.s.send2(h1.LAST_CHUNK, "") }
+                if chunked {
+                    u.s.send2(h1.LAST_CHUNK, "")
+                    // Part of the body as any chunk is: the request cannot go out a second time.
+                    j.body_read = true
+                }
                 j.req_done = true
                 j.idle = 0
             } else if !(u.phase is .Head) {

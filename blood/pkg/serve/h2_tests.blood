@@ -446,6 +446,34 @@ test "a client that stops in its request body is answered, also one that takes t
     }
 }
 
+test "a request whose body has ended does not go out a second time without it" {
+    provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
+        let o = origin()
+        let w = World.new("", "[{'proxy':'${url(o)}'}]")?
+        let c = w.h2()
+        w.h2_get(mut c, 1, "/")
+        let up = w.accepted(o)
+        assert w.until(mut up, "\r\n\r\n")
+        w.send(mut up, OK_5)
+        assert w.h2_until_ended(mut c, 1)
+        up.got.clear()
+        // A body of no bytes and no length, on the connection the first request left.
+        let q = std.bytes.Bytes.new()
+        h2_ask(mut q, 3, "GET", "/", false)
+        h2_frame(mut q, FRAME_DATA, 1, 3, "")
+        w.h2_send(mut c, q)
+        assert w.until(mut up, "\r\n\r\n0\r\n\r\n")
+        up.close()
+        assert w.h2_until_ended(mut c, 3)
+        assert c.count(FRAME_HEADERS, 3) == 1 && c.status(3) != 0x88
+        assert w.k.rt.ups.live == 0 && w.k.rt.jobs.live == 0
+        c.close()
+        assert w.until_quiet()
+        sys.close(o)
+        w.end()
+    }
+}
+
 test "a client that sends what is not HTTP/2 is told why and its connection ends" {
     provide { std.sys.SystemEnv, sys.Os, std.sys.Clock.Test } {
         let w = World.new("", "[{'respond':{'body':'here'}}]")?
