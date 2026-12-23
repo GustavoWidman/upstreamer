@@ -322,6 +322,7 @@ fn Up.await_head(mut u: Up, now: u64, px: Px) {
 /// armed.
 fn Rt.settle_up(mut r: Rt, ui: u32, move u: Up) needs { sys.Os } {
     let at = ui.to_u64()
+    if u.park || u.s.dead { r.keep_ticket(u.slot, mut u.s) }
     if !u.s.dead && u.park {
         u.park = false
         u.job = NONE

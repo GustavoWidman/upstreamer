@@ -101,10 +101,110 @@ fn tls_handshake(mut r: Rt, g: Gen, mut c: Client) -> bool needs { sys.Os } {
 }
 
 /// The TCP connection to `origin`, whose spec has `tls`, is made: starts the session on `u.s`.
-fn tls_dial(mut r: Rt, g: Gen, origin: u16, mut u: Up) needs { sys.Os } {}
+fn tls_dial(mut r: Rt, g: Gen, origin: u16, mut u: Up) needs { sys.Os } {
+    let spec = g.plan.origins[origin.to_u64()]
+    let .Some(t) = spec.tls else { return }
+    let name = origin_name(t, spec.addr) ?? return
+    let ticket = r.tickets.take(u.slot)
+    u.s.sec = Sec.over(secure.Session.client(r.rng.next(), r.wall_ms(), move name, tls13.ALPN_H1, move ticket), false, t.verify)
+    r.lend(mut u.s)
+}
+
+/// The name an origin's certificate is checked against. None for one that is no name.
+fn origin_name(t: plan.OriginTls, addr: Option<std.sys.SocketAddr>) -> Option<tls.ServerName> {
+    let ip: [u8; 16] = [0; 16]
+    let n: u64 = 0
+    match addr {
+        .Some(.V4 { ip: a, .. }) => {
+            std.bytes.store_u32_be_slice(mut ip, 0, a.bits())
+            n = 4
+        },
+        .Some(.V6 { ip: a, .. }) => {
+            std.bytes.store_u64_be_slice(mut ip, 0, a.hi)
+            std.bytes.store_u64_be_slice(mut ip, 8, a.lo)
+            n = 16
+        },
+        .None => {},
+    }
+    secure.origin_name(t.server_name, ip[0..n])
+}
 
 /// Moves the handshake with the origin on. After `.Ready` the request is sent through `u.s`.
-fn tls_up_handshake(mut r: Rt, g: Gen, mut u: Up) -> Shake needs { sys.Os } { .Failed }
+/// A failure leaves the alert sent and the connection for the caller to close.
+fn tls_up_handshake(mut r: Rt, g: Gen, mut u: Up) -> Shake needs { sys.Os } {
+    // No session: the origin's name cannot be checked.
+    if !u.s.sec.on { return .Failed }
+    // The first turn sends the ClientHello.
+    while true {
+        let ok = if u.s.sec.verify {
+            match g.tls.trust {
+                .Some(t) => u.s.open_checked(t),
+                .None => false,
+            }
+        } else { u.s.open_origin(secure.unverified()) }
+        u.s.flush()
+        if !ok || u.s.wfail { return .Failed }
+        if u.s.sec.session[0].is_ready() { return .Ready }
+        if !u.s.read_records(READ_SIZE) { return if u.s.eof { .Failed } else { .More } }
+    }
+    .Failed
+}
+
+/// The tickets of finished sessions with origins, by the origin's slot in the pools: the next
+/// handshake with it resumes without a certificate. A slot keeps its origin until a generation
+/// is installed, when all are dropped. Each ticket is offered once.
+struct UpTickets { kept: Vec<UpTicket> }
+
+struct UpTicket { slot: u32, ticket: tls13.Ticket }
+
+/// Tickets kept for one origin.
+const ORIGIN_TICKETS: u64 = 8
+
+fn UpTickets.new() -> UpTickets { UpTickets { kept: [] } }
+
+fn UpTickets.clear(mut t: UpTickets) {
+    for i in 0..t.kept.len() { t.kept[i].ticket.wipe() }
+    t.kept.clear()
+}
+
+/// The ticket kept last for `slot`.
+fn UpTickets.take(mut t: UpTickets, slot: u32) -> Option<tls13.Ticket> {
+    let i = t.kept.len()
+    while i > 0 {
+        i -= 1
+        if t.kept[i].slot == slot {
+            let found = t.kept.remove(i) ?? return .None
+            let UpTicket { ticket, .. } = move found
+            return .Some(move ticket)
+        }
+    }
+    .None
+}
+
+fn UpTickets.keep(mut t: UpTickets, slot: u32, move ticket: tls13.Ticket) {
+    let same: u64 = 0
+    let oldest = t.kept.len()
+    for i in 0..t.kept.len() {
+        if t.kept[i].slot != slot { continue }
+        if same == 0 { oldest = i }
+        same += 1
+    }
+    if same >= ORIGIN_TICKETS {
+        t.kept[oldest].ticket.wipe()
+        let _gone = t.kept.remove(oldest) ?? return
+    }
+    t.kept.push(UpTicket { slot, ticket: move ticket })
+}
+
+/// Keeps the ticket a session with the origin of `slot` was given, if any came since the last
+/// call.
+fn Rt.keep_ticket(mut r: Rt, slot: u32, mut s: Sock) {
+    if !s.sec.on { return }
+    match s.sec.session[0].take_ticket() {
+        .Some(t) => r.tickets.keep(slot, move t),
+        .None => {},
+    }
+}
 
 /// One read of at most `max` bytes of records. False when none came: the socket has nothing now,
 /// or its stream ended.
@@ -129,6 +229,17 @@ fn Sock.open_records(mut s: Sock, ctx: tls13.Context) -> bool {
     ok
 }
 
+/// `Sock.open_records` for the records of an origin. The first call queues the ClientHello.
+fn Sock.open_origin(mut s: Sock, trust: tls13.Trust) -> bool {
+    let ok = try { s.sec.session[0].feed_client(mut s.sec.raw, mut s.rx, mut s.tx, trust)?; true } catch { _ => false }
+    if s.sec.session[0].peer_closed() { s.eof = true }
+    ok
+}
+
+fn Sock.open_checked(mut s: Sock, trust: std.sync.Shared<tls13.Trust>) -> bool {
+    trust.with { t => s.open_origin(t) }
+}
+
 /// `Sock.fill` of an encrypted socket: reads records until one gave plaintext or the socket has
 /// no more. Answers the plaintext bytes added, and keeps `can_read`, `eof` and `dead` as
 /// `Sock.fill` does. A record that is not whole or carries no data ends no read: the socket
@@ -137,8 +248,8 @@ fn Sock.open_records(mut s: Sock, ctx: tls13.Context) -> bool {
 fn tls_fill(mut s: Sock, max: u64) -> u64 needs { sys.Os } {
     let had = s.rx.len()
     while s.rx.len() == had && s.read_records(max) {
-        // After the handshake no certificate or ticket key is looked at.
-        let ok = s.open_records(tls13.Context.new(tls13.TicketKeys.new([0; 4], [0; 32], 0)))
+        // After the handshake no certificate, root or ticket key is looked at.
+        let ok = if !s.sec.server { s.open_origin(secure.unverified()) } else { s.open_records(tls13.Context.new(tls13.TicketKeys.new([0; 4], [0; 32], 0))) }
         if !ok {
             s.flush()
             s.eof = true

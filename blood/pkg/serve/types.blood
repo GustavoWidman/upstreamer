@@ -280,6 +280,7 @@ struct Rt {
     seed: u64,
     /// The core's random bytes, seeded by its generations.
     rng: Rng,
+    tickets: UpTickets,
     /// Unix time less the monotonic clock, in nanoseconds, as the last tick found it.
     wall_offset: i64,
     /// How many cores the process runs.

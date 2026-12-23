@@ -1,0 +1,163 @@
+namespace serve
+
+/// Two ends of a loopback connection, neither of which blocks.
+fn fx_pair() -> (Sock, Sock) needs { sys.Os } fails { std.os.Errno } {
+    let l = sys.listen_tcp(.V4 { ip: std.sys.Ipv4Addr.from_bits(0x7f00_0001), port: 0 })?
+    let near = sys.connect_tcp(sys.local_addr(l)?)?
+    let far: i32 = -1
+    while far < 0 { far = try { sys.accept(l)?.fd } catch { e => { if !sys.would_block(e) { fail e }; -1 } } }
+    sys.close(l)
+    (Sock.new(near), Sock.new(far))
+}
+
+/// A certificate for `a.test`, signed by itself.
+fn fx_certs() -> secure.Certs {
+    let keys = tls13.TicketKeys.new([1, 2, 3, 4], [5; 32], 3600)
+    let pairs: Vec<secure.Pair> = [secure.Pair { names: ["a.test"], cert_path: "c", key_path: "k", cert: .Err("none"), key: .Err("none") }]
+    let (certs, _problems) = secure.Certs.load(pairs, secure.Certs.new(keys.clone()), move keys, [6; 32], FX_NOW_MS)
+    certs
+}
+
+const FX_NOW_MS: u64 = 1_800_000_000_000
+
+fn fx_name() -> tls.ServerName { tls.ServerName.Dns { name: "a.test" } }
+
+/// The edges a poller would report.
+fn fx_edges(mut s: Sock) { s.can_read = true; s.can_write = true }
+
+/// Client and server with their handshake done; `ticket` is offered.
+fn fx_ready(certs: secure.Certs, move ticket: Option<tls13.Ticket>) -> (Sock, Sock) needs { sys.Os } fails { std.os.Errno } {
+    let (c, s) = fx_pair()?
+    c.sec = Sec.over(secure.Session.client([1; 32], FX_NOW_MS, fx_name(), tls13.ALPN_H1, move ticket), false, false)
+    s.sec = Sec.over(secure.Session.server([2; 32], FX_NOW_MS), true, false)
+    assert c.open_origin(secure.unverified())
+    c.flush()
+    while !c.sec.session[0].is_ready() || !s.sec.session[0].is_ready() {
+        fx_edges(mut c)
+        fx_edges(mut s)
+        if s.read_records(READ_SIZE) { assert s.open_records(certs.tls) }
+        s.flush()
+        if c.read_records(READ_SIZE) { assert c.open_origin(secure.unverified()) }
+        c.flush()
+        assert !c.eof && !s.eof
+    }
+    (c, s)
+}
+
+fn fx_close(a: Sock, b: Sock) needs { sys.Os } { sys.close(a.fd); sys.close(b.fd) }
+
+test "a body larger than the socket's buffers arrives whole, in order and once" {
+    provide { sys.Os } {
+        let (c, s) = fx_ready(fx_certs(), .None)?
+        let body = std.bytes.Bytes.new()
+        for i in 0..1_000_000u64 { body.push_u32_be(i.to_u32()) }
+        let sent = s.send_with("head", body)
+        assert sent < body.len() && s.unsent() > 0
+        let turns: u64 = 0
+        while c.rx.len() < body.len() + 4 {
+            turns += 1
+            assert turns < 1_000_000
+            fx_edges(mut c)
+            let _ = c.fill(READ_SIZE)
+            fx_edges(mut s)
+            s.flush()
+            if s.unsent() == 0 && sent < body.len() { sent += s.send_with("", body.view_range(sent, body.len())) }
+        }
+        assert std.bytes.eq(c.rx.view_range(0, 4), "head")
+        assert std.bytes.eq(c.rx.view_range(4, c.rx.len()), body)
+        fx_close(c, s)
+    }
+}
+
+test "a read that ends inside a record goes on until the socket is empty" {
+    provide { sys.Os } {
+        let (c, s) = fx_ready(fx_certs(), .None)?
+        let body = std.bytes.Bytes.new()
+        for _i in 0..5000u64 { body.push_byte('x') }
+        s.send2(body, "")
+        // Reads of 100 bytes: the record is whole after many of them, and no edge comes between.
+        let turns: u64 = 0
+        while c.rx.len() < body.len() {
+            c.can_read = true
+            let n = c.fill(100)
+            assert n > 0 || !c.can_read
+            turns += 1
+            assert turns < 1_000_000
+        }
+        assert turns < 100_000 && std.bytes.eq(c.rx, body)
+        fx_close(c, s)
+    }
+}
+
+test "the closure alert is the end of the stream" {
+    provide { sys.Os } {
+        let (c, s) = fx_ready(fx_certs(), .None)?
+        s.send2("bye", "")
+        s.end()
+        assert s.dead
+        while !c.eof {
+            c.can_read = true
+            let _ = c.fill(READ_SIZE)
+        }
+        assert std.bytes.eq(c.rx, "bye") && !c.dead
+        fx_close(c, s)
+    }
+}
+
+test "a record that does not authenticate ends the connection with an alert" {
+    provide { sys.Os } {
+        let (c, s) = fx_ready(fx_certs(), .None)?
+        let bad: [u8; 30] = [7; 30]
+        bad[0] = 23
+        bad[1] = 3
+        bad[2] = 3
+        bad[3] = 0
+        bad[4] = 25
+        let _ = sys.write(c.fd, bad)?
+        while !s.dead {
+            s.can_read = true
+            assert s.fill(READ_SIZE) == 0
+        }
+        while !c.dead {
+            c.can_read = true
+            assert c.fill(READ_SIZE) == 0
+        }
+        fx_close(c, s)
+    }
+}
+
+test "a warm request and its response allocate nothing" {
+    provide { sys.Os } {
+        let (c, s) = fx_ready(fx_certs(), .None)?
+        let before: u64 = 0
+        for i in 0..40u64 {
+            if i == 20 { before = std.perf.heap_allocs() }
+            c.send2("a request", "")
+            while s.rx.len() == 0 { s.can_read = true; let _ = s.fill(READ_SIZE) }
+            s.rx.clear()
+            let _ = s.send_with("a head", "a body")
+            while c.rx.len() < 12 { c.can_read = true; let _ = c.fill(READ_SIZE) }
+            c.rx.clear()
+        }
+        assert std.perf.heap_allocs() == before
+        fx_close(c, s)
+    }
+}
+
+test "an origin's ticket resumes its next session and is offered once" {
+    provide { sys.Os } {
+        let certs = fx_certs()
+        let (c, s) = fx_ready(certs, .None)?
+        s.send2("x", "")
+        while c.rx.len() == 0 { c.can_read = true; let _ = c.fill(READ_SIZE) }
+        let kept = UpTickets.new()
+        match c.sec.session[0].take_ticket() { .Some(t) => kept.keep(3, move t), .None => {} }
+        fx_close(c, s)
+        assert kept.take(4) is .None
+        let ticket = kept.take(3)
+        assert ticket is .Some(_) && kept.take(3) is .None
+        let (again, server) = fx_ready(certs, move ticket)?
+        assert again.sec.session[0].resumed() && server.sec.session[0].resumed()
+        fx_close(again, server)
+    }
+}
