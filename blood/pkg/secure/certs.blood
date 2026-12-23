@@ -70,7 +70,10 @@ pub fn Certs.configured(c: Certs, name: [u8]) -> Option<Slot> {
 }
 
 /// Replaces the ticket keys, on every core alike.
-pub fn Certs.set_tickets(mut c: Certs, move tickets: tls13.TicketKeys) { c.tls.tickets = tickets }
+pub fn Certs.set_tickets(mut c: Certs, move tickets: tls13.TicketKeys) {
+    c.tls.tickets.wipe()
+    c.tls.tickets = tickets
+}
 
 /// Zeroes every private key and ticket key.
 pub fn Certs.wipe(mut c: Certs) { c.tls.wipe() }

@@ -225,3 +225,19 @@ test "tickets round trip and reject tampering" {
     let huge = std.bytes.Bytes.zeroed(4096)
     assert !keys.open(huge.view_of(), mut plain)
 }
+
+test "a wiped context opens the tickets of neither key" {
+    let first = TicketKeys.new([1, 1, 1, 1], fx_seed(1), 43200)
+    let old = std.bytes.Bytes.new()
+    first.seal("a session", [3; 12], mut old)
+    let ctx = Context.new(first.rotated([2, 2, 2, 2], fx_seed(2)))
+    let new = std.bytes.Bytes.new()
+    ctx.tickets.seal("another", [4; 12], mut new)
+    let plain = std.bytes.Bytes.new()
+    assert ctx.tickets.open(old.view_of(), mut plain) && ctx.tickets.open(new.view_of(), mut plain)
+    ctx.wipe()
+    plain.clear()
+    assert !ctx.tickets.open(old.view_of(), mut plain) && !ctx.tickets.open(new.view_of(), mut plain) && plain.len() == 0
+    let none: [u8; 32] = [0; 32]
+    assert std.bytes.eq(ctx.tickets.current.secret, none) && std.bytes.eq(ctx.tickets.previous.secret, none) && !ctx.tickets.has_previous
+}

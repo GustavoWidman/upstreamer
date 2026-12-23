@@ -35,7 +35,9 @@ pub struct TicketKey {
 /// and its tag (16), with the key id as additional data.
 pub struct TicketKeys {
     pub current: TicketKey
-    pub previous: Option<TicketKey>
+    /// The key before the last rotation, when `has_previous`.
+    pub previous: TicketKey
+    pub has_previous: bool
     pub lifetime_secs: u32
 }
 
@@ -341,17 +343,34 @@ pub fn TicketKey.new(id: [u8; 4], secret: [u8; 32]) -> TicketKey {
     TicketKey { id, secret, aead }
 }
 
+/// A key that opens nothing, where there is none.
+priv fn TicketKey.blank() -> TicketKey {
+    TicketKey { id: [0; 4], secret: [0; 32], aead: std.crypto.Wipe.wipe_blank() }
+}
+
+priv fn TicketKey.wipe(mut k: TicketKey) {
+    zero(mut k.secret)
+    k.aead.wipe()
+}
+
 /// The secret, for a process that takes over from this one.
 pub fn TicketKey.secret(k: TicketKey) -> [u8; 32] { k.secret }
 
 /// Keys with no previous key. `id` and `secret` are fresh random bytes.
 pub fn TicketKeys.new(id: [u8; 4], secret: [u8; 32], lifetime_secs: u32) -> TicketKeys {
-    TicketKeys { current: TicketKey.new(id, secret), previous: .None, lifetime_secs }
+    TicketKeys { current: TicketKey.new(id, secret), previous: TicketKey.blank(), has_previous: false, lifetime_secs }
 }
 
 /// The next rotation: a new current key, and this one's current key kept as previous.
 pub fn TicketKeys.rotated(k: TicketKeys, id: [u8; 4], secret: [u8; 32]) -> TicketKeys {
-    TicketKeys { current: TicketKey.new(id, secret), previous: .Some(TicketKey.new(k.current.id, k.current.secret)), lifetime_secs: k.lifetime_secs }
+    TicketKeys { current: TicketKey.new(id, secret), previous: TicketKey.new(k.current.id, k.current.secret), has_previous: true, lifetime_secs: k.lifetime_secs }
+}
+
+/// Zeroes both keys: no ticket is sealed or opened afterwards.
+pub fn TicketKeys.wipe(mut k: TicketKeys) {
+    k.current.wipe()
+    k.previous.wipe()
+    k.has_previous = false
 }
 
 /// Appends the ticket that seals `plain` under the current key. `nonce` must never repeat under
@@ -374,8 +393,8 @@ pub fn TicketKeys.open(k: TicketKeys, ticket: [u8], mut plain: std.bytes.Bytes) 
     if std.bytes.eq(id, k.current.id) {
         return try { k.current.aead.open(nonce, id, sealed, mut plain)?; true } catch { _ => { plain.truncate(mark); false } }
     }
-    if k.previous is .Some(prev) && std.bytes.eq(id, prev.id) {
-        return try { prev.aead.open(nonce, id, sealed, mut plain)?; true } catch { _ => { plain.truncate(mark); false } }
+    if k.has_previous && std.bytes.eq(id, k.previous.id) {
+        return try { k.previous.aead.open(nonce, id, sealed, mut plain)?; true } catch { _ => { plain.truncate(mark); false } }
     }
     false
 }
@@ -460,6 +479,5 @@ pub fn Context.configured(c: Context, name: [u8]) -> Option<u32> {
 /// Zeroes every private key and ticket key.
 pub fn Context.wipe(mut c: Context) {
     for id in mut c.identities { id.key.wipe() }
-    zero(mut c.tickets.current.secret)
-    c.tickets.current.aead.wipe()
+    c.tickets.wipe()
 }
