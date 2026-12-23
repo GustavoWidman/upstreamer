@@ -1,0 +1,182 @@
+namespace quic
+
+/// A value that is likely to sit at an edge of what a frame's field may hold.
+fn fuzz_value(mut rng: Rng) -> u64 {
+    let k = rng.u64() % 8
+    if k == 0 {
+        0
+    } else if k == 1 {
+        1
+    } else if k == 2 {
+        VARINT_MAX
+    } else if k == 3 {
+        VARINT_MAX - rng.u64() % 4
+    } else if k == 4 {
+        rng.u64() % 16
+    } else if k == 5 {
+        rng.u64() % 70000
+    } else if k == 6 {
+        1u64 << (rng.u64() % 62)
+    } else {
+        rng.u64() & VARINT_MAX
+    }
+}
+
+fn fuzz_id(mut rng: Rng) -> u64 {
+    if rng.u64() % 4 != 0 { rng.u64() % 48 } else { fuzz_value(mut rng) }
+}
+
+fn fuzz_bytes(mut rng: Rng, mut out: std.bytes.Bytes, n: u64) {
+    for _ in 0..n { out.push_byte(rng.byte()) }
+}
+
+/// Appends one frame of a random type with random fields, well formed more often than not.
+fn fuzz_frame(mut rng: Rng, mut out: std.bytes.Bytes) {
+    let ty = rng.u64() % 0x20
+    out.push_byte(ty.to_u8())
+    if ty == 2 || ty == 3 {
+        let largest = if rng.u64() % 2 == 0 { rng.u64() % 64 } else { fuzz_value(mut rng) }
+        put_varint(mut out, largest)
+        put_varint(mut out, fuzz_value(mut rng))
+        let count = rng.u64() % 4
+        put_varint(mut out, count)
+        put_varint(mut out, if rng.u64() % 2 == 0 { rng.u64() % (largest % 64 + 1) } else { fuzz_value(mut rng) })
+        for _ in 0..(2 * count) { put_varint(mut out, rng.u64() % 4) }
+        if ty == 3 {
+            for _ in 0..3u64 { put_varint(mut out, fuzz_value(mut rng)) }
+        }
+    } else if ty == 4 {
+        put_varint(mut out, fuzz_id(mut rng))
+        put_varint(mut out, fuzz_value(mut rng))
+        put_varint(mut out, fuzz_value(mut rng))
+    } else if ty == 5 || ty == 0x11 || ty == 0x15 {
+        put_varint(mut out, fuzz_id(mut rng))
+        put_varint(mut out, fuzz_value(mut rng))
+    } else if ty == 6 {
+        put_varint(mut out, fuzz_value(mut rng))
+        let n = rng.u64() % 40
+        put_varint(mut out, n)
+        fuzz_bytes(mut rng, mut out, n)
+    } else if ty == 7 {
+        let n = rng.u64() % 20
+        put_varint(mut out, n)
+        fuzz_bytes(mut rng, mut out, n)
+    } else if ty >= 8 && ty <= 0x0f {
+        put_varint(mut out, fuzz_id(mut rng))
+        if ty & 4 != 0 { put_varint(mut out, if rng.u64() % 2 == 0 { rng.u64() % 3000 } else { fuzz_value(mut rng) }) }
+        let n = rng.u64() % 200
+        if ty & 2 != 0 { put_varint(mut out, n) }
+        fuzz_bytes(mut rng, mut out, n)
+    } else if ty == 0x10 || ty == 0x12 || ty == 0x13 || ty == 0x14 || ty == 0x16 || ty == 0x17 || ty == 0x19 {
+        put_varint(mut out, fuzz_value(mut rng))
+    } else if ty == 0x18 {
+        let seq = if rng.u64() % 2 == 0 { rng.u64() % 12 } else { fuzz_value(mut rng) }
+        put_varint(mut out, seq)
+        put_varint(mut out, if rng.u64() % 2 == 0 { rng.u64() % (seq % 12 + 1) } else { fuzz_value(mut rng) })
+        let n = if rng.u64() % 8 == 0 { rng.u64() % 24 } else { 1 + rng.u64() % 20 }
+        out.push_byte(n.to_u8())
+        fuzz_bytes(mut rng, mut out, n + 16)
+    } else if ty == 0x1a || ty == 0x1b {
+        fuzz_bytes(mut rng, mut out, 8)
+    } else if ty == 0x1c || ty == 0x1d {
+        put_varint(mut out, fuzz_value(mut rng))
+        if ty == 0x1c { put_varint(mut out, fuzz_value(mut rng)) }
+        let n = rng.u64() % 12
+        put_varint(mut out, n)
+        fuzz_bytes(mut rng, mut out, n)
+    }
+}
+
+/// Sends the server a packet that opens under the client's keys of `space`, with a payload
+/// that the client would never write.
+fn Sim.inject(mut s: Sim, space: u64, payload: [u8]) {
+    if !s.client.conns[0].live || !s.client.conns[0].spaces[space].tx.live { return }
+    let out = std.bytes.Bytes.new()
+    s.client.env.payload.clear()
+    s.client.env.payload.push_bytes(payload)
+    if space == SPACE_INITIAL { s.client.env.payload.resize(1150, 0) }
+    s.client.conns[0].seal(mut s.client.env, s.now, mut out, space, false, false)
+    s.server.receive(s.now, s.caddr, s.saddr, (s.rng.u64() % 4).to_u8(), mut out.slice_mut(0, out.len()), s.ctx)
+}
+
+test "frames no client would send never trap a server, at any level" (seed: u64) {
+    let rng = Rng.new(key32((seed + 100).to_u8()))
+    let payload = std.bytes.Bytes.new()
+    for round in 0..40u64 {
+        let s = Sim.new(seed * 1000 + round, Net.clean())
+        s.lenient = true
+        let space = rng.u64() % 4
+        if space == 0 {
+            // Before anything else arrived, at the first level.
+            s.flush()
+        } else if space == 1 {
+            // In the middle of the handshake.
+            for _ in 0..(1 + rng.u64() % 3) {
+                s.app()
+                let _ = s.step(s.now + 1000 * MS)
+            }
+        } else {
+            assert s.connect()
+            s.start(1 + rng.u64() % 3, rng.u64() % 5000)
+            s.run((rng.u64() % 30) * MS)
+        }
+        for _ in 0..(1 + rng.u64() % 12) {
+            payload.clear()
+            for _ in 0..(1 + rng.u64() % 4) { fuzz_frame(mut rng, mut payload) }
+            let level = if space >= 2 { SPACE_APP } else if rng.u64() % 2 == 0 { SPACE_INITIAL } else { SPACE_HANDSHAKE }
+            s.inject(level, payload.view_of())
+            s.app()
+            if rng.u64() % 2 == 0 { let _ = s.step(s.now + 50 * MS) }
+        }
+        s.run(500 * MS)
+        assert s.server.connections() <= 1
+        // What a hostile client made the server hold is bounded by its windows.
+        assert s.server.env.pool.used <= 400
+        s.run(40000 * MS)
+        assert s.server.connections() == 0 && s.server.env.pool.used == 0
+        assert s.server.env.cids.len() == 0 && s.server.env.tokens.len() == 0
+    }
+}
+
+test "random and damaged datagrams never trap a server" (seed: u64) {
+    let rng = Rng.new(key32((seed + 50).to_u8()))
+    let s = Sim.new(seed, Net.clean())
+    assert s.connect()
+    s.start(2, 20000)
+    s.run(20 * MS)
+    let d = std.bytes.Bytes.new()
+    let cid = Cid.from_key(s.server.conns[0].lcids[0].key)
+    for _ in 0..3000u64 {
+        d.clear()
+        let n = 1 + rng.u64() % 1400
+        fuzz_bytes(mut rng, mut d, n)
+        let kind = rng.u64() % 6
+        if kind == 0 && n > 9 {
+            // A short header for the connection's own id.
+            d.set(0, 0x40 | (d.byte(0) & 0x3f))
+            for i in 0..8u64 { d.set(1 + i, cid.b[i]) }
+        } else if kind == 1 && n > 30 {
+            // A long header of version 1 for the connection's own id.
+            d.set(0, 0xc0 | (d.byte(0) & 0x3f))
+            d.put_u32_be(1, 1)
+            d.set(5, 8)
+            for i in 0..8u64 { d.set(6 + i, cid.b[i]) }
+            d.set(14, d.byte(14) % 24)
+        } else if kind == 2 && n > 30 {
+            // A first packet for a connection there is none of.
+            d.set(0, 0xc0 | (d.byte(0) & 0x0f))
+            d.put_u32_be(1, 1)
+            d.set(5, 8 + d.byte(5) % 13)
+        } else if kind == 3 && n > 7 {
+            d.set(0, 0x80 | d.byte(0))
+            d.put_u32_be(1, 0)
+        }
+        let from = if rng.u64() % 2 == 0 { s.caddr } else { Addr.v4(192, 0, 2, rng.byte(), 7) }
+        s.server.receive(s.now, from, s.saddr, rng.byte() % 4, mut d.slice_mut(0, n), s.ctx)
+        if rng.u64() % 64 == 0 { let _ = s.step(s.now + MS) }
+    }
+    // The connection that was there is none the worse.
+    assert s.finish(60000 * MS)
+    assert s.server.connections() <= 1 + 256
+    assert !s.closed[0] && !s.closed[1]
+}

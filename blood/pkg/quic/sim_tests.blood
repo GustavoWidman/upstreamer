@@ -53,6 +53,8 @@ struct Sim {
     flights: u64,
     /// The server's application leaves its streams unread.
     deaf: bool,
+    /// The client's application does not check what comes back: something else writes too.
+    lenient: bool,
     unread: Vec<u64>,
     // The server's streams: bytes read and not written back, and how far they are written.
     echo: Vec<std.bytes.Bytes>,
@@ -119,7 +121,7 @@ fn Sim.with(seed: u64, net: Net, move server: Config, move client: Config) -> Si
         rng: Rng.new(key32(seed.to_u8())), net, caddr: Addr.v4(10, 0, 0, 2, 40000),
         saddr: Addr.v4(10, 0, 0, 1, 443), buf: std.bytes.Bytes.new(), conn: none, sconn: none,
         connected: [false, false], closed: [false, false], reason: [Reason.TimedOut, Reason.TimedOut],
-        datagrams: [0u64, 0u64], bytes: [0u64, 0u64], drop_server: 0, path_mtu: 65535, flights: 0, deaf: false, unread: [],
+        datagrams: [0u64, 0u64], bytes: [0u64, 0u64], drop_server: 0, path_mtu: 65535, flights: 0, deaf: false, lenient: false, unread: [],
         echo: [], echo_at: [], ended: [], finished: [], size: 0, sent: [], got: [], fin: [],
         done: [], completed: 0, resets: 0, stops: 0, allocs: 0,
     }
@@ -304,10 +306,12 @@ fn Sim.client_read(mut s: Sim, stream: u64) {
     while true {
         s.buf.clear()
         let r = s.client.read(s.conn, stream, mut s.buf, 65536)
-        for i in 0..r.n { assert s.buf.byte(i) == echo_byte(stream, s.got[k] + i) }
+        if !s.lenient {
+            for i in 0..r.n { assert s.buf.byte(i) == echo_byte(stream, s.got[k] + i) }
+        }
         s.got[k] += r.n
-        if r.end {
-            assert s.got[k] == s.size && !s.done[k]
+        if r.end && !s.done[k] {
+            assert s.lenient || s.got[k] == s.size
             s.done[k] = true
             s.completed += 1
         }
