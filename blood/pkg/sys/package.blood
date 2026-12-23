@@ -8,7 +8,8 @@ Package {
         symbols: [
             "accept", "accept4", "bind", "close", "connect", "epoll_create1", "epoll_ctl", "epoll_wait",
             "eventfd", "fcntl", "fstat", "getpeername", "getsockname", "getsockopt", "ioctl", "kevent",
-            "kqueue", "listen", "memmove", "open", "recv", "send", "sendfile", "setsockopt", "shutdown", "signal",
+            "kqueue", "listen", "memmove", "open", "recv", "recvmmsg", "recvmsg", "send",
+            "sendfile", "sendmsg", "setsockopt", "shutdown", "signal",
             "socket", "stat", "write", "writev",
         ]
     }

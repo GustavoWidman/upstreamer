@@ -17,6 +17,8 @@ pub shareable extern service Calls {
     /// Copies nothing and returns its first argument: the address of `d`.
     priv fn address(@ptr d: [u8], from: u64, n: u64) -> Option<std.ffi.Ptr<u8>> = "memmove"
 
+    priv fn address_of_words(@ptr d: [u64], from: u64, n: u64) -> Option<std.ffi.Ptr<u8>> = "memmove"
+
     priv fn socket(family: i32, kind: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
     priv fn bind(fd: i32, @ptr addr: [u8], len: u32) -> i32 fails { std.os.Errno } = "bind"
     priv fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
@@ -39,6 +41,12 @@ pub shareable extern service Calls {
     priv fn stat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "stat"
     priv fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat"
 
+    priv fn sendmsg(fd: i32, @ptr header: [u8], flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+
+    @target(os: "linux")
+    priv fn recvmmsg(fd: i32, @ptr mut headers: [u8], n: u32, flags: i32, timeout: u64) -> i32 fails { std.os.Errno } = "recvmmsg"
+    @target(os: "macos")
+    priv fn recvmsg(fd: i32, @ptr mut header: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
     @target(os: "linux")
     priv fn accept4(fd: i32, @ptr mut addr: [u8], @ptr mut len: [u32], flags: i32) -> i32 fails { std.os.Errno } = "accept4"
     @target(os: "linux")
@@ -71,6 +79,11 @@ pub bundle Os = { Calls, std.os.Libc }
 @inline
 priv fn address(d: [u8]) -> u64 needs { Os } {
     match Calls.address(d, 0, 0) { .Some(p) => p.raw(), .None => 0 }
+}
+
+@inline
+priv fn address_of_words(d: [u64]) -> u64 needs { Os } {
+    match Calls.address_of_words(d, 0, 0) { .Some(p) => p.raw(), .None => 0 }
 }
 
 /// Makes a write to a closed peer fail with `EPIPE` in the whole process, where the default is

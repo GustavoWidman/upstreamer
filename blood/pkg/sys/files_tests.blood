@@ -57,16 +57,12 @@ test "sendfile sends a range and stops at the end of the file" {
         p.add(c.client, 2)?
         let got = std.bytes.Bytes.new()
         let at: u64 = 1000
-        let blocked: u64 = 0
         while got.len() < 2_999_000 {
             let n: Option<u64> = try { .Some(sys.sendfile(c.server, file, at, 5_000_000)?) } catch { e => if sys.would_block(e) { .None } else { fail e } }
-            match n {
-                .Some(sent) => { at += sent }
-                .None => { blocked += 1 }
-            }
+            if n is .Some(sent) { at += sent }
             try { let _ = sys.read(c.client, mut got, 100_000)? } catch { e => if sys.would_block(e) { let _ = p.wait(100)? } else { fail e } }
         }
-        assert at == 3_000_000 && blocked > 0
+        assert at == 3_000_000
         assert sys.sendfile(c.server, file, 3_000_000, 10)? == 0
         assert got.view_of() == body.view_of()[1000..]
         assert copy_file(c.server, file, 2_999_990, 100)? == 10

@@ -1,0 +1,116 @@
+namespace sys
+
+priv fn received(mut u: Udp) -> u64 needs { Os } fails { std.os.Errno } {
+    let p = Poller.open()?
+    p.add_reader(u.fd(), 1)?
+    let _ = p.wait(2000)?
+    Poller.close(move p)
+    u.receive()?
+}
+
+priv fn text(mut u: Udp, i: u64) -> Vec<u8> { let d = u.datagram(i); u.data(d).to_vec() }
+
+priv fn ping(bound: std.sys.SocketAddr, client: std.sys.SocketAddr, server: std.sys.SocketAddr) needs { Os } fails { std.os.Errno } {
+    let s = Udp.open(bound)?
+    let c = Udp.open(client)?
+    let to = server.with_port(s.local().port())
+    for ecn in 0..4u64 {
+        assert c.send(to, c.local().ip(), ecn.to_u8(), b"ping", 0)? == 4
+        assert received(mut s)? == 1
+        let d = s.datagram(0)
+        assert d.from == c.local()
+        assert d.to == to
+        assert d.ecn == ecn.to_u8()
+        assert text(mut s, 0).view_of() == b"ping"
+        // The answer leaves from the address the client wrote to.
+        assert s.send(d.from, d.to.ip(), 0, b"pong", 0)? == 4
+        assert received(mut c)? == 1
+        assert c.datagram(0).from == to
+    }
+    assert try { let _ = s.receive()?; false } catch { e => would_block(e) }
+    Udp.close(move s)
+    Udp.close(move c)
+}
+
+test "a datagram tells both its addresses and its congestion bits" {
+    provide { Os } {
+        ping(LOOPBACK, LOOPBACK, LOOPBACK)?
+        ping(.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 0, scope_id: 0 }, .V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 0, scope_id: 0 }, .V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 0, scope_id: 0 })?
+    }
+}
+
+test "a socket bound to every address answers from the one written to" {
+    provide { Os } {
+        // Linux has all of 127.0.0.0/8, macOS only its first address.
+        let host: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.from_bits(if std.os.linux() { 0x7f00_0105 } else { 0x7f00_0001 }), port: 0 }
+        ping(.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: 0 }, LOOPBACK, host)?
+        ping(.V6 { ip: std.sys.Ipv6Addr.UNSPECIFIED, port: 0, scope_id: 0 }, .V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 0, scope_id: 0 }, .V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 0, scope_id: 0 })?
+    }
+}
+
+test "one send of many datagrams keeps their borders" {
+    provide { Os } {
+        let s = Udp.open(LOOPBACK)?
+        let c = Udp.open(LOOPBACK)?
+        let body: Vec<u8> = []
+        for i in 0..100_050u64 { body.push((i / 1200).to_u8()) }
+        let at: u64 = 0
+        let seen: u64 = 0
+        while at < body.len() {
+            at += c.send(s.local(), c.local().ip(), 1, body.view_of()[at..], 1200)?
+            while seen * 1200 < at {
+                let n = received(mut s)?
+                assert n > 0
+                for i in 0..n {
+                    let d = text(mut s, i)
+                    assert d.len() == (if seen == 83 { 450u64 } else { 1200 })
+                    assert d[0] == seen.to_u8() && d[d.len() - 1] == seen.to_u8()
+                    assert s.datagram(i).ecn == 1
+                    seen += 1
+                }
+            }
+        }
+        assert seen == 84
+        assert !std.os.linux() || c.segments
+        // Without segmentation offload each datagram is a call of its own.
+        c.segments = false
+        assert c.send(s.local(), c.local().ip(), 0, body.view_of()[..2500], 1200)? == 2500
+        let n: u64 = 0
+        while n < 3 { n += received(mut s)? }
+        assert n == 3
+        Udp.close(move s)
+        Udp.close(move c)
+    }
+}
+
+test "a datagram may be empty or as large as the network takes" {
+    provide { Os } {
+        let s = Udp.open(LOOPBACK)?
+        let c = Udp.open(LOOPBACK)?
+        let big: Vec<u8> = Vec.filled(9000, 7u8)
+        assert c.send(s.local(), c.local().ip(), 0, big, 0)? == 9000
+        assert received(mut s)? == 1
+        assert s.datagram(0).len == 9000
+        // Larger than any datagram: lost, not an error.
+        let huge: Vec<u8> = Vec.filled(70_000, 7u8)
+        assert c.send(s.local(), c.local().ip(), 0, huge, 0)? == 70_000
+        assert try { let _ = s.receive()?; false } catch { e => would_block(e) }
+        Udp.close(move s)
+        Udp.close(move c)
+    }
+}
+
+test "control data of any shape is read inside its bounds" (seed: u64) {
+    let state: u64 = seed * 7919 + 1
+    for _round in 0..2000 {
+        let d: Vec<u8> = []
+        for i in 0..128u64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            // Small numbers where lengths, levels and kinds stand.
+            let r = (state >> 33).to_u32()
+            d.push(if i % 4 == 0 { (r % 72).to_u8() } else if r % 8 == 0 { (r >> 8 & 255).to_u8() } else { 0 })
+        }
+        let c = read_control(d, (state >> 40) % 200, LOOPBACK)
+        assert c.ecn < 4
+    }
+}

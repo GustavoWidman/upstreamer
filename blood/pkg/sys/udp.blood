@@ -1,0 +1,346 @@
+namespace sys
+
+/// Asked of the kernel for each direction; above its limit it gives what it has.
+priv const UDP_BUFFER: i32 = 4 * 1024 * 1024
+
+/// Messages one receive takes from the kernel at most.
+priv const SLOTS: u64 = 16
+/// Room of one message: the largest datagram, or a run of datagrams the kernel joined.
+priv const SLOT: u64 = 65536
+/// Room of the control data of one message: a packet info of either family, a traffic class and
+/// a segment size fit in half of it.
+priv const CONTROL: u64 = 128
+/// Bytes of a `struct mmsghdr` on 64-bit Linux: a `struct msghdr` of 56 and the length received.
+priv const MMSGHDR: u64 = 64
+/// Datagrams and bytes one segmented send takes at most.
+priv const SEGMENTS: u64 = 64
+priv const SEGMENTED: u64 = 65000
+
+/// One datagram received.
+@derive(Copy)
+pub struct Datagram {
+    from: std.sys.SocketAddr,
+    /// The address it was sent to, which is the address to answer from.
+    to: std.sys.SocketAddr,
+    /// The two congestion bits of its IP header.
+    ecn: u8,
+    /// Its place in the receive buffer, for [[Udp.data]].
+    start: u64,
+    len: u64,
+}
+
+/// A UDP socket of one core with the memory of its messages.
+///
+/// The kernel writes through addresses into the buffers below, so they are never resized.
+pub struct Udp {
+    priv fd: i32,
+    priv local: std.sys.SocketAddr,
+    /// Bound to every address: each answer names the address it leaves from.
+    priv any: bool,
+    /// Whether the kernel cuts one buffer into datagrams (UDP_SEGMENT).
+    priv segments: bool,
+    priv data: std.bytes.Bytes,
+    priv names: Vec<u8>,
+    priv controls: Vec<u8>,
+    /// `struct iovec` of each slot.
+    priv iovs: Vec<u64>,
+    /// `struct mmsghdr` of each slot on Linux, one `struct msghdr` on macOS.
+    priv headers: Vec<u8>,
+    priv send_name: Vec<u8>,
+    priv send_control: Vec<u8>,
+    priv send_iov: Vec<u64>,
+    priv send_header: Vec<u8>,
+    priv got: Vec<Datagram>,
+}
+
+/// Binds one core's socket to `addr`, shared with the other cores' as in [[listen_tcp]].
+pub fn Udp.open(addr: std.sys.SocketAddr) -> Udp needs { Os } fails { std.os.Errno } {
+    let fd = open_bound(addr, 2)?
+    errdefer sys.close(fd)
+    let linux = std.os.linux()
+    set_option(fd, sol_socket(), if linux { 8 } else { 0x1002 }, UDP_BUFFER) ?? ()
+    set_option(fd, sol_socket(), if linux { 7 } else { 0x1001 }, UDP_BUFFER) ?? ()
+    let segments = false
+    if addr.is_v4() {
+        // IP_PKTINFO or IP_RECVDSTADDR, then IP_RECVTOS, then no fragments: IP_MTU_DISCOVER with
+        // IP_PMTUDISC_PROBE or IP_DONTFRAG.
+        set_option(fd, IPPROTO_IP, if linux { 8 } else { 7 }, 1)?
+        set_option(fd, IPPROTO_IP, if linux { 13 } else { 27 }, 1) ?? ()
+        set_option(fd, IPPROTO_IP, if linux { 10 } else { 28 }, if linux { 3 } else { 1 }) ?? ()
+    } else {
+        // IPV6_RECVPKTINFO, IPV6_RECVTCLASS, IPV6_DONTFRAG
+        set_option(fd, IPPROTO_IPV6, if linux { 49 } else { 61 }, 1)?
+        set_option(fd, IPPROTO_IPV6, if linux { 66 } else { 35 }, 1)?
+        set_option(fd, IPPROTO_IPV6, 62, 1) ?? ()
+        if linux { set_option(fd, IPPROTO_IPV6, 23, 3) ?? () }
+    }
+    if linux {
+        // UDP_GRO, and whether UDP_SEGMENT is known.
+        set_option(fd, 17, 104, 1) ?? ()
+        segments = try { set_option(fd, 17, 103, 0)?; true } catch { _ => false }
+    }
+    let local = local_addr(fd)?
+    let any = match local {
+        .V4 { ip, .. } => ip == std.sys.Ipv4Addr.UNSPECIFIED,
+        .V6 { ip, .. } => ip == std.sys.Ipv6Addr.UNSPECIFIED,
+    }
+    let slots: u64 = SLOTS
+    let u = Udp {
+        fd, local, any, segments,
+        data: std.bytes.Bytes.zeroed(slots * SLOT),
+        names: Vec.filled(slots * ADDR_MAX, 0u8),
+        controls: Vec.filled(slots * CONTROL, 0u8),
+        iovs: Vec.filled(slots * 2, 0u64),
+        headers: Vec.filled(slots * MMSGHDR, 0u8),
+        send_name: Vec.filled(ADDR_MAX, 0u8),
+        send_control: Vec.filled(CONTROL, 0u8),
+        send_iov: Vec.filled(2, 0u64),
+        send_header: Vec.filled(MMSGHDR, 0u8),
+        got: Vec.with_capacity(slots * SEGMENTS),
+    }
+    for i in 0..slots {
+        u.iovs[i * 2] = address(u.data.view_of()) + i * SLOT
+        u.iovs[i * 2 + 1] = SLOT
+    }
+    u
+}
+
+pub fn Udp.close(move u: Udp) needs { Os } { sys.close(u.fd) }
+
+/// The descriptor, for [[Poller.add]].
+pub fn Udp.fd(u: Udp) -> i32 { u.fd }
+
+/// The address the socket is bound to.
+pub fn Udp.local(u: Udp) -> std.sys.SocketAddr { u.local }
+
+/// Writes a `struct msghdr`. The control length and the number of buffers are 64 bits wide on
+/// Linux and 32 on macOS, which moves the flags.
+priv fn write_header(mut h: [u8], at: u64, name: u64, name_len: u32, iov: u64, control: u64, control_len: u64) {
+    put_le64(mut h, at, name)
+    put_le64(mut h, at + 8, name_len.to_u64())
+    put_le64(mut h, at + 16, iov)
+    put_le64(mut h, at + 24, 1)
+    put_le64(mut h, at + 32, if control_len == 0 { 0 } else { control })
+    put_le64(mut h, at + 40, control_len)
+    if std.os.linux() { put_le64(mut h, at + 48, 0) }
+}
+
+/// Receives what waits, up to 16 messages on Linux and as many calls on macOS, and answers how
+/// many datagrams [[Udp.datagram]] has. `would_block` when nothing waits. What it received
+/// before is gone.
+///
+/// The queue may hold more after a call that succeeds: call until `would_block`.
+pub fn Udp.receive(mut u: Udp) -> u64 needs { Os } fails { std.os.Errno } {
+    u.got.clear()
+    if std.os.linux() {
+        for i in 0..SLOTS { u.arm(i, i * MMSGHDR) }
+        // MSG_DONTWAIT, and no timeout.
+        let n = loop {
+            break try { Calls.recvmmsg(u.fd, mut u.headers, SLOTS.to_u32(), 0x40, 0)? } catch {
+                e => if interrupted(e) { continue } else { fail e }
+            }
+        }
+        for i in 0..n.to_u64() {
+            let at = i * MMSGHDR
+            let len = le32(u.headers, at + 56).to_u64()
+            u.take(i, len, std.bytes.load_u64_le(u.headers, at + 40), le32(u.headers, at + 48))
+        }
+    } else {
+        for i in 0..SLOTS {
+            u.arm(i, 0)
+            let n = try { Calls.recvmsg(u.fd, mut u.headers, 0x80)? } catch {
+                e => if u.got.len() > 0 { break } else if interrupted(e) { continue } else { fail e }
+            }
+            u.take(i, n.to_u64(), le32(u.headers, 40).to_u64(), le32(u.headers, 44))
+        }
+    }
+    u.got.len()
+}
+
+/// Points the message header at `at` to slot `i`. The kernel overwrites its lengths each time.
+priv fn Udp.arm(mut u: Udp, i: u64, at: u64) needs { Os } {
+    let name = address(u.names) + i * ADDR_MAX
+    let iov = address_of_words(u.iovs) + i * 16
+    let control = address(u.controls) + i * CONTROL
+    write_header(mut u.headers, at, name, ADDR_MAX.to_u32(), iov, control, CONTROL)
+}
+
+/// Records the datagrams of the message in slot `i`.
+priv fn Udp.take(mut u: Udp, i: u64, len: u64, control_len: u64, flags: u32) {
+    // MSG_TRUNC: more than a slot, which no UDP datagram is.
+    if (flags & (if std.os.linux() { 0x20u32 } else { 0x10 })) != 0 || len > SLOT { return }
+    let name = i * ADDR_MAX
+    let from = decode_addr(u.names.view_of()[name..name + ADDR_MAX])
+    let c = read_control(u.controls.view_of()[i * CONTROL..(i + 1) * CONTROL], control_len, u.local)
+    let start = i * SLOT
+    let segment = if c.segment == 0 { len } else { c.segment }
+    let at: u64 = 0
+    while true {
+        let left = len - at
+        let n = if left < segment { left } else { segment }
+        u.got.push(Datagram { from, to: c.to, ecn: c.ecn, start: start + at, len: n })
+        at += n
+        if at >= len { break }
+    }
+}
+
+@derive(Copy)
+priv struct Control { to: std.sys.SocketAddr, ecn: u8, segment: u64 }
+
+/// Length and alignment of a `struct cmsghdr`: 16 and 8 bytes on Linux, 12 and 4 on macOS.
+@inline
+priv fn cmsg_head() -> u64 { if std.os.linux() { 16 } else { 12 } }
+@inline
+priv fn cmsg_align(n: u64) -> u64 { if std.os.linux() { (n + 7) & ~7u64 } else { (n + 3) & ~3u64 } }
+
+/// Reads the control messages in the first `len` bytes of `d`.
+priv fn read_control(d: [u8], len: u64, local: std.sys.SocketAddr) -> Control {
+    let c = Control { to: local, ecn: 0, segment: 0 }
+    let end = if len < d.len() { len } else { d.len() }
+    let head = cmsg_head()
+    let linux = std.os.linux()
+    let at: u64 = 0
+    while at + head <= end {
+        // The upper half of Linux's 64-bit length is zero.
+        let size = le32(d, at).to_u64()
+        if size < head || size > end - at { break }
+        let level = le32(d, if linux { at + 8 } else { at + 4 })
+        let kind = le32(d, if linux { at + 12 } else { at + 8 })
+        let body = d[at + head..at + size]
+        let n = body.len()
+        if level == 0 {
+            if linux && kind == 8 && n >= 12 {
+                c.to = .V4 { ip: std.sys.Ipv4Addr.from_bits(be32(body, 8)), port: local.port() }
+            } else if !linux && kind == 7 && n >= 4 {
+                c.to = .V4 { ip: std.sys.Ipv4Addr.from_bits(be32(body, 0)), port: local.port() }
+            } else if kind == (if linux { 1u32 } else { 27 }) && n >= 1 {
+                c.ecn = body[0] & 3
+            }
+        } else if level == 41 {
+            if kind == (if linux { 50u32 } else { 46 }) && n >= 20 {
+                let ip = v6_at(body, 0)
+                // Only a link-local address needs its interface to be answered from.
+                let scope_id: u32 = if (ip.hi >> 54) == 0x3fa { le32(body, 16) } else { 0 }
+                c.to = .V6 { ip, port: local.port(), scope_id }
+            } else if kind == (if linux { 67u32 } else { 36 }) && n >= 1 {
+                c.ecn = body[0] & 3
+            }
+        } else if linux && level == 17 && kind == 104 && n >= 4 {
+            c.segment = le32(body, 0).to_u64()
+        }
+        at += cmsg_align(size)
+    }
+    c
+}
+
+/// Datagram `i` of the last receive.
+@inline
+pub fn Udp.datagram(u: Udp, i: u64) -> Datagram { u.got[i] }
+
+/// The bytes of a datagram of the last receive, which its reader may write over.
+pub fn Udp.data(mut u: Udp, d: Datagram) -> [u8] { u.data.slice_mut(d.start, d.start + d.len) }
+
+/// Sends `d` to `to` as datagrams of `segment` bytes, the last one possibly shorter, and answers
+/// how many bytes left; a caller goes on from there. On Linux up to 64 datagrams leave in one
+/// call.
+///
+/// `from` is the local address a client wrote to, which counts only for a socket bound to every
+/// address, and `ecn` the two congestion bits. Fails with `would_block` when nothing left because
+/// the socket is full. A datagram the network cannot take counts as sent: UDP may lose it, and
+/// what stands on top finds out.
+pub fn Udp.send(mut u: Udp, to: std.sys.SocketAddr, from: std.sys.IpAddr, ecn: u8, d: [u8], segment: u64) -> u64 needs { Os } fails { std.os.Errno } {
+    let size = if segment == 0 { d.len() } else { segment }
+    let sent: u64 = 0
+    while sent < d.len() {
+        let left = d.len() - sent
+        let many = if u.segments && size < left && size < SEGMENTED { run(left, size) } else { 1 }
+        let n = if many * size < left { many * size } else { left }
+        let name_len = encode_addr(to, mut u.send_name)
+        let control = u.write_control(from, ecn & 3, if many > 1 { size } else { 0 })
+        u.send_iov[0] = address(d) + sent
+        u.send_iov[1] = n
+        write_header(mut u.send_header, 0, address(u.send_name), name_len, address_of_words(u.send_iov), address(u.send_control), control)
+        try { let _ = Calls.sendmsg(u.fd, u.send_header, if std.os.linux() { 0x4040 } else { 0x80 })? } catch { e => {
+            if interrupted(e) { continue }
+            if would_block(e) || e.code == std.os.ENOBUFS {
+                if sent > 0 { return sent }
+                fail std.os.Errno { code: std.os.EAGAIN }
+            }
+            // Some network drivers cannot cut a buffer into datagrams, and say so only here.
+            if many > 1 && (e.code == std.os.EIO || e.code == std.os.EINVAL) { u.segments = false; continue }
+        } }
+        sent += n
+    }
+    sent
+}
+
+/// How many datagrams of `size` bytes go in one segmented send, of the `left` bytes there are.
+priv fn run(left: u64, size: u64) -> u64 {
+    let there = (left + size - 1) / size
+    let fit = SEGMENTED / size
+    let most = if fit < SEGMENTS { fit } else { SEGMENTS }
+    if there < most { there } else { most }
+}
+
+/// Writes the control messages of a send and answers their length.
+priv fn Udp.write_control(mut u: Udp, from: std.sys.IpAddr, ecn: u8, segment: u64) -> u64 {
+    let linux = std.os.linux()
+    let head = cmsg_head()
+    let at: u64 = 0
+    if u.any {
+        match from {
+            .V4(ip) => {
+                if ip != std.sys.Ipv4Addr.UNSPECIFIED && u.local.is_v4() {
+                    if linux {
+                        // struct in_pktinfo: interface, address to send from, address
+                        let b = u.cmsg(mut at, 0, 8, 12)
+                        put_le32(mut u.send_control, b, 0)
+                        put_be32(mut u.send_control, b + 4, ip.bits())
+                        put_le32(mut u.send_control, b + 8, 0)
+                    } else {
+                        let b = u.cmsg(mut at, 0, 7, 4)
+                        put_be32(mut u.send_control, b, ip.bits())
+                    }
+                }
+            }
+            .V6(ip) => {
+                if ip != std.sys.Ipv6Addr.UNSPECIFIED && !u.local.is_v4() {
+                    // struct in6_pktinfo: address, interface
+                    let b = u.cmsg(mut at, 41, if linux { 50 } else { 46 }, 20)
+                    put_be32(mut u.send_control, b, (ip.hi >> 32).to_u32())
+                    put_be32(mut u.send_control, b + 4, (ip.hi & 0xffff_ffff).to_u32())
+                    put_be32(mut u.send_control, b + 8, (ip.lo >> 32).to_u32())
+                    put_be32(mut u.send_control, b + 12, (ip.lo & 0xffff_ffff).to_u32())
+                    put_le32(mut u.send_control, b + 16, 0)
+                }
+            }
+        }
+    }
+    if ecn != 0 {
+        let b = if u.local.is_v4() { u.cmsg(mut at, 0, if linux { 1 } else { 3 }, 4) } else { u.cmsg(mut at, 41, if linux { 67 } else { 36 }, 4) }
+        put_le32(mut u.send_control, b, ecn.to_u32())
+    }
+    if segment != 0 {
+        // UDP_SEGMENT takes 16 bits; the buffer's zeroes after them are padding.
+        let b = u.cmsg(mut at, 17, 103, 2)
+        u.send_control[b] = (segment & 255).to_u8()
+        u.send_control[b + 1] = (segment >> 8).to_u8()
+    }
+    at
+}
+
+/// Writes the head of a control message with `len` bytes at `at`, moves `at` past it and answers
+/// where its bytes go.
+priv fn Udp.cmsg(mut u: Udp, mut at: u64, level: u32, kind: u32, len: u64) -> u64 {
+    let head = cmsg_head()
+    let start = at
+    if std.os.linux() {
+        put_le64(mut u.send_control, start, head + len)
+    } else {
+        put_le32(mut u.send_control, start, (head + len).to_u32())
+    }
+    put_le32(mut u.send_control, start + head - 8, level)
+    put_le32(mut u.send_control, start + head - 4, kind)
+    at = start + cmsg_align(head + len)
+    start + head
+}
