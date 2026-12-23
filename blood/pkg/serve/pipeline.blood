@@ -12,18 +12,18 @@ namespace serve
 /// 4. An error status, from the outcome or from what answered, goes through the site's error
 ///    routes once; an error there answers bare.
 /// 5. The final header edits, then the driver writes the response.
-fn handle(mut r: Rt, g: Generation, mut c: Client, mut j: Job) needs { sys.Os } {
+fn handle(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
     let site = site_for(g.plan, j.x.conn.listener, j.x.req.host())
     if site == plan.NONE {
         bare(mut j, if j.x.conn.scheme is .Https { 421 } else { 404 })
-        respond(mut r, g, mut c, mut j)
+        respond(mut r, mut g, mut c, mut j)
         return
     }
     j.x.site = .Some(site)
     if g.plan.trust is .Some(trust) { route.client_address(trust, mut j.x) }
     let outcome = route_run(g.plan, site, mut j.x, mut r.fx, mut r.catalog, g.limits, r.now_ns)
     j.from_files = outcome is .Files { .. }
-    answer(mut r, g, mut c, mut j, outcome)
+    answer(mut r, mut g, mut c, mut j, outcome)
 }
 
 /// The site that answers `host` on a listener, `plan.NONE` when none does.
@@ -35,10 +35,13 @@ fn site_for(p: plan.Plan, listener: plan.ListenerKey, host: [u8]) -> u16 {
 }
 
 /// Executes an outcome. An error status goes to the error routes.
-fn answer(mut r: Rt, g: Generation, mut c: Client, mut j: Job, outcome: route.Outcome) needs { sys.Os } {
+fn answer(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, outcome: route.Outcome) needs { sys.Os } {
     let failed: u16 = 0
     match outcome {
-        .Proxy { .. } => { failed = 502 },
+        .Proxy { step } => {
+            proxy_begin(mut r, mut g, mut c, mut j, step)
+            return
+        },
         .Files { step, root } => {
             failed = 500
             if route.step_at(g.plan, step) is .Some(s) {
@@ -67,20 +70,20 @@ fn answer(mut r: Rt, g: Generation, mut c: Client, mut j: Job, outcome: route.Ou
         .Metrics => { failed = 404 },
     }
     if failed != 0 {
-        answer_error(mut r, g, mut c, mut j, failed)
+        answer_error(mut r, mut g, mut c, mut j, failed)
         return
     }
     j.local = true
-    respond(mut r, g, mut c, mut j)
+    respond(mut r, mut g, mut c, mut j)
 }
 
 /// The site's first error route for `status`, else a bare response. Error routes do not run
 /// twice: a failure inside one answers bare, an `error` step there with its own status.
-fn answer_error(mut r: Rt, g: Generation, mut c: Client, mut j: Job, status: u16) needs { sys.Os } {
+fn answer_error(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, status: u16) needs { sys.Os } {
     let site = j.x.site ?? plan.NONE
     if j.in_error || site == plan.NONE {
         bare(mut j, j.x.error ?? status)
-        respond(mut r, g, mut c, mut j)
+        respond(mut r, mut g, mut c, mut j)
         return
     }
     j.in_error = true
@@ -89,14 +92,14 @@ fn answer_error(mut r: Rt, g: Generation, mut c: Client, mut j: Job, status: u16
     match outcome {
         .Some(.Error(named)) => {
             bare(mut j, named)
-            respond(mut r, g, mut c, mut j)
+            respond(mut r, mut g, mut c, mut j)
         },
-        .Some(o) => answer(mut r, g, mut c, mut j, o),
+        .Some(o) => answer(mut r, mut g, mut c, mut j, o),
         .None => {
             bare(mut j, status)
             // The file server's 405 names the methods it does answer (RFC 9110 section 15.5.6).
             if j.from_files && status == 405 { j.resp.fields.push("allow", "GET, HEAD") }
-            respond(mut r, g, mut c, mut j)
+            respond(mut r, mut g, mut c, mut j)
         },
     }
 }
@@ -129,7 +132,7 @@ fn bare(mut j: Job, status: u16) {
 }
 
 /// Finishes the head and hands the response to the connection's driver.
-fn respond(mut r: Rt, g: Generation, mut c: Client, mut j: Job) needs { sys.Os } {
+fn respond(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
     if j.x.site is .Some(s) { finalize(g.plan.sites[s.to_u64()], mut j) }
     h1_respond(mut r, mut c, mut j)
 }

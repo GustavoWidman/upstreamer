@@ -11,5 +11,6 @@ Package {
         Dep { name: "route" }
         Dep { name: "files", allow_ffi: true }
         Dep { name: "limit" }
+        Dep { name: "upstream" }
     ]
 }

@@ -53,22 +53,9 @@ enum Unread {
 
 /// A client's connection over HTTP/1.1.
 struct Client {
-    fd: i32,
+    s: Sock,
     info: exchange.ConnInfo,
     phase: Phase,
-    /// Bytes read and not used.
-    rx: std.bytes.Bytes,
-    /// Bytes made and not sent; the first `tx_at` of them are gone.
-    tx: std.bytes.Bytes,
-    tx_at: u64,
-    /// The socket may have more to read, or room to write: an edge was seen and no call has
-    /// come back short since.
-    can_read: bool,
-    can_write: bool,
-    /// The client closed its side.
-    eof: bool,
-    /// The connection is over: its handler closes the socket and frees the slot.
-    dead: bool,
     /// Once everything is sent the connection closes; with `linger`, by half-close first.
     closing: bool,
     linger: bool,
@@ -90,9 +77,7 @@ struct Client {
 
 fn Client.new(fd: i32, info: exchange.ConnInfo) -> Client {
     Client {
-        fd, info, phase: .Idle,
-        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), tx_at: 0,
-        can_read: true, can_write: true, eof: false, dead: false, closing: false, linger: false,
+        s: Sock.new(fd), info, phase: .Idle, closing: false, linger: false,
         job: NONE, deadline: 0, served: false,
         parser: h1.Parser.new(), body: h1.BodyReader.new(.None), body_pending: 0, expect: false, body_bad: false,
     }
@@ -136,23 +121,126 @@ struct Job {
     from_files: bool,
     /// Body bytes sent.
     sent: u64,
-    up: u32,
     done: bool,
+    /// The job's own slot.
+    id: u32,
+    /// Monotonic nanoseconds, 0 for none: the wait for a name.
+    deadline: u64,
+    // What follows is the state of a proxied request.
+    up: u32,
+    px: Px,
+    attempts: upstream.Attempts,
+    /// The head every attempt sends.
+    req_head: std.bytes.Bytes,
+    req_framing: h1.Framing,
+    /// How the origin framed its response body.
+    resp_framing: h1.Framing,
+    /// The key's hash under a hash policy.
+    hash: Option<u64>,
+    /// The pools slot of the attempt's origin.
+    slot: u32,
+    /// The attempt counts among its origin's requests in flight.
+    counted: bool,
+    /// Part of the request body went to an origin: the request cannot be sent again.
+    body_read: bool,
+    /// The whole request body is forwarded.
+    req_done: bool,
+    /// The origin's name is being looked up.
+    resolving: bool,
+    /// The lookup answered that the name has no address.
+    unresolved: bool,
+    /// The client left, or its body was broken, while the request was on its way.
+    client_gone: bool,
+    /// The response has no body to pass on: a HEAD's, a 204 or a 304.
+    head_only: bool,
+    rewrite: Rewrite,
 }
 
 fn Job.new(info: exchange.ConnInfo) -> Job {
     Job {
         x: exchange.Exchange.new(info, 0), gen: 0, client: NONE, keep_alive: false, upgrade: false,
         resp: msg.ResponseHead.new(200), local: true, source: .None, head_sent: false, keep: false,
-        chunk: false, in_error: false, from_files: false, sent: 0, up: NONE, done: false,
+        chunk: false, in_error: false, from_files: false, sent: 0, done: false, id: NONE, deadline: 0,
+        up: NONE, px: Px { to: .Origin(plan.NONE), dial_timeout: 0, header_timeout: .None, tunnel_idle: .None, early_hints: false },
+        attempts: upstream.Attempts.new(), req_head: std.bytes.Bytes.new(), req_framing: .None, resp_framing: .None, hash: .None,
+        slot: NONE, counted: false, body_read: false, req_done: false, resolving: false, unresolved: false,
+        client_gone: false, head_only: false, rewrite: .Raw,
     }
+}
+
+@derive(Copy, Eq)
+enum UpPhase {
+    /// The connection is being made; the request waits in `tx`.
+    Connecting,
+    /// The request is on its way and the response head has not come.
+    Head,
+    /// The response body passes to the client.
+    Body,
+    /// In the pool: no job.
+    Idle,
+    /// Bytes pass both ways after a 101.
+    Tunnel,
 }
 
 /// A connection to an origin.
 struct Up {
-    fd: i32,
+    s: Sock,
+    phase: UpPhase,
+    /// The origin's slot in the core's pools.
+    slot: u32,
     job: u32,
+    /// It has carried a request before this one.
+    reused: bool,
+    /// Monotonic nanoseconds, 0 for none.
+    deadline: u64,
+    /// When the response head is due, 0 for never.
+    header_deadline: u64,
+    /// The client is read while the head is awaited, so that its leaving is seen.
+    watching: bool,
+    parser: h1.Parser,
+    /// The framing of the response body, followed through `rx`.
+    body: h1.BodyReader,
+    /// Bytes at the front of `rx` that belong to the response body.
+    pending: u64,
+    /// The response allows another request on the connection.
+    reusable: bool,
+    /// Its exchange ended cleanly: it goes back to the pool.
+    park: bool,
+    /// The write side was closed, in a tunnel whose client stopped sending.
+    shut: bool,
 }
+
+fn Up.new(fd: i32, slot: u32) -> Up {
+    Up {
+        s: Sock.new(fd), phase: .Connecting, slot, job: NONE, reused: false, deadline: 0, header_deadline: 0,
+        watching: false, parser: h1.Parser.new(), body: h1.BodyReader.new(.None), pending: 0,
+        reusable: false, park: false, shut: false,
+    }
+}
+
+/// How the response body's framing changes on its way to the client.
+@derive(Copy, Eq)
+enum Rewrite {
+    /// The origin's bytes as they came, chunk framing included.
+    Raw,
+    /// A body that ends with the origin's connection, to an HTTP/1.1 client: chunks are made.
+    Chunk,
+    /// A chunked body to an HTTP/1.0 client: the data alone, ended by the close.
+    Unchunk,
+}
+
+/// What a job keeps of its proxy step.
+@derive(Copy)
+struct Px {
+    to: plan.Target,
+    dial_timeout: u64,
+    header_timeout: Option<u64>,
+    tunnel_idle: Option<u64>,
+    early_hints: bool,
+}
+
+/// A name the resolver is to be asked for.
+struct Ask { tag: u64, host: str, port: u16 }
 
 /// A listening socket of this core.
 @derive(Copy)
@@ -172,6 +260,9 @@ struct Rt {
     /// `now_s` as an HTTP date.
     date: std.bytes.Bytes,
     next_tick: u64,
+    /// The turn is the first of its second: the periodic work runs.
+    ticked: bool,
+    seed: u64,
     timers: Timers,
     /// Tokens to run before the next wait.
     ready: Vec<u64>,
@@ -184,6 +275,12 @@ struct Rt {
     spare_jobs: Vec<Job>,
     /// Scratch for a head on its way to a socket.
     out: std.bytes.Bytes,
+    /// What this core keeps of the origins: idle connections, requests in flight, names.
+    pools: upstream.Pools,
+    /// Tokens of pooled connections to close.
+    closing: Vec<u64>,
+    /// Names to ask the resolver for before the next wait.
+    asks: Vec<Ask>,
     fx: route.Effects,
     catalog: files.Catalog,
     /// The current generation's slot, and the jobs that run under each slot.
@@ -203,9 +300,25 @@ struct Rt {
     server: plan.ServerParams,
 }
 
+/// A generation as its core holds it: the plan, the shared tables and this core's view of the
+/// origins.
+linear struct Gen {
+    plan: plan.Plan,
+    limits: limit.Tables,
+    table: upstream.Table,
+}
+
 /// A core: its runtime and the generations it holds. `gens[rt.cur]` routes new requests; an
 /// older one stays until its last job ended.
 linear struct Core {
     rt: Rt,
-    gens: Vec<Option<Generation>>,
+    gens: Vec<Option<Gen>>,
+    lookups: sys.Lookups,
 }
+
+/// Milliseconds and whole seconds of the turn's monotonic clock. The seconds are the health
+/// clock every core reads alike.
+@inline
+fn Rt.now_ms(r: Rt) -> u64 { r.now_ns / 1_000_000 }
+@inline
+fn Rt.health_s(r: Rt) -> u32 { (r.now_ns / 1_000_000_000).to_u32() }

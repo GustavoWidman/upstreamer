@@ -1,0 +1,778 @@
+namespace serve
+
+// Proxying one request to an origin over HTTP/1.1. The request head is written once and sent
+// to whichever origin an attempt picks. Bodies pass in place: a body's bytes go from the buffer
+// they were read into straight to the other socket, and stay in that buffer while the other
+// socket is full, so nothing is read that cannot be passed on.
+
+/// Fields of a response head that an origin may send, whatever the limit for clients is.
+const MAX_RESPONSE_FIELDS: u16 = 256
+/// How long after the request was sent the client starts being watched for leaving.
+const WATCH_CLIENT_AFTER: u64 = 1_000_000_000
+
+/// The value of Max-Forwards on a TRACE or OPTIONS request (RFC 9110 section 7.6.2).
+fn max_forwards(x: exchange.Exchange) -> Option<u64> {
+    if !(x.req.method is .Trace | .Options) { return .None }
+    let v = x.req.fields.get(.MaxForwards)?
+    if v.len() == 0 { return .None }
+    let n: u64 = 0
+    for b in v {
+        if b < '0' || b > '9' { return .None }
+        n = if n > 0x0fff_ffff_ffff_ffff { 0xffff_ffff_ffff_ffff } else { n * 10 + (b - '0').to_u64() }
+    }
+    .Some(n)
+}
+
+/// The status this proxy answers itself, as the request's final recipient.
+fn final_recipient(x: exchange.Exchange) -> Option<u16> {
+    let n = max_forwards(x)?
+    if n != 0 { return .None }
+    .Some(if x.req.method is .Trace { 501 } else { 200 })
+}
+
+fn via(v: msg.Version) -> str {
+    match v { .Http10 => "1.0 upstreamer", .Http11 => "1.1 upstreamer", .H2 => "2 upstreamer", .H3 => "3 upstreamer" }
+}
+
+/// Whether the request asks for another protocol on its connection, which only an HTTP/1.1
+/// request outside an error route can get.
+fn wants_upgrade(x: exchange.Exchange) -> bool {
+    if x.error is .Some(_) || !(x.conn.proto is .H1) || !(x.req.version is .Http11) { return false }
+    let named = match x.req.fields.get(.Upgrade) { .Some(v) => v.len() > 0, .None => false }
+    named && !x.req.fields.has_token(.Upgrade, "h2c") && x.req.fields.has_token(.Connection, "upgrade")
+}
+
+/// Writes the fields a proxy step writes itself, in place of what the client sent under their
+/// names: the client must not choose what the origin reads as its address.
+fn forwarding(mut x: exchange.Exchange, f: plan.Forwarding) {
+    let chain: Option<msg.Span> = .None
+    if f.forwarded_for && f.chain {
+        let at = x.arena.len()
+        route.write_forwarded_for(x.req, x.conn, x.trusted_peer, mut x.arena)
+        chain = .Some(msg.Span.of(at, x.arena.len()))
+    }
+    let present: u16 = 0
+    for i in 0..x.req.fields.table.len() {
+        let e = x.req.fields.table[i]
+        if !e.live { continue }
+        let replaced = match e.tag {
+            .XForwardedFor => f.forwarded_for,
+            .XForwardedProto => f.forwarded_proto,
+            .XForwardedHost => f.forwarded_host,
+            .Other => {
+                let name = e.name.get(x.req.fields.buf)
+                match plan.client_field(name) {
+                    .Some(n) => {
+                        let bit = 1u16 << n.to_u16()
+                        if f.client & bit != 0 { present |= bit; true } else { false }
+                    },
+                    // An underscore spelling goes with its field and is not written back.
+                    .None => match plan.underscored(name) {
+                        .Some(.ForwardedFor) => f.forwarded_for,
+                        .Some(.ForwardedProto) => f.forwarded_proto,
+                        .Some(.ForwardedHost) => f.forwarded_host,
+                        .Some(.Client(n)) => f.client & (1u16 << n.to_u16()) != 0,
+                        .None => false,
+                    },
+                }
+            },
+            _ => false,
+        }
+        if replaced { x.req.fields.table[i].live = false }
+    }
+    let carried = (present | (1u16 << plan.X_REAL_IP.to_u16())) & f.client & ~(1u16 << plan.FORWARDED.to_u16())
+    let client = x.client
+    // The client's address is written once, as the value of the first field that carries it,
+    // and copied into the others.
+    let addr: Option<msg.Span> = .None
+    if f.forwarded_for {
+        match chain {
+            .Some(c) => {
+                let text = c.get(x.arena)
+                let _ = x.req.fields.append_with("x-forwarded-for", .XForwardedFor, false) { mut out => out.push_bytes(text) }
+            },
+            .None => {
+                addr = .Some(x.req.fields.append_with("x-forwarded-for", .XForwardedFor, true) { mut out => route.write_ip(client, mut out) })
+            },
+        }
+    }
+    if f.forwarded_proto {
+        x.req.fields.append_own(.XForwardedProto, if x.conn.scheme is .Https { "https" } else { "http" })
+    }
+    if f.forwarded_host {
+        x.req.fields.append_copy("x-forwarded-host", .XForwardedHost, x.req.host_span(), false)
+    }
+    for i in 0..plan.CLIENT_FIELDS.len() {
+        if carried & (1u16 << i.to_u16()) == 0 { continue }
+        let name = plan.CLIENT_FIELDS[i]
+        match addr {
+            .Some(a) => x.req.fields.append_copy(name, .Other, a, true),
+            .None => {
+                addr = .Some(x.req.fields.append_with(name, .Other, true) { mut out => route.write_ip(client, mut out) })
+            },
+        }
+    }
+}
+
+/// Serialises the head every attempt of the job sends: the client's fields, the gateway's Via,
+/// the forwarding fields and the step's own edits. The edits are for this step's origin only
+/// and are taken back once serialised, so an error route that proxies the request again
+/// forwards what the client sent, with one Via.
+fn write_request_head(mut j: Job, px: plan.ProxyPlan) {
+    let received = msg.Checkpoint.new()
+    j.x.req.fields.checkpoint(mut received)
+    j.x.req.fields.push("via", via(j.x.req.version))
+    if max_forwards(j.x) is .Some(n) {
+        let digits = std.bytes.Bytes.new()
+        digits.push_u64(if n == 0 { 0 } else { n - 1 })
+        j.x.req.fields.set_known(.MaxForwards, digits)
+    }
+    forwarding(mut j.x, px.forwarding)
+    route.request_headers(px.headers, mut j.x)
+    j.req_head.clear()
+    h1.write_request(j.x.req, j.req_framing, j.upgrade, mut j.req_head)
+    j.x.req.fields.rollback(received)
+}
+
+/// Starts proxying the job's request as a proxy step says.
+fn proxy_begin(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, step: route.StepRef) needs { sys.Os } {
+    if final_recipient(j.x) is .Some(status) {
+        bare(mut j, status)
+        respond(mut r, mut g, mut c, mut j)
+        return
+    }
+    j.upgrade = wants_upgrade(j.x)
+    let found = false
+    if route.step_at(g.plan, step) is .Some(s) {
+        if s.action is .Answer { terminal: .Proxy(px), .. } {
+            found = true
+            j.px = Px {
+                to: px.to, dial_timeout: px.dial_timeout, header_timeout: px.response_header_timeout,
+                tunnel_idle: px.tunnel_idle, early_hints: px.early_hints,
+            }
+            write_request_head(mut j, px)
+        }
+    }
+    if !found {
+        answer_error(mut r, mut g, mut c, mut j, 500)
+        return
+    }
+    j.attempts.start(j.px.to)
+    j.hash = .None
+    if j.px.to is .Pool(p) {
+        if g.plan.pools[p.to_u64()].balance is .Hash(key) { j.hash = route.key_hash(key, mut j.x, route.FIXED_SEED) }
+    }
+    j.body_read = false
+    j.req_done = false
+    j.client_gone = false
+    j.head_only = false
+    j.rewrite = .Raw
+    proxy_attempt(mut r, mut g, mut c, mut j)
+}
+
+/// Picks an origin and gets a connection to it, until an attempt is on its way or none is left.
+fn proxy_attempt(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
+    while true {
+        let o = match j.attempts.next(mut g.table, r.pools, j.hash, r.health_s()) {
+            .Origin(o) => o,
+            .Failed(f) => {
+                answer_error(mut r, mut g, mut c, mut j, f.status())
+                return
+            },
+            .NoOrigin { retry_after } => {
+                j.x.refused = .Some(exchange.Refused { by: .NoOrigin, retry_after })
+                answer_error(mut r, mut g, mut c, mut j, 503)
+                return
+            },
+        }
+        j.x.origin = .Some(o)
+        j.slot = g.table.slot(o)
+        if j.attempts.is_pool() {
+            r.pools.began(j.slot)
+            j.counted = true
+        }
+        j.x.upstream = exchange.Upstream { status: 0, started: r.now_ns, answered: 0 }
+        if proxy_connect(mut r, g.plan.origins[o.to_u64()], mut j, true) { return }
+        // The dial failed at once.
+        if !proxy_settle(mut r, mut g, mut j, .Failed(.Dial)) {
+            answer_error(mut r, mut g, mut c, mut j, 502)
+            return
+        }
+    }
+}
+
+/// Records how the attempt ended. True: make another.
+fn proxy_settle(mut r: Rt, mut g: Gen, mut j: Job, ended: upstream.Ended) -> bool {
+    let o = j.x.origin ?? plan.NONE
+    let replay = upstream.replayable(j.x.req.method, j.body_read, false)
+    let settled = j.attempts.settle(g.table, mut r.pools, o, ended, replay, r.health_s())
+    if settled.again || ended is .Failed(_) { j.uncount(mut r.pools) }
+    settled.again
+}
+
+/// Takes the attempt off its origin's requests in flight.
+fn Job.uncount(mut j: Job, mut pools: upstream.Pools) {
+    if j.counted {
+        pools.ended(j.slot)
+        j.counted = false
+    }
+}
+
+/// Gives the job a connection to its attempt's origin: a pooled one that is still good, or a
+/// new one. True when one is attached or the origin's name is being looked up; false when the
+/// dial failed at once.
+fn proxy_connect(mut r: Rt, spec: plan.OriginSpec, mut j: Job, pooled: bool) -> bool needs { sys.Os } {
+    j.resp.clear(200)
+    j.resolving = false
+    j.unresolved = false
+    j.deadline = 0
+    while pooled {
+        let t = r.pools.checkout(j.slot) ?? break
+        let ui = token_index(t)
+        let u = match r.ups.take(ui) { .Some(u) => u, .None => continue }
+        let _ = r.ups.flags_of(ui)
+        // The origin may have closed it, or sent bytes nobody asked for, while it was idle.
+        if !sys.is_reusable(u.s.fd) {
+            u.s.dead = true
+            r.settle_up(ui, move u)
+            continue
+        }
+        u.job = j.id
+        u.reused = true
+        u.park = false
+        u.parser = h1.Parser.new()
+        u.await_head(r.now_ns, j.px)
+        u.s.send2(j.req_head, "")
+        j.up = ui
+        r.settle_up(ui, move u)
+        return true
+    }
+    if spec.tls is .Some(_) { return false }
+    let addr = match spec.addr {
+        .Some(a) => a,
+        .None => {
+            let known = r.pools.resolved(j.slot, r.now_ms())
+            if known.len() == 0 {
+                r.asks.push(Ask { tag: token(KIND_JOB, r.jobs.gens[j.id.to_u64()], j.id), host: spec.host.clone(), port: spec.port })
+                j.resolving = true
+                j.deadline = r.now_ns + ms(j.px.dial_timeout)
+                return true
+            }
+            known[0]
+        },
+    }
+    let fd = try { sys.connect_tcp(addr)? } catch { _ => return false }
+    let ui = r.ups.reserve()
+    let ok = try { r.poll.add(fd, token(KIND_UP, r.ups.gens[ui.to_u64()], ui))?; true } catch { _ => false }
+    if !ok {
+        sys.close(fd)
+        r.ups.release(ui)
+        return false
+    }
+    let u = Up.new(fd, j.slot)
+    u.s.lenient = true
+    // Neither direction is ready until the connection is made.
+    u.s.can_read = false
+    u.s.can_write = false
+    u.job = j.id
+    u.deadline = r.now_ns + ms(j.px.dial_timeout)
+    r.pools.opened(j.slot)
+    j.up = ui
+    r.settle_up(ui, move u)
+    true
+}
+
+/// The request is on its way: sets when its response head is due and when the client starts
+/// being watched.
+fn Up.await_head(mut u: Up, now: u64, px: Px) {
+    u.phase = .Head
+    u.pending = 0
+    u.watching = false
+    u.header_deadline = match px.header_timeout { .Some(t) => now + ms(t), .None => 0 }
+    let soon = now + WATCH_CLIENT_AFTER
+    u.deadline = if u.header_deadline != 0 && u.header_deadline < soon { u.header_deadline } else { soon }
+}
+
+/// Puts an origin's connection back after its handler: closed, pooled, or with its deadline
+/// armed.
+fn Rt.settle_up(mut r: Rt, ui: u32, move u: Up) needs { sys.Os } {
+    let at = ui.to_u64()
+    if !u.s.dead && u.park {
+        u.park = false
+        u.job = NONE
+        u.phase = .Idle
+        u.deadline = 0
+        r.spare_buf(std.mem.take(mut u.s.rx))
+        r.spare_buf(std.mem.take(mut u.s.tx))
+        u.s.tx_at = 0
+        match r.pools.checkin(u.slot, token(KIND_UP, r.ups.gens[at], ui), r.now_ms()) {
+            .Kept => {},
+            .Handed { .. } => { u.s.dead = true },
+            .Close => { u.s.dead = true },
+        }
+    }
+    if u.s.dead {
+        sys.close(u.s.fd)
+        r.pools.closed(u.slot)
+        let Up { s, .. } = move u
+        let Sock { rx, tx, .. } = move s
+        r.spare_buf(move rx)
+        r.spare_buf(move tx)
+        r.ups.release(ui)
+        return
+    }
+    if u.deadline != 0 && (r.ups.armed[at] == 0 || u.deadline < r.ups.armed[at]) {
+        r.ups.armed[at] = u.deadline
+        r.timers.push(u.deadline, token(KIND_UP, r.ups.gens[at], ui))
+    }
+    r.ups.put(ui, move u)
+}
+
+/// Closes an origin's connection nobody holds: an idle one, or one whose job ended without it.
+fn Rt.close_up(mut r: Rt, ui: u32) needs { sys.Os } {
+    let u = match r.ups.take(ui) { .Some(u) => u, .None => return }
+    if u.phase is .Idle { let _ = r.pools.forget(u.slot, token(KIND_UP, r.ups.gens[ui.to_u64()], ui)) }
+    u.s.dead = true
+    r.settle_up(ui, move u)
+}
+
+/// Ends the tie between a job and its connection.
+fn detach(mut r: Rt, mut j: Job, mut u: Up) {
+    u.job = NONE
+    j.up = NONE
+    j.uncount(mut r.pools)
+}
+
+/// The attempt on `u` failed. The connection closes; the request goes to a fresh connection
+/// when a pooled one was stale, to another origin when its pool allows, or is answered with the
+/// failure's status.
+fn attempt_failed(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up, f: upstream.Failure) needs { sys.Os } {
+    let began = u.s.rx.len() > 0
+    let reused = u.reused
+    u.s.dead = true
+    u.job = NONE
+    j.up = NONE
+    if f is .ClientGone {
+        let _ = proxy_settle(mut r, mut g, mut j, .Failed(.ClientGone))
+        j.uncount(mut r.pools)
+        // Broken chunk framing is answered before the close; a client that left gets nothing.
+        if c.body_bad { h1_bare(mut r, mut c, 400) } else { c.s.dead = true }
+        j.done = true
+        return
+    }
+    let failure = f
+    let replay = upstream.replayable(j.x.req.method, j.body_read, false)
+    if upstream.redials(f, reused, began, replay) {
+        // The origin closed an idle connection: neither a further attempt nor its failure.
+        let o = (j.x.origin ?? 0).to_u64()
+        if proxy_connect(mut r, g.plan.origins[o], mut j, false) { return }
+        failure = .Dial
+    }
+    if proxy_settle(mut r, mut g, mut j, .Failed(failure)) {
+        proxy_attempt(mut r, mut g, mut c, mut j)
+        return
+    }
+    answer_error(mut r, mut g, mut c, mut j, failure.status())
+}
+
+/// A job that waits for its origin's name: dials once the name is known.
+fn proxy_resolved(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
+    let o = (j.x.origin ?? 0).to_u64()
+    let failure: Option<upstream.Failure> = .None
+    if r.pools.resolved(j.slot, r.now_ms()).len() > 0 {
+        if proxy_connect(mut r, g.plan.origins[o], mut j, false) && !j.resolving { return }
+        failure = .Some(.Dial)
+    } else if j.unresolved {
+        failure = .Some(.Dial)
+    } else if j.deadline != 0 && j.deadline <= r.now_ns {
+        failure = .Some(.DialTimeout)
+    }
+    let f = failure ?? return
+    j.resolving = false
+    j.deadline = 0
+    if proxy_settle(mut r, mut g, mut j, .Failed(f)) {
+        proxy_attempt(mut r, mut g, mut c, mut j)
+        return
+    }
+    answer_error(mut r, mut g, mut c, mut j, f.status())
+}
+
+/// Moves a proxied exchange on, with its connection in hand.
+fn proxy_pump(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {
+    let now = r.now_ns
+    if u.phase is .Connecting {
+        if u.deadline != 0 && u.deadline <= now {
+            attempt_failed(mut r, mut g, mut c, mut j, mut u, .DialTimeout)
+            return
+        }
+        if !u.s.can_write { return }
+        let ok = try { sys.connect_result(u.s.fd)?; true } catch { _ => false }
+        if !ok {
+            attempt_failed(mut r, mut g, mut c, mut j, mut u, .Dial)
+            return
+        }
+        u.await_head(now, j.px)
+        u.s.can_write = true
+        u.s.can_read = true
+        u.s.send2(j.req_head, "")
+    }
+    if u.phase is .Head {
+        u.s.flush()
+        pump_request(mut r, mut c, mut j, mut u)
+        if j.client_gone {
+            attempt_failed(mut r, mut g, mut c, mut j, mut u, .ClientGone)
+            return
+        }
+        pump_head(mut r, mut g, mut c, mut j, mut u)
+        return
+    }
+    if u.phase is .Body {
+        pump_body(mut r, mut c, mut j, mut u, "")
+        return
+    }
+    if u.phase is .Tunnel { pump_tunnel(mut r, mut c, mut j, mut u) }
+}
+
+/// Passes the request body on, as far as the origin's socket takes it.
+fn pump_request(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {
+    if j.req_done { return }
+    let reads: u64 = 0
+    while !u.s.dead && !u.s.wfail {
+        if !c.absorb() {
+            j.client_gone = true
+            return
+        }
+        if c.body_pending > 0 {
+            let took = u.s.send_with("", c.s.rx.view_range(0, c.body_pending))
+            if took > 0 {
+                c.s.rx.consume(took)
+                c.body_pending -= took
+                j.body_read = true
+                c.deadline = r.now_ns + ms(r.server.keep_alive)
+            }
+            if c.body_pending > 0 { return }
+            continue
+        }
+        if c.body.is_done() {
+            j.req_done = true
+            c.deadline = 0
+            return
+        }
+        // A client that waits for a 100 gets it when its body is first asked for.
+        if c.expect {
+            if j.x.req.version is .Http11 { c.s.send2(h1.CONTINUE, "") }
+            c.expect = false
+        }
+        if c.deadline == 0 { c.deadline = r.now_ns + ms(r.server.keep_alive) }
+        if reads == TURN_READS {
+            r.wake_client(j.client)
+            return
+        }
+        if c.s.rx.cap() == 0 { c.s.rx = r.buf() }
+        if c.s.fill(RELAY_SIZE) == 0 {
+            if c.s.eof || c.s.dead { j.client_gone = true }
+            return
+        }
+        reads += 1
+    }
+}
+
+/// Reads the response head. Interim responses are dropped; the final one is answered with.
+fn pump_head(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {
+    let limits = h1.Limits { max_head_bytes: r.server.max_head_bytes, max_header_fields: MAX_RESPONSE_FIELDS }
+    while true {
+        if u.s.rx.len() > 0 {
+            let bad = false
+            let parsed = try { u.parser.response(u.s.rx, limits, j.x.req.method, mut j.resp)? } catch { _ => { bad = true; h1.Parsed.Incomplete } }
+            if bad {
+                attempt_failed(mut r, mut g, mut c, mut j, mut u, .BadResponse)
+                return
+            }
+            if parsed is .Head(h) {
+                u.s.rx.consume(h.len)
+                if j.resp.status < 200 && j.resp.status != 101 {
+                    j.resp.clear(200)
+                    continue
+                }
+                got_head(mut r, mut g, mut c, mut j, mut u, h)
+                return
+            }
+        }
+        if u.s.rx.cap() == 0 { u.s.rx = r.buf() }
+        if u.s.fill(RELAY_SIZE) == 0 {
+            if u.s.eof {
+                attempt_failed(mut r, mut g, mut c, mut j, mut u, .Reset)
+                return
+            }
+            break
+        }
+    }
+    if u.deadline != 0 && u.deadline <= r.now_ns {
+        if u.header_deadline != 0 && u.header_deadline <= r.now_ns {
+            attempt_failed(mut r, mut g, mut c, mut j, mut u, .HeaderTimeout)
+            return
+        }
+        u.watching = true
+        u.deadline = u.header_deadline
+    }
+    if u.watching && j.req_done {
+        // What the client sends meanwhile is a pipelined request and is kept; the end of its
+        // stream means that nobody waits for the answer.
+        if watch_client(mut r, mut c) {
+            attempt_failed(mut r, mut g, mut c, mut j, mut u, .ClientGone)
+        }
+    }
+}
+
+/// The origin answered with a final head.
+fn got_head(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job, mut u: Up, h: h1.Head) needs { sys.Os } {
+    let status = j.resp.status
+    j.x.upstream.status = status
+    j.x.upstream.answered = r.now_ns
+    u.deadline = 0
+    u.header_deadline = 0
+    u.watching = false
+    if status == 101 {
+        if !j.upgrade {
+            attempt_failed(mut r, mut g, mut c, mut j, mut u, .BadResponse)
+            return
+        }
+        let _ = proxy_settle(mut r, mut g, mut j, .Answered(status))
+        start_tunnel(mut r, mut c, mut j, mut u)
+        return
+    }
+    u.body = h1.BodyReader.new(h.framing)
+    u.pending = 0
+    u.reusable = h.keep_alive
+    if proxy_settle(mut r, mut g, mut j, .Answered(status)) {
+        // A failure status that another origin may do better on: this response is dropped.
+        detach(mut r, mut j, mut u)
+        if u.reusable && j.req_done && u.body.is_done() && u.s.rx.len() == 0 { u.park = true } else { u.s.dead = true }
+        proxy_attempt(mut r, mut g, mut c, mut j)
+        return
+    }
+    if j.resp.fields.get(.Date) is .None { j.resp.fields.append_own(.Date, r.date) }
+    u.phase = .Body
+    j.local = false
+    j.source = .Up
+    j.resp_framing = h.framing
+    respond(mut r, mut g, mut c, mut j)
+    let out = std.mem.take(mut r.out)
+    if j.head_only {
+        c.s.send2(out, "")
+        finish_response(mut r, mut c, mut j, mut u)
+    } else {
+        pump_body(mut r, mut c, mut j, mut u, out)
+    }
+    r.out = move out
+}
+
+/// The response is whole: the job is done, and the connection goes back to the pool when both
+/// messages ended where their framing said and the origin allows another request.
+fn finish_response(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) {
+    j.done = true
+    j.source = .None
+    detach(mut r, mut j, mut u)
+    if u.reusable && j.req_done && u.body.is_done() && u.s.rx.len() == 0 && !u.s.eof && !u.s.wfail && !u.s.dead {
+        u.park = true
+    } else {
+        u.s.dead = true
+    }
+}
+
+/// The response cannot be completed: the client's connection ends with it.
+fn break_response(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) {
+    j.done = true
+    j.source = .None
+    detach(mut r, mut j, mut u)
+    u.s.dead = true
+    c.s.dead = true
+}
+
+/// Passes the response body on, after `head` on the first call, as far as the client's socket
+/// takes it. The origin is read only while the client has taken what was read before.
+fn pump_body(mut r: Rt, mut c: Client, mut j: Job, mut u: Up, head: [u8]) needs { sys.Os } {
+    let first = head.len() > 0
+    let reads: u64 = 0
+    while !c.s.dead {
+        if u.s.rx.len() > 0 || first {
+            let bad = false
+            match j.rewrite {
+                .Raw => {
+                    if u.pending == 0 && u.s.rx.len() > 0 {
+                        u.pending = try { u.body.scan(u.s.rx)? } catch { _ => { bad = true; 0 } }
+                    }
+                    if !bad {
+                        let took = c.s.send_with(if first { head } else { "" }, u.s.rx.view_range(0, u.pending))
+                        u.s.rx.consume(took)
+                        u.pending -= took
+                        j.sent += took
+                    }
+                },
+                .Chunk => {
+                    if first { c.s.tx.push_bytes(head) }
+                    let n = try { u.body.scan(u.s.rx)? } catch { _ => { bad = true; 0 } }
+                    if n > 0 {
+                        h1.write_chunk_head(mut c.s.tx, n)
+                        c.s.tx.push_bytes(u.s.rx.view_range(0, n))
+                        c.s.tx.push_str(h1.CHUNK_END)
+                        u.s.rx.consume(n)
+                        j.sent += n
+                    }
+                    c.s.flush()
+                },
+                .Unchunk => {
+                    if first { c.s.tx.push_bytes(head) }
+                    let at: u64 = 0
+                    while !bad {
+                        let run = try { u.body.next(u.s.rx, mut at)? } catch { _ => { bad = true; .None } }
+                        let (from, to) = run ?? break
+                        c.s.tx.push_bytes(u.s.rx.view_range(from, to))
+                        j.sent += to - from
+                    }
+                    u.s.rx.consume(at)
+                    c.s.flush()
+                },
+            }
+            first = false
+            if bad {
+                break_response(mut r, mut c, mut j, mut u)
+                return
+            }
+            if c.s.dead { break }
+            // The client's socket is full: what is left waits where it was read.
+            if u.pending > 0 { return }
+        }
+        if u.body.is_done() {
+            if j.rewrite is .Chunk { c.s.send2(h1.LAST_CHUNK, "") }
+            finish_response(mut r, mut c, mut j, mut u)
+            return
+        }
+        if c.s.unsent() >= HIGH_WATER { return }
+        if reads == TURN_READS {
+            r.wake_client(j.client)
+            return
+        }
+        if u.s.rx.cap() == 0 { u.s.rx = r.buf() }
+        if u.s.fill(RELAY_SIZE) == 0 {
+            if !u.s.eof {
+                // Nobody is left to take the rest.
+                if watch_client(mut r, mut c) { break_response(mut r, mut c, mut j, mut u) }
+                return
+            }
+            // A body that ends with the connection is whole; any other is cut short.
+            if u.body.ends_at_close() {
+                if j.rewrite is .Chunk { c.s.send2(h1.LAST_CHUNK, "") }
+                finish_response(mut r, mut c, mut j, mut u)
+            } else {
+                break_response(mut r, mut c, mut j, mut u)
+            }
+            return
+        }
+        reads += 1
+    }
+    if c.s.dead { break_response(mut r, mut c, mut j, mut u) }
+}
+
+/// Answers the upgrade and turns both connections into a tunnel.
+fn start_tunnel(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {
+    if j.x.site is .Some(_) { j.local = false }
+    r.out.clear()
+    h1.write_response(j.resp, .Http11, .None, true, .None, mut r.out)
+    c.s.send2(r.out, "")
+    j.head_sent = true
+    j.source = .Up
+    c.phase = .Tunnel
+    c.deadline = 0
+    c.body_pending = 0
+    u.phase = .Tunnel
+    u.pending = 0
+    u.deadline = match j.px.tunnel_idle { .Some(t) => r.now_ns + ms(t), .None => 0 }
+    pump_tunnel(mut r, mut c, mut j, mut u)
+}
+
+/// Bytes both ways until either side closes and what it sent is delivered, or nothing moves
+/// for the tunnel's idle timeout.
+fn pump_tunnel(mut r: Rt, mut c: Client, mut j: Job, mut u: Up) needs { sys.Os } {
+    let moved = false
+    u.s.flush()
+    c.s.flush()
+    let reads: u64 = 0
+    while reads < TURN_READS && !c.s.dead && !u.s.dead {
+        let progress = false
+        // Origin to client.
+        if u.s.rx.len() == 0 && c.s.unsent() < HIGH_WATER {
+            if u.s.rx.cap() == 0 && u.s.can_read { u.s.rx = r.buf() }
+            let _ = u.s.fill(RELAY_SIZE)
+        }
+        if u.s.rx.len() > 0 {
+            let took = c.s.send_with("", u.s.rx)
+            if took > 0 { u.s.rx.consume(took); j.sent += took; progress = true }
+        }
+        // Client to origin.
+        if c.s.rx.len() == 0 && u.s.unsent() < HIGH_WATER {
+            if c.s.rx.cap() == 0 && c.s.can_read { c.s.rx = r.buf() }
+            let _ = c.s.fill(RELAY_SIZE)
+        }
+        if c.s.rx.len() > 0 {
+            let took = u.s.send_with("", c.s.rx)
+            if took > 0 { c.s.rx.consume(took); progress = true }
+        }
+        if !progress { break }
+        moved = true
+        reads += 1
+    }
+    if reads == TURN_READS { r.wake_client(j.client) }
+    // A side that closed is passed on as a close once what it sent is delivered.
+    if u.s.eof && u.s.rx.len() == 0 && c.s.unsent() == 0 && !c.linger {
+        c.linger = true
+        let _ = try { sys.shutdown_write(c.s.fd)?; true } catch { _ => false }
+    }
+    if c.s.eof && c.s.rx.len() == 0 && u.s.unsent() == 0 && !u.shut {
+        u.shut = true
+        let _ = try { sys.shutdown_write(u.s.fd)?; true } catch { _ => false }
+    }
+    let idle = u.deadline != 0 && u.deadline <= r.now_ns && !moved
+    if (c.linger && u.shut) || c.s.dead || u.s.dead || u.s.wfail || idle {
+        j.done = true
+        j.source = .None
+        detach(mut r, mut j, mut u)
+        u.s.dead = true
+        c.s.dead = true
+        return
+    }
+    if moved || (u.deadline != 0 && u.deadline <= r.now_ns) {
+        u.deadline = match j.px.tunnel_idle { .Some(t) => r.now_ns + ms(t), .None => 0 }
+    }
+}
+
+/// Reads what the client sends while its response is awaited. That is a pipelined request and
+/// is kept, up to a bound; true at the end of the client's stream, when nobody waits for the
+/// answer.
+fn watch_client(mut r: Rt, mut c: Client) -> bool needs { sys.Os } {
+    while c.s.can_read && c.s.rx.len() < RELAY_SIZE {
+        if c.s.rx.cap() == 0 { c.s.rx = r.buf() }
+        if c.s.fill(READ_SIZE) == 0 { break }
+    }
+    c.s.eof
+}
+
+/// Ends what a job whose client is gone still holds of its proxying.
+fn proxy_abandon(mut r: Rt, mut g: Gen, mut j: Job) needs { sys.Os } {
+    if j.up != NONE {
+        let ui = j.up
+        match r.ups.take(ui) {
+            .Some(u) => {
+                let _ = r.ups.flags_of(ui)
+                u.job = NONE
+                u.s.dead = true
+                r.settle_up(ui, move u)
+            },
+            .None => {},
+        }
+        j.up = NONE
+        if !j.head_sent { let _ = proxy_settle(mut r, mut g, mut j, .Failed(.ClientGone)) }
+    }
+    j.uncount(mut r.pools)
+    j.resolving = false
+}

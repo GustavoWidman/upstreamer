@@ -1,0 +1,107 @@
+namespace serve
+
+/// A stream socket and the bytes on their way through it: read into `rx`, written straight from
+/// the caller's bytes, with `tx` keeping only what the socket did not take.
+struct Sock {
+    fd: i32,
+    /// Bytes read and not used.
+    rx: std.bytes.Bytes,
+    /// Bytes made and not sent; the first `tx_at` of them are gone.
+    tx: std.bytes.Bytes,
+    tx_at: u64,
+    /// The socket may have more to read, or room to write: an edge was seen and no call has
+    /// come back short since.
+    can_read: bool,
+    can_write: bool,
+    /// The peer closed its side, or reading failed.
+    eof: bool,
+    /// A write failed. Unless `lenient`, that ends the connection.
+    wfail: bool,
+    /// What the peer sent before a failed write is still read: an origin may answer and close
+    /// before it has taken the whole request.
+    lenient: bool,
+    /// The connection is over: its handler closes the socket and frees the slot.
+    dead: bool,
+}
+
+fn Sock.new(fd: i32) -> Sock {
+    Sock {
+        fd, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), tx_at: 0,
+        can_read: true, can_write: true, eof: false, wfail: false, lenient: false, dead: false,
+    }
+}
+
+/// Takes the readiness the poller reported.
+@inline
+fn Sock.note(mut s: Sock, f: u8) {
+    if f & (READABLE | HANGUP) != 0 { s.can_read = true }
+    if f & WRITABLE != 0 { s.can_write = true }
+}
+
+@inline
+fn Sock.unsent(s: Sock) -> u64 { s.tx.len() - s.tx_at }
+
+fn Sock.write_failed(mut s: Sock) {
+    s.wfail = true
+    s.can_write = false
+    if !s.lenient { s.dead = true }
+}
+
+/// One read of at most `max` bytes into `rx`. Answers the bytes read; none at the end of the
+/// stream, after an error, or when the socket has nothing now.
+fn Sock.fill(mut s: Sock, max: u64) -> u64 needs { sys.Os } {
+    if !s.can_read || s.eof || s.dead { return 0 }
+    let blocked = false
+    let n = try { sys.read(s.fd, mut s.rx, max)? } catch { e => { blocked = sys.would_block(e); 0 } }
+    if n == 0 {
+        s.can_read = false
+        // The end of the stream, or a failure, which ends the reading the same way.
+        if !blocked { s.eof = true }
+        return 0
+    }
+    if n < max { s.can_read = false }
+    n
+}
+
+/// Sends `head` then `body`, in one call when nothing waits to be sent. `head` is kept when the
+/// socket does not take it; of `body` the count the socket took comes back, and the caller
+/// keeps the rest.
+fn Sock.send_with(mut s: Sock, head: [u8], body: [u8]) -> u64 needs { sys.Os } {
+    if s.dead || s.wfail { return 0 }
+    if s.unsent() > 0 || !s.can_write {
+        s.tx.push_bytes(head)
+        return 0
+    }
+    let total = head.len() + body.len()
+    if total == 0 { return 0 }
+    let failed = false
+    let n = try { sys.write2(s.fd, head, body)? } catch { e => { failed = !sys.would_block(e); 0 } }
+    if failed { s.write_failed(); return 0 }
+    if n < total { s.can_write = false }
+    if n < head.len() {
+        s.tx.push_bytes(head[n..])
+        return 0
+    }
+    n - head.len()
+}
+
+/// Sends `a` then `b`, keeping what the socket does not take.
+fn Sock.send2(mut s: Sock, a: [u8], b: [u8]) needs { sys.Os } {
+    let n = s.send_with(a, b)
+    if n < b.len() && !s.dead && !s.wfail { s.tx.push_bytes(b[n..]) }
+}
+
+/// Sends what `tx` holds, as far as the socket takes it.
+fn Sock.flush(mut s: Sock) needs { sys.Os } {
+    if s.dead || s.wfail || s.unsent() == 0 || !s.can_write { return }
+    let want = s.unsent()
+    let failed = false
+    let n = try { sys.write(s.fd, s.tx.view_range(s.tx_at, s.tx.len()))? } catch { e => { failed = !sys.would_block(e); 0 } }
+    if failed { s.write_failed(); return }
+    if n < want { s.can_write = false }
+    s.tx_at += n
+    if s.tx_at == s.tx.len() {
+        s.tx.clear()
+        s.tx_at = 0
+    }
+}

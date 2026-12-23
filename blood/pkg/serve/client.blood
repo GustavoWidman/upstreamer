@@ -1,74 +1,11 @@
 namespace serve
 
-// A client's socket: reads into `rx`, writes straight from the caller's bytes and keeps in `tx`
-// only what the socket did not take.
-
-@inline
-fn Client.unsent(c: Client) -> u64 { c.tx.len() - c.tx_at }
-
-/// One read of at most `max` bytes into `rx`. Answers the bytes read; none at the end of the
-/// stream, after an error, or when the socket has nothing now.
-fn Client.fill(mut c: Client, max: u64) -> u64 needs { sys.Os } {
-    if !c.can_read || c.eof || c.dead { return 0 }
-    let blocked = false
-    let n = try { sys.read(c.fd, mut c.rx, max)? } catch { e => { blocked = sys.would_block(e); 0 } }
-    if n == 0 {
-        c.can_read = false
-        // The end of the stream, or a failure, which ends the reading the same way.
-        if !blocked { c.eof = true }
-        return 0
-    }
-    if n < max { c.can_read = false }
-    n
-}
-
-/// Sends `head` then `body`, in one call when nothing waits to be sent. `head` is kept when the
-/// socket does not take it; of `body` the count the socket took comes back, and the caller
-/// keeps the rest.
-fn Client.send_with(mut c: Client, head: [u8], body: [u8]) -> u64 needs { sys.Os } {
-    if c.dead { return 0 }
-    if c.unsent() > 0 || !c.can_write {
-        c.tx.push_bytes(head)
-        return 0
-    }
-    let total = head.len() + body.len()
-    if total == 0 { return 0 }
-    let n = try { sys.write2(c.fd, head, body)? } catch { e => { if !sys.would_block(e) { c.dead = true }; 0 } }
-    if c.dead { return 0 }
-    if n < total { c.can_write = false }
-    if n < head.len() {
-        c.tx.push_bytes(head[n..])
-        return 0
-    }
-    n - head.len()
-}
-
-/// Sends `a` then `b`, keeping what the socket does not take.
-fn Client.send2(mut c: Client, a: [u8], b: [u8]) needs { sys.Os } {
-    let n = c.send_with(a, b)
-    if n < b.len() && !c.dead { c.tx.push_bytes(b[n..]) }
-}
-
-/// Sends what `tx` holds, as far as the socket takes it.
-fn Client.flush(mut c: Client) needs { sys.Os } {
-    if c.dead || c.unsent() == 0 || !c.can_write { return }
-    let want = c.unsent()
-    let n = try { sys.write(c.fd, c.tx.view_range(c.tx_at, c.tx.len()))? } catch { e => { if !sys.would_block(e) { c.dead = true }; 0 } }
-    if c.dead { return }
-    if n < want { c.can_write = false }
-    c.tx_at += n
-    if c.tx_at == c.tx.len() {
-        c.tx.clear()
-        c.tx_at = 0
-    }
-}
-
 /// Looks at the bytes of `rx` not seen yet and counts those of the request body as pending.
 /// `false` when the body's framing is broken.
 fn Client.absorb(mut c: Client) -> bool {
     if c.body_bad { return false }
-    if c.body.is_done() || c.rx.len() == c.body_pending { return true }
-    let n = try { c.body.scan(c.rx.view_range(c.body_pending, c.rx.len()))? } catch { _ => { c.body_bad = true; 0 } }
+    if c.body.is_done() || c.s.rx.len() == c.body_pending { return true }
+    let n = try { c.body.scan(c.s.rx.view_range(c.body_pending, c.s.rx.len()))? } catch { _ => { c.body_bad = true; 0 } }
     if c.body_bad { return false }
     c.body_pending += n
     true
@@ -77,7 +14,7 @@ fn Client.absorb(mut c: Client) -> bool {
 /// Drops the body bytes `rx` holds and says what is still to come.
 fn Client.discard(mut c: Client) -> Unread {
     if !c.absorb() { return .Long }
-    c.rx.consume(c.body_pending)
+    c.s.rx.consume(c.body_pending)
     c.body_pending = 0
     if c.body.is_done() { return .None }
     match c.body.remaining() {
@@ -97,29 +34,28 @@ fn Client.close_after(mut c: Client, linger: bool) {
 fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
     let c = match k.rt.clients.take(ci) { .Some(c) => c, .None => return }
     let f = k.rt.clients.flags_of(ci)
-    if f & (READABLE | HANGUP) != 0 { c.can_read = true }
-    if f & WRITABLE != 0 { c.can_write = true }
+    c.s.note(f)
     let now = k.rt.now_ns
     if c.deadline != 0 && c.deadline <= now { h1_timeout(mut k.rt, mut c) }
-    if c.unsent() > 0 {
-        let before = c.unsent()
-        c.flush()
+    if c.s.unsent() > 0 {
+        let before = c.s.unsent()
+        c.s.flush()
         // A client that takes nothing of a response for the keep-alive timeout is closed.
-        if c.unsent() < before && c.unsent() > 0 { c.deadline = now + ms(k.rt.server.keep_alive) }
+        if c.s.unsent() < before && c.s.unsent() > 0 { c.deadline = now + ms(k.rt.server.keep_alive) }
     }
     let rounds: u64 = 0
-    while !c.dead {
+    while !c.s.dead {
         if c.closing {
             h1_closing(mut k.rt, mut c)
             break
         }
         if c.phase is .Idle {
-            if c.rx.len() == 0 {
-                if c.rx.cap() == 0 && c.can_read { c.rx = k.rt.buf() }
-                let _ = c.fill(READ_SIZE)
+            if c.s.rx.len() == 0 {
+                if c.s.rx.cap() == 0 && c.s.can_read { c.s.rx = k.rt.buf() }
+                let _ = c.s.fill(READ_SIZE)
             }
-            if c.rx.len() == 0 {
-                if c.eof { c.dead = true }
+            if c.s.rx.len() == 0 {
+                if c.s.eof { c.s.dead = true }
                 else if k.rt.draining { h1_idle_drain(mut k.rt, mut c) }
                 break
             }
@@ -130,14 +66,19 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
             rounds += 1
             k.rt.start_job(mut c, ci)
         }
-        if c.phase is .Head | .Busy {
+        if c.phase is .Head | .Busy | .Tunnel {
             let ji = c.job
-            let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => { c.dead = true; break } }
-            if k.gens[j.gen.to_u64()] is .Some(g) {
-                if c.phase is .Head { h1_head(mut k.rt, g, mut c, mut j) }
-                if c.phase is .Busy && !j.done { h1_pump(mut k.rt, g, mut c, mut j) }
+            let j = match k.rt.jobs.take(ji) { .Some(j) => j, .None => { c.s.dead = true; break } }
+            match move k.take_gen(j.gen) {
+                .Some(g) => {
+                    if c.phase is .Head { h1_head(mut k.rt, mut g, mut c, mut j) }
+                    if !(c.phase is .Head) && !j.done { h1_pump(mut k.rt, mut g, mut c, mut j) }
+                    if c.s.dead && !j.done { proxy_abandon(mut k.rt, mut g, mut j) }
+                    k.put_gen(j.gen, move g)
+                },
+                .None => { c.s.dead = true },
             }
-            if j.done || c.dead {
+            if j.done || c.s.dead {
                 h1_end(mut k.rt, mut c, mut j)
                 k.rt.free_job(ji, move j)
                 continue
@@ -152,16 +93,25 @@ fn run_client(mut k: Core, ci: u32) needs { sys.Os } {
         }
         if c.phase is .Linger {
             let reads: u64 = 0
-            while reads < TURN_READS && c.fill(READ_SIZE) > 0 { c.rx.clear(); reads += 1 }
-            if c.eof { c.dead = true } else if reads == TURN_READS { k.rt.wake_client(ci) }
+            while reads < TURN_READS && c.s.fill(READ_SIZE) > 0 { c.s.rx.clear(); reads += 1 }
+            if c.s.eof { c.s.dead = true } else if reads == TURN_READS { k.rt.wake_client(ci) }
             break
         }
-        if c.phase is .Tunnel { break }
     }
-    if c.dead && c.job != NONE {
+    if c.s.dead && c.job != NONE {
         let ji = c.job
         match k.rt.jobs.take(ji) {
-            .Some(j) => { c.job = NONE; k.rt.free_job(ji, move j) },
+            .Some(j) => {
+                match move k.take_gen(j.gen) {
+                    .Some(g) => {
+                        proxy_abandon(mut k.rt, mut g, mut j)
+                        k.put_gen(j.gen, move g)
+                    },
+                    .None => {},
+                }
+                c.job = NONE
+                k.rt.free_job(ji, move j)
+            },
             .None => {},
         }
     }
@@ -185,8 +135,16 @@ fn Rt.start_job(mut r: Rt, mut c: Client, ci: u32) {
     j.in_error = false
     j.from_files = false
     j.sent = 0
-    j.up = NONE
     j.done = false
+    j.id = ji
+    j.deadline = 0
+    j.up = NONE
+    j.slot = NONE
+    j.counted = false
+    j.resolving = false
+    j.unresolved = false
+    j.head_only = false
+    j.rewrite = .Raw
     r.gen_jobs[r.cur.to_u64()] += 1
     r.jobs.put(ji, move j)
     c.job = ji
@@ -220,7 +178,7 @@ fn h1_timeout(mut r: Rt, mut c: Client) needs { sys.Os } {
         h1_bare(mut r, mut c, 408)
         return
     }
-    c.dead = true
+    c.s.dead = true
 }
 
 /// Answers without a request that could be routed: no site, so no site headers.
@@ -228,23 +186,23 @@ fn h1_bare(mut r: Rt, mut c: Client, status: u16) needs { sys.Os } {
     let head = msg.ResponseHead.new(status)
     r.out.clear()
     h1.write_response(head, .Http11, .Length(0), false, .Some(r.date), mut r.out)
-    c.send2(r.out, "")
+    c.s.send2(r.out, "")
     c.close_after(true)
 }
 
 /// A connection that is to close: sends what is left, then closes or half-closes.
 fn h1_closing(mut r: Rt, mut c: Client) needs { sys.Os } {
-    c.flush()
-    if c.dead || c.unsent() > 0 {
+    c.s.flush()
+    if c.s.dead || c.s.unsent() > 0 {
         if c.deadline == 0 { c.deadline = r.now_ns + ms(r.server.keep_alive) }
         return
     }
-    if !c.linger { c.dead = true; return }
-    let ok = try { sys.shutdown_write(c.fd)?; true } catch { _ => false }
-    if !ok { c.dead = true; return }
+    if !c.linger { c.s.dead = true; return }
+    let ok = try { sys.shutdown_write(c.s.fd)?; true } catch { _ => false }
+    if !ok { c.s.dead = true; return }
     c.closing = false
     c.phase = .Linger
-    c.rx.clear()
+    c.s.rx.clear()
     c.body_pending = 0
     c.deadline = r.now_ns + LINGER_NS
 }
@@ -252,29 +210,30 @@ fn h1_closing(mut r: Rt, mut c: Client) needs { sys.Os } {
 /// An idle connection of a draining core. One that has answered a request closes. One that has
 /// carried none was opened to send one, which may arrive a moment later, so it gets a while.
 fn h1_idle_drain(mut r: Rt, mut c: Client) {
-    if c.served { c.dead = true; return }
+    if c.served { c.s.dead = true; return }
     let until = r.now_ns + LINGER_NS
     if c.deadline == 0 || c.deadline > until { c.deadline = until }
 }
 
 /// Reads a request head into the job's exchange. With the head complete the request is routed
 /// and its answer started.
-fn h1_head(mut r: Rt, g: Generation, mut c: Client, mut j: Job) needs { sys.Os } {
+fn h1_head(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
     let limits = h1.Limits { max_head_bytes: g.plan.server.max_head_bytes, max_header_fields: g.plan.server.max_header_fields }
     let reads: u64 = 0
     while true {
-        if c.rx.len() > 0 {
+        if c.s.rx.len() > 0 {
             let bad: u16 = 0
-            let parsed = try { c.parser.request(c.rx, limits, mut j.x.req)? } catch { e => { bad = e.status(); h1.Parsed.Incomplete } }
+            let parsed = try { c.parser.request(c.s.rx, limits, mut j.x.req)? } catch { e => { bad = e.status(); h1.Parsed.Incomplete } }
             if bad != 0 {
                 h1_bare(mut r, mut c, bad)
                 j.done = true
                 return
             }
             if parsed is .Head(h) {
-                c.rx.consume(h.len)
+                c.s.rx.consume(h.len)
                 j.keep_alive = h.keep_alive
                 j.upgrade = h.upgrade
+                j.req_framing = h.framing
                 c.body = h1.BodyReader.new(h.framing)
                 c.body_pending = 0
                 c.body_bad = false
@@ -287,19 +246,29 @@ fn h1_head(mut r: Rt, g: Generation, mut c: Client, mut j: Job) needs { sys.Os }
             }
         }
         reads += 1
-        if c.fill(READ_SIZE) == 0 {
-            if c.eof { c.dead = true }
+        if c.s.fill(READ_SIZE) == 0 {
+            if c.s.eof { c.s.dead = true }
             return
         }
     }
     c.phase = .Busy
     c.deadline = 0
-    handle(mut r, g, mut c, mut j)
+    handle(mut r, mut g, mut c, mut j)
 }
 
 /// Moves a job's response on: its head and as much of its body as the socket takes.
-fn h1_pump(mut r: Rt, g: Generation, mut c: Client, mut j: Job) needs { sys.Os } {
-    if !j.head_sent { return }
+fn h1_pump(mut r: Rt, mut g: Gen, mut c: Client, mut j: Job) needs { sys.Os } {
+    if j.resolving { proxy_resolved(mut r, mut g, mut c, mut j) }
+    // An attempt that fails here moves the job to another connection, which is pumped next.
+    while j.up != NONE && !j.done {
+        let ui = j.up
+        let u = match r.ups.take(ui) { .Some(u) => u, .None => { j.up = NONE; break } }
+        u.s.note(r.ups.flags_of(ui))
+        proxy_pump(mut r, mut g, mut c, mut j, mut u)
+        r.settle_up(ui, move u)
+        if j.up == ui { return }
+    }
+    if j.done || j.resolving || !j.head_sent { return }
     h1_body(mut r, mut c, mut j, "")
 }
 
@@ -308,17 +277,54 @@ fn h1_respond(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {
     let version = j.x.req.version
     let head_only = j.x.req.method is .Head || !msg.Status.has_body(j.resp.status)
     let left = c.discard()
-    let len = j.source_len()
-    let framing = h1.Framing.Length(len)
+    let framing = h1.Framing.Length(j.source_len())
     j.keep = j.keep_alive && j.x.site is .Some(_) && r.keep_alive && !(left is .Long)
+    if j.source is .Up {
+        j.head_only = head_only
+        framing = up_framing(mut j, head_only)
+        // A body that ends with the connection ends it.
+        if !head_only && (framing is .Close || (framing is .Chunked && version is .Http10)) { j.keep = false }
+    }
     r.out.clear()
     let date: Option<[u8]> = if j.local { .Some(r.date) } else { .None }
     h1.write_response(j.resp, version, framing, j.keep, date, mut r.out)
     j.head_sent = true
+    // An origin's head leaves with the first bytes of its body, which the relay sends.
+    if j.source is .Up { return }
     if head_only { j.drop_source(mut r.catalog) }
     let out = std.mem.take(mut r.out)
     h1_body(mut r, mut c, mut j, out)
     r.out = move out
+}
+
+/// The framing an origin's response has on its way to the client, and how its body bytes
+/// change for it. A response without a body keeps the length its origin declared.
+fn up_framing(mut j: Job, head_only: bool) -> h1.Framing {
+    j.rewrite = .Raw
+    if head_only {
+        if j.resp.fields.has_token(.TransferEncoding, "chunked") { return .Chunked }
+        let v = j.resp.fields.get(.ContentLength) ?? return .None
+        let n: u64 = 0
+        for b in v {
+            if b < '0' || b > '9' || n > 0x00ff_ffff_ffff_ffff { return .None }
+            n = n * 10 + (b - '0').to_u64()
+        }
+        return if v.len() == 0 { .None } else { .Length(n) }
+    }
+    let v10 = j.x.req.version is .Http10
+    match j.resp_framing {
+        .Length(n) => .Length(n),
+        .None => .Length(0),
+        .Chunked => {
+            if v10 { j.rewrite = .Unchunk }
+            .Chunked
+        },
+        .Close => {
+            if v10 { return .Close }
+            j.rewrite = .Chunk
+            .Chunked
+        },
+    }
 }
 
 fn Job.source_len(j: Job) -> u64 {
@@ -336,11 +342,11 @@ fn Job.source_len(j: Job) -> u64 {
 fn h1_body(mut r: Rt, mut c: Client, mut j: Job, head: [u8]) needs { sys.Os } {
     match j.source {
         .None => {
-            c.send2(head, "")
+            c.s.send2(head, "")
             j.done = true
         },
         .Text(s) => {
-            c.send2(head, s.get(j.x.arena))
+            c.s.send2(head, s.get(j.x.arena))
             j.sent = s.len()
             j.source = .None
             j.done = true
@@ -348,15 +354,15 @@ fn h1_body(mut r: Rt, mut c: Client, mut j: Job, head: [u8]) needs { sys.Os } {
         .Cached { entry, at, end } => {
             let from = at
             let first = true
-            while from < end && !c.dead {
-                let n = c.send_with(if first { head } else { "" }, r.catalog.bytes(entry)[from..end])
+            while from < end && !c.s.dead {
+                let n = c.s.send_with(if first { head } else { "" }, r.catalog.bytes(entry)[from..end])
                 first = false
                 from += n
                 if n == 0 { break }
             }
-            if first { c.send2(head, "") }
+            if first { c.s.send2(head, "") }
             j.sent += from - at
-            if from == end || c.dead {
+            if from == end || c.s.dead {
                 r.catalog.release(entry)
                 j.source = .None
                 j.done = true
@@ -365,22 +371,22 @@ fn h1_body(mut r: Rt, mut c: Client, mut j: Job, head: [u8]) needs { sys.Os } {
             }
         },
         .File { entry, fd, at, end } => {
-            c.send2(head, "")
+            c.s.send2(head, "")
             let from = at
-            while from < end && !c.dead && c.unsent() == 0 && c.can_write {
+            while from < end && !c.s.dead && c.s.unsent() == 0 && c.s.can_write {
                 let short = false
-                let n = try { sys.sendfile(c.fd, fd, from, end - from)? } catch { e => { if !sys.would_block(e) { c.dead = true }; 0 } }
+                let n = try { sys.sendfile(c.s.fd, fd, from, end - from)? } catch { e => { if !sys.would_block(e) { c.s.dead = true }; 0 } }
                 if n == 0 {
                     // The socket is full, or the file ended before its length: the response cannot be completed.
-                    if !c.dead && sys.pending(c.fd) is .Closed { c.dead = true }
-                    c.can_write = false
+                    if !c.s.dead && sys.pending(c.s.fd) is .Closed { c.s.dead = true }
+                    c.s.can_write = false
                     short = true
                 }
                 from += n
                 if short { break }
             }
             j.sent += from - at
-            if from == end || c.dead {
+            if from == end || c.s.dead {
                 r.catalog.release(entry)
                 j.source = .None
                 j.done = true
@@ -397,13 +403,13 @@ fn h1_body(mut r: Rt, mut c: Client, mut j: Job, head: [u8]) needs { sys.Os } {
 fn h1_end(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {
     c.job = NONE
     c.served = true
-    if c.dead || c.closing { return }
-    if !j.head_sent { c.dead = true; return }
+    if c.s.dead || c.closing { return }
+    if !j.head_sent { c.s.dead = true; return }
     let left = c.discard()
     if !j.keep {
         // A client that may still be sending needs its bytes read, or the reset that answers
         // them can destroy the response on its way.
-        c.close_after(!(c.rx.len() == 0 && left is .None))
+        c.close_after(!(c.s.rx.len() == 0 && left is .None))
         return
     }
     match left {
@@ -420,8 +426,8 @@ fn h1_end(mut r: Rt, mut c: Client, mut j: Job) needs { sys.Os } {
 fn h1_idle(mut r: Rt, mut c: Client) {
     c.phase = .Idle
     c.deadline = r.now_ns + ms(r.server.keep_alive)
-    if c.rx.len() == 0 && c.rx.cap() > 0 { r.spare_buf(std.mem.take(mut c.rx)) }
-    if c.unsent() == 0 && c.tx.cap() > 0 { r.spare_buf(std.mem.take(mut c.tx)) }
+    if c.s.rx.len() == 0 && c.s.rx.cap() > 0 { r.spare_buf(std.mem.take(mut c.s.rx)) }
+    if c.s.unsent() == 0 && c.s.tx.cap() > 0 { r.spare_buf(std.mem.take(mut c.s.tx)) }
 }
 
 /// Reads and drops what is left of an answered request's body.
@@ -433,8 +439,8 @@ fn h1_discard(mut r: Rt, mut c: Client) needs { sys.Os } {
             .Long => { c.close_after(true); return },
             .Short => {},
         }
-        if reads == TURN_READS || c.fill(READ_SIZE) == 0 {
-            if c.eof { c.dead = true }
+        if reads == TURN_READS || c.s.fill(READ_SIZE) == 0 {
+            if c.s.eof { c.s.dead = true }
             return
         }
         reads += 1

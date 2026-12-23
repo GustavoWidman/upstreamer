@@ -593,17 +593,20 @@ generation it started with; the next request of a connection takes the current o
 ### What the control loop sees of a core
 
 ```
-serve.run(index: u16, inbox: serve.Mailbox, reports: std.sync.Channel<serve.FromCore>) -> i32 needs { sys.Os }
+serve.run(index: u16, inbox: serve.Mailbox, reports: std.sync.Channel<serve.FromCore>,
+          questions: std.sync.Channel<sys.Question>) -> i32 needs { sys.Os, std.sys.Clock }
     the body of a core's thread; returns 0 after Drained, an errno when it could not start
 
-serve.Mailbox.new() / post(b, move m: ToCore) needs { sys.Os } / close(move b)
+serve.Mailbox.new() / close(move b)
+Mailbox.install(b, move g: Generation) / drain(b, deadline_ns: u64) / stop(b)   needs { sys.Os }; each posts one ToCore
 serve.Generation.new(move p: plan.Plan) / release(move g)
+Generation.with_limits(move g, move t: limit.Tables) / with_upstreams(move g, move up: upstream.Upstreams) -> Generation
 serve.now_ns() -> u64
 ```
 
-A core that looks names up takes a fourth argument, `questions: std.sync.Channel<sys.Question>`, for
-`sys.Lookups.ask`. The control loop holds that queue as `Group.questions`, runs
-`sys.answer_questions` on it in a thread of the cores' group, and closes it when every core has ended.
+`questions` is where a core asks for the addresses of an origin's name (`sys.Lookups.ask`). The
+control loop holds that queue as `Group.questions`, runs `sys.answer_questions` on it in a thread of
+the cores' group, and closes it when every core has ended.
 
 ```
 linear enum ToCore { Install(Generation), Drain { deadline_ns: u64 }, Stop }

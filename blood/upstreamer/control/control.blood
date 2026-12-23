@@ -95,7 +95,7 @@ fn Group.core(g: Group, index: u64, cpu: u32) needs { sys.Os, std.sys.Clock } {
     try { sys.pin(cpu)? } catch { e => {
         observe.log.warn("core $index: cannot pin to cpu $cpu: ${upstreamer.os_error(e.code)}")
     } }
-    let code = serve.run(index.to_u16(), g.inboxes[index], g.reports)
+    let code = serve.run(index.to_u16(), g.inboxes[index], g.reports, g.questions)
     if code != 0 {
         g.fault.store(code, .Release)
         let _ = g.reports.send(.Drained { core: index.to_u16() })
