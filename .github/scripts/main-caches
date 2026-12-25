@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Succeeds when main's part of the GitHub Actions cache holds every entry the jobs of check.yml
+# restore, for this checkout's derivations, and names the missing ones when it does not. Pull
+# requests can read main's entries and none of each other's, so they start from these.
+set -euo pipefail
+
+: "${GITHUB_REPOSITORY:?missing repository}"
+
+# "<system> <entry of legacyPackages.<system>.ci>", from the matrices that name them.
+entries=$(
+  yq -r '.jobs.nix.strategy.matrix.include[] | select(.builds) | .system + " " + .builds' .github/workflows/check.yml
+  yq -r '.jobs.build.strategy.matrix.include[] | .target + " portable"' .github/workflows/binaries.yml
+  echo "x86_64-linux kind"
+)
+entries=$(awk '{ print; print $1, "common" }' <<<"$entries" | sort -u)
+
+# Parallel evaluations would only contend for the evaluation cache.
+export NIX_CONFIG="${NIX_CONFIG:-}
+eval-cache = false"
+keys_of() {
+  while read -r system entry; do printf '%s\0%s\0' "$entry" "$system"; done |
+    GITHUB_OUTPUT=/dev/stdout xargs -0 -r -n 2 -P 4 .github/actions/nix/builds key |
+    sed -n 's/^key=//p'
+}
+# This system's entries come first. Evaluating an entry reads the toolchain's manifest, which only
+# the entry's own system may download, but which is one store path for all of them.
+system=$(nix eval --raw --impure --expr builtins.currentSystem)
+keys=$(
+  grep "^$system " <<<"$entries" | keys_of
+  grep -v "^$system " <<<"$entries" | keys_of
+)
+keys=$(sort <<<"$keys")
+
+held=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/main&per_page=100" \
+  --jq '.actions_caches[].key' | sort -u)
+
+if [[ $(wc -l <<<"$keys") -ne $(wc -l <<<"$entries") ]]; then
+  echo "not every key could be evaluated" >&2
+  exit 1
+fi
+missing=$(comm -23 <(echo "$keys") <(echo "$held"))
+if [[ -n "$missing" ]]; then
+  printf 'main has no cache entry for:\n%s\n' "$missing" >&2
+  exit 1
+fi
+printf 'main holds all %s cache entries\n' "$(wc -l <<<"$keys")"

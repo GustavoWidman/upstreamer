@@ -6,11 +6,6 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
   workflow_call:
-    inputs:
-      skip-nix:
-        description: Skip the nix and test jobs, which a passing check of this tree already ran
-        type: boolean
-        default: false
 
 # Supersede only PR runs; a push or release run must finish its checks.
 concurrency:
@@ -39,6 +34,32 @@ jobs:
           fi
           python3 .github/scripts/version.py commits --base "$BASE_SHA" --head "$HEAD_SHA"
 
+  # A push to main whose tree a run already passed, as a pull request merged by rebase, repeats
+  # that run only to refresh main's entries in the Actions cache, which every pull request starts
+  # from. When main holds them all, the other jobs are skipped, and leave their machines to the
+  # release of the same push. A lookup that fails skips nothing.
+  repeated:
+    name: Find whether main needs this check
+    if: github.workflow == 'check' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.find.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: nixbuild/nix-quick-install-action@v34
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if run=$(.github/scripts/checked-tree "$GITHUB_SHA") && .github/scripts/main-caches; then
+            echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run checked this tree"
+            printf 'skip=true\n' >> "$GITHUB_OUTPUT"
+          fi
+
   # Each job builds a few of the flake's checks, with what does not change from one commit to the
   # next (the toolchain, the vendored crates, the dependency builds) restored from the GitHub
   # Actions cache by .github/actions/nix. Tests and lints build in the dev profile; the NixOS VM
@@ -46,7 +67,8 @@ jobs:
   # the package the release ships.
   nix:
     name: ${{ matrix.name }}
-    if: ${{ !inputs.skip-nix }}
+    needs: repeated
+    if: ${{ !cancelled() && needs.repeated.outputs.skip != 'true' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -188,10 +210,12 @@ jobs:
           path: ${{ runner.temp }}/nix-check-tree
           retention-days: 30
 
-  # The programs a release carries, on machines without nix. The release workflow, which calls this
-  # one for a tree no run checked, calls it itself.
+  # The programs a release carries, on machines without nix. The release workflow takes them from
+  # the run that checked its tree. When it calls this one, because no run did, it calls that one
+  # itself.
   binaries:
-    if: github.workflow == 'check'
+    needs: repeated
+    if: ${{ !cancelled() && github.workflow == 'check' && needs.repeated.outputs.skip != 'true' }}
     uses: ./.github/workflows/binaries.yml
 
   # Discovery against a real API server: kind on the runner's docker, the Role of
@@ -200,7 +224,8 @@ jobs:
   # on its own cluster.
   kind:
     name: kind ${{ matrix.stage }}
-    if: ${{ !inputs.skip-nix }}
+    needs: repeated
+    if: ${{ !cancelled() && needs.repeated.outputs.skip != 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
