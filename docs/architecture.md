@@ -478,6 +478,8 @@ The flake is built from these files:
   of the new release in `flake.nix` and its commit in `Cargo.toml`, run `nix flake lock` and
   `cargo update -p epitaph`, the latter in `fuzz/` too, and put the hash of the
   release's kernel in `nix/tests/epitaph.nix`.
+  Its `portable` package is the program a release carries: static on Linux, with nothing but
+  macOS's own libraries on a Mac.
 - `nix/shell.nix` is the dev shell.
 - `nix/module.nix` is the NixOS module.
 - `nix/examples/` holds example hosts and the checks that evaluate the module for them.
@@ -509,6 +511,13 @@ every protocol, and runs `upstreamer reload` against each way a reload ends.
 `checks.<system>.vm-upgrade` does the same through a NixOS switch to another package, with
 systemd in charge, prints what the clients saw, and checks that a switch whose reload fails
 fails while the running proxy serves on.
+
+`tests/portable/` runs the program a release carries where there is no nix, with nothing but a
+shell and a curl that speaks HTTP/3: `serve.sh` checks a config, serves every protocol, reloads
+and, on Linux, upgrades under load, `distributions.sh` runs that in containers of several
+distributions, and `systemd.sh` installs the program with the README's unit.
+`.github/workflows/binaries.yml` runs them for every pull request, and again on the programs of a
+release before it is published.
 
 `tests/check.rs` runs `check` on the example configs and on the generated fragments in
 `tests/fixtures/site/upstreamer`, where `@out@` stands for the site package's store path. It
