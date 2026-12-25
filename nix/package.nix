@@ -77,8 +77,18 @@
       # RUSTFLAGS reach the dependencies too, so profile-guided builds instrument and optimise
       # them along with upstreamer itself.
       #
-      # `extra` selects a variant: cargoExtraArgs with the cargo features it builds, and the
-      # cargo profile (`dev` below) where it is not the release profile.
+      # `extra` selects a variant: cargoExtraArgs with the cargo features it builds, the cargo
+      # profile (`dev` below) where it is not the release profile, and RUSTFLAGS of its own, which
+      # go before those of the step (`rustflags`).
+      flagsOf =
+        extra: rustflags:
+        let
+          flags = lib.filter (flag: flag != null) [
+            (extra.RUSTFLAGS or null)
+            rustflags
+          ];
+        in
+        lib.optionalAttrs (flags != [ ]) { RUSTFLAGS = lib.concatStringsSep " " flags; };
       depsWith =
         extra: rustflags:
         craneLib.buildDepsOnly (
@@ -90,7 +100,7 @@
             cargoCheckCommand = "true";
           }
           // extra
-          // lib.optionalAttrs (rustflags != null) { RUSTFLAGS = rustflags; }
+          // flagsOf extra rustflags
           // {
             pname = "upstreamer";
             version = "0.0.0";
@@ -114,7 +124,7 @@
         craneLib.buildPackage (
           args
           // extra
-          // lib.optionalAttrs (rustflags != null) { RUSTFLAGS = rustflags; }
+          // flagsOf extra rustflags
           // {
             cargoArtifacts = depsWith extra rustflags;
             # checks.upstreamer-test runs the tests.
@@ -158,6 +168,30 @@
         cargoExtraArgs = "--locked --features kubernetes";
       };
       kubernetes = variant kubernetesArgs;
+
+      # The program a release carries for a machine without nix: nothing it needs is in the
+      # store. It has the `kubernetes` feature, which adds 350 KB and no cost to a request, so that
+      # a system has one program and not two.
+      portableArgs =
+        kubernetesArgs
+        // (
+          if pkgs.stdenv.hostPlatform.isLinux then
+            {
+              # Linked statically with the default build's own glibc, which makes it as fast as that
+              # build. On musl it serves 6% to 22% fewer requests per second over HTTP/2 and HTTP/3
+              # on x86_64. Naming the target keeps the flags from build scripts and proc macros,
+              # which run here and stay dynamic.
+              CARGO_BUILD_TARGET = pkgs.stdenv.hostPlatform.rust.rustcTarget;
+              RUSTFLAGS = "-Ctarget-feature=+crt-static -Lnative=${pkgs.glibc.static}/lib";
+            }
+          else
+            {
+              # The standard library links libiconv, the store's here, and nothing calls it. What
+              # is left is macOS's own libSystem.
+              RUSTFLAGS = "-Clink-arg=-Wl,-dead_strip_dylibs";
+            }
+        );
+      portable = variant portableArgs;
 
       # The build for hosts that run the Epitaph kernel: its target, compiled by its toolchain,
       # with the connections on the kernel's queues (src/net/queue.rs). Its standard library
@@ -255,7 +289,12 @@
     in
     {
       packages = {
-        inherit upstreamer kubernetes upstreamer-unguided;
+        inherit
+          upstreamer
+          kubernetes
+          portable
+          upstreamer-unguided
+          ;
         default = upstreamer;
       }
       // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
@@ -380,6 +419,19 @@
             plainDeps = depsWith plainArgs null;
             # pgo.nix's h2load and the origin it trains against.
             inherit (profileOf { }) h2load origin;
+            # What a variant's shipped build takes: on Linux, the dependencies of its instrumented
+            # build and what trains it.
+            guided =
+              extra:
+              if pkgs.stdenv.hostPlatform.isLinux then
+                [
+                  toolchain.llvm-tools
+                  (depsWith extra instrumentedFlags)
+                  h2load
+                  origin
+                ]
+              else
+                [ (depsWith extra null) ];
           in
           {
             common = [
@@ -393,16 +445,8 @@
             ];
             test = [ devDeps ];
             test-kubernetes = [ devDepsKubernetes ];
-            package =
-              if pkgs.stdenv.hostPlatform.isLinux then
-                [
-                  toolchain.llvm-tools
-                  (depsWith { } instrumentedFlags)
-                  h2load
-                  origin
-                ]
-              else
-                [ (depsWith { } null) ];
+            package = guided { };
+            portable = guided portableArgs;
             vm = [
               plainDeps
               h2load
