@@ -62,6 +62,8 @@ for target in "${TARGETS[@]}"; do
   cp "$program" "$WORK/assets/"
 done
 (cd "$WORK/assets" && sha256sum upstreamer-* >SHA256SUMS && cat SHA256SUMS)
+# The LGPL and glibc's own notices go with every copy of a program that contains glibc.
+cp nix/LICENSE-glibc.txt "$WORK/assets/"
 
 PREV_TAG=$(git describe --tags --match 'v[0-9]*' --abbrev=0 "$RELEASE_SHA^" 2>/dev/null || true)
 RANGE="$RELEASE_SHA"
@@ -69,6 +71,7 @@ if [[ -n "$PREV_TAG" ]]; then RANGE="$PREV_TAG..$RELEASE_SHA"; fi
 {
   printf 'The programs below run without nix: [how to install one](https://github.com/%s/blob/%s/README.md#without-nix).\n\n' \
     "${GITHUB_REPOSITORY:?}" "$TAG"
+  printf 'The Linux ones contain glibc, which is under the LGPL: LICENSE-glibc.txt has its licenses and where its source is.\n\n'
   printf 'Commits since %s:\n\n' "${PREV_TAG:-the start}"
   git log --reverse --format='- %s (%h)' "$RANGE" --
 } >"$WORK/notes"
