@@ -18,12 +18,6 @@ name = "web"
 hosts = ["app.example.com"]
 tls = { cert = "/etc/ssl/app/fullchain.pem", key = "/etc/ssl/app/key.pem" }
 
-[[sites.routes]]
-name = "web"
-proxy.to.kubernetes = { namespace = "shop", service = "web", port = "http" }
-proxy.balance = "p2c"
-proxy.health.active = { path = "/readyz", interval = "5s" }
-
 # Every Service labelled upstreamer.example/pool=api in namespace "shop", merged into one pool,
 # over TLS to the pods with the name their certificates carry.
 [[sites.routes]]
@@ -35,3 +29,10 @@ selector = "upstreamer.example/pool=api"
 port = 8443
 scheme = "https"
 serverName = "api.shop.svc"
+
+# Everything else goes to one Service.
+[[sites.routes]]
+name = "web"
+proxy.to.kubernetes = { namespace = "shop", service = "web", port = "http" }
+proxy.balance = "p2c"
+proxy.health.active = { path = "/readyz", interval = "5s" }

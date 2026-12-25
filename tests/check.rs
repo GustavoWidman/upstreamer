@@ -736,16 +736,22 @@ fn example(name: &str) -> PathBuf {
 
 fn check_example(name: &str) {
     let path = example(name);
-    check(CheckInput::Config {
+    let report = check(CheckInput::Config {
         path: path.clone(),
         expect: None,
     })
     .unwrap_or_else(|d| panic!("{}: {:#?}", path.display(), messages(&d)));
+    assert_eq!(
+        messages(&report.warnings),
+        Vec::<String>::new(),
+        "{}",
+        path.display()
+    );
 }
 
-/// Every example the binary prints passes `check`, the ones that use balancing, limits, trusted
-/// proxies, in-process ACME and discovery included. Discovery needs the `kubernetes` feature;
-/// without it `check` says so.
+/// Every example the binary prints passes `check` without a warning, the ones that use balancing,
+/// limits, trusted proxies, in-process ACME and discovery included. Discovery needs the
+/// `kubernetes` feature; without it `check` says so.
 #[test]
 fn every_example_passes() {
     for name in [
