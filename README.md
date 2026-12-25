@@ -180,6 +180,7 @@ upstreamer run <config> [--workers N] [--reload-socket <path>]
 upstreamer reload --reload-socket <path>
 upstreamer example [name | --list]
 upstreamer convert <file>
+upstreamer --version
 ```
 
 `check` ends with what the config costs at run time, for the features it uses:

@@ -115,6 +115,19 @@ fn help_exits_0() {
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("usage:"));
 }
 
+#[test]
+fn the_version_is_the_package_s() {
+    for arg in ["--version", "-V", "version"] {
+        let out = upstreamer(&[arg]);
+        assert_eq!(out.status.code(), Some(0), "{arg}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            concat!("upstreamer ", env!("CARGO_PKG_VERSION"), "\n"),
+            "{arg}"
+        );
+    }
+}
+
 fn example(name: &str) -> String {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("examples")

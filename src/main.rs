@@ -4,6 +4,7 @@
 //! `upstreamer check --fragment <file>`
 //! `upstreamer example [name | --list]`
 //! `upstreamer convert <file>`
+//! `upstreamer --version`
 //!
 //! A config is JSON, or TOML when the file name ends in `.toml`.
 //!
@@ -94,6 +95,7 @@ const USAGE: &str = "usage:
   upstreamer check --fragment <file>
   upstreamer example [NAME | --list]
   upstreamer convert <file>
+  upstreamer --version
 
 A config is JSON, or TOML when its name ends in .toml.
 `reload` asks the process that runs with the same --reload-socket to reload, waits until it
@@ -147,6 +149,7 @@ enum Command {
     Example(Option<String>),
     Convert(PathBuf),
     Help,
+    Version,
 }
 
 fn main() -> ExitCode {
@@ -155,6 +158,10 @@ fn main() -> ExitCode {
     match parse(&args) {
         Ok(Command::Help) => {
             println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Ok(Command::Version) => {
+            println!("upstreamer {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Ok(Command::Run(opts)) => match upstreamer::run(opts) {
@@ -394,6 +401,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
     }
     match command {
         "-h" | "--help" | "help" => Ok(Command::Help),
+        "-V" | "--version" | "version" => Ok(Command::Version),
         "example" => Ok(Command::Example(
             file.map(|name| name.to_string_lossy().into_owned()),
         )),
