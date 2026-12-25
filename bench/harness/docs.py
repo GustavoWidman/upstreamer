@@ -148,7 +148,13 @@ def machine_section(summary: dict, build: str | None, profile: str = "fleet") ->
              "Every server presents the same ECDSA P-256 certificate over TLS 1.3, and every proxy forwards to the "
              "same origin, a small HTTP/1.1 server in `bench/origin` that answers with the number of bytes asked for. "
              "Each competitor runs the settings its vendor documents for production, and "
-             "`nix run .#bench -- tuning` prints them with their sources.", ""]
+             "`nix run .#bench -- tuning` prints them with their sources.", "",
+             "The upstreamer measured is the nix package. The Linux programs of a release are the same code linked "
+             "statically with the same C library, and no number on this page was measured on one. Compared with "
+             "the package on GitHub's 4-core runners, with one worker, they served between 1.2% fewer and 2.5% "
+             "more requests per second in nine tests on x86_64 and aarch64, and a second copy of the package "
+             "differed from the first by up to 1.7%. With 4,000 idle TLS connections both held 13.4 MiB of "
+             "resident memory.", ""]
     versions = [[s.name, tools[s.name]] for s in registry().values() if s.name in tools]
     if build:
         versions.insert(0, [_bold(OWN), build])
