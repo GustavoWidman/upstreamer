@@ -98,8 +98,8 @@ P-256. Every file is written with mode 0600 in directories with mode 0700, and r
 a rename, so a reader never sees half a file. Back up the directory to keep the account; a
 lost account key only means a new account on the next order.
 
-On NixOS with the module, give the unit a writable state directory:
-`systemd.services.upstreamer.serviceConfig.StateDirectory = "upstreamer";`.
+The NixOS module creates the directory for the service when a virtual host sets `tls.acme`.
+Its option `services.upstreamer.acme.stateDirectory` moves it to another place under `/var/lib`.
 
 ## A private CA
 
