@@ -1,8 +1,9 @@
 name: binaries
 
 # The program a release carries for each system, built and then run on machines that have no nix.
-# check.yml calls this for every pull request and push, and release.yml for the programs it
-# releases. Each is left as an artifact named upstreamer-<target>, the name it is released under.
+# check.yml calls this, and a release of the same tree carries the programs that passed there;
+# release.yml calls it when there are none. Each is left as an artifact named
+# upstreamer-<target>, the name it is released under.
 on:
   workflow_call:
 
@@ -42,7 +43,8 @@ jobs:
           name: upstreamer-${{ matrix.target }}
           path: upstreamer-${{ matrix.target }}
           if-no-files-found: error
-          retention-days: 14
+          # As long as check.yml's record of the tree they were built from.
+          retention-days: 30
       # The client of the test: it speaks HTTP/3, which few distributions' curl does, and is static
       # too, so it runs in the same bare containers.
       - if: runner.os == 'Linux'
