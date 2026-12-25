@@ -98,12 +98,10 @@ jobs:
           - name: epitaph x86_64
             runner: ubuntu-24.04
             system: x86_64-linux
-            builds: epitaph
             checks: epitaph upstreamer-clippy-epitaph upstreamer-test-epitaph
           - name: epitaph aarch64
             runner: ubuntu-24.04-arm
             system: aarch64-linux
-            builds: epitaph
             checks: epitaph upstreamer-clippy-epitaph upstreamer-test-epitaph
           - name: vm acme
             runner: ubuntu-24.04
@@ -150,7 +148,6 @@ jobs:
           - name: vm epitaph
             runner: ubuntu-24.04
             system: x86_64-linux
-            builds: vm-epitaph
             kvm: true
             checks: vm-epitaph
     steps:
