@@ -464,17 +464,8 @@
               origin
               (pkgs.callPackage ./bench-client.nix { })
             ];
-            # Epitaph's compiler and standard library, and what they built. A text file with the
-            # variables that name them keeps them in the entry.
-            epitaph = [
-              (pkgs.writeText "epitaph-toolchain" epitaphArgs.preConfigure)
-              devDepsEpitaph
-              (depsWith epitaphArgs null)
-            ];
-            vm-epitaph = [
-              (pkgs.writeText "epitaph-toolchain" epitaphArgs.preConfigure)
-              (depsWith (plainArgs // epitaphArgs) null)
-            ];
+            # The jobs that build for Epitaph have no entry: it would hold Epitaph's compiler, its
+            # standard library and clang, 1.5 GB of the cache's 10 for each of the three.
             kind = [ (depsWith (plainArgs // kubernetesArgs) null) ];
             unguided = [ (depsWith { } null) ];
             # The binary `bench counts` measures, which check.yml keeps per commit of main so that

@@ -101,11 +101,9 @@ jobs:
           - target: x86_64-epitaph
             runner: ubuntu-24.04
             package: epitaph
-            builds: epitaph
           - target: aarch64-epitaph
             runner: ubuntu-24.04-arm
             package: epitaph
-            builds: epitaph
     steps:
       - uses: actions/checkout@v5
         with:
