@@ -632,6 +632,7 @@ upstreamer check [--config] <file> [--expect-tcp PORT,..] [--expect-udp PORT,..]
 upstreamer check --fragment <file>
 upstreamer example [NAME | --list]
 upstreamer convert <file>
+upstreamer --version
 ```
 
 `check` compiles the config exactly as `run` does, minus what touches the host: it opens no
