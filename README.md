@@ -204,5 +204,3 @@ every pull request and every push to `main` runs the flake's checks, each in a j
 ## license
 
 [MIT](LICENSE)
-
-the linux programs of a release also contain the gnu c library, which is under the [LGPL](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html), version 2.1 or later. its source is at [sourceware.org/glibc](https://sourceware.org/glibc/), and `nix build .#portable` links them again.
