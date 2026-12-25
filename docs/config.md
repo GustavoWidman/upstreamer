@@ -532,8 +532,8 @@ proxy.health.active = { path = "/readyz", interval = "5s" }
 
 `proxy.to.kubernetes` makes the ready endpoints of a Service the members of the pool, by pod
 IP, so requests go to pods directly and connections are pooled per worker. It needs a build with
-the `kubernetes` cargo feature (the flake's `packages.<system>.kubernetes`); another build fails
-`check` and says so.
+the `kubernetes` cargo feature: the program of a release has it, and so has the flake's
+`packages.<system>.kubernetes`. Another build fails `check` and says so.
 
 | key | meaning |
 |---|---|
@@ -792,30 +792,11 @@ connections kept open from before it, which an upgrade does not.
 `systemctl stop` releases the store and with it the ports. A listener a reload removes leaves
 the store too.
 
-A unit for a host without NixOS (the NixOS module generates a hardened one from its options):
-
-```ini
-[Unit]
-Description=upstreamer
-After=network.target
-
-[Service]
-Type=notify-reload
-ExecStart=/usr/local/bin/upstreamer run --config /etc/upstreamer/config.toml --reload-socket %t/upstreamer/reload
-ExecReload=/usr/local/bin/upstreamer reload --reload-socket %t/upstreamer/reload
-Restart=on-failure
-DynamicUser=yes
-RuntimeDirectory=upstreamer
-RuntimeDirectoryMode=0700
-StateDirectory=upstreamer
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-LimitNOFILE=1048576
-FileDescriptorStoreMax=4096
-```
-
-Without `DynamicUser`, give the service a user that can read the config and certificates and
-write the state directory. Binding ports 80 and 443 needs `CAP_NET_BIND_SERVICE`.
+[The README](../README.md#without-nix) has a unit for a host without NixOS; the NixOS module
+generates a hardened one from its options. Its `DynamicUser` must be able to read
+`/etc/upstreamer/config.toml` and the certificates, and may write `/var/lib/upstreamer`, the
+place for `acme.stateDirectory`. Without `DynamicUser`, give the service a user that can do both.
+Binding ports 80 and 443 needs `CAP_NET_BIND_SERVICE`.
 `ExecReload=` is what makes `systemctl reload upstreamer` fail when the reload did: systemd
 runs the command, the proxy tells systemd that it reloads and when it is done (`RELOADING=1`,
 `READY=1`, and `MAINPID=` when another process took over), and the command's exit status
@@ -830,7 +811,7 @@ The reload must fit in `TimeoutStartSec` (90 s by default), which the 30 s a new
 and the 75 s the command waits do. The default `NotifyAccess=main` and
 `KillMode=control-group` are what the upgrade expects.
 
-The NixOS module's unit is this one, hardened. A switch whose reload fails therefore fails
+The NixOS module's unit is the README's, hardened. A switch whose reload fails therefore fails
 (`switch-to-configuration` names `upstreamer.service` among the failed units and exits
 non-zero) while the proxy that ran before serves on, and the module's certificate renewals
 fail the same way instead of leaving a renewed certificate unserved without a word.

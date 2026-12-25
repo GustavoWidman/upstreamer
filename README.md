@@ -12,7 +12,7 @@ it terminates tls, speaks http/1.1, http/2 and http/3, proxies to your apps and 
 - tls with certificates from nixos acme, from files, or issued by upstreamer itself over acme (`http-01` or `tls-alpn-01`). a site whose certificate doesn't exist yet gets a self-signed one until it does, so a new host never delays the others.
 - reverse proxying with websockets and other upgrades, streamed bodies and server-sent events.
 - load balancing over several origins: round robin, least requests, power of two choices, or consistent hashing of a cookie or header. origins can be weighted, retried on another origin when a request may be replayed, and ejected by passive and active health checks.
-- kubernetes service discovery from endpointslices, in the build with the `kubernetes` feature.
+- kubernetes service discovery from endpointslices, in the programs of a release and in the nix package `kubernetes`.
 - rate limits that are exact across workers: a client gets its rate however many connections it opens, and the answer is a 429 with `Retry-After` that goes through your own error routes.
 - a prometheus endpoint, as a route step, so it sits on a loopback listener or behind a matcher like any other site. nothing is counted until a site has one.
 - the real client address behind cloudflare or another proxy, for logs, limits and hashing, from a list of trusted peers.
@@ -104,6 +104,17 @@ load balancing, health checks and rate limits are keys of the route steps, so th
 
 ## without nix
 
+every release carries one program for each system, and it needs nothing else on the machine. on linux it is linked statically, so the distribution and its age don't matter. on a mac it wants apple silicon and macos 14.
+
+```sh
+# linux, x86_64 or aarch64. on a mac: file=upstreamer-aarch64-darwin
+file=upstreamer-$(uname -m)-linux
+curl -fL --remote-name-all "https://github.com/GustavoWidman/upstreamer/releases/latest/download/{$file,SHA256SUMS}"
+
+# check it and install it. on a mac: `shasum -a 256 -c` for `sha256sum -c`
+grep "$file" SHA256SUMS | sha256sum -c && sudo install -m 755 "$file" /usr/local/bin/upstreamer
+```
+
 the same config is a toml file. start from an example, check it, run it:
 
 ```sh
@@ -134,6 +145,30 @@ routes = [{ proxy = "http://127.0.0.1:3000" }]
 
 `.toml` is toml and anything else is json, and both are one schema, so a toml file means exactly what the json the module writes would mean. a misspelt key is an error. [docs/config.md](docs/config.md) lists every key with its default, and `upstreamer convert` turns a json file into toml and back.
 
+to have systemd run it, put the config at `/etc/upstreamer/config.toml` and this at `/etc/systemd/system/upstreamer.service`. it runs as a user of its own that may bind ports 80 and 443 and nothing else.
+
+```ini
+[Unit]
+Description=upstreamer
+After=network.target
+
+[Service]
+Type=notify-reload
+ExecStart=/usr/local/bin/upstreamer run --config /etc/upstreamer/config.toml --reload-socket %t/upstreamer/reload
+ExecReload=/usr/local/bin/upstreamer reload --reload-socket %t/upstreamer/reload
+Restart=on-failure
+DynamicUser=yes
+RuntimeDirectory=upstreamer
+RuntimeDirectoryMode=0700
+StateDirectory=upstreamer
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+LimitNOFILE=1048576
+FileDescriptorStoreMax=4096
+```
+
+`sudo systemctl enable --now upstreamer` starts it, and `sudo systemctl reload upstreamer` reloads it and fails when the reload did. an upgrade is that same reload, after installing the new program over the old one. systemd older than 253 warns that it doesn't know `notify-reload`, then does all of this anyway.
+
 ## command line
 
 ```sh
@@ -160,7 +195,7 @@ cargo clippy --all-targets -- -D warnings
 nix flake check --no-build
 ```
 
-every pull request and every push to `main` runs the flake's checks, each in a job of its own: the lints, the module checks and the nixos vm tests on x86_64-linux; the tests on x86_64-linux, aarch64-linux and aarch64-darwin, with caddy, h2load, an http/3 curl, pebble, promtool, h2spec and python's h2 in the sandbox, so the differential suite against caddy runs instead of skipping; the tests of the kubernetes build; the package each system ships; the epitaph build for x86_64 and aarch64, whose tests run on linux too; that build on a released epitaph kernel in qemu, serving over its queues; kind e2e; and half a minute of fuzzing per target. the toolchain and the dependency builds come from the github actions cache, so a run takes about five minutes. its commits must follow conventional commits. the version lives in `Cargo.toml`, with `Cargo.lock` agreeing, and a pull request must raise it unless labeled `no-release`. a push to `main` that brings a version with no release yet builds upstreamer for x86_64-linux, aarch64-linux, aarch64-darwin, x86_64-epitaph and aarch64-epitaph, pushes it to `https://cache.r3dlust.com` (key `cache.r3dlust.com-1:Wdkf9mes2ued0P7C7CL3Jax1b4KPuJwQpM3h4G/Z+yI=`) pinned as `upstreamer-<target>`, then tags it `v<version>`, releases it, and moves the `stable` branch to it. a flake input of `github:GustavoWidman/upstreamer/stable` follows releases only, so its package comes from the cache instead of a build.
+every pull request and every push to `main` runs the flake's checks, each in a job of its own: the lints, the module checks and the nixos vm tests on x86_64-linux; the tests on x86_64-linux, aarch64-linux and aarch64-darwin, with caddy, h2load, an http/3 curl, pebble, promtool, h2spec and python's h2 in the sandbox, so the differential suite against caddy runs instead of skipping; the tests of the kubernetes build; the package each system ships; the program each release carries, run in containers of eight distributions, as a systemd service and on a mac, none of them with nix; the epitaph build for x86_64 and aarch64, whose tests run on linux too; that build on a released epitaph kernel in qemu, serving over its queues; kind e2e; and half a minute of fuzzing per target. the toolchain and the dependency builds come from the github actions cache, so a run takes about five minutes. its commits must follow conventional commits. the version lives in `Cargo.toml`, with `Cargo.lock` agreeing, and a pull request must raise it unless labeled `no-release`. a push to `main` that brings a version with no release yet builds upstreamer for x86_64-linux, aarch64-linux, aarch64-darwin, x86_64-epitaph and aarch64-epitaph, pushes it to `https://cache.r3dlust.com` (key `cache.r3dlust.com-1:Wdkf9mes2ued0P7C7CL3Jax1b4KPuJwQpM3h4G/Z+yI=`) pinned as `upstreamer-<target>`, then tags it `v<version>`, releases it with the programs for machines without nix, and moves the `stable` branch to it. a flake input of `github:GustavoWidman/upstreamer/stable` follows releases only, so its package comes from the cache instead of a build.
 
 [docs/config.md](docs/config.md) is the reference for the config, and [docs/architecture.md](docs/architecture.md) maps the modules, the request path and the nix side.
 
