@@ -1,0 +1,95 @@
+name: binaries
+
+# The program a release carries for each system, built and then run on machines that have no nix.
+# check.yml calls this for every pull request and push, and release.yml for the programs it
+# releases. Each is left as an artifact named upstreamer-<target>, the name it is released under.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-linux
+            runner: ubuntu-24.04
+          - target: aarch64-linux
+            runner: ubuntu-24.04-arm
+          - target: aarch64-darwin
+            runner: macos-15
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/nix
+        with:
+          builds: portable
+      - run: nix build --print-build-logs .#portable
+      - uses: ./.github/actions/nix/save
+        if: ${{ !cancelled() }}
+        with:
+          builds: portable
+      - run: install -m 755 result/bin/upstreamer "upstreamer-$TARGET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: upstreamer-${{ matrix.target }}
+          path: upstreamer-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 14
+      # The client of the test: it speaks HTTP/3, which few distributions' curl does, and is static
+      # too, so it runs in the same bare containers.
+      - if: runner.os == 'Linux'
+        run: |
+          nix build --inputs-from . --out-link curl 'nixpkgs#pkgsStatic.curl^bin'
+          install -m 755 curl-bin/bin/curl "curl-$TARGET"
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: curl-${{ matrix.target }}
+          path: curl-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 1
+
+  run:
+    name: run ${{ matrix.target }}
+    needs: build
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-linux
+            runner: ubuntu-24.04
+          - target: aarch64-linux
+            runner: ubuntu-24.04-arm
+          - target: aarch64-darwin
+            runner: macos-15
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: "*-${{ matrix.target }}"
+          merge-multiple: true
+      - run: chmod +x ./*-"$TARGET"
+      - name: Run it on plain distributions
+        if: runner.os == 'Linux'
+        run: tests/portable/distributions.sh "upstreamer-$TARGET" "curl-$TARGET"
+      - name: Install it as a systemd service
+        if: runner.os == 'Linux'
+        run: sudo tests/portable/systemd.sh "upstreamer-$TARGET"
+      # The system's own curl has no HTTP/3.
+      - name: Run it on macOS
+        if: runner.os == 'macOS'
+        run: |
+          brew install --quiet curl
+          tests/portable/serve.sh "upstreamer-$TARGET" "$(brew --prefix curl)/bin/curl"

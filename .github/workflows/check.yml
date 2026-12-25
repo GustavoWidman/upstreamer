@@ -191,6 +191,12 @@ jobs:
           path: ${{ runner.temp }}/nix-check-tree
           retention-days: 30
 
+  # The programs a release carries, on machines without nix. The release workflow, which calls this
+  # one for a tree no run checked, calls it itself.
+  binaries:
+    if: github.workflow == 'check'
+    uses: ./.github/workflows/binaries.yml
+
   # Discovery against a real API server: kind on the runner's docker, the Role of
   # docs/kubernetes-rbac.yaml and nothing more (tests/kubernetes/run.sh). The client's tests,
   # and the proxy as a pod serving a discovered pool through a rollout and an API outage, each
