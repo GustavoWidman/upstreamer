@@ -2,8 +2,8 @@ name: release
 
 # A push to main that brings a version with no release yet is checked, built for each
 # target, and pushed to the cache, where upstreamer-<target> pins the newest build, then
-# tagged and released at that commit, and the stable branch moved to it, so a flake that
-# follows stable only ever gets a build the cache holds. A push that releases nothing, such
+# tagged and released at that commit with the programs of binaries.yml, and the stable branch
+# moved to it, so a flake that follows stable only ever gets a build the cache holds. A push that releases nothing, such
 # as a pull request labeled no-release, builds nothing here; check.yml still checks it.
 on:
   push:
@@ -17,8 +17,8 @@ permissions:
   contents: read
 
 jobs:
-  # A failed API request fails the run rather than passing for a missing release, and a
-  # draft counts as a release, as in release-tag.sh.
+  # A failed API request fails the run rather than passing for a missing release. A draft is not
+  # a release: it is what a run that failed midway left, which release-tag.sh replaces.
   version:
     name: Find a version to release
     runs-on: ubuntu-24.04
@@ -34,7 +34,7 @@ jobs:
         run: |
           tag="v$(python3 .github/scripts/version.py current)"
           releases=$(gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100')
-          if jq -es --arg tag "$tag" 'any(.[][]; .tag_name == $tag)' <<< "$releases" > /dev/null; then
+          if jq -es --arg tag "$tag" 'any(.[][]; .tag_name == $tag and (.draft | not))' <<< "$releases" > /dev/null; then
             echo "$tag is already released; nothing to build"
             printf 'release=false\n' >> "$GITHUB_OUTPUT"
           else
@@ -149,8 +149,12 @@ jobs:
           NIKS3_SERVER_URL: https://cache.r3dlust.com
         run: .github/scripts/publish-cache "${{ matrix.target }}" "$(readlink result)"
 
+  binaries:
+    needs: validate
+    uses: ./.github/workflows/binaries.yml
+
   release:
-    needs: cache
+    needs: [cache, binaries]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -159,8 +163,14 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: upstreamer-*
+          path: ${{ runner.temp }}/binaries
+          merge-multiple: true
       - name: Tag and release a new version
         env:
+          RELEASE_BINARIES: ${{ runner.temp }}/binaries
           GH_TOKEN: ${{ github.token }}
           RELEASE_SHA: ${{ github.sha }}
         run: bash .github/scripts/release-tag.sh
