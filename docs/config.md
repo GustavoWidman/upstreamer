@@ -634,8 +634,14 @@ compresses it for its client. What is stored is the response as the origin sent 
 allowed inside an error route.
 
 A reload keeps the cache unless `cache.size` changes. When the memory is full, the oldest responses
-go, except those that were used since they were stored. `size` bounds the stored responses with
-their heads; the index of them comes on top.
+go, except those that were used since they were stored. The memory of a response that a client is
+still reading is not given to others, so **enough very slow downloads at once keep new responses
+from being stored until they end**. What is stored goes on being served, and
+`upstreamer_cache_no_room_total` counts the responses that found no room.
+
+`size` bounds the stored responses with their heads. The index comes on top, with about 220 bytes
+for each: nothing beside a page of many kilobytes, but redirects and other very small responses can
+take memory to about twice `size`.
 
 ### Seeing what it does
 
