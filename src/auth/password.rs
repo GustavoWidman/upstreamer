@@ -86,10 +86,10 @@ impl Hash {
         &self.text
     }
 
-    /// Whether `password` is the one that was hashed. Slow, as it is meant to be: never on a
-    /// core's thread.
-    pub fn verify(&self, password: &[u8]) -> bool {
-        match &self.parts {
+    /// Whether `password` is the one that was hashed, or `None` when there is no memory to find
+    /// out. Slow, as it is meant to be: never on a core's thread.
+    pub fn verify(&self, password: &[u8]) -> Option<bool> {
+        Some(match &self.parts {
             Parts::Bcrypt { cost, salt, sum } => {
                 // The password ends with a NUL, unless it fills all that is read.
                 let mut key = zeroize::Zeroizing::new([0; BCRYPT_READS]);
@@ -103,15 +103,12 @@ impl Hash {
             Parts::Argon2id { params, salt, sum } => {
                 let mut made = vec![0; sum.len()];
                 let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params.clone());
-                // Fails for want of memory alone, and then nobody gets in.
-                let Some(memory) = Memory::map(params.block_count()) else {
-                    return false;
-                };
+                let memory = Memory::map(params.block_count())?;
                 let hashed =
                     argon2.hash_password_into_with_memory(password, salt, &mut made, memory);
                 hashed.is_ok() && same(&made, sum)
             }
-        }
+        })
     }
 }
 
@@ -124,6 +121,10 @@ struct Memory {
 
 impl Memory {
     fn map(blocks: usize) -> Option<Memory> {
+        #[cfg(test)]
+        if NO_MEMORY.get() {
+            return None;
+        }
         // SAFETY: a new anonymous mapping at an address the kernel picks touches no memory that
         // exists.
         let base = unsafe {
@@ -140,6 +141,19 @@ impl Memory {
         let base = NonNull::new(base.cast()).filter(|_| mapped)?;
         Some(Memory { base, blocks })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static NO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` while this thread gets no memory to hash in.
+#[cfg(test)]
+pub(crate) fn without_memory(f: impl FnOnce()) {
+    NO_MEMORY.set(true);
+    f();
+    NO_MEMORY.set(false);
 }
 
 impl AsMut<[Block]> for Memory {
@@ -267,8 +281,9 @@ mod tests {
     fn hashes_of_other_programs_verify_their_password_alone() {
         for (text, password) in KNOWN {
             let hash = Hash::parse(text).unwrap_or_else(|e| panic!("{text}: {e}"));
-            assert!(hash.verify(password.as_bytes()), "{text}");
-            assert!(!hash.verify(format!("{password}x").as_bytes()), "{text}");
+            assert_eq!(hash.verify(password.as_bytes()), Some(true), "{text}");
+            let longer = format!("{password}x");
+            assert_eq!(hash.verify(longer.as_bytes()), Some(false), "{text}");
             assert_eq!(hash.text(), text);
             assert_eq!(format!("{hash:?}"), "Hash(..)");
         }
@@ -283,9 +298,10 @@ mod tests {
             Base64Bcrypt::encode_string(&made[..23])
         );
         let hash = Hash::parse(&text).unwrap();
-        assert!(hash.verify(&[b'x'; 72]));
+        assert_eq!(hash.verify(&[b'x'; 72]), Some(true));
         for others in [71, 73, 100] {
-            assert!(!hash.verify(&vec![b'x'; others]), "{others}");
+            let right = hash.verify(&vec![b'x'; others]);
+            assert_eq!(right, Some(false), "{others}");
         }
     }
 

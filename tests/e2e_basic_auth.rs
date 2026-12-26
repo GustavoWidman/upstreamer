@@ -499,6 +499,41 @@ fn a_page_with_thirty_requests_costs_one_hash() {
     assert_eq!(page[0].response(false).unwrap().status, 200);
 }
 
+/// A check that cannot be made says nothing about the password.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_hash_without_memory_is_a_503() {
+    // 256 MiB.
+    let costly =
+        "$argon2id$v=19$m=262144,t=1,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4";
+    let users = json!({ "users": { "alice": hash(QUICK, "a"), "eve": costly } });
+    let proxy = Proxy::start(site(json!([auth(users), { "respond": {} }])));
+    assert_eq!(get(&proxy, "/", &login("eve", "e")).status, 401);
+    let statm = std::fs::read_to_string(format!("/proc/{}/statm", proxy.pid())).unwrap();
+    let pages: u64 = statm.split(' ').next().unwrap().parse().unwrap();
+    // SAFETY: `sysconf` reads a constant; `prlimit` reads `limit`, and has nowhere to write.
+    let limited = unsafe {
+        let most = pages * libc::sysconf(libc::_SC_PAGESIZE) as u64 + (128 << 20);
+        let limit = libc::rlimit {
+            rlim_cur: most,
+            rlim_max: most,
+        };
+        libc::prlimit(
+            proxy.pid() as i32,
+            libc::RLIMIT_AS,
+            &limit,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(limited, 0, "{}", std::io::Error::last_os_error());
+    let reply = get(&proxy, "/", &login("eve", "e"));
+    assert_eq!(
+        (reply.status, reply.header("retry-after")),
+        (503, Some("1"))
+    );
+    assert_eq!(get(&proxy, "/", &login("alice", "a")).status, 200);
+}
+
 /// The threads and the resident memory of the proxy, in MiB.
 #[cfg(target_os = "macos")]
 fn footprint(proxy: &Proxy) -> (usize, usize) {

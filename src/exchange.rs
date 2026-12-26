@@ -106,7 +106,7 @@ pub(crate) struct ErrorInfo {
 }
 
 /// This proxy refused the request itself: a `limit` step (429), a pool with no origin to
-/// pick (503), or more logins than wait for a check (503). `finalize` turns it into
+/// pick (503), or a login that cannot be checked for the moment (503). `finalize` turns it into
 /// `Retry-After`, `{err.retry_after}` reads it, and metrics count a `Limit` as a rejection, so no
 /// consumer guesses the cause from the status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,7 +120,7 @@ pub(crate) struct Refused {
 pub(crate) enum RefusedBy {
     Limit,
     NoOrigin,
-    /// The queue of a `basicAuth` step's logins is full.
+    /// The queue of a `basicAuth` step's logins is full, or there is no memory to check one in.
     Logins,
 }
 
