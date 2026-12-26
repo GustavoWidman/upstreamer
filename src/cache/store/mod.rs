@@ -56,6 +56,8 @@ pub(crate) use local::{Local, Object, Reading, Stored};
 use disk::{Disk, Job};
 use index::{Shard, Slot};
 use segment::Segments;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
@@ -69,9 +71,20 @@ const SHARDS: usize = 1024;
 /// long. A larger one counts as a reader of its segment.
 const SMALL_BODY: usize = 64 * 1024;
 const MIB: usize = 1024 * 1024;
+const MIN_BUDGET: usize = 8 * MIB;
+
+/// What the caller keeps beside the head of a response.
+pub(crate) trait Meta: Copy + Send + Sync + 'static {
+    /// The length of its form in the index file.
+    const LEN: usize;
+    /// Appends that form.
+    fn write(&self, out: &mut Vec<u8>);
+    /// Reads it back from `LEN` bytes.
+    fn read(bytes: &[u8]) -> Option<Self>;
+}
 
 /// Responses shared by every core. Cores look things up through a [`Local`].
-pub(crate) struct Store<M: Copy + Send + Sync + 'static> {
+pub(crate) struct Store<M: Meta> {
     shards: Box<[Shard<M>]>,
     /// The segments in memory: of whole responses, or of the keys and heads of a store on disk.
     segments: Segments,
@@ -85,6 +98,9 @@ pub(crate) struct Store<M: Copy + Send + Sync + 'static> {
     /// Changes when cores should look at their pages. True once the store has shut down.
     evicted: watch::Sender<bool>,
     phase: AtomicU8,
+    /// Hashes URLs with a key that no client knows: two URLs with one hash would push out each
+    /// other's variants.
+    seed: RandomState,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -128,9 +144,9 @@ fn segment_of(budget: usize, least: usize) -> usize {
     (budget / 32).clamp(least, 256 * MIB)
 }
 
-impl<M: Copy + Send + Sync + 'static> Store<M> {
+impl<M: Meta> Store<M> {
     /// The smallest budget a store works with.
-    pub const MIN_BUDGET: usize = 8 * MIB;
+    pub const MIN_BUDGET: usize = MIN_BUDGET;
 
     /// A store that holds at most `budget` bytes of responses, and its thread.
     pub fn new(budget: usize) -> io::Result<Arc<Store<M>>> {
@@ -175,6 +191,7 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
             no_room: AtomicU64::new(0),
             evicted: watch::Sender::new(false),
             phase: AtomicU8::new(phase as u8),
+            seed: RandomState::new(),
             disk,
             thread: Mutex::new(None),
         });
@@ -203,6 +220,13 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
             None => self.largest(),
             Some(disk) => disk.most_copies(),
         }
+    }
+
+    /// The hash of a URL, which names what is stored for it. Another in each store.
+    pub fn hash(&self, url: &[u8]) -> u64 {
+        let mut hasher = self.seed.build_hasher();
+        hasher.write(url);
+        hasher.finish()
     }
 
     fn is(&self, phase: Phase) -> bool {
@@ -316,7 +340,7 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
     }
 }
 
-impl<M: Copy + Send + Sync + 'static> Store<M> {
+impl<M: Meta> Store<M> {
     fn shard(&self, uri: u64) -> &Shard<M> {
         // Spread by the high bits, as the map inside a shard uses the low ones.
         &self.shards[(uri.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize]
@@ -327,7 +351,7 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
     }
 }
 
-impl<M: Copy + Send + Sync + 'static> Drop for Store<M> {
+impl<M: Meta> Drop for Store<M> {
     /// Stops the threads without waiting for them.
     fn drop(&mut self) {
         self.segments.pool.stop();
@@ -338,7 +362,7 @@ impl<M: Copy + Send + Sync + 'static> Drop for Store<M> {
 }
 
 fn check_budget(budget: usize) -> io::Result<()> {
-    if budget < Store::<()>::MIN_BUDGET {
+    if budget < MIN_BUDGET {
         let kind = io::ErrorKind::InvalidInput;
         return Err(io::Error::new(kind, "a cache of less than 8 MiB"));
     }

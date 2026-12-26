@@ -7,6 +7,7 @@
 //! freshness is malformed or contradicts itself is stale, and a directive that restricts
 //! counts even when it is written badly, while one that permits counts only when written well.
 
+use super::store::Meta;
 use crate::encode::Encoding;
 use crate::files::negotiate::{accepted_q, entity_tag, parse_http_date_at};
 use crate::msg::{Fields, HeaderName, Known, Method, RequestHead, ResponseHead, Status};
@@ -484,6 +485,46 @@ pub(crate) enum State {
     StaleIfError,
     /// Not to be served unless a validation succeeds.
     MustValidate,
+}
+
+impl Meta for Freshness {
+    const LEN: usize = 33;
+
+    fn write(&self, out: &mut Vec<u8>) {
+        for time in [self.date, self.received] {
+            out.extend_from_slice(&time.to_le_bytes());
+        }
+        let (revalidate, error) = (self.stale_while_revalidate, self.stale_if_error);
+        for seconds in [self.initial_age, self.lifetime, revalidate, error] {
+            out.extend_from_slice(&seconds.to_le_bytes());
+        }
+        let flags = [self.validate, self.stated, self.authorized];
+        out.push(
+            (0..)
+                .zip(flags)
+                .map(|(bit, flag)| u8::from(flag) << bit)
+                .sum(),
+        );
+    }
+
+    fn read(bytes: &[u8]) -> Option<Freshness> {
+        let (times, rest) = bytes.split_at_checked(16)?;
+        let (seconds, flags) = rest.split_at_checked(16)?;
+        let time = |at: usize| Some(i64::from_le_bytes(*times.as_chunks().0.get(at)?));
+        let seconds = |at: usize| Some(u32::from_le_bytes(*seconds.as_chunks().0.get(at)?));
+        let flags = *flags.first()?;
+        Some(Freshness {
+            date: time(0)?,
+            received: time(1)?,
+            initial_age: seconds(0)?,
+            lifetime: seconds(1)?,
+            stale_while_revalidate: seconds(2)?,
+            stale_if_error: seconds(3)?,
+            validate: flags & 1 != 0,
+            stated: flags & 2 != 0,
+            authorized: flags & 4 != 0,
+        })
+    }
 }
 
 impl Freshness {

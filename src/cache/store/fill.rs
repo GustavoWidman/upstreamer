@@ -8,7 +8,7 @@
 use super::disk::{Job, Matches, Stream};
 use super::index::{Joined, MAX_VARIANTS, Slot, Used};
 use super::segment::Extent;
-use super::{Object, Phase, Store};
+use super::{Meta, Object, Phase, Store};
 use smallvec::smallvec;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -20,7 +20,7 @@ use tokio::time::Instant;
 const CHUNK: usize = 64 * 1024;
 
 /// What a request does about a key that missed.
-pub(crate) enum Role<M: Copy + Send + Sync + 'static> {
+pub(crate) enum Role<M: Meta> {
     /// Ask the origin, and give the guard what it answers.
     Lead(FillGuard<M>),
     /// Someone has asked already.
@@ -94,7 +94,7 @@ impl<M: Copy> Follow<M> {
 }
 
 /// The leader's end of a fill.
-pub(crate) struct FillGuard<M: Copy + Send + Sync + 'static> {
+pub(crate) struct FillGuard<M: Meta> {
     pub(super) store: Arc<Store<M>>,
     pub(super) uri: u64,
     key: Arc<[u8]>,
@@ -118,7 +118,7 @@ pub(crate) struct FillGuard<M: Copy + Send + Sync + 'static> {
     ended: Ended,
 }
 
-impl<M: Copy + Send + Sync + 'static> Store<M> {
+impl<M: Meta> Store<M> {
     /// The role of a request that found nothing it can be answered with. `stale` is the object
     /// it did find, when that one cannot be served as it is. `matches` is asked about stored
     /// objects, as in [`super::Local::lookup`], and `shares` about the heads of fills in flight:
@@ -200,7 +200,7 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
     }
 }
 
-impl<M: Copy + Send + Sync + 'static> Store<M> {
+impl<M: Meta> Store<M> {
     /// Whether a response for the key was refused lately ([`FillGuard::refuse`]) and none was
     /// stored since.
     pub fn marked(&self, uri: u64, key: &[u8]) -> bool {
@@ -208,7 +208,7 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
     }
 }
 
-impl<M: Copy + Send + Sync + 'static> FillGuard<M> {
+impl<M: Meta> FillGuard<M> {
     #[cfg(test)]
     pub(super) fn version(&self) -> u64 {
         self.version
@@ -471,7 +471,7 @@ impl<M: Copy + Send + Sync + 'static> FillGuard<M> {
     }
 }
 
-impl<M: Copy + Send + Sync + 'static> Drop for FillGuard<M> {
+impl<M: Meta> Drop for FillGuard<M> {
     fn drop(&mut self) {
         self.store.shard(self.uri).lock().leave(self.version);
         self.store.copies.fetch_sub(self.charged, Relaxed);
@@ -485,7 +485,7 @@ impl<M: Copy + Send + Sync + 'static> Drop for FillGuard<M> {
     }
 }
 
-impl<M: Copy + Send + Sync + 'static> Store<M> {
+impl<M: Meta> Store<M> {
     /// Writes `parts`, `len` bytes in all, into a segment.
     pub(super) fn write<'a>(
         &self,

@@ -37,7 +37,6 @@ use crate::proxy::{self, ProxyError};
 use crate::runtime::{Core, CoreSnapshot};
 use smallvec::SmallVec;
 use std::cell::Cell;
-use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::ops::Range;
 use std::rc::Rc;
@@ -199,7 +198,7 @@ fn sent_host(proxy: &ProxyPlan, ex: &mut Exchange) -> ASpan {
     }
 }
 
-/// Writes what `before` writes and then the URL as the origin gets it, which [`hash`] takes.
+/// Writes what `before` writes and then the URL as the origin gets it, which [`store::Store::hash`] takes.
 /// Returns where both are, and where the URL is.
 fn write_uri(
     ex: &mut Exchange,
@@ -219,18 +218,12 @@ fn write_uri(
     (whole, uri)
 }
 
-fn hash(cache: &Cache, uri: &[u8]) -> u64 {
-    let mut hasher = cache.seed.build_hasher();
-    hasher.write(uri);
-    hasher.finish()
-}
-
 /// The hash of the request's URL as the step sends it: what every variant stored for it is
 /// under, whichever step stored it.
 fn uri(cache: &Cache, proxy: &ProxyPlan, ex: &mut Exchange) -> u64 {
     let host = sent_host(proxy, ex);
     let (_, uri) = write_uri(ex, host, |_, _| {});
-    hash(cache, ex.arena.get(uri))
+    cache.store.hash(ex.arena.get(uri))
 }
 
 // ---- The origin ----
@@ -333,7 +326,7 @@ impl<'a> Step<'a> {
         });
         Query {
             asked,
-            uri: hash(&self.cache.shared, ex.arena.get(uri)),
+            uri: self.cache.shared.store.hash(ex.arena.get(uri)),
             key,
             url: (uri.start - key.start) as usize,
         }

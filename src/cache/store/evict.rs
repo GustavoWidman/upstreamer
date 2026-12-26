@@ -4,15 +4,15 @@
 //! the youngest segment and the rest goes, so an object that is used stays and one that is not
 //! lasts one round. The thread takes one shard's lock at a time and copies with none held.
 
-use super::Store;
 use super::index::Slot;
 use super::segment::{Chore, Extent, Pool, Segment};
+use super::{Meta, Store};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Weak};
 
 /// The store's thread. It ends with the store: a stop comes from [`Store::shutdown`] or from
 /// the drop of the last reference.
-pub(super) fn run<M: Copy + Send + Sync + 'static>(store: Weak<Store<M>>, pool: Arc<Pool>) {
+pub(super) fn run<M: Meta>(store: Weak<Store<M>>, pool: Arc<Pool>) {
     loop {
         match pool.chore() {
             Chore::Again => {}
@@ -27,7 +27,7 @@ pub(super) fn run<M: Copy + Send + Sync + 'static>(store: Weak<Store<M>>, pool: 
     }
 }
 
-impl<M: Copy + Send + Sync + 'static> Store<M> {
+impl<M: Meta> Store<M> {
     /// Frees the segments with nothing in them, or else the oldest that can go. False when no
     /// memory has come free: every segment is being read from, or this one is still held
     /// somewhere.

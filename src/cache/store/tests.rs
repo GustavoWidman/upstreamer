@@ -10,6 +10,16 @@ use tokio::time::Instant;
 mod disk;
 mod pressure;
 
+impl Meta for u32 {
+    const LEN: usize = 4;
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.to_le_bytes());
+    }
+    fn read(bytes: &[u8]) -> Option<u32> {
+        bytes.try_into().map(u32::from_le_bytes).ok()
+    }
+}
+
 /// Four grains: a body over [`SMALL_BODY`] is just over a quarter of it.
 const SEGMENT: usize = 256 * 1024;
 /// A segment that several bodies over [`SMALL_BODY`] share.

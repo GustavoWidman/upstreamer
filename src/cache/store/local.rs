@@ -6,7 +6,7 @@
 
 use super::index::Slot;
 use super::segment::{Extent, Segment};
-use super::{Phase, SMALL_BODY, Store};
+use super::{Meta, Phase, SMALL_BODY, Store};
 use bytes::Bytes;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -146,7 +146,7 @@ struct Page<M> {
 }
 
 /// One core's view of a store.
-pub(crate) struct Local<M: Copy + Send + Sync + 'static> {
+pub(crate) struct Local<M: Meta> {
     store: Arc<Store<M>>,
     pages: RefCell<FxHashMap<u64, Page<M>>>,
     /// Bytes read from the disk since the pages were last made to hold less than [`MAX_READ`],
@@ -154,7 +154,7 @@ pub(crate) struct Local<M: Copy + Send + Sync + 'static> {
     read: Cell<usize>,
 }
 
-impl<M: Copy + Send + Sync + 'static> Local<M> {
+impl<M: Meta> Local<M> {
     pub fn new(store: Arc<Store<M>>) -> Local<M> {
         Local {
             store,

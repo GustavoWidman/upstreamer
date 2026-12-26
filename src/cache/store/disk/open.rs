@@ -13,7 +13,7 @@ const RETRY: Duration = Duration::from_millis(100);
 const SILENCE: Duration = Duration::from_secs(5);
 const REST: Duration = Duration::from_secs(60);
 
-impl<M: Copy + Send + Sync + 'static> Thread<M> {
+impl<M: Meta> Thread<M> {
     /// Makes the directory this store's own and opens the store. False when the store has ended
     /// before.
     pub(super) fn load(&mut self) -> bool {
@@ -127,7 +127,7 @@ impl<M: Copy + Send + Sync + 'static> Thread<M> {
     }
 }
 
-impl<M: Copy + Send + Sync + 'static> Store<M> {
+impl<M: Meta> Store<M> {
     /// Serves from here on, without what was invalidated while it could not.
     fn open(&self) {
         let Some(disk) = &self.disk else { return };
