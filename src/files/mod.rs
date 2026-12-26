@@ -204,7 +204,8 @@ fn serve_with(
 }
 
 /// The file for a request path: the path itself, or a directory's first index file. A path
-/// naming one of this server's own sidecars is missing.
+/// naming one of this server's own sidecars is missing, and so is one that names a file and
+/// ends in a slash: steps that guard the file by its name do not match it.
 fn find(
     options: &Options<'_>,
     root: &[u8],
@@ -216,11 +217,8 @@ fn find(
         .iter()
         .map(|e| e.sidecar())
         .chain(options.etag_sidecar);
-    // A file is found by its name with a trailing slash too, so a sidecar is recognised by
-    // its name without one.
-    let name = path.strip_suffix(b"/").unwrap_or(path);
     for ext in sidecar_exts {
-        if let Some(base) = name.strip_suffix(ext)
+        if let Some(base) = path.strip_suffix(ext)
             && !base.ends_with(b"/")
             && catalog.probe(root, base)
         {
@@ -229,8 +227,8 @@ fn find(
     }
     let want = Want::new(options.precompressed, options.etag_sidecar);
     match catalog.lookup(root, &[path], &want) {
-        Node::File(file) => Ok(file),
-        Node::Missing => Err(Status::NOT_FOUND),
+        Node::File(file) if !path.ends_with(b"/") => Ok(file),
+        Node::File(_) | Node::Missing => Err(Status::NOT_FOUND),
         Node::Dir => options
             .index
             .iter()

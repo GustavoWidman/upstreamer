@@ -1038,11 +1038,6 @@ fn a_directory_answers_with_its_index_and_without_a_redirect() {
             Some("text/html; charset=utf-8")
         );
     }
-    assert_eq!(
-        get(&mut client, "/plain.txt/", "").body,
-        PLAIN,
-        "a file named with a trailing slash is the file"
-    );
     for path in ["/noindex/", "/noindex", "/"] {
         assert_eq!(
             get(&mut client, path, "").status,
@@ -1050,6 +1045,31 @@ fn a_directory_answers_with_its_index_and_without_a_redirect() {
             "no listing of {path}"
         );
     }
+}
+
+/// `/plain.txt/` names no file: steps that match `/plain.txt` or `*.txt` do not match it.
+#[test]
+fn a_file_is_not_found_under_its_name_with_a_slash() {
+    let tree = Tree::new();
+    let proxy = tree.serve(json!([]));
+    let mut client = proxy.client();
+    assert_eq!(get(&mut client, "/plain.txt", "").body, PLAIN);
+    for path in [
+        "/plain.txt/",
+        "/plain.txt//",
+        "/plain.txt%2f",
+        "/plain.txt/.",
+        "/dir/index.html/",
+    ] {
+        assert_eq!(get(&mut client, path, "").status, 404, "{path}");
+    }
+    // `tryFiles` names the file without the slash that the client sent.
+    let root = tree.root();
+    let proxy = Proxy::start(site(json!([
+        { "tryFiles": { "root": root, "paths": ["{path}", "/plain.txt"] } },
+        { "files": { "root": root } },
+    ])));
+    assert_eq!(get(&mut proxy.client(), "/plain.txt/", "").body, PLAIN);
 }
 
 #[test]
@@ -1096,7 +1116,6 @@ fn the_file_servers_own_sidecars_are_never_served() {
         get(&mut client, "/tagged.txt", "").header("etag"),
         Some("\"v1\"")
     );
-    // With a trailing slash too, which finds a file by its name.
     for path in [
         "/page.html.br",
         "/page.html.gz",
