@@ -229,6 +229,43 @@ fn used_objects_move_to_the_youngest_file_and_the_rest_goes() {
     assert_eq!(store.stats().objects + store.stats().evictions, 100);
 }
 
+/// Its pages are what keeps an evicted file open, and nobody may ask for them again.
+#[test]
+fn the_cores_let_go_of_a_file_as_soon_as_it_is_evicted() {
+    let store = store();
+    put_all(&store, 0..100, 10_000);
+    let local = Local::new(store.clone());
+    // There is room for these in the youngest file.
+    for uri in 0..3 {
+        get(&local, uri).unwrap();
+    }
+    let held = || store.stats().bytes / SEGMENT;
+    assert_eq!(held(), 4);
+    runtime(false).block_on(async {
+        let moment = || tokio::time::sleep(Duration::from_millis(50));
+        let evicting = async {
+            moment().await;
+            on_thread(&store, |thread, store| assert!(thread.evict(store)));
+            // The core has looked at its pages before the objects move.
+            moment().await;
+            on_thread(&store, |thread, store| {
+                while thread.moving.is_some() {
+                    thread.evict(store);
+                }
+            });
+            let end = Instant::now() + Duration::from_secs(5);
+            while held() > 3 {
+                assert!(Instant::now() < end, "it is still open");
+                moment().await;
+            }
+        };
+        tokio::select! {
+            () = local.keep() => unreachable!("the store is open"),
+            () = evicting => {}
+        }
+    });
+}
+
 /// The two clocks: what has just moved in memory is not unused to the disk.
 #[test]
 fn an_eviction_from_memory_does_not_make_an_object_unused_on_disk() {
