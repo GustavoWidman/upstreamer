@@ -12,6 +12,7 @@ dict() {
     h2_*) echo h2.dict ;;
     tls) echo tls.dict ;;
     tunnel) echo tunnel.dict ;;
+    cache_policy) echo cache.dict ;;
     *) echo http.dict ;;
   esac
 }

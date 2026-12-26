@@ -26,6 +26,7 @@ The targets call into the crate through its `internals` feature (`upstreamer::co
 | `kube` | an API server's list or watch response, cut into reads of any size | one byte at a time, any size or all at once give the same lines, endpoints and failure |
 | `tls` | a client's bytes after the TLS handshake: raw bytes, records sealed with its keys (any content type, length and padding), and sealed records with a byte changed, for each cipher suite | only the records the client sealed, unchanged, open, and each yields the bytes sealed in it |
 | `tunnel` | the message that carries a tunnel from a predecessor to its successor at a handover | an error or a tunnel within every bound of the encoding, which encodes back to the same bytes; its TLS state makes a session that exports the same state, or none |
+| `cache_policy` | an origin's response, two requests, a 304 and a clock, with a step's defaults | `no-store`, `private` and Set-Cookie are never stored, an answer never gets younger or fresher as time passes, the order and case of the fields change nothing, a 304 leaves what describes the body and merged twice is merged once, a request matches the stored values exactly when it writes the same ones, the reduced Accept-Encoding accepts the same codings |
 
 `h1_conn` and `h2_conn` serve one connection per input with the real drivers on one end of a
 Unix socket pair, behind routes that answer from memory, from files, with compression, by
@@ -37,8 +38,8 @@ that clock fails the input.
 the limits the HTTP/3 driver gives it, and each request is treated as the driver treats it
 up to the routes: its head within the header timeout, the verdict on it, its body, a response.
 
-`http.dict`, `h2.dict`, `tls.dict` and `tunnel.dict` are libFuzzer dictionaries for the
-HTTP/1.1, HTTP/2, TLS record and tunnel targets.
+`http.dict`, `h2.dict`, `tls.dict`, `tunnel.dict` and `cache.dict` are libFuzzer dictionaries
+for the HTTP/1.1, HTTP/2, TLS record, tunnel and cache targets.
 
 ## Running
 

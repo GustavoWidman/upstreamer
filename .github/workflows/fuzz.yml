@@ -83,6 +83,7 @@ jobs:
           - { target: kube, dict: http.dict }
           - { target: tls, dict: tls.dict }
           - { target: tunnel, dict: tunnel.dict }
+          - { target: cache_policy, dict: cache.dict }
     env:
       TARGET: ${{ matrix.target }}
       DICT: ${{ matrix.dict }}

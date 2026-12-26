@@ -116,6 +116,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "cache_policy"
+path = "fuzz_targets/cache_policy.rs"
+test = false
+doc = false
+bench = false
+
 # Not a member of the proxy's build; built by `cargo fuzz` on its own.
 [workspace]
 

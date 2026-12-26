@@ -88,6 +88,7 @@ pub use proto::h2::harness as h2;
 #[doc(hidden)]
 pub mod fuzz {
     pub use crate::acme::harness as acme;
+    pub use crate::cache::policy::harness as cache_policy;
     #[cfg(feature = "kubernetes")]
     pub use crate::discover::kube_harness as kube;
     pub use crate::files::harness as files;
