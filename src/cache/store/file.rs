@@ -19,6 +19,10 @@ use std::thread::Thread;
 /// What the segments of a store have in common.
 pub(super) struct Files {
     pub dir: PathBuf,
+    /// The most that the files may take.
+    size: AtomicUsize,
+    /// The least length of a segment.
+    least: usize,
     /// Bytes of the files that are open, unlinked or not.
     held: AtomicUsize,
     errors: AtomicU64,
@@ -41,9 +45,11 @@ pub(super) struct Closing {
 }
 
 impl Files {
-    pub fn new(dir: PathBuf, closing: Sender<Closing>) -> Files {
+    pub fn new(dir: PathBuf, size: usize, least: usize, closing: Sender<Closing>) -> Files {
         Files {
             dir,
+            size: AtomicUsize::new(size),
+            least,
             held: AtomicUsize::new(0),
             errors: AtomicU64::new(0),
             trouble: Mutex::default(),
@@ -51,6 +57,19 @@ impl Files {
             closing,
             thread: OnceLock::new(),
         }
+    }
+
+    pub fn size(&self) -> usize {
+        self.size.load(Relaxed)
+    }
+
+    pub fn resize(&self, size: usize) {
+        self.size.store(size, Relaxed);
+    }
+
+    /// The length of an ordinary segment.
+    pub fn segment(&self) -> usize {
+        super::segment_of(self.size(), self.least)
     }
 
     pub fn held(&self) -> usize {

@@ -52,6 +52,10 @@ impl Content {
         (0..self.len() / 8).flat_map(|at| self.word(at)).collect()
     }
 
+    fn check_sent(self, body: &Stored) {
+        self.check(&bytes_of(body, self.len()));
+    }
+
     fn check(self, body: &[u8]) {
         assert_eq!(body.len(), self.len(), "{self:?}");
         let mut words = body.as_chunks().0.iter().enumerate();
@@ -111,10 +115,8 @@ fn check_against(model: &Model, key: u64, variant: u8, object: &Object<u32>) -> 
     body
 }
 
-fn run_model(ops: Vec<Op>) {
-    let store = Store::with_segment(8 * WIDE, WIDE).unwrap();
-    settle(&store);
-    let locals = [Local::new(store.clone()), Local::new(store.clone())];
+fn run_model(store: &Kept, ops: Vec<Op>) {
+    let locals = [(); 2].map(|()| Local::new(store.store.clone()));
     let mut model = Model::new();
     let mut fills: Vec<(Content, FillGuard<u32>)> = Vec::new();
     let mut held = VecDeque::new();
@@ -152,7 +154,7 @@ fn run_model(ops: Vec<Op>) {
                 let id = (content.key, content.variant);
                 let later = model.get(&id).is_some_and(|(v, _)| *v > content.version);
                 if content.body().chunks(7_000).all(|piece| guard.push(piece))
-                    && guard.publish(starts(content.variant))
+                    && publish(guard, starts(content.variant))
                 {
                     assert!(!later, "{content:?} over a later one");
                     model.insert(id, (content.version, content));
@@ -193,7 +195,7 @@ fn run_model(ops: Vec<Op>) {
                 {
                     let mut guard = guard;
                     assert!(content.body().chunks(7_000).all(|piece| guard.push(piece)));
-                    assert!(!guard.publish(starts(content.variant)));
+                    assert!(!publish(guard, starts(content.variant)));
                 }
             }
             Op::Remove(key, variant) => {
@@ -209,7 +211,7 @@ fn run_model(ops: Vec<Op>) {
                 if let Some(object) = found {
                     let content = check_against(&model, key, variant, &object);
                     if hold {
-                        held.push_back((content, object.bytes()));
+                        held.push_back((content, object.body()));
                     }
                 }
             }
@@ -219,12 +221,18 @@ fn run_model(ops: Vec<Op>) {
                 model.clear();
                 fills.clear();
             }
-            Op::Evict => drop(store.evict()),
+            Op::Evict => {
+                store.evict();
+                if store.disk.is_some() {
+                    disk::evict(store);
+                }
+            }
             Op::Sweep => locals.iter().for_each(Local::sweep),
         }
         assert!(store.stats().bytes <= 8 * WIDE);
         assert!(store.stats().objects as usize <= model.len());
-        held.iter().for_each(|(content, body)| content.check(body));
+        held.iter()
+            .for_each(|(content, body)| content.check_sent(body));
     }
 }
 
@@ -232,7 +240,17 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
     #[test]
     fn a_store_has_the_latest_of_each_key_or_nothing(ops in prop::collection::vec(op(), 1..120)) {
-        run_model(ops);
+        run_model(&Kept { store: store_of(8, WIDE), dir: None }, ops);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+    #[test]
+    fn a_store_on_disk_has_the_latest_of_each_key_or_nothing(
+        ops in prop::collection::vec(op(), 1..120),
+    ) {
+        run_model(&disk::store_of(8, WIDE), ops);
     }
 }
 
@@ -258,7 +276,7 @@ async fn core(world: Arc<World>, seed: u64) {
         let local = local.clone();
         async move { local.keep().await }
     });
-    let mut held: VecDeque<(Content, bytes::Bytes)> = VecDeque::new();
+    let mut held: VecDeque<(Content, Stored)> = VecDeque::new();
     let mut random = seed;
     while !world.stop.load(Relaxed) {
         random = random
@@ -280,8 +298,9 @@ async fn core(world: Arc<World>, seed: u64) {
             let content = Content::read(object.head());
             assert_eq!(content.key, key);
             assert!(content.version >= floor, "{content:?} is under {floor}");
-            let body = object.bytes();
-            content.check(&body);
+            assert!(local.read(&object), "the disk is fine");
+            let body = object.body();
+            content.check_sent(&body);
             world.hits.fetch_add(1, Relaxed);
             if dice % 8 == 1 {
                 held.push_back((content, body));
@@ -324,24 +343,24 @@ async fn core(world: Arc<World>, seed: u64) {
         if (held.len() > 8 || dice % 16 == 4)
             && let Some((content, body)) = held.pop_front()
         {
-            content.check(&body);
+            content.check_sent(&body);
         }
         tokio::task::yield_now().await;
     }
     for (content, body) in held {
-        content.check(&body);
+        content.check_sent(&body);
     }
     drop(local);
     keeper.abort();
     let _ = keeper.await;
 }
 
-fn stress(time: Duration) {
-    let _alone = disruptive_section();
+/// Until so many responses have been stored, or for so long.
+fn stress(kept: &Kept, most: u64, time: Duration) {
     let budget = 8 * WIDE;
     let numbers = |first| (0..KEYS).map(|_| AtomicU64::new(first)).collect();
     let world = Arc::new(World {
-        store: Store::with_segment(budget, WIDE).unwrap(),
+        store: kept.store.clone(),
         origin: numbers(1),
         floor: numbers(0),
         stop: AtomicBool::new(false),
@@ -359,7 +378,8 @@ fn stress(time: Duration) {
         })
         .collect();
     let start = std::time::Instant::now();
-    while start.elapsed() < time && !cores.iter().any(|core| core.is_finished()) {
+    let done = || start.elapsed() >= time || world.stored.load(Relaxed) >= most;
+    while !done() && !cores.iter().any(|core| core.is_finished()) {
         assert!(world.store.stats().bytes <= budget);
         std::thread::sleep(Duration::from_micros(200));
     }
@@ -375,6 +395,10 @@ fn stress(time: Duration) {
 
     // Nothing is left behind: not an object, a byte of a copy, or a range of the region.
     world.store.shutdown();
+    if let Some(disk) = &world.store.disk {
+        assert!(disk.join(Duration::from_secs(20)));
+        assert!(kept.segments().is_empty());
+    }
     assert_eq!(world.store.stats().objects, 0);
     assert_eq!(world.store.stats().bytes, 0);
     assert_eq!(world.store.copies.load(Relaxed), 0);
@@ -382,11 +406,29 @@ fn stress(time: Duration) {
 
 #[test]
 fn cores_share_a_store_under_pressure() {
-    stress(Duration::from_secs(2));
+    let _alone = disruptive_section();
+    let store = Kept {
+        store: store_of(8, WIDE),
+        dir: None,
+    };
+    stress(&store, u64::MAX, Duration::from_secs(2));
+}
+
+/// Some 60 MB written, which is seven times its size.
+#[test]
+fn cores_share_a_store_on_disk_under_pressure() {
+    let _alone = disruptive_section();
+    let store = disk::store_of(8, WIDE);
+    stress(&store, 1500, Duration::from_secs(20));
 }
 
 #[test]
 #[ignore = "takes a minute"]
 fn cores_share_a_store_under_pressure_for_a_minute() {
-    stress(Duration::from_secs(60));
+    let _alone = disruptive_section();
+    let store = Kept {
+        store: store_of(8, WIDE),
+        dir: None,
+    };
+    stress(&store, u64::MAX, Duration::from_secs(60));
 }

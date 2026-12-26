@@ -54,7 +54,7 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
 
     /// Whether a segment made for one object stays for another round, because the object was
     /// used. Moving it would take as much memory again.
-    fn spare(&self, segment: &Arc<Segment>) -> bool {
+    pub(super) fn spare(&self, segment: &Arc<Segment>) -> bool {
         let Some(uri) = segment.sole else {
             return false;
         };
