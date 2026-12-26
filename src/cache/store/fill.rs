@@ -37,6 +37,8 @@ pub(crate) enum Ended {
     Again,
     /// Ask the origin and store nothing: the response cannot be stored, or not in time.
     Alone,
+    /// The origin failed just now. Whoever has something else to answer with need not ask.
+    Failed,
 }
 
 pub(super) enum State<M> {
@@ -314,6 +316,12 @@ impl<M: Copy + Send + Sync + 'static> FillGuard<M> {
         self.ended = Ended::Alone;
         let mut index = self.store.shard(self.uri).lock();
         index.mark(self.uri, &self.key);
+    }
+
+    /// The origin failed, which says nothing about its next response: the next request for the
+    /// key is waited for again. Those that wait for this one are told.
+    pub fn fail(mut self) {
+        self.ended = Ended::Failed;
     }
 
     /// Counts `bytes` more of this copy against what all copies may hold.

@@ -1290,6 +1290,32 @@ fn a_stale_response_stands_in_for_an_origin_that_fails() {
 }
 
 #[test]
+fn a_failing_origin_is_asked_once_for_all_that_have_a_stale_response() {
+    for failure in [
+        answer("503 Service Unavailable", "", "oops"),
+        b"HTTP/9".to_vec(),
+    ] {
+        let page = Page::new(STALE, FRESH);
+        let proxy = page.noting.cached(json!({ "staleIfError": "10m" }));
+        get(&proxy, "/", "");
+        page.answer(Some(failure));
+        open_later(&page.close());
+        for response in at_once(&proxy, 24, "/", "") {
+            assert_eq!((response.status, &*response.text()), (200, "page \"1\""));
+        }
+        let asked = page.noting.count();
+        assert!(asked < 6, "{asked} requests for 24");
+        // And once it is back, again one asks for all.
+        page.answer(None);
+        open_later(&page.close());
+        for response in at_once(&proxy, 24, "/", "") {
+            assert_eq!(response.header("x-new"), Some("yes"));
+        }
+        assert_eq!(page.noting.count(), asked + 1);
+    }
+}
+
+#[test]
 fn a_failure_in_the_background_keeps_the_stale_response() {
     let page = Page::new(STALE_SWR, FRESH);
     let proxy = page.noting.cached(json!(true));
