@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use support::auth::{hash, login};
 use support::clients::{H2, H3, h1_tls_get, reserve_udp};
 use support::{Origin, Proxy, Request, Response, eventually, payload, site};
 
@@ -499,6 +500,13 @@ async fn a_restart_serves_what_was_stored_with_the_origin_down() {
 /// What is stored outlives the process, and no session does because of it.
 #[test]
 fn a_page_on_disk_is_served_to_its_user_after_a_check_each_time() {
+    for basic in [false, true] {
+        a_page_on_disk_is_served_after_a_check(basic);
+    }
+}
+
+/// The check is a `basicAuth` step, or a `forwardAuth` one.
+fn a_page_on_disk_is_served_after_a_check(basic: bool) {
     let (checks, closed) = (
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicBool::new(false)),
@@ -535,17 +543,28 @@ fn a_page_on_disk_is_served_to_its_user_after_a_check_each_time() {
             [head.into_bytes(), body].concat()
         }
     });
-    let sites = site(json!([
-        { "forwardAuth": { "to": auth.url(), "copyHeaders": ["Remote-User"] } },
-        { "proxy": { "to": origin.url(), "cache": true } },
-    ]));
+    // For everyone with a `password`, or a session.
+    let sites = |password: &str| {
+        let users = json!({ "ann": hash(4, password), "bob": hash(4, password) });
+        let step = match basic {
+            true => json!({ "basicAuth": { "users": users, "userHeader": "Remote-User" } }),
+            false => {
+                json!({ "forwardAuth": { "to": auth.url(), "copyHeaders": ["Remote-User"] } })
+            }
+        };
+        site(json!([step, { "proxy": { "to": origin.url(), "cache": true } }]))
+    };
     let dir = tempfile::tempdir().unwrap();
     let fetch = |proxy: &Proxy, len: usize, user: &str| {
         let before = checks.load(Relaxed);
-        let request =
-            format!("GET /{len} HTTP/1.1\r\nHost: test\r\nCookie: session={user}\r\n\r\n");
+        let line = match (user, basic) {
+            ("", _) => "X-User: ann".to_owned(),
+            (user, true) => login(user, "p"),
+            (user, false) => format!("Cookie: session={user}"),
+        };
+        let request = format!("GET /{len} HTTP/1.1\r\nHost: test\r\n{line}\r\n\r\n");
         let response = proxy.client().roundtrip(&request);
-        assert_eq!(checks.load(Relaxed), before + 1);
+        assert_eq!(checks.load(Relaxed), before + usize::from(!basic));
         response
     };
     let each = || {
@@ -553,30 +572,36 @@ fn a_page_on_disk_is_served_to_its_user_after_a_check_each_time() {
             .into_iter()
             .flat_map(|len| [(len, "ann"), (len, "bob")])
     };
+    let refused = if basic { 401 } else { 403 };
     let served = |proxy: &Proxy| {
         let before = asked.load(Relaxed);
         for (len, user) in each() {
             let response = fetch(proxy, len, user);
             assert!(is_hit(&response) && response.body.len() == len);
             assert!(response.body.starts_with(user.as_bytes()));
+            let response = fetch(proxy, len, "");
+            assert_eq!((response.status, response.body.len()), (refused, 0));
         }
         assert_eq!(asked.load(Relaxed), before);
     };
-    let proxy = Proxy::start_with(sites.clone(), on_disk(dir.path()));
+    let proxy = Proxy::start_with(sites("p"), on_disk(dir.path()));
     for (len, user) in each() {
         eventually("it is stored", || is_hit(&fetch(&proxy, len, user)));
     }
     served(&proxy);
     stop(proxy);
 
-    let proxy = Proxy::start_with(sites, on_disk(dir.path()));
+    let proxy = Proxy::start_with(sites("p"), on_disk(dir.path()));
     // A page of its own, which says when the cache is open.
     eventually("the cache opens", || is_hit(&fetch(&proxy, 100, "ann")));
     served(&proxy);
+    // The sessions end, and the passwords change.
     closed.store(true, Relaxed);
+    proxy.rewrite_with(sites("q"), on_disk(dir.path()));
+    proxy.reload();
     for (len, user) in each() {
         let response = fetch(&proxy, len, user);
-        assert_eq!((response.status, response.body.len()), (403, 0));
+        assert_eq!((response.status, response.body.len()), (refused, 0));
     }
 }
 
