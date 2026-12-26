@@ -294,8 +294,9 @@ impl<'a> Step<'a> {
 
     /// The key: everything the response may depend on beside what its Vary names. It is made of
     /// the step (by value), the scheme and the host the client used, which the origin is told
-    /// of, the fields and expansions the config adds, and the URL. The step fixes how many
-    /// expansions there are, and all but the last part have their length before them.
+    /// of, the fields the client sent that origins read a URL from, the fields and expansions the
+    /// config adds, and the URL. The step fixes how many expansions there are, and all but the
+    /// last part have their length before them.
     fn query(&self, ex: &mut Exchange, asked: Asked) -> Query {
         let rules = self.rules;
         let ops = &self.plan.proxy.headers;
@@ -315,6 +316,7 @@ impl<'a> Step<'a> {
             if rules.told {
                 fields.told(out);
             }
+            fields.steering(out);
             for part in parts {
                 out.extend_from_slice(&(part.end - part.start).to_le_bytes());
                 out.extend_from_within(part.start as usize..part.end as usize);

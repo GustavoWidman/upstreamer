@@ -591,7 +591,13 @@ A request gets a stored response when it agrees with the one that stored it on a
   it is more than the client's address;
 - the values of `by`;
 - the request fields that the response's `Vary` names. `Accept-Encoding` is first reduced to which
-  of `br`, `zstd` and `gzip` it accepts, so browsers that spell it differently share a copy.
+  of `br`, `zstd` and `gzip` it accepts, so browsers that spell it differently share a copy. A
+  response with a `Content-Encoding` counts as one that varies on it, said or not;
+- the fields that origins build URLs from as a proxy in front of them would have seen them, and that
+  browsers do not send: `X-Forwarded-Port`, `X-Forwarded-Prefix`, `X-Forwarded-Scheme`,
+  `X-Forwarded-Ssl`, `X-Forwarded-Server`, `X-Original-URL`, `X-Rewrite-URL`, `X-Original-Host`,
+  `X-Host` and `X-HTTP-Method-Override`, also when spelled with other signs than `-`, as in
+  `X_Forwarded_Port`, and such spellings of `X-Forwarded-Host` and `X-Forwarded-Proto`.
 
 **Nothing else of the request is compared.** An origin that reads a request field and does not name
 it in `Vary` lets one client choose what the others get: with a page that puts `X-Theme` into its
