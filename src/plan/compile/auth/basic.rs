@@ -541,6 +541,23 @@ mod tests {
     }
 
     #[test]
+    fn an_error_route_has_no_step() {
+        let config = json!({ "version": 1, "sites": [{
+            "name": "a", "hosts": ["*"], "routes": [],
+            "errors": [{ "routes": [{ "basicAuth": { "users": { "a": HASH } } }] }],
+        }] });
+        let config = config::parse_config(Format::Json, config.to_string().as_bytes());
+        let config = config.unwrap_or_else(|e| panic!("{}", e.message)).value;
+        let errors = compile(&config, &File(None, false), 1).err().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert!(
+            errors[0]
+                .message
+                .contains("`basicAuth` is not allowed in an error route")
+        );
+    }
+
+    #[test]
     fn a_config_shows_no_hash_when_it_is_printed() {
         let step = json!({ "users": { "alice": HASH } });
         let config = json!({ "version": 1, "sites": [
