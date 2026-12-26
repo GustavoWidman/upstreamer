@@ -936,6 +936,20 @@ fn what_request_headers_set_keeps_answers_apart() {
     assert_eq!(origin.count(), 4);
 }
 
+/// A stored response has the times of the step that stored it.
+#[test]
+fn a_step_does_not_serve_what_the_ttl_of_another_stored() {
+    let origin = Noting::numbering("ETag: \"a\"");
+    let to = origin.origin.url();
+    let proxy = Proxy::start(site(json!([
+        { "when": { "header": { "X-Pick": "a" } }, "proxy": { "to": to, "cache": { "ttl": "1m" } } },
+        { "proxy": { "to": to, "cache": true } },
+    ])));
+    assert_eq!(get(&proxy, "/", "X-Pick: a").text(), "1");
+    assert_eq!(get(&proxy, "/", "").text(), "2");
+    assert_eq!(get(&proxy, "/", "X-Pick: a").text(), "1");
+}
+
 /// A client that sends one gets what the origin makes of it, and nobody else does.
 #[test]
 fn fields_that_origins_build_urls_from_keep_answers_apart() {
@@ -2178,7 +2192,7 @@ fn a_reload_keeps_the_cache_and_one_of_another_size_starts_empty() {
     let before = threads(proxy.pid());
     assert_eq!((body(), body()), ("1".into(), "1".into()));
 
-    let mut sites = site(origin.routes(json!({ "ttl": "1m", "statusHeader": true })));
+    let mut sites = site(origin.routes(json!({ "statusHeader": true })));
     sites[0]["name"] = json!("renamed");
     proxy.rewrite_with(sites, size("64MiB"));
     proxy.reload();

@@ -117,7 +117,12 @@ impl Compiler<'_> {
         written.extend(self.site.written.iter().cloned());
         let cookies = proxy.headers.iter().all(|op| op.name.tag != Known::Cookie);
         let cache = CachePlan {
-            step: identity(full, &proxy, by),
+            step: identity(
+                full,
+                &proxy,
+                by,
+                (&ttl, stale_while_revalidate, stale_if_error),
+            ),
             ttl,
             stale_while_revalidate,
             stale_if_error,
@@ -184,10 +189,17 @@ fn bytes(size: Size) -> usize {
     usize::try_from(size.0).unwrap_or(usize::MAX)
 }
 
-/// A digest of all that the config says about the request the step sends, by value: steps that
-/// send other requests for one URL have other digests, and a step keeps its own over a reload.
-/// `by` is in it because a key has no count of the expansions it holds.
-fn identity(full: &crate::config::ProxyFull, proxy: &ProxyPlan, by: &[String]) -> [u8; 32] {
+/// A digest of all that the config says about the request the step sends and about how long its
+/// responses are kept, by value: steps that differ in these have other digests, and a step
+/// keeps its own over a reload. A stored response has the times of the step that stored it, so
+/// `kept` (the `ttl`, `staleWhileRevalidate` and `staleIfError`) is in it. `by` is because a
+/// key has no count of the expansions it holds.
+fn identity(
+    full: &crate::config::ProxyFull,
+    proxy: &ProxyPlan,
+    by: &[String],
+    kept: (&[(u16, u32)], u32, u32),
+) -> [u8; 32] {
     let to = match &full.to {
         Members::One(url) => format!("{:?}", [url]),
         Members::List(list) => {
@@ -197,7 +209,7 @@ fn identity(full: &crate::config::ProxyFull, proxy: &ProxyPlan, by: &[String]) -
         Members::Kubernetes(source) => format!("{source:?}"),
     };
     let text = format!(
-        "{to} {} {:?} {:?} {by:?}",
+        "{to} {} {:?} {:?} {by:?} {kept:?}",
         full.tls_skip_verify, full.headers, proxy.forwarding
     );
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
@@ -408,7 +420,7 @@ mod tests {
         };
         let to = "http://127.0.0.1:1";
         let plain = identity(json!({ "to": to }));
-        let same = json!({ "to": [to], "timeouts": { "dial": "1s" }, "cache": { "ttl": "1s" } });
+        let same = json!({ "to": [to], "timeouts": { "dial": "1s" } });
         assert_eq!(plain, identity(same));
         for other in [
             json!({ "to": "http://127.0.0.1:2" }),
@@ -417,6 +429,36 @@ mod tests {
             json!({ "to": to, "clientAddressHeaders": false }),
         ] {
             assert_ne!(plain, identity(other.clone()), "{other}");
+        }
+    }
+
+    /// A stored response has the times of the step that stored it.
+    #[test]
+    fn a_step_is_identified_by_how_long_it_keeps_responses() {
+        let identity = |settings: Value| cached(proxy(settings)).step;
+        let settings = [
+            json!(true),
+            json!({ "ttl": "1m" }),
+            json!({ "ttl": "2m" }),
+            json!({ "ttl": { "200": "1m" } }),
+            json!({ "staleWhileRevalidate": "1m" }),
+            json!({ "staleIfError": "1m" }),
+        ];
+        for (i, one) in settings.iter().enumerate() {
+            for (j, other) in settings.iter().enumerate() {
+                let same = identity(one.clone()) == identity(other.clone());
+                assert_eq!(same, i == j, "{one} {other}");
+            }
+        }
+        for same in [
+            json!({ "ttl": { "302": "60s", "301": "60s", "200": "60s" } }),
+            json!({ "ttl": "1m", "maxObject": "1MiB", "statusHeader": true }),
+        ] {
+            assert_eq!(
+                identity(json!({ "ttl": "1m" })),
+                identity(same.clone()),
+                "{same}"
+            );
         }
     }
 
