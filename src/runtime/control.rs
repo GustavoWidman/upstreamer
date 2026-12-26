@@ -41,6 +41,7 @@ use super::reload as asked;
 use super::{BindFailure, Drain, Generation, Hold, START, TlsState, ToCore, Worker};
 use crate::access::{self, OpenFailure};
 use crate::acme;
+use crate::cache::Cache;
 use crate::discover::Feed;
 use crate::limit::Limiters;
 use crate::log::{error, info, warning};
@@ -784,7 +785,7 @@ pub(crate) fn rebuild(
 
 /// The generation of a compiled plan: certificates (the previous one kept per name on a
 /// problem), the upstream table (health carried by identity), limit tables carried by spec,
-/// metrics when the plan collects them, and the plan's access log files opened anew.
+/// the response cache carried by its own, metrics when the plan collects them, and the plan's access log files opened anew.
 fn assemble(plan: Plan, current: Option<&Generation>, live: &mut Live) -> (Generation, Problems) {
     let previous = current.and_then(|g| g.tls.as_ref());
     let acme = live.acme.challenges(&plan);
@@ -808,6 +809,7 @@ fn assemble(plan: Plan, current: Option<&Generation>, live: &mut Live) -> (Gener
     let (files, logs) = access::Files::open(&plan.access_logs);
     let upstreams = live.registry.build(&plan);
     let limits = Limiters::carry(&plan, current.map(|g| (&*g.plan, &*g.limits)));
+    let cache = Cache::carry(&plan, current.and_then(|g| g.cache.as_ref()));
     let metrics = plan
         .metrics
         .then(|| (metrics::Layout::build(&plan, &upstreams), live.hub.clone()));
@@ -815,6 +817,7 @@ fn assemble(plan: Plan, current: Option<&Generation>, live: &mut Live) -> (Gener
         plan: Arc::new(plan),
         upstreams,
         limits,
+        cache,
         metrics,
         acme,
         tls,
