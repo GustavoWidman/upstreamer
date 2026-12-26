@@ -814,8 +814,10 @@ This holds for an origin that decodes a path once. **An origin that decodes it t
 ignores dots and spaces at the end of a name as Windows does, finds pages that the steps did not
 see**; guard the whole site for one, not some of its paths.
 
-An error route that forwards to an origin with `proxy` sends it the path of the refused request,
-without a check. Give it a page that is nobody's secret: `rewrite` first, or `respond`.
+An error route runs for the path of the refused request, without a check. With `proxy` it asks the
+origin for that page, and with `files` on the same root it answers with the very file that the step
+guards, as soon as the auth server is down. Give it a page that is nobody's secret: `rewrite` first,
+or `respond`.
 
 A site with a wildcard host or `*` tells the auth server whatever host the client names, unless it
 has a character that names of hosts do not have, such as a comma: that is answered 400. An auth
