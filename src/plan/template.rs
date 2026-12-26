@@ -6,7 +6,8 @@
 //! `2001:db8:1:2::/64`) `{peer_host}` (the address of the connection's peer, always)
 //! `{remote_port}` `{scheme}` `{method}` `{path}` `{query}` `{?query}` (empty, or `?` +
 //! query) `{uri}` (the request-target as it would go upstream: the client's bytes, or the
-//! percent-encoded path and query after a rewrite) `{query.K}` `{cookie.K}` `{header.Name}`
+//! percent-encoded path and query after a rewrite) `{uri_escaped}` (the same, encoded as one
+//! value of a query) `{query.K}` `{cookie.K}` `{header.Name}`
 //! (fields joined with ", ") `{vars.k}` `{re.N}` `{err.status_code}` `{err.status_text}`
 //! `{err.retry_after}` (seconds until a refused request may retry, empty when it was not
 //! refused). Unknown names are compile errors. `{{` and `}}` are literal braces.
@@ -43,6 +44,7 @@ pub(crate) enum Placeholder {
     Query,
     QuerySuffix,
     Uri,
+    UriEscaped,
     QueryArg(Box<[u8]>),
     Cookie(Box<[u8]>),
     Header(HeaderName),
@@ -268,6 +270,10 @@ impl Template {
                         }
                     }
                     Placeholder::Uri => req.write_upstream_target(out),
+                    Placeholder::UriEscaped => {
+                        req.write_upstream_target(out);
+                        escape_value(out, at);
+                    }
                     Placeholder::QueryArg(key) => {
                         if let Some(v) = query_values(req.query(), key).next() {
                             percent_decode_into(v, true, out);
@@ -347,6 +353,7 @@ fn placeholder(name: &str, scope: &mut Scope<'_>) -> Result<Placeholder, String>
         ("query", None) => Placeholder::Query,
         ("?query", None) => Placeholder::QuerySuffix,
         ("uri", None) => Placeholder::Uri,
+        ("uri_escaped", None) => Placeholder::UriEscaped,
         ("query", Some(_)) => Placeholder::QueryArg(need_arg("key")?.as_bytes().into()),
         ("cookie", Some(_)) => Placeholder::Cookie(need_arg("name")?.as_bytes().into()),
         ("header", Some(_)) => {
@@ -407,6 +414,20 @@ fn placeholder(name: &str, scope: &mut Scope<'_>) -> Result<Placeholder, String>
         ("err", Some("retry_after")) => Placeholder::ErrRetryAfter,
         _ => return Err(format!("unknown placeholder `{{{name}}}`")),
     })
+}
+
+/// Percent-encodes `out[start..]` so that it is one value of a query, wherever it is read:
+/// every byte but the unreserved ones of RFC 3986 and `/`, which a query may hold as it is.
+fn escape_value(out: &mut Vec<u8>, start: usize) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~/".contains(&b);
+    let value = out.split_off(start);
+    for b in value {
+        match plain(b) {
+            true => out.push(b),
+            false => out.extend([b'%', HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]]),
+        }
+    }
 }
 
 /// `{remote_net}`: an IPv4 address as is, an IPv6 address with its low 64 bits zeroed and
@@ -709,6 +730,25 @@ mod tests {
             expand("{remote_net}", "::ffff:192.0.2.1", None),
             "192.0.2.1"
         );
+    }
+
+    #[test]
+    fn an_escaped_uri_is_one_value_of_a_query() {
+        let escaped = |target: &str| {
+            let mut out = b"/login?back=".to_vec();
+            out.extend_from_slice(target.as_bytes());
+            escape_value(&mut out, "/login?back=".len());
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(escaped("/a-b/c.d_e~"), "/login?back=/a-b/c.d_e~");
+        let hard = "/%2Fa?b=c&d=e+f#g;\u{e9} \"\n";
+        let want = "/login?back=/%252Fa%3Fb%3Dc%26d%3De%2Bf%23g%3B%C3%A9%20%22%0A";
+        assert_eq!(escaped(hard), want);
+        let query = want.split_once('?').unwrap().1;
+        let values: Vec<&[u8]> = query_values(Some(query.as_bytes()), b"back").collect();
+        let mut back = Vec::new();
+        percent_decode_into(values[0], true, &mut back);
+        assert_eq!((values.len(), &*back), (1, hard.as_bytes()));
     }
 
     #[test]

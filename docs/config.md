@@ -219,6 +219,7 @@ error found by `check`.
 | `{remote_port}`, `{scheme}`, `{method}` | as named |
 | `{path}`, `{query}`, `{?query}` | the clean path; the query; empty, or `?` and the query |
 | `{uri}` | the request-target as it would go upstream |
+| `{uri_escaped}` | `{uri}` encoded as one value of a query, as in `/login?back={uri_escaped}` |
 | `{query.K}`, `{cookie.K}`, `{header.Name}` | an argument, a cookie, or a header field (values joined by `, `) |
 | `{vars.k}` | a variable assigned by `set` |
 | `{re.N}` | group N of the regex in the same step's `when` |
