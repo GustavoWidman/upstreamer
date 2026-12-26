@@ -541,6 +541,13 @@ impl Chunked {
         })
     }
 
+    /// [`Chunked::scan`] for a reader that wants to know how many bytes of `input` are data.
+    pub fn measure(&mut self, input: &[u8]) -> Result<u64, ParseError> {
+        let mut data = 0;
+        self.advance(input, |r| data += r.len() as u64)?;
+        Ok(data)
+    }
+
     pub fn is_done(&self) -> bool {
         self.state == ChunkState::Done
     }

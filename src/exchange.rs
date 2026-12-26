@@ -86,7 +86,7 @@ pub(crate) struct PendingOp {
     pub value: Option<ASpan>,
 }
 
-/// What routing decided about the response before a handler produced it.
+/// What routing decided about the request's body and its response before a handler ran.
 #[derive(Debug, Default)]
 pub(crate) struct Pending {
     pub ops: SmallVec<[PendingOp; 8]>,
@@ -94,6 +94,8 @@ pub(crate) struct Pending {
     /// The coding of the compressed representation the client revalidates, whose suffix
     /// came off its If-None-Match: a 304 names that representation.
     pub revalidates: Option<Encoding>,
+    /// The largest request body a proxy step may forward, in bytes; `None`: no limit.
+    pub max_body: Option<u64>,
 }
 
 /// Set when the request entered error handling; read by `{err.*}` and by `files` (which
@@ -194,6 +196,7 @@ impl Exchange {
         self.pending.ops.clear();
         self.pending.encode = EncodingSet::default();
         self.pending.revalidates = None;
+        self.pending.max_body = None;
         self.error = None;
         self.route = RouteSlot(0);
         self.origin = None;
@@ -307,6 +310,7 @@ mod tests {
         ex.error = Some(ErrorInfo {
             status: Status::NOT_FOUND,
         });
+        ex.pending.max_body = Some(1);
         ex.client = "203.0.113.9".parse().unwrap();
         ex.route = RouteSlot(3);
         ex.origin = Some(OriginId(1));
@@ -320,6 +324,7 @@ mod tests {
         assert_eq!(&*ex as *const Exchange, addr);
         assert_eq!(ex.vars.as_slice(), &[None, None, None]);
         assert!(ex.error.is_none());
+        assert_eq!(ex.pending.max_body, None);
         assert_eq!(ex.client, conn().remote.ip());
         assert_eq!(
             (ex.route, ex.origin, ex.refused),

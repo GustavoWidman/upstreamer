@@ -21,6 +21,12 @@
 //! before the head -> 502, dial or response-header timeout -> 504, a pool with no origin to
 //! pick -> 503.
 //!
+//! A request body over the `maxBody` limit in `ex.pending` is a 413 that says nothing about
+//! the origin: no health failure, no retry, no upstream error in the metrics. A declared
+//! length over it is refused before an origin is picked. A body of undeclared length is
+//! counted on its way ([`Allowance`]); the first byte past the limit closes the origin's
+//! connection, and an origin that had answered by then has its answer passed on.
+//!
 //! A client that goes away is noticed while its request body is being read, while a response
 //! body is being relayed, and once the origin has taken a second to start its answer. Each
 //! closes the origin's connection. A client that only closes its sending side counts as gone.
@@ -33,7 +39,7 @@ pub(crate) mod tls;
 
 pub(crate) use conn::{UpstreamConn, UpstreamIo};
 
-use crate::body::{Body, RequestBody};
+use crate::body::{Allowance, Body, RequestBody};
 use crate::exchange::{Exchange, Proto};
 use crate::exchange::{Refused, RefusedBy};
 use crate::interim::{self, Interim};
@@ -204,6 +210,8 @@ pub(crate) enum ProxyError {
     ClientGone,
     /// No member of the pool may be picked; `ex.refused` says when to retry.
     NoOrigin,
+    /// The request body is larger than its `maxBody` limit.
+    BodyTooLarge,
 }
 
 impl ProxyError {
@@ -211,24 +219,28 @@ impl ProxyError {
         match self {
             ProxyError::DialTimeout | ProxyError::ResponseHeaderTimeout => Status::GATEWAY_TIMEOUT,
             ProxyError::NoOrigin => Status::SERVICE_UNAVAILABLE,
+            ProxyError::BodyTooLarge => Status::CONTENT_TOO_LARGE,
             _ => Status::BAD_GATEWAY,
         }
     }
 
-    /// The metrics cause of a failed last attempt.
-    pub fn cause(&self) -> crate::metrics::Cause {
+    /// The metrics cause of a failed last attempt; `None` when no origin failed.
+    pub fn cause(&self) -> Option<crate::metrics::Cause> {
         use crate::metrics::Cause;
-        match self {
+        Some(match self {
+            ProxyError::BodyTooLarge => return None,
             ProxyError::Dial(_) | ProxyError::NoOrigin => Cause::Connect,
             ProxyError::DialTimeout | ProxyError::ResponseHeaderTimeout => Cause::Timeout,
             ProxyError::Tls(_) => Cause::Tls,
             ProxyError::Upstream(_) | ProxyError::BadResponse | ProxyError::ClientGone => {
                 Cause::Reset
             }
-        }
+        })
     }
 }
 
+/// A body whose declared length is over its limit is refused before anything else.
+///
 /// Hot path:
 /// 1. add [`via`] to the request's fields, then serialise the upstream request head into
 ///    `ex.out` (`client::write_request_head`, which applies the plan's header ops first);
@@ -259,6 +271,9 @@ pub(crate) async fn forward(
     interim: &mut Interim<'_>,
     resp: &mut Response,
 ) -> Result<(), ProxyError> {
+    if !Allowance::admits(ex.pending.max_body, &body) {
+        return Err(ProxyError::BodyTooLarge);
+    }
     let upgrade = wants_upgrade(ex);
     let received = ex.req.fields.checkpoint();
     ex.req
@@ -434,7 +449,7 @@ fn settle(
     let outcome = match result {
         Ok(resp) if spec.fail_statuses.contains(resp.head.status) => Outcome::Failed,
         Ok(_) => Outcome::Answered,
-        Err(ProxyError::ClientGone) => Outcome::Neutral,
+        Err(ProxyError::ClientGone | ProxyError::BodyTooLarge) => Outcome::Neutral,
         Err(_) => Outcome::Failed,
     };
     if let Some(local) = core.upstreams.local(id, up.epoch) {
@@ -522,9 +537,10 @@ async fn attempt(
     // A request body that goes silent for the keep-alive timeout is a client gone: it would
     // hold this connection to the origin, and the client's, as long as it liked.
     let idle = snap.plan.server.keep_alive;
+    let mut allowance = Allowance::new(ex.pending.max_body, body);
     let sent = match &mut *body {
         RequestBody::H1(body) if !body.state.is_empty() => {
-            relay::copy_request(core, &ex.out, body, &mut conn, idle).await
+            relay::copy_request(core, &ex.out, body, &mut conn, idle, &mut allowance).await
         }
         RequestBody::Empty | RequestBody::H1(_) => {
             // A failed write shows as a failed read of the response just below.
@@ -534,7 +550,7 @@ async fn attempt(
                 .await;
             Ok(Sent::All)
         }
-        body => send_chunks(&ex.out, body, &mut conn, idle).await,
+        body => send_chunks(&ex.out, body, &mut conn, idle, &mut allowance).await,
     };
     let sent = match sent {
         Ok(sent) => sent,
@@ -547,7 +563,11 @@ async fn attempt(
     };
     let mut head = ex.response_head(Status::OK);
     let mut now = tokio::time::Instant::now();
-    let deadline = plan.response_header_timeout.map(|t| now + t);
+    let deadline = match sent {
+        // Only an answer that is already here counts: the origin may wait for the rest.
+        Sent::TooLarge => Some(now),
+        _ => plan.response_header_timeout.map(|t| now + t),
+    };
     let hints = plan.early_hints && interim.takes();
     let method = ex.req.method;
     let read = loop {
@@ -575,6 +595,9 @@ async fn attempt(
         Ok(read) => read,
         Err(error) => {
             ex.recycle(head);
+            if sent == Sent::TooLarge {
+                return Err(conn.fail(core, ProxyError::BodyTooLarge));
+            }
             if let (ProxyError::ClientGone, RequestBody::H1(body)) = (&error, body) {
                 body.state.failed = true;
             }
@@ -592,6 +615,11 @@ async fn attempt(
         if !upgrade {
             ex.recycle(head);
             return Err(conn.fail(core, ProxyError::BadResponse));
+        }
+        // The rest of the body would go through the tunnel, past its limit.
+        if sent == Sent::TooLarge {
+            ex.recycle(head);
+            return Err(conn.fail(core, ProxyError::BodyTooLarge));
         }
         *resp = Response {
             head,
@@ -758,12 +786,14 @@ enum Wait {
 }
 
 /// A request body that arrives as data chunks (h2, h3), sent with a length when the client
-/// declared one and chunked otherwise. The error is the client's.
+/// declared one and chunked otherwise. The error is the client's. `allowance` is shown every
+/// chunk before it is sent.
 async fn send_chunks(
     mut head: &[u8],
     body: &mut RequestBody<'_>,
     conn: &mut UpstreamConn,
     idle: Duration,
+    allowance: &mut Allowance,
 ) -> io::Result<Sent> {
     let chunked = body.len().is_none();
     let mut size = [0u8; 18];
@@ -772,6 +802,9 @@ async fn send_chunks(
             .await
             .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
         let data = chunk.as_deref().unwrap_or_default();
+        if allowance.data(data).is_err() {
+            return Ok(Sent::TooLarge);
+        }
         let mut slices = relay::framed(head, data, chunked, chunk.is_none(), &mut size);
         if conn.io.write_all_vectored(&mut slices).await.is_err() {
             return Ok(Sent::Interrupted);

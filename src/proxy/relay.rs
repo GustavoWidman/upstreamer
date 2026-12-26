@@ -12,6 +12,7 @@
 use super::UpstreamBody;
 use super::conn::{UpstreamConn, UpstreamIo, poll_read_buf};
 use super::timer::Deadline;
+use crate::body::Allowance;
 use crate::net::buf::{LARGE, SMALL};
 #[cfg(target_os = "epitaph")]
 use crate::net::queue::Queued;
@@ -132,19 +133,26 @@ pub(crate) enum Sent {
     /// The origin answered, or stopped taking bytes, before the body ended. Whatever it sent
     /// is in the connection's buffer; the rest of the body was not forwarded.
     Interrupted,
+    /// The body ran past its `maxBody` limit. What went over was not forwarded.
+    TooLarge,
 }
 
 /// Request body, client -> origin. `head`, already serialised, goes out in one writev with
 /// the body bytes that arrived with the request. The error is the client's: its connection
 /// failed, closed mid-body, sent broken chunk framing, or sent nothing for `idle`.
+/// `allowance` is shown every piece before it is sent.
 pub(crate) async fn copy_request(
     core: &Core,
     head: &[u8],
     body: &mut H1Body<'_>,
     up: &mut UpstreamConn,
     idle: Duration,
+    allowance: &mut Allowance,
 ) -> io::Result<Sent> {
     let first = body.buffered()?;
+    if allowance.raw(first).is_err() {
+        return Ok(Sent::TooLarge);
+    }
     let n = first.len();
     let wrote = up
         .io
@@ -166,6 +174,9 @@ pub(crate) async fn copy_request(
         let Some(chunk) = chunk else {
             return Ok(Sent::All);
         };
+        if allowance.raw(chunk).is_err() {
+            return Ok(Sent::TooLarge);
+        }
         let n = chunk.len();
         if !matches!(
             write_unless_answered(&mut up.io, &mut up.buf, chunk).await,
