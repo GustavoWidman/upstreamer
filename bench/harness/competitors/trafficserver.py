@@ -1,0 +1,54 @@
+from .. import topology as t
+from ..scenarios import Capability as C
+from ..scenarios import Feature
+from ..servers import Context, Server, exe
+
+DIRS = ("sysconfdir", "localstatedir", "runtimedir", "logdir", "cachedir")
+
+
+def _argv(ctx: Context) -> list[str]:
+    """Traffic Server reads a directory of files. runroot.yaml moves its configuration, state,
+    logs and cache into the run directory and leaves the programs in the store."""
+    root = ctx.run_dir / "trafficserver"
+    dirs = {d: root / d for d in DIRS} | {"cachedir": ctx.cache_dir}
+    for d in dirs.values():
+        d.mkdir(parents=True, exist_ok=True)
+    etc = dirs["sysconfdir"]
+    (etc / "records.config").write_text(ctx.config.read_text())
+    (etc / "remap.config").write_text(f"map / http://{ctx.origin_host}:{t.ORIGIN_PORT}/\n")
+    (etc / "storage.config").write_text(f"{ctx.cache_dir} 1G\n")
+    (etc / "ssl_multicert.config").write_text(f"dest_ip=* ssl_cert_name={ctx.cert} ssl_key_name={ctx.key}\n")
+    # Without this file no client may connect.
+    (etc / "ip_allow.yaml").write_text("ip_allow:\n  - {apply: in, ip_addrs: 0/0, action: allow, methods: ALL}\n")
+    layout = {
+        "prefix": ctx.pkg, "exec_prefix": ctx.pkg, "bindir": ctx.pkg / "bin", "sbindir": ctx.pkg / "bin",
+        "libdir": ctx.pkg / "lib", "libexecdir": ctx.pkg / "libexec", "datadir": ctx.pkg / "share", **dirs,
+    }
+    runroot = root / "runroot.yaml"
+    runroot.write_text("".join(f"{k}: {v}\n" for k, v in layout.items()))
+    return [exe("trafficserver", "traffic_server"), f"--run-root={runroot}"]
+
+
+SERVER = Server(
+    name="trafficserver",
+    tool="trafficserver",
+    cache_only=True,
+    capabilities=frozenset({C.H1, C.TLS, C.H2}),
+    not_applicable={C.H3: "HTTP/3 is experimental in Traffic Server 9.2 and nixpkgs builds it without QUIC"},
+    template=None,
+    features=frozenset({Feature.CACHE}),
+    feature_template="trafficserver.config",
+    argv=_argv,
+    feature_tuning=(
+        "traffic_server alone, without traffic_manager; exec_thread.limit = profile vCPUs, affinity left to the harness; "
+        "exec_thread.listen 1, a SO_REUSEPORT listener per thread",
+        "cache: ram_cache.size 1 GiB (default about 10 MB per GB of storage) over a 1 GiB storage file, which Traffic "
+        "Server cannot run without; ram_cache_cutoff 4 MiB, LRU with its seen filter (defaults)",
+        "reverse proxy with one remap rule; logging off; TLS 1.3 only",
+    ),
+    sources=(
+        "https://docs.trafficserver.apache.org/en/9.2.x/admin-guide/performance/index.en.html",
+        "https://docs.trafficserver.apache.org/en/9.2.x/admin-guide/files/records.config.en.html",
+        "https://docs.trafficserver.apache.org/en/9.2.x/admin-guide/storage/index.en.html",
+    ),
+)
