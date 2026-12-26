@@ -121,6 +121,11 @@ const EXAMPLES: &[(&str, &str, &str)] = &[
         include_str!("../examples/load-balanced.toml"),
     ),
     (
+        "cached",
+        "responses kept in memory, with stale ones while the origin is slow or down",
+        include_str!("../examples/cached.toml"),
+    ),
+    (
         "rate-limited-api",
         "a rate limit that answers 429 with Retry-After",
         include_str!("../examples/rate-limited-api.toml"),

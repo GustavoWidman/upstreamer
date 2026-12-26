@@ -799,6 +799,7 @@ fn every_example_passes() {
         "acme",
         "cloudflare",
         "load-balanced",
+        "cached",
         "rate-limited-api",
     ] {
         check_example(name);
