@@ -4,7 +4,7 @@
 mod support;
 
 use serde_json::{Value, json};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -1533,4 +1533,368 @@ fn a_change_while_a_revalidation_runs_leaves_nothing_stored() {
             "it is gone"
         );
     }
+}
+
+// ---- Together with other steps ----
+
+#[test]
+fn a_hit_is_encoded_for_each_client_and_stored_once() {
+    let text = "words that repeat, ".repeat(20_000);
+    let origin = Noting::answering({
+        let text = text.clone();
+        move |_| {
+            ok(
+                "Cache-Control: max-age=60\nETag: \"a\"\nContent-Type: text/plain",
+                &text,
+            )
+        }
+    });
+    let proxy = Proxy::start(site(json!([
+        { "encode": ["gzip"] },
+        { "proxy": { "to": origin.origin.url(), "cache": true } },
+    ])));
+    for _ in 0..3 {
+        let gzip = get(&proxy, "/", "Accept-Encoding: gzip");
+        assert_eq!(gzip.header("content-encoding"), Some("gzip"));
+        assert!(gzip.body.len() < text.len() / 10);
+        let mut plain = Vec::new();
+        flate2::read::GzDecoder::new(&gzip.body[..])
+            .read_to_end(&mut plain)
+            .unwrap();
+        assert!(plain == text.as_bytes());
+        let tag = gzip.header("etag").expect("a tag").to_owned();
+        assert_ne!(tag, "\"a\"", "it names other bytes");
+        // The tag this client was given stands for the stored one.
+        let again = get(
+            &proxy,
+            "/",
+            &format!("Accept-Encoding: gzip\nIf-None-Match: {tag}"),
+        );
+        assert_eq!((again.status, again.header("etag")), (304, Some(&*tag)));
+
+        let identity = get(&proxy, "/", "");
+        assert_eq!(identity.header("content-encoding"), None);
+        assert!(identity.body == text.as_bytes());
+        assert_eq!(identity.header("etag"), Some("\"a\""));
+    }
+    assert_eq!(origin.count(), 1);
+}
+
+/// Edits of the response are made to each answer and not to what is stored.
+#[test]
+fn response_headers_are_edited_on_hits_too() {
+    let origin = Noting::numbering("Cache-Control: max-age=60\nX-Powered-By: origin\nX-Own: 1");
+    let mut sites = site(json!([
+        { "headers": {
+            "X-You": "{header.x-me}", "X-Powered-By": false,
+            "Set-Cookie": "seen={header.x-me}", "Cache-Control": "no-store",
+        } },
+        { "proxy": { "to": origin.origin.url(), "cache": true } },
+    ]));
+    sites[0]["headers"] = json!({ "X-Site": "s" });
+    let proxy = Proxy::start(sites);
+    for me in ["a", "b", "c"] {
+        let response = get(&proxy, "/", &format!("X-Me: {me}"));
+        assert_eq!(response.text(), "1");
+        assert_eq!(response.header("x-you"), Some(me));
+        assert_eq!(response.header("set-cookie"), Some(&*format!("seen={me}")));
+        assert_eq!(response.header("cache-control"), Some("no-store"));
+        assert_eq!(response.header("x-powered-by"), None);
+        assert_eq!(response.header("x-own"), Some("1"));
+        assert_eq!(response.header("x-site"), Some("s"));
+    }
+}
+
+#[test]
+fn a_hit_takes_from_a_limit_and_its_refusal_is_not_stored() {
+    let origin = Noting::numbering("Cache-Control: max-age=60");
+    let proxy = Proxy::start(site(json!([
+        { "limit": { "rate": "1/h", "burst": 3, "key": "{header.x-me}" } },
+        { "proxy": { "to": origin.origin.url(), "cache": true } },
+    ])));
+    let status = |me: &str| get(&proxy, "/", &format!("X-Me: {me}")).status;
+    assert_eq!([(); 4].map(|()| status("a")), [200, 200, 200, 429]);
+    assert_eq!([(); 4].map(|()| status("b")), [200, 200, 200, 429]);
+    assert_eq!(origin.count(), 1);
+}
+
+/// They answer for an origin that failed, unless a stale response does.
+#[test]
+fn error_routes_answer_where_no_stored_response_can() {
+    let page = Page::new(STALE, FRESH);
+    let mut sites = site(json!([{ "proxy": {
+        "to": page.noting.origin.url(),
+        "cache": { "staleIfError": "10m", "ttl": "1h" },
+    } }]));
+    sites[0]["errors"] =
+        json!([{ "status": [502], "routes": [{ "respond": { "body": "sorry" } }] }]);
+    let proxy = Proxy::start(sites);
+    get(&proxy, "/", "");
+    page.answer(Some(b"HTTP/9".to_vec()));
+    for _ in 0..2 {
+        assert_eq!(get(&proxy, "/", "").text(), "page \"1\"");
+        let error = get(&proxy, "/other", "");
+        assert_eq!((error.status, &*error.text()), (502, "sorry"));
+        assert_eq!(error.header("age"), None);
+    }
+    page.answer(None);
+    assert_eq!(
+        get(&proxy, "/other", "").text(),
+        "page \"1\"",
+        "the error is not stored"
+    );
+}
+
+/// Clients behind a trusted proxy share what is stored, and are told apart where it matters.
+#[test]
+fn clients_of_a_trusted_proxy_share_a_response() {
+    let (dir, log) = (tempfile::tempdir().unwrap(), "access.log");
+    let origin = Noting::answering(|request| {
+        let varies = request
+            .line()
+            .contains("varies")
+            .then_some("\nVary: X-Forwarded-For");
+        let lines = format!("Cache-Control: max-age=60{}", varies.unwrap_or_default());
+        ok(&lines, request.header("x-forwarded-for").unwrap())
+    });
+    let mut sites = site(json!([
+        { "headers": { "X-You": "{remote_host}" } },
+        { "limit": { "rate": "1/h", "burst": 2, "key": "{remote_host}" } },
+        { "proxy": { "to": origin.origin.url(), "cache": true } },
+    ]));
+    sites[0]["accessLog"] = json!(dir.path().join(log));
+    let top = json!({ "trustedProxies": { "from": ["127.0.0.0/8"], "header": "X-Forwarded-For" } });
+    let proxy = Proxy::start_with(sites, top);
+    for (client, status) in [
+        ("192.0.2.1", 200),
+        ("192.0.2.2", 200),
+        ("192.0.2.1", 200),
+        ("192.0.2.1", 429),
+    ] {
+        let response = get(&proxy, "/", &format!("X-Forwarded-For: {client}"));
+        assert_eq!(response.status, status);
+        if status == 200 {
+            assert!(
+                response.text().starts_with("192.0.2.1"),
+                "the first client's response"
+            );
+            assert_eq!(response.header("x-you"), Some(client));
+        }
+    }
+    assert_eq!(origin.count(), 1);
+    for asked in [2, 3] {
+        get(
+            &proxy,
+            "/varies",
+            &format!("X-Forwarded-For: 192.0.2.{asked}0"),
+        );
+        assert_eq!(origin.count(), asked);
+    }
+    let lines = logged(&dir.path().join(log), 6);
+    let field = |name: &str| {
+        lines
+            .iter()
+            .map(|line| line[name].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(field("remote_ip")[1], "192.0.2.2");
+    assert_eq!(
+        field("cache")[..4],
+        [json!("miss"), json!("hit"), json!("hit"), Value::Null]
+    );
+}
+
+// ---- What is told of it ----
+
+/// The lines of an access log, once it has `count`.
+fn logged(path: &std::path::Path, count: usize) -> Vec<Value> {
+    let read = || {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        text.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect::<Vec<Value>>()
+    };
+    eventually("the log is written", || read().len() >= count);
+    read()
+}
+
+#[test]
+fn every_way_of_answering_is_told_to_the_client_the_log_and_the_metrics() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("access.log");
+    let page = Page::new(
+        "Cache-Control: max-age=60, stale-if-error=600\nAge: 70\nVary: X-A",
+        FRESH,
+    );
+    let mut sites = site(json!([
+        { "when": { "path": "/metrics" }, "metrics": {} },
+        { "when": { "path": "/plain" }, "respond": {} },
+        { "name": "pages", "proxy": {
+            "to": page.noting.origin.url(),
+            "cache": { "statusHeader": true },
+        } },
+    ]));
+    sites[0]["accessLog"] = json!(log);
+    let proxy = Proxy::start(sites);
+    let status = |method: &str, path: &str, lines: &str| {
+        let response = ask(&proxy, method, path, lines);
+        response.header("cache-status").map(str::to_owned)
+    };
+    // One connection, so one core writes the log in this order.
+    assert_eq!(status("GET", "/plain", ""), None);
+    let told = |method, path, lines| status(method, path, lines).expect("Cache-Status");
+    assert_eq!(
+        told("GET", "/", ""),
+        "upstreamer; fwd=uri-miss; stored; ttl=-10"
+    );
+    assert_eq!(
+        told("GET", "/", "X-A: 1"),
+        "upstreamer; fwd=vary-miss; stored; ttl=-10"
+    );
+    page.answer(Some(answer("503 Service Unavailable", "", "")));
+    assert_eq!(
+        told("GET", "/", ""),
+        "upstreamer; fwd=stale; fwd-status=503; ttl=-10"
+    );
+    page.answer(None);
+    assert_eq!(
+        told("GET", "/", ""),
+        "upstreamer; fwd=stale; fwd-status=304; stored; ttl=60"
+    );
+    let hit = told("GET", "/", "");
+    assert!(hit.starts_with("upstreamer; hit; ttl="), "{hit}");
+    assert_eq!(
+        told("POST", "/", "Content-Length: 0"),
+        "upstreamer; fwd=method"
+    );
+    assert_eq!(
+        told("GET", "/", "If-Match: \"1\""),
+        "upstreamer; fwd=bypass"
+    );
+
+    let lines = logged(&log, 8);
+    let mut results: Vec<_> = lines.iter().map(|line| line["cache"].to_string()).collect();
+    results.sort();
+    let expected = [
+        "\"bypass\"",
+        "\"bypass\"",
+        "\"hit\"",
+        "\"miss\"",
+        "\"miss\"",
+        "\"revalidated\"",
+        "\"stale\"",
+        "null",
+    ];
+    assert_eq!(results, expected);
+    let of = |result: &str| {
+        let line = lines.iter().find(|line| line["cache"] == result);
+        line.unwrap()["upstream"].clone()
+    };
+    assert_eq!(of("hit"), Value::Null, "a hit has no origin");
+    assert_eq!(of("revalidated"), page.noting.origin.addr.to_string());
+
+    let sample = |name: &str| {
+        let text = get(&proxy, "/metrics", "").text();
+        let line = text
+            .lines()
+            .find(|line| line.starts_with(name) && !line.starts_with('#'));
+        line.and_then(|line| line.rsplit_once(' ')?.1.parse::<u64>().ok())
+    };
+    let result = |result: &str| {
+        let labels = format!("{{site=\"test\",route=\"pages\",result=\"{result}\"}}");
+        sample(&format!("upstreamer_cache_requests_total{labels}"))
+    };
+    eventually("every core has published", || result("bypass") == Some(2));
+    assert_eq!(result("hit"), Some(1));
+    assert_eq!(result("miss"), Some(2));
+    assert_eq!(result("stale"), Some(1));
+    assert_eq!(result("revalidated"), Some(1));
+    // The POST removed both variants, and the request after it stored nothing.
+    assert_eq!(sample("upstreamer_cache_objects"), Some(0));
+    assert!(sample("upstreamer_cache_bytes") > Some(0));
+    assert_eq!(sample("upstreamer_cache_evictions_total"), Some(0));
+    assert_eq!(sample("upstreamer_cache_no_room_total"), Some(0));
+}
+
+// ---- Reload and stop ----
+
+/// The threads of a process.
+fn threads(pid: u32) -> usize {
+    if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+        return tasks.count();
+    }
+    let pid = pid.to_string();
+    let listed = std::process::Command::new("ps")
+        .args(["-M", "-p", &pid])
+        .output();
+    String::from_utf8(listed.expect("ps").stdout)
+        .unwrap()
+        .lines()
+        .count()
+        - 1
+}
+
+#[test]
+fn a_reload_keeps_the_cache_and_one_of_another_size_starts_empty() {
+    let origin = Noting::numbering("Cache-Control: max-age=600");
+    let size = |size: &str| json!({ "cache": { "size": size } });
+    let proxy = Proxy::start_with(site(origin.routes(json!(true))), size("64MiB"));
+    let body = || get(&proxy, "/", "").text();
+    let before = threads(proxy.pid());
+    assert_eq!((body(), body()), ("1".into(), "1".into()));
+
+    let mut sites = site(origin.routes(json!({ "ttl": "1m", "statusHeader": true })));
+    sites[0]["name"] = json!("renamed");
+    proxy.rewrite_with(sites, size("64MiB"));
+    proxy.reload();
+    let response = get(&proxy, "/", "");
+    assert!(
+        response
+            .header("cache-status")
+            .unwrap()
+            .starts_with("upstreamer; hit")
+    );
+    assert_eq!(response.text(), "1");
+
+    proxy.rewrite_with(site(origin.routes(json!(true))), size("32MiB"));
+    proxy.reload();
+    assert_eq!((body(), body()), ("2".into(), "2".into()));
+    // The old one is gone, its thread included.
+    eventually("one store is left", || threads(proxy.pid()) == before);
+
+    proxy.rewrite(site(origin.routes(json!(false))));
+    proxy.reload();
+    assert_eq!((body(), body()), ("3".into(), "4".into()));
+    eventually("no store is left", || threads(proxy.pid()) == before - 1);
+}
+
+#[test]
+fn a_response_under_way_survives_the_store_it_was_meant_for() {
+    let origin = Halting::new("Cache-Control: max-age=60", true);
+    let proxy = origin.cached();
+    let mut leader = halfway(&proxy);
+    let top = json!({ "cache": { "size": "128MiB" } });
+    proxy.rewrite_with(site(origin.routes()), top);
+    proxy.reload();
+    origin.gate.open();
+    assert!(leader.bytes(Halting::LEN) == payload(Halting::LEN));
+    // The connection goes on, with the new store.
+    for asked in [2, 2] {
+        assert_eq!(leader.get("/").status, 200);
+        assert_eq!(origin.asked(), asked);
+    }
+}
+
+#[test]
+fn a_stop_ends_the_process_with_a_fill_and_a_revalidation_under_way() {
+    let page = Page::new(STALE_SWR, FRESH);
+    let mut proxy = page.noting.cached(json!(true));
+    get(&proxy, "/", "");
+    let gate = page.close();
+    get(&proxy, "/", "");
+    eventually("the origin is asked", || page.noting.count() == 2);
+    proxy.signal(libc::SIGTERM);
+    let status = proxy.exit_within(Duration::from_secs(5)).expect("it stops");
+    assert!(status.success(), "{status}");
+    gate.open();
 }
