@@ -7,10 +7,13 @@
 //! | `File`            | sendfile(2)                    | pread + write    | pread -> DATA    |
 //! | `Upstream`        | relay in place, raw framing    | relay            | dechunk -> DATA  |
 //! |                   | (or splice(2))                 |                  |                  |
+//! | `Cached`          | pieces, each written whole     | same             | pieces -> DATA   |
+//! | `Filling`         | dechunk, copy for the cache    | same             | same             |
 //! | `Encoded`         | compress chunks, flush each    | same             | same             |
 //!
 //! Nothing is ever buffered whole: a chunk read is a chunk written (event streams included).
 
+use crate::cache::Filling;
 use crate::encode::EncodedBody;
 use crate::files::FileBody;
 use crate::net::buf::{LARGE, Lender};
@@ -27,8 +30,15 @@ pub(crate) enum Body {
     Bytes(Bytes),
     File(FileBody),
     Upstream(UpstreamBody),
+    /// A stored response's body of more than [`PIECE`] bytes.
+    Cached(Bytes),
+    /// An upstream body that the response cache keeps a copy of.
+    Filling(Box<Filling>),
     Encoded(Box<EncodedBody>),
 }
+
+/// How much of a large body in memory a writer is given at a time: what TLS seals in one go.
+pub(crate) const PIECE: usize = 64 * 1024;
 
 impl Body {
     /// Exact length when known up front (Content-Length on h1, content-length on h2/h3).
@@ -40,6 +50,8 @@ impl Body {
             Body::Bytes(bytes) => Some(bytes.len() as u64),
             Body::File(file) => Some(file.range.end - file.range.start),
             Body::Upstream(upstream) => upstream.len(),
+            Body::Cached(bytes) => Some(bytes.len() as u64),
+            Body::Filling(filling) => filling.body.len(),
             Body::Encoded(_) => None,
         }
     }
@@ -66,6 +78,18 @@ impl Body {
                 let next = upstream.next_chunk().await;
                 self.upstream_end(core, next)
             }
+            Body::Cached(bytes) => {
+                let piece = bytes.split_to(bytes.len().min(PIECE));
+                if bytes.is_empty() {
+                    *self = Body::Empty;
+                }
+                Ok(Some(piece))
+            }
+            Body::Filling(filling) => {
+                let (next, ended) = filling.next_chunk().await;
+                self.filled(core, ended);
+                next
+            }
             // The compressor reads its input through this function again; the box breaks the
             // cycle in the future's type.
             Body::Encoded(encoded) => Box::pin(encoded.next_chunk(core)).await,
@@ -86,7 +110,19 @@ impl Body {
                 let next = upstream.next_kept(core, own).await;
                 self.upstream_end(core, next)
             }
+            Body::Filling(filling) => {
+                let (next, ended) = filling.next_kept(core, own).await;
+                self.filled(core, ended);
+                next
+            }
             _ => self.next_chunk(core).await,
+        }
+    }
+
+    /// Finishes the body the cache keeps a copy of, once it has `ended`.
+    fn filled(&mut self, core: &Core, ended: bool) {
+        if ended && let Body::Filling(filling) = std::mem::replace(self, Body::Empty) {
+            filling.body.finish(core);
         }
     }
 
@@ -142,6 +178,17 @@ impl RequestBody<'_> {
             RequestBody::H1(body) => body.state.track.remaining(),
             RequestBody::H2(body) => body.len(),
             RequestBody::H3(body) => body.declared,
+        }
+    }
+
+    /// The body of a request without content, for one of several attempts to forward it: the
+    /// connection it came on still shows when the client leaves.
+    pub fn lend(&mut self) -> RequestBody<'_> {
+        match self {
+            RequestBody::H1(H1Body { io, buf, state }) => {
+                RequestBody::H1(H1Body { io, buf, state })
+            }
+            _ => RequestBody::Empty,
         }
     }
 

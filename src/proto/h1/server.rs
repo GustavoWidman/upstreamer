@@ -539,8 +539,7 @@ async fn write_response(
                     OutFraming::Length(upstream.len().unwrap_or(0))
                 }
             },
-            Body::Encoded(_) => OutFraming::Chunked,
-            known => OutFraming::Length(known.len().unwrap_or(0)),
+            body => body.len().map_or(OutFraming::Chunked, OutFraming::Length),
         }
     };
     let chunked = matches!(
@@ -597,8 +596,9 @@ async fn write_response(
                 RelayEnd::Broken => Err(io::ErrorKind::BrokenPipe.into()),
             }
         }
-        mut stream @ Body::Encoded(_) => {
-            send_stream(core, io, out, &mut stream, version != Version::Http10, sent).await
+        mut stream @ (Body::Encoded(_) | Body::Cached(_) | Body::Filling(_)) => {
+            let chunked = framing == OutFraming::Chunked && version != Version::Http10;
+            send_stream(core, io, out, &mut stream, chunked, sent).await
         }
     };
     wrote.map_err(Close::Io)?;

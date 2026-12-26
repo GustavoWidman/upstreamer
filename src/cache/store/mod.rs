@@ -43,10 +43,7 @@ mod segment;
 #[cfg(test)]
 mod tests;
 
-// No request reaches the store yet.
-#[allow(unused_imports)]
-pub(crate) use fill::{Ended, FillGuard, Follow, Role};
-#[allow(unused_imports)]
+pub(crate) use fill::{Ended, FillGuard, Role};
 pub(crate) use local::{Local, Object};
 
 use index::{Shard, Slot};

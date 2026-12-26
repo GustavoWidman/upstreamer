@@ -8,7 +8,9 @@
 use crate::access;
 use crate::exchange::{ASpan, Exchange, RefusedBy};
 use crate::msg::Status;
+use crate::pipeline::Response;
 use crate::plan::{LogId, Observe, OriginId, RouteSlot};
+use crate::proxy::ProxyError;
 use crate::runtime::handover::tunnel::{Account, Log, Metrics, Origin};
 use crate::runtime::{Core, CoreSnapshot, monotonic_nanos};
 use std::time::Duration;
@@ -80,19 +82,32 @@ impl Started {
         }
     }
 
-    /// After it: a clock read when metrics are collected, and what came back.
     #[inline]
-    pub fn upstream_answered(
-        &self,
-        ex: &mut Exchange,
-        answer: Result<Status, crate::metrics::Cause>,
-    ) {
+    fn upstream_answered(&self, ex: &mut Exchange, answer: Result<Status, crate::metrics::Cause>) {
         if self.metrics {
             ex.upstream.answered_at = micros_since(self.at);
             ex.upstream.answer = match answer {
                 Ok(status) => Answer(status.code()),
                 Err(cause) => Answer(cause as u16),
             };
+        }
+    }
+
+    /// After it, with what it returned and wrote into `resp`: a clock read when metrics are
+    /// collected.
+    #[inline]
+    pub fn upstream_ended(
+        &self,
+        ex: &mut Exchange,
+        forwarded: &Result<(), ProxyError>,
+        resp: &Response,
+    ) {
+        let answer = match forwarded {
+            Ok(()) => Some(Ok(resp.head.status)),
+            Err(e) => e.cause().map(Err),
+        };
+        if let Some(answer) = answer {
+            self.upstream_answered(ex, answer);
         }
     }
 }

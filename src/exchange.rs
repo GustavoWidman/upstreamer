@@ -19,7 +19,7 @@ pub(crate) struct ASpan {
     pub end: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Arena {
     bytes: Vec<u8>,
 }
@@ -121,6 +121,22 @@ pub(crate) enum RefusedBy {
     NoOrigin,
 }
 
+/// How a cached proxy step answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum CacheResult {
+    /// From a fresh stored response.
+    Hit,
+    /// From the origin, whether its response was stored or not.
+    Miss,
+    /// From a stored response that is stale: one request revalidates it, or the origin failed.
+    Stale,
+    /// From a stored response that the origin confirmed for this request.
+    Revalidated,
+    /// From the origin, for a request the cache does not handle.
+    Bypass,
+}
+
 #[derive(Debug)]
 pub(crate) struct Exchange {
     pub req: RequestHead,
@@ -147,6 +163,8 @@ pub(crate) struct Exchange {
     /// The origin of the last proxy attempt.
     pub origin: Option<OriginId>,
     pub refused: Option<Refused>,
+    /// Set by a cached proxy step.
+    pub cache: Option<CacheResult>,
     /// The upstream attempt as metrics see it; written only while metrics are collected.
     pub upstream: crate::observe::Upstream,
     /// Scratch for serialising heads this exchange writes (upstream request, h1 response);
@@ -174,6 +192,7 @@ impl Exchange {
             route: RouteSlot(0),
             origin: None,
             refused: None,
+            cache: None,
             upstream: Default::default(),
             out: Vec::new(),
             spare_head: None,
@@ -201,7 +220,22 @@ impl Exchange {
         self.route = RouteSlot(0);
         self.origin = None;
         self.refused = None;
+        self.cache = None;
         self.out.clear();
+    }
+    /// An exchange of its own for a second request like this one, which this one's proxy step
+    /// sends while this one goes on: what the step's templates and its origin's choice read.
+    pub fn fork(&self) -> Exchange {
+        Exchange {
+            req: self.req.clone(),
+            client: self.client,
+            trusted_peer: self.trusted_peer,
+            site: self.site,
+            vars: self.vars.clone(),
+            captures: self.captures.clone(),
+            arena: self.arena.clone(),
+            ..Exchange::new(self.conn, 0)
+        }
     }
     /// A response head with this exchange's recycled buffer (proxied and local responses).
     pub fn response_head(&mut self, status: Status) -> ResponseHead {
