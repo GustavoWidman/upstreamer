@@ -1,7 +1,10 @@
 //! HTTP/1.1 origin for the proxy benchmarks.
 //!
 //! `GET /bytes/<n>` answers with an n-byte body, any other path with a 2-byte
-//! body. Request bodies (Content-Length or chunked) are read and discarded.
+//! body. `GET /cache/<id>/<n>` answers with an n-byte body that a shared cache may
+//! store for an hour (`Cache-Control: public, max-age=3600`), with a strong ETag
+//! made of the id and the size, so each id is an object of its own, and the `Date`
+//! caches compute its age from. Request bodies (Content-Length or chunked) are read and discarded.
 //! `GET /__stats` reports counters as JSON and is not counted itself.
 //!
 //! One thread per core, each with its own SO_REUSEPORT listener per address and
@@ -140,7 +143,15 @@ struct Head {
     close: bool,
     expect_continue: bool,
     response_bytes: Option<usize>,
+    /// The id of a cacheable object, which selects the caching fields of its response.
+    object: Option<u64>,
     counted: bool,
+}
+
+/// The id and the body size of `/cache/<id>/<n>`.
+fn cacheable(path: &str) -> Option<(u64, usize)> {
+    let (id, n) = path.strip_prefix("/cache/")?.split_once('/')?;
+    Some((id.parse().ok()?, n.parse::<usize>().ok()?.min(MAX_BODY)))
 }
 
 fn header_is(value: &[u8], token: &str) -> bool {
@@ -186,16 +197,18 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>, ()> {
     if counted && req.method != Some("GET") {
         NON_GET_REQUESTS.fetch_add(1, Ordering::Relaxed);
     }
-    let response_bytes = if counted {
-        Some(
-            path.strip_prefix("/bytes/")
-                .and_then(|n| n.parse::<usize>().ok())
-                .map_or(2, |n| n.min(MAX_BODY)),
-        )
-    } else {
+    let mut object = None;
+    let response_bytes = if !counted {
         None
+    } else if let Some(n) = path.strip_prefix("/bytes/").and_then(|n| n.parse::<usize>().ok()) {
+        Some(n.min(MAX_BODY))
+    } else if let Some((id, n)) = cacheable(path) {
+        object = Some(id);
+        Some(n)
+    } else {
+        Some(2)
     };
-    Ok(Some(Head { len, framing, close, expect_continue, response_bytes, counted }))
+    Ok(Some(Head { len, framing, close, expect_continue, response_bytes, object, counted }))
 }
 
 struct Conn {
@@ -342,6 +355,12 @@ async fn serve(stream: TcpStream, listener: usize) -> std::io::Result<()> {
         out.extend_from_slice(status_line.as_bytes());
         out.extend_from_slice(b"\r\ncontent-type: application/octet-stream\r\ncontent-length: ");
         out.extend_from_slice(body.len().to_string().as_bytes());
+        if let Some(id) = head.object {
+            let date = httpdate::fmt_http_date(std::time::SystemTime::now());
+            let fields =
+                format!("\r\ncache-control: public, max-age=3600\r\ndate: {date}\r\netag: \"{id}-{}\"", body.len());
+            out.extend_from_slice(fields.as_bytes());
+        }
         if head.close {
             out.extend_from_slice(b"\r\nconnection: close");
         }
@@ -356,6 +375,33 @@ async fn serve(stream: TcpStream, listener: usize) -> std::io::Result<()> {
         if head.close {
             conn.stream.shutdown().await?;
             return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head(target: &str) -> Head {
+        parse_head(format!("GET {target} HTTP/1.1\r\nhost: x\r\n\r\n").as_bytes()).unwrap().unwrap()
+    }
+
+    #[test]
+    fn only_a_cache_path_is_an_object() {
+        for (target, bytes, object) in [
+            ("/bytes/1024", Some(1024), None),
+            ("/bytes/x", Some(2), None),
+            ("/", Some(2), None),
+            ("/__stats", None, None),
+            ("/cache/7/1024", Some(1024), Some(7)),
+            ("/cache/7/1024?u=1", Some(1024), Some(7)),
+            ("/cache/9999/99999999999", Some(MAX_BODY), Some(9999)),
+            ("/cache/7", Some(2), None),
+            ("/cache/a/1024", Some(2), None),
+        ] {
+            let head = head(target);
+            assert_eq!((head.response_bytes, head.object), (bytes, object), "{target}");
         }
     }
 }
