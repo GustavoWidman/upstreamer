@@ -364,9 +364,18 @@ impl<'a> Step<'a> {
                 Role::Follow(fill) if query.asked.authorization && !fill.head_known() => break,
                 Role::Follow(fill) => {
                     let ended = fill.wait(deadline, shares(ex, query.asked, now)).await;
-                    asking.collapsed = Some(ended == Ended::Again);
-                    if ended == Ended::Alone {
-                        break;
+                    asking.collapsed = Some(true);
+                    match ended {
+                        Ended::Again => {}
+                        Ended::Failed
+                            if self.stand_in(ex, resp, asking, found.as_deref(), None) =>
+                        {
+                            return Ok(());
+                        }
+                        Ended::Failed | Ended::Alone => {
+                            asking.collapsed = Some(false);
+                            break;
+                        }
                     }
                 }
                 Role::Alone => break,
@@ -450,18 +459,20 @@ impl<'a> Step<'a> {
             // The origin confirmed some other response: ask again, for a whole one.
             ex.recycle(resp.take_head());
         };
-        if failed(&asked, resp) && self.stand_in(ex, resp, asking, stale.as_deref(), &asked) {
-            guard.refuse();
+        // The next follower asks in place of a client that left; the origin's failure is
+        // everyone's.
+        if failed(&asked, resp) {
+            guard.fail();
+            let answered = asked.is_ok().then_some(resp.head.status);
+            if self.stand_in(ex, resp, asking, stale.as_deref(), answered) {
+                return Ok(());
+            }
+            asked?;
+            let status = asking.status(None, None, false);
+            self.label(ex, &mut resp.head, CacheResult::Miss, status);
             return Ok(());
         }
-        if let Err(e) = asked {
-            // The next follower asks in place of a client that left; the origin's failure is
-            // everyone's.
-            if !matches!(e, ProxyError::ClientGone) {
-                guard.refuse();
-            }
-            return Err(e);
-        }
+        asked?;
         self.received(ex, resp, asking, guard, stale.as_deref(), requested);
         Ok(())
     }
@@ -614,7 +625,8 @@ impl<'a> Step<'a> {
         stale: Option<Rc<Object>>,
     ) -> Result<(), ProxyError> {
         let asked = origin.ask(ex, body, interim, resp).await;
-        if failed(&asked, resp) && self.stand_in(ex, resp, asking, stale.as_deref(), &asked) {
+        let answered = asked.is_ok().then_some(resp.head.status);
+        if failed(&asked, resp) && self.stand_in(ex, resp, asking, stale.as_deref(), answered) {
             return Ok(());
         }
         asked?;
@@ -624,20 +636,20 @@ impl<'a> Step<'a> {
     }
 
     /// Answers with the stale response in place of the origin's failure, if it may be used.
+    /// `answered` is the status of that failure, where the origin sent this request one.
     fn stand_in(
         &self,
         ex: &mut Exchange,
         resp: &mut Response,
         asking: Asking,
         stale: Option<&Object>,
-        asked: &Result<(), ProxyError>,
+        answered: Option<Status>,
     ) -> bool {
         let now = self.now();
         let Some(stale) = stale.filter(|stale| stale.meta().state(now) <= State::StaleIfError)
         else {
             return false;
         };
-        let answered = asked.is_ok().then_some(resp.head.status);
         ex.recycle(resp.take_head());
         if let Body::Upstream(body) = std::mem::replace(&mut resp.body, Body::Empty) {
             body.finish(self.core);

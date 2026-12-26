@@ -423,6 +423,18 @@ fn a_marked_key_has_one_leader_and_no_followers() {
     });
 }
 
+#[tokio::test]
+async fn a_failure_is_told_and_leaves_no_mark() {
+    let store = store();
+    let guard = lead(&store, 1);
+    let follower = follow(&store, 1);
+    guard.fail();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert_eq!(follower.wait(deadline, every).await, Ended::Failed);
+    let _next = lead(&store, 1);
+    assert_eq!(role(&store, 1), "follow");
+}
+
 #[test]
 fn marks_take_a_fixed_room() {
     let store = store();
@@ -739,6 +751,15 @@ fn a_budget_is_kept_when_it_is_no_multiple_of_the_segment() {
     }
     assert!(store.stats().bytes > budget - super::region::GRAIN);
     assert!(store.stats().evictions > 0);
+}
+
+/// The first response may come as soon as the store is there.
+#[test]
+fn a_new_store_has_its_first_segment_ready() {
+    for _ in 0..20 {
+        let store = Store::<u32>::new(Store::<u32>::MIN_BUDGET).unwrap();
+        assert!(store.segments.pool.free() >= MIB);
+    }
 }
 
 #[test]
