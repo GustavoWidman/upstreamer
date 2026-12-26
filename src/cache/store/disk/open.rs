@@ -108,7 +108,10 @@ impl<M: Meta> Thread<M> {
             return Err(io::Error::other("nothing says what has changed since"));
         }
         let mut segments = Vec::new();
-        for &(id, len) in &saved.segments {
+        // The process before may have had more files than this one may.
+        let old = saved.segments.len().saturating_sub(self.files.most);
+        segments.resize(old, None);
+        for &(id, len) in &saved.segments[old..] {
             // One that is not there or not whole costs the objects in it.
             let file = SegmentFile::open(&self.files, id, len);
             let segment = file.ok().map(|file| Segment::of_file(file, None));

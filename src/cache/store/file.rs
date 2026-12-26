@@ -21,10 +21,16 @@ pub(super) struct Files {
     pub dir: PathBuf,
     /// The most that the files may take.
     size: AtomicUsize,
+    /// The most files that may be open. Beside the index, each segment's is.
+    pub most: usize,
     /// The least length of a segment.
     least: usize,
     /// Bytes of the files that are open, unlinked or not.
     held: AtomicUsize,
+    /// How many those are.
+    open: AtomicUsize,
+    /// Bytes and number of those that are not in the directory any more.
+    gone: (AtomicUsize, AtomicUsize),
     errors: AtomicU64,
     /// The last error that has not been logged.
     trouble: Mutex<Option<String>>,
@@ -50,12 +56,16 @@ pub(super) struct Closing {
 }
 
 impl Files {
-    pub fn new(dir: PathBuf, size: usize, least: usize, closing: Sender<Closing>) -> Files {
+    /// Those of the store that is asked for with `at`.
+    pub fn new(at: super::OnDisk, least: usize, closing: Sender<Closing>) -> Files {
         Files {
-            dir,
-            size: AtomicUsize::new(size),
+            dir: at.dir,
+            size: AtomicUsize::new(at.size),
+            most: at.files,
             least,
             held: AtomicUsize::new(0),
+            open: AtomicUsize::new(0),
+            gone: Default::default(),
             errors: AtomicU64::new(0),
             trouble: Mutex::default(),
             failed: AtomicBool::new(false),
@@ -82,6 +92,16 @@ impl Files {
 
     pub fn held(&self) -> usize {
         self.held.load(Relaxed)
+    }
+
+    /// How many files are open, unlinked or not.
+    pub fn open(&self) -> usize {
+        self.open.load(Relaxed)
+    }
+
+    /// Bytes and number of the files that are evicted and still open.
+    pub fn gone(&self) -> (usize, usize) {
+        (self.gone.0.load(Relaxed), self.gone.1.load(Relaxed))
     }
 
     pub fn errors(&self) -> u64 {
@@ -130,6 +150,11 @@ impl Files {
         }
         drop(closing.file);
         self.held.fetch_sub(closing.len, Relaxed);
+        self.open.fetch_sub(1, Relaxed);
+        if !closing.linked {
+            self.gone.0.fetch_sub(closing.len, Relaxed);
+            self.gone.1.fetch_sub(1, Relaxed);
+        }
     }
 }
 
@@ -182,6 +207,7 @@ impl SegmentFile {
 
     fn of(files: &Arc<Files>, id: u64, file: File, len: usize) -> SegmentFile {
         files.held.fetch_add(len, Relaxed);
+        files.open.fetch_add(1, Relaxed);
         SegmentFile {
             id,
             file: ManuallyDrop::new(file),
@@ -251,6 +277,8 @@ impl SegmentFile {
     /// Takes the file out of the directory. Those that read it go on.
     pub fn unlink(&self) {
         if self.linked.swap(false, Relaxed) {
+            self.files.gone.0.fetch_add(self.len, Relaxed);
+            self.files.gone.1.fetch_add(1, Relaxed);
             let _ = std::fs::remove_file(self.files.path_of(self.id));
         }
     }

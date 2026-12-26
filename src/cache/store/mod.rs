@@ -123,6 +123,8 @@ pub(crate) struct OnDisk {
     pub dir: PathBuf,
     /// Bytes of bodies in files.
     pub size: usize,
+    /// How many files it may have open.
+    pub files: usize,
     /// Bytes of keys and heads in memory.
     pub memory: usize,
     /// The handover that started this process, for the first store of it.

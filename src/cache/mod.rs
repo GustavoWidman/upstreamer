@@ -27,6 +27,9 @@ pub(crate) struct Cache {
     spec: StoreSpec,
 }
 
+/// The files that a cache may have open where the system does not say how many the process may.
+const FILES: usize = 512;
+
 impl Cache {
     /// The cache of `plan`: the one before it when that has the same spec, or is on disk in the
     /// same place, else a new one. `None` without a cached step, and when the memory cannot be
@@ -49,6 +52,8 @@ impl Cache {
             Some(disk) => Store::on_disk(OnDisk {
                 dir: disk.path.clone(),
                 size: spec.size,
+                // The other half is for connections.
+                files: crate::descriptors::limit().map_or(FILES, |limit| limit as usize / 2),
                 memory: disk.memory,
                 token,
             }),

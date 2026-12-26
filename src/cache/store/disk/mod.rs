@@ -70,7 +70,8 @@ pub(super) enum Job<M: Meta> {
 pub(super) struct Disk<M: Meta> {
     pub files: Arc<Files>,
     jobs: Sender<Job<M>>,
-    /// Bytes of the files that unfinished fills are written to, or will be.
+    /// Bytes of the files that unfinished fills are written to, or will be. Each counts as no
+    /// less than its share of [`Files::size`] by number.
     drafts: AtomicUsize,
     /// The URIs invalidated while the store was loading. None: every one, as they are too many.
     pub noted: Mutex<Option<FxHashSet<u64>>>,
@@ -96,7 +97,8 @@ impl<M: Meta> Disk<M> {
         let (jobs, jobs_in) = channel();
         let (close, closing) = channel();
         let (end, ended) = channel();
-        let files = Arc::new(Files::new(at.dir, at.size, least, close));
+        let token = at.token;
+        let files = Arc::new(Files::new(at, least, close));
         let disk = Disk {
             files: files.clone(),
             jobs,
@@ -110,7 +112,7 @@ impl<M: Meta> Disk<M> {
             jobs: jobs_in,
             closing,
             ended: end,
-            token: at.token,
+            token,
         };
         (disk, ends)
     }
@@ -183,6 +185,8 @@ pub(super) struct Stream<M: Meta> {
     store: Arc<Store<M>>,
     uri: u64,
     len: usize,
+    /// What it counts as in [`Disk::drafts`].
+    draft: usize,
     /// Used by the disk thread alone, from the first piece on.
     file: Mutex<Option<Writer>>,
     /// Set by the thread: there is no room for it, or it cannot be written.
@@ -194,13 +198,15 @@ pub(super) struct Stream<M: Meta> {
 impl<M: Meta> Stream<M> {
     /// None when the files of all unfinished fills have as much room as they may.
     fn start(store: &Arc<Store<M>>, disk: &Disk<M>, uri: u64, len: usize) -> Option<Arc<Self>> {
-        let most = disk.files.size() / 8;
-        let more = |drafts: usize| drafts.checked_add(len).filter(|&sum| sum <= most);
+        let size = disk.files.size();
+        let draft = len.max(size / disk.files.most.max(1));
+        let more = |drafts: usize| drafts.checked_add(draft).filter(|&sum| sum <= size / 8);
         disk.drafts.try_update(Relaxed, Relaxed, more).ok()?;
         Some(Arc::new(Stream {
             store: store.clone(),
             uri,
             len,
+            draft,
             file: Mutex::default(),
             failed: AtomicBool::new(false),
             given_up: AtomicBool::new(false),
@@ -219,7 +225,7 @@ impl<M: Meta> Stream<M> {
 impl<M: Meta> Drop for Stream<M> {
     fn drop(&mut self) {
         if let Some(disk) = &self.store.disk {
-            disk.drafts.fetch_sub(self.len, Relaxed);
+            disk.drafts.fetch_sub(self.draft, Relaxed);
         }
     }
 }

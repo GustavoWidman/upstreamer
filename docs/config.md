@@ -694,6 +694,11 @@ A body over 16 MiB (or an 8th of `size`) whose length the origin does not give i
 what arrives faster than the disk takes it, which `upstreamer_cache_no_room_total` counts. Requests
 that wait for a response which the disk is slow to take ask the origin after a tenth of a second.
 
+**Every file is open** as long as its responses are stored. Short bodies share files, and one of
+16 MiB (or a 256th of `size`, but at least 1 MiB) or more has a file of its own. The cache has at
+most half as many files as the process may have open (`process_max_fds`), and evicts the oldest for
+the next one. The other half is for connections.
+
 **One process at a time has the directory.** Another upstreamer with the same `path` is a proxy
 without a cache until the first one ends, and so is any while it opens its cache at the start, which
 takes moments.
