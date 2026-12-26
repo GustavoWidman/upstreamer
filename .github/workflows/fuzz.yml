@@ -84,6 +84,7 @@ jobs:
           - { target: tls, dict: tls.dict }
           - { target: tunnel, dict: tunnel.dict }
           - { target: cache_policy, dict: cache.dict }
+          - { target: cache_index, dict: cache.dict }
     env:
       TARGET: ${{ matrix.target }}
       DICT: ${{ matrix.dict }}
