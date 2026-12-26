@@ -491,9 +491,11 @@ fn a_stored_200_answers_conditions_and_ranges() {
 fn a_response_without_dates_is_dated_when_it_comes() {
     let origin = Noting::numbering("Cache-Control: max-age=60");
     let proxy = origin.cached(json!(true));
-    get(&proxy, "/", "");
-    let hit = get(&proxy, "/", "");
-    let date = hit.header("date").expect("a date");
+    let miss = get(&proxy, "/", "");
+    let date = miss.header("date").expect("a date");
+    let hit = || get(&proxy, "/", "");
+    eventually("it ages", || hit().header("age") != Some("0"));
+    assert_eq!(hit().header("date"), Some(date), "still the first one's");
     let again = get(&proxy, "/", &format!("If-Modified-Since: {date}"));
     assert_eq!(again.status, 304);
     let before = get(&proxy, "/", &format!("If-Modified-Since: {MODIFIED}"));
@@ -660,7 +662,8 @@ fn accept_encoding_is_reduced_to_what_origins_know() {
     });
     let proxy = origin.cached(json!(true));
     let body = |lines| get(&proxy, "/", lines).text();
-    let both = body("Accept-Encoding: gzip, br");
+    let both = body("Accept-Encoding: junk, gzip;q=0.5, br");
+    assert_eq!(both, "br, gzip", "what the origin is sent");
     assert_eq!(body("Accept-Encoding: br;q=1.0, junk, gzip"), both);
     assert_eq!(body("Accept-Encoding: other, gzip;q=0.5, br;q=0.1"), both);
     assert_eq!(origin.count(), 1);
@@ -1154,6 +1157,21 @@ fn a_waiting_request_asks_again_when_the_origin_cut_the_body_short() {
 }
 
 /// They wait for as long as a request may, and then ask for themselves.
+/// The announced length says that the response is not stored, before half of it is there.
+#[test]
+fn a_response_known_to_be_too_large_is_not_waited_for() {
+    let origin = Halting::new("Cache-Control: max-age=60", true);
+    let mut routes = origin.routes();
+    routes[0]["proxy"]["cache"] = json!({ "maxObject": Halting::LEN - 1 });
+    let proxy = Proxy::start(site(routes));
+    let mut leader = halfway(&proxy);
+    let sent = Instant::now();
+    assert!(get(&proxy, "/", "").body == payload(Halting::LEN));
+    assert!(sent.elapsed() < Duration::from_secs(4));
+    origin.gate.open();
+    assert!(leader.bytes(Halting::LEN) == payload(Halting::LEN));
+}
+
 #[test]
 fn an_origin_that_stalls_in_a_body_holds_up_no_one_else_for_long() {
     let origin = Halting::new("Cache-Control: max-age=60", true);
@@ -1197,7 +1215,10 @@ fn a_request_with_authorization_joins_only_what_it_may_read() {
     std::thread::scope(|scope| {
         let leader = scope.spawn(|| get(&proxy, "/", ""));
         eventually("the origin is asked", || origin.count() == 1);
+        let sent = Instant::now();
         assert_eq!(get(&proxy, "/", "Authorization: a").text(), "a");
+        // It did not wait for the leader until that took too long.
+        assert!(sent.elapsed() < Duration::from_secs(4));
         gate.open();
         assert_eq!(leader.join().unwrap().text(), "nobody");
     });
@@ -1329,7 +1350,7 @@ const FRESH: &str = "Cache-Control: max-age=60\nX-New: yes";
 #[test]
 fn an_expired_response_is_revalidated_and_served_with_the_new_head() {
     let page = Page::new(
-        "Cache-Control: max-age=60\nAge: 70\nX-New: no\nX-Old: yes",
+        "Cache-Control: max-age=60\nAge: 70\nX-New: no\nX-Old: yes\nLast-Modified: Wed, 21 Oct 2015 07:28:00 GMT",
         FRESH,
     );
     let proxy = page.noting.cached(json!(true));
@@ -1337,6 +1358,10 @@ fn an_expired_response_is_revalidated_and_served_with_the_new_head() {
     // The client's own condition is not what the origin is asked.
     let first = get(&proxy, "/", "If-None-Match: \"other\"");
     assert_eq!(page.noting.last().header("if-none-match"), Some("\"1\""));
+    assert_eq!(
+        page.noting.last().header("if-modified-since"),
+        Some(MODIFIED)
+    );
     for response in [first, get(&proxy, "/", "")] {
         assert_eq!((response.status, &*response.text()), (200, "page \"1\""));
         assert_eq!(response.header("x-new"), Some("yes"));
@@ -1944,6 +1969,31 @@ fn every_way_of_answering_is_told_to_the_client_the_log_and_the_metrics() {
     assert!(sample("upstreamer_cache_bytes") > Some(0));
     assert_eq!(sample("upstreamer_cache_evictions_total"), Some(0));
     assert_eq!(sample("upstreamer_cache_no_room_total"), Some(0));
+}
+
+#[test]
+fn a_tunnel_through_a_cached_step_is_none_of_the_caches() {
+    let origin = Noting::answering(|_| {
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: echo\r\nConnection: Upgrade\r\n\r\n".to_vec()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("access.log");
+    let mut sites = site(origin.routes(json!({ "statusHeader": true })));
+    sites[0]["accessLog"] = json!(log);
+    let proxy = Proxy::start(sites);
+    let mut client = proxy.client();
+    client
+        .send(b"GET / HTTP/1.1\r\nHost: test\r\nUpgrade: echo\r\nConnection: Upgrade\r\n\r\n")
+        .unwrap();
+    let head = client.head().unwrap();
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+    assert_eq!(support::header(&head, "cache-status"), None);
+    drop(client);
+    let line = &logged(&log, 1)[0];
+    assert_eq!(
+        (&line["status"], &line["cache"]),
+        (&json!(101), &Value::Null)
+    );
 }
 
 // ---- Reload and stop ----
