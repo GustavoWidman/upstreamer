@@ -785,7 +785,8 @@ pub(crate) fn rebuild(
 
 /// The generation of a compiled plan: certificates (the previous one kept per name on a
 /// problem), the upstream table (health carried by identity), limit tables carried by spec,
-/// the response cache carried by its own, metrics when the plan collects them, and the plan's access log files opened anew.
+/// the response cache carried by its own, metrics when the plan collects them, and the plan's
+/// access log files opened anew.
 fn assemble(plan: Plan, current: Option<&Generation>, live: &mut Live) -> (Generation, Problems) {
     let previous = current.and_then(|g| g.tls.as_ref());
     let acme = live.acme.challenges(&plan);
