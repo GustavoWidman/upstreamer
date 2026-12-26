@@ -29,7 +29,7 @@
 //! {"ts":"2026-11-14T08:49:37.123Z","remote_ip":"192.0.2.1","remote_port":51234,
 //!  "host":"example.com","method":"GET","target":"/a?b=1","proto":"HTTP/1.1",
 //!  "user_agent":"curl/8.5.0","referer":null,"status":200,"bytes":1234,"duration":0.000412,
-//!  "upstream":"127.0.0.1:8080"}
+//!  "upstream":"127.0.0.1:8080","cache":null}
 //! ```
 //!
 //! (one line in the file). Field order is fixed; every field is always present.
@@ -46,11 +46,12 @@
 //!   chunk syntax included); for a tunnel, the bytes relayed to the client.
 //! - `duration`: seconds from the site's choice to the end of the response or tunnel.
 //! - `upstream`: the origin (`host:port`) of the last proxy step that ran, or `null`.
+//! - `cache`: how a cached proxy step answered ([`CacheResult`]), or `null`.
 //!
 //! Strings are JSON strings: `"` and `\` escaped, control bytes as `\u00XX`, each invalid
 //! UTF-8 sequence as `�`.
 
-use crate::exchange::{ASpan, Exchange};
+use crate::exchange::{ASpan, CacheResult, Exchange};
 use crate::msg::{Status, Version};
 use crate::plan::LogId;
 use std::cell::{Cell, RefCell};
@@ -154,6 +155,7 @@ pub(crate) struct Line<'a> {
     /// The host and port of the origin of the last proxy attempt: for a discovered origin,
     /// the pod's own address.
     pub upstream: Option<(&'a str, u16)>,
+    pub cache: Option<CacheResult>,
 }
 
 impl Line<'_> {
@@ -183,6 +185,15 @@ impl Line<'_> {
                     out.push(b']');
                 }
                 let _ = write!(out, ":{port}\"");
+            }
+        }
+        out.extend_from_slice(b",\"cache\":");
+        match self.cache {
+            None => out.extend_from_slice(b"null"),
+            Some(result) => {
+                out.push(b'"');
+                out.extend_from_slice(result.name().as_bytes());
+                out.push(b'"');
             }
         }
         out.extend_from_slice(b"}\n");
@@ -448,6 +459,7 @@ mod tests {
             bytes: 1234,
             duration: Duration::from_micros(1_500_042),
             upstream,
+            cache: ex.cache,
         }
         .write(&mut out);
         assert_eq!(out.last(), Some(&b'\n'));
@@ -464,6 +476,7 @@ mod tests {
             ("User-Agent", "second"),
         ]);
         let request = request_fields(&mut ex);
+        ex.cache = Some(CacheResult::Stale);
         ex.req.strip_prefix(b"/api");
         let (text, value) = line(&ex, request, Some(("::1", 8080)));
         let keys = [
@@ -480,6 +493,7 @@ mod tests {
             "bytes",
             "duration",
             "upstream",
+            "cache",
         ];
         let at: Vec<usize> = keys
             .iter()
@@ -503,6 +517,7 @@ mod tests {
                 "bytes": 1234,
                 "duration": 1.500042,
                 "upstream": "[::1]:8080",
+                "cache": "stale",
             })
         );
     }

@@ -119,6 +119,11 @@ pub(crate) async fn fetch(
         log,
     };
     let step = Step::new(core, snap, plan);
+    // What a request whose origin fails is counted as.
+    ex.cache = step.as_ref().map(|_| match missed {
+        Missed::NotHandled(_) => CacheResult::Bypass,
+        Missed::Handled(..) => CacheResult::Miss,
+    });
     match (missed, step) {
         (Missed::Handled(query, found), Some(step)) => {
             step.answer(origin, ex, body, interim, resp, query, found)
@@ -136,7 +141,10 @@ pub(crate) async fn fetch(
                 let uri = uri(&cache.shared, &plan.proxy, ex);
                 cache.shared.store.invalidate(uri);
             }
-            if let Some(step) = step {
+            if resp.upgrade.is_some() {
+                // The cache has no part in a tunnel.
+                ex.cache = None;
+            } else if let Some(step) = step {
                 let status = CacheStatus::Forwarded {
                     why,
                     status: None,

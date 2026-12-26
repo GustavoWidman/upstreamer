@@ -111,6 +111,7 @@ fn h1_requests_are_logged_and_a_site_without_a_log_writes_nothing() {
             "bytes": 5,
             "duration": get["duration"],
             "upstream": null,
+            "cache": null,
         })
     );
     let head = &lines[1];
