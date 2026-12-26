@@ -318,6 +318,7 @@
             cargoArtifacts = devDeps;
             doInstallCargoArtifacts = false;
             nativeBuildInputs = testTools;
+            cargoTestExtraArgs = "--no-fail-fast";
             UPSTREAMER_PYTHON = "${testPython}/bin/python3";
             UPSTREAMER_REQUIRE_H2SPEC = "1";
             UPSTREAMER_REQUIRE_PROMTOOL = "1";
@@ -340,6 +341,7 @@
           // {
             cargoArtifacts = devDepsKubernetes;
             doInstallCargoArtifacts = false;
+            cargoTestExtraArgs = "--no-fail-fast";
           }
         );
         upstreamer-clippy-kubernetes = craneLib.cargoClippy (
@@ -387,7 +389,7 @@
           // {
             cargoArtifacts = devDepsEpitaph;
             doInstallCargoArtifacts = false;
-            cargoTestExtraArgs = "--lib --bins --tests";
+            cargoTestExtraArgs = "--no-fail-fast --lib --bins --tests";
           }
         );
         upstreamer-clippy-epitaph = craneLib.cargoClippy (
