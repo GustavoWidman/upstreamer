@@ -317,10 +317,16 @@ pub(crate) async fn forward(
                     discard(core, ex, resp);
                     continue 'origins;
                 }
-                Err(Failed {
-                    replayable: true, ..
-                }) if reused && replayable(ex, &body, interim) => {}
-                Err(Failed { error, .. }) => break error,
+                Err(failed) => {
+                    let clients = matches!(
+                        failed.error,
+                        ProxyError::ClientGone | ProxyError::BodyTooLarge
+                    );
+                    ex.unanswered |= !clients;
+                    if !(failed.replayable && reused && replayable(ex, &body, interim)) {
+                        break failed.error;
+                    }
+                }
             }
         };
         let replay = replayable(ex, &body, interim);

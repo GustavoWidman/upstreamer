@@ -135,13 +135,15 @@ pub(crate) async fn fetch(
                 *resp = pipeline::bare(ex, status);
                 return Ok(());
             }
-            origin.ask(ex, body, interim, resp).await?;
+            let asked = origin.ask(ex, body, interim, resp).await;
+            let answered = asked.is_ok().then_some(resp.head.status);
             if let Some(cache) = &snap.cache
-                && invalidates(ex.req.method, resp.head.status)
+                && invalidates(ex, answered)
             {
                 let uri = uri(&cache.shared, &plan.proxy, ex);
                 cache.shared.store.invalidate(uri);
             }
+            asked?;
             if resp.upgrade.is_some() {
                 // The cache has no part in a tunnel.
                 ex.cache = None;
@@ -161,14 +163,16 @@ pub(crate) async fn fetch(
     }
 }
 
-/// Whether the answer to a request says that what is stored for its URL may have changed: a
-/// success or a redirect, for a method that is not known to be safe.
-fn invalidates(method: Method, status: Status) -> bool {
+/// Whether what is stored for the request's URL may have changed by it: its method is not known
+/// to be safe, and it was answered with a success or a redirect, or an origin that got it, in
+/// this attempt or one before, never said.
+fn invalidates(ex: &Exchange, answered: Option<Status>) -> bool {
     let safe = matches!(
-        method,
+        ex.req.method,
         Method::Get | Method::Head | Method::Options | Method::Trace
     );
-    !safe && matches!(status.code(), 200..=399)
+    let done = answered.is_some_and(|status| matches!(status.code(), 200..=399));
+    !safe && (done || ex.unanswered)
 }
 
 // ---- Keys ----
