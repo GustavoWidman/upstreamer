@@ -264,6 +264,18 @@ impl<M> Index<M> {
         true
     }
 
+    /// Numbers the slots anew from 1, in the order they had, so that every fill to come is later
+    /// than all of them.
+    pub fn renumber(&mut self) {
+        let slots = self.slots.values_mut().flatten();
+        let mut versions: Vec<_> = slots.map(|slot| &mut slot.version).collect();
+        versions.sort_unstable();
+        self.versions = versions.len() as u64;
+        for (version, new) in versions.into_iter().zip(1..) {
+            *version = new;
+        }
+    }
+
     pub fn marked(&self, uri: u64, key: &[u8]) -> bool {
         let hash = mark_of(uri, key);
         let lasts = |until| Instant::now() < until;

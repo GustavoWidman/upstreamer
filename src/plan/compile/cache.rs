@@ -230,6 +230,9 @@ fn bytes(size: Size) -> usize {
 /// keeps its own over a reload. A stored response has the times of the step that stored it, so
 /// `kept` (the `ttl`, `staleWhileRevalidate` and `staleIfError`) is in it. `by` is because a
 /// key has no count of the expansions it holds.
+///
+/// A cache on disk brings keys of an earlier process, so the digest depends on nothing but the
+/// config. Where the text it is made of changes, those responses are lost, but not wrong.
 fn identity(
     full: &crate::config::ProxyFull,
     proxy: &ProxyPlan,
@@ -520,6 +523,17 @@ mod tests {
         ] {
             assert_ne!(plain, identity(other.clone()), "{other}");
         }
+    }
+
+    /// The next process finds what this one stored under it.
+    #[test]
+    fn the_identity_of_a_step_is_the_same_in_every_process() {
+        let step = cached(proxy(json!({ "ttl": "1m", "by": ["{header.X-A}"] }))).step;
+        let hex: String = step.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "cb1e3f2f83bf481a1ddfb4c9f498eb9e18329e6c378eafc1458d1473e6381897"
+        );
     }
 
     /// A stored response has the times of the step that stored it.

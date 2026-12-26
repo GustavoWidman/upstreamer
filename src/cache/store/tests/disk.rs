@@ -14,10 +14,14 @@ fn open_in(dir: &Path) -> Arc<Store<u32>> {
 }
 
 fn open_with(dir: &Path, size: usize, segment: usize) -> Arc<Store<u32>> {
+    open_at(dir, size, segment, 8 * MIB)
+}
+
+fn open_at(dir: &Path, size: usize, segment: usize, memory: usize) -> Arc<Store<u32>> {
     let at = OnDisk {
         dir: dir.to_owned(),
         size,
-        memory: 8 * MIB,
+        memory,
     };
     let store = Store::with_files(at, segment).unwrap();
     settle(&store);
@@ -451,13 +455,286 @@ fn a_store_that_is_shut_down_leaves_no_segment_and_lets_the_next_in() {
     assert_eq!(first.segments().len(), 1);
 }
 
-/// Noted for as long as the store loads, and not a moment longer.
+// ---- From one process to the next ----
+
+const STOP: Duration = Duration::from_secs(20);
+
+/// Stores `body` for a URL, which is the whole key.
+fn put_url(store: &Arc<Store<u32>>, url: &str, head: &[u8], body: &[u8]) -> bool {
+    let variant = head[0];
+    let (uri, local) = (store.hash(url.as_bytes()), Local::new(store.clone()));
+    let stale = local.lookup(uri, url.as_bytes(), starts(variant));
+    let role = store.fill(
+        uri,
+        url.as_bytes(),
+        0,
+        stale.as_deref(),
+        starts(variant),
+        starts(variant),
+    );
+    let Role::Lead(mut guard) = role else {
+        panic!("not the leader but {}", name(&role));
+    };
+    guard.head(head, 7, Some(body.len())) && guard.push(body) && publish(guard, starts(variant))
+}
+
+/// The head and the body of the variant stored for a URL.
+fn get_url(local: &Local<u32>, url: &str, variant: u8) -> Option<(Vec<u8>, bytes::Bytes)> {
+    let uri = local.store().hash(url.as_bytes());
+    let found = local.lookup(uri, url.as_bytes(), starts(variant))?;
+    assert!(local.read(&found));
+    assert_eq!(*found.meta(), 7);
+    Some((found.head().to_vec(), found.bytes()))
+}
+
+fn index_of(dir: &Path) -> std::path::PathBuf {
+    dir.join("index")
+}
+
+/// Ends the store as a stop of the process does, and opens the next one.
+fn restart(kept: &mut Kept) -> Local<u32> {
+    kept.store.stop(STOP);
+    assert!(index_of(kept.path()).exists());
+    kept.store = open_in(kept.path());
+    opened(&kept.store);
+    Local::new(kept.store.clone())
+}
+
+#[test]
+fn a_restart_keeps_what_is_stored() {
+    let mut store = store();
+    let bodies = [0, 1, 20_000, SMALL_BODY, 100_000, 300_000, 900_000];
+    for (i, &len) in bodies.iter().enumerate() {
+        let url = format!("/{len}");
+        assert!(put_url(&store, &url, b"a", &pattern(i as u64, len)));
+        assert!(put_url(&store, &url, b"b", &pattern(i as u64 + 100, len)));
+    }
+    let before = store.stats();
+    for _ in 0..2 {
+        let local = restart(&mut store);
+        assert_eq!(store.stats().objects, before.objects);
+        for (i, &len) in bodies.iter().enumerate() {
+            for (variant, seed) in [(b'a', 0), (b'b', 100)] {
+                let found = get_url(&local, &format!("/{len}"), variant);
+                let (head, body) = found.expect("it is still there");
+                assert_eq!(head, [variant]);
+                assert_eq!(body, pattern(i as u64 + seed, len));
+            }
+        }
+        assert!(get_url(&local, "/0", b'c').is_none());
+    }
+}
+
+/// The next store hashes URLs with another key, and counts versions in other shards.
+#[test]
+fn what_a_restart_kept_is_replaced_and_invalidated_like_the_rest() {
+    let mut store = store();
+    for round in 0..30 {
+        for url in 0..20 {
+            // The later rounds have the higher versions.
+            assert!(put_url(&store, &format!("/{url}"), b"a", &[round; 100]));
+        }
+    }
+    let local = restart(&mut store);
+    let seen = |url: u32| get_url(&local, &format!("/{url}"), b'a').map(|(_, body)| body[0]);
+    assert!((0..20).all(|url| seen(url) == Some(29)));
+    for url in 0..10 {
+        let url = format!("/{url}");
+        let uri = store.hash(url.as_bytes());
+        let stale = local.lookup(uri, url.as_bytes(), every).unwrap();
+        let role = store.fill(uri, url.as_bytes(), 0, Some(&stale), every, every);
+        let Role::Lead(mut guard) = role else {
+            panic!("not the leader but {}", name(&role));
+        };
+        assert!(guard.head(b"a", 7, None) && guard.push(&[99; 100]));
+        assert!(publish(guard, every));
+    }
+    for url in 10..15 {
+        store.invalidate(store.hash(format!("/{url}").as_bytes()));
+    }
+    let expected = |url| match url {
+        0..10 => Some(99),
+        10..15 => None,
+        _ => Some(29),
+    };
+    assert!((0..20).all(|url| seen(url) == expected(url)));
+    assert_eq!(store.stats().objects, 15);
+}
+
+/// A large object that is used stays for another round, whichever process wrote it.
+#[test]
+fn a_file_of_one_object_is_spared_after_a_restart_too() {
+    let mut store = store();
+    for url in 0..4 {
+        assert!(put_url(
+            &store,
+            &format!("/{url}"),
+            b"a",
+            &pattern(url, 300_000)
+        ));
+    }
+    let local = restart(&mut store);
+    get_url(&local, "/0", b'a').unwrap();
+    evict(&store);
+    assert!(get_url(&local, "/0", b'a').is_some());
+    assert!(get_url(&local, "/1", b'a').is_none());
+}
+
+/// An index says nothing of what is done after it was written, so it is good for one start.
+#[test]
+fn an_index_is_gone_as_soon_as_it_is_read() {
+    let mut store = store();
+    assert!(put_url(&store, "/a", b"a", b"body"));
+    let local = restart(&mut store);
+    assert!(get_url(&local, "/a", b'a').is_some());
+    assert!(!index_of(store.path()).exists());
+    // A crash: the next store finds the files and nothing that names them.
+    let copy = tempfile::tempdir().unwrap();
+    for path in store.segments() {
+        std::fs::copy(&path, copy.path().join(path.file_name().unwrap())).unwrap();
+    }
+    std::fs::write(copy.path().join("index.new"), b"half").unwrap();
+    std::fs::write(copy.path().join("mine.txt"), b"kept").unwrap();
+    let next = open_in(copy.path());
+    opened(&next);
+    assert_eq!(next.stats().objects, 0);
+    assert_eq!(next.stats().bytes, 0);
+    let entries = std::fs::read_dir(copy.path()).unwrap();
+    let mut left: Vec<_> = entries.map(|e| e.unwrap().file_name()).collect();
+    left.sort();
+    assert_eq!(left, ["lock", "mine.txt"]);
+}
+
+/// Only what is known to be on the disk may be served after a power cut.
+#[test]
+fn an_index_names_no_file_that_was_not_synced() {
+    let mut store = store();
+    assert!(put_url(&store, "/a", b"a", &pattern(1, 100_000)));
+    assert!(put_url(&store, "/b", b"a", &pattern(2, 100_000)));
+    on_thread(&store, |thread, _| thread.sealed[0].sync());
+    // No time to sync the second, though there is for an index.
+    on_thread(&store, |thread, store| {
+        thread.sealed[1].synced = false;
+        thread.save(store, std::time::Instant::now());
+    });
+    store.store = open_in(store.path());
+    opened(&store);
+    let local = Local::new(store.store.clone());
+    assert!(get_url(&local, "/a", b'a').is_some());
+    assert!(get_url(&local, "/b", b'a').is_none());
+    assert_eq!(store.segments().len(), 1);
+}
+
+#[test]
+fn a_file_that_is_missing_or_cut_costs_its_own_objects() {
+    let mut store = store();
+    for url in 0..3 {
+        assert!(put_url(
+            &store,
+            &format!("/{url}"),
+            b"a",
+            &pattern(url, 100_000)
+        ));
+    }
+    store.stop(STOP);
+    let id = |url: u64| {
+        let bytes = pattern(url, 100_000);
+        let mut files = store.segments().into_iter();
+        files.find(|path| std::fs::read(path).unwrap() == bytes)
+    };
+    std::fs::remove_file(id(0).unwrap()).unwrap();
+    let cut = std::fs::OpenOptions::new().write(true).open(id(1).unwrap());
+    cut.unwrap().set_len(99_999).unwrap();
+    store.store = open_in(store.path());
+    opened(&store);
+    let local = Local::new(store.store.clone());
+    let found = [0, 1, 2].map(|url| get_url(&local, &format!("/{url}"), b'a').is_some());
+    assert_eq!(found, [false, false, true]);
+    assert_eq!(store.segments().len(), 1);
+}
+
+/// What is invalidated while the index is read is removed before anyone can ask for it.
 #[test]
 fn an_invalidation_while_the_store_loads_is_not_lost() {
-    let first = store();
-    let next = open_in(first.path());
-    assert!(next.note(7));
-    first.shutdown();
-    opened(&next);
-    assert!(!next.note(8), "it is open");
+    let mut store = store();
+    for url in ["/a", "/b"] {
+        assert!(put_url(&store, url, b"a", b"body"));
+    }
+    store.stop(STOP);
+    // Someone has the directory for as long as it takes.
+    let lock = std::fs::File::open(store.path().join("lock")).unwrap();
+    lock.lock().unwrap();
+    store.store = open_in(store.path());
+    let hash = |url: &str| store.hash(url.as_bytes());
+    store.invalidate(hash("/a"));
+    assert!(store.is(Phase::Loading));
+    assert_eq!(role(&store, 1), "alone");
+    drop(lock);
+    opened(&store);
+    let local = Local::new(store.store.clone());
+    assert!(get_url(&local, "/a", b'a').is_none());
+    assert!(get_url(&local, "/b", b'a').is_some());
+}
+
+/// A store that never had the directory leaves what is in it alone.
+#[test]
+fn a_store_that_never_opened_writes_and_deletes_nothing() {
+    let store = store();
+    assert!(put_url(&store, "/a", b"a", &pattern(1, 100_000)));
+    let files = store.segments();
+    for end in [|s: &Store<u32>| s.stop(STOP), |s: &Store<u32>| s.shutdown()] {
+        let other = open_in(store.path());
+        std::thread::sleep(Duration::from_millis(50));
+        end(&other);
+        assert!(other.disk.as_ref().unwrap().join(STOP));
+        assert_eq!(store.segments(), files);
+        assert!(!index_of(store.path()).exists());
+    }
+    let local = Local::new(store.clone());
+    assert!(get_url(&local, "/a", b'a').is_some());
+}
+
+#[test]
+fn less_memory_than_before_keeps_the_youngest() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Kept {
+        store: open_at(dir.path(), SIZE, SEGMENT, 32 * MIB),
+        dir: Some(dir),
+    };
+    opened(&store);
+    // Twelve megabytes of heads.
+    let head = [b'a'; 60_000];
+    for url in 0..200 {
+        assert!(put_url(
+            &store,
+            &format!("/{url}"),
+            &head,
+            &pattern(url, 1000)
+        ));
+    }
+    let local = restart(&mut store);
+    let there: Vec<_> = (0..200)
+        .map(|url| get_url(&local, &format!("/{url}"), b'a').is_some())
+        .collect();
+    let first = there.iter().position(|&there| there).unwrap();
+    assert!(there[first..].iter().all(|&there| there), "{there:?}");
+    assert!((80..130).contains(&first), "{first}");
+}
+
+/// A stop has little time: what is queued is not worth waiting for once that is over.
+#[test]
+fn a_stop_is_over_in_time() {
+    let mut store = store();
+    assert!(put_url(&store, "/a", b"a", b"body"));
+    let (go, wait) = mpsc::channel::<()>();
+    let disk = store.disk.as_ref().unwrap();
+    disk.ask(Job::Do(Box::new(move |_, _| _ = wait.recv())));
+    let start = std::time::Instant::now();
+    store.stop(Duration::from_millis(200));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert!(!index_of(store.path()).exists());
+    go.send(()).unwrap();
+    assert!(store.disk.as_ref().unwrap().join(STOP));
+    store.store = open_in(store.path());
+    opened(&store);
 }

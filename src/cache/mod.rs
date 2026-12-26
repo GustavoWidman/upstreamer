@@ -11,6 +11,10 @@ pub(crate) mod store;
 pub(crate) use answer::{fetch, lookup};
 pub(crate) use copy::Filling;
 
+/// For the fuzz target.
+#[cfg(feature = "internals")]
+pub use store::disk::saved::harness as index_harness;
+
 use crate::plan::{Plan, StoreSpec};
 use policy::Freshness;
 use std::sync::Arc;

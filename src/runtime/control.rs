@@ -63,6 +63,10 @@ use tokio::signal::unix::{SignalKind, signal};
 const TICKET_ROTATION: Duration = Duration::from_secs(12 * 3600);
 const TICKET_LIFETIME_SECS: u32 = TICKET_ROTATION.as_secs() as u32;
 
+/// How long a stop waits for a response cache on disk, after the drain. systemd gives a stop five
+/// seconds beyond that (`TimeoutStopSec` in the NixOS module).
+const SAVE: Duration = Duration::from_secs(3);
+
 /// Produces the plan for a generation number: read, parse and compile the config.
 pub(crate) type LoadPlan<'a> =
     dyn FnMut(u64) -> Result<(Plan, Vec<Diagnostic>), Vec<Diagnostic>> + 'a;
@@ -374,7 +378,12 @@ pub(crate) fn serve(
         drop(reload_socket);
         let grace = current.plan.server.shutdown;
         match handed_over {
-            None => shutdown(workers, grace, notifier),
+            None => {
+                shutdown(workers, grace, notifier);
+                if let Some(cache) = &current.cache {
+                    cache.store.stop(SAVE);
+                }
+            }
             Some((pid, released, tunnels)) => {
                 // Discovery and certificate orders are the successor's from here on.
                 drop(live);

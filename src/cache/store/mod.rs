@@ -39,7 +39,7 @@
 //! responses in flight, an eighth of the budget at most; and each core's pages, which for a store
 //! on disk have up to 8 MiB of small bodies.
 
-mod disk;
+pub(super) mod disk;
 mod evict;
 mod file;
 mod fill;
@@ -284,17 +284,22 @@ impl<M: Meta> Store<M> {
     pub fn clear(&self) {
         // Retired first: a fill that ends meanwhile stores nothing in a shard already emptied.
         let segments = self.segments.retire_all();
+        self.take_slots(|slots| self.forget(slots));
+        drop(segments);
+        self.segments.pool.wake();
+        self.evicted.send_modify(|_| {});
+    }
+
+    /// Takes every object and every fill out of the index. `each` gets the objects of a shard.
+    fn take_slots(&self, mut each: impl FnMut(&mut dyn Iterator<Item = Slot<M>>)) {
         for shard in &self.shards {
             let mut index = shard.lock();
             index.fills.clear();
             let slots = std::mem::take(&mut index.slots);
             shard.bump();
             drop(index);
-            self.forget(slots.into_values().flatten());
+            each(&mut slots.into_values().flatten());
         }
-        drop(segments);
-        self.segments.pool.wake();
-        self.evicted.send_modify(|_| {});
     }
 
     pub fn stats(&self) -> Stats {
