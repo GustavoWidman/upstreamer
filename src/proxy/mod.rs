@@ -850,8 +850,16 @@ fn wants_upgrade(ex: &Exchange) -> bool {
         && ex.conn.proto == Proto::H1
         && ex.req.version == Version::Http11
         && fields.get(Known::Upgrade).is_some_and(|v| !v.is_empty())
-        && !fields.has_token(Known::Upgrade, b"h2c")
+        && !fields.values_known(Known::Upgrade).any(names_h2c)
         && fields.has_token(Known::Connection, b"upgrade")
+}
+
+/// Whether an Upgrade field lists h2c, one of its drafts (`h2c-14`) or a version of it (`h2c/2`).
+fn names_h2c(upgrade: &[u8]) -> bool {
+    upgrade
+        .split(|&b| b == b',')
+        .filter_map(|protocol| protocol.trim_ascii_start().first_chunk::<3>())
+        .any(|start| start.eq_ignore_ascii_case(b"h2c"))
 }
 
 /// Framing of the request body as sent upstream: an h1 body keeps the client's framing (a

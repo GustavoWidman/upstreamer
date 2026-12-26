@@ -523,14 +523,20 @@ fn an_upgrade_in_an_http10_request_is_ignored() {
 #[test]
 fn an_upgrade_to_h2c_is_not_forwarded() {
     let origin = Origin::answering(|request| match request.header("upgrade") {
-        Some(protocol) if protocol.eq_ignore_ascii_case("h2c") => {
+        Some(protocol) if protocol.to_ascii_lowercase().contains("h2c") => {
             b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"
                 .to_vec()
         }
         _ => ok(&request.head),
     });
     let proxy = Proxy::start(site(json!([{ "proxy": origin.url() }])));
-    for upgrade in ["h2c", "websocket, h2c"] {
+    for upgrade in [
+        "h2c",
+        "websocket, h2c",
+        "h2c/2",
+        "H2C-14",
+        "websocket,h2c-17",
+    ] {
         let mut client = proxy.client();
         let response = client.roundtrip(&format!(
             "GET / HTTP/1.1\r\nHost: test\r\nConnection: Upgrade\r\nUpgrade: {upgrade}\r\n\
