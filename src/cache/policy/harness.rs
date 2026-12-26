@@ -103,6 +103,7 @@ fn check_class(request: &RequestHead, has_body: bool) -> Asked {
     let any = Asked {
         store: true,
         authorization: false,
+        cookie: false,
     };
     let Class::Handled(asked) = class else {
         return any;
@@ -112,6 +113,7 @@ fn check_class(request: &RequestHead, has_body: bool) -> Asked {
         assert!(request.method == Method::Get, "only a GET is stored");
         assert!(!lists(&request.fields, b"no-store"));
     }
+    assert_eq!(asked.cookie, request.fields.get(Known::Cookie).is_some());
     asked
 }
 
@@ -148,6 +150,19 @@ fn check_storable(
         return;
     };
     assert!(asked.store && (fresh.authorized || !asked.authorization));
+    let none = Defaults {
+        ttl: None,
+        ..*defaults
+    };
+    if let Storable::No { .. } = storable(asked, head, &none, arrival) {
+        // Stored by the config's lifetime alone.
+        assert!(!asked.cookie, "stored for a request with a cookie");
+        let cookie = Asked {
+            cookie: true,
+            ..asked
+        };
+        assert!(!fresh.shared_with(cookie), "answers one with a cookie");
+    }
     let ages = [now, later].map(|now| fresh.age(now));
     assert!(fresh.initial_age <= ages[0], "younger than it came");
     assert!(ages[0] <= ages[1] && ages[1] <= FOREVER, "{ages:?}");

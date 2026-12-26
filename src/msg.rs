@@ -733,11 +733,18 @@ impl Fields {
         self.append(name, value);
     }
 
-    /// Notes that the field added last has its value from the config.
+    /// Notes that the field added last has its value from the config. Other fields of its name
+    /// are not marked: whoever adds several calls this after each.
     pub fn mark_told(&mut self) {
         if let Some(field) = self.table.last_mut() {
             field.told = true;
         }
+    }
+
+    /// Whether a field with this tag is as the client sent it.
+    pub fn has_own(&self, tag: Known) -> bool {
+        let own = |f: &Field| f.live && f.tag == tag && !f.told;
+        self.tags & bit(tag) != 0 && self.table.iter().any(own)
     }
 
     /// Appends to `out` the live fields whose value the config gave: how many there are, then

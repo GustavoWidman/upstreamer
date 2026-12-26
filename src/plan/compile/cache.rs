@@ -4,7 +4,7 @@ use super::{Compiler, Ctx, Where, fmt_duration};
 use crate::cache::{policy, store::Store};
 use crate::config::cache::{CacheSettings, CacheSpec, StoreSettings, Ttl};
 use crate::config::{Dur, Members, ProxySpec, Size};
-use crate::msg::HeaderName;
+use crate::msg::{HeaderName, Known};
 use crate::plan::template::{Placeholder, Scope};
 use crate::plan::{
     Action, Block, CLIENT_FIELDS, CachePlan, CachedProxy, HeaderOp, ProxyPlan, StoreSpec, Template,
@@ -115,6 +115,7 @@ impl Compiler<'_> {
         }
         let (keyed, mut written) = varying(&proxy);
         written.extend(self.site.written.iter().cloned());
+        let cookies = proxy.headers.iter().all(|op| op.name.tag != Known::Cookie);
         let cache = CachePlan {
             step: identity(full, &proxy, by),
             ttl,
@@ -124,6 +125,7 @@ impl Compiler<'_> {
             keyed,
             told: self.site.told,
             written: written.into(),
+            cookies,
             max_object,
             status_header: *status_header,
         };

@@ -37,6 +37,10 @@ pub(crate) enum Ended {
     Again,
     /// Ask the origin and store nothing: the response cannot be stored, or not in time.
     Alone,
+    /// The response was for the leader only. Look up and ask again, unless the next one would be
+    /// for its leader only for the same reason: whoever may find so goes alone, or such
+    /// requests would be answered one after the other.
+    Declined,
     /// The origin failed just now. Whoever has something else to answer with need not ask.
     Failed,
 }
@@ -310,12 +314,17 @@ impl<M: Copy + Send + Sync + 'static> FillGuard<M> {
     }
 
     /// The response cannot be stored, whoever asks: for the next two minutes requests for the
-    /// key do not wait for each other. A fill whose response only this request may not share is
-    /// dropped instead.
+    /// key do not wait for each other. See [`FillGuard::decline`] for a response that only this
+    /// request cannot share.
     pub fn refuse(mut self) {
         self.ended = Ended::Alone;
         let mut index = self.store.shard(self.uri).lock();
         index.mark(self.uri, &self.key);
+    }
+
+    /// The response cannot be stored for this request, and may be for another.
+    pub fn decline(mut self) {
+        self.ended = Ended::Declined;
     }
 
     /// The origin failed, which says nothing about its next response: the next request for the

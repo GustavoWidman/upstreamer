@@ -73,13 +73,14 @@ pub(crate) fn lookup(
     body: &RequestBody<'_>,
     resp: &mut Response,
 ) -> Option<Missed> {
-    let asked = match policy::classify(&ex.req, !body.replayable()) {
+    let mut asked = match policy::classify(&ex.req, !body.replayable()) {
         Class::NotHandled(why) => return Some(Missed::NotHandled(why)),
         Class::Handled(asked) => asked,
     };
     let Some(step) = Step::new(core, snap, plan) else {
         return Some(Missed::NotHandled(Forwarded::Bypass));
     };
+    asked.cookie &= step.rules.cookies;
     let query = step.query(ex, asked);
     let found = step.find(ex, query);
     let now = core.clock.unix.get();
@@ -382,12 +383,13 @@ impl<'a> Step<'a> {
                     asking.collapsed = Some(true);
                     match ended {
                         Ended::Again => {}
+                        Ended::Declined if !query.asked.cookie => {}
                         Ended::Failed
                             if self.stand_in(ex, resp, asking, found.as_deref(), None) =>
                         {
                             return Ok(());
                         }
-                        Ended::Failed | Ended::Alone => {
+                        Ended::Failed | Ended::Declined | Ended::Alone => {
                             asking.collapsed = Some(false);
                             break;
                         }
@@ -523,8 +525,9 @@ impl<'a> Step<'a> {
             }
             Err(for_everyone) => {
                 self.cache.shared.store.remove(object);
-                if for_everyone {
-                    guard.refuse();
+                match for_everyone {
+                    true => guard.refuse(),
+                    false => guard.decline(),
                 }
             }
         }
@@ -582,8 +585,9 @@ impl<'a> Step<'a> {
                 if let Some(stale) = stale.filter(|_| resp.head.status.code() < 500) {
                     self.cache.shared.store.remove(stale);
                 }
-                if for_everyone {
-                    guard.refuse();
+                match for_everyone {
+                    true => guard.refuse(),
+                    false => guard.decline(),
                 }
             }
         }
@@ -849,10 +853,10 @@ impl Asking {
 }
 
 /// Whether a stored response answers the request: the fields its Vary names have the same
-/// values, and it may be shared with a request that has Authorization.
+/// values, and it may be shared with this client.
 fn answers(ex: &Exchange, asked: Asked) -> impl Fn(&[u8], &Freshness) -> bool {
     let fields = &ex.req.fields;
-    move |head, meta| (!asked.authorization || meta.authorized) && record::answers(head, fields)
+    move |head, meta| meta.shared_with(asked) && record::answers(head, fields)
 }
 
 /// Whether a response on its way will answer the request without another word to the origin.

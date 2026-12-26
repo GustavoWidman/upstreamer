@@ -377,6 +377,8 @@ pub(crate) struct CachePlan {
     /// The fields that the step, or a `requestHeaders` step before it, writes with the client's
     /// address in them. A response chosen by one of these is not stored.
     pub written: Box<[HeaderName]>,
+    /// The client's cookies reach the origin: no op of [`ProxyPlan::headers`] names Cookie.
+    pub cookies: bool,
     /// The largest body stored.
     pub max_object: usize,
     /// Add `Cache-Status`.

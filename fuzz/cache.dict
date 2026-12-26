@@ -26,6 +26,7 @@
 "ETag: W/\"a\""
 "Last-Modified: Sun, 31 Dec 2023 00:00:00 GMT"
 "Set-Cookie: a=1"
+"Cookie: a=b"
 "Vary: Accept-Encoding"
 "Vary: accept, x-a"
 "Vary: *"

@@ -8,10 +8,15 @@ const DATE_LINE: &str = "Date: Sun, 06 Nov 1994 08:49:37 GMT";
 const GET: Asked = Asked {
     store: true,
     authorization: false,
+    cookie: false,
 };
 const WITH_AUTHORIZATION: Asked = Asked {
-    store: true,
     authorization: true,
+    ..GET
+};
+const WITH_COOKIE: Asked = Asked {
+    cookie: true,
+    ..GET
 };
 const NO_DEFAULTS: Defaults = Defaults {
     ttl: None,
@@ -84,8 +89,10 @@ fn requests_by_what_the_cache_does_with_them() {
         Class::Handled(Asked {
             store,
             authorization,
+            cookie: false,
         })
     };
+    let with_cookie = Class::Handled(WITH_COOKIE);
     let bypass = Class::NotHandled(Forwarded::Bypass);
     let method = Class::NotHandled(Forwarded::Method);
     let rows: &[(&str, &str, &[&str], Class)] = &[
@@ -101,6 +108,7 @@ fn requests_by_what_the_cache_does_with_them() {
             &[],
             handled(false, false),
         ),
+        ("a client's cookie", "GET", &["Cookie: a=b"], with_cookie),
         ("9111 4 POST is written through", "POST", &[], method),
         ("9111 3 OPTIONS is not understood", "OPTIONS", &[], method),
         ("9110 9.1 methods are case-sensitive", "get", &[], method),
@@ -638,6 +646,42 @@ fn responses_to_requests_with_authorization() {
             false => assert_eq!(answer, NOT_FOR_THIS_REQUEST, "{rule}"),
         }
     }
+}
+
+/// The config's lifetime is for responses that are the same for everyone, which nothing says of
+/// one to a request with a cookie.
+#[test]
+fn responses_to_requests_with_a_cookie() {
+    let rows: &[(&str, &[&str], bool)] = &[
+        ("nothing stated", &["ETag: \"a\""], false),
+        ("nothing on reuse", &["Cache-Control: public"], false),
+        ("max-age", &["Cache-Control: max-age=5"], true),
+        ("s-maxage", &["Cache-Control: s-maxage=5"], true),
+        ("X-Accel-Expires", &["X-Accel-Expires: 5"], true),
+        (
+            "Expires",
+            &[DATE_LINE, "Expires: Sun, 06 Nov 1994 09:49:37 GMT"],
+            true,
+        ),
+        (
+            "no-cache",
+            &["Cache-Control: no-cache", "ETag: \"a\""],
+            true,
+        ),
+    ];
+    for (rule, lines, allowed) in rows {
+        let head = head(200, lines);
+        let fresh = freshness(storable(GET, &head, &DEFAULTS, AT_ONCE));
+        assert_eq!(fresh.shared_with(WITH_COOKIE), *allowed, "{rule}");
+        let answer = storable(WITH_COOKIE, &head, &DEFAULTS, AT_ONCE);
+        match allowed {
+            true => assert_eq!(freshness(answer), fresh, "{rule}"),
+            false => assert_eq!(answer, NOT_FOR_THIS_REQUEST, "{rule}"),
+        }
+    }
+    // Without `ttl`, nobody would have got one that can be stored.
+    let head = head(200, &["ETag: \"a\""]);
+    assert_eq!(storable(WITH_COOKIE, &head, &NO_DEFAULTS, AT_ONCE), NEVER);
 }
 
 #[test]
@@ -1409,6 +1453,7 @@ mod any_input {
             "X-A: 1",
             "X-A:",
             "Authorization: x",
+            "Cookie: a=b",
             "Range: bytes=0-1",
         ])
         .prop_map(str::to_owned);
