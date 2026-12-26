@@ -4,6 +4,7 @@
 
 #![allow(dead_code)]
 
+pub mod auth;
 pub mod clients;
 
 use serde_json::{Value, json};
@@ -68,6 +69,14 @@ impl Proxy {
     pub fn start_in(sites: Value, top: Value, env: &[(&str, &std::path::Path)]) -> Proxy {
         let binary = env!("CARGO_BIN_EXE_upstreamer").as_ref();
         Proxy::start_program_in(&[], binary, sites, top, env)
+    }
+
+    /// Like [`Proxy::start_with`], with debug messages on and all messages written to `log`.
+    pub fn start_debug(sites: Value, top: Value, log: &std::path::Path) -> Proxy {
+        let to = format!("exec \"$0\" \"$@\" 2>'{}'", log.display());
+        let binary = env!("CARGO_BIN_EXE_upstreamer").as_ref();
+        let env = [("UPSTREAMER_DEBUG", "1".as_ref())];
+        Proxy::start_program_in(&["sh", "-c", &to], binary, sites, top, &env)
     }
 
     /// `under` is a program that runs it, with its arguments.
