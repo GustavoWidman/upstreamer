@@ -149,6 +149,12 @@ jobs:
             builds: vm
             kvm: true
             checks: vm-heimdall
+          - name: vm forward-auth
+            runner: ubuntu-24.04
+            system: x86_64-linux
+            builds: vm
+            kvm: true
+            checks: vm-forward-auth
           - name: vm upgrade
             runner: ubuntu-24.04
             system: x86_64-linux
