@@ -12,10 +12,11 @@
 //!
 //! Every feature is a property of a proxy step or a step of its own: `proxy.to` takes a list
 //! of origins or a discovery source, with `balance`, `retries`, `failStatuses` and `health`
-//! beside it; `limit` answers 429 when its bucket is empty; `metrics` answers with the
-//! Prometheus exposition. A feature no step names is absent from the plan.
+//! beside it; `proxy.cache` answers from stored responses; `limit` answers 429 when its bucket
+//! is empty; `metrics` answers with the Prometheus exposition. A feature no step names is absent from the plan.
 
 pub(crate) mod acme;
+pub(crate) mod cache;
 pub(crate) mod toml;
 pub(crate) mod trust;
 
@@ -49,6 +50,9 @@ pub(crate) struct Config {
     /// Settings shared by every site whose certificate comes from in-process ACME.
     #[serde(default)]
     pub acme: Option<acme::AcmeSettings>,
+    /// The store of the steps with `proxy.cache`.
+    #[serde(default)]
+    pub cache: Option<cache::StoreSettings>,
     pub sites: Vec<Site>,
 }
 
@@ -642,7 +646,8 @@ impl<'de> Deserialize<'de> for ProxySpec {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(
                     "an upstream URL or { to, balance?, retries?, failStatuses?, health?, \
-                     tlsSkipVerify?, earlyHints?, clientAddressHeaders?, headers?, timeouts? }",
+                     tlsSkipVerify?, earlyHints?, clientAddressHeaders?, headers?, timeouts?, \
+                     cache? }",
                 )
             }
             fn visit_str<E: de::Error>(self, s: &str) -> Result<ProxySpec, E> {
@@ -697,6 +702,9 @@ pub(crate) struct ProxyFull {
     pub headers: BTreeMap<String, Option<String>>,
     #[serde(default)]
     pub timeouts: ProxyTimeouts,
+    /// Store responses and answer later requests with them. Default off.
+    #[serde(default)]
+    pub cache: Option<cache::CacheSpec>,
 }
 
 /// `"http://a:1"`, `["http://a:1", { url = "http://b:1", weight = 2 }]`, or
@@ -713,6 +721,14 @@ pub(crate) enum Members {
 pub(crate) enum Member {
     Url(String),
     Weighted { url: String, weight: u16 },
+}
+
+impl Member {
+    pub fn url(&self) -> &str {
+        match self {
+            Member::Url(url) | Member::Weighted { url, .. } => url,
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for Members {

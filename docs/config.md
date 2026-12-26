@@ -15,6 +15,7 @@ column.
 - [Templates](#templates)
 - [Actions](#actions)
 - [Proxying, balancing and health](#proxying-balancing-and-health)
+- [Response cache](#response-cache)
 - [Rate limits](#rate-limits)
 - [Request body limits](#request-body-limits)
 - [Metrics](#metrics)
@@ -81,6 +82,7 @@ the direct path.
 | `timeouts` | see below | server-side timeouts |
 | `limits` | see below | request size limits |
 | `trustedProxies` | none | peers that may report the client's address, see [Trusted proxies](#trusted-proxies) |
+| `cache` | see below | the store of the steps with `proxy.cache`, see [Response cache](#response-cache) |
 | `acme` | none | settings shared by sites that get their certificate from in-process ACME, see [Certificates](#certificates) |
 | `sites` | required | the list of sites |
 
@@ -318,6 +320,7 @@ object:
 | `clientAddressHeaders` | `true` | set `X-Real-IP` and replace the other client address fields a request carries, see below |
 | `headers` | see below | request header edits for the origin |
 | `timeouts` | see below | `dial`, `responseHeader`, `idle`, `tunnelIdle` |
+| `cache` | `false` | store responses and answer later requests with them, see [Response cache](#response-cache) |
 
 The client's `Host` passes through. The proxy sets `X-Forwarded-For` (`{remote_host}`; behind
 [trusted proxies](#trusted-proxies), the chain the trusted peer sent, then the peer),
@@ -449,6 +452,30 @@ it into an outage. An origin that fails its probes stays out.
 Detection is per worker: an origin is ejected after `maxFails` failures counted on one worker,
 which with traffic spread over several workers can take more failures in all, and a success
 writes no shared memory.
+
+## Response cache
+
+```toml
+[cache]                   # optional: these are the defaults
+size = "256MiB"
+maxObject = "16MiB"
+```
+
+| key of `cache` | default | meaning |
+|---|---|---|
+| `size` | `256MiB` | memory for stored responses, a [size](#value-formats) of at least 8 MiB |
+| `maxObject` | a 16th of `size` | the largest response body stored, at most an eighth of `size` |
+
+`cache` on a `proxy` step is `true`, `false`, or an object:
+
+| key of `proxy.cache` | default | meaning |
+|---|---|---|
+| `ttl` | none | how long a response is fresh whose origin says nothing about it: a duration for 200, 301 and 302, or a map from status to duration, `{ "200" = "10m", "404" = "5s" }` |
+| `staleWhileRevalidate` | none | how long after that a response is still served while one request asks the origin again |
+| `staleIfError` | none | how long after that a response stands in for an origin that fails |
+| `by` | `[]` | templates whose values the response depends on, beside the request the origin gets |
+| `maxObject` | `cache.maxObject` | the largest response body this step stores |
+| `statusHeader` | `false` | add `Cache-Status` (RFC 9211) to the responses |
 
 ## Rate limits
 
