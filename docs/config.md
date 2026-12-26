@@ -816,6 +816,12 @@ config has the first reading, with a slash for `%2F` and without what follows `;
 `{path}`, `files`, `rewrite`, `tryFiles` and `stripPrefix`. A static file with one of those
 characters in its name cannot be reached there.
 
+**Only `path` and `pathRegex` guard a path.** A `value` or a `file` that reads it compares one
+spelling: `{uri}` has the client's own, where `/%61dmin` is not `/admin`, and `{path}` the first
+reading only. So has a `{re.N}` of a `pathRegex`, and a variable or a field that was set from one of
+them. A `pathRegex` tells `/Admin` from `/admin`, which `path` does not: for an origin that does not
+either, begin it with `(?i)`.
+
 Some origins take the path from a field and not from the request itself. `X-Original-URL` and
 `X-Rewrite-URL` of a client, in any spelling, are dropped on such a site before the first step; a
 `requestHeaders` can write them. No other field is: an origin behind a check on paths or methods
