@@ -1,7 +1,7 @@
 # Proxy conformance
 
 What RFC 9110, RFC 9112, RFC 9113, RFC 9114, RFC 6455 and RFC 7239 require of upstreamer as a
-reverse proxy, and where each requirement is held.
+reverse proxy, RFC 7617 of its `basicAuth` step, and where each requirement is held.
 
 In RFC 9110's terms upstreamer is a gateway (§3.7): "an intermediary that acts as an origin
 server for the outbound connection but translates received requests and forwards them inbound
@@ -50,7 +50,7 @@ socket.
 |---|---|---|---|
 | RFC 9110 §5.1: "A proxy MUST forward unrecognized header fields unless the field name is listed in the Connection header field" | MUST | covered | `conformance_proxy::end_to_end_request_fields_pass_in_order`, `conformance_proxy::fields_for_one_hop_do_not_reach_the_client` |
 | RFC 9110 §5.3: "a proxy MUST NOT change the order of these field line values when forwarding a message" | MUST | covered | Requests: `conformance_proxy::end_to_end_request_fields_pass_in_order`. Responses (Set-Cookie): `conformance_proxy::fields_for_one_hop_do_not_reach_the_client`, `conformance_proxy::fields_for_one_hop_do_not_reach_http2_and_http3_clients` |
-| RFC 9110 §11.6.2: "A proxy forwarding a request MUST NOT modify any Authorization header fields" | MUST | covered | `conformance_proxy::end_to_end_request_fields_pass_in_order` |
+| RFC 9110 §11.6.2: "A proxy forwarding a request MUST NOT modify any Authorization header fields" | MUST | covered | `conformance_proxy::end_to_end_request_fields_pass_in_order`. A `basicAuth` step consumes the field, as the origin server that it is to the client ([Basic authentication](#basic-authentication)), and a `forwardAuth` step that copies it replaces it. |
 | RFC 9110 §11.6.1: "A proxy forwarding a response MUST NOT modify any WWW-Authenticate header fields" | MUST | covered | `conformance_proxy::fields_for_one_hop_do_not_reach_the_client` |
 | RFC 9110 §10.2.1: "A proxy MUST NOT modify the Allow header field" | MUST | covered | `conformance_proxy::fields_for_one_hop_do_not_reach_the_client`. Only the file server's own 405 gets an Allow from upstreamer. |
 | RFC 9110 §7.7: "A proxy MUST NOT transform the content ... of a response message that contains a no-transform cache directive" | MUST | covered | `conformance_proxy::a_response_marked_no_transform_is_not_compressed` |
@@ -188,6 +188,23 @@ socket.
 | A step's `headers` edit wins over the client address fields, and `clientAddressHeaders = false` passes them as the client sent them | — | covered | `conformance_proxy::a_steps_headers_override_the_client_address_fields`, `conformance_proxy::client_address_headers_off_passes_the_clients_fields_unchanged` |
 | RFC 7239 §4: Forwarded; "A proxy MAY remove all "Forwarded" header fields from a request" | MAY | covered | A proxy step removes Forwarded: `conformance_proxy::forged_client_address_fields_reach_the_origin_as_the_clients_address`. Rewriting it would repeat what X-Forwarded-For, -Proto and -Host carry, and upstreamer does not read it from a trusted peer (`docs/trusted-proxies.md`). With `clientAddressHeaders = false` a client's passes unchanged. |
 | RFC 7239 §5.2, §8.3: `for` and `by` "SHOULD contain an obfuscated identifier" by default | SHOULD | not applicable | No Forwarded is generated. |
+
+## Basic authentication
+
+A site with a `basicAuth` step is the server that authenticates (RFC 9110 §11, RFC 7617).
+
+| Requirement | Level | Status | Evidence |
+|---|---|---|---|
+| RFC 9110 §11.6.1: "A server generating a 401 (Unauthorized) response MUST send a WWW-Authenticate header field containing at least one challenge" | MUST | covered | Also when an error route answers with 401: `e2e_basic_auth::whoever_is_no_user_gets_a_401_and_the_origin_nothing`, `e2e_basic_auth::a_refusal_goes_through_the_error_routes_without_the_password` |
+| RFC 7617 §2: "The authentication parameter 'realm' is REQUIRED" | MUST | covered | Always sent, as a quoted string: `plan::compile::auth::basic::tests::a_step_has_what_it_says` |
+| RFC 7617 §2.1: `charset`, whose "only allowed value is "UTF-8"" | MAY | covered | Always sent: `e2e_basic_auth::whoever_is_no_user_gets_a_401_and_the_origin_nothing` |
+| RFC 7617 §2: the scheme is matched case-insensitively | MUST | covered | `auth::basic::tests::one_field_with_a_name_and_a_password_is_taken` |
+| RFC 7617 §2: "the first colon in a user-pass string separates user-id and password from one another; text after the first colon is part of the password" | MUST | covered | `auth::basic::tests::one_field_with_a_name_and_a_password_is_taken`. A name with a colon in the config is an error. |
+| RFC 7617 §2: "The user-id and password MUST NOT contain any control characters" | MUST | covered | Such a login is a 401 without a hash: `auth::basic::tests::one_field_with_a_name_and_a_password_is_taken` |
+| RFC 7617 §2.1: "For the user-id, recipients MUST support all characters defined in the "UsernameCasePreserved" profile", and for the password those of "OpaqueString" | MUST | deviation | Any UTF-8 is taken and compared byte by byte, without normalization: a hash was made of bytes, and a name that is written in another form is another name. A name in the config may not start with `$` or have two of them, so that a hash in the wrong place is not taken for one and shown in an error, and may have no character that nobody sees (`Default_Ignorable_Code_Point`, white space other than the space): `plan::compile::auth::basic::tests::invalid_steps_fail_without_showing_a_value`. |
+| RFC 9110 §11.6.2, §5.3: one `Authorization` field, which is not a list | MUST | covered | A request with two gets 401: `e2e_basic_auth::whoever_is_no_user_gets_a_401_and_the_origin_nothing` |
+| RFC 7617 §4: "servers ought to avoid storing user passwords in plaintext or as unsalted digests" | | covered | Only bcrypt and argon2id hashes are taken: `auth::password::tests::what_is_no_hash_is_refused_without_a_word_of_it` |
+| RFC 7617 §4: Basic "SHOULD NOT be used (without enhancements such as HTTPS [RFC2818]) to protect sensitive or valuable information" | SHOULD | deviation | A site without TLS may have the step, as TLS may end in front of upstreamer. config.md says what a password without TLS is worth. |
 
 ## Proxy rules that do not apply to a gateway
 
