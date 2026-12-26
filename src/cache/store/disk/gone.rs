@@ -12,6 +12,7 @@
 
 use super::super::file::open_own;
 use super::saved::Token;
+use crate::log::warning;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -112,7 +113,9 @@ impl Listener {
                 // Another process that listens has heard its end.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 // Another user's has nothing to say about what this one asked the origin for.
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    warning!("{} is not listened to: {e}", path.display());
+                }
                 file => all.push(Listener {
                     file: file?,
                     path,

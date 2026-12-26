@@ -53,7 +53,7 @@ impl<M: Meta> Thread<M> {
             self.sealed.clear();
         }
         self.listen(&store);
-        let swept = self.insist("cannot be emptied", Self::sweep);
+        let swept = self.insist("cannot be read", Self::sweep);
         if swept.is_none() {
             return false;
         }
@@ -93,12 +93,15 @@ impl<M: Meta> Thread<M> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Ok(Err(io::Error::other("there is no index")));
             }
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                // It is not loaded the next time either, if it cannot be deleted.
-                let _ = std::fs::remove_file(path);
+            Err(e) => {
+                let deleted = std::fs::remove_file(path).and_then(|()| self.sync_directory());
+                // One that is not this user's is not loaded the next time either.
+                if e.kind() != io::ErrorKind::PermissionDenied {
+                    deleted?;
+                }
                 return Ok(Err(e));
             }
-            file => file?,
+            Ok(file) => file,
         };
         std::fs::remove_file(path)?;
         self.sync_directory()?;
@@ -257,7 +260,8 @@ impl<M: Meta> Thread<M> {
         }
     }
 
-    /// Deletes what other stores left here.
+    /// Deletes what other stores left here. What cannot be deleted stays, and is in nobody's way:
+    /// a new file has a random name, and is not made if there is one of that name.
     fn sweep(&self) -> io::Result<()> {
         let ids = self
             .sealed
@@ -275,7 +279,10 @@ impl<M: Meta> Thread<M> {
             }
             match std::fs::remove_file(self.files.dir.join(name)) {
                 // The store before this one closes its last files meanwhile.
-                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    self.files
+                        .report("a file that was left cannot be deleted", &e);
+                }
                 _ => {}
             }
         }
