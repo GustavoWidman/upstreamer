@@ -5,7 +5,7 @@ mod support;
 
 use serde_json::{Value, json};
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use support::clients::{H2, H3, h1_tls_get, reserve_udp};
@@ -2451,6 +2451,37 @@ fn a_response_under_way_survives_the_store_it_was_meant_for() {
         assert_eq!(leader.get("/").status, 200);
         assert_eq!(origin.asked(), asked);
     }
+}
+
+#[test]
+fn what_a_request_changes_is_dropped_from_a_store_made_meanwhile() {
+    let gate = Gate::default();
+    let origin = Noting::answering({
+        let (gate, posted) = (gate.clone(), AtomicBool::new(false));
+        move |request| {
+            if request.line().starts_with("POST") {
+                gate.pass();
+                posted.store(true, SeqCst);
+            }
+            let page = match posted.load(SeqCst) {
+                true => "new",
+                false => "old",
+            };
+            ok("Cache-Control: max-age=600", page)
+        }
+    });
+    let proxy = origin.cached(json!(true));
+    std::thread::scope(|scope| {
+        let post = scope.spawn(|| ask(&proxy, "POST", "/", "Content-Length: 0"));
+        eventually("the origin has the POST", || origin.count() == 1);
+        let top = json!({ "cache": { "size": "32MiB" } });
+        proxy.rewrite_with(site(origin.routes(json!(true))), top);
+        proxy.reload();
+        assert_eq!(get(&proxy, "/", "").text(), "old");
+        gate.open();
+        assert_eq!(post.join().unwrap().status, 200);
+    });
+    assert_eq!(get(&proxy, "/", "").text(), "new");
 }
 
 #[test]

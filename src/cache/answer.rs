@@ -140,11 +140,13 @@ pub(crate) async fn fetch(
             }
             let asked = origin.ask(ex, body, interim, resp).await;
             let answered = asked.is_ok().then_some(resp.head.status);
-            if let Some(cache) = &snap.cache
-                && invalidates(ex, answered)
-            {
-                let uri = uri(&cache.shared, &plan.proxy, ex);
-                cache.shared.store.invalidate(uri);
+            if invalidates(ex, answered) {
+                // A reload may have made another store since the request began.
+                let current = core.snapshot();
+                for cache in [&snap.cache, &current.cache].into_iter().flatten() {
+                    let uri = uri(&cache.shared, &plan.proxy, ex);
+                    cache.shared.store.invalidate(uri);
+                }
             }
             asked?;
             if resp.upgrade.is_some() {
