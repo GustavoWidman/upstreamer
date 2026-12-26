@@ -389,6 +389,8 @@
                   - `duration`: seconds, to the microsecond, from the host's choice to the end of
                     the response or tunnel.
                   - `upstream`: the `host:port` of the last `proxy` step that ran, or `null`.
+                  - `cache`: how a `proxy` step with `cache` answered: `"hit"`, `"miss"`,
+                    `"stale"`, `"revalidated"` or `"bypass"`; `null` for any other answer.
 
                   Strings are JSON-escaped; an invalid UTF-8 sequence in a header becomes U+FFFD.
 
@@ -433,6 +435,12 @@
                 - `health`: `passive = { maxFails; cooldown; }` ejects an origin after
                   consecutive failures; `active = { path; interval; timeout; expect;
                   healthyAfter; unhealthyAfter; host; }` probes it.
+                - `cache`: `true`, or `{ ttl; staleWhileRevalidate; staleIfError; by; maxObject;
+                  statusHeader; }`, keeps responses in memory and answers later requests with
+                  them, as the origin's `Cache-Control` allows. `ttl` is for responses without
+                  one, to requests without a cookie: read "Response cache" in `docs/config.md`
+                  before setting it. `settings.cache.size` is the memory for every host
+                  together.
                 - `tlsSkipVerify`, `earlyHints` to pass the origin's 103 Early Hints on to
                   HTTP/2 and HTTP/3 clients, `clientAddressHeaders = false` to pass the
                   client address fields as the client sent them, `headers` for request headers
@@ -811,8 +819,9 @@
           description = ''
             Top-level settings of upstreamer's config file, merged over what the module
             generates: `timeouts` (`header`, `keepAlive`, `shutdown`; durations such
-            as `"300ms"`, `"5s"`, `"2m"`, `"1h"`) and `limits` (`maxHeadBytes`,
-            `maxHeaderFields`, `maxStreams`, `maxBody`). `docs/config.md` in the upstreamer
+            as `"300ms"`, `"5s"`, `"2m"`, `"1h"`), `limits` (`maxHeadBytes`,
+            `maxHeaderFields`, `maxStreams`, `maxBody`) and `cache` (`size`, `maxObject`: the
+            memory for stored responses). `docs/config.md` in the upstreamer
             repository lists every key.
           '';
         };
