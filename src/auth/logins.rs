@@ -25,6 +25,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::net::IpAddr;
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
@@ -36,6 +37,8 @@ const MAX_WAITING_OF_NET: usize = 8;
 const MAX_WAITING: usize = 256;
 /// The logins remembered, by each core and for all of them.
 const MAX_REMEMBERED: usize = 1024;
+/// The time from one line in the log about missing memory to the next.
+const BETWEEN_COMPLAINTS: Duration = Duration::from_secs(60);
 
 /// A user, the stored hash and a password, as one value that nobody can work back from or make
 /// without the key of this process.
@@ -83,7 +86,7 @@ pub(crate) struct Login {
 pub(crate) enum Asked {
     /// It is remembered.
     Right,
-    /// The answer comes from a thread.
+    /// The answer comes from a thread, or none when it had no memory to find out.
     Waits(oneshot::Receiver<bool>),
     /// There is no room in the queue.
     Full,
@@ -99,6 +102,8 @@ struct Queue {
     logins: VecDeque<(Login, Waiting)>,
     /// The logins being hashed, one a thread at most.
     hashing: Vec<(Digest, Waiting)>,
+    /// When the log last had a word about missing memory.
+    complained: Option<Instant>,
 }
 
 impl Queue {
@@ -116,8 +121,8 @@ impl Queue {
     }
 
     /// Notes what came of a login that [`Queue::next`] gave. Returns who waits for the answer.
-    fn done(&mut self, digest: Digest, right: bool) -> Waiting {
-        if right {
+    fn done(&mut self, digest: Digest, right: Option<bool>) -> Waiting {
+        if right == Some(true) {
             self.remembered.add(digest);
         }
         let at = self.hashing.iter().position(|(other, _)| *other == digest);
@@ -186,20 +191,41 @@ impl Logins {
                 continue;
             };
             drop(queue);
-            let right = self.check(&login);
-            let waiting = self.queue().done(login.digest, right);
-            for request in waiting {
-                let _ = request.send(right);
-            }
+            self.answer(&login);
             queue = self.queue();
         }
     }
 
-    fn check(&self, login: &Login) -> bool {
+    /// Hashes the password of a login that [`Queue::next`] gave, and tells whoever waits. They get
+    /// no answer when there is no memory for it.
+    fn answer(&self, login: &Login) {
+        let right = self.check(login);
+        let mut queue = self.queue();
+        let waiting = queue.done(login.digest, right);
+        let complain = right.is_none()
+            && queue
+                .complained
+                .is_none_or(|at| at.elapsed() >= BETWEEN_COMPLAINTS);
+        if complain {
+            queue.complained = Some(Instant::now());
+        }
+        drop(queue);
+        if complain {
+            crate::log::error!("no memory to check a password in; such logins get a 503");
+        }
+        for request in waiting {
+            if let Some(right) = right {
+                let _ = request.send(right);
+            }
+        }
+    }
+
+    /// `None` when there is no memory for it.
+    fn check(&self, login: &Login) -> Option<bool> {
         #[cfg(test)]
         self.hashes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        login.hash.verify(&login.password) && login.known
+        Some(login.hash.verify(&login.password)? && login.known)
     }
 
     fn queue(&self) -> MutexGuard<'_, Queue> {
@@ -297,10 +323,7 @@ mod tests {
         let Some(login) = logins.queue().next() else {
             return false;
         };
-        let right = logins.check(&login);
-        for request in logins.queue().done(login.digest, right) {
-            let _ = request.send(right);
-        }
+        logins.answer(&login);
         true
     }
 
@@ -355,10 +378,7 @@ mod tests {
             // One more comes while a thread hashes.
             let taken = logins.queue().next().unwrap();
             answers.push(waits(logins.ask(login(&logins, 1, "u", password))));
-            assert_eq!(logins.check(&taken), right);
-            for request in logins.queue().done(taken.digest, right) {
-                request.send(right).unwrap();
-            }
+            logins.answer(&taken);
             for mut answer in answers {
                 assert_eq!(answer.try_recv(), Ok(right));
             }
@@ -383,6 +403,29 @@ mod tests {
             assert!(turn(&logins));
             assert_eq!(answer.try_recv(), Ok(false));
             assert_eq!(logins.hashes.load(Relaxed), round);
+        }
+    }
+
+    #[test]
+    fn a_check_without_memory_has_no_answer_and_is_not_remembered() {
+        let logins = idle();
+        // argon2id of `password`.
+        let hash =
+            "$argon2id$v=19$m=256,t=2,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4";
+        let hash = Arc::new(Hash::parse(hash).unwrap());
+        let login = |known| Login {
+            digest: logins.digest(known, &hash, b"u", b"password"),
+            hash: hash.clone(),
+            known,
+            ..login(&logins, 1, "u", "password")
+        };
+        for known in [true, false] {
+            let mut answer = waits(logins.ask(login(known)));
+            crate::auth::password::without_memory(|| assert!(turn(&logins)));
+            assert_eq!(answer.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+            let mut answer = waits(logins.ask(login(known)));
+            assert!(turn(&logins));
+            assert_eq!(answer.try_recv(), Ok(known));
         }
     }
 

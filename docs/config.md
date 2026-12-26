@@ -1132,7 +1132,8 @@ since. Wrong logins are not remembered.
 
 At most 8 logins of one network (`{remote_net}`) and 256 in all wait for a thread. The next one gets a
 503 with `Retry-After: 1`, through the error routes. So a flood of wrong passwords from many
-networks can keep a user from logging in, and does nothing to those who have.
+networks can keep a user from logging in, and does nothing to those who have. A login gets the same 503
+when there is no memory for its argon2id hash, and the log says so, once a minute at most.
 
 The [access log](#accesslog) has the name of a user as `user`, also when the password was wrong, and
 never one that is not a user's, as people type passwords into the wrong field. Passwords, hashes and

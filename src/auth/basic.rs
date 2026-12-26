@@ -49,21 +49,23 @@ pub(super) async fn check(
             known,
             password: Zeroizing::new(password.to_vec()),
         };
-        right = match logins.ask(login) {
-            Asked::Right => true,
+        let answer = match logins.ask(login) {
+            Asked::Right => Some(true),
             Asked::Waits(answer) => tokio::select! {
                 biased;
-                right = answer => right.map_err(|_| Refusal::Failed(Status::SERVICE_UNAVAILABLE))?,
+                right = answer => right.ok(),
                 () = body.client_left() => return Err(Refusal::Gone),
             },
-            Asked::Full => {
-                ex.refused = Some(Refused {
-                    by: RefusedBy::Logins,
-                    retry_after: 1,
-                });
-                return Err(Refusal::Failed(Status::SERVICE_UNAVAILABLE));
-            }
+            Asked::Full => None,
         };
+        let Some(answer) = answer else {
+            ex.refused = Some(Refused {
+                by: RefusedBy::Logins,
+                retry_after: 1,
+            });
+            return Err(Refusal::Failed(Status::SERVICE_UNAVAILABLE));
+        };
+        right = answer;
         if right {
             core.logins.borrow_mut().add(digest);
         }
