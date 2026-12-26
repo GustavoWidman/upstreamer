@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use support::clients::{H2, H3, reserve_udp};
+use support::clients::{H2, H3, h1_tls_get, reserve_udp};
 use support::{
     Client, Origin, PATIENCE, Proxy, Request, Reserved, Response, eventually, payload, site,
 };
@@ -518,6 +518,17 @@ fn a_miss_asks_for_the_whole_response_whatever_the_clients_conditions() {
     assert_eq!((changed.status, changed.body.len()), (200, 100_000));
 }
 
+/// Its 304 for a response that is not stored costs less than the whole response would.
+#[test]
+fn the_origin_answers_conditions_on_what_cannot_be_stored() {
+    let page = Page::new("Cache-Control: private", "Cache-Control: private");
+    let proxy = page.noting.cached(json!(true));
+    assert_eq!(get(&proxy, "/", "").status, 200);
+    let again = get(&proxy, "/", "If-None-Match: \"1\"");
+    assert_eq!(again.status, 304);
+    assert_eq!(page.noting.last().header("if-none-match"), Some("\"1\""));
+}
+
 /// What is not stored may come in part, so the origin gets the client's own request.
 #[test]
 fn heads_and_ranges_that_miss_go_to_the_origin_as_they_came() {
@@ -718,6 +729,28 @@ fn hosts_with_other_ports_are_other_urls() {
         }
     }
     assert_eq!(origin.count(), 4);
+}
+
+/// The origin is told the scheme, and may put it in links.
+#[test]
+fn a_response_over_https_is_not_one_over_http() {
+    let origin = Noting::answering(|request| {
+        let scheme = request.header("x-forwarded-proto").unwrap();
+        ok("Cache-Control: max-age=60", scheme)
+    });
+    let port = reserve_udp();
+    let site =
+        |name: &str| json!({ "name": name, "hosts": [HOST], "routes": origin.routes(json!(true)) });
+    let mut tls = site("tls");
+    tls["listen"] = json!([port.addr]);
+    tls["tls"] =
+        json!({ "cert": "/nonexistent/c", "key": "/nonexistent/k", "redirectHttp": false });
+    let proxy = Proxy::start(json!([site("plain"), tls]));
+    for _ in 0..2 {
+        assert_eq!(get(&proxy, "/", &format!("Host: {HOST}")).text(), "http");
+        assert_eq!(h1_tls_get(port.addr, HOST, "/").unwrap().text(), "https");
+    }
+    assert_eq!(origin.count(), 2);
 }
 
 #[test]
