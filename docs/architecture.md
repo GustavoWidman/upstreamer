@@ -216,7 +216,7 @@ core that finds none ready does not wait: the response goes to its client and is
 `Cache::carry` hands the store of a generation to the next one when the size is the same. The
 control thread shuts a store down when a reload replaces it and when a handover leaves it behind,
 so the memory goes back while the old process drains. A revalidation in the background is a task of
-the core, belongs to no client and ends after 60 seconds.
+the core, belongs to no client and ends after 60 seconds, and a core has at most 64 of them.
 
 ## Queues on Epitaph
 
