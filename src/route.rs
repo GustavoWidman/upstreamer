@@ -253,7 +253,7 @@ fn partly(action: &Action, kind: BlockKind) -> Partly {
             };
         }
         Action::Limit(_) => Partly::Run,
-        Action::Auth(step) if step.copies.is_empty() => Partly::Run,
+        Action::Auth(step) if step.only_checks() => Partly::Run,
         Action::ResponseHeaders(_) | Action::Encode(_) => Partly::Skip,
         Action::Block(block) => {
             let skips = |step: &Step| partly(&step.action, block.kind) == Partly::Skip;
@@ -798,7 +798,7 @@ mod tests {
     use super::*;
     use crate::exchange::{ConnInfo, ErrorInfo, Proto, Scheme};
     use crate::plan::compile::{self, Sources};
-    use crate::plan::{ListenerKey, ListenerKind, OriginAddr};
+    use crate::plan::{Check, ListenerKey, ListenerKind, OriginAddr};
     use proptest::prelude::*;
     use serde::Deserialize;
     use std::collections::BTreeMap;
@@ -1791,8 +1791,12 @@ mod tests {
         let mut outcome = run(plan, site, &mut ex, &mut fx);
         while let Outcome::Auth(step) = outcome {
             asked.push(step.at.to_vec());
-            for copy in &step.copies {
-                ex.req.fields.set(&copy.to, b"alice");
+            match &step.check {
+                Check::Forward(plan) => {
+                    for copy in &plan.copies {
+                        ex.req.fields.set(&copy.to, b"alice");
+                    }
+                }
             }
             outcome = resume(plan, site, &mut ex, &mut fx, &step.at);
         }

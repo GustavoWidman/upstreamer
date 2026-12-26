@@ -40,10 +40,10 @@ use super::cond::{Glob, MethodSet, PathPatterns, Test};
 use super::host::{HostIndex, HostPattern};
 use super::template::{self, Captures, Part, Placeholder, Scope};
 use super::{
-    Action, Block, BlockKind, CLIENT_FIELDS, CertSource, Cond, Diagnostic, ErrorRoutePlan,
-    FileProbe, FilesPlan, Forwarding, HeaderOp, LimitSpec, ListenerKey, ListenerKind, ListenerSpec,
-    LogId, Observe, OriginAddr, Plan, ProxyPlan, RegexId, RouteLabel, RouteSlot, ServerParams,
-    Severity, SiteId, SitePlan, Step, Template, Terminal, VarId,
+    Action, AuthPlan, Block, BlockKind, CLIENT_FIELDS, CertSource, Check, Cond, Diagnostic,
+    ErrorRoutePlan, FileProbe, FilesPlan, Forwarding, HeaderOp, LimitSpec, ListenerKey,
+    ListenerKind, ListenerSpec, LogId, Observe, OriginAddr, Plan, ProxyPlan, RegexId, RouteLabel,
+    RouteSlot, ServerParams, Severity, SiteId, SitePlan, Step, Template, Terminal, VarId,
 };
 use crate::config::{self, Config, Document, Format, OneOrMany};
 use crate::encode::{Encoding, EncodingSet};
@@ -648,9 +648,8 @@ impl<'s> Compiler<'s> {
                 Action::MaxBody(max.0.map(|size| size.0))
             }
             A::ForwardAuth(spec) => {
-                let route = self.route_slot();
-                let step = self.forward_auth(spec, route, ctx, &at.at("forwardAuth"), scope)?;
-                Action::Auth(Box::new(step))
+                let plan = self.forward_auth(spec, ctx, &at.at("forwardAuth"), scope)?;
+                self.auth_step(Check::Forward(plan))
             }
             A::Proxy(spec) => {
                 let proxy = self.proxy(spec, at, scope)?;
@@ -716,6 +715,15 @@ impl<'s> Compiler<'s> {
                 Action::Answer(Terminal::Metrics, self.slot(ctx))
             }
         })
+    }
+
+    /// An auth step, whose place [`Compiler::place`] fills in.
+    fn auth_step(&mut self, check: Check) -> Action {
+        Action::Auth(Box::new(AuthPlan {
+            at: Box::new([]),
+            route: self.route_slot(),
+            check,
+        }))
     }
 
     /// Compiles nested steps. The step being compiled holds the var table in its scope; the
