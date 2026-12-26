@@ -34,9 +34,9 @@ Results go to `--out` (default `$BENCH_OUT`, else `./bench-results`).
 | `nix run .#bench -- full --plan` | The whole benchmark in one command: netcheck, calibration where a ladder is missing, the mix cells, the micro-scenarios on `lan` and idle-tls. `--plan` prints the runs and their time; `--deadline 06:30` starts nothing that could end later. See [The full run](#the-full-run). |
 | `nix run .#bench -- report --label full --markdown docs/benchmarks.md --charts docs/img` | Writes the benchmarks page and the readme's charts from a run's results. |
 
-`--scenarios` takes `all`, `core` (the scenarios without proxy features),
-`features` (the feature scenarios and `h1-hdr`, their keyed reference), `cache`
-(the cache scenarios), or a comma list.
+`--scenarios` takes a comma list of scenarios and of these groups: `all`, `core`
+(the scenarios without proxy features), `features` (the feature scenarios and
+`h1-hdr`, their keyed reference) and `cache` (the cache scenarios).
 
 Useful options: `--reps`, `--warmup` (s, default 3), `--duration` (s, default
 10), `--label`, `--quiet-wait` (s to wait for a quiet host before each run,
