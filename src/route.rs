@@ -189,9 +189,8 @@ fn run_steps<'p>(
 }
 
 /// [`run_steps`] for a path that origins read in several ways, on a site that lets requests
-/// through by it. A step that [`refuses`] runs when any reading matches, every other step only
-/// when all do. Where a refusing step cannot be told from what stands beside it, in a block that
-/// only some readings enter or in a `firstOf` that only some leave here, the request is refused.
+/// through by it. A step whose `when` holds for all readings runs; [`partly`] says what comes of
+/// one whose `when` holds for some.
 #[cold]
 fn run_careful<'p>(
     plan: &'p Plan,
@@ -205,13 +204,14 @@ fn run_careful<'p>(
             ex.captures.clear();
             (step.when.as_ref()).is_none_or(|cond| holds(plan, cond, all, ex, fx))
         };
-        let all = when(true);
-        if !all {
-            if !refuses(&step.action) || !when(false) {
+        if !when(true) {
+            if !when(false) {
                 continue;
             }
-            if kind == BlockKind::First || matches!(step.action, Action::Block(_)) {
-                return Flow::Answer(Outcome::Error(Status::BAD_REQUEST));
+            match partly(&step.action, kind) {
+                Partly::Skip => continue,
+                Partly::Run => {}
+                Partly::Refuse => return Flow::Answer(Outcome::Error(Status::BAD_REQUEST)),
             }
         }
         if let Flow::Answer(outcome) = apply(plan, &step.action, ex, fx) {
@@ -224,13 +224,55 @@ fn run_careful<'p>(
     Flow::Next
 }
 
-/// Whether a step, or one in its block, may keep a request from going on.
-fn refuses(action: &Action) -> bool {
-    match action {
-        Action::Auth(_) | Action::Limit(_) | Action::Answer(Terminal::Error(_), _) => true,
-        Action::Answer(Terminal::Respond { status, .. }, _) => status.is_some_and(Status::is_error),
-        Action::Block(block) => block.steps.iter().any(|step| refuses(&step.action)),
-        _ => false,
+/// What to do with a step that only some readings of the path match.
+#[derive(PartialEq, Eq)]
+enum Partly {
+    /// Going on without it is safe: it lets a request out, or changes only the response.
+    Skip,
+    /// Going on with it is: all it can do is to keep the request from an origin.
+    Run,
+    /// The request is refused, for later steps could take one reading for the other: by what the
+    /// step writes, or by which step of a `firstOf` or a block ran.
+    Refuse,
+}
+
+/// Lists every action, so that a new one has to say what it is.
+fn partly(action: &Action, kind: BlockKind) -> Partly {
+    let partly = match action {
+        // The request goes no further, so no later step of a `firstOf` depends on these.
+        Action::Answer(terminal, _) => {
+            return match terminal {
+                Terminal::Error(_) | Terminal::Respond { .. } | Terminal::Redirect { .. } => {
+                    Partly::Run
+                }
+                Terminal::Proxy(_)
+                | Terminal::Cached(_)
+                | Terminal::Files(_)
+                | Terminal::Metrics
+                | Terminal::AcmeChallenge => Partly::Skip,
+            };
+        }
+        Action::Limit(_) => Partly::Run,
+        Action::Auth(step) if step.copies.is_empty() => Partly::Run,
+        Action::ResponseHeaders(_) | Action::Encode(_) => Partly::Skip,
+        Action::Block(block) => {
+            let skips = |step: &Step| partly(&step.action, block.kind) == Partly::Skip;
+            match block.steps.iter().all(skips) {
+                true => Partly::Skip,
+                false => Partly::Refuse,
+            }
+        }
+        Action::Auth(_)
+        | Action::Set(_)
+        | Action::RequestHeaders(_)
+        | Action::Rewrite(_)
+        | Action::StripPrefix(_)
+        | Action::TryFiles(_)
+        | Action::MaxBody(_) => Partly::Refuse,
+    };
+    match kind {
+        BlockKind::First => Partly::Refuse,
+        BlockKind::Seq => partly,
     }
 }
 
@@ -1563,6 +1605,9 @@ mod tests {
         }
     }
 
+    /// The origin that a request gets to in the end.
+    const PAGE: &str = "http://127.0.0.1:9";
+
     /// Ways to guard `/admin`, and ways to leave only `/public` open.
     fn guards() -> [Vec<serde_json::Value>; 2] {
         use serde_json::json;
@@ -1570,24 +1615,66 @@ mod tests {
         let public = json!({ "path": ["/public", "/public/*"] });
         let auth = wait()["forwardAuth"].clone();
         let (page, open) = (
-            json!({ "respond": {} }),
-            json!({ "when": public, "respond": {} }),
+            json!({ "proxy": PAGE }),
+            json!({ "when": public, "proxy": PAGE }),
         );
         let guarded = vec![
             json!([{ "when": admin, "forwardAuth": auth }, page]),
             json!([{ "when": { "pathRegex": "(?i)^/admin(/|$)" }, "forwardAuth": auth }, page]),
             json!([{ "when": admin, "routes": [wait(), page] }, page]),
-            json!([{ "when": { "none": [admin] }, "respond": {} }, wait(), page]),
+            json!([{ "when": { "none": [admin] }, "proxy": PAGE }, wait(), page]),
             json!([{ "firstOf": [{ "when": admin, "forwardAuth": auth }, page] }]),
             json!([{ "firstOf": [{ "when": admin, "routes": [wait()] }, page] }, page]),
             json!([{ "when": { "none": [{ "none": [admin] }] }, "forwardAuth": auth }, page]),
+            json!([
+                { "when": admin, "set": { "zone": "admin" } },
+                { "when": { "value": "{vars.zone}", "in": ["admin"] }, "forwardAuth": auth },
+                page,
+            ]),
+            json!([
+                { "when": admin, "requestHeaders": { "X-Zone": "admin" } },
+                { "when": { "header": { "X-Zone": "admin" } }, "forwardAuth": auth },
+                page,
+            ]),
+            json!([
+                { "firstOf": [{ "when": admin, "set": { "zone": "admin" } }, { "set": { "zone": "open" } }] },
+                { "when": { "value": "{vars.zone}", "in": ["admin"] }, "forwardAuth": auth },
+                page,
+            ]),
+            json!([
+                { "firstOf": [{ "when": admin, "headers": { "X-A": "b" } }, { "set": { "zone": "open" } }] },
+                { "when": { "none": [{ "value": "{vars.zone}", "in": ["open"] }] }, "forwardAuth": auth },
+                page,
+            ]),
+            json!([
+                { "when": admin, "rewrite": "/inner{path}" },
+                { "when": { "path": "/inner/*" }, "forwardAuth": auth },
+                page,
+            ]),
+            json!([
+                { "when": { "none": [admin] }, "rewrite": "/open{path}" },
+                { "when": { "none": [{ "path": "/open/*" }] }, "forwardAuth": auth },
+                page,
+            ]),
+            json!([
+                { "routes": [
+                    { "when": admin, "routes": [{ "routes": [{ "set": { "zone": "admin" } }] }] },
+                ] },
+                { "when": { "value": "{vars.zone}", "in": ["admin"] }, "forwardAuth": auth },
+                page,
+            ]),
         ];
         let closed = vec![
             json!([open, wait(), page]),
-            json!([{ "when": { "pathRegex": "(?i)^/public(/|$)" }, "respond": {} }, wait(), page]),
+            json!([{ "when": { "pathRegex": "(?i)^/public(/|$)" }, "proxy": PAGE }, wait(), page]),
             json!([{ "when": { "none": [public] }, "forwardAuth": auth }, page]),
             json!([{ "firstOf": [open, { "routes": [wait(), page] }] }]),
             json!([{ "when": public, "routes": [page] }, wait(), page]),
+            json!([
+                { "when": { "none": [public] }, "set": { "zone": "closed" } },
+                { "when": { "value": "{vars.zone}", "in": ["closed"] }, "forwardAuth": auth },
+                page,
+            ]),
         ];
         [guarded, closed]
     }
@@ -1601,7 +1688,7 @@ mod tests {
         fn no_reading_of_a_path_goes_around_an_auth_step(
             name in proptest::sample::select(vec!["/admin", "/public", "/%2561dmin", ""]),
             rest in crate::msg::tests::odd_path(),
-            way in 0usize..30,
+            way in 0usize..210,
         ) {
             let target = [name.as_bytes(), &rest[usize::from(rest.len() > 1 && way % 2 == 1)..]].concat();
             let mut head = crate::msg::RequestHead::new();
@@ -1627,6 +1714,131 @@ mod tests {
         }
     }
 
+    /// Steps that pass on to each other what they made of the path. Those that write the path
+    /// itself are not among them: what comes after one compares the path it wrote.
+    fn guarding_steps() -> impl Strategy<Value = Vec<serde_json::Value>> {
+        use serde_json::json;
+        let auth = |copies: &[&str]| json!({ "forwardAuth": { "to": "http://127.0.0.1:9/", "copyHeaders": copies } });
+        let path = json!({ "path": "/admin/*" });
+        let open = json!({ "none": [{ "path": ["/public", "/public/*"] }] });
+        let flag = json!({ "value": "{vars.x}", "in": ["1"] });
+        let user = json!({ "header": { "X-Q": "*" } });
+        let when = proptest::sample::select(vec![
+            None,
+            None,
+            Some(json!({ "path": ["/admin", "/admin/*"] })),
+            Some(json!({ "pathRegex": "^/admin/.*$" })),
+            Some(json!({ "any": [path, { "path": "/x/*" }] })),
+            Some(json!({ "all": [open, flag] })),
+            Some(json!({ "any": [path, user] })),
+            Some(json!({ "none": [path, flag] })),
+            Some(open),
+            Some(json!({ "none": [flag] })),
+            Some(json!({ "none": [user] })),
+            Some(flag),
+            Some(user),
+        ]);
+        let leaf = proptest::sample::select(vec![
+            auth(&[]),
+            auth(&["X-Q"]),
+            auth(&["X-R"]),
+            json!({ "set": { "x": "1" } }),
+            json!({ "set": { "x": "0" } }),
+            json!({ "requestHeaders": { "X-Q": "a" } }),
+            json!({ "requestHeaders": { "X-Q": null } }),
+            json!({ "headers": { "X-S": "a" } }),
+            json!({ "encode": ["gzip"] }),
+            json!({ "maxBody": 5 }),
+            json!({ "proxy": PAGE }),
+            json!({ "respond": {} }),
+            json!({ "redirect": { "to": "/login", "status": 302 } }),
+            json!({ "error": 403 }),
+        ]);
+        let with = |(mut step, when): (serde_json::Value, Option<serde_json::Value>)| {
+            if let Some(when) = when {
+                step["when"] = when;
+            }
+            step
+        };
+        let step = (leaf, when.clone()).prop_map(with);
+        let step = step.prop_recursive(3, 24, 4, move |inner| {
+            let list = (proptest::collection::vec(inner, 1..4), any::<bool>());
+            let block = list.prop_map(|(steps, first)| match first {
+                true => json!({ "firstOf": steps }),
+                false => json!({ "routes": steps }),
+            });
+            (block, when.clone()).prop_map(with)
+        });
+        proptest::collection::vec(step, 1..6)
+    }
+
+    /// Whether a request for `path` gets to an origin, and the auth steps it passed. With
+    /// `reading`, one for just that path, for which no other reading exists.
+    fn passed(plan: &Plan, path: &[u8], reading: bool) -> Option<(bool, Vec<Vec<u16>>)> {
+        let mut regex = RegexCaches::for_plan(plan);
+        let mut catalog = Catalog::default();
+        let mut fx = effects(&mut regex, &mut catalog);
+        let mut ex = Exchange::new(conn(Scheme::Http), plan.var_count);
+        let line = if reading { &b"/"[..] } else { path };
+        (ex.req.set_line(b"GET", line, crate::msg::Version::Http11)).ok()?;
+        match reading {
+            true => ex.req.rewrite_parts(path, None).ok()?,
+            false => ex.req.judge_path().ok()?,
+        }
+        let site = &plan.sites[0];
+        let mut asked = Vec::new();
+        let mut outcome = run(plan, site, &mut ex, &mut fx);
+        while let Outcome::Auth(step) = outcome {
+            asked.push(step.at.to_vec());
+            for copy in &step.copies {
+                ex.req.fields.set(&copy.to, b"alice");
+            }
+            outcome = resume(plan, site, &mut ex, &mut fx, &step.at);
+        }
+        Some((matches!(outcome, Outcome::Proxy(_)), asked))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(20_000))]
+
+        /// Whatever the steps are, a request gets to an origin only if every reading of its path
+        /// alone does, and it passed every check that any of them has to.
+        #[test]
+        fn a_request_passes_the_checks_of_every_reading(
+            steps in guarding_steps(),
+            name in proptest::sample::select(vec!["/admin", "/public", "/x", ""]),
+            odd in proptest::sample::select(vec!["%2F", ";", ";a/", "%3F", "%23", "/", "/;/", "/a%2F"]),
+            rest in proptest::sample::select(vec!["", "x", "admin", "admin/x", "public/x", "admin%2Fx"]),
+        ) {
+            let mut routes = steps;
+            routes.push(serde_json::json!({ "proxy": PAGE }));
+            routes.push(wait());
+            let plan = crate::runtime::testing::plan_from(
+                1,
+                &serde_json::json!({
+                    "version": 1,
+                    "listen": { "http": ["0.0.0.0:80"], "https": [] },
+                    "sites": [{ "name": "t", "hosts": ["*"], "routes": routes }],
+                }),
+            );
+            let target = [if name.is_empty() { "/" } else { name }, odd, rest].concat();
+            let Some((true, asked)) = passed(&plan, target.as_bytes(), false) else {
+                return Ok(());
+            };
+            let mut head = crate::msg::RequestHead::new();
+            head.set_line(b"GET", target.as_bytes(), crate::msg::Version::Http11).unwrap();
+            head.judge_path().unwrap();
+            for path in head.readings() {
+                let shown = String::from_utf8_lossy(path);
+                let (arrives, needed) = passed(&plan, path, true).unwrap();
+                prop_assert!(arrives, "{target} does not get there as {shown}");
+                for step in needed {
+                    prop_assert!(asked.contains(&step), "{target} as {shown} has to pass {step:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn steps_take_the_reading_that_lets_nobody_through() {
         use serde_json::json;
@@ -1639,7 +1851,8 @@ mod tests {
             })
         };
         let some = |answer: &str, asked| Some((answer.to_owned(), asked));
-        let page = json!({ "respond": {} });
+        let page = json!({ "proxy": PAGE });
+        let page_of = |asked| some(&format!("proxy {PAGE}"), asked);
         let refused = json!([{ "when": { "path": "/admin/*" }, "error": 403 }, wait(), page]);
         for target in [
             "/admin/x",
@@ -1668,15 +1881,13 @@ mod tests {
             asked(respond.clone(), "/public/a%2Fb%3Fc;d"),
             some("respond 202", false)
         );
-        assert_eq!(asked(respond, "/public%2Fb"), some("respond 200", true));
+        // What it says is in the config, and no origin hears of the request.
+        assert_eq!(asked(respond, "/public%2Fb"), some("respond 202", false));
         // A block that only some readings enter, with a step in it that refuses.
         let block = json!([{ "when": { "path": "/admin/*" }, "routes": [wait(), page] }, page]);
         assert_eq!(asked(block.clone(), "/admin%2Fx"), None);
-        assert_eq!(
-            asked(block.clone(), "/admin/a%2Fx"),
-            some("respond 200", true)
-        );
-        assert_eq!(asked(block, "/other%2Fx"), some("respond 200", false));
+        assert_eq!(asked(block.clone(), "/admin/a%2Fx"), page_of(true));
+        assert_eq!(asked(block, "/other%2Fx"), page_of(false));
         // A `firstOf` that only some readings leave at a step that refuses.
         let first = json!([{ "firstOf": [
             { "when": { "path": "/admin/*" }, "forwardAuth": wait()["forwardAuth"] },
@@ -1684,6 +1895,42 @@ mod tests {
         ] }, page]);
         assert_eq!(asked(first.clone(), "/admin%2Fx"), None);
         assert_eq!(asked(first, "/other%2Fx"), some("error 403", false));
+        // What only some readings lead through is refused if later steps could go by it.
+        let copies = json!({ "to": "http://127.0.0.1:9/", "copyHeaders": ["X-User"] });
+        for (action, want) in [
+            (json!({ "set": { "x": "1" } }), None),
+            (json!({ "requestHeaders": { "X-A": "1" } }), None),
+            (json!({ "rewrite": "/x" }), None),
+            (json!({ "stripPrefix": "/admin" }), None),
+            (
+                json!({ "tryFiles": { "root": "/nonexistent", "paths": ["/x"] } }),
+                None,
+            ),
+            (json!({ "maxBody": 5 }), None),
+            (json!({ "forwardAuth": copies }), None),
+            (
+                json!({ "routes": [{ "headers": { "X-A": "1" } }, { "set": { "x": "1" } }] }),
+                None,
+            ),
+            (json!({ "headers": { "X-A": "1" } }), page_of(false)),
+            (json!({ "encode": ["gzip"] }), page_of(false)),
+            (json!({ "proxy": "http://127.0.0.1:8" }), page_of(false)),
+            (
+                json!({ "routes": [{ "headers": { "X-A": "1" } }, page] }),
+                page_of(false),
+            ),
+        ] {
+            let mut step = action.clone();
+            step["when"] = json!({ "path": "/admin/*" });
+            assert_eq!(asked(json!([step, page]), "/admin%2Fx"), want, "{action}");
+        }
+        // A login that is asked for by a redirect, beside the page and before it.
+        let login = json!({ "when": { "path": "/admin/*" }, "redirect": { "to": "/login", "status": 302 } });
+        for routes in [json!([login, page]), json!([{ "firstOf": [login, page] }])] {
+            let want = some("redirect 302", false);
+            assert_eq!(asked(routes.clone(), "/admin%2Fx"), want, "{routes}");
+            assert_eq!(asked(routes, "/other%2Fx"), page_of(false));
+        }
         // Captures are those of a reading that matched.
         let captured = json!([
             { "when": { "pathRegex": "^/a/(.*)$" }, "set": { "x": "{re.1}" } },
