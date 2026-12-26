@@ -191,11 +191,15 @@ struct Asked {
 /// program the tests are built with, whatever file is at the proxy's start path: a program
 /// that cannot serve may still be able to ask.
 fn ask(proxy: &Proxy) -> Asked {
+    ask_at(&proxy.reload_socket)
+}
+
+fn ask_at(reload_socket: &std::path::Path) -> Asked {
     let started = Instant::now();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_upstreamer"))
         .arg("reload")
         .arg("--reload-socket")
-        .arg(&proxy.reload_socket)
+        .arg(reload_socket)
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
@@ -1788,6 +1792,72 @@ fn a_program_that_cannot_take_over_leaves_the_running_one_serving() {
     let status = proxy.exit_within(PATIENCE).expect("the old process exits");
     assert!(status.success(), "{status}");
     stop_successor(&proxy, new);
+}
+
+/// systemd names the main process of a service in `SYSTEMD_EXEC_PID`, and gives a unit of
+/// `Type=simple` no `NOTIFY_SOCKET`.
+#[test]
+fn a_service_that_takes_no_notifications_keeps_its_process_when_the_program_is_replaced() {
+    struct Running(std::process::Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let program = Program::install();
+    let port = Reserved::new();
+    let dir = tempfile::tempdir().unwrap();
+    let (config, socket) = (dir.path().join("config.json"), dir.path().join("reload"));
+    let write = |body: &str| {
+        let document = json!({
+            "version": 1,
+            "listen": { "http": [port.addr], "https": [] },
+            "sites": plain_site(body),
+        });
+        std::fs::write(&config, document.to_string()).unwrap();
+    };
+    write("one");
+    let mut service = Running(
+        std::process::Command::new("/bin/sh")
+            .args(["-c", "SYSTEMD_EXEC_PID=$$ exec \"$@\"", "sh"])
+            .arg(&program.path)
+            .arg("run")
+            .arg(&config)
+            .arg("--reload-socket")
+            .arg(&socket)
+            .env_remove("NOTIFY_SOCKET")
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    support::eventually("the proxy listens", || {
+        TcpStream::connect(port.addr).is_ok()
+    });
+
+    write("two");
+    let asked = ask_at(&socket);
+    assert_eq!(asked.code, Some(0), "a config is applied: {}", asked.stderr);
+    assert_eq!(Client::connect(port.addr).get("/").text(), "two");
+
+    write("three");
+    program.replace();
+    let asked = ask_at(&socket);
+    assert_eq!(
+        (asked.code, asked.stdout.as_str(), asked.stderr),
+        (
+            Some(1),
+            "",
+            format!(
+                "upstreamer: reload failed, still serving generation 2: cannot hand over to {}: \
+                 systemd would stop the service as this process exits. restart it, or give its \
+                 unit Type=notify-reload\n",
+                program.path.display()
+            )
+        )
+    );
+    assert_eq!(Client::connect(port.addr).get("/").text(), "two");
+    assert!(service.0.try_wait().unwrap().is_none(), "it still runs");
 }
 
 #[test]

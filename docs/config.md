@@ -1559,6 +1559,10 @@ notifications, and a reload that failed counts as done. Keep the type with the c
 what lets systemd reload a proxy the command cannot ask. systemd 259 and later run the command
 first and signal only a proxy that did not report a reload meanwhile; earlier ones signal as
 they start the command, so the proxy reloads twice, and the command's result still decides.
+A unit that takes no notifications, of `Type=simple` or without a `Type`, reloads its config on
+SIGHUP but cannot be upgraded by it: systemd would stop the service as the old process exits.
+There a reload that finds another program fails and says so, and the running process serves on
+until `systemctl restart`.
 The reload must fit in `TimeoutStartSec` (90 s by default), which the 30 s a new program gets
 and the 75 s the command waits do. The default `NotifyAccess=main` and
 `KillMode=control-group` are what the upgrade expects.
