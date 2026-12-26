@@ -1280,13 +1280,12 @@ fn silent() -> (Origin, Arc<AtomicUsize>) {
         let left = left.clone();
         move |stream, _| {
             let mut conn = Client::over(stream);
-            while conn.request().is_some() {
+            if conn.request().is_some() {
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
                             Cache-Control: max-age=60\r\nContent-Length: 5000\r\n\r\n";
                 conn.send(head.as_bytes()).unwrap();
                 conn.rest();
                 left.fetch_add(1, SeqCst);
-                return;
             }
         }
     });
