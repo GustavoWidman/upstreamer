@@ -120,6 +120,7 @@
         ferron = pkgs.ferron;
         lighttpd = pkgs.lighttpd;
         inherit caddy-cache squid varnish;
+        inherit (pkgs) trafficserver;
       };
 
       tools = servers // {
