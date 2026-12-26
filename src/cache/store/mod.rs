@@ -52,7 +52,7 @@ pub(crate) use local::{Local, Object};
 use index::{Shard, Slot};
 use segment::Segments;
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use tokio::sync::watch;
@@ -74,6 +74,8 @@ pub(crate) struct Store<M> {
     no_room: AtomicU64,
     /// Changes when cores should look at their pages. True once the store has shut down.
     evicted: watch::Sender<bool>,
+    /// Shutting down or shut down: no fill starts.
+    closed: AtomicBool,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -114,6 +116,7 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
             evictions: AtomicU64::new(0),
             no_room: AtomicU64::new(0),
             evicted: watch::Sender::new(false),
+            closed: AtomicBool::new(false),
             thread: Mutex::new(None),
         });
         let (weak, pool) = (Arc::downgrade(&store), store.segments.pool.clone());
@@ -194,6 +197,7 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
     /// bodies being sent stay whole. Call it from a thread that serves no one, also for a store
     /// that another replaces: it does the work that the last reference to drop would.
     pub fn shutdown(&self) {
+        self.closed.store(true, Relaxed);
         self.clear();
         self.segments.pool.stop();
         self.evicted.send_replace(true);

@@ -143,24 +143,22 @@ impl<M> Index<M> {
             .max_by_key(|slot| slot.version)
     }
 
-    /// Joins the latest fill whose response may answer the request, or registers another.
+    /// Joins the latest fill whose response the request may share, or registers another.
     pub fn join(
         &mut self,
         uri: u64,
         key: &Arc<[u8]>,
-        matches: &impl Fn(&[u8], &M) -> bool,
+        shares: &impl Fn(&[u8], &M) -> bool,
         may_lead: bool,
     ) -> Joined<M> {
         let now = Instant::now();
         let of_key = self.fills.iter().filter(|f| f.uri == uri && f.key == *key);
         let joinable = of_key
             .clone()
-            .filter(|f| now - f.started < JOINABLE && f.may_answer(matches))
+            .filter(|f| now - f.started < JOINABLE && f.may_answer(shares))
             .max_by_key(|f| f.version);
         if let Some(fill) = joinable {
-            let hash = mark_of(uri, key);
-            let marked = |m: &Mark| m.key == hash && m.until.is_some_and(|until| now < until);
-            return if self.marks.iter().any(marked) {
+            return if self.marked(uri, key) {
                 Joined::Alone
             } else {
                 Joined::Follow(fill.state.clone())
@@ -209,6 +207,13 @@ impl<M> Index<M> {
             mark.until = None;
         }
         true
+    }
+
+    pub fn marked(&self, uri: u64, key: &[u8]) -> bool {
+        let hash = mark_of(uri, key);
+        let lasts = |until| Instant::now() < until;
+        let mut marks = self.marks.iter();
+        marks.any(|m| m.key == hash && m.until.is_some_and(lasts))
     }
 
     pub fn mark(&mut self, uri: u64, key: &[u8]) {

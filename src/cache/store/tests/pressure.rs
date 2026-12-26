@@ -131,7 +131,13 @@ fn run_model(ops: Vec<Op>) {
                 // Any object found is taken as stale.
                 let found = locals[0].lookup(uri_of(key), &key.to_le_bytes(), starts(variant));
                 let key = key.to_le_bytes();
-                let role = store.fill(uri_of(content.key), &key, found.as_deref(), starts(variant));
+                let role = store.fill(
+                    uri_of(content.key),
+                    &key,
+                    found.as_deref(),
+                    starts(variant),
+                    starts(variant),
+                );
                 if let Role::Lead(mut guard) = role {
                     let len = content.len();
                     let length = version.is_multiple_of(2).then_some(len);
@@ -159,7 +165,7 @@ fn run_model(ops: Vec<Op>) {
                     continue;
                 };
                 let body = check_against(&model, key, variant, &stale);
-                let role = store.fill(uri, &bytes, Some(&stale), starts(variant));
+                let role = store.fill(uri, &bytes, Some(&stale), starts(variant), starts(variant));
                 if let Role::Lead(guard) = role {
                     version += 1;
                     let head = Content {
@@ -278,7 +284,7 @@ async fn core(world: Arc<World>, seed: u64) {
             }
             stale = Some(object);
         }
-        match store.fill(uri, &bytes, stale.as_deref(), every) {
+        match store.fill(uri, &bytes, stale.as_deref(), every, every) {
             Role::Lead(mut guard) => {
                 let content = Content {
                     key,
