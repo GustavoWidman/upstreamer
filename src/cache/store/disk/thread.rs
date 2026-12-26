@@ -151,6 +151,8 @@ impl<M: Meta> Thread<M> {
                 if let Some(store) = self.store.upgrade() {
                     store.empty();
                 }
+                // It has handed over, and has nothing to do but to tell what changes.
+                while self.teller.is_some() && self.turn() {}
             }
         }
         self.linger();

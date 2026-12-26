@@ -285,6 +285,8 @@ have a token, which the old process makes for the handover and passes in the doc
   a process writes when it has told everything: it was killed, or its disk was too slow.
 - A new process reads every such file of its user that it finds, with an index or without. It has
   asked the origin for pages that an old process may still change, also one two upgrades before.
+- A process that hands over before it has got the directory makes its file all the same. It leaves no
+  index.
 - While a process still reads such a file, it leaves no index itself: after a stop, nobody would hear
   the rest.
 
