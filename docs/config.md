@@ -762,7 +762,7 @@ A `GET` with the client's fields, `Cookie` and `Authorization` among them, and t
 | `Host` | the host and port of `to` |
 | `X-Forwarded-Method` | the client's method |
 | `X-Forwarded-Proto` | `http` or `https`, as the client connected to upstreamer |
-| `X-Forwarded-Host` | the client's `Host`, with the port it used |
+| `X-Forwarded-Host` | the host that picked the site, in lowercase and without a dot at its end, and the port if the client sent one. A `requestHeaders` that writes `Host` does not change it |
 | `X-Forwarded-Uri` | the path and the query, before any `rewrite` or `stripPrefix`. The path is cleaned: decoded, resolved and encoded again, as the origin will read it |
 | `X-Forwarded-For`, `X-Real-IP` | the client's address, as [`proxy`](#proxying-balancing-and-health) writes them |
 
@@ -799,7 +799,8 @@ pages that the steps did not see**; guard the whole site for one, not some of it
 An error route that forwards to an origin with `proxy` sends it the path of the refused request,
 without a check. Give it a page that is nobody's secret: `rewrite` first, or `respond`.
 
-A site with a wildcard host or `*` tells the auth server whatever host the client names. An auth
+A site with a wildcard host or `*` tells the auth server whatever host the client names, unless it
+has a character that names of hosts do not have, such as a comma: that is answered 400. An auth
 server whose rules go by host must refuse the ones it does not know.
 
 ### What the client gets

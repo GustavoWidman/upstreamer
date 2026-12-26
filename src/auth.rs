@@ -89,7 +89,8 @@ fn remove(fields: &mut Fields, name: &[u8]) {
 
 /// Readies a request for the steps of a config with auth steps, before the first one: it has
 /// no identity field the client chose, and where `site` guards paths, its path is the one an
-/// origin acts on. An error is a path that two origins could read as different ones.
+/// origin acts on. An error is a path that two origins could read as different ones, or a host
+/// that an auth server could: a site with a wildcard takes `a.test,b.test` for one name.
 pub(crate) fn prepare(
     identity: &Identity,
     site: &SitePlan,
@@ -98,10 +99,16 @@ pub(crate) fn prepare(
     identity.strip(&mut ex.req.fields);
     if site.guarded {
         ex.req.judge_path()?;
+        let named = |b: &u8| b.is_ascii_alphanumeric() || b"-._[]:".contains(b);
+        if !ex.req.host().iter().all(named) {
+            return Err(BadPath);
+        }
         let Exchange { req, arena, .. } = &mut *ex;
         let uri = arena.build(|out| req.write_clean_target(out));
+        let host = arena.build(|out| req.write_authority(out));
         ex.auth = Some(Box::new(Auth {
             uri,
+            host,
             ..Auth::default()
         }));
     }
@@ -278,10 +285,6 @@ fn request(step: &AuthPlan, ex: &Exchange) -> Exchange {
         .iter()
         .map(|op| op.value.as_ref().map(|value| value.expand_field(&mut ask)))
         .collect();
-    let host = match ask.req.fields.get(Known::Host) {
-        Some(host) => host.to_vec(),
-        None => ask.req.host().to_vec(),
-    };
     let method = ask.req.method_bytes().to_vec();
     let Fields { buf, table, .. } = &mut ask.req.fields;
     for field in table.iter_mut().filter(|field| field.live) {
@@ -292,8 +295,8 @@ fn request(step: &AuthPlan, ex: &Exchange) -> Exchange {
     let fields = &mut ask.req.fields;
     fields.set_known(Known::Host, &step.host);
     fields.push(b"x-forwarded-method", &method);
-    fields.push(b"x-forwarded-host", &host);
     if let Some(auth) = &ex.auth {
+        fields.push(b"x-forwarded-host", ask.arena.get(auth.host));
         fields.push(b"x-forwarded-uri", ask.arena.get(auth.uri));
     }
     for (op, value) in step.headers.iter().zip(edits) {

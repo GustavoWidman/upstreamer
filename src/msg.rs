@@ -1379,6 +1379,14 @@ impl RequestHead {
     pub fn host(&self) -> &[u8] {
         self.host.get(&self.fields.buf)
     }
+    /// Writes the host that picked the site, and the port when the client's `Host` has one.
+    pub fn write_authority(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.host());
+        let (_, port) = split_port(self.fields.get(Known::Host).unwrap_or_default());
+        if port.len() > 1 {
+            out.extend_from_slice(port);
+        }
+    }
     /// Where [`RequestHead::host`] lies in the fields' buffer.
     pub fn host_span(&self) -> Span {
         self.host

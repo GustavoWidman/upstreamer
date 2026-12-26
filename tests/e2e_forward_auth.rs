@@ -548,6 +548,46 @@ fn the_host_is_the_one_with_the_port_the_client_used() {
     assert_eq!(values(&head, "x-forwarded-host"), ["real.example"]);
 }
 
+/// The auth server judges the host that the site was picked by, whatever its spelling and
+/// whatever steps make of `Host`, and a host that others could read as two picks none.
+#[test]
+fn the_auth_server_hears_the_host_that_picked_the_site() {
+    let sso = Noting::sso();
+    let origin = Noting::echo();
+    let proxy = Proxy::start(site(json!([
+        { "requestHeaders": { "Host": "inner.lan" } },
+        auth(&sso.url(), json!({})),
+        { "proxy": origin.url() },
+    ])));
+    for (host, told) in [
+        ("ADMIN.test.", "admin.test"),
+        ("Admin.Test.:8443", "admin.test:8443"),
+        ("admin.test:", "admin.test"),
+        ("[2001:DB8::1]:8443", "[2001:db8::1]:8443"),
+        ("[::1]", "[::1]"),
+    ] {
+        let reply = get(&proxy, "/", &format!("Host: {host}\n{ALICE}"));
+        assert_eq!(values(&reply.text(), "host"), ["inner.lan"], "{host}");
+        assert_eq!(
+            values(&sso.last().head, "x-forwarded-host"),
+            [told],
+            "{host}"
+        );
+    }
+    let asked = sso.count();
+    for host in [
+        "admin.test:1,public.test",
+        "admin.test:abc",
+        "public.test,x.admin.test",
+        "public.test%2f.admin.test",
+        "public.test;.admin.test",
+    ] {
+        let reply = get(&proxy, "/", &format!("Host: {host}\n{ALICE}"));
+        assert_eq!(reply.status, 400, "{host}");
+    }
+    assert_eq!(sso.count(), asked);
+}
+
 #[test]
 fn a_trusted_peers_chain_goes_on_to_the_auth_server() {
     let sso = Noting::sso();
