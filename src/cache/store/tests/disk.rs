@@ -1042,3 +1042,46 @@ fn a_store_that_has_handed_over_stores_nothing_more() {
     // The directory is another's.
     assert_eq!(store.segments(), files);
 }
+
+/// The old process is one of its own: this test again, with the directory in the environment.
+#[test]
+fn a_process_that_ends_before_it_has_told_everything_leaves_nothing() {
+    const DIR: &str = "UPSTREAMER_TEST_DIR";
+    const STUCK: &str = "UPSTREAMER_TEST_STUCK";
+    let token: Token = "00112233445566778899aabbccddeeff"
+        .to_owned()
+        .try_into()
+        .unwrap();
+    if let Some(dir) = std::env::var_os(DIR) {
+        let store = open_in(Path::new(&dir));
+        opened(&store);
+        for url in ["/a", "/b"] {
+            assert!(put_url(&store, url, b"a", b"body"));
+        }
+        store.hand_over(token);
+        flush(&store);
+        let stuck = std::env::var_os(STUCK).map(|_| hold(&store));
+        store.changed(b"/a");
+        store.leave(Duration::from_millis(if stuck.is_some() {
+            50
+        } else {
+            20_000
+        }));
+        std::process::exit(0);
+    }
+    let thread = std::thread::current();
+    for stuck in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = std::process::Command::new(std::env::current_exe().unwrap());
+        old.args(["--exact", thread.name().unwrap()]);
+        old.env(DIR, dir.path());
+        if stuck {
+            old.env(STUCK, "1");
+        }
+        assert!(old.output().unwrap().status.success());
+        let (_next, local) = succeed(dir.path(), Some(token));
+        assert!(!has(&local, "/a"));
+        assert_eq!(has(&local, "/b"), !stuck);
+        assert_eq!(tellers(dir.path()), 0);
+    }
+}

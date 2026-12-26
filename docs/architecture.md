@@ -279,7 +279,8 @@ have a token, which the old process makes for the handover and passes in the doc
   names their URL.
 - The new process reads the file before it opens, then every 100 ms, and a last time when the lock
   is free, which is when the old process has ended. A file that has grown past 1 MiB is emptied,
-  which stands for "every URL, until the end".
+  which stands for "every URL, until the end". So does one that nobody locks and that lacks the mark
+  a process writes when it has told everything: it was killed, or its disk was too slow.
 - While a process still reads such a file, it leaves no index itself: nobody would hear the rest.
 
 `FORMAT` in `saved.rs` numbers the format of the index. It has to change with the bytes of a key, a
