@@ -113,6 +113,8 @@ pub(crate) struct ServerParams {
     pub max_head_bytes: u32,
     pub max_header_fields: u16,
     pub max_streams: u32,
+    /// The request body limit of requests no `maxBody` step sets one for; `None`: no limit.
+    pub max_body: Option<u64>,
 }
 
 impl Default for ServerParams {
@@ -125,6 +127,7 @@ impl Default for ServerParams {
             max_head_bytes: 32 * 1024,
             max_header_fields: 100,
             max_streams: 128,
+            max_body: None,
         }
     }
 }
@@ -237,6 +240,9 @@ pub(crate) enum Action {
     Block(Block),
     /// Takes a token from a shared bucket or answers 429. Never inside error routes.
     Limit(LimitPlan),
+    /// The largest request body a proxy step after it forwards; `None` lifts the limit. Never
+    /// inside error routes, whose requests carry no body.
+    MaxBody(Option<u64>),
     /// A terminal, with the series label it gives the request: `Some` in the main routes of a
     /// plan that collects metrics, `None` otherwise (nothing is stored).
     Answer(Terminal, Option<RouteSlot>),

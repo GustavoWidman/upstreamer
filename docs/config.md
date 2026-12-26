@@ -16,6 +16,7 @@ column.
 - [Actions](#actions)
 - [Proxying, balancing and health](#proxying-balancing-and-health)
 - [Rate limits](#rate-limits)
+- [Request body limits](#request-body-limits)
 - [Metrics](#metrics)
 - [Kubernetes](#kubernetes)
 - [Trusted proxies](#trusted-proxies)
@@ -102,6 +103,7 @@ to have an address.
 | `maxHeadBytes` | 32 KiB | the largest request head |
 | `maxHeaderFields` | 100 | the most header fields in a request (at most 256) |
 | `maxStreams` | 128 | requests a client may have open at once on one HTTP/2 or HTTP/3 connection |
+| `maxBody` | none | the largest request body a `proxy` step forwards, a [size](#value-formats), for every site. A `maxBody` step overrides it, see [Request body limits](#request-body-limits) |
 
 ## Sites
 
@@ -241,6 +243,7 @@ Non-terminal, in the order they take effect:
 | `firstOf` | list of steps | runs only the first step whose `when` holds |
 | `include` | absolute path | splices the steps of a [fragment](#fragments) here |
 | `limit` | see [Rate limits](#rate-limits) | takes a token, or answers 429 |
+| `maxBody` | a [size](#value-formats), or `false` | the largest request body a later `proxy` step forwards, see [Request body limits](#request-body-limits). `false` lifts the limit |
 
 Terminal:
 
@@ -283,7 +286,7 @@ routes = [
 A response produced there keeps the error's status unless it names another. Error routes do
 not run twice: an `error` step inside one answers its own status with no body, and a handler
 that fails inside one (its origin is down) leaves the error it was handling to answer the same
-way. `limit` is not allowed inside an error route.
+way. `limit` and `maxBody` are not allowed inside an error route.
 
 ### Fragments
 
@@ -477,6 +480,44 @@ between proxy instances.
 that comes before a `metrics` step of the same site: every scrape would take a token from the
 bucket the rest of the traffic drains, and be refused with it.
 
+## Request body limits
+
+```toml
+version = 1
+limits.maxBody = "1MiB"          # every site
+
+[[sites]]
+name = "app"
+hosts = ["app.example.com"]
+routes = [
+  { maxBody = "10MiB" },                                        # this site
+  { when = { path = "/upload/*" }, maxBody = "2GiB" },          # part of it
+  { when = { path = "/registry/*" }, maxBody = false },         # no limit
+  { proxy = "http://127.0.0.1:3000" },
+]
+errors = [
+  { status = [413], routes = [{ respond = { body = "That file is too large.\n" } }] },
+]
+```
+
+A `proxy` step forwards a request body of at most `maxBody` bytes and answers a larger one 413,
+through the site's error routes. The limit is that of the last `maxBody` step that ran before
+the `proxy` step, or `limits.maxBody` when none did. Without either there is no limit. A limit
+of `0` admits only requests without a body. Steps that answer without reading the body
+(`files`, `respond`, `redirect`, ...) ignore it, and an upgraded connection is not limited.
+
+- A request that declares its length (`Content-Length`) is refused before an origin is picked
+  or contacted, and before a client that sent `Expect: 100-continue` is told to go on.
+- A body of undeclared length (chunked over HTTP/1.1, or HTTP/2 and HTTP/3 without a
+  `content-length`) is counted as it streams, without the chunk syntax. The first byte past the
+  limit ends the request: the connection to the origin closes, so the origin sees a body cut
+  short, and the client gets 413. When the origin had already answered, the client gets that
+  answer.
+
+An HTTP/1.1 connection closes after the 413 unless what is left of the body is short enough to
+skip. HTTP/2 and HTTP/3 connections go on. A body that is too large is not the origin's failure:
+it is not retried, does not count towards `health.passive`, and is in no upstream metric.
+
 ## Metrics
 
 A `metrics` step answers with the Prometheus text exposition (format 0.0.4), so the endpoint is
@@ -599,6 +640,8 @@ names and IP addresses cannot be issued this way, and `check` rejects them. See
 ## Value formats
 
 - **Durations**: an integer and a unit, `ms`, `s`, `m` or `h`: `"300ms"`, `"5s"`, `"2m"`.
+- **Sizes**: an integer of bytes, or a string of an integer and a unit: `KiB`, `MiB` and `GiB`
+  are powers of 1024, `KB`, `MB` and `GB` powers of 1000. `1048576` and `"1MiB"` are the same.
 - **Rates**: `"<count>/s"`, `"<count>/m"`, `"<count>/h"`.
 - **Addresses**: `"host:port"` with an IP, IPv6 in brackets: `"0.0.0.0:80"`, `"[::1]:9100"`.
 - **Times** (`after`): unix seconds, or an RFC 3339 time with an offset.

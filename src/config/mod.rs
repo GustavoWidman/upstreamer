@@ -260,6 +260,8 @@ pub(crate) struct Limits {
     pub max_header_fields: Option<u16>,
     /// Requests a client may have open at once on one HTTP/2 or HTTP/3 connection.
     pub max_streams: Option<u32>,
+    /// The largest request body a proxy step forwards, unless a `maxBody` step says otherwise.
+    pub max_body: Option<Size>,
 }
 
 /// One virtual host (`services.upstreamer.virtualHosts.<name>`).
@@ -433,6 +435,8 @@ pub(crate) enum Action {
     Include(PathBuf),
     /// Takes a token from the bucket of the request's key, or answers 429.
     Limit(LimitSpec),
+    /// The largest request body a later proxy step forwards; the last one that runs wins.
+    MaxBody(MaxBody),
     // terminal
     Proxy(ProxySpec),
     Files(FilesSpec),
@@ -456,6 +460,7 @@ pub(crate) const ACTIONS: &[&str] = &[
     "firstOf",
     "include",
     "limit",
+    "maxBody",
     "proxy",
     "files",
     "respond",
@@ -507,6 +512,7 @@ impl<'de> Visitor<'de> for StepVisitor {
                         "firstOf" => Action::FirstOf(map.next_value()?),
                         "include" => Action::Include(map.next_value()?),
                         "limit" => Action::Limit(map.next_value()?),
+                        "maxBody" => Action::MaxBody(map.next_value()?),
                         "proxy" => Action::Proxy(map.next_value()?),
                         "files" => Action::Files(map.next_value()?),
                         "respond" => Action::Respond(map.next_value()?),
@@ -1161,9 +1167,159 @@ fn parse_duration(s: &str) -> Option<Duration> {
     })
 }
 
+/// A number of bytes: an integer, or a string with a unit, `"10MiB"` or `"10MB"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Size(pub u64);
+
+impl Size {
+    const FORMS: &str = "an integer of bytes or \"<integer>(KiB|MiB|GiB|KB|MB|GB)\"";
+}
+
+impl<'de> Deserialize<'de> for Size {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = Size;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(Size::FORMS)
+            }
+            fn visit_u64<E: de::Error>(self, n: u64) -> Result<Size, E> {
+                Ok(Size(n))
+            }
+            fn visit_i64<E: de::Error>(self, n: i64) -> Result<Size, E> {
+                u64::try_from(n)
+                    .map(Size)
+                    .map_err(|_| E::invalid_value(de::Unexpected::Signed(n), &self))
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<Size, E> {
+                parse_size(s).map(Size).ok_or_else(|| {
+                    E::custom(format_args!("invalid size {s:?}: want {}", Size::FORMS))
+                })
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// `None` for a string of another form, or a size past `u64::MAX` bytes.
+fn parse_size(s: &str) -> Option<u64> {
+    let split = s.find(|c: char| !c.is_ascii_digit())?;
+    let (n, unit) = s.split_at(split);
+    let unit = match unit {
+        "KiB" => 1 << 10,
+        "MiB" => 1 << 20,
+        "GiB" => 1 << 30,
+        "KB" => 1_000,
+        "MB" => 1_000_000,
+        "GB" => 1_000_000_000,
+        _ => return None,
+    };
+    n.parse::<u64>().ok()?.checked_mul(unit)
+}
+
+/// The value of a `maxBody` step: a [`Size`], or `false` for no limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MaxBody(pub Option<Size>);
+
+impl<'de> Deserialize<'de> for MaxBody {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl Visitor<'_> for V {
+            type Value = MaxBody;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}, or false for no limit", Size::FORMS)
+            }
+            fn visit_bool<E: de::Error>(self, on: bool) -> Result<MaxBody, E> {
+                match on {
+                    false => Ok(MaxBody(None)),
+                    true => Err(E::invalid_value(de::Unexpected::Bool(on), &self)),
+                }
+            }
+            fn visit_u64<E: de::Error>(self, n: u64) -> Result<MaxBody, E> {
+                Ok(MaxBody(Some(Size(n))))
+            }
+            fn visit_i64<E: de::Error>(self, n: i64) -> Result<MaxBody, E> {
+                u64::try_from(n)
+                    .map(|n| MaxBody(Some(Size(n))))
+                    .map_err(|_| E::invalid_value(de::Unexpected::Signed(n), &self))
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<MaxBody, E> {
+                Size::deserialize(de::value::StrDeserializer::new(s))
+                    .map(|size| MaxBody(Some(size)))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes() {
+        let size = |json: &str| parse_json::<Size>(json.as_bytes()).map(|s| s.0);
+        for (json, bytes) in [
+            ("0", 0),
+            ("1048576", 1 << 20),
+            ("18446744073709551615", u64::MAX),
+            (r#""0MB""#, 0),
+            (r#""3KiB""#, 3 << 10),
+            (r#""10MiB""#, 10 << 20),
+            (r#""2GiB""#, 2 << 30),
+            (r#""3KB""#, 3_000),
+            (r#""10MB""#, 10_000_000),
+            (r#""2GB""#, 2_000_000_000),
+        ] {
+            assert_eq!(size(json).unwrap(), bytes, "{json}");
+        }
+        const FORMS: &str = r#"an integer of bytes or "<integer>(KiB|MiB|GiB|KB|MB|GB)""#;
+        for text in [
+            "10",
+            "MiB",
+            "",
+            "10 MiB",
+            "10mib",
+            "10M",
+            "1.5MiB",
+            "-1KB",
+            "10MiB ",
+            "18446744073709551616KB",
+            "17179869184GiB",
+        ] {
+            assert_eq!(
+                size(&format!("{text:?}")).unwrap_err().message,
+                format!("invalid size {text:?}: want {FORMS}")
+            );
+        }
+        for json in ["-1", "1.5", "true", "null", "[]"] {
+            let message = size(json).unwrap_err().message;
+            assert!(message.ends_with(&format!("expected {FORMS}")), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_max_body_step_is_a_size_or_false() {
+        let max_body = |value: &str| match step(&format!(r#"{{"maxBody":{value}}}"#)) {
+            Ok(Step {
+                action: Action::MaxBody(MaxBody(max)),
+                ..
+            }) => Ok(max.map(|size| size.0)),
+            Ok(other) => panic!("{other:?}"),
+            Err(e) => Err(e.message),
+        };
+        assert_eq!(max_body("false"), Ok(None));
+        assert_eq!(max_body("0"), Ok(Some(0)));
+        assert_eq!(max_body(r#""1KiB""#), Ok(Some(1024)));
+        assert_eq!(
+            max_body(r#""1K""#).unwrap_err(),
+            r#"invalid size "1K": want an integer of bytes or "<integer>(KiB|MiB|GiB|KB|MB|GB)""#
+        );
+        for value in ["true", "-1", "null"] {
+            let message = max_body(value).unwrap_err();
+            assert!(message.ends_with("or false for no limit"), "{message}");
+        }
+    }
 
     #[test]
     fn durations() {

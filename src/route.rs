@@ -318,6 +318,7 @@ fn transform<'p>(action: &'p Action, ex: &mut Exchange, fx: &mut Effects<'_>) ->
         }
         Action::RequestHeaders(ops) => request_headers(ops, ex),
         Action::Encode(set) => ex.pending.encode = *set,
+        Action::MaxBody(max) => ex.pending.max_body = *max,
         Action::Limit(limit) => {
             if let Admit::Wait(retry_after) = fx.limits.admit(limit, ex) {
                 ex.refused = Some(Refused {

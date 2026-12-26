@@ -141,6 +141,7 @@ fn server_params(config: &Config) -> ServerParams {
         max_head_bytes: l.max_head_bytes.unwrap_or(d.max_head_bytes),
         max_header_fields: l.max_header_fields.unwrap_or(d.max_header_fields),
         max_streams: l.max_streams.unwrap_or(d.max_streams),
+        max_body: l.max_body.map(|size| size.0).or(d.max_body),
     }
 }
 
@@ -602,6 +603,16 @@ impl<'s> Compiler<'s> {
             A::Limit(spec) => {
                 let route = self.route_slot();
                 Action::Limit(self.limit(spec, route, ctx, &at.at("limit"), scope)?)
+            }
+            A::MaxBody(max) => {
+                if ctx.in_error_route {
+                    self.error(
+                        &at.at("maxBody"),
+                        "`maxBody` is not allowed in an error route: the request it handles is forwarded without its body",
+                    );
+                    return None;
+                }
+                Action::MaxBody(max.0.map(|size| size.0))
             }
             A::Proxy(spec) => {
                 let proxy = self.proxy(spec, at, scope)?;
