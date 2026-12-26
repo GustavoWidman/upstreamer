@@ -99,7 +99,8 @@ command line.
 | `src/cache/policy.rs` | the rules of a shared cache, without IO or a clock: what may be stored, freshness and age, stale answers, the merge of a 304, Vary, `Cache-Status` |
 | `src/cache/answer.rs` | a request's way through the cache: the key, hits, the one request that asks the origin for all, stale answers, invalidation |
 | `src/cache/copy.rs`, `record.rs` | an origin's body copied for the store as it passes to the client; the stored form of a head |
-| `src/cache/store/` | the memory: a mapping of a fixed size in segments, the index in shards, each core's view of it, fills, eviction. It knows nothing of HTTP |
+| `src/cache/store/` | the store: a mapping of a fixed size in segments, the index in shards, each core's view of it, fills, eviction. It knows nothing of HTTP |
+| `src/cache/store/disk/` | bodies in files, and the thread that does all that is done to them: writing, eviction, the index a stop or a handover leaves, what a process that has handed over still invalidates |
 | `src/plan/compile/cache.rs` | `[cache]` and `proxy.cache` to plan: what the key is made of, which steps invalidate |
 | `src/tls/mod.rs` | the certificate store, server and client configs, session tickets, handshakes |
 | `src/tls/record.rs` | the record layer of an established TLS connection: its keys and sequence numbers, sealing and opening in the caller's buffers; a session exports as plain data and is built back from it |
@@ -222,11 +223,68 @@ The store has one thread of its own, which evicts and has memory ready before a 
 core that finds none ready does not wait: the response goes to its client, is not stored, and is
 counted in `upstreamer_cache_no_room_total`. A segment that was evicted is free once the last body
 read from it has been sent, so enough clients that read very slowly leave the thread nothing to make
-ready until they are done. Hits do not need it and go on.
-`Cache::carry` hands the store of a generation to the next one when the size is the same. The
-control thread shuts a store down when a reload replaces it and when a handover leaves it behind,
-so the memory goes back while the old process drains. A revalidation in the background is a task of
-the core, belongs to no client and ends after 60 seconds, and a core has at most 64 of them.
+ready until they are done. Hits do not need it and go on. `Cache::carry` hands the store of a
+generation to the next one when the size is the same, or for one on disk the path. The control
+thread shuts a store down when a reload replaces it and when a handover leaves it behind, so the
+memory goes back while the old process drains. A revalidation in the background is a task of the
+core, belongs to no client and ends after 60 seconds, and a core has at most 64 of them.
+
+### Bodies on disk
+
+With `cache.path` the store is the same but for where bodies are. Keys and heads stay in memory,
+since a lookup compares them under a lock. A segment of bodies is a file, `<16 hex digits>.seg`: a
+32nd of `cache.size` but 256 MiB at most, which many responses share, or the exact length of one
+large response. **No byte of a file is ever written twice.** A file that is evicted is unlinked, and
+whoever reads it still has it through the descriptor its `Arc<Segment>` holds, so no reader, in this
+process or another, ever meets other bytes than those that were stored.
+
+A body of up to 64 KiB is read whole before its head is sent, and a core keeps up to 8 MiB of them
+beside its page of the index, so a hot one costs what a hit in memory does. A larger one is sent as
+a static file is (`Body::File`). A file that cannot be read, or is shorter than it was, is marked as
+failed: its responses are absent from then on for every core. After an error of `sendfile`, which
+does not say which side failed, one byte is read from the file to find out.
+
+**One thread, `cache-disk`, does everything else to the files**, one job after the other, and cores
+only queue jobs. It writes a body and then puts the response into the index, evicts, and closes
+descriptors, which can take milliseconds for a large file. Since it alone hands out room, nothing is
+evicted that is being written. A body whose length is known, from 1 to 16 MiB on by the size of the
+cache, is written while it arrives, to a file of its own, so that one given up leaves no hole.
+Others wait in memory for their end. What waits is at most 64 MiB; past that, a response is not
+stored. The thread has the system write files out every 8 MiB and syncs them once they are full, or
+after 5 seconds.
+
+| file | |
+|---|---|
+| `lock` | locked (`flock`) by the store that has the directory; another one waits for it |
+| `*.seg` | bodies |
+| `index` | what the files hold, as a stop or a handover left it, with a checksum |
+| `gone-<token>` | the URLs a process invalidates after it has handed over |
+
+A store starts in the phase `Loading`: nothing is found and nothing is stored, and invalidations are
+noted. The thread takes the lock, reads the index **and deletes it before it goes by it**, because
+from then on it says less and less of what is true. It opens the files, puts the responses into the
+index in memory, deletes every other file, removes what was noted meanwhile, and the phase is
+`Open`. Without an index, as after a crash, there is nothing to load and all files are deleted.
+
+A stop writes the index last, when no core serves any more, and names only files that are synced. At
+a handover the old process first starts to drain and then leaves an index for the new one, which
+waits for the lock meanwhile. Its last requests may still invalidate what that index has, so both
+have a token, which the old process makes for the handover and passes in the document:
+
+- An index with a token is good only for the process that has it. Any other could not know what was
+  invalidated after it was written.
+- The old process makes `gone-<token>` and locks it before it writes the index. It removes a URL's
+  responses first and looks at its phase second; if it has handed over by then, the URL goes to the
+  file. So no change is lost: either the index was written without those responses, or the file
+  names their URL.
+- The new process reads the file before it opens, then every 100 ms, and a last time when the lock
+  is free, which is when the old process has ended. A file that has grown past 1 MiB is emptied,
+  which stands for "every URL, until the end".
+- While a process still reads such a file, it leaves no index itself: nobody would hear the rest.
+
+`FORMAT` in `saved.rs` numbers the format of the index. It has to change with the bytes of a key, a
+head or an entry, and when the rules of what may be stored or shared get stricter:
+`tests/fixtures/cache` holds what an earlier version left, and a test serves it.
 
 ## Auth steps
 
@@ -538,7 +596,8 @@ kubeconfig as a systemd credential), `trustedProxies`, and per host `tls.acme` w
 top-level `acme.stateDirectory` (in-process ACME instead of a `security.acme` certificate, with
 the unit's `StateDirectory`). A host sets one certificate source: `acme`, `acmeCert`, or
 `certFile` with `keyFile`. Load balancing, health, limits and `cache` are keys of the route steps and
-need no option; the size of the cache is in `settings`.
+need no option; the size of the cache is in `settings`, and so is its `path`, which the unit's
+`CacheDirectory` follows.
 
 The flake is built from these files:
 
@@ -583,7 +642,8 @@ nix flake check --no-build
 every protocol, and runs `upstreamer reload` against each way a reload ends.
 `checks.<system>.vm-upgrade` does the same through a NixOS switch to another package, with
 systemd in charge, prints what the clients saw, and checks that a switch whose reload fails
-fails while the running proxy serves on.
+fails while the running proxy serves on. `checks.<system>.vm-cache` keeps a cache on disk through a
+restart, such a switch and a full file system.
 
 `tests/portable/` runs the program a release carries where there is no nix, with nothing but a
 shell and a curl that speaks HTTP/3: `serve.sh` checks a config, serves every protocol, reloads

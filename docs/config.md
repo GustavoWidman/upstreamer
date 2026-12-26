@@ -469,8 +469,10 @@ maxObject = "16MiB"
 
 | key of `cache` | default | meaning |
 |---|---|---|
-| `size` | `256MiB` | memory for stored responses, a [size](#value-formats) of at least 8 MiB |
+| `size` | `256MiB` | room for stored responses, a [size](#value-formats) of at least 8 MiB: memory, or files with `path` |
 | `maxObject` | a 16th of `size` | the largest response body stored, at most an eighth of `size`, which has to hold its head too |
+| `path` | none | a directory to [keep them on disk](#keeping-responses-on-disk) in, absolute, for one upstreamer alone |
+| `memory` | `64MiB`, or an 8th of `size` if that is less | with `path`: memory for what is not on disk, at least 8 MiB |
 
 `cache` on a `proxy` step is `true`, `false`, or an object:
 
@@ -483,9 +485,10 @@ maxObject = "16MiB"
 | `maxObject` | `cache.maxObject` | the largest response body this step stores |
 | `statusHeader` | `false` | add `Cache-Status` (RFC 9211) to the responses |
 
-A cached step keeps responses in memory, shared by every worker, and answers later requests with
-them. The origin decides what is kept and for how long with `Cache-Control`; the keys above fill in
-what it leaves open. This is [`examples/cached.toml`](../examples/cached.toml), a whole config:
+A cached step keeps responses in memory or on disk, shared by every worker, and answers later
+requests with them. The origin decides what is kept and for how long with `Cache-Control`; the keys
+above fill in what it leaves open. This is [`examples/cached.toml`](../examples/cached.toml), a
+whole config:
 
 ```toml
 # Responses kept in memory. An app that says how long its pages are good for (`Cache-Control`)
@@ -582,8 +585,9 @@ A successful request with another method than `GET`, `HEAD`, `OPTIONS` and `TRAC
 `proxy` step of the site, removes what is stored for its URL. So does one that an origin got and
 never answered, since it may have acted on it. **The URL is the one the origin gets**: a `POST`
 through a step that rewrites the path, or that sends another `Host`, leaves what is stored under the
-path or the `Host` the client used. There is no other way to remove one response; `[cache]` with
-another `size` starts an empty cache on a reload, and so does a restart.
+path or the `Host` the client used. There is no other way to remove one response. A cache in memory
+starts empty after a restart, and after a reload with another `size`; one on disk after a reload
+with another `path`.
 
 ### What a stored response answers
 
@@ -638,15 +642,82 @@ A hit runs the same steps as any request: it takes from a `limit`, `headers` edi
 compresses it for its client. What is stored is the response as the origin sent it. `cache` is not
 allowed inside an error route.
 
-A reload keeps the cache unless `cache.size` changes. When the memory is full, the oldest responses
-go, except those that were used since they were stored. The memory of a response that a client is
-still reading is not given to others, so **enough very slow downloads at once keep new responses
-from being stored until they end**. What is stored goes on being served, and
+A reload keeps a cache in memory unless `cache.size` changes. When the memory is full, the oldest
+responses go, except those that were used since they were stored. The memory of a response that a
+client is still reading is not given to others, so **enough very slow downloads at once keep new
+responses from being stored until they end**. What is stored goes on being served, and
 `upstreamer_cache_no_room_total` counts the responses that found no room.
 
 `size` bounds the stored responses with their heads. The index comes on top, with about 220 bytes
 for each: nothing beside a page of many kilobytes, but redirects and other very small responses can
 take memory to about twice `size`.
+
+### Keeping responses on disk
+
+With `path` the bodies are files, so the cache can be much larger than the memory, and what it holds
+is still there after a restart, a reload and an [upgrade](#upgrading-without-a-restart-linux). A
+whole config:
+
+```toml
+version = 1
+
+listen.http = ["0.0.0.0:8080"]
+
+[cache]
+path = "/var/cache/upstreamer"
+size = "10GiB"
+
+[[sites]]
+name = "app"
+hosts = ["*"]
+
+[[sites.routes]]
+[sites.routes.proxy]
+to = "http://127.0.0.1:3000"
+cache = true
+```
+
+The directory is made if it is not there, for the user upstreamer runs as and nobody else. The
+bodies are in it as the origin sent them, and after a stop so are the heads and the keys, with the
+values that `by` and the config's own headers put into those. In a systemd unit with `DynamicUser`
+or `ProtectSystem`, `CacheDirectory=upstreamer` gives the service `/var/cache/upstreamer`. On NixOS
+the module does that for any `path` under `/var/cache/`; a directory elsewhere has to be writable
+for the service's user.
+
+**What takes memory** is each response's key and head, for which `memory` is the bound, with 220
+bytes of index beside. At a kilobyte for both, the 64 MiB that are the default hold some 60,000
+responses; when they are full, the oldest go, however much room the disk has. Give a cache of many
+small responses more `memory`. The system keeps files in the memory that nothing else needs, so what
+is asked for often is not read from the disk each time.
+
+A body over 16 MiB (or an 8th of `size`) whose length the origin does not give is not stored. Nor is
+what arrives faster than the disk takes it, which `upstreamer_cache_no_room_total` counts.
+
+**One process at a time has the directory.** Another upstreamer with the same `path` is a proxy
+without a cache until the first one ends, and so is any while it opens its cache at the start, which
+takes moments.
+
+- **A restart** keeps the cache. The stop takes up to 3 seconds more than `timeouts.shutdown` to
+  write what is not on the disk yet, and what is not written by then is not kept.
+- **A crash, a kill or a power cut** empties it: only a stop says what the files hold.
+- **An upgrade** hands the cache to the new process, and with it what the old one's last requests
+  change: a `POST` that the old process still answers removes the page from the new one's cache
+  within a fraction of a second. A second upgrade or a stop while the old process still drains
+  leaves an empty cache.
+- **A reload** keeps it while `path` stays, and another `size` applies at once. Another `memory`
+  applies at the next restart. With another `path`, or without a cached step, the files at the old
+  one are deleted. When `path` changes over a restart or an upgrade instead, they stay: delete them
+  by hand.
+
+**What changes while no upstreamer with this cache runs is not seen.** A `POST` that reaches the
+origin another way, or through an upstreamer started without the cache, leaves the page stored.
+Delete the directory before a start to begin with nothing.
+
+When the file system is full, the cache stays as large as it is for a minute and evicts for what is
+new. Errors of the disk cost the responses they hit, never the proxy: they are logged, at most once
+a minute, and counted in `upstreamer_cache_disk_errors_total`. A body that is not in memory is read
+by the worker that serves it, as a static file is, so a disk that hangs holds up the requests of
+that worker.
 
 ### Seeing what it does
 
@@ -1013,6 +1084,7 @@ without a `when` is reachable on a non-loopback address.
 | `upstreamer_cache_requests_total` | counter | `site`, `route`, `result` (`hit`, `miss`, `stale`, `revalidated`, `bypass`) |
 | `upstreamer_cache_bytes`, `upstreamer_cache_objects` | gauge | |
 | `upstreamer_cache_evictions_total`, `upstreamer_cache_no_room_total` | counter | |
+| `upstreamer_cache_disk_errors_total` | counter | (with `cache.path`) |
 | `upstreamer_ratelimit_rejected_total` | counter | `site`, `route` |
 | `upstreamer_ratelimit_evictions_total` | counter | `site`, `route` |
 | `upstreamer_connections_open`, `upstreamer_connections_total` | gauge, counter | `listener` |
@@ -1265,11 +1337,12 @@ the unit's status say
 reload tries again while the file at the path is still another one, so a reload for a renewed
 certificate or a rotated log fails too until the program is replaced by one that runs.
 
-The new process starts fresh, apart from the sockets, the tunnels and the TLS session ticket
-keys (a session of the old process resumes on the new one). What a reload keeps and an upgrade does
-not: rate-limit buckets start full, the response cache starts empty, origins start in rotation with no failures counted and no
-probe results, upstream connections are opened anew, and the metric counters restart from zero
-(`process_start_time_seconds` changes with them, as at a restart). Discovered origins are
+The new process starts fresh, apart from the sockets, the tunnels and the TLS session ticket keys (a
+session of the old process resumes on the new one). What a reload keeps and an upgrade does not:
+rate-limit buckets start full, a response cache in memory starts empty (one [on
+disk](#keeping-responses-on-disk) is handed over), origins start in rotation with no failures
+counted and no probe results, upstream connections are opened anew, and the metric counters restart
+from zero (`process_start_time_seconds` changes with them, as at a restart). Discovered origins are
 looked up again, before the new process takes over: it waits until every discovery source has
 synced.
 
