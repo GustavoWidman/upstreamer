@@ -167,9 +167,12 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 LimitNOFILE=1048576
 FileDescriptorStoreMax=4096
+
+[Install]
+WantedBy=multi-user.target
 ```
 
-`sudo systemctl enable --now upstreamer` starts it, and `sudo systemctl reload upstreamer` reloads it and fails when the reload did. an upgrade is that same reload, after installing the new program over the old one. systemd older than 253 warns that it doesn't know `notify-reload`, then does all of this anyway.
+`sudo systemctl enable --now upstreamer` starts it, now and at every boot, and `sudo systemctl reload upstreamer` reloads it and fails when the reload did. an upgrade is that same reload, after installing the new program over the old one. systemd older than 253 warns that it doesn't know `notify-reload`, then does all of this anyway.
 
 ## command line
 
