@@ -281,7 +281,10 @@ have a token, which the old process makes for the handover and passes in the doc
   is free, which is when the old process has ended. A file that has grown past 1 MiB is emptied,
   which stands for "every URL, until the end". So does one that nobody locks and that lacks the mark
   a process writes when it has told everything: it was killed, or its disk was too slow.
-- While a process still reads such a file, it leaves no index itself: nobody would hear the rest.
+- A new process reads every such file it finds, whoever wrote it and with an index or without. It has
+  asked the origin for pages that an old process may still change, also one two upgrades before.
+- While a process still reads such a file, it leaves no index itself: after a stop, nobody would hear
+  the rest.
 
 `FORMAT` in `saved.rs` numbers the format of the index. It has to change with the bytes of a key, a
 head or an entry, and when the rules of what may be stored or shared get stricter:

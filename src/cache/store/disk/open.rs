@@ -37,6 +37,13 @@ impl<M: Meta> Thread<M> {
         let Some(index) = self.insist("the index cannot be taken", Self::take_index) else {
             return false;
         };
+        // Those that ran before this one may still change what it asks the origin for, whether it
+        // has an index or not.
+        let what = "the processes before cannot be heard";
+        let Some(listeners) = self.insist(what, |t| Listener::all(&t.files.dir)) else {
+            return false;
+        };
+        self.listeners = listeners;
         let Some(store) = self.store.upgrade() else {
             return false;
         };
@@ -44,8 +51,8 @@ impl<M: Meta> Thread<M> {
         if loaded.is_err() {
             store.take_slots(|slots| store.forget(slots));
             self.sealed.clear();
-            self.listener = None;
         }
+        self.listen(&store);
         let swept = self.insist("cannot be emptied", Self::sweep);
         if swept.is_none() {
             return false;
@@ -95,8 +102,10 @@ impl<M: Meta> Thread<M> {
 
     /// Opens the files that the index names, and stores its objects.
     fn restore(&mut self, store: &Store<M>, mut saved: Saved<File>) -> io::Result<()> {
-        if let Some(token) = saved.token {
-            self.listener = Some(Listener::new(&self.files.dir, token)?);
+        if let Some(token) = saved.token
+            && !self.listeners.iter().any(|listener| listener.has(token))
+        {
+            return Err(io::Error::other("nothing says what has changed since"));
         }
         let mut segments = Vec::new();
         for &(id, len) in &saved.segments {
@@ -122,28 +131,25 @@ impl<M: Meta> Thread<M> {
         for shard in &store.shards {
             shard.lock().renumber();
         }
-        self.listen(store);
         Ok(())
     }
 
-    /// Removes what the process that handed over to this one has invalidated since the last time.
+    /// Removes what the processes that have handed over have invalidated since the last time.
     pub(super) fn listen(&mut self, store: &Store<M>) {
-        let Some(listener) = &mut self.listener else {
-            return;
-        };
-        let news = listener.hear();
         self.listened = Instant::now();
-        if news.all {
-            store.take_slots(|slots| store.forget(slots));
-        }
-        for url in news.urls {
-            store.remove_uri(store.hash(&url));
-        }
-        if news.last
-            && let Some(listener) = self.listener.take()
-        {
-            let _ = std::fs::remove_file(listener.path());
-        }
+        self.listeners.retain_mut(|listener| {
+            let news = listener.hear();
+            if news.all {
+                store.take_slots(|slots| store.forget(slots));
+            }
+            for url in news.urls {
+                store.remove_uri(store.hash(&url));
+            }
+            if news.last {
+                let _ = std::fs::remove_file(listener.path());
+            }
+            !news.last
+        });
     }
 
     pub(super) fn tell(&mut self, url: &[u8]) {
@@ -227,12 +233,10 @@ impl<M: Meta> Thread<M> {
             .iter()
             .filter_map(|s| Some(s.segment.file()?.id));
         let ids: HashSet<u64> = ids.collect();
-        let heard = self.listener.as_ref().and_then(|l| l.path().file_name());
         for entry in std::fs::read_dir(&self.files.dir)? {
             let name = entry?.file_name();
             let left = match file::id_of(name.as_ref()) {
                 Some(id) => !ids.contains(&id),
-                None if gone::is_name(name.as_ref()) => heard != Some(&*name),
                 None => name == NEW_INDEX,
             };
             if !left {
@@ -258,8 +262,18 @@ impl<M: Meta> Thread<M> {
     pub fn save(&mut self, store: &Arc<Store<M>>, token: Option<Token>, until: Instant) {
         let end = token.map_or(Phase::Closed, |_| Phase::HandedOver);
         store.enter(Phase::Open, end);
+        // The next process hears this one with an index or without.
+        if let Some(token) = token {
+            let teller = Teller::new(&self.files.dir, token);
+            let teller = teller.inspect_err(|e| {
+                self.files
+                    .report("the new process cannot be told of changes", e);
+            });
+            self.teller = teller.ok();
+        }
         self.listen(store);
-        if self.listener.is_some() {
+        if !self.listeners.is_empty() {
+            self.listeners.clear();
             // What that process invalidates from here on, nobody would hear.
             let dir = self.files.dir.display();
             info!("response cache in {dir}: not kept, the process before this one still runs");
@@ -280,8 +294,10 @@ impl<M: Meta> Thread<M> {
         token: Option<Token>,
         until: Instant,
     ) -> io::Result<()> {
-        if let Some(token) = token {
-            self.teller = Some(Teller::new(&self.files.dir, token)?);
+        if token.is_some() && self.teller.is_none() {
+            return Err(io::Error::other(
+                "nothing could say what changes from here on",
+            ));
         }
         self.moving = None;
         self.sealed.extend(self.open.take().map(Writer::seal));

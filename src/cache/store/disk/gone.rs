@@ -22,10 +22,6 @@ const PREFIX: &str = "gone-";
 /// Stands where the length of the next URL would.
 const END: u32 = u32::MAX;
 
-pub(super) fn is_name(name: &Path) -> bool {
-    name.to_str().is_some_and(|name| name.starts_with(PREFIX))
-}
-
 fn path_of(dir: &Path, token: Token) -> PathBuf {
     dir.join(format!("{PREFIX}{token}"))
 }
@@ -98,19 +94,41 @@ pub(super) struct News {
 }
 
 impl Listener {
-    pub fn new(dir: &Path, token: Token) -> io::Result<Listener> {
-        let path = path_of(dir, token);
-        Ok(Listener {
-            file: File::open(&path)?,
-            path,
-            heard: 0,
-            all: false,
-            ended: false,
-        })
+    /// One for each process that has handed over in `dir` and may still run.
+    pub fn all(dir: &Path) -> io::Result<Vec<Listener>> {
+        let mut all = Vec::new();
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(PREFIX.as_bytes())
+            {
+                continue;
+            }
+            let path = entry.path();
+            match File::open(&path) {
+                // Another process that listens has heard its end.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                file => all.push(Listener {
+                    file: file?,
+                    path,
+                    heard: 0,
+                    all: false,
+                    ended: false,
+                }),
+            }
+        }
+        Ok(all)
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether it is the process that handed over with `token`.
+    pub fn has(&self, token: Token) -> bool {
+        self.path.file_name() == path_of(Path::new(""), token).file_name()
     }
 
     pub fn hear(&mut self) -> News {
@@ -188,7 +206,10 @@ mod tests {
     fn pair() -> (tempfile::TempDir, Teller, Listener) {
         let dir = tempfile::tempdir().unwrap();
         let teller = Teller::new(dir.path(), TOKEN).unwrap();
-        let listener = Listener::new(dir.path(), TOKEN).unwrap();
+        std::fs::write(dir.path().join("index"), b"").unwrap();
+        let mut all = Listener::all(dir.path()).unwrap();
+        let listener = all.pop().unwrap();
+        assert!(all.is_empty() && listener.has(TOKEN) && !listener.has(Token([8; 16])));
         (dir, teller, listener)
     }
 
@@ -202,7 +223,6 @@ mod tests {
     #[test]
     fn each_url_is_heard_once_and_the_end_of_the_process_too() {
         let (dir, mut teller, mut listener) = pair();
-        assert!(is_name(listener.path().file_name().unwrap().as_ref()));
         assert_eq!(listener.hear(), news(&[]));
         teller.tell(b"/a").unwrap();
         teller.tell(b"").unwrap();

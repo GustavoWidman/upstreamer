@@ -998,8 +998,36 @@ fn nothing_is_left_while_the_process_before_still_runs() {
         let (third, local) = succeed(store.path(), token);
         assert!(!has(&local, "/a"));
         assert_eq!(third.stats().objects, 0);
-        assert_eq!(tellers(store.path()), 0);
     }
+}
+
+/// Whatever became of the index: what the new process has asked the origin for may be older than
+/// a change that an old one still answers.
+#[test]
+fn every_process_that_still_runs_is_heard() {
+    let first = store();
+    let (second, second_local) = succeed(first.path(), Some(hand_over(&first)));
+    let (third, third_local) = succeed(first.path(), Some(hand_over(&second)));
+    assert!(!has(&second_local, "/a"));
+    for old in [&first.store, &second] {
+        for url in ["/a", "/b"] {
+            assert!(put_url(&third, url, b"a", b"body"));
+        }
+        old.changed(b"/a");
+        eventually("the change is heard", || !has(&third_local, "/a"));
+        assert!(has(&third_local, "/b"));
+        old.leave(STOP);
+        third.changed(b"/b");
+    }
+    eventually("both have ended", || tellers(first.path()) == 0);
+
+    let first = store();
+    let token = hand_over(&first);
+    std::fs::remove_file(index_of(first.path())).unwrap();
+    let (second, local) = succeed(first.path(), Some(token));
+    assert!(put_url(&second, "/a", b"a", b"body"));
+    first.changed(b"/a");
+    eventually("the change is heard", || !has(&local, "/a"));
 }
 
 #[test]

@@ -15,7 +15,7 @@ const WRITE_BACK: usize = 8 * MIB;
 const SYNC: Duration = Duration::from_secs(5);
 /// How long a file system without room is left alone, and how often errors are logged.
 const PAUSE: Duration = Duration::from_secs(60);
-/// How often the process that handed over to this one is listened to.
+/// How often the processes that have handed over are listened to.
 const LISTEN: Duration = Duration::from_millis(100);
 /// How long a body waits for files that are evicted to be let go of.
 const PATIENCE: Duration = Duration::from_millis(100);
@@ -31,9 +31,10 @@ pub(in crate::cache::store) struct Thread<M: Meta> {
     pub(super) lock: Option<File>,
     /// Of the handover that started this process.
     pub(super) token: Option<Token>,
-    /// The process that handed over to this one, until it ends.
-    pub(super) listener: Option<Listener>,
-    /// When it was last listened to.
+    /// The processes that have handed over in this directory, each until it ends: the one before
+    /// this, and one before that if it still drains.
+    pub(super) listeners: Vec<Listener>,
+    /// When they were last listened to.
     pub(super) listened: Instant,
     /// Where the process that has taken over from this one is told what is invalidated.
     pub(super) teller: Option<Teller>,
@@ -130,7 +131,7 @@ impl<M: Meta> Thread<M> {
             ended: ends.ended,
             lock: None,
             token: ends.token,
-            listener: None,
+            listeners: Vec::new(),
             listened: Instant::now(),
             teller: None,
             open: None,
@@ -237,7 +238,7 @@ impl<M: Meta> Thread<M> {
         if !store.is(Phase::Open) {
             return false;
         }
-        if self.listener.is_some() && self.listened.elapsed() >= LISTEN {
+        if !self.listeners.is_empty() && self.listened.elapsed() >= LISTEN {
             self.listen(store);
             return true;
         }
@@ -266,7 +267,7 @@ impl<M: Meta> Thread<M> {
     /// How long there is surely nothing to do unless someone wakes the thread.
     fn nap(&self) -> Duration {
         let dirty = |open: &Writer| open.synced < open.written;
-        if self.listener.is_some() {
+        if !self.listeners.is_empty() {
             LISTEN
         } else if self.resting.is_some() {
             Duration::from_millis(50)
