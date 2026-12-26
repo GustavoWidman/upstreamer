@@ -479,6 +479,7 @@ fn copies_in_flight_are_bounded() {
     let half = store.largest() / 2;
     let mut first = lead(&store, 1);
     assert!(first.head(b"head", 0, Some(half)));
+    assert!(first.push(&vec![0; half]));
     let mut second = lead(&store, 2);
     assert!(second.head(b"head", 0, None));
     let piece = [0; 50_000];
@@ -488,13 +489,53 @@ fn copies_in_flight_are_bounded() {
     assert!(!second.push(b"more"), "it stays refused");
     assert_eq!(store.stats().no_room, 1);
 
-    let mut third = lead(&store, 3);
-    assert!(!third.head(b"head", 0, Some(store.largest())));
-    drop((first, second, third));
+    drop((first, second));
     assert_eq!(store.copies.load(Relaxed), 0);
     let mut all = lead(&store, 4);
-    assert!(all.head(b"", 0, Some(store.largest() - 3)));
+    let most = store.largest() - 3;
+    assert!(all.head(b"", 0, Some(most)));
+    assert!(all.push(&vec![0; most]));
     assert_eq!(role(&store, 5), "alone", "no room for another copy");
+}
+
+/// A client that reads a large body slowly has a copy of what it was sent, no more.
+#[test]
+fn a_copy_takes_room_as_it_grows() {
+    let store = store();
+    let large = store.largest() / 2;
+    let mut slow: Vec<_> = (0..8).map(|uri| lead(&store, uri)).collect();
+    for guard in &mut slow {
+        assert!(guard.head(b"head", 0, Some(large)));
+        assert!(guard.push(b"the start of it"));
+    }
+    put(&store, 16, &vec![0; large / 2]);
+    drop(slow);
+    assert_eq!(store.copies.load(Relaxed), 0);
+}
+
+/// The key and the head count too.
+#[test]
+fn a_response_that_can_never_fit_is_refused_by_its_head() {
+    let store = store();
+    let most = store.largest() - b"keyhead".len();
+    let mut guard = lead(&store, 1);
+    assert!(guard.head(b"head", 0, Some(most)));
+    drop(guard);
+    assert!(!store.marked(1, b"key"));
+    let mut guard = lead(&store, 1);
+    assert!(!guard.head(b"head", 0, Some(most + 1)));
+    drop(guard);
+    assert!(store.marked(1, b"key"));
+    assert_eq!(store.stats().no_room, 0);
+
+    // One of unknown length that has grown past it.
+    let mut guard = lead(&store, 2);
+    assert!(guard.head(b"head", 0, None));
+    let piece = [0; 50_000];
+    let pushed = (0..).take_while(|_| guard.push(&piece)).count() * piece.len();
+    assert!(pushed < store.largest());
+    drop(guard);
+    assert!(store.marked(2, b"key"));
 }
 
 #[test]

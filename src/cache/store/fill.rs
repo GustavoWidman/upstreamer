@@ -198,10 +198,15 @@ impl<M> Store<M> {
 
 impl<M: Copy + Send + Sync + 'static> FillGuard<M> {
     /// The response's head, and the length of its body where it is known. False: there is no
-    /// room for a copy, so drop the guard.
+    /// room for a copy, or there never is for one so large, so drop the guard.
     pub fn head(&mut self, bytes: &[u8], meta: M, length: Option<usize>) -> bool {
-        let known = self.key.len() + bytes.len() + length.unwrap_or(0);
-        if !self.charge(known) {
+        let record = self.key.len() + bytes.len();
+        let known = record.saturating_add(length.unwrap_or(0));
+        if known > self.store.largest() {
+            self.mark();
+            return false;
+        }
+        if !self.charge(record) {
             return false;
         }
         self.ask(known);
@@ -227,14 +232,12 @@ impl<M: Copy + Send + Sync + 'static> FillGuard<M> {
                     _ => self.copied.max(piece.len()).clamp(1024, CHUNK),
                 };
                 let chunk = Vec::with_capacity(size);
-                if left.is_none_or(|left| left == 0) {
-                    if !self.charge(chunk.capacity()) {
-                        return false;
-                    }
+                if !self.charge(chunk.capacity()) {
+                    return false;
+                }
+                if self.charged > self.asked {
                     // As long again as what there is, by the time the end comes.
-                    if self.charged > self.asked {
-                        self.ask(2 * self.charged);
-                    }
+                    self.ask(2 * self.charged);
                 }
                 self.chunks.push(chunk);
             }
@@ -342,6 +345,10 @@ impl<M: Copy + Send + Sync + 'static> FillGuard<M> {
     /// key do not wait for each other. See [`FillGuard::decline`] for a response that only this
     /// request cannot share.
     pub fn refuse(mut self) {
+        self.mark();
+    }
+
+    fn mark(&mut self) {
         self.ended = Ended::Alone;
         let mut index = self.store.shard(self.uri).lock();
         index.mark(self.uri, &self.key);
@@ -364,6 +371,10 @@ impl<M: Copy + Send + Sync + 'static> FillGuard<M> {
             return false;
         }
         let largest = self.store.largest();
+        if self.charged.saturating_add(bytes) > largest {
+            self.mark();
+            return false;
+        }
         let more = |held: usize| held.checked_add(bytes).filter(|&held| held <= largest);
         let fits = self.store.copies.try_update(Relaxed, Relaxed, more);
         if fits.is_err() {
