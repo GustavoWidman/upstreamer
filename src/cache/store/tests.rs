@@ -6,6 +6,8 @@ use std::rc::Rc;
 use std::time::Duration;
 use tokio::time::Instant;
 
+mod pressure;
+
 /// Four grains: a body over [`SMALL_BODY`] is just over a quarter of it.
 const SEGMENT: usize = 256 * 1024;
 /// A segment that several bodies over [`SMALL_BODY`] share.
