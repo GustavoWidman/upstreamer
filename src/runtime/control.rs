@@ -340,7 +340,14 @@ pub(crate) fn serve(
                         .as_ref()
                         .is_some_and(|c| c.disk.is_some());
                     let token = on_disk.then(cache::Token::new);
-                    let offer = hand_over(launch, &workers, reload_socket.as_ref(), tickets, token);
+                    let offer = hand_over(
+                        launch,
+                        &workers,
+                        reload_socket.as_ref(),
+                        tickets,
+                        token,
+                        notifier,
+                    );
                     let offered = tokio::select! {
                         offered = offer => Some(offered),
                         // The offer is dropped, and its process killed with it.
@@ -514,7 +521,15 @@ async fn hand_over(
     reload_socket: Option<&asked::Listener>,
     tickets: Option<handover::Tickets>,
     cache: Option<cache::Token>,
+    notifier: &Notifier,
 ) -> Result<handover::Successor, String> {
+    if notifier.unheard() {
+        return Err(
+            "systemd would stop the service as this process exits. restart it, or give its \
+             unit Type=notify-reload"
+                .to_owned(),
+        );
+    }
     let reload_socket = reload_socket
         .map(asked::Listener::share)
         .transpose()
@@ -1021,6 +1036,14 @@ impl Notifier {
             _ => NotifyAddr::Path(PathBuf::from(value)),
         };
         Notifier::to(addr)
+    }
+    /// Whether this is the main process of a systemd service that takes no notifications, as
+    /// one of `Type=simple` or without a `Type`. Such a service cannot be given another main
+    /// process: systemd stops it, and whatever still runs in it, when this one exits.
+    pub fn unheard(&self) -> bool {
+        self.target.is_none()
+            && std::env::var("SYSTEMD_EXEC_PID")
+                .is_ok_and(|pid| pid == std::process::id().to_string())
     }
     /// Notifications to a datagram socket bound at `path`.
     pub fn to_path(path: PathBuf) -> Notifier {
