@@ -1,0 +1,161 @@
+import dataclasses
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from harness import loadgen, mix, report, runner
+from harness.scenarios import (
+    CACHE_OBJECTS,
+    CACHE_ORIGIN_SHARE_MAX,
+    CACHE_SCENARIOS,
+    SCENARIOS,
+    Capability,
+    Feature,
+)
+from harness.servers import CACHE_ONLY, NO_FEATURES, TEMPLATES, Context, registry, render
+
+IDLE = {"proxy": {"idle_frac": 0.0, "foreign_frac": 0.0, "steal_frac": 0.0}, "origin": {"idle_frac": 0.9}, "loadgen": {"idle_frac": 0.5}}
+REQUESTS = 1_000_000
+
+
+def flags(scenario: str, origin_requests: int, requests: int = REQUESTS) -> list[str]:
+    """What a closed-loop run is flagged when the origin saw `origin_requests` in its window."""
+    sc = SCENARIOS[scenario]
+    spec = SimpleNamespace(
+        scenario=sc, mode="closed", rate=None, duration_s=10,
+        server=SimpleNamespace(launches=True), profile=SimpleNamespace(foreign_cores_max=1.5),
+    )
+    result = loadgen.LoadResult("wrk", "", [], requests, 10.0, requests * (sc.response_bytes + 100), None,
+                                loadgen.Latency(), loadgen.Errors())
+    out = {"origin": {"requests": origin_requests, "requests_by_address": [origin_requests, 0]}, "system": {"foreign_cores": 0.0}}
+    return runner.Runner._flags(None, spec, result, IDLE, out, 0)
+
+
+def record(flags: list[str], **more) -> dict:
+    return {
+        "profile": "fleet", "scenario": "cache-h1", "scenario_version": 1, "mode": "closed", "server": "nginx",
+        "status": "ok", "flags": flags, "valid": not (runner.INVALID & set(flags)), "result": {"rps": 1000.0, "requests": REQUESTS},
+        "usage": {}, "server_version": "1", **more,
+    }
+
+
+class Validity(unittest.TestCase):
+    def test_a_window_the_origin_served_is_no_cache_number(self):
+        most = int(CACHE_ORIGIN_SHARE_MAX * REQUESTS)
+        self.assertEqual(flags("cache-h1", 0), [])
+        self.assertEqual(flags("cache-h1", most), [])
+        self.assertEqual(flags("cache-h1", most + 1), ["cache_missed"])
+        self.assertEqual(flags("cache-h1", REQUESTS), ["cache_missed"])
+        self.assertIn("cache_missed", runner.INVALID)
+
+    def test_the_other_scenarios_still_need_every_request_at_the_origin(self):
+        self.assertEqual(flags("h1", REQUESTS), [])
+        self.assertEqual(flags("h1", 0), ["work_mismatch"])
+
+    def test_the_report_never_ranks_such_a_run(self):
+        # Not even with a flag beside it that the report otherwise falls back on.
+        for extra in ([], ["loadgen_saturated"], ["steal"]):
+            [group] = report.summarize([record(["cache_missed", *extra])])["groups"]
+            self.assertEqual(group["servers"]["nginx"]["n"], 0, extra)
+            self.assertIsNone(group["winner"])
+            self.assertIsNone(group["best_competitor"])
+        self.assertEqual(report.summarize([record([])])["groups"][0]["winner"], "nginx")
+
+    def test_an_experimental_cache_is_marked(self):
+        text = report.markdown(report.summarize([record([], server="envoy", experimental="unfinished")]))
+        self.assertIn("| envoy (winner) [experimental] |", text)
+        self.assertIn("envoy is experimental here: unfinished.", text)
+
+
+class Fill(unittest.TestCase):
+    """Runner.fill_cache against an origin whose request counts are scripted."""
+
+    def fill(self, counts: list[int]) -> list[int]:
+        origin = SimpleNamespace(stats=mock.Mock(side_effect=[{"requests": n} for n in counts]))
+        me = SimpleNamespace(origin=origin, net=None, target=lambda server: "127.0.0.1")
+        spec = SimpleNamespace(scenario=SCENARIOS["cache-h1"], server=SimpleNamespace(name="x"))
+        with mock.patch.object(runner, "fill_pass"), mock.patch.object(runner.time, "sleep"):
+            return runner.Runner.fill_cache(me, spec, Path())
+
+    def test_filled_once_a_pass_leaves_the_origin_alone(self):
+        self.assertEqual(self.fill([5, 5]), [0])
+        self.assertEqual(self.fill([5, 6, 6, 6]), [1, 0])
+
+    def test_a_server_that_keeps_asking_fails(self):
+        with self.assertRaisesRegex(RuntimeError, "does not cache cache-h1"):
+            self.fill(list(range(2 * runner.CACHE_FILL_PASSES_MAX)))
+
+    def test_every_object_is_requested_once_under_the_loads_host(self):
+        h2load = SimpleNamespace(exe=lambda name: name)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(loadgen, "tool", lambda name: h2load):
+            for name, host in (("cache-h1-many", "http://10.71.0.1"), ("cache-h1-tls", "https://localhost"),
+                               ("cache-h2-tls", "https://10.71.0.1")):
+                sc = SCENARIOS[name]
+                plans = loadgen.fill_plans(sc, Path(d), "10.71.0.1")
+                urls = [u for i in range(len(plans)) for u in (Path(d) / f"objects-{i}.txt").read_text().split()]
+                self.assertEqual(sum(n for _, n in plans), sc.objects)
+                self.assertEqual(len(set(urls)), sc.objects)
+                self.assertTrue(all(u.startswith(host) for u in urls))
+                self.assertIn(sc.path, urls[0])
+
+    def test_an_answer_needs_the_right_status_and_size(self):
+        text = "requests: 4 total, 4 started, 4 done, 4 succeeded, 0 failed\nstatus codes: {} 2xx, 0 3xx\ntraffic: 5KB (5000) total, 1KB (900) headers, 4KB ({}) data\n"
+        self.assertIsNone(loadgen.answered(text.format(4, 4096), 4, 1024))
+        self.assertIn("body size", loadgen.answered(text.format(4, 4000), 4, 1024))
+        self.assertIn("status codes: 3 2xx", loadgen.answered(text.format(3, 4096), 4, 1024))
+
+
+class Scenarios(unittest.TestCase):
+    def test_same_load_as_the_uncached_scenario(self):
+        pairs = {"cache-h1": "h1", "cache-h1-tls": "h1-tls", "cache-h2-tls": "h2-tls", "cache-h3": "h3",
+                 "cache-1m": "large-response", "cache-h1-many": "h1"}
+        for cached, plain in pairs.items():
+            a, b = SCENARIOS[cached], SCENARIOS[plain]
+            for f in ("endpoint", "protocol", "response_bytes", "connections", "streams"):
+                self.assertEqual(getattr(a, f), getattr(b, f), f"{cached} {f}")
+
+    def test_many_objects_are_drawn_in_wrks_script(self):
+        with tempfile.TemporaryDirectory() as d:
+            script = loadgen._wrk_script(SCENARIOS["cache-h1-many"], Path(d) / "x.lua").read_text()
+            one = loadgen._wrk_script(SCENARIOS["cache-h1"], Path(d) / "y.lua").read_text()
+        self.assertIn(f"for k = 1, {CACHE_OBJECTS} do", script)
+        self.assertNotIn("request = function", one)
+
+
+class Servers(unittest.TestCase):
+    def test_every_server_caches_or_says_why_not(self):
+        for name, server in registry().items():
+            for sc in CACHE_SCENARIOS:
+                reason = server.not_applicable_reason(sc)
+                self.assertEqual(server.runs(sc), reason is None)
+                if reason is not None:
+                    self.assertNotIn(reason, ("not supported", "no cache configuration", NO_FEATURES), f"{name} {sc.name}")
+
+    def test_a_cache_runs_nothing_else(self):
+        varnish = registry()["varnish"]
+        self.assertTrue(varnish.runs(SCENARIOS["cache-h1"]))
+        self.assertEqual(varnish.not_applicable_reason(SCENARIOS["h1"]), CACHE_ONLY)
+        self.assertEqual(mix.eligible([dataclasses.replace(varnish, capabilities=frozenset(Capability))], "h1"), [])
+
+    def test_a_scenario_may_be_out_of_one_servers_reach(self):
+        squid = registry()["squid"]
+        self.assertTrue(squid.runs(SCENARIOS["cache-h1"]))
+        self.assertIn("hash slot", squid.not_applicable_reason(SCENARIOS["cache-h1-many"]))
+
+    def test_only_the_cache_scenarios_turn_a_cache_on(self):
+        root = Path("/run-dir")
+        for server in registry().values():
+            if not server.template or not server.feature_template:
+                continue
+            for sc in SCENARIOS.values():
+                if not server.runs(sc):
+                    continue
+                ctx = Context(root, root / "c", 2, "2-3", root / "cert", root / "key", root / "both", root / "www", root, sc)
+                template = (TEMPLATES / server.template_for(ctx)).read_text()
+                text = render(template, server.config_values(ctx))
+                on = any(w in text for w in ("proxy_cache ", "cache-use", "CacheEnable", "cache_max_entries", "\tcache\n",
+                                             "envoy.filters.http.cache"))
+                self.assertEqual(on, Feature.CACHE in sc.features, f"{server.name} {sc.name}")
+
