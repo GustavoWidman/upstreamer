@@ -36,11 +36,12 @@ let
   profile = "custom:p=1:o=2:l=3";
   servers = "upstreamer,nginx,h2o";
   # Shared CI runners differ several times over in how late they wake a timer (the probe's p99
-  # without delay ranged from 0.12 to 0.72 ms between runs, and an ordinary poll from well under
-  # 1 ms to 2 ms of CPU), so the VM's limits sit between that and the stalls of 10-30 ms of the
-  # client's own work they exist to catch.
+  # without delay ranged from 0.12 to 1.2 ms between runs, and the longest ordinary poll from well
+  # under 1 ms to 5.4 ms of CPU, which counts what a busy host takes from the vCPU), so the VM's
+  # limits sit between that and the stalls of 10-30 ms of the client's own work they exist to
+  # catch.
   lagLimitUs = 5000;
-  stallCpuUs = 5000;
+  stallCpuUs = 8000;
   protocols = "h1,h2,h3";
 in
 {
