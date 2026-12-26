@@ -845,6 +845,8 @@ fn a_file_that_is_missing_or_cut_costs_its_own_objects() {
     let found = [0, 1, 2].map(|url| get_url(&local, &format!("/{url}"), b'a').is_some());
     assert_eq!(found, [false, false, true]);
     assert_eq!(store.segments().len(), 1);
+    let errors = store.stats().disk_errors;
+    assert_eq!(errors, Some(1), "of the one that is there");
 }
 
 /// What is invalidated while the index is read is removed before anyone can ask for it.

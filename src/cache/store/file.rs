@@ -158,7 +158,7 @@ impl Files {
     }
 }
 
-fn name_of(id: u64) -> String {
+pub(super) fn name_of(id: u64) -> String {
     format!("{id:016x}.seg")
 }
 
