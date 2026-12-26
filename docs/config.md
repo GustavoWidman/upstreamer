@@ -814,6 +814,10 @@ This holds for an origin that decodes a path once. **An origin that decodes it t
 ignores dots and spaces at the end of a name as Windows does, finds pages that the steps did not
 see**; guard the whole site for one, not some of its paths.
 
+The same goes for `files` on a volume that ignores case, as those of macOS do. Steps take only the
+ASCII letters `A` to `Z` for their lowercase, and such a volume knows more: `/ſecret` with a long s opens
+`secret`, and the Kelvin sign is a `k`. Guard the whole site there.
+
 An error route runs for the path of the refused request, without a check. With `proxy` it asks the
 origin for that page, and with `files` on the same root it answers with the very file that the step
 guards, as soon as the auth server is down. Give it a page that is nobody's secret: `rewrite` first,
