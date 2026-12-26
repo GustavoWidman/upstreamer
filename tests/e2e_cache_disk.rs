@@ -374,6 +374,22 @@ fn a_reload_to_a_smaller_size_evicts_the_rest() {
     assert!(!is_hit(&get(&proxy, "/1000000/0")));
 }
 
+/// The file that small bodies share was made for the larger size.
+#[test]
+fn a_reload_to_a_far_smaller_size_goes_on_storing() {
+    let pages = Pages::lasting();
+    let dir = tempfile::tempdir().unwrap();
+    let sized = |size: &str| json!({ "cache": { "path": dir.path(), "size": size } });
+    let proxy = Proxy::start_with(pages.site(), sized("256MiB"));
+    pages.opened(&proxy);
+    proxy.rewrite_with(pages.site(), sized("8MiB"));
+    proxy.reload();
+    for i in 0..100 {
+        let len = if i % 4 == 0 { 300_000 } else { 90_000 };
+        stored(&proxy, &format!("/{len}/{i}"));
+    }
+}
+
 /// Each long body has a file of its own, and a connection needs a descriptor too.
 #[test]
 fn the_files_leave_descriptors_for_clients() {
