@@ -33,7 +33,7 @@ mod render;
 pub(crate) use counters::{Cause, ConnCounters, Counters, Layout, Published, Retired};
 
 use crate::body::Body;
-use crate::exchange::{CacheResult, Exchange};
+use crate::exchange::{AuthResult, CacheResult, Exchange};
 use crate::msg::{Known, Status};
 use crate::pipeline::{self, Response};
 use crate::plan::{ListenerKind, Plan};
@@ -144,7 +144,9 @@ pub(crate) fn series(plan: &Plan) -> usize {
     // By result for each route, then the store's own four.
     let results = CacheResult::ALL.len();
     let cache = plan.cache.map_or(0, |_| plan.routes.len() * results + 4);
-    routes + limits + cache + origins + listeners + sources + render::FIXED_SERIES
+    let guarded = plan.sites.iter().any(|site| site.guarded);
+    let auth = usize::from(guarded) * plan.routes.len() * AuthResult::ALL.len();
+    routes + limits + cache + auth + origins + listeners + sources + render::FIXED_SERIES
 }
 
 /// Entry points for `benches/metrics.rs`; not part of the API.

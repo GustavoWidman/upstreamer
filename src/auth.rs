@@ -137,6 +137,9 @@ pub(crate) async fn run<'p>(
         if let Some(auth) = &mut ex.auth {
             auth.result = Some(result);
         }
+        if let Some(counters) = &snap.metrics {
+            counters.checked(step.route, result);
+        }
         if let Some(outcome) = ended {
             ex.route = step.route;
             if let Some(identity) = &snap.plan.identity {

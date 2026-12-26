@@ -838,6 +838,207 @@ fn the_auth_server_and_the_origin_get_the_same_path() {
     }
 }
 
+// ---- With the cache ----
+
+/// An origin that says who asked, and never that its answer depends on it.
+fn greeter() -> Noting {
+    Noting::answering(|request| {
+        let who = values(&request.head, "remote-user").join("|");
+        let groups = values(&request.head, "remote-groups").join("|");
+        answer(
+            "200 OK",
+            "Cache-Control: max-age=60",
+            &format!("{who} in {groups}"),
+        )
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_user_gets_the_page_stored_for_another() {
+    let sso = Noting::answering(|request| match request.header("cookie") {
+        // Two values and one with a comma are not the same groups.
+        Some("session=a") => answer(
+            "200 OK",
+            "Remote-User: a\nRemote-Groups: x\nRemote-Groups: y",
+            "",
+        ),
+        Some("session=b") => answer("200 OK", "Remote-User: a\nRemote-Groups: x", ""),
+        Some("session=c") => answer("200 OK", "Remote-User: c\nRemote-Groups: x", ""),
+        Some("session=d") => answer("200 OK", "", ""),
+        _ => answer("403 Forbidden", "", "no"),
+    });
+    let origin = greeter();
+    let all = everywhere(
+        json!([
+            auth(&sso.url(), json!({})),
+            { "proxy": { "to": origin.url(), "cache": true } },
+        ]),
+        json!([]),
+    );
+    for round in 0..2 {
+        for (session, page) in [
+            ("a", "a in x|y"),
+            ("b", "a in x"),
+            ("c", "c in x"),
+            ("d", " in "),
+        ] {
+            let lines = format!("Cookie: session={session}\nRemote-User: root");
+            for reply in all.fetch("GET", "/", &lines).await {
+                assert_eq!(reply.text(), page);
+                assert_eq!(reply.headers.contains_key("age"), round > 0);
+            }
+        }
+        for reply in all.fetch("GET", "/", "Cookie: session=z").await {
+            assert_eq!((reply.status, &*reply.text()), (403, "no"));
+        }
+        // Each protocol's client names the host its own way, and each host has its pages.
+        assert_eq!(origin.count(), 12);
+    }
+    assert_eq!(sso.count(), 30, "a stored page does not stand for a check");
+}
+
+#[test]
+fn an_auth_servers_cookie_is_not_stored_with_the_page() {
+    let first = Mutex::new(true);
+    let sso = Noting::answering(move |_| match std::mem::take(&mut *first.lock().unwrap()) {
+        true => answer("200 OK", "Remote-User: a\nSet-Cookie: refreshed=1", ""),
+        false => answer("200 OK", "Remote-User: a", ""),
+    });
+    let origin = greeter();
+    let proxy = Proxy::start(site(json!([
+        auth(&sso.url(), json!({})),
+        { "proxy": { "to": origin.url(), "cache": true } },
+    ])));
+    let reply = get(&proxy, "/", "");
+    assert_eq!(reply.header("set-cookie"), Some("refreshed=1"));
+    assert_eq!(values(&reply.head, "cache-control"), ["private, no-store"]);
+    let reply = get(&proxy, "/", "");
+    assert!(reply.header("age").is_some());
+    assert_eq!(reply.header("set-cookie"), None);
+    assert_eq!(values(&reply.head, "cache-control"), ["max-age=60"]);
+    assert_eq!(origin.count(), 1);
+}
+
+// ---- What is written down ----
+
+#[test]
+fn an_error_route_can_send_the_client_to_log_in_and_back() {
+    let sso = Noting::sso();
+    let proxy = Proxy::start(json!([{
+        "name": "a", "hosts": ["*"],
+        "routes": [auth(&sso.url(), json!({ "denied": "errors" })), { "respond": {} }],
+        "errors": [{ "status": [401], "routes": [
+            { "redirect": { "to": "/oauth2/sign_in?rd={uri_escaped}", "status": 302 } },
+        ] }],
+    }]));
+    let reply = get(&proxy, "/a%20b?c=d&e=f", "");
+    assert_eq!(reply.status, 302);
+    let to = "/oauth2/sign_in?rd=/a%2520b%3Fc%3Dd%26e%3Df";
+    assert_eq!(reply.header("location"), Some(to));
+    // Nor can a path that reads as another host come back as one.
+    let to = "/oauth2/sign_in?rd=/evil.example/x";
+    assert_eq!(
+        get(&proxy, "//evil.example/x", "").header("location"),
+        Some(to)
+    );
+}
+
+#[test]
+fn the_log_and_the_metrics_have_what_came_of_each_check() {
+    let sso = Noting::sso();
+    let origin = Origin::start(|stream, _| {
+        let mut conn = Client::over(stream);
+        while let Some(request) = conn.request() {
+            if request.header("upgrade").is_none() {
+                conn.send(&answer("200 OK", "", "page")).unwrap();
+                continue;
+            }
+            let accept = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                          Connection: Upgrade\r\n\r\n";
+            conn.send(accept.as_bytes()).unwrap();
+            return;
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("access.log");
+    let down = format!("http://{}", closed_addr());
+    let mut sites = site(json!([
+        { "when": { "path": "/metrics" }, "metrics": {} },
+        { "when": { "path": "/open" }, "respond": {} },
+        { "name": "down", "when": { "path": "/down" }, "routes": [auth(&down, json!({}))] },
+        { "name": "app", "routes": [
+            auth(&sso.url(), json!({ "user": "Remote-User" })),
+            { "proxy": origin.url() },
+        ] },
+    ]));
+    sites[0]["accessLog"] = json!(log);
+    let proxy = Proxy::start(sites);
+    assert_eq!(get(&proxy, "/open", "").status, 200);
+    assert_eq!(get(&proxy, "/down", ALICE).status, 502);
+    assert_eq!(get(&proxy, "/", ALICE).status, 200);
+    assert_eq!(
+        get(&proxy, "/", "Authorization: Basic c2VjcmV0").status,
+        401
+    );
+    let upgrade = format!("{ALICE}\nConnection: upgrade\nUpgrade: websocket");
+    let mut tunnel = proxy.client();
+    let lines = upgrade.replace('\n', "\r\n");
+    let request = format!("GET /ws HTTP/1.1\r\nHost: test\r\n{lines}\r\n\r\n");
+    tunnel.send(request.as_bytes()).unwrap();
+    assert!(tunnel.head().unwrap().contains(" 101 "));
+    drop(tunnel);
+
+    let read = || std::fs::read_to_string(&log).unwrap_or_default();
+    eventually("five lines", || read().lines().count() == 5);
+    let text = read();
+    assert!(
+        !text.contains("session") && !text.contains("c2VjcmV0"),
+        "{text}"
+    );
+    let mut lines: Vec<(Value, Value, Value)> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .map(|line: Value| {
+            (
+                line["target"].clone(),
+                line["auth"].clone(),
+                line["user"].clone(),
+            )
+        })
+        .collect();
+    lines.sort_by_key(|(target, auth, _)| format!("{target}{auth}"));
+    assert_eq!(
+        json!(lines),
+        json!([
+            ["/", "denied", null],
+            ["/", "passed", "alice"],
+            ["/down", "failed", null],
+            ["/open", null, null],
+            ["/ws", "passed", "alice"],
+        ])
+    );
+
+    let has = |line: &str| {
+        let text = get(&proxy, "/metrics", "").text();
+        text.lines().any(|l| l == line)
+    };
+    for (route, result, count) in [
+        ("app", "passed", 2),
+        ("app", "denied", 1),
+        ("app", "failed", 0),
+        ("down", "failed", 1),
+        ("down", "passed", 0),
+    ] {
+        let sample = format!(
+            "upstreamer_auth_checks_total{{site=\"test\",route=\"{route}\",result=\"{result}\"}} {count}"
+        );
+        eventually(&sample, || has(&sample));
+    }
+    // A request that the auth server answered is one of the step's route.
+    let sample = "upstreamer_requests_total{site=\"test\",route=\"app\",code=\"4xx\"} 1";
+    eventually(sample, || has(sample));
+}
+
 // ---- Several steps ----
 
 #[test]

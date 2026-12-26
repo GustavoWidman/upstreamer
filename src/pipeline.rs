@@ -107,6 +107,9 @@ pub(crate) async fn handle(
     let mut body = body;
     if let Outcome::Auth(step) = outcome {
         outcome = Box::pin(auth::run(core, snap, site, step, ex, &mut body, resp)).await;
+        if let Some(log) = &mut log {
+            log.checked(ex);
+        }
     }
     ex.pending.revalidates = encode::strip_etag_suffix(ex.pending.encode, &mut ex.req);
 
