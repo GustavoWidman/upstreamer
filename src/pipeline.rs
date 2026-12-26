@@ -97,20 +97,25 @@ pub(crate) async fn handle(
     let mut log = site.observe.as_ref().map(|o| observe::start(o, ex));
     ex.pending.max_body = plan.server.max_body;
 
-    let mut outcome = match &plan.identity {
+    let outcome = match &plan.identity {
         Some(identity) if auth::prepare(identity, site, ex).is_err() => {
             *resp = bare(ex, Status::BAD_REQUEST);
             Outcome::Answered
         }
         _ => routed(core, snap, |fx| route::run(plan, site, ex, fx)),
     };
-    let mut body = body;
-    if let Outcome::Auth(step) = outcome {
-        outcome = Box::pin(auth::run(core, snap, site, step, ex, &mut body, resp)).await;
-        if let Some(log) = &mut log {
-            log.checked(ex);
+    // The body goes into the box and comes back: kept here during the wait, it would have a
+    // place in the future of every request.
+    let (outcome, body) = match outcome {
+        Outcome::Auth(step) => {
+            let checked = Box::pin(auth::run(core, snap, site, step, ex, body, resp)).await;
+            if let Some(log) = &mut log {
+                log.checked(ex);
+            }
+            checked
         }
-    }
+        outcome => (outcome, body),
+    };
     ex.pending.revalidates = encode::strip_etag_suffix(ex.pending.encode, &mut ex.req);
 
     let from_files = matches!(outcome, Outcome::Files { .. });
