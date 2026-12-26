@@ -61,8 +61,11 @@ SERVER = Server(
     template="traefik.yml",
     argv=_argv,
     env=lambda ctx: {"GOMAXPROCS": str(ctx.workers)},
-    features=frozenset(Feature) - {F.LB_HASH},
-    feature_na={F.LB_HASH: "no hash of a request header among its load-balancing strategies (wrr, p2c, hrw on the client IP)"},
+    features=frozenset(Feature) - {F.LB_HASH, F.CACHE},
+    feature_na={
+        F.LB_HASH: "no hash of a request header among its load-balancing strategies (wrr, p2c, hrw on the client IP)",
+        F.CACHE: "its HTTP cache middleware is part of Traefik Hub, not of the open source build",
+    },
     feature_template="traefik-features.yml",
     feature_values=features,
     feature_tuning=(

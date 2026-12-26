@@ -4,6 +4,7 @@ from pathlib import Path
 
 from .. import topology as t
 from ..scenarios import Capability as C
+from ..scenarios import Feature
 from ..servers import NO_FILES, Context, Server, exe
 
 
@@ -25,6 +26,7 @@ SERVER = Server(
         C.H3: "sozu has no QUIC listener",
         C.STATIC: NO_FILES,
     },
+    feature_na={Feature.CACHE: "sozu has no response cache"},
     template="sozu.toml",
     argv=_argv,
     tuning=(

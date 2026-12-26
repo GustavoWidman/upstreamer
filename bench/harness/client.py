@@ -496,8 +496,8 @@ def main(a, prepare_upstreamer) -> None:
                         far = sink_scope or runner.origin.scope
                         for protocol in [p for p in a.protocols.split(",") if p]:
                             cap = PROTOCOLS[protocol][0]
-                            if server.launches and not server.supports(cap):
-                                print(f"{path.name} {server.name} {protocol}: n/a ({server.not_applicable.get(cap, 'not supported')})", flush=True)
+                            if server.launches and not server.proxies(cap):
+                                print(f"{path.name} {server.name} {protocol}: n/a ({server.not_applicable_reason(lookup(PROTOCOLS[protocol][1]))})", flush=True)
                                 continue
                             wait_ready(protocol, scope or sink_scope, run_dir, net, host)
                             ctx = dict(session=session, net=net, profile=profile, server=server, scope=scope, far=far,

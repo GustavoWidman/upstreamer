@@ -63,7 +63,7 @@ class Climb:
 
 def eligible(servers: list, protocol: str) -> list:
     cap = client.PROTOCOLS[protocol][0]
-    return [s for s in servers if s.launches and s.supports(cap)]
+    return [s for s in servers if s.launches and s.proxies(cap)]
 
 
 def plan_mix(servers: list, paths: list[str], protocols: list[str], reps: int, rates_of,

@@ -12,7 +12,7 @@ Per run: start the binary in its proxy scope, wait until it answers, warm up, th
 proxy's instructions with `perf stat -p` over a window of `--duration` seconds of load.
 - A proxied scenario reads the origin's request counter around the window: the load generator
   runs for duration + 2 s, and the window opens one second in.
-- A static scenario never reaches the origin, so perf wraps the load generator itself and the
+- A static or cache scenario never reaches the origin, so perf wraps the load generator itself and the
   requests are the load generator's own count; the window then includes connection setup, a
   few dozen handshakes against millions of requests.
 Instructions per request = user instructions / requests in the window. Runs are not records of
@@ -62,7 +62,7 @@ def one(runner: Runner, server, sc, profile, label: str, binary: str, rep: int, 
         pids = ",".join(map(str, scope.pids()))
         stat = [perf, "stat", "-x", ",", "-o", str(counts_file), "-e", EVENTS, "-p", pids, "--"]
         cpu_before = scope.cpu_seconds()
-        if sc.proxied:
+        if sc.reaches_origin:
             load = loadgen_plan(sc, cpus, a.duration + 2, run_dir, "load")
             with open(load.output, "wb") as out:
                 loader = subprocess.Popen(

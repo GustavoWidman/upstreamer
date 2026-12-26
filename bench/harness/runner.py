@@ -27,7 +27,14 @@ from .procs import (
     raise_nofile,
     run_pinned,
 )
-from .scenarios import METRICS_SCRAPE_S, STATIC_FILE, SMALL, Feature, Scenario
+from .scenarios import (
+    CACHE_ORIGIN_SHARE_MAX,
+    METRICS_SCRAPE_S,
+    SMALL,
+    STATIC_FILE,
+    Feature,
+    Scenario,
+)
 from .schedule import IDLE_RUN_S, micro_s
 from .servers import Context, Server
 from .tools import tool, tools
@@ -49,11 +56,18 @@ PORTS_WAIT_MAX_S = 75
 NOISE = frozenset({"foreign_load", "steal"})
 # The emulated network lost packets the path profile did not ask for (network.py).
 NETWORK = frozenset({"packet_drops", "netem_overdrop"})
-INVALID = frozenset({"errors", "work_mismatch", "loadgen_saturated", "loadgen_failed"}) | NOISE | NETWORK
+INVALID = (
+    frozenset({"errors", "work_mismatch", "cache_missed", "loadgen_saturated", "loadgen_failed"}) | NOISE | NETWORK
+)
 RATE_MISS = 0.95
 READY_TIMEOUT = 45.0
 # Each origin address of a balanced scenario must take at least this share of the requests.
 BALANCE_SHARE_MIN = 0.2
+# Passes over a cache scenario's objects before a server that still asks the origin fails.
+CACHE_FILL_PASSES_MAX = 10
+# The longest a pass may take on a path without delay. caddy is the slowest to fill: its plugin
+# searches a list of every key stored so far each time it stores a response.
+FILL_TIMEOUT_S = 240
 
 
 def now() -> str:
@@ -221,6 +235,38 @@ def probe(
     return None
 
 
+def cache_missed(origin_requests: int, requests: int) -> bool:
+    """Whether a cache scenario's window reached the origin too often to be a number about the cache."""
+    return origin_requests > CACHE_ORIGIN_SHARE_MAX * requests
+
+
+def fill_pass(scenario: Scenario, workdir: Path, net: Network, host: str, first: int = 0) -> None:
+    """Request every object of a cache scenario once, over its protocol; raise unless each answer
+    is a 2xx of the right size."""
+    procs = []
+    for i, (argv, requests) in enumerate(loadgen.fill_plans(scenario, workdir, host, first)):
+        out = workdir / f"fill-{i}.out"
+        with out.open("wb") as f:
+            procs.append((subprocess.Popen(net.argv("client", argv), stdout=f, stderr=subprocess.STDOUT,
+                                           stdin=subprocess.DEVNULL, cwd=workdir), out, requests))
+    # A round trip per request, and per response its bytes at the path's rate.
+    longest = max(requests for _, _, requests in procs)
+    deadline = time.monotonic() + FILL_TIMEOUT_S + longest * net.profile.transfer_s(scenario.response_bytes)
+    try:
+        for proc, out, requests in procs:
+            proc.wait(max(0.0, deadline - time.monotonic()))
+            failure = loadgen.answered(out.read_text(errors="replace"), requests, scenario.response_bytes)
+            if failure is not None:
+                raise RuntimeError(f"filling the cache: {failure or 'h2load printed no summary'} (see {out})")
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"filling the cache took over {FILL_TIMEOUT_S + longest * net.profile.transfer_s(scenario.response_bytes):.0f} s") from None
+    finally:
+        for proc, _, _ in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
 def wait_quiet(profile: t.Profile, progress=print, max_wait_s: float = QUIET_WAIT_MAX_S) -> dict:
     """Block until the host's task CPU use (everything but steal, irq and
     idle) stays under the profile's quiet_cores_max for a 2 s sample. lab is
@@ -293,6 +339,8 @@ class Runner:
             return None
         self.net.ports_free("proxy", self.net.server_host, (t.H1_PORT, t.TLS_PORT, t.STATIC_PORT, *t.ADMIN_PORTS))
         ctx = Context(**self._ctx_args(spec, run_dir))
+        if spec.scenario.cached:
+            ctx.cache_dir.mkdir()
         server.write_config(ctx)
         return Scope(
             server.name,
@@ -301,6 +349,7 @@ class Runner:
             run_dir / "server.log",
             cwd=run_dir,
             env=server.env(ctx),
+            scratch=ctx.cache_dir if spec.scenario.cached else None,
         )
 
     def _ctx_args(self, spec: RunSpec, run_dir: Path) -> dict:
@@ -323,7 +372,9 @@ class Runner:
             client_host=self.net.client_host,
         )
 
-    def wait_ready(self, spec: RunSpec, scope: Scope | None, run_dir: Path) -> None:
+    def wait_ready(self, spec: RunSpec, scope: Scope | None, run_dir: Path) -> list[int]:
+        """Block until the server answers the scenario's requests and, in a cache scenario, answers
+        them from its cache; returns the origin's requests in each pass that filled it."""
         deadline = time.monotonic() + READY_TIMEOUT + probe_transfer_s(spec.scenario, self.net)
         reason = "not probed"
         while time.monotonic() < deadline:
@@ -331,9 +382,29 @@ class Runner:
                 raise RuntimeError(f"{spec.server.name} exited during startup: {scope.log}")
             reason = probe(spec.scenario, spec.server.port_override, run_dir, self.net, self.target(spec.server))
             if reason is None:
-                return
+                break
             time.sleep(0.25)
-        raise RuntimeError(f"{spec.server.name} not ready for {spec.scenario.name}: {reason}")
+        else:
+            raise RuntimeError(f"{spec.server.name} not ready for {spec.scenario.name}: {reason}")
+        return self.fill_cache(spec, run_dir) if spec.scenario.cached else []
+
+    def fill_cache(self, spec: RunSpec, run_dir: Path, first: int = 0) -> list[int]:
+        """Request every object of the scenario, pass after pass, until a whole pass leaves the
+        origin's request count where it was: then every object is in the cache and answered from
+        it. Returns the origin's requests in each pass; raises when no pass gets there."""
+        assert self.origin
+        passes: list[int] = []
+        while len(passes) < CACHE_FILL_PASSES_MAX:
+            before = self.origin.stats()["requests"]
+            fill_pass(spec.scenario, run_dir, self.net, self.target(spec.server), first)
+            passes.append(self.origin.stats()["requests"] - before)
+            if passes[-1] == 0:
+                return passes
+            time.sleep(0.5)
+        raise RuntimeError(
+            f"{spec.server.name} does not cache {spec.scenario.name}: the origin took {passes} requests "
+            f"in {len(passes)} passes over {spec.scenario.objects} objects"
+        )
 
     def run(self, spec: RunSpec) -> dict:
         run_id = uuid.uuid4().hex[:12]
@@ -346,7 +417,8 @@ class Runner:
             "label": self.session.label,
             "started": now(),
             "server": spec.server.name,
-            "server_version": spec.server.version,
+            "server_version": spec.server.version_for(spec.scenario),
+            "experimental": spec.server.experimental_reason(spec.scenario),
             "competitor": spec.server.competitor,
             "scenario": spec.scenario.name,
             "scenario_version": spec.scenario.version,
@@ -374,7 +446,9 @@ class Runner:
         scope = None
         try:
             scope = self.start_server(spec, run_dir)
-            self.wait_ready(spec, scope, run_dir)
+            fill = self.wait_ready(spec, scope, run_dir)
+            if spec.scenario.cached:
+                record["cache_fill_passes"] = fill
             if spec.scenario.idle:
                 record.update(self._measure_idle(spec, scope, run_dir))
             else:
@@ -497,7 +571,10 @@ class Runner:
             if (exact and abs(per - sc.response_bytes) > 0.01 * sc.response_bytes + 1) or (not exact and per < sc.response_bytes):
                 flags.append("work_mismatch")
         origin_requests = out["origin"]["requests"]
-        if sc.proxied:
+        if sc.cached:
+            if cache_missed(origin_requests, result.requests):
+                flags.append("cache_missed")
+        elif sc.proxied:
             slack = sc.in_flight * 2 + 0.01 * result.requests
             if abs(origin_requests - result.requests) > slack:
                 flags.append("work_mismatch")
@@ -722,7 +799,7 @@ def matrix(
                         if not rate:
                             progress(f"skip {sc.name}/{profile.name}: no open-loop rate stored")
                             continue
-                    need = IDLE_RUN_S if sc.idle else micro_s(warmup_s, duration_s)
+                    need = IDLE_RUN_S if sc.idle else micro_s(warmup_s, duration_s, sc.cached)
                     if gate and not gate.allows(need):
                         progress(f"deadline: {sc.name} {server.name} rep{rep} and the runs after it do not fit")
                         break

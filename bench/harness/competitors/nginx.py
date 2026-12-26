@@ -31,6 +31,12 @@ def features(ctx: Context) -> dict[str, str]:
     if F.LIMIT_CONST in f:
         http.append(f'    limit_req_zone "all" zone=all:1m rate={LIMIT_CONST_RATE}r/s;')
         location.append(f"            limit_req zone=all burst={LIMIT_CONST_RATE} nodelay;")
+    if F.CACHE in f:
+        http += [
+            f"    proxy_cache_path {v['cache_dir']} levels=1:2 keys_zone=responses:32m max_size=1g inactive=60m use_temp_path=off;",
+            "    open_file_cache max=20000 inactive=60m;",
+        ]
+        location.append("            proxy_cache responses;")
     if F.METRICS in f:
         servers.append(
             f"    server {{\n        listen {v['host']}:{v['admin_port']};\n"
@@ -71,6 +77,10 @@ SERVER = Server(
         f"limits: limit_req_zone on $http_x_client (or $binary_remote_addr after realip) at {LIMIT_CLIENT_RATE}r/s, "
         f"or on a constant key at {LIMIT_CONST_RATE}r/s; limit_req with burst equal to the rate and nodelay",
         f"metrics: stub_status (nginx open source's only metrics) at {METRICS_PATH} on a loopback server",
+        "cache: proxy_cache in files under the run directory, read through the page cache; keys_zone 32m (about 256k "
+        "keys), max_size 1g, inactive 60m, use_temp_path off; no min_uses, so the first response is stored",
+        "cache: open_file_cache keeps the cache files' descriptors; sendfile and tcp_nopush as in the usual config, so "
+        "cleartext hits go out by sendfile; TLS hits are read into buffers, as kernel TLS is off in every server",
         "trusted: realip with set_real_ip_from <the load generator's address> and real_ip_header X-Forwarded-For",
     ),
     sources=(
@@ -79,6 +89,9 @@ SERVER = Server(
         "https://nginx.org/en/docs/http/ngx_http_limit_req_module.html",
         "https://nginx.org/en/docs/http/ngx_http_stub_status_module.html",
         "https://nginx.org/en/docs/http/ngx_http_realip_module.html",
+        "https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_cache_path",
+        "https://nginx.org/en/docs/http/ngx_http_core_module.html#open_file_cache",
+        "https://blog.nginx.org/blog/nginx-caching-guide",
         "https://www.f5.com/company/blog/nginx/tuning-nginx",
         "https://www.f5.com/company/blog/nginx/socket-sharding-nginx-release-1-9-1",
         "https://nginx.org/en/docs/http/ngx_http_v3_module.html",
