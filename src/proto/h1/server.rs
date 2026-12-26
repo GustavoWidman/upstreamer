@@ -1084,7 +1084,6 @@ mod tests {
                 client.write_all(b"da").unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 client.write_all(b"ta").unwrap();
-                client.shutdown(std::net::Shutdown::Write).unwrap();
                 let mut rest = Vec::new();
                 client.read_to_end(&mut rest).unwrap();
                 rest
