@@ -107,7 +107,7 @@ fn check_against(model: &Model, key: u64, variant: u8, object: &Object<u32>) -> 
     assert_eq!((head.key, head.variant), (key, variant));
     let (version, body) = model[&(key, variant)];
     assert_eq!(head.version, version);
-    body.check(&object.body());
+    body.check(&object.bytes());
     body
 }
 
@@ -134,6 +134,7 @@ fn run_model(ops: Vec<Op>) {
                 let role = store.fill(
                     uri_of(content.key),
                     &key,
+                    0,
                     found.as_deref(),
                     starts(variant),
                     starts(variant),
@@ -165,7 +166,14 @@ fn run_model(ops: Vec<Op>) {
                     continue;
                 };
                 let body = check_against(&model, key, variant, &stale);
-                let role = store.fill(uri, &bytes, Some(&stale), starts(variant), starts(variant));
+                let role = store.fill(
+                    uri,
+                    &bytes,
+                    0,
+                    Some(&stale),
+                    starts(variant),
+                    starts(variant),
+                );
                 if let Role::Lead(guard) = role {
                     version += 1;
                     let head = Content {
@@ -201,7 +209,7 @@ fn run_model(ops: Vec<Op>) {
                 if let Some(object) = found {
                     let content = check_against(&model, key, variant, &object);
                     if hold {
-                        held.push_back((content, object.body()));
+                        held.push_back((content, object.bytes()));
                     }
                 }
             }
@@ -272,7 +280,7 @@ async fn core(world: Arc<World>, seed: u64) {
             let content = Content::read(object.head());
             assert_eq!(content.key, key);
             assert!(content.version >= floor, "{content:?} is under {floor}");
-            let body = object.body();
+            let body = object.bytes();
             content.check(&body);
             world.hits.fetch_add(1, Relaxed);
             if dice % 8 == 1 {
@@ -284,7 +292,7 @@ async fn core(world: Arc<World>, seed: u64) {
             }
             stale = Some(object);
         }
-        match store.fill(uri, &bytes, stale.as_deref(), every, every) {
+        match store.fill(uri, &bytes, 0, stale.as_deref(), every, every) {
             Role::Lead(mut guard) => {
                 let content = Content {
                     key,

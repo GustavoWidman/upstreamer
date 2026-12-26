@@ -58,7 +58,6 @@ use crate::runtime::{Accepted, Core, CoreSnapshot};
 use bytes::{Buf, Bytes, BytesMut};
 use std::future::{Future, poll_fn};
 use std::io::{self, IoSlice};
-use std::os::fd::AsFd;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -658,15 +657,12 @@ async fn send_file(
     };
     sock.write_all_vectored(&mut [IoSlice::new(head)]).await?;
     let len = file.range.end - file.range.start;
-    let n = sock
-        .sendfile(file.file.as_fd(), file.range.start, len)
-        .await?;
-    *sent = n;
-    if n == len {
-        Ok(())
-    } else {
-        Err(io::ErrorKind::UnexpectedEof.into())
+    let done = sock.sendfile(file.fd(), file.range.start, len, sent).await;
+    if *sent == len {
+        return Ok(());
     }
+    file.blame(file.range.start + *sent);
+    done.and(Err(io::ErrorKind::UnexpectedEof.into()))
 }
 
 /// Writes all of `bufs`; with `last`, as the last bytes of the stream.

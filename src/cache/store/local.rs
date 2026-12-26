@@ -5,28 +5,45 @@
 //! has and for what it has not. When it differs, the page is made again under the shard's lock.
 
 use super::index::Slot;
-use super::segment::Segment;
+use super::segment::{Extent, Segment};
 use super::{SMALL_BODY, Store};
 use bytes::Bytes;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
+use std::io;
+use std::os::fd::BorrowedFd;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-/// Pages a core keeps. They hold references and no copies: some 300 bytes an object, and the
-/// segments the objects are in, which is why [`Local::keep`] drops pages of evicted objects.
+/// Pages a core keeps. They hold references: some 300 bytes an object, and the segments the
+/// objects are in, which is why [`Local::keep`] drops pages of evicted objects.
 const MAX_PAGES: usize = 4096;
+/// Bytes of small bodies that a core's pages hold copies of, of a store that has them on disk.
+const MAX_READ: usize = 8 * super::MIB;
 
 /// A stored response, as one core has it. It stays readable whatever happens to the store.
 pub(crate) struct Object<M> {
     pub(super) uri: u64,
     pub(super) slot: Slot<M>,
-    /// Counted by this core alone, however many responses share it.
-    body: Bytes,
+    body: Held,
     /// Whether the index knows that the object is used, in the epoch of its page.
     marked: Cell<bool>,
+}
+
+/// An object's body. Its bytes are counted by this core alone, however many responses share them.
+enum Held {
+    Memory(Bytes),
+    /// Read from the disk once, if it is a small one.
+    Disk(OnceCell<Bytes>),
+}
+
+/// A stored body to send.
+pub(crate) enum Stored {
+    Bytes(Bytes),
+    /// From this place on in a file.
+    File(Reading, u64),
 }
 
 impl<M> Object<M> {
@@ -38,41 +55,86 @@ impl<M> Object<M> {
         &self.slot.meta
     }
 
+    /// Bytes this has read from the disk.
+    fn read_len(&self) -> usize {
+        match &self.body {
+            Held::Memory(_) => 0,
+            Held::Disk(read) => read.get().map_or(0, Bytes::len),
+        }
+    }
+
     pub fn body_len(&self) -> usize {
-        self.body.len()
+        self.slot.body.len()
     }
 
     /// The body. One over [`SMALL_BODY`] keeps its segment from being evicted until the last
     /// clone or slice of what this returns drops; that costs an allocation and a counter that
     /// other cores share, so a response calls this once, and not at all if it sends no body.
-    pub fn body(&self) -> Bytes {
-        if self.body.len() <= SMALL_BODY {
-            return self.body.clone();
+    pub fn body(&self) -> Stored {
+        let body = match &self.body {
+            Held::Memory(body) => body,
+            Held::Disk(read) => match read.get() {
+                Some(read) => read,
+                None => {
+                    let body = &self.slot.body;
+                    return Stored::File(Reading::new(&body.segment), body.start() as u64);
+                }
+            },
+        };
+        if body.len() <= SMALL_BODY {
+            return Stored::Bytes(body.clone());
         }
-        let segment = self.slot.body.segment.clone();
-        segment.readers.fetch_add(1, Relaxed);
-        Bytes::from_owner(Reading {
-            body: self.body.clone(),
-            segment,
-        })
+        Stored::Bytes(Bytes::from_owner(Large {
+            body: body.clone(),
+            _reading: Reading::new(&self.slot.body.segment),
+        }))
     }
 }
 
-/// A large body on its way to a client.
-struct Reading {
-    body: Bytes,
-    segment: Arc<Segment>,
-}
+/// A segment that a large body is sent from.
+pub(crate) struct Reading(Arc<Segment>);
 
-impl AsRef<[u8]> for Reading {
-    fn as_ref(&self) -> &[u8] {
-        &self.body
+impl Reading {
+    fn new(segment: &Arc<Segment>) -> Reading {
+        segment.readers.fetch_add(1, Relaxed);
+        Reading(segment.clone())
+    }
+
+    /// The file of a [`Stored::File`].
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        self.0.file().expect("a segment on disk").fd()
+    }
+
+    /// The file could not be read: nothing in it is served from here on.
+    pub fn fail(&self, error: &io::Error) {
+        self.0.fail(error);
     }
 }
 
 impl Drop for Reading {
     fn drop(&mut self) {
-        self.segment.readers.fetch_sub(1, Relaxed);
+        self.0.readers.fetch_sub(1, Relaxed);
+    }
+}
+
+/// A large body in memory on its way to a client.
+struct Large {
+    body: Bytes,
+    _reading: Reading,
+}
+
+impl AsRef<[u8]> for Large {
+    fn as_ref(&self) -> &[u8] {
+        &self.body
+    }
+}
+
+/// An extent in memory as the owner of its bytes.
+struct Mapped(Extent);
+
+impl AsRef<[u8]> for Mapped {
+    fn as_ref(&self) -> &[u8] {
+        self.0.bytes()
     }
 }
 
@@ -87,6 +149,9 @@ struct Page<M> {
 pub(crate) struct Local<M> {
     store: Arc<Store<M>>,
     pages: RefCell<FxHashMap<u64, Page<M>>>,
+    /// Bytes read from the disk since the pages were last made to hold less than [`MAX_READ`],
+    /// and those they held then.
+    read: Cell<usize>,
 }
 
 impl<M: Copy + Send + Sync + 'static> Local<M> {
@@ -94,6 +159,7 @@ impl<M: Copy + Send + Sync + 'static> Local<M> {
         Local {
             store,
             pages: RefCell::default(),
+            read: Cell::new(0),
         }
     }
 
@@ -126,9 +192,32 @@ impl<M: Copy + Send + Sync + 'static> Local<M> {
         }
         let found = self.load(&mut pages, uri, key, matches);
         if pages.len() > MAX_PAGES {
-            make_room(&mut pages);
+            make_room(&mut pages, |_| 1, MAX_PAGES);
         }
         found
+    }
+
+    /// Reads a small body that is on the disk, so that [`Object::body`] has its bytes. False when
+    /// it cannot be read: no lookup finds the object any more.
+    pub fn read(&self, object: &Object<M>) -> bool {
+        let Held::Disk(read) = &object.body else {
+            return true;
+        };
+        let len = object.body_len();
+        if len > SMALL_BODY || read.get().is_some() {
+            return true;
+        }
+        let Ok(bytes) = object.slot.body.read(0, len) else {
+            return false;
+        };
+        let _ = read.set(bytes);
+        self.read.set(self.read.get() + len);
+        if self.read.get() > MAX_READ {
+            let held = |page: &Page<M>| page.objects.iter().map(|o| o.read_len()).sum();
+            let left = make_room(&mut self.pages.borrow_mut(), held, MAX_READ);
+            self.read.set(left);
+        }
+        true
     }
 
     /// Makes the page of `uri` again from the index, and marks the object that answers used.
@@ -146,7 +235,7 @@ impl<M: Copy + Send + Sync + 'static> Local<M> {
         let mut copies: SmallVec<[Slot<M>; 1]> = SmallVec::new();
         if let Some(slots) = index.slots.get_mut(&uri) {
             if let Some(at) = slots.iter().position(|s| Some(s.version) == latest) {
-                slots[at].used = true;
+                slots[at].used.mark();
                 slots[at..].rotate_left(1);
             }
             copies.extend(slots.iter().cloned());
@@ -164,14 +253,18 @@ impl<M: Copy + Send + Sync + 'static> Local<M> {
                 (o.slot.version, &o.slot.record, &o.slot.body)
                     == (slot.version, &slot.record, &slot.body)
             };
+            let marked = slot.used.is_marked();
             if let Some(object) = before.iter().find(same) {
-                object.marked.set(slot.used);
+                object.marked.set(marked);
                 return object.clone();
             }
             Rc::new(Object {
                 uri,
-                body: Bytes::from_owner(slot.body.clone()),
-                marked: Cell::new(slot.used),
+                body: match slot.body.segment.file() {
+                    None => Held::Memory(Bytes::from_owner(Mapped(slot.body.clone()))),
+                    Some(_) => Held::Disk(OnceCell::new()),
+                },
+                marked: Cell::new(marked),
                 slot,
             })
         });
@@ -213,16 +306,23 @@ impl<M: Copy + Send + Sync + 'static> Local<M> {
     }
 }
 
-/// Drops an eighth of the pages: first those not hit since the last time, then any.
-fn make_room<M>(pages: &mut FxHashMap<u64, Page<M>>) {
-    let mut left = pages.len();
+/// Drops pages until they weigh an eighth less than `most`: first those not hit since the last
+/// time, then any. Returns what is left.
+fn make_room<M>(
+    pages: &mut FxHashMap<u64, Page<M>>,
+    weight: impl Fn(&Page<M>) -> usize,
+    most: usize,
+) -> usize {
+    let mut left: usize = pages.values().map(&weight).sum();
     for second_chance in [true, false] {
         pages.retain(|_, page| {
-            if left <= MAX_PAGES - MAX_PAGES / 8 || second_chance && page.hit.replace(false) {
+            let weight = weight(page);
+            if left <= most - most / 8 || weight == 0 || second_chance && page.hit.replace(false) {
                 return true;
             }
-            left -= 1;
+            left -= weight;
             false
         });
     }
+    left
 }

@@ -39,11 +39,62 @@ pub(super) struct Slot<M> {
     /// The key, then the head.
     pub record: Extent,
     pub key_len: u32,
+    pub used: Used,
+    /// In the segment of the record, or in one on disk.
     pub body: Extent,
     pub meta: M,
-    /// Looked up since it was stored or last moved. Cleared only along with a new epoch, so a
-    /// core that saw it set need not set it again while the epoch lasts.
-    pub used: bool,
+}
+
+/// Whether an object was looked up since it was stored or last moved, and where the URL starts in
+/// its key.
+///
+/// The memory and the disk of a store are evicted each at its own pace, so each has a bit that it
+/// alone clears: what one has just moved is not unused to the other. A bit is cleared only along
+/// with a new epoch, so a core that saw both set need not set them again while the epoch lasts.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Used(u32);
+
+impl Used {
+    const MEMORY: u32 = 1 << 31;
+    const DISK: u32 = 1 << 30;
+    const BOTH: u32 = Used::MEMORY | Used::DISK;
+    /// No key is as long.
+    pub const MAX_KEY: usize = Used::DISK as usize - 1;
+
+    /// Not looked up yet. The URL is what the key has from `url` on.
+    pub fn new(url: usize) -> Used {
+        assert!(url <= Used::MAX_KEY);
+        Used(url as u32)
+    }
+
+    pub fn url(self) -> usize {
+        (self.0 & !Used::BOTH) as usize
+    }
+
+    pub fn mark(&mut self) {
+        self.0 |= Used::BOTH;
+    }
+
+    pub fn is_marked(self) -> bool {
+        self.0 & Used::BOTH == Used::BOTH
+    }
+
+    fn bit(segment: &Segment) -> u32 {
+        match segment.file() {
+            None => Used::MEMORY,
+            Some(_) => Used::DISK,
+        }
+    }
+
+    /// Whether it was, for whoever evicts `segment`.
+    pub fn since(self, segment: &Segment) -> bool {
+        self.0 & Used::bit(segment) != 0
+    }
+
+    /// Starts anew for whoever evicts `segment`.
+    pub fn clear(&mut self, segment: &Segment) {
+        self.0 &= !Used::bit(segment);
+    }
 }
 
 /// A fill in flight.
@@ -104,19 +155,21 @@ impl<M> Shard<M> {
 
 impl<M> Slot<M> {
     pub fn key(&self) -> &[u8] {
-        &self.record.as_ref()[..self.key_len as usize]
+        &self.record.bytes()[..self.key_len as usize]
     }
 
     pub fn head(&self) -> &[u8] {
-        &self.record.as_ref()[self.key_len as usize..]
+        &self.record.bytes()[self.key_len as usize..]
     }
 
     pub fn touches(&self, segment: &Arc<Segment>) -> bool {
         self.record.is_in(segment) || self.body.is_in(segment)
     }
 
+    /// Never for an object whose body cannot be read: a lookup misses it, and so it is absent to
+    /// a request that asks for a role.
     pub fn answers(&self, key: &[u8], matches: &impl Fn(&[u8], &M) -> bool) -> bool {
-        self.key() == key && matches(self.head(), &self.meta)
+        self.key() == key && !self.body.segment.has_failed() && matches(self.head(), &self.meta)
     }
 }
 

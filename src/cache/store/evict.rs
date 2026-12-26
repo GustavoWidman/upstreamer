@@ -1,4 +1,4 @@
-//! Eviction: the store's own thread, which keeps memory ready ahead of need.
+//! Eviction from memory: the store's own thread, which keeps memory ready ahead of need.
 //!
 //! Segments go in the order they were filled. What was looked up since it was stored moves to
 //! the youngest segment and the rest goes, so an object that is used stays and one that is not
@@ -61,20 +61,27 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
         let shard = self.shard(uri);
         let mut index = shard.lock();
         let mut slots = index.slots.get_mut(&uri).into_iter().flatten();
-        let used = slots.find(|slot| slot.used && slot.touches(segment));
+        let used = slots.find(|slot| slot.used.since(segment) && slot.touches(segment));
         if let Some(slot) = used {
-            slot.used = false;
+            slot.used.clear(segment);
             shard.bump();
             return true;
         }
         false
     }
 
-    /// Takes every slot out of `segment`: used ones move, up to half a segment of them, and the
-    /// others go.
+    /// Takes every slot out of `segment`.
     fn retire(&self, segment: &Arc<Segment>) {
-        // No slot is added to it from here on, so one pass over the shards finds all.
         self.segments.retire(segment);
+        for (uri, record, body) in self.strip(segment) {
+            self.relocate(segment, uri, record, body);
+        }
+    }
+
+    /// Takes the slots out of `segment`, which is retired: no slot is added to it any more, so one
+    /// pass over the shards finds all. Returns the used ones, up to half a segment of them, which
+    /// are left to be moved.
+    pub(super) fn strip(&self, segment: &Arc<Segment>) -> Vec<(u64, Extent, Extent)> {
         let mut room = segment.len() / 2;
         let mut moving = Vec::new();
         for shard in &self.shards {
@@ -88,7 +95,7 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
                     let parts = [&slot.record, &slot.body];
                     let inside = parts.into_iter().filter(|part| part.is_in(segment));
                     let len: usize = inside.map(Extent::len).sum();
-                    if slot.used && len <= room {
+                    if slot.used.since(segment) && len <= room {
                         room -= len;
                         moving.push((uri, slot.record.clone(), slot.body.clone()));
                         return true;
@@ -105,20 +112,32 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
             self.evictions.fetch_add(gone.len() as u64, Relaxed);
             self.forget(gone);
         }
-        for (uri, record, body) in moving {
-            self.relocate(segment, uri, record, body);
-        }
+        moving
     }
 
-    /// Copies what `segment` has of an object, and points the object's slot at the copy. The
-    /// slot may have changed since `record` and `body` were read from it: a part of it that is
-    /// another one by now stays as it is, and a slot that is gone stays gone.
+    /// Copies what `segment`, one in memory, has of an object, and points the object's slot at
+    /// the copy.
     pub(super) fn relocate(&self, segment: &Arc<Segment>, uri: u64, record: Extent, body: Extent) {
         let inside = |part: &Extent| if part.is_in(segment) { part.len() } else { 0 };
         let (first, second) = (inside(&record), inside(&body));
         let parts = [&record, &body].into_iter().filter(|p| p.is_in(segment));
-        let copy = self.write(uri, first + second, parts.map(|part| part.as_ref()));
+        let copy = self.write(uri, first + second, parts.map(Extent::bytes));
         let copy = copy.map(|copy| copy.split_at(first));
+        self.repoint(segment, uri, (&record, &body), copy);
+    }
+
+    /// Points the slot of an object that was moved out of `segment` at the copy, or removes it
+    /// if there is none. The slot may have changed since the record and the body in `old` were
+    /// read from it: a part of it that is another one by now stays as it is, and a slot that is
+    /// gone stays gone.
+    pub(super) fn repoint(
+        &self,
+        segment: &Arc<Segment>,
+        uri: u64,
+        old: (&Extent, &Extent),
+        copy: Option<(Extent, Extent)>,
+    ) {
+        let (record, body) = old;
 
         let shard = self.shard(uri);
         let mut gone = Vec::new();
@@ -126,7 +145,7 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
         if let Some(slots) = index.slots.get_mut(&uri) {
             slots.retain(|slot: &mut Slot<M>| {
                 // A slot has the record or the body it had: a new object has both new.
-                let same = slot.record == record || slot.body == body;
+                let same = slot.record == *record || slot.body == *body;
                 if !same || !slot.touches(segment) {
                     return true;
                 }
@@ -134,13 +153,13 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
                     gone.push(slot.clone());
                     return false;
                 };
-                if slot.record == record && record.is_in(segment) {
+                if slot.record == *record && record.is_in(segment) {
                     slot.record = new_record.clone();
                 }
-                if slot.body == body && body.is_in(segment) {
+                if slot.body == *body && body.is_in(segment) {
                     slot.body = new_body.clone();
                 }
-                slot.used = false;
+                slot.used.clear(segment);
                 true
             });
             if slots.is_empty() {
