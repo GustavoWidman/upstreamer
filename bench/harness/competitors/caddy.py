@@ -2,14 +2,20 @@ from ..scenarios import CLIENT_HEADER, HEALTH_INTERVAL_S, HEALTH_PATH, METRICS_P
 from ..servers import ALL, Context, Server, exe
 
 F = Feature
+CACHE_BUILD = "caddy-cache"
 NO_LIMIT = "rate limiting is the third-party caddy-ratelimit module, not in the pinned build"
+
+
+def program(ctx: Context) -> str:
+    """The build with the cache plugin where the scenario needs it, the vendor's own elsewhere."""
+    return CACHE_BUILD if F.CACHE in ctx.features else "caddy"
 
 
 def features(ctx: Context) -> dict[str, str]:
     f = ctx.features
     v = ctx.values()
     upstreams = [v["origin"]]
-    glob, servers, proxy, sites = [], [], [], []
+    glob, servers, handlers, proxy, sites = [], [], [], [], []
     if f & {F.LB_ROUND_ROBIN, F.LB_LEAST, F.LB_HASH}:
         upstreams.append(v["origin2"])
     if F.LB_ROUND_ROBIN in f:
@@ -22,6 +28,9 @@ def features(ctx: Context) -> dict[str, str]:
         proxy += [f"\t\thealth_uri {HEALTH_PATH}", f"\t\thealth_interval {HEALTH_INTERVAL_S}s"]
     if F.TRUSTED in f:
         servers += [f"\t\ttrusted_proxies static {v['client_host']}/32", "\t\tclient_ip_headers X-Forwarded-For"]
+    if F.CACHE in f:
+        glob.append("\tcache {\n\t\tttl 1h\n\t\totter {\n\t\t\tconfiguration {\n\t\t\t\tsize 65536\n\t\t\t}\n\t\t}\n\t}")
+        handlers.append("\tcache")
     if F.METRICS in f:
         glob.append("\tmetrics")
         sites.append(f"\nhttp://:{v['admin_port']} {{\n\tbind {v['host']}\n\tmetrics {METRICS_PATH}\n}}")
@@ -29,6 +38,7 @@ def features(ctx: Context) -> dict[str, str]:
         "upstreams": " ".join(upstreams),
         "global_extra": "\n".join(glob),
         "servers_extra": "\n".join(servers),
+        "handlers_extra": "\n".join(handlers),
         "proxy_extra": "\n".join(proxy),
         "sites_extra": "\n".join(sites),
     }
@@ -40,17 +50,21 @@ SERVER = Server(
     capabilities=ALL,
     not_applicable={},
     template="Caddyfile",
-    argv=lambda ctx: [exe("caddy"), "run", "--config", str(ctx.config), "--adapter", "caddyfile"],
+    cache_tool=CACHE_BUILD,
+    argv=lambda ctx: [exe(program(ctx), "caddy"), "run", "--config", str(ctx.config), "--adapter", "caddyfile"],
     env=lambda ctx: {
         "GOMAXPROCS": str(ctx.workers),
         "XDG_CONFIG_HOME": str(ctx.run_dir),
         "XDG_DATA_HOME": str(ctx.run_dir),
     },
-    features=frozenset({F.LB_ROUND_ROBIN, F.LB_LEAST, F.LB_HASH, F.HEALTH, F.METRICS, F.TRUSTED}),
+    features=frozenset({F.LB_ROUND_ROBIN, F.LB_LEAST, F.LB_HASH, F.HEALTH, F.METRICS, F.TRUSTED, F.CACHE}),
     feature_na={F.LIMIT_CLIENT: NO_LIMIT, F.LIMIT_CONST: NO_LIMIT},
     feature_template="Caddyfile-features",
     feature_values=features,
     feature_tuning=(
+        "cache: caddy has no cache of its own; the cache scenarios run a build of the same version with the Caddy project's "
+        "cache-handler plugin (Souin) and its otter storage, an in-memory cache, and no other scenario does",
+        "cache: otter size 65536 entries (default 10000, not more than cache-h1-many's objects); ttl 1h, equal to the origin's max-age",
         "balanced cells: both origin addresses in reverse_proxy with lb_policy round_robin, least_conn, "
         "or header X-Client (rendezvous hashing); passive health at its default (off)",
         f"health: health_uri {HEALTH_PATH}, health_interval {HEALTH_INTERVAL_S}s",
@@ -70,6 +84,8 @@ SERVER = Server(
         "static: file_server rooted at the static dir",
     ),
     sources=(
+        "https://github.com/caddyserver/cache-handler",
+        "https://docs.souin.io/docs/storages/otter/",
         "https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#load-balancing",
         "https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#active-health-checks",
         "https://caddyserver.com/docs/caddyfile/directives/metrics",
