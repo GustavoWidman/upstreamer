@@ -382,6 +382,10 @@ pub(crate) fn serve(
                     "handed over to process {pid}; draining, at most {} ms",
                     grace.as_millis()
                 );
+                // Two processes do not hold a cache each.
+                if let Some(cache) = &current.cache {
+                    cache.store.shutdown();
+                }
                 retire(workers, grace, released, tunnels, &mut predecessor).await;
             }
         }
@@ -719,6 +723,13 @@ async fn reload(
             log_bind_failures(&failures);
             if next.plan.workers != current.plan.workers {
                 warning!("a changed worker count applies at the next restart");
+            }
+            // Every core has the next generation, so no request starts with the old store. The
+            // cores' views of it live until they are told.
+            if let Some(old) = &current.cache
+                && next.cache.as_ref().is_none_or(|new| !Arc::ptr_eq(old, new))
+            {
+                old.store.shutdown();
             }
             *current = next;
             live.adopted(current);
