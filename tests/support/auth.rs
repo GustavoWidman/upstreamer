@@ -3,6 +3,7 @@
 
 use super::clients::{Fetched, H2, H3, reserve_udp};
 use super::{Origin, Proxy, Request, Reserved, Response};
+use base64ct::{Base64Bcrypt, Encoding};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
@@ -145,4 +146,18 @@ pub fn ask(proxy: &Proxy, method: &str, path: &str, lines: &str) -> Response {
 
 pub fn get(proxy: &Proxy, path: &str, lines: &str) -> Response {
     ask(proxy, "GET", path, lines)
+}
+
+/// The bcrypt hash of `password`.
+pub fn hash(cost: u32, password: &str) -> String {
+    let salt = *b"salt of 16 bytes";
+    let made = bcrypt::bcrypt(cost, salt, format!("{password}\0").as_bytes());
+    let code = |bytes: &[u8]| Base64Bcrypt::encode_string(bytes);
+    format!("$2b${cost:02}${}{}", code(&salt), code(&made[..23]))
+}
+
+/// The request line that logs `name` in with `password`.
+pub fn login(name: &str, password: &str) -> String {
+    let coded = super::base64(format!("{name}:{password}").as_bytes());
+    format!("Authorization: Basic {coded}")
 }

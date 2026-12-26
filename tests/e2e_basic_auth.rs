@@ -3,11 +3,10 @@
 
 mod support;
 
-use base64ct::{Base64Bcrypt, Encoding};
 use serde_json::{Value, json};
 use std::io::ErrorKind;
 use std::time::Duration;
-use support::auth::{HOST, Noting, answer, ask, everywhere, get, values};
+use support::auth::{HOST, Noting, answer, ask, everywhere, get, hash, login, values};
 use support::clients::{H2, H3};
 use support::{Client, PATIENCE, Proxy, base64, eventually, site};
 
@@ -15,20 +14,6 @@ use support::{Client, PATIENCE, Proxy, base64, eventually, site};
 const QUICK: u32 = 4;
 /// As much as one may be: seconds.
 const SLOW: u32 = 15;
-
-/// The bcrypt hash of `password`.
-fn hash(cost: u32, password: &str) -> String {
-    let salt = *b"salt of 16 bytes";
-    let made = bcrypt::bcrypt(cost, salt, format!("{password}\0").as_bytes());
-    let code = |bytes: &[u8]| Base64Bcrypt::encode_string(bytes);
-    format!("$2b${cost:02}${}{}", code(&salt), code(&made[..23]))
-}
-
-/// The request line that logs `name` in with `password`.
-fn login(name: &str, password: &str) -> String {
-    let coded = base64(format!("{name}:{password}").as_bytes());
-    format!("Authorization: Basic {coded}")
-}
 
 /// A `basicAuth` step that knows `alice` with the password `a` and `bob` with `b`, and has `more`
 /// keys.

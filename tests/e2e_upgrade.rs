@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+use support::auth::{hash, login};
 use support::clients::{self, H2, H3, Reply, reserve_udp};
 use support::{Client, Origin, PATIENCE, Proxy, Reserved, ok};
 
@@ -754,6 +755,41 @@ fn requests_in_flight_finish_on_the_old_process_while_the_new_one_serves() {
         reads_udp(new, tls.port()),
         "the new process took the UDP sockets"
     );
+    stop_successor(&proxy, new);
+}
+
+/// The old process ends once the login that it hashes has its answer, and the new one, which
+/// remembers nobody, has threads of its own.
+#[test]
+fn a_login_is_answered_by_the_process_that_hashes_it() {
+    let program = Program::install();
+    let dir = tempfile::tempdir().unwrap();
+    let tls = reserve_udp();
+    let users = json!({ "users": { "alice": hash(14, "a") } });
+    let mut proxy = Proxy::start_program(
+        &program.path,
+        sites(
+            &dir,
+            tls.addr,
+            json!([{ "basicAuth": users }, { "respond": { "body": "in" } }]),
+        ),
+        json!({ "timeouts": { "shutdown": "15s" } }),
+    );
+    let request = |lines: &str| format!("GET / HTTP/1.1\r\nHost: x\r\n{lines}\r\n\r\n");
+    let mut old = proxy.client();
+    let alice = request(&login("alice", "a"));
+    old.send(alice.as_bytes()).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+
+    program.replace();
+    proxy.signal(libc::SIGHUP);
+    let new = handed_over(&proxy);
+    assert_eq!(proxy.client().roundtrip(&request("X-A: b")).status, 401);
+    assert_eq!(proxy.client().roundtrip(&alice).text(), "in");
+    assert_eq!(old.response(false).unwrap().text(), "in");
+    drop(old);
+    let status = proxy.exit_within(PATIENCE).expect("the old process exits");
+    assert!(status.success(), "{status}");
     stop_successor(&proxy, new);
 }
 
