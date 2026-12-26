@@ -376,7 +376,10 @@ impl<'a> Step<'a> {
                     _ => {}
                 }
             }
-            match self.role(ex, query, found.as_deref()) {
+            // Of requests that each need an answer of the origin, one waiting for the other would
+            // have them answered one by one.
+            let each = found.as_ref().is_some_and(|o| o.meta().never_fresh());
+            match self.role(ex, query, found.as_deref(), !each) {
                 Role::Lead(guard) => {
                     return self
                         .lead(origin, ex, body, interim, resp, asking, guard, found)
@@ -424,7 +427,15 @@ impl<'a> Step<'a> {
         }
     }
 
-    fn role(&self, ex: &Exchange, query: Query, stale: Option<&Object>) -> Role<Freshness> {
+    /// What to do about a key that nothing fresh answers. Without `join`, the request does not
+    /// wait for another's response but validates `stale` for itself.
+    fn role(
+        &self,
+        ex: &Exchange,
+        query: Query,
+        stale: Option<&Object>,
+        join: bool,
+    ) -> Role<Freshness> {
         let fields = &ex.req.fields;
         let store = &self.cache.shared.store;
         let key = ex.arena.get(query.key);
@@ -439,8 +450,14 @@ impl<'a> Step<'a> {
         if alone {
             return Role::Alone;
         }
-        let shares = shares(ex, query.asked, self.now());
-        store.fill(query.uri, key, stale, answers(ex, query.asked), shares)
+        let matches = answers(ex, query.asked);
+        match stale.filter(|_| !join) {
+            Some(stale) => store.validate(query.uri, key, stale, matches),
+            None => {
+                let shares = shares(ex, query.asked, self.now());
+                store.fill(query.uri, key, stale, matches, shares)
+            }
+        }
     }
 
     /// Asks the origin for a response to store. With a stale one that has a validator, asks
@@ -693,7 +710,7 @@ impl<'a> Step<'a> {
         if !std::ptr::eq(&*snap, self.snap) {
             return;
         }
-        let Role::Lead(guard) = self.role(ex, query, Some(stale)) else {
+        let Role::Lead(guard) = self.role(ex, query, Some(stale), true) else {
             return;
         };
         let mut ex = ex.fork();

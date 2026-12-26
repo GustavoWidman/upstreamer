@@ -143,19 +143,21 @@ impl<M> Index<M> {
             .max_by_key(|slot| slot.version)
     }
 
-    /// Joins the latest fill whose response the request may share, or registers another.
+    /// Joins the latest fill whose response the request may share, or registers another. Without
+    /// `shares`, only the latter.
     pub fn join(
         &mut self,
         uri: u64,
         key: &Arc<[u8]>,
-        shares: &impl Fn(&[u8], &M) -> bool,
+        shares: Option<&impl Fn(&[u8], &M) -> bool>,
         may_lead: bool,
     ) -> Joined<M> {
         let now = Instant::now();
         let of_key = self.fills.iter().filter(|f| f.uri == uri && f.key == *key);
         let joinable = of_key
             .clone()
-            .filter(|f| now - f.started < JOINABLE && f.may_answer(shares))
+            .filter(|f| now - f.started < JOINABLE)
+            .filter(|f| shares.is_some_and(|shares| f.may_answer(shares)))
             .max_by_key(|f| f.version);
         if let Some(fill) = joinable {
             return if self.marked(uri, key) {

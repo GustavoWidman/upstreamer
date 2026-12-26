@@ -492,6 +492,11 @@ impl Freshness {
         (self.authorized || !asked.authorization) && (self.stated || !asked.cookie)
     }
 
+    /// Whether it was stale when it was received: each use of it takes an answer of the origin.
+    pub fn never_fresh(&self) -> bool {
+        self.validate || self.initial_age >= self.lifetime
+    }
+
     /// `current_age` (RFC 9111 §4.2.3): the value of the Age field of an answer sent `now`.
     pub fn age(&self, now: i64) -> u32 {
         let resident_time = now.saturating_sub(self.received).max(0);
