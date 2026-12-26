@@ -522,7 +522,7 @@ fn field_byte(b: u8) -> bool {
 
 impl Chunked {
     pub fn scan(&mut self, input: &[u8]) -> Result<Scan, ParseError> {
-        Ok(match self.advance(input, |_| {})? {
+        Ok(match self.advance(input, |_| {}, |_| {})? {
             Some(end) => Scan::End(end),
             None => Scan::More,
         })
@@ -535,29 +535,36 @@ impl Chunked {
         input: &[u8],
         out: &mut smallvec::SmallVec<[Range<usize>; 4]>,
     ) -> Result<(usize, bool), ParseError> {
-        Ok(match self.advance(input, |r| out.push(r))? {
+        Ok(match self.advance(input, |r| out.push(r), |_| {})? {
             Some(end) => (end, true),
             None => (input.len(), false),
         })
     }
 
-    /// [`Chunked::scan`] for a reader that wants to know how many bytes of `input` are data.
-    pub fn measure(&mut self, input: &[u8]) -> Result<u64, ParseError> {
+    /// [`Chunked::scan`] for a reader that wants to know how many bytes of `input` are data, and
+    /// how many come before the trailers: all up to the end of the last chunk's size line.
+    pub fn measure(&mut self, input: &[u8]) -> Result<(u64, usize), ParseError> {
+        use ChunkState::*;
         let mut data = 0;
-        self.advance(input, |r| data += r.len() as u64)?;
-        Ok(data)
+        let mut chunks = match self.state {
+            Size | Ext | SizeLf | Data | DataCr | DataLf => input.len(),
+            TrailerStart | Trailer | TrailerLf | EndLf | Done => 0,
+        };
+        self.advance(input, |r| data += r.len() as u64, |end| chunks = end)?;
+        Ok((data, chunks))
     }
 
     pub fn is_done(&self) -> bool {
         self.state == ChunkState::Done
     }
 
-    /// Runs the state machine over `input`, reporting data ranges; `Some(n)` when the message
-    /// ended after `n` bytes.
+    /// Runs the state machine over `input`, reporting data ranges, and where the trailer
+    /// section starts; `Some(n)` when the message ended after `n` bytes.
     fn advance(
         &mut self,
         input: &[u8],
         mut data: impl FnMut(Range<usize>),
+        mut trailers: impl FnMut(usize),
     ) -> Result<Option<usize>, ParseError> {
         use ChunkState::*;
         if self.state == Done {
@@ -600,6 +607,7 @@ impl Chunked {
                     Ext
                 }
                 (SizeLf, b'\n') if self.remaining_in_chunk == 0 => {
+                    trailers(i);
                     self.count = 0;
                     TrailerStart
                 }

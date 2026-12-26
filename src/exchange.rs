@@ -158,6 +158,14 @@ impl CacheResult {
     }
 }
 
+/// What the auth steps of a site know and note about a request.
+#[derive(Debug, Default)]
+pub(crate) struct Auth {
+    /// The path an origin acts on and the query, as the client asked for them: what the auth
+    /// server is asked about, whatever steps make of the target.
+    pub uri: ASpan,
+}
+
 #[derive(Debug)]
 pub(crate) struct Exchange {
     pub req: RequestHead,
@@ -189,6 +197,8 @@ pub(crate) struct Exchange {
     pub unanswered: bool,
     /// Set by a cached proxy step.
     pub cache: Option<CacheResult>,
+    /// `Some` on a site with an auth step.
+    pub auth: Option<Box<Auth>>,
     /// The upstream attempt as metrics see it; written only while metrics are collected.
     pub upstream: crate::observe::Upstream,
     /// Scratch for serialising heads this exchange writes (upstream request, h1 response);
@@ -218,6 +228,7 @@ impl Exchange {
             refused: None,
             unanswered: false,
             cache: None,
+            auth: None,
             upstream: Default::default(),
             out: Vec::new(),
             spare_head: None,
@@ -247,6 +258,7 @@ impl Exchange {
         self.refused = None;
         self.unanswered = false;
         self.cache = None;
+        self.auth = None;
         self.out.clear();
     }
     /// An exchange of its own for a second request like this one, which this one's proxy step
@@ -378,12 +390,13 @@ mod tests {
             by: RefusedBy::Limit,
             retry_after: 2,
         });
+        ex.auth = Some(Box::default());
         let addr = &*ex as *const Exchange;
         pool.put(ex);
         let ex = pool.take(conn(), 3);
         assert_eq!(&*ex as *const Exchange, addr);
         assert_eq!(ex.vars.as_slice(), &[None, None, None]);
-        assert!(ex.error.is_none());
+        assert!(ex.error.is_none() && ex.auth.is_none());
         assert_eq!(ex.pending.max_body, None);
         assert_eq!(ex.client, conn().remote.ip());
         assert_eq!(

@@ -4,7 +4,9 @@
 //! copies from the server's answer ([`Identity`]). No client may send those itself, to any
 //! site: a site without a step may proxy to an origin that trusts them.
 
-use crate::msg::Fields;
+use crate::exchange::{Auth, Exchange};
+use crate::msg::{BadPath, Fields};
+use crate::plan::SitePlan;
 
 /// The request fields that the auth steps of a config write, `Authorization` aside: a client
 /// may send that one, and a step that writes it replaces it.
@@ -42,6 +44,24 @@ impl Identity {
             field.live = !self.names.iter().any(|folded| spells(name, folded));
         }
     }
+}
+
+/// Readies a request for the steps of a config with auth steps, before the first one: it has
+/// no identity field the client chose, and where `site` guards paths, its path is the one an
+/// origin acts on. An error is a path that two origins could read as different ones.
+pub(crate) fn prepare(
+    identity: &Identity,
+    site: &SitePlan,
+    ex: &mut Exchange,
+) -> Result<(), BadPath> {
+    identity.strip(&mut ex.req.fields);
+    if site.guarded {
+        ex.req.judge_path()?;
+        let Exchange { req, arena, .. } = &mut *ex;
+        let uri = arena.build(|out| req.write_clean_target(out));
+        ex.auth = Some(Box::new(Auth { uri }));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

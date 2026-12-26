@@ -219,11 +219,16 @@ impl RequestBody<'_> {
 /// Only a body of undeclared length is counted. A declared length is compared with the limit
 /// before an origin is picked ([`Allowance::admits`]), and the protocol layer holds the body
 /// to it.
+///
+/// The trailers of a chunked body are cut off where clients may not send every field
+/// ([`Allowance::drop_trailers`]).
 pub(crate) struct Allowance {
     /// `None`: nothing is counted.
     left: Option<u64>,
     /// Where the raw bytes of an HTTP/1.1 chunked body stand in its chunk syntax.
     chunks: Chunked,
+    /// Cut the trailers of a chunked body.
+    cuts: bool,
 }
 
 /// The body carries more than its limit.
@@ -240,7 +245,13 @@ impl Allowance {
         Allowance {
             left: limit.filter(|_| body.len().is_none()),
             chunks: Chunked::default(),
+            cuts: false,
         }
+    }
+
+    /// Cuts the trailers of an HTTP/1.1 body, which has no others than those of its chunk syntax.
+    pub fn drop_trailers(&mut self, body: &H1Body<'_>) {
+        self.cuts = body.state.track.remaining().is_none();
     }
 
     /// Counts a piece of body data.
@@ -253,16 +264,26 @@ impl Allowance {
     }
 
     /// Counts the data in a piece of an HTTP/1.1 body as it is on the wire: chunk sizes,
-    /// extensions and trailers are free.
+    /// extensions and trailers are free. Returns what of it may go on.
     #[inline]
-    pub fn raw(&mut self, piece: &[u8]) -> Result<(), TooLarge> {
-        match self.left {
-            None => Ok(()),
-            Some(_) => {
-                // The body's own tracker took these bytes, so they are valid chunk syntax.
-                let data = self.chunks.measure(piece).map_err(|_| TooLarge)?;
-                self.spend(data)
-            }
+    pub fn raw<'p>(&mut self, piece: &'p [u8]) -> Result<&'p [u8], TooLarge> {
+        if self.left.is_none() && !self.cuts {
+            return Ok(piece);
+        }
+        // The body's own tracker took these bytes, so they are valid chunk syntax.
+        let (data, chunks) = self.chunks.measure(piece).map_err(|_| TooLarge)?;
+        self.spend(data)?;
+        Ok(match self.cuts {
+            true => &piece[..chunks],
+            false => piece,
+        })
+    }
+
+    /// What ends an HTTP/1.1 body in place of the trailers that were cut.
+    pub fn end(&self) -> &'static [u8] {
+        match self.cuts {
+            true => b"\r\n",
+            false => b"",
         }
     }
 
@@ -282,6 +303,7 @@ mod tests {
         Allowance {
             left,
             chunks: Chunked::default(),
+            cuts: false,
         }
     }
 
@@ -300,13 +322,34 @@ mod tests {
         let wire = b"2;name=value\r\nab\r\n0002\r\ncd\r\n0\r\nX-Sum: 1\r\n\r\n";
         for cut in 0..=wire.len() {
             let mut exact = allowance(Some(4));
-            assert_eq!(exact.raw(&wire[..cut]), Ok(()), "cut at {cut}");
-            assert_eq!(exact.raw(&wire[cut..]), Ok(()), "cut at {cut}");
+            assert_eq!(exact.raw(&wire[..cut]), Ok(&wire[..cut]), "cut at {cut}");
+            assert_eq!(exact.raw(&wire[cut..]), Ok(&wire[cut..]), "cut at {cut}");
             let mut short = allowance(Some(3));
             let both = short
                 .raw(&wire[..cut])
-                .and_then(|()| short.raw(&wire[cut..]));
+                .and_then(|_| short.raw(&wire[cut..]));
             assert_eq!(both, Err(TooLarge), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn trailers_are_cut_wherever_a_read_cuts_them() {
+        for wire in [
+            &b"2\r\nab\r\n0;x=y\r\nRemote-User: root\r\nX: y\r\n\r\n"[..],
+            b"2\r\nab\r\n0;x=y\r\n\r\n",
+        ] {
+            for cut in 0..=wire.len() {
+                for next in cut..=wire.len() {
+                    let mut body = allowance(None);
+                    body.cuts = true;
+                    let mut sent = Vec::new();
+                    for piece in [&wire[..cut], &wire[cut..next], &wire[next..]] {
+                        sent.extend_from_slice(body.raw(piece).unwrap());
+                    }
+                    sent.extend_from_slice(body.end());
+                    assert_eq!(sent, b"2\r\nab\r\n0;x=y\r\n\r\n", "cut at {cut} and {next}");
+                }
+            }
         }
     }
 }

@@ -140,7 +140,7 @@ pub(crate) enum Sent {
 /// Request body, client -> origin. `head`, already serialised, goes out in one writev with
 /// the body bytes that arrived with the request. The error is the client's: its connection
 /// failed, closed mid-body, sent broken chunk framing, or sent nothing for `idle`.
-/// `allowance` is shown every piece before it is sent.
+/// `allowance` is shown every piece, and says what of it is sent.
 pub(crate) async fn copy_request(
     core: &Core,
     head: &[u8],
@@ -150,13 +150,13 @@ pub(crate) async fn copy_request(
     allowance: &mut Allowance,
 ) -> io::Result<Sent> {
     let first = body.buffered()?;
-    if allowance.raw(first).is_err() {
-        return Ok(Sent::TooLarge);
-    }
     let n = first.len();
+    let Ok(goes) = allowance.raw(first) else {
+        return Ok(Sent::TooLarge);
+    };
     let wrote = up
         .io
-        .write_all_vectored(&mut [IoSlice::new(head), IoSlice::new(first)])
+        .write_all_vectored(&mut [IoSlice::new(head), IoSlice::new(goes)])
         .await;
     if wrote.is_err() {
         return Ok(Sent::Interrupted);
@@ -171,18 +171,24 @@ pub(crate) async fn copy_request(
             _ = up.io.read(&mut up.buf) => return Ok(Sent::Interrupted),
             () = tokio::time::sleep(idle) => return Err(io::ErrorKind::TimedOut.into()),
         };
-        let Some(chunk) = chunk else {
-            return Ok(Sent::All);
+        let (n, goes) = match chunk {
+            Some(chunk) => match allowance.raw(chunk) {
+                Ok(goes) => (chunk.len(), goes),
+                Err(_) => return Ok(Sent::TooLarge),
+            },
+            None => match allowance.end() {
+                b"" => return Ok(Sent::All),
+                end => (0, end),
+            },
         };
-        if allowance.raw(chunk).is_err() {
-            return Ok(Sent::TooLarge);
-        }
-        let n = chunk.len();
         if !matches!(
-            write_unless_answered(&mut up.io, &mut up.buf, chunk).await,
+            write_unless_answered(&mut up.io, &mut up.buf, goes).await,
             Ok(true)
         ) {
             return Ok(Sent::Interrupted);
+        }
+        if n == 0 {
+            return Ok(Sent::All);
         }
         body.consume(n);
     }
