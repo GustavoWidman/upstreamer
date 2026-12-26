@@ -1,6 +1,7 @@
 import os
 
 from ..scenarios import Capability as C
+from ..scenarios import Feature
 from ..servers import ALL, Server, exe
 
 # The event MPM closes every keep-alive connection of a child whose workers are
@@ -27,6 +28,16 @@ SERVER = Server(
     template="httpd.conf",
     argv=lambda ctx: [exe("httpd"), "-DFOREGROUND", "-f", str(ctx.config)],
     env=env,
+    features=frozenset({Feature.CACHE}),
+    feature_template="httpd-cache.conf",
+    feature_tuning=(
+        "cache: mod_cache with mod_cache_disk, the storage the caching guide describes for responses, in files under "
+        "the run directory read through the page cache; CacheQuickHandler on (default) answers before any other phase",
+        "cache: CacheMaxFileSize 4 MiB (default 1,000,000 bytes, below the 1 MiB response); CacheDirLevels 2 and "
+        "CacheDirLength 1; EnableSendfile On for cleartext hits, EnableMMAP on (default)",
+        "cache: mod_cache_socache is the other storage; it copies each response out of a shared-memory segment under a mutex and "
+        "is documented for small responses (CacheSocacheMaxSize 100 KB by default), so one storage could not run every scenario",
+    ),
     tuning=(
         "event MPM: StartServers = ServerLimit = profile vCPUs, ThreadLimit = ThreadsPerChild 1024, MaxRequestWorkers = MaxSpareThreads = vCPUs x 1024, MinSpareThreads 1 (no process churn)",
         "AsyncRequestWorkerFactor 16: per-child connection cap 1024 + 16 x idle workers admits all 10k idle-tls connections even on one child",
@@ -40,6 +51,9 @@ SERVER = Server(
         "static: EnableSendfile On, mime types from the package's conf/mime.types",
     ),
     sources=(
+        "https://httpd.apache.org/docs/2.4/caching.html",
+        "https://httpd.apache.org/docs/2.4/mod/mod_cache.html",
+        "https://httpd.apache.org/docs/2.4/mod/mod_cache_disk.html",
         "https://httpd.apache.org/docs/2.4/mod/event.html#asyncrequestworkerfactor",
         "https://httpd.apache.org/docs/2.4/mod/mpm_common.html",
         "https://httpd.apache.org/docs/2.4/misc/perf-tuning.html",
