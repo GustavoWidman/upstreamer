@@ -8,8 +8,8 @@ use super::thread::{Sealed, Thread, Writer};
 use super::*;
 use crate::log::info;
 use std::collections::{HashMap, HashSet};
-use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::fs::{DirBuilder, File, OpenOptions, Permissions, TryLockError};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
 const INDEX: &str = "index";
 /// An index that is being written.
@@ -89,9 +89,14 @@ impl<M: Meta> Thread<M> {
     /// to go by.
     fn take_index(&self) -> io::Result<io::Result<Saved<File>>> {
         let path = self.files.dir.join(INDEX);
-        let file = match File::open(&path) {
+        let file = match file::open_own(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Ok(Err(io::Error::other("there is no index")));
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                // It is not loaded the next time either, if it cannot be deleted.
+                let _ = std::fs::remove_file(path);
+                return Ok(Err(e));
             }
             file => file?,
         };
@@ -207,9 +212,27 @@ impl<M: Meta> Thread<M> {
     fn try_directory(&self) -> io::Result<Option<File>> {
         let mut dir = DirBuilder::new();
         dir.recursive(true).mode(0o700).create(&self.files.dir)?;
+        let path = self.files.dir.join("lock");
         let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(false).mode(0o600);
-        let lock = options.open(self.files.dir.join("lock"))?;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let made = options
+            .clone()
+            .write(true)
+            .create(true)
+            .mode(0o644)
+            .open(&path);
+        // One that another user made can still be locked, if it can be read.
+        let lock = match made {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                options.read(true).open(&path)?
+            }
+            made => {
+                let lock = made?;
+                // Whatever the umask is.
+                let _ = lock.set_permissions(Permissions::from_mode(0o644));
+                lock
+            }
+        };
         match lock.try_lock() {
             Ok(()) => Ok(Some(lock)),
             Err(TryLockError::WouldBlock) => Ok(None),
@@ -365,8 +388,10 @@ impl<M: Meta> Thread<M> {
         let names: Vec<_> = names.collect();
 
         let new = self.files.dir.join(NEW_INDEX);
+        // Whoever has put one there would have what is written to it.
+        let _ = std::fs::remove_file(&new);
         let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true).mode(0o600);
+        options.write(true).create_new(true).mode(0o600);
         let file = options.open(&new)?;
         saved::write(&file, token, &names, objects)?;
         let at_stop = token.is_none();

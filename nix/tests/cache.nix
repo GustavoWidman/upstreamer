@@ -22,6 +22,7 @@ in
 
   nodes.server =
     let
+      gid = 4000;
       # The same program as another file in another store path. The appended bytes keep it
       # another file where the store links files of equal content together.
       next = pkgs.runCommand "upstreamer-next" { meta.mainProgram = "upstreamer"; } ''
@@ -37,12 +38,15 @@ in
       virtualisation.fileSystems."/small" = {
         device = "tmpfs";
         fsType = "tmpfs";
-        # The unit's user is a dynamic one, so nothing can be given to it here.
+        # The unit's user is a dynamic one, so the directory is a group's that the unit is in.
         options = [
           "size=48M"
-          "mode=1777"
+          "mode=0770"
+          "gid=${toString gid}"
         ];
       };
+      users.groups.pages = { inherit gid; };
+      systemd.services.upstreamer.serviceConfig.SupplementaryGroups = [ "pages" ];
       networking.hosts."127.0.0.1" = [ host ];
       environment.systemPackages = [ pkgs.curl ];
 
@@ -122,7 +126,7 @@ in
 
     with subtest("the files are the service's alone"):
         assert server.succeed(f"stat -L -c %a {directory}").strip() == "700"
-        modes = server.succeed(f"stat -c %a {directory}/lock {directory}/*.seg").split()
+        modes = server.succeed(f"stat -c %a {directory}/*.seg").split()
         assert set(modes) == {"600"}, modes
 
     with subtest("a restart keeps what is stored, and needs no origin for it"):

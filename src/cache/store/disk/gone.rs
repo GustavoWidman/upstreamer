@@ -10,6 +10,7 @@
 //! the file when it would grow too long, or when the disk is full. So does one that nobody locks and
 //! that has no end: its process could not tell everything.
 
+use super::super::file::open_own;
 use super::saved::Token;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, Write};
@@ -107,9 +108,11 @@ impl Listener {
                 continue;
             }
             let path = entry.path();
-            match File::open(&path) {
+            match open_own(&path) {
                 // Another process that listens has heard its end.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                // Another user's has nothing to say about what this one asked the origin for.
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
                 file => all.push(Listener {
                     file: file?,
                     path,

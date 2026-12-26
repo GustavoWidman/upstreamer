@@ -849,6 +849,90 @@ fn a_file_that_is_missing_or_cut_costs_its_own_objects() {
     assert_eq!(errors, Some(1), "of the one that is there");
 }
 
+/// In a directory that others can write to, someone else could choose what is served.
+#[test]
+fn nothing_is_loaded_that_someone_else_could_have_written() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let writable = |path: &Path| {
+        let everyone = std::fs::Permissions::from_mode(0o666);
+        std::fs::set_permissions(path, everyone).unwrap();
+    };
+    let link = |path: &Path| {
+        let there = path.with_extension("there");
+        std::fs::rename(path, &there).unwrap();
+        symlink(there, path).unwrap();
+    };
+    // Opening one waits for whoever writes to it.
+    let pipe = |path: &Path| {
+        std::fs::remove_file(path).unwrap();
+        let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: a system call on a string that ends in a zero.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    };
+    let ways: [&dyn Fn(&Path); 3] = [&writable, &link, &pipe];
+    for change in ways {
+        for of_index in [true, false] {
+            let mut store = store();
+            assert!(put_url(&store, "/a", b"a", b"body"));
+            store.stop(STOP);
+            match of_index {
+                true => change(&index_of(store.path())),
+                false => change(&store.segments()[0]),
+            }
+            store.store = open_in(store.path());
+            opened(&store);
+            assert!(!has(&Local::new(store.clone()), "/a"));
+            assert!(!index_of(store.path()).exists() && store.segments().is_empty());
+        }
+    }
+}
+
+/// The names of its files are known to whoever can write to the directory.
+#[test]
+fn nothing_is_written_through_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, other) = (dir.path().join("cache"), dir.path().join("other"));
+    std::fs::create_dir(&cache).unwrap();
+    std::os::unix::fs::symlink(&other, cache.join("lock")).unwrap();
+    let store = open_in(&cache);
+    eventually("it says so", || store.stats().disk_errors > Some(0));
+    assert!(!other.exists() && store.is(Phase::Loading));
+    store.shutdown();
+    std::fs::remove_file(cache.join("lock")).unwrap();
+
+    std::fs::write(&other, b"mine").unwrap();
+    std::os::unix::fs::symlink(&other, cache.join("index.new")).unwrap();
+    let store = open_in(&cache);
+    opened(&store);
+    std::os::unix::fs::symlink(&other, cache.join("index.new")).unwrap();
+    assert!(put_url(&store, "/a", b"a", b"body"));
+    store.stop(STOP);
+    assert_eq!(std::fs::read(&other).unwrap(), b"mine");
+    let store = open_in(&cache);
+    opened(&store);
+    assert!(has(&Local::new(store.clone()), "/a"));
+    store.shutdown();
+}
+
+/// As the files are for a service whose user has got another number since.
+#[test]
+fn files_of_another_user_do_not_keep_a_store_from_opening() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut store = store();
+    assert!(put_url(&store, "/a", b"a", b"body"));
+    store.stop(STOP);
+    let gone = "gone-of-another";
+    std::fs::write(store.path().join(gone), b"").unwrap();
+    for (name, mode) in [("lock", 0o444), ("index", 0), (gone, 0)] {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(store.path().join(name), mode).unwrap();
+    }
+    store.store = open_in(store.path());
+    opened(&store);
+    assert!(put_url(&store, "/b", b"a", b"body"));
+    assert!(has(&restart(&mut store), "/b"));
+}
+
 /// What is invalidated while the index is read is removed before anyone can ask for it.
 #[test]
 fn an_invalidation_while_the_store_loads_is_not_lost() {
