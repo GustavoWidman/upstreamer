@@ -757,6 +757,68 @@ fn requests_in_flight_finish_on_the_old_process_while_the_new_one_serves() {
     stop_successor(&proxy, new);
 }
 
+/// Two processes do not hold a cache each: the old one gives its own up while it drains, and
+/// the new one starts with an empty one.
+#[test]
+fn the_old_process_gives_its_cache_up_when_the_new_one_takes_over() {
+    let (reached, release) = (Arc::new(AtomicUsize::new(0)), Gate::default());
+    let answered = Arc::new(AtomicUsize::new(0));
+    let origin = Origin::answering({
+        let (reached, release, answered) = (reached.clone(), release.clone(), answered.clone());
+        move |request| {
+            if request.line().contains("/slow") {
+                reached.fetch_add(1, Ordering::SeqCst);
+                release.wait(PATIENCE);
+            } else {
+                answered.fetch_add(1, Ordering::SeqCst);
+            }
+            b"HTTP/1.1 200 OK\r\nCache-Control: max-age=600\r\nContent-Length: 4\r\n\r\npage"
+                .to_vec()
+        }
+    });
+    let has_cache = |pid: u32| {
+        let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).unwrap();
+        let name = |task: std::io::Result<std::fs::DirEntry>| {
+            std::fs::read_to_string(task.unwrap().path().join("comm")).unwrap_or_default()
+        };
+        tasks.map(name).any(|name| name.trim() == "cache")
+    };
+    let program = Program::install();
+    let routes = json!([{ "proxy": { "to": origin.url(), "cache": true } }]);
+    let top = json!({ "timeouts": { "shutdown": "15s" } });
+    let mut proxy = Proxy::start_program(&program.path, support::site(routes), top);
+    for _ in 0..2 {
+        assert_eq!(proxy.client().get("/page").text(), "page");
+    }
+    assert_eq!(answered.load(Ordering::SeqCst), 1);
+    let addr = proxy.addr;
+    let slow = std::thread::spawn(move || Client::connect(addr).get("/slow").text());
+    support::eventually("the slow request reached the origin", || {
+        reached.load(Ordering::SeqCst) == 1
+    });
+    assert!(has_cache(proxy.pid()));
+
+    program.replace();
+    proxy.signal(libc::SIGHUP);
+    let new = handed_over(&proxy);
+    support::eventually("the old process has no cache", || !has_cache(proxy.pid()));
+    assert!(has_cache(new));
+    for _ in 0..2 {
+        assert_eq!(proxy.client().get("/page").text(), "page");
+    }
+    assert_eq!(answered.load(Ordering::SeqCst), 2);
+
+    release.open();
+    assert_eq!(
+        slow.join().unwrap(),
+        "page",
+        "what was under way ends whole"
+    );
+    let status = proxy.exit_within(PATIENCE).expect("the old process exits");
+    assert!(status.success(), "{status}");
+    stop_successor(&proxy, new);
+}
+
 /// The client's end of a tunnel through the proxy.
 enum Side {
     Plain(TcpStream),
