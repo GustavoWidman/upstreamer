@@ -689,9 +689,6 @@ impl<'a> Step<'a> {
             return;
         };
         let mut ex = ex.fork();
-        for tag in [Known::IfNoneMatch, Known::IfModifiedSince] {
-            ex.req.fields.remove_known(tag);
-        }
         let (plan, stale) = (self.plan.clone(), stale.clone());
         in_background(async move {
             let Some(step) = Step::new(&core, &snap, &plan) else {
