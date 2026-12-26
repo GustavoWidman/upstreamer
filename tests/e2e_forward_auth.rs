@@ -868,6 +868,13 @@ fn the_auth_server_and_the_origin_get_the_same_path() {
         ("/public/..%5cadmin", None),
         ("/admin%00", None),
         ("/%zz", None),
+        // What origins read in two ways is open only if it is so in both, and the auth server
+        // gets it as the client sent it.
+        ("/public%2Fadmin", Some("/public%2Fadmin")),
+        ("/public;x/admin", Some("/public;x/admin")),
+        ("/;x/public/admin", Some("/;x/public/admin")),
+        ("/public%3F/admin", Some("/public%3F/admin")),
+        ("/public%23", Some("/public%23")),
     ] {
         let (before, asked) = (origin.count(), sso.count());
         let reply = get(&proxy, path, ALICE);
@@ -888,6 +895,22 @@ fn the_auth_server_and_the_origin_get_the_same_path() {
 // ---- With the cache ----
 
 /// An origin that says who asked, and never that its answer depends on it.
+/// A limit on a path holds for every way to write it.
+#[test]
+fn no_reading_of_a_path_goes_around_a_limit() {
+    let sso = Noting::sso();
+    let proxy = Proxy::start(site(json!([
+        { "when": { "path": "/login/*" }, "limit": { "rate": "1/h", "burst": 1 } },
+        auth(&sso.url(), json!({})),
+        { "respond": { "body": "in" } },
+    ])));
+    let status = |path: &str| get(&proxy, path, ALICE).status;
+    assert_eq!((status("/login/x"), status("/a%2Fx")), (200, 200));
+    for path in ["/login%2Fx", "/login/x;y", "/;/login/x", "/login/x%3Fy"] {
+        assert_eq!(status(path), 429, "{path}");
+    }
+}
+
 fn greeter() -> Noting {
     Noting::answering(|request| {
         let who = values(&request.head, "remote-user").join("|");

@@ -245,9 +245,10 @@ What makes it safe is not in the step but around it:
 - `Plan::identity` has the fields that any auth step of the config writes. `auth::prepare` removes them
   from every request before `route::run`, by the spelling CGI servers read (`auth::folded`), and
   `body::Allowance` cuts the trailers of a chunked body, which the HTTP/1.1 relay would pass on.
-- `SitePlan::guarded` has the path judged: `msg::judged_path` makes the path that steps compare, or
-  refuses the request when origins would read it differently. A property test runs it against models
-  of how origins read paths.
+- `SitePlan::guarded` has the path judged: `msg::readings` makes the paths that origins read in the
+  client's bytes, or refuses the request when there is no telling. There is one, but for a path with a
+  `;` or an encoded `/`, `?` or `#`, whose steps `route::run_careful` picks by every reading. Property
+  tests run both against models of how origins read paths.
 - Fields copied from an answer carry the mark of what the config writes, which the cache's key is made
   of; an answer's cookies are kept in `Exchange::auth` and added by `pipeline::finalize`, after the cache
   stored the response.

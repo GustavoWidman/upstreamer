@@ -1082,14 +1082,17 @@ fn decode(raw_path: &[u8], out: &mut Vec<u8>) -> Option<()> {
 /// Origins differ in what they make of a path, so what two of them could read as different
 /// paths is refused: a `\`, which some take for a `/`; a control byte, where some end the path;
 /// a `.` or `..` segment, which some resolve before they decode `%2F`, and some only after,
-/// also one that still has a `%2e` in it. From the first `;` on, a segment is a parameter
-/// to some origins and part of the name to others: it is cut, so a name matches with any.
-fn judge(out: &mut Vec<u8>, start: usize) -> Option<Span> {
+/// also one that still has a `%2e` in it. `how` says what the rest is read as.
+fn judge(out: &mut Vec<u8>, start: usize, how: Reading) -> Option<Span> {
     if out[start..]
         .iter()
         .any(|&b| b == b'\\' || b.is_ascii_control())
     {
         return None;
+    }
+    let ends = |b: &u8| !how.keeps_end && (*b == b'?' || *b == b'#');
+    if let Some(end) = out[start..].iter().position(ends) {
+        out.truncate(start + end);
     }
     let (mut read, mut write) = (start, start);
     while read < out.len() {
@@ -1099,7 +1102,7 @@ fn judge(out: &mut Vec<u8>, start: usize) -> Option<Span> {
             .map_or(out.len(), |n| read + 1 + n);
         let name = out[read..end]
             .iter()
-            .position(|&b| b == b';')
+            .position(|&b| b == b';' && !how.keeps_parameters)
             .map_or(end, |n| read + n);
         if is_dots(&out[read + 1..name.max(read + 1)]) {
             return None;
@@ -1126,29 +1129,76 @@ fn is_dots(segment: &[u8]) -> bool {
     matches!(dots, 1 | 2)
 }
 
-/// The path of the raw path `raw` as [`judge`] makes it, and whether an origin that gets `raw`
-/// itself reads that path. It does not when `raw` starts with two slashes, which some read as
-/// `//host/path`, or holds a byte outside of ASCII, which some trim off its end.
+/// What an origin makes of the bytes that origins read in two ways. The default is an origin
+/// that acts on each of them, which makes the shortest path.
+#[derive(Clone, Copy, Default)]
+struct Reading {
+    /// `%2F` is a byte of a name, and written `%2F` in the path; else it is a slash.
+    keeps_slash: bool,
+    /// A `;` is a byte of a name; else it ends the name, and a parameter follows.
+    keeps_parameters: bool,
+    /// `%3F` and `%23` are bytes of a name; else they end the path.
+    keeps_end: bool,
+}
+
+/// The paths that origins read in the raw path `raw`, each as [`judge`] makes it, the shortest
+/// first; and whether an origin that gets `raw` itself reads one of them. It does not when `raw`
+/// starts with two slashes, which some read as `//host/path`, or holds a byte outside of ASCII,
+/// which some trim off its end.
 ///
-/// `None` also for a `%2F` in a parameter: it ends the parameter for an origin that decodes
-/// first, and is cut with it by one that does not.
-fn judged_path(raw: &[u8]) -> Option<(Vec<u8>, bool)> {
+/// Origins make each choice of a [`Reading`] on its own: many decode `%2F` and keep a `;`.
+fn readings(raw: &[u8]) -> Option<(Vec<Vec<u8>>, bool)> {
+    let split = |at: &[u8]| {
+        matches!(
+            at,
+            [b'%', b'2', b'f' | b'F' | b'3'] | [b'%', b'3', b'b' | b'B' | b'f' | b'F']
+        )
+    };
+    let odd = raw.contains(&b';') || raw.windows(3).any(split);
+    let mut paths = Vec::with_capacity(1);
+    for n in 0..if odd { 8 } else { 1 } {
+        let path = read(
+            raw,
+            Reading {
+                keeps_slash: n & 1 != 0,
+                keeps_parameters: n & 2 != 0,
+                keeps_end: n & 4 != 0,
+            },
+        )?;
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    let two_slashes = matches!(raw, [b'/', b'/', ..] | [b'/', b'%', b'2', b'f' | b'F', ..]);
+    Some((paths, !two_slashes && raw.iter().all(u8::is_ascii_graphic)))
+}
+
+/// The path that an origin reads in the raw path `raw`. `None` also for a `%2F`, `%3F` or `%23`
+/// in a parameter: it ends the parameter, or the path, for an origin that decodes first, and is
+/// cut with it by one that does not.
+fn read(raw: &[u8], how: Reading) -> Option<Vec<u8>> {
     let mut path = Vec::with_capacity(raw.len());
-    for segment in raw.split(|&b| b == b'/').skip(1) {
+    for mut segment in raw.split(|&b| b == b'/').skip(1) {
         path.push(b'/');
         let start = path.len();
+        let slash = |raw: &[u8]| {
+            raw.windows(3)
+                .position(|w| w.eq_ignore_ascii_case(b"%2f"))
+                .filter(|_| how.keeps_slash)
+        };
+        while let Some(at) = slash(segment) {
+            decode(&segment[..at], &mut path)?;
+            path.extend_from_slice(b"%2F");
+            segment = &segment[at + 3..];
+        }
         decode(segment, &mut path)?;
-        let mut parts = path[start..].splitn(2, |&b| b == b';');
-        if parts
-            .nth(1)
-            .is_some_and(|parameter| parameter.contains(&b'/'))
-        {
+        let mut parameter = path[start..].iter().skip_while(|&&b| b != b';');
+        if parameter.any(|b| b"/?#".contains(b)) {
             return None;
         }
     }
-    let as_is = !path.starts_with(b"//") && raw.iter().all(u8::is_ascii_graphic);
-    judge(&mut path, 0)?;
-    Some((path, as_is))
+    judge(&mut path, 0, how)?;
+    Some(path)
 }
 
 /// Whether [`clean_path`] returns `raw_path` unchanged: it starts with `/` and has no escape,
@@ -1227,6 +1277,8 @@ pub(crate) struct RequestHead {
     target: Target,
     /// Steps decide by the path who gets through ([`RequestHead::judge_path`]).
     judged: bool,
+    /// What else than `path` origins read in the target, once it is judged.
+    others: Vec<Span>,
 }
 
 impl Default for RequestHead {
@@ -1242,6 +1294,7 @@ impl Default for RequestHead {
             host: Span::default(),
             target: Target::Original,
             judged: false,
+            others: Vec::new(),
         }
     }
 }
@@ -1263,6 +1316,7 @@ impl RequestHead {
         self.host = Span::default();
         self.target = Target::Original;
         self.judged = false;
+        self.others.clear();
     }
 
     /// The request line. `target` is origin-form (`/p?q`), absolute-form
@@ -1417,15 +1471,48 @@ impl RequestHead {
 
     /// Makes the path that steps compare the one an origin acts on ([`judge`]), from here to the
     /// end of the request. The origin still gets the client's bytes, unless it could read
-    /// another path in them. Comes before any step.
+    /// another path in them than those of [`RequestHead::readings`]. Comes before any step.
     pub fn judge_path(&mut self) -> Result<(), BadPath> {
         self.judged = true;
-        let (path, as_is) = judged_path(self.raw_path()).ok_or(BadPath)?;
-        self.path = self.fields.copy(&path);
-        if !as_is {
-            self.target = Target::Rebuilt;
+        let (paths, as_is) = readings(self.raw_path()).ok_or(BadPath)?;
+        self.path = self.fields.copy(&paths[0]);
+        // Any other form is sent rebuilt, from the first path.
+        match as_is && (paths.len() == 1 || self.raw_target().starts_with(b"/")) {
+            true => self.read_as(&paths),
+            false => self.target = Target::Rebuilt,
         }
         Ok(())
+    }
+
+    /// Keeps the paths past the first, which is `self.path`.
+    fn read_as(&mut self, paths: &[Vec<u8>]) {
+        self.others.clear();
+        for path in &paths[1..] {
+            self.others.push(self.fields.copy(path));
+        }
+    }
+
+    /// Whether origins read more than one path in the target.
+    #[inline]
+    pub fn is_ambiguous(&self) -> bool {
+        !self.others.is_empty()
+    }
+
+    /// Every path that an origin could read in the target of a judged request, the first being
+    /// [`RequestHead::path`].
+    pub fn readings(&self) -> impl Iterator<Item = &[u8]> {
+        let others = self.others.iter().map(|path| path.get(&self.fields.buf));
+        std::iter::once(self.path().as_bytes()).chain(others)
+    }
+
+    /// Writes the target of a judged request for a server that is to judge it too: one path is
+    /// written clean, so that it has one spelling; one that is read in several ways is the
+    /// client's.
+    pub fn write_judged_target(&self, out: &mut Vec<u8>) {
+        match self.is_ambiguous() {
+            true => out.extend_from_slice(self.raw_target()),
+            false => self.write_clean_target(out),
+        }
     }
 
     /// `rewrite`: `new_uri` is an expanded template, `path[?query]`. Its path is taken as
@@ -1444,7 +1531,9 @@ impl RequestHead {
         self.fields.buf.extend_from_slice(path);
         let clean = match self.judged {
             false => normalize(&mut self.fields.buf, start),
-            true if path.starts_with(b"/") => judge(&mut self.fields.buf, start),
+            true if path.starts_with(b"/") => {
+                judge(&mut self.fields.buf, start, Reading::default())
+            }
             true => None,
         };
         match clean {
@@ -1457,6 +1546,7 @@ impl RequestHead {
         if let Some(q) = query {
             self.query = Some(self.fields.copy(q));
         }
+        self.others.clear();
         self.target = Target::Rebuilt;
         Ok(())
     }
@@ -1482,17 +1572,24 @@ impl RequestHead {
             // `/a/../a/x` cleans to `/a/x`, but its bytes past `/a` are `/../a/x`: an origin
             // would read another path than `/x`, or none.
             let path = self.path.get(&self.fields.buf);
+            let mut paths = Vec::new();
             let keep = match strip_prefix_ignore_case(raw, prefix) {
                 Some(rest @ [b'/', ..]) => match self.judged {
                     false => cleans_to(split_query(rest).0, path),
-                    true => judged_path(split_query(rest).0)
-                        .is_some_and(|(judged, as_is)| as_is && judged == path),
+                    true => readings(split_query(rest).0).is_some_and(|(read, as_is)| {
+                        paths = read;
+                        as_is && paths[0] == path
+                    }),
                 },
                 _ => false,
             };
             match keep {
                 true => self.raw_target.start += prefix.len() as u32,
                 false => self.target = Target::Rebuilt,
+            }
+            match keep && self.judged {
+                true => self.read_as(&paths),
+                false => self.others.clear(),
             }
         }
         true
@@ -1620,7 +1717,7 @@ fn strip_prefix_ignore_case<'a>(s: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use proptest::prelude::*;
 
@@ -2106,6 +2203,8 @@ mod tests {
             "/x/.%252e;y/admin",
             "/;%2fx/admin",
             "/x%3by%2Fadmin",
+            "/;%3F/admin%3Fx",
+            "/admin;%23",
             "/x/../admin",
             "/./admin",
             "/admin/.",
@@ -2157,6 +2256,8 @@ mod tests {
         reads_a_host: bool,
         /// Ends the path at a NUL, and trims other bytes that are no letters.
         trims: bool,
+        /// Ends the path at a decoded `?` or `#`, before it splits it.
+        ends: bool,
     }
 
     impl Origin {
@@ -2196,6 +2297,14 @@ mod tests {
             } else {
                 segments = segments.iter().map(|s| decoded(s)).collect();
             }
+            if self.ends {
+                let end = |b: &u8| *b == b'?' || *b == b'#';
+                if let Some(last) = segments.iter().position(|s| s.iter().any(end)) {
+                    segments.truncate(last + 1);
+                    let at = segments[last].iter().position(end);
+                    segments[last].truncate(at.unwrap_or_default());
+                }
+            }
             if self.trims {
                 for segment in &mut segments {
                     let end = segment.iter().position(|b| b.is_ascii_control());
@@ -2221,28 +2330,22 @@ mod tests {
             }
             out
         }
-
-        fn under_admin(&self, target: &[u8]) -> bool {
-            let segments = self.segments(target);
-            segments
-                .first()
-                .is_some_and(|s| s.eq_ignore_ascii_case(b"admin"))
-        }
     }
 
     fn origin() -> impl Strategy<Value = Origin> {
-        any::<[bool; 6]>().prop_map(|on| Origin {
+        any::<[bool; 7]>().prop_map(|on| Origin {
             decodes_first: on[0],
             resolves_first: on[1],
             merges_slashes: on[2],
             cuts_parameters: on[3],
             reads_a_host: on[4],
             trims: on[5],
+            ends: on[6],
         })
     }
 
     /// Paths made of the pieces that origins read differently.
-    fn odd_path() -> impl Strategy<Value = Vec<u8>> {
+    pub(crate) fn odd_path() -> impl Strategy<Value = Vec<u8>> {
         let piece = proptest::sample::select(vec![
             &b"/"[..],
             b"/",
@@ -2256,6 +2359,9 @@ mod tests {
             b"%252e",
             b";",
             b"%3b",
+            b"%2F",
+            b"%3F",
+            b"%23",
             b"x",
             b"y=1",
             b"admin",
@@ -2273,9 +2379,10 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100_000))]
 
-        /// No origin finds `/admin` in a request whose path steps do not see under it.
+        /// What an origin finds in a request is one of the paths that steps compare: no page is
+        /// guarded for it and open for them, and none is open for it and guarded for them.
         #[test]
-        fn no_origin_reads_a_guarded_path_where_steps_do_not(
+        fn every_origin_reads_one_of_the_paths_that_steps_compare(
             path in odd_path(),
             origin in origin(),
             change in 0..3,
@@ -2297,14 +2404,75 @@ mod tests {
             }
             let mut sent = Vec::new();
             head.write_upstream_target(&mut sent);
-            let judged = head.path().as_bytes().to_ascii_lowercase();
-            if origin.under_admin(&sent) {
-                let under = judged == b"/admin" || judged.starts_with(b"/admin/");
-                prop_assert!(under, "{:?} is sent as {:?}, compared as {:?}",
-                    String::from_utf8_lossy(&path), String::from_utf8_lossy(&sent),
-                    String::from_utf8_lossy(&judged));
-            }
+            // A slash that is no slash to it is `%2F` to the steps.
+            let text = |name: Vec<u8>| {
+                name.split(|&b| b == b'/').collect::<Vec<_>>().join(&b"%2F"[..])
+            };
+            let names = |path: Vec<Vec<u8>>| -> Vec<Vec<u8>> {
+                path.into_iter().filter(|name| !name.is_empty()).map(text).collect()
+            };
+            let found = names(origin.segments(&sent));
+            let compared: Vec<_> = head
+                .readings()
+                .map(|path| names(path.split(|&b| b == b'/').map(<[u8]>::to_vec).collect()))
+                .collect();
+            prop_assert!(compared.contains(&found), "{:?} is sent as {:?}, read as {:?}",
+                String::from_utf8_lossy(&path), String::from_utf8_lossy(&sent),
+                found.iter().map(|name| String::from_utf8_lossy(name)).collect::<Vec<_>>());
         }
+    }
+
+    #[test]
+    fn a_path_has_every_reading_that_origins_make_of_it() {
+        let cases: [(&str, &[&str]); 10] = [
+            ("/a/b%20c", &["/a/b c"]),
+            ("/public%2Fadmin", &["/public/admin", "/public%2Fadmin"]),
+            ("/public;x/admin", &["/public/admin", "/public;x/admin"]),
+            ("/;x/public/a", &["/public/a", "/;x/public/a"]),
+            ("/admin%3Fx", &["/admin", "/admin?x"]),
+            ("/admin%23/x", &["/admin", "/admin#/x"]),
+            ("/a%252Fb", &["/a%2Fb"]),
+            (
+                "/a%2Fb;.php",
+                &["/a/b", "/a%2Fb", "/a/b;.php", "/a%2Fb;.php"],
+            ),
+            // Sent as the one path it is compared as.
+            ("//public%2Fadmin", &["/public/admin"]),
+            ("http://h/public%2Fadmin", &["/public/admin"]),
+        ];
+        let read = |head: &RequestHead| -> Vec<String> {
+            let text = |path: &[u8]| String::from_utf8_lossy(path).into_owned();
+            head.readings().map(text).collect()
+        };
+        let mut head = RequestHead::new();
+        for (target, want) in cases {
+            head.clear();
+            head.set_line(b"GET", target.as_bytes(), Version::Http11)
+                .unwrap();
+            head.judge_path().unwrap();
+            assert_eq!(read(&head), want, "{target}");
+        }
+        head.clear();
+        head.set_line(b"GET", b"/app/a%2Fb", Version::Http11)
+            .unwrap();
+        head.judge_path().unwrap();
+        assert!(head.strip_prefix(b"/app"));
+        assert_eq!(read(&head), ["/a/b", "/a%2Fb"]);
+        assert_eq!(both(&head).1, "/a%2Fb");
+        head.clear();
+        head.set_line(b"GET", b"/app%2Fa%2Fb", Version::Http11)
+            .unwrap();
+        head.judge_path().unwrap();
+        assert!(head.strip_prefix(b"/app"));
+        assert_eq!(
+            (read(&head), both(&head).1),
+            (vec!["/a/b".into()], "/a/b".into())
+        );
+        head.clear();
+        head.set_line(b"GET", b"/a%2Fb", Version::Http11).unwrap();
+        head.judge_path().unwrap();
+        head.rewrite_parts(b"/x/a?b", None).unwrap();
+        assert_eq!(read(&head), ["/x/a"]);
     }
 
     #[test]
