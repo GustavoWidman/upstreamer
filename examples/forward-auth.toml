@@ -1,0 +1,44 @@
+# An app behind a login. Authelia on port 9091 decides about every request to the app before the
+# app gets it, and shows the login on a host of its own. Its configuration needs the two hosts:
+#
+#   session:
+#     cookies:
+#       - domain: 'example.com'
+#         authelia_url: 'https://auth.example.com'
+#
+# The same step works with Authentik, oauth2-proxy and Tinyauth: see "Forward auth" in
+# docs/config.md.
+
+version = 1
+
+acme.stateDirectory = "/var/lib/upstreamer"
+
+[[sites]]
+name = "auth"
+hosts = ["auth.example.com"]
+tls.acme.email = "ops@example.com"
+routes = [{ proxy = "http://127.0.0.1:9091" }]
+
+[[sites]]
+name = "app"
+hosts = ["app.example.com"]
+tls.acme.email = "ops@example.com"
+
+# Open to everyone, as it comes before the check.
+[[sites.routes]]
+name = "health"
+when = { path = "/healthz" }
+proxy = "http://127.0.0.1:3000"
+
+# Everyone else gets here only when Authelia says so, or is sent to log in. The app is told who
+# it is in these fields, and no client can send them itself, to this site or to any other.
+[[sites.routes]]
+name = "login"
+[sites.routes.forwardAuth]
+to = "http://127.0.0.1:9091/api/authz/forward-auth"
+copyHeaders = ["Remote-User", "Remote-Groups", "Remote-Email", "Remote-Name"]
+user = "Remote-User"
+
+[[sites.routes]]
+name = "app"
+proxy = "http://127.0.0.1:3000"
