@@ -161,6 +161,12 @@ jobs:
             builds: vm
             kvm: true
             checks: vm-upgrade
+          - name: vm cache
+            runner: ubuntu-24.04
+            system: x86_64-linux
+            builds: vm
+            kvm: true
+            checks: vm-cache
           - name: vm bench-net
             runner: ubuntu-24.04
             system: x86_64-linux
