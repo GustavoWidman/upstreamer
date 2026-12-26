@@ -6,13 +6,20 @@ use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 
 /// `[cache]`. A cached step without it uses the defaults.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct StoreSettings {
-    /// Memory for responses. Default 256 MiB.
+    /// Room for responses, in memory or, with `path`, on disk. Default 256 MiB.
     pub size: Option<Size>,
+    /// The directory that bodies are kept in, which no other process uses. Responses there are
+    /// still good after a restart.
+    pub path: Option<PathBuf>,
+    /// With `path`: memory for the keys and heads of responses. Default 64 MiB, or an eighth of
+    /// `size` if that is less.
+    pub memory: Option<Size>,
     /// The largest response stored. Default a 16th of `size`.
     pub max_object: Option<Size>,
 }

@@ -15,7 +15,7 @@ use crate::plan::{Plan, StoreSpec};
 use policy::Freshness;
 use std::collections::hash_map::RandomState;
 use std::sync::Arc;
-use store::{Local, Store};
+use store::{Local, OnDisk, Store};
 
 /// The process's stored responses.
 pub(crate) struct Cache {
@@ -27,24 +27,42 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
-    /// The cache of `plan`: the one before it when that has the same spec, else an empty one.
-    /// `None` without a cached step, and when the memory cannot be had: the steps then proxy
-    /// without storing.
+    /// The cache of `plan`: the one before it when that has the same spec, or is on disk in the
+    /// same place, else a new one. `None` without a cached step, and when the memory cannot be
+    /// had: the steps then proxy without storing.
     pub fn carry(plan: &Plan, previous: Option<&Arc<Cache>>) -> Option<Arc<Cache>> {
-        let spec = plan.cache?;
-        if let Some(same) = previous.filter(|previous| previous.spec == spec) {
+        let spec = plan.cache.as_ref()?;
+        if let Some(same) = previous.filter(|previous| previous.goes_on(spec)) {
+            same.store.resize(spec.size);
             return Some(same.clone());
         }
-        match Store::new(spec.size) {
+        let store = match &spec.disk {
+            None => Store::new(spec.size),
+            Some(disk) => Store::on_disk(OnDisk {
+                dir: disk.path.clone(),
+                size: spec.size,
+                memory: disk.memory,
+            }),
+        };
+        match store {
             Ok(store) => Some(Arc::new(Cache {
                 store,
                 seed: RandomState::new(),
-                spec,
+                spec: spec.clone(),
             })),
             Err(e) => {
                 crate::log::error!("no response is cached: a store of {} bytes: {e}", spec.size);
                 None
             }
+        }
+    }
+
+    /// Whether this can be the cache of a plan with `spec` too. Memory cannot be resized; files
+    /// come and go.
+    fn goes_on(&self, spec: &StoreSpec) -> bool {
+        match (&self.spec.disk, &spec.disk) {
+            (Some(old), Some(new)) => old.path == new.path,
+            _ => self.spec == *spec,
         }
     }
 }
@@ -90,5 +108,25 @@ mod tests {
         let other = Cache::carry(&smaller, Some(&first)).expect("a cache");
         assert!(!Arc::ptr_eq(&first, &other));
         assert!(Cache::carry(&plan("", ""), Some(&first)).is_none());
+    }
+
+    #[test]
+    fn a_reload_keeps_the_cache_on_disk_while_its_path_is_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = |path: &str, rest: &str| {
+            let path = dir.path().join(path);
+            let top = format!(r#""cache":{{"path":"{}"{rest}}},"#, path.display());
+            plan(&top, r#","cache":true"#)
+        };
+        let first = Cache::carry(&of("a", ""), None).expect("a cache");
+        assert_eq!(first.store.largest(), 32 << 20);
+        let other = of("a", r#","size":"64MiB","memory":"9MiB""#);
+        let same = Cache::carry(&other, Some(&first)).expect("a cache");
+        assert!(Arc::ptr_eq(&first, &same));
+        assert_eq!(first.store.largest(), 8 << 20, "at once");
+        for next in [of("b", ""), plan("", r#","cache":true"#)] {
+            let next = Cache::carry(&next, Some(&first)).expect("a cache");
+            assert!(!Arc::ptr_eq(&first, &next));
+        }
     }
 }

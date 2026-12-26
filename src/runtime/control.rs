@@ -724,10 +724,18 @@ async fn reload(
             if next.plan.workers != current.plan.workers {
                 warning!("a changed worker count applies at the next restart");
             }
+            let memory = |g: &Generation| Some(g.plan.cache.as_ref()?.disk.as_ref()?.memory);
+            let same_cache = match (&current.cache, &next.cache) {
+                (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                _ => false,
+            };
+            if same_cache && memory(&next) != memory(current) {
+                warning!("a changed `cache.memory` applies at the next restart");
+            }
             // Every core has the next generation, so no request starts with the old store. The
             // cores' views of it live until they are told.
             if let Some(old) = &current.cache
-                && next.cache.as_ref().is_none_or(|new| !Arc::ptr_eq(old, new))
+                && !same_cache
             {
                 old.store.shutdown();
             }
