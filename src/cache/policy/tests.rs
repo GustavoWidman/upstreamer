@@ -1200,8 +1200,8 @@ fn requests_a_stored_response_answers() {
         let vary = Vary::of(&response).unwrap();
         for (stored, asked) in [(first, second), (second, first)] {
             let mut values = Vec::new();
-            vary.write_values(&fields(stored), &mut values);
-            assert_eq!(vary.matches(&values, &fields(asked)), *same, "{rule}");
+            vary.write(&fields(stored), &mut values);
+            assert_eq!(Vary::matches(&values, &fields(asked)), *same, "{rule}");
         }
     }
 }
@@ -1209,17 +1209,19 @@ fn requests_a_stored_response_answers() {
 #[test]
 fn vary_names_each_field_once_in_one_order() {
     let vary = Vary::of(&fields(&["Vary: X-B, accept", "Vary: ,x-b , Accept"])).unwrap();
-    let names: Vec<&[u8]> = vary.names().iter().map(|name| &*name.name).collect();
+    let names: Vec<&[u8]> = vary.names.iter().map(|name| &*name.name).collect();
     assert_eq!(names, [&b"accept"[..], b"x-b"]);
     let written = |name| [HeaderName::new(name).unwrap()];
     assert!(vary.is_of_client(&written("X-Forwarded-For")));
     assert!(!vary.is_of_client(&written("X-B")));
     assert!(!vary.is_of_client(&written("Accept")));
-    let values = [9, 0, 0, 0, b'x'];
-    assert!(
-        !vary.matches(&values, &fields(&[])),
-        "a length past the end"
-    );
+    for cut in [
+        &[9, 0, 0, 0, b'x'][..],
+        &[1, 0, 0, 0, b'x', 9, 0, 0, 0],
+        &[1],
+    ] {
+        assert!(!Vary::matches(cut, &fields(&[])), "a length past the end");
+    }
 }
 
 #[test]

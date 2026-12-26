@@ -692,6 +692,18 @@ impl Fields {
             .map(|f| f.value.get(&self.buf))
     }
 
+    /// [`Fields::values`] for a lowercase name that is not a [`HeaderName`].
+    pub fn values_named<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> + 'a {
+        let tag = Known::from_lowercase(name);
+        self.table
+            .iter()
+            .filter(move |f| {
+                let same = || tag != Known::Other || f.name.get(&self.buf) == name;
+                f.live && f.tag == tag && same()
+            })
+            .map(|f| f.value.get(&self.buf))
+    }
+
     pub fn remove(&mut self, name: &HeaderName) {
         if name.tag != Known::Other && !self.may_have(name.tag) {
             return;

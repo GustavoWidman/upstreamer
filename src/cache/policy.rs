@@ -631,14 +631,6 @@ impl Vary {
         Some(Vary { names })
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.names.is_empty()
-    }
-
-    pub fn names(&self) -> &[HeaderName] {
-        &self.names
-    }
-
     /// Whether the origin chose by the client's own fields only. `written` are the fields the
     /// proxy writes into the request with values that change from one to the next: the origin
     /// saw those values, and a later request is compared by the client's.
@@ -646,10 +638,13 @@ impl Vary {
         !self.names.iter().any(|name| written.contains(name))
     }
 
-    /// Appends the values `request` has for the named fields, each after its length, in the
-    /// form that [`Vary::matches`] compares: requests that match write the same bytes.
-    pub fn write_values(&self, request: &Fields, out: &mut Vec<u8>) {
-        for name in &self.names {
+    /// Appends the named fields and the values `request` has for them, each after its length:
+    /// what [`Vary::matches`] compares a later request with. Requests that match write the same
+    /// bytes.
+    pub fn write(&self, request: &Fields, out: &mut Vec<u8>) {
+        for HeaderName { name, .. } in &self.names {
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(name);
             let start = out.len();
             out.extend_from_slice(&ABSENT.to_le_bytes());
             if normalized(request, name, &mut |part| out.extend_from_slice(part)) {
@@ -659,42 +654,48 @@ impl Vary {
         }
     }
 
-    /// Whether `request` has the values that [`Vary::write_values`] wrote for the request the
-    /// response answered (RFC 9111 §4.1). An absent field matches only an absent one.
-    pub fn matches(&self, values: &[u8], request: &Fields) -> bool {
-        let mut rest = values;
-        for name in &self.names {
-            let Some((len, tail)) = rest.split_first_chunk() else {
+    /// Whether `request` has the values that [`Vary::write`] wrote for the request the response
+    /// answered (RFC 9111 §4.1). An absent field matches only an absent one.
+    pub fn matches(written: &[u8], request: &Fields) -> bool {
+        let mut rest = written;
+        while !rest.is_empty() {
+            let Some((name, tail)) = framed(rest) else {
                 return false;
             };
-            let len = u32::from_le_bytes(*len);
-            let stored = match len {
-                ABSENT => Some(&[][..]),
-                len => tail.get(..len as usize),
+            let absent = tail.starts_with(&ABSENT.to_le_bytes());
+            let value = match absent {
+                true => Some((&[][..], &tail[4..])),
+                false => framed(tail),
             };
-            let Some(mut left) = stored else {
+            let Some((mut left, tail)) = value else {
                 return false;
             };
-            rest = &tail[left.len()..];
+            rest = tail;
             let mut same = true;
             let present = normalized(request, name, &mut |part| match left.strip_prefix(part) {
                 Some(tail) => left = tail,
                 None => same = false,
             });
-            if !same || !left.is_empty() || present != (len != ABSENT) {
+            if !same || !left.is_empty() || present == absent {
                 return false;
             }
         }
-        rest.is_empty()
+        true
     }
+}
+
+/// The bytes behind the length `v` starts with, and what follows them.
+fn framed(v: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, tail) = v.split_first_chunk()?;
+    tail.split_at_checked(u32::from_le_bytes(*len) as usize)
 }
 
 /// Gives `sink` the value of a request field, in pieces, as one line, and returns whether the
 /// request has the field. Accept-Encoding is reduced as [`AcceptEncoding`] does; the other
 /// lists of preferences lose the whitespace around their separators and their empty members,
 /// and those of case-insensitive values their case.
-fn normalized(request: &Fields, name: &HeaderName, sink: &mut impl FnMut(&[u8])) -> bool {
-    let fold = match &*name.name {
+fn normalized(request: &Fields, name: &[u8], sink: &mut impl FnMut(&[u8])) -> bool {
+    let fold = match name {
         b"accept-encoding" => {
             let reduced = AcceptEncoding::of(request);
             if let Some(reduced) = reduced {
@@ -706,7 +707,7 @@ fn normalized(request: &Fields, name: &HeaderName, sink: &mut impl FnMut(&[u8]))
         b"accept" => false,
         _ => {
             let mut present = false;
-            for line in request.values(name) {
+            for line in request.values_named(name) {
                 if present {
                     sink(b", ");
                 }
@@ -720,7 +721,7 @@ fn normalized(request: &Fields, name: &HeaderName, sink: &mut impl FnMut(&[u8]))
     let mut last = None;
     // What was left out since the last byte written.
     let (mut comma, mut space) = (false, false);
-    for line in request.values(name) {
+    for line in request.values_named(name) {
         present = true;
         let (mut quoted, mut escaped) = (false, false);
         for &b in line {
