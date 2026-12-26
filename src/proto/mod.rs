@@ -15,6 +15,36 @@ mod head;
 mod huffman;
 mod qpack;
 
+use crate::exchange::Exchange;
+use crate::msg::Status;
+use crate::observe::{self, Started};
+use crate::runtime::{Core, CoreSnapshot};
+
+/// A request in progress on a stream. When it goes, whether its work finished or was dropped on
+/// the way because the client gave the stream up, its exchange goes back to the pool, and a
+/// request whose response head is out is logged with the body bytes sent.
+struct InProgress<'a> {
+    core: &'a Core,
+    snap: &'a CoreSnapshot,
+    ex: Option<Box<Exchange>>,
+    /// Set once the response head is on its way: the access log record and the status.
+    answered: Option<(Option<Started>, Status)>,
+    /// Body bytes handed to the stream.
+    sent: u64,
+}
+
+impl Drop for InProgress<'_> {
+    fn drop(&mut self) {
+        let Some(ex) = self.ex.take() else {
+            return;
+        };
+        if let Some((Some(log), status)) = self.answered.take() {
+            observe::finish(self.core, self.snap, &ex, log, status, self.sent);
+        }
+        self.core.exchanges.put(ex);
+    }
+}
+
 /// The content-length of an h2 or h3 request: decimal digits only, within 64 bits.
 fn parse_length(value: &[u8]) -> Option<u64> {
     if value.is_empty() {

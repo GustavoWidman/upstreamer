@@ -48,6 +48,7 @@ pub(crate) use task::trim as trim_tasks;
 #[cfg(test)]
 mod tests;
 
+use super::InProgress;
 use crate::body::{Body, RequestBody};
 use crate::exchange::{ConnInfo, Exchange};
 use crate::interim::Interim;
@@ -55,7 +56,6 @@ use crate::log::debug;
 use crate::msg::{Known, Method, ResponseHead, Status};
 use crate::net::Transport;
 use crate::net::buf::SMALL;
-use crate::observe::{self, Started};
 use crate::pipeline::{self, Response};
 use crate::proxy::timer::Deadline;
 use crate::runtime::{Core, CoreSnapshot};
@@ -584,7 +584,7 @@ async fn stream<'a>(
     slot: u32,
     begin: Begin,
 ) {
-    let mut request = Request {
+    let mut request = InProgress {
         core,
         snap: &snap,
         ex: Some(ex),
@@ -639,31 +639,6 @@ async fn stream<'a>(
         discard(core, body);
     } else {
         send_body(conn, core, slot, body, &mut request.sent).await;
-    }
-}
-
-/// A request in progress. When it goes, whether its work finished or the stream was reset
-/// on the way, its exchange goes back to the pool, and a request whose response head is
-/// out is logged with the body bytes sent.
-struct Request<'a> {
-    core: &'a Core,
-    snap: &'a CoreSnapshot,
-    ex: Option<Box<Exchange>>,
-    /// Set once the response head is queued: the access log record and the status.
-    answered: Option<(Option<Started>, Status)>,
-    /// Body bytes queued for the client.
-    sent: u64,
-}
-
-impl Drop for Request<'_> {
-    fn drop(&mut self) {
-        let Some(ex) = self.ex.take() else {
-            return;
-        };
-        if let Some((Some(log), status)) = self.answered.take() {
-            observe::finish(self.core, self.snap, &ex, log, status, self.sent);
-        }
-        self.core.exchanges.put(ex);
     }
 }
 
