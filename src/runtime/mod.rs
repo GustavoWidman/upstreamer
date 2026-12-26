@@ -45,7 +45,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::pin::Pin;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, oneshot};
@@ -396,6 +396,7 @@ pub(crate) struct BindFailure {
 }
 
 pub(crate) struct Core {
+    this: Weak<Core>,
     pub index: usize,
     snapshot: RefCell<Rc<CoreSnapshot>>,
     pub regex: RefCell<RegexCaches>,
@@ -446,9 +447,10 @@ pub(crate) struct Core {
 
 impl Core {
     /// A core for `generation` with no listener bound yet.
-    fn new(index: usize, generation: &Generation) -> Core {
+    fn new(index: usize, generation: &Generation) -> Rc<Core> {
         let retired = Rc::default();
-        Core {
+        Rc::new_cyclic(|this| Core {
+            this: this.clone(),
             index,
             snapshot: RefCell::new(Rc::new(CoreSnapshot::new(generation, None, &retired))),
             regex: RefCell::new(RegexCaches::for_plan(&generation.plan)),
@@ -475,7 +477,13 @@ impl Core {
             listeners: RefCell::default(),
             hold: Cell::new(Hold::Nothing),
             inherited: RefCell::default(),
-        }
+        })
+    }
+    /// The core itself, for a task that a borrower of it starts.
+    pub fn shared(&self) -> Rc<Core> {
+        self.this
+            .upgrade()
+            .expect("a core is borrowed from its `Rc`")
     }
     /// The current snapshot. Held by a request for its duration; never across requests.
     pub fn snapshot(&self) -> Rc<CoreSnapshot> {
@@ -1049,7 +1057,7 @@ fn worker_main(
         local.spawn_local(crate::net::queue::drive());
     }
     local.block_on(&runtime, async move {
-        let core = Rc::new(Core::new(index, &initial));
+        let core = Core::new(index, &initial);
         // The thread's own pools exist from the start: their first use registers their
         // destructors, which allocates, and the tick that trims them must not be that use.
         crate::net::trim_pools();
@@ -1541,7 +1549,7 @@ pub(crate) mod testing {
     /// Core 0 of `generation`, with no listener: connections are handed to its drivers
     /// directly.
     pub fn core(generation: &Generation) -> Rc<Core> {
-        Rc::new(Core::new(0, generation))
+        Core::new(0, generation)
     }
 
     pub fn generation(generation: u64, addrs: &[SocketAddr]) -> Arc<Generation> {
@@ -2332,7 +2340,7 @@ mod tests {
             .build()
             .unwrap();
         tokio::task::LocalSet::new().block_on(&runtime, async {
-            let core = Rc::new(Core::new(0, &first));
+            let core = Core::new(0, &first);
             assert!(core.install(&first).await.is_empty());
             core.regex.borrow_mut().get(&first.plan, RegexId(0));
             let caches = core.regex.borrow().caches.as_ptr();

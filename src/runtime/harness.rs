@@ -106,7 +106,7 @@ impl Server {
         let generation = Generation::standalone(plan, None, Arc::default());
         let (core, epoch) = {
             let _entered = rt.enter();
-            let core = Rc::new(Core::new(0, &generation));
+            let core = Core::new(0, &generation);
             let epoch = (core.clock.unix.get(), tokio::time::Instant::now());
             (core, epoch)
         };
