@@ -400,7 +400,7 @@ impl<M: Meta> Thread<M> {
             return None;
         }
         if !fits(&self.open) {
-            if self.files.held() + segment > self.limit() {
+            if !self.has_room(segment) {
                 return None;
             }
             let next = Writer::new(self.create(segment)?, None);
@@ -444,6 +444,11 @@ impl<M: Meta> Thread<M> {
         cap.map_or(size, |(_, cap)| cap.min(size))
     }
 
+    /// Whether there is room for another file, of `len` bytes.
+    pub(super) fn has_room(&self, len: usize) -> bool {
+        self.files.held() + len <= self.limit() && self.files.open() < self.files.most
+    }
+
     pub(super) fn is_barred(&self) -> bool {
         self.barred.is_some_and(|until| Instant::now() < until)
     }
@@ -467,11 +472,14 @@ impl<M: Meta> Thread<M> {
             if self.is_barred() {
                 return false;
             }
-            let limit = self.limit();
-            if self.files.held() + len <= limit {
+            if self.has_room(len) {
                 return true;
             }
-            if self.moving.is_some() || self.kept() + len > limit {
+            // Those that are evicted go on their own, once nobody reads them.
+            let (bytes, files) = self.files.gone();
+            let full = self.files.held() - bytes + len > self.limit()
+                || self.files.open() - files >= self.files.most;
+            if self.moving.is_some() || full {
                 if !self.evict(store) {
                     return false;
                 }

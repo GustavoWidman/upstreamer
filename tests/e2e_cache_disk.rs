@@ -344,6 +344,23 @@ fn a_reload_to_a_smaller_size_evicts_the_rest() {
     assert!(!is_hit(&get(&proxy, "/1000000/0")));
 }
 
+/// Each long body has a file of its own, and a connection needs a descriptor too.
+#[test]
+fn the_files_leave_descriptors_for_clients() {
+    let pages = Pages::lasting();
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = Proxy::start_limited(64, 64, pages.site(), on_disk(dir.path()));
+    pages.opened(&proxy);
+    for i in 0..40 {
+        get(&proxy, &format!("/{}/{i}", 1_100_000));
+        assert!(segments(dir.path()).len() <= 32);
+    }
+    let mut clients: Vec<_> = (0..8).map(|_| proxy.client()).collect();
+    for client in &mut clients {
+        assert!(is_hit(&client.get("/1100000/39")));
+    }
+}
+
 /// Another process on the same path is a proxy without a cache until the first one ends.
 #[test]
 fn one_process_at_a_time_has_the_directory() {

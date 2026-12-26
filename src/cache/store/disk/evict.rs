@@ -20,14 +20,8 @@ impl<M: Meta> Thread<M> {
     /// Whether there is less room than for the next file.
     pub(super) fn wants_room(&self) -> bool {
         let resting = self.resting.is_some_and(|until| Instant::now() < until);
-        let short = || self.files.held() + self.files.segment() > self.limit();
+        let short = || !self.has_room(self.files.segment());
         self.moving.is_some() || !resting && !self.is_barred() && short()
-    }
-
-    /// Bytes of the files that nobody evicts.
-    pub(super) fn kept(&self) -> usize {
-        let sealed = self.sealed.iter().map(|s| s.segment.len()).sum::<usize>();
-        sealed + self.open.as_ref().map_or(0, |open| open.segment.len())
     }
 
     /// Takes the next step: moves an object, or begins with another file. False when no file can
@@ -54,9 +48,8 @@ impl<M: Meta> Thread<M> {
             self.sealed.remove(at);
             return true;
         }
-        let drafts = store.disk.as_ref().map_or(0, |d| d.drafts.load(Relaxed));
-        let held = self.files.held().saturating_sub(self.kept() + drafts);
-        if held >= self.files.size() / 4 {
+        let (bytes, files) = self.files.gone();
+        if bytes >= self.files.size() / 4 || files >= self.files.most.div_ceil(4) {
             return false;
         }
         // Every file may be spared once.

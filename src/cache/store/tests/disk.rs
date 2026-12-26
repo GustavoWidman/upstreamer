@@ -22,6 +22,7 @@ fn open_at(dir: &Path, size: usize, segment: usize, memory: usize) -> Arc<Store<
         OnDisk {
             dir: dir.to_owned(),
             size,
+            files: 1000,
             memory,
             token: None,
         },
@@ -264,6 +265,75 @@ fn the_cores_let_go_of_a_file_as_soon_as_it_is_evicted() {
             () = evicting => {}
         }
     });
+}
+
+/// Each long body has a file of its own, which is open as long as it is there.
+#[test]
+fn files_go_by_number_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let few = |files| {
+        let at = OnDisk {
+            dir: dir.path().to_owned(),
+            size: 64 * MIB,
+            files,
+            memory: 8 * MIB,
+            token: None,
+        };
+        let store = open(at, SEGMENT);
+        opened(&store);
+        store
+    };
+    let open_files = |store: &Arc<Store<u32>>| on_thread(store, |thread, _| thread.files().open());
+    let there = |store: &Arc<Store<u32>>| {
+        let local = Local::new(store.clone());
+        (0..30).filter(|i| has(&local, &format!("/{i}"))).collect()
+    };
+    let len = SEGMENT * 3;
+    let store = few(16);
+    for uri in 0..30 {
+        assert!(put_url(
+            &store,
+            &format!("/{uri}"),
+            b"a",
+            &pattern(uri, len)
+        ));
+        assert!(open_files(&store) <= 16);
+    }
+    eventually("there is room for the next", || open_files(&store) == 15);
+    let left: Vec<u64> = there(&store);
+    assert_eq!(left, (15..30).collect::<Vec<_>>());
+    store.stop(Duration::from_secs(20));
+    drop(store);
+
+    // The next process may have fewer. The oldest go.
+    let store = few(8);
+    assert!(open_files(&store) <= 8);
+    eventually("there is room for the next", || open_files(&store) == 7);
+    let left: Vec<u64> = there(&store);
+    assert_eq!(left, (23..30).collect::<Vec<_>>());
+    store.shutdown();
+}
+
+/// Bodies that arrive slowly hold files that nobody can evict.
+#[test]
+fn unfinished_bodies_take_few_of_the_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = OnDisk {
+        dir: dir.path().to_owned(),
+        size: 256 * MIB,
+        files: 32,
+        memory: 8 * MIB,
+        token: None,
+    };
+    let store = open(at, SEGMENT);
+    opened(&store);
+    let mut fills: Vec<_> = (0..10).map(|uri| lead(&store, uri)).collect();
+    let started = fills
+        .iter_mut()
+        .filter_map(|fill| fill.head(b"head", 7, Some(MIB)).then_some(()));
+    assert_eq!(started.count(), 4);
+    drop(fills);
+    store.shutdown();
 }
 
 /// The two clocks: what has just moved in memory is not unused to the disk.
@@ -904,6 +974,7 @@ fn succeed(dir: &Path, token: Option<Token>) -> (Arc<Store<u32>>, Local<u32>) {
     let at = OnDisk {
         dir: dir.to_owned(),
         size: SIZE,
+        files: 1000,
         memory: 8 * MIB,
         token,
     };
@@ -960,6 +1031,7 @@ fn what_was_taken_over_is_synced_by_the_successor() {
     let at = OnDisk {
         dir: store.path().to_owned(),
         size: SIZE,
+        files: 1000,
         memory: 8 * MIB,
         token: Some(hand_over(&store)),
     };
