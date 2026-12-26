@@ -295,6 +295,11 @@ impl<M: Meta> Thread<M> {
     }
 
     #[cfg(test)]
+    pub fn files(&self) -> &Files {
+        &self.files
+    }
+
+    #[cfg(test)]
     pub fn is_dirty(&self) -> bool {
         let dirty = |open: &Writer| open.synced < open.written;
         self.open.as_ref().is_some_and(dirty) || self.sealed.iter().any(|s| !s.synced)

@@ -1085,3 +1085,18 @@ fn a_process_that_ends_before_it_has_told_everything_leaves_nothing() {
         assert_eq!(tellers(dir.path()), 0);
     }
 }
+
+/// The successor is waiting for it, and it is good for this boot of the system only.
+#[test]
+fn an_index_for_a_successor_does_not_wait_for_the_disk() {
+    let store = store();
+    assert!(put_url(&store, "/a", b"a", b"body"));
+    let error = || io::Error::from_raw_os_error(libc::EIO);
+    let left = on_thread(&store, move |thread, store| {
+        *thread.files().breaks.lock().unwrap() = Some(error());
+        thread.save(store, Some(Token::new()), std::time::Instant::now());
+        thread.files().breaks.lock().unwrap().is_some()
+    });
+    assert!(left, "nothing was to be written out");
+    assert!(index_of(store.path()).exists());
+}
