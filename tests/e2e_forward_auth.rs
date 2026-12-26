@@ -7,63 +7,25 @@ use serde_json::{Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
-use support::clients::{Fetched, H2, H3, reserve_udp};
-use support::{Client, Origin, PATIENCE, Proxy, Request, Reserved, closed_addr, eventually, site};
+use support::auth::{HOST, Noting, answer, everywhere, get, values};
+use support::clients::{H2, H3, reserve_udp};
+use support::{Client, Origin, PATIENCE, Proxy, Reserved, closed_addr, eventually, site};
 
-const HOST: &str = "auth.test";
-
-/// A server that notes the requests it gets.
-struct Noting {
-    origin: Origin,
-    seen: Arc<Mutex<Vec<Request>>>,
-}
-
-impl Noting {
-    fn answering(answer: impl Fn(&Request) -> Vec<u8> + Send + Sync + 'static) -> Noting {
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let origin = Origin::answering({
-            let seen = seen.clone();
-            move |request| {
-                seen.lock().unwrap().push(request.clone());
-                answer(request)
-            }
-        });
-        Noting { origin, seen }
-    }
-
-    /// An origin whose responses are the heads it got.
-    fn echo() -> Noting {
-        Noting::answering(|request| answer("200 OK", "", &request.head))
-    }
-
-    /// An auth server that knows two sessions, and sends everyone else to log in.
-    fn sso() -> Noting {
-        Noting::answering(|request| match request.header("cookie") {
-            Some("session=alice") => answer(
-                "200 OK",
-                "Remote-User: alice\nRemote-Groups: dev\nRemote-Groups: ops\nSet-Cookie: seen=1",
-                "welcome",
-            ),
-            Some("session=bob") => answer("204 No Content", "Remote-User: bob", ""),
-            _ => answer(
-                "401 Unauthorized",
-                "WWW-Authenticate: Basic realm=\"sso\"\nSet-Cookie: state=x",
-                "log in first",
-            ),
-        })
-    }
-
-    fn url(&self) -> String {
-        self.origin.url()
-    }
-
-    fn count(&self) -> usize {
-        self.seen.lock().unwrap().len()
-    }
-
-    fn last(&self) -> Request {
-        self.seen.lock().unwrap().last().expect("a request").clone()
-    }
+/// An auth server that knows two sessions, and sends everyone else to log in.
+fn sso() -> Noting {
+    Noting::answering(|request| match request.header("cookie") {
+        Some("session=alice") => answer(
+            "200 OK",
+            "Remote-User: alice\nRemote-Groups: dev\nRemote-Groups: ops\nSet-Cookie: seen=1",
+            "welcome",
+        ),
+        Some("session=bob") => answer("204 No Content", "Remote-User: bob", ""),
+        _ => answer(
+            "401 Unauthorized",
+            "WWW-Authenticate: Basic realm=\"sso\"\nSet-Cookie: state=x",
+            "log in first",
+        ),
+    })
 }
 
 /// What a server waits at until the test lets it go on.
@@ -83,28 +45,6 @@ impl Gate {
     }
 }
 
-/// A response with `lines` (separated by `\n`) and a Content-Length.
-fn answer(status: &str, lines: &str, body: &str) -> Vec<u8> {
-    let mut out = format!("HTTP/1.1 {status}\r\n");
-    for line in lines.lines() {
-        out.push_str(line);
-        out.push_str("\r\n");
-    }
-    if !status.starts_with("204") {
-        out.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    format!("{out}\r\n{body}").into_bytes()
-}
-
-/// Every value of the field `name` in a head.
-fn values<'a>(head: &'a str, name: &str) -> Vec<&'a str> {
-    let fields = head.lines().skip(1).filter_map(|line| line.split_once(':'));
-    fields
-        .filter(|(n, _)| n.eq_ignore_ascii_case(name))
-        .map(|(_, value)| value.trim())
-        .collect()
-}
-
 /// `forwardAuth` with the names `sso` answers with, and `more` keys.
 fn auth(to: &str, more: Value) -> Value {
     let mut step = json!({ "to": to, "copyHeaders": ["Remote-User", "Remote-Groups"] });
@@ -113,93 +53,13 @@ fn auth(to: &str, more: Value) -> Value {
     json!({ "forwardAuth": step })
 }
 
-/// The proxy serving one site over HTTP/1.1 on `proxy.addr`, and over HTTP/2 and HTTP/3 on
-/// `port`.
-struct Everywhere {
-    proxy: Proxy,
-    port: Reserved,
-}
-
-fn everywhere(routes: Value, errors: Value) -> Everywhere {
-    let port = reserve_udp();
-    let sites = json!([
-        { "name": "plain", "hosts": ["*"], "routes": routes, "errors": errors },
-        {
-            "name": HOST,
-            "hosts": [HOST],
-            "listen": [port.addr],
-            "tls": {
-                "cert": "/nonexistent/auth.crt",
-                "key": "/nonexistent/auth.key",
-                "redirectHttp": false,
-                "http3": true,
-            },
-            "routes": routes,
-            "errors": errors,
-        },
-    ]);
-    Everywhere {
-        proxy: Proxy::start(sites),
-        port,
-    }
-}
-
-impl Everywhere {
-    /// The answers to one request without a body, over HTTP/1.1, HTTP/2 and HTTP/3.
-    async fn fetch(&self, method: &str, path: &str, lines: &str) -> Vec<Fetched> {
-        let old = ask(&self.proxy, method, path, lines);
-        let mut headers = http::HeaderMap::new();
-        for line in old.head.lines().skip(1).filter(|line| !line.is_empty()) {
-            let (name, value) = line.split_once(':').unwrap();
-            headers.append(
-                http::HeaderName::try_from(name).unwrap(),
-                value.trim().parse().unwrap(),
-            );
-        }
-        let old = Fetched {
-            status: old.status,
-            headers,
-            body: old.body,
-        };
-        let request = |uri: String| {
-            let mut request = http::Request::builder().method(method).uri(uri);
-            for line in lines.lines() {
-                let (name, value) = line.split_once(':').unwrap();
-                request = request.header(name, value.trim());
-            }
-            request.body(()).unwrap()
-        };
-        let mut h2 = H2::connect(self.port.addr, HOST).await.unwrap();
-        let mut h3 = H3::connect(self.port.addr, HOST).await.unwrap();
-        let (a, b) = (request(h2.uri(path)), request(h3.uri(path)));
-        vec![old, h2.fetch(a).await.unwrap(), h3.fetch(b).await.unwrap()]
-    }
-}
-
-/// One request on a connection of its own.
-fn ask(proxy: &Proxy, method: &str, path: &str, lines: &str) -> support::Response {
-    let mut client = proxy.client();
-    let lines: String = lines.lines().map(|line| format!("{line}\r\n")).collect();
-    let host = match lines.starts_with("Host:") {
-        true => "",
-        false => "Host: test\r\n",
-    };
-    let request = format!("{method} {path} HTTP/1.1\r\n{host}{lines}\r\n");
-    client.send(request.as_bytes()).unwrap();
-    client.response(method == "HEAD").expect("a response")
-}
-
-fn get(proxy: &Proxy, path: &str, lines: &str) -> support::Response {
-    ask(proxy, "GET", path, lines)
-}
-
 const ALICE: &str = "Cookie: session=alice";
 
 // ---- Answers ----
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pass_sends_the_request_on_with_the_answers_fields() {
-    let (sso, origin) = (Noting::sso(), Noting::echo());
+    let (sso, origin) = (sso(), Noting::echo());
     let all = everywhere(
         json!([
             auth(&format!("{}/verify?a=b", sso.url()), json!({})),
@@ -229,7 +89,7 @@ async fn a_pass_sends_the_request_on_with_the_answers_fields() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_denial_is_the_auth_servers_answer() {
-    let (sso, origin) = (Noting::sso(), Noting::echo());
+    let (sso, origin) = (sso(), Noting::echo());
     let all = everywhere(
         json!([
             { "headers": { "X-Meant-For": "the page" } },
@@ -283,7 +143,7 @@ async fn a_redirect_reaches_the_client_whatever_denied_says() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn error_routes_answer_a_denial_with_what_the_auth_server_told_the_client() {
-    let (sso, origin) = (Noting::sso(), Noting::echo());
+    let (sso, origin) = (sso(), Noting::echo());
     let all = everywhere(
         json!([
             auth(&sso.url(), json!({ "denied": "errors" })),
@@ -405,7 +265,7 @@ fn an_answer_with_an_endless_body_is_a_pass_whose_connection_closes() {
 
 #[test]
 fn checks_share_the_auth_servers_connections() {
-    let (sso, origin) = (Noting::sso(), Noting::echo());
+    let (sso, origin) = (sso(), Noting::echo());
     let proxy = Proxy::start_with(
         site(json!([
             auth(&sso.url(), json!({ "denied": "errors" })),
@@ -425,7 +285,7 @@ fn checks_share_the_auth_servers_connections() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_auth_request_describes_the_clients() {
-    let sso = Noting::sso();
+    let sso = sso();
     let all = everywhere(
         json!([
             { "stripPrefix": "/app" },
@@ -528,7 +388,7 @@ async fn the_auth_request_describes_the_clients() {
 
 #[test]
 fn the_host_is_the_one_with_the_port_the_client_used() {
-    let sso = Noting::sso();
+    let sso = sso();
     let proxy = Proxy::start(site(json!([
         auth(&sso.url(), json!({ "headers": { "Host": "{host}", "X-Forwarded-Proto": "https" } })),
         { "respond": { "body": "in" } },
@@ -556,7 +416,7 @@ fn the_host_is_the_one_with_the_port_the_client_used() {
 /// whatever steps make of `Host`, and a host that others could read as two picks none.
 #[test]
 fn the_auth_server_hears_the_host_that_picked_the_site() {
-    let sso = Noting::sso();
+    let sso = sso();
     let origin = Noting::echo();
     let proxy = Proxy::start(site(json!([
         { "requestHeaders": { "Host": "inner.lan" } },
@@ -594,7 +454,7 @@ fn the_auth_server_hears_the_host_that_picked_the_site() {
 
 #[test]
 fn a_trusted_peers_chain_goes_on_to_the_auth_server() {
-    let sso = Noting::sso();
+    let sso = sso();
     let proxy = Proxy::start_with(
         site(json!([auth(&sso.url(), json!({})), { "respond": { "body": "in" } }])),
         json!({ "trustedProxies": { "from": ["127.0.0.0/8"], "header": "X-Forwarded-For" } }),
@@ -709,7 +569,7 @@ async fn bodies_pass_over_http2_and_http3() {
 
 #[test]
 fn a_websocket_opens_behind_a_check_and_only_there() {
-    let sso = Noting::sso();
+    let sso = sso();
     let origin = Origin::start(|stream, _| {
         let mut conn = Client::over(stream);
         let request = conn.request().unwrap();
@@ -757,7 +617,7 @@ const SPELLINGS: &str = "Remote-User: root\nRemote_User: root\nREMOTE.USER: root
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_spelling_of_an_identity_field_gets_through() {
-    let (sso, origin) = (Noting::sso(), Noting::echo());
+    let (sso, origin) = (sso(), Noting::echo());
     let sites = |port: &Reserved| {
         json!([
             { "name": "app", "hosts": ["*"], "routes": [
@@ -813,7 +673,7 @@ async fn no_spelling_of_an_identity_field_gets_through() {
 
 #[test]
 fn trailers_do_not_bring_an_identity_field_back() {
-    let sso = Noting::sso();
+    let sso = sso();
     let origin = Noting::echo();
     let proxy = Proxy::start(site(json!([
         { "when": { "path": "/in" }, "routes": [auth(&sso.url(), json!({}))] },
@@ -834,7 +694,7 @@ fn trailers_do_not_bring_an_identity_field_back() {
 /// write away, had it any say in that.
 #[test]
 fn connection_does_not_remove_what_steps_write() {
-    let (sso, origin) = (Noting::sso(), Noting::echo());
+    let (sso, origin) = (sso(), Noting::echo());
     let proxy = Proxy::start(site(json!([
         auth(&sso.url(), json!({})),
         { "proxy": origin.url() },
@@ -854,7 +714,7 @@ fn connection_does_not_remove_what_steps_write() {
 /// The path the auth server judges is the one the origin gets, or there is no answer at all.
 #[test]
 fn the_auth_server_and_the_origin_get_the_same_path() {
-    let sso = Noting::sso();
+    let sso = sso();
     let origin = Noting::echo();
     let proxy = Proxy::start(site(json!([
         { "when": { "path": "/public/*" }, "proxy": origin.url() },
@@ -902,7 +762,7 @@ fn the_auth_server_and_the_origin_get_the_same_path() {
 /// Fields that some origins take for the path of the request, whatever its first line says.
 #[test]
 fn no_client_names_another_path_than_the_one_that_is_checked() {
-    let sso = Noting::sso();
+    let sso = sso();
     let origin = Noting::echo();
     let proxy = Proxy::start(site(json!([
         { "when": { "path": "/public/*" }, "proxy": origin.url() },
@@ -928,7 +788,7 @@ fn no_client_names_another_path_than_the_one_that_is_checked() {
 /// A limit on a path holds for every way to write it.
 #[test]
 fn no_reading_of_a_path_goes_around_a_limit() {
-    let sso = Noting::sso();
+    let sso = sso();
     let proxy = Proxy::start(site(json!([
         { "when": { "path": "/login/*" }, "limit": { "rate": "1/h", "burst": 1 } },
         auth(&sso.url(), json!({})),
@@ -1000,7 +860,7 @@ async fn no_user_gets_the_page_stored_for_another() {
 
 #[test]
 fn a_field_under_another_name_tells_stored_pages_apart_by_its_value() {
-    let sso = Noting::sso();
+    let sso = sso();
     let origin = Noting::answering(|request| {
         let who = values(&request.head, "x-webauth-user").join("|");
         answer("200 OK", "Cache-Control: max-age=60", &who)
@@ -1047,7 +907,7 @@ fn an_auth_servers_cookie_is_not_stored_with_the_page() {
 
 #[test]
 fn an_error_route_can_send_the_client_to_log_in_and_back() {
-    let sso = Noting::sso();
+    let sso = sso();
     let proxy = Proxy::start(json!([{
         "name": "a", "hosts": ["*"],
         "routes": [auth(&sso.url(), json!({ "denied": "errors" })), { "respond": {} }],
@@ -1069,7 +929,7 @@ fn an_error_route_can_send_the_client_to_log_in_and_back() {
 
 #[test]
 fn the_log_and_the_metrics_have_what_came_of_each_check() {
-    let sso = Noting::sso();
+    let sso = sso();
     let origin = Origin::start(|stream, _| {
         let mut conn = Client::over(stream);
         while let Some(request) = conn.request() {
@@ -1240,7 +1100,7 @@ fn a_step_replaces_only_the_fields_it_writes() {
 
 #[test]
 fn a_client_credential_does_not_outlive_a_pass_that_replaces_it() {
-    let sso = Noting::sso();
+    let sso = sso();
     let origin = Noting::echo();
     let proxy = Proxy::start(site(json!([
         { "forwardAuth": { "to": sso.url(), "copyHeaders": ["Authorization"] } },
@@ -1253,7 +1113,7 @@ fn a_client_credential_does_not_outlive_a_pass_that_replaces_it() {
 
 #[test]
 fn either_of_two_checks_can_guard_a_part_of_a_site() {
-    let (sso, origin) = (Noting::sso(), Noting::echo());
+    let (sso, origin) = (sso(), Noting::echo());
     let key = Noting::answering(|request| match request.header("x-api-key") {
         Some("k") => answer("200 OK", "X-Service: robot", ""),
         _ => answer("403 Forbidden", "", "bad key"),
