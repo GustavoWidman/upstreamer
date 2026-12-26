@@ -430,8 +430,12 @@ fn the_queue_is_full_after_eight_logins_and_nobody_else_waits() {
     }
     assert!(busy.iter().chain(&queued).all(waits), "no hash is done yet");
 
-    // Clients that leave take their logins with them: no check of theirs comes to an end.
+    // Clients that leave take their logins with them: no check of theirs comes to an end. One
+    // that only says that it sends no more has left too, and gets no answer.
+    let mut half = queued.pop().unwrap();
+    half.stream().shutdown(std::net::Shutdown::Write).unwrap();
     drop(queued);
+    assert_eq!(half.rest(), b"");
     let lines = || {
         let text = std::fs::read_to_string(&log).unwrap_or_default();
         let lines = text.lines().map(|line| serde_json::from_str(line).unwrap());
@@ -441,7 +445,6 @@ fn the_queue_is_full_after_eight_logins_and_nobody_else_waits() {
     };
     eventually("a line for each", || lines().len() == 9);
     assert!(lines().iter().all(|line| line["auth"].is_null()));
-    drop(busy);
 }
 
 /// Whoever has one IPv6 address has the other 2^64 of its network.

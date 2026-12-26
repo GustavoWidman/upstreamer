@@ -50,7 +50,7 @@ impl Compiler<'_> {
 
     fn user_header(&mut self, name: &str, at: &Where) -> Option<HeaderName> {
         let Some(header) = HeaderName::new(name) else {
-            self.error(at, format!("{name:?} is not a header field name"));
+            self.error(at, "`userHeader` is not a header field name");
             return None;
         };
         let spelled = folded(&header.name);
