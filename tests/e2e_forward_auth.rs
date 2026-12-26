@@ -4,8 +4,9 @@
 mod support;
 
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use support::clients::{Fetched, H2, H3, reserve_udp};
 use support::{Client, Origin, PATIENCE, Proxy, Request, Reserved, closed_addr, eventually, site};
 
@@ -1188,29 +1189,100 @@ fn either_of_two_checks_can_guard_a_part_of_a_site() {
 
 #[test]
 fn a_client_that_leaves_ends_its_check() {
-    let left = Arc::new(Mutex::new(None));
-    let sso = Origin::start({
-        let left = left.clone();
-        move |stream, _| {
-            let mut conn = Client::over(stream);
-            conn.request();
-            let since = Instant::now();
-            conn.closed();
-            *left.lock().unwrap() = Some(since.elapsed());
-        }
-    });
+    let (sso, left) = stuck();
     let proxy = Proxy::start(site(json!([
-        auth(&sso.url(), json!({ "timeout": "15s" })),
+        auth(&sso.url(), json!({ "timeout": "60s" })),
         { "respond": { "body": "in" } },
     ])));
     let mut client = proxy.client();
     client
-        .send(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+        .send(b"GET /silent HTTP/1.1\r\nHost: test\r\n\r\n")
         .unwrap();
     eventually("a check", || sso.connections() == 1);
     drop(client);
-    eventually("the end of the check", || left.lock().unwrap().is_some());
-    assert!(left.lock().unwrap().unwrap() < Duration::from_secs(10));
+    eventually("the end of the check", || left.load(SeqCst) == 1);
+}
+
+/// The check ends with its stream, before the auth server's answer and in the middle of it,
+/// and leaves nothing: no connection to the auth server, no request that counts as open, no
+/// token of a limit behind the step, and nothing that waits to be stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_given_up_ends_its_check_and_leaves_nothing() {
+    let (sso, left) = stuck();
+    let origin = Noting::answering(|_| answer("200 OK", "Cache-Control: max-age=60", "page"));
+    let all = everywhere(
+        json!([
+            { "when": { "path": "/metrics" }, "metrics": {} },
+            auth(&sso.url(), json!({ "timeout": "60s" })),
+            { "limit": { "rate": "1/h", "burst": 1 } },
+            { "proxy": { "to": origin.url(), "cache": true } },
+        ]),
+        json!([]),
+    );
+    let mut ended = 0;
+    for path in ["/silent", "/halfway"] {
+        for http3 in [false, true] {
+            for whole_connection in [false, true] {
+                let what = format!("{path}, HTTP/3: {http3}, connection: {whole_connection}");
+                let mut h2 = H2::connect(all.port.addr, HOST).await.unwrap();
+                let mut h3 = H3::connect(all.port.addr, HOST).await.unwrap();
+                let whole = async {
+                    match http3 {
+                        false => h2.get(path).await.is_ok(),
+                        true => h3.get(path).await.is_ok(),
+                    }
+                };
+                let cut = tokio::time::timeout(Duration::from_millis(300), whole).await;
+                assert!(cut.is_err(), "{what}: the auth server says no more");
+                if whole_connection {
+                    h2.done.abort();
+                    h3.endpoint.close(0u32.into(), b"");
+                }
+                ended += 1;
+                eventually(&what, || left.load(SeqCst) == ended);
+            }
+        }
+    }
+    assert_eq!((sso.connections(), origin.count()), (ended, 0));
+    let none = format!("upstreamer_upstream_in_flight{{origin=\"{}\"}} 0", sso.addr);
+    eventually(&none, || {
+        let text = get(&all.proxy, "/metrics", "").text();
+        text.lines().any(|line| line == none)
+    });
+
+    let mut h3 = H3::connect(all.port.addr, HOST).await.unwrap();
+    assert_eq!(h3.get("/silently").await.unwrap().text(), "page");
+    assert_eq!(h3.get("/silently").await.unwrap().status, 429);
+    assert_eq!(origin.count(), 1);
+}
+
+/// An auth server that says nothing about `/silent`, stops in the middle of its answer about
+/// `/halfway`, and lets everything else pass; and how many connections were closed on it
+/// while it had more to say.
+fn stuck() -> (Origin, Arc<AtomicUsize>) {
+    let left = Arc::new(AtomicUsize::new(0));
+    let sso = Origin::start({
+        let left = left.clone();
+        move |stream, _| {
+            let mut conn = Client::over(stream);
+            while let Some(request) = conn.request() {
+                match request.header("x-forwarded-uri") {
+                    Some("/silent") => {}
+                    Some("/halfway") => conn
+                        .send(b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\nfirst")
+                        .unwrap(),
+                    _ => {
+                        conn.send(&answer("200 OK", "", "")).unwrap();
+                        continue;
+                    }
+                }
+                conn.closed();
+                left.fetch_add(1, SeqCst);
+                return;
+            }
+        }
+    });
+    (sso, left)
 }
 
 #[test]
