@@ -431,6 +431,12 @@ pub(crate) struct Outgoing<Q: Quic> {
 }
 
 impl<Q: Quic> Outgoing<Q> {
+    /// Resolves once the client wants no response any more, or the connection is over. For the
+    /// task that sends the response.
+    pub fn given_up(&self) -> impl Future<Output = ()> + use<Q> {
+        self.send.given_up()
+    }
+
     /// Sends an interim response head: a HEADERS frame ahead of the final response's.
     pub async fn interim(
         &mut self,

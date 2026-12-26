@@ -623,6 +623,10 @@ mod tests {
             Ok(())
         }
 
+        fn given_up(&self) -> impl Future<Output = ()> + use<> {
+            std::future::pending()
+        }
+
         fn finish(&mut self) -> Result<(), Gone> {
             Ok(())
         }

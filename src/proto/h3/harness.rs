@@ -150,6 +150,10 @@ impl SendStream for Send {
         Ok(())
     }
 
+    fn given_up(&self) -> impl Future<Output = ()> + use<> {
+        std::future::pending()
+    }
+
     fn finish(&mut self) -> Result<(), Gone> {
         self.seen.did(Did::Finished(self.id));
         Ok(())

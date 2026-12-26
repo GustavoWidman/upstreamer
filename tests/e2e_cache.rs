@@ -1324,19 +1324,30 @@ fn a_client_that_leaves_a_silent_origin_is_noticed() {
 #[tokio::test]
 async fn a_stream_that_is_reset_while_the_origin_is_silent_is_noticed() {
     let (origin, left) = silent();
-    for (i, routes) in ways(&origin.url()).into_iter().enumerate() {
+    let mut before = 0;
+    for routes in ways(&origin.url()) {
         let (_proxy, port) = tls_proxy(routes.clone());
-        let mut client = H2::connect(port.addr, HOST).await.unwrap();
-        let cut = tokio::time::timeout(Duration::from_millis(400), client.get("/")).await;
-        assert!(cut.is_err(), "the origin says no more");
-        // The client's own task tells the proxy, so this must not block.
-        for _ in 0..200 {
-            if left.load(SeqCst) > i {
-                break;
+        let mut h2 = H2::connect(port.addr, HOST).await.unwrap();
+        let mut h3 = H3::connect(port.addr, HOST).await.unwrap();
+        for http3 in [false, true] {
+            let whole = async {
+                match http3 {
+                    false => h2.get("/").await.is_ok(),
+                    true => h3.get("/").await.is_ok(),
+                }
+            };
+            let cut = tokio::time::timeout(Duration::from_millis(400), whole).await;
+            assert!(cut.is_err(), "the origin says no more");
+            // The client's own task tells the proxy, so this must not block.
+            for _ in 0..200 {
+                if left.load(SeqCst) > before {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            before += 1;
+            assert_eq!(left.load(SeqCst), before, "HTTP/3: {http3}, {routes}");
         }
-        assert_eq!(left.load(SeqCst), i + 1, "{routes}");
     }
 }
 

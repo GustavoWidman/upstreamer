@@ -291,6 +291,23 @@ impl SendStream {
         }
     }
 
+    /// Resolves once the client takes no more of the stream (STOP_SENDING), or the connection is
+    /// over. For the task that writes the stream: a stream wakes one.
+    pub(crate) fn given_up(&self) -> impl Future<Output = ()> + use<> {
+        let (conn, id) = (self.conn.clone(), self.id);
+        poll_fn(move |cx| {
+            let mut state = conn.0.state.borrow_mut();
+            if state.error.is_some() || !matches!(state.proto.send_stream(id).stopped(), Ok(None)) {
+                return Poll::Ready(());
+            }
+            let waiting = state.writers.get(&id);
+            if !waiting.is_some_and(|waker| waker.will_wake(cx.waker())) {
+                state.writers.insert(id, cx.waker().clone());
+            }
+            Poll::Pending
+        })
+    }
+
     /// Writes at least one byte off the front of `bytes`, once flow control lets it.
     async fn write_some(&mut self, bytes: &mut Bytes) -> Result<(), Gone> {
         let conn = &self.conn.0;
