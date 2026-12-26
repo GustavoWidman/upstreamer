@@ -164,6 +164,9 @@ pub(crate) struct Auth {
     /// The path an origin acts on and the query, as the client asked for them: what the auth
     /// server is asked about, whatever steps make of the target.
     pub uri: ASpan,
+    /// The host that picked the site, and the port the client sent: where the auth server is
+    /// told the request went, whatever steps make of `Host`.
+    pub host: ASpan,
     /// What came of the last check.
     pub result: Option<AuthResult>,
     /// Who the auth server says the user is.
