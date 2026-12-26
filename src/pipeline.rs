@@ -2,6 +2,7 @@
 //! It owns three decisions nothing else makes: which site, how an error becomes a response
 //! (error routes), and the final header edit order ([`finalize`]).
 
+use crate::auth;
 use crate::body::{Body, RequestBody};
 use crate::cache;
 use crate::encode::{self, Decision};
@@ -52,7 +53,8 @@ impl Response {
 
 /// Hot path, in order:
 /// 1. host -> site (421 on TLS, 404 on cleartext when none).
-/// 2. `route::run` with the core's regex caches and catalog borrowed (sync; the borrows end
+/// 2. In a config with auth steps, [`auth::prepare`]; a path it refuses is answered 400 bare.
+///    `route::run` with the core's regex caches and catalog borrowed (sync; the borrows end
 ///    before the first await).
 /// 3. `answer`: proxy (await), files (sync, from the catalog), respond, redirect.
 /// 4. An error status (from the outcome or the handler: 404 file, 413/502/504 proxy) goes
@@ -94,16 +96,12 @@ pub(crate) async fn handle(
     let mut log = site.observe.as_ref().map(|o| observe::start(o, ex));
     ex.pending.max_body = plan.server.max_body;
 
-    let outcome = {
-        let mut regex = core.regex.borrow_mut();
-        let mut catalog = core.catalog.borrow_mut();
-        let mut fx = Effects {
-            regex: &mut regex,
-            catalog: &mut catalog,
-            now: core.clock.unix.get(),
-            limits: &snap.limits,
-        };
-        route::run(plan, site, ex, &mut fx)
+    let outcome = match &plan.identity {
+        Some(identity) if auth::prepare(identity, site, ex).is_err() => {
+            *resp = bare(ex, Status::BAD_REQUEST);
+            Outcome::Answered
+        }
+        _ => routed(core, snap, |fx| route::run(plan, site, ex, fx)),
     };
     ex.pending.revalidates = encode::strip_etag_suffix(ex.pending.encode, &mut ex.req);
 
@@ -118,6 +116,18 @@ pub(crate) async fn handle(
     }
     finalize(site, ex, resp);
     log
+}
+
+/// Runs `route` with the core's regex caches and file catalog, borrowed until it returns.
+fn routed<R>(core: &Core, snap: &CoreSnapshot, route: impl FnOnce(&mut Effects<'_>) -> R) -> R {
+    let mut regex = core.regex.borrow_mut();
+    let mut catalog = core.catalog.borrow_mut();
+    route(&mut Effects {
+        regex: &mut regex,
+        catalog: &mut catalog,
+        now: core.clock.unix.get(),
+        limits: &snap.limits,
+    })
 }
 
 /// Executes an outcome into `resp`. Error statuses come back as `Err` so `handle` routes
@@ -166,6 +176,7 @@ async fn answer(
         Outcome::Error(status) => return Err(status),
         Outcome::Metrics => crate::metrics::serve(core, snap, ex),
         Outcome::AcmeChallenge => crate::acme::http01(snap, ex)?,
+        Outcome::Answered => return Ok(()),
         Outcome::Auth(_) => return Err(Status::BAD_GATEWAY),
     };
     Ok(())
@@ -189,17 +200,7 @@ async fn answer_error(
     resp: &mut Response,
 ) {
     ex.error = Some(ErrorInfo { status });
-    let outcome = {
-        let mut regex = core.regex.borrow_mut();
-        let mut catalog = core.catalog.borrow_mut();
-        let mut fx = Effects {
-            regex: &mut regex,
-            catalog: &mut catalog,
-            now: core.clock.unix.get(),
-            limits: &snap.limits,
-        };
-        route::run_error(&snap.plan, site, ex, &mut fx)
-    };
+    let outcome = routed(core, snap, |fx| route::run_error(&snap.plan, site, ex, fx));
     match outcome {
         // Error routes do not run twice: an `error` step there answers its status bare.
         Some(Outcome::Error(named)) => *resp = bare(ex, named),

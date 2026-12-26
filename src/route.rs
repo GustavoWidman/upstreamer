@@ -65,6 +65,9 @@ pub(crate) enum Outcome<'p> {
     AcmeChallenge,
     /// The request may go on only once this step has let it: [`resume`] continues after it.
     Auth(&'p AuthPlan),
+    /// The response is there already. No run ends so: it is what the pipeline makes of a
+    /// request that was answered before a step could, or by an auth step.
+    Answered,
 }
 
 /// Runs the site's routes. Reaching the end without a terminal step is `Error(404)`.
@@ -887,6 +890,7 @@ mod tests {
             Outcome::Metrics => "metrics".into(),
             Outcome::AcmeChallenge => "acme challenge".into(),
             Outcome::Auth(step) => format!("auth {:?}", step.at),
+            Outcome::Answered => "answered".into(),
         }
     }
 

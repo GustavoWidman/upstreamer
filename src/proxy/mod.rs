@@ -546,6 +546,9 @@ async fn attempt(
     let mut allowance = Allowance::new(ex.pending.max_body, body);
     let sent = match &mut *body {
         RequestBody::H1(body) if !body.state.is_empty() => {
+            if snap.plan.identity.is_some() {
+                allowance.drop_trailers(body);
+            }
             relay::copy_request(core, &ex.out, body, &mut conn, idle, &mut allowance).await
         }
         RequestBody::Empty | RequestBody::H1(_) => {
