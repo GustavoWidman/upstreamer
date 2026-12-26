@@ -1,0 +1,35 @@
+# Responses kept in memory. An app that says how long its pages are good for (`Cache-Control`)
+# needs `cache = true` and nothing else; the settings here are for one that does not.
+#
+#   curl -si http://localhost:8080/ | grep -i cache-status
+
+version = 1
+
+listen.http = ["0.0.0.0:8080"]
+
+# Memory for every site together: 256 MiB when this is left out.
+[cache]
+size = "512MiB"
+
+[[sites]]
+name = "app"
+hosts = ["*"]
+
+# `ttl` below does not cover a request with a cookie, whose page may be made for one visitor.
+# These paths are the same for everyone, so the origin is not told of cookies and `ttl` holds.
+[[sites.routes]]
+name = "assets"
+when = { path = ["/assets/*", "/blog/*"] }
+requestHeaders = { Cookie = false }
+
+# A page without `Cache-Control` is fresh for a minute, is served for ten more while one request
+# fetches the next, and stands in for a day for an origin that fails.
+[[sites.routes]]
+name = "pages"
+[sites.routes.proxy]
+to = "http://127.0.0.1:3000"
+[sites.routes.proxy.cache]
+ttl = { "200" = "1m", "404" = "10s" }
+staleWhileRevalidate = "10m"
+staleIfError = "24h"
+statusHeader = true
