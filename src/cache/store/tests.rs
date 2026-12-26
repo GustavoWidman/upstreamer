@@ -1,4 +1,4 @@
-use super::fill::Head;
+use super::fill::{Follow, Head};
 use super::index::Joined;
 use super::*;
 use crate::runtime::testing::thread_allocations;

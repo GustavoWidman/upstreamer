@@ -1,8 +1,15 @@
-//! The response cache: `policy` has the rules, `store` the memory. A plan with a cached step has
+//! The response cache: `policy` has the rules, `store` the memory, `record` the form a head has
+//! there and `answer` the way of a request through them. A plan with a cached step has
 //! one [`Cache`], shared by every core, and each core has a [`CoreCache`] over it.
 
+mod answer;
+mod copy;
 pub(crate) mod policy;
+mod record;
 pub(crate) mod store;
+
+pub(crate) use answer::{fetch, lookup};
+pub(crate) use copy::Filling;
 
 use crate::plan::{Plan, StoreSpec};
 use policy::Freshness;

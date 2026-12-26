@@ -3,6 +3,7 @@
 //! (error routes), and the final header edit order ([`finalize`]).
 
 use crate::body::{Body, RequestBody};
+use crate::cache;
 use crate::encode::{self, Decision};
 use crate::exchange::{ASpan, ErrorInfo, Exchange, Proto, Scheme};
 use crate::files;
@@ -132,12 +133,7 @@ async fn answer(
     log: &mut Option<Started>,
     resp: &mut Response,
 ) -> Result<(), Status> {
-    let outcome = match outcome {
-        Outcome::Cached(plan) => Outcome::Proxy(&plan.proxy),
-        outcome => outcome,
-    };
     *resp = match outcome {
-        Outcome::Cached(_) => unreachable!("proxied above"),
         Outcome::Proxy(plan) => {
             if let Some(status) = proxy::final_recipient(ex) {
                 *resp = bare(ex, status);
@@ -148,18 +144,18 @@ async fn answer(
             }
             let forwarded = proxy::forward(core, snap, plan, ex, body, interim, resp).await;
             if let Some(log) = log {
-                let answer = match &forwarded {
-                    Ok(()) => Some(Ok(resp.head.status)),
-                    Err(e) => e.cause().map(Err),
-                };
-                if let Some(answer) = answer {
-                    log.upstream_answered(ex, answer);
-                }
+                log.upstream_ended(ex, &forwarded, resp);
             }
-            return forwarded.map_err(|e| {
-                debug!("core {}: upstream of {:?}: {e:?}", core.index, ex.site);
-                e.status()
-            });
+            return forwarded.map_err(|e| failure(core, ex, e));
+        }
+        Outcome::Cached(plan) => {
+            let Some(missed) = cache::lookup(core, snap, plan, ex, &body, resp) else {
+                return Ok(());
+            };
+            let fetched = cache::fetch(core, snap, plan, ex, body, interim, *log, resp, missed);
+            // Boxed: what a cache does about a miss stays out of the future every request
+            // runs in.
+            return Box::pin(fetched).await.map_err(|e| failure(core, ex, e));
         }
         Outcome::Files { plan, root } => {
             let now = core.clock.unix.get();
@@ -172,6 +168,11 @@ async fn answer(
         Outcome::AcmeChallenge => crate::acme::http01(snap, ex)?,
     };
     Ok(())
+}
+
+fn failure(core: &Core, ex: &Exchange, e: proxy::ProxyError) -> Status {
+    debug!("core {}: upstream of {:?}: {e:?}", core.index, ex.site);
+    e.status()
 }
 
 /// Error handling: the site's first error route for `status`, else a bare response, into
