@@ -47,7 +47,7 @@ fn lead_as(
     key: &[u8],
     matches: impl Fn(&[u8], &u32) -> bool,
 ) -> FillGuard<u32> {
-    match store.fill(uri, key, None, matches) {
+    match store.fill(uri, key, None, &matches, &matches) {
         Role::Lead(guard) => guard,
         other => panic!("not the leader but {}", name(&other)),
     }
@@ -67,11 +67,11 @@ fn name(role: &Role<u32>) -> &'static str {
 }
 
 fn role(store: &Arc<Store<u32>>, uri: u64) -> &'static str {
-    name(&store.fill(uri, b"key", None, every))
+    name(&store.fill(uri, b"key", None, every, every))
 }
 
 fn follow(store: &Arc<Store<u32>>, uri: u64) -> Follow<u32> {
-    match store.fill(uri, b"key", None, every) {
+    match store.fill(uri, b"key", None, every, every) {
         Role::Follow(follow) => follow,
         other => panic!("no follower but {}", name(&other)),
     }
@@ -179,7 +179,7 @@ fn keys_that_share_a_hash_are_apart() {
         assert!(local.lookup(1, b"c", every).is_none());
     }
     let guard = lead_as(&store, 1, b"c", every);
-    assert_eq!(name(&store.fill(1, b"d", None, every)), "lead");
+    assert_eq!(name(&store.fill(1, b"d", None, every, every)), "lead");
     drop(guard);
     store.invalidate(1);
     assert!(local.lookup(1, b"a", every).is_none());
@@ -221,7 +221,7 @@ fn a_response_replaces_what_its_request_would_have_been_given() {
         assert!(guard.publish(starts(variant)));
     }
     let stale = local.lookup(1, b"key", starts(1)).unwrap();
-    let Role::Lead(mut guard) = store.fill(1, b"key", Some(&stale), starts(1)) else {
+    let Role::Lead(mut guard) = store.fill(1, b"key", Some(&stale), starts(1), starts(1)) else {
         panic!("a stale object is no answer");
     };
     assert!(guard.head(&[1, 1], 0, None));
@@ -311,7 +311,7 @@ fn a_head_that_does_not_answer_lets_the_follower_go() {
     runtime(true).block_on(async {
         let store = store();
         let mut guard = lead_as(&store, 1, b"key", starts(1));
-        let Role::Follow(follow) = store.fill(1, b"key", None, starts(2)) else {
+        let Role::Follow(follow) = store.fill(1, b"key", None, starts(2), starts(2)) else {
             panic!("the head is not known yet");
         };
         assert!(!follow.head_known());
@@ -321,11 +321,39 @@ fn a_head_that_does_not_answer_lets_the_follower_go() {
         assert_eq!(follow.wait(deadline, starts(2)).await, Ended::Again);
         // It is no answer to this request, which leads its own, and is to another.
         let other = lead_as(&store, 1, b"key", starts(2));
-        let same = store.fill(1, b"key", None, starts(1));
+        let same = store.fill(1, b"key", None, starts(1), starts(1));
         assert_eq!(name(&same), "follow");
         assert!(guard.publish(starts(1)));
         drop(other);
     });
+}
+
+#[test]
+fn a_response_that_answers_but_is_not_shared_has_no_followers() {
+    let store = store();
+    let local = Local::new(store.clone());
+    put(&store, 1, b"body");
+    let stale = get(&local, 1).unwrap();
+    let never = |_: &[u8], _: &u32| false;
+    let ask = || store.fill(1, b"key", Some(&stale), every, never);
+    let Role::Lead(mut first) = ask() else {
+        panic!("the object cannot be served as it is");
+    };
+    assert_eq!(name(&ask()), "follow", "its head may be another");
+    assert!(first.head(b"head", 0, None));
+    assert_eq!(name(&ask()), "lead");
+    assert!(first.publish(every));
+    assert_eq!(name(&ask()), "again");
+}
+
+#[test]
+fn a_key_is_marked_until_a_response_is_stored() {
+    let store = store();
+    assert!(!store.marked(1, b"key"));
+    lead(&store, 1).refuse();
+    assert!(store.marked(1, b"key") && !store.marked(1, b"other"));
+    put(&store, 1, b"body");
+    assert!(!store.marked(1, b"key"));
 }
 
 #[test]
@@ -458,7 +486,7 @@ fn an_invalidation_removes_every_variant_and_the_fills_in_flight() {
         assert!(guard.publish(starts(variant)));
     }
     let stale = get(&local, 1).unwrap();
-    let Role::Lead(revalidating) = store.fill(1, b"key", Some(&stale), every) else {
+    let Role::Lead(revalidating) = store.fill(1, b"key", Some(&stale), every, every) else {
         panic!("a stale object is no answer");
     };
     let missing = lead_as(&store, 1, b"other", every);
@@ -478,7 +506,7 @@ fn a_freshened_object_has_a_new_head_over_the_same_body() {
     let local = Local::new(store.clone());
     put(&store, 1, b"body");
     let stale = get(&local, 1).unwrap();
-    let revalidate = |stale: &Object<u32>| match store.fill(1, b"key", Some(stale), every) {
+    let revalidate = |stale: &Object<u32>| match store.fill(1, b"key", Some(stale), every, every) {
         Role::Lead(guard) => guard,
         other => panic!("not the leader but {}", name(&other)),
     };
@@ -571,7 +599,7 @@ fn a_slot_that_changed_while_its_object_was_copied_is_right() {
     put(&store, 2, b"body");
     let (record, body) = parts(2);
     let stale = get(&local, 2).unwrap();
-    let Role::Lead(guard) = store.fill(2, b"key", Some(&stale), every) else {
+    let Role::Lead(guard) = store.fill(2, b"key", Some(&stale), every, every) else {
         panic!("a stale object is no answer");
     };
     assert!(guard.freshen(&stale, b"fresher", 8, every));
@@ -607,7 +635,7 @@ fn nothing_is_added_to_a_retired_segment() {
     object.slot.body.segment.retire();
     // Its segment is still the open one.
     assert!(!finish(lead(&store, 2), b"head", b"body"));
-    let guard = match store.fill(1, b"key", Some(&object), every) {
+    let guard = match store.fill(1, b"key", Some(&object), every, every) {
         Role::Lead(guard) => guard,
         other => panic!("not the leader but {}", name(&other)),
     };
@@ -760,10 +788,12 @@ fn a_shutdown_joins_the_thread_and_bodies_outlive_the_store() {
     let local = Local::new(store.clone());
     put(&store, 1, &[3; 100_000]);
     let body = get(&local, 1).unwrap().body();
+    let in_flight = lead(&store, 2);
     store.shutdown();
     assert!(store.thread().is_none());
     assert!(get(&local, 1).is_none());
-    assert!(!finish(lead(&store, 1), b"head", b"body"));
+    assert!(!finish(in_flight, b"head", b"body"));
+    assert_eq!(name(&store.fill(1, b"key", None, every, every)), "alone");
     store.shutdown();
     drop((local, store));
     assert_eq!(body, vec![3; 100_000]);

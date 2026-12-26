@@ -63,8 +63,9 @@ impl<M: Copy> Follow<M> {
         matches!(*self.state.borrow(), State::Head(_))
     }
 
-    /// Waits for the end of the fill, or for a head that `matches` refuses, until `deadline`.
-    pub async fn wait(mut self, deadline: Instant, matches: impl Fn(&[u8], &M) -> bool) -> Ended {
+    /// Waits for the end of the fill, or for a head that `shares` refuses, until `deadline`.
+    /// `shares` as in [`Store::fill`].
+    pub async fn wait(mut self, deadline: Instant, shares: impl Fn(&[u8], &M) -> bool) -> Ended {
         let ended = async {
             loop {
                 let head = match &*self.state.borrow_and_update() {
@@ -72,7 +73,7 @@ impl<M: Copy> Follow<M> {
                     State::Head(head) => Some(head.clone()),
                     State::Ended(ended) => return *ended,
                 };
-                if head.is_some_and(|head| !matches(&head.bytes, &head.meta)) {
+                if head.is_some_and(|head| !shares(&head.bytes, &head.meta)) {
                     return Ended::Again;
                 }
                 if self.state.changed().await.is_err() {
@@ -108,15 +109,20 @@ pub(crate) struct FillGuard<M: Copy + Send + Sync + 'static> {
 impl<M: Copy + Send + Sync + 'static> Store<M> {
     /// The role of a request that found nothing it can be answered with. `stale` is the object
     /// it did find, when that one cannot be served as it is. `matches` is asked about stored
-    /// objects and about the heads of fills in flight, under a lock, as in
-    /// [`super::Local::lookup`].
+    /// objects, as in [`super::Local::lookup`], and `shares` about the heads of fills in flight:
+    /// whether the request could be answered with that response as soon as it is stored. Both
+    /// are asked under a lock. `Alone` once the store has shut down.
     pub fn fill(
         self: &Arc<Self>,
         uri: u64,
         key: &[u8],
         stale: Option<&Object<M>>,
         matches: impl Fn(&[u8], &M) -> bool,
+        shares: impl Fn(&[u8], &M) -> bool,
     ) -> Role<M> {
+        if self.closed.load(Relaxed) {
+            return Role::Alone;
+        }
         let key: Arc<[u8]> = key.into();
         let room = self.copies.load(Relaxed) < self.largest();
         let mut index = self.shard(uri).lock();
@@ -125,7 +131,7 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
         {
             return Role::Again;
         }
-        let joined = index.join(uri, &key, &matches, room);
+        let joined = index.join(uri, &key, &shares, room);
         drop(index);
         match joined {
             Joined::Follow(state) => Role::Follow(Follow { state }),
@@ -148,6 +154,14 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
                 })
             }
         }
+    }
+}
+
+impl<M> Store<M> {
+    /// Whether a response for the key was refused lately ([`FillGuard::refuse`]) and none was
+    /// stored since.
+    pub fn marked(&self, uri: u64, key: &[u8]) -> bool {
+        self.shard(uri).lock().marked(uri, key)
     }
 }
 
