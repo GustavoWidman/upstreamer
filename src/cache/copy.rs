@@ -30,7 +30,7 @@ impl Copy {
     /// Stores the response.
     pub fn publish(self) {
         let Copy { guard, request, .. } = self;
-        guard.publish(|head, _| record::answers(head, &request));
+        guard.publish(move |head, _| record::answers(head, &request));
     }
 }
 

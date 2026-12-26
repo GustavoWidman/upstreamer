@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 use tokio::time::Instant;
 
+mod disk;
 mod pressure;
 
 /// Four grains: a body over [`SMALL_BODY`] is just over a quarter of it.
@@ -15,13 +16,77 @@ const SEGMENT: usize = 256 * 1024;
 const WIDE: usize = MIB;
 
 fn store_of(segments: usize, segment: usize) -> Arc<Store<u32>> {
-    let store = Store::with_segment(segments * segment, segment).unwrap();
+    let store = Store::with_segment(segments * segment, segment, None).unwrap();
     settle(&store);
     store
 }
 
 fn store() -> Arc<Store<u32>> {
     store_of(32, SEGMENT)
+}
+
+/// A store and, if it is on disk, its directory.
+struct Kept {
+    store: Arc<Store<u32>>,
+    dir: Option<tempfile::TempDir>,
+}
+
+impl std::ops::Deref for Kept {
+    type Target = Arc<Store<u32>>;
+    fn deref(&self) -> &Arc<Store<u32>> {
+        &self.store
+    }
+}
+
+/// Runs each test on a store in memory and on one on disk.
+macro_rules! on_both_kinds {
+    ($($test:ident)*) => {
+        mod in_memory {
+            $(#[test] fn $test() { super::$test(super::Kept { store: super::store(), dir: None }) })*
+        }
+        mod on_disk {
+            $(#[test] fn $test() { super::$test(super::disk::store()) })*
+        }
+    };
+}
+
+on_both_kinds! {
+    a_published_response_is_found_on_every_core
+    a_body_of_any_length_comes_back_whole
+    keys_that_share_a_hash_are_apart
+    the_least_recently_used_of_seventeen_variants_makes_way
+    a_response_replaces_what_its_request_would_have_been_given
+    a_page_with_one_variant_does_not_hide_a_later_one
+    one_request_leads_and_the_others_follow
+    a_guard_that_is_dropped_wakes_its_followers
+    a_follower_waits_until_its_deadline
+    a_head_that_does_not_answer_lets_the_follower_go
+    a_response_that_answers_but_is_not_shared_has_no_followers
+    a_key_is_marked_until_a_response_is_stored
+    an_old_fill_takes_no_new_followers_and_stores_nothing_over_a_later_one
+    an_old_fill_that_ends_first_is_stored_until_the_later_one_ends
+    an_object_is_validated_by_as_many_at_once_as_fills_are_allowed
+    a_marked_key_has_one_leader_and_no_followers
+    marks_take_a_fixed_room
+    copies_in_flight_are_bounded
+    a_copy_takes_room_as_it_grows
+    a_response_that_can_never_fit_is_refused_by_its_head
+    a_body_shorter_or_longer_than_announced_is_not_stored
+    an_invalidation_removes_every_variant_and_the_fills_in_flight
+    a_freshened_object_has_a_new_head_over_the_same_body
+}
+
+/// Publishes, and says whether the response is stored now.
+fn publish(guard: FillGuard<u32>, matches: impl Fn(&[u8], &u32) -> bool + Send + 'static) -> bool {
+    let (store, uri, version) = (guard.store.clone(), guard.uri, guard.version());
+    let published = guard.publish(matches);
+    if store.disk.is_none() {
+        return published;
+    }
+    disk::flush(&store);
+    let index = store.shard(uri).lock();
+    let mut slots = index.slots.get(&uri).into_iter().flatten();
+    slots.any(|slot| slot.version == version)
 }
 
 /// Waits until the store's thread has nothing left to do.
@@ -80,7 +145,7 @@ fn follow(store: &Arc<Store<u32>>, uri: u64) -> Follow<u32> {
 
 /// Gives a fill its whole response and publishes it.
 fn finish(mut guard: FillGuard<u32>, head: &[u8], body: &[u8]) -> bool {
-    guard.head(head, 7, Some(body.len())) && guard.push(body) && guard.publish(every)
+    guard.head(head, 7, Some(body.len())) && guard.push(body) && publish(guard, every)
 }
 
 /// Stores a response that comes slowly enough for memory to be ready at its end.
@@ -88,20 +153,24 @@ fn put(store: &Arc<Store<u32>>, uri: u64, body: &[u8]) {
     let mut guard = lead(store, uri);
     assert!(guard.head(b"head", 7, Some(body.len())));
     settle(store);
-    assert!(guard.push(body) && guard.publish(every));
+    assert!(guard.push(body) && publish(guard, every));
 }
 
 impl Object<u32> {
     /// The whole body, however it is sent.
     fn bytes(&self) -> bytes::Bytes {
-        match self.body() {
-            Stored::Bytes(bytes) => bytes,
-            Stored::File(from, at) => {
-                let mut bytes = bytes::BytesMut::zeroed(self.body_len());
-                let file = std::fs::File::from(from.fd().try_clone_to_owned().unwrap());
-                file.read_exact_at(&mut bytes, at).unwrap();
-                bytes.freeze()
-            }
+        bytes_of(&self.body(), self.body_len())
+    }
+}
+
+fn bytes_of(body: &Stored, len: usize) -> bytes::Bytes {
+    match body {
+        Stored::Bytes(bytes) => bytes.clone(),
+        Stored::File(from, at) => {
+            let mut bytes = bytes::BytesMut::zeroed(len);
+            let file = std::fs::File::from(from.fd().try_clone_to_owned().unwrap());
+            file.read_exact_at(&mut bytes, *at).unwrap();
+            bytes.freeze()
         }
     }
 }
@@ -122,9 +191,7 @@ fn runtime(paused: bool) -> tokio::runtime::Runtime {
     builder.enable_time().start_paused(paused).build().unwrap()
 }
 
-#[test]
-fn a_published_response_is_found_on_every_core() {
-    let store = store();
+fn a_published_response_is_found_on_every_core(store: Kept) {
     let (a, b) = (Local::new(store.clone()), Local::new(store.clone()));
     assert!(get(&a, 1).is_none());
     let mut guard = lead(&store, 1);
@@ -132,7 +199,7 @@ fn a_published_response_is_found_on_every_core() {
     assert!(guard.push(b"one "));
     assert!(guard.push(b""));
     assert!(guard.push(b"two"));
-    assert!(guard.publish(every));
+    assert!(publish(guard, every));
     for local in [&a, &b, &a] {
         let object = get(local, 1).unwrap();
         assert_eq!(object.head(), b"head");
@@ -143,9 +210,7 @@ fn a_published_response_is_found_on_every_core() {
     assert_eq!(store.stats().objects, 1);
 }
 
-#[test]
-fn a_body_of_any_length_comes_back_whole() {
-    let store = store();
+fn a_body_of_any_length_comes_back_whole(store: Kept) {
     let local = Local::new(store.clone());
     let quarter = store.segments.shared() - b"keyhead".len();
     for (uri, len) in [0, 1, 1023, quarter, quarter + 1, SEGMENT, 3 * SEGMENT]
@@ -159,7 +224,7 @@ fn a_body_of_any_length_comes_back_whole() {
             assert!(guard.head(b"head", 7, known));
             assert!(body.chunks(10_000).all(|piece| guard.push(piece)));
             settle(&store);
-            assert!(guard.publish(every), "{len} bytes, {known:?}");
+            assert!(publish(guard, every), "{len} bytes, {known:?}");
             assert_eq!(get(&local, uri as u64).unwrap().bytes(), body);
         }
     }
@@ -182,9 +247,7 @@ fn a_hit_takes_no_lock_and_allocates_nothing() {
     assert!(missed);
 }
 
-#[test]
-fn keys_that_share_a_hash_are_apart() {
-    let store = store();
+fn keys_that_share_a_hash_are_apart(store: Kept) {
     let local = Local::new(store.clone());
     for key in [b"a", b"b"] {
         assert!(finish(lead_as(&store, 1, key, every), b"head", key));
@@ -202,14 +265,12 @@ fn keys_that_share_a_hash_are_apart() {
     assert!(local.lookup(1, b"b", every).is_none());
 }
 
-#[test]
-fn the_least_recently_used_of_seventeen_variants_makes_way() {
-    let store = store();
+fn the_least_recently_used_of_seventeen_variants_makes_way(store: Kept) {
     let local = Local::new(store.clone());
     let publish = |variant: u8| {
         let mut guard = lead_as(&store, 1, b"key", starts(variant));
         assert!(guard.head(&[variant], 0, None) && guard.push(&[variant]));
-        assert!(guard.publish(starts(variant)));
+        assert!(publish(guard, starts(variant)));
     };
     let find = |variant| {
         local
@@ -227,34 +288,30 @@ fn the_least_recently_used_of_seventeen_variants_makes_way() {
     assert_eq!(store.stats().evictions, 1);
 }
 
-#[test]
-fn a_response_replaces_what_its_request_would_have_been_given() {
-    let store = store();
+fn a_response_replaces_what_its_request_would_have_been_given(store: Kept) {
     let local = Local::new(store.clone());
     for variant in [1, 2] {
         let mut guard = lead_as(&store, 1, b"key", starts(variant));
         assert!(guard.head(&[variant], 0, None));
-        assert!(guard.publish(starts(variant)));
+        assert!(publish(guard, starts(variant)));
     }
     let stale = local.lookup(1, b"key", starts(1)).unwrap();
     let Role::Lead(mut guard) = store.fill(1, b"key", 0, Some(&stale), starts(1), starts(1)) else {
         panic!("a stale object is no answer");
     };
     assert!(guard.head(&[1, 1], 0, None));
-    assert!(guard.publish(starts(1)));
+    assert!(publish(guard, starts(1)));
     assert_eq!(local.lookup(1, b"key", starts(1)).unwrap().head(), [1, 1]);
     assert_eq!(local.lookup(1, b"key", starts(2)).unwrap().head(), [2]);
     assert_eq!(store.stats().objects, 2);
 }
 
-#[test]
-fn a_page_with_one_variant_does_not_hide_a_later_one() {
-    let store = store();
+fn a_page_with_one_variant_does_not_hide_a_later_one(store: Kept) {
     let local = Local::new(store.clone());
     let publish = |head: &[u8]| {
         let mut guard = lead_as(&store, 1, b"key", |_, _| false);
         assert!(guard.head(head, 0, None));
-        assert!(guard.publish(|_, _| false));
+        assert!(publish(guard, |_, _| false));
     };
     publish(b"old");
     publish(b"new");
@@ -264,9 +321,7 @@ fn a_page_with_one_variant_does_not_hide_a_later_one() {
     assert_eq!(get(&local, 1).unwrap().head(), b"new");
 }
 
-#[test]
-fn one_request_leads_and_the_others_follow() {
-    let store = store();
+fn one_request_leads_and_the_others_follow(store: Kept) {
     let guard = lead(&store, 1);
     let followers: Vec<_> = (0..3).map(|_| follow(&store, 1)).collect();
     assert_eq!(role(&store, 2), "lead", "another key");
@@ -294,9 +349,7 @@ fn one_request_leads_and_the_others_follow() {
     assert_eq!(role(&store, 1), "again");
 }
 
-#[test]
-fn a_guard_that_is_dropped_wakes_its_followers() {
-    let store = store();
+fn a_guard_that_is_dropped_wakes_its_followers(store: Kept) {
     let guard = lead(&store, 1);
     let follower = follow(&store, 1);
     let waiting = std::thread::spawn(move || {
@@ -310,10 +363,8 @@ fn a_guard_that_is_dropped_wakes_its_followers() {
     assert_eq!(role(&store, 1), "lead");
 }
 
-#[test]
-fn a_follower_waits_until_its_deadline() {
+fn a_follower_waits_until_its_deadline(store: Kept) {
     runtime(true).block_on(async {
-        let store = store();
         let _guard = lead(&store, 1);
         let start = Instant::now();
         let deadline = start + Duration::from_secs(3);
@@ -322,10 +373,8 @@ fn a_follower_waits_until_its_deadline() {
     });
 }
 
-#[test]
-fn a_head_that_does_not_answer_lets_the_follower_go() {
+fn a_head_that_does_not_answer_lets_the_follower_go(store: Kept) {
     runtime(true).block_on(async {
-        let store = store();
         let mut guard = lead_as(&store, 1, b"key", starts(1));
         let Role::Follow(follow) = store.fill(1, b"key", 0, None, starts(2), starts(2)) else {
             panic!("the head is not known yet");
@@ -339,14 +388,12 @@ fn a_head_that_does_not_answer_lets_the_follower_go() {
         let other = lead_as(&store, 1, b"key", starts(2));
         let same = store.fill(1, b"key", 0, None, starts(1), starts(1));
         assert_eq!(name(&same), "follow");
-        assert!(guard.publish(starts(1)));
+        assert!(publish(guard, starts(1)));
         drop(other);
     });
 }
 
-#[test]
-fn a_response_that_answers_but_is_not_shared_has_no_followers() {
-    let store = store();
+fn a_response_that_answers_but_is_not_shared_has_no_followers(store: Kept) {
     let local = Local::new(store.clone());
     put(&store, 1, b"body");
     let stale = get(&local, 1).unwrap();
@@ -358,13 +405,11 @@ fn a_response_that_answers_but_is_not_shared_has_no_followers() {
     assert_eq!(name(&ask()), "follow", "its head may be another");
     assert!(first.head(b"head", 0, None));
     assert_eq!(name(&ask()), "lead");
-    assert!(first.publish(every));
+    assert!(publish(first, every));
     assert_eq!(name(&ask()), "again");
 }
 
-#[test]
-fn a_key_is_marked_until_a_response_is_stored() {
-    let store = store();
+fn a_key_is_marked_until_a_response_is_stored(store: Kept) {
     assert!(!store.marked(1, b"key"));
     lead(&store, 1).refuse();
     assert!(store.marked(1, b"key") && !store.marked(1, b"other"));
@@ -372,10 +417,8 @@ fn a_key_is_marked_until_a_response_is_stored() {
     assert!(!store.marked(1, b"key"));
 }
 
-#[test]
-fn an_old_fill_takes_no_new_followers_and_stores_nothing_over_a_later_one() {
+fn an_old_fill_takes_no_new_followers_and_stores_nothing_over_a_later_one(store: Kept) {
     runtime(true).block_on(async {
-        let store = store();
         let local = Local::new(store.clone());
         let old = lead(&store, 1);
         tokio::time::advance(Duration::from_secs(4)).await;
@@ -397,10 +440,8 @@ fn an_old_fill_takes_no_new_followers_and_stores_nothing_over_a_later_one() {
     });
 }
 
-#[test]
-fn an_old_fill_that_ends_first_is_stored_until_the_later_one_ends() {
+fn an_old_fill_that_ends_first_is_stored_until_the_later_one_ends(store: Kept) {
     runtime(true).block_on(async {
-        let store = store();
         let local = Local::new(store.clone());
         let old = lead(&store, 1);
         tokio::time::advance(Duration::from_secs(5)).await;
@@ -414,9 +455,7 @@ fn an_old_fill_that_ends_first_is_stored_until_the_later_one_ends() {
 }
 
 /// As when each use of the object needs an answer of the origin.
-#[test]
-fn an_object_is_validated_by_as_many_at_once_as_fills_are_allowed() {
-    let store = store();
+fn an_object_is_validated_by_as_many_at_once_as_fills_are_allowed(store: Kept) {
     let local = Local::new(store.clone());
     put(&store, 1, b"body");
     let stale = get(&local, 1).unwrap();
@@ -435,10 +474,8 @@ fn an_object_is_validated_by_as_many_at_once_as_fills_are_allowed() {
     assert_eq!(name(&lead()), "again", "it was replaced");
 }
 
-#[test]
-fn a_marked_key_has_one_leader_and_no_followers() {
+fn a_marked_key_has_one_leader_and_no_followers(store: Kept) {
     runtime(true).block_on(async {
-        let store = store();
         let guard = lead(&store, 1);
         let follower = follow(&store, 1);
         guard.refuse();
@@ -473,9 +510,7 @@ async fn a_failure_is_told_and_leaves_no_mark() {
     assert_eq!(role(&store, 1), "follow");
 }
 
-#[test]
-fn marks_take_a_fixed_room() {
-    let store = store();
+fn marks_take_a_fixed_room(store: Kept) {
     // More than all shards have room for.
     for uri in 0..10_000 {
         lead(&store, uri).refuse();
@@ -489,9 +524,7 @@ fn marks_take_a_fixed_room() {
     assert!(first.count() > 0, "earlier ones have made way");
 }
 
-#[test]
-fn copies_in_flight_are_bounded() {
-    let store = store();
+fn copies_in_flight_are_bounded(store: Kept) {
     let half = store.largest() / 2;
     let mut first = lead(&store, 1);
     assert!(first.head(b"head", 0, Some(half)));
@@ -515,9 +548,7 @@ fn copies_in_flight_are_bounded() {
 }
 
 /// A client that reads a large body slowly has a copy of what it was sent, no more.
-#[test]
-fn a_copy_takes_room_as_it_grows() {
-    let store = store();
+fn a_copy_takes_room_as_it_grows(store: Kept) {
     let large = store.largest() / 2;
     let mut slow: Vec<_> = (0..8).map(|uri| lead(&store, uri)).collect();
     for guard in &mut slow {
@@ -530,9 +561,7 @@ fn a_copy_takes_room_as_it_grows() {
 }
 
 /// The key and the head count too.
-#[test]
-fn a_response_that_can_never_fit_is_refused_by_its_head() {
-    let store = store();
+fn a_response_that_can_never_fit_is_refused_by_its_head(store: Kept) {
     let most = store.largest() - b"keyhead".len();
     let mut guard = lead(&store, 1);
     assert!(guard.head(b"head", 0, Some(most)));
@@ -554,27 +583,23 @@ fn a_response_that_can_never_fit_is_refused_by_its_head() {
     assert!(store.marked(2, b"key"));
 }
 
-#[test]
-fn a_body_shorter_or_longer_than_announced_is_not_stored() {
-    let store = store();
+fn a_body_shorter_or_longer_than_announced_is_not_stored(store: Kept) {
     for body in ["shor", "longer"] {
         let mut guard = lead(&store, 1);
         assert!(guard.head(b"head", 0, Some(5)));
         assert!(guard.push(body.as_bytes()));
-        assert!(!guard.publish(every));
+        assert!(!publish(guard, every));
     }
-    assert!(!lead(&store, 1).publish(every), "nor one without a head");
+    assert!(!publish(lead(&store, 1), every), "nor one without a head");
     assert_eq!(store.stats().objects, 0);
 }
 
-#[test]
-fn an_invalidation_removes_every_variant_and_the_fills_in_flight() {
-    let store = store();
+fn an_invalidation_removes_every_variant_and_the_fills_in_flight(store: Kept) {
     let local = Local::new(store.clone());
     for variant in [1, 2] {
         let mut guard = lead_as(&store, 1, b"key", starts(variant));
         assert!(guard.head(&[variant], 0, None));
-        assert!(guard.publish(starts(variant)));
+        assert!(publish(guard, starts(variant)));
     }
     let stale = get(&local, 1).unwrap();
     let Role::Lead(revalidating) = store.fill(1, b"key", 0, Some(&stale), every, every) else {
@@ -612,9 +637,7 @@ fn an_object_is_counted_before_it_can_be_removed() {
     });
 }
 
-#[test]
-fn a_freshened_object_has_a_new_head_over_the_same_body() {
-    let store = store();
+fn a_freshened_object_has_a_new_head_over_the_same_body(store: Kept) {
     let local = Local::new(store.clone());
     put(&store, 1, b"body");
     let stale = get(&local, 1).unwrap();
@@ -626,7 +649,7 @@ fn a_freshened_object_has_a_new_head_over_the_same_body() {
     assert!(revalidate(&stale).freshen(&stale, b"fresher", 8, every));
     let fresh = get(&local, 1).unwrap();
     assert_eq!((fresh.head(), *fresh.meta()), (&b"fresher"[..], 8));
-    assert_eq!(fresh.bytes().as_ptr(), stale.bytes().as_ptr());
+    assert!(fresh.slot.body == stale.slot.body, "the same place");
     assert_eq!(
         stale.head(),
         b"head",
@@ -847,7 +870,7 @@ fn without_ready_memory_a_response_is_not_stored_and_is_counted() {
 #[test]
 fn a_budget_is_kept_when_it_is_no_multiple_of_the_segment() {
     let budget = 9 * SEGMENT + SEGMENT / 2 + 12_345;
-    let store = Store::with_segment(budget, SEGMENT).unwrap();
+    let store = Store::with_segment(budget, SEGMENT, None).unwrap();
     let local = Local::new(store.clone());
     for uri in 0..300 {
         put(&store, uri, &[uri as u8; 30_000]);
@@ -877,7 +900,7 @@ fn a_budget_under_the_minimum_is_refused() {
     let mut guard = lead(&store, 1);
     assert!(guard.head(b"head", 0, Some(body.len())));
     settle(&store);
-    assert!(guard.push(&body) && guard.publish(every));
+    assert!(guard.push(&body) && publish(guard, every));
     let local = Local::new(store.clone());
     assert_eq!(get(&local, 1).unwrap().bytes(), body);
 }

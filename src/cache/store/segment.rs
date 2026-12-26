@@ -37,6 +37,11 @@ struct Room {
     stopped: bool,
 }
 
+/// The largest object of a budget.
+pub(super) fn largest(budget: usize) -> usize {
+    (budget / 8).min(u32::MAX as usize - GRAIN)
+}
+
 /// What the store's thread does next.
 pub(super) enum Chore {
     /// Make room by evicting: every part of the region is in use.
@@ -163,7 +168,7 @@ impl Pool {
     /// The largest object there is room for: an eighth of the region, so that the store can have
     /// that much ready in one piece within what it may keep free.
     pub fn largest(&self) -> usize {
-        (self.region.len() / 8).min(u32::MAX as usize - GRAIN)
+        largest(self.region.len())
     }
 
     /// Bytes of memory held: everything that is not blank.

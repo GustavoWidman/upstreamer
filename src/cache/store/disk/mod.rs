@@ -1,0 +1,246 @@
+//! Bodies on disk: what a core does about them, which is to queue jobs, and the thread that does
+//! them.
+//!
+//! - `thread`: takes the jobs one after the other: writes bodies, publishes, syncs, closes files.
+//! - `evict`: makes room, a file at a time.
+//! - `open`: the directory: whose it is, and what is done at the start and the end.
+//!
+//! One thread does all of it, so that room is handed out in one place: no two writers share a
+//! file, and nothing is evicted that is still being written. A core never waits for it.
+
+mod evict;
+mod open;
+pub(super) mod thread;
+
+use super::file::{Closing, Files, SegmentFile};
+use super::segment::{Extent, Segment};
+use super::{FillGuard, MIB, Phase, Store};
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use thread::{Thread, Writer};
+
+/// The most that a body is held in memory for until it can be written: of unknown length, or too
+/// short to be written while it arrives.
+const MAX_HELD: usize = 16 * MIB;
+/// The most that all fills hold in memory, with what is queued to be written.
+const MAX_COPIES: usize = 64 * MIB;
+
+/// What a request compares a stored response with.
+pub(super) type Matches<M> = Box<dyn Fn(&[u8], &M) -> bool + Send>;
+
+#[cfg(test)]
+type Work<M> = Box<dyn FnOnce(&mut Thread<M>, &Arc<Store<M>>) + Send>;
+
+/// What the disk thread is asked for.
+pub(super) enum Job<M: Copy + Send + Sync + 'static> {
+    Write(Chunk<M>),
+    Publish(FillGuard<M>, Matches<M>),
+    /// The last job.
+    Discard,
+    #[cfg(test)]
+    Do(Work<M>),
+}
+
+/// A store's side of its disk thread.
+pub(super) struct Disk<M: Copy + Send + Sync + 'static> {
+    pub files: Arc<Files>,
+    jobs: Sender<Job<M>>,
+    /// Bytes of the files that unfinished fills are written to, or will be.
+    drafts: AtomicUsize,
+    /// The URIs invalidated while the store was loading.
+    pub noted: Mutex<Vec<u64>>,
+    /// Closed by the thread's end.
+    ended: Mutex<Receiver<()>>,
+}
+
+/// What the thread is started with.
+pub(super) struct Ends<M: Copy + Send + Sync + 'static> {
+    files: Arc<Files>,
+    jobs: Receiver<Job<M>>,
+    closing: Receiver<Closing>,
+    ended: Sender<()>,
+}
+
+impl<M: Copy + Send + Sync + 'static> Disk<M> {
+    /// `size` and `least` as in [`Files::new`].
+    pub fn new(dir: PathBuf, size: usize, least: usize) -> (Disk<M>, Ends<M>) {
+        let (jobs, jobs_in) = channel();
+        let (close, closing) = channel();
+        let (end, ended) = channel();
+        let files = Arc::new(Files::new(dir, size, least, close));
+        let disk = Disk {
+            files: files.clone(),
+            jobs,
+            drafts: AtomicUsize::new(0),
+            noted: Mutex::default(),
+            ended: Mutex::new(ended),
+        };
+        let ends = Ends {
+            files,
+            jobs: jobs_in,
+            closing,
+            ended: end,
+        };
+        (disk, ends)
+    }
+
+    /// Starts the thread, which opens the store.
+    pub fn start(&self, store: &Arc<Store<M>>, ends: Ends<M>) -> io::Result<()> {
+        let weak = Arc::downgrade(store);
+        let thread = std::thread::Builder::new()
+            .name("cache-disk".into())
+            .spawn(move || Thread::new(weak, ends).run())?;
+        let _ = self.files.thread.set(thread.thread().clone());
+        Ok(())
+    }
+
+    /// Queues a job. After the thread's end it is dropped.
+    pub fn ask(&self, job: Job<M>) {
+        let _ = self.jobs.send(job);
+        self.files.wake();
+    }
+
+    /// Waits for the end of the thread. False when it has not come by then.
+    pub fn join(&self, patience: Duration) -> bool {
+        let ended = self.ended.lock().unwrap_or_else(|e| e.into_inner());
+        ended.recv_timeout(patience) == Err(RecvTimeoutError::Disconnected)
+    }
+
+    #[cfg(test)]
+    pub fn drafts(&self) -> usize {
+        self.drafts.load(Relaxed)
+    }
+
+    /// What all fills may hold in memory.
+    pub fn most_copies(&self) -> usize {
+        (self.files.size() / 8).min(MAX_COPIES)
+    }
+
+    /// What one fill may hold in memory.
+    pub fn most_held(&self) -> usize {
+        self.most_copies().min(MAX_HELD)
+    }
+
+    /// Whether a body of `len` bytes is written while it arrives, into a file of its own: one
+    /// that is given up then leaves no hole in a segment that others share, whatever clients do.
+    pub fn is_long(&self, len: usize) -> bool {
+        len >= (self.files.size() / 256).clamp(MIB, MAX_HELD)
+    }
+}
+
+/// A body on its way to a file of its own, for the fill and the disk thread.
+pub(super) struct Stream<M: Copy + Send + Sync + 'static> {
+    store: Arc<Store<M>>,
+    uri: u64,
+    len: usize,
+    /// Used by the disk thread alone, from the first piece on.
+    file: Mutex<Option<Writer>>,
+    /// Set by the thread: there is no room for it, or it cannot be written.
+    failed: AtomicBool,
+    /// Set by the fill's end: nothing more need be written.
+    given_up: AtomicBool,
+}
+
+impl<M: Copy + Send + Sync + 'static> Stream<M> {
+    /// None when the files of all unfinished fills have as much room as they may.
+    fn start(store: &Arc<Store<M>>, disk: &Disk<M>, uri: u64, len: usize) -> Option<Arc<Self>> {
+        let most = disk.files.size() / 8;
+        let more = |drafts: usize| drafts.checked_add(len).filter(|&sum| sum <= most);
+        disk.drafts.try_update(Relaxed, Relaxed, more).ok()?;
+        Some(Arc::new(Stream {
+            store: store.clone(),
+            uri,
+            len,
+            file: Mutex::default(),
+            failed: AtomicBool::new(false),
+            given_up: AtomicBool::new(false),
+        }))
+    }
+
+    pub fn has_failed(&self) -> bool {
+        self.failed.load(Relaxed)
+    }
+
+    pub fn give_up(&self) {
+        self.given_up.store(true, Relaxed);
+    }
+}
+
+impl<M: Copy + Send + Sync + 'static> Drop for Stream<M> {
+    fn drop(&mut self) {
+        if let Some(disk) = &self.store.disk {
+            disk.drafts.fetch_sub(self.len, Relaxed);
+        }
+    }
+}
+
+/// The next piece of a body to be written. Its bytes count as a fill's copy until they are.
+pub(super) struct Chunk<M: Copy + Send + Sync + 'static> {
+    stream: Arc<Stream<M>>,
+    bytes: Vec<u8>,
+}
+
+impl<M: Copy + Send + Sync + 'static> Drop for Chunk<M> {
+    fn drop(&mut self) {
+        let copies = &self.stream.store.copies;
+        copies.fetch_sub(self.bytes.capacity(), Relaxed);
+    }
+}
+
+impl<M: Copy + Send + Sync + 'static> FillGuard<M> {
+    /// Has the body written while it arrives if it is `len` bytes long and that is much. False:
+    /// there is no room for it.
+    pub(super) fn stream(&mut self, len: Option<usize>) -> bool {
+        let store = self.store.clone();
+        if let Some(disk) = &store.disk
+            && let Some(len) = len.filter(|&len| disk.is_long(len))
+        {
+            self.stream = Stream::start(&store, disk, self.uri, len);
+            return self.stream.is_some();
+        }
+        true
+    }
+
+    /// Sends the chunks there are to be written, if this one is written while it arrives. False:
+    /// it cannot be.
+    pub(super) fn pass_on(&mut self) -> bool {
+        let (Some(stream), Some(disk)) = (&self.stream, &self.store.disk) else {
+            return true;
+        };
+        for bytes in self.chunks.drain(..) {
+            self.charged -= bytes.capacity();
+            let stream = stream.clone();
+            disk.ask(Job::Write(Chunk { stream, bytes }));
+        }
+        !stream.has_failed()
+    }
+}
+
+impl<M: Copy + Send + Sync + 'static> Store<M> {
+    /// Notes an invalidation for the time when the store opens. False if it is not loading, or not
+    /// any more.
+    pub(super) fn note(&self, uri: u64) -> bool {
+        let Some(disk) = self.disk.as_ref().filter(|_| self.is(Phase::Loading)) else {
+            return false;
+        };
+        let mut noted = disk.noted.lock().unwrap_or_else(|e| e.into_inner());
+        // The store opens with this lock held.
+        let loading = self.is(Phase::Loading);
+        if loading {
+            noted.push(uri);
+        }
+        loading
+    }
+
+    /// Changes how much a store on disk may take there. It evicts what is too much.
+    pub fn resize(&self, size: usize) {
+        if let Some(disk) = &self.disk {
+            disk.files.resize(size);
+            disk.files.wake();
+        }
+    }
+}
