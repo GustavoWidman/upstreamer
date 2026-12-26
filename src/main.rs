@@ -126,6 +126,11 @@ const EXAMPLES: &[(&str, &str, &str)] = &[
         include_str!("../examples/cached.toml"),
     ),
     (
+        "forward-auth",
+        "an app behind a login that Authelia checks",
+        include_str!("../examples/forward-auth.toml"),
+    ),
+    (
         "rate-limited-api",
         "a rate limit that answers 429 with Retry-After",
         include_str!("../examples/rate-limited-api.toml"),
