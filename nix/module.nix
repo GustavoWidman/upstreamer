@@ -323,6 +323,12 @@
                 - `forwardAuth = { to = "http://127.0.0.1:9091/..."; copyHeaders; }` asks an auth
                   server about the request. A 2xx answer lets it go on with the fields in
                   `copyHeaders`, which no client can send; any other answer is the client's.
+                - `basicAuth = { usersFile = "/run/secrets/users"; userHeader = "Remote-User"; }` asks
+                  for the name and the password of a user in the file, which has a `name:hash` line
+                  for each (`htpasswd -nBC 12 name`). The service has a user of its own, so give the
+                  file a group and mode 0440, and the service the group, in
+                  `systemd.services.upstreamer.serviceConfig.SupplementaryGroups`. After a change
+                  of the file, `systemctl reload upstreamer`.
                 - `limit = { rate = "50/s"; burst; key; keys; }` takes a token from the bucket of
                   the request's key (default `"{remote_net}"`: an IPv4 address, or an IPv6
                   /64) and answers 429 with `Retry-After` through the error routes when it is

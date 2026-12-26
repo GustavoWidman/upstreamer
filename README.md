@@ -16,6 +16,7 @@ it terminates tls, speaks http/1.1, http/2 and http/3, proxies to your apps and 
 - rate limits that are exact across workers: a client gets its rate however many connections it opens, and the answer is a 429 with `Retry-After` that goes through your own error routes.
 - a response cache in memory or on disk, shared by every worker, that keeps what the origin's `cache-control` allows. one request fetches a page for everyone who is waiting for it, and a stale one can stand in while the next is fetched or while the origin is down. one on disk is still full after a restart or an upgrade.
 - a login in front of any app: a route step asks authelia, authentik, oauth2-proxy or tinyauth about each request, and the app is told who the user is in headers no client can fake. an auth server that is down lets nobody through.
+- or no auth server at all: a step with names and password hashes of its own, bcrypt or argon2id, or an `htpasswd` file. hashing has threads of its own, so guessing passwords slows nobody else down.
 - request body limits, for everything or per route, answered with a 413. a body that doesn't say how long it is gets counted on the way through.
 - a prometheus endpoint, as a route step, so it sits on a loopback listener or behind a matcher like any other site. nothing is counted until a site has one.
 - the real client address behind cloudflare or another proxy, for logs, limits and hashing, from a list of trusted peers.
