@@ -816,6 +816,11 @@ config has the first reading, with a slash for `%2F` and without what follows `;
 `{path}`, `files`, `rewrite`, `tryFiles` and `stripPrefix`. A static file with one of those
 characters in its name cannot be reached there.
 
+Some origins take the path from a field and not from the request itself. `X-Original-URL` and
+`X-Rewrite-URL` of a client, in any spelling, are dropped on such a site before the first step; a
+`requestHeaders` can write them. No other field is: an origin behind a check on paths or methods
+must not take either from `X-HTTP-Method-Override` or the like.
+
 This holds for an origin that decodes a path once. **An origin that decodes it twice, or that
 ignores dots and spaces at the end of a name as Windows does, finds pages that the steps did not
 see**; guard the whole site for one, not some of its paths.

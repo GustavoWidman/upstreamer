@@ -899,7 +899,32 @@ fn the_auth_server_and_the_origin_get_the_same_path() {
 
 // ---- With the cache ----
 
-/// An origin that says who asked, and never that its answer depends on it.
+/// Fields that some origins take for the path of the request, whatever its first line says.
+#[test]
+fn no_client_names_another_path_than_the_one_that_is_checked() {
+    let sso = Noting::sso();
+    let origin = Noting::echo();
+    let proxy = Proxy::start(site(json!([
+        { "when": { "path": "/public/*" }, "proxy": origin.url() },
+        { "when": { "path": "/legacy" }, "requestHeaders": { "X-Original-URL": "{path}" } },
+        auth(&sso.url(), json!({})),
+        { "proxy": origin.url() },
+    ])));
+    for name in [
+        "X-Original-URL",
+        "x-rewrite-url",
+        "X_Original_URL",
+        "X.Rewrite-Url",
+    ] {
+        let head = get(&proxy, "/public/x", &format!("{name}: /admin")).text();
+        assert!(!head.contains("/admin"), "{head}");
+        let lines = format!("{ALICE}\n{name}: /admin");
+        let head = get(&proxy, "/legacy", &lines).text();
+        assert!(!head.contains("/admin"), "{head}");
+        assert_eq!(values(&head, "x-original-url"), ["/legacy"]);
+    }
+}
+
 /// A limit on a path holds for every way to write it.
 #[test]
 fn no_reading_of_a_path_goes_around_a_limit() {
@@ -916,6 +941,7 @@ fn no_reading_of_a_path_goes_around_a_limit() {
     }
 }
 
+/// An origin that says who asked, and never that its answer depends on it.
 fn greeter() -> Noting {
     Noting::answering(|request| {
         let who = values(&request.head, "remote-user").join("|");
