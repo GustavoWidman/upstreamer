@@ -449,7 +449,7 @@ impl Field {
 /// Each field is stored as the HTTP/1.1 field line it is written as, `name: value\r\n`, with
 /// its spans on the name and the value, so fields that follow each other in the buffer go out
 /// in one copy.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Fields {
     pub buf: Vec<u8>,
     pub table: Vec<Field>,
@@ -575,6 +575,26 @@ impl Fields {
         self.append_with(name, tag, clean, |buf| {
             buf.extend_from_within(value.start as usize..value.end as usize);
         });
+    }
+
+    /// Appends the field lines `lines`, copied out of [`Fields::buf`] once, whose names and
+    /// values have these lengths. Their values hold no CR, LF or NUL.
+    pub fn append_lines(&mut self, lines: &[u8], lengths: impl Iterator<Item = (u32, u32)>) {
+        let mut at = self.buf.len();
+        self.buf.extend_from_slice(lines);
+        for (name, value) in lengths {
+            let name = Span::new(at, at + name as usize);
+            let value_at = name.end as usize + 2;
+            let value = Span::new(value_at, value_at + value as usize);
+            at = value.end as usize + 2;
+            self.add(Field {
+                name,
+                value,
+                tag: Known::from_lowercase(name.get(&self.buf)),
+                live: true,
+                clean: true,
+            });
+        }
     }
 
     /// Appends the fields of a received HTTP/1.1 field block: `block` holds their lines, and
@@ -1002,7 +1022,7 @@ pub(crate) enum Target {
     Rebuilt,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct RequestHead {
     pub method: Method,
     pub version: Version,
