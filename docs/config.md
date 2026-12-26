@@ -722,7 +722,7 @@ proxy = "http://127.0.0.1:3000"
 | `to` | required | the URL that is asked: `http` or `https`, with a path and a query as the auth server wants them |
 | `copyHeaders` | `[]` | the fields of a 2xx answer that the request goes on with: a list of names, or `{ "name in the request" = "name in the answer" }` |
 | `user` | none | the field of the answer that the [access log](#accesslog) has as `user` |
-| `timeout` | `10s` | how long to wait for a connection, then for the answer, then for the end of its body |
+| `timeout` | `10s` | how long to wait for a connection, then for the answer, then for the end of its body when the request waits for that: with a 2xx answer, and with a refusal under `denied = "errors"`. A refusal that goes to the client is bounded like the body of any response |
 | `denied` | `"pass"` | what a refused client gets. `"pass"`: the auth server's answer. `"errors"`: what the site's [error routes](#error-routes) make of its status, when that is 400 or more |
 | `headers` | none | edits of the request to the auth server; its templates read the client's request |
 | `tlsSkipVerify` | `false` | do not verify the auth server's certificate |
