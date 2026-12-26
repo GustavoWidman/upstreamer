@@ -6,7 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from harness import loadgen, mix, report, runner, upstreamer
+from harness import docs, loadgen, mix, report, runner, upstreamer
 from harness.__main__ import pick_servers
 from harness.scenarios import (
     CACHE_OBJECTS,
@@ -69,6 +69,15 @@ class Validity(unittest.TestCase):
         text = report.markdown(report.summarize([record([], server="envoy", experimental="unfinished")]))
         self.assertIn("| envoy (winner) [experimental] |", text)
         self.assertIn("envoy is experimental here: unfinished.", text)
+
+    def test_the_page_compares_files_with_files(self):
+        self.assertEqual({name for name, _ in docs.CACHE_TITLES}, {sc.name for sc in CACHE_SCENARIOS})
+        servers = {"upstreamer": 3000.0, "upstreamer-disk": 2500.0, "varnish": 2000.0, "nginx": 1000.0, "httpd": 500.0}
+        records = [record([], server=s, path={"name": "lan"}, result={"rps": rps, "requests": REQUESTS}) for s, rps in servers.items()]
+        text = "\n".join(docs.cache_section(report.summarize(records)))
+        self.assertIn("| 1 KiB, HTTP/1.1 without TLS | 3,000 | 2,000 (varnish) | +50% |", text)
+        self.assertIn("| 1 KiB, HTTP/1.1 without TLS | 2,500 | 1,000 (nginx) | +150% |", text)
+        self.assertEqual(docs.cache_section({"groups": []}), [])
 
 
 class Fill(unittest.TestCase):
