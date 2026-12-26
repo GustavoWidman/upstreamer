@@ -936,6 +936,41 @@ fn what_request_headers_set_keeps_answers_apart() {
     assert_eq!(origin.count(), 4);
 }
 
+/// A client that sends one gets what the origin makes of it, and nobody else does.
+#[test]
+fn fields_that_origins_build_urls_from_keep_answers_apart() {
+    let names = [
+        "X-Forwarded-Port",
+        "X-Forwarded-Prefix",
+        "X-Forwarded-Scheme",
+        "X-Forwarded-Ssl",
+        "X-Forwarded-Server",
+        "X-Original-URL",
+        "X-Rewrite-URL",
+        "X-Original-Host",
+        "X-Host",
+        "X-HTTP-Method-Override",
+    ];
+    let spelt = names.map(|name| name.replace('-', "_"));
+    let others = ["X.Forwarded.Port", "X-Forwarded_Port", "X.Forwarded.Host"];
+    let names = names.into_iter().chain(spelt.iter().map(|name| &**name));
+    for name in names.chain(others) {
+        let origin = Noting::answering(|request| {
+            let of = |line: &&str| line.to_lowercase().ends_with(": 1337");
+            let sent = request.head.lines().find(of).unwrap_or("nothing");
+            ok("Cache-Control: max-age=60", sent)
+        });
+        let proxy = origin.cached(json!(true));
+        let line = format!("{name}: 1337");
+        for _ in 0..2 {
+            let sent = get(&proxy, "/", &line).text();
+            assert_eq!(sent.to_lowercase(), line.to_lowercase());
+            assert_eq!(get(&proxy, "/", "").text(), "nothing", "{name}");
+        }
+        assert_eq!(origin.count(), 2, "{name}");
+    }
+}
+
 /// A copy for each client would be of no use, so an origin that chooses by the address says so.
 #[test]
 fn a_client_address_in_request_headers_is_not_part_of_the_key() {

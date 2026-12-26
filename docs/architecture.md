@@ -202,8 +202,8 @@ is the same, so a hit costs a map lookup and one atomic read.
 
 A URL's hash is what invalidation goes by; the hash is keyed with a seed of the process, since a
 client picks the URLs. Under it, a response is found by its whole key (the step's digest, the
-scheme, the host, what the config writes into the request, the target) and by the values its `Vary`
-names. Keys are compared in full, never by hash alone.
+scheme, the host, the client's fields that origins build URLs from, what the config writes into the
+request, the target) and by the values its `Vary` names. Keys are compared in full, never by hash alone.
 
 One request at a time leads the fill of a key; the others wait for its end, on any core, for 5
 seconds at most. The leader's `FillGuard` ends the fill however the request ends: a client that

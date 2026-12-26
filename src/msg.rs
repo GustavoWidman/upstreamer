@@ -490,6 +490,51 @@ fn trim_ows(v: &[u8]) -> &[u8] {
     &v[start..end]
 }
 
+/// Appends `bytes` after their length.
+fn frame(bytes: &[u8], out: &mut Vec<u8>) {
+    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// Whether origins that trust the proxy in front of them read a part of the URL, or the method,
+/// from the field `name`, lowercase. No browser sends one, load balancers do, and a client can:
+/// the redirect that an origin builds from its `X-Forwarded-Port` is not for the others. Every
+/// byte that is no letter or digit counts as a `-`, since CGI, WSGI and PHP fold them into one.
+/// The first byte and the length settle nearly all names.
+pub(crate) fn steers(name: &[u8]) -> bool {
+    const NAMES: [&[u8]; 12] = [
+        b"x-forwarded-port",
+        b"x-forwarded-prefix",
+        b"x-forwarded-scheme",
+        b"x-forwarded-ssl",
+        b"x-forwarded-server",
+        b"x-original-url",
+        b"x-rewrite-url",
+        b"x-original-host",
+        b"x-host",
+        b"x-http-method-override",
+        // The proxy writes these itself; what is left are other spellings.
+        b"x-forwarded-host",
+        b"x-forwarded-proto",
+    ];
+    /// Bit `n` set: some name is `n` bytes long.
+    const LENGTHS: u32 = {
+        let (mut lengths, mut i) = (0, 0);
+        while i < NAMES.len() {
+            lengths |= 1 << NAMES[i].len();
+            i += 1;
+        }
+        lengths
+    };
+    if name.first() != Some(&b'x') || name.len() >= 32 || LENGTHS & 1 << name.len() == 0 {
+        return false;
+    }
+    let same = |a: &u8, b: &u8| a == b || *b == b'-' && !a.is_ascii_alphanumeric();
+    NAMES
+        .iter()
+        .any(|n| n.len() == name.len() && name.iter().zip(*n).all(|(a, b)| same(a, b)))
+}
+
 impl Fields {
     pub fn clear(&mut self) {
         self.buf.clear();
@@ -757,6 +802,21 @@ impl Fields {
             out.extend_from_slice(&(part.len() as u32).to_le_bytes());
             out.extend_from_slice(part);
         }
+    }
+
+    /// Appends to `out` the name and value of each field that names the URL as a proxy in front
+    /// saw it ([`steers`]), each after its length and with a 1 before them, and a 0 at the end.
+    pub fn steering(&self, out: &mut Vec<u8>) {
+        let other = self
+            .table
+            .iter()
+            .filter(|f| f.live && f.tag == Known::Other);
+        for f in other.filter(|f| steers(f.name.get(&self.buf))) {
+            out.push(1);
+            frame(f.name.get(&self.buf), out);
+            frame(f.value.get(&self.buf), out);
+        }
+        out.push(0);
     }
 
     pub fn set_known(&mut self, tag: Known, value: &[u8]) {
@@ -1381,6 +1441,29 @@ fn strip_prefix_ignore_case<'a>(s: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_that_origins_read_a_url_from() {
+        for name in [
+            "x-host",
+            "x-original-url",
+            "x_forwarded_port",
+            "x.forwarded-host",
+        ] {
+            assert!(steers(name.as_bytes()), "{name}");
+        }
+        // A client's address would keep a copy for each client.
+        for name in [
+            "",
+            "host",
+            "x-ghost",
+            "x-real-ip",
+            "x-forwarded-for",
+            "x-request-id",
+        ] {
+            assert!(!steers(name.as_bytes()), "{name}");
+        }
+    }
 
     fn clean(raw: &str) -> Option<String> {
         let mut out = b"junk".to_vec();
