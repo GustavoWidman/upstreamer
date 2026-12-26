@@ -397,6 +397,28 @@ fn an_old_fill_that_ends_first_is_stored_until_the_later_one_ends() {
     });
 }
 
+/// As when each use of the object needs an answer of the origin.
+#[test]
+fn an_object_is_validated_by_as_many_at_once_as_fills_are_allowed() {
+    let store = store();
+    let local = Local::new(store.clone());
+    put(&store, 1, b"body");
+    let stale = get(&local, 1).unwrap();
+    let lead = || store.validate(1, b"key", &stale, every);
+    let mut guards: Vec<_> = (0..16)
+        .map(|_| match lead() {
+            Role::Lead(guard) => guard,
+            other => panic!("not a leader but {}", name(&other)),
+        })
+        .collect();
+    assert_eq!(name(&lead()), "alone");
+    let freshen = |guard: FillGuard<u32>, head: &[u8]| guard.freshen(&stale, head, 8, every);
+    assert!(freshen(guards.remove(8), b"new"));
+    assert!(!freshen(guards.remove(0), b"old"), "asked earlier");
+    assert_eq!(get(&local, 1).unwrap().head(), b"new");
+    assert_eq!(name(&lead()), "again", "it was replaced");
+}
+
 #[test]
 fn a_marked_key_has_one_leader_and_no_followers() {
     runtime(true).block_on(async {
@@ -872,7 +894,7 @@ fn a_fill_joins_only_what_may_answer() {
     let mut index = shard.lock();
     let mut fills = Vec::new();
     for variant in 0..16 {
-        let Joined::Lead(_, state) = index.join(1, &key, &starts(variant), true) else {
+        let Joined::Lead(_, state) = index.join(1, &key, Some(&starts(variant)), true) else {
             panic!("no head answers this one");
         };
         let head = Head {
@@ -882,8 +904,8 @@ fn a_fill_joins_only_what_may_answer() {
         state.send_replace(super::fill::State::Head(Arc::new(head)));
         fills.push(state);
     }
-    let more = index.join(1, &key, &starts(16), true);
+    let more = index.join(1, &key, Some(&starts(16)), true);
     assert!(matches!(more, Joined::Alone), "as many fills as variants");
-    let same = index.join(1, &key, &starts(3), true);
+    let same = index.join(1, &key, Some(&starts(3)), true);
     assert!(matches!(same, Joined::Follow(_)));
 }

@@ -126,6 +126,31 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
         matches: impl Fn(&[u8], &M) -> bool,
         shares: impl Fn(&[u8], &M) -> bool,
     ) -> Role<M> {
+        self.role(uri, key, stale, matches, Some(shares))
+    }
+
+    /// [`Store::fill`] for a request that found `stale` and that no response another waits for
+    /// could answer: it leads a fill of its own, or is `Alone` when the key has as many as it
+    /// may.
+    pub fn validate(
+        self: &Arc<Self>,
+        uri: u64,
+        key: &[u8],
+        stale: &Object<M>,
+        matches: impl Fn(&[u8], &M) -> bool,
+    ) -> Role<M> {
+        let shares = None::<fn(&[u8], &M) -> bool>;
+        self.role(uri, key, Some(stale), matches, shares)
+    }
+
+    fn role(
+        self: &Arc<Self>,
+        uri: u64,
+        key: &[u8],
+        stale: Option<&Object<M>>,
+        matches: impl Fn(&[u8], &M) -> bool,
+        shares: Option<impl Fn(&[u8], &M) -> bool>,
+    ) -> Role<M> {
         if self.closed.load(Relaxed) {
             return Role::Alone;
         }
@@ -137,7 +162,7 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
         {
             return Role::Again;
         }
-        let joined = index.join(uri, &key, &shares, room);
+        let joined = index.join(uri, &key, shares.as_ref(), room);
         drop(index);
         match joined {
             Joined::Follow(state) => Role::Follow(Follow { state }),

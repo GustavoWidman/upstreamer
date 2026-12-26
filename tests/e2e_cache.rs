@@ -1482,6 +1482,9 @@ fn a_slow_client_gets_its_response_whole_while_the_cache_turns_over() {
 
 /// The fields of a response that is stale when it comes, by ten seconds.
 const STALE: &str = "Cache-Control: max-age=60\nAge: 70";
+/// Fresh for a second. A response that was stale when it came is validated by each request for
+/// itself, unlike one that has expired.
+const EXPIRES: &str = "Cache-Control: max-age=60\nAge: 59";
 const STALE_SWR: &str = "Cache-Control: max-age=60, stale-while-revalidate=600\nAge: 70";
 
 /// An origin with one page, whose tag and text the test changes. It answers `fresh` to a request
@@ -1592,9 +1595,10 @@ fn a_changed_page_replaces_the_expired_one() {
 
 #[test]
 fn an_expiry_sends_one_request_for_all_that_wait() {
-    let page = Page::new(STALE, FRESH);
+    let page = Page::new(EXPIRES, FRESH);
     let proxy = page.noting.cached(json!(true));
     get(&proxy, "/", "");
+    std::thread::sleep(Duration::from_millis(1100));
     open_later(&page.close());
     for response in at_once(&proxy, 16, "/", "") {
         assert_eq!(response.text(), "page \"1\"");
@@ -1764,9 +1768,10 @@ fn a_failing_origin_is_asked_once_for_all_that_have_a_stale_response() {
         answer("503 Service Unavailable", "", "oops"),
         b"HTTP/9".to_vec(),
     ] {
-        let page = Page::new(STALE, FRESH);
+        let page = Page::new(EXPIRES, FRESH);
         let proxy = page.noting.cached(json!({ "staleIfError": "10m" }));
         get(&proxy, "/", "");
+        std::thread::sleep(Duration::from_millis(1100));
         page.answer(Some(failure));
         open_later(&page.close());
         for response in at_once(&proxy, 24, "/", "") {
@@ -1810,6 +1815,33 @@ fn a_no_cache_response_is_validated_on_every_use() {
     }
     page.answer(Some(answer("500 Oops", "", "oops")));
     assert_eq!(get(&proxy, "/", "").status, 500);
+}
+
+/// Each asks with the stored tag, and none waits for the answer to another.
+#[test]
+fn responses_validated_on_every_use_are_validated_side_by_side() {
+    for lines in ["Cache-Control: no-cache", "Cache-Control: max-age=0"] {
+        let origin = Noting::answering(move |request| {
+            let known = request.header("if-none-match") == Some("\"a\"");
+            if known {
+                std::thread::sleep(Duration::from_millis(200));
+                return format!("HTTP/1.1 304 Not Modified\r\n{lines}\r\n\r\n").into_bytes();
+            }
+            ok(&format!("{lines}\nETag: \"a\""), "page")
+        });
+        let proxy = origin.cached(json!(true));
+        get(&proxy, "/", "");
+        let started = Instant::now();
+        for response in at_once(&proxy, 30, "/", "") {
+            assert_eq!(response.text(), "page");
+        }
+        let waited = started.elapsed();
+        assert!(waited < Duration::from_secs(1), "{lines}: {waited:?}");
+        let seen = origin.seen.lock().unwrap();
+        let asked = seen.iter().filter(|r| r.header("if-none-match").is_some());
+        assert!(asked.count() >= 16, "{lines}");
+        assert_eq!(seen.len(), 31);
+    }
 }
 
 // ---- Unsafe methods ----

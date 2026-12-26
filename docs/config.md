@@ -584,9 +584,9 @@ another `size` starts an empty cache on a reload, and so does a restart.
 
 A request gets a stored response when it agrees with the one that stored it on all of:
 
-- the step: its `to`, `headers`, `tlsSkipVerify` and `clientAddressHeaders`, and of `cache` its `by`,
-  `ttl`, `staleWhileRevalidate` and `staleIfError`, by value, so a reload that changes one of these
-  starts the step empty;
+- the step: its `to`, `headers`, `tlsSkipVerify` and `clientAddressHeaders`, and of `cache` its
+  `by`, `ttl`, `staleWhileRevalidate` and `staleIfError`, by value, so a reload that changes one of
+  these starts the step empty;
 - the scheme and the `Host` the client used, port included, and the request-target and `Host` as the
   origin gets them, query included, byte for byte;
 - what `headers` of the step and the `requestHeaders` steps before it write into the request. Of a
@@ -617,7 +617,9 @@ response it stores. They wait 5 seconds at most and then ask for themselves, so 
 stalls, or **a client that reads slowly, can hold others up for at most 5 seconds**. A request with
 a cookie, to a page that only `ttl` could cover, waits until the origin has answered the one before
 it and then asks for itself. When a response turns out not to be storable, requests for that URL
-stop waiting for each other for the next two minutes.
+stop waiting for each other for the next two minutes. Requests for a stored response that has to be
+validated at each use (`no-cache`, `max-age=0`) do not wait for each other either: each asks the
+origin whether it still holds, up to 16 at a time, and more than that are forwarded as they came.
 
 Within `staleWhileRevalidate` a stale response is served at once, and one request in the background
 asks the origin whether it still holds. Within `staleIfError` it is served when the origin cannot be
