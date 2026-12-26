@@ -14,13 +14,26 @@ from pathlib import Path
 from . import charts, report
 from . import topology as t
 from .network import PATHS
-from .scenarios import SCENARIOS
+from .scenarios import CACHE_OBJECTS, SCENARIOS
 from .servers import registry
+from .upstreamer import ON_DISK, OURS
 
 PROTOCOL_NAMES = {"h1": "HTTP/1.1 over TLS", "h2": "HTTP/2", "h3": "HTTP/3"}
 PATH_NAMES = {"lan": "same network", "inet": "40 ms away", "inet-tail": "80 ms away, 0.2% loss"}
 TYPE_ORDER = ("html", "css", "font", "js", "image")
 OWN = "upstreamer"
+# The cache scenarios, as the page calls them.
+CACHE_TITLES = (
+    ("cache-h1", "1 KiB, HTTP/1.1 without TLS"),
+    ("cache-h1-many", f"1 KiB, one of {CACHE_OBJECTS:,}, HTTP/1.1 without TLS"),
+    ("cache-h1-tls", "1 KiB, HTTP/1.1 over TLS"),
+    ("cache-h2-tls", "1 KiB, HTTP/2"),
+    ("cache-h3", "1 KiB, HTTP/3"),
+    ("cache-64k", "64 KiB, HTTP/1.1 over TLS"),
+    ("cache-1m", "1 MiB, HTTP/1.1 over TLS"),
+)
+# The other servers whose cache is in files.
+FILE_CACHES = ("nginx", "httpd")
 # The load tools of the version table, with what each drives.
 LOAD_TOOLS = (
     ("client", "page loads (`bench/client`)"),
@@ -70,19 +83,56 @@ def _figure(name: str, alt: str) -> list[str]:
 Result = tuple[float, str, bool]
 
 
-def _compared(title: str, results: dict[str, Result], less: bool = False) -> list[str] | None:
+def _compared(title: str, results: dict[str, Result], less: bool = False, ours: str = OWN) -> list[str] | None:
     """A row of the comparison: upstreamer, the best other server and the difference, which is a
     bound itself when one of the two numbers is, and unknown when both are."""
-    others = {s: r for s, r in results.items() if s != OWN}
-    if OWN not in results or not others:
+    others = {s: r for s, r in results.items() if s not in OURS}
+    if ours not in results or not others:
         return None
-    own = results[OWN]
+    own = results[ours]
     name, best = min(others.items(), key=lambda kv: kv[1][0] if less else -kv[1][0])
     if own[2] and best[2]:
         diff = "unknown"
     else:
         diff = ("at least " if own[2] else "at most " if best[2] else "") + f"{100 * (own[0] / best[0] - 1):+.0f}%"
     return [title, own[1], f"{best[1]} ({name})", diff]
+
+
+def _results(group: dict, memory: bool = False) -> dict[str, Result]:
+    results = {}
+    for s, v in group["servers"].items():
+        if s != "direct" and v.get("median") is not None:
+            bound = v.get("fallback") == "loadgen_bound"
+            text = f"{v['median'] / 2**20:,.1f} MiB" if memory else ("≥ " if bound else "") + f"{v['median']:,.0f}"
+            results[s] = (v["median"], text, bound)
+    return results
+
+
+def cache_section(summary: dict, profile: str = "fleet") -> list[str]:
+    groups = {g["scenario"]: g for g in summary.get("groups", [])
+              if g["mode"] == "closed" and g.get("path") == "lan" and g["profile"] == profile}
+    memory, files = [], []
+    for name, title in CACHE_TITLES:
+        g = groups.get(name)
+        if g:
+            results = _results(g)
+            memory.append(_compared(title, results))
+            in_files = {s: r for s, r in results.items() if s in (ON_DISK, *FILE_CACHES)}
+            files.append(_compared(title, in_files, ours=ON_DISK))
+    memory, files = [r for r in memory if r], [r for r in files if r]
+    lines = []
+    if memory or files:
+        lines += ["## Answers from the cache", "",
+                  "Every response is stored before the test begins and stays fresh past its end, so the origin gets "
+                  "no request. Requests per second.", ""]
+    if memory:
+        lines += ["upstreamer's cache in memory, against every server with a cache of its own, wherever that keeps it:", "",
+                  *_table(["test", "upstreamer", "best of the rest", "difference"], "lrrr", memory)]
+    if files:
+        lines += ["upstreamer's cache on disk (`cache.path`), against the servers that keep theirs in files. The files "
+                  "are in the page cache, so this is no test of the disk:", "",
+                  *_table(["test", "upstreamer", "best of the rest", "difference"], "lrrr", files)]
+    return lines
 
 
 def comparison_section(summary: dict, profile: str = "fleet") -> list[str]:
@@ -102,13 +152,7 @@ def comparison_section(summary: dict, profile: str = "fleet") -> list[str]:
         g = groups.get(name)
         if g:
             memory = name == "idle-tls"
-            results = {}
-            for s, v in g["servers"].items():
-                if s != "direct" and v.get("median") is not None:
-                    bound = v.get("fallback") == "loadgen_bound"
-                    text = f"{v['median'] / 2**20:,.1f} MiB" if memory else ("≥ " if bound else "") + f"{v['median']:,.0f}"
-                    results[s] = (v["median"], text, bound)
-            single.append(_compared(_sentence(title), results, less=memory))
+            single.append(_compared(_sentence(title), _results(g, memory), less=memory))
     loads, single = [r for r in loads if r], [r for r in single if r]
     lines = []
     if loads:
@@ -396,6 +440,7 @@ def page(summary: dict, repo: Path, loopback: dict | None = None, build: str | N
              "`bench/`, and [bench/README.md](../bench/README.md) describes every check a run must pass and how each "
              "competitor is configured.", ""]
     lines += comparison_section(summary)
+    lines += cache_section(summary)
     lines += machine_section(summary, build)
     lines += paths_section(summary)
     lines += mix_section(mix_inputs(summary, repo))
@@ -405,7 +450,8 @@ def page(summary: dict, repo: Path, loopback: dict | None = None, build: str | N
         "Each number is the median of three runs on `lan`, 10 seconds each after 3 of warm-up. The load is closed "
         "loop: each connection sends its next request as soon as the answer arrives, so requests per second is the "
         "most the server delivers at that concurrency. A run counts only if every request succeeded with the "
-        "expected size, the origin saw as many requests as were sent, and nothing else used the machine.")
+        "expected size, the origin saw as many requests as were sent (from the cache: none), and nothing else used "
+        "the machine.")
     if loopback:
         lines += micro_section(
             loopback, "loopback", "Loopback (historical)",
