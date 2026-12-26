@@ -9,7 +9,7 @@
 //! passive checks on with `maxFails` 3 and `cooldown` 10s; a probe every 10s with a 2s
 //! timeout, passing on 2xx and 3xx, healthy after 2 passes and unhealthy after 3 failures.
 
-use super::{Compiler, Where, fmt_duration, parse_origin};
+use super::{Compiler, DEFAULT_IDLE, Where, fmt_duration, parse_origin};
 use crate::config::{ActiveSpec, BalanceSpec, HealthSpec, Member, Members, ProxyFull, ProxySpec};
 use crate::plan::template::Scope;
 use crate::plan::{
@@ -24,6 +24,9 @@ pub(super) struct Upstreams {
     /// By identity ([`OriginSpec::key`], the one definition of "the same origin"); the index
     /// is the `OriginId`.
     pub(super) origins: Vec<OriginSpec>,
+    /// Origins that only auth steps have named so far, by index: a proxy step to one of them
+    /// sets its idle timeout.
+    asked: Vec<usize>,
     /// By value; the index is the `PoolId`.
     pub(super) pools: Vec<PoolPlan>,
     /// By value; the index is the `SourceId`.
@@ -88,7 +91,7 @@ impl Compiler<'_> {
         let full = match spec {
             ProxySpec::To(url) => {
                 return self
-                    .origin(url, at, None, idle, &idle_at, None)
+                    .origin(url, at, None, Some(idle), &idle_at, None)
                     .map(Target::Origin);
             }
             ProxySpec::Full(full) => full,
@@ -115,7 +118,14 @@ impl Compiler<'_> {
                 );
             }
             return self
-                .origin(url, &url_at, skip_verify.as_ref(), idle, &idle_at, None)
+                .origin(
+                    url,
+                    &url_at,
+                    skip_verify.as_ref(),
+                    Some(idle),
+                    &idle_at,
+                    None,
+                )
                 .map(Target::Origin);
         }
 
@@ -128,7 +138,7 @@ impl Compiler<'_> {
                     url,
                     &at.at("to"),
                     skip_verify.as_ref(),
-                    idle,
+                    Some(idle),
                     &idle_at,
                     probe.as_ref(),
                 );
@@ -345,7 +355,8 @@ impl Compiler<'_> {
                 );
                 ok = false;
             }
-            let Some(id) = self.origin(url, &url_at, skip_verify, idle, idle_at, probe) else {
+            let Some(id) = self.origin(url, &url_at, skip_verify, Some(idle), idle_at, probe)
+            else {
                 ok = false;
                 continue;
             };
@@ -514,6 +525,17 @@ impl Compiler<'_> {
         Some(SourceId(index as u16))
     }
 
+    /// The origin of an auth step, whose idle timeout is the one a proxy step gives it, if
+    /// there is such a step.
+    pub(super) fn auth_origin(
+        &mut self,
+        url: &str,
+        at: &Where,
+        skip_verify: Option<&Where>,
+    ) -> Option<OriginId> {
+        self.origin(url, at, skip_verify, None, at, None)
+    }
+
     /// Interns one origin, merging its settings (idle, probe) with an earlier mention: one
     /// origin has one idle timeout and one health check. `skip_verify` is where
     /// `tlsSkipVerify` was set, if it was.
@@ -522,7 +544,7 @@ impl Compiler<'_> {
         url: &str,
         url_at: &Where,
         skip_verify: Option<&Where>,
-        idle: Duration,
+        idle: Option<Duration>,
         idle_at: &Where,
         probe: Option<&Probe>,
     ) -> Option<OriginId> {
@@ -544,27 +566,32 @@ impl Compiler<'_> {
             },
             verify: skip_verify.is_none(),
         });
-        let default_port = if origin.https { 443 } else { 80 };
-        let host_header = match (origin.host.contains(':'), origin.port == default_port) {
-            (true, true) => format!("[{}]", origin.host),
-            (true, false) => format!("[{}]:{}", origin.host, origin.port),
-            (false, true) => origin.host.to_string(),
-            (false, false) => format!("{}:{}", origin.host, origin.port),
-        };
-        let spec = OriginSpec {
+        let mut spec = OriginSpec {
             host: origin.host,
             port: origin.port,
             addr: origin.addr,
             tls,
-            idle,
-            probe: probe.map(|p| p.plan(&host_header)),
+            idle: idle.unwrap_or(DEFAULT_IDLE),
+            probe: None,
         };
+        spec.probe = probe.map(|p| p.plan(&spec.authority()));
         let key = spec.key();
-        let Some(i) = self.upstreams.origins.iter().position(|o| o.key() == key) else {
-            self.upstreams.origins.push(spec);
-            return Some(OriginId(self.upstreams.origins.len() as u16 - 1));
+        let Upstreams { origins, asked, .. } = &mut self.upstreams;
+        let Some(i) = origins.iter().position(|o| o.key() == key) else {
+            if idle.is_none() {
+                asked.push(origins.len());
+            }
+            origins.push(spec);
+            return Some(OriginId(origins.len() as u16 - 1));
         };
-        let known = &mut self.upstreams.origins[i];
+        let known = &mut origins[i];
+        let Some(idle) = idle else {
+            return Some(OriginId(i as u16));
+        };
+        if let Some(at) = asked.iter().position(|&asked| asked == i) {
+            asked.swap_remove(at);
+            known.idle = idle;
+        }
         if known.idle != idle {
             let theirs = fmt_duration(known.idle);
             let ours = fmt_duration(idle);

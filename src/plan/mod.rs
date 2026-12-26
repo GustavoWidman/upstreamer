@@ -7,7 +7,8 @@
 //! never hashes a var name, never parses a template, and never sees a config type.
 //!
 //! What the config does not name is absent from the plan, so the request path never tests for
-//! it: a site without a `limit` step has no [`Action::Limit`]; a single origin without health
+//! it: a site without a `limit` step has no [`Action::Limit`]; a plan without an auth step has
+//! no `identity`; a single origin without health
 //! settings is [`Target::Origin`]; a plan without a `metrics` step has `metrics == false`,
 //! stores no route slot and gives no site an [`Observe`] for metrics; a plan without
 //! `trustedProxies` has no `trust`; a plan without in-process ACME has no challenge step.
@@ -88,6 +89,8 @@ pub(crate) struct Plan {
     pub metrics: bool,
     /// Whose forwarded client address is believed; `None` without `trustedProxies`.
     pub trust: Option<crate::trust::TrustPlan>,
+    /// The request fields that auth steps write; `None` for a config without an auth step.
+    pub identity: Option<crate::auth::Identity>,
     /// Certificates issued in process, one per site with `tls.acme`.
     pub acme: Box<[crate::acme::AcmePlan]>,
     /// Shared, immutable compiled regexes. Each core keeps its own search caches
@@ -174,6 +177,9 @@ pub(crate) struct SitePlan {
     pub headers: Box<[HeaderOp]>,
     pub routes: Block,
     pub errors: Box<[ErrorRoutePlan]>,
+    /// The routes have an auth step, so the path they compare is the one an origin acts on
+    /// (`msg::RequestHead::judge_path`).
+    pub guarded: bool,
     /// When the site serves HTTP/3, one `h3=":<port>"; ma=86400` per port of its TLS
     /// addresses, each of which has a QUIC listener: added to h1/h2 responses on that port.
     pub alt_svc: Box<[(u16, Box<[u8]>)]>,
@@ -245,7 +251,7 @@ pub(crate) enum Action {
     /// The largest request body a proxy step after it forwards; `None` lifts the limit. Never
     /// inside error routes, whose requests carry no body.
     MaxBody(Option<u64>),
-    /// Holds the request until it has been let through. Never inside error routes.
+    /// Asks an auth server whether the request may go on. Never inside error routes.
     Auth(Box<AuthPlan>),
     /// A terminal, with the series label it gives the request: `Some` in the main routes of a
     /// plan that collects metrics, `None` otherwise (nothing is stored).
@@ -278,12 +284,36 @@ pub(crate) enum Terminal {
     AcmeChallenge,
 }
 
-/// One step that decides whether a request may go on.
+/// One `forwardAuth` step.
 #[derive(Debug)]
 pub(crate) struct AuthPlan {
     /// Where the step is: its index, or that of the block it is in, in each block from the
     /// site's routes down.
     pub at: Box<[u16]>,
+    /// How the auth server is reached and which forwarding fields it gets. Without header ops:
+    /// [`AuthPlan::headers`] are expanded before the auth request takes shape.
+    pub proxy: ProxyPlan,
+    /// The path and query of the auth request.
+    pub target: Box<[u8]>,
+    /// The auth server's own host, which the auth request names.
+    pub host: Box<[u8]>,
+    /// Edits of the auth request.
+    pub headers: Box<[HeaderOp]>,
+    /// The fields the request goes on with.
+    pub copies: Box<[CopyPlan]>,
+    /// The answer's field that names the user in the access log.
+    pub user: Option<HeaderName>,
+    /// An answer that refuses goes through the error routes, not to the client.
+    pub errors: bool,
+    /// The label of a request this step answers, and of its checks.
+    pub route: RouteSlot,
+}
+
+/// A field of an auth server's answer that becomes one of the request's.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct CopyPlan {
+    pub from: HeaderName,
+    pub to: HeaderName,
 }
 
 /// One `limit` step.
@@ -573,6 +603,18 @@ impl OriginSpec {
             port: self.port,
             server_name: self.tls.as_ref().and_then(|t| t.server_name.clone()),
             verify: self.tls.as_ref().is_none_or(|t| t.verify),
+        }
+    }
+
+    /// The origin's host as a `Host` field names it: with the port unless it is the scheme's,
+    /// an IPv6 address in brackets.
+    pub fn authority(&self) -> String {
+        let default_port = if self.tls.is_some() { 443 } else { 80 };
+        match (self.host.contains(':'), self.port == default_port) {
+            (true, true) => format!("[{}]", self.host),
+            (true, false) => format!("[{}]:{}", self.host, self.port),
+            (false, true) => self.host.to_string(),
+            (false, false) => format!("{}:{}", self.host, self.port),
         }
     }
 }

@@ -40,6 +40,7 @@
 
 mod access;
 mod acme;
+mod auth;
 mod body;
 mod cache;
 mod config;

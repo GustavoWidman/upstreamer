@@ -13,9 +13,10 @@
 //! Every feature is a property of a proxy step or a step of its own: `proxy.to` takes a list
 //! of origins or a discovery source, with `balance`, `retries`, `failStatuses` and `health`
 //! beside it; `proxy.cache` answers from stored responses; `limit` answers 429 when its bucket
-//! is empty; `metrics` answers with the Prometheus exposition. A feature no step names is absent from the plan.
+//! is empty; `forwardAuth` asks an auth server; `metrics` answers with the Prometheus exposition. A feature no step names is absent from the plan.
 
 pub(crate) mod acme;
+pub(crate) mod auth;
 pub(crate) mod cache;
 pub(crate) mod toml;
 pub(crate) mod trust;
@@ -441,6 +442,8 @@ pub(crate) enum Action {
     Limit(LimitSpec),
     /// The largest request body a later proxy step forwards; the last one that runs wins.
     MaxBody(MaxBody),
+    /// Asks an auth server whether the request may go on.
+    ForwardAuth(auth::ForwardAuthSpec),
     // terminal
     Proxy(ProxySpec),
     Files(FilesSpec),
@@ -465,6 +468,7 @@ pub(crate) const ACTIONS: &[&str] = &[
     "include",
     "limit",
     "maxBody",
+    "forwardAuth",
     "proxy",
     "files",
     "respond",
@@ -517,6 +521,7 @@ impl<'de> Visitor<'de> for StepVisitor {
                         "include" => Action::Include(map.next_value()?),
                         "limit" => Action::Limit(map.next_value()?),
                         "maxBody" => Action::MaxBody(map.next_value()?),
+                        "forwardAuth" => Action::ForwardAuth(map.next_value()?),
                         "proxy" => Action::Proxy(map.next_value()?),
                         "files" => Action::Files(map.next_value()?),
                         "respond" => Action::Respond(map.next_value()?),

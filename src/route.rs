@@ -1306,24 +1306,16 @@ mod tests {
         );
     }
 
-    /// A stand-in for an auth step in [`steps`].
     fn wait() -> serde_json::Value {
-        serde_json::json!({ "set": { "wait": "" } })
+        serde_json::json!({ "forwardAuth": { "to": "http://127.0.0.1:9/check" } })
     }
 
-    /// Turns every [`wait`] into an auth step, or into a step that does nothing.
-    fn waits(block: &mut Block, auth: bool) {
+    /// Turns every auth step into one that does nothing.
+    fn without_auth(block: &mut Block) {
         for step in block.steps.iter_mut() {
             match &mut step.action {
-                Action::Set(assigns)
-                    if assigns.len() == 1 && assigns[0].1.as_const() == Some(b"") =>
-                {
-                    step.action = match auth {
-                        true => Action::Auth(Box::new(AuthPlan { at: Box::new([]) })),
-                        false => Action::Set(Box::new([])),
-                    };
-                }
-                Action::Block(nested) => waits(nested, auth),
+                Action::Auth(_) => step.action = Action::Set(Box::new([])),
+                Action::Block(nested) => without_auth(nested),
                 _ => {}
             }
         }
@@ -1382,8 +1374,9 @@ mod tests {
                 "sites": [{ "name": "t", "hosts": ["*"], "routes": routes }],
             }),
         );
-        waits(&mut plan.sites[0].routes, auth);
-        let found = compile::auth::place(&mut plan.sites[0].routes).unwrap();
+        if !auth {
+            without_auth(&mut plan.sites[0].routes);
+        }
         let mut regex = RegexCaches::for_plan(&plan);
         let mut catalog = Catalog::default();
         let mut fx = effects(&mut regex, &mut catalog);
@@ -1396,7 +1389,7 @@ mod tests {
             stops += 1;
             outcome = resume(&plan, site, &mut ex, &mut fx, &step.at);
         }
-        assert!(found || stops == 0);
+        assert!(site.guarded || stops == 0);
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         let vars: Vec<_> = plan
             .var_names
