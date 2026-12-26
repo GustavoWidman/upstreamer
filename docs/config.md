@@ -704,7 +704,8 @@ takes moments.
 - **An upgrade** hands the cache to the new process, and with it what the old one's last requests
   change: a `POST` that the old process still answers removes the page from the new one's cache
   within a fraction of a second. A second upgrade or a stop while the old process still drains
-  leaves an empty cache.
+  leaves an empty cache. A cache in memory has no such ear: it starts empty with the new process,
+  and does not hear of what the old one's last requests change.
 - **A reload** keeps it while `path` stays, and another `size` applies at once. Another `memory`
   applies at the next restart. With another `path`, or without a cached step, the files at the old
   one are deleted. When `path` changes over a restart or an upgrade instead, they stay: delete them
