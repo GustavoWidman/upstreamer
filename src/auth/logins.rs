@@ -187,10 +187,11 @@ impl Logins {
             };
             drop(queue);
             let right = self.check(&login);
-            queue = self.queue();
-            for request in queue.done(login.digest, right) {
+            let waiting = self.queue().done(login.digest, right);
+            for request in waiting {
                 let _ = request.send(right);
             }
+            queue = self.queue();
         }
     }
 
@@ -436,7 +437,9 @@ mod tests {
             .map(|n| ask(&n.to_string()))
             .collect();
         drop(left);
-        // All of the network's room is there again.
+        assert!(!turn(&logins), "nothing is left to hash");
+        drop(ask("again"));
+        // All of the network's room is there.
         let kept: Vec<_> = (10..10 + MAX_WAITING_OF_NET)
             .map(|n| ask(&n.to_string()))
             .collect();
