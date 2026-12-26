@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from harness import docs, loadgen, mix, report, runner, upstreamer
-from harness.__main__ import pick_servers
+from harness.__main__ import pick_scenarios, pick_servers
 from harness.scenarios import (
     CACHE_OBJECTS,
     CACHE_ORIGIN_SHARE_MAX,
@@ -126,6 +126,15 @@ class Scenarios(unittest.TestCase):
             a, b = SCENARIOS[cached], SCENARIOS[plain]
             for f in ("endpoint", "protocol", "response_bytes", "connections", "streams"):
                 self.assertEqual(getattr(a, f), getattr(b, f), f"{cached} {f}")
+
+    def test_a_list_may_name_the_group_beside_others(self):
+        cached = [sc.name for sc in CACHE_SCENARIOS]
+        names = [sc.name for sc in pick_scenarios("cache,h1,cache-h1")]
+        self.assertEqual(names, [*cached, "h1"])
+        self.assertEqual(pick_scenarios("cache"), list(CACHE_SCENARIOS))
+        self.assertEqual(pick_scenarios("all"), list(SCENARIOS.values()))
+        with self.assertRaises(SystemExit):
+            pick_scenarios("cache,nothing")
 
     def test_many_objects_are_drawn_in_wrks_script(self):
         with tempfile.TemporaryDirectory() as d:

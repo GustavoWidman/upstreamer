@@ -55,14 +55,15 @@ def pick_servers(names: str) -> list:
 
 
 def pick_scenarios(names: str) -> list:
-    """`all`, `core` (the scenarios without features), `features`, `cache`, or a comma list."""
+    """A comma list of scenarios and of the groups `all`, `core` (the scenarios without features),
+    `features` and `cache`; one that is named twice runs once."""
     groups = {
         "all": list(SCENARIOS.values()),
         "core": [s for s in SCENARIOS.values() if s not in (*FEATURE_SCENARIOS, *CACHE_SCENARIOS)],
         "features": list(FEATURE_SCENARIOS),
         "cache": list(CACHE_SCENARIOS),
     }
-    return groups.get(names) or [lookup(n) for n in split(names)]
+    return list({s.name: s for n in split(names) for s in groups.get(n) or [lookup(n)]}.values())
 
 
 def pick_profiles(names: str) -> list:
@@ -378,7 +379,7 @@ def main() -> None:
 
     def matrix_args(sp, servers="all", label="adhoc"):
         sp.add_argument("--profiles", default="fleet,wide")
-        sp.add_argument("--scenarios", default="all")
+        sp.add_argument("--scenarios", default="all", help="a comma list of scenarios and of the groups 'all', 'core', 'features' and 'cache'")
         sp.add_argument("--servers", default=servers, help="'all', 'competitors' or a comma list")
         sp.add_argument("--reps", type=int, default=5)
         sp.add_argument("--mode", choices=["closed", "open", "both"], default="closed")
@@ -435,7 +436,7 @@ def main() -> None:
     sp.add_argument("--server", required=True)
     sp.add_argument("--profile", default="fleet")
     sp.add_argument("--hold", action="store_true", help="keep the last config running until Ctrl-C")
-    sp.add_argument("--scenarios", default="all", help="'all', 'core', 'features', 'cache' or a comma list")
+    sp.add_argument("--scenarios", default="all", help="a comma list of scenarios and of the groups 'all', 'core', 'features' and 'cache'")
     sp.add_argument("--path", default=LOOPBACK.name, help="network path profile")
     sp.set_defaults(func=cmd_serve)
 
