@@ -46,6 +46,12 @@ aws-lc-sys = { version = "0.47", default-features = false }
 ring = { version = "0.17.14", default-features = false }
 # Wipes buffers that held key material.
 zeroize = "1.9"
+# The password hashes of `basicAuth` (src/auth/password.rs), which takes them apart itself: only
+# the functions are used. base64ct, which argon2 reads its hashes with, refuses what is not
+# written the one right way.
+argon2 = { version = "0.6", default-features = false, features = ["alloc"] }
+bcrypt = { version = "0.19.2", default-features = false }
+base64ct = { version = "1.8", features = ["alloc"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "crypto"] }
 
 # Config and plan.
