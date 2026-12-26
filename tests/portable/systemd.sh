@@ -1,7 +1,8 @@
 #!/bin/bash
 # Installs a release's binary as the readme says to and runs it with the readme's unit, on a
-# system with systemd: it starts, reloads, upgrades by a reload and restarts, and answers after
-# each. It needs root, installs in the readme's places and leaves nothing there.
+# system with systemd: it starts, is enabled for the next boot, reloads, upgrades by a reload and
+# restarts, and answers after each. It needs root, installs in the readme's places and leaves
+# nothing there.
 #
 #   systemd.sh <upstreamer>
 set -euo pipefail
@@ -17,7 +18,7 @@ done
 clean() {
   status=$?
   (( status == 0 )) || { systemctl status upstreamer; journalctl -u upstreamer -n 50; } >&2 || true
-  systemctl stop upstreamer 2> /dev/null || true
+  systemctl disable --now upstreamer 2> /dev/null || true
   rm -rf "$installed" "$unit" /etc/upstreamer
   systemctl daemon-reload
   exit "$status"
@@ -49,11 +50,13 @@ main() { systemctl show -P MainPID upstreamer; }
 mkdir -p /etc/upstreamer
 config first
 systemctl daemon-reload
-systemctl start upstreamer
+systemctl enable --now upstreamer
 answers first
+wants=$(systemctl show -P WantedBy upstreamer)
+[[ $wants == multi-user.target ]] || { echo "no boot starts it: wanted by '$wants'" >&2; exit 1; }
 user=$(ps -o user= -p "$(main)")
 [[ $user != root ]] || { echo "it runs as root" >&2; exit 1; }
-echo "ok: started on port 80 as $user"
+echo "ok: started on port 80 as $user, and at every boot"
 
 before=$(main)
 config second
