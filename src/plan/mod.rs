@@ -360,8 +360,8 @@ pub(crate) struct CachedProxy {
 /// `proxy.cache`.
 #[derive(Debug)]
 pub(crate) struct CachePlan {
-    /// A digest of what the config says about the requests the step sends. Steps with the same
-    /// one send the same request for the same URL, so they share responses.
+    /// A digest of what the config says about the requests the step sends and how long it keeps
+    /// the responses. Steps with the same one share responses.
     pub step: [u8; 32],
     /// The freshness lifetime, in seconds, of responses that state none, by status.
     pub ttl: Box<[(u16, u32)]>,

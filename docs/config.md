@@ -584,7 +584,9 @@ another `size` starts an empty cache on a reload, and so does a restart.
 
 A request gets a stored response when it agrees with the one that stored it on all of:
 
-- the step: its `to`, `headers`, `tlsSkipVerify`, `clientAddressHeaders` and `cache.by`, by value;
+- the step: its `to`, `headers`, `tlsSkipVerify` and `clientAddressHeaders`, and of `cache` its `by`,
+  `ttl`, `staleWhileRevalidate` and `staleIfError`, by value, so a reload that changes one of these
+  starts the step empty;
 - the scheme and the `Host` the client used, port included, and the request-target and `Host` as the
   origin gets them, query included, byte for byte;
 - what `headers` of the step and the `requestHeaders` steps before it write into the request, where
