@@ -143,7 +143,10 @@ pub(crate) fn series(plan: &Plan) -> usize {
     let sources = plan.sources.len() * 2;
     // By result for each route, then the store's own four.
     let results = CacheResult::ALL.len();
-    let cache = plan.cache.map_or(0, |_| plan.routes.len() * results + 4);
+    let cache = plan
+        .cache
+        .as_ref()
+        .map_or(0, |_| plan.routes.len() * results + 4);
     let guarded = plan.sites.iter().any(|site| site.guarded);
     let auth = usize::from(guarded) * plan.routes.len() * AuthResult::ALL.len();
     routes + limits + cache + auth + origins + listeners + sources + render::FIXED_SERIES

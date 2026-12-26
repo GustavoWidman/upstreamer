@@ -7,12 +7,14 @@ use crate::config::{Dur, Members, ProxySpec, Size};
 use crate::msg::{HeaderName, Known};
 use crate::plan::template::{Placeholder, Scope};
 use crate::plan::{
-    Action, Block, CLIENT_FIELDS, CachePlan, CachedProxy, HeaderOp, ProxyPlan, StoreSpec, Template,
-    Terminal, client_field,
+    Action, Block, CLIENT_FIELDS, CachePlan, CachedProxy, DiskSpec, HeaderOp, ProxyPlan, StoreSpec,
+    Template, Terminal, client_field,
 };
 use std::sync::Arc;
 
 const DEFAULT_SIZE: usize = 256 << 20;
+/// Memory for the keys and heads of a store on disk.
+const DEFAULT_MEMORY: usize = 64 << 20;
 const MIN_SIZE: usize = Store::<policy::Freshness>::MIN_BUDGET;
 /// The statuses that `ttl` covers when it names none.
 const COMMON: [u16; 3] = [200, 301, 302];
@@ -20,6 +22,7 @@ const COMMON: [u16; 3] = [200, 301, 302];
 /// `[cache]`, compiled before the sites because cached steps read it.
 pub(super) struct Settings {
     size: usize,
+    disk: Option<DiskSpec>,
     max_object: usize,
     /// Some step is cached, so the plan has a store.
     used: bool,
@@ -29,6 +32,7 @@ impl Default for Settings {
     fn default() -> Settings {
         Settings {
             size: DEFAULT_SIZE,
+            disk: None,
             max_object: DEFAULT_SIZE / 16,
             used: false,
         }
@@ -36,7 +40,8 @@ impl Default for Settings {
 }
 
 impl Compiler<'_> {
-    /// Errors: a `size` the store cannot work with, and a `maxObject` above an eighth of it.
+    /// Errors: a `size` or `memory` the store cannot work with, a `maxObject` above an eighth of
+    /// `size`, a `path` that depends on where the process starts, and a `memory` without one.
     pub(super) fn cache_settings(&mut self, settings: &StoreSettings, at: &Where) {
         let size = settings.size.map_or(DEFAULT_SIZE, bytes);
         if size < MIN_SIZE {
@@ -48,6 +53,37 @@ impl Compiler<'_> {
         if let Some(max) = self.max_object(settings.max_object, at) {
             self.cache.max_object = max;
         }
+        self.cache.disk = self.disk(settings, size, at);
+    }
+
+    fn disk(&mut self, settings: &StoreSettings, size: usize, at: &Where) -> Option<DiskSpec> {
+        let Some(path) = &settings.path else {
+            if settings.memory.is_some() {
+                self.error(
+                    &at.at("memory"),
+                    "`memory` is for a cache with a `path`; without one, `size` is the memory",
+                );
+            }
+            return None;
+        };
+        if !path.is_absolute() {
+            self.error(
+                &at.at("path"),
+                format!("`{}` is not an absolute path", path.display()),
+            );
+        }
+        let default = (size / 8).clamp(MIN_SIZE, DEFAULT_MEMORY);
+        let memory = settings.memory.map_or(default, bytes);
+        if memory < MIN_SIZE {
+            self.error(
+                &at.at("memory"),
+                "a cache on disk needs at least 8 MiB of memory",
+            );
+        }
+        Some(DiskSpec {
+            path: path.clone(),
+            memory,
+        })
     }
 
     /// The store of the plan, when some step is cached. Warns about a `[cache]` that none uses.
@@ -61,6 +97,7 @@ impl Compiler<'_> {
         }
         self.cache.used.then_some(StoreSpec {
             size: self.cache.size,
+            disk: self.cache.disk.take(),
         })
     }
 
@@ -321,7 +358,7 @@ mod tests {
     use crate::config::{self, Format};
     use crate::plan::compile::{FileSystem, compile};
     use crate::plan::{
-        Action, CachePlan, CachedProxy, Diagnostic, Plan, Step, StoreSpec, Terminal,
+        Action, CachePlan, CachedProxy, Diagnostic, DiskSpec, Plan, Step, StoreSpec, Terminal,
     };
     use serde_json::{Value, json};
 
@@ -357,6 +394,10 @@ mod tests {
 
     fn errors(top: Value, routes: Value) -> Vec<String> {
         compiled(top, routes, json!([])).expect_err("an invalid config")
+    }
+
+    fn in_memory(size: usize) -> Option<StoreSpec> {
+        Some(StoreSpec { size, disk: None })
     }
 
     fn step(step: &Step) -> &CachedProxy {
@@ -401,7 +442,7 @@ mod tests {
         ]);
         let errors = json!([{ "routes": [{ "proxy": "http://127.0.0.1:3" }] }]);
         let (plan, _) = compiled(json!({}), routes, errors).unwrap();
-        assert_eq!(plan.cache, Some(StoreSpec { size: 256 << 20 }));
+        assert_eq!(plan.cache, in_memory(256 << 20));
         let site = &plan.sites[0];
         let Action::Block(nested) = &site.routes.steps[0].action else {
             panic!("a block");
@@ -424,7 +465,7 @@ mod tests {
             json!({ "cache": { "size": "64MiB", "maxObject": "2MiB" } }),
             routes,
         );
-        assert_eq!(plan.cache, Some(StoreSpec { size: 64 << 20 }));
+        assert_eq!(plan.cache, in_memory(64 << 20));
         let cache = step(&plan.sites[0].routes.steps[0]).cache.as_ref().unwrap();
         assert_eq!(*cache.ttl, [(200, 600), (301, 600), (302, 600)]);
         assert_eq!(
@@ -436,6 +477,28 @@ mod tests {
 
         let by_status = cached(proxy(json!({ "ttl": { "200": "1h", "404": "5s" } })));
         assert_eq!(*by_status.ttl, [(200, 3600), (404, 5)]);
+    }
+
+    #[test]
+    fn a_store_on_disk_has_an_eighth_of_its_size_in_memory_and_no_more_than_64_mib() {
+        let disk = |settings: Value| {
+            let mut cache = json!({ "path": "/var/cache/a" });
+            for (key, value) in settings.as_object().unwrap() {
+                cache[key] = value.clone();
+            }
+            let plan = plan(json!({ "cache": cache }), json!([proxy(json!(true))]));
+            let StoreSpec { size, disk } = plan.cache.unwrap();
+            let DiskSpec { path, memory } = disk.unwrap();
+            assert_eq!(path, std::path::Path::new("/var/cache/a"));
+            (size >> 20, memory >> 20)
+        };
+        assert_eq!(disk(json!({})), (256, 32));
+        assert_eq!(disk(json!({ "size": "10GiB" })), (10240, 64));
+        assert_eq!(disk(json!({ "size": "8MiB" })), (8, 8));
+        assert_eq!(
+            disk(json!({ "size": "8MiB", "memory": "100MiB" })),
+            (8, 100)
+        );
     }
 
     #[test]
@@ -628,8 +691,21 @@ mod tests {
             ),
             "/cache/maxObject: the largest object is an eighth of the cache, 33554432 bytes"
         );
-        let unknown = one(json!({ "cache": { "path": "/x" } }), json!([]));
-        assert!(unknown.starts_with("unknown field `path`"), "{unknown}");
+        let store = |cache: Value| one(json!({ "cache": cache }), json!([proxy(json!(true))]));
+        assert_eq!(
+            store(json!({ "memory": "64MiB" })),
+            "/cache/memory: `memory` is for a cache with a `path`; without one, `size` is the memory"
+        );
+        assert_eq!(
+            store(json!({ "path": "/x", "memory": "7MiB" })),
+            "/cache/memory: a cache on disk needs at least 8 MiB of memory"
+        );
+        assert_eq!(
+            store(json!({ "path": "x" })),
+            "/cache/path: `x` is not an absolute path"
+        );
+        let unknown = one(json!({ "cache": { "dir": "/x" } }), json!([]));
+        assert!(unknown.starts_with("unknown field `dir`"), "{unknown}");
         let unknown = one(json!({}), json!([proxy(json!({ "key": "x" }))]));
         assert!(unknown.starts_with("unknown field `key`"), "{unknown}");
 

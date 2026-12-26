@@ -426,11 +426,20 @@ pub(crate) struct CachePlan {
     pub status_header: bool,
 }
 
-/// What the store of the response cache is across reloads: the same one stays as it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The store of the response cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StoreSpec {
-    /// Bytes of responses.
+    /// Bytes of responses, or of their bodies for a store on disk.
     pub size: usize,
+    pub disk: Option<DiskSpec>,
+}
+
+/// Where a store has its bodies on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiskSpec {
+    pub path: PathBuf,
+    /// Bytes of keys and heads in memory.
+    pub memory: usize,
 }
 
 /// The fields a proxy step writes itself, each one only when its `headers` does not name it.

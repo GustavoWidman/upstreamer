@@ -281,7 +281,11 @@ fn summary(report: &CheckReport) -> String {
         );
     }
     if costs.cache_bytes > 0 {
-        line += &format!(", a cache of {} MiB", costs.cache_bytes >> 20);
+        let memory = costs.cache_bytes >> 20;
+        line += &match costs.disk_bytes >> 20 {
+            0 => format!(", a cache of {memory} MiB"),
+            disk => format!(", a cache of {disk} MiB on disk and {memory} MiB in memory"),
+        };
     }
     if let Some(series) = costs.series {
         line += &format!(", metrics on ({series} series)");
@@ -548,6 +552,7 @@ mod tests {
             limits: 2,
             limit_bytes: 265 * 1024,
             cache_bytes: 256 << 20,
+            disk_bytes: 0,
             series: Some(212),
             sources: 1,
         };
@@ -555,6 +560,20 @@ mod tests {
             summary(&report(costs)),
             "ok: 3 sites, 14 steps, 3 pools (7 origins, 2 probed), 1 discovery source, \
              1 auth step, 2 limits (265 KiB), a cache of 256 MiB, metrics on (212 series)"
+        );
+    }
+
+    #[test]
+    fn a_cache_on_disk_costs_both() {
+        let costs = Costs {
+            cache_bytes: 64 << 20,
+            disk_bytes: 10 << 30,
+            ..Costs::default()
+        };
+        let line = summary(&report(costs));
+        assert!(
+            line.ends_with(", a cache of 10240 MiB on disk and 64 MiB in memory"),
+            "{line}"
         );
     }
 
