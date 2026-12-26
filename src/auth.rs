@@ -20,7 +20,7 @@ use crate::interim::Interim;
 use crate::log::debug;
 use crate::msg::{BadPath, Fields, Known, ResponseHead, Status};
 use crate::pipeline::{self, Response};
-use crate::plan::{AuthPlan, SitePlan};
+use crate::plan::{AuthPlan, CLIENT_FIELDS, SitePlan};
 use crate::proxy::{self, ProxyError};
 use crate::route::{self, Effects, Outcome};
 use crate::runtime::{Core, CoreSnapshot};
@@ -251,7 +251,8 @@ async fn check(
 /// here are the fields about a body, which stays here; the conditions and ranges that would
 /// get less than the answer; and what clients may claim about the request they sent, in names
 /// that auth servers take for the proxy's word: `X-Forwarded-*`, `X-Original-*` and
-/// `X-Rewrite-URL`, in any spelling. The chain a trusted peer sent in `X-Forwarded-For` stays
+/// `X-Rewrite-URL`, in any spelling, and a spelling of a field with the client's address, which
+/// the proxy step writes itself. The chain a trusted peer sent in `X-Forwarded-For` stays
 /// for the proxy step to extend or replace.
 fn goes(name: &[u8], tag: Known, chained: bool) -> bool {
     match tag {
@@ -274,6 +275,9 @@ fn goes(name: &[u8], tag: Known, chained: bool) -> bool {
         && !starts(b"x-forwarded-")
         && !starts(b"x-original-")
         && !spells(name, b"x-rewrite-url")
+        && !CLIENT_FIELDS
+            .iter()
+            .any(|field| spells(name, field.as_bytes()) && name != field.as_bytes())
 }
 
 /// The request that asks the auth server about the one in `ex`.
