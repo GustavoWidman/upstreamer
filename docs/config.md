@@ -680,8 +680,10 @@ cache = true
 The directory is made if it is not there, for the user upstreamer runs as and nobody else. The
 bodies are in it as the origin sent them, and after a stop so are the heads and the keys, with the
 values that `by` and the config's own headers put into those. In a systemd unit with `DynamicUser`
-or `ProtectSystem`, `CacheDirectory=upstreamer` gives the service `/var/cache/upstreamer`. On NixOS
-the module does that for any `path` under `/var/cache/`.
+or `ProtectSystem`, `CacheDirectory=upstreamer` with `CacheDirectoryMode=0700` gives the service
+`/var/cache/upstreamer` for itself. Without the mode everyone may read it, and whoever can read the
+file `lock` there can hold it, which leaves the proxy without its cache. On NixOS the module does
+that for any `path` under `/var/cache/`.
 
 **Nobody else may write to the directory**, or they choose what is served. For a service with a
 dynamic user, a directory elsewhere belongs to a group of its own with mode `0770`, and the unit has
@@ -701,9 +703,10 @@ A body over 16 MiB (or an 8th of `size`) whose length the origin does not give i
 what arrives faster than the disk takes it, which `upstreamer_cache_no_room_total` counts. Requests
 that wait for a response which the disk is slow to take ask the origin after a tenth of a second.
 
-**Every file is open** as long as its responses are stored. Short bodies share files, and one of
-16 MiB (or a 256th of `size`, but at least 1 MiB) or more has a file of its own. The cache has at
-most half as many files as the process may have open (`process_max_fds`), and evicts the oldest for
+**Every file is open** as long as its responses are stored. Short bodies share files, and a long one
+has a file of its own: from 16 MiB on, or a 256th of `size` if that is less. In a cache under
+256 MiB that is 1 MiB, and in one under 128 MiB a 128th of `size`, but at least 256 KiB. The cache
+has at most half as many files as the process may have open (`process_max_fds`), and evicts the oldest for
 the next one. The other half is for connections.
 
 **One process at a time has the directory.** Another upstreamer with the same `path` is a proxy
@@ -727,8 +730,9 @@ takes moments.
 origin another way, or through an upstreamer started without the cache, leaves the page stored.
 
 **To empty the cache**, stop upstreamer, delete the directory and start it again. If the directory
-is deleted while upstreamer runs, what is stored is still served, and nothing more is stored until
-the next start.
+is deleted while upstreamer runs, what is stored is still served, and small responses are still added
+to the last file. Once that is full no other is made until the next start, and it leaves no cache to
+that start.
 
 When the file system is full, the cache stays as large as it is for a minute and evicts for what is
 new. Errors of the disk cost the responses they hit, never the proxy: they are logged, at most once
