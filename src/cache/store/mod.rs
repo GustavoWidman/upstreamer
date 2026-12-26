@@ -117,6 +117,8 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
             thread: Mutex::new(None),
         });
         let (weak, pool) = (Arc::downgrade(&store), store.segments.pool.clone());
+        // The first segment, by the time the first response comes.
+        pool.chore();
         let thread = std::thread::Builder::new()
             .name("cache".into())
             .spawn(move || evict::run(weak, pool))?;
