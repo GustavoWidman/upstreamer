@@ -25,7 +25,7 @@ Data moves through these types, in the order a request meets them:
 5. `pipeline::handle` picks the site by listener and host, then runs `route::run`. The router
    is a pure function over the plan and the exchange. It returns a `route::Outcome`, with
    every template already expanded into the exchange's arena. At an auth step it stops with
-   `Outcome::Auth`; `auth::run` asks the auth server and goes on with `route::resume`.
+   `Outcome::Auth`; `auth::run` has it checked and goes on with `route::resume`.
 6. The pipeline answers the outcome with `proxy::forward`, `cache::answer`, `files::serve`, a local response, a
    redirect or an error. An error status goes through the site's error routes.
 7. `pipeline::finalize` applies the header edits in one fixed order, and the driver writes the
@@ -83,8 +83,10 @@ command line.
 | `src/upstream/mod.rs` | `Upstreams` (the origins and pool members of an epoch) and the control thread's `Registry` |
 | `src/upstream/balance.rs`, `health.rs`, `tables.rs`, `maglev.rs` | picking an origin, health cells and probes, per-policy member tables |
 | `src/key.rs` | request keys for hash balancing and limits |
-| `src/auth.rs` | auth steps: the fields no client may send, the request to the auth server, what its answer does to the request and the response |
-| `src/config/auth.rs`, `src/plan/compile/auth.rs` | the schema of `forwardAuth`, and its lowering to a proxy plan of its own |
+| `src/auth.rs` | auth steps: the fields no client may send, how the route goes on after a check, what a refusal leaves |
+| `src/auth/forward.rs` | `forwardAuth`: the request to the auth server, what its answer does to the request and the response |
+| `src/auth/basic.rs`, `logins.rs`, `password.rs` | `basicAuth`: the login in a request, the threads that hash and the logins they found right, bcrypt and argon2id hashes |
+| `src/config/auth.rs`, `src/plan/compile/auth.rs`, `auth/basic.rs` | the schema of the auth steps, the lowering of `forwardAuth` to a proxy plan of its own, the users of `basicAuth` |
 | `src/limit.rs` | rate-limit tables shared by every core |
 | `src/metrics/` | per-snapshot counters, the hub cores publish to, the exposition |
 | `src/observe.rs` | what a finished request records: its access log line and its metrics |
@@ -302,11 +304,29 @@ that place. The exchange holds everything the steps before it did, so the outcom
 that never stopped (a property test compares the two). `auth::run` does this for all the auth steps of
 a request in one boxed future: other requests' futures have no room for it.
 
-A check is `proxy::forward` on a fork of the exchange, with a `ProxyPlan` that the compiler builds from
+`AuthPlan::check` says how a step finds out. For `forwardAuth` it is `proxy::forward` on a fork of the exchange, with a `ProxyPlan` that the compiler builds from
 the step. So it has the pools, TLS, timeouts and response parsing of a proxied request, and its answer
 is a `Response` that can go to the client as it is.
 
-What makes it safe is not in the step but around it:
+For `basicAuth` it is a hash that takes milliseconds to seconds and up to 256 MiB, which no core can
+do. `auth::logins::Logins` is one for the process: one to four threads that take logins from a queue,
+the queue, and a table of the logins that were right, all behind one lock, so that a login is either
+remembered, being hashed, waiting or new. A request looks into its core's own table first, which takes
+no lock, and then waits for the answer of a thread on a channel.
+
+- A hash belongs to its thread and not to a request. A client that leaves drops its end of the channel:
+  a login that nobody waits for is dropped from the queue, and one that is being hashed keeps its thread
+  busy until the end. So the threads bound memory and work whatever clients do.
+- Requests with one login share its place in the queue and its answer. The bounds of the queue count
+  logins.
+- The key of a remembered login is an HMAC, with a key of the process, of the stored hash, the name and
+  the password. A reload has nothing to clear: with another hash the key is another one.
+- An unknown name goes the whole way with the hash of a user picked by a keyed hash of the name, and
+  the answer is no.
+- The first plan with the step starts the threads, on the control thread, which is pinned to no CPU. They
+  are never joined: a process that ends does not wait for a hash.
+
+What makes both safe is not in the step but around it:
 
 - `Plan::identity` has the fields that any auth step of the config writes. `auth::prepare` removes them
   from every request before `route::run`, by the spelling CGI servers read (`auth::folded`), and
@@ -315,7 +335,7 @@ What makes it safe is not in the step but around it:
   client's bytes, or refuses the request when there is no telling. There is one, but for a path with a
   `;` or an encoded `/`, `?` or `#`, whose steps `route::run_careful` picks by every reading. Property
   tests run both against models of how origins read paths.
-- Fields copied from an answer carry the mark of what the config writes, which the cache's key is made
+- Fields that a step writes carry the mark of what the config writes, which the cache's key is made
   of; an answer's cookies are kept in `Exchange::auth` and added by `pipeline::finalize`, after the cache
   stored the response.
 

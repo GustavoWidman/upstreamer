@@ -175,7 +175,8 @@ One JSON object per line for every request the site answers, and for every WebSo
 upgraded connection once it closes: `ts` (UTC, RFC 3339, milliseconds), `remote_ip`,
 `remote_port`, `host`, `method`, `target` (as the client sent it), `proto`, `user_agent`,
 `referer`, `auth` (what came of the last auth step, [`forwardAuth`](#forward-auth) or
-[`basicAuth`](#basic-auth): `passed`, `denied`, `failed`, or `null`), `user` (who that step says it is, or `null`), `status`, `bytes`,
+[`basicAuth`](#basic-auth): `passed`, `denied`, `failed`, or `null`), `user` (who that step says
+it is, or `null`), `status`, `bytes`,
 `duration` (seconds), `upstream` (the `host:port` of the last `proxy` step that ran, or `null`),
 `cache` (how a cached step answered, see [Response cache](#seeing-what-it-does), or `null`).
 Sites naming one path share one file. Each worker buffers lines and appends them in batches, at
@@ -870,13 +871,13 @@ to send it (`Expect: 100-continue`) is told once the request goes on.
 
 ### What the origin may believe
 
-- **No client can send the fields that a `copyHeaders` or a `userHeader` of the config writes.** Every request to
-  every site loses them before its first step, also where no step checks it, in every spelling that
-  a server may take for one: `Remote_User` and `remote.user` as well. A request's trailers are
-  dropped for the same reason. `Authorization` is the exception, since the step needs the
-  client's. A `forwardAuth` that copies it replaces it on a pass, or removes it when the answer has
-  none. A `basicAuth` removes it on a pass unless it has `forwardAuthorization`, and always before an
-  error route runs.
+- **No client can send the fields that a `copyHeaders` or a `userHeader` of the config writes.**
+  Every request to every site loses them before its first step, also where no step checks it, in
+  every spelling that a server may take for one: `Remote_User` and `remote.user` as well. A
+  request's trailers are dropped for the same reason. `Authorization` is the exception, since the
+  step needs the client's. A `forwardAuth` that copies it replaces it on a pass, or removes it when
+  the answer has none. A `basicAuth` removes it on a pass unless it has `forwardAuthorization`. On a
+  site with a `basicAuth` it is gone before any error route runs, whatever failed.
 - A field that the answer lacks is absent from the request, whatever an earlier step wrote.
 - When a request is refused, what earlier steps wrote about its user is gone before an error route
   runs.
@@ -1064,11 +1065,12 @@ proxy = "http://127.0.0.1:3000"
 | `userHeader` | none | the request field that tells the origin the user's name |
 | `forwardAuthorization` | `false` | leave the `Authorization` field, with the password, in the request to the origin |
 
-One of `users` and `usersFile` is required, with at least one user. A file is read at the start and
-at each reload, and one that is missing or has a wrong line refuses the config, with the line's
-number and the user's name. `upstreamer check` only warns of a file that it cannot read, since a
-config is often checked where the secrets are not. In a config from the NixOS module, use
-`usersFile`: everyone on the host can read the store.
+One of `users` and `usersFile` is required, and `users` has at least one. A file is read at the start
+and at each reload, and one that is missing or has a wrong line refuses the config, with the line's
+number and the user's name. One without users is a warning, and nobody passes. `upstreamer check`
+only warns of a file that it cannot read, since a config is often checked where the secrets are not.
+In a config from the NixOS module, use `usersFile`: everyone on the host can read the store. The
+service has to be able to read the file, by a group of its own for example.
 
 As with [`forwardAuth`](#forward-auth), the step guards what comes after it, `when` picks the
 requests it is for (`path = ["/admin", "/admin/*"]`), it is not allowed in an error route, and all of
@@ -1077,20 +1079,35 @@ as a field of `copyHeaders`: no client can send it, to any site. To let either o
 both into a `firstOf`. Of two in a row, the second finds no password, unless the first has
 `forwardAuthorization`.
 
+**The origin of an open route on the same host gets the password too.** Once a browser has asked for
+it, it sends it unasked with every request beside or below the path that wanted it, and the step
+takes it out of those that it checks alone. Where such an origin is not to have it, remove it with
+`requestHeaders = { Authorization = false }` on that route, or give the origin another host.
+
+Each name is there once. A name has no `:`, no space at its start or end, and no character that nobody
+sees, such as a zero-width space or a no-break one. It does not start with `$` and has no two of them,
+so that a hash in the wrong place is not shown in a message. A byte order mark at the start of the file
+is left out.
+
 ### Passwords
 
 A hash is one of bcrypt (`$2y$`, `$2b$` or `$2a$`, with a cost of 4 to 15) or argon2id (`$argon2id$`,
 with at most 256 MiB and 10 passes). Anything else is an error, a password that is not hashed first of
-all.
+all. A thread takes the memory that an argon2id hash asks for while it works, and there are up to four.
 
 ```console
 $ htpasswd -nBC 12 alice
 $ read -rs password && printf %s "$password" | argon2 "$(openssl rand -hex 16)" -id -m 16 -t 3 -e
 ```
 
-Give the cost: `htpasswd` takes 5 when it is not told, which is little work for someone who got hold
-of the hash. bcrypt looks at no more than the first 72 bytes of a password, and a longer one is always
-refused here.
+The first prints a line for `usersFile`, and `htpasswd -BC 12 /etc/upstreamer/users alice` writes it
+into the file, in the place of the one that alice had. Without `-B`, `htpasswd` makes a hash of another
+kind, which is refused. Give the cost: it takes 5 when it is not told, which is little work for someone
+who got hold of the hash. bcrypt looks at no more than the first 72 bytes of a password, and a longer
+one is always refused here.
+
+Give all users of a step hashes of one kind and one cost. A name that nobody has takes the time of one
+of them, so where they differ, the time of an answer tells something about who is a user.
 
 **A weak password is guessed, whatever the hash.** The hash protects the passwords of someone who
 steals the file. Someone who tries them one by one over the network is slowed down by the `limit` step,
@@ -1103,15 +1120,15 @@ common ones does not last. Take one from a generator, and a login with a second 
 A request without a password, or with a wrong one, gets a 401 through the site's
 [error routes](#error-routes). It has the challenge that makes a browser ask, `WWW-Authenticate: Basic
 realm="app", charset="UTF-8"`, unless an error route makes it another status. A name nobody has is
-answered like a wrong password, after the same work. So is more than one `Authorization` field, one
-of another scheme, or one that is not written as RFC 7617 says, without the work. Names and passwords
-are compared byte by byte.
+answered like a wrong password, after the same work if all hashes of the step [cost the
+same](#passwords). So is more than one `Authorization` field, one of another scheme, or one that is not
+written as RFC 7617 says, without the work. Names and passwords are compared byte by byte.
 
 Hashing is slow by design, so it happens on up to four threads of its own, half as many as there are
 CPUs, and no other request waits for it. A login that was right is remembered: only the first
 request of a user costs a hash, and requests that come with it share that one. It is forgotten when a
-reload changes or removes the user's hash, which ends the user's access at once; when upstreamer
-starts anew; and when 1024 others were used since. Wrong logins are not remembered.
+reload changes or removes the user's hash; when upstreamer starts anew; and when 1024 others were used
+since. Wrong logins are not remembered.
 
 At most 8 logins of one network (`{remote_net}`) and 256 in all wait for a thread. The next one gets a
 503 with `Retry-After: 1`, through the error routes. So a flood of wrong passwords from many
@@ -1120,6 +1137,17 @@ networks can keep a user from logging in, and does nothing to those who have.
 The [access log](#accesslog) has the name of a user as `user`, also when the password was wrong, and
 never one that is not a user's, as people type passwords into the wrong field. Passwords, hashes and
 `Authorization` are in no log and in no error message.
+
+### Taking access away
+
+Take the user out of `users` or the file, or change the hash, and reload. From then on the old login
+gets a 401, on open connections too. A request that was let through before goes on until it ends, and
+so does a tunnel (a WebSocket). A restart cuts those, after `timeouts.shutdown`.
+
+**A reload that is refused takes nothing away.** One wrong line in the file, also that of another
+user, and the config from before stays, with all of its users. `upstreamer reload` and `systemctl
+reload` fail then, and the log has the file and the line in one that starts with `reload rejected:`.
+Access has ended when it says `serving generation` after the reload.
 
 ## Rate limits
 
