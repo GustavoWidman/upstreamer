@@ -259,19 +259,19 @@ fn check_vary(response: &Fields, requests: &[RequestHead; 2]) {
     };
     let values = requests.each_ref().map(|request| {
         let mut out = Vec::new();
-        vary.write_values(&request.fields, &mut out);
-        assert!(vary.matches(&out, &request.fields), "not even itself");
+        vary.write(&request.fields, &mut out);
+        assert!(Vary::matches(&out, &request.fields), "not even itself");
         out
     });
     for (request, other) in [(0, 1), (1, 0)] {
         assert_eq!(
-            vary.matches(&values[other], &requests[request].fields),
+            Vary::matches(&values[other], &requests[request].fields),
             values[0] == values[1]
         );
     }
     // Bytes that were not written as values match or do not, without a panic.
     if let Some(cut) = values[0].len().checked_sub(1) {
-        assert!(!vary.matches(&values[0][..cut], &requests[0].fields));
+        assert!(!Vary::matches(&values[0][..cut], &requests[0].fields));
     }
 }
 
