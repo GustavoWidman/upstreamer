@@ -766,10 +766,13 @@ impl<'a> Step<'a> {
         if ok && conditions(ex, &head, date) == Conditional::NotModified {
             not_modified(&mut head);
         } else if ex.req.method == Method::Head {
-            head.fields
-                .append_with(b"content-length", Known::ContentLength, true, |out| {
-                    let _ = write!(out, "{len}");
-                });
+            // A 204 has none (RFC 9110 §8.6).
+            if head.status.has_body() {
+                head.fields
+                    .append_with(b"content-length", Known::ContentLength, true, |out| {
+                        let _ = write!(out, "{len}");
+                    });
+            }
         } else {
             match range {
                 RangeDecision::Full => body = pieces(object.body()),

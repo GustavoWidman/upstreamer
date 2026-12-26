@@ -559,6 +559,32 @@ fn heads_and_ranges_that_miss_go_to_the_origin_as_they_came() {
     assert_eq!(origin.count(), 5);
 }
 
+/// RFC 9110 §8.6.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_204_has_no_content_length() {
+    let origin = Noting::answering(|_| {
+        b"HTTP/1.1 204 No Content\r\nCache-Control: max-age=60\r\n\r\n".to_vec()
+    });
+    let proxy = origin.cached(json!(true));
+    let mut client = proxy.client();
+    let (_tls, port) = tls_proxy(origin.routes(json!(true)));
+    let mut h2 = H2::connect(port.addr, HOST).await.unwrap();
+    let mut h3 = H3::connect(port.addr, HOST).await.unwrap();
+    for method in ["GET", "GET", "HEAD", "GET"] {
+        let response = client.roundtrip(&format!("{method} / HTTP/1.1\r\nHost: test\r\n\r\n"));
+        assert_eq!((response.status, response.body.len()), (204, 0));
+        assert_eq!(response.header("content-length"), None, "{method}");
+        let request = |uri: String| http::Request::builder().method(method).uri(uri);
+        let a = h2.fetch(request(h2.uri("/")).body(()).unwrap()).await;
+        let b = h3.fetch(request(h3.uri("/")).body(()).unwrap()).await;
+        for reply in [a.unwrap(), b.unwrap()] {
+            assert_eq!(reply.status, 204);
+            assert!(!reply.headers.contains_key("content-length"), "{method}");
+        }
+    }
+    assert_eq!(origin.count(), 3, "one for each spelling of the host");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn conditions_ranges_and_heads_over_http2_and_http3() {
     let origin = Noting::answering(|_| ok("Cache-Control: max-age=60\nETag: \"a\"", "0123456789"));
