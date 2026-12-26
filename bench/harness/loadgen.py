@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .network import Network
-from .scenarios import CLIENT_KEYS, Endpoint, Protocol, Scenario, client_key
+from .scenarios import CACHE_SKEW, CLIENT_KEYS, Endpoint, Protocol, Scenario, cache_path, client_key
 from .tools import tool
 from .topology import H1_PORT, HOST, STATIC_PORT, TLS_PORT
 
@@ -25,6 +25,10 @@ from .topology import H1_PORT, HOST, STATIC_PORT, TLS_PORT
 # h2load connects to the IP and gets the name via --sni.
 SNI = "localhost"
 IDLE_HOLD_S = 10
+# How many requests a wrk thread draws before it starts its sequence of objects again.
+OBJECT_DRAWS = 1 << 17
+# Connections that fill a cache, each with its share of the objects.
+FILL_CLIENTS = 16
 
 
 def port(scenario: Scenario, port_override: int | None = None) -> int:
@@ -36,6 +40,13 @@ def port(scenario: Scenario, port_override: int | None = None) -> int:
 def url(scenario: Scenario, port_override: int | None = None, host: str = HOST) -> str:
     scheme = "http" if scenario.endpoint is Endpoint.H1 else "https"
     return f"{scheme}://{host}:{port(scenario, port_override)}{scenario.path}"
+
+
+def url_host(scenario: Scenario, host: str) -> str:
+    """The host the scenario's load names in its URLs, and so in every Host header: the SNI
+    where the load generator takes SNI from the URL, else the address."""
+    named = scenario.endpoint is not Endpoint.H1 and scenario.protocol is Protocol.H1
+    return SNI if named else host
 
 
 def h2load_flags(scenario: Scenario) -> list[str]:
@@ -166,6 +177,42 @@ request = function()
 end
 """
         )
+    if scenario.objects > 1:
+        # Each thread draws its own fixed sequence of objects up front, object k with weight
+        # k^-CACHE_SKEW, and request() only walks it.
+        lines.append(
+            f"""
+local requests = {{}}
+local order = {{}}
+local at = 0
+local threads = 0
+setup = function(thread)
+  thread:set("seed", threads + 1)
+  threads = threads + 1
+end
+init = function(args)
+  local cdf, total = {{}}, 0
+  for k = 1, {scenario.objects} do
+    requests[k] = wrk.format(nil, "/cache/" .. (k - 1) .. "/{scenario.response_bytes}")
+    total = total + k ^ -{CACHE_SKEW}
+    cdf[k] = total
+  end
+  math.randomseed(seed)
+  for i = 1, {OBJECT_DRAWS} do
+    local u, lo, hi = math.random() * total, 1, {scenario.objects}
+    while lo < hi do
+      local mid = math.floor((lo + hi) / 2)
+      if cdf[mid] < u then lo = mid + 1 else hi = mid end
+    end
+    order[i] = lo
+  end
+end
+request = function()
+  at = at % #order + 1
+  return requests[order[at]]
+end
+"""
+        )
     lines.append(
         """
 done = function(summary, latency, requests)
@@ -233,7 +280,7 @@ def plan(
         return made("oha", [*argv, target])
     if scenario.protocol is Protocol.H1:
         named = scenario.endpoint is not Endpoint.H1
-        target = url(scenario, port_override, SNI if named else host)
+        target = url(scenario, port_override, url_host(scenario, host))
         name = "wrk2" if rate else "wrk"
         connect = (host, target_port) if named and net.namespaced else None
         script = _wrk_script(scenario, workdir / f"{tag}.lua", connect)
@@ -274,6 +321,37 @@ def plan(
     if rate:
         argv.append(f"--rps={rate / scenario.connections:.3f}")
     return made("h2load", [*argv, target], log)
+
+
+def fill_plans(scenario: Scenario, workdir: Path, host: str, first: int = 0) -> list[tuple[list[str], int]]:
+    """h2load commands that together request every object of a cache scenario once, ids from
+    `first` up, each with its number of requests. The URLs are the load's own, host included, because the host is part of
+    a cache's key."""
+    clients = min(FILL_CLIENTS, scenario.objects)
+    origin = url(scenario, host=url_host(scenario, host)).removesuffix(scenario.path)
+    plans = []
+    for client in range(clients):
+        ids = range(first + client, first + scenario.objects, clients)
+        urls = [f"{origin}{cache_path(k, scenario.response_bytes)}\n" for k in ids]
+        listing = workdir / f"objects-{client}.txt"
+        listing.write_text("".join(urls))
+        argv = [
+            tool("h2load").exe("h2load"), "-t", "1", "-c", "1", "-m", "1", "-n", str(len(urls)),
+            *h2load_flags(scenario), f"--connect-to={host}:{port(scenario)}", "-i", str(listing),
+        ]
+        plans.append((argv, len(urls)))
+    return plans
+
+
+def answered(text: str, requests: int, response_bytes: int) -> str | None:
+    """None when h2load's output says all `requests` got a 2xx with a body of `response_bytes`,
+    else what it says."""
+    if f" {requests} succeeded" not in text or f"status codes: {requests} 2xx" not in text:
+        return " | ".join(line.strip() for line in text.splitlines() if line.startswith(("requests:", "status codes:")))
+    data = _num(r"\((\d+)\) data", text, -1)
+    if data != requests * response_bytes:
+        return f"body size {data / requests:.0f} != {response_bytes}"
+    return None
 
 
 def _parse_wrk(p: Plan, text: str) -> LoadResult:

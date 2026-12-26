@@ -43,6 +43,12 @@ class Context:
     client_host: str = t.HOST
 
     @property
+    def cache_dir(self) -> Path:
+        """Where a server that keeps its cache in files keeps them: read through the page cache,
+        and deleted when the server stops."""
+        return self.run_dir / "cache"
+
+    @property
     def features(self) -> frozenset[Feature]:
         return self.scenario.features if self.scenario else frozenset()
 
@@ -67,6 +73,7 @@ class Context:
             "cert_and_key": str(self.cert_and_key),
             "www": str(self.www),
             "run_dir": str(self.run_dir),
+            "cache_dir": str(self.cache_dir),
             "config": str(self.config),
             "pkg": str(self.pkg),
         }
@@ -102,10 +109,19 @@ class Server:
     # turns any on. A scenario without features always renders `template`, byte for byte.
     features: frozenset[Feature] = frozenset()
     feature_na: dict[Feature, str] = field(default_factory=dict)
+    # The reason for each scenario only this server lacks, by scenario name.
+    scenario_na: dict[str, str] = field(default_factory=dict)
     feature_template: str | None = None
     feature_values: Callable[[Context], dict[str, str]] = lambda ctx: {}
     feature_tuning: tuple[str, ...] = ()
     metrics_path: str = METRICS_PATH
+    # Features whose implementation the vendor calls unfinished, with what it says; the report
+    # marks the cells.
+    experimental: dict[Feature, str] = field(default_factory=dict)
+    # The program that runs the cache scenarios, where the usual one has no cache built in.
+    cache_tool: str | None = None
+    # A cache rather than a general proxy: it runs the cache scenarios and nothing else.
+    cache_only: bool = False
 
     @property
     def version(self) -> str:
@@ -113,21 +129,37 @@ class Server:
             return self.version_override
         return tool(self.tool).version if self.tool else "-"
 
+    def version_for(self, scenario: Scenario) -> str:
+        return tool(self.cache_tool).version if scenario.cached and self.cache_tool else self.version
+
     def supports(self, capability: C) -> bool:
         return capability in self.capabilities
 
+    def proxies(self, capability: C) -> bool:
+        """Whether it runs loads that all reach the origin over the capability's protocol."""
+        return self.supports(capability) and not self.cache_only
+
     def runs(self, scenario: Scenario) -> bool:
-        return self.supports(scenario.requires) and scenario.features <= self.features
+        return self.not_applicable_reason(scenario) is None
 
     def not_applicable_reason(self, scenario: Scenario) -> str | None:
+        if self.cache_only and not scenario.cached:
+            return CACHE_ONLY
+        if scenario.cached and Feature.CACHE not in self.features:
+            return self.feature_na.get(Feature.CACHE, "no cache configuration")
+        if scenario.name in self.scenario_na:
+            return self.scenario_na[scenario.name]
         if not self.supports(scenario.requires):
             return self.not_applicable.get(scenario.requires, "not supported")
         missing = sorted(scenario.features - self.features)
-        if missing and not self.features:
+        if missing and self.features <= {Feature.CACHE}:
             return NO_FEATURES
         if missing:
             return "; ".join(f"{f}: {self.feature_na.get(f, 'not supported')}" for f in missing)
         return None
+
+    def experimental_reason(self, scenario: Scenario) -> str | None:
+        return "; ".join(self.experimental[f] for f in sorted(scenario.features) if f in self.experimental) or None
 
     def template_for(self, ctx: Context) -> str | None:
         return self.feature_template if ctx.features else self.template
@@ -151,6 +183,7 @@ def exe(name: str, binary: str | None = None) -> str:
 
 ALL = frozenset(C)
 NO_FILES = "proxy only; has no static file server"
+CACHE_ONLY = "a cache; runs the cache scenarios only"
 NO_FEATURES = "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik"
 
 DIRECT = Server(
@@ -159,6 +192,7 @@ DIRECT = Server(
     capabilities=frozenset({C.H1}),
     not_applicable={c: "the origin speaks cleartext HTTP/1.1 only" for c in ALL - {C.H1}},
     template=None,
+    feature_na={Feature.CACHE: "the origin has no cache in front of it"},
     argv=lambda ctx: [],
     port_override=t.ORIGIN_PORT,
     competitor=False,

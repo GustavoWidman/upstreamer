@@ -7,7 +7,8 @@ In order:
 2. calibration of every requested (path, protocol) the ladder file lacks;
 3. the mix cells: every server climbs each cell's ladder, 3 interleaved repetitions;
 4. the micro-scenarios, closed loop, on `lan` (`--micro-paths`), 3 interleaved repetitions;
-5. `idle-tls` on the same paths.
+5. the cache scenarios, closed loop, on the same paths and repetitions;
+6. `idle-tls` on the same paths.
 
 Then it writes the summary (`bench report`). `--plan` prints every run it would do and the
 estimated time against the budget, and runs nothing. `--deadline` starts no run that could end
@@ -131,7 +132,8 @@ def build(a) -> dict:
     checked = netchecked(a.out)
     to_check = [p for p in dict.fromkeys(paths + micro_paths) if p not in checked and path_profile(p).namespaced]
     done = micro_done(a.out, a.label)
-    scenarios = [s for s in SCENARIOS.values() if not s.idle]
+    scenarios = [s for s in SCENARIOS.values() if not s.idle and not s.cached]
+    cache = [s for s in SCENARIOS.values() if s.cached]
     idle = [s for s in SCENARIOS.values() if s.idle]
 
     def micro_runs(scs, path) -> list[str]:
@@ -145,8 +147,9 @@ def build(a) -> dict:
 
     return dict(profile=profile, servers=servers, paths=paths, protocols=protocols, micro_paths=micro_paths,
                 ladders=ladders_file, uncalibrated=uncalibrated, calibration=calibration, calib_prior=calib_prior,
-                climbs=climbs, to_check=to_check, done=done, scenarios=scenarios, idle=idle,
+                climbs=climbs, to_check=to_check, done=done, scenarios=scenarios, cache=cache, idle=idle,
                 micro={p: micro_runs(scenarios, p) for p in micro_paths},
+                cache_runs={p: micro_runs(cache, p) for p in micro_paths},
                 idle_runs={p: micro_runs(idle, p) for p in micro_paths})
 
 
@@ -165,6 +168,9 @@ def plan_of(b: dict) -> Plan:
     micro = [r for p in b["micro_paths"] for r in b["micro"][p]]
     pl.add("micro-scenarios, closed loop", micro, len(micro) * micro_s(MICRO_WARMUP_S, MICRO_DURATION_S),
            len(micro) * micro_s(MICRO_WARMUP_S, MICRO_DURATION_S))
+    cache = [r for p in b["micro_paths"] for r in b["cache_runs"][p]]
+    cache_s = len(cache) * micro_s(MICRO_WARMUP_S, MICRO_DURATION_S, cached=True)
+    pl.add("cache scenarios, closed loop", cache, cache_s, cache_s)
     idle = [r for p in b["micro_paths"] for r in b["idle_runs"][p]]
     pl.add("idle-tls", idle, len(idle) * IDLE_RUN_S, len(idle) * IDLE_RUN_S)
     return pl
@@ -213,13 +219,13 @@ def cmd_full(a, prepare_upstreamer, write_report) -> None:
     if b["climbs"] and not stopped():
         st = mix.settings(a, a.label, profile)
         mix.run_climbs(st, [c for c in b["climbs"] if c.rates[0] > 0], gate)
-    # 4. and 5. micro-scenarios, then idle-tls
+    # 4. to 6. micro-scenarios, cache scenarios, then idle-tls
     servers = b["servers"] + ([registry()["direct"]] if a.servers == "all" else [])
 
     def skip(prof, rep, sc, server) -> bool:
         return (prof.name, path.name, sc.name, sc.version, server.name, rep) in b["done"]
 
-    for scenarios in (b["scenarios"], b["idle"]):
+    for scenarios in (b["scenarios"], b["cache"], b["idle"]):
         for path_name in b["micro_paths"]:
             if stopped():
                 break
@@ -237,14 +243,14 @@ def cmd_full(a, prepare_upstreamer, write_report) -> None:
 
 
 def add_parser(sub, prepare_upstreamer, write_report) -> None:
-    sp = sub.add_parser("full", help="netcheck, calibration, mix ladders, micro-scenarios and idle-tls in one run")
+    sp = sub.add_parser("full", help="netcheck, calibration, mix ladders, micro-scenarios, cache scenarios and idle-tls in one run")
     sp.add_argument("--plan", action="store_true", help="print every run and the estimated time; run nothing")
     sp.add_argument("--deadline", help="HH:MM (next time the host clock reads it) or YYYY-MM-DDTHH:MM: start no run that could end later")
     sp.add_argument("--profile", default="fleet", help="CPU layout")
     sp.add_argument("--servers", default="all", help="'all' or a comma list")
     sp.add_argument("--paths", default="lan,inet,inet-tail", help="paths of the mix cells")
     sp.add_argument("--protocols", default="h1,h2,h3", help="protocols of the mix cells")
-    sp.add_argument("--micro-paths", default="lan", help="paths of the micro-scenarios and idle-tls (loopback works too)")
+    sp.add_argument("--micro-paths", default="lan", help="paths of the micro-scenarios, the cache scenarios and idle-tls (loopback works too)")
     sp.add_argument("--reps", type=int, default=3)
     sp.add_argument("--label", default="full", help="tag on every record; resuming matches it")
     sp.add_argument("--ladders", type=Path, help="ladder file (default bench/ladders.json in --repo)")

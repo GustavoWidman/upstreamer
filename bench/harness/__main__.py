@@ -13,7 +13,7 @@
   bench client   bench/client open loop against servers over a network path
   bench calibrate  the client's ceiling per path and protocol, written as the mix ladders
   bench mix      mix cells: every server climbs each cell's ladder of offered rates
-  bench full     netcheck, calibration, mix ladders, micro-scenarios and idle-tls, resumable
+  bench full     netcheck, calibration, mix ladders, micro-scenarios, cache scenarios and idle-tls, resumable
 """
 
 import argparse
@@ -33,8 +33,8 @@ from .loadgen import url as loadgen_url
 from .procs import raise_nofile, run_pinned
 from .runner import Origin, Runner, RunSpec, Scraper, Session, matrix, pin_harness, probe
 from .scenarios import Feature, client_key
-from .scenarios import FEATURE_SCENARIOS, SCENARIOS, lookup
-from .servers import NO_FEATURES, registry
+from .scenarios import CACHE_OBJECTS, CACHE_SCENARIOS, FEATURE_SCENARIOS, SCENARIOS, lookup
+from .servers import CACHE_ONLY, NO_FEATURES, registry
 from .tools import tool
 
 
@@ -55,11 +55,12 @@ def pick_servers(names: str) -> list:
 
 
 def pick_scenarios(names: str) -> list:
-    """`all`, `core` (the scenarios without features), `features`, or a comma list."""
+    """`all`, `core` (the scenarios without features), `features`, `cache`, or a comma list."""
     groups = {
         "all": list(SCENARIOS.values()),
-        "core": [s for s in SCENARIOS.values() if s not in FEATURE_SCENARIOS],
+        "core": [s for s in SCENARIOS.values() if s not in (*FEATURE_SCENARIOS, *CACHE_SCENARIOS)],
         "features": list(FEATURE_SCENARIOS),
+        "cache": list(CACHE_SCENARIOS),
     }
     return groups.get(names) or [lookup(n) for n in split(names)]
 
@@ -225,10 +226,19 @@ def cmd_serve(a: argparse.Namespace) -> None:
                 failed = True
                 print(f"FAIL  {', '.join(sc.name for sc in scenarios)}: {e}")
                 continue
-            for sc in scenarios:
+            for i, sc in enumerate(scenarios):
                 reason = probe(sc, server.port_override, run_dir, net, runner.target(server)) or serve_checks(sc, server, runner, run_dir)
+                shown = reason
+                if sc.cached and reason is None:
+                    # Objects no request asked for before, so the first pass shows them stored.
+                    fresh = (i + 1) * CACHE_OBJECTS
+                    try:
+                        passes = runner.fill_cache(RunSpec(server, sc, profile, "closed", None, 0, 0, 0), run_dir, fresh)
+                        shown = f"origin requests per pass over {sc.objects} objects: {', '.join(map(str, passes))}"
+                    except RuntimeError as e:
+                        reason = shown = str(e)
                 failed |= reason is not None
-                print(f"{'ok  ' if reason is None else 'FAIL'}  {sc.name}{'' if reason is None else ': ' + reason}")
+                print(f"{'ok  ' if reason is None else 'FAIL'}  {sc.name}{'' if shown is None else ': ' + shown}")
             print(f"config and logs: {run_dir}")
         if a.hold:
             print("holding; Ctrl-C to stop", flush=True)
@@ -342,9 +352,15 @@ def cmd_tuning(a: argparse.Namespace) -> None:
             print(f"- n/a {cap}: {why}")
         for line in server.feature_tuning:
             print(f"- feature scenarios: {line}")
+        for feature, why in sorted(server.experimental.items()):
+            print(f"- experimental {feature}: {why}")
         for feature, why in sorted(server.feature_na.items()):
             print(f"- n/a {feature}: {why}")
-        if not server.features:
+        for name, why in sorted(server.scenario_na.items()):
+            print(f"- n/a {name}: {why}")
+        if server.cache_only:
+            print(f"- n/a other scenarios: {CACHE_ONLY}")
+        elif server.features <= {Feature.CACHE}:
             print(f"- n/a feature scenarios: {NO_FEATURES}")
         if server.sources:
             print("\nSources: " + ", ".join(f"<{u}>" for u in server.sources))
@@ -419,7 +435,7 @@ def main() -> None:
     sp.add_argument("--server", required=True)
     sp.add_argument("--profile", default="fleet")
     sp.add_argument("--hold", action="store_true", help="keep the last config running until Ctrl-C")
-    sp.add_argument("--scenarios", default="all", help="'all', 'core', 'features' or a comma list")
+    sp.add_argument("--scenarios", default="all", help="'all', 'core', 'features', 'cache' or a comma list")
     sp.add_argument("--path", default=LOOPBACK.name, help="network path profile")
     sp.set_defaults(func=cmd_serve)
 

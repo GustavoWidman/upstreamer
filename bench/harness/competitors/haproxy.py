@@ -45,6 +45,9 @@ def features(ctx: Context) -> dict[str, str]:
             "    http-request track-sc0 int(1) table all_rate",
             f"    http-request deny deny_status 429 if {{ sc_http_req_rate(0) gt {LIMIT_CONST_RATE} }}",
         ]
+    if F.CACHE in f:
+        backend += ["    http-request cache-use responses", "    http-response cache-store responses"]
+        sections.append("cache responses\n    total-max-size 1024\n    max-object-size 4194304\n    max-age 3600")
     if F.METRICS in f:
         sections.append(
             f"frontend metrics\n    bind {v['host']}:{v['admin_port']}\n"
@@ -74,6 +77,9 @@ SERVER = Server(
         "limits: a stick table storing http_req_rate(1s), tracked by track-sc0 on req.hdr(X-Client) (or src after "
         f"set-src), or on int(1) for one bucket; deny 429 above {LIMIT_CLIENT_RATE} or {LIMIT_CONST_RATE} per second",
         f"metrics: the built-in Prometheus exporter (USE_PROMEX) on a loopback frontend at {METRICS_PATH}",
+        "cache: a cache section in shared memory, cache-use and cache-store in the backend; total-max-size 1024 MB; "
+        "max-object-size 4 MiB (default a 256th of the size, set so that it does not follow the size); max-age 3600 "
+        "(default 60 s, which would expire every object inside a run)",
         "trusted: http-request set-src hdr_ip(x-forwarded-for,-1) if the peer is the load generator's address",
     ),
     tuning=(
@@ -88,6 +94,8 @@ SERVER = Server(
         "bodies stream through HTX; no http-buffer-request",
     ),
     sources=(
+        "https://docs.haproxy.org/3.3/configuration.html#6",
+        "https://www.haproxy.com/blog/accelerate-your-apis-by-using-the-haproxy-cache",
         "https://docs.haproxy.org/3.3/configuration.html#4.2-balance",
         "https://docs.haproxy.org/3.3/configuration.html#4.2-stick-table",
         "https://docs.haproxy.org/3.3/configuration.html#4.2-http-request%20track-sc0",

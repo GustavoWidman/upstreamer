@@ -154,6 +154,7 @@ def summarize(records: list[dict]) -> dict:
                 ),
                 "proxy_steal_median": _median([(u.get("proxy") or {}).get("steal_frac") for u in usage]),
                 "fallback": fallback,
+                "experimental": next((r["experimental"] for r in recs if r.get("experimental")), None),
                 "versions": sorted({r.get("server_version") for r in recs}),
                 "failures": sorted({r.get("failure") for r in recs if r.get("failure")}),
             }
@@ -280,6 +281,8 @@ def markdown(summary: dict) -> str:
                 mark += f" [steal-only runs, proxy steal {100 * (st.get('proxy_steal_median') or 0):.0f}%]"
             elif st.get("fallback") == "loadgen_bound":
                 mark += " [load generator saturated: lower bound]"
+            if st.get("experimental"):
+                mark += " [experimental]"
             rng = f"{_fmt(metric, st.get('min'))} to {_fmt(metric, st.get('max'))}" if st.get("values") else "-"
             def ms(k):
                 v = st.get(k)
@@ -292,6 +295,9 @@ def markdown(summary: dict) -> str:
                 f"| {name}{mark} | {_fmt(metric, st.get('median'))} | {rng} | {st['n']} | {st['invalid']} | {ms('p50_ms_median')} | {ms('p99_ms_median')} | {ms('p999_ms_median')} | "
                 f"{f'{pu:.2f}' if pu is not None else '-'} | {f'{cpr:.1f}' if cpr is not None else '-'} | {f'{lu:.2f}' if lu is not None else '-'} | {flags} |"
             )
+        notes = [f"{name} is experimental here: {st['experimental']}." for name, st in order if st.get("experimental")]
+        if notes:
+            lines += ["", *notes]
         m = g["upstreamer_margin"]
         if m:
             lines += ["", f"upstreamer vs {m['best_competitor']}: margin {_fmt(metric, m['margin'])} ({m['margin_pct']:+.1f}%), combined spread {_fmt(metric, m['combined_spread'])}; {m['verdict']}."]

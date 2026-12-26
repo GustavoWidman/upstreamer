@@ -27,6 +27,8 @@ RUNG_DRAIN_WORST_S = 10.0
 RESPONSE_MAX_BYTES = 4 * 2**20
 NETCHECK_PATH_S = 90.0
 IDLE_RUN_S = 40.0
+# Filling a cache and proving it full: two or more passes over a scenario's objects.
+CACHE_FILL_S = 10.0
 
 
 def path_drain_s(path) -> float:
@@ -43,8 +45,8 @@ def climb_s(rungs: float, worst: bool = True, path=None) -> float:
     return QUIET_GATE_S + SERVER_START_S + rungs * rung_s(worst, path)
 
 
-def micro_s(warmup_s: float, duration_s: float) -> float:
-    return QUIET_GATE_S + SERVER_START_S + warmup_s + duration_s + 2.0
+def micro_s(warmup_s: float, duration_s: float, cached: bool = False) -> float:
+    return QUIET_GATE_S + SERVER_START_S + (CACHE_FILL_S if cached else 0.0) + warmup_s + duration_s + 2.0
 
 
 def parse_deadline(text: str, now: dt.datetime | None = None) -> dt.datetime:

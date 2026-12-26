@@ -1,4 +1,5 @@
 from ..scenarios import Capability as C
+from ..scenarios import Feature
 from ..servers import ALL, Server, exe
 
 SERVER = Server(
@@ -6,6 +7,7 @@ SERVER = Server(
     tool="lighttpd",
     capabilities=ALL - {C.H3},
     not_applicable={C.H3: "lighttpd has no HTTP/3 or QUIC support"},
+    feature_na={Feature.CACHE: "lighttpd has no cache for proxied responses"},
     template="lighttpd.conf",
     argv=lambda ctx: [exe("lighttpd"), "-D", "-f", str(ctx.config)],
     tuning=(

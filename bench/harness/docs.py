@@ -300,9 +300,9 @@ def _micro_rows(g: dict) -> tuple[list[list[str]], set[str]]:
         mark = ("†" if v.get("fallback") == "loadgen_bound"
                 else "\\*" if v["flags"].get("proxy_below_saturation", 0) > most else "")
         name = "direct (no proxy)" if s == "direct" else _bold(s)
-        if mark:
-            used.add(mark)
-            name += f" {mark}"
+        for m in filter(None, (mark, "‡" if v.get("experimental") else "")):
+            used.add(m)
+            name += f" {m}"
         if memory:
             per = v.get("pss_per_conn_bytes_median")
             rows.append([name, *(f"{v[k] / 2**20:,.1f} MiB" for k in ("median", "min", "max")), f"{per / 1024:.1f} KiB" if per else ""])
@@ -316,6 +316,7 @@ def _micro_rows(g: dict) -> tuple[list[list[str]], set[str]]:
 MARKS = {
     "†": "† the load generator saturated in every run, so this is a lower bound.",
     "\\*": "\\* its cores were more than 10% idle in most runs, so something other than its CPU set its number.",
+    "‡": "‡ its vendor calls the feature this test measures unfinished.",
 }
 
 

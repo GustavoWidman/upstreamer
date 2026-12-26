@@ -1,3 +1,4 @@
+from ..scenarios import Feature
 from ..servers import ALL, Server, exe
 
 SERVER = Server(
@@ -5,6 +6,7 @@ SERVER = Server(
     tool="h2o",
     capabilities=ALL,
     not_applicable={},
+    feature_na={Feature.CACHE: "h2o has no cache for proxied responses"},
     template="h2o.yaml",
     argv=lambda ctx: [exe("h2o"), "-c", str(ctx.config)],
     tuning=(

@@ -7,6 +7,7 @@ is not delegated the cpuset controller.
 """
 
 import os
+import shutil
 import signal
 import subprocess
 import threading
@@ -35,8 +36,11 @@ class Scope:
         log: Path,
         cwd: Path | None = None,
         env: dict[str, str] | None = None,
+        scratch: Path | None = None,
     ):
+        """`scratch`, a directory only this process uses, is deleted once it has stopped."""
         self.role = role
+        self.scratch = scratch
         self.cpus = cpus
         self.unit = f"bench-{role}-{uuid.uuid4().hex[:8]}.scope"
         self.log = log
@@ -151,6 +155,8 @@ class Scope:
             _systemctl("kill", "--signal=SIGKILL", self.unit)
             self.proc.wait(timeout)
         self._log_file.close()
+        if self.scratch:
+            shutil.rmtree(self.scratch, ignore_errors=True)
 
 
 FIELDS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal")

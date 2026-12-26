@@ -31,6 +31,7 @@ class Feature(StrEnum):
     LIMIT_CONST = "limit-const"  # a rate limit with one bucket for every request, never rejecting
     METRICS = "metrics"  # request metrics collected and scraped during the run
     TRUSTED = "trusted"  # the client address taken from X-Forwarded-For of a trusted peer
+    CACHE = "cache"  # responses stored on their first request and answered from the store
 
 
 LB = frozenset({Feature.LB_ROUND_ROBIN, Feature.LB_LEAST, Feature.LB_HASH})
@@ -49,6 +50,14 @@ METRICS_PATH = "/metrics"
 METRICS_SCRAPE_S = 5
 HEALTH_PATH = "/bytes/2"
 HEALTH_INTERVAL_S = 10
+# The distinct objects of the scenario that spreads its requests, and the exponent of the Zipf
+# distribution they follow: Breslau et al. (INFOCOM 1999) fitted 0.64 to 0.83 to six proxy traces.
+CACHE_OBJECTS = 10_000
+CACHE_SKEW = 0.8
+# The most requests of a cache scenario's timed window the origin may see, as a share of those
+# answered. Every object is stored before the window and stays fresh past its end, so a cache
+# that works sends none; at one in a thousand, misses costing ten hits each move the number by 1%.
+CACHE_ORIGIN_SHARE_MAX = 0.001
 
 
 def client_key(header: str, k: int) -> str:
@@ -71,6 +80,7 @@ class Protocol(StrEnum):
 
 
 SMALL = 1024
+MEDIUM = 64 << 10
 LARGE = 1 << 20
 STATIC_FILE = "small.html"
 
@@ -98,6 +108,12 @@ class Scenario:
     # The request header that carries the client key (CLIENT_HEADER, or X-Forwarded-For for
     # a scenario behind a trusted proxy); None sends none.
     key_header: str | None = None
+    # How many objects a cache scenario requests; more than one are drawn by CACHE_SKEW.
+    objects: int = 1
+
+    @property
+    def cached(self) -> bool:
+        return Feature.CACHE in self.features
 
     @property
     def balanced(self) -> bool:
@@ -106,6 +122,11 @@ class Scenario:
     @property
     def proxied(self) -> bool:
         return self.endpoint is not Endpoint.STATIC
+
+    @property
+    def reaches_origin(self) -> bool:
+        """Whether every request of the scenario is one at the origin."""
+        return self.proxied and not self.cached
 
     @property
     def in_flight(self) -> int:
@@ -314,6 +335,42 @@ FEATURE_SCENARIOS = (
     ),
 )
 SCENARIOS |= {s.name: s for s in FEATURE_SCENARIOS}
+
+
+def cache_path(object_id: int, nbytes: int) -> str:
+    """The origin's cacheable object `object_id`, of `nbytes`."""
+    return f"/cache/{object_id}/{nbytes}"
+
+
+def _cached(
+    name: str, description: str, endpoint: Endpoint, protocol: Protocol, nbytes: int, connections: int,
+    streams: int = 1, objects: int = 1,
+) -> Scenario:
+    return Scenario(
+        name, 1, description, endpoint, protocol, cache_path(0, nbytes), nbytes, connections, streams,
+        features=frozenset({Feature.CACHE}), objects=objects,
+    )
+
+
+# Responses answered from a cache filled before the timed window. Connections and streams are
+# those of the scenario that proxies the same response, so the two compare.
+CACHE_SCENARIOS = (
+    _cached("cache-h1", "h1, one 1 KiB response from the cache", Endpoint.H1, Protocol.H1, SMALL, 256),
+    _cached("cache-h1-tls", "h1-tls, one 1 KiB response from the cache", Endpoint.TLS, Protocol.H1, SMALL, 256),
+    _cached("cache-h2-tls", "h2-tls, one 1 KiB response from the cache", Endpoint.TLS, Protocol.H2, SMALL, 32, 8),
+    _cached("cache-h3", "h3, one 1 KiB response from the cache", Endpoint.TLS, Protocol.H3, SMALL, 32, 8),
+    _cached(
+        "cache-64k", "HTTP/1.1 over TLS 1.3, keep-alive, 32 connections, one 64 KiB response from the cache",
+        Endpoint.TLS, Protocol.H1, MEDIUM, 32,
+    ),
+    _cached("cache-1m", "large-response, one 1 MiB response from the cache", Endpoint.TLS, Protocol.H1, LARGE, 32),
+    _cached(
+        "cache-h1-many",
+        f"h1, {CACHE_OBJECTS:,} distinct 1 KiB responses from the cache, their popularity Zipf with exponent {CACHE_SKEW}",
+        Endpoint.H1, Protocol.H1, SMALL, 256, objects=CACHE_OBJECTS,
+    ),
+)
+SCENARIOS |= {s.name: s for s in CACHE_SCENARIOS}
 
 # Scenarios that exist only to prove the harness, never part of the matrix.
 CHECKS = {

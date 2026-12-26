@@ -101,7 +101,7 @@ class Plan(unittest.TestCase):
             def __init__(self, name, h3=True):
                 self.name, self.h3 = name, h3
 
-            def supports(self, cap):
+            def proxies(self, cap):
                 return self.h3 or cap != "h3"
 
         servers = [S("a"), S("b"), S("c", h3=False)]
@@ -115,7 +115,7 @@ class Plan(unittest.TestCase):
             launches = True
             name = "a"
 
-            def supports(self, cap):
+            def proxies(self, cap):
                 return True
 
         slo = {("inet-tail", "h1"): 4320.0}
