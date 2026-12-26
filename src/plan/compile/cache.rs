@@ -114,7 +114,7 @@ impl Compiler<'_> {
         }
         let (keyed, written) = varying(&proxy);
         let cache = CachePlan {
-            step: identity(full, &proxy),
+            step: identity(full, &proxy, by),
             ttl,
             stale_while_revalidate,
             stale_if_error,
@@ -181,7 +181,8 @@ fn bytes(size: Size) -> usize {
 
 /// A digest of all that the config says about the request the step sends, by value: steps that
 /// send other requests for one URL have other digests, and a step keeps its own over a reload.
-fn identity(full: &crate::config::ProxyFull, proxy: &ProxyPlan) -> [u8; 32] {
+/// `by` is in it because a key has no count of the expansions it holds.
+fn identity(full: &crate::config::ProxyFull, proxy: &ProxyPlan, by: &[String]) -> [u8; 32] {
     let to = match &full.to {
         Members::One(url) => format!("{:?}", [url]),
         Members::List(list) => {
@@ -191,7 +192,7 @@ fn identity(full: &crate::config::ProxyFull, proxy: &ProxyPlan) -> [u8; 32] {
         Members::Kubernetes(source) => format!("{source:?}"),
     };
     let text = format!(
-        "{to} {} {:?} {:?}",
+        "{to} {} {:?} {:?} {by:?}",
         full.tls_skip_verify, full.headers, proxy.forwarding
     );
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
