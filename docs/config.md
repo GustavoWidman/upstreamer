@@ -622,11 +622,12 @@ validated at each use (`no-cache`, `max-age=0`) do not wait for each other eithe
 origin whether it still holds, up to 16 at a time, and more than that are forwarded as they came.
 
 Within `staleWhileRevalidate` a stale response is served at once, and one request in the background
-asks the origin whether it still holds. Within `staleIfError` it is served when the origin cannot be
-reached or answers 500, 502, 503 or 504; without a stale response to serve, the failure goes through
-the [error routes](#error-routes) like any other. `stale-while-revalidate` and `stale-if-error` from
-the origin come before the two keys, and `must-revalidate`, `proxy-revalidate` or `no-cache` turn
-both off.
+asks the origin whether it still holds. A worker has at most 64 of these at a time; past that the
+stale response is served and a later request asks. Within `staleIfError` it is served when the
+origin cannot be reached or answers 500, 502, 503 or 504; without a stale response to serve, the
+failure goes through the [error routes](#error-routes) like any other. `stale-while-revalidate` and
+`stale-if-error` from the origin come before the two keys, and `must-revalidate`, `proxy-revalidate`
+or `no-cache` turn both off.
 
 A hit runs the same steps as any request: it takes from a `limit`, `headers` edits it and `encode`
 compresses it for its client. What is stored is the response as the origin sent it. `cache` is not

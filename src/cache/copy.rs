@@ -40,6 +40,11 @@ impl Filling {
         Filling { body, copy }
     }
 
+    /// Whether a copy is still being made.
+    pub(super) fn stores(&self) -> bool {
+        self.copy.is_some()
+    }
+
     /// The next piece, and whether it is the last thing the origin sends. The response is
     /// stored by the time its last piece is returned, as a writer that knows the length does
     /// not ask for more.

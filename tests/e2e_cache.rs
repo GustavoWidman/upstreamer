@@ -1705,6 +1705,69 @@ fn a_revalidation_in_the_background_stays_with_its_key() {
     assert_eq!(origin.count(), 4);
 }
 
+/// The others are served what is stored, and a later request revalidates it.
+#[test]
+fn revalidations_in_the_background_are_bounded() {
+    const PAGES: usize = 100;
+    let page = Page::new(STALE_SWR, FRESH);
+    let sites = site(page.noting.routes(json!(true)));
+    let proxy = Proxy::start_with(sites, json!({ "workers": 1 }));
+    let get_all = || {
+        for i in 0..PAGES {
+            assert_eq!(get(&proxy, &format!("/{i}"), "").text(), "page \"1\"");
+        }
+    };
+    get_all();
+    let gate = page.close();
+    get_all();
+    let asked = || page.noting.count() - PAGES;
+    eventually("the revalidations have begun", || asked() >= 64);
+    get_all();
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(asked(), 64);
+    gate.open();
+    eventually("there is room for the rest", || {
+        get_all();
+        asked() == PAGES
+    });
+}
+
+/// Nobody reads it, and it is not going to be stored.
+#[test]
+fn a_body_too_large_for_the_cache_is_not_read_to_its_end_in_the_background() {
+    let ended = Arc::new(AtomicUsize::new(0));
+    let origin = Origin::start({
+        let ended = ended.clone();
+        move |stream, _| {
+            let mut conn = Client::over(stream);
+            while let Some(request) = conn.request() {
+                if request.header("if-none-match").is_none() {
+                    conn.send(&ok(&format!("{STALE_SWR}\nETag: \"a\""), "page"))
+                        .unwrap();
+                    continue;
+                }
+                let head = "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\n\
+                            Transfer-Encoding: chunked\r\n\r\n";
+                conn.send(head.as_bytes()).unwrap();
+                let piece = [&b"400\r\n"[..], &[b'x'; 1024], b"\r\n"].concat();
+                while conn.send(&piece).is_ok() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                ended.fetch_add(1, SeqCst);
+                return;
+            }
+        }
+    });
+    let proxy = Proxy::start(site(json!([{ "proxy": {
+        "to": origin.url(),
+        "cache": { "maxObject": "64KiB" },
+    } }])));
+    for _ in 0..2 {
+        assert_eq!(get(&proxy, "/", "").text(), "page");
+    }
+    eventually("the proxy leaves the body", || ended.load(SeqCst) == 1);
+}
+
 #[test]
 fn a_304_in_the_background_makes_the_response_fresh() {
     let page = Page::new(STALE_SWR, FRESH);

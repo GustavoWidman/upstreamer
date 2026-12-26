@@ -35,6 +35,7 @@ use crate::proto::h1::codec::Framing;
 use crate::proxy::{self, ProxyError};
 use crate::runtime::{Core, CoreSnapshot};
 use smallvec::SmallVec;
+use std::cell::Cell;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
 use std::rc::Rc;
@@ -48,6 +49,8 @@ type Object = store::Object<Freshness>;
 const FOLLOW: Duration = Duration::from_secs(5);
 /// How long a request that no client waits for may take, its body included.
 const BACKGROUND: Duration = Duration::from_secs(60);
+/// The most of them at a time on a core.
+const BACKGROUND_TASKS: usize = 64;
 
 /// What [`lookup`] could not answer.
 pub(crate) enum Missed {
@@ -710,12 +713,15 @@ impl<'a> Step<'a> {
         if !std::ptr::eq(&*snap, self.snap) {
             return;
         }
+        let Some(place) = Background::enter() else {
+            return;
+        };
         let Role::Lead(guard) = self.role(ex, query, Some(stale), true) else {
             return;
         };
         let mut ex = ex.fork();
         let (plan, stale) = (self.plan.clone(), stale.clone());
-        in_background(async move {
+        place.run(async move {
             let Some(step) = Step::new(&core, &snap, &plan) else {
                 return;
             };
@@ -745,16 +751,19 @@ impl<'a> Step<'a> {
                     Some(stale),
                 )
                 .await;
-            if answered.is_ok() && matches!(resp.body, Body::Filling(_)) {
+            if answered.is_ok() {
                 read_to_end(&core, resp.body).await;
             }
         });
     }
 
-    /// Reads the rest of a body that is being stored and that no client reads.
+    /// Reads the rest of a body that is being stored and that no client reads. With too many
+    /// of them, it is not stored.
     fn drain(&self, body: Body) {
-        let core = self.core.shared();
-        in_background(async move { read_to_end(&core, body).await });
+        if let Some(place) = Background::enter() {
+            let core = self.core.shared();
+            place.run(async move { read_to_end(&core, body).await });
+        }
     }
 
     // ---- Answers ----
@@ -964,13 +973,43 @@ fn pieces(bytes: bytes::Bytes) -> Body {
     }
 }
 
-/// Runs `work` as a task of this core, for at most [`BACKGROUND`].
-fn in_background(work: impl Future<Output = ()> + 'static) {
-    tokio::task::spawn_local(async move {
-        let _ = tokio::time::timeout(BACKGROUND, work).await;
-    });
+/// A place among the requests of this core that no client waits for: at most
+/// [`BACKGROUND_TASKS`] at a time, since clients do not wait for one before they cause the next.
+struct Background;
+
+thread_local! {
+    static BACKGROUND_RUNNING: Cell<usize> = const { Cell::new(0) };
 }
 
+impl Background {
+    fn enter() -> Option<Background> {
+        let running = BACKGROUND_RUNNING.get();
+        (running < BACKGROUND_TASKS).then(|| {
+            BACKGROUND_RUNNING.set(running + 1);
+            Background
+        })
+    }
+
+    /// Runs `work` as a task of this core, for at most [`BACKGROUND`].
+    fn run(self, work: impl Future<Output = ()> + 'static) {
+        tokio::task::spawn_local(async move {
+            let _ = tokio::time::timeout(BACKGROUND, work).await;
+            drop(self);
+        });
+    }
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        BACKGROUND_RUNNING.set(BACKGROUND_RUNNING.get() - 1);
+    }
+}
+
+/// Reads a body that no client reads for as long as it is being stored.
 async fn read_to_end(core: &Core, mut body: Body) {
-    while let Ok(Some(_)) = body.next_chunk(core).await {}
+    while matches!(&body, Body::Filling(filling) if filling.stores()) {
+        if !matches!(body.next_chunk(core).await, Ok(Some(_))) {
+            return;
+        }
+    }
 }
