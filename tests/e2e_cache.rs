@@ -287,7 +287,7 @@ fn what_may_not_be_stored_reaches_the_origin_each_time() {
         ("/forbidden", answer("403 Forbidden", fresh, "x")),
         ("/expired", ok("Expires: 0", "x")),
         ("/too-large", ok(fresh, payload(100_001))),
-        ("/too-large-chunked", chunked(fresh, &payload(100_001))),
+        ("/chunked-too-large", chunked(fresh, &payload(100_001))),
     ];
     let cases = Arc::new(cases);
     let origin = Noting::answering({
@@ -303,8 +303,11 @@ fn what_may_not_be_stored_reaches_the_origin_each_time() {
         for _ in 0..3 {
             let response = get(&proxy, path, "");
             assert_eq!(response.header("age"), None, "{path}");
-            let whole = answer.ends_with(&response.body) || path.contains("chunked");
-            assert!(whole && !response.body.is_empty(), "{path}");
+            let whole = match path.contains("chunked") {
+                true => response.body == payload(100_001),
+                false => answer.ends_with(&response.body) && !response.body.is_empty(),
+            };
+            assert!(whole, "{path}");
         }
         assert_eq!(origin.count() - before, 3, "{path}");
     }
