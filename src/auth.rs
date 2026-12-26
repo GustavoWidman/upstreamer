@@ -14,6 +14,9 @@
 //! whole answer, and every one that says what the original request was, which are the proxy's to
 //! say ([`goes`]).
 
+#[allow(dead_code)]
+mod password;
+
 use crate::body::{Body, RequestBody};
 use crate::exchange::{ASpan, Auth, AuthResult, Exchange};
 use crate::interim::Interim;
