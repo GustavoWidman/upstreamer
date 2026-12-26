@@ -87,6 +87,19 @@
           version = "${pkgs.caddy.version} with cache-handler ${cacheHandler}";
         };
 
+      # nixpkgs' varnish 8.0 is past its end of life and has no TLS. Varnish 9 terminates it; its
+      # sources name two directories differently, which the package's own steps refer to.
+      varnish = pkgs.varnish.overrideAttrs (old: rec {
+        version = "9.1.1";
+        src = pkgs.fetchurl {
+          url = "https://github.com/varnish/varnish/releases/download/varnish-${version}/varnish-${version}.tar.gz";
+          hash = "sha256-To+jC6FTN5im4e/1qdwOoiF+PCixHoP022tlz7tsRjw=";
+        };
+        buildInputs = old.buildInputs ++ [ pkgs.openssl ];
+        postPatch = builtins.replaceStrings [ "bin/varnishtest" ] [ "bin/vinyltest" ] old.postPatch;
+        postInstall = builtins.replaceStrings [ "bin/varnishd/vhp" ] [ "bin/vinyld/vhp" ] old.postInstall;
+      });
+
       servers = {
         nginx = pkgs.nginxMainline;
         haproxy = pkgs.haproxy;
@@ -98,7 +111,7 @@
         inherit sozu;
         ferron = pkgs.ferron;
         lighttpd = pkgs.lighttpd;
-        inherit caddy-cache;
+        inherit caddy-cache varnish;
       };
 
       tools = servers // {
