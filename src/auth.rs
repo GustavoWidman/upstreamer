@@ -124,21 +124,31 @@ pub(crate) async fn run<'p, 'b>(
 ) -> (Outcome<'p>, RequestBody<'b>) {
     loop {
         let (result, ended) = match check(core, snap, step, ex, &mut body, resp).await {
-            Ok(()) => (AuthResult::Passed, None),
-            Err(Refusal::Answered) => (AuthResult::Denied, Some(Outcome::Answered)),
-            Err(Refusal::Denied(status)) => (AuthResult::Denied, Some(Outcome::Error(status))),
+            Ok(()) => (Some(AuthResult::Passed), None),
+            Err(Refusal::Answered) => (Some(AuthResult::Denied), Some(Outcome::Answered)),
+            Err(Refusal::Denied(status)) => {
+                (Some(AuthResult::Denied), Some(Outcome::Error(status)))
+            }
+            // The check came to nothing, and no error route has anyone to answer.
+            Err(Refusal::Failed(error @ ProxyError::ClientGone)) => {
+                *resp = pipeline::bare(ex, error.status());
+                (None, Some(Outcome::Answered))
+            }
             Err(Refusal::Failed(error)) => {
                 debug!(
                     "core {}: auth server of {:?}: {error:?}",
                     core.index, ex.site
                 );
-                (AuthResult::Failed, Some(Outcome::Error(error.status())))
+                (
+                    Some(AuthResult::Failed),
+                    Some(Outcome::Error(error.status())),
+                )
             }
         };
         if let Some(auth) = &mut ex.auth {
-            auth.result = Some(result);
+            auth.result = result;
         }
-        if let Some(counters) = &snap.metrics {
+        if let (Some(counters), Some(result)) = (&snap.metrics, result) {
             counters.checked(step.route, result);
         }
         if let Some(outcome) = ended {

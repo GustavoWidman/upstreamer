@@ -1190,10 +1190,17 @@ fn either_of_two_checks_can_guard_a_part_of_a_site() {
 #[test]
 fn a_client_that_leaves_ends_its_check() {
     let (sso, left) = stuck();
-    let proxy = Proxy::start(site(json!([
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("access.log");
+    let sorry = Noting::echo();
+    let mut sites = site(json!([
+        { "when": { "path": "/metrics" }, "metrics": {} },
         auth(&sso.url(), json!({ "timeout": "60s" })),
         { "respond": { "body": "in" } },
-    ])));
+    ]));
+    sites[0]["accessLog"] = json!(log);
+    sites[0]["errors"] = json!([{ "routes": [{ "proxy": sorry.url() }] }]);
+    let proxy = Proxy::start(sites);
     let mut client = proxy.client();
     client
         .send(b"GET /silent HTTP/1.1\r\nHost: test\r\n\r\n")
@@ -1201,6 +1208,25 @@ fn a_client_that_leaves_ends_its_check() {
     eventually("a check", || sso.connections() == 1);
     drop(client);
     eventually("the end of the check", || left.load(SeqCst) == 1);
+    let read = || std::fs::read_to_string(&log).unwrap_or_default();
+    eventually("a line", || read().lines().count() == 1);
+    let line: Value = serde_json::from_str(&read()).unwrap();
+    assert_eq!(
+        (&line["target"], &line["auth"]),
+        (&json!("/silent"), &json!(null))
+    );
+    // The auth server did not fail, and nobody is there to read an error route's answer.
+    uncounted(&proxy);
+    assert_eq!(sorry.count(), 0);
+}
+
+/// No check came to an end: a step that finished none has no samples.
+fn uncounted(proxy: &Proxy) {
+    // What a worker counted is published within a second.
+    std::thread::sleep(Duration::from_millis(1500));
+    let text = get(proxy, "/metrics", "").text();
+    let counted = |line: &str| line.starts_with("upstreamer_auth_checks_total{");
+    assert!(!text.lines().any(counted), "{text}");
 }
 
 /// The check ends with its stream, before the auth server's answer and in the middle of it,
@@ -1210,6 +1236,7 @@ fn a_client_that_leaves_ends_its_check() {
 async fn a_stream_given_up_ends_its_check_and_leaves_nothing() {
     let (sso, left) = stuck();
     let origin = Noting::answering(|_| answer("200 OK", "Cache-Control: max-age=60", "page"));
+    let sorry = Noting::echo();
     let all = everywhere(
         json!([
             { "when": { "path": "/metrics" }, "metrics": {} },
@@ -1217,7 +1244,7 @@ async fn a_stream_given_up_ends_its_check_and_leaves_nothing() {
             { "limit": { "rate": "1/h", "burst": 1 } },
             { "proxy": { "to": origin.url(), "cache": true } },
         ]),
-        json!([]),
+        json!([{ "status": [502], "routes": [{ "proxy": sorry.url() }] }]),
     );
     let mut ended = 0;
     for path in ["/silent", "/halfway"] {
@@ -1243,7 +1270,11 @@ async fn a_stream_given_up_ends_its_check_and_leaves_nothing() {
             }
         }
     }
-    assert_eq!((sso.connections(), origin.count()), (ended, 0));
+    uncounted(&all.proxy);
+    assert_eq!(
+        (sso.connections(), origin.count(), sorry.count()),
+        (ended, 0, 0)
+    );
     let none = format!("upstreamer_upstream_in_flight{{origin=\"{}\"}} 0", sso.addr);
     eventually(&none, || {
         let text = get(&all.proxy, "/metrics", "").text();
