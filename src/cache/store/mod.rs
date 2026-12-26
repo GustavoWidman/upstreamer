@@ -53,6 +53,7 @@ mod tests;
 pub(crate) use fill::{Ended, FillGuard, Role};
 pub(crate) use local::{Local, Object, Reading, Stored};
 
+pub(crate) use disk::saved::Token;
 use disk::{Disk, Job};
 use index::{Shard, Slot};
 use segment::Segments;
@@ -113,6 +114,8 @@ enum Phase {
     Open,
     /// Shutting down or shut down: as while it loads.
     Closed,
+    /// The same, and another process has what was stored: it is told what is invalidated.
+    HandedOver,
 }
 
 /// Where a store keeps bodies on disk, and how much it may take.
@@ -122,6 +125,8 @@ pub(crate) struct OnDisk {
     pub size: usize,
     /// Bytes of keys and heads in memory.
     pub memory: usize,
+    /// The handover that started this process, for the first store of it.
+    pub token: Option<Token>,
 }
 
 /// A store's counters.
@@ -164,8 +169,9 @@ impl<M: Meta> Store<M> {
 
     /// The segments on disk are at least `least` bytes long, and `size` at least eight of them.
     fn with_files(at: OnDisk, least: usize) -> io::Result<Arc<Store<M>>> {
-        let (disk, ends) = Disk::new(at.dir, at.size, least);
-        let store = Self::with_segment(at.memory, segment_of(at.memory, MIB), Some(disk))?;
+        let memory = at.memory;
+        let (disk, ends) = Disk::new(at, least);
+        let store = Self::with_segment(memory, segment_of(memory, MIB), Some(disk))?;
         if let Some(disk) = &store.disk {
             disk.start(&store, ends)?;
         }
@@ -238,6 +244,19 @@ impl<M: Meta> Store<M> {
         let _ =
             self.phase
                 .compare_exchange(from as u8, to as u8, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// What is stored for the URL is invalid from here on, in the process that has taken over from
+    /// this one too.
+    pub fn changed(&self, url: &[u8]) {
+        self.invalidate(self.hash(url));
+        // Asked second: a store that handed over in between has not left what was just removed,
+        // and one that had before says so here.
+        if let Some(disk) = &self.disk
+            && self.is(Phase::HandedOver)
+        {
+            disk.ask(Job::Tell(url.to_vec()));
+        }
     }
 
     /// Removes every object and every fill of a URI. No lookup that starts after this returns

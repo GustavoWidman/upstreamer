@@ -41,7 +41,7 @@ use super::reload as asked;
 use super::{BindFailure, Drain, Generation, Hold, START, TlsState, ToCore, Worker};
 use crate::access::{self, OpenFailure};
 use crate::acme;
-use crate::cache::Cache;
+use crate::cache::{self, Cache};
 use crate::discover::Feed;
 use crate::limit::Limiters;
 use crate::log::{error, info, warning};
@@ -66,6 +66,10 @@ const TICKET_LIFETIME_SECS: u32 = TICKET_ROTATION.as_secs() as u32;
 /// How long a stop waits for a response cache on disk, after the drain. systemd gives a stop five
 /// seconds beyond that (`TimeoutStopSec` in the NixOS module).
 const SAVE: Duration = Duration::from_secs(3);
+
+/// How long the end of a process that handed over waits until its successor has been told what the
+/// last requests invalidated.
+const LEAVE: Duration = Duration::from_secs(1);
 
 /// Produces the plan for a generation number: read, parse and compile the config.
 pub(crate) type LoadPlan<'a> =
@@ -96,6 +100,9 @@ pub(crate) struct Live {
     /// Ticket keys from the process this one took over from, for the first generation that
     /// serves TLS.
     tickets: Option<Arc<TicketKeys>>,
+    /// Names the response cache that the process this one took over from leaves, for the first
+    /// generation: a later one could not know what became invalid in between.
+    cache_token: Option<cache::Token>,
 }
 
 impl Live {
@@ -106,6 +113,7 @@ impl Live {
             hub: Hub::new(cores),
             acme: acme::Manager::new(),
             tickets: None,
+            cache_token: None,
         }
     }
 
@@ -129,6 +137,7 @@ pub(crate) fn serve(
         launch,
         sockets,
         tickets,
+        cache_token,
         reload: reload_socket,
         mut predecessor,
     } = start;
@@ -167,6 +176,7 @@ pub(crate) fn serve(
             live.tickets = Some(Arc::new(keys));
             rotated = rotated.checked_sub(age).unwrap_or(rotated);
         }
+        live.cache_token = cache_token;
         let (current, problems) = assemble(plan, None, &mut live);
         report(&warnings, &problems);
         let mut current = Arc::new(current);
@@ -327,7 +337,13 @@ pub(crate) fn serve(
                         .tls
                         .as_ref()
                         .map(|tls| handover::Tickets::of(&tls.tickets, rotated.elapsed()));
-                    let offer = hand_over(launch, &workers, reload_socket.as_ref(), tickets);
+                    let on_disk = current
+                        .plan
+                        .cache
+                        .as_ref()
+                        .is_some_and(|c| c.disk.is_some());
+                    let token = on_disk.then(cache::Token::new);
+                    let offer = hand_over(launch, &workers, reload_socket.as_ref(), tickets, token);
                     let offered = tokio::select! {
                         offered = offer => Some(offered),
                         // The offer is dropped, and its process killed with it.
@@ -350,7 +366,7 @@ pub(crate) fn serve(
                                         let status = format!("handed over to process {pid}");
                                         asker.answer(&Ok(status)).await;
                                     }
-                                    break Some((pid, released, tunnels));
+                                    break Some((pid, released, tunnels, token));
                                 }
                                 Err(reason) => reason,
                             }
@@ -384,7 +400,7 @@ pub(crate) fn serve(
                     cache.store.stop(SAVE);
                 }
             }
-            Some((pid, released, tunnels)) => {
+            Some((pid, released, tunnels, token)) => {
                 // Discovery and certificate orders are the successor's from here on.
                 drop(live);
                 info!(
@@ -392,10 +408,15 @@ pub(crate) fn serve(
                     grace.as_millis()
                 );
                 // Two processes do not hold a cache each.
+                let leave = || match (&current.cache, token) {
+                    (Some(cache), Some(token)) => cache.store.hand_over(token),
+                    (Some(cache), None) => cache.store.shutdown(),
+                    (None, _) => {}
+                };
+                retire(workers, grace, released, tunnels, &mut predecessor, leave).await;
                 if let Some(cache) = &current.cache {
-                    cache.store.shutdown();
+                    cache.store.leave(LEAVE);
                 }
-                retire(workers, grace, released, tunnels, &mut predecessor).await;
             }
         }
         Ok(())
@@ -495,6 +516,7 @@ async fn hand_over(
     workers: &[Worker],
     reload_socket: Option<&asked::Listener>,
     tickets: Option<handover::Tickets>,
+    cache: Option<cache::Token>,
 ) -> Result<handover::Successor, String> {
     let reload_socket = reload_socket
         .map(asked::Listener::share)
@@ -506,6 +528,7 @@ async fn hand_over(
         sockets,
         reload_socket,
         tickets,
+        cache,
         workers.len(),
         handover::READY_TIMEOUT,
     )
@@ -584,13 +607,15 @@ async fn resume(workers: &[Worker]) -> Vec<BindFailure> {
 ///
 /// `tunnels` are the channels to the successor, one per core, when it takes tunnels: each core
 /// sends the tunnels that can move on its own (`handover::moving`), and what is left of the
-/// drain is for the connections that stay.
+/// drain is for the connections that stay. Once they have been told, `leave` gives the response
+/// cache up, which takes a moment that no connection waits for.
 async fn retire(
     workers: Vec<Worker>,
     grace: Duration,
     released: Arc<OwnedFd>,
     tunnels: Vec<OwnedFd>,
     predecessor: &mut Option<handover::Predecessor>,
+    leave: impl FnOnce(),
 ) {
     let now = Instant::now();
     let drain = Drain {
@@ -600,6 +625,7 @@ async fn retire(
     };
     let deadline = tokio::time::Instant::from_std(drain.deadline);
     super::start_drain(&workers, drain, tunnels);
+    leave();
     if let Some(predecessor) = predecessor {
         let _ = tokio::time::timeout_at(deadline, predecessor.released()).await;
     }
@@ -838,7 +864,11 @@ fn assemble(plan: Plan, current: Option<&Generation>, live: &mut Live) -> (Gener
     let (files, logs) = access::Files::open(&plan.access_logs);
     let upstreams = live.registry.build(&plan);
     let limits = Limiters::carry(&plan, current.map(|g| (&*g.plan, &*g.limits)));
-    let cache = Cache::carry(&plan, current.and_then(|g| g.cache.as_ref()));
+    let cache = Cache::carry(
+        &plan,
+        current.and_then(|g| g.cache.as_ref()),
+        live.cache_token.take(),
+    );
     let metrics = plan
         .metrics
         .then(|| (metrics::Layout::build(&plan, &upstreams), live.hub.clone()));
@@ -1549,7 +1579,7 @@ mod tests {
             runtime().block_on(async {
                 let patience = Duration::from_secs(10);
                 let successor =
-                    handover::offer(&shell(&script), Vec::new(), None, None, 0, patience)
+                    handover::offer(&shell(&script), Vec::new(), None, None, None, 0, patience)
                         .await
                         .unwrap();
                 let pid = successor.pid;
@@ -1602,7 +1632,7 @@ mod tests {
             let refused = runtime().block_on(async {
                 let patience = Duration::from_secs(10);
                 let successor =
-                    handover::offer(&shell(&script), Vec::new(), None, None, 0, patience)
+                    handover::offer(&shell(&script), Vec::new(), None, None, None, 0, patience)
                         .await
                         .unwrap();
                 let pid = successor.pid;

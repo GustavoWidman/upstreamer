@@ -19,6 +19,8 @@
 use super::super::Meta;
 use super::super::index::Used;
 use aws_lc_rs::digest::{Context, SHA256, SHA256_OUTPUT_LEN};
+use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Take, Write};
 
 /// Another number for each change of what is stored: of this file, of a record (`cache::record`),
@@ -32,8 +34,36 @@ const NOWHERE: u32 = u32::MAX;
 
 /// Names one handover. The index that a process leaves to its successor has it, and is worth
 /// nothing to any other process, which could not know what was invalidated since.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Token(pub [u8; 16]);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub(crate) struct Token(pub(super) [u8; 16]);
+
+impl Token {
+    pub fn new() -> Token {
+        let mut bytes = [0; 16];
+        aws_lc_rs::rand::fill(&mut bytes).expect("the system gives random bytes");
+        Token(bytes)
+    }
+}
+
+impl fmt::Display for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:032x}", u128::from_be_bytes(self.0))
+    }
+}
+
+impl From<Token> for String {
+    fn from(token: Token) -> String {
+        token.to_string()
+    }
+}
+
+impl TryFrom<String> for Token {
+    type Error = std::num::ParseIntError;
+    fn try_from(text: String) -> Result<Token, Self::Error> {
+        u128::from_str_radix(&text, 16).map(|token| Token(token.to_be_bytes()))
+    }
+}
 
 /// An object of the index, without its record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +140,8 @@ impl<W: Write> Write for Summed<W> {
 /// An index being read.
 pub(super) struct Saved<R> {
     from: Take<BufReader<R>>,
+    /// The handover it was written at; without one, it is that of a stop.
+    pub token: Option<Token>,
     pub segments: Vec<(u64, usize)>,
     /// How many objects are left to be read.
     objects: u64,
@@ -117,7 +149,8 @@ pub(super) struct Saved<R> {
 
 impl<R: Read + Seek> Saved<R> {
     /// Begins to read an index, once all of it is known to be as it was written, by this version
-    /// of the format and for whoever has `token`.
+    /// of the format, and at the handover with `token`, or at a stop without one: whoever has a
+    /// token would not hear of what was invalidated since a stop.
     pub fn open(mut file: R, token: Option<Token>) -> io::Result<Saved<R>> {
         let len = file.seek(SeekFrom::End(0))?;
         file.rewind()?;
@@ -150,7 +183,8 @@ impl<R: Read + Seek> Saved<R> {
         array::<{ MAGIC.len() + 4 }>(&mut from)?;
         let [handed] = array(&mut from)?;
         let meant_for = Token(array(&mut from)?);
-        if (handed != 0).then_some(meant_for) != token {
+        let meant_for = (handed != 0).then_some(meant_for);
+        if meant_for != token {
             return Err(refused("is for another process"));
         }
         let mut segments = Vec::new();
@@ -162,6 +196,7 @@ impl<R: Read + Seek> Saved<R> {
         let objects = u64::from_le_bytes(array(&mut from)?);
         Ok(Saved {
             from,
+            token: meant_for,
             segments,
             objects,
         })
@@ -312,10 +347,23 @@ mod tests {
             }
             assert_eq!(saved.next::<Freshness>().unwrap(), None);
             for other in [None, TOKEN, Some(Token([0; 16]))] {
-                let opened = Saved::open(Cursor::new(&bytes), other);
-                assert_eq!(opened.is_ok(), other == token, "{other:?}");
+                let opened = Saved::open(Cursor::new(&bytes), other).ok();
+                let expected = (other == token).then_some(token);
+                assert_eq!(opened.map(|saved| saved.token), expected, "{other:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_token_is_another_each_time_and_survives_being_written() {
+        let (token, other) = (Token::new(), Token::new());
+        assert_ne!(token, other);
+        for token in [token, Token([0; 16])] {
+            let text = serde_json::to_string(&token).unwrap();
+            assert_eq!(text.len(), 34, "{text}");
+            assert_eq!(serde_json::from_str::<Token>(&text).unwrap(), token);
+        }
+        assert!(serde_json::from_str::<Token>("\"../x\"").is_err());
     }
 
     #[test]

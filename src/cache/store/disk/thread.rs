@@ -1,5 +1,6 @@
 //! The disk thread at work.
 
+use super::gone::{Listener, Teller};
 use super::*;
 use crate::log::warning;
 use std::collections::VecDeque;
@@ -14,6 +15,8 @@ const WRITE_BACK: usize = 8 * MIB;
 const SYNC: Duration = Duration::from_secs(5);
 /// How long a file system without room is left alone, and how often errors are logged.
 const PAUSE: Duration = Duration::from_secs(60);
+/// How often the process that handed over to this one is listened to.
+const LISTEN: Duration = Duration::from_millis(100);
 /// How long a body waits for files that are evicted to be let go of.
 const PATIENCE: Duration = Duration::from_millis(100);
 
@@ -26,6 +29,14 @@ pub(in crate::cache::store) struct Thread<M: Meta> {
     pub(super) ended: Sender<()>,
     /// The lock of the directory, while it is this store's.
     pub(super) lock: Option<File>,
+    /// Of the handover that started this process.
+    pub(super) token: Option<Token>,
+    /// The process that handed over to this one, until it ends.
+    pub(super) listener: Option<Listener>,
+    /// When it was last listened to.
+    pub(super) listened: Instant,
+    /// Where the process that has taken over from this one is told what is invalidated.
+    pub(super) teller: Option<Teller>,
     /// The file that bodies are added to.
     pub(super) open: Option<Writer>,
     /// The files that nothing is added to, oldest first.
@@ -116,6 +127,10 @@ impl<M: Meta> Thread<M> {
             closing: ends.closing,
             ended: ends.ended,
             lock: None,
+            token: ends.token,
+            listener: None,
+            listened: Instant::now(),
+            teller: None,
             open: None,
             sealed: VecDeque::new(),
             moving: None,
@@ -147,6 +162,11 @@ impl<M: Meta> Thread<M> {
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => return false,
         };
+        // The store may have gone before these.
+        if let Some(Job::Tell(url)) = job {
+            self.tell(&url);
+            return true;
+        }
         let Some(store) = self.store.upgrade() else {
             return false;
         };
@@ -157,7 +177,13 @@ impl<M: Meta> Thread<M> {
                 return false;
             }
             Some(Job::Save(until)) => {
-                self.save(&store, until);
+                self.save(&store, None, until);
+                let _ = self.ended.send(());
+                return false;
+            }
+            Some(Job::HandOver(token)) => self.save(&store, Some(token), Instant::now()),
+            Some(Job::End) => {
+                let _ = self.ended.send(());
                 return false;
             }
             Some(job) => self.work(&store, job),
@@ -173,7 +199,7 @@ impl<M: Meta> Thread<M> {
 
     /// Closes the files that readers still have, as they let go of them.
     fn linger(mut self) {
-        (self.open, self.moving) = (None, None);
+        (self.open, self.moving, self.teller) = (None, None, None);
         self.sealed.clear();
         self.lock = None;
         while self.files.held() > 0 {
@@ -189,17 +215,26 @@ impl<M: Meta> Thread<M> {
             return;
         }
         match job {
+            Job::Write(_) | Job::Publish(..) if !store.is(Phase::Open) => {}
             Job::Write(chunk) => self.stream(store, &chunk.stream, &chunk.bytes),
             Job::Publish(guard, matches) => self.publish(store, guard, &matches),
-            Job::Discard | Job::Save(_) => {}
             #[cfg(test)]
             Job::Do(work) => work(self, store),
+            // The ends of the store: `turn` knows them.
+            _ => {}
         }
     }
 
     /// Does one thing that nobody has asked for. False when there is none.
     fn chore(&mut self, store: &Arc<Store<M>>) -> bool {
         self.log();
+        if !store.is(Phase::Open) {
+            return false;
+        }
+        if self.listener.is_some() && self.listened.elapsed() >= LISTEN {
+            self.listen(store);
+            return true;
+        }
         if self.files.some_failed() {
             self.drop_failed(store);
             return true;
@@ -225,7 +260,9 @@ impl<M: Meta> Thread<M> {
     /// How long there is surely nothing to do unless someone wakes the thread.
     fn nap(&self) -> Duration {
         let dirty = |open: &Writer| open.synced < open.written;
-        if self.resting.is_some() {
+        if self.listener.is_some() {
+            LISTEN
+        } else if self.resting.is_some() {
             Duration::from_millis(50)
         } else if self.open.as_ref().is_some_and(dirty) || self.files.trouble().is_some() {
             Duration::from_secs(1)

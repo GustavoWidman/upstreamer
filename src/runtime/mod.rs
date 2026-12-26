@@ -90,7 +90,7 @@ impl Generation {
         });
         Generation {
             limits: Limiters::carry(&plan, None),
-            cache: Cache::carry(&plan, None),
+            cache: Cache::carry(&plan, None, None),
             upstreams,
             metrics,
             acme: None,

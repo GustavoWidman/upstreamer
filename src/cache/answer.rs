@@ -22,7 +22,7 @@ use super::policy::{
     State, Storable, Vary,
 };
 use super::store::{self, Ended, FillGuard, Reading, Role, Stored};
-use super::{Cache, CoreCache, record};
+use super::{CoreCache, record};
 use crate::body::{Body, PIECE, RequestBody};
 use crate::exchange::{ASpan, CacheResult, Exchange, Scheme};
 use crate::files::negotiate::{self, Conditional, RangeDecision, Validators};
@@ -144,11 +144,11 @@ pub(crate) async fn fetch(
             let asked = origin.ask(ex, body, interim, resp).await;
             let answered = asked.is_ok().then_some(resp.head.status);
             if invalidates(ex, answered) {
+                let url = url(&plan.proxy, ex);
                 // A reload may have made another store since the request began.
                 let current = core.snapshot();
                 for cache in [&snap.cache, &current.cache].into_iter().flatten() {
-                    let uri = uri(&cache.shared, &plan.proxy, ex);
-                    cache.shared.store.invalidate(uri);
+                    cache.shared.store.changed(ex.arena.get(url));
                 }
             }
             asked?;
@@ -218,12 +218,11 @@ fn write_uri(
     (whole, uri)
 }
 
-/// The hash of the request's URL as the step sends it: what every variant stored for it is
-/// under, whichever step stored it.
-fn uri(cache: &Cache, proxy: &ProxyPlan, ex: &mut Exchange) -> u64 {
+/// The request's URL as the step sends it: every variant stored for it is under its hash,
+/// whichever step stored it.
+fn url(proxy: &ProxyPlan, ex: &mut Exchange) -> ASpan {
     let host = sent_host(proxy, ex);
-    let (_, uri) = write_uri(ex, host, |_, _| {});
-    cache.store.hash(ex.arena.get(uri))
+    write_uri(ex, host, |_, _| {}).1
 }
 
 // ---- The origin ----
