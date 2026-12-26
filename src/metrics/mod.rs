@@ -33,7 +33,7 @@ mod render;
 pub(crate) use counters::{Cause, ConnCounters, Counters, Layout, Published, Retired};
 
 use crate::body::Body;
-use crate::exchange::Exchange;
+use crate::exchange::{CacheResult, Exchange};
 use crate::msg::{Known, Status};
 use crate::pipeline::{self, Response};
 use crate::plan::{ListenerKind, Plan};
@@ -95,6 +95,7 @@ pub(crate) fn serve(core: &Core, snap: &CoreSnapshot, ex: &mut Exchange) -> Resp
                 layout: &counters.layout,
                 upstreams: &snap.upstreams,
                 limits: &snap.limits,
+                cache: snap.cache.as_ref().map(|cache| &*cache.shared),
                 now: core.clock.mono.get(),
             },
             out,
@@ -140,7 +141,10 @@ pub(crate) fn series(plan: &Plan) -> usize {
         })
         .sum();
     let sources = plan.sources.len() * 2;
-    routes + limits + origins + listeners + sources + render::FIXED_SERIES
+    // By result for each route, then the store's own four.
+    let results = CacheResult::ALL.len();
+    let cache = plan.cache.map_or(0, |_| plan.routes.len() * results + 4);
+    routes + limits + cache + origins + listeners + sources + render::FIXED_SERIES
 }
 
 /// Entry points for `benches/metrics.rs`; not part of the API.
@@ -278,6 +282,7 @@ pub mod bench {
                     layout: &self.layout,
                     upstreams: &self.upstreams,
                     limits: &self.limits,
+                    cache: None,
                     now: 0,
                 },
                 &mut self.out,

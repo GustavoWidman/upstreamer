@@ -8,6 +8,7 @@
 //! they had in a plan.
 
 use super::Hub;
+use crate::exchange::CacheResult;
 use crate::msg::Status;
 use crate::plan::{Action, Block, ListenerKey, OriginId, Plan, RouteSlot};
 use crate::upstream::Upstreams;
@@ -47,7 +48,9 @@ pub(crate) mod route {
     pub const DURATION_SUM: usize = DURATION + BUCKETS;
     /// Requests a `limit` step answered with 429.
     pub const REJECTED: usize = DURATION_SUM + 1;
-    pub const LEN: usize = REJECTED + 1;
+    /// Requests a cached step answered, by [`CacheResult`](crate::exchange::CacheResult).
+    pub const CACHE: usize = REJECTED + 1;
+    pub const LEN: usize = CACHE + crate::exchange::CacheResult::ALL.len();
 }
 
 /// Cells of one upstream series.
@@ -332,6 +335,16 @@ impl Counters {
             .route(route)
             .and_then(|at| self.cells.get(at + route::REJECTED))
         {
+            add(cell, 1);
+        }
+    }
+
+    /// A cached step answered.
+    #[inline]
+    pub fn cached(&self, route: RouteSlot, result: CacheResult) {
+        let at = self.layout.route(route);
+        let cell = at.and_then(|at| self.cells.get(at + route::CACHE + result as usize));
+        if let Some(cell) = cell {
             add(cell, 1);
         }
     }

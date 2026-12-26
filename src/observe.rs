@@ -141,6 +141,7 @@ pub(crate) fn finish(
                 let spec = &snap.upstreams.origin(id).spec;
                 (&*spec.host, spec.port)
             }),
+            cache: ex.cache,
         };
         core.access.append(&snap.access, log, |out| line.write(out));
     }
@@ -221,6 +222,8 @@ pub(crate) fn finish_account(core: &Core, account: &Account<'_>) {
                 bytes: account.sent,
                 duration: took,
                 upstream: Some((account.origin.host, account.origin.port)),
+                // The cache has no part in a tunnel.
+                cache: None,
             };
             core.access
                 .append(&snap.access, LogId(file as u16), |out| line.write(out));
@@ -251,7 +254,8 @@ pub(crate) fn finish_account(core: &Core, account: &Account<'_>) {
 }
 
 /// The metrics half of [`finish`]: the request's series, its rejection by a `limit` step,
-/// and its upstream series when it was proxied (`ex.upstream`). Three to eight `Cell` adds.
+/// how a cached step answered it, and its upstream series when it was proxied (`ex.upstream`).
+/// Three to eight `Cell` adds.
 #[inline]
 fn record_metrics(snap: &CoreSnapshot, ex: &Exchange, status: Status, took: Duration) {
     let Some(counters) = &snap.metrics else {
@@ -260,6 +264,9 @@ fn record_metrics(snap: &CoreSnapshot, ex: &Exchange, status: Status, took: Dura
     counters.request(ex.route, status, took);
     if matches!(ex.refused, Some(r) if r.by == RefusedBy::Limit) {
         counters.limited(ex.route);
+    }
+    if let Some(result) = ex.cache {
+        counters.cached(ex.route, result);
     }
     if let (Some(origin), Some(answer)) = (ex.origin, ex.upstream.answer.get()) {
         let took = ex

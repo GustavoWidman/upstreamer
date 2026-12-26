@@ -3,6 +3,9 @@
 
 use super::counters::{BUCKET_LABELS, BUCKETS, CLASSES, Cause, Key, Layout, conn, route, upstream};
 use super::{Control, Hub};
+use crate::cache::Cache;
+use crate::cache::store::Stats;
+use crate::exchange::CacheResult;
 use crate::limit::Limiters;
 use crate::plan::{ListenerKey, ListenerKind};
 use crate::upstream::Upstreams;
@@ -185,6 +188,46 @@ pub(super) const SERIES: &[Family] = &[
         },
     ),
     family(
+        "upstreamer_cache_requests_total",
+        Kind::Counter,
+        "Requests a cached step answered, by site, nearest named step and result.",
+        |s, name, out| {
+            for (labels, v) in s.routes() {
+                let cells = &v[route::CACHE..];
+                if cells.iter().all(|&n| n == 0) {
+                    continue;
+                }
+                for (result, &n) in CacheResult::ALL.iter().zip(cells) {
+                    sample(out, name, "", labels, Some(("result", result.name())), n);
+                }
+            }
+        },
+    ),
+    family(
+        "upstreamer_cache_bytes",
+        Kind::Gauge,
+        "Memory the response cache holds.",
+        |s, name, out| optional(out, name, s.cache.map(|cache| cache.bytes as u64)),
+    ),
+    family(
+        "upstreamer_cache_objects",
+        Kind::Gauge,
+        "Responses stored.",
+        |s, name, out| optional(out, name, s.cache.map(|cache| cache.objects)),
+    ),
+    family(
+        "upstreamer_cache_evictions_total",
+        Kind::Counter,
+        "Stored responses removed to make room.",
+        |s, name, out| optional(out, name, s.cache.map(|cache| cache.evictions)),
+    ),
+    family(
+        "upstreamer_cache_no_room_total",
+        Kind::Counter,
+        "Responses that were not stored because no memory was ready for them.",
+        |s, name, out| optional(out, name, s.cache.map(|cache| cache.no_room)),
+    ),
+    family(
         "upstreamer_connections_open",
         Kind::Gauge,
         "Downstream connections open now.",
@@ -329,6 +372,7 @@ pub(super) struct Inputs<'a> {
     pub layout: &'a Layout,
     pub upstreams: &'a Upstreams,
     pub limits: &'a Limiters,
+    pub cache: Option<&'a Cache>,
     /// The health clock, whole seconds.
     pub now: u32,
 }
@@ -353,6 +397,8 @@ struct Scrape {
     origins: BTreeMap<String, OriginState>,
     /// By escaped route labels.
     limits: BTreeMap<Arc<str>, LimitState>,
+    /// `None` for a plan without a cached step.
+    cache: Option<Stats>,
     conns: Vec<(ListenerKey, [u64; conn::LEN])>,
     control: Control,
     process: Process,
@@ -440,6 +486,7 @@ impl Scrape {
             series,
             origins,
             limits,
+            cache: inputs.cache.map(|cache| cache.store.stats()),
             conns,
             control: inputs.hub.control().clone(),
             process: Process::read(inputs.hub.started),
