@@ -797,13 +797,18 @@ the name or is a part of it, and `%3F` and `%23` end the path or are a part of a
 `/public%2Fadmin` is a page under `/public/` for one origin and a page of its own for another. For
 such a path, `path` and `pathRegex` compare every reading, and what lets nobody through wins:
 
-- a `forwardAuth`, a `limit`, an `error` and a `respond` with an error status run when **any**
-  reading matches,
-- every other step runs only when **all** of them match,
-- under `none` it is the other way around, so `when = { none = [{ path = "/public/*" }] }` on a
-  `forwardAuth` checks `/public%2Fadmin`,
-- a block with one of those refusing steps in it that only some readings match is answered 400, and
-  so is such a step in a `firstOf`.
+- a step whose `when` holds for **all** readings runs, and one whose `when` holds for none does not;
+  what follows is about a step that only **some** match,
+- a `limit`, an `error`, a `respond`, a `redirect` and a `forwardAuth` without `copyHeaders` run:
+  with them the request gets to no origin, or only after a check,
+- any other step that answers is passed over, and so are `headers` and `encode`, which change only
+  the response,
+- everything else is answered 400: `set`, `requestHeaders`, `rewrite`, `stripPrefix`, `tryFiles`,
+  `maxBody` and a `forwardAuth` with `copyHeaders`, since later steps may go by what they write; a
+  block with a step in it that is not passed over; and any step of a `firstOf` that does not answer
+  the request.
+
+So with `/public/*` open and a `forwardAuth` for everything after it, `/public%2Fadmin` is checked.
 
 The origin gets the path as the client sent it, and so does the auth server. Everything else in the
 config has the first reading, with a slash for `%2F` and without what follows `;`, `%3F` or `%23`:
