@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::clients::{H2, H3, h1_tls_get, reserve_udp};
@@ -494,6 +494,90 @@ async fn a_restart_serves_what_was_stored_with_the_origin_down() {
         .parse()
         .unwrap();
     assert!((1..=start.elapsed().as_secs() + 2).contains(&age), "{age}");
+}
+
+/// What is stored outlives the process, and no session does because of it.
+#[test]
+fn a_page_on_disk_is_served_to_its_user_after_a_check_each_time() {
+    let (checks, closed) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let auth = Origin::answering({
+        let (checks, closed) = (checks.clone(), closed.clone());
+        move |request: &Request| {
+            checks.fetch_add(1, Relaxed);
+            let session = request
+                .header("cookie")
+                .and_then(|c| c.strip_prefix("session="));
+            match session.filter(|_| !closed.load(Relaxed)) {
+                Some(user) => {
+                    format!("HTTP/1.1 200 OK\r\nRemote-User: {user}\r\nContent-Length: 0\r\n\r\n")
+                }
+                None => "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_owned(),
+            }
+            .into_bytes()
+        }
+    });
+    let asked = Arc::new(AtomicUsize::new(0));
+    let origin = Origin::answering({
+        let asked = asked.clone();
+        move |request: &Request| {
+            asked.fetch_add(1, Relaxed);
+            let len = request.line().split('/').nth(1).unwrap();
+            let len = len.split(' ').next().unwrap().parse().unwrap();
+            let mut body = payload(len);
+            let user = request.header("remote-user").unwrap();
+            body[..user.len()].copy_from_slice(user.as_bytes());
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nCache-Control: max-age=600\r\nContent-Length: {len}\r\n\r\n"
+            );
+            [head.into_bytes(), body].concat()
+        }
+    });
+    let sites = site(json!([
+        { "forwardAuth": { "to": auth.url(), "copyHeaders": ["Remote-User"] } },
+        { "proxy": { "to": origin.url(), "cache": true } },
+    ]));
+    let dir = tempfile::tempdir().unwrap();
+    let fetch = |proxy: &Proxy, len: usize, user: &str| {
+        let before = checks.load(Relaxed);
+        let request =
+            format!("GET /{len} HTTP/1.1\r\nHost: test\r\nCookie: session={user}\r\n\r\n");
+        let response = proxy.client().roundtrip(&request);
+        assert_eq!(checks.load(Relaxed), before + 1);
+        response
+    };
+    let each = || {
+        [SMALL, LARGE]
+            .into_iter()
+            .flat_map(|len| [(len, "ann"), (len, "bob")])
+    };
+    let served = |proxy: &Proxy| {
+        let before = asked.load(Relaxed);
+        for (len, user) in each() {
+            let response = fetch(proxy, len, user);
+            assert!(is_hit(&response) && response.body.len() == len);
+            assert!(response.body.starts_with(user.as_bytes()));
+        }
+        assert_eq!(asked.load(Relaxed), before);
+    };
+    let proxy = Proxy::start_with(sites.clone(), on_disk(dir.path()));
+    for (len, user) in each() {
+        eventually("it is stored", || is_hit(&fetch(&proxy, len, user)));
+    }
+    served(&proxy);
+    stop(proxy);
+
+    let proxy = Proxy::start_with(sites, on_disk(dir.path()));
+    // A page of its own, which says when the cache is open.
+    eventually("the cache opens", || is_hit(&fetch(&proxy, 100, "ann")));
+    served(&proxy);
+    closed.store(true, Relaxed);
+    for (len, user) in each() {
+        let response = fetch(&proxy, len, user);
+        assert_eq!((response.status, response.body.len()), (403, 0));
+    }
 }
 
 /// The process answers what it has begun before it ends, and what that changes is changed.
