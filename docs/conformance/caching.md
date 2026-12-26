@@ -74,7 +74,10 @@ neither stored for nor used for a request with a Cookie of the client's own. The
 the origin to say `private`; an origin that says nothing has not been asked. A lifetime from the
 origin covers such requests, as the RFC has it: `responses_to_requests_with_a_cookie`; *any
 exchange*; `e2e::ttl_does_not_cover_requests_with_a_cookie`,
-`e2e::a_lifetime_of_the_origins_covers_requests_with_a_cookie`.
+`e2e::a_lifetime_of_the_origins_covers_requests_with_a_cookie`. A response to be validated at each
+use covers them only with an ETag. A 304 to one user's cookie and a date says that this user's page
+has not changed since, not that the stored one is theirs:
+`e2e::a_response_to_be_validated_by_its_date_is_for_one_user`.
 
 ### §4, §4.1 Reuse and Vary
 

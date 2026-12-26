@@ -4,6 +4,7 @@ use crate::msg::Version;
 /// Sun, 06 Nov 1994 08:49:37 GMT.
 const DATE: i64 = 784_111_777;
 const DATE_LINE: &str = "Date: Sun, 06 Nov 1994 08:49:37 GMT";
+const MODIFIED: &str = "Last-Modified: Sun, 06 Nov 1994 07:00:00 GMT";
 
 const GET: Asked = Asked {
     store: true,
@@ -666,6 +667,27 @@ fn responses_to_requests_with_a_cookie() {
         (
             "no-cache",
             &["Cache-Control: no-cache", "ETag: \"a\""],
+            true,
+        ),
+        (
+            "no-cache and a date",
+            &["Cache-Control: no-cache", MODIFIED],
+            false,
+        ),
+        (
+            "no-cache beside a lifetime",
+            &["Cache-Control: no-cache, max-age=5", MODIFIED],
+            false,
+        ),
+        (
+            "max-age=0 and a date",
+            &["Cache-Control: max-age=0", MODIFIED],
+            false,
+        ),
+        ("Expires in the past", &["Expires: 0", MODIFIED], false),
+        (
+            "max-age=0 and a tag",
+            &["Cache-Control: max-age=0", MODIFIED, "ETag: W/\"a\""],
             true,
         ),
     ];
