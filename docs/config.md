@@ -46,7 +46,7 @@ routes = [{ proxy = "http://127.0.0.1:3000" }]
 ```
 
 `upstreamer example --list` names the other examples: HTTPS with certificates upstreamer issues
-itself, load balancing with health checks, a rate-limited API, metrics, the client address
+itself, load balancing with health checks, a response cache, a rate-limited API, metrics, the client address
 behind Cloudflare, and Kubernetes discovery. They live in
 [`examples/`](../examples) and `check` passes on each of them.
 
@@ -174,7 +174,8 @@ One JSON object per line for every request the site answers, and for every WebSo
 upgraded connection once it closes: `ts` (UTC, RFC 3339, milliseconds), `remote_ip`,
 `remote_port`, `host`, `method`, `target` (as the client sent it), `proto`, `user_agent`,
 `referer`, `status`, `bytes`, `duration` (seconds), `upstream` (the `host:port` of the last
-`proxy` step that ran, or `null`). Sites naming one path share one file. Each worker buffers
+`proxy` step that ran, or `null`), `cache` (how a cached step answered, see
+[Response cache](#seeing-what-it-does), or `null`). Sites naming one path share one file. Each worker buffers
 lines and appends them in batches, at the latest a second after the request ends, so a full
 disk drops lines (counted in the journal) and never slows a request. A reload reopens the files,
 which is how log rotation starts a new one.
@@ -470,12 +471,170 @@ maxObject = "16MiB"
 
 | key of `proxy.cache` | default | meaning |
 |---|---|---|
-| `ttl` | none | how long a response is fresh whose origin says nothing about it: a duration for 200, 301 and 302, or a map from status to duration, `{ "200" = "10m", "404" = "5s" }` |
+| `ttl` | none | how long a response is fresh whose origin says nothing about it, for requests without a cookie: a duration for 200, 301 and 302, or a map from status to duration, `{ "200" = "10m", "404" = "5s" }` |
 | `staleWhileRevalidate` | none | how long after that a response is still served while one request asks the origin again |
 | `staleIfError` | none | how long after that a response stands in for an origin that fails |
 | `by` | `[]` | templates whose values the response depends on, beside the request the origin gets |
 | `maxObject` | `cache.maxObject` | the largest response body this step stores |
 | `statusHeader` | `false` | add `Cache-Status` (RFC 9211) to the responses |
+
+A cached step keeps responses in memory, shared by every worker, and answers later requests with
+them. The origin decides what is kept and for how long with `Cache-Control`; the keys above fill in
+what it leaves open. This is [`examples/cached.toml`](../examples/cached.toml), a whole config:
+
+```toml
+# Responses kept in memory. An app that says how long its pages are good for (`Cache-Control`)
+# needs `cache = true` and nothing else; the settings here are for one that does not.
+#
+#   curl -si http://localhost:8080/ | grep -i cache-status
+
+version = 1
+
+listen.http = ["0.0.0.0:8080"]
+
+# Memory for every site together: 256 MiB when this is left out.
+[cache]
+size = "512MiB"
+
+[[sites]]
+name = "app"
+hosts = ["*"]
+
+# `ttl` below does not cover a request with a cookie, whose page may be made for one visitor.
+# These paths are the same for everyone, so the origin is not told of cookies and `ttl` holds.
+[[sites.routes]]
+name = "assets"
+when = { path = ["/assets/*", "/blog/*"] }
+requestHeaders = { Cookie = false }
+
+# A page without `Cache-Control` is fresh for a minute, is served for ten more while one request
+# fetches the next, and stands in for a day for an origin that fails.
+[[sites.routes]]
+name = "pages"
+[sites.routes.proxy]
+to = "http://127.0.0.1:3000"
+[sites.routes.proxy.cache]
+ttl = { "200" = "1m", "404" = "10s" }
+staleWhileRevalidate = "10m"
+staleIfError = "24h"
+statusHeader = true
+```
+
+**`ttl` does not cover a request with a `Cookie`.** Its page may be made for one visitor, and the
+origin has not said otherwise, so the response is not stored, and a response stored because of `ttl`
+does not answer it. If `ttl` is set and a browser sees no hits, a cookie is the likely reason: most
+sites set one for something. Where cookies do not matter, take them out before the cached step, and
+where one of them does, send only that one:
+
+```toml
+[[sites.routes]]          # the same page for everyone
+when.path = "/blog/*"
+requestHeaders = { Cookie = false }
+
+[[sites.routes]]          # a page for each language
+when.path = "/docs/*"
+requestHeaders = { Cookie = "lang={cookie.lang}" }
+```
+
+What the config writes is part of what a request is compared by, so visitors with other languages
+get other copies. `headers` of the `proxy` step do the same. The rest is the origin's word: a
+response with a lifetime of its own is shared by everyone, with a cookie or without, unless it says
+`private` or varies on `Cookie`.
+
+**A page that tells visitors apart by anything else is covered by `ttl`**, for example by their
+address or by a field that a login proxy sets. Leave `ttl` out there, or see [what a stored response
+answers](#what-a-stored-response-answers). Without `ttl`, a response whose origin says nothing about
+it is not stored.
+
+### What is stored
+
+The answer to a `GET`, when its status is 200, 203, 204, 300, 301, 302, 307, 308, 404, 405, 410, 414
+or 501 and it has a lifetime: the first of `X-Accel-Expires` (which is not passed on), `s-maxage`,
+`max-age`, `Expires` and `ttl`. A response with `no-cache`, or one that is stale when it arrives, is
+stored if it has an `ETag` or a `Last-Modified`, and the origin is asked about it at each use. What
+is never stored:
+
+- a response with `Cache-Control: no-store` or `private`, with `Set-Cookie`, or with `Vary: *`;
+- the answer to a request with `Authorization`, unless the origin itself gives it a lifetime and
+  says `public`, `s-maxage` or `must-revalidate`; a stored response without that never answers such
+  a request;
+- the answer to a request with a `Cookie` of the client's, unless the origin itself gives it a
+  lifetime or says `no-cache`;
+- the answer to a request with `Range`, `Cache-Control: no-store`, `If-Match`, `If-Unmodified-Since`
+  or a body, and an upgraded connection;
+- an event stream, a body larger than `maxObject`, and a body that was cut short or that ends where
+  the connection does, since a cut in it cannot be seen;
+- a response whose `Vary` names a field that holds the client's address, such as `X-Forwarded-For`:
+  there would be a copy for each client.
+
+A stored 200 answers `HEAD`, a request with `If-None-Match` or `If-Modified-Since`, and a `Range`.
+**A `Range` that finds nothing stored is forwarded as it came, and its answer stores nothing**, so a
+file that is only ever asked for in ranges is never stored. A client's `Cache-Control: no-cache` or
+`max-age` changes nothing: a client does not decide what the origin is asked.
+
+A successful request with another method than `GET`, `HEAD`, `OPTIONS` and `TRACE`, through any
+`proxy` step of the site, removes what is stored for its URL. There is no other way to remove one
+response; `[cache]` with another `size` starts an empty cache on a reload, and so does a restart.
+
+### What a stored response answers
+
+A request gets a stored response when it agrees with the one that stored it on all of:
+
+- the step: its `to`, `headers`, `tlsSkipVerify`, `clientAddressHeaders` and `cache.by`, by value;
+- the scheme and the `Host` the client used, port included, and the request-target and `Host` as the
+  origin gets them, query included, byte for byte;
+- what `headers` of the step and the `requestHeaders` steps before it write into the request, where
+  it is more than the client's address;
+- the values of `by`;
+- the request fields that the response's `Vary` names. `Accept-Encoding` is first reduced to which
+  of `br`, `zstd` and `gzip` it accepts, so browsers that spell it differently share a copy.
+
+**Nothing else of the request is compared.** An origin that reads a request field and does not name
+it in `Vary` lets one client choose what the others get: with a page that puts `X-Theme` into its
+links, whoever asks first sets the links for all. For each such field, either make the origin name
+it in `Vary`, or take it out of the request with `requestHeaders = { X-Theme = false }`, or make its
+value part of what is compared with `by = ["{header.X-Theme}"]`. The same goes for a cookie that an
+origin reads while it gives the page a lifetime. The client's address is left out of the comparison,
+so an origin whose pages differ by address needs `by = ["{remote_host}"]`, or no cache.
+
+### Waiting, stale responses and failures
+
+Of the requests that want one missing response, one asks the origin and the others wait for the
+response it stores. They wait 5 seconds at most and then ask for themselves, so an origin that
+stalls, or **a client that reads slowly, can hold others up for at most 5 seconds**. A request with
+a cookie, to a page that only `ttl` could cover, waits until the origin has answered the one before
+it and then asks for itself. When a response turns out not to be storable, requests for that URL
+stop waiting for each other for the next two minutes.
+
+Within `staleWhileRevalidate` a stale response is served at once, and one request in the background
+asks the origin whether it still holds. Within `staleIfError` it is served when the origin cannot be
+reached or answers 500, 502, 503 or 504; without a stale response to serve, the failure goes through
+the [error routes](#error-routes) like any other. `stale-while-revalidate` and `stale-if-error` from
+the origin come before the two keys, and `must-revalidate`, `proxy-revalidate` or `no-cache` turn
+both off.
+
+A hit runs the same steps as any request: it takes from a `limit`, `headers` edits it and `encode`
+compresses it for its client. What is stored is the response as the origin sent it. `cache` is not
+allowed inside an error route.
+
+A reload keeps the cache unless `cache.size` changes. When the memory is full, the oldest responses
+go, except those that were used since they were stored. `size` bounds the stored responses with
+their heads; the index of them comes on top.
+
+### Seeing what it does
+
+With `statusHeader`, each response says how it was answered: `upstreamer; hit; ttl=42`, or
+`upstreamer; fwd=uri-miss; stored; ttl=60`, where `fwd` is why the origin was asked (`uri-miss`,
+`vary-miss`, `stale`, `method`, `bypass`). The [access log](#accesslog) has it as `cache`, and the
+[metrics](#metrics) count the same results:
+
+| result | the response came |
+|---|---|
+| `hit` | from the cache, fresh |
+| `stale` | from the cache, stale, by `staleWhileRevalidate` or `staleIfError` |
+| `revalidated` | from the cache, after the origin confirmed it for this request |
+| `miss` | from the origin |
+| `bypass` | from the origin, for a request the cache does not handle |
 
 ## Rate limits
 
@@ -571,6 +730,9 @@ without a `when` is reachable on a non-loopback address.
 | `upstreamer_upstream_healthy` | gauge | `origin` (0 or 1; a count for a discovery source) |
 | `upstreamer_upstream_retries_total` | counter | `origin` |
 | `upstreamer_upstream_early_hints_dropped_total` | counter | `origin` |
+| `upstreamer_cache_requests_total` | counter | `site`, `route`, `result` (`hit`, `miss`, `stale`, `revalidated`, `bypass`) |
+| `upstreamer_cache_bytes`, `upstreamer_cache_objects` | gauge | |
+| `upstreamer_cache_evictions_total`, `upstreamer_cache_no_room_total` | counter | |
 | `upstreamer_ratelimit_rejected_total` | counter | `site`, `route` |
 | `upstreamer_ratelimit_evictions_total` | counter | `site`, `route` |
 | `upstreamer_connections_open`, `upstreamer_connections_total` | gauge, counter | `listener` |
@@ -823,7 +985,7 @@ certificate or a rotated log fails too until the program is replaced by one that
 
 The new process starts fresh, apart from the sockets, the tunnels and the TLS session ticket
 keys (a session of the old process resumes on the new one). What a reload keeps and an upgrade does
-not: rate-limit buckets start full, origins start in rotation with no failures counted and no
+not: rate-limit buckets start full, the response cache starts empty, origins start in rotation with no failures counted and no
 probe results, upstream connections are opened anew, and the metric counters restart from zero
 (`process_start_time_seconds` changes with them, as at a restart). Discovered origins are
 looked up again, before the new process takes over: it waits until every discovery source has
