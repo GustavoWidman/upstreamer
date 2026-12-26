@@ -19,6 +19,7 @@ pub(super) mod thread;
 use super::file::{Closing, Files, SegmentFile};
 use super::segment::{Extent, Segment};
 use super::{FillGuard, MIB, Meta, OnDisk, Phase, Store};
+use rustc_hash::FxHashSet;
 use saved::Token;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -32,6 +33,9 @@ use thread::{Thread, Writer};
 const MAX_HELD: usize = 16 * MIB;
 /// The most that all fills hold in memory, with what is queued to be written.
 const MAX_COPIES: usize = 64 * MIB;
+
+/// How many URIs are noted while a store loads, which may last if another process has the directory.
+const MAX_NOTED: usize = 64 * 1024;
 
 /// How long what is queued is still written once the process stops.
 const FINISH: Duration = Duration::from_secs(1);
@@ -68,8 +72,8 @@ pub(super) struct Disk<M: Meta> {
     jobs: Sender<Job<M>>,
     /// Bytes of the files that unfinished fills are written to, or will be.
     drafts: AtomicUsize,
-    /// The URIs invalidated while the store was loading.
-    pub noted: Mutex<Vec<u64>>,
+    /// The URIs invalidated while the store was loading. None: every one, as they are too many.
+    pub noted: Mutex<Option<FxHashSet<u64>>>,
     /// Told when the thread has done its last job, and closed by its end.
     ended: Mutex<Receiver<()>>,
     /// Set when the process stops: what is queued then is not written after this.
@@ -97,7 +101,7 @@ impl<M: Meta> Disk<M> {
             files: files.clone(),
             jobs,
             drafts: AtomicUsize::new(0),
-            noted: Mutex::default(),
+            noted: Mutex::new(Some(FxHashSet::default())),
             ended: Mutex::new(ended),
             hurry: OnceLock::new(),
         };
@@ -141,6 +145,15 @@ impl<M: Meta> Disk<M> {
     pub fn join(&self, patience: Duration) -> bool {
         let ended = self.ended.lock().unwrap_or_else(|e| e.into_inner());
         ended.recv_timeout(patience) != Err(RecvTimeoutError::Timeout)
+    }
+
+    #[cfg(test)]
+    pub fn noted(&self) -> usize {
+        self.noted
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |uris| uris.len())
     }
 
     #[cfg(test)]
@@ -263,8 +276,11 @@ impl<M: Meta> Store<M> {
         let mut noted = disk.noted.lock().unwrap_or_else(|e| e.into_inner());
         // The store opens with this lock held.
         let loading = self.is(Phase::Loading);
-        if loading {
-            noted.push(uri);
+        if loading && let Some(uris) = &mut *noted {
+            uris.insert(uri);
+            if uris.len() > MAX_NOTED {
+                *noted = None;
+            }
         }
         loading
     }

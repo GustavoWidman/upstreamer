@@ -431,9 +431,10 @@ impl<M: Meta> Store<M> {
     /// Serves from here on, without what was invalidated while it could not.
     fn open(&self) {
         let Some(disk) = &self.disk else { return };
-        let noted = disk.noted.lock().unwrap_or_else(|e| e.into_inner());
-        for &uri in noted.iter() {
-            self.remove_uri(uri);
+        let mut noted = disk.noted.lock().unwrap_or_else(|e| e.into_inner());
+        match noted.take() {
+            Some(uris) => uris.into_iter().for_each(|uri| self.remove_uri(uri)),
+            None => self.take_slots(|slots| self.forget(slots)),
         }
         self.enter(Phase::Loading, Phase::Open);
     }

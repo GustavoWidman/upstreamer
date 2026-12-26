@@ -763,6 +763,34 @@ fn an_invalidation_while_the_store_loads_is_not_lost() {
     assert!(get_url(&local, "/b", b'a').is_some());
 }
 
+/// However long the store waits, and whatever is changed meanwhile.
+#[test]
+fn invalidations_while_the_store_loads_take_a_bounded_room() {
+    for many in [false, true] {
+        let mut store = store();
+        for url in ["/a", "/b"] {
+            assert!(put_url(&store, url, b"a", b"body"));
+        }
+        store.stop(STOP);
+        let lock = std::fs::File::open(store.path().join("lock")).unwrap();
+        lock.lock().unwrap();
+        store.store = open_in(store.path());
+        for uri in 0..200_000 {
+            store.changed(b"/a");
+            if many {
+                store.invalidate(uri);
+            }
+        }
+        let noted = store.disk.as_ref().unwrap().noted();
+        assert!(noted <= if many { 65_536 } else { 1 }, "{noted}");
+        drop(lock);
+        opened(&store);
+        let local = Local::new(store.store.clone());
+        assert!(!has(&local, "/a"));
+        assert_eq!(has(&local, "/b"), !many, "past the room, it is every URL");
+    }
+}
+
 /// A store that never had the directory leaves what is in it alone.
 #[test]
 fn a_store_that_never_opened_writes_and_deletes_nothing() {
