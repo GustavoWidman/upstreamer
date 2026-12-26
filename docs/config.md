@@ -692,7 +692,9 @@ before.
 **What takes memory** is each response's key and head, for which `memory` is the bound, with 220
 bytes of index beside. At a kilobyte for both, the 64 MiB that are the default hold some 60,000
 responses; when they are full, the oldest go, however much room the disk has. Give a cache of many
-small responses more `memory`. The system keeps files in the memory that nothing else needs, so what
+small responses more `memory`. On top of that, each worker keeps up to 8 MiB of the small bodies
+(up to 64 KiB) that it has read, and up to 64 MiB (or an 8th of `size`) of bodies wait in memory for
+the disk. The system keeps files in the memory that nothing else needs, so what
 is asked for often is not read from the disk each time.
 
 A body over 16 MiB (or an 8th of `size`) whose length the origin does not give is not stored. Nor is
