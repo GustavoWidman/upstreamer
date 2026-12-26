@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 /// The region and what is free of it.
@@ -193,7 +193,7 @@ pub(super) struct Segment {
     place: Place,
     len: usize,
     /// The URI hash of the only object, in a segment made for one.
-    pub sole: Option<u64>,
+    pub sole: OnceLock<u64>,
     /// Bodies over [`super::SMALL_BODY`] being read.
     pub readers: AtomicU32,
     /// Set before the index is searched for what to evict, and read under a shard's lock before
@@ -214,7 +214,7 @@ impl Segment {
         Arc::new(Segment {
             place,
             len,
-            sole,
+            sole: sole.map_or_else(OnceLock::new, OnceLock::from),
             readers: AtomicU32::new(0),
             retired: AtomicBool::new(false),
             failed: AtomicBool::new(false),
@@ -555,9 +555,9 @@ mod tests {
         let b = put(&segments, &[2; SEGMENT / 4]).unwrap();
         let alone = put(&segments, &[3; SEGMENT / 4 + 1]).unwrap();
         assert!(b.is_in(&a.segment));
-        assert_eq!(a.segment.sole, None);
+        assert_eq!(a.segment.sole.get(), None);
         assert!(!alone.is_in(&a.segment));
-        assert_eq!(alone.segment.sole, Some(7));
+        assert_eq!(alone.segment.sole.get(), Some(&7));
         assert_eq!(alone.segment.len(), 2 * GRAIN, "no more than it needs");
         assert_eq!(a.bytes(), [1; SEGMENT / 4]);
         assert_eq!(b.bytes(), [2; SEGMENT / 4]);

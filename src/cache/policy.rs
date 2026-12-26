@@ -6,6 +6,10 @@
 //! Where the RFC leaves a choice, the answer that reuses less is taken: a response whose
 //! freshness is malformed or contradicts itself is stale, and a directive that restricts
 //! counts even when it is written badly, while one that permits counts only when written well.
+//!
+//! A cache on disk outlives the program that filled it. A change that makes these rules stricter,
+//! about what is stored or whom it answers, needs another `FORMAT` in `store::disk::saved`, or
+//! what an earlier version stored is served against it.
 
 use super::store::Meta;
 use crate::encode::Encoding;

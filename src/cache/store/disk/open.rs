@@ -1,21 +1,30 @@
 //! The directory of a store: opening it, and leaving it.
 
 use super::super::file;
-use super::thread::Thread;
+use super::super::index::{MAX_VARIANTS, Slot, Used};
+use super::saved::{self, Entry, Saved};
+use super::thread::{Sealed, Thread, Writer};
 use super::*;
 use crate::log::info;
+use std::collections::{HashMap, HashSet};
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
+const INDEX: &str = "index";
+/// An index that is being written.
+const NEW_INDEX: &str = "index.new";
 /// How often a directory that is another's is asked for.
 const RETRY: Duration = Duration::from_millis(100);
 /// How long a store waits before it says so, and before it tries again what failed.
 const SILENCE: Duration = Duration::from_secs(5);
 const REST: Duration = Duration::from_secs(60);
 
+/// How long the loading waits for memory for one record.
+const ROOM: Duration = Duration::from_secs(1);
+
 impl<M: Meta> Thread<M> {
-    /// Makes the directory this store's own and opens the store. False when the store has ended
-    /// before.
+    /// Makes the directory this store's own, loads what the store before left there and opens
+    /// this one. False when it has ended before.
     pub(super) fn load(&mut self) -> bool {
         // Past the size a file of this process may have, a write fails instead of ending it.
         // SAFETY: ignores a signal that nothing in this program handles.
@@ -23,20 +32,92 @@ impl<M: Meta> Thread<M> {
         if !self.take_directory() {
             return false;
         }
-        loop {
-            match self.sweep() {
-                Ok(()) => break,
-                Err(e) => self.files.report("cannot be emptied", &e),
-            }
-            if !self.rest(REST) {
-                return false;
-            }
-        }
+        let start = Instant::now();
+        let Some(index) = self.insist("the index cannot be taken", Self::take_index) else {
+            return false;
+        };
         let Some(store) = self.store.upgrade() else {
             return false;
         };
+        let loaded = index.and_then(|saved| self.restore(&store, saved));
+        if loaded.is_err() {
+            store.take_slots(|slots| store.forget(slots));
+            self.sealed.clear();
+        }
+        let swept = self.insist("cannot be emptied", Self::sweep);
+        if swept.is_none() {
+            return false;
+        }
         store.open();
+        let (dir, stats) = (self.files.dir.display(), store.stats());
+        match loaded {
+            Ok(()) => info!(
+                "response cache in {dir}: {} objects, {} MiB, loaded in {} ms",
+                stats.objects,
+                stats.bytes >> 20,
+                start.elapsed().as_millis()
+            ),
+            Err(why) => info!("response cache in {dir}: empty, {why}"),
+        }
         true
+    }
+
+    /// Tries something in the directory until it is done. None when the store has ended before.
+    fn insist<T>(&mut self, what: &str, step: impl Fn(&Self) -> io::Result<T>) -> Option<T> {
+        loop {
+            match step(self) {
+                Ok(done) => return Some(done),
+                Err(e) => self.files.report(what, &e),
+            }
+            if !self.rest(REST) {
+                return None;
+            }
+        }
+    }
+
+    /// Opens the index and deletes it, for good, before anything is done with what it says: it
+    /// knows nothing of what is invalidated from here on. The inner error says why there is none
+    /// to go by.
+    fn take_index(&self) -> io::Result<io::Result<Saved<File>>> {
+        let path = self.files.dir.join(INDEX);
+        let file = match File::open(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Err(io::Error::other("there is no index")));
+            }
+            file => file?,
+        };
+        std::fs::remove_file(path)?;
+        self.sync_directory()?;
+        Ok(Saved::open(file, None))
+    }
+
+    /// Opens the files that the index names, and stores its objects.
+    fn restore(&mut self, store: &Store<M>, mut saved: Saved<File>) -> io::Result<()> {
+        let mut segments = Vec::new();
+        for &(id, len) in &saved.segments {
+            // One that is not there or not whole costs the objects in it.
+            let file = SegmentFile::open(&self.files, id, len);
+            let segment = file.ok().map(|file| Segment::of_file(file, None));
+            self.sealed.extend(segment.clone().map(|segment| Sealed {
+                segment,
+                synced: true,
+            }));
+            segments.push(segment);
+        }
+        while let Some((entry, record)) = saved.next::<M>()? {
+            let body = match entry.body {
+                None => None,
+                Some((segment, start, len)) => match &segments[segment] {
+                    Some(segment) => Some(Extent::of_file(segment.clone(), start, len)),
+                    None => continue,
+                },
+            };
+            store.restore(&entry, &record, body);
+        }
+        for shard in &store.shards {
+            shard.lock().renumber();
+        }
+        Ok(())
     }
 
     /// Waits until no other process, nor a store before this one, has the directory.
@@ -91,25 +172,112 @@ impl<M: Meta> Thread<M> {
                 .recv_timeout(until.saturating_duration_since(Instant::now()))
             {
                 Err(RecvTimeoutError::Timeout) => return true,
-                Err(RecvTimeoutError::Disconnected) | Ok(Job::Discard) => return false,
+                Err(RecvTimeoutError::Disconnected) => return false,
+                Ok(Job::Discard | Job::Save(_)) => return false,
                 Ok(job) => drop(job),
             }
         }
     }
 
-    /// Deletes every segment that a store left here.
+    /// Deletes what other stores left here.
     fn sweep(&self) -> io::Result<()> {
+        let ids = self
+            .sealed
+            .iter()
+            .filter_map(|s| Some(s.segment.file()?.id));
+        let ids: HashSet<u64> = ids.collect();
         for entry in std::fs::read_dir(&self.files.dir)? {
             let name = entry?.file_name();
-            if file::id_of(name.as_ref()).is_some() {
-                match std::fs::remove_file(self.files.dir.join(name)) {
-                    // The store before this one closes its last files meanwhile.
-                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-                    _ => {}
-                }
+            let left = match file::id_of(name.as_ref()) {
+                Some(id) => !ids.contains(&id),
+                None => name == NEW_INDEX,
+            };
+            if !left {
+                continue;
+            }
+            match std::fs::remove_file(self.files.dir.join(name)) {
+                // The store before this one closes its last files meanwhile.
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
             }
         }
         Ok(())
+    }
+
+    /// Makes what was created, renamed and deleted in the directory last.
+    fn sync_directory(&self) -> io::Result<()> {
+        File::open(&self.files.dir)?.sync_all()
+    }
+
+    /// Ends the store and leaves what it holds to the next one. Until `until`, files are synced
+    /// for that: what may not be on the disk is not in the index.
+    pub fn save(&mut self, store: &Arc<Store<M>>, until: Instant) {
+        store.enter(Phase::Open, Phase::Closed);
+        self.moving = None;
+        self.sealed.extend(self.open.take().map(Writer::seal));
+        for sealed in self.sealed.iter_mut().filter(|s| !s.synced) {
+            if Instant::now() >= until {
+                break;
+            }
+            sealed.sync();
+        }
+        let good = self.sealed.iter().filter(|s| s.synced);
+        let good = good.filter(|s| !s.segment.has_failed());
+        let segments: Vec<_> = good.map(|s| s.segment.clone()).collect();
+        let mut slots = Vec::new();
+        store.take_slots(|shard| slots.extend(shard));
+        match self.write_index(&segments, &slots) {
+            Ok(()) => self.files.kept.store(true, Relaxed),
+            Err(e) => {
+                self.files.report("the index cannot be written", &e);
+                self.logged = None;
+                self.log();
+            }
+        }
+        store.forget(slots);
+        self.lock = None;
+        let _ = self.ended.send(());
+    }
+
+    fn write_index(&self, segments: &[Arc<Segment>], slots: &[Slot<M>]) -> io::Result<()> {
+        let places = segments.iter().zip(0usize..);
+        let places: HashMap<_, _> = places.map(|(s, place)| (Arc::as_ptr(s), place)).collect();
+        let mut objects = Vec::new();
+        for slot in slots {
+            let body = match slot.body.len() {
+                0 => None,
+                len => match places.get(&Arc::as_ptr(&slot.body.segment)) {
+                    Some(&place) => Some((place, slot.body.start(), len)),
+                    None => continue,
+                },
+            };
+            objects.push((body, slot));
+        }
+        // The oldest are the first to make way when there is less memory for them.
+        objects.sort_unstable_by_key(|(body, _)| *body);
+        let objects = objects.into_iter().map(|(body, slot)| {
+            let entry = Entry {
+                body,
+                version: slot.version,
+                url: slot.used.url(),
+                key: slot.key_len as usize,
+                meta: slot.meta,
+            };
+            (entry, slot.record.bytes())
+        });
+        let names = segments
+            .iter()
+            .filter_map(|s| Some((s.file()?.id, s.len())));
+        let names: Vec<_> = names.collect();
+
+        let new = self.files.dir.join(NEW_INDEX);
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true).mode(0o600);
+        let file = options.open(&new)?;
+        saved::write(&file, None, &names, objects)?;
+        file.sync_all()?;
+        std::fs::rename(new, self.files.dir.join(INDEX))?;
+        self.sync_directory()
     }
 
     /// Ends the store and deletes its files.
@@ -128,6 +296,43 @@ impl<M: Meta> Thread<M> {
 }
 
 impl<M: Meta> Store<M> {
+    /// Stores an object of the index that is being loaded. Without memory for its record it is
+    /// left out.
+    fn restore(&self, entry: &Entry<M>, record: &[u8], body: Option<Extent>) {
+        let uri = self.hash(&record[entry.url..entry.key]);
+        let until = Instant::now() + ROOM;
+        let whole = loop {
+            if let Some(whole) = self.write(uri, record.len(), [record].into_iter()) {
+                break whole;
+            }
+            if record.len() > self.segments.pool.largest() || Instant::now() >= until {
+                return;
+            }
+            // The store's other thread evicts the oldest for it.
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let (record, empty) = whole.split_at(record.len());
+        if let Some(body) = &body
+            && body.len() == body.segment.len()
+        {
+            let _ = body.segment.sole.set(uri);
+        }
+        let slot = Slot {
+            version: entry.version,
+            record,
+            key_len: entry.key as u32,
+            used: Used::new(entry.url),
+            body: body.unwrap_or(empty),
+            meta: entry.meta,
+        };
+        let mut index = self.shard(uri).lock();
+        let slots = index.slots.entry(uri).or_default();
+        if !slot.record.segment.is_retired() && slots.len() < MAX_VARIANTS {
+            slots.push(slot);
+            self.objects.fetch_add(1, Relaxed);
+        }
+    }
+
     /// Serves from here on, without what was invalidated while it could not.
     fn open(&self) {
         let Some(disk) = &self.disk else { return };

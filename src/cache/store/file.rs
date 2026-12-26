@@ -30,6 +30,8 @@ pub(super) struct Files {
     trouble: Mutex<Option<String>>,
     /// Some segment failed since the disk thread last looked.
     failed: AtomicBool,
+    /// The files stay in the directory when they are closed, for the next store.
+    pub kept: AtomicBool,
     closing: Sender<Closing>,
     /// The disk thread, once it runs.
     pub thread: OnceLock<Thread>,
@@ -54,6 +56,7 @@ impl Files {
             errors: AtomicU64::new(0),
             trouble: Mutex::default(),
             failed: AtomicBool::new(false),
+            kept: AtomicBool::new(false),
             closing,
             thread: OnceLock::new(),
         }
@@ -108,7 +111,7 @@ impl Files {
 
     /// Closes a file that nobody reads any more. Only the disk thread calls it.
     pub fn close(&self, closing: Closing) {
-        if closing.linked {
+        if closing.linked && !self.kept.load(Relaxed) {
             let _ = std::fs::remove_file(self.path_of(closing.id));
         }
         drop(closing.file);

@@ -4,12 +4,14 @@
 //! - `thread`: takes the jobs one after the other: writes bodies, publishes, syncs, closes files.
 //! - `evict`: makes room, a file at a time.
 //! - `open`: the directory: whose it is, and what is done at the start and the end.
+//! - `saved`: the file that a store leaves there for the next one.
 //!
 //! One thread does all of it, so that room is handed out in one place: no two writers share a
 //! file, and nothing is evicted that is still being written. A core never waits for it.
 
 mod evict;
 mod open;
+pub(in crate::cache) mod saved;
 pub(super) mod thread;
 
 use super::file::{Closing, Files, SegmentFile};
@@ -19,7 +21,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use thread::{Thread, Writer};
 
@@ -28,6 +30,11 @@ use thread::{Thread, Writer};
 const MAX_HELD: usize = 16 * MIB;
 /// The most that all fills hold in memory, with what is queued to be written.
 const MAX_COPIES: usize = 64 * MIB;
+
+/// How long what is queued is still written once the process stops.
+const FINISH: Duration = Duration::from_secs(1);
+/// What a stop keeps for the index, of the time it has.
+const WRITE_INDEX: Duration = Duration::from_millis(500);
 
 /// What a request compares a stored response with.
 pub(super) type Matches<M> = Box<dyn Fn(&[u8], &M) -> bool + Send>;
@@ -39,8 +46,10 @@ type Work<M> = Box<dyn FnOnce(&mut Thread<M>, &Arc<Store<M>>) + Send>;
 pub(super) enum Job<M: Meta> {
     Write(Chunk<M>),
     Publish(FillGuard<M>, Matches<M>),
-    /// The last job.
+    /// The last job: deletes everything.
     Discard,
+    /// The last job: leaves everything to the next store, and syncs until then.
+    Save(Instant),
     #[cfg(test)]
     Do(Work<M>),
 }
@@ -53,8 +62,10 @@ pub(super) struct Disk<M: Meta> {
     drafts: AtomicUsize,
     /// The URIs invalidated while the store was loading.
     pub noted: Mutex<Vec<u64>>,
-    /// Closed by the thread's end.
+    /// Told when the thread has done its last job, and closed by its end.
     ended: Mutex<Receiver<()>>,
+    /// Set when the process stops: what is queued then is not written after this.
+    hurry: OnceLock<Instant>,
 }
 
 /// What the thread is started with.
@@ -78,6 +89,7 @@ impl<M: Meta> Disk<M> {
             drafts: AtomicUsize::new(0),
             noted: Mutex::default(),
             ended: Mutex::new(ended),
+            hurry: OnceLock::new(),
         };
         let ends = Ends {
             files,
@@ -104,10 +116,10 @@ impl<M: Meta> Disk<M> {
         self.files.wake();
     }
 
-    /// Waits for the end of the thread. False when it has not come by then.
+    /// Waits for the last job of the thread, or for its end. False when neither has come by then.
     pub fn join(&self, patience: Duration) -> bool {
         let ended = self.ended.lock().unwrap_or_else(|e| e.into_inner());
-        ended.recv_timeout(patience) == Err(RecvTimeoutError::Disconnected)
+        ended.recv_timeout(patience) != Err(RecvTimeoutError::Timeout)
     }
 
     #[cfg(test)]
@@ -234,6 +246,19 @@ impl<M: Meta> Store<M> {
             noted.push(uri);
         }
         loading
+    }
+
+    /// Has a store on disk leave what it holds to the next process, and waits for it, at most
+    /// for `patience`. No core serves any more.
+    pub fn stop(&self, patience: Duration) {
+        let Some(disk) = &self.disk else { return };
+        let now = Instant::now();
+        let _ = disk.hurry.set(now + FINISH);
+        disk.ask(Job::Save(now + patience.saturating_sub(WRITE_INDEX)));
+        if !disk.join(patience) {
+            let dir = disk.files.dir.display();
+            crate::log::warning!("response cache in {dir}: not saved in time");
+        }
     }
 
     /// Changes how much a store on disk may take there. It evicts what is too much.

@@ -22,8 +22,8 @@ pub(in crate::cache::store) struct Thread<M: Meta> {
     pub(super) files: Arc<Files>,
     pub(super) jobs: Receiver<Job<M>>,
     closing: Receiver<Closing>,
-    /// Closed when this drops.
-    _ended: Sender<()>,
+    /// Told of the last job. Closed when this drops.
+    pub(super) ended: Sender<()>,
     /// The lock of the directory, while it is this store's.
     pub(super) lock: Option<File>,
     /// The file that bodies are added to.
@@ -37,7 +37,7 @@ pub(in crate::cache::store) struct Thread<M: Meta> {
     capped: Option<(Instant, usize)>,
     /// Nor after an eviction, or no file can be made: until then nothing is stored.
     barred: Option<Instant>,
-    logged: Option<Instant>,
+    pub(super) logged: Option<Instant>,
 }
 
 /// A file that nothing is added to.
@@ -92,14 +92,14 @@ impl Writer {
     }
 
     /// Writes everything out. An error is the end of the segment.
-    fn sync(&mut self) {
+    pub fn sync(&mut self) {
         match self.file().sync() {
             Ok(()) => self.synced = self.written,
             Err(e) => self.segment.fail(&e),
         }
     }
 
-    fn seal(self) -> Sealed {
+    pub fn seal(self) -> Sealed {
         Sealed {
             synced: self.synced == self.written,
             segment: self.segment,
@@ -114,7 +114,7 @@ impl<M: Meta> Thread<M> {
             files: ends.files,
             jobs: ends.jobs,
             closing: ends.closing,
-            _ended: ends.ended,
+            ended: ends.ended,
             lock: None,
             open: None,
             sealed: VecDeque::new(),
@@ -156,6 +156,10 @@ impl<M: Meta> Thread<M> {
                 self.discard(&store);
                 return false;
             }
+            Some(Job::Save(until)) => {
+                self.save(&store, until);
+                return false;
+            }
             Some(job) => self.work(&store, job),
             None => {}
         }
@@ -179,11 +183,15 @@ impl<M: Meta> Thread<M> {
         }
     }
 
-    pub(super) fn work(&mut self, store: &Arc<Store<M>>, job: Job<M>) {
+    fn work(&mut self, store: &Arc<Store<M>>, job: Job<M>) {
+        let hurry = store.disk.as_ref().and_then(|disk| disk.hurry.get());
+        if hurry.is_some_and(|until| Instant::now() >= *until) {
+            return;
+        }
         match job {
             Job::Write(chunk) => self.stream(store, &chunk.stream, &chunk.bytes),
             Job::Publish(guard, matches) => self.publish(store, guard, &matches),
-            Job::Discard => {}
+            Job::Discard | Job::Save(_) => {}
             #[cfg(test)]
             Job::Do(work) => work(self, store),
         }

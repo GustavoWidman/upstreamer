@@ -55,7 +55,7 @@ impl<M: Meta> Store<M> {
     /// Whether a segment made for one object stays for another round, because the object was
     /// used. Moving it would take as much memory again.
     pub(super) fn spare(&self, segment: &Arc<Segment>) -> bool {
-        let Some(uri) = segment.sole else {
+        let Some(&uri) = segment.sole.get() else {
             return false;
         };
         let shard = self.shard(uri);
