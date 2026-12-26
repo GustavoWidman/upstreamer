@@ -1083,6 +1083,27 @@ fn a_slow_reader_of_a_process_that_handed_over_gets_its_response_whole() {
     assert_eq!(reading.bytes(), pattern(1, 300_000));
 }
 
+/// The old process gives its cache up even if its disk hangs.
+#[test]
+fn a_store_that_hands_over_is_not_asked_any_more() {
+    let store = store();
+    let local = Local::new(store.clone());
+    assert!(put_url(&store, "/a", b"a", b"body"));
+    assert!(has(&local, "/a"));
+    let go = hold(&store);
+    // What is queued by then is for the successor.
+    let mut guard = lead(&store, store.hash(b"/b"));
+    assert!(guard.head(b"a", 7, Some(4)) && guard.push(b"body") && guard.publish(every));
+    let token = Token::new();
+    store.hand_over(token);
+    assert!(!has(&local, "/a"));
+    assert_eq!(role(&store, 1), "alone");
+    drop(go);
+    let (next, local) = succeed(store.path(), Some(token));
+    assert!(has(&local, "/a"));
+    assert_eq!(next.stats().objects, 2);
+}
+
 #[test]
 fn a_store_that_has_handed_over_stores_nothing_more() {
     let store = store();
