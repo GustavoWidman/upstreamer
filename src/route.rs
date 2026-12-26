@@ -1663,6 +1663,7 @@ mod tests {
                 { "when": { "value": "{vars.zone}", "in": ["admin"] }, "forwardAuth": auth },
                 page,
             ]),
+            json!([{ "when": { "pathRegex": "(?i)^/admin(/.*)?$" }, "forwardAuth": auth }, page]),
         ];
         let closed = vec![
             json!([open, wait(), page]),
