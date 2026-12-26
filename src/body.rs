@@ -14,6 +14,7 @@
 use crate::encode::EncodedBody;
 use crate::files::FileBody;
 use crate::net::buf::{LARGE, Lender};
+use crate::proto::h1::codec::Chunked;
 use crate::proto::h1::server::H1Body;
 use crate::proxy::UpstreamBody;
 use crate::runtime::Core;
@@ -161,6 +162,104 @@ impl RequestBody<'_> {
             RequestBody::H1(body) => body.next_chunk().await,
             RequestBody::H2(body) => body.next_chunk().await,
             RequestBody::H3(body) => body.next_chunk().await,
+        }
+    }
+}
+
+/// What a request body may still carry under a `maxBody` limit. The one place that counts:
+/// whoever forwards the body shows each piece here before sending it on.
+///
+/// Only a body of undeclared length is counted. A declared length is compared with the limit
+/// before an origin is picked ([`Allowance::admits`]), and the protocol layer holds the body
+/// to it.
+pub(crate) struct Allowance {
+    /// `None`: nothing is counted.
+    left: Option<u64>,
+    /// Where the raw bytes of an HTTP/1.1 chunked body stand in its chunk syntax.
+    chunks: Chunked,
+}
+
+/// The body carries more than its limit.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TooLarge;
+
+impl Allowance {
+    /// Whether `body` may be forwarded under `limit` as far as its declared length says.
+    pub fn admits(limit: Option<u64>, body: &RequestBody<'_>) -> bool {
+        limit.is_none_or(|limit| body.len().is_none_or(|len| len <= limit))
+    }
+
+    pub fn new(limit: Option<u64>, body: &RequestBody<'_>) -> Allowance {
+        Allowance {
+            left: limit.filter(|_| body.len().is_none()),
+            chunks: Chunked::default(),
+        }
+    }
+
+    /// Counts a piece of body data.
+    #[inline]
+    pub fn data(&mut self, piece: &[u8]) -> Result<(), TooLarge> {
+        match self.left {
+            None => Ok(()),
+            Some(_) => self.spend(piece.len() as u64),
+        }
+    }
+
+    /// Counts the data in a piece of an HTTP/1.1 body as it is on the wire: chunk sizes,
+    /// extensions and trailers are free.
+    #[inline]
+    pub fn raw(&mut self, piece: &[u8]) -> Result<(), TooLarge> {
+        match self.left {
+            None => Ok(()),
+            Some(_) => {
+                // The body's own tracker took these bytes, so they are valid chunk syntax.
+                let data = self.chunks.measure(piece).map_err(|_| TooLarge)?;
+                self.spend(data)
+            }
+        }
+    }
+
+    fn spend(&mut self, n: u64) -> Result<(), TooLarge> {
+        if let Some(left) = &mut self.left {
+            *left = left.checked_sub(n).ok_or(TooLarge)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn allowance(left: Option<u64>) -> Allowance {
+        Allowance {
+            left,
+            chunks: Chunked::default(),
+        }
+    }
+
+    #[test]
+    fn an_allowance_ends_at_the_first_byte_past_the_limit() {
+        let mut four = allowance(Some(4));
+        assert_eq!(four.data(b"abc"), Ok(()));
+        assert_eq!(four.data(b"d"), Ok(()));
+        assert_eq!(four.data(b""), Ok(()));
+        assert_eq!(four.data(b"e"), Err(TooLarge));
+        assert_eq!(allowance(None).data(&[0; 100]), Ok(()));
+    }
+
+    #[test]
+    fn chunk_syntax_and_trailers_cost_nothing_wherever_a_read_cuts_them() {
+        let wire = b"2;name=value\r\nab\r\n0002\r\ncd\r\n0\r\nX-Sum: 1\r\n\r\n";
+        for cut in 0..=wire.len() {
+            let mut exact = allowance(Some(4));
+            assert_eq!(exact.raw(&wire[..cut]), Ok(()), "cut at {cut}");
+            assert_eq!(exact.raw(&wire[cut..]), Ok(()), "cut at {cut}");
+            let mut short = allowance(Some(3));
+            let both = short
+                .raw(&wire[..cut])
+                .and_then(|()| short.raw(&wire[cut..]));
+            assert_eq!(both, Err(TooLarge), "cut at {cut}");
         }
     }
 }

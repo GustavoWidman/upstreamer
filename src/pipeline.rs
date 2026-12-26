@@ -54,7 +54,7 @@ impl Response {
 /// 2. `route::run` with the core's regex caches and catalog borrowed (sync; the borrows end
 ///    before the first await).
 /// 3. `answer`: proxy (await), files (sync, from the catalog), respond, redirect.
-/// 4. An error status (from the outcome or the handler: 404 file, 502/504 upstream) goes
+/// 4. An error status (from the outcome or the handler: 404 file, 413/502/504 proxy) goes
 ///    through `route::run_error` and `answer` once more; an error there answers bare.
 /// 5. [`finalize`].
 ///
@@ -143,10 +143,12 @@ async fn answer(
             let forwarded = proxy::forward(core, snap, plan, ex, body, interim, resp).await;
             if let Some(log) = log {
                 let answer = match &forwarded {
-                    Ok(()) => Ok(resp.head.status),
-                    Err(e) => Err(e.cause()),
+                    Ok(()) => Some(Ok(resp.head.status)),
+                    Err(e) => e.cause().map(Err),
                 };
-                log.upstream_answered(ex, answer);
+                if let Some(answer) = answer {
+                    log.upstream_answered(ex, answer);
+                }
             }
             return forwarded.map_err(|e| {
                 debug!("core {}: upstream of {:?}: {e:?}", core.index, ex.site);
