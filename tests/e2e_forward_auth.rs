@@ -388,7 +388,7 @@ fn an_answer_with_an_endless_body_is_a_pass_whose_connection_closes() {
     let endless = Origin::start(|stream, _| {
         let mut conn = Client::over(stream);
         while conn.request().is_some() {
-            let _ = conn.send(b"HTTP/1.1 200 OK\r\nContent-Length: 90000000\r\n\r\n");
+            let _ = conn.send(b"HTTP/1.1 200 OK\r\nContent-Length: 900000000000\r\n\r\n");
             while conn.send(&[b'x'; 10_000]).is_ok() {}
         }
     });
@@ -440,7 +440,12 @@ async fn the_auth_request_describes_the_clients() {
         ALICE,
         "Authorization: Basic YTpi",
         "Accept-Language: pt",
+        "Expect: 100-continue",
         "Range: bytes=0-1",
+        "If-Range: \"a\"",
+        "If-Match: \"a\"",
+        "If-Unmodified-Since: Sun, 06 Nov 1994 08:49:37 GMT",
+        "Trailer: X-A",
         "If-None-Match: \"a\"",
         "If-Modified-Since: Sun, 06 Nov 1994 08:49:37 GMT",
         "Content-Type: text/x",
@@ -497,9 +502,10 @@ async fn the_auth_request_describes_the_clients() {
         let lower = head.to_ascii_lowercase();
         for gone in [
             "accept-language",
+            "expect",
             "range:",
-            "if-none-match",
-            "if-modified-since",
+            "\nif-",
+            "trailer",
             "content-",
             "x-forwarded-port",
             "x-forwarded_uri",
@@ -1089,6 +1095,16 @@ fn a_step_replaces_only_the_fields_it_writes() {
     assert!(reply.header("surrogate-control").is_none());
     // The second auth server is told who the first one says it is.
     assert_eq!(values(&second.last().head, "remote-user"), ["a"]);
+
+    // A credential that no step replaced is still the client's own.
+    let lines = "X-Deny: 403 Forbidden\nAuthorization: Basic client";
+    let alone = Proxy::start(json!([{
+        "name": "a", "hosts": ["*"],
+        "routes": [step(&second, json!(["X-Role"]), "errors"), { "proxy": origin.url() }],
+        "errors": [{ "routes": [{ "proxy": origin.url() }] }],
+    }]));
+    let head = get(&alone, "/", lines).text();
+    assert_eq!(values(&head, "authorization"), ["Basic client"]);
 
     // What the first step wrote is gone once the second refuses.
     for status in ["403 Forbidden", "500 Oops"] {
