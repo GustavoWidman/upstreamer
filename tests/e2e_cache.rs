@@ -2203,19 +2203,30 @@ fn a_tunnel_through_a_cached_step_is_none_of_the_caches() {
 // ---- Reload and stop ----
 
 /// The threads of a process.
+#[cfg(not(target_os = "macos"))]
 fn threads(pid: u32) -> usize {
-    if let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) {
-        return tasks.count();
-    }
-    let pid = pid.to_string();
-    let listed = std::process::Command::new("ps")
-        .args(["-M", "-p", &pid])
-        .output();
-    String::from_utf8(listed.expect("ps").stdout)
-        .unwrap()
-        .lines()
-        .count()
-        - 1
+    let tasks = std::fs::read_dir(format!("/proc/{pid}/task"));
+    tasks.expect("the process runs").count()
+}
+
+/// The threads of a process.
+#[cfg(target_os = "macos")]
+fn threads(pid: u32) -> usize {
+    // SAFETY: a zeroed proc_taskinfo is a valid value of the plain C struct.
+    let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as libc::c_int;
+    // SAFETY: proc_pidinfo writes at most `size` bytes into `info`.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid as libc::c_int,
+            libc::PROC_PIDTASKINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    assert_eq!(written, size, "the process runs");
+    info.pti_threadnum as usize
 }
 
 #[test]
