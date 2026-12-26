@@ -8,7 +8,7 @@ use crate::msg::{HeaderName, Known};
 use crate::plan::template::{Placeholder, Scope};
 use crate::plan::{
     Action, Block, CLIENT_FIELDS, CachePlan, CachedProxy, HeaderOp, ProxyPlan, StoreSpec, Template,
-    Terminal,
+    Terminal, client_field,
 };
 use std::sync::Arc;
 
@@ -113,8 +113,7 @@ impl Compiler<'_> {
         for (i, source) in by.iter().enumerate() {
             templates.push(self.template(source, &at.at("by").at(i), scope)?);
         }
-        let (keyed, mut written) = varying(&proxy);
-        written.extend(self.site.written.iter().cloned());
+        let (keyed, written) = varying(&proxy, &self.site.written);
         let cookies = proxy.headers.iter().all(|op| op.name.tag != Known::Cookie);
         let cache = CachePlan {
             step: identity(
@@ -218,50 +217,59 @@ fn identity(
     out
 }
 
-/// What a header op's value tells the origin: whether it is part of a key, and whether the
-/// client's address is in it. A value that is nothing else is not in the key, which would keep
-/// a copy for each client.
-pub(super) fn tells(value: Option<&Template>) -> (bool, bool) {
-    let Some(value) = value else {
-        return (false, false);
-    };
-    let address = |ph: &Placeholder| {
-        matches!(
-            ph,
-            Placeholder::RemoteHost
-                | Placeholder::RemoteNet
-                | Placeholder::PeerHost
-                | Placeholder::RemotePort
-                | Placeholder::ForwardedFor
-        )
-    };
-    let addressed = value.placeholders().any(address);
-    (!addressed || !value.placeholders().all(address), addressed)
+/// Whether the placeholder is the client's address, or its connection's.
+fn is_address(ph: &Placeholder) -> bool {
+    matches!(
+        ph,
+        Placeholder::RemoteHost
+            | Placeholder::RemoteNet
+            | Placeholder::PeerHost
+            | Placeholder::RemotePort
+            | Placeholder::ForwardedFor
+    )
+}
+
+/// Whether the value is the client's address and constant text, with no other placeholder.
+pub(super) fn only_address(value: &Template) -> bool {
+    value.placeholders().next().is_some() && value.placeholders().all(is_address)
+}
+
+/// Whether the value may have the client's address in it: from a placeholder, from a field that
+/// names the client by convention, or from one of `written`.
+fn addressed(value: &Template, written: &[HeaderName]) -> bool {
+    value.placeholders().any(|ph| match ph {
+        Placeholder::Header(name) => {
+            name.tag == Known::XForwardedFor
+                || client_field(&name.name).is_some()
+                || written.contains(name)
+        }
+        ph => is_address(ph),
+    })
 }
 
 impl super::Site {
     /// Notes what the `requestHeaders` of a step do to the requests of cached steps after it.
     pub(super) fn request_ops(&mut self, ops: &[HeaderOp]) {
-        self.told |= ops.iter().any(|op| op.keyed);
-        self.written.extend(addressed(ops));
+        for op in ops {
+            let Some(value) = &op.value else { continue };
+            self.told = true;
+            if addressed(value, &self.written) {
+                self.written.push(op.name.clone());
+            }
+        }
     }
-}
-
-/// The fields that `ops` write with the client's address in them.
-fn addressed(ops: &[HeaderOp]) -> impl Iterator<Item = HeaderName> {
-    let addressed = ops.iter().filter(|op| tells(op.value.as_ref()).1);
-    addressed.map(|op| op.name.clone())
 }
 
 /// What the step writes into its requests that changes from one to the next, in two parts: the
 /// header ops whose expansions are part of the key, by index, and the names of the fields that
-/// tell the client's address, which are not. The digest of the step has the constants.
-fn varying(proxy: &ProxyPlan) -> (Box<[usize]>, Vec<HeaderName>) {
-    let constant = |op: &HeaderOp| op.value.as_ref().is_some_and(|v| v.as_const().is_some());
-    let ops = proxy.headers.iter().enumerate();
-    let keyed = ops.filter(|(_, op)| op.keyed && !constant(op));
-    let keyed = keyed.map(|(i, _)| i).collect();
-    let mut written: Vec<_> = addressed(&proxy.headers).collect();
+/// may tell the client's address, those of `before` among them, which the `requestHeaders`
+/// steps before it write.
+///
+/// An op is not in the key when it is constant, since the digest of the step has it, nor when
+/// all it copies is the client's address, which would keep a copy for each client. A field
+/// counts as the address there only if this step itself surely wrote it: what another step
+/// writes under a `when` is the client's own where that does not hold.
+fn varying(proxy: &ProxyPlan, before: &[HeaderName]) -> (Box<[usize]>, Vec<HeaderName>) {
     let forwarding = &proxy.forwarding;
     let client = CLIENT_FIELDS
         .iter()
@@ -269,8 +277,27 @@ fn varying(proxy: &ProxyPlan) -> (Box<[usize]>, Vec<HeaderName>) {
         .filter(|(i, _)| forwarding.client & 1 << i != 0)
         .map(|(_, name)| *name);
     let forwarded_for = forwarding.forwarded_for.then_some("x-forwarded-for");
-    written.extend(client.chain(forwarded_for).filter_map(HeaderName::new));
-    (keyed, written)
+    let names = client.chain(forwarded_for).filter_map(HeaderName::new);
+    // The first `sure` of them are this step's.
+    let mut written: Vec<_> = names.collect();
+    let mut sure = written.len();
+    written.extend(before.iter().cloned());
+    let mut keyed = Vec::new();
+    for (i, op) in proxy.headers.iter().enumerate() {
+        let Some(value) = &op.value else { continue };
+        let copies = |ph: &Placeholder| match ph {
+            Placeholder::Header(name) => written[..sure].contains(name),
+            ph => is_address(ph),
+        };
+        if !value.placeholders().all(copies) {
+            keyed.push(i);
+        }
+        if addressed(value, &written) {
+            written.insert(sure, op.name.clone());
+            sure += 1;
+        }
+    }
+    (keyed.into(), written)
 }
 
 /// Makes every plain proxy step of a site with a cached one a step that invalidates what an
@@ -477,8 +504,54 @@ mod tests {
         } }));
         assert_eq!(*cache.keyed, [1, 3]);
         let written: Vec<_> = cache.written.iter().map(|n| &*n.name).collect();
-        assert_eq!(written[..3], [&b"c-address"[..], b"d-both", b"x-real-ip"]);
-        assert_eq!(written.last(), Some(&&b"x-forwarded-for"[..]));
+        assert_eq!(written[0], b"x-real-ip");
+        let last = written.len() - 3..;
+        assert_eq!(
+            written[last],
+            [&b"x-forwarded-for"[..], b"c-address", b"d-both"]
+        );
+    }
+
+    #[test]
+    fn a_copy_of_a_field_that_tells_the_address_tells_it_too() {
+        let of = |before: Value, more: Value| {
+            let mut step = json!({ "to": "http://127.0.0.1:1", "cache": true });
+            for (key, value) in more.as_object().unwrap() {
+                step[key] = value.clone();
+            }
+            let routes = json!([{ "requestHeaders": before }, { "proxy": step }]);
+            let plan = plan(json!({}), routes);
+            let steps = &plan.sites[0].routes.steps;
+            let cache = step_of(steps.last().unwrap());
+            let copy = cache.written.iter().any(|n| *n.name == *b"x-copy");
+            (copy, !cache.keyed.is_empty())
+        };
+        fn step_of(step: &Step) -> &CachePlan {
+            super::tests::step(step).cache.as_ref().unwrap()
+        }
+        let (tells, keyed) = (true, true);
+        let copy = |value: &str| json!({ "headers": { "X-Copy": value } });
+        for name in ["X-Real-IP", "X-Forwarded-For", "CF-Connecting-IP"] {
+            let copy = copy(&format!("{{header.{name}}}"));
+            assert_eq!(of(json!({}), copy.clone()), (tells, !keyed), "{name}");
+        }
+        // The client's own where the step does not write it.
+        let mut off = copy("{header.X-Real-IP}");
+        off["clientAddressHeaders"] = json!(false);
+        assert_eq!(of(json!({}), off), (tells, keyed));
+        assert_eq!(
+            of(json!({}), copy("{header.X-My}")),
+            (!tells, keyed),
+            "a field of the client's"
+        );
+        let before = json!({ "X-My": "{remote_host}" });
+        assert_eq!(of(before, copy("{header.X-My}")), (tells, keyed));
+        let twice = json!({ "headers": {
+            "X-A": "a {remote_host}", "X-Copy": "{header.X-A}",
+        } });
+        assert_eq!(of(json!({}), twice), (tells, !keyed));
+        let before = json!({ "X-Copy": "{header.X-Real-IP}" });
+        assert_eq!(of(before, json!({})), (tells, !keyed));
     }
 
     #[test]
@@ -504,7 +577,7 @@ mod tests {
         let nested = json!({ "routes": [set(json!({ "X-A": "{cookie.a}" }))] });
         assert_eq!(last(&[nested]), (true, vec![]));
         let address = set(json!({ "X-My": "{remote_host}" }));
-        assert_eq!(last(&[address]), (false, vec!["x-my".into()]));
+        assert_eq!(last(&[address]), (true, vec!["x-my".into()]));
         let both = set(json!({ "X-My": "{remote_host} {path}" }));
         assert_eq!(last(&[both]), (true, vec!["x-my".into()]));
     }
