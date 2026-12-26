@@ -1,4 +1,5 @@
-"""Upstream for the proxy tests: /ws echoes WebSocket text messages, every other path answers
+"""Upstream for the proxy tests: /ws echoes WebSocket text messages, a path ending in /fields
+answers the request's fields as a JSON list of pairs, and every other path answers
 "backend <method> <path>", after as many seconds as a `wait` in its query says."""
 
 import asyncio
@@ -21,6 +22,8 @@ async def answer(request):
     if wait:
         print(f"holding {request.path} for {wait:g} s", flush=True)
         await asyncio.sleep(wait)
+    if request.path.endswith("/fields"):
+        return web.json_response([list(field) for field in request.headers.items()])
     return web.Response(text=f"backend {request.method} {request.path_qs}")
 
 
