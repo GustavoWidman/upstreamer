@@ -56,6 +56,9 @@ pub(crate) trait SendStream {
         self.write(bytes).await?;
         Ok(Bytes::new())
     }
+    /// Resolves once the peer takes no more of the stream, or the connection is over. For the
+    /// task that writes the stream.
+    fn given_up(&self) -> impl Future<Output = ()> + use<Self>;
     /// Ends the stream after what was written.
     fn finish(&mut self) -> Result<(), Gone>;
     /// Abandons the stream and what of it is not delivered (RESET_STREAM, RFC 9000
@@ -96,6 +99,10 @@ impl SendStream for quic::SendStream {
 
     async fn write_head(&mut self, bytes: Bytes, body: usize) -> Result<Bytes, Gone> {
         self.write_until(bytes, body).await
+    }
+
+    fn given_up(&self) -> impl Future<Output = ()> + use<> {
+        quic::SendStream::given_up(self)
     }
 
     fn finish(&mut self) -> Result<(), Gone> {
@@ -210,6 +217,10 @@ impl<S: SendStream> Sending<S> {
             return Err(Gone);
         }
         self.send.write_head(bytes, body).await
+    }
+
+    pub fn given_up(&self) -> impl Future<Output = ()> + use<S> {
+        self.send.given_up()
     }
 
     pub fn finish(&mut self) -> Result<(), Gone> {

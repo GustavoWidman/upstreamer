@@ -1194,6 +1194,76 @@ async fn events_arrive_one_by_one() {
     assert_eq!(rest, b"data: second\n\n");
 }
 
+/// A client that wants no response any more, or that is gone, holds no request open at the
+/// origin, whether the origin's head came before or not. The access log has the requests that
+/// were answered, with what was sent of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_given_up_by_its_client_ends_at_its_origin() {
+    let (left, mut lefts) = tokio::sync::mpsc::unbounded_channel();
+    let (asked, mut asks) = tokio::sync::mpsc::unbounded_channel();
+    let origin = Origin::start(move |stream, _| {
+        let mut conn = support::Client::over(stream);
+        let request = conn.request().unwrap();
+        if request.line().starts_with("GET /halfway") {
+            conn.send(b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\nfirst")
+                .unwrap();
+        }
+        asked.send(()).unwrap();
+        conn.rest();
+        left.send(request.line().to_owned()).unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("access.log");
+    let port = reserve_udp();
+    let mut site = tls_site(
+        HOST,
+        port.addr,
+        true,
+        json!([
+            { "when": { "path": "/here" }, "respond": { "body": "here" } },
+            { "proxy": origin.url() },
+        ]),
+    );
+    site["accessLog"] = json!(log);
+    let proxy = Proxy::start(json!([site]));
+    for path in ["/silent", "/halfway"] {
+        for whole_connection in [false, true] {
+            let mut h3 = H3::connect(port.addr).await;
+            let request = http::Request::get(format!("https://{}{path}", h3.authority))
+                .body(())
+                .unwrap();
+            let mut stream = h3.send.send_request(request).await.unwrap();
+            stream.finish().await.unwrap();
+            asks.recv().await.unwrap();
+            if path == "/halfway" {
+                assert_eq!(stream.recv_response().await.unwrap().status(), 200);
+                let mut first = stream.recv_data().await.unwrap().unwrap();
+                assert_eq!(first.copy_to_bytes(first.remaining()), &b"first"[..]);
+            }
+            match whole_connection {
+                false => stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED),
+                true => h3._endpoint.close(0u32.into(), b""),
+            }
+            let ended = tokio::time::timeout(support::PATIENCE, lefts.recv()).await;
+            let ended = ended.unwrap_or_else(|_| panic!("{path} goes on at the origin"));
+            assert_eq!(ended.unwrap(), format!("GET {path} HTTP/1.1"));
+            if !whole_connection {
+                assert_eq!(h3.get("/here").await.body, b"here");
+            }
+        }
+    }
+    drop(proxy);
+    let log = std::fs::read_to_string(log).unwrap();
+    let mut logged: Vec<_> = log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .map(|line| (line["target"].to_string(), line["bytes"].as_u64().unwrap()))
+        .collect();
+    logged.sort();
+    let (halfway, here) = (("\"/halfway\"".into(), 5), ("\"/here\"".into(), 4));
+    assert_eq!(logged, [halfway.clone(), halfway, here.clone(), here]);
+}
+
 /// RFC 9000 section 9.3: an endpoint that receives a packet from a new address of its peer
 /// sends to that address from then on. The client behind a NAT does not see its address
 /// change and goes on with the connection it has. For the proxy, the address decides which

@@ -23,6 +23,7 @@ mod frame;
 mod quic;
 mod request;
 
+use super::InProgress;
 use super::head::{Limits, Verdict};
 use super::qpack;
 use crate::body::{Body, RequestBody};
@@ -31,7 +32,6 @@ use crate::interim::Interim;
 use crate::log::debug;
 use crate::msg::{Known, Method, ResponseHead, Status};
 use crate::net::quic::{Connection as QuicConnection, Incoming};
-use crate::observe;
 use crate::pipeline::{self, Response};
 use crate::plan::{ListenerKey, ServerParams};
 use crate::proxy::timer::Deadline;
@@ -282,13 +282,33 @@ impl Drop for OpenStream {
     }
 }
 
-/// One request: its head, the pipeline, the response.
-async fn stream(core: &Core, info: ConnInfo, request: Request, _open: OpenStream) {
+/// One request, dropped where it stands once the client gives the stream up: an origin that
+/// has nothing to say for a while would keep its connection for a client that is gone.
+async fn stream(core: &Core, info: ConnInfo, request: Request, open: OpenStream) {
+    let given_up = request.send.given_up();
+    tokio::select! {
+        biased;
+        () = answer(core, info, request, open) => {}
+        () = given_up => debug!("core {}: h3 stream given up by {}", core.index, info.remote),
+    }
+}
+
+/// Reads a request's head, runs the pipeline, and sends the response.
+async fn answer(core: &Core, info: ConnInfo, request: Request, _open: OpenStream) {
     // Once per request, as on h1: a reload applies to the next request of every connection.
     let snap = core.snapshot();
     let server = &snap.plan.server;
+    let mut progress = InProgress {
+        core,
+        snap: &snap,
+        ex: Some(core.exchanges.take(info, snap.plan.var_count)),
+        answered: None,
+        sent: 0,
+    };
+    let Some(ex) = progress.ex.as_deref_mut() else {
+        return;
+    };
     let Request { mut recv, mut send } = request;
-    let mut ex = core.exchanges.take(info, snap.plan.var_count);
     let limits = Limits {
         fields: server.max_header_fields.into(),
         size: server.max_head_bytes as usize,
@@ -307,7 +327,6 @@ async fn stream(core: &Core, info: ConnInfo, request: Request, _open: OpenStream
             if no_head == NoHead::Incomplete {
                 send.reset(Code::RequestIncomplete);
             }
-            core.exchanges.put(ex);
             return;
         }
     };
@@ -322,7 +341,7 @@ async fn stream(core: &Core, info: ConnInfo, request: Request, _open: OpenStream
             // head: a client that gives the stream no flow-control credit holds the response
             // back for as long as it keeps the connection.
             drop(recv);
-            Some((pipeline::bare(&mut ex, status), None))
+            Some((pipeline::bare(ex, status), None))
         }
         Verdict::Run { length } => {
             // No flag on a head says it has no body: a DATA frame or the end of the stream
@@ -337,8 +356,7 @@ async fn stream(core: &Core, info: ConnInfo, request: Request, _open: OpenStream
                         stall: server.keep_alive,
                     });
                     let mut resp = pipeline::Response::slot();
-                    let log =
-                        pipeline::handle(core, &snap, &mut ex, body, interim, &mut resp).await;
+                    let log = pipeline::handle(core, &snap, ex, body, interim, &mut resp).await;
                     Some(Some((resp, log)))
                 }
                 Some(Err(Broken::Malformed)) => Some(None),
@@ -346,7 +364,6 @@ async fn stream(core: &Core, info: ConnInfo, request: Request, _open: OpenStream
                     if broken == Broken::Gone {
                         send.reset(Code::RequestIncomplete);
                     }
-                    core.exchanges.put(ex);
                     return;
                 }
                 None => None,
@@ -363,7 +380,7 @@ async fn stream(core: &Core, info: ConnInfo, request: Request, _open: OpenStream
                     // As for a head answered at once, the receive half goes now.
                     drop(recv);
                     let status = Status::new(408).expect("408 is a status code");
-                    Some((pipeline::bare(&mut ex, status), None))
+                    Some((pipeline::bare(ex, status), None))
                 }
             }
         }
@@ -372,22 +389,16 @@ async fn stream(core: &Core, info: ConnInfo, request: Request, _open: OpenStream
         // RFC 9114 section 4.1.2: a malformed request is a stream error of type
         // H3_MESSAGE_ERROR, which ends both directions of the stream.
         send.reset(Code::MessageError);
-        core.exchanges.put(ex);
         return;
     };
     #[cfg(test)]
     crate::runtime::testing::observe(core, &info);
-    let status = resp.head.status;
-    let mut sent = 0;
+    progress.answered = Some((log, resp.head.status));
     let stall = server.keep_alive;
-    if let Err(e) = respond(core, &mut send, &mut ex, resp, stall, &mut sent).await {
+    if let Err(e) = respond(core, &mut send, ex, resp, stall, &mut progress.sent).await {
         debug!("core {}: h3 response to {}: {e}", core.index, info.remote);
         send.reset(Code::InternalError);
     }
-    if let Some(log) = log {
-        observe::finish(core, &snap, &ex, log, status, sent);
-    }
-    core.exchanges.put(ex);
 }
 
 /// The send half of a request stream, for the interim responses that go ahead of its final
