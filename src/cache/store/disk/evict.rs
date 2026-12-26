@@ -55,11 +55,9 @@ impl<M: Meta> Thread<M> {
         // Every file may be spared once.
         for _ in 0..=self.sealed.len() {
             let free = |s: &Sealed| s.segment.readers.load(Relaxed) == 0;
-            let Some(sealed) = self.sealed.iter().position(free) else {
-                return false;
-            };
-            let Some(sealed) = self.sealed.remove(sealed) else {
-                return false;
+            let first = self.sealed.iter().position(free);
+            let Some(sealed) = first.and_then(|at| self.sealed.remove(at)) else {
+                return self.seal_large();
             };
             if store.spare(&sealed.segment) {
                 self.sealed.push_back(sealed);
@@ -76,6 +74,17 @@ impl<M: Meta> Thread<M> {
             return true;
         }
         false
+    }
+
+    /// Seals the open file if it was made for a larger store, so that it can go too. False if it
+    /// was not.
+    fn seal_large(&mut self) -> bool {
+        let segment = self.files.segment();
+        let large = self.open.take_if(|open| open.segment.len() > segment);
+        let sealed = large.map(Writer::seal);
+        let some = sealed.is_some();
+        self.sealed.extend(sealed);
+        some
     }
 
     /// Takes the file that is evicted out of the directory: it is read through its descriptor.

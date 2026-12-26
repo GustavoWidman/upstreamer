@@ -314,6 +314,32 @@ fn files_go_by_number_too() {
     store.shutdown();
 }
 
+/// The file that bodies are added to is a 32nd of the size it was made for.
+#[test]
+fn a_file_made_for_a_larger_store_makes_way() {
+    for size in [8 * MIB, 64 * MIB] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Kept {
+            store: open_with(dir.path(), 512 * MIB, SEGMENT),
+            dir: Some(dir),
+        };
+        opened(&store);
+        put_all(&store, 0..10, 10_000);
+        store.resize(size);
+        eventually("something is stored again", || {
+            finish(lead(&store, 10), b"head", &pattern(10, 400_000))
+        });
+        // More than the first file has room for.
+        for uri in 100..300 {
+            settle(&store);
+            assert!(finish(lead(&store, uri), b"head", &pattern(uri, 100_000)));
+        }
+        eventually("it takes no more than it may", || {
+            store.stats().bytes <= size
+        });
+    }
+}
+
 /// Bodies that arrive slowly hold files that nobody can evict.
 #[test]
 fn unfinished_bodies_take_few_of_the_files() {
