@@ -1,7 +1,7 @@
 //! A store with its bodies on disk.
 
-use super::super::disk::Job;
 use super::super::disk::thread::Thread;
+use super::super::disk::{Disk, Job};
 use super::*;
 use std::path::Path;
 use std::sync::mpsc;
@@ -738,12 +738,16 @@ fn a_stop_is_over_in_time() {
     let (go, wait) = mpsc::channel::<()>();
     let disk = store.disk.as_ref().unwrap();
     disk.ask(Job::Do(Box::new(move |_, _| _ = wait.recv())));
+    let (tell, queued) = mpsc::channel();
+    disk.ask(Job::Do(Box::new(move |_, _| _ = tell.send(()))));
     let start = std::time::Instant::now();
     store.stop(Duration::from_millis(200));
     assert!(start.elapsed() < Duration::from_secs(2));
     assert!(!index_of(store.path()).exists());
+    std::thread::sleep(Duration::from_millis(1000));
     go.send(()).unwrap();
     assert!(store.disk.as_ref().unwrap().join(STOP));
+    assert!(queued.recv().is_err(), "it is dropped");
     store.store = open_in(store.path());
     opened(&store);
 }
@@ -799,11 +803,34 @@ fn a_handover_keeps_what_is_stored_for_its_successor_alone() {
         assert!(!index_of(store.path()).exists());
         assert_eq!(next.stats().objects, 2 * u64::from(kept));
         assert_eq!(store.segments().len(), 2 * usize::from(kept));
-        // Nobody has synced them yet, and the next stop needs them to be.
-        eventually("all is on the disk", || {
-            on_thread(&next, |thread, _| !thread.is_dirty())
-        });
     }
+}
+
+/// The process before did not wait for the disk, and an index that a stop leaves names only what
+/// is there.
+#[test]
+fn what_was_taken_over_is_synced_by_the_successor() {
+    let store = store();
+    assert!(put_url(&store, "/a", b"a", b"body"));
+    let at = OnDisk {
+        dir: store.path().to_owned(),
+        size: SIZE,
+        memory: 8 * MIB,
+        token: Some(hand_over(&store)),
+    };
+    let (disk, ends) = Disk::new(at, SEGMENT);
+    let next = Store::<u32>::with_segment(8 * MIB, MIB, Some(disk)).unwrap();
+    let disk = next.disk.as_ref().unwrap();
+    let (tell, told) = mpsc::channel();
+    // The first thing that the thread does once the store is open.
+    disk.ask(Job::Do(Box::new(move |thread, _| {
+        tell.send((thread.sealed.len(), thread.is_dirty())).unwrap();
+    })));
+    disk.start(&next, ends).unwrap();
+    assert_eq!(told.recv_timeout(STOP).unwrap(), (1, true));
+    eventually("it is on the disk", || {
+        on_thread(&next, |thread, _| !thread.is_dirty())
+    });
 }
 
 /// A process with a token took over from one that may have removed what an older index has.
@@ -926,10 +953,12 @@ fn a_store_that_has_handed_over_stores_nothing_more() {
     let mut guard = lead(&store, 1);
     assert!(guard.head(b"head", 7, Some(4)) && guard.push(b"body"));
     let token = hand_over(&store);
+    let (next, _local) = succeed(store.path(), Some(token));
     let files = store.segments();
     assert!(!publish(guard, every));
+    flush(&store);
     assert_eq!(role(&store, 1), "alone");
-    let (next, _local) = succeed(store.path(), Some(token));
     assert_eq!(next.stats().objects, 0);
+    // The directory is another's.
     assert_eq!(store.segments(), files);
 }
