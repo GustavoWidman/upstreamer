@@ -87,6 +87,14 @@
           version = "${pkgs.caddy.version} with cache-handler ${cacheHandler}";
         };
 
+      # squid's worker processes talk over sockets in the state directory compiled into it, which
+      # nixpkgs leaves in the read-only store. The harness creates this one.
+      squid = pkgs.squid.overrideAttrs (old: {
+        configureFlags = old.configureFlags ++ [ "--localstatedir=/tmp/bench-squid" ];
+        postInstall = builtins.replaceStrings [ "rm -r $out/var" ] [ "" ] old.postInstall;
+        doCheck = false;
+      });
+
       # nixpkgs' varnish 8.0 is past its end of life and has no TLS. Varnish 9 terminates it; its
       # sources name two directories differently, which the package's own steps refer to.
       varnish = pkgs.varnish.overrideAttrs (old: rec {
@@ -111,7 +119,7 @@
         inherit sozu;
         ferron = pkgs.ferron;
         lighttpd = pkgs.lighttpd;
-        inherit caddy-cache varnish;
+        inherit caddy-cache squid varnish;
       };
 
       tools = servers // {
