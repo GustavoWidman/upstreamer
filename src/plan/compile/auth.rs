@@ -6,16 +6,13 @@ use crate::config::auth::{Copy, Denied, ForwardAuthSpec};
 use crate::msg::{HeaderName, Known, RequestHead, Version};
 use crate::plan::template::Scope;
 use crate::plan::{
-    Action, AuthPlan, Block, CopyPlan, HeaderOp, OriginId, ProxyPlan, RouteSlot, Target,
-    client_field,
+    Action, Block, CopyPlan, ForwardPlan, HeaderOp, OriginId, ProxyPlan, Target, client_field,
 };
 use std::time::Duration;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Compiler<'_> {
-    /// A step, whose place [`Compiler::place`] fills in.
-    ///
     /// Errors: inside an error route; a `to` that is no `http` or `https` URL; a name in
     /// `copyHeaders` or `user` that is no field name; a field in `copyHeaders` that requests
     /// need for themselves, that a proxy step writes, or that is written twice; a `timeout` of
@@ -23,11 +20,10 @@ impl Compiler<'_> {
     pub(super) fn forward_auth(
         &mut self,
         spec: &ForwardAuthSpec,
-        route: RouteSlot,
         ctx: Ctx,
         at: &Where,
         scope: &mut Scope<'_>,
-    ) -> Option<AuthPlan> {
+    ) -> Option<ForwardPlan> {
         if ctx.in_error_route {
             self.error(
                 at,
@@ -72,8 +68,7 @@ impl Compiler<'_> {
         // The auth request names the host itself, with the port the client used.
         let mut forwarding = self.forwarding(&spec.headers);
         forwarding.forwarded_host = false;
-        Some(AuthPlan {
-            at: Box::new([]),
+        Some(ForwardPlan {
             host: self.upstreams.origins[usize::from(origin.0)]
                 .authority()
                 .into_bytes()
@@ -92,7 +87,6 @@ impl Compiler<'_> {
             copies: copies.into(),
             user: user.flatten(),
             errors: spec.denied == Denied::Errors,
-            route,
         })
     }
 
@@ -238,7 +232,7 @@ fn place(block: &mut Block) -> Result<bool, TooFar> {
 mod tests {
     use crate::config::{self, Format};
     use crate::plan::compile::{FileSystem, compile};
-    use crate::plan::{Action, AuthPlan, Block, Plan, Target};
+    use crate::plan::{Action, Block, Check, ForwardPlan, Plan, Target};
     use serde_json::{Value, json};
     use std::time::Duration;
 
@@ -256,11 +250,17 @@ mod tests {
         json!({ "version": 1, "sites": [{ "name": "a", "hosts": ["*"], "routes": routes }] })
     }
 
-    fn step(plan: &Plan) -> &AuthPlan {
-        match &plan.sites[0].routes.steps[0].action {
-            Action::Auth(step) => step,
+    fn asks(action: &Action) -> &ForwardPlan {
+        match action {
+            Action::Auth(step) => match &step.check {
+                Check::Forward(plan) => plan,
+            },
             other => panic!("{other:?}"),
         }
+    }
+
+    fn step(plan: &Plan) -> &ForwardPlan {
+        asks(&plan.sites[0].routes.steps[0].action)
     }
 
     fn text(bytes: &[u8]) -> &str {
@@ -320,9 +320,7 @@ mod tests {
         assert_eq!(names, ["remote-user", "x-mail", "x-never"]);
         let guarded: Vec<bool> = plan.sites.iter().map(|s| s.guarded).collect();
         assert_eq!(guarded, [false, true, true]);
-        let Action::Auth(step) = &plan.sites[2].routes.steps[0].action else {
-            panic!("an auth step");
-        };
+        let step = asks(&plan.sites[2].routes.steps[0].action);
         assert_eq!(text(&step.copies[1].from.name), "x-auth-request-user");
         assert_eq!(text(&step.copies[1].to.name), "remote_user");
     }

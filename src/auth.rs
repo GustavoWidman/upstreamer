@@ -1,38 +1,24 @@
-//! `forwardAuth` steps: whether a request may go on is what an auth server says about it.
+//! Auth steps: whether a request may go on.
 //!
-//! The server learns who sent a request, and origins learn it from request fields that a step
-//! copies from the server's answer ([`Identity`]). No client may send those itself, to any
-//! site: a site without a step may proxy to an origin that trusts them.
+//! Origins learn who sent a request from request fields that a step writes ([`Identity`]). No
+//! client may send those itself, to any site: a site without a step may proxy to an origin that
+//! trusts them.
 //!
-//! The router stops at a step with `Outcome::Auth`; [`run`] asks, and goes on with the route
-//! after a pass. Only an answer with a 2xx status is one. Whatever else happens (another answer,
-//! none, half of one) ends the request, and what earlier steps wrote about the user goes before
-//! an error route can send it anywhere.
-//!
-//! The auth request is a proxied one, sent by `proxy::forward` on a copy of the exchange: a
-//! `GET` with the client's fields, but for those about its body, those that ask for less than a
-//! whole answer, and every one that says what the original request was, which are the proxy's to
-//! say ([`goes`]).
+//! The router stops at a step with `Outcome::Auth`; [`run`] has it checked, and goes on with the
+//! route after a pass. Whatever else happens ends the request, and what earlier steps wrote about
+//! the user goes before an error route can send it anywhere.
 
+mod forward;
 #[allow(dead_code)]
 mod password;
 
-use crate::body::{Body, RequestBody};
-use crate::exchange::{ASpan, Auth, AuthResult, Exchange};
-use crate::interim::Interim;
-use crate::log::debug;
+use crate::body::RequestBody;
+use crate::exchange::{Auth, AuthResult, Exchange};
 use crate::msg::{BadPath, Fields, Known, ResponseHead, Status};
 use crate::pipeline::{self, Response};
-use crate::plan::{AuthPlan, CLIENT_FIELDS, SitePlan};
-use crate::proxy::{self, ProxyError};
+use crate::plan::{AuthPlan, Check, SitePlan};
 use crate::route::{self, Effects, Outcome};
 use crate::runtime::{Core, CoreSnapshot};
-use smallvec::SmallVec;
-use std::time::Duration;
-
-/// How much of an answer's body is read and dropped, so that its connection can carry the next
-/// check.
-const MAX_DRAIN: usize = 64 * 1024;
 
 /// The request fields that the auth steps of a config write, `Authorization` aside: a client
 /// may send that one, and a step that writes it replaces it.
@@ -137,26 +123,22 @@ pub(crate) async fn run<'p, 'b>(
     resp: &mut Response,
 ) -> (Outcome<'p>, RequestBody<'b>) {
     loop {
-        let (result, ended) = match check(core, snap, step, ex, &mut body, resp).await {
+        let checked = match &step.check {
+            Check::Forward(plan) => forward::check(core, snap, plan, ex, &mut body, resp).await,
+        };
+        let (result, ended) = match checked {
             Ok(()) => (Some(AuthResult::Passed), None),
             Err(Refusal::Answered) => (Some(AuthResult::Denied), Some(Outcome::Answered)),
             Err(Refusal::Denied(status)) => {
                 (Some(AuthResult::Denied), Some(Outcome::Error(status)))
             }
-            // The check came to nothing, and no error route has anyone to answer.
-            Err(Refusal::Failed(error @ ProxyError::ClientGone)) => {
-                *resp = pipeline::bare(ex, error.status());
-                (None, Some(Outcome::Answered))
+            Err(Refusal::Failed(status)) => {
+                (Some(AuthResult::Failed), Some(Outcome::Error(status)))
             }
-            Err(Refusal::Failed(error)) => {
-                debug!(
-                    "core {}: auth server of {:?}: {error:?}",
-                    core.index, ex.site
-                );
-                (
-                    Some(AuthResult::Failed),
-                    Some(Outcome::Error(error.status())),
-                )
+            // The check came to nothing, and no error route has anyone to answer.
+            Err(Refusal::Gone) => {
+                *resp = pipeline::bare(ex, Status::BAD_GATEWAY);
+                (None, Some(Outcome::Answered))
             }
         };
         if let Some(auth) = &mut ex.auth {
@@ -184,188 +166,12 @@ pub(crate) async fn run<'p, 'b>(
 enum Refusal {
     /// The auth server's answer, in the response, is the client's.
     Answered,
-    /// The auth server refused with this status, for the error routes.
+    /// The check says no, with this status for the error routes.
     Denied(Status),
-    /// The auth server did not answer.
-    Failed(ProxyError),
-}
-
-/// Asks the auth server of `step` about the request. `Ok`: it may go on, and has the fields of
-/// the answer that the step copies.
-async fn check(
-    core: &Core,
-    snap: &CoreSnapshot,
-    step: &AuthPlan,
-    ex: &mut Exchange,
-    body: &mut RequestBody<'_>,
-    resp: &mut Response,
-) -> Result<(), Refusal> {
-    let mut ask = request(step, ex);
-    // The client's connection shows that the client left, unless its next bytes are a body.
-    // That stays unread, and unasked for, until the request goes on.
-    let watched = match body.replayable() {
-        true => body.lend(),
-        false => RequestBody::Empty,
-    };
-    let mut interim = Interim::none();
-    proxy::forward(
-        core,
-        snap,
-        &step.proxy,
-        &mut ask,
-        watched,
-        &mut interim,
-        resp,
-    )
-    .await
-    .map_err(Refusal::Failed)?;
-
-    let status = resp.head.status;
-    note_user(step, ex, &resp.head);
-    if (200..300).contains(&status.code()) {
-        // An answer that breaks off is none.
-        drain(core, step, resp).await.map_err(Refusal::Failed)?;
-        note_all(ex, &resp.head, b"set-cookie", |auth| &mut auth.cookies);
-        for copy in step.copies.iter() {
-            remove(&mut ex.req.fields, &copy.to.name);
-        }
-        for copy in step.copies.iter() {
-            for value in resp.head.fields.values(&copy.from) {
-                ex.req.fields.append(&copy.to, value);
-                ex.req.fields.mark_told(None);
-            }
-        }
-        ex.recycle(resp.take_head());
-        return Ok(());
-    }
-    if step.errors && status.is_error() {
-        let _ = drain(core, step, resp).await;
-        note_all(ex, &resp.head, b"set-cookie", |auth| &mut auth.cookies);
-        note_all(ex, &resp.head, b"www-authenticate", |auth| {
-            &mut auth.challenges
-        });
-        ex.recycle(resp.take_head());
-        return Err(Refusal::Denied(status));
-    }
-    // The edits so far describe the answer the route meant to give.
-    ex.pending.ops.clear();
-    Err(Refusal::Answered)
-}
-
-/// Whether a field of the client's request is one of the auth request.
-///
-/// `Expect` and the fields for one hop are left out of any request the proxy sends. Left out
-/// here are the fields about a body, which stays here; the conditions and ranges that would
-/// get less than the answer; and what clients may claim about the request they sent, in names
-/// that auth servers take for the proxy's word: `X-Forwarded-*`, `X-Original-*` and
-/// `X-Rewrite-URL`, in any spelling, and a spelling of a field with the client's address, which
-/// the proxy step writes itself. The chain a trusted peer sent in `X-Forwarded-For` stays
-/// for the proxy step to extend or replace.
-fn goes(name: &[u8], tag: Known, chained: bool) -> bool {
-    match tag {
-        Known::XForwardedFor => return chained,
-        Known::Range
-        | Known::IfRange
-        | Known::IfMatch
-        | Known::IfNoneMatch
-        | Known::IfModifiedSince
-        | Known::IfUnmodifiedSince
-        | Known::Trailer
-        | Known::Upgrade => return false,
-        _ => {}
-    }
-    let starts = |with: &[u8]| {
-        name.get(..with.len())
-            .is_some_and(|name| spells(name, with))
-    };
-    !starts(b"content-")
-        && !starts(b"x-forwarded-")
-        && !starts(b"x-original-")
-        && !spells(name, b"x-rewrite-url")
-        && !CLIENT_FIELDS
-            .iter()
-            .any(|field| spells(name, field.as_bytes()) && name != field.as_bytes())
-}
-
-/// The request that asks the auth server about the one in `ex`.
-fn request(step: &AuthPlan, ex: &Exchange) -> Exchange {
-    let mut ask = ex.fork();
-    // The step's edits describe the client's request.
-    let edits: SmallVec<[Option<ASpan>; 4]> = step
-        .headers
-        .iter()
-        .map(|op| op.value.as_ref().map(|value| value.expand_field(&mut ask)))
-        .collect();
-    let method = ask.req.method_bytes().to_vec();
-    let Fields { buf, table, .. } = &mut ask.req.fields;
-    for field in table.iter_mut().filter(|field| field.live) {
-        let chained = step.proxy.forwarding.forwarded_for;
-        field.live = goes(field.name.get(buf), field.tag, chained);
-    }
-    ask.req.retarget(b"GET", &step.target);
-    let fields = &mut ask.req.fields;
-    fields.set_known(Known::Host, &step.host);
-    fields.push(b"x-forwarded-method", &method);
-    if let Some(auth) = &ex.auth {
-        fields.push(b"x-forwarded-host", ask.arena.get(auth.host));
-        fields.push(b"x-forwarded-uri", ask.arena.get(auth.uri));
-    }
-    for (op, value) in step.headers.iter().zip(edits) {
-        match value {
-            None => fields.remove(&op.name),
-            Some(value) => fields.set(&op.name, ask.arena.get(value)),
-        }
-    }
-    ask
-}
-
-/// Reads and drops the rest of an answer, so its connection goes back to the pool. More than
-/// [`MAX_DRAIN`] closes it instead. An error is an answer that broke off, or took longer than
-/// the step waits.
-async fn drain(core: &Core, step: &AuthPlan, resp: &mut Response) -> Result<(), ProxyError> {
-    let mut body = std::mem::replace(&mut resp.body, Body::Empty);
-    let read = async {
-        let mut left = MAX_DRAIN;
-        while let Some(chunk) = body.next_chunk(core).await? {
-            match left.checked_sub(chunk.len()) {
-                Some(rest) => left = rest,
-                None => break,
-            }
-        }
-        Ok(())
-    };
-    let timeout: Duration = step.proxy.dial_timeout;
-    let read = tokio::time::timeout(timeout, read).await;
-    if let Body::Upstream(rest) = body {
-        rest.finish(core);
-    }
-    read.map_err(|_| ProxyError::ResponseHeaderTimeout)?
-        .map_err(ProxyError::Upstream)
-}
-
-fn note_user(step: &AuthPlan, ex: &mut Exchange, answer: &ResponseHead) {
-    if let Some(name) = &step.user
-        && let Some(user) = answer.fields.values(name).next()
-        && let Some(auth) = &mut ex.auth
-    {
-        auth.user = Some(ex.arena.push(user));
-    }
-}
-
-/// Keeps every value of the answer's field `name` for the final response, in the list that
-/// `list` picks.
-fn note_all(
-    ex: &mut Exchange,
-    answer: &ResponseHead,
-    name: &[u8],
-    list: impl FnOnce(&mut Auth) -> &mut SmallVec<[ASpan; 2]>,
-) {
-    if let Some(auth) = &mut ex.auth {
-        let list = list(auth);
-        for value in answer.fields.values_named(name) {
-            list.push(ex.arena.push(value));
-        }
-    }
+    /// There was no check, or none that came to an end: this status for the error routes.
+    Failed(Status),
+    /// The client left.
+    Gone,
 }
 
 /// Adds what auth servers have to say to the client to the final response of a request they

@@ -284,14 +284,37 @@ pub(crate) enum Terminal {
     AcmeChallenge,
 }
 
-/// One `forwardAuth` step.
+/// One auth step.
 #[derive(Debug)]
 pub(crate) struct AuthPlan {
     /// Where the step is: its index, or that of the block it is in, in each block from the
     /// site's routes down.
     pub at: Box<[u16]>,
+    /// The label of a request this step answers, and of its checks.
+    pub route: RouteSlot,
+    pub check: Check,
+}
+
+/// How an auth step finds out whether a request may go on.
+#[derive(Debug)]
+pub(crate) enum Check {
+    Forward(ForwardPlan),
+}
+
+impl AuthPlan {
+    /// Whether a pass leaves the request as it is, for all that later steps can compare.
+    pub fn only_checks(&self) -> bool {
+        match &self.check {
+            Check::Forward(plan) => plan.copies.is_empty(),
+        }
+    }
+}
+
+/// `forwardAuth`.
+#[derive(Debug)]
+pub(crate) struct ForwardPlan {
     /// How the auth server is reached and which forwarding fields it gets. Without header ops:
-    /// [`AuthPlan::headers`] are expanded before the auth request takes shape.
+    /// [`ForwardPlan::headers`] are expanded before the auth request takes shape.
     pub proxy: ProxyPlan,
     /// The path and query of the auth request.
     pub target: Box<[u8]>,
@@ -305,8 +328,6 @@ pub(crate) struct AuthPlan {
     pub user: Option<HeaderName>,
     /// An answer that refuses goes through the error routes, not to the client.
     pub errors: bool,
-    /// The label of a request this step answers, and of its checks.
-    pub route: RouteSlot,
 }
 
 /// A field of an auth server's answer that becomes one of the request's.
