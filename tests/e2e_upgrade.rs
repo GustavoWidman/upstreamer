@@ -916,7 +916,7 @@ fn a_cache_on_disk_goes_from_process_to_process() {
         last = next;
         opened();
         assert!(!is_hit("/kept"));
-        assert!(is_hit("/kept"));
+        support::eventually("it is stored", || is_hit("/kept"));
         assert_eq!(entries(path, "index"), 0);
     }
     stop_successor(&proxy, last);

@@ -4,6 +4,7 @@
 mod support;
 
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -83,6 +84,25 @@ impl Pages {
     fn opened(&self, proxy: &Proxy) {
         eventually("the cache opens", || is_hit(&get(proxy, "/100/probe")));
     }
+
+    /// As [`stored`], of the site at `addr`, for every protocol there.
+    async fn stored_over_tls(&self, addr: SocketAddr, path: &str) {
+        let mut h2 = H2::connect(addr, HOST).await.unwrap();
+        let mut h3 = H3::connect(addr, HOST).await.unwrap();
+        let asking = async {
+            loop {
+                let asked = self.count();
+                h1_tls_get(addr, HOST, path).unwrap();
+                h2.get(path).await.unwrap();
+                h3.get(path).await.unwrap();
+                if self.count() == asked {
+                    break;
+                }
+            }
+        };
+        let asking = tokio::time::timeout(Duration::from_secs(10), asking);
+        asking.await.expect("it is stored");
+    }
 }
 
 fn on_disk(dir: &Path) -> Value {
@@ -96,6 +116,11 @@ fn get(proxy: &Proxy, path: &str) -> Response {
 fn is_hit(response: &Response) -> bool {
     assert_eq!(response.status, 200);
     response.header("age").is_some()
+}
+
+/// Waits until the response is stored: a client has it before the disk does.
+fn stored(proxy: &Proxy, path: &str) {
+    eventually("it is stored", || is_hit(&get(proxy, path)));
 }
 
 /// The files that bodies are in.
@@ -144,6 +169,8 @@ async fn bodies_come_back_whole_over_every_protocol() {
         let path = format!("/{len}/page");
         let first = h1.get(&path).body;
         assert_eq!(first.len(), len);
+        stored(&proxy, &path);
+        pages.stored_over_tls(port.addr, &path).await;
         let whole = [
             h2.get(&path).await.unwrap().body,
             h3.get(&path).await.unwrap().body,
@@ -203,6 +230,7 @@ fn a_small_body_that_cannot_be_read_is_asked_of_the_origin_again() {
     assert!(!is_hit(&again));
     assert_eq!(again.body.len(), SMALL);
     assert!(again.body != first);
+    stored(&proxy, &path);
     let hit = get(&proxy, &path);
     assert!(is_hit(&hit) && hit.body == again.body, "stored anew");
     assert!(sample("upstreamer_cache_disk_errors_total ") > 0);
@@ -214,8 +242,7 @@ async fn a_large_body_that_cannot_be_read_is_cut_and_not_served_again() {
     let dir = tempfile::tempdir().unwrap();
     let proxy = pages.cached(dir.path());
     let path = format!("/{LARGE}/a");
-    get(&proxy, &path);
-    assert!(is_hit(&get(&proxy, &path)));
+    stored(&proxy, &path);
     damage(dir.path());
     let mut client = proxy.client();
     client
@@ -224,8 +251,8 @@ async fn a_large_body_that_cannot_be_read_is_cut_and_not_served_again() {
     assert!(client.head().unwrap().contains(&LARGE.to_string()));
     assert!(client.rest().len() < LARGE, "the connection ends");
     assert!(!is_hit(&get(&proxy, &path)));
-    let hit = get(&proxy, &path);
-    assert!(is_hit(&hit) && hit.body.len() == LARGE);
+    stored(&proxy, &path);
+    assert_eq!(get(&proxy, &path).body.len(), LARGE);
 }
 
 /// The origin would confirm the stored response, whose body is not there to be sent.
@@ -259,6 +286,7 @@ fn a_client_that_leaves_in_a_body_does_not_cost_the_cache_the_file() {
     let dir = tempfile::tempdir().unwrap();
     let proxy = pages.cached(dir.path());
     let path = format!("/{LARGE}/a");
+    stored(&proxy, &path);
     let whole = get(&proxy, &path).body;
     let asked = pages.count();
     for _ in 0..20 {
@@ -289,6 +317,7 @@ fn a_reload_keeps_the_cache_on_disk_and_another_path_starts_empty() {
     };
     let kept = |kept: bool| assert_eq!(is_hit(&get(&proxy, &path)), kept);
     kept(false);
+    stored(&proxy, &path);
     // Another size applies to the cache there is, and so does everything else.
     for size in ["32MiB", "128MiB"] {
         let mut sites = pages.site();
@@ -302,12 +331,12 @@ fn a_reload_keeps_the_cache_on_disk_and_another_path_starts_empty() {
     eventually("the files at the first path go", || segments(&a).is_empty());
     pages.opened(&proxy);
     kept(false);
-    kept(true);
+    stored(&proxy, &path);
     assert!(get(&proxy, &path).body != whole);
     to(pages.site(), json!({ "path": a }));
     pages.opened(&proxy);
     kept(false);
-    kept(true);
+    stored(&proxy, &path);
     eventually("the files at the second path go", || {
         segments(&b).is_empty()
     });
@@ -320,7 +349,7 @@ fn a_reload_keeps_the_cache_on_disk_and_another_path_starts_empty() {
     to(pages.site(), json!({ "path": a }));
     pages.opened(&proxy);
     kept(false);
-    kept(true);
+    stored(&proxy, &path);
 }
 
 #[test]
@@ -329,7 +358,7 @@ fn a_reload_to_a_smaller_size_evicts_the_rest() {
     let dir = tempfile::tempdir().unwrap();
     let proxy = pages.cached(dir.path());
     for i in 0..20 {
-        get(&proxy, &format!("/{}/{i}", 1_000_000));
+        stored(&proxy, &format!("/{}/{i}", 1_000_000));
     }
     let held = || -> u64 {
         let files = segments(dir.path());
@@ -356,6 +385,7 @@ fn the_files_leave_descriptors_for_clients() {
         get(&proxy, &format!("/{}/{i}", 1_100_000));
         assert!(segments(dir.path()).len() <= 32);
     }
+    stored(&proxy, "/1100000/39");
     let mut clients: Vec<_> = (0..8).map(|_| proxy.client()).collect();
     for client in &mut clients {
         assert!(is_hit(&client.get("/1100000/39")));
@@ -369,6 +399,7 @@ fn one_process_at_a_time_has_the_directory() {
     let dir = tempfile::tempdir().unwrap();
     let mut first = pages.cached(dir.path());
     let path = format!("/{LARGE}/a");
+    stored(&first, &path);
     let whole = get(&first, &path).body;
     let second = Proxy::start_with(pages.site(), on_disk(dir.path()));
     for _ in 0..3 {
@@ -425,6 +456,10 @@ async fn a_restart_serves_what_was_stored_with_the_origin_down() {
     let proxy = Proxy::start_with(sites.clone(), on_disk(dir.path()));
     pages.opened(&proxy);
     let start = std::time::Instant::now();
+    for path in &paths {
+        stored(&proxy, path);
+        pages.stored_over_tls(port.addr, path).await;
+    }
     let first = fetch(&proxy).await;
     assert_eq!(first.len(), 12);
     std::thread::sleep(Duration::from_millis(1100));
@@ -463,8 +498,7 @@ fn a_change_answered_during_the_drain_of_a_stop_is_not_undone() {
     };
     let proxy = start();
     for path in ["/changed", "/other"] {
-        get(&proxy, path);
-        assert!(is_hit(&get(&proxy, path)));
+        stored(&proxy, path);
     }
     let mut client = proxy.client();
     client
@@ -485,8 +519,7 @@ fn a_process_that_is_killed_leaves_nothing_to_serve() {
     let dir = tempfile::tempdir().unwrap();
     let mut proxy = pages.cached(dir.path());
     let path = format!("/{LARGE}/a");
-    get(&proxy, &path);
-    assert!(is_hit(&get(&proxy, &path)));
+    stored(&proxy, &path);
     let old = segments(dir.path());
     assert!(!old.is_empty());
     proxy.signal(libc::SIGKILL);
