@@ -703,6 +703,103 @@ fn authorization_reads_and_stores_only_what_the_origin_shares() {
     assert_eq!(origin.count(), 9);
 }
 
+/// An origin that greets the user whose session the Cookie names, and says `lines`.
+fn greeting(lines: &'static str) -> Noting {
+    Noting::answering(move |request| {
+        let cookie = request.header("cookie").unwrap_or("nobody").to_owned();
+        ok(lines, cookie)
+    })
+}
+
+const ALICE: &str = "Cookie: sid=alice; lang=en";
+const BOB: &str = "Cookie: sid=bob; lang=en";
+
+/// `ttl` speaks for an origin that does not say whom a page is for.
+#[test]
+fn ttl_does_not_cover_requests_with_a_cookie() {
+    let origin = greeting("ETag: \"a\"");
+    let proxy = origin.cached(json!({ "ttl": "10m", "staleIfError": "1h" }));
+    let get = |lines| get(&proxy, "/", lines).text();
+    for asked in [1, 2] {
+        assert_eq!(get(ALICE), "sid=alice; lang=en");
+        assert_eq!(origin.count(), asked);
+    }
+    assert_eq!(get(BOB), "sid=bob; lang=en");
+    // They stored nothing, and marked nothing.
+    for _ in 0..2 {
+        assert_eq!(get(""), "nobody");
+        assert_eq!(origin.count(), 4);
+    }
+    // What is stored now is for who has no cookie.
+    assert_eq!(get(ALICE), "sid=alice; lang=en");
+    assert_eq!(get(""), "nobody");
+    assert_eq!(origin.count(), 5);
+    let response = ask(&proxy, "HEAD", "/", BOB);
+    assert_eq!((response.status, origin.count()), (200, 6));
+}
+
+#[test]
+fn a_lifetime_of_the_origins_covers_requests_with_a_cookie() {
+    let origin = greeting("Cache-Control: max-age=60");
+    let proxy = origin.cached(json!({ "ttl": "10m" }));
+    for lines in [ALICE, BOB, ""] {
+        assert_eq!(get(&proxy, "/", lines).text(), "sid=alice; lang=en");
+    }
+    assert_eq!(origin.count(), 1);
+}
+
+/// A cookie that the config takes out or writes itself is not the client's, in a step before
+/// or in the cached one.
+#[test]
+fn ttl_covers_the_cookies_the_config_decides() {
+    let origin = greeting("");
+    let step = |headers: Value| {
+        json!({ "proxy": {
+            "to": origin.origin.url(), "headers": headers, "cache": { "ttl": "10m" },
+        } })
+    };
+    let lang = "lang={cookie.lang}";
+    let proxy = Proxy::start(site(json!([
+        { "when": { "path": "/none/*" }, "requestHeaders": { "Cookie": false } },
+        { "when": { "path": "/lang/*" }, "requestHeaders": { "Cookie": lang } },
+        { "when": { "path": "/own/none" }, "proxy": step(json!({ "Cookie": false }))["proxy"] },
+        { "when": { "path": "/own/lang" }, "proxy": step(json!({ "Cookie": lang }))["proxy"] },
+        step(json!({})),
+    ])));
+    for path in ["/none/", "/own/none"] {
+        let before = origin.count();
+        for lines in [ALICE, BOB, ""] {
+            assert_eq!(get(&proxy, path, lines).text(), "nobody", "{path}");
+        }
+        assert_eq!(origin.count() - before, 1, "{path}");
+    }
+    for path in ["/lang/", "/own/lang"] {
+        let before = origin.count();
+        for (lines, body) in [
+            (ALICE, "lang=en"),
+            (BOB, "lang=en"),
+            ("Cookie: sid=carol; lang=pt", "lang=pt"),
+        ] {
+            assert_eq!(get(&proxy, path, lines).text(), body, "{path}");
+        }
+        assert_eq!(origin.count() - before, 2, "{path}");
+    }
+}
+
+/// None of them may be answered with what another gets, which each would find out in its turn.
+#[test]
+fn requests_with_a_cookie_are_not_answered_one_after_the_other() {
+    let origin = Noting::answering(|_| {
+        std::thread::sleep(Duration::from_millis(500));
+        ok("", "page")
+    });
+    let proxy = origin.cached(json!({ "ttl": "10m" }));
+    let started = Instant::now();
+    at_once(&proxy, 12, "/", ALICE);
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_eq!(origin.count(), 12);
+}
+
 #[test]
 fn by_adds_to_what_a_response_depends_on() {
     let origin = Noting::numbering("Cache-Control: max-age=60");

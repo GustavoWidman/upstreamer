@@ -44,6 +44,10 @@ pub(crate) struct Asked {
     /// The request has Authorization: only a response with [`Freshness::authorized`] may be
     /// stored for it or answer it (RFC 9111 §3.5).
     pub authorization: bool,
+    /// The request has a Cookie that is the client's own, so what it gets may be made for one
+    /// user: only a response with [`Freshness::stated`] may be stored for it or answer it. The
+    /// RFC asks for less.
+    pub cookie: bool,
 }
 
 /// Classifies a request. `has_body`: it has content, which the head alone does not say in
@@ -67,6 +71,7 @@ pub(crate) fn classify(req: &RequestHead, has_body: bool) -> Class {
             && fields.get(Known::Range).is_none()
             && !Directives::of(fields).no_store,
         authorization: fields.get(Known::Authorization).is_some(),
+        cookie: fields.has_own(Known::Cookie),
     })
 }
 
@@ -304,6 +309,9 @@ pub(crate) fn storable(
         return Storable::No { for_everyone: true };
     }
 
+    // `no-cache` is a word on reuse too.
+    let stated = stated.is_some() || control.no_cache;
+
     // RFC 9111 §4.2.4: these forbid serving it stale, whatever else allows it.
     let never_stale = validate || control.revalidate;
     let stale_for = |said: Delta, default: u32| match said {
@@ -326,10 +334,11 @@ pub(crate) fn storable(
         ),
         stale_if_error: stale_for(control.stale_if_error, defaults.stale_if_error),
         validate,
+        stated,
         // A lifetime of the config's is not the origin's word on sharing.
-        authorized: (stated.is_some() || control.no_cache) && control.authorized(),
+        authorized: stated && control.authorized(),
     };
-    if !asked.store || (asked.authorization && !freshness.authorized) {
+    if !asked.store || !freshness.shared_with(asked) {
         return Storable::No {
             for_everyone: false,
         };
@@ -453,6 +462,9 @@ pub(crate) struct Freshness {
     pub stale_if_error: u32,
     /// Never used without a successful validation.
     pub validate: bool,
+    /// The origin said itself how it may be reused; the config's lifetime did not stand in. May
+    /// answer requests with a Cookie.
+    pub stated: bool,
     /// May answer requests with Authorization (RFC 9111 §3.5).
     pub authorized: bool,
 }
@@ -470,6 +482,11 @@ pub(crate) enum State {
 }
 
 impl Freshness {
+    /// Whether the response may be stored for the request, and answer it, by whose they are.
+    pub fn shared_with(&self, asked: Asked) -> bool {
+        (self.authorized || !asked.authorization) && (self.stated || !asked.cookie)
+    }
+
     /// `current_age` (RFC 9111 §4.2.3): the value of the Age field of an answer sent `now`.
     pub fn age(&self, now: i64) -> u32 {
         let resident_time = now.saturating_sub(self.received).max(0);
