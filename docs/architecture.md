@@ -25,7 +25,7 @@ Data moves through these types, in the order a request meets them:
 5. `pipeline::handle` picks the site by listener and host, then runs `route::run`. The router
    is a pure function over the plan and the exchange. It returns a `route::Outcome`, with
    every template already expanded into the exchange's arena.
-6. The pipeline answers the outcome with `proxy::forward`, `files::serve`, a local response, a
+6. The pipeline answers the outcome with `proxy::forward`, `cache::answer`, `files::serve`, a local response, a
    redirect or an error. An error status goes through the site's error routes.
 7. `pipeline::finalize` applies the header edits in one fixed order, and the driver writes the
    `pipeline::Response`. Its `body::Body` is a closed enum, so each driver picks the cheapest
@@ -37,7 +37,8 @@ Data moves through these types, in the order a request meets them:
 Features the config does not name are absent from the plan, so the request path never tests
 for them. A single origin without health settings is `plan::Target::Origin`; a site without a
 `limit` step has no `plan::Action::Limit`; a plan without a `metrics` step stores no route
-slot and gives no site an `Observe` for metrics; a plan without `trustedProxies` has no
+slot and gives no site an `Observe` for metrics; a plan without a cached step has no store, and
+its proxy steps are `plan::Terminal::Proxy`, never `Cached`; a plan without `trustedProxies` has no
 `trust`; a plan without in-process ACME has no challenge step.
 
 ## Modules
@@ -91,7 +92,11 @@ command line.
 | `src/files/catalog.rs` | the per-core cache of file facts, descriptors and small files |
 | `src/files/negotiate.rs` | content coding choice, conditionals, ranges, content types |
 | `src/encode.rs` | dynamic compression |
-| `src/cache/policy.rs` | the rules of a shared cache, without IO or a clock: what may be stored, freshness and age, stale answers, the merge of a 304, Vary, `Cache-Status`; no step uses it yet |
+| `src/cache/policy.rs` | the rules of a shared cache, without IO or a clock: what may be stored, freshness and age, stale answers, the merge of a 304, Vary, `Cache-Status` |
+| `src/cache/answer.rs` | a request's way through the cache: the key, hits, the one request that asks the origin for all, stale answers, invalidation |
+| `src/cache/copy.rs`, `record.rs` | an origin's body copied for the store as it passes to the client; the stored form of a head |
+| `src/cache/store/` | the memory: a mapping of a fixed size in segments, the index in shards, each core's view of it, fills, eviction. It knows nothing of HTTP |
+| `src/plan/compile/cache.rs` | `[cache]` and `proxy.cache` to plan: what the key is made of, which steps invalidate |
 | `src/tls/mod.rs` | the certificate store, server and client configs, session tickets, handshakes |
 | `src/tls/record.rs` | the record layer of an established TLS connection: its keys and sequence numbers, sealing and opening in the caller's buffers; a session exports as plain data and is built back from it |
 | `src/tls/schedule.rs` | the TLS 1.3 key schedule after the handshake: the traffic secrets rustls derived, and the keys and secrets that follow from them |
@@ -180,6 +185,38 @@ is the part every version shares, so two versions of the program find the highes
 version both speak, or find that there is none before anything is asked. The control thread
 answers one client at a time and accepts the next after the reload; a client that connects
 meanwhile waits in the socket's queue.
+
+## Response cache
+
+`plan::Terminal::Cached` is a proxy step with `cache`, or a plain one of a site that has such a
+step: the latter only removes what an unsafe method changed. `cache::answer::lookup` answers a
+fresh hit without a wait, a lock or an allocation. Everything else is `answer::fetch`, a boxed
+future, so the state it needs is in no other request's.
+
+The store is one `Arc<Cache>` for all cores, the one table of responses there is. Its bytes are in
+one mapping of `cache.size`, cut into segments that are written once and read without a lock; a
+response on its way out holds its segment, or for a large body its own, so eviction and
+invalidation never cut one short. The index has 1024 shards, each a lock and an epoch. A core keeps
+a page of what the index said of each URL it looked up lately and trusts it while the shard's epoch
+is the same, so a hit costs a map lookup and one atomic read.
+
+A URL's hash is what invalidation goes by; the hash is keyed with a seed of the process, since a
+client picks the URLs. Under it, a response is found by its whole key (the step's digest, the
+scheme, the host, what the config writes into the request, the target) and by the values its `Vary`
+names. Keys are compared in full, never by hash alone.
+
+One request at a time leads the fill of a key; the others wait for its end, on any core, for 5
+seconds at most. The leader's `FillGuard` ends the fill however the request ends: a client that
+leaves wakes the next in line. A fill stores its response only if it is still registered under the
+shard's lock, and an invalidation removes the stored responses and the fills in one step, so a page
+that was read before a `POST` is never stored after it.
+
+The store has one thread of its own, which evicts and has memory ready before a core needs it. A
+core that finds none ready does not wait: the response goes to its client and is not stored.
+`Cache::carry` hands the store of a generation to the next one when the size is the same. The
+control thread shuts a store down when a reload replaces it and when a handover leaves it behind,
+so the memory goes back while the old process drains. A revalidation in the background is a task of
+the core, belongs to no client and ends after 60 seconds.
 
 ## Queues on Epitaph
 
@@ -465,8 +502,8 @@ firewall unless `metrics.openFirewall`), `kubernetes.*` (the package with the fe
 kubeconfig as a systemd credential), `trustedProxies`, and per host `tls.acme` with the
 top-level `acme.stateDirectory` (in-process ACME instead of a `security.acme` certificate, with
 the unit's `StateDirectory`). A host sets one certificate source: `acme`, `acmeCert`, or
-`certFile` with `keyFile`. Load balancing, health and limits are keys of the route steps and
-need no option.
+`certFile` with `keyFile`. Load balancing, health, limits and `cache` are keys of the route steps and
+need no option; the size of the cache is in `settings`.
 
 The flake is built from these files:
 
