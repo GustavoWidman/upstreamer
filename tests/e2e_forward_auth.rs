@@ -462,6 +462,10 @@ async fn the_auth_request_describes_the_clients() {
         "X_Original_Method: OPTIONS",
         "X-Rewrite-Url: /public",
         "X-Real-IP: 6.6.6.6",
+        "X_Real_IP: 6.6.6.6",
+        "X.Real.IP: 6.6.6.6",
+        "X-Real.IP: 6.6.6.6",
+        "CF.Connecting-IP: 6.6.6.6",
         "Forwarded: for=6.6.6.6",
     ];
     let before = sso.count();
