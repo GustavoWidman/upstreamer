@@ -308,12 +308,14 @@ impl<M: Meta> Store<M> {
         match &self.disk {
             None => self.shutdown(),
             Some(disk) => {
+                // Before the phase: what is told from then on comes after it in the queue.
+                disk.ask(Job::HandOver(token));
+                self.enter(Phase::Loading, Phase::HandedOver);
                 self.enter(Phase::Open, Phase::HandedOver);
                 for shard in &self.shards {
                     let _index = shard.lock();
                     shard.bump();
                 }
-                disk.ask(Job::HandOver(token));
             }
         }
     }

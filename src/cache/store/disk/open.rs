@@ -168,6 +168,16 @@ impl<M: Meta> Thread<M> {
         });
     }
 
+    /// Makes the file through which the process with `token` is told what changes.
+    fn begin_to_tell(&mut self, token: Token) {
+        let teller = Teller::new(&self.files.dir, token);
+        let teller = teller.inspect_err(|e| {
+            self.files
+                .report("the new process cannot be told of changes", e);
+        });
+        self.teller = teller.ok();
+    }
+
     pub(super) fn tell(&mut self, url: &[u8]) {
         if let Some(Err(e)) = self.teller.as_mut().map(|teller| teller.tell(url)) {
             self.files
@@ -254,7 +264,14 @@ impl<M: Meta> Thread<M> {
             {
                 Err(RecvTimeoutError::Timeout) => return true,
                 Err(RecvTimeoutError::Disconnected) => return false,
-                Ok(Job::Discard | Job::Save(_) | Job::HandOver(_) | Job::End) => return false,
+                Ok(Job::HandOver(token)) => {
+                    if let Some(store) = self.store.upgrade() {
+                        store.enter(Phase::Loading, Phase::HandedOver);
+                    }
+                    self.begin_to_tell(token);
+                    return false;
+                }
+                Ok(Job::Discard | Job::Save(_) | Job::End) => return false,
                 Ok(job) => drop(job),
             }
         }
@@ -302,12 +319,7 @@ impl<M: Meta> Thread<M> {
         store.enter(Phase::Open, end);
         // The next process hears this one with an index or without.
         if let Some(token) = token {
-            let teller = Teller::new(&self.files.dir, token);
-            let teller = teller.inspect_err(|e| {
-                self.files
-                    .report("the new process cannot be told of changes", e);
-            });
-            self.teller = teller.ok();
+            self.begin_to_tell(token);
         }
         self.listen(store);
         if !self.listeners.is_empty() {

@@ -1448,3 +1448,26 @@ fn an_index_for_a_successor_does_not_wait_for_the_disk() {
     assert!(left, "nothing was to be written out");
     assert!(index_of(store.path()).exists());
 }
+
+/// Its store waits for the directory, which another process has.
+#[test]
+fn a_process_whose_store_never_opened_tells_what_changes_too() {
+    let first = store();
+    let second = open_in(first.path());
+    assert!(second.is(Phase::Loading));
+    let token = Token::new();
+    second.hand_over(token);
+    eventually("it says that it still runs", || tellers(first.path()) == 1);
+    first.stop(STOP);
+    let (third, local) = succeed(first.path(), Some(token));
+    for url in ["/a", "/b"] {
+        assert!(put_url(&third, url, b"a", b"body"));
+    }
+    second.changed(b"/a");
+    eventually("the change is heard", || !has(&local, "/a"));
+    assert!(has(&local, "/b"));
+    second.leave(STOP);
+    eventually("its end is heard", || tellers(first.path()) == 0);
+    assert!(has(&local, "/b"));
+    third.shutdown();
+}
