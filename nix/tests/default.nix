@@ -22,6 +22,9 @@
 #   a stop during the handover, a config-only switch, a unit change, and switches whose reload
 #   fails (a package that cannot serve, a config that does not load), which fail and leave the
 #   running proxy serving.
+# - vm-cache: the response cache on disk: its directory under the unit's sandbox, a restart with the
+#   origin gone, a switch to another package that keeps what is stored, a kill, and a file system
+#   that is full.
 # - vm-bench-net: the benchmark's emulated network, built and checked by an unprivileged user
 #   (`bench netcheck`), and a short `bench run` of upstreamer across it.
 # - vm-bench-client: bench/client, the open-loop load generator, against upstreamer, nginx and h2o
@@ -58,6 +61,7 @@
         vm-heimdall = test ./heimdall.nix;
         vm-forward-auth = test ./forward-auth.nix;
         vm-upgrade = test ./upgrade.nix;
+        vm-cache = test ./cache.nix;
         vm-bench-net = pkgs.testers.runNixOSTest (
           import ./bench-net.nix (args // { bench = self'.packages.bench-net; })
         );
