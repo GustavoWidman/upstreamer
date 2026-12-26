@@ -678,6 +678,37 @@ let
           stateDirectory = null;
         };
       };
+      cache-on-disk = {
+        module.imports = [
+          plain
+          { services.upstreamer.settings.cache.path = "/var/cache/upstreamer"; }
+        ];
+        get = c: {
+          inherit (settings c) cache;
+          inherit (unit c) CacheDirectory CacheDirectoryMode;
+          writable = (unit c).ReadWritePaths or null;
+        };
+        want = {
+          cache.path = "/var/cache/upstreamer";
+          CacheDirectory = "upstreamer";
+          CacheDirectoryMode = "0700";
+          writable = null;
+        };
+      };
+      cache-on-another-disk = {
+        module.imports = [
+          plain
+          { services.upstreamer.settings.cache.path = "/mnt/fast/cache"; }
+        ];
+        get = c: {
+          directory = (unit c).CacheDirectory or null;
+          writable = (unit c).ReadWritePaths;
+        };
+        want = {
+          directory = null;
+          writable = [ "-/mnt/fast/cache" ];
+        };
+      };
       trusted-proxies = {
         module.imports = [
           plain

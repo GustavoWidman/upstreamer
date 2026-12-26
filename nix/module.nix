@@ -519,9 +519,20 @@
 
       logDir = "/var/log/upstreamer";
       logPaths = unique (map (v: v.accessLog.path) (filter (v: v.accessLog.enable) vhosts));
-      # Directories of logs outside the LogsDirectory, made writable through ProtectSystem
-      # ("-": a directory that does not exist does not fail the unit).
+      # Directories of logs outside the LogsDirectory.
       outsideLogDirs = unique (map dirOf (filter (p: dirOf p != logDir) logPaths));
+
+      # Where stored responses are kept, when that is on disk. Under /var/cache, systemd makes the
+      # directory, for the service's user alone.
+      cachePath = settings.cache.path or null;
+      cacheDir =
+        if cachePath != null && lib.hasPrefix "/var/cache/" cachePath then
+          lib.removePrefix "/var/cache/" cachePath
+        else
+          null;
+      # What else the proxy writes to, made writable through ProtectSystem ("-": a directory that
+      # does not exist does not fail the unit).
+      writablePaths = outsideLogDirs ++ optional (cachePath != null && cacheDir == null) cachePath;
 
       # The metrics endpoint is a site of its own, on its own listener, so no virtual host's
       # routes, TLS or access rules apply to it.
@@ -823,9 +834,11 @@
             Top-level settings of upstreamer's config file, merged over what the module
             generates: `timeouts` (`header`, `keepAlive`, `shutdown`; durations such
             as `"300ms"`, `"5s"`, `"2m"`, `"1h"`), `limits` (`maxHeadBytes`,
-            `maxHeaderFields`, `maxStreams`, `maxBody`) and `cache` (`size`, `maxObject`: the
-            memory for stored responses). `docs/config.md` in the upstreamer
-            repository lists every key.
+            `maxHeaderFields`, `maxStreams`, `maxBody`) and `cache` (`size`, `maxObject`,
+            `path`, `memory`: the memory for stored responses, or the directory). A
+            `cache.path` under `/var/cache/` is made by systemd, as the service's
+            `CacheDirectory`; any other must exist and be writable for the service's dynamic
+            user. `docs/config.md` in the upstreamer repository lists every key.
           '';
         };
 
@@ -1034,7 +1047,9 @@
               cfg.kubernetes.kubeconfig != null
             ) "kubeconfig:${cfg.kubernetes.kubeconfig}";
             Environment = optional (cfg.kubernetes.kubeconfig != null) "KUBECONFIG=%d/kubeconfig";
-            ReadWritePaths = mkIf (outsideLogDirs != [ ]) (map (d: "-${d}") outsideLogDirs);
+            CacheDirectory = mkIf (cacheDir != null) cacheDir;
+            CacheDirectoryMode = mkIf (cacheDir != null) "0700";
+            ReadWritePaths = mkIf (writablePaths != [ ]) (map (d: "-${d}") writablePaths);
             # @system-service keeps sched_setaffinity (worker pinning).
             SystemCallFilter = [
               "@system-service"
