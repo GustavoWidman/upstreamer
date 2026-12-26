@@ -59,7 +59,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use std::future::{Future, poll_fn};
 use std::io::{self, IoSlice};
 use std::os::fd::AsFd;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -581,7 +581,7 @@ async fn write_response(
             }
             written
         }
-        Body::File(file) => send_file(core, io, out, file, sent).await,
+        Body::File(file) => send_file(core, io, buf, out, file, sent).await,
         Body::Upstream(mut upstream) => {
             let rewrite = match (upstream.track.framing(), version) {
                 (Framing::Chunked, Version::Http10) => Rewrite::Unchunk,
@@ -598,7 +598,7 @@ async fn write_response(
         }
         mut stream @ (Body::Encoded(_) | Body::Cached(_) | Body::Filling(_)) => {
             let chunked = framing == OutFraming::Chunked && version != Version::Http10;
-            send_stream(core, io, out, &mut stream, chunked, sent).await
+            send_stream(core, io, buf, out, &mut stream, chunked, sent).await
         }
     };
     wrote.map_err(Close::Io)?;
@@ -645,6 +645,7 @@ fn head_only_framing(local: bool, head: &ResponseHead, body: &Body) -> OutFramin
 async fn send_file(
     core: &Core,
     io: &mut Transport,
+    buf: &mut BytesMut,
     head: &[u8],
     file: FileBody,
     sent: &mut u64,
@@ -652,7 +653,7 @@ async fn send_file(
     let sock = match io {
         Transport::Plain(sock) | Transport::Ktls(sock) => sock,
         Transport::Tls(_) => {
-            return send_stream(core, io, head, &mut Body::File(file), false, sent).await;
+            return send_stream(core, io, buf, head, &mut Body::File(file), false, sent).await;
         }
     };
     sock.write_all_vectored(&mut [IoSlice::new(head)]).await?;
@@ -679,9 +680,13 @@ async fn write(io: &mut Transport, bufs: &mut [IoSlice<'_>], last: bool) -> io::
 /// A body read chunk by chunk after `head`, each chunk written before the next is read.
 /// `chunked` frames the chunks; without it the body's length or the close delimits it. `sent`
 /// counts the bytes written after the head, chunk syntax included.
+///
+/// While the origin has no piece ready, the client has the head and is watched: one that leaves
+/// ends the body. What it sends meanwhile is kept in `buf`.
 async fn send_stream(
     core: &Core,
     io: &mut Transport,
+    buf: &mut BytesMut,
     mut head: &[u8],
     body: &mut Body,
     chunked: bool,
@@ -689,7 +694,25 @@ async fn send_stream(
 ) -> io::Result<()> {
     let mut size = [0u8; 18];
     loop {
-        let chunk = body.next_chunk(core).await?;
+        let chunk = {
+            let mut next = pin!(body.next_chunk(core));
+            match poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await {
+                Poll::Ready(chunk) => chunk?,
+                Poll::Pending => {
+                    if !head.is_empty() {
+                        io.write_all_vectored(&mut [IoSlice::new(head)]).await?;
+                        head = &[];
+                    }
+                    tokio::select! {
+                        biased;
+                        chunk = next => chunk?,
+                        () = relay::closed(io, buf) => {
+                            return Err(io::ErrorKind::BrokenPipe.into());
+                        }
+                    }
+                }
+            }
+        };
         let data = chunk.as_deref().unwrap_or_default();
         let mut slices = relay::framed(head, data, chunked, chunk.is_none(), &mut size);
         let len: usize = slices.iter().map(|s| s.len()).sum();

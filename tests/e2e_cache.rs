@@ -1273,6 +1273,74 @@ async fn a_stream_that_is_reset_leaves_its_place_to_the_next() {
     }
 }
 
+/// An origin that sends the head of a page and then nothing, and counts the proxies that left.
+fn silent() -> (Origin, Arc<AtomicUsize>) {
+    let left = Arc::new(AtomicUsize::new(0));
+    let origin = Origin::start({
+        let left = left.clone();
+        move |stream, _| {
+            let mut conn = Client::over(stream);
+            while conn.request().is_some() {
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\
+                            Cache-Control: max-age=60\r\nContent-Length: 5000\r\n\r\n";
+                conn.send(head.as_bytes()).unwrap();
+                conn.rest();
+                left.fetch_add(1, SeqCst);
+                return;
+            }
+        }
+    });
+    (origin, left)
+}
+
+/// Ways to pass a body on, the plain one first.
+fn ways(to: &str) -> Vec<Value> {
+    let encode = json!({ "encode": ["gzip"] });
+    vec![
+        json!([{ "proxy": to }]),
+        json!([{ "proxy": { "to": to, "cache": true } }]),
+        json!([encode, { "proxy": to }]),
+        json!([encode, { "proxy": { "to": to, "cache": true } }]),
+    ]
+}
+
+/// The client has the head at once, and the request to the origin ends with it.
+#[test]
+fn a_client_that_leaves_a_silent_origin_is_noticed() {
+    let (origin, left) = silent();
+    for (i, routes) in ways(&origin.url()).into_iter().enumerate() {
+        let proxy = Proxy::start(site(routes.clone()));
+        let mut client = proxy.client();
+        client
+            .send(b"GET / HTTP/1.1\r\nHost: test\r\nAccept-Encoding: gzip\r\n\r\n")
+            .unwrap();
+        assert!(client.head().unwrap().contains("200"), "{routes}");
+        assert_eq!(left.load(SeqCst), i);
+        drop(client);
+        eventually("the proxy leaves too", || left.load(SeqCst) == i + 1);
+    }
+}
+
+/// The stream ends, and its connection goes on.
+#[tokio::test]
+async fn a_stream_that_is_reset_while_the_origin_is_silent_is_noticed() {
+    let (origin, left) = silent();
+    for (i, routes) in ways(&origin.url()).into_iter().enumerate() {
+        let (_proxy, port) = tls_proxy(routes.clone());
+        let mut client = H2::connect(port.addr, HOST).await.unwrap();
+        let cut = tokio::time::timeout(Duration::from_millis(400), client.get("/")).await;
+        assert!(cut.is_err(), "the origin says no more");
+        // The client's own task tells the proxy, so this must not block.
+        for _ in 0..200 {
+            if left.load(SeqCst) > i {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(left.load(SeqCst), i + 1, "{routes}");
+    }
+}
+
 #[test]
 fn a_waiting_request_asks_again_when_the_origin_cut_the_body_short() {
     let origin = Halting::new("Cache-Control: max-age=60", false);
