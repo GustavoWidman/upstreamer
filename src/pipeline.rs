@@ -91,6 +91,7 @@ pub(crate) async fn handle(
         crate::trust::resolve(trust, ex);
     }
     let mut log = site.observe.as_ref().map(|o| observe::start(o, ex));
+    ex.pending.max_body = plan.server.max_body;
 
     let outcome = {
         let mut regex = core.regex.borrow_mut();

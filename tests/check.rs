@@ -610,6 +610,45 @@ fn corpus() -> Vec<(&'static str, String, &'static str, &'static str)> {
 }
 
 #[test]
+fn a_body_limit_that_is_no_size_or_in_an_error_route_is_rejected() {
+    const FORMS: &str = r#"an integer of bytes or "<integer>(KiB|MiB|GiB|KB|MB|GB)""#;
+    let step = |value: &str| site(&format!(r#"[{{"name":"up","maxBody":{value}}}]"#));
+    for (json, want) in [
+        (
+            r#"{"version":1,"limits":{"maxBody":"10M"},"sites":[]}"#.to_owned(),
+            format!(r#"/limits/maxBody: invalid size "10M": want {FORMS}"#),
+        ),
+        (
+            r#"{"version":1,"limits":{"maxBody":false},"sites":[]}"#.to_owned(),
+            format!("/limits/maxBody: invalid type: boolean `false`, expected {FORMS}"),
+        ),
+        (
+            step(r#""1.5GiB""#),
+            format!(r#"/sites/0/routes/0/maxBody: a/up: invalid size "1.5GiB": want {FORMS}"#),
+        ),
+        (
+            step("-1"),
+            format!(
+                "/sites/0/routes/0/maxBody: a/up: invalid value: integer `-1`, expected {FORMS}, or false for no limit"
+            ),
+        ),
+        (
+            r#"{"version":1,"sites":[{"name":"a","hosts":["a.example"],"errors":[{"routes":[{"maxBody":1}]}]}]}"#
+                .to_owned(),
+            "/sites/0/errors/0/routes/0/maxBody: a/errors[0]/0: `maxBody` is not allowed in an error route: the request it handles is forwarded without its body".to_owned(),
+        ),
+    ] {
+        for (format, text) in [("json", json.clone()), ("toml", convert_to_toml(&json))] {
+            let found: Vec<String> = diagnostics_of(format, &text)
+                .iter()
+                .map(|d| split_position(d).0)
+                .collect();
+            assert_eq!(found, [want.as_str()], "{text}");
+        }
+    }
+}
+
+#[test]
 fn the_same_mistake_gives_the_same_diagnostics_in_json_and_toml() {
     let cases = corpus();
     assert_eq!(cases.len(), 20);
