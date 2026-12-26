@@ -215,7 +215,10 @@ shard's lock, and an invalidation removes the stored responses and the fills in 
 that was read before a `POST` is never stored after it.
 
 The store has one thread of its own, which evicts and has memory ready before a core needs it. A
-core that finds none ready does not wait: the response goes to its client and is not stored.
+core that finds none ready does not wait: the response goes to its client, is not stored, and is
+counted in `upstreamer_cache_no_room_total`. A segment that was evicted is free once the last body
+read from it has been sent, so enough clients that read very slowly leave the thread nothing to make
+ready until they are done. Hits do not need it and go on.
 `Cache::carry` hands the store of a generation to the next one when the size is the same. The
 control thread shuts a store down when a reload replaces it and when a handover leaves it behind,
 so the memory goes back while the old process drains. A revalidation in the background is a task of
