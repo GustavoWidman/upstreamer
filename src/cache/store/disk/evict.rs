@@ -40,7 +40,8 @@ impl<M: Meta> Thread<M> {
                 None => {
                     self.moving = None;
                     drop(segment);
-                    // Those that hold it still look at their pages now.
+                    // The cores that hold it still look at their pages now.
+                    store.evicted.send_modify(|_| {});
                     self.resting = Some(Instant::now() + Duration::from_millis(50));
                     self.close_files();
                 }
