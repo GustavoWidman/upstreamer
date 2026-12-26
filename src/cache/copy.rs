@@ -45,9 +45,10 @@ impl Filling {
         self.copy.is_some()
     }
 
-    /// The next piece, and whether it is the last thing the origin sends. The response is
-    /// stored by the time its last piece is returned, as a writer that knows the length does
-    /// not ask for more.
+    /// The next piece, and whether it is the last thing the origin sends. The copy is complete
+    /// by the time the last piece is returned, as a writer that knows the length does not ask for
+    /// more: it is stored then, or on its way to the disk, and whoever asks before it is there
+    /// waits for it.
     pub async fn next_chunk(&mut self) -> (io::Result<Option<Bytes>>, bool) {
         let next = self.body.next_chunk().await;
         self.pass(&next);
