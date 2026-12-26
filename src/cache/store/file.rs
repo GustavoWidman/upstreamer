@@ -35,6 +35,9 @@ pub(super) struct Files {
     closing: Sender<Closing>,
     /// The disk thread, once it runs.
     pub thread: OnceLock<Thread>,
+    /// What the system reports the next time that something is to be written out.
+    #[cfg(test)]
+    pub breaks: Mutex<Option<io::Error>>,
 }
 
 /// A file that nobody reads any more.
@@ -59,6 +62,8 @@ impl Files {
             kept: AtomicBool::new(false),
             closing,
             thread: OnceLock::new(),
+            #[cfg(test)]
+            breaks: Mutex::default(),
         }
     }
 
@@ -81,6 +86,15 @@ impl Files {
 
     pub fn errors(&self) -> u64 {
         self.errors.load(Relaxed)
+    }
+
+    /// Waits until the disk has what was written to `file`.
+    pub fn sync(&self, file: &File) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(error) = self.breaks.lock().unwrap().take() {
+            return Err(error);
+        }
+        file.sync_data()
     }
 
     /// Counts an error of the disk, and keeps it for the log.
@@ -194,7 +208,7 @@ impl SegmentFile {
     }
 
     pub fn sync(&self) -> io::Result<()> {
-        self.file.sync_data()
+        self.files.sync(&self.file)
     }
 
     /// Starts writing `start..start + len` out, after waiting for the `len` bytes before it, so
@@ -227,6 +241,10 @@ impl SegmentFile {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (start, len);
+        #[cfg(test)]
+        if let Some(error) = self.files.breaks.lock().unwrap().take() {
+            return Err(error);
+        }
         Ok(())
     }
 

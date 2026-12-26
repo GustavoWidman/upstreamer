@@ -368,6 +368,37 @@ fn a_file_that_cannot_be_written_out_is_not_read_again() {
     assert!(!Arc::ptr_eq(&next, &segment));
 }
 
+/// The system may report a full disk for bytes that it took before, and drops them then as it does
+/// after any other error.
+#[test]
+fn what_the_system_could_not_write_out_is_not_served_whatever_the_reason() {
+    for errno in [libc::EIO, libc::ENOSPC] {
+        let breaks = |store: &Store<u32>| {
+            let files = &store.disk.as_ref().unwrap().files;
+            *files.breaks.lock().unwrap() = Some(io::Error::from_raw_os_error(errno));
+        };
+        // At a sync.
+        let store = store();
+        breaks(&store);
+        put_url(&store, "/a", b"a", &pattern(1, 300_000));
+        eventually("its object goes", || {
+            let stats = store.stats();
+            (stats.objects, stats.disk_errors) == (0, Some(1))
+        });
+        // While more is added to the file.
+        let store = store_of(8, 9 * MIB);
+        let local = Local::new(store.clone());
+        for url in 0..9 {
+            let body = pattern(url, 900_000);
+            assert!(put_url(&store, &format!("/{url}"), b"a", &body));
+        }
+        breaks(&store);
+        assert!(!put_url(&store, "/9", b"a", &pattern(9, 900_000)));
+        assert!((0..9).all(|url| !has(&local, &format!("/{url}"))));
+        assert_eq!(store.stats().disk_errors, Some(1));
+    }
+}
+
 /// What a thread that keeps nothing dirty for long leaves to lose.
 #[test]
 fn what_is_written_is_synced_within_seconds() {
