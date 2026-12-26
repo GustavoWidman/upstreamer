@@ -43,6 +43,15 @@ def cpulist(cpus: tuple[int, ...]) -> str:
     return ",".join(map(str, cpus))
 
 
+def parse_cpulist(text: str) -> set[int]:
+    """The CPUs of a list as Linux writes it, such as `0-3,8`."""
+    out = set()
+    for part in text.split(","):
+        lo, _, hi = part.partition("-")
+        out |= set(range(int(lo), int(hi or lo) + 1))
+    return out
+
+
 @dataclass(frozen=True)
 class Profile:
     name: str

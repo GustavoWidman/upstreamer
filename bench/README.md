@@ -50,6 +50,9 @@ req/s}}`), `--paths` (network path profiles, default `loopback`).
 One host, three roles on disjoint vCPU sets, pinned with `taskset`. Each role
 runs in its own transient systemd user scope, so CPU seconds and peak memory
 come from its cgroup and cover every process and thread it spawns.
+A server can undo the pinning by setting an affinity of its own, so once it
+answers, the harness reads which CPUs its threads may run on, and the run fails
+when one is not the role's.
 
 | Profile | proxy | origin | load generator | spare (client-heavy scenarios) |
 |---|---|---|---|---|

@@ -29,6 +29,13 @@ def _argv(ctx: Context) -> list[str]:
     return [exe("trafficserver", "traffic_server"), f"--run-root={runroot}"]
 
 
+def _env(ctx: Context) -> dict[str, str]:
+    """Traffic Server gives each thread an affinity through hwloc, at the least to the whole machine,
+    which undoes the harness's pinning. hwloc binds nothing on a made-up machine, and this one
+    has as many CPUs as the profile."""
+    return {"HWLOC_SYNTHETIC": f"pu:{ctx.workers}"}
+
+
 SERVER = Server(
     name="trafficserver",
     tool="trafficserver",
@@ -39,8 +46,9 @@ SERVER = Server(
     features=frozenset({Feature.CACHE}),
     feature_template="trafficserver.config",
     argv=_argv,
+    env=_env,
     feature_tuning=(
-        "traffic_server alone, without traffic_manager; exec_thread.limit = profile vCPUs, affinity left to the harness; "
+        "traffic_server alone, without traffic_manager; exec_thread.limit = profile vCPUs, affinity left to the harness (HWLOC_SYNTHETIC); "
         "exec_thread.listen 1, a SO_REUSEPORT listener per thread",
         "cache: ram_cache.size 1 GiB (default about 10 MB per GB of storage) over a 1 GiB storage file, which Traffic "
         "Server cannot run without; ram_cache_cutoff 4 MiB, LRU with its seen filter (defaults)",

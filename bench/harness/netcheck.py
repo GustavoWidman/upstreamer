@@ -57,14 +57,6 @@ class Checks:
         print(f"{'ok  ' if ok else 'FAIL'}  {self.path}  {name}: {detail}", flush=True)
 
 
-def _cpus(text: str) -> set[int]:
-    out = set()
-    for part in text.split(","):
-        lo, _, hi = part.partition("-")
-        out |= set(range(int(lo), int(hi or lo) + 1))
-    return out
-
-
 def _status(pid: int) -> dict[str, str]:
     fields = {}
     for line in Path(f"/proc/{pid}/status").read_text().splitlines():
@@ -89,7 +81,7 @@ def check_entry(checks: Checks, net: Namespaces, role: str, scope) -> None:
         if int(st["CapEff"], 16):
             problems.append(f"pid {pid} holds capabilities {st['CapEff']}")
         # A server may pin its threads or workers to some of its CPUs, never to others.
-        if not _cpus(st["Cpus_allowed_list"]) <= want:
+        if not t.parse_cpulist(st["Cpus_allowed_list"]) <= want:
             problems.append(f"pid {pid} may run on CPUs {st['Cpus_allowed_list']}")
     checks.add(
         f"entry {role}",
