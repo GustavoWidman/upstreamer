@@ -681,8 +681,13 @@ The directory is made if it is not there, for the user upstreamer runs as and no
 bodies are in it as the origin sent them, and after a stop so are the heads and the keys, with the
 values that `by` and the config's own headers put into those. In a systemd unit with `DynamicUser`
 or `ProtectSystem`, `CacheDirectory=upstreamer` gives the service `/var/cache/upstreamer`. On NixOS
-the module does that for any `path` under `/var/cache/`; a directory elsewhere has to be writable
-for the service's user.
+the module does that for any `path` under `/var/cache/`.
+
+**Nobody else may write to the directory**, or they choose what is served. For a service with a
+dynamic user, a directory elsewhere belongs to a group of its own with mode `0770`, and the unit has
+that group in `SupplementaryGroups`. Files that another user owns or could have written to are not
+loaded: the cache starts empty and logs why. So it does if the dynamic user has another number than
+before.
 
 **What takes memory** is each response's key and head, for which `memory` is the bound, with 220
 bytes of index beside. At a kilobyte for both, the 64 MiB that are the default hold some 60,000

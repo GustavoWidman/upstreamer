@@ -837,8 +837,11 @@
             `maxHeaderFields`, `maxStreams`, `maxBody`) and `cache` (`size`, `maxObject`,
             `path`, `memory`: the memory for stored responses, or the directory). A
             `cache.path` under `/var/cache/` is made by systemd, as the service's
-            `CacheDirectory`; any other must exist and be writable for the service's dynamic
-            user. `docs/config.md` in the upstreamer repository lists every key.
+            `CacheDirectory`. Any other must exist, and belong to a group of its own with mode
+            `0770` that is also in
+            `systemd.services.upstreamer.serviceConfig.SupplementaryGroups`: the service has a
+            dynamic user, and whoever else can write to the directory chooses what is served.
+            `docs/config.md` in the upstreamer repository lists every key.
           '';
         };
 

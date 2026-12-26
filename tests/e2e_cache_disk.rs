@@ -4,6 +4,7 @@
 mod support;
 
 use serde_json::{Value, json};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -524,6 +525,9 @@ fn a_cache_that_an_earlier_version_left_is_served() {
         let from = entry.unwrap().path();
         let to = dir.path().join(from.file_name().unwrap());
         std::fs::copy(&from, &to).unwrap();
+        // As a store makes them, whatever a checkout does.
+        let mode = std::fs::Permissions::from_mode(0o600);
+        std::fs::set_permissions(&to, mode).unwrap();
         if to.extension().is_some_and(|e| e == "seg") {
             // Kept without the zeros at its end.
             let file = std::fs::OpenOptions::new().write(true).open(to).unwrap();

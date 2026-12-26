@@ -264,7 +264,9 @@ A store starts in the phase `Loading`: nothing is found and nothing is stored, a
 noted. The thread takes the lock, reads the index **and deletes it before it goes by it**, because
 from then on it says less and less of what is true. It opens the files, puts the responses into the
 index in memory, deletes every other file, removes what was noted meanwhile, and the phase is
-`Open`. Without an index, as after a crash, there is nothing to load and all files are deleted.
+`Open`. Without an index, as after a crash, there is nothing to load and all files are deleted. What
+it opens is no link, belongs to the process's user and is writable for nobody else; an index that is
+not is as good as none.
 
 A stop writes the index last, when no core serves any more, and names only files that are synced. At
 a handover the old process first starts to drain and then leaves an index for the new one, which
@@ -281,7 +283,7 @@ have a token, which the old process makes for the handover and passes in the doc
   is free, which is when the old process has ended. A file that has grown past 1 MiB is emptied,
   which stands for "every URL, until the end". So does one that nobody locks and that lacks the mark
   a process writes when it has told everything: it was killed, or its disk was too slow.
-- A new process reads every such file it finds, whoever wrote it and with an index or without. It has
+- A new process reads every such file of its user that it finds, with an index or without. It has
   asked the origin for pages that an old process may still change, also one two upgrades before.
 - While a process still reads such a file, it leaves no index itself: after a stop, nobody would hear
   the rest.

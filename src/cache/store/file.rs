@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io;
 use std::mem::ManuallyDrop;
 use std::os::fd::{AsFd, BorrowedFd};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::Sender;
@@ -169,6 +169,40 @@ pub(super) fn id_of(name: &Path) -> Option<u64> {
     (name == Path::new(&name_of(id))).then_some(id)
 }
 
+/// Opens a file that a store before this one left. An error of the kind `PermissionDenied` unless
+/// it is this user's and nobody else can write to it: where others can write to the directory,
+/// someone else may have put it there.
+pub(super) fn open_own(path: &Path) -> io::Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    // A pipe would have this wait for someone who writes to it.
+    options
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .and_then(|file| {
+            let found = file.metadata()?;
+            match found.is_file() && is_own(found.uid(), found.mode()) {
+                true => Ok(file),
+                false => Err(foreign()),
+            }
+        })
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => foreign(),
+            _ => e,
+        })
+}
+
+fn foreign() -> io::Error {
+    let why = "a file there is not this user's alone";
+    io::Error::new(io::ErrorKind::PermissionDenied, why)
+}
+
+/// Whether a file of `uid` with `mode` can only have been written by this user.
+fn is_own(uid: u32, mode: u32) -> bool {
+    // SAFETY: a system call that takes nothing and cannot fail.
+    uid == unsafe { libc::geteuid() } && mode & 0o022 == 0
+}
+
 /// The file of one segment.
 pub(super) struct SegmentFile {
     pub id: u64,
@@ -193,13 +227,8 @@ impl SegmentFile {
 
     /// The file `id` that a store before this one wrote. An error unless it is `len` bytes long.
     pub fn open(files: &Arc<Files>, id: u64, len: usize) -> io::Result<SegmentFile> {
-        let mut options = std::fs::OpenOptions::new();
-        let file = options
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(files.path_of(id))?;
-        let found = file.metadata()?;
-        if !found.is_file() || found.len() != len as u64 {
+        let file = open_own(&files.path_of(id))?;
+        if file.metadata()?.len() != len as u64 {
             return Err(io::Error::other("another length than it had"));
         }
         Ok(SegmentFile::of(files, id, file, len))
@@ -332,4 +361,18 @@ pub(super) fn is_full(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_another_user_owns_or_may_write_to_is_not_ones_own() {
+        // SAFETY: as above.
+        let me = unsafe { libc::geteuid() };
+        assert!(is_own(me, 0o100_600) && is_own(me, 0o100_644));
+        assert!(!is_own(me + 1, 0o100_600));
+        assert!(!is_own(me, 0o100_660) && !is_own(me, 0o100_602));
+    }
 }
