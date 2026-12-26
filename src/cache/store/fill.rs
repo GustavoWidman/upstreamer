@@ -5,7 +5,7 @@
 //! at its end. A follower holds a [`Follow`] and waits, on any core. The guard's end is the
 //! fill's end, whatever led to it: dropping it wakes every follower.
 
-use super::index::{Joined, MAX_VARIANTS, Slot};
+use super::index::{Joined, MAX_VARIANTS, Slot, Used};
 use super::segment::Extent;
 use super::{Object, Store};
 use smallvec::smallvec;
@@ -97,6 +97,8 @@ pub(crate) struct FillGuard<M: Copy + Send + Sync + 'static> {
     store: Arc<Store<M>>,
     uri: u64,
     key: Arc<[u8]>,
+    /// Where the URL starts in the key.
+    url: usize,
     version: u64,
     state: watch::Sender<State<M>>,
     head: Option<Arc<Head<M>>>,
@@ -117,16 +119,18 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
     /// it did find, when that one cannot be served as it is. `matches` is asked about stored
     /// objects, as in [`super::Local::lookup`], and `shares` about the heads of fills in flight:
     /// whether the request could be answered with that response as soon as it is stored. Both
-    /// are asked under a lock. `Alone` once the store has shut down.
+    /// are asked under a lock. The URL is what `key` has from `url` on. `Alone` once the store has
+    /// shut down.
     pub fn fill(
         self: &Arc<Self>,
         uri: u64,
         key: &[u8],
+        url: usize,
         stale: Option<&Object<M>>,
         matches: impl Fn(&[u8], &M) -> bool,
         shares: impl Fn(&[u8], &M) -> bool,
     ) -> Role<M> {
-        self.role(uri, key, stale, matches, Some(shares))
+        self.role(uri, key, url, stale, matches, Some(shares))
     }
 
     /// [`Store::fill`] for a request that found `stale` and that no response another waits for
@@ -136,22 +140,24 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
         self: &Arc<Self>,
         uri: u64,
         key: &[u8],
+        url: usize,
         stale: &Object<M>,
         matches: impl Fn(&[u8], &M) -> bool,
     ) -> Role<M> {
         let shares = None::<fn(&[u8], &M) -> bool>;
-        self.role(uri, key, Some(stale), matches, shares)
+        self.role(uri, key, url, Some(stale), matches, shares)
     }
 
     fn role(
         self: &Arc<Self>,
         uri: u64,
         key: &[u8],
+        url: usize,
         stale: Option<&Object<M>>,
         matches: impl Fn(&[u8], &M) -> bool,
         shares: Option<impl Fn(&[u8], &M) -> bool>,
     ) -> Role<M> {
-        if self.closed.load(Relaxed) {
+        if self.closed.load(Relaxed) || key.len() > Used::MAX_KEY {
             return Role::Alone;
         }
         let key: Arc<[u8]> = key.into();
@@ -173,6 +179,7 @@ impl<M: Copy + Send + Sync + 'static> Store<M> {
                     store: self.clone(),
                     uri,
                     key,
+                    url,
                     version,
                     state,
                     head: None,
@@ -277,7 +284,7 @@ impl<M: Copy + Send + Sync + 'static> FillGuard<M> {
             key_len: self.key.len() as u32,
             body,
             meta: head.meta,
-            used: false,
+            used: Used::new(self.url),
         };
 
         let shard = self.store.shard(self.uri);

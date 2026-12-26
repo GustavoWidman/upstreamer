@@ -770,12 +770,17 @@ impl Queued {
     }
 
     /// Sends the file's bytes through a buffer: a queue sends nothing but memory.
-    async fn sendfile(&self, file: BorrowedFd<'_>, offset: u64, len: u64) -> io::Result<u64> {
+    async fn sendfile(
+        &self,
+        file: BorrowedFd<'_>,
+        offset: u64,
+        len: u64,
+        sent: &mut u64,
+    ) -> io::Result<()> {
         let mut buf = take_sealing();
-        let mut sent = 0;
-        while sent < len {
-            let want = (len - sent).min(LARGE as u64) as usize;
-            let at = (offset + sent) as libc::off_t;
+        while *sent < len {
+            let want = (len - *sent).min(LARGE as u64) as usize;
+            let at = (offset + *sent) as libc::off_t;
             // SAFETY: the buffer has `LARGE` bytes.
             let read = unsafe { libc::pread(file.as_raw_fd(), buf.as_mut_ptr().cast(), want, at) };
             let count = match cvt(read) {
@@ -786,10 +791,10 @@ impl Queued {
             };
             self.write_all_vectored(&mut [IoSlice::new(&buf[..count])])
                 .await?;
-            sent += count as u64;
+            *sent += count as u64;
         }
         put_sealing(buf);
-        Ok(sent)
+        Ok(())
     }
 
     /// Waits until something arrived, which [`Queued::lent`] has then, or until the end of the
@@ -956,10 +961,11 @@ impl Socket {
         file: BorrowedFd<'_>,
         offset: u64,
         len: u64,
-    ) -> io::Result<u64> {
+        sent: &mut u64,
+    ) -> io::Result<()> {
         match self {
-            Socket::Polled(polled) => polled.sendfile(file, offset, len).await,
-            Socket::Queued(queued) => queued.sendfile(file, offset, len).await,
+            Socket::Polled(polled) => polled.sendfile(file, offset, len, sent).await,
+            Socket::Queued(queued) => queued.sendfile(file, offset, len, sent).await,
         }
     }
 
@@ -1391,8 +1397,10 @@ mod tests {
             file.write_all(&sent).unwrap();
             file.rewind().unwrap();
             let (mut sock, mut peer) = pair().await;
-            let count = sock.sendfile(file.as_fd(), 1000, 1 << 20).await.unwrap();
-            assert_eq!(count, 299_000);
+            let mut sent_now = 0;
+            let done = sock.sendfile(file.as_fd(), 1000, 1 << 20, &mut sent_now);
+            done.await.unwrap();
+            assert_eq!(sent_now, 299_000);
             let mut got = vec![0; 299_000];
             peer.read_exact(&mut got).await.unwrap();
             assert!(got == sent[1000..], "the range, in order");

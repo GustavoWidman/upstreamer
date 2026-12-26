@@ -41,6 +41,7 @@ pub(crate) mod catalog;
 pub(crate) mod negotiate;
 
 use crate::body::Body;
+use crate::cache::store::Reading;
 use crate::encode::Encoding;
 use crate::exchange::{ASpan, Exchange};
 use crate::msg::{Known, Method, Status};
@@ -49,15 +50,88 @@ use crate::plan::FilesPlan;
 use catalog::{Catalog, Content, Data, FileEntry, Node, Want};
 use negotiate::{Conditional, RangeDecision, Validators};
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
 use std::ops::Range;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::rc::Rc;
 
-/// A file body to send: an open descriptor shared with the catalog, and the byte range.
-/// Files small enough to be cached in memory are answered as `Body::Bytes` instead.
+/// A file body to send: an open descriptor and the byte range.
 pub(crate) struct FileBody {
-    pub file: Rc<File>,
+    pub source: Source,
     pub range: Range<u64>,
+}
+
+/// Who has the file open.
+pub(crate) enum Source {
+    /// The catalog. Files small enough to be cached in memory are answered as `Body::Bytes`
+    /// instead.
+    File(Rc<File>),
+    /// The response cache, for a stored body.
+    Stored(Reading),
+}
+
+impl FileBody {
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        match &self.source {
+            Source::File(file) => file.as_fd(),
+            Source::Stored(reading) => reading.fd(),
+        }
+    }
+
+    /// Reads at the start of the range, which moves past what was read. An error at the end of
+    /// the file: the range is longer than it.
+    pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = read_at(self.fd(), buf, self.range.start);
+        let read = read.inspect_err(|e| self.failed(e))?;
+        self.range.start += read as u64;
+        Ok(read)
+    }
+
+    /// Finds out whether it was the file that ended a transfer which got as far as `at`, and not
+    /// the client. Tells the cache then, which serves nothing from that file again.
+    pub fn blame(&self, at: u64) {
+        if let Source::Stored(_) = self.source
+            && at < self.range.end
+            && let Err(e) = read_at(self.fd(), &mut [0], at)
+        {
+            self.failed(&e);
+        }
+    }
+
+    #[cfg(any(test, feature = "internals"))]
+    fn read_all(mut self) -> Vec<u8> {
+        let mut bytes = vec![0; (self.range.end - self.range.start) as usize];
+        let mut at = 0;
+        while at < bytes.len() {
+            at += self.read(&mut bytes[at..]).expect("the file has its range");
+        }
+        bytes
+    }
+
+    fn failed(&self, error: &io::Error) {
+        if let Source::Stored(reading) = &self.source {
+            reading.fail(error);
+        }
+    }
+}
+
+fn read_at(file: BorrowedFd<'_>, buf: &mut [u8], at: u64) -> io::Result<usize> {
+    loop {
+        // SAFETY: `buf` is valid for writes of its length.
+        let read = unsafe {
+            let to = buf.as_mut_ptr().cast();
+            libc::pread(file.as_raw_fd(), to, buf.len(), at as libc::off_t)
+        };
+        match usize::try_from(read) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(read) => return Ok(read),
+            Err(_) => {}
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
 }
 
 /// The settings of one `files` action, apart from its root.
@@ -244,7 +318,7 @@ fn body(content: &Content, range: Range<u64>) -> Body {
     match &content.data {
         Data::Small(bytes) => Body::Bytes(bytes.slice(range.start as usize..range.end as usize)),
         Data::Open(file) => Body::File(FileBody {
-            file: Rc::clone(file),
+            source: Source::File(Rc::clone(file)),
             range,
         }),
     }
@@ -447,14 +521,7 @@ pub mod harness {
         let body = match response.body {
             Body::Empty => Vec::new(),
             Body::Bytes(bytes) => bytes.to_vec(),
-            Body::File(file) => {
-                use std::os::unix::fs::FileExt;
-                let mut bytes = vec![0; (file.range.end - file.range.start) as usize];
-                file.file
-                    .read_exact_at(&mut bytes, file.range.start)
-                    .unwrap();
-                bytes
-            }
+            Body::File(file) => file.read_all(),
             _ => unreachable!("the file server answers from files"),
         };
         match head.status.code() {
@@ -520,7 +587,6 @@ mod tests {
     use crate::plan::{ListenerKey, ListenerKind};
     use Encoding::{Br, Gzip, Zstd};
     use catalog::Limits;
-    use std::os::unix::fs::FileExt;
     use std::path::{Path, PathBuf};
     use std::sync::LazyLock;
     use std::time::{Duration, SystemTime};
@@ -655,11 +721,7 @@ mod tests {
         let (body, from_fd) = match resp.body {
             Body::Empty => (Vec::new(), false),
             Body::Bytes(bytes) => (bytes.to_vec(), false),
-            Body::File(file) => {
-                let mut buf = vec![0; (file.range.end - file.range.start) as usize];
-                file.file.read_exact_at(&mut buf, file.range.start).unwrap();
-                (buf, true)
-            }
+            Body::File(file) => (file.read_all(), true),
             _ => panic!("a file response has a file body"),
         };
         Ok(Served {

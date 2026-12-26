@@ -21,11 +21,12 @@ use super::policy::{
     self, AcceptEncoding, Arrival, Asked, CacheStatus, Class, Defaults, Forwarded, Freshness,
     State, Storable, Vary,
 };
-use super::store::{self, Ended, FillGuard, Role};
+use super::store::{self, Ended, FillGuard, Reading, Role, Stored};
 use super::{Cache, CoreCache, record};
 use crate::body::{Body, PIECE, RequestBody};
 use crate::exchange::{ASpan, CacheResult, Exchange, Scheme};
 use crate::files::negotiate::{self, Conditional, RangeDecision, Validators};
+use crate::files::{FileBody, Source};
 use crate::interim::Interim;
 use crate::msg::{Fields, Known, Method, ResponseHead, Status};
 use crate::observe::Started;
@@ -38,6 +39,7 @@ use smallvec::SmallVec;
 use std::cell::Cell;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Write;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -65,6 +67,8 @@ pub(crate) struct Query {
     asked: Asked,
     uri: u64,
     key: ASpan,
+    /// Where the URL starts in the key.
+    url: usize,
 }
 
 /// Answers the request from a fresh stored response, or says what else to do with it.
@@ -331,14 +335,23 @@ impl<'a> Step<'a> {
             asked,
             uri: hash(&self.cache.shared, ex.arena.get(uri)),
             key,
+            url: (uri.start - key.start) as usize,
         }
     }
 
-    /// The latest stored response that answers the request, fresh or not.
+    /// The latest stored response that answers the request, fresh or not. A small body has been
+    /// read, so whatever the response is used for, and however long after, cannot fail; one that
+    /// cannot be read is not there for the next lookup.
     fn find(&self, ex: &Exchange, query: Query) -> Option<Rc<Object>> {
         let matches = answers(ex, query.asked);
         let key = ex.arena.get(query.key);
-        self.cache.local.lookup(query.uri, key, matches)
+        let local = &self.cache.local;
+        loop {
+            let found = local.lookup(query.uri, key, &matches)?;
+            if local.read(&found) {
+                return Some(found);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -457,10 +470,10 @@ impl<'a> Step<'a> {
         }
         let matches = answers(ex, query.asked);
         match stale.filter(|_| !join) {
-            Some(stale) => store.validate(query.uri, key, stale, matches),
+            Some(stale) => store.validate(query.uri, key, query.url, stale, matches),
             None => {
                 let shares = shares(ex, query.asked, self.now());
-                store.fill(query.uri, key, stale, matches, shares)
+                store.fill(query.uri, key, query.url, stale, matches, shares)
             }
         }
     }
@@ -823,12 +836,20 @@ impl<'a> Step<'a> {
             }
         } else {
             match range {
-                RangeDecision::Full => body = pieces(object.body()),
+                RangeDecision::Full => {
+                    body = match object.body() {
+                        Stored::Bytes(bytes) => pieces(bytes),
+                        Stored::File(from, at) => of_file(from, at..at + len as u64),
+                    };
+                }
                 RangeDecision::Partial(range) => {
                     head.status = Status::PARTIAL_CONTENT;
                     let (start, end) = (range.start as usize, range.end as usize);
                     content_range(&mut head, format_args!("bytes {start}-{}/{len}", end - 1));
-                    body = pieces(object.body().slice(start..end));
+                    body = match object.body() {
+                        Stored::Bytes(bytes) => pieces(bytes.slice(start..end)),
+                        Stored::File(from, at) => of_file(from, at + range.start..at + range.end),
+                    };
                 }
                 RangeDecision::NotSatisfiable => {
                     head.clear(Status::RANGE_NOT_SATISFIABLE);
@@ -965,7 +986,15 @@ fn content_range(head: &mut ResponseHead, value: std::fmt::Arguments<'_>) {
         });
 }
 
-/// A stored body: one write for a small one, pieces for a large one, so that no client takes a
+/// A stored body that is sent from its file.
+fn of_file(from: Reading, range: Range<u64>) -> Body {
+    Body::File(FileBody {
+        source: Source::Stored(from),
+        range,
+    })
+}
+
+/// A stored body in memory: one write for a small one, pieces for a large one, so that no client takes a
 /// core for as long as megabytes take to encrypt.
 fn pieces(bytes: bytes::Bytes) -> Body {
     match bytes.len() {

@@ -23,14 +23,13 @@ use crate::proxy::UpstreamBody;
 use crate::runtime::Core;
 use bytes::{Bytes, BytesMut};
 use std::io;
-use std::os::unix::fs::FileExt;
 
 pub(crate) enum Body {
     Empty,
     Bytes(Bytes),
     File(FileBody),
     Upstream(UpstreamBody),
-    /// A stored response's body of more than [`PIECE`] bytes.
+    /// The body of a response stored in memory, of more than [`PIECE`] bytes.
     Cached(Bytes),
     /// An upstream body that the response cache keeps a copy of.
     Filling(Box<Filling>),
@@ -141,20 +140,16 @@ impl Body {
     }
 }
 
-/// The next piece of a file body, read on the core thread: file roots are local disks, and
-/// most reads come from the page cache.
+/// The next piece of a file body, read on the core thread: file roots and the response cache are
+/// on local disks, and most reads come from the page cache.
 fn read_file(file: &mut FileBody) -> io::Result<Option<Bytes>> {
     let left = file.range.end - file.range.start;
     if left == 0 {
         return Ok(None);
     }
     let mut chunk = BytesMut::zeroed(left.min(LARGE as u64) as usize);
-    let n = file.file.read_at(&mut chunk, file.range.start)?;
-    if n == 0 {
-        return Err(io::ErrorKind::UnexpectedEof.into());
-    }
+    let n = file.read(&mut chunk)?;
     chunk.truncate(n);
-    file.range.start += n as u64;
     Ok(Some(chunk.freeze()))
 }
 

@@ -211,37 +211,38 @@ impl Polled {
         let mut cx = Context::from_waker(Waker::noop());
         self.fd.poll_read_ready(&mut cx).is_ready()
     }
-    /// Sends `len` bytes of `file` from `offset`. Returns the bytes sent, which is less than
-    /// `len` only when the file ended first.
+    /// Sends `len` bytes of `file` from `offset`. `sent`, 0 at first, counts the bytes that
+    /// went out, also when it fails; without an error they are less than `len` only when the file
+    /// ended first. An error may be the socket's or the file's.
     pub async fn sendfile(
         &mut self,
         file: BorrowedFd<'_>,
         offset: u64,
         len: u64,
-    ) -> io::Result<u64> {
-        let mut sent = 0;
-        while sent < len {
+        sent: &mut u64,
+    ) -> io::Result<()> {
+        while *sent < len {
             let mut guard = match room(&self.fd).await {
                 Some(ready) => ready?,
                 None => Box::pin(drained_polled(&self.fd)).await?,
             };
-            let chunk = (len - sent).min(1 << 30) as usize;
+            let chunk = (len - *sent).min(1 << 30) as usize;
             match sys_sendfile(
                 guard.get_inner().as_raw_fd(),
                 file.as_raw_fd(),
-                offset + sent,
+                offset + *sent,
                 chunk,
             ) {
                 Ok(0) => break,
                 // A short count means either a full send buffer or the end of the file; the
                 // next call tells them apart (EAGAIN or 0), so readiness is left alone.
-                Ok(n) => sent += n as u64,
+                Ok(n) => *sent += n as u64,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => guard.clear_ready(),
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
         }
-        Ok(sent)
+        Ok(())
     }
     /// One nonblocking write that never waits: for a last record (close_notify, an alert) to a
     /// peer that may have stopped reading.
@@ -1506,15 +1507,16 @@ mod tests {
         runtime().block_on(async {
             let mut sock = Socket::connect(addr).await.unwrap();
             let (mut remote, _) = peer.accept().unwrap();
-            assert_eq!(sock.sendfile(file.as_fd(), 3, 10).await.unwrap(), 10);
+            let mut sent = 0;
+            sock.sendfile(file.as_fd(), 3, 10, &mut sent).await.unwrap();
+            assert_eq!(sent, 10);
             let mut got = [0u8; 10];
             remote.read_exact(&mut got).unwrap();
             assert_eq!(&got, b"3456789abc");
-            assert_eq!(
-                sock.sendfile(file.as_fd(), 15, 100).await.unwrap(),
-                5,
-                "a range past the end sends what exists"
-            );
+            sent = 0;
+            let done = sock.sendfile(file.as_fd(), 15, 100, &mut sent).await;
+            done.unwrap();
+            assert_eq!(sent, 5, "a range past the end sends what exists");
             let mut got = [0u8; 5];
             remote.read_exact(&mut got).unwrap();
             assert_eq!(&got, b"fghij");

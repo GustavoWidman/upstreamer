@@ -2,6 +2,7 @@ use super::fill::{Follow, Head};
 use super::index::Joined;
 use super::*;
 use crate::runtime::testing::thread_allocations;
+use std::os::unix::fs::FileExt;
 use std::rc::Rc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -47,7 +48,7 @@ fn lead_as(
     key: &[u8],
     matches: impl Fn(&[u8], &u32) -> bool,
 ) -> FillGuard<u32> {
-    match store.fill(uri, key, None, &matches, &matches) {
+    match store.fill(uri, key, 0, None, &matches, &matches) {
         Role::Lead(guard) => guard,
         other => panic!("not the leader but {}", name(&other)),
     }
@@ -67,11 +68,11 @@ fn name(role: &Role<u32>) -> &'static str {
 }
 
 fn role(store: &Arc<Store<u32>>, uri: u64) -> &'static str {
-    name(&store.fill(uri, b"key", None, every, every))
+    name(&store.fill(uri, b"key", 0, None, every, every))
 }
 
 fn follow(store: &Arc<Store<u32>>, uri: u64) -> Follow<u32> {
-    match store.fill(uri, b"key", None, every, every) {
+    match store.fill(uri, b"key", 0, None, every, every) {
         Role::Follow(follow) => follow,
         other => panic!("no follower but {}", name(&other)),
     }
@@ -88,6 +89,21 @@ fn put(store: &Arc<Store<u32>>, uri: u64, body: &[u8]) {
     assert!(guard.head(b"head", 7, Some(body.len())));
     settle(store);
     assert!(guard.push(body) && guard.publish(every));
+}
+
+impl Object<u32> {
+    /// The whole body, however it is sent.
+    fn bytes(&self) -> bytes::Bytes {
+        match self.body() {
+            Stored::Bytes(bytes) => bytes,
+            Stored::File(from, at) => {
+                let mut bytes = bytes::BytesMut::zeroed(self.body_len());
+                let file = std::fs::File::from(from.fd().try_clone_to_owned().unwrap());
+                file.read_exact_at(&mut bytes, at).unwrap();
+                bytes.freeze()
+            }
+        }
+    }
 }
 
 fn get(local: &Local<u32>, uri: u64) -> Option<Rc<Object<u32>>> {
@@ -121,7 +137,7 @@ fn a_published_response_is_found_on_every_core() {
         let object = get(local, 1).unwrap();
         assert_eq!(object.head(), b"head");
         assert_eq!(*object.meta(), 7);
-        assert_eq!(object.body(), "one two");
+        assert_eq!(object.bytes(), "one two");
         assert_eq!(object.body_len(), 7);
     }
     assert_eq!(store.stats().objects, 1);
@@ -144,7 +160,7 @@ fn a_body_of_any_length_comes_back_whole() {
             assert!(body.chunks(10_000).all(|piece| guard.push(piece)));
             settle(&store);
             assert!(guard.publish(every), "{len} bytes, {known:?}");
-            assert_eq!(get(&local, uri as u64).unwrap().body(), body);
+            assert_eq!(get(&local, uri as u64).unwrap().bytes(), body);
         }
     }
 }
@@ -158,7 +174,7 @@ fn a_hit_takes_no_lock_and_allocates_nothing() {
     // A hit that wanted a lock would wait for this thread.
     let locked = store.shard(1).lock();
     let before = thread_allocations();
-    let body = get(&local, 1).unwrap().body();
+    let body = get(&local, 1).unwrap().bytes();
     let missed = local.lookup(1, b"key", |_, _| false).is_none();
     assert_eq!(thread_allocations(), before);
     drop(locked);
@@ -174,12 +190,12 @@ fn keys_that_share_a_hash_are_apart() {
         assert!(finish(lead_as(&store, 1, key, every), b"head", key));
     }
     for _ in 0..2 {
-        assert_eq!(local.lookup(1, b"a", every).unwrap().body(), "a");
-        assert_eq!(local.lookup(1, b"b", every).unwrap().body(), "b");
+        assert_eq!(local.lookup(1, b"a", every).unwrap().bytes(), "a");
+        assert_eq!(local.lookup(1, b"b", every).unwrap().bytes(), "b");
         assert!(local.lookup(1, b"c", every).is_none());
     }
     let guard = lead_as(&store, 1, b"c", every);
-    assert_eq!(name(&store.fill(1, b"d", None, every, every)), "lead");
+    assert_eq!(name(&store.fill(1, b"d", 0, None, every, every)), "lead");
     drop(guard);
     store.invalidate(1);
     assert!(local.lookup(1, b"a", every).is_none());
@@ -198,7 +214,7 @@ fn the_least_recently_used_of_seventeen_variants_makes_way() {
     let find = |variant| {
         local
             .lookup(1, b"key", starts(variant))
-            .map(|o| o.body()[0])
+            .map(|o| o.bytes()[0])
     };
     (0..16).for_each(publish);
     assert_eq!(find(0), Some(0));
@@ -221,7 +237,7 @@ fn a_response_replaces_what_its_request_would_have_been_given() {
         assert!(guard.publish(starts(variant)));
     }
     let stale = local.lookup(1, b"key", starts(1)).unwrap();
-    let Role::Lead(mut guard) = store.fill(1, b"key", Some(&stale), starts(1), starts(1)) else {
+    let Role::Lead(mut guard) = store.fill(1, b"key", 0, Some(&stale), starts(1), starts(1)) else {
         panic!("a stale object is no answer");
     };
     assert!(guard.head(&[1, 1], 0, None));
@@ -263,7 +279,7 @@ fn one_request_leads_and_the_others_follow() {
                     let deadline = Instant::now() + Duration::from_secs(20);
                     let ended = follow.wait(deadline, every).await;
                     let local = Local::new(store);
-                    (ended, get(&local, 1).map(|o| o.body()))
+                    (ended, get(&local, 1).map(|o| o.bytes()))
                 })
             })
         })
@@ -311,7 +327,7 @@ fn a_head_that_does_not_answer_lets_the_follower_go() {
     runtime(true).block_on(async {
         let store = store();
         let mut guard = lead_as(&store, 1, b"key", starts(1));
-        let Role::Follow(follow) = store.fill(1, b"key", None, starts(2), starts(2)) else {
+        let Role::Follow(follow) = store.fill(1, b"key", 0, None, starts(2), starts(2)) else {
             panic!("the head is not known yet");
         };
         assert!(!follow.head_known());
@@ -321,7 +337,7 @@ fn a_head_that_does_not_answer_lets_the_follower_go() {
         assert_eq!(follow.wait(deadline, starts(2)).await, Ended::Again);
         // It is no answer to this request, which leads its own, and is to another.
         let other = lead_as(&store, 1, b"key", starts(2));
-        let same = store.fill(1, b"key", None, starts(1), starts(1));
+        let same = store.fill(1, b"key", 0, None, starts(1), starts(1));
         assert_eq!(name(&same), "follow");
         assert!(guard.publish(starts(1)));
         drop(other);
@@ -335,7 +351,7 @@ fn a_response_that_answers_but_is_not_shared_has_no_followers() {
     put(&store, 1, b"body");
     let stale = get(&local, 1).unwrap();
     let never = |_: &[u8], _: &u32| false;
-    let ask = || store.fill(1, b"key", Some(&stale), every, never);
+    let ask = || store.fill(1, b"key", 0, Some(&stale), every, never);
     let Role::Lead(mut first) = ask() else {
         panic!("the object cannot be served as it is");
     };
@@ -368,7 +384,7 @@ fn an_old_fill_takes_no_new_followers_and_stores_nothing_over_a_later_one() {
         let new = lead(&store, 1);
         assert!(finish(new, b"head", b"new"));
         assert!(!finish(old, b"head", b"old"));
-        assert_eq!(get(&local, 1).unwrap().body(), "new");
+        assert_eq!(get(&local, 1).unwrap().bytes(), "new");
 
         // Nor when the later response is gone again.
         store.invalidate(1);
@@ -390,9 +406,9 @@ fn an_old_fill_that_ends_first_is_stored_until_the_later_one_ends() {
         tokio::time::advance(Duration::from_secs(5)).await;
         let new = lead(&store, 1);
         assert!(finish(old, b"head", b"old"));
-        assert_eq!(get(&local, 1).unwrap().body(), "old");
+        assert_eq!(get(&local, 1).unwrap().bytes(), "old");
         assert!(finish(new, b"head", b"new"));
-        assert_eq!(get(&local, 1).unwrap().body(), "new");
+        assert_eq!(get(&local, 1).unwrap().bytes(), "new");
         assert_eq!(store.stats().objects, 1);
     });
 }
@@ -404,7 +420,7 @@ fn an_object_is_validated_by_as_many_at_once_as_fills_are_allowed() {
     let local = Local::new(store.clone());
     put(&store, 1, b"body");
     let stale = get(&local, 1).unwrap();
-    let lead = || store.validate(1, b"key", &stale, every);
+    let lead = || store.validate(1, b"key", 0, &stale, every);
     let mut guards: Vec<_> = (0..16)
         .map(|_| match lead() {
             Role::Lead(guard) => guard,
@@ -561,7 +577,7 @@ fn an_invalidation_removes_every_variant_and_the_fills_in_flight() {
         assert!(guard.publish(starts(variant)));
     }
     let stale = get(&local, 1).unwrap();
-    let Role::Lead(revalidating) = store.fill(1, b"key", Some(&stale), every, every) else {
+    let Role::Lead(revalidating) = store.fill(1, b"key", 0, Some(&stale), every, every) else {
         panic!("a stale object is no answer");
     };
     let missing = lead_as(&store, 1, b"other", every);
@@ -571,7 +587,7 @@ fn an_invalidation_removes_every_variant_and_the_fills_in_flight() {
     let after = lead(&store, 1);
     assert!(!finish(missing, b"head", b"body"));
     assert!(finish(after, b"head", b"after"), "a later fill is not hit");
-    assert_eq!(get(&local, 1).unwrap().body(), "after");
+    assert_eq!(get(&local, 1).unwrap().bytes(), "after");
     assert_eq!(store.stats().objects, 1);
 }
 
@@ -588,7 +604,7 @@ fn an_object_is_counted_before_it_can_be_removed() {
             }
         });
         for _ in 0..50_000 {
-            if let Role::Lead(guard) = store.fill(1, b"key", None, every, every) {
+            if let Role::Lead(guard) = store.fill(1, b"key", 0, None, every, every) {
                 finish(guard, b"head", b"body");
             }
         }
@@ -602,14 +618,15 @@ fn a_freshened_object_has_a_new_head_over_the_same_body() {
     let local = Local::new(store.clone());
     put(&store, 1, b"body");
     let stale = get(&local, 1).unwrap();
-    let revalidate = |stale: &Object<u32>| match store.fill(1, b"key", Some(stale), every, every) {
+    let revalidate = |stale: &Object<u32>| match store.fill(1, b"key", 0, Some(stale), every, every)
+    {
         Role::Lead(guard) => guard,
         other => panic!("not the leader but {}", name(&other)),
     };
     assert!(revalidate(&stale).freshen(&stale, b"fresher", 8, every));
     let fresh = get(&local, 1).unwrap();
     assert_eq!((fresh.head(), *fresh.meta()), (&b"fresher"[..], 8));
-    assert_eq!(fresh.body().as_ptr(), stale.body().as_ptr());
+    assert_eq!(fresh.bytes().as_ptr(), stale.bytes().as_ptr());
     assert_eq!(
         stale.head(),
         b"head",
@@ -641,7 +658,7 @@ fn eviction_moves_what_was_used_and_drops_the_rest() {
     evict_round(&store);
     local.sweep();
     for uri in 0..25 {
-        let body = get(&local, uri).map(|o| o.body());
+        let body = get(&local, uri).map(|o| o.bytes());
         let kept = used.contains(&uri).then(|| vec![uri as u8; 10_000]);
         assert_eq!(body.as_deref(), kept.as_deref(), "{uri}");
     }
@@ -657,15 +674,15 @@ fn a_used_object_with_a_segment_of_its_own_stays_where_it_is() {
     let body = vec![1; SEGMENT];
     put(&store, 1, &body);
     put(&store, 2, &body);
-    let at = get(&local, 1).unwrap().body().as_ptr();
+    let at = get(&local, 1).unwrap().bytes().as_ptr();
     // The turn of the first comes before that of the second, which was not used.
     store.evict();
     assert!(get(&local, 2).is_none());
-    assert_eq!(get(&local, 1).unwrap().body().as_ptr(), at);
+    assert_eq!(get(&local, 1).unwrap().bytes().as_ptr(), at);
     // Looking at it there counts again, and without another look it goes.
     put(&store, 3, &body);
     store.evict();
-    assert_eq!(get(&local, 1).unwrap().body().as_ptr(), at);
+    assert_eq!(get(&local, 1).unwrap().bytes().as_ptr(), at);
     assert!(get(&local, 3).is_none());
     store.evict();
     assert!(get(&local, 1).is_none());
@@ -689,20 +706,20 @@ fn a_slot_that_changed_while_its_object_was_copied_is_right() {
     assert!(get(&local, 1).is_none());
     put(&store, 1, b"new");
     store.relocate(&segment, 1, record, body);
-    assert_eq!(get(&local, 1).unwrap().body(), "new");
+    assert_eq!(get(&local, 1).unwrap().bytes(), "new");
 
     // Freshened meanwhile: the new head stays, and the body moves.
     put(&store, 2, b"body");
     let (record, body) = parts(2);
     let stale = get(&local, 2).unwrap();
-    let Role::Lead(guard) = store.fill(2, b"key", Some(&stale), every, every) else {
+    let Role::Lead(guard) = store.fill(2, b"key", 0, Some(&stale), every, every) else {
         panic!("a stale object is no answer");
     };
     assert!(guard.freshen(&stale, b"fresher", 8, every));
     store.relocate(&segment, 2, record, body.clone());
     let fresh = get(&local, 2).unwrap();
     assert_eq!(fresh.head(), b"fresher");
-    assert_eq!(fresh.body(), "body");
+    assert_eq!(fresh.bytes(), "body");
     assert!(fresh.slot.body != body);
 }
 
@@ -718,7 +735,7 @@ fn an_object_that_finds_no_room_to_move_to_goes_alone() {
     drop(store.segments.retire_all());
     store.relocate(&segment, 1, a.slot.record.clone(), a.slot.body.clone());
     assert!(local.lookup(1, b"a", every).is_none());
-    assert_eq!(local.lookup(1, b"b", every).unwrap().body(), "b");
+    assert_eq!(local.lookup(1, b"b", every).unwrap().bytes(), "b");
     assert_eq!(store.stats().evictions, 1);
 }
 
@@ -731,7 +748,7 @@ fn nothing_is_added_to_a_retired_segment() {
     object.slot.body.segment.retire();
     // Its segment is still the open one.
     assert!(!finish(lead(&store, 2), b"head", b"body"));
-    let guard = match store.fill(1, b"key", Some(&object), every, every) {
+    let guard = match store.fill(1, b"key", 0, Some(&object), every, every) {
         Role::Lead(guard) => guard,
         other => panic!("not the leader but {}", name(&other)),
     };
@@ -748,9 +765,9 @@ fn a_large_body_counts_as_a_reader_while_any_of_it_lives() {
     let object = get(&local, 1).unwrap();
     let segment = object.slot.body.segment.clone();
     let readers = || segment.readers.load(Relaxed);
-    let small = get(&local, 2).unwrap().body();
+    let small = get(&local, 2).unwrap().bytes();
     assert_eq!(readers(), 0, "neither the object nor a small body");
-    let body = object.body();
+    let body = object.bytes();
     let end = body.slice(SMALL_BODY..);
     drop((object, body));
     assert_eq!(readers(), 1);
@@ -765,7 +782,7 @@ fn a_slow_reader_neither_stops_eviction_nor_pushes_the_rest_out() {
     let local = Local::new(store.clone());
     let large = vec![9; SMALL_BODY + 1];
     put(&store, 0, &large);
-    let slow = get(&local, 0).unwrap().body();
+    let slow = get(&local, 0).unwrap().bytes();
     local.sweep();
     // Several times the budget.
     for uri in 1..400 {
@@ -773,7 +790,11 @@ fn a_slow_reader_neither_stops_eviction_nor_pushes_the_rest_out() {
         local.sweep();
     }
     assert_eq!(slow, large);
-    assert_eq!(get(&local, 0).unwrap().body(), large, "still served to all");
+    assert_eq!(
+        get(&local, 0).unwrap().bytes(),
+        large,
+        "still served to all"
+    );
     let kept = (1..400).filter(|&uri| get(&local, uri).is_some()).count();
     assert!(kept * 100_000 > 4 * WIDE, "{kept} objects are left");
 }
@@ -787,7 +808,7 @@ fn clients_that_stall_on_small_bodies_do_not_empty_the_cache() {
         // Room or not: what counts is what is left.
         finish(lead(&store, uri), b"head", &[uri as u8; 20_000]);
         if let Some(object) = get(&local, uri) {
-            stalled.push((uri, object.body()));
+            stalled.push((uri, object.bytes()));
         }
         local.sweep();
         if store.stats().no_room > 0 {
@@ -858,7 +879,7 @@ fn a_budget_under_the_minimum_is_refused() {
     settle(&store);
     assert!(guard.push(&body) && guard.publish(every));
     let local = Local::new(store.clone());
-    assert_eq!(get(&local, 1).unwrap().body(), body);
+    assert_eq!(get(&local, 1).unwrap().bytes(), body);
 }
 
 #[test]
@@ -869,7 +890,7 @@ fn a_clear_empties_the_store_and_gives_its_memory_back() {
         put(&store, uri, &[1; 20_000]);
     }
     let in_flight = lead(&store, 100);
-    let sending = get(&local, 1).unwrap().body();
+    let sending = get(&local, 1).unwrap().bytes();
     store.clear();
     assert!((0..50).all(|uri| get(&local, uri).is_none()));
     assert!(!finish(in_flight, b"head", b"body"));
@@ -892,13 +913,13 @@ fn a_shutdown_joins_the_thread_and_bodies_outlive_the_store() {
     let store = store();
     let local = Local::new(store.clone());
     put(&store, 1, &[3; 100_000]);
-    let body = get(&local, 1).unwrap().body();
+    let body = get(&local, 1).unwrap().bytes();
     let in_flight = lead(&store, 2);
     store.shutdown();
     assert!(store.thread().is_none());
     assert!(get(&local, 1).is_none());
     assert!(!finish(in_flight, b"head", b"body"));
-    assert_eq!(name(&store.fill(1, b"key", None, every, every)), "alone");
+    assert_eq!(name(&store.fill(1, b"key", 0, None, every, every)), "alone");
     store.shutdown();
     drop((local, store));
     assert_eq!(body, vec![3; 100_000]);

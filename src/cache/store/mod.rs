@@ -35,6 +35,7 @@
 //! responses in flight, an eighth of the budget at most; and each core's pages.
 
 mod evict;
+mod file;
 mod fill;
 mod index;
 mod local;
@@ -44,7 +45,7 @@ mod segment;
 mod tests;
 
 pub(crate) use fill::{Ended, FillGuard, Role};
-pub(crate) use local::{Local, Object};
+pub(crate) use local::{Local, Object, Reading, Stored};
 
 use index::{Shard, Slot};
 use segment::Segments;
@@ -229,4 +230,11 @@ impl<M> Drop for Store<M> {
     fn drop(&mut self) {
         self.segments.pool.stop();
     }
+}
+
+/// A number that no other call returns, in this process or another.
+fn random() -> u64 {
+    let mut bytes = [0; 8];
+    aws_lc_rs::rand::fill(&mut bytes).expect("the system gives random bytes");
+    u64::from_ne_bytes(bytes)
 }
