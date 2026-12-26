@@ -1337,8 +1337,8 @@ fn cache_status_members() {
         ),
         (
             "9211 2.6 a follower that went alone",
-            member(Forwarded::Request, None, None, false, Some(false)),
-            "fwd=request; collapsed=?0",
+            member(Forwarded::Stale, None, None, false, Some(false)),
+            "fwd=stale; collapsed=?0",
         ),
         (
             "9211 2.2 bypass",

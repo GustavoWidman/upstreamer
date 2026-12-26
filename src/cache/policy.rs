@@ -828,8 +828,6 @@ pub(crate) enum Forwarded {
     UriMiss,
     /// What is stored for the URI answers other requests.
     VaryMiss,
-    /// A stored response is fresh, but not for this request.
-    Request,
     /// The stored response had to be revalidated.
     Stale,
 }
@@ -878,7 +876,6 @@ impl CacheStatus {
                     Forwarded::Method => b"method",
                     Forwarded::UriMiss => b"uri-miss",
                     Forwarded::VaryMiss => b"vary-miss",
-                    Forwarded::Request => b"request",
                     Forwarded::Stale => b"stale",
                 });
                 if let Some(status) = status {
