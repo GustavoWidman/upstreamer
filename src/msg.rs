@@ -113,6 +113,7 @@ impl Status {
     pub const NOT_MODIFIED: Status = Status(304);
     pub const PERMANENT_REDIRECT: Status = Status(308);
     pub const BAD_REQUEST: Status = Status(400);
+    pub const UNAUTHORIZED: Status = Status(401);
     pub const NOT_FOUND: Status = Status(404);
     pub const PRECONDITION_FAILED: Status = Status(412);
     pub const CONTENT_TOO_LARGE: Status = Status(413);
@@ -1295,6 +1296,14 @@ impl RequestHead {
         };
         self.query = query.map(|q| within(q).unwrap_or_else(|| self.fields.copy(q)));
         Ok(())
+    }
+
+    /// Makes the request one of `method` for `target`, whatever was made of its own. `target` is
+    /// one that [`RequestHead::set_line`] takes.
+    pub fn retarget(&mut self, method: &[u8], target: &[u8]) {
+        let set = self.set_line(method, target, self.version);
+        debug_assert!(set.is_ok(), "{target:?} is no target");
+        self.target = Target::Original;
     }
 
     /// Appends a header field (see [`Fields::push`]).

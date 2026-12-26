@@ -56,6 +56,7 @@ impl Response {
 /// 2. In a config with auth steps, [`auth::prepare`]; a path it refuses is answered 400 bare.
 ///    `route::run` with the core's regex caches and catalog borrowed (sync; the borrows end
 ///    before the first await).
+///    At an auth step, `auth::run` asks its server and goes on with the route.
 /// 3. `answer`: proxy (await), files (sync, from the catalog), respond, redirect.
 /// 4. An error status (from the outcome or the handler: 404 file, 413/502/504 proxy) goes
 ///    through `route::run_error` and `answer` once more; an error there answers bare.
@@ -96,13 +97,17 @@ pub(crate) async fn handle(
     let mut log = site.observe.as_ref().map(|o| observe::start(o, ex));
     ex.pending.max_body = plan.server.max_body;
 
-    let outcome = match &plan.identity {
+    let mut outcome = match &plan.identity {
         Some(identity) if auth::prepare(identity, site, ex).is_err() => {
             *resp = bare(ex, Status::BAD_REQUEST);
             Outcome::Answered
         }
         _ => routed(core, snap, |fx| route::run(plan, site, ex, fx)),
     };
+    let mut body = body;
+    if let Outcome::Auth(step) = outcome {
+        outcome = Box::pin(auth::run(core, snap, site, step, ex, &mut body, resp)).await;
+    }
     ex.pending.revalidates = encode::strip_etag_suffix(ex.pending.encode, &mut ex.req);
 
     let from_files = matches!(outcome, Outcome::Files { .. });
@@ -119,7 +124,11 @@ pub(crate) async fn handle(
 }
 
 /// Runs `route` with the core's regex caches and file catalog, borrowed until it returns.
-fn routed<R>(core: &Core, snap: &CoreSnapshot, route: impl FnOnce(&mut Effects<'_>) -> R) -> R {
+pub(crate) fn routed<R>(
+    core: &Core,
+    snap: &CoreSnapshot,
+    route: impl FnOnce(&mut Effects<'_>) -> R,
+) -> R {
     let mut regex = core.regex.borrow_mut();
     let mut catalog = core.catalog.borrow_mut();
     route(&mut Effects {
@@ -177,7 +186,7 @@ async fn answer(
         Outcome::Metrics => crate::metrics::serve(core, snap, ex),
         Outcome::AcmeChallenge => crate::acme::http01(snap, ex)?,
         Outcome::Answered => return Ok(()),
-        Outcome::Auth(_) => return Err(Status::BAD_GATEWAY),
+        Outcome::Auth(_) => unreachable!("`auth::run` returns what comes after"),
     };
     Ok(())
 }
@@ -280,7 +289,7 @@ fn redirect(ex: &mut Exchange, status: Status, location: ASpan) -> Result<Respon
 /// 1. site headers,
 /// 2. pending step ops in step order (the error route's alone when one answered),
 /// 3. `Retry-After` on a 429 or 503 this proxy refused itself (a `limit` step, a pool with no
-///    origin to pick), unless an op set one,
+///    origin to pick), unless an op set one, and what auth servers told the client,
 /// 4. a 304 loses Content-Type (RFC 9110 §15.4.5), whoever set it, and names the compressed
 ///    representation the client revalidated, when its If-None-Match had a coding's suffix,
 /// 5. dynamic compression, decided from the head as the ops left it and the representation's
@@ -328,6 +337,10 @@ pub(crate) fn finalize(site: &SitePlan, ex: &mut Exchange, resp: &mut Response) 
     if let Some(refused) = ex.refused {
         retry_after(fields, resp.head.status, refused.retry_after);
     }
+    if let Some(auth) = &ex.auth {
+        auth::finish(auth, ex, &mut resp.head);
+    }
+    let fields = &mut resp.head.fields;
 
     if resp.head.status == Status::NOT_MODIFIED {
         fields.remove_known(Known::ContentType);

@@ -164,6 +164,39 @@ pub(crate) struct Auth {
     /// The path an origin acts on and the query, as the client asked for them: what the auth
     /// server is asked about, whatever steps make of the target.
     pub uri: ASpan,
+    /// What came of the last check.
+    pub result: Option<AuthResult>,
+    /// Who the auth server says the user is.
+    pub user: Option<ASpan>,
+    /// The `Set-Cookie` values of auth servers' answers, for the final response.
+    pub cookies: SmallVec<[ASpan; 2]>,
+    /// The `WWW-Authenticate` values of an answer whose status went to the error routes.
+    pub challenges: SmallVec<[ASpan; 2]>,
+}
+
+/// What came of asking an auth server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum AuthResult {
+    /// The request went on.
+    Passed,
+    /// The auth server refused it, or sent the client elsewhere to log in.
+    Denied,
+    /// The auth server did not answer.
+    Failed,
+}
+
+impl AuthResult {
+    pub const ALL: [AuthResult; 3] = [AuthResult::Passed, AuthResult::Denied, AuthResult::Failed];
+
+    /// The name the access log and the metrics have for it.
+    pub fn name(self) -> &'static str {
+        match self {
+            AuthResult::Passed => "passed",
+            AuthResult::Denied => "denied",
+            AuthResult::Failed => "failed",
+        }
+    }
 }
 
 #[derive(Debug)]
