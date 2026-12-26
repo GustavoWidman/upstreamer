@@ -725,7 +725,10 @@ takes moments.
 
 **What changes while no upstreamer with this cache runs is not seen.** A `POST` that reaches the
 origin another way, or through an upstreamer started without the cache, leaves the page stored.
-Delete the directory before a start to begin with nothing.
+
+**To empty the cache**, stop upstreamer, delete the directory and start it again. If the directory
+is deleted while upstreamer runs, what is stored is still served, and nothing more is stored until
+the next start.
 
 When the file system is full, the cache stays as large as it is for a minute and evicts for what is
 new. Errors of the disk cost the responses they hit, never the proxy: they are logged, at most once
