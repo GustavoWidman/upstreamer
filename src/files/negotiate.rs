@@ -19,7 +19,7 @@ pub(crate) fn pick_encoding(
     let accept = accept?;
     let mut best: Option<(u16, Encoding)> = None;
     for &encoding in offered {
-        let q = accepted_q(accept, encoding.token());
+        let q = accepted_q([accept], encoding.token()).unwrap_or(0);
         if q > 0 && best.is_none_or(|(b, _)| q > b) && available(encoding) {
             best = Some((q, encoding));
         }
@@ -27,10 +27,14 @@ pub(crate) fn pick_encoding(
     best.map(|(_, encoding)| encoding)
 }
 
-/// The q-value (in thousandths) the header gives `token`, falling back to `*`; 0 if neither.
-fn accepted_q(header: &[u8], token: &[u8]) -> u16 {
+/// The q-value (in thousandths) that Accept-Encoding, one list over all its `lines`, gives
+/// `token`, falling back to `*`; `None` if it names neither.
+pub(crate) fn accepted_q<'a>(
+    lines: impl IntoIterator<Item = &'a [u8]>,
+    token: &[u8],
+) -> Option<u16> {
     let mut wildcard = None;
-    for item in header.split(|&b| b == b',') {
+    for item in lines.into_iter().flat_map(|l| l.split(|&b| b == b',')) {
         let mut parts = item.split(|&b| b == b';');
         let coding = trim(parts.next().unwrap_or_default());
         let q = parts
@@ -44,13 +48,13 @@ fn accepted_q(header: &[u8], token: &[u8]) -> u16 {
         if coding.eq_ignore_ascii_case(token)
             || (token == b"gzip" && coding.eq_ignore_ascii_case(b"x-gzip"))
         {
-            return q;
+            return Some(q);
         }
         if coding == b"*" {
             wildcard = Some(q);
         }
     }
-    wildcard.unwrap_or(0)
+    wildcard
 }
 
 /// RFC 9110 qvalue: `0`, `1`, `0.xxx`, `1.000`. `None` for anything else.
@@ -406,6 +410,16 @@ const LONG_DAYS: [&[u8]; 7] = [
 /// (`Sun, 06 Nov 1994 08:49:37 GMT`), and the obsolete RFC 850 (`Sunday, 06-Nov-94 08:49:37
 /// GMT`) and asctime (`Sun Nov  6 08:49:37 1994`) formats. `None` for anything else.
 pub(crate) fn parse_http_date(v: &[u8]) -> Option<i64> {
+    http_date_in(v, this_year)
+}
+
+/// [`parse_http_date`] by the reader's clock `now`, in unix seconds, instead of the system's:
+/// an RFC 850 date has two digits for its year, whose century depends on the time it is read.
+pub(crate) fn parse_http_date_at(v: &[u8], now: i64) -> Option<i64> {
+    http_date_in(v, || year_of(now).clamp(0, 9999))
+}
+
+fn http_date_in(v: &[u8], this_year: impl FnOnce() -> i64) -> Option<i64> {
     let Date {
         year,
         month,
@@ -413,7 +427,7 @@ pub(crate) fn parse_http_date(v: &[u8]) -> Option<i64> {
         time: [hour, minute, second],
     } = match v.iter().position(|&b| b == b',') {
         Some(3) => imf_fixdate(v)?,
-        Some(n) if LONG_DAYS.contains(&&v[..n]) => rfc850_date(&v[n..])?,
+        Some(n) if LONG_DAYS.contains(&&v[..n]) => rfc850_date(&v[n..], this_year)?,
         Some(_) => return None,
         None => asctime_date(v)?,
     };
@@ -447,7 +461,7 @@ fn imf_fixdate(v: &[u8]) -> Option<Date> {
 }
 
 /// `, 06-Nov-94 08:49:37 GMT`: an RFC 850 date after its day name.
-fn rfc850_date(v: &[u8]) -> Option<Date> {
+fn rfc850_date(v: &[u8], this_year: impl FnOnce() -> i64) -> Option<Date> {
     let v: &[u8; 24] = v.try_into().ok()?;
     if &v[..2] != b", " || v[4] != b'-' || v[8] != b'-' || v[11] != b' ' || &v[20..] != b" GMT" {
         return None;
@@ -516,7 +530,11 @@ fn this_year() -> i64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    civil_from_days(now.div_euclid(86_400)).0
+    year_of(now)
+}
+
+fn year_of(unix: i64) -> i64 {
+    civil_from_days(unix.div_euclid(86_400)).0
 }
 
 /// Howard Hinnant's `days_from_civil`: days since 1970-01-01 of a proleptic Gregorian date.
