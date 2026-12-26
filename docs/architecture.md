@@ -66,7 +66,7 @@ command line.
 | `src/route.rs` | the step interpreter and matcher evaluation |
 | `src/msg.rs` | request and response heads, header fields, clean paths, rewrites |
 | `src/exchange.rs` | per-request state, its arena, and the per-core exchange pool |
-| `src/body.rs` | response and request bodies |
+| `src/body.rs` | response and request bodies, and the count of a request body under a `maxBody` limit |
 | `src/pipeline.rs` | site choice, error routes, header finalisation |
 | `src/proto/h1/codec.rs` | HTTP/1.1 parsing, framing and serialisation, without IO |
 | `src/proto/h1/server.rs` | the HTTP/1.1 connection driver |
