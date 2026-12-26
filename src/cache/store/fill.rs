@@ -298,9 +298,10 @@ impl<M: Copy + Send + Sync + 'static> FillGuard<M> {
             self.store.evictions.fetch_add(1, Relaxed);
         }
         slots.push(slot);
+        // Under the lock: whoever removes the object takes it off the count after.
+        self.store.objects.fetch_add(1, Relaxed);
         shard.bump();
         drop(index);
-        self.store.objects.fetch_add(1, Relaxed);
         self.store.forget(replaced);
         true
     }
