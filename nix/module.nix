@@ -325,6 +325,10 @@
                   /64) and answers 429 with `Retry-After` through the error routes when it is
                   empty. It applies to the requests its `when` matches, at its place in the
                   list.
+                - `maxBody = "10MiB"` is the largest request body a later `proxy` step forwards;
+                  a larger one is answered 413 through the error routes. The last one that
+                  runs wins, and `false` lifts the limit. Sizes are bytes, or a string with
+                  `KiB`, `MiB`, `GiB`, `KB`, `MB` or `GB`.
                 - Actions that answer and end routing: `proxy`, `files`, `respond`, `redirect`,
                   `error`, and `metrics = { }`, which answers with the Prometheus exposition
                   (see `services.upstreamer.metrics`).
@@ -808,8 +812,8 @@
             Top-level settings of upstreamer's config file, merged over what the module
             generates: `timeouts` (`header`, `keepAlive`, `shutdown`; durations such
             as `"300ms"`, `"5s"`, `"2m"`, `"1h"`) and `limits` (`maxHeadBytes`,
-            `maxHeaderFields`, `maxStreams`). `docs/config.md` in the upstreamer repository
-            lists every key.
+            `maxHeaderFields`, `maxStreams`, `maxBody`). `docs/config.md` in the upstreamer
+            repository lists every key.
           '';
         };
 
