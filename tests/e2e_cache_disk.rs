@@ -6,6 +6,7 @@ mod support;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use support::clients::{H2, H3, h1_tls_get, reserve_udp};
@@ -20,14 +21,20 @@ const LARGE: usize = 3_000_000;
 struct Pages {
     origin: Origin,
     seen: Arc<Mutex<Vec<Request>>>,
+    /// It answers nothing but errors.
+    down: Arc<AtomicBool>,
 }
 
 impl Pages {
     fn new(lines: &'static str) -> Pages {
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let down = Arc::new(AtomicBool::new(false));
         let origin = Origin::answering({
-            let seen = seen.clone();
+            let (seen, down) = (seen.clone(), down.clone());
             move |request: &Request| {
+                if down.load(Relaxed) {
+                    return b"HTTP/1.1 503 Down\r\nContent-Length: 0\r\n\r\n".to_vec();
+                }
                 let path = request.line().split(' ').nth(1).unwrap();
                 let len = path.split('/').nth(1).unwrap().parse().unwrap();
                 let mut seen = seen.lock().unwrap();
@@ -45,7 +52,7 @@ impl Pages {
                 out
             }
         });
-        Pages { origin, seen }
+        Pages { origin, seen, down }
     }
 
     fn lasting() -> Pages {
@@ -336,6 +343,218 @@ fn one_process_at_a_time_has_the_directory() {
     first.signal(libc::SIGTERM);
     assert!(first.exit_within(Duration::from_secs(5)).unwrap().success());
     pages.opened(&second);
+}
+
+// ---- From one process to the next ----
+
+/// Ends the process with SIGTERM and waits for it.
+fn stop(mut proxy: Proxy) {
+    proxy.signal(libc::SIGTERM);
+    let status = proxy.exit_within(Duration::from_secs(10));
+    assert!(status.expect("it stops").success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_serves_what_was_stored_with_the_origin_down() {
+    let pages = Pages::lasting();
+    let dir = tempfile::tempdir().unwrap();
+    let port = reserve_udp();
+    let mut sites = pages.site();
+    sites.as_array_mut().unwrap().push(json!({
+        "name": "tls",
+        "hosts": [HOST],
+        "listen": [port.addr],
+        "tls": {
+            "cert": "/nonexistent/disk.crt",
+            "key": "/nonexistent/disk.key",
+            "redirectHttp": false,
+            "http3": true,
+        },
+        "routes": pages.routes(),
+    }));
+    let paths = [500, 65_537, LARGE].map(|len| format!("/{len}/page"));
+    let fetch = async |proxy: &Proxy| {
+        let mut h2 = H2::connect(port.addr, HOST).await.unwrap();
+        let mut h3 = H3::connect(port.addr, HOST).await.unwrap();
+        let mut bodies = Vec::new();
+        for path in &paths {
+            bodies.push(proxy.client().get(path).body);
+            bodies.push(h1_tls_get(port.addr, HOST, path).unwrap().body);
+            bodies.push(h2.get(path).await.unwrap().body);
+            bodies.push(h3.get(path).await.unwrap().body);
+        }
+        bodies
+    };
+    let proxy = Proxy::start_with(sites.clone(), on_disk(dir.path()));
+    pages.opened(&proxy);
+    let start = std::time::Instant::now();
+    let first = fetch(&proxy).await;
+    assert_eq!(first.len(), 12);
+    std::thread::sleep(Duration::from_millis(1100));
+    stop(proxy);
+
+    pages.down.store(true, Relaxed);
+    let proxy = Proxy::start_with(sites, on_disk(dir.path()));
+    eventually("the cache opens", || {
+        get(&proxy, "/100/probe").status == 200
+    });
+    let second = fetch(&proxy).await;
+    assert!(first == second);
+    let age: u64 = get(&proxy, &paths[0])
+        .header("age")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=start.elapsed().as_secs() + 2).contains(&age), "{age}");
+}
+
+/// The process answers what it has begun before it ends, and what that changes is changed.
+#[test]
+fn a_change_answered_during_the_drain_of_a_stop_is_not_undone() {
+    let origin = Origin::answering(|request| {
+        if request.line().starts_with("POST") {
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        b"HTTP/1.1 200 OK\r\nCache-Control: max-age=600\r\nContent-Length: 2\r\n\r\nok".to_vec()
+    });
+    let sites = site(json!([{ "proxy": { "to": origin.url(), "cache": true } }]));
+    let dir = tempfile::tempdir().unwrap();
+    let start = || {
+        let proxy = Proxy::start_with(sites.clone(), on_disk(dir.path()));
+        eventually("the cache opens", || is_hit(&get(&proxy, "/probe")));
+        proxy
+    };
+    let proxy = start();
+    for path in ["/changed", "/other"] {
+        get(&proxy, path);
+        assert!(is_hit(&get(&proxy, path)));
+    }
+    let mut client = proxy.client();
+    client
+        .send(b"POST /changed HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    proxy.signal(libc::SIGTERM);
+    assert_eq!(client.response(false).unwrap().status, 200);
+    stop(proxy);
+    let proxy = start();
+    assert!(is_hit(&get(&proxy, "/other")));
+    assert!(!is_hit(&get(&proxy, "/changed")));
+}
+
+#[test]
+fn a_process_that_is_killed_leaves_nothing_to_serve() {
+    let pages = Pages::lasting();
+    let dir = tempfile::tempdir().unwrap();
+    let mut proxy = pages.cached(dir.path());
+    let path = format!("/{LARGE}/a");
+    get(&proxy, &path);
+    assert!(is_hit(&get(&proxy, &path)));
+    let old = segments(dir.path());
+    assert!(!old.is_empty());
+    proxy.signal(libc::SIGKILL);
+    proxy
+        .exit_within(Duration::from_secs(5))
+        .expect("it is dead");
+    let proxy = pages.cached(dir.path());
+    assert!(!is_hit(&get(&proxy, &path)));
+    let new = segments(dir.path());
+    assert!(old.iter().all(|path| !new.contains(path)));
+}
+
+/// What the cache of the fixture was filled by: its step names this origin.
+const RECORDED: &str = "127.0.0.1:47999";
+
+fn recorded_site() -> Value {
+    site(json!([{ "proxy": {
+        "to": format!("http://{RECORDED}"),
+        "cache": { "ttl": "1h", "by": ["{header.X-A}"] },
+    } }]))
+}
+
+fn fixture() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cache")
+}
+
+/// The directory in the fixtures was left by the version that began the format it has. Where this
+/// fails, what a user has stored is not found after an upgrade, or found and not understood.
+///
+/// If that is meant to be, and `FORMAT` in `src/cache/store/disk/saved.rs` has another number for
+/// it, `record_a_cache` writes the fixture anew.
+#[test]
+fn a_cache_that_an_earlier_version_left_is_served() {
+    let dir = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(fixture()).unwrap() {
+        let from = entry.unwrap().path();
+        let to = dir.path().join(from.file_name().unwrap());
+        std::fs::copy(&from, &to).unwrap();
+        if to.extension().is_some_and(|e| e == "seg") {
+            // Kept without the zeros at its end.
+            let file = std::fs::OpenOptions::new().write(true).open(to).unwrap();
+            file.set_len(2 << 20).unwrap();
+        }
+    }
+    // The origin is not there.
+    let proxy = Proxy::start_with(recorded_site(), on_disk(dir.path()));
+    eventually("the cache opens", || get(&proxy, "/text").status == 200);
+    let text = get(&proxy, "/text");
+    assert_eq!(text.text(), "/text of X-A: none");
+    assert_eq!(text.header("etag"), Some("\"1\""));
+    assert!(text.header("age").is_some());
+    let other = proxy
+        .client()
+        .roundtrip("GET /text HTTP/1.1\r\nHost: test\r\nX-A: b\r\n\r\n");
+    assert_eq!(other.text(), "/text of X-A: b");
+    let moved = get(&proxy, "/moved");
+    assert_eq!(
+        (moved.status, moved.header("location")),
+        (301, Some("/text"))
+    );
+}
+
+#[test]
+#[ignore = "writes the fixture"]
+fn record_a_cache() {
+    let listener = std::net::TcpListener::bind(RECORDED).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut client = support::Client::over(stream.unwrap());
+            let request = client.request().unwrap();
+            let path = request.line().split(' ').nth(1).unwrap();
+            let body = format!("{path} of X-A: {}", request.header("x-a").unwrap_or("none"));
+            let common = "Cache-Control: max-age=2147483648\r\nConnection: close\r\n";
+            let response = match path {
+                "/moved" => format!(
+                    "HTTP/1.1 301 Moved Permanently\r\n{common}Location: /text\r\n\
+                     Content-Length: 0\r\n\r\n"
+                ),
+                _ => format!(
+                    "HTTP/1.1 200 OK\r\n{common}ETag: \"1\"\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            };
+            client.send(response.as_bytes()).unwrap();
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = Proxy::start_with(recorded_site(), on_disk(dir.path()));
+    eventually("the cache opens", || is_hit(&get(&proxy, "/text")));
+    let other = "GET /text HTTP/1.1\r\nHost: test\r\nX-A: b\r\n\r\n";
+    for _ in 0..2 {
+        proxy.client().roundtrip(other);
+        get(&proxy, "/moved");
+    }
+    stop(proxy);
+    let to = fixture();
+    let _ = std::fs::remove_dir_all(&to);
+    std::fs::create_dir_all(&to).unwrap();
+    std::fs::copy(dir.path().join("index"), to.join("index")).unwrap();
+    for path in segments(dir.path()) {
+        let mut bytes = std::fs::read(&path).unwrap();
+        let end = bytes.iter().rposition(|&byte| byte != 0).unwrap();
+        bytes.truncate(end + 1);
+        std::fs::write(to.join(path.file_name().unwrap()), bytes).unwrap();
+    }
 }
 
 /// A directory that cannot be used costs the cache and nothing else.
