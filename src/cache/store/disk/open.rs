@@ -153,6 +153,14 @@ impl<M: Meta> Thread<M> {
         }
     }
 
+    /// Everything has been told.
+    pub(super) fn end(&mut self) {
+        if let Some(Err(e)) = self.teller.take().map(Teller::end) {
+            self.files
+                .report("the new process cannot be told that this one ends", &e);
+        }
+    }
+
     /// Waits until no other process, nor a store before this one, has the directory.
     fn take_directory(&mut self) -> bool {
         let start = Instant::now();

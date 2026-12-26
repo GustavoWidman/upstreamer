@@ -2,12 +2,13 @@
 //! responses its requests invalidate, which the index it left still has.
 //!
 //! ```text
-//! magic: 16 bytes | (length: u32, the URL as a key has it) for each
+//! magic: 16 bytes | (length: u32, the URL as a key has it) for each | the end: u32, all ones
 //! ```
 //!
 //! The file is made and locked before the index is written, and stays locked until the process
 //! ends. An empty one stands for every URL, from then on and until that end: it is what becomes of
-//! the file when it would grow too long, or when the disk is full.
+//! the file when it would grow too long, or when the disk is full. So does one that nobody locks and
+//! that has no end: its process could not tell everything.
 
 use super::saved::Token;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -18,6 +19,8 @@ use std::path::{Path, PathBuf};
 const MAGIC: &[u8; 16] = b"upstreamer gone\n";
 const MOST: usize = 1024 * 1024;
 const PREFIX: &str = "gone-";
+/// Stands where the length of the next URL would.
+const END: u32 = u32::MAX;
 
 pub(super) fn is_name(name: &Path) -> bool {
     name.to_str().is_some_and(|name| name.starts_with(PREFIX))
@@ -62,6 +65,14 @@ impl Teller {
         }
         Ok(())
     }
+
+    /// Says that this was all.
+    pub fn end(mut self) -> io::Result<()> {
+        match self.len {
+            0 => Ok(()),
+            _ => self.file.write_all(&END.to_le_bytes()),
+        }
+    }
 }
 
 /// The end of the process that has taken over.
@@ -72,6 +83,8 @@ pub(super) struct Listener {
     heard: u64,
     /// Every URL may be invalidated at any time.
     all: bool,
+    /// It has been heard to its end.
+    ended: bool,
 }
 
 /// What there was to hear since the last time.
@@ -92,6 +105,7 @@ impl Listener {
             path,
             heard: 0,
             all: false,
+            ended: false,
         })
     }
 
@@ -110,9 +124,9 @@ impl Listener {
             ..News::default()
         };
         match self.read() {
-            Ok((urls, half)) => {
+            Ok(urls) => {
                 news.urls = urls;
-                self.all |= last && half;
+                self.all |= last && !self.ended;
             }
             Err(_) => self.all = true,
         }
@@ -120,9 +134,9 @@ impl Listener {
         news
     }
 
-    /// What was written since, and whether half an entry follows, which is one that is being
-    /// written or never will be. An error if some of it is gone.
-    fn read(&mut self) -> io::Result<(Vec<Vec<u8>>, bool)> {
+    /// What was written since, without the half of an entry that is being written or never will
+    /// be. An error if some of it is gone.
+    fn read(&mut self) -> io::Result<Vec<Vec<u8>>> {
         use std::os::unix::fs::FileExt;
         let len = self.file.metadata()?.len();
         let new = len.checked_sub(self.heard).filter(|_| len > 0);
@@ -132,13 +146,13 @@ impl Listener {
         self.file.read_exact_at(&mut bytes, self.heard)?;
         let (urls, read) = entries(&bytes, self.heard == 0)?;
         self.heard += read as u64;
-        let urls = urls.into_iter().map(<[u8]>::to_vec).collect();
-        Ok((urls, read < bytes.len()))
+        self.ended = bytes[read..] == END.to_le_bytes();
+        Ok(urls.into_iter().map(<[u8]>::to_vec).collect())
     }
 }
 
-/// The URLs in `bytes` and how many bytes those are, up to the first entry that is not whole. An
-/// error if this is not what a [`Teller`] writes.
+/// The URLs in `bytes` and how many bytes those are, up to the end or the first entry that is not
+/// whole. An error if this is not what a [`Teller`] writes.
 fn entries(bytes: &[u8], first: bool) -> io::Result<(Vec<&[u8]>, usize)> {
     let mut rest = match first {
         true => bytes.strip_prefix(MAGIC),
@@ -147,7 +161,11 @@ fn entries(bytes: &[u8], first: bool) -> io::Result<(Vec<&[u8]>, usize)> {
     .ok_or(io::ErrorKind::InvalidData)?;
     let mut urls = Vec::new();
     while let Some((len, after)) = rest.split_first_chunk() {
-        let len = u32::from_le_bytes(*len) as usize;
+        let len = u32::from_le_bytes(*len);
+        if len == END {
+            break;
+        }
+        let len = len as usize;
         if len > MOST {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -191,7 +209,7 @@ mod tests {
         assert_eq!(listener.hear(), news(&["/a", ""]));
         assert_eq!(listener.hear(), news(&[]));
         teller.tell(b"/b").unwrap();
-        drop(teller);
+        teller.end().unwrap();
         let last = News {
             last: true,
             ..news(&["/b"])
@@ -217,7 +235,7 @@ mod tests {
             assert!(listener.hear().all);
             teller.tell(b"/a").unwrap();
         }
-        drop(teller);
+        teller.end().unwrap();
         let news = listener.hear();
         assert!(news.all && news.last);
     }
@@ -232,6 +250,27 @@ mod tests {
         teller.file.write_all(&[2, 0]).unwrap();
         drop(teller);
         assert!(listener.hear().all);
+    }
+
+    #[test]
+    fn a_process_that_does_not_say_that_it_ends_has_not_told_everything() {
+        for (ends, all) in [(true, false), (false, true)] {
+            let (_dir, mut teller, mut listener) = pair();
+            teller.tell(b"/a").unwrap();
+            assert_eq!(listener.hear(), news(&["/a"]));
+            match ends {
+                true => teller.end().unwrap(),
+                false => drop(teller),
+            }
+            assert_eq!(
+                listener.hear(),
+                News {
+                    all,
+                    last: true,
+                    ..news(&[])
+                }
+            );
+        }
     }
 
     proptest! {

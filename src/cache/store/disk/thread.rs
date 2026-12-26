@@ -165,9 +165,17 @@ impl<M: Meta> Thread<M> {
             Err(TryRecvError::Disconnected) => return false,
         };
         // The store may have gone before these.
-        if let Some(Job::Tell(url)) = job {
-            self.tell(&url);
-            return true;
+        match job {
+            Some(Job::Tell(url)) => {
+                self.tell(&url);
+                return true;
+            }
+            Some(Job::End) => {
+                self.end();
+                let _ = self.ended.send(());
+                return false;
+            }
+            _ => {}
         }
         let Some(store) = self.store.upgrade() else {
             return false;
@@ -184,10 +192,6 @@ impl<M: Meta> Thread<M> {
                 return false;
             }
             Some(Job::HandOver(token)) => self.save(&store, Some(token), Instant::now()),
-            Some(Job::End) => {
-                let _ = self.ended.send(());
-                return false;
-            }
             Some(job) => self.work(&store, job),
             None => {}
         }
