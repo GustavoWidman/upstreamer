@@ -920,7 +920,7 @@ stored. Copies in browsers and in other caches in front stay.
 The command talks to the proxy over the [reload socket](#reloading-and-knowing-that-it-worked), so
 the proxy has to run with `--reload-socket`. Only the proxy's own user and root can purge, and no
 request over the network can. The default path is `/run/upstreamer/reload`, where the NixOS module
-and the unit in the readme have the socket. `--reload-socket PATH` names another. On NixOS the
+and the unit in [install.md](install.md) have the socket. `--reload-socket PATH` names another. On NixOS the
 program is `/etc/upstreamer/upstreamer`.
 
 `--all` also counts the compressed copies that `encode` stored, and each slice of a file. The
@@ -1866,7 +1866,7 @@ upgrade does not.
 `systemctl stop` releases the store and with it the ports. A listener a reload removes leaves
 the store too.
 
-[The README](../README.md#without-nix) has a unit for a host without NixOS. Its `DynamicUser`
+[install.md](install.md#as-a-systemd-service) has a unit for a host without NixOS. Its `DynamicUser`
 must be able to read `/etc/upstreamer/config.toml` and the certificates, and may write
 `/var/lib/upstreamer`, the place for `acme.stateDirectory`. Without `DynamicUser`, give the
 service a user that can do both. Binding ports 80 and 443 needs `CAP_NET_BIND_SERVICE`.
@@ -1892,9 +1892,9 @@ The reload must fit in `TimeoutStartSec` (90 s by default). The 30 s a new progr
 75 s the command waits both do. The upgrade expects the default `NotifyAccess=main` and
 `KillMode=control-group`.
 
-On NixOS, the module generates the README's unit, hardened. A switch fails when its reload
+On NixOS, the module generates that unit, hardened. A switch fails when its reload
 does, while the proxy that ran before serves on. `switch-to-configuration` then names
 `upstreamer.service` among the failed units and exits non-zero. The module's certificate
-renewals fail the same way. The module's options write this config for you: [the
-README](../README.md#nixos) shows the common ones, and `services.upstreamer.settings` takes any
+renewals fail the same way. The module's options write this config for you:
+[nixos.md](nixos.md) shows the common ones, and `services.upstreamer.settings` takes any
 top-level key of this page.

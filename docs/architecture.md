@@ -1058,7 +1058,8 @@ system.
 `tests/portable/` runs the program a release carries where there is no nix, with nothing but a
 shell and a curl that speaks HTTP/3. `serve.sh` checks a config, serves every protocol, reloads
 and, on Linux, upgrades under load. `distributions.sh` runs that in containers of several
-distributions, and `systemd.sh` installs the program with the README's unit.
+distributions, and `systemd.sh` installs the program with the unit of
+[install.md](install.md).
 `.github/workflows/binaries.yml` runs them on the programs of a release before it is published,
 once a day, and for the pull requests that change the dependencies or these scripts.
 

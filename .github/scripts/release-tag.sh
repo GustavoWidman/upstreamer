@@ -69,7 +69,7 @@ PREV_TAG=$(git describe --tags --match 'v[0-9]*' --abbrev=0 "$RELEASE_SHA^" 2>/d
 RANGE="$RELEASE_SHA"
 if [[ -n "$PREV_TAG" ]]; then RANGE="$PREV_TAG..$RELEASE_SHA"; fi
 {
-  printf 'The programs below run without nix: [how to install one](https://github.com/%s/blob/%s/README.md#without-nix).\n\n' \
+  printf 'The programs below run without nix: [how to install one](https://github.com/%s/blob/%s/docs/install.md).\n\n' \
     "${GITHUB_REPOSITORY:?}" "$TAG"
   printf 'The Linux ones contain glibc, which is under the LGPL: LICENSE-glibc.txt has its licenses and where its source is.\n\n'
   printf 'Commits since %s:\n\n' "${PREV_TAG:-the start}"

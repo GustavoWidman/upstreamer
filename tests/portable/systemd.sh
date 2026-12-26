@@ -1,14 +1,14 @@
 #!/bin/bash
-# Installs a release's binary as the readme says to and runs it with the readme's unit, on a
+# Installs a release's binary as docs/install.md says to and runs it with that page's unit, on a
 # system with systemd: it starts, is enabled for the next boot, reloads, upgrades by a reload and
-# restarts, and answers after each. It needs root, installs in the readme's places and leaves
+# restarts, and answers after each. It needs root, installs in the page's places and leaves
 # nothing there.
 #
 #   systemd.sh <upstreamer>
 set -euo pipefail
 
 program=$1
-readme=$(dirname "$0")/../../README.md
+page=$(dirname "$0")/../../docs/install.md
 unit=/etc/systemd/system/upstreamer.service
 installed=/usr/local/bin/upstreamer
 
@@ -26,9 +26,9 @@ clean() {
 trap clean EXIT
 
 install -m 755 "$program" "$installed"
-# The one ini block of the readme is the unit.
+# The one ini block of the page is the unit.
 # shellcheck disable=SC2016 # code fences, not a command
-sed -n '/^```ini$/,/^```$/{/^```/!p}' "$readme" > "$unit"
+sed -n '/^```ini$/,/^```$/{/^```/!p}' "$page" > "$unit"
 systemd-analyze verify "$unit"
 
 config() {
