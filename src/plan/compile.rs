@@ -209,7 +209,7 @@ struct Site {
     unguarded_limits: Vec<Where>,
     /// Some step of the main routes is cached.
     cached: bool,
-    /// Some `requestHeaders` op met so far sets a value that belongs in a cached step's key.
+    /// Some `requestHeaders` op met so far sets a field, which belongs in a cached step's key.
     told: bool,
     /// The fields that `requestHeaders` ops met so far write with the client's address in them.
     written: Vec<HeaderName>,
@@ -780,6 +780,7 @@ impl<'s> Compiler<'s> {
                 );
                 continue;
             }
+            let mut source = None;
             let value = match value {
                 None => None,
                 Some(v) => {
@@ -788,16 +789,18 @@ impl<'s> Compiler<'s> {
                         continue;
                     }
                     match self.template(v, &at, scope) {
-                        Some(t) => Some(t),
+                        Some(t) => {
+                            source = cache::only_address(&t).then(|| v.as_bytes().into());
+                            Some(t)
+                        }
                         None => continue,
                     }
                 }
             };
-            let (keyed, _) = cache::tells(value.as_ref());
             out.push(HeaderOp {
                 name: header,
                 value,
-                keyed,
+                source,
             });
         }
         out

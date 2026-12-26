@@ -433,9 +433,18 @@ pub(crate) struct Field {
     /// wrote it from bytes of its own. Edits never change a value in place, so such a field
     /// needs no second look before it is written on a field line.
     pub clean: bool,
-    /// A `requestHeaders` op of the config gave it its value, which is part of the key of a
-    /// cached step ([`Fields::told`]).
-    told: bool,
+    /// What the key of a cached step has of it ([`Fields::told`]).
+    told: Told,
+}
+
+/// Whether a `requestHeaders` op of the config gave a field its value, and what of it is part of
+/// the key of a cached step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Told {
+    No,
+    Value,
+    /// The op's template, whose length and bytes follow the field's line in the buffer.
+    Source,
 }
 
 impl Field {
@@ -550,7 +559,7 @@ impl Fields {
             tag,
             live: true,
             clean,
-            told: false,
+            told: Told::No,
         });
     }
 
@@ -780,27 +789,50 @@ impl Fields {
 
     /// Notes that the field added last has its value from the config. Other fields of its name
     /// are not marked: whoever adds several calls this after each.
-    pub fn mark_told(&mut self) {
-        if let Some(field) = self.table.last_mut() {
-            field.told = true;
-        }
+    ///
+    /// `source` stands for the value where that is only the client's address and constant text:
+    /// a key with the address in it would keep a copy for each client, and one with nothing
+    /// would give what an origin says to such a request to those it says something else.
+    pub fn mark_told(&mut self, source: Option<&[u8]>) {
+        let Some(field) = self.table.last_mut() else {
+            return;
+        };
+        debug_assert_eq!(field.line().end, self.buf.len(), "the field added last");
+        field.told = match source {
+            None => Told::Value,
+            Some(source) => {
+                self.buf
+                    .extend_from_slice(&(source.len() as u32).to_le_bytes());
+                self.buf.extend_from_slice(source);
+                Told::Source
+            }
+        };
     }
 
     /// Whether a field with this tag is as the client sent it.
     pub fn has_own(&self, tag: Known) -> bool {
-        let own = |f: &Field| f.live && f.tag == tag && !f.told;
+        let own = |f: &Field| f.live && f.tag == tag && f.told == Told::No;
         self.tags & bit(tag) != 0 && self.table.iter().any(own)
     }
 
-    /// Appends to `out` the live fields whose value the config gave: how many there are, then
-    /// each name and value after its length.
+    /// Appends to `out` the live fields whose value the config gave: how many there are, then for
+    /// each whether its value or its template follows, and the name and that after their lengths.
     pub fn told(&self, out: &mut Vec<u8>) {
-        let told = || self.table.iter().filter(|f| f.live && f.told);
+        let told = || self.table.iter().filter(|f| f.live && f.told != Told::No);
         out.extend_from_slice(&(told().count() as u32).to_le_bytes());
-        for part in told().flat_map(|f| [f.name, f.value]) {
-            let part = part.get(&self.buf);
-            out.extend_from_slice(&(part.len() as u32).to_le_bytes());
-            out.extend_from_slice(part);
+        for f in told() {
+            out.push(f.told as u8);
+            frame(f.name.get(&self.buf), out);
+            match f.told {
+                Told::Source => {
+                    let rest = &self.buf[f.line().end..];
+                    let len = rest
+                        .first_chunk()
+                        .map_or(0, |&len| u32::from_le_bytes(len) as usize);
+                    out.extend_from_slice(&rest[..(4 + len).min(rest.len())]);
+                }
+                _ => frame(f.value.get(&self.buf), out),
+            }
         }
     }
 

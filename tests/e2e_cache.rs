@@ -936,6 +936,26 @@ fn what_request_headers_set_keeps_answers_apart() {
     assert_eq!(origin.count(), 4);
 }
 
+/// The address is not in the key, but that the step set the field is.
+#[test]
+fn a_request_told_of_only_by_an_address_is_kept_apart() {
+    for value in ["staff {remote_host}", "{remote_host}"] {
+        let origin = Noting::answering(|request| {
+            let role = request.header("x-role").map_or("public", |_| "staff");
+            ok("Cache-Control: max-age=60", role)
+        });
+        let proxy = Proxy::start(site(json!([
+            { "when": { "header": { "X-Pass": "secret" } }, "requestHeaders": { "X-Role": value } },
+            { "proxy": { "to": origin.origin.url(), "cache": true } },
+        ])));
+        for _ in 0..2 {
+            assert_eq!(get(&proxy, "/", "X-Pass: secret").text(), "staff");
+            assert_eq!(get(&proxy, "/", "").text(), "public");
+        }
+        assert_eq!(origin.count(), 2, "{value}");
+    }
+}
+
 /// A stored response has the times of the step that stored it.
 #[test]
 fn a_step_does_not_serve_what_the_ttl_of_another_stored() {
@@ -1017,6 +1037,21 @@ fn a_response_that_varies_on_the_clients_address_is_not_stored() {
     let proxy = origin.cached(json!(true));
     assert_eq!(get(&proxy, "/", "").text(), "1");
     assert_eq!(get(&proxy, "/", "").text(), "2");
+}
+
+/// The step copies its own field, and the client has none by that name.
+#[test]
+fn a_response_that_varies_on_a_copy_of_the_address_is_not_stored() {
+    let origin = Noting::numbering("Cache-Control: max-age=60\nVary: X-Client");
+    let proxy = Proxy::start(site(json!([{ "proxy": {
+        "to": origin.origin.url(),
+        "cache": true,
+        "headers": { "X-Client": "{header.X-Real-IP}" },
+    } }])));
+    for body in ["1", "2"] {
+        assert_eq!(get(&proxy, "/", "").text(), body);
+    }
+    assert_eq!(origin.last().header("x-client"), Some("127.0.0.1"));
 }
 
 /// Its client may be the only one that can read it.

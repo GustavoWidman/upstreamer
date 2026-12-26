@@ -325,8 +325,9 @@ pub(crate) enum KeyPlan {
 pub(crate) struct HeaderOp {
     pub name: HeaderName,
     pub value: Option<Template>,
-    /// The key of a cached step has the value: it says more than the client's address.
-    pub keyed: bool,
+    /// The template as the config has it, where its value is only the client's address and
+    /// constant text ([`crate::msg::Fields::mark_told`]).
+    pub source: Option<Box<[u8]>>,
 }
 
 #[derive(Debug)]

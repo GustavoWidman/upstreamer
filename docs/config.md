@@ -589,8 +589,9 @@ A request gets a stored response when it agrees with the one that stored it on a
   starts the step empty;
 - the scheme and the `Host` the client used, port included, and the request-target and `Host` as the
   origin gets them, query included, byte for byte;
-- what `headers` of the step and the `requestHeaders` steps before it write into the request, where
-  it is more than the client's address;
+- what `headers` of the step and the `requestHeaders` steps before it write into the request. Of a
+  value of `requestHeaders` that is only the client's address and constant text, the template is
+  compared, not the address;
 - the values of `by`;
 - the request fields that the response's `Vary` names. `Accept-Encoding` is first reduced to which
   of `br`, `zstd` and `gzip` it accepts, so browsers that spell it differently share a copy. A
