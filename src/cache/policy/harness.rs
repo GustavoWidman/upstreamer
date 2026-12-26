@@ -150,6 +150,11 @@ fn check_storable(
         return;
     };
     assert!(asked.store && (fresh.authorized || !asked.authorization));
+    if asked.cookie {
+        // The origin gave it a time, or a tag to ask about.
+        let timed = fresh.lifetime > 0 && !fresh.validate;
+        assert!(timed || head.fields.get(Known::ETag).is_some());
+    }
     let none = Defaults {
         ttl: None,
         ..*defaults

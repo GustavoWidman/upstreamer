@@ -754,6 +754,29 @@ fn a_lifetime_of_the_origins_covers_requests_with_a_cookie() {
     assert_eq!(origin.count(), 1);
 }
 
+/// The origin's 304 is about the page of the user who asks, and a date does not say which page
+/// that is.
+#[test]
+fn a_response_to_be_validated_by_its_date_is_for_one_user() {
+    for control in ["no-cache", "max-age=0", "no-cache, max-age=60"] {
+        for (tag, shared) in [("", false), ("\nETag: \"a\"", true)] {
+            let origin = Noting::answering(move |request| {
+                let asked = ["if-modified-since", "if-none-match"];
+                if asked.iter().any(|name| request.header(name).is_some()) {
+                    return b"HTTP/1.1 304 Not Modified\r\n\r\n".to_vec();
+                }
+                let lines = format!("Cache-Control: {control}\nLast-Modified: {MODIFIED}{tag}");
+                ok(&lines, request.header("cookie").unwrap_or("nobody"))
+            });
+            let proxy = origin.cached(json!(true));
+            let alice = get(&proxy, "/", ALICE).text();
+            let bob = get(&proxy, "/", BOB).text();
+            assert_eq!(alice == bob, shared, "{control}{tag}");
+            assert_eq!(get(&proxy, "/", "").text() == alice, shared);
+        }
+    }
+}
+
 /// A cookie that the config takes out or writes itself is not the client's, in a step before
 /// or in the cached one.
 #[test]

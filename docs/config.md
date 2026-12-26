@@ -538,8 +538,8 @@ requestHeaders = { Cookie = "lang={cookie.lang}" }
 
 What the config writes is part of what a request is compared by, so visitors with other languages
 get other copies. `headers` of the `proxy` step do the same. The rest is the origin's word: a
-response with a lifetime of its own is shared by everyone, with a cookie or without, unless it says
-`private` or varies on `Cookie`.
+response with a lifetime of its own, or with `no-cache` and an `ETag`, is shared by everyone, with a
+cookie or without, unless it says `private` or varies on `Cookie`.
 
 **A page that tells visitors apart by anything else is covered by `ttl`**, for example by their
 address or by a field that a login proxy sets. Leave `ttl` out there, or see [what a stored response
@@ -559,7 +559,8 @@ is never stored:
   says `public`, `s-maxage` or `must-revalidate`; a stored response without that never answers such
   a request;
 - the answer to a request with a `Cookie` of the client's, unless the origin itself gives it a
-  lifetime or says `no-cache`;
+  lifetime, or has it validated at each use (`no-cache`, `max-age=0`) and names it with an `ETag`. A
+  `Last-Modified` is not enough: that one user's page has not changed says nothing of another's;
 - the answer to a request with `Range`, `Cache-Control: no-store`, `If-Match`, `If-Unmodified-Since`
   or a body, and an upgraded connection;
 - an event stream, a body larger than `maxObject`, and a body that was cut short or that ends where

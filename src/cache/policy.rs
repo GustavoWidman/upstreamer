@@ -310,7 +310,12 @@ pub(crate) fn storable(
     }
 
     // `no-cache` is a word on reuse too.
-    let stated = stated.is_some() || control.no_cache;
+    let said = stated.is_some() || control.no_cache;
+    // To be asked each time is no word on whom the response is for, and the answer about a date
+    // is none on the body: a 304 to one user may be about a page of another's. A tag names it.
+    let reused = !validate && lifetime > 0;
+    let tagged = || validators(head, received).is_some_and(|v| v.etag.is_some());
+    let stated = said && (reused || tagged());
 
     // RFC 9111 §4.2.4: these forbid serving it stale, whatever else allows it.
     let never_stale = validate || control.revalidate;
@@ -336,7 +341,7 @@ pub(crate) fn storable(
         validate,
         stated,
         // A lifetime of the config's is not the origin's word on sharing.
-        authorized: stated && control.authorized(),
+        authorized: said && control.authorized(),
     };
     if !asked.store || !freshness.shared_with(asked) {
         return Storable::No {
@@ -462,8 +467,8 @@ pub(crate) struct Freshness {
     pub stale_if_error: u32,
     /// Never used without a successful validation.
     pub validate: bool,
-    /// The origin said itself how it may be reused; the config's lifetime did not stand in. May
-    /// answer requests with a Cookie.
+    /// The origin said itself that it may be reused, for a time or while its ETag holds; the
+    /// config's lifetime did not stand in. May answer requests with a Cookie.
     pub stated: bool,
     /// May answer requests with Authorization (RFC 9111 §3.5).
     pub authorized: bool,
