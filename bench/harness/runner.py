@@ -386,6 +386,8 @@ class Runner:
             time.sleep(0.25)
         else:
             raise RuntimeError(f"{spec.server.name} not ready for {spec.scenario.name}: {reason}")
+        if scope:
+            scope.check_pinned()
         return self.fill_cache(spec, run_dir) if spec.scenario.cached else []
 
     def fill_cache(self, spec: RunSpec, run_dir: Path, first: int = 0) -> list[int]:

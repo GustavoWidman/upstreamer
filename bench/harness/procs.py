@@ -16,9 +16,25 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .topology import cpulist
+from .topology import cpulist, parse_cpulist
 
 CGROUP_ROOT = Path("/sys/fs/cgroup")
+PROC = Path("/proc")
+
+
+def allowed_cpus(pids: list[int], proc: Path = PROC) -> set[int]:
+    """The CPUs that any thread of these processes may run on."""
+    cpus: set[int] = set()
+    for pid in pids:
+        for status in (proc / str(pid) / "task").glob("*/status"):
+            try:
+                lines = status.read_text().splitlines()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            for line in lines:
+                if line.startswith("Cpus_allowed_list:"):
+                    cpus.update(parse_cpulist(line.split(":")[1].strip()))
+    return cpus
 
 
 def _systemctl(*args: str) -> str:
@@ -96,6 +112,16 @@ class Scope:
             return [int(p) for p in (self.cgroup / "cgroup.procs").read_text().split()]
         except FileNotFoundError:
             return []
+
+    def check_pinned(self) -> None:
+        """Raise when a thread may run outside the role's CPUs: a process can undo taskset's pinning
+        by setting an affinity of its own."""
+        allowed = allowed_cpus(self.pids())
+        if not allowed <= set(self.cpus):
+            raise RuntimeError(
+                f"{self.role} is not held to its CPUs {cpulist(self.cpus)}: its threads may run on "
+                f"{cpulist(tuple(sorted(allowed)))}"
+            )
 
     def cpu_seconds(self) -> float:
         try:

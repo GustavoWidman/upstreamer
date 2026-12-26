@@ -243,6 +243,8 @@ def wait_ready(protocol: str, scope: Scope | None, run_dir: Path, net, host: str
             raise RuntimeError(f"the server exited during startup: {scope.log}")
         reason = probe(sc, t.TLS_PORT, run_dir, net, host)
         if reason is None:
+            if scope:
+                scope.check_pinned()
             return
         time.sleep(0.25)
     raise RuntimeError(f"not ready for {protocol}: {reason}")
