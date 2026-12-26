@@ -41,6 +41,7 @@
 mod access;
 mod acme;
 mod body;
+mod cache;
 mod config;
 mod discover;
 mod encode;

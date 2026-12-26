@@ -91,6 +91,7 @@ command line.
 | `src/files/catalog.rs` | the per-core cache of file facts, descriptors and small files |
 | `src/files/negotiate.rs` | content coding choice, conditionals, ranges, content types |
 | `src/encode.rs` | dynamic compression |
+| `src/cache/policy.rs` | the rules of a shared cache, without IO or a clock: what may be stored, freshness and age, stale answers, the merge of a 304, Vary, `Cache-Status`; no step uses it yet |
 | `src/tls/mod.rs` | the certificate store, server and client configs, session tickets, handshakes |
 | `src/tls/record.rs` | the record layer of an established TLS connection: its keys and sequence numbers, sealing and opening in the caller's buffers; a session exports as plain data and is built back from it |
 | `src/tls/schedule.rs` | the TLS 1.3 key schedule after the handshake: the traffic secrets rustls derived, and the keys and secrets that follow from them |
