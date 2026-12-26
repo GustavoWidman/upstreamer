@@ -689,18 +689,15 @@ impl Process {
             start_micros: started
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_micros() as u64),
+            max_fds: crate::descriptors::limit(),
             ..Process::default()
         };
-        // SAFETY: getrusage and getrlimit write only into the structs they are given.
+        // SAFETY: getrusage writes only into the struct it is given.
         unsafe {
             let mut usage: libc::rusage = std::mem::zeroed();
             if libc::getrusage(libc::RUSAGE_SELF, &mut usage) == 0 {
                 let micros = |t: libc::timeval| t.tv_sec as u64 * 1_000_000 + t.tv_usec as u64;
                 p.cpu_micros = micros(usage.ru_utime) + micros(usage.ru_stime);
-            }
-            let mut limit: libc::rlimit = std::mem::zeroed();
-            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
-                p.max_fds = Some(limit.rlim_cur as u64);
             }
         }
         if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {

@@ -53,15 +53,26 @@ impl Proxy {
 
     /// Like [`Proxy::start_with`], running the program file at `binary`.
     pub fn start_program(binary: &std::path::Path, sites: Value, top: Value) -> Proxy {
-        Proxy::start_program_in(binary, sites, top, &[])
+        Proxy::start_program_in(&[], binary, sites, top, &[])
+    }
+
+    /// Like [`Proxy::start_with`], where the process may have `soft` files open, and may raise that
+    /// to `hard`.
+    pub fn start_limited(soft: usize, hard: usize, sites: Value, top: Value) -> Proxy {
+        let limit = format!("ulimit -Sn {soft} && ulimit -Hn {hard} && exec \"$0\" \"$@\"");
+        let binary = env!("CARGO_BIN_EXE_upstreamer").as_ref();
+        Proxy::start_program_in(&["sh", "-c", &limit], binary, sites, top, &[])
     }
 
     /// Like [`Proxy::start_with`], with `env` added to the proxy's environment.
     pub fn start_in(sites: Value, top: Value, env: &[(&str, &std::path::Path)]) -> Proxy {
-        Proxy::start_program_in(env!("CARGO_BIN_EXE_upstreamer").as_ref(), sites, top, env)
+        let binary = env!("CARGO_BIN_EXE_upstreamer").as_ref();
+        Proxy::start_program_in(&[], binary, sites, top, env)
     }
 
+    /// `under` is a program that runs it, with its arguments.
     fn start_program_in(
+        under: &[&str],
         binary: &std::path::Path,
         sites: Value,
         top: Value,
@@ -84,6 +95,7 @@ impl Proxy {
         let wrap = std::env::var("UPSTREAMER_WRAP").unwrap_or_default();
         let mut words = wrap
             .split_whitespace()
+            .chain(under.iter().copied())
             .map(std::ffi::OsStr::new)
             .chain([binary.as_os_str()]);
         let mut command = Command::new(words.next().unwrap());
