@@ -79,6 +79,13 @@ in
             f"bash -c {shlex.quote(cmd)}"
         )
 
+    def read(path):
+        """What is in a file of the machine, or in every file a pattern names. It comes through the
+        directory shared with the machine: the console that carries the output of commands has
+        damaged long ones, and the driver does not notice."""
+        machine.succeed(f"cat {path} > /tmp/shared/read")
+        return (machine.shared_dir / "read").read_text()
+
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("user@1000.service")
 
@@ -97,7 +104,7 @@ in
             "client --servers upstreamer --paths custom:rtt=20 --protocols h1,h2 --profile ${profile} "
             "--rates 200 --warmup 2 --duration 5 --drain 10 --lag-limit-us 100000 --label softirq"
         )))
-        lines = machine.succeed("cat /home/bench/results/sessions/*/client.jsonl").splitlines()
+        lines = read("/home/bench/results/sessions/*/client.jsonl").splitlines()
         for r in map(json.loads, lines):
             if r["label"] != "softirq" or r["status"] != "ok":
                 continue
@@ -128,7 +135,7 @@ in
             machine.succeed(f"kill -INT $(cat {hist}.pid)")
             machine.wait_until_succeeds(f"grep -q 'Max Latencies' {hist}")
             counts, over, most = [], 0, 0
-            for line in machine.succeed(f"cat {hist}").splitlines():
+            for line in read(hist).splitlines():
                 if line.startswith("# Histogram Overflows"):
                     over = int(line.split(":")[1])
                 elif line.startswith("# Max Latencies"):
@@ -157,7 +164,7 @@ in
             wake[path] = {"samples": samples, "p99_us": p99, "arrival_p99_us": arrival_p99, "max_us": most,
                           "over_5ms": sum(n for us, n in counts if us > 5000)}
             print(f"VM wake latency on the load generator's vCPU, {path}: {wake[path]}")
-        lines = machine.succeed("cat /home/bench/results/sessions/*/client.jsonl").splitlines()
+        lines = read("/home/bench/results/sessions/*/client.jsonl").splitlines()
         records = [r for r in map(json.loads, lines) if r["label"] == "vm"]
         cells = sorted((r["path"]["name"], r["server"], r["protocol"]) for r in records)
         want = sorted(
@@ -242,7 +249,7 @@ in
             f"calibrate --paths lan --protocols h1,h3 --reps 1 --from 50 --steps 1 --profile ${profile} "
             f"--ladders {ladders} --label vmcal {short}"
         )))
-        data = json.loads(machine.succeed(f"cat {ladders}"))
+        data = json.loads(read(ladders))
         # h3 runs against the sink's QUIC side, which a page's burst of requests can leave
         # without send capacity for a response head.
         for protocol in ("h1", "h3"):
@@ -258,9 +265,9 @@ in
             f"calibrate --paths {lossy} --protocols h1 --reps 1 --from 50 --steps 1 --profile ${profile} "
             f"--ladders {ladders} --label vmlossy {short}"
         )))
-        cell = json.loads(machine.succeed(f"cat {ladders}"))["ladders"]["custom:p=1:o=2:l=3"][lossy]["h1"]
+        cell = json.loads(read(ladders))["ladders"]["custom:p=1:o=2:l=3"][lossy]["h1"]
         assert cell["slo_p99_ms"] == max(1000, 2 * cell["floor_p99_ms"]) and cell["floor_p99_ms"] > 0, cell
-        lines = machine.succeed("cat /home/bench/results/sessions/*/mix.jsonl").splitlines()
+        lines = read("/home/bench/results/sessions/*/mix.jsonl").splitlines()
         runs = [r for r in map(json.loads, lines) if r["label"] == "vmlossy" and r["status"] == "ok"]
         assert runs, "no lossy calibration run"
         for r in runs:
@@ -273,7 +280,7 @@ in
             f"mix --servers upstreamer,nginx --paths lan --protocols h1 --reps 1 --rates 50,100 --profile ${profile} "
             f"--label vmmix --retries 0 {short}"
         )))
-        lines = machine.succeed("cat /home/bench/results/sessions/*/mix.jsonl").splitlines()
+        lines = read("/home/bench/results/sessions/*/mix.jsonl").splitlines()
         rungs = [r for r in map(json.loads, lines) if r["label"] == "vmmix"]
         noise = {"foreign_load", "steal", "packet_drops", "netem_overdrop"}
         for server in ("upstreamer", "nginx"):
@@ -304,7 +311,7 @@ in
         assert machine.succeed("ls /home/bench/results/sessions") == sessions, "a past deadline started a session"
 
         print(machine.succeed(bench("report --label vmmix --markdown /home/bench/benchmarks.md")))
-        page = machine.succeed("cat /home/bench/benchmarks.md")
+        page = read("/home/bench/benchmarks.md")
         for want in ("## Every server's page loads", "### HTTP/1.1 over TLS, same network (`lan`)", "| sustained, req/s |", "| **upstreamer** |", "| nginx |"):
             assert want in page, f"{want!r} not in the page:\n{page}"
   '';
