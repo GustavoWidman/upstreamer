@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from harness import loadgen, mix, report, runner, upstreamer
+from harness.__main__ import pick_servers
 from harness.scenarios import (
     CACHE_OBJECTS,
     CACHE_ORIGIN_SHARE_MAX,
@@ -168,3 +169,22 @@ class Servers(unittest.TestCase):
             config = upstreamer.config(ctx)
             self.assertEqual("cache" in config, sc.cached, name)
             self.assertEqual('"cache": true' in json.dumps(config["sites"]), sc.cached, name)
+
+    def test_upstreamer_keeps_its_cache_in_files_as_a_server_of_its_own(self):
+        root = Path("/run-dir")
+        sc = SCENARIOS["cache-h1"]
+        ctx = Context(root, root / "c", 2, "2-3", root / "cert", root / "key", root / "both", root / "www", root, sc)
+        on_disk, in_memory = upstreamer.config(ctx, on_disk=True), upstreamer.config(ctx)
+        self.assertEqual(on_disk["cache"].pop("path"), str(ctx.cache_dir))
+        self.assertEqual(on_disk, in_memory)
+        server = registry()[upstreamer.ON_DISK]
+        self.assertTrue(all(server.runs(sc) for sc in CACHE_SCENARIOS))
+        self.assertEqual(server.not_applicable_reason(SCENARIOS["h1"]), CACHE_ONLY)
+        self.assertNotIn(server, pick_servers("competitors"))
+
+    def test_upstreamer_is_no_competitor_of_itself(self):
+        servers = {"upstreamer": 3000.0, "upstreamer-disk": 2500.0, "nginx": 1000.0}
+        records = [record([], server=s, result={"rps": rps, "requests": REQUESTS}) for s, rps in servers.items()]
+        summary = report.summarize(records)
+        self.assertEqual(summary["groups"][0]["best_competitor"], "nginx")
+        self.assertEqual(list(summary["rates"].values()), [{"cache-h1": 500.0}])

@@ -15,6 +15,7 @@ from .runner import INVALID, rate_key
 CEILING = frozenset({"steal", "loadgen_saturated"})
 from .scenarios import SCENARIOS, lookup
 from .servers import registry
+from .upstreamer import OURS
 
 OPEN_LOOP_FRACTION = 0.5
 
@@ -173,7 +174,7 @@ def summarize(records: list[dict]) -> dict:
                 continue
             if winner is None or better(stats[s], stats[winner]):
                 winner = s
-        competitors = [s for s in ranked if s not in ("direct", "upstreamer")]
+        competitors = [s for s in ranked if s != "direct" and s not in OURS]
         best = None
         for s in competitors:
             if best is None or better(stats[s], stats[best]):
@@ -224,7 +225,7 @@ def open_loop_rates(groups: list[dict]) -> dict:
         medians = [
             st["median"]
             for name, st in g["servers"].items()
-            if name not in ("direct", "upstreamer") and st.get("median") and st["metric"] == "rps"
+            if name != "direct" and name not in OURS and st.get("median") and st["metric"] == "rps"
         ]
         if medians:
             rates[rate_key(g["profile"], g.get("path", LOOPBACK.name))][g["scenario"]] = OPEN_LOOP_FRACTION * min(medians)
