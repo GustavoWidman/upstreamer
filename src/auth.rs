@@ -18,7 +18,7 @@ use crate::body::{Body, RequestBody};
 use crate::exchange::{ASpan, Auth, AuthResult, Exchange};
 use crate::interim::Interim;
 use crate::log::debug;
-use crate::msg::{BadPath, Fields, Known, Method, ResponseHead, Status};
+use crate::msg::{BadPath, Fields, Known, ResponseHead, Status};
 use crate::pipeline::{self, Response};
 use crate::plan::{AuthPlan, SitePlan};
 use crate::proxy::{self, ProxyError};
@@ -224,16 +224,13 @@ async fn check(
     }
     // The edits so far describe the answer the route meant to give.
     ex.pending.ops.clear();
-    if ex.req.method == Method::Head {
-        // The answer is to a GET.
-        let _ = drain(core, step, resp).await;
-    }
     Err(Refusal::Answered)
 }
 
 /// Whether a field of the client's request is one of the auth request.
 ///
-/// Left out are the fields about a body, which stays here; the conditions and ranges that would
+/// `Expect` and the fields for one hop are left out of any request the proxy sends. Left out
+/// here are the fields about a body, which stays here; the conditions and ranges that would
 /// get less than the answer; and what clients may claim about the request they sent, in names
 /// that auth servers take for the proxy's word: `X-Forwarded-*`, `X-Original-*` and
 /// `X-Rewrite-URL`, in any spelling. The chain a trusted peer sent in `X-Forwarded-For` stays
@@ -241,14 +238,12 @@ async fn check(
 fn goes(name: &[u8], tag: Known, chained: bool) -> bool {
     match tag {
         Known::XForwardedFor => return chained,
-        Known::Expect
-        | Known::Range
+        Known::Range
         | Known::IfRange
         | Known::IfMatch
         | Known::IfNoneMatch
         | Known::IfModifiedSince
         | Known::IfUnmodifiedSince
-        | Known::Te
         | Known::Trailer
         | Known::Upgrade => return false,
         _ => {}
