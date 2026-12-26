@@ -1095,7 +1095,7 @@ without a `when` is reachable on a non-loopback address.
 | `upstreamer_config_generation` | gauge | |
 | `upstreamer_config_reloads_total` | counter | `result` (`ok`, `rejected`) |
 | `upstreamer_build_info` | gauge | `version`, `features` |
-| `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_open_fds`, `process_max_fds`, `process_start_time_seconds`, `process_threads` | | the standard process metrics |
+| `process_cpu_seconds_total`, `process_resident_memory_bytes`, `process_open_fds`, `process_max_fds`, `process_start_time_seconds`, `process_threads` | | the standard process metrics. `process_max_fds` is the hard limit of the process: upstreamer raises the soft one to it when it starts |
 
 The `route` label is the nearest enclosing step with a `name`; unnamed steps share `route=""`,
 so name the steps whose traffic you want apart. The number of series is bounded by the config:

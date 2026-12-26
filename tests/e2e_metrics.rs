@@ -60,6 +60,15 @@ fn promtool() -> Option<String> {
     found.then(|| "promtool".to_owned())
 }
 
+/// The limit that a shell or systemd gives is a low one that a process may raise.
+#[test]
+fn the_process_may_open_as_many_files_as_the_system_lets_it() {
+    let origin = Origin::answering(|_| ok("from origin"));
+    let proxy = Proxy::start_limited(64, 512, routes(&origin, "web"), json!({}));
+    let text = scrape(&mut proxy.client());
+    assert_eq!(sum(&text, "process_max_fds", &[]), 512);
+}
+
 #[test]
 fn the_exposition_passes_promtool() {
     let origin = Origin::answering(|_| ok("from origin"));

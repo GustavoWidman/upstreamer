@@ -73,6 +73,7 @@ pub(crate) type LoadPlan<'a> =
 
 pub(crate) fn run(opts: RunOptions) -> Result<(), StartError> {
     crate::log::init();
+    crate::descriptors::raise();
     let path = opts.config;
     let mut start = Start::from_env().map_err(|e| StartError::Runtime(std::io::Error::other(e)))?;
     // A process that takes over listens on the socket of the one before it.

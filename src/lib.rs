@@ -44,6 +44,7 @@ mod auth;
 mod body;
 mod cache;
 mod config;
+mod descriptors;
 mod discover;
 mod encode;
 mod exchange;
