@@ -362,6 +362,27 @@ fn unfinished_bodies_take_few_of_the_files() {
     store.shutdown();
 }
 
+/// A page that a core makes has the epoch that ends with the next change. So it has to be made
+/// from a store that is open in that epoch.
+#[test]
+fn a_lookup_does_not_outlive_the_handover_it_ran_into() {
+    let store = store();
+    assert!(put_url(&store, "/a", b"a", b"body"));
+    let shard = store.shard(store.hash(b"/a"));
+    let index = shard.lock();
+    let other = store.store.clone();
+    let core = std::thread::spawn(move || {
+        let local = Local::new(other);
+        (has(&local, "/a"), has(&local, "/a"))
+    });
+    // It waits for the lock.
+    std::thread::sleep(Duration::from_millis(100));
+    store.enter(Phase::Open, Phase::HandedOver);
+    shard.bump();
+    drop(index);
+    assert_eq!(core.join().unwrap(), (false, false));
+}
+
 /// The two clocks: what has just moved in memory is not unused to the disk.
 #[test]
 fn an_eviction_from_memory_does_not_make_an_object_unused_on_disk() {

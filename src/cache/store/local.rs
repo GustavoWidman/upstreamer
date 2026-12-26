@@ -228,12 +228,15 @@ impl<M: Meta> Local<M> {
         key: &[u8],
         matches: impl Fn(&[u8], &M) -> bool,
     ) -> Option<Rc<Object<M>>> {
+        let shard = self.store.shard(uri);
+        let mut index = shard.lock();
+        // Asked with the lock: a store that hands over changes its phase first and then, with the
+        // lock, each epoch.
         if !self.store.is(Phase::Open) {
+            drop(index);
             pages.remove(&uri);
             return None;
         }
-        let shard = self.store.shard(uri);
-        let mut index = shard.lock();
         let epoch = shard.epoch();
         let latest = index.latest(uri, key, &matches).map(|slot| slot.version);
         let mut copies: SmallVec<[Slot<M>; 1]> = SmallVec::new();
