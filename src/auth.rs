@@ -89,8 +89,9 @@ fn remove(fields: &mut Fields, name: &[u8]) {
 
 /// Readies a request for the steps of a config with auth steps, before the first one: it has
 /// no identity field the client chose, and where `site` guards paths, its path is the one an
-/// origin acts on. An error is a path that two origins could read as different ones, or a host
-/// that an auth server could: a site with a wildcard takes `a.test,b.test` for one name.
+/// origin acts on, and no field names another that some origins would act on instead. An error
+/// is a path that two origins could read as different ones, or a host that an auth server could:
+/// a site with a wildcard takes `a.test,b.test` for one name.
 pub(crate) fn prepare(
     identity: &Identity,
     site: &SitePlan,
@@ -104,6 +105,9 @@ pub(crate) fn prepare(
             return Err(BadPath);
         }
         let Exchange { req, arena, .. } = &mut *ex;
+        for name in [&b"x-original-url"[..], b"x-rewrite-url"] {
+            remove(&mut req.fields, name);
+        }
         let uri = arena.build(|out| req.write_judged_target(out));
         let host = arena.build(|out| req.write_authority(out));
         ex.auth = Some(Box::new(Auth {
