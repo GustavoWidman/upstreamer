@@ -247,6 +247,7 @@ Non-terminal, in the order they take effect:
 | `include` | absolute path | splices the steps of a [fragment](#fragments) here |
 | `limit` | see [Rate limits](#rate-limits) | takes a token, or answers 429 |
 | `maxBody` | a [size](#value-formats), or `false` | the largest request body a later `proxy` step forwards, see [Request body limits](#request-body-limits). `false` lifts the limit |
+| `forwardAuth` | an object | asks an auth server whether the request may go on, and answers it when it may not |
 
 Terminal:
 

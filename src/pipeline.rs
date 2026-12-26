@@ -166,7 +166,7 @@ async fn answer(
         Outcome::Error(status) => return Err(status),
         Outcome::Metrics => crate::metrics::serve(core, snap, ex),
         Outcome::AcmeChallenge => crate::acme::http01(snap, ex)?,
-        Outcome::Auth(_) => unreachable!("no config has an auth step"),
+        Outcome::Auth(_) => return Err(Status::BAD_GATEWAY),
     };
     Ok(())
 }
@@ -436,6 +436,7 @@ mod tests {
                 steps: Box::new([]),
             },
             errors: Box::new([]),
+            guarded: false,
             alt_svc: Box::new([]),
             hsts: None,
             observe: None,

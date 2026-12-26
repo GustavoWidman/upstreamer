@@ -23,12 +23,12 @@
 //!    when some site serves `metrics`.
 //!
 //! Each feature's lowering lives in a child module: `upstream.rs` (proxy targets),
-//! `limit.rs` (`limit` steps), `cache.rs` (`[cache]`, `proxy.cache`), `key.rs` (request keys),
+//! `limit.rs` (`limit` steps), `auth.rs` (`forwardAuth` steps), `cache.rs` (`[cache]`, `proxy.cache`), `key.rs` (request keys),
 //! `labels.rs` (route slots, `metrics`, `Observe`), `trust.rs` (`trustedProxies`), `acme.rs`
 //! (`tls.acme`).
 
 mod acme;
-pub(crate) mod auth;
+mod auth;
 mod cache;
 mod key;
 mod labels;
@@ -106,6 +106,7 @@ pub(crate) fn compile(
     let derived = c.listeners(config, &mut sites);
     c.observe(&mut sites);
     c.limits(&config.limits);
+    let identity = c.identity();
     let store = c.cache_store(config.cache.is_some());
     c.locate_fragment_diagnostics();
     if c.diags.iter().any(Diagnostic::is_error) {
@@ -116,6 +117,7 @@ pub(crate) fn compile(
         origins,
         pools,
         sources,
+        ..
     } = c.upstreams;
     let plan = Plan {
         generation,
@@ -130,6 +132,7 @@ pub(crate) fn compile(
         routes: c.routes.into(),
         metrics: c.metrics,
         trust: c.trust,
+        identity,
         acme: c.acme.into(),
         regexes: c.regexes.into_iter().map(|(_, r)| r).collect(),
         var_count: c.vars.len() as u16,
@@ -182,6 +185,8 @@ struct Compiler<'s> {
     trust: Option<crate::trust::TrustPlan>,
     /// One per site whose certificate comes from in-process ACME.
     acme: Vec<crate::acme::AcmePlan>,
+    /// The fields that auth steps write, folded; `None` until there is such a step.
+    identity: Option<Vec<Box<[u8]>>>,
     site: Site,
 }
 
@@ -268,6 +273,7 @@ impl<'s> Compiler<'s> {
             metrics: false,
             trust: None,
             acme: Vec::new(),
+            identity: None,
             site: Site::default(),
         }
     }
@@ -346,6 +352,7 @@ impl<'s> Compiler<'s> {
         if self.site.cached {
             cache::invalidating(&mut routes);
         }
+        let guarded = self.place(&mut routes, &at.at("routes"));
         let mut errors = self.error_routes(&site.errors, &at.at("errors"));
         errors.append(&mut self.site.fragment_errors);
         let access_log = site
@@ -357,6 +364,7 @@ impl<'s> Compiler<'s> {
             headers: std::mem::take(&mut self.site.header_ops).into(),
             routes,
             errors: errors.into(),
+            guarded,
             alt_svc: Box::new([]),
             hsts: None,
             observe: access_log.map(|log| Observe {
@@ -639,6 +647,11 @@ impl<'s> Compiler<'s> {
                 }
                 Action::MaxBody(max.0.map(|size| size.0))
             }
+            A::ForwardAuth(spec) => {
+                let route = self.route_slot();
+                let step = self.forward_auth(spec, route, ctx, &at.at("forwardAuth"), scope)?;
+                Action::Auth(Box::new(step))
+            }
             A::Proxy(spec) => {
                 let proxy = self.proxy(spec, at, scope)?;
                 let terminal = self.cached(spec, proxy, ctx, &at.at("proxy"), scope)?;
@@ -893,22 +906,10 @@ impl<'s> Compiler<'s> {
             config::ProxySpec::To(_) => true,
             config::ProxySpec::Full(full) => full.client_address_headers,
         };
-        let named = |name: &str| headers.keys().any(|k| k.eq_ignore_ascii_case(name));
-        let mut client = 0;
-        if client_address {
-            for (i, name) in CLIENT_FIELDS.iter().enumerate() {
-                if !named(name) {
-                    client |= 1 << i;
-                }
-            }
+        let mut forwarding = self.forwarding(headers);
+        if !client_address {
+            forwarding.client = 0;
         }
-        let forwarding = Forwarding {
-            forwarded_for: !named("x-forwarded-for"),
-            forwarded_proto: !named("x-forwarded-proto"),
-            forwarded_host: !named("x-forwarded-host"),
-            chain: self.trust.is_some(),
-            client,
-        };
         let ops = self.header_ops(headers, &at.at("headers"), scope);
         Some(ProxyPlan {
             to,
@@ -919,6 +920,24 @@ impl<'s> Compiler<'s> {
             early_hints: matches!(spec, config::ProxySpec::Full(full) if full.early_hints),
             forwarding,
         })
+    }
+
+    /// The forwarding fields of a request whose own header edits are `headers`.
+    fn forwarding(&self, headers: &BTreeMap<String, Option<String>>) -> Forwarding {
+        let named = |name: &str| headers.keys().any(|k| k.eq_ignore_ascii_case(name));
+        let mut client = 0;
+        for (i, name) in CLIENT_FIELDS.iter().enumerate() {
+            if !named(name) {
+                client |= 1 << i;
+            }
+        }
+        Forwarding {
+            forwarded_for: !named("x-forwarded-for"),
+            forwarded_proto: !named("x-forwarded-proto"),
+            forwarded_host: !named("x-forwarded-host"),
+            chain: self.trust.is_some(),
+            client,
+        }
     }
 
     fn files(
@@ -1476,6 +1495,7 @@ fn tokens_site_plan(slots: [Option<RouteSlot>; 2]) -> SitePlan {
             steps: steps.into(),
         },
         errors: Box::new([]),
+        guarded: false,
         alt_svc: Box::new([]),
         hsts: None,
         observe: None,
@@ -1520,6 +1540,7 @@ fn redirect_site(https_port: u16, acme_http01: bool, slots: [Option<RouteSlot>; 
             steps: steps.into(),
         },
         errors: Box::new([]),
+        guarded: false,
         alt_svc: Box::new([]),
         hsts: None,
         observe: None,
