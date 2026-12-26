@@ -28,6 +28,7 @@
 //! (`tls.acme`).
 
 mod acme;
+pub(crate) mod auth;
 mod cache;
 mod key;
 mod labels;

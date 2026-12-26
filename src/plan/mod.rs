@@ -245,6 +245,8 @@ pub(crate) enum Action {
     /// The largest request body a proxy step after it forwards; `None` lifts the limit. Never
     /// inside error routes, whose requests carry no body.
     MaxBody(Option<u64>),
+    /// Holds the request until it has been let through. Never inside error routes.
+    Auth(Box<AuthPlan>),
     /// A terminal, with the series label it gives the request: `Some` in the main routes of a
     /// plan that collects metrics, `None` otherwise (nothing is stored).
     Answer(Terminal, Option<RouteSlot>),
@@ -274,6 +276,14 @@ pub(crate) enum Terminal {
     /// of a plan with in-process ACME: in the HTTP->HTTPS redirect site, or in the tokens site
     /// of http-01 sites that get no redirect.
     AcmeChallenge,
+}
+
+/// One step that decides whether a request may go on.
+#[derive(Debug)]
+pub(crate) struct AuthPlan {
+    /// Where the step is: its index, or that of the block it is in, in each block from the
+    /// site's routes down.
+    pub at: Box<[u16]>,
 }
 
 /// One `limit` step.

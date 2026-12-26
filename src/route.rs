@@ -4,8 +4,9 @@
 //! cached forever for immutable /nix/store roots) and the coarse clock (`after`).
 //!
 //! It never does network IO and never awaits, so a core-local `RefCell` borrow of the caches
-//! for its duration cannot be held across an await. Its one effect outside the exchange: a
-//! `limit` step takes a token from a table shared by every core.
+//! for its duration cannot be held across an await. A step that has to wait ends the run with
+//! [`Outcome::Auth`], and [`resume`] runs what comes after it. The router's one effect outside
+//! the exchange: a `limit` step takes a token from a table shared by every core.
 //!
 //! Allocation: none once the exchange's arena, field buffer, var and capture slots and pending
 //! op list have grown to the request's size (they are recycled with the exchange). Regex
@@ -19,8 +20,8 @@ use crate::msg::{HeaderName, Status};
 use crate::plan::cond::Test;
 use crate::plan::template::{MAX_CAPTURE, decoded_eq, query_values};
 use crate::plan::{
-    Action, Block, BlockKind, CachedProxy, Cond, FileProbe, FilesPlan, HeaderOp, Plan, ProxyPlan,
-    RegexId, SitePlan, Terminal,
+    Action, AuthPlan, Block, BlockKind, CachedProxy, Cond, FileProbe, FilesPlan, HeaderOp, Plan,
+    ProxyPlan, RegexId, SitePlan, Step, Terminal,
 };
 use crate::runtime::RegexCaches;
 use regex_automata::Input;
@@ -38,7 +39,8 @@ pub(crate) struct Effects<'c> {
     pub limits: &'c Limiters,
 }
 
-/// The terminal decision, with every template already expanded into the exchange's arena.
+/// The decision, with every template already expanded into the exchange's arena. All but
+/// [`Outcome::Auth`] are terminal.
 #[derive(Debug)]
 pub(crate) enum Outcome<'p> {
     Proxy(&'p ProxyPlan),
@@ -61,6 +63,8 @@ pub(crate) enum Outcome<'p> {
     Metrics,
     /// Answered by `acme::http01`.
     AcmeChallenge,
+    /// The request may go on only once this step has let it: [`resume`] continues after it.
+    Auth(&'p AuthPlan),
 }
 
 /// Runs the site's routes. Reaching the end without a terminal step is `Error(404)`.
@@ -73,6 +77,46 @@ pub(crate) fn run<'p>(
     match run_block(plan, &site.routes, ex, fx) {
         Flow::Answer(o) => o,
         Flow::Next => Outcome::Error(Status::NOT_FOUND),
+    }
+}
+
+/// Goes on after the step that ended a run with [`Outcome::Auth`]; `at` is its
+/// [`AuthPlan::at`]. The exchange keeps what the steps before it did, so the outcome is the one
+/// of a run that never stopped.
+pub(crate) fn resume<'p>(
+    plan: &'p Plan,
+    site: &'p SitePlan,
+    ex: &mut Exchange,
+    fx: &mut Effects<'_>,
+    at: &[u16],
+) -> Outcome<'p> {
+    match resume_block(plan, &site.routes, at, ex, fx) {
+        Flow::Answer(o) => o,
+        Flow::Next => Outcome::Error(Status::NOT_FOUND),
+    }
+}
+
+/// Runs what comes after the step at `at`, innermost block first.
+fn resume_block<'p>(
+    plan: &'p Plan,
+    block: &'p Block,
+    at: &[u16],
+    ex: &mut Exchange,
+    fx: &mut Effects<'_>,
+) -> Flow<'p> {
+    let Some((&index, inner)) = at.split_first() else {
+        return Flow::Next;
+    };
+    let index = usize::from(index);
+    if let Action::Block(nested) = &block.steps[index].action
+        && let Flow::Answer(outcome) = resume_block(plan, nested, inner, ex, fx)
+    {
+        return Flow::Answer(outcome);
+    }
+    match block.kind {
+        // Its one step has run.
+        BlockKind::First => Flow::Next,
+        BlockKind::Seq => run_steps(plan, block.kind, &block.steps[index + 1..], ex, fx),
     }
 }
 
@@ -111,7 +155,17 @@ fn run_block<'p>(
     ex: &mut Exchange,
     fx: &mut Effects<'_>,
 ) -> Flow<'p> {
-    for step in block.steps.iter() {
+    run_steps(plan, block.kind, &block.steps, ex, fx)
+}
+
+fn run_steps<'p>(
+    plan: &'p Plan,
+    kind: BlockKind,
+    steps: &'p [Step],
+    ex: &mut Exchange,
+    fx: &mut Effects<'_>,
+) -> Flow<'p> {
+    for step in steps {
         ex.captures.clear();
         if let Some(cond) = &step.when
             && !eval(plan, cond, ex, fx)
@@ -121,7 +175,7 @@ fn run_block<'p>(
         if let Flow::Answer(outcome) = apply(plan, &step.action, ex, fx) {
             return Flow::Answer(outcome);
         }
-        if block.kind == BlockKind::First {
+        if kind == BlockKind::First {
             break;
         }
     }
@@ -332,6 +386,7 @@ fn transform<'p>(action: &'p Action, ex: &mut Exchange, fx: &mut Effects<'_>) ->
                 return Flow::Answer(Outcome::Error(Status::TOO_MANY_REQUESTS));
             }
         }
+        Action::Auth(step) => return Flow::Answer(Outcome::Auth(step)),
         Action::Answer(..) | Action::Block(_) => unreachable!("apply runs these"),
     }
     Flow::Next
@@ -626,6 +681,7 @@ mod tests {
     use crate::exchange::{ConnInfo, ErrorInfo, Proto, Scheme};
     use crate::plan::compile::{self, Sources};
     use crate::plan::{ListenerKey, ListenerKind, OriginAddr};
+    use proptest::prelude::*;
     use serde::Deserialize;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -830,6 +886,7 @@ mod tests {
             Outcome::Error(status) => format!("error {}", status.code()),
             Outcome::Metrics => "metrics".into(),
             Outcome::AcmeChallenge => "acme challenge".into(),
+            Outcome::Auth(step) => format!("auth {:?}", step.at),
         }
     }
 
@@ -1247,5 +1304,160 @@ mod tests {
                 (b"x-resp", b"X-Evil: 1")
             ]
         );
+    }
+
+    /// A stand-in for an auth step in [`steps`].
+    fn wait() -> serde_json::Value {
+        serde_json::json!({ "set": { "wait": "" } })
+    }
+
+    /// Turns every [`wait`] into an auth step, or into a step that does nothing.
+    fn waits(block: &mut Block, auth: bool) {
+        for step in block.steps.iter_mut() {
+            match &mut step.action {
+                Action::Set(assigns)
+                    if assigns.len() == 1 && assigns[0].1.as_const() == Some(b"") =>
+                {
+                    step.action = match auth {
+                        true => Action::Auth(Box::new(AuthPlan { at: Box::new([]) })),
+                        false => Action::Set(Box::new([])),
+                    };
+                }
+                Action::Block(nested) => waits(nested, auth),
+                _ => {}
+            }
+        }
+    }
+
+    /// Lists of steps that read and write everything steps pass on to each other.
+    fn steps() -> impl Strategy<Value = Vec<serde_json::Value>> {
+        use serde_json::json;
+        let when = prop_oneof![
+            4 => Just(None),
+            1 => Just(Some(json!({ "path": ["/a", "/a/*"] }))),
+            1 => Just(Some(json!({ "none": [{ "path": "/a/*" }] }))),
+            1 => Just(Some(json!({ "value": "{vars.x}", "in": ["", "/b"] }))),
+            1 => Just(Some(json!({ "header": { "X-Q": "*b*" } }))),
+        ];
+        let leaf = prop_oneof![
+            4 => Just(wait()),
+            1 => Just(json!({ "set": { "x": "{path}", "y": "{vars.x}y" } })),
+            1 => Just(json!({ "when": { "pathRegex": "^/(.)" }, "set": { "x": "/{re.1}" } })),
+            1 => Just(json!({ "rewrite": "/a{path}" })),
+            1 => Just(json!({ "rewrite": "/b/{vars.x}?q=1" })),
+            1 => Just(json!({ "stripPrefix": "/a" })),
+            1 => Just(json!({ "headers": { "X-R": "{vars.y}{path}" } })),
+            1 => Just(json!({ "requestHeaders": { "X-Q": "{path}" } })),
+            1 => Just(json!({ "requestHeaders": { "X-Q": null } })),
+            1 => Just(json!({ "maxBody": 5 })),
+            1 => Just(json!({ "respond": { "body": "{path} {vars.x} {vars.y} {header.X-Q}" } })),
+            1 => Just(json!({ "error": 403 })),
+        ];
+        let step = leaf.prop_recursive(4, 48, 5, |inner| {
+            let list = proptest::collection::vec(inner, 0..5);
+            (list, any::<bool>()).prop_map(|(steps, first)| match first {
+                true => json!({ "firstOf": steps }),
+                false => json!({ "routes": steps }),
+            })
+        });
+        let step = (step, when).prop_map(|(mut step, when)| {
+            if let Some(when) = when
+                && step.get("when").is_none()
+            {
+                step["when"] = when;
+            }
+            step
+        });
+        proptest::collection::vec(step, 1..7)
+    }
+
+    /// The outcome of the site's routes for `GET /a/b`, everything else routing left behind,
+    /// and how often the run stopped at an auth step.
+    fn stopping(routes: &[serde_json::Value], auth: bool) -> (String, usize) {
+        let mut plan = crate::runtime::testing::plan_from(
+            1,
+            &serde_json::json!({
+                "version": 1,
+                "listen": { "http": ["0.0.0.0:80"], "https": [] },
+                "sites": [{ "name": "t", "hosts": ["*"], "routes": routes }],
+            }),
+        );
+        waits(&mut plan.sites[0].routes, auth);
+        let found = compile::auth::place(&mut plan.sites[0].routes).unwrap();
+        let mut regex = RegexCaches::for_plan(&plan);
+        let mut catalog = Catalog::default();
+        let mut fx = effects(&mut regex, &mut catalog);
+        let mut ex = Exchange::new(conn(Scheme::Http), plan.var_count);
+        begin(&mut ex, &plan, "GET http://h/a/b", &[]);
+        let site = &plan.sites[0];
+        let mut stops = 0;
+        let mut outcome = run(&plan, site, &mut ex, &mut fx);
+        while let Outcome::Auth(step) = outcome {
+            stops += 1;
+            outcome = resume(&plan, site, &mut ex, &mut fx, &step.at);
+        }
+        assert!(found || stops == 0);
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        let vars: Vec<_> = plan
+            .var_names
+            .iter()
+            .zip(&ex.vars)
+            .map(|(name, v)| (name, v.map(|v| text(ex.arena.get(v)))))
+            .collect();
+        let ops: Vec<_> = (ex.pending.ops.iter())
+            .map(|op| {
+                (
+                    text(ex.arena.get(op.name)),
+                    op.value.map(|v| text(ex.arena.get(v))),
+                )
+            })
+            .collect();
+        let fields: Vec<_> = (ex.req.fields.live())
+            .map(|(name, value, _)| (text(name), text(value)))
+            .collect();
+        let mut target = Vec::new();
+        ex.req.write_upstream_target(&mut target);
+        let left = format!(
+            "{} {vars:?} {ops:?} {fields:?} {:?} {} {}",
+            describe(&plan, &outcome, &ex),
+            ex.pending.max_body,
+            text(ex.req.path().as_bytes()),
+            text(&target),
+        );
+        (left, stops)
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4000))]
+
+        #[test]
+        fn a_run_that_stops_at_auth_steps_ends_as_one_that_does_not(routes in steps()) {
+            let (whole, _) = stopping(&routes, false);
+            let (stopped, _) = stopping(&routes, true);
+            prop_assert_eq!(stopped, whole);
+        }
+    }
+
+    #[test]
+    fn a_run_goes_on_after_an_auth_step_in_every_block_around_it() {
+        let set = |name: &str| serde_json::json!({ "set": { name: "{path}" } });
+        let routes = [
+            wait(),
+            serde_json::json!({ "routes": [
+                { "firstOf": [
+                    { "when": { "path": "/nothing" }, "set": { "a": "{path}" } },
+                    { "routes": [wait(), set("b"), wait(), set("c")] },
+                    set("d"),
+                ] },
+                set("e"),
+                { "firstOf": [wait(), set("f")] },
+            ] }),
+            serde_json::json!({ "respond": {
+                "body": "{vars.a},{vars.b},{vars.c},{vars.d},{vars.e},{vars.f}",
+            } }),
+        ];
+        let (left, stops) = stopping(&routes, true);
+        assert_eq!(stops, 4);
+        assert!(left.starts_with("respond 200 ,/a/b,/a/b,,/a/b, "), "{left}");
     }
 }

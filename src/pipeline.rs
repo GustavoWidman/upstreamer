@@ -166,6 +166,7 @@ async fn answer(
         Outcome::Error(status) => return Err(status),
         Outcome::Metrics => crate::metrics::serve(core, snap, ex),
         Outcome::AcmeChallenge => crate::acme::http01(snap, ex)?,
+        Outcome::Auth(_) => unreachable!("no config has an auth step"),
     };
     Ok(())
 }
