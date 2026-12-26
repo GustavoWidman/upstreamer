@@ -5,10 +5,13 @@ mod support;
 
 use serde_json::{Value, json};
 use std::io::Write;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use support::clients::{H2, H3, reserve_udp};
-use support::{Client, Origin, Proxy, Request, Reserved, Response, eventually, payload, site};
+use support::{
+    Client, Origin, PATIENCE, Proxy, Request, Reserved, Response, eventually, payload, site,
+};
 
 const HOST: &str = "cache.test";
 
@@ -57,6 +60,33 @@ impl Noting {
     fn routes(&self, cache: Value) -> Value {
         json!([{ "proxy": { "to": self.origin.url(), "cache": cache } }])
     }
+}
+
+/// What an origin waits at until the test lets it go on.
+#[derive(Clone, Default)]
+struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+impl Gate {
+    fn open(&self) {
+        *self.0.0.lock().unwrap() = true;
+        self.0.1.notify_all();
+    }
+
+    fn pass(&self) {
+        let closed = self.0.0.lock().unwrap();
+        let passed = self.0.1.wait_timeout_while(closed, PATIENCE, |open| !*open);
+        assert!(!passed.unwrap().1.timed_out(), "the gate stayed closed");
+    }
+}
+
+/// `count` requests at a time, each on its own connection, and their responses.
+fn at_once(proxy: &Proxy, count: usize, path: &str, lines: &str) -> Vec<Response> {
+    std::thread::scope(|scope| {
+        let clients: Vec<_> = (0..count)
+            .map(|_| scope.spawn(|| get(proxy, path, lines)))
+            .collect();
+        clients.into_iter().map(|c| c.join().unwrap()).collect()
+    })
 }
 
 /// A 200 with `lines` (each without its line end, separated by `\n`) and a Content-Length.
@@ -710,4 +740,660 @@ fn a_request_with_no_store_may_be_answered_but_leaves_nothing() {
     assert_eq!(get(&proxy, "/", "").text(), "2");
     assert_eq!(get(&proxy, "/", "Cache-Control: no-store").text(), "2");
     assert_eq!(get(&proxy, "/", "Cache-Control: no-cache").text(), "2");
+}
+
+// ---- Requests at the same time ----
+
+/// Lets `gate` open once requests had the time to arrive and wait.
+fn open_later(gate: &Gate) {
+    let gate = gate.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        gate.open();
+    });
+}
+
+#[test]
+fn one_request_fills_a_miss_for_all_that_wait() {
+    let gate = Gate::default();
+    let origin = Noting::answering({
+        let gate = gate.clone();
+        move |_| {
+            gate.pass();
+            ok("Cache-Control: max-age=60", payload(200_000))
+        }
+    });
+    let proxy = origin.cached(json!(true));
+    open_later(&gate);
+    for response in at_once(&proxy, 24, "/", "") {
+        assert!(response.status == 200 && response.body == payload(200_000));
+    }
+    assert_eq!(origin.count(), 1);
+}
+
+/// The first request finds out that the response cannot be stored, and from then on none waits
+/// for another.
+#[test]
+fn requests_for_what_cannot_be_stored_do_not_wait_for_each_other() {
+    let together = Arc::new(Barrier::new(8));
+    let origin = Noting::answering({
+        let together = together.clone();
+        move |request| {
+            if request.header("x-first").is_none() {
+                together.wait();
+            }
+            ok("Cache-Control: private", "x")
+        }
+    });
+    let proxy = origin.cached(json!(true));
+    get(&proxy, "/", "X-First: 1");
+    let started = Instant::now();
+    // They pass the barrier only when all are at the origin.
+    at_once(&proxy, 8, "/", "");
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_eq!(origin.count(), 9);
+}
+
+/// An origin whose first answer sends its head and half its body, and the rest only when it is
+/// let: `None` closes the connection there. Later requests are answered whole.
+struct Halting {
+    origin: Origin,
+    asked: Arc<AtomicUsize>,
+    gate: Gate,
+}
+
+impl Halting {
+    /// More than sockets hold, so a client that left is noticed before the end.
+    const LEN: usize = 6_000_000;
+
+    fn new(lines: &'static str, whole: bool) -> Halting {
+        let (asked, gate) = (Arc::new(AtomicUsize::new(0)), Gate::default());
+        let origin = Origin::start({
+            let (asked, gate) = (asked.clone(), gate.clone());
+            move |stream, _| {
+                let mut conn = Client::over(stream);
+                while conn.request().is_some() {
+                    let answer = ok(lines, payload(Halting::LEN));
+                    let half = answer.len() - Halting::LEN / 2;
+                    let sent = match asked.fetch_add(1, SeqCst) {
+                        0 => {
+                            let _ = conn.send(&answer[..half]);
+                            gate.pass();
+                            if !whole {
+                                return;
+                            }
+                            conn.send(&answer[half..])
+                        }
+                        _ => conn.send(&answer),
+                    };
+                    if sent.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Halting {
+            origin,
+            asked,
+            gate,
+        }
+    }
+
+    fn cached(&self) -> Proxy {
+        Proxy::start(site(self.routes()))
+    }
+
+    fn routes(&self) -> Value {
+        json!([{ "proxy": { "to": self.origin.url(), "cache": true } }])
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(SeqCst)
+    }
+}
+
+/// A client that got the head of the response to `GET /` and reads no further.
+fn halfway(proxy: &Proxy) -> Client {
+    let mut client = proxy.client();
+    client
+        .send(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
+        .unwrap();
+    assert!(client.head().unwrap().contains("200"));
+    client
+}
+
+#[test]
+fn a_waiting_request_takes_over_from_a_client_that_left() {
+    let origin = Halting::new("Cache-Control: max-age=60", true);
+    let proxy = origin.cached();
+    let leader = halfway(&proxy);
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| at_once(&proxy, 4, "/", ""));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(origin.asked(), 1);
+        let left = Instant::now();
+        drop(leader);
+        origin.gate.open();
+        for response in waiting.join().unwrap() {
+            assert!(response.body == payload(Halting::LEN));
+        }
+        assert!(left.elapsed() < Duration::from_secs(3));
+    });
+    assert_eq!(origin.asked(), 2);
+    assert!(get(&proxy, "/", "").header("age").is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_that_is_reset_leaves_its_place_to_the_next() {
+    for http3 in [false, true] {
+        let origin = Halting::new("Cache-Control: max-age=60", true);
+        let (_proxy, port) = tls_proxy(origin.routes());
+        let leader = async {
+            match http3 {
+                false => {
+                    let mut client = H2::connect(port.addr, HOST).await.unwrap();
+                    client.get("/").await.map(drop).map_err(|e| e.to_string())
+                }
+                true => {
+                    let mut client = H3::connect(port.addr, HOST).await.unwrap();
+                    client.get("/").await.map(drop)
+                }
+            }
+        };
+        let cut = tokio::time::timeout(Duration::from_millis(400), leader).await;
+        assert!(cut.is_err(), "the origin holds the rest back");
+        assert_eq!(origin.asked(), 1);
+        origin.gate.open();
+        let (left, addr) = (Instant::now(), port.addr);
+        // The same spelling of the host as the client that left.
+        let body = match http3 {
+            false => H2::connect(addr, HOST)
+                .await
+                .unwrap()
+                .get("/")
+                .await
+                .unwrap(),
+            true => H3::connect(addr, HOST)
+                .await
+                .unwrap()
+                .get("/")
+                .await
+                .unwrap(),
+        };
+        assert!(body.body == payload(Halting::LEN));
+        assert!(left.elapsed() < Duration::from_secs(4), "HTTP/3: {http3}");
+        assert_eq!(origin.asked(), 2);
+    }
+}
+
+#[test]
+fn a_waiting_request_asks_again_when_the_origin_cut_the_body_short() {
+    let origin = Halting::new("Cache-Control: max-age=60", false);
+    let proxy = origin.cached();
+    let mut leader = halfway(&proxy);
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| at_once(&proxy, 4, "/", ""));
+        std::thread::sleep(Duration::from_millis(300));
+        origin.gate.open();
+        let got = leader.rest().len();
+        assert!(got < Halting::LEN, "the client sees the cut");
+        for response in waiting.join().unwrap() {
+            assert!(response.body == payload(Halting::LEN));
+        }
+    });
+    assert_eq!(origin.asked(), 2);
+}
+
+/// They wait for as long as a request may, and then ask for themselves.
+#[test]
+fn an_origin_that_stalls_in_a_body_holds_up_no_one_else_for_long() {
+    let origin = Halting::new("Cache-Control: max-age=60", true);
+    let proxy = origin.cached();
+    let mut leader = halfway(&proxy);
+    let started = Instant::now();
+    for response in at_once(&proxy, 4, "/", "") {
+        assert!(response.body == payload(Halting::LEN));
+    }
+    let waited = started.elapsed();
+    assert!(
+        waited > Duration::from_secs(4) && waited < Duration::from_secs(8),
+        "{waited:?}"
+    );
+    origin.gate.open();
+    assert!(leader.bytes(Halting::LEN) == payload(Halting::LEN));
+    let asked = origin.asked();
+    eventually("the first response is stored", || {
+        get(&proxy, "/", "").header("age").is_some()
+    });
+    assert!(origin.asked() <= asked + 1);
+}
+
+#[test]
+fn a_request_with_authorization_joins_only_what_it_may_read() {
+    // The head is not known: it may turn out to be for its owner alone.
+    let gate = Gate::default();
+    let origin = Noting::answering({
+        let gate = gate.clone();
+        move |request| {
+            if request.header("authorization").is_none() {
+                gate.pass();
+            }
+            ok(
+                "Cache-Control: max-age=60",
+                request.header("authorization").unwrap_or("nobody"),
+            )
+        }
+    });
+    let proxy = origin.cached(json!(true));
+    std::thread::scope(|scope| {
+        let leader = scope.spawn(|| get(&proxy, "/", ""));
+        eventually("the origin is asked", || origin.count() == 1);
+        assert_eq!(get(&proxy, "/", "Authorization: a").text(), "a");
+        gate.open();
+        assert_eq!(leader.join().unwrap().text(), "nobody");
+    });
+    // The head is known: only a response the origin shares is waited for.
+    for (lines, asked) in [
+        ("Cache-Control: max-age=60", 2),
+        ("Cache-Control: public, max-age=60", 1),
+    ] {
+        let origin = Halting::new(lines, true);
+        let proxy = origin.cached();
+        let mut leader = halfway(&proxy);
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| get(&proxy, "/", "Authorization: a"));
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(origin.asked(), asked, "{lines}");
+            origin.gate.open();
+            assert!(leader.bytes(Halting::LEN) == payload(Halting::LEN));
+            assert!(other.join().unwrap().body == payload(Halting::LEN));
+        });
+        assert_eq!(origin.asked(), asked, "{lines}");
+    }
+}
+
+/// The memory a client reads from is not given to other responses.
+#[test]
+fn a_slow_client_gets_its_response_whole_while_the_cache_turns_over() {
+    const LEN: usize = 4_000_000;
+    let origin = Noting::answering(|request| {
+        let mut body = payload(LEN);
+        body[0] = request.line().len() as u8;
+        ok("Cache-Control: max-age=600", body)
+    });
+    let top = json!({ "cache": { "size": "32MiB", "maxObject": 4_000_000 } });
+    let proxy = Proxy::start_with(site(origin.routes(json!(true))), top);
+    let path = |i: usize| format!("/{}", "x".repeat(i));
+    let whole = get(&proxy, &path(1), "").body;
+    eventually("the first is stored", || {
+        get(&proxy, &path(1), "").header("age").is_some()
+    });
+    let asked = origin.count();
+    let mut slow = proxy.client();
+    slow.send(format!("GET {} HTTP/1.1\r\nHost: test\r\n\r\n", path(1)).as_bytes())
+        .unwrap();
+    slow.head().unwrap();
+    for i in 2..30 {
+        assert_eq!(get(&proxy, &path(i), "").body.len(), LEN);
+    }
+    assert!(slow.bytes(LEN) == whole);
+    let before = origin.count();
+    assert!(before > asked);
+    for i in 2..10 {
+        get(&proxy, &path(i), "");
+    }
+    assert!(origin.count() > before, "nothing was evicted");
+}
+
+// ---- Expiry ----
+
+/// The fields of a response that is stale when it comes, by ten seconds.
+const STALE: &str = "Cache-Control: max-age=60\nAge: 70";
+const STALE_SWR: &str = "Cache-Control: max-age=60, stale-while-revalidate=600\nAge: 70";
+
+/// An origin with one page, whose tag and text the test changes. It answers `fresh` to a request
+/// with the current tag, as a 304, and the page with `lines` to any other.
+struct Page {
+    noting: Noting,
+    version: Arc<AtomicUsize>,
+    /// What it answers instead, when there is something.
+    instead: Arc<Mutex<Option<Vec<u8>>>>,
+    /// Where requests with conditions wait, when there is something.
+    gate: Arc<Mutex<Option<Gate>>>,
+}
+
+impl Page {
+    fn new(lines: &'static str, fresh: &'static str) -> Page {
+        let version = Arc::new(AtomicUsize::new(1));
+        let instead = Arc::new(Mutex::new(None::<Vec<u8>>));
+        let gate = Arc::new(Mutex::new(None::<Gate>));
+        let noting = Noting::answering({
+            let (version, instead, gate) = (version.clone(), instead.clone(), gate.clone());
+            move |request| {
+                let tag = format!("\"{}\"", version.load(SeqCst));
+                let gate = gate.lock().unwrap().clone();
+                let condition = request.header("if-none-match");
+                if let Some(gate) = gate.filter(|_| condition.is_some()) {
+                    gate.pass();
+                }
+                if let Some(instead) = &*instead.lock().unwrap() {
+                    return instead.clone();
+                }
+                if request.line().starts_with("POST") {
+                    return ok("", "posted");
+                }
+                match condition == Some(&*tag) {
+                    true => format!(
+                        "HTTP/1.1 304 Not Modified\r\nETag: {tag}\r\n{}\r\n\r\n",
+                        fresh.replace('\n', "\r\n")
+                    )
+                    .into_bytes(),
+                    false => ok(&format!("{lines}\nETag: {tag}"), format!("page {tag}")),
+                }
+            }
+        });
+        Page {
+            noting,
+            version,
+            instead,
+            gate,
+        }
+    }
+
+    fn change(&self) {
+        self.version.fetch_add(1, SeqCst);
+    }
+
+    fn close(&self) -> Gate {
+        let gate = Gate::default();
+        *self.gate.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    fn answer(&self, bytes: Option<Vec<u8>>) {
+        *self.instead.lock().unwrap() = bytes;
+    }
+}
+
+const FRESH: &str = "Cache-Control: max-age=60\nX-New: yes";
+
+#[test]
+fn an_expired_response_is_revalidated_and_served_with_the_new_head() {
+    let page = Page::new(
+        "Cache-Control: max-age=60\nAge: 70\nX-New: no\nX-Old: yes",
+        FRESH,
+    );
+    let proxy = page.noting.cached(json!(true));
+    assert_eq!(get(&proxy, "/", "").header("age"), Some("70"));
+    // The client's own condition is not what the origin is asked.
+    let first = get(&proxy, "/", "If-None-Match: \"other\"");
+    assert_eq!(page.noting.last().header("if-none-match"), Some("\"1\""));
+    for response in [first, get(&proxy, "/", "")] {
+        assert_eq!((response.status, &*response.text()), (200, "page \"1\""));
+        assert_eq!(response.header("x-new"), Some("yes"));
+        assert_eq!(response.head.to_lowercase().matches("x-new").count(), 1);
+        assert_eq!(response.header("x-old"), Some("yes"));
+        assert!(response.header("date").is_some());
+        assert!(response.header("age").unwrap().parse::<u32>().unwrap() < 20);
+    }
+    assert_eq!(page.noting.count(), 2);
+}
+
+#[test]
+fn a_changed_page_replaces_the_expired_one() {
+    let page = Page::new(STALE, FRESH);
+    let proxy = page.noting.cached(json!(true));
+    get(&proxy, "/", "");
+    page.change();
+    assert_eq!(get(&proxy, "/", "").text(), "page \"2\"");
+    // The new one is what is asked about from here on, and what is stored then.
+    assert_eq!(get(&proxy, "/", "").text(), "page \"2\"");
+    assert_eq!(page.noting.last().header("if-none-match"), Some("\"2\""));
+    get(&proxy, "/", "");
+    assert_eq!(page.noting.count(), 3);
+}
+
+#[test]
+fn an_expiry_sends_one_request_for_all_that_wait() {
+    let page = Page::new(STALE, FRESH);
+    let proxy = page.noting.cached(json!(true));
+    get(&proxy, "/", "");
+    open_later(&page.close());
+    for response in at_once(&proxy, 16, "/", "") {
+        assert_eq!(response.text(), "page \"1\"");
+    }
+    assert_eq!(page.noting.count(), 2);
+}
+
+/// The 304 updates the stored head, and what comes of that may be for one client only.
+#[test]
+fn a_304_that_brings_what_forbids_to_store_reaches_one_client() {
+    for (brings, name, value) in [
+        (
+            "Set-Cookie: session=1\nCache-Control: max-age=60",
+            "set-cookie",
+            "session=1",
+        ),
+        (
+            "Cache-Control: private, max-age=60",
+            "cache-control",
+            "private, max-age=60",
+        ),
+        ("Cache-Control: no-store", "cache-control", "no-store"),
+    ] {
+        let page = Page::new(STALE, brings);
+        let proxy = page.noting.cached(json!(true));
+        get(&proxy, "/", "");
+        let first = get(&proxy, "/", "");
+        assert_eq!((first.status, &*first.text()), (200, "page \"1\""));
+        assert_eq!(first.header(name), Some(value));
+        let second = get(&proxy, "/", "");
+        assert_ne!(second.header(name), Some(value));
+        assert_eq!(page.noting.count(), 3);
+        assert_eq!(
+            page.noting.last().header("if-none-match"),
+            None,
+            "it is gone"
+        );
+    }
+}
+
+/// A 304 about another response than the stored one (RFC 9111 §4.3.4).
+#[test]
+fn a_304_for_something_else_has_the_request_sent_again() {
+    let origin = Noting::answering(|request| match request.header("if-none-match") {
+        Some(_) => b"HTTP/1.1 304 Not Modified\r\nETag: \"other\"\r\n\r\n".to_vec(),
+        None => ok(&format!("{STALE}\nETag: \"a\""), "page"),
+    });
+    let proxy = origin.cached(json!(true));
+    get(&proxy, "/", "");
+    let response = get(&proxy, "/", "");
+    assert_eq!((response.status, &*response.text()), (200, "page"));
+    assert_eq!(origin.count(), 3);
+}
+
+#[test]
+fn a_stale_response_is_served_while_one_request_revalidates_it() {
+    let page = Page::new(STALE_SWR, FRESH);
+    let proxy = page.noting.cached(json!(true));
+    get(&proxy, "/", "");
+    page.change();
+    let gate = page.close();
+    for _ in 0..4 {
+        for response in at_once(&proxy, 4, "/", "") {
+            assert_eq!(response.text(), "page \"1\"");
+        }
+    }
+    eventually("the origin is asked", || page.noting.count() == 2);
+    assert_eq!(page.noting.last().header("if-none-match"), Some("\"1\""));
+    gate.open();
+    eventually("the new page is served", || {
+        get(&proxy, "/", "").text() == "page \"2\""
+    });
+}
+
+#[test]
+fn a_304_in_the_background_makes_the_response_fresh() {
+    let page = Page::new(STALE_SWR, FRESH);
+    let proxy = page.noting.cached(json!(true));
+    get(&proxy, "/", "");
+    get(&proxy, "/", "");
+    eventually("it is fresh", || {
+        get(&proxy, "/", "").header("x-new") == Some("yes")
+    });
+    let asked = page.noting.count();
+    for _ in 0..4 {
+        get(&proxy, "/", "");
+    }
+    assert_eq!(page.noting.count(), asked);
+}
+
+#[test]
+fn a_stale_response_stands_in_for_an_origin_that_fails() {
+    let oops = |lines| Some(answer("503 Service Unavailable", lines, "oops"));
+    for (cache, lines, stands_in) in [
+        (
+            json!(true),
+            "Cache-Control: max-age=60, stale-if-error=600\nAge: 70",
+            true,
+        ),
+        (json!({ "staleIfError": "10m" }), STALE, true),
+        (json!({ "staleIfError": "5s" }), STALE, false),
+        (json!(true), STALE, false),
+        (
+            json!({ "staleIfError": "10m" }),
+            "Cache-Control: max-age=60, must-revalidate\nAge: 70",
+            false,
+        ),
+    ] {
+        let page = Page::new(lines, FRESH);
+        let proxy = page.noting.cached(cache);
+        get(&proxy, "/", "");
+        // It answers with an error, then with nothing at all.
+        for failure in [
+            oops("Cache-Control: max-age=60"),
+            Some(Vec::from(b"HTTP/9")),
+        ] {
+            page.answer(failure);
+            let response = get(&proxy, "/", "");
+            match stands_in {
+                true => assert_eq!((response.status, &*response.text()), (200, "page \"1\"")),
+                false => assert!(response.status >= 502, "{lines}: {}", response.status),
+            }
+        }
+        // Neither replaced it.
+        page.answer(None);
+        let after = get(&proxy, "/", "");
+        assert_eq!(after.header("x-new"), Some("yes"), "{lines}: {after:?}");
+        assert_eq!(page.noting.last().header("if-none-match"), Some("\"1\""));
+    }
+}
+
+#[test]
+fn a_failure_in_the_background_keeps_the_stale_response() {
+    let page = Page::new(STALE_SWR, FRESH);
+    let proxy = page.noting.cached(json!(true));
+    get(&proxy, "/", "");
+    page.answer(Some(answer("500 Oops", "", "oops")));
+    for asked in 2..5 {
+        eventually("the origin is asked again", || {
+            assert_eq!(get(&proxy, "/", "").text(), "page \"1\"");
+            page.noting.count() >= asked
+        });
+    }
+}
+
+#[test]
+fn a_no_cache_response_is_validated_on_every_use() {
+    let page = Page::new("Cache-Control: no-cache", "Cache-Control: no-cache");
+    let proxy = page
+        .noting
+        .cached(json!({ "staleWhileRevalidate": "1h", "staleIfError": "1h" }));
+    for asked in 1..4 {
+        assert_eq!(get(&proxy, "/", "").text(), "page \"1\"");
+        assert_eq!(page.noting.count(), asked);
+    }
+    page.answer(Some(answer("500 Oops", "", "oops")));
+    assert_eq!(get(&proxy, "/", "").status, 500);
+}
+
+// ---- Unsafe methods ----
+
+#[test]
+fn a_change_through_any_step_of_the_site_removes_what_is_stored() {
+    let origin = Noting::answering(|request| match request.line() {
+        line if line.starts_with("GET") => ok("Cache-Control: max-age=60\nVary: X-A", "page"),
+        line if line.contains("fails") => answer("500 Oops", "", "oops"),
+        line if line.contains("moves") => answer("303 See Other", "Location: /", ""),
+        _ => ok("", "done"),
+    });
+    let proxy = Proxy::start(site(json!([
+        { "when": { "method": "PATCH" }, "proxy": { "to": origin.origin.url() } },
+        { "proxy": { "to": origin.origin.url(), "cache": true } },
+    ])));
+    let fill = |path: &str| {
+        for lines in ["", "X-A: 1"] {
+            get(&proxy, path, lines);
+            assert!(get(&proxy, path, lines).header("age").is_some());
+        }
+    };
+    for (method, path, removes) in [
+        ("POST", "/a", true),
+        ("PATCH", "/b", true),
+        ("DELETE", "/c", true),
+        ("PURGE", "/d", true),
+        ("POST", "/moves", true),
+        ("POST", "/fails", false),
+        ("OPTIONS", "/e", false),
+    ] {
+        fill(path);
+        fill("/other");
+        ask(&proxy, method, path, "Content-Length: 0");
+        for lines in ["", "X-A: 1"] {
+            let removed = get(&proxy, path, lines).header("age").is_none();
+            assert_eq!(removed, removes, "{method} {path}");
+        }
+        assert!(get(&proxy, "/other", "").header("age").is_some());
+    }
+}
+
+/// The response on its way was made before the change, so it is not stored.
+#[test]
+fn a_change_while_a_miss_is_filled_leaves_nothing_stored() {
+    let origin = Halting::new("Cache-Control: max-age=60", true);
+    let proxy = origin.cached();
+    let mut leader = halfway(&proxy);
+    assert_eq!(ask(&proxy, "POST", "/", "Content-Length: 0").status, 200);
+    origin.gate.open();
+    assert!(leader.bytes(Halting::LEN) == payload(Halting::LEN));
+    let asked = origin.asked();
+    assert_eq!(get(&proxy, "/", "").header("age"), None);
+    assert_eq!(origin.asked(), asked + 1);
+}
+
+#[test]
+fn a_change_while_a_revalidation_runs_leaves_nothing_stored() {
+    // In the foreground, then in the background.
+    for lines in [STALE, STALE_SWR] {
+        let page = Page::new(lines, FRESH);
+        let proxy = page.noting.cached(json!(true));
+        get(&proxy, "/", "");
+        let gate = page.close();
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| get(&proxy, "/", ""));
+            eventually("the origin is asked", || page.noting.count() == 2);
+            ask(&proxy, "POST", "/", "Content-Length: 0");
+            gate.open();
+            assert_eq!(running.join().unwrap().text(), "page \"1\"");
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        let asked = page.noting.count();
+        get(&proxy, "/", "");
+        assert_eq!(page.noting.count(), asked + 1);
+        assert_eq!(
+            page.noting.last().header("if-none-match"),
+            None,
+            "it is gone"
+        );
+    }
 }
