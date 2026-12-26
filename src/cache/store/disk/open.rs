@@ -345,9 +345,16 @@ impl<M: Meta> Thread<M> {
         options.write(true).create(true).truncate(true).mode(0o600);
         let file = options.open(&new)?;
         saved::write(&file, token, &names, objects)?;
-        file.sync_all()?;
+        let at_stop = token.is_none();
+        // The process with the token waits for it, in this boot of the system.
+        if at_stop {
+            self.files.sync(&file)?;
+        }
         std::fs::rename(new, self.files.dir.join(INDEX))?;
-        self.sync_directory()
+        if at_stop {
+            self.sync_directory()?;
+        }
+        Ok(())
     }
 
     /// Ends the store, and deletes its files unless another has them now.

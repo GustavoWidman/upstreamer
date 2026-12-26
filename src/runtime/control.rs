@@ -63,13 +63,9 @@ use tokio::signal::unix::{SignalKind, signal};
 const TICKET_ROTATION: Duration = Duration::from_secs(12 * 3600);
 const TICKET_LIFETIME_SECS: u32 = TICKET_ROTATION.as_secs() as u32;
 
-/// How long a stop waits for a response cache on disk, after the drain. systemd gives a stop five
-/// seconds beyond that (`TimeoutStopSec` in the NixOS module).
+/// How long the end of a process waits for a response cache on disk, after the drain. systemd gives a
+/// stop five seconds beyond that (`TimeoutStopSec` in the NixOS module).
 const SAVE: Duration = Duration::from_secs(3);
-
-/// How long the end of a process that handed over waits until its successor has been told what the
-/// last requests invalidated.
-const LEAVE: Duration = Duration::from_secs(1);
 
 /// Produces the plan for a generation number: read, parse and compile the config.
 pub(crate) type LoadPlan<'a> =
@@ -415,7 +411,7 @@ pub(crate) fn serve(
                 };
                 retire(workers, grace, released, tunnels, &mut predecessor, leave).await;
                 if let Some(cache) = &current.cache {
-                    cache.store.leave(LEAVE);
+                    cache.store.leave(SAVE);
                 }
             }
         }

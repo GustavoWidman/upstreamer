@@ -127,6 +127,16 @@ impl<M: Meta> Disk<M> {
         self.files.wake();
     }
 
+    /// Asks for the last job and waits for it, at most for `patience`. A warning if that was `not`
+    /// enough.
+    fn end(&self, job: Job<M>, patience: Duration, not: &str) {
+        self.ask(job);
+        if !self.join(patience) {
+            let dir = self.files.dir.display();
+            crate::log::warning!("response cache in {dir}: {not} in time");
+        }
+    }
+
     /// Waits for the last job of the thread, or for its end. False when neither has come by then.
     pub fn join(&self, patience: Duration) -> bool {
         let ended = self.ended.lock().unwrap_or_else(|e| e.into_inner());
@@ -265,11 +275,8 @@ impl<M: Meta> Store<M> {
         let Some(disk) = &self.disk else { return };
         let now = Instant::now();
         let _ = disk.hurry.set(now + FINISH);
-        disk.ask(Job::Save(now + patience.saturating_sub(WRITE_INDEX)));
-        if !disk.join(patience) {
-            let dir = disk.files.dir.display();
-            crate::log::warning!("response cache in {dir}: not saved in time");
-        }
+        let save = Job::Save(now + patience.saturating_sub(WRITE_INDEX));
+        disk.end(save, patience, "not saved");
     }
 
     /// Has a store on disk leave what it holds to the process with `token`, which has taken over,
@@ -286,8 +293,7 @@ impl<M: Meta> Store<M> {
     /// `patience`. No core serves any more.
     pub fn leave(&self, patience: Duration) {
         if let Some(disk) = &self.disk {
-            disk.ask(Job::End);
-            disk.join(patience);
+            disk.end(Job::End, patience, "not all handed over");
         }
     }
 
