@@ -872,6 +872,7 @@ fn the_auth_server_and_the_origin_get_the_same_path() {
         ("/public/..%5cadmin", None),
         ("/admin%00", None),
         ("/%zz", None),
+        ("/admin/%FF", None),
         // What origins read in two ways is open only if it is so in both, and the auth server
         // gets it as the client sent it.
         ("/public%2Fadmin", Some("/public%2Fadmin")),

@@ -1082,8 +1082,10 @@ fn decode(raw_path: &[u8], out: &mut Vec<u8>) -> Option<()> {
 /// Origins differ in what they make of a path, so what two of them could read as different
 /// paths is refused: a `\`, which some take for a `/`; a control byte, where some end the path;
 /// a `.` or `..` segment, which some resolve before they decode `%2F`, and some only after,
-/// also one that still has a `%2e` in it. `how` says what the rest is read as.
+/// also one that still has a `%2e` in it; and what is no UTF-8, which the `.` of a regex does not
+/// match. `how` says what the rest is read as.
 fn judge(out: &mut Vec<u8>, start: usize, how: Reading) -> Option<Span> {
+    std::str::from_utf8(&out[start..]).ok()?;
     if out[start..]
         .iter()
         .any(|&b| b == b'\\' || b.is_ascii_control())
@@ -2185,8 +2187,8 @@ pub(crate) mod tests {
             let want = Some((path.to_owned(), sent.to_owned()));
             assert_eq!(judged(target.as_bytes()), want, "{target}");
         }
-        let (path, sent) = judged(b"/admin\xa0").unwrap();
-        assert_eq!((&*path, &*sent), ("/admin\u{fffd}", "/admin%A0"));
+        let (path, sent) = judged("/caf\u{e9}".as_bytes()).unwrap();
+        assert_eq!((&*path, &*sent), ("/caf\u{e9}", "/caf%C3%A9"));
     }
 
     #[test]
@@ -2211,9 +2213,14 @@ pub(crate) mod tests {
             "/admin%00",
             "/admin%0a",
             "/admin%7f",
+            // What is no text is no match for the `.` of a regex.
+            "/admin/%FF",
+            "/admin/%c3",
+            "/caf%C3%A9/%e9",
         ] {
             assert_eq!(judged(target.as_bytes()), None, "{target}");
         }
+        assert_eq!(judged(b"/admin\xa0"), None);
     }
 
     #[test]
@@ -2371,6 +2378,9 @@ pub(crate) mod tests {
             b"%0a",
             b"\xa0",
             b"%a0",
+            b"%ff",
+            b"%c3",
+            b"%C3%a9",
         ]);
         proptest::collection::vec(piece, 0..9)
             .prop_map(|pieces| [b"/".to_vec(), pieces.concat()].concat())

@@ -790,7 +790,8 @@ to send it (`Expect: 100-continue`) is told once the request goes on.
 
 On a site with a `forwardAuth`, steps compare the path that origins act on, and one that origins
 read in too many ways is answered 400 before any step: a segment `.` or `..`, encoded or not, a
-`\`, a control byte, and an encoded `/`, `?` or `#` after a `;`.
+`\`, a control byte, bytes that are not UTF-8 once decoded (`%FF`), and an encoded `/`, `?` or `#`
+after a `;`.
 
 Origins read four more things in one of two ways. `%2F` is a slash or a part of a name, a `;` ends
 the name or is a part of it, and `%3F` and `%23` end the path or are a part of a name. So
