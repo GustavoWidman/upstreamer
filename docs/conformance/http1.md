@@ -210,7 +210,7 @@ the client still sends for two seconds, so the response is not lost to a reset (
 | §15.3.5 a 204 "is terminated by the end of the header section; it cannot contain content or trailers." | (definition) | covered | `conformance_h1::responses_without_content_carry_no_framing` |
 | §15.4.5 a 304 "is terminated by the end of the header section; it cannot contain content or trailers." | (definition) | covered | `conformance_h1::responses_without_content_carry_no_framing` |
 | §15.4.5 "The server generating a 304 response MUST generate any of the following header fields that would have been sent in a 200 (OK) response to the same request: Content-Location, Date, ETag, and Vary; Cache-Control and Expires" | MUST | covered | The file server's 304 carries the ETag and Vary of the 200: `files::tests::heimdall_root_revalidates_to_304_by_the_sidecar_etag`. Date is added to every answer upstreamer makes (row §6.6.1); site header edits such as Cache-Control apply to a 304 as to a 200 |
-| §15.5.14 413 Content Too Large | MAY | n/a | No request body limit is configured: bodies stream to the origin |
+| §15.5.14 413 Content Too Large | MAY | covered | Answered by a proxy step for a body over its `maxBody`; without the setting there is no limit. The connection closes unless the rest of the body is short enough to skip: `e2e_max_body::an_http1_body_passes_up_to_its_limit_and_not_a_byte_further`, `e2e_max_body::a_chunked_body_that_grows_past_its_limit_closes_both_connections` |
 | RFC 6585 431 Request Header Fields Too Large | — | covered | `e2e_proxy::an_oversized_head_gets_431` |
 
 ## Request smuggling, as a whole

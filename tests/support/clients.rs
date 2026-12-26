@@ -205,6 +205,31 @@ impl H2 {
         })
     }
 
+    /// Opens a POST to `path`, whose body the caller sends. `length` declares the body's length.
+    pub async fn start_post(
+        &mut self,
+        path: &str,
+        length: Option<usize>,
+    ) -> Result<(h2::client::ResponseFuture, h2::SendStream<Bytes>), h2::Error> {
+        std::future::poll_fn(|cx| self.send.poll_ready(cx)).await?;
+        self.send.send_request(post(self.uri(path), length), false)
+    }
+
+    /// POSTs `body` and reads the whole response. A server may answer before it has the whole
+    /// body, so a body cut short is not an error.
+    pub async fn post(
+        &mut self,
+        path: &str,
+        body: &[u8],
+        declared: bool,
+    ) -> Result<Reply, h2::Error> {
+        let (response, mut send) = self
+            .start_post(path, declared.then_some(body.len()))
+            .await?;
+        let _ = send.send_data(Bytes::copy_from_slice(body), true);
+        read_h2(response).await
+    }
+
     /// `https://host/path` on this connection's host.
     pub fn uri(&self, path: &str) -> String {
         format!("https://{}{path}", self.host)
@@ -318,10 +343,55 @@ impl H3 {
         })
     }
 
+    /// [`H2::post`] over HTTP/3.
+    pub async fn post(&mut self, path: &str, body: &[u8], declared: bool) -> Result<Reply, String> {
+        let request = post(self.uri(path), declared.then_some(body.len()));
+        let mut stream = self
+            .send
+            .send_request(request)
+            .await
+            .map_err(|e| e.to_string())?;
+        if stream.send_data(Bytes::copy_from_slice(body)).await.is_ok() {
+            let _ = stream.finish().await;
+        }
+        let response = stream.recv_response().await.map_err(|e| e.to_string())?;
+        let mut body = Vec::new();
+        while let Some(mut data) = stream.recv_data().await.map_err(|e| e.to_string())? {
+            body.extend_from_slice(&data.copy_to_bytes(data.remaining()));
+        }
+        Ok(Reply {
+            status: response.status().as_u16(),
+            body,
+        })
+    }
+
     /// `https://host:port/path` on this connection's authority.
     pub fn uri(&self, path: &str) -> String {
         format!("https://{}{path}", self.authority)
     }
+}
+
+fn post(uri: String, length: Option<usize>) -> http::Request<()> {
+    let mut request = http::Request::post(uri);
+    if let Some(length) = length {
+        request = request.header("content-length", length);
+    }
+    request.body(()).unwrap()
+}
+
+/// The whole response of an HTTP/2 request.
+pub async fn read_h2(response: h2::client::ResponseFuture) -> Result<Reply, h2::Error> {
+    let (parts, mut recv) = response.await?.into_parts();
+    let mut body = Vec::new();
+    while let Some(data) = recv.data().await {
+        let data = data?;
+        let _ = recv.flow_control().release_capacity(data.len());
+        body.extend_from_slice(&data);
+    }
+    Ok(Reply {
+        status: parts.status.as_u16(),
+        body,
+    })
 }
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
