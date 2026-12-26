@@ -623,7 +623,7 @@ pub(crate) fn is_stored(fields: &Fields, name: &[u8], tag: Known) -> bool {
 
 // ---- Vary ----
 
-/// The request fields a response's Vary names, sorted, each once.
+/// The request fields a response varies on, sorted, each once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Vary {
     names: SmallVec<[HeaderName; 2]>,
@@ -634,9 +634,13 @@ const ABSENT: u32 = u32::MAX;
 
 impl Vary {
     /// `None` for a response no other request matches: its Vary has a `*` (RFC 9111 §4.1) or a
-    /// member that is no field name.
+    /// member that is no field name. One with a Content-Encoding varies on Accept-Encoding, said
+    /// or not: a client that does not know the coding could not read it.
     pub fn of(response: &Fields) -> Option<Vary> {
         let mut names = SmallVec::new();
+        if response.get(Known::ContentEncoding).is_some() {
+            names.extend(HeaderName::new("accept-encoding"));
+        }
         for member in response
             .values_known(Known::Vary)
             .flat_map(|line| line.split(|&b| b == b','))

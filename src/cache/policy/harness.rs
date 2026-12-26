@@ -289,6 +289,12 @@ fn check_vary(response: &Fields, requests: &[RequestHead; 2]) {
             values[0] == values[1]
         );
     }
+    if response.get(Known::ContentEncoding).is_some() && values[0] == values[1] {
+        let codings = requests
+            .each_ref()
+            .map(|request| AcceptEncoding::of(&request.fields));
+        assert_eq!(codings[0], codings[1], "encoded for one of them only");
+    }
     // Bytes that were not written as values match or do not, without a panic.
     if let Some(cut) = values[0].len().checked_sub(1) {
         assert!(!Vary::matches(&values[0][..cut], &requests[0].fields));
