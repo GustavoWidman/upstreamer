@@ -222,7 +222,8 @@ impl<M: Meta> Thread<M> {
             return;
         }
         match job {
-            Job::Write(_) | Job::Publish(..) if !store.is(Phase::Open) => {}
+            // What was queued before a handover is part of it. After it the directory is another's.
+            Job::Write(_) | Job::Publish(..) if store.is(Phase::Closed) || self.lock.is_none() => {}
             Job::Write(chunk) => self.stream(store, &chunk.stream, &chunk.bytes),
             Job::Publish(guard, matches) => self.publish(store, guard, &matches),
             #[cfg(test)]

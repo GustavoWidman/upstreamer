@@ -296,12 +296,19 @@ impl<M: Meta> Store<M> {
     }
 
     /// Has a store on disk leave what it holds to the process with `token`, which has taken over,
-    /// and tell it from then on what this one still invalidates. One in memory shuts down. Does
-    /// not wait for a disk.
+    /// and tell it from then on what this one still invalidates. One in memory shuts down. Either
+    /// way no lookup that starts after this finds anything, and no disk is waited for.
     pub fn hand_over(&self, token: Token) {
         match &self.disk {
             None => self.shutdown(),
-            Some(disk) => disk.ask(Job::HandOver(token)),
+            Some(disk) => {
+                self.enter(Phase::Open, Phase::HandedOver);
+                for shard in &self.shards {
+                    let _index = shard.lock();
+                    shard.bump();
+                }
+                disk.ask(Job::HandOver(token));
+            }
         }
     }
 
