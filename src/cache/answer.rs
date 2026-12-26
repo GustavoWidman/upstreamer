@@ -487,6 +487,7 @@ impl<'a> Step<'a> {
         let mut meta = None;
         match self.storable(asking.query.asked, &head, object.body_len(), arrival) {
             Ok((freshness, vary)) => {
+                add_date(&mut head, freshness.date);
                 let mut bytes = Vec::new();
                 record::encode(&head, &vary, &ex.req.fields, &mut bytes);
                 let matches = |head: &[u8], _: &Freshness| record::answers(head, &ex.req.fields);
@@ -531,6 +532,7 @@ impl<'a> Step<'a> {
         let mut meta = None;
         match self.storable(asking.query.asked, &resp.head, len.unwrap_or(0), arrival) {
             Ok((freshness, vary)) => {
+                add_date(&mut resp.head, freshness.date);
                 let fields = &ex.req.fields;
                 let mut bytes = Vec::new();
                 record::encode(&resp.head, &vary, fields, &mut bytes);
@@ -878,6 +880,14 @@ fn not_modified(head: &mut ResponseHead) {
         Known::ContentEncoding,
     ] {
         head.fields.remove_known(tag);
+    }
+}
+
+/// Adds the Date that a response came without, which is when it came (RFC 9110 §6.6.1).
+fn add_date(head: &mut ResponseHead, date: i64) {
+    if head.fields.get(Known::Date).is_none() {
+        let date = negotiate::http_date(date);
+        head.fields.append_known(Known::Date, &date);
     }
 }
 
