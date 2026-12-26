@@ -109,7 +109,12 @@ async fn accept(
     streams: &Rc<Streams>,
 ) {
     let drain = core.until_drain();
-    tokio::pin!(drain);
+    let done = async {
+        streams.finished().await;
+        acknowledged(quic).await;
+        quiet(quic).await;
+    };
+    tokio::pin!(drain, done);
     let mut draining = false;
     loop {
         tokio::select! {
@@ -135,7 +140,7 @@ async fn accept(
                     return;
                 }
             },
-            () = async { streams.finished().await; delivered(quic).await }, if draining => return,
+            () = &mut done, if draining => return,
         }
     }
 }
@@ -221,12 +226,34 @@ async fn run(core: Rc<Core>, runner: Rc<Runner>) {
     }
 }
 
+/// Resolves once the client has acknowledged every response: closing a connection discards what
+/// is still on its way. A path can carry nothing for a while, so what tells a client that has
+/// gone from one that is behind is only that it stays silent for all of [`SILENCE`].
+async fn acknowledged(quic: &QuicConnection) {
+    let heard = || quic.stats().udp_rx.datagrams;
+    let mut before = heard();
+    while tokio::time::timeout(SILENCE, quic.delivered())
+        .await
+        .is_err()
+    {
+        let now = heard();
+        if now == before {
+            return;
+        }
+        before = now;
+    }
+}
+
+/// How long a draining connection waits for a client it hears nothing from. Lost packets are
+/// sent again at intervals that double, so a path that was dark for half of it still has time to
+/// show that it is back.
+const SILENCE: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Resolves once the connection has sent no stream data and no probe for a quiet window,
-/// which is how long the client's acknowledgement of the last packet can take. Closing a
-/// connection discards whatever response bytes are not acknowledged yet, and the streams
-/// that carried them are gone by now, so the connection's own counters are what is left to
-/// watch.
-async fn delivered(quic: &QuicConnection) {
+/// which is how long the client's acknowledgement of the last packet can take. That gives the
+/// GOAWAY the time to arrive before the connection closes: it is on a stream without an end,
+/// so the connection's counters are all there is to watch.
+async fn quiet(quic: &QuicConnection) {
     let sent = || {
         let frames = quic.stats().frame_tx;
         frames.stream + frames.ping
@@ -242,7 +269,7 @@ async fn delivered(quic: &QuicConnection) {
     }
 }
 
-/// Added to three round trips in [`delivered`]: the client's acknowledgement delay (25 ms by
+/// Added to three round trips in [`quiet`]: the client's acknowledgement delay (25 ms by
 /// default, RFC 9000 section 18.2) twice, plus timer slack.
 const QUIET_SLACK: std::time::Duration = std::time::Duration::from_millis(60);
 

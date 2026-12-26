@@ -914,7 +914,9 @@ serving, and 3 when it could not be asked ([below](#reloading-and-knowing-that-i
 
 ## Running it
 
-`upstreamer run` serves until SIGTERM or SIGINT, then drains for `timeouts.shutdown`. A reload
+`upstreamer run` serves until SIGTERM or SIGINT, then drains for `timeouts.shutdown`. It exits
+before that once the last response is delivered. On HTTP/3 that is when the client has
+acknowledged it, and a client that sends nothing for 3 seconds is not waited for. A reload
 reads the config and every certificate file again. A request in flight finishes under the
 config it started with, and connections are not dropped. Health, rate-limit buckets of an
 unchanged step, and metric counts continue across a reload.

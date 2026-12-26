@@ -7,7 +7,7 @@ mod support;
 use bytes::{Buf, Bytes};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 use support::clients::reserve_udp;
@@ -1588,6 +1588,84 @@ async fn drain_sends_goaway_and_finishes_open_requests() {
         .expect("the proxy closes the connection once its last stream is done")
         .unwrap();
     assert!(closed.is_h3_no_error(), "closed with H3_NO_ERROR: {closed}");
+}
+
+/// A proxy with an HTTP/3 site before `origin`, and a longer time to stop than any test takes.
+fn patient_proxy(origin: &Origin) -> (Proxy, Reserved) {
+    let port = reserve_udp();
+    let sites = json!([tls_site(
+        HOST,
+        port.addr,
+        true,
+        json!([{ "proxy": origin.url() }])
+    )]);
+    let top = json!({ "timeouts": { "shutdown": "30s" } });
+    (Proxy::start_with(sites, top), port)
+}
+
+/// A client on a path that carries nothing more, either way, from the moment 30 kB of a
+/// response have come down it, until the test says so.
+async fn cut_off(port: &Reserved) -> (Nat, H3, Arc<AtomicBool>) {
+    let dark = Arc::new(AtomicBool::new(false));
+    let nat = Nat::carrying(port.addr, {
+        let (dark, mut down) = (dark.clone(), 0);
+        move |way, datagram| {
+            if way == Way::Down {
+                let before = down;
+                down += datagram.len();
+                if before < 30_000 && down >= 30_000 {
+                    dark.store(true, Ordering::SeqCst);
+                }
+            }
+            !dark.load(Ordering::SeqCst)
+        }
+    })
+    .await;
+    let mut h3 = H3::connect(nat.addr).await;
+    h3.authority = format!("{HOST}:{}", port.addr.port());
+    (nat, h3, dark)
+}
+
+/// What the proxy handed to QUIC is not at the client yet, and on a path that is quiet for a
+/// while it can neither arrive nor be acknowledged. A drain waits for that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_delivers_responses_over_a_path_that_goes_quiet() {
+    let blob = Arc::new(payload(300_000));
+    let origin = transfer_origin(blob.clone());
+    for silence in [400, 1000] {
+        let (mut proxy, port) = patient_proxy(&origin);
+        let (_nat, mut h3, dark) = cut_off(&port).await;
+        let download = tokio::spawn(async move { h3.request("GET", "/", &[], None).await });
+        while !dark.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        proxy.signal(libc::SIGTERM);
+        tokio::time::sleep(Duration::from_millis(silence)).await;
+        dark.store(false, Ordering::SeqCst);
+        let down = tokio::time::timeout(support::PATIENCE, download)
+            .await
+            .expect("the download ends")
+            .unwrap()
+            .unwrap_or_else(|e| panic!("cut after {silence} ms of silence: {e}"));
+        assert!(down.body == *blob, "{} bytes came", down.body.len());
+        let exit = tokio::task::block_in_place(|| proxy.exit_within(Duration::from_secs(5)));
+        assert!(exit.expect("nothing is left to wait for").success());
+    }
+}
+
+/// A client that has gone does not keep the process for all of `timeouts.shutdown`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_gives_up_on_a_client_that_has_gone() {
+    let origin = transfer_origin(Arc::new(payload(300_000)));
+    let (mut proxy, port) = patient_proxy(&origin);
+    let (_nat, mut h3, dark) = cut_off(&port).await;
+    let _download = tokio::spawn(async move { h3.request("GET", "/", &[], None).await });
+    while !dark.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    proxy.signal(libc::SIGTERM);
+    let exit = tokio::task::block_in_place(|| proxy.exit_within(Duration::from_secs(10)));
+    assert!(exit.expect("the client is given up").success());
 }
 
 /// RFC 9114 section 4.1.1: a request the server did not process "SHOULD" be reset with
