@@ -575,6 +575,27 @@ fn an_invalidation_removes_every_variant_and_the_fills_in_flight() {
     assert_eq!(store.stats().objects, 1);
 }
 
+/// The count is unsigned: an object taken off it before it was added would show as 2^64 - 1.
+#[test]
+fn an_object_is_counted_before_it_can_be_removed() {
+    let store = store();
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Relaxed) {
+                store.invalidate(1);
+                assert!(store.stats().objects <= 1);
+            }
+        });
+        for _ in 0..50_000 {
+            if let Role::Lead(guard) = store.fill(1, b"key", None, every, every) {
+                finish(guard, b"head", b"body");
+            }
+        }
+        done.store(true, Relaxed);
+    });
+}
+
 #[test]
 fn a_freshened_object_has_a_new_head_over_the_same_body() {
     let store = store();
