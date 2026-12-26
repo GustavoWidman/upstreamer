@@ -2346,6 +2346,7 @@ fn every_way_of_answering_is_told_to_the_client_the_log_and_the_metrics() {
     assert!(sample("upstreamer_cache_bytes") > Some(0));
     assert_eq!(sample("upstreamer_cache_evictions_total"), Some(0));
     assert_eq!(sample("upstreamer_cache_no_room_total"), Some(0));
+    assert_eq!(sample("upstreamer_cache_disk_errors_total"), None);
 }
 
 #[test]

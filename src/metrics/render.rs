@@ -222,7 +222,7 @@ pub(super) const SERIES: &[Family] = &[
     family(
         "upstreamer_cache_bytes",
         Kind::Gauge,
-        "Memory the response cache holds.",
+        "What the response cache holds: memory, or files on disk with `cache.path`.",
         |s, name, out| optional(out, name, s.cache.map(|cache| cache.bytes as u64)),
     ),
     family(
@@ -240,8 +240,14 @@ pub(super) const SERIES: &[Family] = &[
     family(
         "upstreamer_cache_no_room_total",
         Kind::Counter,
-        "Responses that were not stored because no memory was ready for them.",
+        "Responses that were not stored because there was no room ready for them.",
         |s, name, out| optional(out, name, s.cache.map(|cache| cache.no_room)),
+    ),
+    family(
+        "upstreamer_cache_disk_errors_total",
+        Kind::Counter,
+        "Errors of the disk the response cache is on.",
+        |s, name, out| optional(out, name, s.cache.and_then(|cache| cache.disk_errors)),
     ),
     family(
         "upstreamer_connections_open",

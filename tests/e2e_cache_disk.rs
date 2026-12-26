@@ -176,9 +176,23 @@ async fn bodies_come_back_whole_over_every_protocol() {
 fn a_small_body_that_cannot_be_read_is_asked_of_the_origin_again() {
     let pages = Pages::lasting();
     let dir = tempfile::tempdir().unwrap();
-    let proxy = pages.cached(dir.path());
+    let mut routes = pages.routes();
+    let metrics = json!({ "when": { "path": "/metrics" }, "metrics": {} });
+    routes.as_array_mut().unwrap().insert(0, metrics);
+    let proxy = Proxy::start_with(site(routes), on_disk(dir.path()));
+    pages.opened(&proxy);
+    let sample = |name: &str| {
+        let text = get(&proxy, "/metrics").text();
+        let line = text.lines().find_map(|line| line.strip_prefix(name));
+        line.expect(name).trim().parse::<usize>().unwrap()
+    };
     let path = format!("/{SMALL}/a");
     let first = get(&proxy, &path).body;
+    let files = segments(dir.path());
+    let held = files.iter().map(|path| path.metadata().unwrap().len());
+    let held = held.sum::<u64>() as usize;
+    assert_eq!(sample("upstreamer_cache_bytes "), held);
+    assert_eq!(sample("upstreamer_cache_disk_errors_total "), 0);
     damage(dir.path());
     let again = get(&proxy, &path);
     assert!(!is_hit(&again));
@@ -186,6 +200,7 @@ fn a_small_body_that_cannot_be_read_is_asked_of_the_origin_again() {
     assert!(again.body != first);
     let hit = get(&proxy, &path);
     assert!(is_hit(&hit) && hit.body == again.body, "stored anew");
+    assert!(sample("upstreamer_cache_disk_errors_total ") > 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
