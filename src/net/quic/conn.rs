@@ -329,13 +329,15 @@ impl SendStream {
         let (conn, id) = (self.conn.clone(), self.id);
         poll_fn(move |cx| {
             let mut state = conn.0.state.borrow_mut();
+            // The end of the stream or the connection would have taken the waker.
+            let waiting = state.writers.get(&id);
+            if waiting.is_some_and(|waker| waker.will_wake(cx.waker())) {
+                return Poll::Pending;
+            }
             if state.error.is_some() || !matches!(state.proto.send_stream(id).stopped(), Ok(None)) {
                 return Poll::Ready(());
             }
-            let waiting = state.writers.get(&id);
-            if !waiting.is_some_and(|waker| waker.will_wake(cx.waker())) {
-                state.writers.insert(id, cx.waker().clone());
-            }
+            state.writers.insert(id, cx.waker().clone());
             Poll::Pending
         })
     }
