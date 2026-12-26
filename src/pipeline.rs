@@ -205,7 +205,7 @@ fn failure(core: &Core, ex: &Exchange, e: proxy::ProxyError) -> Status {
 }
 
 /// Error handling: the site's first error route for `status`, else a bare response, into
-/// `resp`. An `error` step in the route answers its own status bare; a handler that fails
+/// `resp`. A password for this site is gone before the route runs, whatever failed. An `error` step in the route answers its own status bare; a handler that fails
 /// there leaves `status`.
 async fn answer_error(
     core: &Core,
@@ -217,6 +217,9 @@ async fn answer_error(
     resp: &mut Response,
 ) {
     ex.error = Some(ErrorInfo { status });
+    if site.passwords {
+        ex.req.fields.remove_known(Known::Authorization);
+    }
     let outcome = routed(core, snap, |fx| route::run_error(&snap.plan, site, ex, fx));
     match outcome {
         // Error routes do not run twice: an `error` step there answers its status bare.
@@ -459,6 +462,7 @@ mod tests {
             },
             errors: Box::new([]),
             guarded: false,
+            passwords: false,
             alt_svc: Box::new([]),
             hsts: None,
             observe: None,

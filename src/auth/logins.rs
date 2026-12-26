@@ -218,7 +218,8 @@ impl Logins {
         Digest(digest)
     }
 
-    /// Which of `users` users an unknown name is hashed for. Nobody can tell from outside.
+    /// Which of `users` users, one or more, an unknown name is hashed for. Nobody can tell from
+    /// outside.
     pub fn stand_in(&self, name: &[u8], users: usize) -> usize {
         (self.names.hash_one(name) % users as u64) as usize
     }

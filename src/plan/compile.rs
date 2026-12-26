@@ -58,6 +58,11 @@ use std::time::Duration;
 /// Where include files come from. `run` reads the file system; tests use a map.
 pub(crate) trait Sources {
     fn read(&self, path: &Path) -> std::io::Result<Vec<u8>>;
+
+    /// Whether the plan is only looked at, perhaps where the files with secrets are not.
+    fn without_secrets(&self) -> bool {
+        false
+    }
 }
 
 /// Include files from the file system.
@@ -131,6 +136,7 @@ pub(crate) fn compile(
         cache: store,
         routes: c.routes.into(),
         metrics: c.metrics,
+        logins: c.logins,
         trust: c.trust,
         identity,
         acme: c.acme.into(),
@@ -181,6 +187,8 @@ struct Compiler<'s> {
     routes: Vec<RouteLabel>,
     /// A `metrics` step was compiled.
     metrics: bool,
+    /// A `basicAuth` step was compiled.
+    logins: bool,
     /// `trustedProxies`, compiled before the sites because proxy steps read it.
     trust: Option<crate::trust::TrustPlan>,
     /// One per site whose certificate comes from in-process ACME.
@@ -217,6 +225,8 @@ struct Site {
     cached: bool,
     /// Some `requestHeaders` op met so far sets a field, which belongs in a cached step's key.
     told: bool,
+    /// A `basicAuth` step was compiled.
+    passwords: bool,
     /// The fields that `requestHeaders` ops met so far write with the client's address in them.
     written: Vec<HeaderName>,
 }
@@ -271,6 +281,7 @@ impl<'s> Compiler<'s> {
                 route: "".into(),
             }],
             metrics: false,
+            logins: false,
             trust: None,
             acme: Vec::new(),
             identity: None,
@@ -365,6 +376,7 @@ impl<'s> Compiler<'s> {
             routes,
             errors: errors.into(),
             guarded,
+            passwords: self.site.passwords,
             alt_svc: Box::new([]),
             hsts: None,
             observe: access_log.map(|log| Observe {
@@ -650,6 +662,10 @@ impl<'s> Compiler<'s> {
             A::ForwardAuth(spec) => {
                 let plan = self.forward_auth(spec, ctx, &at.at("forwardAuth"), scope)?;
                 self.auth_step(Check::Forward(plan))
+            }
+            A::BasicAuth(spec) => {
+                let plan = self.basic_auth(spec, ctx, &at.at("basicAuth"))?;
+                self.auth_step(Check::Basic(plan))
             }
             A::Proxy(spec) => {
                 let proxy = self.proxy(spec, at, scope)?;
@@ -1504,6 +1520,7 @@ fn tokens_site_plan(slots: [Option<RouteSlot>; 2]) -> SitePlan {
         },
         errors: Box::new([]),
         guarded: false,
+        passwords: false,
         alt_svc: Box::new([]),
         hsts: None,
         observe: None,
@@ -1549,6 +1566,7 @@ fn redirect_site(https_port: u16, acme_http01: bool, slots: [Option<RouteSlot>; 
         },
         errors: Box::new([]),
         guarded: false,
+        passwords: false,
         alt_svc: Box::new([]),
         hsts: None,
         observe: None,

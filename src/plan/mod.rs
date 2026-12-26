@@ -25,6 +25,7 @@ pub(crate) use cond::Cond;
 pub(crate) use host::HostIndex;
 pub(crate) use template::Template;
 
+use crate::auth::password::Hash;
 use crate::encode::{Encoding, EncodingSet};
 use crate::msg::{HeaderName, Status};
 use smallvec::SmallVec;
@@ -89,6 +90,8 @@ pub(crate) struct Plan {
     pub metrics: bool,
     /// Whose forwarded client address is believed; `None` without `trustedProxies`.
     pub trust: Option<crate::trust::TrustPlan>,
+    /// Some step checks passwords, which takes threads.
+    pub logins: bool,
     /// The request fields that auth steps write; `None` for a config without an auth step.
     pub identity: Option<crate::auth::Identity>,
     /// Certificates issued in process, one per site with `tls.acme`.
@@ -180,6 +183,9 @@ pub(crate) struct SitePlan {
     /// The routes have an auth step, so the path they compare is the one an origin acts on
     /// (`msg::RequestHead::judge_path`).
     pub guarded: bool,
+    /// The routes have a `basicAuth` step, so an `Authorization` may be a password of this site,
+    /// which is nothing for the origins of its error routes.
+    pub passwords: bool,
     /// When the site serves HTTP/3, one `h3=":<port>"; ma=86400` per port of its TLS
     /// addresses, each of which has a QUIC listener: added to h1/h2 responses on that port.
     pub alt_svc: Box<[(u16, Box<[u8]>)]>,
@@ -299,6 +305,7 @@ pub(crate) struct AuthPlan {
 #[derive(Debug)]
 pub(crate) enum Check {
     Forward(ForwardPlan),
+    Basic(BasicPlan),
 }
 
 impl AuthPlan {
@@ -306,6 +313,7 @@ impl AuthPlan {
     pub fn only_checks(&self) -> bool {
         match &self.check {
             Check::Forward(plan) => plan.copies.is_empty(),
+            Check::Basic(plan) => plan.user_header.is_none() && plan.forward_authorization,
         }
     }
 }
@@ -335,6 +343,25 @@ pub(crate) struct ForwardPlan {
 pub(crate) struct CopyPlan {
     pub from: HeaderName,
     pub to: HeaderName,
+}
+
+/// `basicAuth`.
+#[derive(Debug)]
+pub(crate) struct BasicPlan {
+    /// In the order of their names. Nobody passes when a file has none.
+    pub users: Box<[User]>,
+    /// The `WWW-Authenticate` value of a refusal.
+    pub challenge: Box<[u8]>,
+    /// The request field that gets the user's name.
+    pub user_header: Option<HeaderName>,
+    /// Leave the `Authorization` field in a request that passes.
+    pub forward_authorization: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct User {
+    pub name: Box<str>,
+    pub hash: Arc<Hash>,
 }
 
 /// One `limit` step.

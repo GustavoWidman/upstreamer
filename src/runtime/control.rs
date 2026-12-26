@@ -837,7 +837,7 @@ pub(crate) fn rebuild(
 /// The generation of a compiled plan: certificates (the previous one kept per name on a
 /// problem), the upstream table (health carried by identity), limit tables carried by spec,
 /// the response cache carried by its own, metrics when the plan collects them, and the plan's
-/// access log files opened anew.
+/// access log files opened anew. The first plan that checks passwords starts the threads for it.
 fn assemble(plan: Plan, current: Option<&Generation>, live: &mut Live) -> (Generation, Problems) {
     let previous = current.and_then(|g| g.tls.as_ref());
     let acme = live.acme.challenges(&plan);
@@ -861,6 +861,9 @@ fn assemble(plan: Plan, current: Option<&Generation>, live: &mut Live) -> (Gener
     let (files, logs) = access::Files::open(&plan.access_logs);
     let upstreams = live.registry.build(&plan);
     let limits = Limiters::carry(&plan, current.map(|g| (&*g.plan, &*g.limits)));
+    if plan.logins {
+        crate::auth::logins::logins().start(super::allowed_cpus().len());
+    }
     let cache = Cache::carry(
         &plan,
         current.and_then(|g| g.cache.as_ref()),

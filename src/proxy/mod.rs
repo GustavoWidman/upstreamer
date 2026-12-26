@@ -664,7 +664,7 @@ async fn attempt(
 
 /// How long the origin may take to start its answer before the client is watched: a wait
 /// this long is rare, and watching costs the reactor an entry per wait.
-const WATCH_CLIENT_AFTER: Duration = Duration::from_secs(1);
+pub(crate) const WATCH_CLIENT_AFTER: Duration = Duration::from_secs(1);
 
 /// Passes a 103 on to the client, unless the request passed on [`interim::MAX`] already or
 /// its field section is larger than `limits.maxHeadBytes`. One that does not go out is

@@ -105,9 +105,10 @@ pub(crate) struct ErrorInfo {
     pub status: Status,
 }
 
-/// This proxy refused the request itself: a `limit` step (429), or a pool with no origin to
-/// pick (503). `finalize` turns it into `Retry-After`, `{err.retry_after}` reads it, and
-/// metrics count a `Limit` as a rejection, so no consumer guesses the cause from the status.
+/// This proxy refused the request itself: a `limit` step (429), a pool with no origin to
+/// pick (503), or more logins than wait for a check (503). `finalize` turns it into
+/// `Retry-After`, `{err.retry_after}` reads it, and metrics count a `Limit` as a rejection, so no
+/// consumer guesses the cause from the status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Refused {
     pub by: RefusedBy,
@@ -119,6 +120,8 @@ pub(crate) struct Refused {
 pub(crate) enum RefusedBy {
     Limit,
     NoOrigin,
+    /// The queue of a `basicAuth` step's logins is full.
+    Logins,
 }
 
 /// How a cached proxy step answered.
@@ -169,23 +172,24 @@ pub(crate) struct Auth {
     pub host: ASpan,
     /// What came of the last check.
     pub result: Option<AuthResult>,
-    /// Who the auth server says the user is.
+    /// Who the user is: what the auth server says, or a name that `basicAuth` knows, whether the
+    /// password was right or not.
     pub user: Option<ASpan>,
     /// The `Set-Cookie` values of auth servers' answers, for the final response.
     pub cookies: SmallVec<[ASpan; 2]>,
-    /// The `WWW-Authenticate` values of an answer whose status went to the error routes.
+    /// The `WWW-Authenticate` values of a refusal that went to the error routes.
     pub challenges: SmallVec<[ASpan; 2]>,
 }
 
-/// What came of asking an auth server.
+/// What came of an auth step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum AuthResult {
     /// The request went on.
     Passed,
-    /// The auth server refused it, or sent the client elsewhere to log in.
+    /// The step refused it, or its auth server sent the client elsewhere to log in.
     Denied,
-    /// The auth server did not answer.
+    /// There was no telling: the auth server did not answer, or too many logins waited.
     Failed,
 }
 

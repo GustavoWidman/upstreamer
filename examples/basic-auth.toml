@@ -1,0 +1,36 @@
+# An app behind names and passwords that upstreamer checks itself.
+#
+# The password of alice is "wonderland" here. Make a hash of your own with
+#
+#   htpasswd -nBC 12 alice
+#
+# which prints `alice:` and the hash. To keep the hashes out of this file, put such lines into
+# another one and name it: usersFile = "/etc/upstreamer/users" in the place of `users`.
+
+version = 1
+
+acme.stateDirectory = "/var/lib/upstreamer"
+
+[[sites]]
+name = "app"
+hosts = ["app.example.com"]
+tls.acme.email = "ops@example.com"
+
+# Before the check, so that nobody guesses passwords faster than this. It counts every request of
+# an address, with a password or without one: leave room for what a page loads at once.
+[[sites.routes]]
+name = "guesses"
+limit = { rate = "10/s", burst = 100 }
+
+# A browser asks for the name and the password, and sends them with every request from then on.
+# The app is told the name in Remote-User, which no client can send itself, and not the password.
+[[sites.routes]]
+name = "login"
+[sites.routes.basicAuth]
+users = { alice = "$2y$12$9a.NIPFGngZW394y7eMGtuWHFMbnEUcW6G8hXEjZHjoBR1IqrVTai" }
+realm = "app"
+userHeader = "Remote-User"
+
+[[sites.routes]]
+name = "app"
+proxy = "http://127.0.0.1:3000"

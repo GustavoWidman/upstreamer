@@ -26,6 +26,7 @@ pub(crate) mod slots;
 use crate::StartError;
 use crate::access;
 use crate::acme;
+use crate::auth::logins::Remembered;
 use crate::cache::{Cache, CoreCache};
 use crate::exchange::{ConnInfo, ExchangePool, Proto, Scheme};
 use crate::files::catalog::Catalog;
@@ -410,6 +411,8 @@ pub(crate) struct Core {
     /// The tasks that run HTTP/3 request streams, kept for the next stream.
     pub h3_runners: crate::proto::h3::Runners,
     pub upstreams: Pools,
+    /// Logins that were right on this core.
+    pub logins: RefCell<Remembered>,
     pub clock: Clock,
     /// This core's access log buffers; written when the core drops.
     pub access: access::Writer,
@@ -455,6 +458,7 @@ impl Core {
             snapshot: RefCell::new(Rc::new(CoreSnapshot::new(generation, None, &retired))),
             regex: RefCell::new(RegexCaches::for_plan(&generation.plan)),
             catalog: RefCell::default(),
+            logins: RefCell::default(),
             bufs: BufPool::default(),
             exchanges: ExchangePool::default(),
             requests: slots::Slots::default(),
