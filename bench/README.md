@@ -23,7 +23,7 @@ Results go to `--out` (default `$BENCH_OUT`, else `./bench-results`).
 | `nix run .#bench -- refresh --scenarios h1 --mode both` | Re-measures the competitors (label `baseline`) and rewrites `summary-baseline.json`, the stored medians `quick` compares against. |
 | `nix run .#bench -- quick --upstreamer-src ~/wt/u1 --against bench-results/summary-baseline.json --scenarios h1 --profiles fleet` | Builds upstreamer from that tree, runs only upstreamer (5 reps), prints its median and range next to the best stored competitor, with the margin and whether the ranges are disjoint. |
 | `nix run .#bench -- profile --server upstreamer --scenario h1 --profile fleet` | Runs the scenario under `perf record` on the proxy's processes and writes `flamegraph.svg` and `stacks.folded` under `profiles/`. Profiled runs never enter the results. |
-| `nix run .#bench -- serve --server caddy [--scenarios features] [--hold]` | Starts the origin and one server and probes every scenario it supports, restarting the server for each feature scenario's config. Use it when writing a config. |
+| `nix run .#bench -- serve --server caddy [--scenarios features] [--hold]` | Starts the origin and one server and probes every scenario it supports, restarting the server for each feature scenario's config. A cache scenario prints the origin's requests in each pass over objects the server has not seen: `1, 0` says it stored the response and answered the next request itself. Use it when writing a config. |
 | `nix run .#bench -- report [--label baseline]` | Re-summarizes the stored JSONL. |
 | `nix run .#bench -- tuning` | Every server's version, settings applied, sources and n/a reasons. |
 | `nix run .#bench -- run --paths lan,inet --scenarios h1-tls,h3` | The same matrix over emulated network paths (see [Network paths](#network-paths)), one after the other. |
@@ -35,8 +35,8 @@ Results go to `--out` (default `$BENCH_OUT`, else `./bench-results`).
 | `nix run .#bench -- report --label full --markdown docs/benchmarks.md --charts docs/img` | Writes the benchmarks page and the readme's charts from a run's results. |
 
 `--scenarios` takes `all`, `core` (the scenarios without proxy features),
-`features` (the feature scenarios and `h1-hdr`, their keyed reference), or a
-comma list.
+`features` (the feature scenarios and `h1-hdr`, their keyed reference), `cache`
+(the cache scenarios), or a comma list.
 
 Useful options: `--reps`, `--warmup` (s, default 3), `--duration` (s, default
 10), `--label`, `--quiet-wait` (s to wait for a quiet host before each run,
@@ -100,7 +100,9 @@ them against lighttpd. In `h2-tls`, the origin saturates under upstreamer at
 The origin (`bench/origin`) is a small HTTP/1.1 server: one thread per vCPU,
 each with its own `SO_REUSEPORT` listener per address. It answers on two
 addresses (ports 18080 and 18081), the second for the scenarios that balance
-over two origins. `GET /bytes/<n>` returns n bytes, request bodies
+over two origins. `GET /bytes/<n>` returns n bytes, `GET /cache/<id>/<n>`
+returns n bytes with `Cache-Control: public, max-age=3600`, `Date` and a strong
+ETag made of the id and the size, request bodies
 (Content-Length or chunked) are read and discarded, and `/__stats` reports
 request and byte counters, with the requests each address took, which the
 harness reads around every measured window.
@@ -535,9 +537,10 @@ repetition, and gives medians over repetitions with their range:
 
 `bench full` runs the whole benchmark: netcheck of each path, calibration of
 the cells without a ladder, the mix cells, then the micro-scenarios closed
-loop on `lan` with three repetitions and idle-tls on `lan`, and writes the
-report. `--micro-paths loopback` runs the micro-scenarios on loopback instead,
-for tables comparable with earlier results. `bench run` keeps its own defaults.
+loop on `lan` with three repetitions, the cache scenarios the same way and
+idle-tls on `lan`, and writes the report. `--micro-paths loopback` runs the
+micro-scenarios on loopback instead, for tables comparable with earlier
+results. `bench run` keeps its own defaults.
 
 `--plan` prints every run and the estimated time without running anything. On
 the `fleet` profile with every server, before calibration:
@@ -548,9 +551,10 @@ the `fleet` profile with every server, before calibration:
 | calibration | 27 | 1.76 h | 4.65 h |
 | mix ladders | 252 | 9.06 h | 20.90 h |
 | micro-scenarios, closed loop | 426 | 2.48 h | 2.48 h |
+| cache scenarios, closed loop | 168 | 1.45 h | 1.45 h |
 | idle-tls | 33 | 0.37 h | 0.37 h |
-| re-queued runs (up to 10%) | | 1.38 h | 2.85 h |
-| **total** | 741 | **15.16 h** | **31.36 h** |
+| re-queued runs (up to 10%) | | 1.52 h | 3.00 h |
+| **total** | 909 | **16.75 h** | **32.95 h** |
 
 The mix estimate expects a climb to run seven of its ten rungs; the worst case
 runs them all and adds the client's full drain to each. On `inet` that drain includes 40 round
@@ -655,6 +659,70 @@ Each balanced run must send at least 20% of the requests to each origin
 address, and each scrape must answer 200 with a body; otherwise the run is
 flagged `work_mismatch`.
 
+### Cache scenarios
+
+How fast a server answers from its own cache. Each scenario has the connections
+and streams of the one that proxies the same response, so `cache-h1` against
+`h1` is what the cache saves.
+
+| Scenario | What | Compare with |
+|---|---|---|
+| `cache-h1` | one 1 KiB response, HTTP/1.1 cleartext, 256 connections | `h1` |
+| `cache-h1-tls` | the same over TLS 1.3 | `h1-tls` |
+| `cache-h2-tls` | the same over HTTP/2, 32 connections x 8 streams | `h2-tls` |
+| `cache-h3` | the same over HTTP/3, 32 connections x 8 streams | `h3` |
+| `cache-64k` | one 64 KiB response over TLS 1.3, 32 connections | |
+| `cache-1m` | one 1 MiB response over TLS 1.3, 32 connections | `large-response` |
+| `cache-h1-many` | 10,000 distinct 1 KiB responses, HTTP/1.1 cleartext, 256 connections | `cache-h1` |
+
+`cache-h1-many` asks for object k with weight k^-0.8, a Zipf distribution whose
+exponent lies in the 0.64 to 0.83 that Breslau et al. (INFOCOM 1999) fitted to
+six proxy traces. Each wrk thread draws a fixed sequence of 131,072 requests before
+the run, from its own seed, and walks it from a Lua `request()`; the first 100
+objects take 30% of the requests. The Lua call costs the load generator, not the
+server.
+
+The origin's responses are fresh for an hour, longer than any run, so a cache
+has no reason to ask again.
+
+**Filling.** Before the warm-up, the harness requests every object of the
+scenario once over the scenario's protocol, under the host name the load
+sends, since the host is part of a cache's key. It checks each status and body
+size and reads the origin's request counter around the pass, and repeats until
+a whole pass sends the origin nothing. A server that still asks after ten
+passes does not cache the scenario, and its run fails.
+
+**The validity rule.** The harness reads the origin's request counter around the
+timed window. When the origin saw more than one in a thousand of the requests
+answered in it, the run is flagged `cache_missed` and is invalid: it enters no
+median, and the report's fallback for host ceilings does not take it either.
+A cache that works sends the origin nothing in the window. The limit
+leaves room for a stray request, and is low enough that misses costing
+ten times a hit would move the number by 1%. The status and body-size checks
+of every other scenario apply too.
+
+**What is compared.** Every cache is held in memory or in files read through the
+page cache, with room for 1 GiB, or for 65,536 responses where the server counts
+entries, so none evicts. File caches live in the run's directory and are
+deleted when the server stops. Access logs are off, as everywhere.
+
+| Server | Cache |
+|---|---|
+| nginx | `proxy_cache` in files, `open_file_cache`, `sendfile` |
+| haproxy | a `cache` section in shared memory |
+| httpd | `mod_cache` with `mod_cache_disk`, `sendfile` |
+| caddy | the cache-handler plugin with its in-memory otter storage; a separate build of the same caddy version, which no other scenario runs |
+| ferron | its in-memory cache |
+| envoy | the HTTP cache filter with its in-memory storage. **Experimental**: Envoy lists both as work in progress, and the report marks the cells |
+| varnish | `malloc` storage; Varnish 9, which terminates TLS itself |
+| squid | `cache_mem`, shared by its workers. It keeps one object per hash slot and has 32,768 slots at 1 GiB, so about a quarter of 10,000 objects displace each other and `cache-h1-many` is n/a |
+| trafficserver | the RAM cache, over a storage file it cannot run without |
+
+varnish, squid and trafficserver are caches first: they run these scenarios and
+no other. traefik, sozu, h2o and lighttpd have no cache for proxied responses.
+`nix run .#bench -- tuning` prints every setting, its source, and why a server
+is n/a.
+
 Every TLS client sends SNI `localhost` and negotiates TLS 1.3 with the
 default groups (X25519MLKEM768 where both sides support it). All servers use
 the same ECDSA P-256 certificate.
@@ -676,7 +744,8 @@ handshakes once per connection.
 Competitors live in `harness/competitors/<name>.py` with their config template
 in `servers/`. nginx (mainline), haproxy, caddy, envoy (upstream binary),
 traefik (upstream stable binary), h2o, Apache httpd (event MPM), lighttpd,
-sozu, ferron. `nix run .#bench -- tuning` prints each one's settings, the
+sozu, ferron, and for the cache scenarios Varnish, Squid and Apache Traffic
+Server. `nix run .#bench -- tuning` prints each one's settings, the
 vendor documentation behind them, and why it is n/a where it is. `direct`
 sends the load straight at the origin and gives the ceiling every proxy is
 measured under.
@@ -695,7 +764,8 @@ must print `ok` for every scenario it claims.
 1. Wait until the host's task CPU use (everything except the idle origin) is
    under 1 core (0.2 on `pair`) for 2 s (lab is shared).
 2. Start the server in its scope; probe the scenario's protocol and path with
-   4 requests until all return 2xx with the expected body size.
+   4 requests until all return 2xx with the expected body size. For a cache
+   scenario, fill the cache and prove it full ([Cache scenarios](#cache-scenarios)).
 3. Warm up for `--warmup` seconds with the same load, then measure for
    `--duration` seconds while sampling the proxy's PSS and cgroup memory.
 4. Stop the server and append one JSON record to the session's
@@ -734,6 +804,8 @@ A run is valid only without these:
   upload bytes missing at the origin, or (static) requests reaching the origin.
   For `idle-tls`: fewer than 10,000 connections answered, or one closed
   during the hold.
+- `cache_missed`: in a cache scenario, the origin saw more than one in a
+  thousand of the window's requests.
 - `loadgen_saturated`: the load generator's vCPUs were under 10% idle (closed loop).
 - `loadgen_failed`: the load generator exited non-zero.
 - `foreign_load`: other processes used over 1.5 cores (0.2 on `pair`) host-wide, or (closed
@@ -781,7 +853,7 @@ python3 -m harness.gate --bin base=<a>/bin/upstreamer --bin head=<b>/bin/upstrea
 Instructions per request vary by about 0.1% from run to run, where req/s
 needs disjoint ranges, so a regression of a few nanoseconds per request shows.
 A proxied scenario counts the requests at the origin over a 10 s window; a
-static one counts the load generator's requests, with perf wrapping the load
+static or cache one counts the load generator's requests, with perf wrapping the load
 generator. Runs go to `gate.jsonl` in the session, never to the matrix's
 results.
 
