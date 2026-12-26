@@ -763,7 +763,7 @@ A `GET` with the client's fields, `Cookie` and `Authorization` among them, and t
 | `X-Forwarded-Method` | the client's method |
 | `X-Forwarded-Proto` | `http` or `https`, as the client connected to upstreamer |
 | `X-Forwarded-Host` | the host that picked the site, in lowercase and without a dot at its end, and the port if the client sent one. A `requestHeaders` that writes `Host` does not change it |
-| `X-Forwarded-Uri` | the path and the query, before any `rewrite` or `stripPrefix`. The path is cleaned: decoded, resolved and encoded again, as the origin will read it |
+| `X-Forwarded-Uri` | the path and the query, before any `rewrite` or `stripPrefix`. The path is cleaned: decoded, resolved and encoded again, as the origin will read it. One that origins read in [several ways](#what-the-origin-may-believe) is the client's, as it was sent |
 | `X-Forwarded-For`, `X-Real-IP` | the client's address, as [`proxy`](#proxying-balancing-and-health) writes them |
 
 What the client itself says in those fields, in any `X-Forwarded-*` or `X-Original-*` field or in
@@ -789,12 +789,30 @@ to send it (`Expect: 100-continue`) is told once the request goes on.
   field.
 
 On a site with a `forwardAuth`, steps compare the path that origins act on, and one that origins
-read in different ways is answered 400 before any step: a segment `.` or `..`, encoded or not, a
-`\`, a control byte, and an encoded slash after a `;`. `;` and what follows it in a segment is not
-compared, and the origin gets it as it came, so a static file with a `;` in its name cannot be
-reached there. `%2F` compares as `/`. This holds for an origin that decodes a path once. **An origin
-that decodes it twice, or that ignores dots and spaces at the end of a name as Windows does, finds
-pages that the steps did not see**; guard the whole site for one, not some of its paths.
+read in too many ways is answered 400 before any step: a segment `.` or `..`, encoded or not, a
+`\`, a control byte, and an encoded `/`, `?` or `#` after a `;`.
+
+Origins read four more things in one of two ways. `%2F` is a slash or a part of a name, a `;` ends
+the name or is a part of it, and `%3F` and `%23` end the path or are a part of a name. So
+`/public%2Fadmin` is a page under `/public/` for one origin and a page of its own for another. For
+such a path, `path` and `pathRegex` compare every reading, and what lets nobody through wins:
+
+- a `forwardAuth`, a `limit`, an `error` and a `respond` with an error status run when **any**
+  reading matches,
+- every other step runs only when **all** of them match,
+- under `none` it is the other way around, so `when = { none = [{ path = "/public/*" }] }` on a
+  `forwardAuth` checks `/public%2Fadmin`,
+- a block with one of those refusing steps in it that only some readings match is answered 400, and
+  so is such a step in a `firstOf`.
+
+The origin gets the path as the client sent it, and so does the auth server. Everything else in the
+config has the first reading, with a slash for `%2F` and without what follows `;`, `%3F` or `%23`:
+`{path}`, `files`, `rewrite`, `tryFiles` and `stripPrefix`. A static file with one of those
+characters in its name cannot be reached there.
+
+This holds for an origin that decodes a path once. **An origin that decodes it twice, or that
+ignores dots and spaces at the end of a name as Windows does, finds pages that the steps did not
+see**; guard the whole site for one, not some of its paths.
 
 An error route that forwards to an origin with `proxy` sends it the path of the refused request,
 without a check. Give it a page that is nobody's secret: `rewrite` first, or `respond`.

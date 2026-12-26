@@ -168,6 +168,9 @@ fn run_steps<'p>(
     ex: &mut Exchange,
     fx: &mut Effects<'_>,
 ) -> Flow<'p> {
+    if ex.req.is_ambiguous() {
+        return run_careful(plan, kind, steps, ex, fx);
+    }
     for step in steps {
         ex.captures.clear();
         if let Some(cond) = &step.when
@@ -183,6 +186,76 @@ fn run_steps<'p>(
         }
     }
     Flow::Next
+}
+
+/// [`run_steps`] for a path that origins read in several ways, on a site that lets requests
+/// through by it. A step that [`refuses`] runs when any reading matches, every other step only
+/// when all do. Where a refusing step cannot be told from what stands beside it, in a block that
+/// only some readings enter or in a `firstOf` that only some leave here, the request is refused.
+#[cold]
+fn run_careful<'p>(
+    plan: &'p Plan,
+    kind: BlockKind,
+    steps: &'p [Step],
+    ex: &mut Exchange,
+    fx: &mut Effects<'_>,
+) -> Flow<'p> {
+    for step in steps {
+        let mut when = |all| {
+            ex.captures.clear();
+            (step.when.as_ref()).is_none_or(|cond| holds(plan, cond, all, ex, fx))
+        };
+        let all = when(true);
+        if !all {
+            if !refuses(&step.action) || !when(false) {
+                continue;
+            }
+            if kind == BlockKind::First || matches!(step.action, Action::Block(_)) {
+                return Flow::Answer(Outcome::Error(Status::BAD_REQUEST));
+            }
+        }
+        if let Flow::Answer(outcome) = apply(plan, &step.action, ex, fx) {
+            return Flow::Answer(outcome);
+        }
+        if kind == BlockKind::First {
+            break;
+        }
+    }
+    Flow::Next
+}
+
+/// Whether a step, or one in its block, may keep a request from going on.
+fn refuses(action: &Action) -> bool {
+    match action {
+        Action::Auth(_) | Action::Limit(_) | Action::Answer(Terminal::Error(_), _) => true,
+        Action::Answer(Terminal::Respond { status, .. }, _) => status.is_some_and(Status::is_error),
+        Action::Block(block) => block.steps.iter().any(|step| refuses(&step.action)),
+        _ => false,
+    }
+}
+
+/// [`eval`] for a path with several readings: whether `cond` holds for `all` of them, or for
+/// any. A matcher with several tests of the path errs on the side of the answer that is safe.
+fn holds(plan: &Plan, cond: &Cond, all: bool, ex: &mut Exchange, fx: &mut Effects<'_>) -> bool {
+    let hits = |hit: &mut dyn FnMut(&[u8]) -> bool| match all {
+        true => ex.req.readings().all(hit).then_some(0),
+        false => ex.req.readings().position(hit),
+    };
+    match cond {
+        Cond::All(conds) => conds.iter().all(|c| holds(plan, c, all, ex, fx)),
+        Cond::Any(conds) => conds.iter().any(|c| holds(plan, c, all, ex, fx)),
+        Cond::None(conds) => !conds.iter().any(|c| holds(plan, c, !all, ex, fx)),
+        Cond::Test(Test::Path(patterns)) => hits(&mut |path| patterns.matches(path)).is_some(),
+        Cond::Test(Test::PathRegex { regex, captures }) => {
+            let hit = hits(&mut |path| is_match(plan, fx, *regex, path));
+            let Some(path) = hit.and_then(|n| ex.req.readings().nth(n)) else {
+                return false;
+            };
+            let hay = ex.arena.push(path);
+            !*captures || capture(plan, fx, *regex, ex, hay)
+        }
+        Cond::Test(t) => test(plan, t, ex, fx),
+    }
 }
 
 /// Evaluates a matcher. Short-circuits; the compiler orders an `All` cheapest first
@@ -1456,5 +1529,168 @@ mod tests {
         let (left, stops) = stopping(&routes, true);
         assert_eq!(stops, 4);
         assert!(left.starts_with("respond 200 ,/a/b,/a/b,,/a/b, "), "{left}");
+    }
+
+    /// What answers `GET <target>` on a site of `routes`, and whether an auth step was asked.
+    /// `None` when the path is refused.
+    fn answered(routes: &serde_json::Value, target: &[u8]) -> Option<(String, bool)> {
+        let plan = crate::runtime::testing::plan_from(
+            1,
+            &serde_json::json!({
+                "version": 1,
+                "listen": { "http": ["0.0.0.0:80"], "https": [] },
+                "sites": [{ "name": "t", "hosts": ["*"], "routes": routes }],
+            }),
+        );
+        let mut regex = RegexCaches::for_plan(&plan);
+        let mut catalog = Catalog::default();
+        let mut fx = effects(&mut regex, &mut catalog);
+        let mut ex = Exchange::new(conn(Scheme::Http), plan.var_count);
+        ex.req
+            .set_line(b"GET", target, crate::msg::Version::Http11)
+            .ok()?;
+        ex.req.judge_path().ok()?;
+        let site = &plan.sites[0];
+        let mut asked = false;
+        let mut outcome = run(&plan, site, &mut ex, &mut fx);
+        while let Outcome::Auth(step) = outcome {
+            asked = true;
+            outcome = resume(&plan, site, &mut ex, &mut fx, &step.at);
+        }
+        match outcome {
+            Outcome::Error(status) if status.code() == 400 => None,
+            outcome => Some((describe(&plan, &outcome, &ex), asked)),
+        }
+    }
+
+    /// Ways to guard `/admin`, and ways to leave only `/public` open.
+    fn guards() -> [Vec<serde_json::Value>; 2] {
+        use serde_json::json;
+        let admin = json!({ "path": ["/admin", "/admin/*"] });
+        let public = json!({ "path": ["/public", "/public/*"] });
+        let auth = wait()["forwardAuth"].clone();
+        let (page, open) = (
+            json!({ "respond": {} }),
+            json!({ "when": public, "respond": {} }),
+        );
+        let guarded = vec![
+            json!([{ "when": admin, "forwardAuth": auth }, page]),
+            json!([{ "when": { "pathRegex": "(?i)^/admin(/|$)" }, "forwardAuth": auth }, page]),
+            json!([{ "when": admin, "routes": [wait(), page] }, page]),
+            json!([{ "when": { "none": [admin] }, "respond": {} }, wait(), page]),
+            json!([{ "firstOf": [{ "when": admin, "forwardAuth": auth }, page] }]),
+            json!([{ "firstOf": [{ "when": admin, "routes": [wait()] }, page] }, page]),
+            json!([{ "when": { "none": [{ "none": [admin] }] }, "forwardAuth": auth }, page]),
+        ];
+        let closed = vec![
+            json!([open, wait(), page]),
+            json!([{ "when": { "pathRegex": "(?i)^/public(/|$)" }, "respond": {} }, wait(), page]),
+            json!([{ "when": { "none": [public] }, "forwardAuth": auth }, page]),
+            json!([{ "firstOf": [open, { "routes": [wait(), page] }] }]),
+            json!([{ "when": public, "routes": [page] }, wait(), page]),
+        ];
+        [guarded, closed]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(20_000))]
+
+        /// By no reading does a request pass a guard on `/admin`, or go unchecked past
+        /// `/public`.
+        #[test]
+        fn no_reading_of_a_path_goes_around_an_auth_step(
+            name in proptest::sample::select(vec!["/admin", "/public", "/%2561dmin", ""]),
+            rest in crate::msg::tests::odd_path(),
+            way in 0usize..30,
+        ) {
+            let target = [name.as_bytes(), &rest[usize::from(rest.len() > 1 && way % 2 == 1)..]].concat();
+            let mut head = crate::msg::RequestHead::new();
+            if head.set_line(b"GET", &target, crate::msg::Version::Http11).is_err()
+                || head.judge_path().is_err()
+            {
+                return Ok(());
+            }
+            let under = |name: &str| {
+                head.readings().map(|path| {
+                    let path = String::from_utf8_lossy(path).to_ascii_lowercase();
+                    path.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+                }).collect::<Vec<_>>()
+            };
+            let [guarded, closed] = guards();
+            let shown = String::from_utf8_lossy(&target).into_owned();
+            if let Some((_, false)) = answered(&guarded[way % guarded.len()], &target) {
+                prop_assert!(!under("/admin").contains(&true), "{} at {}", shown, way);
+            }
+            if let Some((_, false)) = answered(&closed[way % closed.len()], &target) {
+                prop_assert!(!under("/public").contains(&false), "{} at {}", shown, way);
+            }
+        }
+    }
+
+    #[test]
+    fn steps_take_the_reading_that_lets_nobody_through() {
+        use serde_json::json;
+        let asked = |routes: serde_json::Value, target: &str| {
+            answered(&routes, target.as_bytes()).map(|(answer, asked)| {
+                (
+                    answer.split(' ').take(2).collect::<Vec<_>>().join(" "),
+                    asked,
+                )
+            })
+        };
+        let some = |answer: &str, asked| Some((answer.to_owned(), asked));
+        let page = json!({ "respond": {} });
+        let refused = json!([{ "when": { "path": "/admin/*" }, "error": 403 }, wait(), page]);
+        for target in [
+            "/admin/x",
+            "/admin%2Fx",
+            "/admin/x;y",
+            "/a%3B/../x",
+            "/;/admin/x",
+        ] {
+            let want = match target {
+                "/a%3B/../x" => None,
+                _ => some("error 403", false),
+            };
+            assert_eq!(asked(refused.clone(), target), want, "{target}");
+        }
+        let respond = json!([
+            { "when": { "path": "/admin/*" }, "respond": { "status": 403 } },
+            { "when": { "path": "/public/*" }, "respond": { "status": 202 } },
+            wait(),
+            page,
+        ]);
+        assert_eq!(
+            asked(respond.clone(), "/admin%2Fx"),
+            some("respond 403", false)
+        );
+        assert_eq!(
+            asked(respond.clone(), "/public/a%2Fb%3Fc;d"),
+            some("respond 202", false)
+        );
+        assert_eq!(asked(respond, "/public%2Fb"), some("respond 200", true));
+        // A block that only some readings enter, with a step in it that refuses.
+        let block = json!([{ "when": { "path": "/admin/*" }, "routes": [wait(), page] }, page]);
+        assert_eq!(asked(block.clone(), "/admin%2Fx"), None);
+        assert_eq!(
+            asked(block.clone(), "/admin/a%2Fx"),
+            some("respond 200", true)
+        );
+        assert_eq!(asked(block, "/other%2Fx"), some("respond 200", false));
+        // A `firstOf` that only some readings leave at a step that refuses.
+        let first = json!([{ "firstOf": [
+            { "when": { "path": "/admin/*" }, "forwardAuth": wait()["forwardAuth"] },
+            { "error": 403 },
+        ] }, page]);
+        assert_eq!(asked(first.clone(), "/admin%2Fx"), None);
+        assert_eq!(asked(first, "/other%2Fx"), some("error 403", false));
+        // Captures are those of a reading that matched.
+        let captured = json!([
+            { "when": { "pathRegex": "^/a/(.*)$" }, "set": { "x": "{re.1}" } },
+            { "when": { "path": "/none" }, "forwardAuth": wait()["forwardAuth"] },
+            { "respond": { "body": "{vars.x}" } },
+        ]);
+        let body = answered(&captured, b"/a/b%2Fc").unwrap().0;
+        assert!(body.ends_with("b/c"), "{body}");
     }
 }

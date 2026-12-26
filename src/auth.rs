@@ -104,7 +104,7 @@ pub(crate) fn prepare(
             return Err(BadPath);
         }
         let Exchange { req, arena, .. } = &mut *ex;
-        let uri = arena.build(|out| req.write_clean_target(out));
+        let uri = arena.build(|out| req.write_judged_target(out));
         let host = arena.build(|out| req.write_authority(out));
         ex.auth = Some(Box::new(Auth {
             uri,
