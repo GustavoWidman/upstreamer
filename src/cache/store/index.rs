@@ -209,11 +209,13 @@ impl<M> Index<M> {
         let of_key = self.fills.iter().filter(|f| f.uri == uri && f.key == *key);
         let joinable = of_key
             .clone()
-            .filter(|f| now - f.started < JOINABLE)
+            .filter(|f| now - f.started < JOINABLE || f.whole().is_some())
             .filter(|f| shares.is_some_and(|shares| f.may_answer(shares)))
             .max_by_key(|f| f.version);
         if let Some(fill) = joinable {
-            return if self.marked(uri, key) {
+            // Another copy of what waits for the disk would only wait behind it.
+            let late = fill.whole().is_some_and(|until| now >= until);
+            return if late || self.marked(uri, key) {
                 Joined::Alone
             } else {
                 Joined::Follow(fill.state.clone())
@@ -299,8 +301,16 @@ impl<M> Fill<M> {
     fn may_answer(&self, matches: &impl Fn(&[u8], &M) -> bool) -> bool {
         match &*self.state.borrow() {
             State::Waiting => true,
-            State::Head(head) => matches(&head.bytes, &head.meta),
+            State::Head(head) | State::Whole(head, _) => matches(&head.bytes, &head.meta),
             State::Ended(_) => false,
+        }
+    }
+
+    /// Until when others wait for a response that is complete.
+    fn whole(&self) -> Option<Instant> {
+        match &*self.state.borrow() {
+            State::Whole(_, until) => Some(*until),
+            _ => None,
         }
     }
 }

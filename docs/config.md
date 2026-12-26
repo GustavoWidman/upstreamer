@@ -691,7 +691,8 @@ small responses more `memory`. The system keeps files in the memory that nothing
 is asked for often is not read from the disk each time.
 
 A body over 16 MiB (or an 8th of `size`) whose length the origin does not give is not stored. Nor is
-what arrives faster than the disk takes it, which `upstreamer_cache_no_room_total` counts.
+what arrives faster than the disk takes it, which `upstreamer_cache_no_room_total` counts. Requests
+that wait for a response which the disk is slow to take ask the origin after a tenth of a second.
 
 **One process at a time has the directory.** Another upstreamer with the same `path` is a proxy
 without a cache until the first one ends, and so is any while it opens its cache at the start, which

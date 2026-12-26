@@ -12,12 +12,17 @@ use super::{Meta, Object, Phase, Store};
 use smallvec::smallvec;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 /// The pieces a body is held in until it is published: small enough to come from the allocator's
 /// free lists instead of from the system.
 const CHUNK: usize = 64 * 1024;
+
+/// How long others wait for a response that the origin has given and the disk has not taken yet. A
+/// disk may take seconds, and the origin has just shown that it answers.
+const MOMENT: Duration = Duration::from_millis(100);
 
 /// What a request does about a key that missed.
 pub(crate) enum Role<M: Meta> {
@@ -49,6 +54,8 @@ pub(crate) enum Ended {
 pub(super) enum State<M> {
     Waiting,
     Head(Arc<Head<M>>),
+    /// The body is complete, and waits to be written. Nobody waits for that after the time given.
+    Whole(Arc<Head<M>>, Instant),
     Ended(Ended),
 }
 
@@ -67,29 +74,28 @@ impl<M: Copy> Follow<M> {
     /// followed. A request that must see the head before it may share the response goes alone
     /// if not.
     pub fn head_known(&self) -> bool {
-        matches!(*self.state.borrow(), State::Head(_))
+        matches!(*self.state.borrow(), State::Head(_) | State::Whole(..))
     }
 
     /// Waits for the end of the fill, or for a head that `shares` refuses, until `deadline`.
     /// `shares` as in [`Store::fill`].
     pub async fn wait(mut self, deadline: Instant, shares: impl Fn(&[u8], &M) -> bool) -> Ended {
-        let ended = async {
-            loop {
-                let head = match &*self.state.borrow_and_update() {
-                    State::Waiting => None,
-                    State::Head(head) => Some(head.clone()),
-                    State::Ended(ended) => return *ended,
-                };
-                if head.is_some_and(|head| !shares(&head.bytes, &head.meta)) {
-                    return Ended::Again;
-                }
-                if self.state.changed().await.is_err() {
-                    return Ended::Again;
-                }
+        loop {
+            let (head, until) = match &*self.state.borrow_and_update() {
+                State::Waiting => (None, deadline),
+                State::Head(head) => (Some(head.clone()), deadline),
+                State::Whole(head, until) => (Some(head.clone()), deadline.min(*until)),
+                State::Ended(ended) => return *ended,
+            };
+            if head.is_some_and(|head| !shares(&head.bytes, &head.meta)) {
+                return Ended::Again;
             }
-        };
-        let ended = tokio::time::timeout_at(deadline, ended).await;
-        ended.unwrap_or(Ended::Alone)
+            match tokio::time::timeout_at(until, self.state.changed()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => return Ended::Again,
+                Err(_) => return Ended::Alone,
+            }
+        }
     }
 }
 
@@ -284,7 +290,8 @@ impl<M: Meta> FillGuard<M> {
     /// leader's own, and names what the response replaces. False: the response is not stored,
     /// because the URI was invalidated or a later response stored meanwhile, the body is not as
     /// long as announced, or no memory is ready. A store on disk does all this later, and says
-    /// only whether it will: until it has, the fill goes on for those that follow it.
+    /// only whether it will: until it has, others follow the fill for a [`MOMENT`] more, and then
+    /// ask for themselves.
     pub fn publish(mut self, matches: impl Fn(&[u8], &M) -> bool + Send + 'static) -> bool {
         let Some(head) = self.head.clone() else {
             return false;
@@ -294,6 +301,8 @@ impl<M: Meta> FillGuard<M> {
         }
         let store = self.store.clone();
         if let Some(disk) = &store.disk {
+            let until = Instant::now() + MOMENT;
+            self.state.send_replace(State::Whole(head, until));
             disk.ask(Job::Publish(self, Box::new(matches)));
             return true;
         }

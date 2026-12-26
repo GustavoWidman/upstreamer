@@ -469,6 +469,55 @@ fn a_copy_is_given_back_when_it_is_written() {
     assert_eq!(role(&store, 1), "again");
 }
 
+/// Keeps the disk thread busy until what this returns drops.
+fn hold(store: &Arc<Store<u32>>) -> mpsc::Sender<()> {
+    let (go, wait) = mpsc::channel();
+    let disk = store.disk.as_ref().unwrap();
+    disk.ask(Job::Do(Box::new(move |_, _| _ = wait.recv())));
+    go
+}
+
+/// The origin has answered: to ask it again takes less time than a slow disk may.
+#[test]
+fn a_response_that_waits_for_the_disk_holds_others_up_for_a_moment_only() {
+    let store = store();
+    let local = Local::new(store.clone());
+    assert!(finish(lead(&store, 2), b"head", b"stale"));
+    let stale = get(&local, 2).unwrap();
+    runtime(true).block_on(async {
+        for (uri, old) in [(1, None), (2, Some(&*stale))] {
+            let ask = || store.fill(uri, b"key", 0, old, every, every);
+            let Role::Lead(mut guard) = ask() else {
+                panic!("nobody else asks");
+            };
+            assert!(guard.head(b"head", 7, Some(4)) && guard.push(b"body"));
+            let early = follow_over(&store, uri, old);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let go = hold(&store);
+            assert!(guard.publish(every));
+            let start = Instant::now();
+            let deadline = start + Duration::from_secs(5);
+            let late = follow_over(&store, uri, old);
+            for follow in [early, late] {
+                assert_eq!(follow.wait(deadline, every).await, Ended::Alone);
+                assert!(start.elapsed() < Duration::from_millis(200));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(name(&ask()), "alone");
+            drop(go);
+            flush(&store);
+            assert_eq!(name(&ask()), "again");
+        }
+    });
+}
+
+fn follow_over(store: &Arc<Store<u32>>, uri: u64, old: Option<&Object<u32>>) -> Follow<u32> {
+    match store.fill(uri, b"key", 0, old, every, every) {
+        Role::Follow(follow) => follow,
+        other => panic!("no follower but {}", name(&other)),
+    }
+}
+
 #[test]
 fn a_store_that_is_shut_down_leaves_no_segment_and_lets_the_next_in() {
     let first = store();
