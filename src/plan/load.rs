@@ -424,6 +424,8 @@ mod tests {
             step(r#"{"proxy":{"to":"http://a:1","timeouts":{"zz":1}}}"#),
             step(r#"{"proxy":{"to":{"kubernetes":{"namespace":"n","port":1,"zz":1}}}}"#),
             step(r#"{"proxy":{"to":[{"url":"u","weight":1,"zz":1}]}}"#),
+            step(r#"{"forwardAuth":{"to":"u","zz":1}}"#),
+            step(r#"{"forwardAuth":{"to":"u","denied":"zz"}}"#),
             step(r#"{"limit":{"rate":"1/s","zz":1}}"#),
             step(r#"{"files":{"root":"/","zz":1}}"#),
             step(r#"{"respond":{"zz":1}}"#),

@@ -100,7 +100,7 @@ socket.
 
 | Requirement | Level | Status | Evidence |
 |---|---|---|---|
-| RFC 9110 §10.1.1: on a 100-continue expectation, an origin server MUST "send an immediate response with a final status code ... or send an immediate 100 (Continue) response"; a proxy MUST answer or begin forwarding | MUST | covered | As the origin server it is to the client, upstreamer answers 100 when the route reads the body (after the origin is reached), or a final status for a route that does not. The expectation is its own and is not forwarded. `e2e_proxy::expect_100_continue_is_answered_before_the_body_is_read` |
+| RFC 9110 §10.1.1: on a 100-continue expectation, an origin server MUST "send an immediate response with a final status code ... or send an immediate 100 (Continue) response"; a proxy MUST answer or begin forwarding | MUST | covered | As the origin server it is to the client, upstreamer answers 100 when the route reads the body (after the origin is reached), or a final status for a route that does not. The expectation is its own and is not forwarded. Behind a `forwardAuth` step the 100 waits for the check, and a refused request gets none: `e2e_forward_auth::a_body_waits_for_the_pass`. `e2e_proxy::expect_100_continue_is_answered_before_the_body_is_read` |
 
 ## Informational responses
 
