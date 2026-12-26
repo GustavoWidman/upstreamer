@@ -340,6 +340,33 @@ fn a_file_made_for_a_larger_store_makes_way() {
     }
 }
 
+/// A core that has not looked at its pages yet keeps an evicted file open. To evict another for each
+/// would empty the store.
+#[test]
+fn few_files_are_evicted_while_none_is_let_go_of() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = OnDisk {
+        dir: dir.path().to_owned(),
+        size: 64 * MIB,
+        files: 16,
+        memory: 8 * MIB,
+        token: None,
+    };
+    let store = open(at, SEGMENT);
+    opened(&store);
+    put_all(&store, 0..12, 3 * SEGMENT);
+    let local = Local::new(store.clone());
+    for uri in 0..12 {
+        get(&local, uri).unwrap();
+    }
+    let gone = on_thread(&store, |thread, store| {
+        while thread.evict(store) {}
+        thread.files().gone().1
+    });
+    assert_eq!((gone, store.stats().objects), (4, 8));
+    store.shutdown();
+}
+
 /// Bodies that arrive slowly hold files that nobody can evict.
 #[test]
 fn unfinished_bodies_take_few_of_the_files() {
@@ -646,7 +673,8 @@ fn a_response_that_waits_for_the_disk_holds_others_up_for_a_moment_only() {
             };
             assert!(guard.head(b"head", 7, Some(4)) && guard.push(b"body"));
             let early = follow_over(&store, uri, old);
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            // Nobody would join a fill of that age whose body is still to come.
+            tokio::time::sleep(Duration::from_secs(6)).await;
             let go = hold(&store);
             assert!(guard.publish(every));
             let start = Instant::now();
