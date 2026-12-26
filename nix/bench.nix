@@ -72,6 +72,21 @@
         };
       });
 
+      # caddy's cache is a plugin: the cache scenarios run this build, every other the plain one.
+      # The storage module's version is the one of the core module cache-handler asks for.
+      cacheHandler = "0.16.0";
+      caddy-cache =
+        pkgs.caddy.withPlugins {
+          plugins = [
+            "github.com/caddyserver/cache-handler@v${cacheHandler}"
+            "github.com/darkweak/storages/otter/caddy@v0.0.15"
+          ];
+          hash = "sha256-g/qZuW0YCzw7FFpjkNA48gKby0aRTPH4pi52HgUYQrI=";
+        }
+        // {
+          version = "${pkgs.caddy.version} with cache-handler ${cacheHandler}";
+        };
+
       servers = {
         nginx = pkgs.nginxMainline;
         haproxy = pkgs.haproxy;
@@ -83,6 +98,7 @@
         inherit sozu;
         ferron = pkgs.ferron;
         lighttpd = pkgs.lighttpd;
+        inherit caddy-cache;
       };
 
       tools = servers // {
@@ -238,7 +254,8 @@
           pkgs.perf
           pkgs.inferno
         ]
-        ++ builtins.attrValues servers;
+        # Two caddy builds would both put a `caddy` on the path.
+        ++ builtins.attrValues (removeAttrs servers [ "caddy-cache" ]);
         BENCH_TOOLS = manifest;
       };
     };

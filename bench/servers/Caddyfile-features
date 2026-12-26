@@ -16,6 +16,7 @@
 }
 
 (proxy) {
+{{handlers_extra}}
 	reverse_proxy {{upstreams}} {
 {{proxy_extra}}
 		transport http {
