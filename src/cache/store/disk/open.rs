@@ -114,6 +114,11 @@ impl<M: Meta> Thread<M> {
         for &(id, len) in &saved.segments[old..] {
             // One that is not there or not whole costs the objects in it.
             let file = SegmentFile::open(&self.files, id, len);
+            if let Err(e) = &file
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                self.files.report(&file::name_of(id), e);
+            }
             let segment = file.ok().map(|file| Segment::of_file(file, None));
             self.sealed.extend(segment.clone().map(|segment| Sealed {
                 segment,
