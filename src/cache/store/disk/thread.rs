@@ -96,7 +96,9 @@ impl Writer {
         self.file().write_all(bytes, self.written)?;
         self.written += bytes.len();
         while self.written - self.started >= WRITE_BACK {
-            self.file().write_back(self.started, WRITE_BACK)?;
+            let begun = self.file().write_back(self.started, WRITE_BACK);
+            // Of a full disk too: this is about bytes that it had taken, and may not have any more.
+            begun.inspect_err(|e| self.segment.fail(e))?;
             self.started += WRITE_BACK;
         }
         Ok(())
@@ -413,8 +415,8 @@ impl<M: Meta> Thread<M> {
         body
     }
 
-    /// Something could not be written. A file system without room says nothing about what is
-    /// there already.
+    /// Something could not be added to `segment`. A file system without room says nothing about
+    /// what is there already.
     pub fn blame(&mut self, segment: &Segment, error: &io::Error) {
         match super::super::file::is_full(error) {
             true => self.cap(self.files.held()),
