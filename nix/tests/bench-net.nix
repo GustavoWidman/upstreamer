@@ -56,6 +56,13 @@ in
             f"bash -c {shlex.quote(cmd)}"
         )
 
+    def read(path):
+        """What is in a file of the machine, or in every file a pattern names. It comes through the
+        directory shared with the machine: the console that carries the output of commands has
+        damaged long ones, and the driver does not notice."""
+        machine.succeed(f"cat {path} > /tmp/shared/read")
+        return (machine.shared_dir / "read").read_text()
+
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("user@1000.service")
 
@@ -81,7 +88,7 @@ in
             "--scenarios ${scenarios} --reps 1 --warmup 1 --duration 3 --quiet-wait 0 "
             "--retries 0 --label net"
         )))
-        lines = machine.succeed("cat /home/bench/results/sessions/*/results.jsonl").splitlines()
+        lines = read("/home/bench/results/sessions/*/results.jsonl").splitlines()
         records = [r for r in map(json.loads, lines) if r["label"] == "net"]
         print(json.dumps([{k: r.get(k) for k in ("scenario", "status", "flags", "network")} for r in records], indent=2))
         assert sorted(r["scenario"] for r in records) == sorted("${scenarios}".split(",")), "a scenario has no record"
