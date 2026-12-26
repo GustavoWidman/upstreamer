@@ -109,20 +109,21 @@ pub(crate) fn prepare(
 }
 
 /// Runs the route on from `step`, through it and every later auth step the request meets, to
-/// what answers it: [`Outcome::Answered`] when a step did, with the answer in `resp`.
+/// what answers it: [`Outcome::Answered`] when a step did, with the answer in `resp`. The body
+/// comes back for whatever does.
 ///
 /// Boxed by its caller, so no other request's future has the room for it.
-pub(crate) async fn run<'p>(
+pub(crate) async fn run<'p, 'b>(
     core: &Core,
     snap: &'p CoreSnapshot,
     site: &'p SitePlan,
     mut step: &'p AuthPlan,
     ex: &mut Exchange,
-    body: &mut RequestBody<'_>,
+    mut body: RequestBody<'b>,
     resp: &mut Response,
-) -> Outcome<'p> {
+) -> (Outcome<'p>, RequestBody<'b>) {
     loop {
-        let (result, ended) = match check(core, snap, step, ex, body, resp).await {
+        let (result, ended) = match check(core, snap, step, ex, &mut body, resp).await {
             Ok(()) => (AuthResult::Passed, None),
             Err(Refusal::Answered) => (AuthResult::Denied, Some(Outcome::Answered)),
             Err(Refusal::Denied(status)) => (AuthResult::Denied, Some(Outcome::Error(status))),
@@ -145,12 +146,12 @@ pub(crate) async fn run<'p>(
             if let Some(identity) = &snap.plan.identity {
                 identity.revoke(&mut ex.req.fields);
             }
-            return outcome;
+            return (outcome, body);
         }
         let next = |fx: &mut Effects<'_>| route::resume(&snap.plan, site, ex, fx, &step.at);
         match pipeline::routed(core, snap, next) {
             Outcome::Auth(later) => step = later,
-            outcome => return outcome,
+            outcome => return (outcome, body),
         }
     }
 }
