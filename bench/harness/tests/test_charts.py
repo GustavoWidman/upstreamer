@@ -32,6 +32,16 @@ class Charts(unittest.TestCase):
         self.assertIn("http/3", texts)
         self.assertNotIn("caddy", texts)
 
+    def test_the_cache_figure_has_room_for_the_longest_name(self):
+        medians = {"upstreamer": 8e5, "upstreamer-disk": 8e5, "nginx": 4e5}
+        (panel,) = charts.micro_panels({"groups": [group("cache-h3", medians), group("h3", medians)]}, "lan", "fleet", charts.CACHE)
+        self.assertEqual(panel[0], "1 KiB, http/3")
+        self.assertGreater(charts.label_width([panel]), charts.LABEL)
+        svg = charts.figure([panel], "light")
+        self.assertEqual(svg.count(charts.THEMES["light"]["accent"]), 2)
+        self.assertEqual(charts.label_width([("", "", [("trafficserver", 1.0, "1")])]), 86)
+        self.assertEqual(charts.label_width([("", "", [("lighttpd", 1.0, "1")])]), charts.LABEL)
+
     def test_capacities_show_the_ladders_bounds(self):
         recs = climb("upstreamer", 0, 6, "u") + climb("nginx", 0, 3, "n") + climb("sozu", 0, 0, "s") + climb("direct", 0, 6, "d")
         (panel,) = charts.mix_panels({"mix": summarize_mix(recs)}, "fleet")

@@ -1,8 +1,8 @@
 """SVG charts of a run's results (`bench report --charts DIR`).
 
-Two figures of small multiples: the micro-scenarios, a panel each, and the mix cells' capacities,
-a panel per path and protocol. A panel has a bar per server, upstreamer's in the accent color and
-every other server's in gray. Bars start at zero and each panel has a scale of its own. Every
+Three figures of small multiples: the micro-scenarios and the cache scenarios, a panel each, and
+the mix cells' capacities, a panel per path and protocol. A panel has a bar per server, upstreamer's
+in the accent color, with its cache in memory or on disk, and every other server's in gray. Bars start at zero and each panel has a scale of its own. Every
 server with a result is drawn, whoever wins. GitHub shows an image without its page's styles, so
 each figure is written twice, for a light and a dark page.
 """
@@ -11,7 +11,8 @@ from html import escape
 from pathlib import Path
 
 from .report import rate_label
-from .upstreamer import CONTROLS
+from .scenarios import CACHE_OBJECTS
+from .upstreamer import CONTROLS, OURS
 
 SCENARIOS = (
     ("h1-tls", "http/1.1 over tls"),
@@ -24,12 +25,21 @@ SCENARIOS = (
     ("large-response-h3", "1 MiB responses, http/3"),
     ("idle-tls", "10,000 idle tls connections"),
 )
+CACHE = (
+    ("cache-h1-tls", "1 KiB, http/1.1 over tls"),
+    ("cache-h2-tls", "1 KiB, http/2"),
+    ("cache-h3", "1 KiB, http/3"),
+    ("cache-h1-many", f"1 KiB, one of {CACHE_OBJECTS:,}, http/1.1"),
+    ("cache-64k", "64 KiB, http/1.1 over tls"),
+    ("cache-1m", "1 MiB, http/1.1 over tls"),
+)
 PATHS = (("lan", "same network"), ("inet", "40 ms away"))
 PROTOCOLS = (("h1", "http/1.1"), ("h2", "http/2"), ("h3", "http/3"))
 COLUMNS = 3
 WIDTH = 900
 GUTTER = 28
-LABEL = 66  # right edge of the server names
+LABEL = 66  # right edge of the server names, further right in a figure with a longer one
+LETTER = 6.6  # the width of a letter of a bold name, about
 VALUE = 58  # room for the value beside the longest bar
 ROW = 18
 BAR = 12
@@ -74,7 +84,7 @@ def bars(group: dict) -> list[tuple[str, float, str]]:
     return sorted(out, key=lambda b: b[1], reverse=not memory)
 
 
-def micro_panels(summary: dict, path: str, profile: str) -> list[Panel]:
+def micro_panels(summary: dict, path: str, profile: str, scenarios=SCENARIOS) -> list[Panel]:
     groups = {
         g["scenario"]: bars(g)
         for g in summary.get("groups", [])
@@ -82,7 +92,7 @@ def micro_panels(summary: dict, path: str, profile: str) -> list[Panel]:
     }
     return [
         (title, "memory, less is better" if s == "idle-tls" else "requests per second", groups[s])
-        for s, title in SCENARIOS
+        for s, title in scenarios
         if groups.get(s)
     ]
 
@@ -113,24 +123,28 @@ def mix_panels(summary: dict, profile: str) -> list[Panel]:
     ]
 
 
-def draw(panel: Panel, x: float, y: float, width: float, c: dict) -> list[str]:
+def label_width(panels: list[Panel]) -> int:
+    return max(LABEL, *(round(LETTER * len(server)) for _, _, rows in panels for server, _, _ in rows))
+
+
+def draw(panel: Panel, x: float, y: float, width: float, c: dict, names: int = LABEL) -> list[str]:
     title, unit, rows = panel
     top = max(v for _, v, _ in rows) or 1.0
-    x0 = x + LABEL + 8
-    span = width - LABEL - 8 - VALUE
+    x0 = x + names + 8
+    span = width - names - 8 - VALUE
     out = [
         f'<text x="{x:g}" y="{y + 14:g}" font-size="14" font-weight="600" fill="{c["text"]}">{escape(title)}</text>',
         f'<text x="{x:g}" y="{y + 31:g}" font-size="11" fill="{c["muted"]}">{unit}</text>',
         f'<path d="M{x0 - 0.5:g} {y + HEAD - 2:g}V{y + HEAD + ROW * len(rows) - 2:g}" stroke="{c["axis"]}"/>',
     ]
     for i, (server, v, label) in enumerate(rows):
-        own = server == "upstreamer"
+        own = server in OURS
         cy = y + HEAD + i * ROW + BAR / 2 + 1
         w = max(1.0, span * v / top)
         r = min(3.0, w)
         ink, weight = (c["text"], ' font-weight="600"') if own else (c["muted"], "")
         out += [
-            f'<text x="{x + LABEL:g}" y="{cy + 4:g}" font-size="11" text-anchor="end" fill="{ink}"{weight}>{escape(server)}</text>',
+            f'<text x="{x + names:g}" y="{cy + 4:g}" font-size="11" text-anchor="end" fill="{ink}"{weight}>{escape(server)}</text>',
             f'<path d="M{x0:g} {cy - BAR / 2:g}h{w - r:.1f}a{r:g} {r:g} 0 0 1 {r:g} {r:g}v{BAR - 2 * r:g}'
             f'a{r:g} {r:g} 0 0 1 -{r:g} {r:g}h-{w - r:.1f}z" fill="{c["accent"] if own else c["other"]}"/>',
             f'<text x="{x0 + w + 5:.1f}" y="{cy + 4:g}" font-size="11" fill="{ink}"{weight}>{escape(label)}</text>',
@@ -141,11 +155,12 @@ def draw(panel: Panel, x: float, y: float, width: float, c: dict) -> list[str]:
 def figure(panels: list[Panel], theme: str) -> str:
     c = THEMES[theme]
     width = (WIDTH - GUTTER * (COLUMNS - 1)) / COLUMNS
+    names = label_width(panels)
     body, y = [], 4.0
     for i in range(0, len(panels), COLUMNS):
         line = panels[i : i + COLUMNS]
         for k, p in enumerate(line):
-            body += draw(p, k * (width + GUTTER), y, width, c)
+            body += draw(p, k * (width + GUTTER), y, width, c, names)
         y += HEAD + ROW * max(len(rows) for _, _, rows in line) + FOOT
     height = y - FOOT + 4
     return "\n".join(
@@ -164,7 +179,12 @@ def write(summary: dict, directory: Path, path: str = "lan", profile: str = "fle
     """Writes the figures that have a result to draw."""
     directory.mkdir(parents=True, exist_ok=True)
     files = []
-    for name, panels in (("benchmarks", micro_panels(summary, path, profile)), ("page-load", mix_panels(summary, profile))):
+    figures = (
+        ("benchmarks", micro_panels(summary, path, profile)),
+        ("cache", micro_panels(summary, path, profile, CACHE)),
+        ("page-load", mix_panels(summary, profile)),
+    )
+    for name, panels in figures:
         for theme in THEMES if panels else ():
             f = directory / f"{name}-{theme}.svg"
             f.write_text(figure(panels, theme))

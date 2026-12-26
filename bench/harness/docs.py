@@ -125,7 +125,8 @@ def cache_section(summary: dict, profile: str = "fleet") -> list[str]:
     if memory or files:
         lines += ["## Answers from the cache", "",
                   "Every response is stored before the test begins and stays fresh past its end, so the origin gets "
-                  "no request. Requests per second.", ""]
+                  "no request. Requests per second.", "",
+                  *_figure("cache", "requests per second of each server that answers from its cache, in six tests")]
     if memory:
         lines += ["upstreamer's cache in memory, against every server with a cache of its own, wherever that keeps it:", "",
                   *_table(["test", "upstreamer", "best of the rest", "difference"], "lrrr", memory)]
