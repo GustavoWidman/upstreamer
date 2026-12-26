@@ -1,0 +1,359 @@
+//! Fills: requests to the origin whose responses are kept, one at a time for a key, so that
+//! other requests for it wait for the response instead of asking for their own.
+//!
+//! The leader holds a [`FillGuard`], gives it a copy of the response as it passes and publishes
+//! at its end. A follower holds a [`Follow`] and waits, on any core. The guard's end is the
+//! fill's end, whatever led to it: dropping it wakes every follower.
+
+use super::index::{Joined, MAX_VARIANTS, Slot};
+use super::segment::Extent;
+use super::{Object, Store};
+use smallvec::smallvec;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use tokio::sync::watch;
+use tokio::time::Instant;
+
+/// The pieces a body is held in until it is published: small enough to come from the allocator's
+/// free lists instead of from the system.
+const CHUNK: usize = 64 * 1024;
+
+/// What a request does about a key that missed.
+pub(crate) enum Role<M: Copy + Send + Sync + 'static> {
+    /// Ask the origin, and give the guard what it answers.
+    Lead(FillGuard<M>),
+    /// Someone has asked already.
+    Follow(Follow<M>),
+    /// Ask the origin and store nothing.
+    Alone,
+    /// Look up again: an object that answers was stored since the lookup.
+    Again,
+}
+
+/// How a follower's wait ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// Look up again, and ask for a role again if that misses.
+    Again,
+    /// Ask the origin and store nothing: the response cannot be stored, or not in time.
+    Alone,
+}
+
+pub(super) enum State<M> {
+    Waiting,
+    Head(Arc<Head<M>>),
+    Ended(Ended),
+}
+
+pub(super) struct Head<M> {
+    pub bytes: Box<[u8]>,
+    pub meta: M,
+}
+
+/// A fill to wait for.
+pub(crate) struct Follow<M> {
+    state: watch::Receiver<State<M>>,
+}
+
+impl<M: Copy> Follow<M> {
+    /// Whether the response's head is known. It answers the request then, or it would not be
+    /// followed. A request that must see the head before it may share the response goes alone
+    /// if not.
+    pub fn head_known(&self) -> bool {
+        matches!(*self.state.borrow(), State::Head(_))
+    }
+
+    /// Waits for the end of the fill, or for a head that `matches` refuses, until `deadline`.
+    pub async fn wait(mut self, deadline: Instant, matches: impl Fn(&[u8], &M) -> bool) -> Ended {
+        let ended = async {
+            loop {
+                let head = match &*self.state.borrow_and_update() {
+                    State::Waiting => None,
+                    State::Head(head) => Some(head.clone()),
+                    State::Ended(ended) => return *ended,
+                };
+                if head.is_some_and(|head| !matches(&head.bytes, &head.meta)) {
+                    return Ended::Again;
+                }
+                if self.state.changed().await.is_err() {
+                    return Ended::Again;
+                }
+            }
+        };
+        let ended = tokio::time::timeout_at(deadline, ended).await;
+        ended.unwrap_or(Ended::Alone)
+    }
+}
+
+/// The leader's end of a fill.
+pub(crate) struct FillGuard<M: Copy + Send + Sync + 'static> {
+    store: Arc<Store<M>>,
+    uri: u64,
+    key: Arc<[u8]>,
+    version: u64,
+    state: watch::Sender<State<M>>,
+    head: Option<Arc<Head<M>>>,
+    /// The body's length, where the head tells it.
+    length: Option<usize>,
+    chunks: Vec<Vec<u8>>,
+    copied: usize,
+    /// Bytes this fill counts for in `Store::copies`.
+    charged: usize,
+    /// Memory asked of the pool ahead of publishing.
+    asked: usize,
+    /// What followers are told at the end.
+    ended: Ended,
+}
+
+impl<M: Copy + Send + Sync + 'static> Store<M> {
+    /// The role of a request that found nothing it can be answered with. `stale` is the object
+    /// it did find, when that one cannot be served as it is. `matches` is asked about stored
+    /// objects and about the heads of fills in flight, under a lock, as in
+    /// [`super::Local::lookup`].
+    pub fn fill(
+        self: &Arc<Self>,
+        uri: u64,
+        key: &[u8],
+        stale: Option<&Object<M>>,
+        matches: impl Fn(&[u8], &M) -> bool,
+    ) -> Role<M> {
+        let key: Arc<[u8]> = key.into();
+        let room = self.copies.load(Relaxed) < self.largest();
+        let mut index = self.shard(uri).lock();
+        if let Some(latest) = index.latest(uri, &key, &matches)
+            && stale.is_none_or(|stale| stale.slot.version != latest.version)
+        {
+            return Role::Again;
+        }
+        let joined = index.join(uri, &key, &matches, room);
+        drop(index);
+        match joined {
+            Joined::Follow(state) => Role::Follow(Follow { state }),
+            Joined::Alone => Role::Alone,
+            Joined::Lead(version, state) => {
+                self.segments.pool.open();
+                Role::Lead(FillGuard {
+                    store: self.clone(),
+                    uri,
+                    key,
+                    version,
+                    state,
+                    head: None,
+                    length: None,
+                    chunks: Vec::new(),
+                    copied: 0,
+                    charged: 0,
+                    asked: 0,
+                    ended: Ended::Again,
+                })
+            }
+        }
+    }
+}
+
+impl<M: Copy + Send + Sync + 'static> FillGuard<M> {
+    /// The response's head, and the length of its body where it is known. False: there is no
+    /// room for a copy, so drop the guard.
+    pub fn head(&mut self, bytes: &[u8], meta: M, length: Option<usize>) -> bool {
+        let known = self.key.len() + bytes.len() + length.unwrap_or(0);
+        if !self.charge(known) {
+            return false;
+        }
+        self.ask(known);
+        let head = Arc::new(Head {
+            bytes: bytes.into(),
+            meta,
+        });
+        self.head = Some(head.clone());
+        self.length = length;
+        self.state.send_replace(State::Head(head));
+        true
+    }
+
+    /// Copies the next piece of the body. False: there is no room for it, so drop the guard.
+    pub fn push(&mut self, mut piece: &[u8]) -> bool {
+        while !piece.is_empty() {
+            let full = |chunk: &Vec<u8>| chunk.len() == chunk.capacity();
+            if self.chunks.last().is_none_or(full) {
+                let left = self.length.map(|length| length.saturating_sub(self.copied));
+                let size = match left {
+                    Some(left) if left > 0 => left.min(CHUNK),
+                    // Doubles the copy, so a short body takes no whole chunk.
+                    _ => self.copied.max(piece.len()).clamp(1024, CHUNK),
+                };
+                let chunk = Vec::with_capacity(size);
+                if left.is_none_or(|left| left == 0) {
+                    if !self.charge(chunk.capacity()) {
+                        return false;
+                    }
+                    // As long again as what there is, by the time the end comes.
+                    if self.charged > self.asked {
+                        self.ask(2 * self.charged);
+                    }
+                }
+                self.chunks.push(chunk);
+            }
+            let Some(chunk) = self.chunks.last_mut() else {
+                return false;
+            };
+            let (now, rest) = piece.split_at(piece.len().min(chunk.capacity() - chunk.len()));
+            chunk.extend_from_slice(now);
+            self.copied += now.len();
+            piece = rest;
+        }
+        true
+    }
+
+    /// Stores the response: the head given before and the pieces of the body. `matches` is the
+    /// leader's own, and names what the response replaces. False: the response is not stored,
+    /// because the URI was invalidated or a later response stored meanwhile, the body is not as
+    /// long as announced, or no memory is ready.
+    pub fn publish(mut self, matches: impl Fn(&[u8], &M) -> bool) -> bool {
+        let Some(head) = self.head.clone() else {
+            return false;
+        };
+        if self.length.is_some_and(|length| length != self.copied) {
+            return false;
+        }
+        let record = self.key.len() + head.bytes.len();
+        let parts = [&*self.key, &*head.bytes];
+        let parts = parts.into_iter().chain(self.chunks.iter().map(|c| &**c));
+        let Some(object) = self.store.write(self.uri, record + self.copied, parts) else {
+            self.no_room();
+            return false;
+        };
+        let (record, body) = object.split_at(record);
+        let slot = Slot {
+            version: self.version,
+            record,
+            key_len: self.key.len() as u32,
+            body,
+            meta: head.meta,
+            used: false,
+        };
+
+        let shard = self.store.shard(self.uri);
+        let mut replaced = Vec::new();
+        let mut index = shard.lock();
+        if slot.body.segment.is_retired()
+            || !index.settle(self.uri, &self.key, self.version, &matches)
+        {
+            return false;
+        }
+        let slots = index.slots.entry(self.uri).or_insert_with(|| smallvec![]);
+        let old = |s: &Slot<M>| s.answers(&self.key, &matches);
+        while let Some(at) = slots.iter().position(old) {
+            replaced.push(slots.remove(at));
+        }
+        if slots.len() == MAX_VARIANTS {
+            replaced.push(slots.remove(0));
+            self.store.evictions.fetch_add(1, Relaxed);
+        }
+        slots.push(slot);
+        shard.bump();
+        drop(index);
+        self.store.objects.fetch_add(1, Relaxed);
+        self.store.forget(replaced);
+        true
+    }
+
+    /// Stores a new head and metadata for `stale` over the body it has. `matches` as in
+    /// [`FillGuard::publish`]. False: `stale` is not stored any more, or for the reasons there.
+    pub fn freshen(
+        mut self,
+        stale: &Object<M>,
+        head: &[u8],
+        meta: M,
+        matches: impl Fn(&[u8], &M) -> bool,
+    ) -> bool {
+        let len = self.key.len() + head.len();
+        let parts = [&*self.key, head].into_iter();
+        let Some(mut record) = self.store.write(self.uri, len, parts) else {
+            self.no_room();
+            return false;
+        };
+        let shard = self.store.shard(self.uri);
+        let mut index = shard.lock();
+        if record.segment.is_retired() || !index.settle(self.uri, &self.key, self.version, &matches)
+        {
+            return false;
+        }
+        let mut slots = index.slots.get_mut(&self.uri).into_iter().flatten();
+        let Some(slot) = slots.find(|s| s.version == stale.slot.version && s.key() == &*self.key)
+        else {
+            return false;
+        };
+        std::mem::swap(&mut slot.record, &mut record);
+        slot.meta = meta;
+        slot.version = self.version;
+        shard.bump();
+        drop(index);
+        // The old head, whose segment may go with it, now that the lock is free.
+        drop(record);
+        true
+    }
+
+    /// The response cannot be stored, whoever asks: for the next two minutes requests for the
+    /// key do not wait for each other. A fill whose response only this request may not share is
+    /// dropped instead.
+    pub fn refuse(mut self) {
+        self.ended = Ended::Alone;
+        let mut index = self.store.shard(self.uri).lock();
+        index.mark(self.uri, &self.key);
+    }
+
+    /// Counts `bytes` more of this copy against what all copies may hold.
+    fn charge(&mut self, bytes: usize) -> bool {
+        if self.ended == Ended::Alone {
+            return false;
+        }
+        let largest = self.store.largest();
+        let more = |held: usize| held.checked_add(bytes).filter(|&held| held <= largest);
+        let fits = self.store.copies.try_update(Relaxed, Relaxed, more);
+        if fits.is_err() {
+            self.no_room();
+            return false;
+        }
+        self.charged += bytes;
+        true
+    }
+
+    /// Has memory made ready for an object of `bytes`, if it gets a segment of its own.
+    fn ask(&mut self, bytes: usize) {
+        if bytes > self.store.segments.shared() {
+            let bytes = bytes.min(self.store.largest());
+            self.store.segments.pool.ask(self.asked, bytes);
+            self.asked = bytes;
+        }
+    }
+
+    fn no_room(&mut self) {
+        self.ended = Ended::Alone;
+        self.store.no_room.fetch_add(1, Relaxed);
+    }
+}
+
+impl<M: Copy + Send + Sync + 'static> Drop for FillGuard<M> {
+    fn drop(&mut self) {
+        self.store.shard(self.uri).lock().leave(self.version);
+        self.store.copies.fetch_sub(self.charged, Relaxed);
+        if self.asked > 0 {
+            self.store.segments.pool.ask(self.asked, 0);
+        }
+        self.state.send_replace(State::Ended(self.ended));
+    }
+}
+
+impl<M: Copy + Send + Sync + 'static> Store<M> {
+    /// Writes `parts`, `len` bytes in all, into a segment.
+    pub(super) fn write<'a>(
+        &self,
+        uri: u64,
+        len: usize,
+        parts: impl Iterator<Item = &'a [u8]>,
+    ) -> Option<Extent> {
+        let mut draft = self.segments.reserve(len, uri)?;
+        parts.for_each(|part| draft.write(part));
+        Some(draft.finish())
+    }
+}
