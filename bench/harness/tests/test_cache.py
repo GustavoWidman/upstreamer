@@ -1,11 +1,12 @@
 import dataclasses
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from harness import loadgen, mix, report, runner
+from harness import loadgen, mix, report, runner, upstreamer
 from harness.scenarios import (
     CACHE_OBJECTS,
     CACHE_ORIGIN_SHARE_MAX,
@@ -159,3 +160,11 @@ class Servers(unittest.TestCase):
                                              "envoy.filters.http.cache"))
                 self.assertEqual(on, Feature.CACHE in sc.features, f"{server.name} {sc.name}")
 
+    def test_upstreamer_caches_in_the_cache_scenarios_only(self):
+        root = Path("/run-dir")
+        for name in ("cache-h1", "h1", "h1-all"):
+            sc = SCENARIOS[name]
+            ctx = Context(root, root / "c", 2, "2-3", root / "cert", root / "key", root / "both", root / "www", root, sc)
+            config = upstreamer.config(ctx)
+            self.assertEqual("cache" in config, sc.cached, name)
+            self.assertEqual('"cache": true' in json.dumps(config["sites"]), sc.cached, name)

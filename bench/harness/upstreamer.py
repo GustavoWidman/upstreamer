@@ -24,6 +24,8 @@ from .servers import ALL, Context, Server
 NAME = "upstreamer"
 
 CAPABILITIES = ALL
+# The memory of the response cache, the size the other servers that take one get.
+CACHE_SIZE = "1GiB"
 
 
 def _site(name: str, port: int, routes: list[dict], ctx: Context, http3: bool | None = None) -> dict:
@@ -62,6 +64,8 @@ def _feature_routes(ctx: Context) -> list[dict]:
     for feature, policy in balance.items():
         if feature in features:
             proxy = {"to": [origin, f"http://{ctx.origin_host}:{t.ORIGIN_PORT2}"], "balance": policy}
+    if Feature.CACHE in features:
+        proxy = {"to": origin, "cache": True}
     if Feature.HEALTH in features:
         assert isinstance(proxy, dict), "health checks need a balanced proxy"
         proxy["health"] = {"active": {"path": HEALTH_PATH, "interval": f"{HEALTH_INTERVAL_S}s"}}
@@ -81,6 +85,8 @@ def config(ctx: Context) -> dict:
             _site("static", t.STATIC_PORT, [{"files": {"root": str(ctx.www)}}], ctx, http3=False),
         ],
     }
+    if Feature.CACHE in features:
+        out["cache"] = {"size": CACHE_SIZE}
     if Feature.METRICS in features:
         out["sites"].append(
             _site("metrics", t.ADMIN_PORTS[0], [{"when": {"path": METRICS_PATH}, "metrics": {}}], ctx)
@@ -157,8 +163,7 @@ def server() -> Server:
         tool=None,
         capabilities=CAPABILITIES,
         not_applicable={},
-        features=frozenset(Feature) - {Feature.CACHE},
-        feature_na={Feature.CACHE: "upstreamer has no response cache"},
+        features=frozenset(Feature),
         template=None,
         argv=_argv,
         competitor=False,
@@ -180,6 +185,7 @@ def server() -> Server:
             f"default {{remote_net}} key behind a trusted peer), or {LIMIT_CONST_RATE}/s on the constant key \"all\"; "
             "65536 buckets",
             f"metrics: a metrics step on its own loopback site, {METRICS_PATH} on the first admin port",
+            f"cache: the top-level cache with size {CACHE_SIZE}, in memory, and cache = true on the proxy step",
             "trusted: trustedProxies from the load generator's address (/32) with header X-Forwarded-For",
         ),
     )

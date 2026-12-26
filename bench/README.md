@@ -551,10 +551,10 @@ the `fleet` profile with every server, before calibration:
 | calibration | 27 | 1.76 h | 4.65 h |
 | mix ladders | 252 | 9.06 h | 20.90 h |
 | micro-scenarios, closed loop | 426 | 2.48 h | 2.48 h |
-| cache scenarios, closed loop | 168 | 1.45 h | 1.45 h |
+| cache scenarios, closed loop | 189 | 1.63 h | 1.63 h |
 | idle-tls | 33 | 0.37 h | 0.37 h |
-| re-queued runs (up to 10%) | | 1.52 h | 3.00 h |
-| **total** | 909 | **16.75 h** | **32.95 h** |
+| re-queued runs (up to 10%) | | 1.54 h | 3.01 h |
+| **total** | 930 | **16.95 h** | **33.15 h** |
 
 The mix estimate expects a climb to run seven of its ten rungs; the worst case
 runs them all and adds the client's full drain to each. On `inet` that drain includes 40 round
@@ -708,6 +708,7 @@ deleted when the server stops. Access logs are off, as everywhere.
 
 | Server | Cache |
 |---|---|
+| upstreamer | its in-memory cache, `cache = true` on the proxy step |
 | nginx | `proxy_cache` in files, `open_file_cache`, `sendfile` |
 | haproxy | a `cache` section in shared memory |
 | httpd | `mod_cache` with `mod_cache_disk`, `sendfile` |
