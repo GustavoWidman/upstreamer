@@ -26,6 +26,7 @@ pub(crate) mod slots;
 use crate::StartError;
 use crate::access;
 use crate::acme;
+use crate::cache::{Cache, CoreCache};
 use crate::exchange::{ConnInfo, ExchangePool, Proto, Scheme};
 use crate::files::catalog::Catalog;
 use crate::limit::Limiters;
@@ -61,6 +62,9 @@ pub(crate) struct Generation {
     pub upstreams: Arc<Upstreams>,
     /// The plan's limit tables, carried across reloads by `LimitSpec`.
     pub limits: Arc<Limiters>,
+    /// The response cache, carried across reloads by `StoreSpec`. `None` when no step is cached
+    /// or its memory could not be had.
+    pub cache: Option<Arc<Cache>>,
     /// `Some` when the plan collects metrics: the counter layout of this plan and epoch, and
     /// the process's hub (the same `Arc` in every generation).
     pub metrics: Option<(Arc<metrics::Layout>, Arc<metrics::Hub>)>,
@@ -86,6 +90,7 @@ impl Generation {
         });
         Generation {
             limits: Limiters::carry(&plan, None),
+            cache: Cache::carry(&plan, None),
             upstreams,
             metrics,
             acme: None,
@@ -110,6 +115,9 @@ pub(crate) struct CoreSnapshot {
     pub plan: Arc<Plan>,
     pub upstreams: Arc<Upstreams>,
     pub limits: Arc<Limiters>,
+    /// This core's view of the response cache, the previous snapshot's while the store is the
+    /// same.
+    pub cache: Option<Rc<CoreCache>>,
     /// This core's counters for this snapshot; folded into the core's retired totals when the
     /// snapshot's last holder (the core, or a request still running under it) drops it.
     pub metrics: Option<metrics::Counters>,
@@ -154,10 +162,19 @@ impl CoreSnapshot {
                 )
             }
         };
+        let same_cache = |cache: &Arc<Cache>| {
+            let previous = previous.and_then(|p| p.cache.as_ref());
+            previous.filter(|p| Arc::ptr_eq(&p.shared, cache)).cloned()
+        };
+        let cache = generation.cache.as_ref();
+        let cache = cache.map(|cache| {
+            same_cache(cache).unwrap_or_else(|| Rc::new(CoreCache::new(cache.clone())))
+        });
         CoreSnapshot {
             plan,
             upstreams: generation.upstreams.clone(),
             limits: generation.limits.clone(),
+            cache,
             metrics: generation.metrics.as_ref().map(|(layout, hub)| {
                 metrics::Counters::new(layout.clone(), hub.clone(), retired.clone())
             }),
@@ -487,6 +504,11 @@ impl Core {
         }
         self.access.adopt(&new.access);
         *self.snapshot.borrow_mut() = new.clone();
+        let is_new =
+            |cache: &&Rc<CoreCache>| old.cache.as_ref().is_none_or(|old| !Rc::ptr_eq(old, cache));
+        if let Some(cache) = new.cache.as_ref().filter(is_new) {
+            tokio::task::spawn_local(keep(cache.clone()));
+        }
         self.sync_listeners(&new).await
     }
     /// Makes the bound listeners match the snapshot's plan, by key, leaving out the held ones,
@@ -1051,6 +1073,9 @@ fn worker_main(
         tokio::task::spawn_local(tick(core.clone()));
         tokio::task::spawn_local(sweep(core.clone()));
         tokio::task::spawn_local(crate::upstream::health::probe_loop(core.clone()));
+        if let Some(cache) = &core.snapshot().cache {
+            tokio::task::spawn_local(keep(cache.clone()));
+        }
         // The future the thread blocks on is polled each time any of the core's tasks is
         // woken, so it only waits for the control task to end, and the mailbox is read by a
         // task of its own, polled when a message arrives.
@@ -1058,6 +1083,11 @@ fn worker_main(
         tokio::task::spawn_local(control(core, rx, ended.clone()));
         ended.wait().await;
     });
+}
+
+/// Lets go of what the cache evicts, until it shuts down.
+async fn keep(cache: Rc<CoreCache>) {
+    cache.local.keep().await;
 }
 
 /// Set by a core's control task when it ends, which ends the core.
