@@ -465,7 +465,7 @@ maxObject = "16MiB"
 | key of `cache` | default | meaning |
 |---|---|---|
 | `size` | `256MiB` | memory for stored responses, a [size](#value-formats) of at least 8 MiB |
-| `maxObject` | a 16th of `size` | the largest response body stored, at most an eighth of `size` |
+| `maxObject` | a 16th of `size` | the largest response body stored, at most an eighth of `size`, which has to hold its head too |
 
 `cache` on a `proxy` step is `true`, `false`, or an object:
 

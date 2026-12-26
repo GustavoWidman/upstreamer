@@ -207,7 +207,10 @@ request, the target) and by the values its `Vary` names. Keys are compared in fu
 
 One request at a time leads the fill of a key; the others wait for its end, on any core, for 5
 seconds at most. The leader's `FillGuard` ends the fill however the request ends: a client that
-leaves wakes the next in line. A fill stores its response only if it is still registered under the
+leaves wakes the next in line. A response that the origin has to confirm at each use is the
+exception: its requests would be answered one by one, so each leads a fill of its own, up to the 16 a
+key may have. A fill holds a copy of what its client was sent, and the copies in flight take at most
+an eighth of `cache.size`. A fill stores its response only if it is still registered under the
 shard's lock, and an invalidation removes the stored responses and the fills in one step, so a page
 that was read before a `POST` is never stored after it.
 
