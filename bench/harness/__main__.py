@@ -74,7 +74,7 @@ def pick_paths(names: str) -> list:
 
 
 def prepare_upstreamer(servers: list, a: argparse.Namespace) -> None:
-    if not any(s.name == upstreamer.NAME for s in servers):
+    if not any(s.name in upstreamer.OURS for s in servers):
         return
     if a.upstreamer_bin:
         b = upstreamer.prebuilt(a.upstreamer_bin)

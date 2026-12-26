@@ -440,7 +440,7 @@ class Runner:
             "quiet": self.quiet,
             "run_dir": str(run_dir),
         }
-        if spec.server.name == upstreamer.NAME:
+        if spec.server.name in upstreamer.OURS:
             b = upstreamer.built()
             record["upstreamer"] = {"rev": b.rev, "dirty": b.dirty, "src": str(b.src)}
         scope = None

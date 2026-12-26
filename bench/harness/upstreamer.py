@@ -7,6 +7,7 @@ CAPABILITIES, config(), _argv() and build().
 import json
 import subprocess
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from . import topology as t
@@ -22,9 +23,12 @@ from .scenarios import (
 from .servers import ALL, Context, Server
 
 NAME = "upstreamer"
+# The same binary with its response cache in files; it runs the cache scenarios and no other.
+ON_DISK = "upstreamer-disk"
+OURS = frozenset({NAME, ON_DISK})
 
 CAPABILITIES = ALL
-# The memory of the response cache, the size the other servers that take one get.
+# The size of the response cache, the one that the other servers that take a size get.
 CACHE_SIZE = "1GiB"
 
 
@@ -73,7 +77,7 @@ def _feature_routes(ctx: Context) -> list[dict]:
     return routes
 
 
-def config(ctx: Context) -> dict:
+def config(ctx: Context, on_disk: bool = False) -> dict:
     features = ctx.features
     proxy = _feature_routes(ctx) if features else [{"proxy": f"http://{ctx.origin_host}:{t.ORIGIN_PORT}"}]
     out = {
@@ -86,7 +90,7 @@ def config(ctx: Context) -> dict:
         ],
     }
     if Feature.CACHE in features:
-        out["cache"] = {"size": CACHE_SIZE}
+        out["cache"] = {"size": CACHE_SIZE} | ({"path": str(ctx.cache_dir)} if on_disk else {})
     if Feature.METRICS in features:
         out["sites"].append(
             _site("metrics", t.ADMIN_PORTS[0], [{"when": {"path": METRICS_PATH}, "metrics": {}}], ctx)
@@ -152,8 +156,8 @@ def built() -> Build:
     return _build
 
 
-def _argv(ctx: Context) -> list[str]:
-    ctx.config.write_text(json.dumps(config(ctx), indent=2))
+def _argv(ctx: Context, on_disk: bool = False) -> list[str]:
+    ctx.config.write_text(json.dumps(config(ctx, on_disk), indent=2))
     return [str(built().binary), "run", "--config", str(ctx.config)]
 
 
@@ -187,5 +191,25 @@ def server() -> Server:
             f"metrics: a metrics step on its own loopback site, {METRICS_PATH} on the first admin port",
             f"cache: the top-level cache with size {CACHE_SIZE}, in memory, and cache = true on the proxy step",
             "trusted: trustedProxies from the load generator's address (/32) with header X-Forwarded-For",
+        ),
+    )
+
+
+def server_on_disk() -> Server:
+    return Server(
+        name=ON_DISK,
+        tool=None,
+        capabilities=CAPABILITIES,
+        not_applicable={},
+        features=frozenset({Feature.CACHE}),
+        template=None,
+        argv=partial(_argv, on_disk=True),
+        competitor=False,
+        version_override="source build",
+        cache_only=True,
+        tuning=("the binary and the sites of upstreamer",),
+        feature_tuning=(
+            f"cache: the top-level cache with size {CACHE_SIZE} and path in the run's directory: bodies in files that "
+            "are read through the page cache, keys and heads in memory (64 MiB, the default)",
         ),
     )

@@ -213,5 +213,6 @@ def registry() -> dict[str, Server]:
 
     servers = {s.name: s for s in competitors()}
     servers[upstreamer.NAME] = upstreamer.server()
+    servers[upstreamer.ON_DISK] = upstreamer.server_on_disk()
     servers[DIRECT.name] = DIRECT
     return servers
