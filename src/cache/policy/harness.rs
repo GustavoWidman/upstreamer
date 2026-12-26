@@ -192,9 +192,14 @@ fn check_storable(
 }
 
 /// `head` with its names in the opposite order, and in the other case as the values that are
-/// case-insensitive are. Lines of one name keep their order, which has a meaning (RFC 9110
-/// §5.3).
+/// case-insensitive are. Each letter changes its case, so that values that differ still do: a
+/// field that is no list counts only when its lines are the same. Lines of one name keep their
+/// order, which has a meaning (RFC 9110 §5.3).
 fn turned(head: &ResponseHead) -> ResponseHead {
+    let other_case = |b: &u8| match b.is_ascii_lowercase() {
+        true => b.to_ascii_uppercase(),
+        false => b.to_ascii_lowercase(),
+    };
     let mut names = Vec::new();
     for (name, _, _) in head.fields.live() {
         if !names.contains(&name) {
@@ -209,7 +214,7 @@ fn turned(head: &ResponseHead) -> ResponseHead {
                 Known::CacheControl | Known::Vary | Known::Date | Known::ContentType
             ) || name == b"expires";
             let value = match any_case {
-                true => value.to_ascii_uppercase(),
+                true => value.iter().map(other_case).collect(),
                 false => value.to_vec(),
             };
             out.fields.push(&name.to_ascii_uppercase(), &value);

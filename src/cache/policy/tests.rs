@@ -1452,6 +1452,7 @@ mod any_input {
             "Date: Mon, 01 Jan 2024 00:00:00 GMT",
             "date: Monday, 01-Jan-24 00:10:00 GMT",
             "Expires: Mon, 01 Jan 2024 01:00:00 GMT",
+            "Expires: Mon, 01 JaN 2024 01:00:00 GMT",
             "Expires: 0",
             "Age: 30",
             "Age: x",
