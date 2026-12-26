@@ -1,4 +1,6 @@
-//! Lowering of `forwardAuth` steps.
+//! Lowering of auth steps: `forwardAuth` here, `basicAuth` in `auth/basic.rs`.
+
+mod basic;
 
 use super::{Compiler, Ctx, Where};
 use crate::auth::{Identity, folded};
@@ -24,13 +26,7 @@ impl Compiler<'_> {
         at: &Where,
         scope: &mut Scope<'_>,
     ) -> Option<ForwardPlan> {
-        if ctx.in_error_route {
-            self.error(
-                at,
-                "`forwardAuth` is not allowed in an error route: the request it would let through has already failed",
-            );
-            return None;
-        }
+        self.no_error_route("forwardAuth", ctx, at)?;
         let server = self.auth_server(spec, at);
         let copies = self.copies(&spec.copy_headers.0, &at.at("copyHeaders"));
         let user = spec.user.as_deref().map(|name| {
@@ -55,15 +51,7 @@ impl Compiler<'_> {
                 "a request needs a Host",
             );
         }
-        // What the request goes on with is part of the key of the cached steps after it.
-        self.site.told = true;
-        let names = self.identity.get_or_insert_default();
-        for copy in copies.iter().filter(|c| c.to.tag != Known::Authorization) {
-            let name = folded(&copy.to.name);
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
+        self.writes(copies.iter().map(|copy| &copy.to));
         let (origin, target) = server?;
         // The auth request names the host itself, with the port the client used.
         let mut forwarding = self.forwarding(&spec.headers);
@@ -88,6 +76,33 @@ impl Compiler<'_> {
             user: user.flatten(),
             errors: spec.denied == Denied::Errors,
         })
+    }
+
+    /// `None`, with an error, for an auth step inside an error route.
+    fn no_error_route(&mut self, step: &str, ctx: Ctx, at: &Where) -> Option<()> {
+        if ctx.in_error_route {
+            self.error(
+                at,
+                format!(
+                    "`{step}` is not allowed in an error route: the request it would let through has already failed"
+                ),
+            );
+            return None;
+        }
+        Some(())
+    }
+
+    /// Notes an auth step and the request fields it writes.
+    fn writes<'n>(&mut self, fields: impl Iterator<Item = &'n HeaderName>) {
+        // What the request goes on with is part of the key of the cached steps after it.
+        self.site.told = true;
+        let names = self.identity.get_or_insert_default();
+        for field in fields.filter(|field| field.tag != Known::Authorization) {
+            let name = folded(&field.name);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
     }
 
     /// The origin that `to` names, and the target its path and query make.
@@ -132,25 +147,15 @@ impl Compiler<'_> {
             };
             let name = &copy.to;
             let spelled = folded(&to.name);
-            let tag = Known::from_lowercase(&spelled);
-            let refused = if tag.framing() || tag.hop_by_hop() {
-                Some(format!(
-                    "`{name}` is a framing or hop-by-hop header, which only the protocol layer writes"
-                ))
-            } else if proxied(tag, &spelled) {
-                Some(format!("a proxy step writes `{name}` itself"))
-            } else if tag != Known::Other && tag != Known::Authorization {
-                Some(format!(
-                    "every request loses the fields that auth steps write, and needs its own `{name}`"
-                ))
-            } else if out.iter().any(|c| folded(&c.to.name) == spelled) {
-                Some(format!(
-                    "`{name}` is written twice; servers read `-`, `_` and `.` in a name as one"
-                ))
-            } else {
-                None
+            let twice = || {
+                let twice = out.iter().any(|c| folded(&c.to.name) == spelled);
+                twice.then(|| {
+                    format!(
+                        "`{name}` is written twice; servers read `-`, `_` and `.` in a name as one"
+                    )
+                })
             };
-            match refused {
+            match unwritable(name, &spelled).or_else(twice) {
                 Some(message) => self.error(&at, message),
                 None => out.push(CopyPlan { from, to }),
             }
@@ -188,6 +193,24 @@ fn bad_name(copy: &Copy) -> &str {
 
 fn removes_host(op: &HeaderOp) -> bool {
     op.name.tag == Known::Host && op.value.is_none()
+}
+
+/// Why no auth step may write the request field `name`, whose [`folded`] name is `spelled`.
+fn unwritable(name: &str, spelled: &[u8]) -> Option<String> {
+    let tag = Known::from_lowercase(spelled);
+    if tag.framing() || tag.hop_by_hop() {
+        Some(format!(
+            "`{name}` is a framing or hop-by-hop header, which only the protocol layer writes"
+        ))
+    } else if proxied(tag, spelled) {
+        Some(format!("a proxy step writes `{name}` itself"))
+    } else if tag != Known::Other && tag != Known::Authorization {
+        Some(format!(
+            "every request loses the fields that auth steps write, and needs its own `{name}`"
+        ))
+    } else {
+        None
+    }
 }
 
 /// Whether a proxy step writes the field of this [`folded`] name.
@@ -254,6 +277,7 @@ mod tests {
         match action {
             Action::Auth(step) => match &step.check {
                 Check::Forward(plan) => plan,
+                other => panic!("{other:?}"),
             },
             other => panic!("{other:?}"),
         }

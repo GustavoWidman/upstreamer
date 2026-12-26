@@ -1429,6 +1429,32 @@ mod tests {
         serde_json::json!({ "forwardAuth": { "to": "http://127.0.0.1:9/check" } })
     }
 
+    /// A `basicAuth` step with these keys.
+    fn login(more: serde_json::Value) -> serde_json::Value {
+        let hash = "$2b$06$m0CrhHm10qJ3lXRY.5zDGO3rS2KdeeWLuGmsfGlMfOxih58VYVfxe";
+        let mut step = serde_json::json!({ "users": { "alice": hash } });
+        for (key, value) in more.as_object().unwrap() {
+            step[key] = value.clone();
+        }
+        serde_json::json!({ "basicAuth": step })
+    }
+
+    /// `config` with a `basicAuth` step with the keys `more` for each `forwardAuth` step.
+    fn with_logins(config: &serde_json::Value, more: &serde_json::Value) -> serde_json::Value {
+        use serde_json::Value;
+        match config {
+            Value::Array(items) => items.iter().map(|item| with_logins(item, more)).collect(),
+            Value::Object(map) => {
+                let entry = |(key, value): (&String, &Value)| match &**key {
+                    "forwardAuth" => ("basicAuth".into(), login(more.clone())["basicAuth"].clone()),
+                    _ => (key.clone(), with_logins(value, more)),
+                };
+                Value::Object(map.iter().map(entry).collect())
+            }
+            other => other.clone(),
+        }
+    }
+
     /// Turns every auth step into one that does nothing.
     fn without_auth(block: &mut Block) {
         for step in block.steps.iter_mut() {
@@ -1690,6 +1716,11 @@ mod tests {
             name in proptest::sample::select(vec!["/admin", "/public", "/%2561dmin", ""]),
             rest in crate::msg::tests::odd_path(),
             way in 0usize..210,
+            login in proptest::sample::select(vec![
+                None,
+                Some(serde_json::json!({})),
+                Some(serde_json::json!({ "forwardAuthorization": true })),
+            ]),
         ) {
             let target = [name.as_bytes(), &rest[usize::from(rest.len() > 1 && way % 2 == 1)..]].concat();
             let mut head = crate::msg::RequestHead::new();
@@ -1704,7 +1735,10 @@ mod tests {
                     path.strip_prefix(name).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
                 }).collect::<Vec<_>>()
             };
-            let [guarded, closed] = guards();
+            let [guarded, closed] = guards().map(|routes| match &login {
+                None => routes,
+                Some(more) => routes.iter().map(|routes| with_logins(routes, more)).collect(),
+            });
             let shown = String::from_utf8_lossy(&target).into_owned();
             if let Some((_, false)) = answered(&guarded[way % guarded.len()], &target) {
                 prop_assert!(!under("/admin").contains(&true), "{} at {}", shown, way);
@@ -1724,6 +1758,7 @@ mod tests {
         let open = json!({ "none": [{ "path": ["/public", "/public/*"] }] });
         let flag = json!({ "value": "{vars.x}", "in": ["1"] });
         let user = json!({ "header": { "X-Q": "*" } });
+        let password = json!({ "header": { "Authorization": "*" } });
         let when = proptest::sample::select(vec![
             None,
             None,
@@ -1736,6 +1771,8 @@ mod tests {
             Some(open),
             Some(json!({ "none": [flag] })),
             Some(json!({ "none": [user] })),
+            Some(json!({ "none": [password] })),
+            Some(password),
             Some(flag),
             Some(user),
         ]);
@@ -1743,6 +1780,9 @@ mod tests {
             auth(&[]),
             auth(&["X-Q"]),
             auth(&["X-R"]),
+            login(json!({})),
+            login(json!({ "forwardAuthorization": true })),
+            login(json!({ "forwardAuthorization": true, "userHeader": "X-Q" })),
             json!({ "set": { "x": "1" } }),
             json!({ "set": { "x": "0" } }),
             json!({ "requestHeaders": { "X-Q": "a" } }),
@@ -1786,6 +1826,7 @@ mod tests {
             true => ex.req.rewrite_parts(path, None).ok()?,
             false => ex.req.judge_path().ok()?,
         }
+        ex.req.fields.push(b"authorization", b"Basic YTpi");
         let site = &plan.sites[0];
         let mut asked = Vec::new();
         let mut outcome = run(plan, site, &mut ex, &mut fx);
@@ -1795,6 +1836,14 @@ mod tests {
                 Check::Forward(plan) => {
                     for copy in &plan.copies {
                         ex.req.fields.set(&copy.to, b"alice");
+                    }
+                }
+                Check::Basic(plan) => {
+                    if !plan.forward_authorization {
+                        ex.req.fields.remove_known(crate::msg::Known::Authorization);
+                    }
+                    if let Some(name) = &plan.user_header {
+                        ex.req.fields.set(name, b"alice");
                     }
                 }
             }
@@ -1913,6 +1962,15 @@ mod tests {
             ),
             (json!({ "maxBody": 5 }), None),
             (json!({ "forwardAuth": copies }), None),
+            (login(json!({})), None),
+            (
+                login(json!({ "userHeader": "X-User", "forwardAuthorization": true })),
+                None,
+            ),
+            (
+                login(json!({ "forwardAuthorization": true })),
+                page_of(true),
+            ),
             (
                 json!({ "routes": [{ "headers": { "X-A": "1" } }, { "set": { "x": "1" } }] }),
                 None,

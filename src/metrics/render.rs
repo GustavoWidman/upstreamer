@@ -190,7 +190,7 @@ pub(super) const SERIES: &[Family] = &[
     family(
         "upstreamer_auth_checks_total",
         Kind::Counter,
-        "Requests an auth step asked its server about, by site, nearest named step and result.",
+        "Requests an auth step checked, by site, nearest named step and result.",
         |s, name, out| {
             for (labels, v) in s.routes() {
                 let cells = &v[route::AUTH..];

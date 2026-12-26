@@ -44,7 +44,8 @@
 //! - `user_agent`, `referer`: the request's first such field as received, or `null`.
 //! - `auth`: what came of the last auth step the request met
 //!   ([`AuthResult`](crate::exchange::AuthResult)), or `null`.
-//! - `user`: who the auth server said the user is, for a step with `user`, or `null`.
+//! - `user`: who the last auth step that told said the user is ([`Auth::user`](crate::exchange::Auth)),
+//!   or `null`.
 //! - `status`: the status sent; 101 for a tunnel.
 //! - `bytes`: body bytes sent after the response head (on HTTP/1.1 as framed on the wire,
 //!   chunk syntax included); for a tunnel, the bytes relayed to the client.

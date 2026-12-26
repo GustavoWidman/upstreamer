@@ -131,6 +131,11 @@ const EXAMPLES: &[(&str, &str, &str)] = &[
         include_str!("../examples/forward-auth.toml"),
     ),
     (
+        "basic-auth",
+        "an app behind names and passwords that upstreamer checks",
+        include_str!("../examples/basic-auth.toml"),
+    ),
+    (
         "rate-limited-api",
         "a rate limit that answers 429 with Retry-After",
         include_str!("../examples/rate-limited-api.toml"),

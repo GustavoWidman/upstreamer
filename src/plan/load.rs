@@ -30,12 +30,20 @@ pub struct Costs {
     pub sources: usize,
 }
 
-/// Reads, parses and compiles a config file: what `run` does at startup and reload, and what
-/// `check` does at build time. JSON or TOML by the file's extension. Every diagnostic names
-/// its file and is located (site and step); for TOML it ends with the value's
-/// `(line L, column C)`, the suffix JSON syntax errors already carry.
+/// Reads, parses and compiles a config file: what `run` does at startup and reload.
 pub(crate) fn load(
     path: &Path,
+    generation: u64,
+) -> Result<(Plan, Vec<Diagnostic>), Vec<Diagnostic>> {
+    load_from(path, &compile::FileSystem, generation)
+}
+
+/// [`load`], with the other files that the config names from `sources`. JSON or TOML by the
+/// file's extension. Every diagnostic names its file and is located (site and step); for TOML it
+/// ends with the value's `(line L, column C)`, the suffix JSON syntax errors already carry.
+fn load_from(
+    path: &Path,
+    sources: &dyn compile::Sources,
     generation: u64,
 ) -> Result<(Plan, Vec<Diagnostic>), Vec<Diagnostic>> {
     let bytes = std::fs::read(path).map_err(|e| {
@@ -79,7 +87,7 @@ pub(crate) fn load(
             message,
         )]));
     }
-    match compile::compile(&config, &compile::FileSystem, generation) {
+    match compile::compile(&config, sources, generation) {
         Ok((plan, warnings)) => Ok((plan, in_config(warnings))),
         Err(diagnostics) => Err(in_config(diagnostics)),
     }
@@ -96,7 +104,8 @@ pub(crate) fn schema_diagnostic(file: &Path, e: config::SchemaError) -> Diagnost
 
 /// `upstreamer check`: parse + compile, never touching certificates, roots or sockets.
 ///
-/// A config is compiled exactly as `run` compiles it (includes read and validated), and the
+/// A config is compiled exactly as `run` compiles it (includes read and validated), but for a
+/// file with secrets that cannot be read here, which is a warning. And the
 /// ports its listeners need are compared with the ports the NixOS module opens. A fragment is
 /// compiled as if one site included it.
 pub(crate) fn check(input: crate::CheckInput) -> Result<crate::CheckReport, Vec<Diagnostic>> {
@@ -118,9 +127,10 @@ pub(crate) fn check(input: crate::CheckInput) -> Result<crate::CheckReport, Vec<
             "sites": [{ "name": "", "hosts": ["*"], "routes": [{ "include": path }] }],
         }))
         .expect("the wrapper fits the schema");
-        compile::compile(&config, &OneFile { path, bytes }, 0)?
+        let fragment = Some((path, bytes));
+        compile::compile(&config, &Checked { fragment }, 0)?
     } else {
-        load(&path, 0)?
+        load_from(&path, &Checked { fragment: None }, 0)?
     };
     if let Some(expect) = expect {
         ports_match(&plan, &expect)
@@ -165,19 +175,21 @@ pub(crate) fn check(input: crate::CheckInput) -> Result<crate::CheckReport, Vec<
     })
 }
 
-/// One file already read; any other include comes from the file system.
-struct OneFile {
-    path: PathBuf,
-    bytes: Vec<u8>,
+/// The files `check` reads: a fragment that was read already, and the file system.
+struct Checked {
+    fragment: Option<(PathBuf, Vec<u8>)>,
 }
 
-impl compile::Sources for OneFile {
+impl compile::Sources for Checked {
     fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
-        if path == self.path {
-            Ok(self.bytes.clone())
-        } else {
-            std::fs::read(path)
+        match &self.fragment {
+            Some((own, bytes)) if own == path => Ok(bytes.clone()),
+            _ => std::fs::read(path),
         }
+    }
+
+    fn without_secrets(&self) -> bool {
+        true
     }
 }
 
@@ -436,6 +448,7 @@ mod tests {
             step(r#"{"proxy":{"to":[{"url":"u","weight":1,"zz":1}]}}"#),
             step(r#"{"forwardAuth":{"to":"u","zz":1}}"#),
             step(r#"{"forwardAuth":{"to":"u","denied":"zz"}}"#),
+            step(r#"{"basicAuth":{"users":{},"zz":1}}"#),
             step(r#"{"limit":{"rate":"1/s","zz":1}}"#),
             step(r#"{"files":{"root":"/","zz":1}}"#),
             step(r#"{"respond":{"zz":1}}"#),

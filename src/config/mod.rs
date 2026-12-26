@@ -13,7 +13,8 @@
 //! Every feature is a property of a proxy step or a step of its own: `proxy.to` takes a list
 //! of origins or a discovery source, with `balance`, `retries`, `failStatuses` and `health`
 //! beside it; `proxy.cache` answers from stored responses; `limit` answers 429 when its bucket
-//! is empty; `forwardAuth` asks an auth server; `metrics` answers with the Prometheus exposition. A feature no step names is absent from the plan.
+//! is empty; `forwardAuth` asks an auth server and `basicAuth`
+//! for a password; `metrics` answers with the Prometheus exposition. A feature no step names is absent from the plan.
 
 pub(crate) mod acme;
 pub(crate) mod auth;
@@ -236,6 +237,11 @@ fn pointer(path: &serde_path_to_error::Path) -> String {
             }
             Segment::Map { key } | Segment::Enum { variant: key } => {
                 out.push('/');
+                // It may be a password hash, and messages have the pointer.
+                if key.contains('$') {
+                    out.push_str("...");
+                    continue;
+                }
                 out.push_str(&key.replace('~', "~0").replace('/', "~1"));
             }
             Segment::Unknown => {}
@@ -444,6 +450,7 @@ pub(crate) enum Action {
     MaxBody(MaxBody),
     /// Asks an auth server whether the request may go on.
     ForwardAuth(auth::ForwardAuthSpec),
+    BasicAuth(auth::BasicAuthSpec),
     // terminal
     Proxy(ProxySpec),
     Files(FilesSpec),
@@ -469,6 +476,7 @@ pub(crate) const ACTIONS: &[&str] = &[
     "limit",
     "maxBody",
     "forwardAuth",
+    "basicAuth",
     "proxy",
     "files",
     "respond",
@@ -522,6 +530,7 @@ impl<'de> Visitor<'de> for StepVisitor {
                         "limit" => Action::Limit(map.next_value()?),
                         "maxBody" => Action::MaxBody(map.next_value()?),
                         "forwardAuth" => Action::ForwardAuth(map.next_value()?),
+                        "basicAuth" => Action::BasicAuth(map.next_value()?),
                         "proxy" => Action::Proxy(map.next_value()?),
                         "files" => Action::Files(map.next_value()?),
                         "respond" => Action::Respond(map.next_value()?),

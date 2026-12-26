@@ -19,7 +19,7 @@ use crate::files::FileBody;
 use crate::net::buf::{LARGE, Lender};
 use crate::proto::h1::codec::Chunked;
 use crate::proto::h1::server::H1Body;
-use crate::proxy::UpstreamBody;
+use crate::proxy::{UpstreamBody, WATCH_CLIENT_AFTER, relay};
 use crate::runtime::Core;
 use bytes::{Bytes, BytesMut};
 use std::io;
@@ -184,6 +184,21 @@ impl RequestBody<'_> {
                 RequestBody::H1(H1Body { io, buf, state })
             }
             _ => RequestBody::Empty,
+        }
+    }
+
+    /// Resolves once an HTTP/1.1 client has closed its side of the connection, for whoever makes
+    /// a request without content wait longer than usual ([`WATCH_CLIENT_AFTER`]). Never for
+    /// another request: the bytes that come next are its body, or the connection has a driver
+    /// that drops the request.
+    pub async fn client_left(&mut self) {
+        match self {
+            RequestBody::H1(H1Body { io, buf, state }) if state.is_empty() => {
+                tokio::time::sleep(WATCH_CLIENT_AFTER).await;
+                relay::closed(io, buf).await;
+                state.failed = true;
+            }
+            _ => std::future::pending().await,
         }
     }
 

@@ -430,13 +430,22 @@ fn escape_value(out: &mut Vec<u8>, start: usize) {
     }
 }
 
-/// `{remote_net}`: an IPv4 address as is, an IPv6 address with its low 64 bits zeroed and
-/// `/64` appended. An IPv4-mapped IPv6 address is its IPv4 address.
-fn write_net(out: &mut Vec<u8>, ip: std::net::IpAddr) {
+/// The network that counts as one client: an IPv4 address as is, an IPv6 address with its low 64
+/// bits zeroed. An IPv4-mapped IPv6 address is its IPv4 address.
+pub(crate) fn net(ip: std::net::IpAddr) -> std::net::IpAddr {
     match ip.to_canonical() {
-        std::net::IpAddr::V4(v4) => write_v4(out, v4),
         std::net::IpAddr::V6(v6) => {
-            let net = std::net::Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX));
+            std::net::Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX)).into()
+        }
+        v4 => v4,
+    }
+}
+
+/// `{remote_net}`: the [`net`] of an address, with `/64` appended to an IPv6 one.
+fn write_net(out: &mut Vec<u8>, ip: std::net::IpAddr) {
+    match net(ip) {
+        std::net::IpAddr::V4(v4) => write_v4(out, v4),
+        std::net::IpAddr::V6(net) => {
             let _ = write!(out, "{net}/64");
         }
     }

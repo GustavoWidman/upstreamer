@@ -8,10 +8,9 @@
 //! route after a pass. Whatever else happens ends the request, and what earlier steps wrote about
 //! the user goes before an error route can send it anywhere.
 
+mod basic;
 mod forward;
-#[allow(dead_code)]
 pub(crate) mod logins;
-#[allow(dead_code)]
 pub(crate) mod password;
 
 use crate::body::RequestBody;
@@ -127,6 +126,7 @@ pub(crate) async fn run<'p, 'b>(
     loop {
         let checked = match &step.check {
             Check::Forward(plan) => forward::check(core, snap, plan, ex, &mut body, resp).await,
+            Check::Basic(plan) => basic::check(core, plan, ex, &mut body).await,
         };
         let (result, ended) = match checked {
             Ok(()) => (Some(AuthResult::Passed), None),
@@ -176,8 +176,8 @@ enum Refusal {
     Gone,
 }
 
-/// Adds what auth servers have to say to the client to the final response of a request they
-/// did not answer themselves: their cookies, and with a 401 their challenges.
+/// Adds what auth steps have to say to the client to the final response of a request that no
+/// auth server answered itself: the servers' cookies, and with a 401 the challenges.
 ///
 /// A response with a cookie for one user must not be stored by a cache in front of this proxy,
 /// whatever the origin said of it when it knew of no cookie.

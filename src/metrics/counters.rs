@@ -351,7 +351,7 @@ impl Counters {
         }
     }
 
-    /// An auth step asked its server.
+    /// An auth step checked a request.
     pub fn checked(&self, route: RouteSlot, result: AuthResult) {
         let at = self.layout.route(route);
         let cell = at.and_then(|at| self.cells.get(at + route::AUTH + result as usize));

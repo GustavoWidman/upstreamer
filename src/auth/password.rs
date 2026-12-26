@@ -25,6 +25,20 @@ const NOT_A_HASH: &str = "is neither a bcrypt hash ($2y$...) nor an argon2id one
 const BROKEN_BCRYPT: &str = "begins like a bcrypt hash and is a broken one";
 const BROKEN_ARGON2: &str = "begins like an argon2id hash and is a broken one";
 
+/// Whether `text` has a hash in it, of any kind: those that `crypt` knows name theirs between two
+/// `$`.
+pub(crate) fn holds_hash(text: &str) -> bool {
+    text.matches('$').count() > 1
+}
+
+/// The user `name` in a message, which may have a piece of a hash in the place of a name.
+pub(crate) fn user(name: &str) -> String {
+    match name.contains('$') {
+        true => "a user with `$` in the name".to_owned(),
+        false => format!("user {name:?}"),
+    }
+}
+
 /// What is stored of one user's password.
 pub(crate) struct Hash {
     text: Box<str>,
