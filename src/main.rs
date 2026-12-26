@@ -267,6 +267,9 @@ fn summary(report: &CheckReport) -> String {
             costs.limit_bytes.div_ceil(1024)
         );
     }
+    if costs.cache_bytes > 0 {
+        line += &format!(", a cache of {} MiB", costs.cache_bytes >> 20);
+    }
     if let Some(series) = costs.series {
         line += &format!(", metrics on ({series} series)");
     }
@@ -530,13 +533,14 @@ mod tests {
             probed: 2,
             limits: 2,
             limit_bytes: 265 * 1024,
+            cache_bytes: 256 << 20,
             series: Some(212),
             sources: 1,
         };
         assert_eq!(
             summary(&report(costs)),
             "ok: 3 sites, 14 steps, 3 pools (7 origins, 2 probed), 1 discovery source, \
-             2 limits (265 KiB), metrics on (212 series)"
+             2 limits (265 KiB), a cache of 256 MiB, metrics on (212 series)"
         );
     }
 

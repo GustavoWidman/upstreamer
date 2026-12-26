@@ -17,6 +17,8 @@ pub struct Costs {
     /// `limit` steps, and the memory of their bucket tables.
     pub limits: usize,
     pub limit_bytes: usize,
+    /// Bytes of the response cache; 0 when no step uses it.
+    pub cache_bytes: usize,
     /// Metric series; `None` when no site has a `metrics` step.
     pub series: Option<usize>,
     /// Discovery sources.
@@ -126,6 +128,7 @@ pub(crate) fn check(input: crate::CheckInput) -> Result<crate::CheckReport, Vec<
         probed: plan.origins.iter().filter(|o| o.probe.is_some()).count(),
         limits: plan.limits.len(),
         limit_bytes: plan.limits.iter().map(|l| l.slots as usize * 8).sum(),
+        cache_bytes: plan.cache.map_or(0, |store| store.size),
         series: plan.metrics.then(|| crate::metrics::series(&plan)),
         sources: plan.sources.len(),
     };

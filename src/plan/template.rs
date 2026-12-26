@@ -172,6 +172,13 @@ impl Template {
         }
     }
 
+    pub fn placeholders(&self) -> impl Iterator<Item = &Placeholder> {
+        self.parts.iter().filter_map(|part| match part {
+            Part::Lit(_) => None,
+            Part::Ph(ph) => Some(ph),
+        })
+    }
+
     /// Expands into the exchange's arena. Placeholders that have no value (unset var, absent
     /// header or cookie) expand to nothing.
     pub fn expand(&self, ex: &mut Exchange) -> ASpan {

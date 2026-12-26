@@ -80,6 +80,8 @@ pub(crate) struct Plan {
     pub sources: Box<[SourceSpec]>,
     /// Limit tables: what identifies each across reloads, and its size.
     pub limits: Box<[LimitSpec]>,
+    /// The store of the response cache; `None` unless some step is cached.
+    pub cache: Option<StoreSpec>,
     /// Request series labels by [`RouteSlot`]. Slot 0 is ("", "") for requests no step took.
     pub routes: Box<[RouteLabel]>,
     /// Some site has a `metrics` step. Derived; nothing else switches collection on.
@@ -252,6 +254,8 @@ pub(crate) enum Action {
 #[derive(Debug)]
 pub(crate) enum Terminal {
     Proxy(ProxyPlan),
+    /// A proxy step of the main routes of a site that has a cached one.
+    Cached(Arc<CachedProxy>),
     Files(FilesPlan),
     Respond {
         status: Option<Status>,
@@ -341,6 +345,44 @@ pub(crate) struct ProxyPlan {
     pub early_hints: bool,
     /// The forwarding fields the step writes before `headers` apply.
     pub forwarding: Forwarding,
+}
+
+/// A proxy step that uses the response cache. Shared with the background revalidations it starts.
+#[derive(Debug)]
+pub(crate) struct CachedProxy {
+    pub proxy: ProxyPlan,
+    /// `None`: the step stores nothing, and only invalidates what an unsafe method changed.
+    pub cache: Option<CachePlan>,
+}
+
+/// `proxy.cache`.
+#[derive(Debug)]
+pub(crate) struct CachePlan {
+    /// A digest of what the config says about the requests the step sends. Steps with the same
+    /// one send the same request for the same URL, so they share responses.
+    pub step: [u8; 32],
+    /// The freshness lifetime, in seconds, of responses that state none, by status.
+    pub ttl: Box<[(u16, u32)]>,
+    pub stale_while_revalidate: u32,
+    pub stale_if_error: u32,
+    /// Templates whose expansions are part of the key.
+    pub by: Box<[Template]>,
+    /// The ops of [`ProxyPlan::headers`] whose expansions are part of the key, by index.
+    pub keyed: Box<[usize]>,
+    /// The fields the step writes that tell the client's address. A response chosen by one of
+    /// these is not stored.
+    pub written: Box<[HeaderName]>,
+    /// The largest body stored.
+    pub max_object: usize,
+    /// Add `Cache-Status`.
+    pub status_header: bool,
+}
+
+/// What the store of the response cache is across reloads: the same one stays as it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StoreSpec {
+    /// Bytes of responses.
+    pub size: usize,
 }
 
 /// The fields a proxy step writes itself, each one only when its `headers` does not name it.

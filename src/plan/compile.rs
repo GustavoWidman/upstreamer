@@ -23,10 +23,11 @@
 //!    when some site serves `metrics`.
 //!
 //! Each feature's lowering lives in a child module: `upstream.rs` (proxy targets),
-//! `limit.rs` (`limit` steps), `key.rs` (request keys), `labels.rs` (route slots, `metrics`,
+//! `limit.rs` (`limit` steps), `cache.rs` (`[cache]`, `proxy.cache`), `key.rs` (request keys), `labels.rs` (route slots, `metrics`,
 //! `Observe`), `trust.rs` (`trustedProxies`), `acme.rs` (`tls.acme`).
 
 mod acme;
+mod cache;
 mod key;
 mod labels;
 mod limit;
@@ -89,6 +90,13 @@ pub(crate) fn compile(
         };
         c.trust = c.trusted_proxies(spec, &at);
     }
+    if let Some(settings) = &config.cache {
+        let at = Where {
+            file: None,
+            ptr: "/cache".to_owned(),
+        };
+        c.cache_settings(settings, &at);
+    }
     let mut sites: Vec<SitePlan> = Vec::new();
     for (i, site) in config.sites.iter().enumerate() {
         sites.push(c.site(site, &config.listen, &format!("/sites/{i}")));
@@ -96,6 +104,7 @@ pub(crate) fn compile(
     let derived = c.listeners(config, &mut sites);
     c.observe(&mut sites);
     c.limits(&config.limits);
+    let store = c.cache_store(config.cache.is_some());
     c.locate_fragment_diagnostics();
     if c.diags.iter().any(Diagnostic::is_error) {
         return Err(c.diags);
@@ -115,6 +124,7 @@ pub(crate) fn compile(
         pools: pools.into(),
         sources: sources.into(),
         limits: c.limits.into(),
+        cache: store,
         routes: c.routes.into(),
         metrics: c.metrics,
         trust: c.trust,
@@ -161,6 +171,7 @@ struct Compiler<'s> {
     access_logs: Vec<PathBuf>,
     /// Limit tables, by `LimitId`.
     limits: Vec<LimitSpec>,
+    cache: cache::Settings,
     /// Request series labels, by `RouteSlot`; slot 0 is ("", "").
     routes: Vec<RouteLabel>,
     /// A `metrics` step was compiled.
@@ -195,6 +206,8 @@ struct Site {
     /// `limit` steps with a constant key and no `when` on them or around them, met so far:
     /// they take a token from every request that reaches them, scrapes included.
     unguarded_limits: Vec<Where>,
+    /// Some step of the main routes is cached.
+    cached: bool,
 }
 
 /// A value's location: its file (`None`: the config) and JSON pointer.
@@ -241,6 +254,7 @@ impl<'s> Compiler<'s> {
             fragments: Vec::new(),
             access_logs: Vec::new(),
             limits: Vec::new(),
+            cache: cache::Settings::default(),
             routes: vec![RouteLabel {
                 site: "".into(),
                 route: "".into(),
@@ -322,7 +336,10 @@ impl<'s> Compiler<'s> {
         let ctx = Ctx {
             in_error_route: false,
         };
-        let routes = self.block(&site.routes, BlockKind::Seq, ctx, &at.at("routes"));
+        let mut routes = self.block(&site.routes, BlockKind::Seq, ctx, &at.at("routes"));
+        if self.site.cached {
+            cache::invalidating(&mut routes);
+        }
         let mut errors = self.error_routes(&site.errors, &at.at("errors"));
         errors.append(&mut self.site.fragment_errors);
         let access_log = site
@@ -616,7 +633,8 @@ impl<'s> Compiler<'s> {
             }
             A::Proxy(spec) => {
                 let proxy = self.proxy(spec, at, scope)?;
-                Action::Answer(Terminal::Proxy(proxy), self.slot(ctx))
+                let terminal = self.cached(spec, proxy, ctx, &at.at("proxy"), scope)?;
+                Action::Answer(terminal, self.slot(ctx))
             }
             A::Files(spec) => {
                 let files = self.files(spec, at, scope)?;
