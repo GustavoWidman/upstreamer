@@ -1,0 +1,354 @@
+//! The response cache on disk (`cache.path`) through the real binary: what is read back from it,
+//! what a reload does with it, and what happens when the disk or another process is in the way.
+
+mod support;
+
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use support::clients::{H2, H3, h1_tls_get, reserve_udp};
+use support::{Origin, Proxy, Request, Response, eventually, payload, site};
+
+const HOST: &str = "disk.test";
+const SMALL: usize = 20_000;
+const LARGE: usize = 3_000_000;
+
+/// An origin whose response to `/<length>/<anything>` has a body that long, which begins with the
+/// number of the request. It confirms whatever it is asked to.
+struct Pages {
+    origin: Origin,
+    seen: Arc<Mutex<Vec<Request>>>,
+}
+
+impl Pages {
+    fn new(lines: &'static str) -> Pages {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let origin = Origin::answering({
+            let seen = seen.clone();
+            move |request: &Request| {
+                let path = request.line().split(' ').nth(1).unwrap();
+                let len = path.split('/').nth(1).unwrap().parse().unwrap();
+                let mut seen = seen.lock().unwrap();
+                seen.push(request.clone());
+                if request.header("if-none-match").is_some() {
+                    return format!("HTTP/1.1 304 Not Modified\r\n{lines}\r\n\r\n").into_bytes();
+                }
+                let mut body = payload(len);
+                let number = format!("{} ", seen.len());
+                body[..number.len()].copy_from_slice(number.as_bytes());
+                let mut out =
+                    format!("HTTP/1.1 200 OK\r\n{lines}\r\nContent-Length: {len}\r\n\r\n")
+                        .into_bytes();
+                out.extend_from_slice(&body);
+                out
+            }
+        });
+        Pages { origin, seen }
+    }
+
+    fn lasting() -> Pages {
+        Pages::new("Cache-Control: max-age=600")
+    }
+
+    fn count(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+
+    fn routes(&self) -> Value {
+        json!([{ "proxy": { "to": self.origin.url(), "cache": true } }])
+    }
+
+    fn site(&self) -> Value {
+        site(self.routes())
+    }
+
+    /// A proxy whose cache is in `dir`, once that is open.
+    fn cached(&self, dir: &Path) -> Proxy {
+        let proxy = Proxy::start_with(self.site(), on_disk(dir));
+        self.opened(&proxy);
+        proxy
+    }
+
+    /// Waits until the cache stores something.
+    fn opened(&self, proxy: &Proxy) {
+        eventually("the cache opens", || is_hit(&get(proxy, "/100/probe")));
+    }
+}
+
+fn on_disk(dir: &Path) -> Value {
+    json!({ "cache": { "path": dir, "size": "64MiB" } })
+}
+
+fn get(proxy: &Proxy, path: &str) -> Response {
+    proxy.client().get(path)
+}
+
+fn is_hit(response: &Response) -> bool {
+    assert_eq!(response.status, 200);
+    response.header("age").is_some()
+}
+
+/// The files that bodies are in.
+fn segments(dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).unwrap();
+    let paths = entries.map(|entry| entry.unwrap().path());
+    paths
+        .filter(|path| path.extension().is_some_and(|e| e == "seg"))
+        .collect()
+}
+
+/// Cuts every file short, as a disk that lost it would.
+fn damage(dir: &Path) {
+    let files = segments(dir);
+    assert!(!files.is_empty());
+    for path in files {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(0).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bodies_come_back_whole_over_every_protocol() {
+    let pages = Pages::lasting();
+    let dir = tempfile::tempdir().unwrap();
+    let port = reserve_udp();
+    let mut sites = pages.site();
+    sites.as_array_mut().unwrap().push(json!({
+        "name": "tls",
+        "hosts": [HOST],
+        "listen": [port.addr],
+        "tls": {
+            "cert": "/nonexistent/disk.crt",
+            "key": "/nonexistent/disk.key",
+            "redirectHttp": false,
+            "http3": true,
+        },
+        "routes": pages.routes(),
+    }));
+    let proxy = Proxy::start_with(sites, on_disk(dir.path()));
+    pages.opened(&proxy);
+    let mut h2 = H2::connect(port.addr, HOST).await.unwrap();
+    let mut h3 = H3::connect(port.addr, HOST).await.unwrap();
+    let mut h1 = proxy.client();
+    for len in [500, 65_536, 65_537, 300_000, LARGE] {
+        let path = format!("/{len}/page");
+        let first = h1.get(&path).body;
+        assert_eq!(first.len(), len);
+        let whole = [
+            h2.get(&path).await.unwrap().body,
+            h3.get(&path).await.unwrap().body,
+            h1_tls_get(port.addr, HOST, &path).unwrap().body,
+        ];
+        let before = pages.count();
+        for _ in 0..2 {
+            assert!(h1.get(&path).body == first, "{path} over HTTP/1.1");
+            assert!(
+                h2.get(&path).await.unwrap().body == whole[0],
+                "{path} over HTTP/2"
+            );
+            assert!(
+                h3.get(&path).await.unwrap().body == whole[1],
+                "{path} over HTTP/3"
+            );
+            let tls = h1_tls_get(port.addr, HOST, &path).unwrap().body;
+            assert!(tls == whole[2], "{path} over TLS");
+        }
+        let part = format!("GET {path} HTTP/1.1\r\nHost: test\r\nRange: bytes=100-399\r\n\r\n");
+        let part = h1.roundtrip(&part);
+        assert_eq!(part.status, 206);
+        assert!(part.body == first[100..400]);
+        assert_eq!(pages.count(), before, "{path} is a hit for all");
+    }
+    assert!(!segments(dir.path()).is_empty());
+}
+
+/// Small ones are read before their head is sent, so the client sees nothing of it.
+#[test]
+fn a_small_body_that_cannot_be_read_is_asked_of_the_origin_again() {
+    let pages = Pages::lasting();
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = pages.cached(dir.path());
+    let path = format!("/{SMALL}/a");
+    let first = get(&proxy, &path).body;
+    damage(dir.path());
+    let again = get(&proxy, &path);
+    assert!(!is_hit(&again));
+    assert_eq!(again.body.len(), SMALL);
+    assert!(again.body != first);
+    let hit = get(&proxy, &path);
+    assert!(is_hit(&hit) && hit.body == again.body, "stored anew");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_body_that_cannot_be_read_is_cut_and_not_served_again() {
+    let pages = Pages::lasting();
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = pages.cached(dir.path());
+    let path = format!("/{LARGE}/a");
+    get(&proxy, &path);
+    assert!(is_hit(&get(&proxy, &path)));
+    damage(dir.path());
+    let mut client = proxy.client();
+    client
+        .send(format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n").as_bytes())
+        .unwrap();
+    assert!(client.head().unwrap().contains(&LARGE.to_string()));
+    assert!(client.rest().len() < LARGE, "the connection ends");
+    assert!(!is_hit(&get(&proxy, &path)));
+    let hit = get(&proxy, &path);
+    assert!(is_hit(&hit) && hit.body.len() == LARGE);
+}
+
+/// The origin would confirm the stored response, whose body is not there to be sent.
+#[test]
+fn a_response_to_validate_that_cannot_be_read_is_asked_for_whole() {
+    let pages = Pages::new("Cache-Control: no-cache\r\nETag: \"a\"");
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = Proxy::start_with(pages.site(), on_disk(dir.path()));
+    let path = format!("/{SMALL}/a");
+    let conditional = || {
+        let seen = pages.seen.lock().unwrap();
+        seen.last().unwrap().header("if-none-match").is_some()
+    };
+    eventually("it is stored", || {
+        get(&proxy, &path);
+        conditional()
+    });
+    // The core that answers next has not read the body yet, or has it in memory.
+    damage(dir.path());
+    for _ in 0..16 {
+        let asked = pages.count();
+        assert_eq!(get(&proxy, &path).body.len(), SMALL);
+        assert_eq!(pages.count(), asked + 1);
+    }
+}
+
+/// `sendfile` reports the end of a client as it does that of a disk.
+#[test]
+fn a_client_that_leaves_in_a_body_does_not_cost_the_cache_the_file() {
+    let pages = Pages::lasting();
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = pages.cached(dir.path());
+    let path = format!("/{LARGE}/a");
+    let whole = get(&proxy, &path).body;
+    let asked = pages.count();
+    for _ in 0..20 {
+        let mut client = proxy.client();
+        client
+            .send(format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n").as_bytes())
+            .unwrap();
+        client.head().unwrap();
+        // Closed with bytes it has not read, so the proxy is sent a reset.
+        client.bytes(1000);
+        drop(client);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(get(&proxy, &path).body == whole);
+    assert_eq!(pages.count(), asked);
+}
+
+#[test]
+fn a_reload_keeps_the_cache_on_disk_and_another_path_starts_empty() {
+    let pages = Pages::lasting();
+    let dirs = tempfile::tempdir().unwrap();
+    let (a, b) = (dirs.path().join("a"), dirs.path().join("deep/b"));
+    let proxy = pages.cached(&a);
+    let path = format!("/{SMALL}/a");
+    let to = |sites: Value, cache: Value| {
+        proxy.rewrite_with(sites, json!({ "cache": cache }));
+        proxy.reload();
+    };
+    let kept = |kept: bool| assert_eq!(is_hit(&get(&proxy, &path)), kept);
+    kept(false);
+    // Another size applies to the cache there is, and so does everything else.
+    for size in ["32MiB", "128MiB"] {
+        let mut sites = pages.site();
+        sites[0]["name"] = json!(size);
+        to(sites, json!({ "path": a, "size": size, "memory": "9MiB" }));
+        kept(true);
+    }
+    // To another path and back.
+    let whole = get(&proxy, &path).body;
+    to(pages.site(), json!({ "path": b }));
+    eventually("the files at the first path go", || segments(&a).is_empty());
+    pages.opened(&proxy);
+    kept(false);
+    kept(true);
+    assert!(get(&proxy, &path).body != whole);
+    to(pages.site(), json!({ "path": a }));
+    pages.opened(&proxy);
+    kept(false);
+    kept(true);
+    eventually("the files at the second path go", || {
+        segments(&b).is_empty()
+    });
+    // The last cached step goes, and comes back.
+    let plain = site(json!([{ "proxy": pages.origin.url() }]));
+    to(plain, json!({ "path": a }));
+    kept(false);
+    kept(false);
+    eventually("no file is left", || segments(&a).is_empty());
+    to(pages.site(), json!({ "path": a }));
+    pages.opened(&proxy);
+    kept(false);
+    kept(true);
+}
+
+#[test]
+fn a_reload_to_a_smaller_size_evicts_the_rest() {
+    let pages = Pages::lasting();
+    let dir = tempfile::tempdir().unwrap();
+    let proxy = pages.cached(dir.path());
+    for i in 0..20 {
+        get(&proxy, &format!("/{}/{i}", 1_000_000));
+    }
+    let held = || -> u64 {
+        let files = segments(dir.path());
+        let lengths = files.iter().filter_map(|path| path.metadata().ok());
+        lengths.map(|file| file.len()).sum()
+    };
+    assert!(held() >= 20_000_000);
+    let top = json!({ "cache": { "path": dir.path(), "size": "8MiB" } });
+    proxy.rewrite_with(pages.site(), top);
+    proxy.reload();
+    eventually("the rest is evicted", || held() <= 8 << 20);
+    assert!(is_hit(&get(&proxy, "/1000000/19")));
+    assert!(!is_hit(&get(&proxy, "/1000000/0")));
+}
+
+/// Another process on the same path is a proxy without a cache until the first one ends.
+#[test]
+fn one_process_at_a_time_has_the_directory() {
+    let pages = Pages::lasting();
+    let dir = tempfile::tempdir().unwrap();
+    let mut first = pages.cached(dir.path());
+    let path = format!("/{LARGE}/a");
+    let whole = get(&first, &path).body;
+    let second = Proxy::start_with(pages.site(), on_disk(dir.path()));
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!is_hit(&get(&second, &path)));
+        let hit = get(&first, &path);
+        assert!(is_hit(&hit) && hit.body == whole);
+    }
+    first.signal(libc::SIGTERM);
+    assert!(first.exit_within(Duration::from_secs(5)).unwrap().success());
+    pages.opened(&second);
+}
+
+/// A directory that cannot be used costs the cache and nothing else.
+#[test]
+fn a_path_that_is_no_directory_leaves_a_proxy_without_a_cache() {
+    let pages = Pages::lasting();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let mut proxy = Proxy::start_with(pages.site(), on_disk(file.path()));
+    let path = format!("/{SMALL}/a");
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!is_hit(&get(&proxy, &path)));
+    }
+    proxy.signal(libc::SIGTERM);
+    assert!(proxy.exit_within(Duration::from_secs(5)).unwrap().success());
+}
