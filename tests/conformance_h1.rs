@@ -107,6 +107,22 @@ fn malformed_and_ambiguous_heads_get_400_and_a_close() {
         ("Host with a path", b"GET / HTTP/1.1\r\nHost: a/b\r\n\r\n"),
         ("Host with userinfo", b"GET / HTTP/1.1\r\nHost: u@test\r\n\r\n"),
         (
+            "Host with a port that is no number",
+            b"GET / HTTP/1.1\r\nHost: test:abc\r\n\r\n",
+        ),
+        (
+            "Host with a list",
+            b"GET / HTTP/1.1\r\nHost: test:1,other\r\n\r\n",
+        ),
+        (
+            "Host with text after an address",
+            b"GET / HTTP/1.1\r\nHost: [::1]test\r\n\r\n",
+        ),
+        (
+            "absolute-form with a port that is no number",
+            b"GET http://test:1,other/ HTTP/1.1\r\nHost: test\r\n\r\n",
+        ),
+        (
             "absolute-form with userinfo",
             b"GET http://u@test/ HTTP/1.1\r\nHost: test\r\n\r\n",
         ),
