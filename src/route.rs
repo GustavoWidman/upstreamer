@@ -19,13 +19,14 @@ use crate::msg::{HeaderName, Status};
 use crate::plan::cond::Test;
 use crate::plan::template::{MAX_CAPTURE, decoded_eq, query_values};
 use crate::plan::{
-    Action, Block, BlockKind, Cond, FileProbe, FilesPlan, HeaderOp, Plan, ProxyPlan, RegexId,
-    SitePlan, Terminal,
+    Action, Block, BlockKind, CachedProxy, Cond, FileProbe, FilesPlan, HeaderOp, Plan, ProxyPlan,
+    RegexId, SitePlan, Terminal,
 };
 use crate::runtime::RegexCaches;
 use regex_automata::Input;
 use regex_automata::util::primitives::NonMaxUsize;
 use smallvec::SmallVec;
+use std::sync::Arc;
 
 /// Core-local state routing may consult.
 pub(crate) struct Effects<'c> {
@@ -41,6 +42,8 @@ pub(crate) struct Effects<'c> {
 #[derive(Debug)]
 pub(crate) enum Outcome<'p> {
     Proxy(&'p ProxyPlan),
+    /// Answered by `cache::answer`.
+    Cached(&'p Arc<CachedProxy>),
     Files {
         plan: &'p FilesPlan,
         root: ASpan,
@@ -349,6 +352,7 @@ fn request_headers(ops: &[HeaderOp], ex: &mut Exchange) {
 fn answer<'p>(terminal: &'p Terminal, ex: &mut Exchange) -> Outcome<'p> {
     match terminal {
         Terminal::Proxy(plan) => Outcome::Proxy(plan),
+        Terminal::Cached(plan) => Outcome::Cached(plan),
         Terminal::Files(plan) => Outcome::Files {
             plan,
             root: plan.root.expand(ex),
@@ -814,6 +818,7 @@ mod tests {
                 }
                 s
             }
+            Outcome::Cached(cached) => describe(plan, &Outcome::Proxy(&cached.proxy), ex),
             Outcome::Files { root, .. } => format!("files {}", text(*root)),
             Outcome::Respond { status, body } => {
                 format!("respond {} {}", status.code(), text(*body))

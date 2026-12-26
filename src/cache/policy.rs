@@ -338,7 +338,7 @@ pub(crate) fn storable(
 }
 
 /// The statuses stored: final, understood by this cache, and answering for the whole resource.
-fn status_is_stored(code: u16) -> bool {
+pub(crate) fn status_is_stored(code: u16) -> bool {
     matches!(
         code,
         200 | 203 | 204 | 300 | 301 | 302 | 307 | 308 | 404 | 405 | 410 | 414 | 501

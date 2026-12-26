@@ -132,7 +132,12 @@ async fn answer(
     log: &mut Option<Started>,
     resp: &mut Response,
 ) -> Result<(), Status> {
+    let outcome = match outcome {
+        Outcome::Cached(plan) => Outcome::Proxy(&plan.proxy),
+        outcome => outcome,
+    };
     *resp = match outcome {
+        Outcome::Cached(_) => unreachable!("proxied above"),
         Outcome::Proxy(plan) => {
             if let Some(status) = proxy::final_recipient(ex) {
                 *resp = bare(ex, status);
