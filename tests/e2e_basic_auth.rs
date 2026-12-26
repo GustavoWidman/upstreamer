@@ -38,7 +38,11 @@ fn threads() -> usize {
 async fn a_user_passes_and_the_origin_is_told_the_name_alone() {
     let origin = Noting::echo();
     let all = everywhere(
-        json!([auth(json!({ "userHeader": "Remote-User" })), { "proxy": origin.url() }]),
+        json!([
+            { "requestHeaders": { "Remote-User": "nobody yet" } },
+            auth(json!({ "userHeader": "Remote-User" })),
+            { "proxy": origin.url() },
+        ]),
         json!([]),
     );
     // The second round is of remembered logins.

@@ -1061,7 +1061,7 @@ proxy = "http://127.0.0.1:3000"
 |---|---|---|
 | `users` | | `{ name = "hash" }`, a map from names to the hashes of their passwords |
 | `usersFile` | | instead of `users`, the absolute path of a file with a `name:hash` line for each user, as `htpasswd` writes it. Empty lines and those that start with `#` are left out |
-| `realm` | `"restricted"` | what is asked for a password. Browsers send one that was right to the whole host, and some show the realm |
+| `realm` | `"restricted"` | what the password is for. Some browsers show it, and they may send a password that was right wherever the host asks with the same realm |
 | `userHeader` | none | the request field that tells the origin the user's name |
 | `forwardAuthorization` | `false` | leave the `Authorization` field, with the password, in the request to the origin |
 
