@@ -39,6 +39,9 @@ pub(super) struct State {
     accept_bi: Option<Waker>,
     accept_uni: Option<Waker>,
     open_uni: Option<Waker>,
+    delivered: Option<Waker>,
+    /// How many streams this side opened and has not ended.
+    own_streams: usize,
     readers: FxHashMap<StreamId, Waker>,
     writers: FxHashMap<StreamId, Waker>,
 }
@@ -53,6 +56,7 @@ impl State {
             &mut self.accept_bi,
             &mut self.accept_uni,
             &mut self.open_uni,
+            &mut self.delivered,
         ];
         let streams = self.readers.drain().chain(self.writers.drain());
         waiting
@@ -60,6 +64,12 @@ impl State {
             .filter_map(Option::take)
             .chain(streams.map(|(_, waker)| waker))
             .collect()
+    }
+
+    /// Whether the client has yet to acknowledge some stream up to its end or its reset. One that
+    /// this side opened counts only once it has ended.
+    fn undelivered(&mut self) -> bool {
+        self.error.is_none() && self.proto.streams().send_streams() > self.own_streams
     }
 }
 
@@ -138,6 +148,10 @@ impl Conn {
                 waker.wake();
             }
         }
+        if state.delivered.is_some() && !state.undelivered() {
+            woken = true;
+            state.delivered.take().into_iter().for_each(Waker::wake);
+        }
         woken
     }
 }
@@ -184,6 +198,8 @@ impl Connection {
                 accept_bi: None,
                 accept_uni: None,
                 open_uni: None,
+                delivered: None,
+                own_streams: 0,
                 readers: FxHashMap::default(),
                 writers: FxHashMap::default(),
             }),
@@ -216,6 +232,19 @@ impl Connection {
         self.0.state.borrow().proto.stats()
     }
 
+    /// Resolves once the client has acknowledged every stream up to its end, or the connection is
+    /// over. For one task at a time.
+    pub(crate) async fn delivered(&self) {
+        poll_fn(|cx| {
+            let mut state = self.0.state.borrow_mut();
+            if !state.undelivered() {
+                return Poll::Ready(());
+            }
+            wait(&mut state.delivered, cx)
+        })
+        .await
+    }
+
     pub(crate) fn close(&self, code: VarInt, reason: &[u8]) {
         self.0.close(code, Bytes::copy_from_slice(reason));
     }
@@ -234,7 +263,10 @@ impl Connection {
                 return Poll::Ready(Err(Gone));
             }
             match state.proto.streams().open(Dir::Uni) {
-                Some(id) => Poll::Ready(Ok(SendStream::new(self, id))),
+                Some(id) => {
+                    state.own_streams += 1;
+                    Poll::Ready(Ok(SendStream::new(self, id)))
+                }
                 None => wait(&mut state.open_uni, cx),
             }
         })
@@ -358,7 +390,7 @@ impl SendStream {
             Err(FinishError::ClosedStream) => Err(Gone),
         };
         drop(state);
-        self.ended = true;
+        self.end();
         finished?;
         self.conn.0.wake();
         Ok(())
@@ -366,13 +398,19 @@ impl SendStream {
 
     /// Abandons the stream and what of it is not delivered.
     pub(crate) fn reset(&mut self, code: VarInt) {
-        self.ended = true;
+        self.end();
         let mut state = self.conn.0.state.borrow_mut();
         // An error says the stream is finished or reset already.
         let reset = state.proto.send_stream(self.id).reset(code);
         drop(state);
         if reset.is_ok() {
             self.conn.0.wake();
+        }
+    }
+
+    fn end(&mut self) {
+        if !std::mem::replace(&mut self.ended, true) && self.id.dir() == Dir::Uni {
+            self.conn.0.state.borrow_mut().own_streams -= 1;
         }
     }
 }

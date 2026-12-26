@@ -348,6 +348,31 @@ fn a_reset_stream_stays_broken() {
     });
 }
 
+/// What a stream carries is delivered once the client acknowledged its end. A stream the server
+/// opened and goes on with, as HTTP/3 does with its control stream, holds nothing up.
+#[test]
+fn a_connection_knows_when_its_streams_are_delivered() {
+    on_core(async {
+        let Pair { conn, client, .. } = pair(transport(IDLE)).await;
+        let waits = || {
+            let mut cx = Context::from_waker(Waker::noop());
+            std::pin::pin!(conn.delivered()).poll(&mut cx).is_pending()
+        };
+        let mut own = conn.open_uni().await.unwrap();
+        assert!(!waits(), "a stream of the server's lasts");
+        let (mut up, _down) = client.open_bi().await.unwrap();
+        up.write_all(b"request").await.unwrap();
+        let (mut send, _recv) = conn.accept_bi().await.unwrap();
+        assert!(waits(), "the answer is still to come");
+        send.finish().unwrap();
+        assert!(waits(), "its end is not acknowledged");
+        conn.delivered().await;
+        own.finish().unwrap();
+        assert!(waits(), "a stream of the server's ended");
+        conn.delivered().await;
+    });
+}
+
 /// A task that waits at a connection is held once, however often it is polled.
 #[test]
 fn a_waiting_task_is_held_once() {
