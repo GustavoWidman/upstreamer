@@ -904,6 +904,29 @@ async fn no_user_gets_the_page_stored_for_another() {
 }
 
 #[test]
+fn a_field_under_another_name_tells_stored_pages_apart_by_its_value() {
+    let sso = Noting::sso();
+    let origin = Noting::answering(|request| {
+        let who = values(&request.head, "x-webauth-user").join("|");
+        answer("200 OK", "Cache-Control: max-age=60", &who)
+    });
+    let proxy = Proxy::start(site(json!([
+        { "forwardAuth": { "to": sso.url(), "copyHeaders": { "X-WEBAUTH-USER": "Remote-User" } } },
+        { "proxy": { "to": origin.url(), "cache": true } },
+    ])));
+    for round in 0..2 {
+        for user in ["alice", "bob"] {
+            // Whatever a client puts under either name changes nothing.
+            let lines = format!("Cookie: session={user}\nX_Webauth_User: root\nRemote-User: root");
+            let reply = get(&proxy, "/", &lines);
+            assert_eq!(reply.text(), user);
+            assert_eq!(reply.header("age").is_some(), round > 0);
+        }
+        assert_eq!(origin.count(), 2);
+    }
+}
+
+#[test]
 fn an_auth_servers_cookie_is_not_stored_with_the_page() {
     let first = Mutex::new(true);
     let sso = Noting::answering(move |_| match std::mem::take(&mut *first.lock().unwrap()) {
