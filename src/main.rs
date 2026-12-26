@@ -244,7 +244,11 @@ fn reloaded(outcome: Result<String, ReloadError>, under_service_manager: bool) -
 /// costs at run time (nothing is said about a feature the config does not use).
 fn summary(report: &CheckReport) -> String {
     let costs = &report.costs;
-    let mut line = format!("ok: {} sites, {} steps", report.sites, report.steps);
+    let mut line = format!(
+        "ok: {}, {}",
+        count(report.sites, "site"),
+        count(report.steps, "step")
+    );
     if costs.pools > 0 {
         line += &format!(
             ", {} ({}, {} probed)",

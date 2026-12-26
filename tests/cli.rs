@@ -155,7 +155,7 @@ fn check_reads_toml_by_extension() {
     );
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
-        "ok: 1 sites, 1 steps\n"
+        "ok: 1 site, 1 step\n"
     );
 
     let out = upstreamer(&["check", "--config", &example("metrics")]);
