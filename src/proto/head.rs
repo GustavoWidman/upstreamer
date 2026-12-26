@@ -558,15 +558,23 @@ mod tests {
         assert_eq!(verdict(Wire::H3, &empty_host), Verdict::Malformed);
     }
 
-    /// What neither protocol routes: an authority with userinfo, which would pick a site by
-    /// the text before its first `:`, and a path that climbs out of the root.
+    /// What neither protocol routes: an authority that names more than a host and a port, whose
+    /// site would be picked by a part of it, and a path that climbs out of the root.
     #[test]
     fn an_authority_or_a_path_that_cannot_be_routed_is_answered_400() {
         for wire in [Wire::H2, Wire::H3] {
-            let userinfo = get(Some("a.example:x@b.example"), &[]);
-            assert_eq!(verdict(wire, &userinfo), BAD_REQUEST);
-            let host = get(None, &[("host", "a.example:x@b.example")]);
-            assert_eq!(verdict(wire, &host), BAD_REQUEST);
+            for authority in [
+                "a.example:x@b.example",
+                "a.example:abc",
+                "a.example:1,b.example",
+                "[::1]b.example",
+                "[::1",
+            ] {
+                let given = get(Some(authority), &[]);
+                assert_eq!(verdict(wire, &given), BAD_REQUEST, "{authority}");
+                let host = get(None, &[("host", authority)]);
+                assert_eq!(verdict(wire, &host), BAD_REQUEST, "{authority}");
+            }
             for path in ["/../x", "x", "/a b", "/a#b"] {
                 let fields = [
                     (":method", "GET"),

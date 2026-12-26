@@ -363,11 +363,32 @@ impl Known {
     }
 }
 
-/// Whether `value` consists of RFC 3986 authority characters (reg-name, IP literal, port),
-/// without userinfo: the routing host is the text before its first `:`, and an origin reads
-/// the same text as its Host.
+/// Whether `value` is an RFC 3986 authority without userinfo: a host (reg-name or IP literal)
+/// and at most a `:` with a number, or with nothing, after it. The host picks the site, and an
+/// origin that reads the whole value must find no other host in it.
 pub(crate) fn is_authority(value: &[u8]) -> bool {
-    value.iter().all(|&b| AUTHORITY[usize::from(b)])
+    let named = |b: &u8| REG_NAME[usize::from(*b)];
+    let end = value.iter().position(|b| !named(b)).unwrap_or(value.len());
+    match &value[end..] {
+        [] => true,
+        [b':', port @ ..] => port.iter().all(u8::is_ascii_digit),
+        [b'[', ..] if end == 0 => {
+            let (host, port) = split_port(value);
+            matches!(host, [b'[', ip @ .., b']'] if ip.iter().all(|b| named(b) || *b == b':'))
+                && matches!(port, [] | [b':', ..])
+                && port.iter().skip(1).all(u8::is_ascii_digit)
+        }
+        _ => false,
+    }
+}
+
+/// The host of an authority, IPv6 brackets kept, and what follows it: the port with its `:`.
+fn split_port(authority: &[u8]) -> (&[u8], &[u8]) {
+    let end = match authority.first() {
+        Some(b'[') => authority.iter().position(|&b| b == b']').map(|i| i + 1),
+        _ => authority.iter().position(|&b| b == b':'),
+    };
+    authority.split_at(end.unwrap_or(authority.len()))
 }
 
 /// RFC 9110 `tchar`.
@@ -375,7 +396,7 @@ pub(crate) fn is_tchar(b: u8) -> bool {
     TCHAR[usize::from(b)]
 }
 
-const AUTHORITY: [bool; 256] = alphanumeric_and(b"-._~!$&'()*+,;=:[]%");
+const REG_NAME: [bool; 256] = alphanumeric_and(b"-._~!$&'()*+,;=%");
 const TCHAR: [bool; 256] = alphanumeric_and(b"!#$%&'*+-.^_`|~");
 
 /// A byte class as a table: a lookup per byte, where testing membership in `extra` would
@@ -1343,16 +1364,7 @@ impl RequestHead {
 
 /// The host of an authority: port and a trailing dot removed, IPv6 brackets kept.
 fn host_of(authority: &[u8]) -> &[u8] {
-    let host = match authority.first() {
-        Some(b'[') => authority
-            .iter()
-            .position(|&b| b == b']')
-            .map_or(authority, |i| &authority[..=i]),
-        _ => authority
-            .iter()
-            .position(|&b| b == b':')
-            .map_or(authority, |i| &authority[..i]),
-    };
+    let (host, _) = split_port(authority);
     host.strip_suffix(b".").unwrap_or(host)
 }
 
@@ -1746,6 +1758,17 @@ mod tests {
         h.push_field(b"x-custom", b"two");
         h.set_host(host.as_bytes());
         h
+    }
+
+    proptest! {
+        #[test]
+        fn an_authority_is_a_host_and_at_most_a_port(
+            value in "[a-c1.,%]{0,3}[a1:@/ \\[\\]]{0,4}[:\\]]{0,2}[0-9a]{0,2}",
+        ) {
+            let grammar = r"^([\w.~!$&'()*+,;=%-]*|\[[\w.~!$&'()*+,;=%:-]*\])(:[0-9]*)?$";
+            let grammar = regex_automata::meta::Regex::new(grammar).unwrap();
+            prop_assert_eq!(is_authority(value.as_bytes()), grammar.is_match(&value));
+        }
     }
 
     #[test]
