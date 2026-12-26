@@ -10,7 +10,9 @@
 
 mod forward;
 #[allow(dead_code)]
-mod password;
+pub(crate) mod logins;
+#[allow(dead_code)]
+pub(crate) mod password;
 
 use crate::body::RequestBody;
 use crate::exchange::{Auth, AuthResult, Exchange};
