@@ -970,6 +970,31 @@ fn a_response_that_varies_on_the_clients_address_is_not_stored() {
     assert_eq!(get(&proxy, "/", "").text(), "2");
 }
 
+/// Its client may be the only one that can read it.
+#[test]
+fn an_encoded_response_varies_on_accept_encoding_unsaid() {
+    let origin = Noting::answering(|request| match request.header("accept-encoding") {
+        Some(coding) => ok(
+            &format!("Cache-Control: max-age=60\nContent-Encoding: {coding}"),
+            coding,
+        ),
+        None => ok("Cache-Control: max-age=60", "plain"),
+    });
+    let proxy = origin.cached(json!(true));
+    for _ in 0..2 {
+        for (lines, body) in [
+            ("Accept-Encoding: zstd", "zstd"),
+            ("Accept-Encoding: gzip", "gzip"),
+        ] {
+            let response = get(&proxy, "/", lines);
+            assert_eq!(response.text(), body);
+            assert_eq!(response.header("vary"), None);
+        }
+    }
+    assert_eq!(origin.count(), 2);
+    assert_eq!(get(&proxy, "/", "").text(), "plain");
+}
+
 #[test]
 fn a_request_with_no_store_may_be_answered_but_leaves_nothing() {
     let origin = Noting::numbering("Cache-Control: max-age=60");
