@@ -819,6 +819,109 @@ fn the_old_process_gives_its_cache_up_when_the_new_one_takes_over() {
     stop_successor(&proxy, new);
 }
 
+/// The new process serves what the old one had stored, without what the last requests of the old
+/// one change, and a client that is slow to read there gets its response whole.
+#[test]
+fn a_cache_on_disk_goes_from_process_to_process() {
+    const LARGE: usize = 30_000_000;
+    let (reached, release) = (Arc::new(AtomicUsize::new(0)), Gate::default());
+    let answered = Arc::new(AtomicUsize::new(0));
+    let origin = Origin::answering({
+        let (reached, release, answered) = (reached.clone(), release.clone(), answered.clone());
+        move |request| {
+            let body = match request.line() {
+                line if line.starts_with("POST") => {
+                    reached.fetch_add(1, Ordering::SeqCst);
+                    release.wait(PATIENCE);
+                    b"done".to_vec()
+                }
+                line if line.contains("/large") => support::payload(LARGE),
+                _ => format!("{}", answered.fetch_add(1, Ordering::SeqCst)).into_bytes(),
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nCache-Control: max-age=600\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            [head.into_bytes(), body].concat()
+        }
+    });
+    let dirs = tempfile::tempdir().unwrap();
+    let (a, b) = (dirs.path().join("a"), dirs.path().join("b"));
+    let sites = support::site(json!([{ "proxy": { "to": origin.url(), "cache": true } }]));
+    let top = |path: &std::path::Path| {
+        json!({
+            "timeouts": { "shutdown": "15s" },
+            "cache": { "path": path, "size": "512MiB" },
+        })
+    };
+    let program = Program::install();
+    let mut proxy = Proxy::start_program(&program.path, sites.clone(), top(&a));
+    let addr = proxy.addr;
+    let is_hit = |path: &str| {
+        let response = Client::connect(addr).get(path);
+        assert_eq!(response.status, 200);
+        response.header("age").is_some()
+    };
+    let opened = || support::eventually("the cache opens", || is_hit("/probe"));
+    let entries = |dir: &std::path::Path, what: &str| {
+        let names = std::fs::read_dir(dir).unwrap();
+        let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        names.filter(|name| name.contains(what)).count()
+    };
+    opened();
+    for path in ["/changed", "/kept", "/large"] {
+        support::eventually("it is stored", || is_hit(path));
+    }
+    // More than the sockets between the two take.
+    let mut reader = Client::connect(addr);
+    let get = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n");
+    reader.send(get("/large").as_bytes()).unwrap();
+    let head = reader.head().unwrap();
+    assert!(support::header(&head, "age").is_some(), "{head}");
+    let mut writer = Client::connect(addr);
+    let post = b"POST /changed HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n";
+    writer.send(post).unwrap();
+    support::eventually("the change reached the origin", || {
+        reached.load(Ordering::SeqCst) == 1
+    });
+
+    program.replace();
+    proxy.signal(libc::SIGHUP);
+    let second = handed_over(&proxy);
+    opened();
+    let before = answered.load(Ordering::SeqCst);
+    assert!(is_hit("/kept") && is_hit("/changed") && is_hit("/large"));
+    assert_eq!(answered.load(Ordering::SeqCst), before);
+    // The old process still runs, and says so.
+    assert_eq!(entries(&a, "gone-"), 1);
+    release.open();
+    assert_eq!(writer.response(false).unwrap().text(), "done");
+    support::eventually("the change is heard", || !is_hit("/changed"));
+    assert!(is_hit("/kept"));
+    assert!(reader.bytes(LARGE) == support::payload(LARGE));
+    drop((reader, writer));
+    let status = proxy.exit_within(PATIENCE).expect("the old process exits");
+    assert!(status.success(), "{status}");
+    support::eventually("its end is heard", || entries(&a, "gone-") == 0);
+    assert!(is_hit("/kept"));
+
+    // What is left at a path is not for a process that did not take over from its last user.
+    let mut last = second;
+    for path in [&b, &a] {
+        proxy.rewrite_with(sites.clone(), top(path));
+        program.replace();
+        proxy.signal(libc::SIGHUP);
+        let next = handed_over(&proxy);
+        support::eventually("the process before is gone", || !runs(last));
+        last = next;
+        opened();
+        assert!(!is_hit("/kept"));
+        assert!(is_hit("/kept"));
+        assert_eq!(entries(path, "index"), 0);
+    }
+    stop_successor(&proxy, last);
+}
+
 /// The client's end of a tunnel through the proxy.
 enum Side {
     Plain(TcpStream),
