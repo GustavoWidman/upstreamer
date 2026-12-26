@@ -542,9 +542,10 @@ async fn a_flood_of_logins_that_are_given_up_stays_in_its_bounds() {
     assert_eq!(get(&all.proxy, "/", &login("eve", "first")).status, 401);
     let (threads_before, memory_before) = footprint(&all.proxy);
 
-    let mut flood = H2::connect(all.port.addr, HOST).await.unwrap();
     let mut most = 0;
     for round in 0..40 {
+        // A connection with many resets is closed (`docs/conformance/http2.md`).
+        let mut flood = H2::connect(all.port.addr, HOST).await.unwrap();
         let mut streams = Vec::new();
         for n in 0..50 {
             let line = login("eve", &format!("{round} {n}"));
@@ -566,7 +567,7 @@ async fn a_flood_of_logins_that_are_given_up_stays_in_its_bounds() {
         assert_eq!(threads, threads_before);
         most = most.max(memory);
     }
-    // A buffer for each thread, one of which was there before, and room for all else.
+    // What each thread hashes in, and room for all else.
     let bound = memory_before + 32 * threads() + 32;
     assert!(most <= bound, "{most} MiB, from {memory_before}");
 
@@ -575,6 +576,10 @@ async fn a_flood_of_logins_that_are_given_up_stays_in_its_bounds() {
     assert_eq!(h3.get("/").await.unwrap().status, 401);
     eventually("the end of the flood", || {
         get(&all.proxy, "/", &login("eve", "last")).status == 401
+    });
+    // And threads that wait hold no memory.
+    eventually("the memory of the flood is given back", || {
+        footprint(&all.proxy).1 <= memory_before + 32
     });
 }
 
