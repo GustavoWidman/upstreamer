@@ -1848,18 +1848,16 @@ fn clients_of_a_trusted_proxy_share_a_response() {
         );
         assert_eq!(origin.count(), asked);
     }
+    // Each core writes its own lines, so they come in any order.
     let lines = logged(&dir.path().join(log), 6);
-    let field = |name: &str| {
-        lines
-            .iter()
-            .map(|line| line[name].clone())
-            .collect::<Vec<_>>()
+    let results = |client: &str| {
+        let of = lines.iter().filter(|line| line["remote_ip"] == client);
+        let mut results: Vec<_> = of.map(|line| line["cache"].to_string()).collect();
+        results.sort();
+        results
     };
-    assert_eq!(field("remote_ip")[1], "192.0.2.2");
-    assert_eq!(
-        field("cache")[..4],
-        [json!("miss"), json!("hit"), json!("hit"), Value::Null]
-    );
+    assert_eq!(results("192.0.2.1"), ["\"hit\"", "\"miss\"", "null"]);
+    assert_eq!(results("192.0.2.2"), ["\"hit\""]);
 }
 
 // ---- What is told of it ----
@@ -1898,7 +1896,6 @@ fn every_way_of_answering_is_told_to_the_client_the_log_and_the_metrics() {
         let response = ask(&proxy, method, path, lines);
         response.header("cache-status").map(str::to_owned)
     };
-    // One connection, so one core writes the log in this order.
     assert_eq!(status("GET", "/plain", ""), None);
     let told = |method, path, lines| status(method, path, lines).expect("Cache-Status");
     assert_eq!(
@@ -1962,11 +1959,16 @@ fn every_way_of_answering_is_told_to_the_client_the_log_and_the_metrics() {
         let labels = format!("{{site=\"test\",route=\"pages\",result=\"{result}\"}}");
         sample(&format!("upstreamer_cache_requests_total{labels}"))
     };
-    eventually("every core has published", || result("bypass") == Some(2));
-    assert_eq!(result("hit"), Some(1));
-    assert_eq!(result("miss"), Some(2));
-    assert_eq!(result("stale"), Some(1));
-    assert_eq!(result("revalidated"), Some(1));
+    let expected = [
+        ("bypass", 2),
+        ("hit", 1),
+        ("miss", 2),
+        ("stale", 1),
+        ("revalidated", 1),
+    ];
+    eventually("every core has published", || {
+        expected.iter().all(|&(name, n)| result(name) == Some(n))
+    });
     // The POST removed both variants, and the request after it stored nothing.
     assert_eq!(sample("upstreamer_cache_objects"), Some(0));
     assert!(sample("upstreamer_cache_bytes") > Some(0));
