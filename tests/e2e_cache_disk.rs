@@ -188,6 +188,10 @@ fn a_small_body_that_cannot_be_read_is_asked_of_the_origin_again() {
     };
     let path = format!("/{SMALL}/a");
     let first = get(&proxy, &path).body;
+    // The client has it before the disk does.
+    eventually("both are stored", || {
+        sample("upstreamer_cache_objects ") == 2
+    });
     let files = segments(dir.path());
     let held = files.iter().map(|path| path.metadata().unwrap().len());
     let held = held.sum::<u64>() as usize;
