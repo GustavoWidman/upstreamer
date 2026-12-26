@@ -184,6 +184,9 @@ pub(crate) struct Exchange {
     /// The origin of the last proxy attempt.
     pub origin: Option<OriginId>,
     pub refused: Option<Refused>,
+    /// An origin was sent the request, or a part of it, and gave no answer. Not when that was
+    /// the client's doing.
+    pub unanswered: bool,
     /// Set by a cached proxy step.
     pub cache: Option<CacheResult>,
     /// The upstream attempt as metrics see it; written only while metrics are collected.
@@ -213,6 +216,7 @@ impl Exchange {
             route: RouteSlot(0),
             origin: None,
             refused: None,
+            unanswered: false,
             cache: None,
             upstream: Default::default(),
             out: Vec::new(),
@@ -241,6 +245,7 @@ impl Exchange {
         self.route = RouteSlot(0);
         self.origin = None;
         self.refused = None;
+        self.unanswered = false;
         self.cache = None;
         self.out.clear();
     }

@@ -574,8 +574,11 @@ file that is only ever asked for in ranges is never stored. A client's `Cache-Co
 `max-age` changes nothing: a client does not decide what the origin is asked.
 
 A successful request with another method than `GET`, `HEAD`, `OPTIONS` and `TRACE`, through any
-`proxy` step of the site, removes what is stored for its URL. There is no other way to remove one
-response; `[cache]` with another `size` starts an empty cache on a reload, and so does a restart.
+`proxy` step of the site, removes what is stored for its URL. So does one that an origin got and
+never answered, since it may have acted on it. **The URL is the one the origin gets**: a `POST`
+through a step that rewrites the path, or that sends another `Host`, leaves what is stored under the
+path or the `Host` the client used. There is no other way to remove one response; `[cache]` with
+another `size` starts an empty cache on a reload, and so does a restart.
 
 ### What a stored response answers
 

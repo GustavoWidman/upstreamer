@@ -1700,6 +1700,73 @@ fn a_change_through_any_step_of_the_site_removes_what_is_stored() {
     }
 }
 
+/// The origin may have acted on a request that it did not answer, not on one that it did not
+/// get. A client must not empty the cache by leaving.
+#[test]
+fn a_change_that_is_not_answered_removes_what_is_stored() {
+    let left = Arc::new(AtomicUsize::new(0));
+    let origin = Origin::start({
+        let left = left.clone();
+        move |stream, _| {
+            let mut conn = Client::over(stream);
+            while let Some(request) = conn.request() {
+                let line = request.line();
+                let answer = match line {
+                    line if line.starts_with("GET") => ok("Cache-Control: max-age=60", "page"),
+                    line if line.contains("malformed") => b"nonsense\r\n\r\n".to_vec(),
+                    line if line.contains("silent") => {
+                        std::thread::sleep(Duration::from_secs(1));
+                        return;
+                    }
+                    line if line.contains("leaves") => {
+                        conn.rest();
+                        left.fetch_add(1, SeqCst);
+                        return;
+                    }
+                    _ => return,
+                };
+                conn.send(&answer).unwrap();
+            }
+        }
+    });
+    let nobody = Reserved::new();
+    let to = origin.url();
+    let dead = format!("http://{}", nobody.addr);
+    let timeouts = json!({ "dial": "300ms", "responseHeader": "300ms" });
+    let proxy = Proxy::start(site(json!([
+        { "when": { "method": "PATCH" }, "proxy": { "to": dead, "timeouts": timeouts } },
+        { "when": { "method": "PUT" }, "proxy": { "to": [to, dead], "retries": 1, "timeouts": timeouts } },
+        { "when": { "method": "POST", "path": "/silent" }, "proxy": { "to": to, "timeouts": timeouts } },
+        { "proxy": { "to": to, "cache": true } },
+    ])));
+    let stored = |path: &str| get(&proxy, path, "").header("age").is_some();
+    for (method, path, removes) in [
+        ("POST", "/resets", true),
+        ("POST", "/silent", true),
+        ("POST", "/malformed", true),
+        ("PATCH", "/not-sent", false),
+        // Whichever of the two is tried first, the other's error is the last.
+        ("PUT", "/retried", true),
+        ("PUT", "/retried", true),
+    ] {
+        get(&proxy, path, "");
+        assert!(stored(path), "{path}");
+        let status = ask(&proxy, method, path, "Content-Length: 0").status;
+        assert!(status >= 502, "{method} {path}: {status}");
+        assert_eq!(stored(path), !removes, "{method} {path}");
+    }
+    get(&proxy, "/leaves", "");
+    let mut client = proxy.client();
+    client
+        .send(b"POST /leaves HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+    // The origin has it.
+    std::thread::sleep(Duration::from_millis(100));
+    drop(client);
+    eventually("the origin is left too", || left.load(SeqCst) == 1);
+    assert!(stored("/leaves"));
+}
+
 /// The response on its way was made before the change, so it is not stored.
 #[test]
 fn a_change_while_a_miss_is_filled_leaves_nothing_stored() {
