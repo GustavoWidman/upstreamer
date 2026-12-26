@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 httparse = "1"
+httpdate = "1"
 socket2 = { version = "0.5", features = ["all"] }
 tokio = { version = "1", features = ["rt", "net", "io-util"] }
 
