@@ -16,6 +16,7 @@ column.
 - [Actions](#actions)
 - [Proxying, balancing and health](#proxying-balancing-and-health)
 - [Response cache](#response-cache)
+- [Forward auth](#forward-auth)
 - [Rate limits](#rate-limits)
 - [Request body limits](#request-body-limits)
 - [Metrics](#metrics)
@@ -46,9 +47,9 @@ routes = [{ proxy = "http://127.0.0.1:3000" }]
 ```
 
 `upstreamer example --list` names the other examples: HTTPS with certificates upstreamer issues
-itself, load balancing with health checks, a response cache, a rate-limited API, metrics, the client address
-behind Cloudflare, and Kubernetes discovery. They live in
-[`examples/`](../examples) and `check` passes on each of them.
+itself, load balancing with health checks, a response cache, an app behind a login, a
+rate-limited API, metrics, the client address behind Cloudflare, and Kubernetes discovery. They
+live in [`examples/`](../examples) and `check` passes on each of them.
 
 ## How a request is answered
 
@@ -173,13 +174,14 @@ and a reload re-reads every pair, so replacing a file and reloading renews a cer
 One JSON object per line for every request the site answers, and for every WebSocket or other
 upgraded connection once it closes: `ts` (UTC, RFC 3339, milliseconds), `remote_ip`,
 `remote_port`, `host`, `method`, `target` (as the client sent it), `proto`, `user_agent`,
-`referer`, `auth` (what came of the last [auth step](#forward-auth): `passed`, `denied`, `failed`,
-or `null`), `user` (who the auth server says it is, or `null`), `status`, `bytes`, `duration` (seconds), `upstream` (the `host:port` of the last
-`proxy` step that ran, or `null`), `cache` (how a cached step answered, see
-[Response cache](#seeing-what-it-does), or `null`). Sites naming one path share one file. Each worker buffers
-lines and appends them in batches, at the latest a second after the request ends, so a full
-disk drops lines (counted in the journal) and never slows a request. A reload reopens the files,
-which is how log rotation starts a new one.
+`referer`, `auth` (what came of the last [auth step](#forward-auth): `passed`, `denied`,
+`failed`, or `null`), `user` (who the auth server says it is, or `null`), `status`, `bytes`,
+`duration` (seconds), `upstream` (the `host:port` of the last `proxy` step that ran, or `null`),
+`cache` (how a cached step answered, see [Response cache](#seeing-what-it-does), or `null`).
+Sites naming one path share one file. Each worker buffers lines and appends them in batches, at
+the latest a second after the request ends, so a full disk drops lines (counted in the journal)
+and never slows a request. A reload reopens the files, which is how log rotation starts a new
+one.
 
 ## Steps and matchers
 
@@ -249,7 +251,7 @@ Non-terminal, in the order they take effect:
 | `include` | absolute path | splices the steps of a [fragment](#fragments) here |
 | `limit` | see [Rate limits](#rate-limits) | takes a token, or answers 429 |
 | `maxBody` | a [size](#value-formats), or `false` | the largest request body a later `proxy` step forwards, see [Request body limits](#request-body-limits). `false` lifts the limit |
-| `forwardAuth` | an object | asks an auth server whether the request may go on, and answers it when it may not |
+| `forwardAuth` | an object | asks an auth server whether the request may go on, and answers it when it may not, see [Forward auth](#forward-auth) |
 
 Terminal:
 
@@ -592,9 +594,9 @@ A request gets a stored response when it agrees with the one that stored it on a
   these starts the step empty;
 - the scheme and the `Host` the client used, port included, and the request-target and `Host` as the
   origin gets them, query included, byte for byte;
-- what `headers` of the step and the `requestHeaders` steps before it write into the request. Of a
-  value of `requestHeaders` that is only the client's address and constant text, the template is
-  compared, not the address;
+- what `headers` of the step and the `requestHeaders` and [`forwardAuth`](#forward-auth) steps before
+  it write into the request. Of a value of `requestHeaders` that is only the client's address and
+  constant text, the template is compared, not the address;
 - the values of `by`;
 - the request fields that the response's `Vary` names. `Accept-Encoding` is first reduced to which
   of `br`, `zstd` and `gzip` it accepts, so browsers that spell it differently share a copy. A
@@ -660,6 +662,216 @@ With `statusHeader`, each response says how it was answered: `upstreamer; hit; t
 | `revalidated` | from the cache, after the origin confirmed it for this request |
 | `miss` | from the origin |
 | `bypass` | from the origin, for a request the cache does not handle |
+
+## Forward auth
+
+A `forwardAuth` step asks an auth server about each request that reaches it, as `auth_request` of
+nginx and `forwardAuth` of Traefik do. A 2xx answer lets the request go on to the next step, with
+the fields of the answer that say who the user is. With any other answer, or none, the request ends
+there. This is [`examples/forward-auth.toml`](../examples/forward-auth.toml), a whole config:
+
+```toml
+# An app behind a login. Authelia on port 9091 decides about every request to the app before the
+# app gets it, and shows the login on a host of its own. Its configuration needs the two hosts:
+#
+#   session:
+#     cookies:
+#       - domain: 'example.com'
+#         authelia_url: 'https://auth.example.com'
+#
+# The same step works with Authentik, oauth2-proxy and Tinyauth: see "Forward auth" in
+# docs/config.md.
+
+version = 1
+
+acme.stateDirectory = "/var/lib/upstreamer"
+
+[[sites]]
+name = "auth"
+hosts = ["auth.example.com"]
+tls.acme.email = "ops@example.com"
+routes = [{ proxy = "http://127.0.0.1:9091" }]
+
+[[sites]]
+name = "app"
+hosts = ["app.example.com"]
+tls.acme.email = "ops@example.com"
+
+# Open to everyone, as it comes before the check.
+[[sites.routes]]
+name = "health"
+when = { path = "/healthz" }
+proxy = "http://127.0.0.1:3000"
+
+# Everyone else gets here only when Authelia says so, or is sent to log in. The app is told who
+# it is in these fields, and no client can send them itself, to this site or to any other.
+[[sites.routes]]
+name = "login"
+[sites.routes.forwardAuth]
+to = "http://127.0.0.1:9091/api/authz/forward-auth"
+copyHeaders = ["Remote-User", "Remote-Groups", "Remote-Email", "Remote-Name"]
+user = "Remote-User"
+
+[[sites.routes]]
+name = "app"
+proxy = "http://127.0.0.1:3000"
+```
+
+| key | default | meaning |
+|---|---|---|
+| `to` | required | the URL that is asked: `http` or `https`, with a path and a query as the auth server wants them |
+| `copyHeaders` | `[]` | the fields of a 2xx answer that the request goes on with: a list of names, or `{ "name in the request" = "name in the answer" }` |
+| `user` | none | the field of the answer that the [access log](#accesslog) has as `user` |
+| `timeout` | `10s` | how long to wait for a connection, then for the answer, then for the end of its body |
+| `denied` | `"pass"` | what a refused client gets. `"pass"`: the auth server's answer. `"errors"`: what the site's [error routes](#error-routes) make of its status, when that is 400 or more |
+| `headers` | none | edits of the request to the auth server; its templates read the client's request |
+| `tlsSkipVerify` | `false` | do not verify the auth server's certificate |
+
+The step guards what comes **after** it. Steps before it are open to everyone, and so is any request
+that the step's own `when` does not match. To guard one part of a site, write both the directory and
+what is in it, since `/admin/*` does not match `/admin`:
+
+```toml
+routes = [
+  { when = { path = ["/admin", "/admin/*"] }, forwardAuth = { to = "http://127.0.0.1:9091/api/authz/forward-auth", copyHeaders = ["Remote-User"] } },
+  { proxy = "http://127.0.0.1:3000" },
+]
+```
+
+It is not allowed in an error route. Two steps in a row must both let a request through. In a
+`firstOf`, the first whose `when` holds decides: a key for scripts, a login for everyone else, and
+nothing for the local network.
+
+```toml
+routes = [
+  { firstOf = [
+    { when = { value = "{remote_host}", regex = '^192\.168\.1\.' }, set = { from = "lan" } },
+    { when = { header = { X-Api-Key = "*" } }, forwardAuth = { to = "http://127.0.0.1:7000/key", copyHeaders = ["X-Service"] } },
+    { forwardAuth = { to = "http://127.0.0.1:9091/api/authz/forward-auth", copyHeaders = ["Remote-User"] } },
+  ] },
+  { proxy = "http://127.0.0.1:3000" },
+]
+```
+
+### What the auth server is asked
+
+A `GET` with the client's fields, `Cookie` and `Authorization` among them, and these:
+
+| field | value |
+|---|---|
+| `Host` | the host and port of `to` |
+| `X-Forwarded-Method` | the client's method |
+| `X-Forwarded-Proto` | `http` or `https`, as the client connected to upstreamer |
+| `X-Forwarded-Host` | the client's `Host`, with the port it used |
+| `X-Forwarded-Uri` | the path and the query, before any `rewrite` or `stripPrefix`. The path is cleaned: decoded, resolved and encoded again, as the origin will read it |
+| `X-Forwarded-For`, `X-Real-IP` | the client's address, as [`proxy`](#proxying-balancing-and-health) writes them |
+
+What the client itself says in those fields, in any `X-Forwarded-*` or `X-Original-*` field or in
+`X-Rewrite-URL` is left out, and so are `Expect`, `Range`, the `If-*` and the `Content-*` fields.
+The request's body stays where it is: the auth server gets none, and a client that waits to be told
+to send it (`Expect: 100-continue`) is told once the request goes on.
+
+`headers` come last. Behind something that ends TLS and speaks plain HTTP to upstreamer
+(cloudflared, a load balancer), the scheme must be written there, or Authelia refuses every request:
+`headers = { X-Forwarded-Proto = "https" }`.
+
+### What the origin may believe
+
+- **No client can send the fields that a `copyHeaders` of the config writes.** Every request to
+  every site loses them before its first step, also where no step checks it, in every spelling that
+  a server may take for one: `Remote_User` and `remote.user` as well. A request's trailers are
+  dropped for the same reason. `Authorization` is the exception, since the auth server needs the
+  client's: it is replaced when a step passes, or removed when the answer has none.
+- A field that the answer lacks is absent from the request, whatever an earlier step wrote.
+- When a request is refused, what earlier steps wrote about its user is gone before an error route
+  runs.
+- **An origin must not be reachable around upstreamer.** Whoever can connect to it can send it any
+  field.
+
+On a site with a `forwardAuth`, steps compare the path that origins act on, and one that origins
+read in different ways is answered 400 before any step: a segment `.` or `..`, encoded or not, a
+`\`, a control byte, and an encoded slash after a `;`. `;` and what follows it in a segment is not
+compared, and the origin gets it as it came, so a static file with a `;` in its name cannot be
+reached there. `%2F` compares as `/`. This holds for an origin that decodes a path once. **An origin
+that decodes it twice, or that ignores dots and spaces at the end of a name as Windows does, finds
+pages that the steps did not see**; guard the whole site for one, not some of its paths.
+
+An error route that forwards to an origin with `proxy` sends it the path of the refused request,
+without a check. Give it a page that is nobody's secret: `rewrite` first, or `respond`.
+
+A site with a wildcard host or `*` tells the auth server whatever host the client names. An auth
+server whose rules go by host must refuse the ones it does not know.
+
+### What the client gets
+
+With `denied = "pass"` the auth server's answer is the response: a redirect to the login, a form, a
+401 with its challenge. With `denied = "errors"` its status goes through the error routes, which
+know nothing else of the answer; the client still gets its `Set-Cookie` fields, and its
+`WWW-Authenticate` when the final status is 401. A redirect is the client's with either.
+
+**No answer lets nobody through.** An auth server that cannot be reached, breaks off or answers
+nonsense is a 502, and one that is late a 504, through the error routes. There is no setting that
+lets requests pass then.
+
+A 2xx answer may set cookies, to renew a session for example. They go to the client with whatever
+the request is answered with, and that response then says `Cache-Control: private, no-store`, so
+that no cache on the way keeps one user's cookie for another.
+
+A check runs for every request, hits of the [response cache](#response-cache) included. The fields
+that a step writes are part of what a stored response is compared by: users whose fields differ
+never share a page, and those whose fields are the same do. An origin that tells users apart by
+anything else, such as a cookie of its own, has to say so with `Vary` or `private`, as without the
+step.
+
+### Auth servers
+
+Each of these goes into the `routes` of the site it guards.
+
+**Authelia** is the example above. Its `session.cookies` needs an entry with the `authelia_url`. A
+page is redirected to the login, and a script gets a 401.
+
+**Authentik** picks the application by the `Host` it is asked with, and its outpost answers under a
+path of the guarded site:
+
+```toml
+routes = [
+  { when = { path = "/outpost.goauthentik.io/*" }, proxy = "http://127.0.0.1:9000" },
+  { forwardAuth = { to = "http://127.0.0.1:9000/outpost.goauthentik.io/auth/traefik", headers = { Host = "{host}" }, copyHeaders = ["X-authentik-username", "X-authentik-groups", "X-authentik-entitlements", "X-authentik-email", "X-authentik-name", "X-authentik-uid", "X-authentik-jwt"], user = "X-authentik-username" } },
+  { proxy = "http://127.0.0.1:3000" },
+]
+```
+
+**oauth2-proxy** says no more than 401, so an error route sends the browser to its sign-in page. Run
+it with `--reverse-proxy --set-xauthrequest --trusted-proxy-ip=127.0.0.1/32`:
+
+```toml
+routes = [
+  { when = { path = "/oauth2/*" }, proxy = "http://127.0.0.1:4180" },
+  { forwardAuth = { to = "http://127.0.0.1:4180/oauth2/auth", denied = "errors", copyHeaders = ["X-Auth-Request-User", "X-Auth-Request-Email", "X-Auth-Request-Groups", "X-Auth-Request-Preferred-Username"], user = "X-Auth-Request-User" } },
+  { proxy = "http://127.0.0.1:3000" },
+]
+errors = [
+  { status = [401], routes = [{ redirect = { to = "/oauth2/sign_in?rd={uri_escaped}", status = 302 } }] },
+]
+```
+
+**Tinyauth** needs `TINYAUTH_APPURL` with the URL of its login, on a site of its own as Authelia's,
+and `TINYAUTH_AUTH_TRUSTEDPROXIES` with upstreamer's address:
+
+```toml
+routes = [
+  { forwardAuth = { to = "http://127.0.0.1:3000/api/auth/traefik", copyHeaders = ["Remote-User", "Remote-Groups", "Remote-Email", "Remote-Name", "Remote-Sub"], user = "Remote-User" } },
+  { proxy = "http://127.0.0.1:8080" },
+]
+```
+
+An app that wants the user under a name of its own gets it with a map, as Grafana does:
+`copyHeaders = { "X-WEBAUTH-USER" = "Remote-User" }`.
+
+What the step does not do: send the auth server the client's method as its own or the body, choose
+which of the client's fields it gets beyond removing one with `headers`, remember an answer for the
+next request, verify the auth server with a private CA or show it a client certificate, and NTLM or
+Negotiate, which authenticate a connection and not a request.
 
 ## Rate limits
 

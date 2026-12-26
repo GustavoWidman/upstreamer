@@ -24,7 +24,8 @@ Data moves through these types, in the order a request meets them:
    `pipeline::handle`.
 5. `pipeline::handle` picks the site by listener and host, then runs `route::run`. The router
    is a pure function over the plan and the exchange. It returns a `route::Outcome`, with
-   every template already expanded into the exchange's arena.
+   every template already expanded into the exchange's arena. At an auth step it stops with
+   `Outcome::Auth`; `auth::run` asks the auth server and goes on with `route::resume`.
 6. The pipeline answers the outcome with `proxy::forward`, `cache::answer`, `files::serve`, a local response, a
    redirect or an error. An error status goes through the site's error routes.
 7. `pipeline::finalize` applies the header edits in one fixed order, and the driver writes the
@@ -38,7 +39,8 @@ Features the config does not name are absent from the plan, so the request path 
 for them. A single origin without health settings is `plan::Target::Origin`; a site without a
 `limit` step has no `plan::Action::Limit`; a plan without a `metrics` step stores no route
 slot and gives no site an `Observe` for metrics; a plan without a cached step has no store, and
-its proxy steps are `plan::Terminal::Proxy`, never `Cached`; a plan without `trustedProxies` has no
+its proxy steps are `plan::Terminal::Proxy`, never `Cached`; a plan without an auth step has no
+`identity`, and its requests' paths are not judged; a plan without `trustedProxies` has no
 `trust`; a plan without in-process ACME has no challenge step.
 
 ## Modules
@@ -81,6 +83,8 @@ command line.
 | `src/upstream/mod.rs` | `Upstreams` (the origins and pool members of an epoch) and the control thread's `Registry` |
 | `src/upstream/balance.rs`, `health.rs`, `tables.rs`, `maglev.rs` | picking an origin, health cells and probes, per-policy member tables |
 | `src/key.rs` | request keys for hash balancing and limits |
+| `src/auth.rs` | auth steps: the fields no client may send, the request to the auth server, what its answer does to the request and the response |
+| `src/config/auth.rs`, `src/plan/compile/auth.rs` | the schema of `forwardAuth`, and its lowering to a proxy plan of its own |
 | `src/limit.rs` | rate-limit tables shared by every core |
 | `src/metrics/` | per-snapshot counters, the hub cores publish to, the exposition |
 | `src/observe.rs` | what a finished request records: its access log line and its metrics |
@@ -223,6 +227,30 @@ ready until they are done. Hits do not need it and go on.
 control thread shuts a store down when a reload replaces it and when a handover leaves it behind,
 so the memory goes back while the old process drains. A revalidation in the background is a task of
 the core, belongs to no client and ends after 60 seconds, and a core has at most 64 of them.
+
+## Auth steps
+
+The router is synchronous and a check is not. `route::run` ends at the step with `Outcome::Auth`,
+whose `AuthPlan::at` is the step's place in every block around it, and `route::resume` goes on after
+that place. The exchange holds everything the steps before it did, so the outcome is that of a run
+that never stopped (a property test compares the two). `auth::run` does this for all the auth steps of
+a request in one boxed future: other requests' futures have no room for it.
+
+A check is `proxy::forward` on a fork of the exchange, with a `ProxyPlan` that the compiler builds from
+the step. So it has the pools, TLS, timeouts and response parsing of a proxied request, and its answer
+is a `Response` that can go to the client as it is.
+
+What makes it safe is not in the step but around it:
+
+- `Plan::identity` has the fields that any auth step of the config writes. `auth::prepare` removes them
+  from every request before `route::run`, by the spelling CGI servers read (`auth::folded`), and
+  `body::Allowance` cuts the trailers of a chunked body, which the HTTP/1.1 relay would pass on.
+- `SitePlan::guarded` has the path judged: `msg::judged_path` makes the path that steps compare, or
+  refuses the request when origins would read it differently. A property test runs it against models
+  of how origins read paths.
+- Fields copied from an answer carry the mark of what the config writes, which the cache's key is made
+  of; an answer's cookies are kept in `Exchange::auth` and added by `pipeline::finalize`, after the cache
+  stored the response.
 
 ## Queues on Epitaph
 
