@@ -45,6 +45,7 @@ pub(crate) mod channel;
 pub(crate) mod moving;
 pub(crate) mod tunnel;
 
+use crate::cache::Token;
 use crate::net::listen::{Inherited, SocketKind};
 use crate::tls::{TicketKey, TicketKeys};
 use serde::{Deserialize, Serialize};
@@ -91,6 +92,10 @@ pub(crate) struct Document {
     /// in core order. A successor that takes tunnels says so when it reports ready.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tunnels: Vec<RawFd>,
+    /// Names the response cache on disk that the predecessor leaves when the successor has taken
+    /// over. None when it has no such cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache: Option<Token>,
 }
 
 /// What a successor says it can do, after `ready`.
@@ -217,6 +222,7 @@ impl Document {
         reload_socket: Option<RawFd>,
         tickets: Option<Tickets>,
         tunnels: &[OwnedFd],
+        cache: Option<Token>,
     ) -> Document {
         let mut listeners: Vec<Sockets> = Vec::new();
         for socket in sockets {
@@ -241,6 +247,7 @@ impl Document {
             reload_socket,
             tickets,
             tunnels: tunnels.iter().map(AsRawFd::as_raw_fd).collect(),
+            cache,
         }
     }
 
@@ -337,6 +344,7 @@ impl Document {
             launch: None,
             sockets,
             tickets,
+            cache_token: self.cache,
             reload: reload.map(super::reload::Source::Inherited),
             predecessor: Some(Predecessor {
                 ready: Some(ready),
@@ -370,6 +378,8 @@ pub(crate) struct Start {
     pub sockets: Vec<Inherited>,
     /// Session ticket keys to start with, and the age of the current one.
     pub tickets: Option<(TicketKeys, Duration)>,
+    /// Names the response cache on disk that the predecessor leaves.
+    pub cache_token: Option<Token>,
     /// Where this process is asked to reload.
     pub reload: Option<super::reload::Source>,
     /// The process this one takes over from.
@@ -622,6 +632,7 @@ mod predecessor {
         _sockets: Vec<Inherited>,
         _reload_socket: Option<OwnedFd>,
         _tickets: Option<Tickets>,
+        _cache: Option<Token>,
         _cores: usize,
         _patience: Duration,
     ) -> Result<Successor, String> {
@@ -724,10 +735,11 @@ mod predecessor {
         sockets: Vec<Inherited>,
         reload_socket: Option<OwnedFd>,
         tickets: Option<Tickets>,
+        cache: Option<Token>,
         cores: usize,
         patience: Duration,
     ) -> Result<Successor, String> {
-        let (mut successor, ready) = start(launch, sockets, reload_socket, tickets, cores)
+        let (mut successor, ready) = start(launch, sockets, reload_socket, tickets, cache, cores)
             .map_err(|e| format!("cannot start it: {e}"))?;
         let ready = tokio::net::unix::pipe::Receiver::from_owned_fd(ready)
             .map_err(|e| format!("the handover pipe: {e}"))?;
@@ -756,6 +768,7 @@ mod predecessor {
         sockets: Vec<Inherited>,
         reload_socket: Option<OwnedFd>,
         tickets: Option<Tickets>,
+        cache: Option<Token>,
         cores: usize,
     ) -> io::Result<(Successor, OwnedFd)> {
         let (document_r, document_w) = pipe()?;
@@ -778,6 +791,7 @@ mod predecessor {
             reload_socket.as_ref().map(AsRawFd::as_raw_fd),
             tickets,
             &tunnels_theirs,
+            cache,
         );
         write_document(document_w, &document)?;
 
@@ -914,6 +928,7 @@ mod tests {
             None,
             tickets,
             &[],
+            None,
         );
         (document, ready_r, ready_w, control_r, control_w)
     }
@@ -1115,6 +1130,7 @@ mod tests {
                 previous: None,
             }),
             tunnels: Vec::new(),
+            cache: None,
         };
         let wire = serde_json::json!({
             "version": 1,
@@ -1132,12 +1148,15 @@ mod tests {
         assert_eq!(serde_json::to_value(&document).unwrap(), wire);
         assert_eq!(Document::parse(&wire.to_string()).unwrap(), document);
 
+        let token = "00112233445566778899aabbccddeeff".to_owned();
         let document = Document {
             tunnels: vec![14, 15],
+            cache: Some(token.clone().try_into().unwrap()),
             ..document
         };
         let mut wire = wire;
         wire["tunnels"] = serde_json::json!([14, 15]);
+        wire["cache"] = serde_json::json!(token);
         assert_eq!(serde_json::to_value(&document).unwrap(), wire);
         assert_eq!(Document::parse(&wire.to_string()).unwrap(), document);
     }
@@ -1461,6 +1480,7 @@ mod tests {
                 Vec::new(),
                 None,
                 None,
+                None,
                 cores,
                 patience,
             ))
@@ -1647,7 +1667,15 @@ mod tests {
                 .enable_all()
                 .build()
                 .unwrap();
-            let offer = offer(&launch, Vec::new(), None, None, 0, Duration::from_secs(10));
+            let offer = offer(
+                &launch,
+                Vec::new(),
+                None,
+                None,
+                None,
+                0,
+                Duration::from_secs(10),
+            );
             let error = runtime.block_on(offer).err().unwrap();
             assert!(error.starts_with("cannot start it: "), "{error}");
         }

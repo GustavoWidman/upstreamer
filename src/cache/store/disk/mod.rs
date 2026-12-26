@@ -5,20 +5,22 @@
 //! - `evict`: makes room, a file at a time.
 //! - `open`: the directory: whose it is, and what is done at the start and the end.
 //! - `saved`: the file that a store leaves there for the next one.
+//! - `gone`: the file through which a process that has handed over tells what it invalidates.
 //!
 //! One thread does all of it, so that room is handed out in one place: no two writers share a
 //! file, and nothing is evicted that is still being written. A core never waits for it.
 
 mod evict;
+mod gone;
 mod open;
 pub(in crate::cache) mod saved;
 pub(super) mod thread;
 
 use super::file::{Closing, Files, SegmentFile};
 use super::segment::{Extent, Segment};
-use super::{FillGuard, MIB, Meta, Phase, Store};
+use super::{FillGuard, MIB, Meta, OnDisk, Phase, Store};
+use saved::Token;
 use std::io;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -48,8 +50,14 @@ pub(super) enum Job<M: Meta> {
     Publish(FillGuard<M>, Matches<M>),
     /// The last job: deletes everything.
     Discard,
-    /// The last job: leaves everything to the next store, and syncs until then.
+    /// The last job: leaves everything to the next process, and syncs until then.
     Save(Instant),
+    /// Leaves everything to the process that has taken over.
+    HandOver(Token),
+    /// A URL whose responses are invalid, for that process.
+    Tell(Vec<u8>),
+    /// The last job after a handover: this process ends.
+    End,
     #[cfg(test)]
     Do(Work<M>),
 }
@@ -74,15 +82,17 @@ pub(super) struct Ends<M: Meta> {
     jobs: Receiver<Job<M>>,
     closing: Receiver<Closing>,
     ended: Sender<()>,
+    /// Of the handover that started this process.
+    token: Option<Token>,
 }
 
 impl<M: Meta> Disk<M> {
-    /// `size` and `least` as in [`Files::new`].
-    pub fn new(dir: PathBuf, size: usize, least: usize) -> (Disk<M>, Ends<M>) {
+    /// `least` as in [`Files::new`].
+    pub fn new(at: OnDisk, least: usize) -> (Disk<M>, Ends<M>) {
         let (jobs, jobs_in) = channel();
         let (close, closing) = channel();
         let (end, ended) = channel();
-        let files = Arc::new(Files::new(dir, size, least, close));
+        let files = Arc::new(Files::new(at.dir, at.size, least, close));
         let disk = Disk {
             files: files.clone(),
             jobs,
@@ -96,6 +106,7 @@ impl<M: Meta> Disk<M> {
             jobs: jobs_in,
             closing,
             ended: end,
+            token: at.token,
         };
         (disk, ends)
     }
@@ -258,6 +269,25 @@ impl<M: Meta> Store<M> {
         if !disk.join(patience) {
             let dir = disk.files.dir.display();
             crate::log::warning!("response cache in {dir}: not saved in time");
+        }
+    }
+
+    /// Has a store on disk leave what it holds to the process with `token`, which has taken over,
+    /// and tell it from then on what this one still invalidates. One in memory shuts down. Does
+    /// not wait for a disk.
+    pub fn hand_over(&self, token: Token) {
+        match &self.disk {
+            None => self.shutdown(),
+            Some(disk) => disk.ask(Job::HandOver(token)),
+        }
+    }
+
+    /// Waits until the process that has taken over has been told everything, at most for
+    /// `patience`. No core serves any more.
+    pub fn leave(&self, patience: Duration) {
+        if let Some(disk) = &self.disk {
+            disk.ask(Job::End);
+            disk.join(patience);
         }
     }
 

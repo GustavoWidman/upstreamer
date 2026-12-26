@@ -18,6 +18,7 @@ pub use store::disk::saved::harness as index_harness;
 use crate::plan::{Plan, StoreSpec};
 use policy::Freshness;
 use std::sync::Arc;
+pub(crate) use store::Token;
 use store::{Local, OnDisk, Store};
 
 /// The process's stored responses.
@@ -30,7 +31,14 @@ impl Cache {
     /// The cache of `plan`: the one before it when that has the same spec, or is on disk in the
     /// same place, else a new one. `None` without a cached step, and when the memory cannot be
     /// had: the steps then proxy without storing.
-    pub fn carry(plan: &Plan, previous: Option<&Arc<Cache>>) -> Option<Arc<Cache>> {
+    ///
+    /// `token` is that of the handover that started this process, for its first plan: what the
+    /// process before it left is up to date for no other.
+    pub fn carry(
+        plan: &Plan,
+        previous: Option<&Arc<Cache>>,
+        token: Option<Token>,
+    ) -> Option<Arc<Cache>> {
         let spec = plan.cache.as_ref()?;
         if let Some(same) = previous.filter(|previous| previous.goes_on(spec)) {
             same.store.resize(spec.size);
@@ -42,6 +50,7 @@ impl Cache {
                 dir: disk.path.clone(),
                 size: spec.size,
                 memory: disk.memory,
+                token,
             }),
         };
         match store {
@@ -99,14 +108,14 @@ mod tests {
     #[test]
     fn a_reload_keeps_the_cache_while_its_size_is_the_same() {
         let cached = plan("", r#","cache":true"#);
-        let first = Cache::carry(&cached, None).expect("a cache");
+        let first = Cache::carry(&cached, None, None).expect("a cache");
         let others = plan("", r#","cache":{"ttl":"1m"},"headers":{"x-a":"b"}"#);
-        let same = Cache::carry(&others, Some(&first)).expect("a cache");
+        let same = Cache::carry(&others, Some(&first), None).expect("a cache");
         assert!(Arc::ptr_eq(&first, &same));
         let smaller = plan(r#""cache":{"size":"8MiB"},"#, r#","cache":true"#);
-        let other = Cache::carry(&smaller, Some(&first)).expect("a cache");
+        let other = Cache::carry(&smaller, Some(&first), None).expect("a cache");
         assert!(!Arc::ptr_eq(&first, &other));
-        assert!(Cache::carry(&plan("", ""), Some(&first)).is_none());
+        assert!(Cache::carry(&plan("", ""), Some(&first), None).is_none());
     }
 
     #[test]
@@ -117,14 +126,14 @@ mod tests {
             let top = format!(r#""cache":{{"path":"{}"{rest}}},"#, path.display());
             plan(&top, r#","cache":true"#)
         };
-        let first = Cache::carry(&of("a", ""), None).expect("a cache");
+        let first = Cache::carry(&of("a", ""), None, None).expect("a cache");
         assert_eq!(first.store.largest(), 32 << 20);
         let other = of("a", r#","size":"64MiB","memory":"9MiB""#);
-        let same = Cache::carry(&other, Some(&first)).expect("a cache");
+        let same = Cache::carry(&other, Some(&first), None).expect("a cache");
         assert!(Arc::ptr_eq(&first, &same));
         assert_eq!(first.store.largest(), 8 << 20, "at once");
         for next in [of("b", ""), plan("", r#","cache":true"#)] {
-            let next = Cache::carry(&next, Some(&first)).expect("a cache");
+            let next = Cache::carry(&next, Some(&first), None).expect("a cache");
             assert!(!Arc::ptr_eq(&first, &next));
         }
     }

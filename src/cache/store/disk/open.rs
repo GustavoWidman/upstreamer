@@ -2,6 +2,7 @@
 
 use super::super::file;
 use super::super::index::{MAX_VARIANTS, Slot, Used};
+use super::gone::{Listener, Teller};
 use super::saved::{self, Entry, Saved};
 use super::thread::{Sealed, Thread, Writer};
 use super::*;
@@ -43,6 +44,7 @@ impl<M: Meta> Thread<M> {
         if loaded.is_err() {
             store.take_slots(|slots| store.forget(slots));
             self.sealed.clear();
+            self.listener = None;
         }
         let swept = self.insist("cannot be emptied", Self::sweep);
         if swept.is_none() {
@@ -88,11 +90,14 @@ impl<M: Meta> Thread<M> {
         };
         std::fs::remove_file(path)?;
         self.sync_directory()?;
-        Ok(Saved::open(file, None))
+        Ok(Saved::open(file, self.token))
     }
 
     /// Opens the files that the index names, and stores its objects.
     fn restore(&mut self, store: &Store<M>, mut saved: Saved<File>) -> io::Result<()> {
+        if let Some(token) = saved.token {
+            self.listener = Some(Listener::new(&self.files.dir, token)?);
+        }
         let mut segments = Vec::new();
         for &(id, len) in &saved.segments {
             // One that is not there or not whole costs the objects in it.
@@ -100,7 +105,7 @@ impl<M: Meta> Thread<M> {
             let segment = file.ok().map(|file| Segment::of_file(file, None));
             self.sealed.extend(segment.clone().map(|segment| Sealed {
                 segment,
-                synced: true,
+                synced: saved.token.is_none(),
             }));
             segments.push(segment);
         }
@@ -117,7 +122,35 @@ impl<M: Meta> Thread<M> {
         for shard in &store.shards {
             shard.lock().renumber();
         }
+        self.listen(store);
         Ok(())
+    }
+
+    /// Removes what the process that handed over to this one has invalidated since the last time.
+    pub(super) fn listen(&mut self, store: &Store<M>) {
+        let Some(listener) = &mut self.listener else {
+            return;
+        };
+        let news = listener.hear();
+        self.listened = Instant::now();
+        if news.all {
+            store.take_slots(|slots| store.forget(slots));
+        }
+        for url in news.urls {
+            store.remove_uri(store.hash(&url));
+        }
+        if news.last
+            && let Some(listener) = self.listener.take()
+        {
+            let _ = std::fs::remove_file(listener.path());
+        }
+    }
+
+    pub(super) fn tell(&mut self, url: &[u8]) {
+        if let Some(Err(e)) = self.teller.as_mut().map(|teller| teller.tell(url)) {
+            self.files
+                .report("the new process cannot be told of a change", &e);
+        }
     }
 
     /// Waits until no other process, nor a store before this one, has the directory.
@@ -173,7 +206,7 @@ impl<M: Meta> Thread<M> {
             {
                 Err(RecvTimeoutError::Timeout) => return true,
                 Err(RecvTimeoutError::Disconnected) => return false,
-                Ok(Job::Discard | Job::Save(_)) => return false,
+                Ok(Job::Discard | Job::Save(_) | Job::HandOver(_) | Job::End) => return false,
                 Ok(job) => drop(job),
             }
         }
@@ -186,10 +219,12 @@ impl<M: Meta> Thread<M> {
             .iter()
             .filter_map(|s| Some(s.segment.file()?.id));
         let ids: HashSet<u64> = ids.collect();
+        let heard = self.listener.as_ref().and_then(|l| l.path().file_name());
         for entry in std::fs::read_dir(&self.files.dir)? {
             let name = entry?.file_name();
             let left = match file::id_of(name.as_ref()) {
                 Some(id) => !ids.contains(&id),
+                None if gone::is_name(name.as_ref()) => heard != Some(&*name),
                 None => name == NEW_INDEX,
             };
             if !left {
@@ -209,10 +244,37 @@ impl<M: Meta> Thread<M> {
         File::open(&self.files.dir)?.sync_all()
     }
 
-    /// Ends the store and leaves what it holds to the next one. Until `until`, files are synced
-    /// for that: what may not be on the disk is not in the index.
-    pub fn save(&mut self, store: &Arc<Store<M>>, until: Instant) {
-        store.enter(Phase::Open, Phase::Closed);
+    /// Ends the store and leaves what it holds to the next one: to the process with `token`, or
+    /// to whichever comes after a stop. For that one, files are synced until `until`: what may
+    /// not be on the disk is not in the index.
+    pub fn save(&mut self, store: &Arc<Store<M>>, token: Option<Token>, until: Instant) {
+        let end = token.map_or(Phase::Closed, |_| Phase::HandedOver);
+        store.enter(Phase::Open, end);
+        self.listen(store);
+        if self.listener.is_some() {
+            // What that process invalidates from here on, nobody would hear.
+            let dir = self.files.dir.display();
+            info!("response cache in {dir}: not kept, the process before this one still runs");
+            self.discard(store);
+            return;
+        }
+        if let Err(e) = self.leave_index(store, token, until) {
+            self.files.report("the index cannot be written", &e);
+            self.logged = None;
+            self.log();
+        }
+        self.discard(store);
+    }
+
+    fn leave_index(
+        &mut self,
+        store: &Arc<Store<M>>,
+        token: Option<Token>,
+        until: Instant,
+    ) -> io::Result<()> {
+        if let Some(token) = token {
+            self.teller = Some(Teller::new(&self.files.dir, token)?);
+        }
         self.moving = None;
         self.sealed.extend(self.open.take().map(Writer::seal));
         for sealed in self.sealed.iter_mut().filter(|s| !s.synced) {
@@ -221,25 +283,25 @@ impl<M: Meta> Thread<M> {
             }
             sealed.sync();
         }
-        let good = self.sealed.iter().filter(|s| s.synced);
+        // The other process runs in this boot of the system.
+        let good = self.sealed.iter().filter(|s| s.synced || token.is_some());
         let good = good.filter(|s| !s.segment.has_failed());
         let segments: Vec<_> = good.map(|s| s.segment.clone()).collect();
         let mut slots = Vec::new();
         store.take_slots(|shard| slots.extend(shard));
-        match self.write_index(&segments, &slots) {
-            Ok(()) => self.files.kept.store(true, Relaxed),
-            Err(e) => {
-                self.files.report("the index cannot be written", &e);
-                self.logged = None;
-                self.log();
-            }
-        }
+        let written = self.write_index(token, &segments, &slots);
         store.forget(slots);
-        self.lock = None;
-        let _ = self.ended.send(());
+        written?;
+        self.files.kept.store(true, Relaxed);
+        Ok(())
     }
 
-    fn write_index(&self, segments: &[Arc<Segment>], slots: &[Slot<M>]) -> io::Result<()> {
+    fn write_index(
+        &self,
+        token: Option<Token>,
+        segments: &[Arc<Segment>],
+        slots: &[Slot<M>],
+    ) -> io::Result<()> {
         let places = segments.iter().zip(0usize..);
         let places: HashMap<_, _> = places.map(|(s, place)| (Arc::as_ptr(s), place)).collect();
         let mut objects = Vec::new();
@@ -274,20 +336,22 @@ impl<M: Meta> Thread<M> {
         let mut options = OpenOptions::new();
         options.write(true).create(true).truncate(true).mode(0o600);
         let file = options.open(&new)?;
-        saved::write(&file, None, &names, objects)?;
+        saved::write(&file, token, &names, objects)?;
         file.sync_all()?;
         std::fs::rename(new, self.files.dir.join(INDEX))?;
         self.sync_directory()
     }
 
-    /// Ends the store and deletes its files.
+    /// Ends the store, and deletes its files unless another has them now.
     pub(super) fn discard(&mut self, store: &Arc<Store<M>>) {
         store.empty();
         self.moving = None;
         let open = self.open.take().map(|open| open.segment);
         let sealed = self.sealed.drain(..).map(|sealed| sealed.segment);
         for segment in sealed.chain(open) {
-            if let Some(file) = segment.file() {
+            if let Some(file) = segment.file()
+                && !self.files.kept.load(Relaxed)
+            {
                 file.unlink();
             }
         }

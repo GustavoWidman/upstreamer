@@ -18,11 +18,18 @@ fn open_with(dir: &Path, size: usize, segment: usize) -> Arc<Store<u32>> {
 }
 
 fn open_at(dir: &Path, size: usize, segment: usize, memory: usize) -> Arc<Store<u32>> {
-    let at = OnDisk {
-        dir: dir.to_owned(),
-        size,
-        memory,
-    };
+    open(
+        OnDisk {
+            dir: dir.to_owned(),
+            size,
+            memory,
+            token: None,
+        },
+        segment,
+    )
+}
+
+fn open(at: OnDisk, segment: usize) -> Arc<Store<u32>> {
     let store = Store::with_files(at, segment).unwrap();
     settle(&store);
     store
@@ -615,7 +622,7 @@ fn an_index_names_no_file_that_was_not_synced() {
     // No time to sync the second, though there is for an index.
     on_thread(&store, |thread, store| {
         thread.sealed[1].synced = false;
-        thread.save(store, std::time::Instant::now());
+        thread.save(store, None, std::time::Instant::now());
     });
     store.store = open_in(store.path());
     opened(&store);
@@ -705,6 +712,8 @@ fn less_memory_than_before_keeps_the_youngest() {
     // Twelve megabytes of heads.
     let head = [b'a'; 60_000];
     for url in 0..200 {
+        // The thread that makes memory ready may be behind.
+        settle(&store);
         assert!(put_url(
             &store,
             &format!("/{url}"),
@@ -737,4 +746,190 @@ fn a_stop_is_over_in_time() {
     assert!(store.disk.as_ref().unwrap().join(STOP));
     store.store = open_in(store.path());
     opened(&store);
+}
+
+// ---- From a process to the one that takes over ----
+
+/// The store of a process that was started with `token`.
+fn succeed(dir: &Path, token: Option<Token>) -> (Arc<Store<u32>>, Local<u32>) {
+    let at = OnDisk {
+        dir: dir.to_owned(),
+        size: SIZE,
+        memory: 8 * MIB,
+        token,
+    };
+    let store = open(at, SEGMENT);
+    opened(&store);
+    let local = Local::new(store.clone());
+    (store, local)
+}
+
+/// Hands `store` over, and waits until it has left its index.
+fn hand_over(store: &Arc<Store<u32>>) -> Token {
+    let token = Token::new();
+    store.hand_over(token);
+    flush(store);
+    assert!(store.is(Phase::HandedOver));
+    token
+}
+
+fn has(local: &Local<u32>, url: &str) -> bool {
+    get_url(local, url, b'a').is_some()
+}
+
+/// The files through which a predecessor speaks.
+fn tellers(dir: &Path) -> usize {
+    let names = std::fs::read_dir(dir).unwrap();
+    let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    names.filter(|name| name.starts_with("gone-")).count()
+}
+
+#[test]
+fn a_handover_keeps_what_is_stored_for_its_successor_alone() {
+    for (known, kept) in [(true, true), (false, false)] {
+        let store = store();
+        assert!(put_url(&store, "/small", b"a", b"body"));
+        assert!(put_url(&store, "/large", b"a", &pattern(1, 300_000)));
+        let token = hand_over(&store);
+        assert!(index_of(store.path()).exists());
+        let (next, local) = succeed(store.path(), known.then_some(token));
+        assert_eq!(has(&local, "/small"), kept);
+        let large = get_url(&local, "/large", b'a').map(|(_, body)| body);
+        assert_eq!(large, kept.then(|| pattern(1, 300_000).into()));
+        assert!(!index_of(store.path()).exists());
+        assert_eq!(next.stats().objects, 2 * u64::from(kept));
+        assert_eq!(store.segments().len(), 2 * usize::from(kept));
+        // Nobody has synced them yet, and the next stop needs them to be.
+        eventually("all is on the disk", || {
+            on_thread(&next, |thread, _| !thread.is_dirty())
+        });
+    }
+}
+
+/// A process with a token took over from one that may have removed what an older index has.
+#[test]
+fn the_index_of_a_stop_is_not_for_a_successor() {
+    let store = store();
+    assert!(put_url(&store, "/a", b"a", b"body"));
+    store.stop(STOP);
+    let (_next, local) = succeed(store.path(), Some(Token::new()));
+    assert!(!has(&local, "/a"));
+}
+
+#[test]
+fn what_a_process_invalidates_after_its_handover_goes_from_its_successor_too() {
+    let store = store();
+    for url in ["/before", "/between", "/after", "/kept"] {
+        assert!(put_url(&store, url, b"a", b"body"));
+    }
+    store.changed(b"/before");
+    let token = hand_over(&store);
+    store.changed(b"/between");
+    flush(&store);
+    let (next, local) = succeed(store.path(), Some(token));
+    assert!(!has(&local, "/before"));
+    assert!(!has(&local, "/between"));
+    assert!(has(&local, "/after"));
+    // Neither does a response that was asked for before the change stay.
+    let mut old = lead(&next, next.hash(b"/after"));
+    assert!(old.head(b"head", 7, Some(3)));
+    store.changed(b"/after");
+    eventually("the change is heard", || !has(&local, "/after"));
+    assert!(!(old.push(b"old") && publish(old, every)));
+    assert!(has(&local, "/kept"));
+
+    // The last one is told before the process ends.
+    store.changed(b"/kept");
+    store.leave(STOP);
+    eventually("the end is heard", || tellers(store.path()) == 0);
+    assert!(!has(&local, "/kept"));
+    // What is stored from here on lasts, and so does the index of a stop.
+    assert!(put_url(&next, "/new", b"a", b"body"));
+    next.stop(STOP);
+    let (_last, local) = succeed(store.path(), None);
+    assert!(has(&local, "/new"));
+}
+
+#[test]
+fn too_many_changes_to_tell_empty_the_successor_until_the_process_ends() {
+    let store = store();
+    assert!(put_url(&store, "/a", b"a", b"body"));
+    let token = hand_over(&store);
+    let (next, local) = succeed(store.path(), Some(token));
+    assert!(has(&local, "/a"));
+    for _ in 0..17 {
+        store.changed(&[b'x'; 64 * 1024]);
+    }
+    eventually("everything is gone", || !has(&local, "/a"));
+    eventually("it is stored between two turns", || {
+        put_url(&next, "/a", b"a", b"body")
+    });
+    eventually("and goes again", || !has(&local, "/a"));
+    store.leave(STOP);
+    eventually("the end is heard", || tellers(store.path()) == 0);
+    assert!(put_url(&next, "/a", b"a", b"body"));
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(has(&local, "/a"));
+}
+
+/// Nobody would hear what the first of three processes invalidates once the second has gone.
+#[test]
+fn nothing_is_left_while_the_process_before_still_runs() {
+    for stops in [true, false] {
+        let store = store();
+        assert!(put_url(&store, "/a", b"a", &pattern(1, 100_000)));
+        let token = hand_over(&store);
+        let (second, local) = succeed(store.path(), Some(token));
+        assert!(has(&local, "/a"));
+        drop(local);
+        let token = (!stops).then(|| hand_over(&second));
+        if stops {
+            second.stop(STOP);
+        }
+        assert!(!index_of(store.path()).exists());
+        assert!(store.segments().is_empty());
+        let (third, local) = succeed(store.path(), token);
+        assert!(!has(&local, "/a"));
+        assert_eq!(third.stats().objects, 0);
+        assert_eq!(tellers(store.path()), 0);
+    }
+}
+
+#[test]
+fn a_slow_reader_of_a_process_that_handed_over_gets_its_response_whole() {
+    let store = store();
+    let old = Local::new(store.clone());
+    for url in 0..10 {
+        let url = format!("/{url}");
+        assert!(put_url(&store, &url, b"a", &pattern(1, 300_000)));
+    }
+    let uri = store.hash(b"/3");
+    let reading = old.lookup(uri, b"/3", every).unwrap();
+    let before = store.segments();
+    let token = hand_over(&store);
+    assert!(old.lookup(uri, b"/3", every).is_none());
+    let (next, local) = succeed(store.path(), Some(token));
+    // The successor turns all of its files over.
+    for url in 10..60 {
+        let url = format!("/{url}");
+        assert!(put_url(&next, &url, b"a", &pattern(2, 300_000)));
+    }
+    assert!(!has(&local, "/3"));
+    let after = store.segments();
+    assert!(before.iter().all(|path| !after.contains(path)));
+    assert_eq!(reading.bytes(), pattern(1, 300_000));
+}
+
+#[test]
+fn a_store_that_has_handed_over_stores_nothing_more() {
+    let store = store();
+    let mut guard = lead(&store, 1);
+    assert!(guard.head(b"head", 7, Some(4)) && guard.push(b"body"));
+    let token = hand_over(&store);
+    let files = store.segments();
+    assert!(!publish(guard, every));
+    assert_eq!(role(&store, 1), "alone");
+    let (next, _local) = succeed(store.path(), Some(token));
+    assert_eq!(next.stats().objects, 0);
+    assert_eq!(store.segments(), files);
 }
