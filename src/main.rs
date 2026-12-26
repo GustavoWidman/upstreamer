@@ -265,6 +265,9 @@ fn summary(report: &CheckReport) -> String {
     if costs.sources > 0 {
         line += &format!(", {}", count(costs.sources, "discovery source"));
     }
+    if costs.checks > 0 {
+        line += &format!(", {}", count(costs.checks, "auth step"));
+    }
     if costs.limits > 0 {
         line += &format!(
             ", {} ({} KiB)",
@@ -536,6 +539,7 @@ mod tests {
             pools: 3,
             origins: 7,
             probed: 2,
+            checks: 1,
             limits: 2,
             limit_bytes: 265 * 1024,
             cache_bytes: 256 << 20,
@@ -545,7 +549,7 @@ mod tests {
         assert_eq!(
             summary(&report(costs)),
             "ok: 3 sites, 14 steps, 3 pools (7 origins, 2 probed), 1 discovery source, \
-             2 limits (265 KiB), a cache of 256 MiB, metrics on (212 series)"
+             1 auth step, 2 limits (265 KiB), a cache of 256 MiB, metrics on (212 series)"
         );
     }
 

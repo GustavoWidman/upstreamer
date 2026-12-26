@@ -14,6 +14,8 @@ pub struct Costs {
     pub origins: usize,
     /// Origins with an active health check.
     pub probed: usize,
+    /// Auth steps: requests that a request here can wait for.
+    pub checks: usize,
     /// `limit` steps, and the memory of their bucket tables.
     pub limits: usize,
     pub limit_bytes: usize,
@@ -126,6 +128,10 @@ pub(crate) fn check(input: crate::CheckInput) -> Result<crate::CheckReport, Vec<
         pools: plan.pools.len(),
         origins: plan.origins.len(),
         probed: plan.origins.iter().filter(|o| o.probe.is_some()).count(),
+        checks: sites
+            .iter()
+            .map(|s| count_steps(&s.routes, |action| matches!(action, Action::Auth(_))))
+            .sum(),
         limits: plan.limits.len(),
         limit_bytes: plan.limits.iter().map(|l| l.slots as usize * 8).sum(),
         cache_bytes: plan.cache.map_or(0, |store| store.size),
@@ -137,10 +143,10 @@ pub(crate) fn check(input: crate::CheckInput) -> Result<crate::CheckReport, Vec<
         steps: sites
             .iter()
             .map(|s| {
-                count_steps(&s.routes)
+                count_steps(&s.routes, |_| true)
                     + s.errors
                         .iter()
-                        .map(|e| count_steps(&e.routes))
+                        .map(|e| count_steps(&e.routes, |_| true))
                         .sum::<usize>()
             })
             .sum(),
@@ -201,15 +207,17 @@ fn ports_match(plan: &Plan, expect: &crate::ExpectedPorts) -> Result<(), String>
     ))
 }
 
-fn count_steps(block: &Block) -> usize {
+/// How many steps of `block`, and of the blocks in it, have an action that `counts`.
+fn count_steps(block: &Block, counts: fn(&Action) -> bool) -> usize {
     block
         .steps
         .iter()
         .map(|step| {
-            1 + match &step.action {
-                Action::Block(nested) => count_steps(nested),
-                _ => 0,
-            }
+            usize::from(counts(&step.action))
+                + match &step.action {
+                    Action::Block(nested) => count_steps(nested, counts),
+                    _ => 0,
+                }
         })
         .sum()
 }
