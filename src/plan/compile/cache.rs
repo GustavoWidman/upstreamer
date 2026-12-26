@@ -7,7 +7,8 @@ use crate::config::{Dur, Members, ProxySpec, Size};
 use crate::msg::HeaderName;
 use crate::plan::template::{Placeholder, Scope};
 use crate::plan::{
-    Action, Block, CLIENT_FIELDS, CachePlan, CachedProxy, ProxyPlan, StoreSpec, Terminal,
+    Action, Block, CLIENT_FIELDS, CachePlan, CachedProxy, HeaderOp, ProxyPlan, StoreSpec, Template,
+    Terminal,
 };
 use std::sync::Arc;
 
@@ -112,7 +113,8 @@ impl Compiler<'_> {
         for (i, source) in by.iter().enumerate() {
             templates.push(self.template(source, &at.at("by").at(i), scope)?);
         }
-        let (keyed, written) = varying(&proxy);
+        let (keyed, mut written) = varying(&proxy);
+        written.extend(self.site.written.iter().cloned());
         let cache = CachePlan {
             step: identity(full, &proxy, by),
             ttl,
@@ -120,7 +122,8 @@ impl Compiler<'_> {
             stale_if_error,
             by: templates.into(),
             keyed,
-            written,
+            told: self.site.told,
+            written: written.into(),
             max_object,
             status_header: *status_header,
         };
@@ -201,34 +204,50 @@ fn identity(full: &crate::config::ProxyFull, proxy: &ProxyPlan, by: &[String]) -
     out
 }
 
+/// What a header op's value tells the origin: whether it is part of a key, and whether the
+/// client's address is in it. A value that is nothing else is not in the key, which would keep
+/// a copy for each client.
+pub(super) fn tells(value: Option<&Template>) -> (bool, bool) {
+    let Some(value) = value else {
+        return (false, false);
+    };
+    let address = |ph: &Placeholder| {
+        matches!(
+            ph,
+            Placeholder::RemoteHost
+                | Placeholder::RemoteNet
+                | Placeholder::PeerHost
+                | Placeholder::RemotePort
+                | Placeholder::ForwardedFor
+        )
+    };
+    let addressed = value.placeholders().any(address);
+    (!addressed || !value.placeholders().all(address), addressed)
+}
+
+impl super::Site {
+    /// Notes what the `requestHeaders` of a step do to the requests of cached steps after it.
+    pub(super) fn request_ops(&mut self, ops: &[HeaderOp]) {
+        self.told |= ops.iter().any(|op| op.keyed);
+        self.written.extend(addressed(ops));
+    }
+}
+
+/// The fields that `ops` write with the client's address in them.
+fn addressed(ops: &[HeaderOp]) -> impl Iterator<Item = HeaderName> {
+    let addressed = ops.iter().filter(|op| tells(op.value.as_ref()).1);
+    addressed.map(|op| op.name.clone())
+}
+
 /// What the step writes into its requests that changes from one to the next, in two parts: the
 /// header ops whose expansions are part of the key, by index, and the names of the fields that
-/// tell the client's address, which are not. A key with the address would keep a copy for each
-/// client.
-fn varying(proxy: &ProxyPlan) -> (Box<[usize]>, Box<[HeaderName]>) {
-    let mut keyed = Vec::new();
-    let mut written = Vec::new();
-    for (i, op) in proxy.headers.iter().enumerate() {
-        let Some(value) = op.value.as_ref().filter(|v| v.as_const().is_none()) else {
-            continue;
-        };
-        let address = |ph: &Placeholder| {
-            matches!(
-                ph,
-                Placeholder::RemoteHost
-                    | Placeholder::RemoteNet
-                    | Placeholder::PeerHost
-                    | Placeholder::RemotePort
-                    | Placeholder::ForwardedFor
-            )
-        };
-        if value.placeholders().any(address) {
-            written.push(op.name.clone());
-        }
-        if !value.placeholders().all(address) {
-            keyed.push(i);
-        }
-    }
+/// tell the client's address, which are not. The digest of the step has the constants.
+fn varying(proxy: &ProxyPlan) -> (Box<[usize]>, Vec<HeaderName>) {
+    let constant = |op: &HeaderOp| op.value.as_ref().is_some_and(|v| v.as_const().is_some());
+    let ops = proxy.headers.iter().enumerate();
+    let keyed = ops.filter(|(_, op)| op.keyed && !constant(op));
+    let keyed = keyed.map(|(i, _)| i).collect();
+    let mut written: Vec<_> = addressed(&proxy.headers).collect();
     let forwarding = &proxy.forwarding;
     let client = CLIENT_FIELDS
         .iter()
@@ -237,7 +256,7 @@ fn varying(proxy: &ProxyPlan) -> (Box<[usize]>, Box<[HeaderName]>) {
         .map(|(_, name)| *name);
     let forwarded_for = forwarding.forwarded_for.then_some("x-forwarded-for");
     written.extend(client.chain(forwarded_for).filter_map(HeaderName::new));
-    (keyed.into(), written.into())
+    (keyed, written)
 }
 
 /// Makes every plain proxy step of a site with a cached one a step that invalidates what an
@@ -416,6 +435,34 @@ mod tests {
         let written: Vec<_> = cache.written.iter().map(|n| &*n.name).collect();
         assert_eq!(written[..3], [&b"c-address"[..], b"d-both", b"x-real-ip"]);
         assert_eq!(written.last(), Some(&&b"x-forwarded-for"[..]));
+    }
+
+    #[test]
+    fn a_step_knows_of_the_request_headers_that_steps_before_it_set() {
+        let last = |steps: &[Value]| {
+            let mut routes = steps.to_vec();
+            routes.push(proxy(json!(true)));
+            let plan = plan(json!({}), json!(routes));
+            let steps = &plan.sites[0].routes.steps;
+            let cache = step(steps.last().unwrap()).cache.as_ref().unwrap();
+            let names = cache
+                .written
+                .iter()
+                .map(|n| String::from_utf8_lossy(&n.name));
+            let own = names.filter(|n| n.starts_with("x-my")).map(String::from);
+            (cache.told, own.collect::<Vec<_>>())
+        };
+        let set = |ops: Value| json!({ "requestHeaders": ops });
+        assert_eq!(last(&[]), (false, vec![]));
+        assert_eq!(last(&[set(json!({ "Cookie": null }))]), (false, vec![]));
+        let constant = json!({ "when": { "path": "/a" }, "requestHeaders": { "X-A": "b" } });
+        assert_eq!(last(&[constant]), (true, vec![]));
+        let nested = json!({ "routes": [set(json!({ "X-A": "{cookie.a}" }))] });
+        assert_eq!(last(&[nested]), (true, vec![]));
+        let address = set(json!({ "X-My": "{remote_host}" }));
+        assert_eq!(last(&[address]), (false, vec!["x-my".into()]));
+        let both = set(json!({ "X-My": "{remote_host} {path}" }));
+        assert_eq!(last(&[both]), (true, vec!["x-my".into()]));
     }
 
     #[test]

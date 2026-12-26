@@ -433,6 +433,9 @@ pub(crate) struct Field {
     /// wrote it from bytes of its own. Edits never change a value in place, so such a field
     /// needs no second look before it is written on a field line.
     pub clean: bool,
+    /// A `requestHeaders` op of the config gave it its value, which is part of the key of a
+    /// cached step ([`Fields::told`]).
+    told: bool,
 }
 
 impl Field {
@@ -494,9 +497,16 @@ impl Fields {
         self.tags = 0;
     }
 
-    fn add(&mut self, field: Field) {
-        self.tags |= bit(field.tag);
-        self.table.push(field);
+    fn add(&mut self, name: Span, value: Span, tag: Known, clean: bool) {
+        self.tags |= bit(tag);
+        self.table.push(Field {
+            name,
+            value,
+            tag,
+            live: true,
+            clean,
+            told: false,
+        });
     }
 
     /// Whether a field tagged `tag` may be in the table: `false` means none is.
@@ -525,13 +535,7 @@ impl Fields {
     /// Appends the field line `name: value\r\n`, `name` already lowercase, and its entry.
     fn line(&mut self, name: &[u8], tag: Known, value: &[u8], clean: bool) {
         let (name, value) = write_line(&mut self.buf, name, value);
-        self.add(Field {
-            name,
-            value,
-            tag,
-            live: true,
-            clean,
-        });
+        self.add(name, value, tag, clean);
     }
 
     /// Appends a field the proxy writes from bytes of its own, which hold no CR, LF or NUL:
@@ -559,13 +563,7 @@ impl Fields {
         write(&mut self.buf);
         let value = Span::new(start, self.buf.len());
         self.buf.extend_from_slice(b"\r\n");
-        self.add(Field {
-            name,
-            value,
-            tag,
-            live: true,
-            clean,
-        });
+        self.add(name, value, tag, clean);
         value
     }
 
@@ -587,13 +585,12 @@ impl Fields {
             let value_at = name.end as usize + 2;
             let value = Span::new(value_at, value_at + value as usize);
             at = value.end as usize + 2;
-            self.add(Field {
+            self.add(
                 name,
                 value,
-                tag: Known::from_lowercase(name.get(&self.buf)),
-                live: true,
-                clean: true,
-            });
+                Known::from_lowercase(name.get(&self.buf)),
+                true,
+            );
         }
     }
 
@@ -628,13 +625,7 @@ impl Fields {
                 && self.buf[name.end as usize..v] == *b": "
                 && self.buf.get(value.end as usize..value.end as usize + 2) == Some(b"\r\n");
             if line {
-                self.add(Field {
-                    name,
-                    value,
-                    tag,
-                    live: true,
-                    clean: true,
-                });
+                self.add(name, value, tag, true);
             } else {
                 self.buf.reserve(name.len() + value.len() + 4);
                 let start = self.buf.len();
@@ -645,13 +636,7 @@ impl Fields {
                 self.buf.extend_from_within(v..value.end as usize);
                 let value = Span::new(start, self.buf.len());
                 self.buf.extend_from_slice(b"\r\n");
-                self.add(Field {
-                    name,
-                    value,
-                    tag,
-                    live: true,
-                    clean: true,
-                });
+                self.add(name, value, tag, true);
             }
         }
     }
@@ -670,13 +655,7 @@ impl Fields {
         let lower = &mut self.buf[name.start as usize..name.end as usize];
         lower.make_ascii_lowercase();
         let tag = Known::from_lowercase(lower);
-        self.add(Field {
-            name,
-            value,
-            tag,
-            live: true,
-            clean: false,
-        });
+        self.add(name, value, tag, false);
     }
 
     /// First live field with this tag.
@@ -752,6 +731,25 @@ impl Fields {
     pub fn set(&mut self, name: &HeaderName, value: &[u8]) {
         self.remove(name);
         self.append(name, value);
+    }
+
+    /// Notes that the field added last has its value from the config.
+    pub fn mark_told(&mut self) {
+        if let Some(field) = self.table.last_mut() {
+            field.told = true;
+        }
+    }
+
+    /// Appends to `out` the live fields whose value the config gave: how many there are, then
+    /// each name and value after its length.
+    pub fn told(&self, out: &mut Vec<u8>) {
+        let told = || self.table.iter().filter(|f| f.live && f.told);
+        out.extend_from_slice(&(told().count() as u32).to_le_bytes());
+        for part in told().flat_map(|f| [f.name, f.value]) {
+            let part = part.get(&self.buf);
+            out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            out.extend_from_slice(part);
+        }
     }
 
     pub fn set_known(&mut self, tag: Known, value: &[u8]) {
@@ -868,13 +866,7 @@ impl Fields {
         }
         let value = Span::new(start, self.buf.len());
         self.buf.extend_from_slice(b"\r\n");
-        self.add(Field {
-            name,
-            value,
-            tag,
-            live: true,
-            clean: false,
-        });
+        self.add(name, value, tag, false);
     }
 }
 

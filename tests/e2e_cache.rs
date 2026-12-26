@@ -749,6 +749,59 @@ fn steps_that_send_other_requests_for_one_url_share_nothing() {
     assert_eq!(origin.count(), 5);
 }
 
+/// An origin that answers by a field the config sets and says nothing of it in Vary.
+#[test]
+fn what_request_headers_set_keeps_answers_apart() {
+    let origin = Noting::answering(|request| {
+        let tenant = request.header("x-tenant").unwrap_or("none");
+        ok("Cache-Control: max-age=60", tenant)
+    });
+    let proxy = Proxy::start(site(json!([
+        { "when": { "header": { "Cookie": "tenant=*" } },
+          "requestHeaders": { "X-Tenant": "{cookie.tenant}" } },
+        { "when": { "header": { "X-Pick": "a" } }, "requestHeaders": { "X-Tenant": "constant" } },
+        { "proxy": { "to": origin.origin.url(), "cache": true } },
+    ])));
+    for _ in 0..2 {
+        for (lines, body) in [
+            ("Cookie: tenant=1", "1"),
+            ("Cookie: tenant=2", "2"),
+            ("X-Pick: a", "constant"),
+            ("", "none"),
+            // The last op to set a field wins.
+            ("Cookie: tenant=1\nX-Pick: a", "constant"),
+        ] {
+            assert_eq!(get(&proxy, "/", lines).text(), body, "{lines}");
+        }
+    }
+    assert_eq!(origin.count(), 4);
+}
+
+/// A copy for each client would be of no use, so an origin that chooses by the address says so.
+#[test]
+fn a_client_address_in_request_headers_is_not_part_of_the_key() {
+    let origin = Noting::answering(|request| {
+        let varies = request
+            .line()
+            .contains("varies")
+            .then_some("\nVary: X-Port");
+        let lines = format!("Cache-Control: max-age=60{}", varies.unwrap_or_default());
+        ok(&lines, request.header("x-port").unwrap())
+    });
+    let proxy = Proxy::start(site(json!([
+        { "requestHeaders": { "X-Port": "{remote_port}" } },
+        { "proxy": { "to": origin.origin.url(), "cache": true } },
+    ])));
+    let first = get(&proxy, "/", "").text();
+    assert_eq!(get(&proxy, "/", "").text(), first);
+    assert_eq!(origin.count(), 1);
+    let mut client = proxy.client();
+    for asked in 2..5 {
+        client.get("/varies");
+        assert_eq!(origin.count(), asked);
+    }
+}
+
 /// The proxy writes the client's address into it, which the stored request does not tell.
 #[test]
 fn a_response_that_varies_on_the_clients_address_is_not_stored() {
@@ -1256,6 +1309,38 @@ fn a_stale_response_is_served_while_one_request_revalidates_it() {
     eventually("the new page is served", || {
         get(&proxy, "/", "").text() == "page \"2\""
     });
+}
+
+/// The request in the background is the one that found the response stale, with what the config
+/// added to it.
+#[test]
+fn a_revalidation_in_the_background_stays_with_its_key() {
+    let origin = Noting::answering(|request| {
+        let tenant = request.header("x-tenant").unwrap_or("none");
+        match request.header("if-none-match") {
+            Some(_) => ok("Cache-Control: max-age=60", format!("new {tenant}")),
+            None => ok(
+                &format!("{STALE_SWR}\nETag: \"a\""),
+                format!("old {tenant}"),
+            ),
+        }
+    });
+    let proxy = Proxy::start(site(json!([
+        { "requestHeaders": { "X-Tenant": "{cookie.tenant}" } },
+        { "proxy": { "to": origin.origin.url(), "cache": true } },
+    ])));
+    let body = |tenant: &str| get(&proxy, "/", &format!("Cookie: tenant={tenant}")).text();
+    for tenant in ["1", "2"] {
+        for _ in 0..2 {
+            assert_eq!(body(tenant), format!("old {tenant}"));
+        }
+    }
+    for tenant in ["1", "2"] {
+        eventually("the new page is served", || {
+            body(tenant) == format!("new {tenant}")
+        });
+    }
+    assert_eq!(origin.count(), 4);
 }
 
 #[test]

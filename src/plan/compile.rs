@@ -23,8 +23,9 @@
 //!    when some site serves `metrics`.
 //!
 //! Each feature's lowering lives in a child module: `upstream.rs` (proxy targets),
-//! `limit.rs` (`limit` steps), `cache.rs` (`[cache]`, `proxy.cache`), `key.rs` (request keys), `labels.rs` (route slots, `metrics`,
-//! `Observe`), `trust.rs` (`trustedProxies`), `acme.rs` (`tls.acme`).
+//! `limit.rs` (`limit` steps), `cache.rs` (`[cache]`, `proxy.cache`), `key.rs` (request keys),
+//! `labels.rs` (route slots, `metrics`, `Observe`), `trust.rs` (`trustedProxies`), `acme.rs`
+//! (`tls.acme`).
 
 mod acme;
 mod cache;
@@ -208,6 +209,10 @@ struct Site {
     unguarded_limits: Vec<Where>,
     /// Some step of the main routes is cached.
     cached: bool,
+    /// Some `requestHeaders` op met so far sets a value that belongs in a cached step's key.
+    told: bool,
+    /// The fields that `requestHeaders` ops met so far write with the client's address in them.
+    written: Vec<HeaderName>,
 }
 
 /// A value's location: its file (`None`: the config) and JSON pointer.
@@ -603,7 +608,9 @@ impl<'s> Compiler<'s> {
                 Action::ResponseHeaders(self.header_ops(ops, &at.at("headers"), scope).into())
             }
             A::RequestHeaders(ops) => {
-                Action::RequestHeaders(self.header_ops(ops, &at.at("requestHeaders"), scope).into())
+                let ops = self.header_ops(ops, &at.at("requestHeaders"), scope);
+                self.site.request_ops(&ops);
+                Action::RequestHeaders(ops.into())
             }
             A::Encode(list) => {
                 Action::Encode(EncodingSet::new(list.iter().map(|&e| Encoding::from(e))))
@@ -786,9 +793,11 @@ impl<'s> Compiler<'s> {
                     }
                 }
             };
+            let (keyed, _) = cache::tells(value.as_ref());
             out.push(HeaderOp {
                 name: header,
                 value,
+                keyed,
             });
         }
         out

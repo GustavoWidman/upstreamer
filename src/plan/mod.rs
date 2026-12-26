@@ -325,6 +325,8 @@ pub(crate) enum KeyPlan {
 pub(crate) struct HeaderOp {
     pub name: HeaderName,
     pub value: Option<Template>,
+    /// The key of a cached step has the value: it says more than the client's address.
+    pub keyed: bool,
 }
 
 #[derive(Debug)]
@@ -369,8 +371,11 @@ pub(crate) struct CachePlan {
     pub by: Box<[Template]>,
     /// The ops of [`ProxyPlan::headers`] whose expansions are part of the key, by index.
     pub keyed: Box<[usize]>,
-    /// The fields the step writes that tell the client's address. A response chosen by one of
-    /// these is not stored.
+    /// A `requestHeaders` step before this one may have set a field, whose value is part of the
+    /// key then.
+    pub told: bool,
+    /// The fields that the step, or a `requestHeaders` step before it, writes with the client's
+    /// address in them. A response chosen by one of these is not stored.
     pub written: Box<[HeaderName]>,
     /// The largest body stored.
     pub max_object: usize,
