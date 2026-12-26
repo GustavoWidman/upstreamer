@@ -1,4 +1,5 @@
 from ..scenarios import Capability as C
+from ..scenarios import Feature
 from ..servers import ALL, Server, exe
 
 SERVER = Server(
@@ -9,6 +10,12 @@ SERVER = Server(
         C.H3: "ferron 2.7.0 sends STOP_SENDING (code 0) on every HTTP/3 request stream; h2load counts each request as failed",
     },
     template="ferron.kdl",
+    features=frozenset({Feature.CACHE}),
+    feature_template="ferron-cache.kdl",
+    feature_tuning=(
+        "cache: the built-in in-memory cache on both proxy sites; cache_max_entries 65536 (default 1024, fewer than "
+        "cache-h1-many's objects); cache_max_response_size at its 2 MiB default",
+    ),
     argv=lambda ctx: [exe("ferron"), "--config", str(ctx.config)],
     tuning=(
         "one request handler thread per CPU in the affinity mask (available_parallelism honours taskset); ferron has no thread directive",
@@ -22,6 +29,8 @@ SERVER = Server(
         "static: default etag and compression; h2load sends no Accept-Encoding, so files go out uncompressed",
     ),
     sources=(
+        "https://github.com/ferronweb/ferron/blob/2.7.0/ferron-modules-builtin/src/optional/cache.rs",
+        "https://ferron.sh/docs/use-cases/content/caching",
         "https://ferron.sh/docs/configuration/core-directives",
         "https://ferron.sh/docs/configuration/reverse-proxying",
         "https://ferron.sh/docs/configuration/security-tls",
