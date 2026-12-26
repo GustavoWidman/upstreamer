@@ -42,7 +42,7 @@ pub(crate) struct Effects<'c> {
 #[derive(Debug)]
 pub(crate) enum Outcome<'p> {
     Proxy(&'p ProxyPlan),
-    /// Answered by `cache::answer`.
+    /// Answered by `cache::lookup`, or by `cache::fetch` where that cannot.
     Cached(&'p Arc<CachedProxy>),
     Files {
         plan: &'p FilesPlan,
