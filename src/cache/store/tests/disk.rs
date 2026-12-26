@@ -913,6 +913,35 @@ fn nothing_is_loaded_that_someone_else_could_have_written() {
     }
 }
 
+/// Someone may have put it there, or it was this service's before its user got another number.
+#[test]
+fn what_cannot_be_opened_or_deleted_does_not_keep_a_store_from_opening() {
+    // The path of a socket is short.
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let socket = |name| drop(std::os::unix::net::UnixListener::bind(path(name)).unwrap());
+    let names = ["index", "gone-x", "0000000000000001.seg"];
+    for kind in ["socket", "directory"] {
+        for name in names {
+            match kind {
+                "socket" => socket(name),
+                _ => std::fs::create_dir(path(name)).unwrap(),
+            }
+        }
+        let store = open_in(dir.path());
+        opened(&store);
+        assert!(put_url(&store, "/a", b"a", b"body"));
+        assert!(has(&Local::new(store.clone()), "/a"));
+        store.shutdown();
+        let left = store.disk.as_ref().unwrap().join(STOP);
+        assert!(left, "the thread ends");
+        for name in names {
+            let _ = std::fs::remove_file(path(name));
+            let _ = std::fs::remove_dir(path(name));
+        }
+    }
+}
+
 /// The names of its files are known to whoever can write to the directory.
 #[test]
 fn nothing_is_written_through_a_link() {

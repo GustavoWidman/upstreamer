@@ -187,7 +187,8 @@ pub(super) fn open_own(path: &Path) -> io::Result<File> {
             }
         })
         .map_err(|e| match e.raw_os_error() {
-            Some(libc::ELOOP) => foreign(),
+            // A link, and what the systems say of a socket.
+            Some(libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP) => foreign(),
             _ => e,
         })
 }
