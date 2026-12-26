@@ -24,6 +24,11 @@ limit = { rate = "5/m", burst = 5 }
 name = "api"
 limit = { rate = "50/s", burst = 100, key = "{header.CF-Connecting-IP}", keys = 200000 }
 
+# The largest request body the origin is sent; a larger one is answered 413. A later step with
+# a `when` can raise it for one route, or lift it with `false`.
+[[sites.routes]]
+maxBody = "1MiB"
+
 [[sites.routes]]
 proxy = "http://127.0.0.1:9000"
 

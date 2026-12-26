@@ -14,6 +14,7 @@ it terminates tls, speaks http/1.1, http/2 and http/3, proxies to your apps and 
 - load balancing over several origins: round robin, least requests, power of two choices, or consistent hashing of a cookie or header. origins can be weighted, retried on another origin when a request may be replayed, and ejected by passive and active health checks.
 - kubernetes service discovery from endpointslices, in the programs of a release and in the nix package `kubernetes`.
 - rate limits that are exact across workers: a client gets its rate however many connections it opens, and the answer is a 429 with `Retry-After` that goes through your own error routes.
+- request body limits, for everything or per route, answered with a 413. a body that doesn't say how long it is gets counted on the way through.
 - a prometheus endpoint, as a route step, so it sits on a loopback listener or behind a matcher like any other site. nothing is counted until a site has one.
 - the real client address behind cloudflare or another proxy, for logs, limits and hashing, from a list of trusted peers.
 - static files with precompressed sidecars, etag sidecars and conditional requests.
