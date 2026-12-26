@@ -344,6 +344,9 @@ fn request_headers(ops: &[HeaderOp], ex: &mut Exchange) {
             Some(t) => {
                 let span = t.expand_field(ex);
                 ex.req.fields.set(&op.name, ex.arena.get(span));
+                if op.keyed {
+                    ex.req.fields.mark_told();
+                }
             }
         }
     }

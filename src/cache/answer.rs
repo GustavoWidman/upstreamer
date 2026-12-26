@@ -27,7 +27,7 @@ use crate::body::{Body, PIECE, RequestBody};
 use crate::exchange::{ASpan, CacheResult, Exchange, Scheme};
 use crate::files::negotiate::{self, Conditional, RangeDecision, Validators};
 use crate::interim::Interim;
-use crate::msg::{Known, Method, ResponseHead, Status};
+use crate::msg::{Fields, Known, Method, ResponseHead, Status};
 use crate::observe::Started;
 use crate::pipeline::{self, Response};
 use crate::plan::{CachePlan, CachedProxy, ProxyPlan};
@@ -179,11 +179,15 @@ fn sent_host(proxy: &ProxyPlan, ex: &mut Exchange) -> ASpan {
 
 /// Writes what `before` writes and then the URL as the origin gets it, which [`hash`] takes.
 /// Returns where both are, and where the URL is.
-fn write_uri(ex: &mut Exchange, host: ASpan, before: impl FnOnce(&mut Vec<u8>)) -> (ASpan, ASpan) {
+fn write_uri(
+    ex: &mut Exchange,
+    host: ASpan,
+    before: impl FnOnce(&Fields, &mut Vec<u8>),
+) -> (ASpan, ASpan) {
     let Exchange { req, arena, .. } = ex;
     let mut uri = ASpan::default();
     let whole = arena.build(|out| {
-        before(out);
+        before(&req.fields, out);
         uri.start = out.len() as u32;
         out.extend_from_slice(&(host.end - host.start).to_le_bytes());
         out.extend_from_within(host.start as usize..host.end as usize);
@@ -203,7 +207,7 @@ fn hash(cache: &Cache, uri: &[u8]) -> u64 {
 /// under, whichever step stored it.
 fn uri(cache: &Cache, proxy: &ProxyPlan, ex: &mut Exchange) -> u64 {
     let host = sent_host(proxy, ex);
-    let (_, uri) = write_uri(ex, host, |_| {});
+    let (_, uri) = write_uri(ex, host, |_, _| {});
     hash(cache, ex.arena.get(uri))
 }
 
@@ -277,8 +281,8 @@ impl<'a> Step<'a> {
 
     /// The key: everything the response may depend on beside what its Vary names. It is made of
     /// the step (by value), the scheme and the host the client used, which the origin is told
-    /// of, the expansions the config adds, and the URL. The step fixes how many expansions there
-    /// are, and all but the last part have their length before them.
+    /// of, the fields and expansions the config adds, and the URL. The step fixes how many
+    /// expansions there are, and all but the last part have their length before them.
     fn query(&self, ex: &mut Exchange, asked: Asked) -> Query {
         let rules = self.rules;
         let ops = &self.plan.proxy.headers;
@@ -292,9 +296,12 @@ impl<'a> Step<'a> {
         let host = sent_host(&self.plan.proxy, ex);
         parts.push(ex.arena.push(ex.req.host()));
         let https = ex.conn.scheme == Scheme::Https;
-        let (key, uri) = write_uri(ex, host, |out| {
+        let (key, uri) = write_uri(ex, host, |fields, out| {
             out.extend_from_slice(&rules.step);
-            out.push(https.into());
+            out.push(u8::from(https) | u8::from(rules.told) << 1);
+            if rules.told {
+                fields.told(out);
+            }
             for part in parts {
                 out.extend_from_slice(&(part.end - part.start).to_le_bytes());
                 out.extend_from_within(part.start as usize..part.end as usize);
