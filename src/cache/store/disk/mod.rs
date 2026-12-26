@@ -14,7 +14,7 @@ pub(super) mod thread;
 
 use super::file::{Closing, Files, SegmentFile};
 use super::segment::{Extent, Segment};
-use super::{FillGuard, MIB, Phase, Store};
+use super::{FillGuard, MIB, Meta, Phase, Store};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
@@ -36,7 +36,7 @@ pub(super) type Matches<M> = Box<dyn Fn(&[u8], &M) -> bool + Send>;
 type Work<M> = Box<dyn FnOnce(&mut Thread<M>, &Arc<Store<M>>) + Send>;
 
 /// What the disk thread is asked for.
-pub(super) enum Job<M: Copy + Send + Sync + 'static> {
+pub(super) enum Job<M: Meta> {
     Write(Chunk<M>),
     Publish(FillGuard<M>, Matches<M>),
     /// The last job.
@@ -46,7 +46,7 @@ pub(super) enum Job<M: Copy + Send + Sync + 'static> {
 }
 
 /// A store's side of its disk thread.
-pub(super) struct Disk<M: Copy + Send + Sync + 'static> {
+pub(super) struct Disk<M: Meta> {
     pub files: Arc<Files>,
     jobs: Sender<Job<M>>,
     /// Bytes of the files that unfinished fills are written to, or will be.
@@ -58,14 +58,14 @@ pub(super) struct Disk<M: Copy + Send + Sync + 'static> {
 }
 
 /// What the thread is started with.
-pub(super) struct Ends<M: Copy + Send + Sync + 'static> {
+pub(super) struct Ends<M: Meta> {
     files: Arc<Files>,
     jobs: Receiver<Job<M>>,
     closing: Receiver<Closing>,
     ended: Sender<()>,
 }
 
-impl<M: Copy + Send + Sync + 'static> Disk<M> {
+impl<M: Meta> Disk<M> {
     /// `size` and `least` as in [`Files::new`].
     pub fn new(dir: PathBuf, size: usize, least: usize) -> (Disk<M>, Ends<M>) {
         let (jobs, jobs_in) = channel();
@@ -133,7 +133,7 @@ impl<M: Copy + Send + Sync + 'static> Disk<M> {
 }
 
 /// A body on its way to a file of its own, for the fill and the disk thread.
-pub(super) struct Stream<M: Copy + Send + Sync + 'static> {
+pub(super) struct Stream<M: Meta> {
     store: Arc<Store<M>>,
     uri: u64,
     len: usize,
@@ -145,7 +145,7 @@ pub(super) struct Stream<M: Copy + Send + Sync + 'static> {
     given_up: AtomicBool,
 }
 
-impl<M: Copy + Send + Sync + 'static> Stream<M> {
+impl<M: Meta> Stream<M> {
     /// None when the files of all unfinished fills have as much room as they may.
     fn start(store: &Arc<Store<M>>, disk: &Disk<M>, uri: u64, len: usize) -> Option<Arc<Self>> {
         let most = disk.files.size() / 8;
@@ -170,7 +170,7 @@ impl<M: Copy + Send + Sync + 'static> Stream<M> {
     }
 }
 
-impl<M: Copy + Send + Sync + 'static> Drop for Stream<M> {
+impl<M: Meta> Drop for Stream<M> {
     fn drop(&mut self) {
         if let Some(disk) = &self.store.disk {
             disk.drafts.fetch_sub(self.len, Relaxed);
@@ -179,19 +179,19 @@ impl<M: Copy + Send + Sync + 'static> Drop for Stream<M> {
 }
 
 /// The next piece of a body to be written. Its bytes count as a fill's copy until they are.
-pub(super) struct Chunk<M: Copy + Send + Sync + 'static> {
+pub(super) struct Chunk<M: Meta> {
     stream: Arc<Stream<M>>,
     bytes: Vec<u8>,
 }
 
-impl<M: Copy + Send + Sync + 'static> Drop for Chunk<M> {
+impl<M: Meta> Drop for Chunk<M> {
     fn drop(&mut self) {
         let copies = &self.stream.store.copies;
         copies.fetch_sub(self.bytes.capacity(), Relaxed);
     }
 }
 
-impl<M: Copy + Send + Sync + 'static> FillGuard<M> {
+impl<M: Meta> FillGuard<M> {
     /// Has the body written while it arrives if it is `len` bytes long and that is much. False:
     /// there is no room for it.
     pub(super) fn stream(&mut self, len: Option<usize>) -> bool {
@@ -220,7 +220,7 @@ impl<M: Copy + Send + Sync + 'static> FillGuard<M> {
     }
 }
 
-impl<M: Copy + Send + Sync + 'static> Store<M> {
+impl<M: Meta> Store<M> {
     /// Notes an invalidation for the time when the store opens. False if it is not loading, or not
     /// any more.
     pub(super) fn note(&self, uri: u64) -> bool {

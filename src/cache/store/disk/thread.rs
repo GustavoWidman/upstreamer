@@ -17,7 +17,7 @@ const PAUSE: Duration = Duration::from_secs(60);
 /// How long a body waits for files that are evicted to be let go of.
 const PATIENCE: Duration = Duration::from_millis(100);
 
-pub(in crate::cache::store) struct Thread<M: Copy + Send + Sync + 'static> {
+pub(in crate::cache::store) struct Thread<M: Meta> {
     pub(super) store: Weak<Store<M>>,
     pub(super) files: Arc<Files>,
     pub(super) jobs: Receiver<Job<M>>,
@@ -107,7 +107,7 @@ impl Writer {
     }
 }
 
-impl<M: Copy + Send + Sync + 'static> Thread<M> {
+impl<M: Meta> Thread<M> {
     pub fn new(store: Weak<Store<M>>, ends: Ends<M>) -> Thread<M> {
         Thread {
             store,

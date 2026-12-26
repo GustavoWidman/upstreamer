@@ -13,16 +13,12 @@ pub(crate) use copy::Filling;
 
 use crate::plan::{Plan, StoreSpec};
 use policy::Freshness;
-use std::collections::hash_map::RandomState;
 use std::sync::Arc;
 use store::{Local, OnDisk, Store};
 
 /// The process's stored responses.
 pub(crate) struct Cache {
     pub store: Arc<Store<Freshness>>,
-    /// Hashes URIs with a key that no client knows: two URIs with one hash would push out each
-    /// other's variants.
-    seed: RandomState,
     spec: StoreSpec,
 }
 
@@ -47,7 +43,6 @@ impl Cache {
         match store {
             Ok(store) => Some(Arc::new(Cache {
                 store,
-                seed: RandomState::new(),
                 spec: spec.clone(),
             })),
             Err(e) => {

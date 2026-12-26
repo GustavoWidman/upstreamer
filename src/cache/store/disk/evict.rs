@@ -16,7 +16,7 @@ pub(in crate::cache::store) struct Moving {
     objects: std::vec::IntoIter<(u64, Extent, Extent)>,
 }
 
-impl<M: Copy + Send + Sync + 'static> Thread<M> {
+impl<M: Meta> Thread<M> {
     /// Whether there is less room than for the next file.
     pub(super) fn wants_room(&self) -> bool {
         let resting = self.resting.is_some_and(|until| Instant::now() < until);
