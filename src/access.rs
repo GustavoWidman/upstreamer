@@ -9,7 +9,8 @@
 //!    reload status and the lines meant for it are counted as dropped.
 //! 2. Once the pipeline knows the request's site logs, `observe::start` reads the monotonic
 //!    clock and [`request_fields`] formats the request's fields, as received, into the
-//!    exchange's arena. A site without a log does neither.
+//!    exchange's arena. A site without a log does neither. Auth steps add what they found out
+//!    ([`auth_fields`]).
 //! 3. Once the response or tunnel is over, the driver calls `observe::finish` with the status
 //!    and the body bytes it sent, which writes a [`Line`]. The core's [`Writer`] appends the
 //!    whole line to its buffer for that file.
@@ -28,8 +29,8 @@
 //! ```text
 //! {"ts":"2026-11-14T08:49:37.123Z","remote_ip":"192.0.2.1","remote_port":51234,
 //!  "host":"example.com","method":"GET","target":"/a?b=1","proto":"HTTP/1.1",
-//!  "user_agent":"curl/8.5.0","referer":null,"status":200,"bytes":1234,"duration":0.000412,
-//!  "upstream":"127.0.0.1:8080","cache":null}
+//!  "user_agent":"curl/8.5.0","referer":null,"auth":"passed","user":"alice","status":200,
+//!  "bytes":1234,"duration":0.000412,"upstream":"127.0.0.1:8080","cache":null}
 //! ```
 //!
 //! (one line in the file). Field order is fixed; every field is always present.
@@ -41,6 +42,9 @@
 //! - `method`, `target`: as the client sent them (`target` before any rewrite or prefix strip).
 //! - `proto`: `HTTP/1.0`, `HTTP/1.1`, `HTTP/2` or `HTTP/3`.
 //! - `user_agent`, `referer`: the request's first such field as received, or `null`.
+//! - `auth`: what came of the last auth step the request met
+//!   ([`AuthResult`](crate::exchange::AuthResult)), or `null`.
+//! - `user`: who the auth server said the user is, for a step with `user`, or `null`.
 //! - `status`: the status sent; 101 for a tunnel.
 //! - `bytes`: body bytes sent after the response head (on HTTP/1.1 as framed on the wire,
 //!   chunk syntax included); for a tunnel, the bytes relayed to the client.
@@ -112,7 +116,7 @@ impl Files {
 }
 
 /// Formats the request's fields into the arena while they are still as the client sent them:
-/// the middle of its line, from `remote_ip` to `referer`.
+/// the middle of its line, from `remote_ip` to `user`.
 pub(crate) fn request_fields(ex: &mut Exchange) -> ASpan {
     let Exchange {
         req,
@@ -140,6 +144,27 @@ pub(crate) fn request_fields(ex: &mut Exchange) -> ASpan {
         push_opt(out, field(b"user-agent").map(|(_, v, _)| v));
         out.extend_from_slice(b",\"referer\":");
         push_opt(out, field(b"referer").map(|(_, v, _)| v));
+        out.extend_from_slice(NO_AUTH);
+    })
+}
+
+/// The end of [`request_fields`], for a request that met no auth step.
+const NO_AUTH: &[u8] = b",\"auth\":null,\"user\":null";
+
+/// `request`, which [`request_fields`] formatted, with what auth steps found out.
+pub(crate) fn auth_fields(ex: &mut Exchange, request: ASpan) -> ASpan {
+    let Exchange { arena, auth, .. } = ex;
+    let Some(auth) = auth else {
+        return request;
+    };
+    let user = auth.user.map(|user| arena.get(user).to_vec());
+    let sent = request.start as usize..request.end as usize - NO_AUTH.len();
+    arena.build(|out| {
+        out.extend_from_within(sent);
+        out.extend_from_slice(b",\"auth\":");
+        push_opt(out, auth.result.map(|result| result.name().as_bytes()));
+        out.extend_from_slice(b",\"user\":");
+        push_opt(out, user.as_deref());
     })
 }
 
@@ -371,7 +396,7 @@ fn push_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exchange::{ConnInfo, Proto, Scheme};
+    use crate::exchange::{Auth, AuthResult, ConnInfo, Proto, Scheme};
     use crate::plan::{ListenerKey, ListenerKind};
     use serde_json::{Value, json};
 
@@ -489,6 +514,8 @@ mod tests {
             "proto",
             "user_agent",
             "referer",
+            "auth",
+            "user",
             "status",
             "bytes",
             "duration",
@@ -513,6 +540,8 @@ mod tests {
                 "proto": "HTTP/2",
                 "user_agent": "curl/8.5.0",
                 "referer": "https://example.com/\u{1}",
+                "auth": null,
+                "user": null,
                 "status": 502,
                 "bytes": 1234,
                 "duration": 1.500042,
@@ -520,6 +549,24 @@ mod tests {
                 "cache": "stale",
             })
         );
+    }
+
+    #[test]
+    fn auth_steps_add_their_result_and_the_user() {
+        let mut ex = exchange(&[("Referer", "r")]);
+        let request = request_fields(&mut ex);
+        let user = ex.arena.push(b"a\"b\n");
+        ex.auth = Some(Box::new(Auth {
+            result: Some(AuthResult::Denied),
+            user: Some(user),
+            ..Auth::default()
+        }));
+        let request = auth_fields(&mut ex, request);
+        let (_, value) = line(&ex, request, None);
+        assert_eq!(value["referer"], "r");
+        assert_eq!(value["auth"], "denied");
+        assert_eq!(value["user"], "a\"b\n");
+        assert_eq!(value.as_object().unwrap().len(), 16);
     }
 
     #[test]

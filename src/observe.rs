@@ -74,6 +74,13 @@ pub(crate) fn start(observe: &Observe, ex: &mut Exchange) -> Started {
 }
 
 impl Started {
+    /// Once auth steps ran: the line gets what they found out.
+    pub fn checked(&mut self, ex: &mut Exchange) {
+        if self.log.is_some() {
+            self.request = access::auth_fields(ex, self.request);
+        }
+    }
+
     /// Before `proxy::forward`: a clock read when metrics are collected.
     #[inline]
     pub fn upstream_started(&self, ex: &mut Exchange) {

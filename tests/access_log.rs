@@ -107,6 +107,8 @@ fn h1_requests_are_logged_and_a_site_without_a_log_writes_nothing() {
             "proto": "HTTP/1.1",
             "user_agent": "agent \"q\" \\ \u{fffd} end",
             "referer": null,
+            "auth": null,
+            "user": null,
             "status": 200,
             "bytes": 5,
             "duration": get["duration"],

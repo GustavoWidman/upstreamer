@@ -173,7 +173,8 @@ and a reload re-reads every pair, so replacing a file and reloading renews a cer
 One JSON object per line for every request the site answers, and for every WebSocket or other
 upgraded connection once it closes: `ts` (UTC, RFC 3339, milliseconds), `remote_ip`,
 `remote_port`, `host`, `method`, `target` (as the client sent it), `proto`, `user_agent`,
-`referer`, `status`, `bytes`, `duration` (seconds), `upstream` (the `host:port` of the last
+`referer`, `auth` (what came of the last [auth step](#forward-auth): `passed`, `denied`, `failed`,
+or `null`), `user` (who the auth server says it is, or `null`), `status`, `bytes`, `duration` (seconds), `upstream` (the `host:port` of the last
 `proxy` step that ran, or `null`), `cache` (how a cached step answered, see
 [Response cache](#seeing-what-it-does), or `null`). Sites naming one path share one file. Each worker buffers
 lines and appends them in batches, at the latest a second after the request ends, so a full
@@ -754,6 +755,7 @@ without a `when` is reachable on a non-loopback address.
 | `upstreamer_upstream_healthy` | gauge | `origin` (0 or 1; a count for a discovery source) |
 | `upstreamer_upstream_retries_total` | counter | `origin` |
 | `upstreamer_upstream_early_hints_dropped_total` | counter | `origin` |
+| `upstreamer_auth_checks_total` | counter | `site`, `route`, `result` (`passed`, `denied`, `failed`) |
 | `upstreamer_cache_requests_total` | counter | `site`, `route`, `result` (`hit`, `miss`, `stale`, `revalidated`, `bypass`) |
 | `upstreamer_cache_bytes`, `upstreamer_cache_objects` | gauge | |
 | `upstreamer_cache_evictions_total`, `upstreamer_cache_no_room_total` | counter | |

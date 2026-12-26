@@ -5,7 +5,7 @@ use super::counters::{BUCKET_LABELS, BUCKETS, CLASSES, Cause, Key, Layout, conn,
 use super::{Control, Hub};
 use crate::cache::Cache;
 use crate::cache::store::Stats;
-use crate::exchange::CacheResult;
+use crate::exchange::{AuthResult, CacheResult};
 use crate::limit::Limiters;
 use crate::plan::{ListenerKey, ListenerKind};
 use crate::upstream::Upstreams;
@@ -188,12 +188,28 @@ pub(super) const SERIES: &[Family] = &[
         },
     ),
     family(
+        "upstreamer_auth_checks_total",
+        Kind::Counter,
+        "Requests an auth step asked its server about, by site, nearest named step and result.",
+        |s, name, out| {
+            for (labels, v) in s.routes() {
+                let cells = &v[route::AUTH..];
+                if cells.iter().all(|&n| n == 0) {
+                    continue;
+                }
+                for (result, &n) in AuthResult::ALL.iter().zip(cells) {
+                    sample(out, name, "", labels, Some(("result", result.name())), n);
+                }
+            }
+        },
+    ),
+    family(
         "upstreamer_cache_requests_total",
         Kind::Counter,
         "Requests a cached step answered, by site, nearest named step and result.",
         |s, name, out| {
             for (labels, v) in s.routes() {
-                let cells = &v[route::CACHE..];
+                let cells = &v[route::CACHE..route::AUTH];
                 if cells.iter().all(|&n| n == 0) {
                     continue;
                 }
