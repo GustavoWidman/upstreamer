@@ -1,7 +1,7 @@
 # The profile for a profile-guided build. The instrumented build serves a short loopback load
 # shaped like a fleet host's traffic (HTTP/1.1 cleartext and over TLS, full handshakes, large
-# responses and uploads, HTTP/2, HTTP/3, static files) through a local origin, and the counters it
-# writes on exit are merged into one profile. It is made from the same source as the build that
+# responses and uploads, HTTP/2, HTTP/3, static files, browsers that open a connection for a few
+# requests) through a local origin, and the counters it writes on exit are merged into one profile. It is made from the same source as the build that
 # uses it, so it always matches the code it optimises.
 #
 # Each load is a fixed number of requests, never a duration: how many requests a duration holds
@@ -95,6 +95,31 @@ pkgs.runCommand "upstreamer.profdata"
     load 1300000 -c16 -m8 --sni=localhost https://127.0.0.1:18444/small.html
     load 160000 -c16 -m8 --sni=localhost --alpn-list=h3 https://127.0.0.1:18443/bytes/1024
     load 5000 -c16 --sni=localhost --alpn-list=h3 https://127.0.0.1:18443/bytes/1048576
+
+    # Browsers: a connection for a few requests, each with the header fields a browser sends.
+    # The connections open over some seconds: h2load would open all of them at once.
+    browse() {
+      load 36000 -c12000 -r300 --rate-period=100ms --sni=localhost \
+        -H 'sec-ch-ua: "Chromium";v="146", "Not)A;Brand";v="24", "Google Chrome";v="146"' \
+        -H 'sec-ch-ua-mobile: ?0' \
+        -H 'sec-ch-ua-platform: "Windows"' \
+        -H 'user-agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36' \
+        -H 'accept: image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8' \
+        -H 'sec-fetch-site: same-origin' \
+        -H 'sec-fetch-mode: no-cors' \
+        -H 'sec-fetch-dest: image' \
+        -H 'referer: https://localhost/articles/2026/12/index.html' \
+        -H 'accept-encoding: gzip, deflate, br, zstd' \
+        -H 'accept-language: en-US,en;q=0.9' \
+        -H 'cookie: session=8f14e45fceea167a5a36dedd4bea2543; theme=dark; consent=2026-12-01T09:30:00Z' \
+        "$@" \
+        https://127.0.0.1:18443/bytes/2048 \
+        https://127.0.0.1:18443/bytes/12288 \
+        https://127.0.0.1:18443/bytes/65536
+    }
+    browse --h1
+    browse
+    browse --alpn-list=h3
 
     kill -TERM $proxy
     wait $proxy
