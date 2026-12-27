@@ -192,6 +192,8 @@ pub struct Header {
     /// Offered requests per second: sessions arrive at rate / E[k].
     pub rate: f64,
     pub duration_s: f64,
+    /// Seconds over which arrivals rise evenly from none to the rate.
+    pub ramp_s: f64,
     pub path_template: String,
     pub summary: Summary,
     pub inputs: Inputs,
@@ -208,6 +210,7 @@ pub fn generate(
     seed: u64,
     rate: f64,
     duration_s: f64,
+    ramp_s: f64,
 ) -> Trace {
     let per_conn = &inputs.requests_per_connection[&protocol];
     let k_mean_expected = per_conn.mean();
@@ -238,10 +241,16 @@ pub fn generate(
     };
     let gap_us = (inputs.return_gap_s * 1e6) as u64;
     let end_us = (duration_s * 1e6) as u64;
-    let mut t = 0.0f64;
+    // The time at which a constant rate would have brought as many arrivals.
+    let mut even = 0.0f64;
     let mut next_id = 0u64;
     loop {
-        t += arrivals.exp(session_rate);
+        even += arrivals.exp(session_rate);
+        let t = if even < ramp_s / 2.0 {
+            (2.0 * ramp_s * even).sqrt()
+        } else {
+            even + ramp_s / 2.0
+        };
         let t_us = (t * 1e6) as u64;
         if t_us >= end_us {
             break;
@@ -312,6 +321,7 @@ pub fn generate(
             seed,
             rate,
             duration_s,
+            ramp_s,
             path_template: "/bytes/{bytes}?u={id}".into(),
             summary,
             inputs: inputs.clone(),
@@ -375,8 +385,8 @@ mod tests {
     #[test]
     fn same_seed_same_trace() {
         let inputs = Inputs::load(None).unwrap();
-        let a = generate(&inputs, Protocol::H2, 3, 2000.0, 5.0);
-        let b = generate(&inputs, Protocol::H2, 3, 2000.0, 5.0);
+        let a = generate(&inputs, Protocol::H2, 3, 2000.0, 5.0, 0.0);
+        let b = generate(&inputs, Protocol::H2, 3, 2000.0, 5.0, 0.0);
         let ja: Vec<String> = a
             .sessions
             .iter()
@@ -391,9 +401,33 @@ mod tests {
     }
 
     #[test]
+    fn arrivals_rise_to_the_rate_over_the_ramp() {
+        let inputs = Inputs::load(None).unwrap();
+        let t = generate(&inputs, Protocol::H2, 7, 200_000.0, 6.0, 2.0);
+        let per_s = t.header.rate / t.header.summary.k_mean_expected;
+        let within = |from: f64, to: f64| {
+            let at = |s: &&Session| (from..to).contains(&(s.t_us as f64 / 1e6));
+            t.sessions.iter().filter(at).count() as f64 / per_s
+        };
+        // The area under the line from 0 at 0 s to 1 at 2 s, then 1 for each second.
+        for (from, to, want) in [
+            (0.0, 1.0, 0.25),
+            (1.0, 2.0, 0.75),
+            (2.0, 3.0, 1.0),
+            (5.0, 6.0, 1.0),
+        ] {
+            let got = within(from, to);
+            assert!(
+                (got - want).abs() < 0.03,
+                "{from} to {to} s: {got} of a second's sessions"
+            );
+        }
+    }
+
+    #[test]
     fn rate_and_shares_follow_inputs() {
         let inputs = Inputs::load(None).unwrap();
-        let t = generate(&inputs, Protocol::H1, 11, 5000.0, 60.0);
+        let t = generate(&inputs, Protocol::H1, 11, 5000.0, 60.0, 0.0);
         let s = &t.header.summary;
         let rate = s.requests as f64 / 60.0;
         assert!((rate - 5000.0).abs() / 5000.0 < 0.05, "offered {rate}");
@@ -441,7 +475,7 @@ mod tests {
             "mix: mean {mix:.2} KiB, published {MIX_MEAN_KIB:.2} KiB"
         );
         // The same mix drawn as a trace: requests pick a type by share, then a size.
-        let t = generate(&inputs, Protocol::H2, 9, 20_000.0, 60.0);
+        let t = generate(&inputs, Protocol::H2, 9, 20_000.0, 60.0, 0.0);
         let s = &t.header.summary;
         let drawn = s.response_bytes as f64 / s.requests as f64 / 1024.0;
         assert!(
@@ -453,7 +487,7 @@ mod tests {
     #[test]
     fn returning_users_started_a_gap_earlier() {
         let inputs = Inputs::load(None).unwrap();
-        let t = generate(&inputs, Protocol::H3, 5, 1000.0, 10.0);
+        let t = generate(&inputs, Protocol::H3, 5, 1000.0, 10.0, 0.0);
         let mut first = std::collections::HashMap::new();
         for s in &t.sessions {
             let f = *first.entry(s.user).or_insert(s.t_us);
