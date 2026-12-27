@@ -122,6 +122,8 @@ class Server:
     cache_tool: str | None = None
     # A cache rather than a general proxy: it runs the cache scenarios and nothing else.
     cache_only: bool = False
+    # A control of the page loads: it runs those and nothing else, and only when named.
+    control: bool = False
 
     @property
     def version(self) -> str:
@@ -143,6 +145,8 @@ class Server:
         return self.not_applicable_reason(scenario) is None
 
     def not_applicable_reason(self, scenario: Scenario) -> str | None:
+        if self.control:
+            return CONTROL
         if self.cache_only and not scenario.cached:
             return CACHE_ONLY
         if scenario.cached and Feature.CACHE not in self.features:
@@ -184,6 +188,7 @@ def exe(name: str, binary: str | None = None) -> str:
 ALL = frozenset(C)
 NO_FILES = "proxy only; has no static file server"
 CACHE_ONLY = "a cache; runs the cache scenarios only"
+CONTROL = "a control of the page loads; runs those only"
 NO_FEATURES = "feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik"
 
 DIRECT = Server(
@@ -214,5 +219,6 @@ def registry() -> dict[str, Server]:
     servers = {s.name: s for s in competitors()}
     servers[upstreamer.NAME] = upstreamer.server()
     servers[upstreamer.ON_DISK] = upstreamer.server_on_disk()
+    servers |= {s.name: s for s in upstreamer.controls()}
     servers[DIRECT.name] = DIRECT
     return servers

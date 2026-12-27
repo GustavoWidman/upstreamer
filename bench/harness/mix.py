@@ -369,13 +369,18 @@ def mix_rates(a, profile: t.Profile, paths: list[str], protocols: list[str]):
 
 
 def pick(names: str) -> list:
+    """A comma list of servers and of the groups `all`, every server but the controls, and
+    `controls`, upstreamer and its controls; one that is named twice runs once."""
     reg = registry()
-    if names == "all":
-        return [s for s in reg.values() if s.launches]
-    unknown = [n for n in split(names) if n not in reg]
+    groups = {
+        "all": [n for n, s in reg.items() if s.launches and not s.control],
+        "controls": [upstreamer.NAME, *upstreamer.CONTROLS],
+    }
+    picked = dict.fromkeys(n for name in split(names) for n in groups.get(name, [name]))
+    unknown = [n for n in picked if n not in reg]
     if unknown:
-        raise SystemExit(f"unknown servers {unknown}; known: {', '.join(reg)}")
-    return [reg[n] for n in split(names)]
+        raise SystemExit(f"unknown servers {unknown}; known: all, controls, {', '.join(reg)}")
+    return [reg[n] for n in picked]
 
 
 def cmd_mix(a, prepare_upstreamer) -> None:
@@ -431,7 +436,7 @@ def common_args(sp, label: str, reps: int) -> None:
 def add_parsers(sub, prepare_upstreamer) -> None:
     sp = sub.add_parser("mix", help="mix cells: every server climbs each cell's ladder with bench/client")
     common_args(sp, "mix", MIX_REPS)
-    sp.add_argument("--servers", default="all", help="'all' or a comma list")
+    sp.add_argument("--servers", default="all", help="a comma list of servers and of the groups 'all' and 'controls' (upstreamer, the same again, and the same slowed down)")
     sp.add_argument("--rates", help="explicit offered rates for every cell, a comma list, instead of the ladder file")
     sp.set_defaults(func=lambda a: cmd_mix(a, prepare_upstreamer))
 

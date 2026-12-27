@@ -6,6 +6,7 @@ CAPABILITIES, config(), _argv() and build().
 
 import json
 import subprocess
+import sys
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -25,7 +26,13 @@ from .servers import ALL, Context, Server
 NAME = "upstreamer"
 # The same binary with its response cache in files; it runs the cache scenarios and no other.
 ON_DISK = "upstreamer-disk"
-OURS = frozenset({NAME, ON_DISK})
+# The controls of the page loads, which say how well those tell servers apart: the same binary
+# under another name, and the same binary with a tenth of each of its CPUs taken by burn.py.
+COPY = "upstreamer-copy"
+SLOWED = "upstreamer-slowed"
+SLOWED_BY = 0.10
+CONTROLS = (COPY, SLOWED)
+OURS = frozenset({NAME, ON_DISK, *CONTROLS})
 
 CAPABILITIES = ALL
 # The size of the response cache, the one that the other servers that take a size get.
@@ -161,6 +168,11 @@ def _argv(ctx: Context, on_disk: bool = False) -> list[str]:
     return [str(built().binary), "run", "--config", str(ctx.config)]
 
 
+def _argv_slowed(ctx: Context) -> list[str]:
+    cpus = ",".join(map(str, t.parse_cpulist(ctx.cpus)))
+    return [sys.executable, str(Path(__file__).with_name("burn.py")), f"{SLOWED_BY:g}", cpus, *_argv(ctx)]
+
+
 def server() -> Server:
     return Server(
         name=NAME,
@@ -193,6 +205,27 @@ def server() -> Server:
             "trusted: trustedProxies from the load generator's address (/32) with header X-Forwarded-For",
         ),
     )
+
+
+def controls() -> list[Server]:
+    def control(name: str, argv, how: str) -> Server:
+        return Server(
+            name=name,
+            tool=None,
+            capabilities=CAPABILITIES,
+            not_applicable={},
+            template=None,
+            argv=argv,
+            competitor=False,
+            version_override="source build",
+            control=True,
+            tuning=(how,),
+        )
+
+    return [
+        control(COPY, _argv, "the binary and the sites of upstreamer, a second time"),
+        control(SLOWED, _argv_slowed, f"the binary and the sites of upstreamer, while another process takes {SLOWED_BY:.0%} of each of its CPUs"),
+    ]
 
 
 def server_on_disk() -> Server:

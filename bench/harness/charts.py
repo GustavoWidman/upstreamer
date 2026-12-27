@@ -11,6 +11,7 @@ from html import escape
 from pathlib import Path
 
 from .report import rate_label
+from .upstreamer import CONTROLS
 
 SCENARIOS = (
     ("h1-tls", "http/1.1 over tls"),
@@ -92,7 +93,7 @@ def capacity_bars(cell: dict) -> list[tuple[str, float, str]]:
     bound."""
     out = []
     for server, s in sorted(cell["servers"].items(), key=lambda kv: (not kv[1]["censored"], kv[0])):
-        if server == "direct":
+        if server in ("direct", *CONTROLS):
             continue
         rate = s["capacity_rate"]
         if rate is None:

@@ -240,6 +240,8 @@ def _current_version(name: str) -> int | None:
 def not_applicable() -> dict:
     out = {}
     for name, server in registry().items():
+        if server.control:
+            continue
         reasons = {}
         for sc in SCENARIOS.values():
             reason = server.not_applicable_reason(sc)
