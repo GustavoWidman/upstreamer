@@ -115,9 +115,9 @@ class Server:
     feature_values: Callable[[Context], dict[str, str]] = lambda ctx: {}
     feature_tuning: tuple[str, ...] = ()
     metrics_path: str = METRICS_PATH
-    # Features whose implementation the vendor calls unfinished, with what it says; the report
-    # marks the cells.
-    experimental: dict[Feature, str] = field(default_factory=dict)
+    # Features and protocols whose implementation the vendor calls unfinished, with what it says;
+    # the report marks the cells.
+    experimental: dict[Feature | C, str] = field(default_factory=dict)
     # The program that runs the cache scenarios, where the usual one has no cache built in.
     cache_tool: str | None = None
     # A cache rather than a general proxy: it runs the cache scenarios and nothing else.
@@ -163,7 +163,8 @@ class Server:
         return None
 
     def experimental_reason(self, scenario: Scenario) -> str | None:
-        return "; ".join(self.experimental[f] for f in sorted(scenario.features) if f in self.experimental) or None
+        parts = [*sorted(scenario.features), scenario.requires]
+        return "; ".join(self.experimental[p] for p in parts if p in self.experimental) or None
 
     def template_for(self, ctx: Context) -> str | None:
         return self.feature_template if ctx.features else self.template
