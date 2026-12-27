@@ -39,15 +39,6 @@ let
     '';
 
   backendRoot = pkgs.writeTextDir "index.html" "backend";
-
-  # A renewal names the certificate it replaces (ARI, RFC 9773) by the DER bytes of its serial,
-  # which start with a 00 when the serial's first byte is 0x80 or more. pebble before 2.10.2
-  # looks the certificate up without that byte, so about one renewal in 256 has its order
-  # refused with a 500; lego sends the request again with the nonce the first one used, and
-  # reports badNonce until it gives up. The patch is the upstream fix.
-  pebble = pkgs.pebble.overrideAttrs (old: {
-    patches = old.patches or [ ] ++ [ ./pebble-ari-serial.patch ];
-  });
 in
 {
   name = "upstreamer-acme";
@@ -57,8 +48,6 @@ in
       { nodes, ... }:
       {
         imports = [ "${pkgs.path}/nixos/tests/common/acme/server" ];
-        # The server module runs `pkgs.pebble`.
-        nixpkgs.pkgs = lib.mkForce (pkgs.extend (_: _: { inherit pebble; }));
         networking.nameservers = lib.mkForce [ "127.0.0.1" ];
         networking.firewall.allowedTCPPorts = [
           53
@@ -69,7 +58,7 @@ in
           wantedBy = [ "multi-user.target" ];
           before = [ "pebble.service" ];
           serviceConfig = {
-            ExecStart = "${pebble}/bin/pebble-challtestsrv -dnsserver :53 -management :8055 -defaultIPv6 '' -defaultIPv4 ${nodes.server.networking.primaryIPAddress}";
+            ExecStart = "${pkgs.pebble}/bin/pebble-challtestsrv -dnsserver :53 -management :8055 -defaultIPv6 '' -defaultIPv4 ${nodes.server.networking.primaryIPAddress}";
             AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
           };
         };
@@ -92,7 +81,7 @@ in
 
         security.acme.defaults = {
           dnsProvider = "exec";
-          dnsPropagationCheck = false;
+          dnsAuthoritativePropagationCheck = false;
           environmentFile = legoEnv dnsHook;
         };
         security.acme.certs."good.example.test".validMinDays = 9999;
@@ -194,8 +183,9 @@ in
 
     # lego saves an account key before it reaches the ACME server and, finding that key on its
     # next run, looks the account up instead of registering it; the boot-time attempt that never
-    # reached pebble leaves such keys behind.
-    server.succeed("systemctl stop acme-order-renew-good.example.test.service acme-order-renew-bad.example.test.service")
+    # reached pebble leaves such keys behind. That attempt may still be running, in a directory
+    # it holds open.
+    server.succeed("systemctl stop 'acme-order-renew-*.service' 'acme-account-*.service'")
     server.succeed("rm -rf /var/lib/acme/.lego/accounts/*")
 
     with subtest("issuance: the proxy serves the issued chain after the renewal hook reloads it"):
