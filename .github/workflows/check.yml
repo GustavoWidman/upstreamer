@@ -19,7 +19,7 @@ jobs:
   commits:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Check the version and conventional commits
@@ -49,8 +49,8 @@ jobs:
     outputs:
       skip: ${{ steps.find.outputs.skip }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: nixbuild/nix-quick-install-action@v34
+      - uses: actions/checkout@v7
+      - uses: nixbuild/nix-quick-install-action@v36
       - id: find
         env:
           GH_TOKEN: ${{ github.token }}
@@ -185,7 +185,7 @@ jobs:
             kvm: true
             checks: vm-epitaph
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/nix
         with:
           builds: ${{ matrix.builds }}
@@ -245,7 +245,7 @@ jobs:
       matrix:
         stage: [client, proxy]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/nix
         with:
           builds: kind
