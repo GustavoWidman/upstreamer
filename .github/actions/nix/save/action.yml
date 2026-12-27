@@ -19,7 +19,7 @@ runs:
       shell: bash
       run: '"$GITHUB_ACTION_PATH/../builds" key "${{ inputs.builds }}"'
     - id: common-saved
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: ${{ runner.temp }}/nix-builds/common
         key: ${{ steps.common.outputs.key }}
@@ -32,13 +32,13 @@ runs:
       run: '"$GITHUB_ACTION_PATH/../builds" export common "$RUNNER_TEMP/nix-builds/common"'
     - if: steps.common-export.outputs.exported == 'true'
       continue-on-error: true
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: ${{ runner.temp }}/nix-builds/common
         key: ${{ steps.common.outputs.key }}
     - id: entry-saved
       if: inputs.builds != ''
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: ${{ runner.temp }}/nix-builds/entry
         key: ${{ steps.entry.outputs.key }}
@@ -50,7 +50,7 @@ runs:
       run: '"$GITHUB_ACTION_PATH/../builds" export "${{ inputs.builds }}" "$RUNNER_TEMP/nix-builds/entry"'
     - if: steps.entry-export.outputs.exported == 'true'
       continue-on-error: true
-      uses: actions/cache/save@v4
+      uses: actions/cache/save@v6
       with:
         path: ${{ runner.temp }}/nix-builds/entry
         key: ${{ steps.entry.outputs.key }}

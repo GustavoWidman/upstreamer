@@ -32,7 +32,7 @@ jobs:
       checked: ${{ steps.checked.outputs.run }}
       programs: ${{ steps.checked.outputs.programs }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -121,7 +121,7 @@ jobs:
             runner: ubuntu-24.04-arm
             package: epitaph
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
       - uses: ./.github/actions/nix
@@ -180,11 +180,11 @@ jobs:
       contents: write
       actions: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           pattern: upstreamer-*
           path: ${{ runner.temp }}/binaries

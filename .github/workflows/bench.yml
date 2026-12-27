@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/nix
         with:
           builds: unguided
@@ -46,7 +46,7 @@ jobs:
           .github/actions/nix/builds export binary "$RUNNER_TEMP/nix-builds/binary"
       - if: steps.binary.outputs.exported == 'true' && github.event_name == 'push'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/nix-builds/binary
           key: ${{ steps.binary.outputs.key }}
@@ -84,7 +84,7 @@ jobs:
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Check out main at the pull request's base
         run: |
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
@@ -94,7 +94,7 @@ jobs:
       - uses: ./.github/actions/nix
         with:
           builds: package
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           name: binary
           path: ${{ runner.temp }}/nix-builds/binary
@@ -106,7 +106,7 @@ jobs:
           key() { GITHUB_OUTPUT=/dev/stdout "$builds" key binary | sed -n 's/^key=//p'; }
           printf 'base=%s\n' "$(cd "$RUNNER_TEMP/base" && key || true)" >> "$GITHUB_OUTPUT"
       - if: steps.keys.outputs.base != ''
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/nix-builds/binary
           key: ${{ steps.keys.outputs.base }}
@@ -172,8 +172,8 @@ jobs:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v5
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: counts-*
           path: ${{ runner.temp }}/counts

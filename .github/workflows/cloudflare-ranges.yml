@@ -15,6 +15,6 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Compare src/trust/cloudflare.rs with the published ranges
         run: scripts/cloudflare-ranges --check

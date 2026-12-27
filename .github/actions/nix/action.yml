@@ -13,7 +13,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: nixbuild/nix-quick-install-action@v34
+    - uses: nixbuild/nix-quick-install-action@v36
       with:
         nix_conf: |
           substituters = https://cache.nixos.org/
@@ -29,13 +29,13 @@ runs:
       run: '"$GITHUB_ACTION_PATH/builds" key "${{ inputs.builds }}"'
     # A key that changed still restores the newest entry under its prefix: most of what it holds
     # is usually still in use.
-    - uses: actions/cache/restore@v4
+    - uses: actions/cache/restore@v6
       with:
         path: ${{ runner.temp }}/nix-builds/common
         key: ${{ steps.common.outputs.key }}
         restore-keys: ${{ steps.common.outputs.prefix }}
     - if: inputs.builds != ''
-      uses: actions/cache/restore@v4
+      uses: actions/cache/restore@v6
       with:
         path: ${{ runner.temp }}/nix-builds/entry
         key: ${{ steps.entry.outputs.key }}
