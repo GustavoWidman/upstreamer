@@ -1,7 +1,8 @@
 # Benchmark toolchain: the origin, every load generator and every competing
-# proxy, pinned by the flake's nixpkgs-bench input. `nix run .#bench -- <command>` runs
-# the harness in bench/harness with BENCH_TOOLS pointing at a JSON manifest of
-# store paths and versions, so each result records exactly what it ran.
+# proxy, from the flake's nixpkgs-bench input or, where nixpkgs lags behind the newest
+# stable release, from a package here. `nix run .#bench -- <command>` runs the harness
+# in bench/harness with BENCH_TOOLS pointing at a JSON manifest of store paths and
+# versions, so each result records exactly what it ran.
 { nixpkgs-bench, ... }:
 { lib, ... }:
 {
@@ -37,51 +38,78 @@
 
       h2load = pkgs.nghttp2.override { enableHttp3 = true; };
 
-      # The pinned nixpkgs carries a traefik early-access build; benchmark the
-      # vendor's current stable release binary instead.
-      traefikRelease =
-        {
-          x86_64-linux = {
-            arch = "amd64";
-            sha256 = "1gl95yhsiwhhnpjwfk8i22n1d0kwwgpyrbgjs0vp222s6dl4llwp";
+      # nixpkgs has sozu 2.3.6, and marks it broken off x86_64 over kawa's SSE4.2 parser, which
+      # imports std::arch::x86_64. That parser sits behind kawa's `simd` feature, which sozu does
+      # not enable by default, so aarch64 builds the portable parser.
+      sozu = pkgs.sozu.overrideAttrs (
+        final: old: {
+          version = "2.3.8";
+          src = pkgs.fetchFromGitHub {
+            owner = "sozu-proxy";
+            repo = "sozu";
+            tag = final.version;
+            hash = "sha256-/enQLGvii1550BdraYU5rwdAxqHPhsAxi8QH3WPkbtQ=";
           };
-          aarch64-linux = {
-            arch = "arm64";
-            sha256 = "06l8g2kfz9zz54xpg6mdfqv61ksz3gzvzwgsn8dw7j6kp10nqybd";
+          cargoDeps = pkgs.rustPlatform.fetchCargoVendor {
+            inherit (final) pname version src;
+            hash = "sha256-1Hr7kcwjFaxEpncRjjsYgPjo3stFs5i5wI4Yfc6rFDc=";
+          };
+          # nixpkgs' cargo hook asks for a system aws-lc. sozu's own builds compile the crate's.
+          preBuild = "unset AWS_LC_SYS_USE_SYSTEM";
+          meta = old.meta // {
+            broken = false;
           };
         }
-        .${system};
-      traefik = pkgs.stdenvNoCC.mkDerivation rec {
-        pname = "traefik-bin";
-        version = "3.7.19";
-        src = pkgs.fetchurl {
-          url = "https://github.com/traefik/traefik/releases/download/v${version}/traefik_v${version}_linux_${traefikRelease.arch}.tar.gz";
-          inherit (traefikRelease) sha256;
-        };
-        sourceRoot = ".";
-        installPhase = "install -Dm755 traefik $out/bin/traefik";
-        meta.platforms = builtins.attrNames supported;
-      };
+      );
 
-      # nixpkgs marks sozu broken off x86_64 over kawa's SSE4.2 parser, which
-      # imports std::arch::x86_64. That parser sits behind kawa's `simd` feature,
-      # and sozu 1.1.1 does not enable it, so aarch64 builds the portable parser.
-      sozu = pkgs.sozu.overrideAttrs (old: {
-        meta = old.meta // {
-          broken = false;
+      # nixpkgs stops at Traffic Server 9.2, which needs the first pcre and is marked broken for it.
+      # Version 10 builds with cmake.
+      trafficserver = pkgs.stdenv.mkDerivation (final: {
+        pname = "trafficserver";
+        version = "10.2.2";
+        src = pkgs.fetchzip {
+          url = "mirror://apache/trafficserver/trafficserver-${final.version}.tar.bz2";
+          hash = "sha256-ECtJMC+YYqgb6G9q820lyYfatz+kl3Jy6SCgWL+06gk=";
         };
+        nativeBuildInputs = with pkgs; [
+          cmake
+          ninja
+          perl
+          pkg-config
+          python3
+        ];
+        buildInputs = with pkgs; [
+          brotli
+          curl
+          hwloc
+          libcap
+          libunwind
+          ncurses
+          openssl
+          pcre2
+          xz
+          zlib
+          zstd
+        ];
+        cmakeFlags = [
+          (lib.cmakeBool "BUILD_TESTING" false)
+          (lib.cmakeBool "BUILD_REGRESSION_TESTING" false)
+        ];
+        # The directories it writes to belong to an installed service. The harness gives each run its own.
+        postInstall = "rm -rf $out/var";
+        meta.platforms = builtins.attrNames supported;
       });
 
       # caddy's cache is a plugin: the cache scenarios run this build, every other the plain one.
       # The storage module's version is the one of the core module cache-handler asks for.
-      cacheHandler = "0.16.0";
+      cacheHandler = "0.17.0";
       caddy-cache =
         pkgs.caddy.withPlugins {
           plugins = [
             "github.com/caddyserver/cache-handler@v${cacheHandler}"
-            "github.com/darkweak/storages/otter/caddy@v0.0.15"
+            "github.com/darkweak/storages/otter/caddy@v0.0.20"
           ];
-          hash = "sha256-g/qZuW0YCzw7FFpjkNA48gKby0aRTPH4pi52HgUYQrI=";
+          hash = "sha256-x2UNxSg6VhhcYHfg9Jo9eWsUJkKqDNhFxZpWgmWjPG8=";
         }
         // {
           version = "${pkgs.caddy.version} with cache-handler ${cacheHandler}";
@@ -90,22 +118,33 @@
       # squid's worker processes talk over sockets in the state directory compiled into it, which
       # nixpkgs leaves in the read-only store. The harness creates this one.
       squid = pkgs.squid.overrideAttrs (old: {
+        version = "7.8";
+        src = pkgs.fetchurl {
+          url = "https://github.com/squid-cache/squid/releases/download/SQUID_7_8/squid-7.8.tar.xz";
+          hash = "sha256-Us1xb1aPrMvT4jfXf9NRjL/hVI36Lr2IcbWhEuirAGM=";
+        };
         configureFlags = old.configureFlags ++ [ "--localstatedir=/tmp/bench-squid" ];
         postInstall = builtins.replaceStrings [ "rm -r $out/var" ] [ "" ] old.postInstall;
         doCheck = false;
       });
 
-      # nixpkgs' varnish 8.0 is past its end of life and has no TLS. Varnish 9 terminates it; its
-      # sources name two directories differently, which the package's own steps refer to.
-      varnish = pkgs.varnish.overrideAttrs (old: rec {
+      # nixpkgs has Vinyl Cache, the project Varnish Cache became, and no longer Varnish, which its
+      # company goes on with. Varnish terminates TLS itself. The two share their build, so this is
+      # the package of the one with the sources of the other, whose installed programs keep their names.
+      varnish = pkgs.vinyl-cache_9.overrideAttrs (old: rec {
+        pname = "varnish";
         version = "9.1.1";
         src = pkgs.fetchurl {
           url = "https://github.com/varnish/varnish/releases/download/varnish-${version}/varnish-${version}.tar.gz";
           hash = "sha256-To+jC6FTN5im4e/1qdwOoiF+PCixHoP022tlz7tsRjw=";
         };
+        patches = [ ];
         buildInputs = old.buildInputs ++ [ pkgs.openssl ];
-        postPatch = builtins.replaceStrings [ "bin/varnishtest" ] [ "bin/vinyltest" ] old.postPatch;
-        postInstall = builtins.replaceStrings [ "bin/varnishd/vhp" ] [ "bin/vinyld/vhp" ] old.postInstall;
+        # The state directory belongs to a running server, not to the package.
+        postPatch = old.postPatch + ''
+          sed -i '/install_sh.*_STATE_DIR/d' Makefile.in
+        '';
+        postInstall = builtins.replaceStrings [ "sbin/vinyld" ] [ "sbin/varnishd" ] old.postInstall;
       });
 
       servers = {
@@ -113,34 +152,40 @@
         haproxy = pkgs.haproxy;
         caddy = pkgs.caddy;
         envoy = pkgs.envoy-bin;
-        inherit traefik;
+        traefik = pkgs.traefik;
         h2o = pkgs.h2o;
         httpd = pkgs.apacheHttpd;
         inherit sozu;
         ferron = pkgs.ferron;
         lighttpd = pkgs.lighttpd;
-        inherit caddy-cache squid varnish;
-        inherit (pkgs) trafficserver;
+        inherit
+          caddy-cache
+          squid
+          varnish
+          trafficserver
+          ;
       };
 
-      tools = servers // {
-        inherit origin h2load client;
-        inherit (pkgs)
-          wrk
-          oha
-          openssl
-          perf
-          inferno
-          python3
-          rustc
-          cargo
-          iproute2
-          ethtool
-          ;
-      }
-      # wrk2, the open-loop HTTP/1.1 client, does not build for aarch64, so the
-      # aarch64 toolchain runs closed-loop scenarios only.
-      // lib.optionalAttrs pkgs.wrk2.meta.available { inherit (pkgs) wrk2; };
+      tools =
+        servers
+        // {
+          inherit origin h2load client;
+          inherit (pkgs)
+            wrk
+            oha
+            openssl
+            perf
+            inferno
+            python3
+            rustc
+            cargo
+            iproute2
+            ethtool
+            ;
+        }
+        # wrk2, the open-loop HTTP/1.1 client, does not build for aarch64, so the
+        # aarch64 toolchain runs closed-loop scenarios only.
+        // lib.optionalAttrs pkgs.wrk2.meta.available { inherit (pkgs) wrk2; };
 
       manifestOf =
         pkgs: tools:
@@ -243,13 +288,18 @@
         bench-net = net;
       };
 
+      # Each tool under its own name, for building one at a time.
+      legacyPackages.bench-tools = tools;
+
       # The harness's unit tests (bench/harness/tests): ladder and deadline arithmetic, the
       # sustained rule, the report's equal-load rungs and censoring, and the benchmarks page.
-      checks.bench-harness = pkgs.runCommand "bench-harness-tests" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-        cd ${harness}
-        python3 -B -m unittest discover -s harness/tests -t . -v
-        touch $out
-      '';
+      checks.bench-harness =
+        pkgs.runCommand "bench-harness-tests" { nativeBuildInputs = [ pkgs.python3 ]; }
+          ''
+            cd ${harness}
+            python3 -B -m unittest discover -s harness/tests -t . -v
+            touch $out
+          '';
 
       apps.bench = {
         type = "app";
