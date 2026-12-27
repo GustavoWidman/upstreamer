@@ -489,21 +489,27 @@ impl<'a> Step<'a> {
             record::decode(stale.head(), &mut head);
             head
         });
-        let (asked, requested) = loop {
-            let requested = self.now();
+        let (asked, arrival) = loop {
+            let (requested, sent) = (self.now(), Instant::now());
             let received = ex.req.fields.checkpoint();
             let conditional = prepare(ex, stored.as_ref(), requested);
             let asked = origin.ask(ex, body.lend(), interim, resp).await;
+            let arrival = Arrival {
+                requested,
+                received: self.now(),
+                delay: sent.elapsed().as_secs() as u32,
+                until_close: false,
+            };
             ex.req.fields.rollback(received);
             let confirmed = asked.is_ok() && resp.head.status == Status::NOT_MODIFIED;
             let (true, Some(mut head), Some(object)) =
                 (conditional && confirmed, stored.take(), &stale)
             else {
-                break (asked, requested);
+                break (asked, arrival);
             };
-            if policy::freshen(&mut head, &resp.head, self.now()) {
+            if policy::freshen(&mut head, &resp.head, arrival.received) {
                 ex.recycle(resp.take_head());
-                self.confirmed(ex, resp, asking, guard, object, head, requested);
+                self.confirmed(ex, resp, asking, guard, object, head, arrival);
                 return Ok(());
             }
             // The origin confirmed some other response: ask again, for a whole one.
@@ -523,7 +529,7 @@ impl<'a> Step<'a> {
             return Ok(());
         }
         asked?;
-        self.received(ex, resp, asking, guard, stale.as_deref(), requested);
+        self.received(ex, resp, asking, guard, stale.as_deref(), arrival);
         Ok(())
     }
 
@@ -537,14 +543,9 @@ impl<'a> Step<'a> {
         guard: FillGuard<Freshness>,
         object: &Object,
         mut head: ResponseHead,
-        requested: i64,
+        arrival: Arrival,
     ) {
-        let now = self.now();
-        let arrival = Arrival {
-            requested,
-            received: now,
-            until_close: false,
-        };
+        let now = arrival.received;
         let mut meta = None;
         match self.storable(asking.query.asked, &head, object.body_len(), arrival) {
             Ok((freshness, vary)) => {
@@ -577,17 +578,16 @@ impl<'a> Step<'a> {
         asking: Asking,
         guard: FillGuard<Freshness>,
         stale: Option<&Object>,
-        requested: i64,
+        arrival: Arrival,
     ) {
-        let now = self.now();
+        let now = arrival.received;
         let framing = match &resp.body {
             Body::Upstream(body) => body.track.framing(),
             _ => Framing::None,
         };
         let arrival = Arrival {
-            requested,
-            received: now,
             until_close: framing == Framing::UntilClose,
+            ..arrival
         };
         let len = resp.body.len().map(|len| len as usize);
         let mut meta = None;

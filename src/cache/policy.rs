@@ -253,6 +253,9 @@ pub(crate) struct Arrival {
     pub requested: i64,
     /// When its head arrived.
     pub received: i64,
+    /// The whole seconds that passed in between. The two above can differ by one more, when the
+    /// clock's second changed on the way, and that would be all of a `max-age=1`.
+    pub delay: u32,
     /// Its body ends where the connection does, so a truncated one looks whole.
     pub until_close: bool,
 }
@@ -405,15 +408,18 @@ fn stated_lifetime(
 
 /// `corrected_initial_age` (RFC 9111 §4.2.3).
 fn initial_age(fields: &Fields, date_value: Option<i64>, arrival: Arrival) -> u32 {
-    let apparent_age = date_value.map_or(0, |date| arrival.received.saturating_sub(date));
+    // A response with a Date no older than the request was made for it: its age is within the delay.
+    let apparent_age = match date_value {
+        Some(date) if date < arrival.requested => arrival.received.saturating_sub(date),
+        _ => 0,
+    };
     // The first member counts, and an invalid one is no Age (§5.1).
     let age_value = other(fields, b"age")
         .next()
         .and_then(|line| line.split(|&b| b == b',').next())
         .and_then(|first| digits(first.trim_ascii()))
         .unwrap_or(0);
-    let response_delay = arrival.received.saturating_sub(arrival.requested).max(0);
-    seconds(apparent_age.max(age_value.saturating_add(response_delay)))
+    seconds(apparent_age.max(age_value.saturating_add(i64::from(arrival.delay))))
 }
 
 /// The values of the live fields named `name`, a name that has no [`Known`] tag.

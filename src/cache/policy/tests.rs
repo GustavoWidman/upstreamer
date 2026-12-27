@@ -32,6 +32,7 @@ const DEFAULTS: Defaults = Defaults {
 const AT_ONCE: Arrival = Arrival {
     requested: DATE,
     received: DATE,
+    delay: 0,
     until_close: false,
 };
 
@@ -765,6 +766,7 @@ fn ages_on_arrival_and_after() {
         let arrival = Arrival {
             requested: received - delay,
             received,
+            delay: *delay as u32,
             until_close: false,
         };
         let fresh = freshness(storable(GET, &head, &NO_DEFAULTS, arrival));
@@ -775,6 +777,42 @@ fn ages_on_arrival_and_after() {
         assert_eq!(fresh.age(i64::MAX), 1 << 31, "{rule}");
         assert_eq!(fresh.age(i64::MIN), *age, "{rule}: a clock set back");
     }
+}
+
+/// The clock's second changes between the request and the response, which took less than one.
+#[test]
+fn a_change_of_the_second_on_the_way_is_no_age() {
+    let arrival = Arrival {
+        requested: DATE,
+        received: DATE + 1,
+        delay: 0,
+        until_close: false,
+    };
+    // (fields, seconds from Date to the request, age)
+    let rows: &[(&[&str], i64, u32)] = &[
+        (&[], 0, 0),
+        (&[DATE_LINE], 0, 0),
+        (&[DATE_LINE], -1, 0),
+        (&["Age: 0"], 0, 0),
+        (&[DATE_LINE, "Age: 7"], 0, 7),
+        // It was made before it was asked for.
+        (&[DATE_LINE], 1, 2),
+        (&[DATE_LINE], 9, 10),
+    ];
+    for (lines, before, age) in rows {
+        let mut head = head(200, lines);
+        head.fields.push(b"cache-control", b"max-age=60");
+        let arrival = Arrival {
+            requested: arrival.requested + before,
+            received: arrival.received + before,
+            ..arrival
+        };
+        let fresh = freshness(storable(GET, &head, &NO_DEFAULTS, arrival));
+        assert_eq!(fresh.initial_age, *age, "{lines:?}, {before} s before");
+    }
+    let second = head(200, &[DATE_LINE, "Cache-Control: max-age=1"]);
+    let fresh = freshness(storable(GET, &second, &NO_DEFAULTS, arrival));
+    assert!(!fresh.never_fresh());
 }
 
 /// States by seconds since the receipt.
@@ -1085,6 +1123,7 @@ fn a_304_replaces_fields_but_not_those_of_the_body_or_the_hop() {
         Arrival {
             requested: DATE + 1000,
             received: DATE + 1000,
+            delay: 0,
             until_close: false,
         },
     ));

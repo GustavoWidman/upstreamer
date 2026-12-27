@@ -1616,6 +1616,28 @@ fn an_expiry_sends_one_request_for_all_that_wait() {
     assert_eq!(page.noting.count(), 2);
 }
 
+/// Ten pages, each fresh for one second, asked for all through a second. Some answers are on their
+/// way when the clock's second changes, and none of them arrives stale for it.
+#[test]
+fn a_second_of_freshness_holds_whenever_in_a_second_the_answer_comes() {
+    let origin = Noting::answering(|_| {
+        std::thread::sleep(Duration::from_millis(150));
+        ok("Cache-Control: max-age=1", "page")
+    });
+    let proxy = origin.cached(json!({ "statusHeader": true }));
+    std::thread::scope(|scope| {
+        for at in 0..10 {
+            let proxy = &proxy;
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(100 * at));
+                let response = get(proxy, &format!("/{at}"), "");
+                let status = response.header("cache-status").unwrap();
+                assert!(status.contains("stored"), "{at}: {status}");
+            });
+        }
+    });
+}
+
 /// The 304 updates the stored head, and what comes of that may be for one client only.
 #[test]
 fn a_304_that_brings_what_forbids_to_store_reaches_one_client() {
