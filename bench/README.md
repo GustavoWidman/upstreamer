@@ -94,11 +94,11 @@ so it never shares a core. P-core 0 (CPUs 0, 1) is left to the harness, which
 is started there with `taskset -c 0,1`. The origin has three whole P-cores and
 the load generator every E-core, with no spare set. Measured on this layout:
 direct-to-origin `h1` reaches 811k req/s with the origin saturated, against
-451k for the best proxy in `wide`. A few `wide` cells still reach the client
-side's ceiling. In `static-h2`, h2load saturates the 16 E-cores at about 1.77M
-req/s for upstreamer, h2o and lighttpd alike. In `tls-handshake`, oha saturates
-them against lighttpd. In `h2-tls`, the origin saturates under upstreamer at
-691k req/s. The report flags each of these cells.
+451k for the best proxy in `wide`. In `static-h2`, h2load takes 4.46M req/s
+from upstreamer in `wide` with 23% of the E-cores idle. Two `wide` cells reach
+the client side's ceiling: in `tls-handshake`, oha saturates the E-cores against
+lighttpd, and in `h2-tls`, the origin saturates under upstreamer at 691k req/s.
+The report flags each of these cells.
 
 The origin (`bench/origin`) is a small HTTP/1.1 server: one thread per vCPU,
 each with its own `SO_REUSEPORT` listener per address. It answers on two
@@ -919,8 +919,7 @@ better or worse with disjoint ranges, or no separation.
 
 Some scenarios overcommit the VM by themselves: in `wide` `tls-handshake`
 the client spends about as much CPU per handshake as the server, and the
-fastest server's vCPUs see 7 to 9% steal on every attempt; in `wide`
-`static-h2`, h2load on 4 vCPUs saturates near 480k req/s before h2o does.
+fastest server's vCPUs see 7 to 9% steal on every attempt.
 When a server has no clean run and its runs failed only on such a host
 ceiling, the report summarizes those runs and labels the row (with the steal
 level, or as a lower bound when the load generator saturated), instead of
