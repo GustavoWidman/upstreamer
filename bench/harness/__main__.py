@@ -28,8 +28,8 @@ from . import charts, client, counts, docs, full, mix, netcheck, report, upstrea
 from . import topology as t
 from .network import LOOPBACK, PATHS, open_network, path_profile
 from .loadgen import h2load_flags as loadgen_flags
+from .loadgen import h2load_target
 from .loadgen import plan as loadgen_plan
-from .loadgen import url as loadgen_url
 from .procs import raise_nofile, run_pinned
 from .runner import Origin, Runner, RunSpec, Scraper, Session, matrix, pin_harness, probe
 from .scenarios import Feature, client_key
@@ -266,11 +266,11 @@ def serve_checks(sc, server, runner: Runner, run_dir: Path) -> str | None:
             at = flags.index("-H")
             del flags[at : at + 2]
         h2load = [tool("h2load").exe("h2load"), "-c", "1", "-T", "5", *flags]
-        target = loadgen_url(sc, server.port_override, runner.target(server))
+        target = h2load_target(sc, runner.target(server), server.port_override)
         runs = (
-            [[*h2load, "-n", "4", "-H", f"{sc.key_header}: {client_key(sc.key_header, k)}", target] for k in range(16)]
+            [[*h2load, "-n", "4", "-H", f"{sc.key_header}: {client_key(sc.key_header, k)}", *target] for k in range(16)]
             if sc.key_header
-            else [[*h2load, "-n", "64", target]]
+            else [[*h2load, "-n", "64", *target]]
         )
         for argv in runs:
             out = subprocess.run(runner.net.argv("client", argv), capture_output=True, text=True, timeout=30, cwd=run_dir).stdout
@@ -353,8 +353,8 @@ def cmd_tuning(a: argparse.Namespace) -> None:
             print(f"- n/a {cap}: {why}")
         for line in server.feature_tuning:
             print(f"- feature scenarios: {line}")
-        for feature, why in sorted(server.experimental.items()):
-            print(f"- experimental {feature}: {why}")
+        for part, why in sorted(server.experimental.items()):
+            print(f"- experimental {part}: {why}")
         for feature, why in sorted(server.feature_na.items()):
             print(f"- n/a {feature}: {why}")
         for name, why in sorted(server.scenario_na.items()):

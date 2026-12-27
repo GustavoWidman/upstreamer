@@ -215,13 +215,12 @@ def probe(
     """Return None when 4 requests on the scenario's protocol and path all
     succeed with the expected body size, else a reason."""
     net = net or Network()
-    target = loadgen.url(scenario, port_override, host or net.server_host)
     slow = probe_transfer_s(scenario, net)
     argv = [tool("h2load").exe("h2load"), "-n", "4", "-c", "1", "-T", str(5 + math.ceil(slow)),
-            *loadgen.h2load_flags(scenario)]
+            *loadgen.h2load_flags(scenario), *loadgen.h2load_target(scenario, host or net.server_host, port_override)]
     try:
         out = subprocess.run(
-            net.argv("client", [*argv, target]), capture_output=True, text=True, timeout=15 + slow, cwd=workdir
+            net.argv("client", argv), capture_output=True, text=True, timeout=15 + slow, cwd=workdir
         ).stdout
     except subprocess.TimeoutExpired:
         return "probe timed out"

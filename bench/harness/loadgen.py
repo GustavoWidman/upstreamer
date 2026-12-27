@@ -18,11 +18,11 @@ from .scenarios import CACHE_SKEW, CLIENT_KEYS, Endpoint, Protocol, Scenario, ca
 from .tools import tool
 from .topology import H1_PORT, HOST, STATIC_PORT, TLS_PORT
 
-# Every TLS client sends this SNI, as real clients do; the certificate covers it.
-# wrk and oha take SNI from the URL host, so their URLs name it. On loopback wrk falls back
-# from ::1 to 127.0.0.1; on a namespaced path the name resolves to nothing the client's
-# namespace reaches, so wrk's script and oha's --connect-to send them to the proxy's address.
-# h2load connects to the IP and gets the name via --sni.
+# Every TLS client sends this SNI and names the same host in its requests, as real clients do;
+# the certificate covers it. A server may refuse a request for a host its certificate does not name.
+# On loopback wrk falls back from ::1 to 127.0.0.1; on a namespaced path the name resolves to
+# nothing the client's namespace reaches, so wrk's script and the --connect-to of oha and h2load
+# send them to the proxy's address.
 SNI = "localhost"
 IDLE_HOLD_S = 10
 # How many requests a wrk thread draws before it starts its sequence of objects again.
@@ -43,10 +43,9 @@ def url(scenario: Scenario, port_override: int | None = None, host: str = HOST) 
 
 
 def url_host(scenario: Scenario, host: str) -> str:
-    """The host the scenario's load names in its URLs, and so in every Host header: the SNI
-    where the load generator takes SNI from the URL, else the address."""
-    named = scenario.endpoint is not Endpoint.H1 and scenario.protocol is Protocol.H1
-    return SNI if named else host
+    """The host the scenario's load names in its URLs, and so in every Host header and
+    :authority: the SNI over TLS, else the address."""
+    return host if scenario.endpoint is Endpoint.H1 else SNI
 
 
 def h2load_flags(scenario: Scenario) -> list[str]:
@@ -61,6 +60,13 @@ def h2load_flags(scenario: Scenario) -> list[str]:
         # h2load sends fixed headers: the run has one client key.
         flags += ["-H", f"{scenario.key_header}: {client_key(scenario.key_header, 0)}"]
     return flags
+
+
+def h2load_target(scenario: Scenario, host: str = HOST, port_override: int | None = None) -> list[str]:
+    """h2load's arguments for requests like the load's, sent to `host`."""
+    named = url_host(scenario, host)
+    target = url(scenario, port_override, named)
+    return [target] if named == host else [f"--connect-to={host}:{port(scenario, port_override)}", target]
 
 
 @dataclass
@@ -276,7 +282,7 @@ def plan(
             argv += ["-q", str(max(1, round(rate))), "--latency-correction"]
         if scenario.endpoint is not Endpoint.H1 and net.namespaced:
             argv += ["--connect-to", f"{SNI}:{target_port}:{host}:{target_port}"]
-        target = url(scenario, port_override, host if scenario.endpoint is Endpoint.H1 else SNI)
+        target = url(scenario, port_override, url_host(scenario, host))
         return made("oha", [*argv, target])
     if scenario.protocol is Protocol.H1:
         named = scenario.endpoint is not Endpoint.H1
@@ -303,7 +309,6 @@ def plan(
 
     if scenario.request_bytes or scenario.close_per_request:
         raise ValueError(f"h2load adapter does not implement scenario {scenario.name}")
-    target = url(scenario, port_override, host)
     log = workdir / f"{tag}.reqlog"
     argv = [
         tool("h2load").exe("h2load"),
@@ -320,7 +325,7 @@ def plan(
     ]
     if rate:
         argv.append(f"--rps={rate / scenario.connections:.3f}")
-    return made("h2load", [*argv, target], log)
+    return made("h2load", [*argv, *h2load_target(scenario, host, port_override)], log)
 
 
 def fill_plans(scenario: Scenario, workdir: Path, host: str, first: int = 0) -> list[tuple[list[str], int]]:
