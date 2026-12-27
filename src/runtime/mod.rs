@@ -834,7 +834,11 @@ fn quic_config(
     let crypto = quinn_proto::crypto::rustls::QuicServerConfig::try_from(config)
         .map_err(|e| io::Error::other(e.to_string()))?;
     let mut config = quinn_proto::ServerConfig::with_crypto(Arc::new(crypto));
-    config.transport_config(crate::proto::h3::transport(server));
+    config
+        // With as many waiting to be accepted, the first packets of others are dropped, as a full
+        // listen queue drops a SYN. Their clients send them again.
+        .max_incoming(crate::net::listen::BACKLOG as usize)
+        .transport_config(crate::proto::h3::transport(server));
     Ok(config)
 }
 

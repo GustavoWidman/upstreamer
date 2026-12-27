@@ -439,6 +439,45 @@ fn a_closed_endpoint_accepts_nothing() {
     });
 }
 
+/// A connection attempt is accepted once every connection that was in the queue before it had
+/// its turn, and the attempt after it once those that came meanwhile had theirs.
+#[test]
+fn a_connection_attempt_waits_for_the_connections_before_it() {
+    on_core(async {
+        let (fd, addr) = socket();
+        let config = server_config(transport(IDLE));
+        let (endpoint, mut driver) = Endpoint::with_driver(fd, config, None).unwrap();
+        let shared = endpoint.0.clone();
+        let queue = |connections: usize| {
+            let turn = |i| Turn::Connection(ConnectionHandle(1000 + i));
+            let mut queue = shared.calls.queue.borrow_mut();
+            queue.extend((0..connections).map(turn));
+        };
+        let accept = async || {
+            let mut accept = std::pin::pin!(endpoint.accept());
+            poll_fn(|cx| Poll::Ready(accept.as_mut().poll(cx))).await
+        };
+        let client = client();
+        let _connecting = [(); 2].map(|()| client.connect(addr, "a.test").unwrap());
+        queue(3);
+        while shared.state.borrow().incoming.len() < 2 {
+            driver.read(&mut shared.socket.fd.readable().await.unwrap());
+        }
+        queue(2);
+        for turns in [3, 2] {
+            for _ in 0..turns {
+                assert!(accept().await.is_pending());
+                driver.serve_next();
+            }
+            assert!(accept().await.is_pending());
+            driver.serve_next();
+            assert!(accept().await.is_ready());
+        }
+        assert!(accept().await.is_pending());
+        assert!(shared.calls.queue.borrow().is_empty());
+    });
+}
+
 /// A client that sends without end, and pays no heed to congestion, does not keep the driver
 /// from sending for another on a core with much else to run.
 #[test]
