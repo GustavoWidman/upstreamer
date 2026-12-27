@@ -42,5 +42,27 @@ class Pinning(unittest.TestCase):
             self.scope((2, 4), {10: ["2,4"], 20: ["2,4", "0-4"]}).check_pinned()
 
 
+class ForeignCores(unittest.TestCase):
+    def host(self, groups: dict[str, float]) -> Path:
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        root = Path(d.name)
+        # The root's own count has the kernel's work in it.
+        (root / "cpu.stat").write_text("usage_usec 999000000\nuser_usec 0\n")
+        for name, seconds in groups.items():
+            (root / name).mkdir()
+            (root / name / "cpu.stat").write_text(f"usage_usec {seconds * 1e6:.0f}\nuser_usec 0\n")
+        return root
+
+    def snapshot(self, at: float, groups: dict[str, float]) -> procs.CpuSnapshot:
+        return procs.CpuSnapshot(at, {}, procs.process_seconds(self.host(groups)))
+
+    def test_only_the_time_of_other_processes_counts(self):
+        a = self.snapshot(100, {"system.slice": 50, "user.slice": 300})
+        b = self.snapshot(110, {"system.slice": 55, "user.slice": 340, "machine.slice": 10})
+        self.assertAlmostEqual(procs.foreign_cores(a, b, ours=40), 1.5)
+        self.assertEqual(procs.foreign_cores(a, b, ours=60), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

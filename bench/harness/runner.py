@@ -23,6 +23,7 @@ from .procs import (
     MemorySampler,
     Scope,
     breakdown,
+    foreign_cores,
     loadavg,
     raise_nofile,
     run_pinned,
@@ -531,7 +532,7 @@ class Runner:
             "system": {
                 "task_cores": task_all / window,
                 "softirq_cores": (everything["softirq"] + everything["irq"]) / window,
-                "foreign_cores": max(0.0, task_all - ours) / window,
+                "foreign_cores": foreign_cores(snap0, snap1, ours),
                 "steal_cores": everything["steal"] / window,
                 "loadavg_after": loadavg(),
             },

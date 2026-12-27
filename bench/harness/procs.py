@@ -125,13 +125,9 @@ class Scope:
 
     def cpu_seconds(self) -> float:
         try:
-            for line in (self.cgroup / "cpu.stat").read_text().splitlines():
-                key, value = line.split()
-                if key == "usage_usec":
-                    return int(value) / 1e6
+            return usage_seconds(self.cgroup)
         except FileNotFoundError:
-            pass
-        return float("nan")
+            return float("nan")
 
     def _read_int(self, name: str) -> int | None:
         try:
@@ -188,9 +184,31 @@ class Scope:
 FIELDS = ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal")
 
 
+def usage_seconds(cgroup: Path) -> float:
+    """CPU seconds that a cgroup's processes have used, those that ended included."""
+    with open(cgroup / "cpu.stat") as f:
+        for line in f:
+            key, value = line.split()
+            if key == "usage_usec":
+                return int(value) / 1e6
+    return float("nan")
+
+
+def process_seconds(root: Path = CGROUP_ROOT) -> float:
+    """CPU seconds that the host's processes have used, the kernel's own threads left out: those
+    are in no cgroup below the root."""
+    total = 0.0
+    for stat in root.glob("*/cpu.stat"):
+        try:
+            total += usage_seconds(stat.parent)
+        except OSError:  # The group ended.
+            continue
+    return total
+
+
 @dataclass
 class CpuSnapshot:
-    """Per-CPU jiffies from /proc/stat by field, plus a timestamp.
+    """Per-CPU jiffies from /proc/stat by field, the CPU time of every process, and a timestamp.
 
     Steal is time a vCPU was runnable but the hypervisor ran something else;
     on a VM it is the main source of run-to-run noise, so it is kept apart.
@@ -199,6 +217,7 @@ class CpuSnapshot:
 
     at: float
     cpus: dict[int, tuple[int, ...]]
+    processes: float
 
     @classmethod
     def take(cls) -> "CpuSnapshot":
@@ -209,7 +228,7 @@ class CpuSnapshot:
                     continue
                 parts = line.split()
                 cpus[int(parts[0][3:])] = tuple(map(int, parts[1:9]))
-        return cls(time.monotonic(), cpus)
+        return cls(time.monotonic(), cpus, process_seconds())
 
 
 HZ = os.sysconf("SC_CLK_TCK")
@@ -222,6 +241,13 @@ def breakdown(a: CpuSnapshot, b: CpuSnapshot, cpus) -> dict[str, float]:
         for name, x, y in zip(FIELDS, a.cpus[c], b.cpus[c]):
             total[name] += (y - x) / HZ
     return total
+
+
+def foreign_cores(a: CpuSnapshot, b: CpuSnapshot, ours: float) -> float:
+    """Cores that processes outside the run used between two snapshots, `ours` being the run's own
+    CPU seconds. /proc/stat cannot say: part of the kernel's work on the run's packets is system
+    time there and belongs to no process, over a core of it on a path with delay."""
+    return max(0.0, b.processes - a.processes - ours) / (b.at - a.at)
 
 
 @dataclass

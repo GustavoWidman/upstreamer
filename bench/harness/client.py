@@ -51,7 +51,7 @@ from pathlib import Path
 from . import topology as t
 from .loadgen import SNI
 from .network import open_network, path_profile
-from .procs import CpuSnapshot, MemorySampler, Scope, breakdown
+from .procs import CpuSnapshot, MemorySampler, Scope, breakdown, foreign_cores
 from .runner import (
     INVALID,
     LOADGEN_IDLE_MIN,
@@ -453,7 +453,7 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
     record["system"] = {
         "task_cores": task_all / window,
         "softirq_cores": (everything["softirq"] + everything["irq"]) / window,
-        "foreign_cores": max(0.0, task_all - ours) / window,
+        "foreign_cores": foreign_cores(s["cpu"], e["cpu"], ours),
         "steal_cores": everything["steal"] / window,
     }
     if memory:
