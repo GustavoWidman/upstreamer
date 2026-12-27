@@ -764,7 +764,7 @@ deleted when the server stops. Access logs are off, as everywhere.
 | envoy | the HTTP cache filter with its in-memory storage. **Experimental**: Envoy lists both as work in progress, and the report marks the cells |
 | varnish | `malloc` storage; Varnish 9, which terminates TLS itself |
 | squid | `cache_mem`, shared by its workers. It keeps one object per hash slot and has 32,768 slots at 1 GiB, so about a quarter of 10,000 objects displace each other and `cache-h1-many` is n/a |
-| trafficserver | the RAM cache, over a storage file it cannot run without |
+| trafficserver | the RAM cache, over a storage file it cannot run without. Over HTTP/3 it is **experimental**: its documentation calls its QUIC support not ready for production, and the report marks the cell |
 
 varnish, squid and trafficserver are caches first: they run these scenarios and
 no other. So does upstreamer-disk, which has nothing else to add to upstreamer's
@@ -773,9 +773,9 @@ compares with. traefik, sozu, h2o and lighttpd have no cache for proxied respons
 `nix run .#bench -- tuning` prints every setting, its source, and why a server
 is n/a.
 
-Every TLS client sends SNI `localhost` and negotiates TLS 1.3 with the
-default groups (X25519MLKEM768 where both sides support it). All servers use
-the same ECDSA P-256 certificate.
+Every TLS client sends SNI `localhost`, names the same host in its requests
+and negotiates TLS 1.3 with the default groups (X25519MLKEM768 where both sides
+support it). All servers use the same ECDSA P-256 certificate.
 
 **Closed loop** (`--mode closed`) measures maximum throughput.
 **Open loop** (`--mode open`) offers a fixed rate, half the slowest
@@ -793,7 +793,7 @@ handshakes once per connection.
 
 Competitors live in `harness/competitors/<name>.py` with their config template
 in `servers/`. nginx (mainline), haproxy, caddy, envoy (upstream binary),
-traefik (upstream stable binary), h2o, Apache httpd (event MPM), lighttpd,
+traefik, h2o, Apache httpd (event MPM), lighttpd,
 sozu, ferron, and for the cache scenarios Varnish, Squid and Apache Traffic
 Server. `nix run .#bench -- tuning` prints each one's settings, the
 vendor documentation behind them, and why it is n/a where it is. `direct`
@@ -808,6 +808,29 @@ that file alone.
 To add a competitor, add its package to `nix/bench.nix`, a template to
 `servers/`, and a module exposing `SERVER` to `harness/competitors/`; `serve`
 must print `ok` for every scenario it claims.
+
+### Versions
+
+Every competitor runs its newest stable release (h2o, which makes none, its
+newest packaged commit). Most come from the flake's `nixpkgs-bench` input, which
+names one commit so that the published numbers can be measured again with the same
+programs. `nix flake update` does not move it. `nix/bench.nix` builds what nixpkgs
+has only an older release of.
+
+Before a run whose numbers are published:
+
+1. Point `nixpkgs-bench` in `flake.nix` at the head of `nixos-unstable` and run
+   `nix flake lock`.
+2. Compare `nix eval --json .#legacyPackages.x86_64-linux.bench-tools --apply
+   'builtins.mapAttrs (_: tool: tool.version or "")'` with each project's release
+   page. Override what is behind in `nix/bench.nix`, and drop the overrides nixpkgs
+   has caught up with.
+3. Read each project's changes between the two versions for settings that were
+   renamed or changed their default, and for protocols it has gained. Update its
+   file in `harness/competitors/` and raise the version of the scenarios this moves.
+4. Probe every server in every scenario with `nix run .#bench -- serve`.
+5. Measure every server again. Numbers of two versions of a server, or of two
+   configurations of the machine, never share a table.
 
 ## One run
 
