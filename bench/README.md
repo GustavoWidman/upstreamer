@@ -488,6 +488,11 @@ a server run is meaningful up to it.
 - quiche's QPACK never uses a dynamic table, so HTTP/3 headers travel as
   static-table references and literals for every server.
 - accept-encoding advertises gzip, deflate, br and zstd, as Chrome does; no
+- The client's QUIC sends requests under BBR, not quiche's default CUBIC, which
+  grows its window only when the last flight filled it: quiche sends a request
+  whole or not at all, so requests of most sizes would leave a gap and stay at
+  ten datagrams a round trip. It governs the requests alone; a server's own
+  congestion control governs its responses.
   server's config enables response compression, so it costs every server the
   same header bytes and nothing more.
 - quiche acknowledges every second ack-eliciting packet or after its 25 ms
