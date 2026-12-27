@@ -175,7 +175,7 @@ in
             for x in "${protocols}".split(",")
         )
         assert cells == want, f"cells {cells}"
-        broken = {"failed", "errors", "work_mismatch", "loadgen_failed", "packet_drops", "netem_overdrop"}
+        broken = {"failed", "errors", "work_mismatch", "loadgen_failed", "netem_overdrop"}
 
         def strip(v):
             # The serialised histograms are long and say nothing in a log.
@@ -192,6 +192,10 @@ in
             h, t = m["handshakes"], r["targets"]
             checks = [
                 (not broken & set(r["flags"]), f"flags {r['flags']}"),
+                # While the VM's host keeps a vCPU waiting, that vCPU's input backlog overflows. The
+                # links lose a packet to nothing else.
+                (sum(link["tx_dropped"] for link in r["network"]["links"].values()) <= r["network"]["softnet_dropped"]
+                 and r["network"]["tbf_dropped"] == 0, f"network {r['network']}"),
                 (m["errors_total"] == 0, f"errors {m['errors']}"),
                 (plan["sessions"] > 30, f"only {plan['sessions']} sessions"),
                 (m["requests_ok"] == plan["requests"], f"{m['requests_ok']} of {plan['requests']} requests"),
