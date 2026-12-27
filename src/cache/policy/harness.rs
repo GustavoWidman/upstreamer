@@ -37,9 +37,12 @@ pub fn input(data: &[u8]) {
         // The ends of the range, which no arithmetic may leave.
         _ => i64::MAX.wrapping_add(time(6)),
     };
+    let delay = short(10);
     let arrival = Arrival {
-        requested: received.saturating_sub(short(10)),
+        requested: received.saturating_sub(delay),
         received,
+        // The clock's second changes as often as a second passes, or once more.
+        delay: (delay - i64::from(options >> 6 & 1)).max(0) as u32,
         until_close: options & 1 != 0,
     };
     let units = |at: usize| u32::from(prefix[at]) * 20;
