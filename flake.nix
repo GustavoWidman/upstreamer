@@ -16,9 +16,10 @@
       url = "github:GustavoWidman/epitaph-os/v0.249.0";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    # The benchmark's load generators and competing proxies, held at the revision the stored
-    # competitor medians were measured with; moving it means refreshing those medians.
-    nixpkgs-bench.url = "github:nixos/nixpkgs/6368eda62c9775c38ef7f714b2555a741c20c72d";
+    # The benchmark's load generators and competing proxies, held at the revision the published
+    # numbers were measured with. `nix flake update` does not move it: before every published run,
+    # move it by hand and measure everything again (bench/README.md, "Versions").
+    nixpkgs-bench.url = "github:nixos/nixpkgs/08188e72276848880a783b2a36619fe3766f3173";
   };
 
   outputs =
