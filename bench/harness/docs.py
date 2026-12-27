@@ -377,12 +377,14 @@ def _micro_rows(g: dict) -> tuple[list[list[str]], set[str]]:
     rows, used = [], set()
     ranked = sorted(((s, v) for s, v in g["servers"].items() if v.get("median") is not None),
                     key=lambda kv: (kv[0] != "direct", kv[1]["median"] if memory else -kv[1]["median"]))
+    most_runs = max((v["n"] for _, v in ranked), default=0)
     for s, v in ranked:
         most = v["runs"] / 2
         mark = ("†" if v.get("fallback") == "loadgen_bound"
                 else "\\*" if v["flags"].get("proxy_below_saturation", 0) > most else "")
         name = "direct (no proxy)" if s == "direct" else _bold(s)
-        for m in filter(None, (mark, "‡" if v.get("experimental") else "")):
+        fewer = "§" if v["n"] < most_runs else ""
+        for m in filter(None, (mark, "‡" if v.get("experimental") else "", fewer)):
             used.add(m)
             name += f" {m}"
         if memory:
@@ -396,9 +398,10 @@ def _micro_rows(g: dict) -> tuple[list[list[str]], set[str]]:
 
 
 MARKS = {
-    "†": "† the load generator saturated in every run, so this is a lower bound.",
+    "†": "† the load generator saturated, so this is a lower bound.",
     "\\*": "\\* its cores were more than 10% idle in most runs, so something other than its CPU set its number.",
     "‡": "‡ its vendor calls the feature this test measures unfinished.",
+    "§": "§ some of its runs failed a check, and the numbers are from the others.",
 }
 
 

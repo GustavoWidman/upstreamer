@@ -65,6 +65,28 @@ class Validity(unittest.TestCase):
             self.assertIsNone(group["best_competitor"])
         self.assertEqual(report.summarize([record([])])["groups"][0]["winner"], "nginx")
 
+    def test_a_run_the_load_generator_bounds_counts_as_a_lower_bound(self):
+        def row(*runs):
+            records = [record(flags, result={"rps": rps, "requests": REQUESTS}) for rps, flags in runs]
+            row = report.summarize(records)["groups"][0]["servers"]["nginx"]
+            return row["median"], row["fallback"], row["invalid"]
+
+        bounded = ["loadgen_saturated"]
+        # The two fastest runs are the bounded ones: the slowest alone would be no median.
+        self.assertEqual(row((100.0, []), (120.0, bounded), (110.0, bounded)), (110.0, "loadgen_bound", 2))
+        # A bounded run above the median cannot move it, whatever the server could have done.
+        self.assertEqual(row((100.0, []), (105.0, []), (120.0, bounded)), (105.0, None, 1))
+        self.assertEqual(row((100.0, []), (120.0, ["loadgen_saturated", "errors"])), (100.0, None, 1))
+        self.assertEqual(row((100.0, []), (90.0, ["steal"])), (100.0, None, 1))
+
+    def test_the_page_marks_a_number_from_fewer_runs(self):
+        records = [record(flags, server=server) for server, flags in
+                   (("nginx", []), ("nginx", []), ("squid", []), ("squid", ["cache_missed"]))]
+        [group] = report.summarize(records)["groups"]
+        rows, marks = docs._micro_rows(group)
+        self.assertEqual(sorted(r[0] for r in rows), ["nginx", "squid §"])
+        self.assertEqual(marks, {"§"})
+
     def test_an_experimental_cache_is_marked(self):
         text = report.markdown(report.summarize([record([], server="envoy", experimental="unfinished")]))
         self.assertIn("| envoy (winner) [experimental] |", text)

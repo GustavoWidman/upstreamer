@@ -114,22 +114,32 @@ def summarize(records: list[dict]) -> dict:
                 valid = [r for r in valid if "rate_missed" not in r.get("flags", [])]
             # Some runs fail only because the scenario hits a ceiling of this
             # host: steal from its own load on the fastest server's vCPUs, or a
-            # load generator that cannot outrun the server. Dropping them would
-            # rank the wrong winner, so fall back to them and label the row; a
-            # loadgen-bound median is a lower bound.
+            # load generator that cannot outrun the server. What the server got
+            # there is a lower bound of what it can do. Dropping those runs
+            # would rank the wrong winner, or keep only the slowest runs of the
+            # fastest server. So the ones the load generator bounds count with
+            # the valid ones, and the row is labelled when they could move the
+            # median: one above it cannot. Runs with steal are for a row that
+            # has nothing else.
+            passed = len(valid)
+            ceiling = [
+                r for r in recs
+                if r.get("status") == "ok" and _metric(r)[2] is not None
+                and (set(r.get("flags", [])) & INVALID)
+                and (set(r.get("flags", [])) & INVALID) <= CEILING
+                and not (mode == "open" and "rate_missed" in r.get("flags", []))
+            ]
             fallback = None
-            if not valid:
-                ceiling = [
-                    r for r in recs
-                    if r.get("status") == "ok" and _metric(r)[2] is not None
-                    and (set(r.get("flags", [])) & INVALID)
-                    and (set(r.get("flags", [])) & INVALID) <= CEILING
-                    and not (mode == "open" and "rate_missed" in r.get("flags", []))
-                ]
-                if ceiling:
-                    valid = ceiling
-                    hit = set().union(*(set(r["flags"]) & CEILING for r in ceiling))
-                    fallback = "loadgen_bound" if "loadgen_saturated" in hit else "steal"
+            if valid and higher and mode == "closed":
+                ceiling = [r for r in ceiling if set(r["flags"]) & INVALID == {"loadgen_saturated"}]
+                valid += ceiling
+                middle = _median([_metric(r)[2] for r in valid])
+                if any(_metric(r)[2] <= middle for r in ceiling):
+                    fallback = "loadgen_bound"
+            elif not valid and ceiling:
+                valid = ceiling
+                hit = set().union(*(set(r["flags"]) & CEILING for r in ceiling))
+                fallback = "loadgen_bound" if "loadgen_saturated" in hit else "steal"
             flags: dict[str, int] = defaultdict(int)
             for r in recs:
                 for f in r.get("flags", []):
@@ -161,7 +171,7 @@ def summarize(records: list[dict]) -> dict:
             }
             if metric == "proxy_pss_bytes":
                 extra["pss_per_conn_bytes_median"] = _median([(r.get("idle") or {}).get("pss_per_conn_bytes") for r in valid])
-            invalid = len(recs) - (0 if fallback else len(valid))
+            invalid = len(recs) - passed
             stats[server] = Stat(metric, higher, [_metric(r)[2] for r in valid], invalid, dict(flags), extra)
 
         def better(a: Stat, b: Stat) -> bool:
