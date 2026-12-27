@@ -41,8 +41,10 @@ def rung_s(worst: bool, path=None) -> float:
     return RUNG_S + RUNG_OVERHEAD_S + (RUNG_DRAIN_WORST_S if worst else RUNG_DRAIN_EXPECTED_S) + extra
 
 
-def climb_s(rungs: float, worst: bool = True, path=None) -> float:
-    return QUIET_GATE_S + SERVER_START_S + rungs * rung_s(worst, path)
+def climb_s(rungs: float, worst: bool = True, path=None, narrowing: int = 0) -> float:
+    """A climb of `rungs` on one server, then `narrowing` runs, each on a server of its own."""
+    start = QUIET_GATE_S + SERVER_START_S
+    return start + rungs * rung_s(worst, path) + narrowing * (start + rung_s(worst, path))
 
 
 def micro_s(warmup_s: float, duration_s: float, cached: bool = False) -> float:

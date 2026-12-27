@@ -64,6 +64,9 @@ class Profile:
     spare: tuple[int, ...] = ()
     # CPUs the harness process pins itself to; empty leaves it unpinned.
     harness: tuple[int, ...] = ()
+    # CPUs of the client's sink, which runs without a proxy; empty takes the proxy's and the
+    # origin's. The client's ceiling is only the client's if the sink outlasts it.
+    sink: tuple[int, ...] = ()
     # Task CPU, in cores, other processes may use: before a run starts (quiet
     # gate) and during its measured window (else the run is flagged
     # foreign_load and re-queued).
@@ -73,6 +76,10 @@ class Profile:
     @property
     def workers(self) -> int:
         return len(self.proxy)
+
+    @property
+    def sink_cpus(self) -> tuple[int, ...]:
+        return self.sink or tuple(sorted({*self.proxy, *self.origin}))
 
     def loadgen_for(self, client_heavy: bool) -> tuple[int, ...]:
         return self.loadgen + self.spare if client_heavy else self.loadgen
@@ -117,6 +124,7 @@ LAB = (
 
 _DESKTOP_ORIGIN = tuple(range(10, 16))
 _DESKTOP_LOADGEN = tuple(range(16, 32))
+_DESKTOP_SINK = tuple(range(2, 16))
 
 DESKTOP = (
     Profile(
@@ -124,6 +132,7 @@ DESKTOP = (
         proxy=(2, 4),
         origin=_DESKTOP_ORIGIN,
         loadgen=_DESKTOP_LOADGEN,
+        sink=_DESKTOP_SINK,
         description="proxy on 2 P-cores, one thread each, like the 2-core production hosts",
     ),
     Profile(
@@ -131,6 +140,7 @@ DESKTOP = (
         proxy=(2, 4, 6, 8),
         origin=_DESKTOP_ORIGIN,
         loadgen=_DESKTOP_LOADGEN,
+        sink=_DESKTOP_SINK,
         description="proxy on 4 P-cores, one thread each",
     ),
     Profile(
@@ -138,6 +148,7 @@ DESKTOP = (
         proxy=(2,),
         origin=_DESKTOP_ORIGIN,
         loadgen=_DESKTOP_LOADGEN,
+        sink=_DESKTOP_SINK,
         description="proxy on 1 P-core; used by the sensitivity check only",
     ),
 )

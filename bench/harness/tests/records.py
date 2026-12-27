@@ -21,6 +21,15 @@ def rung(server: str, rep: int, i: int, ok: bool, climb: str, path: str = "lan",
     }
 
 
+def narrowed(server: str, rep: int, climb_id: str, runs, **kw) -> list[dict]:
+    """The runs that narrowed a climb down: (rate, sustained) pairs in the order they ran."""
+    out = []
+    for n, (rate, ok) in enumerate(runs, 1):
+        i = max(k for k, r in enumerate(kw.get("ladder", LADDER)) if r <= rate)
+        out.append(rung(server, rep, i, ok, climb_id, **kw) | {"narrowing": n, "rate_target": rate})
+    return out
+
+
 def climb(server: str, rep: int, sustained: int, climb_id: str, **kw) -> list[dict]:
     """A climb that sustained its first `sustained` rungs, then failed one (unless it reached
     the top)."""

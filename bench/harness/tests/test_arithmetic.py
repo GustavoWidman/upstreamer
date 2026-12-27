@@ -7,7 +7,7 @@ from pathlib import Path
 from harness import ladder
 from harness import client
 from harness.client import disturbed, failures_allowed, sustained
-from harness.network import path_profile, time_wait
+from harness.network import path_profile, time_wait, udp_counters
 from harness.report import capacity_index, rung_sustained
 from harness.schedule import Gate, climb_s, parse_deadline
 from harness.tests.records import rung
@@ -19,11 +19,23 @@ class Ladder(unittest.TestCase):
             self.assertEqual(ladder.grid_point(ladder.grid_index(rate)), floor)
         self.assertEqual(ladder.grid_climb(1500, 3), [1500, 2000, 3000, 4000])
 
-    def test_a_ladder_is_the_ten_rates_up_to_its_top(self):
-        self.assertEqual(ladder.ladder_from_top(64000),
-                         [3000, 4000, 6000, 8000, 12000, 16000, 24000, 32000, 48000, 64000])
-        self.assertEqual(ladder.ladder_from_top(24000)[-3:], [12000, 16000, 24000])
-        self.assertEqual(len(ladder.ladder_from_top(1000)), ladder.RUNGS)
+    def test_a_ladder_goes_from_the_first_rung_to_its_top(self):
+        self.assertEqual(ladder.ladder_to(64000),
+                         [2000, 3000, 4000, 6000, 8000, 12000, 16000, 24000, 32000, 48000, 64000])
+        self.assertEqual(len(ladder.ladder_to(96000)), ladder.RUNGS)
+        self.assertEqual(ladder.ladder_to(1000), [1000])
+
+    def test_a_gap_closes_in_three_runs(self):
+        # Whatever a server's limit in a gap between two rungs, three halvings find it to about 5%.
+        for low, high in ((32000, 48000), (24000, 32000)):
+            for limit in range(low, high, 250):
+                held, failed, runs = low, high, 0
+                while rate := ladder.between(held, failed):
+                    held, failed = (rate, failed) if rate <= limit else (held, rate)
+                    runs += 1
+                self.assertLessEqual(runs, 3)
+                self.assertTrue(held <= limit < failed <= held * 1.056, (limit, held, failed))
+        self.assertIsNone(ladder.between(10000, 10500))
 
     def test_client_ceiling_is_the_lowest_top_of_every_repetition(self):
         a = [(1000, True), (2000, True), (4000, True), (8000, False)]
@@ -37,7 +49,7 @@ class Ladder(unittest.TestCase):
     def test_entries_and_missing_cells(self):
         data = {"ladders": {}}
         ladder.put(data, "fleet", "lan", "h1", 8000, {"session": "s"})
-        self.assertEqual(ladder.rungs(data, "fleet", "lan", "h1"), [375, 500, 750, 1000, 1500, 2000, 3000, 4000, 6000, 8000])
+        self.assertEqual(ladder.rungs(data, "fleet", "lan", "h1"), [2000, 3000, 4000, 6000, 8000])
         self.assertEqual(ladder.missing(data, "fleet", ["lan", "inet"], ["h1", "h2"]),
                          [("lan", "h2"), ("inet", "h1"), ("inet", "h2")])
         self.assertIn("--paths lan,inet --protocols h2,h1", ladder.calibrate_command("fleet", [("lan", "h2"), ("inet", "h1")]))
@@ -46,8 +58,9 @@ class Ladder(unittest.TestCase):
 class Sustained(unittest.TestCase):
     def test_rule(self):
         self.assertTrue(sustained([]))
-        self.assertTrue(sustained(["origin_saturated", "proxy_below_saturation"]))
-        for f in ("errors", "work_mismatch", "loadgen_saturated", "loadgen_failed", "loadgen_lagged",
+        # The client's lag is in the latencies already, so it alone fails no run.
+        self.assertTrue(sustained(["origin_saturated", "proxy_below_saturation", "loadgen_lagged"]))
+        for f in ("errors", "work_mismatch", "loadgen_saturated", "loadgen_failed", "loadgen_behind", "loadgen_dropped",
                   "rate_missed", "slo_missed", "foreign_load", "steal", "packet_drops", "netem_overdrop"):
             self.assertFalse(sustained([f]), f)
 
@@ -59,7 +72,8 @@ class Sustained(unittest.TestCase):
     def test_report_applies_the_same_rule(self):
         self.assertTrue(rung_sustained(rung("x", 0, 0, True, "c")))
         self.assertFalse(rung_sustained(rung("x", 0, 0, False, "c")))
-        self.assertFalse(rung_sustained(rung("x", 0, 0, True, "c", flags=["loadgen_lagged"])))
+        self.assertTrue(rung_sustained(rung("x", 0, 0, True, "c", flags=["loadgen_lagged"])))
+        self.assertFalse(rung_sustained(rung("x", 0, 0, True, "c", flags=["loadgen_behind"])))
         self.assertFalse(rung_sustained(dict(rung("x", 0, 0, True, "c"), status="failed")))
 
     def test_disturbed(self):
@@ -74,9 +88,14 @@ class Sustained(unittest.TestCase):
         self.assertEqual(capacity_index([rung("x", 0, 0, False, "c")]), -1)
 
 
-def result(planned=1000, ok=1000, window_rate=125.0, offered=125.0, p99_us=500_000):
-    return {"trace": {"measured": {"requests": planned}}, "offered_rate": offered, "window": {"rate": window_rate},
+def result(planned=1000, ok=1000, window=1000, p99_us=500_000):
+    return {"trace": {"measured": {"requests": planned}}, "window": {"requests": window},
             "measured": {"requests_ok": ok, "latency_us": {"request": {"p99": p99_us}}}}
+
+
+def judged(path, limit_ms, ideal=1000, **kw):
+    r = result(**kw)
+    return client.unsustained(client.completed_share(path, r, ideal), r, limit_ms)
 
 
 class DelayedPath(unittest.TestCase):
@@ -86,11 +105,16 @@ class DelayedPath(unittest.TestCase):
         p = self.lan
         self.assertEqual(client.slo_p99_ms(p, 2400), 1000)
         self.assertEqual(client.drain_s(p, [(9.9, 4 * 2**20)], 10, 10), 10)
-        # Completion is the window's: 90% of the offered rate is a miss, whatever the sessions
-        # completed later.
-        self.assertEqual(client.unsustained(p, result(window_rate=112.5), 1000), ["rate_missed"])
-        self.assertEqual(client.unsustained(p, result(window_rate=120.0, ok=900), 1000), [])
-        self.assertEqual(client.unsustained(p, result(p99_us=1_000_001), 1000), ["slo_missed"])
+        self.assertEqual(judged(p, 1000, p99_us=1_000_001), ["slo_missed"])
+
+    def test_completion_is_the_windows_against_an_ideal_server(self):
+        for p in (self.lan, self.inet):
+            # 90% is a miss, whatever the sessions completed later and however low the latency.
+            self.assertEqual(judged(p, 1000, window=900), ["rate_missed"])
+            self.assertEqual(judged(p, 1000, window=960, ok=900), [])
+            # What the path itself keeps out of the window is not the server's.
+            self.assertEqual(judged(p, 1000, window=900, ideal=920), [])
+        self.assertIsNone(client.completed_share(self.inet, result(window=0), 0))
 
     def test_latency_limit_is_twice_the_floor_and_at_least_one_second(self):
         for p in (self.inet, self.tail):
@@ -103,13 +127,44 @@ class DelayedPath(unittest.TestCase):
         self.assertEqual([client.lag_limit_us(p, 1000) for p in (self.lan, self.inet, self.tail)], [1000, 2000, 4000])
         self.assertEqual(client.lag_limit_us(self.inet, 100_000), 100_000)
 
-    def test_delayed_completion_counts_the_window_sessions(self):
-        for p in (self.inet, self.tail):
-            # Completions inside the window lag the offered rate; the window's sessions all completed.
-            self.assertEqual(client.unsustained(p, result(window_rate=112.5), 4320), [])
-            self.assertEqual(client.unsustained(p, result(ok=940), 4320), ["rate_missed"])
-            self.assertEqual(client.unsustained(p, result(ok=950, p99_us=4_400_000), 4320), ["slo_missed"])
-            self.assertEqual(client.completed_share(p, result(planned=0, ok=0)), None)
+    def test_completion_on_a_lossy_path_counts_the_window_sessions(self):
+        p = self.tail
+        self.assertEqual(judged(p, 4320, window=900), [])
+        self.assertEqual(judged(p, 4320, ok=940), ["rate_missed"])
+        self.assertEqual(judged(p, 4320, ok=950, p99_us=4_400_000), ["slo_missed"])
+        self.assertIsNone(client.completed_share(p, result(planned=0, ok=0), 1000))
+
+    def test_an_ideal_server_takes_the_paths_round_trips(self):
+        def done(protocol, *sizes):
+            s = {"t_us": 1_000_000, "requests": [{"bytes": b} for b in sizes]}
+            return [round((at - 1) / 0.04, 6) for at in client.completions(protocol, 0.04, s)]
+
+        # Two round trips connect over TCP and TLS 1.3, one over QUIC; a small response takes one.
+        self.assertEqual(done("h1", 1000, 1000, 1000), [3, 4, 5])
+        # The first request goes alone, the rest together.
+        self.assertEqual(done("h2", 1000, 1000, 1000), [3, 4, 4])
+        self.assertEqual(done("h3", 1000, 1000, 1000), [2, 3, 3])
+        # Ten segments, then twenty, then forty: 100 KB take four round trips, and the window they
+        # opened carries the next response at once.
+        self.assertEqual(done("h1", 100_000, 100_000), [5, 6])
+        self.assertEqual(done("h2", 1000, 10_000, 100_000), [3, 4, 7])
+        with tempfile.TemporaryDirectory() as d:
+            trace = Path(d) / "trace.jsonl"
+            lines = [{"format": "x"}] + [{"t_us": t, "requests": [{"bytes": 100}] * n}
+                                         for t, n in ((1_900_000, 3), (9_810_000, 4), (9_950_000, 1))]
+            trace.write_text("".join(json.dumps(x) + "\n" for x in lines))
+            # The first session's requests complete at 2.02, 2.06 and 2.10 s, the second's at 9.93,
+            # 9.97, 10.01 and 10.05 s, the third's at 10.07 s. Without delay the last two sessions count.
+            self.assertEqual(client.ideal_completions(trace, "h1", 0.04, 2, 10), 5)
+            self.assertEqual(client.ideal_completions(trace, "h1", 0.0, 2, 10), 5)
+
+    def test_datagrams_the_client_drops(self):
+        snmp = "Ip: Forwarding\nIp: 1\nUdp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors\nUdp: 99990 0 0 7 10\n"
+        udp = udp_counters(snmp)
+        self.assertEqual((udp["InDatagrams"], udp["OutDatagrams"], udp["RcvbufErrors"]), (99990, 7, 10))
+        self.assertAlmostEqual(client.dropped_share(udp), 1e-4)
+        self.assertEqual(client.dropped_share(None), 0.0)
+        self.assertEqual(client.dropped_share({"InDatagrams": 0, "RcvbufErrors": 0}), 0.0)
 
     def test_delayed_drain_covers_the_last_session(self):
         mib4 = self.tail.transfer_s(4 * 2**20)

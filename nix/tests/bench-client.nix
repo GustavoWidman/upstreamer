@@ -218,6 +218,8 @@ in
                 checks.append((r["network"]["netem"]["to_client"]["sent"] > 0, "nothing crossed netem"))
                 # A delayed path waits for the window's last sessions, up to 40 round trips more.
                 checks.append((10 < r["drain_s"] <= 10.8, f"drain {r['drain_s']} s"))
+                # The round trips move completions across the window's ends, not out of the run.
+                checks.append((0.5 * plan["requests"] < r["ideal_requests"], f"{r['ideal_requests']} requests on an ideal server"))
             return [why for ok, why in checks if not ok]
 
         failed = []
@@ -256,7 +258,8 @@ in
         for protocol in ("h1", "h3"):
             lan = data["ladders"]["custom:p=1:o=2:l=3"]["lan"].get(protocol)
             assert lan, f"no {protocol} ladder: {data}"
-            assert lan["top"] in (46.875, 62.5) and len(lan["rungs"]) == 10 and lan["rungs"][-1] == lan["top"], lan
+            # A ladder starts at 2000 requests/s, or is its top alone when that is lower.
+            assert lan["top"] in (46.875, 62.5) and lan["rungs"] == [lan["top"]], lan
             assert lan["slo_p99_ms"] == 1000, lan
 
         # A lossy path: the drain waits for the window's last sessions at the loss-limited rate,
@@ -285,17 +288,23 @@ in
         rungs = [r for r in map(json.loads, lines) if r["label"] == "vmmix"]
         noise = {"foreign_load", "steal", "packet_drops", "netem_overdrop"}
         for server in ("upstreamer", "nginx"):
-            mine = [r for r in rungs if r["server"] == server]
-            print(server, [(r["rung"], r["rate_target"], r["sustained"], r["flags"]) for r in mine])
+            every = [r for r in rungs if r["server"] == server]
+            print(server, [(r["rung"], r["narrowing"], r["rate_target"], r["sustained"], r["flags"]) for r in every])
+            mine = [r for r in every if not r["narrowing"]]
             # One server start climbs the rungs in order, each with its own window, and stops
             # at the first one not sustained or disturbed.
-            assert len({r["climb"] for r in mine}) == 1, "a server restarted between rungs"
+            assert len({r["climb"] for r in every}) == 1, "a second climb"
+            assert len({r["run_dir"] for r in mine}) == 1, "a server restarted between rungs"
             assert [r["rung"] for r in mine] == list(range(len(mine))) and mine, mine
             stop = next((i for i, r in enumerate(mine) if not r["sustained"] or noise & set(r["flags"])), None)
             assert len(mine) == (2 if stop is None else stop + 1), mine
             if not noise & set(mine[0]["flags"]):
                 assert mine[0]["sustained"], f"{server} did not sustain 50/s: {mine[0]['flags']}"
-            for r in mine:
+            # What lies between the two rungs is tried on servers of their own.
+            close = [r for r in every if r["narrowing"]]
+            assert len({r["run_dir"] for r in close}) == len(close), close
+            assert all(50 < r["rate_target"] < 100 for r in close), close
+            for r in every:
                 assert r["status"] == "ok" and r["cpu_us_per_request"]["proxy"] > 0 and r["proxy"]["pss_peak_bytes"] > 0, r
 
         plan = machine.succeed(bench(

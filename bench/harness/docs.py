@@ -3,7 +3,8 @@
 The page opens with the charts (charts.py) and upstreamer against the best other server of each
 test, then says how the numbers are made: the machine, the versions, the paths and why each one,
 the request mix and its sources. Every server's numbers follow, and last what the method favours.
-Every number comes from the summary; the prose around them is fixed here. A loopback summary from
+Every number comes from the summary; the prose around them is fixed here, and a summary without
+page loads gives a page that says nothing of them. A loopback summary from
 an earlier run, if given, adds its closed-loop tables as a historical section.
 """
 
@@ -158,8 +159,9 @@ def comparison_section(summary: dict, profile: str = "fleet") -> list[str]:
     if loads:
         lines += ["## Page loads", "",
                   "Simulated browsers open connections, load a page's worth of mixed files and leave. The offered load "
-                  "rises in steps until the server fails more than one request in 10,000, completes less than 95% of "
-                  "them or gets slow. The number is the highest load it sustained, in requests per second.", "",
+                  "rises until the server fails more than one request in 10,000, completes less than 95% of them or "
+                  "gets slow, and then closes in on the point where that starts. The number is the highest load it "
+                  "sustained, in requests per second, to within about 5%.", "",
                   *_figure("page-load", "the highest page-load rate each server sustained, per protocol, on the same network and 40 ms away"),
                   *_table(["page loads", "upstreamer", "best of the rest", "difference"], "lrrr", loads),
                   "A number with ≥ is a lower bound: the test client reached its own limit before the server did."
@@ -204,15 +206,17 @@ def machine_section(summary: dict, build: str | None, profile: str = "fleet") ->
         versions.insert(0, [_bold(OWN), build])
     if versions:
         lines += _table(["server", "version"], "ll", versions)
-    used = [[f"{name} {tools[name]}", what] for name, what in LOAD_TOOLS if name in tools]
+    used = [[f"{name} {tools[name]}", what] for name, what in LOAD_TOOLS
+            if name in tools and (name != "client" or summary.get("mix"))]
     if used:
         lines += _table(["load generator", "drives"], "ll", used)
     return lines
 
 
 def paths_section(summary: dict) -> list[str]:
+    loads = bool(summary.get("mix"))
     used = {c["path"] for c in summary.get("mix", [])} | {g.get("path") for g in summary.get("groups", [])}
-    lines = ["## The network paths", "",
+    lines = ["## The network paths" if loads else "## The network", "",
              "Every role runs in a network namespace of its own; the client reaches the proxy over an edge "
              "link that carries the path's MTU, delay and loss, and the proxy reaches the origin over a "
              "link with the MTU alone. No root is needed, and every server sees the same network.", "",
@@ -221,6 +225,8 @@ def paths_section(summary: dict) -> list[str]:
         if name not in used and name != "lan":
             continue
         lines.append(f"| `{name}` | {p.mtu:,} | {p.rtt_ms:g} ms | {p.loss_pct:g}% | {p.description} |")
+    if not loads:
+        return [*lines, ""]
     lines += ["",
               "`lan` is a client next to the proxy, or a CDN or load balancer in front of it: Cloudflare (2025) "
               "measured a path MTU of 1,500 bytes at the median and at p90. `inet` is the median user: half of "
@@ -286,7 +292,7 @@ def cell_tables(cell: dict) -> list[str]:
     """A mix cell: what each server sustained, then each metric at every rate, with a dash where
     the server did not sustain it."""
     ladder, servers = cell["rungs"], {s: v for s, v in cell["servers"].items() if s != "direct"}
-    order = sorted(servers, key=lambda s: (-servers[s]["capacity_index"], not servers[s]["censored"], s))
+    order = sorted(servers, key=lambda s: (-(servers[s]["capacity_rate"] or 0), not servers[s]["censored"], s))
     lines = [f"### {PROTOCOL_NAMES.get(cell['protocol'], cell['protocol'])}, {PATH_NAMES.get(cell['path'], cell['path'])} (`{cell['path']}`)", ""]
     lines += _table(
         ["server", "sustained, req/s", "each climb"], "lrr",
@@ -314,17 +320,22 @@ def cells_section(summary: dict) -> list[str]:
     if not cells:
         return []
     lines = ["## Every server's page loads", "",
-             "Each server starts once per test and repetition and climbs a ladder of offered rates without "
-             "restarting: 2 seconds to settle and 8 measured per rate, until it does not sustain one. Each rate is a "
-             "third or a half more than the one before. The number is the median of three climbs.", "",
-             "A rate is sustained when at least 95% of its offered requests completed in the window, at most one in "
-             "10,000 failed, the request p99 stayed within its limit, and nothing flagged the load generator, the host "
-             "or the network. The limit is 1 second on `lan`. On a path with delay the path sets much of each request's "
-             "time, so the limit is twice what the client measures against its own sink there, if that is more, and "
-             "the client waits for the window's sessions to end before it counts their requests.", "",
+             "Each server climbs a ladder of offered rates, 2 seconds to settle and 8 measured per rate, until it does "
+             "not sustain one. Each rate is a third or a half more than the one before. Then it is started again for "
+             "each of three or so runs between the last rate it sustained and the first it did not, each halfway in "
+             "what is left, until the two are about 5% apart. The number is the highest rate it sustained, the median "
+             "of three repetitions of all this.", "",
+             "A rate is sustained when at most one request in 10,000 failed, the request p99 stayed within its limit, "
+             "nothing flagged the load generator, the host or the network, and enough requests completed in the "
+             "window: at least 95% of those that a server which takes no time would complete in it. On `lan` those "
+             "are all that were offered. On a path with delay they are worked out from the trace and the round trips "
+             "that connecting and TCP's slow start take."
+             + (" With loss, they are the requests of the window's sessions, once the client has waited for them." if any(
+                 c["path"] == "inet-tail" for c in cells) else "")
+             + " The latency limit is 1 second on `lan`. On a path with delay it is twice what the client measures "
+             "against its own sink there, if that is more.", "",
              "The ladder stops at the highest rate the client itself sustains against a sink. A server that sustains "
-             "that rate, or whose climb ended only because the client fell behind its own schedule, could do more, "
-             "and its number carries ≥.", "",
+             "that rate, or that stopped only where the client gave out, could do more, and its number carries ≥.", "",
              "Proxy CPU is the CPU time of the proxy's processes over the requests completed in the window. The "
              "kernel's packet work in softirq is charged to no process, so it is not in it.", ""]
     order = {"lan": 0, "inet": 1, "inet-tail": 2}
@@ -391,17 +402,25 @@ def micro_section(summary: dict, path: str, title: str, intro: str) -> list[str]
     return lines
 
 
-def method_section() -> list[str]:
-    return ["## Method and fairness", "",
-            "- **Same network, mix and ladder for every server.** Paths change only the addresses in the "
-            "configs, and each competitor keeps its vendor-documented production settings "
+def method_section(loads: bool) -> list[str]:
+    """What the method does to be fair and whom it still favours, with what the page loads add
+    when the page has them."""
+    lines = ["## Method and fairness", "",
+            f"- **Same network{', mix and ladder' if loads else ' and requests'} for every server.** Paths change only the "
+            "addresses in the configs, and each competitor keeps its vendor-documented production settings "
             "(`nix run .#bench -- tuning`).",
             "- **Repetitions.** Three, interleaved: each repetition runs every server once, in an order rotated "
-            "by one, behind a gate that waits for the host to be quiet. A climb the host or the network "
-            "disturbed is run again; every attempt stays in the records.",
+            f"by one, behind a gate that waits for the host to be quiet. A {'climb' if loads else 'run'} the host or the "
+            "network disturbed is run again; every attempt stays in the records.",
             "- **MTU 1,500.** Loopback's 65,536-byte packets let some QUIC stacks send datagrams no network "
             "carries; at 1,500 every stack sends at most 1,472-byte UDP payloads, and TCP servers keep GSO "
-            "as they would behind a NIC.",
+            "as they would behind a NIC."]
+    if not loads:
+        return [*lines,
+                "- **h2o in `h3`.** Its cores are idle about 95% of the time there: each of the 256 requests in flight "
+                "takes about 25 ms.",
+                ""]
+    return [*lines,
             "- **Delayed paths segment in software.** tbf cuts every GSO packet into wire frames before netem "
             "delays or drops it, charged to the sender. The cost is the same per byte for every server, but "
             "CPU per request on `inet` and `inet-tail` is not comparable with `lan`.",
@@ -426,8 +445,9 @@ def method_section() -> list[str]:
             "- **h2o in `h3`.** Its cores are idle about 95% of the time there: each of the 256 requests in flight "
             "takes about 25 ms. The page loads over HTTP/3 show what it does when many connections come and go.",
             "- **The client's ceiling.** The ladder stops at the highest rate the client sustains against its "
-            "own sink, measured through the proxy's namespace. How late the client sends also depends on how a server "
-            "paces its responses, so it can fall behind below that rate. Either way the capacity is a lower bound.",
+            "own sink, measured through the proxy's namespace. Below it, a run in which the client sends late enough "
+            "to matter for the latency limit, or drops datagrams a server sent, is not held against the server: the "
+            "capacity is then a lower bound.",
             ""]
 
 
@@ -443,7 +463,9 @@ def page(summary: dict, repo: Path, loopback: dict | None = None, build: str | N
     lines += cache_section(summary)
     lines += machine_section(summary, build)
     lines += paths_section(summary)
-    lines += mix_section(mix_inputs(summary, repo))
+    loads = bool(summary.get("mix"))
+    if loads:
+        lines += mix_section(mix_inputs(summary, repo))
     lines += cells_section(summary)
     lines += micro_section(
         summary, "lan", "Every server, one thing at a time",
@@ -457,7 +479,7 @@ def page(summary: dict, repo: Path, loopback: dict | None = None, build: str | N
             loopback, "loopback", "Loopback (historical)",
             "Earlier closed-loop numbers over the host's loopback, 65,536-byte packets and no namespaces, "
             "kept for continuity with published results.")
-    lines += method_section()
+    lines += method_section(loads)
     lines += ["## Running it", "", "```sh",
               "# every test on this page; --plan prints the runs and their time first",
               "nix run .#bench -- full --paths lan,inet --deadline 06:30",
