@@ -18,6 +18,7 @@ address = "{{host}}:{{h1_port}}"
 protocol = "https"
 address = "{{host}}:{{tls_port}}"
 tls_versions = ["TLS_V13"]
+h2_max_header_fields = 256
 certificate = "{{cert}}"
 key = "{{key}}"
 

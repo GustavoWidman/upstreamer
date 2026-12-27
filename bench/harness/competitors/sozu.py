@@ -37,7 +37,9 @@ SERVER = Server(
         "backend connections belong to one client session, which reuses them over HTTP/1.1; an HTTP/2 session opens one per stream in flight; no pool to size",
         "listeners use SO_REUSEPORT per worker; backlog fixed at 1024 in sozu, not configurable",
         "https listener: TLS 1.3 only, default ciphers and key exchange groups, default 4 TLS 1.3 tickets; ALPN h2 and http/1.1 (default)",
-        "HTTP/2 at its defaults: 100 concurrent streams, 16 MiB connection window, flood limits",
+        "HTTP/2 at its defaults (100 concurrent streams, 16 MiB connection window, flood limits) except "
+        "h2_max_header_fields 256 (default 128): each pair of a cookie counts as a field, and the page loads' "
+        "largest cookies, 4 KiB, hold about 110",
         "the frontends match every host (hostname * with position POST; without it the wildcard takes names of one label)",
     ),
     sources=(
