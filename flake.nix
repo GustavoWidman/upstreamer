@@ -1,5 +1,5 @@
 {
-  description = "upstreamer: a reverse proxy and static file server for NixOS hosts";
+  description = "upstreamer: a fast reverse proxy in rust. nginx had a good run.";
 
   inputs = {
     nixpkgs.url = "github:nixos/nixpkgs/nixos-unstable";
