@@ -13,6 +13,7 @@
 //! `reloadServices`) after lego writes new files; reload re-reads every pair. No inotify: one
 //! trigger, idempotent.
 
+mod groups;
 mod hkdf;
 pub(crate) mod ktls;
 pub(crate) mod record;
@@ -300,6 +301,7 @@ pub(crate) struct Resolver {
 
 impl ResolvesServerCert for Resolver {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        groups::offered(hello.named_groups());
         // acme-tls/1 only validates (RFC 8737 section 4): a hello the config would answer with
         // it gets the certificate of a pending validation, or none.
         if self.acme_tls && negotiates_acme_tls(&hello) {
@@ -600,6 +602,7 @@ fn base_server_config(
 ) -> rustls::ServerConfig {
     let provider = Arc::new(CryptoProvider {
         cipher_suites: SERVER_SUITES.to_vec(),
+        kx_groups: groups::server(),
         ..rustls::crypto::aws_lc_rs::default_provider()
     });
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
@@ -625,7 +628,10 @@ fn base_server_config(
 /// installs a verifier that accepts any certificate (`tlsSkipVerify`, for an origin with a
 /// self-signed certificate).
 pub(crate) fn client_config(verify: bool) -> Arc<rustls::ClientConfig> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = Arc::new(CryptoProvider {
+        kx_groups: groups::client(),
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    });
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
         .expect("aws-lc-rs supports TLS 1.2 and 1.3");
@@ -1050,6 +1056,52 @@ mod tests {
             (Ok(()), Ok(())) => Ok(Handshake { client, server }),
             (Err(e), _) => Err(e),
             (Ok(()), Err(e)) => panic!("server failed without alerting the client: {e}"),
+        }
+    }
+
+    /// A client without a post-quantum group gets the first of its groups the server has, with
+    /// the key share it sent for it and no second ClientHello.
+    #[test]
+    fn the_clients_first_group_is_taken_without_a_retry() {
+        use rustls::crypto::aws_lc_rs::kx_group::*;
+        let tickets = Arc::new(TicketKeys::generate(3600));
+        let tcp = server_config(store_a(), tickets.clone());
+        let quic = quic_server_config(store_a(), tickets);
+        let tls13 = &rustls::version::TLS13;
+        let tls12 = &rustls::version::TLS12;
+        for (groups, taken) in [
+            (vec![X25519, SECP256R1, SECP384R1], X25519),
+            (vec![SECP384R1, X25519, SECP256R1], SECP384R1),
+            (vec![SECP256R1, SECP384R1, X25519], SECP256R1),
+            (vec![SECP384R1], SECP384R1),
+            (vec![X25519], X25519),
+            (vec![X25519MLKEM768, SECP384R1, X25519], X25519MLKEM768),
+            (vec![X25519MLKEM768, X25519, SECP384R1], X25519MLKEM768),
+        ] {
+            for (server, version) in [(&tcp, tls13), (&quic, tls13), (&tcp, tls12)] {
+                if version == tls12 && taken.name() == X25519MLKEM768.name() {
+                    continue;
+                }
+                let provider = Arc::new(CryptoProvider {
+                    kx_groups: groups.clone(),
+                    ..rustls::crypto::aws_lc_rs::default_provider()
+                });
+                let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+                    .with_protocol_versions(&[version])
+                    .unwrap()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(AcceptAnyCert { provider }))
+                    .with_no_client_auth();
+                let hs = connect(Arc::new(config), server.clone(), "a.test").unwrap();
+                let group = hs.client.negotiated_key_exchange_group().unwrap().name();
+                let what = format!("{groups:?} over {version:?}");
+                assert_eq!(group, taken.name(), "{what}");
+                assert_eq!(
+                    hs.client.handshake_kind(),
+                    Some(HandshakeKind::Full),
+                    "{what}"
+                );
+            }
         }
     }
 
