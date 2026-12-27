@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::Duration;
 
-const BACKLOG: i32 = 4096;
+pub(crate) const BACKLOG: i32 = 4096;
 /// Pending TCP Fast Open requests per listener.
 const FASTOPEN_QUEUE: libc::c_int = 256;
 /// Probes on otherwise silent connections, so a vanished peer of a tunnel (WebSocket, DERP)

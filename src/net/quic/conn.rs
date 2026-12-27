@@ -3,7 +3,7 @@
 //! Each call works on quinn-proto's connection directly and wakes the endpoint's driver only
 //! when it left something to send.
 
-use super::{Calls, Gone, Shared};
+use super::{Calls, Gone, Shared, Turn};
 use bytes::Bytes;
 use quinn_proto::{
     ConnectionError, ConnectionHandle, ConnectionStats, Dir, Event, FinishError, ReadError,
@@ -86,7 +86,8 @@ impl Conn {
     /// Puts the connection in the driver's queue.
     pub fn queue(&self) {
         if !self.queued.replace(true) {
-            self.calls.queue.borrow_mut().push_back(self.handle);
+            let turn = Turn::Connection(self.handle);
+            self.calls.queue.borrow_mut().push_back(turn);
         }
     }
 

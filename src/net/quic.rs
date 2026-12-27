@@ -244,18 +244,40 @@ struct Shared {
 #[derive(Default)]
 struct Calls {
     /// The connections that asked for the driver, each once, in the order they did.
-    queue: RefCell<VecDeque<ConnectionHandle>>,
+    queue: RefCell<VecDeque<Turn>>,
     /// The driver's task, from its first run on.
     driver: RefCell<Option<Waker>>,
     /// Whether the driver sleeps until it is woken.
     asleep: Cell<bool>,
 }
 
+/// What the driver's queue holds.
+enum Turn {
+    /// A connection that has something to send, or was sent something.
+    Connection(ConnectionHandle),
+    /// The next connection attempt may be accepted.
+    Accept,
+}
+
+/// Where the oldest connection attempt stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Line {
+    /// There is none.
+    Empty,
+    /// It has a place in the driver's queue.
+    Queued,
+    /// Its turn came.
+    Open,
+}
+
 struct EndpointState {
     proto: quinn_proto::Endpoint,
     conns: Conns,
-    /// Connection attempts no one has accepted.
+    /// Connection attempts no one has accepted. The oldest one waits in the driver's queue, so
+    /// that every connection that was there before it has its turn first: the more a core has to
+    /// do for the connections it took, the fewer it takes a second.
     incoming: VecDeque<quinn_proto::Incoming>,
+    line: Line,
     closed: bool,
     // One task at a time waits for each of these.
     accept: Option<Waker>,
@@ -383,6 +405,7 @@ impl Endpoint {
                 proto,
                 conns: Conns::default(),
                 incoming: VecDeque::new(),
+                line: Line::Empty,
                 closed: false,
                 accept: None,
                 idle: None,
@@ -397,6 +420,7 @@ impl Endpoint {
             sending: Vec::new(),
             answer: Vec::new(),
             mail: Vec::new(),
+            reached: Vec::new(),
             blocked: None,
             turns: 0,
             turn: 0,
@@ -449,10 +473,19 @@ impl Endpoint {
             if state.closed {
                 return Poll::Ready(None);
             }
-            let Some(incoming) = state.incoming.pop_front() else {
+            let first = match state.line {
+                Line::Open => state.incoming.pop_front(),
+                Line::Empty | Line::Queued => None,
+            };
+            let Some(incoming) = first else {
                 state.accept = Some(cx.waker().clone());
                 return Poll::Pending;
             };
+            state.line = Line::Empty;
+            if !state.incoming.is_empty() {
+                state.queue_attempt(&self.0.calls);
+                self.0.calls.wake();
+            }
             Poll::Ready(Some(Incoming {
                 proto: Some(incoming),
                 endpoint: self.clone(),
@@ -463,9 +496,19 @@ impl Endpoint {
 }
 
 impl EndpointState {
+    /// Puts the oldest connection attempt in the driver's queue, unless it has a place there or
+    /// had its turn.
+    fn queue_attempt(&mut self, calls: &Calls) {
+        if self.line == Line::Empty {
+            self.line = Line::Queued;
+            calls.queue.borrow_mut().push_back(Turn::Accept);
+        }
+    }
+
     /// Takes no connection from here on.
     fn close(&mut self) {
         self.closed = true;
+        self.line = Line::Empty;
         for incoming in self.incoming.drain(..) {
             self.proto.ignore(incoming);
         }
@@ -543,6 +586,8 @@ struct Driver {
     answer: Vec<u8>,
     /// Datagrams taken from the inbox.
     mail: Vec<Datagram>,
+    /// The connections that got a datagram or a timeout since the last [`Driver::dispatch`].
+    reached: Vec<ConnectionHandle>,
     blocked: Option<Blocked>,
     /// How many queued connections have a turn before the socket is read again.
     turns: usize,
@@ -596,7 +641,10 @@ impl Driver {
                         // The runtime is shutting down.
                         Err(_) => break,
                     },
-                    () = &mut timer, if due.is_some() => self.expire(Instant::now()),
+                    () = &mut timer, if due.is_some() => {
+                        self.expire(Instant::now());
+                        self.dispatch();
+                    }
                     () = shared.called(), if blocked.is_none() => self.serve_next(),
                 }
                 shared.calls.asleep.set(false);
@@ -661,12 +709,12 @@ impl Driver {
         };
     }
 
-    /// Tells the tasks of the queued connections what has come for them. They run before the
+    /// Tells the tasks of the connections it reached what has come for them. They run before the
     /// driver sends, so that an answer goes out with the acknowledgement of its request and a
     /// body's next piece fills the send its acknowledgements made room for.
     fn dispatch(&mut self) {
         let state = self.shared.state.borrow();
-        for &handle in &*self.shared.calls.queue.borrow() {
+        for handle in self.reached.drain(..) {
             if let Some(conn) = state.conns.get(handle) {
                 self.tasks_first |= conn.dispatch();
             }
@@ -718,6 +766,10 @@ impl Driver {
                 if let Some(conn) = state.conns.get(handle) {
                     conn.state.borrow_mut().proto.handle_event(event);
                     conn.queue();
+                    // Datagrams of one connection often come in a row.
+                    if self.reached.last() != Some(&handle) {
+                        self.reached.push(handle);
+                    }
                 }
             }
             Some(DatagramEvent::NewConnection(incoming)) if state.closed => {
@@ -726,9 +778,7 @@ impl Driver {
             }
             Some(DatagramEvent::NewConnection(incoming)) => {
                 state.incoming.push_back(incoming);
-                if let Some(waker) = state.accept.take() {
-                    waker.wake();
-                }
+                state.queue_attempt(&self.shared.calls);
             }
             Some(DatagramEvent::Response(transmit)) => {
                 self.shared.socket.send(&transmit, &self.answer);
@@ -749,15 +799,18 @@ impl Driver {
                 state.timeout = None;
                 state.proto.handle_timeout(now);
                 conn.queue();
+                self.reached.push(handle);
             }
         }
     }
 
-    /// Serves the connection at the head of the queue. With none there, the inbox has its turn.
+    /// Gives the head of the queue its turn. With nothing there, the inbox has its own.
     fn serve_next(&mut self) {
         let next = self.shared.calls.queue.borrow_mut().pop_front();
-        let Some(handle) = next else {
-            return self.read_mail();
+        let handle = match next {
+            Some(Turn::Connection(handle)) => handle,
+            Some(Turn::Accept) => return self.admit(),
+            None => return self.read_mail(),
         };
         // A connection that ended in the queue may have left its handle to another, which a
         // turn it did not ask for does not hurt.
@@ -765,6 +818,15 @@ impl Driver {
         if let Some(conn) = conn {
             conn.queued.set(false);
             self.serve(&conn);
+        }
+    }
+
+    /// Lets the oldest connection attempt be accepted.
+    fn admit(&self) {
+        let mut state = self.shared.state.borrow_mut();
+        if state.line == Line::Queued {
+            state.line = Line::Open;
+            state.accept.take().into_iter().for_each(Waker::wake);
         }
     }
 
