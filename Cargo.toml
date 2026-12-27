@@ -29,7 +29,7 @@ memchr = "2.8"
 # own (src/proto/h3), as HTTP/1.1 and HTTP/2 are.
 quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
 # QUIC's UDP sockets: segmentation offload, batches and ECN.
-quinn-udp = { version = "0.5.16", default-features = false }
+quinn-udp = { version = "0.6.3", default-features = false }
 
 # TLS: rustls on aws-lc-rs; certificates from PEM files, a self-signed stand-in per name
 # while a pair is missing.
