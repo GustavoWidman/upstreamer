@@ -24,8 +24,8 @@ key = "{{key}}"
 [clusters.origin]
 protocol = "http"
 frontends = [
-    { address = "{{host}}:{{h1_port}}", hostname = "*" },
-    { address = "{{host}}:{{tls_port}}", hostname = "*", certificate = "{{cert}}", key = "{{key}}" },
+    { address = "{{host}}:{{h1_port}}", hostname = "*", position = "POST" },
+    { address = "{{host}}:{{tls_port}}", hostname = "*", position = "POST", certificate = "{{cert}}", key = "{{key}}" },
 ]
 backends = [
     { address = "{{origin}}" },

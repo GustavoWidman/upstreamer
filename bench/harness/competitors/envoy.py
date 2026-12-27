@@ -119,12 +119,12 @@ SERVER = Server(
         "listener runtime connection_limit 50000 and tcp_backlog_size 4096; SO_REUSEPORT is the Linux default",
         "upstream cluster: explicit HTTP/1.1, per-worker connection pool, idle_timeout 60s; "
         "circuit breakers raised to 100000 (defaults of 1024 pending requests would 503 the 10k-connection scenario)",
-        "TLS 1.3 minimum, ALPN h2,http/1.1; default ciphers and stateless session tickets",
+        "TLS 1.3 minimum, ALPN h2,http/1.1; default ciphers, key exchange groups and stateless session tickets",
         "QUIC listener with codec HTTP3 and prefer_gro; alt-svc added on TCP TLS responses as in the vendor's QUIC example",
     ),
     sources=(
         "https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/cache_filter",
-        "https://github.com/envoyproxy/envoy/blob/v1.37.2/source/extensions/extensions_metadata.yaml",
+        "https://github.com/envoyproxy/envoy/blob/v1.40.2/source/extensions/extensions_metadata.yaml",
         "https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/load_balancers",
         "https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/local_rate_limit_filter",
         "https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/health_checking",

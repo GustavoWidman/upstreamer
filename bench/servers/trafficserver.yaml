@@ -1,0 +1,38 @@
+records:
+  admin:
+    user_id: '#-1'
+  accept_threads: 0
+  exec_thread:
+    autoconfig:
+      enabled: 0
+    limit: {{workers}}
+    affinity: 0
+    listen: 1
+  reverse_proxy:
+    enabled: 1
+  url_remap:
+    remap_required: 1
+  http:
+    server_ports: '{{h1_port}}:ip-in={{host}} {{tls_port}}:ip-in={{host}}:ssl {{tls_port}}:ip-in={{host}}:quic'
+    keep_alive_no_activity_timeout_in: 75
+    cache:
+      http: 1
+  cache:
+    ram_cache:
+      size: 1073741824
+    ram_cache_cutoff: 4194304
+  log:
+    logging_enabled: 0
+  body_factory:
+    template_sets_dir: '{{pkg}}/etc/trafficserver/body_factory'
+  diags:
+    show_location: 0
+  ssl:
+    server:
+      cert:
+        path: /
+      private_key:
+        path: /
+      version:
+        min: 3
+        max: 3

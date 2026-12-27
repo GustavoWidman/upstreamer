@@ -63,14 +63,14 @@ SERVER = Server(
     env=lambda ctx: {"GOMAXPROCS": str(ctx.workers)},
     features=frozenset(Feature) - {F.LB_HASH, F.CACHE},
     feature_na={
-        F.LB_HASH: "no hash of a request header among its load-balancing strategies (wrr, p2c, hrw on the client IP)",
+        F.LB_HASH: "no hash of a request header among its load-balancing strategies (wrr, p2c, leasttime, hrw on the client IP)",
         F.CACHE: "its HTTP cache middleware is part of Traefik Hub, not of the open source build",
     },
     feature_template="traefik-features.yml",
     feature_values=features,
     feature_tuning=(
         "balanced cells: both origin addresses in the service's loadBalancer, strategy wrr (default) or p2c "
-        "(two random choices, fewer in flight: the least-requests policy); no passive health in traefik",
+        "(two random choices, fewer in flight: the least-requests policy); passive health check at its default (off)",
         f"health: loadBalancer.healthCheck path {HEALTH_PATH}, interval {HEALTH_INTERVAL_S}s",
         "limits: the rateLimit middleware with average and burst equal to the rate, period 1s, sourceCriterion "
         "requestHeaderName X-Client (or ipStrategy depth 1 behind a trusted peer), or requestHost for one bucket",

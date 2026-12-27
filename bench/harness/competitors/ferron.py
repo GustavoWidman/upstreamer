@@ -7,7 +7,7 @@ SERVER = Server(
     tool="ferron",
     capabilities=ALL - {C.H3},
     not_applicable={
-        C.H3: "ferron 2.7.0 sends STOP_SENDING (code 0) on every HTTP/3 request stream; h2load counts each request as failed",
+        C.H3: "ferron 2.8.1 sends STOP_SENDING (code 0) on every HTTP/3 request stream; h2load counts each request as failed",
     },
     template="ferron.kdl",
     features=frozenset({Feature.CACHE}),
@@ -29,12 +29,11 @@ SERVER = Server(
         "static: default etag and compression; h2load sends no Accept-Encoding, so files go out uncompressed",
     ),
     sources=(
-        "https://github.com/ferronweb/ferron/blob/2.7.0/ferron-modules-builtin/src/optional/cache.rs",
-        "https://ferron.sh/docs/use-cases/content/caching",
-        "https://ferron.sh/docs/configuration/core-directives",
-        "https://ferron.sh/docs/configuration/reverse-proxying",
-        "https://ferron.sh/docs/configuration/security-tls",
-        "https://ferron.sh/docs/configuration/observability-logging",
-        "https://ferron.sh/docs/configuration/static-content",
+        "https://github.com/ferronweb/ferron/blob/2.8.1/ferron-modules-builtin/src/optional/cache.rs",
+        "https://ferron.sh/docs/v2/configuration/core-directives",
+        "https://ferron.sh/docs/v2/configuration/reverse-proxying",
+        "https://ferron.sh/docs/v2/configuration/security-tls",
+        "https://ferron.sh/docs/v2/configuration/observability-logging",
+        "https://ferron.sh/docs/v2/configuration/static-content",
     ),
 )

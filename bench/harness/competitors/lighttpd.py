@@ -12,7 +12,7 @@ SERVER = Server(
     argv=lambda ctx: [exe("lighttpd"), "-D", "-f", str(ctx.config)],
     tuning=(
         "server.max-worker = profile vCPUs (the vendor recommends 0, one event loop, but a single process cannot use a multi-vCPU profile)",
-        "server.max-fds 65536, server.max-connections 16384 per worker process; server.listen-backlog 4096",
+        "server.max-connections 16384 per worker process, server.max-fds 163840 (with HTTP/2 on, lighttpd lowers max-connections to a tenth of it); server.listen-backlog 4096",
         "server.max-keep-alive-requests 65535 (the setting's type maximum; default 1000 closes connections mid-run)",
         "server.max-keep-alive-idle 75 s (default 5 s), server.max-read-idle 60 s",
         "server.stream-request-body 2 and server.stream-response-body 2: stream 1 MiB bodies with minimal buffering instead of spooling to temp files",
@@ -28,6 +28,6 @@ SERVER = Server(
         "https://redmine.lighttpd.net/projects/lighttpd/wiki/Server_stream-request-bodyDetails",
         "https://redmine.lighttpd.net/projects/lighttpd/wiki/Mod_proxy",
         "https://redmine.lighttpd.net/projects/lighttpd/wiki/Docs_SSL",
-        "https://git.lighttpd.net/lighttpd/lighttpd1.4/src/tag/lighttpd-1.4.82/src/mod_proxy.c",
+        "https://git.lighttpd.net/lighttpd/lighttpd1.4/src/tag/lighttpd-1.4.85/src/mod_proxy.c",
     ),
 )
