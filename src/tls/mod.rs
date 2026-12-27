@@ -16,6 +16,7 @@
 mod groups;
 mod hkdf;
 pub(crate) mod ktls;
+mod random;
 pub(crate) mod record;
 pub(crate) mod schedule;
 mod sha;
@@ -603,6 +604,7 @@ fn base_server_config(
     let provider = Arc::new(CryptoProvider {
         cipher_suites: SERVER_SUITES.to_vec(),
         kx_groups: groups::server(),
+        secure_random: &random::Drawn,
         ..rustls::crypto::aws_lc_rs::default_provider()
     });
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
