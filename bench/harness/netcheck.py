@@ -30,7 +30,7 @@ import subprocess
 from pathlib import Path
 
 from . import topology as t
-from .loadgen import _num, h2load_flags, url
+from .loadgen import _num, h2load_flags, h2load_target
 from .network import EDGE, Namespaces, NetworkError, open_network, path_profile
 from .procs import run_pinned
 from .runner import Origin, Runner, RunSpec, Session, pin_harness
@@ -145,7 +145,7 @@ def exchange(net: Namespaces, scenario: str, profile: t.Profile, run_dir: Path) 
     sc = lookup(scenario)
     active_s = 60 + math.ceil(net.profile.transfer_s(REQUESTS // CONNECTIONS * LARGE))
     argv = [tool("h2load").exe("h2load"), "-n", str(REQUESTS), "-c", str(CONNECTIONS), "-T", str(active_s),
-            *h2load_flags(sc), url(sc, None, net.server_host)]
+            *h2load_flags(sc), *h2load_target(sc, net.server_host)]
     log = run_dir / f"{scenario}.out"
     fin = run_pinned(net.argv("client", argv), profile.loadgen, log, cwd=run_dir)
     out = log.read_text(errors="replace")

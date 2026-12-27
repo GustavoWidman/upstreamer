@@ -408,7 +408,7 @@ def _h2load(plan: Plan, requests: int, run_dir: Path, assets: Assets) -> None:
         argv += ["-d", str(_upload(assets))]
     if sc.close_per_request:
         argv += ["-H", "Connection: close"]
-    out = subprocess.run([*argv, loadgen.url(sc)], capture_output=True, text=True, cwd=run_dir, timeout=600).stdout
+    out = subprocess.run([*argv, *loadgen.h2load_target(sc)], capture_output=True, text=True, cwd=run_dir, timeout=600).stdout
     if f"{requests} succeeded" not in out or f"status codes: {requests} 2xx" not in out:
         raise RuntimeError(f"h2load did not get {requests} 2xx:\n{out[-2000:]}")
 
@@ -456,7 +456,7 @@ def pss_of(smaps_rollup: str) -> int:
 def _ready(plan: Plan, proxy: Proxy, run_dir: Path) -> None:
     deadline = time.monotonic() + READY_TIMEOUT_S
     sc = plan.scenario
-    probe = [tool("h2load").exe("h2load"), "-n", "1", "-c", "1", *loadgen.h2load_flags(sc), loadgen.url(sc)]
+    probe = [tool("h2load").exe("h2load"), "-n", "1", "-c", "1", *loadgen.h2load_flags(sc), *loadgen.h2load_target(sc)]
     while True:
         if proxy.proc.poll() is not None:
             raise RuntimeError(f"upstreamer exited {proxy.proc.returncode} before it answered; see {proxy.log}")

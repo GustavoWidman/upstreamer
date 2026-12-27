@@ -124,7 +124,7 @@ class Fill(unittest.TestCase):
         h2load = SimpleNamespace(exe=lambda name: name)
         with tempfile.TemporaryDirectory() as d, mock.patch.object(loadgen, "tool", lambda name: h2load):
             for name, host in (("cache-h1-many", "http://10.71.0.1"), ("cache-h1-tls", "https://localhost"),
-                               ("cache-h2-tls", "https://10.71.0.1")):
+                               ("cache-h2-tls", "https://localhost")):
                 sc = SCENARIOS[name]
                 plans = loadgen.fill_plans(sc, Path(d), "10.71.0.1")
                 urls = [u for i in range(len(plans)) for u in (Path(d) / f"objects-{i}.txt").read_text().split()]
@@ -132,6 +132,14 @@ class Fill(unittest.TestCase):
                 self.assertEqual(len(set(urls)), sc.objects)
                 self.assertTrue(all(u.startswith(host) for u in urls))
                 self.assertIn(sc.path, urls[0])
+
+    def test_a_tls_request_names_the_certificates_host_and_goes_to_the_proxy(self):
+        self.assertEqual(loadgen.h2load_target(SCENARIOS["h1"], "10.71.0.1"), [f"http://10.71.0.1:{loadgen.port(SCENARIOS['h1'])}/bytes/1024"])
+        for name in ("h1-tls", "h2-tls", "h3", "static-h2"):
+            connect, url = loadgen.h2load_target(SCENARIOS[name], "10.71.0.1")
+            port = loadgen.port(SCENARIOS[name])
+            self.assertEqual(connect, f"--connect-to=10.71.0.1:{port}")
+            self.assertTrue(url.startswith(f"https://localhost:{port}/"))
 
     def test_an_answer_needs_the_right_status_and_size(self):
         text = "requests: 4 total, 4 started, 4 done, 4 succeeded, 0 failed\nstatus codes: {} 2xx, 0 3xx\ntraffic: 5KB (5000) total, 1KB (900) headers, 4KB ({}) data\n"

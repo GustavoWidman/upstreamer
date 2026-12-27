@@ -174,7 +174,7 @@ SCENARIOS = {
         ),
         Scenario(
             "h2-tls",
-            1,
+            2,
             "HTTP/2 over TLS 1.3, 32 connections x 8 streams, 1 KiB response",
             Endpoint.TLS,
             Protocol.H2,
@@ -185,7 +185,7 @@ SCENARIOS = {
         ),
         Scenario(
             "h3",
-            1,
+            2,
             "HTTP/3 over QUIC, 32 connections x 8 streams, 1 KiB response",
             Endpoint.TLS,
             Protocol.H3,
@@ -211,7 +211,7 @@ SCENARIOS = {
         ),
         Scenario(
             "static-h2",
-            1,
+            2,
             "1 KiB static file over TLS 1.3 + HTTP/2, 32 connections x 8 streams",
             Endpoint.STATIC,
             Protocol.H2,
@@ -232,7 +232,7 @@ SCENARIOS = {
         ),
         Scenario(
             "large-response-h3",
-            1,
+            2,
             "HTTP/3 over QUIC, 32 connections, 1 MiB response",
             Endpoint.TLS,
             Protocol.H3,
@@ -268,11 +268,13 @@ SCENARIOS = {
 
 
 
-def _h1_feature(name: str, description: str, features: set[Feature], key_header: str | None = None) -> Scenario:
+def _h1_feature(
+    name: str, description: str, features: set[Feature], key_header: str | None = None, version: int = 1
+) -> Scenario:
     """The `h1` scenario with features on: its cost is read against plain `h1`."""
     return Scenario(
         name,
-        1,
+        version,
         description,
         Endpoint.H1,
         Protocol.H1,
@@ -296,7 +298,7 @@ FEATURE_SCENARIOS = (
         set(),
         CLIENT_HEADER,
     ),
-    _h1_feature("h1-lb2", "h1, round robin over two origin addresses", {Feature.LB_ROUND_ROBIN}),
+    _h1_feature("h1-lb2", "h1, round robin over two origin addresses", {Feature.LB_ROUND_ROBIN}, version=2),
     _h1_feature("h1-lb2-least", "h1, fewest requests in flight over two origin addresses", {Feature.LB_LEAST}),
     _h1_feature(
         "h1-lb2-hash",
@@ -318,10 +320,11 @@ FEATURE_SCENARIOS = (
         f"address a trusted peer forwards in X-Forwarded-For ({CLIENT_KEYS} values), metrics scraped",
         ALL_FEATURES,
         "X-Forwarded-For",
+        version=2,
     ),
     Scenario(
         "h2-tls-all",
-        1,
+        2,
         "h2-tls, round robin over two health-checked origin addresses, per-client rate limit on the "
         "address a trusted peer forwards in X-Forwarded-For (one value), metrics scraped",
         Endpoint.TLS,
@@ -344,10 +347,10 @@ def cache_path(object_id: int, nbytes: int) -> str:
 
 def _cached(
     name: str, description: str, endpoint: Endpoint, protocol: Protocol, nbytes: int, connections: int,
-    streams: int = 1, objects: int = 1,
+    streams: int = 1, objects: int = 1, version: int = 1,
 ) -> Scenario:
     return Scenario(
-        name, 1, description, endpoint, protocol, cache_path(0, nbytes), nbytes, connections, streams,
+        name, version, description, endpoint, protocol, cache_path(0, nbytes), nbytes, connections, streams,
         features=frozenset({Feature.CACHE}), objects=objects,
     )
 
@@ -357,8 +360,8 @@ def _cached(
 CACHE_SCENARIOS = (
     _cached("cache-h1", "h1, one 1 KiB response from the cache", Endpoint.H1, Protocol.H1, SMALL, 256),
     _cached("cache-h1-tls", "h1-tls, one 1 KiB response from the cache", Endpoint.TLS, Protocol.H1, SMALL, 256),
-    _cached("cache-h2-tls", "h2-tls, one 1 KiB response from the cache", Endpoint.TLS, Protocol.H2, SMALL, 32, 8),
-    _cached("cache-h3", "h3, one 1 KiB response from the cache", Endpoint.TLS, Protocol.H3, SMALL, 32, 8),
+    _cached("cache-h2-tls", "h2-tls, one 1 KiB response from the cache", Endpoint.TLS, Protocol.H2, SMALL, 32, 8, version=2),
+    _cached("cache-h3", "h3, one 1 KiB response from the cache", Endpoint.TLS, Protocol.H3, SMALL, 32, 8, version=2),
     _cached(
         "cache-64k", "HTTP/1.1 over TLS 1.3, keep-alive, 32 connections, one 64 KiB response from the cache",
         Endpoint.TLS, Protocol.H1, MEDIUM, 32,
