@@ -178,7 +178,8 @@ def run(a: argparse.Namespace) -> int:
     """Run commands as root of the admin namespace, each in its role's network namespace. Reads
     a JSON list of {"role": .., "argv": [..]} from stdin and prints a JSON list of
     {"rc", "stdout", "stderr"}, stopping after the first command that fails unless it is marked
-    "check": false."""
+    "check": false. Instead of an argv a command may name a file of the namespace's /proc to
+    "read" or to "write" a "value" to."""
     commands = json.load(sys.stdin)
     nets = {role: _open(ns, "net") for role, ns in a.net.items()}
     _join(a.user, None, None)
@@ -192,6 +193,12 @@ def run(a: argparse.Namespace) -> int:
                 results.append({"rc": 0, "stdout": "", "stderr": ""})
             except OSError as e:
                 results.append({"rc": 1, "stdout": "", "stderr": f"{cmd['write']}: {e}"})
+        elif "read" in cmd:
+            try:
+                with open(cmd["read"]) as f:
+                    results.append({"rc": 0, "stdout": f.read(), "stderr": ""})
+            except OSError as e:
+                results.append({"rc": 1, "stdout": "", "stderr": f"{cmd['read']}: {e}"})
         else:
             p = subprocess.run(cmd["argv"], capture_output=True, text=True, stdin=subprocess.DEVNULL)
             results.append({"rc": p.returncode, "stdout": p.stdout, "stderr": p.stderr})

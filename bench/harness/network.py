@@ -67,6 +67,8 @@ NETEM_LIMIT = 1_000_000
 # A run's netem drops may exceed the expected loss by this many standard deviations (binomial)
 # before the run is flagged.
 DROP_SIGMAS = 4
+# The UDP counters kept: datagrams sent and delivered, and those a full socket buffer dropped.
+UDP_KEPT = ("OutDatagrams", "InDatagrams", "RcvbufErrors")
 # Kernel modules each kind of path needs, and what fails without them.
 VETH = "veth"
 TBF = "sch_tbf"
@@ -230,6 +232,12 @@ def softnet_dropped() -> int:
     return total
 
 
+def udp_counters(snmp: str) -> dict[str, int]:
+    """The UDP counters of a /proc/net/snmp: a line of names, then a line of values."""
+    names, values = (line.split()[1:] for line in snmp.splitlines() if line.startswith("Udp:"))
+    return dict(zip(names, map(int, values)))
+
+
 def time_wait(tcp, ports) -> int:
     """The connections to a remote port of `ports` in TIME_WAIT, of the lines of a
     /proc/PID/net/tcp or tcp6. The third column is the remote address, the fourth the state,
@@ -388,7 +396,8 @@ class Namespaces(Network):
         results = json.loads(p.stdout)
         for cmd, res in zip(commands, results):
             if res["rc"] and cmd.get("check", True):
-                what = " ".join(cmd["argv"]) if "argv" in cmd else f"writing {cmd['value']} to {cmd['write']}"
+                what = (" ".join(cmd["argv"]) if "argv" in cmd else f"reading {cmd['read']}" if "read" in cmd
+                        else f"writing {cmd['value']} to {cmd['write']}")
                 raise NetworkError(
                     f"{what} in the {cmd['role']} namespace failed: {res['stderr'].strip()}"
                     + _permission_hint(res["stderr"])
@@ -484,9 +493,12 @@ class Namespaces(Network):
         self.run(cmds)
 
     def counters(self) -> dict:
-        """Packet and drop counters of every link end and edge qdisc, and the host's backlog drops."""
+        """Packet and drop counters of every link end and edge qdisc, the host's backlog drops, and
+        the datagrams each role's sockets took and dropped."""
         ip, tc = self._ip(), self._tc()
         cmds = [{"role": role, "argv": [ip, "-s", "-j", "link", "show"]} for role in ROLES]
+        # /proc/thread-self, not /proc/net: a process may hold threads in several namespaces.
+        cmds += [{"role": role, "read": "/proc/thread-self/net/snmp"} for role in ROLES]
         if self.profile.netem:
             cmds += [{"role": role, "argv": [tc, "-s", "-j", "qdisc", "show", "dev", EDGE]} for role in ("proxy", "client")]
         res = self.run(cmds)
@@ -498,12 +510,14 @@ class Namespaces(Network):
                     links[f"{role}/{dev['ifname']}"] = {
                         f"{d}_{k}": (s.get(d) or {}).get(k, 0) for d in ("rx", "tx") for k in ("packets", "bytes", "dropped", "errors")
                     }
+        udp = {role: {k: v for k, v in udp_counters(r["stdout"]).items() if k in UDP_KEPT}
+               for role, r in zip(ROLES, res[len(ROLES):])}
         qdiscs = {}
-        for role, r in zip(("proxy", "client"), res[len(ROLES):]):
+        for role, r in zip(("proxy", "client"), res[2 * len(ROLES):]):
             for q in json.loads(r["stdout"]):
                 if q.get("kind") in ("netem", "tbf"):
                     qdiscs[f"{role}/{q['kind']}"] = {k: q.get(k, 0) for k in ("packets", "bytes", "drops", "overlimits", "requeues", "qlen", "backlog")}
-        return {"softnet_dropped": softnet_dropped(), "links": links, "qdiscs": qdiscs}
+        return {"softnet_dropped": softnet_dropped(), "links": links, "udp": udp, "qdiscs": qdiscs}
 
     def window(self, before: dict | None, after: dict | None) -> tuple[dict | None, list[str]]:
         """What the path did during a measured window, and the flags that make a run invalid:
@@ -517,6 +531,7 @@ class Namespaces(Network):
         for name, a in after["links"].items():
             b = before["links"].get(name, {})
             out["links"][name] = {k: v - b.get(k, 0) for k, v in a.items()}
+        out["udp"] = {role: {k: v - before["udp"][role][k] for k, v in a.items()} for role, a in after["udp"].items()}
         # tbf counts every packet its child netem drops, the configured loss included, as a
         # drop of its own; only the drops beyond netem's are tbf's.
         def dropped(key: str) -> int:
