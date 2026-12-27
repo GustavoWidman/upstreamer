@@ -248,13 +248,11 @@ mod tests {
         let [steer, other] = [0, 1].map(|core| Steer::new(core, local));
         let [ours, theirs, gone] = [0, 1, 2].map(|core| CoreCids { core }.generate_cid());
         let pass = |datagram: &[u8]| {
-            let meta = RecvMeta {
-                addr: from,
-                len: datagram.len(),
-                stride: datagram.len(),
-                ecn: Some(EcnCodepoint::Ce),
-                dst_ip: None,
-            };
+            let mut meta = RecvMeta::default();
+            meta.addr = from;
+            meta.len = datagram.len();
+            meta.stride = datagram.len();
+            meta.ecn = Some(EcnCodepoint::Ce);
             steer.pass(datagram, &meta)
         };
         let [first, second] = b"ab".map(|mark| short(&theirs, mark, 40));

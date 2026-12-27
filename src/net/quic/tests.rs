@@ -295,7 +295,7 @@ fn no_datagram_of_a_long_receive_is_lost() {
                 segment_size: Some(contents.len() / DATAGRAMS),
                 src_ip: None,
             };
-            state.send((&sender).into(), &transmit).unwrap();
+            state.try_send((&sender).into(), &transmit).unwrap();
         }
         tokio::task::spawn_local(driver.run());
         let mut got = Vec::new();

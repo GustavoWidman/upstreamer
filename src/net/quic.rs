@@ -156,13 +156,13 @@ impl Socket {
     }
 
     /// Sends `transmit`, whose datagrams are in `contents`. Returns whether the socket had
-    /// room. quinn-udp reports no other failure: the datagrams are lost then, as on a lossy
-    /// path.
+    /// room. With any other failure the datagrams are lost, as on a lossy path.
     fn send(&self, transmit: &Transmit, contents: &[u8]) -> bool {
         self.send_on(self.fd.get_ref(), transmit, contents).is_ok()
     }
 
-    /// [`send`](Socket::send) through `fd`, a descriptor of this socket.
+    /// [`send`](Socket::send) through `fd`, a descriptor of this socket. The only error is
+    /// `WouldBlock`.
     fn send_on(&self, fd: &UdpSocket, transmit: &Transmit, contents: &[u8]) -> io::Result<()> {
         let transmit = quinn_udp::Transmit {
             destination: transmit.destination,
@@ -173,7 +173,10 @@ impl Socket {
             segment_size: transmit.segment_size,
             src_ip: transmit.src_ip,
         };
-        self.udp.send(fd.into(), &transmit)
+        match self.udp.try_send(fd.into(), &transmit) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// A send that found the socket full, to be made once it has room. `None` when the process
