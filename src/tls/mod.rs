@@ -753,10 +753,9 @@ pub(crate) async fn accept_within(
 ) -> Result<(Transport, Proto), TlsError> {
     let conn = UnbufferedServerConnection::new(config)?;
     let handshake = async {
-        // A client that connects and sends nothing holds no buffer.
-        sock.readable().await?;
-        let mut rx = net::take_ciphertext();
-        let mut tx = net::take_ciphertext();
+        // The first wait takes the buffers from their pool.
+        let mut rx = BytesMut::new();
+        let mut tx = BytesMut::new();
         match handshake(&mut sock, conn, &mut rx, &mut tx).await {
             Ok(done) => Ok((done, rx, tx)),
             Err(e) => {
@@ -852,6 +851,7 @@ async fn handshake(
             Next::Receive | Next::Traffic => match record::record_len(&rx[fed..])? {
                 Some(len) => fed += len,
                 None => {
+                    wait(sock, rx, tx).await?;
                     if sock.read(rx).await? == 0 {
                         return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
                     }
@@ -859,6 +859,26 @@ async fn handshake(
             },
         }
     }
+}
+
+/// Waits until the client has sent something, without the buffers that are empty: a client
+/// answers after a round trip, or never, and one that is served late waits as long as it is.
+async fn wait(sock: &Socket, rx: &mut BytesMut, tx: &mut BytesMut) -> io::Result<()> {
+    let (rx_empty, tx_empty) = (rx.is_empty(), tx.is_empty());
+    if rx_empty {
+        net::put_ciphertext(std::mem::take(rx));
+    }
+    if tx_empty {
+        net::put_ciphertext(std::mem::take(tx));
+    }
+    sock.readable().await?;
+    if rx_empty {
+        *rx = net::take_ciphertext();
+    }
+    if tx_empty {
+        *tx = net::take_ciphertext();
+    }
+    Ok(())
 }
 
 /// A TLS 1.2 server's last flight (its Finished) is what lets the client send, so only TLS 1.3

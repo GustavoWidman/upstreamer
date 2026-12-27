@@ -1029,6 +1029,34 @@ fn a_client_hello_split_across_records_and_reads_completes() {
 }
 
 #[test]
+fn a_handshake_that_waits_for_its_client_holds_no_buffer() {
+    let config = server(&store());
+    let (go_on, waits) = std::sync::mpsc::channel::<()>();
+    run(
+        move |addr| {
+            let name = ServerName::try_from("a.test").unwrap();
+            let mut conn = ClientConnection::new(Client::new(&[]).config, name).unwrap();
+            let mut tcp = TcpStream::connect(addr).unwrap();
+            conn.write_tls(&mut tcp).unwrap();
+            waits.recv().unwrap();
+            let mut tls = StreamOwned::new(conn, tcp);
+            round_trip(&mut tls);
+        },
+        async |sock| {
+            net::trim_pools();
+            let mut handshake =
+                std::pin::pin!(accept_within(sock, config, Duration::from_secs(10)));
+            let answered = tokio::time::timeout(Duration::from_millis(300), &mut handshake).await;
+            assert!(answered.is_err(), "the client has not finished");
+            assert_eq!(net::spare_ciphertext(), 2, "both buffers are back");
+            go_on.send(()).unwrap();
+            let (mut io, _) = handshake.await.expect("handshake");
+            echo_once(&mut io).await;
+        },
+    );
+}
+
+#[test]
 fn handshake_timeout_closes_a_silent_client() {
     for hello_prefix in [&b""[..], &[22, 3, 1, 0, 200, 1][..]] {
         let config = server(&store());

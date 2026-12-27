@@ -66,6 +66,11 @@ impl BufPool {
             + large.cleared.trim_with(drop)
             + large.filled.trim_with(drop)
     }
+    /// How many large buffers are free.
+    #[cfg(test)]
+    pub fn spare_large(&self) -> usize {
+        self.large.borrow().len()
+    }
     pub fn take(&self) -> BytesMut {
         self.small
             .borrow_mut()
