@@ -53,6 +53,25 @@ class Steering(unittest.TestCase):
             self.assertEqual((born[EDGE]["client"], born[EDGE]["proxy"]), ("30", "30"), path)
             self.assertEqual((born[BACK]["proxy"], born[BACK]["origin"]), ("0", "0"), path)
 
+    def test_every_queue_of_a_delayed_path_segments_then_delays(self):
+        commands = Recorded("inet-tail", Path(self.dir.name) / "network.log", (4, 5)).commands
+        for role in ("client", "proxy"):
+            qdiscs = [c["argv"][3:] for c in commands if c["role"] == role and c.get("argv", [])[:3] == ["tc", "qdisc", "add"]]
+            handles = {q[q.index("handle") + 1]: q for q in qdiscs}
+            self.assertEqual(len(handles), len(qdiscs))
+            leaves = [q for q in qdiscs if "netem" in q]
+            self.assertEqual(len(leaves), network.EDGE_QUEUES)
+            queues = set()
+            for leaf in leaves:
+                self.assertIn("40ms", leaf)
+                self.assertIn("0.2%", leaf)
+                segment = handles[leaf[leaf.index("parent") + 1].removesuffix("1")]
+                self.assertIn("tbf", segment)
+                parent, queue = segment[segment.index("parent") + 1].split(":")
+                self.assertIn("mq", handles[f"{parent}:"])
+                queues.add(int(queue, 16))
+            self.assertEqual(queues, set(range(1, network.EDGE_QUEUES + 1)))
+
     def test_a_path_without_netem_steers_nothing(self):
         self.assertEqual({mask for link in self.born("lan").values() for mask in link.values()}, {"0"})
 
