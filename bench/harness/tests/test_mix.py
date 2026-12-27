@@ -2,7 +2,7 @@ import json
 import unittest
 from pathlib import Path
 
-from harness import docs, ladder, mix
+from harness import charts, docs, ladder, mix, report
 from harness.report import mix_markdown, summarize_mix
 from harness.tests.records import LADDER, climb, narrowed, rung
 
@@ -208,6 +208,26 @@ class Page(unittest.TestCase):
             self.assertIn(want, page)
         for word in ("page load", "Page load", "ladder", "climb", "request mix", "bench/client", "inet"):
             self.assertNotIn(word, page.partition("## Running it")[0])
+
+    def test_the_controls_have_a_table_of_their_own(self):
+        recs = []
+        for server, end in (("upstreamer", 11300), ("upstreamer-copy", 11300), ("upstreamer-slowed", 10300), ("nginx", 9510)):
+            for rep in range(3):
+                recs += climb(server, rep, 4, f"{server}{rep}") + narrowed(server, rep, f"{server}{rep}", [(end, True)])
+        cells = summarize_mix(recs)
+        page = docs.page({"mix": cells}, REPO)
+        self.assertIn("| HTTP/1.1 over TLS, same network | 11,300 | 11,300 (+0%) | 10,300 (-9%) |", page)
+        # Nowhere else: a control is neither a competitor nor a server to compare.
+        self.assertNotIn("upstreamer-", page)
+        self.assertEqual([b[0] for b in charts.capacity_bars(cells[0])], ["upstreamer", "nginx"])
+
+    def test_controls_run_only_when_named(self):
+        self.assertNotIn("upstreamer-copy", [s.name for s in mix.pick("all")])
+        names = [s.name for s in mix.pick("all,controls")]
+        self.assertEqual(names[-2:], ["upstreamer-copy", "upstreamer-slowed"])
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual([s.name for s in mix.pick("controls")], ["upstreamer", "upstreamer-copy", "upstreamer-slowed"])
+        self.assertNotIn("upstreamer-copy", report.not_applicable())
 
     def test_the_machine_section_names_the_run(self):
         session = {"started": "2026-12-16T10:00:00+00:00", "host": {"kernel": "7.3.8"}, "tools": {"nginx": "1.29.7", "wrk": "4.2.0"}}

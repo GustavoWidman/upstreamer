@@ -45,7 +45,7 @@ def split(value: str) -> list[str]:
 def pick_servers(names: str) -> list:
     reg = registry()
     if names == "all":
-        return [s for s in reg.values()]
+        return [s for s in reg.values() if not s.control]
     if names == "competitors":
         return [s for s in reg.values() if s.competitor]
     unknown = [n for n in split(names) if n not in reg]

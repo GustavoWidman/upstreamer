@@ -568,6 +568,16 @@ repetition, and gives medians over repetitions with their range:
   where the next higher rate failed only because the load client gave out;
 - peak memory and PSS at every rung each server sustained.
 
+### Controls
+
+`bench mix --servers controls` climbs with upstreamer, `upstreamer-copy` (the same
+binary and config) and `upstreamer-slowed` (the same, with another process taking 10%
+of each of the proxy's CPUs, `harness/burn.py`). They answer whether the numbers of
+page loads mean anything on a host: the copy must come out at upstreamer's
+number and the slowed one about a tenth below. `all` leaves the two out,
+`--servers all,controls` runs them in the same rotation as every server, and the
+benchmarks page then has a table of what they got.
+
 ## The full run
 
 `bench full` runs the whole benchmark: netcheck of each path, calibration of

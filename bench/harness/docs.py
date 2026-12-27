@@ -17,7 +17,7 @@ from . import topology as t
 from .network import PATHS
 from .scenarios import CACHE_OBJECTS, SCENARIOS
 from .servers import registry
-from .upstreamer import ON_DISK, OURS
+from .upstreamer import CONTROLS, COPY, ON_DISK, OURS, SLOWED, SLOWED_BY
 
 PROTOCOL_NAMES = {"h1": "HTTP/1.1 over TLS", "h2": "HTTP/2", "h3": "HTTP/3"}
 PATH_NAMES = {"lan": "same network", "inet": "40 ms away", "inet-tail": "80 ms away, 0.2% loss"}
@@ -291,7 +291,7 @@ def _climb_end(v: dict, ladder: list[float]) -> str:
 def cell_tables(cell: dict) -> list[str]:
     """A mix cell: what each server sustained, then each metric at every rate, with a dash where
     the server did not sustain it."""
-    ladder, servers = cell["rungs"], {s: v for s, v in cell["servers"].items() if s != "direct"}
+    ladder, servers = cell["rungs"], {s: v for s, v in cell["servers"].items() if s not in ("direct", *CONTROLS)}
     order = sorted(servers, key=lambda s: (-(servers[s]["capacity_rate"] or 0), not servers[s]["censored"], s))
     lines = [f"### {PROTOCOL_NAMES.get(cell['protocol'], cell['protocol'])}, {PATH_NAMES.get(cell['path'], cell['path'])} (`{cell['path']}`)", ""]
     lines += _table(
@@ -313,6 +313,30 @@ def cell_tables(cell: dict) -> list[str]:
         lines += [f"{title}, at each rate:", "",
                   *_table(["server", *(f"{report.rate_label(r)}/s" for r in ladder[: top + 1])], "l" + "r" * (top + 1), rows)]
     return lines
+
+
+def controls_section(cells: list[dict]) -> list[str]:
+    """What the page loads say of upstreamer against itself, where they ran its controls."""
+    rows = []
+    for c in cells:
+        found = [c["servers"].get(s) for s in (OWN, COPY, SLOWED)]
+        if not all(v and v["capacity_rate"] for v in found):
+            continue
+        own = found[0]
+        row = [f"{PROTOCOL_NAMES.get(c['protocol'], c['protocol'])}, {PATH_NAMES.get(c['path'], c['path'])}", _climb_end(own, c["rungs"])]
+        for v in found[1:]:
+            unknown = own["censored"] or v["censored"]
+            diff = "" if unknown else f" ({100 * (v['capacity_rate'] / own['capacity_rate'] - 1):+.0f}%)"
+            row.append(_climb_end(v, c["rungs"]) + diff)
+        rows.append(row)
+    if not rows:
+        return []
+    return ["### How well this tells servers apart", "",
+            "upstreamer ran two more times in the same rotation, under other names: once unchanged, and once with "
+            f"another process taking {SLOWED_BY:.0%} of each of its cores. The first should get upstreamer's number and the "
+            f"second about {SLOWED_BY:.0%} less. A difference between two servers that is no larger than the copy's says "
+            "nothing.", "",
+            *_table(["page loads", "upstreamer", "the same again", f"with {SLOWED_BY:.0%} less CPU"], "lrrr", rows)]
 
 
 def cells_section(summary: dict) -> list[str]:
@@ -339,7 +363,9 @@ def cells_section(summary: dict) -> list[str]:
              "Proxy CPU is the CPU time of the proxy's processes over the requests completed in the window. The "
              "kernel's packet work in softirq is charged to no process, so it is not in it.", ""]
     order = {"lan": 0, "inet": 1, "inet-tail": 2}
-    for c in sorted(cells, key=lambda c: (c["profile"], order.get(c["path"], 9), c["path"], c["protocol"])):
+    cells = sorted(cells, key=lambda c: (c["profile"], order.get(c["path"], 9), c["path"], c["protocol"]))
+    lines += controls_section(cells)
+    for c in cells:
         lines += cell_tables(c)
     return lines
 

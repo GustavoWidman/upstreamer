@@ -140,7 +140,7 @@ def build(a) -> dict:
         out = []
         for rep in range(a.reps):
             for sc in scs:
-                for s in servers + ([registry()["direct"]] if a.servers == "all" else []):
+                for s in servers + ([registry()["direct"]] if "all" in split(a.servers) else []):
                     if s.runs(sc) and (profile.name, path, sc.name, sc.version, s.name, rep) not in done:
                         out.append(f"{path} {sc.name} {s.name} rep{rep}")
         return out
@@ -220,7 +220,7 @@ def cmd_full(a, prepare_upstreamer, write_report) -> None:
         st = mix.settings(a, a.label, profile)
         mix.run_climbs(st, [c for c in b["climbs"] if c.rates[0] > 0], gate)
     # 4. to 6. micro-scenarios, cache scenarios, then idle-tls
-    servers = b["servers"] + ([registry()["direct"]] if a.servers == "all" else [])
+    servers = b["servers"] + ([registry()["direct"]] if "all" in split(a.servers) else [])
 
     def skip(prof, rep, sc, server) -> bool:
         return (prof.name, path.name, sc.name, sc.version, server.name, rep) in b["done"]
