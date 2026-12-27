@@ -892,7 +892,9 @@ fastest server's vCPUs see 7 to 9% steal on every attempt; in `wide`
 When a server has no clean run and its runs failed only on such a host
 ceiling, the report summarizes those runs and labels the row (with the steal
 level, or as a lower bound when the load generator saturated), instead of
-dropping the fastest server from the ranking.
+dropping the fastest server from the ranking. Next to clean runs, those that
+saturated the load generator count too, since the clean ones alone would be the
+server's slowest, and the median is a lower bound unless they are all above it.
 
 ## Instructions per request
 
