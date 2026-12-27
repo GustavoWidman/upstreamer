@@ -181,8 +181,7 @@ def started(st: Settings, c: Climb, run_dir: Path, wait_s: float):
             scope = runner.start_server(RunSpec(server, lookup("h2-tls"), profile, "open", None, c.rep, 0, 0), run_dir)
         else:
             sink_scope = client.start_sink(session, net, profile, run_dir)
-        host = net.server_host if server.launches else net.origin_host
-        client.wait_ready(c.protocol, scope or sink_scope, run_dir, net, host)
+        client.wait_ready(c.protocol, scope or sink_scope, run_dir, net)
         yield dict(session=session, net=net, profile=profile, server=server, scope=scope,
                    far=sink_scope or runner.origin.scope, origin=runner.origin, args=st.args, run_dir=run_dir,
                    targets=None, slo_p99_ms=c.slo_p99_ms, quiet=runner.quiet)

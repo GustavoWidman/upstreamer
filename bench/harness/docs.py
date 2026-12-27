@@ -475,7 +475,7 @@ def method_section(loads: bool) -> list[str]:
             "- **h2o in `h3`.** Its cores are idle about 95% of the time there: each of the 256 requests in flight "
             "takes about 25 ms. The page loads over HTTP/3 show what it does when many connections come and go.",
             "- **The client's ceiling.** The ladder stops at the highest rate the client sustains against its "
-            "own sink, measured through the proxy's namespace. Below it, a run in which the client sends late enough "
+            "own sink, which stands in the proxy's place. Below it, a run in which the client sends late enough "
             "to matter for the latency limit, or drops datagrams a server sent, is not held against the server: the "
             "capacity is then a lower bound.",
             ""]

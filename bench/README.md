@@ -464,10 +464,11 @@ folder, and every server replays that file.
 A rate a server fails to sustain is only the server's limit if the client can
 send it. `direct` measures the client alone: it replaces the proxy with
 `bench-client sink`, which answers `/bytes/<n>` over HTTP/1.1 and HTTP/2 on TLS
-and HTTP/3 on QUIC from the origin's namespace (the origin speaks cleartext
-HTTP/1.1 only), on the origin's CPUs and the proxy's, and on the bench host on
-the idle siblings of the proxy's too, 14 CPUs in all: the sink encrypts what a
-proxy would, and must not give out before the client. On the bench host, run:
+and HTTP/3 on QUIC (the origin speaks cleartext HTTP/1.1 only) in the proxy's
+namespace and on its address. It runs on the origin's CPUs and the proxy's, and
+on the bench host on the idle siblings of the proxy's too, 14 CPUs in all: the
+sink encrypts what a proxy would, and must not give out before the client. On
+the bench host, run:
 
     nix run .#bench -- client --servers direct --paths lan,inet,inet-tail \
       --protocols h1,h2,h3 --profile fleet --ladder 2000x8 --label ceiling

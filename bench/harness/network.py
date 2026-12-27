@@ -11,7 +11,8 @@ two veth links:
 The edge link carries the profile's MTU, delay and loss, as the path from users to the proxy
 does. The backend link carries the MTU and nothing more, like origins in containers behind a
 bridge on the proxy's host. The proxy namespace forwards between the two, so `direct` can send
-the load to the origin across the same edge link.
+the load to the origin across the same edge link. bench/client's own sink stands in the proxy's
+place instead, in its namespace and on its address.
 
 Delay and loss come from netem on both ends of the edge link, half the round trip each way.
 netem draws loss once per packet it is handed, and a TCP or UDP GSO packet stands for up to 64
