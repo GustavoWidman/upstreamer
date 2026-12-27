@@ -413,12 +413,14 @@
 
               path = mkOption {
                 type = types.strMatching "/.*";
-                default = "/var/log/upstreamer/access-${lib.replaceStrings [ "/" " " ] [ "_" "_" ] name}.log";
+                default = "/var/log/upstreamer/access-${lib.replaceStrings [ "/" " " "*" ] [ "_" "_" "_" ] name}.log";
                 defaultText = lib.literalExpression ''"/var/log/upstreamer/access-''${name}.log"'';
                 description = ''
-                  The log file. Hosts that name the same file share it. The default directory is
-                  the service's `LogsDirectory`; a file elsewhere needs a directory that exists
-                  and that the service's dynamic user may write to.
+                  The log file. Hosts that name the same file share it. The default has `_` for
+                  each `*`, `/` and space of the host's name. Keep `*` out of a path set here
+                  too: logrotate reads it as a pattern. The default directory is the service's
+                  `LogsDirectory`; a file elsewhere needs a directory that exists and that the
+                  service's dynamic user may write to.
                 '';
               };
             };
