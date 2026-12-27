@@ -641,7 +641,8 @@ impl Core {
             })
             .collect();
         // An accept loop is suspended where it holds no connection: waiting for its socket to
-        // be readable, or sleeping after an accept that failed. Ending it there drops none.
+        // be readable or for its turn, or sleeping after an accept that failed. Ending it there
+        // drops none.
         for task in accepting {
             task.abort();
             let _ = task.await;
@@ -1267,6 +1268,17 @@ async fn sweep(core: Rc<Core>) {
     }
 }
 
+/// Lets every other ready task run before an accept loop takes its next connection.
+///
+/// A core that has more to do than time for it finishes what it took before it takes more: the
+/// longer a pass over its ready tasks lasts, the fewer connections it takes a second. The rest
+/// wait in the socket's queue, where one costs a few hundred bytes. Taken at once, each would
+/// hold buffers and an origin connection for as long as it waits for its turn, and the core
+/// would do less for all of them, its caches full of connections that wait.
+async fn next_turn() {
+    tokio::task::yield_now().await;
+}
+
 /// Accept loop of one TCP listener: per connection, spawn_local(TLS accept -> h1|h2 driver) or
 /// the h1 driver directly on cleartext listeners.
 async fn accept_loop(core: Rc<Core>, listener: Listener) {
@@ -1303,6 +1315,7 @@ async fn accept_loop(core: Rc<Core>, listener: Listener) {
             Scheme::Http => tokio::task::spawn_local(cleartext(conn, sock)),
             Scheme::Https => tokio::task::spawn_local(tls(conn, sock)),
         };
+        next_turn().await;
     }
 }
 
@@ -2063,6 +2076,42 @@ mod tests {
             "{why}: {waited}"
         );
         conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    }
+
+    #[test]
+    fn a_core_answers_what_it_took_before_it_takes_more() {
+        const QUEUED: usize = 64;
+        let addr = free_addr();
+        let generation = generation(1, &[addr]);
+        let key = generation.plan.listeners[0].key;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let most = tokio::task::LocalSet::new().block_on(&runtime, async {
+            let core = core(&generation);
+            let fd = crate::net::listen::bind(addr, key.kind).unwrap();
+            let clients: Vec<_> = (0..QUEUED)
+                .map(|_| {
+                    let mut conn = connect(addr);
+                    let request = b"GET / HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n";
+                    std::io::Write::write_all(&mut conn, request).unwrap();
+                    conn.set_nonblocking(true).unwrap();
+                    conn
+                })
+                .collect();
+            let listener = Listener::new(key, fd).unwrap();
+            tokio::task::spawn_local(accept_loop(core.clone(), listener));
+            let mut most = 0;
+            for conn in clients {
+                while conn.peek(&mut [0]).is_err() {
+                    most = most.max(core.conns.get());
+                    tokio::task::yield_now().await;
+                }
+            }
+            most
+        });
+        assert!(most < QUEUED / 4, "{most} open at once");
     }
 
     #[test]
