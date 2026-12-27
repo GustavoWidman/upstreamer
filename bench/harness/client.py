@@ -4,8 +4,8 @@ For each path it builds the network and starts the origin; for each server it st
 server once (its TLS listener serves HTTP/1.1, HTTP/2 and HTTP/3); for each protocol and each
 offered rate it draws a trace (`bench-client trace`) and replays it from the client's
 namespace on the load generator's CPUs (`bench-client replay`). `direct` replaces the proxy
-with `bench-client sink` in the origin's namespace on the origin's CPUs: the client's own
-ceiling, since the origin speaks cleartext HTTP/1.1 only.
+with `bench-client sink`, in its namespace and on its address: the client's own ceiling, since
+the origin speaks cleartext HTTP/1.1 only.
 
 The client prints a line when its measured window opens and one when it closes; the harness
 reads the proxy's cgroup CPU time, every role's CPU breakdown and the path's counters at those
@@ -305,21 +305,21 @@ def replay(net, cpus: tuple[int, ...], trace: Path, host: str, port: int, warmup
 
 
 def start_sink(session: Session, net, profile: t.Profile, run_dir: Path) -> Scope:
-    net.ports_free("origin", net.origin_host, (t.TLS_PORT,))
+    net.ports_free("proxy", net.server_host, (t.TLS_PORT,))
     a = session.assets
-    argv = [exe(), "sink", "--listen", f"{net.origin_host}:{t.TLS_PORT}", "--cert", str(a.cert), "--key", str(a.key),
+    argv = [exe(), "sink", "--listen", f"{net.server_host}:{t.TLS_PORT}", "--cert", str(a.cert), "--key", str(a.key),
             "--cpus", t.cpulist(profile.sink_cpus)]
-    return Scope("sink", net.argv("origin", argv), profile.sink_cpus, run_dir / "sink.log")
+    return Scope("sink", net.argv("proxy", argv), profile.sink_cpus, run_dir / "sink.log")
 
 
-def wait_ready(protocol: str, scope: Scope | None, run_dir: Path, net, host: str) -> None:
+def wait_ready(protocol: str, scope: Scope | None, run_dir: Path, net) -> None:
     sc = lookup(PROTOCOLS[protocol][1])
     deadline = time.monotonic() + READY_TIMEOUT
     reason = "not probed"
     while time.monotonic() < deadline:
         if scope and not scope.alive():
             raise RuntimeError(f"the server exited during startup: {scope.log}")
-        reason = probe(sc, t.TLS_PORT, run_dir, net, host)
+        reason = probe(sc, t.TLS_PORT, run_dir, net, net.server_host)
         if reason is None:
             if scope:
                 scope.check_pinned()
@@ -415,10 +415,9 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
     targets = ctx.get("targets")
     target_offset = targets.stat().st_size if targets and targets.exists() else 0
     o_before = origin.stats()
-    host = net.origin_host if not server.launches else net.server_host
     out = run_dir / f"result-{tag}.json"
     try:
-        rc, cpu_total = replay(net, profile.loadgen, trace, host, t.TLS_PORT, a.warmup, drain,
+        rc, cpu_total = replay(net, profile.loadgen, trace, net.server_host, t.TLS_PORT, a.warmup, drain,
                                lag_limit_us(path, a.lag_limit_us), a.stall_us, out, run_dir / f"client-{tag}.log",
                                mark)
     finally:
@@ -575,17 +574,15 @@ def main(a, prepare_upstreamer) -> None:
                     try:
                         if server.launches:
                             scope = runner.start_server(RunSpec(server, lookup("h2-tls"), profile, "open", None, 0, 0, 0), run_dir)
-                            host = net.server_host
                         else:
                             sink_scope = start_sink(session, net, profile, run_dir)
-                            host = net.origin_host
                         far = sink_scope or runner.origin.scope
                         for protocol in [p for p in a.protocols.split(",") if p]:
                             cap = PROTOCOLS[protocol][0]
                             if server.launches and not server.proxies(cap):
                                 print(f"{path.name} {server.name} {protocol}: n/a ({server.not_applicable_reason(lookup(PROTOCOLS[protocol][1]))})", flush=True)
                                 continue
-                            wait_ready(protocol, scope or sink_scope, run_dir, net, host)
+                            wait_ready(protocol, scope or sink_scope, run_dir, net)
                             ctx = dict(session=session, net=net, profile=profile, server=server, scope=scope, far=far,
                                        origin=runner.origin, args=a, run_dir=run_dir, targets=targets)
                             for rep in range(a.reps):
