@@ -496,6 +496,12 @@ pub(crate) fn put_ciphertext(buf: BytesMut) {
     let _ = CIPHERTEXT.try_with(|pool| pool.put(buf));
 }
 
+/// The free buffers of this core's ciphertext pool.
+#[cfg(test)]
+pub(crate) fn spare_ciphertext() -> usize {
+    CIPHERTEXT.with(BufPool::spare_large)
+}
+
 /// A ciphertext buffer of 64 KiB initialised bytes, for sealing records out of place: aws-lc
 /// encrypts into a `&mut [u8]`. It stays initialised in the pool while lent this way, so a
 /// write does not zero it first. Give it back with [`put_sealing`].
