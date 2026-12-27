@@ -33,7 +33,7 @@ use provider::cipher_suite::{
     TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384, TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
     TLS13_AES_128_GCM_SHA256, TLS13_AES_256_GCM_SHA384, TLS13_CHACHA20_POLY1305_SHA256,
 };
-use provider::kx_group::{SECP256R1, X25519};
+use provider::kx_group::{SECP256R1, SECP384R1, X25519};
 
 const TLS12: &[&SupportedProtocolVersion] = &[&rustls::version::TLS12];
 const TLS13: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
@@ -803,9 +803,10 @@ fn suites_without_aead_or_forward_secrecy_are_refused() {
 
 /// RFC 9113 §9.2.2: HTTP/2 over TLS 1.2 is served with
 /// TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 on P-256. RFC 8446 §9.1: key exchange on secp256r1
-/// (MUST) and X25519 (SHOULD). RFC 9325 §4.2.1: both curves.
+/// (MUST) and X25519 (SHOULD). RFC 9325 §4.2.1: both curves. P-384 as well, for
+/// clients that require it.
 #[test]
-fn ecdhe_rsa_aes_128_gcm_on_p256_serves_http2_and_both_curves_negotiate() {
+fn ecdhe_rsa_aes_128_gcm_on_p256_serves_http2_and_every_curve_negotiates() {
     let server = Server::start();
     let offer = Offer {
         versions: TLS12,
@@ -840,7 +841,7 @@ fn ecdhe_rsa_aes_128_gcm_on_p256_serves_http2_and_both_curves_negotiate() {
         }
     }
     for versions in [TLS12, TLS13] {
-        for group in [SECP256R1, X25519] {
+        for group in [SECP256R1, X25519, SECP384R1] {
             let offer = Offer {
                 versions,
                 groups: vec![group],
