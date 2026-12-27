@@ -137,18 +137,23 @@ impl Shard {
     }
 }
 
-pub fn quic_config() -> quiche::Config {
+/// `window` is what a session's socket can hold (`sys::udp_window`).
+pub fn quic_config(window: u64) -> quiche::Config {
     let mut c = quiche::Config::new(quiche::PROTOCOL_VERSION).expect("QUIC config");
     c.verify_peer(false);
     c.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
         .expect("ALPN");
-    // Chrome's transport parameters: 15 MiB of connection and 6 MiB of stream flow control,
-    // 100 bidirectional streams, 30 s idle timeout. No early data.
+    // Chrome's transport parameters: 100 bidirectional streams, 30 s idle timeout. No early
+    // data. Its flow control windows, 15 MiB for the connection and 6 MiB for a stream, only
+    // where the socket can hold as much, and never grown past that.
+    let (all, stream) = (window.min(15_728_640), window.min(6_291_456));
     c.set_max_idle_timeout(30_000);
-    c.set_initial_max_data(15_728_640);
-    c.set_initial_max_stream_data_bidi_local(6_291_456);
-    c.set_initial_max_stream_data_bidi_remote(6_291_456);
-    c.set_initial_max_stream_data_uni(6_291_456);
+    c.set_initial_max_data(all);
+    c.set_initial_max_stream_data_bidi_local(stream);
+    c.set_initial_max_stream_data_bidi_remote(stream);
+    c.set_initial_max_stream_data_uni(stream);
+    c.set_max_connection_window(all);
+    c.set_max_stream_window(stream);
     c.set_initial_max_streams_bidi(100);
     c.set_initial_max_streams_uni(103);
     c.set_disable_active_migration(true);
@@ -391,7 +396,10 @@ pub fn run(trace: Trace, cfg: Config, trace_path: &str) -> Value {
                         stats: RefCell::new(Stats::default()),
                         window,
                         tls: (protocol != Protocol::H3).then(|| tls_connector(protocol)),
-                        quic: (protocol == Protocol::H3).then(|| RefCell::new(quic_config())),
+                        quic: (protocol == Protocol::H3).then(|| {
+                            let held = sys::udp_window(cfg.target).expect("a UDP socket");
+                            RefCell::new(quic_config(held))
+                        }),
                         h3: (protocol == Protocol::H3)
                             .then(|| quiche::h3::Config::new().expect("h3 config")),
                         ids: Cell::new((i as u64) << 48),
