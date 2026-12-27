@@ -2,15 +2,17 @@
 
 A mix cell is one protocol (h1: HTTP/1.1 over TLS, h2, h3) over one path. Each server starts
 once per (cell, repetition) and climbs the cell's ladder without restarting: each rung offers a
-browser-shaped trace (client.py) for 2 s of settling and 8 s of measurement, and the climb stops
+browser-shaped trace (client.py) for 3 s of settling and 8 s of measurement, and the climb stops
 after the first rung the server does not sustain. The rungs are a third or a half apart, so the
 climb is then narrowed down: the server is tried halfway between the last rate it sustained and
 the first it did not, again and again, until the two are about 5% apart. An overloaded server
-keeps connections and memory, so each of those runs has a server started for it. Calibration is
-the same climb with `direct`, bench/client against its own sink, on the rate grid and not narrowed
-down, and writes the ladder (ladder.py). On a path with delay or loss the cell's latency limit
-comes with the ladder: twice the client's request p99 against its sink at calibration's first
-rung, the path's own (client.py); a climb without one takes its first rung's.
+keeps connections and memory, so each of those runs has a server started for it, which first
+serves 3 s of the last sustained rate, since the climb's rungs have a server that is warm.
+Calibration is the same climb with `direct`, bench/client against its own sink, on the rate grid
+and not narrowed down, and writes the ladder (ladder.py). On a path with delay or loss the
+cell's latency limit comes with the ladder: twice the client's request p99 against its sink at
+calibration's first rung, the path's own (client.py); a climb without one takes its first
+rung's.
 
 Repetitions are interleaved: the repetition loop runs outside the path, protocol and server
 loops, and the server order rotates by one each repetition. Every start has a network of its
@@ -239,10 +241,12 @@ def run_climb(st: Settings, c: Climb, attempt: int, sink, wait_s: float) -> list
                     break
         while c.narrowing_runs and not client.disturbed(records[-1]) and (rate := next_rate(records)):
             narrowing += 1
+            held = max(r["rate_target"] for r in records if r.get("sustained"))
             # The rung below it, whose rate the run's is the nearest above.
             i = max(k for k, r in enumerate(c.rates) if r <= rate)
             with started(st, c, run_dir / f"narrowing-{narrowing}", wait_s) as ctx:
                 ctx["slo_p99_ms"] = limit
+                client.warm(ctx, c.protocol, held, c.rep)
                 run(ctx, i)
     except Exception as e:  # a server that will not start is one failed climb, not a stopped session
         write({**base, "schema": 1, "session": session.id, "label": session.label, "started": now(), "server": c.server,
@@ -422,7 +426,7 @@ def common_args(sp, label: str, reps: int) -> None:
     sp.add_argument("--label", default=label)
     sp.add_argument("--ladders", type=Path, help="ladder file (default bench/ladders.json in --repo)")
     sp.add_argument("--duration", type=float, default=8, help="seconds measured per rung")
-    sp.add_argument("--warmup", type=float, default=2, help="seconds of settling per rung")
+    sp.add_argument("--warmup", type=float, default=client.WARMUP_S, help="seconds of settling per rung; the load rises over the first of them")
     sp.add_argument("--drain", type=float, default=10, help="seconds the client waits for sessions still open")
     sp.add_argument("--lag-limit-us", type=int, default=1000, help="send lag p99 above which a run is noted as loadgen_lagged; on a path with delay at least a twentieth of its round trip")
     sp.add_argument("--seed", type=int, default=1, help="trace seed; repetition r uses seed + r")

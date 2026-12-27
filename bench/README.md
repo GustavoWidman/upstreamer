@@ -253,7 +253,7 @@ link (10.71.0.3 to 10.71.0.252), on `loopback` every connection comes from
 
 ### The trace
 
-`bench-client trace --protocol h1|h2|h3 --rate R --duration S --seed N
+`bench-client trace --protocol h1|h2|h3 --rate R --duration S --ramp S --seed N
 [--inputs F] --out T` draws every session up front, from a seed, so a run can be
 inspected, repeated and replayed against each server unchanged. Its inputs
 (`bench-client inputs` prints the defaults, `bench/client/inputs.json`, whose
@@ -304,11 +304,12 @@ its figures publish it:
   are under 6,000 bytes.
 
 The trace is JSON Lines. The first line is a header: `format`
-(`bench-client-trace/1`), `protocol`, `seed`, `rate`, `duration_s`,
+(`bench-client-trace/1`), `protocol`, `seed`, `rate`, `duration_s`, `ramp_s`
+(the seconds over which arrivals rise evenly from none to the rate),
 `path_template`, the `inputs` it was drawn from and a `summary` (sessions,
 requests, returning and slow sessions, users, response bytes, the histogram of
-requests per connection with its mean against the expected one, and requests
-per type). Every other line is one session in start order:
+requests per connection with its mean against the expected one, and requests per
+type). Every other line is one session in start order:
 
     {"t_us":1834512,"user":417,"returning":true,"src":38,"cookie":161,"read_bps":null,
      "requests":[{"type":"html","bytes":30441,"id":5120},{"type":"js","bytes":22110,"id":5121}]}
@@ -532,14 +533,29 @@ with delay or loss. A server that sustains the top rung has a capacity of at lea
 that rate, and the report says so ("≥").
 
 `bench mix` starts each server once per cell and repetition and climbs without
-restarting it: 2 s to settle and 8 s measured per rung, stopping after the
+restarting it: 3 s to settle and 8 s measured per rung, stopping after the
 first rung not sustained. The rungs are too far apart to tell two close servers
 from each other, so the climb is then narrowed down: the server runs at the
 geometric middle between the last rate it sustained and the first it did not, and
 again in the half that is left, until the two are at most 5.5% apart
 (`ladder.RESOLUTION`), which takes three runs from any rung. A server that was
 overloaded keeps the connections and the memory of it, so each of these runs has a
-server started for it.
+server started for it. That server first serves 3 s of the last sustained rate,
+unmeasured (`client.warm`): the climb's rungs have a server whose pool of origin
+connections, memory and table of descriptors have grown, and a cold one gives
+way at rates that a warm one holds.
+
+A server near its limit has two states. With few connections open, an HTTP/1.1
+request on `lan` costs upstreamer 33 µs of CPU; with thousands waiting, 42 to 52
+µs, so that it does not work off the backlog at a rate it otherwise holds. A
+pause of some milliseconds then decides a run. So nothing in the benchmark gives
+such a push: the load of a run rises evenly from none to its rate over the first
+second (`--ramp` of the trace), and the client, its sink and the origin allocate
+a table of 65,536 descriptors before they start their threads. Linux doubles a
+full table, and in a process with several threads each doubling holds up every
+thread that opens a socket, for 4 to 15 ms on an idle machine and up to 100 ms
+on a busy one. Servers with several threads have these pauses too, on their
+first way up the ladder.
 
 A run is sustained when at least 95% of the window's completions were made, at most
 one request in 10,000 failed, the request p99 stayed within the limit, and the

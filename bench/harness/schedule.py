@@ -13,10 +13,12 @@ from dataclasses import dataclass
 # Worst-case seconds per run, by kind; `plan` sums the expected ones.
 SERVER_START_S = 4.0
 QUIET_GATE_S = 2.0
-# One rung: a trace drawn, 2 s settle, 8 s measured, and the drain of the sessions still open
+# One rung: a trace drawn, 3 s settle, 8 s measured, and the drain of the sessions still open
 # when the trace ends, which the client waits for up to its --drain (10 s). On a delayed path an
 # HTTP/1.1 session of many requests outlasts the window by seconds.
-RUNG_S = 10.0
+RUNG_S = 11.0
+# The load that warms up a server started for a narrowing run (client.WARM_S).
+WARM_S = 3.0
 RUNG_OVERHEAD_S = 2.0
 RUNG_DRAIN_EXPECTED_S = 2.0
 RUNG_DRAIN_WORST_S = 10.0
@@ -37,14 +39,19 @@ def path_drain_s(path) -> float:
 
 
 def rung_s(worst: bool, path=None) -> float:
-    extra = path_drain_s(path) * (1 if worst else 0.5)
-    return RUNG_S + RUNG_OVERHEAD_S + (RUNG_DRAIN_WORST_S if worst else RUNG_DRAIN_EXPECTED_S) + extra
+    return RUNG_S + RUNG_OVERHEAD_S + drain_s(worst, path)
+
+
+def drain_s(worst: bool, path=None) -> float:
+    return (RUNG_DRAIN_WORST_S if worst else RUNG_DRAIN_EXPECTED_S) + path_drain_s(path) * (1 if worst else 0.5)
 
 
 def climb_s(rungs: float, worst: bool = True, path=None, narrowing: int = 0) -> float:
-    """A climb of `rungs` on one server, then `narrowing` runs, each on a server of its own."""
+    """A climb of `rungs` on one server, then `narrowing` runs, each on a server of its own that
+    is warmed up."""
     start = QUIET_GATE_S + SERVER_START_S
-    return start + rungs * rung_s(worst, path) + narrowing * (start + rung_s(worst, path))
+    warm = WARM_S + RUNG_OVERHEAD_S + drain_s(worst, path)
+    return start + rungs * rung_s(worst, path) + narrowing * (start + warm + rung_s(worst, path))
 
 
 def micro_s(warmup_s: float, duration_s: float, cached: bool = False) -> float:
