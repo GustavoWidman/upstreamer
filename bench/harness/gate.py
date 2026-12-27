@@ -57,7 +57,7 @@ def one(runner: Runner, server, sc, profile, label: str, binary: str, rep: int, 
     cpus = profile.loadgen_for(sc.client_heavy)
     try:
         runner.wait_ready(spec, scope, run_dir)
-        warm = loadgen_plan(sc, cpus, a.warmup, run_dir, "warmup")
+        warm = loadgen_plan(sc, cpus, a.warmup, run_dir, "warmup", measured=False)
         run_pinned(warm.argv, cpus, warm.output, cwd=run_dir)
         pids = ",".join(map(str, scope.pids()))
         stat = [perf, "stat", "-x", ",", "-o", str(counts_file), "-e", EVENTS, "-p", pids, "--"]

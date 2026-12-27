@@ -174,7 +174,7 @@ SCENARIOS = {
         ),
         Scenario(
             "h2-tls",
-            2,
+            3,
             "HTTP/2 over TLS 1.3, 32 connections x 8 streams, 1 KiB response",
             Endpoint.TLS,
             Protocol.H2,
@@ -185,7 +185,7 @@ SCENARIOS = {
         ),
         Scenario(
             "h3",
-            2,
+            3,
             "HTTP/3 over QUIC, 32 connections x 8 streams, 1 KiB response",
             Endpoint.TLS,
             Protocol.H3,
@@ -211,7 +211,7 @@ SCENARIOS = {
         ),
         Scenario(
             "static-h2",
-            2,
+            3,
             "1 KiB static file over TLS 1.3 + HTTP/2, 32 connections x 8 streams",
             Endpoint.STATIC,
             Protocol.H2,
@@ -232,7 +232,7 @@ SCENARIOS = {
         ),
         Scenario(
             "large-response-h3",
-            2,
+            3,
             "HTTP/3 over QUIC, 32 connections, 1 MiB response",
             Endpoint.TLS,
             Protocol.H3,
@@ -324,7 +324,7 @@ FEATURE_SCENARIOS = (
     ),
     Scenario(
         "h2-tls-all",
-        2,
+        3,
         "h2-tls, round robin over two health-checked origin addresses, per-client rate limit on the "
         "address a trusted peer forwards in X-Forwarded-For (one value), metrics scraped",
         Endpoint.TLS,
@@ -360,8 +360,8 @@ def _cached(
 CACHE_SCENARIOS = (
     _cached("cache-h1", "h1, one 1 KiB response from the cache", Endpoint.H1, Protocol.H1, SMALL, 256),
     _cached("cache-h1-tls", "h1-tls, one 1 KiB response from the cache", Endpoint.TLS, Protocol.H1, SMALL, 256),
-    _cached("cache-h2-tls", "h2-tls, one 1 KiB response from the cache", Endpoint.TLS, Protocol.H2, SMALL, 32, 8, version=2),
-    _cached("cache-h3", "h3, one 1 KiB response from the cache", Endpoint.TLS, Protocol.H3, SMALL, 32, 8, version=2),
+    _cached("cache-h2-tls", "h2-tls, one 1 KiB response from the cache", Endpoint.TLS, Protocol.H2, SMALL, 32, 8, version=3),
+    _cached("cache-h3", "h3, one 1 KiB response from the cache", Endpoint.TLS, Protocol.H3, SMALL, 32, 8, version=3),
     _cached(
         "cache-64k", "HTTP/1.1 over TLS 1.3, keep-alive, 32 connections, one 64 KiB response from the cache",
         Endpoint.TLS, Protocol.H1, MEDIUM, 32,

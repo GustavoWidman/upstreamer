@@ -2,12 +2,14 @@
 that tool's output into one LoadResult shape.
 
 HTTP/1.1 runs on wrk (closed loop) and wrk2 (open loop, latency corrected for
-coordinated omission); HTTP/2 and HTTP/3 run on h2load, which has no
-percentile output, so its per-request log feeds the percentiles. A scenario
-may name another tool: oha for full-handshake load, where its rustls client
-is far cheaper than wrk's OpenSSL client.
+coordinated omission); HTTP/2 and HTTP/3 run on h2load, whose percentiles
+come from the request times it samples. Its --log-file is not for load: every
+thread writes a line per request to one file, and the lock on that file caps
+the whole client. A scenario may name another tool: oha for full-handshake
+load, where its rustls client is far cheaper than wrk's OpenSSL client.
 """
 
+import json
 import math
 import re
 from dataclasses import asdict, dataclass, field
@@ -119,13 +121,14 @@ class LoadResult:
 
 @dataclass(frozen=True)
 class Plan:
-    """One load generator invocation: what to run and how to read its output. `command` is
-    `argv` moved into the client's network namespace, the one to execute."""
+    """One load generator invocation: what to run and how to read its output. `result` is the
+    file h2load writes its numbers to once the load is over. `command` is `argv` moved into the
+    client's network namespace, the one to execute."""
 
     tool: str
     argv: list[str]
     output: Path
-    log: Path | None
+    result: Path | None
     command: list[str]
 
     def parse(self) -> LoadResult:
@@ -246,11 +249,13 @@ def plan(
     port_override: int | None = None,
     net: Network | None = None,
     host: str | None = None,
+    measured: bool = True,
 ) -> Plan:
     """Build the load generator command for one window of `duration_s`, run from the
     client's side of `net` (loopback by default) against `host` (default the proxy's address).
 
-    `rate` (requests per second, total) switches to open loop.
+    `rate` (requests per second, total) switches to open loop. Without `measured` h2load
+    writes no result file: a warm-up's is never read.
     """
     net = net or Network()
     host = host or net.server_host
@@ -258,8 +263,8 @@ def plan(
     output = workdir / f"{tag}.out"
     target_port = port(scenario, port_override)
 
-    def made(name: str, argv: list[str], log: Path | None = None) -> Plan:
-        return Plan(name, argv, output, log, net.argv("client", argv))
+    def made(name: str, argv: list[str], result: Path | None = None) -> Plan:
+        return Plan(name, argv, output, result, net.argv("client", argv))
 
     if scenario.idle:
         argv = [
@@ -309,7 +314,7 @@ def plan(
 
     if scenario.request_bytes or scenario.close_per_request:
         raise ValueError(f"h2load adapter does not implement scenario {scenario.name}")
-    log = workdir / f"{tag}.reqlog"
+    result = workdir / f"{tag}.h2load.json" if measured else None
     argv = [
         tool("h2load").exe("h2load"),
         "-t",
@@ -320,12 +325,12 @@ def plan(
         str(scenario.streams),
         "-D",
         str(duration_s),
-        f"--log-file={log}",
+        *([f"--output-file={result}"] if result else []),
         *h2load_flags(scenario),
     ]
     if rate:
         argv.append(f"--rps={rate / scenario.connections:.3f}")
-    return made("h2load", [*argv, *h2load_target(scenario, host, port_override)], log)
+    return made("h2load", [*argv, *h2load_target(scenario, host, port_override)], result)
 
 
 def fill_plans(scenario: Scenario, workdir: Path, host: str, first: int = 0) -> list[tuple[list[str], int]]:
@@ -404,85 +409,59 @@ def _num(pattern: str, text: str, default: float | None = None) -> float:
     return float(m.group(1))
 
 
-def _percentile(sorted_values: list[int], q: float) -> float:
+def _percentile(sorted_values: list[float], q: float) -> float:
     if not sorted_values:
         return float("nan")
     i = max(0, math.ceil(q * len(sorted_values)) - 1)
-    return float(sorted_values[i])
+    return sorted_values[i]
 
 
-def _log_latency(log: Path) -> tuple[Latency, int]:
-    durations: list[int] = []
-    non_2xx = 0
-    with log.open("rb") as f:
-        for line in f:
-            parts = line.split(b"\t")
-            if len(parts) < 3:
-                continue
-            status = int(parts[1])
-            if not 200 <= status < 300:
-                non_2xx += 1
-            durations.append(int(parts[2]))
-    durations.sort()
-    if not durations:
-        return Latency(), non_2xx
-    return (
-        Latency(
-            p50_ms=_percentile(durations, 0.50) / 1e3,
-            p99_ms=_percentile(durations, 0.99) / 1e3,
-            p999_ms=_percentile(durations, 0.999) / 1e3,
-            max_ms=durations[-1] / 1e3,
-            mean_ms=sum(durations) / len(durations) / 1e3,
-        ),
-        non_2xx,
+def _sampled_latency(request: dict) -> Latency:
+    """Percentiles of the request times h2load kept: all of them, or an even sample of a million
+    from a longer run, so `max_ms` is the largest of the sample."""
+    times = sorted(request["samples"])
+    if not times:
+        return Latency()
+    return Latency(
+        p50_ms=_percentile(times, 0.50) * 1e3,
+        p99_ms=_percentile(times, 0.99) * 1e3,
+        p999_ms=_percentile(times, 0.999) * 1e3,
+        max_ms=times[-1] * 1e3,
+        mean_ms=sum(times) / len(times) * 1e3,
     )
 
 
 def _parse_h2load(p: Plan, text: str) -> LoadResult:
-    total = int(_num(r"requests: (\d+) total", text))
-    done = int(_num(r"(\d+) done", text))
-    errored = int(_num(r"(\d+) errored", text))
-    timeout = int(_num(r"(\d+) timeout", text))
-    s3 = int(_num(r"(\d+) 3xx", text))
-    s4 = int(_num(r"(\d+) 4xx", text))
-    s5 = int(_num(r"(\d+) 5xx", text))
-    s2 = int(_num(r"status codes: (\d+) 2xx", text))
-    duration = _num(r"finished in ([\d.]+)s", text)
-    traffic = int(_num(r"traffic: .*?\((\d+)\) total", text))
-    data = int(_num(r"\((\d+)\) data", text))
-    latency, log_non_2xx = (Latency(), 0)
-    notes = []
-    if p.log and p.log.exists():
-        latency, log_non_2xx = _log_latency(p.log)
-        p.log.unlink()
-        if "--rps" in " ".join(p.argv):
-            notes.append("h2load does not correct latency for coordinated omission")
-    connect_failed = 0
-    m = re.search(r"(\d+) connections? failed", text)
-    if m:
-        connect_failed = int(m.group(1))
+    if not p.result or not p.result.exists():
+        raise RuntimeError(f"h2load wrote no result:\n{text[-2000:]}")
+    measured = json.loads(p.result.read_text())["measurements"]
+    p.result.unlink()
+    requests, status, performance = measured["requests"], measured["status_codes"], measured["performance"]
+    # h2load leaves a connection it could not open out of its errors; it has no connect time.
+    connections = int(p.argv[p.argv.index("-c") + 1])
+    notes = [f"h2load done={requests['done']} of total={requests['total']}"]
+    if any(arg.startswith("--rps") for arg in p.argv):
+        notes.insert(0, "h2load does not correct latency for coordinated omission")
     return LoadResult(
         tool="h2load",
         version=tool("h2load").version,
         argv=p.argv,
-        requests=s2,
-        duration_s=duration,
-        bytes=traffic,
-        body_bytes=data,
-        latency=latency,
+        requests=status["2xx"],
+        duration_s=measured["duration"],
+        bytes=measured["traffic"]["total"],
+        body_bytes=measured["traffic"]["data"],
+        latency=_sampled_latency(performance["request"]),
         errors=Errors(
-            connect=connect_failed,
-            timeout=timeout,
-            non_2xx=max(s3 + s4 + s5, log_non_2xx),
-            stream=errored,
+            connect=max(0, connections - len(performance["connect"]["samples"])),
+            timeout=requests["timeout"],
+            non_2xx=status["3xx"] + status["4xx"] + status["5xx"],
+            stream=requests["errored"],
         ),
-        notes=notes + [f"h2load done={done} of total={total}"],
+        notes=notes,
     )
 
 
 def _parse_idle(p: Plan, text: str) -> LoadResult:
-    import json
-
     m = re.search(r"BENCH_IDLE_RESULT (.*)", text)
     if not m:
         raise RuntimeError(f"idle client printed no result:\n{text[-2000:]}")
@@ -508,8 +487,6 @@ def _parse_idle(p: Plan, text: str) -> LoadResult:
 
 
 def _parse_oha(p: Plan, text: str) -> LoadResult:
-    import json
-
     start, end = text.find("{"), text.rfind("}")
     if start < 0:
         raise RuntimeError(f"oha printed no JSON:\n{text[-2000:]}")

@@ -310,7 +310,7 @@ def cmd_profile(a: argparse.Namespace) -> None:
         spec = RunSpec(server, sc, profile, "closed", None, 0, a.warmup, a.duration)
         scope = runner.start_server(spec, out)
         runner.wait_ready(spec, scope, out)
-        warm = loadgen_plan(sc, profile.loadgen_for(sc.client_heavy), a.warmup, out, "warmup", None, server.port_override, **where)
+        warm = loadgen_plan(sc, profile.loadgen_for(sc.client_heavy), a.warmup, out, "warmup", None, server.port_override, measured=False, **where)
         run_pinned(warm.command, profile.loadgen_for(sc.client_heavy), warm.output, cwd=out)
         main = loadgen_plan(sc, profile.loadgen_for(sc.client_heavy), a.duration + 2, out, "load", None, server.port_override, **where)
         pids = scope.pids()
