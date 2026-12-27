@@ -1,6 +1,6 @@
 [package]
 name = "bench-client"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -8,7 +8,7 @@ publish = false
 [workspace]
 
 [dependencies]
-base64 = "0.22"
+base64 = "0.23"
 boring = "5"
 bytes = "1"
 h2 = "0.4"

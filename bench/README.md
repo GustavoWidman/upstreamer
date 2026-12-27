@@ -825,11 +825,13 @@ Before a run whose numbers are published:
    'builtins.mapAttrs (_: tool: tool.version or "")'` with each project's release
    page. Override what is behind in `nix/bench.nix`, and drop the overrides nixpkgs
    has caught up with.
-3. Read each project's changes between the two versions for settings that were
+3. Run `cargo update` in `bench/client` and `bench/origin`, which keep lockfiles
+   of their own, and raise the client's version if that changed its libraries.
+4. Read each project's changes between the two versions for settings that were
    renamed or changed their default, and for protocols it has gained. Update its
    file in `harness/competitors/` and raise the version of the scenarios this moves.
-4. Probe every server in every scenario with `nix run .#bench -- serve`.
-5. Measure every server again. Numbers of two versions of a server, or of two
+5. Probe every server in every scenario with `nix run .#bench -- serve`.
+6. Measure every server again. Numbers of two versions of a server, or of two
    configurations of the machine, never share a table.
 
 ## One run
