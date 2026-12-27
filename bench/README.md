@@ -783,6 +783,13 @@ competitor's closed-loop median for that scenario and profile, and ranks by
 p99. wrk2 and oha (`--latency-correction`) correct latency for coordinated
 omission; h2load does not.
 
+h2load runs without `--log-file`. Every thread would write a line per request
+to one file, and the lock on that file caps the client at about 1.77M req/s
+whatever the server. The harness reads `--output-file` instead, which h2load
+writes when the load is over. It holds the counts and an even sample of a
+million request times, so p99.9 rests on a thousand requests and `max` is the
+largest of the sample.
+
 wrk's OpenSSL 3 client spends about 2.2 ms of CPU per full handshake, against
 about 0.37 ms for oha's rustls client (measured against nginx on 6 vCPUs: 2.4k
 handshakes/s with wrk on 5.4 busy vCPUs, 3.8k/s with oha on 1.4), so the

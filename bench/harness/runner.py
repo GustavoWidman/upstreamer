@@ -474,7 +474,7 @@ class Runner:
         lg_cpus = prof.loadgen_for(sc.client_heavy)
         where = dict(net=self.net, host=self.target(spec.server))
         if spec.warmup_s:
-            warm = loadgen.plan(sc, lg_cpus, spec.warmup_s, run_dir, "warmup", spec.rate, port, **where)
+            warm = loadgen.plan(sc, lg_cpus, spec.warmup_s, run_dir, "warmup", spec.rate, port, measured=False, **where)
             run_pinned(warm.command, lg_cpus, warm.output, cwd=run_dir)
         assert self.origin
         main = loadgen.plan(sc, lg_cpus, spec.duration_s, run_dir, "measure", spec.rate, port, **where)
