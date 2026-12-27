@@ -131,7 +131,7 @@
             # checks.upstreamer-test runs the tests.
             doCheck = false;
             meta = {
-              description = "A reverse proxy and static file server for NixOS hosts";
+              description = "A fast reverse proxy in Rust. nginx had a good run.";
               license = lib.licenses.mit;
               mainProgram = "upstreamer";
             };

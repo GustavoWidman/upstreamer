@@ -2,7 +2,7 @@
 name = "upstreamer"
 version = "1.0.0"
 edition = "2024"
-description = "A reverse proxy and static file server for NixOS hosts"
+description = "A fast reverse proxy in Rust. nginx had a good run."
 license = "MIT"
 publish = false
 
