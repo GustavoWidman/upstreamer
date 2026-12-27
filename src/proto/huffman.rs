@@ -1,8 +1,10 @@
 //! The HPACK Huffman code (RFC 7541 Appendix B) and its decoder.
 //!
-//! Decoding walks a table built at compile time from the code: one row per inner node of the
-//! code tree, one column per 4 input bits. The shortest code is 5 bits, so 4 bits complete at
-//! most one symbol.
+//! Decoding looks the next 8 bits up in a table built at compile time from the code: the
+//! symbol they start with and the length of its code, so a symbol costs one lookup and no
+//! branch that depends on it. The symbols with longer codes, which header fields rarely have,
+//! are found by their length: the code is canonical, so all of one length are consecutive
+//! numbers, above those of every shorter one.
 
 /// `(code, bits)` per symbol, the code right-aligned; entry 256 is EOS.
 const CODES: [(u32, u8); 257] = [
@@ -265,122 +267,183 @@ const CODES: [(u32, u8); 257] = [
     (0x3fffffff, 30),
 ];
 
-/// A step that finishes no symbol holds just the next node in its low byte.
-/// A step that emits holds the symbol there and the next node plus two in
-/// its high byte. A high byte of one marks EOS, forbidden inside a string.
-const EOS: u16 = 1 << 8;
-const EMIT: u16 = 2 << 8;
+const EOS: usize = 256;
+/// The bits of the longest code.
+const LONGEST: usize = 30;
 
-/// The code tree has 257 leaves, so 256 inner nodes; node 0 is the root.
-const NODES: usize = 256;
-/// A child slot holding `LEAF + symbol`.
-const LEAF: u16 = 256;
-
-const fn tree() -> [[u16; 2]; NODES] {
-    // 0 marks a child not made yet: no child is the root.
-    let mut tree = [[0u16; 2]; NODES];
-    let mut made = 1;
-    let mut symbol = 0;
-    while symbol < CODES.len() {
-        let (code, bits) = CODES[symbol];
-        let mut node = 0;
-        let mut bit = bits;
-        while bit > 0 {
-            bit -= 1;
-            let side = ((code >> bit) & 1) as usize;
-            if bit == 0 {
-                tree[node][side] = LEAF + symbol as u16;
-            } else {
-                if tree[node][side] == 0 {
-                    tree[node][side] = made;
-                    made += 1;
-                }
-                node = tree[node][side] as usize;
-            }
-        }
-        symbol += 1;
-    }
-    assert!(made as usize == NODES, "a full code tree");
-    tree
+/// What 8 bits start with, when it is a whole code.
+struct Short {
+    symbol: [u8; 256],
+    /// The length of the code, or 0 when it is longer than 8 bits.
+    bits: [u8; 256],
 }
 
-const fn steps() -> [[u16; 16]; NODES] {
-    let tree = tree();
-    let mut steps = [[0; 16]; NODES];
-    let mut from = 0;
-    while from < NODES {
-        let mut nibble = 0;
-        while nibble < 16 {
-            let mut symbol = None;
-            let mut node = from;
-            let mut bit = 4;
-            while bit > 0 {
-                bit -= 1;
-                let child = tree[node][(nibble >> bit) & 1];
-                if child < LEAF {
-                    node = child as usize;
-                } else {
-                    symbol = Some(child - LEAF);
-                    node = 0;
+impl Short {
+    const fn new() -> Short {
+        let mut short = Short {
+            symbol: [0; 256],
+            bits: [0; 256],
+        };
+        let mut symbol = 0;
+        while symbol < EOS {
+            let (code, bits) = CODES[symbol];
+            if bits <= 8 {
+                let first = (code as usize) << (8 - bits);
+                let mut rest = 0;
+                while rest < 1 << (8 - bits) {
+                    short.symbol[first + rest] = symbol as u8;
+                    short.bits[first + rest] = bits;
+                    rest += 1;
                 }
             }
-            steps[from][nibble] = match symbol {
-                None => node as u16,
-                Some(256) => EOS,
-                Some(byte) => {
-                    // At most three bits follow a completed symbol in a nibble.
-                    assert!(node < 254);
-                    EMIT + ((node as u16) << 8) + byte
-                }
-            };
-            nibble += 1;
+            symbol += 1;
         }
-        from += 1;
+        short
     }
-    steps
+
+    /// The symbol whose code `next` starts with and the length of the code, 0 for a long one.
+    #[inline(always)]
+    fn at(&self, next: u64) -> (u8, usize) {
+        let top = (next >> 56) as usize;
+        (self.symbol[top], usize::from(self.bits[top]))
+    }
 }
 
-/// Whether a string may end at each node: at the root, or up to 7 bits into EOS, which is
-/// all ones (RFC 7541 5.2: padding is the most significant bits of EOS, fewer than 8).
-const fn endings() -> [bool; NODES] {
-    let tree = tree();
-    let mut ok = [false; NODES];
-    let mut node = 0;
-    let mut depth = 0;
-    while depth < 8 {
-        ok[node] = true;
-        node = tree[node][1] as usize;
-        depth += 1;
-    }
-    ok
+/// The codes of one length.
+#[derive(Clone, Copy)]
+struct Length {
+    /// The first of them.
+    first: u32,
+    /// How many there are.
+    count: u32,
+    /// Where their symbols start in [`BY_LENGTH`].
+    from: u32,
 }
 
-static STEPS: [[u16; 16]; NODES] = steps();
-static ENDINGS: [bool; NODES] = endings();
+/// The symbols in the order of their codes, and where those of each length are.
+const fn by_length() -> ([u16; CODES.len()], [Length; LONGEST + 1]) {
+    let mut symbols = [0; CODES.len()];
+    let mut lengths = [Length {
+        first: 0,
+        count: 0,
+        from: 0,
+    }; LONGEST + 1];
+    let mut placed = 0;
+    let mut bits = 1;
+    while bits <= LONGEST {
+        lengths[bits].from = placed;
+        let mut symbol = 0;
+        while symbol < CODES.len() {
+            let (code, length) = CODES[symbol];
+            if length as usize == bits {
+                let of = &mut lengths[bits];
+                if of.count == 0 {
+                    of.first = code;
+                }
+                assert!(code == of.first + of.count, "a canonical code");
+                of.count += 1;
+                symbols[placed as usize] = symbol as u16;
+                placed += 1;
+            }
+            symbol += 1;
+        }
+        bits += 1;
+    }
+    (symbols, lengths)
+}
+
+static SHORT: Short = Short::new();
+static BY_LENGTH: ([u16; CODES.len()], [Length; LONGEST + 1]) = by_length();
+
+/// The symbol, or [`EOS`], whose code of more than 8 bits `next` starts with, and its bits.
+#[cold]
+fn long(next: u64) -> (usize, usize) {
+    let (symbols, lengths) = &BY_LENGTH;
+    for (bits, of) in lengths.iter().enumerate().skip(9) {
+        let code = (next >> (64 - bits)) as u32;
+        if let Some(at) = code.checked_sub(of.first)
+            && at < of.count
+        {
+            return (usize::from(symbols[(of.from + at) as usize]), bits);
+        }
+    }
+    unreachable!("30 bits start with a code")
+}
 
 /// A string that is not a sequence of whole symbols followed by valid padding.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct BadCode;
 
+/// Symbols decoded from one 8-byte read: it holds at least 57 bits past those of a byte that
+/// were decoded before, and a short code has up to 8.
+const PER_READ: usize = 7;
+
 /// Appends the bytes `coded` stands for to `out`. On an error `out` keeps what was decoded
 /// up to it. The output is at most 8/5 of the input.
 pub(super) fn decode(coded: &[u8], out: &mut Vec<u8>) -> Result<(), BadCode> {
-    out.reserve(coded.len() * 8 / 5 + 1);
-    let mut node = 0usize;
-    for &byte in coded {
-        for nibble in [byte >> 4, byte & 15] {
-            let step = STEPS[node][usize::from(nibble)];
-            node = match step {
-                0..EOS => usize::from(step as u8),
-                EOS => return Err(BadCode),
-                _ => {
-                    out.push(step as u8);
-                    usize::from(((step - EMIT) >> 8) as u8)
-                }
-            };
+    let start = out.len();
+    out.resize(start + coded.len() * 8 / 5 + PER_READ, 0);
+    let mut len = start;
+    let decoded = decode_into(coded, out, &mut len);
+    out.truncate(len);
+    decoded
+}
+
+/// Writes the bytes `coded` stands for to `out` from `len` on, which moves past them.
+fn decode_into(coded: &[u8], out: &mut [u8], len: &mut usize) -> Result<(), BadCode> {
+    let mut at = 0;
+    while let Some(word) = coded.get(at / 8..).and_then(<[u8]>::first_chunk) {
+        let mut next = u64::from_be_bytes(*word) << (at % 8);
+        let Some(symbols) = out[*len..].first_chunk_mut::<PER_READ>() else {
+            unreachable!("room for the symbols of the longest string and a read more")
+        };
+        let mut short = 0;
+        for to in symbols {
+            let (symbol, bits) = SHORT.at(next);
+            if bits == 0 {
+                break;
+            }
+            *to = symbol;
+            short += 1;
+            next <<= bits;
+            at += bits;
+        }
+        *len += short;
+        if short == 0 {
+            let (symbol, bits) = long(next);
+            if symbol == EOS {
+                return Err(BadCode);
+            }
+            out[*len] = symbol as u8;
+            *len += 1;
+            at += bits;
         }
     }
-    if ENDINGS[node] { Ok(()) } else { Err(BadCode) }
+    // The last bits, fewer than 64. The end of a string is padded with the first bits of EOS,
+    // which is all ones, fewer than 8 of them (RFC 7541 5.2). With ones after it, padding
+    // looks like EOS, and a code cut short like one longer than what is left.
+    let mut left = coded.len() * 8 - at;
+    let last = match coded.last_chunk() {
+        Some(word) => u64::from_be_bytes(*word),
+        None => coded
+            .iter()
+            .fold(0, |word, &byte| word << 8 | u64::from(byte)),
+    };
+    let mut next = !(!last).unbounded_shl(64 - left as u32);
+    loop {
+        let (symbol, bits) = match SHORT.at(next) {
+            (_, 0) if left < 8 && next == u64::MAX => return Ok(()),
+            (_, 0) => long(next),
+            (symbol, bits) => (usize::from(symbol), bits),
+        };
+        if symbol == EOS || bits > left {
+            return Err(BadCode);
+        }
+        out[*len] = symbol as u8;
+        *len += 1;
+        next = !(!next << bits);
+        left -= bits;
+    }
 }
 
 /// The length in bytes of the code of `plain`.
@@ -420,6 +483,7 @@ pub(super) fn encode(plain: &[u8], out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     fn hex(s: &str) -> Vec<u8> {
         let s: String = s.chars().filter(|c| !c.is_whitespace()).collect();
@@ -481,6 +545,62 @@ mod tests {
             let mut coded = Vec::new();
             encode(&[byte], &mut coded);
             assert_eq!(decoded(&coded).unwrap(), [byte]);
+        }
+    }
+
+    /// Decodes a bit at a time, as RFC 7541 5.2 says it, by the symbol of each code.
+    fn bitwise(coded: &[u8], symbols: &HashMap<(u32, u8), usize>) -> (Vec<u8>, bool) {
+        let mut out = Vec::new();
+        let (mut code, mut bits) = (0u32, 0u8);
+        for at in 0..coded.len() * 8 {
+            code = code << 1 | u32::from(coded[at / 8] >> (7 - at % 8) & 1);
+            bits += 1;
+            match symbols.get(&(code, bits)) {
+                Some(&EOS) => return (out, false),
+                Some(&symbol) => {
+                    out.push(symbol as u8);
+                    (code, bits) = (0, 0);
+                }
+                None => {}
+            }
+        }
+        (out, bits < 8 && code == (1 << bits) - 1)
+    }
+
+    #[test]
+    fn any_input_decodes_as_it_does_bit_by_bit() {
+        let symbols = CODES.iter().copied().zip(0..).collect();
+        let check = |coded: &[u8]| {
+            let mut out = b"kept".to_vec();
+            let valid = decode(coded, &mut out).is_ok();
+            let (plain, valid_bitwise) = bitwise(coded, &symbols);
+            assert_eq!(out.strip_prefix(b"kept").unwrap(), plain, "{coded:02x?}");
+            assert_eq!(valid, valid_bitwise, "{coded:02x?}");
+        };
+        check(b"");
+        (0..=u16::MAX).for_each(|two| check(&two.to_be_bytes()));
+        let mut random = 1u64;
+        let mut next = |below: u64| {
+            random = random.wrapping_mul(6_364_136_223_846_793_005) + 1;
+            (random >> 33) % below
+        };
+        for round in 0..20_000 {
+            let bytes: Vec<u8> = (0..next(40)).map(|_| next(256) as u8).collect();
+            // Of any bytes, and of the codes of any bytes and of text, some of them damaged.
+            let mut coded = Vec::new();
+            match round % 4 {
+                0 => coded = bytes,
+                1 => encode(&bytes, &mut coded),
+                _ => {
+                    let text: Vec<u8> = bytes.iter().map(|byte| b' ' + byte % 95).collect();
+                    encode(&text, &mut coded);
+                }
+            }
+            if round % 4 == 3 && !coded.is_empty() {
+                let at = next(coded.len() as u64) as usize;
+                coded[at] ^= 1 << next(8);
+            }
+            check(&coded);
         }
     }
 
