@@ -1,26 +1,6 @@
 # Benchmarks
 
-upstreamer against ten other web servers and reverse proxies, measured on one machine on 2026-12-16. Every server gets the same two cores, the same network and the same requests. The harness lives in `bench/`, and [bench/README.md](../bench/README.md) describes every check a run must pass and how each competitor is configured.
-
-## Page loads
-
-Simulated browsers open connections, load a page's worth of mixed files and leave. The offered load rises in steps until the server fails more than one request in 10,000, completes less than 95% of them or gets slow. The number is the highest load it sustained, in requests per second.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="img/page-load-dark.svg">
-  <img alt="the highest page-load rate each server sustained, per protocol, on the same network and 40 ms away" src="img/page-load-light.svg">
-</picture>
-
-| page loads | upstreamer | best of the rest | difference |
-|---|--:|--:|--:|
-| HTTP/1.1 over TLS, same network | 48,000 | 32,000 (h2o) | +50% |
-| HTTP/2, same network | 64,000 | 48,000 (h2o) | +33% |
-| HTTP/3, same network | ≥ 32,000 | 24,000 (h2o) | at least +33% |
-| HTTP/1.1 over TLS, 40 ms away | ≥ 32,000 | 24,000 (h2o) | at least +33% |
-| HTTP/2, 40 ms away | ≥ 24,000 | ≥ 32,000 (h2o) | unknown |
-| HTTP/3, 40 ms away | ≥ 24,000 | 16,000 (h2o) | at least +50% |
-
-A number with ≥ is a lower bound: the test client reached its own limit before the server did. Where both servers outlasted the client, the difference is unknown.
+upstreamer against ten other web servers and reverse proxies, measured on one machine on 2026-12-27. Every server gets the same two cores, the same network and the same requests. The harness lives in `bench/`, and [bench/README.md](../bench/README.md) describes every check a run must pass and how each competitor is configured.
 
 ## One thing at a time
 
@@ -33,20 +13,53 @@ Each test repeats one kind of request as fast as the server answers it, so it sh
 
 | test | upstreamer | best of the rest | difference |
 |---|--:|--:|--:|
-| HTTP/1.1 without TLS | 420,270 | 353,052 (nginx) | +19% |
-| HTTP/1.1 over TLS | 386,125 | 278,268 (sozu) | +39% |
-| HTTP/2 | 664,121 | 388,624 (h2o) | +71% |
-| HTTP/3 | 501,118 | 361,468 (nginx) | +39% |
-| Static file, HTTP/2 | ≥ 1,793,277 | 1,577,410 (h2o) | at least +14% |
-| A new TLS connection per request | 30,919 | 21,857 (h2o) | +41% |
-| 1 MiB uploads | 8,191 | 5,348 (sozu) | +53% |
-| 1 MiB responses, HTTP/1.1 over TLS | 8,270 | 5,703 (sozu) | +45% |
-| 1 MiB responses, HTTP/3 | 4,424 | 3,585 (nginx) | +23% |
-| 10,000 idle TLS connections | 19.7 MiB | 67.0 MiB (h2o) | -71% |
+| HTTP/1.1 without TLS | 418,192 | 355,004 (nginx) | +18% |
+| HTTP/1.1 over TLS | 383,717 | 276,555 (sozu) | +39% |
+| HTTP/2 | 661,321 | 390,653 (h2o) | +69% |
+| HTTP/3 | 487,440 | 359,098 (nginx) | +36% |
+| Static file, HTTP/2 | ≥ 1,764,677 | 1,581,081 (h2o) | at least +12% |
+| A new TLS connection per request | 30,977 | 21,900 (h2o) | +41% |
+| 1 MiB uploads | 8,225 | 5,344 (sozu) | +54% |
+| 1 MiB responses, HTTP/1.1 over TLS | 8,229 | 5,672 (sozu) | +45% |
+| 1 MiB responses, HTTP/3 | 4,378 | 3,579 (nginx) | +22% |
+| 10,000 idle TLS connections | 20.9 MiB | 67.2 MiB (h2o) | -69% |
+
+## Answers from the cache
+
+Every response is stored before the test begins and stays fresh past its end, so the origin gets no request. Requests per second.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/cache-dark.svg">
+  <img alt="requests per second of each server that answers from its cache, in six tests" src="img/cache-light.svg">
+</picture>
+
+upstreamer's cache in memory, against every server with a cache of its own, wherever that keeps it:
+
+| test | upstreamer | best of the rest | difference |
+|---|--:|--:|--:|
+| 1 KiB, HTTP/1.1 without TLS | 807,096 | 451,455 (nginx) | +79% |
+| 1 KiB, one of 10,000, HTTP/1.1 without TLS | 752,333 | 413,358 (nginx) | +82% |
+| 1 KiB, HTTP/1.1 over TLS | 717,993 | 345,346 (nginx) | +108% |
+| 1 KiB, HTTP/2 | ≥ 1,764,178 | 429,023 (nginx) | at least +311% |
+| 1 KiB, HTTP/3 | 1,127,226 | 518,965 (nginx) | +117% |
+| 64 KiB, HTTP/1.1 over TLS | 137,028 | 79,985 (ferron) | +71% |
+| 1 MiB, HTTP/1.1 over TLS | 9,579 | 6,104 (trafficserver) | +57% |
+
+upstreamer's cache on disk (`cache.path`), against the servers that keep theirs in files. The files are in the page cache, so this is no test of the disk:
+
+| test | upstreamer | best of the rest | difference |
+|---|--:|--:|--:|
+| 1 KiB, HTTP/1.1 without TLS | 804,716 | 451,455 (nginx) | +78% |
+| 1 KiB, one of 10,000, HTTP/1.1 without TLS | 719,099 | 413,358 (nginx) | +74% |
+| 1 KiB, HTTP/1.1 over TLS | 719,355 | 345,346 (nginx) | +108% |
+| 1 KiB, HTTP/2 | ≥ 1,762,401 | 429,023 (nginx) | at least +311% |
+| 1 KiB, HTTP/3 | 1,130,310 | 518,965 (nginx) | +118% |
+| 64 KiB, HTTP/1.1 over TLS | 137,646 | 73,116 (nginx) | +88% |
+| 1 MiB, HTTP/1.1 over TLS | 8,213 | 5,397 (nginx) | +52% |
 
 ## The machine
 
-`desktop-nixos` is a bare-metal Intel i9-13900K running NixOS with Linux 7.3.8. CPUs 0-15 are its P-cores as SMT sibling pairs, and CPUs 16-31 are its E-cores. Every CPU runs the performance governor with turbo on, and the kernel's BPF JIT is on. Each role has CPUs of its own, pinned with `taskset`:
+`desktop-nixos` is a bare-metal Intel i9-13900K running NixOS with Linux 7.3.9. CPUs 0-15 are its P-cores as SMT sibling pairs, and CPUs 16-31 are its E-cores. Every CPU runs the performance governor with turbo on, and the kernel's BPF JIT is on. Each role has CPUs of its own, pinned with `taskset`:
 
 | role | CPUs |
 |---|---|
@@ -62,7 +75,7 @@ The upstreamer measured is the nix package. The Linux programs of a release are 
 
 | server | version |
 |---|---|
-| **upstreamer** | commit `d0f20f2d` |
+| **upstreamer** | release 0.19.1 |
 | caddy | 2.11.2 |
 | envoy | 1.37.2 |
 | ferron | 2.7.0 |
@@ -72,396 +85,28 @@ The upstreamer measured is the nix package. The Linux programs of a release are 
 | lighttpd | 1.4.82 |
 | nginx | 1.29.7 |
 | sozu | 1.1.1 |
+| squid | 7.5 |
 | traefik | 3.7.19 |
+| trafficserver | 9.2.11 |
+| varnish | 9.1.1 |
 
 | load generator | drives |
 |---|---|
-| client 0.1.1 | page loads (`bench/client`) |
 | wrk 4.2.0 | HTTP/1.1 |
 | h2load 1.68.1 | HTTP/2 and HTTP/3 |
 | oha 1.14.0 | full handshakes |
 
-## The network paths
+## The network
 
 Every role runs in a network namespace of its own; the client reaches the proxy over an edge link that carries the path's MTU, delay and loss, and the proxy reaches the origin over a link with the MTU alone. No root is needed, and every server sees the same network.
 
 | path | MTU | round trip | loss each way | why |
 |---|---:|---:|---:|---|
 | `lan` | 1,500 | 0 ms | 0% | 1500-byte MTU, no delay or loss: a client on the proxy's own network, or a CDN or load balancer next to it |
-| `inet` | 1,500 | 40 ms | 0% | 1500-byte MTU, 40 ms round trip, no loss: the median user |
-
-`lan` is a client next to the proxy, or a CDN or load balancer in front of it: Cloudflare (2025) measured a path MTU of 1,500 bytes at the median and at p90. `inet` is the median user: half of the sessions Facebook's edge saw in 2019 had a MinRTT under 39 ms, and Google's QUIC deployment (2017) saw no TCP retransmissions at the median. No mobile profile is included: no recent published split between fixed and mobile round trips was found.
-
-## The request mix
-
-bench/client replays the same browser-shaped trace against every server: users arrive as a Poisson process, each opens one connection, sends a page's worth of requests on it and leaves. Over HTTP/1.1 the requests follow one another; over HTTP/2 and HTTP/3 the first goes alone, as the page's document, and the rest follow at once. Every request is distinct (`/bytes/<n>?u=<id>`), so no cache helps.
-
-| type | share of requests | response size p10 / p25 / p50 / p75 / p90 (KiB) | tail index |
-|---|---:|---|---:|
-| html | 5.3% | 0 / 0 / 0.19 / 3.77 / 30 | 2.41 |
-| css | 14.0% | 0.24 / 0.64 / 1.73 / 6.89 / 25.43 | 1.56 |
-| font | 7.0% | 8.59 / 14.98 / 22.55 / 47 / 78.42 | 3.67 |
-| js | 38.6% | 0.43 / 1.2 / 4.7 / 21.9 / 84.63 | 1.6 |
-| image | 35.1% | 0.04 / 0.64 / 7.9 / 48.08 / 183.36 | 2.38 |
-
-Requests per connection: one with probability 0.5, else a Pareto tail (HTTP/1.1: mean 3, median 1; HTTP/2: mean 8, median 1, p90 10, Cloudflare 2025). HTTP/3 has no published distribution and uses HTTP/2's. 40% of sessions belong to returning users, who resume TLS and QUIC sessions with their last ticket and send no early data (Cloudflare 2017: about 40% of HTTPS connections resume). Cookies follow Paul Calvano's HTTP Archive analysis (median 161 B, p95 681 B). Slow readers are off.
-
-Sources of the mix: the Web Almanac 2025 Page Weight chapter and the data behind its figures, desktop home pages of HTTP Archive's July 2025 crawl. The shares are the median page's requests per type (3 HTML, 8 CSS, 4 font, 22 JavaScript, 20 image of its 80; the other 23, JSON, video, audio, XML, text and the rest, are left out). The sizes are the per-response quantiles of each type. The tables stop at p90, so each tail is fitted to the page's bytes of that type over its requests of that type; the mix's mean response is 35.1 KiB, against 35.8 KB for the whole page. Facebook (IMC 2019) reports over half of all responses under 6 KB; 52% of the mix's are.
-
-## Every server's page loads
-
-Each server starts once per test and repetition and climbs a ladder of offered rates without restarting: 2 seconds to settle and 8 measured per rate, until it does not sustain one. Each rate is a third or a half more than the one before. The number is the median of three climbs.
-
-A rate is sustained when at least 95% of its offered requests completed in the window, at most one in 10,000 failed, the request p99 stayed within its limit, and nothing flagged the load generator, the host or the network. The limit is 1 second on `lan`. On a path with delay the path sets much of each request's time, so the limit is twice what the client measures against its own sink there, if that is more, and the client waits for the window's sessions to end before it counts their requests.
-
-The ladder stops at the highest rate the client itself sustains against a sink. A server that sustains that rate, or whose climb ended only because the client fell behind its own schedule, could do more, and its number carries ≥.
-
-Proxy CPU is the CPU time of the proxy's processes over the requests completed in the window. The kernel's packet work in softirq is charged to no process, so it is not in it.
-
-### HTTP/1.1 over TLS, same network (`lan`)
-
-| server | sustained, req/s | each climb |
-|---|--:|--:|
-| **upstreamer** | 48,000 | 32k, 48k, 48k |
-| h2o | 32,000 | 32k, 32k, 32k |
-| envoy | 24,000 | 16k, 24k, 24k |
-| ferron | 24,000 | 24k, 24k, 24k |
-| nginx | 24,000 | 24k, 24k, 24k |
-| haproxy | 16,000 | 16k, 16k, 16k |
-| httpd | 16,000 | 16k, 16k, 16k |
-| lighttpd | 16,000 | 16k, 16k, 16k |
-| caddy | 12,000 | 12k, 12k, 12k |
-| traefik | 12,000 | 12k, 12k, 12k |
-| sozu | 4,000 | 4k, 4k, 4k |
-
-Request p99, in ms, at each rate:
-
-| server | 3k/s | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s | 32k/s | 48k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| **upstreamer** | 0.7 | 0.6 | 0.6 | 0.6 | 0.6 | 0.7 | 0.8 | 0.9 | 2.5 |
-| h2o | 0.7 | 0.6 | 0.6 | 0.6 | 0.7 | 0.7 | 1.1 | 197.4 | - |
-| envoy | 0.7 | 0.7 | 0.7 | 0.7 | 1.0 | 1.2 | 10.8 | - | - |
-| ferron | 0.8 | 0.7 | 0.8 | 0.8 | 0.9 | 1.1 | 3.7 | - | - |
-| nginx | 0.8 | 0.8 | 0.8 | 0.9 | 1.1 | 1.6 | 81.9 | - | - |
-| haproxy | 1.1 | 1.1 | 1.2 | 1.2 | 1.6 | 3.4 | - | - | - |
-| httpd | 0.9 | 0.9 | 1.0 | 1.2 | 2.6 | 15.1 | - | - | - |
-| lighttpd | 0.7 | 0.7 | 0.7 | 0.8 | 0.9 | 1.2 | - | - | - |
-| caddy | 0.9 | 1.0 | 1.4 | 2.5 | 6.4 | - | - | - | - |
-| traefik | 0.9 | 1.0 | 1.4 | 2.4 | 10.5 | - | - | - | - |
-| sozu | 0.7 | 1.6 | - | - | - | - | - | - | - |
-
-Proxy CPU per request, in µs, at each rate:
-
-| server | 3k/s | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s | 32k/s | 48k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| **upstreamer** | 38.0 | 37.6 | 36.8 | 36.3 | 35.2 | 34.6 | 34.0 | 33.7 | 32.7 |
-| h2o | 49.8 | 49.1 | 47.2 | 46.6 | 45.2 | 45.0 | 44.2 | 43.7 | - |
-| envoy | 81.1 | 81.1 | 79.9 | 78.6 | 76.7 | 75.6 | 73.1 | - | - |
-| ferron | 70.5 | 70.0 | 68.5 | 67.9 | 66.5 | 66.7 | 63.5 | - | - |
-| nginx | 79.7 | 79.6 | 78.8 | 78.4 | 76.3 | 75.8 | 74.9 | - | - |
-| haproxy | 104.3 | 103.0 | 101.9 | 100.9 | 98.4 | 97.3 | - | - | - |
-| httpd | 113.5 | 112.7 | 112.8 | 112.4 | 111.5 | 110.5 | - | - | - |
-| lighttpd | 77.4 | 77.3 | 76.9 | 76.1 | 74.2 | 73.7 | - | - | - |
-| caddy | 135.2 | 134.5 | 131.4 | 127.3 | 118.1 | - | - | - | - |
-| traefik | 126.7 | 125.3 | 121.4 | 117.5 | 102.4 | - | - | - | - |
-| sozu | 49.0 | 133.2 | - | - | - | - | - | - | - |
-
-Peak proxy memory (PSS), in MiB, at each rate:
-
-| server | 3k/s | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s | 32k/s | 48k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| **upstreamer** | 8 | 8 | 8 | 8 | 8 | 9 | 25 | 16 | 17 |
-| h2o | 27 | 31 | 36 | 34 | 36 | 40 | 45 | 60 | - |
-| envoy | 58 | 58 | 58 | 58 | 62 | 62 | 73 | - | - |
-| ferron | 32 | 32 | 33 | 34 | 37 | 98 | 127 | - | - |
-| nginx | 66 | 66 | 66 | 66 | 66 | 66 | 71 | - | - |
-| haproxy | 38 | 38 | 38 | 38 | 39 | 53 | - | - | - |
-| httpd | 249 | 258 | 266 | 273 | 284 | 338 | - | - | - |
-| lighttpd | 9 | 9 | 9 | 9 | 9 | 11 | - | - | - |
-| caddy | 49 | 50 | 51 | 53 | 56 | - | - | - | - |
-| traefik | 96 | 98 | 100 | 103 | 121 | - | - | - | - |
-| sozu | 12 | 12 | - | - | - | - | - | - | - |
-
-### HTTP/2, same network (`lan`)
-
-| server | sustained, req/s | each climb |
-|---|--:|--:|
-| **upstreamer** | 64,000 | 48k, 64k, 64k |
-| h2o | 48,000 | 48k, 48k, 48k |
-| ferron | 32,000 | 32k, 32k, 32k |
-| haproxy | 32,000 | 32k, 32k, 32k |
-| nginx | 32,000 | 32k, 32k, 32k |
-| lighttpd | 24,000 | < 4k, 24k, 24k |
-| envoy | 16,000 | 12k, 16k, 16k |
-| httpd | 16,000 | 6k, 16k, 16k |
-| caddy | 12,000 | 12k, 12k, 12k |
-| traefik | 12,000 | 12k, 12k, 12k |
-
-Request p99, in ms, at each rate:
-
-| server | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s | 32k/s | 48k/s | 64k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| **upstreamer** | 15.1 | 15.6 | 15.4 | 15.8 | 17.8 | 18.6 | 20.8 | 31.4 | 739.6 |
-| h2o | 15.2 | 15.8 | 15.8 | 17.2 | 18.0 | 24.2 | 38.4 | 220.0 | - |
-| ferron | 19.9 | 20.2 | 20.7 | 22.0 | 23.1 | 32.9 | 80.8 | - | - |
-| haproxy | 16.5 | 17.5 | 17.4 | 17.9 | 18.8 | 24.6 | 28.9 | - | - |
-| nginx | 18.2 | 18.6 | 19.1 | 20.5 | 21.1 | 22.6 | 31.4 | - | - |
-| lighttpd | 25.1 | 25.7 | 27.9 | 31.6 | 40.1 | 119.6 | - | - | - |
-| envoy | 81.2 | 82.3 | 137.6 | 217.3 | 489.0 | - | - | - | - |
-| httpd | 25.7 | 28.0 | 30.7 | 52.6 | 155.1 | - | - | - | - |
-| caddy | 39.8 | 46.1 | 53.2 | 77.2 | - | - | - | - | - |
-| traefik | 43.1 | 48.0 | 56.3 | 81.1 | - | - | - | - | - |
-
-Proxy CPU per request, in µs, at each rate:
-
-| server | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s | 32k/s | 48k/s | 64k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| **upstreamer** | 24.1 | 23.4 | 22.5 | 22.5 | 22.5 | 22.2 | 21.9 | 21.8 | 26.0 |
-| h2o | 32.2 | 31.1 | 30.1 | 30.6 | 30.4 | 30.0 | 29.7 | 30.9 | - |
-| ferron | 51.7 | 50.2 | 49.0 | 49.3 | 49.1 | 48.7 | 49.0 | - | - |
-| haproxy | 51.5 | 50.4 | 49.3 | 50.3 | 50.2 | 49.8 | 49.2 | - | - |
-| nginx | 46.9 | 46.0 | 45.1 | 46.1 | 46.2 | 46.0 | 45.5 | - | - |
-| lighttpd | 54.8 | 54.3 | 54.0 | 53.3 | 52.5 | 54.2 | - | - | - |
-| envoy | 78.7 | 80.8 | 82.6 | 83.8 | 89.1 | - | - | - | - |
-| httpd | 91.9 | 90.0 | 94.6 | 94.5 | 95.2 | - | - | - | - |
-| caddy | 113.9 | 109.8 | 107.2 | 107.6 | - | - | - | - | - |
-| traefik | 105.0 | 99.3 | 97.3 | 97.4 | - | - | - | - | - |
-
-Peak proxy memory (PSS), in MiB, at each rate:
-
-| server | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s | 32k/s | 48k/s | 64k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| **upstreamer** | 15 | 18 | 19 | 22 | 24 | 27 | 32 | 47 | 243 |
-| h2o | 75 | 85 | 96 | 110 | 122 | 153 | 185 | 419 | - |
-| ferron | 120 | 124 | 132 | 149 | 163 | 227 | 458 | - | - |
-| haproxy | 42 | 42 | 43 | 44 | 46 | 47 | 50 | - | - |
-| nginx | 70 | 73 | 73 | 73 | 76 | 74 | 76 | - | - |
-| lighttpd | 10 | 10 | 10 | 10 | 11 | 14 | - | - | - |
-| envoy | 76 | 82 | 83 | 95 | 127 | - | - | - | - |
-| httpd | 429 | 532 | 630 | 805 | 1,044 | - | - | - | - |
-| caddy | 76 | 80 | 89 | 97 | - | - | - | - | - |
-| traefik | 176 | 182 | 196 | 229 | - | - | - | - | - |
-
-### HTTP/3, same network (`lan`)
-
-| server | sustained, req/s | each climb |
-|---|--:|--:|
-| **upstreamer** | ≥ 32,000 | 32k, 32k, 32k |
-| h2o | 24,000 | 24k, 24k, 24k |
-| haproxy | 16,000 | 16k, 16k, 16k |
-| nginx | 16,000 | 16k, 16k, 16k |
-| traefik | 12,000 | 8k, 12k, 12k |
-| caddy | 8,000 | 6k, 8k, 8k |
-| envoy | 8,000 | 8k, 8k, 12k |
-
-Request p99, in ms, at each rate:
-
-| server | 1.5k/s | 2k/s | 3k/s | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s | 32k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| **upstreamer** | 49.5 | 44.2 | 41.1 | 44.1 | 45.0 | 49.0 | 52.4 | 57.6 | 86.2 | 347.6 |
-| h2o | 45.6 | 45.6 | 41.0 | 45.1 | 49.2 | 55.7 | 62.3 | 74.6 | 168.8 | - |
-| haproxy | 54.2 | 52.7 | 49.6 | 53.2 | 55.2 | 62.4 | 75.6 | 140.8 | - | - |
-| nginx | 53.7 | 58.2 | 53.4 | 56.8 | 58.4 | 73.2 | 95.6 | 185.0 | - | - |
-| traefik | 61.1 | 57.1 | 57.5 | 70.8 | 88.6 | 147.6 | 394.6 | - | - | - |
-| caddy | 82.7 | 77.6 | 82.9 | 97.0 | 124.5 | 723.5 | - | - | - | - |
-| envoy | 435.5 | 365.1 | 334.1 | 346.4 | 394.0 | 370.7 | - | - | - | - |
-
-Proxy CPU per request, in µs, at each rate:
-
-| server | 1.5k/s | 2k/s | 3k/s | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s | 32k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| **upstreamer** | 54.5 | 51.8 | 51.7 | 48.3 | 47.2 | 46.1 | 45.2 | 44.6 | 43.2 | 41.7 |
-| h2o | 58.2 | 55.2 | 55.0 | 52.4 | 51.3 | 50.2 | 49.9 | 49.3 | 48.1 | - |
-| haproxy | 98.5 | 96.3 | 98.5 | 93.9 | 92.6 | 89.3 | 86.9 | 85.7 | - | - |
-| nginx | 84.2 | 81.6 | 82.4 | 77.2 | 75.8 | 74.8 | 75.9 | 78.1 | - | - |
-| traefik | 153.4 | 148.3 | 149.3 | 138.6 | 130.7 | 124.8 | 122.5 | - | - | - |
-| caddy | 174.8 | 175.9 | 169.5 | 166.1 | 166.2 | 158.4 | - | - | - | - |
-| envoy | 149.0 | 146.1 | 146.5 | 138.4 | 136.5 | 133.3 | - | - | - | - |
-
-Peak proxy memory (PSS), in MiB, at each rate:
-
-| server | 1.5k/s | 2k/s | 3k/s | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s | 32k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| **upstreamer** | 40 | 47 | 47 | 51 | 52 | 58 | 72 | 79 | 124 | 270 |
-| h2o | 100 | 163 | 264 | 381 | 548 | 750 | 1,040 | 1,377 | 1,792 | - |
-| haproxy | 44 | 44 | 44 | 45 | 45 | 46 | 50 | 64 | - | - |
-| nginx | 83 | 85 | 90 | 95 | 105 | 111 | 140 | 179 | - | - |
-| traefik | 136 | 136 | 138 | 149 | 166 | 176 | 290 | - | - | - |
-| caddy | 204 | 406 | 669 | 1,087 | 1,599 | 2,731 | - | - | - | - |
-| envoy | 80 | 83 | 89 | 95 | 108 | 117 | - | - | - | - |
-
-### HTTP/1.1 over TLS, 40 ms away (`inet`)
-
-| server | sustained, req/s | each climb |
-|---|--:|--:|
-| **upstreamer** | ≥ 32,000 | 32k, 32k, 32k |
-| h2o | 24,000 | 24k, 24k, 24k |
-| envoy | 16,000 | 16k, 16k, 16k |
-| ferron | 16,000 | 16k, 16k, 16k |
-| lighttpd | 16,000 | 16k, 16k, 16k |
-| nginx | 16,000 | 16k, 16k, 16k |
-| haproxy | 12,000 | 12k, 12k, 12k |
-| caddy | 8,000 | 8k, 8k, 8k |
-| httpd | 8,000 | 8k, 8k, 8k |
-| traefik | 8,000 | 8k, 8k, 8k |
-| sozu | 3,000 | 3k, 3k, 3k |
-
-Request p99, in ms, at each rate:
-
-| server | 1.5k/s | 2k/s | 3k/s | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s | 32k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| **upstreamer** | 280.8 | 280.6 | 280.6 | 280.6 | 280.6 | 280.8 | 280.8 | 281.1 | 281.9 | 825.3 |
-| h2o | 280.8 | 280.8 | 280.6 | 280.6 | 280.8 | 280.8 | 280.8 | 296.2 | 321.8 | - |
-| envoy | 280.8 | 280.6 | 280.6 | 280.6 | 280.8 | 280.8 | 284.2 | 283.4 | - | - |
-| ferron | 280.8 | 280.8 | 280.8 | 280.8 | 280.8 | 280.8 | 281.1 | 282.6 | - | - |
-| lighttpd | 280.8 | 280.8 | 280.6 | 280.6 | 280.8 | 280.8 | 281.1 | 284.2 | - | - |
-| nginx | 280.8 | 280.8 | 280.8 | 280.8 | 280.8 | 280.8 | 465.2 | 340.0 | - | - |
-| haproxy | 281.1 | 281.1 | 281.1 | 281.1 | 281.1 | 281.1 | 282.9 | - | - | - |
-| caddy | 280.8 | 280.8 | 280.8 | 280.8 | 280.8 | 282.1 | - | - | - | - |
-| httpd | 280.8 | 280.8 | 280.8 | 280.8 | 280.8 | 280.8 | - | - | - | - |
-| traefik | 280.8 | 280.8 | 280.8 | 280.8 | 280.8 | 282.6 | - | - | - | - |
-| sozu | 280.8 | 280.8 | 281.1 | - | - | - | - | - | - | - |
-
-Proxy CPU per request, in µs, at each rate:
-
-| server | 1.5k/s | 2k/s | 3k/s | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s | 32k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| **upstreamer** | 49.4 | 47.4 | 46.1 | 45.0 | 45.0 | 44.7 | 45.3 | 45.8 | 46.2 | 55.4 |
-| h2o | 62.0 | 59.5 | 57.9 | 56.8 | 56.8 | 57.4 | 57.8 | 56.5 | 57.8 | - |
-| envoy | 99.7 | 97.7 | 96.6 | 95.4 | 96.8 | 95.8 | 96.1 | 94.6 | - | - |
-| ferron | 87.7 | 85.7 | 84.6 | 83.8 | 84.3 | 83.8 | 81.6 | 79.9 | - | - |
-| lighttpd | 95.7 | 94.1 | 94.0 | 92.8 | 94.1 | 94.0 | 95.2 | 93.0 | - | - |
-| nginx | 96.6 | 94.7 | 94.3 | 92.0 | 92.8 | 92.7 | 92.0 | 92.6 | - | - |
-| haproxy | 119.1 | 116.5 | 115.8 | 114.4 | 115.3 | 115.3 | 113.8 | - | - | - |
-| caddy | 154.8 | 151.6 | 149.9 | 147.7 | 145.0 | 135.8 | - | - | - | - |
-| httpd | 133.5 | 129.3 | 128.8 | 127.8 | 130.3 | 131.6 | - | - | - | - |
-| traefik | 142.1 | 139.5 | 137.6 | 135.3 | 130.9 | 119.8 | - | - | - | - |
-| sozu | 63.2 | 61.9 | 159.2 | - | - | - | - | - | - | - |
-
-Peak proxy memory (PSS), in MiB, at each rate:
-
-| server | 1.5k/s | 2k/s | 3k/s | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s | 32k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| **upstreamer** | 11 | 12 | 15 | 19 | 28 | 36 | 53 | 64 | 102 | 679 |
-| h2o | 36 | 43 | 52 | 60 | 68 | 78 | 97 | 128 | 177 | - |
-| envoy | 62 | 63 | 66 | 68 | 76 | 79 | 126 | 126 | - | - |
-| ferron | 46 | 49 | 59 | 66 | 87 | 96 | 164 | 326 | - | - |
-| lighttpd | 14 | 16 | 19 | 23 | 29 | 35 | 69 | 73 | - | - |
-| nginx | 71 | 73 | 76 | 79 | 86 | 91 | 116 | 117 | - | - |
-| haproxy | 43 | 44 | 47 | 50 | 56 | 61 | 88 | - | - | - |
-| caddy | 59 | 62 | 68 | 74 | 88 | 104 | - | - | - | - |
-| httpd | 266 | 296 | 329 | 358 | 403 | 447 | - | - | - | - |
-| traefik | 108 | 112 | 121 | 130 | 155 | 187 | - | - | - | - |
-| sozu | 18 | 20 | 23 | - | - | - | - | - | - | - |
-
-### HTTP/2, 40 ms away (`inet`)
-
-| server | sustained, req/s | each climb |
-|---|--:|--:|
-| h2o | ≥ 32,000 | 32k, 32k, 32k |
-| **upstreamer** | ≥ 24,000 | 24k, 24k, 32k |
-| ferron | 24,000 | 24k, 24k, 24k |
-| haproxy | 24,000 | 24k, 24k, 24k |
-| nginx | 24,000 | 24k, 24k, 24k |
-| envoy | 12,000 | 12k, 12k, 12k |
-| httpd | 12,000 | 12k, 12k, 12k |
-| caddy | 8,000 | 8k, 8k, 8k |
-| traefik | 8,000 | 8k, 8k, 12k |
-| lighttpd | < 1,500 | < 1.5k, < 1.5k, < 1.5k |
-
-Request p99, in ms, at each rate:
-
-| server | 1.5k/s | 2k/s | 3k/s | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s | 32k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| h2o | 642.0 | 603.6 | 602.6 | 603.6 | 603.1 | 603.1 | 603.1 | 604.2 | 680.4 | 978.4 |
-| **upstreamer** | 565.2 | 566.8 | 527.4 | 529.4 | 530.9 | 566.3 | 533.0 | 568.8 | 577.0 | - |
-| ferron | 525.8 | 525.3 | 525.3 | 526.8 | 525.8 | 527.4 | 528.9 | 534.0 | 804.4 | - |
-| haproxy | 606.2 | 605.7 | 566.3 | 566.3 | 568.3 | 569.9 | 573.4 | 577.0 | 628.7 | - |
-| nginx | 567.3 | 567.3 | 565.2 | 567.8 | 529.4 | 532.5 | 539.6 | 568.3 | 587.8 | - |
-| envoy | 567.8 | 568.8 | 567.3 | 539.6 | 563.7 | 566.3 | 615.9 | - | - | - |
-| httpd | 566.3 | 570.4 | 569.3 | 570.9 | 538.6 | 574.5 | 709.1 | - | - | - |
-| caddy | 526.3 | 527.9 | 525.3 | 525.3 | 526.8 | 533.5 | - | - | - | - |
-| traefik | 525.8 | 529.4 | 497.4 | 528.4 | 526.8 | 536.1 | - | - | - | - |
-
-Proxy CPU per request, in µs, at each rate:
-
-| server | 1.5k/s | 2k/s | 3k/s | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s | 32k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| h2o | 43.8 | 42.0 | 42.3 | 40.8 | 40.7 | 40.6 | 41.0 | 41.8 | 41.9 | 43.8 |
-| **upstreamer** | 35.5 | 33.3 | 33.6 | 32.4 | 32.4 | 31.9 | 32.1 | 32.5 | 32.8 | - |
-| ferron | 64.5 | 60.9 | 61.2 | 59.8 | 59.5 | 59.3 | 58.9 | 60.0 | 61.5 | - |
-| haproxy | 64.7 | 62.8 | 64.8 | 64.7 | 64.1 | 61.1 | 61.4 | 62.6 | 63.4 | - |
-| nginx | 59.7 | 57.9 | 59.6 | 57.6 | 57.0 | 56.8 | 57.6 | 58.3 | 58.1 | - |
-| envoy | 76.1 | 74.6 | 75.6 | 75.3 | 76.1 | 77.5 | 81.1 | - | - | - |
-| httpd | 113.6 | 109.6 | 111.6 | 108.2 | 107.5 | 107.9 | 111.0 | - | - | - |
-| caddy | 124.9 | 123.2 | 123.4 | 120.0 | 117.2 | 112.2 | - | - | - | - |
-| traefik | 117.4 | 114.5 | 114.7 | 111.0 | 110.9 | 106.6 | - | - | - | - |
-
-Peak proxy memory (PSS), in MiB, at each rate:
-
-| server | 1.5k/s | 2k/s | 3k/s | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s | 32k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| h2o | 69 | 85 | 104 | 123 | 154 | 174 | 237 | 283 | 453 | 655 |
-| **upstreamer** | 24 | 27 | 33 | 37 | 47 | 54 | 68 | 92 | 122 | - |
-| ferron | 115 | 127 | 152 | 188 | 224 | 282 | 344 | 481 | 1,233 | - |
-| haproxy | 49 | 52 | 56 | 58 | 65 | 73 | 87 | 106 | 179 | - |
-| nginx | 81 | 82 | 87 | 90 | 99 | 105 | 123 | 137 | 168 | - |
-| envoy | 75 | 78 | 84 | 89 | 97 | 101 | 129 | - | - | - |
-| httpd | 411 | 519 | 615 | 718 | 846 | 1,010 | 1,353 | - | - | - |
-| caddy | 95 | 107 | 120 | 138 | 170 | 186 | - | - | - | - |
-| traefik | 173 | 204 | 219 | 242 | 309 | 325 | - | - | - | - |
-
-### HTTP/3, 40 ms away (`inet`)
-
-| server | sustained, req/s | each climb |
-|---|--:|--:|
-| **upstreamer** | ≥ 24,000 | 24k, 24k, 24k |
-| h2o | 16,000 | 16k, 16k, 24k |
-| nginx | 16,000 | 12k, 16k, 16k |
-| haproxy | 12,000 | 12k, 12k, 12k |
-| caddy | 8,000 | 6k, 8k, 8k |
-| envoy | 8,000 | 6k, 8k, 8k |
-| traefik | 8,000 | 8k, 8k, 8k |
-
-Request p99, in ms, at each rate:
-
-| server | 1k/s | 1.5k/s | 2k/s | 3k/s | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| **upstreamer** | 798.2 | 798.2 | 774.1 | 1,696.8 | 773.1 | 745.0 | 978.9 | 762.9 | 889.3 | 1,066.0 |
-| h2o | 5,546.0 | 5,476.4 | 4,853.8 | 4,698.1 | 4,210.7 | 4,333.6 | 3,694.6 | 3,854.3 | 4,821.0 | - |
-| nginx | 6,754.3 | 4,175.9 | 3,659.8 | 3,414.0 | 3,303.4 | 3,293.2 | 3,094.5 | 2,893.8 | 4,235.3 | - |
-| haproxy | 1,924.1 | 1,944.6 | 1,858.6 | 1,924.1 | 1,813.5 | 1,838.1 | 1,927.2 | 3,684.4 | - | - |
-| caddy | 736.8 | 802.8 | 844.3 | 1,691.6 | 897.0 | 3,153.9 | 6,889.5 | - | - | - |
-| envoy | 746.0 | 765.4 | 739.3 | 1,421.3 | 756.2 | 766.5 | 854.0 | - | - | - |
-| traefik | 739.3 | 751.6 | 967.2 | 1,725.4 | 852.0 | 1,424.4 | 5,472.3 | - | - | - |
-
-Proxy CPU per request, in µs, at each rate:
-
-| server | 1k/s | 1.5k/s | 2k/s | 3k/s | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| **upstreamer** | 69.7 | 63.5 | 61.8 | 62.2 | 59.7 | 59.1 | 59.6 | 60.2 | 61.3 | 62.4 |
-| h2o | 71.2 | 70.1 | 66.2 | 65.0 | 63.7 | 63.4 | 63.2 | 62.8 | 62.1 | - |
-| nginx | 102.3 | 96.7 | 93.9 | 96.2 | 94.3 | 95.2 | 95.2 | 96.9 | 100.1 | - |
-| haproxy | 137.0 | 128.7 | 130.2 | 135.9 | 133.1 | 137.4 | 138.6 | 144.4 | - | - |
-| caddy | 255.3 | 245.0 | 245.8 | 253.8 | 246.0 | 207.9 | 220.7 | - | - | - |
-| envoy | 183.1 | 170.6 | 165.3 | 168.4 | 163.5 | 162.5 | 167.3 | - | - | - |
-| traefik | 226.0 | 205.0 | 200.0 | 200.7 | 189.4 | 165.7 | 166.9 | - | - | - |
-
-Peak proxy memory (PSS), in MiB, at each rate:
-
-| server | 1k/s | 1.5k/s | 2k/s | 3k/s | 4k/s | 6k/s | 8k/s | 12k/s | 16k/s | 24k/s |
-|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| **upstreamer** | 47 | 57 | 70 | 95 | 96 | 124 | 174 | 222 | 287 | 474 |
-| h2o | 137 | 200 | 282 | 360 | 507 | 694 | 918 | 1,205 | 1,516 | - |
-| nginx | 115 | 133 | 143 | 171 | 199 | 257 | 321 | 460 | 640 | - |
-| haproxy | 57 | 62 | 69 | 78 | 89 | 112 | 133 | 272 | - | - |
-| caddy | 163 | 317 | 520 | 817 | 1,196 | 2,123 | 2,924 | - | - | - |
-| envoy | 96 | 103 | 116 | 132 | 145 | 178 | 197 | - | - | - |
-| traefik | 145 | 162 | 170 | 194 | 210 | 367 | 688 | - | - | - |
 
 ## Every server, one thing at a time
 
-Each number is the median of three runs on `lan`, 10 seconds each after 3 of warm-up. The load is closed loop: each connection sends its next request as soon as the answer arrives, so requests per second is the most the server delivers at that concurrency. A run counts only if every request succeeded with the expected size, the origin saw as many requests as were sent, and nothing else used the machine.
+Each number is the median of three runs on `lan`, 10 seconds each after 3 of warm-up. The load is closed loop: each connection sends its next request as soon as the answer arrives, so requests per second is the most the server delivers at that concurrency. A run counts only if every request succeeded with the expected size, the origin saw as many requests as were sent (from the cache: none), and nothing else used the machine.
 
 ### `h1`
 
@@ -469,20 +114,27 @@ HTTP/1.1 cleartext, keep-alive, 1 KiB response.
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| direct (no proxy) | 1,038,504 | 1,037,436 | 1,040,396 | 0.28 |  |
-| **upstreamer** | 420,270 | 419,216 | 421,350 | 0.65 | 2.9 |
-| nginx | 353,052 | 352,603 | 353,540 | 0.77 | 3.8 |
-| h2o | 298,675 | 296,447 | 298,730 | 1.10 | 4.9 |
-| sozu | 295,603 | 294,680 | 296,437 | 0.92 | 4.9 |
-| haproxy | 252,101 | 250,780 | 252,165 | 1.20 | 6.0 |
-| lighttpd | 136,773 | 136,339 | 137,953 | 2.02 | 8.1 |
-| ferron | 123,753 | 108,435 | 132,333 | 3.89 | 13.1 |
-| httpd | 111,146 | 103,969 | 111,491 | 10.70 | 15.5 |
-| envoy | 107,541 | 106,775 | 107,736 | 2.59 | 16.5 |
-| traefik \* | 74,253 | 73,490 | 74,563 | 9.10 | 18.4 |
-| caddy | 67,376 | 66,184 | 67,588 | 8.68 | 26.0 |
+| direct (no proxy) | 1,035,835 | 1,032,962 | 1,040,174 | 0.33 |  |
+| **upstreamer** | 418,192 | 417,302 | 420,034 | 0.64 | 2.9 |
+| nginx | 355,004 | 354,433 | 355,178 | 0.79 | 3.8 |
+| h2o | 301,690 | 299,132 | 301,910 | 1.10 | 4.8 |
+| sozu | 295,032 | 293,771 | 295,320 | 0.94 | 4.9 |
+| haproxy | 251,464 | 251,290 | 253,289 | 1.20 | 6.0 |
+| lighttpd | 138,111 | 137,551 | 138,292 | 2.04 | 7.9 |
+| ferron | 131,213 | 108,066 | 132,914 | 2.78 | 12.8 |
+| httpd | 111,079 | 111,072 | 111,804 | 10.19 | 15.4 |
+| envoy | 108,099 | 106,968 | 108,108 | 2.56 | 16.4 |
+| traefik \* | 75,260 | 73,121 | 75,438 | 9.03 | 18.3 |
+| caddy | 67,929 | 67,774 | 68,428 | 8.68 | 25.6 |
 
 \* its cores were more than 10% idle in most runs, so something other than its CPU set its number.
+
+| left out | why |
+|---|---|
+| squid | a cache; runs the cache scenarios only |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `h1-tls`
 
@@ -490,19 +142,26 @@ HTTP/1.1 over TLS 1.3, keep-alive, 1 KiB response.
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| **upstreamer** | 386,125 | 385,861 | 386,846 | 0.73 | 3.3 |
-| sozu | 278,268 | 276,931 | 278,677 | 0.97 | 5.2 |
-| nginx | 275,309 | 274,546 | 275,377 | 1.00 | 5.4 |
-| h2o | 265,864 | 264,162 | 265,971 | 1.26 | 5.7 |
-| haproxy | 201,233 | 199,948 | 202,304 | 1.49 | 7.9 |
-| ferron | 121,434 | 107,244 | 127,203 | 2.94 | 13.9 |
-| lighttpd | 121,070 | 120,503 | 121,449 | 2.33 | 9.8 |
-| envoy | 100,539 | 100,354 | 101,214 | 2.71 | 17.8 |
-| httpd | 93,205 | 93,167 | 93,595 | 11.36 | 18.8 |
-| traefik \* | 68,709 | 67,396 | 69,218 | 9.86 | 19.7 |
-| caddy | 63,404 | 63,282 | 63,445 | 9.66 | 27.3 |
+| **upstreamer** | 383,717 | 383,058 | 384,586 | 0.74 | 3.3 |
+| sozu | 276,555 | 275,552 | 277,274 | 0.99 | 5.2 |
+| nginx | 273,061 | 269,871 | 275,347 | 1.02 | 5.4 |
+| h2o | 266,960 | 265,671 | 268,459 | 1.29 | 5.6 |
+| haproxy | 201,215 | 199,952 | 202,500 | 1.49 | 7.9 |
+| ferron | 123,120 | 123,047 | 128,520 | 3.67 | 13.6 |
+| lighttpd | 121,747 | 120,649 | 122,463 | 2.28 | 9.7 |
+| envoy | 100,724 | 100,443 | 101,668 | 2.73 | 17.8 |
+| httpd | 93,190 | 91,308 | 94,024 | 12.62 | 18.8 |
+| traefik \* | 68,537 | 67,643 | 69,476 | 9.80 | 19.5 |
+| caddy | 64,077 | 63,695 | 64,294 | 9.50 | 27.1 |
 
 \* its cores were more than 10% idle in most runs, so something other than its CPU set its number.
+
+| left out | why |
+|---|---|
+| squid | a cache; runs the cache scenarios only |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `h2-tls`
 
@@ -510,22 +169,26 @@ HTTP/2 over TLS 1.3, 32 connections x 8 streams, 1 KiB response.
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| **upstreamer** | 664,121 | 657,588 | 665,019 | 0.44 | 2.0 |
-| h2o | 388,624 | 384,548 | 390,612 | 0.94 | 4.0 |
-| nginx | 319,640 | 317,040 | 320,804 | 0.89 | 4.7 |
-| haproxy | 234,828 | 233,717 | 236,768 | 1.33 | 6.9 |
-| lighttpd | 141,168 | 140,395 | 141,359 | 2.73 | 8.1 |
-| envoy | 111,431 | 111,043 | 111,726 | 3.09 | 16.6 |
-| ferron \* | 78,614 | 78,569 | 79,446 | 4.13 | 16.4 |
-| httpd | 77,174 | 76,589 | 77,836 | 9.45 | 24.0 |
-| traefik | 53,499 | 52,956 | 54,550 | 12.35 | 32.7 |
-| caddy | 48,564 | 48,227 | 49,237 | 11.66 | 37.1 |
+| **upstreamer** | 661,321 | 660,908 | 663,772 | 0.42 | 2.0 |
+| h2o | 390,653 | 387,808 | 392,233 | 0.86 | 4.0 |
+| nginx | 317,578 | 315,628 | 318,249 | 1.00 | 4.7 |
+| haproxy | 236,355 | 235,584 | 236,610 | 1.30 | 6.8 |
+| lighttpd | 141,711 | 139,701 | 142,387 | 2.60 | 8.0 |
+| envoy | 111,534 | 111,484 | 111,548 | 3.11 | 16.6 |
+| ferron \* | 79,076 | 78,674 | 121,713 | 4.59 | 16.2 |
+| httpd | 77,533 | 76,222 | 77,770 | 9.56 | 23.8 |
+| traefik | 54,359 | 54,341 | 54,404 | 11.63 | 32.8 |
+| caddy | 48,349 | 48,332 | 48,585 | 11.70 | 36.9 |
 
 \* its cores were more than 10% idle in most runs, so something other than its CPU set its number.
 
 | left out | why |
 |---|---|
 | sozu | sozu 1.1.1 advertises only http/1.1 in ALPN; its HTTP/2 frontend is compiled out |
+| squid | a cache; runs the cache scenarios only |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `h3`
 
@@ -533,13 +196,13 @@ HTTP/3 over QUIC, 32 connections x 8 streams, 1 KiB response.
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| **upstreamer** | 501,118 | 495,675 | 501,634 | 0.72 | 2.9 |
-| nginx | 361,468 | 357,982 | 366,337 | 0.99 | 4.4 |
-| haproxy | 187,145 | 186,285 | 187,307 | 3.03 | 9.0 |
-| traefik | 59,853 | 59,570 | 60,350 | 10.43 | 30.8 |
-| envoy | 52,233 | 52,018 | 52,512 | 6.96 | 35.1 |
-| caddy | 46,537 | 46,500 | 47,142 | 10.91 | 39.9 |
-| h2o \* | 11,025 | 11,000 | 11,314 | 26.09 | 5.9 |
+| **upstreamer** | 487,440 | 485,562 | 488,261 | 0.74 | 3.0 |
+| nginx | 359,098 | 358,579 | 363,218 | 0.83 | 4.4 |
+| haproxy | 188,163 | 187,343 | 189,315 | 3.02 | 8.9 |
+| traefik | 59,341 | 59,221 | 59,731 | 10.55 | 30.9 |
+| envoy | 51,827 | 51,468 | 51,972 | 7.02 | 35.3 |
+| caddy | 46,609 | 46,516 | 46,726 | 11.16 | 40.0 |
+| h2o \* | 10,877 | 10,691 | 11,025 | 26.10 | 5.9 |
 
 \* its cores were more than 10% idle in most runs, so something other than its CPU set its number.
 
@@ -549,6 +212,10 @@ HTTP/3 over QUIC, 32 connections x 8 streams, 1 KiB response.
 | httpd | httpd has no HTTP/3 or QUIC support |
 | lighttpd | lighttpd has no HTTP/3 or QUIC support |
 | sozu | sozu has no QUIC listener |
+| squid | a cache; runs the cache scenarios only |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `tls-handshake`
 
@@ -556,17 +223,24 @@ HTTP/1.1 over TLS 1.3, full handshake per request (new connection each time).
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| **upstreamer** | 30,919 | 30,847 | 30,986 | 4.09 | 57.9 |
-| h2o | 21,857 | 21,751 | 22,027 | 6.13 | 83.5 |
-| sozu | 19,641 | 19,640 | 19,661 | 6.62 | 87.9 |
-| envoy | 17,101 | 17,078 | 17,151 | 6.74 | 108.7 |
-| ferron | 14,815 | 14,795 | 14,884 | 7.63 | 120.7 |
-| lighttpd | 13,127 | 13,028 | 13,133 | 7.96 | 137.8 |
-| nginx | 12,286 | 12,266 | 12,410 | 9.73 | 154.1 |
-| traefik | 10,078 | 10,068 | 10,086 | 13.59 | 185.1 |
-| caddy | 9,909 | 9,904 | 9,920 | 13.16 | 189.2 |
-| haproxy | 9,886 | 9,831 | 9,931 | 6.83 | 188.4 |
-| httpd | 9,350 | 8,850 | 9,372 | 20.89 | 203.1 |
+| **upstreamer** | 30,977 | 30,900 | 31,003 | 4.12 | 57.6 |
+| h2o | 21,900 | 21,765 | 22,130 | 6.02 | 83.6 |
+| sozu | 19,672 | 19,612 | 19,672 | 6.63 | 87.9 |
+| envoy | 17,075 | 17,069 | 17,082 | 6.78 | 108.9 |
+| ferron | 14,845 | 14,647 | 14,871 | 7.74 | 120.6 |
+| lighttpd | 13,125 | 13,087 | 13,142 | 7.96 | 137.9 |
+| nginx | 12,356 | 12,336 | 12,357 | 9.67 | 153.2 |
+| traefik | 10,126 | 10,022 | 10,221 | 13.58 | 184.8 |
+| caddy | 9,967 | 9,929 | 9,974 | 12.86 | 188.5 |
+| haproxy | 9,940 | 9,919 | 9,946 | 6.81 | 187.3 |
+| httpd | 9,044 | 8,938 | 9,262 | 17.16 | 204.0 |
+
+| left out | why |
+|---|---|
+| squid | a cache; runs the cache scenarios only |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `static-h2`
 
@@ -574,24 +248,26 @@ HTTP/1.1 over TLS 1.3, full handshake per request (new connection each time).
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| **upstreamer** † | 1,793,277 | 1,765,759 | 1,824,263 | 0.14 | 0.7 |
-| h2o | 1,577,410 | 1,576,464 | 1,577,450 | 0.20 | 1.1 |
-| lighttpd | 1,353,781 | 1,353,487 | 1,358,435 | 0.25 | 1.3 |
-| nginx | 423,030 | 419,258 | 425,067 | 0.65 | 4.1 |
-| httpd | 94,371 | 94,306 | 94,650 | 8.76 | 20.5 |
-| ferron \* | 87,230 | 86,705 | 165,164 | 3.54 | 12.4 |
-| caddy | 62,816 | 62,766 | 62,986 | 9.16 | 29.8 |
+| **upstreamer** † | 1,764,677 | 1,759,132 | 1,774,194 | 0.14 | 0.7 |
+| h2o | 1,581,081 | 1,577,558 | 1,590,782 | 0.21 | 1.0 |
+| lighttpd | 1,354,302 | 1,347,796 | 1,354,791 | 0.22 | 1.3 |
+| nginx | 423,248 | 411,614 | 423,718 | 0.74 | 4.1 |
+| ferron | 163,823 | 87,027 | 166,166 | 2.78 | 11.3 |
+| httpd | 93,701 | 93,324 | 94,269 | 8.85 | 20.7 |
+| caddy | 63,161 | 63,077 | 63,218 | 9.08 | 29.7 |
 
-† the load generator saturated in every run, so this is a lower bound.
-
-\* its cores were more than 10% idle in most runs, so something other than its CPU set its number.
+† the load generator saturated, so this is a lower bound.
 
 | left out | why |
 |---|---|
 | envoy | proxy only; has no static file server |
 | haproxy | proxy only; has no static file server |
 | sozu | proxy only; has no static file server |
+| squid | a cache; runs the cache scenarios only |
 | traefik | proxy only; has no static file server |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `large-response`
 
@@ -599,19 +275,26 @@ HTTP/1.1 over TLS 1.3, keep-alive, 1 MiB response.
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| **upstreamer** | 8,270 | 8,264 | 8,270 | 5.57 | 175.6 |
-| sozu | 5,703 | 5,696 | 5,765 | 7.78 | 261.6 |
-| h2o | 5,372 | 5,363 | 5,406 | 9.46 | 312.8 |
-| traefik | 4,939 | 4,887 | 5,151 | 18.45 | 303.7 |
-| nginx | 4,586 | 4,560 | 4,616 | 14.99 | 348.3 |
-| caddy \* | 4,554 | 4,542 | 4,564 | 20.79 | 307.5 |
-| ferron \* | 4,515 | 3,026 | 5,258 | 13.31 | 307.4 |
-| envoy | 4,316 | 4,314 | 4,332 | 9.00 | 348.3 |
-| lighttpd | 4,014 | 4,014 | 4,015 | 9.69 | 367.6 |
-| haproxy | 3,723 | 3,673 | 3,749 | 12.40 | 403.0 |
-| httpd | 3,295 | 3,288 | 3,295 | 36.34 | 495.8 |
+| **upstreamer** | 8,229 | 8,218 | 8,315 | 5.80 | 175.9 |
+| sozu | 5,672 | 5,573 | 5,698 | 8.20 | 263.3 |
+| h2o | 5,358 | 5,348 | 5,382 | 9.39 | 312.4 |
+| ferron | 5,037 | 4,165 | 5,155 | 12.63 | 309.0 |
+| traefik | 5,003 | 4,985 | 5,075 | 16.49 | 304.7 |
+| nginx | 4,660 | 4,563 | 4,671 | 15.75 | 346.5 |
+| caddy \* | 4,550 | 4,531 | 4,589 | 20.90 | 306.8 |
+| envoy | 4,359 | 4,330 | 4,363 | 9.99 | 346.3 |
+| lighttpd | 4,021 | 4,011 | 4,138 | 9.62 | 366.8 |
+| haproxy | 3,707 | 3,700 | 3,717 | 12.42 | 403.6 |
+| httpd | 3,279 | 3,277 | 3,292 | 36.70 | 498.6 |
 
 \* its cores were more than 10% idle in most runs, so something other than its CPU set its number.
+
+| left out | why |
+|---|---|
+| squid | a cache; runs the cache scenarios only |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `large-response-h3`
 
@@ -619,13 +302,13 @@ HTTP/3 over QUIC, 32 connections, 1 MiB response.
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| **upstreamer** | 4,424 | 4,420 | 4,424 | 8.19 | 395.9 |
-| nginx | 3,585 | 3,581 | 3,589 | 10.13 | 488.6 |
-| h2o | 3,191 | 3,187 | 3,207 | 59.52 | 518.7 |
-| caddy | 1,970 | 1,968 | 1,980 | 27.39 | 895.5 |
-| haproxy | 1,915 | 1,904 | 1,915 | 19.08 | 900.0 |
-| traefik | 1,817 | 1,808 | 1,819 | 29.77 | 969.2 |
-| envoy | 1,688 | 1,682 | 1,696 | 21.19 | 1,089.3 |
+| **upstreamer** | 4,378 | 4,362 | 4,472 | 9.21 | 399.8 |
+| nginx | 3,579 | 3,563 | 3,586 | 10.76 | 489.5 |
+| h2o | 3,190 | 3,187 | 3,210 | 61.76 | 519.4 |
+| caddy | 1,963 | 1,961 | 1,980 | 27.24 | 895.7 |
+| haproxy | 1,912 | 1,911 | 1,912 | 19.25 | 901.1 |
+| traefik | 1,812 | 1,804 | 1,826 | 29.29 | 971.4 |
+| envoy | 1,690 | 1,672 | 1,694 | 27.42 | 1,087.2 |
 
 | left out | why |
 |---|---|
@@ -633,6 +316,10 @@ HTTP/3 over QUIC, 32 connections, 1 MiB response.
 | httpd | httpd has no HTTP/3 or QUIC support |
 | lighttpd | lighttpd has no HTTP/3 or QUIC support |
 | sozu | sozu has no QUIC listener |
+| squid | a cache; runs the cache scenarios only |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `large-upload`
 
@@ -640,19 +327,26 @@ HTTP/1.1 over TLS 1.3, keep-alive, 1 MiB POST body, 2-byte response.
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| **upstreamer** | 8,191 | 8,153 | 8,207 | 4.24 | 188.0 |
-| sozu | 5,348 | 5,339 | 5,427 | 6.83 | 280.9 |
-| envoy | 5,193 | 5,158 | 5,195 | 7.45 | 334.0 |
-| h2o | 4,992 | 4,982 | 5,013 | 8.71 | 370.4 |
-| haproxy | 4,660 | 4,645 | 4,672 | 7.65 | 339.7 |
-| traefik | 4,305 | 4,278 | 4,413 | 21.35 | 338.2 |
-| caddy \* | 4,087 | 4,081 | 4,103 | 23.23 | 348.8 |
-| nginx | 4,033 | 4,027 | 4,051 | 10.80 | 374.5 |
-| ferron | 3,650 | 3,580 | 4,077 | 20.18 | 416.0 |
-| httpd | 3,185 | 3,165 | 3,214 | 23.62 | 435.8 |
-| lighttpd | 1,953 | 1,946 | 1,974 | 18.01 | 855.0 |
+| **upstreamer** | 8,225 | 8,200 | 8,239 | 4.99 | 187.6 |
+| sozu | 5,344 | 5,299 | 5,389 | 7.63 | 281.0 |
+| envoy | 5,151 | 5,130 | 5,191 | 8.04 | 337.4 |
+| h2o | 4,958 | 4,948 | 5,016 | 8.47 | 372.5 |
+| haproxy | 4,651 | 4,641 | 4,659 | 7.68 | 340.7 |
+| traefik | 4,234 | 4,135 | 4,275 | 21.49 | 339.1 |
+| caddy \* | 4,114 | 4,096 | 4,173 | 22.62 | 348.3 |
+| nginx | 4,016 | 4,008 | 4,032 | 12.06 | 375.7 |
+| ferron | 3,754 | 3,526 | 3,772 | 22.26 | 414.5 |
+| httpd | 3,167 | 3,152 | 3,193 | 25.89 | 436.8 |
+| lighttpd | 1,963 | 1,957 | 1,967 | 18.81 | 842.1 |
 
 \* its cores were more than 10% idle in most runs, so something other than its CPU set its number.
+
+| left out | why |
+|---|---|
+| squid | a cache; runs the cache scenarios only |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `idle-tls`
 
@@ -660,17 +354,24 @@ HTTP/1.1 over TLS 1.3, keep-alive, 1 MiB POST body, 2-byte response.
 
 | server | proxy memory (PSS) | lowest | highest | per connection |
 |---|--:|--:|--:|--:|
-| **upstreamer** | 19.7 MiB | 19.4 MiB | 20.4 MiB | 1.3 KiB |
-| h2o | 67.0 MiB | 67.0 MiB | 67.1 MiB | 5.5 KiB |
-| sozu | 207.4 MiB | 207.3 MiB | 207.5 MiB | 20.1 KiB |
-| envoy | 248.0 MiB | 247.9 MiB | 248.2 MiB | 19.6 KiB |
-| lighttpd | 261.8 MiB | 261.7 MiB | 262.0 MiB | 26.1 KiB |
-| haproxy | 324.1 MiB | 324.0 MiB | 324.1 MiB | 29.4 KiB |
-| nginx | 349.4 MiB | 349.3 MiB | 349.4 MiB | 29.2 KiB |
-| caddy | 424.3 MiB | 423.1 MiB | 430.0 MiB | 39.0 KiB |
-| ferron | 483.1 MiB | 482.3 MiB | 484.8 MiB | 47.4 KiB |
-| traefik | 551.4 MiB | 526.1 MiB | 566.4 MiB | 47.9 KiB |
-| httpd | 1,108.2 MiB | 1,106.3 MiB | 1,108.5 MiB | 106.2 KiB |
+| **upstreamer** | 20.9 MiB | 20.9 MiB | 20.9 MiB | 1.4 KiB |
+| h2o | 67.2 MiB | 67.0 MiB | 67.2 MiB | 5.5 KiB |
+| sozu | 207.5 MiB | 207.4 MiB | 207.5 MiB | 20.1 KiB |
+| envoy | 247.8 MiB | 247.7 MiB | 248.0 MiB | 19.6 KiB |
+| lighttpd | 261.7 MiB | 261.7 MiB | 261.8 MiB | 26.1 KiB |
+| haproxy | 324.0 MiB | 324.0 MiB | 324.1 MiB | 29.4 KiB |
+| nginx | 349.4 MiB | 349.1 MiB | 349.5 MiB | 29.2 KiB |
+| caddy | 436.3 MiB | 405.7 MiB | 442.6 MiB | 40.2 KiB |
+| ferron | 483.7 MiB | 483.0 MiB | 484.1 MiB | 47.5 KiB |
+| traefik | 558.2 MiB | 521.7 MiB | 559.4 MiB | 48.6 KiB |
+| httpd | 1,103.6 MiB | 1,103.2 MiB | 1,103.6 MiB | 105.8 KiB |
+
+| left out | why |
+|---|---|
+| squid | a cache; runs the cache scenarios only |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `h1-hdr`
 
@@ -678,20 +379,27 @@ h1 with the X-Client header (1024 values), no feature.
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| direct (no proxy) | 1,036,289 | 1,035,494 | 1,042,057 | 0.31 |  |
-| **upstreamer** | 417,118 | 415,675 | 419,097 | 0.63 | 3.0 |
-| nginx | 349,631 | 348,311 | 351,080 | 0.76 | 3.9 |
-| h2o | 297,747 | 296,373 | 297,884 | 1.08 | 4.9 |
-| sozu | 288,183 | 287,261 | 288,893 | 1.02 | 5.0 |
-| haproxy | 250,424 | 248,553 | 250,789 | 1.21 | 6.1 |
-| lighttpd | 137,126 | 132,835 | 138,713 | 2.29 | 8.1 |
-| ferron | 132,130 | 128,593 | 133,497 | 2.91 | 13.0 |
-| httpd | 110,590 | 110,092 | 111,922 | 9.95 | 15.6 |
-| envoy | 107,087 | 105,625 | 107,245 | 2.69 | 16.7 |
-| traefik \* | 72,971 | 71,722 | 74,025 | 9.24 | 18.7 |
-| caddy | 65,204 | 64,937 | 65,803 | 9.05 | 26.7 |
+| direct (no proxy) | 1,036,519 | 1,034,586 | 1,038,669 | 0.29 |  |
+| **upstreamer** | 414,230 | 414,227 | 415,215 | 0.67 | 3.0 |
+| nginx | 347,868 | 347,728 | 350,169 | 0.79 | 3.9 |
+| h2o | 298,592 | 298,553 | 300,491 | 1.07 | 4.9 |
+| sozu | 287,856 | 287,719 | 287,968 | 0.96 | 5.0 |
+| haproxy | 250,022 | 248,656 | 250,173 | 1.21 | 6.1 |
+| lighttpd | 137,560 | 136,247 | 138,137 | 2.07 | 8.0 |
+| ferron | 131,378 | 129,718 | 132,067 | 2.72 | 13.0 |
+| httpd | 110,711 | 110,710 | 111,415 | 8.96 | 15.5 |
+| envoy | 105,767 | 105,497 | 106,794 | 2.69 | 16.9 |
+| traefik \* | 75,288 | 72,644 | 76,195 | 9.14 | 18.8 |
+| caddy | 66,493 | 65,817 | 66,666 | 8.87 | 26.5 |
 
 \* its cores were more than 10% idle in most runs, so something other than its CPU set its number.
+
+| left out | why |
+|---|---|
+| squid | a cache; runs the cache scenarios only |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `h1-lb2`
 
@@ -699,12 +407,12 @@ h1, round robin over two origin addresses.
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| **upstreamer** | 416,314 | 415,980 | 418,353 | 0.65 | 3.0 |
-| nginx | 353,754 | 351,572 | 355,025 | 0.77 | 3.8 |
-| haproxy | 252,853 | 251,127 | 253,834 | 1.19 | 6.0 |
-| envoy | 107,650 | 106,196 | 107,715 | 2.68 | 16.5 |
-| traefik \* | 75,026 | 73,859 | 76,678 | 9.12 | 18.3 |
-| caddy | 67,291 | 67,284 | 67,835 | 8.73 | 25.8 |
+| **upstreamer** | 414,362 | 414,157 | 417,266 | 0.68 | 3.0 |
+| nginx | 353,250 | 351,843 | 356,313 | 0.78 | 3.8 |
+| haproxy | 250,611 | 250,412 | 252,013 | 1.21 | 6.0 |
+| envoy | 107,969 | 107,660 | 108,047 | 2.65 | 16.5 |
+| traefik \* | 75,638 | 74,000 | 75,891 | 9.04 | 18.1 |
+| caddy | 67,441 | 67,180 | 67,951 | 8.72 | 25.8 |
 
 \* its cores were more than 10% idle in most runs, so something other than its CPU set its number.
 
@@ -715,6 +423,10 @@ h1, round robin over two origin addresses.
 | httpd | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
 | lighttpd | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
 | sozu | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
+| squid | a cache; runs the cache scenarios only |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `h1-lb2-least`
 
@@ -722,12 +434,12 @@ h1, fewest requests in flight over two origin addresses.
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| **upstreamer** | 415,057 | 414,966 | 416,521 | 0.64 | 3.0 |
-| nginx | 353,529 | 350,257 | 354,035 | 0.79 | 3.8 |
-| haproxy | 240,742 | 239,214 | 240,873 | 1.26 | 6.4 |
-| envoy | 107,323 | 106,551 | 107,650 | 2.56 | 16.6 |
-| traefik \* | 75,330 | 75,014 | 75,807 | 9.20 | 18.3 |
-| caddy | 66,766 | 66,319 | 67,242 | 8.88 | 26.1 |
+| **upstreamer** | 415,609 | 413,637 | 416,942 | 0.66 | 3.0 |
+| nginx | 352,293 | 351,215 | 353,302 | 0.77 | 3.8 |
+| haproxy | 240,632 | 239,598 | 240,872 | 1.26 | 6.3 |
+| envoy | 107,825 | 106,986 | 107,913 | 2.54 | 16.5 |
+| traefik \* | 75,313 | 75,121 | 75,567 | 9.05 | 18.1 |
+| caddy | 67,653 | 66,962 | 68,132 | 8.90 | 25.7 |
 
 \* its cores were more than 10% idle in most runs, so something other than its CPU set its number.
 
@@ -738,6 +450,10 @@ h1, fewest requests in flight over two origin addresses.
 | httpd | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
 | lighttpd | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
 | sozu | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
+| squid | a cache; runs the cache scenarios only |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `h1-lb2-hash`
 
@@ -745,11 +461,11 @@ h1, consistent hash of the X-Client header (1024 values) over two origin address
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| **upstreamer** | 409,182 | 408,514 | 410,536 | 0.67 | 3.0 |
-| nginx | 341,996 | 339,813 | 342,264 | 0.82 | 4.0 |
-| haproxy | 248,452 | 246,813 | 249,995 | 1.22 | 6.1 |
-| envoy | 104,015 | 103,197 | 104,389 | 2.78 | 17.2 |
-| caddy | 64,863 | 64,655 | 65,689 | 9.19 | 26.8 |
+| **upstreamer** | 409,252 | 408,337 | 409,506 | 0.67 | 3.0 |
+| nginx | 340,791 | 338,145 | 344,749 | 0.83 | 4.0 |
+| haproxy | 247,916 | 247,549 | 248,631 | 1.22 | 6.1 |
+| envoy | 104,527 | 103,292 | 105,094 | 2.76 | 17.1 |
+| caddy | 65,433 | 65,242 | 65,611 | 9.01 | 26.7 |
 
 | left out | why |
 |---|---|
@@ -758,7 +474,11 @@ h1, consistent hash of the X-Client header (1024 values) over two origin address
 | httpd | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
 | lighttpd | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
 | sozu | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
+| squid | a cache; runs the cache scenarios only |
 | traefik | lb-hash: no hash of a request header among its load-balancing strategies (wrr, p2c, hrw on the client IP) |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `h1-limit`
 
@@ -766,11 +486,11 @@ h1, rate limit keyed on the X-Client header (1024 values), never rejecting.
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| **upstreamer** | 411,967 | 410,351 | 412,715 | 0.69 | 3.0 |
-| nginx | 334,527 | 331,802 | 334,638 | 0.85 | 4.1 |
-| haproxy | 241,005 | 238,941 | 241,317 | 1.26 | 6.4 |
-| envoy | 99,281 | 99,147 | 99,288 | 2.85 | 18.1 |
-| traefik \* | 70,319 | 70,070 | 70,645 | 9.83 | 20.3 |
+| **upstreamer** | 409,546 | 409,539 | 411,288 | 0.66 | 3.0 |
+| nginx | 335,711 | 334,851 | 336,282 | 0.81 | 4.1 |
+| haproxy | 239,273 | 238,663 | 239,315 | 1.27 | 6.4 |
+| envoy | 100,041 | 98,411 | 100,172 | 2.76 | 18.0 |
+| traefik \* | 71,592 | 70,269 | 72,510 | 9.61 | 20.1 |
 
 \* its cores were more than 10% idle in most runs, so something other than its CPU set its number.
 
@@ -782,6 +502,10 @@ h1, rate limit keyed on the X-Client header (1024 values), never rejecting.
 | httpd | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
 | lighttpd | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
 | sozu | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
+| squid | a cache; runs the cache scenarios only |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `h1-limit-const`
 
@@ -789,11 +513,11 @@ h1, rate limit with one bucket for every request, never rejecting.
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| **upstreamer** | 415,886 | 414,532 | 415,908 | 0.70 | 3.0 |
-| nginx | 349,851 | 349,454 | 350,620 | 0.79 | 3.9 |
-| haproxy | 246,832 | 246,097 | 248,032 | 1.22 | 6.2 |
-| envoy | 103,886 | 103,816 | 105,236 | 2.80 | 17.2 |
-| traefik \* | 72,157 | 71,303 | 72,837 | 9.54 | 19.7 |
+| **upstreamer** | 413,408 | 411,520 | 413,596 | 0.68 | 3.0 |
+| nginx | 349,399 | 348,180 | 349,787 | 0.80 | 3.9 |
+| haproxy | 246,823 | 246,778 | 247,528 | 1.22 | 6.2 |
+| envoy | 104,672 | 104,536 | 104,716 | 2.60 | 17.0 |
+| traefik \* | 72,382 | 71,519 | 72,732 | 9.48 | 19.6 |
 
 \* its cores were more than 10% idle in most runs, so something other than its CPU set its number.
 
@@ -805,6 +529,10 @@ h1, rate limit with one bucket for every request, never rejecting.
 | httpd | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
 | lighttpd | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
 | sozu | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
+| squid | a cache; runs the cache scenarios only |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `h1-metrics`
 
@@ -812,12 +540,12 @@ h1, request metrics on, scraped every 5 s.
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| **upstreamer** | 415,845 | 413,558 | 415,956 | 0.69 | 3.0 |
-| nginx | 355,229 | 354,369 | 355,496 | 0.74 | 3.8 |
-| haproxy | 253,166 | 253,106 | 253,343 | 1.19 | 6.0 |
-| envoy | 107,911 | 106,929 | 108,283 | 2.54 | 16.5 |
-| traefik \* | 65,638 | 64,138 | 66,888 | 10.62 | 24.0 |
-| caddy | 61,883 | 61,704 | 62,824 | 9.37 | 28.5 |
+| **upstreamer** | 412,676 | 411,353 | 416,298 | 0.67 | 3.0 |
+| nginx | 351,379 | 350,137 | 353,153 | 0.78 | 3.8 |
+| haproxy | 251,810 | 250,155 | 252,601 | 1.20 | 6.0 |
+| envoy | 108,519 | 107,668 | 108,543 | 2.57 | 16.4 |
+| traefik \* | 64,899 | 64,324 | 65,386 | 10.79 | 23.9 |
+| caddy | 62,381 | 62,077 | 62,973 | 9.28 | 28.3 |
 
 \* its cores were more than 10% idle in most runs, so something other than its CPU set its number.
 
@@ -828,6 +556,10 @@ h1, request metrics on, scraped every 5 s.
 | httpd | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
 | lighttpd | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
 | sozu | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
+| squid | a cache; runs the cache scenarios only |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `h1-all`
 
@@ -835,11 +567,11 @@ h1, round robin over two health-checked origin addresses, per-client rate limit 
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| **upstreamer** | 399,281 | 399,131 | 402,030 | 0.70 | 3.2 |
-| nginx | 322,700 | 320,235 | 324,918 | 0.87 | 4.3 |
-| haproxy | 235,240 | 234,644 | 235,528 | 1.29 | 6.6 |
-| envoy | 99,347 | 98,524 | 99,885 | 2.70 | 18.1 |
-| traefik \* | 60,540 | 60,441 | 60,619 | 11.69 | 25.9 |
+| **upstreamer** | 398,440 | 396,807 | 400,001 | 0.69 | 3.2 |
+| nginx | 323,466 | 323,389 | 323,708 | 0.85 | 4.3 |
+| haproxy | 234,707 | 233,962 | 234,952 | 1.30 | 6.5 |
+| envoy | 100,516 | 99,654 | 100,754 | 2.79 | 17.9 |
+| traefik \* | 61,108 | 60,470 | 62,154 | 11.50 | 25.9 |
 
 \* its cores were more than 10% idle in most runs, so something other than its CPU set its number.
 
@@ -851,6 +583,10 @@ h1, round robin over two health-checked origin addresses, per-client rate limit 
 | httpd | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
 | lighttpd | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
 | sozu | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
+| squid | a cache; runs the cache scenarios only |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
 
 ### `h2-tls-all`
 
@@ -858,11 +594,11 @@ h2-tls, round robin over two health-checked origin addresses, per-client rate li
 
 | server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
 |---|--:|--:|--:|--:|--:|
-| **upstreamer** | 612,036 | 612,000 | 615,238 | 0.53 | 2.3 |
-| nginx | 305,526 | 305,152 | 307,111 | 0.99 | 5.0 |
-| haproxy | 225,086 | 223,141 | 226,877 | 1.42 | 7.2 |
-| envoy | 104,430 | 103,664 | 104,910 | 3.27 | 17.8 |
-| traefik | 44,880 | 44,094 | 45,239 | 13.77 | 40.1 |
+| **upstreamer** | 611,824 | 608,032 | 612,890 | 0.47 | 2.3 |
+| nginx | 306,502 | 305,908 | 307,339 | 1.04 | 4.9 |
+| haproxy | 223,272 | 222,731 | 223,991 | 1.46 | 7.3 |
+| envoy | 104,118 | 103,996 | 104,673 | 3.15 | 17.9 |
+| traefik | 44,518 | 44,253 | 44,567 | 14.33 | 40.3 |
 
 | left out | why |
 |---|---|
@@ -872,20 +608,214 @@ h2-tls, round robin over two health-checked origin addresses, per-client rate li
 | httpd | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
 | lighttpd | feature scenarios cover upstreamer, nginx, haproxy, caddy, envoy and traefik |
 | sozu | sozu 1.1.1 advertises only http/1.1 in ALPN; its HTTP/2 frontend is compiled out |
+| squid | a cache; runs the cache scenarios only |
+| trafficserver | a cache; runs the cache scenarios only |
+| upstreamer-disk | a cache; runs the cache scenarios only |
+| varnish | a cache; runs the cache scenarios only |
+
+### `cache-h1`
+
+h1, one 1 KiB response from the cache.
+
+| server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
+|---|--:|--:|--:|--:|--:|
+| **upstreamer** | 807,096 | 805,725 | 808,486 | 0.35 | 1.6 |
+| upstreamer-disk | 804,716 | 803,431 | 804,907 | 0.34 | 1.6 |
+| nginx | 451,455 | 446,322 | 452,191 | 0.58 | 3.5 |
+| haproxy | 406,031 | 403,435 | 407,379 | 0.70 | 3.9 |
+| trafficserver | 294,078 | 293,054 | 295,537 | 1.56 | 5.8 |
+| ferron | 252,531 | 251,809 | 254,892 | 1.35 | 6.9 |
+| varnish | 236,169 | 235,979 | 236,344 | 2.15 | 7.5 |
+| envoy ‡ | 179,695 | 179,361 | 180,283 | 1.61 | 10.1 |
+| httpd | 167,272 | 166,981 | 167,340 | 8.72 | 10.9 |
+| squid § | 141,119 | 141,100 | 141,137 | 1.85 | 12.0 |
+| caddy | 3,791 | 3,776 | 3,829 | 902.45 | 520.6 |
+
+‡ its vendor calls the feature this test measures unfinished.
+
+§ some of its runs failed a check, and the numbers are from the others.
+
+| left out | why |
+|---|---|
+| h2o | h2o has no cache for proxied responses |
+| lighttpd | lighttpd has no cache for proxied responses |
+| sozu | sozu has no response cache |
+| traefik | its HTTP cache middleware is part of Traefik Hub, not of the open source build |
+
+### `cache-h1-tls`
+
+h1-tls, one 1 KiB response from the cache.
+
+| server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
+|---|--:|--:|--:|--:|--:|
+| upstreamer-disk | 719,355 | 719,000 | 720,817 | 0.40 | 1.9 |
+| **upstreamer** | 717,993 | 717,767 | 718,420 | 0.38 | 1.9 |
+| nginx | 345,346 | 341,088 | 355,390 | 0.81 | 4.9 |
+| haproxy | 295,612 | 294,859 | 296,177 | 0.99 | 5.7 |
+| ferron | 231,259 | 225,920 | 231,405 | 1.35 | 7.7 |
+| trafficserver | 210,867 | 210,126 | 212,268 | 2.04 | 7.9 |
+| varnish | 206,362 | 202,209 | 207,918 | 3.33 | 8.7 |
+| envoy ‡ | 166,313 | 165,207 | 166,865 | 1.79 | 11.0 |
+| squid | 126,896 | 125,567 | 128,097 | 2.05 | 14.1 |
+| httpd | 121,257 | 120,981 | 121,352 | 14.64 | 15.1 |
+| caddy | 3,767 | 3,760 | 3,771 | 991.28 | 525.5 |
+
+‡ its vendor calls the feature this test measures unfinished.
+
+| left out | why |
+|---|---|
+| h2o | h2o has no cache for proxied responses |
+| lighttpd | lighttpd has no cache for proxied responses |
+| sozu | sozu has no response cache |
+| traefik | its HTTP cache middleware is part of Traefik Hub, not of the open source build |
+
+### `cache-h2-tls`
+
+h2-tls, one 1 KiB response from the cache.
+
+| server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
+|---|--:|--:|--:|--:|--:|
+| **upstreamer** † | 1,764,178 | 1,719,515 | 1,789,076 | 0.14 | 0.8 |
+| upstreamer-disk † | 1,762,401 | 1,749,284 | 1,767,666 | 0.14 | 0.8 |
+| nginx | 429,023 | 424,540 | 429,118 | 0.71 | 4.0 |
+| haproxy | 395,148 | 391,125 | 395,383 | 0.77 | 4.4 |
+| trafficserver | 232,094 | 229,655 | 234,077 | 2.27 | 8.4 |
+| ferron | 227,338 | 225,810 | 228,522 | 1.95 | 8.2 |
+| envoy ‡ | 198,882 | 198,263 | 200,000 | 1.48 | 9.8 |
+| httpd | 99,459 | 98,790 | 99,584 | 8.07 | 19.4 |
+| varnish | 77,601 | 77,472 | 79,010 | 6.52 | 23.3 |
+| caddy | 3,260 | 3,242 | 3,291 | 238.42 | 600.0 |
+
+† the load generator saturated, so this is a lower bound.
+
+‡ its vendor calls the feature this test measures unfinished.
+
+| left out | why |
+|---|---|
+| h2o | h2o has no cache for proxied responses |
+| lighttpd | lighttpd has no cache for proxied responses |
+| sozu | sozu has no response cache |
+| squid | squid has no HTTP/2 support |
+| traefik | its HTTP cache middleware is part of Traefik Hub, not of the open source build |
+
+### `cache-h3`
+
+h3, one 1 KiB response from the cache.
+
+| server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
+|---|--:|--:|--:|--:|--:|
+| upstreamer-disk | 1,130,310 | 1,128,289 | 1,132,218 | 0.35 | 1.6 |
+| **upstreamer** | 1,127,226 | 1,110,265 | 1,132,030 | 0.36 | 1.6 |
+| nginx | 518,965 | 517,502 | 522,341 | 0.59 | 3.7 |
+| haproxy | 281,100 | 274,710 | 284,216 | 2.76 | 6.5 |
+| envoy ‡ | 93,974 | 93,194 | 94,763 | 3.07 | 20.0 |
+| caddy | 3,054 | 3,008 | 3,055 | 197.50 | 645.0 |
+
+‡ its vendor calls the feature this test measures unfinished.
+
+| left out | why |
+|---|---|
+| ferron | ferron 2.7.0 sends STOP_SENDING (code 0) on every HTTP/3 request stream; h2load counts each request as failed |
+| h2o | h2o has no cache for proxied responses |
+| httpd | httpd has no HTTP/3 or QUIC support |
+| lighttpd | lighttpd has no cache for proxied responses |
+| sozu | sozu has no response cache |
+| squid | squid has no HTTP/3 or QUIC support |
+| traefik | its HTTP cache middleware is part of Traefik Hub, not of the open source build |
+| trafficserver | HTTP/3 is experimental in Traffic Server 9.2 and nixpkgs builds it without QUIC |
+| varnish | Varnish has no HTTP/3 or QUIC support |
+
+### `cache-64k`
+
+HTTP/1.1 over TLS 1.3, keep-alive, 32 connections, one 64 KiB response from the cache.
+
+| server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
+|---|--:|--:|--:|--:|--:|
+| upstreamer-disk | 137,646 | 136,843 | 137,706 | 0.31 | 10.5 |
+| **upstreamer** | 137,028 | 135,885 | 137,502 | 0.29 | 10.6 |
+| ferron | 79,985 | 38,957 | 80,025 | 0.54 | 21.0 |
+| trafficserver | 73,875 | 73,510 | 74,164 | 0.56 | 21.8 |
+| nginx | 73,116 | 72,808 | 73,187 | 0.49 | 22.5 |
+| varnish | 68,218 | 68,207 | 68,614 | 0.91 | 23.8 |
+| envoy ‡ | 63,379 | 63,121 | 63,437 | 0.61 | 26.0 |
+| haproxy | 61,602 | 61,383 | 61,703 | 0.90 | 26.0 |
+| httpd | 40,846 | 40,568 | 40,912 | 7.52 | 41.3 |
+| squid | 25,894 | 25,317 | 25,923 | 1.26 | 53.6 |
+| caddy | 2,992 | 2,952 | 3,022 | 49.41 | 642.3 |
+
+‡ its vendor calls the feature this test measures unfinished.
+
+| left out | why |
+|---|---|
+| h2o | h2o has no cache for proxied responses |
+| lighttpd | lighttpd has no cache for proxied responses |
+| sozu | sozu has no response cache |
+| traefik | its HTTP cache middleware is part of Traefik Hub, not of the open source build |
+
+### `cache-1m`
+
+large-response, one 1 MiB response from the cache.
+
+| server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
+|---|--:|--:|--:|--:|--:|
+| **upstreamer** | 9,579 | 9,533 | 9,595 | 4.07 | 155.1 |
+| upstreamer-disk | 8,213 | 8,204 | 8,278 | 4.45 | 187.7 |
+| trafficserver | 6,104 | 6,096 | 6,125 | 5.86 | 257.1 |
+| varnish | 6,041 | 6,038 | 6,094 | 16.00 | 259.0 |
+| nginx | 5,397 | 5,396 | 5,424 | 7.74 | 302.2 |
+| envoy ‡ | 5,190 | 5,174 | 5,204 | 7.63 | 314.8 |
+| haproxy | 4,346 | 4,345 | 4,352 | 8.41 | 347.0 |
+| httpd | 3,778 | 3,742 | 3,806 | 692.74 | 428.6 |
+| ferron \* | 3,197 | 3,186 | 6,328 | 10.16 | 260.5 |
+| squid § | 1,863 | 1,863 | 1,863 | 17.49 | 702.5 |
+| caddy | 1,339 | 1,328 | 1,350 | 114.30 | 1,332.9 |
+
+\* its cores were more than 10% idle in most runs, so something other than its CPU set its number.
+
+‡ its vendor calls the feature this test measures unfinished.
+
+§ some of its runs failed a check, and the numbers are from the others.
+
+| left out | why |
+|---|---|
+| h2o | h2o has no cache for proxied responses |
+| lighttpd | lighttpd has no cache for proxied responses |
+| sozu | sozu has no response cache |
+| traefik | its HTTP cache middleware is part of Traefik Hub, not of the open source build |
+
+### `cache-h1-many`
+
+h1, 10,000 distinct 1 KiB responses from the cache, their popularity Zipf with exponent 0.8.
+
+| server | req/s | lowest | highest | p99 ms | proxy CPU µs/req |
+|---|--:|--:|--:|--:|--:|
+| **upstreamer** | 752,333 | 752,275 | 752,863 | 0.41 | 1.8 |
+| upstreamer-disk | 719,099 | 718,666 | 719,539 | 0.42 | 2.0 |
+| nginx | 413,358 | 412,839 | 414,148 | 0.66 | 4.0 |
+| haproxy | 395,309 | 394,355 | 395,773 | 0.74 | 4.2 |
+| trafficserver | 291,618 | 291,614 | 294,492 | 1.71 | 6.0 |
+| ferron | 251,526 | 248,762 | 253,286 | 1.19 | 7.2 |
+| varnish | 235,596 | 235,442 | 237,131 | 2.18 | 7.7 |
+| envoy ‡ | 175,842 | 174,964 | 175,987 | 1.63 | 10.7 |
+| httpd | 165,064 | 163,835 | 165,667 | 9.35 | 11.4 |
+| caddy | 2,188 | 2,031 | 2,195 | 1,274.54 | 939.3 |
+
+‡ its vendor calls the feature this test measures unfinished.
+
+| left out | why |
+|---|---|
+| h2o | h2o has no cache for proxied responses |
+| lighttpd | lighttpd has no cache for proxied responses |
+| sozu | sozu has no response cache |
+| squid | squid's shared memory cache keeps one object per hash slot and has one slot per 32 KiB of cache_mem, so at 1 GiB about a quarter of 10,000 objects displace each other |
+| traefik | its HTTP cache middleware is part of Traefik Hub, not of the open source build |
 
 ## Method and fairness
 
-- **Same network, mix and ladder for every server.** Paths change only the addresses in the configs, and each competitor keeps its vendor-documented production settings (`nix run .#bench -- tuning`).
-- **Repetitions.** Three, interleaved: each repetition runs every server once, in an order rotated by one, behind a gate that waits for the host to be quiet. A climb the host or the network disturbed is run again; every attempt stays in the records.
+- **Same network and requests for every server.** Paths change only the addresses in the configs, and each competitor keeps its vendor-documented production settings (`nix run .#bench -- tuning`).
+- **Repetitions.** Three, interleaved: each repetition runs every server once, in an order rotated by one, behind a gate that waits for the host to be quiet. A run the host or the network disturbed is run again; every attempt stays in the records.
 - **MTU 1,500.** Loopback's 65,536-byte packets let some QUIC stacks send datagrams no network carries; at 1,500 every stack sends at most 1,472-byte UDP payloads, and TCP servers keep GSO as they would behind a NIC.
-- **Delayed paths segment in software.** tbf cuts every GSO packet into wire frames before netem delays or drops it, charged to the sender. The cost is the same per byte for every server, but CPU per request on `inet` and `inet-tail` is not comparable with `lan`.
-- **Where the packet work runs.** On a delayed path netem releases each direction's packets from a timer on the CPU that queued them, so receive work and the ACK-clocked TCP sends it triggers run in softirq on the load generator's and the proxy's CPUs, charged to no cgroup. TCP servers' CPU per request on delayed paths leaves that work out; QUIC servers send from their own processes and carry it. Receive packet steering would move it to a CPU of its own, but it needs CAP_NET_ADMIN in the host's initial namespace, and the harness runs without root. Each record holds every role's softirq share and softirqs per second.
-- **GRO is off** on the edge link: receivers see wire-sized frames and acknowledge every second one, more often than behind a NIC with GRO. Servers with costlier ACK processing pay more.
-- **Client libraries.** BoringSSL (also envoy's TLS), the `h2` crate (also ferron's HTTP/2, through hyper) and quiche (no server's). No upstreamer library is on the client side. quiche's QPACK uses no dynamic table, so HTTP/3 headers are larger than a browser's for every server.
-- **TLS resumption** at 40% helps servers that issue and accept tickets, as their deployments would; a server configured without tickets pays full handshakes.
-- **Ports to the origin.** Every proxy has one address to reach the origin's one address from, so it has 28,232 local ports, and one whose connection closed stays taken for a minute. sozu opens an origin connection for each client connection. In the page loads over HTTP/1.1 it runs out of ports, marks the origin as down and fails requests, so its number there is that limit and not its speed.
-- **h2o in `h3`.** Its cores are idle about 95% of the time there: each of the 256 requests in flight takes about 25 ms. The page loads over HTTP/3 show what it does when many connections come and go.
-- **The client's ceiling.** The ladder stops at the highest rate the client sustains against its own sink, measured through the proxy's namespace. How late the client sends also depends on how a server paces its responses, so it can fall behind below that rate. Either way the capacity is a lower bound.
+- **h2o in `h3`.** Its cores are idle about 95% of the time there: each of the 256 requests in flight takes about 25 ms.
 
 ## Running it
 

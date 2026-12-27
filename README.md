@@ -27,20 +27,11 @@ a feature no step names is absent from the compiled plan. a config with one orig
 
 ## how fast
 
-upstreamer against nginx, haproxy, caddy, envoy, traefik, h2o, apache httpd, lighttpd, sozu and ferron, measured with `nix run .#bench` on an i9-13900K running nixos. the proxy gets two cores, like the machines it runs on in production, and the origin and the load generator get cores of their own. every server presents the same certificate and runs the settings its vendor documents, and every proxy forwards to the same origin. upstreamer is built from commit `d0f20f2d`, which has the same proxy code as release 0.11.0.
+upstreamer against nginx, haproxy, caddy, envoy, traefik, h2o, apache httpd, lighttpd, sozu and ferron, measured with `nix run .#bench` on an i9-13900K running nixos. the proxy gets two cores, like the machines it runs on in production, and the origin and the load generator get cores of their own. every server presents the same certificate and runs the settings its vendor documents, and every proxy forwards to the same origin. upstreamer is release 0.19.1.
 
 the build measured is the nix package. the linux programs of a release are the same code linked statically, and no number here comes from one. compared with the package on github's runners, they served between 1.2% fewer and 2.5% more requests per second, and a second copy of the package differed from the first by up to 1.7%.
 
-the first test loads pages. simulated browsers connect, fetch a page's worth of files of mixed sizes and leave. the load goes up in steps until the server fails requests, falls behind or gets slow. the bar is the highest load it sustained.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/img/page-load-dark.svg">
-  <img alt="bar charts of the page requests per second each server sustained, for http/1.1, http/2 and http/3, on the same network and 40 ms away. upstreamer is first in five of the six, and h2o is ahead of it over http/2 from 40 ms away, where both are lower bounds." src="docs/img/page-load-light.svg">
-</picture>
-
-≥ means the test client reached its own limit first, so the server can do at least that much. over http/2 from 40 ms away that happened with both h2o and upstreamer, so that panel has no winner.
-
-the second test repeats one kind of request as fast as the server answers it.
+each test repeats one kind of request as fast as the server answers it.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/img/benchmarks-dark.svg">
@@ -49,18 +40,38 @@ the second test repeats one kind of request as fast as the server answers it.
 
 | what | upstreamer | best of the rest | difference |
 |---|--:|--:|--:|
-| http/1.1 | 420,270 | 353,052 (nginx) | +19% |
-| http/1.1 over tls | 386,125 | 278,268 (sozu) | +39% |
-| http/2 | 664,121 | 388,624 (h2o) | +71% |
-| http/3 | 501,118 | 361,468 (nginx) | +39% |
-| static file, http/2 | ≥ 1,793,277 | 1,577,410 (h2o) | at least +14% |
-| a new tls connection per request | 30,919 | 21,857 (h2o) | +41% |
-| 1 MiB uploads, http/1.1 over tls | 8,191 | 5,348 (sozu) | +53% |
-| 1 MiB responses, http/1.1 over tls | 8,270 | 5,703 (sozu) | +45% |
-| 1 MiB responses, http/3 | 4,424 | 3,585 (nginx) | +23% |
-| memory for 10,000 idle tls connections | 19.7 MiB | 67.0 MiB (h2o) | 71% less |
+| http/1.1 | 418,192 | 355,004 (nginx) | +18% |
+| http/1.1 over tls | 383,717 | 276,555 (sozu) | +39% |
+| http/2 | 661,321 | 390,653 (h2o) | +69% |
+| http/3 | 487,440 | 359,098 (nginx) | +36% |
+| static file, http/2 | ≥ 1,764,677 | 1,581,081 (h2o) | at least +12% |
+| a new tls connection per request | 30,977 | 21,900 (h2o) | +41% |
+| 1 MiB uploads, http/1.1 over tls | 8,225 | 5,344 (sozu) | +54% |
+| 1 MiB responses, http/1.1 over tls | 8,229 | 5,672 (sozu) | +45% |
+| 1 MiB responses, http/3 | 4,378 | 3,579 (nginx) | +22% |
+| memory for 10,000 idle tls connections | 20.9 MiB | 67.2 MiB (h2o) | 69% less |
 
-each number is the median of three runs, in requests per second except the last row. two bars say less about the server than they seem to. sozu opens an origin connection for every client connection, so it runs out of local ports in the page loads. h2o sits about 95% idle in the http/3 test and does much better with http/3 pages. [docs/benchmarks.md](docs/benchmarks.md) has every server's numbers with their latency, cpu and memory, the machine and the versions, and how to run it yourself.
+each number is the median of three runs, in requests per second except the last row. ≥ means the load generator reached its own limit first, so the server can do at least that much. h2o sits about 95% idle in the http/3 test, waiting about 25 ms for each answer, so its bar there is no measure of what its cores can do.
+
+with a [response cache](docs/config.md#response-cache) the origin sits out. every response is stored before the test starts, and what's left is how fast a server hands out what it already has. varnish, apache traffic server and squid join for this one, and servers without a cache of their own are not in it.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/img/cache-dark.svg">
+  <img alt="bar charts of the requests per second each server answered from its cache in six tests. upstreamer is first in all six, with its cache in memory and on disk." src="docs/img/cache-light.svg">
+</picture>
+
+| from the cache | upstreamer | best of the rest | difference |
+|---|--:|--:|--:|
+| 1 KiB, http/1.1 over tls | 717,993 | 345,346 (nginx) | +108% |
+| 1 KiB, http/2 | ≥ 1,764,178 | 429,023 (nginx) | at least +311% |
+| 1 KiB, http/3 | 1,127,226 | 518,965 (nginx) | +117% |
+| 1 KiB, one of 10,000, http/1.1 | 752,333 | 413,358 (nginx) | +82% |
+| 64 KiB, http/1.1 over tls | 137,028 | 79,985 (ferron) | +71% |
+| 1 MiB, http/1.1 over tls | 9,579 | 6,104 (traffic server) | +57% |
+
+upstreamer's column is its cache in memory. `upstreamer-disk` in the chart keeps the bodies in files, which the system has in memory anyway while they are in use, so it answers about as fast: 4% slower with 10,000 responses to pick from and 14% slower with 1 MiB ones. nothing here waits for a disk.
+
+[docs/benchmarks.md](docs/benchmarks.md) has every server's numbers with their latency, cpu and memory, the machine and the versions, and how to run it yourself.
 
 ## nixos
 
