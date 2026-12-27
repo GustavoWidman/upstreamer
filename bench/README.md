@@ -162,6 +162,13 @@ netem sees it, and its 1 Tbit/s rate never shapes. Loss then falls on wire
 packets whatever a server batches. A path without delay or loss has no qdisc:
 GSO packets cross the veth whole, as a NIC with TSO and GRO delivers them.
 
+A qdisc is one lock, which every CPU that sends would wait for, the proxy's
+behind the load generator's too: with one on each end of the link, `direct`
+ended at 54,000 requests/s over HTTP/2 on `inet` on the bench host while a third
+of the load generator's CPU time was idle. Each end therefore has 16 transmit
+queues with a tbf and a netem of their own under `mq`, and a flow keeps to one
+of them by its hash.
+
 No root is needed. A holder process (`harness/netns.py`) creates a user
 namespace that maps the invoking user to its root, the three network
 namespaces, and a nested user namespace that maps the user to itself. `ip` and

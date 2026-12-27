@@ -23,6 +23,12 @@ qdisc counters count wire packets. netem holds each packet for the delay, so its
 every packet in flight on the link; its limit is far above that at any rate the host reaches,
 and every run compares netem's drops with the loss the profile asks for.
 
+A qdisc is one lock. With a single one on each end, every CPU that sends waits for the others,
+the proxy's for the load generator's too, and the link ends near 1.4 million TCP packets/s on
+the bench host. So each end has EDGE_QUEUES transmit queues with a tbf and a netem of their own
+under mq, as a NIC has a queue per CPU. A flow keeps to one queue, by its hash. The queues share
+nothing, so the path still has no bottleneck and draws its loss for each packet alone.
+
 A profile without delay or loss has no qdisc on the edge link: GSO packets cross the veth
 whole, as a NIC with TSO and GRO would deliver them, and the MTU alone bounds TCP's segments
 and QUIC's datagrams.
@@ -42,6 +48,7 @@ import json
 import math
 import subprocess
 import sys
+from collections import Counter
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -65,7 +72,9 @@ PREFIX = 24
 # of ports or holds every TIME_WAIT. They are secondary addresses, so a tool that does not bind
 # still sends from 10.71.0.2.
 SOURCE_POOL = ("10.71.0", 3, 252)
-# The edge qdisc: tbf only segments (a 1 Tbit/s rate never throttles), netem delays and drops.
+# Transmit queues on each end of an edge link with qdiscs.
+EDGE_QUEUES = 16
+# The qdiscs of each: tbf only segments (a 1 Tbit/s rate never throttles), netem delays and drops.
 TBF_RATE = "1000gbit"
 ETHERNET_HEADER = 14
 # Packets netem may hold. At 1500 bytes and a 75 ms one-way delay this is 18 GB/s in flight in
@@ -453,17 +462,22 @@ class Namespaces(Network):
     def _setup(self) -> None:
         ip, tc, p = self._ip(), self._tc(), self.profile
         cmds = [{"role": role, "argv": [ip, "link", "set", "lo", "up"]} for role in ROLES]
-        edge = {"role": "proxy", "argv": [ip, "link", "add", EDGE, "type", "veth", "peer", "name", EDGE, "netns", str(self.pid("client"))]}
-        back = {"role": "proxy", "argv": [ip, "link", "add", BACK, "type", "veth", "peer", "name", BACK, "netns", str(self.pid("origin"))]}
+
+        def link(name: str, peer: str, queues: int = 1) -> dict:
+            end = [name, "numtxqueues", str(queues), "numrxqueues", str(queues)]
+            return {"role": "proxy", "argv": [ip, "link", "add", *end, "type", "veth",
+                                              "peer", "name", *end, "netns", str(self.pid(peer))]}
+
         if p.netem:
             def steer(role: str, cpus: tuple[int, ...]) -> dict:
                 return {"role": role, "write": RPS_DEFAULT, "value": cpumask(cpus)}
 
             # The edge link's ends take the mask as they are created; the backend link has no
             # netem and gets none.
-            cmds += [steer("client", self._steer_to), steer("proxy", self._steer_to), edge, steer("proxy", ()), back]
+            cmds += [steer("client", self._steer_to), steer("proxy", self._steer_to), link(EDGE, "client", EDGE_QUEUES),
+                     steer("proxy", ()), link(BACK, "origin")]
         else:
-            cmds += [edge, back]
+            cmds += [link(EDGE, "client"), link(BACK, "origin")]
         for (role, dev), addr in ADDRESSES.items():
             cmds += [
                 {"role": role, "argv": [ip, "addr", "add", f"{addr}/{PREFIX}", "dev", dev]},
@@ -489,18 +503,21 @@ class Namespaces(Network):
                 netem += ["delay", f"{p.one_way_ms:g}ms"]
             if p.loss_pct:
                 netem += ["loss", f"{p.loss_pct:g}%"]
+            tbf = ["tbf", "rate", TBF_RATE, "burst", str(p.mtu + ETHERNET_HEADER), "limit", "1000000"]
             for role in ("proxy", "client"):
-                cmds += [
-                    {"role": role, "argv": [tc, "qdisc", "add", "dev", EDGE, "root", "handle", "1:", "tbf",
-                                            "rate", TBF_RATE, "burst", str(p.mtu + ETHERNET_HEADER), "limit", "1000000"]},
-                    {"role": role, "argv": [tc, "qdisc", "add", "dev", EDGE, "parent", "1:1", "handle", "10:", *netem]},
-                ]
+                def add(parent: list[str], handle: int, qdisc: list[str]) -> dict:
+                    return {"role": role, "argv": [tc, "qdisc", "add", "dev", EDGE, *parent, "handle", f"{handle:x}:", *qdisc]}
+
+                cmds.append(add(["root"], 1, ["mq"]))
+                for queue in range(1, EDGE_QUEUES + 1):
+                    segment, delay = 0x100 + queue, 0x200 + queue
+                    cmds += [add(["parent", f"1:{queue:x}"], segment, tbf), add(["parent", f"{segment:x}:1"], delay, netem)]
         self.run(cmds)
 
     def counters(self) -> dict:
-        """Packet and drop counters of every link end and edge qdisc, the host's backlog drops, the
-        datagrams each role's sockets took and dropped, and the TCP segments each role received
-        out of order."""
+        """Packet and drop counters of every link end and of each end's edge qdiscs, summed over its
+        queues, the host's backlog drops, the datagrams each role's sockets took and dropped, and
+        the TCP segments each role received out of order."""
         ip, tc = self._ip(), self._tc()
         cmds = [{"role": role, "argv": [ip, "-s", "-j", "link", "show"]} for role in ROLES]
         # /proc/thread-self, not /proc/net: a process may hold threads in several namespaces.
@@ -526,7 +543,8 @@ class Namespaces(Network):
         for role, r in zip(("proxy", "client"), res[3 * len(ROLES):]):
             for q in json.loads(r["stdout"]):
                 if q.get("kind") in ("netem", "tbf"):
-                    qdiscs[f"{role}/{q['kind']}"] = {k: q.get(k, 0) for k in ("packets", "bytes", "drops", "overlimits", "requeues", "qlen", "backlog")}
+                    total = qdiscs.setdefault(f"{role}/{q['kind']}", Counter())
+                    total.update({k: q.get(k, 0) for k in ("packets", "bytes", "drops", "overlimits", "requeues", "qlen", "backlog")})
         return {"softnet_dropped": softnet_dropped(), "links": links, "udp": udp, "tcp": tcp, "qdiscs": qdiscs}
 
     def window(self, before: dict | None, after: dict | None) -> tuple[dict | None, list[str]]:
