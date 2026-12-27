@@ -92,7 +92,7 @@ in
         records = [r for r in map(json.loads, lines) if r["label"] == "net"]
         print(json.dumps([{k: r.get(k) for k in ("scenario", "status", "flags", "network")} for r in records], indent=2))
         assert sorted(r["scenario"] for r in records) == sorted("${scenarios}".split(",")), "a scenario has no record"
-        broken = {"failed", "errors", "work_mismatch", "loadgen_failed", "packet_drops", "netem_overdrop"}
+        broken = {"failed", "errors", "work_mismatch", "loadgen_failed", "packet_drops", "netem_overdrop", "reordered"}
         for r in records:
             assert r["status"] == "ok", f"{r['scenario']}: {r.get('failure')}"
             assert r["path"]["rtt_ms"] == 10, f"{r['scenario']}: path {r['path']}"

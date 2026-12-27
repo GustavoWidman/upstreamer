@@ -561,7 +561,7 @@ def main(a, prepare_upstreamer) -> None:
         for path_name in [p for p in a.paths.split(",") if p]:
             path = path_profile(path_name)
             slug = path.name.replace(":", "_")
-            net = open_network(path, session.dir / f"network-{slug}.log")
+            net = open_network(path, session.dir / f"network-{slug}.log", profile.loadgen)
             runner = Runner(session, net)
             targets = session.dir / f"origin-targets-{slug}.log" if a.log_targets else None
             try:

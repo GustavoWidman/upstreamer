@@ -7,7 +7,7 @@ from pathlib import Path
 from harness import ladder
 from harness import client
 from harness.client import disturbed, failures_allowed, sustained
-from harness.network import path_profile, time_wait, udp_counters
+from harness.network import path_profile, protocol_counters, time_wait
 from harness.report import capacity_index, rung_sustained
 from harness.schedule import Gate, climb_s, parse_deadline
 from harness.tests.records import rung
@@ -160,7 +160,7 @@ class DelayedPath(unittest.TestCase):
 
     def test_datagrams_the_client_drops(self):
         snmp = "Ip: Forwarding\nIp: 1\nUdp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors\nUdp: 99990 0 0 7 10\n"
-        udp = udp_counters(snmp)
+        udp = protocol_counters(snmp, "Udp")
         self.assertEqual((udp["InDatagrams"], udp["OutDatagrams"], udp["RcvbufErrors"]), (99990, 7, 10))
         self.assertAlmostEqual(client.dropped_share(udp), 1e-4)
         self.assertEqual(client.dropped_share(None), 0.0)
@@ -248,15 +248,11 @@ class Deadline(unittest.TestCase):
 
 
 class Paths(unittest.TestCase):
-    def test_options(self):
-        p = path_profile("inet:gro=on")
-        self.assertTrue(p.gro)
-        self.assertEqual(p.rtt_ms, 40)
-        self.assertEqual(p.as_dict()["gro"], True)
-        self.assertNotIn("gro", path_profile("inet").as_dict())
-        p = path_profile("custom:rtt=20:gro=on")
-        self.assertTrue(p.gro and p.rtt_ms == 20)
-        for bad in ("loopback:gro=on", "inet:rtt=5", "inet:gro=yes", "inet:wire=on", "nowhere"):
+    def test_names(self):
+        self.assertEqual(path_profile("inet").rtt_ms, 40)
+        p = path_profile("custom:rtt=20:loss=1")
+        self.assertEqual((p.rtt_ms, p.loss_pct, p.mtu), (20, 1, 1500))
+        for bad in ("inet:rtt=5", "custom:wire=on", "custom:rtt", "custom:mtu=9001", "nowhere"):
             with self.assertRaises(SystemExit, msg=bad):
                 path_profile(bad)
 

@@ -186,31 +186,26 @@ loss plus four standard deviations (binomial), else the run is flagged
 `netem_overdrop`; any drop by a link, by tbf or by a CPU's input backlog flags
 it `packet_drops`. Both make the run invalid.
 
-Receive processing stays where loopback puts it: in softirq on the CPU that
-sent the packet, and no NIC interrupt exists to spread the work. Receive packet
-steering could hand it to a CPU of its own, but a network namespace that a
-user namespace owns cannot set it: writing a device's `rps_cpus` needs
-CAP_NET_ADMIN in the initial user namespace (`store_rps_map` in
-`net/core/net-sysfs.c`), and from the harness's namespaces it fails with
-EPERM. A namespace of the path's own between the client and the proxy would
-not help either: without steering, its forwarding and netem's timers still
-run on the CPU that queued each packet. The `vm-bench-client` test prints that
-write's result and each role's softirq share on a delayed path.
+On `loopback` and `lan` a packet is received where it was sent: in softirq on
+the sender's CPU, since no NIC interrupt exists to spread the work.
 
-A path takes options after its name: `inet:gro=on` turns on generic receive
-offload on the edge link's two ends. It is off by default, so receivers see
-wire-sized frames and acknowledge every second one; with it on they see
-coalesced segments, as behind a NIC with GRO, and acknowledge less often.
-Whether that changes a server's numbers is measured, not assumed: on the bench
-host,
-
-    nix run .#bench -- netcheck --paths inet,inet:gro=on --profile fleet
-    nix run .#bench -- client --servers upstreamer,nginx,haproxy --paths inet,inet:gro=on \
-      --protocols h1,h2 --profile fleet --ladder 2000x6 --label gro
-
-compares the two: netcheck shows the frames and segments each way, and the
-client runs show proxy CPU per request and latency at each rate with and
-without it.
+A path with delay or loss hands each packet over later, on whichever CPU runs
+the edge qdisc at that moment, and veth queues it for that same CPU to receive.
+Two packets of one flow handed over by two CPUs race, and the later one can
+win. At 8,000 HTTP/2 requests/s over `inet` on the bench host, 4% of the
+packets the client received were TCP segments ahead of an earlier one; QUIC
+takes a packet that three others overtook for lost and halves its rate. So both
+ends of the edge link use receive packet steering: every flow's packets go to
+one of the load generator's CPUs, picked by the flow's hash, and none
+overtakes another. The proxy's CPUs then do not receive for the client.
+Writing a device's `rps_cpus` needs CAP_NET_ADMIN in the initial user namespace
+(`store_rps_map` in `net/core/net-sysfs.c`), but the root of a network
+namespace may write its `net.core.rps_default_mask`, which every device created
+afterwards takes: the harness sets it in the client's and the proxy's
+namespaces before it creates the edge link, and clears it before the backend
+link. That needs Linux 6.3 with `CONFIG_RPS`. A run on a path with delay and no
+loss in which more than one packet in 10,000 still arrived out of order carries
+the note `reordered`.
 
 ### netcheck
 
@@ -488,30 +483,25 @@ a server run is meaningful up to it.
 - quiche's QPACK never uses a dynamic table, so HTTP/3 headers travel as
   static-table references and literals for every server.
 - accept-encoding advertises gzip, deflate, br and zstd, as Chrome does; no
-- The client's QUIC sends requests under BBR, not quiche's default CUBIC, which
-  grows its window only when the last flight filled it: quiche sends a request
-  whole or not at all, so requests of most sizes would leave a gap and stay at
-  ten datagrams a round trip. It governs the requests alone; a server's own
-  congestion control governs its responses.
   server's config enables response compression, so it costs every server the
   same header bytes and nothing more.
 - quiche acknowledges every second ack-eliciting packet or after its 25 ms
   maximum ack delay, QUIC's defaults; a server's own acknowledgement and pacing
   choices show up in HTTP/3 latency.
+- The client's QUIC sends requests under BBR, not quiche's default CUBIC, which
+  grows its window only when the last flight filled it: quiche sends a request
+  whole or not at all, so requests of most sizes would leave a gap and stay at
+  ten datagrams a round trip. It governs the requests alone; a server's own
+  congestion control governs its responses.
 - TLS certificate verification is off on the client: every server pays the
   same signature, and the client skips chain checks no server can influence.
-- On a path with delay, TCP's ACK-clocked sending runs in softirq on the vCPU
-  that delivers each ACK: the load generator's. netem releases the client's
-  ACKs from a timer on the vCPU that queued them, and the proxy's TCP sends its
-  next segments, through tbf and its own netem, in that same softirq. That work
-  is charged to no cgroup, so it is missing from the proxy's CPU per request
-  over TCP and not over QUIC, whose servers send from their own processes.
-  The proxy's vCPU does the same for the other direction, also outside its
-  cgroup. In the CI VM, HTTP/1.1 at 200 requests/s over a 20 ms path spent
-  23% of the load generator's vCPU and 21% of the proxy's in softirq, and 2%
-  of the origin's. `usage.<role>.softirq_frac` in each record shows how much
-  there was; see [Network paths](#network-paths) for why it cannot be moved
-  without root.
+- On a path with delay, TCP's ACK-clocked sending runs in softirq on the CPU
+  that receives each ACK, which is one of the load generator's
+  ([Network paths](#network-paths)): the proxy's TCP sends its next segments,
+  through tbf and its own netem, in that same softirq. That work is charged to
+  no cgroup, so it is missing from the proxy's CPU per request over TCP and not
+  over QUIC, whose servers send from their own processes.
+  `usage.<role>.softirq_frac` in each record shows how much there was.
 
 ## Mix cells
 
@@ -912,7 +902,8 @@ A run is valid only without these:
 Informational: `proxy_below_saturation` (proxy vCPUs over 10% idle in closed
 loop, so the proxy was not the limiter), `origin_saturated` (origin vCPUs
 under 20% idle), `loadgen_lagged` (`bench/client` sent later than it aims to),
-`rate_missed` (open loop achieved under 95% of the target; excluded from open-loop
+`reordered` (TCP segments overtook each other on a path that lost none:
+[Network paths](#network-paths)), `rate_missed` (open loop achieved under 95% of the target; excluded from open-loop
 ranking).
 
 ## Report

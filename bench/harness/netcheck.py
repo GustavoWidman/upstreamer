@@ -214,7 +214,7 @@ def run_path(session: Session, path_name: str, profile: t.Profile, server) -> li
         checks.add("network", False, "the loopback path has no emulated network to check")
         return checks.results
     try:
-        net = open_network(path, session.dir / f"network-{path.name.replace(':', '_')}.log")
+        net = open_network(path, session.dir / f"network-{path.name.replace(':', '_')}.log", profile.loadgen)
     except NetworkError as e:
         checks.add("network", False, str(e))
         return checks.results

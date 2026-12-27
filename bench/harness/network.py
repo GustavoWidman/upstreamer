@@ -27,20 +27,26 @@ A profile without delay or loss has no qdisc on the edge link: GSO packets cross
 whole, as a NIC with TSO and GRO would deliver them, and the MTU alone bounds TCP's segments
 and QUIC's datagrams.
 
-A path takes the option `gro=on|off` as a suffix, as in `inet:gro=on`: on turns on GRO where
-the client and the proxy receive from the edge link, so a receiver coalesces the wire frames of
-a flow as a NIC with GRO would, and acknowledges them together. Off by default: each frame
-reaches TCP on its own.
+A path with delay keeps the packets of a flow in order by receive packet steering. netem hands
+its due packets over on whichever CPU runs the qdisc at that moment, and veth queues them for
+that CPU to receive: two packets of one flow handed over by two CPUs race, and the later one can
+win. TCP then acknowledges out of order, and QUIC takes a packet overtaken by three for lost and
+halves its rate. Both ends of the edge link steer every flow to one CPU by its hash, among the
+load generator's, so no packet of a flow passes another and the proxy's CPUs do not receive for
+the client. Writing a device's `rps_cpus` needs CAP_NET_ADMIN in the host's own user namespace,
+but a network namespace has a default mask that its root may write, and every device created
+after that takes it.
 """
 
 import json
 import math
 import subprocess
 import sys
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .tools import tool
+from .topology import cpumask
 
 LOCAL = "127.0.0.1"
 ROLES = ("client", "proxy", "origin")
@@ -70,11 +76,17 @@ NETEM_LIMIT = 1_000_000
 DROP_SIGMAS = 4
 # The UDP counters kept: datagrams sent and delivered, and those a full socket buffer dropped.
 UDP_KEPT = ("OutDatagrams", "InDatagrams", "RcvbufErrors")
+# The TCP counter kept: segments that arrived ahead of one still missing.
+TCP_KEPT = ("TCPOFOQueue",)
+# On a path with delay and no loss, the share of a role's packets that may arrive that way before
+# the run is flagged: the path should hand every flow over in order.
+REORDERED_MAX = 1e-4
+# The mask of CPUs a network namespace's new devices steer the packets they receive to.
+RPS_DEFAULT = "/proc/sys/net/core/rps_default_mask"
 # Kernel modules each kind of path needs, and what fails without them.
 VETH = "veth"
 TBF = "sch_tbf"
 NETEM = "sch_netem"
-OPTIONS = {"gro"}
 
 
 @dataclass(frozen=True)
@@ -86,7 +98,6 @@ class PathProfile:
     rtt_ms: float = 0.0
     loss_pct: float = 0.0
     sources: tuple[str, ...] = ()
-    gro: bool = False
 
     @property
     def netem(self) -> bool:
@@ -119,11 +130,7 @@ class PathProfile:
         return (VETH, TBF, NETEM) if self.netem else (VETH,)
 
     def as_dict(self) -> dict:
-        # The options appear only when on, so records of a default path read as they always did.
-        return {
-            k: v for k, v in asdict(self).items()
-            if k not in ("description", "sources") and not (k in OPTIONS and not v)
-        }
+        return {k: v for k, v in asdict(self).items() if k not in ("description", "sources")}
 
 
 LOOPBACK = PathProfile(
@@ -180,42 +187,28 @@ PATHS = {
 }
 
 
-def _switch(name: str, key: str, value: str) -> bool:
-    if value not in ("on", "off"):
-        raise SystemExit(f"path {name!r}: {key} takes on or off, not {value!r}")
-    return value == "on"
-
-
 def path_profile(name: str) -> PathProfile:
     """A named path profile, or an ad-hoc one written as `custom:rtt=40:loss=0.5:mtu=1500`
-    (round trip in ms, loss in percent per direction; omitted values are 0 and 1500). Either
-    takes the option `gro=on|off`, as in `inet:gro=on`. Ad-hoc paths exist
-    for harness checks, not baselines."""
+    (round trip in ms, loss in percent per direction; omitted values are 0 and 1500). Ad-hoc
+    paths exist for harness checks, not baselines."""
     if name in PATHS:
         return PATHS[name]
     base, *pairs = name.split(":")
-    if base != "custom" and base not in PATHS:
+    if base != "custom":
         raise SystemExit(f"unknown path {name!r}; known: {', '.join(PATHS)} or custom:rtt=..:loss=..:mtu=..")
     try:
         values = dict(kv.split("=") for kv in pairs)
     except ValueError:
         raise SystemExit(f"path {name!r}: write each value as key=value") from None
-    allowed = OPTIONS | ({"rtt", "loss", "mtu"} if base == "custom" else set())
+    allowed = {"rtt", "loss", "mtu"}
     unknown = set(values) - allowed
     if unknown:
         raise SystemExit(f"path {name!r}: unknown keys {sorted(unknown)}; known: {', '.join(sorted(allowed))}")
-    options = {k: _switch(name, k, values[k]) for k in OPTIONS if k in values}
-    if base != "custom":
-        named = PATHS[base]
-        if not named.namespaced and any(options.values()):
-            raise SystemExit(f"path {name!r}: {base} has no edge link to set options on")
-        return replace(named, name=name, **options)
     mtu = int(values.get("mtu", 1500))
     if not 1280 <= mtu <= 9000:
         raise SystemExit(f"path {name!r}: MTU {mtu} outside 1280..9000")
     return PathProfile(
         name, "ad-hoc path", mtu=mtu, rtt_ms=float(values.get("rtt", 0)), loss_pct=float(values.get("loss", 0)),
-        **options,
     )
 
 
@@ -233,9 +226,10 @@ def softnet_dropped() -> int:
     return total
 
 
-def udp_counters(snmp: str) -> dict[str, int]:
-    """The UDP counters of a /proc/net/snmp: a line of names, then a line of values."""
-    names, values = (line.split()[1:] for line in snmp.splitlines() if line.startswith("Udp:"))
+def protocol_counters(text: str, protocol: str) -> dict[str, int]:
+    """One protocol's counters in a /proc/net/snmp or netstat, such as `Udp` or `TcpExt`: a line
+    of names, then a line of values."""
+    names, values = (line.split()[1:] for line in text.splitlines() if line.startswith(f"{protocol}:"))
     return dict(zip(names, map(int, values)))
 
 
@@ -328,8 +322,9 @@ class Namespaces(Network):
     client_host = ADDRESSES["client", EDGE]
     client_sources = f"{SOURCE_POOL[0]}.{SOURCE_POOL[1]}-{SOURCE_POOL[2]}"
 
-    def __init__(self, profile: PathProfile, log: Path):
+    def __init__(self, profile: PathProfile, log: Path, steer_to: tuple[int, ...]):
         super().__init__(profile)
+        self._steer_to = steer_to
         self._log_path = log
         self._log = log.open("ab")
         self.holder = subprocess.Popen(
@@ -436,6 +431,11 @@ class Namespaces(Network):
                 missing.append((module, res["stderr"].strip()))
         if denied:
             raise NetworkError("; ".join(denied) + _permission_hint("not permitted"))
+        if self.profile.netem and self.run([{"role": "proxy", "read": RPS_DEFAULT, "check": False}])[0]["rc"]:
+            raise NetworkError(
+                f"the {self.profile.name} path steers each flow's packets to one CPU through {RPS_DEFAULT}, which "
+                f"this kernel does not have: it takes Linux 6.3 with CONFIG_RPS"
+            )
         if missing:
             names = " ".join(m for m, _ in missing)
             raise NetworkError(
@@ -453,10 +453,17 @@ class Namespaces(Network):
     def _setup(self) -> None:
         ip, tc, p = self._ip(), self._tc(), self.profile
         cmds = [{"role": role, "argv": [ip, "link", "set", "lo", "up"]} for role in ROLES]
-        cmds += [
-            {"role": "proxy", "argv": [ip, "link", "add", EDGE, "type", "veth", "peer", "name", EDGE, "netns", str(self.pid("client"))]},
-            {"role": "proxy", "argv": [ip, "link", "add", BACK, "type", "veth", "peer", "name", BACK, "netns", str(self.pid("origin"))]},
-        ]
+        edge = {"role": "proxy", "argv": [ip, "link", "add", EDGE, "type", "veth", "peer", "name", EDGE, "netns", str(self.pid("client"))]}
+        back = {"role": "proxy", "argv": [ip, "link", "add", BACK, "type", "veth", "peer", "name", BACK, "netns", str(self.pid("origin"))]}
+        if p.netem:
+            def steer(role: str, cpus: tuple[int, ...]) -> dict:
+                return {"role": role, "write": RPS_DEFAULT, "value": cpumask(cpus)}
+
+            # The edge link's ends take the mask as they are created; the backend link has no
+            # netem and gets none.
+            cmds += [steer("client", self._steer_to), steer("proxy", self._steer_to), edge, steer("proxy", ()), back]
+        else:
+            cmds += [edge, back]
         for (role, dev), addr in ADDRESSES.items():
             cmds += [
                 {"role": role, "argv": [ip, "addr", "add", f"{addr}/{PREFIX}", "dev", dev]},
@@ -488,18 +495,16 @@ class Namespaces(Network):
                                             "rate", TBF_RATE, "burst", str(p.mtu + ETHERNET_HEADER), "limit", "1000000"]},
                     {"role": role, "argv": [tc, "qdisc", "add", "dev", EDGE, "parent", "1:1", "handle", "10:", *netem]},
                 ]
-        if p.gro:
-            ethtool = tool("ethtool").exe("ethtool")
-            cmds += [{"role": role, "argv": [ethtool, "-K", EDGE, "gro", "on"]} for role in ("client", "proxy")]
         self.run(cmds)
 
     def counters(self) -> dict:
-        """Packet and drop counters of every link end and edge qdisc, the host's backlog drops, and
-        the datagrams each role's sockets took and dropped."""
+        """Packet and drop counters of every link end and edge qdisc, the host's backlog drops, the
+        datagrams each role's sockets took and dropped, and the TCP segments each role received
+        out of order."""
         ip, tc = self._ip(), self._tc()
         cmds = [{"role": role, "argv": [ip, "-s", "-j", "link", "show"]} for role in ROLES]
         # /proc/thread-self, not /proc/net: a process may hold threads in several namespaces.
-        cmds += [{"role": role, "read": "/proc/thread-self/net/snmp"} for role in ROLES]
+        cmds += [{"role": role, "read": f"/proc/thread-self/net/{f}"} for f in ("snmp", "netstat") for role in ROLES]
         if self.profile.netem:
             cmds += [{"role": role, "argv": [tc, "-s", "-j", "qdisc", "show", "dev", EDGE]} for role in ("proxy", "client")]
         res = self.run(cmds)
@@ -511,20 +516,25 @@ class Namespaces(Network):
                     links[f"{role}/{dev['ifname']}"] = {
                         f"{d}_{k}": (s.get(d) or {}).get(k, 0) for d in ("rx", "tx") for k in ("packets", "bytes", "dropped", "errors")
                     }
-        udp = {role: {k: v for k, v in udp_counters(r["stdout"]).items() if k in UDP_KEPT}
-               for role, r in zip(ROLES, res[len(ROLES):])}
+        def kept(protocol: str, names: tuple[str, ...], results: list[dict]) -> dict:
+            return {role: {k: v for k, v in protocol_counters(r["stdout"], protocol).items() if k in names}
+                    for role, r in zip(ROLES, results)}
+
+        udp = kept("Udp", UDP_KEPT, res[len(ROLES):])
+        tcp = kept("TcpExt", TCP_KEPT, res[2 * len(ROLES):])
         qdiscs = {}
-        for role, r in zip(("proxy", "client"), res[2 * len(ROLES):]):
+        for role, r in zip(("proxy", "client"), res[3 * len(ROLES):]):
             for q in json.loads(r["stdout"]):
                 if q.get("kind") in ("netem", "tbf"):
                     qdiscs[f"{role}/{q['kind']}"] = {k: q.get(k, 0) for k in ("packets", "bytes", "drops", "overlimits", "requeues", "qlen", "backlog")}
-        return {"softnet_dropped": softnet_dropped(), "links": links, "udp": udp, "qdiscs": qdiscs}
+        return {"softnet_dropped": softnet_dropped(), "links": links, "udp": udp, "tcp": tcp, "qdiscs": qdiscs}
 
     def window(self, before: dict | None, after: dict | None) -> tuple[dict | None, list[str]]:
-        """What the path did during a measured window, and the flags that make a run invalid:
+        """What the path did during a measured window, and its flags. Two make a run invalid:
         `packet_drops` when a link, tbf or the host's input backlog dropped packets, and
         `netem_overdrop` when netem dropped more than the configured loss explains, which only
-        a full queue would do."""
+        a full queue would do. `reordered` is a note: TCP segments overtook each other on a path
+        that lost none."""
         if not before or not after:
             return None, []
         flags = []
@@ -532,7 +542,8 @@ class Namespaces(Network):
         for name, a in after["links"].items():
             b = before["links"].get(name, {})
             out["links"][name] = {k: v - b.get(k, 0) for k, v in a.items()}
-        out["udp"] = {role: {k: v - before["udp"][role][k] for k, v in a.items()} for role, a in after["udp"].items()}
+        for proto in ("udp", "tcp"):
+            out[proto] = {role: {k: v - before[proto][role][k] for k, v in a.items()} for role, a in after[proto].items()}
         # tbf counts every packet its child netem drops, the configured loss included, as a
         # drop of its own; only the drops beyond netem's are tbf's.
         def dropped(key: str) -> int:
@@ -559,6 +570,11 @@ class Namespaces(Network):
             }
             if dropped > allowed:
                 flags.append("netem_overdrop")
+        if self.profile.netem and not self.profile.loss_pct and not flags and any(
+            out["tcp"][role]["TCPOFOQueue"] > REORDERED_MAX * out["links"][f"{role}/{EDGE}"]["rx_packets"]
+            for role in ("client", "proxy")
+        ):
+            flags.append("reordered")
         return out, sorted(set(flags))
 
     def close(self) -> None:
@@ -585,5 +601,12 @@ def _permission_hint(stderr: str) -> str:
     )
 
 
-def open_network(profile: PathProfile, log: Path) -> Network:
-    return Namespaces(profile, log) if profile.namespaced else Network(profile)
+def open_network(profile: PathProfile, log: Path, steer_to: tuple[int, ...]) -> Network:
+    """The network of a path. `steer_to` are the CPUs that receive the edge link's packets on a
+    path with delay or loss: the load generator's."""
+    if profile.netem and not steer_to:
+        raise NetworkError(
+            f"the {profile.name} path needs CPUs that are the load generator's in every layout of the run: "
+            f"run one layout at a time"
+        )
+    return Namespaces(profile, log, steer_to) if profile.namespaced else Network(profile)

@@ -759,7 +759,7 @@ def matrix(
     `skip(profile, rep, scenario, server)` leaves out runs an earlier session already
     did. `gate` (schedule.Gate) starts a run only if it can end by the deadline; once
     one cannot, the matrix stops and returns what it ran."""
-    net = open_network(path, session.dir / f"network-{path.name}.log")
+    net = open_network(path, session.dir / f"network-{path.name}.log", t.shared_loadgen(profiles))
     runner = Runner(session, net)
     records = []
     by_profile: dict[str, list] = {}
