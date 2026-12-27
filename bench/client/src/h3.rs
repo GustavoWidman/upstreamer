@@ -382,3 +382,136 @@ pub async fn session(shard: &Rc<Shard>, s: &Session, rec: &Rc<RefCell<Recorder>>
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use boring::asn1::Asn1Time;
+    use boring::ec::{EcGroup, EcKey};
+    use boring::hash::MessageDigest;
+    use boring::nid::Nid;
+    use boring::pkey::PKey;
+    use boring::x509::X509;
+    use std::time::Duration;
+
+    const REQUESTS: usize = 99;
+
+    fn server_config() -> quiche::Config {
+        let curve = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let key = PKey::from_ec_key(EcKey::generate(&curve).unwrap()).unwrap();
+        let mut cert = X509::builder().unwrap();
+        cert.set_pubkey(&key).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        cert.sign(&key, MessageDigest::sha256()).unwrap();
+        let dir = std::env::temp_dir().join(format!("bench-client-h3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert_file, key_file) = (dir.join("cert.pem"), dir.join("key.pem"));
+        std::fs::write(&cert_file, cert.build().to_pem().unwrap()).unwrap();
+        std::fs::write(&key_file, key.private_key_to_pem_pkcs8().unwrap()).unwrap();
+        let mut c = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        c.load_cert_chain_from_pem_file(cert_file.to_str().unwrap())
+            .unwrap();
+        c.load_priv_key_from_pem_file(key_file.to_str().unwrap())
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        c.set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
+            .unwrap();
+        c.set_initial_max_data(1 << 20);
+        c.set_initial_max_stream_data_bidi_remote(1 << 16);
+        c.set_initial_max_stream_data_uni(1 << 16);
+        c.set_initial_max_streams_bidi(100);
+        c.set_initial_max_streams_uni(3);
+        c
+    }
+
+    /// Hands every datagram that one side has ready to the other, 1 ms later.
+    fn deliver(from: &mut quiche::Connection, to: &mut quiche::Connection) {
+        let mut buf = [0; 1500];
+        let mut flight = Vec::new();
+        while let Ok((n, info)) = from.send(&mut buf) {
+            flight.push((buf[..n].to_vec(), info));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        for (mut d, info) in flight {
+            let info = quiche::RecvInfo {
+                from: info.from,
+                to: info.to,
+            };
+            let _ = to.recv(&mut d, info);
+        }
+    }
+
+    /// Whole requests that reached the server after each round trip, for a page of requests with a
+    /// cookie of this length.
+    fn arrivals(cookie: usize) -> Vec<usize> {
+        let (here, there) = (
+            "127.0.0.1:1000".parse().unwrap(),
+            "127.0.0.1:2000".parse().unwrap(),
+        );
+        let id = |b| quiche::ConnectionId::from_vec(vec![b; 16]);
+        let mut client = quiche::connect(
+            Some("localhost"),
+            &id(1),
+            here,
+            there,
+            &mut crate::replay::quic_config(3 << 20),
+        )
+        .unwrap();
+        let mut server = quiche::accept(&id(2), None, there, here, &mut server_config()).unwrap();
+        while !(client.is_established() && server.is_established()) {
+            deliver(&mut client, &mut server);
+            deliver(&mut server, &mut client);
+        }
+        let h3 = quiche::h3::Config::new().unwrap();
+        let mut h = quiche::h3::Connection::with_transport(&mut client, &h3).unwrap();
+        let mut far = quiche::h3::Connection::with_transport(&mut server, &h3).unwrap();
+        let cookie = headers::cookie(1, cookie);
+        let mut fields = vec![
+            quiche::h3::Header::new(b":method", b"GET"),
+            quiche::h3::Header::new(b":scheme", b"https"),
+            quiche::h3::Header::new(b":authority", b"localhost"),
+            quiche::h3::Header::new(b":path", b"/"),
+        ];
+        for f in headers::fields(
+            crate::trace::Kind::Image,
+            Protocol::H3,
+            "https://localhost",
+            "https://localhost/",
+            cookie.as_deref(),
+        ) {
+            fields.push(quiche::h3::Header::new(
+                f.name.as_bytes(),
+                f.value.as_str().as_bytes(),
+            ));
+        }
+        let (mut sent, mut arrived) = (0, Vec::new());
+        while arrived.last() != Some(&REQUESTS) && arrived.len() < 50 {
+            while sent < REQUESTS && h.send_request(&mut client, &fields, true).is_ok() {
+                sent += 1;
+            }
+            deliver(&mut client, &mut server);
+            let mut whole = arrived.last().copied().unwrap_or(0);
+            while let Ok((_, event)) = far.poll(&mut server) {
+                whole += usize::from(matches!(event, quiche::h3::Event::Headers { .. }));
+            }
+            arrived.push(whole);
+            deliver(&mut server, &mut client);
+        }
+        arrived
+    }
+
+    #[test]
+    fn the_window_opens_whatever_the_size_of_a_request() {
+        // Requests of 1000 and 1600 bytes of cookie leave a gap at the end of the first window.
+        for cookie in [100, 700, 1000, 1300, 1600] {
+            let arrived = arrivals(cookie);
+            assert!(
+                arrived.len() <= 5,
+                "a {cookie}-byte cookie: {arrived:?} requests after each round trip"
+            );
+        }
+    }
+}

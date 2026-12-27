@@ -157,6 +157,10 @@ pub fn quic_config(window: u64) -> quiche::Config {
     c.set_initial_max_streams_bidi(100);
     c.set_initial_max_streams_uni(103);
     c.set_disable_active_migration(true);
+    // A request goes out whole or waits, and quiche's CUBIC grows its window only when the last
+    // flight filled it: requests that leave a gap at its end stay at the initial ten datagrams a
+    // round trip for good. BBR grows by what arrived.
+    c.set_cc_algorithm(quiche::CongestionControlAlgorithm::Bbr2Gcongestion);
     c
 }
 
