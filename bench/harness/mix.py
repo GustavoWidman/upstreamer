@@ -170,7 +170,7 @@ def started(st: Settings, c: Climb, run_dir: Path, wait_s: float):
     yields what client.run_one takes, with the quiet gate's wait and the ports held after a run."""
     session, profile, server = st.session, st.profile, registry()[c.server]
     run_dir.mkdir(parents=True)
-    net = open_network(path_profile(c.path), run_dir / "network.log")
+    net = open_network(path_profile(c.path), run_dir / "network.log", profile.loadgen)
     runner = Runner(session, net)
     scope = sink_scope = None
     try:

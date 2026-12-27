@@ -91,15 +91,6 @@ in
     machine.wait_for_unit("user@1000.service")
 
     with subtest("where a delayed path's packet work runs"):
-        # Receive packet steering would move it to a CPU of the path's own, but a network
-        # namespace that a user namespace owns cannot set it: the kernel asks for CAP_NET_ADMIN
-        # in the initial user namespace (store_rps_map, net/core/net-sysfs.c).
-        rc, out = machine.execute(
-            "runuser -u bench -- unshare -Urnm sh -c '"
-            "ip link add name probe0 type veth peer name probe1 && mount -t sysfs sysfs /sys && "
-            "echo 1 > /sys/class/net/probe0/queues/rx-0/rps_cpus' 2>&1"
-        )
-        print(f"rps_cpus from a user namespace: exit {rc}: {out.strip()}")
         # Each role's softirq share over a 20 ms path shows where its packet work ran.
         print(machine.succeed(bench(
             "client --servers upstreamer --paths custom:rtt=20 --protocols h1,h2 --profile ${profile} "
@@ -175,7 +166,7 @@ in
             for x in "${protocols}".split(",")
         )
         assert cells == want, f"cells {cells}"
-        broken = {"failed", "errors", "work_mismatch", "loadgen_failed", "netem_overdrop"}
+        broken = {"failed", "errors", "work_mismatch", "loadgen_failed", "netem_overdrop", "reordered"}
 
         def strip(v):
             # The serialised histograms are long and say nothing in a log.

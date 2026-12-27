@@ -4,7 +4,7 @@ from pathlib import Path
 from unittest import mock
 
 from harness import procs
-from harness.topology import parse_cpulist
+from harness.topology import cpumask, parse_cpulist, profile, shared_loadgen
 
 
 def threads(proc: Path, allowed: dict[int, list[str]]) -> None:
@@ -33,6 +33,17 @@ class Pinning(unittest.TestCase):
     def test_lists_as_linux_writes_them(self):
         self.assertEqual(parse_cpulist("2,4"), {2, 4})
         self.assertEqual(parse_cpulist("0-3,8"), {0, 1, 2, 3, 8})
+
+    def test_cpumask(self):
+        self.assertEqual(cpumask(()), "0")
+        self.assertEqual(cpumask((0,)), "1")
+        self.assertEqual(cpumask(tuple(range(16, 32))), "ffff0000")
+        self.assertEqual(cpumask((1, 32, 64)), "1,00000001,00000002")
+
+    def test_the_load_generator_of_every_layout(self):
+        layouts = [profile("custom:p=0:o=1:l=2-5"), profile("custom:p=0:o=1:l=4-7")]
+        self.assertEqual(shared_loadgen(layouts[:1]), (2, 3, 4, 5))
+        self.assertEqual(shared_loadgen(layouts), (4, 5))
 
     def test_threads_on_the_roles_cpus_or_fewer_pass(self):
         self.scope((2, 4), {10: ["2,4", "2"], 20: ["4"]}).check_pinned()

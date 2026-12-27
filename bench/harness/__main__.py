@@ -197,7 +197,7 @@ def cmd_serve(a: argparse.Namespace) -> None:
     profile = pick_profiles(a.profile)[0]
     session = Session(a.out, a.repo, "serve")
     path = path_profile(a.path)
-    net = open_network(path, session.dir / f"network-{path.name}.log")
+    net = open_network(path, session.dir / f"network-{path.name}.log", profile.loadgen)
     runner = Runner(session, net)
     pin_harness(profile)
     net.ports_free("origin", net.origin_host, (t.ORIGIN_PORT, t.ORIGIN_PORT2))
@@ -297,7 +297,7 @@ def cmd_profile(a: argparse.Namespace) -> None:
     sc = lookup(a.scenario)
     session = Session(a.out, a.repo, "profile")
     path = path_profile(a.path)
-    net = open_network(path, session.dir / f"network-{path.name}.log")
+    net = open_network(path, session.dir / f"network-{path.name}.log", profile.loadgen)
     runner = Runner(session, net)
     pin_harness(profile)
     net.ports_free("origin", net.origin_host, (t.ORIGIN_PORT, t.ORIGIN_PORT2))

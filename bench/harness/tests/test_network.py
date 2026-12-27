@@ -1,0 +1,61 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from harness import network
+from harness.network import BACK, EDGE, NetworkError, open_network, path_profile
+
+
+class Recorded(network.Namespaces):
+    """Namespaces that record the commands that would build them."""
+
+    def __init__(self, path: str, log: Path, steer_to: tuple[int, ...]):
+        self.profile, self._log_path, self._steer_to = path_profile(path), log, steer_to
+        self.commands: list[dict] = []
+        self._setup()
+
+    def pid(self, role):
+        return 1
+
+    def _ip(self):
+        return "ip"
+
+    def _tc(self):
+        return "tc"
+
+    def run(self, commands):
+        self.commands += commands
+
+
+def masks_at_birth(commands: list[dict]) -> dict[str, dict[str, str]]:
+    """The steering mask each role's namespace had when each link was created."""
+    now = {role: "0" for role in network.ROLES}
+    born = {}
+    for cmd in commands:
+        if cmd.get("write") == network.RPS_DEFAULT:
+            now[cmd["role"]] = cmd["value"]
+        elif cmd.get("argv", [])[1:3] == ["link", "add"]:
+            born[cmd["argv"][3]] = dict(now)
+    return born
+
+
+class Steering(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def born(self, path: str) -> dict:
+        return masks_at_birth(Recorded(path, Path(self.dir.name) / "network.log", (4, 5)).commands)
+
+    def test_a_delayed_path_steers_both_ends_of_the_edge_link_alone(self):
+        for path in ("inet", "inet-tail", "custom:loss=1"):
+            born = self.born(path)
+            self.assertEqual((born[EDGE]["client"], born[EDGE]["proxy"]), ("30", "30"), path)
+            self.assertEqual((born[BACK]["proxy"], born[BACK]["origin"]), ("0", "0"), path)
+
+    def test_a_path_without_netem_steers_nothing(self):
+        self.assertEqual({mask for link in self.born("lan").values() for mask in link.values()}, {"0"})
+
+    def test_a_delayed_path_needs_a_cpu_to_steer_to(self):
+        with self.assertRaises(NetworkError):
+            open_network(path_profile("inet"), Path(self.dir.name) / "network.log", ())

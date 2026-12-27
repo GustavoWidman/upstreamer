@@ -43,6 +43,18 @@ def cpulist(cpus: tuple[int, ...]) -> str:
     return ",".join(map(str, cpus))
 
 
+def cpumask(cpus: tuple[int, ...]) -> str:
+    """The CPUs as a mask the way Linux reads one: hex, a comma before every 32 bits."""
+    bits = sum(1 << cpu for cpu in set(cpus))
+    words = []
+    while True:
+        words.append(bits & 0xFFFFFFFF)
+        bits >>= 32
+        if not bits:
+            break
+    return ",".join([f"{words[-1]:x}", *(f"{w:08x}" for w in reversed(words[:-1]))])
+
+
 def parse_cpulist(text: str) -> set[int]:
     """The CPUs of a list as Linux writes it, such as `0-3,8`."""
     out = set()
@@ -163,6 +175,11 @@ def _cpus(spec: str) -> tuple[int, ...]:
         lo, _, hi = part.partition("-")
         out += range(int(lo), int(hi or lo) + 1)
     return tuple(out)
+
+
+def shared_loadgen(profiles: list[Profile]) -> tuple[int, ...]:
+    """The CPUs that are the load generator's in every one of the layouts."""
+    return tuple(sorted(set.intersection(*(set(p.loadgen) for p in profiles))))
 
 
 def profile(name: str) -> Profile:
