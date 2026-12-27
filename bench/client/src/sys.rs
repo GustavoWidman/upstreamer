@@ -157,6 +157,24 @@ impl Timer {
     }
 }
 
+/// The receive buffer every UDP socket asks for, of which the kernel grants up to
+/// net.core.rmem_max without an error. Its default, 212,992 bytes, holds under a hundred
+/// full-size datagrams, less than one flight of a fast server.
+const UDP_RECEIVE_BUFFER: usize = 4 << 20;
+
+/// How many bytes a peer may have on the way to one UDP socket for the socket to hold them all
+/// while nobody reads it. TCP never lets a sender have more in flight than the receiver has room
+/// for; a QUIC client that grants more than this drops what a fast server sends, and the
+/// server's loss recovery is measured instead of the server.
+///
+/// Linux charges the buffer for a datagram's memory and not its bytes: about 2,300 for one of
+/// 1,200 to 1,472 bytes and 1,000 for a small one. Full-size datagrams fill it when it holds 52
+/// to 64% of its size, so three eighths leave room for small ones between them.
+pub fn udp_window(target: SocketAddr) -> std::io::Result<u64> {
+    let granted = socket(target, None, socket2::Type::DGRAM)?.recv_buffer_size()?;
+    Ok(granted as u64 * 3 / 8)
+}
+
 /// A socket of the target's family, bound to `source` when one is given. On Linux the bind
 /// takes no port (IP_BIND_ADDRESS_NO_PORT), so connect() picks one per destination as it does
 /// for an unbound socket, and many connections share each source address.
@@ -172,6 +190,9 @@ pub fn socket(
     };
     let s = socket2::Socket::new(socket2::Domain::for_address(target), kind, Some(protocol))?;
     s.set_nonblocking(true)?;
+    if kind == socket2::Type::DGRAM {
+        s.set_recv_buffer_size(UDP_RECEIVE_BUFFER)?;
+    }
     if let Some(ip) = source {
         #[cfg(target_os = "linux")]
         if kind == socket2::Type::STREAM && ip.is_ipv4() {
@@ -190,4 +211,33 @@ pub fn socket(
         s.bind(&SocketAddr::new(ip, 0).into())?;
     }
     Ok(s)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    /// A sender that fills the window with datagrams of `bytes` before anyone reads loses none.
+    fn held(bytes: usize) {
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = socket(peer.local_addr().unwrap(), None, socket2::Type::DGRAM).unwrap();
+        sock.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+            .unwrap();
+        let to = sock.local_addr().unwrap().as_socket().unwrap();
+        let datagrams = udp_window(to).unwrap() as usize / bytes;
+        assert!(datagrams > 50, "a window of {datagrams} datagrams");
+        for _ in 0..datagrams {
+            peer.send_to(&vec![0; bytes], to).unwrap();
+        }
+        let mut buf = [std::mem::MaybeUninit::uninit(); 2048];
+        let got = std::iter::from_fn(|| sock.recv(&mut buf).ok()).count();
+        assert_eq!(got, datagrams);
+    }
+
+    #[test]
+    fn a_socket_holds_its_window() {
+        // QUIC's smallest full datagram and the largest on a path of 1,500 bytes.
+        held(1200);
+        held(1472);
+    }
 }

@@ -54,6 +54,9 @@ fn reuseport(addr: SocketAddr, kind: socket2::Type) -> socket2::Socket {
         .unwrap_or_else(|e| panic!("bind {addr}: {e}"));
     if kind == socket2::Type::STREAM {
         s.listen(4096).expect("listen");
+    } else {
+        // One socket per thread takes every connection's datagrams.
+        s.set_recv_buffer_size(4 << 20).expect("SO_RCVBUF");
     }
     s
 }
