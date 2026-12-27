@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! bench-client inputs                      print the default trace inputs
-//! bench-client trace  --protocol h1|h2|h3 --rate R --duration S [--seed N] [--inputs F] --out T
+//! bench-client trace  --protocol h1|h2|h3 --rate R --duration S [--ramp S] [--seed N] [--inputs F]
+//!                     --out T
 //! bench-client replay --trace T --target ADDR:PORT [--sni NAME] [--authority HOST:PORT]
 //!                     [--warmup S] [--drain S] [--cpus 1,2,3 | --threads N]
 //!                     [--sources A.B.C.D-E | --sources A,B,...] [--max-sessions N]
@@ -112,7 +113,9 @@ fn sources(spec: &str) -> Vec<IpAddr> {
 fn cmd_trace(args: &[String]) {
     let f = flags(
         args,
-        &["protocol", "rate", "duration", "seed", "inputs", "out"],
+        &[
+            "protocol", "rate", "duration", "ramp", "seed", "inputs", "out",
+        ],
     );
     let protocol =
         trace::Protocol::parse(&need::<String>(&f, "protocol")).unwrap_or_else(|e| die(e));
@@ -123,12 +126,17 @@ fn cmd_trace(args: &[String]) {
     if rate <= 0.0 || duration <= 0.0 {
         die("--rate and --duration must be positive");
     }
+    let ramp: f64 = get(&f, "ramp").unwrap_or(0.0);
+    if !(0.0..=duration).contains(&ramp) {
+        die("--ramp must lie within the trace");
+    }
     let t = trace::generate(
         &inputs,
         protocol,
         get(&f, "seed").unwrap_or(1),
         rate,
         duration,
+        ramp,
     );
     let out: PathBuf = need(&f, "out");
     t.write(&out)
@@ -229,6 +237,7 @@ fn cmd_sink(args: &[String]) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    sys::make_room();
     match args.first().map(String::as_str) {
         Some("inputs") => print!("{}", trace::DEFAULT_INPUTS),
         Some("trace") => cmd_trace(&args[1..]),
