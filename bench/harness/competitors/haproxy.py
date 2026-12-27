@@ -20,6 +20,8 @@ def features(ctx: Context) -> dict[str, str]:
     check = f" check inter {HEALTH_INTERVAL_S}s" if F.HEALTH in f else ""
     if F.HEALTH in f:
         backend.append(f"    option httpchk GET {HEALTH_PATH}")
+    if F.LB_ROUND_ROBIN in f:
+        backend.append("    balance roundrobin")
     if F.LB_LEAST in f:
         backend.append("    balance leastconn")
     if F.LB_HASH in f:
@@ -71,7 +73,7 @@ SERVER = Server(
     feature_template="haproxy-features.cfg",
     feature_values=features,
     feature_tuning=(
-        "balanced cells: both origin addresses in the backend with balance roundrobin (default), leastconn, "
+        "balanced cells: both origin addresses in the backend with balance roundrobin (the default is random), leastconn, "
         "or hdr(X-Client) with hash-type consistent; passive health is haproxy's observe-less default",
         f"health: option httpchk GET {HEALTH_PATH}, check inter {HEALTH_INTERVAL_S}s on each server",
         "limits: a stick table storing http_req_rate(1s), tracked by track-sc0 on req.hdr(X-Client) (or src after "
@@ -94,22 +96,22 @@ SERVER = Server(
         "bodies stream through HTX; no http-buffer-request",
     ),
     sources=(
-        "https://docs.haproxy.org/3.3/configuration.html#6",
+        "https://docs.haproxy.org/3.5/configuration.html#6",
         "https://www.haproxy.com/blog/accelerate-your-apis-by-using-the-haproxy-cache",
-        "https://docs.haproxy.org/3.3/configuration.html#4.2-balance",
-        "https://docs.haproxy.org/3.3/configuration.html#4.2-stick-table",
-        "https://docs.haproxy.org/3.3/configuration.html#4.2-http-request%20track-sc0",
-        "https://docs.haproxy.org/3.3/configuration.html#4.2-option%20httpchk",
+        "https://docs.haproxy.org/3.5/configuration.html#4.2-balance",
+        "https://docs.haproxy.org/3.5/configuration.html#4.2-stick-table",
+        "https://docs.haproxy.org/3.5/configuration.html#4.4-track-sc0",
+        "https://docs.haproxy.org/3.5/configuration.html#4.2-option%20httpchk",
         "https://www.haproxy.com/blog/haproxy-exposes-a-prometheus-metrics-endpoint",
         "https://www.haproxy.com/blog/four-examples-of-haproxy-rate-limiting",
-        "https://docs.haproxy.org/3.3/configuration.html#3.1-nbthread",
-        "https://docs.haproxy.org/3.3/configuration.html#3.2-maxconn",
-        "https://docs.haproxy.org/3.3/configuration.html#5.1-backlog",
-        "https://docs.haproxy.org/3.3/configuration.html#4.2-http-reuse",
-        "https://docs.haproxy.org/3.3/configuration.html#3.1-ssl-default-bind-options",
-        "https://docs.haproxy.org/3.3/configuration.html#quic4",
+        "https://docs.haproxy.org/3.5/configuration.html#3.1-nbthread",
+        "https://docs.haproxy.org/3.5/configuration.html#3.2-maxconn",
+        "https://docs.haproxy.org/3.5/configuration.html#5.1-backlog",
+        "https://docs.haproxy.org/3.5/configuration.html#4.2-http-reuse",
+        "https://docs.haproxy.org/3.5/configuration.html#3.1-ssl-default-bind-options",
+        "https://docs.haproxy.org/3.5/configuration.html#2.9.3",
         "https://www.haproxy.com/blog/how-to-enable-quic-load-balancing-on-haproxy",
         "https://www.haproxy.com/blog/http-keep-alive-pipelining-multiplexing-and-connection-pooling",
-        "https://docs.haproxy.org/3.3/management.html#3",
+        "https://docs.haproxy.org/3.5/management.html#3",
     ),
 )
