@@ -895,7 +895,8 @@ A run is valid only without these:
 - `loadgen_dropped`: `bench/client`'s UDP sockets dropped over one datagram in
   10,000.
 - `foreign_load`: other processes used over 1.5 cores (0.2 on `pair`) host-wide, or (closed
-  loop) over 10% of the proxy's vCPUs.
+  loop) over 10% of the proxy's vCPUs. The host-wide count is the CPU time of every
+  top-level cgroup less the run's own.
 - `steal`: hypervisor steal over 5% of the proxy's vCPUs.
 - `packet_drops`: on an emulated path, a link, tbf or a CPU's input backlog
   dropped a packet.
