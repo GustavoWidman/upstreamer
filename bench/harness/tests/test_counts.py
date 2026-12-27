@@ -1,3 +1,4 @@
+import re
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -65,6 +66,24 @@ class Idle(unittest.TestCase):
         self.assertEqual(counts.pss_of(SMAPS_ROLLUP), 6980 * 1024)
         with self.assertRaises(RuntimeError):
             counts.pss_of("Rss: 1 kB\nPss: 1 kB\n")
+
+
+class Probes(unittest.TestCase):
+    def test_the_binarys_symbols_name_its_mimalloc(self):
+        self.assertIs(counts.heap_of(b"\0mi_malloc_aligned\0mi_free\0"), counts.MIMALLOC_2)
+        self.assertIs(counts.heap_of(b"\0mi_wmalloc_small\0mi_free\0"), counts.MIMALLOC_3)
+
+    def test_every_function_of_the_heap_is_probed_once(self):
+        for heap in (counts.MIMALLOC_2, counts.MIMALLOC_3):
+            allocating = heap.sized + heap.worded + heap.resizing
+            for script, freeing in ((counts.request_script(heap), ()), (counts.idle_script(heap), heap.freeing)):
+                probed = re.findall(r"\buprobe:BIN:(\w+)", script)
+                self.assertCountEqual(probed, allocating + freeing)
+
+    def test_no_clause_without_a_probe(self):
+        for script in (counts.request_script(counts.MIMALLOC_2), counts.idle_script(counts.MIMALLOC_2)):
+            self.assertNotIn("arg0 * 8", script)
+            self.assertNotIn("BIN:\n", script)
 
 
 class Report(unittest.TestCase):

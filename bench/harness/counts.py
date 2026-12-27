@@ -273,7 +273,8 @@ class Tracer:
     def __init__(self, proxy: Proxy, binary: Path, run_dir: Path, idle: bool):
         libc = _libc(proxy.pid)
         script = run_dir / "trace.bt"
-        script.write_text((_IDLE if idle else _REQUESTS).replace("BIN", str(binary)).replace("LIBC", str(libc)))
+        text = (idle_script if idle else request_script)(heap_of(binary.read_bytes()))
+        script.write_text(text.replace("BIN", str(binary)).replace("LIBC", str(libc)))
         sudo = [] if os.geteuid() == 0 else ["sudo", "-n"]
         self.log = run_dir / "trace.out"
         self.proc = subprocess.Popen(
@@ -345,54 +346,105 @@ def _libc(pid: int) -> Path:
     raise RuntimeError(f"no libc.so.6 mapped into {pid}")
 
 
-# Each allocation entry point once per call, with the size it was asked for. The Rust heap is
-# mimalloc (GlobalAlloc maps to these three), the C code (aws-lc under rustls) uses glibc's.
-_ALLOCS = """
-uprobe:BIN:mi_malloc_aligned, uprobe:BIN:mi_zalloc_aligned, uprobe:LIBC:malloc
-/pid == $1/ { @allocations = count(); @bytes = sum(arg0); }
-uprobe:BIN:mi_realloc_aligned, uprobe:LIBC:realloc, uprobe:LIBC:aligned_alloc
-/pid == $1/ { @allocations = count(); @bytes = sum(arg1); }
-uprobe:LIBC:calloc /pid == $1/ { @allocations = count(); @bytes = sum(arg0 * arg1); }
-uprobe:LIBC:posix_memalign /pid == $1/ { @allocations = count(); @bytes = sum(arg2); }
-"""
+@dataclass(frozen=True)
+class Heap:
+    """The mimalloc functions a binary's Rust heap and aws-lc's allocations go through."""
 
-_REQUESTS = (
-    """
-BEGIN { printf("READY\\n"); }
-"""
-    + _ALLOCS
-    + """
-tracepoint:raw_syscalls:sys_enter /pid == $1/ { @syscalls[args.id] = count(); }
-tracepoint:syscalls:sys_enter_kill /args.pid == $1 && args.sig == 0/ {
-  printf("MARK\\n"); print(@allocations); print(@bytes); print(@syscalls); printf("END\\n");
-}
-tracepoint:sched:sched_process_exit /pid == $1 && tid == $1/ { exit(); }
-"""
+    sized: tuple[str, ...]
+    """Allocate their first argument's bytes."""
+    worded: tuple[str, ...]
+    """Allocate as many 8-byte words as their first argument says."""
+    resizing: tuple[str, ...]
+    """Allocate their second argument's bytes in place of the block that is their first."""
+    freeing: tuple[str, ...]
+
+
+MIMALLOC_2 = Heap(
+    sized=("mi_malloc_aligned", "mi_zalloc_aligned"),
+    worded=(),
+    resizing=("mi_realloc_aligned",),
+    freeing=("mi_free",),
+)
+MIMALLOC_3 = Heap(
+    sized=("mi_malloc", "mi_zalloc", "mi_malloc_aligned", "mi_zalloc_aligned"),
+    worded=("mi_wmalloc_small", "mi_wzalloc_small"),
+    resizing=("mi_realloc", "mi_realloc_aligned"),
+    freeing=("mi_free", "mi_free_small_nonnull"),
 )
 
-# Live blocks: every block allocated after the first mark, until it is freed. A block
-# allocated before it and freed after is not counted either way.
-_IDLE = """
-BEGIN { printf("READY\\n"); }
-uprobe:BIN:mi_malloc_aligned, uprobe:BIN:mi_zalloc_aligned, uprobe:LIBC:malloc
-/pid == $1/ { @size[tid] = arg0; @old[tid] = 0; }
-uprobe:BIN:mi_realloc_aligned, uprobe:LIBC:realloc /pid == $1/ { @size[tid] = arg1; @old[tid] = arg0; }
-uprobe:LIBC:aligned_alloc /pid == $1/ { @size[tid] = arg1; @old[tid] = 0; }
-uprobe:LIBC:calloc /pid == $1/ { @size[tid] = arg0 * arg1; @old[tid] = 0; }
-uretprobe:BIN:mi_malloc_aligned, uretprobe:BIN:mi_zalloc_aligned, uretprobe:BIN:mi_realloc_aligned,
-uretprobe:LIBC:malloc, uretprobe:LIBC:realloc, uretprobe:LIBC:aligned_alloc, uretprobe:LIBC:calloc
-/pid == $1 && @on == 1/ {
+
+def heap_of(binary: bytes) -> Heap:
+    """By the names in the symbol table: the two binaries compared may hold different ones. A
+    linker may store a name as the end of a longer one."""
+    return MIMALLOC_3 if b"mi_wmalloc_small\0" in binary else MIMALLOC_2
+
+
+def _at(probe: str, heap: tuple[str, ...], *libc: str) -> str:
+    return ", ".join([f"{probe}:BIN:{f}" for f in heap] + [f"{probe}:LIBC:{f}" for f in libc])
+
+
+def request_script(heap: Heap) -> str:
+    """Each allocation entry point once per call, with the size it was asked for: mimalloc's,
+    and glibc's for what the C library allocates itself."""
+    allocations = [
+        (_at("uprobe", heap.sized, "malloc"), "arg0"),
+        (_at("uprobe", heap.worded), "arg0 * 8"),
+        (_at("uprobe", heap.resizing, "realloc", "aligned_alloc"), "arg1"),
+        (_at("uprobe", (), "calloc"), "arg0 * arg1"),
+        (_at("uprobe", (), "posix_memalign"), "arg2"),
+    ]
+    clauses = "".join(
+        f"{probes}\n/pid == $1/ {{ @allocations = count(); @bytes = sum({size}); }}\n"
+        for probes, size in allocations
+        if probes
+    )
+    return f"""
+BEGIN {{ printf("READY\\n"); }}
+{clauses}
+tracepoint:raw_syscalls:sys_enter /pid == $1/ {{ @syscalls[args.id] = count(); }}
+tracepoint:syscalls:sys_enter_kill /args.pid == $1 && args.sig == 0/ {{
+  printf("MARK\\n"); print(@allocations); print(@bytes); print(@syscalls); printf("END\\n");
+}}
+tracepoint:sched:sched_process_exit /pid == $1 && tid == $1/ {{ exit(); }}
+"""
+
+
+def idle_script(heap: Heap) -> str:
+    """Live blocks: every block allocated after the first mark, until it is freed. A block
+    allocated before it and freed after is not counted either way."""
+    allocations = [
+        (_at("uprobe", heap.sized, "malloc"), "arg0", "0"),
+        (_at("uprobe", heap.worded), "arg0 * 8", "0"),
+        (_at("uprobe", heap.resizing, "realloc"), "arg1", "arg0"),
+        (_at("uprobe", (), "aligned_alloc"), "arg1", "0"),
+        (_at("uprobe", (), "calloc"), "arg0 * arg1", "0"),
+    ]
+    clauses = "".join(
+        f"{probes}\n/pid == $1/ {{ @size[tid] = {size}; @old[tid] = {old}; }}\n"
+        for probes, size, old in allocations
+        if probes
+    )
+    returns = _at(
+        "uretprobe",
+        heap.sized + heap.worded + heap.resizing,
+        "malloc", "realloc", "aligned_alloc", "calloc",
+    )
+    return f"""
+BEGIN {{ printf("READY\\n"); }}
+{clauses}
+{returns}
+/pid == $1 && @on == 1/ {{
   $old = @old[tid];
-  if ($old != 0 && has_key(@live, $old)) { @held = @held - @live[$old]; @blocks = @blocks - 1; delete(@live, $old); }
-  if (retval != 0) { @live[retval] = @size[tid]; @held = @held + @size[tid]; @blocks = @blocks + 1; }
-}
-uprobe:BIN:mi_free, uprobe:LIBC:free /pid == $1 && @on == 1 && has_key(@live, arg0)/ {
+  if ($old != 0 && has_key(@live, $old)) {{ @held = @held - @live[$old]; @blocks = @blocks - 1; delete(@live, $old); }}
+  if (retval != 0) {{ @live[retval] = @size[tid]; @held = @held + @size[tid]; @blocks = @blocks + 1; }}
+}}
+{_at("uprobe", heap.freeing, "free")} /pid == $1 && @on == 1 && has_key(@live, arg0)/ {{
   @held = @held - @live[arg0]; @blocks = @blocks - 1; delete(@live, arg0);
-}
-tracepoint:syscalls:sys_enter_kill /args.pid == $1 && args.sig == 0/ {
+}}
+tracepoint:syscalls:sys_enter_kill /args.pid == $1 && args.sig == 0/ {{
   printf("MARK\\n"); print(@held); print(@blocks); printf("END\\n"); @on = 1;
-}
-tracepoint:sched:sched_process_exit /pid == $1 && tid == $1/ { clear(@live); exit(); }
+}}
+tracepoint:sched:sched_process_exit /pid == $1 && tid == $1/ {{ clear(@live); exit(); }}
 """
 
 
