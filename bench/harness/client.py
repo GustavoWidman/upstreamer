@@ -99,6 +99,10 @@ STREAM_HEAD_BYTES = 50
 # path's drain allows a session at most this many bytes beyond the base drain.
 DRAIN_BYTES_MAX = 4 * 2**20
 READY_TIMEOUT = 45.0
+# Seconds a run's load settles before its window opens, and seconds of load that warm up a server
+# started for one run.
+WARMUP_S = 3.0
+WARM_S = 3.0
 CLIENT_INVALID = INVALID | {"loadgen_behind", "loadgen_dropped"}
 # A valid run that missed the completions or the latency limit: the server's limit.
 UNSUSTAINED = frozenset({"rate_missed", "slo_missed"})
@@ -257,13 +261,21 @@ def exe() -> str:
     return tool("client").exe("bench-client")
 
 
+def ramp_s(warmup_s: float) -> float:
+    """How long a run's load takes to rise to its rate: a second, and at most half of what is not
+    measured. A full rate from the first instant tests how a server takes a blow it was idle
+    before, and one that is near its limit keeps the backlog of it."""
+    return min(1.0, warmup_s / 2)
+
+
 @functools.cache
-def make_trace(protocol: str, rate: float, duration_s: float, seed: int, inputs: Path | None, folder: Path) -> tuple[Path, dict]:
+def make_trace(protocol: str, rate: float, duration_s: float, ramp: float, seed: int, inputs: Path | None,
+               folder: Path) -> tuple[Path, dict]:
     """The trace of a rate and seed, drawn into `folder` once for every server, and its summary."""
     folder.mkdir(exist_ok=True)
     out = folder / f"{protocol}-{rate:g}-s{seed}.jsonl"
     argv = [exe(), "trace", "--protocol", protocol, "--rate", f"{rate:g}", "--duration", f"{duration_s:g}",
-            "--seed", str(seed), "--out", str(out)]
+            "--ramp", f"{ramp:g}", "--seed", str(seed), "--out", str(out)]
     if inputs:
         argv += ["--inputs", str(inputs)]
     p = subprocess.run(argv, capture_output=True, text=True, check=True)
@@ -363,13 +375,28 @@ def usage_of(a: CpuSnapshot, b: CpuSnapshot, cpus, cpu_s: float | None, sa=None,
     return out
 
 
+def warm(ctx: dict, protocol: str, rate: float, rep: int) -> None:
+    """Serves WARM_S of load at `rate` and waits for its sessions to end, unmeasured. What a server
+    grows once, its pool of origin connections, its memory and its table of descriptors, is there
+    before the run that follows, as it is on a climb's later rungs."""
+    session, net, profile, a, run_dir = ctx["session"], ctx["net"], ctx["profile"], ctx["args"], ctx["run_dir"]
+    trace, _ = make_trace(protocol, rate, WARM_S, ramp_s(WARM_S), a.seed + rep, a.inputs, session.dir / "traces-warm")
+    drain = drain_s(net.profile, measured_sessions(trace, 0) if delayed(net.profile) else (), WARM_S, a.drain)
+    log = run_dir / "client-warm.log"
+    rc, _ = replay(net, profile.loadgen, trace, net.server_host, t.TLS_PORT, 0, drain,
+                   lag_limit_us(net.profile, a.lag_limit_us), 0, run_dir / "result-warm.json", log, lambda name: None)
+    if rc != 0:
+        raise RuntimeError(f"bench-client exited {rc} while the server warmed up: see {log}")
+
+
 def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
     session, net, profile, server = ctx["session"], ctx["net"], ctx["profile"], ctx["server"]
     scope, origin, a = ctx["scope"], ctx["origin"], ctx["args"]
     run_dir: Path = ctx["run_dir"]
     far_cpus = profile.origin if server.launches else profile.sink_cpus
     tag = f"{protocol}-{rate:g}-r{rep}"
-    trace, summary = make_trace(protocol, rate, a.warmup + a.duration, a.seed + rep, a.inputs, session.dir / "traces")
+    trace, summary = make_trace(protocol, rate, a.warmup + a.duration, ramp_s(a.warmup), a.seed + rep, a.inputs,
+                                session.dir / "traces")
     record = {
         "schema": 1,
         "kind": "client",
@@ -619,7 +646,7 @@ def add_parser(sub, prepare_upstreamer) -> None:
     group.add_argument("--rates", default="1000", help="offered request rates, a comma list; several make a climb")
     group.add_argument("--ladder", help="START[xSTEPS]: STEPS rates doubling from START, climbed until one is not sustained")
     sp.add_argument("--duration", type=float, default=8, help="seconds of measured window per rate")
-    sp.add_argument("--warmup", type=float, default=2, help="seconds of sessions before the window, not measured")
+    sp.add_argument("--warmup", type=float, default=WARMUP_S, help="seconds of sessions before the window, not measured; the load rises over the first of them")
     sp.add_argument("--drain", type=float, default=10, help="seconds the client waits for sessions still running at the end")
     sp.add_argument("--lag-limit-us", type=int, default=1000,
                     help="send lag p99 above which a run is flagged loadgen_lagged; on a path with delay at least a twentieth of its round trip")

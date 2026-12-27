@@ -4,8 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from harness import ladder
-from harness import client
+from harness import client, ladder, schedule
 from harness.client import disturbed, failures_allowed, sustained
 from harness.network import path_profile, protocol_counters, time_wait
 from harness.report import capacity_index, rung_sustained
@@ -234,6 +233,15 @@ class Deadline(unittest.TestCase):
     def test_worst_climb_covers_every_rung_and_drain(self):
         self.assertGreater(climb_s(6, worst=True), climb_s(6, worst=False))
         self.assertGreaterEqual(climb_s(6, worst=True), 6 * 20)
+
+    def test_a_narrowing_run_plans_its_warm_up(self):
+        self.assertEqual(schedule.WARM_S, client.WARM_S)
+        self.assertEqual(schedule.RUNG_S, client.WARMUP_S + 8)
+        rung = climb_s(2) - climb_s(1)
+        self.assertGreater(climb_s(1, narrowing=1) - climb_s(1), rung + schedule.WARM_S)
+
+    def test_the_load_rises_before_the_window(self):
+        self.assertEqual([client.ramp_s(w) for w in (0, 1, 2, 3, 10)], [0, 0.5, 1, 1, 1])
 
     def test_a_delayed_rung_plans_its_longer_drain(self):
         lan, inet, tail = path_profile("lan"), path_profile("inet"), path_profile("inet-tail")

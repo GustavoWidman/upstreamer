@@ -19,7 +19,7 @@ the same `--out` and `--label` runs only what is missing.
 import json
 from pathlib import Path
 
-from . import ladder, mix, netcheck
+from . import client, ladder, mix, netcheck
 from . import topology as t
 from .network import path_profile
 from .runner import NETWORK, NOISE, Session, matrix, pin_harness
@@ -258,7 +258,7 @@ def add_parser(sub, prepare_upstreamer, write_report) -> None:
     sp.add_argument("--quiet-wait", type=float, default=3600, help="max seconds to wait for a quiet host before each run")
     sp.add_argument("--retries", type=int, default=2, help="re-queue rounds for runs the host disturbed")
     sp.add_argument("--duration", type=float, default=8, help="seconds measured per rung")
-    sp.add_argument("--warmup", type=float, default=2, help="seconds of settling per rung")
+    sp.add_argument("--warmup", type=float, default=client.WARMUP_S, help="seconds of settling per rung; the load rises over the first of them")
     sp.add_argument("--drain", type=float, default=10, help="seconds the client waits for sessions still open")
     sp.add_argument("--lag-limit-us", type=int, default=1000)
     sp.add_argument("--seed", type=int, default=1)
