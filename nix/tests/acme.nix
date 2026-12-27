@@ -92,7 +92,7 @@ in
 
         security.acme.defaults = {
           dnsProvider = "exec";
-          dnsPropagationCheck = false;
+          dnsAuthoritativePropagationCheck = false;
           environmentFile = legoEnv dnsHook;
         };
         security.acme.certs."good.example.test".validMinDays = 9999;
