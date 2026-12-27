@@ -1,6 +1,6 @@
 [package]
 name = "bench-origin"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 httparse = "1"
 httpdate = "1"
+libc = "0.2"
 socket2 = { version = "0.6", features = ["all"] }
 tokio = { version = "1", features = ["rt", "net", "io-util"] }
 

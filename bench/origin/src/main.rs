@@ -88,7 +88,23 @@ fn listener(addr: SocketAddr) -> std::net::TcpListener {
     socket.into()
 }
 
+/// Makes the process's table of descriptors large while it has one thread. Linux doubles a full
+/// table, and in a process with several threads each doubling stops every thread that accepts a
+/// connection for milliseconds, up to a tenth of a second on a busy machine.
+fn make_room() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
+        let last = limit.rlim_cur.min(1 << 16) as libc::c_int - 1;
+        let fd = libc::fcntl(0, libc::F_DUPFD_CLOEXEC, last);
+        assert!(fd >= 0, "fcntl: {}", std::io::Error::last_os_error());
+        libc::close(fd);
+    }
+}
+
 fn main() {
+    make_room();
     let args = parse_args();
     LISTENERS.set(args.listen.len()).unwrap();
     payload();
