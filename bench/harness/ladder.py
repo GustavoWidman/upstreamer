@@ -1,15 +1,17 @@
 """Ladders of offered rates for the mix cells, and the calibration that sets them.
 
-A mix cell (a protocol over a path) climbs a ladder: ten offered request rates, neighbours on
-one grid. Every server in the cell climbs the same ladder, so the rungs every server sustains
-are equal offered loads and compare directly.
+A mix cell (a protocol over a path) climbs a ladder of offered request rates, neighbours on one
+grid. Every server in the cell climbs the same ladder, so the rungs every server sustains are
+equal offered loads and compare directly. The rungs are a third or a half apart; what a server
+sustains between the last rung it held and the first it did not is narrowed down after the climb
+(`between`), to within RESOLUTION.
 
 The grid is GRID_BASE times every power of two and the midpoint between each two: 1000, 1500,
 2000, 3000, 4000, 6000 and so on. Calibration runs bench/client against its own sink (`direct`)
 on each requested (path, protocol), climbing the grid until the client stops sustaining a rate,
-in every repetition. The ladder's top rung is the highest grid point the client sustained in all
-of them, and the other nine are the grid points below it. A server that sustains the top rung
-has a capacity of at least that rung: the client's ceiling censors it.
+in every repetition. The ladder runs from LADDER_START to the highest grid point the client
+sustained in all of them. A server that sustains the top rung has a capacity of at least that
+rung: the client's ceiling censors it.
 
 The ladders live in bench/ladders.json, versioned with the repository, keyed by CPU profile,
 path and protocol. A mix run without a ladder for what it is asked refuses, naming the
@@ -23,13 +25,19 @@ import socket
 from pathlib import Path
 
 FORMAT = "bench-ladders/1"
-RUNGS = 10
 GRID_BASE = 1000.0
+# The first rung of a ladder.
+LADDER_START = 2000.0
+# The rungs of a cell not calibrated yet, for estimates: 2000 to 96,000 req/s.
+RUNGS = 12
+# A capacity is known once the lowest rate a server failed is at most this much above the highest
+# it sustained. Three halvings of a rung's gap get there.
+RESOLUTION = 1.055
 # Calibration climbs this many grid points above its start at most: 1000 to 1,024,000 req/s.
 CALIBRATION_STEPS = 20
 NOTES = [
     "Offered request rates for the mix cells, per CPU profile, path and protocol, written by "
-    "`bench calibrate`. Each ladder is the ten rates up to `top` on the grid of 1000 * 2^k and the "
+    "`bench calibrate`. Each ladder is the rates from 2000 to `top` on the grid of 1000 * 2^k and the "
     "midpoints between them; `top` is the highest that bench/client sustained against its own sink "
     "in every calibration repetition. A server that sustains the top rung is reported as at least "
     "that rung.",
@@ -61,10 +69,18 @@ def grid_climb(start: float, steps: int = CALIBRATION_STEPS) -> list[float]:
     return [grid_point(first + i) for i in range(steps + 1)]
 
 
-def ladder_from_top(top: float, rungs: int = RUNGS) -> list[float]:
-    """The `rungs` grid points up to `top`."""
+def ladder_to(top: float, start: float = LADDER_START) -> list[float]:
+    """The grid points from `start` to `top`; `top` alone when it is below `start`."""
     last = grid_index(top)
-    return [grid_point(last - rungs + 1 + i) for i in range(rungs)]
+    return [grid_point(k) for k in range(min(grid_index(start), last), last + 1)]
+
+
+def between(held: float, failed: float) -> float | None:
+    """The rate to try next when a server sustained `held` and not `failed`: halfway in ratio, to
+    three significant digits, or None once the two are within RESOLUTION."""
+    if failed / held <= RESOLUTION:
+        return None
+    return float(f"{math.sqrt(held * failed):.3g}")
 
 
 def client_ceiling(climbs: list[list[tuple[float, bool]]]) -> float | None:
@@ -123,7 +139,7 @@ def slo_p99_ms(data: dict, profile: str, path: str, protocol: str) -> float | No
 
 def put(data: dict, profile: str, path: str, protocol: str, top: float, evidence: dict) -> dict:
     e = {
-        "rungs": ladder_from_top(top),
+        "rungs": ladder_to(top),
         "top": top,
         "calibrated": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
         "host": socket.gethostname(),

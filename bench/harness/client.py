@@ -13,24 +13,34 @@ two lines, so CPU per request covers the same window on both sides.
 
 Several rates make a climb: it stops after the first rate the server does not sustain. A rate
 is sustained when the run is valid (no errors, no work mismatch, no load generator, host noise
-or network flag), the responses completed in the window reach 95% of the offered rate, and the
-request p99 is at most 1 s.
+or network flag), the server completed at least 95% of what a server without a queue completes in
+the window, and the request p99 is within the limit.
 
-A path with delay or loss sets much of a request's time itself: every request waits round
-trips, a session of hundreds of requests outlasts the window by seconds, and on a lossy path a
-response's bytes move at TCP's loss-limited rate and a lost packet late in a response waits for
-a retransmission timeout. Its runs are judged against the path instead. The client's drain lasts
-until the last session that started in the window could have finished, 40 round trips and its
-bytes at half the loss-limited rate (`drain_s`), so a request still moving is not cut off as a
-timeout; completion counts the requests of the window's sessions, 95% of those the trace
-planned, since on such a path many complete after the window closes; and the latency limit is
-twice the request p99 the client measures against its own sink on the cell, never under 1 s
-(`slo_p99_ms`). A climb with no stored limit takes it from its first rate. Only a path with
-neither, `lan` or loopback, keeps the fixed rule.
+A path with delay sets much of a request's time itself, and a session of hundreds of requests
+outlasts the window by seconds, so what the window holds is not the offered rate. The harness
+works it out per trace (`ideal_completions`): every session set up and every response sent in the
+round trips the path and TCP's slow start take, and nothing else. A server that falls behind
+completes fewer, whatever its latency: later requests of a session wait for earlier ones, so an
+overloaded server is offered less and its p99 can stay low. With loss, what completes depends on
+which packets are lost; there completion counts the requests of the window's sessions against the
+trace's plan, once the client has waited for them.
+
+On a path with delay or loss the client's drain lasts until the last session that started in the
+window could have finished, 40 round trips and its bytes at half the loss-limited rate
+(`drain_s`), so a request still moving is not cut off as a timeout; and the latency limit is twice
+the request p99 the client measures against its own sink on the cell, never under 1 s
+(`slo_p99_ms`). A climb with no stored limit takes it from its first rate. A path with neither
+keeps 1 s.
+
+The client can fail a run too. Its latencies count from when each request was due, so a client
+that runs late makes a server look slower, never faster: `loadgen_lagged` notes it, and only a lag
+that eats into the latency limit (`loadgen_behind`) or a client that drops the server's datagrams
+(`loadgen_dropped`) makes the run invalid.
 
 Each run is one JSON line in the session's client.jsonl, apart from the matrix's results.
 """
 
+import functools
 import json
 import os
 import subprocess
@@ -76,22 +86,30 @@ SLO_P99_MS = 1000
 SLO_FLOOR_FACTOR = 2
 # On a path with delay or loss, the client may lag its schedule by this share of a round trip.
 LAG_RTT_SHARE = 1 / 20
+# A send lag p99 over this share of the latency limit can decide whether a rate is sustained.
+LAG_LIMIT_SHARE = 1 / 20
+# The share of the datagrams sent to it that the client's sockets may drop.
+DATAGRAM_DROPS_MAX = 1e-4
+# A server's first flight, RFC 6928 and RFC 9002: ten segments, doubling every round trip.
+INITIAL_WINDOW = 10 * 1448
+# What a response's head and framing add to its body, about.
+HEAD_BYTES = 300
+STREAM_HEAD_BYTES = 50
 # The trace's largest response: bench/client/inputs.json caps every type at 4 MiB. A delayed
 # path's drain allows a session at most this many bytes beyond the base drain.
 DRAIN_BYTES_MAX = 4 * 2**20
 READY_TIMEOUT = 45.0
-# The client's own result is invalid when its send lag shows it fell behind its schedule.
-CLIENT_INVALID = INVALID | {"loadgen_lagged"}
-# A valid run that missed the offered rate or the latency limit: the server's limit.
+CLIENT_INVALID = INVALID | {"loadgen_behind", "loadgen_dropped"}
+# A valid run that missed the completions or the latency limit: the server's limit.
 UNSUSTAINED = frozenset({"rate_missed", "slo_missed"})
 # PSS and cgroup memory are sampled this often through the measured window.
 MEMORY_INTERVAL_S = 0.5
 
 
 def sustained(flags) -> bool:
-    """A rate is sustained when the run is valid and met the rate and the latency limit: at most
-    one request in 10,000 failed, no work mismatch, no load generator, host or network flag, at least 95% of the
-    offered requests completed in the window and request p99 at most 1 s."""
+    """A rate is sustained when the run is valid and met the completions and the latency limit: at
+    most one request in 10,000 failed, no work mismatch, no load generator, host or network flag,
+    at least 95% of the window's completions and the request p99 within its limit."""
     return not (CLIENT_INVALID | UNSUSTAINED) & set(flags)
 
 
@@ -137,6 +155,58 @@ def drain_s(path, sessions, window_end_s: float, base_s: float) -> float:
     return base_s + min(max(0.0, late), path.transfer_s(DRAIN_BYTES_MAX))
 
 
+def _flights(nbytes: float, window: float) -> tuple[int, float]:
+    """The round trips a response takes on a connection whose congestion window is `window` bytes,
+    and the window after it: slow start adds the bytes acknowledged, when they filled at least
+    half of the window."""
+    n = 1
+    while nbytes > window:
+        nbytes -= window
+        window *= 2
+        n += 1
+    return n, window + (nbytes if 2 * nbytes > window else 0)
+
+
+def completions(protocol: str, rtt_s: float, session: dict):
+    """When each request of a trace's session completes, in seconds into the trace, on a server
+    that takes no time: the connection's round trips (two for TCP and TLS 1.3, one for QUIC), then
+    each response's flights. HTTP/1.1 sends a request when the one before it completed; HTTP/2 and
+    HTTP/3 send the first alone and the rest together."""
+    requests, window = session["requests"], INITIAL_WINDOW
+    at = session["t_us"] / 1e6 + rtt_s * (1 if protocol == "h3" else 2)
+    if protocol == "h1":
+        for r in requests:
+            n, window = _flights(r["bytes"] + HEAD_BYTES, window)
+            at += n * rtt_s
+            yield at
+        return
+    n, window = _flights(requests[0]["bytes"] + HEAD_BYTES, window)
+    at += n * rtt_s
+    yield at
+    sent = 0
+    for r in requests[1:]:
+        sent += r["bytes"] + STREAM_HEAD_BYTES
+        yield at + _flights(sent, window)[0] * rtt_s
+
+
+def ideal_completions(trace: Path, protocol: str, rtt_s: float, start_s: float, end_s: float) -> int:
+    """How many of a trace's requests complete between two instants on a server that takes no
+    time. On a path without delay each completes the moment its session starts."""
+    n = 0
+    with trace.open() as f:
+        next(f)
+        for line in f:
+            n += sum(start_s <= at < end_s for at in completions(protocol, rtt_s, json.loads(line)))
+    return n
+
+
+@functools.cache
+def ideal_requests(trace: Path, protocol: str, path, warmup_s: float, duration_s: float) -> int:
+    """`ideal_completions` of a run's window. Every server replays the same trace at a rate and
+    repetition, so each is worked out once."""
+    return ideal_completions(trace, protocol, path.rtt_ms / 1e3, warmup_s, warmup_s + duration_s)
+
+
 def measured_sessions(trace: Path, warmup_s: float):
     """(start in seconds, response bytes) of every session of a trace that starts in the window."""
     with trace.open() as f:
@@ -148,23 +218,27 @@ def measured_sessions(trace: Path, warmup_s: float):
                 yield start, sum(r["bytes"] for r in s["requests"])
 
 
-def completed_share(path, result: dict) -> float | None:
-    """The share of the offered requests that completed. On a path without delay or loss, those
-    completed inside the window over the offered rate. On a delayed path, those of the sessions
-    that started in the window, completed by the end of the drain, over what the trace planned
-    for them."""
-    if delayed(path):
+def completed_share(path, result: dict, ideal: int) -> float | None:
+    """The share of the requests that completed: those the window saw complete, over `ideal`, how
+    many a server that takes no time completes in it. On a path with loss, the requests of the
+    window's sessions that completed by the end of the drain, over what the trace planned."""
+    if path.loss_pct:
         planned = result["trace"]["measured"]["requests"]
         return result["measured"]["requests_ok"] / planned if planned else None
-    offered = result["offered_rate"]
-    return result["window"]["rate"] / offered if offered else None
+    return result["window"]["requests"] / ideal if ideal else None
 
 
-def unsustained(path, result: dict, limit_ms: float) -> list[str]:
-    """`rate_missed` when under 95% of the offered requests completed, `slo_missed` when the
-    request p99 passed `limit_ms` or there was none."""
+def dropped_share(udp: dict | None) -> float:
+    """The share of the datagrams that reached the client's sockets and found them full."""
+    if not udp or not udp["RcvbufErrors"]:
+        return 0.0
+    return udp["RcvbufErrors"] / (udp["RcvbufErrors"] + udp["InDatagrams"])
+
+
+def unsustained(share: float | None, result: dict, limit_ms: float) -> list[str]:
+    """`rate_missed` when under 95% of the requests completed, `slo_missed` when the request p99
+    passed `limit_ms` or there was none."""
     flags = []
-    share = completed_share(path, result)
     if share is not None and share < SUSTAINED_SHARE:
         flags.append("rate_missed")
     p99 = result["measured"]["latency_us"]["request"].get("p99")
@@ -183,13 +257,17 @@ def exe() -> str:
     return tool("client").exe("bench-client")
 
 
-def make_trace(protocol: str, rate: float, duration_s: float, seed: int, inputs: Path | None, out: Path) -> dict:
+@functools.cache
+def make_trace(protocol: str, rate: float, duration_s: float, seed: int, inputs: Path | None, folder: Path) -> tuple[Path, dict]:
+    """The trace of a rate and seed, drawn into `folder` once for every server, and its summary."""
+    folder.mkdir(exist_ok=True)
+    out = folder / f"{protocol}-{rate:g}-s{seed}.jsonl"
     argv = [exe(), "trace", "--protocol", protocol, "--rate", f"{rate:g}", "--duration", f"{duration_s:g}",
             "--seed", str(seed), "--out", str(out)]
     if inputs:
         argv += ["--inputs", str(inputs)]
     p = subprocess.run(argv, capture_output=True, text=True, check=True)
-    return json.loads(p.stdout.strip().splitlines()[-1])
+    return out, json.loads(p.stdout.strip().splitlines()[-1])
 
 
 def trace_paths(trace: Path) -> Counter:
@@ -230,8 +308,8 @@ def start_sink(session: Session, net, profile: t.Profile, run_dir: Path) -> Scop
     net.ports_free("origin", net.origin_host, (t.TLS_PORT,))
     a = session.assets
     argv = [exe(), "sink", "--listen", f"{net.origin_host}:{t.TLS_PORT}", "--cert", str(a.cert), "--key", str(a.key),
-            "--cpus", t.cpulist(profile.origin)]
-    return Scope("sink", net.argv("origin", argv), profile.origin, run_dir / "sink.log")
+            "--cpus", t.cpulist(profile.sink_cpus)]
+    return Scope("sink", net.argv("origin", argv), profile.sink_cpus, run_dir / "sink.log")
 
 
 def wait_ready(protocol: str, scope: Scope | None, run_dir: Path, net, host: str) -> None:
@@ -289,8 +367,9 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
     session, net, profile, server = ctx["session"], ctx["net"], ctx["profile"], ctx["server"]
     scope, origin, a = ctx["scope"], ctx["origin"], ctx["args"]
     run_dir: Path = ctx["run_dir"]
+    far_cpus = profile.origin if server.launches else profile.sink_cpus
     tag = f"{protocol}-{rate:g}-r{rep}"
-    trace = run_dir / f"trace-{tag}.jsonl"
+    trace, summary = make_trace(protocol, rate, a.warmup + a.duration, a.seed + rep, a.inputs, session.dir / "traces")
     record = {
         "schema": 1,
         "kind": "client",
@@ -307,12 +386,12 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
         "seed": a.seed,
         "warmup_s": a.warmup,
         "duration_s": a.duration,
-        "cpus": {"proxy": profile.proxy, "origin": profile.origin, "loadgen": profile.loadgen},
+        "cpus": {"proxy": profile.proxy, "origin": far_cpus, "loadgen": profile.loadgen},
         "client_version": tool("client").version,
         "trace": str(trace),
+        "trace_summary": summary,
         "run_dir": str(run_dir),
     }
-    record["trace_summary"] = make_trace(protocol, rate, a.warmup + a.duration, a.seed + rep, a.inputs, trace)
     path = net.profile
     drain = drain_s(path, measured_sessions(trace, a.warmup) if delayed(path) else (), a.warmup + a.duration, a.drain)
     record["drain_s"] = drain
@@ -360,7 +439,7 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
     sq = (s["softirqs"], e["softirqs"])
     usage = {
         "loadgen": usage_of(s["cpu"], e["cpu"], profile.loadgen, result["window"]["cpu_s"], *sq),
-        "origin": usage_of(s["cpu"], e["cpu"], profile.origin, far_cpu, *sq),
+        "origin": usage_of(s["cpu"], e["cpu"], far_cpus, far_cpu, *sq),
     }
     if scope:
         usage["proxy"] = usage_of(s["cpu"], e["cpu"], profile.proxy, proxy_cpu, *sq)
@@ -414,6 +493,8 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
         flags.append("loadgen_lagged")
     if usage["loadgen"]["idle_frac"] < LOADGEN_IDLE_MIN:
         flags.append("loadgen_saturated")
+    if dropped_share(((net_window or {}).get("udp") or {}).get("client")) > DATAGRAM_DROPS_MAX:
+        flags.append("loadgen_dropped")
     if usage["origin"]["idle_frac"] < ORIGIN_IDLE_MIN:
         flags.append("sink_saturated" if not server.launches else "origin_saturated")
     if m["errors_total"] == 0 and m["k"] != result["trace"]["measured"]["k"]:
@@ -431,8 +512,11 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
     p99 = m["latency_us"]["request"].get("p99")
     limit = ctx.get("slo_p99_ms") or slo_p99_ms(path, None if p99 is None else p99 / 1e3)
     record["slo_p99_ms"] = limit
-    record["completed_share"] = completed_share(path, result)
-    flags += unsustained(path, result, limit)
+    if (m["send_lag_us"].get("p99") or 0) / 1e3 > LAG_LIMIT_SHARE * limit:
+        flags.append("loadgen_behind")
+    record["ideal_requests"] = ideal_requests(trace, protocol, path, a.warmup, a.duration)
+    record["completed_share"] = completed_share(path, result, record["ideal_requests"])
+    flags += unsustained(record["completed_share"], result, limit)
     flags = sorted(set(flags) | set(net_flags))
     valid = not (CLIENT_INVALID & set(flags))
     record.update(status="ok", flags=flags, valid=valid, sustained=sustained(flags), cpu_s_total=cpu_total)

@@ -4,7 +4,7 @@ from pathlib import Path
 
 from harness import docs, ladder, mix
 from harness.report import mix_markdown, summarize_mix
-from harness.tests.records import LADDER, climb, rung
+from harness.tests.records import LADDER, climb, narrowed, rung
 
 FIXTURES = Path(__file__).parent / "fixtures"
 REPO = Path(__file__).resolve().parents[3]
@@ -44,16 +44,41 @@ class EqualLoad(unittest.TestCase):
 
         # Two climbs of three end at rung 4: the median is above rung 3 if the client alone failed there.
         for flags, text in (
-            (("loadgen_lagged",), "≥ 8k (the load client fell behind)"),
-            (("loadgen_lagged", "slo_missed"), "| 8k |"),
+            (("loadgen_behind",), "≥ 8k (the load client gave out)"),
+            (("loadgen_behind", "slo_missed"), "| 8k |"),
         ):
             recs = ended(0, *flags) + ended(1, *flags) + climb("a", 2, 5, "a2")
             (c,) = summarize_mix(recs)
             self.assertEqual(c["servers"]["a"]["capacity_rate"], LADDER[3])
             self.assertIn(text, "\n".join(mix_markdown([c])))
         # One of three leaves the median where it is.
-        recs = ended(0, "loadgen_lagged") + climb("a", 1, 4, "a1") + climb("a", 2, 4, "a2")
+        recs = ended(0, "loadgen_behind") + climb("a", 1, 4, "a1") + climb("a", 2, 4, "a2")
         self.assertFalse(cell_of(summarize_mix(recs))["servers"]["a"]["censored"])
+
+    def test_a_climb_is_narrowed_down(self):
+        # Each repetition sustains 8,000 and not 16,000, then finds its limit between them.
+        recs = []
+        for rep, runs in enumerate(([(11300, True), (13400, False), (12300, True)],
+                                    [(11300, True), (13400, True), (14600, False)],
+                                    [(11300, False), (9510, True), (10400, False)])):
+            recs += climb("a", rep, 4, f"a{rep}") + narrowed("a", rep, f"a{rep}", runs)
+        (c,) = summarize_mix(recs)
+        v = c["servers"]["a"]
+        self.assertEqual((v["capacity_rate"], v["capacity_per_rep"], v["capacity_index"]), (12300, [9510, 12300, 13400], 3))
+        self.assertFalse(v["censored"])
+        # The rungs' tables hold the rungs alone.
+        self.assertEqual(v["rungs"]["3"]["reps"], 3)
+        self.assertNotIn("4", v["rungs"])
+        self.assertIn("| 12.3k | 9.51k, 12.3k, 13.4k |", "\n".join(mix_markdown([c])))
+
+    def test_a_narrowing_run_the_client_ended_censors_capacity(self):
+        recs = []
+        for rep in range(3):
+            *held, last = narrowed("a", rep, f"a{rep}", [(11300, True), (13400, False)])
+            recs += climb("a", rep, 4, f"a{rep}") + held + [last | {"flags": ["loadgen_behind"]}]
+        v = cell_of(summarize_mix(recs))["servers"]["a"]
+        self.assertEqual(v["capacity_rate"], 11300)
+        self.assertTrue(v["censored"])
 
     def test_server_below_the_ladder_is_named_not_compared(self):
         recs = climb("a", 0, 3, "a0") + climb("z", 0, 0, "z0")
@@ -139,13 +164,26 @@ class Plan(unittest.TestCase):
         ladder.put(data, "fleet", "lan", "h1", 64000, {})
         self.assertIsNone(ladder.slo_p99_ms(data, "fleet", "lan", "h1"))
 
+    def test_the_next_rate_lies_between_the_last_two(self):
+        runs = climb("a", 0, 4, "c")
+        self.assertEqual(mix.next_rate(runs), 11300)
+        self.assertEqual(mix.next_rate(runs + narrowed("a", 0, "c", [(11300, True)])), 13400)
+        self.assertEqual(mix.next_rate(runs + narrowed("a", 0, "c", [(11300, False)])), 9510)
+        self.assertIsNone(mix.next_rate(runs + narrowed("a", 0, "c", [(11300, True), (13400, False), (12300, True), (12800, True)])))
+        # Nothing lies between: no rung was sustained, or every one.
+        self.assertIsNone(mix.next_rate(climb("a", 0, 0, "c")))
+        self.assertIsNone(mix.next_rate(climb("a", 0, 6, "c")))
+
     def test_completed_climbs_resume(self):
-        recs = climb("a", 0, 2, "c1") + climb("b", 0, 6, "c2")
+        near = [(11300, True), (13400, True), (14600, True), (15300, False)]
+        recs = climb("a", 0, 2, "c1", ladder=[1000.0, 1050.0, 1100.0]) + climb("b", 0, 6, "c2")
+        recs += climb("n", 0, 4, "c5") + narrowed("n", 0, "c5", near)
+        recs += climb("m", 0, 4, "c6") + narrowed("m", 0, "c6", near[:2])  # stopped while narrowing: run again
         recs += climb("c", 0, 2, "c3", flags=["steal"])  # disturbed: run again
         recs += [rung("d", 0, 0, True, "c4")]  # stopped mid-climb: run again
         done = mix.completed(recs)
         keys = {k[3] for k in done}
-        self.assertEqual(keys, {"a", "b"})
+        self.assertEqual(keys, {"a", "b", "n"})
 
 
 class Page(unittest.TestCase):
@@ -161,6 +199,15 @@ class Page(unittest.TestCase):
         for g in loop["groups"]:
             g["path"] = "loopback"
         self.assertIn("## Loopback (historical)", docs.page(summary, REPO, loop))
+
+    def test_a_page_without_page_loads_says_nothing_of_them(self):
+        summary = json.loads((FIXTURES / "summary.json").read_text())
+        del summary["mix"]
+        page = docs.page(summary, REPO)
+        for want in ("## One thing at a time", "## The network\n", "## Every server, one thing at a time", "**h2o in `h3`.**"):
+            self.assertIn(want, page)
+        for word in ("page load", "Page load", "ladder", "climb", "request mix", "bench/client", "inet"):
+            self.assertNotIn(word, page.partition("## Running it")[0])
 
     def test_the_machine_section_names_the_run(self):
         session = {"started": "2026-12-16T10:00:00+00:00", "host": {"kernel": "7.3.8"}, "tools": {"nginx": "1.29.7", "wrk": "4.2.0"}}
