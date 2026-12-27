@@ -108,6 +108,31 @@ fn idle_origin_connections_give_their_descriptors_to_clients() {
     }
 }
 
+/// While the kernel enlarges the table of a process with several threads, none of them gets a
+/// descriptor.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_table_of_descriptors_is_large_before_the_first_connection() {
+    let proxy = Proxy::start(site(json!([{ "respond": { "status": 200 } }])));
+    let read = |file: &str| {
+        std::fs::read_to_string(format!("/proc/{}/{file}", proxy.pid()))
+            .unwrap()
+            .lines()
+            .find_map(|line| {
+                let line = line
+                    .strip_prefix("FDSize:")
+                    .or_else(|| line.strip_prefix("Max open files"))?;
+                line.split_whitespace().next()?.parse::<u64>().ok()
+            })
+            .unwrap()
+    };
+    let (size, limit) = (read("status"), read("limits"));
+    assert!(
+        size >= limit.min(1 << 16),
+        "room for {size} of {limit} descriptors"
+    );
+}
+
 #[test]
 fn the_origin_gets_the_clients_request_with_forwarding_fields() {
     let origin = Origin::answering(|request| ok(&request.head));
