@@ -709,6 +709,34 @@ let
           writable = [ "-/mnt/fast/cache" ];
         };
       };
+      # logrotate reads a `*` in a file name as a pattern, and refuses a log that two names match.
+      wildcard-logs = {
+        module.services.upstreamer.virtualHosts =
+          lib.genAttrs [ "*" "*.example.com" "*.apps.example.com" ]
+            (_: {
+              tls.enable = false;
+              proxy = "http://127.0.0.1:1";
+              accessLog.enable = true;
+            });
+        get = c: {
+          written = lib.genAttrs [ "*" "*.example.com" "*.apps.example.com" ] (
+            name: (siteNamed name c).accessLog
+          );
+          rotated = sorted c.services.logrotate.settings.upstreamer.files;
+        };
+        want = {
+          written = {
+            "*" = "/var/log/upstreamer/access-_.log";
+            "*.example.com" = "/var/log/upstreamer/access-_.example.com.log";
+            "*.apps.example.com" = "/var/log/upstreamer/access-_.apps.example.com.log";
+          };
+          rotated = [
+            "/var/log/upstreamer/access-_.apps.example.com.log"
+            "/var/log/upstreamer/access-_.example.com.log"
+            "/var/log/upstreamer/access-_.log"
+          ];
+        };
+      };
       trusted-proxies = {
         module.imports = [
           plain
