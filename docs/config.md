@@ -485,6 +485,7 @@ maxObject = "16MiB"
 | `staleIfError` | none | how long after that a response stands in for an origin that fails |
 | `by` | `[]` | templates whose values the response depends on, beside the request the origin gets |
 | `maxObject` | `cache.maxObject` | the largest response body this step stores |
+| `slice` | none | store files [in slices](#files-in-slices) of this size, from 64 KiB up to `maxObject` and a sixteenth of `cache.size` |
 | `statusHeader` | `false` | add `Cache-Status` (RFC 9211) to the responses |
 
 A cached step keeps responses in memory or on disk, shared by every worker, and answers later
@@ -571,16 +572,17 @@ is never stored:
 - the answer to a request with a `Cookie` of the client's, unless the origin itself gives it a
   lifetime, or has it validated at each use (`no-cache`, `max-age=0`) and names it with an `ETag`. A
   `Last-Modified` is not enough: that one user's page has not changed says nothing of another's;
-- the answer to a request with `Range`, `Cache-Control: no-store`, `If-Match`, `If-Unmodified-Since`
-  or a body, and an upgraded connection;
-- an event stream, a body larger than `maxObject`, and a body that was cut short or that ends where
-  the connection does, since a cut in it cannot be seen;
+- the answer to a request with `Range` (but see [`slice`](#files-in-slices)), `Cache-Control:
+  no-store`, `If-Match`, `If-Unmodified-Since` or a body, and an upgraded connection;
+- an event stream, a body larger than `maxObject`, except in slices, and a body that was cut short
+  or that ends where the connection does, since a cut in it cannot be seen;
 - a response whose `Vary` names a field that holds the client's address, such as `X-Forwarded-For`:
   there would be a copy for each client.
 
 A stored 200 answers `HEAD`, a request with `If-None-Match` or `If-Modified-Since`, and a `Range`.
 **A `Range` that finds nothing stored is forwarded as it came, and its answer stores nothing**, so a
-file that is only ever asked for in ranges is never stored. A client's `Cache-Control: no-cache` or
+file that is only ever asked for in ranges is never stored, unless the step has a
+[`slice`](#files-in-slices). A client's `Cache-Control: no-cache` or
 `max-age` changes nothing: a client does not decide what the origin is asked.
 
 A successful request with another method than `GET`, `HEAD`, `OPTIONS` and `TRACE`, through any
@@ -662,6 +664,45 @@ responses from being stored until they end**. What is stored goes on being serve
 for each: nothing beside a page of many kilobytes, but redirects and other very small responses can
 take memory to about twice `size`.
 
+### Files in slices
+
+Videos, disk images and other large files are read in ranges and are larger than `maxObject`, so
+neither rule above stores them. With `slice` a step asks the origin for that much of a file at a
+time and stores each slice by itself:
+
+```toml
+[sites.routes.proxy]
+to = "http://127.0.0.1:9000"
+cache = { slice = "4MiB" }
+```
+
+A request gets the slices that are stored from the cache and has the origin asked for the others,
+one after the other and only those that it needs: a player that skips to the middle of a film costs
+the slices there. A slice is asked for once, however many clients want it, and is stored whole even
+if a client needs ten bytes of it. A file may be as long as it wants. One that fits in a single
+slice is stored as any response.
+
+**The origin has to know ranges and give the file a strong `ETag`**, as object stores and web
+servers do for files. The `ETag` is what says that two slices are of the same file. A longer file
+without one, or whose ranges come back without their length, is forwarded as if there was no `slice`,
+and stored if it fits into `maxObject`. Every other rule holds for the file as a whole: how long it
+is fresh, `Vary`, what a client's cookie does, and one question to the origin when it is no longer
+fresh, after which all its slices are good again.
+
+**A file that changes while a client downloads it from here is cut**, since the bytes of two
+versions do not make a file. The client sees a connection that ended early and asks again, and the
+next request gets the new version. Origins behind one `to` that give the same file different `ETag`s
+look like a file that changes all the time: once a response was cut within two minutes of the file
+being stored, requests for it are forwarded as they came for the next two. nginx makes the `ETag` of
+a file from its time and length, so copy files to such origins with their times.
+
+Pick a slice that takes the origin much longer to send than to answer: each one that is missing
+costs the client a round trip to the origin. 1 MiB to 8 MiB suits most files. The access log and the
+metrics count one request, whatever the number of slices, with what the origin took to answer for
+the first; `cache` is `miss` when that one was missing. A slice counts as an object in
+`upstreamer_cache_objects`, and so in what `upstreamer purge --all` says it removed. A purge of the
+URL counts one response: the slices are never served again and make way in their turn.
+
 ### Removing what is stored
 
 A deploy, or an edit in a CMS on another host, changes pages without a request that the proxy sees.
@@ -698,10 +739,11 @@ network can. It looks at `/run/upstreamer/reload`, where the NixOS module and th
 have the socket; `--reload-socket PATH` names another. On NixOS the program is
 `/etc/upstreamer/upstreamer`.
 
-`--all` also counts the compressed copies that `encode` had stored. The command exits 0 also when
-there was nothing to remove, 1 when the running config has no cache, 2 when a URL is none, and 3
-when no proxy answers at the socket or the one there is too old to purge. During a reload or an
-upgrade it waits for the end of it, up to 75 s, and the process that serves then does the work.
+`--all` also counts the compressed copies that `encode` had stored, and each slice of a file. The
+command exits 0 also when there was nothing to remove, 1 when the running config has no cache, 2
+when a URL is none, and 3 when no proxy answers at the socket or the one there is too old to purge.
+During a reload or an upgrade it waits for the end of it, up to 75 s, and the process that serves
+then does the work.
 
 ### Keeping responses on disk
 

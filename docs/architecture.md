@@ -101,6 +101,7 @@ command line.
 | `src/cache/policy.rs` | the rules of a shared cache, without IO or a clock: what may be stored, freshness and age, stale answers, the merge of a 304, Vary, `Cache-Status` |
 | `src/cache/answer.rs` | a request's way through the cache: the key, hits, the one request that asks the origin for all, stale answers, invalidation |
 | `src/cache/compressed.rs` | what an `encode` step makes of a stored body, stored as an object of its own |
+| `src/cache/slices.rs` | files that are stored in slices: what is stored in place of one, which part an origin's 206 is, and the body that goes from slice to slice |
 | `src/cache/copy.rs`, `record.rs` | an origin's body copied for the store as it passes to the client; the stored form of a head |
 | `src/cache/purge.rs` | which responses `upstreamer purge` removes: URLs as a visitor sees them against keys and records |
 | `src/cache/store/` | the store: a mapping of a fixed size in segments, the index in shards, each core's view of it, fills, eviction. It knows nothing of HTTP |
@@ -249,6 +250,24 @@ to look for the copies of a response that goes. `answer` finds the stored respon
 takes. A body in one piece is compressed at once. A longer one is compressed by a background task of
 the core, which lets other tasks run between two pieces, while the response goes through a compressor
 of its own.
+
+With `proxy.cache.slice` the leader of a key asks for one slice of a file, the one that its client's
+range begins in. If a 206 comes back with a part of a file under a strong ETag, what is stored under
+the key is a `slices::File`: an object with the head of the whole file, the status 206 in its record,
+which nothing else has, and in place of a body the file's length, the slice size and a random id. It
+is looked up, varied, validated, invalidated and purged as a response is. Each slice is an object
+under the id and its number. Nothing has to find the slices of a file that changed: with the id gone,
+no request looks them up again, and they make way in their turn.
+
+`Body::Sliced` is the response's body: a range of the file, and an `Asker` with the snapshot, the step
+and a request like the client's. Where a slice is missing it leads that slice's fill or waits for the
+one that does, with the 5 seconds that any follower has, and asks the origin of the snapshot. The
+answer must be exactly that range of a file of the same length and ETag. If it is not, the file is
+removed, unless what is stored is another one by then, and the response ends early. The first slice
+is there before the head is sent, so a file that turns out to be another by then costs a request and
+no response. The rest of a slice that a client did not need is read by a background task. Where the
+first 206 may not be stored, as for a client with a cookie, the body is the same without the store:
+what the client needs beyond that slice is asked for in one range.
 
 ### Bodies on disk
 
