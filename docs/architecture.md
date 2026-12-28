@@ -106,6 +106,7 @@ command line.
 | `src/cache/purge.rs` | which responses `upstreamer purge` removes: URLs as a visitor sees them against keys and records |
 | `src/cache/store/` | the store: a mapping of a fixed size in segments, the index in shards, each core's view of it, fills, eviction. It knows nothing of HTTP |
 | `src/cache/store/disk/` | bodies in files, and the thread that does all that is done to them: writing, eviction, the index a stop or a handover leaves, what a process that has handed over still invalidates |
+| `src/cache/store/handover/` | the store in memory sent to the process that takes over: the stream's format, the thread that sends, the one that receives |
 | `src/plan/compile/cache.rs` | `[cache]` and `proxy.cache` to plan: what the key is made of, which steps invalidate |
 | `src/tls/mod.rs` | the certificate store, server and client configs, session tickets, handshakes |
 | `src/tls/record.rs` | the record layer of an established TLS connection: its keys and sequence numbers, sealing and opening in the caller's buffers; a session exports as plain data and is built back from it |
@@ -238,8 +239,8 @@ counted in `upstreamer_cache_no_room_total`. A segment that was evicted is free 
 read from it has been sent, so enough clients that read very slowly leave the thread nothing to make
 ready until they are done. Hits do not need it and go on. `Cache::carry` hands the store of a
 generation to the next one when the size is the same, or for one on disk the path. The control
-thread shuts a store down when a reload replaces it and when a handover leaves it behind, so the
-memory goes back while the old process drains. A revalidation in the background is a task of the
+thread shuts a store down when a reload replaces it, so its memory goes back while requests of the
+generation before still run. A revalidation in the background is a task of the
 core, belongs to no client and ends after 60 seconds, and a core has at most 64 of them.
 
 A compressed copy of a stored body is an object like any other, under a key that no request can have:
@@ -268,6 +269,62 @@ is there before the head is sent, so a file that turns out to be another by then
 no response. The rest of a slice that a client did not need is read by a background task. Where the
 first 206 may not be stored, as for a client with a cookie, the body is the same without the store:
 what the client needs beyond that slice is asked for in one range.
+
+### The store in memory at a handover
+
+The predecessor sends its responses to the successor over a Unix stream socket, after the handover
+and beside everything else: the successor serves at once, with an open and empty store. The socket is
+one end of a pair that the document names (`cacheSocket`). A thread of the predecessor, `cache-send`,
+takes every response out of the index and writes them segment by segment, the oldest first; a segment
+is unmapped once its last response is sent and nobody reads it. A thread of the successor,
+`cache-receive`, stores each as a fill would. Lengths are checked before memory is taken for them, and
+hashes are computed anew.
+
+A shared mapping (`memfd`) would spare the copy, and would make the format of the index and of
+every segment a contract between versions, with two processes writing to one memory. A
+gigabyte is sent in 0.6 s in bodies of 1 MiB and in 1.9 s in bodies of 1 KiB, during which both
+processes together held at most a third more than one of them alone.
+
+Whatever either process learns about a page once the successor may serve holds in the successor's
+cache:
+
+- The predecessor starts `cache-send` and begins to tell before it writes the byte that lets the
+  successor serve, and does not hand over if the thread cannot start. It removes a URL's responses
+  first and asks second whether to tell, so either they were gone before the successor asked the
+  origin for anything, or the URL goes over the socket. That is a URL that a request invalidated, or
+  that the origin has given another response for, also if that one is stored: the successor may have
+  asked before, and stored an earlier one. A request that may invalidate and is dropped while
+  the origin has it, as at the shutdown deadline, counts as one that did (`answer::Change`).
+- The successor notes a changed URL, its own or one it is told of, first and removes what is stored
+  second. A response that arrives goes into the index under the lock of its shard, and only if its
+  URL is not noted. So either the removal finds it, or the note keeps it out. A purge is noted by
+  what it picks. The notes are dropped once the last response has arrived. There are at most 65,536,
+  and 64 purges; past that, every response that still arrives is refused.
+- A URL that the origin has answered the successor for, other than with an error, is noted too, and
+  what has arrived of it since the request began is removed: it is older, whether the answer is
+  stored or not. What arrives before the answer is served until then, so nothing is lost while the
+  origin is down.
+- The socket is heard by the process and not by a store (`handover::Ear`). A store that a reload
+  makes while the predecessor runs, in memory or on disk, hears what changes. Only the first one, if
+  it is in memory, takes responses.
+- The stream ends with a word that says that everything was told, once the predecessor has nothing
+  under way. A stream that ends without it, or says what none would, empties the store, a second
+  time when the predecessor has ended.
+- A store on disk that hears a predecessor passes on what it hears in its own `gone-` file, which it
+  empties when every URL has changed. If the process stops while the predecessor still runs, it
+  leaves no index: nobody would hear what changes from then on.
+
+A predecessor that has nothing left to do waits for the sender: 60 s from the handover at most, or
+the shutdown deadline if that is later, and 3 s more. Once a write gets nothing through for 5 s, no
+more responses are sent, and what changes waits for the successor as long as the predecessor has
+connections. A process that hands over while its own predecessor still runs sends what it has, goes
+on listening, and passes on what it hears.
+
+A compressed copy is not sent: its key names a place in the predecessor's memory (`Meta::travels`).
+
+The stream starts with `FORMAT`, the number of the disk's index, since both hold the same bytes. A
+successor says in its capabilities which one it reads; to one with another number the predecessor
+sends changes but no responses, as to one that says 0, which has its cache on disk or none.
 
 ### Bodies on disk
 
@@ -334,7 +391,8 @@ have a token, which the old process makes for the handover and passes in the doc
 - While a process still reads such a file, it leaves no index itself: after a stop, nobody would hear
   the rest.
 
-`FORMAT` in `saved.rs` numbers the format of the index. It has to change with the bytes of a key, a
+`FORMAT` in `saved.rs` numbers the format of the index, and of what a store in memory sends at a
+handover. It has to change with the bytes of a key, a
 head or an entry, and when the rules of what may be stored or shared get stricter:
 `tests/fixtures/cache` holds what an earlier version left, and a test serves it.
 
@@ -435,14 +493,17 @@ process, the predecessor, hands over to a process of that file, the successor
    nothing and accepts nothing. It waits until its discovery sources have synced, since the
    predecessor serves their last endpoints and a fresh process has none. It writes `ready`
    to its pipe, or `failed <reason>`. After `ready`, on the same line, come the words that
-   say what else the successor can do (`handover::Capabilities`); the one word there is,
-   `tunnels=1`, is for a successor that continues the tunnels it is sent on the channels. A
-   successor says a word only when the document asks for it, here by naming channels, so a
-   predecessor of a version that knows no capability reads `ready` alone, the one line it
-   takes for success. A predecessor ignores a word it does not know, and closes the channels
-   towards a successor that did not say `tunnels=1`.
-3. On `ready` every core of the predecessor stops taking new connections and says so
-   (`ToCore::Pause`): it ends its accept loops and keeps its sockets, its QUIC endpoints
+   say what else the successor can do (`handover::Capabilities`): `tunnels=1`, that it
+   continues the tunnels it is sent on the channels, and `cache=<format>`, that it takes the
+   responses of a cache in memory in that format and hears what changes in it (0 for the
+   changes alone). A successor says a word only when the document asks for it, by naming
+   channels or the cache's socket, so a predecessor of a version that knows no capability
+   reads `ready` alone, the one line it takes for success. A predecessor ignores a word it
+   does not know, and closes the channels and the cache's socket towards a successor that did
+   not say the word for them.
+3. On `ready` the predecessor starts to tell what changes in a response cache in memory, and
+   refuses the successor if it cannot. Then every core stops taking new connections and says
+   so (`ToCore::Pause`): it ends its accept loops and keeps its sockets, its QUIC endpoints
    answer no new connection, and each HTTP/1.1 response it sends from then on carries
    `Connection: close`. Then the predecessor sends systemd `MAINPID=<successor>` with
    `READY=1`, writes one byte to the control pipe and drains (`runtime::Drain`), each core

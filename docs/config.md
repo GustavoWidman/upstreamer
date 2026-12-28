@@ -587,11 +587,12 @@ file that is only ever asked for in ranges is never stored, unless the step has 
 
 A successful request with another method than `GET`, `HEAD`, `OPTIONS` and `TRACE`, through any
 `proxy` step of the site, removes what is stored for its URL. So does one that an origin got and
-never answered, since it may have acted on it. **The URL is the one the origin gets**: a `POST`
-through a step that rewrites the path, or that sends another `Host`, leaves what is stored under the
-path or the `Host` the client used. What changed without such a request is removed with
-[`upstreamer purge`](#removing-what-is-stored). A cache in memory starts empty after a restart, and
-after a reload with another `size`; one on disk after a reload with another `path`.
+never answered, or whose client left before that, since the origin may have acted on it. **The URL
+is the one the origin gets**: a `POST` through a step that rewrites the path, or that sends another
+`Host`, leaves what is stored under the path or the `Host` the client used. What changed without
+such a request is removed with [`upstreamer purge`](#removing-what-is-stored). A cache in memory
+starts empty after a restart, and after a reload with another `size`; one on disk after a reload
+with another `path`. Both outlive an [upgrade](#upgrading-without-a-restart-linux).
 
 ### What a stored response answers
 
@@ -813,8 +814,8 @@ takes moments.
 - **An upgrade** hands the cache to the new process, and with it what the old one's last requests
   change: a `POST` that the old process still answers removes the page from the new one's cache
   within a fraction of a second. A second upgrade or a stop while the old process still drains
-  leaves an empty cache. A cache in memory has no such ear: it starts empty with the new process,
-  and does not hear of what the old one's last requests change.
+  leaves an empty cache. A cache in memory is [handed over another
+  way](#the-cache-in-memory-at-an-upgrade).
 - **A reload** keeps it while `path` stays, and another `size` applies at once. Another `memory`
   applies at the next restart. With another `path`, or without a cached step, the files at the old
   one are deleted. When `path` changes over a restart or an upgrade instead, they stay: delete them
@@ -1601,10 +1602,9 @@ the unit's status say
 reload tries again while the file at the path is still another one, so a reload for a renewed
 certificate or a rotated log fails too until the program is replaced by one that runs.
 
-The new process starts fresh, apart from the sockets, the tunnels and the TLS session ticket keys (a
-session of the old process resumes on the new one). What a reload keeps and an upgrade does not:
-rate-limit buckets start full, a response cache in memory starts empty (one [on
-disk](#keeping-responses-on-disk) is handed over), origins start in rotation with no failures
+The new process starts fresh, apart from the sockets, the tunnels, the response cache and the TLS
+session ticket keys (a session of the old process resumes on the new one). What a reload keeps and
+an upgrade does not: rate-limit buckets start full, origins start in rotation with no failures
 counted and no probe results, upstream connections are opened anew, and the metric counters restart
 from zero (`process_start_time_seconds` changes with them, as at a restart). Discovered origins are
 looked up again, before the new process takes over: it waits until every discovery source has
@@ -1614,7 +1614,8 @@ Two versions of the program agree on the handover through a small versioned docu
 version that cannot read the running one's document refuses it, which fails the reload as
 above; `systemctl restart` upgrades then, with the gap of a restart. Whether tunnels move is
 agreed separately: the new program says that it takes them, and an old program that does not
-know of that, or a new one that does not say it, leaves the upgrade as it is without them.
+know of that, or a new one that does not say it, leaves the upgrade as it is without them. The
+response cache in memory is agreed on in the same way.
 
 A moving tunnel's TLS keys pass from the old process to the new one over a socket pair that
 only the two of them hold. They are never written to a file or logged.
@@ -1630,6 +1631,41 @@ On other systems than Linux, a reload always reloads the config.
 Two upgrades in a row are fine: a process that hands over while the one before it still has
 QUIC connections passes the wait on, and the last process answers QUIC once all before it
 have let go.
+
+#### The cache in memory at an upgrade
+
+The new process serves at once, with an empty cache, and the old one sends it the stored responses
+in the background, the oldest first: a gigabyte takes a second or two. Until a response has arrived,
+a request for it goes to the origin. The old process gives its memory back as it sends, so the two
+together need little more than one cache. It stores nothing more itself, and its last requests find
+nothing stored.
+
+- **What changes meanwhile holds.** A `POST` that either process answers, or that the old one has to
+  cut at its shutdown deadline, or an [`upstreamer purge`](#removing-what-is-stored), removes the
+  page from the new one's cache, and it does not come back with what still arrives. Nor does an
+  earlier response of a page that the origin has answered the new process for.
+- **A file in [slices](#files-in-slices)** goes along with those of its slices that are stored. The
+  new process asks the origin for the others.
+- **The compressed copies** that `encode` had stored stay behind. The new process compresses a page
+  again for the first client that takes it so.
+- **Another `cache.size`** in the new config is fine. With a smaller one the oldest responses make
+  way, and those that are too large for it are left out.
+- **A cache that moves** between memory and disk, or to another `cache.path`, starts empty. One that
+  moved from memory to disk still hears what the old process changes, and is not kept if the new
+  process stops while the old one runs. One that moved to memory or to another `cache.path` does not
+  hear it: what the old process changes stays in it as it was until it expires.
+- **The old process stays until everything is sent**, also when it has no connections left, but
+  sends for 60 seconds at most, and what is left then is lost. A new process that takes nothing for
+  5 seconds gets no more of it, and only hears what changes once it goes on. The old process never
+  waits for the new one before it answers a request.
+- **If the old process is killed**, the new one's cache is emptied, since nobody knows what the old
+  one's last requests changed. The same happens when it has to exit before it could tell everything.
+- **A second upgrade** while the first process still drains hands on what the second one has by
+  then. The second process stays until the first has ended, and passes on what that one changes.
+- **A reload with another `cache.size`** before the old process has ended starts an empty cache, as
+  it does at any time. Nothing more arrives, but what the old process changes still holds.
+- **Between versions that store responses in another form** the cache starts empty, and the log says
+  so. So it does, without a word, when one of the two is of a version that hands no cache over.
 
 ### Restarts and crashes under systemd
 
