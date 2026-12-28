@@ -383,6 +383,8 @@ pub(crate) fn finalize(site: &SitePlan, ex: &mut Exchange, resp: &mut Response) 
                 }
                 None => encode::wrap(encoding, body, &mut resp.head, head_only),
             };
+            // Also without a compressor for it.
+            resp.head.vary_accept_encoding = true;
         }
     }
     if resp.head.vary_accept_encoding {
@@ -626,6 +628,27 @@ mod tests {
         assert_eq!(field(&shown, "etag"), Some("\"v1-gzip\""));
         assert_eq!(field(&shown, "accept-ranges"), None);
         assert_eq!(shown.body.len(), None, "no identity Content-Length");
+    }
+
+    /// A body that streams goes out as it is once clients hold every compressor of the core.
+    #[test]
+    fn an_answer_that_no_compressor_was_left_for_varies_on_accept_encoding() {
+        let long = || Body::Cached(Bytes::from(vec![b'a'; 100_000]));
+        let mut held = Vec::new();
+        let sent = loop {
+            let mut ex = exchange("GET", &[("Accept-Encoding", "gzip")]);
+            let mut resp = page(&mut ex, 200);
+            resp.body = long();
+            finalize(&site(), &mut ex, &mut resp);
+            assert_eq!(field(&resp, "vary"), Some("Accept-Encoding"));
+            match resp.body {
+                Body::Encoded(_) => held.push(resp),
+                _ => break resp,
+            }
+        };
+        assert!(!held.is_empty());
+        assert_eq!(field(&sent, "content-encoding"), None);
+        assert_eq!(field(&sent, "etag"), Some("\"v1\""));
     }
 
     #[test]
