@@ -22,7 +22,7 @@
       pkgs = import nixpkgs-bench { inherit system; };
       origin = pkgs.rustPlatform.buildRustPackage {
         pname = "bench-origin";
-        version = "0.1.1";
+        version = "0.1.2";
         src = ../bench/origin;
         cargoLock.lockFile = ../bench/origin/Cargo.lock;
       };

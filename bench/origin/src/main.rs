@@ -4,7 +4,8 @@
 //! body. `GET /cache/<id>/<n>` answers with an n-byte body that a shared cache may
 //! store for an hour (`Cache-Control: public, max-age=3600`), with a strong ETag
 //! made of the id and the size, so each id is an object of its own, and the `Date`
-//! caches compute its age from. Request bodies (Content-Length or chunked) are read and discarded.
+//! caches compute its age from. `GET /page/<id>/<n>` is the same with n bytes of HTML that
+//! compress like a web page. Request bodies (Content-Length or chunked) are read and discarded.
 //! `GET /__stats` reports counters as JSON and is not counted itself.
 //!
 //! One thread per core, each with its own SO_REUSEPORT listener per address and
@@ -43,6 +44,59 @@ static TARGETS: OnceLock<std::sync::Mutex<std::fs::File>> = OnceLock::new();
 fn payload() -> &'static [u8] {
     static PAYLOAD: OnceLock<Vec<u8>> = OnceLock::new();
     PAYLOAD.get_or_init(|| vec![b'x'; MAX_BODY])
+}
+
+const MAX_PAGE: usize = 1 << 20;
+
+/// The words of the pages. Those near the front come up most, as in real text.
+const WORDS: &str = "the of and to in a is that for it as was with be by on not he this are or his from at \
+    which but have an had they you were their one all we can her has there been if more when will would who so \
+    no out up into them then she some about its him two time could only new other these may also after first any \
+    like over such our man even most made way must state down should because long each just those people how too \
+    little good very make world still own see men work here between both life being under never day same another \
+    know while last might us great old year off come since against go came right used take three house few use \
+    during without again place around however home small found thought went say part once general high upon \
+    school every does got united left number course war until always away something fact water though less \
+    public put think almost hand enough far took head yet government system better set told nothing night end \
+    why called find going look asked later point knew next city business case group problem side given order \
+    service report section market window letter kitchen garden bridge answer station village mountain harbour \
+    library teacher engine paper picture";
+
+/// An HTML list of articles, the same in every process: markup that repeats around text that does
+/// not, so that gzip makes it about four to five times smaller. A page is its first bytes.
+fn page() -> &'static [u8] {
+    static PAGE: OnceLock<Vec<u8>> = OnceLock::new();
+    PAGE.get_or_init(|| {
+        let words: Vec<&str> = WORDS.split_whitespace().collect();
+        let mut state = 1u64;
+        let mut below = move |n: usize| {
+            // xorshift64
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as usize % n
+        };
+        let mut text = |least: usize, spread: usize| {
+            let count = least + below(spread);
+            let picked: Vec<&str> = (0..count).map(|_| words[below(words.len()).min(below(words.len()))]).collect();
+            (picked.join(" "), below(1 << 20))
+        };
+        let mut html = String::from(
+            "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>Articles</title>\n\
+             <link rel=\"stylesheet\" href=\"/assets/site.css\">\n</head>\n<body>\n<main>\n",
+        );
+        while html.len() < MAX_PAGE {
+            let ((title, id), (tag, date), (body, _)) = (text(3, 4), text(1, 1), text(12, 30));
+            let (month, day, link) = (date % 12 + 1, date / 12 % 28 + 1, title.replace(' ', "-"));
+            html += &format!(
+                "<article class=\"card\" id=\"item-{id}\">\n  <h2 class=\"card-title\"><a class=\"link\" \
+                 href=\"/articles/{id}/{link}\">{title}</a></h2>\n  <p class=\"card-meta\"><time \
+                 datetime=\"2026-{month:02}-{day:02}\">{day}/{month}</time> <span class=\"tag\">{tag}</span></p>\n  \
+                 <p class=\"card-text\">{body}.</p>\n</article>\n"
+            );
+        }
+        html.into_bytes()
+    })
 }
 
 struct Args {
@@ -108,6 +162,7 @@ fn main() {
     let args = parse_args();
     LISTENERS.set(args.listen.len()).unwrap();
     payload();
+    page();
     let workers: Vec<_> = (0..args.threads)
         .map(|_| {
             let std_listeners: Vec<_> = args.listen.iter().map(|&addr| listener(addr)).collect();
@@ -161,13 +216,19 @@ struct Head {
     response_bytes: Option<usize>,
     /// The id of a cacheable object, which selects the caching fields of its response.
     object: Option<u64>,
+    /// Whether the body is a page's text.
+    html: bool,
     counted: bool,
 }
 
-/// The id and the body size of `/cache/<id>/<n>`.
-fn cacheable(path: &str) -> Option<(u64, usize)> {
-    let (id, n) = path.strip_prefix("/cache/")?.split_once('/')?;
-    Some((id.parse().ok()?, n.parse::<usize>().ok()?.min(MAX_BODY)))
+/// The id and the body size of `/cache/<id>/<n>` and `/page/<id>/<n>`, and whether it is a page.
+fn cacheable(path: &str) -> Option<(u64, usize, bool)> {
+    let (rest, html, most) = match path.strip_prefix("/page/") {
+        Some(rest) => (rest, true, MAX_PAGE),
+        None => (path.strip_prefix("/cache/")?, false, MAX_BODY),
+    };
+    let (id, n) = rest.split_once('/')?;
+    Some((id.parse().ok()?, n.parse::<usize>().ok()?.min(most), html))
 }
 
 fn header_is(value: &[u8], token: &str) -> bool {
@@ -214,17 +275,19 @@ fn parse_head(buf: &[u8]) -> Result<Option<Head>, ()> {
         NON_GET_REQUESTS.fetch_add(1, Ordering::Relaxed);
     }
     let mut object = None;
+    let mut html = false;
     let response_bytes = if !counted {
         None
     } else if let Some(n) = path.strip_prefix("/bytes/").and_then(|n| n.parse::<usize>().ok()) {
         Some(n.min(MAX_BODY))
-    } else if let Some((id, n)) = cacheable(path) {
+    } else if let Some((id, n, page)) = cacheable(path) {
         object = Some(id);
+        html = page;
         Some(n)
     } else {
         Some(2)
     };
-    Ok(Some(Head { len, framing, close, expect_continue, response_bytes, object, counted }))
+    Ok(Some(Head { len, framing, close, expect_continue, response_bytes, object, html, counted }))
 }
 
 struct Conn {
@@ -352,6 +415,7 @@ async fn serve(stream: TcpStream, listener: usize) -> std::io::Result<()> {
 
         let stats;
         let (status_line, body): (&str, &[u8]) = match head.response_bytes {
+            Some(n) if head.html => ("HTTP/1.1 200 OK", &page()[..n]),
             Some(n) => ("HTTP/1.1 200 OK", &payload()[..n]),
             None => {
                 stats = stats_json();
@@ -369,7 +433,10 @@ async fn serve(stream: TcpStream, listener: usize) -> std::io::Result<()> {
 
         out.clear();
         out.extend_from_slice(status_line.as_bytes());
-        out.extend_from_slice(b"\r\ncontent-type: application/octet-stream\r\ncontent-length: ");
+        let content_type = if head.html { "text/html" } else { "application/octet-stream" };
+        out.extend_from_slice(b"\r\ncontent-type: ");
+        out.extend_from_slice(content_type.as_bytes());
+        out.extend_from_slice(b"\r\ncontent-length: ");
         out.extend_from_slice(body.len().to_string().as_bytes());
         if let Some(id) = head.object {
             let date = httpdate::fmt_http_date(std::time::SystemTime::now());
@@ -404,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_cache_path_is_an_object() {
+    fn only_a_cache_or_page_path_is_an_object() {
         for (target, bytes, object) in [
             ("/bytes/1024", Some(1024), None),
             ("/bytes/x", Some(2), None),
@@ -415,9 +482,19 @@ mod tests {
             ("/cache/9999/99999999999", Some(MAX_BODY), Some(9999)),
             ("/cache/7", Some(2), None),
             ("/cache/a/1024", Some(2), None),
+            ("/page/7/65536", Some(65536), Some(7)),
+            ("/page/7/99999999999", Some(MAX_PAGE), Some(7)),
+            ("/page/65536", Some(2), None),
         ] {
             let head = head(target);
             assert_eq!((head.response_bytes, head.object), (bytes, object), "{target}");
+            assert_eq!(head.html, object.is_some() && target.starts_with("/page/"), "{target}");
         }
+    }
+
+    #[test]
+    fn the_page_is_text_of_full_length() {
+        assert!(page().len() >= MAX_PAGE);
+        assert!(page().is_ascii());
     }
 }
