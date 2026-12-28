@@ -1,5 +1,6 @@
 //! `upstreamer run [--config] <file> [--workers N] [--reload-socket <path>]`
 //! `upstreamer reload --reload-socket <path>`
+//! `upstreamer purge [--reload-socket <path>] (<url>.. | --all)`
 //! `upstreamer check [--config] <file> [--expect-tcp P,..] [--expect-udp P,..]`
 //! `upstreamer check --fragment <file>`
 //! `upstreamer example [name | --list]`
@@ -11,13 +12,15 @@
 //! Exit codes: 0 ok, 1 invalid config (diagnostics on stderr, one per line, each with the JSON
 //! pointer of the offending value, the site/step name and, for TOML, the line and column), 2
 //! usage, 3 runtime failure. `reload` exits 1 when the running process kept what it served, and
-//! 3 when it could not be asked.
+//! 3 when it could not be asked. `purge` exits 0 however many responses there were to remove, 1
+//! when the running process has no cache, and 3 when it could not be asked.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use upstreamer::{
-    CheckInput, CheckReport, ExpectedPorts, ReloadError, ReloadOptions, RunOptions, StartError,
+    CheckInput, CheckReport, ExpectedPorts, PurgeError, PurgeOptions, ReloadError, ReloadOptions,
+    RunOptions, StartError,
 };
 
 #[global_allocator]
@@ -91,6 +94,7 @@ mod crypto_heap {
 const USAGE: &str = "usage:
   upstreamer run [--config] <file> [--workers N] [--reload-socket PATH]
   upstreamer reload --reload-socket PATH
+  upstreamer purge [--reload-socket PATH] (URL.. | --all)
   upstreamer check [--config] <file> [--expect-tcp PORT,..] [--expect-udp PORT,..]
   upstreamer check --fragment <file>
   upstreamer example [NAME | --list]
@@ -100,8 +104,15 @@ const USAGE: &str = "usage:
 A config is JSON, or TOML when its name ends in .toml.
 `reload` asks the process that runs with the same --reload-socket to reload, waits until it
 has, and fails when the reload did.
+`purge` removes responses from the cache of that process, which it looks for at
+/run/upstreamer/reload unless told: those of each URL as a visitor sees it, for http and
+https if it has no scheme, or of every URL that starts so when it ends in '*'.
 `example` prints a commented config to start from; `convert` prints a JSON file as TOML, or
 a TOML file as JSON.";
+
+/// Where `purge` looks for the running process: the socket that the NixOS module and the unit in the
+/// readme give it.
+const RELOAD_SOCKET: &str = "/run/upstreamer/reload";
 
 /// The configs `upstreamer example` prints; the files in `examples/`, which the tests check.
 const EXAMPLES: &[(&str, &str, &str)] = &[
@@ -160,6 +171,7 @@ const EXAMPLES: &[(&str, &str, &str)] = &[
 enum Command {
     Run(RunOptions),
     Reload(ReloadOptions),
+    Purge(PurgeOptions),
     Check(CheckInput),
     Example(Option<String>),
     Convert(PathBuf),
@@ -201,6 +213,20 @@ fn main() -> ExitCode {
             }
             ExitCode::from(code)
         }
+        Ok(Command::Purge(opts)) => match upstreamer::purge(opts) {
+            Ok(status) => {
+                println!("{status}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("upstreamer: {e}");
+                ExitCode::from(match e {
+                    PurgeError::Failed(_) => 1,
+                    PurgeError::Usage(_) => 2,
+                    PurgeError::Unreachable(_) => 3,
+                })
+            }
+        },
         Ok(Command::Check(input)) => match upstreamer::check(input) {
             Ok(report) => {
                 for warning in &report.warnings {
@@ -373,6 +399,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
     let mut workers: Option<u16> = None;
     let mut reload_socket: Option<PathBuf> = None;
     let mut expect: Option<ExpectedPorts> = None;
+    let (mut urls, mut all) = (Vec::new(), false);
     let mut rest = rest.iter();
     while let Some(arg) = rest.next() {
         let mut value = |flag: &str| {
@@ -402,11 +429,16 @@ fn parse(args: &[String]) -> Result<Command, String> {
                     .ok_or_else(|| format!("--workers: not a positive number: {n:?}"))?;
                 workers = Some(n);
             }
-            ("run" | "reload", "--reload-socket") => set_once(
+            ("run" | "reload" | "purge", "--reload-socket") => set_once(
                 &mut reload_socket,
                 value("--reload-socket")?.into(),
                 "a reload socket",
             )?,
+            ("purge", "--all") => all = true,
+            ("purge", flag) if flag.starts_with('-') => {
+                return Err(format!("unknown option {flag}"));
+            }
+            ("purge", url) => urls.push(url.to_owned()),
             ("reload", other) => return Err(format!("unexpected {other:?}")),
             ("check", "--fragment") => set_once(
                 &mut fragment,
@@ -443,6 +475,15 @@ fn parse(args: &[String]) -> Result<Command, String> {
         "reload" => Ok(Command::Reload(ReloadOptions {
             socket: reload_socket.ok_or("reload needs --reload-socket <path>")?,
         })),
+        "purge" => match (all, &*urls) {
+            (true, [_, ..]) => Err("purge takes URLs or --all, not both".into()),
+            (false, []) => Err("purge needs a URL, or --all".into()),
+            _ => Ok(Command::Purge(PurgeOptions {
+                socket: reload_socket.unwrap_or_else(|| RELOAD_SOCKET.into()),
+                urls,
+                all,
+            })),
+        },
         "check" => match (file, fragment) {
             (Some(path), None) => Ok(Command::Check(CheckInput::Config { path, expect })),
             (None, Some(path)) if expect.is_none() => {

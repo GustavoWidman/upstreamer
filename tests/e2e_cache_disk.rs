@@ -797,6 +797,16 @@ fn a_cache_that_an_earlier_version_left_is_served() {
         (moved.status, moved.header("location")),
         (301, Some("/text"))
     );
+    let purged = std::process::Command::new(env!("CARGO_BIN_EXE_upstreamer"))
+        .args(["purge", "test/app/*", "--reload-socket"])
+        .arg(&proxy.reload_socket)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&purged.stdout);
+    assert_eq!(
+        said, "purged 1 response\n",
+        "by the address the client used"
+    );
 }
 
 #[test]

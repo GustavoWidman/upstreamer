@@ -11,6 +11,10 @@
 //! its notifications before it sees the client exit, and so knows the reload is over, and
 //! sends no signal of its own, when the client's exit status tells it how the reload went.
 //!
+//! The reload socket also takes a purge of the response cache ([`purge`]), which is done between
+//! two reloads, by this thread. One that arrives while a handover runs is the next process's to do,
+//! and what one before it removed is not in the cache that process is left.
+//!
 //! Reload is idempotent and never makes things worse: an unparsable or invalid config keeps
 //! the running generation (logged, `STATUS=` set, the asking client told); certificate
 //! problems keep the previous certificate per name. Running reload twice with the same inputs
@@ -41,7 +45,7 @@ use super::reload as asked;
 use super::{BindFailure, Drain, Generation, Hold, START, TlsState, ToCore, Worker};
 use crate::access::{self, OpenFailure};
 use crate::acme;
-use crate::cache::{self, Cache};
+use crate::cache::{self, Cache, Purge};
 use crate::discover::Feed;
 use crate::limit::Limiters;
 use crate::log::{error, info, warning};
@@ -260,10 +264,17 @@ pub(crate) fn serve(
             TICKET_ROTATION,
         );
         let handed_over = loop {
-            // Who asked for the reload, when it was a client of the reload socket.
+            // Who asked for the reload, when it was a client of the reload socket. Its other
+            // requests are done with here.
             let asker = tokio::select! {
                 _ = hangup.recv() => None,
-                asker = next_asker(&mut reload_socket) => Some(asker),
+                (what, asker) = next_asker(&mut reload_socket) => match what {
+                    asked::Asked::Reload => Some(asker),
+                    asked::Asked::Purge(what) => {
+                        asker.answer(&purge(&current, what)).await;
+                        continue;
+                    }
+                },
                 _ = rotate.tick() => {
                     rotated = Instant::now();
                     if let Some(tls) = &current.tls {
@@ -496,13 +507,30 @@ async fn released(predecessor: &mut Option<handover::Predecessor>) {
     }
 }
 
-/// The next client of the reload socket that asks for a reload. Pending forever without such
-/// a socket.
-async fn next_asker(socket: &mut Option<asked::Listener>) -> asked::Asker {
+/// The next client of the reload socket, and what it asks for. Pending forever without such a
+/// socket.
+async fn next_asker(socket: &mut Option<asked::Listener>) -> (asked::Asked, asked::Asker) {
     match socket {
         Some(socket) => socket.next().await,
         None => std::future::pending().await,
     }
+}
+
+/// Removes stored responses. `Ok` says how many, `Err` why there are none to remove.
+fn purge(current: &Generation, what: Purge) -> Result<String, String> {
+    let Some(cache) = &current.cache else {
+        return Err(match current.plan.cache {
+            None => "the running config has no `proxy` step with a `cache`".to_owned(),
+            Some(_) => "the cache could not be made, and the log says why".to_owned(),
+        });
+    };
+    let status = match cache.store.purge(what.picks()) {
+        Some(1) => "purged 1 response".to_owned(),
+        Some(count) => format!("purged {count} responses"),
+        None => "the cache on disk is not open yet, and opens without what was purged".to_owned(),
+    };
+    info!("{status}");
+    Ok(status)
 }
 
 /// Why a reload changed nothing, as the status line, the log and the client that asked say
