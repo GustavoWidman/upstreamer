@@ -20,11 +20,19 @@ each of its P-cores and the sibling stays idle, so it never shares a core.
 The origin gets three whole P-cores, the load generator all 16 E-cores: on 8
 of them wrk saturated before the proxy in `wide` `large-upload` and h2load in
 `wide` `static-h2`.
+
+bench-epyc-7443p is a rented server with one AMD EPYC 7443P: 24 cores in four
+groups of six (0-5, 6-11, 12-17, 18-23), each with an L3 cache of its own, and
+CPU n+24 is the SMT sibling of CPU n. The proxy gets one thread on each of its
+cores, and the rest of its group stays idle, so no other role uses its cache.
+The origin has the first group less the harness's core, the load generator the
+last two groups.
 """
 
 import os
 import socket
 from dataclasses import dataclass
+from pathlib import Path
 
 HOST = "127.0.0.1"
 # Shifts every port, so two harness instances can probe configs side by side.
@@ -41,6 +49,17 @@ ADMIN_PORTS = (19900 + _OFFSET, 19901 + _OFFSET, 19902 + _OFFSET)
 
 def cpulist(cpus: tuple[int, ...]) -> str:
     return ",".join(map(str, cpus))
+
+
+def cpuranges(cpus: tuple[int, ...]) -> str:
+    """The CPUs for a reader, runs of three or more as `first-last`."""
+    runs: list[list[int]] = []
+    for cpu in sorted(cpus):
+        if runs and cpu == runs[-1][-1] + 1:
+            runs[-1].append(cpu)
+        else:
+            runs.append([cpu])
+    return ", ".join(f"{r[0]}-{r[-1]}" if len(r) > 2 else ", ".join(map(str, r)) for r in runs)
 
 
 def cpumask(cpus: tuple[int, ...]) -> str:
@@ -95,6 +114,16 @@ class Profile:
 
     def loadgen_for(self, client_heavy: bool) -> tuple[int, ...]:
         return self.loadgen + self.spare if client_heavy else self.loadgen
+
+
+@dataclass(frozen=True)
+class Machine:
+    """A bench host whose numbers are published: its layouts, and what the page says of its
+    CPUs and of how the `fleet` layout uses them."""
+    layouts: tuple[Profile, ...]
+    is_a: str
+    cpus: str
+    roles: str
 
 
 LAB = (
@@ -165,8 +194,77 @@ DESKTOP = (
     ),
 )
 
-LAYOUTS = {"desktop-nixos": DESKTOP}
-PROFILES = {p.name: p for p in LAYOUTS.get(socket.gethostname(), LAB)}
+_EPYC_HARNESS = (0, 24)
+_EPYC_ORIGIN = (*range(1, 6), *range(25, 30))
+_EPYC_LOADGEN = (*range(12, 24), *range(36, 48))
+_EPYC_SINK = (*range(1, 12), *range(25, 36))
+
+EPYC = (
+    Profile(
+        "fleet",
+        proxy=(6, 7),
+        origin=_EPYC_ORIGIN,
+        loadgen=_EPYC_LOADGEN,
+        harness=_EPYC_HARNESS,
+        sink=_EPYC_SINK,
+        description="proxy on 2 cores, one thread each, like the 2-core production hosts",
+    ),
+    Profile(
+        "wide",
+        proxy=(6, 7, 8, 9),
+        origin=_EPYC_ORIGIN,
+        loadgen=_EPYC_LOADGEN,
+        harness=_EPYC_HARNESS,
+        sink=_EPYC_SINK,
+        description="proxy on 4 cores, one thread each",
+    ),
+    Profile(
+        "single",
+        proxy=(6,),
+        origin=_EPYC_ORIGIN,
+        loadgen=_EPYC_LOADGEN,
+        harness=_EPYC_HARNESS,
+        sink=_EPYC_SINK,
+        description="proxy on 1 core; used by the sensitivity check only",
+    ),
+)
+
+MACHINES = {
+    "desktop-nixos": Machine(
+        DESKTOP,
+        is_a="a bare-metal Intel i9-13900K",
+        cpus="CPUs 0-15 are its P-cores as SMT sibling pairs, and CPUs 16-31 are its E-cores.",
+        roles="The proxy gets two P-cores, one thread on each, like the two-core hosts upstreamer runs on. Their SMT "
+              "siblings stay idle. The harness runs on CPUs 0 and 1.",
+    ),
+    "bench-epyc-7443p": Machine(
+        EPYC,
+        is_a="a rented, bare-metal AMD EPYC 7443P",
+        cpus="Its 24 cores are CPUs 0-23, in four groups of six that share an L3 cache each, and CPUs 24-47 are their "
+             "SMT siblings in the same order.",
+        roles="The proxy gets two cores, one thread on each, like the two-core hosts upstreamer runs on. Their SMT "
+              "siblings and the other four cores of their group stay idle, so nothing else uses the proxy's L3 cache. "
+              "The harness runs on CPUs 0 and 24.",
+    ),
+}
+PROFILES = {p.name: p for p in (MACHINES[socket.gethostname()].layouts if socket.gethostname() in MACHINES else LAB)}
+CPU_DIR = Path("/sys/devices/system/cpu")
+
+
+def misplaced(p: Profile, cpu_dir: Path = CPU_DIR) -> list[str]:
+    """What keeps this machine from running a layout as it is meant: a CPU it does not have, or
+    a proxy thread that shares its core with a sibling some role uses. A host of the layout's
+    name whose firmware numbers the CPUs another way would measure something else."""
+    roles = {"proxy": p.proxy, "origin": p.origin, "load generator": p.loadgen + p.spare, "harness": p.harness}
+    online = parse_cpulist((cpu_dir / "online").read_text().strip())
+    out = [f"CPU {cpu} of the {role} is not online" for role, cpus in roles.items() for cpu in cpus if cpu not in online]
+    for cpu in p.proxy:
+        if cpu not in online:
+            continue
+        core = parse_cpulist((cpu_dir / f"cpu{cpu}" / "topology" / "thread_siblings_list").read_text().strip())
+        out += [f"proxy CPU {cpu} shares its core with CPU {other} of the {role}"
+                for role, cpus in roles.items() for other in cpus if other in core and other != cpu]
+    return out
 
 
 def _cpus(spec: str) -> tuple[int, ...]:

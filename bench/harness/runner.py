@@ -8,7 +8,6 @@ import gzip
 import json
 import math
 import os
-import platform
 import socket
 import subprocess
 import threading
@@ -20,6 +19,7 @@ from pathlib import Path
 
 from . import loadgen, upstreamer
 from . import topology as t
+from .host import describe as describe_host
 from .network import LOOPBACK, Network, PathProfile, open_network
 from .procs import (
     CpuSnapshot,
@@ -171,12 +171,7 @@ class Session:
         self.repo = repo
         self.bench_git = git_state(repo)
         self.label = label
-        self.host = {
-            "hostname": socket.gethostname(),
-            "kernel": platform.release(),
-            "nproc": os.cpu_count(),
-            "nofile": raise_nofile(),
-        }
+        self.host = {**describe_host(), "nofile": raise_nofile()}
         (self.dir / "session.json").write_text(
             json.dumps(
                 {

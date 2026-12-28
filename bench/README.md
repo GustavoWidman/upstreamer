@@ -77,8 +77,12 @@ the client side, not the proxy, set the number; compare against `direct` on
 limit are 0.2 cores, since 1.5 foreign cores would be most of the host.
 `custom:p=2-3:o=4-6:l=7-8` builds an ad-hoc layout for harness checks.
 
-Each host has its own layout, picked by hostname (`LAYOUTS` in
+Each host has its own layout, picked by hostname (`MACHINES` in
 `harness/topology.py`); a host without one gets the bench VM's table above.
+`bench full` refuses a machine that a layout does not fit: a CPU that is not
+online, a proxy thread that shares its core with another role, or a CPU on a
+governor other than performance.
+
 `desktop-nixos` is a bare-metal Intel i9-13900K: P-cores are CPUs 0-15 as SMT
 sibling pairs (0,1), (2,3), ..., E-cores are CPUs 16-31. Runs set every CPU to
 the performance governor and leave turbo on.
@@ -100,6 +104,19 @@ the client side's ceiling: in `tls-handshake`, oha saturates the E-cores against
 lighttpd, and in `h2-tls`, the origin saturates under upstreamer at 691k req/s.
 The report flags each of these cells.
 
+`bench-epyc-7443p` is a rented server with one AMD EPYC 7443P: 24 cores in
+four groups of six (0-5, 6-11, 12-17, 18-23), each with an L3 cache of its own,
+and CPU n+24 is the SMT sibling of CPU n.
+
+| Profile | proxy | origin | load generator | harness |
+|---|---|---|---|---|
+| `fleet` | 6, 7 | 1-5, 25-29 | 12-23, 36-47 | 0, 24 |
+| `wide` | 6-9 | 1-5, 25-29 | 12-23, 36-47 | 0, 24 |
+| `single` | 6 | 1-5, 25-29 | 12-23, 36-47 | 0, 24 |
+
+The proxy runs one thread per core. The siblings of its cores and the rest of
+its group stay idle, so no other role uses its L3 cache.
+
 The origin (`bench/origin`) is a small HTTP/1.1 server: one thread per vCPU,
 each with its own `SO_REUSEPORT` listener per address. It answers on two
 addresses (ports 18080 and 18081), the second for the scenarios that balance
@@ -110,6 +127,24 @@ the same headers, which compress as a web page does, request bodies
 (Content-Length or chunked) are read and discarded, and `/__stats` reports
 request and byte counters, with the requests each address took, which the
 harness reads around every measured window.
+
+### A new machine
+
+`bench/setup-host.sh` turns a freshly installed Ubuntu 24.04 server into a
+bench host. It sets the hostname that picks the layout, masks every timer and
+the services that wake up on their own, loads the modules the network paths
+need, lets unprivileged users make namespaces, sets every CPU to the performance
+governor with turbo on, moves interrupts to the harness's core, makes the user
+`bench` and installs nix:
+
+    ssh root@HOST 'bash -s' -- bench-epyc-7443p < bench/setup-host.sh
+    ssh bench@HOST
+    git clone https://github.com/GustavoWidman/upstreamer && cd upstreamer
+    nix run .#bench -- full --plan
+
+A machine of another kind first needs its layout in `MACHINES`, with a name of
+its own. A ladder counts only on the machine it was measured on, so the first
+`full` on a new one starts with a calibration.
 
 ## Network paths
 
