@@ -4,6 +4,7 @@
 mod support;
 
 use serde_json::{Value, json};
+use std::io::Read;
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -409,6 +410,48 @@ fn the_files_leave_descriptors_for_clients() {
     }
 }
 
+/// The heads are in memory, which a body on its way from a file has no part of.
+#[test]
+fn slow_downloads_leave_the_memory_for_new_responses() {
+    let pad = "p".repeat(8000);
+    let lines = format!("Cache-Control: max-age=600\r\nContent-Type: a/b\r\nX-Pad: {pad}");
+    let pages = Pages::new(lines.leak());
+    let dir = tempfile::tempdir().unwrap();
+    let mut routes = pages.routes();
+    let steps = routes.as_array_mut().unwrap();
+    steps.insert(0, json!({ "when": { "path": "/metrics" }, "metrics": {} }));
+    steps.insert(1, json!({ "encode": ["gzip"] }));
+    let cache = json!({ "path": dir.path(), "size": "256MiB", "memory": "8MiB" });
+    let proxy = Proxy::start_with(site(routes), json!({ "cache": cache }));
+    pages.opened(&proxy);
+    let mut client = proxy.client();
+    let mut small = |name: &str| {
+        for i in 0..150 {
+            client.get(&format!("/10/{name}/{i}"));
+        }
+    };
+    let downloads: Vec<_> = ["a", "b", "c", "d"]
+        .map(|name| {
+            let path = format!("/12000000/{name}");
+            stored(&proxy, &path);
+            let mut slow = proxy.client();
+            let request = format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n");
+            slow.send(request.as_bytes()).unwrap();
+            assert!(slow.head().unwrap().contains("\r\nage: "));
+            // Heads of a segment or more, so that the next download's is in another.
+            small(name);
+            slow
+        })
+        .into();
+    for i in 0..10 {
+        small(&i.to_string());
+    }
+    let metrics = get(&proxy, "/metrics").text();
+    let no_room = "upstreamer_cache_no_room_total 0";
+    assert!(metrics.lines().any(|line| line == no_room), "{metrics}");
+    drop(downloads);
+}
+
 /// Another process on the same path is a proxy without a cache until the first one ends.
 #[test]
 fn one_process_at_a_time_has_the_directory() {
@@ -495,6 +538,48 @@ async fn a_restart_serves_what_was_stored_with_the_origin_down() {
         .parse()
         .unwrap();
     assert!((1..=start.elapsed().as_secs() + 2).contains(&age), "{age}");
+}
+
+/// A response of 300,000 bytes has its length only when it was compressed before it was asked for.
+#[test]
+fn a_restart_keeps_the_compressed_copies() {
+    let pages = Pages::new("Cache-Control: max-age=600\r\nContent-Type: text/plain");
+    let dir = tempfile::tempdir().unwrap();
+    let mut routes = pages.routes();
+    routes
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({ "encode": ["gzip"] }));
+    let start = || Proxy::start_with(site(routes.clone()), on_disk(dir.path()));
+    let ask = |proxy: &Proxy, path: &str| {
+        let request = "HTTP/1.1\r\nHost: test\r\nAccept-Encoding: gzip\r\n\r\n";
+        let request = format!("GET {path} {request}");
+        let answer = proxy.client().roundtrip(&request);
+        assert_eq!(answer.status, 200, "{path}");
+        assert_eq!(answer.header("content-encoding"), Some("gzip"));
+        let mut plain = Vec::new();
+        let read = flate2::read::GzDecoder::new(&answer.body[..]).read_to_end(&mut plain);
+        read.expect("gzip");
+        (answer.header("content-length").is_some(), plain)
+    };
+    let paths = ["/20000/page", "/300000/page"];
+    let proxy = start();
+    pages.opened(&proxy);
+    let first = paths.map(|path| {
+        stored(&proxy, path);
+        eventually("there is a copy", || ask(&proxy, path).0);
+        get(&proxy, path).body
+    });
+    stop(proxy);
+
+    pages.down.store(true, Relaxed);
+    let proxy = start();
+    eventually("the cache opens", || {
+        get(&proxy, "/100/probe").status == 200
+    });
+    for (path, first) in paths.iter().zip(first) {
+        assert!(ask(&proxy, path) == (true, first), "{path}");
+    }
 }
 
 /// What is stored outlives the process, and no session does because of it.

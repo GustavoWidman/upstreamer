@@ -16,6 +16,7 @@
 //! Requests the cache does not handle are forwarded as by a plain proxy step. One with an
 //! unsafe method that succeeds removes what is stored for its URL (RFC 9111 §4.4).
 
+use super::compressed::Original;
 use super::copy::{Copy, Filling};
 use super::policy::{
     self, AcceptEncoding, Arrival, Asked, CacheStatus, Class, Defaults, Forwarded, Freshness,
@@ -41,10 +42,11 @@ use std::io::Write;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::thread::LocalKey;
 use std::time::Duration;
 use tokio::time::Instant;
 
-type Object = store::Object<Freshness>;
+pub(super) type Object = store::Object<Freshness>;
 
 /// How long a request waits for the responses of others, all together.
 const FOLLOW: Duration = Duration::from_secs(5);
@@ -272,7 +274,7 @@ fn failed(asked: &Result<(), ProxyError>, resp: &Response) -> bool {
 struct Step<'a> {
     core: &'a Core,
     snap: &'a CoreSnapshot,
-    cache: &'a CoreCache,
+    cache: &'a Rc<CoreCache>,
     plan: &'a Arc<CachedProxy>,
     rules: &'a CachePlan,
 }
@@ -283,7 +285,7 @@ impl<'a> Step<'a> {
         Some(Step {
             core,
             snap,
-            cache: snap.cache.as_deref()?,
+            cache: snap.cache.as_ref()?,
             plan,
             rules: plan.cache.as_ref()?,
         })
@@ -403,9 +405,7 @@ impl<'a> Step<'a> {
                     match ended {
                         Ended::Again => {}
                         Ended::Declined if !query.asked.cookie => {}
-                        Ended::Failed
-                            if self.stand_in(ex, resp, asking, found.as_deref(), None) =>
-                        {
+                        Ended::Failed if self.stand_in(ex, resp, asking, found.as_ref(), None) => {
                             return Ok(());
                         }
                         Ended::Failed | Ended::Declined | Ended::Alone => {
@@ -520,7 +520,7 @@ impl<'a> Step<'a> {
         if failed(&asked, resp) {
             guard.fail();
             let answered = asked.is_ok().then_some(resp.head.status);
-            if self.stand_in(ex, resp, asking, stale.as_deref(), answered) {
+            if self.stand_in(ex, resp, asking, stale.as_ref(), answered) {
                 return Ok(());
             }
             asked?;
@@ -541,7 +541,7 @@ impl<'a> Step<'a> {
         resp: &mut Response,
         asking: Asking,
         guard: FillGuard<Freshness>,
-        object: &Object,
+        object: &Rc<Object>,
         mut head: ResponseHead,
         arrival: Arrival,
     ) {
@@ -676,7 +676,7 @@ impl<'a> Step<'a> {
     ) -> Result<(), ProxyError> {
         let asked = origin.ask(ex, body, interim, resp).await;
         let answered = asked.is_ok().then_some(resp.head.status);
-        if failed(&asked, resp) && self.stand_in(ex, resp, asking, stale.as_deref(), answered) {
+        if failed(&asked, resp) && self.stand_in(ex, resp, asking, stale.as_ref(), answered) {
             return Ok(());
         }
         asked?;
@@ -692,7 +692,7 @@ impl<'a> Step<'a> {
         ex: &mut Exchange,
         resp: &mut Response,
         asking: Asking,
-        stale: Option<&Object>,
+        stale: Option<&Rc<Object>>,
         answered: Option<Status>,
     ) -> bool {
         let now = self.now();
@@ -780,7 +780,7 @@ impl<'a> Step<'a> {
         &self,
         ex: &mut Exchange,
         resp: &mut Response,
-        object: &Object,
+        object: &Rc<Object>,
         result: CacheResult,
         status: CacheStatus,
     ) {
@@ -798,12 +798,13 @@ impl<'a> Step<'a> {
         ex: &mut Exchange,
         resp: &mut Response,
         mut head: ResponseHead,
-        object: &Object,
+        object: &Rc<Object>,
         date: i64,
     ) {
         let len = object.body_len();
         let mut local = false;
         let mut body = Body::Empty;
+        let mut original = None;
         // Only a 200 is subject to conditions and ranges (RFC 9110 §13.2.1, §14.2).
         let ok = head.status == Status::OK;
         let ranged = ok && ex.req.method == Method::Get;
@@ -829,10 +830,12 @@ impl<'a> Step<'a> {
         } else {
             match range {
                 RangeDecision::Full => {
-                    body = match object.body() {
-                        Stored::Bytes(bytes) => pieces(bytes),
-                        Stored::File(from, at) => of_file(from, at..at + len as u64),
-                    };
+                    body = whole(object);
+                    original = (!ex.pending.encode.is_empty()).then(|| Original {
+                        object: object.clone(),
+                        cache: self.cache.clone(),
+                        core: self.core.shared(),
+                    });
                 }
                 RangeDecision::Partial(range) => {
                     head.status = Status::PARTIAL_CONTENT;
@@ -855,6 +858,7 @@ impl<'a> Step<'a> {
             body,
             upgrade: None,
             local,
+            original,
         };
     }
 
@@ -986,9 +990,17 @@ fn of_file(from: Reading, range: Range<u64>) -> Body {
     })
 }
 
+/// All of a stored body.
+pub(super) fn whole(object: &Object) -> Body {
+    match object.body() {
+        Stored::Bytes(bytes) => pieces(bytes),
+        Stored::File(from, at) => of_file(from, at..at + object.body_len() as u64),
+    }
+}
+
 /// A stored body in memory: one write for a small one, pieces for a large one, so that no client takes a
 /// core for as long as megabytes take to encrypt.
-fn pieces(bytes: bytes::Bytes) -> Body {
+pub(super) fn pieces(bytes: bytes::Bytes) -> Body {
     match bytes.len() {
         0 => Body::Empty,
         1..=PIECE => Body::Bytes(bytes),
@@ -996,25 +1008,38 @@ fn pieces(bytes: bytes::Bytes) -> Body {
     }
 }
 
-/// A place among the requests of this core that no client waits for: at most
-/// [`BACKGROUND_TASKS`] at a time, since clients do not wait for one before they cause the next.
-struct Background;
+/// A place among the tasks of this core that no client waits for. There are few, since clients do
+/// not wait for one before they cause the next.
+pub(super) struct Background {
+    running: &'static LocalKey<Cell<usize>>,
+}
 
 thread_local! {
-    static BACKGROUND_RUNNING: Cell<usize> = const { Cell::new(0) };
+    static REQUESTS: Cell<usize> = const { Cell::new(0) };
+    static COPIES: Cell<usize> = const { Cell::new(0) };
 }
 
 impl Background {
+    /// For a request to the origin: at most [`BACKGROUND_TASKS`] at a time.
     fn enter() -> Option<Background> {
-        let running = BACKGROUND_RUNNING.get();
-        (running < BACKGROUND_TASKS).then(|| {
-            BACKGROUND_RUNNING.set(running + 1);
-            Background
+        Background::among(&REQUESTS, BACKGROUND_TASKS)
+    }
+
+    /// For a compressed copy: one at a time. It waits for nothing but its turn on the core, and
+    /// with each that runs beside it the clients would wait for one turn more.
+    pub fn copy() -> Option<Background> {
+        Background::among(&COPIES, 1)
+    }
+
+    fn among(running: &'static LocalKey<Cell<usize>>, most: usize) -> Option<Background> {
+        (running.get() < most).then(|| {
+            running.set(running.get() + 1);
+            Background { running }
         })
     }
 
     /// Runs `work` as a task of this core, for at most [`BACKGROUND`].
-    fn run(self, work: impl Future<Output = ()> + 'static) {
+    pub fn run(self, work: impl Future<Output = ()> + 'static) {
         tokio::task::spawn_local(async move {
             let _ = tokio::time::timeout(BACKGROUND, work).await;
             drop(self);
@@ -1024,7 +1049,7 @@ impl Background {
 
 impl Drop for Background {
     fn drop(&mut self) {
-        BACKGROUND_RUNNING.set(BACKGROUND_RUNNING.get() - 1);
+        self.running.set(self.running.get() - 1);
     }
 }
 

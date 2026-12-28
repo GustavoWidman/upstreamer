@@ -471,8 +471,8 @@ async fn respond(
     let Response {
         head,
         mut body,
-        upgrade: _,
         local,
+        ..
     } = resp;
     let head_only = ex.req.method == Method::Head || !head.status.has_body();
     let length = if head_only {

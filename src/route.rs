@@ -719,6 +719,7 @@ pub mod harness {
             body: crate::body::Body::Empty,
             upgrade: None,
             local: true,
+            original: None,
         };
         crate::pipeline::finalize(site, &mut ex, &mut response);
         assert_fields(&response.head.fields);
@@ -1408,6 +1409,7 @@ mod tests {
             body: crate::body::Body::Empty,
             upgrade: None,
             local: true,
+            original: None,
         };
         crate::pipeline::finalize(site, &mut ex, &mut response);
         let fields: Vec<(&[u8], &[u8])> = response

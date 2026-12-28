@@ -263,6 +263,7 @@ pub(crate) fn wrap(
         let encoder = Encoder {
             codec: Codec::Finished,
             out: BytesMut::new(),
+            held: false,
         };
         return Body::Encoded(Box::new(EncodedBody {
             inner: Body::Empty,
@@ -289,7 +290,21 @@ pub(crate) fn wrap(
     body
 }
 
-fn encoded_head(encoding: Encoding, head: &mut ResponseHead) {
+/// `body` compressed in one frame, unless no compressor can be had.
+pub(crate) fn whole(encoding: Encoding, body: &[u8]) -> Option<Bytes> {
+    Encoder::take(encoding, false)?.whole(body).ok()
+}
+
+/// `body` compressed as it is read, unless no compressor can be had. No client's pace decides how
+/// long that takes, so it is not one of the streams that a core may have at once.
+pub(crate) fn stream(encoding: Encoding, body: Body) -> Option<Body> {
+    let encoder = Encoder::take(encoding, false)?;
+    let inner = body;
+    Some(Body::Encoded(Box::new(EncodedBody { inner, encoder })))
+}
+
+/// Edits `head` to be that of the response in `encoding`.
+pub(crate) fn encoded_head(encoding: Encoding, head: &mut ResponseHead) {
     head.fields
         .set_known(Known::ContentEncoding, encoding.token());
     head.fields.remove_known(Known::ContentLength);
@@ -324,7 +339,7 @@ fn suffix_etag(encoding: Encoding, head: &mut ResponseHead) {
 /// allocation-free.
 const IDLE_PER_CODING: usize = 4;
 
-/// Compressors in use at once per core, per coding. A body that streams keeps its compressor
+/// Compressors that clients hold at once per core, per coding. A body that streams keeps its compressor
 /// until its last byte is taken, and the client decides how fast it takes them and how many
 /// streams it opens, so without a bound the compressors of slow streams add up to whatever
 /// memory the host has: each holds about 3 MiB for zstd and 300 KiB for gzip. Past the bound
@@ -346,7 +361,7 @@ thread_local! {
 struct Idle {
     zstd: Vec<(CCtx<'static>, BytesMut)>,
     gzip: Vec<(Compress, BytesMut)>,
-    /// Compressors taken and not yet released.
+    /// Compressors that clients hold.
     live_zstd: usize,
     live_gzip: usize,
 }
@@ -369,13 +384,15 @@ enum Codec {
 pub(crate) struct Encoder {
     codec: Codec,
     out: BytesMut,
+    /// It counts as one that a client holds.
+    held: bool,
 }
 
 impl Encoder {
     /// A compressor in its initial state, from this core's idle list when it has one. `None`
     /// for brotli, when zstd cannot allocate a context, or when the compressor would be
-    /// `held` across waits, as a body that streams holds it, and the core has as many in use
-    /// as it allows ([`LIVE_ZSTD`], [`LIVE_GZIP`]).
+    /// `held` for as long as a client takes to read, and the core has as many of those as it
+    /// allows ([`LIVE_ZSTD`], [`LIVE_GZIP`]).
     fn take(encoding: Encoding, held: bool) -> Option<Encoder> {
         let (codec, out) = IDLE.with_borrow_mut(|idle| {
             let taken = match encoding {
@@ -393,13 +410,13 @@ impl Encoder {
                 _ => return None,
             };
             match taken.0 {
-                Codec::Zstd(_) => idle.live_zstd += 1,
-                _ => idle.live_gzip += 1,
+                Codec::Zstd(_) => idle.live_zstd += usize::from(held),
+                _ => idle.live_gzip += usize::from(held),
             }
             Some(taken)
         })?;
         // In use from here: dropping the encoder, on any path, releases it.
-        let mut encoder = Encoder { codec, out };
+        let mut encoder = Encoder { codec, out, held };
         match &mut encoder.codec {
             Codec::Zstd(cctx) => {
                 cctx.reset(ResetDirective::SessionOnly).ok()?;
@@ -501,13 +518,13 @@ impl Encoder {
             let mut idle = idle.borrow_mut();
             match codec {
                 Codec::Zstd(cctx) => {
-                    idle.live_zstd -= 1;
+                    idle.live_zstd -= usize::from(self.held);
                     if idle.zstd.len() < IDLE_PER_CODING {
                         idle.zstd.push((cctx, out));
                     }
                 }
                 Codec::Gzip(deflate) => {
-                    idle.live_gzip -= 1;
+                    idle.live_gzip -= usize::from(self.held);
                     if idle.gzip.len() < IDLE_PER_CODING {
                         idle.gzip.push((deflate, out));
                     }
@@ -1244,6 +1261,9 @@ mod tests {
                 })
                 .collect();
             assert!(Encoder::take(encoding, true).is_none(), "{encoding:?}");
+            // One that no client holds is had beside them, and leaves them theirs.
+            drop(stream(encoding, Body::Empty).expect("a compressor"));
+            assert!(Encoder::take(encoding, true).is_none(), "{encoding:?}");
 
             let streamed = || {
                 Body::Encoded(Box::new(EncodedBody {
@@ -1251,6 +1271,7 @@ mod tests {
                     encoder: Encoder {
                         codec: Codec::Finished,
                         out: BytesMut::new(),
+                        held: false,
                     },
                 }))
             };

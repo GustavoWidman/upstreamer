@@ -84,6 +84,7 @@ on_both_kinds! {
     a_body_shorter_or_longer_than_announced_is_not_stored
     an_invalidation_removes_every_variant_and_the_fills_in_flight
     a_freshened_object_has_a_new_head_over_the_same_body
+    a_body_keeps_its_name_and_no_other_gets_it
 }
 
 /// Publishes, and says whether the response is stored now.
@@ -674,6 +675,25 @@ fn a_freshened_object_has_a_new_head_over_the_same_body(store: Kept) {
     assert!(get(&local, 1).is_none());
     assert_eq!(store.stats().objects, 0);
     assert!(!lead(&store, 1).freshen(&fresh, b"head", 9, every));
+}
+
+fn a_body_keeps_its_name_and_no_other_gets_it(store: Kept) {
+    let local = Local::new(store.clone());
+    let mut names = std::collections::HashSet::new();
+    for uri in 0..40 {
+        // Those of one segment and those that have one for themselves.
+        let len = [1, 700, SEGMENT / 4 + 1][uri as usize % 3];
+        put(&store, uri, &vec![b'a'; len]);
+        let object = get(&local, uri).unwrap();
+        assert!(names.insert(object.body_name()));
+        let Role::Lead(guard) = store.fill(uri, b"key", 0, Some(&object), every, every) else {
+            panic!("not the leader");
+        };
+        assert!(guard.freshen(&object, b"fresher", 8, every));
+        let fresh = get(&local, uri).unwrap();
+        assert_eq!(fresh.body_name(), object.body_name());
+        store.remove(&fresh);
+    }
 }
 
 #[test]

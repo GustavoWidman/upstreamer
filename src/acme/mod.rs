@@ -244,6 +244,7 @@ pub(crate) fn http01(snap: &CoreSnapshot, ex: &mut Exchange) -> Result<Response,
         body: Body::Bytes(body),
         upgrade: None,
         local: true,
+        original: None,
     })
 }
 

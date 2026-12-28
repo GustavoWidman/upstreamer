@@ -330,6 +330,7 @@ fn local(head: crate::msg::ResponseHead, body: Body) -> Response {
         body,
         upgrade: None,
         local: true,
+        original: None,
     }
 }
 
