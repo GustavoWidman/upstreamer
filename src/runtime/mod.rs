@@ -113,6 +113,7 @@ pub(crate) struct TlsState {
 /// A core's view of one generation, built on the core when the generation arrives (so the
 /// rustls configs and the metrics counters are this core's own).
 pub(crate) struct CoreSnapshot {
+    this: Weak<CoreSnapshot>,
     pub plan: Arc<Plan>,
     pub upstreams: Arc<Upstreams>,
     pub limits: Arc<Limiters>,
@@ -137,7 +138,7 @@ impl CoreSnapshot {
         generation: &Generation,
         previous: Option<&CoreSnapshot>,
         retired: &Rc<RefCell<metrics::Retired>>,
-    ) -> CoreSnapshot {
+    ) -> Rc<CoreSnapshot> {
         let plan = generation.plan.clone();
         let same_tls = previous.filter(|p| {
             Arc::ptr_eq(&p.plan, &plan)
@@ -171,7 +172,8 @@ impl CoreSnapshot {
         let cache = cache.map(|cache| {
             same_cache(cache).unwrap_or_else(|| Rc::new(CoreCache::new(cache.clone())))
         });
-        CoreSnapshot {
+        Rc::new_cyclic(|this| CoreSnapshot {
+            this: this.clone(),
             plan,
             upstreams: generation.upstreams.clone(),
             limits: generation.limits.clone(),
@@ -184,7 +186,12 @@ impl CoreSnapshot {
             quic,
             access: generation.access.clone(),
             tls_state: generation.tls.clone(),
-        }
+        })
+    }
+
+    /// For what outlives the request.
+    pub fn shared(&self) -> Rc<CoreSnapshot> {
+        self.this.upgrade().expect("a borrowed snapshot is alive")
     }
 }
 
@@ -455,7 +462,7 @@ impl Core {
         Rc::new_cyclic(|this| Core {
             this: this.clone(),
             index,
-            snapshot: RefCell::new(Rc::new(CoreSnapshot::new(generation, None, &retired))),
+            snapshot: RefCell::new(CoreSnapshot::new(generation, None, &retired)),
             regex: RefCell::new(RegexCaches::for_plan(&generation.plan)),
             catalog: RefCell::default(),
             logins: RefCell::default(),
@@ -503,7 +510,7 @@ impl Core {
     /// changed, the origin slots are re-indexed by identity.
     pub async fn install(self: &Rc<Self>, generation: &Generation) -> Vec<BindFailure> {
         let old = self.snapshot();
-        let new = Rc::new(CoreSnapshot::new(generation, Some(&old), &self.retired));
+        let new = CoreSnapshot::new(generation, Some(&old), &self.retired);
         if !Arc::ptr_eq(&old.plan, &new.plan) {
             *self.regex.borrow_mut() = RegexCaches::for_plan(&new.plan);
             self.catalog.borrow_mut().retain_immutable();

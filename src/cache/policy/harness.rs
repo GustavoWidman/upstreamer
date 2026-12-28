@@ -105,6 +105,7 @@ fn check_class(request: &RequestHead, has_body: bool) -> Asked {
     let class = classify(request, has_body);
     let any = Asked {
         store: true,
+        range: false,
         authorization: false,
         cookie: false,
     };

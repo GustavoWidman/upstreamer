@@ -447,7 +447,7 @@
                   consecutive failures; `active = { path; interval; timeout; expect;
                   healthyAfter; unhealthyAfter; host; }` probes it.
                 - `cache`: `true`, or `{ ttl; staleWhileRevalidate; staleIfError; by; maxObject;
-                  statusHeader; }`, keeps responses in memory and answers later requests with
+                  slice; statusHeader; }`, keeps responses in memory and answers later requests with
                   them, as the origin's `Cache-Control` allows. `ttl` is for responses without
                   one, to requests without a cookie: read "Response cache" in `docs/config.md`
                   before setting it. `settings.cache.size` is the memory for every host

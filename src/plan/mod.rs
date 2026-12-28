@@ -470,6 +470,8 @@ pub(crate) struct CachePlan {
     pub cookies: bool,
     /// The largest body stored.
     pub max_object: usize,
+    /// The bytes of a file that the origin is asked for and that are stored at a time.
+    pub slice: Option<u64>,
     /// Add `Cache-Status`.
     pub status_header: bool,
 }

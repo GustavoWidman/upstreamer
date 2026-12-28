@@ -8,6 +8,7 @@ const MODIFIED: &str = "Last-Modified: Sun, 06 Nov 1994 07:00:00 GMT";
 
 const GET: Asked = Asked {
     store: true,
+    range: false,
     authorization: false,
     cookie: false,
 };
@@ -90,8 +91,16 @@ fn requests_by_what_the_cache_does_with_them() {
     let handled = |store, authorization| {
         Class::Handled(Asked {
             store,
+            range: false,
             authorization,
             cookie: false,
+        })
+    };
+    let with_range = |store| {
+        Class::Handled(Asked {
+            range: true,
+            store,
+            ..GET
         })
     };
     let with_cookie = Class::Handled(WITH_COOKIE);
@@ -139,8 +148,20 @@ fn requests_by_what_the_cache_does_with_them() {
             handled(true, false),
         ),
         (
-            "9111 3.3 a range is answered, not stored",
+            "9111 3.3 a range is for the step to say",
             "GET",
+            &["Range: bytes=0-1"],
+            with_range(true),
+        ),
+        (
+            "9111 5.2.1.5 no-store with a range",
+            "GET",
+            &["Range: bytes=0-1", "Cache-Control: no-store"],
+            with_range(false),
+        ),
+        (
+            "9110 14.2 a range is only for GET",
+            "HEAD",
             &["Range: bytes=0-1"],
             handled(false, false),
         ),

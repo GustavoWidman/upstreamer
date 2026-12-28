@@ -271,6 +271,12 @@ impl<M: Meta> Store<M> {
         }
     }
 
+    /// For the next two minutes requests for the key do not wait for each other, as after
+    /// [`FillGuard::refuse`].
+    pub fn mark(&self, uri: u64, key: &[u8]) {
+        self.shard(uri).lock().mark(uri, key);
+    }
+
     /// Removes every object and every fill of a URI. No lookup that starts after this returns
     /// finds one of them, and no fill that started before stores anything.
     pub fn invalidate(&self, uri: u64) {

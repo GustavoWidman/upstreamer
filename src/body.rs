@@ -9,11 +9,12 @@
 //! |                   | (or splice(2))                 |                  |                  |
 //! | `Cached`          | pieces, each written whole     | same             | pieces -> DATA   |
 //! | `Filling`         | dechunk, copy for the cache    | same             | same             |
+//! | `Sliced`          | those of its slices, in turn   | same             | same             |
 //! | `Encoded`         | compress chunks, flush each    | same             | same             |
 //!
 //! Nothing is ever buffered whole: a chunk read is a chunk written (event streams included).
 
-use crate::cache::Filling;
+use crate::cache::{Filling, Slices};
 use crate::encode::EncodedBody;
 use crate::files::FileBody;
 use crate::net::buf::{LARGE, Lender};
@@ -33,6 +34,8 @@ pub(crate) enum Body {
     Cached(Bytes),
     /// An upstream body that the response cache keeps a copy of.
     Filling(Box<Filling>),
+    /// The part of a file that a response is of, whose bytes come from more than one place.
+    Sliced(Box<Slices>),
     Encoded(Box<EncodedBody>),
 }
 
@@ -51,6 +54,7 @@ impl Body {
             Body::Upstream(upstream) => upstream.len(),
             Body::Cached(bytes) => Some(bytes.len() as u64),
             Body::Filling(filling) => filling.body.len(),
+            Body::Sliced(slices) => Some(slices.len()),
             Body::Encoded(_) => None,
         }
     }
@@ -89,8 +93,9 @@ impl Body {
                 self.filled(core, ended);
                 next
             }
-            // The compressor reads its input through this function again; the box breaks the
-            // cycle in the future's type.
+            // These read their input through this function again; the box breaks the cycle in the
+            // future's type.
+            Body::Sliced(slices) => Box::pin(slices.next(core, None)).await,
             Body::Encoded(encoded) => Box::pin(encoded.next_chunk(core)).await,
         }
     }
@@ -114,6 +119,7 @@ impl Body {
                 self.filled(core, ended);
                 next
             }
+            Body::Sliced(slices) => Box::pin(slices.next(core, Some(own))).await,
             _ => self.next_chunk(core).await,
         }
     }
