@@ -406,6 +406,26 @@ fn reload_usage_errors_exit_2() {
     }
 }
 
+#[test]
+fn purge_usage_errors_exit_2_and_say_what_is_wrong() {
+    for (args, why) in [
+        (&["purge"][..], "purge needs a URL, or --all"),
+        (&["purge", "--all", "a.test/"], "not both"),
+        (&["purge", "--everything"], "unknown option --everything"),
+        (&["purge", "--reload-socket"], "needs a value"),
+        (
+            &["purge", "https://a.test/*/b"],
+            "a `*` can only be the last",
+        ),
+        (&["purge", "/blog"], "no host"),
+    ] {
+        let out = upstreamer(args);
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(why), "{args:?}: {stderr}");
+    }
+}
+
 /// Runs `upstreamer reload` against a server that greets its one client with `greeting` and
 /// then closes the connection. `main_pid` is the variable systemd sets for a reload command.
 fn reload_greeted_with(greeting: &'static str, main_pid: Option<&str>) -> Output {
@@ -430,13 +450,13 @@ fn reload_greeted_with(greeting: &'static str, main_pid: Option<&str>) -> Output
 
 #[test]
 fn reload_leaves_a_process_it_cannot_ask_to_the_service_manager_s_signal() {
-    let newer = "{\"versions\":[2,3]}\n";
+    let newer = "{\"versions\":[3,4]}\n";
     let out = reload_greeted_with(newer, Some("4242"));
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert_eq!(
         stderr,
-        "upstreamer: the running process speaks reload protocol version 2, 3, this program 1; \
+        "upstreamer: the running process speaks reload protocol version 3, 4, this program 1, 2; \
          leaving the reload to the service manager's signal, after which only the service's \
          status says whether it failed\n"
     );
@@ -450,7 +470,7 @@ fn reload_leaves_a_process_it_cannot_ask_to_the_service_manager_s_signal() {
     );
     assert_eq!(
         stderr,
-        "upstreamer: the running process speaks reload protocol version 2, 3, this program 1; \
+        "upstreamer: the running process speaks reload protocol version 3, 4, this program 1, 2; \
          send it SIGHUP to reload it\n"
     );
 }

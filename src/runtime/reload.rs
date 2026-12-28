@@ -1,32 +1,39 @@
-//! Asking a running process to reload, and learning what came of it.
+//! Asking a running process to reload or to purge its cache, and learning what came of it.
 //!
 //! A SIGHUP reloads and tells its sender nothing. `upstreamer reload` asks over a Unix socket
 //! the running process listens on (`run --reload-socket`), waits until the reload is done, and
 //! exits with what came of it. As a unit's `ExecReload=` that is what makes `systemctl reload`
-//! fail when the reload did, and with it whatever ran it.
+//! fail when the reload did, and with it whatever ran it. `upstreamer purge` asks on the same
+//! socket for stored responses to be removed.
 //!
 //! One JSON object per line:
 //!
 //! ```text
-//! server  {"versions":[1]}                                    once a connection is accepted
-//! client  {"version":1,"request":"reload"}
-//! server  {"result":"done","status":"serving generation 7"}   the reload is done
+//! server  {"versions":[1,2]}                                  once a connection is accepted
+//! client  {"version":2,"request":"reload"}
+//!       | {"version":2,"request":"purge","urls":["https://example.com/blog/*"]}
+//!       | {"version":2,"request":"purge","all":true}
+//! server  {"result":"done","status":"serving generation 7"}   it is done
 //!       | {"result":"failed","reason":"..."}                  it was tried; what ran still runs
 //!       | {"result":"refused","reason":"..."}                 nothing was tried
 //! ```
+//!
+//! Version 1 has the reload alone.
 //!
 //! The two ends are often two versions of this program: the client is the program file at the
 //! start path, the server the process started from the file that was there before. The
 //! greeting is what every version shares: one line, an object with `versions`, the protocol
 //! versions the server speaks. The client names the highest one it speaks too, and everything
 //! after the greeting belongs to that version. A reader ignores a field it does not know. A
-//! client that speaks none of the server's versions asks nothing ([`ReloadError::Incompatible`]).
+//! client that speaks none of the server's versions asks nothing ([`ReloadError::Incompatible`]),
+//! nor does one whose request came with a later version than the server's.
 //!
-//! The server answers one client at a time, and a reload runs between a request and its
+//! The server answers one client at a time, and a reload or a purge runs between a request and its
 //! answer. A client that connects meanwhile waits in the socket's queue, which a process that
 //! takes over inherits with the socket ([`Listener::share`]), so it is answered by whichever
 //! process is the main one by then.
 
+use crate::cache::Purge;
 use crate::log::warning;
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, Read, Write};
@@ -37,13 +44,19 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The protocol versions this build speaks.
-const VERSIONS: &[u32] = &[1];
+const VERSIONS: &[u32] = &[1, 2];
+/// The first version with a purge.
+const PURGES: u32 = 2;
 
 /// How long a client that connected has to send its request, and to take the answer.
 const REQUEST_PATIENCE: Duration = Duration::from_secs(5);
 
-/// The longest request line a server reads.
-const REQUEST_LIMIT: usize = 1024;
+/// The longest request line a server reads: a purge may name many URLs.
+const REQUEST_LIMIT: usize = 1024 * 1024;
+
+/// The longest reason a request is refused with, in characters. It may quote the request, and an
+/// answer has to fit in the socket's buffer: nobody waits for a client to read.
+const REASON_LIMIT: usize = 500;
 
 /// How long a client waits for the whole exchange: a handover under way when it connects and
 /// its own, each at most [`super::handover::READY_TIMEOUT`], and a margin.
@@ -58,24 +71,36 @@ struct Greeting {
 struct Request {
     version: u32,
     request: String,
+    /// What a purge removes: these, or all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    all: bool,
 }
 
-/// The one request of version 1.
 const RELOAD: &str = "reload";
+const PURGE: &str = "purge";
+
+/// What a client asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    Reload,
+    Purge(Purge),
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "camelCase")]
 enum Reply {
-    /// The reload is done: the status of the process that serves now.
+    /// It is done: the status of the process that serves now, or what a purge removed.
     Done { status: String },
-    /// The reload was tried and what ran before still runs.
+    /// It was tried and what ran before still runs.
     Failed { reason: String },
     /// The request was not one this server acts on.
     Refused { reason: String },
 }
 
 impl Reply {
-    /// The answer to a reload that ended with a status line, or with the reason it changed
+    /// The answer to a request that ended with a status line, or with the reason it changed
     /// nothing.
     fn of(outcome: &Result<String, String>) -> Reply {
         match outcome {
@@ -95,8 +120,8 @@ fn line<T: Serialize>(message: &T) -> Vec<u8> {
     line
 }
 
-/// Checks a request line; the error is the reason it is refused.
-fn admit(line: &[u8]) -> Result<(), String> {
+/// Reads a request line; the error is the reason it is refused.
+fn admit(line: &[u8]) -> Result<Asked, String> {
     let request: Request =
         serde_json::from_slice(line).map_err(|e| format!("not a request: {e}"))?;
     if !VERSIONS.contains(&request.version) {
@@ -106,10 +131,15 @@ fn admit(line: &[u8]) -> Result<(), String> {
             list(VERSIONS)
         ));
     }
-    if request.request != RELOAD {
-        return Err(format!("unknown request {:?}", request.request));
+    match request.request.as_str() {
+        RELOAD => Ok(Asked::Reload),
+        PURGE if request.version >= PURGES => match (request.all, &*request.urls) {
+            (true, []) => Ok(Asked::Purge(Purge::everything())),
+            (false, urls @ [_, ..]) => Purge::of(urls).map(Asked::Purge),
+            _ => Err("a purge names URLs, or `all`".to_owned()),
+        },
+        other => Err(format!("unknown request {other:?}")),
     }
-    Ok(())
 }
 
 fn list(versions: &[u32]) -> String {
@@ -117,7 +147,7 @@ fn list(versions: &[u32]) -> String {
     versions.join(", ")
 }
 
-/// Where a process is asked to reload.
+/// Where a process is asked.
 pub(crate) enum Source {
     /// A path to listen at.
     Bind(PathBuf),
@@ -138,10 +168,12 @@ pub(crate) struct Listener {
 struct Pending {
     stream: tokio::net::UnixStream,
     read: Vec<u8>,
+    /// How much of that is known to hold no line's end.
+    searched: usize,
     deadline: tokio::time::Instant,
 }
 
-/// A client that asked for a reload and waits for what comes of it.
+/// A client that asked for something and waits for what comes of it.
 pub(crate) struct Asker {
     stream: tokio::net::UnixStream,
 }
@@ -172,11 +204,11 @@ impl Listener {
         self.listener.as_fd().try_clone_to_owned()
     }
 
-    /// The next client that asks for a reload. A client that asks for anything else, or for
-    /// nothing in time, is refused and the next one awaited.
+    /// The next client that asks for a reload or a purge, and which. A client that asks for
+    /// anything else, or for nothing in time, is refused and the next one awaited.
     ///
     /// Cancel safe: dropped and called again, it goes on with the connection it had.
-    pub async fn next(&mut self) -> Asker {
+    pub async fn next(&mut self) -> (Asked, Asker) {
         loop {
             if self.pending.is_none() {
                 match self.listener.accept().await {
@@ -195,8 +227,11 @@ impl Listener {
             };
             let Pending { stream, .. } = self.pending.take().expect("a request was read");
             match admit(&request) {
-                Ok(()) => return Asker { stream },
-                Err(reason) => Asker { stream }.send(&Reply::Refused { reason }).await,
+                Ok(asked) => return (asked, Asker { stream }),
+                Err(reason) => {
+                    let reason = reason.chars().take(REASON_LIMIT).collect();
+                    Asker { stream }.send(&Reply::Refused { reason }).await;
+                }
             }
         }
     }
@@ -206,9 +241,12 @@ impl Listener {
     async fn read(&mut self) -> Option<Vec<u8>> {
         let pending = self.pending.as_mut()?;
         loop {
-            if let Some(end) = pending.read.iter().position(|&byte| byte == b'\n') {
-                return Some(pending.read[..end].to_vec());
+            let new = &pending.read[pending.searched..];
+            if let Some(end) = new.iter().position(|&byte| byte == b'\n') {
+                pending.read.truncate(pending.searched + end);
+                return Some(std::mem::take(&mut pending.read));
             }
+            pending.searched = pending.read.len();
             if pending.read.len() > REQUEST_LIMIT {
                 return None;
             }
@@ -217,7 +255,7 @@ impl Listener {
                 .await
                 .ok()?
                 .ok()?;
-            let mut chunk = [0u8; 256];
+            let mut chunk = [0u8; 4096];
             match pending.stream.try_read(&mut chunk) {
                 Ok(0) => return None,
                 Ok(n) => pending.read.extend_from_slice(&chunk[..n]),
@@ -239,6 +277,7 @@ impl Pending {
             Ok(n) if n == greeting.len() => Some(Pending {
                 stream,
                 read: Vec::new(),
+                searched: 0,
                 deadline: tokio::time::Instant::now() + patience,
             }),
             _ => None,
@@ -247,7 +286,7 @@ impl Pending {
 }
 
 impl Asker {
-    /// Tells the client what came of the reload: its status line, or why it changed nothing.
+    /// Tells the client what came of it: a status line, or why nothing changed.
     pub async fn answer(self, outcome: &Result<String, String>) {
         self.send(&Reply::of(outcome)).await;
     }
@@ -314,13 +353,14 @@ impl std::fmt::Display for ReloadError {
     }
 }
 
-/// The version to ask in: the highest one both ends speak.
-fn choose(greeting: &str) -> Result<u32, ReloadError> {
+/// The version to ask in: the highest one both ends speak, of those from `least` on.
+fn choose(greeting: &str, least: u32) -> Result<u32, ReloadError> {
     let greeting: Greeting = serde_json::from_str(greeting)
         .map_err(|e| ReloadError::Unreachable(format!("not a reload socket's greeting: {e}")))?;
-    let common = VERSIONS.iter().filter(|v| greeting.versions.contains(v));
-    common.max().copied().ok_or(ReloadError::Incompatible {
-        ours: VERSIONS.to_vec(),
+    let ours = || VERSIONS.iter().copied().filter(|&v| v >= least);
+    let common = ours().filter(|v| greeting.versions.contains(v)).max();
+    common.ok_or(ReloadError::Incompatible {
+        ours: ours().collect(),
         theirs: greeting.versions,
     })
 }
@@ -340,6 +380,75 @@ fn outcome(reply: Reply) -> Result<String, ReloadError> {
 /// Asks the process that listens at `socket` to reload and waits for the outcome, at most
 /// `patience`. `Ok` is the status of the process that serves once the reload is done.
 pub(crate) fn ask(socket: &Path, patience: Duration) -> Result<String, ReloadError> {
+    let request = Request {
+        version: 1,
+        request: RELOAD.to_owned(),
+        urls: Vec::new(),
+        all: false,
+    };
+    outcome(exchange(socket, patience, request)?)
+}
+
+/// Why `upstreamer purge` did not end with the responses removed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PurgeError {
+    /// What was to be removed cannot be asked for: why.
+    Usage(String),
+    /// The running process has no cache to remove anything from.
+    Failed(String),
+    /// The running process could not be asked, or did not answer: why.
+    Unreachable(String),
+}
+
+impl std::fmt::Display for PurgeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PurgeError::Failed(reason) => write!(f, "nothing purged: {reason}"),
+            PurgeError::Usage(reason) | PurgeError::Unreachable(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// Asks the process that listens at `socket` to remove the responses stored for `urls`, or `all`
+/// there are, and waits until it has, at most `patience`. `Ok` says how many those were.
+pub(crate) fn ask_to_purge(
+    socket: &Path,
+    urls: Vec<String>,
+    all: bool,
+    patience: Duration,
+) -> Result<String, PurgeError> {
+    if all != urls.is_empty() {
+        return Err(PurgeError::Usage("purge needs URLs, or --all".to_owned()));
+    }
+    Purge::of(&urls).map_err(PurgeError::Usage)?;
+    let request = Request {
+        version: PURGES,
+        request: PURGE.to_owned(),
+        urls,
+        all,
+    };
+    if line(&request).len() > REQUEST_LIMIT {
+        let most = REQUEST_LIMIT / 1024 / 1024;
+        return Err(PurgeError::Usage(format!(
+            "more than {most} MiB of URLs: purge them in several commands, or by a prefix"
+        )));
+    }
+    match exchange(socket, patience, request).and_then(outcome) {
+        Ok(status) => Ok(status),
+        Err(ReloadError::Failed(reason)) => Err(PurgeError::Failed(reason)),
+        Err(ReloadError::Unreachable(reason)) => Err(PurgeError::Unreachable(reason)),
+        Err(ReloadError::Incompatible { ours, theirs }) => Err(PurgeError::Unreachable(format!(
+            "nothing purged: the running process is of a version that cannot; it speaks protocol \
+             version {}, and a purge needs {}",
+            list(&theirs),
+            list(&ours)
+        ))),
+    }
+}
+
+/// Sends `request` to the process that listens at `socket`, in the highest version both ends speak
+/// from the request's own on, and waits for the answer, at most `patience`.
+fn exchange(socket: &Path, patience: Duration, mut request: Request) -> Result<Reply, ReloadError> {
     let deadline = Instant::now() + patience;
     let unreachable = |why: String| ReloadError::Unreachable(why);
     let gone = |before: &str| {
@@ -377,17 +486,14 @@ pub(crate) fn ask(socket: &Path, patience: Duration) -> Result<String, ReloadErr
             _ => Ok(text),
         }
     };
-    let version = choose(&read("it greeted")?)?;
-    let request = Request {
-        version,
-        request: RELOAD.to_owned(),
-    };
+    request.version = choose(&read("it greeted")?, request.version)?;
+    // A server that is stuck reads nothing.
+    let _ = stream.set_write_timeout(Some(patience));
     (&stream)
         .write_all(&line(&request))
         .map_err(|e| failed(e, "it answered"))?;
-    let reply: Reply = serde_json::from_str(&read("it answered")?)
-        .map_err(|e| unreachable(format!("not an answer: {e}")))?;
-    outcome(reply)
+    serde_json::from_str(&read("it answered")?)
+        .map_err(|e| unreachable(format!("not an answer: {e}")))
 }
 
 #[cfg(test)]
@@ -409,14 +515,32 @@ mod tests {
     #[test]
     fn each_message_has_its_documented_wire_form() {
         assert_eq!(
-            wire(&Greeting { versions: vec![1] }),
-            json!({ "versions": [1] })
+            wire(&Greeting {
+                versions: VERSIONS.to_vec()
+            }),
+            json!({ "versions": [1, 2] })
         );
         let request = Request {
             version: 1,
             request: "reload".into(),
+            urls: Vec::new(),
+            all: false,
         };
         assert_eq!(wire(&request), json!({ "version": 1, "request": "reload" }));
+        let purge = |urls: &[&str], all| Request {
+            version: 2,
+            request: "purge".into(),
+            urls: urls.iter().map(|&url| url.to_owned()).collect(),
+            all,
+        };
+        assert_eq!(
+            wire(&purge(&["https://a.test/*", "b.test/"], false)),
+            json!({ "version": 2, "request": "purge", "urls": ["https://a.test/*", "b.test/"] })
+        );
+        assert_eq!(
+            wire(&purge(&[], true)),
+            json!({ "version": 2, "request": "purge", "all": true })
+        );
         let done = Reply::Done {
             status: "serving generation 7".into(),
         };
@@ -452,16 +576,46 @@ mod tests {
     }
 
     #[test]
-    fn a_request_is_admitted_in_a_version_this_build_speaks_and_for_a_reload_only() {
-        assert_eq!(admit(br#"{"version":1,"request":"reload"}"#), Ok(()));
+    fn a_request_is_admitted_in_a_version_that_has_it() {
+        for reload in [
+            &br#"{"version":1,"request":"reload"}"#[..],
+            br#"{"version":2,"request":"reload"}"#,
+        ] {
+            assert_eq!(admit(reload), Ok(Asked::Reload));
+        }
+        assert_eq!(
+            admit(br#"{"version":2,"request":"purge","all":true}"#),
+            Ok(Asked::Purge(Purge::everything()))
+        );
+        let urls = ["a.test/".to_owned()];
+        assert_eq!(
+            admit(br#"{"version":2,"request":"purge","urls":["a.test/"]}"#),
+            Ok(Asked::Purge(Purge::of(&urls).unwrap()))
+        );
+        assert_eq!(
+            admit(br#"{"version":1,"request":"purge","all":true}"#),
+            Err("unknown request \"purge\"".to_owned())
+        );
+        for unclear in [
+            &br#"{"version":2,"request":"purge"}"#[..],
+            br#"{"version":2,"request":"purge","urls":[]}"#,
+            br#"{"version":2,"request":"purge","urls":["a.test/"],"all":true}"#,
+        ] {
+            assert_eq!(
+                admit(unclear),
+                Err("a purge names URLs, or `all`".to_owned())
+            );
+        }
+        let refused = admit(br#"{"version":2,"request":"purge","urls":["/a"]}"#).unwrap_err();
+        assert!(refused.contains("no host"), "{refused}");
         assert_eq!(
             admit(br#"{"version":1,"request":"reload","later":{"x":1}}"#),
-            Ok(()),
+            Ok(Asked::Reload),
             "a field this build does not know is ignored"
         );
         assert_eq!(
-            admit(br#"{"version":2,"request":"reload"}"#),
-            Err("version 2 is not one this process speaks (1)".to_owned())
+            admit(br#"{"version":3,"request":"reload"}"#),
+            Err("version 3 is not one this process speaks (1, 2)".to_owned())
         );
         assert_eq!(
             admit(br#"{"version":1,"request":"stop"}"#),
@@ -475,19 +629,27 @@ mod tests {
 
     #[test]
     fn a_client_asks_in_the_highest_version_both_ends_speak() {
-        assert_eq!(choose(r#"{"versions":[1]}"#), Ok(1));
-        assert_eq!(choose(r#"{"versions":[3,1,2]}"#), Ok(1));
+        assert_eq!(choose(r#"{"versions":[1]}"#, 1), Ok(1));
+        assert_eq!(choose(r#"{"versions":[3,1,2]}"#, 1), Ok(2));
         assert_eq!(
-            choose(r#"{"versions":[1,2],"later":true}"#),
-            Ok(1),
+            choose(r#"{"versions":[1,2],"later":true}"#, 1),
+            Ok(2),
             "a field this build does not know is ignored"
         );
         assert_eq!(
-            choose(r#"{"versions":[2,3]}"#),
+            choose(r#"{"versions":[3,4]}"#, 1),
             Err(ReloadError::Incompatible {
-                ours: vec![1],
-                theirs: vec![2, 3],
+                ours: vec![1, 2],
+                theirs: vec![3, 4],
             })
+        );
+        assert_eq!(
+            choose(r#"{"versions":[1]}"#, 2),
+            Err(ReloadError::Incompatible {
+                ours: vec![2],
+                theirs: vec![1],
+            }),
+            "what the server's versions do not have is not asked"
         );
         assert_eq!(
             ReloadError::Incompatible {
@@ -498,7 +660,7 @@ mod tests {
             "the running process speaks reload protocol version 2, 3, this program 1"
         );
         for not_a_greeting in ["HTTP/1.1 400 Bad Request", r#"{"version":1}"#, ""] {
-            let Err(ReloadError::Unreachable(why)) = choose(not_a_greeting) else {
+            let Err(ReloadError::Unreachable(why)) = choose(not_a_greeting, 1) else {
                 panic!("{not_a_greeting:?} is no greeting");
             };
             assert!(why.starts_with("not a reload socket's greeting: "), "{why}");
@@ -565,7 +727,7 @@ mod tests {
         Listener::open(Source::Bind(path.to_owned()))
     }
 
-    const GREETING: &str = "{\"versions\":[1]}\n";
+    const GREETING: &str = "{\"versions\":[1,2]}\n";
 
     /// A client's connection, with `request` written to it.
     fn connect(path: &Path, request: &str) -> UnixStream {
@@ -598,42 +760,144 @@ mod tests {
                 let path = path.clone();
                 move || ask(&path, Duration::from_secs(10))
             });
-            runtime.block_on(async { listener.next().await.answer(&outcome).await });
+            runtime.block_on(async { listener.next().await.1.answer(&outcome).await });
             assert_eq!(client.join().unwrap(), outcome.map_err(ReloadError::Failed));
         }
     }
 
     #[test]
-    fn a_request_that_is_not_a_reload_is_refused_and_the_next_client_served() {
+    fn a_request_that_is_not_known_is_refused_and_the_next_client_served() {
         let (_dir, path) = socket_path();
         let runtime = runtime();
         let mut listener = runtime.block_on(async { open(&path) }).unwrap();
-        let newer = connect(&path, "{\"version\":2,\"request\":\"reload\"}\n");
+        let newer = connect(&path, "{\"version\":3,\"request\":\"reload\"}\n");
         let other = connect(&path, "{\"version\":1,\"request\":\"stop\"}\n");
-        let long = connect(&path, &"x".repeat(2 * REQUEST_LIMIT));
+        let quoting = format!("{{\"version\":2,\"request\":\"{}\"}}\n", "x".repeat(4000));
+        let quoting = connect(&path, &quoting);
+        let odd = connect(&path, "\0\u{7f}\r\n");
         drop(connect(&path, ""));
         let asked = connect(&path, "{\"version\":1,\"request\":\"reload\"}\n");
         runtime.block_on(async {
-            let asker = listener.next().await;
+            let (_, asker) = listener.next().await;
             asker.answer(&Ok("serving generation 2".into())).await;
         });
         let sent = |reply: &str| format!("{GREETING}{reply}\n");
         assert_eq!(
             rest(newer),
-            sent(r#"{"result":"refused","reason":"version 2 is not one this process speaks (1)"}"#)
+            sent(
+                r#"{"result":"refused","reason":"version 3 is not one this process speaks (1, 2)"}"#
+            )
         );
         assert_eq!(
             rest(other),
             sent(r#"{"result":"refused","reason":"unknown request \"stop\""}"#)
         );
-        assert!(
-            !rest(long).contains("result"),
-            "a line too long to be a request is not answered"
-        );
+        let refused = rest(quoting);
+        assert!(refused.contains("refused"), "{refused}");
+        assert!(refused.len() < 2 * REASON_LIMIT, "{}", refused.len());
+        assert!(rest(odd).contains("not a request"));
         assert_eq!(
             rest(asked),
             sent(r#"{"result":"done","status":"serving generation 2"}"#)
         );
+    }
+
+    #[test]
+    fn a_line_without_an_end_is_read_up_to_a_limit() {
+        let (_dir, path) = socket_path();
+        let runtime = runtime();
+        let mut listener = runtime.block_on(async { open(&path) }).unwrap();
+        let endless = std::thread::spawn({
+            let path = path.clone();
+            move || {
+                let mut stream = connect(&path, "");
+                let written = (0..).find(|_| stream.write_all(&[b'x'; 64 * 1024]).is_err());
+                written.unwrap() * 64 * 1024
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let asked = connect(&path, "{\"version\":2,\"request\":\"reload\"}\n");
+        runtime.block_on(async {
+            let (what, asker) = listener.next().await;
+            assert_eq!(what, Asked::Reload);
+            asker.answer(&Ok("serving generation 2".into())).await;
+        });
+        let written = endless.join().unwrap();
+        assert!(written < 4 * REQUEST_LIMIT, "{written}");
+        assert!(rest(asked).contains("done"));
+    }
+
+    #[test]
+    fn a_purge_reaches_the_process_whole_and_its_outcome_comes_back() {
+        let (_dir, path) = socket_path();
+        let runtime = runtime();
+        let mut listener = runtime.block_on(async { open(&path) }).unwrap();
+        let many: Vec<_> = (0..20_000).map(|n| format!("https://a.test/{n}")).collect();
+        for (urls, outcome, expected) in [
+            (many, Ok("purged 3 responses"), Ok("purged 3 responses")),
+            (Vec::new(), Err("no cache"), Err("no cache")),
+        ] {
+            let client = std::thread::spawn({
+                let (path, urls) = (path.clone(), urls.clone());
+                let all = urls.is_empty();
+                move || ask_to_purge(&path, urls, all, Duration::from_secs(10))
+            });
+            let sent = match urls.is_empty() {
+                true => Purge::everything(),
+                false => Purge::of(&urls).unwrap(),
+            };
+            runtime.block_on(async {
+                let (what, asker) = listener.next().await;
+                assert!(what == Asked::Purge(sent));
+                let outcome = outcome.map(str::to_owned).map_err(str::to_owned);
+                asker.answer(&outcome).await;
+            });
+            let expected = expected
+                .map(str::to_owned)
+                .map_err(|why: &str| PurgeError::Failed(why.to_owned()));
+            assert_eq!(client.join().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_purged_is_not_asked_for() {
+        let nobody = Path::new("/nonexistent/reload");
+        let long: Vec<_> = (0..100_000).map(|n| format!("a.test/{n}")).collect();
+        let one = || vec!["a.test/".to_owned()];
+        let star = vec!["a.test/*/b".to_owned()];
+        for (urls, all) in [
+            (long, false),
+            (Vec::new(), false),
+            (one(), true),
+            (star, false),
+        ] {
+            let asked = ask_to_purge(nobody, urls, all, Duration::from_secs(1));
+            assert!(matches!(asked, Err(PurgeError::Usage(_))), "{asked:?}");
+        }
+        let asked = ask_to_purge(nobody, one(), false, Duration::from_secs(1));
+        assert!(
+            matches!(asked, Err(PurgeError::Unreachable(_))),
+            "{asked:?}"
+        );
+    }
+
+    #[test]
+    fn a_process_that_cannot_purge_is_not_taken_to_have() {
+        let (_dir, path) = socket_path();
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"{\"versions\":[1]}\n").unwrap();
+            let mut asked = String::new();
+            let _ = stream.read_to_string(&mut asked);
+            asked
+        });
+        let asked = ask_to_purge(&path, Vec::new(), true, Duration::from_secs(10));
+        let Err(PurgeError::Unreachable(why)) = asked else {
+            panic!("{asked:?}");
+        };
+        assert!(why.contains("speaks protocol version 1"), "{why}");
+        assert_eq!(server.join().unwrap(), "", "it is asked nothing");
     }
 
     #[test]
@@ -662,7 +926,7 @@ mod tests {
         });
         client.write_all(b"\"request\":\"reload\"}\n").unwrap();
         runtime.block_on(async {
-            let asker = listener.next().await;
+            let (_, asker) = listener.next().await;
             asker.answer(&Ok("serving generation 2".into())).await;
         });
         assert_eq!(
@@ -692,7 +956,7 @@ mod tests {
             let path = path.clone();
             move || ask(&path, Duration::from_secs(10))
         });
-        runtime.block_on(async { second.next().await.answer(&Ok("up".into())).await });
+        runtime.block_on(async { second.next().await.1.answer(&Ok("up".into())).await });
         assert_eq!(client.join().unwrap(), Ok("up".to_owned()));
 
         let file = path.with_extension("txt");
@@ -727,6 +991,7 @@ mod tests {
             successor
                 .next()
                 .await
+                .1
                 .answer(&Ok("taken over".into()))
                 .await
         });
@@ -760,17 +1025,17 @@ mod tests {
             };
             // The connection the silent client left in the queue.
             drop(listener.accept().unwrap());
-            drop(greet("{\"versions\":[2]}\n"));
+            drop(greet("{\"versions\":[3]}\n"));
             let mut asked = greet("{\"versions\":[1,2]}\n");
             let mut request = [0u8; 33];
             asked.read_exact(&mut request).unwrap();
-            assert_eq!(&request, b"{\"version\":1,\"request\":\"reload\"}\n");
+            assert_eq!(&request, b"{\"version\":2,\"request\":\"reload\"}\n");
         });
         assert_eq!(
             ask(&path, Duration::from_secs(10)),
             Err(ReloadError::Incompatible {
-                ours: vec![1],
-                theirs: vec![2],
+                ours: vec![1, 2],
+                theirs: vec![3],
             })
         );
         let Err(ReloadError::Unreachable(closed)) = ask(&path, Duration::from_secs(10)) else {

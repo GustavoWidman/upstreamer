@@ -32,7 +32,7 @@
 //!
 //! # Public surface
 //!
-//! [`run`], [`reload`], [`check`] and [`convert`]. Everything else is crate-private, so no
+//! [`run`], [`reload`], [`purge`], [`check`] and [`convert`]. Everything else is crate-private, so no
 //! caller can reach into the hot path's internals.
 
 // Modules whose bodies are still `todo!()` leave parameters and items unused.
@@ -73,7 +73,7 @@ use std::path::PathBuf;
 
 pub use plan::Diagnostic;
 pub use plan::load::Costs;
-pub use runtime::reload::ReloadError;
+pub use runtime::reload::{PurgeError, ReloadError};
 
 /// Codec entry points for the fuzz targets and benchmarks; not part of the API.
 #[cfg(feature = "internals")]
@@ -127,8 +127,8 @@ pub struct RunOptions {
     /// Worker count override; `None` takes the config's `workers`, else one per CPU in the
     /// process's affinity mask (which honours systemd `CPUAffinity=`/cgroup cpusets).
     pub workers: Option<u16>,
-    /// Where to listen for [`reload`]: the path of a Unix socket, made for the process's user
-    /// alone. `None`: the process reloads on SIGHUP only.
+    /// Where to listen for [`reload`] and [`purge`]: the path of a Unix socket, made for the
+    /// process's user alone. `None`: the process reloads on SIGHUP only.
     pub reload_socket: Option<PathBuf>,
 }
 
@@ -184,6 +184,24 @@ pub struct ReloadOptions {
 /// SIGHUP leaves its sender without a word.
 pub fn reload(opts: ReloadOptions) -> Result<String, ReloadError> {
     runtime::reload::ask(&opts.socket, runtime::reload::PATIENCE)
+}
+
+/// Options of `upstreamer purge`.
+pub struct PurgeOptions {
+    /// The socket the running process listens on: its [`RunOptions::reload_socket`].
+    pub socket: PathBuf,
+    /// The URLs whose responses go, as a visitor sees them. One without a scheme is for http and
+    /// https, and a `*` at the end stands for any rest.
+    pub urls: Vec<String>,
+    /// Every response goes. `urls` is empty then.
+    pub all: bool,
+}
+
+/// Asks the running process to remove stored responses and waits until it has: a request that
+/// starts after this returned is not answered with one of them. `Ok` says how many there were.
+pub fn purge(opts: PurgeOptions) -> Result<String, PurgeError> {
+    let PurgeOptions { socket, urls, all } = opts;
+    runtime::reload::ask_to_purge(&socket, urls, all, runtime::reload::PATIENCE)
 }
 
 /// What `upstreamer check` validates.
