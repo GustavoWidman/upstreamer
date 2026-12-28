@@ -113,6 +113,15 @@ def load(path: Path) -> dict:
     return data
 
 
+def of_host(data: dict, host: str | None = None) -> dict:
+    """The ladders measured on this machine alone: another's say nothing of where this one's
+    client or servers end."""
+    host = host or socket.gethostname()
+    ladders = {profile: {path: {x: e for x, e in cells.items() if e.get("host") == host} for path, cells in paths.items()}
+               for profile, paths in data.get("ladders", {}).items()}
+    return {**data, "ladders": ladders}
+
+
 def save(path: Path, data: dict) -> None:
     data = {"format": FORMAT, "notes": NOTES, "ladders": data.get("ladders", {})}
     path.parent.mkdir(parents=True, exist_ok=True)

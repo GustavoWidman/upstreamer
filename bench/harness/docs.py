@@ -196,21 +196,28 @@ def comparison_section(summary: dict, profile: str = "fleet") -> list[str]:
 
 
 def machine_section(summary: dict, build: str | None, profile: str = "fleet") -> list[str]:
-    layout = {p.name: p for p in t.DESKTOP}[profile]
     sessions = summary.get("sessions") or []
-    kernels = sorted({s["host"]["kernel"] for s in sessions})
+    ran_on = sessions[-1]["host"].get("hostname") if sessions else None
+    hosts = [s["host"] for s in sessions if s["host"].get("hostname") == ran_on]
+    name = ran_on if ran_on in t.MACHINES else "desktop-nixos"
+    machine = t.MACHINES[name]
+    layout = {p.name: p for p in machine.layouts}[profile]
+    kernels = sorted({h["kernel"] for h in hosts})
+    systems = sorted({h["system"] for h in hosts if h.get("system")})
+    clears = any(h.get("clears_heap") for h in hosts)
     tools = sessions[-1]["tools"] if sessions else {}
     lines = ["## The machine", "",
-             "`desktop-nixos` is a bare-metal Intel i9-13900K running NixOS"
+             f"`{name}` is {machine.is_a}"
+             + (f" running {' and '.join(systems)}" if systems else "")
              + (f" with Linux {' and '.join(kernels)}" if kernels else "")
-             + ". CPUs 0-15 are its P-cores as SMT sibling pairs, and CPUs 16-31 are its E-cores. Every CPU runs the "
-             "performance governor with turbo on, and the kernel's BPF JIT is on. Each role has CPUs of its own, "
-             "pinned with `taskset`:", "",
-             *_table(["role", "CPUs"], "ll", [["proxy", t.cpulist(layout.proxy)],
-                                              ["origin", f"{layout.origin[0]}-{layout.origin[-1]}"],
-                                              ["load generator", f"{layout.loadgen[0]}-{layout.loadgen[-1]}"]]),
-             "The proxy gets two P-cores, one thread on each, like the two-core hosts upstreamer runs on. Their SMT "
-             "siblings stay idle. The harness runs on CPUs 0 and 1.", "",
+             + f". {machine.cpus} Every CPU runs the performance governor with turbo on, and the kernel's BPF JIT is on."
+             + (" The kernel zeroes memory as it allocates it (`init_on_alloc=1`), which costs a busy proxy about a "
+                "fifth of its rate." if clears else "")
+             + " Each role has CPUs of its own, pinned with `taskset`:", "",
+             *_table(["role", "CPUs"], "ll", [["proxy", t.cpuranges(layout.proxy)],
+                                              ["origin", t.cpuranges(layout.origin)],
+                                              ["load generator", t.cpuranges(layout.loadgen)]]),
+             machine.roles, "",
              "Every server presents the same ECDSA P-256 certificate over TLS 1.3, and every proxy forwards to the "
              "same origin, a small HTTP/1.1 server in `bench/origin` that answers with the number of bytes asked for. "
              "Each competitor runs the settings its vendor documents for production, and "

@@ -24,6 +24,11 @@ class Ladder(unittest.TestCase):
         self.assertEqual(len(ladder.ladder_to(96000)), ladder.RUNGS)
         self.assertEqual(ladder.ladder_to(1000), [1000])
 
+    def test_a_ladder_counts_on_the_machine_it_was_measured_on(self):
+        data = {"ladders": {"fleet": {"lan": {"h1": {"host": "a", "rungs": [1000]}, "h2": {"host": "b", "rungs": [2000]}}}}}
+        self.assertEqual(ladder.missing(ladder.of_host(data, "a"), "fleet", ["lan"], ["h1", "h2"]), [("lan", "h2")])
+        self.assertEqual(ladder.missing(data, "fleet", ["lan"], ["h1", "h2"]), [])
+
     def test_a_gap_closes_in_three_runs(self):
         # Whatever a server's limit in a gap between two rungs, three halvings find it to about 5%.
         for low, high in ((32000, 48000), (24000, 32000)):

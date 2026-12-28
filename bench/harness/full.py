@@ -21,6 +21,7 @@ from pathlib import Path
 
 from . import client, ladder, mix, netcheck
 from . import topology as t
+from .host import describe as describe_host
 from .network import path_profile
 from .runner import NETWORK, NOISE, Session, matrix, pin_harness
 from .scenarios import SCENARIOS
@@ -112,7 +113,7 @@ def build(a) -> dict:
     for p in paths + micro_paths:
         path_profile(p)
     ladders_file = a.ladders or ladder.default_path(a.repo)
-    data = ladder.load(ladders_file)
+    data = ladder.of_host(ladder.load(ladders_file))
     uncalibrated = ladder.missing(data, profile.name, paths, protocols)
     prior = mix.load_records(a.out)
     calib_prior = [r for r in prior if r.get("label") == f"{a.label}-calibration"]
@@ -194,6 +195,11 @@ def cmd_full(a, prepare_upstreamer, write_report) -> None:
     if deadline and not gate.allows(1):
         print(f"deadline {deadline.isoformat(timespec='minutes')} has passed: nothing to start")
         return
+    wrong = t.misplaced(profile) if profile.name in t.PROFILES else []
+    if slow := set(describe_host()["governors"]) - {"performance"}:
+        wrong.append(f"CPUs run the governor {', '.join(sorted(slow))}, not performance")
+    if wrong:
+        raise SystemExit(f"this machine is not ready for the {profile.name} layout: " + "; ".join(wrong))
     prepare_upstreamer(b["servers"], a)
 
     # 1. netcheck
