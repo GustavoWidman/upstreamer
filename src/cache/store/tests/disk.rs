@@ -1183,6 +1183,8 @@ fn less_memory_than_before_keeps_the_youngest() {
         ));
     }
     let local = restart(&mut store);
+    // It evicts what the loading left too much of.
+    settle(&store);
     let there: Vec<_> = (0..200)
         .map(|url| get_url(&local, &format!("/{url}"), b'a').is_some())
         .collect();
