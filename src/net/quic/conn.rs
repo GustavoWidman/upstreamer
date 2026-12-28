@@ -91,6 +91,14 @@ impl Conn {
         }
     }
 
+    /// Puts the connection at the head of the driver's queue, unless the queue holds it.
+    pub fn queue_first(&self) {
+        if !self.queued.replace(true) {
+            let turn = Turn::Connection(self.handle);
+            self.calls.queue.borrow_mut().push_front(turn);
+        }
+    }
+
     /// Has the driver look at the connection, after a task did something to it.
     fn wake(&self) {
         self.queue();
@@ -223,6 +231,11 @@ impl Connection {
             wait(&mut state.handshake, cx)
         })
         .await
+    }
+
+    #[cfg(test)]
+    pub(super) fn handle(&self) -> ConnectionHandle {
+        self.0.handle
     }
 
     pub(crate) fn rtt(&self) -> Duration {

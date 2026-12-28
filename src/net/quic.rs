@@ -4,9 +4,10 @@
 //! A core is one thread, so the driver and the tasks of the connections share plain `Rc` and
 //! `RefCell` state. A task works on its connection directly ([`conn`]); the driver reads the
 //! socket, keeps the timers and sends. It serves the connections that have something to send
-//! in turn, one send each. A send carries as many datagrams as segmentation offload takes,
-//! written straight into the one buffer it goes out from. The tasks that what the driver read
-//! has woken run before it sends, and all of the core's run after every [`TURN_LIMIT`] bytes.
+//! in turn, one send each, or [`SENDS_IN_A_ROW`] long ones. A send carries as many datagrams as
+//! segmentation offload takes, written straight into the one buffer it goes out from. The tasks
+//! that what the driver read has woken run before it sends, and all of the core's run after
+//! every [`TURN_LIMIT`] bytes.
 //!
 //! The kernel picks a core's socket by a datagram's addresses. A client that changes address
 //! may thus reach the socket of a core that does not have its connection. The connection IDs
@@ -58,6 +59,13 @@ const MAX_SEND: usize = u16::MAX as usize - 40 - 8;
 /// How many bytes the driver sends, and takes from the inbox, before the core's other tasks run
 /// and the reactor looks for new events: what takes about as long as a few requests do.
 const TURN_LIMIT: usize = 16 * 1024;
+
+/// How many sends of at least [`TURN_LIMIT`] a connection makes in a row before the next has its
+/// turn. The core's tasks run after each, so the one that writes a long body has given the
+/// connection more by the second, which goes out while it is still in the CPU's cache. More in a
+/// row would keep the other connections waiting. After a shorter send there is rarely more, and
+/// to look for it at once costs small responses.
+const SENDS_IN_A_ROW: usize = 2;
 
 /// How many datagrams of up to `mtu` bytes go in one send, when the socket takes `offload`.
 fn send_datagrams(mtu: u16, offload: usize) -> usize {
@@ -425,6 +433,7 @@ impl Endpoint {
             turns: 0,
             turn: 0,
             tasks_first: false,
+            row: 0,
         };
         Ok((Endpoint(shared), driver))
     }
@@ -595,6 +604,8 @@ struct Driver {
     turn: usize,
     /// Whether tasks were woken that may have something to send along with what is ready.
     tasks_first: bool,
+    /// How many long sends the connection at the head of the queue has made in a row.
+    row: usize,
 }
 
 impl Driver {
@@ -833,8 +844,15 @@ impl Driver {
     /// Makes one send of the connection's, then passes on what happened on it: to the endpoint,
     /// to its tasks and to the timers.
     fn serve(&mut self, conn: &Conn) {
-        if self.send(conn) {
-            conn.queue();
+        let sent = self.send(conn);
+        if sent >= TURN_LIMIT && self.row + 1 < SENDS_IN_A_ROW {
+            self.row += 1;
+            conn.queue_first();
+        } else {
+            self.row = 0;
+            if sent > 0 {
+                conn.queue();
+            }
         }
         let mut drained = false;
         loop {
@@ -867,9 +885,9 @@ impl Driver {
         }
     }
 
-    /// Sends the next datagrams the connection has ready, as many as go in one send. Returns
-    /// whether there were any, in which case there may be more.
-    fn send(&mut self, conn: &Conn) -> bool {
+    /// Sends the next datagrams the connection has ready, as many as go in one send. Returns how
+    /// many bytes they are. After any at all there may be more.
+    fn send(&mut self, conn: &Conn) -> usize {
         let socket = &self.shared.socket;
         self.sending.clear();
         let transmit = {
@@ -878,13 +896,14 @@ impl Driver {
             proto.poll_transmit(Instant::now(), datagrams, &mut self.sending)
         };
         let Some(transmit) = transmit else {
-            return false;
+            return 0;
         };
-        self.turn += transmit.size;
+        let sent = transmit.size;
+        self.turn += sent;
         if !socket.send(&transmit, &self.sending) {
             self.blocked = socket.blocked(transmit);
         }
-        true
+        sent
     }
 
     fn set_timeout(&mut self, conn: &Conn, timeout: Option<Instant>) {
