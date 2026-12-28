@@ -859,8 +859,8 @@ fn the_old_process_gives_its_cache_up_when_the_new_one_takes_over() {
     stop_successor(&proxy, new);
 }
 
-/// The new process serves what the old one had stored, without what the last requests of the old
-/// one change, and a client that is slow to read there gets its response whole.
+/// The new process serves what the old one had stored, without what is purged or what the last
+/// requests of the old one change, and a client that is slow to read there gets its response whole.
 #[test]
 fn a_cache_on_disk_goes_from_process_to_process() {
     const LARGE: usize = 30_000_000;
@@ -909,9 +909,25 @@ fn a_cache_on_disk_goes_from_process_to_process() {
         names.filter(|name| name.contains(what)).count()
     };
     opened();
-    for path in ["/changed", "/kept", "/large"] {
+    for path in [
+        "/changed",
+        "/kept",
+        "/large",
+        "/purged/a",
+        "/purged/b",
+        "/purged/c",
+    ] {
         support::eventually("it is stored", || is_hit(path));
     }
+    // The new process takes the reload socket over, so this asks whichever of the two serves.
+    let purge = |url: &str| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_upstreamer"));
+        let command = command.arg("purge").arg("--reload-socket");
+        let done = command.arg(&proxy.reload_socket).arg(url).output().unwrap();
+        assert!(done.status.success(), "{done:?}");
+        String::from_utf8(done.stdout).unwrap()
+    };
+    assert_eq!(purge("test/purged/a"), "purged 1 response\n");
     // More than the sockets between the two take.
     let mut reader = Client::connect(addr);
     let get = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n");
@@ -928,7 +944,10 @@ fn a_cache_on_disk_goes_from_process_to_process() {
     program.replace();
     proxy.signal(libc::SIGHUP);
     let second = handed_over(&proxy);
+    // Perhaps before the cache opens: it opens without it then.
+    purge("test/purged/b");
     opened();
+    assert_eq!(purge("test/purged/c*"), "purged 1 response\n");
     let before = answered.load(Ordering::SeqCst);
     assert!(is_hit("/kept") && is_hit("/changed") && is_hit("/large"));
     assert_eq!(answered.load(Ordering::SeqCst), before);
@@ -944,6 +963,9 @@ fn a_cache_on_disk_goes_from_process_to_process() {
     assert!(status.success(), "{status}");
     support::eventually("its end is heard", || entries(&a, "gone-") == 0);
     assert!(is_hit("/kept"));
+    for path in ["/purged/a", "/purged/b", "/purged/c"] {
+        assert!(!is_hit(path), "{path}");
+    }
 
     // What is left at a path is not for a process that did not take over from its last user.
     let mut last = second;
