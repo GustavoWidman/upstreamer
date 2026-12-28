@@ -383,7 +383,7 @@ pub(crate) fn is_authority(value: &[u8]) -> bool {
 }
 
 /// The host of an authority, IPv6 brackets kept, and what follows it: the port with its `:`.
-fn split_port(authority: &[u8]) -> (&[u8], &[u8]) {
+pub(crate) fn split_port(authority: &[u8]) -> (&[u8], &[u8]) {
     let end = match authority.first() {
         Some(b'[') => authority.iter().position(|&b| b == b']').map(|i| i + 1),
         _ => authority.iter().position(|&b| b == b':'),
@@ -1419,7 +1419,7 @@ impl RequestHead {
 }
 
 /// The host of an authority: port and a trailing dot removed, IPv6 brackets kept.
-fn host_of(authority: &[u8]) -> &[u8] {
+pub(crate) fn host_of(authority: &[u8]) -> &[u8] {
     let (host, _) = split_port(authority);
     host.strip_suffix(b".").unwrap_or(host)
 }
@@ -1456,6 +1456,24 @@ impl RequestHead {
     }
     pub fn target(&self) -> Target {
         self.target
+    }
+
+    /// Writes the path and query of the target as the client sent it, whatever steps made of it.
+    pub fn write_client_target(&self, out: &mut Vec<u8>) {
+        // `set_line` copies the target right behind the method, and `strip_prefix` moves only the
+        // start of `raw_target`.
+        let whole = Span {
+            start: self.method_span.end,
+            ..self.raw_target
+        };
+        out.extend_from_slice(match whole.get(&self.fields.buf) {
+            origin_form @ [b'/', ..] => origin_form,
+            other => {
+                let rest = strip_scheme(other).unwrap_or_default();
+                let path = rest.iter().position(|&b| b == b'/');
+                path.map_or(b"/", |path| &rest[path..])
+            }
+        });
     }
 
     /// The path of the target as the client sent it, which [`RequestHead::set_line`] took.
@@ -2036,6 +2054,28 @@ pub(crate) mod tests {
         h.write_upstream_target(&mut out);
         assert_eq!(out, b"/x?a=1");
         assert!(!head("GET", "/daemonx", "a").strip_prefix(b"/daemon"));
+    }
+
+    #[test]
+    fn the_client_s_target_outlives_what_steps_make_of_it() {
+        for (target, client) in [
+            ("/app/b%20c?x=1", "/app/b%20c?x=1"),
+            ("/app/../app/b", "/app/../app/b"),
+            ("http://a:81/app/b?x", "/app/b?x"),
+            ("http://a", "/"),
+        ] {
+            let mut h = head("GET", target, "a");
+            let written = |h: &RequestHead| {
+                let mut out = Vec::new();
+                h.write_client_target(&mut out);
+                String::from_utf8(out).unwrap()
+            };
+            assert_eq!(written(&h), client);
+            h.strip_prefix(b"/app");
+            assert_eq!(written(&h), client);
+            h.rewrite(b"/other?y").unwrap();
+            assert_eq!(written(&h), client);
+        }
     }
 
     #[test]

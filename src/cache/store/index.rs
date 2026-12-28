@@ -101,7 +101,11 @@ impl Used {
 pub(super) struct Fill<M> {
     pub uri: u64,
     pub version: u64,
-    key: Arc<[u8]>,
+    pub key: Arc<[u8]>,
+    /// Where the URL starts in the key.
+    pub url: usize,
+    /// What [`FillGuard::asked`](super::FillGuard::asked) was given.
+    pub asked: Vec<u8>,
     started: Instant,
     state: watch::Receiver<State<M>>,
 }
@@ -202,6 +206,7 @@ impl<M> Index<M> {
         &mut self,
         uri: u64,
         key: &Arc<[u8]>,
+        url: usize,
         shares: Option<&impl Fn(&[u8], &M) -> bool>,
         may_lead: bool,
     ) -> Joined<M> {
@@ -230,6 +235,8 @@ impl<M> Index<M> {
             uri,
             version: self.versions,
             key: key.clone(),
+            url,
+            asked: Vec::new(),
             started: now,
             state,
         });

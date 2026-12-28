@@ -178,7 +178,7 @@ impl<M: Meta> Store<M> {
         {
             return Role::Again;
         }
-        let joined = index.join(uri, &key, shares.as_ref(), room);
+        let joined = index.join(uri, &key, url, shares.as_ref(), room);
         drop(index);
         match joined {
             Joined::Follow(state) => Role::Follow(Follow { state }),
@@ -218,6 +218,19 @@ impl<M: Meta> FillGuard<M> {
     #[cfg(test)]
     pub(super) fn version(&self) -> u64 {
         self.version
+    }
+
+    /// Says what else than its key a [purge](Store::purge) may know the fill by. Comes before the
+    /// origin is asked: a purge before it has nothing to drop.
+    pub fn asked(&self, asked: Vec<u8>) {
+        if asked.is_empty() {
+            return;
+        }
+        let mut index = self.store.shard(self.uri).lock();
+        let mut fills = index.fills.iter_mut();
+        if let Some(fill) = fills.find(|fill| fill.version == self.version) {
+            fill.asked = asked;
+        }
     }
 
     /// The response's head, and the length of its body where it is known. False: there is no

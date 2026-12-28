@@ -1,18 +1,20 @@
 //! The response cache: `policy` has the rules, `store` the memory, `record` the form a head has
-//! there, `answer` the way of a request through them, and `compressed` what an `encode` step makes
-//! of a stored body. A plan with a cached step has one [`Cache`], shared by every core, and each
-//! core has a [`CoreCache`] over it.
+//! there, `answer` the way of a request through them, `compressed` what an `encode` step makes of a
+//! stored body, and `purge` what is removed on demand. A plan with a cached step has one [`Cache`],
+//! shared by every core, and each core has a [`CoreCache`] over it.
 
 mod answer;
 mod compressed;
 mod copy;
 pub(crate) mod policy;
+mod purge;
 mod record;
 pub(crate) mod store;
 
 pub(crate) use answer::{fetch, lookup};
 pub(crate) use compressed::Original;
 pub(crate) use copy::Filling;
+pub(crate) use purge::Purge;
 
 /// For the fuzz target.
 #[cfg(feature = "internals")]

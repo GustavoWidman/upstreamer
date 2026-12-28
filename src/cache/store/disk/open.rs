@@ -483,8 +483,19 @@ impl<M: Meta> Store<M> {
     /// Serves from here on, without what was invalidated while it could not.
     fn open(&self) {
         let Some(disk) = &self.disk else { return };
-        let mut noted = disk.noted.lock().unwrap_or_else(|e| e.into_inner());
-        match noted.take() {
+        let mut noted = loop {
+            let mut noted = disk.noted.lock().unwrap_or_else(|e| e.into_inner());
+            let purges = std::mem::take(&mut noted.purges);
+            if purges.is_empty() {
+                break noted;
+            }
+            // Each goes through all there is, and a core that notes something would wait for it.
+            drop(noted);
+            for picks in purges {
+                self.remove_picked(&*picks);
+            }
+        };
+        match noted.uris.take() {
             Some(uris) => uris.into_iter().for_each(|uri| self.remove_uri(uri)),
             None => self.take_slots(|slots| self.forget(slots)),
         }

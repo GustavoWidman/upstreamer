@@ -23,7 +23,7 @@ use super::policy::{
     State, Storable, Vary,
 };
 use super::store::{self, Ended, FillGuard, Reading, Role, Stored};
-use super::{CoreCache, record};
+use super::{CoreCache, purge, record};
 use crate::body::{Body, PIECE, RequestBody};
 use crate::exchange::{ASpan, CacheResult, Exchange, Scheme};
 use crate::files::negotiate::{self, Conditional, RangeDecision, Validators};
@@ -225,6 +225,23 @@ fn write_uri(
 fn url(proxy: &ProxyPlan, ex: &mut Exchange) -> ASpan {
     let host = sent_host(proxy, ex);
     write_uri(ex, host, |_, _| {}).1
+}
+
+/// The URL the client asked for, without its scheme, for [`record::encode`]: empty where that is the
+/// URL in the key.
+fn asked_url(ex: &Exchange, query: Query) -> Vec<u8> {
+    let mut asked = Vec::new();
+    ex.req.write_authority(&mut asked);
+    let host = asked.len();
+    ex.req.write_client_target(&mut asked);
+    let sent = &ex.arena.get(query.key)[query.url..];
+    let same = purge::split_url(sent).is_some_and(|(sent_host, target)| {
+        sent_host.eq_ignore_ascii_case(&asked[..host]) && *target == asked[host..]
+    });
+    if same {
+        asked.clear();
+    }
+    asked
 }
 
 // ---- The origin ----
@@ -461,13 +478,17 @@ impl<'a> Step<'a> {
             return Role::Alone;
         }
         let matches = answers(ex, query.asked);
-        match stale.filter(|_| !join) {
+        let role = match stale.filter(|_| !join) {
             Some(stale) => store.validate(query.uri, key, query.url, stale, matches),
             None => {
                 let shares = shares(ex, query.asked, self.now());
                 store.fill(query.uri, key, query.url, stale, matches, shares)
             }
+        };
+        if let Role::Lead(guard) = &role {
+            guard.asked(asked_url(ex, query));
         }
+        role
     }
 
     /// Asks the origin for a response to store. With a stale one that has a validator, asks
@@ -550,7 +571,9 @@ impl<'a> Step<'a> {
         match self.storable(asking.query.asked, &head, object.body_len(), arrival) {
             Ok((freshness, vary)) => {
                 let mut bytes = Vec::new();
-                record::encode(&head, &vary, &ex.req.fields, &mut bytes);
+                // Still the URL of the client that had it stored.
+                let asked = record::asked(object.head());
+                record::encode(&head, &vary, &ex.req.fields, asked, &mut bytes);
                 let matches = |head: &[u8], _: &Freshness| record::answers(head, &ex.req.fields);
                 guard.freshen(object, &bytes, freshness, matches);
                 set_age(&mut head, freshness.age(now));
@@ -595,7 +618,8 @@ impl<'a> Step<'a> {
             Ok((freshness, vary)) => {
                 let fields = &ex.req.fields;
                 let mut bytes = Vec::new();
-                record::encode(&resp.head, &vary, fields, &mut bytes);
+                let asked = asked_url(ex, asking.query);
+                record::encode(&resp.head, &vary, fields, &asked, &mut bytes);
                 let mut copy = Copy {
                     guard,
                     left: self.rules.max_object,

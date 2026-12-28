@@ -1060,6 +1060,35 @@ fn an_invalidation_while_the_store_loads_is_not_lost() {
     assert!(get_url(&local, "/b", b'a').is_some());
 }
 
+fn picks(url: &'static str) -> Box<Picks> {
+    Box::new(move |key, _, _| key == url.as_bytes())
+}
+
+/// Nobody is told how many responses there were, and none of them is found.
+#[test]
+fn a_purge_while_the_store_loads_is_not_lost() {
+    for many in [false, true] {
+        let mut store = store();
+        for url in ["/a", "/b", "/c"] {
+            assert!(put_url(&store, url, b"a", b"body"));
+        }
+        store.stop(STOP);
+        let lock = std::fs::File::open(store.path().join("lock")).unwrap();
+        lock.lock().unwrap();
+        store.store = open_in(store.path());
+        for _ in 0..if many { 100 } else { 1 } {
+            assert_eq!(store.purge(picks("/a")), None);
+        }
+        store.invalidate(store.hash(b"/b"));
+        drop(lock);
+        opened(&store);
+        let local = Local::new(store.store.clone());
+        assert!(!has(&local, "/a") && !has(&local, "/b"));
+        assert_eq!(has(&local, "/c"), !many, "past the room, it is every URL");
+        assert_eq!(store.purge(picks("/c")), Some(usize::from(!many)));
+    }
+}
+
 /// However long the store waits, and whatever is changed meanwhile.
 #[test]
 fn invalidations_while_the_store_loads_take_a_bounded_room() {
@@ -1401,6 +1430,58 @@ fn a_store_that_hands_over_is_not_asked_any_more() {
     let (next, local) = succeed(store.path(), Some(token));
     assert!(has(&local, "/a"));
     assert_eq!(next.stats().objects, 2);
+}
+
+/// Neither what was stored, nor what the old process still waits for, from its origin or its disk.
+#[test]
+fn what_is_purged_before_a_handover_is_not_the_successor_s() {
+    let store = store();
+    for url in ["/a", "/b"] {
+        assert!(put_url(&store, url, b"a", b"body"));
+    }
+    let fill = |url: &'static str| {
+        let mut guard = lead_as(&store, store.hash(url.as_bytes()), url.as_bytes(), every);
+        assert!(guard.head(b"a", 7, Some(4)) && guard.push(b"body"));
+        guard
+    };
+    let (arriving, written) = (fill("/arriving"), fill("/written"));
+    let go = hold(&store);
+    assert!(written.publish(every));
+    let purged = store.purge(Box::new(|key, _, _| key != b"/b"));
+    assert_eq!(purged, Some(1));
+    arriving.publish(every);
+    let token = Token::new();
+    store.hand_over(token);
+    drop(go);
+    let (next, local) = succeed(store.path(), Some(token));
+    assert!(has(&local, "/b"));
+    assert_eq!(next.stats().objects, 1);
+}
+
+/// The new process answers for the cache before the old one has left it.
+#[test]
+fn a_purge_after_a_handover_is_of_what_the_successor_is_left() {
+    let store = store();
+    for url in ["/a", "/b"] {
+        assert!(put_url(&store, url, b"a", b"body"));
+    }
+    let go = hold(&store);
+    let token = Token::new();
+    store.hand_over(token);
+    let at = OnDisk {
+        dir: store.path().to_owned(),
+        size: SIZE,
+        files: 1000,
+        memory: 8 * MIB,
+        token: Some(token),
+    };
+    let next = Store::with_files(at, SEGMENT).unwrap();
+    assert_eq!(next.purge(picks("/a")), None);
+    drop(go);
+    opened(&next);
+    let local = Local::new(next.clone());
+    assert!(!has(&local, "/a"));
+    assert!(has(&local, "/b"));
 }
 
 #[test]

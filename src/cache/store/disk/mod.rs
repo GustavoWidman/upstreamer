@@ -18,7 +18,7 @@ pub(super) mod thread;
 
 use super::file::{Closing, Files, SegmentFile};
 use super::segment::{Extent, Segment};
-use super::{FillGuard, MIB, Meta, OnDisk, Phase, Store};
+use super::{FillGuard, MIB, Meta, OnDisk, Phase, Picks, Store};
 use rustc_hash::FxHashSet;
 use saved::Token;
 use std::io;
@@ -36,6 +36,8 @@ const MAX_COPIES: usize = 64 * MIB;
 
 /// How many URIs are noted while a store loads, which may last if another process has the directory.
 const MAX_NOTED: usize = 64 * 1024;
+/// And how many purges, each with all it names.
+const MAX_PURGES: usize = 64;
 
 /// How long what is queued is still written once the process stops.
 const FINISH: Duration = Duration::from_secs(1);
@@ -73,12 +75,18 @@ pub(super) struct Disk<M: Meta> {
     /// Bytes of the files that unfinished fills are written to, or will be. Each counts as no
     /// less than its share of [`Files::size`] by number.
     drafts: AtomicUsize,
-    /// The URIs invalidated while the store was loading. None: every one, as they are too many.
-    pub noted: Mutex<Option<FxHashSet<u64>>>,
+    noted: Mutex<Noted>,
     /// Told when the thread has done its last job, and closed by its end.
     ended: Mutex<Receiver<()>>,
     /// Set when the process stops: what is queued then is not written after this.
     hurry: OnceLock<Instant>,
+}
+
+/// What was invalidated while the store was loading.
+struct Noted {
+    /// None: every one, as they are too many.
+    uris: Option<FxHashSet<u64>>,
+    purges: Vec<Box<Picks>>,
 }
 
 /// What the thread is started with.
@@ -103,7 +111,10 @@ impl<M: Meta> Disk<M> {
             files: files.clone(),
             jobs,
             drafts: AtomicUsize::new(0),
-            noted: Mutex::new(Some(FxHashSet::default())),
+            noted: Mutex::new(Noted {
+                uris: Some(FxHashSet::default()),
+                purges: Vec::new(),
+            }),
             ended: Mutex::new(ended),
             hurry: OnceLock::new(),
         };
@@ -154,6 +165,7 @@ impl<M: Meta> Disk<M> {
         self.noted
             .lock()
             .unwrap()
+            .uris
             .as_ref()
             .map_or(0, |uris| uris.len())
     }
@@ -282,13 +294,30 @@ impl<M: Meta> Store<M> {
         let mut noted = disk.noted.lock().unwrap_or_else(|e| e.into_inner());
         // The store opens with this lock held.
         let loading = self.is(Phase::Loading);
-        if loading && let Some(uris) = &mut *noted {
+        if loading && let Some(uris) = &mut noted.uris {
             uris.insert(uri);
             if uris.len() > MAX_NOTED {
-                *noted = None;
+                noted.uris = None;
             }
         }
         loading
+    }
+
+    /// Notes a purge as [`Store::note`] does an invalidation. Gives it back if the store is not
+    /// loading.
+    pub(super) fn note_purge(&self, picks: Box<Picks>) -> Option<Box<Picks>> {
+        let Some(disk) = self.disk.as_ref().filter(|_| self.is(Phase::Loading)) else {
+            return Some(picks);
+        };
+        let mut noted = disk.noted.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.is(Phase::Loading) {
+            return Some(picks);
+        }
+        match noted.purges.len() < MAX_PURGES {
+            true => noted.purges.push(picks),
+            false => noted.uris = None,
+        }
+        None
     }
 
     /// Has a store on disk leave what it holds to the next process, and waits for it, at most
