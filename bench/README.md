@@ -105,7 +105,8 @@ each with its own `SO_REUSEPORT` listener per address. It answers on two
 addresses (ports 18080 and 18081), the second for the scenarios that balance
 over two origins. `GET /bytes/<n>` returns n bytes, `GET /cache/<id>/<n>`
 returns n bytes with `Cache-Control: public, max-age=3600`, `Date` and a strong
-ETag made of the id and the size, request bodies
+ETag made of the id and the size, `GET /page/<id>/<n>` returns n bytes of HTML with
+the same headers, which compress as a web page does, request bodies
 (Content-Length or chunked) are read and discarded, and `/__stats` reports
 request and byte counters, with the requests each address took, which the
 harness reads around every measured window.
@@ -615,10 +616,10 @@ the `fleet` profile with every server, before calibration:
 | calibration | 27 | 1.76 h | 4.65 h |
 | mix ladders | 252 | 9.06 h | 20.90 h |
 | micro-scenarios, closed loop | 426 | 2.48 h | 2.48 h |
-| cache scenarios, closed loop | 210 | 1.81 h | 1.81 h |
+| cache scenarios, closed loop | 243 | 2.09 h | 2.09 h |
 | idle-tls | 33 | 0.37 h | 0.37 h |
-| re-queued runs (up to 10%) | | 1.56 h | 3.03 h |
-| **total** | 951 | **17.15 h** | **33.35 h** |
+| re-queued runs (up to 10%) | | 1.59 h | 3.06 h |
+| **total** | 984 | **17.45 h** | **33.65 h** |
 
 The mix estimate expects a climb to run seven rungs and three narrowing runs; the
 worst case runs every rung of the ladder and adds the client's full drain to each. On `inet` that drain includes 40 round
@@ -638,7 +639,7 @@ On the bench host:
 
 `report --charts DIR` draws three figures as SVG bars, each in one file per page
 theme: the `lan` micro-scenarios, a panel per scenario (`benchmarks-light.svg`,
-`benchmarks-dark.svg`), six of the cache scenarios (`cache-light.svg`,
+`benchmarks-dark.svg`), seven of the cache scenarios (`cache-light.svg`,
 `cache-dark.svg`), and the highest rate each server sustained in the `lan` and
 `inet` mix cells (`page-load-light.svg`, `page-load-dark.svg`).
 `report --markdown` writes the benchmarks page: the charts, upstreamer against
@@ -737,6 +738,7 @@ and streams of the one that proxies the same response, so `cache-h1` against
 | `cache-h2-tls` | the same over HTTP/2, 32 connections x 8 streams | `h2-tls` |
 | `cache-h3` | the same over HTTP/3, 32 connections x 8 streams | `h3` |
 | `cache-64k` | one 64 KiB response over TLS 1.3, 32 connections | |
+| `cache-gzip` | one 64 KiB page of HTML that the server compresses with gzip, over TLS 1.3, 32 connections | `cache-64k` |
 | `cache-1m` | one 1 MiB response over TLS 1.3, 32 connections | `large-response` |
 | `cache-h1-many` | 10,000 distinct 1 KiB responses, HTTP/1.1 cleartext, 256 connections | `cache-h1` |
 
@@ -765,6 +767,33 @@ A cache that works sends the origin nothing in the window. The limit
 leaves room for a stray request, and is low enough that misses costing
 ten times a hit would move the number by 1%. The status and body-size checks
 of every other scenario apply too.
+
+**The compressed page.** `cache-gzip` asks with `Accept-Encoding: gzip` for a page
+that the origin serves uncompressed (`GET /page/<id>/<n>`), the same bytes in every
+run, about 4.5 times smaller at gzip's level 6. Each server compresses at its default
+level, so the size of a response is the server's own. After the fill the harness reads 16
+responses on one connection. Each must be a 200 with `Content-Encoding: gzip`
+that decompresses to the origin's page, all must have the same size, and none may
+reach the origin; otherwise the run fails. In the window wrk's Lua `response()` holds
+every response to status 200, that exact size and gzip's first two bytes, and a
+single one that differs flags the run `work_mismatch`. The record keeps the
+size and the headers (`answer`), and the report has the bytes per response.
+
+What a hit costs depends on what the cache holds:
+
+| Server | With gzip | A hit |
+|---|---|---|
+| upstreamer, upstreamer-disk | an `encode` step before the proxy step | is stored compressed, beside the origin's body |
+| nginx | `gzip on`, a filter behind the cache | is compressed |
+| haproxy | `compression algo gzip`, always after the cache | is compressed |
+| envoy | the compressor filter in front of the cache filter; behind it the response has a `Vary` header, and Envoy 1.40.2 crashes when it stores one | is compressed |
+| httpd | `mod_deflate`, whose output `mod_cache` saves | is stored compressed |
+| caddy | `encode gzip` inside the plugin's cache | is stored compressed |
+| ferron | `dynamic_compressed` | is stored compressed |
+| varnish | `beresp.do_gzip` | is stored compressed |
+| trafficserver | the compress plugin with `cache true` | is stored compressed |
+
+squid does not compress, so the scenario is n/a for it.
 
 **What is compared.** Every cache is held in memory or in files read through the
 page cache, with room for 1 GiB, or for 65,536 responses where the server counts
@@ -888,7 +917,8 @@ vCPUs from `/proc/stat`. Also the proxy's peak PSS and cgroup memory, load
 average before and after, host-wide foreign and steal cores, the quiet-gate
 wait, the tool versions (`session.json`), the harness git rev and, for
 upstreamer, its source rev and dirty flag. The path profile (`path`) and, on
-an emulated path, the packet and drop counters of the window (`network`).
+an emulated path, the packet and drop counters of the window (`network`). In
+`cache-gzip`, the size and headers of the checked response (`answer`).
 
 Softirq time (loopback and veth packet processing) is charged to no cgroup, so a
 role's saturation is read from its vCPUs' idle fraction, not from its cgroup
@@ -900,7 +930,8 @@ A run is valid only without these:
 
 - `errors`: any failed, timed-out or non-2xx request; on a mix cell, more than one
   in 10,000.
-- `work_mismatch`: bytes per response off the expected body size, the origin's
+- `work_mismatch`: bytes per response off the expected body size (in
+  `cache-gzip`: any response off the size checked before the window), the origin's
   request count off the load generator's by more than the in-flight window,
   upload bytes missing at the origin, or (static) requests reaching the origin.
   For `idle-tls`: fewer than 10,000 connections answered, or one closed
