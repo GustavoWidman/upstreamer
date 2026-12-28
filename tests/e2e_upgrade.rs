@@ -797,66 +797,728 @@ fn a_login_is_answered_by_the_process_that_hashes_it() {
     stop_successor(&proxy, new);
 }
 
-/// Two processes do not hold a cache each: the old one gives its own up while it drains, and
-/// the new one starts with an empty one.
-#[test]
-fn the_old_process_gives_its_cache_up_when_the_new_one_takes_over() {
-    let (reached, release) = (Arc::new(AtomicUsize::new(0)), Gate::default());
-    let answered = Arc::new(AtomicUsize::new(0));
-    let origin = Origin::answering({
-        let (reached, release, answered) = (reached.clone(), release.clone(), answered.clone());
-        move |request| {
-            if request.line().contains("/slow") {
-                reached.fetch_add(1, Ordering::SeqCst);
-                release.wait(PATIENCE);
-            } else {
-                answered.fetch_add(1, Ordering::SeqCst);
-            }
-            b"HTTP/1.1 200 OK\r\nCache-Control: max-age=600\r\nContent-Length: 4\r\n\r\npage"
-                .to_vec()
-        }
-    });
-    let has_cache = |pid: u32| {
-        let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).unwrap();
-        let name = |task: std::io::Result<std::fs::DirEntry>| {
-            std::fs::read_to_string(task.unwrap().path().join("comm")).unwrap_or_default()
-        };
-        tasks.map(name).any(|name| name.trim() == "cache")
-    };
-    let program = Program::install();
-    let routes = json!([{ "proxy": { "to": origin.url(), "cache": true } }]);
-    let top = json!({ "timeouts": { "shutdown": "15s" } });
-    let mut proxy = Proxy::start_program(&program.path, support::site(routes), top);
-    for _ in 0..2 {
-        assert_eq!(proxy.client().get("/page").text(), "page");
-    }
-    assert_eq!(answered.load(Ordering::SeqCst), 1);
-    let addr = proxy.addr;
-    let slow = std::thread::spawn(move || Client::connect(addr).get("/slow").text());
-    support::eventually("the slow request reached the origin", || {
-        reached.load(Ordering::SeqCst) == 1
-    });
-    assert!(has_cache(proxy.pid()));
+/// An origin of pages that stay fresh, which can go down. It holds a POST until `release` opens.
+struct Pages {
+    origin: Origin,
+    down: Arc<AtomicBool>,
+    posted: Arc<AtomicUsize>,
+    release: Gate,
+}
 
+impl Pages {
+    /// More than the sockets between two processes take.
+    const LARGE: usize = 30_000_000;
+
+    fn start() -> Pages {
+        let (down, posted) = (Arc::<AtomicBool>::default(), Arc::<AtomicUsize>::default());
+        let release = Gate::default();
+        let large = support::payload(Self::LARGE);
+        let origin = Origin::answering({
+            let (down, posted, release) = (down.clone(), posted.clone(), release.clone());
+            move |request| {
+                let body: &[u8] = match request.line() {
+                    line if line.starts_with("POST") => {
+                        posted.fetch_add(1, Ordering::SeqCst);
+                        release.wait(PATIENCE);
+                        b"done"
+                    }
+                    _ if down.load(Ordering::SeqCst) => {
+                        return b"HTTP/1.1 503 Down\r\nContent-Length: 0\r\n\r\n".to_vec();
+                    }
+                    line if line.contains("/large") => &large,
+                    _ => b"page",
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nCache-Control: max-age=600\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                );
+                [head.as_bytes(), body].concat()
+            }
+        });
+        Pages {
+            origin,
+            down,
+            posted,
+            release,
+        }
+    }
+
+    fn sites(&self) -> Value {
+        support::site(json!([{ "proxy": { "to": self.origin.url(), "cache": true } }]))
+    }
+
+    fn top(size: &str) -> Value {
+        json!({ "timeouts": { "shutdown": "15s" }, "cache": { "size": size } })
+    }
+
+    fn proxy(&self, program: &Program) -> Proxy {
+        Proxy::start_program(&program.path, self.sites(), Self::top("512MiB"))
+    }
+
+    /// Sends a POST, which stays at the origin.
+    fn post(&self, proxy: &Proxy, path: &str) -> Client {
+        let mut client = proxy.client();
+        let post = format!("POST {path} HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n");
+        client.send(post.as_bytes()).unwrap();
+        support::eventually("the POST reached the origin", || {
+            self.posted.load(Ordering::SeqCst) == 1
+        });
+        client
+    }
+}
+
+fn is_hit(proxy: &Proxy, path: &str) -> bool {
+    proxy.client().get(path).header("age").is_some()
+}
+
+fn upgrade(program: &Program, proxy: &Proxy) -> u32 {
     program.replace();
     proxy.signal(libc::SIGHUP);
-    let new = handed_over(&proxy);
-    support::eventually("the old process has no cache", || !has_cache(proxy.pid()));
-    assert!(has_cache(new));
-    for _ in 0..2 {
-        assert_eq!(proxy.client().get("/page").text(), "page");
-    }
-    assert_eq!(answered.load(Ordering::SeqCst), 2);
+    handed_over(proxy)
+}
 
-    release.open();
-    assert_eq!(
-        slow.join().unwrap(),
-        "page",
-        "what was under way ends whole"
-    );
+/// The names of the threads of process `pid`.
+fn threads(pid: u32) -> Vec<String> {
+    let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).unwrap();
+    let name = |task: std::io::Result<std::fs::DirEntry>| {
+        std::fs::read_to_string(task.unwrap().path().join("comm")).unwrap_or_default()
+    };
+    tasks.map(|task| name(task).trim().to_owned()).collect()
+}
+
+/// The new process serves what the old one had stored while the origin is down, without what the
+/// last requests of the old one change, and a client that is slow to read there gets its response
+/// whole. A process whose cache is smaller takes what fits.
+#[test]
+fn a_cache_in_memory_goes_from_process_to_process() {
+    let (pages, program) = (Pages::start(), Program::install());
+    let mut proxy = pages.proxy(&program);
+    for path in ["/changed", "/kept", "/large"] {
+        support::eventually("it is stored", || is_hit(&proxy, path));
+    }
+    let mut reader = proxy.client();
+    reader
+        .send(b"GET /large HTTP/1.1\r\nHost: test\r\n\r\n")
+        .unwrap();
+    let head = reader.head().unwrap();
+    assert!(support::header(&head, "age").is_some(), "{head}");
+    let mut writer = pages.post(&proxy, "/changed");
+    pages.down.store(true, Ordering::SeqCst);
+
+    let second = upgrade(&program, &proxy);
+    for path in ["/changed", "/kept", "/large"] {
+        support::eventually("it arrives", || is_hit(&proxy, path));
+    }
+    assert!(proxy.client().get("/large").body == support::payload(Pages::LARGE));
+    support::eventually("the old process has no cache", || {
+        !threads(proxy.pid()).contains(&"cache".to_owned())
+    });
+    pages.release.open();
+    assert_eq!(writer.response(false).unwrap().text(), "done");
+    support::eventually("the change is heard", || !is_hit(&proxy, "/changed"));
+    assert!(is_hit(&proxy, "/kept"));
+    assert!(reader.bytes(Pages::LARGE) == support::payload(Pages::LARGE));
+    drop((reader, writer));
     let status = proxy.exit_within(PATIENCE).expect("the old process exits");
     assert!(status.success(), "{status}");
+    support::eventually("its end is heard", || {
+        !threads(second).contains(&"cache-receive".to_owned())
+    });
+    assert!(is_hit(&proxy, "/kept") && is_hit(&proxy, "/large"));
+
+    proxy.rewrite_with(pages.sites(), Pages::top("16MiB"));
+    let third = upgrade(&program, &proxy);
+    support::eventually("the process before is gone", || !runs(second));
+    assert!(is_hit(&proxy, "/kept"));
+    assert!(!is_hit(&proxy, "/large"));
+    stop_successor(&proxy, third);
+}
+
+/// The range of `file` that the request asks for. Its name is what tells it from another.
+fn ranged(request: &support::Request, name: &str, file: &[u8]) -> Vec<u8> {
+    let (first, last) = range(request);
+    let (last, len) = (last.min(file.len() - 1), file.len());
+    let part = &file[first..=last];
+    let head = format!(
+        "HTTP/1.1 206 Partial Content\r\nCache-Control: max-age=600\r\nETag: \"{name}\"\r\n\
+         Content-Range: bytes {first}-{last}/{len}\r\nContent-Length: {}\r\n\r\n",
+        part.len()
+    );
+    [head.as_bytes(), part].concat()
+}
+
+/// The first and the last byte that the request asks for.
+fn range(request: &support::Request) -> (usize, usize) {
+    let range = request.header("range").expect("a range");
+    let (first, last) = range["bytes=".len()..].split_once('-').unwrap();
+    (first.parse().unwrap(), last.parse().unwrap())
+}
+
+/// Asks for `/file` with `lines`: whether it was stored, and its bytes. They end early where a slice
+/// is missing that the origin does not give.
+fn fetch(proxy: &Proxy, lines: &str) -> (bool, Vec<u8>) {
+    let mut client = proxy.client();
+    let get = format!("GET /file HTTP/1.1\r\nHost: test\r\nConnection: close\r\n{lines}\r\n");
+    client.send(get.as_bytes()).unwrap();
+    let head = client.head().unwrap();
+    (support::header(&head, "age").is_some(), client.rest())
+}
+
+/// An origin of a file with slices of 64 KiB, which can go down and can get another file. It holds
+/// what comes after the first two slices until `release` opens.
+struct Sliced {
+    origin: Origin,
+    down: Arc<AtomicBool>,
+    changed: Arc<AtomicBool>,
+    /// Where each range starts that it was asked for.
+    asked: Arc<Mutex<Vec<usize>>>,
+    release: Gate,
+}
+
+impl Sliced {
+    const SLICE: usize = 64 * 1024;
+    const FILE: usize = 5 * Self::SLICE + 1000;
+    /// Asks for the first two slices.
+    const START: &str = "Range: bytes=0-100000\r\n";
+
+    fn start() -> Sliced {
+        let (down, changed) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+        let asked = Arc::<Mutex<Vec<usize>>>::default();
+        let release = Gate::default();
+        let origin = Origin::answering({
+            let (down, changed) = (down.clone(), changed.clone());
+            let (asked, release) = (asked.clone(), release.clone());
+            move |request| {
+                if down.load(Ordering::SeqCst) {
+                    return b"HTTP/1.1 503 Down\r\nContent-Length: 0\r\n\r\n".to_vec();
+                }
+                let (first, _) = range(request);
+                asked.lock().unwrap().push(first);
+                if first >= 2 * Self::SLICE {
+                    release.wait(PATIENCE);
+                }
+                let changed = changed.load(Ordering::SeqCst);
+                let name = if changed { "new" } else { "old" };
+                ranged(request, name, &Self::file(changed))
+            }
+        });
+        Sliced {
+            origin,
+            down,
+            changed,
+            asked,
+            release,
+        }
+    }
+
+    fn file(changed: bool) -> Vec<u8> {
+        let mut file = support::payload(Self::FILE);
+        file[0] = u8::from(changed);
+        file
+    }
+
+    /// What a request for the start gets from the store.
+    fn stored(changed: bool) -> (bool, Vec<u8>) {
+        (true, Self::file(changed)[..=100_000].to_vec())
+    }
+
+    /// A proxy that has stored the first two slices, and no more.
+    fn proxy(&self, program: &Program) -> Proxy {
+        let sites = support::site(json!([
+            { "proxy": { "to": self.origin.url(), "cache": { "slice": "64KiB" } } },
+        ]));
+        let proxy = Proxy::start_program(&program.path, sites, Pages::top("64MiB"));
+        fetch(&proxy, Self::START);
+        self.down.store(true, Ordering::SeqCst);
+        support::eventually("the start is stored", || {
+            fetch(&proxy, Self::START) == Self::stored(false)
+        });
+        assert_eq!(*self.asked.lock().unwrap(), [0, Self::SLICE]);
+        proxy
+    }
+}
+
+/// The slices that the old process has stored go along, and only the others are asked for.
+#[test]
+fn a_file_that_is_handed_over_in_part_is_completed_by_the_new_process() {
+    let (file, program) = (Sliced::start(), Program::install());
+    file.release.open();
+    let proxy = file.proxy(&program);
+    let new = upgrade(&program, &proxy);
+    support::eventually("the start arrives", || {
+        fetch(&proxy, Sliced::START) == Sliced::stored(false)
+    });
+    file.asked.lock().unwrap().clear();
+    file.down.store(false, Ordering::SeqCst);
+    let whole = (true, Sliced::file(false));
+    assert!(fetch(&proxy, "") == whole);
+    let missing = [2, 3, 4, 5].map(|slice| slice * Sliced::SLICE);
+    assert_eq!(*file.asked.lock().unwrap(), missing);
+    file.down.store(true, Ordering::SeqCst);
+    support::eventually("the rest is stored", || fetch(&proxy, "") == whole);
     stop_successor(&proxy, new);
+}
+
+/// A client of the old process is in the middle of a file when the origin has another. By then the
+/// old process has given the file away.
+#[test]
+fn a_file_that_the_old_process_finds_changed_is_not_served_by_the_new_one() {
+    let (file, program) = (Sliced::start(), Program::install());
+    let proxy = file.proxy(&program);
+    file.down.store(false, Ordering::SeqCst);
+    let mut reader = proxy.client();
+    let get = "GET /file HTTP/1.1\r\nHost: test\r\n\r\n";
+    reader.send(get.as_bytes()).unwrap();
+    support::eventually("the third slice is asked for", || {
+        file.asked.lock().unwrap().contains(&(2 * Sliced::SLICE))
+    });
+    file.down.store(true, Ordering::SeqCst);
+    let new = upgrade(&program, &proxy);
+    support::eventually("the start arrives", || {
+        fetch(&proxy, Sliced::START) == Sliced::stored(false)
+    });
+    file.changed.store(true, Ordering::SeqCst);
+    file.down.store(false, Ordering::SeqCst);
+    file.release.open();
+    reader.head().unwrap();
+    assert!(reader.rest().len() < Sliced::FILE, "it is cut");
+    support::eventually("the change is heard", || {
+        fetch(&proxy, Sliced::START) == Sliced::stored(true)
+    });
+    stop_successor(&proxy, new);
+}
+
+/// A file goes along with its slices, a page without the compressed copy that the old process made
+/// of it, and a purge is asked of the process that serves.
+#[test]
+fn slices_and_compressed_pages_go_from_process_to_process() {
+    const FILE: usize = 1_000_000;
+    let down = Arc::new(AtomicBool::new(false));
+    let origin = Origin::answering({
+        let down = down.clone();
+        move |request| {
+            let body = support::payload(FILE);
+            let page: &[u8] = match request.header("range") {
+                _ if down.load(Ordering::SeqCst) => {
+                    return b"HTTP/1.1 503 Down\r\nContent-Length: 0\r\n\r\n".to_vec();
+                }
+                Some(_) if request.line().contains("/file") => return ranged(request, "x", &body),
+                _ => &[b'a'; 5000],
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nCache-Control: max-age=600\r\nContent-Type: text/html\r\n\
+                 Content-Length: {}\r\n\r\n",
+                page.len()
+            );
+            [head.as_bytes(), page].concat()
+        }
+    });
+    let program = Program::install();
+    let proxy = Proxy::start_program(
+        &program.path,
+        support::site(json!([
+            { "encode": ["gzip"] },
+            { "proxy": { "to": origin.url(), "cache": { "slice": "64KiB" } } },
+        ])),
+        json!({ "timeouts": { "shutdown": "15s" }, "cache": { "size": "64MiB" } }),
+    );
+    let whole = || fetch(&proxy, "") == (true, support::payload(FILE));
+    let get = "GET /page HTTP/1.1\r\nHost: test\r\nAccept-Encoding: gzip\r\n\r\n";
+    let page = || {
+        let response = proxy.client().roundtrip(get);
+        let coding = response.header("content-encoding").map(str::to_owned);
+        (response.header("age").is_some(), coding, response.body)
+    };
+    support::eventually("the file is stored", whole);
+    support::eventually("the page is stored", || page().0);
+    let before = page();
+    assert_eq!(before.1.as_deref(), Some("gzip"));
+    down.store(true, Ordering::SeqCst);
+
+    let second = upgrade(&program, &proxy);
+    support::eventually("the file arrives", whole);
+    support::eventually("the page arrives", || page().0);
+    assert!(page() == before);
+    let purge = std::process::Command::new(env!("CARGO_BIN_EXE_upstreamer"))
+        .args(["purge", "test/file", "--reload-socket"])
+        .arg(&proxy.reload_socket)
+        .output()
+        .unwrap();
+    assert!(purge.status.success(), "{purge:?}");
+    assert_eq!(proxy.client().get("/file").status, 503);
+    assert!(page() == before);
+    stop_successor(&proxy, second);
+}
+
+/// What the first of three processes changes is heard by the last, through the second.
+#[test]
+fn a_cache_in_memory_goes_through_two_handovers_at_once() {
+    let (pages, program) = (Pages::start(), Program::install());
+    let mut proxy = pages.proxy(&program);
+    for path in ["/changed", "/kept"] {
+        support::eventually("it is stored", || is_hit(&proxy, path));
+    }
+    let mut writer = pages.post(&proxy, "/changed");
+    pages.down.store(true, Ordering::SeqCst);
+    let mut last = Vec::new();
+    for _ in 0..2 {
+        last.push(upgrade(&program, &proxy));
+        for path in ["/changed", "/kept"] {
+            support::eventually("it arrives", || is_hit(&proxy, path));
+        }
+    }
+    let [second, third] = last[..] else {
+        unreachable!()
+    };
+    assert!(runs(second), "it hears the first one");
+    pages.release.open();
+    assert_eq!(writer.response(false).unwrap().text(), "done");
+    support::eventually("the change is heard", || !is_hit(&proxy, "/changed"));
+    drop(writer);
+    let status = proxy
+        .exit_within(PATIENCE)
+        .expect("the first process exits");
+    assert!(status.success(), "{status}");
+    support::eventually("the second process exits", || !runs(second));
+    support::eventually("their end is heard", || {
+        !threads(third).contains(&"cache-receive".to_owned())
+    });
+    assert!(is_hit(&proxy, "/kept"));
+    stop_successor(&proxy, third);
+}
+
+/// A new process that is killed or stands still while the cache is sent to it does not keep the
+/// old one from ending what it has under way, nor from exiting.
+#[test]
+fn a_new_process_that_takes_no_cache_does_not_keep_the_old_one() {
+    for signal in [libc::SIGKILL, libc::SIGSTOP] {
+        let (pages, program) = (Pages::start(), Program::install());
+        let mut proxy = pages.proxy(&program);
+        for i in 0..12 {
+            let path = format!("/large/{i}");
+            support::eventually("it is stored", || is_hit(&proxy, &path));
+        }
+        let mut writer = pages.post(&proxy, "/changed");
+        let new = upgrade(&program, &proxy);
+        // SAFETY: a plain syscall on a process of this test.
+        assert_eq!(unsafe { libc::kill(new as i32, signal) }, 0);
+        pages.release.open();
+        assert_eq!(writer.response(false).unwrap().text(), "done");
+        drop(writer);
+        let status = proxy.exit_within(PATIENCE);
+        assert!(status.expect("the old process exits").success());
+        if signal == libc::SIGSTOP {
+            // SAFETY: as above.
+            assert_eq!(unsafe { libc::kill(new as i32, libc::SIGCONT) }, 0);
+            // It could not be told that the old one has nothing more to say.
+            support::eventually("its cache is open", || is_hit(&proxy, "/page"));
+            stop_successor(&proxy, new);
+        }
+    }
+}
+
+/// What the old process changed and did not get to tell is unknown, so nothing it sent is served.
+#[test]
+fn a_cache_in_memory_of_a_process_that_was_killed_is_not_used() {
+    let (pages, program) = (Pages::start(), Program::install());
+    let mut proxy = pages.proxy(&program);
+    support::eventually("it is stored", || is_hit(&proxy, "/page"));
+    let writer = pages.post(&proxy, "/page");
+    pages.down.store(true, Ordering::SeqCst);
+    let new = upgrade(&program, &proxy);
+    support::eventually("it arrives", || is_hit(&proxy, "/page"));
+    // SAFETY: a plain syscall on a process of this test.
+    assert_eq!(unsafe { libc::kill(proxy.pid() as i32, libc::SIGKILL) }, 0);
+    assert!(proxy.exit_within(PATIENCE).is_some());
+    support::eventually("nothing of it is left", || !is_hit(&proxy, "/page"));
+    pages.release.open();
+    drop(writer);
+    stop_successor(&proxy, new);
+}
+
+/// The new process has stored a page again when the old one answers a POST that changes it, and has
+/// another cache by then than the one it began with: `top` is its config, from the start or after a
+/// reload.
+fn a_change_is_heard_with(top: Value, reload: bool) {
+    let (pages, program) = (Pages::start(), Program::install());
+    let proxy = pages.proxy(&program);
+    support::eventually("it is stored", || is_hit(&proxy, "/changed"));
+    let mut writer = pages.post(&proxy, "/changed");
+    if !reload {
+        proxy.rewrite_with(pages.sites(), top.clone());
+    }
+    let new = upgrade(&program, &proxy);
+    if reload {
+        proxy.rewrite_with(pages.sites(), top);
+        let asked = ask(&proxy);
+        assert_eq!(asked.code, Some(0), "{}", asked.stderr);
+    }
+    for path in ["/changed", "/kept"] {
+        support::eventually("it is stored", || is_hit(&proxy, path));
+    }
+    pages.down.store(true, Ordering::SeqCst);
+    pages.release.open();
+    assert_eq!(writer.response(false).unwrap().text(), "done");
+    support::eventually("the change is heard", || !is_hit(&proxy, "/changed"));
+    assert!(is_hit(&proxy, "/kept"));
+    stop_successor(&proxy, new);
+}
+
+#[test]
+fn a_change_in_the_old_process_is_heard_after_a_reload_to_another_size() {
+    a_change_is_heard_with(Pages::top("64MiB"), true);
+}
+
+#[test]
+fn a_change_in_the_old_process_is_heard_with_a_cache_that_moved_to_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = json!({ "path": dir.path().join("c") });
+    let top = json!({ "timeouts": { "shutdown": "15s" }, "cache": cache });
+    a_change_is_heard_with(top, false);
+}
+
+/// The old process has to exit before the origin has answered. Only that page is asked for anew.
+#[test]
+fn a_change_that_is_cut_at_the_shutdown_deadline_is_heard() {
+    let dir = tempfile::tempdir().unwrap();
+    for cache in [
+        json!({ "size": "64MiB" }),
+        json!({ "path": dir.path().join("c") }),
+    ] {
+        let (pages, program) = (Pages::start(), Program::install());
+        let top = json!({ "timeouts": { "shutdown": "1s" }, "cache": cache });
+        let mut proxy = Proxy::start_program(&program.path, pages.sites(), top);
+        for path in ["/changed", "/kept"] {
+            support::eventually("it is stored", || is_hit(&proxy, path));
+        }
+        let _writer = pages.post(&proxy, "/changed");
+        pages.down.store(true, Ordering::SeqCst);
+        let new = upgrade(&program, &proxy);
+        for path in ["/changed", "/kept"] {
+            support::eventually("it arrives", || is_hit(&proxy, path));
+        }
+        assert!(proxy.exit_within(PATIENCE).unwrap().success());
+        support::eventually("the change is heard", || !is_hit(&proxy, "/changed"));
+        assert!(is_hit(&proxy, "/kept"));
+        pages.release.open();
+        stop_successor(&proxy, new);
+    }
+}
+
+/// The process that runs the program file `path` beside `other`.
+fn beside(path: &std::path::Path, other: u32) -> Option<u32> {
+    let all = std::fs::read_dir("/proc").unwrap();
+    let mut pids = all.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok());
+    pids.find(|&pid| {
+        pid != other && std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe == path)
+    })
+}
+
+/// Each page is changed by a POST that the origin answers the old process once the new one has asked
+/// for the page. The thread of the old process that hands over shares its CPU with another program.
+#[test]
+fn a_change_is_heard_from_the_first_response_of_the_new_process_on() {
+    let count = 200;
+    let changed: Arc<Vec<Gate>> = Arc::new((0..count).map(|_| Gate::default()).collect());
+    let posted = Arc::new(AtomicUsize::new(0));
+    let origin = Origin::answering({
+        let (changed, posted) = (changed.clone(), posted.clone());
+        move |request| {
+            let path = request.line().split(' ').nth(1).unwrap();
+            let gate = &changed[path[1..].parse::<usize>().unwrap()];
+            let body = if request.line().starts_with("POST") {
+                posted.fetch_add(1, Ordering::SeqCst);
+                gate.wait(PATIENCE);
+                "done"
+            } else if gate.wait(Duration::ZERO) {
+                "new"
+            } else {
+                gate.open();
+                "old"
+            };
+            let len = body.len();
+            format!(
+                "HTTP/1.1 200 OK\r\nCache-Control: max-age=600\r\nContent-Length: {len}\r\n\r\n{body}"
+            )
+            .into_bytes()
+        }
+    });
+    let program = Program::install();
+    let sites = support::site(json!([{ "proxy": { "to": origin.url(), "cache": true } }]));
+    let proxy = Proxy::start_program(&program.path, sites, Pages::top("64MiB"));
+    let mut writers: Vec<Client> = (0..count)
+        .map(|i| {
+            let mut client = proxy.client();
+            let post = format!("POST /{i} HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n");
+            client.send(post.as_bytes()).unwrap();
+            client
+        })
+        .collect();
+    support::eventually("the POSTs reached the origin", || {
+        posted.load(Ordering::SeqCst) == count
+    });
+
+    let over = Arc::new(AtomicBool::new(false));
+    program.replace();
+    proxy.signal(libc::SIGHUP);
+    assert!(proxy.notification().starts_with("RELOADING=1"));
+    support::eventually("the new process runs", || {
+        beside(&program.path, proxy.pid()).is_some()
+    });
+    // SAFETY: the set and the priority are plain data, and the calls take them and the ids of
+    // threads.
+    let busy = unsafe {
+        let mut cpu: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_SET(0, &mut cpu);
+        let len = size_of::<libc::cpu_set_t>();
+        assert_eq!(libc::sched_setaffinity(proxy.pid() as i32, len, &cpu), 0);
+        let idle: libc::sched_param = std::mem::zeroed();
+        // Epitaph's C library has the function and refuses it.
+        let (call, policy) = (libc::SYS_sched_setscheduler, libc::SCHED_IDLE);
+        assert_eq!(libc::syscall(call, proxy.pid(), policy, &idle), 0);
+        let over = over.clone();
+        std::thread::spawn(move || {
+            assert_eq!(libc::sched_setaffinity(0, len, &cpu), 0);
+            while !over.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+        })
+    };
+    let moved = proxy.notification();
+    assert!(moved.starts_with("MAINPID="), "{moved}");
+    let new: u32 = moved["MAINPID=".len()..]
+        .lines()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    // Every core of the old process has stopped accepting.
+    let addr = proxy.addr;
+    let readers: Vec<_> = (0..8)
+        .map(|n| {
+            std::thread::spawn(move || {
+                for i in (n..count).step_by(8) {
+                    Client::connect(addr).get(&format!("/{i}"));
+                }
+            })
+        })
+        .collect();
+    readers
+        .into_iter()
+        .for_each(|reader| reader.join().unwrap());
+    for writer in &mut writers {
+        assert_eq!(writer.response(false).unwrap().text(), "done");
+    }
+    over.store(true, Ordering::Relaxed);
+    busy.join().unwrap();
+    // A page whose change was not heard stays as it is for ten minutes.
+    support::eventually("every change is heard", || {
+        (0..count).all(|i| proxy.client().get(&format!("/{i}")).text() != "old")
+    });
+    stop_successor(&proxy, new);
+}
+
+/// `UPSTREAMER_OLD` is the program of a version that hands over no cache in memory.
+#[test]
+#[ignore]
+fn a_version_without_this_hands_over_and_takes_over() {
+    let old = PathBuf::from(std::env::var_os("UPSTREAMER_OLD").expect("a program"));
+    let this = PathBuf::from(env!("CARGO_BIN_EXE_upstreamer"));
+    for (first, then) in [(&old, &this), (&this, &old)] {
+        let (pages, program) = (Pages::start(), Program::install());
+        let put = |from: &PathBuf| {
+            let next = program.path.with_extension("next");
+            std::fs::copy(from, &next).unwrap();
+            settle(&next);
+            std::fs::rename(next, &program.path).unwrap();
+        };
+        put(first);
+        let mut proxy = pages.proxy(&program);
+        support::eventually("it is stored", || is_hit(&proxy, "/page"));
+        put(then);
+        proxy.signal(libc::SIGHUP);
+        let new = handed_over(&proxy);
+        assert!(!is_hit(&proxy, "/page"), "the cache starts empty");
+        support::eventually("it is stored", || is_hit(&proxy, "/page"));
+        let start = Instant::now();
+        let status = proxy.exit_within(PATIENCE).expect("the old process exits");
+        assert!(status.success() && start.elapsed() < Duration::from_secs(10));
+        assert!(is_hit(&proxy, "/page"));
+        stop_successor(&proxy, new);
+    }
+}
+
+/// The memory of its own that process `pid` holds, in bytes. None once it is gone.
+fn held_by(pid: u32) -> Option<usize> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = status.lines().find(|line| line.starts_with("RssAnon:"))?;
+    let kib: usize = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kib * 1024)
+}
+
+/// The two together never hold much more than one cache.
+#[test]
+fn the_old_process_gives_back_what_it_sends() {
+    let (pages, program) = (Pages::start(), Program::install());
+    let mut proxy = pages.proxy(&program);
+    for i in 0..12 {
+        let path = format!("/large/{i}");
+        support::eventually("it is stored", || is_hit(&proxy, &path));
+    }
+    let mut client = proxy.client();
+    for i in 0..20_000 {
+        assert_eq!(client.get(&format!("/{i}")).status, 200);
+    }
+    drop(client);
+    let mut writer = pages.post(&proxy, "/changed");
+    let before = held_by(proxy.pid()).unwrap();
+    program.replace();
+    proxy.signal(libc::SIGHUP);
+    assert!(proxy.notification().starts_with("RELOADING=1"));
+    let moved = proxy.notification();
+    let new: u32 = moved["MAINPID=".len()..]
+        .lines()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (start, mut most) = (Instant::now(), 0);
+    while start.elapsed() < Duration::from_secs(4) {
+        let [old, new] = [proxy.pid(), new].map(|pid| held_by(pid).unwrap_or(0));
+        most = most.max(old + new);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let after = [proxy.pid(), new].map(|pid| held_by(pid).unwrap() >> 20);
+    assert!(is_hit(&proxy, "/large/0") && is_hit(&proxy, "/19999"));
+    pages.release.open();
+    assert_eq!(writer.response(false).unwrap().text(), "done");
+    drop(writer);
+    assert!(proxy.exit_within(PATIENCE).unwrap().success());
+    stop_successor(&proxy, new);
+    assert!(
+        most < before / 2 * 3 && after[0] < 60,
+        "{before} before, {most} at most, {after:?} MiB after"
+    );
+}
+
+/// Both processes of the unit get the signal while the cache is on its way.
+#[test]
+fn a_stop_while_the_cache_is_sent_ends_both_processes() {
+    let (pages, program) = (Pages::start(), Program::install());
+    let mut proxy = pages.proxy(&program);
+    for i in 0..12 {
+        let path = format!("/large/{i}");
+        support::eventually("it is stored", || is_hit(&proxy, &path));
+    }
+    let new = upgrade(&program, &proxy);
+    let start = Instant::now();
+    stop_successor(&proxy, new);
+    assert!(proxy.exit_within(PATIENCE).unwrap().success());
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 /// The new process serves what the old one had stored, without what is purged or what the last

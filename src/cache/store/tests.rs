@@ -8,6 +8,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 mod disk;
+mod handover;
 mod pressure;
 
 impl Meta for u32 {
@@ -18,6 +19,12 @@ impl Meta for u32 {
     fn read(bytes: &[u8]) -> Option<u32> {
         bytes.try_into().map(u32::from_le_bytes).ok()
     }
+    fn variant(head: &[u8]) -> Option<&[u8]> {
+        head.get(..1)
+    }
+    fn travels(key: &[u8]) -> bool {
+        !key.starts_with(b"here")
+    }
 }
 
 /// Four grains: a body over [`SMALL_BODY`] is just over a quarter of it.
@@ -26,7 +33,7 @@ const SEGMENT: usize = 256 * 1024;
 const WIDE: usize = MIB;
 
 fn store_of(segments: usize, segment: usize) -> Arc<Store<u32>> {
-    let store = Store::with_segment(segments * segment, segment, None).unwrap();
+    let store = Store::with_segment(segments * segment, segment, None, None).unwrap();
     settle(&store);
     store
 }
@@ -649,7 +656,7 @@ fn a_purge_removes_what_it_picks_and_the_fills_in_flight(store: Kept) {
     let spared = lead_as(&store, 1000, b"spared", every);
     spared.asked(b"that".to_vec());
 
-    let purged = store.purge(Box::new(|key, url, about| {
+    let purged = store.purge(Arc::new(|key, url, about| {
         assert_eq!(url, 0);
         key == b"key" || matches!(about, About::Asked(b"this"))
     }));
@@ -667,11 +674,11 @@ fn a_purge_removes_what_it_picks_and_the_fills_in_flight(store: Kept) {
     assert!(finish(after, b"head", b"after"), "a later fill is not hit");
     assert_eq!(get(&local, 1000).unwrap().bytes(), "after");
 
-    let heads = store.purge(Box::new(|_, _, about| {
+    let heads = store.purge(Arc::new(|_, _, about| {
         matches!(about, About::Head([2, ..]))
     }));
     assert_eq!(heads, Some(0));
-    assert_eq!(store.purge(Box::new(|_, _, _| true)), Some(102));
+    assert_eq!(store.purge(Arc::new(|_, _, _| true)), Some(102));
     assert_eq!(store.stats().objects, 0);
 }
 
@@ -948,7 +955,7 @@ fn without_ready_memory_a_response_is_not_stored_and_is_counted() {
 #[test]
 fn a_budget_is_kept_when_it_is_no_multiple_of_the_segment() {
     let budget = 9 * SEGMENT + SEGMENT / 2 + 12_345;
-    let store = Store::with_segment(budget, SEGMENT, None).unwrap();
+    let store = Store::with_segment(budget, SEGMENT, None, None).unwrap();
     let local = Local::new(store.clone());
     for uri in 0..300 {
         put(&store, uri, &[uri as u8; 30_000]);
@@ -963,7 +970,7 @@ fn a_budget_is_kept_when_it_is_no_multiple_of_the_segment() {
 #[test]
 fn a_new_store_has_its_first_segment_ready() {
     for _ in 0..20 {
-        let store = Store::<u32>::new(Store::<u32>::MIN_BUDGET).unwrap();
+        let store = Store::<u32>::new(Store::<u32>::MIN_BUDGET, None).unwrap();
         assert!(store.segments.pool.free() >= MIB);
     }
 }
@@ -971,8 +978,8 @@ fn a_new_store_has_its_first_segment_ready() {
 #[test]
 fn a_budget_under_the_minimum_is_refused() {
     let least = Store::<u32>::MIN_BUDGET;
-    assert!(Store::<u32>::new(least - 1).is_err());
-    let store = Store::<u32>::new(least).unwrap();
+    assert!(Store::<u32>::new(least - 1, None).is_err());
+    let store = Store::<u32>::new(least, None).unwrap();
     settle(&store);
     let body = vec![1; store.largest() - b"keyhead".len()];
     let mut guard = lead(&store, 1);

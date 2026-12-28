@@ -57,11 +57,16 @@ impl Teller {
             true => self.file.write_all(&entry),
             false => Ok(()),
         };
-        if written.is_err() || self.len > MOST {
-            self.len = 0;
-            self.file.set_len(0)?;
+        match written.is_err() || self.len > MOST {
+            true => self.tell_all(),
+            false => Ok(()),
         }
-        Ok(())
+    }
+
+    /// Stands for every URL from here on.
+    pub fn tell_all(&mut self) -> io::Result<()> {
+        self.len = 0;
+        self.file.set_len(0)
     }
 
     /// Says that this was all.

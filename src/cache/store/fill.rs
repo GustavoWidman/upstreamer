@@ -120,6 +120,10 @@ pub(crate) struct FillGuard<M: Meta> {
     pub(super) stream: Option<Arc<Stream<M>>>,
     /// Memory asked of the pool ahead of publishing.
     asked: usize,
+    /// Whether responses of the process before this one still arrived when the origin was asked.
+    arriving: bool,
+    /// The origin has given a response.
+    answered: bool,
     /// What followers are told at the end.
     ended: Ended,
 }
@@ -179,6 +183,8 @@ impl<M: Meta> Store<M> {
             return Role::Again;
         }
         let joined = index.join(uri, &key, url, shares.as_ref(), room);
+        // With the lock: what is stored later without a fill has arrived.
+        let arriving = self.is_arriving();
         drop(index);
         match joined {
             Joined::Follow(state) => Role::Follow(Follow { state }),
@@ -199,6 +205,8 @@ impl<M: Meta> Store<M> {
                     charged: 0,
                     stream: None,
                     asked: 0,
+                    arriving,
+                    answered: false,
                     ended: Ended::Again,
                 })
             }
@@ -236,6 +244,8 @@ impl<M: Meta> FillGuard<M> {
     /// The response's head, and the length of its body where it is known. False: there is no
     /// room for a copy, or there never is for one so large, so drop the guard.
     pub fn head(&mut self, bytes: &[u8], meta: M, length: Option<usize>) -> bool {
+        self.answered = true;
+        self.outdate_arrived();
         let record = self.key.len() + bytes.len();
         let known = record.saturating_add(length.unwrap_or(0));
         if known > self.store.largest() || record > self.store.segments.pool.largest() {
@@ -366,6 +376,7 @@ impl<M: Meta> FillGuard<M> {
         let mut index = shard.lock();
         if slot.record.segment.is_retired()
             || slot.body.segment.is_retired()
+            || !self.store.stores()
             || !index.settle(self.uri, &self.key, self.version, matches)
         {
             return false;
@@ -405,7 +416,9 @@ impl<M: Meta> FillGuard<M> {
         };
         let shard = self.store.shard(self.uri);
         let mut index = shard.lock();
-        if record.segment.is_retired() || !index.settle(self.uri, &self.key, self.version, &matches)
+        if record.segment.is_retired()
+            || !self.store.stores()
+            || !index.settle(self.uri, &self.key, self.version, &matches)
         {
             return false;
         }
@@ -435,6 +448,23 @@ impl<M: Meta> FillGuard<M> {
         self.ended = Ended::Alone;
         let mut index = self.store.shard(self.uri).lock();
         index.mark(self.uri, &self.key);
+    }
+
+    /// The origin's answer cannot be stored, and nothing of the URL is here that it puts out of
+    /// date. What the process before this one or the one after it has of the URL is.
+    pub fn outdate(&self) {
+        self.outdate_arrived();
+        self.store.tell(&self.key[self.url..]);
+    }
+
+    /// What the process before this one sends of the URL is older than the origin's answer, whether
+    /// it has arrived meanwhile or not.
+    fn outdate_arrived(&self) {
+        if self.arriving {
+            // First: see `handover`.
+            self.store.outdates(self.uri);
+            self.store.remove_arrived(self.uri);
+        }
     }
 
     /// The response cannot be stored for this request, and may be for another.
@@ -499,6 +529,11 @@ impl<M: Meta> Drop for FillGuard<M> {
         self.store.copies.fetch_sub(self.charged, Relaxed);
         if let Some(stream) = &self.stream {
             stream.give_up();
+        }
+        if self.answered && self.store.disk.is_none() {
+            // Also if it is stored: that may be too late for the process that takes over, which may
+            // have asked the origin before.
+            self.store.tell(&self.key[self.url..]);
         }
         if self.asked > 0 {
             self.store.segments.pool.ask(self.asked, 0);

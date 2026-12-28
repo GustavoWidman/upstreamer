@@ -4,6 +4,7 @@ use super::fill::State;
 use super::segment::{Extent, Segment};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -13,6 +14,8 @@ use tokio::time::Instant;
 /// The most variants kept of a URI, and the most fills of a key at a time. The variant least
 /// recently used makes way.
 pub(super) const MAX_VARIANTS: usize = 16;
+/// The versions of objects that another process stored: earlier than any fill of this one.
+pub(super) const ARRIVED: Range<u64> = 1..1 << 40;
 /// A fill older than this takes no new followers.
 const JOINABLE: Duration = Duration::from_secs(5);
 /// How long a mark lasts.
@@ -137,7 +140,7 @@ impl<M> Shard<M> {
                     key: 0,
                     until: None,
                 }; MARKS],
-                versions: 0,
+                versions: ARRIVED.end,
             }),
         }
     }

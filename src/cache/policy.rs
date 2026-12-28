@@ -537,6 +537,14 @@ impl Meta for Freshness {
             authorized: flags & 4 != 0,
         })
     }
+
+    fn variant(head: &[u8]) -> Option<&[u8]> {
+        super::record::variant(head)
+    }
+
+    fn travels(key: &[u8]) -> bool {
+        !super::compressed::is_key(key)
+    }
 }
 
 impl Freshness {

@@ -146,15 +146,14 @@ pub(crate) async fn fetch(
                 *resp = pipeline::bare(ex, status);
                 return Ok(());
             }
-            let asked = origin.ask(ex, body, interim, resp).await;
-            let answered = asked.is_ok().then_some(resp.head.status);
-            if invalidates(ex, answered) {
+            let change = (!is_safe(ex)).then(|| {
                 let url = url(&plan.proxy, ex);
-                // A reload may have made another store since the request began.
-                let current = core.snapshot();
-                for cache in [&snap.cache, &current.cache].into_iter().flatten() {
-                    cache.shared.store.changed(ex.arena.get(url));
-                }
+                let url = Some(ex.arena.get(url).into());
+                Change { core, snap, url }
+            });
+            let asked = origin.ask(ex, body, interim, resp).await;
+            if let Some(change) = change {
+                change.settle(ex, &asked, resp);
             }
             asked?;
             if resp.upgrade.is_some() {
@@ -176,16 +175,46 @@ pub(crate) async fn fetch(
     }
 }
 
-/// Whether what is stored for the request's URL may have changed by it: its method is not known
-/// to be safe, and it was answered with a success or a redirect, or an origin that got it, in
-/// this attempt or one before, never said.
-fn invalidates(ex: &Exchange, answered: Option<Status>) -> bool {
-    let safe = matches!(
+fn is_safe(ex: &Exchange) -> bool {
+    matches!(
         ex.req.method,
         Method::Get | Method::Head | Method::Options | Method::Trace
-    );
-    let done = answered.is_some_and(|status| matches!(status.code(), 200..=399));
-    !safe && (done || ex.unanswered)
+    )
+}
+
+/// A request whose method is not known to be safe, while the origin has it. Dropped before the
+/// answer is known, as when its client leaves or the process has to exit, it may have changed what
+/// is stored for its URL.
+struct Change<'a> {
+    core: &'a Core,
+    snap: &'a CoreSnapshot,
+    /// `None` once it is known that nothing has changed.
+    url: Option<Box<[u8]>>,
+}
+
+impl Change<'_> {
+    /// It has changed something if it was answered with a success or a redirect, or if an origin
+    /// that got it, in this attempt or one before, never said or was not waited for.
+    fn settle(mut self, ex: &Exchange, asked: &Result<(), ProxyError>, resp: &Response) {
+        let may_have = match asked {
+            Ok(()) => matches!(resp.head.status.code(), 200..=399),
+            Err(e) => matches!(e, ProxyError::ClientGone),
+        };
+        if !may_have && !ex.unanswered {
+            self.url = None;
+        }
+    }
+}
+
+impl Drop for Change<'_> {
+    fn drop(&mut self) {
+        let Some(url) = &self.url else { return };
+        // A reload may have made another store since the request began.
+        let current = self.core.snapshot();
+        for cache in [&self.snap.cache, &current.cache].into_iter().flatten() {
+            cache.shared.store.changed(url);
+        }
+    }
 }
 
 // ---- Keys ----
@@ -665,9 +694,7 @@ impl<'a> Step<'a> {
                 kept = Some(file);
             }
             Err(for_everyone) => {
-                if let Some(stale) = stale {
-                    self.cache.shared.store.remove(stale);
-                }
+                self.outdate(&guard, stale);
                 match for_everyone {
                     true => guard.refuse(),
                     false => guard.decline(),
@@ -803,8 +830,8 @@ impl<'a> Step<'a> {
             }
             Err(for_everyone) => {
                 // What is stored is out of date. An error says nothing about it.
-                if let Some(stale) = stale.filter(|_| resp.head.status.code() < 500) {
-                    self.cache.shared.store.remove(stale);
+                if resp.head.status.code() < 500 {
+                    self.outdate(&guard, stale);
                 }
                 match for_everyone {
                     true => guard.refuse(),
@@ -842,6 +869,15 @@ impl<'a> Step<'a> {
         }
         let status = asking.status(None, meta.map(|meta| meta.ttl(now)), meta.is_some());
         self.label(ex, &mut resp.head, CacheResult::Miss, status);
+    }
+
+    /// The origin gave another response than the `stale` one that is stored, if one is, and it is
+    /// not stored in its place.
+    fn outdate(&self, guard: &FillGuard<Freshness>, stale: Option<&Object>) {
+        match stale {
+            Some(stale) => self.cache.shared.store.remove(stale),
+            None => guard.outdate(),
+        }
     }
 
     /// Whether a response with a body of `len` bytes may be stored: how long it is good for and
@@ -1162,11 +1198,17 @@ impl Asker {
                 file, freshness, ..
             }) = kept
             {
+                let same = |o: &Rc<Object>| local.read(o) && File::of(o) == Some(*file);
                 match local.lookup(uri, key, answers(&self.ex, self.query.asked)) {
-                    Some(o) if local.read(&o) && File::of(&o) == Some(*file) => store.remove(&o),
-                    // Another took its place.
-                    Some(_) => continue,
-                    None => {}
+                    Some(object) if same(&object) => store.remove(&object),
+                    other => {
+                        // It may be with the process that has taken over.
+                        store.tell(url);
+                        // Another took its place here.
+                        if other.is_some() {
+                            continue;
+                        }
+                    }
                 }
                 if self.core.clock.unix.get() - freshness.received >= SOON {
                     continue;
