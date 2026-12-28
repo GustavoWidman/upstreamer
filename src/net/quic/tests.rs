@@ -478,33 +478,101 @@ fn a_connection_attempt_waits_for_the_connections_before_it() {
     });
 }
 
+/// A congestion controller that lets everything go.
+#[derive(Clone)]
+struct NoControl;
+impl Controller for NoControl {
+    fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: u64) {}
+    fn on_mtu_update(&mut self, _: u16) {}
+    fn window(&self) -> u64 {
+        1 << 30
+    }
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+    fn initial_window(&self) -> u64 {
+        1 << 30
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+impl ControllerFactory for NoControl {
+    fn build(self: Arc<Self>, _: Instant, _: u16) -> Box<dyn Controller> {
+        Box::new(NoControl)
+    }
+}
+
+/// Connections with a long body to send take turns of [`SENDS_IN_A_ROW`] sends, where the system
+/// takes sends that long, and one with little to send has one.
+#[test]
+fn a_long_body_goes_out_a_few_sends_in_a_row() {
+    on_core(async {
+        let (fd, addr) = socket();
+        let mut transport = transport(IDLE);
+        transport.congestion_controller_factory(Arc::new(NoControl));
+        let config = server_config(transport);
+        let (endpoint, mut driver) = Endpoint::with_driver(fd, config, None).unwrap();
+        let shared = endpoint.0.clone();
+        let client = client();
+        let connect = async || {
+            let connecting = client.connect(addr, "a.test").unwrap();
+            let accepted = async { endpoint.accept().await.unwrap().accept().await.unwrap() };
+            let (conn, client) = tokio::join!(accepted, connecting);
+            (conn, client.unwrap())
+        };
+        let pairs = {
+            let mut connected =
+                std::pin::pin!(async { [connect().await, connect().await, connect().await] });
+            loop {
+                tokio::select! {
+                    biased;
+                    pairs = &mut connected => break pairs,
+                    () = shared.called() => driver.serve_next(),
+                    readable = shared.socket.fd.readable() => driver.read(&mut readable.unwrap()),
+                }
+            }
+        };
+        while !shared.calls.queue.borrow().is_empty() {
+            driver.serve_next();
+        }
+        let mut streams = Vec::new();
+        for ((conn, _), len) in pairs.iter().zip([400_000, 100, 400_000]) {
+            let mut stream = conn.open_uni().await.unwrap();
+            stream.write_until(vec![b'x'; len].into(), 0).await.unwrap();
+            streams.push(stream);
+        }
+        let datagrams = send_datagrams(1200, shared.socket.udp.max_gso_segments());
+        let row = if datagrams * 1200 < TURN_LIMIT {
+            1
+        } else {
+            SENDS_IN_A_ROW
+        };
+        let mut served = Vec::new();
+        for _ in 0..2 * row + 1 {
+            let Some(&Turn::Connection(next)) = shared.calls.queue.borrow().front() else {
+                panic!("a connection is next");
+            };
+            served.push(
+                pairs
+                    .iter()
+                    .position(|(conn, _)| conn.handle() == next)
+                    .unwrap(),
+            );
+            driver.serve_next();
+        }
+        let long = |i| std::iter::repeat_n(i, row);
+        assert_eq!(
+            served,
+            long(0).chain([1]).chain(long(2)).collect::<Vec<_>>()
+        );
+    });
+}
+
 /// A client that sends without end, and pays no heed to congestion, does not keep the driver
 /// from sending for another on a core with much else to run.
 #[test]
 fn a_client_that_never_pauses_leaves_the_others_their_turns() {
-    #[derive(Clone)]
-    struct NoControl;
-    impl Controller for NoControl {
-        fn on_congestion_event(&mut self, _: Instant, _: Instant, _: bool, _: u64) {}
-        fn on_mtu_update(&mut self, _: u16) {}
-        fn window(&self) -> u64 {
-            1 << 30
-        }
-        fn clone_box(&self) -> Box<dyn Controller> {
-            Box::new(self.clone())
-        }
-        fn initial_window(&self) -> u64 {
-            1 << 30
-        }
-        fn into_any(self: Box<Self>) -> Box<dyn std::any::Any> {
-            self
-        }
-    }
-    impl ControllerFactory for NoControl {
-        fn build(self: Arc<Self>, _: Instant, _: u16) -> Box<dyn Controller> {
-            Box::new(NoControl)
-        }
-    }
     /// Sends back what comes on the client's streams.
     async fn echo(endpoint: Endpoint) {
         while let Some(incoming) = endpoint.accept().await {
