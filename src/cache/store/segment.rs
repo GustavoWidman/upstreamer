@@ -11,7 +11,7 @@ use bytes::{Bytes, BytesMut};
 use std::collections::VecDeque;
 use std::io;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -190,6 +190,9 @@ impl Pool {
 /// Bytes with objects in them. Slots, bodies and unfinished drafts hold it through an `Arc`; when
 /// the last lets go, a range goes back to the pool and a file is closed.
 pub(super) struct Segment {
+    /// No other segment of the store has or had it, in this process or in the one that a store on
+    /// disk was left by.
+    pub id: u64,
     place: Place,
     len: usize,
     /// The URI hash of the only object, in a segment made for one.
@@ -211,7 +214,13 @@ enum Place {
 
 impl Segment {
     fn new(place: Place, len: usize, sole: Option<u64>) -> Arc<Segment> {
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        let id = match &place {
+            Place::Memory(..) => MADE.fetch_add(1, Relaxed),
+            Place::File(file) => file.id,
+        };
         Arc::new(Segment {
+            id,
             place,
             len,
             sole: sole.map_or_else(OnceLock::new, OnceLock::from),

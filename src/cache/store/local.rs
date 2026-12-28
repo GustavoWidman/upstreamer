@@ -67,6 +67,18 @@ impl<M> Object<M> {
         self.slot.body.len()
     }
 
+    /// Names the bytes of the body: no other body of the store has this name or gets it later,
+    /// and the body keeps it while it stays where it is, also under a new head and in the next
+    /// process that has the directory of a store on disk.
+    pub fn body_name(&self) -> [u8; 16] {
+        let body = &self.slot.body;
+        let place = [body.start() as u32, body.len() as u32].map(u32::to_le_bytes);
+        let mut name = [0; 16];
+        name[..8].copy_from_slice(&body.segment.id.to_le_bytes());
+        name[8..].copy_from_slice(place.as_flattened());
+        name
+    }
+
     /// The body. One over [`SMALL_BODY`] keeps its segment from being evicted until the last
     /// clone or slice of what this returns drops; that costs an allocation and a counter that
     /// other cores share, so a response calls this once, and not at all if it sends no body.

@@ -638,6 +638,7 @@ async fn attempt(
                 idle: plan.tunnel_idle,
             }),
             local: false,
+            original: None,
         };
         return Ok(());
     }
@@ -658,6 +659,7 @@ async fn attempt(
         body,
         upgrade: None,
         local: false,
+        original: None,
     };
     Ok(())
 }

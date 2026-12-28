@@ -30,6 +30,9 @@ pub(crate) struct Response {
     /// Produced here (files, respond, redirect, error) rather than by an upstream: the driver
     /// adds `Date` (from the core's cached clock) only to these.
     pub local: bool,
+    /// Where the body is all of a stored response, that response, for a request with an `encode`
+    /// step.
+    pub original: Option<cache::Original>,
 }
 
 impl Response {
@@ -42,6 +45,7 @@ impl Response {
             body: Body::Empty,
             upgrade: None,
             local: false,
+            original: None,
         }
     }
 
@@ -272,6 +276,7 @@ fn respond(ex: &mut Exchange, status: Status, body: ASpan) -> Response {
         body,
         upgrade: None,
         local: true,
+        original: None,
     }
 }
 
@@ -289,6 +294,7 @@ fn redirect(ex: &mut Exchange, status: Status, location: ASpan) -> Result<Respon
         body: Body::Empty,
         upgrade: None,
         local: true,
+        original: None,
     })
 }
 
@@ -361,13 +367,22 @@ pub(crate) fn finalize(site: &SitePlan, ex: &mut Exchange, resp: &mut Response) 
     }
 
     let len = representation_length(ex.req.method, resp);
+    // Gone before the body is sent: it keeps the stored head in memory, and a client may take long.
+    let original = resp.original.take();
     match encode::decide(ex.pending.encode, &ex.req, &resp.head, len) {
         Decision::Unchanged => {}
         Decision::Identity => resp.head.vary_accept_encoding = true,
         Decision::Encode(encoding) => {
             let body = std::mem::replace(&mut resp.body, Body::Empty);
             let head_only = ex.req.method == Method::Head;
-            resp.body = encode::wrap(encoding, body, &mut resp.head, head_only);
+            let copy = original.and_then(|original| original.compressed(encoding, &body));
+            resp.body = match copy {
+                Some(copy) => {
+                    encode::encoded_head(encoding, &mut resp.head);
+                    copy
+                }
+                None => encode::wrap(encoding, body, &mut resp.head, head_only),
+            };
         }
     }
     if resp.head.vary_accept_encoding {
@@ -440,6 +455,7 @@ pub(crate) fn bare(ex: &mut Exchange, status: Status) -> Response {
         body: Body::Empty,
         upgrade: None,
         local: true,
+        original: None,
     }
 }
 
@@ -507,6 +523,7 @@ mod tests {
             body,
             upgrade: None,
             local: true,
+            original: None,
         }
     }
 

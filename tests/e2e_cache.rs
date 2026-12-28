@@ -2132,6 +2132,163 @@ fn a_hit_is_encoded_for_each_client_and_stored_once() {
     assert_eq!(origin.count(), 1);
 }
 
+/// An origin of texts that compress well: `/<length>` is that long and begins with the number of
+/// the request.
+fn texts(lines: &'static str) -> Noting {
+    let count = AtomicUsize::new(0);
+    Noting::answering(move |request| {
+        let len = request.line().split(['/', ' ']).nth(2).unwrap();
+        let mut text = format!("{} ", count.fetch_add(1, SeqCst) + 1);
+        text += &"words that repeat, ".repeat(len.parse::<usize>().unwrap() / 19);
+        ok(&format!("Content-Type: text/plain\n{lines}"), text)
+    })
+}
+
+/// A site that compresses what it caches of `origin`, and shows its metrics.
+fn compressing(origin: &Noting) -> Value {
+    let mut routes = origin.routes(json!(true));
+    let steps = routes.as_array_mut().unwrap();
+    steps.insert(0, json!({ "when": { "path": "/metrics" }, "metrics": {} }));
+    steps.insert(1, json!({ "encode": ["zstd", "gzip"] }));
+    site(routes)
+}
+
+/// The text of a body in `coding`.
+fn decoded(coding: Option<&str>, body: &[u8]) -> String {
+    let text = match coding {
+        None => body.to_vec(),
+        Some("gzip") => {
+            let mut text = Vec::new();
+            let read = flate2::read::GzDecoder::new(body).read_to_end(&mut text);
+            read.expect("gzip");
+            text
+        }
+        Some("zstd") => zstd::decode_all(body).expect("zstd"),
+        Some(other) => panic!("encoded with {other}"),
+    };
+    String::from_utf8(text).unwrap()
+}
+
+/// How many objects the cache has.
+fn objects(proxy: &Proxy) -> u64 {
+    let metrics = get(proxy, "/metrics", "").text();
+    let mut lines = metrics.lines();
+    let count = lines.find_map(|line| line.strip_prefix("upstreamer_cache_objects "));
+    count.expect("the metric").parse().unwrap()
+}
+
+#[test]
+fn a_hit_is_compressed_once_for_each_coding() {
+    let origin = texts("Cache-Control: max-age=60");
+    let proxy = Proxy::start(compressing(&origin));
+    let text = get(&proxy, "/20000", "").text();
+    assert_eq!(objects(&proxy), 1);
+    for (coding, copies) in [("gzip", 1), ("zstd", 2)] {
+        let ask = format!("Accept-Encoding: {coding}");
+        let first = get(&proxy, "/20000", &ask);
+        for _ in 0..8 {
+            let hit = get(&proxy, "/20000", &ask);
+            assert_eq!(hit.header("content-encoding"), Some(coding));
+            assert_eq!(hit.header("vary"), Some("Accept-Encoding"));
+            let len = hit.header("content-length").map(|len| len.parse().unwrap());
+            assert_eq!(len, Some(hit.body.len()));
+            assert!(decoded(Some(coding), &hit.body) == text && hit.body == first.body);
+        }
+        assert_eq!(objects(&proxy), 1 + copies, "one copy more, in {coding}");
+    }
+    assert_eq!(get(&proxy, "/20000", "").text(), text);
+    let part = get(&proxy, "/20000", "Accept-Encoding: gzip\nRange: bytes=0-99");
+    assert_eq!((part.status, part.header("content-encoding")), (206, None));
+    assert_eq!(part.text(), text[..100]);
+    assert_eq!(origin.count(), 1);
+
+    assert_eq!(
+        ask(&proxy, "POST", "/20000", "Content-Length: 0").status,
+        200
+    );
+    let next = get(&proxy, "/20000", "").text();
+    assert_ne!(next, text);
+    for _ in 0..2 {
+        let hit = get(&proxy, "/20000", "Accept-Encoding: gzip");
+        let hit = decoded(hit.header("content-encoding"), &hit.body);
+        assert!(hit == next, "no copy of what was removed");
+    }
+}
+
+/// The response has its length only once there is a copy: before, it is compressed as it is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_body_is_compressed_beside_the_requests_for_it() {
+    let origin = texts("Cache-Control: max-age=60");
+    let routes = compressing(&origin)[0]["routes"].take();
+    let (_proxy, port) = tls_proxy(routes);
+    let mut h2 = H2::connect(port.addr, HOST).await.unwrap();
+    let mut h3 = H3::connect(port.addr, HOST).await.unwrap();
+    let text = h2.get("/3000000").await.unwrap().text();
+    h3.get("/3000000").await.unwrap();
+    for coding in ["gzip", "zstd"] {
+        let request = |uri: String| {
+            let request = http::Request::get(uri).header("accept-encoding", coding);
+            request.body(()).unwrap()
+        };
+        let asking = async {
+            loop {
+                let replies = [
+                    h2.fetch(request(h2.uri("/3000000"))).await.unwrap(),
+                    h3.fetch(request(h3.uri("/3000000"))).await.unwrap(),
+                ];
+                let copies = replies.map(|reply| {
+                    assert_eq!(reply.headers["content-encoding"], coding);
+                    assert!(decoded(Some(coding), &reply.body)[2..] == text[2..]);
+                    reply.headers.contains_key("content-length")
+                });
+                if copies == [true; 2] {
+                    break;
+                }
+            }
+        };
+        let asking = tokio::time::timeout(PATIENCE, asking);
+        asking.await.expect("there is a copy");
+    }
+    assert_eq!(origin.count(), 2, "one for each spelling of the host");
+}
+
+#[test]
+fn a_copy_outlives_a_304_and_not_a_new_page() {
+    let changed = Arc::new(AtomicBool::new(false));
+    let origin = Noting::answering({
+        let changed = changed.clone();
+        move |request| {
+            let (tag, word) = match changed.load(SeqCst) {
+                false => ("\"1\"", "first, "),
+                true => ("\"2\"", "second, "),
+            };
+            let lines = format!("Cache-Control: max-age=0\nContent-Type: text/plain\nETag: {tag}");
+            match request.header("if-none-match") == Some(tag) {
+                true => answer("304 Not Modified", &lines, ""),
+                false => ok(&lines, word.repeat(30_000)),
+            }
+        }
+    });
+    let proxy = Proxy::start(compressing(&origin));
+    let ask = || {
+        let hit = get(&proxy, "/", "Accept-Encoding: zstd");
+        let text = decoded(hit.header("content-encoding"), &hit.body);
+        (hit.header("content-length").is_some(), text)
+    };
+    let first = "first, ".repeat(30_000);
+    assert!(ask() == (false, first.clone()), "from the origin");
+    eventually("there is a copy", || ask() == (true, first.clone()));
+    for _ in 0..3 {
+        let before = origin.count();
+        assert!(ask() == (true, first.clone()));
+        assert_eq!(origin.count(), before + 1, "each use is confirmed");
+    }
+    changed.store(true, SeqCst);
+    let second = "second, ".repeat(30_000);
+    assert!(ask() == (false, second.clone()));
+    eventually("there is a copy of it", || ask() == (true, second.clone()));
+}
+
 /// Edits of the response are made to each answer and not to what is stored.
 #[test]
 fn response_headers_are_edited_on_hits_too() {

@@ -110,6 +110,7 @@ pub(crate) fn serve(core: &Core, snap: &CoreSnapshot, ex: &mut Exchange) -> Resp
         body: Body::Bytes(body),
         upgrade: None,
         local: true,
+        original: None,
     }
 }
 
