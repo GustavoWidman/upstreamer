@@ -13,6 +13,9 @@
 //! A leader asks for the whole response, whatever its client asked: the client's conditions are
 //! taken out of the request and evaluated against what comes back.
 //!
+//! A step with a `slice` asks for that much of a file at a time instead, and serves what it has of
+//! it with the rest from the origin ([`super::slices`]).
+//!
 //! Requests the cache does not handle are forwarded as by a plain proxy step. One with an
 //! unsafe method that succeeds removes what is stored for its URL (RFC 9111 §4.4).
 
@@ -22,6 +25,7 @@ use super::policy::{
     self, AcceptEncoding, Arrival, Asked, CacheStatus, Class, Defaults, Forwarded, Freshness,
     State, Storable, Vary,
 };
+use super::slices::{File, Kept, More, Part, Slices};
 use super::store::{self, Ended, FillGuard, Reading, Role, Stored};
 use super::{CoreCache, purge, record};
 use crate::body::{Body, PIECE, RequestBody};
@@ -30,6 +34,7 @@ use crate::files::negotiate::{self, Conditional, RangeDecision, Validators};
 use crate::files::{FileBody, Source};
 use crate::interim::Interim;
 use crate::msg::{Fields, Known, Method, ResponseHead, Status};
+use crate::net::buf::Lender;
 use crate::observe::Started;
 use crate::pipeline::{self, Response};
 use crate::plan::{CachePlan, CachedProxy, ProxyPlan};
@@ -38,7 +43,7 @@ use crate::proxy::{self, ProxyError};
 use crate::runtime::{Core, CoreSnapshot};
 use smallvec::SmallVec;
 use std::cell::Cell;
-use std::io::Write;
+use std::io::{self, Write};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -49,11 +54,13 @@ use tokio::time::Instant;
 pub(super) type Object = store::Object<Freshness>;
 
 /// How long a request waits for the responses of others, all together.
-const FOLLOW: Duration = Duration::from_secs(5);
+pub(super) const FOLLOW: Duration = Duration::from_secs(5);
 /// How long a request that no client waits for may take, its body included.
 const BACKGROUND: Duration = Duration::from_secs(60);
 /// The most of them at a time on a core.
 const BACKGROUND_TASKS: usize = 64;
+/// How long, in seconds, a file that was stored is expected to stay as it is.
+const SOON: i64 = 120;
 
 /// What [`lookup`] could not answer.
 pub(crate) enum Missed {
@@ -89,20 +96,16 @@ pub(crate) fn lookup(
         return Some(Missed::NotHandled(Forwarded::Bypass));
     };
     asked.cookie &= step.rules.cookies;
+    asked.store &= !asked.range || step.rules.slice.is_some();
     let query = step.query(ex, asked);
     let found = step.find(ex, query);
     let now = core.clock.unix.get();
     match found {
         Some(object) if object.meta().state(now) == State::Fresh => {
             let ttl = object.meta().ttl(now);
-            step.serve(
-                ex,
-                resp,
-                &object,
-                CacheResult::Hit,
-                CacheStatus::Hit { ttl },
-            );
-            None
+            let status = CacheStatus::Hit { ttl };
+            let served = step.serve(ex, resp, query, &object, CacheResult::Hit, status);
+            (!served).then_some(Missed::Handled(query, Some(object)))
         }
         found => Some(Missed::Handled(query, found)),
     }
@@ -393,14 +396,24 @@ impl<'a> Step<'a> {
                             Some(_) => asking.status(None, Some(ttl), false),
                             None => CacheStatus::Hit { ttl },
                         };
-                        self.serve(ex, resp, object, CacheResult::Hit, status);
-                        return Ok(());
+                        if self.serve(ex, resp, query, object, CacheResult::Hit, status) {
+                            return Ok(());
+                        }
+                        asking.why = Forwarded::Partial;
+                        let status = asking.status(None, Some(ttl), false);
+                        self.fill_in(ex, resp, query, object);
+                        if opened(ex, resp).await {
+                            self.label(ex, &mut resp.head, CacheResult::Miss, status);
+                            return Ok(());
+                        }
+                        break;
                     }
                     State::StaleWhileRevalidate if query.asked.store => {
                         self.revalidate(ex, query, object);
                         let status = CacheStatus::Hit { ttl };
-                        self.serve(ex, resp, object, CacheResult::Stale, status);
-                        return Ok(());
+                        if self.serve(ex, resp, query, object, CacheResult::Stale, status) {
+                            return Ok(());
+                        }
                     }
                     _ => {}
                 }
@@ -472,8 +485,8 @@ impl<'a> Step<'a> {
         let alone = !query.asked.store
             || AcceptEncoding::of(fields).is_some_and(|ae| !ae.stands_for_the_original())
             // Asked for the whole response, the origin would send one that is not stored to a
-            // client that needs none.
-            || conditional && store.marked(query.uri, key);
+            // client that needs none, or a part.
+            || (conditional || query.asked.range) && store.marked(query.uri, key);
         if alone {
             return Role::Alone;
         }
@@ -507,20 +520,16 @@ impl<'a> Step<'a> {
     ) -> Result<(), ProxyError> {
         let mut stored = stale.as_ref().map(|stale| {
             let mut head = ResponseHead::new(Status::OK);
-            record::decode(stale.head(), &mut head);
+            decode(stale, &mut head);
             head
         });
+        let slice = self.slice(ex, asking.query);
         let (asked, arrival) = loop {
             let (requested, sent) = (self.now(), Instant::now());
             let received = ex.req.fields.checkpoint();
-            let conditional = prepare(ex, stored.as_ref(), requested);
+            let conditional = prepare(ex, stored.as_ref(), slice.as_ref(), requested);
             let asked = origin.ask(ex, body.lend(), interim, resp).await;
-            let arrival = Arrival {
-                requested,
-                received: self.now(),
-                delay: sent.elapsed().as_secs() as u32,
-                until_close: false,
-            };
+            let arrival = arrival(requested, sent, self.now());
             ex.req.fields.rollback(received);
             let confirmed = asked.is_ok() && resp.head.status == Status::NOT_MODIFIED;
             let (true, Some(mut head), Some(object)) =
@@ -531,7 +540,12 @@ impl<'a> Step<'a> {
             if policy::freshen(&mut head, &resp.head, arrival.received) {
                 ex.recycle(resp.take_head());
                 self.confirmed(ex, resp, asking, guard, object, head, arrival);
-                return Ok(());
+                if opened(ex, resp).await {
+                    return Ok(());
+                }
+                return self
+                    .alone(origin, ex, body, interim, resp, asking, stale)
+                    .await;
             }
             // The origin confirmed some other response: ask again, for a whole one.
             ex.recycle(resp.take_head());
@@ -550,8 +564,156 @@ impl<'a> Step<'a> {
             return Ok(());
         }
         asked?;
+        let answered = resp.head.status;
+        if let Some(slice) = slice
+            && matches!(
+                answered,
+                Status::PARTIAL_CONTENT | Status::RANGE_NOT_SATISFIABLE
+            )
+        {
+            let part = Part::of(&resp.head, &resp.body);
+            match part.filter(|part| part.fills(&slice)) {
+                Some(part) if part.is_whole() => whole_head(&mut resp.head),
+                Some(part) => {
+                    let size = slice.end - slice.start;
+                    let stale = stale.as_deref();
+                    self.sliced(ex, resp, asking, guard, stale, part, size, arrival);
+                    if opened(ex, resp).await {
+                        return Ok(());
+                    }
+                    return self
+                        .alone(origin, ex, body, interim, resp, asking, None)
+                        .await;
+                }
+                None => {
+                    // A range past the end of the file is only this client's.
+                    match answered == Status::RANGE_NOT_SATISFIABLE && slice.start > 0 {
+                        true => guard.decline(),
+                        false => guard.refuse(),
+                    }
+                    clear(self.core, ex, resp);
+                    return self
+                        .alone(origin, ex, body, interim, resp, asking, stale)
+                        .await;
+                }
+            }
+        }
         self.received(ex, resp, asking, guard, stale.as_deref(), arrival);
         Ok(())
+    }
+
+    /// The part of a file that the origin is asked for first: the slice that the client's own
+    /// range begins in.
+    fn slice(&self, ex: &Exchange, query: Query) -> Option<Range<u64>> {
+        let size = self.rules.slice?;
+        // Not where slices were tried a moment ago and could not be stored.
+        let store = &self.cache.shared.store;
+        if store.marked(query.uri, ex.arena.get(query.key)) {
+            return None;
+        }
+        // Of a file as long as any: the last bytes of this one are not known yet.
+        let range = ex.req.fields.get(Known::Range);
+        let start = match negotiate::range(range, None, None, u64::MAX) {
+            RangeDecision::Partial(range) if range.start < u64::MAX / 2 => range.start,
+            _ => 0,
+        };
+        let start = start - start % size;
+        Some(start..start + size)
+    }
+
+    /// The origin's 206 has a slice of a file, of which there are more: answers with what the client
+    /// asked for. Stores what the origin says of the file, and the slice as it is sent, if they may
+    /// be.
+    #[allow(clippy::too_many_arguments)]
+    fn sliced(
+        &self,
+        ex: &mut Exchange,
+        resp: &mut Response,
+        asking: Asking,
+        mut guard: FillGuard<Freshness>,
+        stale: Option<&Object>,
+        part: Part,
+        size: u64,
+        arrival: Arrival,
+    ) {
+        let query = asking.query;
+        whole_head(&mut resp.head);
+        let mut kept = None;
+        let mut stored = false;
+        let mut body = std::mem::replace(&mut resp.body, Body::Empty);
+        match self.storable(query.asked, &resp.head, 0, arrival) {
+            Ok((freshness, vary)) => {
+                let file = Kept {
+                    file: File::new(part.len, size),
+                    freshness,
+                    cache: self.cache.clone(),
+                };
+                if let Body::Upstream(slice) = body {
+                    body = file.keep(part.range.start, slice);
+                }
+                // After the slice: whoever finds the file waits for it.
+                let mut bytes = Vec::new();
+                let asked = asked_url(ex, query);
+                resp.head.status = File::STATUS;
+                record::encode(&resp.head, &vary, &ex.req.fields, &asked, &mut bytes);
+                resp.head.status = Status::OK;
+                let request = ex.req.fields.clone();
+                stored = guard.head(&bytes, freshness, Some(File::LEN))
+                    && guard.push(&file.file.write())
+                    && guard.publish(move |head, _| record::answers(head, &request));
+                kept = Some(file);
+            }
+            Err(for_everyone) => {
+                if let Some(stale) = stale {
+                    self.cache.shared.store.remove(stale);
+                }
+                match for_everyone {
+                    true => guard.refuse(),
+                    false => guard.decline(),
+                }
+            }
+        }
+        let ttl = kept.as_ref().map(|k| k.freshness.ttl(arrival.received));
+        let more = self.more(ex, query, part.len, &resp.head, kept);
+        match select(ex, &mut resp.head, arrival.received, part.len) {
+            Some(range) if part.range.contains(&range.start) => {
+                let slices = Slices::within(body, part.range, range).and(more);
+                resp.body = Body::Sliced(Box::new(slices));
+            }
+            Some(range) => {
+                abandon(self.core, body, None);
+                resp.body = Body::Sliced(Box::new(Slices::new(range, more)));
+            }
+            None => abandon(self.core, body, None),
+        }
+        resp.local = resp.head.status == Status::RANGE_NOT_SATISFIABLE;
+        let status = asking.status(None, ttl, stored);
+        self.label(ex, &mut resp.head, CacheResult::Miss, status);
+    }
+
+    /// Where a file of `len` bytes with this head comes from, for the body of a response to this
+    /// request.
+    fn more(
+        &self,
+        ex: &Exchange,
+        query: Query,
+        len: u64,
+        head: &ResponseHead,
+        kept: Option<Kept>,
+    ) -> More {
+        More {
+            kept,
+            len,
+            etag: head.fields.get(Known::ETag).unwrap_or_default().into(),
+            origin: Asker {
+                core: self.core.shared(),
+                snap: self.snap.shared(),
+                plan: self.plan.clone(),
+                ex: ex.fork(),
+                query,
+                plain: head.fields.get(Known::ContentEncoding).is_none(),
+            },
+        }
     }
 
     /// The origin's 304 holds for the stored response, whose head it updated to `head`.
@@ -573,7 +735,10 @@ impl<'a> Step<'a> {
                 let mut bytes = Vec::new();
                 // Still the URL of the client that had it stored.
                 let asked = record::asked(object.head());
+                let status = head.status;
+                head.status = record::status(object.head()).unwrap_or(status);
                 record::encode(&head, &vary, &ex.req.fields, asked, &mut bytes);
+                head.status = status;
                 let matches = |head: &[u8], _: &Freshness| record::answers(head, &ex.req.fields);
                 guard.freshen(object, &bytes, freshness, matches);
                 set_age(&mut head, freshness.age(now));
@@ -589,7 +754,7 @@ impl<'a> Step<'a> {
         }
         let ttl = meta.map(|meta| meta.ttl(now));
         let status = asking.status(Some(Status::NOT_MODIFIED), ttl, meta.is_some());
-        self.respond(ex, resp, head, object, object.meta().date);
+        self.respond(ex, resp, asking.query, head, object);
         self.label(ex, &mut resp.head, CacheResult::Revalidated, status);
     }
 
@@ -623,7 +788,7 @@ impl<'a> Step<'a> {
                 let mut copy = Copy {
                     guard,
                     left: self.rules.max_object,
-                    request: fields.clone(),
+                    request: Some(fields.clone()),
                 };
                 if copy.guard.head(&bytes, freshness, len) {
                     meta = Some(freshness);
@@ -646,15 +811,33 @@ impl<'a> Step<'a> {
                 }
             }
         }
-        if resp.head.status == Status::OK
-            && conditions(ex, &resp.head, now) == Conditional::NotModified
-        {
-            not_modified(&mut resp.head);
-            match std::mem::replace(&mut resp.body, Body::Empty) {
-                body @ Body::Filling(_) => self.drain(body),
-                Body::Upstream(body) => body.finish(self.core),
-                _ => {}
+        if resp.head.status == Status::OK {
+            let whole = 0..len.unwrap_or(0) as u64;
+            let worth = meta.is_some() || self.rules.slice.is_some_and(|slice| whole.end <= slice);
+            let range = match len {
+                Some(_) if worth => select(ex, &mut resp.head, now, whole.end),
+                // An origin that ignored the range of the request: a part is not worth all the
+                // bytes before it, if they are not stored.
+                _ => match conditions(ex, &resp.head, now) {
+                    Conditional::NotModified => {
+                        not_modified(&mut resp.head);
+                        None
+                    }
+                    _ => Some(whole.clone()),
+                },
+            };
+            match range {
+                None => {
+                    let body = std::mem::replace(&mut resp.body, Body::Empty);
+                    abandon(self.core, body, None);
+                }
+                Some(range) if range == whole => {}
+                Some(range) => {
+                    let body = std::mem::replace(&mut resp.body, Body::Empty);
+                    resp.body = Body::Sliced(Box::new(Slices::within(body, whole, range)));
+                }
             }
+            resp.local = resp.head.status == Status::RANGE_NOT_SATISFIABLE;
         }
         let status = asking.status(None, meta.map(|meta| meta.ttl(now)), meta.is_some());
         self.label(ex, &mut resp.head, CacheResult::Miss, status);
@@ -724,13 +907,21 @@ impl<'a> Step<'a> {
         else {
             return false;
         };
-        ex.recycle(resp.take_head());
-        if let Body::Upstream(body) = std::mem::replace(&mut resp.body, Body::Empty) {
-            body.finish(self.core);
-        }
-        ex.refused = None;
         let status = asking.status(answered, Some(stale.meta().ttl(now)), false);
-        self.serve(ex, resp, stale, CacheResult::Stale, status);
+        let mut instead = Response::slot();
+        if !self.serve(
+            ex,
+            &mut instead,
+            asking.query,
+            stale,
+            CacheResult::Stale,
+            status,
+        ) {
+            return false;
+        }
+        clear(self.core, ex, resp);
+        *resp = instead;
+        ex.refused = None;
         true
     }
 
@@ -738,12 +929,7 @@ impl<'a> Step<'a> {
 
     /// Starts a request that revalidates `stale`, unless one runs.
     fn revalidate(&self, ex: &Exchange, query: Query, stale: &Rc<Object>) {
-        // The origins are named by their place in the snapshot's plan.
-        let core = self.core.shared();
-        let snap = core.snapshot();
-        if !std::ptr::eq(&*snap, self.snap) {
-            return;
-        }
+        let (core, snap) = (self.core.shared(), self.snap.shared());
         let Some(place) = Background::enter() else {
             return;
         };
@@ -783,100 +969,78 @@ impl<'a> Step<'a> {
                 )
                 .await;
             if answered.is_ok() {
-                read_to_end(&core, resp.body).await;
+                read_to_end(&core, resp.body, None).await;
             }
         });
     }
 
-    /// Reads the rest of a body that is being stored and that no client reads. With too many
-    /// of them, it is not stored.
-    fn drain(&self, body: Body) {
-        if let Some(place) = Background::enter() {
-            let core = self.core.shared();
-            place.run(async move { read_to_end(&core, body).await });
-        }
-    }
-
     // ---- Answers ----
 
-    /// Answers with a stored response.
+    /// Answers with a stored response. False, with nothing changed, for a file whose first bytes
+    /// that the client gets are not stored.
     fn serve(
         &self,
         ex: &mut Exchange,
         resp: &mut Response,
+        query: Query,
         object: &Rc<Object>,
         result: CacheResult,
         status: CacheStatus,
-    ) {
-        let mut head = ex.response_head(Status::OK);
-        record::decode(object.head(), &mut head);
-        set_age(&mut head, object.meta().age(self.now()));
-        self.respond(ex, resp, head, object, object.meta().date);
+    ) -> bool {
+        self.fill_in(ex, resp, query, object);
+        if let Body::Sliced(slices) = &mut resp.body
+            && !slices.open_stored()
+        {
+            clear(self.core, ex, resp);
+            return false;
+        }
         self.label(ex, &mut resp.head, result, status);
+        true
+    }
+
+    /// Makes `resp` what is stored, as it is now.
+    fn fill_in(&self, ex: &mut Exchange, resp: &mut Response, query: Query, object: &Rc<Object>) {
+        let mut head = ex.response_head(Status::OK);
+        decode(object, &mut head);
+        set_age(&mut head, object.meta().age(self.now()));
+        self.respond(ex, resp, query, head, object);
     }
 
     /// Answers with `head` over the body of `object`: with what the request's conditions and
-    /// its range leave of them. `date` is when the response was made.
+    /// its range leave of them. The first bytes of a file are still to be opened.
     fn respond(
         &self,
         ex: &mut Exchange,
         resp: &mut Response,
+        query: Query,
         mut head: ResponseHead,
         object: &Rc<Object>,
-        date: i64,
     ) {
-        let len = object.body_len();
-        let mut local = false;
-        let mut body = Body::Empty;
+        let file = File::of(object);
+        let len = file.map_or(object.body_len() as u64, |file| file.len);
         let mut original = None;
-        // Only a 200 is subject to conditions and ranges (RFC 9110 §13.2.1, §14.2).
-        let ok = head.status == Status::OK;
-        let ranged = ok && ex.req.method == Method::Get;
-        let range = match ex.req.fields.get(Known::Range).filter(|_| ranged) {
-            None => RangeDecision::Full,
-            range => negotiate::range(
-                range,
-                ex.req.fields.get(Known::IfRange),
-                head.fields.get(Known::ETag),
-                len as u64,
-            ),
+        let body = match (select(ex, &mut head, object.meta().date, len), file) {
+            (None, _) => Body::Empty,
+            (Some(range), Some(file)) => {
+                let kept = Kept {
+                    file,
+                    freshness: *object.meta(),
+                    cache: self.cache.clone(),
+                };
+                let more = self.more(ex, query, len, &head, Some(kept));
+                Body::Sliced(Box::new(Slices::new(range, more)))
+            }
+            (Some(range), None) => {
+                let all = head.status != Status::PARTIAL_CONTENT;
+                original = (all && !ex.pending.encode.is_empty()).then(|| Original {
+                    object: object.clone(),
+                    cache: self.cache.clone(),
+                    core: self.core.shared(),
+                });
+                part(object, range)
+            }
         };
-        if ok && conditions(ex, &head, date) == Conditional::NotModified {
-            not_modified(&mut head);
-        } else if ex.req.method == Method::Head {
-            // A 204 has none (RFC 9110 §8.6).
-            if head.status.has_body() {
-                head.fields
-                    .append_with(b"content-length", Known::ContentLength, true, |out| {
-                        let _ = write!(out, "{len}");
-                    });
-            }
-        } else {
-            match range {
-                RangeDecision::Full => {
-                    body = whole(object);
-                    original = (!ex.pending.encode.is_empty()).then(|| Original {
-                        object: object.clone(),
-                        cache: self.cache.clone(),
-                        core: self.core.shared(),
-                    });
-                }
-                RangeDecision::Partial(range) => {
-                    head.status = Status::PARTIAL_CONTENT;
-                    let (start, end) = (range.start as usize, range.end as usize);
-                    content_range(&mut head, format_args!("bytes {start}-{}/{len}", end - 1));
-                    body = match object.body() {
-                        Stored::Bytes(bytes) => pieces(bytes.slice(start..end)),
-                        Stored::File(from, at) => of_file(from, at + range.start..at + range.end),
-                    };
-                }
-                RangeDecision::NotSatisfiable => {
-                    head.clear(Status::RANGE_NOT_SATISFIABLE);
-                    content_range(&mut head, format_args!("bytes */{len}"));
-                    local = true;
-                }
-            }
-        }
+        let local = head.status == Status::RANGE_NOT_SATISFIABLE;
         *resp = Response {
             head,
             body,
@@ -925,6 +1089,147 @@ impl Asking {
     }
 }
 
+/// The way to the origin of a body that asks it for more once its response has begun.
+pub(super) struct Asker {
+    pub core: Rc<Core>,
+    snap: Rc<CoreSnapshot>,
+    plan: Arc<CachedProxy>,
+    /// A request like the client's.
+    ex: Exchange,
+    query: Query,
+    /// The file is not compressed.
+    plain: bool,
+}
+
+impl Asker {
+    /// The origin's answer to the request for `range` of its file. An answer that says it failed is
+    /// an error.
+    pub async fn ask(&self, range: &Range<u64>) -> io::Result<(Response, Arrival)> {
+        // The origins there are now, unless the config names others.
+        let current = self.core.snapshot();
+        let same = Arc::ptr_eq(&current.plan, &self.snap.plan);
+        let origin = Origin {
+            core: &self.core,
+            snap: if same { &current } else { &self.snap },
+            proxy: &self.plan.proxy,
+            log: None,
+        };
+        let (requested, sent) = (self.core.clock.unix.get(), Instant::now());
+        let mut ex = self.ex.fork();
+        prepare(&mut ex, None, Some(range), requested);
+        if self.plain {
+            // An origin that says no Vary may have a compressed one for this client.
+            let fields = &mut ex.req.fields;
+            fields.set_known(Known::AcceptEncoding, b"identity");
+        }
+        let mut resp = Response::slot();
+        let none = &mut Interim::none();
+        let asked = origin
+            .ask(&mut ex, RequestBody::Empty, none, &mut resp)
+            .await;
+        if asked.is_err() || failed(&asked, &resp) {
+            return Err(io::Error::other("the origin failed"));
+        }
+        let received = self.core.clock.unix.get();
+        Ok((resp, arrival(requested, sent, received)))
+    }
+
+    /// Whether a part of the file may be stored for others too, by what came with it.
+    pub fn storable(&self, head: &mut ResponseHead, arrival: Arrival) -> bool {
+        whole_head(head);
+        let step = Step::new(&self.core, &self.snap, &self.plan);
+        step.is_some_and(|step| step.storable(self.query.asked, head, 0, arrival).is_ok())
+    }
+
+    /// The origin has another file than `kept`, which is removed if it is still the one stored. A
+    /// file that is another so soon may be one that the origins do not agree on, and each response
+    /// would be cut: requests for it are forwarded as they come for a while, and those for one that
+    /// is not stored.
+    pub fn changed(&self, kept: Option<&Kept>) {
+        let key = self.ex.arena.get(self.query.key);
+        let current = self.core.snapshot();
+        for cache in [&self.snap.cache, &current.cache].into_iter().flatten() {
+            let (store, local) = (&cache.shared.store, &cache.local);
+            let uri = store.hash(&key[self.query.url..]);
+            if let Some(Kept {
+                file, freshness, ..
+            }) = kept
+            {
+                let object = local.lookup(uri, key, answers(&self.ex, self.query.asked));
+                let same = |o: &Rc<Object>| local.read(o) && File::of(o) == Some(*file);
+                let Some(object) = object.filter(same) else {
+                    continue;
+                };
+                store.remove(&object);
+                if self.core.clock.unix.get() - freshness.received >= SOON {
+                    continue;
+                }
+            }
+            store.mark(uri, key);
+        }
+    }
+}
+
+/// When the answer to a request came that was sent at `sent`.
+fn arrival(requested: i64, sent: Instant, received: i64) -> Arrival {
+    Arrival {
+        requested,
+        received,
+        delay: sent.elapsed().as_secs() as u32,
+        until_close: false,
+    }
+}
+
+/// Writes the head of a stored response into `head`, an empty one. That of a file is what a
+/// request for all of it gets.
+fn decode(object: &Object, head: &mut ResponseHead) {
+    record::decode(object.head(), head);
+    if head.status == File::STATUS {
+        head.status = Status::OK;
+    }
+}
+
+/// Makes the head of a 206 that of the 200 with the whole file.
+fn whole_head(head: &mut ResponseHead) {
+    head.status = Status::OK;
+    head.fields.remove_known(Known::ContentLength);
+    remove(&mut head.fields, b"content-range");
+    of_other_bytes(head);
+}
+
+/// Removes the digest of the bytes that the origin sent, of which the answer has more or less (RFC
+/// 9530 §2). A Repr-Digest is that of the file.
+fn of_other_bytes(head: &mut ResponseHead) {
+    remove(&mut head.fields, b"content-digest");
+    remove(&mut head.fields, b"content-md5");
+}
+
+/// Has the first bytes of a file ready before the head is sent, while there can be another answer.
+/// False, and no answer left, if they cannot be had.
+async fn opened(ex: &mut Exchange, resp: &mut Response) -> bool {
+    if let Body::Sliced(slices) = &mut resp.body
+        && slices.open().await.is_err()
+    {
+        ex.recycle(resp.take_head());
+        resp.body = Body::Empty;
+        return false;
+    }
+    true
+}
+
+/// Drops an answer.
+fn clear(core: &Core, ex: &mut Exchange, resp: &mut Response) {
+    ex.recycle(resp.take_head());
+    if let Body::Upstream(body) = std::mem::replace(&mut resp.body, Body::Empty) {
+        body.finish(core);
+    }
+}
+
+/// There is one object for a key, and it answers whoever asks for it.
+pub(super) fn any(_: &[u8], _: &Freshness) -> bool {
+    true
+}
+
 /// Whether a stored response answers the request: the fields its Vary names have the same
 /// values, and it may be shared with this client.
 fn answers(ex: &Exchange, asked: Asked) -> impl Fn(&[u8], &Freshness) -> bool {
@@ -940,11 +1245,23 @@ fn shares(ex: &Exchange, asked: Asked, now: i64) -> impl Fn(&[u8], &Freshness) -
 
 /// Makes the client's request one for a response to store: without its conditions, with the
 /// stored response's validators in their place if it has any, and with an Accept-Encoding that
-/// other clients share. Whether it has validators.
-fn prepare(ex: &mut Exchange, stored: Option<&ResponseHead>, now: i64) -> bool {
+/// other clients share. With a `slice`, for that range of a file. Whether it has validators.
+fn prepare(
+    ex: &mut Exchange,
+    stored: Option<&ResponseHead>,
+    slice: Option<&Range<u64>>,
+    now: i64,
+) -> bool {
     let fields = &mut ex.req.fields;
     fields.remove_known(Known::IfNoneMatch);
     fields.remove_known(Known::IfModifiedSince);
+    if let Some(Range { start, end }) = slice {
+        fields.remove_known(Known::Range);
+        fields.remove_known(Known::IfRange);
+        fields.append_with(b"range", Known::Range, true, |out| {
+            let _ = write!(out, "bytes={start}-{}", end - 1);
+        });
+    }
     if let Some(accepted) = AcceptEncoding::of(fields) {
         fields.set_known(Known::AcceptEncoding, accepted.value());
     }
@@ -975,6 +1292,51 @@ fn conditions(ex: &Exchange, head: &ResponseHead, date: i64) -> Conditional {
     negotiate::conditional(&ex.req.fields, &validators)
 }
 
+/// Makes the head of a stored response that of the answer to the request: what its conditions and
+/// its range leave of a body of `len` bytes. Returns which of them are sent, if any. `date` is when
+/// the response was made.
+fn select(ex: &Exchange, head: &mut ResponseHead, date: i64, len: u64) -> Option<Range<u64>> {
+    // Only a 200 is subject to conditions and ranges (RFC 9110 §13.2.1, §14.2).
+    let ok = head.status == Status::OK;
+    if ok && conditions(ex, head, date) == Conditional::NotModified {
+        not_modified(head);
+        return None;
+    }
+    if ex.req.method == Method::Head {
+        // A 204 has none (RFC 9110 §8.6).
+        if head.status.has_body() {
+            head.fields
+                .append_with(b"content-length", Known::ContentLength, true, |out| {
+                    let _ = write!(out, "{len}");
+                });
+        }
+        return None;
+    }
+    let fields = &ex.req.fields;
+    let range = match fields.get(Known::Range).filter(|_| ok) {
+        None => RangeDecision::Full,
+        range => {
+            let etag = head.fields.get(Known::ETag);
+            negotiate::range(range, fields.get(Known::IfRange), etag, len)
+        }
+    };
+    match range {
+        RangeDecision::Full => Some(0..len),
+        RangeDecision::Partial(range) => {
+            head.status = Status::PARTIAL_CONTENT;
+            of_other_bytes(head);
+            let (start, last) = (range.start, range.end - 1);
+            content_range(head, format_args!("bytes {start}-{last}/{len}"));
+            Some(range)
+        }
+        RangeDecision::NotSatisfiable => {
+            head.clear(Status::RANGE_NOT_SATISFIABLE);
+            content_range(head, format_args!("bytes */{len}"));
+            None
+        }
+    }
+}
+
 /// Makes the head of a 200 that of a 304: without the fields that describe a body.
 fn not_modified(head: &mut ResponseHead) {
     head.status = Status::NOT_MODIFIED;
@@ -990,13 +1352,17 @@ fn not_modified(head: &mut ResponseHead) {
 /// Replaces Age.
 fn set_age(head: &mut ResponseHead, age: u32) {
     const AGE: &[u8] = b"age";
-    let fields = &mut head.fields;
-    for field in fields.table.iter_mut().filter(|f| f.tag == Known::Other) {
-        field.live &= field.name.get(&fields.buf) != AGE;
-    }
-    fields.append_with(AGE, Known::Other, true, |out| {
+    remove(&mut head.fields, AGE);
+    head.fields.append_with(AGE, Known::Other, true, |out| {
         let _ = write!(out, "{age}");
     });
+}
+
+/// Removes the fields of this name, which has no tag.
+fn remove(fields: &mut Fields, name: &[u8]) {
+    for field in fields.table.iter_mut().filter(|f| f.tag == Known::Other) {
+        field.live &= field.name.get(&fields.buf) != name;
+    }
 }
 
 fn content_range(head: &mut ResponseHead, value: std::fmt::Arguments<'_>) {
@@ -1016,9 +1382,15 @@ fn of_file(from: Reading, range: Range<u64>) -> Body {
 
 /// All of a stored body.
 pub(super) fn whole(object: &Object) -> Body {
+    part(object, 0..object.body_len() as u64)
+}
+
+/// A range of a stored body.
+pub(super) fn part(object: &Object, range: Range<u64>) -> Body {
     match object.body() {
-        Stored::Bytes(bytes) => pieces(bytes),
-        Stored::File(from, at) => of_file(from, at..at + object.body_len() as u64),
+        Stored::Bytes(bytes) if range.end - range.start == bytes.len() as u64 => pieces(bytes),
+        Stored::Bytes(bytes) => pieces(bytes.slice(range.start as usize..range.end as usize)),
+        Stored::File(from, at) => of_file(from, at + range.start..at + range.end),
     }
 }
 
@@ -1040,6 +1412,7 @@ pub(super) struct Background {
 
 thread_local! {
     static REQUESTS: Cell<usize> = const { Cell::new(0) };
+    static RESTS: Cell<usize> = const { Cell::new(0) };
     static COPIES: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -1047,6 +1420,12 @@ impl Background {
     /// For a request to the origin: at most [`BACKGROUND_TASKS`] at a time.
     fn enter() -> Option<Background> {
         Background::among(&REQUESTS, BACKGROUND_TASKS)
+    }
+
+    /// For the rest of a response that is being stored: as many again, so that requests for a few
+    /// bytes of many files leave stale responses their revalidation.
+    fn rest() -> Option<Background> {
+        Background::among(&RESTS, BACKGROUND_TASKS)
     }
 
     /// For a compressed copy: one at a time. It waits for nothing but its turn on the core, and
@@ -1077,10 +1456,36 @@ impl Drop for Background {
     }
 }
 
+/// Ends a body that no client reads. What is being stored of it is read in the background, unless
+/// that has too much to do. `own` is what [`Body::next_kept_chunk`] read it with.
+pub(super) fn abandon(core: &Core, body: Body, own: Option<Box<Lender>>) {
+    match body {
+        Body::Filling(_) => {
+            if let Some(place) = Background::rest() {
+                let core = core.shared();
+                place.run(async move { read_to_end(&core, body, own).await });
+            }
+        }
+        Body::Upstream(mut body) => {
+            body.reusable &= own.is_none_or(|mut own| own.buf().is_empty());
+            body.finish(core);
+        }
+        _ => {}
+    }
+}
+
 /// Reads a body that no client reads for as long as it is being stored.
-async fn read_to_end(core: &Core, mut body: Body) {
+async fn read_to_end(core: &Core, body: Body, mut own: Option<Box<Lender>>) {
+    let mut body = match body {
+        Body::Sliced(slices) => slices.into_current(),
+        body => body,
+    };
     while matches!(&body, Body::Filling(filling) if filling.stores()) {
-        if !matches!(body.next_chunk(core).await, Ok(Some(_))) {
+        let next = match own {
+            Some(_) => body.next_kept_chunk(core, &mut own).await,
+            None => body.next_chunk(core).await,
+        };
+        if !matches!(next, Ok(Some(_))) {
             return;
         }
     }

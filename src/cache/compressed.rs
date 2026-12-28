@@ -15,7 +15,7 @@
 //! [`Object::body_name`]: super::store::Object::body_name
 
 use super::CoreCache;
-use super::answer::{Background, Object, pieces, whole};
+use super::answer::{Background, Object, any, pieces, whole};
 use super::policy::Freshness;
 use super::store::{FillGuard, Role};
 use crate::body::Body;
@@ -98,9 +98,4 @@ impl Original {
             guard.publish(any);
         });
     }
-}
-
-/// There is one copy for a key, and it answers whoever asks for it.
-fn any(_: &[u8], _: &Freshness) -> bool {
-    true
 }

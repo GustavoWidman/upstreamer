@@ -22,15 +22,19 @@ pub(super) struct Copy {
     pub guard: FillGuard<Freshness>,
     /// Bytes it may still take.
     pub left: usize,
-    /// The fields of the request the response answers, which say what it replaces.
-    pub request: Fields,
+    /// The fields of the request the response answers, which say what it replaces. `None`: there is
+    /// one for a key, whoever asks.
+    pub request: Option<Fields>,
 }
 
 impl Copy {
     /// Stores the response.
     pub fn publish(self) {
         let Copy { guard, request, .. } = self;
-        guard.publish(move |head, _| record::answers(head, &request));
+        guard.publish(move |head, _| match &request {
+            Some(request) => record::answers(head, request),
+            None => true,
+        });
     }
 }
 

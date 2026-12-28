@@ -595,7 +595,7 @@ async fn write_response(
                 RelayEnd::Broken => Err(io::ErrorKind::BrokenPipe.into()),
             }
         }
-        mut stream @ (Body::Encoded(_) | Body::Cached(_) | Body::Filling(_)) => {
+        mut stream @ (Body::Encoded(_) | Body::Cached(_) | Body::Filling(_) | Body::Sliced(_)) => {
             let chunked = framing == OutFraming::Chunked && version != Version::Http10;
             send_stream(core, io, buf, out, &mut stream, chunked, sent).await
         }

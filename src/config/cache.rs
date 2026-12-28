@@ -47,6 +47,9 @@ pub(crate) struct CacheSettings {
     pub by: Vec<String>,
     /// The largest response this step stores. Default `cache.maxObject`.
     pub max_object: Option<Size>,
+    /// Ask the origin for files in ranges of this size and store each. Default: ask for a file at
+    /// once and store it whole.
+    pub slice: Option<Size>,
     /// Add `Cache-Status` (RFC 9211) to the responses.
     #[serde(default)]
     pub status_header: bool,
@@ -67,7 +70,7 @@ impl<'de> Deserialize<'de> for CacheSpec {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(
                     "true, false, or { ttl?, staleWhileRevalidate?, staleIfError?, by?, \
-                     maxObject?, statusHeader? }",
+                     maxObject?, slice?, statusHeader? }",
                 )
             }
             fn visit_bool<E: de::Error>(self, on: bool) -> Result<CacheSpec, E> {

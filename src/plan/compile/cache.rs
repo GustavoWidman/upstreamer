@@ -16,6 +16,8 @@ const DEFAULT_SIZE: usize = 256 << 20;
 /// Memory for the keys and heads of a store on disk.
 const DEFAULT_MEMORY: usize = 64 << 20;
 const MIN_SIZE: usize = Store::<policy::Freshness>::MIN_BUDGET;
+/// A smaller slice costs a request more than it saves.
+const MIN_SLICE: u64 = 64 << 10;
 /// The statuses that `ttl` covers when it names none.
 const COMMON: [u16; 3] = [200, 301, 302];
 
@@ -105,8 +107,8 @@ impl Compiler<'_> {
     /// other proxy steps into ones that invalidate (see [`invalidating`]).
     ///
     /// Errors: `cache` in an error route; a `ttl` for a status that is never stored; a duration
-    /// that is no whole number of seconds; a `maxObject` above an eighth of the store; a `by`
-    /// that does not parse.
+    /// that is no whole number of seconds; a `maxObject` above an eighth of the store; a `slice`
+    /// below 64 KiB, above `maxObject` or above a sixteenth of the store; a `by` that does not parse.
     pub(super) fn cached(
         &mut self,
         spec: &ProxySpec,
@@ -137,6 +139,7 @@ impl Compiler<'_> {
             stale_if_error,
             by,
             max_object,
+            slice,
             status_header,
         } = settings;
         let ttl = self.ttl(ttl.as_ref(), &at.at("ttl"));
@@ -146,6 +149,10 @@ impl Compiler<'_> {
         let max_object = self
             .max_object(*max_object, &at)
             .unwrap_or(self.cache.max_object);
+        let slice = slice.map(|slice| slice.0);
+        if let Some(slice) = slice {
+            self.slice(slice, max_object, &at.at("slice"));
+        }
         let mut templates = Vec::new();
         for (i, source) in by.iter().enumerate() {
             templates.push(self.template(source, &at.at("by").at(i), scope)?);
@@ -158,6 +165,7 @@ impl Compiler<'_> {
                 &proxy,
                 by,
                 (&ttl, stale_while_revalidate, stale_if_error),
+                slice,
             ),
             ttl,
             stale_while_revalidate,
@@ -168,6 +176,7 @@ impl Compiler<'_> {
             written: written.into(),
             cookies,
             max_object,
+            slice,
             status_header: *status_header,
         };
         Some(Terminal::Cached(Arc::new(CachedProxy {
@@ -219,6 +228,24 @@ impl Compiler<'_> {
         }
         Some(max)
     }
+
+    fn slice(&mut self, slice: u64, max_object: usize, at: &Where) {
+        // The copies under way share an eighth of the cache.
+        let largest = self.cache.size / 16;
+        if slice < MIN_SLICE {
+            self.error(at, "a slice is at least 64 KiB");
+        } else if slice > largest as u64 {
+            self.error(
+                at,
+                format!("a slice is at most a sixteenth of the cache, {largest} bytes"),
+            );
+        } else if slice > max_object as u64 {
+            self.error(
+                at,
+                format!("a slice is stored whole, so at most `maxObject`, {max_object} bytes"),
+            );
+        }
+    }
 }
 
 fn bytes(size: Size) -> usize {
@@ -229,7 +256,8 @@ fn bytes(size: Size) -> usize {
 /// responses are kept, by value: steps that differ in these have other digests, and a step
 /// keeps its own over a reload. A stored response has the times of the step that stored it, so
 /// `kept` (the `ttl`, `staleWhileRevalidate` and `staleIfError`) is in it. `by` is because a
-/// key has no count of the expansions it holds.
+/// key has no count of the expansions it holds, and `slice` because a file is stored in slices of
+/// one size.
 ///
 /// A cache on disk brings keys of an earlier process, so the digest depends on nothing but the
 /// config. Where the text it is made of changes, those responses are lost, but not wrong.
@@ -238,6 +266,7 @@ fn identity(
     proxy: &ProxyPlan,
     by: &[String],
     kept: (&[(u16, u32)], u32, u32),
+    slice: Option<u64>,
 ) -> [u8; 32] {
     let to = match &full.to {
         Members::One(url) => format!("{:?}", [url]),
@@ -247,10 +276,13 @@ fn identity(
         }
         Members::Kubernetes(source) => format!("{source:?}"),
     };
-    let text = format!(
+    let mut text = format!(
         "{to} {} {:?} {:?} {by:?} {kept:?}",
         full.tls_skip_verify, full.headers, proxy.forwarding
     );
+    if let Some(slice) = slice {
+        text.push_str(&format!(" {slice}"));
+    }
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
     let mut out = [0; 32];
     out.copy_from_slice(digest.as_ref());
@@ -547,6 +579,8 @@ mod tests {
             json!({ "ttl": { "200": "1m" } }),
             json!({ "staleWhileRevalidate": "1m" }),
             json!({ "staleIfError": "1m" }),
+            json!({ "slice": "1MiB" }),
+            json!({ "slice": "2MiB" }),
         ];
         for (i, one) in settings.iter().enumerate() {
             for (j, other) in settings.iter().enumerate() {
@@ -683,6 +717,18 @@ mod tests {
             (
                 json!({ "maxObject": "33MiB" }),
                 "/maxObject: the largest object is an eighth of the cache, 33554432 bytes",
+            ),
+            (
+                json!({ "slice": "63KiB" }),
+                "/slice: a slice is at least 64 KiB",
+            ),
+            (
+                json!({ "maxObject": "1MiB", "slice": "2MiB" }),
+                "/slice: a slice is stored whole, so at most `maxObject`, 1048576 bytes",
+            ),
+            (
+                json!({ "maxObject": "32MiB", "slice": "32MiB" }),
+                "/slice: a slice is at most a sixteenth of the cache, 16777216 bytes",
             ),
         ];
         for (cache, message) in cases {

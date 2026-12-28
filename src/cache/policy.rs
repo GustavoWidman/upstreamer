@@ -44,8 +44,11 @@ pub(crate) enum Class {
 /// What a request the cache handles says about storing and reusing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Asked {
-    /// The answer may be stored: a GET for the whole representation without `no-store`.
+    /// The answer may be stored: a GET without `no-store`. One with a Range is answered with a part,
+    /// so a step that stores no parts has to take this back.
     pub store: bool,
+    /// The request has a Range, which is only for a GET (RFC 9110 §14.2).
+    pub range: bool,
     /// The request has Authorization: only a response with [`Freshness::authorized`] may be
     /// stored for it or answer it (RFC 9111 §3.5).
     pub authorization: bool,
@@ -72,9 +75,8 @@ pub(crate) fn classify(req: &RequestHead, has_body: bool) -> Class {
         return Class::NotHandled(Forwarded::Bypass);
     }
     Class::Handled(Asked {
-        store: req.method == Method::Get
-            && fields.get(Known::Range).is_none()
-            && !Directives::of(fields).no_store,
+        store: req.method == Method::Get && !Directives::of(fields).no_store,
+        range: req.method == Method::Get && fields.get(Known::Range).is_some(),
         authorization: fields.get(Known::Authorization).is_some(),
         cookie: fields.has_own(Known::Cookie),
     })
@@ -912,6 +914,8 @@ pub(crate) enum Forwarded {
     VaryMiss,
     /// The stored response had to be revalidated.
     Stale,
+    /// Of the stored file, the slice that the answer begins in was missing.
+    Partial,
 }
 
 /// This cache's member of the `Cache-Status` field (RFC 9211).
@@ -959,6 +963,7 @@ impl CacheStatus {
                     Forwarded::UriMiss => b"uri-miss",
                     Forwarded::VaryMiss => b"vary-miss",
                     Forwarded::Stale => b"stale",
+                    Forwarded::Partial => b"partial",
                 });
                 if let Some(status) = status {
                     number(out, "fwd-status", i64::from(status.code()));
