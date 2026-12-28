@@ -11,11 +11,13 @@
 
 *:{{h1_port}} {
     cache
+    {{gzip}}
     proxy "http://{{origin}}"
 }
 
 *:{{tls_port}} {
     tls "{{cert}}" "{{key}}"
     cache
+    {{gzip}}
     proxy "http://{{origin}}"
 }

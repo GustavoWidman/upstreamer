@@ -10,11 +10,15 @@ SERVER = Server(
         C.H3: "ferron 2.8.1 sends STOP_SENDING (code 0) on every HTTP/3 request stream; h2load counts each request as failed",
     },
     template="ferron.kdl",
-    features=frozenset({Feature.CACHE}),
+    features=frozenset({Feature.CACHE, Feature.GZIP}),
     feature_template="ferron-cache.kdl",
+    feature_values=lambda ctx: {"gzip": "dynamic_compressed" if Feature.GZIP in ctx.features else ""},
+    stores_compressed=True,
     feature_tuning=(
         "cache: the built-in in-memory cache on both proxy sites; cache_max_entries 65536 (default 1024, fewer than "
         "cache-h1-many's objects); cache_max_response_size at its 2 MiB default",
+        "cache-gzip: dynamic_compressed on both proxy sites, which has no level to set. The cache module comes before the "
+        "compression in ferron's order of modules, so it stores the compressed body, by its Vary: Accept-Encoding",
     ),
     argv=lambda ctx: [exe("ferron"), "--config", str(ctx.config)],
     tuning=(
@@ -30,6 +34,8 @@ SERVER = Server(
     ),
     sources=(
         "https://github.com/ferronweb/ferron/blob/2.8.1/ferron-modules-builtin/src/optional/cache.rs",
+        "https://ferron.sh/docs/v2/configuration/static-content#content-processing",
+        "https://github.com/ferronweb/ferron/blob/2.8.1/ferron-build.yaml",
         "https://ferron.sh/docs/v2/configuration/core-directives",
         "https://ferron.sh/docs/v2/configuration/reverse-proxying",
         "https://ferron.sh/docs/v2/configuration/security-tls",

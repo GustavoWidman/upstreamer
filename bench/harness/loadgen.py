@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .network import Network
-from .scenarios import CACHE_SKEW, CLIENT_KEYS, Endpoint, Protocol, Scenario, cache_path, client_key
+from .scenarios import CACHE_SKEW, CLIENT_KEYS, Endpoint, Protocol, Scenario, client_key
 from .tools import tool
 from .topology import H1_PORT, HOST, STATIC_PORT, TLS_PORT
 
@@ -58,6 +58,8 @@ def h2load_flags(scenario: Scenario) -> list[str]:
         flags.append("--h1")
     elif scenario.protocol is Protocol.H3:
         flags.append("--alpn-list=h3")
+    if scenario.encoding:
+        flags += ["-H", f"accept-encoding: {scenario.encoding}"]
     if scenario.key_header:
         # h2load sends fixed headers: the run has one client key.
         flags += ["-H", f"{scenario.key_header}: {client_key(scenario.key_header, 0)}"]
@@ -105,6 +107,8 @@ class LoadResult:
     body_bytes: int | None
     latency: Latency
     errors: Errors
+    # Responses other than the one the plan expects; only a scenario with an encoding looks.
+    mismatched: int = 0
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -142,7 +146,9 @@ class Plan:
         return _parse_h2load(self, text)
 
 
-def _wrk_script(scenario: Scenario, path: Path, connect: tuple[str, int] | None = None) -> Path:
+def _wrk_script(
+    scenario: Scenario, path: Path, connect: tuple[str, int] | None = None, body_bytes: int | None = None
+) -> Path:
     lines = [f'wrk.method = "{scenario.method}"']
     if connect:
         # wrk resolves the URL's host and keeps the addresses it can connect to; this sends
@@ -222,9 +228,39 @@ request = function()
 end
 """
         )
+    if scenario.encoding:
+        # The size of a compressed response is the server's own, and an average would hide a
+        # few uncompressed ones, so each thread looks at every response: its status, its exact
+        # size and gzip's first two bytes. wrk only calls response() where a script has one.
+        lines.append(f'wrk.headers["Accept-Encoding"] = "{scenario.encoding}"')
+        lines.append(
+            f"""
+local all = {{}}
+setup = function(thread)
+  table.insert(all, thread)
+end
+expected = 0
+body_bytes = 0
+response = function(status, headers, body)
+  if status == 200 and #body == {body_bytes} and body:byte(1) == 0x1f and body:byte(2) == 0x8b then
+    expected = expected + 1
+  end
+  body_bytes = body_bytes + #body
+end
+checked = function()
+  local good, bytes = 0, 0
+  for _, thread in ipairs(all) do
+    good = good + thread:get("expected")
+    bytes = bytes + thread:get("body_bytes")
+  end
+  io.write(string.format("BENCH_CHECKED expected=%d body_bytes=%d\\n", good, bytes))
+end
+"""
+        )
     lines.append(
         """
 done = function(summary, latency, requests)
+  if checked then checked() end
   local e = summary.errors
   io.write(string.format(
     "BENCH_RESULT requests=%d duration_us=%d bytes=%d connect=%d read=%d write=%d status=%d timeout=%d p50=%d p99=%d p999=%d max=%d mean=%.3f\\n",
@@ -250,13 +286,19 @@ def plan(
     net: Network | None = None,
     host: str | None = None,
     measured: bool = True,
+    body_bytes: int | None = None,
 ) -> Plan:
     """Build the load generator command for one window of `duration_s`, run from the
     client's side of `net` (loopback by default) against `host` (default the proxy's address).
 
     `rate` (requests per second, total) switches to open loop. Without `measured` h2load
-    writes no result file: a warm-up's is never read.
+    writes no result file: a warm-up's is never read. `body_bytes` is the size every response
+    of a scenario with an encoding must have.
     """
+    if scenario.encoding and body_bytes is None:
+        raise ValueError(f"{scenario.name} needs the size of the server's compressed response")
+    if scenario.encoding and scenario.protocol is not Protocol.H1:
+        raise ValueError(f"only wrk checks every response, and {scenario.name} does not run on it")
     net = net or Network()
     host = host or net.server_host
     threads = max(1, min(len(cpus), scenario.connections))
@@ -294,7 +336,7 @@ def plan(
         target = url(scenario, port_override, url_host(scenario, host))
         name = "wrk2" if rate else "wrk"
         connect = (host, target_port) if named and net.namespaced else None
-        script = _wrk_script(scenario, workdir / f"{tag}.lua", connect)
+        script = _wrk_script(scenario, workdir / f"{tag}.lua", connect, body_bytes)
         argv = [
             tool(name).exe(name),
             "-t",
@@ -342,7 +384,7 @@ def fill_plans(scenario: Scenario, workdir: Path, host: str, first: int = 0) -> 
     plans = []
     for client in range(clients):
         ids = range(first + client, first + scenario.objects, clients)
-        urls = [f"{origin}{cache_path(k, scenario.response_bytes)}\n" for k in ids]
+        urls = [f"{origin}{scenario.object_path(k)}\n" for k in ids]
         listing = workdir / f"objects-{client}.txt"
         listing.write_text("".join(urls))
         argv = [
@@ -353,12 +395,14 @@ def fill_plans(scenario: Scenario, workdir: Path, host: str, first: int = 0) -> 
     return plans
 
 
-def answered(text: str, requests: int, response_bytes: int) -> str | None:
-    """None when h2load's output says all `requests` got a 2xx with a body of `response_bytes`,
-    else what it says."""
+def answered(text: str, requests: int, response_bytes: int | None) -> str | None:
+    """None when h2load's output says all `requests` got a 2xx with a body of `response_bytes`
+    (any body where that is None), else what it says."""
     if f" {requests} succeeded" not in text or f"status codes: {requests} 2xx" not in text:
         return " | ".join(line.strip() for line in text.splitlines() if line.startswith(("requests:", "status codes:")))
     data = _num(r"\((\d+)\) data", text, -1)
+    if response_bytes is None:
+        return None if data > 0 else "empty bodies"
     if data != requests * response_bytes:
         return f"body size {data / requests:.0f} != {response_bytes}"
     return None
@@ -369,6 +413,7 @@ def _parse_wrk(p: Plan, text: str) -> LoadResult:
     if not m:
         raise RuntimeError(f"{p.tool} printed no result:\n{text[-2000:]}")
     v = {k: float(x) for k, x in (kv.split("=") for kv in m.group(1).split())}
+    checked = re.search(r"BENCH_CHECKED expected=(\d+) body_bytes=(\d+)", text)
     notes = []
     if p.tool == "wrk2":
         notes.append("latency corrected for coordinated omission by wrk2")
@@ -379,7 +424,8 @@ def _parse_wrk(p: Plan, text: str) -> LoadResult:
         requests=int(v["requests"]),
         duration_s=v["duration_us"] / 1e6,
         bytes=int(v["bytes"]),
-        body_bytes=None,
+        body_bytes=int(checked.group(2)) if checked else None,
+        mismatched=int(v["requests"]) - int(checked.group(1)) if checked else 0,
         latency=Latency(
             p50_ms=v["p50"] / 1e3,
             p99_ms=v["p99"] / 1e3,

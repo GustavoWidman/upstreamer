@@ -50,6 +50,8 @@ def features(ctx: Context) -> dict[str, str]:
     if F.CACHE in f:
         backend += ["    http-request cache-use responses", "    http-response cache-store responses"]
         sections.append("cache responses\n    total-max-size 1024\n    max-object-size 4194304\n    max-age 3600")
+    if F.GZIP in f:
+        backend += ["    compression algo gzip", "    compression type text/html"]
     if F.METRICS in f:
         sections.append(
             f"frontend metrics\n    bind {v['host']}:{v['admin_port']}\n"
@@ -72,6 +74,7 @@ SERVER = Server(
     features=frozenset(Feature),
     feature_template="haproxy-features.cfg",
     feature_values=features,
+    stores_compressed=False,
     feature_tuning=(
         "balanced cells: both origin addresses in the backend with balance roundrobin (the default is random), leastconn, "
         "or hdr(X-Client) with hash-type consistent; passive health is haproxy's observe-less default",
@@ -82,6 +85,9 @@ SERVER = Server(
         "cache: a cache section in shared memory, cache-use and cache-store in the backend; total-max-size 1024 MB; "
         "max-object-size 4 MiB (default a 256th of the size, set so that it does not follow the size); max-age 3600 "
         "(default 60 s, which would expire every object inside a run)",
+        "cache-gzip: compression algo gzip for text/html in the backend, at the default level (tune.comp.maxlevel 1). Each hit "
+        "is compressed: haproxy always compresses after the cache has stored the response, and stores none that is "
+        "compressed before",
         "trusted: http-request set-src hdr_ip(x-forwarded-for,-1) if the peer is the load generator's address",
     ),
     tuning=(
@@ -98,6 +104,7 @@ SERVER = Server(
     sources=(
         "https://docs.haproxy.org/3.5/configuration.html#6",
         "https://www.haproxy.com/blog/accelerate-your-apis-by-using-the-haproxy-cache",
+        "https://docs.haproxy.org/3.5/configuration.html#9.2",
         "https://docs.haproxy.org/3.5/configuration.html#4.2-balance",
         "https://docs.haproxy.org/3.5/configuration.html#4.2-stick-table",
         "https://docs.haproxy.org/3.5/configuration.html#4.4-track-sc0",

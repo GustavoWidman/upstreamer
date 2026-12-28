@@ -57,7 +57,9 @@ def one(runner: Runner, server, sc, profile, label: str, binary: str, rep: int, 
     cpus = profile.loadgen_for(sc.client_heavy)
     try:
         runner.wait_ready(spec, scope, run_dir)
-        warm = loadgen_plan(sc, cpus, a.warmup, run_dir, "warmup", measured=False)
+        answer = runner.check_answer(spec, run_dir)
+        body_bytes = answer and answer["body_bytes"]
+        warm = loadgen_plan(sc, cpus, a.warmup, run_dir, "warmup", measured=False, body_bytes=body_bytes)
         run_pinned(warm.argv, cpus, warm.output, cwd=run_dir)
         pids = ",".join(map(str, scope.pids()))
         stat = [perf, "stat", "-x", ",", "-o", str(counts_file), "-e", EVENTS, "-p", pids, "--"]
@@ -77,7 +79,7 @@ def one(runner: Runner, server, sc, profile, label: str, binary: str, rep: int, 
             loader.wait()
             result = load.parse().as_dict()
         else:
-            load = loadgen_plan(sc, cpus, a.duration, run_dir, "load")
+            load = loadgen_plan(sc, cpus, a.duration, run_dir, "load", body_bytes=body_bytes)
             with open(load.output, "wb") as out:
                 subprocess.run(
                     [*stat, "taskset", "-c", t.cpulist(cpus), *load.argv], check=True, stdout=out,

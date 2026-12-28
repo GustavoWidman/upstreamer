@@ -20,6 +20,11 @@ def env(ctx) -> dict[str, str]:
     }
 
 
+DEFLATE = """LoadModule filter_module modules/mod_filter.so
+LoadModule deflate_module modules/mod_deflate.so
+AddOutputFilterByType DEFLATE text/html"""
+
+
 SERVER = Server(
     name="httpd",
     tool="httpd",
@@ -28,8 +33,10 @@ SERVER = Server(
     template="httpd.conf",
     argv=lambda ctx: [exe("httpd"), "-DFOREGROUND", "-f", str(ctx.config)],
     env=env,
-    features=frozenset({Feature.CACHE}),
+    features=frozenset({Feature.CACHE, Feature.GZIP}),
     feature_template="httpd-cache.conf",
+    feature_values=lambda ctx: {"gzip": DEFLATE if Feature.GZIP in ctx.features else ""},
+    stores_compressed=True,
     feature_tuning=(
         "cache: mod_cache with mod_cache_disk, the storage the caching guide describes for responses, in files under "
         "the run directory read through the page cache; CacheQuickHandler on (default) answers before any other phase",
@@ -37,6 +44,8 @@ SERVER = Server(
         "CacheDirLength 1; EnableSendfile On for cleartext hits, EnableMMAP on (default)",
         "cache: mod_cache_socache is the other storage; it copies each response out of a shared-memory segment under a mutex and "
         "is documented for small responses (CacheSocacheMaxSize 100 KB by default), so one storage could not run every scenario",
+        "cache-gzip: mod_deflate for text/html (AddOutputFilterByType) at zlib's default level. With CacheQuickHandler on, the "
+        "cache saves a response behind every content filter, so it stores the compressed body, by its Vary: Accept-Encoding",
     ),
     tuning=(
         "event MPM: StartServers = ServerLimit = profile vCPUs, ThreadLimit = ThreadsPerChild 1024, MaxRequestWorkers = MaxSpareThreads = vCPUs x 1024, MinSpareThreads 1 (no process churn)",
@@ -54,6 +63,7 @@ SERVER = Server(
         "https://httpd.apache.org/docs/2.4/caching.html",
         "https://httpd.apache.org/docs/2.4/mod/mod_cache.html",
         "https://httpd.apache.org/docs/2.4/mod/mod_cache_disk.html",
+        "https://httpd.apache.org/docs/2.4/mod/mod_deflate.html",
         "https://httpd.apache.org/docs/2.4/mod/event.html#asyncrequestworkerfactor",
         "https://httpd.apache.org/docs/2.4/mod/mpm_common.html",
         "https://httpd.apache.org/docs/2.4/misc/perf-tuning.html",

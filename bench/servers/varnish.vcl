@@ -4,3 +4,4 @@ backend origin {
     .host = "{{origin_host}}";
     .port = "{{origin_port}}";
 }
+{{gzip}}
