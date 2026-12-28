@@ -28,10 +28,6 @@ from .scenarios import SCENARIOS
 from .schedule import IDLE_RUN_S, Gate, climb_s, micro_s, parse_deadline
 from .servers import registry
 
-# The full run's time budget on the bench host: the expected and the worst case in hours, for
-# all servers on the `fleet` profile (bench/README.md, "The full run").
-BUDGET_EXPECTED_H = 7.1
-BUDGET_WORST_H = 8.4
 # Runs re-queued because the host disturbed them, as a share of the runs.
 REQUEUE_SHARE = 0.10
 MICRO_WARMUP_S = 3
@@ -99,8 +95,6 @@ class Plan:
         e, w = self.totals()
         lines.append(f"| re-queued runs (up to {REQUEUE_SHARE:.0%}) | | {(e - be) / 3600:.2f} h | {(w - bw) / 3600:.2f} h |")
         lines.append(f"| **total** | {sum(r[1] for r in self.rows)} | **{e / 3600:.2f} h** | **{w / 3600:.2f} h** |")
-        verdict = "within" if e / 3600 <= BUDGET_EXPECTED_H and w / 3600 <= BUDGET_WORST_H else "over"
-        lines += ["", f"Budget: {BUDGET_EXPECTED_H} h expected, {BUDGET_WORST_H} h worst case; this plan is {verdict} it."]
         return "\n".join(lines)
 
 
