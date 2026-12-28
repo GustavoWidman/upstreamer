@@ -758,7 +758,11 @@ fn a_file_that_changes_on_its_way_to_the_disk_cuts_one_response() {
         let _ends = Ends(&done);
         let cut = |i| {
             let path = format!("/{LONG}/changing{i}");
-            [(); 2].map(|()| get(&proxy, &path, "").cut)
+            [(); 2].map(|()| {
+                let got = get(&proxy, &path, "");
+                assert_eq!(got.status, 200, "file {i}: {}", got.head);
+                got.cut
+            })
         };
         (0..ROUNDS).map(cut).collect()
     });
