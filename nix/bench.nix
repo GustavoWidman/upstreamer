@@ -94,6 +94,8 @@
         cmakeFlags = [
           (lib.cmakeBool "BUILD_TESTING" false)
           (lib.cmakeBool "BUILD_REGRESSION_TESTING" false)
+          # Left to itself it reads the host's /usr/include, which a sandboxed build does not have.
+          (lib.cmakeFeature "ENABLE_TPROXY" "NO")
         ];
         # The directories it writes to belong to an installed service. The harness gives each run its own.
         postInstall = "rm -rf $out/var";
