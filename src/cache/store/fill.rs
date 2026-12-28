@@ -215,8 +215,8 @@ impl<M: Meta> Store<M> {
 }
 
 impl<M: Meta> FillGuard<M> {
-    #[cfg(test)]
-    pub(super) fn version(&self) -> u64 {
+    /// Names the fill among those of its URI.
+    pub fn version(&self) -> u64 {
         self.version
     }
 

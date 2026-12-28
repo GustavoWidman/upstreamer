@@ -27,7 +27,8 @@ fn content(version: u64, len: usize) -> Vec<u8> {
     bytes
 }
 
-/// An origin with a file of `len` bytes at each `/<len>/<kind>`.
+/// An origin with a file of `len` bytes at each `/<len>/<kind>`. One whose kind starts with
+/// `changing` is another once its first slice was asked for.
 struct Files {
     origin: Origin,
     /// The Range of each request, or its method and what else it asked.
@@ -53,10 +54,14 @@ impl Files {
                 let line = condition.map_or(range.to_owned(), |tag| format!("{range} {tag}"));
                 asked.lock().unwrap().push(line);
                 let _open = (range == slice(3)).then(|| gate.lock().unwrap());
-                match down.load(SeqCst) {
-                    true => b"HTTP/1.1 503 Down\r\nContent-Length: 0\r\n\r\n".to_vec(),
-                    false => answer(request, version.load(SeqCst), lines),
+                if down.load(SeqCst) {
+                    return b"HTTP/1.1 503 Down\r\nContent-Length: 0\r\n\r\n".to_vec();
                 }
+                let answer = answer(request, version.load(SeqCst), lines);
+                if request.line().contains("/changing") && range == slice(0) {
+                    version.fetch_add(1, SeqCst);
+                }
+                answer
             }
         });
         Files {
@@ -724,6 +729,52 @@ fn slices_on_disk_outlive_a_restart() {
         LONG,
         LONG - 9..LONG,
     );
+}
+
+/// The disk has much to write, so what is stored of a file is not there yet when the file is another
+/// already: one response is cut, and not the next with it.
+#[test]
+fn a_file_that_changes_on_its_way_to_the_disk_cuts_one_response() {
+    const ROUNDS: usize = 40;
+    let (files, others) = (Files::lasting(), Files::lasting());
+    let dir = tempfile::tempdir().unwrap();
+    let top = json!({ "cache": { "path": dir.path(), "size": "256MiB", "maxObject": "8MiB" } });
+    let busy = json!({
+        "when": { "path": "/4000000/*" },
+        "proxy": { "to": others.origin.url(), "cache": {} },
+    });
+    let proxy = Proxy::start_with(support::site(json!([busy, files.step()])), top);
+    let done = AtomicBool::new(false);
+    let rounds: Vec<_> = std::thread::scope(|scope| {
+        for client in 0..4 {
+            let (proxy, done) = (&proxy, &done);
+            scope.spawn(move || {
+                let mut paths = (0..).map(|i| format!("/4000000/{client}-{i}"));
+                while !done.load(SeqCst) {
+                    get(proxy, &paths.next().unwrap(), "");
+                }
+            });
+        }
+        let _ends = Ends(&done);
+        let cut = |i| {
+            let path = format!("/{LONG}/changing{i}");
+            [(); 2].map(|()| get(&proxy, &path, "").cut)
+        };
+        (0..ROUNDS).map(cut).collect()
+    });
+    // Where the disk has too much to write already, a file is forwarded as it comes.
+    assert!(rounds.contains(&[true, false]), "no file was cut");
+    let both = rounds.iter().filter(|cut| **cut == [true, true]).count();
+    assert_eq!(both, 0, "of {ROUNDS} files were cut twice");
+}
+
+/// Ends what others do meanwhile, also if what it is meanwhile of fails.
+struct Ends<'a>(&'a AtomicBool);
+
+impl Drop for Ends<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, SeqCst);
+    }
 }
 
 /// A client that reads slowly holds one slice, not the file.

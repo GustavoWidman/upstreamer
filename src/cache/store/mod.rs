@@ -353,6 +353,12 @@ impl<M: Meta> Store<M> {
         self.forget(gone);
     }
 
+    /// Has nothing stored of the fill of that [version](FillGuard::version), if it is still in
+    /// flight. A response that waits for the disk is, and no lookup finds it.
+    pub fn withdraw(&self, uri: u64, version: u64) {
+        self.shard(uri).lock().leave(version);
+    }
+
     /// Removes every object and every fill, and gives the memory back to the system as it comes
     /// free. The next fill takes some again.
     pub fn clear(&self) {

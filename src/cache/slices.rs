@@ -175,6 +175,8 @@ pub(super) struct More {
 /// A file whose slices are stored.
 pub(super) struct Kept {
     pub file: File,
+    /// Of the object that has the file, or of the fill that will store it.
+    pub version: u64,
     pub freshness: Freshness,
     pub cache: Rc<CoreCache>,
 }
