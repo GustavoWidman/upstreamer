@@ -246,7 +246,7 @@ Non-terminal, in the order they take effect:
 | `tryFiles` | `{ root, paths }` | rewrites the path to the first of `paths` that exists under `root`. No change if none |
 | `headers` | `{ Name = template or false }` | response header edits, applied after the handler wrote its headers |
 | `requestHeaders` | `{ Name = template or false }` | request header edits, before the handler runs |
-| `encode` | list of `br`, `zstd`, `gzip` | encodings a response may be compressed with, in preference order. A body that streams (from an origin, or a file too large to hold in memory) keeps a compressor until its end: a core runs at most 32 such zstd streams and 256 gzip ones at once, and a response beyond that goes out uncompressed |
+| `encode` | list of `br`, `zstd`, `gzip` | encodings a response may be compressed with, in preference order. A body that streams (from an origin, or a file too large to hold in memory) keeps a compressor until its end: a core runs at most 32 such zstd streams and 256 gzip ones at once, and a response beyond that goes out uncompressed. What it makes of a response from the [cache](#response-cache) is stored beside it |
 | `routes` | list of steps | runs the steps in order |
 | `firstOf` | list of steps | runs only the first step whose `when` holds |
 | `include` | absolute path | splices the steps of a [fragment](#fragments) here |
@@ -644,6 +644,14 @@ A hit runs the same steps as any request: it takes from a `limit`, `headers` edi
 compresses it for its client. What is stored is the response as the origin sent it. `cache` is not
 allowed inside an error route.
 
+**What `encode` makes of a stored body is stored too**, once for each coding that clients ask for,
+so a page is compressed for one hit and not for each. A body up to 64 KiB is compressed for the
+first client that takes that coding. A longer one is compressed beside the requests, and until that
+is done each response is compressed as it is sent. Such a copy takes its place in `size` and counts
+as an object in the metrics. It is good for as long as the body it was made of: a response that the
+origin confirms keeps its copies, and those of one that was replaced or removed are never served
+again and make way in their turn.
+
 A reload keeps a cache in memory unless `cache.size` changes. When the memory is full, the oldest
 responses go, except those that were used since they were stored. The memory of a response that a
 client is still reading is not given to others, so **enough very slow downloads at once keep new
@@ -680,12 +688,12 @@ cache = true
 ```
 
 The directory is made if it is not there, for the user upstreamer runs as and nobody else. The
-bodies are in it as the origin sent them, and after a stop so are the heads and the keys, with the
-values that `by` and the config's own headers put into those. In a systemd unit with `DynamicUser`
-or `ProtectSystem`, `CacheDirectory=upstreamer` with `CacheDirectoryMode=0700` gives the service
-`/var/cache/upstreamer` for itself. Without the mode everyone may read it, and whoever can read the
-file `lock` there can hold it, which leaves the proxy without its cache. On NixOS the module does
-that for any `path` under `/var/cache/`.
+bodies are in it as the origin sent them or compressed, and after a stop so are the heads and the
+keys, with the values that `by` and the config's own headers put into those. In a systemd unit with
+`DynamicUser` or `ProtectSystem`, `CacheDirectory=upstreamer` with `CacheDirectoryMode=0700` gives
+the service `/var/cache/upstreamer` for itself. Without the mode everyone may read it, and whoever
+can read the file `lock` there can hold it, which leaves the proxy without its cache. On NixOS the
+module does that for any `path` under `/var/cache/`.
 
 **Nobody else may write to the directory**, or they choose what is served. For a service with a
 dynamic user, a directory elsewhere belongs to a group of its own with mode `0770`, and the unit has
@@ -701,9 +709,10 @@ small responses more `memory`. On top of that, each worker keeps up to 8 MiB of 
 the disk. The system keeps files in the memory that nothing else needs, so what
 is asked for often is not read from the disk each time.
 
-A body over 16 MiB (or an 8th of `size`) whose length the origin does not give is not stored. Nor is
-what arrives faster than the disk takes it, which `upstreamer_cache_no_room_total` counts. Requests
-that wait for a response which the disk is slow to take ask the origin after a tenth of a second.
+A body over 16 MiB (or an 8th of `size`) whose length the origin does not give is not stored, and
+neither is a compressed copy as long as that. Nor is what arrives faster than the disk takes it,
+which `upstreamer_cache_no_room_total` counts. Requests that wait for a response which the disk is
+slow to take ask the origin after a tenth of a second.
 
 **Every file is open** as long as its responses are stored. Short bodies share files, and a long one
 has a file of its own: from 16 MiB on, or a 256th of `size` if that is less. In a cache under

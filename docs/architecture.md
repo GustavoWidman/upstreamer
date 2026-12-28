@@ -100,6 +100,7 @@ command line.
 | `src/encode.rs` | dynamic compression |
 | `src/cache/policy.rs` | the rules of a shared cache, without IO or a clock: what may be stored, freshness and age, stale answers, the merge of a 304, Vary, `Cache-Status` |
 | `src/cache/answer.rs` | a request's way through the cache: the key, hits, the one request that asks the origin for all, stale answers, invalidation |
+| `src/cache/compressed.rs` | what an `encode` step makes of a stored body, stored as an object of its own |
 | `src/cache/copy.rs`, `record.rs` | an origin's body copied for the store as it passes to the client; the stored form of a head |
 | `src/cache/store/` | the store: a mapping of a fixed size in segments, the index in shards, each core's view of it, fills, eviction. It knows nothing of HTTP |
 | `src/cache/store/disk/` | bodies in files, and the thread that does all that is done to them: writing, eviction, the index a stop or a handover leaves, what a process that has handed over still invalidates |
@@ -230,6 +231,15 @@ generation to the next one when the size is the same, or for one on disk the pat
 thread shuts a store down when a reload replaces it and when a handover leaves it behind, so the
 memory goes back while the old process drains. A revalidation in the background is a task of the
 core, belongs to no client and ends after 60 seconds, and a core has at most 64 of them.
+
+A compressed copy of a stored body is an object like any other, under a key that no request can have:
+the coding, and the segment and the place in it that the body has (`Object::body_name`). No segment
+gets the number of an earlier one, so the name says which bytes the copy was made of, and nothing has
+to look for the copies of a response that goes. `answer` finds the stored response and hands it to
+`pipeline::finalize` with the body (`cache::Original`), since only there is it known what the client
+takes. A body in one piece is compressed at once. A longer one is compressed by a background task of
+the core, which lets other tasks run between two pieces, while the response goes through a compressor
+of its own.
 
 ### Bodies on disk
 
