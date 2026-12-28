@@ -392,16 +392,17 @@ fn a_reload_to_a_far_smaller_size_goes_on_storing() {
     }
 }
 
-/// Each long body has a file of its own, and a connection needs a descriptor too.
+/// Each long body has a file of its own, and a connection needs a descriptor too. A few of the
+/// limit are for what the program that runs the tests leaves open in its children, as nix does.
 #[test]
 fn the_files_leave_descriptors_for_clients() {
     let pages = Pages::lasting();
     let dir = tempfile::tempdir().unwrap();
-    let proxy = Proxy::start_limited(64, 64, pages.site(), on_disk(dir.path()));
+    let proxy = Proxy::start_limited(72, 72, pages.site(), on_disk(dir.path()));
     pages.opened(&proxy);
     for i in 0..40 {
         get(&proxy, &format!("/{}/{i}", 1_100_000));
-        assert!(segments(dir.path()).len() <= 32);
+        assert!(segments(dir.path()).len() <= 36);
     }
     stored(&proxy, "/1100000/39");
     let mut clients: Vec<_> = (0..8).map(|_| proxy.client()).collect();
