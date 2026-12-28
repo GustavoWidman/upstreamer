@@ -150,6 +150,7 @@ def summarize(records: list[dict]) -> dict:
                 "runs": len(recs),
                 "rps_median": _median([x.get("rps") for x in res]),
                 "bytes_per_s_median": _median([x.get("bytes_per_s") for x in res]),
+                "bytes_per_response_median": _median([x["bytes"] / x["requests"] for x in res if x.get("requests") and "bytes" in x]),
                 "p50_ms_median": _median([(x.get("latency") or {}).get("p50_ms") for x in res]),
                 "p99_ms_median": _median([(x.get("latency") or {}).get("p99_ms") for x in res]),
                 "p999_ms_median": _median([(x.get("latency") or {}).get("p999_ms") for x in res]),
@@ -282,8 +283,8 @@ def markdown(summary: dict) -> str:
         where = g["profile"] if g.get("path", LOOPBACK.name) == LOOPBACK.name else f"{g['profile']} / {g['path']} path"
         title = f"## {g['scenario']} v{g['scenario_version']} / {where} / {g['mode']} loop"
         lines += [title, "", sc.description + ".", ""]
-        lines.append("| server | median | range | n | bad | p50 | p99 | p99.9 | proxy util | proxy CPU us/req | loadgen util max | flags |")
-        lines.append("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+        lines.append("| server | median | range | n | bad | p50 | p99 | p99.9 | proxy util | proxy CPU us/req | bytes/resp | loadgen util max | flags |")
+        lines.append("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
         order = sorted(
             g["servers"].items(),
             key=lambda kv: (kv[1].get("median") is None, -(kv[1].get("median") or 0) if kv[1]["metric"] == "rps" else (kv[1].get("median") or 0)),
@@ -303,10 +304,11 @@ def markdown(summary: dict) -> str:
             pu = st.get("proxy_util_median")
             lu = st.get("loadgen_util_max")
             cpr = st.get("proxy_cpu_us_per_req_median")
+            size = st.get("bytes_per_response_median")
             flags = ", ".join(f"{k}x{v}" for k, v in sorted(st["flags"].items()))
             lines.append(
                 f"| {name}{mark} | {_fmt(metric, st.get('median'))} | {rng} | {st['n']} | {st['invalid']} | {ms('p50_ms_median')} | {ms('p99_ms_median')} | {ms('p999_ms_median')} | "
-                f"{f'{pu:.2f}' if pu is not None else '-'} | {f'{cpr:.1f}' if cpr is not None else '-'} | {f'{lu:.2f}' if lu is not None else '-'} | {flags} |"
+                f"{f'{pu:.2f}' if pu is not None else '-'} | {f'{cpr:.1f}' if cpr is not None else '-'} | {f'{size:,.0f}' if size else '-'} | {f'{lu:.2f}' if lu is not None else '-'} | {flags} |"
             )
         notes = [f"{name} is experimental here: {st['experimental']}." for name, st in order if st.get("experimental")]
         if notes:
