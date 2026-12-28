@@ -693,6 +693,29 @@ fn a_response_that_waits_for_the_disk_holds_others_up_for_a_moment_only() {
     });
 }
 
+#[test]
+fn a_response_withdrawn_on_its_way_to_the_disk_is_not_stored() {
+    let store = store();
+    let local = Local::new(store.clone());
+    let go = hold(&store);
+    let versions = [1, 2].map(|uri| {
+        let mut guard = lead(&store, uri);
+        let version = guard.version();
+        assert!(guard.head(b"head", 7, None) && guard.push(b"body"));
+        assert!(guard.publish(every));
+        version
+    });
+    store.withdraw(1, versions[0]);
+    drop(go);
+    flush(&store);
+    assert!(get(&local, 1).is_none());
+    let stored = get(&local, 2).unwrap();
+    assert_eq!(stored.version(), versions[1]);
+    // It is on its way no more.
+    store.withdraw(2, versions[1]);
+    assert!(get(&local, 2).is_some());
+}
+
 fn follow_over(store: &Arc<Store<u32>>, uri: u64, old: Option<&Object<u32>>) -> Follow<u32> {
     match store.fill(uri, b"key", 0, old, every, every) {
         Role::Follow(follow) => follow,

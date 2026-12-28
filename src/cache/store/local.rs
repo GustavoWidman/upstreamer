@@ -55,6 +55,11 @@ impl<M> Object<M> {
         &self.slot.meta
     }
 
+    /// Of the fill that stored it, or that gave it its head since.
+    pub fn version(&self) -> u64 {
+        self.slot.version
+    }
+
     /// Bytes this has read from the disk.
     fn read_len(&self) -> usize {
         match &self.body {

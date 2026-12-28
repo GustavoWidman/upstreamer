@@ -645,6 +645,7 @@ impl<'a> Step<'a> {
             Ok((freshness, vary)) => {
                 let file = Kept {
                     file: File::new(part.len, size),
+                    version: guard.version(),
                     freshness,
                     cache: self.cache.clone(),
                 };
@@ -1024,6 +1025,7 @@ impl<'a> Step<'a> {
             (Some(range), Some(file)) => {
                 let kept = Kept {
                     file,
+                    version: object.version(),
                     freshness: *object.meta(),
                     cache: self.cache.clone(),
                 };
@@ -1141,26 +1143,31 @@ impl Asker {
         step.is_some_and(|step| step.storable(self.query.asked, head, 0, arrival).is_ok())
     }
 
-    /// The origin has another file than `kept`, which is removed if it is still the one stored. A
-    /// file that is another so soon may be one that the origins do not agree on, and each response
-    /// would be cut: requests for it are forwarded as they come for a while, and those for one that
-    /// is not stored.
+    /// The origin has another file than `kept`, which is not stored from here on. A file that is
+    /// another so soon may be one that the origins do not agree on, and each response would be cut:
+    /// requests for it are forwarded as they come for a while, and those for one that is not stored.
     pub fn changed(&self, kept: Option<&Kept>) {
         let key = self.ex.arena.get(self.query.key);
+        let url = &key[self.query.url..];
+        if let Some(kept) = kept {
+            // Before the lookups: it may be on its way to the disk, and none finds it until then.
+            let store = &kept.cache.shared.store;
+            store.withdraw(store.hash(url), kept.version);
+        }
         let current = self.core.snapshot();
         for cache in [&self.snap.cache, &current.cache].into_iter().flatten() {
             let (store, local) = (&cache.shared.store, &cache.local);
-            let uri = store.hash(&key[self.query.url..]);
+            let uri = store.hash(url);
             if let Some(Kept {
                 file, freshness, ..
             }) = kept
             {
-                let object = local.lookup(uri, key, answers(&self.ex, self.query.asked));
-                let same = |o: &Rc<Object>| local.read(o) && File::of(o) == Some(*file);
-                let Some(object) = object.filter(same) else {
-                    continue;
-                };
-                store.remove(&object);
+                match local.lookup(uri, key, answers(&self.ex, self.query.asked)) {
+                    Some(o) if local.read(&o) && File::of(&o) == Some(*file) => store.remove(&o),
+                    // Another took its place.
+                    Some(_) => continue,
+                    None => {}
+                }
                 if self.core.clock.unix.get() - freshness.received >= SOON {
                     continue;
                 }
