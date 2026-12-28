@@ -1404,6 +1404,7 @@ pub(crate) mod testing {
     use super::*;
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
     struct Counting;
@@ -1620,19 +1621,17 @@ pub(crate) mod testing {
         addr
     }
 
+    /// An address that nobody listens on. Its port is below those that a system gives to a
+    /// connection, so none of another test takes it before a server of this one does.
     pub fn free_addr() -> SocketAddr {
-        static GIVEN: Mutex<std::collections::BTreeSet<u16>> =
-            Mutex::new(std::collections::BTreeSet::new());
+        const PORTS: u32 = 20_000;
+        static GIVEN: AtomicU32 = AtomicU32::new(0);
         loop {
-            let addr = std::net::TcpListener::bind("127.0.0.1:0")
-                .unwrap()
-                .local_addr()
-                .unwrap();
-            if GIVEN
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(addr.port())
-            {
+            // Other test processes run beside this one, and start elsewhere.
+            let at = std::process::id().wrapping_mul(641);
+            let at = at.wrapping_add(GIVEN.fetch_add(1, Ordering::Relaxed));
+            let addr = SocketAddr::from(([127, 0, 0, 1], (10_000 + at % PORTS) as u16));
+            if std::net::TcpListener::bind(addr).is_ok() {
                 return addr;
             }
         }
