@@ -914,29 +914,21 @@ fn a_byte_does_not_cost_a_file() {
             }
         }
     });
-    let cost = |cache: Value| {
-        let step = json!({ "proxy": { "to": origin.url(), "cache": cache } });
-        let top = json!({ "cache": { "size": "64MiB", "maxObject": "256KiB" } });
-        let proxy = Proxy::start_with(support::site(json!([step])), top);
-        sent.store(0, SeqCst);
-        for i in 0..4 {
-            let mut client = proxy.client();
-            let last = LEN - 1;
-            let request =
-                format!("GET /?{i} HTTP/1.1\r\nHost: test\r\nRange: bytes={last}-\r\n\r\n");
-            client.send(request.as_bytes()).unwrap();
-            client.head().unwrap();
-            client.bytes(1);
-        }
-        std::thread::sleep(Duration::from_millis(300));
-        sent.load(SeqCst) >> 20
-    };
-    let plain = cost(json!({}));
-    let sliced = cost(json!({ "slice": "64KiB" }));
-    assert!(
-        sliced <= 2 * plain + 1,
-        "{sliced} MiB, without `slice` {plain}"
-    );
+    let step = json!({ "proxy": { "to": origin.url(), "cache": { "slice": "64KiB" } } });
+    let top = json!({ "cache": { "size": "64MiB", "maxObject": "256KiB" } });
+    let proxy = Proxy::start_with(support::site(json!([step])), top);
+    for i in 0..4 {
+        let mut client = proxy.client();
+        let last = LEN - 1;
+        let request = format!("GET /?{i} HTTP/1.1\r\nHost: test\r\nRange: bytes={last}-\r\n\r\n");
+        client.send(request.as_bytes()).unwrap();
+        client.head().unwrap();
+        client.bytes(1);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    // What the connections hold on their way, a few MiB each at most.
+    let sent = sent.load(SeqCst) as usize;
+    assert!(sent < LEN, "{sent} bytes for 4 of them");
 }
 
 /// An origin that compresses a file for whoever takes that, whole and with another ETag, and does
