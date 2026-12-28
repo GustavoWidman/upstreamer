@@ -120,6 +120,9 @@ class Server:
     experimental: dict[Feature | C, str] = field(default_factory=dict)
     # The program that runs the cache scenarios, where the usual one has no cache built in.
     cache_tool: str | None = None
+    # Whether its cache keeps the compressed body, so that a hit costs no compression, or keeps the
+    # origin's and compresses each hit; None for a server that does not compress what it caches.
+    stores_compressed: bool | None = None
     # A cache rather than a general proxy: it runs the cache scenarios and nothing else.
     cache_only: bool = False
     # A control of the page loads: it runs those and nothing else, and only when named.
@@ -141,6 +144,11 @@ class Server:
         """Whether it runs loads that all reach the origin over the capability's protocol."""
         return self.supports(capability) and not self.cache_only
 
+    @property
+    def caches_only(self) -> bool:
+        """Whether it has a config for the cache scenarios and for no other feature."""
+        return self.features <= {Feature.CACHE, Feature.GZIP}
+
     def runs(self, scenario: Scenario) -> bool:
         return self.not_applicable_reason(scenario) is None
 
@@ -156,7 +164,7 @@ class Server:
         if not self.supports(scenario.requires):
             return self.not_applicable.get(scenario.requires, "not supported")
         missing = sorted(scenario.features - self.features)
-        if missing and self.features <= {Feature.CACHE}:
+        if missing and not scenario.cached and self.caches_only:
             return NO_FEATURES
         if missing:
             return "; ".join(f"{f}: {self.feature_na.get(f, 'not supported')}" for f in missing)

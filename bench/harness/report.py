@@ -151,6 +151,7 @@ def summarize(records: list[dict]) -> dict:
                 "rps_median": _median([x.get("rps") for x in res]),
                 "bytes_per_s_median": _median([x.get("bytes_per_s") for x in res]),
                 "bytes_per_response_median": _median([x["bytes"] / x["requests"] for x in res if x.get("requests") and "bytes" in x]),
+                "body_bytes_median": _median([(r.get("answer") or {}).get("body_bytes") for r in valid]),
                 "p50_ms_median": _median([(x.get("latency") or {}).get("p50_ms") for x in res]),
                 "p99_ms_median": _median([(x.get("latency") or {}).get("p99_ms") for x in res]),
                 "p999_ms_median": _median([(x.get("latency") or {}).get("p999_ms") for x in res]),

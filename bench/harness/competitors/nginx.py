@@ -37,6 +37,8 @@ def features(ctx: Context) -> dict[str, str]:
             "    open_file_cache max=20000 inactive=60m;",
         ]
         location.append("            proxy_cache responses;")
+    if F.GZIP in f:
+        http += ["    gzip on;", "    gzip_proxied any;", "    gzip_vary on;"]
     if F.METRICS in f:
         servers.append(
             f"    server {{\n        listen {v['host']}:{v['admin_port']};\n"
@@ -70,6 +72,7 @@ SERVER = Server(
     features=frozenset(Feature),
     feature_template="nginx-features.conf",
     feature_values=features,
+    stores_compressed=False,
     feature_tuning=(
         "balanced cells: both origin addresses in the upstream block (round robin by default), least_conn, "
         "or hash $http_x_client consistent (ketama); passive health at its defaults (max_fails 1, fail_timeout 10s)",
@@ -81,6 +84,9 @@ SERVER = Server(
         "keys), max_size 1g, inactive 60m, use_temp_path off; no min_uses, so the first response is stored",
         "cache: open_file_cache keeps the cache files' descriptors; sendfile and tcp_nopush as in the usual config, so "
         "cleartext hits go out by sendfile; TLS hits are read into buffers, as kernel TLS is off in every server",
+        "cache-gzip: gzip on with gzip_proxied any and gzip_vary on; gzip_comp_level at its default of 1, gzip_types at its "
+        "default of text/html. The cache holds the origin's body and each hit is compressed: gzip is a filter behind the "
+        "cache, and its documentation has no way to store what it made short of a second server in front",
         "trusted: realip with set_real_ip_from <the load generator's address> and real_ip_header X-Forwarded-For",
     ),
     sources=(
@@ -91,6 +97,7 @@ SERVER = Server(
         "https://nginx.org/en/docs/http/ngx_http_realip_module.html",
         "https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_cache_path",
         "https://nginx.org/en/docs/http/ngx_http_core_module.html#open_file_cache",
+        "https://nginx.org/en/docs/http/ngx_http_gzip_module.html",
         "https://blog.nginx.org/blog/nginx-caching-guide",
         "https://www.f5.com/company/blog/nginx/tuning-nginx",
         "https://www.f5.com/company/blog/nginx/socket-sharding-nginx-release-1-9-1",

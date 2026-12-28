@@ -32,6 +32,7 @@ class Feature(StrEnum):
     METRICS = "metrics"  # request metrics collected and scraped during the run
     TRUSTED = "trusted"  # the client address taken from X-Forwarded-For of a trusted peer
     CACHE = "cache"  # responses stored on their first request and answered from the store
+    GZIP = "gzip"  # responses compressed with gzip for a client that accepts it
 
 
 LB = frozenset({Feature.LB_ROUND_ROBIN, Feature.LB_LEAST, Feature.LB_HASH})
@@ -114,6 +115,16 @@ class Scenario:
     @property
     def cached(self) -> bool:
         return Feature.CACHE in self.features
+
+    @property
+    def encoding(self) -> str | None:
+        """What the clients accept (Accept-Encoding) and the server must compress with; a
+        response's size is then the server's own, and `response_bytes` that of the page in it."""
+        return "gzip" if Feature.GZIP in self.features else None
+
+    def object_path(self, object_id: int) -> str:
+        """The object `object_id` of a cache scenario."""
+        return (page_path if self.encoding else cache_path)(object_id, self.response_bytes)
 
     @property
     def balanced(self) -> bool:
@@ -345,13 +356,18 @@ def cache_path(object_id: int, nbytes: int) -> str:
     return f"/cache/{object_id}/{nbytes}"
 
 
+def page_path(object_id: int, nbytes: int) -> str:
+    """The origin's cacheable page `object_id`: `nbytes` of HTML that compress as a web page does."""
+    return f"/page/{object_id}/{nbytes}"
+
+
 def _cached(
     name: str, description: str, endpoint: Endpoint, protocol: Protocol, nbytes: int, connections: int,
-    streams: int = 1, objects: int = 1, version: int = 1,
+    streams: int = 1, objects: int = 1, version: int = 1, gzip: bool = False,
 ) -> Scenario:
     return Scenario(
-        name, version, description, endpoint, protocol, cache_path(0, nbytes), nbytes, connections, streams,
-        features=frozenset({Feature.CACHE}), objects=objects,
+        name, version, description, endpoint, protocol, (page_path if gzip else cache_path)(0, nbytes), nbytes,
+        connections, streams, features=frozenset({Feature.CACHE} | ({Feature.GZIP} if gzip else set())), objects=objects,
     )
 
 
@@ -365,6 +381,12 @@ CACHE_SCENARIOS = (
     _cached(
         "cache-64k", "HTTP/1.1 over TLS 1.3, keep-alive, 32 connections, one 64 KiB response from the cache",
         Endpoint.TLS, Protocol.H1, MEDIUM, 32,
+    ),
+    _cached(
+        "cache-gzip",
+        "HTTP/1.1 over TLS 1.3, keep-alive, 32 connections, one 64 KiB page of HTML from the cache, compressed with "
+        "gzip for clients that accept it",
+        Endpoint.TLS, Protocol.H1, MEDIUM, 32, gzip=True,
     ),
     _cached("cache-1m", "large-response, one 1 MiB response from the cache", Endpoint.TLS, Protocol.H1, LARGE, 32),
     _cached(

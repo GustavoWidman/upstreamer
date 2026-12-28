@@ -18,6 +18,9 @@ def _argv(ctx: Context) -> list[str]:
     (etc / "remap.config").write_text(f"map / http://{ctx.origin_host}:{t.ORIGIN_PORT}/\n")
     (etc / "storage.config").write_text(f"{ctx.cache_dir} 1G\n")
     (etc / "ssl_multicert.config").write_text(f"dest_ip=* ssl_cert_name={ctx.cert} ssl_key_name={ctx.key}\n")
+    if Feature.GZIP in ctx.features:
+        (etc / "compress.config").write_text("cache true\ncompressible-content-type text/*\n")
+        (etc / "plugin.config").write_text(f"compress.so {etc / 'compress.config'}\n")
     # Without this file no client may connect.
     (etc / "ip_allow.yaml").write_text("ip_allow:\n  - {apply: in, ip_addrs: 0/0, action: allow, methods: ALL}\n")
     layout = {
@@ -44,7 +47,8 @@ SERVER = Server(
     not_applicable={},
     experimental={C.H3: "Traffic Server's documentation calls its QUIC support experimental and not ready for production"},
     template=None,
-    features=frozenset({Feature.CACHE}),
+    features=frozenset({Feature.CACHE, Feature.GZIP}),
+    stores_compressed=True,
     feature_template="trafficserver.yaml",
     argv=_argv,
     env=_env,
@@ -53,6 +57,8 @@ SERVER = Server(
         "exec_thread.listen 1, a SO_REUSEPORT listener per thread",
         "cache: ram_cache.size 1 GiB (default about 10 MB per GB of storage) over a 1 GiB storage file, which Traffic "
         "Server cannot run without; ram_cache_cutoff 4 MiB, LRU with its seen filter (defaults)",
+        "cache-gzip: the compress plugin with cache true, which stores the body it compressed, for text/*: the documentation "
+        "calls that type the default, but 10.2.2 compresses nothing unless one is set; gzip-compression-level at its default of 6",
         "reverse proxy with one remap rule; logging off; TLS 1.3 only",
         "HTTP/3 through OpenSSL's own QUIC, one listener per thread (default)",
     ),
@@ -60,5 +66,6 @@ SERVER = Server(
         "https://docs.trafficserver.apache.org/en/10.2.x/admin-guide/performance/index.en.html",
         "https://docs.trafficserver.apache.org/en/10.2.x/admin-guide/files/records.yaml.en.html",
         "https://docs.trafficserver.apache.org/en/10.2.x/admin-guide/storage/index.en.html",
+        "https://docs.trafficserver.apache.org/en/10.2.x/admin-guide/plugins/compress.en.html",
     ),
 )

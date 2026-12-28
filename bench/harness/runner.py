@@ -2,7 +2,9 @@
 scenario, every server in rotated round-robin order, one JSONL record per run.
 """
 
+import base64
 import datetime as dt
+import gzip
 import json
 import math
 import os
@@ -12,6 +14,7 @@ import subprocess
 import threading
 import time
 import uuid
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,6 +36,7 @@ from .scenarios import (
     METRICS_SCRAPE_S,
     SMALL,
     STATIC_FILE,
+    Endpoint,
     Feature,
     Scenario,
 )
@@ -64,6 +68,8 @@ RATE_MISS = 0.95
 READY_TIMEOUT = 45.0
 # Each origin address of a balanced scenario must take at least this share of the requests.
 BALANCE_SHARE_MIN = 0.2
+# Requests whose answers are read whole before the window of a scenario with an encoding.
+ANSWERS = 16
 # Passes over a cache scenario's objects before a server that still asks the origin fails.
 CACHE_FILL_PASSES_MAX = 10
 # The longest a pass may take on a path without delay. caddy is the slowest to fill: its plugin
@@ -214,7 +220,8 @@ def probe(
     scenario: Scenario, port_override: int | None, workdir: Path, net: Network | None = None, host: str | None = None
 ) -> str | None:
     """Return None when 4 requests on the scenario's protocol and path all
-    succeed with the expected body size, else a reason."""
+    succeed with the expected body size, else a reason. A compressed body has the size its server
+    gives it, which Runner.check_answer looks at."""
     net = net or Network()
     slow = probe_transfer_s(scenario, net)
     argv = [tool("h2load").exe("h2load"), "-n", "4", "-c", "1", "-T", str(5 + math.ceil(slow)),
@@ -230,6 +237,8 @@ def probe(
             line.strip() for line in out.splitlines() if line.startswith(("requests:", "status codes:"))
         )
     data = loadgen._num(r"\((\d+)\) data", out, -1)
+    if scenario.encoding:
+        return None if data > 0 else "probe got empty bodies"
     if data != 4 * scenario.response_bytes:
         return f"probe body size {data / 4:.0f} != {scenario.response_bytes}"
     return None
@@ -240,9 +249,32 @@ def cache_missed(origin_requests: int, requests: int) -> bool:
     return origin_requests > CACHE_ORIGIN_SHARE_MAX * requests
 
 
+def judge_answers(answers: list[dict], page: bytes, encoding: str) -> dict:
+    """What a server answers in a scenario with an encoding: the size of its compressed body and
+    its headers. Raises unless every answer is a 200 that names the encoding and unpacks to the
+    origin's `page`, and all have the same size, which the window then holds each response to."""
+    for a in answers:
+        headers = {k.lower(): v for k, v in a["headers"]}
+        got = headers.get("content-encoding")
+        if a["status"] != 200:
+            raise RuntimeError(f"answered {a['status']}")
+        if got != encoding:
+            raise RuntimeError(f"answered with content-encoding {got}, not {encoding}, in {len(a['body'])} bytes")
+        try:
+            unpacked = gzip.decompress(a["body"])
+        except (OSError, EOFError, zlib.error) as e:
+            raise RuntimeError(f"answered a body that is not {encoding}: {e}") from None
+        if unpacked != page:
+            raise RuntimeError(f"answered {len(unpacked)} bytes that are not the origin's {len(page)}")
+    sizes = sorted({len(a["body"]) for a in answers})
+    if len(sizes) != 1:
+        raise RuntimeError(f"answered one page in different sizes: {sizes}")
+    return {"body_bytes": sizes[0], "headers": answers[-1]["headers"]}
+
+
 def fill_pass(scenario: Scenario, workdir: Path, net: Network, host: str, first: int = 0) -> None:
     """Request every object of a cache scenario once, over its protocol; raise unless each answer
-    is a 2xx of the right size."""
+    is a 2xx of the right size (of any size where the server compresses it)."""
     procs = []
     for i, (argv, requests) in enumerate(loadgen.fill_plans(scenario, workdir, host, first)):
         out = workdir / f"fill-{i}.out"
@@ -255,7 +287,7 @@ def fill_pass(scenario: Scenario, workdir: Path, net: Network, host: str, first:
     try:
         for proc, out, requests in procs:
             proc.wait(max(0.0, deadline - time.monotonic()))
-            failure = loadgen.answered(out.read_text(errors="replace"), requests, scenario.response_bytes)
+            failure = loadgen.answered(out.read_text(errors="replace"), requests, None if scenario.encoding else scenario.response_bytes)
             if failure is not None:
                 raise RuntimeError(f"filling the cache: {failure or 'h2load printed no summary'} (see {out})")
     except subprocess.TimeoutExpired:
@@ -408,6 +440,39 @@ class Runner:
             f"in {len(passes)} passes over {spec.scenario.objects} objects"
         )
 
+    def check_answer(self, spec: RunSpec, run_dir: Path) -> dict | None:
+        """In a scenario with an encoding, reads what the filled cache answers (judge_answers);
+        raises when it is not the compressed page or the origin was asked for it."""
+        sc, server = spec.scenario, spec.server
+        if not sc.encoding:
+            return None
+        assert self.origin
+        page = self.net.get("origin", f"http://{self.net.origin_host}:{t.ORIGIN_PORT}{sc.path}")
+        if len(page) != sc.response_bytes:
+            raise RuntimeError(f"the origin's page has {len(page)} bytes, not {sc.response_bytes}")
+        host = self.target(server)
+        argv = [
+            tool("python3").exe("python3"), "-m", "harness.fetch", "--connect", host,
+            "--host", loadgen.url_host(sc, host), "--port", str(loadgen.port(sc, server.port_override)),
+            "--path", sc.path, "--encoding", sc.encoding, "--requests", str(ANSWERS),
+            *(["--tls"] if sc.endpoint is not Endpoint.H1 else []),
+        ]
+        before = self.origin.stats()["requests"]
+        p = subprocess.run(self.net.argv("client", argv), capture_output=True, text=True,
+                           timeout=60 + self.net.profile.transfer_s(ANSWERS * sc.response_bytes))
+        if p.returncode:
+            raise RuntimeError(f"reading {server.name}'s answer: {p.stderr.strip()[-500:]}")
+        answers = [json.loads(line) for line in p.stdout.splitlines()]
+        for a in answers:
+            a["body"] = base64.b64decode(a["body"])
+        asked = self.origin.stats()["requests"] - before
+        if asked:
+            raise RuntimeError(f"{server.name} sent {asked} of {ANSWERS} requests for a stored page to the origin")
+        try:
+            return judge_answers(answers, page, sc.encoding)
+        except RuntimeError as e:
+            raise RuntimeError(f"{server.name} {e}") from None
+
     def run(self, spec: RunSpec) -> dict:
         run_id = uuid.uuid4().hex[:12]
         run_dir = self.session.dir / "runs" / f"{spec.profile.name}-{spec.scenario.name}-{spec.server.name}-{spec.mode}-r{spec.rep}-{run_id}"
@@ -451,10 +516,13 @@ class Runner:
             fill = self.wait_ready(spec, scope, run_dir)
             if spec.scenario.cached:
                 record["cache_fill_passes"] = fill
+            answer = self.check_answer(spec, run_dir)
+            if answer:
+                record["answer"] = answer
             if spec.scenario.idle:
                 record.update(self._measure_idle(spec, scope, run_dir))
             else:
-                record.update(self._measure(spec, scope, run_dir))
+                record.update(self._measure(spec, scope, run_dir, answer))
             record["status"] = "ok"
         except Exception as e:  # one broken run must not stop an unattended matrix
             record["status"] = "failed"
@@ -469,11 +537,11 @@ class Runner:
         self.session.write(record)
         return record
 
-    def _measure(self, spec: RunSpec, scope: Scope | None, run_dir: Path) -> dict:
+    def _measure(self, spec: RunSpec, scope: Scope | None, run_dir: Path, answer: dict | None = None) -> dict:
         sc, prof = spec.scenario, spec.profile
         port = spec.server.port_override
         lg_cpus = prof.loadgen_for(sc.client_heavy)
-        where = dict(net=self.net, host=self.target(spec.server))
+        where = dict(net=self.net, host=self.target(spec.server), body_bytes=answer and answer["body_bytes"])
         if spec.warmup_s:
             warm = loadgen.plan(sc, lg_cpus, spec.warmup_s, run_dir, "warmup", spec.rate, port, measured=False, **where)
             run_pinned(warm.command, lg_cpus, warm.output, cwd=run_dir)
@@ -570,7 +638,12 @@ class Runner:
         else:
             per = (result.body_bytes if result.body_bytes is not None else result.bytes) / result.requests
             exact = result.body_bytes is not None
-            if (exact and abs(per - sc.response_bytes) > 0.01 * sc.response_bytes + 1) or (not exact and per < sc.response_bytes):
+            if sc.encoding:
+                # wrk's script held every response to the size of the checked answer.
+                off = not exact or result.mismatched
+            else:
+                off = abs(per - sc.response_bytes) > 0.01 * sc.response_bytes + 1 if exact else per < sc.response_bytes
+            if off:
                 flags.append("work_mismatch")
         origin_requests = out["origin"]["requests"]
         if sc.cached:

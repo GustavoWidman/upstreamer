@@ -31,6 +31,8 @@ def features(ctx: Context) -> dict[str, str]:
     if F.CACHE in f:
         glob.append("\tcache {\n\t\tttl 1h\n\t\totter {\n\t\t\tconfiguration {\n\t\t\t\tsize 65536\n\t\t\t}\n\t\t}\n\t}")
         handlers.append("\tcache")
+    if F.GZIP in f:
+        handlers.append("\tencode gzip")
     if F.METRICS in f:
         glob.append("\tmetrics")
         sites.append(f"\nhttp://:{v['admin_port']} {{\n\tbind {v['host']}\n\tmetrics {METRICS_PATH}\n}}")
@@ -57,14 +59,17 @@ SERVER = Server(
         "XDG_CONFIG_HOME": str(ctx.run_dir),
         "XDG_DATA_HOME": str(ctx.run_dir),
     },
-    features=frozenset({F.LB_ROUND_ROBIN, F.LB_LEAST, F.LB_HASH, F.HEALTH, F.METRICS, F.TRUSTED, F.CACHE}),
+    features=frozenset({F.LB_ROUND_ROBIN, F.LB_LEAST, F.LB_HASH, F.HEALTH, F.METRICS, F.TRUSTED, F.CACHE, F.GZIP}),
     feature_na={F.LIMIT_CLIENT: NO_LIMIT, F.LIMIT_CONST: NO_LIMIT},
     feature_template="Caddyfile-features",
     feature_values=features,
+    stores_compressed=True,
     feature_tuning=(
         "cache: caddy has no cache of its own; the cache scenarios run a build of the same version with the Caddy project's "
         "cache-handler plugin (Souin) and its otter storage, an in-memory cache, and no other scenario does",
         "cache: otter size 65536 entries (default 10000, not more than cache-h1-many's objects); ttl 1h, equal to the origin's max-age",
+        "cache-gzip: encode gzip at its default level. The plugin orders its cache directive before encode, so the cache is "
+        "the outer of the two and stores the compressed body, by the Vary: Accept-Encoding that encode adds",
         "balanced cells: both origin addresses in reverse_proxy with lb_policy round_robin, least_conn, "
         "or header X-Client (rendezvous hashing); passive health at its default (off)",
         f"health: health_uri {HEALTH_PATH}, health_interval {HEALTH_INTERVAL_S}s",
@@ -86,6 +91,7 @@ SERVER = Server(
     sources=(
         "https://github.com/caddyserver/cache-handler",
         "https://docs.souin.io/docs/storages/otter/",
+        "https://caddyserver.com/docs/caddyfile/directives/encode",
         "https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#load-balancing",
         "https://caddyserver.com/docs/caddyfile/directives/reverse_proxy#active-health-checks",
         "https://caddyserver.com/docs/caddyfile/directives/metrics",

@@ -30,6 +30,7 @@ SERVER = Server(
     },
     template=None,
     features=frozenset({Feature.CACHE}),
+    feature_na={Feature.GZIP: "squid does not compress responses; a gzip adapter for its eCAP interface is a third party's, not in the build"},
     feature_template="squid.conf",
     argv=_argv,
     feature_tuning=(
@@ -43,6 +44,7 @@ SERVER = Server(
     sources=(
         "https://wiki.squid-cache.org/ConfigExamples/Reverse/BasicAccelerator",
         "https://wiki.squid-cache.org/Features/SmpScale",
+        "https://wiki.squid-cache.org/Features/eCAP",
         "https://www.squid-cache.org/Doc/config/cache_mem/",
         "https://www.squid-cache.org/Doc/config/memory_cache_shared/",
         "https://www.squid-cache.org/Doc/config/maximum_object_size_in_memory/",

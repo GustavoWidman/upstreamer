@@ -31,6 +31,7 @@ CACHE = (
     ("cache-h3", "1 KiB, http/3"),
     ("cache-h1-many", f"1 KiB, one of {CACHE_OBJECTS:,}, http/1.1"),
     ("cache-64k", "64 KiB, http/1.1 over tls"),
+    ("cache-gzip", "64 KiB page as gzip, http/1.1 over tls"),
     ("cache-1m", "1 MiB, http/1.1 over tls"),
 )
 PATHS = (("lan", "same network"), ("inet", "40 ms away"))

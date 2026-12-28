@@ -230,12 +230,15 @@ def cmd_serve(a: argparse.Namespace) -> None:
             for i, sc in enumerate(scenarios):
                 reason = probe(sc, server.port_override, run_dir, net, runner.target(server)) or serve_checks(sc, server, runner, run_dir)
                 shown = reason
+                own = RunSpec(server, sc, profile, "closed", None, 0, 0, 0)
                 if sc.cached and reason is None:
                     # Objects no request asked for before, so the first pass shows them stored.
                     fresh = (i + 1) * CACHE_OBJECTS
                     try:
-                        passes = runner.fill_cache(RunSpec(server, sc, profile, "closed", None, 0, 0, 0), run_dir, fresh)
+                        passes = runner.fill_cache(own, run_dir, fresh)
                         shown = f"origin requests per pass over {sc.objects} objects: {', '.join(map(str, passes))}"
+                        if answer := runner.check_answer(own, run_dir):
+                            shown += f"; {answer['body_bytes']} bytes, " + ", ".join(f"{k}: {v}" for k, v in answer["headers"])
                     except RuntimeError as e:
                         reason = shown = str(e)
                 failed |= reason is not None
@@ -310,6 +313,8 @@ def cmd_profile(a: argparse.Namespace) -> None:
         spec = RunSpec(server, sc, profile, "closed", None, 0, a.warmup, a.duration)
         scope = runner.start_server(spec, out)
         runner.wait_ready(spec, scope, out)
+        if answer := runner.check_answer(spec, out):
+            where["body_bytes"] = answer["body_bytes"]
         warm = loadgen_plan(sc, profile.loadgen_for(sc.client_heavy), a.warmup, out, "warmup", None, server.port_override, measured=False, **where)
         run_pinned(warm.command, profile.loadgen_for(sc.client_heavy), warm.output, cwd=out)
         main = loadgen_plan(sc, profile.loadgen_for(sc.client_heavy), a.duration + 2, out, "load", None, server.port_override, **where)
@@ -361,7 +366,7 @@ def cmd_tuning(a: argparse.Namespace) -> None:
             print(f"- n/a {name}: {why}")
         if server.cache_only:
             print(f"- n/a other scenarios: {CACHE_ONLY}")
-        elif server.features <= {Feature.CACHE}:
+        elif server.caches_only:
             print(f"- n/a feature scenarios: {NO_FEATURES}")
         if server.sources:
             print("\nSources: " + ", ".join(f"<{u}>" for u in server.sources))

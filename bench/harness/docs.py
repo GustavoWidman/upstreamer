@@ -31,6 +31,7 @@ CACHE_TITLES = (
     ("cache-h2-tls", "1 KiB, HTTP/2"),
     ("cache-h3", "1 KiB, HTTP/3"),
     ("cache-64k", "64 KiB, HTTP/1.1 over TLS"),
+    ("cache-gzip", "64 KiB page compressed with gzip, HTTP/1.1 over TLS"),
     ("cache-1m", "1 MiB, HTTP/1.1 over TLS"),
 )
 # The other servers whose cache is in files.
@@ -109,6 +110,22 @@ def _results(group: dict, memory: bool = False) -> dict[str, Result]:
     return results
 
 
+def _names(servers: list[str]) -> str:
+    return " and ".join(filter(None, (", ".join(servers[:-1]), servers[-1])))
+
+
+def gzip_note(group: dict) -> list[str]:
+    """Which servers of the compressed page's scenario compress it once and which at every hit."""
+    ran = {s: server.stores_compressed for s, server in sorted(registry().items())
+           if s in group["servers"] and group["servers"][s].get("median") is not None}
+    once, each = ([s for s, stores in ran.items() if stores is which] for which in (True, False))
+    parts = [f"{_names(servers)} {'keeps' if len(servers) == 1 else 'keep'} {what}" for servers, what in (
+        (once, "the compressed body in the cache"),
+        (each, f"the origin's body and {'compresses' if len(each) == 1 else 'compress'} it again for each hit")) if servers]
+    return [f"In the test with gzip, {'; '.join(parts)}. Each server compresses at its default level, so the "
+            "sizes they send differ.", ""] if parts else []
+
+
 def cache_section(summary: dict, profile: str = "fleet") -> list[str]:
     groups = {g["scenario"]: g for g in summary.get("groups", [])
               if g["mode"] == "closed" and g.get("path") == "lan" and g["profile"] == profile}
@@ -126,7 +143,9 @@ def cache_section(summary: dict, profile: str = "fleet") -> list[str]:
         lines += ["## Answers from the cache", "",
                   "Every response is stored before the test begins and stays fresh past its end, so the origin gets "
                   "no request. Requests per second.", "",
-                  *_figure("cache", "requests per second of each server that answers from its cache, in six tests")]
+                  *_figure("cache", "requests per second of each server that answers from its cache, in seven tests")]
+        if "cache-gzip" in groups:
+            lines += gzip_note(groups["cache-gzip"])
     if memory:
         lines += ["upstreamer's cache in memory, against every server with a cache of its own, wherever that keeps it:", "",
                   *_table(["test", "upstreamer", "best of the rest", "difference"], "lrrr", memory)]
@@ -394,6 +413,8 @@ def _micro_rows(g: dict) -> tuple[list[list[str]], set[str]]:
         cpu, p99 = v.get("proxy_cpu_us_per_req_median"), v.get("p99_ms_median")
         rows.append([name, f"{v['median']:,.0f}", f"{v['min']:,.0f}", f"{v['max']:,.0f}", f"{p99:,.2f}" if p99 is not None else "",
                      f"{cpu:,.1f}" if cpu and s != "direct" else ""])
+        if SCENARIOS[g["scenario"]].encoding:
+            rows[-1].append(f"{v['body_bytes_median']:,.0f}")
     return rows, used
 
 
@@ -419,6 +440,8 @@ def micro_section(summary: dict, path: str, title: str, intro: str) -> list[str]
         lines += [f"### `{scenario.name}`", "", f"{scenario.description}.", ""]
         if scenario.idle:
             lines += _table(["server", "proxy memory (PSS)", "lowest", "highest", "per connection"], "lrrrr", rows)
+        elif scenario.encoding:
+            lines += _table(["server", "req/s", "lowest", "highest", "p99 ms", "proxy CPU µs/req", "body, bytes"], "lrrrrrr", rows)
         else:
             lines += _table(["server", "req/s", "lowest", "highest", "p99 ms", "proxy CPU µs/req"], "lrrrrr", rows)
         for mark, text in MARKS.items():

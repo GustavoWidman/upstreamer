@@ -37,6 +37,9 @@ OURS = frozenset({NAME, ON_DISK, *CONTROLS})
 CAPABILITIES = ALL
 # The size of the response cache, the one that the other servers that take a size get.
 CACHE_SIZE = "1GiB"
+# Whether a hit for a client that accepts gzip is answered with a stored compressed body.
+STORES_COMPRESSED = True
+ENCODE = "an encode step with gzip before the proxy step; the cache keeps the compressed body beside the origin's"
 
 
 def _site(name: str, port: int, routes: list[dict], ctx: Context, http3: bool | None = None) -> dict:
@@ -80,6 +83,8 @@ def _feature_routes(ctx: Context) -> list[dict]:
     if Feature.HEALTH in features:
         assert isinstance(proxy, dict), "health checks need a balanced proxy"
         proxy["health"] = {"active": {"path": HEALTH_PATH, "interval": f"{HEALTH_INTERVAL_S}s"}}
+    if Feature.GZIP in features:
+        routes.append({"encode": ["gzip"]})
     routes.append({"proxy": proxy})
     return routes
 
@@ -180,6 +185,7 @@ def server() -> Server:
         capabilities=CAPABILITIES,
         not_applicable={},
         features=frozenset(Feature),
+        stores_compressed=STORES_COMPRESSED,
         template=None,
         argv=_argv,
         competitor=False,
@@ -202,6 +208,7 @@ def server() -> Server:
             "65536 buckets",
             f"metrics: a metrics step on its own loopback site, {METRICS_PATH} on the first admin port",
             f"cache: the top-level cache with size {CACHE_SIZE}, in memory, and cache = true on the proxy step",
+            f"cache-gzip: {ENCODE}",
             "trusted: trustedProxies from the load generator's address (/32) with header X-Forwarded-For",
         ),
     )
@@ -234,7 +241,8 @@ def server_on_disk() -> Server:
         tool=None,
         capabilities=CAPABILITIES,
         not_applicable={},
-        features=frozenset({Feature.CACHE}),
+        features=frozenset({Feature.CACHE, Feature.GZIP}),
+        stores_compressed=STORES_COMPRESSED,
         template=None,
         argv=partial(_argv, on_disk=True),
         competitor=False,
@@ -244,5 +252,6 @@ def server_on_disk() -> Server:
         feature_tuning=(
             f"cache: the top-level cache with size {CACHE_SIZE} and path in the run's directory: bodies in files that "
             "are read through the page cache, keys and heads in memory (64 MiB, the default)",
+            f"cache-gzip: {ENCODE}",
         ),
     )

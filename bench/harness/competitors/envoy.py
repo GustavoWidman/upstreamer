@@ -13,6 +13,8 @@ F = Feature
 LOCAL_RATELIMIT = "type.googleapis.com/envoy.extensions.filters.http.local_ratelimit.v3.LocalRateLimit"
 CACHE_FILTER = "type.googleapis.com/envoy.extensions.filters.http.cache.v3.CacheConfig"
 CACHE_STORE = "type.googleapis.com/envoy.extensions.http.cache.simple_http_cache.v3.SimpleHttpCacheConfig"
+COMPRESSOR = "type.googleapis.com/envoy.extensions.filters.http.compressor.v3.Compressor"
+GZIP = "type.googleapis.com/envoy.extensions.compression.gzip.compressor.v3.Gzip"
 ALWAYS = "{ default_value: { numerator: 100, denominator: HUNDRED }, runtime_key: %s }"
 
 
@@ -41,6 +43,12 @@ def features(ctx: Context) -> dict[str, str]:
         )
     if F.TRUSTED in f:
         hcm.append("                xff_num_trusted_hops: 1")
+    if F.GZIP in f:
+        # A response passes the filters in reverse order: listed before the cache, this one sees each hit.
+        filters.append(
+            "                  - { name: envoy.filters.http.compressor, typed_config: { "
+            f'"@type": {COMPRESSOR}, compressor_library: {{ name: gzip, typed_config: {{ "@type": {GZIP} }} }} }} }}'
+        )
     if F.CACHE in f:
         filters.append(
             "                  - { name: envoy.filters.http.cache, typed_config: { "
@@ -94,6 +102,7 @@ SERVER = Server(
     features=frozenset(Feature),
     feature_template="envoy-features.yaml",
     feature_values=features,
+    stores_compressed=False,
     metrics_path="/stats/prometheus",
     experimental={
         F.CACHE: "Envoy's extension list marks the HTTP cache filter and both its storages as work in progress, and the "
@@ -101,6 +110,10 @@ SERVER = Server(
     },
     feature_tuning=(
         "cache: envoy.filters.http.cache with SimpleHttpCache, its in-memory storage, as in the vendor's example",
+        "cache-gzip: the compressor filter with the gzip library and its defaults, before the cache filter in the chain, so "
+        "the cache holds the origin's body and each hit is compressed. The cluster's http_filters, which would compress "
+        "before the cache, are no use: the response then has a Vary header, which the cache does not store unless "
+        "allowed_vary_headers names it, and with that Envoy 1.40.2 crashes when it stores one",
         "balanced cells: both origin addresses in the cluster with lb_policy ROUND_ROBIN (default), LEAST_REQUEST "
         "(two random choices), or MAGLEV with a route hash_policy on the X-Client header; no outlier detection (default)",
         f"health: cluster health_checks, HTTP GET {HEALTH_PATH} every {HEALTH_INTERVAL_S}s",
@@ -124,6 +137,8 @@ SERVER = Server(
     ),
     sources=(
         "https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/cache_filter",
+        "https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/filters/http/cache/v3/cache.proto",
+        "https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/compressor_filter",
         "https://github.com/envoyproxy/envoy/blob/v1.40.2/source/extensions/extensions_metadata.yaml",
         "https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/load_balancers",
         "https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/local_rate_limit_filter",
