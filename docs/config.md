@@ -587,9 +587,9 @@ A successful request with another method than `GET`, `HEAD`, `OPTIONS` and `TRAC
 `proxy` step of the site, removes what is stored for its URL. So does one that an origin got and
 never answered, since it may have acted on it. **The URL is the one the origin gets**: a `POST`
 through a step that rewrites the path, or that sends another `Host`, leaves what is stored under the
-path or the `Host` the client used. There is no other way to remove one response. A cache in memory
-starts empty after a restart, and after a reload with another `size`; one on disk after a reload
-with another `path`.
+path or the `Host` the client used. What changed without such a request is removed with
+[`upstreamer purge`](#removing-what-is-stored). A cache in memory starts empty after a restart, and
+after a reload with another `size`; one on disk after a reload with another `path`.
 
 ### What a stored response answers
 
@@ -661,6 +661,47 @@ responses from being stored until they end**. What is stored goes on being serve
 `size` bounds the stored responses with their heads. The index comes on top, with about 220 bytes
 for each: nothing beside a page of many kilobytes, but redirects and other very small responses can
 take memory to about twice `size`.
+
+### Removing what is stored
+
+A deploy, or an edit in a CMS on another host, changes pages without a request that the proxy sees.
+`upstreamer purge` removes them from the cache of the running proxy:
+
+```text
+$ upstreamer purge https://example.com/blog/post
+purged 3 responses
+$ upstreamer purge 'https://example.com/blog/*' https://example.com/
+purged 41 responses
+$ upstreamer purge --all
+purged 1207 responses
+```
+
+**A URL is the one a visitor sees**: the scheme, the host, the port if the visitor's has one, and
+then the path and the query byte for byte as the browser sends them, so `/caf%C3%A9` and not
+`/café`. Without a scheme it is for http and https. With a `*` as its last character it is for every
+URL that starts so; quote it, or the shell may take it for file names. A `*` anywhere else is an
+error. Every copy of a page goes: the variants of its `Vary` and of `by`, whichever step stored
+them.
+
+A page that a `rewrite` or `stripPrefix` step gives another path is found by the address the visitor
+asked for, or by that host with the path the origin gets. **Addresses that are rewritten to one path
+share a copy, which is found by the one that had it stored**, not by the others: name the origin's
+path to be sure, as in `upstreamer purge https://example.com/index.php`.
+
+Once the command has returned, no new request is answered with what it removed. What the origin was
+being asked for at that moment still goes to the clients that wait for it, and is not stored.
+Copies that browsers and other caches in front have are theirs.
+
+The command asks on the [reload socket](#reloading-and-knowing-that-it-worked), so the proxy has to
+run with `--reload-socket`, and only the proxy's own user and root can purge. No request over the
+network can. It looks at `/run/upstreamer/reload`, where the NixOS module and the unit in the readme
+have the socket; `--reload-socket PATH` names another. On NixOS the program is
+`/etc/upstreamer/upstreamer`.
+
+`--all` also counts the compressed copies that `encode` had stored. The command exits 0 also when
+there was nothing to remove, 1 when the running config has no cache, 2 when a URL is none, and 3
+when no proxy answers at the socket or the one there is too old to purge. During a reload or an
+upgrade it waits for the end of it, up to 75 s, and the process that serves then does the work.
 
 ### Keeping responses on disk
 
@@ -740,10 +781,14 @@ takes moments.
 **What changes while no upstreamer with this cache runs is not seen.** A `POST` that reaches the
 origin another way, or through an upstreamer started without the cache, leaves the page stored.
 
-**To empty the cache**, stop upstreamer, delete the directory and start it again. If the directory
-is deleted while upstreamer runs, what is stored is still served, and small responses are still added
-to the last file. Once that is full no other is made until the next start, and it leaves no cache to
-that start.
+**To empty the cache**, run [`upstreamer purge --all`](#removing-what-is-stored). What is purged is
+gone after a restart and an upgrade too. The files stay until their room is needed; to have that
+back, stop upstreamer, delete the directory and start it again. A purge while upstreamer still opens
+its cache cannot say how many responses there were, and says that instead: the cache opens without
+them. If upstreamer is stopped before it has opened the cache, purge again after the start. If the
+directory is deleted while upstreamer runs, what is stored is still served, and small responses are
+still added to the last file. Once that is full no other is made until the next start, and it leaves
+no cache to that start.
 
 When the file system is full, the cache stays as large as it is for a minute and evicts for what is
 new. Errors of the disk cost the responses they hit, never the proxy: they are logged, at most once
@@ -1385,6 +1430,7 @@ anywhere else.
 ```text
 upstreamer run [--config] <file> [--workers N] [--reload-socket PATH]
 upstreamer reload --reload-socket PATH
+upstreamer purge [--reload-socket PATH] (URL.. | --all)
 upstreamer check [--config] <file> [--expect-tcp PORT,..] [--expect-udp PORT,..]
 upstreamer check --fragment <file>
 upstreamer example [NAME | --list]
@@ -1414,6 +1460,8 @@ its firewall and its listeners from drifting.
 
 `reload` exits 0 once the running proxy has reloaded, 1 when it tried and kept what it was
 serving, and 3 when it could not be asked ([below](#reloading-and-knowing-that-it-worked)).
+`purge` exits 0 once the responses are removed, however many there were, 1 when the running proxy has
+no cache, and 3 when it could not be asked ([above](#removing-what-is-stored)).
 
 ## Running it
 
@@ -1441,8 +1489,9 @@ There are two ways to ask for a reload, and they do the same thing:
 
   It exits 3 when no proxy answers at the path, or when none answers within 75 s.
 
-The socket is a Unix socket the proxy creates for its own user alone (mode 0600); asking on it
-reloads and does nothing else, which a signal from the same user does too. A socket file left
+The socket is a Unix socket the proxy creates for its own user alone (mode 0600). It takes two
+requests: a reload, which a signal from the same user asks for too, and a
+[purge](#removing-what-is-stored) of the response cache. A socket file left
 by a proxy that is gone is replaced at the next start.
 
 These outcomes fail a reload, and leave the running generation serving:

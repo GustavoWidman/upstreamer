@@ -196,6 +196,7 @@ upstreamer check <config> [--expect-tcp 80,443] [--expect-udp 443]
 upstreamer check --fragment <fragment>
 upstreamer run <config> [--workers N] [--reload-socket <path>]
 upstreamer reload --reload-socket <path>
+upstreamer purge [--reload-socket <path>] (<url>.. | --all)
 upstreamer example [name | --list]
 upstreamer convert <file>
 upstreamer --version

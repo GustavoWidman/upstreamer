@@ -102,6 +102,7 @@ command line.
 | `src/cache/answer.rs` | a request's way through the cache: the key, hits, the one request that asks the origin for all, stale answers, invalidation |
 | `src/cache/compressed.rs` | what an `encode` step makes of a stored body, stored as an object of its own |
 | `src/cache/copy.rs`, `record.rs` | an origin's body copied for the store as it passes to the client; the stored form of a head |
+| `src/cache/purge.rs` | which responses `upstreamer purge` removes: URLs as a visitor sees them against keys and records |
 | `src/cache/store/` | the store: a mapping of a fixed size in segments, the index in shards, each core's view of it, fills, eviction. It knows nothing of HTTP |
 | `src/cache/store/disk/` | bodies in files, and the thread that does all that is done to them: writing, eviction, the index a stop or a handover leaves, what a process that has handed over still invalidates |
 | `src/plan/compile/cache.rs` | `[cache]` and `proxy.cache` to plan: what the key is made of, which steps invalidate |
@@ -121,7 +122,7 @@ command line.
 | `src/runtime/handover/channel.rs` | the channel a tunnel is sent on: a Unix stream socket between a core of each process, one length-prefixed message with the tunnel's two sockets as ancillary data, one byte of answer |
 | `src/runtime/handover/moving.rs` | tunnels that move during a handover: a draining core sends each tunnel that can move on its channel and closes its descriptors once the successor accepted it; a successor core checks what it is sent, answers, and runs the tunnel to its end |
 | `src/runtime/handover/tunnel.rs` | a tunnel without its sockets, as one message for another process: the client's TLS session and records in flight, the bytes not yet relayed, and what its request is accounted with; one bounded, versioned encoding |
-| `src/runtime/reload.rs` | the reload socket: its protocol, the control thread's end, and the client behind `upstreamer reload` |
+| `src/runtime/reload.rs` | the reload socket: its protocol, the control thread's end, and the client behind `upstreamer reload` and `upstreamer purge` |
 | `src/access.rs` | access log line format, the files of a generation, and each core's buffered writer |
 | `src/log.rs` | logging to stderr with journald priority prefixes |
 
@@ -182,17 +183,18 @@ a reload applies to the next request of each connection, and a request in flight
 under the plan it started with. A reload whose config fails to parse or compile keeps the
 running generation.
 
-A reload is asked for by SIGHUP or on the reload socket (`src/runtime/reload.rs`), a Unix
-socket at the path of `run --reload-socket`. The control thread takes both in the same loop
-and runs the same reload; the socket's client is also told what came of it. One JSON object
-per line: the server greets with `{"versions":[1]}`, the client asks
-`{"version":1,"request":"reload"}`, and the answer is `{"result":"done","status":...}` once
-the reload is done, `{"result":"failed","reason":...}` when the running generation was kept,
-or `{"result":"refused","reason":...}` for a request the server does not act on. The greeting
-is the part every version shares, so two versions of the program find the highest protocol
-version both speak, or find that there is none before anything is asked. The control thread
-answers one client at a time and accepts the next after the reload; a client that connects
-meanwhile waits in the socket's queue.
+A reload is asked for by SIGHUP or on the reload socket (`src/runtime/reload.rs`), a Unix socket at
+the path of `run --reload-socket`. The control thread takes both in the same loop and runs the same
+reload; the socket's client is also told what came of it. One JSON object per line: the server
+greets with `{"versions":[1,2]}`, the client asks `{"version":2,"request":"reload"}`, and the answer
+is `{"result":"done","status":...}` once the reload is done, `{"result":"failed","reason":...}` when
+the running generation was kept, or `{"result":"refused","reason":...}` for a request the server
+does not act on. The greeting is the part every version shares, so two versions of the program find
+the highest protocol version both speak, or find that there is none before anything is asked.
+Version 2 adds the purge, `{"version":2,"request":"purge","urls":[...]}` or `"all":true`, so a
+client that wants one asks nothing of a server that speaks version 1 alone. The control thread
+answers one client at a time and accepts the next after the reload; a client that connects meanwhile
+waits in the socket's queue.
 
 ## Response cache
 
@@ -216,11 +218,18 @@ request, the target) and by the values its `Vary` names. Keys are compared in fu
 One request at a time leads the fill of a key; the others wait for its end, on any core, for 5
 seconds at most. The leader's `FillGuard` ends the fill however the request ends: a client that
 leaves wakes the next in line. A response that the origin has to confirm at each use is the
-exception: its requests would be answered one by one, so each leads a fill of its own, up to the 16 a
-key may have. A fill holds a copy of what its client was sent, and the copies in flight take at most
-an eighth of `cache.size`. A fill stores its response only if it is still registered under the
+exception: its requests would be answered one by one, so each leads a fill of its own, up to the 16
+a key may have. A fill holds a copy of what its client was sent, and the copies in flight take at
+most an eighth of `cache.size`. A fill stores its response only if it is still registered under the
 shard's lock, and an invalidation removes the stored responses and the fills in one step, so a page
 that was read before a `POST` is never stored after it.
+
+A purge (`cache::purge`) goes by the URL a visitor sees, which no hash leads to, so it looks at every
+response and every fill: on the control thread, one shard locked at a time. A key has the scheme and
+the URL as the origin gets it. Where the client asked for another, as with a rewrite, the head's
+record says which behind everything a hit reads, and the fill says it too. It stays out of the key,
+so that two addresses rewritten to one share a copy. A key that is not of a request, such as a
+compressed copy's, goes only with `--all`: once its response is gone nothing leads to it.
 
 The store has one thread of its own, which evicts and has memory ready before a core needs it. A
 core that finds none ready does not wait: the response goes to its client, is not stored, and is
@@ -273,12 +282,12 @@ after 5 seconds.
 | `gone-<token>` | the URLs a process invalidates after it has handed over |
 
 A store starts in the phase `Loading`: nothing is found and nothing is stored, and invalidations are
-noted. The thread takes the lock, reads the index **and deletes it before it goes by it**, because
-from then on it says less and less of what is true. It opens the files, puts the responses into the
-index in memory, deletes every other file, removes what was noted meanwhile, and the phase is
-`Open`. Without an index, as after a crash, there is nothing to load and all files are deleted. What
-it opens is no link, belongs to the process's user and is writable for nobody else; an index that is
-not is as good as none.
+noted, purges among them. The thread takes the lock, reads the index **and deletes it before it goes
+by it**, because from then on it says less and less of what is true. It opens the files, puts the
+responses into the index in memory, deletes every other file, removes what was noted meanwhile, and
+the phase is `Open`. Without an index, as after a crash, there is nothing to load and all files are
+deleted. What it opens is no link, belongs to the process's user and is writable for nobody else; an
+index that is not is as good as none.
 
 A stop writes the index last, when no core serves any more, and names only files that are synced. At
 a handover the old process first starts to drain and then leaves an index for the new one, which
@@ -297,6 +306,10 @@ have a token, which the old process makes for the handover and passes in the doc
   a process writes when it has told everything: it was killed, or its disk was too slow.
 - A new process reads every such file of its user that it finds, with an index or without. It has
   asked the origin for pages that an old process may still change, also one two upgrades before.
+- A purge is done by the main process, on the thread that also hands over, so it comes before a
+  handover or after it. Before, the responses and the fills are out of the index that the old
+  process leaves. After, the new one removes them from what it was left: it notes the purge if it is
+  still loading, and the old one stores nothing any more.
 - A process that hands over before it has got the directory makes its file all the same. It leaves no
   index.
 - While a process still reads such a file, it leaves no index itself: after a stop, nobody would hear
