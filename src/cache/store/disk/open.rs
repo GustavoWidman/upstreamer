@@ -178,8 +178,13 @@ impl<M: Meta> Thread<M> {
         self.teller = teller.ok();
     }
 
-    pub(super) fn tell(&mut self, url: &[u8]) {
-        if let Some(Err(e)) = self.teller.as_mut().map(|teller| teller.tell(url)) {
+    /// Tells that a URL has changed, or without one that every URL has.
+    pub(super) fn tell(&mut self, url: Option<&[u8]>) {
+        let told = self.teller.as_mut().map(|teller| match url {
+            Some(url) => teller.tell(url),
+            None => teller.tell_all(),
+        });
+        if let Some(Err(e)) = told {
             self.files
                 .report("the new process cannot be told of a change", &e);
         }

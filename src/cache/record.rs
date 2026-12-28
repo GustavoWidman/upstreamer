@@ -74,6 +74,20 @@ pub(crate) fn asked(record: &[u8]) -> &[u8] {
     asked.unwrap_or_default()
 }
 
+/// The vary bytes, if [`decode`] can read all of the record. What is stored of no request alone has
+/// an empty one.
+pub(crate) fn variant(record: &[u8]) -> Option<&[u8]> {
+    if record.is_empty() {
+        return Some(record);
+    }
+    status(record)?;
+    let parts = parts(record)?;
+    // Two bytes behind each name and each value.
+    let of = |(name, value): (u32, u32)| u64::from(name) + u64::from(value) + 4;
+    let lines: u64 = lengths(parts.table).map(of).sum();
+    (lines <= parts.lines.len() as u64).then_some(parts.vary)
+}
+
 /// Writes the stored head into `head`, an empty one.
 pub(crate) fn decode(record: &[u8], head: &mut ResponseHead) {
     let Some((parts, status)) = parts(record).zip(status(record)) else {
@@ -198,9 +212,14 @@ mod tests {
         let mut of_rewritten = ResponseHead::new(Status::OK);
         decode(&rewritten, &mut of_rewritten);
         assert_eq!(text(&of_rewritten.fields), owned(&expected));
-        for cut in 0..rewritten.len() {
+        for record in [&record, &rewritten] {
+            assert_eq!(variant(record).unwrap(), variant(&again).unwrap());
+        }
+        assert_eq!(variant(b""), Some(&b""[..]));
+        for cut in 1..rewritten.len() {
             answers(&rewritten[..cut], &request);
             asked(&rewritten[..cut]);
+            assert!(variant(&rewritten[..cut]).is_none() || cut >= record.len());
         }
     }
 }

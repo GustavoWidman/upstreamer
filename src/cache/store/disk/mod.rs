@@ -17,8 +17,10 @@ pub(in crate::cache) mod saved;
 pub(super) mod thread;
 
 use super::file::{Closing, Files, SegmentFile};
+use super::handover::SENDING;
 use super::segment::{Extent, Segment};
 use super::{FillGuard, MIB, Meta, OnDisk, Phase, Picks, Store};
+use crate::log::info;
 use rustc_hash::FxHashSet;
 use saved::Token;
 use std::io;
@@ -34,7 +36,7 @@ const MAX_HELD: usize = 16 * MIB;
 /// The most that all fills hold in memory, with what is queued to be written.
 const MAX_COPIES: usize = 64 * MIB;
 
-/// How many URIs are noted while a store loads, which may last if another process has the directory.
+/// How many URIs are noted. A store may load for long, if another process has the directory.
 const MAX_NOTED: usize = 64 * 1024;
 /// And how many purges, each with all it names.
 const MAX_PURGES: usize = 64;
@@ -43,6 +45,48 @@ const MAX_PURGES: usize = 64;
 const FINISH: Duration = Duration::from_secs(1);
 /// What a stop keeps for the index, of the time it has.
 const WRITE_INDEX: Duration = Duration::from_millis(500);
+
+/// What was invalidated while the objects of an earlier process are not there yet.
+pub(super) struct Noted {
+    /// None: every one, as they are too many.
+    pub uris: Option<FxHashSet<u64>>,
+    pub purges: Vec<Arc<Picks>>,
+}
+
+impl Default for Noted {
+    fn default() -> Noted {
+        Noted {
+            uris: Some(FxHashSet::default()),
+            purges: Vec::new(),
+        }
+    }
+}
+
+impl Noted {
+    pub fn all(&mut self) {
+        (self.uris, self.purges) = (None, Vec::new());
+    }
+
+    pub fn add(&mut self, uri: u64) {
+        if let Some(uris) = &mut self.uris {
+            uris.insert(uri);
+            if uris.len() > MAX_NOTED {
+                self.all();
+            }
+        }
+    }
+
+    pub fn purge(&mut self, picks: Arc<Picks>) {
+        match self.purges.len() < MAX_PURGES {
+            true if self.uris.is_some() => self.purges.push(picks),
+            _ => self.all(),
+        }
+    }
+
+    pub fn has(&self, uri: u64) -> bool {
+        self.uris.as_ref().is_none_or(|uris| uris.contains(&uri))
+    }
+}
 
 /// What a request compares a stored response with.
 pub(super) type Matches<M> = Box<dyn Fn(&[u8], &M) -> bool + Send>;
@@ -62,6 +106,8 @@ pub(super) enum Job<M: Meta> {
     HandOver(Token),
     /// A URL whose responses are invalid, for that process.
     Tell(Vec<u8>),
+    /// The same of every URL.
+    TellAll,
     /// The last job after a handover: this process ends.
     End,
     #[cfg(test)]
@@ -75,18 +121,12 @@ pub(super) struct Disk<M: Meta> {
     /// Bytes of the files that unfinished fills are written to, or will be. Each counts as no
     /// less than its share of [`Files::size`] by number.
     drafts: AtomicUsize,
-    noted: Mutex<Noted>,
+    /// What was invalidated while the store was loading.
+    pub noted: Mutex<Noted>,
     /// Told when the thread has done its last job, and closed by its end.
     ended: Mutex<Receiver<()>>,
     /// Set when the process stops: what is queued then is not written after this.
     hurry: OnceLock<Instant>,
-}
-
-/// What was invalidated while the store was loading.
-struct Noted {
-    /// None: every one, as they are too many.
-    uris: Option<FxHashSet<u64>>,
-    purges: Vec<Box<Picks>>,
 }
 
 /// What the thread is started with.
@@ -111,10 +151,7 @@ impl<M: Meta> Disk<M> {
             files: files.clone(),
             jobs,
             drafts: AtomicUsize::new(0),
-            noted: Mutex::new(Noted {
-                uris: Some(FxHashSet::default()),
-                purges: Vec::new(),
-            }),
+            noted: Mutex::default(),
             ended: Mutex::new(ended),
             hurry: OnceLock::new(),
         };
@@ -294,18 +331,15 @@ impl<M: Meta> Store<M> {
         let mut noted = disk.noted.lock().unwrap_or_else(|e| e.into_inner());
         // The store opens with this lock held.
         let loading = self.is(Phase::Loading);
-        if loading && let Some(uris) = &mut noted.uris {
-            uris.insert(uri);
-            if uris.len() > MAX_NOTED {
-                noted.uris = None;
-            }
+        if loading {
+            noted.add(uri);
         }
         loading
     }
 
     /// Notes a purge as [`Store::note`] does an invalidation. Gives it back if the store is not
     /// loading.
-    pub(super) fn note_purge(&self, picks: Box<Picks>) -> Option<Box<Picks>> {
+    pub(super) fn note_purge(&self, picks: Arc<Picks>) -> Option<Arc<Picks>> {
         let Some(disk) = self.disk.as_ref().filter(|_| self.is(Phase::Loading)) else {
             return Some(picks);
         };
@@ -313,17 +347,24 @@ impl<M: Meta> Store<M> {
         if !self.is(Phase::Loading) {
             return Some(picks);
         }
-        match noted.purges.len() < MAX_PURGES {
-            true => noted.purges.push(picks),
-            false => noted.uris = None,
-        }
+        noted.purge(picks);
         None
     }
 
     /// Has a store on disk leave what it holds to the next process, and waits for it, at most
     /// for `patience`. No core serves any more.
+    ///
+    /// It leaves nothing while the process before this one still runs with its cache in memory: what
+    /// that one invalidates from here on, nobody would hear.
     pub fn stop(&self, patience: Duration) {
         let Some(disk) = &self.disk else { return };
+        if self.hear_out(Instant::now()).is_none() {
+            let dir = disk.files.dir.display();
+            info!("response cache in {dir}: not kept, the process before this one still runs");
+            self.shutdown();
+            disk.join(patience);
+            return;
+        }
         let now = Instant::now();
         let _ = disk.hurry.set(now + FINISH);
         let save = Job::Save(now + patience.saturating_sub(WRITE_INDEX));
@@ -331,28 +372,32 @@ impl<M: Meta> Store<M> {
     }
 
     /// Has a store on disk leave what it holds to the process with `token`, which has taken over,
-    /// and tell it from then on what this one still invalidates. One in memory shuts down. Either
-    /// way no lookup that starts after this finds anything, and no disk is waited for.
+    /// and tell it from then on what this one still invalidates. One in memory shuts down: see
+    /// [`Store::send`]. Either way no lookup that starts after this finds anything, and no disk is
+    /// waited for.
     pub fn hand_over(&self, token: Token) {
         match &self.disk {
             None => self.shutdown(),
             Some(disk) => {
                 // Before the phase: what is told from then on comes after it in the queue.
                 disk.ask(Job::HandOver(token));
-                self.enter(Phase::Loading, Phase::HandedOver);
-                self.enter(Phase::Open, Phase::HandedOver);
-                for shard in &self.shards {
-                    let _index = shard.lock();
-                    shard.bump();
-                }
+                self.turn_away();
             }
         }
     }
 
     /// Waits until the process that has taken over has been told everything, at most for
-    /// `patience`. No core serves any more.
+    /// `patience`, or for longer while a store in memory may still be sent. No core serves any
+    /// more.
     pub fn leave(&self, patience: Duration) {
-        if let Some(disk) = &self.disk {
+        let Some(disk) = &self.disk else {
+            if let Some(out) = self.teller() {
+                self.finish_sending(&out, patience);
+            }
+            return;
+        };
+        // Without the end, the next process takes every URL for changed.
+        if self.hear_out(Instant::now() + SENDING + patience) == Some(true) {
             disk.end(Job::End, patience, "not all handed over");
         }
     }

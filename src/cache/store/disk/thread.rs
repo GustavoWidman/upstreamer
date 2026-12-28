@@ -170,7 +170,11 @@ impl<M: Meta> Thread<M> {
         // The store may have gone before these.
         match job {
             Some(Job::Tell(url)) => {
-                self.tell(&url);
+                self.tell(Some(&url));
+                return true;
+            }
+            Some(Job::TellAll) => {
+                self.tell(None);
                 return true;
             }
             Some(Job::End) => {

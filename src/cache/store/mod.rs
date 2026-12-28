@@ -19,6 +19,7 @@
 //! - `fill`: one request to the origin for all who want its response.
 //! - `evict`: the store's thread, which has memory ready before it is needed.
 //! - `disk`: the other thread of a store on disk, which alone writes there.
+//! - `handover`: a store in memory on its way to the process that takes over.
 //!
 //! # What everything rests on
 //!
@@ -43,6 +44,7 @@ pub(super) mod disk;
 mod evict;
 mod file;
 mod fill;
+pub(super) mod handover;
 mod index;
 mod local;
 mod region;
@@ -55,15 +57,17 @@ pub(crate) use local::{Local, Object, Reading, Stored};
 
 pub(crate) use disk::saved::Token;
 use disk::{Disk, Job};
-use index::{Shard, Slot};
+use handover::Outbound;
+pub(crate) use handover::{Ear, Heir, Inbound};
+use index::{ARRIVED, Shard, Slot};
 use segment::Segments;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use tokio::sync::watch;
 
@@ -82,10 +86,16 @@ pub(crate) trait Meta: Copy + Send + Sync + 'static {
     fn write(&self, out: &mut Vec<u8>);
     /// Reads it back from `LEN` bytes.
     fn read(bytes: &[u8]) -> Option<Self>;
+    /// What of a head tells the response from the others of its key: with the same bytes, two
+    /// answer the same requests. None if `head` is none.
+    fn variant(head: &[u8]) -> Option<&[u8]>;
+    /// Whether a key means the same in every process. An object with one that does not is of no use
+    /// to the next.
+    fn travels(key: &[u8]) -> bool;
 }
 
 /// What a purge is asked about: a key, where the URL starts in it, and what else is known.
-pub(crate) type Picks = dyn Fn(&[u8], usize, About<'_>) -> bool + Send;
+pub(crate) type Picks = dyn Fn(&[u8], usize, About<'_>) -> bool + Send + Sync;
 
 pub(crate) enum About<'a> {
     /// The head of an object.
@@ -101,6 +111,12 @@ pub(crate) struct Store<M: Meta> {
     segments: Segments,
     /// The bodies of a store on disk.
     disk: Option<Disk<M>>,
+    /// The process before this one, which says what it changes and sends what it had.
+    inbound: Option<Inbound<M>>,
+    /// The process that takes over from this one, which a store in memory sends what it has.
+    outbound: Mutex<Option<Arc<Outbound>>>,
+    /// Whether there is one.
+    telling: AtomicBool,
     /// Bytes that the copies of fills in flight hold.
     copies: AtomicUsize,
     objects: AtomicU64,
@@ -166,24 +182,33 @@ impl<M: Meta> Store<M> {
     pub const MIN_BUDGET: usize = MIN_BUDGET;
 
     /// A store that holds at most `budget` bytes of responses, and its thread.
-    pub fn new(budget: usize) -> io::Result<Arc<Store<M>>> {
+    pub fn new(budget: usize, inbound: Option<Inbound<M>>) -> io::Result<Arc<Store<M>>> {
         check_budget(budget)?;
-        Self::with_segment(budget, segment_of(budget, MIB), None)
+        Self::with_segment(budget, segment_of(budget, MIB), None, inbound)
+    }
+
+    /// Whether the process before this one still sends responses.
+    pub fn is_arriving(&self) -> bool {
+        self.inbound.as_ref().is_some_and(Inbound::is_arriving)
     }
 
     /// A store that has its bodies on disk, and its threads. It opens once the directory is its
     /// own, whoever has it before; until then nothing is found in it or stored.
-    pub fn on_disk(at: OnDisk) -> io::Result<Arc<Store<M>>> {
+    pub fn on_disk(at: OnDisk, inbound: Option<Inbound<M>>) -> io::Result<Arc<Store<M>>> {
         check_budget(at.size)?;
         check_budget(at.memory)?;
-        Self::with_files(at, MIB)
+        Self::with_files(at, MIB, inbound)
     }
 
     /// The segments on disk are at least `least` bytes long, and `size` at least eight of them.
-    fn with_files(at: OnDisk, least: usize) -> io::Result<Arc<Store<M>>> {
+    fn with_files(
+        at: OnDisk,
+        least: usize,
+        inbound: Option<Inbound<M>>,
+    ) -> io::Result<Arc<Store<M>>> {
         let memory = at.memory;
         let (disk, ends) = Disk::new(at, least);
-        let store = Self::with_segment(memory, segment_of(memory, MIB), Some(disk))?;
+        let store = Self::with_segment(memory, segment_of(memory, MIB), Some(disk), inbound)?;
         if let Some(disk) = &store.disk {
             disk.start(&store, ends)?;
         }
@@ -195,6 +220,7 @@ impl<M: Meta> Store<M> {
         budget: usize,
         segment: usize,
         disk: Option<Disk<M>>,
+        inbound: Option<Inbound<M>>,
     ) -> io::Result<Arc<Store<M>>> {
         let phase = match disk {
             None => Phase::Open,
@@ -211,6 +237,9 @@ impl<M: Meta> Store<M> {
             phase: AtomicU8::new(phase as u8),
             seed: RandomState::new(),
             disk,
+            inbound,
+            outbound: Mutex::new(None),
+            telling: AtomicBool::new(false),
             thread: Mutex::new(None),
         });
         let (weak, pool) = (Arc::downgrade(&store), store.segments.pool.clone());
@@ -220,6 +249,9 @@ impl<M: Meta> Store<M> {
             .name("cache".into())
             .spawn(move || evict::run(weak, pool))?;
         *store.thread() = Some(thread);
+        if let Some(inbound) = &store.inbound {
+            inbound.ear.add(&store);
+        }
         Ok(store)
     }
 
@@ -251,6 +283,13 @@ impl<M: Meta> Store<M> {
         self.phase.load(Ordering::Acquire) == phase as u8
     }
 
+    /// Whether a response may be stored. Asked with the lock of its shard: a store in memory that
+    /// hands over changes its phase first and then, with the lock, empties each shard. One on disk
+    /// leaves what was queued before to the next process as well.
+    fn stores(&self) -> bool {
+        self.disk.is_some() || self.is(Phase::Open)
+    }
+
     /// Goes from one phase to the next, unless it is past the first.
     fn enter(&self, from: Phase, to: Phase) {
         let _ =
@@ -262,12 +301,51 @@ impl<M: Meta> Store<M> {
     /// this one too.
     pub fn changed(&self, url: &[u8]) {
         self.invalidate(self.hash(url));
-        // Asked second: a store that handed over in between has not left what was just removed,
-        // and one that had before says so here.
-        if let Some(disk) = &self.disk
-            && self.is(Phase::HandedOver)
-        {
-            disk.ask(Job::Tell(url.to_vec()));
+        self.tell(url);
+    }
+
+    /// Tells the process that takes over, if there is one, that what it has of the URL is invalid.
+    /// Comes after that is removed here: a store that hands over in between has not left it, and one
+    /// that did before says so.
+    pub fn tell(&self, url: &[u8]) {
+        match &self.disk {
+            Some(disk) if self.is(Phase::HandedOver) => disk.ask(Job::Tell(url.to_vec())),
+            Some(_) => {}
+            None => {
+                if let Some(out) = self.teller() {
+                    out.tell(url);
+                }
+            }
+        }
+    }
+
+    /// [`Store::tell`] of every URL.
+    fn tell_all(&self) {
+        match &self.disk {
+            Some(disk) if self.is(Phase::HandedOver) => disk.ask(Job::TellAll),
+            Some(_) => {}
+            None => {
+                if let Some(out) = self.teller() {
+                    out.tell_all();
+                }
+            }
+        }
+    }
+
+    fn teller(&self) -> Option<Arc<Outbound>> {
+        let telling = self.telling.load(Ordering::Acquire);
+        telling.then(|| self.outbound().clone()).flatten()
+    }
+
+    fn outbound(&self) -> MutexGuard<'_, Option<Arc<Outbound>>> {
+        self.outbound.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The origin has answered a request for the URI: what the process before this one still sends
+    /// of it is older, and is not stored.
+    fn outdates(&self, uri: u64) {
+        if let Some(inbound) = &self.inbound {
+            inbound.note(uri);
         }
     }
 
@@ -280,9 +358,32 @@ impl<M: Meta> Store<M> {
     /// Removes every object and every fill of a URI. No lookup that starts after this returns
     /// finds one of them, and no fill that started before stores anything.
     pub fn invalidate(&self, uri: u64) {
+        // First: see `handover`.
+        self.outdates(uri);
         if !self.note(uri) {
             self.remove_uri(uri);
         }
+    }
+
+    /// Removes the objects of a URI that the process before this one has sent.
+    fn remove_arrived(&self, uri: u64) {
+        let shard = self.shard(uri);
+        let mut gone = Vec::new();
+        let mut index = shard.lock();
+        if let Some(slots) = index.slots.get_mut(&uri) {
+            let arrived = |slot: &Slot<M>| ARRIVED.contains(&slot.version);
+            while let Some(at) = slots.iter().position(arrived) {
+                gone.push(slots.remove(at));
+            }
+            if slots.is_empty() {
+                index.slots.remove(&uri);
+            }
+        }
+        if !gone.is_empty() {
+            shard.bump();
+        }
+        drop(index);
+        self.forget(gone);
     }
 
     fn remove_uri(&self, uri: u64) {
@@ -303,7 +404,11 @@ impl<M: Meta> Store<M> {
     ///
     /// `None` while the store loads: it opens without them. It goes through all there is, so call it
     /// from a thread that serves no one.
-    pub fn purge(&self, picks: Box<Picks>) -> Option<usize> {
+    pub fn purge(&self, picks: Arc<Picks>) -> Option<usize> {
+        // Noted first, as in `invalidate`.
+        if let Some(inbound) = &self.inbound {
+            inbound.note_purge(picks.clone());
+        }
         let picks = self.note_purge(picks)?;
         Some(self.remove_picked(&*picks))
     }
@@ -334,8 +439,10 @@ impl<M: Meta> Store<M> {
         count
     }
 
-    /// Removes one object, unless it was replaced since it was looked up.
+    /// Removes one object, unless it was replaced since it was looked up. The process that has
+    /// taken over from this one may have it too, and removes all of the URL.
     pub fn remove(&self, object: &Object<M>) {
+        self.outdates(object.uri);
         let shard = self.shard(object.uri);
         let mut index = shard.lock();
         let mut gone = None;
@@ -351,6 +458,7 @@ impl<M: Meta> Store<M> {
         }
         drop(index);
         self.forget(gone);
+        self.tell(&object.slot.key()[object.slot.used.url()..]);
     }
 
     /// Has nothing stored of the fill of that [version](FillGuard::version), if it is still in
@@ -362,6 +470,9 @@ impl<M: Meta> Store<M> {
     /// Removes every object and every fill, and gives the memory back to the system as it comes
     /// free. The next fill takes some again.
     pub fn clear(&self) {
+        if let Some(inbound) = &self.inbound {
+            inbound.note_all();
+        }
         // Retired first: a fill that ends meanwhile stores nothing in a shard already emptied.
         let segments = self.segments.retire_all();
         self.take_slots(|slots| self.forget(slots));
@@ -431,7 +542,7 @@ impl<M: Meta> Store<M> {
         &self.shards[(uri.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize]
     }
 
-    fn thread(&self) -> std::sync::MutexGuard<'_, Option<JoinHandle<()>>> {
+    fn thread(&self) -> MutexGuard<'_, Option<JoinHandle<()>>> {
         self.thread.lock().unwrap_or_else(|e| e.into_inner())
     }
 }

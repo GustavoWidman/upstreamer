@@ -10,6 +10,7 @@ use super::store::{About, Picks};
 use crate::msg;
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Bound;
+use std::sync::Arc;
 
 /// Which responses to remove.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -93,8 +94,8 @@ impl Purge {
     }
 
     /// For [`Store::purge`](super::store::Store::purge).
-    pub fn picks(self) -> Box<Picks> {
-        Box::new(move |key, url, about| {
+    pub fn picks(self) -> Arc<Picks> {
+        Arc::new(move |key, url, about| {
             let asked = match about {
                 About::Head(head) => record::asked(head),
                 About::Asked(asked) => asked,

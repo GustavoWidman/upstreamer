@@ -34,6 +34,8 @@ struct Room {
     asked: Vec<usize>,
     /// Set by a clear until the next fill: free memory goes back to the system.
     cleared: bool,
+    /// It stays so: no fill comes any more.
+    leaving: bool,
     stopped: bool,
 }
 
@@ -134,7 +136,7 @@ impl Pool {
     /// A fill has started: memory is wanted, also after a clear.
     pub fn open(&self) {
         let mut room = self.room();
-        if std::mem::take(&mut room.cleared) {
+        if !room.leaving && std::mem::take(&mut room.cleared) {
             drop(room);
             self.changed.notify_one();
         }
@@ -154,6 +156,14 @@ impl Pool {
         if short {
             self.changed.notify_one();
         }
+    }
+
+    /// After a clear: memory goes back to the system as it comes free, from here on.
+    pub fn leave(&self) {
+        let mut room = self.room();
+        (room.cleared, room.leaving) = (true, true);
+        drop(room);
+        self.wake();
     }
 
     pub fn stop(&self) {
@@ -176,7 +186,7 @@ impl Pool {
         self.region.len() - self.room().blank.total()
     }
 
-    #[cfg(test)]
+    /// Whether the store's thread has memory to make ready.
     pub fn is_short(&self) -> bool {
         self.short(&self.room())
     }
@@ -421,6 +431,7 @@ impl Segments {
                     blank,
                     asked: Vec::new(),
                     cleared: false,
+                    leaving: false,
                     stopped: false,
                 }),
                 changed: Condvar::new(),

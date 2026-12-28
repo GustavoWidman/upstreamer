@@ -90,6 +90,7 @@ pub use proto::h2::harness as h2;
 #[doc(hidden)]
 pub mod fuzz {
     pub use crate::acme::harness as acme;
+    pub use crate::cache::handover_harness as cache_handover;
     pub use crate::cache::index_harness as cache_index;
     pub use crate::cache::policy::harness as cache_policy;
     #[cfg(feature = "kubernetes")]

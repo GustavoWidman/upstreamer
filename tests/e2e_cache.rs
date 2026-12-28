@@ -2043,7 +2043,7 @@ fn a_change_that_is_not_answered_removes_what_is_stored() {
     std::thread::sleep(Duration::from_millis(100));
     drop(client);
     eventually("the origin is left too", || left.load(SeqCst) == 1);
-    assert!(stored("/leaves"));
+    eventually("it is a change", || !stored("/leaves"));
 }
 
 /// The response on its way was made before the change, so it is not stored.

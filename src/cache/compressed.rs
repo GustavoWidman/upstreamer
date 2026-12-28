@@ -24,6 +24,14 @@ use crate::runtime::Core;
 use bytes::Bytes;
 use std::rc::Rc;
 
+/// The length of a key: where the body is, and the coding. No other key has it.
+const KEY: usize = 17;
+
+/// Whether a key is that of a copy, which names a place in the memory or the files of a store.
+pub(super) fn is_key(key: &[u8]) -> bool {
+    key.len() == KEY
+}
+
 /// The stored response that a body is all of.
 pub(crate) struct Original {
     pub(super) object: Rc<Object>,
@@ -36,7 +44,7 @@ impl Original {
     /// body compressed as it is sent.
     pub fn compressed(&self, coding: Encoding, body: &Body) -> Option<Body> {
         let store = &self.cache.shared.store;
-        let mut key = [0; 17];
+        let mut key = [0; KEY];
         key[..16].copy_from_slice(&self.object.body_name());
         key[16] = coding as u8;
         let name = store.hash(&key);

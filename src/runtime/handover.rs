@@ -37,15 +37,21 @@
 //! each of two versions meets in the other the protocol it knows: a predecessor that knows no
 //! capability reads `ready` alone, as it expects, because it wrote no such field.
 //!
-//! The one capability is taking tunnels. The predecessor makes a Unix socket pair per core
-//! ([`channel`]) and names the successor's ends in the document; a successor that can
-//! continue a tunnel it is sent ([`tunnel`]) answers `ready tunnels=1`.
+//! There are two capabilities:
+//!
+//! - Taking tunnels. The predecessor makes a Unix socket pair per core ([`channel`]) and names
+//!   the successor's ends in the document; a successor that can continue a tunnel it is sent
+//!   ([`tunnel`]) says `tunnels=1`.
+//! - Taking a response cache in memory. The predecessor makes one more pair, and a successor
+//!   whose cache is in memory too says `cache=<format>`, with the format of the responses it
+//!   reads (`cache::store::handover`). One with its cache on disk, or with none, says `cache=0`:
+//!   it takes no responses, but hears what changes in the predecessor's cache.
 
 pub(crate) mod channel;
 pub(crate) mod moving;
 pub(crate) mod tunnel;
 
-use crate::cache::Token;
+use crate::cache::{self, Heir, Token};
 use crate::net::listen::{Inherited, SocketKind};
 use crate::tls::{TicketKey, TicketKeys};
 use serde::{Deserialize, Serialize};
@@ -96,6 +102,18 @@ pub(crate) struct Document {
     /// over. None when it has no such cache.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cache: Option<Token>,
+    /// The successor's end of the socket that a response cache in memory is sent over. None when
+    /// the predecessor has no such cache. A successor that takes it says so when it reports ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_socket: Option<RawFd>,
+}
+
+/// Where a predecessor has its response cache.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CacheKept {
+    /// The successor finds it by this name.
+    OnDisk(Token),
+    InMemory,
 }
 
 /// What a successor says it can do, after `ready`.
@@ -103,19 +121,30 @@ pub(crate) struct Document {
 pub(crate) struct Capabilities {
     /// It continues the tunnels it is sent on the channels the document names.
     pub tunnels: bool,
+    /// It takes a response cache in memory over the socket the document names. This is the format
+    /// of the responses it reads, or 0 if it only hears what changes.
+    pub cache: Option<u32>,
 }
 
 impl Capabilities {
     /// The word that says a successor takes tunnels, and how: the number is the channel's
     /// protocol, and another number is another protocol.
     const TUNNELS: &str = "tunnels=1";
+    /// The word that says a successor takes a cache, up to the format.
+    const CACHE: &str = "cache=";
 
     /// The line a successor reports ready with.
     fn line(self) -> String {
-        match self.tunnels {
-            true => format!("ready {}\n", Capabilities::TUNNELS),
-            false => "ready\n".to_owned(),
+        let mut line = "ready".to_owned();
+        if self.tunnels {
+            line.push(' ');
+            line.push_str(Capabilities::TUNNELS);
         }
+        if let Some(format) = self.cache {
+            line.push_str(&format!(" {}{format}", Capabilities::CACHE));
+        }
+        line.push('\n');
+        line
     }
 
     /// Reads a successor's line. `None` when it does not say ready.
@@ -124,9 +153,14 @@ impl Capabilities {
         if words.next() != Some("ready") {
             return None;
         }
-        Some(Capabilities {
-            tunnels: words.any(|word| word == Capabilities::TUNNELS),
-        })
+        let mut can = Capabilities::default();
+        for word in words {
+            can.tunnels |= word == Capabilities::TUNNELS;
+            if let Some(format) = word.strip_prefix(Capabilities::CACHE) {
+                can.cache = format.parse().ok();
+            }
+        }
+        Some(can)
     }
 }
 
@@ -248,6 +282,7 @@ impl Document {
             tickets,
             tunnels: tunnels.iter().map(AsRawFd::as_raw_fd).collect(),
             cache,
+            cache_socket: None,
         }
     }
 
@@ -290,6 +325,7 @@ impl Document {
         [self.ready, self.control]
             .into_iter()
             .chain(self.reload_socket)
+            .chain(self.cache_socket)
             .chain(sockets)
             .chain(self.tunnels.iter().copied())
     }
@@ -311,6 +347,7 @@ impl Document {
         let (ready, control) = (own(self.ready), own(self.control));
         let reload = self.reload_socket.map(own);
         let tunnels: Vec<OwnedFd> = self.tunnels.iter().copied().map(own).collect();
+        let cache = self.cache_socket.map(own);
         // Owned before any is checked, so an error closes them all.
         let owned: Vec<(SocketKind, SocketAddr, OwnedFd)> = self
             .listeners
@@ -333,18 +370,23 @@ impl Document {
         for fd in [&ready, &control] {
             set_cloexec(fd.as_raw_fd()).map_err(|e| format!("a handover pipe: {e}"))?;
         }
-        for fd in &tunnels {
+        let channels = tunnels.iter().map(|fd| (fd, "tunnels"));
+        for (fd, what) in channels.chain(cache.iter().map(|fd| (fd, "the cache"))) {
             let number = fd.as_raw_fd();
             channel::Channel::check(fd.as_fd())
                 .and_then(|()| set_cloexec(number))
-                .map_err(|e| format!("descriptor {number} for tunnels: {e}"))?;
+                .map_err(|e| format!("descriptor {number} for {what}: {e}"))?;
         }
         let tickets = self.tickets.as_ref().map(Tickets::keys).transpose()?;
         Ok(Start {
             launch: None,
             sockets,
             tickets,
-            cache_token: self.cache,
+            cache: cache::Left {
+                token: self.cache,
+                stream: cache.map(Into::into),
+                ear: None,
+            },
             reload: reload.map(super::reload::Source::Inherited),
             predecessor: Some(Predecessor {
                 ready: Some(ready),
@@ -378,8 +420,8 @@ pub(crate) struct Start {
     pub sockets: Vec<Inherited>,
     /// Session ticket keys to start with, and the age of the current one.
     pub tickets: Option<(TicketKeys, Duration)>,
-    /// Names the response cache on disk that the predecessor leaves.
-    pub cache_token: Option<Token>,
+    /// The response cache that the predecessor leaves.
+    pub cache: cache::Left,
     /// Where this process is asked to reload.
     pub reload: Option<super::reload::Source>,
     /// The process this one takes over from.
@@ -486,6 +528,8 @@ impl Predecessor {
     pub fn ready(&mut self, can: Capabilities) -> io::Result<()> {
         let asked = Capabilities {
             tunnels: can.tunnels && !self.tunnels.is_empty(),
+            // Only a process that was given the socket has one that takes it over.
+            cache: can.cache,
         };
         self.report(&asked.line())
     }
@@ -619,6 +663,7 @@ mod predecessor {
     pub(crate) struct Successor {
         pub pid: libc::pid_t,
         pub tunnels: Vec<OwnedFd>,
+        pub cache: Option<Heir>,
     }
 
     impl Successor {
@@ -632,7 +677,7 @@ mod predecessor {
         _sockets: Vec<Inherited>,
         _reload_socket: Option<OwnedFd>,
         _tickets: Option<Tickets>,
-        _cache: Option<Token>,
+        _cache: Option<CacheKept>,
         _cores: usize,
         _patience: Duration,
     ) -> Result<Successor, String> {
@@ -653,6 +698,9 @@ mod predecessor {
         /// This process's ends of the channels tunnels move on, one per core in core order.
         /// Empty when the successor takes none.
         pub tunnels: Vec<OwnedFd>,
+        /// The successor as the one that a response cache in memory is sent to. None when there is
+        /// no such cache, or the successor takes none.
+        pub cache: Option<Heir>,
         /// A handle on the process that cannot come to mean another one, where the kernel
         /// has them.
         pidfd: Option<OwnedFd>,
@@ -728,14 +776,14 @@ mod predecessor {
     }
 
     /// Starts the program at `launch` as a successor that inherits `sockets`,
-    /// `reload_socket` and one end of a tunnel channel per core of `cores`, and waits until
-    /// it is ready. An error says why it is not; the successor is dead by then.
+    /// `reload_socket`, one end of a tunnel channel per core of `cores` and, for a `cache` in
+    /// memory, one of the socket it is sent over, and waits until it is ready. An error says why it is not; the successor is dead by then.
     pub(crate) async fn offer(
         launch: &Launch,
         sockets: Vec<Inherited>,
         reload_socket: Option<OwnedFd>,
         tickets: Option<Tickets>,
-        cache: Option<Token>,
+        cache: Option<CacheKept>,
         cores: usize,
         patience: Duration,
     ) -> Result<Successor, String> {
@@ -754,6 +802,8 @@ mod predecessor {
                         // Closed: a successor that takes no tunnel never reads its ends.
                         successor.tunnels.clear();
                     }
+                    let heir = successor.cache.take().zip(can.cache);
+                    successor.cache = heir.map(|(heir, format)| Heir { format, ..heir });
                     Ok(successor)
                 }
                 ("", None) => Err("it exited before it was ready".to_owned()),
@@ -768,7 +818,7 @@ mod predecessor {
         sockets: Vec<Inherited>,
         reload_socket: Option<OwnedFd>,
         tickets: Option<Tickets>,
-        cache: Option<Token>,
+        cache: Option<CacheKept>,
         cores: usize,
     ) -> io::Result<(Successor, OwnedFd)> {
         let (document_r, document_w) = pipe()?;
@@ -784,15 +834,29 @@ mod predecessor {
                 Vec::new()
             });
         let (tunnels, tunnels_theirs): (Vec<OwnedFd>, Vec<OwnedFd>) = pairs.into_iter().unzip();
-        let document = Document::describe(
-            ready_w.as_raw_fd(),
-            control_r.as_raw_fd(),
-            &sockets,
-            reload_socket.as_ref().map(AsRawFd::as_raw_fd),
-            tickets,
-            &tunnels_theirs,
-            cache,
-        );
+        let (token, pair) = match cache {
+            None => (None, None),
+            Some(CacheKept::OnDisk(token)) => (Some(token), None),
+            Some(CacheKept::InMemory) => {
+                let pair = std::os::unix::net::UnixStream::pair().inspect_err(|e| {
+                    crate::log::warning!("the new program gets no response cache: {e}");
+                });
+                (None, pair.ok())
+            }
+        };
+        let (cache, cache_theirs) = pair.unzip();
+        let document = Document {
+            cache_socket: cache_theirs.as_ref().map(AsRawFd::as_raw_fd),
+            ..Document::describe(
+                ready_w.as_raw_fd(),
+                control_r.as_raw_fd(),
+                &sockets,
+                reload_socket.as_ref().map(AsRawFd::as_raw_fd),
+                tickets,
+                &tunnels_theirs,
+                token,
+            )
+        };
         write_document(document_w, &document)?;
 
         // The descriptors the successor keeps, at the numbers they have here.
@@ -841,6 +905,7 @@ mod predecessor {
             sockets,
             reload_socket,
             tunnels_theirs,
+            cache_theirs,
         ));
         let mut pid = [0u8; size_of::<libc::pid_t>()];
         io::Read::read_exact(&mut std::fs::File::from(pid_r), &mut pid)?;
@@ -852,6 +917,8 @@ mod predecessor {
         let successor = Successor {
             pid,
             tunnels,
+            // It says which format it reads when it is ready.
+            cache: cache.map(|socket| Heir { socket, format: 0 }),
             pidfd,
             control: Some(control_w),
         };
@@ -995,6 +1062,28 @@ mod tests {
     }
 
     #[test]
+    fn a_claim_takes_the_socket_a_cache_is_sent_over() {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (document, _ready_r, ready_w, control_r, _control_w) = described(&[], None);
+        let document = Document {
+            cache_socket: Some(theirs.into_raw_fd()),
+            ..document
+        };
+        hand_down(ready_w, control_r, Vec::new());
+        // SAFETY: every descriptor the document names was given up above.
+        let left = unsafe { document.claim() }.unwrap().cache;
+        assert!(left.token.is_none());
+        let mut theirs = left.stream.expect("the socket");
+        // SAFETY: reads the flags of an open descriptor.
+        let flags = unsafe { libc::fcntl(theirs.as_raw_fd(), libc::F_GETFD) };
+        assert_eq!(flags & libc::FD_CLOEXEC, libc::FD_CLOEXEC);
+        io::Write::write_all(&mut &ours, b"page").unwrap();
+        let mut got = [0u8; 4];
+        io::Read::read_exact(&mut theirs, &mut got).unwrap();
+        assert_eq!(&got, b"page");
+    }
+
+    #[test]
     fn a_descriptor_for_tunnels_that_is_no_unix_stream_socket_fails_the_claim() {
         let (document, _ready_r, ready_w, control_r, _control_w) = described(&[], None);
         let (not_a_socket, other) = pipe();
@@ -1029,7 +1118,10 @@ mod tests {
 
     #[test]
     fn a_successor_says_it_takes_tunnels_only_to_a_predecessor_that_made_channels() {
-        let takes = Capabilities { tunnels: true };
+        let takes = Capabilities {
+            tunnels: true,
+            cache: None,
+        };
         let (start, ready_r, _ours) = claimed_with_channels(1);
         start.unwrap().predecessor.unwrap().ready(takes).unwrap();
         assert_eq!(said(ready_r), "ready tunnels=1\n");
@@ -1049,7 +1141,10 @@ mod tests {
     #[test]
     fn a_predecessor_reads_the_capabilities_it_knows_and_ignores_the_others() {
         let none = Capabilities::default();
-        let takes = Capabilities { tunnels: true };
+        let takes = Capabilities {
+            tunnels: true,
+            cache: None,
+        };
         assert_eq!(Capabilities::parse("ready"), Some(none));
         assert_eq!(Capabilities::parse("ready tunnels=1"), Some(takes));
         assert_eq!(Capabilities::parse("ready later=3 tunnels=1"), Some(takes));
@@ -1063,6 +1158,18 @@ mod tests {
         for line in ["", "readytunnels=1", "failed ready", "failed tunnels=1"] {
             assert_eq!(Capabilities::parse(line), None, "{line:?}");
         }
+        let caches = Capabilities {
+            cache: Some(3),
+            ..none
+        };
+        assert_eq!(caches.line(), "ready cache=3\n");
+        assert_eq!(Capabilities::parse("ready cache=3"), Some(caches));
+        assert_eq!(Capabilities::parse("ready cache=x"), Some(none));
+        let both = Capabilities {
+            tunnels: true,
+            ..caches
+        };
+        assert_eq!(Capabilities::parse(both.line().trim_end()), Some(both));
         assert_eq!(Capabilities::parse(takes.line().trim_end()), Some(takes));
         assert_eq!(Capabilities::parse(none.line().trim_end()), Some(none));
     }
@@ -1131,6 +1238,7 @@ mod tests {
             }),
             tunnels: Vec::new(),
             cache: None,
+            cache_socket: None,
         };
         let wire = serde_json::json!({
             "version": 1,
@@ -1152,11 +1260,13 @@ mod tests {
         let document = Document {
             tunnels: vec![14, 15],
             cache: Some(token.clone().try_into().unwrap()),
+            cache_socket: Some(16),
             ..document
         };
         let mut wire = wire;
         wire["tunnels"] = serde_json::json!([14, 15]);
         wire["cache"] = serde_json::json!(token);
+        wire["cacheSocket"] = serde_json::json!(16);
         assert_eq!(serde_json::to_value(&document).unwrap(), wire);
         assert_eq!(Document::parse(&wire.to_string()).unwrap(), document);
     }

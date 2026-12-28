@@ -102,9 +102,8 @@ pub(crate) struct Live {
     /// Ticket keys from the process this one took over from, for the first generation that
     /// serves TLS.
     tickets: Option<Arc<TicketKeys>>,
-    /// Names the response cache that the process this one took over from leaves, for the first
-    /// generation: a later one could not know what became invalid in between.
-    cache_token: Option<cache::Token>,
+    /// The response cache that the process this one took over from leaves, and what it still says.
+    cache: cache::Left,
 }
 
 impl Live {
@@ -115,7 +114,7 @@ impl Live {
             hub: Hub::new(cores),
             acme: acme::Manager::new(),
             tickets: None,
-            cache_token: None,
+            cache: cache::Left::default(),
         }
     }
 
@@ -139,7 +138,7 @@ pub(crate) fn serve(
         launch,
         sockets,
         tickets,
-        cache_token,
+        cache,
         reload: reload_socket,
         mut predecessor,
     } = start;
@@ -178,8 +177,9 @@ pub(crate) fn serve(
             live.tickets = Some(Arc::new(keys));
             rotated = rotated.checked_sub(age).unwrap_or(rotated);
         }
-        live.cache_token = cache_token;
+        live.cache = cache;
         let (current, problems) = assemble(plan, None, &mut live);
+        live.cache.listen().map_err(StartError::Runtime)?;
         report(&warnings, &problems);
         let mut current = Arc::new(current);
         live.hub.control().generation = generation;
@@ -216,6 +216,7 @@ pub(crate) fn serve(
         if let Some(predecessor) = &mut predecessor {
             let can = handover::Capabilities {
                 tunnels: cfg!(any(target_os = "linux", target_os = "epitaph")),
+                cache: live.cache.takes(),
             };
             let promoted = match predecessor.ready(can) {
                 Ok(()) => predecessor.promoted().await,
@@ -346,18 +347,20 @@ pub(crate) fn serve(
                         .tls
                         .as_ref()
                         .map(|tls| handover::Tickets::of(&tls.tickets, rotated.elapsed()));
-                    let on_disk = current
-                        .plan
+                    let token = cache::Token::new();
+                    let cache = current
                         .cache
                         .as_ref()
-                        .is_some_and(|c| c.disk.is_some());
-                    let token = on_disk.then(cache::Token::new);
+                        .map(|cache| match cache.is_on_disk() {
+                            true => handover::CacheKept::OnDisk(token),
+                            false => handover::CacheKept::InMemory,
+                        });
                     let offer = hand_over(
                         launch,
                         &workers,
                         reload_socket.as_ref(),
                         tickets,
-                        token,
+                        cache,
                         notifier,
                     );
                     let offered = tokio::select! {
@@ -376,13 +379,15 @@ pub(crate) fn serve(
                     let refused = match offered {
                         Ok(successor) => {
                             let pid = successor.pid;
-                            match promote(successor, &workers, notifier).await {
-                                Ok((released, tunnels)) => {
+                            match promote(successor, current.cache.as_ref(), &workers, notifier)
+                                .await
+                            {
+                                Ok(promoted) => {
                                     if let Some(asker) = asker {
                                         let status = format!("handed over to process {pid}");
                                         asker.answer(&Ok(status)).await;
                                     }
-                                    break Some((pid, released, tunnels, token));
+                                    break Some((pid, promoted, token));
                                 }
                                 Err(reason) => reason,
                             }
@@ -416,7 +421,7 @@ pub(crate) fn serve(
                     cache.store.stop(SAVE);
                 }
             }
-            Some((pid, released, tunnels, token)) => {
+            Some((pid, promoted, token)) => {
                 // Discovery and certificate orders are the successor's from here on.
                 drop(live);
                 info!(
@@ -424,10 +429,16 @@ pub(crate) fn serve(
                     grace.as_millis()
                 );
                 // Two processes do not hold a cache each.
-                let leave = || match (&current.cache, token) {
-                    (Some(cache), Some(token)) => cache.store.hand_over(token),
-                    (Some(cache), None) => cache.store.shutdown(),
-                    (None, _) => {}
+                let Promoted {
+                    released,
+                    tunnels,
+                    cache: heard,
+                } = promoted;
+                let leave = || match &current.cache {
+                    Some(cache) if cache.is_on_disk() => cache.store.hand_over(token),
+                    Some(cache) if heard => cache.store.send(grace),
+                    Some(cache) => cache.store.shutdown(),
+                    None => {}
                 };
                 retire(workers, grace, released, tunnels, &mut predecessor, leave).await;
                 if let Some(cache) = &current.cache {
@@ -524,7 +535,12 @@ fn purge(current: &Generation, what: Purge) -> Result<String, String> {
             Some(_) => "the cache could not be made, and the log says why".to_owned(),
         });
     };
+    let arriving = cache.store.is_arriving();
     let status = match cache.store.purge(what.picks()) {
+        // It cannot be known how many of those there are.
+        Some(count) if arriving => {
+            format!("purged {count} and what the process before still sends of them")
+        }
         Some(1) => "purged 1 response".to_owned(),
         Some(count) => format!("purged {count} responses"),
         None => "the cache on disk is not open yet, and opens without what was purged".to_owned(),
@@ -549,7 +565,7 @@ async fn hand_over(
     workers: &[Worker],
     reload_socket: Option<&asked::Listener>,
     tickets: Option<handover::Tickets>,
-    cache: Option<cache::Token>,
+    cache: Option<handover::CacheKept>,
     notifier: &Notifier,
 ) -> Result<handover::Successor, String> {
     if notifier.unheard() {
@@ -576,9 +592,17 @@ async fn hand_over(
     .await
 }
 
-/// Makes `successor`, which is ready, the main process. Returns this process's end of the
-/// handover pipe and the channels the successor takes tunnels on, or why the successor did
-/// not take over.
+/// What this process has to do with a successor that has taken over.
+struct Promoted {
+    /// This process's end of the handover pipe.
+    released: Arc<OwnedFd>,
+    /// The channels the successor takes tunnels on.
+    tunnels: Vec<OwnedFd>,
+    /// Whether it hears of a response cache in memory.
+    cache: bool,
+}
+
+/// Makes `successor`, which is ready, the main process. An error says why it did not take over.
 ///
 /// Every core stops accepting and keeping HTTP/1.1 connections open first, and says so. Only
 /// then is the service manager told that the reload is over, and the successor that it is the
@@ -591,18 +615,32 @@ async fn hand_over(
 /// A successor that died meanwhile is no main process (systemd refuses a process that is
 /// gone, and treats one that goes as the service failing): the cores accept again, the queued
 /// connections first, keep connections open again, and this process goes on serving.
+///
+/// It is told what changes in a response cache in memory from before it may serve.
 async fn promote(
     mut successor: handover::Successor,
+    cache: Option<&Arc<Cache>>,
     workers: &[Worker],
     notifier: &Notifier,
-) -> Result<(Arc<OwnedFd>, Vec<OwnedFd>), String> {
+) -> Result<Promoted, String> {
     let pid = successor.pid;
     let tunnels = std::mem::take(&mut successor.tunnels);
+    let told = cache.zip(successor.cache.take());
+    let told = told.map(|(cache, heir)| cache.store.prepare(heir).map(|()| cache));
+    let told = told.transpose();
+    let told = told.map_err(|e| format!("it cannot be told what changes in the cache: {e}"))?;
     pause(workers).await;
     notifier.notify(&format!("MAINPID={pid}\nREADY=1"));
     match successor.promote() {
-        Ok(released) => Ok((released, tunnels)),
+        Ok(released) => Ok(Promoted {
+            released,
+            tunnels,
+            cache: told.is_some(),
+        }),
         Err(e) => {
+            if let Some(cache) = told {
+                cache.store.stay();
+            }
             log_bind_failures(&resume(workers).await);
             Err(format!("it went away as it took over: {e}"))
         }
@@ -911,7 +949,7 @@ fn assemble(plan: Plan, current: Option<&Generation>, live: &mut Live) -> (Gener
     let cache = Cache::carry(
         &plan,
         current.and_then(|g| g.cache.as_ref()),
-        live.cache_token.take(),
+        &mut live.cache,
     );
     let metrics = plan
         .metrics
@@ -1635,7 +1673,7 @@ mod tests {
                         .await
                         .unwrap();
                 let pid = successor.pid;
-                let promotion = promote(successor, &workers, &notifier);
+                let promotion = promote(successor, None, &workers, &notifier);
                 tokio::pin!(promotion);
                 let mut waits = async |why: &str| {
                     let early = tokio::time::timeout(Duration::from_millis(100), &mut promotion);
@@ -1689,7 +1727,7 @@ mod tests {
                         .unwrap();
                 let pid = successor.pid;
                 eventually("the successor exited", || !runs(pid));
-                promote(successor, &workers, &notifier).await.err()
+                promote(successor, None, &workers, &notifier).await.err()
             });
             let refused = refused.expect("nothing reads the pipe");
             assert!(

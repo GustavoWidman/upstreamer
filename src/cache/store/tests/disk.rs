@@ -31,7 +31,7 @@ fn open_at(dir: &Path, size: usize, segment: usize, memory: usize) -> Arc<Store<
 }
 
 fn open(at: OnDisk, segment: usize) -> Arc<Store<u32>> {
-    let store = Store::with_files(at, segment).unwrap();
+    let store = Store::with_files(at, segment, None).unwrap();
     settle(&store);
     store
 }
@@ -54,7 +54,7 @@ pub(super) fn store_of(segments: usize, segment: usize) -> Kept {
     }
 }
 
-fn eventually(what: &str, condition: impl Fn() -> bool) {
+pub(super) fn eventually(what: &str, condition: impl Fn() -> bool) {
     let start = std::time::Instant::now();
     while !condition() {
         assert!(start.elapsed() < Duration::from_secs(20), "never: {what}");
@@ -108,7 +108,7 @@ impl Kept {
     }
 }
 
-fn pattern(uri: u64, len: usize) -> Vec<u8> {
+pub(super) fn pattern(uri: u64, len: usize) -> Vec<u8> {
     (0..len).map(|i| (i as u64 / 7 + uri) as u8).collect()
 }
 
@@ -749,10 +749,10 @@ fn a_store_that_is_shut_down_leaves_no_segment_and_lets_the_next_in() {
 
 // ---- From one process to the next ----
 
-const STOP: Duration = Duration::from_secs(20);
+pub(super) const STOP: Duration = Duration::from_secs(20);
 
 /// Stores `body` for a URL, which is the whole key.
-fn put_url(store: &Arc<Store<u32>>, url: &str, head: &[u8], body: &[u8]) -> bool {
+pub(super) fn put_url(store: &Arc<Store<u32>>, url: &str, head: &[u8], body: &[u8]) -> bool {
     let variant = head[0];
     let (uri, local) = (store.hash(url.as_bytes()), Local::new(store.clone()));
     let stale = local.lookup(uri, url.as_bytes(), starts(variant));
@@ -771,7 +771,11 @@ fn put_url(store: &Arc<Store<u32>>, url: &str, head: &[u8], body: &[u8]) -> bool
 }
 
 /// The head and the body of the variant stored for a URL.
-fn get_url(local: &Local<u32>, url: &str, variant: u8) -> Option<(Vec<u8>, bytes::Bytes)> {
+pub(super) fn get_url(
+    local: &Local<u32>,
+    url: &str,
+    variant: u8,
+) -> Option<(Vec<u8>, bytes::Bytes)> {
     let uri = local.store().hash(url.as_bytes());
     let found = local.lookup(uri, url.as_bytes(), starts(variant))?;
     assert!(local.read(&found));
@@ -1083,8 +1087,8 @@ fn an_invalidation_while_the_store_loads_is_not_lost() {
     assert!(get_url(&local, "/b", b'a').is_some());
 }
 
-fn picks(url: &'static str) -> Box<Picks> {
-    Box::new(move |key, _, _| key == url.as_bytes())
+fn picks(url: &'static str) -> Arc<Picks> {
+    Arc::new(move |key, _, _| key == url.as_bytes())
 }
 
 /// Nobody is told how many responses there were, and none of them is found.
@@ -1235,7 +1239,7 @@ fn hand_over(store: &Arc<Store<u32>>) -> Token {
     token
 }
 
-fn has(local: &Local<u32>, url: &str) -> bool {
+pub(super) fn has(local: &Local<u32>, url: &str) -> bool {
     get_url(local, url, b'a').is_some()
 }
 
@@ -1278,7 +1282,7 @@ fn what_was_taken_over_is_synced_by_the_successor() {
         token: Some(hand_over(&store)),
     };
     let (disk, ends) = Disk::new(at, SEGMENT);
-    let next = Store::<u32>::with_segment(8 * MIB, MIB, Some(disk)).unwrap();
+    let next = Store::<u32>::with_segment(8 * MIB, MIB, Some(disk), None).unwrap();
     let disk = next.disk.as_ref().unwrap();
     let (tell, told) = mpsc::channel();
     // The first thing that the thread does once the store is open.
@@ -1470,7 +1474,7 @@ fn what_is_purged_before_a_handover_is_not_the_successor_s() {
     let (arriving, written) = (fill("/arriving"), fill("/written"));
     let go = hold(&store);
     assert!(written.publish(every));
-    let purged = store.purge(Box::new(|key, _, _| key != b"/b"));
+    let purged = store.purge(Arc::new(|key, _, _| key != b"/b"));
     assert_eq!(purged, Some(1));
     arriving.publish(every);
     let token = Token::new();
@@ -1498,7 +1502,7 @@ fn a_purge_after_a_handover_is_of_what_the_successor_is_left() {
         memory: 8 * MIB,
         token: Some(token),
     };
-    let next = Store::with_files(at, SEGMENT).unwrap();
+    let next = Store::with_files(at, SEGMENT, None).unwrap();
     assert_eq!(next.purge(picks("/a")), None);
     drop(go);
     opened(&next);
