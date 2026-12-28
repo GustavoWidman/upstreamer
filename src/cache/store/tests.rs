@@ -83,6 +83,7 @@ on_both_kinds! {
     a_response_that_can_never_fit_is_refused_by_its_head
     a_body_shorter_or_longer_than_announced_is_not_stored
     an_invalidation_removes_every_variant_and_the_fills_in_flight
+    a_purge_removes_what_it_picks_and_the_fills_in_flight
     a_freshened_object_has_a_new_head_over_the_same_body
     a_body_keeps_its_name_and_no_other_gets_it
 }
@@ -627,6 +628,53 @@ fn an_invalidation_removes_every_variant_and_the_fills_in_flight(store: Kept) {
     assert_eq!(store.stats().objects, 1);
 }
 
+fn a_purge_removes_what_it_picks_and_the_fills_in_flight(store: Kept) {
+    let local = Local::new(store.clone());
+    // Under one hash too, and in more shards than one.
+    for uri in 0..100 {
+        for (key, variant) in [(b"key", 1), (b"key", 2), (b"oth", 1)] {
+            let mut guard = lead_as(&store, uri, key, starts(variant));
+            assert!(guard.head(&[variant], 0, None));
+            assert!(publish(guard, starts(variant)));
+        }
+    }
+    let found = |uri, key: &[u8]| local.lookup(uri, key, every);
+    let stale = found(1, b"key").unwrap();
+    let Role::Lead(revalidating) = store.fill(1, b"key", 0, Some(&stale), every, every) else {
+        panic!("a stale object is no answer");
+    };
+    let by_key = lead(&store, 1000);
+    let by_asked = lead_as(&store, 1000, b"asked", every);
+    by_asked.asked(b"this".to_vec());
+    let spared = lead_as(&store, 1000, b"spared", every);
+    spared.asked(b"that".to_vec());
+
+    let purged = store.purge(Box::new(|key, url, about| {
+        assert_eq!(url, 0);
+        key == b"key" || matches!(about, About::Asked(b"this"))
+    }));
+    assert_eq!(purged, Some(200));
+    assert_eq!(store.stats().objects, 100);
+    for uri in 0..100 {
+        assert!(found(uri, b"key").is_none());
+        assert!(found(uri, b"oth").is_some());
+    }
+    let after = lead(&store, 1000);
+    assert!(!revalidating.freshen(&stale, b"head", 1, every));
+    assert!(!finish(by_key, b"head", b"body"));
+    assert!(!finish(by_asked, b"head", b"body"));
+    assert!(finish(spared, b"head", b"body"));
+    assert!(finish(after, b"head", b"after"), "a later fill is not hit");
+    assert_eq!(get(&local, 1000).unwrap().bytes(), "after");
+
+    let heads = store.purge(Box::new(|_, _, about| {
+        matches!(about, About::Head([2, ..]))
+    }));
+    assert_eq!(heads, Some(0));
+    assert_eq!(store.purge(Box::new(|_, _, _| true)), Some(102));
+    assert_eq!(store.stats().objects, 0);
+}
+
 /// The count is unsigned: an object taken off it before it was added would show as 2^64 - 1.
 #[test]
 fn an_object_is_counted_before_it_can_be_removed() {
@@ -1030,7 +1078,7 @@ fn a_fill_joins_only_what_may_answer() {
     let mut index = shard.lock();
     let mut fills = Vec::new();
     for variant in 0..16 {
-        let Joined::Lead(_, state) = index.join(1, &key, Some(&starts(variant)), true) else {
+        let Joined::Lead(_, state) = index.join(1, &key, 0, Some(&starts(variant)), true) else {
             panic!("no head answers this one");
         };
         let head = Head {
@@ -1040,8 +1088,8 @@ fn a_fill_joins_only_what_may_answer() {
         state.send_replace(super::fill::State::Head(Arc::new(head)));
         fills.push(state);
     }
-    let more = index.join(1, &key, Some(&starts(16)), true);
+    let more = index.join(1, &key, 0, Some(&starts(16)), true);
     assert!(matches!(more, Joined::Alone), "as many fills as variants");
-    let same = index.join(1, &key, Some(&starts(3)), true);
+    let same = index.join(1, &key, 0, Some(&starts(3)), true);
     assert!(matches!(same, Joined::Follow(_)));
 }

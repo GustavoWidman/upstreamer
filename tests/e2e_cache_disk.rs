@@ -747,10 +747,13 @@ fn a_process_that_is_killed_leaves_nothing_to_serve() {
 const RECORDED: &str = "127.0.0.1:47999";
 
 fn recorded_site() -> Value {
-    site(json!([{ "proxy": {
-        "to": format!("http://{RECORDED}"),
-        "cache": { "ttl": "1h", "by": ["{header.X-A}"] },
-    } }]))
+    site(json!([
+        { "when": { "path": "/app/*" }, "stripPrefix": "/app" },
+        { "proxy": {
+            "to": format!("http://{RECORDED}"),
+            "cache": { "ttl": "1h", "by": ["{header.X-A}"] },
+        } },
+    ]))
 }
 
 fn fixture() -> PathBuf {
@@ -827,6 +830,7 @@ fn record_a_cache() {
     for _ in 0..2 {
         proxy.client().roundtrip(other);
         get(&proxy, "/moved");
+        get(&proxy, "/app/page");
     }
     stop(proxy);
     let to = fixture();

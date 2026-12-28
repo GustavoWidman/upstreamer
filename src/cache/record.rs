@@ -1,11 +1,13 @@
 //! The stored form of a response's head: what a lookup compares, then what an answer starts from.
 //!
 //! ```text
-//! status: u16 | vary: u32 | fields: u32 | vary bytes | (name: u32, value: u32) x fields | lines
+//! status: u16 | vary: u32 | fields: u32 | vary bytes | (name: u32, value: u32) x fields | lines | asked
 //! ```
 //!
 //! Numbers are lengths or counts, little-endian. The vary bytes are [`Vary::write`]'s. The
 //! lines are those of [`Fields`], `name: value\r\n` each, so decoding is one copy and a table.
+//! What follows them is for a purge alone: the URL that the client which stored the response asked
+//! for, without its scheme, or nothing where the key has the same.
 
 use super::policy::{Vary, is_stored};
 use crate::msg::{Fields, Known, ResponseHead, Status};
@@ -17,7 +19,13 @@ const EXPIRES: &[u8] = b"x-accel-expires";
 
 /// Appends the record of `head`, the response to a request with the fields `request`. Left out
 /// are the fields that are not stored, and Age and Content-Length, which each answer gets anew.
-pub(crate) fn encode(head: &ResponseHead, vary: &Vary, request: &Fields, out: &mut Vec<u8>) {
+pub(crate) fn encode(
+    head: &ResponseHead,
+    vary: &Vary,
+    request: &Fields,
+    asked: &[u8],
+    out: &mut Vec<u8>,
+) {
     let start = out.len();
     out.extend_from_slice(&head.status.code().to_le_bytes());
     out.extend_from_slice(&[0; 8]);
@@ -43,6 +51,7 @@ pub(crate) fn encode(head: &ResponseHead, vary: &Vary, request: &Fields, out: &m
     for (_, line) in stored() {
         out.extend_from_slice(line);
     }
+    out.extend_from_slice(asked);
     out[start + 2..start + 6].copy_from_slice(&vary_len.to_le_bytes());
     out[start + 6..start + HEADER].copy_from_slice(&count.to_le_bytes());
 }
@@ -56,6 +65,15 @@ pub(crate) fn status(record: &[u8]) -> Option<Status> {
     Status::new(u16::from_le_bytes(*record.first_chunk()?))
 }
 
+/// The URL that the client asked for, where it is not the one in the key.
+pub(crate) fn asked(record: &[u8]) -> &[u8] {
+    let asked = parts(record).and_then(|parts| {
+        let lines = lengths(parts.table).map(|(name, value)| name as usize + value as usize + 4);
+        parts.lines.get(lines.sum()..)
+    });
+    asked.unwrap_or_default()
+}
+
 /// Writes the stored head into `head`, an empty one.
 pub(crate) fn decode(record: &[u8], head: &mut ResponseHead) {
     let Some((parts, status)) = parts(record).zip(status(record)) else {
@@ -63,12 +81,18 @@ pub(crate) fn decode(record: &[u8], head: &mut ResponseHead) {
         return;
     };
     head.status = status;
-    let (table, _) = parts.table.as_chunks::<8>();
-    let lengths = table.iter().map(|&[a, b, c, d, e, f, g, h]| {
+    // What `asked` returns is copied along, and no field names it: to find where the lines end would
+    // cost each hit another pass over the table.
+    head.fields.append_lines(parts.lines, lengths(parts.table));
+}
+
+/// The lengths of the names and the values.
+fn lengths(table: &[u8]) -> impl Iterator<Item = (u32, u32)> {
+    let (table, _) = table.as_chunks::<8>();
+    table.iter().map(|&[a, b, c, d, e, f, g, h]| {
         let name = u32::from_le_bytes([a, b, c, d]);
         (name, u32::from_le_bytes([e, f, g, h]))
-    });
-    head.fields.append_lines(parts.lines, lengths);
+    })
 }
 
 /// Removes what only this cache reads from a response on its way to a client.
@@ -82,6 +106,7 @@ pub(crate) fn strip(fields: &mut Fields) {
 struct Parts<'a> {
     vary: &'a [u8],
     table: &'a [u8],
+    /// And what follows them.
     lines: &'a [u8],
 }
 
@@ -135,8 +160,9 @@ mod tests {
         let vary = Vary::of(&fields(&[("Vary", "accept, x-a")])).unwrap();
         let request = fields(&[("Accept", "text/html"), ("X-B", "1")]);
         let mut record = Vec::new();
-        encode(&head, &vary, &request, &mut record);
+        encode(&head, &vary, &request, b"", &mut record);
 
+        assert_eq!(asked(&record), b"");
         assert!(answers(&record, &request));
         assert!(!answers(&record, &fields(&[("Accept", "a/b")])));
         let mut back = ResponseHead::new(Status::OK);
@@ -162,10 +188,19 @@ mod tests {
         decode(&record, &mut back);
         back.fields.clear();
         decode(&record, &mut back);
-        encode(&back, &vary, &request, &mut again);
+        encode(&back, &vary, &request, b"", &mut again);
         assert_eq!(record, again, "a decoded head is stored as it was");
-        for cut in 0..record.len().min(40) {
-            answers(&record[..cut], &request);
+
+        let mut rewritten = Vec::new();
+        encode(&head, &vary, &request, b"a.test/b", &mut rewritten);
+        assert_eq!(asked(&rewritten), b"a.test/b");
+        assert!(answers(&rewritten, &request));
+        let mut of_rewritten = ResponseHead::new(Status::OK);
+        decode(&rewritten, &mut of_rewritten);
+        assert_eq!(text(&of_rewritten.fields), owned(&expected));
+        for cut in 0..rewritten.len() {
+            answers(&rewritten[..cut], &request);
+            asked(&rewritten[..cut]);
         }
     }
 }

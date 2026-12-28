@@ -84,6 +84,16 @@ pub(crate) trait Meta: Copy + Send + Sync + 'static {
     fn read(bytes: &[u8]) -> Option<Self>;
 }
 
+/// What a purge is asked about: a key, where the URL starts in it, and what else is known.
+pub(crate) type Picks = dyn Fn(&[u8], usize, About<'_>) -> bool + Send;
+
+pub(crate) enum About<'a> {
+    /// The head of an object.
+    Head(&'a [u8]),
+    /// What [`FillGuard::asked`] was given.
+    Asked(&'a [u8]),
+}
+
 /// Responses shared by every core. Cores look things up through a [`Local`].
 pub(crate) struct Store<M: Meta> {
     shards: Box<[Shard<M>]>,
@@ -279,6 +289,43 @@ impl<M: Meta> Store<M> {
         }
         drop(index);
         self.forget(slots.into_iter().flatten());
+    }
+
+    /// Removes every object and every fill that `picks` picks, with one shard locked at a time, and
+    /// returns how many objects those were. No lookup that starts after this returns finds one of
+    /// them, and no fill that started before stores anything.
+    ///
+    /// `None` while the store loads: it opens without them. It goes through all there is, so call it
+    /// from a thread that serves no one.
+    pub fn purge(&self, picks: Box<Picks>) -> Option<usize> {
+        let picks = self.note_purge(picks)?;
+        Some(self.remove_picked(&*picks))
+    }
+
+    fn remove_picked(&self, picks: &Picks) -> usize {
+        let mut count = 0;
+        for shard in &self.shards {
+            let mut gone = Vec::new();
+            let mut index = shard.lock();
+            index
+                .fills
+                .retain(|fill| !picks(&fill.key, fill.url, About::Asked(&fill.asked)));
+            index.slots.retain(|_, slots| {
+                let picked =
+                    |slot: &Slot<M>| picks(slot.key(), slot.used.url(), About::Head(slot.head()));
+                while let Some(at) = slots.iter().position(picked) {
+                    gone.push(slots.remove(at));
+                }
+                !slots.is_empty()
+            });
+            if !gone.is_empty() {
+                shard.bump();
+            }
+            drop(index);
+            count += gone.len();
+            self.forget(gone);
+        }
+        count
     }
 
     /// Removes one object, unless it was replaced since it was looked up.

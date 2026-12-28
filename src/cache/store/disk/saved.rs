@@ -27,7 +27,7 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Take, Write};
 /// of `policy::Freshness`, of a key (`cache::answer`) or of the digest of a step in it. And for each
 /// change that makes stricter what may be stored or whom it may answer: a response that an earlier
 /// version stored would be served against the new rule.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const MAGIC: &[u8; 16] = b"upstreamer cache";
 /// The place of the segment of an empty body.
 const NOWHERE: u32 = u32::MAX;
