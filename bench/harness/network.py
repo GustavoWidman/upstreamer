@@ -88,8 +88,10 @@ UDP_KEPT = ("OutDatagrams", "InDatagrams", "RcvbufErrors")
 # The TCP counter kept: segments that arrived ahead of one still missing.
 TCP_KEPT = ("TCPOFOQueue",)
 # On a path with delay and no loss, the share of a role's packets that may arrive that way before
-# the run is flagged: the path should hand every flow over in order.
+# the run is flagged: the path should hand every flow over in order. A few in a short run are no
+# share: a flow that the kernel moves to another CPU may have one packet overtake another.
 REORDERED_MAX = 1e-4
+REORDERED_FEW = 8
 # The mask of CPUs a network namespace's new devices steer the packets they receive to.
 RPS_DEFAULT = "/proc/sys/net/core/rps_default_mask"
 # Kernel modules each kind of path needs, and what fails without them.
@@ -589,7 +591,7 @@ class Namespaces(Network):
             if dropped > allowed:
                 flags.append("netem_overdrop")
         if self.profile.netem and not self.profile.loss_pct and not flags and any(
-            out["tcp"][role]["TCPOFOQueue"] > REORDERED_MAX * out["links"][f"{role}/{EDGE}"]["rx_packets"]
+            out["tcp"][role]["TCPOFOQueue"] > max(REORDERED_FEW, REORDERED_MAX * out["links"][f"{role}/{EDGE}"]["rx_packets"])
             for role in ("client", "proxy")
         ):
             flags.append("reordered")

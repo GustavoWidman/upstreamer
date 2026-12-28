@@ -39,6 +39,22 @@ def masks_at_birth(commands: list[dict]) -> dict[str, dict[str, str]]:
     return born
 
 
+def counters(packets: int = 0, early: int = 0) -> dict:
+    """What a role's links and sockets counted once the client got `packets`, `early` of them out of order."""
+    link = {"rx_packets": packets, "rx_dropped": 0, "tx_dropped": 0}
+    return {"softnet_dropped": 0, "qdiscs": {}, "udp": {}, "links": {f"{role}/{EDGE}": dict(link) for role in ("client", "proxy")},
+            "tcp": {"client": {"TCPOFOQueue": early}, "proxy": {"TCPOFOQueue": 0}}}
+
+
+class Order(unittest.TestCase):
+    def test_a_share_of_early_segments_is_noted_and_a_few_are_not(self):
+        with tempfile.TemporaryDirectory() as dir:
+            path = Recorded("custom:rtt=20", Path(dir) / "network.log", (4, 5))
+        for packets, early, noted in ((2_000, 1, False), (2_000, 9, True), (1_000_000, 100, False), (1_000_000, 101, True)):
+            _, flags = path.window(counters(), counters(packets, early))
+            self.assertEqual(flags, ["reordered"] if noted else [], (packets, early))
+
+
 class Steering(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
