@@ -1036,10 +1036,11 @@ results.
 
 `bench counts` measures what one request costs the proxy in numbers that do
 not move with the host's speed or load, so a shared CI runner can compare two
-binaries. Every pull request gets them: bench.yml's `bench counts` jobs run
-main's binary at the pull request's base against the pull request's and keep
-one comment on the pull request up to date with the result. Throughput stays
-with `bench run` on the bench host.
+binaries. A pull request whose title starts with `perf`, or that has the
+label `bench`, gets them: `.github/workflows/bench.yml` builds main at the
+pull request's base and the pull request, counts both, and keeps one comment
+on the pull request up to date with the result. Throughput stays with
+`bench run` on the bench host.
 
 The binary measured is `upstreamer-unguided`: the release profile (fat LTO,
 one codegen unit, panic abort) without profile guidance. A guided build trains
@@ -1047,11 +1048,7 @@ on a load whose timing decides part of the profile, so two guided builds of
 one source differ, and that difference would show in the counts as if the
 pull request had made it. Unguided, the counts follow the code alone, and the
 build takes the cached dependencies and the one crate where a guided one
-rebuilds everything after a training run. CI's `build unguided x86_64-linux`
-job builds it once per run. main's stays in the Actions cache for each of its
-commits; a pull request's goes to the counts jobs as an artifact of the run,
-which the cache cannot evict between the two jobs. The counts jobs only fetch
-the two binaries.
+rebuilds everything after a training run.
 
 | Metric | What it is | How |
 |---|---|---|
@@ -1176,8 +1173,7 @@ of the report. valgrind looks for the binaries' line tables under
 `lib/debug/.build-id` into one directory and pass it as
 `VALGRIND_OPTS=--extra-debuginfo-path=<dir>`. Without `--base` it reports the head's counts alone. Results go to
 `<out>/counts/counts.json` and `counts.md`; `bench counts-report` merges the
-`counts.json` of several runs over disjoint scenarios into one report, which
-is how CI's three jobs become one comment.
+`counts.json` of several runs over disjoint scenarios into one report.
 
 `bench-counts` is the same harness as `bench` with only the tools counts
 need, from the flake's nixpkgs: valgrind, bpftrace, and the h2load and origin
