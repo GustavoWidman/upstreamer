@@ -1,14 +1,25 @@
 name: binaries
 
 # The program a release carries for each system, built and then run on machines that have no nix.
-# check.yml calls this, and a release of the same tree carries the programs that passed there;
-# release.yml calls it when there are none. Each is left as an artifact named
-# upstreamer-<target>, the name it is released under.
+# release.yml releases what this builds: each is left as an artifact named upstreamer-<target>, the
+# name it is released under. check.yml calls it too, for a pull request with programs that are
+# linked the same way and not profile-guided: they compile in a minute, where the released ones
+# are compiled twice and trained in between.
 on:
   workflow_call:
+    inputs:
+      guided:
+        description: Build the programs as they are released
+        type: boolean
+        default: true
 
 permissions:
   contents: read
+
+# With pipefail, which the default shell has not.
+defaults:
+  run:
+    shell: bash
 
 jobs:
   build:
@@ -31,20 +42,21 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/nix
         with:
-          builds: portable
-      - run: nix build --print-build-logs .#portable
+          builds: ${{ inputs.guided && 'portable' || '' }}
+      - run: nix build -L ${{ inputs.guided && '.#portable' || format('.#legacyPackages.{0}.plain.portable', matrix.target) }}
       - uses: ./.github/actions/nix/save
         if: ${{ !cancelled() }}
         with:
-          builds: portable
+          builds: ${{ inputs.guided && 'portable' || '' }}
       - run: install -m 755 result/bin/upstreamer "upstreamer-$TARGET"
       - uses: actions/upload-artifact@v7
         with:
           name: upstreamer-${{ matrix.target }}
           path: upstreamer-${{ matrix.target }}
           if-no-files-found: error
-          # As long as check.yml's record of the tree they were built from.
-          retention-days: 30
+          # A release that had to check its tree first has called this twice.
+          overwrite: true
+          retention-days: 7
       # The client of the test: it speaks HTTP/3, which few distributions' curl does, and is static
       # too, so it runs in the same bare containers.
       - if: runner.os == 'Linux'
@@ -57,6 +69,7 @@ jobs:
           name: curl-${{ matrix.target }}
           path: curl-${{ matrix.target }}
           if-no-files-found: error
+          overwrite: true
           retention-days: 1
 
   run:
