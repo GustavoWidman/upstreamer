@@ -772,16 +772,21 @@ nix flake check --no-build
 `tests/e2e_upgrade.rs` (Linux) replaces the program file of a running proxy under load of
 every protocol, and runs `upstreamer reload` against each way a reload ends.
 `checks.<system>.vm-upgrade` does the same through a NixOS switch to another package, with
-systemd in charge, prints what the clients saw, and checks that a switch whose reload fails
-fails while the running proxy serves on. `checks.<system>.vm-cache` keeps a cache on disk through a
+systemd in charge, and prints what the clients saw. `checks.<system>.vm-upgrade-failures`
+checks that a switch whose reload fails fails while the running proxy serves on.
+`checks.<system>.vm-cache` keeps a cache on disk through a
 restart, such a switch and a full file system.
 
 `tests/portable/` runs the program a release carries where there is no nix, with nothing but a
 shell and a curl that speaks HTTP/3: `serve.sh` checks a config, serves every protocol, reloads
 and, on Linux, upgrades under load, `distributions.sh` runs that in containers of several
 distributions, and `systemd.sh` installs the program with the README's unit.
-`.github/workflows/binaries.yml` runs them for every pull request, and again on the programs of a
-release before it is published.
+`.github/workflows/binaries.yml` runs them on the programs of a release before it is published,
+once a day, and for the pull requests that change the dependencies or these scripts.
+
+In CI, `.github/scripts/plan.py` names the checks a pull request runs from the paths it changes.
+Give a new check a place in its table, and a new path a rule: a path without one runs
+everything. `.github/workflows/daily.yml` runs every check on every system once a day.
 
 `tests/check.rs` runs `check` on the example configs and on the generated fragments in
 `tests/fixtures/site/upstreamer`, where `@out@` stands for the site package's store path. It

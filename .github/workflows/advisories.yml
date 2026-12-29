@@ -1,14 +1,9 @@
 name: advisories
 
 # Every crate in Cargo.lock, every feature included, against the RustSec advisory database. An
-# advisory can be published for a crate this repository already locks, so the check runs daily
-# as well as on the pull requests that change the dependencies.
+# advisory can be published for a crate this repository already locks, so the check runs daily.
+# check.yml runs it on the pull requests that change the dependencies.
 on:
-  pull_request:
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - .github/workflows/advisories.yml
   schedule:
     - cron: "47 6 * * *"
   workflow_dispatch:
