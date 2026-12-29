@@ -1,9 +1,10 @@
 name: version-check
 
+# What a pull request says about itself, which its author can change without a push.
 on:
   pull_request:
     branches: [main]
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
 
 permissions:
   contents: read
@@ -11,20 +12,21 @@ permissions:
 
 jobs:
   version:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      - name: Require a SemVer bump unless labeled no-release
+      - name: Require a conventional title, and a SemVer bump unless labeled no-release
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ github.token }}
-        # The labels the pull request has when this runs. The event's payload has them as they
-        # were when it fired, which for `opened` is before a label given at creation.
+        # The title and labels the pull request has when this runs. The event's payload has them
+        # as they were when it fired, which for `opened` is before a label given at creation.
         run: |
           LABELS=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json labels --jq '[.labels[].name] | join(",")')
-          export LABELS
+          PR_TITLE=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json title --jq .title)
+          export LABELS PR_TITLE
           python3 .github/scripts/version.py check --base "$BASE_SHA"

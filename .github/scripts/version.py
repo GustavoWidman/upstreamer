@@ -47,6 +47,9 @@ def main():
     parser.add_argument("--head", default="HEAD")
     args = parser.parse_args()
     version = current()
+    title = os.environ.get("PR_TITLE")
+    if title:
+        conventional(title)
     if args.action == "current":
         print(version)
     elif args.action == "check":
@@ -60,9 +63,6 @@ def main():
             raise ValueError(f"version must increase from {previous}; got {version}")
         print(f"version: {previous} -> {version}")
     else:
-        title = os.environ.get("PR_TITLE")
-        if title:
-            conventional(title)
         if args.base and set(args.base) != {"0"}:
             subjects = git("log", "--no-merges", "--format=%s", f"{args.base}..{args.head}")
         else:
