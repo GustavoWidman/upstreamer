@@ -18,6 +18,10 @@ fi
 seconds=${1:?usage: fuzz [--minimize] <seconds> all|<target>...}
 shift
 
+# cargo-fuzz compiles each crate as one unit, on one core. As sixteen, upstreamer takes half the time,
+# and the targets run as fast to within a fifth.
+export RUSTFLAGS=-Ccodegen-units=16
+
 if [[ $* == all ]]; then
   cargo fuzz build
   mapfile -t targets < <(cargo fuzz list)

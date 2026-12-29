@@ -20,7 +20,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz -> target
-          shared-key: fuzz
+          shared-key: targets
           key: ${{ hashFiles('flake.lock') }}
       - working-directory: fuzz
         run: nix develop ..#fuzz --command ../.github/scripts/fuzz 60 all
