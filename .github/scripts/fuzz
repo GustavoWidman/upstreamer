@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Runs fuzz targets from their committed seeds and what corpus/ holds, as many at once as the
+# machine has cores, each for its part of the given number of seconds: up to a target per core,
+# all of it. Fails when one of them finds a crash or an input that runs out of time or memory. Run
+# from fuzz/ in its dev shell:
+#
+#   nix develop ..#fuzz --command ../.github/scripts/fuzz [--minimize] <seconds> all|<target>...
+#
+# --minimize then reduces each corpus to the inputs that add coverage, for a later run to start
+# from.
+set -euo pipefail
+
+minimize=false
+if [[ ${1:-} == --minimize ]]; then
+  minimize=true
+  shift
+fi
+seconds=${1:?usage: fuzz [--minimize] <seconds> all|<target>...}
+shift
+
+# cargo-fuzz compiles each crate as one unit, on one core. As sixteen, upstreamer takes a little over
+# half the time, and the targets lose at most a fifth of their speed.
+export RUSTFLAGS=-Ccodegen-units=16
+
+if [[ $* == all ]]; then
+  cargo fuzz build
+  mapfile -t targets < <(cargo fuzz list)
+else
+  targets=("$@")
+  for target in "${targets[@]}"; do
+    cargo fuzz build "$target"
+  done
+fi
+
+cores=$(nproc)
+seconds=$(( seconds / ((${#targets[@]} + cores - 1) / cores) ))
+
+dict() {
+  case $1 in
+    h2_*) echo h2.dict ;;
+    tls) echo tls.dict ;;
+    tunnel) echo tunnel.dict ;;
+    cache_*) echo cache.dict ;;
+    *) echo http.dict ;;
+  esac
+}
+
+fuzz() {
+  local target=$1 status=0
+  mkdir -p "corpus/$target"
+  {
+    cargo fuzz run "$target" "corpus/$target" "seeds/$target" -- \
+      -dict="$(dict "$target")" -max_total_time="$seconds" -timeout=20 \
+      -rss_limit_mb=4096 -max_len=65536 -print_final_stats=1 &&
+      { ! $minimize || cargo fuzz cmin "$target" "corpus/$target"; }
+  } > "logs/$target" 2>&1 || status=$?
+  echo "$status" > "logs/$target.status"
+}
+
+mkdir -p logs
+for target in "${targets[@]}"; do
+  # One target per core.
+  while (( $(jobs -rp | wc -l) >= cores )); do
+    wait -n || true
+  done
+  fuzz "$target" &
+done
+wait
+
+failed=0
+for target in "${targets[@]}"; do
+  if [[ $(cat "logs/$target.status") == 0 ]]; then
+    echo "$target: $(grep -o 'stat::number_of_executed_units: [0-9]*' "logs/$target" || true)"
+  else
+    failed=1
+    echo "::error::fuzz target $target failed"
+    tail -n 60 "logs/$target"
+  fi
+done
+exit "$failed"

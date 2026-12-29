@@ -1,0 +1,17 @@
+name: Fuzzing
+description: >-
+  What builds fuzz/: Nix with the nightly compiler and, from the GitHub Actions cache, the
+  dependencies compiled with it. Only main saves those, as they take a tenth of the cache.
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/nix
+      with:
+        builds: fuzz
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: fuzz -> target
+        shared-key: targets
+        # The compiler comes from the flake's fenix.
+        key: ${{ hashFiles('flake.lock') }}
+        save-if: ${{ github.ref == 'refs/heads/main' }}
