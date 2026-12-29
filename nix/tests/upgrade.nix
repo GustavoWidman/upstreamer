@@ -1,11 +1,12 @@
 # What a NixOS switch does to the proxy and to its clients. `server` runs upstreamer in front of
 # a backend; `client` loads it over HTTP/1.1, HTTP/2 and HTTP/3 and keeps a WebSocket open
-# while the server switches to a specialisation:
+# while the server switches to a specialisation. The switches that succeed are one test:
 # - `upgraded` changes nothing but the package, so the running proxy hands over to the new one,
 #   the WebSocket with it;
 # - `config` changes nothing but the config, so the proxy reloads in its process;
 # - `unit` changes the unit, so systemd restarts it, with the listening sockets kept in its
-#   file descriptor store;
+#   file descriptor store.
+# With `failures` it is another, of the switches that cannot reload the proxy as they should:
 # - `broken` has a package that cannot serve, `stuck` one that never gets ready, `speechless`
 #   one that cannot even ask for the reload, and `unreadable` a config that does not load: the
 #   reload fails, the switch fails with it, and the running proxy stays;
@@ -25,6 +26,7 @@
   package,
   tls,
   seamless ? true,
+  failures ? false,
   ...
 }:
 let
@@ -33,7 +35,7 @@ let
   host = "app.example.test";
 in
 {
-  name = "upstreamer-upgrade";
+  name = "upstreamer-upgrade${lib.optionalString failures "-failures"}";
 
   nodes = {
     server =
@@ -92,28 +94,33 @@ in
         };
         environment.systemPackages = [ pkgs.curl ];
 
-        specialisation = {
-          upgraded.configuration.services.upstreamer.package = next;
-          # A route, and with the metrics a listener of their own.
-          config.configuration.services.upstreamer = {
-            metrics.enable = true;
-            virtualHosts.${host}.routes = [
-              {
-                when.path = "/extra";
-                respond.body = "extra";
-              }
-            ];
-          };
-          unit.configuration.systemd.services.upstreamer.environment.UPSTREAMER_TEST = "1";
-          broken.configuration.services.upstreamer.package = broken;
-          stuck.configuration.services.upstreamer.package = stuck;
-          speechless.configuration.services.upstreamer.package = speechless;
-          mute.configuration.services.upstreamer.package = mute;
-          unreadable.configuration = {
-            environment.etc."upstreamer/config.json".source = lib.mkForce unreadable;
-            systemd.services.upstreamer.reloadTriggers = [ unreadable ];
-          };
-        };
+        specialisation =
+          if failures then
+            {
+              broken.configuration.services.upstreamer.package = broken;
+              stuck.configuration.services.upstreamer.package = stuck;
+              speechless.configuration.services.upstreamer.package = speechless;
+              mute.configuration.services.upstreamer.package = mute;
+              unreadable.configuration = {
+                environment.etc."upstreamer/config.json".source = lib.mkForce unreadable;
+                systemd.services.upstreamer.reloadTriggers = [ unreadable ];
+              };
+            }
+          else
+            {
+              upgraded.configuration.services.upstreamer.package = next;
+              # A route, and with the metrics a listener of their own.
+              config.configuration.services.upstreamer = {
+                metrics.enable = true;
+                virtualHosts.${host}.routes = [
+                  {
+                    when.path = "/extra";
+                    respond.body = "extra";
+                  }
+                ];
+              };
+              unit.configuration.systemd.services.upstreamer.environment.UPSTREAMER_TEST = "1";
+            };
 
         systemd.services.backend = {
           wantedBy = [ "multi-user.target" ];
@@ -147,6 +154,9 @@ in
     let
       upstreamer = system: system.services.upstreamer;
       program = system: lib.getExe (upstreamer system).package;
+      upgraded = lib.optionalString (!failures) (
+        program nodes.server.specialisation.upgraded.configuration
+      );
     in
     ''
       import json
@@ -158,10 +168,7 @@ in
       load = "python3 ${./upgrade-load.py}"
       access_log = "${(upstreamer nodes.server).virtualHosts.${host}.accessLog.path}"
       seamless = ${if seamless then "True" else "False"}
-      programs = {
-          "base": "${program nodes.server}",
-          "upgraded": "${program nodes.server.specialisation.upgraded.configuration}",
-      }
+      failures = ${if failures then "True" else "False"}
 
       TUNNEL = "a tunnel, one connection"
       # Clients that run until told to stop, and the outcome each counts as a success.
@@ -352,51 +359,52 @@ in
       for flag in ["--http1.1", "--http2", "--http3-only"]:
           assert curl(f"{flag} {url}/local") == "local"
 
-      with subtest("a switch to another package under load"):
-          pid, invocation = unit("MainPID"), unit("InvocationID")
-          assert program_of(pid) == programs["base"], program_of(pid)
-          before = start_load("package", 40)
-          client.succeed(f"{load} idle {url}/v {ca} > /tmp/idle.json 2> /tmp/idle.err &")
-          time.sleep(8)
-          switch("upgraded")
-          new = unit("MainPID")
-          status = server.succeed("systemctl status upstreamer.service --no-pager")
-          print(status)
-          if seamless:
-              assert new != pid, "another process is the main one"
-              assert program_of(new) == programs["upgraded"], program_of(new)
-              assert unit("InvocationID") == invocation, "the unit was not restarted"
-              assert unit("NRestarts") == "0"
-              assert f"Main PID: {new}" in status and "active (running)" in status, status
-              assert server.succeed(f"ps -o ppid= -p {new}").strip() == "1", "a child of systemd"
-              server.wait_until_fails(f"test -e /proc/{pid}", timeout=30)
-              assert unit("ActiveState") == "active" and unit("MainPID") == new
-              assert processes() == [new], processes()
-              journal = server.succeed("journalctl -b -u upstreamer.service --no-pager")
-              print(journal)
-              assert f"handed over to process {new}" in journal, journal
-              assert "not our child" not in journal, journal
-              # The reload command's exit ended the reload: systemd sent no signal after it,
-              # which the new process would have answered with a second generation.
-              assert unit("StatusText") == "serving generation 1", unit("StatusText")
-              assert "serving generation 2" not in journal, journal
-          client.wait_until_succeeds("test -s /tmp/idle.json", timeout=60)
-          late = json.loads(client.succeed("cat /tmp/idle.json"))
-          print(f"package: a connection idle between requests: {late}")
-          seen, states = finish_load("package", before)
-          print(f"package: main process {pid} -> {new}")
-          if seamless:
-              assert late.get("status") == 200 and late.get("closes"), (
-                  f"a request on a connection kept from before the switch: {late}"
-              )
-              assert_nothing_failed(seen, states)
-              # The WebSocket opened before the switch moved to the new process, which logged
-              # it when its client left.
-              tunnels = server.succeed(f"grep -F '\"target\":\"/ws\"' {access_log}")
-              print(f"package: the tunnel's line: {tunnels}")
-              assert tunnels.count("\n") == 1 and '"status":101' in tunnels, tunnels
+      if not failures:
+          with subtest("a switch to another package under load"):
+              pid, invocation = unit("MainPID"), unit("InvocationID")
+              assert program_of(pid) == "${program nodes.server}", program_of(pid)
+              before = start_load("package", 40)
+              client.succeed(f"{load} idle {url}/v {ca} > /tmp/idle.json 2> /tmp/idle.err &")
+              time.sleep(8)
+              switch("upgraded")
+              new = unit("MainPID")
+              status = server.succeed("systemctl status upstreamer.service --no-pager")
+              print(status)
+              if seamless:
+                  assert new != pid, "another process is the main one"
+                  assert program_of(new) == "${upgraded}", program_of(new)
+                  assert unit("InvocationID") == invocation, "the unit was not restarted"
+                  assert unit("NRestarts") == "0"
+                  assert f"Main PID: {new}" in status and "active (running)" in status, status
+                  assert server.succeed(f"ps -o ppid= -p {new}").strip() == "1", "a child of systemd"
+                  server.wait_until_fails(f"test -e /proc/{pid}", timeout=30)
+                  assert unit("ActiveState") == "active" and unit("MainPID") == new
+                  assert processes() == [new], processes()
+                  journal = server.succeed("journalctl -b -u upstreamer.service --no-pager")
+                  print(journal)
+                  assert f"handed over to process {new}" in journal, journal
+                  assert "not our child" not in journal, journal
+                  # The reload command's exit ended the reload: systemd sent no signal after it,
+                  # which the new process would have answered with a second generation.
+                  assert unit("StatusText") == "serving generation 1", unit("StatusText")
+                  assert "serving generation 2" not in journal, journal
+              client.wait_until_succeeds("test -s /tmp/idle.json", timeout=60)
+              late = json.loads(client.succeed("cat /tmp/idle.json"))
+              print(f"package: a connection idle between requests: {late}")
+              seen, states = finish_load("package", before)
+              print(f"package: main process {pid} -> {new}")
+              if seamless:
+                  assert late.get("status") == 200 and late.get("closes"), (
+                      f"a request on a connection kept from before the switch: {late}"
+                  )
+                  assert_nothing_failed(seen, states)
+                  # The WebSocket opened before the switch moved to the new process, which logged
+                  # it when its client left.
+                  tunnels = server.succeed(f"grep -F '\"target\":\"/ws\"' {access_log}")
+                  print(f"package: the tunnel's line: {tunnels}")
+                  assert tunnels.count("\n") == 1 and '"status":101' in tunnels, tunnels
 
-      if seamless:
+      if seamless and not failures:
           with subtest("stopping the unit during a handover stops both processes"):
               old = unit("MainPID")
               # A request the backend holds back keeps the old process draining until its
@@ -487,9 +495,8 @@ in
               for name in ["connect to 80", "connect to 443"]:
                   assert set(seen[name]) == {"connected"}, f"{name}: {seen[name]}"
               assert curl(f"{url}/local") == "local"
-              switch()
-              server.wait_for_open_port(443)
 
+      if failures:
           def serving_as_before(pid, invocation):
               assert (unit("MainPID"), unit("InvocationID")) == (pid, invocation)
               assert unit("ActiveState") == "active", unit("ActiveState")
