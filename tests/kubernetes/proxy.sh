@@ -1,16 +1,15 @@
 #!/usr/bin/env bash
 # The proxy stage of run.sh: upstreamer in the cluster, serving a pool discovered from Service
 # `web`, under a steady client load, through a rollout restart of `web` and through the API
-# server going away. Called by run.sh with the cluster name and the repository root.
+# server going away. Called by run.sh with the cluster name and the image of the proxy.
 set -euo pipefail
 
 name=$1
-root=$2
+image=$2
 here=$(cd "$(dirname "$0")" && pwd)
 node=$name-control-plane
 
-archive=${UPSTREAMER_IMAGE_ARCHIVE:-$(nix build "$root#kubernetes-image" --no-link --print-out-paths)}
-kind load image-archive "$archive" --name "$name"
+kind load image-archive "$image" --name "$name"
 
 kubectl apply -f "$here/proxy.yaml"
 kubectl -n shop rollout status deploy/upstreamer --timeout=180s

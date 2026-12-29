@@ -6,11 +6,11 @@
 #   tests/kubernetes/run.sh proxy    the proxy serving a Kubernetes-discovered pool: a rollout
 #                                    restart under load, and the API server going away
 #
-# Needs docker, kind, kubectl, and a Rust toolchain on PATH; from the repository root:
+# Needs docker and nix, which builds the tests and the proxy; from the repository root:
 #
-#   nix shell nixpkgs#kind nixpkgs#kubectl --command nix develop --command tests/kubernetes/run.sh
+#   nix shell nixpkgs#kind nixpkgs#kubectl --command tests/kubernetes/run.sh
 #
-# The cluster is named upstreamer-e2e and is deleted on exit.
+# The cluster is named upstreamer-e2e, or $KIND_CLUSTER_NAME, and is deleted on exit.
 set -euo pipefail
 
 stage=${1:-client}
@@ -27,6 +27,18 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
+
+# What the stage runs builds while the cluster starts.
+case $stage in
+  client) build=kind ;;
+  proxy) build=kubernetes-image ;;
+  *)
+    echo "usage: $0 [client|proxy]" >&2
+    exit 64
+    ;;
+esac
+nix build --print-build-logs --out-link "$work/build" "$root#$build" &
+building=$!
 
 kind delete cluster --name "$name" >/dev/null 2>&1 || true
 kind create cluster --name "$name" --config "$here/kind.yaml" --kubeconfig "$UPSTREAMER_KIND_ADMIN" --wait 180s
@@ -58,16 +70,8 @@ contexts:
     context: {cluster: kind, user: upstreamer}
 YAML
 
+wait "$building"
 case $stage in
-  client)
-    cd "$root"
-    cargo test --locked --features kubernetes --lib kind_ -- --ignored --test-threads 1 --nocapture
-    ;;
-  proxy)
-    "$here/proxy.sh" "$name" "$root"
-    ;;
-  *)
-    echo "usage: $0 [client|proxy]" >&2
-    exit 2
-    ;;
+  client) "$work/build/bin/upstreamer-tests" kind_ --ignored --test-threads 1 --nocapture ;;
+  proxy) "$here/proxy.sh" "$name" "$work/build" ;;
 esac
