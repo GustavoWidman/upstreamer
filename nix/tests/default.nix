@@ -52,8 +52,27 @@
         tls = import ./tls.nix { inherit pkgs; };
       };
       test = file: pkgs.testers.runNixOSTest (import file args);
+      clock = { boot.kernelParams = lib.mkAfter [ "clocksource=kvm-clock" ]; };
+      quiet = {
+        boot.consoleLogLevel = lib.mkForce 4;
+        services.journald.settings.Journal.MaxLevelConsole = lib.mkForce "info";
+      };
+      variants = {
+        base = { };
+        clock = clock;
+        quiet = { imports = [ clock quiet ]; };
+        cores = { imports = [ clock quiet ]; virtualisation.cores = lib.mkOverride 60 2; };
+      };
     in
     {
+      legacyPackages.vmlab = lib.mapAttrs (_: defaults: let
+        t = module: pkgs.testers.runNixOSTest { imports = [ module ]; inherit defaults; };
+        f = file: t (import file args);
+      in {
+        a = f ./acme.nix; b = f ./acme-inprocess.nix; c = f ./proxy.nix; d = f ./heimdall.nix;
+        e = f ./forward-auth.nix; f = f ./upgrade.nix; g = f ./cache.nix;
+        h = t (import ./upgrade.nix (args // { failures = true; }));
+      }) variants;
       checks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
         vm-acme = test ./acme.nix;
         vm-acme-inprocess = test ./acme-inprocess.nix;

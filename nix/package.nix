@@ -436,6 +436,12 @@
 
       legacyPackages = {
         inherit plain;
+        speeds = {
+          one = packageWith (plainArgs // { CARGO_PROFILE_RELEASE_OPT_LEVEL = "1"; }) null;
+          zero = packageWith (plainArgs // { CARGO_PROFILE_RELEASE_OPT_LEVEL = "0"; }) null;
+          mixed = packageWith (plainArgs // { cargoExtraArgs = "--locked --config profile.release.package.upstreamer.opt-level=1"; }) null;
+          small = packageWith (plainArgs // { CARGO_PROFILE_RELEASE_DEBUG = "0"; }) null;
+        };
         # The HTTP/3 h2load and the origin the profile trains with, which `bench counts` drives
         # too, and bench/client, the open-loop load generator, on the same nixpkgs.
         load = {

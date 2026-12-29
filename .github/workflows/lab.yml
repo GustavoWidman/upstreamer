@@ -5,38 +5,38 @@ on:
 permissions:
   contents: read
 jobs:
-  build:
-    name: Build ${{ matrix.builds }}
+  vm:
+    name: ${{ matrix.variant }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        builds: [epitaph, unguided]
+        variant: [base, clock, quiet, cores]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/nix
         with:
-          builds: ${{ matrix.builds }}
-      - run: .github/actions/nix/builds build ${{ matrix.builds }}
-      - uses: ./.github/actions/nix/save
-        with:
-          builds: ${{ matrix.builds }}
-  fuzz:
+          builds: plain
+          kvm: true
+      - run: cat /sys/module/kvm/parameters/halt_poll_ns; lscpu | grep Model
+      - run: nix build -L --no-link .#legacyPackages.x86_64-linux.plain.upstreamer
+      - run: |
+          drvs=$(nix eval --json ".#legacyPackages.x86_64-linux.vmlab.${{ matrix.variant }}" --apply 'v: map (t: t.drvPath) (builtins.attrValues v)' | jq -r '.[] + "^*"')
+          before=$(head -1 /proc/stat)
+          time nix build -L --no-link --keep-going --max-jobs 8 $drvs
+          echo "$before"; head -1 /proc/stat
+  compile:
+    name: compile ${{ matrix.speed }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        speed: [one, zero, mixed, small]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/nix
         with:
-          builds: fuzz
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: fuzz -> target
-          shared-key: fuzz
-          key: ${{ hashFiles('flake.lock') }}
-      - working-directory: fuzz
-        run: nix develop ..#fuzz --command ../.github/scripts/fuzz 2 all
-      - uses: ./.github/actions/nix/save
-        with:
-          builds: fuzz
+          builds: plain
+      - run: nix build -L --no-link ".#legacyPackages.x86_64-linux.speeds.${{ matrix.speed }}"
