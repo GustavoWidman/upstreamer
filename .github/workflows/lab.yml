@@ -6,37 +6,131 @@ permissions:
   contents: read
 jobs:
   vm:
-    name: ${{ matrix.variant }}
+    name: order ${{ matrix.order }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        variant: [base, clock, quiet, cores]
+        order: ["clock quiet nopoll lean", "lean nopoll quiet clock", "quiet lean clock nopoll"]
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/nix
         with:
           builds: plain
           kvm: true
-      - run: cat /sys/module/kvm/parameters/halt_poll_ns; lscpu | grep Model
+      - run: lscpu | grep Model
       - run: nix build -L --no-link .#legacyPackages.x86_64-linux.plain.upstreamer
       - run: |
-          drvs=$(nix eval --json ".#legacyPackages.x86_64-linux.vmlab.${{ matrix.variant }}" --apply 'v: map (t: t.drvPath) (builtins.attrValues v)' | jq -r '.[] + "^*"')
-          before=$(head -1 /proc/stat)
-          time nix build -L --no-link --keep-going --max-jobs 8 $drvs
-          echo "$before"; head -1 /proc/stat
-  compile:
-    name: compile ${{ matrix.speed }}
+          for variant in ${{ matrix.order }}; do
+            echo "=== $variant"
+            nix eval --json ".#legacyPackages.x86_64-linux.vmlab.$variant" --apply 'v: map (t: t.drvPath) (builtins.attrValues v)' | jq -r '.[] + "^*"' > drvs
+            # everything but the runs themselves
+            xargs -n1 nix-store -qR < <(sed 's/\^\*//' drvs) | grep test-driver-upstreamer | sort -u | sed 's/$/^*/' | xargs nix build --no-link
+            poll=200000; [[ $variant == nopoll ]] && poll=0
+            echo $poll | sudo tee /sys/module/kvm/parameters/halt_poll_ns
+            head -1 /proc/stat
+            time xargs nix build -L --no-link --keep-going --max-jobs 8 < drvs
+            head -1 /proc/stat
+          done
+  corpora:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        speed: [one, zero, mixed, small]
     steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/nix
+      - uses: actions/cache/restore@v6
         with:
-          builds: plain
-      - run: nix build -L --no-link ".#legacyPackages.x86_64-linux.speeds.${{ matrix.speed }}"
+          path: fuzz/corpus/acme
+          key: fuzz-corpus-acme-none
+          restore-keys: fuzz-corpus-acme-
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/cache_handover
+          key: fuzz-corpus-cache_handover-none
+          restore-keys: fuzz-corpus-cache_handover-
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/cache_index
+          key: fuzz-corpus-cache_index-none
+          restore-keys: fuzz-corpus-cache_index-
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/cache_policy
+          key: fuzz-corpus-cache_policy-none
+          restore-keys: fuzz-corpus-cache_policy-
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/chunked
+          key: fuzz-corpus-chunked-none
+          restore-keys: fuzz-corpus-chunked-
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/files
+          key: fuzz-corpus-files-none
+          restore-keys: fuzz-corpus-files-
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/h1_conn
+          key: fuzz-corpus-h1_conn-none
+          restore-keys: fuzz-corpus-h1_conn-
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/h2_conn
+          key: fuzz-corpus-h2_conn-none
+          restore-keys: fuzz-corpus-h2_conn-
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/h2_frames
+          key: fuzz-corpus-h2_frames-none
+          restore-keys: fuzz-corpus-h2_frames-
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/h2_hpack
+          key: fuzz-corpus-h2_hpack-none
+          restore-keys: fuzz-corpus-h2_hpack-
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/h3_conn
+          key: fuzz-corpus-h3_conn-none
+          restore-keys: fuzz-corpus-h3_conn-
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/kube
+          key: fuzz-corpus-kube-none
+          restore-keys: fuzz-corpus-kube-
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/request
+          key: fuzz-corpus-request-none
+          restore-keys: fuzz-corpus-request-
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/response
+          key: fuzz-corpus-response-none
+          restore-keys: fuzz-corpus-response-
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/route
+          key: fuzz-corpus-route-none
+          restore-keys: fuzz-corpus-route-
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/tls
+          key: fuzz-corpus-tls-none
+          restore-keys: fuzz-corpus-tls-
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/trust
+          key: fuzz-corpus-trust-none
+          restore-keys: fuzz-corpus-trust-
+      - uses: actions/cache/restore@v6
+        with:
+          path: fuzz/corpus/tunnel
+          key: fuzz-corpus-tunnel-none
+          restore-keys: fuzz-corpus-tunnel-
+      - run: |
+          for corpus in fuzz/corpus/*; do echo "$(ls "$corpus" | wc -l) $corpus"; done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-corpus-0
+          path: fuzz/corpus
+          if-no-files-found: error
+          retention-days: 90

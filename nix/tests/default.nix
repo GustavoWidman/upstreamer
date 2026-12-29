@@ -57,11 +57,19 @@
         boot.consoleLogLevel = lib.mkForce 4;
         services.journald.settings.Journal.MaxLevelConsole = lib.mkForce "info";
       };
+      lean = {
+        nix.enable = false;
+        systemd.oomd.enable = false;
+        systemd.coredump.enable = false;
+        systemd.services.systemd-journal-catalog-update.enable = false;
+        systemd.services.systemd-update-done.enable = false;
+      };
+      mark = text: { environment.etc.mark.text = text; };
       variants = {
-        base = { };
         clock = clock;
         quiet = { imports = [ clock quiet ]; };
-        cores = { imports = [ clock quiet ]; virtualisation.cores = lib.mkOverride 60 2; };
+        nopoll = { imports = [ clock quiet (mark "nopoll") ]; };
+        lean = { imports = [ clock quiet lean ]; };
       };
     in
     {
