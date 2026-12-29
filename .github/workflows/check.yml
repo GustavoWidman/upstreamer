@@ -2,7 +2,7 @@ name: check
 
 # What a pull request must pass. `plan` names the checks its changes can affect, by the rules of
 # .github/scripts/plan.py, and the others are skipped. The last job, `check`, is the one the
-# ruleset requires: it passes when no job failed.
+# ruleset requires: it passes when every planned job did.
 #
 # Nothing here runs again on main. A pull request merged by rebase leaves main at the tree that
 # was checked, and `check` records that tree for release.yml, which calls this workflow only for
@@ -31,12 +31,18 @@ concurrency:
 permissions:
   contents: read
 
+# With pipefail, which the default shell has not.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   plan:
     runs-on: ubuntu-slim
     timeout-minutes: 5
     outputs:
       checks: ${{ steps.plan.outputs.checks }}
+      jobs: ${{ steps.plan.outputs.jobs }}
       fuzz: ${{ steps.plan.outputs.fuzz }}
       tree: ${{ steps.plan.outputs.tree }}
     steps:
@@ -64,7 +70,7 @@ jobs:
 
   lint:
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.checks), 'lint')
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'lint')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -92,7 +98,7 @@ jobs:
   test:
     name: test ${{ matrix.system }}
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.checks), 'test')
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'test')
     runs-on: ${{ fromJSON('{"x86_64-linux":"ubuntu-24.04","aarch64-linux":"ubuntu-24.04-arm","aarch64-darwin":"macos-15"}')[matrix.system] }}
     timeout-minutes: 20
     strategy:
@@ -123,10 +129,7 @@ jobs:
   # share one plain build of upstreamer, which the first to need it compiles.
   vm:
     needs: plan
-    if: >-
-      contains(fromJSON(needs.plan.outputs.checks), 'vm')
-      || contains(fromJSON(needs.plan.outputs.checks), 'module')
-      || contains(fromJSON(needs.plan.outputs.checks), 'bench')
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'vm')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -175,11 +178,11 @@ jobs:
         with:
           builds: plain
 
-  # The build for hosts on Epitaph's kernel, booted on it. Its lints and its tests, which run on
-  # Linux and find what the default build's find, wait for the daily run.
+  # The build for hosts on Epitaph's kernel, booted on it. Its tests run on Linux and find what
+  # the default build's find, so they wait for the daily run.
   epitaph:
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.checks), 'epitaph')
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'epitaph')
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -188,9 +191,14 @@ jobs:
         with:
           builds: epitaph
           kvm: true
-      - run: nix build -L --no-link .#checks.x86_64-linux.vm-epitaph
-      - if: inputs.whole
-        run: nix build -L --keep-going --no-link .#checks.x86_64-linux.upstreamer-{clippy,test}-epitaph
+      - parallel:
+          - name: boot
+            run: nix build -L --no-link .#checks.x86_64-linux.vm-epitaph
+          - name: clippy
+            run: nix build -L --no-link .#checks.x86_64-linux.upstreamer-clippy-epitaph
+      - name: tests
+        if: inputs.whole
+        run: nix build -L --no-link .#checks.x86_64-linux.upstreamer-test-epitaph
       - uses: ./.github/actions/nix/save
         if: ${{ !cancelled() }}
         with:
@@ -200,7 +208,7 @@ jobs:
   # them for longer every day.
   fuzz:
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.checks), 'fuzz')
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'fuzz')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -232,7 +240,7 @@ jobs:
   # and serves a discovered pool through a rollout and an API outage.
   kubernetes:
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.checks), 'kubernetes')
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'kubernetes')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -260,7 +268,7 @@ jobs:
   # gets a second try, because a busy host moves the times it asserts.
   bench-client:
     needs: plan
-    if: contains(fromJSON(needs.plan.outputs.checks), 'bench-client')
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'bench-client')
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -280,9 +288,7 @@ jobs:
   # The programs a release carries, on machines without nix.
   programs:
     needs: plan
-    if: >-
-      contains(fromJSON(needs.plan.outputs.checks), 'programs')
-      || contains(fromJSON(needs.plan.outputs.checks), 'guided')
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'programs')
     uses: ./.github/workflows/binaries.yml
     with:
       guided: ${{ contains(fromJSON(needs.plan.outputs.checks), 'guided') }}
@@ -295,12 +301,17 @@ jobs:
     env:
       TREE: nix-check-${{ inputs.whole && 'whole-' || '' }}${{ needs.plan.outputs.tree }}
     steps:
-      - name: Require every check that ran
+      # A planned job that was skipped has checked nothing.
+      - name: Require every planned job
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: |
           jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
-          jq -e '.plan.result == "success" and all(.[]; .result == "success" or .result == "skipped")' <<< "$NEEDS" > /dev/null
+          jq -e '
+            (.plan.outputs.jobs | fromjson) as $planned
+            | all(["plan", $planned[]][] as $job | .[$job]; .result == "success")
+            and all(.[]; .result == "success" or .result == "skipped")
+          ' <<< "$NEEDS" > /dev/null
       # .github/scripts/checked-tree finds this record by its name.
       - name: Record the checked tree
         run: echo "$TREE" > "$RUNNER_TEMP/tree"

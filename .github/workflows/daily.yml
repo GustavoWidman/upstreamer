@@ -13,6 +13,11 @@ on:
 permissions:
   contents: read
 
+# With pipefail, which the default shell has not.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   find:
     name: Find an earlier run of this tree

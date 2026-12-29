@@ -14,6 +14,11 @@ permissions:
   contents: read
   actions: read
 
+# With pipefail, which the default shell has not.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   fuzz:
     name: fuzz ${{ matrix.part }}

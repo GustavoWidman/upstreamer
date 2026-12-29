@@ -5,8 +5,8 @@
     plan.py paths <path>...           the paths themselves
     plan.py whole                     every check that daily.yml runs, whatever changed
 
-Prints step outputs for check.yml: `checks`, a JSON list of names from CHECKS, and `fuzz`, the
-fuzz targets to run. The first rule that matches a path names the checks that read it. A path
+Prints step outputs for check.yml: `checks` and `jobs`, JSON lists of names from JOBS, and `fuzz`,
+the fuzz targets to run. The first rule that matches a path names the checks that read it. A path
 without a rule runs every check, so what is new is checked in full until a rule says otherwise.
 What the rules leave out waits for daily.yml.
 """
@@ -16,11 +16,25 @@ import re
 import subprocess
 import sys
 
+# The jobs of check.yml and the checks each runs when they are named here.
+JOBS = {
+    "lint": {"lint", "advisories"},
+    # `systems`: on arm64 and macOS too.
+    "test": {"test", "systems"},
+    "vm": {"vm", "module", "bench"},
+    "epitaph": {"epitaph"},
+    "fuzz": {"fuzz"},
+    "kubernetes": {"kubernetes"},
+    "bench-client": {"bench-client"},
+    # `guided`: the programs as they are released, with their profile-guided builds.
+    "programs": {"programs", "guided"},
+}
+# `systems` runs every day, whatever changed, and for no pull request.
+CHECKS = set().union(*JOBS.values()) - {"systems"}
 # What every change to the crate can break.
 CRATE = {"lint", "test"}
 # What also runs it as a program: in virtual machines, on Epitaph, and through the NixOS module.
 PROGRAM = CRATE | {"vm", "module", "epitaph", "fuzz"}
-CHECKS = PROGRAM | {"kubernetes", "bench", "bench-client", "programs", "guided", "advisories"}
 # advisories.yml and fuzz.yml run every day by themselves, and bench-client tests a program that
 # changes with bench/client alone.
 WHOLE = CHECKS - {"fuzz", "bench-client", "advisories"} | {"systems"}
@@ -145,6 +159,7 @@ def main():
         case _:
             raise SystemExit(__doc__)
     print(f"checks={json.dumps(sorted(checks))}")
+    print(f"jobs={json.dumps([job for job, runs in JOBS.items() if runs & checks])}")
     print(f"fuzz={fuzz}")
 
 

@@ -257,6 +257,15 @@
           doCheck = false;
         }
       ) null;
+      # Clippy reads no compiled code, only what cargo check leaves: a pull request takes that
+      # much of the Epitaph build's, and only the daily run compiles its tests.
+      checkedDepsEpitaph = depsWith (
+        dev epitaphArgs
+        // {
+          buildPhaseCargoCommand = "cargo check --profile dev --locked --all-targets";
+          doCheck = false;
+        }
+      ) null;
       devDepsEpitaph = depsWith (dev epitaphArgs) null;
 
       # The tests run under nextest (.config/nextest.toml, profile `ci`): each in a process of its
@@ -416,7 +425,7 @@
           args
           // dev epitaphArgs
           // {
-            cargoArtifacts = devDepsEpitaph;
+            cargoArtifacts = checkedDepsEpitaph;
             doInstallCargoArtifacts = false;
             cargoClippyExtraArgs = "--all-targets -- --deny warnings";
           }
@@ -479,6 +488,7 @@
           # Epitaph's compiler, its standard library and clang come with the text that names them.
           epitaph = [
             (depsWith (plainArgs // epitaphArgs) null)
+            checkedDepsEpitaph
             (pkgs.writeText "epitaph-toolchain" epitaphArgs.preConfigure)
           ];
           # What `bench counts` measures compiles against.

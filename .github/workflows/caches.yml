@@ -22,6 +22,11 @@ on:
 permissions:
   contents: read
 
+# With pipefail, which the default shell has not.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   missing:
     name: Find what main lacks

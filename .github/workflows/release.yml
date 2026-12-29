@@ -17,6 +17,11 @@ concurrency:
 permissions:
   contents: read
 
+# With pipefail, which the default shell has not.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   plan:
     name: Find a version to release
