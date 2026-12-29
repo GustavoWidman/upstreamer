@@ -7,6 +7,16 @@ publish = false
 [package.metadata]
 cargo-fuzz = true
 
+# Level 1 compiles in half the time of level 3, which a target would have to make up for by
+# running inputs faster.
+[profile.release]
+opt-level = 1
+
+# A crash's trace names the lines of upstreamer's code and the functions of the dependencies,
+# whose line tables would be most of what CI caches of them.
+[profile.release.package."*"]
+debug = false
+
 [dependencies]
 libfuzzer-sys = "0.4.13"
 upstreamer = { path = "..", features = ["internals", "kubernetes"] }
