@@ -1,88 +1,41 @@
 name: bench
 
-# Counts per request, main against each pull request (bench/README.md, "Counts per request").
-# A workflow of its own, apart from check.yml: the release workflow calls check.yml with a
-# read-only token, and a called workflow may not hold a job that asks for more, such as the
-# report's permission to comment. Each push to main builds and keeps main's binary, which the
-# pull requests' counts jobs measure against theirs.
+# What a pull request does to the proxy's cost per request: instructions, heap allocations, bytes
+# allocated and syscalls per scenario, which do not move with the runner's speed or load
+# (bench/README.md, "Counts per request"). It runs for a pull request whose title starts with
+# `perf` or that has the label `bench`, builds the base and the pull request the same way, and
+# posts the comparison as a comment. The counts inform and never gate: no ruleset requires them.
+#
+# A workflow of its own: the comment takes a permission that check.yml does not give.
 on:
-  push:
-    branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, labeled]
 
-# Supersede only PR runs.
+# A label that starts nothing here cancels nothing either.
 concurrency:
-  group: bench-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: bench-${{ github.event.pull_request.number }}-${{ github.event.action == 'labeled' && github.event.label.name != 'bench' && github.run_id || 'counts' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
-jobs:
-  # The binary the counts jobs measure: the release profile without profile guidance
-  # (nix/package.nix, upstreamer-unguided). main's is kept in the Actions cache for each of its
-  # commits; a pull request's goes to the counts jobs as an artifact of its run, which the
-  # cache's eviction cannot take between the two jobs.
-  unguided:
-    name: build unguided x86_64-linux
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/nix
-        with:
-          builds: unguided
-      - run: nix build --print-build-logs --no-link .#upstreamer-unguided
-      - uses: ./.github/actions/nix/save
-        if: ${{ !cancelled() }}
-        with:
-          builds: unguided
-      - name: Export the binary
-        id: binary
-        continue-on-error: true
-        run: |
-          .github/actions/nix/builds key binary
-          .github/actions/nix/builds export binary "$RUNNER_TEMP/nix-builds/binary"
-      - if: steps.binary.outputs.exported == 'true' && github.event_name == 'push'
-        continue-on-error: true
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ runner.temp }}/nix-builds/binary
-          key: ${{ steps.binary.outputs.key }}
-      - if: steps.binary.outputs.exported == 'true' && github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v7
-        with:
-          name: binary
-          path: ${{ runner.temp }}/nix-builds/binary
-          retention-days: 1
+env:
+  BASE_SHA: ${{ github.event.pull_request.base.sha }}
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
 
-  # What the pull request does to the proxy's cost per request: instructions, heap allocations,
-  # bytes allocated and syscalls per scenario, which do not move with the runner's speed or
-  # load (bench/README.md, "Counts per request"). Each job measures a few scenarios, main's
-  # release build without profile guidance against the pull request's on one runner, main's from
-  # the Actions cache and the pull request's from its run, neither built here; counts-report
-  # posts them. They inform and never gate: no ruleset requires them and they cannot fail the
-  # run.
+# With pipefail, which the default shell has not.
+defaults:
+  run:
+    shell: bash
+
+jobs:
   counts:
-    name: bench counts ${{ matrix.group }}
-    needs: unguided
-    if: github.event_name == 'pull_request'
+    if: >-
+      github.event.action == 'labeled' && github.event.label.name == 'bench'
+      || github.event.action != 'labeled' && (startsWith(github.event.pull_request.title, 'perf')
+      || contains(github.event.pull_request.labels.*.name, 'bench'))
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - group: h1
-            scenarios: h1,h1-tls,h1-all,idle-tls
-          - group: h2 h3
-            scenarios: h2-tls,static-h2,h3,tls-handshake
-          - group: large
-            scenarios: large-response,large-response-h3,large-upload
-    env:
-      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Check out main at the pull request's base
@@ -90,123 +43,73 @@ jobs:
           git fetch --no-tags --depth=1 origin "$BASE_SHA"
           mkdir "$RUNNER_TEMP/base"
           git archive "$BASE_SHA" | tar -x -C "$RUNNER_TEMP/base"
-      # The package job's entry holds the h2load and origin the counts drive.
       - uses: ./.github/actions/nix
         with:
-          builds: package
-      - uses: actions/download-artifact@v8
+          builds: unguided
+      # The release profile without profile guidance (nix/package.nix, upstreamer-unguided), whose
+      # counts follow the code alone. Each is linked on one core.
+      - parallel:
+          - name: Build the pull request
+            run: nix build -L --out-link "$RUNNER_TEMP/head-bin" .#upstreamer-unguided .#upstreamer-unguided.debug
+          - name: Build main
+            run: |
+              nix build -L --out-link "$RUNNER_TEMP/base-bin" \
+                "path:$RUNNER_TEMP/base#upstreamer-unguided" "path:$RUNNER_TEMP/base#upstreamer-unguided.debug"
+          - name: Build the counter
+            run: nix build -L --out-link "$RUNNER_TEMP/counts" .#bench-counts
+      - uses: ./.github/actions/nix/save
+        if: ${{ !cancelled() }}
         with:
-          name: binary
-          path: ${{ runner.temp }}/nix-builds/binary
-      # A commit of main from before main kept its binary has no key.
-      - name: Find main's binary's cache key
-        id: keys
-        run: |
-          builds=$GITHUB_WORKSPACE/.github/actions/nix/builds
-          key() { GITHUB_OUTPUT=/dev/stdout "$builds" key binary | sed -n 's/^key=//p'; }
-          printf 'base=%s\n' "$(cd "$RUNNER_TEMP/base" && key || true)" >> "$GITHUB_OUTPUT"
-      - if: steps.keys.outputs.base != ''
-        uses: actions/cache/restore@v6
-        with:
-          path: ${{ runner.temp }}/nix-builds/binary
-          key: ${{ steps.keys.outputs.base }}
-      - name: Fetch both binaries
-        id: binaries
-        run: |
-          printf 'extra-substituters = file://%s?trusted=1&priority=10\n' "$RUNNER_TEMP/nix-builds/binary" \
-            >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
-          attr=packages.x86_64-linux.upstreamer-unguided
-          # --max-jobs 0: substituted, never compiled.
-          nix build --max-jobs 0 --out-link "$RUNNER_TEMP/head-bin" ".#$attr"
-          if nix build --max-jobs 0 --out-link "$RUNNER_TEMP/base-bin" "path:$RUNNER_TEMP/base#$attr"; then
-            echo "base=--base $RUNNER_TEMP/base-bin/bin/upstreamer" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::main's binary at $BASE_SHA is not in the cache: counting the pull request's alone"
-          fi
-          nix build --no-link .#bench-counts
+          builds: unguided
       # valgrind finds a stripped binary's line tables by its build ID, under
-      # /usr/lib/debug/.build-id only. main's binary has them once main builds them.
+      # /usr/lib/debug/.build-id only.
       - name: Install the binaries' line tables
-        continue-on-error: true
         run: |
-          attr=packages.x86_64-linux.upstreamer-unguided.debug
-          debug=$(nix build --max-jobs 0 --no-link --print-out-paths ".#$attr")
-          debug+=" $(nix build --max-jobs 0 --no-link --print-out-paths "path:$RUNNER_TEMP/base#$attr" || true)"
           sudo mkdir -p /usr/lib/debug/.build-id
-          for d in $debug; do
-            sudo cp -rs "$d/lib/debug/.build-id/." /usr/lib/debug/.build-id/
+          for debug in "$RUNNER_TEMP"/{head,base}-bin*-debug; do
+            sudo cp -rs "$debug/lib/debug/.build-id/." /usr/lib/debug/.build-id/
           done
-          find /usr/lib/debug/.build-id -name '*.debug'
-      - name: Count ${{ matrix.scenarios }}
-        env:
-          BASE: ${{ steps.binaries.outputs.base }}
-          SCENARIOS: ${{ matrix.scenarios }}
+      - name: Count
         run: |
-          # shellcheck disable=SC2086 # BASE is empty or the option and its value
-          nix run .#bench-counts -- --out "$RUNNER_TEMP/bench" counts $BASE \
-            --head "$RUNNER_TEMP/head-bin/bin/upstreamer" --scenarios "$SCENARIOS"
+          "$RUNNER_TEMP/counts/bin/bench-counts" --out "$RUNNER_TEMP/bench" counts \
+            --base "$RUNNER_TEMP/base-bin/bin/upstreamer" --head "$RUNNER_TEMP/head-bin/bin/upstreamer" \
+            --scenarios h1,h1-tls,h1-all,idle-tls,h2-tls,static-h2,h3,tls-handshake,large-response,large-response-h3,large-upload
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v7
         with:
-          name: counts-${{ strategy.job-index }}
+          name: counts
           path: ${{ runner.temp }}/bench/counts
           retention-days: 14
-      - if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: profiles ${{ matrix.group }}
-          path: ${{ runner.temp }}/bench/counts/profiles
-          retention-days: 14
 
-  counts-report:
-    name: bench counts
+  report:
     needs: counts
-    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     timeout-minutes: 5
-    continue-on-error: true
     permissions:
       contents: read
       pull-requests: write
-    env:
-      BASE_SHA: ${{ github.event.pull_request.base.sha }}
-      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
-          pattern: counts-*
+          name: counts
           path: ${{ runner.temp }}/counts
       - name: Report
         run: |
-          shopt -s nullglob
-          results=("$RUNNER_TEMP"/counts/*/counts.json)
-          if (( ${#results[@]} == 0 )); then
-            echo "::warning::No counts job reported"
-            exit 1
-          elif (( ${#results[@]} < 3 )); then
-            echo "::warning::${#results[@]} of 3 counts jobs reported"
-          fi
-          if jq -e '.binaries.base' "${results[0]}" > /dev/null; then
-            against="main at ${BASE_SHA:0:12} against this pull request at ${HEAD_SHA:0:12} merged into it"
-          else
-            against="This pull request at ${HEAD_SHA:0:12} merged into main, alone (main's binary at ${BASE_SHA:0:12} was not in the cache)"
-          fi
-          cpu=$(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1)
           {
             echo '<!-- bench-counts -->'
             echo '### Proxy cost per request'
             echo
-            echo "$against, as the release build without profile guidance (\`upstreamer-unguided\`)," \
-              "whose counts follow the code alone, on GitHub's x86_64 runners ($cpu or alike)." \
-              "Counts, not time: [bench/README.md](../blob/$HEAD_SHA/bench/README.md#counts-per-request)" \
+            echo "main at ${BASE_SHA:0:12} against this pull request at ${HEAD_SHA:0:12} merged into it, as" \
+              "the release build without profile guidance (\`upstreamer-unguided\`), whose counts follow the" \
+              "code alone. Counts, not time: [bench/README.md](../blob/$HEAD_SHA/bench/README.md#counts-per-request)" \
               "says how each is measured and the noise the ⚠️ threshold comes from."
             echo
-            echo "Each scenario's instructions per function, with callers, are in the" \
-              "\`profiles\` artifacts of [this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
+            echo "Each scenario's instructions per function, with callers, are in the \`counts\` artifact of" \
+              "[this run]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)."
           } > "$RUNNER_TEMP/header.md"
           PYTHONPATH=bench python3 -m harness --out "$RUNNER_TEMP/report" counts-report \
-            --header "$RUNNER_TEMP/header.md" "${results[@]}"
+            --header "$RUNNER_TEMP/header.md" "$RUNNER_TEMP/counts/counts.json"
           cat "$RUNNER_TEMP/report/counts.md" >> "$GITHUB_STEP_SUMMARY"
       # A fork's pull request runs with a read-only token: its counts stay in the summary.
       - name: Post the counts
