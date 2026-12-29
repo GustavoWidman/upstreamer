@@ -1,14 +1,14 @@
 name: Nix
 description: >-
   Installs Nix with cache.nixos.org as its only remote cache, and restores from the GitHub
-  Actions cache what the job builds that no public cache holds: the toolchain and the vendored
+  Actions cache what no public cache holds: the flake's inputs, the toolchain and the vendored
   crates, and the job's own entry of legacyPackages.<system>.ci.
 inputs:
   builds:
     description: The entry of legacyPackages.<system>.ci (nix/package.nix) the job builds, if it has one
     default: ""
   kvm:
-    description: Whether the job runs NixOS VM tests
+    description: Whether the job runs virtual machines
     default: "false"
 runs:
   using: composite
@@ -20,30 +20,44 @@ runs:
           trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
           system-features = nixos-test benchmark big-parallel ${{ inputs.kvm == 'true' && 'kvm' || '' }}
           max-jobs = auto
-    - id: common
+    # Downloading and unpacking the inputs takes an evaluation some 20 s; this takes one.
+    - id: inputs
       shell: bash
-      run: '"$GITHUB_ACTION_PATH/builds" key common'
-    - id: entry
-      if: inputs.builds != ''
+      run: '"$GITHUB_ACTION_PATH/builds" inputs'
+    - id: inputs-restore
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.cache/nix
+        key: ${{ steps.inputs.outputs.inputs }}
+    - id: keys
       shell: bash
-      run: '"$GITHUB_ACTION_PATH/builds" key "${{ inputs.builds }}"'
+      env:
+        BUILDS: ${{ inputs.builds }}
+      run: '"$GITHUB_ACTION_PATH/builds" keys common=common ${BUILDS:+"entry=$BUILDS"}'
     # A key that changed still restores the newest entry under its prefix: most of what it holds
     # is usually still in use.
-    - uses: actions/cache/restore@v6
+    - id: common
+      uses: actions/cache/restore@v6
       with:
         path: ${{ runner.temp }}/nix-builds/common
-        key: ${{ steps.common.outputs.key }}
-        restore-keys: ${{ steps.common.outputs.prefix }}
-    - if: inputs.builds != ''
+        key: ${{ steps.keys.outputs.common }}
+        restore-keys: ${{ steps.keys.outputs.common-prefix }}
+    - id: entry
+      if: inputs.builds != ''
       uses: actions/cache/restore@v6
       with:
         path: ${{ runner.temp }}/nix-builds/entry
-        key: ${{ steps.entry.outputs.key }}
-        restore-keys: ${{ steps.entry.outputs.prefix }}
+        key: ${{ steps.keys.outputs.entry }}
+        restore-keys: ${{ steps.keys.outputs.entry-prefix }}
     # Unsigned, so trusted: only this repository's workflows write the cache, and a pull request's
-    # entries reach no other branch.
+    # entries reach no other branch. What was not restored whole is left for
+    # .github/actions/nix/save to save under its key.
     - name: Substitute from the restored builds
       shell: bash
+      env:
+        INPUTS: ${{ steps.inputs-restore.outputs.cache-hit != 'true' && steps.inputs.outputs.inputs || '' }}
+        COMMON: ${{ steps.common.outputs.cache-hit != 'true' && steps.keys.outputs.common || '' }}
+        ENTRY: ${{ steps.entry.outputs.cache-hit != 'true' && steps.keys.outputs.entry || '' }}
       run: |
         stores=()
         for dir in "$RUNNER_TEMP/nix-builds/common" "$RUNNER_TEMP/nix-builds/entry"; do
@@ -54,3 +68,4 @@ runs:
         if (( ${#stores[@]} )); then
           printf 'extra-substituters = %s\n' "${stores[*]}" >> "${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
         fi
+        printf 'NIX_SAVE_INPUTS=%s\nNIX_SAVE_COMMON=%s\nNIX_SAVE_ENTRY=%s\n' "$INPUTS" "$COMMON" "$ENTRY" >> "$GITHUB_ENV"

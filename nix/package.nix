@@ -154,6 +154,19 @@
           packageWith extra "-Cprofile-use=${profileOf extra}"
         else
           packageWith extra null;
+      # What a variant is made with, all but its own compile: on Linux, the dependencies of its
+      # instrumented build and what trains it.
+      guided =
+        extra:
+        if pkgs.stdenv.hostPlatform.isLinux then
+          [
+            toolchain.llvm-tools
+            (depsWith extra instrumentedFlags)
+            (profileOf extra).h2load
+            (profileOf extra).origin
+          ]
+        else
+          [ (depsWith extra null) ];
       upstreamer = variant { };
       # The release profile without profile guidance: what `bench counts` measures. Its
       # dependencies build once and come from the cache, where a guided build's follow the
@@ -206,15 +219,16 @@
 
       # The same programs built plainly: the release profile without profile guidance or
       # link-time optimisation, one parallel compile where a guided build is an instrumented build,
-      # a training run and an optimised build linked as one unit. The NixOS VM tests, the kind
-      # image and module-config run these, as they check what the program does, not how fast.
+      # a training run and an optimised build linked as one unit. The NixOS VM tests and
+      # module-config run these, as they check what the program does, not how fast.
       plainArgs = {
         CARGO_PROFILE_RELEASE_LTO = "off";
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16";
       };
       plain = {
         upstreamer = packageWith plainArgs null;
-        kubernetes = packageWith (plainArgs // kubernetesArgs) null;
+        # The portable program: linked as the released one, without nix on the machine it runs on.
+        portable = packageWith (plainArgs // portableArgs) null;
       }
       // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
         epitaph = packageWith (plainArgs // epitaphArgs) null;
@@ -229,9 +243,38 @@
           CARGO_PROFILE = "dev";
           CARGO_PROFILE_DEV_DEBUG = "line-tables-only";
         };
-      devDeps = depsWith (dev { }) null;
-      devDepsKubernetes = depsWith (dev kubernetesArgs) null;
+      # The dependencies of the default build and of the `kubernetes` one, which share all but a
+      # dozen crates, in one directory: what cargo check makes of them, which clippy reads, and
+      # what the tests link.
+      devDeps = depsWith (
+        dev { }
+        // {
+          buildPhaseCargoCommand = ''
+            for features in "" "--features kubernetes"; do
+              cargo check --profile dev --locked --all-targets $features
+              cargo test --profile dev --locked --no-run $features
+            done
+          '';
+          doCheck = false;
+        }
+      ) null;
       devDepsEpitaph = depsWith (dev epitaphArgs) null;
+
+      # The tests run under nextest (.config/nextest.toml, profile `ci`): each in a process of its
+      # own, those of every test binary side by side.
+      testWith =
+        extra:
+        craneLib.cargoNextest (
+          args
+          // dev { }
+          // {
+            cargoArtifacts = devDeps;
+            doInstallCargoArtifacts = false;
+            cargoNextestExtraArgs = "--profile ci";
+            env.NEXTEST_SHOW_PROGRESS = "none";
+          }
+          // extra
+        );
 
       # What the tests drive besides the proxy: Caddy for the differential suite, h2load, curl
       # over HTTP/3, pebble, promtool, h2spec, h3spec, and httpx over Python's h2. A test whose
@@ -300,26 +343,20 @@
       }
       // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
         epitaph = packageWith epitaphArgs null;
-        # The `kubernetes` variant, built plainly, as a container image: tests/kubernetes runs it
-        # as a pod.
+        # The `kubernetes` build as a container image: tests/kubernetes runs it as a pod.
         kubernetes-image = pkgs.dockerTools.buildLayeredImage {
           name = "upstreamer";
           tag = "kubernetes";
           compressor = "none";
-          config.Entrypoint = [ (lib.getExe plain.kubernetes) ];
+          config.Entrypoint = [ (lib.getExe self'.legacyPackages.kind) ];
         };
       };
 
       checks = {
         inherit upstreamer kubernetes;
-        upstreamer-test = craneLib.cargoTest (
-          args
-          // dev { }
-          // {
-            cargoArtifacts = devDeps;
-            doInstallCargoArtifacts = false;
+        upstreamer-test = testWith (
+          {
             nativeBuildInputs = testTools;
-            cargoTestExtraArgs = "--no-fail-fast";
             UPSTREAMER_PYTHON = "${testPython}/bin/python3";
             UPSTREAMER_REQUIRE_H2SPEC = "1";
             UPSTREAMER_REQUIRE_PROMTOOL = "1";
@@ -336,20 +373,12 @@
             cargoClippyExtraArgs = "--all-targets -- --deny warnings";
           }
         );
-        upstreamer-test-kubernetes = craneLib.cargoTest (
-          args
-          // dev kubernetesArgs
-          // {
-            cargoArtifacts = devDepsKubernetes;
-            doInstallCargoArtifacts = false;
-            cargoTestExtraArgs = "--no-fail-fast";
-          }
-        );
+        upstreamer-test-kubernetes = testWith kubernetesArgs;
         upstreamer-clippy-kubernetes = craneLib.cargoClippy (
           args
           // dev { }
           // {
-            cargoArtifacts = devDepsKubernetes;
+            cargoArtifacts = devDeps;
             doInstallCargoArtifacts = false;
             cargoClippyExtraArgs = "--all-targets --all-features -- --deny warnings";
           }
@@ -382,17 +411,8 @@
       // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
         inherit (self'.packages) epitaph;
         # The tests of the Epitaph build on this machine's kernel: on Linux, which has no queues,
-        # it serves with epoll. The targets are named because Cargo would run rustdoc's tests
-        # too, of which there are none: rustdoc does not know Epitaph's targets.
-        upstreamer-test-epitaph = craneLib.cargoTest (
-          args
-          // dev epitaphArgs
-          // {
-            cargoArtifacts = devDepsEpitaph;
-            doInstallCargoArtifacts = false;
-            cargoTestExtraArgs = "--no-fail-fast --lib --bins --tests";
-          }
-        );
+        # it serves with epoll.
+        upstreamer-test-epitaph = testWith (epitaphArgs // { cargoArtifacts = devDepsEpitaph; });
         upstreamer-clippy-epitaph = craneLib.cargoClippy (
           args
           // dev epitaphArgs
@@ -404,105 +424,97 @@
         );
       };
 
-      # plain, and what each CI job builds that no public cache holds: the toolchain, the
-      # vendored crates and the dependency builds. .github/actions/nix keeps each list in the
-      # GitHub Actions cache under a key made from its store paths, so a job compiles the
-      # dependencies again only when they change.
       legacyPackages = {
         inherit plain;
-        # EXPERIMENT
-        lab = lib.genAttrs [ "4" "8" "12" "16" ] (threads: craneLib.mkCargoDerivation (
-          args
-          // dev { }
-          // {
-            pnameSuffix = "-lab";
-            cargoArtifacts = devDeps;
-            doInstallCargoArtifacts = false;
-            nativeBuildInputs = testTools ++ [ pkgs.cargo-nextest pkgs.time ];
-            UPSTREAMER_PYTHON = "${testPython}/bin/python3";
-            UPSTREAMER_REQUIRE_H2SPEC = "1";
-            UPSTREAMER_REQUIRE_PROMTOOL = "1";
-            UPSTREAMER_REQUIRE_PYTHON_H2 = "1";
-            NEXTEST_SHOW_PROGRESS = "none";
-            buildPhaseCargoCommand = ''
-              date +"compile start %T"
-              cargo nextest run --no-run --cargo-profile dev --locked --profile ci
-              date +"compile end %T"
-              for round in 1 2 3; do
-                echo "=== threads ${threads} round $round"
-                time cargo nextest run --cargo-profile dev --locked --profile ci --test-threads ${threads} || true
-              done
-            '';
-            installPhaseCommand = "touch $out";
-          }
-          // lib.optionalAttrs (h3spec != null) { UPSTREAMER_REQUIRE_H3SPEC = "1"; }
-        ));
+        lab = lib.mapAttrs (_: toml: let
+          patch = { postPatch = "cat >> Cargo.toml <<'EOF'\n${toml}\nEOF\n"; };
+          deps = depsWith (dev { } // patch // {
+            buildPhaseCargoCommand = "cargo test --profile dev --locked --no-run";
+            doCheck = false;
+          }) null;
+        in craneLib.mkCargoDerivation (args // dev { } // patch // {
+          pnameSuffix = "-lab";
+          cargoArtifacts = deps;
+          doInstallCargoArtifacts = false;
+          nativeBuildInputs = testTools ++ [ pkgs.cargo-nextest ];
+          UPSTREAMER_PYTHON = "${testPython}/bin/python3";
+          UPSTREAMER_REQUIRE_H2SPEC = "1";
+          UPSTREAMER_REQUIRE_PROMTOOL = "1";
+          UPSTREAMER_REQUIRE_PYTHON_H2 = "1";
+          buildPhaseCargoCommand = ''
+            date +"compile start %T"
+            cargo nextest run --no-run --cargo-profile dev --locked --profile ci
+            date +"compile end %T"
+            for threads in 8 12 8 12 8; do
+              echo "=== threads $threads"
+              time cargo nextest run --cargo-profile dev --locked --profile ci --test-threads $threads || true
+            done
+          '';
+          installPhaseCommand = "touch $out";
+        } // lib.optionalAttrs (h3spec != null) { UPSTREAMER_REQUIRE_H3SPEC = "1"; })) {
+          deps2 = "[profile.dev.package.\"*\"]\nopt-level = 2";
+          deps2own1 = "[profile.dev]\nopt-level = 1\n[profile.dev.package.\"*\"]\nopt-level = 2";
+        };
         # The HTTP/3 h2load and the origin the profile trains with, which `bench counts` drives
-        # too: the package job's cache entry already holds them. bench/client, the open-loop
-        # load generator, on the same nixpkgs.
+        # too, and bench/client, the open-loop load generator, on the same nixpkgs.
         load = {
           inherit (profileOf { }) h2load origin;
           client = pkgs.callPackage ./bench-client.nix { };
         };
-        ci =
-          let
-            plainDeps = depsWith plainArgs null;
-            # pgo.nix's h2load and the origin it trains against.
-            inherit (profileOf { }) h2load origin;
-            # What a variant's shipped build takes: on Linux, the dependencies of its instrumented
-            # build and what trains it.
-            guided =
-              extra:
-              if pkgs.stdenv.hostPlatform.isLinux then
-                [
-                  toolchain.llvm-tools
-                  (depsWith extra instrumentedFlags)
-                  h2load
-                  origin
-                ]
-              else
-                [ (depsWith extra null) ];
-          in
-          {
-            common = [
-              toolchain
-              vendor
-            ];
-            lint = [
-              devDeps
-              devDepsKubernetes
-              plainDeps
-            ];
-            test = [ devDeps ];
-            test-kubernetes = [ devDepsKubernetes ];
-            package = guided { };
-            portable = guided portableArgs;
-            vm = [
-              plainDeps
-              h2load
-            ];
-            # nix/tests/bench-net.nix drives the origin too.
-            vm-bench-net = [
-              plainDeps
-              h2load
-              origin
-            ];
-            # nix/tests/bench-client.nix drives bench/client against upstreamer, nginx and h2o.
-            vm-bench-client = [
-              plainDeps
-              h2load
-              origin
-              (pkgs.callPackage ./bench-client.nix { })
-            ];
-            # The jobs that build for Epitaph have no entry: it would hold Epitaph's compiler, its
-            # standard library and clang, 1.5 GB of the cache's 10 for each of the three.
-            kind = [ (depsWith (plainArgs // kubernetesArgs) null) ];
-            unguided = [ (depsWith { } null) ];
-            # The binary `bench counts` measures, which check.yml keeps per commit of main so that
-            # a pull request's counts jobs measure main's own instead of building it.
-            binary = [ upstreamer-unguided ];
-            fuzz = [ toolchain.nightly ];
-          };
+        # What tests/kubernetes runs, from one compile: the client's unit tests and the proxy.
+        kind = craneLib.mkCargoDerivation (
+          args
+          // dev kubernetesArgs
+          // {
+            pnameSuffix = "-kind";
+            cargoArtifacts = devDeps;
+            doInstallCargoArtifacts = false;
+            nativeBuildInputs = [ pkgs.jq ];
+            # Building any test of tests/ builds the program too.
+            buildPhaseCargoCommand = ''
+              cargo test --profile dev --no-run --locked --features kubernetes --lib --test cli \
+                --message-format json > messages
+            '';
+            installPhaseCommand = ''
+              tests=$(jq -r 'select(.target.kind == ["lib"]) | .executable // empty' messages)
+              install -Dm755 "$tests" $out/bin/upstreamer-tests
+              install -Dm755 target/debug/upstreamer $out/bin/upstreamer
+            '';
+            meta.mainProgram = "upstreamer";
+          }
+        );
+        # What CI builds that no public cache holds and that few changes touch: the toolchain,
+        # the vendored crates, the compiled dependencies and the load generators.
+        # .github/actions/nix keeps each list as one entry of the GitHub Actions cache, under a
+        # key made from its derivations, so a job builds them again only when they change.
+        ci = {
+          common = [
+            toolchain
+            vendor
+          ];
+          # What tests and lints compile against.
+          dev = [ devDeps ];
+          # What the shipped builds compile against.
+          package = guided { };
+          portable = guided portableArgs;
+        }
+        // lib.optionalAttrs (system == "x86_64-linux") {
+          # What the NixOS VM tests take besides nixpkgs.
+          plain = [
+            (depsWith plainArgs null)
+            self'.legacyPackages.load.h2load
+            self'.legacyPackages.load.origin
+            self'.legacyPackages.load.client
+          ];
+          # Epitaph's compiler, its standard library and clang come with the text that names them.
+          epitaph = [
+            (depsWith (plainArgs // epitaphArgs) null)
+            (pkgs.writeText "epitaph-toolchain" epitaphArgs.preConfigure)
+          ];
+          # What `bench counts` measures compiles against.
+          unguided = [ (depsWith { } null) ];
+          fuzz = [ toolchain.nightly ];
+        };
       };
     };
 }

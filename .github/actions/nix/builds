@@ -3,34 +3,78 @@
 # legacyPackages.<system>.ci (nix/package.nix), kept as a local binary cache. Step outputs go to
 # $GITHUB_OUTPUT (standard output outside a workflow).
 #
-#   builds key <entry> [<system>]
-#                               the entry's cache key, made from its derivations (key=), and the
-#                               prefix the keys of its earlier versions share (prefix=); of this
-#                               system unless another is named
+#   builds inputs               the key of what an evaluation downloads (inputs=): the flake's inputs
+#                               and the crates that come from git
+#   builds keys <name>=<entry>...
+#                               for each name, the entry's cache key, made from its derivations
+#                               (<name>=), and the prefix the keys of its earlier versions share
+#                               (<name>-prefix=)
+#   builds missing <system>     the entries of a system that main's part of the cache does not
+#                               hold, as a JSON list of {system, entry} (missing=)
 #   builds export <entry> <dir> replaces <dir> with a binary cache of every output of the entry's
 #                               derivations and their closure (exported=true), or leaves it when
 #                               one would have to be built, as after a job that failed early
 #                               (exported=false)
 set -euo pipefail
 
-entry=${2:?usage: builds key <entry> [<system>] | export <entry> <dir>}
-system=
-if [[ $1 == key ]]; then system=${3:-}; fi
-system=${system:-$(nix eval --raw --impure --expr builtins.currentSystem)}
-attr=".#legacyPackages.$system.ci.$entry"
+usage() {
+  sed -n 's/^#   \(builds [^ ].*\)/\1/p' "$0" >&2
+  exit 64
+}
 out=${GITHUB_OUTPUT:-/dev/stdout}
+here() { nix eval --raw --impure --expr builtins.currentSystem; }
 
-case "$1" in
-  key)
-    hash=$(nix eval --raw "$attr" --apply '
-      l: builtins.hashString "sha256"
-        (builtins.unsafeDiscardStringContext (toString (map (d: d.drvPath) l)))')
-    printf 'key=nix-v1-%s-%s-%s\nprefix=nix-v1-%s-%s-\n' \
-      "$system" "$entry" "${hash:0:32}" "$system" "$entry" >> "$out"
+# The key of each entry of a system, as JSON. One evaluation serves any number of them, and only
+# the entries asked for are evaluated: `null` stands for all.
+keys() {
+  nix eval --json ".#legacyPackages.$1.ci" --apply "
+    ci:
+    let
+      asked = builtins.fromJSON ''$2'';
+      key =
+        entry:
+        builtins.substring 0 32 (
+          builtins.hashString \"sha256\" (
+            builtins.unsafeDiscardStringContext (toString (map (d: d.drvPath) ci.\${entry}))
+          )
+        );
+    in
+    builtins.listToAttrs (
+      map (entry: {
+        name = entry;
+        value = \"nix-v1-$1-\${entry}-\${key entry}\";
+      }) (if asked == null then builtins.attrNames ci else asked)
+    )"
+}
+
+case "${1:-}" in
+  inputs)
+    key=$({ cat flake.lock; grep '^source = "git' Cargo.lock || true; } | git hash-object --stdin)
+    printf 'inputs=nix-inputs-v1-%s-%s\n' "$(uname -sm | tr ' ' -)" "$key" >> "$out"
+    ;;
+  keys)
+    shift
+    [[ $# -gt 0 ]] || usage
+    system=$(here)
+    all=$(keys "$system" "$(printf '%s\n' "${@#*=}" | jq -Rnc '[inputs]')")
+    for pair in "$@"; do
+      printf '%s=%s\n%s-prefix=nix-v1-%s-%s-\n' "${pair%%=*}" \
+        "$(jq -er --arg entry "${pair#*=}" '.[$entry]' <<< "$all")" "${pair%%=*}" "$system" "${pair#*=}" >> "$out"
+    done
+    ;;
+  missing)
+    system=${2:?missing system}
+    : "${GITHUB_REPOSITORY:?missing repository}"
+    held=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/caches?ref=refs/heads/main&key=nix-v1-$system-&per_page=100" \
+      --jq '.actions_caches[].key' | jq -Rnc '[inputs]')
+    keys "$system" null | jq -c --arg system "$system" --argjson held "$held" '
+      [to_entries[] | select(.value as $key | $held | index($key) | not) | {system: $system, entry: .key}]
+    ' | sed 's/^/missing=/' | tee -a "$out"
     ;;
   export)
+    entry=${2:?missing entry}
     dir=${3:?missing directory}
-    outputs=$(nix eval --json "$attr" --apply 'map (d: d.drvPath)' | jq -r '.[] + "^*"')
+    outputs=$(nix eval --json ".#legacyPackages.$(here).ci.$entry" --apply 'map (d: d.drvPath)' | jq -r '.[] + "^*"')
     # A job takes only the outputs it uses; the others come from the caches, never a build.
     # shellcheck disable=SC2086 # installables
     if ! nix build --no-link --max-jobs 0 $outputs; then
@@ -46,8 +90,5 @@ case "$1" in
     du -sh "$dir"
     printf 'exported=true\n' >> "$out"
     ;;
-  *)
-    echo "usage: builds key <entry> [<system>] | export <entry> <dir>" >&2
-    exit 64
-    ;;
+  *) usage ;;
 esac
