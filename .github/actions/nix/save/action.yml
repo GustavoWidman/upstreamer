@@ -1,56 +1,43 @@
 name: Save Nix builds
 description: >-
-  Saves to the GitHub Actions cache what .github/actions/nix restores, when no entry holds
-  exactly these builds yet and this job built all of them.
+  Saves to the GitHub Actions cache what .github/actions/nix looked for and did not find, when
+  this job built all of it. Another job may save the same entry first, which is as good.
 inputs:
   builds:
     description: The entry of legacyPackages.<system>.ci (nix/package.nix) the job built, if it has one
     default: ""
 # The paths are the ones .github/actions/nix restores to: the cache matches an entry by its path
-# as well as its key.
+# as well as its key. Saving only spares a later job some work: it never fails this one.
 runs:
   using: composite
   steps:
-    - id: common
-      shell: bash
-      run: '"$GITHUB_ACTION_PATH/../builds" key common'
-    - id: entry
-      if: inputs.builds != ''
-      shell: bash
-      run: '"$GITHUB_ACTION_PATH/../builds" key "${{ inputs.builds }}"'
-    - id: common-saved
-      uses: actions/cache/restore@v6
+    - if: env.NIX_SAVE_INPUTS != ''
+      continue-on-error: true
+      uses: actions/cache/save@v6
       with:
-        path: ${{ runner.temp }}/nix-builds/common
-        key: ${{ steps.common.outputs.key }}
-        lookup-only: true
-    # Saving only spares a later job some work: it never fails this one.
-    - id: common-export
-      if: steps.common-saved.outputs.cache-hit != 'true'
+        path: ~/.cache/nix
+        key: ${{ env.NIX_SAVE_INPUTS }}
+    - id: common
+      if: env.NIX_SAVE_COMMON != ''
       continue-on-error: true
       shell: bash
       run: '"$GITHUB_ACTION_PATH/../builds" export common "$RUNNER_TEMP/nix-builds/common"'
-    - if: steps.common-export.outputs.exported == 'true'
+    - if: steps.common.outputs.exported == 'true'
       continue-on-error: true
       uses: actions/cache/save@v6
       with:
         path: ${{ runner.temp }}/nix-builds/common
-        key: ${{ steps.common.outputs.key }}
-    - id: entry-saved
-      if: inputs.builds != ''
-      uses: actions/cache/restore@v6
-      with:
-        path: ${{ runner.temp }}/nix-builds/entry
-        key: ${{ steps.entry.outputs.key }}
-        lookup-only: true
-    - id: entry-export
-      if: inputs.builds != '' && steps.entry-saved.outputs.cache-hit != 'true'
+        key: ${{ env.NIX_SAVE_COMMON }}
+    - id: entry
+      if: inputs.builds != '' && env.NIX_SAVE_ENTRY != ''
       continue-on-error: true
       shell: bash
-      run: '"$GITHUB_ACTION_PATH/../builds" export "${{ inputs.builds }}" "$RUNNER_TEMP/nix-builds/entry"'
-    - if: steps.entry-export.outputs.exported == 'true'
+      env:
+        BUILDS: ${{ inputs.builds }}
+      run: '"$GITHUB_ACTION_PATH/../builds" export "$BUILDS" "$RUNNER_TEMP/nix-builds/entry"'
+    - if: steps.entry.outputs.exported == 'true'
       continue-on-error: true
       uses: actions/cache/save@v6
       with:
         path: ${{ runner.temp }}/nix-builds/entry
-        key: ${{ steps.entry.outputs.key }}
+        key: ${{ env.NIX_SAVE_ENTRY }}

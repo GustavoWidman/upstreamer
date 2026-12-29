@@ -1,53 +1,91 @@
 #!/usr/bin/env bash
 # The builds a CI job takes from the GitHub Actions cache instead of compiling: an entry of
-# legacyPackages.<system>.ci (nix/package.nix), kept as a local binary cache. Step outputs go to
+# legacyPackages.<system>.ci (nix/package.nix), kept as a local binary cache. Outputs go to
 # $GITHUB_OUTPUT (standard output outside a workflow).
 #
-#   builds key <entry> [<system>]
-#                               the entry's cache key, made from its derivations (key=), and the
-#                               prefix the keys of its earlier versions share (prefix=); of this
-#                               system unless another is named
-#   builds export <entry> <dir> replaces <dir> with a binary cache of every output of the entry's
-#                               derivations and their closure (exported=true), or leaves it when
-#                               one would have to be built, as after a job that failed early
-#                               (exported=false)
+#   builds inputs               the key of what an evaluation downloads: the flake's inputs and the
+#                               crates that come from git (inputs=)
+#   builds keys <name>=<entry>...
+#                               for each name, the entry's cache key, made from its derivations
+#                               (<name>=), and the prefix that its other versions' keys share
+#                               (<name>-prefix=)
+#   builds missing <entry>...   the entries that main's part of the cache does not hold, as a JSON
+#                               list (missing=)
+#   builds build <entry>        builds every output of the entry's derivations
+#   builds export <entry> <dir> replaces <dir> with a binary cache of those outputs and their
+#                               closure (exported=true), or leaves it when one would have to be
+#                               built, as after a job that failed early (exported=false)
 set -euo pipefail
 
-entry=${2:?usage: builds key <entry> [<system>] | export <entry> <dir>}
-system=
-if [[ $1 == key ]]; then system=${3:-}; fi
-system=${system:-$(nix eval --raw --impure --expr builtins.currentSystem)}
-attr=".#legacyPackages.$system.ci.$entry"
+usage() {
+  sed -n 's/^#   \(builds [^ ].*\)/\1/p' "$0" >&2
+  exit 64
+}
 out=${GITHUB_OUTPUT:-/dev/stdout}
+system=$(uname -m | sed 's/arm64/aarch64/')-$(uname -s | tr '[:upper:]' '[:lower:]')
 
-case "$1" in
-  key)
-    hash=$(nix eval --raw "$attr" --apply '
-      l: builtins.hashString "sha256"
-        (builtins.unsafeDiscardStringContext (toString (map (d: d.drvPath) l)))')
-    printf 'key=nix-v1-%s-%s-%s\nprefix=nix-v1-%s-%s-\n' \
-      "$system" "$entry" "${hash:0:32}" "$system" "$entry" >> "$out"
+# The keys of the given entries, as a JSON object. One evaluation serves them all.
+keys() {
+  # shellcheck disable=SC2016 # Nix's variables
+  nix eval --json ".#legacyPackages.$system.ci" --apply '
+    ci: builtins.mapAttrs (entry: builds: "nix-v2-'"$system"'-${entry}-" + builtins.substring 0 32 (
+      builtins.hashString "sha256" (
+        builtins.unsafeDiscardStringContext (toString (map (build: build.drvPath) builds))
+      )
+    )) { inherit (ci) '"$*"'; }'
+}
+
+outputs() {
+  nix eval --json ".#legacyPackages.$system.ci.$1" --apply 'map (build: build.drvPath)' | jq -r '.[] + "^*"'
+}
+
+case "${1:-}" in
+  inputs)
+    key=$({ cat flake.lock; grep '^source = "git' Cargo.lock || true; } | git hash-object --stdin)
+    echo "inputs=nix-inputs-v2-$system-$key" >> "$out"
+    ;;
+  keys)
+    shift
+    [[ $# -gt 0 ]] || usage
+    all=$(keys "${@#*=}")
+    for pair in "$@"; do
+      name=${pair%%=*} entry=${pair#*=}
+      {
+        echo "$name=$(jq -r --arg entry "$entry" '.[$entry]' <<< "$all")"
+        echo "$name-prefix=nix-v2-$system-$entry-"
+      } >> "$out"
+    done
+    ;;
+  missing)
+    shift
+    [[ $# -gt 0 ]] || usage
+    held=$(gh api --paginate "repos/{owner}/{repo}/actions/caches?ref=refs/heads/main&key=nix-v2-$system-&per_page=100" \
+      --jq '.actions_caches[].key' | jq -Rn '[inputs]')
+    keys "$@" | jq -r --argjson held "$held" \
+      '"missing=" + ([to_entries[] | select([.value] | inside($held) | not) | .key] | tojson)' | tee -a "$out"
+    ;;
+  build)
+    # shellcheck disable=SC2046 # installables
+    nix build -L --no-link $(outputs "${2:?missing entry}")
     ;;
   export)
+    entry=${2:?missing entry}
     dir=${3:?missing directory}
-    outputs=$(nix eval --json "$attr" --apply 'map (d: d.drvPath)' | jq -r '.[] + "^*"')
+    installables=$(outputs "$entry")
     # A job takes only the outputs it uses; the others come from the caches, never a build.
     # shellcheck disable=SC2086 # installables
-    if ! nix build --no-link --max-jobs 0 $outputs; then
+    if ! nix build --no-link --max-jobs 0 $installables; then
       echo "::notice::Not saving the $entry builds: this job did not build them all"
-      printf 'exported=false\n' >> "$out"
+      echo "exported=false" >> "$out"
       exit 0
     fi
     # The directory holds what the job restored, which may be an older entry's builds.
     rm -rf "$dir"
     # A binary cache takes a path only with its references, so the whole closure goes in.
     # shellcheck disable=SC2086
-    nix copy --to "file://$dir?compression=zstd&parallel-compression=true" $outputs
+    nix copy --to "file://$dir?compression=zstd&parallel-compression=true" $installables
     du -sh "$dir"
-    printf 'exported=true\n' >> "$out"
+    echo "exported=true" >> "$out"
     ;;
-  *)
-    echo "usage: builds key <entry> [<system>] | export <entry> <dir>" >&2
-    exit 64
-    ;;
+  *) usage ;;
 esac
