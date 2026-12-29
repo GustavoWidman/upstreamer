@@ -147,11 +147,22 @@ def changed(base, head="HEAD"):
     ]
 
 
+def stale():
+    """The patterns that match no file, and the fuzz targets that do not exist."""
+    files = git("ls-files").splitlines()
+    targets = set().union(*(targets for _, targets in FUZZ))
+    return [pattern for pattern, _ in RULES + FUZZ if not any(fnmatchcase(file, pattern) for file in files)] + [
+        target for target in sorted(targets) if f"fuzz/fuzz_targets/{target}.rs" not in files
+    ]
+
+
 def main():
     match sys.argv[1:]:
         case ["whole"]:
             checks, fuzz = WHOLE, ""
         case ["changes", base, *head] if len(head) < 2:
+            if gone := stale():
+                raise SystemExit(f"::error file=.github/scripts/plan.py::rules for what is gone: {', '.join(gone)}")
             paths = changed(base, *head)
             checks, fuzz = checks_of(paths), targets_of(paths)
         case ["paths", *paths]:

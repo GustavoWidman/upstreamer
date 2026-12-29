@@ -11,6 +11,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
 
+# A label that starts nothing here cancels nothing either.
 concurrency:
   group: bench-${{ github.event.pull_request.number }}-${{ github.event.action == 'labeled' && github.event.label.name != 'bench' && github.run_id || 'counts' }}
   cancel-in-progress: true

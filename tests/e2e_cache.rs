@@ -1247,8 +1247,16 @@ async fn a_stream_that_is_reset_leaves_its_place_to_the_next() {
                 }
             }
         };
-        let cut = tokio::time::timeout(Duration::from_millis(400), leader).await;
-        assert!(cut.is_err(), "the origin holds the rest back");
+        let halfway = async {
+            while origin.asked() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+        tokio::select! {
+            _ = leader => panic!("the origin holds the rest back"),
+            () = halfway => {}
+        }
         assert_eq!(origin.asked(), 1);
         origin.gate.open();
         let (left, addr) = (Instant::now(), port.addr);
@@ -1445,6 +1453,7 @@ fn a_request_with_authorization_joins_only_what_it_may_read() {
         let mut leader = halfway(&proxy);
         std::thread::scope(|scope| {
             let other = scope.spawn(|| get(&proxy, "/", "Authorization: a"));
+            eventually("the origin is asked", || origin.asked() == asked);
             std::thread::sleep(Duration::from_millis(300));
             assert_eq!(origin.asked(), asked, "{lines}");
             origin.gate.open();
