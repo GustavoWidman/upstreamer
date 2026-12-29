@@ -1,0 +1,42 @@
+name: lab
+on:
+  push:
+    branches: [ci/faster]
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Build ${{ matrix.builds }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        builds: [epitaph, unguided]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/nix
+        with:
+          builds: ${{ matrix.builds }}
+      - run: .github/actions/nix/builds build ${{ matrix.builds }}
+      - uses: ./.github/actions/nix/save
+        with:
+          builds: ${{ matrix.builds }}
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/nix
+        with:
+          builds: fuzz
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz -> target
+          shared-key: fuzz
+          key: ${{ hashFiles('flake.lock') }}
+      - working-directory: fuzz
+        run: nix develop ..#fuzz --command ../.github/scripts/fuzz 2 all
+      - uses: ./.github/actions/nix/save
+        with:
+          builds: fuzz
