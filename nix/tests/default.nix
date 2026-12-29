@@ -19,9 +19,9 @@
 #   an auth server that is down.
 # - vm-upgrade: a switch to another package under h1, h2 and h3 load (the new program takes the
 #   sockets over: nothing refused, no request failed, the unit active with a new main process),
-#   a stop during the handover, a config-only switch, a unit change, and switches whose reload
-#   fails (a package that cannot serve, a config that does not load), which fail and leave the
-#   running proxy serving.
+#   a stop during the handover, a config-only switch, a unit change, and a crash.
+# - vm-upgrade-failures: switches whose reload fails (a package that cannot serve, a config that
+#   does not load), which fail and leave the running proxy serving.
 # - vm-cache: the response cache on disk: its directory under the unit's sandbox, a restart with the
 #   origin gone, a switch to another package that keeps what is stored, a kill, and a file system
 #   that is full.
@@ -61,6 +61,9 @@
         vm-heimdall = test ./heimdall.nix;
         vm-forward-auth = test ./forward-auth.nix;
         vm-upgrade = test ./upgrade.nix;
+        vm-upgrade-failures = pkgs.testers.runNixOSTest (
+          import ./upgrade.nix (args // { failures = true; })
+        );
         vm-cache = test ./cache.nix;
         vm-bench-net = pkgs.testers.runNixOSTest (
           import ./bench-net.nix (args // { bench = self'.packages.bench-net; })
