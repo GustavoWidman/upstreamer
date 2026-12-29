@@ -1247,8 +1247,16 @@ async fn a_stream_that_is_reset_leaves_its_place_to_the_next() {
                 }
             }
         };
-        let cut = tokio::time::timeout(Duration::from_millis(400), leader).await;
-        assert!(cut.is_err(), "the origin holds the rest back");
+        let halfway = async {
+            while origin.asked() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        };
+        tokio::select! {
+            _ = leader => panic!("the origin holds the rest back"),
+            () = halfway => {}
+        }
         assert_eq!(origin.asked(), 1);
         origin.gate.open();
         let (left, addr) = (Instant::now(), port.addr);
@@ -1445,6 +1453,7 @@ fn a_request_with_authorization_joins_only_what_it_may_read() {
         let mut leader = halfway(&proxy);
         std::thread::scope(|scope| {
             let other = scope.spawn(|| get(&proxy, "/", "Authorization: a"));
+            eventually("the origin is asked", || origin.asked() == asked);
             std::thread::sleep(Duration::from_millis(300));
             assert_eq!(origin.asked(), asked, "{lines}");
             origin.gate.open();
@@ -2626,11 +2635,16 @@ fn a_response_under_way_survives_the_store_it_was_meant_for() {
     proxy.reload();
     origin.gate.open();
     assert!(leader.bytes(Halting::LEN) == payload(Halting::LEN));
-    // The connection goes on, with the new store.
-    for asked in [2, 2] {
-        assert_eq!(leader.get("/").status, 200);
-        assert_eq!(origin.asked(), asked);
-    }
+    // The connection goes on, with the new store, which has room for a response as long as this
+    // once its thread has made it ready.
+    assert_eq!(leader.get("/").status, 200);
+    assert_eq!(origin.asked(), 2);
+    eventually("the new store has it", || {
+        get(&proxy, "/", "").header("age").is_some()
+    });
+    let asked = origin.asked();
+    assert_eq!(leader.get("/").status, 200);
+    assert_eq!(origin.asked(), asked);
 }
 
 #[test]
