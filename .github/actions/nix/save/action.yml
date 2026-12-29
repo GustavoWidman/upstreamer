@@ -11,11 +11,6 @@ inputs:
 runs:
   using: composite
   steps:
-    # What was evaluated from the inputs is of this commit alone.
-    - if: env.NIX_SAVE_INPUTS != ''
-      continue-on-error: true
-      shell: bash
-      run: rm -rf ~/.cache/nix/eval-cache-*
     - if: env.NIX_SAVE_INPUTS != ''
       continue-on-error: true
       uses: actions/cache/save@v6

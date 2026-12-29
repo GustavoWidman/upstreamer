@@ -1,0 +1,42 @@
+name: daily
+
+# Every check on every system, for what pull requests leave out: arm64 and macOS, the released
+# programs with their profile-guided builds, and the checks that the rules of
+# .github/scripts/plan.py do not tie to what a pull request changed. A day on which main did not
+# change is skipped. triage.yml reports a run that fails.
+on:
+  schedule:
+    # 02:07 BRT.
+    - cron: "7 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  find:
+    name: Find an earlier run of this tree
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if run=$(.github/scripts/checked-tree HEAD whole); then
+            echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run checked this tree"
+            echo "run=$run" >> "$GITHUB_OUTPUT"
+          fi
+
+  check:
+    needs: find
+    if: needs.find.outputs.run == ''
+    uses: ./.github/workflows/check.yml
+    with:
+      whole: true

@@ -1,13 +1,29 @@
 name: check
 
+# What a pull request must pass. `plan` names the checks its changes can affect, by the rules of
+# .github/scripts/plan.py, and the others are skipped. The last job, `check`, is the one the
+# ruleset requires: it passes when no job failed.
+#
+# Nothing here runs again on main. A pull request merged by rebase leaves main at the tree that
+# was checked, and `check` records that tree for release.yml, which calls this workflow only for
+# a tree that no run passed. daily.yml calls it for everything a pull request can leave out, on
+# every system.
+#
+# Each job builds some of the flake's checks. What they build on (the toolchain, the vendored
+# crates, the compiled dependencies) comes from the GitHub Actions cache through
+# .github/actions/nix. A runner takes half a minute to get that far, and the account has a limit
+# on how many run at once, so checks that spend their time waiting share one, as `parallel:` steps.
 on:
-  push:
-    branches: [main]
   pull_request:
     types: [opened, synchronize, reopened]
   workflow_call:
+    inputs:
+      whole:
+        description: Run every check on every system, whatever changed
+        type: boolean
+        default: false
 
-# Supersede only PR runs; a push or release run must finish its checks.
+# Supersede only PR runs.
 concurrency:
   group: check-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -16,251 +32,280 @@ permissions:
   contents: read
 
 jobs:
-  commits:
-    runs-on: ubuntu-24.04
+  plan:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      checks: ${{ steps.plan.outputs.checks }}
+      fuzz: ${{ steps.plan.outputs.fuzz }}
+      tree: ${{ steps.plan.outputs.tree }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      # First, as it takes a second: a title to correct stops the run before it has cost anything.
       - name: Check the version and conventional commits
+        if: github.event_name == 'pull_request'
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_TITLE: ${{ github.event.pull_request.title }}
-        run: |
-          # A force push can drop the previous head from the advertised refs.
-          if [[ -n "$BASE_SHA" && ! "$BASE_SHA" =~ ^0+$ ]] && ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
-            git fetch --no-tags origin "$BASE_SHA" || BASE_SHA=
-          fi
-          python3 .github/scripts/version.py commits --base "$BASE_SHA" --head "$HEAD_SHA"
-
-  # A push to main whose tree a run already passed, as a pull request merged by rebase, repeats
-  # that run only to refresh main's entries in the Actions cache, which every pull request starts
-  # from. When main holds them all, the other jobs are skipped, and leave their machines to the
-  # release of the same push. A lookup that fails skips nothing.
-  repeated:
-    name: Find whether main needs this check
-    if: github.workflow == 'check' && github.event_name == 'push'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      actions: read
-    outputs:
-      skip: ${{ steps.find.outputs.skip }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: nixbuild/nix-quick-install-action@v36
-      - id: find
+        run: python3 .github/scripts/version.py commits --base "$BASE_SHA" --head "$HEAD_SHA"
+      # A pull request is checked as its merge into the base, the merge commit's first parent.
+      # A release is compared with the one before it, where stable is.
+      - name: Name the checks the changes can affect
+        id: plan
         env:
-          GH_TOKEN: ${{ github.token }}
+          WHAT: ${{ inputs.whole && 'whole' || github.event_name == 'pull_request' && 'changes HEAD^1' || 'changes origin/stable' }}
         run: |
-          if run=$(.github/scripts/checked-tree "$GITHUB_SHA") && .github/scripts/main-caches; then
-            echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run checked this tree"
-            printf 'skip=true\n' >> "$GITHUB_OUTPUT"
-          fi
+          # shellcheck disable=SC2086 # a command and its argument
+          .github/scripts/plan.py $WHAT | tee -a "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
-  # Each job builds a few of the flake's checks, with what does not change from one commit to the
-  # next (the toolchain, the vendored crates, the dependency builds) restored from the GitHub
-  # Actions cache by .github/actions/nix. Tests and lints build in the dev profile; the NixOS VM
-  # tests and module-config run upstreamer built without profile guidance; each system builds
-  # the package the release ships.
-  nix:
-    name: ${{ matrix.name }}
-    needs: repeated
-    if: ${{ !cancelled() && needs.repeated.outputs.skip != 'true' }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: lint
-            runner: ubuntu-24.04
-            system: x86_64-linux
-            builds: lint
-            checks: upstreamer-fmt upstreamer-clippy upstreamer-clippy-kubernetes upstreamer-tree module-eval module-config
-          - name: test x86_64-linux
-            runner: ubuntu-24.04
-            system: x86_64-linux
-            builds: test
-            checks: upstreamer-test
-          - name: test aarch64-linux
-            runner: ubuntu-24.04-arm
-            system: aarch64-linux
-            builds: test
-            checks: upstreamer-test
-          - name: test aarch64-darwin
-            runner: macos-15
-            system: aarch64-darwin
-            builds: test
-            checks: upstreamer-test
-          - name: test kubernetes
-            runner: ubuntu-24.04
-            system: x86_64-linux
-            builds: test-kubernetes
-            checks: upstreamer-test-kubernetes
-          - name: package x86_64-linux
-            runner: ubuntu-24.04
-            system: x86_64-linux
-            builds: package
-            checks: upstreamer
-          - name: package aarch64-linux
-            runner: ubuntu-24.04-arm
-            system: aarch64-linux
-            builds: package
-            checks: upstreamer
-          - name: package aarch64-darwin
-            runner: macos-15
-            system: aarch64-darwin
-            builds: package
-            checks: upstreamer
-          # The build for hosts on Epitaph's kernel: its tests run on the runner's Linux, where
-          # it serves with epoll, and vm epitaph boots the kernel it is for.
-          - name: epitaph x86_64
-            runner: ubuntu-24.04
-            system: x86_64-linux
-            checks: epitaph upstreamer-clippy-epitaph upstreamer-test-epitaph
-          - name: epitaph aarch64
-            runner: ubuntu-24.04-arm
-            system: aarch64-linux
-            checks: epitaph upstreamer-clippy-epitaph upstreamer-test-epitaph
-          - name: vm acme
-            runner: ubuntu-24.04
-            system: x86_64-linux
-            builds: vm
-            kvm: true
-            checks: vm-acme
-          - name: vm acme-inprocess
-            runner: ubuntu-24.04
-            system: x86_64-linux
-            builds: vm
-            kvm: true
-            checks: vm-acme-inprocess
-          - name: vm proxy
-            runner: ubuntu-24.04
-            system: x86_64-linux
-            builds: vm
-            kvm: true
-            checks: vm-proxy
-          - name: vm heimdall
-            runner: ubuntu-24.04
-            system: x86_64-linux
-            builds: vm
-            kvm: true
-            checks: vm-heimdall
-          - name: vm forward-auth
-            runner: ubuntu-24.04
-            system: x86_64-linux
-            builds: vm
-            kvm: true
-            checks: vm-forward-auth
-          - name: vm upgrade
-            runner: ubuntu-24.04
-            system: x86_64-linux
-            builds: vm
-            kvm: true
-            checks: vm-upgrade
-          - name: vm cache
-            runner: ubuntu-24.04
-            system: x86_64-linux
-            builds: vm
-            kvm: true
-            checks: vm-cache
-          - name: vm bench-net
-            runner: ubuntu-24.04
-            system: x86_64-linux
-            builds: vm-bench-net
-            kvm: true
-            checks: vm-bench-net
-          - name: vm bench-client
-            runner: ubuntu-24.04
-            system: x86_64-linux
-            builds: vm-bench-client
-            kvm: true
-            checks: vm-bench-client bench-harness
-          - name: vm epitaph
-            runner: ubuntu-24.04
-            system: x86_64-linux
-            kvm: true
-            checks: vm-epitaph
+  lint:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.checks), 'lint')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/nix
         with:
-          builds: ${{ matrix.builds }}
-          kvm: ${{ matrix.kvm || false }}
-      - name: Build ${{ matrix.checks }}
-        env:
-          SYSTEM: ${{ matrix.system }}
-          CHECKS: ${{ matrix.checks }}
-        run: |
-          installables=()
-          for check in $CHECKS; do
-            installables+=(".#checks.$SYSTEM.$check")
-          done
-          nix build --print-build-logs --keep-going --no-link "${installables[@]}"
+          builds: dev
+      - parallel:
+          - name: rustfmt
+            run: nix build -L --no-link .#checks.x86_64-linux.upstreamer-fmt
+          - name: clippy
+            run: nix build -L --no-link .#checks.x86_64-linux.upstreamer-clippy
+          - name: clippy, all features
+            run: nix build -L --no-link .#checks.x86_64-linux.upstreamer-clippy-kubernetes
+          - name: dependency tree
+            run: nix build -L --no-link .#checks.x86_64-linux.upstreamer-tree
+          - name: advisories
+            if: contains(fromJSON(needs.plan.outputs.checks), 'advisories')
+            run: nix shell --inputs-from . nixpkgs#cargo-deny --command cargo deny --all-features check advisories
       - uses: ./.github/actions/nix/save
         if: ${{ !cancelled() }}
         with:
-          builds: ${{ matrix.builds }}
-      # Records the tree that passed, so the release run of the same tree on main can reuse
-      # this check (see .github/scripts/checked-tree): the pushed commit's tree, or on a pull
-      # request the merge of the head into the base. The run must succeed as a whole, every
-      # job included, before a release reuses it.
-      - name: Record the checked tree
-        id: tree
-        if: matrix.name == 'lint' && github.workflow == 'check'
-        run: |
-          tree=$(git rev-parse 'HEAD^{tree}')
-          printf '%s\n' "$tree" > "$RUNNER_TEMP/nix-check-tree"
-          printf 'tree=%s\n' "$tree" >> "$GITHUB_OUTPUT"
-      - if: matrix.name == 'lint' && github.workflow == 'check'
-        uses: actions/upload-artifact@v7
-        with:
-          name: nix-check-${{ steps.tree.outputs.tree }}
-          path: ${{ runner.temp }}/nix-check-tree
-          retention-days: 30
+          builds: dev
 
-  # The programs a release carries, on machines without nix. The release workflow takes them from
-  # the run that checked its tree. When it calls this one, because no run did, it calls that one
-  # itself.
-  binaries:
-    needs: repeated
-    if: ${{ !cancelled() && github.workflow == 'check' && needs.repeated.outputs.skip != 'true' }}
-    uses: ./.github/workflows/binaries.yml
-
-  # Discovery against a real API server: kind on the runner's docker, the Role of
-  # docs/kubernetes-rbac.yaml and nothing more (tests/kubernetes/run.sh). The client's tests,
-  # and the proxy as a pod serving a discovered pool through a rollout and an API outage, each
-  # on its own cluster.
-  kind:
-    name: kind ${{ matrix.stage }}
-    needs: repeated
-    if: ${{ !cancelled() && needs.repeated.outputs.skip != 'true' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+  test:
+    name: test ${{ matrix.system }}
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.checks), 'test')
+    runs-on: ${{ fromJSON('{"x86_64-linux":"ubuntu-24.04","aarch64-linux":"ubuntu-24.04-arm","aarch64-darwin":"macos-15"}')[matrix.system] }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        stage: [client, proxy]
+        system: ${{ fromJSON(contains(fromJSON(needs.plan.outputs.checks), 'systems') && '["x86_64-linux","aarch64-linux","aarch64-darwin"]' || '["x86_64-linux"]') }}
+    env:
+      TEST: .#checks.${{ matrix.system }}.upstreamer-test
+      WHOLE: ${{ inputs.whole || false }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/nix
         with:
-          builds: kind
-      - name: Run the ${{ matrix.stage }} against a kind cluster
-        env:
-          STAGE: ${{ matrix.stage }}
+          builds: dev
+      - run: nix build -L --no-link "$TEST"
+      # A test that passes on its second try does not hold up a pull request. The daily run fails
+      # on it, so that it gets repaired.
+      - name: Report the tests that needed a second try
         run: |
-          # The image builds while the cluster starts; proxy.sh's own build of it waits for this one.
-          if [[ $STAGE == proxy ]]; then
-            nix build --no-link .#kubernetes-image &
-          fi
-          nix shell --inputs-from . nixpkgs#kind nixpkgs#kubectl --command \
-            nix develop --command tests/kubernetes/run.sh "$STAGE"
-          wait
+          nix log "$TEST" | grep -oE 'FLAKY .*' | sort -u | sed 's/^/::warning::/' | tee flaky || true
+          [[ $WHOLE == false || ! -s flaky ]]
       - uses: ./.github/actions/nix/save
-        if: ${{ matrix.stage == 'proxy' && !cancelled() }}
+        if: ${{ !cancelled() }}
         with:
-          builds: kind
+          builds: dev
+
+  # The NixOS VM tests, side by side: each boots machines that mostly wait for each other. They
+  # share one plain build of upstreamer, which the first to need it compiles.
+  vm:
+    needs: plan
+    if: >-
+      contains(fromJSON(needs.plan.outputs.checks), 'vm')
+      || contains(fromJSON(needs.plan.outputs.checks), 'module')
+      || contains(fromJSON(needs.plan.outputs.checks), 'bench')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      VM: ${{ contains(fromJSON(needs.plan.outputs.checks), 'vm') }}
+      MODULE: ${{ contains(fromJSON(needs.plan.outputs.checks), 'module') }}
+      BENCH: ${{ contains(fromJSON(needs.plan.outputs.checks), 'bench') }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/nix
+        with:
+          builds: plain
+          kvm: true
+      - parallel:
+          - name: upgrade
+            if: env.VM == 'true'
+            run: nix build -L --no-link .#checks.x86_64-linux.vm-upgrade
+          - name: upgrade, failures
+            if: env.VM == 'true'
+            run: nix build -L --no-link .#checks.x86_64-linux.vm-upgrade-failures
+          - name: acme in process
+            if: env.VM == 'true'
+            run: nix build -L --no-link .#checks.x86_64-linux.vm-acme-inprocess
+          - name: acme
+            if: env.VM == 'true'
+            run: nix build -L --no-link .#checks.x86_64-linux.vm-acme
+          - name: cache
+            if: env.VM == 'true'
+            run: nix build -L --no-link .#checks.x86_64-linux.vm-cache
+          - name: proxy
+            if: env.VM == 'true'
+            run: nix build -L --no-link .#checks.x86_64-linux.vm-proxy
+          - name: forward auth
+            if: env.VM == 'true'
+            run: nix build -L --no-link .#checks.x86_64-linux.vm-forward-auth
+          - name: heimdall
+            if: env.VM == 'true'
+            run: nix build -L --no-link .#checks.x86_64-linux.vm-heimdall
+          - name: module
+            if: env.MODULE == 'true'
+            run: nix build -L --no-link .#checks.x86_64-linux.module-eval .#checks.x86_64-linux.module-config
+          - name: benchmark network
+            if: env.BENCH == 'true'
+            run: nix build -L --no-link .#checks.x86_64-linux.bench-harness .#checks.x86_64-linux.vm-bench-net
+      - uses: ./.github/actions/nix/save
+        if: ${{ !cancelled() }}
+        with:
+          builds: plain
+
+  # The build for hosts on Epitaph's kernel, booted on it. Its lints and its tests, which run on
+  # Linux and find what the default build's find, wait for the daily run.
+  epitaph:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.checks), 'epitaph')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/nix
+        with:
+          builds: epitaph
+          kvm: true
+      - run: nix build -L --no-link .#checks.x86_64-linux.vm-epitaph
+      - if: inputs.whole
+        run: nix build -L --keep-going --no-link .#checks.x86_64-linux.upstreamer-{clippy,test}-epitaph
+      - uses: ./.github/actions/nix/save
+        if: ${{ !cancelled() }}
+        with:
+          builds: epitaph
+
+  # The fuzz targets that reach what changed, from their committed seeds. fuzz.yml runs all of
+  # them for longer every day.
+  fuzz:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.checks), 'fuzz')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/fuzz
+      - name: Fuzz each target for 20 seconds
+        working-directory: fuzz
+        env:
+          TARGETS: ${{ needs.plan.outputs.fuzz }}
+        run: |
+          # shellcheck disable=SC2086 # a list of names
+          nix develop ..#fuzz --command ../.github/scripts/fuzz 20 $TARGETS
+      - uses: ./.github/actions/nix/save
+        if: ${{ !cancelled() }}
+        with:
+          builds: fuzz
+      - name: Upload the crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-${{ github.run_id }}
+          path: fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 30
+
+  # The tests of the `kubernetes` feature, and discovery against real API servers: two kind
+  # clusters on the runner's docker, with the Role of docs/kubernetes-rbac.yaml and nothing more
+  # (tests/kubernetes/run.sh). One is for the client's tests. In the other the proxy is a pod,
+  # and serves a discovered pool through a rollout and an API outage.
+  kubernetes:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.checks), 'kubernetes')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/nix
+        with:
+          builds: dev
+      - parallel:
+          - name: tests
+            run: nix build -L --no-link .#checks.x86_64-linux.upstreamer-test-kubernetes
+          - name: kind, the client
+            env:
+              KIND_CLUSTER_NAME: client
+            run: nix shell --inputs-from . nixpkgs#kind nixpkgs#kubectl --command tests/kubernetes/run.sh client
+          - name: kind, the proxy
+            env:
+              KIND_CLUSTER_NAME: proxy
+            run: nix shell --inputs-from . nixpkgs#kind nixpkgs#kubectl --command tests/kubernetes/run.sh proxy
+      - uses: ./.github/actions/nix/save
+        if: ${{ !cancelled() }}
+        with:
+          builds: dev
+
+  # The benchmark's load generator, timed against real servers. It has the machine to itself and
+  # gets a second try, because a busy host moves the times it asserts.
+  bench-client:
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.checks), 'bench-client')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CHECK: .#checks.x86_64-linux.vm-bench-client
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/nix
+        with:
+          builds: plain
+          kvm: true
+      - run: nix build -L --no-link "$CHECK" || nix build -L --no-link "$CHECK"
+      - uses: ./.github/actions/nix/save
+        if: ${{ !cancelled() }}
+        with:
+          builds: plain
+
+  # The programs a release carries, on machines without nix.
+  programs:
+    needs: plan
+    if: >-
+      contains(fromJSON(needs.plan.outputs.checks), 'programs')
+      || contains(fromJSON(needs.plan.outputs.checks), 'guided')
+    uses: ./.github/workflows/binaries.yml
+    with:
+      guided: ${{ contains(fromJSON(needs.plan.outputs.checks), 'guided') }}
+
+  check:
+    needs: [plan, lint, test, vm, epitaph, fuzz, kubernetes, bench-client, programs]
+    if: always()
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    env:
+      TREE: nix-check-${{ inputs.whole && 'whole-' || '' }}${{ needs.plan.outputs.tree }}
+    steps:
+      - name: Require every check that ran
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$NEEDS"
+          jq -e '.plan.result == "success" and all(.[]; .result == "success" or .result == "skipped")' <<< "$NEEDS" > /dev/null
+      # .github/scripts/checked-tree finds this record by its name.
+      - name: Record the checked tree
+        run: echo "$TREE" > "$RUNNER_TEMP/tree"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.TREE }}
+          path: ${{ runner.temp }}/tree
+          retention-days: 30

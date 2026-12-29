@@ -7,6 +7,11 @@ publish = false
 [package.metadata]
 cargo-fuzz = true
 
+# Level 1 compiles in half the time of level 3, which a target would have to make up for by
+# running inputs faster.
+[profile.release]
+opt-level = 1
+
 [dependencies]
 libfuzzer-sys = "0.4.13"
 upstreamer = { path = "..", features = ["internals", "kubernetes"] }

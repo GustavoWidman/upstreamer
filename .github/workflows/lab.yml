@@ -5,48 +5,7 @@ on:
 permissions:
   contents: read
 jobs:
-  tests:
-    name: tests ${{ matrix.v }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        v: [deps2, deps2own1]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/nix
-      - run: nix build --print-build-logs --no-link .#legacyPackages.x86_64-linux.lab.${{ matrix.v }}
-      - uses: ./.github/actions/nix/save
-  fuzz:
-    name: fuzz ${{ matrix.name }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: o1c16, opt: 1 }
-          - { name: o2c16, opt: 2 }
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/nix
-        with:
-          builds: fuzz
-      - name: Build and run
-        working-directory: fuzz
-        env:
-          CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ matrix.opt }}
-          RUSTFLAGS: -Ccodegen-units=16
-        run: |
-          nix develop ..#fuzz --command bash -c '
-            time cargo fuzz build
-            echo "== the crate alone"; touch ../src/lib.rs; time cargo fuzz build
-            du -sh target
-            for t in request h2_conn h3_conn cache_policy files; do
-              cargo fuzz run $t seeds/$t -- -max_total_time=10 -timeout=20 -rss_limit_mb=4096 -max_len=65536 -print_final_stats=1 2>&1 | grep -E "executed_units|ERROR|INITED"
-            done'
-      - uses: ./.github/actions/nix/save
-        if: ${{ !cancelled() && matrix.opt == 1 }}
-        with:
-          builds: fuzz
+  whole:
+    uses: ./.github/workflows/check.yml
+    with:
+      whole: true

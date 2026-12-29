@@ -1,0 +1,61 @@
+name: caches
+
+# Builds the entries of the Actions cache that pull requests start from, when a push to main
+# changed what one is made of. A pull request can read main's entries and none of another pull
+# request's. The entries of the other systems, and those of the released builds, are saved by the
+# runs that use them: daily.yml and release.yml.
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - flake.lock
+      - rust-toolchain.toml
+      - bench/client/**
+      - bench/origin/**
+      - nix/bench-client.nix
+      - nix/package.nix
+      - nix/toolchain.nix
+      - .github/actions/nix/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  missing:
+    name: Find what main lacks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      missing: ${{ steps.missing.outputs.missing }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/nix
+      - id: missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/actions/nix/builds missing dev plain epitaph unguided fuzz
+
+  build:
+    name: Build ${{ matrix.builds }}
+    needs: missing
+    if: needs.missing.outputs.missing != '[]'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        builds: ${{ fromJSON(needs.missing.outputs.missing) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/nix
+        with:
+          builds: ${{ matrix.builds }}
+      - run: .github/actions/nix/builds build ${{ matrix.builds }}
+      - uses: ./.github/actions/nix/save
+        with:
+          builds: ${{ matrix.builds }}

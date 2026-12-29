@@ -20,6 +20,7 @@ runs:
           trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
           system-features = nixos-test benchmark big-parallel ${{ inputs.kvm == 'true' && 'kvm' || '' }}
           max-jobs = auto
+          eval-cache = false
     # Downloading and unpacking the inputs takes an evaluation some 20 s; this takes one.
     - id: inputs
       shell: bash

@@ -1,24 +1,29 @@
 #!/usr/bin/env python3
 """Names the checks a change can affect, from the paths it touches.
 
-    plan.py --base <commit> [--head <commit>]   what differs between the two
-    plan.py --paths <path>...                   the paths themselves
+    plan.py changes <base> [<head>]   what differs between two commits
+    plan.py paths <path>...           the paths themselves
+    plan.py whole                     every check that daily.yml runs, whatever changed
 
-Prints one `<check>=true|false` line per check of check.yml, as $GITHUB_OUTPUT takes them. The
-first rule that matches a path names the checks that read it. A path without a rule runs every
-check, so what is new is checked in full until a rule says otherwise. What a rule leaves out runs
-in daily.yml, whatever changed.
+Prints step outputs for check.yml: `checks`, a JSON list of names from CHECKS, and `fuzz`, the
+fuzz targets to run. The first rule that matches a path names the checks that read it. A path
+without a rule runs every check, so what is new is checked in full until a rule says otherwise.
+What the rules leave out waits for daily.yml.
 """
-import argparse
 from fnmatch import fnmatchcase
+import json
 import re
 import subprocess
+import sys
 
-# The crate as every pull request's tests see it.
+# What every change to the crate can break.
 CRATE = {"lint", "test"}
-# The crate as a program: in machines, on Epitaph, under the fuzzer, behind the NixOS module.
-PROGRAM = CRATE | {"vm", "epitaph", "fuzz", "module"}
-CHECKS = PROGRAM | {"kubernetes", "bench", "bench_client", "programs", "advisories"}
+# What also runs it as a program: in virtual machines, on Epitaph, and through the NixOS module.
+PROGRAM = CRATE | {"vm", "module", "epitaph", "fuzz"}
+CHECKS = PROGRAM | {"kubernetes", "bench", "bench-client", "programs", "guided", "advisories"}
+# advisories.yml and fuzz.yml run every day by themselves, and bench-client tests a program that
+# changes with bench/client alone.
+WHOLE = CHECKS - {"fuzz", "bench-client", "advisories"} | {"systems"}
 
 # `*` matches `/` too.
 RULES = [
@@ -32,11 +37,12 @@ RULES = [
     ("justfile", set()),
     ("scripts/*", set()),
     ("nix/shell.nix", set()),
-    # The benchmark, whose origin also trains the profile of the shipped builds.
-    ("bench/origin/*", {"bench", "programs"}),
-    ("bench/client/*", {"bench", "bench_client"}),
-    ("nix/bench-client.nix", {"bench", "bench_client"}),
-    ("nix/tests/bench-client.nix", {"bench_client"}),
+    ("nix/LICENSE-glibc.txt", set()),
+    # The benchmark. Its origin also trains the profile of the shipped builds.
+    ("bench/origin/*", {"bench", "guided"}),
+    ("bench/client/*", {"bench", "bench-client"}),
+    ("nix/bench-client.nix", {"bench", "bench-client"}),
+    ("nix/tests/bench-client.nix", {"bench-client"}),
     ("nix/tests/bench-net.nix", {"bench"}),
     ("bench/*", {"bench"}),
     ("nix/bench.nix", {"bench"}),
@@ -46,6 +52,10 @@ RULES = [
     ("tests/portable/*", {"programs"}),
     ("tests/fixtures/config/*", CRATE | {"module"}),
     ("tests/*", CRATE),
+    ("src/discover/*tests.rs", CRATE | {"kubernetes"}),
+    ("src/discover/kube/kind.rs", CRATE | {"kubernetes"}),
+    ("src/*tests.rs", CRATE),
+    ("src/*/tests/*", CRATE),
     ("benches/*", {"lint"}),
     ("examples/bench-backend.rs", {"lint"}),
     ("clippy.toml", {"lint"}),
@@ -55,25 +65,54 @@ RULES = [
     # The crate.
     ("src/discover/*", PROGRAM | {"kubernetes"}),
     ("src/*", PROGRAM),
-    ("examples/*", PROGRAM),
+    ("examples/*", CRATE | {"module"}),
     ("Cargo.toml", PROGRAM | {"kubernetes", "programs", "advisories"}),
     ("Cargo.lock", PROGRAM | {"kubernetes", "programs", "advisories"}),
-    # The module and the packages.
+    # The module and the profile of the shipped builds.
     ("nix/module.nix", {"vm", "module"}),
     ("nix/examples/*", {"module"}),
-    ("nix/pgo.nix", {"programs"}),
-    ("nix/LICENSE-glibc.txt", set()),
-    # Workflows that check.yml does not call.
+    ("nix/pgo.nix", {"guided"}),
+    # What runs the checks. Workflows that check.yml does not call check nothing here.
     (".github/workflows/binaries.yml", {"programs"}),
-    (".github/workflows/check.yml", CHECKS),
+    (".github/workflows/advisories.yml", {"advisories"}),
+    (".github/workflows/check.yml", CHECKS - {"guided"}),
     (".github/workflows/*", set()),
-    (".github/scripts/release-tag.sh", set()),
-    (".github/scripts/publish-cache", set()),
+    (".github/scripts/fuzz", {"fuzz"}),
+    (".github/scripts/plan.py", CHECKS - {"guided"}),
+    (".github/scripts/*", set()),
+]
+
+# The fuzz targets that reach a part of the crate, for the parts that few of them reach. Any other
+# part, and anything else that selects `fuzz`, runs them all.
+CONNECTIONS = {"h1_conn", "h2_conn"}
+FUZZ = [
+    ("src/acme/*", {"acme"}),
+    ("src/cache/*", {"cache_policy", "cache_index", "cache_handover"}),
+    ("src/discover/*", {"kube"}),
+    ("src/files/*", {"files"} | CONNECTIONS),
+    ("src/net/quic*", {"h3_conn"}),
+    ("src/proto/h1/*", {"request", "response", "chunked", "h1_conn", "route"}),
+    ("src/proto/h2/*", {"h2_frames", "h2_hpack", "h2_conn"}),
+    ("src/proto/h3*", {"h3_conn"}),
+    ("src/proto/qpack.rs", {"h3_conn"}),
+    ("src/runtime/handover*", {"tunnel", "cache_handover"}),
+    ("src/tls/*", {"tls", "tunnel"}),
+    ("src/trust*", {"trust", "route"} | CONNECTIONS),
 ]
 
 
-def checks_of(path):
-    return next((checks for pattern, checks in RULES if fnmatchcase(path, pattern)), CHECKS)
+def first(rules, path, otherwise):
+    return next((names for pattern, names in rules if fnmatchcase(path, pattern)), otherwise)
+
+
+def checks_of(paths):
+    return set().union(*(first(RULES, path, CHECKS) for path in paths))
+
+
+def targets_of(paths):
+    """The fuzz targets for a change to `paths`, or `all`."""
+    reached = [first(FUZZ, path, None) for path in paths if "fuzz" in first(RULES, path, CHECKS)]
+    return "all" if None in reached else " ".join(sorted(set().union(*reached)))
 
 
 def git(*arguments):
@@ -81,32 +120,32 @@ def git(*arguments):
 
 
 def without_version(text):
-    """A manifest or lockfile of the crate without the crate's own version, which every release
-    raises."""
+    """The crate's manifest or lockfile without its own version, which every release raises."""
     return re.sub(r'(?m)^(name = "upstreamer"\nversion = )"[^"]*"$', r"\1", text)
 
 
-def changed(base, head):
-    paths = git("diff", "--name-only", "--no-renames", base, head).splitlines()
+def changed(base, head="HEAD"):
     return [
         path
-        for path in paths
+        for path in git("diff", "--name-only", "--no-renames", base, head).splitlines()
         if path not in ("Cargo.toml", "Cargo.lock")
         or without_version(git("show", f"{base}:{path}")) != without_version(git("show", f"{head}:{path}"))
     ]
 
 
 def main():
-    parser = argparse.ArgumentParser()
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--base")
-    source.add_argument("--paths", nargs="*")
-    parser.add_argument("--head", default="HEAD")
-    args = parser.parse_args()
-    paths = changed(args.base, args.head) if args.base else args.paths
-    selected = set().union(*map(checks_of, paths))
-    for check in sorted(CHECKS):
-        print(f"{check}={'true' if check in selected else 'false'}")
+    match sys.argv[1:]:
+        case ["whole"]:
+            checks, fuzz = WHOLE, ""
+        case ["changes", base, *head] if len(head) < 2:
+            paths = changed(base, *head)
+            checks, fuzz = checks_of(paths), targets_of(paths)
+        case ["paths", *paths]:
+            checks, fuzz = checks_of(paths), targets_of(paths)
+        case _:
+            raise SystemExit(__doc__)
+    print(f"checks={json.dumps(sorted(checks))}")
+    print(f"fuzz={fuzz}")
 
 
 if __name__ == "__main__":

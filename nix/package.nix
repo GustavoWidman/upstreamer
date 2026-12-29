@@ -35,7 +35,6 @@
           fileset = lib.fileset.unions (
             cargoFiles
             ++ [
-              ../.config/nextest.toml
               ../clippy.toml
               ../tests
               (lib.fileset.fileFilter (file: file.hasExt "toml") ../examples)
@@ -270,7 +269,7 @@
           // {
             cargoArtifacts = devDeps;
             doInstallCargoArtifacts = false;
-            cargoNextestExtraArgs = "--profile ci";
+            cargoNextestExtraArgs = "--profile ci --config-file ${../.config/nextest.toml}";
             env.NEXTEST_SHOW_PROGRESS = "none";
           }
           // extra
@@ -426,35 +425,6 @@
 
       legacyPackages = {
         inherit plain;
-        lab = lib.mapAttrs (_: toml: let
-          patch = { postPatch = "cat >> Cargo.toml <<'EOF'\n${toml}\nEOF\n"; };
-          deps = depsWith (dev { } // patch // {
-            buildPhaseCargoCommand = "cargo test --profile dev --locked --no-run";
-            doCheck = false;
-          }) null;
-        in craneLib.mkCargoDerivation (args // dev { } // patch // {
-          pnameSuffix = "-lab";
-          cargoArtifacts = deps;
-          doInstallCargoArtifacts = false;
-          nativeBuildInputs = testTools ++ [ pkgs.cargo-nextest ];
-          UPSTREAMER_PYTHON = "${testPython}/bin/python3";
-          UPSTREAMER_REQUIRE_H2SPEC = "1";
-          UPSTREAMER_REQUIRE_PROMTOOL = "1";
-          UPSTREAMER_REQUIRE_PYTHON_H2 = "1";
-          buildPhaseCargoCommand = ''
-            date +"compile start %T"
-            cargo nextest run --no-run --cargo-profile dev --locked --profile ci
-            date +"compile end %T"
-            for threads in 8 12 8 12 8; do
-              echo "=== threads $threads"
-              time cargo nextest run --cargo-profile dev --locked --profile ci --test-threads $threads || true
-            done
-          '';
-          installPhaseCommand = "touch $out";
-        } // lib.optionalAttrs (h3spec != null) { UPSTREAMER_REQUIRE_H3SPEC = "1"; })) {
-          deps2 = "[profile.dev.package.\"*\"]\nopt-level = 2";
-          deps2own1 = "[profile.dev]\nopt-level = 1\n[profile.dev.package.\"*\"]\nopt-level = 2";
-        };
         # The HTTP/3 h2load and the origin the profile trains with, which `bench counts` drives
         # too, and bench/client, the open-loop load generator, on the same nixpkgs.
         load = {

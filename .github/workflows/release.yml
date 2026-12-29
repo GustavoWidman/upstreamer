@@ -3,12 +3,9 @@ name: release
 # A push to main that brings a version with no release yet is built for each target and pushed to
 # the cache, where upstreamer-<target> pins the newest build, then tagged and released at that
 # commit with the programs of binaries.yml, and the stable branch moved to it, so a flake that
-# follows stable only ever gets a build the cache holds. The check and the programs are the ones of
-# the pull request that brought the same tree; a tree no run passed is checked first. A push that
-# releases nothing, such as a pull request labeled no-release, builds nothing here.
-#
-# Every job that needs another waits for a machine of its own when many are busy, so what can
-# share a job does.
+# follows stable only ever gets a build the cache holds. The pull request that brought the same
+# tree has checked it; a tree that no run passed is checked first. A push that releases nothing,
+# such as a pull request labeled no-release, builds nothing here.
 on:
   push:
     branches: [main]
@@ -23,14 +20,13 @@ permissions:
 jobs:
   plan:
     name: Find a version to release
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-slim
     permissions:
       contents: read
       actions: read
     outputs:
       release: ${{ steps.version.outputs.release }}
       checked: ${{ steps.checked.outputs.run }}
-      programs: ${{ steps.checked.outputs.programs }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -57,35 +53,22 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.before }}
         run: python3 .github/scripts/version.py commits --base "$BASE_SHA" --head "$GITHUB_SHA"
-      # A tree a finished check run already passed, such as a pull request's merged by rebase or
-      # a branch's fast-forwarded into main, reuses that check, every system and test included,
-      # and the programs it built and ran. Any other push, or a failed lookup, runs the full
-      # check, and programs that are gone are built again.
+      # A merge by rebase leaves main at the tree the pull request was checked as, unless main had
+      # moved since. A failed lookup checks it again.
       - id: checked
-        name: Find a passing check of this tree and its programs
+        name: Find a passing check of this tree
         if: steps.version.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if run=$(.github/scripts/checked-tree "$GITHUB_SHA"); then
-            echo "Reusing $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run"
-            printf 'run=%s\n' "$run" >> "$GITHUB_OUTPUT"
-            programs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts?per_page=100" --jq '
-              [.artifacts[] | select(.expired | not) | .name | select(startswith("upstreamer-"))]
-              | unique | join(" ")') || programs=
-            if [[ $programs == "upstreamer-aarch64-darwin upstreamer-aarch64-linux upstreamer-x86_64-linux" ]]; then
-              echo "with its programs: $programs"
-              printf 'programs=%s\n' "$run" >> "$GITHUB_OUTPUT"
-            fi
+            echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run checked this tree"
+            echo "run=$run" >> "$GITHUB_OUTPUT"
           fi
 
   validate:
     needs: plan
     if: needs.plan.outputs.release == 'true' && needs.plan.outputs.checked == ''
-    # What the called workflow's jobs ask for, which its caller must hold.
-    permissions:
-      contents: read
-      actions: read
     uses: ./.github/workflows/check.yml
 
   cache:
@@ -117,6 +100,7 @@ jobs:
           - target: x86_64-epitaph
             runner: ubuntu-24.04
             package: epitaph
+            builds: epitaph
           - target: aarch64-epitaph
             runner: ubuntu-24.04-arm
             package: epitaph
@@ -166,19 +150,16 @@ jobs:
   binaries:
     needs: [plan, validate]
     if: >-
-      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.release == 'true' && needs.plan.outputs.programs == ''
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.release == 'true'
       && (needs.plan.outputs.checked != '' || needs.validate.result == 'success') }}
     uses: ./.github/workflows/binaries.yml
 
   release:
-    needs: [plan, cache, binaries]
-    if: >-
-      ${{ !cancelled() && needs.cache.result == 'success'
-      && (needs.plan.outputs.programs != '' || needs.binaries.result == 'success') }}
-    runs-on: ubuntu-24.04
+    needs: [cache, binaries]
+    if: ${{ !cancelled() && needs.cache.result == 'success' && needs.binaries.result == 'success' }}
+    runs-on: ubuntu-slim
     permissions:
       contents: write
-      actions: read
     steps:
       - uses: actions/checkout@v7
         with:
@@ -189,8 +170,6 @@ jobs:
           pattern: upstreamer-*
           path: ${{ runner.temp }}/binaries
           merge-multiple: true
-          run-id: ${{ needs.plan.outputs.programs || github.run_id }}
-          github-token: ${{ github.token }}
       - name: Tag and release a new version
         env:
           RELEASE_BINARIES: ${{ runner.temp }}/binaries
