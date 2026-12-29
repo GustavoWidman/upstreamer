@@ -3,7 +3,7 @@
 [profile.ci]
 fail-fast = false
 # Most tests wait for a timeout or a peer and use little of a core.
-test-threads = 8
+test-threads = 12
 # The tests time servers and clients on a shared machine. check.yml names each test that needed
 # its second try.
 retries = 1
@@ -11,3 +11,17 @@ failure-output = "immediate-final"
 status-level = "slow"
 final-status-level = "slow"
 slow-timeout = { period = "15s" }
+
+# The longest waits, 30 s each, are here. Started last, they would leave the cores idle at the end.
+[[profile.ci.overrides]]
+filter = "binary(e2e_upgrade) | binary(differential) | binary(e2e_acme)"
+priority = 100
+
+# These measure what they get of a core or of the disk within a tenth of a second or two, so each
+# has the machine to itself, once the others are done.
+[[profile.ci.overrides]]
+filter = """
+test(=cache::store::tests::on_disk::one_request_leads_and_the_others_follow)
+| test(=net::quic::tests::a_client_that_never_pauses_leaves_the_others_their_turns)"""
+threads-required = "num-test-threads"
+priority = -100

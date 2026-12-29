@@ -84,9 +84,9 @@ Keep `seeds/` minimized: the whole of it stays well under a few megabytes.
 
 ## CI
 
-A pull request that changes the crate runs the targets that reach what it changes for 20 seconds
-each, from `seeds/`, as many at once as the runner has cores (`.github/scripts/fuzz`). The table
-`FUZZ` in `.github/scripts/plan.py` names the targets for the parts of the crate that few of them
-reach; for any other part they all run. Once a day `.github/workflows/fuzz.yml` runs each target
+A pull request that changes the crate runs the targets that reach what it changes for a minute that
+they share, from `seeds/`, as many at once as the runner has cores (`.github/scripts/fuzz`). The
+table `FUZZ` in `.github/scripts/plan.py` names the targets for the parts of the crate that few of
+them reach; for any other part they all run. Once a day `.github/workflows/fuzz.yml` runs each target
 for 15 minutes from the corpora that earlier runs left as artifacts, minimizes them and keeps
 them. A crash fails the run and its input is uploaded as an artifact.

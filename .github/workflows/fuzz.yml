@@ -2,8 +2,8 @@ name: fuzz
 
 # Every fuzz target under AddressSanitizer for 15 minutes a day (fuzz/README.md), as many at once
 # as a runner has cores, from the corpora that earlier runs left as artifacts. A crashing input
-# fails the run and is uploaded. A pull request runs the targets that reach what it changes for
-# 20 seconds each (check.yml).
+# fails the run and is uploaded. A pull request runs the targets that reach what it changes for a
+# minute (check.yml).
 on:
   schedule:
     # 03:17 BRT.

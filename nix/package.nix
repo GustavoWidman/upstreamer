@@ -54,8 +54,9 @@
         overrideVendorGitCheckout =
           crates: checkout:
           if lib.any (crate: crate.name == "epitaph") crates then
-            assert lib.assertMsg (lib.all (crate: lib.hasSuffix "#${epitaph.rev}" crate.source) crates)
-              "Cargo.lock takes the epitaph crate from another commit than flake.lock (${epitaph.rev})";
+            assert lib.assertMsg (lib.all (
+              crate: lib.hasSuffix "#${epitaph.rev}" crate.source
+            ) crates) "Cargo.lock takes the epitaph crate from another commit than flake.lock (${epitaph.rev})";
             checkout.overrideAttrs { src = epitaph; }
           else
             checkout;
@@ -216,13 +217,15 @@
         preConfigure = epitaph.devShells.${system}.epitaph.shellHook;
       };
 
-      # The same programs built plainly: the release profile without profile guidance or
-      # link-time optimisation, one parallel compile where a guided build is an instrumented build,
-      # a training run and an optimised build linked as one unit. The NixOS VM tests and
-      # module-config run these, as they check what the program does, not how fast.
+      # The same programs built plainly: the release profile without profile guidance, link-time
+      # optimisation or line tables, one light parallel compile where a guided build is an
+      # instrumented build, a training run and an optimised build linked as one unit. The NixOS VM
+      # tests and module-config run these, as they check what the program does, not how fast.
       plainArgs = {
         CARGO_PROFILE_RELEASE_LTO = "off";
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16";
+        CARGO_PROFILE_RELEASE_OPT_LEVEL = "1";
+        CARGO_PROFILE_RELEASE_DEBUG = "0";
       };
       plain = {
         upstreamer = packageWith plainArgs null;
@@ -436,12 +439,6 @@
 
       legacyPackages = {
         inherit plain;
-        speeds = {
-          one = packageWith (plainArgs // { CARGO_PROFILE_RELEASE_OPT_LEVEL = "1"; }) null;
-          zero = packageWith (plainArgs // { CARGO_PROFILE_RELEASE_OPT_LEVEL = "0"; }) null;
-          mixed = packageWith (plainArgs // { cargoExtraArgs = "--locked --config profile.release.package.upstreamer.opt-level=1"; }) null;
-          small = packageWith (plainArgs // { CARGO_PROFILE_RELEASE_DEBUG = "0"; }) null;
-        };
         # The HTTP/3 h2load and the origin the profile trains with, which `bench counts` drives
         # too, and bench/client, the open-loop load generator, on the same nixpkgs.
         load = {

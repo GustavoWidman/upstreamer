@@ -51,59 +51,35 @@
         };
         tls = import ./tls.nix { inherit pkgs; };
       };
-      test = file: pkgs.testers.runNixOSTest (import file args);
-      clock = { boot.kernelParams = lib.mkAfter [ "clocksource=kvm-clock" ]; };
-      quiet = {
-        boot.consoleLogLevel = lib.mkForce 4;
-        services.journald.settings.Journal.MaxLevelConsole = lib.mkForce "info";
-      };
-      lean = {
-        nix.enable = false;
-        systemd.oomd.enable = false;
-        systemd.coredump.enable = false;
-        systemd.services.systemd-journal-catalog-update.enable = false;
-        systemd.services.systemd-update-done.enable = false;
-      };
-      mark = text: { environment.etc.mark.text = text; };
-      variants = {
-        clock = clock;
-        quiet = { imports = [ clock quiet ]; };
-        nopoll = { imports = [ clock quiet (mark "nopoll") ]; };
-        lean = { imports = [ clock quiet lean ]; };
-      };
+      # The test driver boots with clocksource=acpi_pm, where each reading of the clock leaves the
+      # VM for QEMU. On a runner that is a VM itself, that is a third of the time the tests take.
+      run =
+        test:
+        pkgs.testers.runNixOSTest {
+          imports = [ test ];
+          defaults.boot.kernelParams = lib.mkAfter [ "clocksource=kvm-clock" ];
+        };
+      test = file: run (import file args);
     in
     {
-      legacyPackages.vmlab = lib.mapAttrs (_: defaults: let
-        t = module: pkgs.testers.runNixOSTest { imports = [ module ]; inherit defaults; };
-        f = file: t (import file args);
-      in {
-        a = f ./acme.nix; b = f ./acme-inprocess.nix; c = f ./proxy.nix; d = f ./heimdall.nix;
-        e = f ./forward-auth.nix; f = f ./upgrade.nix; g = f ./cache.nix;
-        h = t (import ./upgrade.nix (args // { failures = true; }));
-      }) variants;
-      checks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-        vm-acme = test ./acme.nix;
-        vm-acme-inprocess = test ./acme-inprocess.nix;
-        vm-proxy = test ./proxy.nix;
-        vm-heimdall = test ./heimdall.nix;
-        vm-forward-auth = test ./forward-auth.nix;
-        vm-upgrade = test ./upgrade.nix;
-        vm-upgrade-failures = pkgs.testers.runNixOSTest (
-          import ./upgrade.nix (args // { failures = true; })
-        );
-        vm-cache = test ./cache.nix;
-        vm-bench-net = pkgs.testers.runNixOSTest (
-          import ./bench-net.nix (args // { bench = self'.packages.bench-net; })
-        );
-        vm-bench-client = pkgs.testers.runNixOSTest (
-          import ./bench-client.nix (args // { bench = self'.packages.bench-net; })
-        );
-      }
-      // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
-        vm-epitaph = import ./epitaph.nix {
-          inherit pkgs lib epitaph;
-          package = self'.legacyPackages.plain.epitaph;
+      checks =
+        lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          vm-acme = test ./acme.nix;
+          vm-acme-inprocess = test ./acme-inprocess.nix;
+          vm-proxy = test ./proxy.nix;
+          vm-heimdall = test ./heimdall.nix;
+          vm-forward-auth = test ./forward-auth.nix;
+          vm-upgrade = test ./upgrade.nix;
+          vm-upgrade-failures = run (import ./upgrade.nix (args // { failures = true; }));
+          vm-cache = test ./cache.nix;
+          vm-bench-net = run (import ./bench-net.nix (args // { bench = self'.packages.bench-net; }));
+          vm-bench-client = run (import ./bench-client.nix (args // { bench = self'.packages.bench-net; }));
+        }
+        // lib.optionalAttrs (pkgs.stdenv.hostPlatform.system == "x86_64-linux") {
+          vm-epitaph = import ./epitaph.nix {
+            inherit pkgs lib epitaph;
+            package = self'.legacyPackages.plain.epitaph;
+          };
         };
-      };
     };
 }

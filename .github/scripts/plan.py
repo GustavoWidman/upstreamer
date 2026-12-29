@@ -18,9 +18,8 @@ import sys
 
 # The jobs of check.yml and the checks each runs when they are named here.
 JOBS = {
-    "lint": {"lint", "advisories"},
-    # `systems`: on arm64 and macOS too.
-    "test": {"test", "systems"},
+    # `systems`: the tests on arm64 and macOS too.
+    "test": {"lint", "advisories", "test", "systems"},
     "vm": {"vm", "module", "bench"},
     "epitaph": {"epitaph"},
     "fuzz": {"fuzz"},

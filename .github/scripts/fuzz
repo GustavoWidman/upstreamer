@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Runs fuzz targets for the given number of seconds each, from their committed seeds and what
-# corpus/ holds, as many at once as the machine has cores. Fails when one of them finds a crash or
-# an input that runs out of time or memory. Run from fuzz/ in its dev shell:
+# Runs fuzz targets from their committed seeds and what corpus/ holds, as many at once as the
+# machine has cores, each for its part of the given number of seconds: up to a target per core,
+# all of it. Fails when one of them finds a crash or an input that runs out of time or memory. Run
+# from fuzz/ in its dev shell:
 #
 #   nix develop ..#fuzz --command ../.github/scripts/fuzz [--minimize] <seconds> all|<target>...
 #
@@ -25,6 +26,11 @@ else
   for target in "${targets[@]}"; do
     cargo fuzz build "$target"
   done
+fi
+
+cores=$(nproc)
+if (( ${#targets[@]} > cores )); then
+  seconds=$(( seconds * cores / ${#targets[@]} ))
 fi
 
 dict() {
@@ -52,7 +58,7 @@ fuzz() {
 mkdir -p logs
 for target in "${targets[@]}"; do
   # One target per core.
-  while (( $(jobs -rp | wc -l) >= $(nproc) )); do
+  while (( $(jobs -rp | wc -l) >= cores )); do
     wait -n || true
   done
   fuzz "$target" &

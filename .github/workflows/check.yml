@@ -67,33 +67,8 @@ jobs:
           .github/scripts/plan.py $WHAT | tee -a "$GITHUB_OUTPUT"
           echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
-  lint:
-    needs: plan
-    if: contains(fromJSON(needs.plan.outputs.jobs), 'lint')
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/nix
-        with:
-          builds: dev
-      - parallel:
-          - name: rustfmt
-            run: nix build -L --no-link .#checks.x86_64-linux.upstreamer-fmt
-          - name: clippy
-            run: nix build -L --no-link .#checks.x86_64-linux.upstreamer-clippy
-          - name: clippy, all features
-            run: nix build -L --no-link .#checks.x86_64-linux.upstreamer-clippy-kubernetes
-          - name: dependency tree
-            run: nix build -L --no-link .#checks.x86_64-linux.upstreamer-tree
-          - name: advisories
-            if: contains(fromJSON(needs.plan.outputs.checks), 'advisories')
-            run: nix shell --inputs-from . nixpkgs#cargo-deny --command cargo deny --all-features check advisories
-      - uses: ./.github/actions/nix/save
-        if: ${{ !cancelled() }}
-        with:
-          builds: dev
-
+  # The lints read the dependencies that the tests link and take a quarter of a minute, so they
+  # share a machine.
   test:
     name: test ${{ matrix.system }}
     needs: plan
@@ -105,17 +80,38 @@ jobs:
       matrix:
         system: ${{ fromJSON(contains(fromJSON(needs.plan.outputs.checks), 'systems') && '["x86_64-linux","aarch64-linux","aarch64-darwin"]' || '["x86_64-linux"]') }}
     env:
-      TEST: .#checks.${{ matrix.system }}.upstreamer-test
+      TEST: ${{ contains(fromJSON(needs.plan.outputs.checks), 'test') && format('.#checks.{0}.upstreamer-test', matrix.system) || '' }}
+      LINT: ${{ matrix.system == 'x86_64-linux' && contains(fromJSON(needs.plan.outputs.checks), 'lint') }}
+      ADVISORIES: ${{ matrix.system == 'x86_64-linux' && contains(fromJSON(needs.plan.outputs.checks), 'advisories') }}
       WHOLE: ${{ inputs.whole || false }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/nix
         with:
           builds: dev
-      - run: nix build -L --no-link "$TEST"
+      - parallel:
+          - name: tests
+            if: env.TEST != ''
+            run: nix build -L --no-link "$TEST"
+          - name: rustfmt
+            if: env.LINT == 'true'
+            run: nix build -L --no-link .#checks.x86_64-linux.upstreamer-fmt
+          - name: clippy
+            if: env.LINT == 'true'
+            run: nix build -L --no-link .#checks.x86_64-linux.upstreamer-clippy
+          - name: clippy, all features
+            if: env.LINT == 'true'
+            run: nix build -L --no-link .#checks.x86_64-linux.upstreamer-clippy-kubernetes
+          - name: dependency tree
+            if: env.LINT == 'true'
+            run: nix build -L --no-link .#checks.x86_64-linux.upstreamer-tree
+          - name: advisories
+            if: env.ADVISORIES == 'true'
+            run: nix shell --inputs-from . nixpkgs#cargo-deny --command cargo deny --all-features check advisories
       # A test that passes on its second try does not hold up a pull request. The daily run fails
       # on it, so that it gets repaired.
       - name: Report the tests that needed a second try
+        if: env.TEST != ''
         run: |
           nix log "$TEST" | grep -oE 'FLAKY .*' | sort -u | sed 's/^/::warning::/' | tee flaky || true
           [[ $WHOLE == false || ! -s flaky ]]
@@ -203,8 +199,8 @@ jobs:
         with:
           builds: epitaph
 
-  # The fuzz targets that reach what changed, from their committed seeds. fuzz.yml runs all of
-  # them for longer every day.
+  # The fuzz targets that reach what changed, from their committed seeds, in a minute that they
+  # share. fuzz.yml runs all of them for longer every day.
   fuzz:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'fuzz')
@@ -213,13 +209,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/fuzz
-      - name: Fuzz each target for 20 seconds
+      - name: Fuzz for a minute
         working-directory: fuzz
         env:
           TARGETS: ${{ needs.plan.outputs.fuzz }}
         run: |
           # shellcheck disable=SC2086 # a list of names
-          nix develop ..#fuzz --command ../.github/scripts/fuzz 20 $TARGETS
+          nix develop ..#fuzz --command ../.github/scripts/fuzz 60 $TARGETS
       - uses: ./.github/actions/nix/save
         if: ${{ !cancelled() }}
         with:
@@ -293,7 +289,7 @@ jobs:
       guided: ${{ contains(fromJSON(needs.plan.outputs.checks), 'guided') }}
 
   check:
-    needs: [plan, lint, test, vm, epitaph, fuzz, kubernetes, bench-client, programs]
+    needs: [plan, test, vm, epitaph, fuzz, kubernetes, bench-client, programs]
     if: always()
     runs-on: ubuntu-slim
     timeout-minutes: 5
