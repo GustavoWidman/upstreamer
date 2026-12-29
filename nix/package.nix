@@ -35,6 +35,7 @@
           fileset = lib.fileset.unions (
             cargoFiles
             ++ [
+              ../.config/nextest.toml
               ../clippy.toml
               ../tests
               (lib.fileset.fileFilter (file: file.hasExt "toml") ../examples)
@@ -409,6 +410,33 @@
       # dependencies again only when they change.
       legacyPackages = {
         inherit plain;
+        # EXPERIMENT
+        lab = lib.genAttrs [ "4" "8" "12" "16" ] (threads: craneLib.mkCargoDerivation (
+          args
+          // dev { }
+          // {
+            pnameSuffix = "-lab";
+            cargoArtifacts = devDeps;
+            doInstallCargoArtifacts = false;
+            nativeBuildInputs = testTools ++ [ pkgs.cargo-nextest pkgs.time ];
+            UPSTREAMER_PYTHON = "${testPython}/bin/python3";
+            UPSTREAMER_REQUIRE_H2SPEC = "1";
+            UPSTREAMER_REQUIRE_PROMTOOL = "1";
+            UPSTREAMER_REQUIRE_PYTHON_H2 = "1";
+            NEXTEST_SHOW_PROGRESS = "none";
+            buildPhaseCargoCommand = ''
+              date +"compile start %T"
+              cargo nextest run --no-run --cargo-profile dev --locked --profile ci
+              date +"compile end %T"
+              for round in 1 2 3; do
+                echo "=== threads ${threads} round $round"
+                time cargo nextest run --cargo-profile dev --locked --profile ci --test-threads ${threads} || true
+              done
+            '';
+            installPhaseCommand = "touch $out";
+          }
+          // lib.optionalAttrs (h3spec != null) { UPSTREAMER_REQUIRE_H3SPEC = "1"; }
+        ));
         # The HTTP/3 h2load and the origin the profile trains with, which `bench counts` drives
         # too: the package job's cache entry already holds them. bench/client, the open-loop
         # load generator, on the same nixpkgs.

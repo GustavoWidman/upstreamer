@@ -1,0 +1,93 @@
+name: lab
+on:
+  push:
+    branches: [ci/faster]
+permissions:
+  contents: read
+jobs:
+  tests:
+    name: tests ${{ matrix.runner }} ${{ matrix.threads }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        threads: [4, 8, 16]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/nix
+        with:
+          builds: test
+      - run: nix build --print-build-logs --no-link .#legacyPackages.$(uname -m)-linux.lab.${{ matrix.threads }}
+  vms:
+    name: vms at ${{ matrix.jobs }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        jobs: [3, 5]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/nix
+        with:
+          builds: vm
+          kvm: true
+      - name: Prepare
+        run: |
+          time nix build --no-link --print-build-logs .#legacyPackages.x86_64-linux.plain.upstreamer
+          free -m; nproc
+      - name: Run
+        run: |
+          i=()
+          for c in acme acme-inprocess proxy heimdall forward-auth upgrade cache; do i+=(".#checks.x86_64-linux.vm-$c"); done
+          time nix build --print-build-logs --keep-going --no-link --max-jobs ${{ matrix.jobs }} "${i[@]}"
+  setup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: nixbuild/nix-quick-install-action@v36
+      - name: Evaluate cold, warm, and from a restored fetcher cache
+        run: |
+          e() { .github/actions/nix/builds key common && .github/actions/nix/builds key test; }
+          echo "== cold"; time e
+          echo "== again"; time e
+          du -sh ~/.cache/nix ~/.cache/nix/*
+          time tar -C ~ --use-compress-program 'zstd -T0' -cf /tmp/f.tzst .cache/nix; ls -la /tmp/f.tzst
+          rm -rf ~/.cache/nix ~/.cache/nix/eval-cache*
+          time tar -C ~ --use-compress-program 'zstd -d -T0' -xf /tmp/f.tzst
+          echo "== restored"; time e
+          echo "== every check's derivation"
+          time nix eval --json .#checks.x86_64-linux --apply 'builtins.mapAttrs (_: d: d.drvPath)' | jq length
+  fuzz:
+    name: fuzz ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: release, args: "" }
+          - { name: o1, args: "", opt: 1 }
+          - { name: dev, args: "--dev" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/nix
+        with:
+          builds: fuzz
+      - name: Build and run
+        working-directory: fuzz
+        env:
+          ARGS: ${{ matrix.args }}
+          OPT: ${{ matrix.opt }}
+        run: |
+          if [[ -n $OPT ]]; then export CARGO_PROFILE_RELEASE_OPT_LEVEL=$OPT; fi
+          nix develop ..#fuzz --command bash -c '
+            time cargo fuzz build $ARGS
+            echo "== the crate alone"; touch ../src/lib.rs; time cargo fuzz build $ARGS
+            du -sh target
+            for t in request h2_conn h3_conn cache_policy files; do
+              cargo fuzz run $ARGS $t seeds/$t -- -max_total_time=10 -timeout=20 -rss_limit_mb=4096 -max_len=65536 -print_final_stats=1 2>&1 | grep -E "executed_units|ERROR|INITED"
+            done'
