@@ -128,6 +128,14 @@ required-features = ["internals"]
 [profile.dev.package."*"]
 opt-level = 2
 
+# But not QUIC: an optimised client overruns the socket of the unoptimised server, and the tests of
+# how the server shares its time would measure lost packets.
+[profile.dev.package.quinn]
+opt-level = 0
+
+[profile.dev.package.quinn-proto]
+opt-level = 0
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

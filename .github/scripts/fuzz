@@ -29,9 +29,7 @@ else
 fi
 
 cores=$(nproc)
-if (( ${#targets[@]} > cores )); then
-  seconds=$(( seconds * cores / ${#targets[@]} ))
-fi
+seconds=$(( seconds / ((${#targets[@]} + cores - 1) / cores) ))
 
 dict() {
   case $1 in

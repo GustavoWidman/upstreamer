@@ -54,9 +54,8 @@
         overrideVendorGitCheckout =
           crates: checkout:
           if lib.any (crate: crate.name == "epitaph") crates then
-            assert lib.assertMsg (lib.all (
-              crate: lib.hasSuffix "#${epitaph.rev}" crate.source
-            ) crates) "Cargo.lock takes the epitaph crate from another commit than flake.lock (${epitaph.rev})";
+            assert lib.assertMsg (lib.all (crate: lib.hasSuffix "#${epitaph.rev}" crate.source) crates)
+              "Cargo.lock takes the epitaph crate from another commit than flake.lock (${epitaph.rev})";
             checkout.overrideAttrs { src = epitaph; }
           else
             checkout;
@@ -260,12 +259,13 @@
           doCheck = false;
         }
       ) null;
-      # Clippy reads no compiled code, only what cargo check leaves: a pull request takes that
-      # much of the Epitaph build's, and only the daily run compiles its tests.
+      # Clippy reads no compiled code: a pull request takes that much of the Epitaph build's, and
+      # only the daily run compiles its tests. It is cargo clippy that leaves it, because Epitaph's
+      # toolchain gives clippy and the compiler different versions, which cargo does not mix.
       checkedDepsEpitaph = depsWith (
         dev epitaphArgs
         // {
-          buildPhaseCargoCommand = "cargo check --profile dev --locked --all-targets";
+          buildPhaseCargoCommand = "cargo clippy --profile dev --locked --all-targets";
           doCheck = false;
           # For `ci.epitaph`: names Epitaph's compiler, its standard library and clang.
           postInstall = "cp ${pkgs.writeText "epitaph-toolchain" epitaphArgs.preConfigure} $out/toolchain";

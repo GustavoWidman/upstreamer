@@ -16,11 +16,21 @@ import re
 import subprocess
 import sys
 
+# The NixOS VM tests, by the names of the flake's checks. vm-upgrade is two of them.
+VMS = {
+    "vm-upgrade",
+    "vm-acme",
+    "vm-acme-inprocess",
+    "vm-cache",
+    "vm-proxy",
+    "vm-forward-auth",
+    "vm-heimdall",
+}
 # The jobs of check.yml and the checks each runs when they are named here.
 JOBS = {
     # `systems`: the tests on arm64 and macOS too.
     "test": {"lint", "advisories", "test", "systems"},
-    "vm": {"vm", "module", "bench"},
+    "vm": VMS | {"module", "bench"},
     "epitaph": {"epitaph"},
     "fuzz": {"fuzz"},
     "kubernetes": {"kubernetes"},
@@ -32,8 +42,9 @@ JOBS = {
 CHECKS = set().union(*JOBS.values()) - {"systems"}
 # What every change to the crate can break.
 CRATE = {"lint", "test"}
-# What also runs it as a program: in virtual machines, on Epitaph, and through the NixOS module.
-PROGRAM = CRATE | {"vm", "module", "epitaph", "fuzz"}
+# What also runs it as a program: on NixOS, where a switch replaces it and a renewed certificate
+# reloads it, on Epitaph, and under the fuzzer. The other VM tests go with the parts they test.
+PROGRAM = CRATE | {"vm-upgrade", "vm-acme", "module", "epitaph", "fuzz"}
 # advisories.yml and fuzz.yml run every day by themselves, and bench-client tests a program that
 # changes with bench/client alone.
 WHOLE = CHECKS - {"fuzz", "bench-client", "advisories"} | {"systems"}
@@ -74,15 +85,27 @@ RULES = [
     ("clippy.toml", {"lint"}),
     (".config/nextest.toml", {"test"}),
     ("nix/tests/epitaph.nix", {"epitaph"}),
-    ("nix/tests/*", {"vm"}),
+    ("nix/tests/upgrade*", {"vm-upgrade"}),
+    ("nix/tests/acme.nix", {"vm-acme"}),
+    ("nix/tests/acme-inprocess.nix", {"vm-acme-inprocess"}),
+    ("nix/tests/cache*", {"vm-cache"}),
+    ("nix/tests/proxy.nix", {"vm-proxy"}),
+    ("nix/tests/forward-auth.nix", {"vm-forward-auth"}),
+    ("nix/tests/heimdall.nix", {"vm-heimdall"}),
+    ("nix/tests/*", VMS),
     # The crate.
+    ("src/acme/*", PROGRAM | {"vm-acme-inprocess"}),
+    ("src/auth/*", PROGRAM | {"vm-forward-auth"}),
+    ("src/cache/*", PROGRAM | {"vm-cache"}),
+    ("src/runtime/*", PROGRAM | {"vm-cache"}),
+    ("src/files/*", PROGRAM | {"vm-heimdall"}),
     ("src/discover/*", PROGRAM | {"kubernetes"}),
     ("src/*", PROGRAM),
     ("examples/*", CRATE | {"module"}),
-    ("Cargo.toml", PROGRAM | {"kubernetes", "programs", "advisories"}),
-    ("Cargo.lock", PROGRAM | {"kubernetes", "programs", "advisories"}),
+    ("Cargo.toml", PROGRAM | VMS | {"kubernetes", "programs", "advisories"}),
+    ("Cargo.lock", PROGRAM | VMS | {"kubernetes", "programs", "advisories"}),
     # The module and the profile of the shipped builds.
-    ("nix/module.nix", {"vm", "module"}),
+    ("nix/module.nix", VMS | {"module"}),
     ("nix/examples/*", {"module"}),
     ("nix/pgo.nix", {"guided"}),
     # What runs the checks. Workflows that check.yml does not call check nothing here.

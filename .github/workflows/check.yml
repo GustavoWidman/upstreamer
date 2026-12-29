@@ -49,6 +49,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          filter: blob:none
       # First, as it takes a second: a commit to reword stops the run before it has cost anything.
       - name: Check the version and conventional commits
         if: github.event_name == 'pull_request'
@@ -121,16 +122,14 @@ jobs:
           builds: dev
 
   # The NixOS VM tests, side by side: each boots machines that mostly wait for each other. They
-  # share one plain build of upstreamer, which the first to need it compiles.
+  # share one plain build of upstreamer, whose compile starts while they are evaluated.
   vm:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'vm')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      VM: ${{ contains(fromJSON(needs.plan.outputs.checks), 'vm') }}
-      MODULE: ${{ contains(fromJSON(needs.plan.outputs.checks), 'module') }}
-      BENCH: ${{ contains(fromJSON(needs.plan.outputs.checks), 'bench') }}
+      CHECKS: ${{ needs.plan.outputs.checks }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/nix
@@ -138,35 +137,37 @@ jobs:
           builds: plain
           kvm: true
       - parallel:
+          - name: upstreamer
+            run: nix build -L --no-link .#legacyPackages.x86_64-linux.plain.upstreamer
           - name: upgrade
-            if: env.VM == 'true'
+            if: contains(env.CHECKS, '"vm-upgrade"')
             run: nix build -L --no-link .#checks.x86_64-linux.vm-upgrade
           - name: upgrade, failures
-            if: env.VM == 'true'
+            if: contains(env.CHECKS, '"vm-upgrade"')
             run: nix build -L --no-link .#checks.x86_64-linux.vm-upgrade-failures
-          - name: acme in process
-            if: env.VM == 'true'
-            run: nix build -L --no-link .#checks.x86_64-linux.vm-acme-inprocess
           - name: acme
-            if: env.VM == 'true'
+            if: contains(env.CHECKS, '"vm-acme"')
             run: nix build -L --no-link .#checks.x86_64-linux.vm-acme
+          - name: acme in process
+            if: contains(env.CHECKS, '"vm-acme-inprocess"')
+            run: nix build -L --no-link .#checks.x86_64-linux.vm-acme-inprocess
           - name: cache
-            if: env.VM == 'true'
+            if: contains(env.CHECKS, '"vm-cache"')
             run: nix build -L --no-link .#checks.x86_64-linux.vm-cache
           - name: proxy
-            if: env.VM == 'true'
+            if: contains(env.CHECKS, '"vm-proxy"')
             run: nix build -L --no-link .#checks.x86_64-linux.vm-proxy
           - name: forward auth
-            if: env.VM == 'true'
+            if: contains(env.CHECKS, '"vm-forward-auth"')
             run: nix build -L --no-link .#checks.x86_64-linux.vm-forward-auth
           - name: heimdall
-            if: env.VM == 'true'
+            if: contains(env.CHECKS, '"vm-heimdall"')
             run: nix build -L --no-link .#checks.x86_64-linux.vm-heimdall
           - name: module
-            if: env.MODULE == 'true'
+            if: contains(env.CHECKS, '"module"')
             run: nix build -L --no-link .#checks.x86_64-linux.module-eval .#checks.x86_64-linux.module-config
           - name: benchmark network
-            if: env.BENCH == 'true'
+            if: contains(env.CHECKS, '"bench"')
             run: nix build -L --no-link .#checks.x86_64-linux.bench-harness .#checks.x86_64-linux.vm-bench-net
       - uses: ./.github/actions/nix/save
         if: ${{ !cancelled() }}
