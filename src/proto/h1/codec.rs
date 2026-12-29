@@ -32,7 +32,7 @@ pub(crate) struct Limits {
 }
 
 /// Field slots on the parser's stack. `max_header_fields` above this behaves as this.
-const FIELD_SLOTS: usize = 256;
+const FIELD_SLOTS: usize = 1 << 8;
 const MAX_CHUNK_EXT: u32 = 4 * 1024;
 const MAX_TRAILER: u32 = 32 * 1024;
 
