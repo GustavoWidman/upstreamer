@@ -1,5 +1,5 @@
 # Certificates issued in process (`tls.acme`) by a test ACME server. `acme` runs pebble, whose
-# certificates live 90 seconds and whose front end rejects a tenth of the nonces; `server` runs
+# certificates live 45 seconds and whose front end rejects a tenth of the nonces; `server` runs
 # upstreamer with two hosts, one validated over HTTP-01 and one over TLS-ALPN-01.
 #
 # The server boots before the ACME server, so the first orders fail and are retried a minute
@@ -32,7 +32,7 @@ let
         strict = true;
         profiles.default = {
           description = "short-lived, to see a renewal";
-          validityPeriod = 90;
+          validityPeriod = 45;
         };
       };
     }
@@ -166,7 +166,7 @@ in
             mode = server.succeed(f"stat -L -c %a /var/lib/upstreamer/{directory}").strip()
             assert mode == "700", f"{directory}: {mode}"
 
-    with subtest("a certificate is renewed two thirds into its 90 s life, in the same process"):
+    with subtest("a certificate is renewed two thirds into its 45 s life, in the same process"):
         for name in names:
             renewed = wait_served(name, lambda f: f != issued[name] and from_pebble(name), "a renewed certificate", limit=120)
             issued[name] = renewed
