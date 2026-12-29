@@ -6,7 +6,7 @@ mod support;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
-use std::sync::{Arc, Barrier, Condvar, Mutex};
+use std::sync::{Arc, Barrier, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use support::clients::{H2, H3, h1_tls_get, reserve_udp};
 use support::{
@@ -1153,6 +1153,13 @@ impl Halting {
     /// More than sockets hold, so a client that left is noticed before the end.
     const LEN: usize = 6_000_000;
 
+    /// Made once: a development build takes a tenth of a second and more, and some tests time
+    /// what they get.
+    fn body() -> &'static [u8] {
+        static BODY: LazyLock<Vec<u8>> = LazyLock::new(|| payload(Halting::LEN));
+        &BODY
+    }
+
     fn new(lines: &'static str, whole: bool) -> Halting {
         let (asked, gate) = (Arc::new(AtomicUsize::new(0)), Gate::default());
         let origin = Origin::start({
@@ -1160,7 +1167,7 @@ impl Halting {
             move |stream, _| {
                 let mut conn = Client::over(stream);
                 while conn.request().is_some() {
-                    let answer = ok(lines, payload(Halting::LEN));
+                    let answer = ok(lines, Halting::body());
                     let half = answer.len() - Halting::LEN / 2;
                     let sent = match asked.fetch_add(1, SeqCst) {
                         0 => {
@@ -1222,7 +1229,7 @@ fn a_waiting_request_takes_over_from_a_client_that_left() {
         drop(leader);
         origin.gate.open();
         for response in waiting.join().unwrap() {
-            assert!(response.body == payload(Halting::LEN));
+            assert!(response.body == Halting::body());
         }
         assert!(left.elapsed() < Duration::from_secs(3));
     });
@@ -1275,7 +1282,7 @@ async fn a_stream_that_is_reset_leaves_its_place_to_the_next() {
                 .await
                 .unwrap(),
         };
-        assert!(body.body == payload(Halting::LEN));
+        assert!(body.body == Halting::body());
         assert!(left.elapsed() < Duration::from_secs(4), "HTTP/3: {http3}");
         assert_eq!(origin.asked(), 2);
     }
@@ -1371,7 +1378,7 @@ fn a_waiting_request_asks_again_when_the_origin_cut_the_body_short() {
         let got = leader.rest().len();
         assert!(got < Halting::LEN, "the client sees the cut");
         for response in waiting.join().unwrap() {
-            assert!(response.body == payload(Halting::LEN));
+            assert!(response.body == Halting::body());
         }
     });
     assert_eq!(origin.asked(), 2);
@@ -1387,10 +1394,10 @@ fn a_response_known_to_be_too_large_is_not_waited_for() {
     let proxy = Proxy::start(site(routes));
     let mut leader = halfway(&proxy);
     let sent = Instant::now();
-    assert!(get(&proxy, "/", "").body == payload(Halting::LEN));
+    assert!(get(&proxy, "/", "").body == Halting::body());
     assert!(sent.elapsed() < Duration::from_secs(4));
     origin.gate.open();
-    assert!(leader.bytes(Halting::LEN) == payload(Halting::LEN));
+    assert!(leader.bytes(Halting::LEN) == Halting::body());
 }
 
 #[test]
@@ -1400,7 +1407,7 @@ fn an_origin_that_stalls_in_a_body_holds_up_no_one_else_for_long() {
     let mut leader = halfway(&proxy);
     let started = Instant::now();
     for response in at_once(&proxy, 4, "/", "") {
-        assert!(response.body == payload(Halting::LEN));
+        assert!(response.body == Halting::body());
     }
     let waited = started.elapsed();
     assert!(
@@ -1408,7 +1415,7 @@ fn an_origin_that_stalls_in_a_body_holds_up_no_one_else_for_long() {
         "{waited:?}"
     );
     origin.gate.open();
-    assert!(leader.bytes(Halting::LEN) == payload(Halting::LEN));
+    assert!(leader.bytes(Halting::LEN) == Halting::body());
     let asked = origin.asked();
     eventually("the first response is stored", || {
         get(&proxy, "/", "").header("age").is_some()
@@ -1457,8 +1464,8 @@ fn a_request_with_authorization_joins_only_what_it_may_read() {
             std::thread::sleep(Duration::from_millis(300));
             assert_eq!(origin.asked(), asked, "{lines}");
             origin.gate.open();
-            assert!(leader.bytes(Halting::LEN) == payload(Halting::LEN));
-            assert!(other.join().unwrap().body == payload(Halting::LEN));
+            assert!(leader.bytes(Halting::LEN) == Halting::body());
+            assert!(other.join().unwrap().body == Halting::body());
         });
         assert_eq!(origin.asked(), asked, "{lines}");
     }
@@ -2063,7 +2070,7 @@ fn a_change_while_a_miss_is_filled_leaves_nothing_stored() {
     let mut leader = halfway(&proxy);
     assert_eq!(ask(&proxy, "POST", "/", "Content-Length: 0").status, 200);
     origin.gate.open();
-    assert!(leader.bytes(Halting::LEN) == payload(Halting::LEN));
+    assert!(leader.bytes(Halting::LEN) == Halting::body());
     let asked = origin.asked();
     assert_eq!(get(&proxy, "/", "").header("age"), None);
     assert_eq!(origin.asked(), asked + 1);
@@ -2634,7 +2641,7 @@ fn a_response_under_way_survives_the_store_it_was_meant_for() {
     proxy.rewrite_with(site(origin.routes()), top);
     proxy.reload();
     origin.gate.open();
-    assert!(leader.bytes(Halting::LEN) == payload(Halting::LEN));
+    assert!(leader.bytes(Halting::LEN) == Halting::body());
     // The connection goes on, with the new store, which has room for a response as long as this
     // once its thread has made it ready.
     assert_eq!(leader.get("/").status, 200);
