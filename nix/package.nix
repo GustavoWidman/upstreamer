@@ -264,6 +264,8 @@
         // {
           buildPhaseCargoCommand = "cargo check --profile dev --locked --all-targets";
           doCheck = false;
+          # For `ci.epitaph`: names Epitaph's compiler, its standard library and clang.
+          postInstall = "cp ${pkgs.writeText "epitaph-toolchain" epitaphArgs.preConfigure} $out/toolchain";
         }
       ) null;
       devDepsEpitaph = depsWith (dev epitaphArgs) null;
@@ -485,11 +487,9 @@
             self'.legacyPackages.load.origin
             self'.legacyPackages.load.client
           ];
-          # Epitaph's compiler, its standard library and clang come with the text that names them.
           epitaph = [
             (depsWith (plainArgs // epitaphArgs) null)
             checkedDepsEpitaph
-            (pkgs.writeText "epitaph-toolchain" epitaphArgs.preConfigure)
           ];
           # What `bench counts` measures compiles against.
           unguided = [ (depsWith { } null) ];
