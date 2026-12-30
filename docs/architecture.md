@@ -171,6 +171,58 @@ only together with every module that uses it.
 - Listeners and certificate names are derived from the sites. Nothing lists them twice.
 - `route::Outcome` borrows only the plan, and everything per request lives in the exchange.
 
+## Rules the compiler does not check
+
+Code can break these and still build. Each one names what goes wrong.
+
+Connections and buffers:
+
+- `net::TlsStream::write_all_vectored` and `write_records` are not cancel-safe. A write dropped
+  halfway leaves a partial record on the wire, and the client ends the connection.
+- `net::queue::Lent` never lives across an `.await`: the core cannot move those bytes, so a task has
+  them only between two waits. In `Queued`, `served` stays declared before the descriptor, so that
+  the queue hears of the end first.
+- A buffer from `BufPool::take_filled` goes back through `put_filled` only at its full length. Any
+  other goes through `put`.
+- `H1Body::raw` and `next_chunk` are not mixed on one body: one returns chunk syntax, the other
+  has read past it.
+- A field is `clean` only when it holds no CR, LF or NUL. A parser that refuses them sets it, or the
+  proxy for bytes of its own. The writer does not look again, so a wrong one splits a header.
+- `relay_records` asks the origin's socket for as much as the records hold, not for what is left of
+  the body. A read that gets all it asked for leaves the socket marked readable, and the pool drops
+  such a connection.
+
+Response cache:
+
+- Bytes in a segment are written once. The index says what is stored, and `Segment::is_retired` and
+  `Store::stores` hold only under the lock of the key's shard.
+- `Store::tell` comes after the removal in this process. The other way round, a handover in between
+  sends the response that was just removed.
+- Each bit of `index::Used` is cleared by the one that evicts there, memory or disk, and only along
+  with a new epoch.
+
+Handover and restart:
+
+- `control::promote` stops every core from accepting, then tells the service manager, then the
+  successor. Another order gives this process connections that came after the reload was reported.
+- `Core::pause` aborts the accept tasks, so `accept_loop` holds no connection at an `.await`.
+- `control::SAVE` stays below the five seconds that `TimeoutStopSec` in `nix/module.nix` adds to
+  the drain. Past them systemd kills the process before it has written the cache's index.
+
+Steps and logins:
+
+- `pipeline::finalize` keeps its order: `Alt-Svc` and HSTS, site headers, step headers, `Retry-After`,
+  the fields of a 304, compression, `Vary`. So a site or a step can change or remove the first two,
+  and compression sees the head as the steps left it.
+- `files::find` answers 404 for a sidecar's own name and for a file's name with a slash at the end.
+  Otherwise a step that guards the file by name does not match, and the file is served.
+- `auth::forward::goes` keeps what a client claims about its request (`X-Forwarded-*`,
+  `X-Original-*`, `X-Rewrite-URL`, in any spelling) from the auth server, which takes these for the
+  proxy's word.
+- `Logins::stand_in` picks a hash for an unknown name, so that a login takes as long as for a known
+  one.
+- `acme::account_key` has no `.await`, or two tasks that share an account both make a key.
+
 ## Threads and reload
 
 `runtime` runs one pinned thread per CPU in the process's affinity mask. Each thread runs a
