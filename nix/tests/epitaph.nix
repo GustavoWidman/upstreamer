@@ -1,10 +1,3 @@
-# The Epitaph build on Epitaph's kernel: a released kernel boots in QEMU with an initramfs that
-# holds little more than upstreamer, which proxies to files that it serves itself. The load comes
-# from outside, over the virtual network card. The machine is no NixOS, so this is no NixOS test:
-# it checks that the connections are on the kernel's queues and that every answer is right.
-#
-# The kernel is that of the release that the epitaph input names, as its release page has it. With
-# another release the hash below changes, which its `epitaph-x86_64.tar.gz.sha256` gives.
 {
   pkgs,
   lib,
@@ -35,7 +28,6 @@ let
         routes = [ { proxy = "http://127.0.0.1:8000"; } ];
       }
       {
-        # No such certificate: the site serves one that upstreamer signs itself.
         name = "https";
         hosts = [ "localhost" ];
         listen = [ "0.0.0.0:8443" ];

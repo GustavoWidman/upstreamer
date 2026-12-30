@@ -1,21 +1,3 @@
-# What a NixOS switch does to the proxy and to its clients. `server` runs upstreamer in front of
-# a backend; `client` loads it over HTTP/1.1, HTTP/2 and HTTP/3 and keeps a WebSocket open
-# while the server switches to a specialisation. The switches that succeed are one test:
-# - `upgraded` changes nothing but the package, so the running proxy hands over to the new one,
-#   the WebSocket with it;
-# - `config` changes nothing but the config, so the proxy reloads in its process;
-# - `unit` changes the unit, so systemd restarts it, with the listening sockets kept in its
-#   file descriptor store.
-# With `failures` it is another, of the switches that cannot reload the proxy as they should:
-# - `broken` has a package that cannot serve, `stuck` one that never gets ready, `speechless`
-#   one that cannot even ask for the reload, and `unreadable` a config that does not load: the
-#   reload fails, the switch fails with it, and the running proxy stays;
-# - `mute` has a package whose reload command asks nothing and succeeds, as that of a version
-#   that cannot talk to the running one does: systemd then signals the reload itself.
-#
-# With `seamless = false` only the package switch runs and nothing about it is asserted: the
-# numbers it prints are what a switch costs with a module that restarts the proxy instead.
-#
 # h2load speaks HTTP/2 and HTTP/3 until the handover only: it opens no new connection after a
 # GOAWAY and writes off the requests it had left for the old one, as failed. What it did send
 # is checked against the proxy's access log; the client that follows a GOAWAY is curl.
@@ -46,8 +28,6 @@ in
           install -D ${lib.getExe package} "$out/bin/upstreamer"
           printf next >> "$out/bin/upstreamer"
         '';
-        # A program that passes `passed` on to the real one and runs `otherwise` for the rest.
-        # Each checks a config, as the module needs at build time.
         partial =
           passed: otherwise:
           pkgs.writeShellScriptBin "upstreamer" ''
@@ -58,22 +38,15 @@ in
           echo "this build cannot run" >&2
           exit 1
         '';
-        # Asks for a reload, as the unit's reload command does, and cannot serve.
         broken = partial "check | reload" cannotRun;
-        # Asks, and never reports that it is ready to serve.
         stuck = partial "check | reload" "exec sleep 600";
-        # Cannot even ask.
         speechless = partial "check" cannotRun;
-        # Serves, and its reload command succeeds without asking.
         mute = partial "check | run" "exit 0";
-        # Not a config. The module checks the one it generates when it builds it, so this one
-        # is put in its place, with the trigger that makes the switch reload.
         unreadable = pkgs.writeText "config.json" "{ not a config";
       in
       {
         imports = [ module ];
         virtualisation.cores = 2;
-        # Room for the firewall to track the clients' connections.
         virtualisation.memorySize = 2048;
         services.upstreamer = {
           enable = true;
@@ -109,7 +82,6 @@ in
           else
             {
               upgraded.configuration.services.upstreamer.package = next;
-              # A route, and with the metrics a listener of their own.
               config.configuration.services.upstreamer = {
                 metrics.enable = true;
                 virtualHosts.${host}.routes = [
@@ -171,7 +143,6 @@ in
       failures = ${if failures then "True" else "False"}
 
       TUNNEL = "a tunnel, one connection"
-      # Clients that run until told to stop, and the outcome each counts as a success.
       PROBES = {
           "connect to 80": ("connect ${host} 80", "connected"),
           "connect to 443": ("connect ${host} 443", "connected"),
@@ -183,22 +154,18 @@ in
           "h3, one connection": (f"batch --http3-only {url}/v {ca}", "200"),
           TUNNEL: (f"tunnel {url}/ws {ca}", "echoed"),
       }
-      # h2load's flags, and the protocol its requests have in the access log.
       H2LOAD = {
           "h2load h1": ("--h1 -c 8 -t 2", "HTTP/1.1"),
           "h2load h2": ("-c 8 -t 2 -m 8", "HTTP/2"),
           "h2load h3": ("--alpn-list=h3 -c 4 -t 2 -m 8", "HTTP/3"),
       }
-      # The clients that speak HTTP/3: what they see is reported, not asserted.
       QUIC = ["h3, a connection per request", "h3, one connection", "h2load h3"]
-      # The clients whose connection outlives a request: a stop closes it under them.
       KEPT = [
           "h1, one connection",
           "h2, one connection",
           "h3, one connection",
           TUNNEL,
       ]
-      # The probes each load runs, by its tag.
       started = {}
 
       def curl(args):
@@ -294,7 +261,6 @@ in
               if result["first_failure"] is not None:
                   span = result["last_failure"] - result["first_failure"]
                   print(f"{tag}: {name}: failures over {span:.1f} s")
-          # The access log is written once a second.
           time.sleep(3)
           for name, (_, proto) in H2LOAD.items() if before else []:
               text = client.succeed(f"cat '/tmp/{tag}/{name}.txt'")
@@ -321,8 +287,6 @@ in
           for name, counts in seen.items():
               print(f"{tag}: {name}: {counts}")
           print(f"{tag}: unit states seen: {states}")
-          # A machine that dropped packets itself would pass for a proxy that left them
-          # unanswered.
           for machine in [client, server]:
               full = machine.succeed("dmesg | grep -c 'nf_conntrack: table full' || true")
               assert full.strip() == "0", f"{machine.name} dropped packets: its connection table was full"
@@ -335,8 +299,6 @@ in
           for name in H2LOAD:
               if name in seen and name not in QUIC:
                   counts = seen[name]
-                  # Every request the proxy got was answered 200, and h2load saw the answers:
-                  # all but those under way when its time was up, at most one per stream.
                   answered = counts["answered by the proxy"]
                   assert 0 < counts["succeeded"] == counts["2xx"] <= answered, f"{name}: {counts}"
                   assert answered <= counts["succeeded"] + 64, f"{name}: {counts}"
@@ -384,8 +346,6 @@ in
                   print(journal)
                   assert f"handed over to process {new}" in journal, journal
                   assert "not our child" not in journal, journal
-                  # The reload command's exit ended the reload: systemd sent no signal after it,
-                  # which the new process would have answered with a second generation.
                   assert unit("StatusText") == "serving generation 1", unit("StatusText")
                   assert "serving generation 2" not in journal, journal
               client.wait_until_succeeds("test -s /tmp/idle.json", timeout=60)
@@ -398,8 +358,6 @@ in
                       f"a request on a connection kept from before the switch: {late}"
                   )
                   assert_nothing_failed(seen, states)
-                  # The WebSocket opened before the switch moved to the new process, which logged
-                  # it when its client left.
                   tunnels = server.succeed(f"grep -F '\"target\":\"/ws\"' {access_log}")
                   print(f"package: the tunnel's line: {tunnels}")
                   assert tunnels.count("\n") == 1 and '"status":101' in tunnels, tunnels
@@ -407,13 +365,10 @@ in
       if seamless and not failures:
           with subtest("stopping the unit during a handover stops both processes"):
               old = unit("MainPID")
-              # A request the backend holds back keeps the old process draining until its
-              # deadline, ten seconds after the handover.
               client.succeed(
                   f"curl -s --cacert {ca} --max-time 60 '{url}/held?wait=60' > /dev/null 2>&1 &"
               )
               server.wait_until_succeeds("journalctl -u backend.service -o cat | grep -F 'holding /held'")
-              # Read as the switch returns, on the server: well inside those ten seconds.
               procs = "/sys/fs/cgroup/system.slice/upstreamer.service/cgroup.procs"
               during = server.succeed(f"{base}/bin/switch-to-configuration test >&2 && cat {procs}")
               new = unit("MainPID")
@@ -460,8 +415,6 @@ in
               assert unit("ActiveState") == "active" and unit("MainPID") == pid
 
           with subtest("a switch that changes the unit restarts it, with nothing refused"):
-              # A stop keeps a tunnel until the shutdown deadline, for longer than the
-              # clients it leaves waiting for the next process give an answer.
               start_load("unit", probes=[name for name in PROBES if name != TUNNEL])
               time.sleep(4)
               switch("unit")
@@ -471,7 +424,6 @@ in
               assert "UPSTREAMER_TEST=1" in environment, environment
               time.sleep(4)
               seen, states = finish_load("unit", None)
-              # A restart closes the kept connections; no new one is refused or left unanswered.
               for name, (_, good) in PROBES.items():
                   if name not in QUIC and name not in KEPT:
                       assert set(seen[name]) == {good}, f"{name}: {seen[name]}"

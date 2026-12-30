@@ -1,18 +1,3 @@
-# services.upstreamer: the NixOS module (flake output nixosModules.default), and the checks that
-# evaluate it for the example hosts in ./examples.
-#
-# A virtual host's certificate comes from one of three places: a NixOS ACME certificate
-# (`tls.acmeCert`, the default), files (`tls.certFile`, `tls.keyFile`), or issuance by the proxy
-# itself (`tls.acme`). For the first the module owns everything: which security.acme certs exist
-# for virtual hosts, their names (derived from the hosts that use them), the group the proxy
-# reads them through, reload on renewal, and boot ordering. lego defaults (DNS provider,
-# credentials, email) stay with the host, in security.acme.defaults. For the third it provides
-# the proxy a state directory for the account key and the certificates.
-#
-# Routes are typed as JSON values, not as a recursive Nix submodule tree: the schema is
-# defined once, in upstreamer's Rust config types, and the config file is validated at build
-# time by `upstreamer check`, so a bad route fails `nixos-rebuild build` with the option's
-# JSON pointer and step name.
 {
   self,
   nixpkgs,
@@ -470,7 +455,6 @@
       vhosts = attrValues cfg.virtualHosts;
       tlsHosts = filter (v: v.tls.enable) vhosts;
       acmeHosts = filter (v: v.tls.acmeCert != null) tlsHosts;
-      # Hosts whose certificate the proxy issues itself.
       selfIssued = filter (v: v.tls.enable && v.tls.acme != null) vhosts;
       stateDir = cfg.acme.stateDirectory;
       # A name with `*` is not a valid security.acme.certs entry (its unit names would be
@@ -527,11 +511,8 @@
 
       logDir = "/var/log/upstreamer";
       logPaths = unique (map (v: v.accessLog.path) (filter (v: v.accessLog.enable) vhosts));
-      # Directories of logs outside the LogsDirectory.
       outsideLogDirs = unique (map dirOf (filter (p: dirOf p != logDir) logPaths));
 
-      # Where stored responses are kept, when that is on disk. Under /var/cache, systemd makes the
-      # directory, for the service's user alone.
       cachePath = settings.cache.path or null;
       cacheDir =
         if cachePath != null && lib.hasPrefix "/var/cache/" cachePath then
@@ -542,8 +523,6 @@
       # does not exist does not fail the unit).
       writablePaths = outsideLogDirs ++ optional (cachePath != null && cacheDir == null) cachePath;
 
-      # The metrics endpoint is a site of its own, on its own listener, so no virtual host's
-      # routes, TLS or access rules apply to it.
       metricsSite = {
         name = "_metrics";
         hosts = [ "*" ];
@@ -571,9 +550,6 @@
         // optionalAttrs (selfIssued != [ ]) { acme.stateDirectory = stateDir; }
       ) cfg.settings;
 
-      # Validated at build time; a bad route fails the system build, never the running proxy.
-      # The firewall ports below are computed here in Nix; `check` compares them with the listeners
-      # the compiler derives from the same sites and fails the build if they differ.
       configJSON = pkgs.writeText "upstreamer.json" (builtins.toJSON settings);
       checkedConfig = pkgs.runCommand "upstreamer-config.json" { nativeBuildInputs = [ cfg.package ]; } ''
         upstreamer check --config ${configJSON} \
@@ -582,7 +558,6 @@
         cp ${configJSON} "$out"
       '';
 
-      # Ports a host is served on (TCP, and UDP for HTTP/3), besides the HTTP redirect.
       ports =
         v:
         if v.listen != [ ] then
@@ -592,10 +567,8 @@
         else
           [ cfg.listen.httpPort ];
 
-      # `http-01` validation arrives on the plain HTTP port.
       needsHttpPort = v: v.tls.enable && v.tls.acme != null && v.tls.acme.challenge == "http-01";
 
-      # The ports the virtual hosts are served on, and the firewall opens these.
       hostPorts = unique (
         concatMap (
           v:
@@ -605,18 +578,15 @@
           ) cfg.listen.httpPort
         ) vhosts
       );
-      # "127.0.0.1:9100" and "[::1]:9100" are both port 9100.
       metricsPorts = unique (
         map (a: lib.toInt (lib.last (lib.splitString ":" a))) (
           optionals cfg.metrics.enable cfg.metrics.listen
         )
       );
-      # What `check --expect-tcp` compares with the listeners the sites derive.
       usedPorts = unique (hostPorts ++ metricsPorts);
       firewallPorts = unique (hostPorts ++ optionals cfg.metrics.openFirewall metricsPorts);
       udpPorts = unique (concatMap (v: optionals (v.tls.enable && v.http3) (ports v)) vhosts);
 
-      # "10s" -> 10, "1500ms" -> 2 (rounded up), as the shutdown timeout's type allows.
       seconds =
         d:
         let
@@ -923,8 +893,6 @@
               ]
             ) cfg.virtualHosts
           )
-          # A certificate for a name no host serves is almost always a misspelt acmeCert, and
-          # its issuance would fail at run time; this fails the build instead.
           ++ map (
             c:
             let
@@ -978,12 +946,6 @@
           wants = map (c: "acme-${c}.service") certNames;
           after = [ "network.target" ] ++ map (c: "acme-${c}.service") certNames;
           before = map (c: "acme-order-renew-${c}.service") certNames;
-          # A switch that changes the config or the package reloads. On a reload the proxy reads
-          # the config again, unless the program file at the path it was started from is another
-          # one: then a process of that file takes the listening sockets over, and no connection
-          # is refused or cut either way. A reload that fails (a config that does not load, a
-          # program that cannot take over) fails the switch, and the running proxy serves on.
-          # A switch that changes anything else in the unit restarts it.
           reloadTriggers = [
             cfg.configFile
             cfg.package
@@ -1002,7 +964,6 @@
             # the program at the same path as the proxy's: after a switch to another package,
             # the new one.
             ExecReload = "/etc/upstreamer/upstreamer reload --reload-socket %t/upstreamer/reload";
-            # The reload socket, for the unit's user alone.
             RuntimeDirectory = "upstreamer";
             RuntimeDirectoryMode = "0700";
             # Also the limit of a reload, which waits up to 30 s for a new program to take
@@ -1010,7 +971,6 @@
             TimeoutStartSec = 90;
             Restart = "on-failure";
             RestartSec = "1s";
-            # The drain, then a margin for the process to exit.
             TimeoutStopSec = seconds cfg.settings.timeouts.shutdown + 5;
 
             DynamicUser = true;
@@ -1018,10 +978,6 @@
             AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
             CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
             LimitNOFILE = 1048576;
-            # The proxy keeps its listening sockets in systemd's file descriptor store. Through
-            # a restart or after a crash the next process is given them back, so connections
-            # made meanwhile wait in the sockets' queues instead of being refused. A stop
-            # releases the store, and the ports with it.
             FileDescriptorStoreMax = 4096;
 
             DevicePolicy = "closed";
@@ -1051,7 +1007,6 @@
             RestrictSUIDSGID = true;
             SystemCallArchitectures = "native";
             LogsDirectory = mkIf (logPaths != [ ]) "upstreamer";
-            # The account key and the issued certificates: readable by the service alone.
             StateDirectory = mkIf (selfIssued != [ ]) (lib.removePrefix "/var/lib/" stateDir);
             StateDirectoryMode = mkIf (selfIssued != [ ]) "0700";
             LoadCredential = optional (
@@ -1074,15 +1029,12 @@
         # a sibling socket instead of being reset.
         boot.kernel.sysctl."net.ipv4.tcp_migrate_req" = lib.mkDefault 1;
 
-        # Rotation renames the files; the reload that follows makes the proxy open new ones.
         services.logrotate.settings.upstreamer = mkIf (logPaths != [ ]) (
           lib.mapAttrs (_: lib.mkDefault) {
             files = logPaths;
             frequency = "daily";
             rotate = 14;
             compress = true;
-            # A line from a request that started before the reload may still land in the
-            # rotated file; it is compressed at the next rotation instead.
             delaycompress = true;
             missingok = true;
             notifempty = true;
@@ -1114,7 +1066,6 @@
           epitaph
           ;
         module = self.nixosModules.default;
-        # `upstreamer check` behaves the same in a plain build.
         package = self'.legacyPackages.plain.upstreamer;
         packages = self.packages;
       };

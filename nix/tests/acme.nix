@@ -1,13 +1,3 @@
-# Certificates from a test ACME server. `acme` runs pebble and pebble-challtestsrv (the DNS
-# server pebble resolves DNS-01 challenges with); `server` runs upstreamer with three hosts:
-#
-# - good.example.test: issued by pebble. validMinDays above pebble's lifetime makes every run of
-#   its order-renew unit a renewal.
-# - bad.example.test: its DNS hook always fails, so its issuance never succeeds.
-# - pending.example.test: certificate files that never exist.
-#
-# The server boots before the ACME server, so the first issuance attempt fails as it does on a
-# new host whose DNS is not ready.
 {
   pkgs,
   lib,
@@ -228,7 +218,6 @@ in
         assert unit("NRestarts") == "0"
 
     with subtest("a renewal whose certificate the proxy does not take fails"):
-        # A config that does not load, in place of the link to the system's.
         server.succeed("rm /etc/upstreamer/config.json && echo '{' > /etc/upstreamer/config.json")
         server.fail("systemctl start acme-order-renew-good.example.test.service")
         unserved = on_disk("good.example.test")

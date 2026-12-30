@@ -1,20 +1,3 @@
-# Checks of the NixOS module on the example hosts.
-#
-# module-eval evaluates them, without building anything, and checks what the module derives
-# from their virtual hosts: the config it emits (equal to tests/fixtures/config, which the Rust
-# schema tests read), the ACME certificates and their names and groups, the unit, the firewall
-# and the kernel modules. Each host's whole system is instantiated too, so a type error anywhere
-# in the module fails here. It also evaluates misconfigured hosts and checks that the module's
-# assertions reject each one with its message. It evaluates option cases too (metrics,
-# Kubernetes, in-process ACME, trusted proxies) and checks what each derives: the config's
-# pieces, the ports `check` expects and the firewall opens, the unit's credential and state
-# directory. The hosts get a stub package, so evaluating them for another system needs nothing
-# built for it. `fixtures` in the dev shell rewrites tests/fixtures/config from
-# its `hosts`.
-#
-# module-config (Linux) builds the config file of each host and each option case with the real
-# package, which runs `upstreamer check` on it exactly as a system build does, so the ports the
-# module computes and the listeners the compiler derives must agree.
 {
   pkgs,
   lib,
@@ -22,11 +5,9 @@
   epitaph,
   module,
   package,
-  # The flake's packages by system, which the module's `package` defaults to.
   packages,
 }:
 let
-  # NixOS hosts are Linux; a Darwin checker evaluates them for aarch64-linux.
   hostPlatform =
     if pkgs.stdenv.hostPlatform.isLinux then pkgs.stdenv.hostPlatform.system else "aarch64-linux";
 
@@ -70,8 +51,6 @@ let
         inherit (cert) domain group;
         extraDomainNames = sorted cert.extraDomainNames;
         reloadServices = sorted cert.reloadServices;
-        # The renewal reloads the proxy itself and waits for it, so it fails when the proxy
-        # did not take the certificate.
         reloadsProxy = lib.hasInfix "/bin/systemctl try-reload-or-restart upstreamer.service" cert.postRun;
       }) c.security.acme.certs;
       unit = {
@@ -84,8 +63,6 @@ let
           TimeoutStartSec
           TimeoutStopSec
           ;
-        # The program the start path links to, and what a switch to another package or
-        # another config does to the unit.
         program = "${c.environment.etc."upstreamer/upstreamer".source}";
         reloadTriggers = sorted (map toString u.reloadTriggers);
         inherit (u) stopIfChanged;
@@ -115,7 +92,6 @@ let
         };
     };
 
-  # The ports `upstreamer check --expect-tcp` is given when the system builds.
   expectTcpOf =
     c:
     let
@@ -133,7 +109,6 @@ let
     rotation = null;
   };
 
-  # `reloadServices` are the other services that read the certificate.
   cert = domain: extraDomainNames: group: reloadServices: {
     inherit
       domain
@@ -144,14 +119,9 @@ let
     reloadsProxy = true;
   };
   own = domain: cert domain [ ] "upstreamer-certs" [ ];
-  # Every host runs the same package, so the unit differs between hosts only where a field
-  # below is derived from the host: `reloadTriggers` holds the host's own config file.
   unit' = timeoutStopSec: groups: certs: host: {
     Type = "notify-reload";
-    # A path that stays when the package changes, linked to the package's program.
     ExecStart = "/etc/upstreamer/upstreamer run --config /etc/upstreamer/config.json --reload-socket %t/upstreamer/reload";
-    # The command a reload runs: it fails when the reload did. A reload may take as long as
-    # a start.
     ExecReload = "/etc/upstreamer/upstreamer reload --reload-socket %t/upstreamer/reload";
     RuntimeDirectory = "upstreamer";
     RuntimeDirectoryMode = "0700";
@@ -163,7 +133,6 @@ let
     ];
     stopIfChanged = false;
     storesSockets = true;
-    # The default 10s drain, plus 5s to exit.
     TimeoutStopSec = timeoutStopSec;
     SupplementaryGroups = groups;
     wants = map (c: "acme-${c}.service") certs;
@@ -238,7 +207,6 @@ let
       certs = { };
       unit = unit [ ] [ ] systems.desktop;
       tcp = [ ];
-      # The host is served on port 80; it keeps the firewall closed.
       expectTcp = [ 80 ];
       udp = [ ];
       logs = noLogs;
@@ -249,7 +217,6 @@ let
         "admin.example.com" = own "admin.example.com";
         "preview.example.com" = cert "preview.example.com" [ "*.preview.example.com" ] "upstreamer-certs" [ ];
       };
-      # A 30s drain.
       unit = unit' 35 [ "upstreamer-certs" ] [
         "admin.example.com"
         "preview.example.com"
@@ -278,7 +245,6 @@ let
         "blog.example.com" = own "blog.example.com";
       };
       unit = unit [ "upstreamer-certs" ] [ "blog.example.com" ] systems.observed;
-      # The firewall opens the blog; `check` is told about the metrics listener too.
       tcp = [
         80
         443
@@ -293,7 +259,6 @@ let
     };
   };
 
-  # Misconfigured hosts, each with the assertion messages it must fail with.
   rejected = {
     cert-group-named-like-the-unit = {
       module.services.upstreamer = {
@@ -424,7 +389,6 @@ let
     };
   };
 
-  # The emitted config, as JSON would carry it.
   hosts = lib.mapAttrs (
     _: c:
     builtins.fromJSON (
@@ -434,8 +398,6 @@ let
 
   failedAssertions = c: map (a: a.message) (lib.filter (a: !a.assertion) c.assertions);
 
-  # What the module derives from one option, without a whole host: `get` reads the pieces from
-  # the evaluated system, `want` is what the option must give.
   optionCases =
     let
       plain.services.upstreamer.virtualHosts."app.example.com" = {
@@ -479,7 +441,6 @@ let
               }
             ];
           };
-          # `check` is told about the listener; the firewall does not open it.
           tcp = [ 80 ];
           expectTcp = [
             80
@@ -579,7 +540,6 @@ let
           }
           // ports c;
         want = {
-          # No NixOS certificate, and nothing to wait for at boot.
           tls = {
             acme = {
               email = "ops@example.com";
@@ -627,7 +587,6 @@ let
             redirectHttp = false;
             http3 = true;
           };
-          # tls-alpn-01 needs no plain HTTP port.
           tcp = [ 8443 ];
           expectTcp = [ 8443 ];
         };
@@ -642,7 +601,6 @@ let
         };
         get = ports;
         want = {
-          # The CA still reaches the plain HTTP port.
           tcp = [
             80
             8443
@@ -709,7 +667,6 @@ let
           writable = [ "-/mnt/fast/cache" ];
         };
       };
-      # logrotate reads a `*` in a file name as a pattern, and refuses a log that two names match.
       wildcard-logs = {
         module.services.upstreamer.virtualHosts =
           lib.genAttrs [ "*" "*.example.com" "*.apps.example.com" ]
@@ -766,7 +723,6 @@ let
       };
     };
 
-  # The module's default package, evaluated without a package set by the host.
   defaultPackage =
     extra:
     (nixpkgs.lib.nixosSystem {
@@ -785,8 +741,6 @@ let
     ++ lib.optional (
       (defaultPackage { }).drvPath != packages.${hostPlatform}.default.drvPath
     ) "package does not default to the flake's default package"
-    # A host with `boot.epitaph.enable` is two systems, one for each kernel. Epitaph's module
-    # builds its own with `compiled.enable` and what nixos/epitaph.nix declares.
     ++ lib.optional (
       (defaultPackage {
         imports = [ "${epitaph}/nixos/epitaph.nix" ];
@@ -860,7 +814,6 @@ let
     );
 in
 {
-  # `hosts` stays readable while the check fails, so `fixtures` can rewrite what it compares.
   module-eval = pkgs.runCommand "module-eval" { passthru = { inherit hosts; }; } (
     if problems == [ ] then
       "touch $out"

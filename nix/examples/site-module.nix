@@ -1,7 +1,3 @@
-# A third-party flake's NixOS module for a static site whose build generates its route
-# fragments (`upstreamer/main.json`, `upstreamer/blog.json`). The module names them with
-# `include` steps; upstreamer reads them at load and `upstreamer check` validates them at build
-# time, so Nix never reads the generated files.
 { config, lib, ... }:
 let
   cfg = config.services.example-site;

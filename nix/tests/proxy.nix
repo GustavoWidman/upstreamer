@@ -1,7 +1,3 @@
-# The proxy on a booted host, seen from another machine: `server` runs upstreamer in front of a
-# backend (HTTP and a WebSocket echo) with a certificate from files, and a Prometheus that
-# scrapes its metrics; `client` reaches it only through the server's firewall. The `extra`
-# specialisation changes nothing but the proxy's routes, so switching to it reloads the proxy.
 {
   pkgs,
   lib,
@@ -53,7 +49,6 @@ in
         }
       ];
 
-      # On every address, so the firewall is all that keeps the client from reaching it.
       systemd.services.backend = {
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
@@ -138,7 +133,6 @@ in
             raise Exception(f"{query}: {prometheus(query)}, want {want}")
 
         eventually('up{job="upstreamer"}', "1")
-        # h1, h2 and h3 each got a 200 from the backend through the host's catch-all route.
         eventually('sum(upstreamer_requests_total{site="${host}",code="2xx"}) >= bool 3', "1")
 
     with subtest("a WebSocket upgrade is proxied both ways"):
@@ -193,7 +187,6 @@ in
     with subtest("the firewall opens the proxy's ports and nothing else"):
         server.succeed("curl -sf http://127.0.0.1:8000/")
         client.fail("curl -s --connect-timeout 3 http://server:8000/")
-        # The metrics listener is on loopback and stays out of the firewall.
         client.fail("curl -s --connect-timeout 3 http://server:9100/metrics")
         assert "127.0.0.1:9100" in server.succeed("ss -Hltn 'sport = :9100'")
   '';

@@ -1,6 +1,3 @@
-# heimdall's virtual host through upstreamer: the routes and headers of heimdall's NixOS module
-# (tests/differential/fleet/heimdall-module.nix) over a web build shaped like heimdall's and a
-# stub of its API. The assertions are those heimdall's own VM test makes of its proxy.
 {
   pkgs,
   lib,
@@ -91,7 +88,6 @@ in
         assert "x-frame-options: deny" in index, index
         assert "\nserver:" not in index, index
         assert "last-modified:" not in index, index
-        # ETags compare byte for byte, so read it before lowercasing.
         etag = next(l.split(":", 1)[1].strip() for l in raw.splitlines() if l.lower().startswith("etag:"))
         assert len(etag) == 26 and etag.startswith('"'), f"a content-hash ETag: {etag}"
         assert etag == machine.succeed("cat ${web}/index.html.br.etag"), etag

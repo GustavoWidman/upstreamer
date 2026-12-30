@@ -1,5 +1,3 @@
-# A test CA and a certificate for *.example.test signed by it, for the hosts that serve files
-# outside ACME. Clients trust `ca.pem`.
 { pkgs }:
 pkgs.runCommand "upstreamer-test-tls" { nativeBuildInputs = [ pkgs.openssl ]; } ''
   mkdir "$out"

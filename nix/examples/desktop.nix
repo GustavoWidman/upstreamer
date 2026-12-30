@@ -1,5 +1,3 @@
-# A plain-HTTP catch-all bound on the wildcard address, so it starts before any interface has an
-# address, and opened on one interface only.
 {
   services.upstreamer = {
     enable = true;

@@ -1,29 +1,3 @@
-# bench/client, the open-loop load generator, on a booted host through the harness (`bench
-# client`), run by an unprivileged user the way the bench host runs it.
-#
-# For upstreamer, nginx and h2o, over a path without delay and one with a 20 ms round trip, and
-# for HTTP/1.1 over TLS, HTTP/2 and HTTP/3, a short trace at a low rate:
-#
-# - every request succeeds, and the origin receives exactly the trace's request targets
-#   (`/bytes/<n>?u=<id>`, one per request, none extra), so sizes and URLs cross the proxy intact;
-# - the body bytes and the requests per connection the client measured equal what the trace
-#   planned for the measured window;
-# - the returning sessions are the trace's, and they resume TLS (TCP) or QUIC sessions;
-# - the client never holds its thread: no poll of a session's tasks spends 5 ms or more, and at
-#   least half its length, on the client's own CPU;
-# - without delay, the schedule holds: send lag p99 stays within 5 ms of what the load
-#   generator's vCPU imposes on any thread that wakes at a random instant (1 ms is the bench
-#   host's default limit).
-#
-# cyclictest sleeps 1 ms at a time on the load generator's vCPU through each path's runs to
-# measure that. Over the delayed path the client's send lag is reported and not held to a limit:
-# netem's delay and tbf's segmentation make the ACK-clocked sending of TCP run in softirq on the
-# vCPU that delivers each ACK, the client's, often inside the client's own socket calls. In this
-# nested VM that costs far more per packet than on bare metal: at 200 requests/s it took 36-77% of
-# the load generator's vCPU (4-7% without delay), and at 50 requests/s it still holds the thread
-# for 10-60 ms at a time in connect, read, close and the HTTP/2 connection while the thread's
-# own CPU time stays a small part of it. That path runs at 50 requests/s; the client's stall reports (`--stall-us`) show which
-# kind each delay was.
 {
   lib,
   pkgs,
@@ -32,14 +6,8 @@
   ...
 }:
 let
-  # One CPU each for the proxy, the origin and the load generator.
   profile = "custom:p=1:o=2:l=3";
   servers = "upstreamer,nginx,h2o";
-  # Shared CI runners differ several times over in how late they wake a timer (the probe's p99
-  # without delay ranged from 0.12 to 1.2 ms between runs, and the longest ordinary poll from well
-  # under 1 ms to 5.4 ms of CPU, which counts what a busy host takes from the vCPU), so the VM's
-  # limits sit between that and the stalls of 10-30 ms of the client's own work they exist to
-  # catch.
   lagLimitUs = 5000;
   stallCpuUs = 8000;
   protocols = "h1,h2,h3";
@@ -91,7 +59,6 @@ in
     machine.wait_for_unit("user@1000.service")
 
     with subtest("where a delayed path's packet work runs"):
-        # Each role's softirq share over a 20 ms path shows where its packet work ran.
         print(machine.succeed(bench(
             "client --servers upstreamer --paths custom:rtt=20 --protocols h1,h2 --profile ${profile} "
             "--rates 200 --warmup 2 --duration 5 --drain 10 --lag-limit-us 100000 --label softirq"
@@ -108,12 +75,9 @@ in
             }), "flags", r["flags"], "cpu_us_per_request", r["cpu_us_per_request"])
 
     with subtest("bench client against upstreamer, nginx and h2o"):
-        # Each path with its rate and window in seconds.
         runs = [("lan", 200, 5), ("custom:rtt=20", 50, 10)]
         wake = {}
         for path, rate, duration in runs:
-            # How late the VM wakes a thread sleeping 1 ms at a time on the load generator's vCPU
-            # (3), through this path's runs.
             hist = f"/tmp/wake-{len(wake)}.hist"
             machine.succeed(
                 f"cyclictest -q -m -t1 -a3 -p0 -i1000 -h100000 --histfile={hist} "
@@ -169,7 +133,6 @@ in
         broken = {"failed", "errors", "work_mismatch", "loadgen_failed", "netem_overdrop", "reordered"}
 
         def strip(v):
-            # The serialised histograms are long and say nothing in a log.
             if isinstance(v, dict):
                 return {k: strip(x) for k, x in v.items() if k != "hdr"}
             if isinstance(v, list):
@@ -194,8 +157,6 @@ in
                 (m["k"] == plan["k"], f"k {m['k']} against the trace's {plan['k']}"),
                 (t["missing"] == 0 and t["unexpected"] == 0 and t["arrived"] == t["sent"], f"targets {t}"),
                 (h["returning_sessions"] == plan["returning_sessions"] > 0, f"returning {h}"),
-                # A returning user resumes with the ticket of its last connection; one whose
-                # earlier session is still open when it returns has none yet.
                 (h["resumed"] >= 0.9 * h["returning_sessions"], f"resumed {h}"),
                 (h["resumed"] <= h["tickets_offered"], f"resumed without a ticket {h}"),
             ]
@@ -211,9 +172,7 @@ in
             if r["path"]["name"] != "lan":
                 checks.append((r["path"]["rtt_ms"] == 20, f"path {r['path']}"))
                 checks.append((r["network"]["netem"]["to_client"]["sent"] > 0, "nothing crossed netem"))
-                # A delayed path waits for the window's last sessions, up to 40 round trips more.
                 checks.append((10 < r["drain_s"] <= 10.8, f"drain {r['drain_s']} s"))
-                # The round trips move completions across the window's ends, not out of the run.
                 checks.append((0.5 * plan["requests"] < r["ideal_requests"], f"{r['ideal_requests']} requests on an ideal server"))
             return [why for ok, why in checks if not ok]
 
@@ -237,8 +196,6 @@ in
         assert not failed, "\n".join(failed)
 
     with subtest("calibration, a mix ladder, the full run's plan and deadline, and the page"):
-        # Rates stay low: the VM's late timers would decide any capacity, so this checks what the
-        # commands do and record, not what they measure.
         short = "--warmup 1 --duration 4 --drain 5 --lag-limit-us 100000 --quiet-wait 0"
         ladders = "/home/bench/ladders.json"
         missing = machine.fail(bench(f"mix --servers upstreamer --paths lan --protocols h1 --profile ${profile} --ladders {ladders}") + " 2>&1")
@@ -248,17 +205,12 @@ in
             f"--ladders {ladders} --label vmcal {short}"
         )))
         data = json.loads(read(ladders))
-        # h3 runs against the sink's QUIC side, which a page's burst of requests can leave
-        # without send capacity for a response head.
         for protocol in ("h1", "h3"):
             lan = data["ladders"]["custom:p=1:o=2:l=3"]["lan"].get(protocol)
             assert lan, f"no {protocol} ladder: {data}"
-            # A ladder starts at 2000 requests/s, or is its top alone when that is lower.
             assert lan["top"] in (46.875, 62.5) and lan["rungs"] == [lan["top"]], lan
             assert lan["slo_p99_ms"] == 1000, lan
 
-        # A lossy path: the drain waits for the window's last sessions at the loss-limited rate,
-        # and the cell's latency limit is twice the client's own p99 there, at least 1 s.
         lossy = "custom:rtt=20:loss=0.5"
         print(machine.succeed(bench(
             f"calibrate --paths {lossy} --protocols h1 --reps 1 --from 50 --steps 1 --profile ${profile} "
@@ -274,7 +226,6 @@ in
             assert r["drain_s"] > 5 and r["slo_p99_ms"] >= 1000, r
         assert sum(r["network"]["netem"]["to_client"]["dropped"] for r in runs) > 0, "netem dropped nothing"
 
-        # --retries 0: a disturbed climb stays as it ran, so each server has exactly one.
         print(machine.succeed(bench(
             f"mix --servers upstreamer,nginx --paths lan --protocols h1 --reps 1 --rates 50,100 --profile ${profile} "
             f"--label vmmix --retries 0 {short}"
@@ -286,8 +237,6 @@ in
             every = [r for r in rungs if r["server"] == server]
             print(server, [(r["rung"], r["narrowing"], r["rate_target"], r["sustained"], r["flags"]) for r in every])
             mine = [r for r in every if not r["narrowing"]]
-            # One server start climbs the rungs in order, each with its own window, and stops
-            # at the first one not sustained or disturbed.
             assert len({r["climb"] for r in every}) == 1, "a second climb"
             assert len({r["run_dir"] for r in mine}) == 1, "a server restarted between rungs"
             assert [r["rung"] for r in mine] == list(range(len(mine))) and mine, mine
@@ -295,7 +244,6 @@ in
             assert len(mine) == (2 if stop is None else stop + 1), mine
             if not noise & set(mine[0]["flags"]):
                 assert mine[0]["sustained"], f"{server} did not sustain 50/s: {mine[0]['flags']}"
-            # What lies between the two rungs is tried on servers of their own.
             close = [r for r in every if r["narrowing"]]
             assert len({r["run_dir"] for r in close}) == len(close), close
             assert all(50 < r["rate_target"] < 100 for r in close), close

@@ -1,13 +1,3 @@
-# The profile for a profile-guided build. The instrumented build serves a short loopback load
-# shaped like a fleet host's traffic (HTTP/1.1 cleartext and over TLS, full handshakes, large
-# responses and uploads, HTTP/2, HTTP/3, static files, browsers that open a connection for a few
-# requests) through a local origin, and the counters it writes on exit are merged into one profile. It is made from the same source as the build that
-# uses it, so it always matches the code it optimises.
-#
-# Each load is a fixed number of requests, never a duration: how many requests a duration holds
-# depends on how busy the build machine is, and so would the profile's weights and with them the
-# optimiser's choices. With fixed counts two builds of one source train on the same work, and
-# their counters differ only where scheduling does (how often a socket read would block).
 {
   pkgs,
   craneLib,
@@ -41,7 +31,6 @@ pkgs.runCommand "upstreamer.profdata"
     head -c 1024 /dev/zero | tr '\0' a > www/small.html
     head -c 1048576 /dev/zero > upload
 
-    # Certificate paths that do not exist: the TLS sites serve a self-signed certificate.
     tls='"cert": "missing.pem", "key": "missing.key", "redirectHttp": false'
     cat > upstreamer.json <<EOF
     {
@@ -72,9 +61,6 @@ pkgs.runCommand "upstreamer.profdata"
     done
     [ -n "$ready" ] || { echo "upstreamer did not answer" >&2; exit 1; }
 
-    # load N ARGS...: N requests from h2load, every one answered 2xx. The counts keep the mix
-    # of a few seconds of each load on a build machine: weights close to the hot paths' share
-    # of a busy host's work. Every client sends SNI localhost.
     load() {
       n=$1
       shift

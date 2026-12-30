@@ -16,7 +16,6 @@
           {
             name = "fixtures";
             help = "rewrite tests/fixtures/config from the example hosts in nix/examples";
-            # checks.module-eval fails while a fixture differs from what the module emits.
             command = ''
               set -eu
               cd "$PRJ_ROOT"
@@ -28,8 +27,6 @@
         ];
       };
 
-      # `nix develop .#fuzz`: the nightly toolchain and cargo-fuzz, for fuzz/ (see
-      # fuzz/README.md).
       devshells.fuzz = {
         motd = "";
         packages = [

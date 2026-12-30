@@ -1,11 +1,3 @@
-# Certificates issued in process (`tls.acme`) by a test ACME server. `acme` runs pebble, whose
-# certificates live 45 seconds and whose front end rejects a tenth of the nonces; `server` runs
-# upstreamer with two hosts, one validated over HTTP-01 and one over TLS-ALPN-01.
-#
-# The server boots before the ACME server, so the first orders fail and are retried a minute
-# later, as on a host whose CA is not reachable yet. Then: the issued chains served without a
-# restart, private state files, a renewal two thirds into the certificate's life, and a restart
-# that serves the stored certificates from its first handshake.
 {
   pkgs,
   lib,
@@ -59,15 +51,11 @@ in
       {
         imports = [ module ];
         networking.hosts."127.0.0.1" = lib.attrNames names;
-        # The ACME client verifies pebble's front end against the system trust store.
         security.pki.certificateFiles = [ nodes.acme.test-support.acme.caCert ];
         environment.systemPackages = [ pkgs.openssl ];
 
         services.upstreamer = {
           enable = true;
-          # Sites in the config's own schema replace the module's virtual hosts. This host is
-          # never served: it gives the module the ports the sites below listen on, which the
-          # build-time check compares with the ones the compiler derives.
           virtualHosts."ports.example.test".tls = {
             certFile = "${tls}/cert.pem";
             keyFile = "${tls}/key.pem";
