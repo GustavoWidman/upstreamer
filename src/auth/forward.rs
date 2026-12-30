@@ -1,9 +1,9 @@
-use super::{Refusal, remove, spells};
+use super::{Refusal, remove};
 use crate::body::{Body, RequestBody};
 use crate::exchange::{ASpan, Auth, Exchange};
 use crate::interim::Interim;
 use crate::log::debug;
-use crate::msg::{Fields, Known, ResponseHead};
+use crate::msg::{Fields, Known, ResponseHead, spells};
 use crate::pipeline::Response;
 use crate::plan::{CLIENT_FIELDS, ForwardPlan};
 use crate::proxy::{self, ProxyError};

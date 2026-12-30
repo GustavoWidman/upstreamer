@@ -1,9 +1,8 @@
 use super::super::{Compiler, Ctx, Where};
 use super::unwritable;
-use crate::auth::folded;
 use crate::auth::password::{self, Hash, holds_hash};
 use crate::config::auth::BasicAuthSpec;
-use crate::msg::{HeaderName, Known};
+use crate::msg::{HeaderName, Known, folded};
 use crate::plan::{BasicPlan, User};
 use std::path::Path;
 use std::sync::Arc;

@@ -1,9 +1,9 @@
 mod basic;
 
 use super::{Compiler, Ctx, Where};
-use crate::auth::{Identity, folded};
+use crate::auth::Identity;
 use crate::config::auth::{Copy, Denied, ForwardAuthSpec};
-use crate::msg::{HeaderName, Known, RequestHead, Version};
+use crate::msg::{HeaderName, Known, RequestHead, Version, folded};
 use crate::plan::template::Scope;
 use crate::plan::{
     Action, Block, CopyPlan, ForwardPlan, HeaderOp, OriginId, ProxyPlan, Target, client_field,
