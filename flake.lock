@@ -40,20 +40,19 @@
         "nixpkgs": [
           "nixpkgs"
         ],
-        "rust-overlay": "rust-overlay",
-        "systemd-boot-assets": "systemd-boot-assets"
+        "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1798092798,
-        "narHash": "sha256-/Bm9QfVY54ej/VPajAXiu0JUxjxw1zyTSe/geeL4dRY=",
+        "lastModified": 1798590336,
+        "narHash": "sha256-aq8ZQ3HHFJ98pq9Sd4zUkw/ENJWAqnHjO7neGl4W93w=",
         "owner": "GustavoWidman",
         "repo": "epitaph-os",
-        "rev": "2f3bc6d73408bc7346d274c81831dddcfba3ad63",
+        "rev": "58f71b8ce3bdbbd4c80052bee5e0cbce56dd3d4b",
         "type": "github"
       },
       "original": {
         "owner": "GustavoWidman",
-        "ref": "v0.249.0",
+        "ref": "v0.286.0",
         "repo": "epitaph-os",
         "type": "github"
       }
@@ -123,11 +122,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797701612,
-        "narHash": "sha256-vsrt3LMW0FZYh1oYJD2IWq3IHsS3ec9Js1DhaBrWd3U=",
+        "lastModified": 1798249372,
+        "narHash": "sha256-yM6W4sQ/zq3zhPxuGWHf+3YWEmdH2kLDiOzrBLToFt4=",
         "owner": "nix-community",
         "repo": "home-manager",
-        "rev": "3c830b3ed879d0919da958ec9f3e30ab54e736bc",
+        "rev": "b6cc56a63aff4bbf35f9b147820d3ff55a4acdce",
         "type": "github"
       },
       "original": {
@@ -245,31 +244,6 @@
       "original": {
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "type": "github"
-      }
-    },
-    "systemd-boot-assets": {
-      "inputs": {
-        "flake-utils": [
-          "epitaph",
-          "flake-utils"
-        ],
-        "nixpkgs": [
-          "epitaph",
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1795874365,
-        "narHash": "sha256-HfEIUGMyyKcGcSRi+DbvvUP7IUiRcG59hzy6mVKwaiA=",
-        "owner": "GustavoWidman",
-        "repo": "systemd-boot-assets",
-        "rev": "3cce280116a74eb591e19c2784d9c40da2d7a43d",
-        "type": "github"
-      },
-      "original": {
-        "owner": "GustavoWidman",
-        "repo": "systemd-boot-assets",
         "type": "github"
       }
     },

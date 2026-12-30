@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "abi"
 version = "0.0.0"
-source = "git+https://github.com/GustavoWidman/epitaph-os?rev=2f3bc6d73408bc7346d274c81831dddcfba3ad63#2f3bc6d73408bc7346d274c81831dddcfba3ad63"
+source = "git+https://github.com/GustavoWidman/epitaph-os?rev=58f71b8ce3bdbbd4c80052bee5e0cbce56dd3d4b#58f71b8ce3bdbbd4c80052bee5e0cbce56dd3d4b"
 
 [[package]]
 name = "aho-corasick"
@@ -330,7 +330,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 [[package]]
 name = "epitaph"
 version = "0.0.0"
-source = "git+https://github.com/GustavoWidman/epitaph-os?rev=2f3bc6d73408bc7346d274c81831dddcfba3ad63#2f3bc6d73408bc7346d274c81831dddcfba3ad63"
+source = "git+https://github.com/GustavoWidman/epitaph-os?rev=58f71b8ce3bdbbd4c80052bee5e0cbce56dd3d4b#58f71b8ce3bdbbd4c80052bee5e0cbce56dd3d4b"
 dependencies = [
  "abi",
 ]
