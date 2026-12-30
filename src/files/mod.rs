@@ -201,12 +201,11 @@ fn serve_with(
         }
         head.fields.push(b"accept-ranges", b"bytes");
         if status == Status::PARTIAL_CONTENT {
-            let mut buf = [0u8; 64];
-            let value = fmt(
-                &mut buf,
-                format_args!("bytes {}-{}/{}", range.start, range.end - 1, content.len),
+            let mut buf = [0u8; CONTENT_RANGE_MAX];
+            head.fields.push(
+                b"content-range",
+                content_range(&mut buf, &range, content.len),
             );
-            head.fields.push(b"content-range", value);
         }
         head.vary_accept_encoding = vary;
         return Ok(local(head, body(content, range)));
@@ -277,6 +276,20 @@ fn local(head: crate::msg::ResponseHead, body: Body) -> Response {
         local: true,
         original: None,
     }
+}
+
+/// `bytes 0-499/1234` with three numbers of 20 digits, the most that a `u64` has.
+const CONTENT_RANGE_MAX: usize = "bytes -/".len() + 3 * 20;
+
+fn content_range<'b>(
+    buf: &'b mut [u8; CONTENT_RANGE_MAX],
+    range: &Range<u64>,
+    len: u64,
+) -> &'b [u8] {
+    fmt(
+        buf,
+        format_args!("bytes {}-{}/{len}", range.start, range.end - 1),
+    )
 }
 
 fn fmt<'b>(buf: &'b mut [u8], args: std::fmt::Arguments<'_>) -> &'b [u8] {
@@ -673,6 +686,15 @@ mod tests {
         headers: &[(&str, &str)],
     ) -> Result<Served, u16> {
         serve_in(options, root, &mut request("GET", target, headers), catalog)
+    }
+
+    #[test]
+    fn a_content_range_has_room_for_a_file_of_any_size() {
+        let mut buf = [0u8; CONTENT_RANGE_MAX];
+        assert_eq!(
+            content_range(&mut buf, &(u64::MAX - 1..u64::MAX), u64::MAX),
+            b"bytes 18446744073709551614-18446744073709551614/18446744073709551615"
+        );
     }
 
     #[test]
