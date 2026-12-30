@@ -1,6 +1,3 @@
-//! What the tests of auth steps share: origins that note what they are told, and requests that go
-//! to the proxy over every protocol.
-
 use super::clients::{Fetched, H2, H3, reserve_udp};
 use super::{Origin, Proxy, Request, Reserved, Response};
 use base64ct::{Base64Bcrypt, Encoding};
@@ -9,7 +6,6 @@ use std::sync::{Arc, Mutex};
 
 pub const HOST: &str = "auth.test";
 
-/// A server that notes the requests it gets.
 pub struct Noting {
     pub origin: Origin,
     pub seen: Arc<Mutex<Vec<Request>>>,
@@ -28,7 +24,6 @@ impl Noting {
         Noting { origin, seen }
     }
 
-    /// An origin whose responses are the heads it got.
     pub fn echo() -> Noting {
         Noting::answering(|request| answer("200 OK", "", &request.head))
     }
@@ -46,7 +41,6 @@ impl Noting {
     }
 }
 
-/// A response with `lines` (separated by `\n`) and a Content-Length.
 pub fn answer(status: &str, lines: &str, body: &str) -> Vec<u8> {
     let mut out = format!("HTTP/1.1 {status}\r\n");
     for line in lines.lines() {
@@ -59,7 +53,6 @@ pub fn answer(status: &str, lines: &str, body: &str) -> Vec<u8> {
     format!("{out}\r\n{body}").into_bytes()
 }
 
-/// Every value of the field `name` in a head.
 pub fn values<'a>(head: &'a str, name: &str) -> Vec<&'a str> {
     let fields = head.lines().skip(1).filter_map(|line| line.split_once(':'));
     fields
@@ -68,8 +61,6 @@ pub fn values<'a>(head: &'a str, name: &str) -> Vec<&'a str> {
         .collect()
 }
 
-/// The proxy serving one site over HTTP/1.1 on `proxy.addr`, and over HTTP/2 and HTTP/3 on
-/// `port`.
 pub struct Everywhere {
     pub proxy: Proxy,
     pub port: Reserved,
@@ -100,7 +91,6 @@ pub fn everywhere(routes: Value, errors: Value) -> Everywhere {
 }
 
 impl Everywhere {
-    /// The answers to one request without a body, over HTTP/1.1, HTTP/2 and HTTP/3.
     pub async fn fetch(&self, method: &str, path: &str, lines: &str) -> Vec<Fetched> {
         let old = ask(&self.proxy, method, path, lines);
         let mut headers = http::HeaderMap::new();
@@ -131,7 +121,6 @@ impl Everywhere {
     }
 }
 
-/// One request on a connection of its own.
 pub fn ask(proxy: &Proxy, method: &str, path: &str, lines: &str) -> Response {
     let mut client = proxy.client();
     let lines: String = lines.lines().map(|line| format!("{line}\r\n")).collect();
@@ -148,7 +137,6 @@ pub fn get(proxy: &Proxy, path: &str, lines: &str) -> Response {
     ask(proxy, "GET", path, lines)
 }
 
-/// The bcrypt hash of `password`.
 pub fn hash(cost: u32, password: &str) -> String {
     let salt = *b"salt of 16 bytes";
     let made = bcrypt::bcrypt(cost, salt, format!("{password}\0").as_bytes());
@@ -156,7 +144,6 @@ pub fn hash(cost: u32, password: &str) -> String {
     format!("$2b${cost:02}${}{}", code(&salt), code(&made[..23]))
 }
 
-/// The request line that logs `name` in with `password`.
 pub fn login(name: &str, password: &str) -> String {
     let coded = super::base64(format!("{name}:{password}").as_bytes());
     format!("Authorization: Basic {coded}")

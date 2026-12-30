@@ -1,9 +1,4 @@
 #!/bin/bash
-# Runs serve.sh in containers of plain distributions, old and new, all at once: glibc and musl,
-# with and without a CA bundle, and one with nothing but a shell. The proxy finds its origin through
-# docker's DNS server, so each resolves a name the way its own configuration says.
-#
-#   distributions.sh <upstreamer> <curl>
 set -euo pipefail
 
 images=(

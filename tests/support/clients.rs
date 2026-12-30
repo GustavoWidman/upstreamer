@@ -1,7 +1,3 @@
-//! Clients that speak TLS, HTTP/2 and HTTP/3 to the proxy. Certificates are not verified (a
-//! site without its certificate files answers with a self-signed one); the chain a server sent
-//! is returned for tests that check which certificate is served.
-
 use super::{PATIENCE, Reserved};
 use bytes::{Buf, Bytes};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -33,7 +29,6 @@ pub fn reserve_udp() -> Reserved {
     }
 }
 
-/// A UDP socket bound to `addr` with SO_REUSEADDR and SO_REUSEPORT, as the proxy binds its own.
 fn reusable_udp(addr: SocketAddr) -> io::Result<socket2::Socket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
@@ -43,7 +38,6 @@ fn reusable_udp(addr: SocketAddr) -> io::Result<socket2::Socket> {
     Ok(socket)
 }
 
-/// The certificate chain `addr` serves for `host`, from a full TLS handshake.
 pub fn served_chain(addr: SocketAddr, host: &str) -> Vec<CertificateDer<'static>> {
     let io = TlsStream::connect_blocking(addr, host, &[b"http/1.1"]);
     io.tls
@@ -52,7 +46,6 @@ pub fn served_chain(addr: SocketAddr, host: &str) -> Vec<CertificateDer<'static>
         .to_vec()
 }
 
-/// A status and a body.
 #[derive(Debug)]
 pub struct Reply {
     pub status: u16,
@@ -65,7 +58,6 @@ impl Reply {
     }
 }
 
-/// A status, the response's fields and its body.
 #[derive(Debug)]
 pub struct Fetched {
     pub status: u16,
@@ -79,8 +71,6 @@ impl Fetched {
     }
 }
 
-/// One `GET` over HTTP/1.1 on TLS, on a connection of its own; the response must carry a
-/// Content-Length.
 pub fn h1_tls_get(addr: SocketAddr, host: &str, path: &str) -> io::Result<Reply> {
     let mut io = TlsStream::connect_blocking_checked(addr, host, &[b"http/1.1"])?;
     io.write_all(
@@ -90,7 +80,6 @@ pub fn h1_tls_get(addr: SocketAddr, host: &str, path: &str) -> io::Result<Reply>
     read_h1_response(&mut io)
 }
 
-/// One HTTP/1.1 response with a Content-Length from `io`.
 pub fn read_h1_response(io: &mut impl Read) -> io::Result<Reply> {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 16384];
@@ -123,7 +112,6 @@ pub fn read_h1_response(io: &mut impl Read) -> io::Result<Reply> {
     Ok(Reply { status, body })
 }
 
-/// An HTTP/2 connection; its connection task runs on the caller's tokio runtime.
 pub struct H2 {
     pub send: h2::client::SendRequest<Bytes>,
     host: String,
@@ -144,7 +132,6 @@ impl H2 {
         })
     }
 
-    /// Sends `GET path`; the returned future reads the whole response.
     pub async fn start_get(
         &mut self,
         path: &str,
@@ -173,14 +160,10 @@ impl H2 {
         self.start_get(path).await?.await
     }
 
-    /// Sends `request` with no body and reads the whole response. A stream the server resets
-    /// is an error, wherever the reset came.
     pub async fn fetch(&mut self, request: http::Request<()>) -> Result<Fetched, h2::Error> {
         self.fetch_interim(request, |_| {}).await
     }
 
-    /// [`H2::fetch`], handing `interim` each interim (1xx) response as it arrives, ahead of
-    /// the final one.
     pub async fn fetch_interim(
         &mut self,
         request: http::Request<()>,
@@ -205,7 +188,6 @@ impl H2 {
         })
     }
 
-    /// Opens a POST to `path`, whose body the caller sends. `length` declares the body's length.
     pub async fn start_post(
         &mut self,
         path: &str,
@@ -215,8 +197,6 @@ impl H2 {
         self.send.send_request(post(self.uri(path), length), false)
     }
 
-    /// POSTs `body` and reads the whole response. A server may answer before it has the whole
-    /// body, so a body cut short is not an error.
     pub async fn post(
         &mut self,
         path: &str,
@@ -230,18 +210,15 @@ impl H2 {
         read_h2(response).await
     }
 
-    /// `https://host/path` on this connection's host.
     pub fn uri(&self, path: &str) -> String {
         format!("https://{}{path}", self.host)
     }
 }
 
-/// An HTTP/3 connection on a UDP socket of its own.
 pub struct H3 {
     send: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     pub endpoint: quinn::Endpoint,
     authority: String,
-    /// Resolves with the error that ended the connection.
     pub closed: tokio::task::JoinHandle<h3::error::ConnectionError>,
 }
 
@@ -276,7 +253,6 @@ impl H3 {
         })
     }
 
-    /// Sends `GET path`; the returned future reads the whole response.
     pub async fn start_get(
         &mut self,
         path: &str,
@@ -307,13 +283,10 @@ impl H3 {
         self.start_get(path).await?.await
     }
 
-    /// Sends `request` with no body and reads the whole response.
     pub async fn fetch(&mut self, request: http::Request<()>) -> Result<Fetched, String> {
         self.fetch_interim(request, |_| {}).await
     }
 
-    /// [`H3::fetch`], handing `interim` each interim (1xx) response as it arrives, ahead of
-    /// the final one.
     pub async fn fetch_interim(
         &mut self,
         request: http::Request<()>,
@@ -343,7 +316,6 @@ impl H3 {
         })
     }
 
-    /// [`H2::post`] over HTTP/3.
     pub async fn post(&mut self, path: &str, body: &[u8], declared: bool) -> Result<Reply, String> {
         let request = post(self.uri(path), declared.then_some(body.len()));
         let mut stream = self
@@ -365,7 +337,6 @@ impl H3 {
         })
     }
 
-    /// `https://host:port/path` on this connection's authority.
     pub fn uri(&self, path: &str) -> String {
         format!("https://{}{path}", self.authority)
     }
@@ -379,7 +350,6 @@ fn post(uri: String, length: Option<usize>) -> http::Request<()> {
     request.body(()).unwrap()
 }
 
-/// The whole response of an HTTP/2 request.
 pub async fn read_h2(response: h2::client::ResponseFuture) -> Result<Reply, h2::Error> {
     let (parts, mut recv) = response.await?.into_parts();
     let mut body = Vec::new();
@@ -402,7 +372,6 @@ pub fn client_config(alpn: &[&[u8]]) -> Arc<rustls::ClientConfig> {
     client_config_for(alpn, rustls::DEFAULT_VERSIONS)
 }
 
-/// [`client_config`] for a client that offers only `versions`.
 pub fn client_config_for(
     alpn: &[&[u8]],
     versions: &[&'static rustls::SupportedProtocolVersion],
@@ -417,8 +386,6 @@ pub fn client_config_for(
     Arc::new(config)
 }
 
-/// A rustls client connection over a TCP socket: blocking for HTTP/1.1, and through tokio's
-/// traits for the `h2` client.
 pub struct TlsStream<S> {
     pub sock: S,
     pub tls: rustls::ClientConnection,
@@ -461,7 +428,6 @@ impl Write for TlsStream<TcpStream> {
 }
 
 impl TlsStream<tokio::net::TcpStream> {
-    /// Handshakes blocking, then hands the socket to tokio.
     pub fn connect_tokio(
         addr: SocketAddr,
         host: &str,
@@ -475,7 +441,6 @@ impl TlsStream<tokio::net::TcpStream> {
         })
     }
 
-    /// Writes out every record rustls has ready.
     fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.tls.wants_write() {
             let mut io = Polled {
@@ -492,7 +457,6 @@ impl TlsStream<tokio::net::TcpStream> {
     }
 }
 
-/// A tokio socket as `Read + Write` for rustls, inside a poll: not ready is `WouldBlock`.
 struct Polled<'a, 'b> {
     sock: &'a mut tokio::net::TcpStream,
     cx: &'a mut Context<'b>,

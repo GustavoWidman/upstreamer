@@ -1,9 +1,3 @@
-//! `upstreamer::check` on the configs the NixOS module emits for the example hosts
-//! (`tests/fixtures/config`, kept equal to the module's output by the flake's `module-eval`
-//! check) and on generated route fragments (`tests/fixtures/site/upstreamer`, whose `@out@`
-//! stands for the site package's store path). Then one config per diagnostic the compiler
-//! reports, each located by its JSON pointer.
-
 use std::path::{Path, PathBuf};
 
 use upstreamer::{CheckInput, ExpectedPorts, check};
@@ -30,8 +24,6 @@ fn messages(diagnostics: &[upstreamer::Diagnostic]) -> Vec<String> {
     diagnostics.iter().map(ToString::to_string).collect()
 }
 
-/// The emitted configs include the site fragments by their store path. The copy of that
-/// store path in the fixtures stands in for it, so the check does not depend on the store.
 fn with_local_includes(path: &Path) -> PathBuf {
     let text = std::fs::read_to_string(path).unwrap();
     let store = store_prefix(&text);
@@ -50,7 +42,6 @@ fn with_local_includes(path: &Path) -> PathBuf {
     out
 }
 
-/// `/nix/store/<hash>-example-site-fragments`, if the config includes from it.
 fn store_prefix(text: &str) -> Option<String> {
     let start = text.find("/nix/store/")?;
     let end =
@@ -419,7 +410,6 @@ fn warnings_do_not_fail_a_check() {
 
 const UPSTREAMER: &str = env!("CARGO_BIN_EXE_upstreamer");
 
-/// The same document as TOML, through `upstreamer convert`.
 fn convert_to_toml(json: &str) -> String {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
@@ -437,8 +427,6 @@ fn convert_to_toml(json: &str) -> String {
     String::from_utf8(out.stdout).unwrap()
 }
 
-/// What `check` reports for `text` written as `config.<extension>`, one diagnostic per line,
-/// without the file's path.
 fn diagnostics_of(extension: &str, text: &str) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(format!("config.{extension}"));
@@ -455,8 +443,6 @@ fn diagnostics_of(extension: &str, text: &str) -> Vec<String> {
         .collect()
 }
 
-/// `message (line L, column C)` as `(message, Some((L, C)))`; a message without a position
-/// as `(message, None)`.
 fn split_position(diagnostic: &str) -> (String, Option<(usize, usize)>) {
     let Some(open) = diagnostic.rfind(" (line ") else {
         return (diagnostic.to_owned(), None);
@@ -472,9 +458,6 @@ fn split_position(diagnostic: &str) -> (String, Option<(usize, usize)>) {
     }
 }
 
-/// Twenty mistakes: the config as JSON, the pointer it is reported at, and what the first
-/// diagnostic says after `<site>/<step>: `. A schema error and a compiler error each appear in
-/// both formats with the same words.
 fn corpus() -> Vec<(&'static str, String, &'static str, &'static str)> {
     let at = |routes: &str| {
         format!(
@@ -669,8 +652,6 @@ fn the_same_mistake_gives_the_same_diagnostics_in_json_and_toml() {
     }
 }
 
-/// The line and column of the first `needle` in `text`, 1-based: where a diagnostic about that
-/// text must point.
 fn where_is(text: &str, needle: &str) -> (usize, usize) {
     let at = text
         .find(needle)
@@ -682,7 +663,6 @@ fn where_is(text: &str, needle: &str) -> (usize, usize) {
 
 #[test]
 fn a_toml_diagnostic_names_the_line_and_column_of_its_value() {
-    // (the document, the pointer it must be reported at, the text where the report must point)
     let cases: [(&str, &str, &str); 6] = [
         (
             "version = 1\n\n[[sites]]\nname = 'shop'\nhosts = ['shop.example']\n\n\
@@ -788,9 +768,6 @@ fn check_example(name: &str) {
     );
 }
 
-/// Every example the binary prints passes `check` without a warning, the ones that use balancing,
-/// limits, trusted proxies, in-process ACME and discovery included. Discovery needs the
-/// `kubernetes` feature; without it `check` says so.
 #[test]
 fn every_example_passes() {
     for name in [

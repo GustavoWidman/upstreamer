@@ -1,6 +1,3 @@
-# The heimdall flake's NixOS module, as far as it touches the proxy: the web app from its build
-# directory with content-hash ETags and security headers, and /api proxied to the server. It
-# replaces `share/heimdall/heimdall.caddy` (../caddy/heimdall.caddy).
 { config, lib, ... }:
 let
   cfg = config.services.heimdall;

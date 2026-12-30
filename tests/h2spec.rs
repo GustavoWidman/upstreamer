@@ -1,10 +1,3 @@
-//! h2spec (summerwind/h2spec), the HTTP/2 conformance suite, against the real binary over TLS
-//! with ALPN h2: every case, strict ones included, on a route the proxy answers itself and on
-//! a route proxied to an HTTP/1.1 origin.
-//!
-//! h2spec is taken from `H2SPEC`, else from `PATH`. Without it the test skips, unless
-//! `UPSTREAMER_REQUIRE_H2SPEC` is set, as CI sets it.
-
 mod support;
 
 use serde_json::json;
@@ -13,16 +6,12 @@ use std::net::TcpStream;
 use std::process::{Command, Stdio};
 use support::{Origin, Proxy, Reserved};
 
-/// Cases (`<spec>/<section>/<n>`, as h2spec numbers them) that may fail, each with the RFC
-/// 9113 or RFC 7541 text that makes the expected behaviour wrong. A listed case that passes
-/// fails the test, so the list holds only what still differs.
 const EXCLUDED: &[(&str, &str)] = &[];
 
 /// Larger than the 65,535-byte initial flow-control window, so the WINDOW_UPDATE cases
 /// (RFC 9113 section 6.9) see the response stall and resume.
 const BODY_LEN: usize = 128 * 1024;
 
-/// h2spec waits this long for each expected frame before it fails the case.
 const CASE_TIMEOUT_SECS: &str = "5";
 
 fn h2spec() -> Option<String> {
@@ -38,8 +27,6 @@ fn h2spec() -> Option<String> {
     found.then(|| "h2spec".to_owned())
 }
 
-/// An origin that drains each request's body, then answers with `BODY_LEN` bytes. A
-/// connection the proxy abandons mid-request (h2spec resets streams) only ends its thread.
 fn origin() -> Origin {
     Origin::start(|stream, _| {
         let mut writer = stream.try_clone().unwrap();
@@ -61,8 +48,6 @@ fn origin() -> Origin {
     })
 }
 
-/// Reads one request head and its body. `None` at end of stream or on any error; else
-/// whether the request was a HEAD.
 fn drain_request(reader: &mut BufReader<TcpStream>) -> Option<bool> {
     let mut line = String::new();
     let mut head_only = None;
@@ -116,10 +101,8 @@ fn skip(reader: &mut BufReader<TcpStream>, n: u64) -> Option<()> {
     (copied == n).then_some(())
 }
 
-/// One case from h2spec's JUnit report.
 #[derive(Debug)]
 struct Case {
-    /// `<spec>/<section>/<n>`, as h2spec takes it on its command line.
     id: String,
     title: String,
     passed: bool,
@@ -189,7 +172,6 @@ fn junit_reports_number_cases_within_their_section() {
     );
 }
 
-/// Runs every h2spec case against `path` and returns the report's cases.
 fn run(h2spec: &str, port: u16, path: &str) -> Vec<Case> {
     let dir = tempfile::tempdir().unwrap();
     let report = dir.path().join("h2spec.xml");
@@ -220,8 +202,6 @@ fn run(h2spec: &str, port: u16, path: &str) -> Vec<Case> {
     cases
 }
 
-/// The cases whose outcome differs from [`EXCLUDED`]: failures not listed, and listed cases
-/// that pass.
 fn unexpected(cases: &[Case]) -> Vec<String> {
     let mut found: Vec<_> = cases
         .iter()
@@ -251,8 +231,6 @@ fn h2spec_passes_on_a_local_route_and_a_proxied_route() {
         return;
     };
     let origin = origin();
-    // h2spec connects to a host name and sends it as the SNI; the proxy refuses a handshake
-    // without one.
     let sites = json!([{
         "name": "h2spec",
         "hosts": ["localhost"],

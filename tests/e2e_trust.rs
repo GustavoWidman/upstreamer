@@ -1,7 +1,3 @@
-//! Trusted proxies through the real binary: the client address a trusted peer forwards
-//! reaches `{remote_host}`, the access log and the `X-Forwarded-For` the origin reads, while
-//! an untrusted peer's headers change nothing. Every test connects from 127.0.0.1.
-
 mod support;
 
 use serde_json::{Value, json};
@@ -9,8 +5,6 @@ use std::path::Path;
 use support::clients::{H2, reserve_udp};
 use support::{Origin, Proxy, eventually, ok};
 
-/// A proxy that forwards to `origin`, naming the client and the peer in headers the origin
-/// echoes back, and trusting `from` for `header`.
 fn proxy(origin: &Origin, from: &[&str], header: &str) -> Proxy {
     Proxy::start_with(
         json!([{
@@ -29,7 +23,6 @@ fn echo() -> Origin {
     Origin::answering(|request| ok(&request.head))
 }
 
-/// What the origin saw: `(x-client, x-peer, x-forwarded-for)` for a request carrying `headers`.
 fn seen_by_origin(proxy: &Proxy, headers: &[(&str, &str)]) -> (String, String, String) {
     let mut request = String::from("GET / HTTP/1.1\r\nHost: test\r\n");
     for (name, value) in headers {
@@ -120,8 +113,6 @@ fn an_untrusted_peers_headers_change_nothing() {
     }
 }
 
-/// The client address fields an origin reads all name the client a trusted peer vouched
-/// for, and the peer itself when it is not trusted.
 #[test]
 fn client_address_fields_name_the_client_a_trusted_peer_vouched_for() {
     let origin = echo();

@@ -1,10 +1,3 @@
-//! Observations of one probe, normalised so that only differences that matter remain, and the
-//! comparison of Caddy's with upstreamer's.
-//!
-//! Every normalisation names what it relies on. "Tradeoffs accepted" is the section of the
-//! design rationale (`design/candidate-a/rationale.md`) that lists the deliberate differences
-//! from Caddy.
-
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -12,15 +5,11 @@ use std::io::Read;
 use super::origin::Seen;
 use super::support;
 
-/// A response as the client read it.
 pub struct Response {
-    /// 0 when no response head arrived.
     pub status: u16,
     pub head: String,
     pub body: Vec<u8>,
-    /// For an event stream: whether the first event arrived while the origin held the second.
     pub streamed: Option<bool>,
-    /// For an upgrade: whether bytes sent after the 101 came back.
     pub echoed: Option<bool>,
 }
 
@@ -37,10 +26,8 @@ impl Response {
     }
 }
 
-/// One probe's answer, normalised.
 pub struct Observation {
     pub status: u16,
-    /// Lowercase names, sorted by name; values of one name in the order they came.
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub upstream: Vec<Seen>,
@@ -48,7 +35,6 @@ pub struct Observation {
     pub echoed: Option<bool>,
 }
 
-/// One way in which Caddy and upstreamer answered a probe differently.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 #[serde(deny_unknown_fields)]
 pub struct Difference {
@@ -60,8 +46,6 @@ pub struct Difference {
 }
 
 impl Observation {
-    /// Normalises a response and what the origins read. `names` replaces addresses that
-    /// change from run to run (ports, temporary directories) with stable names.
     pub fn new(response: Response, upstream: Vec<Seen>, names: &[(String, String)]) -> Self {
         let rename = |text: &str| {
             names
@@ -100,7 +84,6 @@ impl Observation {
         }
     }
 
-    /// The observation as text, for the dump the tests write beside their failures.
     pub fn show(&self) -> String {
         let mut out = format!("{}\n", self.status);
         for (name, value) in &self.headers {
@@ -154,13 +137,6 @@ fn decoded(encoding: Option<&str>, body: Vec<u8>) -> Vec<u8> {
     if ok { out } else { body }
 }
 
-/// Fields dropped from both sides' responses, with what each relies on:
-///
-/// - `date`: the clock (the unit's brief: drop Date).
-/// - `server`: Tradeoffs accepted, "No `Server` header is sent."
-/// - `content-length`, `transfer-encoding`: RFC 9112 §6, framing delimits the message on one
-///   connection; the delivered body is compared instead.
-/// - `connection`, `keep-alive`: RFC 9110 §7.6.1, per-hop connection management.
 const DROPPED: [&str; 6] = [
     "date",
     "server",
@@ -170,10 +146,6 @@ const DROPPED: [&str; 6] = [
     "keep-alive",
 ];
 
-/// ETag values written by the build beside a file (`.etag` sidecars in `trees/`) and the
-/// origins' ETag are kept. Any other ETag is a file server's own and becomes
-/// `(server default etag)`. Relies on Tradeoffs accepted,
-/// "Default ETags differ, though sidecar ETags are identical."
 fn sidecar_etags() -> &'static BTreeSet<String> {
     static ETAGS: std::sync::OnceLock<BTreeSet<String>> = std::sync::OnceLock::new();
     ETAGS.get_or_init(|| {
@@ -203,8 +175,6 @@ fn normalise_etag(value: &str) -> String {
     }
 }
 
-/// Every Vary field merged into one, as a sorted set of lowercase tokens. Relies on Tradeoffs
-/// accepted, "The Vary token is merged."
 fn merge_vary(fields: &mut Vec<(String, String)>) {
     let tokens: BTreeSet<String> = fields
         .iter()
@@ -228,9 +198,6 @@ fn normalise_response(mut fields: Vec<(String, String)>) -> Vec<(String, String)
             *value = normalise_etag(value);
         }
     }
-    // Relies on Tradeoffs accepted, "All response header ops apply after the handler": the
-    // order of fields of different names carries no meaning, and the two servers apply
-    // header operations at different times.
     fields.sort_by(|a, b| a.0.cmp(&b.0));
     fields
 }
@@ -274,7 +241,6 @@ fn normalise_upstream(mut fields: Vec<(String, String)>) -> Vec<(String, String)
     fields
 }
 
-/// How a body is shown in a difference: its length, a hash prefix, and its start.
 fn show_body(body: &[u8]) -> String {
     if body.is_empty() {
         return "(empty)".to_owned();
@@ -329,7 +295,6 @@ fn untyped_by_host(caddy: &Observation) -> bool {
         && !caddy.headers.iter().any(|(n, _)| n == "content-type")
 }
 
-/// Every difference between Caddy's and upstreamer's observation of one probe.
 pub fn differences(
     site: &str,
     probe: &str,
@@ -421,10 +386,6 @@ pub fn differences(
     out
 }
 
-/// `known.json`: every difference the corpus shows today, grouped by cause. A group is a
-/// finding (upstreamer should change, or the fleet should decide) or an accepted difference
-/// (the rationale's Tradeoffs accepted names it). A group with `os` happens only on that
-/// operating system (`std::env::consts::OS`), where Caddy's answer depends on the host.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Group {

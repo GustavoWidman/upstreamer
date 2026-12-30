@@ -1,8 +1,3 @@
-//! The `files` step as an origin server: each test drives the real binary over a socket and
-//! holds the file server to RFC 9110 (conditional requests, validators, ranges, content
-//! negotiation, methods, and the mapping of paths to files). The ledger in
-//! `docs/conformance/files.md` names the test of each requirement.
-
 mod support;
 
 use serde_json::{Value, json};
@@ -12,20 +7,15 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use support::{Client, Proxy, Response, site};
 
-/// The mtime of every file of the tree but `store.txt`: Sun, 06 Nov 1994 08:49:37 GMT.
 const MTIME: u64 = 784_111_777;
 const MTIME_DATE: &str = "Sun, 06 Nov 1994 08:49:37 GMT";
 const SECOND_BEFORE: &str = "Sun, 06 Nov 1994 08:49:36 GMT";
 
-/// A page with a brotli and a gzip sidecar. The sidecars hold stand-in bytes: the file
-/// server sends a sidecar as it is.
 const PAGE: &[u8] = b"<!doctype html><title>page</title><p>the identity bytes of the page</p>\n";
 const PAGE_BR: &[u8] = b"the brotli sidecar of the page";
 const PAGE_GZ: &[u8] = b"the gzip sidecar of the page";
-/// 36 bytes with no sidecar.
 const PLAIN: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
-/// A served tree, `<dir>/site`, with a file outside it at `<dir>/secret`.
 struct Tree {
     dir: tempfile::TempDir,
 }
@@ -70,12 +60,10 @@ impl Tree {
             .unwrap();
     }
 
-    /// The `files` step serving the tree, with the brotli and gzip sidecars.
     fn files(&self) -> Value {
         json!({ "files": { "root": self.root(), "precompressed": ["br", "gzip"] } })
     }
 
-    /// A proxy whose one site runs `before`, then serves the tree.
     fn serve(&self, before: Value) -> Proxy {
         let mut routes = before.as_array().cloned().unwrap_or_default();
         routes.push(self.files());
@@ -83,7 +71,6 @@ impl Tree {
     }
 }
 
-/// Sends `method target` with `fields` (each ending in CRLF) and reads the response.
 fn request(client: &mut Client, method: &str, target: &str, fields: &str) -> Response {
     client.roundtrip(&format!(
         "{method} {target} HTTP/1.1\r\nHost: test\r\n{fields}\r\n"
@@ -94,7 +81,6 @@ fn get(client: &mut Client, target: &str, fields: &str) -> Response {
     request(client, "GET", target, fields)
 }
 
-/// The ETag of a response, which must have one.
 fn etag(response: &Response) -> String {
     response
         .header("etag")
@@ -356,7 +342,6 @@ fn if_modified_since_reads_every_http_date_format() {
     }
 }
 
-/// Unix seconds of an IMF-fixdate.
 fn unix_time(date: &str) -> i64 {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -1049,7 +1034,6 @@ fn a_directory_answers_with_its_index_and_without_a_redirect() {
     }
 }
 
-/// `/plain.txt/` names no file: steps that match `/plain.txt` or `*.txt` do not match it.
 #[test]
 fn a_file_is_not_found_under_its_name_with_a_slash() {
     let tree = Tree::new();
@@ -1065,7 +1049,6 @@ fn a_file_is_not_found_under_its_name_with_a_slash() {
     ] {
         assert_eq!(get(&mut client, path, "").status, 404, "{path}");
     }
-    // `tryFiles` names the file without the slash that the client sent.
     let root = tree.root();
     let proxy = Proxy::start(site(json!([
         { "tryFiles": { "root": root, "paths": ["{path}", "/plain.txt"] } },

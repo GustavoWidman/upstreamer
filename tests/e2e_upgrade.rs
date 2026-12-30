@@ -1,9 +1,3 @@
-//! A reload that finds another program file at the path the proxy was started from hands the
-//! listening sockets over to a process of that file: observed through the `NOTIFY_SOCKET`
-//! protocol, the two processes, and what clients get over HTTP/1.1, HTTP/2 and HTTP/3 while it
-//! happens. A reload is asked for by SIGHUP, or by `upstreamer reload`, which exits with what
-//! came of it.
-
 #![cfg(any(target_os = "linux", target_os = "epitaph"))]
 
 mod support;
@@ -22,8 +16,6 @@ use support::{Client, Origin, PATIENCE, Proxy, Reserved, ok};
 
 const HOST: &str = "upgraded.test";
 
-/// The program file a proxy is started from, in a directory of its own, so that another file
-/// can take its place.
 struct Program {
     path: PathBuf,
     _dir: tempfile::TempDir,
@@ -38,7 +30,6 @@ impl Program {
         Program { path, _dir: dir }
     }
 
-    /// Puts another copy of the program at the path: a different file with the same content.
     fn replace(&self) {
         let next = self.path.with_extension("next");
         std::fs::copy(env!("CARGO_BIN_EXE_upstreamer"), &next).unwrap();
@@ -46,7 +37,6 @@ impl Program {
         std::fs::rename(next, &self.path).unwrap();
     }
 
-    /// Puts a file with `content` and `mode` at the path.
     fn replace_with(&self, content: &str, mode: u32) {
         let next = self.path.with_extension("next");
         std::fs::write(&next, content).unwrap();
@@ -78,8 +68,6 @@ fn settle(path: &std::path::Path) {
     }
 }
 
-/// A cleartext site for every host on the proxy's own port and a TLS site for [`HOST`] on
-/// `tls` (TCP and QUIC), both made of `routes`.
 fn sites(dir: &tempfile::TempDir, tls: SocketAddr, routes: Value) -> Value {
     json!([
         { "name": "plain", "hosts": ["*"], "routes": routes.clone() },
@@ -98,8 +86,6 @@ fn sites(dir: &tempfile::TempDir, tls: SocketAddr, routes: Value) -> Value {
     ])
 }
 
-/// `/local` answers `/local <generation>` from the proxy; every other path is proxied to
-/// `origin`.
 fn routes(origin: &Origin, generation: u64) -> Value {
     json!([
         { "when": { "path": "/local" }, "respond": { "body": format!("/local {generation}") } },
@@ -107,18 +93,15 @@ fn routes(origin: &Origin, generation: u64) -> Value {
     ])
 }
 
-/// An origin that answers every request with its path.
 fn echo_origin() -> Origin {
     Origin::answering(|request| ok(request.line().split(' ').nth(1).unwrap_or_default()))
 }
 
-/// Whether process `pid` runs: one that exited and awaits its parent does not.
 fn runs(pid: u32) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .is_ok_and(|stat| !stat.rsplit(')').next().unwrap_or("").starts_with(" Z"))
 }
 
-/// The program file process `pid` runs.
 fn program_of(pid: u32) -> PathBuf {
     std::fs::read_link(format!("/proc/{pid}/exe")).unwrap()
 }
@@ -156,7 +139,6 @@ fn reads_udp(pid: u32, port: u16) -> bool {
         .any(|inode| inodes.contains(&inode.as_str()))
 }
 
-/// Reads the notifications of a handover that succeeds; returns the successor's process id.
 fn handed_over(proxy: &Proxy) -> u32 {
     let reloading = proxy.notification();
     assert!(
@@ -179,7 +161,6 @@ fn handed_over(proxy: &Proxy) -> u32 {
     pid
 }
 
-/// What `upstreamer reload` came to.
 struct Asked {
     code: Option<i32>,
     stdout: String,
@@ -187,9 +168,6 @@ struct Asked {
     took: Duration,
 }
 
-/// Runs `upstreamer reload` on the proxy's reload socket until it exits. The command is the
-/// program the tests are built with, whatever file is at the proxy's start path: a program
-/// that cannot serve may still be able to ask.
 fn ask(proxy: &Proxy) -> Asked {
     ask_at(&proxy.reload_socket)
 }
@@ -211,9 +189,6 @@ fn ask_at(reload_socket: &std::path::Path) -> Asked {
     }
 }
 
-/// Asks for a reload that must fail: the command exits 1 with the reason on stderr, after the
-/// proxy ended the reload towards the service manager with the same reason in its status.
-/// Returns the reason.
 fn ask_refused(proxy: &Proxy) -> String {
     let asked = ask(proxy);
     let reloading = proxy.notification();
@@ -233,7 +208,6 @@ fn ask_refused(proxy: &Proxy) -> String {
         .to_owned()
 }
 
-/// Stops the successor (the process group gets the signal) and waits until it is gone.
 fn stop_successor(proxy: &Proxy, pid: u32) {
     proxy.signal(libc::SIGTERM);
     support::eventually("the successor exits", || !runs(pid));
@@ -256,8 +230,6 @@ impl Gate {
     }
 }
 
-/// An origin whose `/slow` answers once `release` opens, after counting the request in
-/// `reached`; every other path answers at once with the path.
 fn slow_origin(reached: Arc<AtomicUsize>, release: Gate) -> Origin {
     Origin::answering(move |request| {
         let target = request
@@ -285,8 +257,6 @@ fn multi_thread_runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// One `GET` on a cleartext HTTP/1.1 connection. Returns the reply and whether the server
-/// said it closes the connection.
 fn h1_exchange(conn: &mut TcpStream, path: &str, close: bool) -> Result<(Reply, bool), String> {
     let close = if close { "Connection: close\r\n" } else { "" };
     let request = format!("GET {path} HTTP/1.1\r\nHost: plain\r\n{close}\r\n");
@@ -330,8 +300,6 @@ fn h1_connect(addr: SocketAddr) -> Result<TcpStream, String> {
     Ok(conn)
 }
 
-/// What one kind of client saw: requests answered, requests a GOAWAY left unprocessed, and
-/// every request that failed.
 #[derive(Default)]
 struct Tally {
     ok: AtomicUsize,
@@ -370,7 +338,6 @@ impl Tally {
     }
 }
 
-/// The kinds of clients a [`Load`] runs, in the order of its tallies.
 const KINDS: [&str; 7] = [
     "h1 keep-alive",
     "h1 new connection",
@@ -380,13 +347,8 @@ const KINDS: [&str; 7] = [
     "h3 streams",
     "h3 new connection",
 ];
-/// The kinds over TCP: no request of theirs may fail.
 const TCP_KINDS: std::ops::Range<usize> = 0..5;
 
-/// Clients of every kind that send requests one after another until stopped. A client on a
-/// kept connection follows what the server says about it: `Connection: close` and GOAWAY end
-/// the connection, and its next request goes on a new one. No client sends a request again;
-/// an HTTP/2 request a GOAWAY left unprocessed is counted apart (see [`refused`]).
 struct Load {
     stop: Arc<AtomicBool>,
     tallies: Arc<Vec<Tally>>,
@@ -472,8 +434,6 @@ impl Load {
                             }
                         },
                     };
-                    // A connection that takes no new stream (the server sent GOAWAY) is
-                    // replaced; the request was not sent on it.
                     if let Ok(response) = conn.start_get(path(n)).await {
                         n += 1;
                         tallies[3].record_h2(response.await);
@@ -551,7 +511,6 @@ impl Load {
         }
     }
 
-    /// Requests answered so far, per kind.
     fn answered(&self) -> Vec<usize> {
         let answered = self.tallies.iter().map(|t| t.ok.load(Ordering::Relaxed));
         answered.collect()
@@ -569,9 +528,6 @@ impl Load {
     }
 }
 
-/// Stops the clients of a test that fails while they run, before the runtime shuts down: a
-/// client whose connect then fails at once would loop without yielding, and the runtime would
-/// wait for it forever instead of letting the failure be reported.
 impl Drop for Load {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -712,8 +668,6 @@ fn requests_in_flight_finish_on_the_old_process_while_the_new_one_serves() {
         "the old process waits for its requests in flight"
     );
 
-    // The old process reads the UDP sockets while it has a QUIC connection, so a handshake
-    // begun now is answered once it lets go.
     assert!(
         reads_udp(proxy.pid(), tls.port()) && !reads_udp(new, tls.port()),
         "a datagram has one reader: the process whose QUIC connections it may belong to"
@@ -762,8 +716,6 @@ fn requests_in_flight_finish_on_the_old_process_while_the_new_one_serves() {
     stop_successor(&proxy, new);
 }
 
-/// The old process ends once the login that it hashes has its answer, and the new one, which
-/// remembers nobody, has threads of its own.
 #[test]
 fn a_login_is_answered_by_the_process_that_hashes_it() {
     let program = Program::install();
@@ -797,7 +749,6 @@ fn a_login_is_answered_by_the_process_that_hashes_it() {
     stop_successor(&proxy, new);
 }
 
-/// An origin of pages that stay fresh, which can go down. It holds a POST until `release` opens.
 struct Pages {
     origin: Origin,
     down: Arc<AtomicBool>,
@@ -806,7 +757,6 @@ struct Pages {
 }
 
 impl Pages {
-    /// More than the sockets between two processes take.
     const LARGE: usize = 30_000_000;
 
     fn start() -> Pages {
@@ -855,7 +805,6 @@ impl Pages {
         Proxy::start_program(&program.path, self.sites(), Self::top("512MiB"))
     }
 
-    /// Sends a POST, which stays at the origin.
     fn post(&self, proxy: &Proxy, path: &str) -> Client {
         let mut client = proxy.client();
         let post = format!("POST {path} HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n");
@@ -877,7 +826,6 @@ fn upgrade(program: &Program, proxy: &Proxy) -> u32 {
     handed_over(proxy)
 }
 
-/// The names of the threads of process `pid`.
 fn threads(pid: u32) -> Vec<String> {
     let tasks = std::fs::read_dir(format!("/proc/{pid}/task")).unwrap();
     let name = |task: std::io::Result<std::fs::DirEntry>| {
@@ -886,9 +834,6 @@ fn threads(pid: u32) -> Vec<String> {
     tasks.map(|task| name(task).trim().to_owned()).collect()
 }
 
-/// The new process serves what the old one had stored while the origin is down, without what the
-/// last requests of the old one change, and a client that is slow to read there gets its response
-/// whole. A process whose cache is smaller takes what fits.
 #[test]
 fn a_cache_in_memory_goes_from_process_to_process() {
     let (pages, program) = (Pages::start(), Program::install());
@@ -934,7 +879,6 @@ fn a_cache_in_memory_goes_from_process_to_process() {
     stop_successor(&proxy, third);
 }
 
-/// The range of `file` that the request asks for. Its name is what tells it from another.
 fn ranged(request: &support::Request, name: &str, file: &[u8]) -> Vec<u8> {
     let (first, last) = range(request);
     let (last, len) = (last.min(file.len() - 1), file.len());
@@ -947,15 +891,12 @@ fn ranged(request: &support::Request, name: &str, file: &[u8]) -> Vec<u8> {
     [head.as_bytes(), part].concat()
 }
 
-/// The first and the last byte that the request asks for.
 fn range(request: &support::Request) -> (usize, usize) {
     let range = request.header("range").expect("a range");
     let (first, last) = range["bytes=".len()..].split_once('-').unwrap();
     (first.parse().unwrap(), last.parse().unwrap())
 }
 
-/// Asks for `/file` with `lines`: whether it was stored, and its bytes. They end early where a slice
-/// is missing that the origin does not give.
 fn fetch(proxy: &Proxy, lines: &str) -> (bool, Vec<u8>) {
     let mut client = proxy.client();
     let get = format!("GET /file HTTP/1.1\r\nHost: test\r\nConnection: close\r\n{lines}\r\n");
@@ -964,13 +905,10 @@ fn fetch(proxy: &Proxy, lines: &str) -> (bool, Vec<u8>) {
     (support::header(&head, "age").is_some(), client.rest())
 }
 
-/// An origin of a file with slices of 64 KiB, which can go down and can get another file. It holds
-/// what comes after the first two slices until `release` opens.
 struct Sliced {
     origin: Origin,
     down: Arc<AtomicBool>,
     changed: Arc<AtomicBool>,
-    /// Where each range starts that it was asked for.
     asked: Arc<Mutex<Vec<usize>>>,
     release: Gate,
 }
@@ -978,7 +916,6 @@ struct Sliced {
 impl Sliced {
     const SLICE: usize = 64 * 1024;
     const FILE: usize = 5 * Self::SLICE + 1000;
-    /// Asks for the first two slices.
     const START: &str = "Range: bytes=0-100000\r\n";
 
     fn start() -> Sliced {
@@ -1017,12 +954,10 @@ impl Sliced {
         file
     }
 
-    /// What a request for the start gets from the store.
     fn stored(changed: bool) -> (bool, Vec<u8>) {
         (true, Self::file(changed)[..=100_000].to_vec())
     }
 
-    /// A proxy that has stored the first two slices, and no more.
     fn proxy(&self, program: &Program) -> Proxy {
         let sites = support::site(json!([
             { "proxy": { "to": self.origin.url(), "cache": { "slice": "64KiB" } } },
@@ -1038,7 +973,6 @@ impl Sliced {
     }
 }
 
-/// The slices that the old process has stored go along, and only the others are asked for.
 #[test]
 fn a_file_that_is_handed_over_in_part_is_completed_by_the_new_process() {
     let (file, program) = (Sliced::start(), Program::install());
@@ -1059,8 +993,6 @@ fn a_file_that_is_handed_over_in_part_is_completed_by_the_new_process() {
     stop_successor(&proxy, new);
 }
 
-/// A client of the old process is in the middle of a file when the origin has another. By then the
-/// old process has given the file away.
 #[test]
 fn a_file_that_the_old_process_finds_changed_is_not_served_by_the_new_one() {
     let (file, program) = (Sliced::start(), Program::install());
@@ -1088,8 +1020,6 @@ fn a_file_that_the_old_process_finds_changed_is_not_served_by_the_new_one() {
     stop_successor(&proxy, new);
 }
 
-/// A file goes along with its slices, a page without the compressed copy that the old process made
-/// of it, and a purge is asked of the process that serves.
 #[test]
 fn slices_and_compressed_pages_go_from_process_to_process() {
     const FILE: usize = 1_000_000;
@@ -1150,7 +1080,6 @@ fn slices_and_compressed_pages_go_from_process_to_process() {
     stop_successor(&proxy, second);
 }
 
-/// What the first of three processes changes is heard by the last, through the second.
 #[test]
 fn a_cache_in_memory_goes_through_two_handovers_at_once() {
     let (pages, program) = (Pages::start(), Program::install());
@@ -1187,8 +1116,6 @@ fn a_cache_in_memory_goes_through_two_handovers_at_once() {
     stop_successor(&proxy, third);
 }
 
-/// A new process that is killed or stands still while the cache is sent to it does not keep the
-/// old one from ending what it has under way, nor from exiting.
 #[test]
 fn a_new_process_that_takes_no_cache_does_not_keep_the_old_one() {
     for signal in [libc::SIGKILL, libc::SIGSTOP] {
@@ -1210,14 +1137,12 @@ fn a_new_process_that_takes_no_cache_does_not_keep_the_old_one() {
         if signal == libc::SIGSTOP {
             // SAFETY: as above.
             assert_eq!(unsafe { libc::kill(new as i32, libc::SIGCONT) }, 0);
-            // It could not be told that the old one has nothing more to say.
             support::eventually("its cache is open", || is_hit(&proxy, "/page"));
             stop_successor(&proxy, new);
         }
     }
 }
 
-/// What the old process changed and did not get to tell is unknown, so nothing it sent is served.
 #[test]
 fn a_cache_in_memory_of_a_process_that_was_killed_is_not_used() {
     let (pages, program) = (Pages::start(), Program::install());
@@ -1236,9 +1161,6 @@ fn a_cache_in_memory_of_a_process_that_was_killed_is_not_used() {
     stop_successor(&proxy, new);
 }
 
-/// The new process has stored a page again when the old one answers a POST that changes it, and has
-/// another cache by then than the one it began with: `top` is its config, from the start or after a
-/// reload.
 fn a_change_is_heard_with(top: Value, reload: bool) {
     let (pages, program) = (Pages::start(), Program::install());
     let proxy = pages.proxy(&program);
@@ -1277,7 +1199,6 @@ fn a_change_in_the_old_process_is_heard_with_a_cache_that_moved_to_disk() {
     a_change_is_heard_with(top, false);
 }
 
-/// The old process has to exit before the origin has answered. Only that page is asked for anew.
 #[test]
 fn a_change_that_is_cut_at_the_shutdown_deadline_is_heard() {
     let dir = tempfile::tempdir().unwrap();
@@ -1305,7 +1226,6 @@ fn a_change_that_is_cut_at_the_shutdown_deadline_is_heard() {
     }
 }
 
-/// The process that runs the program file `path` beside `other`.
 fn beside(path: &std::path::Path, other: u32) -> Option<u32> {
     let all = std::fs::read_dir("/proc").unwrap();
     let mut pids = all.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<u32>().ok());
@@ -1314,8 +1234,6 @@ fn beside(path: &std::path::Path, other: u32) -> Option<u32> {
     })
 }
 
-/// Each page is changed by a POST that the origin answers the old process once the new one has asked
-/// for the page. The thread of the old process that hands over shares its CPU with another program.
 #[test]
 fn a_change_is_heard_from_the_first_response_of_the_new_process_on() {
     let count = 200;
@@ -1392,7 +1310,6 @@ fn a_change_is_heard_from_the_first_response_of_the_new_process_on() {
         .unwrap()
         .parse()
         .unwrap();
-    // Every core of the old process has stopped accepting.
     let addr = proxy.addr;
     let readers: Vec<_> = (0..8)
         .map(|n| {
@@ -1411,14 +1328,12 @@ fn a_change_is_heard_from_the_first_response_of_the_new_process_on() {
     }
     over.store(true, Ordering::Relaxed);
     busy.join().unwrap();
-    // A page whose change was not heard stays as it is for ten minutes.
     support::eventually("every change is heard", || {
         (0..count).all(|i| proxy.client().get(&format!("/{i}")).text() != "old")
     });
     stop_successor(&proxy, new);
 }
 
-/// The memory of its own that process `pid` holds, in bytes. None once it is gone.
 fn held_by(pid: u32) -> Option<usize> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let line = status.lines().find(|line| line.starts_with("RssAnon:"))?;
@@ -1426,7 +1341,6 @@ fn held_by(pid: u32) -> Option<usize> {
     Some(kib * 1024)
 }
 
-/// The two together never hold much more than one cache.
 #[test]
 fn the_old_process_gives_back_what_it_sends() {
     let (pages, program) = (Pages::start(), Program::install());
@@ -1471,7 +1385,6 @@ fn the_old_process_gives_back_what_it_sends() {
     );
 }
 
-/// Both processes of the unit get the signal while the cache is on its way.
 #[test]
 fn a_stop_while_the_cache_is_sent_ends_both_processes() {
     let (pages, program) = (Pages::start(), Program::install());
@@ -1491,8 +1404,6 @@ fn a_stop_while_the_cache_is_sent_ends_both_processes() {
     );
 }
 
-/// The new process serves what the old one had stored, without what is purged or what the last
-/// requests of the old one change, and a client that is slow to read there gets its response whole.
 #[test]
 fn a_cache_on_disk_goes_from_process_to_process() {
     const LARGE: usize = 30_000_000;
@@ -1551,7 +1462,6 @@ fn a_cache_on_disk_goes_from_process_to_process() {
     ] {
         support::eventually("it is stored", || is_hit(path));
     }
-    // The new process takes the reload socket over, so this asks whichever of the two serves.
     let purge = |url: &str| {
         let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_upstreamer"));
         let command = command.arg("purge").arg("--reload-socket");
@@ -1560,7 +1470,6 @@ fn a_cache_on_disk_goes_from_process_to_process() {
         String::from_utf8(done.stdout).unwrap()
     };
     assert_eq!(purge("test/purged/a"), "purged 1 response\n");
-    // More than the sockets between the two take.
     let mut reader = Client::connect(addr);
     let get = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n");
     reader.send(get("/large").as_bytes()).unwrap();
@@ -1576,14 +1485,12 @@ fn a_cache_on_disk_goes_from_process_to_process() {
     program.replace();
     proxy.signal(libc::SIGHUP);
     let second = handed_over(&proxy);
-    // Perhaps before the cache opens: it opens without it then.
     purge("test/purged/b");
     opened();
     assert_eq!(purge("test/purged/c*"), "purged 1 response\n");
     let before = answered.load(Ordering::SeqCst);
     assert!(is_hit("/kept") && is_hit("/changed") && is_hit("/large"));
     assert_eq!(answered.load(Ordering::SeqCst), before);
-    // The old process still runs, and says so.
     assert_eq!(entries(&a, "gone-"), 1);
     release.open();
     assert_eq!(writer.response(false).unwrap().text(), "done");
@@ -1599,7 +1506,6 @@ fn a_cache_on_disk_goes_from_process_to_process() {
         assert!(!is_hit(path), "{path}");
     }
 
-    // What is left at a path is not for a process that did not take over from its last user.
     let mut last = second;
     for path in [&b, &a] {
         proxy.rewrite_with(sites.clone(), top(path));
@@ -1616,7 +1522,6 @@ fn a_cache_on_disk_goes_from_process_to_process() {
     stop_successor(&proxy, last);
 }
 
-/// The client's end of a tunnel through the proxy.
 enum Side {
     Plain(TcpStream),
     Tls(Box<clients::TlsStream<TcpStream>>),
@@ -1646,7 +1551,6 @@ impl Write for Side {
     }
 }
 
-/// How a client reaches the proxy for a tunnel.
 #[derive(Clone, Copy, PartialEq)]
 enum Over {
     Cleartext,
@@ -1654,7 +1558,6 @@ enum Over {
 }
 
 impl Side {
-    /// Connects to `addr` and asks for an upgrade, which the origin grants.
     fn open(addr: SocketAddr, over: Over) -> Side {
         let mut side = match over {
             Over::Cleartext => {
@@ -1699,7 +1602,6 @@ impl Side {
         bytes
     }
 
-    /// Whether the proxy ended the tunnel: the next read finds the end of the stream.
     fn ended(&mut self) -> bool {
         let mut byte = [0u8; 1];
         match self.read(&mut byte) {
@@ -1716,7 +1618,6 @@ impl Side {
 const SWITCH: &[u8] =
     b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n";
 
-/// An origin that grants an upgrade and then gives its end of the tunnel to the test.
 fn tunnel_origin() -> (Origin, std::sync::mpsc::Receiver<TcpStream>) {
     let (ends, end) = std::sync::mpsc::channel();
     let ends = Mutex::new(ends);
@@ -1729,7 +1630,6 @@ fn tunnel_origin() -> (Origin, std::sync::mpsc::Receiver<TcpStream>) {
     (origin, end)
 }
 
-/// An origin that grants an upgrade and then sends back what it is sent.
 fn echo_tunnel_origin() -> Origin {
     Origin::start(|stream, _| {
         let mut conn = Client::over(stream.try_clone().unwrap());
@@ -1746,8 +1646,6 @@ fn echo_tunnel_origin() -> Origin {
     })
 }
 
-/// The sites of the tunnel tests: a cleartext one on the proxy's own port and a TLS one for
-/// [`HOST`] on `tls`, both logging to `log`, serving their metrics and proxying to `to`.
 fn tunnel_sites(
     dir: &tempfile::TempDir,
     tls: SocketAddr,
@@ -1777,7 +1675,6 @@ fn tunnel_sites(
     ])
 }
 
-/// The access log's lines for the tunnel's request.
 fn tunnel_lines(log: &std::path::Path) -> Vec<Value> {
     std::fs::read_to_string(log)
         .unwrap_or_default()
@@ -1787,8 +1684,6 @@ fn tunnel_lines(log: &std::path::Path) -> Vec<Value> {
         .collect()
 }
 
-/// The sum of the samples of `name` whose labels contain every one of `labels`, in the
-/// metrics the process that now accepts on `addr` serves.
 fn scraped(addr: SocketAddr, name: &str, labels: &[&str]) -> u64 {
     let mut client = Client::connect(addr);
     let text = client
@@ -1804,9 +1699,6 @@ fn scraped(addr: SocketAddr, name: &str, labels: &[&str]) -> u64 {
         .sum()
 }
 
-/// What one end of a tunnel sends in [`a_tunnel_moves`]: the words `k * MIX ^ seed` for
-/// `k = 0, 1, ...`, little endian, so that a byte lost, repeated or out of place shows at its
-/// offset however many bytes the path held. Written `piece` bytes at a time.
 #[derive(Clone, Copy)]
 struct Stream {
     seed: u64,
@@ -1814,7 +1706,6 @@ struct Stream {
 }
 
 impl Stream {
-    /// The `len` bytes from offset `at` on.
     fn bytes(self, at: usize, len: usize) -> Vec<u8> {
         const MIX: u64 = 0x9e37_79b9_7f4a_7c15;
         let mut bytes = Vec::with_capacity(len + 16);
@@ -1826,9 +1717,6 @@ impl Stream {
         bytes
     }
 
-    /// Writes pieces to `to` until [`Stream::stop`] is called on `sent`, which counts each
-    /// piece before it is written: a writer that waits on a full path counts the piece it waits
-    /// with, and one that is stopped writes nothing after it.
     fn send(self, to: &mut impl Write, sent: &AtomicUsize) {
         let mut at = 0;
         while sent
@@ -1841,13 +1729,11 @@ impl Stream {
         to.flush().unwrap();
     }
 
-    /// Stops the writer that counts in `sent`, and returns how many bytes it sends in all.
     fn stop(sent: &AtomicUsize) -> usize {
         const STOPPED: usize = 1 << (usize::BITS - 1);
         sent.fetch_or(STOPPED, Ordering::SeqCst)
     }
 
-    /// Reads the first `len` bytes of the stream from `from`, in order.
     fn hear(self, from: &mut impl Read, len: usize, what: &str) {
         let mut got = vec![0; 64 << 10];
         let mut at = 0;
@@ -1863,7 +1749,6 @@ impl Stream {
     }
 }
 
-/// Waits until neither count has moved for a while: both writers wait on a full path.
 fn stalled(counts: [&AtomicUsize; 2]) {
     let read = || counts.map(|count| count.load(Ordering::SeqCst));
     let deadline = Instant::now() + PATIENCE;
@@ -1878,9 +1763,6 @@ fn stalled(counts: [&AtomicUsize; 2]) {
     }
 }
 
-/// A tunnel that is backed up in both directions moves to the process that replaces the one
-/// it was opened in, twice: the first process exits long before its shutdown deadline, every
-/// byte arrives in order, and the request is logged and counted once, by the last process.
 fn a_tunnel_moves(over: Over) {
     let (origin, far_end) = tunnel_origin();
     let program = Program::install();
@@ -1906,14 +1788,9 @@ fn a_tunnel_moves(over: Over) {
     far.write_all(b"to the client\n").unwrap();
     assert_eq!(near.hear(14), b"to the client\n");
     let mut delivered = 14;
-    // The process the tunnel is in, when it is not the one the test started.
     let mut holder = None;
 
     for _ in 0..2 {
-        // Both ends send until the path takes no more, and read nothing: the proxy holds bytes
-        // of both directions, and under TLS records it has sealed and not written. They send
-        // as much as the path holds, whatever the kernel lets its sockets buffer. A piece of
-        // one direction is a byte longer than one of the other, so their totals differ.
         let up = Stream {
             seed: 0x7570,
             piece: 64 << 10,
@@ -1970,8 +1847,6 @@ fn a_tunnel_moves(over: Over) {
         if let Side::Tls(tls) = &mut near
             && over == Over::Tls(&rustls::version::TLS13)
         {
-            // New keys for what the client sends; the proxy answers with new keys for what
-            // it sends.
             tls.tls.refresh_traffic_keys().unwrap();
         }
         near.say(b"after the move\n");
@@ -2030,8 +1905,6 @@ fn a_tls12_tunnel_moves_to_the_new_process_with_what_it_holds() {
     a_tunnel_moves(Over::Tls(&rustls::version::TLS12));
 }
 
-/// A handover during which `tunnel` stays in `proxy`, whose shutdown deadline is 3 s: it runs
-/// on in the old process while the new one serves, and is cut at the deadline.
 fn stays_until_the_deadline(mut proxy: Proxy, mut tunnel: Side) {
     let handed = Instant::now();
     proxy.signal(libc::SIGHUP);
@@ -2106,7 +1979,6 @@ fn a_tunnel_the_new_process_refuses_stays_in_the_old_one() {
         json!({ "timeouts": { "shutdown": "3s" } }),
     );
     let tunnel = Side::open(tls.addr, Over::Tls(&rustls::version::TLS13));
-    // The new process serves no listener on the address the tunnel's client connected to.
     proxy.rewrite_with(
         json!([{ "name": "plain", "hosts": ["*"], "routes": [{ "respond": { "body": "local" } }] }]),
         json!({ "timeouts": { "shutdown": "3s" } }),
@@ -2115,8 +1987,6 @@ fn a_tunnel_the_new_process_refuses_stays_in_the_old_one() {
     stays_until_the_deadline(proxy, tunnel);
 }
 
-/// A TLS origin with a self-signed certificate that grants an upgrade and then sends back what
-/// it is sent.
 fn tls_echo_tunnel_origin() -> Origin {
     let key = rcgen::KeyPair::generate().unwrap();
     let cert = rcgen::CertificateParams::new(vec!["origin.internal".to_owned()])
@@ -2293,7 +2163,6 @@ fn a_connection_made_after_a_handover_is_reported_is_served_by_the_new_process()
     program.replace();
     proxy.rewrite(plain_site("new"));
 
-    // Clients that open a connection per request, and note when and which process answered.
     const CLIENTS: usize = 4;
     let stop = Arc::new(AtomicBool::new(false));
     let answered = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
@@ -2330,7 +2199,6 @@ fn a_connection_made_after_a_handover_is_reported_is_served_by_the_new_process()
         .unwrap_or_else(|| panic!("the main process moves and the reload ends: {moved:?}"))
         .parse()
         .unwrap();
-    // More answers than clients: one client's second, on a connection made after the report.
     let so_far = by_new.load(Ordering::Relaxed);
     support::eventually("the new process answers the clients", || {
         by_new.load(Ordering::Relaxed) > so_far + CLIENTS
@@ -2518,7 +2386,6 @@ fn a_service_that_takes_no_notifications_keeps_its_process_when_the_program_is_r
 fn a_program_that_never_gets_ready_fails_the_reload_command_when_its_time_is_up() {
     let program = Program::install();
     let mut proxy = Proxy::start_program(&program.path, plain_site("one"), json!({}));
-    // Only as the proxy starts it: the test runs the file once to see that it can be run.
     program.replace_with(
         "#!/bin/sh\n[ \"$1\" = run ] || exit 0\nexec sleep 600\n",
         0o755,
@@ -2573,8 +2440,6 @@ fn the_reload_command_cannot_ask_a_process_that_is_not_there() {
     );
 }
 
-/// One `GET /` over TLS on a connection of its own, with `config`'s sessions; says whether the
-/// handshake resumed one.
 fn tls_get(config: &Arc<rustls::ClientConfig>, addr: SocketAddr) -> (Reply, rustls::HandshakeKind) {
     let name = rustls::pki_types::ServerName::try_from(HOST).unwrap();
     let mut tls = rustls::ClientConnection::new(config.clone(), name).unwrap();

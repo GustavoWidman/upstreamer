@@ -1,13 +1,4 @@
 #!/bin/sh
-# Runs a release's binary on a system without nix: `check`, then `run` with HTTP/1.1, HTTP/2 and
-# HTTP/3 over TLS, a reload by signal and one by command, and on Linux an upgrade to another
-# program file, with requests on the way through all of them.
-#
-#   serve.sh <upstreamer> <curl> [<name of this host>]
-#
-# It needs a POSIX shell and the curl given, which speaks HTTP/3; the system's own seldom does.
-# The proxy reaches its origin, a second upstreamer that serves files, by <name>, so the system's
-# way of looking a name up is part of the test: `localhost` unless another is given.
 set -eu
 
 program=$1 curl=$2 name=${3:-localhost}
@@ -17,13 +8,11 @@ mkdir "$dir/bin" "$dir/www"
 cp "$program" "$bin"
 chmod 755 "$bin"
 
-# A process an upgrade started is no child of this shell, and is known by its reload socket.
 stop() {
   status=$?
   trap - EXIT
   [ "$status" = 0 ] || cat "$dir"/*.log >&2 2>/dev/null || true
   touch "$dir/stop"
-  # shellcheck disable=SC2086 # those that were started
   kill ${origin:-} ${proxy:-} ${successor:-} 2>/dev/null || true
   wait
   rm -rf "$dir"
@@ -35,7 +24,6 @@ fail() {
   echo "FAILED: $*" >&2
   exit 1
 }
-# until_ok <seconds> <command...>
 until_ok() {
   tries=$(($1 * 10))
   shift
@@ -57,7 +45,6 @@ timeouts.shutdown = "2s"
 [[sites]]
 name = "app"
 hosts = ["app.test"]
-# Neither file exists, so the site gets a self-signed certificate.
 tls = { cert = "$dir/cert.pem", key = "$dir/key.pem" }
 headers = { X-Config = "$1" }
 routes = [{ proxy = "http://$name:18081" }]
@@ -76,7 +63,6 @@ routes = [{ files.root = "$dir/www" }]
 TOML
 echo "served by the origin" > "$dir/www/index.html"
 
-# get <option for the protocol>: the body, the protocol's version and the x-config header.
 get() {
   "$curl" -sSk --max-time 10 "$1" --resolve app.test:18443:127.0.0.1 \
     -w '%{http_version} %header{x-config}' https://app.test:18443/
@@ -85,7 +71,6 @@ answers() {
   [ "$(get "$1")" = "served by the origin
 $2 $3" ]
 }
-# serves <x-config>: all three protocols answer, from the config that sets it.
 serves() {
   answers --http1.1 1.1 "$1" || fail "HTTP/1.1: $(get --http1.1 2>&1)"
   answers --http2 2 "$1" || fail "HTTP/2: $(get --http2 2>&1)"
@@ -108,7 +93,6 @@ until_ok 10 answers --http1.1 1.1 first || fail "no answer: $(get --http1.1 2>&1
 serves first
 echo "ok: HTTP/1.1, HTTP/2 and HTTP/3 over TLS, to an origin at $name"
 
-# One new connection after another until the end: none may fail.
 (
   n=0
   while [ ! -e "$dir/stop" ]; do
@@ -133,7 +117,6 @@ kill -0 "$proxy" || fail "a reload replaced the process"
 echo "ok: reload by SIGHUP and by command"
 
 if [ "$(uname -s)" = Linux ]; then
-  # The same program with a byte more is another file, as a new release's is.
   cp "$program" "$bin.next"
   printf x >> "$bin.next"
   chmod 755 "$bin.next"

@@ -1,7 +1,3 @@
-//! Features that meet: each test drives the real binary through a combination of features,
-//! protocols or lifecycle events whose interaction no single feature's tests cover. The
-//! ledger in `docs/conformance/interactions.md` names the test of each combination.
-
 mod support;
 
 use serde_json::json;
@@ -9,7 +5,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::time::{Duration, Instant};
 use support::{Client, Origin, Proxy, closed_addr, ok, site};
 
-/// An origin that grants `Upgrade: echo` and then sends every line it reads back.
 fn echo_tunnel_origin() -> Origin {
     Origin::start(|stream, _| {
         let mut conn = Client::over(stream.try_clone().unwrap());
@@ -33,7 +28,6 @@ fn echo_tunnel_origin() -> Origin {
     })
 }
 
-/// Opens an `Upgrade: echo` tunnel through `proxy`, with `extra` request fields.
 fn open_tunnel(proxy: &Proxy, extra: &str) -> (Client, String) {
     let mut client = proxy.client();
     client
@@ -49,7 +43,6 @@ fn open_tunnel(proxy: &Proxy, extra: &str) -> (Client, String) {
     (client, head)
 }
 
-/// Sends a line through an open tunnel and reads its echo.
 fn echoed(client: &mut Client, line: &str) -> String {
     client.send(format!("{line}\n").as_bytes()).unwrap();
     client.head_line()

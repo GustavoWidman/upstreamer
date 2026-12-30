@@ -1,6 +1,3 @@
-//! `upstreamer purge` on a running proxy: which stored responses it removes, what it says and how
-//! it exits.
-
 mod support;
 
 use serde_json::{Value, json};
@@ -16,7 +13,6 @@ use support::{Origin, PATIENCE, Proxy, Response, eventually, ok, site};
 
 const HOST: &str = "purge.test";
 
-/// The exit code of `upstreamer purge`, and what it printed.
 fn purge_at(socket: &Path, args: &[&str]) -> (i32, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_upstreamer"));
     let command = command.arg("purge").arg("--reload-socket").arg(socket);
@@ -35,7 +31,6 @@ fn purged(proxy: &Proxy, args: &[&str], said: &str) {
     assert_eq!(purge(proxy, args), (0, said.to_owned()), "{args:?}");
 }
 
-/// Its answers can be stored, vary on `X-A`, and have the number of the request in them.
 fn origin() -> Origin {
     let count = AtomicUsize::new(0);
     Origin::answering(move |_| {
@@ -136,7 +131,6 @@ fn compressed_copies_go_with_their_page() {
     store(&proxy, &["/a"]);
     let after = compressed();
     assert!(after != before && compressed() == after);
-    // The page, its copy, and the copy of the page before.
     purged(&proxy, &["--all"], "purged 3 responses");
     purged(&proxy, &["--all"], "purged 0 responses");
 }
@@ -188,7 +182,6 @@ fn a_rewritten_page_is_found_by_its_address_and_by_the_origin_s() {
     }
 }
 
-/// The origin made its answer before what the purge is for: it is served, and not kept.
 #[test]
 fn what_is_being_fetched_is_not_stored_after_a_purge() {
     let (reached, asked) = mpsc::channel();
@@ -263,7 +256,6 @@ fn a_purge_holds_across_a_reload_and_a_restart_from_disk() {
     stop(proxy);
 
     let proxy = start();
-    // The address a page was asked for by is kept with it.
     eventually("the cache opens", || is_hit(&proxy, "/d"));
     purged(&proxy, &["purge.test/app/*"], "purged 1 response");
     for path in ["/a", "/app/b", "/app/c"] {
@@ -272,7 +264,6 @@ fn a_purge_holds_across_a_reload_and_a_restart_from_disk() {
     stop(proxy);
 }
 
-/// Whoever says nothing, or nonsense, costs neither the proxy's clients nor its signals anything.
 #[test]
 fn clients_with_nothing_to_ask_hold_nobody_up() {
     let origin = origin();

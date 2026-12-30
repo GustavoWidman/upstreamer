@@ -1,15 +1,3 @@
-//! The TLS server through a socket, held to RFC 8446 (TLS 1.3), RFC 5246 (TLS 1.2), RFC 8996,
-//! RFC 6066 (server names), RFC 7301 (ALPN), RFC 5746, RFC 7627, RFC 9113 §9.2 and RFC 9325:
-//! the evidence for the TLS rows of `docs/conformance/tls-acme.md`. Each test names the
-//! sections whose requirements it holds the server to.
-//!
-//! Most tests drive the server with a rustls client. Where a client must offer what rustls
-//! never offers (an old version, a CBC or static-RSA suite, compression, a name in capitals,
-//! with a trailing dot or an IP address), the test writes the ClientHello itself and reads the
-//! server's first flight, which TLS 1.2 sends in the clear. Where a client must send a record
-//! rustls never sends, the test takes the traffic keys from a rustls client after its
-//! handshake and seals the record itself.
-
 mod support;
 
 use aws_lc_rs::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
@@ -39,13 +27,10 @@ const TLS12: &[&SupportedProtocolVersion] = &[&rustls::version::TLS12];
 const TLS13: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
 const BOTH: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13, &rustls::version::TLS12];
 
-/// A certificate made for one name, with its key, written where a site's `tls` names them.
 struct Pair {
     der: CertificateDer<'static>,
 }
 
-/// The proxy serving four TLS sites from certificate files: `a.test` and `rsa.test` (an RSA
-/// key), `*.wild.test`, and `x.wild.test` inside the wildcard. Each answers `site <name>`.
 struct Server {
     addr: SocketAddr,
     a: Pair,
@@ -62,7 +47,6 @@ impl Server {
         Server::start_in(&[])
     }
 
-    /// Starts the proxy with `env` added to its environment.
     fn start_in(env: &[(&str, &std::path::Path)]) -> Server {
         let dir = tempfile::tempdir().unwrap();
         let port = Reserved::new();
@@ -123,7 +107,6 @@ impl Server {
     }
 }
 
-/// A PEM block (RFC 7468).
 fn pem(label: &str, der: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut body = String::new();
@@ -150,14 +133,12 @@ fn pem(label: &str, der: &[u8]) -> String {
     )
 }
 
-/// What a rustls client offers. Empty lists keep rustls's defaults.
 #[derive(Default)]
 struct Offer {
     versions: &'static [&'static SupportedProtocolVersion],
     suites: Vec<SupportedCipherSuite>,
     groups: Vec<&'static dyn SupportedKxGroup>,
     alpn: Vec<&'static [u8]>,
-    /// Keep the traffic keys extractable after the handshake.
     extract: bool,
 }
 
@@ -187,14 +168,11 @@ impl Offer {
     }
 }
 
-/// A finished client handshake over its socket.
 struct Conn {
     sock: TcpStream,
     tls: ClientConnection,
 }
 
-/// A handshake with `name` as SNI; the error rustls reports when the server refuses it (a
-/// received alert is `Error::AlertReceived`).
 fn handshake(addr: SocketAddr, name: &str, config: Arc<ClientConfig>) -> Result<Conn, Error> {
     let server_name = ServerName::try_from(name.to_owned()).unwrap();
     let mut tls = ClientConnection::new(config, server_name).unwrap();
@@ -214,7 +192,6 @@ fn handshake(addr: SocketAddr, name: &str, config: Arc<ClientConfig>) -> Result<
 }
 
 impl Conn {
-    /// `GET /` with `Connection: close`; the whole response.
     fn get(&mut self, host: &str) -> String {
         let mut stream = rustls::Stream::new(&mut self.tls, &mut self.sock);
         write!(
@@ -232,7 +209,6 @@ impl Conn {
     }
 }
 
-/// The body a site answers `GET /` with, over a fresh handshake that offers `offer`.
 fn served(addr: SocketAddr, name: &str, offer: &Offer) -> String {
     let mut conn = handshake(addr, name, offer.config()).unwrap();
     let response = conn.get(name);
@@ -240,7 +216,6 @@ fn served(addr: SocketAddr, name: &str, offer: &Offer) -> String {
     response.rsplit("\r\n\r\n").next().unwrap().to_owned()
 }
 
-/// A socket that keeps a copy of every byte read from it.
 struct Tap {
     sock: TcpStream,
     read: Vec<u8>,
@@ -263,7 +238,6 @@ impl Write for Tap {
     }
 }
 
-/// The ServerHello a rustls client with `config` gets for `name`, read off the wire.
 fn server_hello(addr: SocketAddr, name: &str, config: Arc<ClientConfig>) -> ServerHello {
     let server_name = ServerName::try_from(name.to_owned()).unwrap();
     let mut tls = ClientConnection::new(config, server_name).unwrap();
@@ -280,19 +254,15 @@ fn server_hello(addr: SocketAddr, name: &str, config: Arc<ClientConfig>) -> Serv
     ServerHello::parse(&record[4..])
 }
 
-/// A TLS 1.2 (or older) ClientHello, written by hand.
 struct Hello {
-    /// `client_version`, and the version of the record that carries the hello.
     version: u16,
     suites: Vec<u16>,
     compression: Vec<u8>,
-    /// The `server_name` extension's one host name, if any.
     name: Option<&'static str>,
     alpn: Vec<&'static [u8]>,
     extended_master_secret: bool,
 }
 
-/// The suites a TLS 1.2 client of ECDSA and RSA servers offers.
 const ECDHE_AES_128_GCM: [u16; 2] = [0xc02b, 0xc02f];
 
 impl Hello {
@@ -307,7 +277,6 @@ impl Hello {
         }
     }
 
-    /// The handshake message, without its record.
     fn message(&self) -> Vec<u8> {
         let mut extensions = Vec::new();
         let mut extension = |kind: u16, data: &[u8]| {
@@ -357,8 +326,6 @@ impl Hello {
         message
     }
 
-    /// Sends the hello on a fresh connection and reads the server's answer: its first flight
-    /// up to ServerHelloDone, or the alert that refuses the hello.
     fn send(&self, addr: SocketAddr) -> Answer {
         let message = self.message();
         let mut record = vec![22];
@@ -405,7 +372,6 @@ impl Hello {
     }
 }
 
-/// One TLS record off `sock`: its type and payload; `None` at the end of the stream.
 fn read_record(sock: &mut impl Read) -> Option<(u8, Vec<u8>)> {
     let mut header = [0u8; 5];
     match sock.read_exact(&mut header) {
@@ -421,7 +387,6 @@ fn read_record(sock: &mut impl Read) -> Option<(u8, Vec<u8>)> {
 
 #[derive(Debug)]
 enum Answer {
-    /// Level and description.
     Alert(u8, u8),
     Hello(ServerHello),
 }
@@ -445,7 +410,6 @@ struct ServerHello {
     compression: u8,
     extensions: Vec<(u16, Vec<u8>)>,
     leaf: Option<CertificateDer<'static>>,
-    /// The type of each handshake message of the flight after the ServerHello.
     messages: Vec<u8>,
 }
 
@@ -483,8 +447,6 @@ impl ServerHello {
     }
 }
 
-/// One direction of an AES-128-GCM connection, after a rustls handshake: seals what the
-/// client sends or opens what the server sent, numbering records from where rustls stopped.
 struct Direction {
     key: LessSafeKey,
     iv: [u8; 12],
@@ -513,8 +475,6 @@ impl Direction {
         nonce
     }
 
-    /// A record of content type `kind` holding `content`; TLS 1.3 hides the type inside it
-    /// (RFC 8446 §5.2), followed by `padding` zeros.
     fn seal(&mut self, kind: u8, content: &[u8], padding: usize) -> Vec<u8> {
         let nonce = self.nonce();
         let mut record;
@@ -554,7 +514,6 @@ impl Direction {
         record
     }
 
-    /// The content type and content of the next record the server sent.
     fn open(&mut self, sock: &mut impl Read) -> Option<(u8, Vec<u8>)> {
         let (outer, mut payload) = read_record(sock)?;
         let len = payload.len();
@@ -590,8 +549,6 @@ impl Direction {
     }
 }
 
-/// A connection whose records the test seals and opens itself, after a rustls handshake with
-/// AES-128-GCM in `versions`.
 struct Raw {
     sock: TcpStream,
     send: Direction,
@@ -630,13 +587,10 @@ impl Raw {
         self.sock.write_all(&record).unwrap();
     }
 
-    /// The records the server sends until it closes: content type and content of each.
     fn received(&mut self) -> Vec<(u8, Vec<u8>)> {
         std::iter::from_fn(|| self.receive.open(&mut self.sock)).collect()
     }
 
-    /// The same, without the TLS 1.3 session ticket that leaves in front of the first record
-    /// the server writes after its handshake.
     fn received_after_ticket(&mut self) -> Vec<(u8, Vec<u8>)> {
         let mut records = self.received();
         records.retain(|(kind, content)| !(*kind == HANDSHAKE && content.first() == Some(&4)));
@@ -1081,7 +1035,6 @@ fn sessions_resume_only_for_the_name_they_were_made_for() {
     }
 }
 
-/// A session store that offers whatever ticket it holds, for any server name.
 #[derive(Debug, Default)]
 struct AnyName {
     tls12: std::sync::Mutex<Option<rustls::client::Tls12ClientSessionValue>>,
@@ -1206,14 +1159,6 @@ fn a_key_update_is_answered_and_both_directions_move_to_new_keys() {
     );
 }
 
-/// RFC 8446 §5.2: a record that fails to decrypt is answered with "bad_record_mac"; one longer
-/// than 2^14 + 256 bytes with "record_overflow". §5.4: a record with no non-zero byte in its
-/// plaintext, and §5: a record of a type the server does not expect (an unknown one, or
-/// change_cipher_spec after the handshake), with "unexpected_message". RFC 5246 §6.2.3 and
-/// §7.2.2 bound TLS 1.2 the same way. Each ends the connection after the alert.
-/// The proxy takes its TLS 1.3 traffic secrets through the hook a key log file is written
-/// from, and writes them nowhere: the variable that makes a TLS library log its keys to a file
-/// means nothing to it.
 #[test]
 fn sslkeylogfile_in_the_environment_gets_no_key() {
     let dir = tempfile::tempdir().unwrap();

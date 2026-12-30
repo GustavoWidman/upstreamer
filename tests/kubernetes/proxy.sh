@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# The proxy stage of run.sh: upstreamer in the cluster, serving a pool discovered from Service
-# `web`, under a steady client load, through a rollout restart of `web` and through the API
-# server going away. Called by run.sh with the cluster name and the image of the proxy.
 set -euo pipefail
 
 name=$1
@@ -44,8 +41,6 @@ for _ in $(seq 1 90); do
 done
 echo "the API server answers through its Service $((SECONDS - back)) s after the host saw it ready"
 
-# A resync logged after the outage was. The proxy retries with a backoff of up to 30 s, so it
-# can come that long after the Service routes to the API server again.
 resynced() {
   kubectl -n shop logs deploy/upstreamer |
     awk '/retrying, last endpoints stay in use/ { out = 1 } out && /: synced, / { found = 1 } END { exit !found }'

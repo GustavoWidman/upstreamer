@@ -1,7 +1,3 @@
-//! `upstream::balance::pick` per policy and member count, every member healthy, as a first
-//! attempt makes it. Budgets: round robin and p2c at 16 members 15 ns or less, hash on a
-//! header key 40 ns or less.
-
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use serde_json::json;
 use std::hint::black_box;

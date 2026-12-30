@@ -15,7 +15,6 @@ import threading
 import httpx
 
 BASE = f"https://127.0.0.1:{sys.argv[1]}"
-# The proxy refuses a handshake without SNI, and test.example does not resolve.
 OPTIONS = {
     "headers": {"host": "test.example"},
     "extensions": {"sni_hostname": "test.example"},

@@ -1,10 +1,3 @@
-//! The fleet's sites through the real binary: the routing tables of
-//! `tests/fixtures/routing` replayed as requests, and the full chains (static files,
-//! sidecars, compression, error pages, a proxied API) of the two sites that have them.
-//!
-//! The fixture configs describe TLS sites. They are served here over cleartext, by dropping
-//! each site's `tls`: routing, files and proxying are the same behind either listener.
-
 mod support;
 
 use serde::Deserialize;
@@ -16,9 +9,6 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
 
-/// A fixture site, started: its config with `@out@` standing for `out`, included fragments
-/// copied next to it with the same substitution, `tls` dropped, and the API origin's address
-/// in place of the one the config names.
 struct Site {
     proxy: Proxy,
     out: PathBuf,
@@ -77,27 +67,17 @@ struct Table {
 #[derive(Deserialize)]
 struct Case {
     name: String,
-    /// `METHOD scheme://host/target`.
     request: String,
     #[serde(default)]
     headers: Vec<(String, String)>,
-    /// What routing decides: `proxy <origin>`, `files <root>`, `respond <status> <body>`,
-    /// `redirect <status> <location>`, `error <status>`, or `none` (no site).
     outcome: String,
-    /// The path after routing.
     path: Option<String>,
-    /// The request-target that goes upstream.
     target: Option<String>,
-    /// Every response header op routing left, in order; `null` removes.
     ops: Option<Vec<(String, Option<String>)>>,
-    /// A status the handler is assumed to fail with.
     fail: Option<u16>,
-    /// What the error routes answer: an outcome, or `bare`.
     then: Option<String>,
 }
 
-/// What the file server sends for `path` under `root`: the file, or a directory's
-/// `index.html`. `None` for what it answers 404: nothing there, or one of its own sidecars.
 fn served_file(root: &str, path: &str) -> Option<Vec<u8>> {
     let full = PathBuf::from(format!("{root}{path}"));
     for ext in [".br", ".zst", ".gz", ".etag"] {
@@ -114,13 +94,9 @@ fn served_file(root: &str, path: &str) -> Option<Vec<u8>> {
     std::fs::read(full).ok()
 }
 
-/// The response a case's routing decision produces.
 struct Expected {
     status: u16,
-    /// `None` when the case does not determine the body.
     body: Option<Vec<u8>>,
-    /// Whether the case's `ops` are all the response header ops. Not so when the file
-    /// server misses a file the case assumed: the error routes then add theirs.
     ops: bool,
 }
 
@@ -176,8 +152,6 @@ fn expected(case: &Case, out: &str, target: &str, method: &str) -> Expected {
     }
 }
 
-/// Sends every case of a routing table to the running site and compares the response with
-/// what the case's routing decision implies. Returns how many cases were sent.
 fn replay(table: &str) -> usize {
     let routing = fixtures().join("routing");
     let table: Table =
@@ -191,8 +165,6 @@ fn replay(table: &str) -> usize {
     let mut problems = Vec::new();
     for case in &table.cases {
         let (method, url) = case.request.split_once(' ').unwrap();
-        // The cleartext listener of a TLS site only redirects, and a failure other than a
-        // missing file cannot be provoked from outside.
         let Some(rest) = url.strip_prefix("https://") else {
             continue;
         };
@@ -234,7 +206,6 @@ fn replay(table: &str) -> usize {
         {
             problem(format!("location {:?}", response.header("location")));
         }
-        // The ops apply in order, so the last one for a name decides the header.
         let ops = case
             .ops
             .as_deref()
@@ -246,7 +217,6 @@ fn replay(table: &str) -> usize {
                 continue;
             }
             let (want, got) = (want.as_deref(), response.header(name));
-            // Negotiation adds Accept-Encoding to the Vary the ops set.
             let matches = match (name.eq_ignore_ascii_case("vary"), want, got) {
                 (true, Some(want), Some(got)) => got.starts_with(want),
                 _ => want == got,
@@ -272,8 +242,6 @@ fn the_heimdall_routing_table_holds_through_the_binary() {
     assert!(sent >= 20, "{sent} cases");
 }
 
-/// heimdall's site (a SvelteKit app and its API) over the file fixture tree, whose sidecars
-/// hold real encodings and a real entity-tag.
 fn heimdall(api: &Origin) -> Site {
     Site::start(
         "heimdall/config.json",
@@ -295,7 +263,6 @@ fn heimdall_serves_its_app_shell_assets_and_api() {
     let mut client = site.proxy.client();
     let index = site.file("index.html");
 
-    // A client-side route is not a file: the app shell answers it.
     for path in ["/", "/settings", "/feeds/42/items?unread=1"] {
         let shell = get(&mut client, path, "");
         assert_eq!(shell.status, 200, "{path}");
@@ -314,7 +281,6 @@ fn heimdall_serves_its_app_shell_assets_and_api() {
         assert!(shell.header("date").is_some());
     }
 
-    // The ETag is the content of the sidecar beside the file sent, and revalidates.
     let etag = String::from_utf8(site.file("index.html.etag")).unwrap();
     let etag = etag.trim();
     assert_eq!(etag.len(), 26);
@@ -334,7 +300,6 @@ fn heimdall_serves_its_app_shell_assets_and_api() {
         "If-Modified-Since never reaches the file server"
     );
 
-    // Precompressed sidecars, by the client's preference among br and gzip.
     let br = get(&mut client, "/", "Accept-Encoding: gzip, br\r\n");
     assert_eq!(br.header("content-encoding"), Some("br"));
     assert_eq!(br.body, site.file("index.html.br"));
@@ -354,7 +319,6 @@ fn heimdall_serves_its_app_shell_assets_and_api() {
     assert_eq!(gzip.header("content-encoding"), Some("gzip"));
     assert_eq!(gzip.body, site.file("index.html.gz"));
 
-    // Hashed assets are immutable; a missing one is a 404, not the app shell.
     let asset = "/_app/immutable/entry/app.Bk3d9f.js";
     let js = get(&mut client, asset, "Accept-Encoding: br\r\n");
     assert_eq!(js.status, 200);
@@ -372,7 +336,6 @@ fn heimdall_serves_its_app_shell_assets_and_api() {
         "site headers on errors"
     );
 
-    // Sidecars are never served under their own names.
     for sidecar in [
         "/index.html.etag",
         "/index.html.br",
@@ -382,13 +345,11 @@ fn heimdall_serves_its_app_shell_assets_and_api() {
         assert_eq!(get(&mut client, sidecar, "").status, 404, "{sidecar}");
     }
 
-    // The file server answers GET and HEAD only, and says so.
     let post = client
         .roundtrip("POST /sw.js HTTP/1.1\r\nHost: app.example.com\r\nContent-Length: 2\r\n\r\nhi");
     assert_eq!(post.status, 405);
     assert_eq!(post.header("allow"), Some("GET, HEAD"));
 
-    // HEAD gets the head of the GET.
     let head = client.roundtrip("HEAD /sw.js HTTP/1.1\r\nHost: app.example.com\r\n\r\n");
     assert_eq!(head.status, 200);
     assert_eq!(
@@ -396,7 +357,6 @@ fn heimdall_serves_its_app_shell_assets_and_api() {
         Some(site.file("sw.js").len().to_string().as_str())
     );
 
-    // The API is proxied, with the request as the client sent it.
     let api_call = get(
         &mut client,
         "/api/sync?since=5",
@@ -427,7 +387,6 @@ fn heimdall_event_stream_is_not_buffered_or_compressed() {
             .unwrap();
         conn.send(format!("{:x}\r\n{EVENT}\r\n", EVENT.len()).as_bytes())
             .unwrap();
-        // The stream stays open: the event must arrive without waiting for more.
         conn.closed();
     });
     let site = heimdall(&api);
@@ -468,16 +427,13 @@ fn portfolio_pages_are_negotiated_compressed_and_varied() {
     assert_eq!(plain.header("server"), None);
     assert_eq!(plain.header("last-modified"), None);
 
-    // A precompressed sidecar is preferred to compressing.
     let br = client.roundtrip(&home("Accept-Encoding: br, zstd, gzip\r\n"));
     assert_eq!(br.header("content-encoding"), Some("br"));
     assert_eq!(br.body, site.file("site/e0/main/en/index.html.br"));
 
-    // The language comes from the cookie, then the page from that tree.
     let pt = client.roundtrip(&home("Cookie: portfolio_lang=pt\r\n"));
     assert_eq!(pt.body, site.file("site/e0/main/pt/index.html"));
 
-    // curl gets the text card for the home page.
     let card = client.roundtrip(&home("User-Agent: curl/8.5.0\r\n"));
     assert_eq!(card.body, site.file("site/e0/main/en/_curl.txt"));
     assert_eq!(
@@ -485,7 +441,6 @@ fn portfolio_pages_are_negotiated_compressed_and_varied() {
         Some("text/plain; charset=utf-8")
     );
 
-    // A missing page is the tree's 404 page, with the error route's headers.
     let missing = client.roundtrip("GET /nowhere HTTP/1.1\r\nHost: example.org\r\n\r\n");
     assert_eq!(missing.status, 404);
     assert_eq!(missing.body, site.file("site/e0/main/en/404.html"));
@@ -499,7 +454,6 @@ fn portfolio_pages_are_negotiated_compressed_and_varied() {
         "an error page has no validator"
     );
 
-    // Redirects keep the query and need no body.
     let slash = client.roundtrip("GET /blog/hello/?a=1&b=2 HTTP/1.1\r\nHost: example.org\r\n\r\n");
     assert_eq!(
         (slash.status, slash.header("location")),
@@ -507,7 +461,6 @@ fn portfolio_pages_are_negotiated_compressed_and_varied() {
     );
     assert_eq!(slash.header("content-length"), Some("0"));
 
-    // The blog host shares the tree layout under its own root.
     let blog = client.roundtrip("GET /hello HTTP/1.1\r\nHost: blog.example.org\r\n\r\n");
     assert_eq!(blog.body, site.file("site/e0/blog/en/hello/index.html"));
 }
@@ -553,7 +506,6 @@ fn a_large_page_is_compressed_on_the_fly_and_a_large_file_is_sent_whole() {
     );
     assert_eq!(zstd::decode_all(&zstd.body[..]).unwrap(), page.as_bytes());
 
-    // A file above the in-memory limit goes out from its descriptor.
     let whole = client.get("/blob.bin");
     assert_eq!(
         whole.header("content-length"),
@@ -575,8 +527,6 @@ fn a_large_page_is_compressed_on_the_fly_and_a_large_file_is_sent_whole() {
     );
 }
 
-/// A page that compresses, from the file server and from an origin that answers a HEAD with
-/// the GET's fields and no body: the `/page` route proxies, `/page.html` is the file.
 fn page_routes(dir: &Path, origin: &Origin) -> Value {
     serde_json::json!([
         { "encode": ["gzip"] },
@@ -613,7 +563,6 @@ const PAGE: &str = "<p>a paragraph that is long enough to be worth compressing</
     <p>a paragraph that is long enough to be worth compressing</p>\n\
     <p>a paragraph that is long enough to be worth compressing</p>\n";
 
-/// The fields that tell representations of one resource apart.
 fn representation(response: &support::Response) -> [(&'static str, Option<&str>); 4] {
     ["content-encoding", "etag", "vary", "accept-ranges"].map(|name| (name, response.header(name)))
 }

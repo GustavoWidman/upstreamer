@@ -1,7 +1,3 @@
-//! Reload, certificate rotation and shutdown of the real binary under systemd's
-//! `Type=notify-reload` protocol, observed through a fake `NOTIFY_SOCKET` and the bytes clients
-//! get over HTTP/1.1, HTTP/2 and HTTP/3.
-
 mod support;
 
 use rustls::pki_types::CertificateDer;
@@ -21,7 +17,6 @@ fn plain_site(routes: Value) -> Value {
     json!({ "name": "plain", "hosts": ["*"], "routes": routes })
 }
 
-/// A TLS site for [`HOST`] on `addr` (TCP, and QUIC when `http3`).
 fn tls_site(addr: SocketAddr, cert: &Path, key: &Path, http3: bool, routes: Value) -> Value {
     json!({
         "name": "tls",
@@ -301,8 +296,6 @@ fn a_tls_handshake_is_bounded_by_the_header_timeout() {
     );
 }
 
-/// The proxy with a TLS site (HTTP/1.1, HTTP/2 and HTTP/3 on one port) and a cleartext site,
-/// both proxying to `origin`.
 struct Mixed {
     proxy: Proxy,
     tls: Reserved,
@@ -337,8 +330,6 @@ impl Mixed {
     }
 }
 
-/// An origin whose `/slow` answers once `release` opens, after counting the request in
-/// `reached`; every other path answers at once with the path.
 fn slow_origin(reached: Arc<AtomicUsize>, release: Gate) -> Origin {
     Origin::answering(move |request| {
         let target = request
@@ -358,19 +349,13 @@ fn slow_origin(reached: Arc<AtomicUsize>, release: Gate) -> Origin {
     })
 }
 
-/// What a SIGTERM with slow requests in flight led to.
 struct Stopped {
-    /// From the signal to the proxy's exit.
     exited: Duration,
     status: std::process::ExitStatus,
-    /// From the signal to the moment every client had its outcome.
     settled: Duration,
-    /// HTTP/1.1, HTTP/1.1 over TLS, HTTP/2, HTTP/3.
     outcomes: [Result<Reply, String>; 4],
 }
 
-/// A slow request on each of HTTP/1.1 (cleartext and TLS), HTTP/2 and HTTP/3, in flight when
-/// SIGTERM arrives; the origin answers them `release_after` the signal, or never.
 fn sigterm_with_slow_requests(shutdown: &str, release_after: Option<Duration>) -> Stopped {
     let reached = Arc::new(AtomicUsize::new(0));
     let release = Gate::default();
@@ -480,10 +465,6 @@ fn sigterm_cuts_what_is_still_running_at_the_shutdown_deadline_and_exits_0() {
     }
 }
 
-/// A client whose TLS handshake is under way when SIGTERM arrives: it sends its last flight of
-/// the handshake after the signal, and its first request either in that flight or in one of
-/// its own a moment later, as clients that write the request once the handshake is done do.
-/// Returns the reply to that request.
 fn first_request_after_sigterm(apart: bool) -> std::io::Result<Reply> {
     let dir = tempfile::tempdir().unwrap();
     let port = Reserved::new();
@@ -541,8 +522,6 @@ fn a_tls_handshake_under_way_when_sigterm_arrives_gets_its_request_answered() {
 
 #[test]
 fn a_first_request_that_follows_its_handshake_during_a_stop_is_answered() {
-    // The client cannot know of the stop, and does not send a connection's first request
-    // again: closing the connection before that request arrives leaves it with no answer.
     let reply = first_request_after_sigterm(true).expect("the request after the handshake");
     assert_eq!((reply.status, reply.text().as_str()), (200, "answered"));
 }
@@ -553,8 +532,6 @@ fn h1_connect(addr: SocketAddr) -> Result<TcpStream, String> {
     Ok(conn)
 }
 
-/// One `GET` on a cleartext HTTP/1.1 connection; errors are values, for clients that count
-/// them.
 fn h1_get(conn: &mut TcpStream, path: &str, close: bool) -> Result<Reply, String> {
     let close = if close { "Connection: close\r\n" } else { "" };
     let request = format!("GET {path} HTTP/1.1\r\nHost: plain\r\n{close}\r\n");
@@ -562,7 +539,6 @@ fn h1_get(conn: &mut TcpStream, path: &str, close: bool) -> Result<Reply, String
     clients::read_h1_response(conn).map_err(|e| e.to_string())
 }
 
-/// Counts of one client kind: requests answered, and failures with their first message.
 #[derive(Default)]
 struct Tally {
     ok: AtomicUsize,

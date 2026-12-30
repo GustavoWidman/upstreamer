@@ -1,6 +1,3 @@
-//! The response cache (`proxy.cache`) through the real binary: what is answered from a stored
-//! response, what reaches the origin, and what neither may do.
-
 mod support;
 
 use serde_json::{Value, json};
@@ -15,7 +12,6 @@ use support::{
 
 const HOST: &str = "cache.test";
 
-/// An origin that notes the requests it gets.
 struct Noting {
     origin: Origin,
     seen: Arc<Mutex<Vec<Request>>>,
@@ -34,7 +30,6 @@ impl Noting {
         Noting { origin, seen }
     }
 
-    /// One that answers with these lines, and with the number of the request as the body.
     fn numbering(lines: &'static str) -> Noting {
         let count = Arc::new(Mutex::new(0));
         Noting::answering(move |_| {
@@ -52,7 +47,6 @@ impl Noting {
         self.seen.lock().unwrap().last().expect("a request").clone()
     }
 
-    /// A proxy with one cached step to this origin.
     fn cached(&self, cache: Value) -> Proxy {
         Proxy::start(site(self.routes(cache)))
     }
@@ -62,7 +56,6 @@ impl Noting {
     }
 }
 
-/// What an origin waits at until the test lets it go on.
 #[derive(Clone, Default)]
 struct Gate(Arc<(Mutex<bool>, Condvar)>);
 
@@ -79,7 +72,6 @@ impl Gate {
     }
 }
 
-/// `count` requests at a time, each on its own connection, and their responses.
 fn at_once(proxy: &Proxy, count: usize, path: &str, lines: &str) -> Vec<Response> {
     std::thread::scope(|scope| {
         let clients: Vec<_> = (0..count)
@@ -89,7 +81,6 @@ fn at_once(proxy: &Proxy, count: usize, path: &str, lines: &str) -> Vec<Response
     })
 }
 
-/// A 200 with `lines` (each without its line end, separated by `\n`) and a Content-Length.
 fn ok(lines: &str, body: impl AsRef<[u8]>) -> Vec<u8> {
     answer("200 OK", lines, body)
 }
@@ -124,7 +115,6 @@ fn get(proxy: &Proxy, path: &str, lines: &str) -> Response {
     ask(proxy, "GET", path, lines)
 }
 
-/// One request on a connection of its own.
 fn ask(proxy: &Proxy, method: &str, path: &str, lines: &str) -> Response {
     let lines: String = lines.lines().map(|line| format!("{line}\r\n")).collect();
     let host = match lines.starts_with("Host:") {
@@ -136,7 +126,6 @@ fn ask(proxy: &Proxy, method: &str, path: &str, lines: &str) -> Response {
         .roundtrip(&format!("{method} {path} HTTP/1.1\r\n{host}{lines}\r\n"))
 }
 
-/// The proxy serving one cached site over HTTPS and HTTP/3.
 fn tls_proxy(routes: Value) -> (Proxy, Reserved) {
     let port = reserve_udp();
     let sites = json!([{
@@ -153,8 +142,6 @@ fn tls_proxy(routes: Value) -> (Proxy, Reserved) {
     }]);
     (Proxy::start(sites), port)
 }
-
-// ---- Hits and misses ----
 
 #[test]
 fn a_stored_response_answers_every_core_without_the_origin() {
@@ -182,8 +169,6 @@ fn a_stored_response_answers_every_core_without_the_origin() {
     assert_eq!(origin.count(), 2, "another URL");
 }
 
-/// Bodies on both sides of the sizes at which something changes, with their length declared
-/// and without.
 #[test]
 fn bodies_of_every_size_come_back_whole() {
     let bodies = [0, 1, 1000, 65_535, 65_536, 65_537, 300_000, 3_000_000].map(payload);
@@ -218,7 +203,6 @@ fn bodies_of_every_size_come_back_whole() {
             assert_eq!(origin.count() - before, 1, "{path}");
         }
     }
-    // A miss over HTTP/1.0 is stored like any other.
     let fresh = "/c4?old";
     let origin = Noting::answering(|_| chunked("Cache-Control: max-age=60", &payload(90_000)));
     let proxy = origin.cached(json!(true));
@@ -269,7 +253,6 @@ async fn responses_are_stored_and_served_over_http2_and_http3() {
                 }
             }
         }
-        // The two clients name the host differently, with and without its port.
         assert_eq!(origin.count() - before, 2, "{path}");
     }
 }
@@ -313,7 +296,6 @@ fn what_may_not_be_stored_reaches_the_origin_each_time() {
     }
 }
 
-/// An origin that answers each connection's requests with `sends`, then closes it.
 fn closing(sends: impl Fn() -> Vec<Vec<u8>> + Send + Sync + 'static) -> Origin {
     Origin::start(move |stream, _| {
         let mut conn = Client::over(stream);
@@ -399,8 +381,6 @@ fn the_origins_word_to_the_cache_stays_there() {
     assert_eq!(refused.count(), 2);
 }
 
-// ---- Conditions, ranges and HEAD ----
-
 const MODIFIED: &str = "Wed, 21 Oct 2015 07:28:00 GMT";
 
 #[test]
@@ -465,7 +445,6 @@ fn a_stored_200_answers_conditions_and_ranges() {
         if method == "HEAD" && status == 200 {
             assert_eq!(response.header("content-length"), Some("10"));
         }
-        // The connection is still in step.
         assert_eq!(client.get("/").text(), "0123456789");
     }
     assert_eq!(
@@ -477,7 +456,6 @@ fn a_stored_200_answers_conditions_and_ranges() {
         assert_eq!((response.status, &*response.text()), (404, "nothing"));
     }
     assert_eq!(origin.count(), 2);
-    // These ask for more than a cache can say.
     for lines in [
         "If-Match: \"a\"",
         "If-Unmodified-Since: Wed, 21 Oct 2015 07:28:00 GMT",
@@ -514,7 +492,6 @@ fn a_miss_asks_for_the_whole_response_whatever_the_clients_conditions() {
     let response = get(&proxy, "/", "If-None-Match: \"a\"");
     assert_eq!((response.status, response.body.len()), (304, 0));
     assert_eq!(origin.last().header("if-none-match"), None);
-    // Stored although no client has read it.
     eventually("the response is stored", || {
         get(&proxy, "/", "").header("age").is_some()
     });
@@ -523,7 +500,6 @@ fn a_miss_asks_for_the_whole_response_whatever_the_clients_conditions() {
     assert_eq!((changed.status, changed.body.len()), (200, 100_000));
 }
 
-/// Its 304 for a response that is not stored costs less than the whole response would.
 #[test]
 fn the_origin_answers_conditions_on_what_cannot_be_stored() {
     let page = Page::new("Cache-Control: private", "Cache-Control: private");
@@ -534,7 +510,6 @@ fn the_origin_answers_conditions_on_what_cannot_be_stored() {
     assert_eq!(page.noting.last().header("if-none-match"), Some("\"1\""));
 }
 
-/// What is not stored may come in part, so the origin gets the client's own request.
 #[test]
 fn heads_and_ranges_that_miss_go_to_the_origin_as_they_came() {
     let origin = Noting::answering(|request| {
@@ -635,8 +610,6 @@ async fn conditions_ranges_and_heads_over_http2_and_http3() {
     assert_eq!(origin.count(), 2, "one for each spelling of the host");
 }
 
-// ---- What else a response depends on ----
-
 #[test]
 fn vary_keeps_the_answers_to_other_values_apart() {
     let origin = Noting::answering(|request| {
@@ -673,7 +646,6 @@ fn accept_encoding_is_reduced_to_what_origins_know() {
     assert_eq!(body("Accept-Encoding: gzip"), "gzip");
     assert_eq!(body(""), "none");
     assert_eq!(origin.count(), 3);
-    // A client that refuses the unencoded form gets the origin's answer to its own list.
     for asked in [4, 5] {
         assert_eq!(
             body("Accept-Encoding: other, identity;q=0"),
@@ -696,7 +668,6 @@ fn authorization_reads_and_stores_only_what_the_origin_shares() {
     });
     let proxy = origin.cached(json!({ "ttl": "1m" }));
     let (a, b) = ("Authorization: a", "Authorization: b");
-    // What a request with credentials got is for its owner.
     for path in ["/plain", "/silent"] {
         for (lines, body) in [(a, "a"), (b, "b"), ("", "nobody"), ("", "nobody"), (a, "a")] {
             assert_eq!(get(&proxy, path, lines).text(), body, "{path}");
@@ -709,7 +680,6 @@ fn authorization_reads_and_stores_only_what_the_origin_shares() {
     assert_eq!(origin.count(), 9);
 }
 
-/// An origin that greets the user whose session the Cookie names, and says `lines`.
 fn greeting(lines: &'static str) -> Noting {
     Noting::answering(move |request| {
         let cookie = request.header("cookie").unwrap_or("nobody").to_owned();
@@ -720,7 +690,6 @@ fn greeting(lines: &'static str) -> Noting {
 const ALICE: &str = "Cookie: sid=alice; lang=en";
 const BOB: &str = "Cookie: sid=bob; lang=en";
 
-/// `ttl` speaks for an origin that does not say whom a page is for.
 #[test]
 fn ttl_does_not_cover_requests_with_a_cookie() {
     let origin = greeting("ETag: \"a\"");
@@ -731,12 +700,10 @@ fn ttl_does_not_cover_requests_with_a_cookie() {
         assert_eq!(origin.count(), asked);
     }
     assert_eq!(get(BOB), "sid=bob; lang=en");
-    // They stored nothing, and marked nothing.
     for _ in 0..2 {
         assert_eq!(get(""), "nobody");
         assert_eq!(origin.count(), 4);
     }
-    // What is stored now is for who has no cookie.
     assert_eq!(get(ALICE), "sid=alice; lang=en");
     assert_eq!(get(""), "nobody");
     assert_eq!(origin.count(), 5);
@@ -754,8 +721,6 @@ fn a_lifetime_of_the_origins_covers_requests_with_a_cookie() {
     assert_eq!(origin.count(), 1);
 }
 
-/// The origin's 304 is about the page of the user who asks, and a date does not say which page
-/// that is.
 #[test]
 fn a_response_to_be_validated_by_its_date_is_for_one_user() {
     for control in ["no-cache", "max-age=0", "no-cache, max-age=60"] {
@@ -777,8 +742,6 @@ fn a_response_to_be_validated_by_its_date_is_for_one_user() {
     }
 }
 
-/// A cookie that the config takes out or writes itself is not the client's, in a step before
-/// or in the cached one.
 #[test]
 fn ttl_covers_the_cookies_the_config_decides() {
     let origin = greeting("");
@@ -815,7 +778,6 @@ fn ttl_covers_the_cookies_the_config_decides() {
     }
 }
 
-/// None of them may be answered with what another gets, which each would find out in its turn.
 #[test]
 fn requests_with_a_cookie_are_not_answered_one_after_the_other() {
     let origin = Noting::answering(|_| {
@@ -841,7 +803,6 @@ fn by_adds_to_what_a_response_depends_on() {
     assert_eq!(body("/?a", "X-Country: br"), "4");
 }
 
-/// The host goes upstream with its port, and an origin may put it in links.
 #[test]
 fn hosts_with_other_ports_are_other_urls() {
     let origin = Noting::answering(|request| {
@@ -857,7 +818,6 @@ fn hosts_with_other_ports_are_other_urls() {
     assert_eq!(origin.count(), 4);
 }
 
-/// The origin is told the scheme, and may put it in links.
 #[test]
 fn a_response_over_https_is_not_one_over_http() {
     let origin = Noting::answering(|request| {
@@ -908,7 +868,6 @@ fn steps_that_send_other_requests_for_one_url_share_nothing() {
     assert_eq!(origin.count(), 5);
 }
 
-/// An origin that answers by a field the config sets and says nothing of it in Vary.
 #[test]
 fn what_request_headers_set_keeps_answers_apart() {
     let origin = Noting::answering(|request| {
@@ -927,7 +886,6 @@ fn what_request_headers_set_keeps_answers_apart() {
             ("Cookie: tenant=2", "2"),
             ("X-Pick: a", "constant"),
             ("", "none"),
-            // The last op to set a field wins.
             ("Cookie: tenant=1\nX-Pick: a", "constant"),
         ] {
             assert_eq!(get(&proxy, "/", lines).text(), body, "{lines}");
@@ -936,7 +894,6 @@ fn what_request_headers_set_keeps_answers_apart() {
     assert_eq!(origin.count(), 4);
 }
 
-/// The address is not in the key, but that the step set the field is.
 #[test]
 fn a_request_told_of_only_by_an_address_is_kept_apart() {
     for value in ["staff {remote_host}", "{remote_host}"] {
@@ -956,7 +913,6 @@ fn a_request_told_of_only_by_an_address_is_kept_apart() {
     }
 }
 
-/// A stored response has the times of the step that stored it.
 #[test]
 fn a_step_does_not_serve_what_the_ttl_of_another_stored() {
     let origin = Noting::numbering("ETag: \"a\"");
@@ -970,7 +926,6 @@ fn a_step_does_not_serve_what_the_ttl_of_another_stored() {
     assert_eq!(get(&proxy, "/", "X-Pick: a").text(), "1");
 }
 
-/// A client that sends one gets what the origin makes of it, and nobody else does.
 #[test]
 fn fields_that_origins_build_urls_from_keep_answers_apart() {
     let names = [
@@ -1005,7 +960,6 @@ fn fields_that_origins_build_urls_from_keep_answers_apart() {
     }
 }
 
-/// A copy for each client would be of no use, so an origin that chooses by the address says so.
 #[test]
 fn a_client_address_in_request_headers_is_not_part_of_the_key() {
     let origin = Noting::answering(|request| {
@@ -1030,7 +984,6 @@ fn a_client_address_in_request_headers_is_not_part_of_the_key() {
     }
 }
 
-/// The proxy writes the client's address into it, which the stored request does not tell.
 #[test]
 fn a_response_that_varies_on_the_clients_address_is_not_stored() {
     let origin = Noting::numbering("Cache-Control: max-age=60\nVary: X-Forwarded-For");
@@ -1039,7 +992,6 @@ fn a_response_that_varies_on_the_clients_address_is_not_stored() {
     assert_eq!(get(&proxy, "/", "").text(), "2");
 }
 
-/// The step copies its own field, and the client has none by that name.
 #[test]
 fn a_response_that_varies_on_a_copy_of_the_address_is_not_stored() {
     let origin = Noting::numbering("Cache-Control: max-age=60\nVary: X-Client");
@@ -1054,7 +1006,6 @@ fn a_response_that_varies_on_a_copy_of_the_address_is_not_stored() {
     assert_eq!(origin.last().header("x-client"), Some("127.0.0.1"));
 }
 
-/// Its client may be the only one that can read it.
 #[test]
 fn an_encoded_response_varies_on_accept_encoding_unsaid() {
     let origin = Noting::answering(|request| match request.header("accept-encoding") {
@@ -1089,9 +1040,6 @@ fn a_request_with_no_store_may_be_answered_but_leaves_nothing() {
     assert_eq!(get(&proxy, "/", "Cache-Control: no-cache").text(), "2");
 }
 
-// ---- Requests at the same time ----
-
-/// Lets `gate` open once requests had the time to arrive and wait.
 fn open_later(gate: &Gate) {
     let gate = gate.clone();
     std::thread::spawn(move || {
@@ -1118,8 +1066,6 @@ fn one_request_fills_a_miss_for_all_that_wait() {
     assert_eq!(origin.count(), 1);
 }
 
-/// The first request finds out that the response cannot be stored, and from then on none waits
-/// for another.
 #[test]
 fn requests_for_what_cannot_be_stored_do_not_wait_for_each_other() {
     let together = Arc::new(Barrier::new(8));
@@ -1135,14 +1081,11 @@ fn requests_for_what_cannot_be_stored_do_not_wait_for_each_other() {
     let proxy = origin.cached(json!(true));
     get(&proxy, "/", "X-First: 1");
     let started = Instant::now();
-    // They pass the barrier only when all are at the origin.
     at_once(&proxy, 8, "/", "");
     assert!(started.elapsed() < Duration::from_secs(4));
     assert_eq!(origin.count(), 9);
 }
 
-/// An origin whose first answer sends its head and half its body, and the rest only when it is
-/// let: `None` closes the connection there. Later requests are answered whole.
 struct Halting {
     origin: Origin,
     asked: Arc<AtomicUsize>,
@@ -1150,11 +1093,8 @@ struct Halting {
 }
 
 impl Halting {
-    /// More than sockets hold, so a client that left is noticed before the end.
     const LEN: usize = 6_000_000;
 
-    /// Made once: a development build takes a tenth of a second and more, and some tests time
-    /// what they get.
     fn body() -> &'static [u8] {
         static BODY: LazyLock<Vec<u8>> = LazyLock::new(|| payload(Halting::LEN));
         &BODY
@@ -1206,7 +1146,6 @@ impl Halting {
     }
 }
 
-/// A client that got the head of the response to `GET /` and reads no further.
 fn halfway(proxy: &Proxy) -> Client {
     let mut client = proxy.client();
     client
@@ -1267,7 +1206,6 @@ async fn a_stream_that_is_reset_leaves_its_place_to_the_next() {
         assert_eq!(origin.asked(), 1);
         origin.gate.open();
         let (left, addr) = (Instant::now(), port.addr);
-        // The same spelling of the host as the client that left.
         let body = match http3 {
             false => H2::connect(addr, HOST)
                 .await
@@ -1288,7 +1226,6 @@ async fn a_stream_that_is_reset_leaves_its_place_to_the_next() {
     }
 }
 
-/// An origin that sends the head of a page and then nothing, and counts the proxies that left.
 fn silent() -> (Origin, Arc<AtomicUsize>) {
     let left = Arc::new(AtomicUsize::new(0));
     let origin = Origin::start({
@@ -1307,7 +1244,6 @@ fn silent() -> (Origin, Arc<AtomicUsize>) {
     (origin, left)
 }
 
-/// Ways to pass a body on, the plain one first.
 fn ways(to: &str) -> Vec<Value> {
     let encode = json!({ "encode": ["gzip"] });
     vec![
@@ -1318,7 +1254,6 @@ fn ways(to: &str) -> Vec<Value> {
     ]
 }
 
-/// The client has the head at once, and the request to the origin ends with it.
 #[test]
 fn a_client_that_leaves_a_silent_origin_is_noticed() {
     let (origin, left) = silent();
@@ -1335,7 +1270,6 @@ fn a_client_that_leaves_a_silent_origin_is_noticed() {
     }
 }
 
-/// The stream ends, and its connection goes on.
 #[tokio::test]
 async fn a_stream_that_is_reset_while_the_origin_is_silent_is_noticed() {
     let (origin, left) = silent();
@@ -1353,7 +1287,6 @@ async fn a_stream_that_is_reset_while_the_origin_is_silent_is_noticed() {
             };
             let cut = tokio::time::timeout(Duration::from_millis(400), whole).await;
             assert!(cut.is_err(), "the origin says no more");
-            // The client's own task tells the proxy, so this must not block.
             for _ in 0..200 {
                 if left.load(SeqCst) > before {
                     break;
@@ -1384,8 +1317,6 @@ fn a_waiting_request_asks_again_when_the_origin_cut_the_body_short() {
     assert_eq!(origin.asked(), 2);
 }
 
-/// They wait for as long as a request may, and then ask for themselves.
-/// The announced length says that the response is not stored, before half of it is there.
 #[test]
 fn a_response_known_to_be_too_large_is_not_waited_for() {
     let origin = Halting::new("Cache-Control: max-age=60", true);
@@ -1425,7 +1356,6 @@ fn an_origin_that_stalls_in_a_body_holds_up_no_one_else_for_long() {
 
 #[test]
 fn a_request_with_authorization_joins_only_what_it_may_read() {
-    // The head is not known: it may turn out to be for its owner alone.
     let gate = Gate::default();
     let origin = Noting::answering({
         let gate = gate.clone();
@@ -1445,12 +1375,10 @@ fn a_request_with_authorization_joins_only_what_it_may_read() {
         eventually("the origin is asked", || origin.count() == 1);
         let sent = Instant::now();
         assert_eq!(get(&proxy, "/", "Authorization: a").text(), "a");
-        // It did not wait for the leader until that took too long.
         assert!(sent.elapsed() < Duration::from_secs(4));
         gate.open();
         assert_eq!(leader.join().unwrap().text(), "nobody");
     });
-    // The head is known: only a response the origin shares is waited for.
     for (lines, asked) in [
         ("Cache-Control: max-age=60", 2),
         ("Cache-Control: public, max-age=60", 1),
@@ -1471,7 +1399,6 @@ fn a_request_with_authorization_joins_only_what_it_may_read() {
     }
 }
 
-/// The memory a client reads from is not given to other responses.
 #[test]
 fn a_slow_client_gets_its_response_whole_while_the_cache_turns_over() {
     const LEN: usize = 4_000_000;
@@ -1504,23 +1431,14 @@ fn a_slow_client_gets_its_response_whole_while_the_cache_turns_over() {
     assert!(origin.count() > before, "nothing was evicted");
 }
 
-// ---- Expiry ----
-
-/// The fields of a response that is stale when it comes, by ten seconds.
 const STALE: &str = "Cache-Control: max-age=60\nAge: 70";
-/// Fresh for a second. A response that was stale when it came is validated by each request for
-/// itself, unlike one that has expired.
 const EXPIRES: &str = "Cache-Control: max-age=60\nAge: 59";
 const STALE_SWR: &str = "Cache-Control: max-age=60, stale-while-revalidate=600\nAge: 70";
 
-/// An origin with one page, whose tag and text the test changes. It answers `fresh` to a request
-/// with the current tag, as a 304, and the page with `lines` to any other.
 struct Page {
     noting: Noting,
     version: Arc<AtomicUsize>,
-    /// What it answers instead, when there is something.
     instead: Arc<Mutex<Option<Vec<u8>>>>,
-    /// Where requests with conditions wait, when there is something.
     gate: Arc<Mutex<Option<Gate>>>,
 }
 
@@ -1587,7 +1505,6 @@ fn an_expired_response_is_revalidated_and_served_with_the_new_head() {
     );
     let proxy = page.noting.cached(json!(true));
     assert_eq!(get(&proxy, "/", "").header("age"), Some("70"));
-    // The client's own condition is not what the origin is asked.
     let first = get(&proxy, "/", "If-None-Match: \"other\"");
     assert_eq!(page.noting.last().header("if-none-match"), Some("\"1\""));
     assert_eq!(
@@ -1612,7 +1529,6 @@ fn a_changed_page_replaces_the_expired_one() {
     get(&proxy, "/", "");
     page.change();
     assert_eq!(get(&proxy, "/", "").text(), "page \"2\"");
-    // The new one is what is asked about from here on, and what is stored then.
     assert_eq!(get(&proxy, "/", "").text(), "page \"2\"");
     assert_eq!(page.noting.last().header("if-none-match"), Some("\"2\""));
     get(&proxy, "/", "");
@@ -1632,8 +1548,6 @@ fn an_expiry_sends_one_request_for_all_that_wait() {
     assert_eq!(page.noting.count(), 2);
 }
 
-/// Ten pages, each fresh for one second, asked for all through a second. Some answers are on their
-/// way when the clock's second changes, and none of them arrives stale for it.
 #[test]
 fn a_second_of_freshness_holds_whenever_in_a_second_the_answer_comes() {
     let origin = Noting::answering(|_| {
@@ -1654,7 +1568,6 @@ fn a_second_of_freshness_holds_whenever_in_a_second_the_answer_comes() {
     });
 }
 
-/// The 304 updates the stored head, and what comes of that may be for one client only.
 #[test]
 fn a_304_that_brings_what_forbids_to_store_reaches_one_client() {
     for (brings, name, value) in [
@@ -1721,8 +1634,6 @@ fn a_stale_response_is_served_while_one_request_revalidates_it() {
     });
 }
 
-/// The request in the background is the one that found the response stale, with what the config
-/// added to it.
 #[test]
 fn a_revalidation_in_the_background_stays_with_its_key() {
     let origin = Noting::answering(|request| {
@@ -1753,7 +1664,6 @@ fn a_revalidation_in_the_background_stays_with_its_key() {
     assert_eq!(origin.count(), 4);
 }
 
-/// The others are served what is stored, and a later request revalidates it.
 #[test]
 fn revalidations_in_the_background_are_bounded() {
     const PAGES: usize = 100;
@@ -1780,7 +1690,6 @@ fn revalidations_in_the_background_are_bounded() {
     });
 }
 
-/// Nobody reads it, and it is not going to be stored.
 #[test]
 fn a_body_too_large_for_the_cache_is_not_read_to_its_end_in_the_background() {
     let ended = Arc::new(AtomicUsize::new(0));
@@ -1853,7 +1762,6 @@ fn a_stale_response_stands_in_for_an_origin_that_fails() {
         let page = Page::new(lines, FRESH);
         let proxy = page.noting.cached(cache);
         get(&proxy, "/", "");
-        // It answers with an error, then with nothing at all.
         for failure in [
             oops("Cache-Control: max-age=60"),
             Some(Vec::from(b"HTTP/9")),
@@ -1865,7 +1773,6 @@ fn a_stale_response_stands_in_for_an_origin_that_fails() {
                 false => assert!(response.status >= 502, "{lines}: {}", response.status),
             }
         }
-        // Neither replaced it.
         page.answer(None);
         let after = get(&proxy, "/", "");
         assert_eq!(after.header("x-new"), Some("yes"), "{lines}: {after:?}");
@@ -1890,7 +1797,6 @@ fn a_failing_origin_is_asked_once_for_all_that_have_a_stale_response() {
         }
         let asked = page.noting.count();
         assert!(asked < 6, "{asked} requests for 24");
-        // And once it is back, again one asks for all.
         page.answer(None);
         open_later(&page.close());
         for response in at_once(&proxy, 24, "/", "") {
@@ -1928,7 +1834,6 @@ fn a_no_cache_response_is_validated_on_every_use() {
     assert_eq!(get(&proxy, "/", "").status, 500);
 }
 
-/// Each asks with the stored tag, and none waits for the answer to another.
 #[test]
 fn responses_validated_on_every_use_are_validated_side_by_side() {
     for lines in ["Cache-Control: no-cache", "Cache-Control: max-age=0"] {
@@ -1954,8 +1859,6 @@ fn responses_validated_on_every_use_are_validated_side_by_side() {
         assert_eq!(seen.len(), 31);
     }
 }
-
-// ---- Unsafe methods ----
 
 #[test]
 fn a_change_through_any_step_of_the_site_removes_what_is_stored() {
@@ -1995,8 +1898,6 @@ fn a_change_through_any_step_of_the_site_removes_what_is_stored() {
     }
 }
 
-/// The origin may have acted on a request that it did not answer, not on one that it did not
-/// get. A client must not empty the cache by leaving.
 #[test]
 fn a_change_that_is_not_answered_removes_what_is_stored() {
     let left = Arc::new(AtomicUsize::new(0));
@@ -2040,7 +1941,6 @@ fn a_change_that_is_not_answered_removes_what_is_stored() {
         ("POST", "/silent", true),
         ("POST", "/malformed", true),
         ("PATCH", "/not-sent", false),
-        // Whichever of the two is tried first, the other's error is the last.
         ("PUT", "/retried", true),
         ("PUT", "/retried", true),
     ] {
@@ -2055,14 +1955,12 @@ fn a_change_that_is_not_answered_removes_what_is_stored() {
     client
         .send(b"POST /leaves HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\n\r\n")
         .unwrap();
-    // The origin has it.
     std::thread::sleep(Duration::from_millis(100));
     drop(client);
     eventually("the origin is left too", || left.load(SeqCst) == 1);
     eventually("it is a change", || !stored("/leaves"));
 }
 
-/// The response on its way was made before the change, so it is not stored.
 #[test]
 fn a_change_while_a_miss_is_filled_leaves_nothing_stored() {
     let origin = Halting::new("Cache-Control: max-age=60", true);
@@ -2078,7 +1976,6 @@ fn a_change_while_a_miss_is_filled_leaves_nothing_stored() {
 
 #[test]
 fn a_change_while_a_revalidation_runs_leaves_nothing_stored() {
-    // In the foreground, then in the background.
     for lines in [STALE, STALE_SWR] {
         let page = Page::new(lines, FRESH);
         let proxy = page.noting.cached(json!(true));
@@ -2102,8 +1999,6 @@ fn a_change_while_a_revalidation_runs_leaves_nothing_stored() {
         );
     }
 }
-
-// ---- Together with other steps ----
 
 #[test]
 fn a_hit_is_encoded_for_each_client_and_stored_once() {
@@ -2132,7 +2027,6 @@ fn a_hit_is_encoded_for_each_client_and_stored_once() {
         assert!(plain == text.as_bytes());
         let tag = gzip.header("etag").expect("a tag").to_owned();
         assert_ne!(tag, "\"a\"", "it names other bytes");
-        // The tag this client was given stands for the stored one.
         let again = get(
             &proxy,
             "/",
@@ -2148,8 +2042,6 @@ fn a_hit_is_encoded_for_each_client_and_stored_once() {
     assert_eq!(origin.count(), 1);
 }
 
-/// An origin of texts that compress well: `/<length>` is that long and begins with the number of
-/// the request.
 fn texts(lines: &'static str) -> Noting {
     let count = AtomicUsize::new(0);
     Noting::answering(move |request| {
@@ -2160,7 +2052,6 @@ fn texts(lines: &'static str) -> Noting {
     })
 }
 
-/// A site that compresses what it caches of `origin`, and shows its metrics.
 fn compressing(origin: &Noting) -> Value {
     let mut routes = origin.routes(json!(true));
     let steps = routes.as_array_mut().unwrap();
@@ -2169,7 +2060,6 @@ fn compressing(origin: &Noting) -> Value {
     site(routes)
 }
 
-/// The text of a body in `coding`.
 fn decoded(coding: Option<&str>, body: &[u8]) -> String {
     let text = match coding {
         None => body.to_vec(),
@@ -2185,7 +2075,6 @@ fn decoded(coding: Option<&str>, body: &[u8]) -> String {
     String::from_utf8(text).unwrap()
 }
 
-/// How many objects the cache has.
 fn objects(proxy: &Proxy) -> u64 {
     let metrics = get(proxy, "/metrics", "").text();
     let mut lines = metrics.lines();
@@ -2231,7 +2120,6 @@ fn a_hit_is_compressed_once_for_each_coding() {
     }
 }
 
-/// The response has its length only once there is a copy: before, it is compressed as it is sent.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_body_is_compressed_beside_the_requests_for_it() {
     let origin = texts("Cache-Control: max-age=60");
@@ -2305,7 +2193,6 @@ fn a_copy_outlives_a_304_and_not_a_new_page() {
     eventually("there is a copy of it", || ask() == (true, second.clone()));
 }
 
-/// Edits of the response are made to each answer and not to what is stored.
 #[test]
 fn response_headers_are_edited_on_hits_too() {
     let origin = Noting::numbering("Cache-Control: max-age=60\nX-Powered-By: origin\nX-Own: 1");
@@ -2343,7 +2230,6 @@ fn a_hit_takes_from_a_limit_and_its_refusal_is_not_stored() {
     assert_eq!(origin.count(), 1);
 }
 
-/// They answer for an origin that failed, unless a stale response does.
 #[test]
 fn error_routes_answer_where_no_stored_response_can() {
     let page = Page::new(STALE, FRESH);
@@ -2370,7 +2256,6 @@ fn error_routes_answer_where_no_stored_response_can() {
     );
 }
 
-/// Clients behind a trusted proxy share what is stored, and are told apart where it matters.
 #[test]
 fn clients_of_a_trusted_proxy_share_a_response() {
     let (dir, log) = (tempfile::tempdir().unwrap(), "access.log");
@@ -2415,7 +2300,6 @@ fn clients_of_a_trusted_proxy_share_a_response() {
         );
         assert_eq!(origin.count(), asked);
     }
-    // Each core writes its own lines, so they come in any order.
     let lines = logged(&dir.path().join(log), 6);
     let results = |client: &str| {
         let of = lines.iter().filter(|line| line["remote_ip"] == client);
@@ -2427,9 +2311,6 @@ fn clients_of_a_trusted_proxy_share_a_response() {
     assert_eq!(results("192.0.2.2"), ["\"hit\""]);
 }
 
-// ---- What is told of it ----
-
-/// The lines of an access log, once it has `count`.
 fn logged(path: &std::path::Path, count: usize) -> Vec<Value> {
     let read = || {
         let text = std::fs::read_to_string(path).unwrap_or_default();
@@ -2536,7 +2417,6 @@ fn every_way_of_answering_is_told_to_the_client_the_log_and_the_metrics() {
     eventually("every core has published", || {
         expected.iter().all(|&(name, n)| result(name) == Some(n))
     });
-    // The POST removed both variants, and the request after it stored nothing.
     assert_eq!(sample("upstreamer_cache_objects"), Some(0));
     assert!(sample("upstreamer_cache_bytes") > Some(0));
     assert_eq!(sample("upstreamer_cache_evictions_total"), Some(0));
@@ -2569,16 +2449,12 @@ fn a_tunnel_through_a_cached_step_is_none_of_the_caches() {
     );
 }
 
-// ---- Reload and stop ----
-
-/// The threads of a process.
 #[cfg(not(target_os = "macos"))]
 fn threads(pid: u32) -> usize {
     let tasks = std::fs::read_dir(format!("/proc/{pid}/task"));
     tasks.expect("the process runs").count()
 }
 
-/// The threads of a process.
 #[cfg(target_os = "macos")]
 fn threads(pid: u32) -> usize {
     // SAFETY: a zeroed proc_taskinfo is a valid value of the plain C struct.
@@ -2623,7 +2499,6 @@ fn a_reload_keeps_the_cache_and_one_of_another_size_starts_empty() {
     proxy.rewrite_with(site(origin.routes(json!(true))), size("32MiB"));
     proxy.reload();
     assert_eq!((body(), body()), ("2".into(), "2".into()));
-    // The old one is gone, its thread included.
     eventually("one store is left", || threads(proxy.pid()) == before);
 
     proxy.rewrite(site(origin.routes(json!(false))));
@@ -2642,8 +2517,6 @@ fn a_response_under_way_survives_the_store_it_was_meant_for() {
     proxy.reload();
     origin.gate.open();
     assert!(leader.bytes(Halting::LEN) == Halting::body());
-    // The connection goes on, with the new store, which has room for a response as long as this
-    // once its thread has made it ready.
     assert_eq!(leader.get("/").status, 200);
     assert_eq!(origin.asked(), 2);
     eventually("the new store has it", || {

@@ -1,7 +1,3 @@
-//! A fleet host served twice: by Caddy from its Caddyfile and by upstreamer from the config the
-//! NixOS module emits, each with its own fixture origins and its own copy of the static trees.
-//! Every probe of the host's corpus goes to both, and each answer becomes an [`Observation`].
-
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -20,18 +16,12 @@ pub fn dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/differential")
 }
 
-/// `corpus/<host>.json`: what one fleet host serves, and the requests replayed against it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Host {
-    /// The Caddyfile under `caddy/`.
     pub caddyfile: String,
-    /// The emitted upstreamer config under `fleet/`.
     pub upstreamer: String,
-    /// Origins by the variable the Caddyfile reads their address from, each with the URL the
-    /// fleet config names it by. An `https://` origin speaks TLS.
     pub origins: BTreeMap<String, String>,
-    /// Static trees by the variable the Caddyfile reads their directory from.
     #[serde(default)]
     pub trees: BTreeMap<String, Tree>,
     pub sites: Vec<Site>,
@@ -40,9 +30,7 @@ pub struct Host {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Tree {
-    /// The directory under `trees/`.
     pub dir: String,
-    /// What stands for the tree's path in the emitted config.
     pub placeholder: String,
 }
 
@@ -57,16 +45,13 @@ pub struct Site {
 #[serde(deny_unknown_fields)]
 pub struct Probe {
     pub name: String,
-    /// `METHOD request-target`.
     pub request: String,
-    /// The Host field, when it is not the site's host.
     #[serde(default)]
     pub host: Option<String>,
     #[serde(default)]
     pub headers: Vec<(String, String)>,
     #[serde(default)]
     pub body: Option<String>,
-    /// Sends the body chunked instead of with a Content-Length.
     #[serde(default)]
     pub chunked: bool,
     #[serde(default)]
@@ -78,9 +63,7 @@ pub struct Probe {
 pub enum Mode {
     #[default]
     Plain,
-    /// An event stream: whether the first event arrives while the origin holds the second.
     Stream,
-    /// An upgrade: whether bytes sent after a 101 come back from the echoing origin.
     Upgrade,
 }
 
@@ -90,7 +73,6 @@ pub fn load(host: &str) -> Host {
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{path:?}: {e}"))
 }
 
-/// Whether a `caddy` binary is on PATH.
 pub fn caddy_available() -> bool {
     match Command::new("caddy").arg("version").output() {
         Ok(output) => output.status.success(),
@@ -99,18 +81,15 @@ pub fn caddy_available() -> bool {
     }
 }
 
-/// Which server answers.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Side {
     Caddy,
     Upstreamer,
 }
 
-/// Everything one side needs running: its origins, trees and server.
 struct Running {
     server: Server,
     shared: Arc<Shared>,
-    /// Addresses that differ between runs, with what stands for them in observations.
     names: Vec<(String, String)>,
     _trees: tempfile::TempDir,
 }
@@ -129,8 +108,6 @@ impl Server {
     }
 }
 
-/// Serves `host` on `side` and replays every probe; returns the observations in corpus order.
-/// `edit` changes the emitted upstreamer config before it is served.
 pub fn observe(host: &Host, side: Side, edit: &(dyn Fn(&mut Value) + Sync)) -> Vec<Observation> {
     let running = start(host, side, edit);
     let addr = running.server.addr();
@@ -139,7 +116,6 @@ pub fn observe(host: &Host, side: Side, edit: &(dyn Fn(&mut Value) + Sync)) -> V
         for probe in &site.probes {
             running.shared.take();
             let response = send(addr, &site.host, probe, &running.shared);
-            // An origin records a request once it has read all of it, before it answers.
             let upstream = running.shared.take();
             let observation = Observation::new(response, upstream, &running.names);
             observations.push(observation);
@@ -238,7 +214,6 @@ fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
-/// `caddy run` on a Caddyfile, with a reserved loopback port in `PORT`.
 struct Caddy {
     child: Child,
     addr: SocketAddr,
@@ -268,7 +243,6 @@ impl Caddy {
             .stderr(log)
             .spawn()
             .expect("caddy starts");
-        // Nothing listens on the port until Caddy says it serves.
         let deadline = Instant::now() + support::PATIENCE;
         loop {
             let exited = matches!(child.try_wait(), Ok(Some(_)));
@@ -299,7 +273,6 @@ impl Drop for Caddy {
     }
 }
 
-/// The request bytes of `probe` for a site whose host is `host`.
 fn request_bytes(host: &str, probe: &Probe) -> Vec<u8> {
     let (method, target) = probe.request.split_once(' ').expect("METHOD target");
     let mut head = format!("{method} {target} HTTP/1.1\r\n");
@@ -335,7 +308,6 @@ fn request_bytes(host: &str, probe: &Probe) -> Vec<u8> {
     bytes
 }
 
-/// Sends one probe on a new connection and reads its answer.
 fn send(addr: SocketAddr, host: &str, probe: &Probe, shared: &Shared) -> Response {
     let mut wire = Wire::connect(addr);
     let head_only = probe.request.starts_with("HEAD ");
@@ -379,7 +351,6 @@ fn head_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
 }
 
-/// Whether `buf` holds a whole response; a response delimited by close is never whole.
 fn complete(buf: &[u8], head_only: bool) -> bool {
     let Some(end) = head_end(buf) else {
         return false;
@@ -423,7 +394,6 @@ fn chunked_end(mut rest: &[u8]) -> bool {
     }
 }
 
-/// A client connection that keeps every byte it read.
 struct Wire {
     stream: TcpStream,
     buf: Vec<u8>,
@@ -441,7 +411,6 @@ impl Wire {
         }
     }
 
-    /// Reads until `done` holds, the peer closes, or `patience` passes. Returns `done`.
     fn fill_until(&mut self, patience: Duration, done: impl Fn(&[u8]) -> bool) -> bool {
         let deadline = Instant::now() + patience;
         let mut chunk = [0u8; 16384];

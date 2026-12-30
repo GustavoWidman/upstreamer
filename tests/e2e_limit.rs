@@ -1,14 +1,9 @@
-//! Rate limits through the real binary: the 429 a limited client reads on the wire, how the
-//! error route sees the refusal, and buckets shared by every core and kept across reloads.
-
 mod support;
 
 use serde_json::{Value, json};
 use std::time::Duration;
 use support::{Proxy, Response, site};
 
-/// A site that limits by the `X-Client` header and answers `body` otherwise; a 429 is answered
-/// by an error route that quotes `{err.retry_after}`.
 fn limited(limit: Value, body: &str) -> Value {
     json!([{
         "name": "limited",

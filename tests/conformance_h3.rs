@@ -1,7 +1,3 @@
-//! What RFC 9114, RFC 9000 and RFC 9001 require of the proxy as an HTTP/3 server, through the
-//! real binary and a real QUIC client. docs/conformance/http3.md names the requirement each
-//! test holds the proxy to.
-
 mod support;
 
 use bytes::{Buf, Bytes};
@@ -15,7 +11,6 @@ use support::{Origin, PATIENCE, Proxy, Reserved};
 
 const HOST: &str = "h3.test";
 
-/// The proxy serving one HTTP/3 site made of `routes`, with more top-level keys from `top`.
 fn h3_proxy(routes: Value, top: Value) -> (Proxy, Reserved) {
     let port = reserve_udp();
     let site = json!({
@@ -33,9 +28,6 @@ fn h3_proxy(routes: Value, top: Value) -> (Proxy, Reserved) {
     (Proxy::start_with(json!([site]), top), port)
 }
 
-/// A QUIC client endpoint whose connections offer ALPN h3, accept any certificate and keep the
-/// session tickets they are given, in a store of the endpoint's own. With `early_data`, a
-/// connection resumed from a ticket that allows it sends 0-RTT.
 fn client(early_data: bool) -> quinn::Endpoint {
     let mut crypto = (*client_config(&[b"h3"])).clone();
     crypto.enable_early_data = early_data;
@@ -47,7 +39,6 @@ fn client(early_data: bool) -> quinn::Endpoint {
 
 type Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
 
-/// HTTP/3 over `quic`: the request sender, and the error that ended the connection.
 async fn h3_over(quic: quinn::Connection) -> (Requests, tokio::task::JoinHandle<ConnectionError>) {
     let (mut driver, send) = h3::client::new(h3_quinn::Connection::new(quic))
         .await
@@ -61,7 +52,6 @@ fn request(method: &str, target: String) -> http::request::Builder {
     http::Request::builder().method(method).uri(target)
 }
 
-/// Sends `request` with no body and reads the whole response.
 async fn exchange(
     send: &mut Requests,
     request: http::Request<()>,
@@ -76,8 +66,6 @@ async fn exchange(
     (response.into_parts().0, body)
 }
 
-/// A QUIC server that takes 0-RTT, as the proxy would if it allowed early data: it answers
-/// each bidirectional stream with `y`.
 fn early_data_server() -> (quinn::Endpoint, SocketAddr) {
     let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let cert = rcgen::CertificateParams::new(vec![HOST.to_owned()])
@@ -117,8 +105,6 @@ fn early_data_server() -> (quinn::Endpoint, SocketAddr) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_resumed_connection_sends_no_early_data() {
-    // Against a server that allows early data, the client resumes its second connection with
-    // 0-RTT: the client side of the test can send it.
     let (_server, addr) = early_data_server();
     let taker = client(true);
     let first = taker.connect(addr, HOST).unwrap().await.unwrap();
@@ -214,17 +200,9 @@ async fn the_proxy_offers_no_datagrams() {
     );
 }
 
-/// The slow read over HTTP/3 (CWE-400): a client asks for a response larger than the credit
-/// it gives the stream, reads none of it, and keeps the connection from idling out with
-/// PINGs. The response waits on the client with its origin connection, so the stream is reset
-/// once the client has taken nothing for `timeouts.keepAlive`, and the connection goes on.
-///
-/// The wait for the reset starts where the response has filled the stream's window, not at
-/// the request: how long the origin takes to start a response of this size is not the proxy's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stream_whose_client_takes_nothing_is_reset_after_keep_alive() {
     const LEN: usize = 64 << 20;
-    /// The credit the client gives a stream.
     const WINDOW: u32 = 1 << 20;
     let origin = Origin::answering(|_| {
         let mut out = format!("HTTP/1.1 200 OK\r\nContent-Length: {LEN}\r\n\r\n").into_bytes();
@@ -251,7 +229,6 @@ async fn a_stream_whose_client_takes_nothing_is_reset_after_keep_alive() {
     let quic = endpoint.connect(port.addr, HOST).unwrap().await.unwrap();
     let (mut send, _closed) = h3_over(quic.clone()).await;
     let target = |path: &str| format!("https://{HOST}:{}{path}", port.addr.port());
-    // Polls the connection's counters until `reached`.
     let until = |reached: fn(&quinn::ConnectionStats, &quinn::ConnectionStats) -> bool| {
         let (quic, before) = (quic.clone(), quic.stats());
         async move {
@@ -262,8 +239,6 @@ async fn a_stream_whose_client_takes_nothing_is_reset_after_keep_alive() {
     };
 
     let asked = Instant::now();
-    // A window of stream data comes in more than a window of datagram bytes, so past this the
-    // stream's credit is all but spent.
     let filled = until(|before, now| now.udp_rx.bytes - before.udp_rx.bytes >= WINDOW.into());
     let reset = until(|before, now| now.frame_rx.reset_stream > before.frame_rx.reset_stream);
     let large = request("GET", target("/large")).body(()).unwrap();
@@ -275,7 +250,6 @@ async fn a_stream_whose_client_takes_nothing_is_reset_after_keep_alive() {
     tokio::time::timeout(Duration::from_secs(5), reset)
         .await
         .expect("the stream is reset once nothing was taken for keepAlive");
-    // The response cannot have waited on the client before the request was sent.
     let after = asked.elapsed();
     assert!(
         after >= Duration::from_millis(900),
@@ -356,7 +330,6 @@ fn take_varint(bytes: &mut &[u8]) -> Option<u64> {
     Some(head[1..].iter().fold(first, |n, &b| n << 8 | u64::from(b)))
 }
 
-/// The payload of the first HEADERS frame among the frames of a response stream.
 fn first_head(mut bytes: &[u8]) -> Option<Vec<u8>> {
     while let (Some(ty), Some(len)) = (take_varint(&mut bytes), take_varint(&mut bytes)) {
         let (payload, rest) = bytes.split_at_checked(len as usize)?;
@@ -400,8 +373,6 @@ async fn a_connect_request_is_not_implemented() {
     );
 }
 
-/// Sends `section`, a field section QPACK-encoded from the static table, as a request's
-/// HEADERS frame and ends the request; returns what the proxy did with the response stream.
 async fn raw_request(
     quic: &quinn::Connection,
     section: &[u8],
@@ -422,8 +393,6 @@ async fn raw_request(
     }
 }
 
-/// A GET of `/` from `authority` up to its last pseudo-header: no dynamic table, :method GET,
-/// :scheme https, then `path` (`None` for the static `/`), then :authority.
 fn get_pseudo(authority: &str, path: Option<&str>) -> Vec<u8> {
     let mut block = vec![0, 0, 0xc0 | 17, 0xc0 | 23];
     match path {
@@ -438,8 +407,6 @@ fn get_pseudo(authority: &str, path: Option<&str>) -> Vec<u8> {
     block
 }
 
-/// A QUIC connection to `addr` whose client PINGs every 200 ms, so it never idles out, and
-/// gives each stream `window` bytes of credit.
 async fn kept_alive(addr: SocketAddr, window: u32) -> quinn::Connection {
     let crypto =
         quinn::crypto::rustls::QuicClientConfig::try_from((*client_config(&[b"h3"])).clone())
@@ -454,10 +421,6 @@ async fn kept_alive(addr: SocketAddr, window: u32) -> quinn::Connection {
     endpoint.connect(addr, HOST).unwrap().await.unwrap()
 }
 
-/// A request stream carries no flag that says a head has no body: the proxy learns it from a
-/// DATA frame or from the end of the stream. A client that sends a head and then neither is
-/// answered 408 once `timeouts.keepAlive` has passed, the silence a request body is allowed
-/// on HTTP/1.1 and HTTP/2, and its route is not run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_whose_body_neither_starts_nor_ends_is_answered_408_after_keep_alive() {
     let (_proxy, port) = h3_proxy(
@@ -488,11 +451,6 @@ async fn a_request_whose_body_neither_starts_nor_ends_is_answered_408_after_keep
     );
 }
 
-/// The slow read of an early hint: a client that gives a request stream too little credit for
-/// a 103 passed on, and keeps the connection from idling out with PINGs, would hold the
-/// request, and its origin connection, for as long as it liked. A 103 that the stream does not
-/// take within `timeouts.keepAlive` resets the stream with H3_INTERNAL_ERROR, as a final
-/// response that waits as long does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_early_hint_its_client_does_not_take_resets_the_stream_after_keep_alive() {
     let origin = Origin::answering(|_| {
@@ -507,7 +465,6 @@ async fn an_early_hint_its_client_does_not_take_resets_the_stream_after_keep_ali
         json!([{ "proxy": { "to": origin.url(), "earlyHints": true } }]),
         json!({ "timeouts": { "keepAlive": "1s" } }),
     );
-    // Eight bytes of credit per stream: short of any HEADERS frame of the 103.
     let quic = kept_alive(port.addr, 8).await;
     let peer = quic.clone();
     tokio::spawn(async move {
@@ -533,11 +490,6 @@ async fn an_early_hint_its_client_does_not_take_resets_the_stream_after_keep_ali
     );
 }
 
-/// RFC 9114 section 5.2: a draining server sends GOAWAY on its control stream, which is
-/// subject to the client's flow control like any other. A client that gives the control
-/// stream no credit past the SETTINGS, and keeps the connection from idling out, holds the
-/// GOAWAY back: the drain goes on without it, and the connection, with no request open, is
-/// closed with H3_NO_ERROR well before `timeouts.shutdown`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drain_closes_a_connection_whose_client_holds_the_goaway_back() {
     let (proxy, port) = h3_proxy(
@@ -549,8 +501,6 @@ async fn a_drain_closes_a_connection_whose_client_holds_the_goaway_back() {
             "timeouts": { "shutdown": "10s" },
         }),
     );
-    // Eight bytes of credit per stream, and the proxy's streams are never read: the
-    // control stream takes its opening and nothing more.
     let quic = kept_alive(port.addr, 8).await;
     let section = get_pseudo(&format!("{HOST}:{}", port.addr.port()), None);
     let response = raw_request(&quic, &section).await.unwrap();
@@ -719,15 +669,12 @@ async fn a_frame_out_of_place_is_refused_for_its_type_however_long() {
     const EXCESSIVE_LOAD: u32 = 0x107;
     const MISSING_SETTINGS: u32 = 0x10a;
     let (_proxy, port) = h3_proxy(json!([{ "respond": { "body": "routed" } }]), json!({}));
-    // Declared longer than the 32 KiB a request stream holds (limits.maxHeadBytes) and the
-    // 1024 bytes the control stream holds.
     let long = |ty: u64| {
         let mut frame = Vec::new();
         varint(ty, &mut frame);
         varint(2 << 20, &mut frame);
         frame
     };
-    // A request stream; the control stream's type with an empty SETTINGS frame; the type alone.
     let request = None;
     let control = Some(&[0x00, 0x04, 0x00][..]);
     let unsettled = Some(&[0x00][..]);

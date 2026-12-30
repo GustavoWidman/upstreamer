@@ -1,14 +1,9 @@
-//! HTTP/1.1 codec throughput on the fleet's hot path: a request as Cloudflare forwards it to an
-//! origin, and a typical upstream response. Before measuring, a counting allocator checks
-//! that warm parses and serialisations allocate nothing.
-
 use criterion::{Criterion, Throughput, criterion_group};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
 use upstreamer::codec::{Requests, Responses};
 
-/// Counts allocations made by the current thread.
 struct Counting;
 
 thread_local! {
@@ -36,9 +31,6 @@ fn allocations() -> u64 {
     ALLOCATIONS.with(Cell::get)
 }
 
-/// A browser GET as Cloudflare sends it to an origin over HTTP/1.1: its own headers
-/// (CF-Ray, CF-Connecting-IP, CF-IPCountry, CF-Visitor, X-Forwarded-*, CDN-Loop) plus the
-/// browser's.
 const CLOUDFLARE_REQUEST: &[u8] = b"GET /blog/thread-per-core-proxies?ref=home HTTP/1.1\r\n\
 Host: r3dlust.com\r\n\
 Connection: Keep-Alive\r\n\

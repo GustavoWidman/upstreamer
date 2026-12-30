@@ -1,6 +1,3 @@
-# The portfolio flake's NixOS module: each host names the route fragment its build generates
-# (`upstreamer/main.json` or `upstreamer/blog.json`, ../trees/portfolio/upstreamer), which
-# replaces `caddy/portfolio.caddy` in the same build.
 { config, lib, ... }:
 let
   cfg = config.services.portfolio;

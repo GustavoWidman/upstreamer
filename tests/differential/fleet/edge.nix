@@ -1,9 +1,6 @@
-# The fleet host that runs heimdall and the binary cache with its S3 endpoint. Each block names
-# the Caddy site it replaces in ../caddy/edge.Caddyfile.
 {
   imports = [ ./heimdall-module.nix ];
 
-  # heimdall.caddy, imported by the heimdall module.
   services.heimdall = {
     enable = true;
     package = {
@@ -19,8 +16,6 @@
     virtualHost = "app.example.com";
   };
 
-  # `@cacheBucket path /bucket /bucket/*` proxied with a 300s response header timeout; the
-  # signed Host, path and query go upstream unchanged.
   services.upstreamer.virtualHosts."s3.cache.example.com".routes = [
     {
       when.path = [
@@ -40,8 +35,6 @@
     }
   ];
 
-  # `@reads { method GET HEAD; not path /api/* }` with a 15s response header timeout, the rest
-  # with 60s.
   services.upstreamer.virtualHosts."cache.example.com".routes = [
     {
       when = {

@@ -1,4 +1,3 @@
-//! What a process that takes over reads of the cache in memory of the one before.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

@@ -1,6 +1,3 @@
-# The fleet's desktop host: a plain-HTTP catch-all that sends / to the noVNC page and proxies
-# everything else, its websocket included. It replaces the `http://:80` site of
-# ../caddy/desktop.Caddyfile.
 {
   services.upstreamer = {
     enable = true;

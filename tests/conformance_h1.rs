@@ -1,7 +1,3 @@
-//! RFC 9112 conformance of the HTTP/1.1 server, through a socket: the evidence for the rows of
-//! `docs/conformance/http1.md` that are about bytes on the wire. Each test names the section
-//! whose requirement it holds the server to.
-
 mod support;
 
 use serde_json::json;
@@ -9,8 +5,6 @@ use std::io::{ErrorKind, Read, Write};
 use std::time::Duration;
 use support::{Client, Origin, Proxy, Response, ok, site};
 
-/// Sends `request` on a fresh connection and reads its one response, after which the server
-/// must have announced the close and closed.
 fn closing_answer(proxy: &Proxy, request: &[u8]) -> Response {
     let shown = String::from_utf8_lossy(request);
     let mut client = proxy.client();
@@ -28,12 +22,10 @@ fn closing_answer(proxy: &Proxy, request: &[u8]) -> Response {
     response
 }
 
-/// An origin that answers each request with its request line as the body.
 fn echo_origin() -> Origin {
     Origin::answering(|request| ok(request.line()))
 }
 
-/// Whether the server sends anything within `wait`, without consuming it.
 fn sends_within(client: &Client, wait: Duration) -> bool {
     let stream = client.stream();
     stream.set_read_timeout(Some(wait)).unwrap();
@@ -489,7 +481,6 @@ fn a_tls_connection_ends_with_a_closure_alert() {
     );
 }
 
-/// Reads `stream` to its end, however it ends, and returns how many bytes came.
 fn drained(mut stream: impl Read) -> usize {
     let mut taken = 0;
     let mut chunk = vec![0u8; 1 << 16];
@@ -501,17 +492,9 @@ fn drained(mut stream: impl Read) -> usize {
     }
 }
 
-/// The slow read (the HTTP/1.1 form of CVE-2019-9517; CWE-400): a client that asks for a
-/// response larger than the socket buffers and takes none of it. The response waits on the
-/// client with its origin connection, its buffers and its file open, so the connection is
-/// closed once the client has taken nothing for `timeouts.keepAlive`: of the bytes asked
-/// for, the client finds what the kernel's buffers held, and then the end. From an origin,
-/// from a file, and through TLS.
 #[test]
 fn a_client_that_takes_nothing_of_a_response_is_closed_after_the_keep_alive_timeout() {
     const LEN: usize = 64 << 20;
-    // Made once: filling 64 MiB byte by byte takes an unoptimised build seconds on a slow or
-    // throttled CPU, time in which the proxy has nothing to send and so nothing stalls.
     let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {LEN}\r\n\r\n").into_bytes();
     response.resize(response.len() + LEN, b'o');
     let (answers, answered) = std::sync::mpsc::channel();
@@ -560,7 +543,6 @@ fn a_client_that_takes_nothing_of_a_response_is_closed_after_the_keep_alive_time
         );
         tls.write_all(request("tls.example").as_bytes()).unwrap();
         if path == "/proxied" {
-            // The client stalls from the moment the origin answers both requests.
             for _ in 0..2 {
                 answered.recv_timeout(support::PATIENCE).unwrap();
             }

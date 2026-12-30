@@ -1,6 +1,3 @@
-//! Files that a cached step asks for and stores in slices (`proxy.cache.slice`): what of them
-//! reaches the client, what the origin is asked for, and what a file that changes does.
-
 mod support;
 
 use serde_json::{Value, json};
@@ -15,11 +12,8 @@ use support::{Client, Origin, Proxy, Request, eventually, header};
 
 const HOST: &str = "slices.test";
 const SLICE: usize = 64 * 1024;
-/// More than one response may take of the cache, and no multiple of a slice.
 const LONG: usize = 1_000_001;
 
-/// The bytes of a file of `len` bytes in one of its versions. No eight of them in a row are in
-/// another version, or in another place of this one.
 fn content(version: u64, len: usize) -> Vec<u8> {
     let words = (0..len.div_ceil(8) as u64).map(|i| (version << 40 | i).to_be_bytes());
     let mut bytes = words.collect::<Vec<_>>().concat();
@@ -27,15 +21,11 @@ fn content(version: u64, len: usize) -> Vec<u8> {
     bytes
 }
 
-/// An origin with a file of `len` bytes at each `/<len>/<kind>`. One whose kind starts with
-/// `changing` is another once its first slice was asked for.
 struct Files {
     origin: Origin,
-    /// The Range of each request, or its method and what else it asked.
     asked: Arc<Mutex<Vec<String>>>,
     version: Arc<AtomicU64>,
     down: Arc<AtomicBool>,
-    /// Held, it keeps the origin from answering a request for the slice 3.
     gate: Arc<Mutex<()>>,
 }
 
@@ -89,12 +79,10 @@ impl Files {
         Proxy::start_with(support::site(json!([self.step()])), top)
     }
 
-    /// What was asked since the last call.
     fn asked(&self) -> Vec<String> {
         std::mem::take(&mut *self.asked.lock().unwrap())
     }
 
-    /// Has `client` ask for a file, and does `then` before the origin answers for the slice 3.
     fn meanwhile<T: Send>(&self, client: impl FnOnce() -> T + Send, then: impl FnOnce()) -> T {
         let shut = self.gate.lock().unwrap();
         std::thread::scope(|scope| {
@@ -112,7 +100,6 @@ impl Files {
     }
 }
 
-/// The answer to a request for `/<len>/<kind>`, of an origin that knows ranges.
 fn answer(request: &Request, version: u64, lines: &str) -> Vec<u8> {
     let mut path = request.line().split(' ').nth(1).unwrap().split('/').skip(1);
     let len: usize = path.next().unwrap().parse().unwrap();
@@ -159,7 +146,6 @@ fn answer(request: &Request, version: u64, lines: &str) -> Vec<u8> {
     [head, whole[range].to_vec()].concat()
 }
 
-/// The bytes that `bytes=a-b`, `bytes=a-` or `bytes=-n` is of a file.
 fn bytes_of(range: &str, len: usize) -> Range<usize> {
     let (first, last) = range
         .strip_prefix("bytes=")
@@ -173,14 +159,11 @@ fn bytes_of(range: &str, len: usize) -> Range<usize> {
     }
 }
 
-/// The range that a request for the slice `index` of a file of [`LONG`] bytes has. How long the file
-/// is comes with its first slice, and no range goes past the end from then on.
 fn slice(index: usize) -> String {
     let last = ((index + 1) * SLICE).min(LONG) - 1;
     format!("bytes={}-{last}", index * SLICE)
 }
 
-/// A response, whose body may have been cut.
 struct Got {
     status: u16,
     head: String,
@@ -198,7 +181,6 @@ impl Got {
     }
 }
 
-/// One request on a connection of its own, over HTTP/1.1.
 fn ask(proxy: &Proxy, method: &str, path: &str, lines: &str) -> Got {
     let mut client = proxy.client();
     let request =
@@ -304,7 +286,6 @@ fn a_range_asks_for_the_slices_it_is_in_and_no_more() {
     let status = range(200_000..200_010);
     assert!(status.contains("fwd=uri-miss; stored"), "{status}");
     assert_eq!(files.asked(), [slice(3)]);
-    // The rest of the slice is stored after the client has its part.
     let hit = || range(196_608..262_144).contains("; hit; ");
     eventually("the slice is stored", hit);
     files.asked();
@@ -314,7 +295,6 @@ fn a_range_asks_for_the_slices_it_is_in_and_no_more() {
     let status = range(0..10);
     assert!(status.contains("fwd=partial; ttl="), "{status}");
     assert_eq!(files.asked(), [slice(0)]);
-    // How long the file is comes with the first slice.
     let other = format!("/{LONG}/b");
     let got = get(&proxy, &other, "Range: bytes=-10\r\n");
     part(&got, 1, LONG, LONG - 10..LONG);
@@ -372,7 +352,6 @@ async fn slices_come_whole_over_every_protocol() {
     let mut h2 = H2::connect(port.addr, HOST).await.unwrap();
     let mut h3 = H3::connect(port.addr, HOST).await.unwrap();
     let slices: Vec<_> = (0..16).map(slice).collect();
-    // The first of each two asks the origin, the second the store.
     for i in 0..6 {
         let path = format!("/{LONG}/{}", i / 2);
         let body = match i / 2 {
@@ -424,11 +403,9 @@ fn a_slice_is_asked_for_once_for_all_that_need_it() {
     let all = asked.len();
     asked.dedup();
     assert_eq!(asked.len(), LONG.div_ceil(SLICE));
-    // The file itself may be found out about by more than one: of those one asks and the others wait.
     assert!(all <= asked.len() + 1, "{all}");
 }
 
-/// What a client gets is of one version, or it is cut: the bytes of two are never put together.
 #[test]
 fn a_file_that_changes_is_never_sent_mixed() {
     let files = Files::lasting();
@@ -441,7 +418,6 @@ fn a_file_that_changes_is_never_sent_mixed() {
             .contains("; hit; ")
     });
     let new = files.change();
-    // The first slice is of the version before, and the rest cannot be had any more.
     let got = get(&proxy, &path, "");
     assert!(got.cut && got.status == 200);
     assert!(content(1, LONG).starts_with(&got.body) && got.body.len() <= SLICE);
@@ -449,10 +425,8 @@ fn a_file_that_changes_is_never_sent_mixed() {
     let range = "Range: bytes=500000-500009\r\n";
     part(&get(&proxy, &path, range), new, LONG, 500_000..500_010);
     whole(&get(&proxy, &path, ""), new, LONG);
-    // As they came for a while, since it was another file so soon.
     assert_eq!(files.asked(), ["bytes=500000-500009", "whole"]);
 
-    // Found out before the head is sent, so nobody is cut.
     let path = format!("/{LONG}/b");
     part(
         &get(&proxy, &path, "Range: bytes=0-9\r\n"),
@@ -465,8 +439,6 @@ fn a_file_that_changes_is_never_sent_mixed() {
     whole(&get(&proxy, &path, ""), newer, LONG);
 }
 
-/// A file that is another by the end of the first response with it: origins that do not agree on the
-/// ETag look the same. The next responses are whole, at the price of asking for each.
 #[test]
 fn a_file_that_origins_disagree_on_is_not_cut_again() {
     let files = Files::lasting();
@@ -496,7 +468,6 @@ fn a_reload_does_not_cut_a_response() {
     assert_eq!(get(&proxy, &path, "").status, 204);
 }
 
-/// Many clients, a file that changes all the time, slices that are evicted.
 #[test]
 fn whatever_comes_is_of_one_version() {
     let files = Files::new("Cache-Control: max-age=1");
@@ -555,7 +526,6 @@ fn whatever_comes_is_of_one_version() {
     assert!(whole > cut, "{whole} whole, {cut} cut");
 }
 
-/// An origin that sends no parts that can be put together is asked as without slices.
 #[test]
 fn a_file_without_usable_parts_is_forwarded_as_it_is() {
     let files = Files::lasting();
@@ -576,7 +546,6 @@ fn a_file_without_usable_parts_is_forwarded_as_it_is() {
         assert_eq!((got.status, &*got.body), (206, &content(1, LONG)[sent]));
         assert_eq!(files.asked(), ["bytes=4-7"], "{kind}");
     }
-    // One that knows no ranges, with a body that can be stored whole.
     let first = get(&proxy, "/200000/whole", "Range: bytes=100000-100009\r\n");
     part(&first, 1, 200_000, 100_000..100_010);
     eventually("it is stored", || {
@@ -584,13 +553,11 @@ fn a_file_without_usable_parts_is_forwarded_as_it_is() {
     });
     whole(&get(&proxy, "/200000/whole", ""), 1, 200_000);
     assert_eq!(files.asked(), [slice(1)]);
-    // An empty file has no first byte.
     let got = get(&proxy, "/0/a", "");
     assert_eq!((got.status, got.cut), (200, false));
     assert_eq!(files.asked(), [slice(0), "whole".into()]);
 }
 
-/// What the origin says of the bytes that it sent is not true of the bytes that the client gets.
 #[test]
 fn what_is_sent_is_not_described_as_the_slice() {
     let files = Files::new(
@@ -657,7 +624,6 @@ fn an_origin_that_fails_cuts_only_what_it_was_asked_for() {
     let got = get(&proxy, &path, "Range: bytes=500000-500009\r\n");
     assert_eq!((got.status, got.cut), (503, false));
     std::thread::sleep(Duration::from_millis(2100));
-    // Stale, and still good for the slice that there is.
     part(&get(&proxy, &path, head), 1, LONG, 0..SLICE);
     let got = get(&proxy, &path, "Range: bytes=500000-500009\r\n");
     assert_eq!((got.status, got.cut), (503, false));
@@ -692,7 +658,6 @@ fn a_file_goes_with_a_post_and_a_purge() {
     };
     assert_eq!(purge(&format!("test{path}")), "purged 1 response\n");
     store();
-    // The file, its slices and those of the two before.
     assert_eq!(purge("--all"), "purged 49 responses\n");
     store();
 }
@@ -731,8 +696,6 @@ fn slices_on_disk_outlive_a_restart() {
     );
 }
 
-/// The disk has much to write, so what is stored of a file is not there yet when the file is another
-/// already: one response is cut, and not the next with it.
 #[test]
 fn a_file_that_changes_on_its_way_to_the_disk_cuts_one_response() {
     const ROUNDS: usize = 40;
@@ -766,13 +729,11 @@ fn a_file_that_changes_on_its_way_to_the_disk_cuts_one_response() {
         };
         (0..ROUNDS).map(cut).collect()
     });
-    // Where the disk has too much to write already, a file is forwarded as it comes.
     assert!(rounds.contains(&[true, false]), "no file was cut");
     let both = rounds.iter().filter(|cut| **cut == [true, true]).count();
     assert_eq!(both, 0, "of {ROUNDS} files were cut twice");
 }
 
-/// Ends what others do meanwhile, also if what it is meanwhile of fails.
 struct Ends<'a>(&'a AtomicBool);
 
 impl Drop for Ends<'_> {
@@ -781,7 +742,6 @@ impl Drop for Ends<'_> {
     }
 }
 
-/// A client that reads slowly holds one slice, not the file.
 #[test]
 fn a_client_that_leaves_costs_the_others_nothing() {
     let files = Files::lasting();
@@ -801,8 +761,6 @@ fn a_client_that_leaves_costs_the_others_nothing() {
     assert_eq!(files.asked(), [""; 0]);
 }
 
-/// A slow client whose response began before a file changed finds out late. What is stored by then
-/// is the new file, which has nothing to do with that response.
 #[test]
 fn an_old_response_leaves_the_new_file_alone() {
     const MIB: usize = 1 << 20;
@@ -846,7 +804,6 @@ fn an_old_response_leaves_the_new_file_alone() {
     slow.send(b"GET /a HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
         .unwrap();
     slow.head().unwrap();
-    // Until what is between the two is full.
     let mut before = 0;
     while before != count() {
         before = count();
@@ -874,8 +831,6 @@ fn an_old_response_leaves_the_new_file_alone() {
     assert_eq!(again, [0, 0], "asked {:?}", asked.lock().unwrap().last());
 }
 
-/// Two origins with an ETag of their own for one file, and clients that ask for the first bytes
-/// before they ask for the rest, as Safari does for a video: one of them is cut, and not each.
 #[test]
 fn origins_that_disagree_do_not_cut_every_download() {
     let files = Files::lasting();
@@ -886,15 +841,12 @@ fn origins_that_disagree_do_not_cut_every_download() {
         let probe = get(&proxy, &path, "Range: bytes=0-1\r\n");
         assert_eq!(probe.status, 206);
         std::thread::sleep(Duration::from_millis(200));
-        // The next request goes to the other one.
         files.change();
         cut += usize::from(get(&proxy, &path, "").cut);
     }
     assert!(cut <= 1, "{cut} of 6 downloads were cut");
 }
 
-/// An origin that knows no ranges sends all of a file that is too large to be stored: the client gets
-/// that, and not the bytes it asked for after the proxy has read all that comes before them.
 #[test]
 fn a_byte_does_not_cost_a_file() {
     use std::io::Write;
@@ -930,13 +882,10 @@ fn a_byte_does_not_cost_a_file() {
         client.bytes(1);
     }
     std::thread::sleep(Duration::from_millis(300));
-    // What the connections hold on their way, a few MiB each at most.
     let sent = sent.load(SeqCst) as usize;
     assert!(sent < LEN, "{sent} bytes for 4 of them");
 }
 
-/// An origin that compresses a file for whoever takes that, whole and with another ETag, and does
-/// not say so in a Vary.
 #[test]
 fn a_client_that_takes_gzip_is_not_cut() {
     let origin = Origin::answering(|request: &Request| {
@@ -965,7 +914,6 @@ fn a_client_that_takes_gzip_is_not_cut() {
     assert!(!got.cut, "{} bytes of {}", got.body.len(), got.head);
 }
 
-/// A small file with a weak ETag, as Express gives them all, came whole with the first answer.
 #[test]
 fn a_small_file_needs_no_strong_etag() {
     let files = Files::lasting();
@@ -980,8 +928,6 @@ fn a_small_file_needs_no_strong_etag() {
     }
 }
 
-/// A user with a session, and an origin that leaves the lifetime to the config: nothing is stored, and
-/// nothing is asked for twice.
 #[test]
 fn a_cookie_does_not_double_the_requests() {
     let files = Files::new("X-A: b");
@@ -1004,7 +950,6 @@ fn a_cookie_does_not_double_the_requests() {
     assert_eq!(files.asked(), [slice(7), slice(0), end]);
 }
 
-/// A connection on which the origin sent more than its answer is not used again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_connection_with_bytes_left_is_closed() {
     let origin = Origin::answering(|request: &Request| {
@@ -1047,8 +992,6 @@ async fn a_connection_with_bytes_left_is_closed() {
     assert_eq!(opened, [5, 5], "without slices, with them");
 }
 
-/// [`whatever_comes_is_of_one_version`] with bodies on disk, or over HTTP/2 and HTTP/3, while the
-/// config is reloaded with another size.
 async fn storm(disk: bool) {
     let files = Files::new("Cache-Control: max-age=1");
     let dir = tempfile::tempdir().unwrap();
@@ -1097,7 +1040,6 @@ async fn storm(disk: bool) {
                     0 => h2.fetch(request).await.map_err(|e| e.to_string()),
                     _ => h3.fetch(request).await,
                 };
-                // A response that is cut is a stream that is reset.
                 let Ok(got) = got else {
                     counts[1] += 1;
                     continue;

@@ -1,6 +1,3 @@
-//! The response cache on disk (`cache.path`) through the real binary: what is read back from it,
-//! what a reload does with it, and what happens when the disk or another process is in the way.
-
 mod support;
 
 use serde_json::{Value, json};
@@ -20,12 +17,9 @@ const HOST: &str = "disk.test";
 const SMALL: usize = 20_000;
 const LARGE: usize = 3_000_000;
 
-/// An origin whose response to `/<length>/<anything>` has a body that long, which begins with the
-/// number of the request. It confirms whatever it is asked to.
 struct Pages {
     origin: Origin,
     seen: Arc<Mutex<Vec<Request>>>,
-    /// It answers nothing but errors.
     down: Arc<AtomicBool>,
 }
 
@@ -75,19 +69,16 @@ impl Pages {
         site(self.routes())
     }
 
-    /// A proxy whose cache is in `dir`, once that is open.
     fn cached(&self, dir: &Path) -> Proxy {
         let proxy = Proxy::start_with(self.site(), on_disk(dir));
         self.opened(&proxy);
         proxy
     }
 
-    /// Waits until the cache stores something.
     fn opened(&self, proxy: &Proxy) {
         eventually("the cache opens", || is_hit(&get(proxy, "/100/probe")));
     }
 
-    /// As [`stored`], of the site at `addr`, for every protocol there.
     async fn stored_over_tls(&self, addr: SocketAddr, path: &str) {
         let mut h2 = H2::connect(addr, HOST).await.unwrap();
         let mut h3 = H3::connect(addr, HOST).await.unwrap();
@@ -120,12 +111,10 @@ fn is_hit(response: &Response) -> bool {
     response.header("age").is_some()
 }
 
-/// Waits until the response is stored: a client has it before the disk does.
 fn stored(proxy: &Proxy, path: &str) {
     eventually("it is stored", || is_hit(&get(proxy, path)));
 }
 
-/// The files that bodies are in.
 fn segments(dir: &Path) -> Vec<PathBuf> {
     let entries = std::fs::read_dir(dir).unwrap();
     let paths = entries.map(|entry| entry.unwrap().path());
@@ -134,7 +123,6 @@ fn segments(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Cuts every file short, as a disk that lost it would.
 fn damage(dir: &Path) {
     let files = segments(dir);
     assert!(!files.is_empty());
@@ -201,7 +189,6 @@ async fn bodies_come_back_whole_over_every_protocol() {
     assert!(!segments(dir.path()).is_empty());
 }
 
-/// Small ones are read before their head is sent, so the client sees nothing of it.
 #[test]
 fn a_small_body_that_cannot_be_read_is_asked_of_the_origin_again() {
     let pages = Pages::lasting();
@@ -218,7 +205,6 @@ fn a_small_body_that_cannot_be_read_is_asked_of_the_origin_again() {
     };
     let path = format!("/{SMALL}/a");
     let first = get(&proxy, &path).body;
-    // The client has it before the disk does.
     eventually("both are stored", || {
         sample("upstreamer_cache_objects ") == 2
     });
@@ -257,7 +243,6 @@ async fn a_large_body_that_cannot_be_read_is_cut_and_not_served_again() {
     assert_eq!(get(&proxy, &path).body.len(), LARGE);
 }
 
-/// The origin would confirm the stored response, whose body is not there to be sent.
 #[test]
 fn a_response_to_validate_that_cannot_be_read_is_asked_for_whole() {
     let pages = Pages::new("Cache-Control: no-cache\r\nETag: \"a\"");
@@ -272,7 +257,6 @@ fn a_response_to_validate_that_cannot_be_read_is_asked_for_whole() {
         get(&proxy, &path);
         conditional()
     });
-    // The core that answers next has not read the body yet, or has it in memory.
     damage(dir.path());
     for _ in 0..16 {
         let asked = pages.count();
@@ -320,14 +304,12 @@ fn a_reload_keeps_the_cache_on_disk_and_another_path_starts_empty() {
     let kept = |kept: bool| assert_eq!(is_hit(&get(&proxy, &path)), kept);
     kept(false);
     stored(&proxy, &path);
-    // Another size applies to the cache there is, and so does everything else.
     for size in ["32MiB", "128MiB"] {
         let mut sites = pages.site();
         sites[0]["name"] = json!(size);
         to(sites, json!({ "path": a, "size": size, "memory": "9MiB" }));
         kept(true);
     }
-    // To another path and back.
     let whole = get(&proxy, &path).body;
     to(pages.site(), json!({ "path": b }));
     eventually("the files at the first path go", || segments(&a).is_empty());
@@ -342,7 +324,6 @@ fn a_reload_keeps_the_cache_on_disk_and_another_path_starts_empty() {
     eventually("the files at the second path go", || {
         segments(&b).is_empty()
     });
-    // The last cached step goes, and comes back.
     let plain = site(json!([{ "proxy": pages.origin.url() }]));
     to(plain, json!({ "path": a }));
     kept(false);
@@ -376,7 +357,6 @@ fn a_reload_to_a_smaller_size_evicts_the_rest() {
     assert!(!is_hit(&get(&proxy, "/1000000/0")));
 }
 
-/// The file that small bodies share was made for the larger size.
 #[test]
 fn a_reload_to_a_far_smaller_size_goes_on_storing() {
     let pages = Pages::lasting();
@@ -411,7 +391,6 @@ fn the_files_leave_descriptors_for_clients() {
     }
 }
 
-/// The heads are in memory, which a body on its way from a file has no part of.
 #[test]
 fn slow_downloads_leave_the_memory_for_new_responses() {
     let pad = "p".repeat(8000);
@@ -439,7 +418,6 @@ fn slow_downloads_leave_the_memory_for_new_responses() {
             let request = format!("GET {path} HTTP/1.1\r\nHost: test\r\n\r\n");
             slow.send(request.as_bytes()).unwrap();
             assert!(slow.head().unwrap().contains("\r\nage: "));
-            // Heads of a segment or more, so that the next download's is in another.
             small(name);
             slow
         })
@@ -450,13 +428,11 @@ fn slow_downloads_leave_the_memory_for_new_responses() {
     let metrics = get(&proxy, "/metrics").text();
     let no_room = "upstreamer_cache_no_room_total ";
     let count = metrics.lines().find_map(|line| line.strip_prefix(no_room));
-    // A few find none when the thread that makes room gets no CPU in time.
     let count: usize = count.unwrap().parse().unwrap();
     assert!(count < 50, "{metrics}");
     drop(downloads);
 }
 
-/// Another process on the same path is a proxy without a cache until the first one ends.
 #[test]
 fn one_process_at_a_time_has_the_directory() {
     let pages = Pages::lasting();
@@ -477,9 +453,6 @@ fn one_process_at_a_time_has_the_directory() {
     pages.opened(&second);
 }
 
-// ---- From one process to the next ----
-
-/// Ends the process with SIGTERM and waits for it.
 fn stop(mut proxy: Proxy) {
     proxy.signal(libc::SIGTERM);
     let status = proxy.exit_within(Duration::from_secs(10));
@@ -544,7 +517,6 @@ async fn a_restart_serves_what_was_stored_with_the_origin_down() {
     assert!((1..=start.elapsed().as_secs() + 2).contains(&age), "{age}");
 }
 
-/// A response of 300,000 bytes has its length only when it was compressed before it was asked for.
 #[test]
 fn a_restart_keeps_the_compressed_copies() {
     let pages = Pages::new("Cache-Control: max-age=600\r\nContent-Type: text/plain");
@@ -586,7 +558,6 @@ fn a_restart_keeps_the_compressed_copies() {
     }
 }
 
-/// What is stored outlives the process, and no session does because of it.
 #[test]
 fn a_page_on_disk_is_served_to_its_user_after_a_check_each_time() {
     for basic in [false, true] {
@@ -594,7 +565,6 @@ fn a_page_on_disk_is_served_to_its_user_after_a_check_each_time() {
     }
 }
 
-/// The check is a `basicAuth` step, or a `forwardAuth` one.
 fn a_page_on_disk_is_served_after_a_check(basic: bool) {
     let (checks, closed) = (
         Arc::new(AtomicUsize::new(0)),
@@ -632,7 +602,6 @@ fn a_page_on_disk_is_served_after_a_check(basic: bool) {
             [head.into_bytes(), body].concat()
         }
     });
-    // For everyone with a `password`, or a session.
     let sites = |password: &str| {
         let users = json!({ "ann": hash(4, password), "bob": hash(4, password) });
         let step = match basic {
@@ -681,10 +650,8 @@ fn a_page_on_disk_is_served_after_a_check(basic: bool) {
     stop(proxy);
 
     let proxy = Proxy::start_with(sites("p"), on_disk(dir.path()));
-    // A page of its own, which says when the cache is open.
     eventually("the cache opens", || is_hit(&fetch(&proxy, 100, "ann")));
     served(&proxy);
-    // The sessions end, and the passwords change.
     closed.store(true, Relaxed);
     proxy.rewrite_with(sites("q"), on_disk(dir.path()));
     proxy.reload();
@@ -694,7 +661,6 @@ fn a_page_on_disk_is_served_after_a_check(basic: bool) {
     }
 }
 
-/// The process answers what it has begun before it ends, and what that changes is changed.
 #[test]
 fn a_change_answered_during_the_drain_of_a_stop_is_not_undone() {
     let origin = Origin::answering(|request| {
@@ -746,7 +712,6 @@ fn a_process_that_is_killed_leaves_nothing_to_serve() {
     assert!(old.iter().all(|path| !new.contains(path)));
 }
 
-/// What the cache of the fixture was filled by: its step names this origin.
 const RECORDED: &str = "127.0.0.1:47999";
 
 fn recorded_site() -> Value {
@@ -763,11 +728,6 @@ fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cache")
 }
 
-/// The directory in the fixtures was left by the version that began the format it has. Where this
-/// fails, what a user has stored is not found after an upgrade, or found and not understood.
-///
-/// If that is meant to be, and `FORMAT` in `src/cache/store/disk/saved.rs` has another number for
-/// it, `record_a_cache` writes the fixture anew.
 #[test]
 fn a_cache_that_an_earlier_version_left_is_served() {
     let dir = tempfile::tempdir().unwrap();
@@ -779,12 +739,10 @@ fn a_cache_that_an_earlier_version_left_is_served() {
         let mode = std::fs::Permissions::from_mode(0o600);
         std::fs::set_permissions(&to, mode).unwrap();
         if to.extension().is_some_and(|e| e == "seg") {
-            // Kept without the zeros at its end.
             let file = std::fs::OpenOptions::new().write(true).open(to).unwrap();
             file.set_len(2 << 20).unwrap();
         }
     }
-    // The origin is not there.
     let proxy = Proxy::start_with(recorded_site(), on_disk(dir.path()));
     eventually("the cache opens", || get(&proxy, "/text").status == 200);
     let text = get(&proxy, "/text");
@@ -858,7 +816,6 @@ fn record_a_cache() {
     }
 }
 
-/// A directory that cannot be used costs the cache and nothing else.
 #[test]
 fn a_path_that_is_no_directory_leaves_a_proxy_without_a_cache() {
     let pages = Pages::lasting();

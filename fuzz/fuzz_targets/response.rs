@@ -1,5 +1,3 @@
-//! Upstream response heads: whatever the codec accepts is relayed as bytes that parse back to
-//! the same response. The first byte picks whether the request was a HEAD.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
