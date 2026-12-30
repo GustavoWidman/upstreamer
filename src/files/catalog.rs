@@ -20,9 +20,9 @@ use rustc_hash::FxHashMap;
 use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs::{File, Metadata};
-use std::io::Read;
+use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -359,6 +359,15 @@ fn load(path: &[u8], immutable: bool, want: &Want<'_>, small_file: u64) -> Node 
     }))
 }
 
+/// Opens `path` for reading. Without O_NONBLOCK, open(2) of a named pipe waits for a writer, and
+/// the whole core with it. The flag means nothing to a regular file.
+fn open_at_once(path: &[u8]) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(OsStr::from_bytes(path))
+}
+
 /// Opens a regular file as one representation: its bytes when small, its descriptor
 /// otherwise, and its ETag (from `<path><etag_ext>` when that holds one). `None` for anything
 /// that is not a readable regular file. `scratch` holds the ETag sidecar's path.
@@ -369,7 +378,7 @@ fn open(
     small_file: u64,
     scratch: &mut Vec<u8>,
 ) -> Option<(Content, Metadata)> {
-    let mut file = File::open(OsStr::from_bytes(path)).ok()?;
+    let mut file = open_at_once(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() {
         return None;
@@ -395,7 +404,7 @@ fn open(
 /// The content of an ETag sidecar, trimmed, when it is one valid entity-tag.
 fn etag_sidecar(path: &[u8]) -> Option<Box<[u8]>> {
     let mut bytes = Vec::new();
-    File::open(OsStr::from_bytes(path))
+    open_at_once(path)
         .ok()?
         .take(MAX_ETAG + 1)
         .read_to_end(&mut bytes)

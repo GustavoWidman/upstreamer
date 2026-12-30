@@ -6,6 +6,8 @@
 mod support;
 
 use serde_json::{Value, json};
+use std::ffi::CString;
+use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use support::{Client, Proxy, Response, site};
@@ -1197,4 +1199,20 @@ fn a_changed_file_is_answered_with_its_new_validators() {
         Some("Sun, 06 Nov 1994 08:50:37 GMT"),
         "RFC 9110 §8.8.2.1"
     );
+}
+
+#[test]
+fn a_named_pipe_is_not_found_and_holds_up_nothing() {
+    let tree = Tree::new();
+    for name in ["pipe", "plain.txt.br", "plain.txt.etag"] {
+        let path = CString::new(tree.root().join(name).into_os_string().into_vec()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    }
+    let mut files = tree.files();
+    files["files"]["etagSidecar"] = json!(".etag");
+    let proxy = Proxy::start(site(json!([files])));
+    let mut client = proxy.client();
+    assert_eq!(get(&mut client, "/pipe", "").status, 404);
+    let plain = get(&mut client, "/plain.txt", "Accept-Encoding: br\r\n");
+    assert_eq!((plain.status, plain.body.as_slice()), (200, PLAIN));
 }
