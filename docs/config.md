@@ -610,14 +610,14 @@ A request gets a stored response when it agrees with the one that stored it on a
   before it write into the request. When a value of `requestHeaders` holds only the client's address
   and constant text, the template is compared, not the address;
 - the values of `by`;
-- the request fields that the response's `Vary` names. `Accept-Encoding` is first reduced to which
-  of `br`, `zstd` and `gzip` it accepts, so browsers that spell it differently share a copy. A
-  response with a `Content-Encoding` varies on it, whether it says so or not;
+- the request fields that the response's `Vary` names, in every spelling that an origin can read as
+  that name (`X_Lang` for `X-Lang`). `Accept-Encoding` is first reduced to which of `br`, `zstd`
+  and `gzip` it accepts, so browsers that write it differently share a copy. A response with a
+  `Content-Encoding` varies on it, whether it says so or not;
 - the fields that origins build URLs from and that browsers do not send: `X-Forwarded-Port`,
   `X-Forwarded-Prefix`, `X-Forwarded-Scheme`, `X-Forwarded-Ssl`, `X-Forwarded-Server`,
   `X-Original-URL`, `X-Rewrite-URL`, `X-Original-Host`, `X-Host` and `X-HTTP-Method-Override`. They
-  count when spelled with other signs than `-` too, as in `X_Forwarded_Port`, and so do such
-  spellings of `X-Forwarded-Host` and `X-Forwarded-Proto`.
+  count when spelled with other signs than `-` too, as in `X_Forwarded_Port`.
 
 **Nothing else of the request is compared.** An origin that reads a request field and does not name
 it in `Vary` lets one client choose what the others get. When a page puts `X-Theme` into its links,

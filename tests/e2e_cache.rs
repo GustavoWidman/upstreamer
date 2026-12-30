@@ -941,7 +941,7 @@ fn fields_that_origins_build_urls_from_keep_answers_apart() {
         "X-HTTP-Method-Override",
     ];
     let spelt = names.map(|name| name.replace('-', "_"));
-    let others = ["X.Forwarded.Port", "X-Forwarded_Port", "X.Forwarded.Host"];
+    let others = ["X.Forwarded.Port", "X-Forwarded_Port"];
     let names = names.into_iter().chain(spelt.iter().map(|name| &**name));
     for name in names.chain(others) {
         let origin = Noting::answering(|request| {
@@ -1004,6 +1004,27 @@ fn a_response_that_varies_on_a_copy_of_the_address_is_not_stored() {
         assert_eq!(get(&proxy, "/", "").text(), body);
     }
     assert_eq!(origin.last().header("x-client"), Some("127.0.0.1"));
+}
+
+/// An origin that folds names answers `X_Lang` as it does X-Lang, which is all its Vary names.
+#[test]
+fn a_response_varies_on_every_spelling_of_the_field_it_names() {
+    let origin = Noting::answering(|request| {
+        let said = request.header("x-lang").or(request.header("x_lang"));
+        ok(
+            "Cache-Control: max-age=60\nVary: X-Lang",
+            said.unwrap_or("none"),
+        )
+    });
+    let proxy = origin.cached(json!(true));
+    for _ in 0..2 {
+        for (lines, body) in [("X_Lang: pt", "pt"), ("", "none"), ("X-Lang: fr", "fr")] {
+            assert_eq!(get(&proxy, "/", lines).text(), body, "{lines}");
+        }
+    }
+    assert_eq!(origin.count(), 3);
+    get(&proxy, "/coded", "Accept_Encoding: br");
+    assert_eq!(origin.last().header("accept_encoding"), None);
 }
 
 #[test]

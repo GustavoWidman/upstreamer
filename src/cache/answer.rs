@@ -12,7 +12,7 @@ use crate::exchange::{ASpan, CacheResult, Exchange, Scheme};
 use crate::files::negotiate::{self, Conditional, RangeDecision, Validators};
 use crate::files::{FileBody, Source};
 use crate::interim::Interim;
-use crate::msg::{Fields, Known, Method, ResponseHead, Status};
+use crate::msg::{Fields, Known, Method, ResponseHead, Status, spells};
 use crate::net::buf::Lender;
 use crate::observe::Started;
 use crate::pipeline::{self, Response};
@@ -1167,8 +1167,13 @@ fn prepare(
             let _ = write!(out, "bytes={start}-{}", end - 1);
         });
     }
-    if let Some(accepted) = AcceptEncoding::of(fields) {
-        fields.set_known(Known::AcceptEncoding, accepted.value());
+    let accepted = AcceptEncoding::of(fields);
+    let Fields { buf, table, .. } = fields;
+    for field in table.iter_mut().filter(|field| field.live) {
+        field.live = !spells(field.name.get(buf), b"accept-encoding");
+    }
+    if let Some(accepted) = accepted {
+        fields.append_known(Known::AcceptEncoding, accepted.value());
     }
     let Some(validators) = stored.and_then(|head| policy::validators(head, now)) else {
         return false;
