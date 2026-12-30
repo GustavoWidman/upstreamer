@@ -6,7 +6,7 @@ mod huffman;
 mod qpack;
 
 use crate::exchange::Exchange;
-use crate::msg::Status;
+use crate::msg::{Status, spells};
 use crate::observe::{self, Started};
 use crate::runtime::{Core, CoreSnapshot};
 
@@ -28,6 +28,18 @@ impl Drop for InProgress<'_> {
         }
         self.core.exchanges.put(ex);
     }
+}
+
+/// Whether an origin that reads one spelling of a name for another could take `name` for a field
+/// that says where a message ends. Such an origin and this proxy would split a connection into
+/// different requests.
+fn framing_alias(name: &[u8]) -> bool {
+    let (framing, hyphen): (&[u8], usize) = match name.len() {
+        14 => (b"content-length", 7),
+        17 => (b"transfer-encoding", 8),
+        _ => return false,
+    };
+    name[hyphen] != b'-' && spells(name, framing)
 }
 
 fn parse_length(value: &[u8]) -> Option<u64> {

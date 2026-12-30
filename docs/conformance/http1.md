@@ -220,8 +220,11 @@ before any byte of it goes upstream. The rules are in `src/proto/h1/codec.rs`. T
 - every ambiguous head in the *malformed* table and in `codec::smuggling_corpus_is_refused`:
   both framing fields, repeated or listed Content-Length that differ, Content-Length that is
   not `1*DIGIT`, Transfer-Encoding without a single final `chunked`, Transfer-Encoding in
-  HTTP/1.0, underscore aliases of the framing field names, obs-fold, bare CR or LF, whitespace
-  before a colon, NUL and control bytes;
+  HTTP/1.0, names an origin could read as the framing ones (`Transfer_Encoding`,
+  `Transfer.Encoding`), obs-fold, bare CR or LF, whitespace before a colon, NUL and control
+  bytes;
+- the same names over HTTP/2 and HTTP/3, whose requests go upstream over HTTP/1.1
+  (`conformance_proxy::a_name_an_origin_can_read_as_a_framing_field_is_refused_over_every_protocol`);
 - chunk framing that could be split differently (`codec::chunked_smuggling_corpus_is_refused`),
   answered 400 after the head was accepted
   (`e2e_proxy::a_request_body_with_broken_chunk_framing_gets_400`);

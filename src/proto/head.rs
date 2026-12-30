@@ -1,4 +1,5 @@
 use crate::msg::{Known, RequestHead, Status, Version, is_authority};
+use crate::proto::framing_alias;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Wire {
@@ -280,6 +281,7 @@ impl<'a> HeadBuilder<'a> {
             }
             Known::Host if !is_authority(value) => return self.reject(Status::BAD_REQUEST),
             Known::Host => self.host = Some(self.staged(value)),
+            Known::Other if framing_alias(name) => return self.reject(Status::BAD_REQUEST),
             _ => {}
         }
         if !self.line {
@@ -705,6 +707,26 @@ mod tests {
                 ],
             );
             assert_eq!(verdict(wire, &fine), Verdict::Run { length: Some(5) });
+        }
+    }
+
+    #[test]
+    fn a_name_an_origin_can_read_as_a_framing_field_is_answered_400() {
+        for wire in [Wire::H2, Wire::H3] {
+            for name in [
+                "transfer_encoding",
+                "transfer.encoding",
+                "content_length",
+                "content~length",
+            ] {
+                let fields = get(Some("a.example"), &[("content-length", "5"), (name, "5")]);
+                assert_eq!(verdict(wire, &fields), BAD_REQUEST, "{name}");
+            }
+            let fields = get(
+                Some("a.example"),
+                &[("content_lengths", "5"), ("x_te", "v")],
+            );
+            assert_eq!(verdict(wire, &fields), RUN);
         }
     }
 
