@@ -42,7 +42,6 @@ from .tools import tool
 DEFAULT_PATHS = "lan,custom:rtt=20:loss=1"
 REQUESTS = 32
 CONNECTIONS = 4
-# A connect takes one round trip plus the stacks' own time.
 RTT_SLACK_MS = 1.0
 RTT_SLACK_FRACTION = 0.1
 
@@ -80,7 +79,6 @@ def check_entry(checks: Checks, net: Namespaces, role: str, scope) -> None:
             problems.append(f"pid {pid} runs as uid {st['Uid'].split()[0]}")
         if int(st["CapEff"], 16):
             problems.append(f"pid {pid} holds capabilities {st['CapEff']}")
-        # A server may pin its threads or workers to some of its CPUs, never to others.
         if not t.parse_cpulist(st["Cpus_allowed_list"]) <= want:
             problems.append(f"pid {pid} may run on CPUs {st['Cpus_allowed_list']}")
     checks.add(
@@ -258,7 +256,7 @@ def run_path(session: Session, path_name: str, profile: t.Profile, server) -> li
             f"{o_used:.3f} CPU s, load generator {lg_cpu:.3f} CPU s",
             {"proxy_cpu_s": p_used, "proxy_mem_peak": peak, "origin_cpu_s": o_used, "loadgen_cpu_s": lg_cpu},
         )
-    except Exception as e:  # report what broke and go on to the next path
+    except Exception as e:
         checks.add("run", False, f"{type(e).__name__}: {e}")
     finally:
         if scope:

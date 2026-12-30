@@ -10,26 +10,16 @@ import datetime as dt
 import time
 from dataclasses import dataclass
 
-# Worst-case seconds per run, by kind; `plan` sums the expected ones.
 SERVER_START_S = 4.0
 QUIET_GATE_S = 2.0
-# One rung: a trace drawn, 3 s settle, 8 s measured, and the drain of the sessions still open
-# when the trace ends, which the client waits for up to its --drain (10 s). On a delayed path an
-# HTTP/1.1 session of many requests outlasts the window by seconds.
 RUNG_S = 11.0
-# The load that warms up a server started for a narrowing run (client.WARM_S).
 WARM_S = 3.0
 RUNG_OVERHEAD_S = 2.0
 RUNG_DRAIN_EXPECTED_S = 2.0
 RUNG_DRAIN_WORST_S = 10.0
-# On a path with delay or loss the client's drain grows by up to 40 round trips, and on a lossy
-# one by the time the trace's largest response takes at half the loss-limited rate too
-# (client.drain_s). The drain ends when the last session does, and that session is expected to
-# move at the full rate, so a rung expects half of it.
 RESPONSE_MAX_BYTES = 4 * 2**20
 NETCHECK_PATH_S = 90.0
 IDLE_RUN_S = 40.0
-# Filling a cache and proving it full: two or more passes over a scenario's objects.
 CACHE_FILL_S = 10.0
 
 
@@ -79,7 +69,7 @@ class Gate:
     """Lets a run start only if it ends by the deadline. Once one does not fit, no later run
     starts either, so runs are never reordered around the deadline."""
 
-    deadline: float | None = None  # epoch seconds
+    deadline: float | None = None
     clock: object = time.time
     closed: bool = False
 

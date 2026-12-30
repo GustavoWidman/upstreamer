@@ -52,12 +52,7 @@ from .servers import Context
 from .tools import tool
 
 READY_TIMEOUT_S = 180
-# Window pairs per traced run: how many bytes a read finds, and so how many reads a body takes,
-# follows the timing of the client, the proxy and the origin; the median of three pairs keeps
-# one unlucky pair out.
 PAIRS = 3
-# The traced runs go at full speed, so they take TRACED times the requests cachegrind does: a
-# QUIC acknowledgement or a short read more or less then moves the count per request less.
 TRACED = 5
 # aws-lc's CPU jitter entropy source runs its sampling loop until the clock has jittered enough,
 # so how many instructions it takes follows the host, not the request: its functions are left
@@ -65,16 +60,8 @@ TRACED = 5
 JITTER_ENTROPY = re.compile(
     r"^(aws_lc_\w+_)?jent_|^(rol64|xoshiro128starstar|uint32rotl|ptr_to_le32|ptr_to_le64|le32_to_ptr|le64_to_ptr)$"
 )
-# The marker reaches the proxy after its last response; this gives it time to see the
-# client's close and release the connection before the counters are read.
 SETTLE_S = 0.3
-# A connection gives memory back a while after it goes quiet: upstreamer rests an idle
-# HTTP/1.1 connection's TLS keys after a second and hands freed pages back on its next
-# one-second tick. The idle reading waits this long after the last connection's first response,
-# so it counts connections that sit idle, not ones that have just answered.
 IDLE_S = 2.5
-# Functions listed per scenario: in the report, in the profile written next to it, and how many
-# of the costliest have their callers listed there.
 REPORT_TOP = 10
 PROFILE_TOP = 100
 CALLERS_OF = 15
@@ -113,8 +100,6 @@ PLANS = {
 class Metric:
     key: str
     title: str
-    # The smallest change flagged, in the metric's own unit, wherever the measured noise is
-    # smaller still.
     floor: float
     digits: int
 
@@ -132,10 +117,6 @@ IDLE_METRICS = (
 )
 SIZE = Metric("size", "binary size, bytes", 4096, 0)
 
-# The spread (largest less smallest) of each scenario's metrics over two builds of one source,
-# four repetitions each, on GitHub's x86_64 runners, as `bench counts --reps` prints it, where
-# twice it is above the metric's floor. A change is flagged when it exceeds NOISE_FACTOR times the spread, and
-# the floor.
 NOISE_FACTOR = 2
 NOISE: dict[tuple[str, str], float] = {
     ("h1", "instructions"): 26,
@@ -158,10 +139,6 @@ NOISE: dict[tuple[str, str], float] = {
 }
 
 
-# Metrics shown and never flagged. How many reads and writes a 1 MiB body takes follows how many
-# bytes each read finds, which follows the timing of client, proxy and origin: between runners,
-# identical binaries moved large-upload from 119 to 193 syscalls per request, beyond any spread
-# measured on one pair of runners.
 UNFLAGGED = {("large-response", "syscalls"), ("large-upload", "syscalls")}
 
 
@@ -181,8 +158,6 @@ def measured(plan: Plan, vals: dict[str, dict[str, list[float]]]) -> list[Metric
     return [m for m in metrics_of(plan) if all(vals[label].get(m.key) for label in vals)]
 
 
-# ---------------------------------------------------------------------------------------------
-# Processes
 
 
 class Proxy:
@@ -448,8 +423,6 @@ tracepoint:sched:sched_process_exit /pid == $1 && tid == $1/ {{ clear(@live); ex
 """
 
 
-# ---------------------------------------------------------------------------------------------
-# Load
 
 
 def _h2load(plan: Plan, requests: int, run_dir: Path, assets: Assets) -> None:
@@ -520,8 +493,6 @@ def _ready(plan: Plan, proxy: Proxy, run_dir: Path) -> None:
         time.sleep(0.5)
 
 
-# ---------------------------------------------------------------------------------------------
-# Measurements
 
 
 def _valgrind(binary: Path, plan: Plan, assets: Assets, run_dir: Path, tool_name: str, *args: str) -> list[Path]:
@@ -693,7 +664,6 @@ def traced(binary: Path, plan: Plan, assets: Assets, run_dir: Path) -> dict:
     pairs = []
     for i in range(PAIRS):
         a, b, c = marks[2 * i : 2 * i + 3]
-        # (c - b) - (b - a): one 2N window less one N window.
         def per(key: str, sub: dict | None = None) -> float:
             get = (lambda m: m["syscalls"].get(sub, 0)) if sub is not None else (lambda m: m.get(key, 0))
             return (get(c) - 2 * get(b) + get(a)) / n
@@ -783,8 +753,6 @@ def syscall_names() -> dict[int, str]:
     return _names
 
 
-# ---------------------------------------------------------------------------------------------
-# Report
 
 
 @dataclass(frozen=True)
@@ -799,8 +767,6 @@ class Binary:
         return cls(label, path, path.stat().st_size)
 
 
-# What a profile holds, per function: its own instructions per request (both binaries), its
-# inclusive instructions per request and those of each of its callers' calls into it (head).
 PROFILES = ("exclusive", "inclusive", "callers", "files", "lines")
 
 
@@ -809,11 +775,8 @@ class Results:
     """One report's worth of counts: `head`, and `base` when there is one to compare with."""
 
     binaries: dict[str, Binary]
-    # scenario -> label -> metric -> one value per repetition
     values: dict[str, dict[str, dict[str, list[float]]]] = field(default_factory=dict)
-    # scenario -> label -> syscall -> per request, last repetition
     syscalls: dict[str, dict[str, dict[str, float]]] = field(default_factory=dict)
-    # scenario -> label -> PROFILES key -> function -> per request, last repetition
     profiles: dict[str, dict[str, dict[str, dict]]] = field(default_factory=dict)
 
     def add(self, scenario: str, label: str, values: dict) -> None:
@@ -917,8 +880,6 @@ def markdown(results: Results, plans: list[Plan], header: str) -> str:
                   f"| {SIZE.title}{' ⚠️' if flagged else ''} | {base.size:,} | {head.size:,} | {change} |", ""]
     else:
         lines += ["", "| | PR |", "|---|--:|", f"| {SIZE.title} | {head.size:,} |", ""]
-    # Folded: they run to about a hundred lines, and with main to compare against, the line
-    # above already names whatever moved.
     lines += ["<details><summary>Every scenario</summary>", "", *tables, "</details>"]
     hot = [row for plan in plans for row in _hot(results, plan)]
     if hot:
@@ -1046,7 +1007,6 @@ def spread(results: Results, plans: list[Plan]) -> str:
     return "\n".join(lines) + "\n"
 
 
-# ---------------------------------------------------------------------------------------------
 
 
 def run(binaries: list[Binary], plans: list[Plan], reps: int, root: Path, progress=print,

@@ -26,14 +26,9 @@ from pathlib import Path
 
 FORMAT = "bench-ladders/1"
 GRID_BASE = 1000.0
-# The first rung of a ladder.
 LADDER_START = 2000.0
-# The rungs of a cell not calibrated yet, for estimates: 2000 to 96,000 req/s.
 RUNGS = 12
-# A capacity is known once the lowest rate a server failed is at most this much above the highest
-# it sustained. Three halvings of a rung's gap get there.
 RESOLUTION = 1.055
-# Calibration climbs this many grid points above its start at most: 1000 to 1,024,000 req/s.
 CALIBRATION_STEPS = 20
 NOTES = [
     "Offered request rates for the mix cells, per CPU profile, path and protocol, written by "

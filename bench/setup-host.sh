@@ -14,7 +14,6 @@ export DEBIAN_FRONTEND=noninteractive
 hostnamectl set-hostname "$name"
 grep -qw "$name" /etc/hosts || echo "127.0.1.1 $name" >> /etc/hosts
 
-# Nothing may wake up during a run.
 systemctl list-unit-files --type=timer --no-legend --plain | awk '$2 != "masked" {print $1}' \
   | grep -v '@\.timer$' | xargs -r systemctl mask --now
 for unit in unattended-upgrades irqbalance snapd.socket snapd fwupd multipathd.socket multipathd; do

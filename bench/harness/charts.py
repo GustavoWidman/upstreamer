@@ -39,9 +39,9 @@ PROTOCOLS = (("h1", "http/1.1"), ("h2", "http/2"), ("h3", "http/3"))
 COLUMNS = 3
 WIDTH = 900
 GUTTER = 28
-LABEL = 66  # right edge of the server names, further right in a figure with a longer one
-LETTER = 6.6  # the width of a letter of a bold name, about
-VALUE = 58  # room for the value beside the longest bar
+LABEL = 66
+LETTER = 6.6
+VALUE = 58
 ROW = 18
 BAR = 12
 HEAD = 46
@@ -63,7 +63,6 @@ def number(v: float) -> str:
     return f"{v:,.0f}"
 
 
-# A panel: its title, its unit and, the best first, each server's (name, value, label).
 Panel = tuple[str, str, list[tuple[str, float, str]]]
 
 
@@ -79,7 +78,6 @@ def bars(group: dict) -> list[tuple[str, float, str]]:
             v /= 2**20
             label = f"{v:,.0f} MiB"
         else:
-            # The load generator gave out before the server did: the number is a lower bound.
             label = ("≥" if s.get("fallback") == "loadgen_bound" else "") + number(v)
         out.append((server, v, label))
     return sorted(out, key=lambda b: b[1], reverse=not memory)

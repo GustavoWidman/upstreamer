@@ -42,22 +42,19 @@ from .tools import tool
 
 MIX_REPS = 3
 CALIBRATION_REPS = 3
-# Rungs a mix climb is expected to reach, and calibration's, for estimates.
 EXPECTED_RUNGS = 7
 EXPECTED_CALIBRATION_RUNGS = 14
-# The runs that narrow a climb down: halvings of a gap of a half to ladder.RESOLUTION.
 NARROWING_RUNS = 3
 
 
 @dataclass(frozen=True)
 class Climb:
-    kind: str  # "mix" or "calibration"
+    kind: str
     path: str
     protocol: str
     server: str
     rep: int
     rates: tuple[float, ...]
-    # The cell's request p99 limit in ms, from its ladder; None takes the first rung's.
     slo_p99_ms: float | None = None
 
     @property
@@ -155,7 +152,7 @@ class Settings:
     session: Session
     profile: t.Profile
     label: str
-    args: types.SimpleNamespace  # what client.run_one reads: seed, warmup, duration, drain, ...
+    args: types.SimpleNamespace
     quiet_wait_s: float = QUIET_WAIT_MAX_S
     retries: int = 2
     progress: object = print
@@ -242,13 +239,12 @@ def run_climb(st: Settings, c: Climb, attempt: int, sink, wait_s: float) -> list
         while c.narrowing_runs and not client.disturbed(records[-1]) and (rate := next_rate(records)):
             narrowing += 1
             held = max(r["rate_target"] for r in records if r.get("sustained"))
-            # The rung below it, whose rate the run's is the nearest above.
             i = max(k for k, r in enumerate(c.rates) if r <= rate)
             with started(st, c, run_dir / f"narrowing-{narrowing}", wait_s) as ctx:
                 ctx["slo_p99_ms"] = limit
                 client.warm(ctx, c.protocol, held, c.rep)
                 run(ctx, i)
-    except Exception as e:  # a server that will not start is one failed climb, not a stopped session
+    except Exception as e:
         write({**base, "schema": 1, "session": session.id, "label": session.label, "started": now(), "server": c.server,
                "protocol": c.protocol, "path": path_profile(c.path).as_dict(), "profile": st.profile.name, "rep": c.rep,
                "rung": len(records), "narrowing": narrowing, "rate_target": rate,

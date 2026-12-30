@@ -17,7 +17,6 @@ def cell_of(cells, path="lan", protocol="h1"):
 class EqualLoad(unittest.TestCase):
     def test_equal_load_rungs_are_those_every_server_sustains(self):
         recs = []
-        # a sustains 4 rungs in each repetition, b 2, 3 and 2: median 2.
         for rep in range(3):
             recs += climb("a", rep, 4, f"a{rep}")
         recs += climb("b", 0, 2, "b0") + climb("b", 1, 3, "b1") + climb("b", 2, 2, "b2")
@@ -27,7 +26,6 @@ class EqualLoad(unittest.TestCase):
         self.assertEqual(c["servers"]["b"]["capacity_per_rep"], [LADDER[1], LADDER[1], LADDER[2]])
         self.assertEqual(c["equal_load_rungs"], [0, 1])
         self.assertFalse(c["servers"]["a"]["censored"])
-        # Rung 2 of b: only the repetition that sustained it counts.
         self.assertEqual(c["servers"]["b"]["rungs"]["2"]["reps"], 1)
         self.assertEqual(c["servers"]["a"]["rungs"]["0"]["proxy_cpu_us_per_req"]["median"], 100.0)
 
@@ -42,7 +40,6 @@ class EqualLoad(unittest.TestCase):
             *held, last = climb("a", rep, 4, f"a{rep}")
             return [*held, last | {"flags": sorted(flags)}]
 
-        # Two climbs of three end at rung 4: the median is above rung 3 if the client alone failed there.
         for flags, text in (
             (("loadgen_behind",), "≥ 8k (the load client gave out)"),
             (("loadgen_behind", "slo_missed"), "| 8k |"),
@@ -51,12 +48,10 @@ class EqualLoad(unittest.TestCase):
             (c,) = summarize_mix(recs)
             self.assertEqual(c["servers"]["a"]["capacity_rate"], LADDER[3])
             self.assertIn(text, "\n".join(mix_markdown([c])))
-        # One of three leaves the median where it is.
         recs = ended(0, "loadgen_behind") + climb("a", 1, 4, "a1") + climb("a", 2, 4, "a2")
         self.assertFalse(cell_of(summarize_mix(recs))["servers"]["a"]["censored"])
 
     def test_a_climb_is_narrowed_down(self):
-        # Each repetition sustains 8,000 and not 16,000, then finds its limit between them.
         recs = []
         for rep, runs in enumerate(([(11300, True), (13400, False), (12300, True)],
                                     [(11300, True), (13400, True), (14600, False)],
@@ -66,7 +61,6 @@ class EqualLoad(unittest.TestCase):
         v = c["servers"]["a"]
         self.assertEqual((v["capacity_rate"], v["capacity_per_rep"], v["capacity_index"]), (12300, [9510, 12300, 13400], 3))
         self.assertFalse(v["censored"])
-        # The rungs' tables hold the rungs alone.
         self.assertEqual(v["rungs"]["3"]["reps"], 3)
         self.assertNotIn("4", v["rungs"])
         self.assertIn("| 12.3k | 9.51k, 12.3k, 13.4k |", "\n".join(mix_markdown([c])))
@@ -105,7 +99,6 @@ class EqualLoad(unittest.TestCase):
         tail, inet, lan = (cell_of(cells, path=p) for p in ("inet-tail", "inet", "lan"))
         self.assertEqual(tail["slo_p99_ms"], [4320.0])
         self.assertIn("request p99 up to 4,320 ms", "\n".join(mix_markdown([tail])))
-        # A delayed cell whose floor is low still says how its rungs are judged.
         self.assertTrue(inet["delayed"])
         self.assertIn("request p99 up to 1,000 ms", "\n".join(mix_markdown([inet])))
         self.assertEqual(lan["slo_p99_ms"], [1000])
@@ -170,7 +163,6 @@ class Plan(unittest.TestCase):
         self.assertEqual(mix.next_rate(runs + narrowed("a", 0, "c", [(11300, True)])), 13400)
         self.assertEqual(mix.next_rate(runs + narrowed("a", 0, "c", [(11300, False)])), 9510)
         self.assertIsNone(mix.next_rate(runs + narrowed("a", 0, "c", [(11300, True), (13400, False), (12300, True), (12800, True)])))
-        # Nothing lies between: no rung was sustained, or every one.
         self.assertIsNone(mix.next_rate(climb("a", 0, 0, "c")))
         self.assertIsNone(mix.next_rate(climb("a", 0, 6, "c")))
 
@@ -178,9 +170,9 @@ class Plan(unittest.TestCase):
         near = [(11300, True), (13400, True), (14600, True), (15300, False)]
         recs = climb("a", 0, 2, "c1", ladder=[1000.0, 1050.0, 1100.0]) + climb("b", 0, 6, "c2")
         recs += climb("n", 0, 4, "c5") + narrowed("n", 0, "c5", near)
-        recs += climb("m", 0, 4, "c6") + narrowed("m", 0, "c6", near[:2])  # stopped while narrowing: run again
-        recs += climb("c", 0, 2, "c3", flags=["steal"])  # disturbed: run again
-        recs += [rung("d", 0, 0, True, "c4")]  # stopped mid-climb: run again
+        recs += climb("m", 0, 4, "c6") + narrowed("m", 0, "c6", near[:2])
+        recs += climb("c", 0, 2, "c3", flags=["steal"])
+        recs += [rung("d", 0, 0, True, "c4")]
         done = mix.completed(recs)
         keys = {k[3] for k in done}
         self.assertEqual(keys, {"a", "b", "n"})
@@ -217,7 +209,6 @@ class Page(unittest.TestCase):
         cells = summarize_mix(recs)
         page = docs.page({"mix": cells}, REPO)
         self.assertIn("| HTTP/1.1 over TLS, same network | 11,300 | 11,300 (+0%) | 10,300 (-9%) |", page)
-        # Nowhere else: a control is neither a competitor nor a server to compare.
         self.assertNotIn("upstreamer-", page)
         self.assertEqual([b[0] for b in charts.capacity_bars(cells[0])], ["upstreamer", "nginx"])
 

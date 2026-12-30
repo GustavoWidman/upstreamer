@@ -1,8 +1,3 @@
-//! HTTP/3 over QUIC with Cloudflare's quiche: one connected UDP socket per session, the first
-//! request alone, then the rest together, as many at a time as the server's stream limit
-//! allows. quiche has no I/O of its own; this loop moves datagrams between it and the socket
-//! and drives its timers.
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -19,13 +14,9 @@ use crate::stats::ErrorKind;
 use crate::trace::{Protocol, Session};
 
 const DATAGRAM: usize = 65_536;
-/// Datagrams one session reads before it yields its thread. A datagram costs the client tens of
-/// microseconds (receive, decrypt, acknowledge), and the thread's scheduler only learns that a
-/// session is due between polls of its tasks, so a poll must stay well under the send-lag limit.
 const BATCH: usize = 8;
 
 thread_local! {
-    // Datagrams and body bytes pass through here between awaits; no session holds it across one.
     static SCRATCH: RefCell<Vec<u8>> = RefCell::new(vec![0; DATAGRAM]);
 }
 
@@ -36,7 +27,6 @@ struct Stream {
     bytes: u64,
 }
 
-/// Sends every datagram quiche has ready.
 async fn flush(conn: &mut quiche::Connection, sock: &UdpSocket) -> Result<(), ErrorKind> {
     loop {
         let pending = SCRATCH.with(|b| {
@@ -58,7 +48,6 @@ async fn flush(conn: &mut quiche::Connection, sock: &UdpSocket) -> Result<(), Er
             Ok(Some(datagram)) => {
                 sock.send(&datagram).await.map_err(|_| ErrorKind::Closed)?;
             }
-            // Nothing left to send.
             Err(ErrorKind::Timeout) => return Ok(()),
             Err(k) => return Err(k),
         }
@@ -112,7 +101,6 @@ pub async fn session(shard: &Rc<Shard>, s: &Session, rec: &Rc<RefCell<Recorder>>
     let mut pace = Pace::new(s.read_bps);
     let mut h3: Option<quiche::h3::Connection> = None;
     let mut streams: HashMap<u64, Stream> = HashMap::new();
-    // Streams with body bytes a slow reader has not read yet.
     let mut unread: Vec<u64> = Vec::new();
     let mut next = 0usize;
     let mut waited: Option<usize> = None;
@@ -136,7 +124,6 @@ pub async fn session(shard: &Rc<Shard>, s: &Session, rec: &Rc<RefCell<Recorder>>
             rec.borrow().handshake(conn.is_resumed());
         }
         if let Some(h) = h3.as_mut() {
-            // Requests: the first alone, the rest once it has completed.
             let mut fatal = None;
             while next < total && (next == 0 || first_done.is_some()) {
                 let intended = if next == 0 {
@@ -144,9 +131,6 @@ pub async fn session(shard: &Rc<Shard>, s: &Session, rec: &Rc<RefCell<Recorder>>
                 } else {
                     first_done.unwrap()
                 };
-                // Once a request has waited for a free stream, the server's stream limit holds
-                // back every request after it: that wait is the server's and shows in their
-                // latency, not in the send lag.
                 if next > 0 && waited.is_none() && conn.peer_streams_left_bidi() > 0 {
                     if next == 1 {
                         rec.borrow().lag(intended);
@@ -185,7 +169,6 @@ pub async fn session(shard: &Rc<Shard>, s: &Session, rec: &Rc<RefCell<Recorder>>
                             break;
                         }
                     }
-                    // At the server's stream limit: wait for a stream to finish.
                     Err(quiche::h3::Error::StreamBlocked)
                     | Err(quiche::h3::Error::TransportError(quiche::Error::StreamLimit)) => {
                         waited = Some(next);
@@ -197,7 +180,6 @@ pub async fn session(shard: &Rc<Shard>, s: &Session, rec: &Rc<RefCell<Recorder>>
                     }
                 }
             }
-            // Responses.
             let mut finished: Vec<(u64, bool)> = Vec::new();
             loop {
                 match h.poll(&mut conn) {
@@ -228,7 +210,6 @@ pub async fn session(shard: &Rc<Shard>, s: &Session, rec: &Rc<RefCell<Recorder>>
                     }
                 }
             }
-            // Bodies, at the session's pace for a slow reader.
             if read_due.is_none_or(|d| d <= Instant::now()) {
                 read_due = None;
                 unread.retain(|&id| {
@@ -272,7 +253,6 @@ pub async fn session(shard: &Rc<Shard>, s: &Session, rec: &Rc<RefCell<Recorder>>
                     }
                 }
             }
-            // A finished stream frees a stream slot, and the first one releases the rest.
             let freed = !finished.is_empty() && next < total;
             for (id, clean) in finished {
                 if let Some(st) = streams.remove(&id) {
@@ -304,7 +284,6 @@ pub async fn session(shard: &Rc<Shard>, s: &Session, rec: &Rc<RefCell<Recorder>>
                 if let Some(t) = conn.session() {
                     store_quic_ticket(s.user, t.to_vec());
                 }
-                // H3_NO_ERROR.
                 let _ = conn.close(true, 0x100, b"");
                 let _ = flush(&mut conn, &sock).await;
                 return;
@@ -365,8 +344,6 @@ pub async fn session(shard: &Rc<Shard>, s: &Session, rec: &Rc<RefCell<Recorder>>
                     break;
                 }
                 if taken == BATCH {
-                    // The server sends faster than this session reads: let the thread's other
-                    // sessions and its scheduler run before reading on.
                     tokio::task::yield_now().await;
                 }
             }
@@ -427,7 +404,6 @@ mod tests {
         c
     }
 
-    /// Hands every datagram that one side has ready to the other, 1 ms later.
     fn deliver(from: &mut quiche::Connection, to: &mut quiche::Connection) {
         let mut buf = [0; 1500];
         let mut flight = Vec::new();
@@ -444,8 +420,6 @@ mod tests {
         }
     }
 
-    /// Whole requests that reached the server after each round trip, for a page of requests with a
-    /// cookie of this length.
     fn arrivals(cookie: usize) -> Vec<usize> {
         let (here, there) = (
             "127.0.0.1:1000".parse().unwrap(),
@@ -505,7 +479,6 @@ mod tests {
 
     #[test]
     fn the_window_opens_whatever_the_size_of_a_request() {
-        // Requests of 1000 and 1600 bytes of cookie leave a gap at the end of the first window.
         for cookie in [100, 700, 1000, 1300, 1600] {
             let arrived = arrivals(cookie);
             assert!(

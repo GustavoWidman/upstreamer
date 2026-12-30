@@ -1,10 +1,3 @@
-//! Stall reports: with `--stall-us N`, every poll of a session's tasks that holds its thread for
-//! N microseconds or more, and every scheduler wake-up that late, is listed in the result with
-//! what the thread did meanwhile. A long poll whose thread CPU time matches its wall time was the
-//! client computing; one with voluntary switches waited in a system call; one with neither lost
-//! its CPU to interrupt or softirq work. A late wake-up with no long poll around it means the
-//! thread was ready and not running.
-
 use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::Pin;
@@ -15,7 +8,6 @@ use serde_json::{Value, json};
 
 use crate::sys;
 
-/// Stalls one thread lists at most.
 const MAX: usize = 300;
 
 thread_local! {
@@ -25,13 +17,11 @@ thread_local! {
     static STALLS: RefCell<Vec<Value>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Turns reports on for this thread; `base` is the instant times are given from.
 pub fn enable(limit_us: u64, base: Instant) {
     LIMIT_US.with(|l| l.set(limit_us));
     BASE.with(|b| b.set(Some(base)));
 }
 
-/// Names what the running task is doing, for a stall that ends in it.
 pub fn phase(name: &'static str) {
     PHASE.with(|p| p.set(name));
 }
@@ -55,14 +45,12 @@ fn push(v: Value) {
     });
 }
 
-/// A scheduler wake-up `lag_us` late for a session due at `due`.
 pub fn wake(due: Instant, lag_us: u64) {
     if LIMIT_US.with(|l| l.get()) > 0 && lag_us >= LIMIT_US.with(|l| l.get()) {
         push(json!({"kind": "wake", "at_ms": at_ms(due), "lag_us": lag_us}));
     }
 }
 
-/// A future whose long polls are reported under `label`.
 pub struct Watched<F> {
     label: &'static str,
     fut: Pin<Box<F>>,

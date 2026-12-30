@@ -1,8 +1,3 @@
-//! The far end of a `direct` run: answers `GET /bytes/<n>` with n bytes over HTTP/1.1 and
-//! HTTP/2 on TLS (ALPN picks) and over HTTP/3 on QUIC, on one port. It does what a proxy's
-//! client side does and nothing behind it, so a client sending to it runs out of CPU, or shows
-//! by its idle time that it has room, before the far end does.
-//!
 //! One thread per CPU, each with a single-threaded runtime and its own SO_REUSEPORT TCP
 //! listener and UDP socket. The kernel hashes each connection's addresses to one socket, so a
 //! QUIC connection's datagrams always reach the thread that holds it. Every thread shares one
@@ -55,7 +50,6 @@ fn reuseport(addr: SocketAddr, kind: socket2::Type) -> socket2::Socket {
     if kind == socket2::Type::STREAM {
         s.listen(4096).expect("listen");
     } else {
-        // One socket per thread takes every connection's datagrams.
         s.set_recv_buffer_size(4 << 20).expect("SO_RCVBUF");
     }
     s
@@ -317,10 +311,7 @@ async fn quic_conn(
     let mut out = vec![0u8; 1500];
     let mut h3: Option<quiche::h3::Connection> = None;
     let h3cfg = quiche::h3::Config::new().expect("h3 config");
-    // Requests whose response head did not fit the stream's or the connection's send capacity:
-    // stream id and body size, in arrival order.
     let mut heads: Vec<(u64, usize)> = Vec::new();
-    // Streams whose response body is not all written yet: stream id, bytes written, size.
     let mut pending: Vec<(u64, usize, usize)> = Vec::new();
     loop {
         let timeout = conn.timeout_instant();
@@ -360,8 +351,6 @@ async fn quic_conn(
                     Err(_) => break,
                 }
             }
-            // A head that does not fit now waits for capacity, as a body does; dropping it
-            // would leave the request unanswered and its stream never released.
             heads.retain(|&(id, n)| {
                 let headers = [
                     quiche::h3::Header::new(b":status", b"200"),

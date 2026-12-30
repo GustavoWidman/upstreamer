@@ -24,10 +24,7 @@ from .scenarios import (
 from .servers import ALL, Context, Server
 
 NAME = "upstreamer"
-# The same binary with its response cache in files; it runs the cache scenarios and no other.
 ON_DISK = "upstreamer-disk"
-# The controls of the page loads, which say how well those tell servers apart: the same binary
-# under another name, and the same binary with a tenth of each of its CPUs taken by burn.py.
 COPY = "upstreamer-copy"
 SLOWED = "upstreamer-slowed"
 SLOWED_BY = 0.10
@@ -35,9 +32,7 @@ CONTROLS = (COPY, SLOWED)
 OURS = frozenset({NAME, ON_DISK, *CONTROLS})
 
 CAPABILITIES = ALL
-# The size of the response cache, the one that the other servers that take a size get.
 CACHE_SIZE = "1GiB"
-# Whether a hit for a client that accepts gzip is answered with a stored compressed body.
 STORES_COMPRESSED = True
 ENCODE = "an encode step with gzip before the proxy step; the cache keeps the compressed body beside the origin's"
 
@@ -63,7 +58,6 @@ def _feature_routes(ctx: Context) -> list[dict]:
     origin = f"http://{ctx.origin_host}:{t.ORIGIN_PORT}"
     routes: list[dict] = []
     if Feature.LIMIT_CLIENT in features:
-        # Behind a trusted peer the client is its forwarded address, the default key.
         key = None if Feature.TRUSTED in features else f"{{header.{CLIENT_HEADER}}}"
         limit = {"rate": f"{LIMIT_CLIENT_RATE}/s", "burst": LIMIT_CLIENT_RATE}
         routes.append({"limit": limit | ({"key": key} if key else {})})

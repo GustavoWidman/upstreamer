@@ -1,6 +1,3 @@
-//! HTTP/1.1 over TLS: one connection per session, its requests one after another, as a
-//! browser's connection sends them.
-
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::rc::Rc;
@@ -14,7 +11,6 @@ use crate::replay::{Recorder, Shard, take_tls_ticket, tls_configure};
 use crate::stats::ErrorKind;
 use crate::trace::{Protocol, Session};
 
-/// Reads responses at a fixed rate when the session is a slow reader.
 pub struct Pace {
     rate: f64,
     start: Instant,
@@ -30,7 +26,6 @@ impl Pace {
         })
     }
 
-    /// When the bytes read so far are due at the session's rate.
     pub fn due(&mut self, n: usize) -> Instant {
         self.bytes += n as u64;
         self.start + std::time::Duration::from_secs_f64(self.bytes as f64 / self.rate)
@@ -60,7 +55,6 @@ pub async fn connect_tcp(shard: &Shard, s: &Session) -> Result<TcpStream, ErrorK
 
 pub type Tls = tokio_boring::SslStream<BufReader<Fair>>;
 
-/// TCP and TLS, offering the user's ticket if the session is a returning user's.
 pub async fn handshake(
     shard: &Shard,
     s: &Session,
@@ -162,7 +156,6 @@ async fn fill<S: AsyncRead + Unpin>(
 ) -> Result<usize, ErrorKind> {
     use bytes::BufMut;
     buf.reserve(limit);
-    // Into the vector's spare capacity, without zeroing it first.
     let mut room = (&mut *buf).limit(limit);
     match io.read_buf(&mut room).await {
         Ok(0) | Err(_) => Err(ErrorKind::Closed),
@@ -170,8 +163,6 @@ async fn fill<S: AsyncRead + Unpin>(
     }
 }
 
-/// Socket bytes a thread reads before the reading task yields: a fraction of a millisecond of
-/// decryption.
 const YIELD_BYTES: usize = 128 << 10;
 
 thread_local! {
@@ -228,8 +219,6 @@ impl AsyncWrite for Fair {
     }
 }
 
-/// Reads one response and discards its body, counting it. Leaves any bytes past the response
-/// in `buf`.
 pub async fn response<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut S,
     buf: &mut Vec<u8>,
@@ -290,7 +279,6 @@ pub async fn response<S: AsyncRead + AsyncWrite + Unpin>(
             }
             n
         } else {
-            // No framing: the body runs to the end of the connection.
             let mut n = buf.len() as u64;
             buf.clear();
             loop {

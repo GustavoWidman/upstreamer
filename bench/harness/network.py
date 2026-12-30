@@ -59,7 +59,6 @@ LOCAL = "127.0.0.1"
 ROLES = ("client", "proxy", "origin")
 EDGE = "edge"
 BACK = "back"
-# Each role's address on each link it has.
 ADDRESSES = {
     ("client", EDGE): "10.71.0.2",
     ("proxy", EDGE): "10.71.0.1",
@@ -67,34 +66,18 @@ ADDRESSES = {
     ("origin", BACK): "10.72.0.2",
 }
 PREFIX = 24
-# Source addresses on the client's edge beside its own, 250 of them: bench/client binds each new
-# connection to one, as connections from many users would arrive, so no single address runs out
-# of ports or holds every TIME_WAIT. They are secondary addresses, so a tool that does not bind
-# still sends from 10.71.0.2.
 SOURCE_POOL = ("10.71.0", 3, 252)
-# Transmit queues on each end of an edge link with qdiscs.
 EDGE_QUEUES = 16
 # The qdiscs of each: tbf only segments (a 1 Tbit/s rate never throttles), netem delays and drops.
 TBF_RATE = "1000gbit"
 ETHERNET_HEADER = 14
-# Packets netem may hold. At 1500 bytes and a 75 ms one-way delay this is 18 GB/s in flight in
-# one direction, beyond anything the host's veth carries; the per-run drop check proves it.
 NETEM_LIMIT = 1_000_000
-# A run's netem drops may exceed the expected loss by this many standard deviations (binomial)
-# before the run is flagged.
 DROP_SIGMAS = 4
-# The UDP counters kept: datagrams sent and delivered, and those a full socket buffer dropped.
 UDP_KEPT = ("OutDatagrams", "InDatagrams", "RcvbufErrors")
-# The TCP counter kept: segments that arrived ahead of one still missing.
 TCP_KEPT = ("TCPOFOQueue",)
-# On a path with delay and no loss, the share of a role's packets that may arrive that way before
-# the run is flagged: the path should hand every flow over in order. A few in a short run are no
-# share: a flow that the kernel moves to another CPU may have one packet overtake another.
 REORDERED_MAX = 1e-4
 REORDERED_FEW = 8
-# The mask of CPUs a network namespace's new devices steer the packets they receive to.
 RPS_DEFAULT = "/proc/sys/net/core/rps_default_mask"
-# Kernel modules each kind of path needs, and what fails without them.
 VETH = "veth"
 TBF = "sch_tbf"
 NETEM = "sch_netem"
@@ -155,16 +138,12 @@ PATHS = {
     p.name: p
     for p in (
         LOOPBACK,
-        # Cloudflare measured the path MTU of its client connections in 2025: 1500 bytes at the
-        # median and p90, 1420 at p10.
         PathProfile(
             "lan",
             "1500-byte MTU, no delay or loss: a client on the proxy's own network, or a CDN or "
             "load balancer next to it",
             sources=("https://blog.cloudflare.com/measuring-network-connections-at-scale/",),
         ),
-        # Facebook's edge, 2019: half of all sessions have a MinRTT under 39 ms. Google's QUIC
-        # deployment, 2017: the TCP retransmission rate is 0% at the median.
         PathProfile(
             "inet",
             "1500-byte MTU, 40 ms round trip, no loss: the median user",
@@ -174,15 +153,6 @@ PATHS = {
                 "https://research.google/pubs/the-quic-transport-protocol-design-and-internet-scale-deployment/",
             ),
         ),
-        # 80% of Facebook's sessions have a MinRTT under 78 ms. The loss is the path's own, what
-        # a light flow loses: the FCC's Measuring Broadband America panel (2023) echoes about
-        # 2,000 small UDP packets an hour from each home, and at peak hours at least 85% of the
-        # panelists of every ISP lose under 0.4% of them, a round trip, so under 0.2% each way at
-        # p80. A retransmission rate is not that: Google's 2% at p80 (QUIC, 2017) comes from
-        # video playbacks, bulk flows that fill buffers and lose their own packets, which this
-        # emulation has no bottleneck to cause. On Google's web traffic (Flach et al., 2013) the
-        # average retransmission rate was 2.5% yet only 6.1% of HTTP replies saw any loss; 2%
-        # independent loss would cost 23% of this mix's responses a packet, 0.2% costs 4.3%.
         PathProfile(
             "inet-tail",
             "1500-byte MTU, 80 ms round trip, 0.2% loss each way: a user at the 80th percentile",
@@ -265,7 +235,6 @@ class Network:
     server_host = LOCAL
     origin_host = LOCAL
     client_host = LOCAL
-    # The client's source-address pool as bench/client takes it, or None to let the kernel pick.
     client_sources: str | None = None
 
     def argv(self, role: str, argv: list[str]) -> list[str]:
@@ -358,7 +327,6 @@ class Namespaces(Network):
             self.close()
             raise
 
-    # How each namespace is passed to netns.py: pid and inode.
     def _ns(self, key: list[int]) -> str:
         return f"{key[0]}:{key[1]}"
 

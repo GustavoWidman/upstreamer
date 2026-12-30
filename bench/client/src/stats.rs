@@ -1,5 +1,3 @@
-//! What a replay records, per worker thread, merged at the end into one JSON document.
-
 use std::collections::BTreeMap;
 
 use base64::Engine as _;
@@ -7,24 +5,15 @@ use hdrhistogram::Histogram;
 use hdrhistogram::serialization::{Serializer as _, V2DeflateSerializer};
 use serde_json::{Value, json};
 
-/// Why a request did not complete with a 2xx response of the requested size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ErrorKind {
-    /// The TCP connect or the UDP socket failed.
     Connect,
-    /// The TLS or QUIC handshake failed.
     Handshake,
-    /// The peer broke the protocol, reset the stream or refused it.
     Protocol,
-    /// The response was not a 2xx.
     Status,
-    /// The response body was not the requested size.
     Size,
-    /// The connection closed before the response completed.
     Closed,
-    /// The request had not completed when the run's drain period ended.
     Timeout,
-    /// The client held as many sessions as it allows and did not start this one.
     Overload,
 }
 
@@ -54,7 +43,6 @@ pub const ERROR_KINDS: [ErrorKind; 8] = [
     ErrorKind::Overload,
 ];
 
-/// Microseconds, up to an hour; larger values are recorded as an hour.
 fn histogram() -> Histogram<u64> {
     Histogram::new_with_bounds(1, 3_600_000_000, 3).expect("histogram bounds")
 }
@@ -69,32 +57,18 @@ pub struct Stats {
     pub connections: u64,
     pub handshakes_full: u64,
     pub handshakes_resumed: u64,
-    /// Sessions that offered a ticket, and sessions the trace marks returning.
     pub tickets_offered: u64,
     pub returning: u64,
-    /// Completed requests per connection: how many connections completed each k.
     pub k: BTreeMap<u32, u64>,
     pub request_latency: Histogram<u64>,
     pub session_latency: Histogram<u64>,
     pub send_lag: Histogram<u64>,
-    /// The send lag of session starts alone: how late the scheduler opened connections.
     pub start_lag: Histogram<u64>,
-    /// How late each worker's timer woke for a session start. Start lag well above it means
-    /// the worker ran late because other work was ready; wake lag itself means the thread
-    /// was not running at all.
     pub wake_lag: Histogram<u64>,
-    /// The requests of an HTTP/2 or HTTP/3 burst after its first: from the burst's intended
-    /// instant to when each was handed to the connection. That is the client building the
-    /// burst one request after another, as a browser does, so it is reported apart from the
-    /// send lag.
     pub burst_lag: Histogram<u64>,
-    /// Responses that completed inside the measured window, whatever session they belong to:
-    /// with the client's CPU time over the same window this gives CPU per request.
     pub window_requests: u64,
     pub window_body_bytes: u64,
-    /// Completed requests of every session, warm-up included: what reached the server.
     pub all_requests_ok: u64,
-    /// With `--stall-us`, the thread's long task polls and late wake-ups (stall.rs).
     pub stalls: Vec<Value>,
 }
 
@@ -204,8 +178,6 @@ impl Stats {
     }
 }
 
-/// Percentiles of a histogram of microseconds, and the histogram itself in HdrHistogram's V2
-/// deflate encoding, base64, so runs can be merged later.
 pub fn summary(h: &Histogram<u64>) -> Value {
     let mut raw = Vec::new();
     V2DeflateSerializer::new()

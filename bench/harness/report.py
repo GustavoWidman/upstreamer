@@ -112,15 +112,6 @@ def summarize(records: list[dict]) -> dict:
             valid = [r for r in recs if r.get("valid") and _metric(r)[2] is not None]
             if mode == "open":
                 valid = [r for r in valid if "rate_missed" not in r.get("flags", [])]
-            # Some runs fail only because the scenario hits a ceiling of this
-            # host: steal from its own load on the fastest server's vCPUs, or a
-            # load generator that cannot outrun the server. What the server got
-            # there is a lower bound of what it can do. Dropping those runs
-            # would rank the wrong winner, or keep only the slowest runs of the
-            # fastest server. So the ones the load generator bounds count with
-            # the valid ones, and the row is labelled when they could move the
-            # median: one above it cannot. Runs with steal are for a row that
-            # has nothing else.
             passed = len(valid)
             ceiling = [
                 r for r in recs
@@ -333,14 +324,10 @@ def markdown(summary: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-# Mix cells (mix.py): records in each session's mix.jsonl.
 DISTURBING = frozenset({"foreign_load", "steal", "packet_drops", "netem_overdrop"})
 UNSUSTAINED = frozenset({"rate_missed", "slo_missed"})
-# The request p99 limit of a path without delay or loss, and of records that carry none (client.py).
 SLO_P99_MS = 1000
-# Every flag that makes a client run invalid (client.CLIENT_INVALID).
 CLIENT_INVALID = INVALID | {"loadgen_behind", "loadgen_dropped"}
-# The flags that say the load client gave out, not the server.
 CLIENT_CEILING = frozenset({"loadgen_behind", "loadgen_dropped", "loadgen_saturated"})
 
 
@@ -498,9 +485,7 @@ def summarize_mix(records: list[dict]) -> list[dict]:
             "protocol": protocol,
             "cell": f"{protocol}-mix",
             "rungs": list(ladder),
-            # The request p99 limits the cell's climbs ran under, in ms.
             "slo_p99_ms": sorted(limits) or [SLO_P99_MS],
-            # A path with delay or loss, whose rungs are judged against the path (client.py).
             "delayed": any(r["path"].get("rtt_ms") or r["path"].get("loss_pct") for r in held),
             "servers": servers,
             "equal_load_rungs": equal,
@@ -554,7 +539,6 @@ MIX_TABLES = [
 def mix_markdown(cells: list[dict], level: str = "##") -> list[str]:
     lines = []
     for c in cells:
-        # The columns stop at the highest rung a server sustained.
         ladder = c["rungs"][: max([1, *(v["capacity_index"] + 1 for v in c["servers"].values())])]
         where = c["profile"] + f" / {c['path']} path"
         lines += [f"{level} {c['cell']} / {where}", ""]

@@ -45,7 +45,6 @@ class Answers(unittest.TestCase):
             ([answer(PACKED[:-9])], "not gzip"),
             ([answer(gzip.compress(PAGE[:-1]))], "not the origin's"),
             ([answer(status=304)], "answered 304"),
-            # One uncompressed answer among good ones, and one page at two levels.
             ([answer(), answer(PAGE, encoding=None)], "content-encoding None"),
             ([answer(), answer(gzip.compress(PAGE, 0))], "different sizes"),
         ):
