@@ -338,6 +338,7 @@ pub(crate) struct ProxyPlan {
     pub response_header_timeout: Option<Duration>,
     pub tunnel_idle: Option<Duration>,
     pub early_hints: bool,
+    pub http2: bool,
     pub forwarding: Forwarding,
 }
 
@@ -514,6 +515,7 @@ pub(crate) struct OriginSpec {
     pub port: u16,
     pub addr: OriginAddr,
     pub tls: Option<UpstreamTls>,
+    pub http2: bool,
     pub idle: Duration,
     pub probe: Option<ProbePlan>,
 }
@@ -525,6 +527,7 @@ pub(crate) struct OriginKey {
     pub port: u16,
     pub server_name: Option<Box<str>>,
     pub verify: bool,
+    pub http2: bool,
 }
 
 impl OriginSpec {
@@ -535,6 +538,7 @@ impl OriginSpec {
             port: self.port,
             server_name: self.tls.as_ref().and_then(|t| t.server_name.clone()),
             verify: self.tls.as_ref().is_none_or(|t| t.verify),
+            http2: self.http2,
         }
     }
 
@@ -592,6 +596,7 @@ pub(crate) struct KubeSource {
     pub https: bool,
     pub server_name: Option<Box<str>>,
     pub verify: bool,
+    pub http2: bool,
     pub idle: Duration,
     pub probe: Option<ProbePlan>,
     pub label: Box<str>,

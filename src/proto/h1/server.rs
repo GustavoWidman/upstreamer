@@ -9,6 +9,7 @@ use crate::observe;
 use crate::pipeline;
 use crate::pipeline::Response;
 use crate::proto::h1::codec::{self, Framing, Limits, OutFraming, ParseError, Parsed};
+use crate::proto::h1::duplex;
 use crate::proxy::Upgrade;
 use crate::proxy::relay::{self, RelayEnd, Rewrite, Tracker};
 use crate::proxy::timer::Deadline;
@@ -400,7 +401,7 @@ async fn write_response(
     sent: &mut u64,
 ) -> Result<(), Close> {
     let local = resp.local;
-    let body = std::mem::replace(&mut resp.body, Body::Empty);
+    let mut body = std::mem::replace(&mut resp.body, Body::Empty);
     if state.failed {
         ex.recycle(resp.take_head());
         if state.malformed {
@@ -425,7 +426,11 @@ async fn write_response(
     let version = ex.req.version;
     let head = &resp.head;
     let head_only = ex.req.method == Method::Head || !head.status.has_body();
-    let body_left = state.discard(buf);
+    let upload = body.take_upload().filter(|_| !head_only);
+    let body_left = match upload {
+        Some(_) => Unread::Long,
+        None => state.discard(buf),
+    };
     let framing = if head_only {
         head_only_framing(local, head, &body)
     } else {
@@ -492,9 +497,35 @@ async fn write_response(
                 RelayEnd::Broken => Err(io::ErrorKind::BrokenPipe.into()),
             }
         }
-        mut stream @ (Body::Encoded(_) | Body::Cached(_) | Body::Filling(_) | Body::Sliced(_)) => {
+        mut stream @ (Body::Encoded(_)
+        | Body::Cached(_)
+        | Body::Filling(_)
+        | Body::Sliced(_)
+        | Body::Http2(_)) => {
             let chunked = framing == OutFraming::Chunked && version != Version::Http10;
-            send_stream(core, io, buf, out, &mut stream, chunked, sent).await
+            if let Some(upload) = upload {
+                let stall = snap.plan.server.keep_alive;
+                let mut client = H1Body { io, buf, state };
+                let both = duplex::run(
+                    core,
+                    &mut client,
+                    out,
+                    &mut stream,
+                    chunked,
+                    upload,
+                    stall,
+                    sent,
+                );
+                match Box::pin(both).await.map_err(|_| Close::Io)? {
+                    duplex::End::Written => return Err(Close::Unread),
+                    duplex::End::Sent => {
+                        send_stream(core, client.io, client.buf, &[], &mut stream, chunked, sent)
+                            .await
+                    }
+                }
+            } else {
+                send_stream(core, io, buf, out, &mut stream, chunked, sent).await
+            }
         }
     };
     wrote.map_err(|_| Close::Io)?;

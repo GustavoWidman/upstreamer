@@ -325,6 +325,7 @@ object:
 | `failStatuses` | none | origin statuses that count as a failed attempt |
 | `health` | see below | `passive` and `active` health checks |
 | `tlsSkipVerify` | `false` | do not verify the origin's certificate |
+| `http2` | `false` | speak HTTP/2 to the origins, as gRPC needs, see [HTTP/2 origins and gRPC](#http2-origins-and-grpc) |
 | `earlyHints` | `false` | pass the origin's 103 Early Hints on to HTTP/2 and HTTP/3 clients, see below |
 | `clientAddressHeaders` | `true` | set `X-Real-IP` and replace the other client address fields a request carries, see below |
 | `headers` | see below | request header edits for the origin |
@@ -463,6 +464,58 @@ those are eligible again. An origin that fails its probes stays out.
 
 Each worker counts `maxFails` by itself, so with traffic spread over several workers an
 ejection can take more failures in all.
+
+### HTTP/2 origins and gRPC
+
+Origins are spoken to in HTTP/1.1, unless the step says `http2 = true`. An `https://` origin then
+has to choose `h2` by ALPN, and an `http://` one is taken to speak HTTP/2 without TLS (h2c with
+prior knowledge). One that does not is answered for with 502, and the log says so. This is
+[`examples/grpc.toml`](../examples/grpc.toml):
+
+```toml
+# A gRPC service on two origins, for clients over HTTP/2 and HTTP/3.
+
+version = 1
+
+[[sites]]
+name = "grpc"
+hosts = ["grpc.example.com"]
+tls = { cert = "/etc/ssl/grpc/fullchain.pem", key = "/etc/ssl/grpc/key.pem" }
+
+[[sites.routes]]
+name = "orders"
+when.path = "/shop.v1.Orders/*"
+[sites.routes.proxy]
+to = ["http://10.0.2.11:50051", "http://10.0.2.12:50051"]
+http2 = true                    # `http://` is HTTP/2 without TLS, `https://` has to choose h2
+balance = "leastRequests"       # every call counts, however few connections carry them
+```
+
+Trailers pass both ways between such an origin and HTTP/2 or HTTP/3 clients, as does
+`TE: trailers`, and both bodies stream at once, so unary calls and streams of every kind work. A
+call that either side cancels is cancelled on the other. HTTP/1.1 clients get the response
+without its trailers, which gRPC cannot do without. HTTP/2 is served over TLS only, so a gRPC
+client needs a site with `tls`.
+
+- The requests of a worker share a connection to the origin, up to as many as the origin takes at
+  once (its SETTINGS_MAX_CONCURRENT_STREAMS); another is opened when none has room. `timeouts.idle`
+  closes a connection that carries no request, and `timeouts.dial` bounds the wait for one with
+  room.
+- `timeouts.responseHeader` starts once the whole request has gone out. There is no limit on how
+  long a stream may be silent in either direction.
+- A request that the origin did not look at (it could not be reached, refused the stream, or was
+  closing the connection) is retried whatever its method, if none of its body was read. Every
+  other rule of [Retries and failure](#retries-and-failure) holds.
+- An answer made by upstreamer is an HTTP status, which gRPC clients turn into a code of theirs:
+  502, 503 and 504 into `UNAVAILABLE`. `failStatuses` compares HTTP statuses too, and gRPC servers
+  answer 200 to a call that fails.
+- `health.active` sends its `GET` in HTTP/2. Many gRPC servers answer one with an error status of
+  their own: name it in `expect`, as in `expect = [415]`.
+- With `maxBody`, everything a client sends in one call counts.
+
+`cache` and `timeouts.tunnelIdle` are errors beside `http2`. A WebSocket upgrade goes on as an
+ordinary request: such an origin needs a step without `http2`. A step with `http2` and one without
+that name the same URL have two origins, each with its own connections and health.
 
 ## Response cache
 

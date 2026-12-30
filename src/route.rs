@@ -887,6 +887,9 @@ mod tests {
                 if p.early_hints {
                     s.push_str(" earlyHints");
                 }
+                if p.http2 {
+                    s.push_str(" http2");
+                }
                 s
             }
             Outcome::Cached(cached) => describe(plan, &Outcome::Proxy(&cached.proxy), ex),

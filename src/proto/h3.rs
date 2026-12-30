@@ -14,6 +14,7 @@ use crate::msg::{Known, Method, ResponseHead, Status};
 use crate::net::quic::{Connection as QuicConnection, Incoming};
 use crate::pipeline::{self, Response};
 use crate::plan::{ListenerKey, ServerParams};
+use crate::proxy::http2::alongside;
 use crate::proxy::timer::Deadline;
 use crate::runtime::Core;
 use crate::spare::Spare;
@@ -304,10 +305,18 @@ async fn answer(core: &Core, info: ConnInfo, request: Request, _open: OpenStream
         }
         Verdict::Respond(status) => {
             drop(recv);
-            Some((pipeline::bare(ex, status), None))
+            Some((pipeline::bare(ex, status), None, None))
         }
         Verdict::Run { length } => {
-            let started = within(&mut late, server.keep_alive, recv.body(length));
+            let grpc = ex.req.fields.get(Known::ContentType);
+            let grpc = grpc.is_some_and(|value| value.starts_with(b"application/grpc"));
+            let body = async {
+                match grpc {
+                    true => Ok(Some(recv.open(length))),
+                    false => recv.body(length).await,
+                }
+            };
+            let started = within(&mut late, server.keep_alive, body);
             let answered = match started.await {
                 Some(Ok(body)) => {
                     let body = body.map_or(RequestBody::Empty, RequestBody::H3);
@@ -329,22 +338,28 @@ async fn answer(core: &Core, info: ConnInfo, request: Request, _open: OpenStream
                 None => None,
             };
             match answered {
-                Some(answered) => {
-                    let answered = answered.filter(|_| !recv.is_malformed());
-                    if answered.is_none() {
-                        recv.stop(Code::MessageError);
+                Some(answered) => match answered.filter(|_| !recv.is_malformed()) {
+                    Some((mut resp, log)) => {
+                        let upload = resp.body.take_upload();
+                        if upload.is_none() {
+                            recv.done();
+                        }
+                        Some((resp, log, upload.map(|upload| (upload, recv))))
                     }
-                    answered
-                }
+                    None => {
+                        recv.stop(Code::MessageError);
+                        None
+                    }
+                },
                 None => {
                     drop(recv);
                     let status = Status::new(408).expect("408 is a status code");
-                    Some((pipeline::bare(ex, status), None))
+                    Some((pipeline::bare(ex, status), None, None))
                 }
             }
         }
     };
-    let Some((resp, log)) = answered else {
+    let Some((resp, log, rest)) = answered else {
         send.reset(Code::MessageError);
         return;
     };
@@ -352,9 +367,22 @@ async fn answer(core: &Core, info: ConnInfo, request: Request, _open: OpenStream
     crate::runtime::testing::observe(core, &info);
     progress.answered = Some((log, resp.head.status));
     let stall = server.keep_alive;
-    if let Err(e) = respond(core, &mut send, ex, resp, stall, &mut progress.sent).await {
+    let mut code = Code::InternalError;
+    let sent = match rest {
+        None => respond(core, &mut send, ex, resp, stall, &mut progress.sent).await,
+        Some((upload, mut recv)) => {
+            let respond = respond(core, &mut send, ex, resp, stall, &mut progress.sent);
+            let body = RequestBody::H3(recv.lend());
+            let sent = Box::pin(alongside(upload, body, respond)).await;
+            if recv.is_malformed() {
+                code = Code::MessageError;
+            }
+            sent
+        }
+    };
+    if let Err(e) = sent {
         debug!("core {}: h3 response to {}: {e}", core.index, info.remote);
-        send.reset(Code::InternalError);
+        send.reset(code);
     }
 }
 
@@ -469,6 +497,12 @@ async fn respond(
                 .map_err(|e| e.to_string())?;
             *sent += len;
         }
+        if let Some(trailers) = body.take_trailers() {
+            within(&mut stalled, stall, send.trailers(&trailers))
+                .await
+                .ok_or(STALLED)?
+                .map_err(|e| e.to_string())?;
+        }
     }
     send.finish().map_err(|e| e.to_string())
 }
@@ -582,7 +616,7 @@ mod tests {
         head.fields.remove(&removed);
         let sent = |dated| {
             let mut section = Vec::new();
-            super::qpack::section(&mut section, head.status, |section| {
+            super::qpack::section(&mut section, Some(head.status), |section| {
                 super::end_to_end(section, &head, dated);
             });
             let fields = super::qpack::decoded(&section).into_iter();

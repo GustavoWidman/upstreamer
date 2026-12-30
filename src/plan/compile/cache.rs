@@ -115,6 +115,13 @@ impl Compiler<'_> {
             );
             return None;
         }
+        if full.http2 {
+            self.error(
+                &at,
+                "`cache` stores the responses of HTTP/1.1 origins: leave out `cache` or `http2`",
+            );
+            return None;
+        }
         self.cache.used = true;
         self.site.cached = true;
         let CacheSettings {

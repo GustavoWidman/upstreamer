@@ -436,6 +436,7 @@
                   one, to requests without a cookie: read "Response cache" in `docs/config.md`
                   before setting it. `settings.cache.size` is the memory for every host
                   together.
+                - `http2 = true` to speak HTTP/2 to the origins, as gRPC needs.
                 - `tlsSkipVerify`, `earlyHints` to pass the origin's 103 Early Hints on to
                   HTTP/2 and HTTP/3 clients, `clientAddressHeaders = false` to pass the
                   client address fields as the client sent them, `headers` for request headers

@@ -546,8 +546,8 @@ impl<'de> Deserialize<'de> for ProxySpec {
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 f.write_str(
                     "an upstream URL or { to, balance?, retries?, failStatuses?, health?, \
-                     tlsSkipVerify?, earlyHints?, clientAddressHeaders?, headers?, timeouts?, \
-                     cache? }",
+                     tlsSkipVerify?, http2?, earlyHints?, clientAddressHeaders?, headers?, \
+                     timeouts?, cache? }",
                 )
             }
             fn visit_str<E: de::Error>(self, s: &str) -> Result<ProxySpec, E> {
@@ -579,6 +579,8 @@ pub(crate) struct ProxyFull {
     pub health: Option<HealthSpec>,
     #[serde(default)]
     pub tls_skip_verify: bool,
+    #[serde(default)]
+    pub http2: bool,
     #[serde(default)]
     pub early_hints: bool,
     #[serde(default = "yes")]

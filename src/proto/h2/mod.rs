@@ -7,6 +7,10 @@ mod origin;
 mod task;
 mod wake;
 
+#[cfg(test)]
+pub(crate) use client::lines;
+pub(crate) use client::{Answer, Broken, Expect, put_line};
+pub(crate) use origin::{Connection, OriginStream};
 pub(crate) use task::trim as trim_tasks;
 
 #[cfg(test)]
@@ -21,6 +25,7 @@ use crate::msg::{Fields, Known, Method, ResponseHead, Status};
 use crate::net::Transport;
 use crate::net::buf::SMALL;
 use crate::pipeline::{self, Response};
+use crate::proxy::http2::alongside;
 use crate::proxy::timer::Deadline;
 use crate::runtime::{Core, CoreSnapshot};
 use bytes::{Buf, Bytes, BytesMut};
@@ -525,7 +530,10 @@ async fn stream<'a>(
     crate::runtime::testing::observe(core, &ex.conn);
 
     let Response {
-        head, body, local, ..
+        head,
+        mut body,
+        local,
+        ..
     } = resp;
     let status = head.status;
     let head_only = ex.req.method == Method::Head || !status.has_body();
@@ -545,6 +553,14 @@ async fn stream<'a>(
 
     if empty {
         discard(core, body);
+    } else if let Some(upload) = body.take_upload() {
+        let rest = RequestBody::H2(H2Body {
+            conn,
+            slot,
+            len: None,
+        });
+        let respond = send_body(conn, core, slot, body, &mut request.sent);
+        Box::pin(alongside(upload, rest, respond)).await;
     } else {
         send_body(conn, core, slot, body, &mut request.sent).await;
     }
@@ -571,7 +587,13 @@ async fn send_body(conn: &Conn, core: &Core, slot: u32, mut body: Body, sent: &m
     loop {
         let (chunk, last) = match body.next_chunk(core).await {
             Ok(Some(chunk)) => (chunk, body.len() == Some(0)),
-            Ok(None) => (Bytes::new(), true),
+            Ok(None) => {
+                if let Some(trailers) = body.take_trailers() {
+                    conn.engine.borrow_mut().send_trailers(slot, &trailers);
+                    return;
+                }
+                (Bytes::new(), true)
+            }
             Err(e) => {
                 debug!("core {}: h2 response body: {e}", core.index);
                 conn.engine.borrow_mut().reset(slot, Reason::Internal);

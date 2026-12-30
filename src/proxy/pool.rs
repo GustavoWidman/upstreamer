@@ -1,4 +1,5 @@
 use super::conn::UpstreamConn;
+use super::http2::Links;
 use crate::plan::{OriginId, OriginKey, PoolId};
 use crate::upstream::balance::PoolLocal;
 use crate::upstream::{Epoch, Origin, Upstreams};
@@ -17,7 +18,7 @@ const NO_PORT_RETRY: Duration = Duration::from_millis(250);
 pub(crate) struct Pools {
     origins: RefCell<Origins>,
     pools: RefCell<Vec<PoolLocal>>,
-    tls: [OnceCell<Arc<rustls::ClientConfig>>; 2],
+    tls: [[OnceCell<Arc<rustls::ClientConfig>>; 2]; 2],
     now: Cell<Instant>,
 }
 
@@ -34,6 +35,7 @@ struct Slot {
     idle: Vec<Idle>,
     resolved: Option<Resolved>,
     local: Rc<OriginLocal>,
+    links: Option<Rc<Links>>,
 }
 
 impl Slot {
@@ -117,6 +119,13 @@ impl Pools {
             origins.slots.resize_with(index + 1, Slot::default);
         }
         Some(RefMut::map(origins, |o| &mut o.slots[index]))
+    }
+
+    pub fn links(&self, id: OriginId, epoch: Epoch) -> Rc<Links> {
+        match self.slot(id, epoch) {
+            Some(mut slot) => slot.links.get_or_insert_default().clone(),
+            None => Rc::default(),
+        }
     }
 
     pub fn checkout(
@@ -246,6 +255,9 @@ impl Pools {
         }
         for (slot, origin) in origins.slots.iter_mut().zip(upstreams.origins()) {
             let down = origin.health.probe_down();
+            if let Some(links) = &slot.links {
+                links.sweep(now, origin.spec.idle, down);
+            }
             swept.extend(slot.idle.extract_if(.., |conn| {
                 down || now.duration_since(conn.idle_since) >= origin.spec.idle
                     || conn.io.hung_up_or_readable()
@@ -259,6 +271,7 @@ impl Pools {
         for slot in &mut self.origins.borrow_mut().slots {
             shed |= !slot.idle.is_empty();
             slot.idle.clear();
+            shed |= slot.links.as_ref().is_some_and(|links| links.shed());
         }
         shed
     }
@@ -286,6 +299,7 @@ impl Pools {
             };
             let kept = &mut origins.slots[now];
             kept.local = slot.local;
+            kept.links = slot.links;
             kept.idle.extend(slot.idle.into_iter().map(|mut conn| {
                 conn.origin = OriginId(now as u16);
                 conn.epoch = new.epoch;
@@ -309,11 +323,12 @@ impl Pools {
         }
     }
 
-    pub fn client_tls(&self, verify: bool) -> Arc<rustls::ClientConfig> {
-        self.tls[usize::from(verify)]
+    pub fn client_tls(&self, verify: bool, http2: bool) -> Arc<rustls::ClientConfig> {
+        self.tls[usize::from(http2)][usize::from(verify)]
             .get_or_init(|| {
                 let mut config = (*crate::tls::client_config(verify)).clone();
-                config.alpn_protocols = vec![b"http/1.1".to_vec()];
+                let protocol: &[u8] = if http2 { b"h2" } else { b"http/1.1" };
+                config.alpn_protocols = vec![protocol.to_vec()];
                 Arc::new(config)
             })
             .clone()

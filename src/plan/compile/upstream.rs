@@ -5,6 +5,7 @@ use crate::plan::{
     BalancePlan, MembersPlan, OriginAddr, OriginId, OriginSpec, PassivePlan, PoolId, PoolPlan,
     ProbePlan, SourceSpec, StatusSet, Target, UpstreamTls,
 };
+use crate::proto::h2::put_line;
 use std::time::Duration;
 
 #[derive(Default)]
@@ -33,16 +34,43 @@ struct Probe {
     unhealthy_after: u8,
 }
 
+struct Settings<'a> {
+    skip_verify: Option<&'a Where>,
+    http2: bool,
+    idle: Option<Duration>,
+    idle_at: &'a Where,
+    probe: Option<&'a Probe>,
+}
+
 impl Probe {
-    fn plan(&self, default_host: &str) -> ProbePlan {
+    fn plan(&self, default_host: &str, http2: bool) -> ProbePlan {
+        const AGENT: &str = "upstreamer-health-check";
         let host = self.host.as_deref().unwrap_or(default_host);
-        let request = format!(
-            "GET {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: upstreamer-health-check\r\n\
-             Accept: */*\r\nConnection: close\r\n\r\n",
-            self.path
-        );
+        let request = match http2 {
+            false => format!(
+                "GET {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {AGENT}\r\n\
+                 Accept: */*\r\nConnection: close\r\n\r\n",
+                self.path
+            )
+            .into_bytes(),
+            true => {
+                let mut lines = Vec::new();
+                for (name, value) in [
+                    (":method", "GET"),
+                    (":path", &*self.path),
+                    (":authority", host),
+                    ("user-agent", AGENT),
+                    ("accept", "*/*"),
+                ] {
+                    put_line(&mut lines, name.as_bytes(), |out| {
+                        out.extend_from_slice(value.as_bytes());
+                    });
+                }
+                lines
+            }
+        };
         ProbePlan {
-            request: request.into_bytes().into(),
+            request: request.into(),
             interval: self.interval,
             timeout: self.timeout,
             expect: self.expect,
@@ -63,13 +91,25 @@ impl Compiler<'_> {
         let idle_at = at.at("timeouts").at("idle");
         let full = match spec {
             ProxySpec::To(url) => {
-                return self
-                    .origin(url, at, None, Some(idle), &idle_at, None)
-                    .map(Target::Origin);
+                let settings = Settings {
+                    skip_verify: None,
+                    http2: false,
+                    idle: Some(idle),
+                    idle_at: &idle_at,
+                    probe: None,
+                };
+                return self.origin(url, at, &settings).map(Target::Origin);
             }
             ProxySpec::Full(full) => full,
         };
         let skip_verify = full.tls_skip_verify.then(|| at.at("tlsSkipVerify"));
+        let mut settings = Settings {
+            skip_verify: skip_verify.as_ref(),
+            http2: full.http2,
+            idle: Some(idle),
+            idle_at: &idle_at,
+            probe: None,
+        };
         let checked =
             full.retries.is_some() || !full.fail_statuses.is_empty() || full.health.is_some();
         let single = match &full.to {
@@ -90,41 +130,19 @@ impl Compiler<'_> {
                     "`balance` has no effect on a single origin",
                 );
             }
-            return self
-                .origin(
-                    url,
-                    &url_at,
-                    skip_verify.as_ref(),
-                    Some(idle),
-                    &idle_at,
-                    None,
-                )
-                .map(Target::Origin);
+            return self.origin(url, &url_at, &settings).map(Target::Origin);
         }
 
         let balance = self.balance(full, at, scope);
         let fail_statuses = self.fail_statuses(full, at);
         let (passive, probe) = self.health(full.health.as_ref(), &at.at("health"));
+        settings.probe = probe.as_ref();
         let members = match &full.to {
             Members::One(url) => {
-                let id = self.origin(
-                    url,
-                    &at.at("to"),
-                    skip_verify.as_ref(),
-                    Some(idle),
-                    &idle_at,
-                    probe.as_ref(),
-                );
+                let id = self.origin(url, &at.at("to"), &settings);
                 MembersPlan::Static(Box::new([(id?, 1)]))
             }
-            Members::List(list) => self.list(
-                list,
-                &at.at("to"),
-                skip_verify.as_ref(),
-                idle,
-                &idle_at,
-                probe.as_ref(),
-            )?,
+            Members::List(list) => self.list(list, &at.at("to"), &settings)?,
             Members::Kubernetes(source) => {
                 MembersPlan::Discovered(self.source(source, full, idle, probe.as_ref(), at)?)
             }
@@ -303,10 +321,7 @@ impl Compiler<'_> {
         &mut self,
         list: &[Member],
         at: &Where,
-        skip_verify: Option<&Where>,
-        idle: Duration,
-        idle_at: &Where,
-        probe: Option<&Probe>,
+        settings: &Settings<'_>,
     ) -> Option<MembersPlan> {
         if list.is_empty() {
             self.error(at, "list at least one origin");
@@ -326,8 +341,7 @@ impl Compiler<'_> {
                 );
                 ok = false;
             }
-            let Some(id) = self.origin(url, &url_at, skip_verify, Some(idle), idle_at, probe)
-            else {
+            let Some(id) = self.origin(url, &url_at, settings) else {
                 ok = false;
                 continue;
             };
@@ -454,7 +468,7 @@ impl Compiler<'_> {
                     .or_else(|| spec.server_name.clone())
                     .or(probe_host);
                 match host {
-                    Some(host) => Some(probe.plan(&host)),
+                    Some(host) => Some(probe.plan(&host, full.http2)),
                     None => {
                         self.error(
                             &at.at("health").at("active").at("host"),
@@ -480,6 +494,7 @@ impl Compiler<'_> {
             https,
             server_name: spec.server_name.as_deref().map(Into::into),
             verify: !full.tls_skip_verify,
+            http2: full.http2,
             idle,
             probe,
         });
@@ -500,18 +515,24 @@ impl Compiler<'_> {
         at: &Where,
         skip_verify: Option<&Where>,
     ) -> Option<OriginId> {
-        self.origin(url, at, skip_verify, None, at, None)
+        let settings = Settings {
+            skip_verify,
+            http2: false,
+            idle: None,
+            idle_at: at,
+            probe: None,
+        };
+        self.origin(url, at, &settings)
     }
 
-    fn origin(
-        &mut self,
-        url: &str,
-        url_at: &Where,
-        skip_verify: Option<&Where>,
-        idle: Option<Duration>,
-        idle_at: &Where,
-        probe: Option<&Probe>,
-    ) -> Option<OriginId> {
+    fn origin(&mut self, url: &str, url_at: &Where, settings: &Settings<'_>) -> Option<OriginId> {
+        let &Settings {
+            skip_verify,
+            http2,
+            idle,
+            idle_at,
+            probe,
+        } = settings;
         let origin = match parse_origin(url) {
             Ok(o) => o,
             Err(message) => {
@@ -535,10 +556,11 @@ impl Compiler<'_> {
             port: origin.port,
             addr: origin.addr,
             tls,
+            http2,
             idle: idle.unwrap_or(DEFAULT_IDLE),
             probe: None,
         };
-        spec.probe = probe.map(|p| p.plan(&spec.authority()));
+        spec.probe = probe.map(|p| p.plan(&spec.authority(), http2));
         let key = spec.key();
         let Upstreams { origins, asked, .. } = &mut self.upstreams;
         let Some(i) = origins.iter().position(|o| o.key() == key) else {

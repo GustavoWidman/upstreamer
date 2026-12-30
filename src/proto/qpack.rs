@@ -11,13 +11,15 @@ pub(crate) struct Section<'a> {
 
 pub(crate) fn section(
     out: &mut Vec<u8>,
-    status: Status,
+    status: Option<Status>,
     fields: impl FnOnce(&mut Section<'_>),
 ) -> u64 {
     // Required Insert Count 0 and Base 0 (section 4.5.1): no dynamic table entry is used.
     out.extend_from_slice(&[0, 0]);
     let mut section = Section { out, size: 0 };
-    section.status(status.code());
+    if let Some(status) = status {
+        section.status(status.code());
+    }
     fields(&mut section);
     section.size
 }
@@ -453,7 +455,7 @@ mod tests {
     fn section(status: u16, fields: &[(&str, &str)]) -> (Vec<u8>, u64) {
         let status = Status::new(status).unwrap();
         let mut out = Vec::new();
-        let size = super::section(&mut out, status, |section| {
+        let size = super::section(&mut out, Some(status), |section| {
             for (name, value) in fields {
                 section.field(name.as_bytes(), value.as_bytes());
             }
@@ -707,7 +709,7 @@ mod tests {
             .map(|b| vec![b, b'a', b, b]);
         for value in values {
             let mut section = Vec::new();
-            super::section(&mut section, Status::OK, |section| {
+            super::section(&mut section, Some(Status::OK), |section| {
                 section.field(b"x-any", &value);
                 section.field(b"etag", &value);
             });

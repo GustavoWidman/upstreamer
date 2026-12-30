@@ -65,12 +65,20 @@ impl ClientStream {
         Ok(stream)
     }
 
+    pub fn socket(&self) -> &Socket {
+        self.io.socket()
+    }
+
     /// What arrived with the last response can wait in rustls while the socket has nothing left:
     /// decrypted, or as the start of a record. rustls tells only of the first.
     pub fn hung_up_or_readable(&self) -> bool {
         !self.tls.wants_read()
             || !self.received.ends_whole()
             || self.io.socket().hung_up_or_readable()
+    }
+
+    pub fn chose_h2(&self) -> bool {
+        self.tls.alpn_protocol() == Some(b"h2")
     }
 
     fn poll_handshake(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -199,9 +207,16 @@ impl AsyncWrite for ClientStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        self.poll_write_vectored(cx, &[io::IoSlice::new(buf)])
+    }
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         ready!(this.poll_send(cx))?;
-        let n = this.tls.writer().write(buf)?;
+        let n = this.tls.writer().write_vectored(bufs)?;
         if let Poll::Ready(Err(e)) = this.poll_send(cx) {
             return Poll::Ready(Err(e));
         }

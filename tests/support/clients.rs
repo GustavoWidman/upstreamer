@@ -316,6 +316,14 @@ impl H3 {
         })
     }
 
+    pub async fn open(
+        &mut self,
+        request: http::Request<()>,
+    ) -> Result<h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>, String> {
+        let stream = self.send.send_request(request).await;
+        stream.map_err(|e| e.to_string())
+    }
+
     pub async fn post(&mut self, path: &str, body: &[u8], declared: bool) -> Result<Reply, String> {
         let request = post(self.uri(path), declared.then_some(body.len()));
         let mut stream = self

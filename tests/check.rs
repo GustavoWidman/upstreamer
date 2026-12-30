@@ -776,6 +776,7 @@ fn every_example_passes() {
         "acme",
         "cloudflare",
         "load-balanced",
+        "grpc",
         "cached",
         "rate-limited-api",
     ] {
