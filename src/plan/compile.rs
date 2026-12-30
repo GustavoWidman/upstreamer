@@ -13,8 +13,9 @@ use super::template::{self, Captures, Part, Placeholder, Scope};
 use super::{
     Action, AuthPlan, Block, BlockKind, CLIENT_FIELDS, CertSource, Check, Cond, Diagnostic,
     ErrorRoutePlan, FileProbe, FilesPlan, Forwarding, HeaderOp, LimitSpec, ListenerKey,
-    ListenerKind, ListenerSpec, LogId, Observe, OriginAddr, Plan, ProxyPlan, RegexId, RouteLabel,
-    RouteSlot, ServerParams, Severity, SiteId, SitePlan, Step, Template, Terminal, VarId,
+    ListenerKind, ListenerSpec, LogId, Observe, OriginAddr, Plan, ProxyPlan, RegexId, Root,
+    RouteLabel, RouteSlot, ServerParams, Severity, SiteId, SitePlan, Step, Template, Terminal,
+    VarId,
 };
 use crate::config::{self, Config, Document, Format, OneOrMany};
 use crate::encode::{Encoding, EncodingSet};
@@ -706,15 +707,15 @@ impl<'s> Compiler<'s> {
         })
     }
 
-    fn root(&mut self, src: &str, at: &Where, scope: &mut Scope<'_>) -> Option<Template> {
-        let t = self.template(src, at, scope)?;
-        if t.as_const().is_some_and(|c| !c.starts_with(b"/")) {
+    fn root(&mut self, src: &str, at: &Where, scope: &mut Scope<'_>) -> Option<Root> {
+        let root = Root::new(self.template(src, at, scope)?);
+        if root.as_const().is_some_and(|c| !c.starts_with(b"/")) {
             self.warn(
                 at,
                 "a root is an absolute directory; this one never finds a file",
             );
         }
-        Some(t)
+        Some(root)
     }
 
     fn header_ops(

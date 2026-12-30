@@ -219,6 +219,10 @@ impl Catalog {
     }
 
     fn set_key(&mut self, root: &[u8], rel: &[&[u8]]) -> bool {
+        // Joined to an empty root, a request's path would be one of the whole filesystem.
+        if root.is_empty() {
+            return false;
+        }
         self.key.clear();
         self.key.extend_from_slice(root);
         while self.key.len() > 1 && self.key.ends_with(b"/") {
