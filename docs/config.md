@@ -274,7 +274,7 @@ it. JSON also accepts `null` for removal.
 
 | key | default | meaning |
 |---|---|---|
-| `root` | required | the directory served. The request path is cleaned (decoded, no `.` or `..`) before it is joined to it, so a request cannot leave the root |
+| `root` | required | the directory served. The request path is cleaned (decoded, no `.` or `..`) before it is joined to it, so a request cannot leave the root. A value of the request in the template (`/srv/sites/{query.user}`) can name a directory below the one written, never one above it: a value that makes a `..`, or a root that comes out empty, finds no file |
 | `precompressed` | none | sidecars tried in this order when the client accepts the encoding: `br` serves `<file>.br`, `zstd` `<file>.zst`, `gzip` `<file>.gz` |
 | `etagSidecar` | none | an extension such as `.etag`: the content of `<file>.etag` is the file's ETag |
 | `index` | `["index.html"]` | names tried for a directory |

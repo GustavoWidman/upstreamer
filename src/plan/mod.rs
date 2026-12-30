@@ -12,6 +12,7 @@ pub(crate) use template::Template;
 
 use crate::auth::password::Hash;
 use crate::encode::{Encoding, EncodingSet};
+use crate::exchange::{ASpan, Exchange};
 use crate::msg::{HeaderName, Status};
 use smallvec::SmallVec;
 use std::net::SocketAddr;
@@ -290,9 +291,42 @@ pub(crate) struct HeaderOp {
     pub source: Option<Box<[u8]>>,
 }
 
+/// The directory a step looks for files in. The config names it, and a value of the request can
+/// name a directory below it (`/srv/sites/{query.user}`), never one above.
+#[derive(Debug)]
+pub(crate) struct Root {
+    template: Template,
+    parents: usize,
+}
+
+impl Root {
+    pub fn new(template: Template) -> Root {
+        let written = template.with_each_placeholder_as(b"x");
+        Root {
+            parents: parents(&written),
+            template,
+        }
+    }
+
+    pub fn as_const(&self) -> Option<&[u8]> {
+        self.template.as_const()
+    }
+
+    /// `None` when a value made a `..` that the config does not have.
+    pub fn expand(&self, ex: &mut Exchange) -> Option<ASpan> {
+        let root = self.template.expand(ex);
+        let climbs = self.as_const().is_none() && parents(ex.arena.get(root)) > self.parents;
+        (!climbs).then_some(root)
+    }
+}
+
+fn parents(path: &[u8]) -> usize {
+    path.split(|&b| b == b'/').filter(|s| s == b"..").count()
+}
+
 #[derive(Debug)]
 pub(crate) struct FileProbe {
-    pub root: Template,
+    pub root: Root,
     pub paths: Box<[Template]>,
 }
 
@@ -581,7 +615,7 @@ pub(crate) struct UpstreamTls {
 
 #[derive(Debug)]
 pub(crate) struct FilesPlan {
-    pub root: Template,
+    pub root: Root,
     pub precompressed: SmallVec<Encoding, 3>,
     pub etag_sidecar: Option<Box<[u8]>>,
     pub index: Box<[Box<[u8]>]>,

@@ -1086,6 +1086,73 @@ fn a_request_path_cannot_leave_the_root() {
     }
 }
 
+/// A value of the request picks a directory below the one the config names, never one above it.
+#[test]
+fn a_value_in_a_root_cannot_leave_the_directory_the_config_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("sites/alice/page.txt", "alice");
+    write("sites/alice/notes/page.txt", "notes");
+    write("page.txt", "outside");
+    write("other/page.txt", "other");
+    let at = |rest: &str| format!("{}/{rest}", dir.path().display());
+    let proxy = Proxy::start(site(json!([
+        {
+            "when": { "header": { "x-probe": "*" } },
+            "routes": [
+                {
+                    "when": { "file": { "root": at("sites/{query.user}"), "paths": ["{path}"] } },
+                    "respond": { "body": "found" },
+                },
+                { "respond": { "body": "not found" } },
+            ],
+        },
+        { "when": { "header": { "x-dir": "*" } }, "files": { "root": "{query.user}" } },
+        { "when": { "header": { "x-dots": "*" } }, "files": { "root": at("sites/.{query.user}") } },
+        { "when": { "header": { "x-own": "*" } }, "files": { "root": at("other/../sites/{query.user}") } },
+        { "files": { "root": at("sites/{query.user}") } },
+    ])));
+    let mut client = proxy.client();
+    for (user, fields, found) in [
+        ("alice", "", "alice"),
+        ("alice/notes", "", "notes"),
+        ("alice", "X-Own: 1\r\n", "alice"),
+    ] {
+        let answer = get(&mut client, &format!("/page.txt?user={user}"), fields);
+        assert_eq!(
+            (answer.status, &*answer.text()),
+            (200, found),
+            "{user} {fields}"
+        );
+    }
+    for (user, fields) in [
+        ("..", ""),
+        ("%2e%2e", ""),
+        ("..%2f", ""),
+        ("alice/../..", ""),
+        ("..", "X-Own: 1\r\n"),
+        (".", "X-Dots: 1\r\n"),
+    ] {
+        let answer = get(&mut client, &format!("/page.txt?user={user}"), fields);
+        assert_eq!(answer.status, 404, "{user} {fields}: {}", answer.text());
+    }
+    for (user, seen) in [("alice", "found"), ("..", "not found")] {
+        let answer = get(
+            &mut client,
+            &format!("/page.txt?user={user}"),
+            "X-Probe: 1\r\n",
+        );
+        assert_eq!(answer.text(), seen, "{user}");
+    }
+    let whole = format!("{}?user=", at("page.txt"));
+    let answer = get(&mut client, &whole, "X-Dir: 1\r\n");
+    assert_eq!(answer.status, 404, "an empty root: {}", answer.text());
+}
+
 #[test]
 fn the_file_servers_own_sidecars_are_never_served() {
     let tree = Tree::new();

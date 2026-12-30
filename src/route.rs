@@ -347,7 +347,7 @@ fn joined<R>(ex: &mut Exchange, name: &HeaderName, f: impl FnOnce(&[u8]) -> R) -
 }
 
 fn probe_first(probe: &FileProbe, ex: &mut Exchange, fx: &mut Effects<'_>) -> Option<ASpan> {
-    let root = probe.root.expand(ex);
+    let root = probe.root.expand(ex)?;
     for path in probe.paths.iter() {
         let rel = path.expand(ex);
         if fx.catalog.probe(ex.arena.get(root), ex.arena.get(rel)) {
@@ -455,9 +455,9 @@ fn answer<'p>(terminal: &'p Terminal, ex: &mut Exchange) -> Outcome<'p> {
     match terminal {
         Terminal::Proxy(plan) => Outcome::Proxy(plan),
         Terminal::Cached(plan) => Outcome::Cached(plan),
-        Terminal::Files(plan) => Outcome::Files {
-            plan,
-            root: plan.root.expand(ex),
+        Terminal::Files(plan) => match plan.root.expand(ex) {
+            Some(root) => Outcome::Files { plan, root },
+            None => Outcome::Error(Status::NOT_FOUND),
         },
         Terminal::Respond { status, body } => Outcome::Respond {
             status: status.or(ex.error.map(|e| e.status)).unwrap_or(Status::OK),

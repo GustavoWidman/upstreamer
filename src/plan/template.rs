@@ -142,6 +142,14 @@ impl Template {
         }
     }
 
+    pub fn with_each_placeholder_as(&self, value: &[u8]) -> Vec<u8> {
+        let part = |part: &Part| match part {
+            Part::Lit(lit) => lit.to_vec(),
+            Part::Ph(_) => value.to_vec(),
+        };
+        self.parts.iter().flat_map(part).collect()
+    }
+
     pub fn placeholders(&self) -> impl Iterator<Item = &Placeholder> {
         self.parts.iter().filter_map(|part| match part {
             Part::Lit(_) => None,
