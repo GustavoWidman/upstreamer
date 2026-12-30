@@ -31,21 +31,21 @@ The targets call into the crate through its `internals` feature (`upstreamer::co
 | `cache_handover` | what the process before sends of its cache in memory, after the line that names the format | every length is within its bound before memory is taken for it, and the store holds no more than its size |
 
 `h1_conn` and `h2_conn` serve one connection per input with the real drivers on one end of a
-Unix socket pair, behind routes that answer from memory, from files, with compression, by
+Unix socket pair. The routes behind it answer from memory, from files, with compression, by
 redirect and error route, and through an origin running in the same process. Tokio's clock
-is paused, so every timeout passes at once, and a connection still open after an hour of
-that clock fails the input.
+is paused, so every timeout passes at once. A connection still open after an hour of that
+clock fails the input.
 
-`h3_conn` has no QUIC under it: the HTTP/3 layer reads the input's streams from memory, with
-the limits the HTTP/3 driver gives it, and each request is treated as the driver treats it
-up to the routes: its head within the header timeout, the verdict on it, its body, a response.
+`h3_conn` has no QUIC under it. The HTTP/3 layer reads the input's streams from memory, with
+the limits the HTTP/3 driver gives it. Each request is treated as the driver treats it up to
+the routes: its head within the header timeout, the verdict on it, its body, a response.
 
 `http.dict`, `h2.dict`, `tls.dict`, `tunnel.dict` and `cache.dict` are libFuzzer dictionaries
 for the HTTP/1.1, HTTP/2, TLS record, tunnel and cache targets.
 
 ## Running
 
-The targets need a nightly compiler; the flake's `fuzz` shell has one and cargo-fuzz:
+The targets need a nightly compiler. The flake's `fuzz` shell has one, and cargo-fuzz:
 
 ```sh
 nix develop .#fuzz
@@ -54,8 +54,8 @@ cargo fuzz list
 cargo fuzz run h1_conn corpus/h1_conn seeds/h1_conn -- -dict=http.dict -max_total_time=600
 ```
 
-The first directory is the working corpus, where libFuzzer adds what it finds (`corpus/` is
-not committed); `seeds/<target>` is the committed starting corpus, read but never written.
+libFuzzer adds what it finds to the first directory, the working corpus, which is not
+committed. `seeds/<target>` is the committed starting corpus, read but never written.
 Useful libFuzzer options: `-max_total_time=<s>`, `-jobs=<n> -workers=<n>`, `-timeout=20`,
 `-rss_limit_mb=4096`, `-max_len=65536`.
 
@@ -69,8 +69,8 @@ cargo fuzz tmin h1_conn artifacts/h1_conn/crash-<sha1>      # minimize it
 cargo fuzz fmt h1_conn artifacts/h1_conn/minimized-from-<sha1>  # print it
 ```
 
-Fix it with a unit test in the crate that reproduces the input as a plain test, and add the
-input to `seeds/<target>` so every later run starts from it.
+Fix it with a unit test in the crate that reproduces the crash, and add the input to
+`seeds/<target>` so every later run starts from it.
 
 ## Corpora
 
@@ -80,13 +80,15 @@ cargo fuzz cmin h1_conn corpus/h1_conn       # minimize the working corpus in pl
 mkdir new && cargo fuzz run h1_conn new seeds/h1_conn corpus/h1_conn -- -merge=1
 ```
 
-Keep `seeds/` minimized: the whole of it stays well under a few megabytes.
+Keep `seeds/` minimized, well under a few megabytes in all.
 
 ## CI
 
-A pull request that changes the crate runs the targets that reach what it changes for a minute that
-they share, from `seeds/`, as many at once as the runner has cores (`.github/scripts/fuzz`). The
-table `FUZZ` in `.github/scripts/plan.py` names the targets for the parts of the crate that few of
-them reach; for any other part they all run. Once a day `.github/workflows/fuzz.yml` runs each target
-for 15 minutes from the corpora that earlier runs left as artifacts, minimizes them and keeps
-them. A crash fails the run and its input is uploaded as an artifact.
+A pull request that changes the crate runs the targets that reach what it changes, from
+`seeds/`, as many at once as the runner has cores (`.github/scripts/fuzz`). They share one
+minute. The table `FUZZ` in `.github/scripts/plan.py` names the targets for the parts of the
+crate that few of them reach; for any other part they all run.
+
+Once a day `.github/workflows/fuzz.yml` runs each target for 15 minutes from the corpora that
+earlier runs left as artifacts, minimizes them and keeps them. A crash fails the run, and its
+input is uploaded as an artifact.

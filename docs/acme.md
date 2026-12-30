@@ -53,18 +53,19 @@ Asking for a certificate agrees to the CA's terms of service.
 The CA connects to each name on the standard ports, so the names must resolve to this host
 and the ports must reach upstreamer.
 
-- `http-01`: the CA fetches `http://<name>/.well-known/acme-challenge/<token>` on port 80.
-  The proxy answers it on the `listen.http` addresses before routing: in the site's
-  HTTP->HTTPS redirect, or, for a site with its own `listen` or `redirectHttp = false`, on a
-  listener that answers the tokens of the site's names and 404 to anything else. This works
-  behind anything that forwards port 80.
+- `http-01`: the CA fetches `http://<name>/.well-known/acme-challenge/<token>` on port 80. The
+  proxy answers it on the `listen.http` addresses before routing, in the site's redirect from
+  HTTP to HTTPS. For a site with its own `listen` or `redirectHttp = false`, a listener there
+  answers the tokens of the site's names, and 404 to anything else. This works behind anything
+  that forwards port 80.
 - `tls-alpn-01`: the CA opens a TLS connection to port 443 asking only for the `acme-tls/1`
-  protocol (RFC 8737). Use it when port 80 is closed. It needs the TLS connection to end at
+  protocol (RFC 8737). Use it when port 80 is closed. The TLS connection must end at
   upstreamer, so it does not work behind a proxy that terminates TLS, such as Cloudflare with
   its proxy on.
 
-Neither can prove a wildcard name (`*.example.com`) or an IP address: `check` rejects both. A
-wildcard needs DNS-01, which in-process ACME does not do; use NixOS ACME or certificate files.
+Neither can prove a wildcard name (`*.example.com`) or an IP address, and `check` rejects
+both. A wildcard needs DNS-01, which in-process ACME does not do. Use NixOS ACME or
+certificate files.
 
 ## What happens at run time
 
@@ -73,15 +74,15 @@ wildcard needs DNS-01, which in-process ACME does not do; use NixOS ACME or cert
 - Each site's certificate covers all of its `hosts`. Sites with the same hosts and settings
   share one certificate.
 - A certificate is renewed when two thirds of its lifetime are over (about 60 days into a
-  90-day certificate), less a random part of a thirtieth of it so that certificates issued
+  90-day certificate), less a random part of a thirtieth of it, so that certificates issued
   together do not renew together. A certificate whose names no longer match the site's hosts
   is replaced at once.
-- A new certificate is served from the next TLS handshake. Connections that are open keep
-  theirs. Nothing restarts or reloads.
+- A new certificate is served from the next TLS handshake, without a restart or a reload. Open
+  connections keep theirs.
 - A failed order is logged with the CA's reason and retried after a minute, then two, four,
-  and so on up to six hours, or later when the CA asks for that (up to a day). The last
-  issued certificate stays in use meanwhile.
-- After a restart, the stored certificate is served from the first handshake; nothing is
+  and so on up to six hours, or later when the CA asks for that (up to a day). The last issued
+  certificate stays in use meanwhile.
+- After a restart, the stored certificate is served from the first handshake. Nothing is
   ordered again unless it is due.
 
 ## The state directory
@@ -93,10 +94,10 @@ wildcard needs DNS-01, which in-process ACME does not do; use NixOS ACME or cert
 ```
 
 `<CA>` is the directory URL's host and path (`acme-v02.api.letsencrypt.org_directory`), so
-switching between staging and production never overwrites the other's files. Keys are
-P-256. Every file is written with mode 0600 in directories with mode 0700, and replaced with
-a rename, so a reader never sees half a file. Back up the directory to keep the account; a
-lost account key only means a new account on the next order.
+staging and production never overwrite each other's files. Keys are P-256. Every file is
+written with mode 0600 in directories with mode 0700, and replaced with a rename, so a
+reader never sees half a file. Back up the directory to keep the account. A lost account
+key only means a new account on the next order.
 
 The NixOS module creates the directory for the service when a virtual host sets `tls.acme`.
 Its option `services.upstreamer.acme.stateDirectory` moves it to another place under `/var/lib`.
