@@ -165,7 +165,6 @@ struct Site {
     guarded: u32,
     exposed: Option<SocketAddr>,
     unguarded_limits: Vec<Where>,
-    cached: bool,
     told: bool,
     passwords: bool,
     written: Vec<HeaderName>,
@@ -297,9 +296,6 @@ impl<'s> Compiler<'s> {
             in_error_route: false,
         };
         let mut routes = self.block(&site.routes, BlockKind::Seq, ctx, &at.at("routes"));
-        if self.site.cached {
-            cache::invalidating(&mut routes);
-        }
         let guarded = self.place(&mut routes, &at.at("routes"));
         let mut errors = self.error_routes(&site.errors, &at.at("errors"));
         errors.append(&mut self.site.fragment_errors);

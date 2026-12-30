@@ -129,6 +129,10 @@ async fn answer(
                 *resp = bare(ex, status);
                 return Ok(());
             }
+            if cache::may_change(snap, ex) {
+                let changed = cache::change(core, snap, plan, ex, body, interim, *log, resp);
+                return Box::pin(changed).await.map_err(|e| failure(core, ex, e));
+            }
             if let Some(log) = log {
                 log.upstream_started(ex);
             }

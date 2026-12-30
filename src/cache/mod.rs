@@ -7,7 +7,7 @@ mod record;
 mod slices;
 pub(crate) mod store;
 
-pub(crate) use answer::{fetch, lookup};
+pub(crate) use answer::{change, fetch, lookup, may_change};
 pub(crate) use compressed::Original;
 pub(crate) use copy::Filling;
 pub(crate) use purge::Purge;

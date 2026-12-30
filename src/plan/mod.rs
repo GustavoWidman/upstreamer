@@ -346,7 +346,7 @@ pub(crate) struct ProxyPlan {
 #[derive(Debug)]
 pub(crate) struct CachedProxy {
     pub proxy: ProxyPlan,
-    pub cache: Option<CachePlan>,
+    pub cache: CachePlan,
 }
 
 #[derive(Debug)]

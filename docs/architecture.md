@@ -298,8 +298,8 @@ connection that stays silent through a request's `timeouts.responseHeader` gets 
 
 ## Response cache
 
-`plan::Terminal::Cached` is a proxy step with `cache`, or a plain proxy step of a site that has a
-step with `cache`. The plain one only removes what an unsafe method changed.
+`plan::Terminal::Cached` is a proxy step with `cache`. While any site has one, a plain proxy step
+sends its unsafe methods through `cache::change`, which removes what they changed.
 `cache::answer::lookup` answers a fresh hit without a wait, a lock or an allocation. Everything
 else is `answer::fetch`, a boxed future, so that no other request's future carries its state.
 
