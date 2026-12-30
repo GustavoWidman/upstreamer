@@ -2,7 +2,7 @@
 
 This page lists what RFC 9113 (HTTP/2), RFC 7541 (HPACK), RFC 8441 (extended CONNECT) and RFC 9218 (priorities) require of upstreamer as an HTTP/2 server, how it holds against the attacks on HTTP/2 servers, and what shows it.
 
-upstreamer serves HTTP/2 with its own implementation, `src/proto/h2/`. `frame.rs` and `hpack.rs` read and write the wire formats, `engine.rs` holds the protocol's state and limits without IO, and `mod.rs` drives a connection on one task of its core, running the work of each stream there. HTTP/2 is served over TLS only, chosen by ALPN (`server_config` in `src/tls/mod.rs` offers `h2` and `http/1.1`). Requests go on to origins over HTTP/1.1.
+upstreamer serves HTTP/2 with its own implementation, `src/proto/h2/`. `frame.rs` and `hpack.rs` read and write the wire formats, `engine.rs` holds the protocol's state and limits without IO, and `mod.rs` drives a connection on one task of its core, running the work of each stream there. HTTP/2 is served over TLS only, chosen by ALPN (`server_config` in `src/tls/mod.rs` offers `h2` and `http/1.1`). Requests go on to origins over HTTP/1.1, or over HTTP/2 for a proxy step with `http2`: [As a client](#as-a-client).
 
 The engine (`engine.rs`) holds a client to these limits:
 
@@ -107,7 +107,7 @@ Tests named without a file are in `tests/conformance_h2.rs`. They drive the bina
 | Requirement | Level | Status | Evidence |
 |---|---|---|---|
 | §8.1 "Trailers MUST NOT include pseudo-header fields"; a HEADERS frame without END_STREAM after the request's is malformed | MUST | covered | h2spec: http2/8.1/1, http2/8.1.2.1/3. `lib::proto::h2::tests::trailers_end_a_request_body` |
-| §8.1 a request's trailer section, and an origin's | none | deviation | a request's trailers are checked as a head is and dropped, and an origin's are not sent: forwarding them would need trailer frames in the HTTP/2 writer. Recorded in proxy.md (RFC 9110 §6.5.1). `lib::proto::h2::tests::trailers_end_a_request_body` |
+| §8.1 a request's trailer section, and an origin's | none | covered | a request's trailers are checked as a head is. They pass both ways between a client and an HTTP/2 origin, and are dropped where the origin speaks HTTP/1.1 (proxy.md, RFC 9110 §6.5.1). `lib::proto::h2::tests::trailers_end_a_request_body`, `e2e_http2::a_request_and_its_response_keep_their_trailers_over_http2` |
 | §8.1 a server that answered before the end of the request may ask it to stop with RST_STREAM(NO_ERROR) | MAY | covered | up to 64 KiB more is read and dropped, then NO_ERROR. `lib::proto::h2::tests::the_rest_of_a_request_is_dropped_after_its_answer_up_to_a_point` |
 | §8.1.1 "Malformed requests ... MUST be treated as a stream error ... of type PROTOCOL_ERROR"; intermediaries "MUST NOT forward a malformed request" | MUST | covered | h2spec's §8.1.2 cases on the proxied route. `lib::proto::h2::tests::malformed_requests_are_reset_and_the_connection_goes_on` |
 | §8.1.1 a content-length that does not equal the sum of the DATA payloads makes the request malformed | MUST | covered | h2spec: http2/8.1.2.6/1, http2/8.1.2.6/2. `lib::proto::h2::tests::data_has_to_add_up_to_the_declared_length` |
@@ -231,3 +231,24 @@ cargo test --test conformance_h2 --test h2spec --test e2e_h2 --lib proto::h2
 ```
 
 `tests/h2spec.rs` skips without h2spec unless `UPSTREAMER_REQUIRE_H2SPEC` is set, as the nix test check sets it.
+
+## As a client
+
+What RFC 9113 requires of upstreamer towards an origin of a proxy step with `http2`. The code is `src/proto/h2/client.rs` and `origin.rs`. Tests are in `tests/e2e_http2.rs`, or in `src/proto/h2/client/tests.rs` where they start with `lib::`.
+
+| Requirement | Level | Status | Evidence |
+|---|---|---|---|
+| §3.3 a client that knows that a server supports HTTP/2 "can establish a TCP connection and send the connection preface (Section 3.4) followed by HTTP/2 frames"; §3.4 the preface "MUST be followed by a SETTINGS frame" | MUST | covered | `lib::proto::h2::client::tests::a_connection_starts_with_the_preface_and_waits_for_settings` |
+| §3.2 over TLS, HTTP/2 is chosen by ALPN with "h2" | MUST | covered | An origin that does not choose it is a 502 with a log line. `an_https_origin_has_to_choose_h2` |
+| §3.4 the server's preface is a SETTINGS frame; anything else is a PROTOCOL_ERROR | MUST | covered | `lib::proto::h2::client::tests::a_connection_starts_with_the_preface_and_waits_for_settings`, `an_origin_that_does_not_speak_http2_is_a_502` |
+| §5.1.1 streams of a client have odd ids, each greater than the last | MUST | covered | `lib::proto::h2::client::tests::streams_have_ascending_odd_ids` |
+| §5.1.2 "Endpoints MUST NOT exceed the limit set by their peer" on concurrent streams | MUST | covered | The request goes to another connection. `requests_share_a_connection_up_to_the_origins_limit` |
+| §5.2, §6.9 flow control for DATA, on the stream and the connection; a window that a SETTINGS frame makes negative | MUST | covered | `lib::proto::h2::client::tests::data_waits_for_both_windows`, `lib::proto::h2::client::tests::a_window_can_become_negative` |
+| §6.8 streams above the last one a GOAWAY names were not processed and can be retried; the others go on | none | covered | `a_goaway_moves_the_streams_above_its_last_one_and_keeps_the_others` |
+| §8.7 "Requests that have not been processed have not failed; clients MAY automatically retry them" (REFUSED_STREAM) | MAY | covered | Once on another connection, whatever the method, if none of the body was read. `a_refused_stream_goes_to_another_connection_whatever_its_method` |
+| §8.4 a client that turned push off treats PUSH_PROMISE as a PROTOCOL_ERROR | MUST | covered | `lib::proto::h2::client::tests::connection_errors` |
+| §8.1.1 "Clients MUST NOT accept a malformed response" | MUST | covered | `a_malformed_response_is_a_502_and_malformed_trailers_a_reset`, `lib::proto::h2::client::tests::malformed_responses_are_stream_errors` |
+| §8.1 "Trailers MUST NOT include pseudo-header fields", in a response | MUST | covered | `a_malformed_response_is_a_502_and_malformed_trailers_a_reset` |
+| §8.2.2 connection-specific fields are not sent; TE only as "trailers" | MUST | covered | `lib::proxy::http2::tests::a_request_head_leaves_out_the_fields_for_one_hop`, `a_websocket_upgrade_reaches_an_http2_origin_as_a_plain_request` |
+| §8.3.1 `:method`, `:scheme` and `:path` in every request; `:authority` from the client's Host | MUST | covered | `a_request_and_its_response_keep_their_trailers_over_http2` |
+| §8.1 a server that ends its response early and sends RST_STREAM with NO_ERROR: "Clients MUST NOT discard responses as a result" | MUST | covered | `lib::proto::h2::client::tests::a_reset_after_the_whole_response_only_stops_the_request` |

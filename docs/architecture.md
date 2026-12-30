@@ -77,11 +77,15 @@ command line.
 | `src/proto/h1/server.rs` | the HTTP/1.1 connection driver |
 | `src/proto/h1/client.rs` | the upstream request head |
 | `src/proto/h2/` | the HTTP/2 connection engine (frames, HPACK, flow control, limits) and its driver |
+| `src/proto/h2/client.rs`, `origin.rs` | the client side of an HTTP/2 connection without IO, and an origin's connection: its task and the streams that requests hold on it |
+| `src/proto/h1/duplex.rs` | a response written to an HTTP/1.1 client while the rest of its request is read |
 | `src/proto/h3/` | the HTTP/3 layer on QUIC streams: frames bounded by their declared length, the connection with its control and QPACK streams, request streams |
 | `src/proto/h3.rs` | the HTTP/3 connection driver |
 | `src/proto/head.rs`, `qpack.rs`, `huffman.rs` | the request head builder of HTTP/2 and HTTP/3, QPACK field sections, the Huffman code HPACK and QPACK share |
 | `src/proxy/mod.rs` | forwarding to a target (one origin or a pool), dialling, the retry rule |
 | `src/proxy/pool.rs` | per-core idle upstream connections, requests in flight and failures per origin, per-pool state, by `Upstreams` epoch |
+| `src/proxy/http2.rs` | forwarding to an HTTP/2 origin: a request's try on a stream, what is left of its body beside the response |
+| `src/proxy/http2/links.rs` | a core's HTTP/2 connections to one origin, and the one dial at a time that adds to them |
 | `src/upstream/mod.rs` | `Upstreams` (the origins and pool members of an epoch) and the control thread's `Registry` |
 | `src/upstream/balance.rs`, `health.rs`, `tables.rs`, `maglev.rs` | picking an origin, health cells and probes, per-policy member tables |
 | `src/key.rs` | request keys for hash balancing and limits |
@@ -195,6 +199,15 @@ Connections and buffers:
   the body. A read that gets all it asked for leaves the socket marked readable, and the pool drops
   such a connection.
 
+HTTP/2 origins:
+
+- `h2::client::Client` decodes the field block of every stream, also of one that is gone. The
+  compression state is the connection's, so a block left out garbles the heads of other requests.
+- A protocol driver takes `Body::take_upload` before it writes a response, and runs it beside the
+  body. A driver that leaves it there waits for an origin that waits for the rest of the request.
+- Nothing about a request's body is retried once `Upload::begun` is set. Its bytes are gone, and a
+  second origin would get a request without its start.
+
 Response cache:
 
 - Bytes in a segment are written once. The index says what is stored, and the answers of
@@ -258,6 +271,30 @@ version both speak, or that there is none, before anything is asked. Version 2 a
 nothing of a server that speaks version 1 alone. The control thread answers one client at a time
 and accepts the next after the reload. A client that connects meanwhile waits in the socket's
 queue.
+
+## HTTP/2 origins
+
+A core's connections to an HTTP/2 origin are its `proxy::http2::Links`, in the origin's slot of
+the core's pools. A `proto::h2::Connection` is one of them: the `Client` engine, which holds the
+protocol's state and does no IO, and a task of the core that owns the transport. A request opens
+an `OriginStream`, whose drop resets the stream unless it is over, and talks to the engine through
+it. What the requests of one turn of the core queue leaves in one write.
+
+A request goes to the oldest connection with room, so the later ones fall idle and are closed.
+When none has room one request dials and the others wait for it. A connection counts as open once
+the origin's SETTINGS arrived, which say how many streams it takes.
+
+The response's head can come before the request's end. `http2::forward` then returns with the
+rest of the request's body as an `Upload` in the response's body, since the client's connection
+belongs to the protocol driver. The driver takes it out and runs both directions in the one task
+of the request (`http2::alongside`; over HTTP/1.1, where they share a socket,
+`proto::h1::duplex`). Neither holds more than a piece and what the windows allow: 256 KiB of a
+response per stream. The connection's own window is given back as bytes arrive, so a client that
+reads slowly holds up its own stream and no other.
+
+The kernel finds connections whose origin is gone without a word (TCP keepalive and
+TCP_USER_TIMEOUT). No PING is sent, since gRPC servers close connections that send many. A
+connection that stays silent through a request's `timeouts.responseHeader` gets no more requests.
 
 ## Response cache
 
