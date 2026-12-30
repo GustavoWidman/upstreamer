@@ -2,7 +2,7 @@
 
 What the TLS RFCs (RFC 8446 for TLS 1.3, RFC 5246 for TLS 1.2, RFC 8996, RFC 6066, RFC 7301, RFC 5746, RFC 7627) and their current guidance (RFC 9325, Mozilla's server-side TLS profile) require of upstreamer as a TLS server, what RFC 9113 §9.2 adds for HTTP/2, and what RFC 8555 (ACME), RFC 8737 (TLS-ALPN-01) and RFC 9773 (ARI) require of its ACME client; and what shows it holds.
 
-upstreamer terminates TLS with rustls 0.23 on aws-lc-rs. rustls runs the handshake (`src/tls/mod.rs`: the certificate resolver, the server configs, the ticket keys); after it, upstreamer's own record layer (`src/tls/record.rs`) seals and opens records with the traffic keys rustls hands over, and derives the keys of a TLS 1.3 key update from the connection's traffic secrets itself (`src/tls/schedule.rs`). The kernel TLS module (`src/tls/ktls.rs`) is a stub nothing calls: no connection is offloaded. QUIC uses the same resolver and ticket keys through quinn (`quic_server_config`). The ACME client is `src/acme/`: `order.rs` speaks RFC 8555, `http.rs` is its HTTPS client, `jws.rs` signs, `store.rs` writes the state directory, `mod.rs` keeps each certificate renewed and holds the validation answers the cores give. A requirement rustls meets is listed all the same: it holds for upstreamer only as long as the dependency and upstreamer's configuration of it do.
+upstreamer terminates TLS with rustls 0.23 on aws-lc-rs. rustls runs the handshake (`src/tls/mod.rs`: the certificate resolver, the server configs, the ticket keys); after it, upstreamer's own record layer (`src/tls/record.rs`) seals and opens records with the traffic keys rustls hands over, and derives the keys of a TLS 1.3 key update from the connection's traffic secrets itself (`src/tls/schedule.rs`). No connection is offloaded to kernel TLS. QUIC uses the same resolver and ticket keys through quinn (`quic_server_config`). The ACME client is `src/acme/`: `order.rs` speaks RFC 8555, `http.rs` is its HTTPS client, `jws.rs` signs, `store.rs` writes the state directory, `mod.rs` keeps each certificate renewed and holds the validation answers the cores give. A requirement rustls meets is listed all the same: it holds for upstreamer only as long as the dependency and upstreamer's configuration of it do.
 
 Status:
 
@@ -111,7 +111,7 @@ upstreamer's own code opens and seals every record after the handshake, so the r
 | Requirement | Level | Status | Evidence |
 |---|---|---|---|
 | RFC 6066 §8 OCSP stapling (status_request) | MAY | not applicable | upstreamer staples nothing, and requests no must-staple (RFC 7633) in the certificates it orders. Let's Encrypt, the default CA, ended its OCSP service in 2025. |
-| Kernel TLS offload | n/a | not applicable | `src/tls/ktls.rs` is a stub that nothing calls: every connection stays on the userspace record layer above. |
+| Kernel TLS offload | n/a | not applicable | every connection stays on the userspace record layer above. |
 | Certificate files that are missing or broken at a load | practice | covered | a name keeps its last good pair, else gets a self-signed certificate for itself only: `lifecycle::certificates_rotate_on_reload_and_a_broken_pair_keeps_the_last_good_one`, `src/tls/mod.rs::missing_pair_serves_self_signed_for_its_name_only` |
 
 ## ACME client (RFC 8555)

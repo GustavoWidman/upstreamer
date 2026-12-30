@@ -1093,7 +1093,7 @@ impl Transport {
     /// What arrived meanwhile and is the reader's is appended to `received`.
     pub fn leave_queue(&mut self, received: &mut BytesMut) -> io::Result<()> {
         match self {
-            Transport::Plain(sock) | Transport::Ktls(sock) => sock.leave_queue(received),
+            Transport::Plain(sock) => sock.leave_queue(received),
             Transport::Tls(tls) => {
                 let mut rx = tls.rx.take().unwrap_or_else(take_ciphertext);
                 let left = tls.sock.leave_queue(&mut rx);

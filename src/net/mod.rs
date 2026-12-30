@@ -3,7 +3,7 @@
 //! - readiness is cleared by us after a short read or write (the edge-triggered rule nginx
 //!   uses), so the read after a drained socket waits on epoll instead of costing an EAGAIN
 //!   syscall;
-//! - the raw fd is reachable for sendfile, splice and kTLS setsockopt, and an io_uring
+//! - the raw fd is reachable for sendfile and splice, and an io_uring
 //!   backend can replace the internals behind the same methods.
 
 pub(crate) mod buf;
@@ -464,11 +464,9 @@ fn sys_sendfile(sock: RawFd, file: RawFd, offset: u64, len: usize) -> io::Result
 }
 
 /// A byte stream to a peer. Closed set, so drivers match instead of going through a trait
-/// object, and the kernel-plaintext variants expose their fd for zero-copy paths.
+/// object.
 pub(crate) enum Transport {
     Plain(Socket),
-    /// TLS records handled by the kernel after the handshake; plaintext to us.
-    Ktls(Socket),
     /// Userspace TLS over TCP (QUIC is separate), after the handshake.
     Tls(Box<TlsStream>),
 }
@@ -1143,13 +1141,13 @@ fn invalid(e: rustls::Error) -> io::Error {
 impl Transport {
     pub async fn read(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
         match self {
-            Transport::Plain(sock) | Transport::Ktls(sock) => sock.read(buf).await,
+            Transport::Plain(sock) => sock.read(buf).await,
             Transport::Tls(tls) => tls.read(buf).await,
         }
     }
     pub async fn write_all_vectored(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
         match self {
-            Transport::Plain(sock) | Transport::Ktls(sock) => sock.write_all_vectored(bufs).await,
+            Transport::Plain(sock) => sock.write_all_vectored(bufs).await,
             Transport::Tls(tls) => tls.write_all_vectored(bufs, false).await,
         }
     }
@@ -1157,7 +1155,7 @@ impl Transport {
     /// the same write, so [`Transport::close`] then only half-closes the socket.
     pub async fn write_last(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
         match self {
-            Transport::Plain(sock) | Transport::Ktls(sock) => sock.write_all_vectored(bufs).await,
+            Transport::Plain(sock) => sock.write_all_vectored(bufs).await,
             Transport::Tls(tls) => tls.write_all_vectored(bufs, true).await,
         }
     }
@@ -1167,7 +1165,7 @@ impl Transport {
     pub fn records(&mut self) -> Option<Records> {
         match self {
             Transport::Tls(tls) => tls.records(),
-            Transport::Plain(_) | Transport::Ktls(_) => None,
+            Transport::Plain(_) => None,
         }
     }
     /// Seals the first `n` bytes read into `records`' slots where they lie and writes them.
@@ -1180,7 +1178,7 @@ impl Transport {
     ) -> io::Result<()> {
         match self {
             Transport::Tls(tls) => tls.write_records(records, n, last).await,
-            Transport::Plain(_) | Transport::Ktls(_) => {
+            Transport::Plain(_) => {
                 unreachable!("records come from a TLS stream")
             }
         }
@@ -1200,38 +1198,28 @@ impl Transport {
             _ => self.socket().input_pending(),
         }
     }
-    /// `Some` when bytes on the fd are the application's plaintext (cleartext or kTLS), i.e.
-    /// sendfile/splice may target or source it.
-    pub fn plaintext_fd(&self) -> Option<BorrowedFd<'_>> {
-        match self {
-            Transport::Plain(sock) | Transport::Ktls(sock) => Some(sock.fd()),
-            Transport::Tls(_) => None,
-        }
-    }
     pub fn socket(&self) -> &Socket {
         match self {
-            Transport::Plain(sock) | Transport::Ktls(sock) => sock,
+            Transport::Plain(sock) => sock,
             Transport::Tls(tls) => &tls.sock,
         }
     }
     /// See [`Socket::set_write_stall`].
     pub fn set_write_stall(&mut self, limit: Duration) {
         match self {
-            Transport::Plain(sock) | Transport::Ktls(sock) => sock.set_write_stall(limit),
+            Transport::Plain(sock) => sock.set_write_stall(limit),
             Transport::Tls(tls) => tls.sock.set_write_stall(limit),
         }
     }
     /// The connection for another process to go on with: its socket and, under TLS, the
     /// stream as plain data ([`TlsStream::export`], which says what `opened` is given). `None`
-    /// for a connection that cannot go on elsewhere: its records are the kernel's, or it is
-    /// ending.
+    /// for a connection that is ending.
     pub fn export(
         &mut self,
         opened: &mut BytesMut,
     ) -> Option<(BorrowedFd<'_>, Option<TlsState<'_>>)> {
         match self {
             Transport::Plain(sock) => Some((sock.fd(), None)),
-            Transport::Ktls(_) => None,
             Transport::Tls(tls) => {
                 if !tls.settle(opened) {
                     return None;
@@ -1251,7 +1239,7 @@ impl Transport {
     /// Graceful close: TLS close_notify where applicable, then shutdown(WR).
     pub async fn close(self) {
         match self {
-            Transport::Plain(sock) | Transport::Ktls(sock) => {
+            Transport::Plain(sock) => {
                 let _ = sock.shutdown_write();
             }
             Transport::Tls(mut tls) => tls.close(),
@@ -1267,7 +1255,7 @@ impl AsyncRead for Transport {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Transport::Plain(sock) | Transport::Ktls(sock) => sock.poll_read_buf(cx, buf),
+            Transport::Plain(sock) => sock.poll_read_buf(cx, buf),
             Transport::Tls(tls) => tls.poll_read_plain(cx, buf),
         }
     }
@@ -1287,7 +1275,7 @@ impl AsyncWrite for Transport {
         bufs: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
-            Transport::Plain(sock) | Transport::Ktls(sock) => sock.poll_writev(cx, bufs),
+            Transport::Plain(sock) => sock.poll_writev(cx, bufs),
             Transport::Tls(tls) => tls.poll_write_plain(cx, bufs),
         }
     }
@@ -1296,13 +1284,13 @@ impl AsyncWrite for Transport {
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Transport::Plain(_) | Transport::Ktls(_) => Poll::Ready(Ok(())),
+            Transport::Plain(_) => Poll::Ready(Ok(())),
             Transport::Tls(tls) => tls.poll_flush_tx(cx),
         }
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Transport::Plain(sock) | Transport::Ktls(sock) => Poll::Ready(sock.shutdown_write()),
+            Transport::Plain(sock) => Poll::Ready(sock.shutdown_write()),
             Transport::Tls(tls) => tls.poll_shutdown(cx),
         }
     }
