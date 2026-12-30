@@ -13,7 +13,9 @@ stop() {
   trap - EXIT
   [ "$status" = 0 ] || cat "$dir"/*.log >&2 2>/dev/null || true
   touch "$dir/stop"
-  kill ${origin:-} ${proxy:-} ${successor:-} 2>/dev/null || true
+  for pid in "${origin:-}" "${proxy:-}" "${successor:-}"; do
+    [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+  done
   wait
   rm -rf "$dir"
   exit "$status"

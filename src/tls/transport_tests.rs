@@ -311,9 +311,13 @@ impl Write for Counting {
     }
 }
 
+const HEADER: usize = 5;
+const TYPE_BYTE: usize = 1;
+const TAG: usize = 16;
+const OVERHEAD: usize = HEADER + TYPE_BYTE + TAG;
+
 #[test]
 fn a_vectored_write_becomes_full_records() {
-    const OVERHEAD: usize = 22;
     let config = server(&store());
     let head = pattern(300);
     let body = pattern(2 * 16384 + 1000);
@@ -366,7 +370,6 @@ fn a_vectored_write_becomes_full_records() {
 #[test]
 fn poll_writes_between_flushes_share_full_records() {
     use tokio::io::AsyncWriteExt;
-    const OVERHEAD: usize = 22;
     let config = server(&store());
     let frames = [pattern(300), pattern(301), pattern(302), pattern(20_000)];
     let expected = frames.concat();

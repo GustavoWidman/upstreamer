@@ -1432,7 +1432,7 @@ fn a_slow_client_gets_its_response_whole_while_the_cache_turns_over() {
 }
 
 const STALE: &str = "Cache-Control: max-age=60\nAge: 70";
-const EXPIRES: &str = "Cache-Control: max-age=60\nAge: 59";
+const FRESH_FOR_A_SECOND: &str = "Cache-Control: max-age=60\nAge: 59";
 const STALE_SWR: &str = "Cache-Control: max-age=60, stale-while-revalidate=600\nAge: 70";
 
 struct Page {
@@ -1537,7 +1537,7 @@ fn a_changed_page_replaces_the_expired_one() {
 
 #[test]
 fn an_expiry_sends_one_request_for_all_that_wait() {
-    let page = Page::new(EXPIRES, FRESH);
+    let page = Page::new(FRESH_FOR_A_SECOND, FRESH);
     let proxy = page.noting.cached(json!(true));
     get(&proxy, "/", "");
     std::thread::sleep(Duration::from_millis(1100));
@@ -1786,7 +1786,7 @@ fn a_failing_origin_is_asked_once_for_all_that_have_a_stale_response() {
         answer("503 Service Unavailable", "", "oops"),
         b"HTTP/9".to_vec(),
     ] {
-        let page = Page::new(EXPIRES, FRESH);
+        let page = Page::new(FRESH_FOR_A_SECOND, FRESH);
         let proxy = page.noting.cached(json!({ "staleIfError": "10m" }));
         get(&proxy, "/", "");
         std::thread::sleep(Duration::from_millis(1100));

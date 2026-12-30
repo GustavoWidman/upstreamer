@@ -744,7 +744,11 @@ fn a_cache_that_an_earlier_version_left_is_served() {
         }
     }
     let proxy = Proxy::start_with(recorded_site(), on_disk(dir.path()));
-    eventually("the cache opens", || get(&proxy, "/text").status == 200);
+    eventually(
+        "the recorded cache is served (a change of what is stored needs another FORMAT in \
+         src/cache/store/disk/saved.rs, and record_a_cache run once)",
+        || get(&proxy, "/text").status == 200,
+    );
     let text = get(&proxy, "/text");
     assert_eq!(text.text(), "/text of X-A: none");
     assert_eq!(text.header("etag"), Some("\"1\""));
@@ -771,7 +775,7 @@ fn a_cache_that_an_earlier_version_left_is_served() {
 }
 
 #[test]
-#[ignore = "writes the fixture"]
+#[ignore = "writes tests/fixtures/cache, for a new FORMAT in src/cache/store/disk/saved.rs"]
 fn record_a_cache() {
     let listener = std::net::TcpListener::bind(RECORDED).unwrap();
     std::thread::spawn(move || {
