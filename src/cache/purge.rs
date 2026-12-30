@@ -1,6 +1,7 @@
 use super::record;
 use super::store::{About, Picks};
 use crate::msg;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Bound;
 use std::sync::Arc;
@@ -132,6 +133,29 @@ pub(super) fn split_url(url: &[u8]) -> Option<(&[u8], &[u8])> {
     rest.split_at_checked(u32::from_le_bytes(*len) as usize)
 }
 
+/// The URL with its host in lowercase, without a dot at the end and without the port of either
+/// scheme.
+pub(super) fn with_one_host(url: &[u8]) -> Cow<'_, [u8]> {
+    let Some((authority, target)) = split_url(url) else {
+        return Cow::Borrowed(url);
+    };
+    let host = msg::host_of(authority);
+    let port = match msg::split_port(authority).1 {
+        b":" | b":80" | b":443" => b"",
+        port => port,
+    };
+    let len = host.len() + port.len();
+    if len == authority.len() && !host.iter().any(u8::is_ascii_uppercase) {
+        return Cow::Borrowed(url);
+    }
+    let mut one = Vec::with_capacity(url.len());
+    one.extend_from_slice(&(len as u32).to_le_bytes());
+    one.extend(host.iter().map(u8::to_ascii_lowercase));
+    one.extend_from_slice(port);
+    one.extend_from_slice(target);
+    Cow::Owned(one)
+}
+
 fn write_url(https: bool, authority: &[u8], target: &[u8], out: &mut Vec<u8>) {
     let (scheme, implied) = match https {
         true => (&b"https://"[..], &b":443"[..]),
@@ -158,6 +182,34 @@ fn shown(url: &str) -> String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_url_is_one_however_its_host_is_written() {
+        let one = |authority: &str| {
+            let mut url = (authority.len() as u32).to_le_bytes().to_vec();
+            url.extend_from_slice(authority.as_bytes());
+            url.extend_from_slice(b"/A.B:80");
+            with_one_host(&url).into_owned()
+        };
+        for same in [
+            "A.Test",
+            "a.test.",
+            "a.test:80",
+            "a.test:443",
+            "a.test:",
+            "A.TEST.:80",
+        ] {
+            assert_eq!(one(same), one("a.test"), "{same}");
+        }
+        assert_eq!(one("[2001:DB8::1]:80"), one("[2001:db8::1]"));
+        assert_eq!(&one("A.test")[4..], b"a.test/A.B:80");
+        for other in ["a.test:8080", "b.a.test", "a.tes", "atest"] {
+            assert_ne!(one(other), one("a.test"), "{other}");
+        }
+        for not_a_url in [&b""[..], b"/a", b"/no length"] {
+            assert_eq!(&*with_one_host(not_a_url), not_a_url);
+        }
+    }
 
     fn purge(urls: &[&str]) -> Purge {
         Purge::of(&urls.iter().map(|&url| url.to_owned()).collect::<Vec<_>>()).unwrap()
