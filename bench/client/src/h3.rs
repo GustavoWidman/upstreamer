@@ -15,6 +15,8 @@ use crate::trace::{Protocol, Session};
 
 const DATAGRAM: usize = 65_536;
 const BATCH: usize = 8;
+const H3_NO_ERROR: u64 = 0x100;
+const H3_GENERAL_PROTOCOL_ERROR: u64 = 0x101;
 
 thread_local! {
     static SCRATCH: RefCell<Vec<u8>> = RefCell::new(vec![0; DATAGRAM]);
@@ -276,7 +278,7 @@ pub async fn session(shard: &Rc<Shard>, s: &Session, rec: &Rc<RefCell<Recorder>>
             }
             if let Some(k) = fatal {
                 fail(k);
-                let _ = conn.close(true, 0x101, b"");
+                let _ = conn.close(true, H3_GENERAL_PROTOCOL_ERROR, b"");
                 let _ = flush(&mut conn, &sock).await;
                 break;
             }
@@ -284,7 +286,7 @@ pub async fn session(shard: &Rc<Shard>, s: &Session, rec: &Rc<RefCell<Recorder>>
                 if let Some(t) = conn.session() {
                     store_quic_ticket(s.user, t.to_vec());
                 }
-                let _ = conn.close(true, 0x100, b"");
+                let _ = conn.close(true, H3_NO_ERROR, b"");
                 let _ = flush(&mut conn, &sock).await;
                 return;
             }
