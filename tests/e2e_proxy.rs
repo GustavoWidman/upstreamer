@@ -218,6 +218,32 @@ fn a_step_sees_the_field_that_another_wrote_as_the_origin_reads_it() {
     assert_eq!(client.get("/?role=a+user+").text(), "a user");
 }
 
+/// A browser reads `\\` as `/` and drops the spaces in front (WHATWG URL §4.4).
+#[test]
+fn a_redirect_built_from_a_request_stays_on_its_origin() {
+    let proxy = Proxy::start(site(
+        json!([{ "redirect": { "to": "{query.to}", "status": 302 } }]),
+    ));
+    let mut client = proxy.client();
+    for host in ["//", "/\\", "\\\\", "\\/", "+//", "++/\\", "+\\\\"] {
+        let asked = format!("/?to={}evil.example/", host.replace('\\', "%5C"));
+        let response = client.get(&asked);
+        assert_eq!(
+            (response.status, response.header("location")),
+            (400, None),
+            "{asked}"
+        );
+    }
+    for (asked, to) in [
+        ("/a//b", "/a//b"),
+        ("+/a", "/a"),
+        ("https://a.test/", "https://a.test/"),
+    ] {
+        let response = client.get(&format!("/?to={asked}"));
+        assert_eq!(response.header("location"), Some(to), "{asked}");
+    }
+}
+
 #[test]
 fn a_chunked_response_passes_through_byte_identical() {
     const BODY: &[u8] =

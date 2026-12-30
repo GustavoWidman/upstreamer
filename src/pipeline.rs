@@ -228,11 +228,13 @@ fn respond(ex: &mut Exchange, status: Status, body: ASpan) -> Response {
     }
 }
 
-/// 400 when the expanded location starts with `//` or `/\` or holds a control byte: a
-/// location built from request bytes must not send the client to another origin.
+/// 400 when the expanded location holds a control byte or starts with two slashes, as a browser
+/// reads it: without the spaces in front, and with `\` for `/`. A location built from request
+/// bytes must not send the client to another origin.
 fn redirect(ex: &mut Exchange, status: Status, location: ASpan) -> Result<Response, Status> {
     let to = ex.arena.get(location);
-    if to.starts_with(b"//") || to.starts_with(b"/\\") || to.iter().any(u8::is_ascii_control) {
+    let of_a_host = matches!(to.trim_ascii_start(), [b'/' | b'\\', b'/' | b'\\', ..]);
+    if of_a_host || to.iter().any(u8::is_ascii_control) {
         return Err(Status::BAD_REQUEST);
     }
     let mut head = ex.response_head(status);
