@@ -445,8 +445,11 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAny {
     }
 }
 
+/// What the copies that the aliases of a file stand for may take, in bytes.
+const MAX_COPIED: usize = 16 * 1024 * 1024;
+
 fn yaml_to_json(text: &str) -> Result<serde_json::Value, String> {
-    use saphyr::{LoadableYamlNode, Scalar, Yaml};
+    use saphyr::{Scalar, Yaml, YamlLoader};
     use serde_json::Value;
 
     fn convert(node: &Yaml<'_>) -> Result<Value, String> {
@@ -479,7 +482,14 @@ fn yaml_to_json(text: &str) -> Result<serde_json::Value, String> {
         })
     }
 
-    let docs = Yaml::load_from_str(text).map_err(|e| format!("invalid YAML: {e}"))?;
+    let mut loader = YamlLoader::<Yaml<'_>>::default();
+    // The loader counts copied nodes, and no node is longer than the file.
+    loader.alias_limit(MAX_COPIED / text.len().max(1));
+    let read = saphyr_parser::Parser::new_from_str(text).load(&mut loader, true);
+    if let Some(e) = read.as_ref().err().or(loader.error()) {
+        return Err(format!("invalid YAML: {e}"));
+    }
+    let docs = loader.into_documents();
     let doc = docs.first().ok_or("empty file")?;
     convert(doc)
 }
@@ -637,6 +647,24 @@ users:
         );
         let cluster = from_kubeconfig_text(&text, Path::new(".")).unwrap();
         assert_eq!(cluster.endpoint.host, "::1");
+    }
+
+    #[test]
+    fn a_yaml_alias_is_read_until_the_copies_outgrow_the_file() {
+        let ca = encode(ca_pem().as_bytes());
+        let shared = TOKEN_CONFIG
+            .replace("CA_DATA", &ca)
+            .replace("token: \"abc.def\"", "token: &token abc.def");
+        let named = format!("{shared}- name: other\n  user: {{token: *token}}\n");
+        let mut cluster = from_kubeconfig_text(&named, Path::new(".")).unwrap();
+        assert_eq!(cluster.token().unwrap(), Some("abc.def"));
+
+        let mut big = format!("{named}big: &big \"{}\"\n", "a".repeat(250_000));
+        for i in 0..250 {
+            big.push_str(&format!("x{i}: *big\n"));
+        }
+        let error = from_kubeconfig_text(&big, Path::new(".")).err().unwrap();
+        assert!(error.contains("alias"), "{error}");
     }
 
     #[test]
