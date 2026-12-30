@@ -310,11 +310,11 @@ The index has 1024 shards, each with a lock and an epoch. A core keeps a page of
 said of each URL it looked up lately, and trusts it while the shard's epoch is the same. So a hit
 costs a map lookup and one atomic read.
 
-Invalidation goes by a URL's hash. The hash is keyed with a seed of the process, since a client
-picks the URLs. Under it, a response is found by its whole key and by the values its `Vary` names.
-The key has the step's digest, the scheme, the host, the client's fields that origins build URLs
-from, what the config writes into the request, and the target. Keys are compared in full, never by
-hash alone.
+Invalidation goes by a URL's hash, which is the same for every way to write its host. It is keyed
+with a seed of the process, since a client picks the URLs. Under it, a response is found by its
+whole key and by the values its `Vary` names. The key has the step's digest, the scheme, the host,
+the client's fields that origins build URLs from, what the config writes into the request, and the
+target. Keys are compared in full, never by hash alone.
 
 One request at a time leads the fill of a key. The others wait for its end, on any core, for 5
 seconds at most. The leader's `FillGuard` ends the fill however the request ends, so a client that

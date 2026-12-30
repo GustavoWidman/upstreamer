@@ -180,9 +180,10 @@ impl<M: Meta> Store<M> {
         }
     }
 
+    /// The same for every way to write the host of the URL, so that a change finds them all.
     pub fn hash(&self, url: &[u8]) -> u64 {
         let mut hasher = self.seed.build_hasher();
-        hasher.write(url);
+        hasher.write(&super::purge::with_one_host(url));
         hasher.finish()
     }
 
