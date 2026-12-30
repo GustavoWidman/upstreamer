@@ -276,7 +276,7 @@ impl Connection {
         let mut state = self.0.state.borrow_mut();
         if let Some(id) = state.proto.streams().accept(dir) {
             drop(state);
-            // The client may be told that it can open another stream.
+            // The connection may tell the client that it can open another stream.
             self.0.wake();
             return Poll::Ready(Ok(id));
         }

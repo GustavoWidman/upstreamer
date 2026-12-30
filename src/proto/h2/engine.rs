@@ -875,8 +875,8 @@ impl Engine {
         } else {
             return Ok(Event::None);
         };
-        // A stream error needs a stream: an idle one cannot be reset (RFC 9113 5.1), so
-        // there the connection is at fault; a closed one is past caring.
+        // An idle stream cannot be reset (RFC 9113 5.1), so there the error is the connection's. On
+        // a closed stream the frame is ignored.
         match self.slot_of(head.stream) {
             Some(_) => self.stream_error(head.stream, fault),
             None if self.idle(head.stream) && !self.after_goaway(head.stream) => Err(fault),
@@ -922,8 +922,8 @@ impl Engine {
         if std::mem::replace(&mut self.settings_seen, true) {
             self.budget.spend(self.now)?;
         }
-        // The last and the largest SETTINGS_INITIAL_WINDOW_SIZE: a frame may repeat it 2,730
-        // times, and moving every stream's window for each would cost their product.
+        // Only the last and the largest SETTINGS_INITIAL_WINDOW_SIZE are kept. A frame may repeat
+        // it 2,730 times, and moving every stream's window for each would cost their product.
         let mut window: Option<(i64, i64)> = None;
         for setting in payload.as_chunks::<6>().0 {
             let id = u16::from_be_bytes([setting[0], setting[1]]);
@@ -1271,10 +1271,10 @@ impl Engine {
         }
     }
 
-    /// Starts a graceful shutdown (RFC 9113 6.8). The GOAWAY waits until no stream is in
-    /// progress, and then names the last stream served: clients built on Python's `h2`
-    /// fail every stream a GOAWAY leaves open, reject any frame but another GOAWAY after
-    /// one, and retry a request only when the GOAWAY's last stream id is below its stream.
+    /// Starts a graceful shutdown (RFC 9113 6.8). The GOAWAY waits until no stream is in progress,
+    /// and then names the last stream served. Clients built on Python's `h2` fail every stream a
+    /// GOAWAY leaves open, reject any frame but another GOAWAY after one, and retry a request only
+    /// when the GOAWAY's last stream id is below its stream.
     pub fn start_shutdown(&mut self) {
         if self.shutdown == Shutdown::No {
             self.shutdown = Shutdown::Holding;
@@ -1288,14 +1288,13 @@ impl Engine {
         }
     }
 
-    /// Streams still in progress after the hold get the shutdown announced as 6.8 has it: a
-    /// GOAWAY that still admits every stream, so the client opens no more, with the PING
-    /// just ahead of it in the same write. The PING's ACK comes back a round trip after the
-    /// GOAWAY left, the time 6.8 asks to leave for streams the client opened before it read
-    /// the GOAWAY, and [`Engine::finish_shutdown`] follows it. The PING goes first because
-    /// a client that takes the connection as closed once it has read a GOAWAY (Python's
-    /// `h2`) rejects a PING after it, but answers one before it. A client that has not
-    /// answered by the end of the next wait gets the final GOAWAY all the same.
+    /// Announces the shutdown to streams still in progress after the hold, as 6.8 has it. The
+    /// GOAWAY still admits every stream, so the client opens no more, and a PING goes just ahead of
+    /// it in the same write. The PING's ACK comes back a round trip after the GOAWAY left. That is
+    /// the time 6.8 asks to leave for streams the client opened before it read the GOAWAY, and
+    /// [`Engine::finish_shutdown`] follows it. The PING goes first because Python's `h2` takes the
+    /// connection as closed once it has read a GOAWAY and rejects a PING after it. A client that
+    /// has not answered by the end of the next wait gets the final GOAWAY all the same.
     pub fn shutdown_waited(&mut self) -> bool {
         match self.shutdown {
             Shutdown::Holding => {

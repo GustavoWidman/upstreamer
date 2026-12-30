@@ -394,9 +394,9 @@ fn decode_into(coded: &[u8], out: &mut [u8], len: &mut usize) -> Result<(), BadC
             at += bits;
         }
     }
-    // The last bits, fewer than 64. The end of a string is padded with the first bits of EOS,
-    // which is all ones, fewer than 8 of them (RFC 7541 5.2). With ones after it, padding
-    // looks like EOS, and a code cut short like one longer than what is left.
+    // The last bits, fewer than 64. The end of a string is padded with fewer than 8 bits, the first
+    // ones of EOS, which is all ones (RFC 7541 5.2). With ones after it, padding looks like EOS,
+    // and a code cut short looks like one longer than what is left.
     let mut left = coded.len() * 8 - at;
     let last = match coded.last_chunk() {
         Some(word) => u64::from_be_bytes(*word),

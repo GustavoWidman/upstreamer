@@ -467,8 +467,8 @@ fn month(v: &[u8]) -> Option<i64> {
         .map(|i| i as i64 + 1)
 }
 
-/// The year ending in the two digits `yy` that is at most 50 years after `this_year`: RFC 9110
-/// §5.6.7 reads a two-digit year that would be further ahead as the century before.
+/// The year ending in the two digits `yy` that is at most 50 years after `this_year`. RFC 9110
+/// §5.6.7 puts a two-digit year that would be further ahead in the century before.
 fn two_digit_year(yy: i64, this_year: i64) -> i64 {
     let latest = this_year + 50;
     latest - (latest - yy).rem_euclid(100)

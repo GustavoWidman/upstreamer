@@ -19,7 +19,7 @@ const ROOM: Duration = Duration::from_secs(1);
 
 impl<M: Meta> Thread<M> {
     pub(super) fn load(&mut self) -> bool {
-        // Past the size a file of this process may have, a write fails instead of ending it.
+        // A write past the file size limit of this process fails instead of ending the process.
         // SAFETY: ignores a signal that nothing in this program handles.
         unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
         if !self.take_directory() {
@@ -29,7 +29,7 @@ impl<M: Meta> Thread<M> {
         let Some(index) = self.insist("the index cannot be taken", Self::take_index) else {
             return false;
         };
-        let what = "the processes before cannot be heard";
+        let what = "the reports of earlier processes cannot be read";
         let Some(listeners) = self.insist(what, |t| Listener::all(&t.files.dir)) else {
             return false;
         };
@@ -97,7 +97,7 @@ impl<M: Meta> Thread<M> {
         if let Some(token) = saved.token
             && !self.listeners.iter().any(|listener| listener.has(token))
         {
-            return Err(io::Error::other("nothing says what has changed since"));
+            return Err(io::Error::other("no report says what has changed since"));
         }
         let mut segments = Vec::new();
         let old = saved.segments.len().saturating_sub(self.files.most);
@@ -216,14 +216,14 @@ impl<M: Meta> Thread<M> {
             .create(true)
             .mode(0o644)
             .open(&path);
-        // One that another user made can still be locked, if it can be read.
+        // A lock file that another user made can still be locked, if it can be read.
         let lock = match made {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                 options.read(true).open(&path)?
             }
             made => {
                 let lock = made?;
-                // Whatever the umask is.
+                // The umask may have taken bits off the mode.
                 let _ = lock.set_permissions(Permissions::from_mode(0o644));
                 lock
             }
@@ -275,8 +275,7 @@ impl<M: Meta> Thread<M> {
             }
             match std::fs::remove_file(self.files.dir.join(name)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => {
-                    self.files
-                        .report("a file that was left cannot be deleted", &e);
+                    self.files.report("a leftover file cannot be deleted", &e);
                 }
                 _ => {}
             }
@@ -298,7 +297,7 @@ impl<M: Meta> Thread<M> {
         if !self.listeners.is_empty() {
             self.listeners.clear();
             let dir = self.files.dir.display();
-            info!("response cache in {dir}: not kept, the process before this one still runs");
+            info!("response cache in {dir}: not kept, the previous process still runs");
             self.discard(store);
             return;
         }
@@ -317,9 +316,7 @@ impl<M: Meta> Thread<M> {
         until: Instant,
     ) -> io::Result<()> {
         if token.is_some() && self.teller.is_none() {
-            return Err(io::Error::other(
-                "nothing could say what changes from here on",
-            ));
+            return Err(io::Error::other("later changes could not be reported"));
         }
         self.moving = None;
         self.sealed.extend(self.open.take().map(Writer::seal));

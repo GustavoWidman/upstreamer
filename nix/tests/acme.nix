@@ -171,10 +171,9 @@ in
     acme.wait_for_open_port(443)
     acme.wait_for_open_port(53)
 
-    # lego saves an account key before it reaches the ACME server and, finding that key on its
-    # next run, looks the account up instead of registering it; the boot-time attempt that never
-    # reached pebble leaves such keys behind. That attempt may still be running, in a directory
-    # it holds open.
+    # lego saves an account key before it reaches the ACME server. A run that finds the key looks
+    # the account up instead of registering it. The boot-time attempt that never reached pebble
+    # leaves such keys behind, and may still be running, in a directory it holds open.
     server.succeed("systemctl stop 'acme-order-renew-*.service' 'acme-account-*.service'")
     server.succeed("rm -rf /var/lib/acme/.lego/accounts/*")
 

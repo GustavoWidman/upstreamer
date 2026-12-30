@@ -90,7 +90,10 @@ impl Cache {
                 spec: spec.clone(),
             })),
             Err(e) => {
-                crate::log::error!("no response is cached: a store of {} bytes: {e}", spec.size);
+                crate::log::error!(
+                    "no response is cached: cannot make a store of {} bytes: {e}",
+                    spec.size
+                );
                 None
             }
         }

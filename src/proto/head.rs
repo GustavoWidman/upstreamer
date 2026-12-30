@@ -221,8 +221,8 @@ impl<'a> HeadBuilder<'a> {
     }
 
     fn take(&mut self, name: &[u8], value: &[u8], judged: Option<Judged>) {
-        // Once the request is refused, the rest of its section is decoded for the decoder's
-        // sake only: a field costs nothing more, however large the entry it refers to.
+        // Once the request is refused, the rest of its section is decoded only for the decoder's
+        // state. A field costs nothing more, however large the entry it refers to.
         if self.fate != Fate::Accept {
             return;
         }

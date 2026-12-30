@@ -319,10 +319,10 @@ fn negotiates_acme_tls(hello: &ClientHello<'_>) -> bool {
 }
 
 thread_local! {
-    /// The reason of the last refusal [`Resolver`] made on this thread. rustls answers a
-    /// resolver that returns no certificate with "access_denied" whatever the reason;
-    /// [`handshake`] clears this before it hands rustls a record and reads it when rustls
-    /// fails, with no await between, and sends the alert it names instead.
+    /// The reason of the last refusal [`Resolver`] made on this thread. When a resolver returns no
+    /// certificate, rustls answers "access_denied" whatever the reason. [`handshake`] clears this
+    /// before it hands rustls a record, reads it when rustls fails, with no await between, and
+    /// sends the alert it names instead.
     static REFUSED: std::cell::Cell<Option<Refusal>> = const { std::cell::Cell::new(None) };
 }
 

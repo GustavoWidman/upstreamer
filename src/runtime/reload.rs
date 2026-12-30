@@ -353,8 +353,8 @@ pub(crate) fn ask_to_purge(
         Err(ReloadError::Failed(reason)) => Err(PurgeError::Failed(reason)),
         Err(ReloadError::Unreachable(reason)) => Err(PurgeError::Unreachable(reason)),
         Err(ReloadError::Incompatible { ours, theirs }) => Err(PurgeError::Unreachable(format!(
-            "nothing purged: the running process is of a version that cannot; it speaks protocol \
-             version {}, and a purge needs {}",
+            "nothing purged: the running process speaks reload protocol version {}, and a purge \
+             needs {}",
             list(&theirs),
             list(&ours)
         ))),
@@ -389,8 +389,8 @@ fn exchange(socket: &Path, patience: Duration, mut request: Request) -> Result<R
     let mut reader = io::BufReader::new(&stream);
     let mut read = |before: &str| -> Result<String, ReloadError> {
         let left = deadline.saturating_duration_since(Instant::now());
-        // A zero timeout would mean none. Some systems refuse to set one on a connection the
-        // other end closed, whose reads do not wait anyway.
+        // A zero timeout would mean none. Some systems refuse to set one on a connection the other
+        // end closed, but its reads do not wait.
         let _ = stream.set_read_timeout(Some(left.max(Duration::from_millis(1))));
         let mut text = String::new();
         let line = (&mut reader).take(1 << 16).read_line(&mut text);
@@ -807,7 +807,7 @@ mod tests {
         let Err(PurgeError::Unreachable(why)) = asked else {
             panic!("{asked:?}");
         };
-        assert!(why.contains("speaks protocol version 1"), "{why}");
+        assert!(why.contains("speaks reload protocol version 1"), "{why}");
         assert_eq!(server.join().unwrap(), "", "it is asked nothing");
     }
 

@@ -1,6 +1,6 @@
-# h2load speaks HTTP/2 and HTTP/3 until the handover only: it opens no new connection after a
-# GOAWAY and writes off the requests it had left for the old one, as failed. What it did send
-# is checked against the proxy's access log; the client that follows a GOAWAY is curl.
+# h2load speaks HTTP/2 and HTTP/3 only until the handover, because it opens no new connection after
+# a GOAWAY and counts the requests it had left for the old one as failed. What it did send is
+# checked against the proxy's access log. The client that follows a GOAWAY is curl.
 {
   pkgs,
   lib,

@@ -3,8 +3,8 @@ use std::io;
 use std::ops::Range;
 use std::ptr::NonNull;
 
-/// Every range of a region starts and ends on a multiple of this: at least a page everywhere
-/// (arm64 Linux has pages of up to 64 KiB), so ranges are populated and released apart.
+/// Every range of a region starts and ends on a multiple of this. It is at least a page everywhere
+/// (arm64 Linux has pages of up to 64 KiB), so each range is populated and released on its own.
 pub(super) const GRAIN: usize = 64 * 1024;
 
 pub(super) struct Region {
@@ -71,7 +71,7 @@ impl Region {
     /// As for [`Region::write`].
     pub unsafe fn populate(&self, range: &Range<usize>) {
         let base = self.at(range.start, range.len());
-        // The smallest page there is: a larger one is written more than once.
+        // 4096 bytes is the smallest page there is. A larger page is written more than once.
         for page in (0..range.len()).step_by(4096) {
             // SAFETY: within the range, which the caller has for itself.
             unsafe { base.add(page).write_volatile(0) }
@@ -89,8 +89,8 @@ impl Region {
 }
 
 impl Drop for Region {
-    /// On a thread of its own: the last to let go may be a core that finished sending a body, and
-    /// taking down a populated mapping takes milliseconds. If the thread cannot start, the
+    /// Unmaps on a thread of its own, because the last owner may be a core that finished sending a
+    /// body, and unmapping a populated region takes milliseconds. If the thread cannot start, the
     /// mapping stays.
     fn drop(&mut self) {
         struct Unmap(NonNull<u8>, usize);

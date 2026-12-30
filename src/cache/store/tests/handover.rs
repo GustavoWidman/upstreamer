@@ -590,7 +590,7 @@ fn a_process_whose_successor_does_not_take_over_goes_on() {
     assert_eq!(next.stats().objects, 3);
 }
 
-/// No thread of the test's user can start meanwhile, so it runs alone: `--ignored`.
+/// No thread of the test's user can start meanwhile, so this test runs alone, with `--ignored`.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore]
@@ -602,7 +602,7 @@ fn a_process_that_can_start_no_thread_does_not_hand_over() {
         rlim_max: 0,
     };
     let format = FORMAT;
-    // SAFETY: the calls take a limit of this function.
+    // SAFETY: the calls take a limit that this function owns.
     let prepared = unsafe {
         assert_eq!(libc::getrlimit(libc::RLIMIT_NPROC, &mut limit), 0);
         let none = libc::rlimit {

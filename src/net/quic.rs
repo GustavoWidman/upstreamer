@@ -32,8 +32,8 @@ const READ_LIMIT: usize = 160;
 
 const TURNS_PER_READ: usize = 2;
 
-/// The most bytes one send carries: what fits the payload of an IPv6 packet of the largest
-/// size, less the UDP header, so that IPv4 takes it as well.
+/// The most bytes one send carries: the largest IPv6 packet less its header and the UDP header,
+/// which IPv4 takes as well.
 const MAX_SEND: usize = u16::MAX as usize - 40 - 8;
 
 const TURN_LIMIT: usize = 16 * 1024;
@@ -98,7 +98,7 @@ impl Socket {
         });
         let count = match received {
             Ok(Ok(count)) => count,
-            // An error is of a datagram sent before, and says nothing of what waits behind it.
+            // The error is about a datagram sent before, and says nothing of what waits behind it.
             Ok(Err(_)) => {
                 return Received::Batch {
                     count: 0,
@@ -109,10 +109,10 @@ impl Socket {
         };
         self.isolated.set(count == 1);
         let last = SHORT_BATCH_EMPTIES_QUEUE && count < room;
-        // The reactor is edge-triggered and turns only between tasks, so the readiness given up
-        // is the one this receive used, and a datagram that arrives from here on raises it
-        // again. An error also ends a batch short: the kernel keeps it for the next receive,
-        // which the next datagram brings about.
+        // The reactor is edge-triggered and turns only between tasks. So the readiness given up is
+        // the one this receive used, and a datagram that arrives from here on raises it again. An
+        // error also ends a batch short. The kernel keeps it for the next receive, which the next
+        // datagram brings about.
         if last {
             guard.clear_ready();
         }
@@ -699,7 +699,7 @@ impl Driver {
             Some(Turn::Accept) => return self.admit(),
             None => return self.read_mail(),
         };
-        // A connection that ended in the queue may have left its handle to another, which a
+        // A connection that ended while queued may have left its handle to another one, which a
         // turn it did not ask for does not hurt.
         let conn = self.shared.state.borrow().conns.get(handle);
         if let Some(conn) = conn {

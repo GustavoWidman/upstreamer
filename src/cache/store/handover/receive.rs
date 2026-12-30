@@ -218,8 +218,8 @@ impl<'a, R: BufRead, M: Meta> Receiver<'a, R, M> {
         let heard = self.hear();
         if let Err(e) = &heard {
             warning!(
-                "response cache: emptied, the process before has not told everything that its \
-                 last requests change: {e}"
+                "response cache: emptied, because the previous process did not report everything \
+                 that its last requests change: {e}"
             );
             self.ear.arrived();
             self.ear.all_changed();
@@ -260,7 +260,9 @@ impl<'a, R: BufRead, M: Meta> Receiver<'a, R, M> {
                             "response cache: {stored} of {of} objects taken over in {took} ms"
                         ),
                         None => {
-                            info!("response cache: empty, the one before is of another version")
+                            info!(
+                                "response cache: empty, the previous process is of another version"
+                            )
                         }
                     }
                 }

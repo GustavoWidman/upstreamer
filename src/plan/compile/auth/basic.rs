@@ -154,7 +154,7 @@ impl Compiler<'_> {
             Some("has a `:`, which ends the name in a request".to_owned())
         } else if let Some(c) = name.chars().find(|&c| unseen(c)) {
             Some(format!(
-                "has U+{:04X} in it, which nobody sees",
+                "has U+{:04X} in it, an invisible character",
                 u32::from(c)
             ))
         } else if name.trim() != name {

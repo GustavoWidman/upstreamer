@@ -1,9 +1,8 @@
-//! A reload is asked for by SIGHUP, or by a client of the reload socket ([`reload`]), who is
-//! told what came of it: `upstreamer reload`, which the unit runs as `ExecReload=`, so that
-//! `systemctl reload`, the NixOS switch and an ACME renewal's `reloadServices` fail when the
-//! reload does. The answer is written after the `READY=1` that ends the reload: systemd reads
-//! its notifications before it sees the client exit, and so knows the reload is over, and
-//! sends no signal of its own, when the client's exit status tells it how the reload went.
+//! SIGHUP asks for a reload, and so does a client of the reload socket ([`reload`]), who is told
+//! what came of it. That client is `upstreamer reload`, which the unit runs as `ExecReload=`, so
+//! `systemctl reload`, the NixOS switch and an ACME renewal fail when the reload does. The answer is
+//! written after the `READY=1` that ends the reload. systemd reads its notifications before it sees
+//! the client exit, so it knows the reload is over and sends no signal of its own.
 
 use super::handover::{self, Start};
 use super::reload as asked;
@@ -99,7 +98,7 @@ pub(crate) fn serve(
         .build()
         .map_err(StartError::Runtime)?;
     let served = runtime.block_on(async {
-        // Handlers first: from READY=1 on, a SIGHUP must reload rather than kill.
+        // The handlers come first, because from READY=1 on a SIGHUP must reload rather than kill.
         let mut hangup = signal(SignalKind::hangup()).map_err(StartError::Runtime)?;
         let mut terminate = signal(SignalKind::terminate()).map_err(StartError::Runtime)?;
         let mut interrupt = signal(SignalKind::interrupt()).map_err(StartError::Runtime)?;
@@ -190,10 +189,10 @@ pub(crate) fn serve(
             workers.len(),
             current.plan.listeners.len()
         );
-        // A process that took over is the main process of a service that is ready already.
-        // Its `READY=1` could reach systemd while the command that asked for the handover
-        // still runs, and would there undo the one that ended the reload: systemd would
-        // signal a reload of its own once the command exits.
+        // A process that took over is the main process of a service that is ready already. Its
+        // `READY=1` could reach systemd while the command that asked for the handover still runs,
+        // and undo the one that ended the reload. systemd would then signal a reload of its own
+        // once the command exits.
         let ready = if predecessor.is_some() {
             ""
         } else {
@@ -462,11 +461,13 @@ fn purge(current: &Generation, what: Purge) -> Result<String, String> {
     let arriving = cache.store.is_arriving();
     let status = match cache.store.purge(what.picks()) {
         Some(count) if arriving => {
-            format!("purged {count} and what the process before still sends of them")
+            format!("purged {count}, and will purge any that the previous process still sends")
         }
         Some(1) => "purged 1 response".to_owned(),
         Some(count) => format!("purged {count} responses"),
-        None => "the cache on disk is not open yet, and opens without what was purged".to_owned(),
+        None => {
+            "the cache on disk is not open yet, and will open without what was purged".to_owned()
+        }
     };
     info!("{status}");
     Ok(status)
@@ -489,7 +490,7 @@ async fn hand_over(
 ) -> Result<handover::Successor, String> {
     if notifier.unheard() {
         return Err(
-            "systemd would stop the service as this process exits. restart it, or give its \
+            "systemd would stop the service when this process exits; restart it, or give its \
              unit Type=notify-reload"
                 .to_owned(),
         );

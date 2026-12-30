@@ -659,9 +659,9 @@ async fn an_http2_frame_type_closes_the_connection_with_h3_frame_unexpected() {
     );
 }
 
-/// A frame its stream may not carry is refused for its type however long it is declared, as
-/// it is within the limit; only a frame the stream may carry is refused for being longer than
-/// the proxy holds (RFC 9114 sections 6.2.1, 7.2.2, 7.2.4 and 7.2.5).
+/// A frame its stream may not carry is refused for its type, however long it is declared. Only a
+/// frame the stream may carry is refused for being longer than the proxy holds (RFC 9114 sections
+/// 6.2.1, 7.2.2, 7.2.4 and 7.2.5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_frame_out_of_place_is_refused_for_its_type_however_long() {
     // H3_FRAME_UNEXPECTED, H3_EXCESSIVE_LOAD and H3_MISSING_SETTINGS (RFC 9114 section 8.1).

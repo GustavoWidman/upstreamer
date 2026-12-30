@@ -52,8 +52,8 @@ pub(crate) fn bind(addr: SocketAddr, kind: ListenerKind) -> io::Result<OwnedFd> 
     Ok(sock.into())
 }
 
-/// The options of a bound socket, and `listen` for TCP. Every one of them can be set again on
-/// a socket that already listens, which is how an inherited socket gets this build's values.
+/// Sets the options of a bound socket, and calls `listen` for TCP. Every option can be set again on
+/// a socket that already listens, which gives an inherited socket this build's values.
 fn tune(sock: &socket2::Socket, transport: SocketKind) -> io::Result<()> {
     match transport {
         SocketKind::Tcp => {

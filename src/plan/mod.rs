@@ -392,12 +392,11 @@ pub(crate) enum Written {
     Client(usize),
 }
 
-/// The field a proxy step writes that `name`, lowercase, spells with a `_` for one or more of
-/// its `-`. A server that hands fields to its application as CGI variables
-/// (`HTTP_X_FORWARDED_FOR`) folds the two bytes into one, so the application would read such
-/// a field from the client as the one the step wrote (the class of CVE-2015-0219). `None` for
-/// a name without a `_`, which most are: the lengths of the written names and one scan for
-/// the byte settle those.
+/// The field a proxy step writes that `name`, lowercase, spells with a `_` for one or more of its
+/// `-`. A server that hands fields to its application as CGI variables (`HTTP_X_FORWARDED_FOR`)
+/// folds the two bytes into one, so the application would read such a field from the client as the
+/// one the step wrote (the class of CVE-2015-0219). A name without a `_` gives `None`. Most have
+/// none, and the lengths of the written names and one scan for the byte settle those.
 pub(crate) fn underscored(name: &[u8]) -> Option<Written> {
     const LENGTHS: u32 =
         1 << 9 | 1 << 11 | 1 << 13 | 1 << 14 | 1 << 15 | 1 << 16 | 1 << 17 | 1 << 19;

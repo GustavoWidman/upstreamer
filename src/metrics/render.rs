@@ -64,7 +64,7 @@ pub(super) const SERIES: &[Family] = &[
     family(
         "upstreamer_request_duration_seconds",
         Kind::Histogram,
-        "From the site's choice to the end of the response or tunnel.",
+        "Time from the choice of the site to the end of the response or tunnel.",
         |s, name, out| {
             for (labels, v) in s.routes() {
                 histogram(out, name, labels, &v[route::DURATION..=route::DURATION_SUM]);
@@ -103,7 +103,7 @@ pub(super) const SERIES: &[Family] = &[
     family(
         "upstreamer_upstream_response_seconds",
         Kind::Histogram,
-        "From the first attempt to the origin's response head.",
+        "Time from the first attempt to the origin's response head.",
         |s, name, out| {
             for (labels, v) in s.upstreams() {
                 histogram(
@@ -236,7 +236,7 @@ pub(super) const SERIES: &[Family] = &[
     family(
         "upstreamer_cache_no_room_total",
         Kind::Counter,
-        "Responses that were not stored because there was no room ready for them.",
+        "Responses not stored because no room was ready for them.",
         |s, name, out| optional(out, name, s.cache.map(|cache| cache.no_room)),
     ),
     family(

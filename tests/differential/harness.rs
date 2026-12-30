@@ -199,11 +199,11 @@ fn copy_tree(from: &Path, to: &Path) {
             copy_tree(&entry.path(), &target);
         } else {
             std::fs::copy(entry.path(), &target).unwrap();
-            // A copy keeps its source's modification time on macOS, and a file in the Nix
-            // store was modified one second after the epoch, for which Caddy sends no ETag.
-            // A deployed site's files carry the time they were written: here 2026-01-01 for
-            // every copy, as Caddy and upstreamer each serve a copy of their own and their
-            // Last-Modified must agree.
+            // A copy keeps its source's modification time on macOS, and a file in the Nix store was
+            // modified one second after the epoch, for which Caddy sends no ETag. A deployed site's
+            // files carry the time they were written. Every copy here carries 2026-01-01, because
+            // Caddy and upstreamer each serve a copy of their own and their Last-Modified must
+            // agree.
             std::fs::File::options()
                 .write(true)
                 .open(&target)

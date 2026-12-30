@@ -505,8 +505,8 @@ impl Launch {
         }
         let mut args = std::env::args_os();
         let name = std::path::PathBuf::from(args.next()?);
-        // A name without a slash was found through PATH; the kernel's name for the running
-        // file then stands in, as it is before anything replaces the file.
+        // A name without a slash was found through PATH. The kernel's name for the running file
+        // then stands in, read before anything replaces the file.
         let path = if name.components().count() > 1 {
             std::path::absolute(&name).ok()?
         } else {
@@ -738,9 +738,9 @@ mod predecessor {
                         return Err(io::Error::last_os_error());
                     }
                 }
-                // The program runs in a child of this child, which exits at once: the
-                // program's parent is then this process's parent, the service manager, which
-                // supervises a main process fully only when it is its own child.
+                // The program runs in a child of this child, which exits at once. The program's
+                // parent is then this process's parent, the service manager, which supervises a
+                // main process fully only when it is its own child.
                 match libc::syscall(libc::SYS_clone, libc::SIGCHLD, 0, 0, 0, 0) {
                     -1 => Err(io::Error::last_os_error()),
                     0 => Ok(()),
@@ -783,8 +783,8 @@ mod predecessor {
         Ok((successor, ready_r))
     }
 
-    /// Writes the document into its pipe and closes the pipe, before anything reads it: the
-    /// pipe is made as large as the document where the default does not hold it.
+    /// Writes the document into its pipe and closes the pipe, before anything reads it. A pipe
+    /// whose default size does not hold the document is made as large as it.
     fn write_document(pipe: OwnedFd, document: &Document) -> io::Result<()> {
         let text = serde_json::to_vec(document).map_err(io::Error::other)?;
         // SAFETY: both calls take the descriptor and an integer.
@@ -950,9 +950,9 @@ mod tests {
             refused.contains(&format!("descriptor {number} for tunnels")),
             "{refused}"
         );
-        // Not by its number, which a test running alongside may be given as soon as it is
-        // free: the pipe has no reader left. A child another test forks holds a copy until it
-        // runs its program, so that may take a moment.
+        // This checks that the pipe has no reader left, and not that its number is closed, which a
+        // test running alongside may be given as soon as it is free. A child another test forks
+        // holds a copy until it runs its program, so that may take a moment.
         let mut other = std::fs::File::from(other);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {

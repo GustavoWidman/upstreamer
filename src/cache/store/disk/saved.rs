@@ -121,7 +121,7 @@ impl<R: Read + Seek> Saved<R> {
         file.rewind()?;
         let mut from = BufReader::with_capacity(64 * 1024, file);
         if array(&mut from).ok() != Some(*MAGIC) {
-            return Err(refused("is none"));
+            return Err(refused("is not an index"));
         }
         if number(&mut from).ok() != Some(FORMAT) {
             return Err(refused("is of another version"));
@@ -218,7 +218,7 @@ fn number(from: &mut impl Read) -> io::Result<u32> {
 }
 
 fn refused(why: &str) -> io::Error {
-    io::Error::other(format!("the index there {why}"))
+    io::Error::other(format!("the index file {why}"))
 }
 
 #[cfg(any(test, feature = "internals"))]

@@ -93,7 +93,7 @@ impl Listener {
             match open_own(&path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    warning!("{} is not listened to: {e}", path.display());
+                    warning!("{} is ignored: {e}", path.display());
                 }
                 file => all.push(Listener {
                     file: file?,

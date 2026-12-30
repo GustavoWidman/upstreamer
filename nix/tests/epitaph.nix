@@ -6,7 +6,7 @@
 }:
 let
   inherit ((lib.importTOML "${epitaph}/Cargo.toml").workspace.package) version;
-  # Named after the version, so that a new one is not taken for the last, whose hash is still here.
+  # The name has the version, so a new release is not taken for the one whose hash is still here.
   release = pkgs.fetchurl {
     name = "epitaph-${version}-x86_64.tar.gz";
     url = "https://github.com/GustavoWidman/epitaph-os/releases/download/v${version}/epitaph-x86_64.tar.gz";
@@ -103,7 +103,7 @@ pkgs.runCommand "upstreamer-epitaph-smoke"
       [ $try != 60 ] || fail "no answer after a minute"
       sleep 1
     done
-    grep -q "connections use queues of the kernel" console || fail "the connections are not on queues"
+    grep -q "connections use the kernel's queues" console || fail "the connections are not on queues"
 
     for size in 1024 65536 8388608; do
       curl -sf --http1.1 -o body http://127.0.0.1:8080/$size && cmp body root/www/$size ||

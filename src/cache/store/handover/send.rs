@@ -232,7 +232,7 @@ fn run<M: Meta>(store: Arc<Store<M>>, out: &Outbound, heir: Heir) {
     let socket = &heir.socket;
     let mut to = BufWriter::with_capacity(PIECE, Line { socket, out });
     let told = stream(store, out, &mut to, heir.format == FORMAT);
-    // Not to be written once more.
+    // Dropping `to` would write what is left in its buffer once more.
     let _ = to.into_parts();
     if let Err(e) = told {
         info!("the new process takes no more of the response cache: {e}");

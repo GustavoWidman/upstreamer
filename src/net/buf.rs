@@ -88,12 +88,12 @@ impl BufPool {
     }
     pub fn put(&self, mut buf: BytesMut) {
         buf.clear();
-        // `try_reclaim(n)` returns at once when `n` bytes are spare past the cursor. Otherwise
-        // it calls into `bytes`, which moves the cursor back to the start of a uniquely owned
+        // `try_reclaim(n)` returns at once when `n` bytes are spare past the cursor. Otherwise it
+        // calls into `bytes`, which moves the cursor back to the start of a uniquely owned
         // allocation of at least `n` bytes and fails for a shared one. A request leaves its
-        // buffer's cursor past the bytes it consumed, so the small class is asked first: one
-        // call for a small buffer, and the large class is asked only of a buffer with more
-        // spare than a small one can have unless it grew.
+        // buffer's cursor past the bytes it consumed. Asking for the small class first makes that
+        // one call for a small buffer. The large class is asked only of a buffer with more spare
+        // than a small one can have unless it grew.
         if !buf.try_reclaim(SMALL) {
             return;
         }

@@ -28,7 +28,7 @@ pub(crate) enum Node {
 pub(crate) struct FileEntry {
     pub identity: Content,
     pub variants: [Option<Content>; 3],
-    /// `None` when the mtime is <= 1 (every store path), where a date would lie.
+    /// `None` when the mtime is <= 1, as for every store path, because the date would be false.
     pub last_modified: Option<[u8; 29]>,
     pub mtime: i64,
     pub content_type: &'static str,

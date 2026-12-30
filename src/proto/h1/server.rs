@@ -22,10 +22,10 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 const MAX_DRAIN: u64 = 64 * 1024;
-/// No shorter than the core's tick, which is never further away: the deadline a new
-/// connection sets is then never the core's earliest timer. An earliest timer makes the
-/// runtime wake its own driver when it is set, a write to the driver's eventfd and a spare
-/// `epoll_wait`, two syscalls for each connection that reaches an otherwise quiet core.
+/// At least the core's tick, so the deadline a new connection sets is never the core's earliest
+/// timer. Setting an earliest timer makes the runtime wake its own driver with a write to the
+/// driver's eventfd and a spare `epoll_wait`, two syscalls for each connection that reaches an
+/// otherwise quiet core.
 const REST: Duration = crate::runtime::TICK;
 const LINGER: Duration = Duration::from_secs(2);
 
@@ -222,10 +222,10 @@ fn poll_idle(
             let left = keep_alive.saturating_sub(REST) + watch.left().unwrap_or_default();
             watch.set(Some(left));
         }
-        // A connection that has carried no request is not idle: its client opened it to send
-        // one, which over TLS leaves right behind the handshake and can arrive a moment after
-        // it. Closed before it arrives, that request gets no answer, so the wait goes on for
-        // a while; a client that sends nothing in that time is closed like an idle one.
+        // A connection that has carried no request is not idle. Its client opened it to send one,
+        // which over TLS leaves right behind the handshake and can arrive a moment after it.
+        // Closing before then would leave the request without an answer, so the wait goes on for a
+        // while. A client that sends nothing in that time is closed like an idle one.
         if watch.left().is_none_or(|left| left > LINGER) {
             watch.set(Some(LINGER));
         }
@@ -655,8 +655,8 @@ pub(crate) struct BodyState {
     pending: usize,
     pub expect_continue: bool,
     pub failed: bool,
-    /// What failed the body was its chunk framing: the request is answered 400 before the
-    /// close (RFC 9112 §2.2).
+    /// The body failed for its chunk framing, so the request is answered 400 before the close (RFC
+    /// 9112 §2.2).
     malformed: bool,
 }
 

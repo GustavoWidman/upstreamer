@@ -1,8 +1,8 @@
-//! A handshake uses X25519MLKEM768 if the client has it, else the classical group the client
-//! lists first, for which it has sent a key share. rustls alone would take P-384 from any client
-//! that has it: most of those send a share of X25519 or P-256, so each would be asked for
-//! another ClientHello, a round trip more, and P-384 costs the server over twice the CPU of
-//! everything else in the handshake.
+//! A handshake uses X25519MLKEM768 if the client has it, else the classical group the client lists
+//! first, for which it has sent a key share. rustls alone would take P-384 from any client that has
+//! it. Most of those send a share of X25519 or P-256, so each would be asked for another
+//! ClientHello, a round trip more, and P-384 costs the server over twice the CPU of everything else
+//! in the handshake.
 
 use rustls::crypto::aws_lc_rs::kx_group::{SECP256R1, SECP384R1, X25519, X25519MLKEM768};
 use rustls::crypto::{ActiveKeyExchange, CompletedKeyExchange, SupportedKxGroup};
