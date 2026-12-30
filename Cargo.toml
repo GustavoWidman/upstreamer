@@ -99,6 +99,10 @@ h2 = "0.4.20"
 h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http = "1.5"
+# The gRPC client and server of tests/grpc.rs.
+tonic = { version = "0.14.11", default-features = false, features = ["channel", "server"] }
+tower = { version = "0.5.3", default-features = false, features = ["util"] }
+tokio-stream = "0.1.18"
 # examples/bench-backend.rs
 hyper = { version = "1.12", features = ["server", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
