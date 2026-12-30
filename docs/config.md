@@ -649,11 +649,12 @@ file that is only ever asked for in ranges is never stored, unless the step has 
 
 A successful request with another method than `GET`, `HEAD`, `OPTIONS` and `TRACE`, through any
 `proxy` step of any site, also in an [error route](#error-routes), removes what is stored for its
-URL. So does one that an origin got and never answered, or whose client left before the answer, since the origin may have acted on it. **The URL is the
+URL. So does one that an origin got and never answered, or whose client left before the answer, or
+whose body turned out too large on the way, since the origin may have acted on it. **The URL is the
 one the origin gets**, however the host in it is written (`A.test`, `a.test.` or `a.test:80`). A
-`POST` through a step that rewrites the path, or that sends
-another `Host`, leaves what is stored under the path or the `Host` the client used. What changed
-without such a request is removed with [`upstreamer purge`](#removing-what-is-stored).
+`POST` through a step that rewrites the path, or that sends another `Host`, leaves what is stored
+under the path or the `Host` the client used. What changed without such a request is removed with
+[`upstreamer purge`](#removing-what-is-stored).
 
 A cache in memory starts empty after a restart, and after a reload with another `size`. One on disk
 starts empty after a reload with another `path`. Both outlive an

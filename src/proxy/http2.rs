@@ -193,10 +193,7 @@ pub(super) async fn forward(
                 }
                 Err(failed) => failed,
             };
-            ex.unanswered |= !matches!(
-                failed.error,
-                ProxyError::ClientGone | ProxyError::BodyTooLarge
-            );
+            ex.unanswered |= !matches!(failed.error, ProxyError::ClientGone);
             match failed.link {
                 Some(serial) if after == 0 && failed.replayable(ex, interim) => after = serial,
                 _ => break failed,

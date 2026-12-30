@@ -109,6 +109,8 @@ pub(crate) enum Sent {
     All,
     Interrupted,
     TooLarge,
+    /// The body is too large already, before anything was sent.
+    Nothing,
 }
 
 pub(crate) async fn copy_request(
@@ -122,7 +124,7 @@ pub(crate) async fn copy_request(
     let first = body.buffered()?;
     let n = first.len();
     let Ok(goes) = allowance.raw(first) else {
-        return Ok(Sent::TooLarge);
+        return Ok(Sent::Nothing);
     };
     let wrote = up
         .io
