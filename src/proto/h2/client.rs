@@ -7,8 +7,8 @@ use super::inbox::Inbox;
 use crate::interim;
 use crate::msg::{Fields, Known, ResponseHead, Status};
 use crate::proto::head::{self, Wire};
-use crate::proto::parse_length;
 use crate::proto::trailers::Trailers;
+use crate::proto::{framing_alias, parse_length};
 use bytes::Bytes;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -430,6 +430,8 @@ impl Client {
                     let stated = parse_length(value);
                     malformed = stated.is_none() || length.is_some_and(|n| Some(n) != stated);
                     length = stated;
+                } else {
+                    malformed = framing_alias(name);
                 }
                 head.fields.push_lowercase(name, tag, value, true);
                 if matches!(form, Form::NeverIndexed) {

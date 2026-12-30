@@ -497,6 +497,12 @@ call that either side cancels is cancelled on the other. HTTP/1.1 clients get th
 without its trailers, which gRPC cannot do without. HTTP/2 is served over TLS only, so a gRPC
 client needs a site with `tls`.
 
+A trailer that reads as Content-Length or Transfer-Encoding goes neither way. A client's trailers
+also lose the fields that a proxy step writes (`X-Forwarded-*` and the client address fields) and
+those that a `requestHeaders` step or a proxy step's `headers` of the config edits, in every
+spelling that a server may take for one. Where the config has an auth step, they are dropped
+whole, see [What the origin may believe](#what-the-origin-may-believe).
+
 - The requests of a worker share a connection to the origin, up to as many as the origin takes at
   once (its SETTINGS_MAX_CONCURRENT_STREAMS); another is opened when none has room. `timeouts.idle`
   closes a connection that carries no request, and `timeouts.dial` bounds the wait for one with

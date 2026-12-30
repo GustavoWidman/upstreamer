@@ -103,6 +103,7 @@ pub(crate) fn compile(
         logins: c.logins,
         trust: c.trust,
         identity,
+        request_edits: c.request_edits.into(),
         acme: c.acme.into(),
         regexes: c.regexes.into_iter().map(|(_, r)| r).collect(),
         var_count: c.vars.len() as u16,
@@ -148,6 +149,7 @@ struct Compiler<'s> {
     trust: Option<crate::trust::TrustPlan>,
     acme: Vec<crate::acme::AcmePlan>,
     identity: Option<Vec<Box<[u8]>>>,
+    request_edits: Vec<Box<[u8]>>,
     site: Site,
 }
 
@@ -220,6 +222,7 @@ impl<'s> Compiler<'s> {
             trust: None,
             acme: Vec::new(),
             identity: None,
+            request_edits: Vec::new(),
             site: Site::default(),
         }
     }
@@ -554,6 +557,7 @@ impl<'s> Compiler<'s> {
             A::RequestHeaders(ops) => {
                 let ops = self.header_ops(ops, &at.at("requestHeaders"), scope);
                 self.site.request_ops(&ops);
+                self.edits_requests(&ops);
                 Action::RequestHeaders(ops.into())
             }
             A::Encode(list) => {
@@ -855,6 +859,7 @@ impl<'s> Compiler<'s> {
             forwarding.client = 0;
         }
         let ops = self.header_ops(headers, &at.at("headers"), scope);
+        self.edits_requests(&ops);
         let http2 = matches!(spec, config::ProxySpec::Full(full) if full.http2);
         if http2 && timeouts.tunnel_idle.is_some() {
             self.error(
@@ -873,6 +878,15 @@ impl<'s> Compiler<'s> {
             http2,
             forwarding,
         })
+    }
+
+    fn edits_requests(&mut self, ops: &[HeaderOp]) {
+        for op in ops {
+            let name = crate::msg::folded(&op.name.name);
+            if !self.request_edits.contains(&name) {
+                self.request_edits.push(name);
+            }
+        }
     }
 
     fn forwarding(&self, headers: &BTreeMap<String, Option<String>>) -> Forwarding {

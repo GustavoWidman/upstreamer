@@ -60,6 +60,7 @@ pub(crate) struct Plan {
     pub trust: Option<crate::trust::TrustPlan>,
     pub logins: bool,
     pub identity: Option<crate::auth::Identity>,
+    pub request_edits: Box<[Box<[u8]>]>,
     pub acme: Box<[crate::acme::AcmePlan]>,
     pub regexes: Box<[regex_automata::meta::Regex]>,
     pub var_count: u16,
