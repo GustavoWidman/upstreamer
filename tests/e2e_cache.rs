@@ -2021,6 +2021,55 @@ fn a_change_through_any_step_of_the_site_removes_what_is_stored() {
     }
 }
 
+/// Every site stores in one cache, so the site of the change does not matter, nor how the client
+/// wrote the host.
+#[test]
+fn a_change_through_any_site_and_any_name_of_the_host_removes_what_is_stored() {
+    let origin = Noting::answering(|request| match request.line() {
+        line if line.starts_with("GET") => ok("Cache-Control: max-age=60", "page"),
+        _ => ok("", "done"),
+    });
+    let to = origin.origin.url();
+    let proxy = Proxy::start(json!([
+        { "name": "cached", "hosts": ["test"], "routes": [
+            { "when": { "method": ["GET", "POST"] }, "proxy": { "to": to, "cache": true } },
+            { "error": 503 },
+        ], "errors": [{ "status": [503], "routes": [{ "proxy": to }] }] },
+        { "name": "plain", "hosts": ["plain.test"], "routes": [
+            { "proxy": { "to": to, "headers": { "Host": "test" } } },
+        ] },
+        { "name": "of another host", "hosts": ["other.test"], "routes": [{ "proxy": to }] },
+    ]));
+    let stored = |host: &str| get(&proxy, "/", host).header("age").is_some();
+    for (method, host, removes) in [
+        ("POST", "test", true),
+        ("POST", "TEST", true),
+        ("POST", "test.", true),
+        ("POST", "test:80", true),
+        ("POST", "Test.:80", true),
+        ("POST", "test:8080", false),
+        ("DELETE", "test", true),
+        ("POST", "plain.test", true),
+        ("POST", "other.test", false),
+    ] {
+        get(&proxy, "/", "Host: test");
+        assert!(stored("Host: test"));
+        let change = ask(
+            &proxy,
+            method,
+            "/",
+            &format!("Host: {host}\nContent-Length: 0"),
+        );
+        assert_eq!(change.text(), "done", "{method} {host}");
+        assert_eq!(!stored("Host: test"), removes, "{method} {host}");
+    }
+    for host in ["TEST", "test:80"] {
+        get(&proxy, "/", &format!("Host: {host}"));
+        ask(&proxy, "POST", "/", "Host: test\nContent-Length: 0");
+        assert!(!stored(&format!("Host: {host}")), "{host}");
+    }
+}
+
 #[test]
 fn a_change_that_is_not_answered_removes_what_is_stored() {
     let left = Arc::new(AtomicUsize::new(0));

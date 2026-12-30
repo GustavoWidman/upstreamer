@@ -5,8 +5,8 @@ use crate::config::{Dur, Members, ProxySpec, Size};
 use crate::msg::{HeaderName, Known};
 use crate::plan::template::{Placeholder, Scope};
 use crate::plan::{
-    Action, Block, CLIENT_FIELDS, CachePlan, CachedProxy, DiskSpec, HeaderOp, ProxyPlan, StoreSpec,
-    Template, Terminal, client_field,
+    CLIENT_FIELDS, CachePlan, CachedProxy, DiskSpec, HeaderOp, ProxyPlan, StoreSpec, Template,
+    Terminal, client_field,
 };
 use std::sync::Arc;
 
@@ -123,7 +123,6 @@ impl Compiler<'_> {
             return None;
         }
         self.cache.used = true;
-        self.site.cached = true;
         let CacheSettings {
             ttl,
             stale_while_revalidate,
@@ -178,10 +177,7 @@ impl Compiler<'_> {
             slice,
             status_header: *status_header,
         };
-        Some(Terminal::Cached(Arc::new(CachedProxy {
-            proxy,
-            cache: Some(cache),
-        })))
+        Some(Terminal::Cached(Arc::new(CachedProxy { proxy, cache })))
     }
 
     fn ttl(&mut self, ttl: Option<&Ttl>, at: &Where) -> Box<[(u16, u32)]> {
@@ -345,22 +341,6 @@ fn varying(proxy: &ProxyPlan, before: &[HeaderName]) -> (Box<[usize]>, Vec<Heade
     (keyed.into(), written)
 }
 
-/// In a site with a cached proxy step, makes every plain proxy step invalidate what an unsafe
-/// method changed (RFC 9111 §4.4), whichever step the method went through.
-pub(super) fn invalidating(block: &mut Block) {
-    for step in block.steps.iter_mut() {
-        match &mut step.action {
-            Action::Answer(terminal @ Terminal::Proxy(_), _) => {
-                if let Terminal::Proxy(proxy) = std::mem::replace(terminal, Terminal::Metrics) {
-                    *terminal = Terminal::Cached(Arc::new(CachedProxy { proxy, cache: None }));
-                }
-            }
-            Action::Block(nested) => invalidating(nested),
-            _ => {}
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use crate::config::{self, Format};
@@ -421,7 +401,7 @@ mod tests {
         let Action::Answer(Terminal::Cached(cached), _) = steps.remove(0).action else {
             panic!("a cached step");
         };
-        std::sync::Arc::into_inner(cached).unwrap().cache.unwrap()
+        std::sync::Arc::into_inner(cached).unwrap().cache
     }
 
     #[test]
@@ -443,24 +423,12 @@ mod tests {
     }
 
     #[test]
-    fn a_cached_step_turns_the_other_proxies_of_its_site_into_invalidating_ones() {
-        let routes = json!([
-            { "when": { "path": "/api/*" }, "routes": [{ "proxy": "http://127.0.0.1:2" }] },
-            proxy(json!(true)),
-        ]);
-        let errors = json!([{ "routes": [{ "proxy": "http://127.0.0.1:3" }] }]);
-        let (plan, _) = compiled(json!({}), routes, errors).unwrap();
+    fn a_plan_with_a_cached_step_has_a_store() {
+        let plan = plan(json!({}), json!([proxy(json!(true))]));
         assert_eq!(plan.cache, in_memory(256 << 20));
-        let site = &plan.sites[0];
-        let Action::Block(nested) = &site.routes.steps[0].action else {
-            panic!("a block");
-        };
-        assert!(step(&nested.steps[0]).cache.is_none());
-        let cache = step(&site.routes.steps[1]).cache.as_ref().unwrap();
+        let cache = &step(&plan.sites[0].routes.steps[0]).cache;
         assert_eq!(cache.max_object, 16 << 20);
         assert!(cache.ttl.is_empty() && !cache.status_header);
-        let error = &site.errors[0].routes.steps[0].action;
-        assert!(matches!(error, Action::Answer(Terminal::Proxy(_), _)));
     }
 
     #[test]
@@ -474,7 +442,7 @@ mod tests {
             routes,
         );
         assert_eq!(plan.cache, in_memory(64 << 20));
-        let cache = step(&plan.sites[0].routes.steps[0]).cache.as_ref().unwrap();
+        let cache = &step(&plan.sites[0].routes.steps[0]).cache;
         assert_eq!(*cache.ttl, [(200, 600), (301, 600), (302, 600)]);
         assert_eq!(
             (cache.stale_while_revalidate, cache.stale_if_error),
@@ -609,7 +577,7 @@ mod tests {
             (copy, !cache.keyed.is_empty())
         };
         fn step_of(step: &Step) -> &CachePlan {
-            super::tests::step(step).cache.as_ref().unwrap()
+            &super::tests::step(step).cache
         }
         let (tells, keyed) = (true, true);
         let copy = |value: &str| json!({ "headers": { "X-Copy": value } });
@@ -642,7 +610,7 @@ mod tests {
             routes.push(proxy(json!(true)));
             let plan = plan(json!({}), json!(routes));
             let steps = &plan.sites[0].routes.steps;
-            let cache = step(steps.last().unwrap()).cache.as_ref().unwrap();
+            let cache = &step(steps.last().unwrap()).cache;
             let names = cache
                 .written
                 .iter()

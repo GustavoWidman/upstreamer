@@ -114,16 +114,10 @@ pub(crate) async fn fetch(
                 *resp = pipeline::bare(ex, status);
                 return Ok(());
             }
-            let change = (!is_safe(ex)).then(|| {
-                let url = url(&plan.proxy, ex);
-                let url = Some(ex.arena.get(url).into());
-                Change { core, snap, url }
-            });
-            let asked = origin.ask(ex, body, interim, resp).await;
-            if let Some(change) = change {
-                change.settle(ex, &asked, resp);
+            match is_safe(ex) {
+                true => origin.ask(ex, body, interim, resp).await?,
+                false => origin.change(ex, body, interim, resp).await?,
             }
-            asked?;
             if resp.upgrade.is_some() {
                 ex.cache = None;
             } else if let Some(step) = step {
@@ -140,6 +134,32 @@ pub(crate) async fn fetch(
         }
         (Missed::Handled(..), None) => origin.ask(ex, body, interim, resp).await,
     }
+}
+
+/// Whether `ex`, through a step without `cache`, can change what another step has stored.
+pub(crate) fn may_change(snap: &CoreSnapshot, ex: &Exchange) -> bool {
+    snap.cache.is_some() && !is_safe(ex)
+}
+
+/// Forwards a request that [`may_change`] what is stored for its URL.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn change(
+    core: &Core,
+    snap: &CoreSnapshot,
+    proxy: &ProxyPlan,
+    ex: &mut Exchange,
+    body: RequestBody<'_>,
+    interim: &mut Interim<'_>,
+    log: Option<Started>,
+    resp: &mut Response,
+) -> Result<(), ProxyError> {
+    let origin = Origin {
+        core,
+        snap,
+        proxy,
+        log,
+    };
+    origin.change(ex, body, interim, resp).await
 }
 
 fn is_safe(ex: &Exchange) -> bool {
@@ -253,6 +273,26 @@ impl Origin<'_> {
         }
         forwarded
     }
+
+    /// Removes what is stored for the URL when the origin may have acted on the request (RFC 9111
+    /// §4.4).
+    async fn change(
+        self,
+        ex: &mut Exchange,
+        body: RequestBody<'_>,
+        interim: &mut Interim<'_>,
+        resp: &mut Response,
+    ) -> Result<(), ProxyError> {
+        let url = url(self.proxy, ex);
+        let change = Change {
+            core: self.core,
+            snap: self.snap,
+            url: Some(ex.arena.get(url).into()),
+        };
+        let asked = self.ask(ex, body, interim, resp).await;
+        change.settle(ex, &asked, resp);
+        asked
+    }
 }
 
 /// Whether the origin failed, so that a stale response may stand in for its answer (RFC 5861
@@ -280,7 +320,7 @@ impl<'a> Step<'a> {
             snap,
             cache: snap.cache.as_ref()?,
             plan,
-            rules: plan.cache.as_ref()?,
+            rules: &plan.cache,
         })
     }
 
