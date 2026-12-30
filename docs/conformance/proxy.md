@@ -91,7 +91,7 @@ socket.
 | RFC 9113 §8.3.1: "A server SHOULD treat a request as malformed if it contains a Host header field that identifies an entity that differs from the entity in the ":authority"" | SHOULD | covered | HTTP/2: `conformance_proxy::an_http2_request_whose_host_disagrees_with_its_authority_is_refused`. HTTP/3: `lib::proto::head::tests::a_request_that_names_no_single_authority_is_refused_by_its_protocols_rule` (the h3 client crate cannot send such a request). |
 | RFC 9114 §4.3.1: an intermediary converting HTTP/3 to HTTP/1.1 "MUST create a Host field if one is not present in a request by copying the value of the :authority pseudo-header field" | MUST | covered | `conformance_proxy::http2_and_http3_requests_reach_an_http11_origin_with_host_and_one_cookie` |
 | RFC 9113 §8.2.3: cookie crumbs are joined with `; ` into one field for HTTP/1.1 | MUST | covered | `conformance_proxy::http2_and_http3_requests_reach_an_http11_origin_with_host_and_one_cookie`, both versions |
-| RFC 9112 §2.3: an intermediary "MUST send their own HTTP-version in forwarded messages" | MUST | covered | `conformance_proxy::the_gateway_speaks_its_own_http_version_both_ways`, and the HTTP/2 and HTTP/3 requests above reach the origin as HTTP/1.1 |
+| RFC 9112 §2.3: an intermediary "MUST send their own HTTP-version in forwarded messages" | MUST | covered | `conformance_proxy::the_gateway_speaks_its_own_http_version_both_ways`, and the HTTP/2 and HTTP/3 requests above reach the origin as HTTP/1.1. An origin of a step with `http2` is spoken to in HTTP/2: [http2.md](http2.md#as-a-client) |
 | RFC 9110 §7.2: "A user agent that sends Host SHOULD send it as the first field in the header section of a request" | SHOULD | deviation | Host goes upstream where the client put it, first from every mainstream client. A `headers` edit that sets Host appends it. The order is the HTTP/1.1 writer's, `src/proto/h1/codec.rs`. |
 
 ## Expect: 100-continue
@@ -158,7 +158,7 @@ socket.
 | Requirement | Level | Status | Evidence |
 |---|---|---|---|
 | RFC 9110 §6.5.1: "A recipient MUST NOT merge a trailer field into a header section unless ..." | MUST | covered | Trailers are never merged. Between HTTP/1.1 peers they pass byte for byte: `e2e_proxy::a_chunked_response_passes_through_byte_identical`, `e2e_proxy::a_chunked_request_passes_through_byte_identical` |
-| RFC 9110 §6.5.1: trailers across protocol versions are "in most cases ... simply discarded" | none | deviation | Discarded toward HTTP/2, HTTP/3 and HTTP/1.0 clients, and from HTTP/2 and HTTP/3 request bodies. Forwarding them would need trailer frames in the HTTP/2 and HTTP/3 writers. No `TE: trailers` is sent to an origin, so none is promised that its trailers pass. |
+| RFC 9110 §6.5.1: trailers across protocol versions are "in most cases ... simply discarded" | none | covered | They pass between HTTP/2 or HTTP/3 clients and HTTP/2 origins, with `TE: trailers`: `e2e_http2::a_request_and_its_response_keep_their_trailers_over_http2`, `e2e_http2::an_http3_client_and_an_http2_origin_exchange_trailers_as_they_stream`. Between HTTP/1.1 and another version, and toward HTTP/1.0 clients, they are discarded, and an HTTP/1.1 origin is sent no `TE: trailers`: `e2e_http2::an_http1_client_gets_the_response_without_its_trailers` |
 
 ## Gateway failures and Date
 
