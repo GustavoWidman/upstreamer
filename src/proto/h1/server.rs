@@ -650,7 +650,7 @@ async fn send_file(
     sent: &mut u64,
 ) -> io::Result<()> {
     let sock = match io {
-        Transport::Plain(sock) | Transport::Ktls(sock) => sock,
+        Transport::Plain(sock) => sock,
         Transport::Tls(_) => {
             return send_stream(core, io, buf, head, &mut Body::File(file), false, sent).await;
         }

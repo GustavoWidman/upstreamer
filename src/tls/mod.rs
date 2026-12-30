@@ -1,4 +1,4 @@
-//! TLS: certificates by SNI, the per-core server configs, stateless resumption, kTLS offload,
+//! TLS: certificates by SNI, the per-core server configs, stateless resumption,
 //! and the upstream client config.
 //!
 //! Certificates come from files (NixOS ACME: `/var/lib/acme/<cert>/{fullchain,key}.pem`).
@@ -15,7 +15,6 @@
 
 mod groups;
 mod hkdf;
-pub(crate) mod ktls;
 mod random;
 pub(crate) mod record;
 pub(crate) mod schedule;
@@ -517,7 +516,7 @@ pub(crate) fn server_config(
         None => &[b"h2", b"http/1.1"],
     };
     let mut config = base_server_config(store, tickets, versions, alpn);
-    // The record layer (and kTLS) take the traffic keys over from rustls after the handshake,
+    // The record layer takes the traffic keys over from rustls after the handshake,
     // and the TLS 1.3 traffic secrets as rustls derives them.
     config.enable_secret_extraction = true;
     config.key_log = Arc::new(schedule::Capture);
@@ -745,8 +744,7 @@ impl From<std::io::Error> for TlsError {
 }
 
 /// Server handshake on an accepted socket. Returns a userspace `Transport::Tls` and the
-/// protocol ALPN chose (h2, else HTTP/1.1); offload happens later, see
-/// [`ktls::offload_point`]. A client that has not finished within `timeout` is dropped, which
+/// protocol ALPN chose (h2, else HTTP/1.1). A client that has not finished within `timeout` is dropped, which
 /// closes its socket.
 pub(crate) async fn accept_within(
     mut sock: Socket,

@@ -1,7 +1,7 @@
 //! Bodies. Closed enums rather than a `dyn Body` stream, because each downstream protocol has a
 //! different cheapest way to move each kind of body, and the driver picks it by matching:
 //!
-//! | body \ downstream | h1 cleartext / kTLS            | h1 userspace TLS | h2 / h3          |
+//! | body \ downstream | h1 cleartext                   | h1 userspace TLS | h2 / h3          |
 //! |-------------------|--------------------------------|------------------|------------------|
 //! | `Bytes`           | one writev with the head       | encrypt + write  | DATA frames      |
 //! | `File`            | sendfile(2)                    | pread + write    | pread -> DATA    |
