@@ -9,7 +9,6 @@ use super::disk::{Job, Matches, Stream};
 use super::index::{Joined, MAX_VARIANTS, Slot, Used};
 use super::segment::Extent;
 use super::{Meta, Object, Phase, Store};
-use smallvec::smallvec;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
@@ -381,7 +380,7 @@ impl<M: Meta> FillGuard<M> {
         {
             return false;
         }
-        let slots = index.slots.entry(self.uri).or_insert_with(|| smallvec![]);
+        let slots = index.slots.entry(self.uri).or_default();
         let old = |s: &Slot<M>| s.answers(&self.key, matches);
         while let Some(at) = slots.iter().position(old) {
             replaced.push(slots.remove(at));

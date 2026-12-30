@@ -138,7 +138,7 @@ impl Drop for Busy {
 }
 
 struct Resolved {
-    addrs: SmallVec<[SocketAddr; 4]>,
+    addrs: SmallVec<SocketAddr, 4>,
     at: Instant,
 }
 
@@ -375,7 +375,7 @@ impl Pools {
     }
 
     /// The addresses `id`'s name resolved to, while they are fresh.
-    pub fn resolved(&self, id: OriginId, epoch: Epoch) -> Option<SmallVec<[SocketAddr; 4]>> {
+    pub fn resolved(&self, id: OriginId, epoch: Epoch) -> Option<SmallVec<SocketAddr, 4>> {
         let slot = self.slot(id, epoch)?;
         let resolved = slot.resolved.as_ref()?;
         (resolved.at.elapsed() < NAME_TTL).then(|| resolved.addrs.clone())
@@ -383,7 +383,7 @@ impl Pools {
 
     /// Remembers what `id`'s name resolved to (the address that took a connection first), or
     /// forgets it with `None` after none did.
-    pub fn remember(&self, id: OriginId, epoch: Epoch, addrs: Option<SmallVec<[SocketAddr; 4]>>) {
+    pub fn remember(&self, id: OriginId, epoch: Epoch, addrs: Option<SmallVec<SocketAddr, 4>>) {
         if let Some(mut slot) = self.slot(id, epoch) {
             slot.resolved = addrs.map(|addrs| Resolved {
                 addrs,

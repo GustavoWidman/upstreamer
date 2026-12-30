@@ -533,7 +533,7 @@ impl Chunked {
     pub fn decode(
         &mut self,
         input: &[u8],
-        out: &mut smallvec::SmallVec<[Range<usize>; 4]>,
+        out: &mut smallvec::SmallVec<Range<usize>, 4>,
     ) -> Result<(usize, bool), ParseError> {
         Ok(match self.advance(input, |r| out.push(r), |_| {})? {
             Some(end) => (end, true),

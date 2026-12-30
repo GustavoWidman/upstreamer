@@ -972,7 +972,7 @@ impl<'s> Compiler<'s> {
     ) -> Option<FilesPlan> {
         let at = at.at("files");
         let root = self.root(&spec.root, &at.at("root"), scope)?;
-        let mut precompressed: SmallVec<[Encoding; 3]> = SmallVec::new();
+        let mut precompressed: SmallVec<Encoding, 3> = SmallVec::new();
         for &e in &spec.precompressed {
             let e = Encoding::from(e);
             if !precompressed.contains(&e) {

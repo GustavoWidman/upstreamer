@@ -506,7 +506,7 @@ fn bit(tag: Known) -> u64 {
 pub(crate) struct Checkpoint {
     table: usize,
     buf: usize,
-    live: SmallVec<[u64; 4]>,
+    live: SmallVec<u64, 4>,
 }
 
 fn trim_ows(v: &[u8]) -> &[u8] {
@@ -907,7 +907,8 @@ impl Fields {
 
     /// The fields as they are now, for [`Fields::rollback`].
     pub fn checkpoint(&self) -> Checkpoint {
-        let mut live = SmallVec::from_elem(0u64, self.table.len().div_ceil(64));
+        let mut live = SmallVec::new();
+        live.resize(self.table.len().div_ceil(64), 0);
         for (i, f) in self.table.iter().enumerate() {
             live[i / 64] |= u64::from(f.live) << (i % 64);
         }
@@ -1222,7 +1223,7 @@ fn normalize(out: &mut Vec<u8>, start: usize) -> Option<Span> {
     if out.get(start) != Some(&b'/') {
         return None;
     }
-    let mut stack: SmallVec<[(u32, u32); 32]> = SmallVec::new();
+    let mut stack: SmallVec<(u32, u32), 32> = SmallVec::new();
     let mut trailing = false;
     let mut pos = start;
     while pos < end {

@@ -17,7 +17,7 @@ use std::cell::Cell;
 /// Origins earlier attempts of this request used. A retry prefers any other eligible origin;
 /// when none is left, it may reuse one (a pool of one retries its own origin on a fresh
 /// connection).
-pub(crate) type Tried = SmallVec<[OriginId; 4]>;
+pub(crate) type Tried = SmallVec<OriginId, 4>;
 
 /// Per-core state of one pool, indexed by `PoolId` of the core's current plan.
 #[derive(Default)]

@@ -440,12 +440,12 @@ fn vary_accept_encoding(fields: &mut Fields) {
     if fields.has_token(Known::Vary, TOKEN) || fields.has_token(Known::Vary, b"*") {
         return;
     }
-    let mut vary: SmallVec<[u8; 128]> = SmallVec::new();
+    let mut vary: SmallVec<u8, 128> = SmallVec::new();
     for value in fields.values_known(Known::Vary).filter(|v| !v.is_empty()) {
-        vary.extend_from_slice(value);
-        vary.extend_from_slice(b", ");
+        vary.extend_from_slice_copy(value);
+        vary.extend_from_slice_copy(b", ");
     }
-    vary.extend_from_slice(TOKEN);
+    vary.extend_from_slice_copy(TOKEN);
     fields.set_known(Known::Vary, &vary);
 }
 

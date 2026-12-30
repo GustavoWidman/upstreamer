@@ -102,7 +102,7 @@ impl Tracker {
     pub fn decode(
         &mut self,
         input: &[u8],
-        data: &mut SmallVec<[Range<usize>; 4]>,
+        data: &mut SmallVec<Range<usize>, 4>,
     ) -> Result<usize, ParseError> {
         if self.framing == Framing::Chunked && !self.ended {
             let (taken, ended) = self.chunked.decode(input, data)?;
@@ -256,7 +256,7 @@ pub(crate) async fn copy_response(
     close: bool,
 ) -> RelayEnd {
     let UpstreamBody { conn, track, .. } = body;
-    let mut data: SmallVec<[Range<usize>; 4]> = SmallVec::new();
+    let mut data: SmallVec<Range<usize>, 4> = SmallVec::new();
     // The last read filled every record it was given (see `relay_records`).
     let mut filled_records = false;
     loop {
@@ -454,7 +454,7 @@ impl Part<'_> {
         close: bool,
     ) -> io::Result<u64> {
         let mut size = [0u8; 18];
-        let mut slices: SmallVec<[IoSlice<'_>; 6]> = SmallVec::new();
+        let mut slices: SmallVec<IoSlice<'_>, 6> = SmallVec::new();
         match rewrite {
             Rewrite::Raw => {
                 slices.push(IoSlice::new(self.head));
@@ -492,7 +492,7 @@ pub(crate) fn framed<'a>(
     chunked: bool,
     last: bool,
     size: &'a mut [u8; 18],
-) -> SmallVec<[IoSlice<'a>; 5]> {
+) -> SmallVec<IoSlice<'a>, 5> {
     let mut slices = SmallVec::new();
     slices.push(IoSlice::new(head));
     if chunked && !data.is_empty() {
@@ -514,7 +514,7 @@ pub(crate) fn take_data(
     track: &mut Tracker,
     buf: &mut BytesMut,
 ) -> Result<Option<Bytes>, ParseError> {
-    let mut data: SmallVec<[Range<usize>; 4]> = SmallVec::new();
+    let mut data: SmallVec<Range<usize>, 4> = SmallVec::new();
     let taken = track.decode(buf, &mut data)?;
     let mut raw = buf.split_to(taken);
     Ok(match data.as_slice() {
