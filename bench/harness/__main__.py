@@ -202,8 +202,6 @@ def cmd_serve(a: argparse.Namespace) -> None:
     pin_harness(profile)
     net.ports_free("origin", net.origin_host, (t.ORIGIN_PORT, t.ORIGIN_PORT2))
     runner.origin = Origin(profile, session.dir, net)
-    # One server start per feature set: the core scenarios share one config, each feature
-    # scenario has its own.
     configs: dict[frozenset, list] = {}
     for sc in pick_scenarios(a.scenarios):
         reason = server.not_applicable_reason(sc)
@@ -232,7 +230,6 @@ def cmd_serve(a: argparse.Namespace) -> None:
                 shown = reason
                 own = RunSpec(server, sc, profile, "closed", None, 0, 0, 0)
                 if sc.cached and reason is None:
-                    # Objects no request asked for before, so the first pass shows them stored.
                     fresh = (i + 1) * CACHE_OBJECTS
                     try:
                         passes = runner.fill_cache(own, run_dir, fresh)

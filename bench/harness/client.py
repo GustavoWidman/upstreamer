@@ -71,42 +71,28 @@ from .scenarios import Capability, lookup
 from .servers import registry
 from .tools import tool
 
-# Each protocol: the capability a server needs, and the scenario whose probe shows it ready.
 PROTOCOLS = {
     "h1": (Capability.TLS, "h1-tls"),
     "h2": (Capability.H2, "h2-tls"),
     "h3": (Capability.H3, "h3"),
 }
 SUSTAINED_SHARE = 0.95
-# The share of a run's requests that may fail before the run does: 99.99% must succeed.
 ERROR_SHARE_MAX = 1e-4
 SLO_P99_MS = 1000
-# On a path with delay or loss, the latency limit is this many times the request p99 of the
-# client against its own sink on the cell, and never under SLO_P99_MS.
 SLO_FLOOR_FACTOR = 2
-# On a path with delay or loss, the client may lag its schedule by this share of a round trip.
 LAG_RTT_SHARE = 1 / 20
-# A send lag p99 over this share of the latency limit can decide whether a rate is sustained.
 LAG_LIMIT_SHARE = 1 / 20
-# The share of the datagrams sent to it that the client's sockets may drop.
 DATAGRAM_DROPS_MAX = 1e-4
 # A server's first flight, RFC 6928 and RFC 9002: ten segments, doubling every round trip.
 INITIAL_WINDOW = 10 * 1448
-# What a response's head and framing add to its body, about.
 HEAD_BYTES = 300
 STREAM_HEAD_BYTES = 50
-# The trace's largest response: bench/client/inputs.json caps every type at 4 MiB. A delayed
-# path's drain allows a session at most this many bytes beyond the base drain.
 DRAIN_BYTES_MAX = 4 * 2**20
 READY_TIMEOUT = 45.0
-# Seconds a run's load settles before its window opens, and seconds of load that warm up a server
-# started for one run.
 WARMUP_S = 3.0
 WARM_S = 3.0
 CLIENT_INVALID = INVALID | {"loadgen_behind", "loadgen_dropped"}
-# A valid run that missed the completions or the latency limit: the server's limit.
 UNSUSTAINED = frozenset({"rate_missed", "slo_missed"})
-# PSS and cgroup memory are sampled this often through the measured window.
 MEMORY_INTERVAL_S = 0.5
 
 
@@ -368,7 +354,6 @@ def usage_of(a: CpuSnapshot, b: CpuSnapshot, cpus, cpu_s: float | None, sa=None,
         out["cpu_s"] = cpu_s
         out["util"] = cpu_s / capacity
     if sa and sb:
-        # Softirqs raised per second on these CPUs: where the path's packet and timer work ran.
         out["softirqs_per_s"] = {
             name: round(sum(sb[name][c] - sa[name][c] for c in cpus) / (b.at - a.at)) for name in sa
         }
@@ -490,7 +475,6 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
     record["cpu_us_per_request"] = {
         "client": result["window"]["cpu_us_per_request"] or None,
         "proxy": per(proxy_cpu),
-        # The far end: the origin behind a proxy, or the sink in a direct run.
         "far": per(far_cpu),
     }
     if record["cpu_us_per_request"]["proxy"]:
@@ -534,7 +518,6 @@ def run_one(ctx: dict, protocol: str, rate: float, rep: int) -> dict:
         flags.append("foreign_load")
     if scope and usage["proxy"]["steal_frac"] > PROXY_STEAL_MAX:
         flags.append("steal")
-    # Without a limit for the cell, a delayed path's run takes its own p99 as the floor.
     p99 = m["latency_us"]["request"].get("p99")
     limit = ctx.get("slo_p99_ms") or slo_p99_ms(path, None if p99 is None else p99 / 1e3)
     record["slo_p99_ms"] = limit

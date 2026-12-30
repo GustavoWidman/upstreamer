@@ -33,11 +33,7 @@ class Context:
     cert_and_key: Path
     www: Path
     pkg: Path
-    # The run's scenario; a scenario with features renders the server's feature template.
     scenario: Scenario | None = None
-    # The proxy's listening address, the origin's address, and the address client requests
-    # arrive from (the trusted peer of the scenarios behind a trusted proxy). All three are
-    # 127.0.0.1 on loopback; the network module gives each its own on a namespaced path.
     host: str = t.HOST
     origin_host: str = t.HOST
     client_host: str = t.HOST
@@ -104,28 +100,17 @@ class Server:
     launches: bool = True
     version_override: str | None = None
     meta: dict = field(default_factory=dict)
-    # Features this server has an equivalent of, the reason for each it lacks, and the
-    # template (with `feature_values` filling its feature placeholders) for a scenario that
-    # turns any on. A scenario without features always renders `template`, byte for byte.
     features: frozenset[Feature] = frozenset()
     feature_na: dict[Feature, str] = field(default_factory=dict)
-    # The reason for each scenario only this server lacks, by scenario name.
     scenario_na: dict[str, str] = field(default_factory=dict)
     feature_template: str | None = None
     feature_values: Callable[[Context], dict[str, str]] = lambda ctx: {}
     feature_tuning: tuple[str, ...] = ()
     metrics_path: str = METRICS_PATH
-    # Features and protocols whose implementation the vendor calls unfinished, with what it says;
-    # the report marks the cells.
     experimental: dict[Feature | C, str] = field(default_factory=dict)
-    # The program that runs the cache scenarios, where the usual one has no cache built in.
     cache_tool: str | None = None
-    # Whether its cache keeps the compressed body, so that a hit costs no compression, or keeps the
-    # origin's and compresses each hit; None for a server that does not compress what it caches.
     stores_compressed: bool | None = None
-    # A cache rather than a general proxy: it runs the cache scenarios and nothing else.
     cache_only: bool = False
-    # A control of the page loads: it runs those and nothing else, and only when named.
     control: bool = False
 
     @property

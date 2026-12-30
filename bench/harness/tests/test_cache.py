@@ -57,7 +57,6 @@ class Validity(unittest.TestCase):
         self.assertEqual(flags("h1", 0), ["work_mismatch"])
 
     def test_the_report_never_ranks_such_a_run(self):
-        # Not even with a flag beside it that the report otherwise falls back on.
         for extra in ([], ["loadgen_saturated"], ["steal"]):
             [group] = report.summarize([record(["cache_missed", *extra])])["groups"]
             self.assertEqual(group["servers"]["nginx"]["n"], 0, extra)
@@ -72,9 +71,7 @@ class Validity(unittest.TestCase):
             return row["median"], row["fallback"], row["invalid"]
 
         bounded = ["loadgen_saturated"]
-        # The two fastest runs are the bounded ones: the slowest alone would be no median.
         self.assertEqual(row((100.0, []), (120.0, bounded), (110.0, bounded)), (110.0, "loadgen_bound", 2))
-        # A bounded run above the median cannot move it, whatever the server could have done.
         self.assertEqual(row((100.0, []), (105.0, []), (120.0, bounded)), (105.0, None, 1))
         self.assertEqual(row((100.0, []), (120.0, ["loadgen_saturated", "errors"])), (100.0, None, 1))
         self.assertEqual(row((100.0, []), (90.0, ["steal"])), (100.0, None, 1))

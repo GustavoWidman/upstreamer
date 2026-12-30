@@ -201,7 +201,7 @@ def process_seconds(root: Path = CGROUP_ROOT) -> float:
     for stat in root.glob("*/cpu.stat"):
         try:
             total += usage_seconds(stat.parent)
-        except OSError:  # The group ended.
+        except OSError:
             continue
     return total
 

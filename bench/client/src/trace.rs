@@ -177,7 +177,6 @@ pub struct Summary {
     pub slow_sessions: u64,
     pub users: u64,
     pub response_bytes: u64,
-    /// Requests per connection: how many sessions have each k.
     pub k: BTreeMap<u32, u64>,
     pub k_mean: f64,
     pub k_mean_expected: f64,
@@ -189,10 +188,8 @@ pub struct Header {
     pub format: String,
     pub protocol: Protocol,
     pub seed: u64,
-    /// Offered requests per second: sessions arrive at rate / E[k].
     pub rate: f64,
     pub duration_s: f64,
-    /// Seconds over which arrivals rise evenly from none to the rate.
     pub ramp_s: f64,
     pub path_template: String,
     pub summary: Summary,
@@ -224,7 +221,6 @@ pub fn generate(
     let mut readers = Rng::new(seed, "readers");
 
     let kinds: Vec<(Kind, &TypeInputs)> = inputs.types.iter().map(|(k, t)| (*k, t)).collect();
-    // Users in the order they first appeared, with their first start and cookie size.
     let mut users: Vec<(u64, u32)> = Vec::new();
     let mut sessions = Vec::new();
     let mut summary = Summary {
@@ -241,7 +237,6 @@ pub fn generate(
     };
     let gap_us = (inputs.return_gap_s * 1e6) as u64;
     let end_us = (duration_s * 1e6) as u64;
-    // The time at which a constant rate would have brought as many arrivals.
     let mut even = 0.0f64;
     let mut next_id = 0u64;
     loop {
@@ -255,7 +250,6 @@ pub fn generate(
         if t_us >= end_us {
             break;
         }
-        // Users whose first session started at least the gap ago form a prefix of `users`.
         let eligible = users.partition_point(|&(first, _)| first + gap_us <= t_us);
         let wants_return = users_rng.unit() <= inputs.returning_share;
         let pick = users_rng.below(eligible.max(1) as u64) as usize;
@@ -409,7 +403,6 @@ mod tests {
             let at = |s: &&Session| (from..to).contains(&(s.t_us as f64 / 1e6));
             t.sessions.iter().filter(at).count() as f64 / per_s
         };
-        // The area under the line from 0 at 0 s to 1 at 2 s, then 1 for each second.
         for (from, to, want) in [
             (0.0, 1.0, 0.25),
             (1.0, 2.0, 0.75),
@@ -442,9 +435,6 @@ mod tests {
         assert!(t.sessions.windows(2).all(|w| w[0].t_us <= w[1].t_us));
     }
 
-    /// Mean response bytes per type that inputs.json's tails are fitted to: the median desktop
-    /// home page's bytes of the type over its requests of the type (Web Almanac 2025, Page
-    /// Weight, Figure 14.6 and the data sheet of Figure 14.33), and the five types together.
     const MEAN_KIB: [(Kind, f64); 5] = [
         (Kind::Html, 22.0 / 3.0),
         (Kind::Css, 82.0 / 8.0),
@@ -474,7 +464,6 @@ mod tests {
             (mix - MIX_MEAN_KIB).abs() / MIX_MEAN_KIB < 0.10,
             "mix: mean {mix:.2} KiB, published {MIX_MEAN_KIB:.2} KiB"
         );
-        // The same mix drawn as a trace: requests pick a type by share, then a size.
         let t = generate(&inputs, Protocol::H2, 9, 20_000.0, 60.0, 0.0);
         let s = &t.header.summary;
         let drawn = s.response_bytes as f64 / s.requests as f64 / 1024.0;

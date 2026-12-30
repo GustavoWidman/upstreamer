@@ -1,6 +1,3 @@
-//! HTTP/2 over TLS with the `h2` crate: the first request alone, standing for the document,
-//! then the rest together, as many at a time as the server's stream limit allows.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
@@ -36,8 +33,6 @@ fn kind(e: &h2::Error) -> ErrorKind {
     }
 }
 
-/// Awaits one response and reads its body, releasing flow-control credit as it reads (at the
-/// session's pace for a slow reader, which holds the server to that rate).
 async fn exchange(
     resp: h2::client::ResponseFuture,
     expected: u64,
@@ -74,7 +69,6 @@ fn record(rec: &Rc<RefCell<Recorder>>, intended: Instant, outcome: Result<u64, E
     }
 }
 
-/// Requests of a burst built between two yields.
 const BURST_YIELD: usize = 16;
 
 pub async fn session(shard: &Rc<Shard>, s: &Session, rec: &Rc<RefCell<Recorder>>) {
@@ -126,19 +120,13 @@ pub async fn session(shard: &Rc<Shard>, s: &Session, rec: &Rc<RefCell<Recorder>>
     }
 
     let intended = Instant::now();
-    // Each stream records its own outcome the moment it completes.
     let mut streams = tokio::task::JoinSet::new();
     let open = Rc::new(std::cell::Cell::new(0usize));
     let mut limited = false;
     for (j, r) in s.requests[1..].iter().enumerate() {
-        // Building a request costs microseconds and a burst can hold hundreds: hand the thread
-        // back now and then so it starts the sessions that fall due meanwhile.
         if j > 0 && j % BURST_YIELD == 0 {
             tokio::task::yield_now().await;
         }
-        // Once a request waits for a free stream, the server's stream limit holds back every
-        // request after it; that wait is the server's and shows in their latency. Send lag
-        // counts only the requests the client could send at once.
         limited |= open.get() >= client.current_max_send_streams();
         client = match client.ready().await {
             Ok(c) => c,

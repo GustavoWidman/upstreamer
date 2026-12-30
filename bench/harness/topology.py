@@ -35,11 +35,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 HOST = "127.0.0.1"
-# Shifts every port, so two harness instances can probe configs side by side.
-# Never measure while another instance runs: they would share CPUs.
 _OFFSET = int(os.environ.get("BENCH_PORT_OFFSET", "0"))
 ORIGIN_PORT = 18080 + _OFFSET
-# The origin's second address, for the scenarios that balance over two origins.
 ORIGIN_PORT2 = 18081 + _OFFSET
 H1_PORT = 19080 + _OFFSET
 TLS_PORT = 19443 + _OFFSET
@@ -90,17 +87,9 @@ class Profile:
     origin: tuple[int, ...]
     loadgen: tuple[int, ...]
     description: str
-    # Added to the load generator for client-heavy scenarios (full TLS
-    # handshakes cost the client about as much as the server).
     spare: tuple[int, ...] = ()
-    # CPUs the harness process pins itself to; empty leaves it unpinned.
     harness: tuple[int, ...] = ()
-    # CPUs of the client's sink, which runs without a proxy; empty takes the proxy's and the
-    # origin's. The client's ceiling is only the client's if the sink outlasts it.
     sink: tuple[int, ...] = ()
-    # Task CPU, in cores, other processes may use: before a run starts (quiet
-    # gate) and during its measured window (else the run is flagged
-    # foreign_load and re-queued).
     quiet_cores_max: float = 1.0
     foreign_cores_max: float = 1.5
 

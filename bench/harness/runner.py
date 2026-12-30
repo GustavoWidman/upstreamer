@@ -51,26 +51,18 @@ PROXY_IDLE_MAX = 0.10
 PROXY_FOREIGN_MAX = 0.10
 PROXY_STEAL_MAX = 0.05
 QUIET_WAIT_MAX_S = 3600
-# A run starts once at most this many of the proxy's ports are held by connections an earlier
-# run closed, of the 28,232 Linux hands out by default.
 PORTS_HELD_MAX = 500
 # Linux frees the port of a closed connection after 60 s.
 PORTS_WAIT_MAX_S = 75
-# Flags that say the host, not the server, moved the number: such runs are
-# invalid and re-queued at the end of the matrix.
 NOISE = frozenset({"foreign_load", "steal"})
-# The emulated network lost packets the path profile did not ask for (network.py).
 NETWORK = frozenset({"packet_drops", "netem_overdrop"})
 INVALID = (
     frozenset({"errors", "work_mismatch", "cache_missed", "loadgen_saturated", "loadgen_failed"}) | NOISE | NETWORK
 )
 RATE_MISS = 0.95
 READY_TIMEOUT = 45.0
-# Each origin address of a balanced scenario must take at least this share of the requests.
 BALANCE_SHARE_MIN = 0.2
-# Requests whose answers are read whole before the window of a scenario with an encoding.
 ANSWERS = 16
-# Passes over a cache scenario's objects before a server that still asks the origin fails.
 CACHE_FILL_PASSES_MAX = 10
 # The longest a pass may take on a path without delay. caddy is the slowest to fill: its plugin
 # searches a list of every key stored so far each time it stores a response.
@@ -129,7 +121,6 @@ class Origin:
         self.profile = profile
         self.net = net or Network()
         host = self.net.origin_host
-        # A check may have the origin write every request target it serves to a file.
         extra = ["--log-targets", str(log_targets)] if log_targets else []
         self.scope = Scope(
             "origin",
@@ -276,7 +267,6 @@ def fill_pass(scenario: Scenario, workdir: Path, net: Network, host: str, first:
         with out.open("wb") as f:
             procs.append((subprocess.Popen(net.argv("client", argv), stdout=f, stderr=subprocess.STDOUT,
                                            stdin=subprocess.DEVNULL, cwd=workdir), out, requests))
-    # A round trip per request, and per response its bytes at the path's rate.
     longest = max(requests for _, _, requests in procs)
     deadline = time.monotonic() + FILL_TIMEOUT_S + longest * net.profile.transfer_s(scenario.response_bytes)
     try:
@@ -519,7 +509,7 @@ class Runner:
             else:
                 record.update(self._measure(spec, scope, run_dir, answer))
             record["status"] = "ok"
-        except Exception as e:  # one broken run must not stop an unattended matrix
+        except Exception as e:
             record["status"] = "failed"
             record["failure"] = f"{type(e).__name__}: {e}"
             record["valid"] = False
@@ -634,7 +624,6 @@ class Runner:
             per = (result.body_bytes if result.body_bytes is not None else result.bytes) / result.requests
             exact = result.body_bytes is not None
             if sc.encoding:
-                # wrk's script held every response to the size of the checked answer.
                 off = not exact or result.mismatched
             else:
                 off = abs(per - sc.response_bytes) > 0.01 * sc.response_bytes + 1 if exact else per < sc.response_bytes
@@ -668,8 +657,6 @@ class Runner:
         if spec.server.launches:
             if spec.mode == "closed" and usage["proxy"]["idle_frac"] > PROXY_IDLE_MAX:
                 flags.append("proxy_below_saturation")
-            # In open loop the proxy's vCPUs are mostly idle, and other tasks
-            # using that idle time do not displace the proxy.
             if spec.mode == "closed" and usage["proxy"]["foreign_frac"] > PROXY_FOREIGN_MAX:
                 flags.append("foreign_load")
             if usage["proxy"]["steal_frac"] > PROXY_STEAL_MAX:

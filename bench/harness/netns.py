@@ -340,7 +340,6 @@ def capture(a: argparse.Namespace) -> int:
         ready = {key.fd for key, _ in sel.select(0.2)}
         if 0 in ready and not os.read(0, 4096):
             listening = False
-        # Read whatever is queued, also after stdin closed, so no sent frame is left behind.
         while True:
             try:
                 data, addr = s.recvfrom(1 << 17)

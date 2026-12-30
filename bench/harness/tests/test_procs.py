@@ -27,7 +27,7 @@ class Pinning(unittest.TestCase):
         self.addCleanup(patch.stop)
         scope = object.__new__(procs.Scope)
         scope.role, scope.cpus = "proxy", cpus
-        scope.pids = lambda: [*allowed, 99]  # 99 ended before it was read
+        scope.pids = lambda: [*allowed, 99]
         return scope
 
     def test_lists_as_linux_writes_them(self):
@@ -58,7 +58,6 @@ class ForeignCores(unittest.TestCase):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         root = Path(d.name)
-        # The root's own count has the kernel's work in it.
         (root / "cpu.stat").write_text("usage_usec 999000000\nuser_usec 0\n")
         for name, seconds in groups.items():
             (root / name).mkdir()

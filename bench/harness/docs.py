@@ -23,7 +23,6 @@ PROTOCOL_NAMES = {"h1": "HTTP/1.1 over TLS", "h2": "HTTP/2", "h3": "HTTP/3"}
 PATH_NAMES = {"lan": "same network", "inet": "40 ms away", "inet-tail": "80 ms away, 0.2% loss"}
 TYPE_ORDER = ("html", "css", "font", "js", "image")
 OWN = "upstreamer"
-# The cache scenarios, as the page calls them.
 CACHE_TITLES = (
     ("cache-h1", "1 KiB, HTTP/1.1 without TLS"),
     ("cache-h1-many", f"1 KiB, one of {CACHE_OBJECTS:,}, HTTP/1.1 without TLS"),
@@ -34,9 +33,7 @@ CACHE_TITLES = (
     ("cache-gzip", "64 KiB page compressed with gzip, HTTP/1.1 over TLS"),
     ("cache-1m", "1 MiB, HTTP/1.1 over TLS"),
 )
-# The other servers whose cache is in files.
 FILE_CACHES = ("nginx", "httpd")
-# The load tools of the version table, with what each drives.
 LOAD_TOOLS = (
     ("client", "page loads (`bench/client`)"),
     ("wrk", "HTTP/1.1"),
@@ -81,7 +78,6 @@ def _figure(name: str, alt: str) -> list[str]:
             "</picture>", ""]
 
 
-# A result to compare: (value, shown as, whether it is a lower bound).
 Result = tuple[float, str, bool]
 
 
@@ -298,7 +294,6 @@ def mix_section(inputs: dict | None) -> list[str]:
     return lines
 
 
-# The tables of a mix cell: title, metric, format, scale.
 CELL_TABLES = (
     ("Request p99, in ms", "request_p99_ms", ",.1f", 1.0),
     ("Proxy CPU per request, in µs", "proxy_cpu_us_per_req", ",.1f", 1.0),

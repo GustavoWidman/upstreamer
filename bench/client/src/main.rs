@@ -38,7 +38,6 @@ fn die(msg: impl std::fmt::Display) -> ! {
     std::process::exit(2);
 }
 
-/// `--flag value` pairs.
 fn flags(args: &[String], known: &[&str]) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let mut it = args.iter();
@@ -71,7 +70,6 @@ fn need<T: std::str::FromStr>(f: &HashMap<String, String>, name: &str) -> T {
     get(f, name).unwrap_or_else(|| die(format!("--{name} is required")))
 }
 
-/// A comma list of CPUs and ranges: `7,8,10-15`.
 fn cpus(spec: &str) -> Vec<usize> {
     let mut out = Vec::new();
     for part in spec.split(',').filter(|p| !p.is_empty()) {
@@ -85,7 +83,6 @@ fn cpus(spec: &str) -> Vec<usize> {
     out
 }
 
-/// Source addresses: a comma list, or an IPv4 range written `10.71.0.3-252`.
 fn sources(spec: &str) -> Vec<IpAddr> {
     let mut out = Vec::new();
     for part in spec.split(',').filter(|p| !p.is_empty()) {

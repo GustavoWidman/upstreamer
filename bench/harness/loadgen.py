@@ -27,9 +27,7 @@ from .topology import H1_PORT, HOST, STATIC_PORT, TLS_PORT
 # send them to the proxy's address.
 SNI = "localhost"
 IDLE_HOLD_S = 10
-# How many requests a wrk thread draws before it starts its sequence of objects again.
 OBJECT_DRAWS = 1 << 17
-# Connections that fill a cache, each with its share of the objects.
 FILL_CLIENTS = 16
 
 
@@ -61,7 +59,6 @@ def h2load_flags(scenario: Scenario) -> list[str]:
     if scenario.encoding:
         flags += ["-H", f"accept-encoding: {scenario.encoding}"]
     if scenario.key_header:
-        # h2load sends fixed headers: the run has one client key.
         flags += ["-H", f"{scenario.key_header}: {client_key(scenario.key_header, 0)}"]
     return flags
 
@@ -107,7 +104,6 @@ class LoadResult:
     body_bytes: int | None
     latency: Latency
     errors: Errors
-    # Responses other than the one the plan expects; only a scenario with an encoding looks.
     mismatched: int = 0
     notes: list[str] = field(default_factory=list)
 
@@ -166,8 +162,6 @@ end
     if scenario.close_per_request:
         lines.append('wrk.headers["Connection"] = "close"')
     if scenario.key_header:
-        # Every request carries the next of CLIENT_KEYS client keys, each wrk thread starting
-        # at its own offset. The requests are formatted once, in init; request() only picks one.
         keys = ", ".join(f'"{client_key(scenario.key_header, k)}"' for k in range(CLIENT_KEYS))
         lines.append(
             f"""
@@ -193,8 +187,6 @@ end
 """
         )
     if scenario.objects > 1:
-        # Each thread draws its own fixed sequence of objects up front, object k with weight
-        # k^-CACHE_SKEW, and request() only walks it.
         lines.append(
             f"""
 local requests = {{}}

@@ -12,52 +12,41 @@ from enum import StrEnum
 class Capability(StrEnum):
     """What a server must support to run a scenario."""
 
-    H1 = "h1"  # HTTP/1.1 cleartext reverse proxy
-    TLS = "tls"  # HTTP/1.1 over TLS 1.3 reverse proxy
-    H2 = "h2"  # HTTP/2 over TLS (ALPN) reverse proxy
-    H3 = "h3"  # HTTP/3 over QUIC reverse proxy
-    STATIC = "static"  # file server over TLS + HTTP/2
+    H1 = "h1"
+    TLS = "tls"
+    H2 = "h2"
+    H3 = "h3"
+    STATIC = "static"
 
 
 class Feature(StrEnum):
     """A proxy feature a scenario turns on. A server runs the scenario only when it has an
     equivalent of every feature in it; otherwise the cell is n/a with the server's reason."""
 
-    LB_ROUND_ROBIN = "lb-round-robin"  # two origin addresses, taken in turn
-    LB_LEAST = "lb-least"  # two origin addresses, fewest requests in flight
-    LB_HASH = "lb-hash"  # two origin addresses, consistent hash of the client key header
-    HEALTH = "health"  # active health probes of every origin address
-    LIMIT_CLIENT = "limit-client"  # a rate limit with one bucket per client key, never rejecting
-    LIMIT_CONST = "limit-const"  # a rate limit with one bucket for every request, never rejecting
-    METRICS = "metrics"  # request metrics collected and scraped during the run
-    TRUSTED = "trusted"  # the client address taken from X-Forwarded-For of a trusted peer
-    CACHE = "cache"  # responses stored on their first request and answered from the store
-    GZIP = "gzip"  # responses compressed with gzip for a client that accepts it
+    LB_ROUND_ROBIN = "lb-round-robin"
+    LB_LEAST = "lb-least"
+    LB_HASH = "lb-hash"
+    HEALTH = "health"
+    LIMIT_CLIENT = "limit-client"
+    LIMIT_CONST = "limit-const"
+    METRICS = "metrics"
+    TRUSTED = "trusted"
+    CACHE = "cache"
+    GZIP = "gzip"
 
 
 LB = frozenset({Feature.LB_ROUND_ROBIN, Feature.LB_LEAST, Feature.LB_HASH})
 
-# The header a client key travels in, and how many distinct keys the load generator cycles
-# through. wrk sends a different key on each request; h2load sends a fixed header, so an HTTP/2
-# scenario has one key for the whole run.
 CLIENT_HEADER = "X-Client"
 CLIENT_KEYS = 1024
-# Per-key and whole-step rates far above anything the host can drive (about 200k req/s), so no
-# request is refused and the limiter's bookkeeping is what the scenario measures. 1M/s is the
-# highest rate upstreamer accepts.
 LIMIT_CLIENT_RATE = 1_000_000
 LIMIT_CONST_RATE = 1_000_000
 METRICS_PATH = "/metrics"
 METRICS_SCRAPE_S = 5
 HEALTH_PATH = "/bytes/2"
 HEALTH_INTERVAL_S = 10
-# The distinct objects of the scenario that spreads its requests, and the exponent of the Zipf
-# distribution they follow: Breslau et al. (INFOCOM 1999) fitted 0.64 to 0.83 to six proxy traces.
 CACHE_OBJECTS = 10_000
 CACHE_SKEW = 0.8
-# The most requests of a cache scenario's timed window the origin may see, as a share of those
-# answered. Every object is stored before the window and stays fresh past its end, so a cache
-# that works sends none; at one in a thousand, misses costing ten hits each move the number by 1%.
 CACHE_ORIGIN_SHARE_MAX = 0.001
 
 
@@ -69,9 +58,9 @@ def client_key(header: str, k: int) -> str:
 
 
 class Endpoint(StrEnum):
-    H1 = "h1"  # cleartext listener, proxies to the origin
-    TLS = "tls"  # TLS listener (TCP h1/h2, UDP h3), proxies to the origin
-    STATIC = "static"  # TLS listener serving files from the static root
+    H1 = "h1"
+    TLS = "tls"
+    STATIC = "static"
 
 
 class Protocol(StrEnum):
@@ -102,14 +91,9 @@ class Scenario:
     close_per_request: bool = False
     idle: bool = False
     client_heavy: bool = False
-    # Overrides the protocol's default load generator (wrk for HTTP/1.1,
-    # h2load for HTTP/2 and HTTP/3).
     loadgen: str | None = None
     features: frozenset[Feature] = frozenset()
-    # The request header that carries the client key (CLIENT_HEADER, or X-Forwarded-For for
-    # a scenario behind a trusted proxy); None sends none.
     key_header: str | None = None
-    # How many objects a cache scenario requests; more than one are drawn by CACHE_SKEW.
     objects: int = 1
 
     @property
@@ -300,9 +284,6 @@ def _h1_feature(
 ALL_FEATURES = {Feature.LB_ROUND_ROBIN, Feature.HEALTH, Feature.LIMIT_CLIENT, Feature.METRICS, Feature.TRUSTED}
 
 FEATURE_SCENARIOS = (
-    # The reference for the scenarios that send a client key: plain h1 with the same header, so
-    # a keyed feature's ratio to it measures the feature, not the extra header every request
-    # carries. No feature, so every server runs it with its usual config.
     _h1_feature(
         "h1-hdr",
         f"h1 with the {CLIENT_HEADER} header ({CLIENT_KEYS} values), no feature",
@@ -371,8 +352,6 @@ def _cached(
     )
 
 
-# Responses answered from a cache filled before the timed window. Connections and streams are
-# those of the scenario that proxies the same response, so the two compare.
 CACHE_SCENARIOS = (
     _cached("cache-h1", "h1, one 1 KiB response from the cache", Endpoint.H1, Protocol.H1, SMALL, 256),
     _cached("cache-h1-tls", "h1-tls, one 1 KiB response from the cache", Endpoint.TLS, Protocol.H1, SMALL, 256),
@@ -397,7 +376,6 @@ CACHE_SCENARIOS = (
 )
 SCENARIOS |= {s.name: s for s in CACHE_SCENARIOS}
 
-# Scenarios that exist only to prove the harness, never part of the matrix.
 CHECKS = {
     s.name: s
     for s in (

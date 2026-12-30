@@ -1,10 +1,6 @@
-//! What the operating system provides: CPU pinning, the process's CPU time, a timer precise
-//! to microseconds, and source-address binding that leaves port choice to connect().
-
 use std::net::SocketAddr;
 use std::time::Instant;
 
-/// Pins the calling thread to one CPU. Linux only; elsewhere threads stay unpinned.
 pub fn pin(cpu: usize) -> std::io::Result<()> {
     #[cfg(target_os = "linux")]
     unsafe {
@@ -39,12 +35,10 @@ pub struct Usage {
     pub user_s: f64,
     pub system_s: f64,
     pub max_rss_bytes: u64,
-    /// Context switches: waits (the thread blocked or went idle) and preemptions.
     pub voluntary_switches: i64,
     pub involuntary_switches: i64,
 }
 
-/// CPU time and context switches of every thread of this process.
 pub fn usage() -> Usage {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
@@ -67,7 +61,6 @@ pub struct ThreadUsage {
     pub involuntary: i64,
 }
 
-/// CPU time and context switches of the calling thread. Linux only; elsewhere zero.
 pub fn thread_usage() -> ThreadUsage {
     #[cfg(target_os = "linux")]
     {
@@ -232,7 +225,6 @@ pub fn socket(
 mod tests {
     use super::*;
 
-    /// A sender that fills the window with datagrams of `bytes` before anyone reads loses none.
     fn held(bytes: usize) {
         let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let sock = socket(peer.local_addr().unwrap(), None, socket2::Type::DGRAM).unwrap();
@@ -251,7 +243,6 @@ mod tests {
 
     #[test]
     fn a_socket_holds_its_window() {
-        // QUIC's smallest full datagram and the largest on a path of 1,500 bytes.
         held(1200);
         held(1472);
     }

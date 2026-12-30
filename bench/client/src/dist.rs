@@ -1,8 +1,3 @@
-//! Seeded random streams and the distributions a trace draws from.
-//!
-//! The generator is xoshiro256** seeded through SplitMix64, written out here so a seed gives
-//! the same trace on every platform and with every version of every dependency.
-
 use serde::{Deserialize, Serialize};
 
 pub struct Rng([u64; 4]);
@@ -15,15 +10,12 @@ fn splitmix(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// A 64-bit mix of `x`, for values that must follow from an id alone (a user's address slot).
 pub fn mix(x: u64) -> u64 {
     let mut s = x;
     splitmix(&mut s)
 }
 
 impl Rng {
-    /// The stream named `stream` of a seed: each attribute of a trace draws from its own, so
-    /// changing one distribution leaves every other draw as it was.
     pub fn new(seed: u64, stream: &str) -> Self {
         let mut s = seed
             ^ stream.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
@@ -50,7 +42,6 @@ impl Rng {
         result
     }
 
-    /// Uniform on (0, 1]: never 0, so its logarithm and inverse powers are finite.
     pub fn unit(&mut self) -> f64 {
         ((self.next_u64() >> 11) + 1) as f64 / (1u64 << 53) as f64
     }
@@ -64,11 +55,6 @@ impl Rng {
     }
 }
 
-/// A distribution given by quantile points: linear in log(1 + x) between points and from
-/// (0, 0) to the first point, Pareto above the last point, capped at `cap`. The Pareto index is
-/// `tail_alpha` when given, else the one the last two points imply. Published size tables stop
-/// at p90, and the index their last two points imply sets the mean, which the table does not
-/// constrain: `tail_alpha` fits the tail to a published mean instead.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Quantiles {
     pub quantiles: Vec<(f64, f64)>,
@@ -121,7 +107,6 @@ impl Quantiles {
         } else if let Some(alpha) = self.tail_alpha {
             last_x * ((1.0 - last_q) / (1.0 - u)).powf(1.0 / alpha)
         } else if q.len() >= 2 && q[q.len() - 2].1 > 0.0 && last_x > q[q.len() - 2].1 {
-            // Survival (x_last / x)^alpha past the last point, through the last two points.
             let (prev_q, prev_x) = q[q.len() - 2];
             let alpha = ((1.0 - last_q) / (1.0 - prev_q)).ln() / (prev_x / last_x).ln();
             last_x * ((1.0 - last_q) / (1.0 - u)).powf(1.0 / alpha)
@@ -136,8 +121,6 @@ impl Quantiles {
     }
 }
 
-/// Requests per connection: 1 with probability `one`, else a Pareto tail from 2 with index
-/// `alpha`, floored and capped at `max`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PerConnection {
     pub one: f64,
@@ -161,7 +144,6 @@ impl PerConnection {
         (k.min(self.max as f64) as u32).max(2)
     }
 
-    /// The exact mean, which sets the session rate that gives a requested request rate.
     pub fn mean(&self) -> f64 {
         if self.max == 1 {
             return 1.0;
@@ -200,7 +182,6 @@ mod tests {
             cap: 1e9,
             tail_alpha: Some(2.0),
         };
-        // Survival 0.1 * (10000 / x)^2: 0.01 at x = 10000 * sqrt(10).
         assert!((q.at(0.99) - 10000.0 * 10f64.sqrt()).abs() < 1e-6);
         assert_eq!(q.at(0.5).round(), 1000.0);
         q.tail_alpha = None;

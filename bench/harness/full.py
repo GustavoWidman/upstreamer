@@ -28,7 +28,6 @@ from .scenarios import SCENARIOS
 from .schedule import IDLE_RUN_S, Gate, climb_s, micro_s, parse_deadline
 from .servers import registry
 
-# Runs re-queued because the host disturbed them, as a share of the runs.
 REQUEUE_SHARE = 0.10
 MICRO_WARMUP_S = 3
 MICRO_DURATION_S = 10
@@ -116,8 +115,6 @@ def build(a) -> dict:
                    if c.key not in calib_done]
 
     def rates_of(path: str, protocol: str):
-        # An uncalibrated cell plans with a full ladder of placeholder rates; its climbs are
-        # planned again once calibration wrote the ladder.
         return ladder.rungs(data, profile.name, path, protocol) or [0.0] * ladder.RUNGS
 
     mix_done = mix.completed([r for r in prior if r.get("label") == a.label and r.get("profile") == profile.name])
@@ -196,7 +193,6 @@ def cmd_full(a, prepare_upstreamer, write_report) -> None:
         raise SystemExit(f"this machine is not ready for the {profile.name} layout: " + "; ".join(wrong))
     prepare_upstreamer(b["servers"], a)
 
-    # 1. netcheck
     if b["to_check"]:
         if gate.allows(sum(netcheck.path_s(p) for p in b["to_check"])):
             session = Session(a.out, a.repo, f"{a.label}-netcheck")
@@ -207,7 +203,6 @@ def cmd_full(a, prepare_upstreamer, write_report) -> None:
             failed = [r for r in results if not r["ok"]]
             if failed:
                 raise SystemExit(f"netcheck failed ({len(failed)} checks, {session.dir / 'netcheck.json'}): fix the path first")
-    # 2. calibration
     if b["uncalibrated"] and not stopped():
         st = mix.settings(a, f"{a.label}-calibration", profile)
         mix.calibrate(st, b["uncalibrated"], a.reps, a.calibrate_from, ladder.CALIBRATION_STEPS, b["ladders"], gate,
@@ -215,11 +210,9 @@ def cmd_full(a, prepare_upstreamer, write_report) -> None:
         b = build(a)
         if b["uncalibrated"] and not stopped():
             raise SystemExit("calibration found no ladder for " + ", ".join(f"{p} {x}" for p, x in b["uncalibrated"]))
-    # 3. mix ladders
     if b["climbs"] and not stopped():
         st = mix.settings(a, a.label, profile)
         mix.run_climbs(st, [c for c in b["climbs"] if c.rates[0] > 0], gate)
-    # 4. to 6. micro-scenarios, cache scenarios, then idle-tls
     servers = b["servers"] + ([registry()["direct"]] if "all" in split(a.servers) else [])
 
     def skip(prof, rep, sc, server) -> bool:

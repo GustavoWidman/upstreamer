@@ -1,25 +1,3 @@
-//! Open-loop replay of a trace.
-//!
-//! The sessions are split over worker threads by user, so every session of a user, and its
-//! ticket, stays on one thread. Each thread is pinned to one of the load generator's CPUs and
-//! runs a single-threaded runtime. Its scheduler starts each session at the instant the trace
-//! gives, whatever the sessions before it are doing: the offered load never waits for the
-//! server.
-//!
-//! Latency runs from each request's intended send time: the session's start for its first
-//! request; for a later HTTP/1.1 request, when its predecessor completed; for the later HTTP/2
-//! and HTTP/3 requests, which go together, when the first completed. A slow server therefore
-//! shows in the latency of every request it delays, not only in the one it served late
-//! (coordinated omission). Send lag is how late the client itself was at each instant the
-//! schedule fixes: from a session's start to when it opened the socket, from an HTTP/1.1
-//! request's intended instant to when it was written, and from an HTTP/2 or HTTP/3 burst's
-//! intended instant to when its first request was handed to the connection. The burst's later
-//! requests follow as fast as the client builds them, one after another as a browser does; their
-//! delay is reported apart as burst lag and costs the client CPU, not schedule. A request the
-//! server's stream limit holds back waits for the server, not the client, so its wait is in its
-//! latency and in neither lag. Only sessions that start at or after the warm-up count;
-//! responses that complete inside the measured window count towards CPU per request.
-
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -38,17 +16,14 @@ use crate::trace::{Protocol, Session, Trace};
 pub struct Config {
     pub target: SocketAddr,
     pub sni: String,
-    /// `host:port` for Host and :authority.
     pub authority: String,
     pub sources: Vec<IpAddr>,
     pub cpus: Vec<usize>,
     pub threads: usize,
     pub warmup: Duration,
     pub drain: Duration,
-    /// Sessions in flight per thread beyond which a new one is not started.
     pub max_sessions: usize,
     pub lag_limit_us: u64,
-    /// Report task polls and scheduler wake-ups this many microseconds long or late (0: off).
     pub stall_us: u64,
 }
 
@@ -78,7 +53,6 @@ pub fn store_quic_ticket(user: u64, ticket: Vec<u8>) {
 
 pub fn tls_connector(protocol: Protocol) -> SslConnector {
     let mut b = SslConnector::builder(SslMethod::tls()).expect("TLS context");
-    // The benchmark's certificate is self-signed; every server is treated alike.
     b.set_verify(SslVerifyMode::NONE);
     let alpn: &[u8] = if protocol == Protocol::H2 {
         b"\x02h2"
@@ -110,7 +84,6 @@ pub fn tls_configure(
     Ok(c)
 }
 
-/// What one worker thread shares between its sessions.
 pub struct Shard {
     pub cfg: std::sync::Arc<Config>,
     pub protocol: Protocol,
@@ -137,7 +110,6 @@ impl Shard {
     }
 }
 
-/// `window` is what a session's socket can hold (`sys::udp_window`).
 pub fn quic_config(window: u64) -> quiche::Config {
     let mut c = quiche::Config::new(quiche::PROTOCOL_VERSION).expect("QUIC config");
     c.verify_peer(false);
@@ -164,8 +136,6 @@ pub fn quic_config(window: u64) -> quiche::Config {
     c
 }
 
-/// One session's record. Requests that never completed when it is dropped, because the run's
-/// drain period ended, count as timeouts.
 pub struct Recorder {
     shard: Rc<Shard>,
     pub measured: bool,
@@ -186,7 +156,6 @@ impl Recorder {
         }
     }
 
-    /// A request of a burst after its first: see `Stats::burst_lag`.
     pub fn burst_lag(&self, intended: Instant) {
         if self.measured {
             let us = Instant::now()
@@ -200,7 +169,6 @@ impl Recorder {
         }
     }
 
-    /// The send lag of the session's start, when the client opens its socket.
     pub fn start_lag(&self) {
         if self.measured {
             let us = Instant::now()
@@ -248,7 +216,6 @@ impl Recorder {
         }
     }
 
-    /// A completed response that was not a 2xx of the requested size.
     pub fn bad(&mut self, kind: ErrorKind) {
         self.done += 1;
         if self.measured {
@@ -256,7 +223,6 @@ impl Recorder {
         }
     }
 
-    /// Every request not yet completed fails for `kind`.
     pub fn fail_rest(&mut self, kind: ErrorKind) {
         let n = self.total - self.done;
         self.done = self.total;
@@ -308,7 +274,6 @@ async fn session(shard: Rc<Shard>, s: Session, start: Instant) {
     }
 }
 
-/// Counts a session the client could not start: every request is an overload error.
 fn overloaded(shard: &Rc<Shard>, s: &Session, start: Instant) {
     let mut rec = Recorder {
         shard: shard.clone(),
@@ -348,7 +313,6 @@ async fn run_shard(shard: Rc<Shard>, sessions: Vec<Session>, t0: Instant, end: I
     while tasks.join_next().await.is_some() {}
 }
 
-/// Measured sessions of the trace as the trace has them, to compare with what happened.
 fn planned(sessions: &[Session], warmup_us: u64) -> Value {
     let mut k: BTreeMap<String, u64> = BTreeMap::new();
     let (mut n, mut requests, mut returning, mut bytes) = (0u64, 0u64, 0u64, 0u64);
@@ -376,7 +340,6 @@ pub fn run(trace: Trace, cfg: Config, trace_path: &str) -> Value {
         per[(s.user % threads as u64) as usize].push(s);
     }
     let cfg = std::sync::Arc::new(cfg);
-    // A lead time for every thread to start before the first session is due.
     let t0 = Instant::now() + Duration::from_millis(300);
     let window = (t0 + cfg.warmup, t0 + duration);
     let end = window.1 + cfg.drain;

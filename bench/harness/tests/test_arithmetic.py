@@ -30,7 +30,6 @@ class Ladder(unittest.TestCase):
         self.assertEqual(ladder.missing(data, "fleet", ["lan"], ["h1", "h2"]), [])
 
     def test_a_gap_closes_in_three_runs(self):
-        # Whatever a server's limit in a gap between two rungs, three halvings find it to about 5%.
         for low, high in ((32000, 48000), (24000, 32000)):
             for limit in range(low, high, 250):
                 held, failed, runs = low, high, 0
@@ -46,7 +45,6 @@ class Ladder(unittest.TestCase):
         b = [(1000, True), (2000, True), (4000, False)]
         self.assertEqual(ladder.client_ceiling([a, b]), 2000)
         self.assertEqual(ladder.client_ceiling([a]), 4000)
-        # A rate counts only with every rate below it sustained.
         self.assertEqual(ladder.client_ceiling([[(1000, True), (2000, False), (4000, True)]]), 1000)
         self.assertIsNone(ladder.client_ceiling([a, [(1000, False)]]))
 
@@ -62,7 +60,6 @@ class Ladder(unittest.TestCase):
 class Sustained(unittest.TestCase):
     def test_rule(self):
         self.assertTrue(sustained([]))
-        # The client's lag is in the latencies already, so it alone fails no run.
         self.assertTrue(sustained(["origin_saturated", "proxy_below_saturation", "loadgen_lagged"]))
         for f in ("errors", "work_mismatch", "loadgen_saturated", "loadgen_failed", "loadgen_behind", "loadgen_dropped",
                   "rate_missed", "slo_missed", "foreign_load", "steal", "packet_drops", "netem_overdrop"):
@@ -113,10 +110,8 @@ class DelayedPath(unittest.TestCase):
 
     def test_completion_is_the_windows_against_an_ideal_server(self):
         for p in (self.lan, self.inet):
-            # 90% is a miss, whatever the sessions completed later and however low the latency.
             self.assertEqual(judged(p, 1000, window=900), ["rate_missed"])
             self.assertEqual(judged(p, 1000, window=960, ok=900), [])
-            # What the path itself keeps out of the window is not the server's.
             self.assertEqual(judged(p, 1000, window=900, ideal=920), [])
         self.assertIsNone(client.completed_share(self.inet, result(window=0), 0))
 
@@ -143,13 +138,9 @@ class DelayedPath(unittest.TestCase):
             s = {"t_us": 1_000_000, "requests": [{"bytes": b} for b in sizes]}
             return [round((at - 1) / 0.04, 6) for at in client.completions(protocol, 0.04, s)]
 
-        # Two round trips connect over TCP and TLS 1.3, one over QUIC; a small response takes one.
         self.assertEqual(done("h1", 1000, 1000, 1000), [3, 4, 5])
-        # The first request goes alone, the rest together.
         self.assertEqual(done("h2", 1000, 1000, 1000), [3, 4, 4])
         self.assertEqual(done("h3", 1000, 1000, 1000), [2, 3, 3])
-        # Ten segments, then twenty, then forty: 100 KB take four round trips, and the window they
-        # opened carries the next response at once.
         self.assertEqual(done("h1", 100_000, 100_000), [5, 6])
         self.assertEqual(done("h2", 1000, 10_000, 100_000), [3, 4, 7])
         with tempfile.TemporaryDirectory() as d:
@@ -157,8 +148,6 @@ class DelayedPath(unittest.TestCase):
             lines = [{"format": "x"}] + [{"t_us": t, "requests": [{"bytes": 100}] * n}
                                          for t, n in ((1_900_000, 3), (9_810_000, 4), (9_950_000, 1))]
             trace.write_text("".join(json.dumps(x) + "\n" for x in lines))
-            # The first session's requests complete at 2.02, 2.06 and 2.10 s, the second's at 9.93,
-            # 9.97, 10.01 and 10.05 s, the third's at 10.07 s. Without delay the last two sessions count.
             self.assertEqual(client.ideal_completions(trace, "h1", 0.04, 2, 10), 5)
             self.assertEqual(client.ideal_completions(trace, "h1", 0.0, 2, 10), 5)
 
@@ -172,19 +161,14 @@ class DelayedPath(unittest.TestCase):
 
     def test_delayed_drain_covers_the_last_session(self):
         mib4 = self.tail.transfer_s(4 * 2**20)
-        # 40 round trips at 80 ms and 4 MiB at half of 1448 B / 80 ms * 1.22 / sqrt(0.002).
         self.assertAlmostEqual(mib4, 3.2 + 4 * 2**20 / (1448 / 0.08 * 1.22 / 0.002**0.5 / 2), places=6)
         self.assertAlmostEqual(mib4, 20.19, places=2)
-        # A session ending inside the window needs no more than the base drain.
         self.assertEqual(client.drain_s(self.tail, [(2.0, 10_000)], 10, 10), 10)
         self.assertEqual(client.drain_s(self.tail, [], 10, 10), 10)
-        # The latest finish decides, from its start, not the largest session.
         need = 9.0 + self.tail.transfer_s(500_000) - 10
         got = client.drain_s(self.tail, [(2.0, 2_000_000), (9.0, 500_000)], 10, 10)
         self.assertAlmostEqual(got, 10 + max(need, 2.0 + self.tail.transfer_s(2_000_000) - 10))
-        # Never more than the trace's largest response takes.
         self.assertAlmostEqual(client.drain_s(self.tail, [(9.9, 50 * 2**20)], 10, 10), 10 + mib4)
-        # Without loss, only the 40 round trips: 1.6 s at 40 ms, whatever the bytes.
         self.assertAlmostEqual(client.drain_s(self.inet, [(9.9, 4 * 2**20)], 10, 10), 10 + 9.9 + 1.6 - 10)
         self.assertAlmostEqual(client.drain_s(self.inet, [(5.0, 50 * 2**20)], 10, 10), 10)
 
@@ -217,7 +201,6 @@ class Deadline(unittest.TestCase):
         g = Gate(deadline=1100.0, clock=lambda: clock[0])
         self.assertTrue(g.allows(60))
         self.assertFalse(g.allows(120))
-        # Once a run did not fit, a shorter one does not start either: no reordering.
         self.assertFalse(g.allows(10))
         self.assertTrue(g.closed)
 
@@ -252,8 +235,6 @@ class Deadline(unittest.TestCase):
         lan, inet, tail = path_profile("lan"), path_profile("inet"), path_profile("inet-tail")
         for worst in (True, False):
             self.assertEqual(climb_s(6, worst, lan), climb_s(6, worst))
-        # The worst case waits what 4 MiB takes on top of the base drain; the expected half of it.
-        # Without loss that is the 40 round trips alone.
         for p, extra in ((inet, 1.6), (tail, tail.transfer_s(4 * 2**20))):
             self.assertAlmostEqual(climb_s(6, True, p) - climb_s(6, True), 6 * extra)
             self.assertAlmostEqual(climb_s(6, False, p) - climb_s(6, False), 3 * extra)

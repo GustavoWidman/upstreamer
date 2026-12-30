@@ -35,8 +35,6 @@ static BODY_BYTES_IN: AtomicU64 = AtomicU64::new(0);
 static BODY_BYTES_OUT: AtomicU64 = AtomicU64::new(0);
 static NON_GET_REQUESTS: AtomicU64 = AtomicU64::new(0);
 const MAX_LISTEN: usize = 4;
-/// Requests per address after the first. The first address's share is `REQUESTS` minus
-/// these, so a single-address origin does no extra counting.
 static LISTENER_REQUESTS: [AtomicU64; MAX_LISTEN] = [const { AtomicU64::new(0) }; MAX_LISTEN];
 static LISTENERS: OnceLock<usize> = OnceLock::new();
 static TARGETS: OnceLock<std::sync::Mutex<std::fs::File>> = OnceLock::new();
@@ -48,7 +46,6 @@ fn payload() -> &'static [u8] {
 
 const MAX_PAGE: usize = 1 << 20;
 
-/// The words of the pages. Those near the front come up most, as in real text.
 const WORDS: &str = "the of and to in a is that for it as was with be by on not he this are or his from at \
     which but have an had they you were their one all we can her has there been if more when will would who so \
     no out up into them then she some about its him two time could only new other these may also after first any \
@@ -62,15 +59,12 @@ const WORDS: &str = "the of and to in a is that for it as was with be by on not 
     service report section market window letter kitchen garden bridge answer station village mountain harbour \
     library teacher engine paper picture";
 
-/// An HTML list of articles, the same in every process: markup that repeats around text that does
-/// not, so that gzip makes it about four to five times smaller. A page is its first bytes.
 fn page() -> &'static [u8] {
     static PAGE: OnceLock<Vec<u8>> = OnceLock::new();
     PAGE.get_or_init(|| {
         let words: Vec<&str> = WORDS.split_whitespace().collect();
         let mut state = 1u64;
         let mut below = move |n: usize| {
-            // xorshift64
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
@@ -214,14 +208,11 @@ struct Head {
     close: bool,
     expect_continue: bool,
     response_bytes: Option<usize>,
-    /// The id of a cacheable object, which selects the caching fields of its response.
     object: Option<u64>,
-    /// Whether the body is a page's text.
     html: bool,
     counted: bool,
 }
 
-/// The id and the body size of `/cache/<id>/<n>` and `/page/<id>/<n>`, and whether it is a page.
 fn cacheable(path: &str) -> Option<(u64, usize, bool)> {
     let (rest, html, most) = match path.strip_prefix("/page/") {
         Some(rest) => (rest, true, MAX_PAGE),
