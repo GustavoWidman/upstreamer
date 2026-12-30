@@ -427,6 +427,7 @@ pub(crate) struct Field {
     pub tag: Known,
     pub live: bool,
     pub clean: bool,
+    guarded: bool,
     told: Told,
 }
 
@@ -529,6 +530,7 @@ impl Fields {
             tag,
             live: true,
             clean,
+            guarded: false,
             told: Told::No,
         });
     }
@@ -805,6 +807,20 @@ impl Fields {
     pub fn append_known(&mut self, tag: Known, value: &[u8]) {
         debug_assert!(tag != Known::Other, "append other fields by name");
         self.line(tag.name(), tag, value, false);
+    }
+
+    pub fn guard_last(&mut self) {
+        if let Some(field) = self.table.last_mut() {
+            field.guarded = true;
+        }
+    }
+
+    pub fn live_guarded(&self) -> impl Iterator<Item = (&[u8], &[u8], Known, bool)> + '_ {
+        let live = self.table.iter().filter(|f| f.live);
+        live.map(|f| {
+            let (name, value) = (f.name.get(&self.buf), f.value.get(&self.buf));
+            (name, value, f.tag, f.guarded)
+        })
     }
 
     pub fn live(&self) -> impl Iterator<Item = (&[u8], &[u8], Known)> + '_ {
@@ -1138,6 +1154,8 @@ pub(crate) struct RequestHead {
     host: Span,
     target: Target,
     judged: bool,
+    /// The client sent `Host` or a pseudo-header field as one that no table may hold.
+    pub guarded: bool,
     others: Vec<Span>,
 }
 
@@ -1154,6 +1172,7 @@ impl Default for RequestHead {
             host: Span::default(),
             target: Target::Original,
             judged: false,
+            guarded: false,
             others: Vec::new(),
         }
     }
@@ -1175,6 +1194,7 @@ impl RequestHead {
         self.host = Span::default();
         self.target = Target::Original;
         self.judged = false;
+        self.guarded = false;
         self.others.clear();
     }
 

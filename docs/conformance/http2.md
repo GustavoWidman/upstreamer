@@ -199,7 +199,7 @@ The decoder keeps a dynamic table of 4,096 octets, the default SETTINGS_HEADER_T
 | §5.2 Huffman padding longer than 7 bits, not of the EOS code's high bits, or holding EOS | MUST | covered | h2spec: hpack/5.2/1 to hpack/5.2/3 |
 | §6.1 "The index value of 0 ... MUST be treated as a decoding error" | MUST | covered | h2spec: hpack/6.1/1 |
 | §6.3 a size update above SETTINGS_HEADER_TABLE_SIZE "MUST be treated as a decoding error" | MUST | covered | h2spec: hpack/6.3/1 |
-| §6.2.3 an intermediary re-encoding with HPACK "MUST" keep a never-indexed literal never indexed | MUST | not applicable | requests go on over HTTP/1.1; responses come from HTTP/1.1 origins |
+| §6.2.3 an intermediary re-encoding with HPACK "MUST" keep a never-indexed literal never indexed | MUST | covered | towards an HTTP/2 origin and back, in heads and trailers. `lib::proto::h2::tests::a_request_field_that_no_table_may_hold_is_known_as_one`, `lib::proto::h2::client::tests::a_field_that_no_table_may_hold_stays_out_of_them` |
 | §7.1.3 a field that guards a secret stays out of the tables | none | untested | Set-Cookie is sent as a never-indexed literal (`Encoder::sensitive`, called from `Engine::send_head`) |
 
 ## RFC 8441: extended CONNECT

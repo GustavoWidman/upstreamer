@@ -114,6 +114,13 @@ fn static_name(name: &[u8]) -> usize {
 
 const ENTRY_OVERHEAD: usize = 32;
 
+#[derive(Clone, Copy)]
+pub(super) enum Form {
+    Judged(Judged),
+    Literal,
+    NeverIndexed,
+}
+
 pub(super) const TABLE_SIZE: usize = 4096;
 
 #[derive(Clone, Copy)]
@@ -325,13 +332,13 @@ impl Decoder {
         block: &[u8],
         mut emit: impl FnMut(&[u8], &[u8]),
     ) -> Result<(), Malformed> {
-        self.decode_judged(block, |name, value, _| emit(name, value))
+        self.decode_forms(block, |name, value, _| emit(name, value))
     }
 
-    pub fn decode_judged(
+    pub fn decode_forms(
         &mut self,
         block: &[u8],
-        mut emit: impl FnMut(&[u8], &[u8], Option<Judged>),
+        mut emit: impl FnMut(&[u8], &[u8], Form),
     ) -> Result<(), Malformed> {
         let mut pos = 0;
         let mut fields = false;
@@ -339,13 +346,13 @@ impl Decoder {
             if first & 0x80 != 0 {
                 let index = integer(block, &mut pos, 7)?;
                 let (name, value, judged) = self.indexed(index)?;
-                emit(name, value, judged);
+                emit(name, value, judged.map_or(Form::Literal, Form::Judged));
                 fields = true;
             } else if first & 0xc0 == 0x40 {
                 let (name, value) = self.literal(block, &mut pos, 6)?;
                 let value = text(value, block, &self.scratch);
                 let judged = Judged::of(self.text(name, block), value);
-                emit(self.text(name, block), value, Some(judged));
+                emit(self.text(name, block), value, Form::Judged(judged));
                 let name = match name {
                     Text::Table(index) => Name::Entry(index),
                     name => Name::Bytes(text(name, block, &self.scratch)),
@@ -360,7 +367,11 @@ impl Decoder {
                 self.table.set_max(max);
             } else {
                 let (name, value) = self.literal(block, &mut pos, 4)?;
-                emit(self.text(name, block), self.text(value, block), None);
+                let form = match first & 0x10 {
+                    0 => Form::Literal,
+                    _ => Form::NeverIndexed,
+                };
+                emit(self.text(name, block), self.text(value, block), form);
                 fields = true;
             }
         }

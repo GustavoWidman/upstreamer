@@ -1,4 +1,4 @@
-use super::super::tests::{data, frame, headers, settings, window_update};
+use super::super::tests::{data, frame, guarded, headers, settings, window_update};
 use super::*;
 use smallvec::SmallVec;
 
@@ -65,8 +65,12 @@ impl Origin {
 
     fn open(&mut self, ends: bool) -> u32 {
         let mut lines = Vec::new();
-        put_line(&mut lines, b":method", |out| out.extend_from_slice(b"POST"));
-        put_line(&mut lines, b":path", |out| out.extend_from_slice(b"/"));
+        put_line(&mut lines, b":method", false, |out| {
+            out.extend_from_slice(b"POST")
+        });
+        put_line(&mut lines, b":path", false, |out| {
+            out.extend_from_slice(b"/")
+        });
         let expect = Expect {
             max_head: 16 * 1024,
             max_fields: 100,
@@ -419,4 +423,54 @@ fn a_goaway_and_a_refusal_name_the_unprocessed_requests() {
     origin.sends(&headers(3, &OK, true)).unwrap();
     assert_eq!(origin.answer(slots[1]), Poll::Ready(Ok(200)));
     assert!(origin.client.finished());
+}
+
+#[test]
+fn a_field_that_no_table_may_hold_stays_out_of_them() {
+    let mut origin = Origin::started(&[]);
+    let expect = Expect {
+        max_head: 1024,
+        max_fields: 10,
+        early_hints: false,
+        head_only: false,
+    };
+    let mut lines = Vec::new();
+    for (name, guarded) in [("x-key", true), ("x-open", false)] {
+        put_line(&mut lines, name.as_bytes(), guarded, |out| {
+            out.extend_from_slice(b"value")
+        });
+    }
+    let mut decoder = Decoder::new();
+    let mut marks = |block: &[u8]| {
+        let mut marks = Vec::new();
+        let decoded = decoder.decode_forms(block, |name, _, form| {
+            if name.starts_with(b"x-") {
+                marks.push(matches!(form, Form::NeverIndexed));
+            }
+        });
+        decoded.unwrap();
+        marks
+    };
+    let fields = |begin: &[u8]| [begin, &guarded(&[("x-key", "value")])].concat();
+    let ends = frame::END_HEADERS | frame::END_STREAM;
+    for id in [1, 3, 5] {
+        let blank = ResponseHead::new(Status::OK);
+        let slot = origin.client.open(false, &lines, false, expect, blank);
+        let head = frame(frame::HEADERS, frame::END_HEADERS, id, &fields(&[0x88]));
+        origin.sends(&head).unwrap();
+        origin
+            .sends(&frame(frame::HEADERS, ends, id, &fields(&[])))
+            .unwrap();
+        let Poll::Ready(Ok(Answer::Final { head, .. })) =
+            origin.client.poll_head(slot, Waker::noop())
+        else {
+            panic!("a response");
+        };
+        assert!(head.fields.live_guarded().all(|(.., guarded)| guarded));
+        let trailers = origin.client.take_trailers(slot).unwrap();
+        origin.client.finish(slot, Some(&trailers));
+        let sent = origin.received();
+        assert_eq!(marks(&sent[0].1), [true, false], "request {id}");
+        assert_eq!(marks(&sent[1].1), [true], "trailers {id}");
+    }
 }

@@ -62,7 +62,7 @@ impl Probe {
                     ("user-agent", AGENT),
                     ("accept", "*/*"),
                 ] {
-                    put_line(&mut lines, name.as_bytes(), |out| {
+                    put_line(&mut lines, name.as_bytes(), false, |out| {
                         out.extend_from_slice(value.as_bytes());
                     });
                 }

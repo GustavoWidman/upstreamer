@@ -384,25 +384,27 @@ fn write_request_head(ex: &mut Exchange, framing: OutFraming) {
     let (req, out) = (&ex.req, &mut ex.out);
     out.clear();
     let mut line = |name: &[u8], value: &[u8]| {
-        put_line(out, name, |out| out.extend_from_slice(value));
+        put_line(out, name, req.guarded, |out| out.extend_from_slice(value));
     };
     line(b":method", req.method_bytes());
     let authority = req.fields.get(Known::Host).unwrap_or(req.host());
     if !authority.is_empty() {
         line(b":authority", authority);
     }
-    put_line(out, b":path", |out| req.write_upstream_target(out));
-    for (name, field, tag) in req.fields.live() {
+    put_line(out, b":path", req.guarded, |out| {
+        req.write_upstream_target(out)
+    });
+    for (name, field, tag, guarded) in req.fields.live_guarded() {
         let own = matches!(tag, Known::Host | Known::ContentLength | Known::Expect);
         if !own && !tag.hop_by_hop() {
-            put_line(out, name, |out| out.extend_from_slice(field));
+            put_line(out, name, guarded, |out| out.extend_from_slice(field));
         }
     }
     if req.fields.has_token(Known::Te, b"trailers") {
-        put_line(out, b"te", |out| out.extend_from_slice(b"trailers"));
+        put_line(out, b"te", false, |out| out.extend_from_slice(b"trailers"));
     }
     if let OutFraming::Length(length) = framing {
-        put_line(out, b"content-length", |out| {
+        put_line(out, b"content-length", false, |out| {
             write!(out, "{length}").expect("a Vec takes every write");
         });
     }
@@ -458,7 +460,7 @@ mod tests {
         }
         write_request_head(&mut ex, framing);
         lines(&ex.out)
-            .map(|(name, value)| format!("{}={}\n", name.escape_ascii(), value.escape_ascii()))
+            .map(|(name, value, _)| format!("{}={}\n", name.escape_ascii(), value.escape_ascii()))
             .collect()
     }
 

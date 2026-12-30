@@ -151,9 +151,14 @@ impl<Q: Quic> Incoming<Q> {
                 Wire::H3,
                 limits,
             );
-            qpack::decode(section, &mut scratch.strings, |name, value| {
-                builder.field(name, value);
-            })?;
+            qpack::decode(
+                section,
+                &mut scratch.strings,
+                |name, value, guarded| match guarded {
+                    true => builder.guarded_field(name, value),
+                    false => builder.field(name, value),
+                },
+            )?;
             Ok::<_, Undecodable>(builder.finish())
         });
         self.phase = Phase::Body;
@@ -266,7 +271,9 @@ fn trailers(
     strings: &mut Vec<u8>,
 ) -> Result<Option<Option<Box<Fields>>>, Undecodable> {
     let mut trailers = Trailers::new(Wire::H3, max);
-    qpack::decode(section, strings, |name, value| trailers.field(name, value))?;
+    qpack::decode(section, strings, |name, value, guarded| {
+        trailers.field(name, value, guarded);
+    })?;
     Ok(trailers.finish())
 }
 

@@ -19,7 +19,7 @@ impl Trailers {
         }
     }
 
-    pub fn field(&mut self, name: &[u8], value: &[u8]) {
+    pub fn field(&mut self, name: &[u8], value: &[u8], guarded: bool) {
         if self.malformed {
             return;
         }
@@ -30,12 +30,11 @@ impl Trailers {
             || head::connection_specific(name, value);
         if !self.malformed {
             self.room = room.unwrap_or_default();
-            self.fields.get_or_insert_default().push_lowercase(
-                name,
-                Known::from_lowercase(name),
-                value,
-                true,
-            );
+            let fields = self.fields.get_or_insert_default();
+            fields.push_lowercase(name, Known::from_lowercase(name), value, true);
+            if guarded {
+                fields.guard_last();
+            }
         }
     }
 

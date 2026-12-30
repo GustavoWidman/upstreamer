@@ -2,7 +2,7 @@ use super::engine::{
     DEFAULT_WINDOW, MAX_HEADER_LIST, MAX_WINDOW, OUT_HIGH, Outbox, SCRATCH_KEEP, put_trailers,
 };
 use super::frame::{self, Head, Reason};
-use super::hpack::{Decoder, Encoder};
+use super::hpack::{Decoder, Encoder, Form};
 use super::inbox::Inbox;
 use crate::interim;
 use crate::msg::{Fields, Known, ResponseHead, Status};
@@ -406,7 +406,7 @@ impl Client {
         let (mut size, mut count) = (0, 0);
         let mut malformed = false;
         self.decoder
-            .decode(block, |name, value| {
+            .decode_forms(block, |name, value, form| {
                 if malformed {
                     return;
                 }
@@ -432,6 +432,9 @@ impl Client {
                     length = stated;
                 }
                 head.fields.push_lowercase(name, tag, value, true);
+                if matches!(form, Form::NeverIndexed) {
+                    head.fields.guard_last();
+                }
             })
             .map_err(|_| Reason::Compression)?;
         let status = status.filter(|&status| !malformed && status != Status::SWITCHING_PROTOCOLS);
@@ -471,7 +474,9 @@ impl Client {
         let stream = &mut self.streams[slot as usize];
         let mut trailers = Trailers::new(Wire::H2, stream.expect.max_head);
         self.decoder
-            .decode(block, |name, value| trailers.field(name, value))
+            .decode_forms(block, |name, value, form| {
+                trailers.field(name, value, matches!(form, Form::NeverIndexed));
+            })
             .map_err(|_| Reason::Compression)?;
         let whole = stream.remaining.unwrap_or(0) == 0;
         match trailers.finish().filter(|_| ends && whole) {
@@ -677,8 +682,9 @@ impl Client {
         out.extend_from_slice(&[0; frame::HEADER_LEN]);
         self.encoder.begin(out);
         out.push(0x80 | if https { 7 } else { 6 });
-        for (name, value) in self::lines(lines) {
+        for (name, value, guarded) in self::lines(lines) {
             match (name, value) {
+                _ if guarded => self.encoder.sensitive(out, name, value),
                 (b":method", b"GET") => out.push(0x82),
                 (b":method", b"POST") => out.push(0x83),
                 // Credentials are for one client: no table holds them (RFC 7541 section 7.1.3).
@@ -860,9 +866,17 @@ fn parse_status(value: &[u8]) -> Option<Status> {
     Status::new(digit(a)? * 100 + digit(b)? * 10 + digit(c)?)
 }
 
-pub(crate) fn put_line(out: &mut Vec<u8>, name: &[u8], write: impl FnOnce(&mut Vec<u8>)) {
+const LINE_HEAD: usize = 9;
+
+pub(crate) fn put_line(
+    out: &mut Vec<u8>,
+    name: &[u8],
+    guarded: bool,
+    write: impl FnOnce(&mut Vec<u8>),
+) {
     let start = out.len();
-    out.extend_from_slice(&[0; 8]);
+    out.extend_from_slice(&[0; LINE_HEAD]);
+    out[start + 8] = guarded.into();
     out.extend_from_slice(name);
     let value = out.len();
     write(out);
@@ -871,9 +885,9 @@ pub(crate) fn put_line(out: &mut Vec<u8>, name: &[u8], write: impl FnOnce(&mut V
     out[start + 4..start + 8].copy_from_slice(&len.to_le_bytes());
 }
 
-pub(crate) fn lines(mut lines: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+pub(crate) fn lines(mut lines: &[u8]) -> impl Iterator<Item = (&[u8], &[u8], bool)> {
     std::iter::from_fn(move || {
-        let (lens, rest) = lines.split_first_chunk::<8>()?;
+        let (lens, rest) = lines.split_first_chunk::<LINE_HEAD>()?;
         let len = |at: usize| {
             let bytes = [lens[at], lens[at + 1], lens[at + 2], lens[at + 3]];
             u32::from_le_bytes(bytes) as usize
@@ -881,7 +895,7 @@ pub(crate) fn lines(mut lines: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
         let (name, rest) = rest.split_at(len(0));
         let (value, rest) = rest.split_at(len(4));
         lines = rest;
-        Some((name, value))
+        Some((name, value, lens[8] != 0))
     })
 }
 
