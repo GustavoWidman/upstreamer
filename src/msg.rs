@@ -408,16 +408,16 @@ pub(crate) fn folded(name: &[u8]) -> Box<[u8]> {
     name.iter().map(|&b| fold(b)).collect()
 }
 
-fn fold(b: u8) -> u8 {
+pub(crate) fn fold(b: u8) -> u8 {
     match b.is_ascii_alphanumeric() {
         true => b.to_ascii_lowercase(),
         false => b'-',
     }
 }
 
-/// Whether `name` is read as the name `folded` stands for.
-pub(crate) fn spells(name: &[u8], folded: &[u8]) -> bool {
-    name.len() == folded.len() && name.iter().zip(folded).all(|(&b, &f)| fold(b) == f)
+/// Whether such a server reads the two names as one.
+pub(crate) fn spells(name: &[u8], other: &[u8]) -> bool {
+    name.len() == other.len() && name.iter().zip(other).all(|(&a, &b)| fold(a) == fold(b))
 }
 
 #[derive(Clone, Copy, Debug)]

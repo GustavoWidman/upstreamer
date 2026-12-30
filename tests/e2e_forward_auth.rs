@@ -375,6 +375,25 @@ async fn the_auth_request_describes_the_clients() {
 }
 
 #[test]
+fn the_auth_server_hears_one_spelling_of_a_field_the_step_writes() {
+    let sso = sso();
+    let edits = json!({ "X-Key": "ours", "X-Gone": false });
+    let proxy = Proxy::start(site(json!([
+        auth(&sso.url(), json!({ "headers": edits })),
+        { "respond": { "body": "in" } },
+    ])));
+    let lines = format!("{ALICE}\r\nX_Key: forged\r\nX.Gone: forged\r\nX_Other: kept\r\n");
+    proxy
+        .client()
+        .roundtrip(&format!("GET / HTTP/1.1\r\nHost: a\r\n{lines}\r\n"));
+    let asked = sso.last();
+    assert_eq!(asked.header("x-key"), Some("ours"));
+    assert_eq!(asked.header("x_key"), None);
+    assert_eq!(asked.header("x.gone"), None);
+    assert_eq!(asked.header("x_other"), Some("kept"));
+}
+
+#[test]
 fn the_host_is_the_one_with_the_port_the_client_used() {
     let sso = sso();
     let proxy = Proxy::start(site(json!([

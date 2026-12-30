@@ -5,7 +5,7 @@ use crate::interim::Interim;
 use crate::log::debug;
 use crate::msg::{Fields, Known, ResponseHead, spells};
 use crate::pipeline::Response;
-use crate::plan::{CLIENT_FIELDS, ForwardPlan};
+use crate::plan::{CLIENT_FIELDS, ForwardPlan, drop_respelled};
 use crate::proxy::{self, ProxyError};
 use crate::runtime::{Core, CoreSnapshot};
 use smallvec::SmallVec;
@@ -115,6 +115,7 @@ fn request(step: &ForwardPlan, ex: &Exchange) -> Exchange {
         .map(|op| op.value.as_ref().map(|value| value.expand_field(&mut ask)))
         .collect();
     let method = ask.req.method_bytes().to_vec();
+    let received = ask.req.fields.table.len();
     let Fields { buf, table, .. } = &mut ask.req.fields;
     for field in table.iter_mut().filter(|field| field.live) {
         let chained = step.proxy.forwarding.forwarded_for;
@@ -134,6 +135,7 @@ fn request(step: &ForwardPlan, ex: &Exchange) -> Exchange {
             Some(value) => fields.set(&op.name, ask.arena.get(value)),
         }
     }
+    drop_respelled(&step.headers, fields, received);
     ask
 }
 

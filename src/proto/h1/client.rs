@@ -3,7 +3,8 @@ use crate::exchange::Scheme;
 use crate::msg::Known;
 use crate::plan::template::write_ip;
 use crate::plan::{
-    CLIENT_FIELDS, FORWARDED, Forwarding, ProxyPlan, Written, X_REAL_IP, client_field, underscored,
+    CLIENT_FIELDS, FORWARDED, Forwarding, ProxyPlan, Written, X_REAL_IP, client_field,
+    drop_respelled, respelled,
 };
 use crate::proto::h1::codec::{self, OutFraming};
 use std::io::Write;
@@ -22,6 +23,7 @@ pub(crate) fn write_request_head(
         let len = 20 - free.len();
         ex.req.fields.set_known(Known::MaxForwards, &digits[..len]);
     }
+    let received = ex.req.fields.table.len();
     forwarding(ex, proxy.forwarding);
     for op in proxy.headers.iter() {
         match &op.value {
@@ -32,6 +34,7 @@ pub(crate) fn write_request_head(
             }
         }
     }
+    drop_respelled(&proxy.headers, &mut ex.req.fields, received);
     ex.out.clear();
     codec::write_request_head(&ex.req, framing, upgrade, &mut ex.out);
 }
@@ -62,7 +65,7 @@ fn forwarding(ex: &mut Exchange, f: Forwarding) {
                         true
                     }
                     Some(_) => false,
-                    None => match underscored(name) {
+                    None => match respelled(name) {
                         Some(Written::ForwardedFor) => f.forwarded_for,
                         Some(Written::ForwardedProto) => f.forwarded_proto,
                         Some(Written::ForwardedHost) => f.forwarded_host,
