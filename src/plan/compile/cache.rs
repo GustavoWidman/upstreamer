@@ -330,8 +330,8 @@ fn varying(proxy: &ProxyPlan, before: &[HeaderName]) -> (Box<[usize]>, Vec<Heade
     (keyed.into(), written)
 }
 
-/// Makes every plain proxy step of a site with a cached one a step that invalidates what an
-/// unsafe method changed (RFC 9111 §4.4), whichever step the method went through.
+/// In a site with a cached proxy step, makes every plain proxy step invalidate what an unsafe
+/// method changed (RFC 9111 §4.4), whichever step the method went through.
 pub(super) fn invalidating(block: &mut Block) {
     for step in block.steps.iter_mut() {
         match &mut step.action {

@@ -1242,11 +1242,11 @@ async fn a_connection_outlives_the_changes_of_its_clients_address() {
         }
     }
 
-    // And when it changes while a megabyte goes up. An upload, because the proxy learns a
-    // new address from what the client sends: until the address is validated it may answer
-    // there once (section 8.1), and a client that only reads sends nothing more if that
-    // answer is lost. So it changes at a quarter, half and three quarters of the upload, and
-    // the client sends from each new address what is left of it.
+    // The address also changes while a megabyte goes up. This is an upload because the proxy learns
+    // a new address from what the client sends. Until the address is validated it may answer there
+    // once (section 8.1), and a client that only reads sends nothing more if that answer is lost.
+    // So the address changes at a quarter, half and three quarters of the upload, and the client
+    // sends from each new address what is left of it.
     let (nat, h3) = &mut connections[0];
     let quarter = blob.len() / 4;
     let changes = nat.rebind_going_up(&[quarter, 2 * quarter, 3 * quarter]);
@@ -1297,12 +1297,12 @@ async fn an_address_not_validated_draws_three_times_what_it_sent_at_most() {
     site["tls"]["key"] = json!(key_path);
     let _proxy = Proxy::start(json!([site]));
 
-    // `over`: the proxy started a datagram once it had sent three times what it had
-    // received by then. quinn starts one whenever any of that budget is left, and fills it
-    // (quinn-rs/quinn#1082), so the datagram that spends the budget may end past it: after a
-    // small one, such as an acknowledgement sent while the certificate is still being
-    // signed, by up to a datagram. `held`: it sent more than twice what it had received,
-    // which only a proxy with more to send than it may does.
+    // `over`: the proxy started a datagram once it had sent three times what it had received by
+    // then. quinn starts a datagram whenever any of that budget is left, and fills it
+    // (quinn-rs/quinn#1082). So the datagram that spends the budget may end past it, by up to a
+    // datagram after a small one, such as an acknowledgement sent while the certificate is still
+    // being signed. `held`: it sent more than twice what it had received, which only a proxy with
+    // more to send than it may does.
     let (over, held) = (
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
@@ -2072,13 +2072,13 @@ async fn a_head_answered_408_is_released_while_the_client_holds_the_408_back() {
     const TIMEOUT: Duration = Duration::from_secs(5);
     let port = reserve_udp();
     let routes = json!([{ "respond": { "body": "routed" } }]);
-    // The proxy's footprint is read once the heads have arrived and again once all of them
-    // are answered 408. mimalloc returns the pages a free empties at once with
-    // MIMALLOC_PURGE_DELAY=0, so a released head leaves the footprint when its 408 is
-    // decided, and a head still held stays in it. Released, the heads have taken 0.9 to 1.25
-    // times the bytes sent out of it; held, at most 0.08 times.
-    // What the heads add on arrival is no measure of them: it also counts the packets they
-    // came in and where the allocator put them, which differ between runs by up to half of it.
+    // The proxy's footprint is read once the heads have arrived and again once all of them are
+    // answered 408. mimalloc returns the pages a free empties at once with MIMALLOC_PURGE_DELAY=0,
+    // so a released head leaves the footprint when its 408 is decided, and a head still held stays
+    // in it. Released heads have taken 0.9 to 1.25 times the bytes sent out of it, and held ones at
+    // most 0.08 times. What the heads add on arrival is no measure of them. It also counts the
+    // packets they came in and where the allocator put them, which differ between runs by up to
+    // half of it.
     let proxy = Proxy::start_in(
         json!([tls_site(HOST, port.addr, true, routes)]),
         json!({

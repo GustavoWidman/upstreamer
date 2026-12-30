@@ -126,7 +126,7 @@
 
       # nixpkgs has Vinyl Cache, the project Varnish Cache became, and no longer Varnish, which its
       # company goes on with. Varnish terminates TLS itself. The two share their build, so this is
-      # the package of the one with the sources of the other, whose installed programs keep their names.
+      # Vinyl Cache's package with Varnish's sources, whose installed programs keep their names.
       varnish = pkgs.vinyl-cache_9.overrideAttrs (old: rec {
         pname = "varnish";
         version = "9.1.1";

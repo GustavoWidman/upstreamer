@@ -22,7 +22,7 @@ pub(super) struct Shard<M> {
     index: Mutex<Index<M>>,
 }
 
-/// On a cache line of its own: every hit reads it, and the lock beside it is written.
+/// Has a cache line of its own, because every hit reads it while the lock beside it is written.
 #[repr(align(64))]
 struct Epoch(AtomicU64);
 

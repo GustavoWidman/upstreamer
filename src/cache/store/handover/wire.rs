@@ -181,5 +181,5 @@ fn number(from: &mut impl Read) -> io::Result<u32> {
 }
 
 pub(super) fn damaged() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "it says what none would")
+    io::Error::new(io::ErrorKind::InvalidData, "a malformed message")
 }

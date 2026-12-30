@@ -79,8 +79,8 @@ impl Polled {
             Err(e) => return Err(e),
         }
         let sock = Polled::from_fd(sock.into())?;
-        // Writability (or an error/hang-up event) marks the end of the handshake; SO_ERROR
-        // says which.
+        // Writability (or an error/hang-up event) marks the end of the handshake. SO_ERROR says
+        // whether it failed.
         let _ready = sock.fd.writable().await?;
         match socket2::SockRef::from(sock.fd.get_ref()).take_error()? {
             Some(e) => Err(e),
@@ -161,9 +161,9 @@ impl Polled {
     pub async fn readable(&self) -> io::Result<()> {
         poll_fn(|cx| self.fd.poll_read_ready(cx)).await.map(drop)
     }
-    /// Whether bytes wait to be read, asked of the kernel. Readiness can lag behind them: bytes
-    /// that arrived before the socket was registered, or since the reactor last ran, show only
-    /// once it runs again.
+    /// Asks the kernel whether bytes wait to be read. Readiness can lag behind them: bytes that
+    /// arrived before the socket was registered, or since the reactor last ran, show only once it
+    /// runs again.
     pub fn input_pending(&self) -> bool {
         peek(self.fd())
     }
@@ -274,14 +274,14 @@ fn drained_polled(fd: &AsyncFd<Fd>) -> impl Future<Output = io::Result<AsyncFdRe
     drained(fd.get_ref(), |cx| fd.poll_write_ready(cx))
 }
 
-/// The kernel reports room only once a good part of the send buffer has drained (a third of
-/// it on Linux), which a peer that reads slowly may not do within the limit. So the wait is
-/// watched in halves of the limit: it fails with `TimedOut` at the end of a half in which the
-/// bytes queued on the socket did not go down, and goes on while they do.
+/// The kernel reports room only once a good part of the send buffer has drained (a third of it on
+/// Linux), which can take a slow reader longer than the limit. So the wait is watched in halves of
+/// the limit. It goes on while the bytes queued on the socket go down, and fails with `TimedOut` at
+/// the end of a half in which they did not.
 ///
-/// The queue goes down when the peer acknowledges bytes, which a peer whose receive buffer is
-/// full does as its reads open its window: one with a large buffer may read for a moment
-/// before the sender is told. A half is far longer than that at any limit near the default.
+/// The queue goes down when the peer acknowledges bytes. A peer whose receive buffer is full does
+/// that as its reads open its window, and one with a large buffer may read for a moment before the
+/// sender is told. A half is far longer than that at any limit near the default.
 async fn drained<T>(
     fd: &Fd,
     mut poll_room: impl FnMut(&mut Context<'_>) -> Poll<io::Result<T>>,

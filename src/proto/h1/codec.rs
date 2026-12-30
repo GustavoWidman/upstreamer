@@ -209,8 +209,8 @@ fn declared_framing(fields: &Fields, version: Version) -> Result<Option<Framing>
     let has_te = fields.get(Known::TransferEncoding).is_some();
     let has_cl = fields.get(Known::ContentLength).is_some();
     if has_te {
-        // Only a final `chunked`, applied once, frames the body (RFC 9112 §6.3); a coding
-        // before it is one this server implements none of (§6.1).
+        // Only a final `chunked`, applied once, frames the body (RFC 9112 §6.3). This server
+        // implements no coding that may come before it (§6.1).
         let chunked = |c: &[u8]| c.eq_ignore_ascii_case(b"chunked");
         let (mut last, mut chunked_before, mut other_before) = (None, false, false);
         for coding in elements(fields, Known::TransferEncoding) {

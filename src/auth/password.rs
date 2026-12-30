@@ -9,8 +9,8 @@ const MAX_ARGON2_PASSES: u32 = 10;
 const BCRYPT_READS: usize = 72;
 
 const NOT_A_HASH: &str = "is neither a bcrypt hash ($2y$...) nor an argon2id one ($argon2id$...)";
-const BROKEN_BCRYPT: &str = "begins like a bcrypt hash and is a broken one";
-const BROKEN_ARGON2: &str = "begins like an argon2id hash and is a broken one";
+const BROKEN_BCRYPT: &str = "begins like a bcrypt hash but is malformed";
+const BROKEN_ARGON2: &str = "begins like an argon2id hash but is malformed";
 
 pub(crate) fn holds_hash(text: &str) -> bool {
     text.matches('$').count() > 1
@@ -132,8 +132,9 @@ pub(crate) fn without_memory(f: impl FnOnce()) {
 
 impl AsMut<[Block]> for Memory {
     fn as_mut(&mut self) -> &mut [Block] {
-        // SAFETY: the mapping has room for `blocks` of them, starts on a page, which is aligned for
-        // a block, and is zeroed: a block is plain integers. Nobody else knows its address.
+        // SAFETY: the mapping has room for `blocks` blocks, and starts on a page, which is aligned
+        // for a block. It is zeroed, which is valid for a block of plain integers. Nobody else
+        // knows its address.
         unsafe { std::slice::from_raw_parts_mut(self.base.as_ptr(), self.blocks) }
     }
 }

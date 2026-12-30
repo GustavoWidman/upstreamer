@@ -563,12 +563,12 @@ impl Core {
     pub(crate) fn rested(&self) {
         self.rested.set(self.rested.get() + 1);
     }
-    /// mimalloc gives a page back a second after it emptied, but only from a later call into
-    /// the allocator. A core that has gone quiet, such as one holding nothing but idle
-    /// keep-alive connections after a burst of handshakes, makes no later call, and the pages
-    /// the burst freed stay resident. So the core collects each tick, and at once, without the
-    /// delay, after its pools released buffers or its connections rested: those pages are
-    /// known to be unused.
+    /// mimalloc gives a page back a second after it emptied, but only from a later call into the
+    /// allocator. A core that has gone quiet, such as one holding nothing but idle keep-alive
+    /// connections after a burst of handshakes, makes no later call, and the pages the burst freed
+    /// stay resident. So the core collects each tick. After its pools released buffers or its
+    /// connections rested it collects at once, without the delay, because those pages are known to
+    /// be unused.
     fn release_unused(&self) {
         let released = self.bufs.trim()
             + crate::net::trim_pools()
@@ -1537,10 +1537,10 @@ mod tests {
                 all.filter(|&cpu| libc::CPU_ISSET(cpu, &set)).collect()
             }
         };
-        // Those of each core thread of the process. Other tests start and stop core threads
-        // meanwhile, on the first CPUs only: threads may vanish mid-scan, and a scan of a
-        // directory whose entries come and go can miss one that stays, so only this test's CPUs
-        // are checked, over as many scans as it takes to see them.
+        // The CPUs of each core thread of the process. Other tests start and stop core threads
+        // meanwhile, on the first CPUs only. Threads may vanish mid-scan, and a scan of a directory
+        // whose entries come and go can miss one that stays. So only this test's CPUs are checked,
+        // over as many scans as it takes to see them.
         let scan = || {
             let mut allowed = Vec::new();
             for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {

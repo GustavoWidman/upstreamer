@@ -23,15 +23,15 @@ use std::time::Duration;
 use tokio::io::ReadBuf;
 
 pub(crate) const POOL: u64 = 1 << 30;
-/// How many turns in a row that the queue asked for bring nothing before that is taken to be
-/// for want of memory. The kernel asks again every millisecond then.
+/// How many turns in a row that the queue asked for may bring nothing before a lack of memory is
+/// taken to be the cause. In that case the kernel asks again every millisecond.
 const EMPTY_TURNS: u32 = 3;
 const MOVED: usize = 16 << 20;
 const EVENTS: usize = 256;
 const ARENA: usize = 256 * 1024;
 const GATHERED: usize = 8 * 1024;
-/// The most a connection is given between two turns. The kernel says that one is behind when
-/// a turn ends, and refuses what is 512 KiB beyond that.
+/// The most a connection is given between two turns. The kernel says that a connection is behind
+/// when a turn ends, and refuses what is 512 KiB beyond that.
 const AT_ONCE: usize = 256 * 1024;
 const HEAD: usize = 2048;
 
@@ -82,8 +82,8 @@ struct Moved {
 
 impl Piece {
     fn bytes(&self) -> &[u8] {
-        // SAFETY: the kernel lends what is in its memory until it is released, and writes
-        // nothing there before that. What moved is there for as long as the piece is.
+        // SAFETY: the kernel lends the bytes in its memory until they are released, and writes
+        // nothing there before that. Moved bytes live as long as the piece does.
         unsafe {
             let from = (self.at + u64::from(self.read)) as *const u8;
             std::slice::from_raw_parts(from, (self.len - self.read) as usize)
@@ -97,7 +97,7 @@ impl Piece {
     fn done(&self, from: u32) -> Op {
         match &self.moved {
             None => release(from, self.at, self.len),
-            // Any op gives credit. The thread that this one wakes is its own, in the next turn.
+            // Any op can give credit. This one only wakes its own thread, in the next turn.
             Some(moved) => Op {
                 code: WAKE,
                 from,
@@ -153,7 +153,7 @@ pub(crate) fn open(index: usize, pool: u64) -> Option<Open> {
             return None;
         }
     };
-    SAID.call_once(|| info!("connections use queues of the kernel"));
+    SAID.call_once(|| info!("connections use the kernel's queues"));
     CORE.set(Some(Core {
         queue,
         slots: Vec::new(),
@@ -252,9 +252,8 @@ impl Core {
                 true => &[],
                 false => &self.ops[..],
             };
-            // SAFETY: what `ops` name are bytes of the arena, which stay until `used` goes
-            // back, bytes of a caller that waits for this to return, and lent ones that nobody
-            // refers to any more.
+            // SAFETY: `ops` name bytes of the arena, which stay until `used` goes back, bytes of a
+            // caller that waits for this to return, and lent bytes that nobody refers to any more.
             match unsafe { self.queue.turn(ops, &mut self.events, Some(Duration::ZERO)) } {
                 Ok(count) => {
                     for at in 0..count {
@@ -278,16 +277,16 @@ impl Core {
         told
     }
 
-    /// The kernel fills a block again once all that was in it was given back. So one connection
-    /// whose task does not read, as its own client does not either, keeps memory from all
-    /// others, and enough of them keep all of it: then nobody hears anything. That is what this
-    /// looks for, and not how much memory unread bytes have. Bytes on their way to clients
-    /// share it, and the program does not know how much of it they have. They need no such
-    /// care: the kernel copies what is sent on when it has little left.
+    /// The kernel fills a block again only once all that was in it was given back. So a connection
+    /// whose task does not read, because its own client does not either, keeps memory from all
+    /// others. Enough such connections keep all of it, and then no connection hears anything. This
+    /// looks for that state and not for how much memory unread bytes have. Bytes on their way to
+    /// clients share the memory, and the program does not know how much of it they have. They need
+    /// no such care, because the kernel copies what is sent on when it has little left.
     ///
-    /// Nobody waits for long, as the kernel looks again every millisecond while something has
-    /// no memory, and if it finds some for anybody, the turn is not empty. A turn may be empty
-    /// for another reason. Then this copies bytes that nobody was in a hurry to read.
+    /// Nobody waits for long. The kernel looks again every millisecond while something has no
+    /// memory, and if it finds some for anybody, the turn is not empty. A turn may be empty for
+    /// another reason, and then this copies bytes that nobody was in a hurry to read.
     fn look_for_want(&mut self, was_asked: bool, told: usize) {
         if told > 0 {
             self.empty_turns = 0;
@@ -344,8 +343,8 @@ impl Core {
     fn hear(&mut self, event: Event) {
         let slot = self.slots.get_mut((event.handle & INDEX) as usize);
         let Some(slot) = slot.filter(|slot| slot.handle == event.handle) else {
-            // Of a connection that was dropped, and whose CLOSE is not carried out yet. What
-            // arrived for it is lent all the same.
+            // The event is of a dropped connection whose CLOSE is not carried out yet. What arrived
+            // for it is lent all the same.
             if event.kind == DATA {
                 let at = self.queue.address(&event);
                 self.late.push(release(event.handle, at, event.len));
@@ -960,8 +959,8 @@ impl Socket {
         polled.fd.get_mut().stall = queued.fd.stall;
         queued.served.with(|core, handle| {
             loop {
-                // What the queue took from the socket and did not say would be lost when it
-                // closes.
+                // Bytes that the queue took from the socket and did not report would be lost when
+                // it closes.
                 while core.turn() >= EVENTS {}
                 while !core.slot(handle).inbox.is_empty() {
                     received.reserve(SMALL);

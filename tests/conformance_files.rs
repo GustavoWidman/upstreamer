@@ -33,7 +33,7 @@ impl Tree {
         tree.write("dir/index.html", b"<p>the index of dir</p>\n");
         tree.write("noindex/other.txt", b"a directory without an index\n");
         tree.write("errors/404.html", b"<p>no such page</p>\n");
-        // As every file of a Nix store path: its mtime is 1, which no Last-Modified can use.
+        // Its mtime is 1, as for every file of a Nix store path, which no Last-Modified can use.
         tree.write("store.txt", b"a file without a modification date\n");
         tree.touch("store.txt", UNIX_EPOCH + Duration::from_secs(1));
         std::fs::write(tree.dir.path().join("secret"), b"outside the root\n").unwrap();

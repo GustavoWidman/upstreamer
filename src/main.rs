@@ -45,8 +45,8 @@ mod aws_lc_on_mimalloc {
         }
     }
 
-    /// A new block with the old one's bytes, the old one zeroed and freed, as aws-lc's own
-    /// `OPENSSL_realloc` does: resizing in place would leave key bytes behind in memory it no
+    /// Copies the old block's bytes into a new one, then zeroes and frees the old one, as aws-lc's
+    /// own `OPENSSL_realloc` does. Resizing in place would leave key bytes in memory the block no
     /// longer owns.
     unsafe extern "C" fn realloc(
         ptr: *mut c_void,
@@ -82,11 +82,11 @@ const USAGE: &str = "usage:
 A config is JSON, or TOML when its name ends in .toml.
 `reload` asks the process that runs with the same --reload-socket to reload, waits until it
 has, and fails when the reload did.
-`purge` removes responses from the cache of that process, which it looks for at
-/run/upstreamer/reload unless told: those of each URL as a visitor sees it, for http and
-https if it has no scheme, or of every URL that starts so when it ends in '*'.
-`example` prints a commented config to start from; `convert` prints a JSON file as TOML, or
-a TOML file as JSON.";
+`purge` removes the responses of each URL from the cache of the process that listens at the
+--reload-socket, /run/upstreamer/reload by default. Write a URL as a visitor sees it. One
+without a scheme is for http and https, and a '*' at the end stands for any rest.
+`example` prints a commented config to start from.
+`convert` prints a JSON file as TOML, or a TOML file as JSON.";
 
 const RELOAD_SOCKET: &str = "/run/upstreamer/reload";
 
@@ -232,10 +232,10 @@ fn under_service_manager() -> bool {
     std::env::var_os("MAINPID").is_some()
 }
 
-/// A running process that speaks no protocol version this program speaks was not asked. As
-/// the reload command of a `Type=notify-reload` unit, exiting with success leaves the reload
-/// to the signal systemd sends next, which reloads but cannot say that it failed; anywhere
-/// else nothing would follow, so it is a failure.
+/// A running process that shares no protocol version with this program was not asked to reload. In
+/// the reload command of a `Type=notify-reload` unit, success leaves the reload to the signal
+/// systemd sends next, which reloads but cannot say that it failed. Anywhere else nothing would
+/// follow, so it is a failure.
 fn reloaded(outcome: Result<String, ReloadError>, under_service_manager: bool) -> (String, u8) {
     match outcome {
         Ok(status) => (status, 0),

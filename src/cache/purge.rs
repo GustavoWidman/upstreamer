@@ -47,7 +47,7 @@ impl Purge {
             return Err("a `*` can only be the last character, for any rest of the URL");
         }
         if url.contains('#') {
-            return Err("what follows a `#` stays in the browser: leave it out");
+            return Err("what follows a `#` stays in the browser; leave it out");
         }
         let scheme = url
             .split_once("://")

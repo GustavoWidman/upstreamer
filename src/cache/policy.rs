@@ -5,8 +5,8 @@ use crate::msg::{Fields, HeaderName, Known, Method, RequestHead, ResponseHead, S
 use smallvec::SmallVec;
 use std::io::Write;
 
-/// The largest number of seconds kept, for "infinity" (RFC 9111 §1.2.2): larger ones, and sums
-/// that pass it, become this.
+/// The largest number of seconds kept, which stands for "infinity" (RFC 9111 §1.2.2). Larger
+/// numbers and sums become this one.
 const FOREVER: u32 = 1 << 31;
 
 const CLOCK_SLACK: i64 = 2;
@@ -30,10 +30,9 @@ pub(crate) struct Asked {
     pub cookie: bool,
 }
 
-/// Classifies a request. `has_body`: it has content, which the head alone does not say in
-/// HTTP/2 and HTTP/3. If-Match and If-Unmodified-Since are for the origin to evaluate
-/// (RFC 9111 §4.3.2). The advisory directives (`no-cache`, `max-age`, ...) are not honored
-/// (§5.2.1).
+/// Classifies a request. `has_body` says that it has content, which the head alone does not say in
+/// HTTP/2 and HTTP/3. The origin evaluates If-Match and If-Unmodified-Since (RFC 9111 §4.3.2). The
+/// advisory directives (`no-cache`, `max-age`, ...) are not honored (§5.2.1).
 pub(crate) fn classify(req: &RequestHead, has_body: bool) -> Class {
     let fields = &req.fields;
     if !matches!(req.method, Method::Get | Method::Head) {
@@ -500,9 +499,9 @@ pub(crate) struct StoredValidators<'a> {
     pub last_modified: Option<&'a [u8]>,
 }
 
-/// The validators of a stored response, `None` when it has none to use. A 304 stands for a 200
-/// (RFC 9110 §15.4.5), so only one can be revalidated: a stored 404 whose Last-Modified is
-/// later than that of a file which exists by then would be confirmed.
+/// The validators of a stored response, `None` when it has none to use. A 304 stands for a 200 (RFC
+/// 9110 §15.4.5), so only a 200 can be revalidated. A stored 404 whose Last-Modified is later than
+/// that of a file which exists by then would be confirmed.
 pub(crate) fn validators(head: &ResponseHead, now: i64) -> Option<StoredValidators<'_>> {
     if !matches!(head.status.code(), 200 | 203) {
         return None;
@@ -519,10 +518,10 @@ pub(crate) fn validators(head: &ResponseHead, now: i64) -> Option<StoredValidato
     (found.etag.is_some() || found.last_modified.is_some()).then_some(found)
 }
 
-/// Whether the 304 `answer` confirms the stored response, whose [`validators`] were the only
-/// ones in the request (RFC 9111 §4.3.4). A tag decides alone, compared weakly as the origin
-/// compared it (RFC 9110 §13.1.2): one that compresses its 200s has a weak tag on those and a
-/// strong one on the 304. Without a tag Last-Modified decides, and a 304 without either says
+/// Whether the 304 `answer` confirms the stored response, whose [`validators`] were the only ones
+/// in the request (RFC 9111 §4.3.4). A tag decides alone. It is compared weakly, as the origin
+/// compared it (RFC 9110 §13.1.2), because an origin that compresses its 200s has a weak tag on
+/// those and a strong one on the 304. Without a tag, Last-Modified decides. A 304 with neither says
 /// that what the request named still holds.
 fn selects(stored: &ResponseHead, answer: &ResponseHead, now: i64) -> bool {
     let Some(ours) = validators(stored, now) else {
@@ -543,10 +542,10 @@ fn selects(stored: &ResponseHead, answer: &ResponseHead, now: i64) -> bool {
     }
 }
 
-/// Each field of the 304 replaces the stored ones of its name, but for those that are never
-/// stored and those that describe the stored body. ETag is one of these: a strong tag that
-/// confirms a weak one names other bytes. Age and Date tell when a message was made, so the
-/// stored ones go even when the 304 has none.
+/// Each field of the 304 replaces the stored ones of its name, except fields that are never stored
+/// and fields that describe the stored body. ETag describes the body, since a strong tag that
+/// confirms a weak one names other bytes. The stored Age and Date go even when the 304 has none,
+/// because they tell when a message was made.
 pub(crate) fn freshen(stored: &mut ResponseHead, answer: &ResponseHead, now: i64) -> bool {
     if !selects(stored, answer, now) {
         return false;
@@ -574,8 +573,8 @@ pub(crate) fn freshen(stored: &mut ResponseHead, answer: &ResponseHead, now: i64
     true
 }
 
-/// Whether a response's field may be stored (RFC 9111 §3.1): not one for a single hop, one the
-/// response's Connection names, or one for the proxy that forwarded the request.
+/// Whether a response's field may be stored (RFC 9111 §3.1). A field for a single hop, one the
+/// response's Connection names, and one for the proxy that forwarded the request may not.
 pub(crate) fn is_stored(fields: &Fields, name: &[u8], tag: Known) -> bool {
     !(tag.hop_by_hop()
         || matches!(
@@ -593,9 +592,10 @@ pub(crate) struct Vary {
 const ABSENT: u32 = u32::MAX;
 
 impl Vary {
-    /// `None` for a response no other request matches: its Vary has a `*` (RFC 9111 §4.1) or a
-    /// member that is no field name. One with a Content-Encoding varies on Accept-Encoding, said
-    /// or not: a client that does not know the coding could not read it.
+    /// `None` for a response no other request matches, because its Vary has a `*` (RFC 9111 §4.1)
+    /// or a member that is no field name. A response with a Content-Encoding varies on
+    /// Accept-Encoding even when its Vary does not say so, since a client that does not know the
+    /// coding could not read it.
     pub fn of(response: &Fields) -> Option<Vary> {
         let mut names = SmallVec::new();
         if response.get(Known::ContentEncoding).is_some() {
@@ -733,13 +733,12 @@ fn normalized(request: &Fields, name: &[u8], sink: &mut impl FnMut(&[u8])) -> bo
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AcceptEncoding {
     codings: u8,
-    /// `identity;q=0`, or `*;q=0` without a word on identity: an unencoded answer is refused.
+    /// `identity;q=0`, or `*;q=0` when identity is not named: an unencoded answer is refused.
     identity_refused: bool,
 }
 
 impl AcceptEncoding {
-    /// `None` without the field, which accepts any coding, unlike an empty one, which accepts
-    /// none.
+    /// `None` when the field is absent, which accepts any coding. An empty field accepts none.
     pub fn of(request: &Fields) -> Option<AcceptEncoding> {
         request.get(Known::AcceptEncoding)?;
         let q = |token| accepted_q(request.values_known(Known::AcceptEncoding), token);

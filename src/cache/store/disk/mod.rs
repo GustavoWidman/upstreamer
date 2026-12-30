@@ -292,7 +292,7 @@ impl<M: Meta> Store<M> {
         let Some(disk) = &self.disk else { return };
         if self.hear_out(Instant::now()).is_none() {
             let dir = disk.files.dir.display();
-            info!("response cache in {dir}: not kept, the process before this one still runs");
+            info!("response cache in {dir}: not kept, the previous process still runs");
             self.shutdown();
             disk.join(patience);
             return;

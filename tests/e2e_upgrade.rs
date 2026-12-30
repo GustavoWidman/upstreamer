@@ -1946,8 +1946,8 @@ fn a_tunnel_stays_in_the_old_process_when_the_new_program_takes_none() {
     );
     let tunnel = Side::open(proxy.addr, Over::Cleartext);
     // A program from before tunnels moved reads a document without the field that names the
-    // channels, and so reports `ready` and nothing more. The descriptor it is given the
-    // document on is one below 10 that nothing else has: not every `sh` redirects a higher one.
+    // channels, and so reports `ready` and nothing more. It gets the document on a descriptor below
+    // 10 that nothing else has, because not every `sh` redirects a higher one.
     program.replace_with(
         &format!(
             r#"#!/bin/sh
@@ -2372,7 +2372,7 @@ fn a_service_that_takes_no_notifications_keeps_its_process_when_the_program_is_r
             "",
             format!(
                 "upstreamer: reload failed, still serving generation 2: cannot hand over to {}: \
-                 systemd would stop the service as this process exits. restart it, or give its \
+                 systemd would stop the service when this process exits; restart it, or give its \
                  unit Type=notify-reload\n",
                 program.path.display()
             )

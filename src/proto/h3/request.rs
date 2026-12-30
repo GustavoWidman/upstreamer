@@ -317,9 +317,9 @@ impl std::fmt::Display for Unsent {
     }
 }
 
-/// The bytes of a frame the stream writes, from blocks of a thread's own: quinn holds them
-/// until the client acknowledges them. Each frame is split off the current block. Once it is
-/// full, the next frame goes to the first block quinn has let go of every frame of, so frames
+/// The bytes of a frame the stream writes, from blocks of a thread's own. quinn holds them until
+/// the client acknowledges them. Each frame is split off the current block. Once that block is
+/// full, the next frame goes to the first block of whose frames quinn holds none, so frames
 /// allocate nothing while fewer than a few blocks' worth wait for acknowledgement.
 fn sent(parts: &[&[u8]]) -> Bytes {
     const BLOCK: usize = 4 << 10;

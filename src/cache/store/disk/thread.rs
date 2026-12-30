@@ -7,8 +7,8 @@ use std::sync::Weak;
 use std::sync::mpsc::TryRecvError;
 
 const WRITE_BACK: usize = 8 * MIB;
-/// How long what has been written stays without a sync. If it cannot be written out, the system
-/// may drop it from memory and read zeros in its place; this is how long nobody might know.
+/// The longest that written bytes stay without a sync. The system may drop from memory the bytes it
+/// cannot write out, and read zeros in their place. Nobody may know until the sync.
 const SYNC: Duration = Duration::from_secs(5);
 const PAUSE: Duration = Duration::from_secs(60);
 const LISTEN: Duration = Duration::from_millis(100);
@@ -74,7 +74,8 @@ impl Writer {
         self.written += bytes.len();
         while self.written - self.started >= WRITE_BACK {
             let begun = self.file().write_back(self.started, WRITE_BACK);
-            // Of a full disk too: this is about bytes that it had taken, and may not have any more.
+            // A full disk also fails the segment here, because it had taken these bytes and may not
+            // have them.
             begun.inspect_err(|e| self.segment.fail(e))?;
             self.started += WRITE_BACK;
         }
@@ -451,7 +452,7 @@ impl<M: Meta> Thread<M> {
                 None
             }
             Err(e) => {
-                self.files.report("no new file", &e);
+                self.files.report("a new file cannot be made", &e);
                 self.barred = Some(Instant::now() + PAUSE);
                 None
             }

@@ -11,15 +11,14 @@ pub struct Costs {
     pub origins: usize,
     /// Origins with an active health check.
     pub probed: usize,
-    /// Auth steps: requests that a request here can wait for.
+    /// Auth steps, which can make a request wait for a check.
     pub checks: usize,
     /// `limit` steps, and the memory of their bucket tables.
     pub limits: usize,
     pub limit_bytes: usize,
     /// Bytes of the response cache; 0 when no step uses it.
     pub cache_bytes: usize,
-    /// Of a response cache on disk: what its files may take there, beside `cache_bytes` in
-    /// memory.
+    /// What the files of a response cache on disk may take, beside `cache_bytes` in memory.
     pub disk_bytes: usize,
     /// Metric series; `None` when no site has a `metrics` step.
     pub series: Option<usize>,

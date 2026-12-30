@@ -1,7 +1,7 @@
 //! A stream socket carries a message of any length in the socket buffer it has. A datagram or
-//! sequenced-packet socket would take a tunnel's message whole or not at all: with a tunnel's
-//! buffers in it a message is past the size such a socket sends by default, and the kernel
-//! would need that much memory in one piece for it.
+//! sequenced-packet socket would take a tunnel's message whole or not at all. With a tunnel's
+//! buffers in it, a message is past the size such a socket sends by default, and the kernel would
+//! need that much memory in one piece for it.
 
 use super::tunnel::MAX_MESSAGE;
 use crate::runtime::control::rights;

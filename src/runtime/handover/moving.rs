@@ -114,7 +114,7 @@ async fn give(
         Ok(Answer::Refused) => false,
         Err(e) => {
             warning!(
-                "core {}: the channel to the successor broke, the tunnels left stay here: {e}",
+                "core {}: the channel to the successor broke, its remaining tunnels stay here: {e}",
                 core.index
             );
             **turn = None;

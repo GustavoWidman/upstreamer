@@ -932,7 +932,7 @@ fn nothing_is_loaded_that_someone_else_could_have_written() {
 
 #[test]
 fn what_cannot_be_opened_or_deleted_does_not_keep_a_store_from_opening() {
-    // The path of a socket is short.
+    // A socket's path has to be short.
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let path = |name: &str| dir.path().join(name);
     let socket = |name| drop(std::os::unix::net::UnixListener::bind(path(name)).unwrap());

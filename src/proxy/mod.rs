@@ -689,9 +689,9 @@ impl UpstreamConn {
     }
 }
 
-/// An HTTP/1.1 request, of any method (RFC 9110 §7.8), with `Connection: upgrade` and an
-/// Upgrade field, outside error handling: an error route answers with the error, never with a
-/// tunnel. Not to h2c, which RFC 9113 §3.1 retires: a tunnel to an origin that took it would
+/// Whether an HTTP/1.1 request, of any method (RFC 9110 §7.8), has `Connection: upgrade` and an
+/// Upgrade field. An error route answers with the error, never with a tunnel. An upgrade to h2c,
+/// which RFC 9113 §3.1 retires, does not count, because a tunnel to an origin that took it would
 /// carry the client's HTTP/2 requests past the routes.
 fn wants_upgrade(ex: &Exchange) -> bool {
     let fields = &ex.req.fields;

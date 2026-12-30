@@ -100,8 +100,8 @@
                   reload list.
 
                   Until the first issuance finishes, the proxy answers this host's names with a
-                  self-signed certificate and switches to the real one on the reload that
-                  follows it, so a new host never delays the others.
+                  self-signed certificate. The reload that follows it brings the real one, so a
+                  new host never delays the others.
                 '';
               };
 
@@ -110,10 +110,10 @@
                 default = null;
                 example = "/var/lib/tailscale/certs/host.tailnet.ts.net.crt";
                 description = ''
-                  PEM certificate chain from outside ACME (a tailscale certificate, say). A path
-                  as a string, so the file is never copied into the Nix store. The proxy reads it
-                  at start and on every reload; replace the file, then `systemctl reload
-                  upstreamer`.
+                  PEM certificate chain from outside ACME, such as a tailscale certificate. A
+                  path as a string, so the file is never copied into the Nix store. The proxy
+                  reads it at start and on every reload. After replacing the file, run
+                  `systemctl reload upstreamer`.
                 '';
               };
 
@@ -164,7 +164,7 @@
                   says otherwise), issued and renewed by the proxy itself, without
                   `security.acme` and without any DNS provider. The CA reaches the host over
                   the Internet, so every name of the host (`serverName` and `serverAliases`)
-                  must resolve to this machine and be a plain DNS name: wildcards and IP
+                  must resolve to this machine. Each must be a plain DNS name. Wildcards and IP
                   addresses cannot be issued this way, and `upstreamer check` rejects them.
 
                   The account key and the issued certificates are kept in
@@ -172,8 +172,7 @@
                   the host's names are answered with a self-signed certificate, and the issued
                   one replaces it without a reload.
 
-                  An alternative to `acmeCert`, `certFile` and `keyFile`: a host sets one of the
-                  three.
+                  A host sets one of `acme`, `acmeCert`, or both `certFile` and `keyFile`.
                 '';
               };
 
@@ -307,13 +306,13 @@
                   `encode`.
                 - `forwardAuth = { to = "http://127.0.0.1:9091/..."; copyHeaders; }` asks an auth
                   server about the request. A 2xx answer lets it go on with the fields in
-                  `copyHeaders`, which no client can send; any other answer is the client's.
+                  `copyHeaders`, which no client can send. Any other answer goes to the client.
                 - `basicAuth = { usersFile = "/run/secrets/users"; userHeader = "Remote-User"; }` asks
                   for the name and the password of a user in the file, which has a `name:hash` line
                   for each (`htpasswd -nBC 12 name`). The service has a user of its own, so give the
-                  file a group and mode 0440, and the service the group, in
-                  `systemd.services.upstreamer.serviceConfig.SupplementaryGroups`. After a change
-                  of the file, `systemctl reload upstreamer`.
+                  file a group and mode 0440, and add the group to
+                  `systemd.services.upstreamer.serviceConfig.SupplementaryGroups`. After changing
+                  the file, run `systemctl reload upstreamer`.
                 - `limit = { rate = "50/s"; burst; key; keys; }` takes a token from the bucket of
                   the request's key (default `"{remote_net}"`: an IPv4 address, or an IPv6
                   /64) and answers 429 with `Retry-After` through the error routes when it is
@@ -353,9 +352,9 @@
               ];
               description = ''
                 Error routes, `{ status?; routes; }`, tried in order for an error response (an
-                `error` step, a missing file, an unreachable upstream); the first whose `status`
-                list holds the code (absent: every error) runs its `routes`. A response
-                there keeps the error's status unless it names another.
+                `error` step, a missing file, an unreachable upstream). The first whose `status`
+                list holds the code runs its `routes`. One without `status` takes every error. A
+                response there keeps the error's status unless it names another.
               '';
             };
 
@@ -432,7 +431,7 @@
                   consecutive failures; `active = { path; interval; timeout; expect;
                   healthyAfter; unhealthyAfter; host; }` probes it.
                 - `cache`: `true`, or `{ ttl; staleWhileRevalidate; staleIfError; by; maxObject;
-                  slice; statusHeader; }`, keeps responses in memory and answers later requests with
+                  slice; statusHeader; }`, stores responses and answers later requests with
                   them, as the origin's `Cache-Control` allows. `ttl` is for responses without
                   one, to requests without a cookie: read "Response cache" in `docs/config.md`
                   before setting it. `settings.cache.size` is the memory for every host
@@ -734,11 +733,11 @@
           description = ''
             Behind a CDN or a load balancer the TCP peer is the proxy in front, not the client.
             With this set, a request from one of the `from` peers has its client address taken
-            from `header`, and that address is what `{remote_host}` (and `{remote_net}`) expand
-            to, what the access log and the metrics record, and what rate-limit and hash keys
-            see. Requests from any other peer keep their own address and their header is
-            ignored. The peer's own address stays available as `{peer_host}`. Null: the TCP peer
-            is always the client.
+            from `header`. That address is what `{remote_host}` (and `{remote_net}`) expand to,
+            what the access log records, and what rate-limit and hash keys see. A
+            request from any other peer keeps the peer's address, and its header is ignored. The
+            peer's own address stays available as `{peer_host}`. Null: the TCP peer is always the
+            client.
           '';
         };
 
@@ -813,13 +812,14 @@
             generates: `timeouts` (`header`, `keepAlive`, `shutdown`; durations such
             as `"300ms"`, `"5s"`, `"2m"`, `"1h"`), `limits` (`maxHeadBytes`,
             `maxHeaderFields`, `maxStreams`, `maxBody`) and `cache` (`size`, `maxObject`,
-            `path`, `memory`: the memory for stored responses, or the directory). A
-            `cache.path` under `/var/cache/` is made by systemd, as the service's
-            `CacheDirectory`. Any other must exist, and belong to a group of its own with mode
-            `0770` that is also in
-            `systemd.services.upstreamer.serviceConfig.SupplementaryGroups`: the service has a
-            dynamic user, and whoever else can write to the directory chooses what is served.
+            `path`, `memory`: the memory for stored responses, or the directory).
             `docs/config.md` in the upstreamer repository lists every key.
+
+            A `cache.path` under `/var/cache/` is made by systemd, as the service's
+            `CacheDirectory`. Any other must exist and belong to a group of its own with mode
+            `0770`. The service has a dynamic user, so add that group to
+            `systemd.services.upstreamer.serviceConfig.SupplementaryGroups`. Whoever else can
+            write to the directory chooses what is served.
           '';
         };
 
@@ -941,8 +941,8 @@
           wantedBy = [ "multi-user.target" ];
           # Start once each certificate's directory holds a certificate the proxy's groups can
           # read (acme-<name> puts a self-signed one in place and sets the directory's group),
-          # and before the renewal that orders the real one: a host whose certificate is not
-          # issued yet is served once ACME reloads us, the others with theirs from the start.
+          # and before the renewal that orders the real one. A host whose certificate is not
+          # issued yet gets it once ACME reloads the proxy. The others have theirs from the start.
           wants = map (c: "acme-${c}.service") certNames;
           after = [ "network.target" ] ++ map (c: "acme-${c}.service") certNames;
           before = map (c: "acme-order-renew-${c}.service") certNames;
@@ -950,9 +950,9 @@
             cfg.configFile
             cfg.package
           ];
-          # Such a switch restarts the unit in one job, after activation, instead of stopping
-          # it before and starting it after: the gap is shorter, and systemd keeps the unit's
-          # file descriptor store through a restart job, not through a stop.
+          # A switch that changes the unit restarts it in one job after activation, instead of
+          # stopping it before and starting it after. The gap is shorter, and systemd keeps the
+          # unit's file descriptor store through a restart job, not through a stop.
           stopIfChanged = false;
           unitConfig.StartLimitIntervalSec = 0;
           serviceConfig = {
@@ -960,9 +960,8 @@
             ExecStart = "/etc/upstreamer/upstreamer run --config /etc/upstreamer/config.json --reload-socket %t/upstreamer/reload";
             # Asks the running proxy to reload, waits until it has, and fails when the reload
             # did, which a signal cannot tell. The proxy reports the reload to systemd while
-            # the command runs, so systemd sends no signal of its own after it. The command is
-            # the program at the same path as the proxy's: after a switch to another package,
-            # the new one.
+            # the command runs, so systemd sends no signal of its own after it. The command runs
+            # the program at the proxy's path, the new one after a switch to another package.
             ExecReload = "/etc/upstreamer/upstreamer reload --reload-socket %t/upstreamer/reload";
             RuntimeDirectory = "upstreamer";
             RuntimeDirectoryMode = "0700";

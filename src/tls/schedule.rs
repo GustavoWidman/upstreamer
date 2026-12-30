@@ -1,9 +1,9 @@
-//! rustls runs the handshake and derives the first pair of secrets. It hands out the keys they
-//! give but keeps the secrets, behind an object that only derives the next ones in place. A
-//! connection whose state is plain data needs the secrets themselves, so [`Capture`] takes them
-//! as rustls logs them: a `KeyLog` that writes nowhere and keeps the pair in a slot of the
-//! thread the handshake runs on, where [`take`] collects it right after the call that logged
-//! it. From then on everything derived from a secret is derived here.
+//! rustls runs the handshake and derives the first pair of secrets. It hands out the keys they give
+//! but keeps the secrets, behind an object that only derives the next ones in place. A connection
+//! whose state is plain data needs the secrets themselves, so [`Capture`] takes them as rustls logs
+//! them. It is a `KeyLog` that writes nowhere and keeps the pair in a slot of the thread the
+//! handshake runs on. [`take`] collects it there right after the call that logged it, and
+//! everything derived from a secret from then on is derived here.
 
 use aws_lc_rs::hkdf;
 use std::cell::RefCell;

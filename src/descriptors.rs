@@ -30,10 +30,10 @@ fn try_raise() -> io::Result<()> {
 #[cfg(any(target_os = "linux", target_os = "epitaph"))]
 const ROOM: libc::rlim_t = 1 << 16;
 
-/// Makes the process's table of descriptors large while it has one thread. The kernel doubles a
-/// full table, and in a process with several threads it then waits until no CPU can still be
-/// reading the old one. That takes up to a tenth of a second, in which every core that accepts or
-/// dials a connection stands still, and it comes when connections pile up.
+/// Enlarges the process's descriptor table while it has one thread. The kernel doubles a full
+/// table, and in a process with several threads it then waits until no CPU can still be reading the
+/// old one. That takes up to a tenth of a second, during which every core that accepts or dials a
+/// connection stands still, and it happens when connections pile up.
 pub(crate) fn make_room() {
     #[cfg(any(target_os = "linux", target_os = "epitaph"))]
     if let Err(e) = try_make_room() {
@@ -41,8 +41,8 @@ pub(crate) fn make_room() {
     }
 }
 
-/// A descriptor at the end of the table has the kernel allocate all of it, and closing the
-/// descriptor does not shrink it.
+/// Opening a descriptor at the end of the table makes the kernel allocate all of it, and closing
+/// the descriptor does not shrink it.
 #[cfg(any(target_os = "linux", target_os = "epitaph"))]
 fn try_make_room() -> io::Result<()> {
     let last = read()?.rlim_cur.min(ROOM) as libc::c_int - 1;
@@ -72,7 +72,7 @@ fn most(hard: libc::rlim_t) -> libc::rlim_t {
     hard
 }
 
-/// The hard limit may be infinite there, and no process may set one over what the kernel allows.
+/// On macOS the hard limit may be infinite, and no process may set one over what the kernel allows.
 #[cfg(target_os = "macos")]
 fn most(hard: libc::rlim_t) -> libc::rlim_t {
     let mut most: libc::c_int = 0;

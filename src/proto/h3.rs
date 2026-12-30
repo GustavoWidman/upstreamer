@@ -183,9 +183,9 @@ async fn run(core: Rc<Core>, runner: Rc<Runner>) {
     }
 }
 
-/// Resolves once the client has acknowledged every response: closing a connection discards what
-/// is still on its way. A path can carry nothing for a while, so what tells a client that has
-/// gone from one that is behind is only that it stays silent for all of [`SILENCE`].
+/// Resolves once the client has acknowledged every response, because closing a connection discards
+/// what is still on its way. A path can carry nothing for a while, so only silence for all of
+/// [`SILENCE`] tells a client that has gone from one that is behind.
 async fn acknowledged(quic: &QuicConnection) {
     let heard = || quic.stats().udp_rx.datagrams;
     let mut before = heard();
@@ -203,10 +203,10 @@ async fn acknowledged(quic: &QuicConnection) {
 
 const SILENCE: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Resolves once the connection has sent no stream data and no probe for a quiet window,
-/// which is how long the client's acknowledgement of the last packet can take. That gives the
-/// GOAWAY the time to arrive before the connection closes: it is on a stream without an end,
-/// so the connection's counters are all there is to watch.
+/// Resolves once the connection has sent no stream data and no probe for a quiet window, which is
+/// how long the client's acknowledgement of the last packet can take. That gives the GOAWAY time to
+/// arrive before the connection closes. The GOAWAY is on a stream without an end, so the
+/// connection's counters are all there is to watch.
 async fn quiet(quic: &QuicConnection) {
     let sent = || {
         let frames = quic.stats().frame_tx;

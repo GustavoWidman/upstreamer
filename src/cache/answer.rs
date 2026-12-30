@@ -1112,8 +1112,8 @@ fn whole_head(head: &mut ResponseHead) {
     of_other_bytes(head);
 }
 
-/// Removes the digest of the bytes that the origin sent, of which the answer has more or less (RFC
-/// 9530 §2). A Repr-Digest is that of the file.
+/// Removes the digests of the bytes the origin sent, since the answer holds more or fewer of them
+/// (RFC 9530 §2). A Repr-Digest is that of the file.
 fn of_other_bytes(head: &mut ResponseHead) {
     remove(&mut head.fields, b"content-digest");
     remove(&mut head.fields, b"content-md5");
@@ -1183,7 +1183,7 @@ fn prepare(
 }
 
 /// Evaluates the client's conditions against a response made at `date`, which stands in for a
-/// Last-Modified it does not have (RFC 9111 §4.3.2).
+/// missing Last-Modified (RFC 9111 §4.3.2).
 fn conditions(ex: &Exchange, head: &ResponseHead, date: i64) -> Conditional {
     let asked = |tag| ex.req.fields.get(tag).is_some();
     if !asked(Known::IfNoneMatch) && !asked(Known::IfModifiedSince) {
@@ -1205,7 +1205,7 @@ fn select(ex: &Exchange, head: &mut ResponseHead, date: i64, len: u64) -> Option
         return None;
     }
     if ex.req.method == Method::Head {
-        // A 204 has none (RFC 9110 §8.6).
+        // A 204 has no Content-Length (RFC 9110 §8.6).
         if head.status.has_body() {
             head.fields
                 .append_with(b"content-length", Known::ContentLength, true, |out| {

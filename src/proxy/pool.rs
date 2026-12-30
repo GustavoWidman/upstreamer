@@ -139,9 +139,9 @@ impl Pools {
         Some(Open(local))
     }
 
-    /// Records that a dial to `id` found no local port, and says whether to wait for a
-    /// connection instead. Without one open on this core none can be returned, and the dial
-    /// has failed: the same error says that the host has no address to dial from.
+    /// Records that a dial to `id` found no local port, and says whether to wait for a connection
+    /// instead. With none open on this core none can be returned, and the dial has failed. A host
+    /// that has no address to dial from gives the same error.
     pub fn found_no_port(&self, id: OriginId, epoch: Epoch) -> bool {
         let Some(local) = self.local(id, epoch).filter(|local| local.open.get() > 0) else {
             return false;

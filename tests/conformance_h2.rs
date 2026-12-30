@@ -530,11 +530,11 @@ async fn a_settings_frame_of_window_changes_costs_its_settings_plus_its_streams(
     );
 }
 
-/// Frames that cost the proxy more than they cost the client, because each needs a reply
-/// (PING, CVE-2019-9512; SETTINGS, CVE-2019-9515), carries nothing (DATA without data,
-/// CVE-2019-9518; a frame of an unknown type), or asks for work the proxy does not do
-/// (PRIORITY, CVE-2019-9513). 1,500 of one kind on a connection: it ends with
-/// ENHANCE_YOUR_CALM once the frame budget's burst of 1,000 is spent.
+/// Frames that cost the proxy more than they cost the client, because each needs a reply (PING,
+/// CVE-2019-9512; SETTINGS, CVE-2019-9515), carries nothing (DATA without data, CVE-2019-9518; a
+/// frame of an unknown type), or asks for work the proxy does not do (PRIORITY, CVE-2019-9513). A
+/// connection that sends 1,500 of one kind ends with ENHANCE_YOUR_CALM once the frame budget's
+/// burst of 1,000 is spent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn floods_of_frames_that_cost_more_than_they_carry_end_at_the_budget() {
     let origin = silent_origin();
@@ -561,11 +561,10 @@ async fn floods_of_frames_that_cost_more_than_they_carry_end_at_the_budget() {
     }
 }
 
-/// CVE-2023-44487, Rapid Reset: requests opened and reset at once, 1,500 of them. A reset
-/// drops a request's work before the next frame is read, so one reset in the read that
-/// opened it never starts; and resets of streams still being answered are paid from the
-/// frame budget. The connection ends with ENHANCE_YOUR_CALM, little of the work having
-/// reached the origin.
+/// CVE-2023-44487, Rapid Reset: requests opened and reset at once, 1,500 of them. A reset drops a
+/// request's work before the next frame is read, so a request reset in the read that opened it
+/// never starts. Resets of streams still being answered are paid from the frame budget. The
+/// connection ends with ENHANCE_YOUR_CALM, and little of the work has reached the origin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rapid_reset_ends_the_connection_having_started_little_work() {
     let origin = silent_origin();
@@ -599,10 +598,10 @@ async fn rapid_reset_ends_the_connection_having_started_little_work() {
     );
 }
 
-/// CVE-2025-8671, MadeYouReset: requests followed by a frame that makes the server reset
-/// the stream itself, whose work a server that counts only the client's resets goes on
-/// doing. Every stream error the proxy answers drops the stream's work and is paid from the
-/// frame budget, like the client's own resets (CVE-2019-9514, the reset flood).
+/// CVE-2025-8671, MadeYouReset: requests followed by a frame that makes the server reset the stream
+/// itself. A server that counts only the client's resets goes on doing the work of such streams.
+/// Every stream error the proxy answers drops the stream's work and is paid from the frame budget,
+/// like the client's own resets (CVE-2019-9514, the reset flood).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn made_you_reset_ends_the_connection_having_started_little_work() {
     let origin = silent_origin();
@@ -667,8 +666,8 @@ async fn made_you_reset_ends_the_connection_having_started_little_work() {
 
 /// The CONTINUATION flood (CERT/CC VU#421644, 2024): a field block that never ends. Its
 /// CONTINUATION frames are paid from the frame budget, and its bytes are held to
-/// SETTINGS_MAX_HEADER_LIST_SIZE (64 KiB): empty frames or full ones, the connection ends
-/// with ENHANCE_YOUR_CALM, the proxy having held at most one block.
+/// SETTINGS_MAX_HEADER_LIST_SIZE (64 KiB). With empty frames or full ones, the connection ends with
+/// ENHANCE_YOUR_CALM, and the proxy has held at most one block.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_field_block_that_never_ends_is_bounded_in_frames_and_bytes() {
     let origin = silent_origin();
@@ -722,13 +721,12 @@ fn bomb(refs: usize) -> Vec<u8> {
     out
 }
 
-/// The HPACK bomb (CVE-2016-6581 and its kin): a 16 KiB field block that names a 4,000-byte
-/// table entry 12,000 times, 48 MB once decoded; and the 0-length headers leak
-/// (CVE-2019-9516), a block of 4,000 empty fields. The decoded size is counted against
-/// SETTINGS_MAX_HEADER_LIST_SIZE and the fields against `limits.maxHeaderFields`, and
-/// nothing is kept past either: 50 of each are answered 431 (RFC 6585), the proxy's memory
-/// and CPU bounded. A block of 10,000 table size updates (RFC 7541 §4.2) before its fields
-/// is served as any other.
+/// The HPACK bomb (CVE-2016-6581 and its kin): a 16 KiB field block that names a 4,000-byte table
+/// entry 12,000 times, 48 MB once decoded. And the 0-length headers leak (CVE-2019-9516): a block
+/// of 4,000 empty fields. The decoded size is counted against SETTINGS_MAX_HEADER_LIST_SIZE and the
+/// fields against `limits.maxHeaderFields`, and nothing is kept past either. 50 of each are
+/// answered 431 (RFC 6585), and the proxy's memory and CPU stay bounded. A block of 10,000 table
+/// size updates (RFC 7541 §4.2) before its fields is served as any other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn field_blocks_that_decode_past_the_limits_are_refused_unkept() {
     let (proxy, port) = h2_proxy(json!([{ "respond": { "body": "ok" } }]), json!({}));
@@ -773,11 +771,11 @@ async fn field_blocks_that_decode_past_the_limits_are_refused_unkept() {
     assert_eq!(answer.status(), 200, "a block of size updates");
 }
 
-/// RFC 9113 §5.1.2: the proxy advertises SETTINGS_MAX_CONCURRENT_STREAMS as
-/// `limits.maxStreams` and refuses streams past it with REFUSED_STREAM, which tells the client
-/// the request was not processed (§8.7). The connection goes on, and a stream that ends makes
-/// room. Refusals are stream errors paid from the frame budget, so 1,500 requests past the
-/// limit end the connection with ENHANCE_YOUR_CALM, none of them having reached the origin.
+/// RFC 9113 §5.1.2: the proxy advertises SETTINGS_MAX_CONCURRENT_STREAMS as `limits.maxStreams` and
+/// refuses streams past it with REFUSED_STREAM, which tells the client the request was not
+/// processed (§8.7). The connection goes on, and a stream that ends makes room. Refusals are stream
+/// errors paid from the frame budget. So 1,500 requests past the limit end the connection with
+/// ENHANCE_YOUR_CALM, and none of them has reached the origin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn streams_past_the_limit_are_refused_and_the_connection_goes_on() {
     let origin = silent_origin();
@@ -846,12 +844,11 @@ fn large_origin(len: usize) -> Origin {
     })
 }
 
-/// CVE-2019-9517, internal data buffering: a client that asks for large responses on many
-/// streams, with its windows wide open, and reads none of them. The proxy queues at most its
-/// high mark (64 KiB) for the connection, reads each origin's body a piece at a time as it is
-/// queued, and closes the connection once the client has taken nothing for
-/// `timeouts.keepAlive`: of 100 MiB asked for, the client finds what the kernel's buffers
-/// held, and then the end of the connection.
+/// CVE-2019-9517, internal data buffering: a client that asks for large responses on many streams,
+/// with its windows wide open, and reads none of them. The proxy queues at most its high mark (64
+/// KiB) for the connection, reads each origin's body a piece at a time as it is queued, and closes
+/// the connection once the client has taken nothing for `timeouts.keepAlive`. Of 100 MiB asked for,
+/// the client finds what the kernel's buffers held, and then the end of the connection.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_that_reads_nothing_holds_bounded_memory_and_is_closed() {
     const ASKED: usize = 100 << 20;
@@ -988,9 +985,9 @@ async fn a_client_that_never_acknowledges_settings_is_served() {
     }
 }
 
-/// RFC 8441 §3: the proxy does not send SETTINGS_ENABLE_CONNECT_PROTOCOL, so it offers no
-/// extended CONNECT, and a request with `:protocol` carries a pseudo-header field this server
-/// does not define: malformed (RFC 9113 §8.3), reset with PROTOCOL_ERROR. WebSockets go over
+/// RFC 8441 §3: the proxy does not send SETTINGS_ENABLE_CONNECT_PROTOCOL, so it offers no extended
+/// CONNECT. A request with `:protocol` carries a pseudo-header field this server does not define,
+/// which makes it malformed (RFC 9113 §8.3), and is reset with PROTOCOL_ERROR. WebSockets go over
 /// HTTP/1.1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn extended_connect_is_not_offered() {

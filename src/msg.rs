@@ -464,10 +464,10 @@ fn frame(bytes: &[u8], out: &mut Vec<u8>) {
 }
 
 /// Whether origins that trust the proxy in front of them read a part of the URL, or the method,
-/// from the field `name`, lowercase. No browser sends one, load balancers do, and a client can:
-/// the redirect that an origin builds from its `X-Forwarded-Port` is not for the others. Every
-/// byte that is no letter or digit counts as a `-`, since CGI, WSGI and PHP fold them into one.
-/// The first byte and the length settle nearly all names.
+/// from the field `name`, which is lowercase. No browser sends one, load balancers do, and a client
+/// can. The redirect that an origin builds from one client's `X-Forwarded-Port` is not for the
+/// others. Every byte that is no letter or digit counts as a `-`, since CGI, WSGI and PHP fold them
+/// into one. The first byte and the length settle nearly all names.
 pub(crate) fn steers(name: &[u8]) -> bool {
     const NAMES: [&[u8]; 12] = [
         b"x-forwarded-port",
@@ -933,11 +933,10 @@ fn decode(raw_path: &[u8], out: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-/// Origins differ in what they make of a path, so what two of them could read as different
-/// paths is refused: a `\`, which some take for a `/`; a control byte, where some end the path;
-/// a `.` or `..` segment, which some resolve before they decode `%2F`, and some only after,
-/// also one that still has a `%2e` in it; and what is no UTF-8, which the `.` of a regex does not
-/// match. `how` says what the rest is read as.
+/// Refuses a path that two origins could read as different paths. Some take a `\` for a `/`, and
+/// some end the path at a control byte. Some resolve a `.` or `..` segment before they decode
+/// `%2F` and some only after, even one that still has a `%2e` in it. The `.` of a regex does not
+/// match invalid UTF-8. `how` says what the rest is read as.
 fn judge(out: &mut Vec<u8>, start: usize, how: Reading) -> Option<Span> {
     std::str::from_utf8(&out[start..]).ok()?;
     if out[start..]
@@ -992,7 +991,7 @@ struct Reading {
 }
 
 /// The paths that origins read in the raw path `raw`, each as [`judge`] makes it, the shortest
-/// first; and whether an origin that gets `raw` itself reads one of them. It does not when `raw`
+/// first, and whether an origin that gets `raw` itself reads one of them. It does not when `raw`
 /// starts with two slashes, which some read as `//host/path`, or holds a byte outside of ASCII,
 /// which some trim off its end.
 ///
@@ -1023,9 +1022,9 @@ fn readings(raw: &[u8]) -> Option<(Vec<Vec<u8>>, bool)> {
     Some((paths, !two_slashes && raw.iter().all(u8::is_ascii_graphic)))
 }
 
-/// The path that an origin reads in the raw path `raw`. `None` also for a `%2F`, `%3F` or `%23`
-/// in a parameter: it ends the parameter, or the path, for an origin that decodes first, and is
-/// cut with it by one that does not.
+/// The path that an origin reads in the raw path `raw`. `None` also for a `%2F`, `%3F` or `%23` in
+/// a parameter. For an origin that decodes first, it ends the parameter or the path. One that does
+/// not decode first cuts it off with the parameter.
 fn read(raw: &[u8], how: Reading) -> Option<Vec<u8>> {
     let mut path = Vec::with_capacity(raw.len());
     for mut segment in raw.split(|&b| b == b'/').skip(1) {

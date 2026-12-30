@@ -265,7 +265,7 @@ fn a_response_to_validate_that_cannot_be_read_is_asked_for_whole() {
     }
 }
 
-/// `sendfile` reports the end of a client as it does that of a disk.
+/// `sendfile` reports a client that is gone in the same way as an error of the disk.
 #[test]
 fn a_client_that_leaves_in_a_body_does_not_cost_the_cache_the_file() {
     let pages = Pages::lasting();
@@ -735,7 +735,7 @@ fn a_cache_that_an_earlier_version_left_is_served() {
         let from = entry.unwrap().path();
         let to = dir.path().join(from.file_name().unwrap());
         std::fs::copy(&from, &to).unwrap();
-        // As a store makes them, whatever a checkout does.
+        // The mode a store gives its files, whatever a checkout gave them.
         let mode = std::fs::Permissions::from_mode(0o600);
         std::fs::set_permissions(&to, mode).unwrap();
         if to.extension().is_some_and(|e| e == "seg") {

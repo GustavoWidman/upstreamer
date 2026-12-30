@@ -1,9 +1,8 @@
-//! The runtime's clock is paused and moves only when nothing is ready, so every timeout
-//! (header, keep-alive, idle origin) passes at once and the same input is served the same
-//! way each time. Bytes to and from the origin cross the kernel's loopback, and a loaded
-//! host can take a moment to deliver them while the runtime sees nothing ready; each second
-//! of the paused clock therefore costs a little real time, so that moment is never an hour
-//! of the paused clock.
+//! The runtime's clock is paused and moves only when nothing is ready, so every timeout (header,
+//! keep-alive, idle origin) passes at once and the same input is served the same way each time.
+//! Bytes to and from the origin cross the kernel's loopback, and a loaded host can take a moment to
+//! deliver them while the runtime sees nothing ready. So each second of the paused clock costs a
+//! little real time, and that moment is never an hour of the paused clock.
 
 use super::*;
 use crate::proto::h1::codec::{self, Chunked, Framing, Limits, Parsed, Scan};
@@ -28,8 +27,8 @@ thread_local! {
 
 impl Server {
     fn new() -> Server {
-        // As the proxy's own `main` does (Rust's runtime): a write to a closed peer is an
-        // error, not a signal.
+        // A write to a closed peer is an error and not a signal, as Rust's runtime has it for the
+        // proxy's own `main`.
         // SAFETY: setting a signal's disposition to ignore has no preconditions.
         unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
         let rt = tokio::runtime::Builder::new_current_thread()

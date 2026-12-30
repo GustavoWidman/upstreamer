@@ -1,7 +1,7 @@
-//! A segment that goes is unlinked, and whoever still reads it does so through the descriptor its
-//! [`SegmentFile`] owns. So no reader ever finds other bytes where an object was, in this process
-//! or in the next. The descriptor is closed by the store's disk thread, as closing a large file
-//! that is unlinked takes milliseconds.
+//! A segment that goes is unlinked, and its readers go on through the descriptor its
+//! [`SegmentFile`] owns. So no reader, in this process or in the next, finds other bytes where an
+//! object was. The store's disk thread closes the descriptor, because closing a large unlinked file
+//! takes milliseconds.
 
 use std::fs::File;
 use std::io;
@@ -145,7 +145,7 @@ pub(super) fn id_of(name: &Path) -> Option<u64> {
 
 pub(super) fn open_own(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
-    // A pipe would have this wait for someone who writes to it.
+    // Without O_NONBLOCK, opening a pipe would wait for a writer.
     options
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -158,14 +158,14 @@ pub(super) fn open_own(path: &Path) -> io::Result<File> {
             }
         })
         .map_err(|e| match e.raw_os_error() {
-            // A link, and what the systems say of a socket.
+            // A symbolic link, and the errors that systems give for a socket.
             Some(libc::ELOOP | libc::ENXIO | libc::EOPNOTSUPP) => foreign(),
             _ => e,
         })
 }
 
 fn foreign() -> io::Error {
-    let why = "a file there is not this user's alone";
+    let why = "it is not a regular file that this user owns and no other can write to";
     io::Error::new(io::ErrorKind::PermissionDenied, why)
 }
 
@@ -196,7 +196,7 @@ impl SegmentFile {
     pub fn open(files: &Arc<Files>, id: u64, len: usize) -> io::Result<SegmentFile> {
         let file = open_own(&files.path_of(id))?;
         if file.metadata()?.len() != len as u64 {
-            return Err(io::Error::other("another length than it had"));
+            return Err(io::Error::other("its length has changed"));
         }
         Ok(SegmentFile::of(files, id, file, len))
     }
@@ -244,7 +244,7 @@ impl SegmentFile {
                     unsafe { libc::sync_file_range(self.file.as_raw_fd(), start, len, flags) };
                 let error = io::Error::last_os_error();
                 match (done, error.raw_os_error()) {
-                    // The rest say that the file system has no such call.
+                    // Any other error says that the file system has no such call.
                     (-1, Some(libc::EIO | libc::ENOSPC | libc::EDQUOT)) => Err(error),
                     _ => Ok(()),
                 }
@@ -283,7 +283,7 @@ impl SegmentFile {
 
 impl Drop for SegmentFile {
     fn drop(&mut self) {
-        // SAFETY: not used after.
+        // SAFETY: `self.file` is not used after this.
         let file = unsafe { ManuallyDrop::take(&mut self.file) };
         let closing = Closing {
             id: self.id,

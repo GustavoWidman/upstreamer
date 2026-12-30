@@ -121,7 +121,7 @@ impl<'de, T: FromMap> Visitor<'de> for SecretMap<T> {
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
         T::from_map(map)
     }
-    // The defaults show the value.
+    // The default methods show the value, which may be a secret, in the error.
     fn visit_str<E: de::Error>(self, _: &str) -> Result<T, E> {
         Err(expected(T::EXPECTED))
     }

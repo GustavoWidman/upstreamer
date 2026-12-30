@@ -59,9 +59,9 @@ pub(super) async fn issue(
     let finalized = ca
         .post(&finalize, &json!({ "csr": base64url(&csr) }).to_string())
         .await?;
-    // The answer to finalize is the order (RFC 8555 section 7.4). One still processing is
-    // fetched again only after its Retry-After, not while the CA issues: pebble before 2.10.2
-    // never answers a fetch that meets the end of its issuance.
+    // The answer to finalize is the order (RFC 8555 section 7.4). An order still processing is
+    // fetched again only after its Retry-After, because pebble before 2.10.2 never answers a fetch
+    // that meets the end of its issuance.
     let current = (json(&finalized, &finalize)?, finalized.retry_after);
     let order: Order = ca
         .poll(&order_url, current, |o: &Order| {
@@ -91,8 +91,8 @@ fn request(names: &[Box<str>]) -> Result<(Vec<u8>, String), String> {
 }
 
 fn check_chain(chain_pem: &[u8], key_pem: &str, names: &[Box<str>]) -> Result<(), String> {
-    // RFC 8555 section 11.4: a CA could plant a key of its choosing in the chain file, and
-    // reading the certificates out of it would skip the key.
+    // RFC 8555 section 11.4: a CA could plant a key of its choosing in the chain file, and reading
+    // only the certificates would miss it.
     for at in memchr::memmem::find_iter(chain_pem, b"-----BEGIN") {
         if !chain_pem[at + 10..].starts_with(b" CERTIFICATE-----") {
             return Err("the issued chain holds a PEM block other than a certificate".to_owned());
