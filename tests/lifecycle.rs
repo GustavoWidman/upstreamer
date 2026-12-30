@@ -4,7 +4,10 @@ use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use serde_json::{Value, json};
 use std::net::{SocketAddr, TcpStream};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixDatagram;
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -754,4 +757,53 @@ fn fifty_reloads_under_mixed_h1_h2_h3_load_fail_no_request() {
         );
     }
     println!("{RELOADS} reloads in {reloading:?}: {}", report.join("; "));
+}
+
+/// Two processes share the log's stream during an upgrade, so a line written in parts can be cut
+/// by a line of the other. A datagram socket keeps every write apart.
+#[test]
+fn every_log_line_is_one_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.json");
+    std::fs::write(
+        &config,
+        json!({
+            "version": 1,
+            "workers": 1,
+            "listen": { "http": ["127.0.0.1:0"], "https": [] },
+            "sites": [{ "name": "a", "hosts": ["*"], "routes": [{ "respond": {} }] }],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (log, stderr) = UnixDatagram::pair().unwrap();
+    log.set_read_timeout(Some(PATIENCE)).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_upstreamer"))
+        .arg("run")
+        .arg(&config)
+        .arg("--reload-socket")
+        .arg(dir.path().join("reload"))
+        .env_remove("NOTIFY_SOCKET")
+        .stderr(OwnedFd::from(stderr))
+        .spawn()
+        .unwrap();
+    let mut buf = [0u8; 4096];
+    let mut next = || {
+        let n = log.recv(&mut buf).unwrap();
+        String::from_utf8(buf[..n].to_vec()).unwrap()
+    };
+    let whole = |line: &str| line.starts_with('<') && line.find('\n') == Some(line.len() - 1);
+    let serving = next();
+    // SAFETY: signals the child, which has not been waited for.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let draining = next();
+    child.wait().unwrap();
+    assert!(
+        whole(&serving) && serving.contains("serving generation 1"),
+        "{serving:?}"
+    );
+    assert!(
+        whole(&draining) && draining.contains("draining"),
+        "{draining:?}"
+    );
 }
