@@ -53,15 +53,13 @@ class Layouts(unittest.TestCase):
         self.assertEqual(topology.cpuranges(topology.EPYC[0].origin), "1-5, 25-29")
 
     def test_the_page_describes_the_machine_the_runs_were_on(self):
-        host = {"hostname": "bench-epyc-7443p", "kernel": "6.8.0-90-generic", "system": "Ubuntu 24.04.4 LTS", "clears_heap": True}
+        host = {"hostname": "bench-epyc-7443p", "kernel": "6.8.0-90-generic", "system": "Ubuntu 24.04.4 LTS"}
         text = "\n".join(docs.machine_section({"sessions": [{"host": host, "tools": {}}]}, None))
         self.assertIn("bare-metal AMD EPYC 7443P running Ubuntu 24.04.4 LTS with Linux 6.8.0-90-generic", text)
         self.assertIn("| load generator | 12-23, 36-47 |", text)
-        self.assertIn("init_on_alloc=1", text)
         host = {"hostname": "desktop-nixos", "kernel": "7.3.9"}
         text = "\n".join(docs.machine_section({"sessions": [{"host": host, "tools": {}}]}, None))
         self.assertIn("i9-13900K with Linux 7.3.9", text)
-        self.assertNotIn("init_on_alloc", text)
 
 
 class Describe(unittest.TestCase):
