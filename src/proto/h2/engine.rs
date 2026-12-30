@@ -1,5 +1,5 @@
 use super::frame::{self, Head, Reason};
-use super::hpack::{Decoder, Encoder};
+use super::hpack::{Decoder, Encoder, Form};
 use super::inbox::Inbox;
 use super::wake::Ready;
 use crate::msg::{Field, Fields, Known, RequestHead, Status};
@@ -759,9 +759,10 @@ impl Engine {
             limits,
         );
         self.decoder
-            .decode_judged(bytes, |name, value, judged| match judged {
-                Some(judged) => builder.judged_field(name, value, judged),
-                None => builder.field(name, value),
+            .decode_forms(bytes, |name, value, form| match form {
+                Form::Judged(judged) => builder.judged_field(name, value, judged),
+                Form::Literal => builder.field(name, value),
+                Form::NeverIndexed => builder.guarded_field(name, value),
             })
             .map_err(|_| Reason::Compression)?;
         let (preset, length) = match builder.finish() {
@@ -823,7 +824,9 @@ impl Engine {
     fn trailers(&mut self, slot: u32, block: Block, bytes: &[u8]) -> Result<Event, Reason> {
         let mut trailers = Trailers::new(Wire::H2, MAX_HEADER_LIST);
         self.decoder
-            .decode(bytes, |name, value| trailers.field(name, value))
+            .decode_forms(bytes, |name, value, form| {
+                trailers.field(name, value, matches!(form, Form::NeverIndexed));
+            })
             .map_err(|_| Reason::Compression)?;
         let stream = &mut self.streams[slot as usize];
         if stream.recv_end {
@@ -1308,15 +1311,22 @@ impl Engine {
 }
 
 fn put_fields(encoder: &mut Encoder, out: &mut Vec<u8>, fields: &Fields, date: bool) {
-    for (name, value, tag) in fields.live() {
+    for (name, value, tag, guarded) in fields.live_guarded() {
         match tag {
             Known::ContentLength => {}
             Known::Date if date => {}
             tag if tag.hop_by_hop() => {}
             // A cookie is for one client: no table holds it (RFC 7541 7.1.3).
             Known::Other if name == b"set-cookie" => encoder.sensitive(out, name, value),
-            _ => encoder.field(out, name, value),
+            _ => put_field(encoder, out, name, value, guarded),
         }
+    }
+}
+
+fn put_field(encoder: &mut Encoder, out: &mut Vec<u8>, name: &[u8], value: &[u8], guarded: bool) {
+    match guarded {
+        true => encoder.sensitive(out, name, value),
+        false => encoder.field(out, name, value),
     }
 }
 
@@ -1324,8 +1334,8 @@ pub(super) fn put_trailers(encoder: &mut Encoder, out: &mut Outbox, id: u32, tra
     let start = out.buf.len();
     out.buf.extend_from_slice(&[0; frame::HEADER_LEN]);
     encoder.begin(&mut out.buf);
-    for (name, value, _) in trailers.live() {
-        encoder.field(&mut out.buf, name, value);
+    for (name, value, _, guarded) in trailers.live_guarded() {
+        put_field(encoder, &mut out.buf, name, value, guarded);
     }
     frame::finish_headers(&mut out.buf, start, id, true);
 }

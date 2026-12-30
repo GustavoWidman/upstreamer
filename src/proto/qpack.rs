@@ -290,7 +290,7 @@ pub(crate) struct Undecodable;
 pub(crate) fn decode(
     section: &[u8],
     scratch: &mut Vec<u8>,
-    mut emit: impl FnMut(&[u8], &[u8]),
+    mut emit: impl FnMut(&[u8], &[u8], bool),
 ) -> Result<(), Undecodable> {
     let mut pos = 0;
     // Section 4.5.1: the Required Insert Count, then a sign and the Delta Base. With no
@@ -308,16 +308,17 @@ pub(crate) fn decode(
         if first & 0b1100_0000 == INDEXED {
             let index = take_integer(section, &mut pos, 6)?;
             let (name, value) = *STATIC.get(index).ok_or(Undecodable)?;
-            emit(name, value);
+            emit(name, value, false);
         } else if first & 0b1101_0000 == NAME_REFERENCE {
             let index = take_integer(section, &mut pos, 4)?;
             let (name, _) = *STATIC.get(index).ok_or(Undecodable)?;
             let value = take_string(section, &mut pos, 7, scratch)?;
-            emit(name, value.bytes(section, scratch));
+            emit(name, value.bytes(section, scratch), first & 0b10_0000 != 0);
         } else if first & 0b1110_0000 == LITERAL_NAME {
             let name = take_string(section, &mut pos, 3, scratch)?;
             let value = take_string(section, &mut pos, 7, scratch)?;
-            emit(name.bytes(section, scratch), value.bytes(section, scratch));
+            let (name, value) = (name.bytes(section, scratch), value.bytes(section, scratch));
+            emit(name, value, first & 0b1_0000 != 0);
         } else {
             return Err(Undecodable);
         }
@@ -441,7 +442,7 @@ impl Instructions {
 #[cfg(test)]
 pub(super) fn decoded(section: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut fields = Vec::new();
-    decode(section, &mut Vec::new(), |name, value| {
+    decode(section, &mut Vec::new(), |name, value, _| {
         fields.push((name.to_vec(), value.to_vec()));
     })
     .expect("a section that decodes");
@@ -468,6 +469,26 @@ mod tests {
             .iter()
             .map(|(name, value)| (name.as_bytes().to_vec(), value.as_bytes().to_vec()))
             .collect()
+    }
+
+    #[test]
+    fn a_literal_tells_whether_a_table_may_hold_it() {
+        let lines: [(&[u8], bool); 5] = [
+            (&[0xd1], false),
+            (&[0x5f, 0x00, 0x01, b'x'], false),
+            (&[0x7f, 0x00, 0x01, b'x'], true),
+            (&[0x21, b'a', 0x01, b'x'], false),
+            (&[0x31, b'a', 0x01, b'x'], true),
+        ];
+        for (line, guarded) in lines {
+            let mut told = Vec::new();
+            let section = [&[0, 0], line].concat();
+            decode(&section, &mut Vec::new(), |_, _, guarded| {
+                told.push(guarded)
+            })
+            .unwrap();
+            assert_eq!(told, [guarded], "{line:x?}");
+        }
     }
 
     #[test]
@@ -697,7 +718,7 @@ mod tests {
             ),
         ];
         for (section, why) in cases {
-            let outcome = decode(section, &mut Vec::new(), |_, _| {});
+            let outcome = decode(section, &mut Vec::new(), |_, _, _| {});
             assert_eq!(outcome, Err(Undecodable), "{why}");
         }
     }

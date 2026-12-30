@@ -1017,6 +1017,49 @@ fn a_body_in_small_frames_is_queued_as_its_bytes_in_order() {
     assert_eq!(pieces.concat(), sent);
 }
 
+/// The fields of `block` as never-indexed literals (RFC 7541 section 6.2.3).
+pub(super) fn guarded(fields: &[(&str, &str)]) -> Vec<u8> {
+    let each = fields.iter().map(|field| {
+        let mut literal = block(&[*field]);
+        literal[0] = 0x10;
+        literal
+    });
+    each.collect::<Vec<_>>().concat()
+}
+
+#[test]
+fn a_request_field_that_no_table_may_hold_is_known_as_one() {
+    let fields = |begin: Vec<u8>| {
+        let open = block(&[("x-open", "a")]);
+        [begin, guarded(&[("x-key", "b")]), open].concat()
+    };
+    let marks = |fields: &Fields| -> Vec<bool> {
+        let live = fields.live_guarded();
+        live.filter(|(name, ..)| name.starts_with(b"x-"))
+            .map(|(.., guarded)| guarded)
+            .collect()
+    };
+    let mut client = Client::new();
+    let head = frame(frame::HEADERS, frame::END_HEADERS, 1, &fields(block(&POST)));
+    let mut happened = client.ok(&head);
+    let Happened::Request { slot, head, .. } = happened.remove(0) else {
+        panic!("a request");
+    };
+    assert!(!head.guarded);
+    assert_eq!(marks(&head.fields), [true, false]);
+
+    let ends = frame::END_HEADERS | frame::END_STREAM;
+    client.ok(&frame(frame::HEADERS, ends, 1, &fields(Vec::new())));
+    let trailers = client.session.engine.take_trailers(slot).unwrap();
+    assert_eq!(marks(&trailers), [true, false]);
+
+    let mut client = Client::new();
+    let head = client
+        .ok(&frame(frame::HEADERS, ends, 1, &guarded(&GET)))
+        .remove(0);
+    assert!(matches!(head, Happened::Request { head, .. } if head.guarded));
+}
+
 #[test]
 fn trailers_end_a_request_body() {
     let mut client = Client::new();

@@ -213,15 +213,21 @@ impl<'a> HeadBuilder<'a> {
     }
 
     pub fn field(&mut self, name: &[u8], value: &[u8]) {
-        self.take(name, value, None);
+        self.take(name, value, None, false);
+    }
+
+    /// A field that its sender kept out of every table, which binds whoever sends it on (RFC 7541
+    /// section 6.2.3, RFC 9204 section 4.5.4).
+    pub fn guarded_field(&mut self, name: &[u8], value: &[u8]) {
+        self.take(name, value, None, true);
     }
 
     pub fn judged_field(&mut self, name: &[u8], value: &[u8], judged: Judged) {
         debug_assert!(self.wire == Wire::H2, "judged as HTTP/2 allows");
-        self.take(name, value, Some(judged));
+        self.take(name, value, Some(judged), false);
     }
 
-    fn take(&mut self, name: &[u8], value: &[u8], judged: Option<Judged>) {
+    fn take(&mut self, name: &[u8], value: &[u8], judged: Option<Judged>, guarded: bool) {
         // Once the request is refused, the rest of its section is decoded only for the decoder's
         // state. A field costs nothing more, however large the entry it refers to.
         if self.fate != Fate::Accept {
@@ -236,6 +242,7 @@ impl<'a> HeadBuilder<'a> {
             return;
         }
         if name.first() == Some(&b':') {
+            self.request.guarded |= guarded;
             return self.pseudo(name, value);
         }
         self.regular = true;
@@ -289,6 +296,10 @@ impl<'a> HeadBuilder<'a> {
         }
         if self.fate == Fate::Accept {
             self.request.fields.push_lowercase(name, tag, value, true);
+            if guarded {
+                self.request.fields.guard_last();
+                self.request.guarded |= tag == Known::Host;
+            }
         }
     }
 
