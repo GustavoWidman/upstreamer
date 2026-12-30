@@ -1,12 +1,7 @@
 name: fuzz
 
-# Every fuzz target under AddressSanitizer for 15 minutes a day (fuzz/README.md), as many at once
-# as a runner has cores, from the corpora that earlier runs left as artifacts. A crashing input
-# fails the run and is uploaded. A pull request runs the targets that reach what it changes for a
-# minute (check.yml).
 on:
   schedule:
-    # 03:17 BRT.
     - cron: "17 6 * * *"
   workflow_dispatch:
 
@@ -33,8 +28,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/fuzz
-      # The newest of each part, so a job that left none costs a day and not a corpus. Which part
-      # a target is in changes when one is added: each job takes them all.
       - name: Fetch the corpora
         env:
           GH_TOKEN: ${{ github.token }}
@@ -52,11 +45,9 @@ jobs:
         working-directory: fuzz
         run: |
           targets=$(basename -s .rs fuzz_targets/*.rs | awk -v part="$PART" 'NR % 5 == part')
-          # Only these are uploaded again.
           for corpus in corpus/*/; do
             grep -qx "$(basename "$corpus")" <<< "$targets" || rm -r "$corpus"
           done
-          # shellcheck disable=SC2086 # a list of names
           nix develop ..#fuzz --command ../.github/scripts/fuzz --minimize 900 $targets
       - name: Keep the corpora
         if: ${{ !cancelled() }}

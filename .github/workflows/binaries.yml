@@ -1,10 +1,5 @@
 name: binaries
 
-# The program a release carries for each system, built and then run on machines that have no nix.
-# release.yml releases what this builds: each is left as an artifact named upstreamer-<target>, the
-# name it is released under. check.yml calls it too, for a pull request with programs that are
-# linked the same way and not profile-guided: they compile in a minute, where the released ones
-# are compiled twice and trained in between.
 on:
   workflow_call:
     inputs:
@@ -54,7 +49,6 @@ jobs:
           name: upstreamer-${{ matrix.target }}
           path: upstreamer-${{ matrix.target }}
           if-no-files-found: error
-          # A release that had to check its tree first has called this twice.
           overwrite: true
           retention-days: 7
       # The client of the test: it speaks HTTP/3, which few distributions' curl does, and is static

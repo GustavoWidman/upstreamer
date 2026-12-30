@@ -12,6 +12,5 @@ runs:
       with:
         workspaces: fuzz -> target
         shared-key: targets
-        # The compiler comes from the flake's fenix.
         key: ${{ hashFiles('flake.lock') }}
         save-if: ${{ github.ref == 'refs/heads/main' }}

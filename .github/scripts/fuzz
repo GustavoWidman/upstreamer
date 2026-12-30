@@ -59,7 +59,6 @@ fuzz() {
 
 mkdir -p logs
 for target in "${targets[@]}"; do
-  # One target per core.
   while (( $(jobs -rp | wc -l) >= cores )); do
     wait -n || true
   done

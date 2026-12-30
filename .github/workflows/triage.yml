@@ -1,9 +1,5 @@
 name: triage
 
-# A scheduled run that does not succeed is posted to a webhook, which starts the work of fixing
-# it. Watching the scheduled workflows from outside also reports a run that dies before any of
-# its jobs starts. A new scheduled workflow belongs in the list below.
-#
 # The T3_WEBHOOK_URL secret is the address, and T3_WEBHOOK_SECRET signs the body with
 # HMAC-SHA256 in x-signature-256. Running this workflow by hand sends a dry run, which asks for
 # a report and no changes.

@@ -1,12 +1,5 @@
 name: bench
 
-# What a pull request does to the proxy's cost per request: instructions, heap allocations, bytes
-# allocated and syscalls per scenario, which do not move with the runner's speed or load
-# (bench/README.md, "Counts per request"). It runs for a pull request whose title starts with
-# `perf` or that has the label `bench`, builds the base and the pull request the same way, and
-# posts the comparison as a comment. The counts inform and never gate: no ruleset requires them.
-#
-# A workflow of its own: the comment takes a permission that check.yml does not give.
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
@@ -46,8 +39,6 @@ jobs:
       - uses: ./.github/actions/nix
         with:
           builds: unguided
-      # The release profile without profile guidance (nix/package.nix, upstreamer-unguided), whose
-      # counts follow the code alone. Each is linked on one core.
       - parallel:
           - name: Build the pull request
             run: nix build -L --out-link "$RUNNER_TEMP/head-bin" .#upstreamer-unguided .#upstreamer-unguided.debug
