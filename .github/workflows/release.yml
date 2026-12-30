@@ -1,11 +1,5 @@
 name: release
 
-# A push to main that brings a version with no release yet is built for each target and pushed to
-# the cache, where upstreamer-<target> pins the newest build, then tagged and released at that
-# commit with the programs of binaries.yml, and the stable branch moved to it, so a flake that
-# follows stable only ever gets a build the cache holds. The pull request that brought the same
-# tree has checked it; a tree that no run passed is checked first. A push that releases nothing,
-# such as a pull request labeled no-release, builds nothing here.
 on:
   push:
     branches: [main]
@@ -37,8 +31,6 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-      # A failed API request fails the run rather than passing for a missing release. A draft is
-      # not a release: it is what a run that failed midway left, which release-tag.sh replaces.
       - id: version
         env:
           GH_TOKEN: ${{ github.token }}
@@ -52,14 +44,11 @@ jobs:
             echo "Releasing $tag"
             printf 'release=true\n' >> "$GITHUB_OUTPUT"
           fi
-      # The same tree can hold other commit messages, so this is not the pull request's to answer.
       - name: Check the conventional commits
         if: steps.version.outputs.release == 'true'
         env:
           BASE_SHA: ${{ github.event.before }}
         run: python3 .github/scripts/version.py commits --base "$BASE_SHA" --head "$GITHUB_SHA"
-      # A merge by rebase leaves main at the tree the pull request was checked as, unless main had
-      # moved since. A failed lookup checks it again.
       - id: checked
         name: Find a passing check of this tree
         if: steps.version.outputs.release == 'true'
@@ -121,9 +110,7 @@ jobs:
         uses: Mic92/niks3-action@v1
         with:
           server-url: https://cache.r3dlust.com
-          # Behind cache.nixos.org: this cache only needs to answer for our own builds.
           substituter: https://cache.r3dlust.com?priority=60
-          # Only the finished package is published, in the step below.
           skip-push: true
       - name: Check upload authorization before building
         env:
@@ -132,7 +119,6 @@ jobs:
         run: |
           set -euo pipefail
           : "${NIKS3_AUTH_TOKEN_SCRIPT:?cache discovery gave no OIDC token command}"
-          # Three tries, as in publish-cache: the token request to GitHub fails now and then.
           for attempt in 1 2 3; do
             if "$NIKS3_BIN" pins list --server-url https://cache.r3dlust.com \
               --auth-token-script "$NIKS3_AUTH_TOKEN_SCRIPT" --json > /dev/null; then
@@ -181,9 +167,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_SHA: ${{ github.sha }}
         run: bash .github/scripts/release-tag.sh
-      # The tag, not this run's commit: a rerun finds the release made at an earlier commit.
-      # A plain push only moves stable forward, and the stable ruleset refuses a force-push
-      # or a deletion. A rerun of a release stable has passed leaves it where it is.
       - name: Move stable to the release
         run: |
           tag="v$(python3 .github/scripts/version.py current)"

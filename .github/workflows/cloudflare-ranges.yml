@@ -1,8 +1,5 @@
 name: cloudflare-ranges
 
-# The `cloudflare` preset of `trustedProxies` is generated from the ranges Cloudflare
-# publishes. Checking it needs the network and follows Cloudflare's changes, not this
-# repository's, so it runs on a schedule and by hand instead of gating pull requests.
 on:
   schedule:
     - cron: "17 6 * * 1"

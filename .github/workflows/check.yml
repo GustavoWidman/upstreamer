@@ -1,18 +1,5 @@
 name: check
 
-# What a pull request must pass. `plan` names the checks its changes can affect, by the rules of
-# .github/scripts/plan.py, and the others are skipped. The last job, `check`, is the one the
-# ruleset requires: it passes when every planned job did.
-#
-# Nothing here runs again on main. A pull request merged by rebase leaves main at the tree that
-# was checked, and `check` records that tree for release.yml, which calls this workflow only for
-# a tree that no run passed. daily.yml calls it for everything a pull request can leave out, on
-# every system.
-#
-# Each job builds some of the flake's checks. What they build on (the toolchain, the vendored
-# crates, the compiled dependencies) comes from the GitHub Actions cache through
-# .github/actions/nix. A runner takes half a minute to get that far, and the account has a limit
-# on how many run at once, so checks that spend their time waiting share one, as `parallel:` steps.
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -23,7 +10,6 @@ on:
         type: boolean
         default: false
 
-# Supersede only PR runs.
 concurrency:
   group: check-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -50,7 +36,6 @@ jobs:
         with:
           fetch-depth: 0
           filter: blob:none
-      # First, as it takes a second: a commit to reword stops the run before it has cost anything.
       - name: Check the version and conventional commits
         if: github.event_name == 'pull_request'
         env:
@@ -58,18 +43,14 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: python3 .github/scripts/version.py commits --base "$BASE_SHA" --head "$HEAD_SHA"
       # A pull request is checked as its merge into the base, the merge commit's first parent.
-      # A release is compared with the one before it, where stable is.
       - name: Name the checks the changes can affect
         id: plan
         env:
           WHAT: ${{ inputs.whole && 'whole' || github.event_name == 'pull_request' && 'changes HEAD^1' || 'changes origin/stable' }}
         run: |
-          # shellcheck disable=SC2086 # a command and its argument
           .github/scripts/plan.py $WHAT | tee -a "$GITHUB_OUTPUT"
           echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
-  # The lints read the dependencies that the tests link and take a quarter of a minute, so they
-  # share a machine.
   test:
     name: test ${{ matrix.system }}
     needs: plan
@@ -109,9 +90,6 @@ jobs:
           - name: advisories
             if: env.ADVISORIES == 'true'
             run: nix shell --inputs-from . nixpkgs#cargo-deny --command cargo deny --all-features check advisories
-      # A test that passes on its second try does not hold up a pull request. The daily run fails
-      # on it, so that it gets repaired, but not on macOS, whose three shared cores are late for
-      # some test most days.
       - name: Report the tests that needed a second try
         if: env.TEST != ''
         run: |
@@ -122,9 +100,6 @@ jobs:
         with:
           builds: dev
 
-  # The NixOS VM tests, side by side: each boots machines that mostly wait for each other. They
-  # share one plain build of upstreamer, whose compile starts while they are evaluated. GitHub
-  # runs ten parallel steps at once and starts another when one ends.
   vm:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'vm')
@@ -138,8 +113,6 @@ jobs:
         with:
           builds: plain
           kvm: true
-      # Compiled beside the machines, h2load takes nine minutes, and the tests that need it start
-      # when the others are done.
       - name: Build what the cache lacks
         if: env.NIX_SAVE_ENTRY != ''
         run: nix build -L --no-link .#legacyPackages.x86_64-linux.{load.h2load,plain.upstreamer}
@@ -184,8 +157,6 @@ jobs:
         with:
           builds: plain
 
-  # The build for hosts on Epitaph's kernel, booted on it. Its tests run on Linux and find what
-  # the default build's find, so they wait for the daily run.
   epitaph:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'epitaph')
@@ -210,8 +181,6 @@ jobs:
         with:
           builds: epitaph
 
-  # The fuzz targets that reach what changed, from their committed seeds, in a minute that they
-  # share. fuzz.yml runs all of them for longer every day.
   fuzz:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'fuzz')
@@ -225,7 +194,6 @@ jobs:
         env:
           TARGETS: ${{ needs.plan.outputs.fuzz }}
         run: |
-          # shellcheck disable=SC2086 # a list of names
           nix develop ..#fuzz --command ../.github/scripts/fuzz 60 $TARGETS
       - uses: ./.github/actions/nix/save
         if: ${{ !cancelled() }}
@@ -240,10 +208,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
-  # The tests of the `kubernetes` feature, and discovery against real API servers: two kind
-  # clusters on the runner's docker, with the Role of docs/kubernetes-rbac.yaml and nothing more
-  # (tests/kubernetes/run.sh). One is for the client's tests. In the other the proxy is a pod,
-  # and serves a discovered pool through a rollout and an API outage.
   kubernetes:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'kubernetes')
@@ -270,8 +234,6 @@ jobs:
         with:
           builds: dev
 
-  # The benchmark's harness and its emulated network. The load generators take minutes to compile
-  # when the cache lacks them, which the other VM tests do not wait for.
   bench:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'bench')
@@ -289,8 +251,6 @@ jobs:
         with:
           builds: plain
 
-  # The benchmark's load generator, timed against real servers. It has the machine to itself and
-  # gets a second try, because a busy host moves the times it asserts.
   bench-client:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'bench-client')
@@ -310,7 +270,6 @@ jobs:
         with:
           builds: plain
 
-  # The programs a release carries, on machines without nix.
   programs:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'programs')
@@ -326,7 +285,6 @@ jobs:
     env:
       TREE: nix-check-${{ inputs.whole && 'whole-' || '' }}${{ needs.plan.outputs.tree }}
     steps:
-      # A planned job that was skipped has checked nothing.
       - name: Require every planned job
         env:
           NEEDS: ${{ toJSON(needs) }}
@@ -337,7 +295,6 @@ jobs:
             | all(["plan", $planned[]][] as $job | .[$job]; .result == "success")
             and all(.[]; .result == "success" or .result == "skipped")
           ' <<< "$NEEDS" > /dev/null
-      # .github/scripts/checked-tree finds this record by its name.
       - name: Record the checked tree
         run: echo "$TREE" > "$RUNNER_TEMP/tree"
       - uses: actions/upload-artifact@v7

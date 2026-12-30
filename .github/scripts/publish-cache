@@ -1,7 +1,4 @@
 #!/usr/bin/env bash
-# Uploads a built upstreamer to the cache and pins it, so the cache's garbage collection
-# keeps it: upstreamer-<target> names the newest build, and three rotating revision pins
-# keep the builds before it for hosts that have not updated yet.
 set -euo pipefail
 
 if [[ $# -ne 2 ]]; then
@@ -39,8 +36,6 @@ retry() {
   return 1
 }
 
-# Reuse a slot on retries, otherwise replace the oldest of three revision pins. Fixed
-# names bound retention without granting CI permission to delete pins.
 pins=$(retry "$NIKS3_BIN" pins list "${auth[@]}" --json)
 revision_pin=$(jq -er --arg prefix "$pin_name" --arg path "$store_path" '
   [range(1; 4) | "\($prefix).revision-\(.)"] as $slots
@@ -51,7 +46,6 @@ revision_pin=$(jq -er --arg prefix "$pin_name" --arg path "$store_path" '
     // ($revisions | min_by(.updated_at) | .name)
 ' <<< "$pins")
 
-# Upload before moving the public pin.
 retry "$NIKS3_BIN" push "${auth[@]}" --max-concurrent-uploads 2 --pin "$revision_pin" "$store_path"
 retry "$NIKS3_BIN" pins create "${auth[@]}" "$pin_name" "$store_path"
 retry nix path-info --refresh --store "$NIKS3_SERVER_URL" "$store_path"

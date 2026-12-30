@@ -16,8 +16,6 @@ import re
 import subprocess
 import sys
 
-# The NixOS VM tests, by the names of the flake's checks. vm-upgrade is two of them, and
-# nix/tests/upgrade-release.py, which needs no VM.
 VMS = {
     "vm-upgrade",
     "vm-acme",
@@ -27,9 +25,7 @@ VMS = {
     "vm-forward-auth",
     "vm-heimdall",
 }
-# The jobs of check.yml and the checks each runs when they are named here.
 JOBS = {
-    # `systems`: the tests on arm64 and macOS too.
     "test": {"lint", "advisories", "test", "systems"},
     "vm": VMS | {"module"},
     "epitaph": {"epitaph"},
@@ -37,23 +33,15 @@ JOBS = {
     "kubernetes": {"kubernetes"},
     "bench": {"bench"},
     "bench-client": {"bench-client"},
-    # `guided`: the programs as they are released, with their profile-guided builds.
     "programs": {"programs", "guided"},
 }
-# `systems` runs every day, whatever changed, and for no pull request.
 CHECKS = set().union(*JOBS.values()) - {"systems"}
-# What every change to the crate can break.
 CRATE = {"lint", "test"}
-# What also runs it as a program: on NixOS, where a switch replaces it and a renewed certificate
-# reloads it, on Epitaph, and under the fuzzer. The other VM tests go with the parts they test.
 PROGRAM = CRATE | {"vm-upgrade", "vm-acme", "module", "epitaph", "fuzz"}
-# advisories.yml and fuzz.yml run every day by themselves, and bench-client tests a program that
-# changes with bench/client alone.
 WHOLE = CHECKS - {"fuzz", "bench-client", "advisories"} | {"systems"}
 
 # `*` matches `/` too.
 RULES = [
-    # The documents that a check reads, then the others and what no check reads.
     ("docs/config.md", {"test"}),
     ("docs/kubernetes-rbac.yaml", {"kubernetes"}),
     ("*.md", set()),
@@ -65,7 +53,6 @@ RULES = [
     ("scripts/*", set()),
     ("nix/shell.nix", set()),
     ("nix/LICENSE-glibc.txt", set()),
-    # The benchmark. Its origin also trains the profile of the shipped builds.
     ("bench/origin/*", {"bench", "guided"}),
     ("bench/client/*", {"bench", "bench-client"}),
     ("nix/bench-client.nix", {"bench", "bench-client"}),
@@ -73,10 +60,7 @@ RULES = [
     ("nix/tests/bench-net.nix", {"bench"}),
     ("bench/*", {"bench"}),
     ("nix/bench.nix", {"bench"}),
-    # New inputs compile the load generator again, for `bench`, and change no line of it. The
-    # benchmark itself takes the nixpkgs that flake.nix pins.
     ("flake.lock", CHECKS - {"bench-client"}),
-    # Tests, each with what it tests.
     ("fuzz/*", {"fuzz"}),
     ("tests/kubernetes/*", {"kubernetes"}),
     ("tests/portable/*", {"programs"}),
@@ -99,7 +83,6 @@ RULES = [
     ("nix/tests/forward-auth.nix", {"vm-forward-auth"}),
     ("nix/tests/heimdall.nix", {"vm-heimdall"}),
     ("nix/tests/*", VMS),
-    # The crate.
     ("src/acme/*", PROGRAM | {"vm-acme-inprocess"}),
     ("src/auth/*", PROGRAM | {"vm-forward-auth"}),
     ("src/cache/*", PROGRAM | {"vm-cache"}),
@@ -110,11 +93,9 @@ RULES = [
     ("examples/*", CRATE | {"module"}),
     ("Cargo.toml", PROGRAM | VMS | {"kubernetes", "programs", "advisories"}),
     ("Cargo.lock", PROGRAM | VMS | {"kubernetes", "programs", "advisories"}),
-    # The module and the profile of the shipped builds.
     ("nix/module.nix", VMS | {"module"}),
     ("nix/examples/*", {"module"}),
     ("nix/pgo.nix", {"guided"}),
-    # What runs the checks. Workflows that check.yml does not call check nothing here.
     (".github/workflows/binaries.yml", {"programs"}),
     (".github/workflows/advisories.yml", {"advisories"}),
     (".github/workflows/check.yml", CHECKS - {"guided"}),
@@ -124,8 +105,6 @@ RULES = [
     (".github/scripts/*", set()),
 ]
 
-# The fuzz targets that reach a part of the crate, for the parts that few of them reach. Any other
-# part, and anything else that selects `fuzz`, runs them all.
 CONNECTIONS = {"h1_conn", "h2_conn"}
 FUZZ = [
     ("src/acme/*", {"acme"}),

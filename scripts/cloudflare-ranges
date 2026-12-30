@@ -21,8 +21,6 @@ fetch() {
 	curl --fail --silent --show-error --location --max-time 30 "https://www.cloudflare.com/$1" | tr -d '\r'
 }
 
-# One range per line, nothing else, and at least a few of them: a changed page must not
-# silently become an empty or wrong preset.
 validate() {
 	local family=$1 pattern=$2 min=$3 lines
 	lines=$(cat)

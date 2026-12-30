@@ -1,12 +1,3 @@
-# Weekly updates: one pull request for each kind, and one for each new major version of a crate, so
-# that an update that needs work holds up no other. They are labeled `no-release`: what they bring
-# ships with the next release.
-#
-# These move by hand:
-# - bench/ and the nixpkgs-bench input, which stay what the published numbers were measured with.
-# - Epitaph, whose input, crate and release hash (nix/tests/epitaph.nix) name one version.
-# - Rust, whose version (rust-toolchain.toml) has a hash in nix/toolchain.nix.
-# - The commit of the patched quinn-proto (Cargo.toml).
 version: 2
 updates:
   - package-ecosystem: cargo

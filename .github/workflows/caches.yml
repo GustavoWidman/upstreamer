@@ -1,9 +1,5 @@
 name: caches
 
-# Builds the entries of the Actions cache that pull requests start from, when a push to main
-# changed what one is made of. A pull request can read main's entries and none of another pull
-# request's. The entries of the other systems, and those of the released builds, are saved by the
-# runs that use them: daily.yml and release.yml.
 on:
   push:
     branches: [main]

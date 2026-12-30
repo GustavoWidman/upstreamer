@@ -1,12 +1,7 @@
 name: daily
 
-# Every check on every system, for what pull requests leave out: arm64 and macOS, the released
-# programs with their profile-guided builds, and the checks that the rules of
-# .github/scripts/plan.py do not tie to what a pull request changed. A day on which main did not
-# change is skipped. triage.yml reports a run that fails.
 on:
   schedule:
-    # 02:07 BRT.
     - cron: "7 5 * * *"
   workflow_dispatch:
 

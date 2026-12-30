@@ -22,7 +22,6 @@ runs:
           max-jobs = auto
           eval-cache = false
           flake-registry =
-    # Downloading and unpacking the inputs takes an evaluation some 20 s; this takes one.
     - id: inputs
       shell: bash
       run: '"$GITHUB_ACTION_PATH/builds" inputs'
@@ -36,8 +35,6 @@ runs:
       env:
         BUILDS: ${{ inputs.builds }}
       run: '"$GITHUB_ACTION_PATH/builds" keys common=common ${BUILDS:+"entry=$BUILDS"}'
-    # A key that changed still restores the newest entry under its prefix: most of what it holds
-    # is usually still in use.
     - id: common
       uses: actions/cache/restore@v6
       with:
