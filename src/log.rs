@@ -21,7 +21,10 @@ pub(crate) fn debug_enabled() -> bool {
 }
 
 pub(crate) fn write(level: Level, args: fmt::Arguments<'_>) {
-    eprintln!("<{}>{}", level as u8, args);
+    // One write a line: during an upgrade two processes share this stream, and the journal cuts a
+    // line in two when the other process writes between its parts.
+    let line = format!("<{}>{args}\n", level as u8);
+    eprint!("{line}");
 }
 
 macro_rules! error {
