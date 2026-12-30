@@ -15,12 +15,15 @@
         commands = [
           {
             name = "fixtures";
-            help = "rewrite tests/fixtures/config from the example hosts in nix/examples";
+            help = "rewrite the configs the module emits: tests/fixtures/config and tests/differential/fleet";
             command = ''
               set -eu
               cd "$PRJ_ROOT"
               for host in $(nix eval --raw ".#checks.${system}.module-eval.hosts" --apply 'hs: toString (builtins.attrNames hs)'); do
                 nix eval --json ".#checks.${system}.module-eval.hosts.$host" | jq --sort-keys . > "tests/fixtures/config/$host.json"
+              done
+              for host in edge apps desktop; do
+                nix eval --impure --json --expr "import ./tests/differential/fleet/emit.nix { host = \"$host\"; }" | jq --sort-keys . > "tests/differential/fleet/$host.json"
               done
             '';
           }
