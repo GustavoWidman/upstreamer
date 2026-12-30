@@ -1,8 +1,3 @@
-//! HTTPS requests to an ACME CA: one connection per request (`Connection: close`), the server
-//! certificate verified against the system trust store, bodies bounded in size and every
-//! request bounded in time. Issuance makes a handful of requests per certificate, so this
-//! favours being small over reusing connections.
-
 use crate::net::Socket;
 use crate::proxy::tls::ClientStream;
 use rustls::pki_types::ServerName;
@@ -11,21 +6,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-/// The largest response accepted. A certificate chain is a few KiB.
 const MAX_RESPONSE: usize = 1 << 20;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// An `https` URL. ACME servers serve every resource over HTTPS (RFC 8555 section 6.1), so
-/// nothing else parses.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Url {
-    /// As given; the `url` of a JWS names the resource exactly this way.
     pub text: Box<str>,
-    /// Without the brackets of an IPv6 literal.
     host: Box<str>,
     port: u16,
-    /// Path and query, starting with `/`.
     target: Box<str>,
 }
 
@@ -76,8 +65,6 @@ impl Url {
         })
     }
 
-    /// A short, file-name-safe name for the server: host, port when not 443, and path, with
-    /// every other byte replaced by `_` (`acme-v02.api.letsencrypt.org_directory`).
     pub fn file_name(&self) -> String {
         let mut name = self.host.to_string();
         if self.port != 443 {
@@ -112,7 +99,6 @@ impl fmt::Display for Url {
     }
 }
 
-/// What the ACME client reads from a response.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Response {
     pub status: u16,
@@ -127,11 +113,9 @@ pub(crate) struct Response {
 pub(crate) enum Method {
     Get,
     Head,
-    /// A JWS body (`application/jose+json`).
     Post,
 }
 
-/// Makes requests with one TLS client config, built once.
 pub(crate) struct Client {
     tls: Arc<rustls::ClientConfig>,
 }
@@ -219,9 +203,6 @@ fn request_head(method: Method, url: &Url, body_len: usize) -> String {
     )
 }
 
-/// Parses a whole response read to the end of the connection. The body must be complete per
-/// its framing: a short `Content-Length` body or a chunked body without its last chunk is a
-/// truncated response, not a smaller one.
 pub(crate) fn parse_response(bytes: &[u8], head_only: bool) -> Result<Response, String> {
     let mut fields = [httparse::EMPTY_HEADER; 64];
     let mut parsed = httparse::Response::new(&mut fields);
@@ -269,8 +250,6 @@ pub(crate) fn parse_response(bytes: &[u8], head_only: bool) -> Result<Response, 
     Ok(response)
 }
 
-/// A Retry-After value (RFC 9110 section 10.2.3) as the wait from now: a number of seconds, or
-/// the time until an HTTP-date, none for a date already past.
 fn retry_after(value: &str) -> Option<Duration> {
     if let Ok(secs) = value.parse() {
         return Some(Duration::from_secs(secs));
@@ -296,7 +275,6 @@ fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             return Ok(body);
         }
-        // The size is the server's: compared without adding to it, so no size overflows.
         if rest.len().saturating_sub(2) < size {
             return Err(truncated());
         }
@@ -305,9 +283,6 @@ fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Checks what [`Url::parse`] made of a URL a CA named: the text is kept, the target is a
-/// path without spaces or a fragment, the host is a lowercase name or address, the URL its
-/// parts make parses back to the same parts, and the file name holds only safe bytes.
 #[cfg(feature = "internals")]
 pub(super) fn check_url(url: &Url) {
     assert!(url.target.starts_with('/'), "{url:?}");

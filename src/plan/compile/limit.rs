@@ -1,36 +1,19 @@
-//! Lowering of a `limit` step.
-
 use super::{Compiler, Ctx, Where};
 use crate::config::{LimitSpec as Spec, Rate};
 use crate::plan::template::Scope;
 use crate::plan::{KeyPlan, LimitId, LimitPlan, LimitSpec, RouteSlot};
 
-/// The key of a limit that names none.
 const DEFAULT_KEY: &str = "{remote_net}";
 const DEFAULT_KEYS: u32 = 65536;
 const MAX_KEYS: u32 = 1 << 24;
 const MAX_RATE_PER_SECOND: u64 = 1_000_000;
-/// `burst x interval` longer than this is an error: a bucket that takes a month to refill is a
-/// block list, not a limit.
 const MAX_TOLERANCE_SECONDS: u128 = 30 * 24 * 3600;
-/// Slots of a table whose every request has the same key: one cache line.
 const LINE_SLOTS: u32 = 8;
 
-/// An interval of this many units or more keeps the rate within 2^-14 of what was asked.
 const PRECISE: u64 = 1 << 14;
-/// `limit::Table` calls a TAT live up to twice `tolerance + interval` ahead of now, and the
-/// word holds 40 bits of them, so `tolerance + interval` stays below 2^37 units.
 const REACH: u128 = 1 << 37;
 
 impl Compiler<'_> {
-    /// Rate, burst and key into the GCRA constants of a `LimitPlan`, and the
-    /// `plan::LimitSpec` that identifies its table across reloads (site name, the step's
-    /// diagnostic path, the key template's source text, slots, time unit).
-    ///
-    /// Errors: inside an error route; a rate of 0 or above 10^6/s; a burst of 0;
-    /// `burst x interval` above 30 days; `keys` of 0 or above 2^24; a key template reading
-    /// `{re.N}` or `{err.*}`. A constant key with no `when` on the step or around it is
-    /// recorded for the site's `metrics` steps, which warn about it.
     pub(super) fn limit(
         &mut self,
         spec: &Spec,
@@ -133,10 +116,6 @@ impl Compiler<'_> {
     }
 }
 
-/// The time unit of a table (`k` of 2^-k seconds) and the emission interval in it, for `count`
-/// requests every `period` seconds and a burst of `burst`: the finest unit that makes the
-/// interval [`PRECISE`] units, coarsened as far as `burst` needs to keep `tolerance + interval`
-/// within [`REACH`].
 fn unit(count: u128, period: u128, burst: u128) -> (u8, u64) {
     let interval = |k: u32| ((period << k) + count / 2) / count;
     let mut k = 0;
@@ -171,7 +150,6 @@ mod tests {
             .map_err(|diagnostics| diagnostics.iter().map(ToString::to_string).collect())
     }
 
-    /// The plan of a site that limits by `spec` and then answers, with its first limit.
     fn limited(spec: &str) -> Plan {
         compile(&format!(r#"[{{"limit":{spec}}},{{"respond":{{}}}}]"#)).unwrap()
     }

@@ -1,36 +1,3 @@
-//! Reverse proxy to HTTP/1.1 origins (cleartext or TLS). The request's own task owns the
-//! upstream connection for the duration of the exchange: checked out of the core-local pool,
-//! written and read inline, checked back in when the response body ends cleanly.
-//!
-//! A proxy step's target is one origin (`Target::Origin`: no balancing state, no health) or a
-//! pool (`Target::Pool`: an origin picked per attempt by `upstream::balance`).
-//!
-//! Retry: a pooled connection that fails before any byte of the response arrived (the origin
-//! closed it while idle) is retried once on a freshly dialled connection, when the method is
-//! idempotent, no body byte was consumed and no 103 went to the client. A pool target also
-//! moves a failed attempt of such a request to another origin, up to its `retries`. Never
-//! otherwise: bodies are not buffered to make them replayable, and hints the client holds are
-//! not followed by another origin's response.
-//!
-//! Early hints: a step with `earlyHints` passes each 103 the origin sends ahead of its final
-//! response on to an HTTP/2 or HTTP/3 client as it arrives, at most [`interim::MAX`] per
-//! request, each with a field section no larger than `limits.maxHeadBytes`. Others are dropped
-//! and counted on the origin. Every other 1xx is skipped.
-//!
-//! Errors map to statuses that go through the site's error routes: dial failure or reset
-//! before the head -> 502, dial or response-header timeout -> 504, a pool with no origin to
-//! pick -> 503.
-//!
-//! A request body over the `maxBody` limit in `ex.pending` is a 413 that says nothing about
-//! the origin: no health failure, no retry, no upstream error in the metrics. A declared
-//! length over it is refused before an origin is picked. A body of undeclared length is
-//! counted on its way ([`Allowance`]); the first byte past the limit closes the origin's
-//! connection, and an origin that had answered by then has its answer passed on.
-//!
-//! A client that goes away is noticed while its request body is being read, while a response
-//! body is being relayed, and once the origin has taken a second to start its answer. Each
-//! closes the origin's connection. A client that only closes its sending side counts as gone.
-
 pub(crate) mod conn;
 pub(crate) mod pool;
 pub(crate) mod relay;
@@ -66,36 +33,23 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 use timer::Deadline;
 
-/// The shortest chunk of an origin's body [`UpstreamBody::next_kept`] lends with its buffer
-/// rather than copies: a quarter of the buffer, so a lent buffer holds at most four times the
-/// bytes it carries for as long as the writer keeps them.
 const LEND: usize = SMALL;
 
-/// The most pieces [`UpstreamBody::next_kept`] lends a buffer's data in. Each piece is a
-/// write of its own, and on HTTP/3 a DATA frame of its own when the body's length is not
-/// known: a read of many small chunks is cheaper joined in a copy.
 const LEND_PIECES: usize = 4;
 
-/// Field slots of the head parser: a response may carry as many fields as it can take.
 const MAX_RESPONSE_FIELDS: u16 = 256;
 
-/// The response body still on the upstream connection.
 pub(crate) struct UpstreamBody {
     pub conn: Box<UpstreamConn>,
-    /// Follows the body through the connection's bytes, those in `conn.buf` included.
     pub track: Tracker,
-    /// The origin allows reuse (no `Connection: close`, HTTP/1.1, framing not EOF) and got
-    /// the whole request.
     pub reusable: bool,
 }
 
 impl UpstreamBody {
-    /// The body's length, when the origin declared one.
     pub fn len(&self) -> Option<u64> {
         self.track.remaining()
     }
 
-    /// Ends the body: back to the pool if fully read and reusable, else closed.
     pub fn finish(self, core: &Core) {
         let UpstreamBody {
             mut conn,
@@ -110,7 +64,6 @@ impl UpstreamBody {
         core.upstreams.checkin(conn);
     }
 
-    /// The next piece of body data, without chunk syntax; `None` at the end.
     pub async fn next_chunk(&mut self) -> io::Result<Option<Bytes>> {
         let UpstreamBody { conn, track, .. } = self;
         loop {
@@ -125,20 +78,6 @@ impl UpstreamBody {
         }
     }
 
-    /// [`UpstreamBody::next_chunk`] for a writer that keeps each chunk after the write, as
-    /// quinn keeps stream data until the client acknowledges it. A chunk must not be a slice
-    /// of a buffer that later reads go into: it would keep that buffer from the pool for as
-    /// long, and the next read would allocate another.
-    ///
-    /// The bytes that came with the head are copied out of the connection's buffer. Then a
-    /// body with more than a small buffer's worth left is read into buffers of its own
-    /// ([`Lender`]), and the connection's buffer goes back to the pool. Data of at least
-    /// [`LEND`] bytes in a read, in at most [`LEND_PIECES`] pieces (chunks of a chunked body),
-    /// is lent with the buffer it was read into, a piece per call, and the buffer comes back
-    /// to the pool once the writer drops them all; less is copied, and the buffer reads on.
-    /// `own` holds those buffers from one call to the next: the caller's, so that a body
-    /// forwarded any other way does not carry it. Bytes left in it at the end of the body make
-    /// the connection unfit for reuse, as bytes left in its own buffer do.
     pub async fn next_kept(
         &mut self,
         core: &Core,
@@ -190,7 +129,6 @@ impl UpstreamBody {
     }
 }
 
-/// An upgraded upstream connection (101) for the h1 driver to tunnel to.
 pub(crate) struct Upgrade {
     pub conn: Box<UpstreamConn>,
     pub idle: Option<Duration>,
@@ -202,15 +140,10 @@ pub(crate) enum ProxyError {
     DialTimeout,
     Tls(#[expect(dead_code, reason = "the debug log shows it")] io::Error),
     ResponseHeaderTimeout,
-    /// Reset or EOF before a complete response head.
     Upstream(#[expect(dead_code, reason = "the debug log shows it")] io::Error),
     BadResponse,
-    /// The client went away while the request body was being forwarded, or sent none of it
-    /// for the keep-alive timeout.
     ClientGone,
-    /// No member of the pool may be picked; `ex.refused` says when to retry.
     NoOrigin,
-    /// The request body is larger than its `maxBody` limit.
     BodyTooLarge,
 }
 
@@ -224,7 +157,6 @@ impl ProxyError {
         }
     }
 
-    /// The metrics cause of a failed last attempt; `None` when no origin failed.
     pub fn cause(&self) -> Option<crate::metrics::Cause> {
         use crate::metrics::Cause;
         Some(match self {
@@ -239,29 +171,6 @@ impl ProxyError {
     }
 }
 
-/// A body whose declared length is over its limit is refused before anything else.
-///
-/// Hot path:
-/// 1. add [`via`] to the request's fields, then serialise the upstream request head into
-///    `ex.out` (`client::write_request_head`, which applies the plan's header ops first);
-///    the same bytes go to any origin, since the client's Host passes through. Those edits
-///    are for this step's origin only and are rolled back once serialised, so an error route
-///    that proxies the request again forwards what the client sent, with one Via;
-/// 2. [`Attempts::next`] names the origin: the step's one origin, or the pool member
-///    `upstream::balance::pick` returns;
-/// 3. a pooled connection to it or [`dial`], then [`attempt`]: send head + body, read the
-///    response head. A pooled connection that failed before any response byte, for a request
-///    that can be replayed, is retried once on a fresh connection: the origin closed an idle
-///    connection, which is neither a further attempt nor a health failure;
-/// 4. [`Attempts::retry`] records a pool attempt's outcome; the result is returned from where
-///    it was produced, or (a pool's failed attempt that may move to another origin) the
-///    request goes back to 2.
-///
-/// One async function holds every step: each nested future would carry its own copies of the
-/// arguments, and the request path moves this future's state on every poll of the pipeline
-/// that contains it.
-///
-/// `ex.origin` names the origin of the last attempt (access log, metrics).
 pub(crate) async fn forward(
     core: &Core,
     snap: &CoreSnapshot,
@@ -288,8 +197,6 @@ pub(crate) async fn forward(
         ex.origin = Some(id);
         let mut pooled = core.upstreams.checkout(up.origin(id), id, up.epoch);
         let error = loop {
-            // A pool target's connection carries a busy guard, so the requests in flight to
-            // an origin are this core's checked-out connections to it.
             let busy = match attempts {
                 Attempts::Pool { .. } => core.upstreams.busy(id, up.epoch),
                 Attempts::Origin(_) => None,
@@ -337,21 +244,11 @@ pub(crate) async fn forward(
     }
 }
 
-/// The attempts of one proxied request. A single origin gets one. A pool gets up to
-/// 1 + `retries`, each on the origin `upstream::balance::pick` returns, each recorded by
-/// `upstream::health::observe`: a failed attempt (connect, TLS, reset before the head,
-/// response-header timeout, a bad head, or a status in `failStatuses`) moves to another origin
-/// when the request can be replayed, an idempotent method with no body byte consumed. When the
-/// last attempt got a `failStatuses` response, that response is passed on. With no member to
-/// pick: 503, and `ex.refused` says when to retry.
-///
-/// Lives across the attempts' awaits, so it keeps ids, not references into the snapshot.
 enum Attempts {
     Origin(OriginId),
     Pool {
         pool: PoolId,
         tried: Tried,
-        /// The error of the last failed attempt, returned when no member is left to pick.
         last: Option<ProxyError>,
     },
 }
@@ -368,7 +265,6 @@ impl Attempts {
         }
     }
 
-    /// The origin of the next attempt.
     #[inline]
     fn next(
         &mut self,
@@ -382,8 +278,6 @@ impl Attempts {
         }
     }
 
-    /// After an attempt on `id`: records its outcome for a pool, and says whether the request,
-    /// [`replayable`] or not, moves on to another origin.
     #[inline]
     fn retry(
         &mut self,
@@ -401,7 +295,6 @@ impl Attempts {
         }
     }
 
-    /// Keeps the error of a failed attempt, returned when no member is left to pick.
     fn keep(&mut self, error: ProxyError) {
         if let Attempts::Pool { last, .. } = self {
             *last = Some(error);
@@ -409,7 +302,6 @@ impl Attempts {
     }
 }
 
-/// The pool member for the next attempt, or the error to answer with when none is left.
 #[inline(never)]
 fn pick(
     core: &Core,
@@ -438,8 +330,6 @@ fn pick(
     })
 }
 
-/// Records the outcome of an attempt on pool member `id` (passive health) and decides a
-/// retry: a failed attempt moves on while retries are left and the request can be replayed.
 #[inline(never)]
 fn settle(
     core: &Core,
@@ -472,15 +362,10 @@ fn settle(
     again
 }
 
-/// Whether a request may be sent again after a failed attempt: an idempotent method, no body
-/// byte consumed, and no 103 passed on to the client, which holds its hints for the response
-/// of the origin that sent them.
 fn replayable(ex: &Exchange, body: &RequestBody<'_>, interim: &Interim<'_>) -> bool {
     ex.req.method.idempotent() && body.replayable() && interim.sent() == 0
 }
 
-/// Drops a response that will not be passed on: its head goes back to the exchange, its
-/// connection is closed with its buffer returned.
 fn discard(core: &Core, ex: &mut Exchange, resp: &mut Response) {
     ex.recycle(resp.take_head());
     if let Body::Upstream(body) = std::mem::replace(&mut resp.body, Body::Empty) {
@@ -488,9 +373,6 @@ fn discard(core: &Core, ex: &mut Exchange, resp: &mut Response) {
     }
 }
 
-/// The Via entry a gateway MUST add to each request it forwards (RFC 9110 §7.6.3): the
-/// protocol the client spoke, then this proxy's pseudonym. Added as its own field line, after
-/// any Via the client sent. Responses get none, as the RFC leaves it to a gateway.
 fn via(version: Version) -> &'static [u8] {
     match version {
         Version::Http10 => b"1.0 upstreamer",
@@ -500,9 +382,6 @@ fn via(version: Version) -> &'static [u8] {
     }
 }
 
-/// Max-Forwards of a TRACE or OPTIONS request, when it holds a number (RFC 9110 §7.6.2).
-/// Other methods may ignore the field, and do. A value too large for a `u128` reads as
-/// `u128::MAX`: past this gateway's maximum either way.
 pub(crate) fn max_forwards(ex: &Exchange) -> Option<u128> {
     if !matches!(ex.req.method, Method::Trace | Method::Options) {
         return None;
@@ -516,9 +395,6 @@ pub(crate) fn max_forwards(ex: &Exchange) -> Option<u128> {
     }))
 }
 
-/// What this gateway answers, as the final recipient, a TRACE or OPTIONS request whose
-/// Max-Forwards is 0, which goes no further (RFC 9110 §7.6.2): 200 with no content to OPTIONS,
-/// 501 to TRACE, since this gateway does not reflect requests back.
 pub(crate) fn final_recipient(ex: &Exchange) -> Option<Status> {
     (max_forwards(ex)? == 0).then_some(match ex.req.method {
         Method::Trace => Status::NOT_IMPLEMENTED,
@@ -526,8 +402,6 @@ pub(crate) fn final_recipient(ex: &Exchange) -> Option<Status> {
     })
 }
 
-/// One try on one connection, its response written into `resp`. The connection moves into
-/// the response body (or the upgrade) on success and is closed on failure.
 #[allow(clippy::too_many_arguments)]
 async fn attempt(
     core: &Core,
@@ -540,8 +414,6 @@ async fn attempt(
     interim: &mut Interim<'_>,
     resp: &mut Response,
 ) -> Result<(), Failed> {
-    // A request body that goes silent for the keep-alive timeout is a client gone: it would
-    // hold this connection to the origin, and the client's, as long as it liked.
     let idle = snap.plan.server.keep_alive;
     let mut allowance = Allowance::new(ex.pending.max_body, body);
     let sent = match &mut *body {
@@ -552,7 +424,6 @@ async fn attempt(
             relay::copy_request(core, &ex.out, body, &mut conn, idle, &mut allowance).await
         }
         RequestBody::Empty | RequestBody::H1(_) => {
-            // A failed write shows as a failed read of the response just below.
             let _ = conn
                 .io
                 .write_all_vectored(&mut [IoSlice::new(&ex.out)])
@@ -573,7 +444,6 @@ async fn attempt(
     let mut head = ex.response_head(Status::OK);
     let mut now = tokio::time::Instant::now();
     let deadline = match sent {
-        // Only an answer that is already here counts: the origin may wait for the rest.
         Sent::TooLarge => Some(now),
         _ => plan.response_header_timeout.map(|t| now + t),
     };
@@ -625,7 +495,6 @@ async fn attempt(
             ex.recycle(head);
             return Err(conn.fail(core, ProxyError::BadResponse));
         }
-        // The rest of the body would go through the tunnel, past its limit.
         if sent == Sent::TooLarge {
             ex.recycle(head);
             return Err(conn.fail(core, ProxyError::BodyTooLarge));
@@ -664,13 +533,8 @@ async fn attempt(
     Ok(())
 }
 
-/// How long the origin may take to start its answer before the client is watched: a wait
-/// this long is rare, and watching costs the reactor an entry per wait.
 pub(crate) const WATCH_CLIENT_AFTER: Duration = Duration::from_secs(1);
 
-/// Passes a 103 on to the client, unless the request passed on [`interim::MAX`] already or
-/// its field section is larger than `limits.maxHeadBytes`. One that does not go out is
-/// counted on the origin.
 async fn pass_on(
     snap: &CoreSnapshot,
     ex: &Exchange,
@@ -684,25 +548,14 @@ async fn pass_on(
     }
 }
 
-/// What the origin sent next, in the head [`read_head`] filled.
 enum Head {
-    /// 103 Early Hints, for a step that passes them on.
     EarlyHints,
-    /// The final response head.
     Final {
         framing: codec::Framing,
         keep_alive: bool,
     },
 }
 
-/// Reads the origin's next response head into `head`: the final one, skipping interim (1xx)
-/// responses, or with `hints` a 103 before it. The parsed head is cut off the connection's
-/// buffer; body bytes that came with it stay. Past `deadline`, the wait ends with
-/// [`ProxyError::ResponseHeaderTimeout`]. `now` is when the wait starts.
-///
-/// `client` is the h1 client's connection and read buffer. Once the origin has been silent
-/// for [`WATCH_CLIENT_AFTER`], a client that closes ends the wait, so a hung origin does not
-/// hold its connection for a client that left.
 #[allow(clippy::too_many_arguments)]
 async fn read_head(
     conn: &mut UpstreamConn,
@@ -789,16 +642,12 @@ async fn read_head(
     }
 }
 
-/// How a wait for the origin's response head ended.
 enum Wait {
     Read(io::Result<usize>),
     ClientGone,
     Expired,
 }
 
-/// A request body that arrives as data chunks (h2, h3), sent with a length when the client
-/// declared one and chunked otherwise. The error is the client's. `allowance` is shown every
-/// chunk before it is sent.
 async fn send_chunks(
     mut head: &[u8],
     body: &mut RequestBody<'_>,
@@ -827,14 +676,12 @@ async fn send_chunks(
     }
 }
 
-/// `replayable`: nothing of the response had arrived, so the request may be sent again.
 struct Failed {
     error: ProxyError,
     replayable: bool,
 }
 
 impl UpstreamConn {
-    /// Closes a connection whose exchange failed, giving its buffer back.
     fn fail(mut self, core: &Core, error: ProxyError) -> Failed {
         let replayable = self.buf.is_empty() && matches!(error, ProxyError::Upstream(_));
         core.bufs.put(std::mem::take(&mut self.buf));
@@ -856,7 +703,6 @@ fn wants_upgrade(ex: &Exchange) -> bool {
         && fields.has_token(Known::Connection, b"upgrade")
 }
 
-/// Whether an Upgrade field lists h2c, one of its drafts (`h2c-14`) or a version of it (`h2c/2`).
 fn names_h2c(upgrade: &[u8]) -> bool {
     upgrade
         .split(|&b| b == b',')
@@ -864,9 +710,6 @@ fn names_h2c(upgrade: &[u8]) -> bool {
         .any(|start| start.eq_ignore_ascii_case(b"h2c"))
 }
 
-/// Framing of the request body as sent upstream: an h1 body keeps the client's framing (a
-/// chunked body passes through with its chunk syntax), a body that arrives as data chunks is
-/// chunked here unless its length is known.
 fn up_framing(body: &RequestBody<'_>) -> OutFraming {
     match body {
         RequestBody::Empty => OutFraming::None,
@@ -879,12 +722,6 @@ fn up_framing(body: &RequestBody<'_>) -> OutFraming {
     }
 }
 
-/// Dials origin `id` of `upstreams` within `timeout`: resolve (core cache, `getaddrinfo` on
-/// the blocking pool on a miss), TCP connect with TCP_NODELAY, TLS handshake when the origin
-/// has TLS (sessions resume through the client config's cache). When the process is out of file
-/// descriptors, this core's idle connections give theirs up and the dial starts over. Takes the
-/// table rather than the origin and its epoch: the dial future is part of every proxied
-/// request's future, and one reference is smaller than three arguments.
 pub(crate) async fn dial(
     core: &Core,
     upstreams: &Upstreams,
@@ -896,8 +733,6 @@ pub(crate) async fn dial(
         .map_err(|_| ProxyError::DialTimeout)?
 }
 
-/// A connection to origin `id` within `timeout`, when none is idle: a dialled one, or, with
-/// every local port to the origin taken, one that another request returns.
 async fn connection(
     core: &Core,
     upstreams: &Upstreams,
@@ -906,7 +741,6 @@ async fn connection(
 ) -> Result<Box<UpstreamConn>, ProxyError> {
     let connected = async {
         loop {
-            // Boxed: few requests ever wait, and every one's future would hold the room.
             if core.upstreams.out_of_ports(id, upstreams.epoch)
                 && let Some(conn) = Box::pin(core.upstreams.returned(id, upstreams.epoch)).await
             {
@@ -974,8 +808,6 @@ async fn connect(
     Ok(UpstreamIo::Tls(Box::new(stream)))
 }
 
-/// Connects to the first address of the origin's name that takes the connection, and keeps
-/// that address first for the next dial.
 async fn connect_named(
     core: &Core,
     upstreams: &Upstreams,
@@ -1137,7 +969,6 @@ mod tests {
         assert_eq!(after - before, 0, "allocations on the core thread");
     }
 
-    /// An origin that answers each request with an empty 204 and hands over its head.
     fn recording_origin() -> (SocketAddr, std::sync::mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();

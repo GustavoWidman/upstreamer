@@ -1,6 +1,3 @@
-//! `basicAuth`: whether the name and the password in a request's `Authorization` field are those of
-//! a user of the step (RFC 7617).
-
 use super::logins::{Asked, Login, logins};
 use super::{Refusal, remove};
 use crate::body::RequestBody;
@@ -12,8 +9,6 @@ use crate::runtime::Core;
 use base64ct::{Base64, Encoding};
 use zeroize::Zeroizing;
 
-/// Checks the login in the request. `Ok`: it may go on, with the field that names the user and
-/// without the password, as the step says.
 pub(super) async fn check(
     core: &Core,
     step: &BasicPlan,
@@ -28,7 +23,6 @@ pub(super) async fn check(
     }
     let (name, password) = credentials.parts();
     let logins = logins();
-    // Who stands in for an unknown name is picked for a known one too, so both cost the same.
     let stand_in = logins.stand_in(name, step.users.len());
     let found = step
         .users
@@ -86,7 +80,6 @@ pub(super) async fn check(
     Ok(())
 }
 
-/// 401, and what the client is to send instead.
 fn refuse(step: &BasicPlan, ex: &mut Exchange) -> Refusal {
     if let Some(auth) = &mut ex.auth {
         auth.challenges.push(ex.arena.push(&step.challenge));
@@ -94,16 +87,12 @@ fn refuse(step: &BasicPlan, ex: &mut Exchange) -> Refusal {
     Refusal::Denied(Status::UNAUTHORIZED)
 }
 
-/// What a client sent for `name:password`.
 struct Credentials {
     text: Zeroizing<Vec<u8>>,
-    /// Where the `:` is. A name has none, and a password may.
     colon: usize,
 }
 
 impl Credentials {
-    /// `None` for a request without exactly one `Authorization` field with the `Basic` scheme and
-    /// the canonical base64 of a name, a `:` and a password, without control characters.
     fn of(fields: &Fields) -> Option<Credentials> {
         let mut values = fields.values_known(Known::Authorization);
         let (Some(value), None) = (values.next(), values.next()) else {
@@ -169,11 +158,11 @@ mod tests {
             "",
             "Basic",
             "Basic ",
-            "Basic Og",    // Without its padding.
-            "Basic YTpi=", // With padding too many.
+            "Basic Og",
+            "Basic YTpi=",
             "Basic YTo=\tYTo=",
             "Basic YTo=, Basic YTo=",
-            "Basic YTp=", // Bits after the last byte.
+            "Basic YTp=",
             "Basic a:b",
             "Basic -_8=",
             "BasicYTpi",

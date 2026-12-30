@@ -1,42 +1,3 @@
-//! Static files. Synchronous: everything it needs comes from the per-core [`Catalog`], which
-//! for immutable roots (under /nix/store) holds metadata, ETags, sidecar variants, open file
-//! descriptors and the bytes of small files, so a warm request does no file syscall at all
-//! except sendfile/pread for large bodies.
-//!
-//! Behaviour:
-//! - path = root + clean path; a directory serves its first `index` file; no directory
-//!   listings, no canonical-URI redirects.
-//! - The file server never serves its own sidecars (`<f>.br`, `.zst`, `.gz` for the listed
-//!   encodings, `<f><etagSidecar>`, whenever `<f>` is a file): they 404 when requested
-//!   directly. A `.gz` with no file beside it is an ordinary file.
-//! - Only GET and HEAD: 405 for any other method it knows, 501 for one it does not (RFC 9110
-//!   §9.1). HEAD gets the GET response's head and body; the driver sends the head only, with
-//!   the body's length as Content-Length.
-//! - Encoding: the client's Accept-Encoding (q-values honoured) intersected with
-//!   `precompressed` in config order, if the sidecar exists. Otherwise the identity body,
-//!   which the pipeline may compress dynamically for an `encode` set.
-//!   `vary_accept_encoding` whenever a sidecar exists, so caches key on the header.
-//! - Bodies: files up to 64 KiB come from memory as `Body::Bytes`, larger ones as
-//!   `Body::File` on a descriptor the catalog keeps open.
-//! - ETag: one per representation, as Caddy gives: the trimmed content of the ETag sidecar
-//!   beside the file sent (`index.html.etag` for the identity bytes, `index.html.br.etag` for
-//!   the brotli ones) when `etagSidecar` is set and it holds one valid entity-tag, else for
-//!   /nix/store files a hash of the store path and size (store mtimes are all 1), else
-//!   mtime+size. Conditionals compare against the tag of the representation the request gets.
-//! - No Last-Modified for files whose mtime is <= 1 (every store path). A file whose mtime
-//!   is ahead of the core's clock is dated by that clock instead (RFC 9110 §8.8.2.1), for
-//!   Last-Modified and for the conditionals alike.
-//! - Preconditions in the order of RFC 9110 §13.2.2, against the validators of the
-//!   representation the request gets: If-Match (strong comparison), else
-//!   If-Unmodified-Since, -> 412 through the error routes; then If-None-Match (weak
-//!   comparison), else If-Modified-Since, -> 304. Dates only count for a file with a
-//!   Last-Modified.
-//! - Range: one `bytes=` range -> 206 on the identity representation (a ranged request never
-//!   gets a compressed variant), If-Range honoured; multi-range -> 200 full. Every 200 and 206,
-//!   precompressed ones included, says `Accept-Ranges: bytes`.
-//! - In an error route: served with the error's status, conditionals and ranges ignored, and
-//!   without validators (an error page's ETag would let a cache revalidate the error).
-
 pub(crate) mod catalog;
 pub(crate) mod negotiate;
 
@@ -55,18 +16,13 @@ use std::ops::Range;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::rc::Rc;
 
-/// A file body to send: an open descriptor and the byte range.
 pub(crate) struct FileBody {
     pub source: Source,
     pub range: Range<u64>,
 }
 
-/// Who has the file open.
 pub(crate) enum Source {
-    /// The catalog. Files small enough to be cached in memory are answered as `Body::Bytes`
-    /// instead.
     File(Rc<File>),
-    /// The response cache, for a stored body.
     Stored(Reading),
 }
 
@@ -78,8 +34,6 @@ impl FileBody {
         }
     }
 
-    /// Reads at the start of the range, which moves past what was read. An error at the end of
-    /// the file: the range is longer than it.
     pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let read = read_at(self.fd(), buf, self.range.start);
         let read = read.inspect_err(|e| self.failed(e))?;
@@ -87,8 +41,6 @@ impl FileBody {
         Ok(read)
     }
 
-    /// Finds out whether it was the file that ended a transfer which got as far as `at`, and not
-    /// the client. Tells the cache then, which serves nothing from that file again.
     pub fn blame(&self, at: u64) {
         if let Source::Stored(_) = self.source
             && at < self.range.end
@@ -134,16 +86,12 @@ fn read_at(file: BorrowedFd<'_>, buf: &mut [u8], at: u64) -> io::Result<usize> {
     }
 }
 
-/// The settings of one `files` action, apart from its root.
 struct Options<'a> {
     precompressed: &'a [Encoding],
     etag_sidecar: Option<&'a [u8]>,
     index: &'a [Box<[u8]>],
 }
 
-/// Answers from the file system. `Err(404)` (or 405, 412) goes through the error routes.
-/// `root` is the expanded root template, in the exchange's arena; `now` is the unix time the
-/// response's Date gives.
 pub(crate) fn serve(
     plan: &FilesPlan,
     root: ASpan,
@@ -277,9 +225,6 @@ fn serve_with(
     Ok(local(head, body(content, 0..content.len)))
 }
 
-/// The file for a request path: the path itself, or a directory's first index file. A path
-/// naming one of this server's own sidecars is missing, and so is one that names a file and
-/// ends in a slash: steps that guard the file by its name do not match it.
 fn find(
     options: &Options<'_>,
     root: &[u8],
@@ -334,7 +279,6 @@ fn local(head: crate::msg::ResponseHead, body: Body) -> Response {
     }
 }
 
-/// Formats into a stack buffer (header values built without allocating).
 fn fmt<'b>(buf: &'b mut [u8], args: std::fmt::Arguments<'_>) -> &'b [u8] {
     let mut cursor = &mut buf[..];
     cursor
@@ -345,7 +289,6 @@ fn fmt<'b>(buf: &'b mut [u8], args: std::fmt::Arguments<'_>) -> &'b [u8] {
     &buf[..written]
 }
 
-/// Fuzz entry points; not part of the API.
 #[cfg(feature = "internals")]
 pub mod harness {
     use super::*;
@@ -356,12 +299,8 @@ pub mod harness {
     use std::path::PathBuf;
     use std::sync::LazyLock;
 
-    /// A served tree and its neighbours: `<base>/site` is the root, `<base>/secret` and
-    /// `<base>/site-evil/x` lie outside it. Every file has a length of its own, so a body
-    /// says which file it came from.
     struct Tree {
         root: Vec<u8>,
-        /// By length: the bytes of each file under the root, sidecars included.
         inside: HashMap<u64, Vec<u8>>,
     }
 
@@ -408,7 +347,6 @@ pub mod harness {
         {
             write(rel, 100 + 37 * i, true);
         }
-        // Larger than a file kept in memory: answered from its descriptor.
         write("site/big.bin", SMALL + 5, true);
         std::fs::write(base.join("site/a.txt.etag"), "\"tag-a\"").unwrap();
         Tree {
@@ -418,7 +356,6 @@ pub mod harness {
     });
 
     const SMALL: usize = catalog::SMALL_FILE as usize;
-    /// The fuzzed responses' clock, after every file of the tree was written.
     const NOW: i64 = i64::MAX;
     static INDEX: LazyLock<Vec<Box<[u8]>>> = LazyLock::new(|| vec![Box::from(&b"index.html"[..])]);
 
@@ -426,7 +363,6 @@ pub mod harness {
         static CATALOG: std::cell::RefCell<Catalog> = std::cell::RefCell::default();
     }
 
-    /// A clean path: starts with `/`, no empty, `.` or `..` segment but a trailing `/`.
     pub(crate) fn assert_clean(path: &[u8]) {
         assert_eq!(path.first(), Some(&b'/'), "{path:?}");
         let segments: Vec<&[u8]> = path[1..].split(|&b| b == b'/').collect();
@@ -440,14 +376,6 @@ pub mod harness {
         }
     }
 
-    /// A request for the file server, with header fields a client controls. The first byte
-    /// picks the method (low two bits), an error route (bit 2) and a `stripPrefix /dir`
-    /// before serving (bit 3); then the request-target, then `name: value` lines.
-    ///
-    /// The path the target cleans to is clean, cleans again to itself, and once joined to
-    /// the root names nothing outside it. A stripped prefix leaves a target whose bytes clean
-    /// to the path the routes saw. A response's body is bytes of a file under the root,
-    /// ranges and validators included, and a range lies within its file.
     pub fn input(data: &[u8]) {
         let Some((&options, rest)) = data.split_first() else {
             return;
@@ -558,7 +486,6 @@ pub mod harness {
     fn check_path(req: &RequestHead) {
         let path = req.path().as_bytes();
         assert_clean(path);
-        // Cleaning is idempotent, from the wire (encoded) and from a rewrite (decoded).
         let mut encoded = Vec::new();
         for &b in path {
             if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
@@ -601,8 +528,6 @@ mod tests {
         }
     }
 
-    /// A copy of a fixture tree whose files all have mtime 1, laid out like a store path:
-    /// the tree is `<prefix>/site`, and a store catalog treats `<prefix>/` as the store.
     struct Tree {
         dir: tempfile::TempDir,
     }
@@ -631,7 +556,6 @@ mod tests {
         fn read(&self, rel: &str) -> Vec<u8> {
             std::fs::read(self.path(rel)).unwrap()
         }
-        /// A catalog that treats this tree as a store path.
         fn store_catalog(&self) -> Catalog {
             Catalog::with_limits(Limits {
                 store: self.store_prefix(),
@@ -692,7 +616,6 @@ mod tests {
         headers: Vec<(String, String)>,
         vary_accept_encoding: bool,
         body: Vec<u8>,
-        /// Whether the body is sent from an open descriptor rather than memory.
         from_fd: bool,
     }
 
@@ -1472,8 +1395,6 @@ mod tests {
         assert!(!catalog.probe(&root, b"/blog/../index.html"));
     }
 
-    /// Run the test binary under `strace -f -e trace=%file,%desc` with `--ignored --exact` and
-    /// `--nocapture`: no file syscall may appear between the two marker writes.
     #[test]
     #[ignore = "a probe for strace"]
     fn strace_warm_store_requests() {

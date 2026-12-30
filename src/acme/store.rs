@@ -1,14 +1,8 @@
-//! The state directory's files: account keys and issued pairs. Every file is written whole,
-//! readable by the owner only, under a directory readable by the owner only, and replaced
-//! with a rename, so a reader (a reload, a restart) sees the old file or the new one, never a
-//! part of either.
-
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 
-/// The file's contents; `None` when it does not exist.
 pub(super) fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
@@ -17,14 +11,10 @@ pub(super) fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-/// Replaces `path` with `bytes`, mode 0600, creating missing directories with mode 0700.
 pub(super) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_private_all(&[(path, bytes)])
 }
 
-/// Replaces each file with its bytes as [`write_private`] does one. Every file is written whole
-/// under a temporary name before the first is renamed into place, so a failure to write any
-/// leaves them all as they were: a key and its chain change together or not at all.
 pub(super) fn write_private_all(files: &[(&Path, &[u8])]) -> io::Result<()> {
     let mut staged = Vec::with_capacity(files.len());
     for &(path, bytes) in files {
@@ -47,8 +37,6 @@ pub(super) fn write_private_all(files: &[(&Path, &[u8])]) -> io::Result<()> {
     Ok(())
 }
 
-/// Writes `bytes` to `.<name>.new` beside `path` and syncs it. A temporary file a crash left
-/// behind is removed first, so the file is always created anew with mode 0600.
 fn stage(path: &Path, bytes: &[u8]) -> io::Result<std::path::PathBuf> {
     let dir = path
         .parent()
@@ -72,7 +60,6 @@ fn stage(path: &Path, bytes: &[u8]) -> io::Result<std::path::PathBuf> {
     Ok(temp)
 }
 
-/// A PEM block (RFC 7468) of `der`, with 64-column lines.
 pub(super) fn pem(label: &str, der: &[u8]) -> String {
     let body = super::jws::base64_padded(der);
     let mut out = format!("-----BEGIN {label}-----\n");

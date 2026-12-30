@@ -1,7 +1,3 @@
-//! The one request handler every downstream driver calls (h1 per request, h2/h3 per stream).
-//! It owns three decisions nothing else makes: which site, how an error becomes a response
-//! (error routes), and the final header edit order ([`finalize`]).
-
 use crate::auth;
 use crate::body::{Body, RequestBody};
 use crate::cache;
@@ -24,21 +20,12 @@ use std::cell::RefCell;
 pub(crate) struct Response {
     pub head: ResponseHead,
     pub body: Body,
-    /// Set only on a 101 from the upstream of an h1 request: after writing the head, the h1
-    /// driver relays bytes both ways between the client and this connection.
     pub upgrade: Option<Upgrade>,
-    /// Produced here (files, respond, redirect, error) rather than by an upstream: the driver
-    /// adds `Date` (from the core's cached clock) only to these.
     pub local: bool,
-    /// Where the body is all of a stored response, that response, for a request with an `encode`
-    /// step.
     pub original: Option<cache::Original>,
 }
 
 impl Response {
-    /// The slot a driver hands [`handle`]: the handler writes the response into it rather
-    /// than returning it, so it is not copied on its way up through every await. Holds no
-    /// allocation until the response replaces it.
     pub fn slot() -> Response {
         Response {
             head: ResponseHead::new(Status::OK),
@@ -49,34 +36,11 @@ impl Response {
         }
     }
 
-    /// Takes the head out, for the exchange to reuse its buffer.
     pub fn take_head(&mut self) -> ResponseHead {
         std::mem::replace(&mut self.head, ResponseHead::new(Status::OK))
     }
 }
 
-/// Hot path, in order:
-/// 1. host -> site (421 on TLS, 404 on cleartext when none).
-/// 2. In a config with auth steps, [`auth::prepare`]; a path it refuses is answered 400 bare.
-///    `route::run` with the core's regex caches and catalog borrowed (sync; the borrows end
-///    before the first await).
-///    At an auth step, `auth::run` asks its server and goes on with the route.
-/// 3. `answer`: proxy (await), files (sync, from the catalog), respond, redirect.
-/// 4. An error status (from the outcome or the handler: 404 file, 413/502/504 proxy) goes
-///    through `route::run_error` and `answer` once more; an error there answers bare.
-/// 5. [`finalize`].
-///
-/// A response for a request that matched no site leaves `ex.site` unset. For a site that logs
-/// or a plan that collects metrics, the request's record comes back with the response; the
-/// driver completes it with [`observe::finish`] once the response is sent.
-///
-/// A plan with `trustedProxies` resolves the client address first, so the record, the
-/// routes and every key see it.
-///
-/// `interim` is where a proxy step with `earlyHints` sends the origin's 103s ahead of the
-/// response: the stream of an HTTP/2 or HTTP/3 client, nowhere for HTTP/1.1.
-///
-/// The response is written into `resp`, a [`Response::slot`].
 pub(crate) async fn handle(
     core: &Core,
     snap: &CoreSnapshot,
@@ -108,8 +72,6 @@ pub(crate) async fn handle(
         }
         _ => routed(core, snap, |fx| route::run(plan, site, ex, fx)),
     };
-    // The body goes into the box and comes back: kept here during the wait, it would have a
-    // place in the future of every request.
     let (outcome, body) = match outcome {
         Outcome::Auth(step) => {
             let checked = Box::pin(auth::run(core, snap, site, step, ex, body, resp)).await;
@@ -135,7 +97,6 @@ pub(crate) async fn handle(
     log
 }
 
-/// Runs `route` with the core's regex caches and file catalog, borrowed until it returns.
 pub(crate) fn routed<R>(
     core: &Core,
     snap: &CoreSnapshot,
@@ -151,8 +112,6 @@ pub(crate) fn routed<R>(
     })
 }
 
-/// Executes an outcome into `resp`. Error statuses come back as `Err` so `handle` routes
-/// them, with `resp` left as it was.
 #[allow(clippy::too_many_arguments)]
 async fn answer(
     core: &Core,
@@ -184,8 +143,6 @@ async fn answer(
                 return Ok(());
             };
             let fetched = cache::fetch(core, snap, plan, ex, body, interim, *log, resp, missed);
-            // Boxed: what a cache does about a miss stays out of the future every request
-            // runs in.
             return Box::pin(fetched).await.map_err(|e| failure(core, ex, e));
         }
         Outcome::Files { plan, root } => {
@@ -208,9 +165,6 @@ fn failure(core: &Core, ex: &Exchange, e: proxy::ProxyError) -> Status {
     e.status()
 }
 
-/// Error handling: the site's first error route for `status`, else a bare response, into
-/// `resp`. A password for this site is gone before the route runs, whatever failed. An `error` step in the route answers its own status bare; a handler that fails
-/// there leaves `status`.
 async fn answer_error(
     core: &Core,
     snap: &CoreSnapshot,
@@ -226,10 +180,7 @@ async fn answer_error(
     }
     let outcome = routed(core, snap, |fx| route::run_error(&snap.plan, site, ex, fx));
     match outcome {
-        // Error routes do not run twice: an `error` step there answers its status bare.
         Some(Outcome::Error(named)) => *resp = bare(ex, named),
-        // An error route answers with a final response only: hints the failed step passed on
-        // stay with the client, and its own origin's go no further.
         Some(outcome) => {
             let mut interim = Interim::none();
             let answered = answer(
@@ -252,12 +203,9 @@ async fn answer_error(
 }
 
 thread_local! {
-    /// Where `respond` bodies are copied out of the exchange. Each body is split off as its
-    /// own `Bytes`, and the buffer reuses its allocation once that response was written.
     static RESPOND: RefCell<BytesMut> = RefCell::new(BytesMut::new());
 }
 
-/// A response from the config: `text/plain; charset=utf-8` when the body is not empty.
 fn respond(ex: &mut Exchange, status: Status, body: ASpan) -> Response {
     let mut head = ex.response_head(status);
     let text = ex.arena.get(body);
@@ -298,23 +246,6 @@ fn redirect(ex: &mut Exchange, status: Status, location: ASpan) -> Result<Respon
     })
 }
 
-/// Final header edits, one fixed order for every response of a site:
-/// 0. `Alt-Svc` advertising HTTP/3 on the connection's port, on h1 and h2 responses of a site
-///    that serves it, and the site's `Strict-Transport-Security` on a response over TLS that
-///    has none from its origin (RFC 6797 §7.2: never over plain HTTP), so a site header or step
-///    op can still change or remove either,
-/// 1. site headers,
-/// 2. pending step ops in step order (the error route's alone when one answered),
-/// 3. `Retry-After` on a 429 or 503 this proxy refused itself (a `limit` step, a pool with no
-///    origin to pick), unless an op set one, and what auth servers told the client,
-/// 4. a 304 loses Content-Type (RFC 9110 §15.4.5), whoever set it, and names the compressed
-///    representation the client revalidated, when its If-None-Match had a coding's suffix,
-/// 5. dynamic compression, decided from the head as the ops left it and the representation's
-///    length, which an origin's answer to a HEAD declares,
-/// 6. `Vary: Accept-Encoding` if another Accept-Encoding could have changed the answer (a
-///    sidecar, or dynamic compression), merged into the Vary the ops set.
-///
-/// Framing headers are never touched here; the driver writes them.
 pub(crate) fn finalize(site: &SitePlan, ex: &mut Exchange, resp: &mut Response) {
     let fields = &mut resp.head.fields;
     if ex.conn.proto != Proto::H3
@@ -367,7 +298,6 @@ pub(crate) fn finalize(site: &SitePlan, ex: &mut Exchange, resp: &mut Response) 
     }
 
     let len = representation_length(ex.req.method, resp);
-    // Gone before the body is sent: it keeps the stored head in memory, and a client may take long.
     let original = resp.original.take();
     match encode::decide(ex.pending.encode, &ex.req, &resp.head, len) {
         Decision::Unchanged => {}
@@ -383,7 +313,6 @@ pub(crate) fn finalize(site: &SitePlan, ex: &mut Exchange, resp: &mut Response) 
                 }
                 None => encode::wrap(encoding, body, &mut resp.head, head_only),
             };
-            // Also without a compressor for it.
             resp.head.vary_accept_encoding = true;
         }
     }
@@ -392,8 +321,6 @@ pub(crate) fn finalize(site: &SitePlan, ex: &mut Exchange, resp: &mut Response) 
     }
 }
 
-/// The length of the representation a response is about. An origin answers a HEAD without
-/// the body, so there the length is the one it declared, which the GET's body would have had.
 fn representation_length(method: Method, resp: &Response) -> Option<u64> {
     if method != Method::Head || resp.local {
         return resp.body.len();
@@ -421,7 +348,6 @@ fn retry_after(fields: &mut Fields, status: Status, seconds: u32) {
     fields.push(b"retry-after", &digits[at..]);
 }
 
-/// Removes every field of a name the router resolved (lowercase, with its tag).
 fn remove(fields: &mut Fields, name: &[u8], tag: Known) {
     if tag != Known::Other {
         return fields.remove_known(tag);
@@ -434,7 +360,6 @@ fn remove(fields: &mut Fields, name: &[u8], tag: Known) {
     }
 }
 
-/// Adds `Accept-Encoding` to the response's Vary, as one field with what is already there.
 fn vary_accept_encoding(fields: &mut Fields) {
     const TOKEN: &[u8] = b"Accept-Encoding";
     if fields.has_token(Known::Vary, TOKEN) || fields.has_token(Known::Vary, b"*") {
@@ -449,8 +374,6 @@ fn vary_accept_encoding(fields: &mut Fields) {
     fields.set_known(Known::Vary, &vary);
 }
 
-/// A bare response for statuses no error route handled: empty body, site headers still
-/// applied by `finalize`.
 pub(crate) fn bare(ex: &mut Exchange, status: Status) -> Response {
     Response {
         head: ex.response_head(status),
@@ -535,9 +458,6 @@ mod tests {
             .map(|(_, v, _)| std::str::from_utf8(v).unwrap())
     }
 
-    /// The Strict-Transport-Security fields of a response finalized for a site that sends
-    /// `max-age=600`, over `scheme`, with `origin` from the handler and `op` from a step
-    /// (`Some(None)` removes the field).
     fn hsts(scheme: Scheme, origin: Option<&str>, op: Option<Option<&str>>) -> Vec<String> {
         let mut ex = exchange("GET", &[]);
         ex.conn.scheme = scheme;
@@ -628,7 +548,6 @@ mod tests {
         assert_eq!(shown.body.len(), None, "no identity Content-Length");
     }
 
-    /// A body that streams goes out as it is once clients hold every compressor of the core.
     #[test]
     fn an_answer_that_no_compressor_was_left_for_varies_on_accept_encoding() {
         let long = || Body::Cached(Bytes::from(vec![b'a'; 100_000]));

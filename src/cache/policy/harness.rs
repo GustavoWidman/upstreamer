@@ -1,11 +1,7 @@
-//! The properties that hold for every request, response, 304 and clock, for the fuzz target
-//! and the property tests.
-
 use super::*;
 use crate::files::negotiate::pick_encoding;
 use crate::msg::{Version, is_tchar};
 
-/// The statuses an input picks from: the stored ones, and some of each kind that is not.
 const STATUSES: [u16; 24] = [
     200, 200, 200, 200, 203, 204, 206, 300, 301, 302, 303, 304, 307, 308, 401, 404, 405, 410, 412,
     414, 416, 500, 501, 503,
@@ -13,18 +9,8 @@ const STATUSES: [u16; 24] = [
 
 const METHODS: [&[u8]; 4] = [b"GET", b"GET", b"HEAD", b"POST"];
 
-/// Bytes before the text of an input: the options, the status, the method, the config's three
-/// times, and the clocks.
 pub const PREFIX: usize = 18;
 
-/// One response to one request, a second request, and a 304, at some time.
-///
-/// Byte 0 holds options, byte 1 the status, byte 2 the method; bytes 3 to 5 are the config's
-/// lifetime, `staleWhileRevalidate` and `staleIfError` in units of 20 s; then little-endian,
-/// an `i32` of seconds from 2024 to the receipt of the response, a `u16` from the request to
-/// it, and an `i32` and a `u16` from it to two later looks at the clock. The rest is field
-/// lines in four blocks with a line `--` between them: the response's, the request's, the
-/// second request's and the 304's.
 pub fn input(data: &[u8]) {
     let Some((prefix, text)) = data.split_first_chunk::<PREFIX>() else {
         return;
@@ -34,14 +20,12 @@ pub fn input(data: &[u8]) {
     let short = |at: usize| i64::from(u16::from_le_bytes([prefix[at], prefix[at + 1]]));
     let received = match options & 0x80 {
         0 => 1_704_067_200 + time(6),
-        // The ends of the range, which no arithmetic may leave.
         _ => i64::MAX.wrapping_add(time(6)),
     };
     let delay = short(10);
     let arrival = Arrival {
         requested: received.saturating_sub(delay),
         received,
-        // The clock's second changes as often as a second passes, or once more.
         delay: (delay - i64::from(options >> 6 & 1)).max(0) as u32,
         until_close: options & 1 != 0,
     };
@@ -89,7 +73,6 @@ pub fn input(data: &[u8]) {
     }
 }
 
-/// Adds a field line that a parser of messages would accept.
 fn push_line(fields: &mut Fields, line: &[u8]) {
     let Some(colon) = line.iter().position(|&b| b == b':') else {
         return;
@@ -121,7 +104,6 @@ fn check_class(request: &RequestHead, has_body: bool) -> Asked {
     asked
 }
 
-/// Whether Cache-Control plainly lists `directive`: no quote is there to hide it.
 fn lists(fields: &Fields, directive: &[u8]) -> bool {
     let mut lines = fields.values_known(Known::CacheControl);
     let plain = !lines.any(|line| line.contains(&b'"'));
@@ -155,7 +137,6 @@ fn check_storable(
     };
     assert!(asked.store && (fresh.authorized || !asked.authorization));
     if asked.cookie {
-        // The origin gave it a time, or a tag to ask about.
         let timed = fresh.lifetime > 0 && !fresh.validate;
         assert!(timed || head.fields.get(Known::ETag).is_some());
     }
@@ -164,7 +145,6 @@ fn check_storable(
         ..*defaults
     };
     if let Storable::No { .. } = storable(asked, head, &none, arrival) {
-        // Stored by the config's lifetime alone.
         assert!(!asked.cookie, "stored for a request with a cookie");
         let cookie = Asked {
             cookie: true,
@@ -195,10 +175,6 @@ fn check_storable(
     }
 }
 
-/// `head` with its names in the opposite order, and in the other case as the values that are
-/// case-insensitive are. Each letter changes its case, so that values that differ still do: a
-/// field that is no list counts only when its lines are the same. Lines of one name keep their
-/// order, which has a meaning (RFC 9110 §5.3).
 fn turned(head: &ResponseHead) -> ResponseHead {
     let other_case = |b: &u8| match b.is_ascii_lowercase() {
         true => b.to_ascii_uppercase(),
@@ -304,7 +280,6 @@ fn check_vary(response: &Fields, requests: &[RequestHead; 2]) {
             .map(|request| AcceptEncoding::of(&request.fields));
         assert_eq!(codings[0], codings[1], "encoded for one of them only");
     }
-    // Bytes that were not written as values match or do not, without a panic.
     if let Some(cut) = values[0].len().checked_sub(1) {
         assert!(!Vary::matches(&values[0][..cut], &requests[0].fields));
     }
@@ -318,7 +293,6 @@ fn check_accept_encoding(request: &Fields) {
     let mut again = Fields::default();
     again.push(b"accept-encoding", reduced.value());
     assert_eq!(AcceptEncoding::of(&again), Some(reduced), "reduced twice");
-    // The proxy's own choice among its codings is possible with both or neither.
     let list = request
         .values_known(Known::AcceptEncoding)
         .collect::<Vec<_>>()

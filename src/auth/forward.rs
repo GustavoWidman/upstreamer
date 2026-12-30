@@ -1,11 +1,3 @@
-//! `forwardAuth`: whether a request may go on is what an auth server says about it. Only an answer
-//! with a 2xx status is a pass; another one, none or half of one is a refusal.
-//!
-//! The auth request is a proxied one, sent by `proxy::forward` on a copy of the exchange: a
-//! `GET` with the client's fields, but for those about its body, those that ask for less than a
-//! whole answer, and every one that says what the original request was, which are the proxy's to
-//! say ([`goes`]).
-
 use super::{Refusal, remove, spells};
 use crate::body::{Body, RequestBody};
 use crate::exchange::{ASpan, Auth, Exchange};
@@ -19,12 +11,8 @@ use crate::runtime::{Core, CoreSnapshot};
 use smallvec::SmallVec;
 use std::time::Duration;
 
-/// How much of an answer's body is read and dropped, so that its connection can carry the next
-/// check.
 const MAX_DRAIN: usize = 64 * 1024;
 
-/// Asks the auth server of `step` about the request. `Ok`: it may go on, and has the fields of
-/// the answer that the step copies.
 pub(super) async fn check(
     core: &Core,
     snap: &CoreSnapshot,
@@ -34,8 +22,6 @@ pub(super) async fn check(
     resp: &mut Response,
 ) -> Result<(), Refusal> {
     let mut ask = request(step, ex);
-    // The client's connection shows that the client left, unless its next bytes are a body.
-    // That stays unread, and unasked for, until the request goes on.
     let watched = match body.replayable() {
         true => body.lend(),
         false => RequestBody::Empty,
@@ -56,7 +42,6 @@ pub(super) async fn check(
     let status = resp.head.status;
     note_user(step, ex, &resp.head);
     if (200..300).contains(&status.code()) {
-        // An answer that breaks off is none.
         let drained = drain(core, step, resp).await;
         drained.map_err(|error| unanswered(core, ex, error))?;
         note_all(ex, &resp.head, b"set-cookie", |auth| &mut auth.cookies);
@@ -81,7 +66,6 @@ pub(super) async fn check(
         ex.recycle(resp.take_head());
         return Err(Refusal::Denied(status));
     }
-    // The edits so far describe the answer the route meant to give.
     ex.pending.ops.clear();
     Err(Refusal::Answered)
 }
@@ -97,15 +81,6 @@ fn unanswered(core: &Core, ex: &Exchange, error: ProxyError) -> Refusal {
     Refusal::Failed(error.status())
 }
 
-/// Whether a field of the client's request is one of the auth request.
-///
-/// `Expect` and the fields for one hop are left out of any request the proxy sends. Left out
-/// here are the fields about a body, which stays here; the conditions and ranges that would
-/// get less than the answer; and what clients may claim about the request they sent, in names
-/// that auth servers take for the proxy's word: `X-Forwarded-*`, `X-Original-*` and
-/// `X-Rewrite-URL`, in any spelling, and a spelling of a field with the client's address, which
-/// the proxy step writes itself. The chain a trusted peer sent in `X-Forwarded-For` stays
-/// for the proxy step to extend or replace.
 fn goes(name: &[u8], tag: Known, chained: bool) -> bool {
     match tag {
         Known::XForwardedFor => return chained,
@@ -132,10 +107,8 @@ fn goes(name: &[u8], tag: Known, chained: bool) -> bool {
             .any(|field| spells(name, field.as_bytes()) && name != field.as_bytes())
 }
 
-/// The request that asks the auth server about the one in `ex`.
 fn request(step: &ForwardPlan, ex: &Exchange) -> Exchange {
     let mut ask = ex.fork();
-    // The step's edits describe the client's request.
     let edits: SmallVec<Option<ASpan>, 4> = step
         .headers
         .iter()
@@ -164,9 +137,6 @@ fn request(step: &ForwardPlan, ex: &Exchange) -> Exchange {
     ask
 }
 
-/// Reads and drops the rest of an answer, so its connection goes back to the pool. More than
-/// [`MAX_DRAIN`] closes it instead. An error is an answer that broke off, or took longer than
-/// the step waits.
 async fn drain(core: &Core, step: &ForwardPlan, resp: &mut Response) -> Result<(), ProxyError> {
     let mut body = std::mem::replace(&mut resp.body, Body::Empty);
     let read = async {
@@ -197,8 +167,6 @@ fn note_user(step: &ForwardPlan, ex: &mut Exchange, answer: &ResponseHead) {
     }
 }
 
-/// Keeps every value of the answer's field `name` for the final response, in the list that
-/// `list` picks.
 fn note_all(
     ex: &mut Exchange,
     answer: &ResponseHead,

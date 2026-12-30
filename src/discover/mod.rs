@@ -1,10 +1,3 @@
-//! Origin discovery: sources outside the config that report origin sets. The control thread
-//! owns a [`Feed`] and treats every report like a small reload: the upstream registry builds a
-//! new `Upstreams` and the control thread publishes a generation with the same plan.
-//!
-//! In a build without the `kubernetes` feature, or with no source in the plan, `Feed::recv`
-//! never resolves and no thread starts. The request path never sees this module.
-
 #[cfg(feature = "kubernetes")]
 mod kube;
 #[cfg(all(feature = "kubernetes", feature = "internals"))]
@@ -13,20 +6,14 @@ pub use kube::harness as kube_harness;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-/// A source's identity across reloads: what its watch observes (namespace, selection, port).
-/// Two plans naming the same watch share it and its last endpoints, whatever scheme, TLS
-/// name, idle timeout or probe their origins get.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SourceKey {
     Kubernetes(Arc<crate::plan::KubeWatch>),
 }
 
-/// A source's report.
 #[derive(Debug)]
 pub(crate) struct Found {
     pub source: SourceKey,
-    /// Ready, not terminating endpoints at the source's port; sorted and deduplicated, so
-    /// equal sets compare equal.
     pub endpoints: Arc<[SocketAddr]>,
     pub state: SourceState,
 }
@@ -38,7 +25,6 @@ pub(crate) struct Found {
 )]
 pub(crate) enum SourceState {
     Synced,
-    /// Endpoints are the last known ones.
     Unreachable {
         since: std::time::SystemTime,
         error: Arc<str>,
@@ -46,8 +32,6 @@ pub(crate) enum SourceState {
 }
 
 impl SourceKey {
-    /// What the source's origins are called in metrics and the status line:
-    /// `kubernetes:<namespace>/<service or selector>:<port>`.
     pub fn label(&self) -> String {
         use crate::plan::{KubePort, KubeSelect};
         match self {
@@ -65,7 +49,6 @@ impl SourceKey {
     }
 }
 
-/// The control thread's end of discovery.
 #[derive(Default)]
 pub(crate) struct Feed {
     #[cfg(feature = "kubernetes")]
@@ -77,8 +60,6 @@ impl Feed {
         Feed::default()
     }
 
-    /// After every published generation: start watches for new sources, stop those no pool
-    /// names. Starts the discovery thread on the first source. Idempotent.
     pub fn set_sources(&mut self, plan: &crate::plan::Plan) {
         #[cfg(feature = "kubernetes")]
         {
@@ -106,8 +87,6 @@ impl Feed {
         let _ = plan;
     }
 
-    /// The next report. Pending forever when no source exists, so the control loop's
-    /// `select!` arm costs nothing.
     pub async fn recv(&mut self) -> Found {
         #[cfg(feature = "kubernetes")]
         if let Some(thread) = &mut self.thread
@@ -119,8 +98,6 @@ impl Feed {
     }
 }
 
-/// Appends to the systemd status line what is wrong with the sources: those that have not
-/// reported yet, and those that lost their API server, with the error and since when.
 pub(crate) fn status(registry: &crate::upstream::Registry, out: &mut String) {
     use std::fmt::Write;
     let mut wrong: Vec<(String, &Option<SourceState>)> = registry
@@ -141,7 +118,6 @@ pub(crate) fn status(registry: &crate::upstream::Registry, out: &mut String) {
     }
 }
 
-/// `2026-03-01T12:00:05Z`.
 fn utc(at: std::time::SystemTime) -> String {
     let secs = at
         .duration_since(std::time::UNIX_EPOCH)
@@ -156,7 +132,6 @@ fn utc(at: std::time::SystemTime) -> String {
     )
 }
 
-/// The sources' state, for `upstreamer_discovery_*`.
 pub(crate) fn publish(registry: &crate::upstream::Registry, hub: &crate::metrics::Hub) {
     let mut sources: Vec<(Arc<str>, usize, bool)> = registry
         .sources()
@@ -202,7 +177,6 @@ mod tests {
     }
 
     #[cfg(feature = "kubernetes")]
-    /// A plan whose one pool is fed by the source `shop/web:8080`.
     fn plan_with_source() -> crate::plan::Plan {
         crate::runtime::testing::plan_from(
             1,

@@ -1,21 +1,3 @@
-//! The index file: what a store on disk had when it ended, for the next one to go on with.
-//!
-//! ```text
-//! magic: 16 bytes | format: u32 | handed over: u8 | token: 16 bytes
-//! segments: u32 | (id: u64, length: u64) for each, oldest first
-//! objects: u64 | for each, oldest first:
-//!     segment: u32, start: u32, length: u32 | version: u64
-//!     url: u32, key: u32, record: u32 | meta | the record's bytes
-//! SHA-256 of all of it
-//! ```
-//!
-//! Numbers are little-endian. A segment is named by its place in the list; an object with an empty
-//! body has none. `url` is where the URL starts in the key, `key` the length of the key, with
-//! which the record begins.
-//!
-//! The file is written and read in one pass, so that its length, which is that of all keys and
-//! heads, is never in memory.
-
 use super::super::Meta;
 use super::super::index::Used;
 use aws_lc_rs::digest::{Context, SHA256, SHA256_OUTPUT_LEN};
@@ -23,18 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Take, Write};
 
-/// Another number for each change of what is stored: of this file, of what a process sends its
-/// successor (`handover::wire`), of a record (`cache::record`), of `policy::Freshness`, of a key
-/// (`cache::answer`) or of the digest of a step in it. And for each change that makes stricter what
-/// may be stored or whom it may answer: a response that an earlier version stored would be served
-/// against the new rule.
 pub(crate) const FORMAT: u32 = 2;
 const MAGIC: &[u8; 16] = b"upstreamer cache";
-/// The place of the segment of an empty body.
 const NOWHERE: u32 = u32::MAX;
 
-/// Names one handover. The index that a process leaves to its successor has it, and is worth
-/// nothing to any other process, which could not know what was invalidated since.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub(crate) struct Token(pub(super) [u8; 16]);
@@ -66,11 +40,8 @@ impl TryFrom<String> for Token {
     }
 }
 
-/// An object of the index, without its record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Entry<M> {
-    /// The place of the segment in the list, the start there and the length. None for an empty
-    /// body.
     pub body: Option<(usize, usize, usize)>,
     pub version: u64,
     pub url: usize,
@@ -78,7 +49,6 @@ pub(super) struct Entry<M> {
     pub meta: M,
 }
 
-/// Writes an index. `segments` are names and lengths.
 pub(super) fn write<'a, M: Meta>(
     to: impl Write,
     token: Option<Token>,
@@ -138,20 +108,14 @@ impl<W: Write> Write for Summed<W> {
     }
 }
 
-/// An index being read.
 pub(super) struct Saved<R> {
     from: Take<BufReader<R>>,
-    /// The handover it was written at; without one, it is that of a stop.
     pub token: Option<Token>,
     pub segments: Vec<(u64, usize)>,
-    /// How many objects are left to be read.
     objects: u64,
 }
 
 impl<R: Read + Seek> Saved<R> {
-    /// Begins to read an index, once all of it is known to be as it was written, by this version
-    /// of the format, and at the handover with `token`, or at a stop without one: whoever has a
-    /// token would not hear of what was invalidated since a stop.
     pub fn open(mut file: R, token: Option<Token>) -> io::Result<Saved<R>> {
         let len = file.seek(SeekFrom::End(0))?;
         file.rewind()?;
@@ -203,7 +167,6 @@ impl<R: Read + Seek> Saved<R> {
         })
     }
 
-    /// The next object and its record.
     pub fn next<M: Meta>(&mut self) -> io::Result<Option<(Entry<M>, Vec<u8>)>> {
         if self.objects == 0 {
             return Ok(None);
@@ -213,7 +176,6 @@ impl<R: Read + Seek> Saved<R> {
         let [segment, start, len] = [number(from)?, number(from)?, number(from)?];
         let version = u64::from_le_bytes(array(from)?);
         let [url, key, record_len] = [number(from)?, number(from)?, number(from)?];
-        // No longer than what there is, whatever the length says.
         let mut bytes = |len: usize| {
             let mut bytes = Vec::new();
             let read = from.by_ref().take(len as u64).read_to_end(&mut bytes)?;
@@ -259,14 +221,12 @@ fn refused(why: &str) -> io::Error {
     io::Error::other(format!("the index there {why}"))
 }
 
-/// For the fuzz target.
 #[cfg(any(test, feature = "internals"))]
 pub mod harness {
     use super::*;
     use crate::cache::policy::Freshness;
     use std::io::Cursor;
 
-    /// Reads `data` as an index and, with the checksum it lacks, as one that is as it was written.
     pub fn input(data: &[u8]) {
         let sum = aws_lc_rs::digest::digest(&SHA256, data);
         let whole = [data, sum.as_ref()].concat();
@@ -277,7 +237,6 @@ pub mod harness {
         }
     }
 
-    /// How many objects there are, up to the first that cannot be.
     pub(super) fn read(index: &[u8], token: Option<Token>) -> Option<usize> {
         let mut saved = Saved::open(Cursor::new(index), token).ok()?;
         let mut count = 0;
@@ -397,7 +356,6 @@ mod tests {
             prop_assert_eq!(harness::read(&bytes, None), None);
         }
 
-        /// Even one whose checksum holds names nothing outside its segments and records.
         #[test]
         fn what_an_index_says_is_checked(
             changes in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..6),

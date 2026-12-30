@@ -1,22 +1,9 @@
-//! Trusted proxies: the client address a trusted peer (a CDN, a load balancer) forwards.
-//!
-//! When the plan has `trustedProxies` and the connection's peer is one of them, the
-//! exchange's client address becomes the address the configured header names, before the
-//! access log, routing, rate-limit and hash keys read it. `{peer_host}` still names the peer.
-//! An untrusted peer's header is ignored. A plan without `trustedProxies` has no `trust`, and
-//! the pipeline never calls in here.
-//!
-//! The trusted set is a sorted list of disjoint address ranges per family, so a lookup is a
-//! binary search over a few `u32`s (or `u128`s) however the ranges were written. Nothing here
-//! allocates per request.
-
 mod cloudflare;
 
 use crate::exchange::{ConnInfo, Exchange};
 use crate::msg::{HeaderName, Known, RequestHead};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-/// Whose header is believed, and which header. Built by `plan::compile::trust`.
 #[derive(Debug)]
 pub(crate) struct TrustPlan {
     peers: Nets,
@@ -29,17 +16,13 @@ impl TrustPlan {
     }
 }
 
-/// The request header that carries the client address.
 #[derive(Debug)]
 pub(crate) enum Header {
-    /// `CF-Connecting-IP` or `X-Real-IP`: one field, one address.
     Single(HeaderName),
-    /// `X-Forwarded-For`: a list, read from the right.
     ForwardedFor,
 }
 
 impl Header {
-    /// The header a config names, in any letter case; `None` for any other name.
     pub(crate) fn parse(name: &str) -> Option<Header> {
         if name.eq_ignore_ascii_case("X-Forwarded-For") {
             Some(Header::ForwardedFor)
@@ -53,7 +36,6 @@ impl Header {
     }
 }
 
-/// A network: an address and a prefix length, with no bits set past the prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cidr {
     V4(Ipv4Addr, u8),
@@ -61,9 +43,6 @@ pub(crate) enum Cidr {
 }
 
 impl Cidr {
-    /// Parses `10.0.0.0/8`, `2001:db8::/32` or a bare address (a single host). An IPv6
-    /// network inside `::ffff:0:0/96` becomes the IPv4 network it maps, because lookups
-    /// canonicalise addresses the same way.
     pub(crate) fn parse(text: &str) -> Result<Cidr, String> {
         let (addr, len) = match text.split_once('/') {
             Some((addr, len)) => (addr, Some(len)),
@@ -98,7 +77,6 @@ impl Cidr {
         Ok(cidr)
     }
 
-    /// The same range with the host bits cleared, or `None` when they already are.
     fn network(self) -> Option<Cidr> {
         match self {
             Cidr::V4(a, len) => {
@@ -112,7 +90,6 @@ impl Cidr {
         }
     }
 
-    /// Whether the range holds every address of its family.
     pub(crate) fn is_everything(self) -> bool {
         matches!(self, Cidr::V4(_, 0) | Cidr::V6(_, 0))
     }
@@ -135,7 +112,6 @@ fn mask6(len: u8) -> u128 {
     u128::MAX.checked_shl(128 - u32::from(len)).unwrap_or(0)
 }
 
-/// Cloudflare's published ranges, for the `cloudflare` preset.
 pub(crate) fn cloudflare() -> impl Iterator<Item = Cidr> {
     cloudflare::IPV4
         .iter()
@@ -143,7 +119,6 @@ pub(crate) fn cloudflare() -> impl Iterator<Item = Cidr> {
         .filter_map(|range| Cidr::parse(range).ok())
 }
 
-/// A set of networks, searched by binary search.
 #[derive(Debug, Default)]
 pub(crate) struct Nets {
     v4: Box<[(u32, u32)]>,
@@ -171,8 +146,6 @@ impl Nets {
         }
     }
 
-    /// Whether `ip` is in the set. An IPv4-mapped IPv6 address is looked up as the IPv4
-    /// address it maps.
     pub(crate) fn contains(&self, ip: IpAddr) -> bool {
         match ip.to_canonical() {
             IpAddr::V4(a) => within(&self.v4, u32::from(a)),
@@ -181,7 +154,6 @@ impl Nets {
     }
 }
 
-/// Sorts ranges and joins the ones that overlap or touch.
 fn merge<T: Ord + Copy + Step>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
     ranges.sort_unstable();
     let mut out: Vec<(T, T)> = Vec::with_capacity(ranges.len());
@@ -194,7 +166,6 @@ fn merge<T: Ord + Copy + Step>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
     out
 }
 
-/// `self + 1`, saturating, so adjacency checks cannot overflow.
 trait Step {
     fn next(self) -> Self;
 }
@@ -216,12 +187,6 @@ fn within<T: Ord + Copy>(ranges: &[(T, T)], ip: T) -> bool {
     after > 0 && ranges[after - 1].1 >= ip
 }
 
-/// Sets `ex.client` from the forwarded address when the peer is trusted. Called once per
-/// request of a plan with `trustedProxies`, before anything reads the client address.
-///
-/// A request the trusted peer sent without a usable address (the header is absent, repeated
-/// where one is expected, or not an IP address) keeps the peer as its client: a value that
-/// cannot be read is never replaced by a guess.
 pub(crate) fn resolve(plan: &TrustPlan, ex: &mut Exchange) {
     if !plan.peers.contains(ex.conn.remote.ip()) {
         return;
@@ -249,13 +214,6 @@ impl TrustPlan {
         }
     }
 
-    /// The client of an `X-Forwarded-For` chain: the rightmost address that is not a trusted
-    /// proxy, because each trusted hop appended the address it received from, so everything
-    /// left of the first untrusted address is only a claim. When every address is a trusted
-    /// proxy the chain started inside the trusted network and its leftmost address is the
-    /// client. Entries are read left to right; the last untrusted one wins, and a value that
-    /// is not an address poisons everything to its left, so a chain whose reliable part
-    /// cannot be read yields nothing.
     fn rightmost_untrusted<'a>(&self, lines: impl Iterator<Item = &'a [u8]>) -> Option<IpAddr> {
         enum Seen {
             Nothing,
@@ -299,9 +257,6 @@ fn trim(mut s: &[u8]) -> &[u8] {
     s
 }
 
-/// An address as a proxy writes it: `192.0.2.1`, `2001:db8::1`, and the forms that carry a
-/// port (`192.0.2.1:443`, `[2001:db8::1]:443`, `[2001:db8::1]`). IPv4-mapped IPv6 addresses
-/// become IPv4. Anything else (`unknown`, an obfuscated token, a zone id, a list) is `None`.
 fn parse_client(value: &[u8]) -> Option<IpAddr> {
     if let Some(v4) = dotted_quad(value) {
         return Some(IpAddr::V4(v4));
@@ -323,8 +278,6 @@ fn parse_client(value: &[u8]) -> Option<IpAddr> {
     Some(ip.to_canonical())
 }
 
-/// `192.0.2.1` as `Ipv4Addr`'s parser reads it (four decimal parts up to 255, no leading
-/// zero), from the bytes: the usual value, read without the UTF-8 check and the general parser.
 fn dotted_quad(value: &[u8]) -> Option<Ipv4Addr> {
     let mut octets = [0u8; 4];
     let mut parts = value.split(|&b| b == b'.');
@@ -356,11 +309,6 @@ fn port(text: &str) -> Option<()> {
     }
 }
 
-/// The `X-Forwarded-For` a plan with trusted proxies sends upstream, in place of
-/// `{remote_host}`: from a trusted peer, the chain that peer sent, then the peer; the peer
-/// alone otherwise, so an untrusted peer cannot plant addresses of its own. A trusted peer's
-/// chain is kept even when its client header named the peer itself or nothing usable, since
-/// the hops it lists are still the ones that peer vouches for.
 pub(crate) fn forwarded_for(
     req: &RequestHead,
     conn: &ConnInfo,
@@ -455,7 +403,6 @@ mod tests {
         }
     }
 
-    /// The client address the plan settles on for a request from `peer`.
     fn client(plan: &TrustPlan, peer: &str, headers: &[(&str, &str)]) -> IpAddr {
         let mut ex = exchange(peer, headers);
         resolve(plan, &mut ex);
@@ -1010,9 +957,6 @@ mod tests {
         );
     }
 
-    /// A proxied keep-alive request under a plan with trusted proxies allocates nothing on
-    /// the core's thread: the trusted-peer path (client from the header, chain appended) and
-    /// the untrusted-peer path both run in the steady state.
     #[test]
     fn a_proxied_request_with_trusted_proxies_allocates_nothing() {
         use crate::runtime::testing::{
@@ -1090,8 +1034,6 @@ mod tests {
         }
     }
 
-    /// The cost of resolving the client of one request, for `cargo test --release`. Run with
-    /// `cargo test --release --lib trust::tests::cost -- --ignored --nocapture`.
     #[test]
     #[ignore = "a measurement, not a check"]
     fn cost_per_request() {
@@ -1186,7 +1128,6 @@ mod tests {
     }
 }
 
-/// Fuzz entry points; not part of the API.
 #[cfg(feature = "internals")]
 pub mod harness {
     use super::*;
@@ -1195,7 +1136,6 @@ pub mod harness {
     use crate::plan::{ListenerKey, ListenerKind};
     use std::sync::LazyLock;
 
-    /// Cloudflare's ranges, a private IPv4 network, a documentation IPv6 network.
     static PEERS: LazyLock<[TrustPlan; 3]> = LazyLock::new(|| {
         let nets = || {
             Nets::new(
@@ -1214,15 +1154,6 @@ pub mod harness {
         "[::ffff:10.0.0.1]:1000",
     ];
 
-    /// A request from a peer, with header fields a client controls. The first byte picks
-    /// the header the plan believes (low two bits) and the peer (next two); the rest is
-    /// header lines, `name: value` or a bare value for the believed header, one per `\n`.
-    ///
-    /// A client address is either the peer's or one the header names, and only a trusted
-    /// peer's header counts. From an `X-Forwarded-For` chain the client is its rightmost
-    /// untrusted address, with every address right of it trusted, or its leftmost address
-    /// when all of them are trusted. The chain sent upstream ends with the peer and holds no
-    /// byte a header value may not. Each address written parses back to itself.
     pub fn input(data: &[u8]) {
         let Some((&options, lines)) = data.split_first() else {
             return;
@@ -1244,7 +1175,6 @@ pub mod harness {
             Header::Single(name) => &name.name,
             Header::ForwardedFor => b"x-forwarded-for",
         };
-        // Bytes no HTTP/1.1, HTTP/2 or HTTP/3 field value carries.
         let field_byte = |b: &u8| *b == b'\t' || (*b >= 0x20 && *b != 0x7f);
         for line in lines.split(|&b| b == b'\n') {
             let (name, value) = match line.iter().position(|&b| b == b':') {
@@ -1311,7 +1241,6 @@ pub mod harness {
         }
     }
 
-    /// The entries of every `X-Forwarded-For` line, in order, each parsed or `None`.
     fn chain(req: &RequestHead) -> Vec<Option<IpAddr>> {
         req.fields
             .values_known(Known::XForwardedFor)

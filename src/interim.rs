@@ -1,14 +1,9 @@
-//! Interim responses on their way from an origin to the client: the 103 Early Hints (RFC 8297)
-//! that a proxy step with `earlyHints` passes on ahead of the final response.
-
 use crate::msg::{Known, ResponseHead};
 use crate::proto::h2::H2Interim;
 use crate::proto::h3::H3Interim;
 
-/// The most interim responses one request passes on.
 pub(crate) const MAX: u8 = 8;
 
-/// Where the interim responses of a request go, and how many went.
 pub(crate) struct Interim<'a> {
     to: To<'a>,
     sent: u8,
@@ -44,18 +39,14 @@ impl<'a> Interim<'a> {
         }
     }
 
-    /// Whether the client takes interim responses at all.
     pub fn takes(&self) -> bool {
         !matches!(self.to, To::None)
     }
 
-    /// Interim responses sent so far.
     pub fn sent(&self) -> u8 {
         self.sent
     }
 
-    /// Sends `head` ahead of the final response. False when it did not go out: the client
-    /// takes none, its stream is gone, or the head is larger than it accepts.
     pub async fn send(&mut self, head: &ResponseHead) -> bool {
         let sent = match &mut self.to {
             To::None => false,

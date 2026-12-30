@@ -1,20 +1,3 @@
-//! `upstreamer run [--config] <file> [--workers N] [--reload-socket <path>]`
-//! `upstreamer reload --reload-socket <path>`
-//! `upstreamer purge [--reload-socket <path>] (<url>.. | --all)`
-//! `upstreamer check [--config] <file> [--expect-tcp P,..] [--expect-udp P,..]`
-//! `upstreamer check --fragment <file>`
-//! `upstreamer example [name | --list]`
-//! `upstreamer convert <file>`
-//! `upstreamer --version`
-//!
-//! A config is JSON, or TOML when the file name ends in `.toml`.
-//!
-//! Exit codes: 0 ok, 1 invalid config (diagnostics on stderr, one per line, each with the JSON
-//! pointer of the offending value, the site/step name and, for TOML, the line and column), 2
-//! usage, 3 runtime failure. `reload` exits 1 when the running process kept what it served, and
-//! 3 when it could not be asked. `purge` exits 0 however many responses there were to remove, 1
-//! when the running process has no cache, and 3 when it could not be asked.
-
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -26,11 +9,6 @@ use upstreamer::{
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-/// aws-lc's allocations go to mimalloc as well, instead of glibc's malloc: the transients of
-/// every handshake (key exchange, signature, certificate) and the keys the server holds. glibc's
-/// per-thread heaps keep the pages a burst of handshakes used wherever a live block remains
-/// among them, and do not hand them back; mimalloc purges the pages that empty (see
-/// `runtime::tick`).
 mod crypto_heap {
     use libmimalloc_sys::{mi_free, mi_malloc_aligned, mi_usable_size};
     use std::ffi::{c_char, c_int, c_void};
@@ -110,11 +88,8 @@ https if it has no scheme, or of every URL that starts so when it ends in '*'.
 `example` prints a commented config to start from; `convert` prints a JSON file as TOML, or
 a TOML file as JSON.";
 
-/// Where `purge` looks for the running process: the socket that the NixOS module and the unit in the
-/// readme give it.
 const RELOAD_SOCKET: &str = "/run/upstreamer/reload";
 
-/// The configs `upstreamer example` prints; the files in `examples/`, which the tests check.
 const EXAMPLES: &[(&str, &str, &str)] = &[
     (
         "minimal",
@@ -257,8 +232,6 @@ fn under_service_manager() -> bool {
     std::env::var_os("MAINPID").is_some()
 }
 
-/// What `reload` prints, and its exit code.
-///
 /// A running process that speaks no protocol version this program speaks was not asked. As
 /// the reload command of a `Type=notify-reload` unit, exiting with success leaves the reload
 /// to the signal systemd sends next, which reloads but cannot say that it failed; anywhere
@@ -281,8 +254,6 @@ fn reloaded(outcome: Result<String, ReloadError>, under_service_manager: bool) -
     }
 }
 
-/// What `check` prints on success: the sizes of the config, then what each feature it uses
-/// costs at run time (nothing is said about a feature the config does not use).
 fn summary(report: &CheckReport) -> String {
     let costs = &report.costs;
     let mut line = format!(
@@ -355,8 +326,6 @@ fn example(name: Option<&str>) -> ExitCode {
     }
 }
 
-/// A `.toml` file as JSON, any other file as TOML, on stdout. Only the syntax is converted;
-/// whether the document is a valid config is `check`'s question.
 fn convert_file(path: &Path) -> ExitCode {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -506,7 +475,6 @@ fn set_once(slot: &mut Option<PathBuf>, path: PathBuf, what: &str) -> Result<(),
     }
 }
 
-/// `80,443`; empty means no ports (the NixOS module passes an empty list as-is).
 fn ports(list: &str) -> Result<Vec<u16>, String> {
     list.split(',')
         .map(str::trim)

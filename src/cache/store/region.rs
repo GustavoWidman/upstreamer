@@ -1,5 +1,3 @@
-//! The memory of a store: one mapping as long as the budget, and the free ranges of it.
-
 use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
@@ -9,11 +7,6 @@ use std::ptr::NonNull;
 /// (arm64 Linux has pages of up to 64 KiB), so ranges are populated and released apart.
 pub(super) const GRAIN: usize = 64 * 1024;
 
-/// An anonymous private mapping. Its pages are claimed by [`Region::populate`] and given back
-/// by [`Region::release`]; address space alone costs nothing.
-///
-/// A region knows nothing about who uses which bytes. Its callers hand every range to one
-/// writer at a time, and to readers only once it is written.
 pub(super) struct Region {
     base: NonNull<u8>,
     len: usize,
@@ -50,15 +43,12 @@ impl Region {
         self.len
     }
 
-    /// The address of `at`, with `len` bytes after it inside the mapping.
     fn at(&self, at: usize, len: usize) -> *mut u8 {
         assert!(at <= self.len && len <= self.len - at);
         // SAFETY: `at` is within the mapping, or one past its end when `len` is 0.
         unsafe { self.base.as_ptr().add(at) }
     }
 
-    /// Copies `bytes` to `at`.
-    ///
     /// # Safety
     /// Until this returns, no other thread reads or writes the range, and no slice of it exists.
     pub unsafe fn write(&self, at: usize, bytes: &[u8]) {
@@ -68,8 +58,6 @@ impl Region {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len()) }
     }
 
-    /// The bytes of `at..at + len`.
-    ///
     /// # Safety
     /// The range has been written, those writes happen before this call, and nothing writes or
     /// releases it while the slice lives.
@@ -79,8 +67,6 @@ impl Region {
         unsafe { std::slice::from_raw_parts(from, len) }
     }
 
-    /// Faults in every page of `range`, so that writing to it later faults nothing.
-    ///
     /// # Safety
     /// As for [`Region::write`].
     pub unsafe fn populate(&self, range: &Range<usize>) {
@@ -92,8 +78,6 @@ impl Region {
         }
     }
 
-    /// Gives the pages of `range` back to the system. Its contents are lost.
-    ///
     /// # Safety
     /// As for [`Region::write`].
     pub unsafe fn release(&self, range: &Range<usize>) {
@@ -125,14 +109,10 @@ impl Drop for Region {
     }
 }
 
-/// Disjoint ranges, neighbours joined.
 #[derive(Default)]
 pub(super) struct Ranges {
-    /// Start to length.
     free: BTreeMap<usize, usize>,
     total: usize,
-    /// Where the last range taken ended. The search for the next one starts here, so ranges go
-    /// round the region in the order they are given back and neighbours come free together.
     cursor: usize,
 }
 
@@ -141,7 +121,6 @@ impl Ranges {
         self.total
     }
 
-    /// The length of the longest range.
     pub fn longest(&self) -> usize {
         self.free.values().copied().max().unwrap_or(0)
     }
@@ -163,7 +142,6 @@ impl Ranges {
         self.free.insert(start, end - start);
     }
 
-    /// Takes `most` bytes, or the longest range if none has as many and it has `least`.
     pub fn take(&mut self, least: usize, most: usize) -> Option<Range<usize>> {
         let whole = self
             .free

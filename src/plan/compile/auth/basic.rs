@@ -1,6 +1,3 @@
-//! Lowering of `basicAuth` steps. No diagnostic has a password hash in it, nor anything that may
-//! be one: a value that is not what it should be is not shown.
-
 use super::super::{Compiler, Ctx, Where};
 use super::unwritable;
 use crate::auth::folded;
@@ -14,10 +11,6 @@ use std::sync::Arc;
 const DEFAULT_REALM: &str = "restricted";
 
 impl Compiler<'_> {
-    /// Errors: inside an error route; both of `users` and `usersFile`, or neither, or no user in
-    /// them; a name that no request can carry, or that is there twice; a hash that is none, or
-    /// takes too much work; a realm that is not printable ASCII; a `userHeader` that auth steps
-    /// may not write.
     pub(in crate::plan::compile) fn basic_auth(
         &mut self,
         spec: &BasicAuthSpec,
@@ -67,7 +60,6 @@ impl Compiler<'_> {
         }
     }
 
-    /// The users of a step, by name.
     fn users(&mut self, spec: &BasicAuthSpec, at: &Where) -> Option<Vec<User>> {
         let users: Vec<Option<User>> = match (&spec.users, &spec.users_file) {
             (Some(_), Some(_)) => {
@@ -107,7 +99,6 @@ impl Compiler<'_> {
         };
         let listed = users.len();
         let mut users: Vec<User> = users.into_iter().flatten().collect();
-        // Each user that is wrong has its error.
         if users.len() < listed {
             return None;
         }
@@ -116,7 +107,6 @@ impl Compiler<'_> {
                 self.error(at, "there are no users, so nobody could pass");
                 return None;
             };
-            // Whoever takes the last user out of a file ends that access too.
             let message = format!("{} has no users, so nobody passes", path.display());
             self.warn(&at.at("usersFile"), message);
         }
@@ -128,8 +118,6 @@ impl Compiler<'_> {
         Some(users)
     }
 
-    /// The users of a file: a `name:hash` line each, among empty lines and comments. `None` for a
-    /// line that is wrong.
     fn users_file(&mut self, path: &Path, bytes: &[u8], at: &Where) -> Vec<Option<User>> {
         let mut users = Vec::new();
         // Some editors start a file with a byte order mark.
@@ -155,9 +143,7 @@ impl Compiler<'_> {
         users
     }
 
-    /// One user, from `place`, which starts a message about it.
     fn user(&mut self, name: &str, hash: &str, place: &str, at: &Where) -> Option<User> {
-        // Nor is a name shown here, as a hash may be in it.
         let wrong = if name.is_empty() {
             Some("is empty".to_owned())
         } else if holds_hash(name) {
@@ -194,8 +180,6 @@ impl Compiler<'_> {
     }
 }
 
-/// Whether a name with `c` looks like one without it, or with a common space: control characters,
-/// all other white space, and what Unicode calls `Default_Ignorable_Code_Point`.
 fn unseen(c: char) -> bool {
     c.is_control()
         || (c.is_whitespace() && c != ' ')
@@ -217,7 +201,6 @@ mod tests {
 
     const HASH: &str = "$2b$06$m0CrhHm10qJ3lXRY.5zDGO3rS2KdeeWLuGmsfGlMfOxih58VYVfxe";
 
-    /// One file, `/users`, if it is there.
     struct File(Option<Vec<u8>>, bool);
 
     impl Sources for File {
@@ -376,7 +359,6 @@ mod tests {
         let (plan, warnings) = compiled(&users, &File(None, true)).unwrap();
         assert!(names(step(&plan)).is_empty());
         assert!(warnings[0].message.contains("cannot read /users: "));
-        // A file that is there is read, and has to be right.
         let errors = compiled(&users, &File(Some(b"a:b".into()), true));
         assert!(errors.is_err());
     }
@@ -453,7 +435,6 @@ mod tests {
                 "/userHeader",
                 "a proxy step writes",
             ),
-            // Those that do not fit the schema.
             (json!(HASH), "", "expected a map with `users`"),
             (json!([HASH]), "", "expected a map with `users`"),
             (json!(12345), "", "expected a map with `users`"),
@@ -531,7 +512,6 @@ mod tests {
                 r#"{ "users": { "a": "HASH" }, "users": { "b": "HASH" } }"#,
                 ": `users` is there twice",
             ),
-            // Broken JSON there is no way to see a hash either.
             (r#"{ "users": { "HASH": oops } }"#, "/users/...: expected"),
         ] {
             let error = error(step);

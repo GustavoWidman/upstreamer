@@ -1,21 +1,3 @@
-//! Thread-per-core. One worker per CPU of the process's affinity mask, each pinned to its CPU,
-//! each running a current-thread tokio runtime with a `LocalSet`. A core owns:
-//! its listeners, its connections, its upstream pools, buffer and exchange pools, regex caches,
-//! file catalog and coarse clock. It shares nothing mutable with other cores.
-//!
-//! The control thread (the process's main thread) owns the truth: it compiles plans, loads
-//! certificates, rotates ticket keys, follows discovery sources, and publishes a
-//! [`Generation`] to every core over a channel. A core installs it between requests:
-//! connections read [`Core::snapshot`] once per request (an `Rc` clone, no atomic), so a
-//! reload takes effect on the next request of every keep-alive connection, and an in-flight
-//! request finishes under the plan it started with.
-//!
-//! Cores share only immutable `Arc`s, with two named exceptions: the health cells inside
-//! `upstream::Upstreams` (relaxed loads on the request path, writes on health transitions) and
-//! the bucket tables inside `limit::Limiters` (one compare-and-swap per limited request).
-//! Metrics are not an exception: their counters are core-owned `Cell`s, published by the core
-//! itself once a second.
-
 pub(crate) mod control;
 pub(crate) mod handover;
 #[cfg(any(test, feature = "internals"))]
@@ -52,35 +34,20 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-/// What the control thread publishes: immutable, shared by all cores. `Clone`, so a publish
-/// that changes one part (a ticket rotation, a discovery change) writes
-/// `Generation { part, ..(*current).clone() }`.
 #[derive(Clone)]
 pub(crate) struct Generation {
     pub plan: Arc<Plan>,
-    /// The origins and pool members of this epoch: a new `Arc` on every reload and every
-    /// discovery change.
     pub upstreams: Arc<Upstreams>,
-    /// The plan's limit tables, carried across reloads by `LimitSpec`.
     pub limits: Arc<Limiters>,
-    /// The response cache, carried across reloads by `StoreSpec`. `None` when no step is cached
-    /// or its memory could not be had.
     pub cache: Option<Arc<Cache>>,
-    /// `Some` when the plan collects metrics: the counter layout of this plan and epoch, and
-    /// the process's hub (the same `Arc` in every generation).
     pub metrics: Option<(Arc<metrics::Layout>, Arc<metrics::Hub>)>,
-    /// `Some` when the plan has in-process ACME: the validation answers of pending orders.
     pub acme: Option<Arc<acme::Challenges>>,
-    /// Present exactly when the plan has a TLS or QUIC listener.
     pub tls: Option<TlsState>,
-    /// The plan's access log files, opened for this generation.
     pub access: Arc<access::Files>,
 }
 
 impl Generation {
     #[cfg(any(test, feature = "internals"))]
-    /// A generation that carries nothing over from an earlier one: fresh health, empty limit
-    /// tables, a hub of its own.
     pub fn standalone(plan: Plan, tls: Option<TlsState>, access: Arc<access::Files>) -> Generation {
         let plan = Arc::new(plan);
         let upstreams = crate::upstream::Registry::new(1).build(&plan);
@@ -103,38 +70,27 @@ impl Generation {
     }
 }
 
-/// Certificates and ticket keys of a generation. Ticket keys are shared by every core, so a
-/// session ticket issued on one core resumes on another.
 #[derive(Clone)]
 pub(crate) struct TlsState {
     pub certs: Arc<CertStore>,
     pub tickets: Arc<TicketKeys>,
 }
 
-/// A core's view of one generation, built on the core when the generation arrives (so the
-/// rustls configs and the metrics counters are this core's own).
 pub(crate) struct CoreSnapshot {
     this: Weak<CoreSnapshot>,
     pub plan: Arc<Plan>,
     pub upstreams: Arc<Upstreams>,
     pub limits: Arc<Limiters>,
-    /// This core's view of the response cache, the previous snapshot's while the store is the
-    /// same.
     pub cache: Option<Rc<CoreCache>>,
-    /// This core's counters for this snapshot; folded into the core's retired totals when the
-    /// snapshot's last holder (the core, or a request still running under it) drops it.
     pub metrics: Option<metrics::Counters>,
     pub acme: Option<Arc<acme::Challenges>>,
     pub tls: Option<Arc<rustls::ServerConfig>>,
     pub quic: Option<Arc<rustls::ServerConfig>>,
     pub access: Arc<access::Files>,
-    /// What `tls` and `quic` were built from.
     tls_state: Option<TlsState>,
 }
 
 impl CoreSnapshot {
-    /// Reuses `previous`'s rustls configs when the plan, the certificates and the ticket keys
-    /// are the same `Arc`s, so a discovery change rebuilds nothing TLS.
     fn new(
         generation: &Generation,
         previous: Option<&CoreSnapshot>,
@@ -190,28 +146,23 @@ impl CoreSnapshot {
         })
     }
 
-    /// For what outlives the request.
     pub fn shared(&self) -> Rc<CoreSnapshot> {
         self.this.upgrade().expect("a borrowed snapshot is alive")
     }
 }
 
-/// Search caches for the plan's regexes, one per regex, owned by the core.
 pub(crate) struct RegexCaches {
     pub caches: Vec<regex_automata::meta::Cache>,
     generation: u64,
 }
 
 impl RegexCaches {
-    /// One cache per regex of `plan`, indexed by `RegexId`.
     pub fn for_plan(plan: &Plan) -> RegexCaches {
         RegexCaches {
             caches: plan.regexes.iter().map(|r| r.create_cache()).collect(),
             generation: plan.generation,
         }
     }
-    /// The cache for `id` of `plan`. A request that started before a reload still matches with
-    /// its own plan's regexes, so the caches follow the plan they are asked for.
     pub fn get(&mut self, plan: &Plan, id: RegexId) -> &mut regex_automata::meta::Cache {
         if self.generation != plan.generation {
             *self = RegexCaches::for_plan(plan);
@@ -220,15 +171,8 @@ impl RegexCaches {
     }
 }
 
-/// The process-wide origin of the health clock ([`Clock::mono`]), set once before the cores
-/// start, so every core counts the same seconds.
 pub(crate) static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-/// Nanoseconds on the clock `Instant` reads, as one integer: a duration between two readings
-/// is one subtraction, where `Instant`'s is a checked subtraction of seconds and nanoseconds.
-/// For what a request measures per request: its duration, its upstream's, a rate limit's
-/// arrival time.
-///
 /// The same clock as `Instant` on every platform, so a span read with one agrees with the
 /// other: `CLOCK_MONOTONIC` on Linux, `CLOCK_UPTIME_RAW` on macOS, where `CLOCK_MONOTONIC` is
 /// frequency-adjusted to network time and drifts from `Instant` while the system clock is
@@ -249,20 +193,14 @@ pub(crate) fn monotonic_nanos() -> u64 {
         .wrapping_add(ts.tv_nsec as u64)
 }
 
-/// Coarse clock: unix seconds and the formatted `Date` value, refreshed once per second by a
-/// core-local timer (no `clock_gettime` or formatting per response).
 pub(crate) struct Clock {
     pub unix: Cell<i64>,
-    /// Whole seconds since [`START`]: the health clock (ejections and probes).
     pub mono: Cell<u32>,
     pub http_date: RefCell<[u8; 29]>,
-    /// The system time and [`monotonic_nanos`] read together at the last tick, so a
-    /// monotonic reading converts to wall time without another clock read.
     anchor: Cell<(Duration, u64)>,
 }
 
 impl Clock {
-    /// Reads the system clock now; the core's timer calls [`Clock::tick`] every second.
     pub fn new() -> Clock {
         let clock = Clock {
             unix: Cell::new(0),
@@ -273,7 +211,6 @@ impl Clock {
         clock.tick();
         clock
     }
-    /// Refreshes `unix` and `http_date` (IMF-fixdate) from the system clock.
     pub fn tick(&self) {
         let wall = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -289,16 +226,12 @@ impl Clock {
             *self.http_date.borrow_mut() = imf_fixdate(now);
         }
     }
-    /// The time since the Unix epoch at `at`, a [`monotonic_nanos`] reading taken after the
-    /// last tick.
     pub fn wall(&self, at: u64) -> Duration {
         let (wall, anchor) = self.anchor.get();
         wall + Duration::from_nanos(at.saturating_sub(anchor))
     }
 }
 
-/// The proleptic Gregorian (year, month, day) of a day count since 1970-01-01 (Howard
-/// Hinnant's algorithm).
 pub(crate) fn civil(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -312,7 +245,6 @@ pub(crate) fn civil(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
-/// `Sun, 06 Nov 1994 08:49:37 GMT` (RFC 9110 section 5.6.7) for unix seconds `t`.
 fn imf_fixdate(t: i64) -> [u8; 29] {
     const DAYS: [&[u8; 3]; 7] = [b"Thu", b"Fri", b"Sat", b"Sun", b"Mon", b"Tue", b"Wed"];
     const MONTHS: [&[u8; 3]; 12] = [
@@ -341,22 +273,13 @@ fn imf_fixdate(t: i64) -> [u8; 29] {
     out
 }
 
-/// A listening socket of this core and the task that serves it.
 struct Bound {
     key: ListenerKey,
-    /// The task that takes the socket's connections. A TCP listener that is paused has none.
     task: Option<JoinHandle<()>>,
-    /// A second descriptor of the socket: for the process this one hands over to, and what
-    /// keeps the socket and its queue while the listener is paused.
     socket: OwnedFd,
-    /// A QUIC listener's endpoint, kept to swap its TLS config at reload.
     quic: Option<Endpoint>,
 }
 
-/// The listeners a core does not serve yet. A process that takes over from another starts
-/// with every listener held, so it touches no connection before the other process lets go,
-/// and keeps the QUIC ones held while the other still reads their sockets: a datagram is
-/// read by one process only, and the other's connections need theirs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Hold {
     All,
@@ -374,20 +297,14 @@ impl Hold {
     }
 }
 
-/// How a core stops.
 #[derive(Clone)]
 pub(crate) struct Drain {
-    /// Whatever is still open then is cut.
     pub deadline: Instant,
-    /// When idle keep-alive connections close. Until then a request that arrives on one is
-    /// answered, with `Connection: close`.
     pub idle_close: Instant,
-    /// Dropped once this core reads none of its UDP sockets any more.
     pub released: Option<Arc<OwnedFd>>,
 }
 
 impl Drain {
-    /// The process stops: idle connections close at once.
     pub fn stop(deadline: Instant) -> Drain {
         Drain {
             deadline,
@@ -397,7 +314,6 @@ impl Drain {
     }
 }
 
-/// A listener that could not be bound on a core.
 #[derive(Debug)]
 pub(crate) struct BindFailure {
     pub addr: SocketAddr,
@@ -412,52 +328,30 @@ pub(crate) struct Core {
     pub catalog: RefCell<Catalog>,
     pub bufs: BufPool,
     pub exchanges: ExchangePool,
-    /// Blocks the HTTP/1.1 driver runs each request in.
     pub requests: slots::Slots,
-    /// HTTP/3 request futures have a different layout, so they need their own free list.
     pub h3_requests: slots::Slots,
-    /// The tasks that run HTTP/3 request streams, kept for the next stream.
     pub h3_runners: crate::proto::h3::Runners,
     pub upstreams: Pools,
-    /// Logins that were right on this core.
     pub logins: RefCell<Remembered>,
     pub clock: Clock,
-    /// This core's access log buffers; written when the core drops.
     pub access: access::Writer,
-    /// Totals of this core's dropped snapshots' metrics; live snapshots fold into it.
     pub retired: Rc<RefCell<metrics::Retired>>,
-    /// Accepted connections and handshakes per listener, kept always: one `Cell` add per
-    /// connection and per handshake, never per request.
     pub connections: metrics::ConnCounters,
     pub draining: Cell<bool>,
-    /// Woken once, when draining starts.
     drain_started: Notify,
-    /// Whether an HTTP/1.1 response may keep its connection open. Off from a pause on: the
-    /// process handed the sockets may be reported in charge as soon as every core has paused,
-    /// before the drain that follows reaches this one. On again when the core resumes after
-    /// a takeover that failed. A drain turns it off for good.
     pub keep_alive: Cell<bool>,
-    /// Set when idle keep-alive connections are to close: when a stop starts, later when
-    /// another process took the listeners over and nothing waits for this one.
     pub closing_idle: Cell<bool>,
-    /// Woken once, when `closing_idle` is set.
     idle_close_started: Notify,
-    /// Open downstream connections.
     conns: Cell<usize>,
-    /// Connections that rested since the last tick, which then hands their memory back.
     rested: Cell<usize>,
-    /// Woken when the last connection of a draining core ends.
     conns_closed: Notify,
-    /// Where this core's tunnels go once it drains towards a successor that takes them.
     pub tunnels: handover::moving::Outbound,
     listeners: RefCell<Vec<Bound>>,
     hold: Cell<Hold>,
-    /// Sockets handed to this core that no listener has taken.
     inherited: RefCell<Vec<Inherited>>,
 }
 
 impl Core {
-    /// A core for `generation` with no listener bound yet.
     fn new(index: usize, generation: &Generation) -> Rc<Core> {
         let retired = Rc::default();
         Rc::new_cyclic(|this| Core {
@@ -491,24 +385,14 @@ impl Core {
             inherited: RefCell::default(),
         })
     }
-    /// The core itself, for a task that a borrower of it starts.
     pub fn shared(&self) -> Rc<Core> {
         self.this
             .upgrade()
             .expect("a core is borrowed from its `Rc`")
     }
-    /// The current snapshot. Held by a request for its duration; never across requests.
     pub fn snapshot(&self) -> Rc<CoreSnapshot> {
         self.snapshot.borrow().clone()
     }
-    /// Installs a new generation: builds this core's TLS configs and regex caches, re-indexes
-    /// upstream pools, binds listeners whose key is new and closes those whose key is gone
-    /// (their connections keep running). Returns the listeners that could not be bound; they
-    /// are retried by the next install that still lists them.
-    ///
-    /// When the plan is the same `Arc` (a discovery change, a ticket rotation), the regex
-    /// caches, the file catalog and the per-pool state stay; when only the upstream table
-    /// changed, the origin slots are re-indexed by identity.
     pub async fn install(self: &Rc<Self>, generation: &Generation) -> Vec<BindFailure> {
         let old = self.snapshot();
         let new = CoreSnapshot::new(generation, Some(&old), &self.retired);
@@ -531,9 +415,6 @@ impl Core {
         }
         self.sync_listeners(&new).await
     }
-    /// Makes the bound listeners match the snapshot's plan, by key, leaving out the held ones,
-    /// and makes each take new connections: a paused one does again. An inherited socket that
-    /// no listener of the plan takes is closed, unless it is held.
     async fn sync_listeners(self: &Rc<Self>, snap: &CoreSnapshot) -> Vec<BindFailure> {
         let hold = self.hold.get();
         let wanted = &snap.plan.listeners;
@@ -566,7 +447,6 @@ impl Core {
             .retain(|socket| hold.covers(socket.transport));
         failures
     }
-    /// Serves `key` on the socket inherited for it, or binds one.
     fn listen(self: &Rc<Self>, key: ListenerKey, snap: &CoreSnapshot) -> io::Result<Bound> {
         let inherited = {
             let mut sockets = self.inherited.borrow_mut();
@@ -607,9 +487,6 @@ impl Core {
             }
         }
     }
-    /// Makes a bound listener take new connections under `snap`: a QUIC endpoint gets the
-    /// snapshot's TLS config, and a paused TCP listener accepts again, on its socket, whose
-    /// queue holds the connections that arrived meanwhile.
     fn serve(self: &Rc<Self>, bound: &mut Bound, snap: &CoreSnapshot) -> io::Result<()> {
         match &bound.quic {
             Some(endpoint) => {
@@ -629,11 +506,6 @@ impl Core {
         }
         Ok(())
     }
-    /// Stops taking new connections, and closes no socket. A TCP connection that arrives from
-    /// here on waits in its socket's queue for whoever accepts on the socket next: this core
-    /// once [`Core::resume`] runs, or the process that was handed the socket. A QUIC endpoint
-    /// goes on serving the connections it has and answers no new one. When this returns,
-    /// nothing of this core accepts, and every HTTP/1.1 response closes its connection.
     async fn pause(&self) {
         self.keep_alive.set(false);
         let accepting: Vec<JoinHandle<()>> = self
@@ -648,27 +520,19 @@ impl Core {
                 None => bound.task.take(),
             })
             .collect();
-        // An accept loop is suspended where it holds no connection: waiting for its socket to
-        // be readable or for its turn, or sleeping after an accept that failed. Ending it there
-        // drops none.
         for task in accepting {
             task.abort();
             let _ = task.await;
         }
     }
-    /// Takes new connections again after [`Core::pause`], the queued ones first, and keeps
-    /// HTTP/1.1 connections open again.
     async fn resume(self: &Rc<Self>) -> Vec<BindFailure> {
         self.keep_alive.set(true);
         self.sync_listeners(&self.snapshot()).await
     }
-    /// Narrows the hold and serves the listeners it no longer covers.
     async fn release(self: &Rc<Self>, hold: Hold) -> Vec<BindFailure> {
         self.hold.set(hold);
         self.sync_listeners(&self.snapshot()).await
     }
-    /// A descriptor of every listening socket of this core, for the process that takes over:
-    /// those it serves and those it still holds for a process it took over from itself.
     fn sockets(&self) -> Vec<Inherited> {
         let listeners = self.listeners.borrow();
         let served = listeners.iter().map(|bound| {
@@ -691,20 +555,14 @@ impl Core {
             })
             .collect()
     }
-    /// Resolves once draining has started: connections stop taking new work and finish
-    /// what they have.
     pub async fn until_drain(&self) {
         if !self.draining.get() {
             self.drain_started.notified().await;
         }
     }
-    /// Counts a connection that rested ([`Transport::rest`]).
     pub(crate) fn rested(&self) {
         self.rested.set(self.rested.get() + 1);
     }
-    /// Frees what the core's pools kept and nothing took for a whole tick, then hands the
-    /// allocator's emptied pages back to the system.
-    ///
     /// mimalloc gives a page back a second after it emptied, but only from a later call into
     /// the allocator. A core that has gone quiet, such as one holding nothing but idle
     /// keep-alive connections after a burst of handshakes, makes no later call, and the pages
@@ -723,7 +581,6 @@ impl Core {
         // SAFETY: `mi_collect` only frees and purges this thread's allocator state.
         unsafe { libmimalloc_sys::mi_collect(released > 0) };
     }
-    /// Resolves once idle keep-alive connections are to close. They wait on it while idle.
     pub async fn until_idle_close(&self) {
         if !self.closing_idle.get() {
             self.idle_close_started.notified().await;
@@ -733,8 +590,6 @@ impl Core {
         self.closing_idle.set(true);
         self.idle_close_started.notify_waiters();
     }
-    /// Counts a connection accepted on `key` until the guard drops, so draining knows when
-    /// the core is empty and the listener's metrics count it as closed.
     fn track(self: &Rc<Self>, key: ListenerKey) -> ConnGuard {
         self.opened(key);
         ConnGuard {
@@ -742,7 +597,6 @@ impl Core {
             key,
         }
     }
-    /// The connection `info` describes, counted as [`Core::track`] counts one until it drops.
     pub(crate) fn accept(self: &Rc<Self>, info: ConnInfo) -> Accepted {
         self.opened(info.listener);
         Accepted {
@@ -762,9 +616,6 @@ impl Core {
             self.conns_closed.notify_one();
         }
     }
-    /// Stops accepting and waits for the connections to finish until the deadline. Whatever is
-    /// still open then is cut when the runtime drops. Idle keep-alive connections close at
-    /// `idle_close`; QUIC endpoints end on their own once their connections have.
     async fn drain(&self, drain: Drain) {
         self.draining.set(true);
         self.keep_alive.set(false);
@@ -831,8 +682,6 @@ impl Core {
 /// section 8.1).
 const H3_NO_ERROR: quinn_proto::VarInt = quinn_proto::VarInt::from_u32(0x100);
 
-/// How long past the shutdown deadline QUIC endpoints get to send the close of the
-/// connections they cut. The unit's stop timeout leaves seconds for it.
 const CLOSE_GRACE: Duration = Duration::from_millis(100);
 
 fn quic_config(
@@ -843,16 +692,11 @@ fn quic_config(
         .map_err(|e| io::Error::other(e.to_string()))?;
     let mut config = quinn_proto::ServerConfig::with_crypto(Arc::new(crypto));
     config
-        // With as many waiting to be accepted, the first packets of others are dropped, as a full
-        // listen queue drops a SYN. Their clients send them again.
         .max_incoming(crate::net::listen::BACKLOG as usize)
         .transport_config(crate::proto::h3::transport(server));
     Ok(config)
 }
 
-/// Closes listeners. A TCP listener's socket is closed when this returns. A QUIC endpoint
-/// stops taking new connections and keeps its socket until its open connections end, since
-/// their packets arrive on it.
 async fn close(listeners: Vec<Bound>) {
     for b in listeners {
         if let Some(endpoint) = &b.quic {
@@ -865,7 +709,6 @@ async fn close(listeners: Vec<Bound>) {
     }
 }
 
-/// Accept loop of one QUIC endpoint: a local task per incoming connection.
 async fn quic_accept_loop(core: Rc<Core>, key: ListenerKey, endpoint: Endpoint) {
     while let Some(incoming) = endpoint.accept().await {
         let guard = core.track(key);
@@ -888,9 +731,6 @@ impl Drop for ConnGuard {
     }
 }
 
-/// A downstream connection of this core, counted as open until it drops; held by the driver
-/// that serves it. Its own core and description, so a connection's task carries one copy of
-/// each.
 pub(crate) struct Accepted {
     pub core: Rc<Core>,
     pub info: ConnInfo,
@@ -902,37 +742,21 @@ impl Drop for Accepted {
     }
 }
 
-/// Messages from the control thread to a core.
 pub(crate) enum ToCore {
-    /// Install the generation, then report the listeners that could not be bound.
     Install(Arc<Generation>, oneshot::Sender<Vec<BindFailure>>),
-    /// Narrow the hold, serve the listeners it no longer covers, then report those that could
-    /// not be bound.
     Release(Hold, oneshot::Sender<Vec<BindFailure>>),
-    /// Report a descriptor of every listening socket of the core.
     Sockets(oneshot::Sender<Vec<Inherited>>),
-    /// Stop taking new connections and keep every socket, close each HTTP/1.1 connection with
-    /// its next response, then report. What follows is [`ToCore::Resume`], or
-    /// [`ToCore::Drain`] once another process accepts on the sockets.
     Pause(oneshot::Sender<()>),
-    /// Take new connections again, the ones queued since [`ToCore::Pause`] first, then report
-    /// the listeners that could not.
     Resume(oneshot::Sender<Vec<BindFailure>>),
-    /// Take the tunnels a core of the predecessor sends on this channel, until it closes it.
     Tunnels(OwnedFd),
-    /// Stop accepting, GOAWAY, finish in-flight within the deadline. With a channel to a core
-    /// of the successor, the tunnels that can move there do.
     Drain(Drain, Option<OwnedFd>),
 }
 
-/// Handle the control thread keeps per core.
 pub(crate) struct Worker {
     pub thread: std::thread::JoinHandle<()>,
     pub tx: mpsc::UnboundedSender<ToCore>,
 }
 
-/// Spawns one pinned worker per CPU. Each binds its listeners for the initial generation
-/// before reporting ready; a bind failure on any core is a start failure.
 #[cfg(test)]
 pub(crate) fn spawn_workers(
     cpus: &[usize],
@@ -941,9 +765,6 @@ pub(crate) fn spawn_workers(
     spawn_workers_with(cpus, initial, Vec::new(), Hold::Nothing)
 }
 
-/// [`spawn_workers`] for a process that was handed sockets: each core serves a listener on a
-/// socket inherited for it when there is one, and leaves the held listeners for a later
-/// [`ToCore::Release`].
 pub(crate) fn spawn_workers_with(
     cpus: &[usize],
     initial: Arc<Generation>,
@@ -1014,19 +835,15 @@ fn deal(sockets: Vec<Inherited>, cores: usize) -> Vec<Vec<Inherited>> {
     shares
 }
 
-/// Drains every core with `deadline` and joins the threads.
 pub(crate) fn stop(workers: Vec<Worker>, deadline: Instant) {
     retire(workers, Drain::stop(deadline));
 }
 
-/// Drains every core as `drain` says and joins the threads.
 pub(crate) fn retire(workers: Vec<Worker>, drain: Drain) {
     start_drain(&workers, drain, Vec::new());
     join(workers);
 }
 
-/// Tells every core to drain. `tunnels` are the channels a successor takes tunnels on, one
-/// per core in core order, or none.
 pub(crate) fn start_drain(workers: &[Worker], drain: Drain, tunnels: Vec<OwnedFd>) {
     let mut tunnels = tunnels.into_iter();
     for w in workers {
@@ -1034,15 +851,12 @@ pub(crate) fn start_drain(workers: &[Worker], drain: Drain, tunnels: Vec<OwnedFd
     }
 }
 
-/// Waits until every core has drained.
 pub(crate) fn join(workers: Vec<Worker>) {
     for w in workers {
         let _ = w.thread.join();
     }
 }
 
-/// A worker thread's body: pin, build the runtime, install, then run accept loops (one local
-/// task per listener), the snapshot mailbox, the 1s clock and the pool sweeper.
 fn worker_main(
     index: usize,
     cpu: usize,
@@ -1065,7 +879,6 @@ fn worker_main(
             return;
         }
     };
-    // Before the tasks, which are gone when it closes.
     #[cfg(target_os = "epitaph")]
     let queue = crate::net::queue::open(index, crate::net::queue::POOL);
     let local = tokio::task::LocalSet::new();
@@ -1101,21 +914,16 @@ fn worker_main(
         if let Some(cache) = &core.snapshot().cache {
             tokio::task::spawn_local(keep(cache.clone()));
         }
-        // The future the thread blocks on is polled each time any of the core's tasks is
-        // woken, so it only waits for the control task to end, and the mailbox is read by a
-        // task of its own, polled when a message arrives.
         let ended = Rc::new(Ended::default());
         tokio::task::spawn_local(control(core, rx, ended.clone()));
         ended.wait().await;
     });
 }
 
-/// Lets go of what the cache evicts, until it shuts down.
 async fn keep(cache: Rc<CoreCache>) {
     cache.local.keep().await;
 }
 
-/// Set by a core's control task when it ends, which ends the core.
 #[derive(Default)]
 struct Ended {
     done: Cell<bool>,
@@ -1130,8 +938,6 @@ impl Ended {
         }
     }
 
-    /// Ready once [`Ended::set`]. The thread's root future, polled on every wake of any of
-    /// the core's tasks: a flag test, and the waker kept once.
     fn wait(&self) -> impl Future<Output = ()> + '_ {
         std::future::poll_fn(|cx| {
             if self.done.get() {
@@ -1146,10 +952,7 @@ impl Ended {
     }
 }
 
-/// A core's mailbox: installs, releases, pauses and drains as the control thread asks, until
-/// a drain or the channel's end. Sets `ended` as it returns.
 async fn control(core: Rc<Core>, mut rx: mpsc::UnboundedReceiver<ToCore>, ended: Rc<Ended>) {
-    /// Ends the core however the task ends, unwinding included.
     struct EndOnDrop(Rc<Ended>);
     impl Drop for EndOnDrop {
         fn drop(&mut self) {
@@ -1208,13 +1011,11 @@ fn pin(cpu: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// Other systems have no affinity API this crate uses; their threads float.
 #[cfg(not(any(target_os = "linux", target_os = "epitaph")))]
 fn pin(_cpu: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// The CPUs this process may run on (systemd `CPUAffinity=`, cgroup cpusets, `taskset`).
 pub(crate) fn allowed_cpus() -> Vec<usize> {
     #[cfg(any(target_os = "linux", target_os = "epitaph"))]
     {
@@ -1235,12 +1036,8 @@ pub(crate) fn allowed_cpus() -> Vec<usize> {
     (0..n).collect()
 }
 
-/// The period of a core's [`tick`].
 pub(crate) const TICK: Duration = Duration::from_secs(1);
 
-/// Refreshes the core's clock every [`TICK`], writes the access log lines buffered since,
-/// publishes the core's metrics while its snapshot collects them, and gives back the memory
-/// the core no longer uses.
 async fn tick(core: Rc<Core>) {
     let mut every = tokio::time::interval(TICK);
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1259,10 +1056,8 @@ async fn tick(core: Rc<Core>) {
     }
 }
 
-/// Connections the sweep closes before the core's other tasks get their turn.
 const CLOSES_PER_TURN: usize = 32;
 
-/// Closes upstream connections idle past their origin's limit.
 async fn sweep(core: Rc<Core>) {
     let mut every = tokio::time::interval(Duration::from_secs(5));
     every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1271,7 +1066,6 @@ async fn sweep(core: Rc<Core>) {
         let snap = core.snapshot();
         if !snap.upstreams.origins().is_empty() {
             let mut swept = core.upstreams.sweep(&snap.upstreams, Instant::now());
-            // A close takes microseconds and a burst may have left thousands of connections.
             while !swept.is_empty() {
                 swept.truncate(swept.len().saturating_sub(CLOSES_PER_TURN));
                 tokio::task::yield_now().await;
@@ -1280,19 +1074,10 @@ async fn sweep(core: Rc<Core>) {
     }
 }
 
-/// Lets every other ready task run before an accept loop takes its next connection.
-///
-/// A core that has more to do than time for it finishes what it took before it takes more: the
-/// longer a pass over its ready tasks lasts, the fewer connections it takes a second. The rest
-/// wait in the socket's queue, where one costs a few hundred bytes. Taken at once, each would
-/// hold buffers and an origin connection for as long as it waits for its turn, and the core
-/// would do less for all of them, its caches full of connections that wait.
 async fn next_turn() {
     tokio::task::yield_now().await;
 }
 
-/// Accept loop of one TCP listener: per connection, spawn_local(TLS accept -> h1|h2 driver) or
-/// the h1 driver directly on cleartext listeners.
 async fn accept_loop(core: Rc<Core>, listener: Listener) {
     let key = listener.key;
     loop {
@@ -1303,7 +1088,6 @@ async fn accept_loop(core: Rc<Core>, listener: Listener) {
                     if core.upstreams.shed() {
                         continue;
                     }
-                    // The queue keeps the connection; retrying at once would spin.
                     warning!("core {}: accept on {}: {e}", core.index, key.addr);
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 } else {
@@ -1337,21 +1121,14 @@ pub(crate) fn out_of_resources(e: &io::Error) -> bool {
     )
 }
 
-/// The task of one cleartext connection: the HTTP/1.1 driver itself, so the task holds nothing
-/// beside it.
 fn cleartext(conn: Accepted, sock: Socket) -> impl Future<Output = ()> {
     crate::proto::h1::server::serve(conn, Transport::Plain(sock))
 }
 
-/// The task of one TLS connection.
 fn tls(conn: Accepted, sock: Socket) -> impl Future<Output = ()> {
     tls_connection(Box::pin(handshake(conn, sock)))
 }
 
-/// The future of [`tls`]. It is what every open connection carries for its
-/// whole life, so the handshake and the h2 driver are boxed, and the handshake hands the
-/// connection back rather than the task keeping it beside the driver: a task is as large as
-/// the largest future it awaits inline, plus everything it captured.
 #[expect(
     clippy::manual_async_fn,
     reason = "an async fn keeps a second copy of its arguments in its state"
@@ -1360,7 +1137,6 @@ fn tls_connection(
     handshake: Pin<Box<impl Future<Output = Option<(Accepted, Transport, Proto)>>>>,
 ) -> impl Future<Output = ()> {
     async move {
-        // Awaited by value: the handshake's block is freed once it is done.
         let Some((conn, io, proto)) = handshake.await else {
             return;
         };
@@ -1371,7 +1147,6 @@ fn tls_connection(
                     ..conn.info
                 };
                 Box::pin(crate::proto::h2::serve(conn.core.clone(), io, info)).await;
-                // The connection counts as open until here.
                 drop(conn);
             }
             _ => crate::proto::h1::server::serve(conn, io).await,
@@ -1379,7 +1154,6 @@ fn tls_connection(
     }
 }
 
-/// TLS accept under the header timeout, with the protocol ALPN chose.
 async fn handshake(conn: Accepted, sock: Socket) -> Option<(Accepted, Transport, Proto)> {
     let (config, timeout) = {
         let snap = conn.core.snapshot();
@@ -1398,8 +1172,6 @@ async fn handshake(conn: Accepted, sock: Socket) -> Option<(Accepted, Transport,
 
 #[cfg(test)]
 pub(crate) mod testing {
-    //! Test support for the runtime: plans compiled from small configs, a blocking client,
-    //! a per-thread allocation counter, and a record of what each core served.
 
     use super::*;
     use std::alloc::{GlobalAlloc, Layout, System};
@@ -1414,7 +1186,6 @@ pub(crate) mod testing {
         static ALLOC_BYTES: Cell<u64> = const { Cell::new(0) };
     }
 
-    /// Counts an allocation of `size` bytes on the calling thread.
     fn count(size: usize) {
         let _ = ALLOCS.try_with(|c| c.set(c.get() + 1));
         let _ = ALLOC_BYTES.try_with(|c| c.set(c.get() + size as u64));
@@ -1443,71 +1214,41 @@ pub(crate) mod testing {
     #[global_allocator]
     static GLOBAL: Counting = Counting;
 
-    /// Allocations made so far by the calling thread. The lib test binary has this one
-    /// counting allocator; every allocation test reads its own thread's count from here.
     pub fn thread_allocations() -> u64 {
         ALLOCS.with(Cell::get)
     }
 
-    /// Bytes the calling thread has asked of the allocator so far, a reallocation counting
-    /// its new size.
     pub fn thread_allocated_bytes() -> u64 {
         ALLOC_BYTES.with(Cell::get)
     }
 
-    /// Keeps counted sections and disruptive sections of tests apart. A counted section reads
-    /// a thread's allocations or its timing and holds a read guard, so any number run at once.
-    /// A disruptive section does something that would show in those counts on another
-    /// thread, and holds the write guard:
-    /// - raising a process signal. A signal wakes the signal driver of every runtime in the
-    ///   process, and the first to wake broadcasts it on that thread. On macOS a broadcast can
-    ///   allocate: the first one of each signal kind sets up the mutexes of tokio's watch
-    ///   channel for it (`std`'s pthread mutexes are boxed on first lock), so a counted thread
-    ///   would charge a test's signal to the requests it measures;
-    /// - keeping every CPU busy, which starves the core threads a counted section waits on.
     static DISRUPTION: RwLock<()> = RwLock::new(());
 
-    /// A counted section: no disruptive section runs until the guard drops.
     pub fn counted_section() -> RwLockReadGuard<'static, ()> {
         DISRUPTION.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A counted section of a core's allocations, entered around one more request (`settle`)
-    /// so the count the test starts from is read after it. A signal raised before the guard
-    /// can be broadcast on the core thread after the core's previous request, and a count read
-    /// from that request would charge the broadcast to the measured ones.
     pub fn counted_section_after(settle: impl FnOnce()) -> RwLockReadGuard<'static, ()> {
         let guard = counted_section();
         settle();
         guard
     }
 
-    /// A disruptive section: waits until no counted section runs, and keeps them from starting
-    /// until the guard drops.
     pub fn disruptive_section() -> RwLockWriteGuard<'static, ()> {
         DISRUPTION.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What one core has answered on one listening port.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Served {
         pub requests: u64,
-        /// Allocations the core's thread had made when it answered the latest request.
         pub allocations: u64,
-        /// Bytes those allocations asked for.
         pub allocated_bytes: u64,
-        /// Access log writes the core had made by then.
         pub log_writes: u64,
-        /// Buffers the core's thread had lent out and not had back by then.
         pub lent: usize,
     }
 
-    /// By listening port and core index, for the life of the test process. [`free_addr`]
-    /// never gives one port to two tests, so no two tests share an entry.
     static SERVED: Mutex<Vec<(u16, usize, Served)>> = Mutex::new(Vec::new());
 
-    /// Called by the HTTP/1.1 driver for every request it answers, before the response is
-    /// written.
     pub fn observe(core: &Core, info: &ConnInfo) {
         let allocations = thread_allocations();
         let allocated_bytes = thread_allocated_bytes();
@@ -1537,7 +1278,6 @@ pub(crate) mod testing {
         }
     }
 
-    /// What the core with index `core` has answered on `port`.
     pub fn served(port: u16, core: usize) -> Served {
         let all = SERVED.lock().unwrap();
         all.iter()
@@ -1545,8 +1285,6 @@ pub(crate) mod testing {
             .map_or_else(Served::default, |(_, _, served)| *served)
     }
 
-    /// A plan that listens on `addrs` and answers every host with `gen=NNNNNN\n`, its
-    /// generation.
     pub fn plan(generation: u64, addrs: &[SocketAddr]) -> Plan {
         plan_from(
             generation,
@@ -1562,7 +1300,6 @@ pub(crate) mod testing {
         )
     }
 
-    /// The plan `config` compiles to.
     pub fn plan_from(generation: u64, config: &serde_json::Value) -> Plan {
         let config =
             crate::config::parse_config(crate::config::Format::Json, config.to_string().as_bytes())
@@ -1575,8 +1312,6 @@ pub(crate) mod testing {
         }
     }
 
-    /// Core 0 of `generation`, with no listener: connections are handed to its drivers
-    /// directly.
     pub fn core(generation: &Generation) -> Rc<Core> {
         Core::new(0, generation)
     }
@@ -1589,11 +1324,6 @@ pub(crate) mod testing {
         ))
     }
 
-    /// A loopback address whose port was free a moment ago and that no other caller in this
-    /// process has been given. The kernel hands a port out again once it is free, and two
-    /// tests given one port would add up their counts in [`SERVED`], or, both listening with
-    /// SO_REUSEPORT, take each other's connections.
-    /// An origin that answers every request head on a connection with `response`.
     pub fn origin(response: &'static [u8]) -> SocketAddr {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1627,7 +1357,6 @@ pub(crate) mod testing {
         const PORTS: u32 = 20_000;
         static GIVEN: AtomicU32 = AtomicU32::new(0);
         loop {
-            // Other test processes run beside this one, and start elsewhere.
             let at = std::process::id().wrapping_mul(641);
             let at = at.wrapping_add(GIVEN.fetch_add(1, Ordering::Relaxed));
             let addr = SocketAddr::from(([127, 0, 0, 1], (10_000 + at % PORTS) as u16));
@@ -1637,8 +1366,6 @@ pub(crate) mod testing {
         }
     }
 
-    /// One response with a Content-Length, as (head, body). The connection must hold
-    /// nothing after it.
     pub fn read_response(conn: &mut impl Read) -> io::Result<(String, Vec<u8>)> {
         let mut bytes = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -1647,7 +1374,6 @@ pub(crate) mod testing {
                 break i + 4;
             }
             match conn.read(&mut chunk) {
-                // A signal a test raised was handled on this thread.
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
                 Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
@@ -1667,7 +1393,6 @@ pub(crate) mod testing {
         Ok((head, body))
     }
 
-    /// One request on a keep-alive connection; returns the generation that answered it.
     pub fn get(conn: &mut std::net::TcpStream) -> io::Result<u64> {
         conn.write_all(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")?;
         let (head, body) = read_response(conn)?;
@@ -1736,8 +1461,6 @@ mod tests {
 
     #[test]
     fn an_idle_connection_task_stays_small() {
-        // The connection future is the task state every open connection carries for its whole
-        // life; the handshake, the h2 driver and the request path must not live in it inline.
         // tokio allocates a task in steps of 128 bytes, its future plus 96 of its own: up to
         // 416 bytes of future the task takes 512.
         for (kind, size) in [
@@ -1804,7 +1527,6 @@ mod tests {
     fn each_core_thread_is_pinned_to_its_cpu() {
         let cpus = allowed_cpus().into_iter().rev().take(2).collect::<Vec<_>>();
         let workers = spawn_workers(&cpus, generation(1, &[free_addr()])).unwrap();
-        // The CPUs that the scheduler allows a thread, none for one that is gone.
         let cpus_of = |thread: libc::pid_t| -> Vec<usize> {
             // SAFETY: a zeroed cpu_set_t is the empty set, and sched_getaffinity fills the set
             // whose size is passed; every index is below that.
@@ -1944,8 +1666,6 @@ mod tests {
         assert!(lines.iter().all(|l| l["status"] == 200 && l["bytes"] == 11));
     }
 
-    /// Load for `strace -c -f` on Linux: one core, keep-alive requests from a blocking client.
-    /// `UPSTREAMER_STRACE_REQUESTS` sets the count.
     #[test]
     #[ignore = "run under strace on Linux"]
     fn strace_load() {
@@ -2061,7 +1781,6 @@ mod tests {
         answer.blocking_recv().unwrap()
     }
 
-    /// Connects and sends a request, as many times as asked.
     fn requests(addr: SocketAddr, count: usize) -> Vec<std::net::TcpStream> {
         (0..count)
             .map(|_| {
@@ -2073,7 +1792,6 @@ mod tests {
             .collect()
     }
 
-    /// Asserts that nothing answers `conn` for a while.
     fn unanswered(conn: &mut std::net::TcpStream, why: &str) {
         conn.set_read_timeout(Some(Duration::from_millis(200)))
             .unwrap();
@@ -2164,7 +1882,6 @@ mod tests {
         stop(workers, Instant::now());
     }
 
-    /// One request on `conn`: the response's head, and whether that head closes the connection.
     fn exchange(conn: &mut std::net::TcpStream) -> (String, bool) {
         std::io::Write::write_all(conn, b"GET / HTTP/1.1\r\nHost: test\r\n\r\n").unwrap();
         let (head, body) = read_response(conn).unwrap();
@@ -2219,7 +1936,6 @@ mod tests {
         ask(&before[0], ToCore::Pause);
         let mut queued = requests(addr, 32);
         unanswered(&mut queued[0], "neither set of cores accepts");
-        // The cores that paused are gone before the others accept: the queue outlives them.
         stop(before, Instant::now());
         let mut late = requests(addr, 8);
         unanswered(

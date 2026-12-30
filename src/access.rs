@@ -1,61 +1,3 @@
-//! Access logs: one JSON object per line for every finished request or tunnel of a site with an
-//! `accessLog`.
-//!
-//! # Path of a line
-//!
-//! 1. The control thread opens every log file of a generation ([`Files::open`]: append mode,
-//!    created when missing) at startup and at every reload, so the reload that follows a
-//!    logrotate rename starts a new file. A file that cannot be opened is reported in the
-//!    reload status and the lines meant for it are counted as dropped.
-//! 2. Once the pipeline knows the request's site logs, `observe::start` reads the monotonic
-//!    clock and [`request_fields`] formats the request's fields, as received, into the
-//!    exchange's arena. A site without a log does neither. Auth steps add what they found out
-//!    ([`auth_fields`]).
-//! 3. Once the response or tunnel is over, the driver calls `observe::finish` with the status
-//!    and the body bytes it sent, which writes a [`Line`]. The core's [`Writer`] appends the
-//!    whole line to its buffer for that file.
-//! 4. A buffer goes out in one `write(2)` when it passes [`FLUSH_AT`], on the core's 1 s clock
-//!    tick, before the core adopts another generation's files, and when the core stops. A
-//!    buffer only ever holds whole lines and the file is in append mode, so lines from
-//!    different cores never interleave inside a line.
-//! 5. A failed or short write drops the lines it did not write and counts them; the core
-//!    warns once a second with the count. Nothing waits for the disk.
-//!
-//! Steady state per logged request: two monotonic clock reads (vDSO, no syscall), no
-//! allocation (the arena and the buffers keep their capacity), and a share of one `write`.
-//!
-//! # Line
-//!
-//! ```text
-//! {"ts":"2026-11-14T08:49:37.123Z","remote_ip":"192.0.2.1","remote_port":51234,
-//!  "host":"example.com","method":"GET","target":"/a?b=1","proto":"HTTP/1.1",
-//!  "user_agent":"curl/8.5.0","referer":null,"auth":"passed","user":"alice","status":200,
-//!  "bytes":1234,"duration":0.000412,"upstream":"127.0.0.1:8080","cache":null}
-//! ```
-//!
-//! (one line in the file). Field order is fixed; every field is always present.
-//!
-//! - `ts`: when the response or tunnel ended, UTC, RFC 3339 with milliseconds.
-//! - `remote_ip`: the client (the peer, or the address a trusted proxy forwarded).
-//! - `remote_port`: the port of the connection's peer.
-//! - `host`: the host the site was chosen by (lowercase, without port).
-//! - `method`, `target`: as the client sent them (`target` before any rewrite or prefix strip).
-//! - `proto`: `HTTP/1.0`, `HTTP/1.1`, `HTTP/2` or `HTTP/3`.
-//! - `user_agent`, `referer`: the request's first such field as received, or `null`.
-//! - `auth`: what came of the last auth step the request met
-//!   ([`AuthResult`](crate::exchange::AuthResult)), or `null`.
-//! - `user`: who the last auth step that told said the user is ([`Auth::user`](crate::exchange::Auth)),
-//!   or `null`.
-//! - `status`: the status sent; 101 for a tunnel.
-//! - `bytes`: body bytes sent after the response head (on HTTP/1.1 as framed on the wire,
-//!   chunk syntax included); for a tunnel, the bytes relayed to the client.
-//! - `duration`: seconds from the site's choice to the end of the response or tunnel.
-//! - `upstream`: the origin (`host:port`) of the last proxy step that ran, or `null`.
-//! - `cache`: how a cached proxy step answered ([`CacheResult`]), or `null`.
-//!
-//! Strings are JSON strings: `"` and `\` escaped, control bytes as `\u00XX`, each invalid
-//! UTF-8 sequence as `�`.
-
 use crate::exchange::{ASpan, CacheResult, Exchange};
 use crate::msg::{Status, Version};
 use crate::plan::LogId;
@@ -67,19 +9,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// A buffer is written once it holds this many bytes.
 pub(crate) const FLUSH_AT: usize = 32 * 1024;
-/// What a buffer reserves on its first line: room past [`FLUSH_AT`] for one more line of
-/// ordinary size, so a buffer does not grow in the steady state.
 const CAPACITY: usize = 64 * 1024;
 
-/// The open files of one generation's access logs, by [`LogId`].
 #[derive(Debug, Default)]
 pub(crate) struct Files {
     files: Box<[Option<File>]>,
 }
 
-/// A log file that could not be opened.
 #[derive(Debug)]
 pub(crate) struct OpenFailure {
     pub path: PathBuf,
@@ -87,8 +24,6 @@ pub(crate) struct OpenFailure {
 }
 
 impl Files {
-    /// Opens `paths` (the plan's `access_logs`) for appending, creating missing files. A path
-    /// that fails is reported and stays closed; its lines are dropped until a reload opens it.
     pub fn open(paths: &[PathBuf]) -> (Files, Vec<OpenFailure>) {
         let mut failures = Vec::new();
         let files = paths
@@ -116,8 +51,6 @@ impl Files {
     }
 }
 
-/// Formats the request's fields into the arena while they are still as the client sent them:
-/// the middle of its line, from `remote_ip` to `user`.
 pub(crate) fn request_fields(ex: &mut Exchange) -> ASpan {
     let Exchange {
         req,
@@ -149,10 +82,8 @@ pub(crate) fn request_fields(ex: &mut Exchange) -> ASpan {
     })
 }
 
-/// The end of [`request_fields`], for a request that met no auth step.
 const NO_AUTH: &[u8] = b",\"auth\":null,\"user\":null";
 
-/// `request`, which [`request_fields`] formatted, with what auth steps found out.
 pub(crate) fn auth_fields(ex: &mut Exchange, request: ASpan) -> ASpan {
     let Exchange { arena, auth, .. } = ex;
     let Some(auth) = auth else {
@@ -169,17 +100,12 @@ pub(crate) fn auth_fields(ex: &mut Exchange, request: ASpan) -> ASpan {
     })
 }
 
-/// One line's fields.
 pub(crate) struct Line<'a> {
-    /// Since the Unix epoch.
     pub ts: Duration,
-    /// What [`request_fields`] formatted.
     pub request: &'a [u8],
     pub status: Status,
     pub bytes: u64,
     pub duration: Duration,
-    /// The host and port of the origin of the last proxy attempt: for a discovered origin,
-    /// the pod's own address.
     pub upstream: Option<(&'a str, u16)>,
     pub cache: Option<CacheResult>,
 }
@@ -226,13 +152,10 @@ impl Line<'_> {
     }
 }
 
-/// A core's log buffers: one per file of the generation it serves, holding whole lines.
 #[derive(Default)]
 pub(crate) struct Writer {
     files: RefCell<Arc<Files>>,
     pending: RefCell<Vec<Vec<u8>>>,
-    /// The line of a request that started under an earlier generation's files, written to
-    /// those files at once (they are open as long as that request's snapshot lives).
     scratch: RefCell<Vec<u8>>,
     dropped: Cell<u64>,
     writes: Cell<u64>,
@@ -245,7 +168,6 @@ impl Writer {
         writer
     }
 
-    /// Appends the line `line` writes for `log` of `files`, the files the request ran under.
     pub(crate) fn append(&self, files: &Arc<Files>, log: LogId, line: impl FnOnce(&mut Vec<u8>)) {
         let Some(file) = files.get(log) else {
             self.dropped.set(self.dropped.get() + 1);
@@ -268,7 +190,6 @@ impl Writer {
         }
     }
 
-    /// Writes what is pending and serves `files` from now on. A no-op for the files it serves.
     pub fn adopt(&self, files: &Arc<Files>) {
         if Arc::ptr_eq(files, &self.files.borrow()) {
             return;
@@ -280,7 +201,6 @@ impl Writer {
             .resize_with(files.files.len(), Vec::new);
     }
 
-    /// Writes every buffer that holds a line.
     pub fn flush(&self) {
         let files = self.files.borrow();
         for (i, buf) in self.pending.borrow_mut().iter_mut().enumerate() {
@@ -292,7 +212,6 @@ impl Writer {
         }
     }
 
-    /// One `write(2)` of `buf`, which then is empty. The lines it did not write are dropped.
     fn write(&self, mut file: &File, buf: &mut Vec<u8>) {
         self.writes.set(self.writes.get() + 1);
         let lost = match file.write(buf) {
@@ -306,12 +225,10 @@ impl Writer {
         buf.clear();
     }
 
-    /// Lines dropped since the last call.
     pub fn take_dropped(&self) -> u64 {
         self.dropped.replace(0)
     }
 
-    /// `write(2)` calls so far.
     #[cfg(test)]
     pub fn writes(&self) -> u64 {
         self.writes.get()
@@ -319,7 +236,6 @@ impl Writer {
 }
 
 impl Drop for Writer {
-    /// A stopping core writes what it holds.
     fn drop(&mut self) {
         self.flush();
     }
@@ -334,7 +250,6 @@ fn proto(version: Version) -> &'static [u8] {
     }
 }
 
-/// `YYYY-MM-DDTHH:MM:SS.mmmZ`.
 fn push_ts(out: &mut Vec<u8>, since_epoch: Duration) {
     let secs = since_epoch.as_secs() as i64;
     let (year, month, day) = crate::runtime::civil(secs.div_euclid(86_400));
@@ -356,15 +271,12 @@ fn push_opt(out: &mut Vec<u8>, value: Option<&[u8]>) {
     }
 }
 
-/// `bytes` as a JSON string, quotes included.
 fn push_str(out: &mut Vec<u8>, bytes: &[u8]) {
     out.push(b'"');
     push_escaped(out, bytes);
     out.push(b'"');
 }
 
-/// The inside of a JSON string for `bytes`: `"` and `\` escaped, control bytes (and DEL) as
-/// `\u00XX`, and each invalid UTF-8 sequence as `�`, so any request bytes make valid JSON.
 fn push_escaped(out: &mut Vec<u8>, bytes: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for chunk in bytes.utf8_chunks() {

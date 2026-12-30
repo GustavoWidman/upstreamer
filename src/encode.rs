@@ -1,18 +1,3 @@
-//! Dynamic compression (`encode` steps). Decided once per response, in `pipeline::finalize`,
-//! from the request's `encode` set and the response head: never when the response already has
-//! Content-Encoding, has `Cache-Control: no-transform`, is not compressible, is shorter than
-//! 512 bytes (when the length is known), has no body (204, 304), or is `text/event-stream`.
-//! Otherwise the answer varies on Accept-Encoding, and is compressed unless the client accepts
-//! none of the set, it is a 206, or the request has an If-Match. A HEAD gets the fields its GET
-//! would, without compressing.
-//!
-//! Streaming: each input chunk is compressed and flushed as it comes (zstd `flush`, gzip sync
-//! flush), so a slow stream is never held back. Immutable files are compressed once per core
-//! and cached in the catalog instead.
-//!
-//! Compressor contexts are large (zstd level 3 holds about 3 MiB, deflate about 300 KiB), so
-//! each core keeps a few idle ones per coding and a stream takes one instead of allocating.
-
 use crate::body::Body;
 use crate::config::EncodingName;
 use crate::msg::{Known, RequestHead, ResponseHead, Status};
@@ -49,7 +34,6 @@ impl Encoding {
             Encoding::Gzip => b"gzip",
         }
     }
-    /// Sidecar file extension for precompressed files.
     pub fn sidecar(self) -> &'static [u8] {
         match self {
             Encoding::Br => b".br",
@@ -57,21 +41,17 @@ impl Encoding {
             Encoding::Gzip => b".gz",
         }
     }
-    /// Whether a response can be compressed with it on the fly. Brotli is served only from
-    /// precompressed sidecars.
     fn dynamic(self) -> bool {
         matches!(self, Encoding::Zstd | Encoding::Gzip)
     }
 }
 
-/// Encodings allowed for dynamic compression, in preference order (at most 3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct EncodingSet {
     order: [Option<Encoding>; 3],
 }
 
 impl EncodingSet {
-    /// The set in the given preference order; a repeated encoding keeps its first position.
     pub fn new(list: impl IntoIterator<Item = Encoding>) -> EncodingSet {
         let mut set = EncodingSet::default();
         let mut n = 0;
@@ -86,33 +66,20 @@ impl EncodingSet {
     pub fn is_empty(&self) -> bool {
         self.order[0].is_none()
     }
-    /// In preference order.
     pub fn iter(&self) -> impl Iterator<Item = Encoding> + '_ {
         self.order.iter().map_while(|e| *e)
     }
 }
 
-/// Responses with a known length below this are sent as they are: the coding's framing
-/// would eat most of the gain.
 const MIN_LENGTH: u64 = 512;
 
-/// What dynamic compression makes of one response.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Decision {
-    /// Sent as it is, whatever the client accepts.
     Unchanged,
-    /// Sent as it is to this client, though another Accept-Encoding would get it compressed:
-    /// the answer varies on Accept-Encoding (RFC 9110 §12.5.5).
     Identity,
     Encode(Encoding),
 }
 
-/// Whether and how to compress a response dynamically (see the module docs for what is never
-/// compressed). A HEAD is decided as its GET would be, so it shows the GET's fields. A 206 is
-/// never compressed, but a request for the whole resource could be, however short the range
-/// sent. Nor is the answer to an If-Match: the handler compared its tag with the
-/// representation it gave, which is the one to send (RFC 9110 §13.1.1). Pure; called once per
-/// response by `pipeline::finalize`.
 pub(crate) fn decide(
     set: EncodingSet,
     req: &RequestHead,
@@ -141,7 +108,6 @@ pub(crate) fn decide(
     }
 }
 
-/// The coding `set` and the client's Accept-Encoding agree on, if any.
 fn negotiated(set: EncodingSet, req: &RequestHead) -> Option<Encoding> {
     let offered: SmallVec<Encoding, 3> = set.iter().collect();
     crate::files::negotiate::pick_encoding(
@@ -151,12 +117,6 @@ fn negotiated(set: EncodingSet, req: &RequestHead) -> Option<Encoding> {
     )
 }
 
-/// [`wrap`] gives a compressed response the strong tag `"<tag>-<coding>"`, which neither the
-/// file server nor an origin knows. A strong If-None-Match ending in the suffix of the coding
-/// this request negotiates goes to them as the tag they gave, `"<tag>"`, so a revalidation of
-/// the compressed answer can still end in 304. Only the field's last tag is looked at, as Caddy
-/// does. Returns the coding whose suffix came off: the client holds that coding's
-/// representation, which a 304 then names ([`revalidated`]).
 pub(crate) fn strip_etag_suffix(set: EncodingSet, req: &mut RequestHead) -> Option<Encoding> {
     let value = req.fields.get(Known::IfNoneMatch)?;
     if value.starts_with(b"W/") || set.is_empty() {
@@ -182,9 +142,6 @@ pub(crate) fn revalidated(encoding: Encoding, head: &mut ResponseHead) {
     head.vary_accept_encoding = true;
 }
 
-/// Whether a Content-Type names a media type worth compressing: text (except event streams,
-/// which must reach the client unbuffered and are left to the origin), the structured-syntax
-/// `+json` and `+xml` types, and the uncompressed application, image and font formats.
 fn compressible(content_type: &[u8]) -> bool {
     let essence = content_type
         .split(|&b| b == b';')
@@ -239,16 +196,6 @@ fn compressible(content_type: &[u8]) -> bool {
     table.iter().any(|t| is(subtype, t))
 }
 
-/// Wraps `body` in a compressor for `encoding`, and edits `head` to match: sets
-/// Content-Encoding, drops Content-Length and Accept-Ranges, gives a strong ETag the coding as
-/// a suffix (`"<tag>-gzip"`, as Caddy does, so each representation keeps a strong tag of its
-/// own), and sets `vary_accept_encoding`.
-///
-/// A body already in memory is compressed here in one frame, so it keeps an exact length;
-/// any other body is compressed chunk by chunk as it is read. For a HEAD (`head_only`) nothing
-/// is compressed: the body becomes an empty stream of unknown length, so no driver announces
-/// the identity length for the encoded representation. `head` and `body` are left as they
-/// were when no compressor can be had (brotli, or a failed context allocation).
 pub(crate) fn wrap(
     encoding: Encoding,
     body: Body,
@@ -270,7 +217,6 @@ pub(crate) fn wrap(
             encoder,
         }));
     }
-    // A body in memory gives its compressor back before this returns.
     let held = !matches!(body, Body::Empty | Body::Bytes(_));
     let Some(mut encoder) = Encoder::take(encoding, held) else {
         return body;
@@ -290,20 +236,16 @@ pub(crate) fn wrap(
     body
 }
 
-/// `body` compressed in one frame, unless no compressor can be had.
 pub(crate) fn whole(encoding: Encoding, body: &[u8]) -> Option<Bytes> {
     Encoder::take(encoding, false)?.whole(body).ok()
 }
 
-/// `body` compressed as it is read, unless no compressor can be had. No client's pace decides how
-/// long that takes, so it is not one of the streams that a core may have at once.
 pub(crate) fn stream(encoding: Encoding, body: Body) -> Option<Body> {
     let encoder = Encoder::take(encoding, false)?;
     let inner = body;
     Some(Body::Encoded(Box::new(EncodedBody { inner, encoder })))
 }
 
-/// Edits `head` to be that of the response in `encoding`.
 pub(crate) fn encoded_head(encoding: Encoding, head: &mut ResponseHead) {
     head.fields
         .set_known(Known::ContentEncoding, encoding.token());
@@ -319,7 +261,6 @@ pub(crate) fn encoded_head(encoding: Encoding, head: &mut ResponseHead) {
     head.vary_accept_encoding = true;
 }
 
-/// A strong ETag `"<tag>"` becomes `"<tag>-<coding>"`.
 fn suffix_etag(encoding: Encoding, head: &mut ResponseHead) {
     if let Some(etag) = head.fields.get(Known::ETag)
         && let Some(tag) = etag.strip_suffix(b"\"")
@@ -334,16 +275,8 @@ fn suffix_etag(encoding: Encoding, head: &mut ResponseHead) {
     }
 }
 
-/// Idle compressors kept per core and per coding. Bounds the memory a burst of compressed
-/// streams leaves behind (about 3 MiB per zstd context) while keeping steady traffic
-/// allocation-free.
 const IDLE_PER_CODING: usize = 4;
 
-/// Compressors that clients hold at once per core, per coding. A body that streams keeps its compressor
-/// until its last byte is taken, and the client decides how fast it takes them and how many
-/// streams it opens, so without a bound the compressors of slow streams add up to whatever
-/// memory the host has: each holds about 3 MiB for zstd and 300 KiB for gzip. Past the bound
-/// a response goes out as it is, uncompressed.
 const LIVE_ZSTD: usize = 32;
 const LIVE_GZIP: usize = 256;
 
@@ -361,7 +294,6 @@ thread_local! {
 struct Idle {
     zstd: Vec<(CCtx<'static>, BytesMut)>,
     gzip: Vec<(Compress, BytesMut)>,
-    /// Compressors that clients hold.
     live_zstd: usize,
     live_gzip: usize,
 }
@@ -371,28 +303,16 @@ const GZIP_LEVEL: u32 = 5;
 enum Codec {
     Zstd(CCtx<'static>),
     Gzip(Compress),
-    /// The final frame was produced; the context went back to the idle list.
     Finished,
 }
 
-/// Streaming compressor state. zstd at its default level 3, whose window for a stream of
-/// unknown length is 2 MiB, under the 8 MiB cap HTTP decoders may enforce (RFC 9659); gzip
-/// level 5; br only from sidecars.
-///
-/// Output is written into one `BytesMut` and split off per chunk, so once a chunk has been
-/// written and dropped, the next one reuses its memory.
 pub(crate) struct Encoder {
     codec: Codec,
     out: BytesMut,
-    /// It counts as one that a client holds.
     held: bool,
 }
 
 impl Encoder {
-    /// A compressor in its initial state, from this core's idle list when it has one. `None`
-    /// for brotli, when zstd cannot allocate a context, or when the compressor would be
-    /// `held` for as long as a client takes to read, and the core has as many of those as it
-    /// allows ([`LIVE_ZSTD`], [`LIVE_GZIP`]).
     fn take(encoding: Encoding, held: bool) -> Option<Encoder> {
         let (codec, out) = IDLE.with_borrow_mut(|idle| {
             let taken = match encoding {
@@ -415,7 +335,6 @@ impl Encoder {
             }
             Some(taken)
         })?;
-        // In use from here: dropping the encoder, on any path, releases it.
         let mut encoder = Encoder { codec, out, held };
         match &mut encoder.codec {
             Codec::Zstd(cctx) => {
@@ -427,19 +346,15 @@ impl Encoder {
         Some(encoder)
     }
 
-    /// Compresses `input` and flushes, so the returned bytes decode to all of `input`.
     fn chunk(&mut self, input: &[u8]) -> io::Result<Bytes> {
         self.run(input, Flush::Block)?;
         Ok(self.out.split().freeze())
     }
 
-    /// Ends the stream; the returned bytes close the frame. The compressor goes back to the
-    /// idle list, and every later call fails.
     fn finish(&mut self) -> io::Result<Bytes> {
         self.end(&[])
     }
 
-    /// A complete stream holding `input`, in one frame.
     fn whole(&mut self, input: &[u8]) -> io::Result<Bytes> {
         self.end(input)
     }
@@ -507,13 +422,10 @@ impl Encoder {
         }
     }
 
-    /// Hands the context and the output buffer to this core's idle list. The buffer keeps
-    /// whatever allocation the chunks already split off it still share.
     fn release(&mut self) {
         let mut out = std::mem::take(&mut self.out);
         out.clear();
         let codec = std::mem::replace(&mut self.codec, Codec::Finished);
-        // `try_with`: an encoder dropped while the thread's locals are torn down just frees.
         let _ = IDLE.try_with(|idle| {
             let mut idle = idle.borrow_mut();
             match codec {
@@ -536,8 +448,6 @@ impl Encoder {
 }
 
 impl Drop for Encoder {
-    /// A stream dropped before its end (client gone, upstream failed) still returns its
-    /// compressor; `take` resets it.
     fn drop(&mut self) {
         self.release();
     }
@@ -545,14 +455,10 @@ impl Drop for Encoder {
 
 #[derive(Clone, Copy)]
 enum Flush {
-    /// Everything given so far becomes decodable.
     Block,
-    /// The stream ends.
     End,
 }
 
-/// Extends `out` by `room` writable bytes and returns where they start. Reuses the buffer's
-/// allocation when every chunk split off it has been dropped.
 fn grow(out: &mut BytesMut, room: usize) -> usize {
     let start = out.len();
     out.resize(start + room, 0);
@@ -569,8 +475,6 @@ pub(crate) struct EncodedBody {
 }
 
 impl EncodedBody {
-    /// The next compressed chunk: reads one chunk of `inner`, compresses it and flushes, so
-    /// every input chunk produces output before the next read. `None` after the final frame.
     pub async fn next_chunk(&mut self, core: &crate::runtime::Core) -> io::Result<Option<Bytes>> {
         loop {
             if self.encoder.finished() {
@@ -1043,8 +947,6 @@ mod tests {
         zstd::stream::decode_all(data).expect("valid zstd")
     }
 
-    /// Incremental reference decoders: `feed` returns everything decodable from the bytes
-    /// given so far, `ended` whether the stream's final frame was seen whole.
     enum Decoder {
         Zstd(DCtx<'static>, bool),
         Gzip(flate2::Decompress, bool),
@@ -1154,8 +1056,6 @@ mod tests {
         }
     }
 
-    /// Deterministic text-like data: words from a small vocabulary picked by an LCG, so it
-    /// compresses like markup rather than like zeros.
     fn text(len: usize, seed: u64) -> Vec<u8> {
         const WORDS: &[&[u8]] = &[
             b"<div class=\"post\">",
@@ -1249,9 +1149,6 @@ mod tests {
         }
     }
 
-    /// A body that streams holds its compressor until its end, and its client decides when
-    /// that is. The compressors in use on a core are bounded, a response past the bound goes
-    /// out as it is, and a compressor that finished or was dropped makes room.
     #[test]
     fn compressors_in_use_are_bounded_per_core() {
         for (encoding, most) in [(Zstd, LIVE_ZSTD), (Gzip, LIVE_GZIP)] {
@@ -1261,7 +1158,6 @@ mod tests {
                 })
                 .collect();
             assert!(Encoder::take(encoding, true).is_none(), "{encoding:?}");
-            // One that no client holds is had beside them, and leaves them theirs.
             drop(stream(encoding, Body::Empty).expect("a compressor"));
             assert!(Encoder::take(encoding, true).is_none(), "{encoding:?}");
 
@@ -1283,7 +1179,6 @@ mod tests {
                 [b"content-type"],
                 "{encoding:?}: the head is as it was"
             );
-            // A body in memory holds no compressor past its `wrap`, so it is still compressed.
             let in_memory = Body::Bytes(Bytes::from(text(4096, 1)));
             let _compressed = wrap(encoding, in_memory, &mut head, false);
             assert_eq!(

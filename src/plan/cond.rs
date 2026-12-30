@@ -1,6 +1,3 @@
-//! Compiled matchers. A boolean tree over a handful of typed tests; the evaluator is in
-//! `route.rs` because it needs the request, the regex caches and the file catalog.
-
 use super::{FileProbe, RegexId, Template};
 use crate::msg::{HeaderName, Method};
 
@@ -8,7 +5,6 @@ use crate::msg::{HeaderName, Method};
 pub(crate) enum Cond {
     All(Box<[Cond]>),
     Any(Box<[Cond]>),
-    /// None of them holds.
     None(Box<[Cond]>),
     Test(Test),
 }
@@ -16,23 +12,19 @@ pub(crate) enum Cond {
 #[derive(Debug)]
 pub(crate) enum Test {
     Path(PathPatterns),
-    /// Captures (if the step uses `{re.N}`) are copied into the exchange's arena on a match.
     PathRegex {
         regex: RegexId,
         captures: bool,
     },
     Method(MethodSet),
-    /// Globs over the field values joined with ", ". An absent field never matches.
     Header {
         name: HeaderName,
         globs: Box<[Glob]>,
     },
-    /// A regex over the field values joined with ", ". An absent field never matches.
     HeaderRegex {
         name: HeaderName,
         regex: RegexId,
     },
-    /// Some value of `key` (both percent-decoded) is one of `values`.
     Query {
         key: Box<[u8]>,
         values: Box<[Box<[u8]>]>,
@@ -51,8 +43,6 @@ pub(crate) enum Test {
 }
 
 impl Test {
-    /// Relative cost, so the compiler can order an `All` cheapest first: byte compares, then
-    /// header scans and template expansions, then regexes, then file system probes.
     pub(crate) fn cost(&self) -> u8 {
         match self {
             Test::Path(_) | Test::Method(_) | Test::After(_) => 0,
@@ -74,17 +64,11 @@ impl Cond {
     }
 }
 
-/// Path patterns split by shape at compile time so the common ones are a slice compare.
-/// Paths match ASCII case-insensitively, as Caddy's `path` matcher does: `/API/sync` takes
-/// the `/api/*` route, and `/_MD/x` is refused like `/_md/x`.
 #[derive(Debug, Default)]
 pub(crate) struct PathPatterns {
     pub exact: Box<[Box<[u8]>]>,
-    /// `/api/*` -> `/api/`
     pub prefix: Box<[Box<[u8]>]>,
-    /// `*.etag` -> `.etag`
     pub suffix: Box<[Box<[u8]>]>,
-    /// Anything with an inner `*`.
     pub glob: Box<[Glob]>,
 }
 
@@ -102,7 +86,6 @@ impl PathPatterns {
     }
 }
 
-/// A `*`-only glob, split at the stars.
 #[derive(Debug)]
 pub(crate) struct Glob {
     pub pieces: Box<[Box<[u8]>]>,
@@ -111,7 +94,6 @@ pub(crate) struct Glob {
 }
 
 impl Glob {
-    /// `*` matches any run of bytes, `/` included; nothing else is special.
     pub fn new(pattern: &[u8]) -> Glob {
         let pieces: Vec<Box<[u8]>> = pattern
             .split(|&b| b == b'*')
@@ -129,7 +111,6 @@ impl Glob {
         self.matches_with(s, false)
     }
 
-    /// `fold`: compare ASCII letters case-insensitively.
     pub fn matches_with(&self, s: &[u8], fold: bool) -> bool {
         let starts = |s: &[u8], p: &[u8]| s.len() >= p.len() && eq(&s[..p.len()], p, fold);
         let mut pieces = &*self.pieces;
@@ -143,7 +124,6 @@ impl Glob {
                     rest = &rest[first.len()..];
                     pieces = tail;
                 }
-                // A pattern with no star and no bytes matches only the empty string.
                 None => return rest.is_empty(),
             }
         }
@@ -188,7 +168,6 @@ fn eq(a: &[u8], b: &[u8], fold: bool) -> bool {
     }
 }
 
-/// Bit per [`crate::msg::Method`]; `Other` methods are matched by name in `others`.
 #[derive(Debug, Default)]
 pub(crate) struct MethodSet {
     pub bits: u16,

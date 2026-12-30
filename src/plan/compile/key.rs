@@ -1,15 +1,8 @@
-//! Request keys, for `balance.hash` and `limit.key`.
-
 use super::{Compiler, Where};
 use crate::plan::KeyPlan;
 use crate::plan::template::{Captures, Placeholder, Scope};
 
 impl Compiler<'_> {
-    /// Parses a key template and specialises it: exactly `{remote_host}` -> `RemoteHost`,
-    /// exactly `{remote_net}` -> `RemoteNet`, exactly `{header.Name}` -> `Header`, a constant
-    /// -> `Const(hash)`, else `Template`.
-    /// A key reads the request alone: `{re.N}` and `{err.*}` are errors, and so is a constant
-    /// that is empty (a key that never exists).
     pub(super) fn key(&mut self, src: &str, at: &Where, scope: &mut Scope<'_>) -> Option<KeyPlan> {
         let mut own = Scope {
             vars: &mut *scope.vars,

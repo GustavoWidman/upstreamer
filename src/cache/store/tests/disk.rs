@@ -1,12 +1,9 @@
-//! A store with its bodies on disk.
-
 use super::super::disk::thread::Thread;
 use super::super::disk::{Disk, Job};
 use super::*;
 use std::path::Path;
 use std::sync::mpsc;
 
-/// Large enough that a body of 1 MiB is no more than an eighth of it.
 const SIZE: usize = 8 * MIB;
 
 fn open_in(dir: &Path) -> Arc<Store<u32>> {
@@ -62,7 +59,6 @@ pub(super) fn eventually(what: &str, condition: impl Fn() -> bool) {
     }
 }
 
-/// Runs `work` on the disk thread, after the jobs before it.
 fn on_thread<T: Send + 'static>(
     store: &Arc<Store<u32>>,
     work: impl FnOnce(&mut Thread<u32>, &Arc<Store<u32>>) -> T + Send + 'static,
@@ -76,12 +72,10 @@ fn on_thread<T: Send + 'static>(
     told.recv_timeout(Duration::from_secs(20)).unwrap()
 }
 
-/// Waits until everything asked for so far is done.
 pub(super) fn flush(store: &Arc<Store<u32>>) {
     on_thread(store, |_, _| ());
 }
 
-/// Evicts the oldest file that can go.
 pub(super) fn evict(store: &Arc<Store<u32>>) {
     on_thread(store, |thread, store| {
         thread.evict(store);
@@ -96,7 +90,6 @@ impl Kept {
         self.dir.as_ref().unwrap().path()
     }
 
-    /// The segments in the directory, by name.
     pub(super) fn segments(&self) -> Vec<std::path::PathBuf> {
         let entries = std::fs::read_dir(self.path()).unwrap();
         let paths = entries.map(|entry| entry.unwrap().path());
@@ -112,7 +105,6 @@ pub(super) fn pattern(uri: u64, len: usize) -> Vec<u8> {
     (0..len).map(|i| (i as u64 / 7 + uri) as u8).collect()
 }
 
-/// Looks a body up as a request does: a small one is read first.
 fn body_of(local: &Local<u32>, uri: u64) -> Option<bytes::Bytes> {
     loop {
         let found = get(local, uri)?;
@@ -163,7 +155,6 @@ fn a_core_holds_a_bounded_amount_of_small_bodies() {
     let store = store();
     let local = Local::new(store.clone());
     let mut held = Vec::new();
-    // The same few objects, whose pages are dropped in between so that each is read again.
     put_all(&store, 0..40, SMALL_BODY);
     for _ in 0..8 {
         for uri in 0..40 {
@@ -175,7 +166,6 @@ fn a_core_holds_a_bounded_amount_of_small_bodies() {
     assert!(held.iter().all(|&bytes| bytes <= 8 * MIB), "{held:?}");
 }
 
-/// Each file is made once, and what it held is read from it for as long as someone does.
 #[test]
 fn a_file_that_is_evicted_is_unlinked_and_read_to_its_end() {
     let store = store();
@@ -187,7 +177,6 @@ fn a_file_that_is_evicted_is_unlinked_and_read_to_its_end() {
     let sending = object.body();
     drop(object);
     let mut seen = std::collections::HashSet::new();
-    // Several times the size, with the first body being sent all the while.
     for uri in 1..150 {
         finish(lead(&store, uri), b"head", &pattern(uri, 200_000));
         local.sweep();
@@ -230,13 +219,11 @@ fn used_objects_move_to_the_youngest_file_and_the_rest_goes() {
     assert_eq!(store.stats().objects + store.stats().evictions, 100);
 }
 
-/// Its pages are what keeps an evicted file open, and nobody may ask for them again.
 #[test]
 fn the_cores_let_go_of_a_file_as_soon_as_it_is_evicted() {
     let store = store();
     put_all(&store, 0..100, 10_000);
     let local = Local::new(store.clone());
-    // There is room for these in the youngest file.
     for uri in 0..3 {
         get(&local, uri).unwrap();
     }
@@ -247,7 +234,6 @@ fn the_cores_let_go_of_a_file_as_soon_as_it_is_evicted() {
         let evicting = async {
             moment().await;
             on_thread(&store, |thread, store| assert!(thread.evict(store)));
-            // The core has looked at its pages before the objects move.
             moment().await;
             on_thread(&store, |thread, store| {
                 while thread.moving.is_some() {
@@ -267,7 +253,6 @@ fn the_cores_let_go_of_a_file_as_soon_as_it_is_evicted() {
     });
 }
 
-/// Each long body has a file of its own, which is open as long as it is there.
 #[test]
 fn files_go_by_number_too() {
     let dir = tempfile::tempdir().unwrap();
@@ -305,7 +290,6 @@ fn files_go_by_number_too() {
     store.stop(Duration::from_secs(20));
     drop(store);
 
-    // The next process may have fewer. The oldest go.
     let store = few(8);
     assert!(open_files(&store) <= 8);
     eventually("there is room for the next", || open_files(&store) == 7);
@@ -314,7 +298,6 @@ fn files_go_by_number_too() {
     store.shutdown();
 }
 
-/// The file that bodies are added to is a 32nd of the size it was made for.
 #[test]
 fn a_file_made_for_a_larger_store_makes_way() {
     for size in [8 * MIB, 64 * MIB] {
@@ -329,7 +312,6 @@ fn a_file_made_for_a_larger_store_makes_way() {
         eventually("something is stored again", || {
             finish(lead(&store, 10), b"head", &pattern(10, 400_000))
         });
-        // More than the first file has room for.
         for uri in 100..300 {
             settle(&store);
             assert!(finish(lead(&store, uri), b"head", &pattern(uri, 100_000)));
@@ -340,8 +322,6 @@ fn a_file_made_for_a_larger_store_makes_way() {
     }
 }
 
-/// A core that has not looked at its pages yet keeps an evicted file open. To evict another for each
-/// would empty the store.
 #[test]
 fn few_files_are_evicted_while_none_is_let_go_of() {
     let dir = tempfile::tempdir().unwrap();
@@ -367,7 +347,6 @@ fn few_files_are_evicted_while_none_is_let_go_of() {
     store.shutdown();
 }
 
-/// Bodies that arrive slowly hold files that nobody can evict.
 #[test]
 fn unfinished_bodies_take_few_of_the_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -389,8 +368,6 @@ fn unfinished_bodies_take_few_of_the_files() {
     store.shutdown();
 }
 
-/// A page that a core makes has the epoch that ends with the next change. So it has to be made
-/// from a store that is open in that epoch.
 #[test]
 fn a_lookup_does_not_outlive_the_handover_it_ran_into() {
     let store = store();
@@ -402,7 +379,6 @@ fn a_lookup_does_not_outlive_the_handover_it_ran_into() {
         let local = Local::new(other);
         (has(&local, "/a"), has(&local, "/a"))
     });
-    // It waits for the lock.
     std::thread::sleep(Duration::from_millis(100));
     store.enter(Phase::Open, Phase::HandedOver);
     shard.bump();
@@ -410,7 +386,6 @@ fn a_lookup_does_not_outlive_the_handover_it_ran_into() {
     assert_eq!(core.join().unwrap(), (false, false));
 }
 
-/// The two clocks: what has just moved in memory is not unused to the disk.
 #[test]
 fn an_eviction_from_memory_does_not_make_an_object_unused_on_disk() {
     let store = store();
@@ -426,14 +401,12 @@ fn an_eviction_from_memory_does_not_make_an_object_unused_on_disk() {
     assert!(slot.body == body, "the body stays where it is");
 }
 
-/// A client that asks for long bodies and leaves costs nobody else a stored response.
 #[test]
 fn a_long_body_that_is_given_up_evicts_nothing_and_leaves_no_file() {
     let store = store();
     let local = Local::new(store.clone());
     put_all(&store, 0..60, 60_000);
     let (before, files) = (store.stats(), store.segments());
-    // The longest there may be: a file of its own, written as it comes.
     let len = store.largest() - 100;
     assert!(store.disk.as_ref().unwrap().is_long(MIB));
     for _ in 0..20 {
@@ -478,7 +451,6 @@ fn a_long_body_holds_no_more_memory_than_what_is_not_written_yet() {
     }
     assert!(publish(guard, every));
     assert!(get(&local, 3).unwrap().bytes() == body);
-    // Another one of the length that all unfinished ones may have together.
     let most = store.largest() - 7;
     let mut first = lead(&store, 4);
     assert!(first.head(b"head", 7, Some(most)));
@@ -490,7 +462,6 @@ fn a_long_body_holds_no_more_memory_than_what_is_not_written_yet() {
     assert!(third.head(b"head", 7, Some(MIB)));
 }
 
-/// Leaves a segment that has been read or written without success to the thread.
 fn break_segment(local: &Local<u32>, uri: u64) {
     let object = get(local, uri).unwrap();
     let file = object.slot.body.segment.file().unwrap();
@@ -503,15 +474,12 @@ fn break_segment(local: &Local<u32>, uri: u64) {
         .unwrap();
 }
 
-/// To a lookup and to the question for a role alike, or a request would go from one to the other
-/// and back.
 #[test]
 fn an_object_that_cannot_be_read_is_absent() {
     let store = store();
     let local = Local::new(store.clone());
     put_all(&store, 1..3, 20_000);
     let errors = || store.stats().disk_errors.unwrap();
-    // The thread does not get to it before the questions are asked.
     let (go, wait) = mpsc::channel::<()>();
     let disk = store.disk.as_ref().unwrap();
     disk.ask(Job::Do(Box::new(move |_, _| _ = wait.recv())));
@@ -543,14 +511,11 @@ fn a_file_that_cannot_be_written_out_is_not_read_again() {
     assert!(get(&local, 1).is_none() && get(&local, 2).is_none());
     eventually("its objects go", || store.stats().objects == 0);
     assert_eq!(store.stats().disk_errors, Some(1), "counted once");
-    // Nothing is added to it.
     put_all(&store, 3..4, 20_000);
     let next = get(&local, 3).unwrap().slot.body.segment.clone();
     assert!(!Arc::ptr_eq(&next, &segment));
 }
 
-/// The system may report a full disk for bytes that it took before, and drops them then as it does
-/// after any other error.
 #[test]
 fn what_the_system_could_not_write_out_is_not_served_whatever_the_reason() {
     for errno in [libc::EIO, libc::ENOSPC] {
@@ -558,7 +523,6 @@ fn what_the_system_could_not_write_out_is_not_served_whatever_the_reason() {
             let files = &store.disk.as_ref().unwrap().files;
             *files.breaks.lock().unwrap() = Some(io::Error::from_raw_os_error(errno));
         };
-        // At a sync.
         let store = store();
         breaks(&store);
         put_url(&store, "/a", b"a", &pattern(1, 300_000));
@@ -566,7 +530,6 @@ fn what_the_system_could_not_write_out_is_not_served_whatever_the_reason() {
             let stats = store.stats();
             (stats.objects, stats.disk_errors) == (0, Some(1))
         });
-        // While more is added to the file.
         let store = store_of(8, 9 * MIB);
         let local = Local::new(store.clone());
         for url in 0..9 {
@@ -580,7 +543,6 @@ fn what_the_system_could_not_write_out_is_not_served_whatever_the_reason() {
     }
 }
 
-/// What a thread that keeps nothing dirty for long leaves to lose.
 #[test]
 fn what_is_written_is_synced_within_seconds() {
     let store = store();
@@ -590,8 +552,6 @@ fn what_is_written_is_synced_within_seconds() {
     eventually("it is synced", || !dirty(&store));
 }
 
-/// A full file system: what is stored stays as large as it is and makes room for what is new. If
-/// it does not get the room it made, it stops.
 #[test]
 fn a_full_disk_neither_grows_nor_empties_the_store() {
     let store = store();
@@ -632,7 +592,6 @@ fn a_smaller_size_applies_at_once() {
     assert!(store.stats().objects > 0);
 }
 
-/// Queued bytes count until they are written.
 #[test]
 fn a_copy_is_given_back_when_it_is_written() {
     let store = store();
@@ -650,7 +609,6 @@ fn a_copy_is_given_back_when_it_is_written() {
     assert_eq!(role(&store, 1), "again");
 }
 
-/// Keeps the disk thread busy until what this returns drops.
 fn hold(store: &Arc<Store<u32>>) -> mpsc::Sender<()> {
     let (go, wait) = mpsc::channel();
     let disk = store.disk.as_ref().unwrap();
@@ -658,7 +616,6 @@ fn hold(store: &Arc<Store<u32>>) -> mpsc::Sender<()> {
     go
 }
 
-/// The origin has answered: to ask it again takes less time than a slow disk may.
 #[test]
 fn a_response_that_waits_for_the_disk_holds_others_up_for_a_moment_only() {
     let store = store();
@@ -673,7 +630,6 @@ fn a_response_that_waits_for_the_disk_holds_others_up_for_a_moment_only() {
             };
             assert!(guard.head(b"head", 7, Some(4)) && guard.push(b"body"));
             let early = follow_over(&store, uri, old);
-            // Nobody would join a fill of that age whose body is still to come.
             tokio::time::sleep(Duration::from_secs(6)).await;
             let go = hold(&store);
             assert!(guard.publish(every));
@@ -711,7 +667,6 @@ fn a_response_withdrawn_on_its_way_to_the_disk_is_not_stored() {
     assert!(get(&local, 1).is_none());
     let stored = get(&local, 2).unwrap();
     assert_eq!(stored.version(), versions[1]);
-    // It is on its way no more.
     store.withdraw(2, versions[1]);
     assert!(get(&local, 2).is_some());
 }
@@ -747,11 +702,8 @@ fn a_store_that_is_shut_down_leaves_no_segment_and_lets_the_next_in() {
     assert_eq!(first.segments().len(), 1);
 }
 
-// ---- From one process to the next ----
-
 pub(super) const STOP: Duration = Duration::from_secs(20);
 
-/// Stores `body` for a URL, which is the whole key.
 pub(super) fn put_url(store: &Arc<Store<u32>>, url: &str, head: &[u8], body: &[u8]) -> bool {
     let variant = head[0];
     let (uri, local) = (store.hash(url.as_bytes()), Local::new(store.clone()));
@@ -770,7 +722,6 @@ pub(super) fn put_url(store: &Arc<Store<u32>>, url: &str, head: &[u8], body: &[u
     guard.head(head, 7, Some(body.len())) && guard.push(body) && publish(guard, starts(variant))
 }
 
-/// The head and the body of the variant stored for a URL.
 pub(super) fn get_url(
     local: &Local<u32>,
     url: &str,
@@ -787,7 +738,6 @@ fn index_of(dir: &Path) -> std::path::PathBuf {
     dir.join("index")
 }
 
-/// Ends the store as a stop of the process does, and opens the next one.
 fn restart(kept: &mut Kept) -> Local<u32> {
     kept.store.stop(STOP);
     assert!(index_of(kept.path()).exists());
@@ -821,13 +771,11 @@ fn a_restart_keeps_what_is_stored() {
     }
 }
 
-/// The next store hashes URLs with another key, and counts versions in other shards.
 #[test]
 fn what_a_restart_kept_is_replaced_and_invalidated_like_the_rest() {
     let mut store = store();
     for round in 0..30 {
         for url in 0..20 {
-            // The later rounds have the higher versions.
             assert!(put_url(&store, &format!("/{url}"), b"a", &[round; 100]));
         }
     }
@@ -857,7 +805,6 @@ fn what_a_restart_kept_is_replaced_and_invalidated_like_the_rest() {
     assert_eq!(store.stats().objects, 15);
 }
 
-/// A large object that is used stays for another round, whichever process wrote it.
 #[test]
 fn a_file_of_one_object_is_spared_after_a_restart_too() {
     let mut store = store();
@@ -876,7 +823,6 @@ fn a_file_of_one_object_is_spared_after_a_restart_too() {
     assert!(get_url(&local, "/1", b'a').is_none());
 }
 
-/// An index says nothing of what is done after it was written, so it is good for one start.
 #[test]
 fn an_index_is_gone_as_soon_as_it_is_read() {
     let mut store = store();
@@ -884,7 +830,6 @@ fn an_index_is_gone_as_soon_as_it_is_read() {
     let local = restart(&mut store);
     assert!(get_url(&local, "/a", b'a').is_some());
     assert!(!index_of(store.path()).exists());
-    // A crash: the next store finds the files and nothing that names them.
     let copy = tempfile::tempdir().unwrap();
     for path in store.segments() {
         std::fs::copy(&path, copy.path().join(path.file_name().unwrap())).unwrap();
@@ -901,14 +846,12 @@ fn an_index_is_gone_as_soon_as_it_is_read() {
     assert_eq!(left, ["lock", "mine.txt"]);
 }
 
-/// Only what is known to be on the disk may be served after a power cut.
 #[test]
 fn an_index_names_no_file_that_was_not_synced() {
     let mut store = store();
     assert!(put_url(&store, "/a", b"a", &pattern(1, 100_000)));
     assert!(put_url(&store, "/b", b"a", &pattern(2, 100_000)));
     on_thread(&store, |thread, _| thread.sealed[0].sync());
-    // No time to sync the second, though there is for an index.
     on_thread(&store, |thread, store| {
         thread.sealed[1].synced = false;
         thread.save(store, None, std::time::Instant::now());
@@ -951,7 +894,6 @@ fn a_file_that_is_missing_or_cut_costs_its_own_objects() {
     assert_eq!(errors, Some(1), "of the one that is there");
 }
 
-/// In a directory that others can write to, someone else could choose what is served.
 #[test]
 fn nothing_is_loaded_that_someone_else_could_have_written() {
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -964,7 +906,6 @@ fn nothing_is_loaded_that_someone_else_could_have_written() {
         std::fs::rename(path, &there).unwrap();
         symlink(there, path).unwrap();
     };
-    // Opening one waits for whoever writes to it.
     let pipe = |path: &Path| {
         std::fs::remove_file(path).unwrap();
         let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
@@ -989,7 +930,6 @@ fn nothing_is_loaded_that_someone_else_could_have_written() {
     }
 }
 
-/// Someone may have put it there, or it was this service's before its user got another number.
 #[test]
 fn what_cannot_be_opened_or_deleted_does_not_keep_a_store_from_opening() {
     // The path of a socket is short.
@@ -1018,7 +958,6 @@ fn what_cannot_be_opened_or_deleted_does_not_keep_a_store_from_opening() {
     }
 }
 
-/// The names of its files are known to whoever can write to the directory.
 #[test]
 fn nothing_is_written_through_a_link() {
     let dir = tempfile::tempdir().unwrap();
@@ -1045,7 +984,6 @@ fn nothing_is_written_through_a_link() {
     store.shutdown();
 }
 
-/// As the files are for a service whose user has got another number since.
 #[test]
 fn files_of_another_user_do_not_keep_a_store_from_opening() {
     use std::os::unix::fs::PermissionsExt;
@@ -1064,7 +1002,6 @@ fn files_of_another_user_do_not_keep_a_store_from_opening() {
     assert!(has(&restart(&mut store), "/b"));
 }
 
-/// What is invalidated while the index is read is removed before anyone can ask for it.
 #[test]
 fn an_invalidation_while_the_store_loads_is_not_lost() {
     let mut store = store();
@@ -1072,7 +1009,6 @@ fn an_invalidation_while_the_store_loads_is_not_lost() {
         assert!(put_url(&store, url, b"a", b"body"));
     }
     store.stop(STOP);
-    // Someone has the directory for as long as it takes.
     let lock = std::fs::File::open(store.path().join("lock")).unwrap();
     lock.lock().unwrap();
     store.store = open_in(store.path());
@@ -1091,7 +1027,6 @@ fn picks(url: &'static str) -> Arc<Picks> {
     Arc::new(move |key, _, _| key == url.as_bytes())
 }
 
-/// Nobody is told how many responses there were, and none of them is found.
 #[test]
 fn a_purge_while_the_store_loads_is_not_lost() {
     for many in [false, true] {
@@ -1116,7 +1051,6 @@ fn a_purge_while_the_store_loads_is_not_lost() {
     }
 }
 
-/// However long the store waits, and whatever is changed meanwhile.
 #[test]
 fn invalidations_while_the_store_loads_take_a_bounded_room() {
     for many in [false, true] {
@@ -1144,7 +1078,6 @@ fn invalidations_while_the_store_loads_take_a_bounded_room() {
     }
 }
 
-/// A store that never had the directory leaves what is in it alone.
 #[test]
 fn a_store_that_never_opened_writes_and_deletes_nothing() {
     let store = store();
@@ -1170,10 +1103,8 @@ fn less_memory_than_before_keeps_the_youngest() {
         dir: Some(dir),
     };
     opened(&store);
-    // Twelve megabytes of heads.
     let head = [b'a'; 60_000];
     for url in 0..200 {
-        // The thread that makes memory ready may be behind.
         settle(&store);
         assert!(put_url(
             &store,
@@ -1183,7 +1114,6 @@ fn less_memory_than_before_keeps_the_youngest() {
         ));
     }
     let local = restart(&mut store);
-    // It evicts what the loading left too much of.
     settle(&store);
     let there: Vec<_> = (0..200)
         .map(|url| get_url(&local, &format!("/{url}"), b'a').is_some())
@@ -1193,7 +1123,6 @@ fn less_memory_than_before_keeps_the_youngest() {
     assert!((80..130).contains(&first), "{first}");
 }
 
-/// A stop has little time: what is queued is not worth waiting for once that is over.
 #[test]
 fn a_stop_is_over_in_time() {
     let mut store = store();
@@ -1215,9 +1144,6 @@ fn a_stop_is_over_in_time() {
     opened(&store);
 }
 
-// ---- From a process to the one that takes over ----
-
-/// The store of a process that was started with `token`.
 fn succeed(dir: &Path, token: Option<Token>) -> (Arc<Store<u32>>, Local<u32>) {
     let at = OnDisk {
         dir: dir.to_owned(),
@@ -1232,7 +1158,6 @@ fn succeed(dir: &Path, token: Option<Token>) -> (Arc<Store<u32>>, Local<u32>) {
     (store, local)
 }
 
-/// Hands `store` over, and waits until it has left its index.
 fn hand_over(store: &Arc<Store<u32>>) -> Token {
     let token = Token::new();
     store.hand_over(token);
@@ -1245,7 +1170,6 @@ pub(super) fn has(local: &Local<u32>, url: &str) -> bool {
     get_url(local, url, b'a').is_some()
 }
 
-/// The files through which a predecessor speaks.
 fn tellers(dir: &Path) -> usize {
     let names = std::fs::read_dir(dir).unwrap();
     let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
@@ -1270,8 +1194,6 @@ fn a_handover_keeps_what_is_stored_for_its_successor_alone() {
     }
 }
 
-/// The process before did not wait for the disk, and an index that a stop leaves names only what
-/// is there.
 #[test]
 fn what_was_taken_over_is_synced_by_the_successor() {
     let store = store();
@@ -1287,7 +1209,6 @@ fn what_was_taken_over_is_synced_by_the_successor() {
     let next = Store::<u32>::with_segment(8 * MIB, MIB, Some(disk), None).unwrap();
     let disk = next.disk.as_ref().unwrap();
     let (tell, told) = mpsc::channel();
-    // The first thing that the thread does once the store is open.
     disk.ask(Job::Do(Box::new(move |thread, _| {
         tell.send((thread.sealed.len(), thread.is_dirty())).unwrap();
     })));
@@ -1298,7 +1219,6 @@ fn what_was_taken_over_is_synced_by_the_successor() {
     });
 }
 
-/// A process with a token took over from one that may have removed what an older index has.
 #[test]
 fn the_index_of_a_stop_is_not_for_a_successor() {
     let store = store();
@@ -1322,7 +1242,6 @@ fn what_a_process_invalidates_after_its_handover_goes_from_its_successor_too() {
     assert!(!has(&local, "/before"));
     assert!(!has(&local, "/between"));
     assert!(has(&local, "/after"));
-    // Neither does a response that was asked for before the change stay.
     let mut old = lead(&next, next.hash(b"/after"));
     assert!(old.head(b"head", 7, Some(3)));
     store.changed(b"/after");
@@ -1330,12 +1249,10 @@ fn what_a_process_invalidates_after_its_handover_goes_from_its_successor_too() {
     assert!(!(old.push(b"old") && publish(old, every)));
     assert!(has(&local, "/kept"));
 
-    // The last one is told before the process ends.
     store.changed(b"/kept");
     store.leave(STOP);
     eventually("the end is heard", || tellers(store.path()) == 0);
     assert!(!has(&local, "/kept"));
-    // What is stored from here on lasts, and so does the index of a stop.
     assert!(put_url(&next, "/new", b"a", b"body"));
     next.stop(STOP);
     let (_last, local) = succeed(store.path(), None);
@@ -1364,7 +1281,6 @@ fn too_many_changes_to_tell_empty_the_successor_until_the_process_ends() {
     assert!(has(&local, "/a"));
 }
 
-/// Nobody would hear what the first of three processes invalidates once the second has gone.
 #[test]
 fn nothing_is_left_while_the_process_before_still_runs() {
     for stops in [true, false] {
@@ -1386,8 +1302,6 @@ fn nothing_is_left_while_the_process_before_still_runs() {
     }
 }
 
-/// Whatever became of the index: what the new process has asked the origin for may be older than
-/// a change that an old one still answers.
 #[test]
 fn every_process_that_still_runs_is_heard() {
     let first = store();
@@ -1429,7 +1343,6 @@ fn a_slow_reader_of_a_process_that_handed_over_gets_its_response_whole() {
     let token = hand_over(&store);
     assert!(old.lookup(uri, b"/3", every).is_none());
     let (next, local) = succeed(store.path(), Some(token));
-    // The successor turns all of its files over.
     for url in 10..60 {
         let url = format!("/{url}");
         assert!(put_url(&next, &url, b"a", &pattern(2, 300_000)));
@@ -1440,7 +1353,6 @@ fn a_slow_reader_of_a_process_that_handed_over_gets_its_response_whole() {
     assert_eq!(reading.bytes(), pattern(1, 300_000));
 }
 
-/// The old process gives its cache up even if its disk hangs.
 #[test]
 fn a_store_that_hands_over_is_not_asked_any_more() {
     let store = store();
@@ -1448,7 +1360,6 @@ fn a_store_that_hands_over_is_not_asked_any_more() {
     assert!(put_url(&store, "/a", b"a", b"body"));
     assert!(has(&local, "/a"));
     let go = hold(&store);
-    // What is queued by then is for the successor.
     let mut guard = lead(&store, store.hash(b"/b"));
     assert!(guard.head(b"a", 7, Some(4)) && guard.push(b"body") && guard.publish(every));
     let token = Token::new();
@@ -1461,7 +1372,6 @@ fn a_store_that_hands_over_is_not_asked_any_more() {
     assert_eq!(next.stats().objects, 2);
 }
 
-/// Neither what was stored, nor what the old process still waits for, from its origin or its disk.
 #[test]
 fn what_is_purged_before_a_handover_is_not_the_successor_s() {
     let store = store();
@@ -1487,7 +1397,6 @@ fn what_is_purged_before_a_handover_is_not_the_successor_s() {
     assert_eq!(next.stats().objects, 1);
 }
 
-/// The new process answers for the cache before the old one has left it.
 #[test]
 fn a_purge_after_a_handover_is_of_what_the_successor_is_left() {
     let store = store();
@@ -1525,11 +1434,9 @@ fn a_store_that_has_handed_over_stores_nothing_more() {
     flush(&store);
     assert_eq!(role(&store, 1), "alone");
     assert_eq!(next.stats().objects, 0);
-    // The directory is another's.
     assert_eq!(store.segments(), files);
 }
 
-/// The old process is one of its own: this test again, with the directory in the environment.
 #[test]
 fn a_process_that_ends_before_it_has_told_everything_leaves_nothing() {
     const DIR: &str = "UPSTREAMER_TEST_DIR";
@@ -1572,7 +1479,6 @@ fn a_process_that_ends_before_it_has_told_everything_leaves_nothing() {
     }
 }
 
-/// The successor is waiting for it, and it is good for this boot of the system only.
 #[test]
 fn an_index_for_a_successor_does_not_wait_for_the_disk() {
     let store = store();
@@ -1587,7 +1493,6 @@ fn an_index_for_a_successor_does_not_wait_for_the_disk() {
     assert!(index_of(store.path()).exists());
 }
 
-/// Its store waits for the directory, which another process has.
 #[test]
 fn a_process_whose_store_never_opened_tells_what_changes_too() {
     let first = store();

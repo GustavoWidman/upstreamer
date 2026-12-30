@@ -1,16 +1,3 @@
-//! Upstream state shared by every core: which origins each pool may use now, and their
-//! health.
-//!
-//! Ownership, one writer per piece:
-//! - [`Registry`] (control thread) builds every [`Upstreams`]. Nothing else makes one.
-//! - `Upstreams` is immutable once built, published in the `Generation`, read by cores.
-//! - [`Health`] cells are the only shared mutable state here, written in `health.rs`.
-//!
-//! Epochs. Every `Upstreams` gets a new epoch: a reload, or a discovery change with the same
-//! plan. Per-core state indexed by `OriginId` (idle connections, requests in flight, failure
-//! counts: `proxy::pool::Pools`) follows epochs, not plan generations, and re-indexes by
-//! origin identity when one changes, so connections to an origin that stayed are kept.
-
 pub(crate) mod balance;
 pub(crate) mod health;
 mod maglev;
@@ -28,53 +15,34 @@ use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::Arc;
 
-/// Which `Upstreams` an `OriginId` belongs to. Epochs only ever compare for equality, so one
-/// that wraps around after 2^32 tables is told apart from every table a connection or request
-/// can still hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Epoch(pub u32);
 
-/// The origins and member sets of one epoch.
 pub(crate) struct Upstreams {
     pub epoch: Epoch,
-    /// `plan.origins` first (same indices), then the origins of discovery sources.
     origins: Box<[Origin]>,
-    /// By `PoolId`, the same index space as `plan.pools`.
     pools: Box<[Members]>,
 }
 
-/// One origin of an epoch.
 pub(crate) struct Origin {
     pub spec: OriginSpec,
-    /// Carried across epochs by identity: an origin that stays keeps its health.
     pub health: Arc<Health>,
-    /// `host:port`, or the source's label for a discovered origin (its metrics aggregate
-    /// there).
     pub label: Arc<str>,
-    /// The core that runs this origin's probe: a hash of its identity modulo the core count,
-    /// so it stays on one core across epochs and probes spread over cores.
     pub probe_core: u16,
 }
 
-/// What a pool may pick from in this epoch, with the tables its policy needs, built here once
-/// per epoch, off the request path.
 pub(crate) struct Members {
     pub origins: Box<[OriginId]>,
-    /// Same length as `origins`; 0 = draining (never picked).
     pub weights: Box<[u16]>,
     pub select: Select,
 }
 
 pub(crate) enum Select {
-    /// Indices into `origins`, interleaved by weight. Round robin and the tie-break of least
-    /// requests walk it with a per-core cursor.
     Sequence(Box<[u16]>),
-    /// Maglev lookup table (indices into `origins`), plus the sequence for keyless requests.
     Maglev {
         table: Box<[u16]>,
         fallback: Box<[u16]>,
     },
-    /// Nothing to precompute: weights are read as they are.
     Weights,
 }
 
@@ -92,10 +60,6 @@ impl Upstreams {
 }
 
 impl Members {
-    /// Seconds until the first member could be picked again, at least 1: the Retry-After of
-    /// a pool with nothing to pick. A member failing its probe could be back after one probe
-    /// interval; a drained member never; a pool with no member at all (a source that has not
-    /// reported yet) is retried after a second.
     pub fn retry_after(&self, upstreams: &Upstreams, now: u32) -> u32 {
         self.origins
             .iter()
@@ -118,11 +82,9 @@ impl Members {
     }
 }
 
-/// What a discovery source last reported.
 #[derive(Clone, Debug)]
 pub(crate) struct Endpoints {
     pub addrs: Arc<[SocketAddr]>,
-    /// `None` until the source's first report.
     pub state: Option<SourceState>,
 }
 
@@ -132,16 +94,10 @@ impl Endpoints {
     }
 }
 
-/// The control thread's builder of [`Upstreams`]. Owns the health cells and the last endpoints
-/// of every source, keyed by identity, so neither a reload nor a discovery change loses them.
 pub(crate) struct Registry {
     next_epoch: u32,
     cores: u16,
-    /// Cells of the origins in the current epoch, by identity. An origin that leaves drops
-    /// its cell.
     health: HashMap<OriginKey, Arc<Health>>,
-    /// Last endpoints and state by source identity, for every source of the current plan
-    /// (empty and without a state until its first report).
     found: HashMap<SourceKey, Endpoints>,
 }
 
@@ -155,10 +111,6 @@ impl Registry {
         }
     }
 
-    /// The table for `plan`: its origins at their ids, then each source's last endpoints
-    /// (none before its first report) as origins with the source's settings, and every pool's
-    /// members and selection tables. Health cells are carried by identity; new ones are
-    /// healthy. Infallible: the compiler validated everything that could fail.
     pub fn build(&mut self, plan: &Plan) -> Arc<Upstreams> {
         let epoch = Epoch(self.next_epoch);
         self.next_epoch = self.next_epoch.wrapping_add(1);
@@ -219,9 +171,6 @@ impl Registry {
         })
     }
 
-    /// A source reported. `Some(new table)` when its endpoints changed and `plan` uses the
-    /// source; `None` when they are the ones already in use (a watch resync repeats them) or
-    /// the plan has no such source.
     pub fn discovered(&mut self, plan: &Plan, found: Found) -> Option<Arc<Upstreams>> {
         if !plan.sources.iter().any(|s| source_key(s) == found.source) {
             return None;
@@ -238,8 +187,6 @@ impl Registry {
         changed.then(|| self.build(plan))
     }
 
-    /// Every source of the plan last built, with what it last reported. For
-    /// `upstreamer_discovery_*` and the systemd status line.
     pub fn sources(&self) -> impl Iterator<Item = (&SourceKey, &Endpoints)> {
         self.found.iter()
     }
@@ -271,7 +218,6 @@ fn source_key(source: &SourceSpec) -> SourceKey {
     }
 }
 
-/// The origin a source's endpoint becomes, and the label its metrics aggregate under.
 fn discovered(source: &SourceSpec, addr: SocketAddr) -> (OriginSpec, Arc<str>) {
     match source {
         SourceSpec::Kubernetes(k) => (
@@ -291,7 +237,6 @@ fn discovered(source: &SourceSpec, addr: SocketAddr) -> (OriginSpec, Arc<str>) {
     }
 }
 
-/// `host:port`, with an IPv6 host in brackets.
 fn label(spec: &OriginSpec) -> Arc<str> {
     if spec.host.contains(':') && !spec.host.starts_with('[') {
         format!("[{}]:{}", spec.host, spec.port).into()
@@ -300,7 +245,6 @@ fn label(spec: &OriginSpec) -> Arc<str> {
     }
 }
 
-/// A hash of an origin's identity, the same in every process.
 fn identity_hash(key: &OriginKey) -> u64 {
     let mut h = rustc_hash::FxHasher::with_seed(crate::key::FIXED_SEED as usize);
     key.hash(&mut h);
@@ -332,7 +276,6 @@ mod tests {
         )
     }
 
-    /// `plan` with one discovery source and one pool over it.
     fn with_source(mut plan: Plan) -> (Plan, SourceKey) {
         let watch = Arc::new(KubeWatch {
             namespace: "web".into(),

@@ -1,5 +1,3 @@
-//! Lowering of `trustedProxies`.
-
 use super::{Compiler, Where};
 use crate::config::trust::TrustSpec;
 use crate::trust::{self, Cidr, Header, Nets, TrustPlan};
@@ -7,7 +5,6 @@ use crate::trust::{self, Cidr, Header, Nets, TrustPlan};
 const HEADERS: &str = "`CF-Connecting-IP`, `X-Forwarded-For` or `X-Real-IP`";
 
 impl Compiler<'_> {
-    /// The peers whose forwarded client address is believed, and where it is read.
     pub(super) fn trusted_proxies(&mut self, spec: &TrustSpec, at: &Where) -> Option<TrustPlan> {
         let mut ranges: Vec<Cidr> = Vec::new();
         let mut valid = true;
@@ -59,7 +56,6 @@ mod tests {
     use crate::config::{self, Format};
     use crate::plan::compile::{FileSystem, compile};
 
-    /// Diagnostics (errors first, then warnings) of a config with this `trustedProxies`.
     fn diagnostics(trusted: &str) -> (bool, Vec<String>) {
         let json = format!(r#"{{"version":1,"trustedProxies":{trusted},"sites":[]}}"#);
         let config = config::parse_config(Format::Json, json.as_bytes())

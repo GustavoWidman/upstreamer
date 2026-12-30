@@ -1,7 +1,3 @@
-//! The TLS 1.3 key schedule after the handshake (RFC 8446 7.1 to 7.3): a connection's two
-//! application traffic secrets, the key and IV each gives, and the secret that follows each at
-//! a key update.
-//!
 //! rustls runs the handshake and derives the first pair of secrets. It hands out the keys they
 //! give but keeps the secrets, behind an object that only derives the next ones in place. A
 //! connection whose state is plain data needs the secrets themselves, so [`Capture`] takes them
@@ -13,10 +9,8 @@ use aws_lc_rs::hkdf;
 use std::cell::RefCell;
 use zeroize::Zeroize;
 
-/// The longest secret a suite has: the output of SHA-384.
 pub(crate) const MAX_SECRET: usize = 48;
 
-/// The hash a suite's key schedule runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Hash {
     Sha256,
@@ -24,7 +18,6 @@ pub(crate) enum Hash {
 }
 
 impl Hash {
-    /// The length of its output, which is the length of every secret.
     pub fn len(self) -> usize {
         match self {
             Hash::Sha256 => 32,
@@ -40,14 +33,12 @@ impl Hash {
     }
 }
 
-/// An application traffic secret. Zeroed when dropped, and never printed.
 pub(crate) struct Secret {
     bytes: [u8; MAX_SECRET],
     len: u8,
 }
 
 impl Secret {
-    /// `None` when `bytes` is not the output of a hash a suite uses.
     pub fn new(bytes: &[u8]) -> Option<Secret> {
         if bytes.len() != Hash::Sha256.len() && bytes.len() != Hash::Sha384.len() {
             return None;
@@ -64,12 +55,10 @@ impl Secret {
         &self.bytes[..usize::from(self.len)]
     }
 
-    /// Whether this is a secret of a suite whose schedule runs on `hash`.
     pub fn fits(&self, hash: Hash) -> bool {
         usize::from(self.len) == hash.len()
     }
 
-    /// `application_traffic_secret_N+1` (RFC 8446 7.2).
     pub fn next(&self, hash: Hash) -> Secret {
         let mut next = Secret {
             bytes: [0; MAX_SECRET],
@@ -79,26 +68,21 @@ impl Secret {
         next
     }
 
-    /// The traffic key (RFC 8446 7.3), as long as `key`.
     pub fn key(&self, hash: Hash, key: &mut [u8]) {
         self.expand(hash, b"key", key);
     }
 
-    /// The traffic IV (RFC 8446 7.3).
     pub fn iv(&self, hash: Hash) -> [u8; 12] {
         let mut iv = [0u8; 12];
         self.expand(hash, b"iv", &mut iv);
         iv
     }
 
-    /// `HKDF-Expand-Label(secret, label, "", out.len())` (RFC 8446 7.1).
     fn expand(&self, hash: Hash, label: &[u8], out: &mut [u8]) {
         debug_assert!(self.fits(hash));
         const PREFIX: &[u8] = b"tls13 ";
         let length = (out.len() as u16).to_be_bytes();
         let label_len = [(PREFIX.len() + label.len()) as u8];
-        // HkdfLabel: the length, the prefixed label and an empty context, each with its own
-        // length in front.
         let info = [&length[..], &label_len, PREFIX, label, &[0]];
         let prk = hkdf::Prk::new_less_safe(hash.hkdf(), self.as_bytes());
         prk.expand(&info, Len(out.len()))
@@ -127,7 +111,6 @@ impl hkdf::KeyType for Len {
     }
 }
 
-/// A connection's two secrets, each named by the side that sends under it.
 #[derive(Debug)]
 pub(crate) struct Secrets {
     pub client: Secret,
@@ -137,12 +120,9 @@ pub(crate) struct Secrets {
 const CLIENT: &str = "CLIENT_TRAFFIC_SECRET_0";
 const SERVER: &str = "SERVER_TRAFFIC_SECRET_0";
 
-/// What [`Capture`] holds between rustls's call and [`take`]. Plain bytes without a
-/// destructor: the slot is thread-local storage that is read on every handshake.
 struct Slot {
     client: [u8; MAX_SECRET],
     server: [u8; MAX_SECRET],
-    /// The secrets' lengths; 0 for one that was not logged.
     client_len: u8,
     server_len: u8,
 }
@@ -158,9 +138,6 @@ thread_local! {
     };
 }
 
-/// A `KeyLog` for the server config of TLS over TCP that keeps the application traffic secrets
-/// of the handshake rustls is working on, and nothing else: no handshake or exporter secret,
-/// no TLS 1.2 master secret. It writes no file and reads no `SSLKEYLOGFILE`.
 #[derive(Debug)]
 pub(crate) struct Capture;
 

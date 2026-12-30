@@ -1,11 +1,3 @@
-//! Sockets and transports. Our own socket type over `AsyncFd` instead of tokio's `TcpStream`,
-//! for two reasons the hot path depends on:
-//! - readiness is cleared by us after a short read or write (the edge-triggered rule nginx
-//!   uses), so the read after a drained socket waits on epoll instead of costing an EAGAIN
-//!   syscall;
-//! - the raw fd is reachable for sendfile and splice, and an io_uring
-//!   backend can replace the internals behind the same methods.
-
 pub(crate) mod buf;
 pub(crate) mod listen;
 #[cfg(target_os = "epitaph")]
@@ -28,32 +20,20 @@ use std::time::Duration;
 use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-/// Spare capacity [`Socket::read`] guarantees before reading.
 const MIN_SPARE: usize = 4096;
-/// Free space in a TLS reader's buffer from which records are read into it and opened there,
-/// instead of read into the stream's own buffer and copied out: room for two of the largest
-/// records, so a read takes more than the one record a partial one leaves room for.
 const DIRECT_READ: usize = 2 * MAX_RECORD;
 
-/// A connection as the drivers read and write it.
 #[cfg(not(target_os = "epitaph"))]
 pub(crate) type Socket = Polled;
 #[cfg(target_os = "epitaph")]
 pub(crate) use queue::Socket;
 
-/// A nonblocking TCP socket registered with the core's reactor (edge-triggered).
 pub(crate) struct Polled {
     fd: AsyncFd<Fd>,
 }
 
-/// A socket's descriptor and the limit on a wait for room to write. The limit sits beside the
-/// descriptor inside the registration, in the bytes the registration leaves after it, so a
-/// `Socket` is no larger than its registration: every connection to an origin, and every
-/// future that holds one, moves as few bytes as it can.
 struct Fd {
     fd: OwnedFd,
-    /// How long [`Polled::write_all_vectored`] and [`Polled::sendfile`] wait on a peer that
-    /// takes nothing, in milliseconds; 0 waits without bound.
     stall: u32,
 }
 
@@ -77,23 +57,14 @@ impl AsFd for Fd {
 }
 
 impl Polled {
-    /// Registers an already nonblocking socket with the current core's reactor.
     pub fn from_fd(fd: OwnedFd) -> io::Result<Polled> {
         Ok(Polled {
             fd: register(Fd { fd, stall: 0 })?,
         })
     }
-    /// Bounds the wait of [`Polled::write_all_vectored`] and [`Polled::sendfile`] on a peer
-    /// that takes nothing: they fail with `TimedOut` once a wait for room has lasted `limit`
-    /// and the peer took no byte in the second half of it. A peer that stops reading would
-    /// otherwise hold the task that writes to it, and all that task holds, for as long as it
-    /// keeps the connection. Poll-based writes are not bounded here: their callers hold
-    /// deadlines of their own.
     pub fn set_write_stall(&mut self, limit: Duration) {
         self.fd.get_mut().set_stall(limit);
     }
-    /// Nonblocking connect to an origin, TCP_NODELAY set; resolves when the connection is
-    /// established (the caller bounds it with the dial timeout).
     pub async fn connect(addr: SocketAddr) -> io::Result<Polled> {
         use socket2::{Domain, Protocol, Type};
         let sock =
@@ -116,12 +87,6 @@ impl Polled {
             None => Ok(sock),
         }
     }
-    /// Reads into the spare capacity of `buf` (growing it to at least 4 KiB spare). `Ok(0)` is
-    /// EOF. A read shorter than the spare capacity clears read readiness.
-    ///
-    /// The waits here and in the writes poll tokio's one waker per direction rather than
-    /// await its waiter-list futures, whose locking and linking cost more per wait: a socket
-    /// is only ever waited on by the task that owns it.
     pub async fn read(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
         if buf.capacity() - buf.len() < MIN_SPARE {
             buf.reserve(MIN_SPARE);
@@ -151,7 +116,6 @@ impl Polled {
             }
         }
     }
-    /// Writes all of `bufs` (writev), waiting on writability as needed.
     pub async fn write_all_vectored(&mut self, mut bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
         IoSlice::advance_slices(&mut bufs, 0);
         while !bufs.is_empty() {
@@ -176,8 +140,6 @@ impl Polled {
         }
         Ok(())
     }
-    /// Reads into `bufs`, one after the other (readv). `Ok(0)` is EOF. A read shorter than
-    /// `bufs` clears read readiness.
     pub async fn read_vectored(&mut self, bufs: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
         let want = bufs.iter().map(|b| b.len()).sum::<usize>();
         loop {
@@ -195,7 +157,6 @@ impl Polled {
             }
         }
     }
-    /// Waits for readability without reading (idle keep-alive connections hold no buffer).
     #[cfg(not(target_os = "epitaph"))]
     pub async fn readable(&self) -> io::Result<()> {
         poll_fn(|cx| self.fd.poll_read_ready(cx)).await.map(drop)
@@ -206,15 +167,10 @@ impl Polled {
     pub fn input_pending(&self) -> bool {
         peek(self.fd())
     }
-    /// Readiness says the peer closed or sent bytes (pooled upstream liveness check): no
-    /// syscall.
     pub fn hung_up_or_readable(&self) -> bool {
         let mut cx = Context::from_waker(Waker::noop());
         self.fd.poll_read_ready(&mut cx).is_ready()
     }
-    /// Sends `len` bytes of `file` from `offset`. `sent`, 0 at first, counts the bytes that
-    /// went out, also when it fails; without an error they are less than `len` only when the file
-    /// ended first. An error may be the socket's or the file's.
     pub async fn sendfile(
         &mut self,
         file: BorrowedFd<'_>,
@@ -245,8 +201,6 @@ impl Polled {
         }
         Ok(())
     }
-    /// One nonblocking write that never waits: for a last record (close_notify, an alert) to a
-    /// peer that may have stopped reading.
     pub fn try_write(&self, buf: &[u8]) -> io::Result<usize> {
         sys_writev(self.fd.get_ref().as_raw_fd(), &[IoSlice::new(buf)])
     }
@@ -303,17 +257,12 @@ impl Polled {
     }
 }
 
-/// Registers `fd` with the current core's reactor (edge-triggered, read and write interest).
 pub(crate) fn register<T: AsRawFd>(fd: T) -> io::Result<AsyncFd<T>> {
     // SAFETY: the `OwnedFd` moves into the `AsyncFd`, so nothing else can close or replace the
     // descriptor while it is registered.
     Ok(unsafe { AsyncFd::register(fd) }?)
 }
 
-/// Waits until the kernel reports room to write, on a socket without a stall limit. On one
-/// with a limit, a wait that would block is `None`: the caller watches it for a stall
-/// ([`drained`]) behind a box, so a write's own future holds a pointer, not that wait's
-/// state, and a write the kernel takes at once reads no clock.
 fn room(fd: &AsyncFd<Fd>) -> impl Future<Output = Option<io::Result<AsyncFdReadyGuard<'_, Fd>>>> {
     poll_fn(move |cx| match fd.poll_write_ready(cx) {
         Poll::Pending if fd.get_ref().stall != 0 => Poll::Ready(None),
@@ -321,15 +270,10 @@ fn room(fd: &AsyncFd<Fd>) -> impl Future<Output = Option<io::Result<AsyncFdReady
     })
 }
 
-/// [`drained`] for a socket that the reactor polls.
 fn drained_polled(fd: &AsyncFd<Fd>) -> impl Future<Output = io::Result<AsyncFdReadyGuard<'_, Fd>>> {
     drained(fd.get_ref(), |cx| fd.poll_write_ready(cx))
 }
 
-/// Waits until the kernel reports room on a socket whose send buffer is full, which
-/// `poll_room` asks, for as long as the peer keeps taking bytes within the socket's stall
-/// limit.
-///
 /// The kernel reports room only once a good part of the send buffer has drained (a third of
 /// it on Linux), which a peer that reads slowly may not do within the limit. So the wait is
 /// watched in halves of the limit: it fails with `TimedOut` at the end of a half in which the
@@ -345,7 +289,6 @@ async fn drained<T>(
     let half = Duration::from_millis(u64::from(fd.stall)) / 2;
     let mut stalled = Deadline::default();
     stalled.set(Some(half));
-    // The bytes queued when the last half ended; `None` in the first half.
     let mut queued: Option<Option<usize>> = None;
     poll_fn(|cx| {
         loop {
@@ -357,7 +300,6 @@ async fn drained<T>(
             let taken = match (queued, now) {
                 (None, _) => true,
                 (Some(Some(before)), Some(now)) => now < before,
-                // The platform does not say: the limit stands for the whole wait.
                 (Some(_), _) => false,
             };
             if !taken {
@@ -370,8 +312,6 @@ async fn drained<T>(
     .await
 }
 
-/// The bytes the socket holds that its peer has not acknowledged, sent or not; `None` where
-/// the platform has no such count.
 fn unsent(fd: BorrowedFd<'_>) -> Option<usize> {
     let mut count: libc::c_int = 0;
     #[cfg(any(target_os = "linux", target_os = "epitaph"))]
@@ -399,7 +339,6 @@ fn unsent(fd: BorrowedFd<'_>) -> Option<usize> {
     (r == 0).then(|| usize::try_from(count).unwrap_or(0))
 }
 
-/// Whether bytes wait in the socket.
 fn peek(fd: BorrowedFd<'_>) -> bool {
     let mut byte = 0u8;
     // SAFETY: one byte into a local; MSG_PEEK leaves it queued.
@@ -452,7 +391,6 @@ fn sys_sendfile(sock: RawFd, file: RawFd, offset: u64, len: usize) -> io::Result
     cvt(unsafe { libc::sendfile(sock, file, &mut off, len) })
 }
 
-/// Portable stand-in for development hosts: one pread and one write per call.
 #[cfg(not(any(target_os = "linux", target_os = "epitaph")))]
 fn sys_sendfile(sock: RawFd, file: RawFd, offset: u64, len: usize) -> io::Result<usize> {
     let mut chunk = [0u8; 16 * 1024];
@@ -464,29 +402,21 @@ fn sys_sendfile(sock: RawFd, file: RawFd, offset: u64, len: usize) -> io::Result
     cvt(unsafe { libc::write(sock, chunk.as_ptr().cast(), n) })
 }
 
-/// A byte stream to a peer. Closed set, so drivers match instead of going through a trait
-/// object.
 pub(crate) enum Transport {
     Plain(Socket),
-    /// Userspace TLS over TCP (QUIC is separate), after the handshake.
     Tls(Box<TlsStream>),
 }
 
 thread_local! {
-    /// Ciphertext buffers of this core's TLS connections, lent while records are in flight.
     static CIPHERTEXT: BufPool = BufPool::default();
 }
 
-/// Frees the buffers of this core's ciphertext and lending pools that nothing took since the
-/// last trim. Returns how many.
 pub(crate) fn trim_pools() -> usize {
     CIPHERTEXT.try_with(BufPool::trim).unwrap_or(0)
         + buf::trim_lending()
         + crate::tls::record::trim_blocks()
 }
 
-/// A 64 KiB ciphertext buffer from this core's pool: room for three records of the largest
-/// size a peer may send.
 pub(crate) fn take_ciphertext() -> BytesMut {
     CIPHERTEXT.with(BufPool::take_large)
 }
@@ -495,15 +425,11 @@ pub(crate) fn put_ciphertext(buf: BytesMut) {
     let _ = CIPHERTEXT.try_with(|pool| pool.put(buf));
 }
 
-/// The free buffers of this core's ciphertext pool.
 #[cfg(test)]
 pub(crate) fn spare_ciphertext() -> usize {
     CIPHERTEXT.with(BufPool::spare_large)
 }
 
-/// A ciphertext buffer of 64 KiB initialised bytes, for sealing records out of place: aws-lc
-/// encrypts into a `&mut [u8]`. It stays initialised in the pool while lent this way, so a
-/// write does not zero it first. Give it back with [`put_sealing`].
 fn take_sealing() -> BytesMut {
     CIPHERTEXT.with(BufPool::take_filled)
 }
@@ -512,9 +438,6 @@ fn put_sealing(buf: BytesMut) {
     let _ = CIPHERTEXT.try_with(|pool| pool.put_filled(buf));
 }
 
-/// A sealing buffer laid out as records of the largest size, for plaintext that is read
-/// straight into the records' places ([`Records::slots`]) and sealed where it lies
-/// ([`Transport::write_records`]): nothing is copied between the read and the encryption.
 pub(crate) struct Records {
     buf: BytesMut,
     prefix: usize,
@@ -522,13 +445,10 @@ pub(crate) struct Records {
 }
 
 impl Records {
-    /// Bytes from the start of one record to the start of the next.
     fn stride(&self) -> usize {
         self.prefix + MAX_PLAINTEXT + self.suffix
     }
 
-    /// Where the records' plaintext goes, in order, `limit` bytes of it at most: each record
-    /// full before the next begins.
     fn places(&self, limit: usize) -> impl Iterator<Item = Range<usize>> + use<> {
         let (stride, prefix) = (self.stride(), self.prefix);
         let room = self.buf.len() - self.suffix;
@@ -543,7 +463,6 @@ impl Records {
             })
     }
 
-    /// The places of at most `limit` bytes of plaintext, to read into in order.
     pub fn slots(&mut self, limit: usize) -> SmallVec<IoSliceMut<'_>, 4> {
         let places: SmallVec<Range<usize>, 4> = self.places(limit).collect();
         let mut slots = SmallVec::new();
@@ -557,7 +476,6 @@ impl Records {
         slots
     }
 
-    /// The first `n` bytes read into the slots, slot by slot.
     pub fn filled(&self, n: usize) -> impl Iterator<Item = &[u8]> {
         self.places(n).map(|place| &self.buf[place])
     }
@@ -571,50 +489,31 @@ impl Drop for Records {
     }
 }
 
-/// Userspace TLS: records sealed and opened in place in pooled buffers by [`Session`]. An idle
-/// connection holds no buffer, only its keys.
 pub(crate) struct TlsStream {
     pub sock: Socket,
     session: Session,
-    /// Received bytes: `plain` opened bytes the reader has not taken, the `trailer` of the
-    /// record they came from, then sealed records (the last one possibly partial). `None` once
-    /// all of it is taken.
     rx: Option<BytesMut>,
     plain: usize,
     trailer: usize,
-    /// close_notify received: reads report the end of the stream.
     peer_closed: bool,
-    /// Records not yet written, from the poll-based writer, which writes them on flush.
     tx: Option<BytesMut>,
-    /// Offset in `tx` of the record the poll-based writer is filling, not sealed yet: the
-    /// writes between two flushes share records.
     filling: Option<usize>,
-    /// close_notify sealed.
     closing: bool,
 }
 
-/// A [`TlsStream`] without its socket, as plain data: its session and the records in flight.
 #[derive(Debug)]
 pub(crate) struct TlsState<'a> {
     pub session: record::State,
-    /// Sealed records received and not opened, the last one possibly partial.
     pub rx: &'a [u8],
-    /// Sealed records not written, the first one possibly from its middle.
     pub tx: &'a [u8],
 }
 
 impl TlsStream {
-    /// The stream as plain data, for whoever goes on with the connection on this socket, once
-    /// the bytes already opened are appended to `opened`: they were read. `None` for a stream
-    /// that is ending. The state describes the stream until its next read or write.
     #[cfg(test)]
     pub fn export(&mut self, opened: &mut BytesMut) -> Option<TlsState<'_>> {
         self.settle(opened).then(|| self.state())
     }
 
-    /// Leaves the stream with nothing but its session and whole sealed bytes: the record
-    /// being filled is sealed and the bytes already opened go to `opened`. False for a stream
-    /// that is ending.
     fn settle(&mut self, opened: &mut BytesMut) -> bool {
         if self.closing || self.peer_closed || self.seal_filling().is_err() {
             return false;
@@ -637,7 +536,6 @@ impl TlsStream {
         }
     }
 
-    /// The stream `state` describes, on `sock`: the socket it was exported on.
     pub fn import(sock: Socket, state: &TlsState<'_>) -> Result<TlsStream, rustls::Error> {
         let session = Session::import(&state.session)?;
         let held = |bytes: &[u8]| {
@@ -660,16 +558,12 @@ impl TlsStream {
         })
     }
 
-    /// Drops the session's expanded keys while nothing is in flight; the next record opened or
-    /// sealed rebuilds them ([`Session::rest`]).
     pub fn rest(&mut self) {
         if self.rx.is_none() && self.tx.is_none() && self.filling.is_none() && !self.closing {
             self.session.rest();
         }
     }
 
-    /// `rx` holds whatever arrived after the handshake's last record, `tx` the records the
-    /// handshake left to send, which go out with the first write.
     pub fn new(sock: Socket, session: Session, rx: BytesMut, tx: BytesMut) -> TlsStream {
         let mut stream = TlsStream {
             sock,
@@ -704,9 +598,6 @@ impl TlsStream {
         Ok(n)
     }
 
-    /// Fills `out` with plaintext: what is already opened, then every complete buffered record
-    /// that fits, reading the socket only when nothing was delivered. Delivers nothing at the
-    /// end of the stream (close_notify, or a TCP close between records).
     fn poll_read_plain(
         &mut self,
         cx: &mut Context<'_>,
@@ -758,7 +649,6 @@ impl TlsStream {
             match polled {
                 Poll::Ready(result) => result?,
                 Poll::Pending => {
-                    // A reader parked on an idle connection (the h2 driver) holds no buffer.
                     self.release_rx();
                     return Poll::Pending;
                 }
@@ -776,16 +666,11 @@ impl TlsStream {
         }
     }
 
-    /// Reads straight into the free space of `out`, behind a copy of the partial record `rx`
-    /// holds, and opens the records there: each one's plaintext is decrypted down to follow
-    /// the last one's, so plaintext is never copied. A record the read cut off goes back to
-    /// `rx`. False at the end of the stream.
     fn poll_read_direct(
         &mut self,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<bool>> {
-        // A reader parked on an idle connection holds no buffer.
         self.release_rx();
         let partial = self.rx.as_deref().map_or(0, <[u8]>::len);
         // SAFETY: bytes are only reported filled once they are initialised, below.
@@ -844,7 +729,6 @@ impl TlsStream {
         Poll::Ready(Ok(true))
     }
 
-    /// Opens the record at the front of `rx` if all of it is there. False when there is none.
     fn open_next(&mut self) -> io::Result<bool> {
         let Some(rx) = self.rx.as_mut() else {
             return Ok(false);
@@ -873,8 +757,6 @@ impl TlsStream {
         Ok(true)
     }
 
-    /// Answers a record-layer error with its fatal alert, in one write that never waits, and
-    /// ends the stream: nothing is sealed after it.
     fn fail(&mut self, e: rustls::Error) -> io::Error {
         if !self.closing {
             self.closing = true;
@@ -888,7 +770,6 @@ impl TlsStream {
         invalid(e)
     }
 
-    /// True when a read returns without waiting for the socket.
     fn has_buffered(&self) -> bool {
         self.plain > 0
             || self.peer_closed
@@ -904,10 +785,6 @@ impl TlsStream {
         }
     }
 
-    /// Seals and writes all of `bufs` after the records already queued, a pool buffer of
-    /// records per writev. With `last`, close_notify follows them in the last writev and
-    /// nothing can be written after. Not cancel-safe: records sealed and then dropped unsent
-    /// leave the peer unable to read what follows.
     async fn write_all_vectored(&mut self, bufs: &[IoSlice<'_>], last: bool) -> io::Result<()> {
         if self.closing {
             return Err(io::ErrorKind::BrokenPipe.into());
@@ -961,8 +838,6 @@ impl TlsStream {
         result
     }
 
-    /// A sealing buffer laid out as records, for [`TlsStream::write_records`]. `None` once the
-    /// stream is closing.
     fn records(&mut self) -> Option<Records> {
         if self.closing {
             return None;
@@ -975,10 +850,6 @@ impl TlsStream {
         })
     }
 
-    /// Seals the first `n` bytes of plaintext in `records` where they lie and writes the
-    /// records after those already queued, in one writev. With `last`, close_notify follows
-    /// them in it and nothing can be written after. Not cancel-safe, as
-    /// [`TlsStream::write_all_vectored`].
     async fn write_records(
         &mut self,
         mut records: Records,
@@ -1000,7 +871,6 @@ impl TlsStream {
             }
         };
         if !ready {
-            // TLS 1.2 at the end of its key's life: record by record, as any other write.
             self.tx = (!tx.is_empty()).then_some(tx);
             let filled: SmallVec<IoSlice<'_>, 4> = records.filled(n).map(IoSlice::new).collect();
             return self.write_all_vectored(&filled, last).await;
@@ -1020,7 +890,6 @@ impl TlsStream {
                 }
             }
         }
-        // Queued records, then these, then close_notify: `tx` holds the first and the last.
         let queued = tx.len();
         if last {
             self.closing = true;
@@ -1041,9 +910,6 @@ impl TlsStream {
         result
     }
 
-    /// Adds what fits to the record being filled, writing nothing: a flush seals it and writes
-    /// the records, so the frames of several writes leave in few records and one writev. A
-    /// full buffer is written first.
     fn poll_write_plain(
         &mut self,
         cx: &mut Context<'_>,
@@ -1096,7 +962,6 @@ impl TlsStream {
         Poll::Ready(Ok(()))
     }
 
-    /// Queues close_notify once, unless a fatal alert ended the stream.
     fn seal_close_notify(&mut self) -> io::Result<()> {
         if !self.closing {
             self.closing = true;
@@ -1113,8 +978,6 @@ impl TlsStream {
         Poll::Ready(self.sock.shutdown_write())
     }
 
-    /// close_notify and FIN in one attempt that never waits: a peer that stopped reading must
-    /// not hold the connection open.
     fn close(&mut self) {
         if self.seal_close_notify().is_ok()
             && let Some(tx) = self.tx.as_ref()
@@ -1153,25 +1016,18 @@ impl Transport {
             Transport::Tls(tls) => tls.write_all_vectored(bufs, false).await,
         }
     }
-    /// Writes all of `bufs` as the last bytes of the stream. Over TLS, close_notify leaves in
-    /// the same write, so [`Transport::close`] then only half-closes the socket.
     pub async fn write_last(&mut self, bufs: &mut [IoSlice<'_>]) -> io::Result<()> {
         match self {
             Transport::Plain(sock) => sock.write_all_vectored(bufs).await,
             Transport::Tls(tls) => tls.write_all_vectored(bufs, true).await,
         }
     }
-    /// A buffer laid out as TLS records, for plaintext the caller reads straight into their
-    /// places ([`Records::slots`]) and hands to [`Transport::write_records`]. `None` unless
-    /// the stream is userspace TLS that is not closing.
     pub fn records(&mut self) -> Option<Records> {
         match self {
             Transport::Tls(tls) => tls.records(),
             Transport::Plain(_) => None,
         }
     }
-    /// Seals the first `n` bytes read into `records`' slots where they lie and writes them.
-    /// With `last`, they are the last bytes of the stream, as [`Transport::write_last`].
     pub async fn write_records(
         &mut self,
         records: Records,
@@ -1185,15 +1041,12 @@ impl Transport {
             }
         }
     }
-    /// Waits until a read would not wait. Holds no buffer while waiting.
     pub async fn readable(&self) -> io::Result<()> {
         match self {
             Transport::Tls(tls) if tls.has_buffered() => Ok(()),
             _ => self.socket().readable().await,
         }
     }
-    /// Whether a read would return bytes now, asked of the kernel when nothing is buffered
-    /// (see [`Socket::input_pending`]).
     pub fn input_pending(&self) -> bool {
         match self {
             Transport::Tls(tls) if tls.has_buffered() => true,
@@ -1206,16 +1059,12 @@ impl Transport {
             Transport::Tls(tls) => &tls.sock,
         }
     }
-    /// See [`Socket::set_write_stall`].
     pub fn set_write_stall(&mut self, limit: Duration) {
         match self {
             Transport::Plain(sock) => sock.set_write_stall(limit),
             Transport::Tls(tls) => tls.sock.set_write_stall(limit),
         }
     }
-    /// The connection for another process to go on with: its socket and, under TLS, the
-    /// stream as plain data ([`TlsStream::export`], which says what `opened` is given). `None`
-    /// for a connection that is ending.
     pub fn export(
         &mut self,
         opened: &mut BytesMut,
@@ -1231,14 +1080,11 @@ impl Transport {
             }
         }
     }
-    /// Gives up what the transport holds only to go on, for a connection that waits for its
-    /// peer: under TLS, the record layer's expanded keys ([`TlsStream::rest`]).
     pub fn rest(&mut self) {
         if let Transport::Tls(tls) = self {
             tls.rest();
         }
     }
-    /// Graceful close: TLS close_notify where applicable, then shutdown(WR).
     pub async fn close(self) {
         match self {
             Transport::Plain(sock) => {
@@ -1249,7 +1095,6 @@ impl Transport {
     }
 }
 
-// Poll-based IO for the HTTP/2 driver, whose one task polls the transport and its streams.
 impl AsyncRead for Transport {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -1359,7 +1204,6 @@ mod tests {
         });
     }
 
-    /// Whether 64 connections `connect` makes to one address leave from odd and even ports.
     #[cfg(any(target_os = "linux", target_os = "epitaph"))]
     fn leaves_from_every_port(connect: impl Fn(SocketAddr) -> u16) -> bool {
         let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1402,11 +1246,6 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
     }
 
-    /// A write bounded by `set_write_stall` fails once the peer has taken nothing for the
-    /// limit, and goes on for a peer that keeps taking bytes, however few: less than the
-    /// kernel waits for before it reports room again. The peer's receive buffer is small, so
-    /// that each of its reads opens its window: with a large one a peer can read for a while
-    /// before the sender is told.
     #[test]
     fn a_write_gives_up_on_a_peer_that_takes_nothing_for_the_stall_limit() {
         use std::sync::atomic::{AtomicBool, Ordering};

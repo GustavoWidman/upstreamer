@@ -1,32 +1,3 @@
-//! Config -> Plan. Runs on the control thread at startup and reload, and in `upstreamer check`
-//! at Nix build time. Pure apart from reading `include` files through [`Sources`].
-//!
-//! Passes, in one walk per site:
-//! 1. Splice includes (cycle check; fragment headers join site headers, fragment errors are
-//!    appended).
-//! 2. Intern var names to [`VarId`]s (a var read before any `set` can reach it is a warning:
-//!    it expands to empty, like an unset Caddy var).
-//! 3. Parse templates; resolve `{re.N}` against the step's own `when` (error if no regex there
-//!    has N groups).
-//! 4. Compile matchers to [`Cond`]; fold constants (e.g. `value` of a constant template) and
-//!    order every `all` cheapest test first.
-//! 5. Intern origins to [`OriginId`] by [`OriginKey`] (conflicting `idle` on one origin is an
-//!    error), and balanced targets to [`PoolId`]s by value (`upstream.rs`).
-//! 6. Validate header names (framing and hop-by-hop headers rejected), statuses, redirect
-//!    codes.
-//! 7. Flag unreachable steps after one that always answers (warning).
-//! 8. Derive listeners and host indexes: each TLS site on its https addresses (+ QUIC if
-//!    http3), each plain site on its http addresses, and one synthetic redirect site on the
-//!    http addresses for every TLS site with redirectHttp. Duplicate host on one listener is
-//!    an error.
-//! 9. Label every terminal and `limit` step with a [`RouteSlot`] (`labels.rs`), kept only
-//!    when some site serves `metrics`.
-//!
-//! Each feature's lowering lives in a child module: `upstream.rs` (proxy targets),
-//! `limit.rs` (`limit` steps), `auth.rs` (`forwardAuth` steps), `cache.rs` (`[cache]`, `proxy.cache`), `key.rs` (request keys),
-//! `labels.rs` (route slots, `metrics`, `Observe`), `trust.rs` (`trustedProxies`), `acme.rs`
-//! (`tls.acme`).
-
 mod acme;
 mod auth;
 mod cache;
@@ -55,17 +26,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Where include files come from. `run` reads the file system; tests use a map.
 pub(crate) trait Sources {
     fn read(&self, path: &Path) -> std::io::Result<Vec<u8>>;
 
-    /// Whether the plan is only looked at, perhaps where the files with secrets are not.
     fn without_secrets(&self) -> bool {
         false
     }
 }
 
-/// Include files from the file system.
 pub(crate) struct FileSystem;
 
 impl Sources for FileSystem {
@@ -78,12 +46,6 @@ const DEFAULT_DIAL: Duration = Duration::from_secs(5);
 const DEFAULT_IDLE: Duration = Duration::from_secs(120);
 const ALT_SVC_MAX_AGE: u32 = 86400;
 
-/// Compiles a parsed config. `generation` is stamped into the plan. On error, every
-/// diagnostic found is returned (not just the first), so one build shows all problems.
-///
-/// Diagnostics about the config itself have no `file`; the caller knows its path and
-/// document (see [`super::load`]). Diagnostics inside an include name the include file and
-/// are already located in it.
 pub(crate) fn compile(
     config: &Config,
     sources: &dyn Sources,
@@ -171,68 +133,40 @@ struct Compiler<'s> {
     sources: &'s dyn Sources,
     diags: Vec<Diagnostic>,
     vars: Vec<Box<str>>,
-    /// Interned by pattern.
     regexes: Vec<(String, Regex)>,
-    /// Origins by identity, pools and discovery sources by value.
     upstreams: upstream::Upstreams,
-    /// The include files being spliced, outermost first (cycle detection).
     includes: Vec<PathBuf>,
-    /// Every fragment read, with its document when it parses, to locate diagnostics inside it.
     fragments: Vec<(PathBuf, Option<Document>)>,
-    /// Interned by path.
     access_logs: Vec<PathBuf>,
-    /// Limit tables, by `LimitId`.
     limits: Vec<LimitSpec>,
     cache: cache::Settings,
-    /// Request series labels, by `RouteSlot`; slot 0 is ("", "").
     routes: Vec<RouteLabel>,
-    /// A `metrics` step was compiled.
     metrics: bool,
-    /// A `basicAuth` step was compiled.
     logins: bool,
-    /// `trustedProxies`, compiled before the sites because proxy steps read it.
     trust: Option<crate::trust::TrustPlan>,
-    /// One per site whose certificate comes from in-process ACME.
     acme: Vec<crate::acme::AcmePlan>,
-    /// The fields that auth steps write, folded; `None` until there is such a step.
     identity: Option<Vec<Box<[u8]>>>,
     site: Site,
 }
 
-/// What the walk of one site accumulates.
 #[derive(Default)]
 struct Site {
     name: String,
-    /// Header name -> where it was first set (for the duplicate check across fragments).
     headers: Vec<(HeaderName, Where)>,
     header_ops: Vec<HeaderOp>,
-    /// Error routes contributed by included fragments, appended after the site's own.
     fragment_errors: Vec<ErrorRoutePlan>,
-    /// Vars some earlier `set` assigns, in walk order.
     assigned: Vec<VarId>,
-    /// Vars already reported as read before any `set`.
     warned: Vec<VarId>,
-    /// Names of the steps enclosing the one being compiled, itself included: the nearest is
-    /// a request's series label.
     named: Vec<Box<str>>,
-    /// Enclosing steps (itself included) that have a `when`.
     guarded: u32,
-    /// An address the site listens on that is not loopback, if any.
     exposed: Option<SocketAddr>,
-    /// `limit` steps with a constant key and no `when` on them or around them, met so far:
-    /// they take a token from every request that reaches them, scrapes included.
     unguarded_limits: Vec<Where>,
-    /// Some step of the main routes is cached.
     cached: bool,
-    /// Some `requestHeaders` op met so far sets a field, which belongs in a cached step's key.
     told: bool,
-    /// A `basicAuth` step was compiled.
     passwords: bool,
-    /// The fields that `requestHeaders` ops met so far write with the client's address in them.
     written: Vec<HeaderName>,
 }
 
-/// A value's location: its file (`None`: the config) and JSON pointer.
 #[derive(Clone, Debug)]
 struct Where {
     file: Option<PathBuf>,
@@ -246,7 +180,6 @@ impl Where {
             ptr: format!("{}/{child}", self.ptr),
         }
     }
-    /// A map key as a pointer segment (RFC 6901 escaping).
     fn key(&self, key: &str) -> Where {
         self.at(key.replace('~', "~0").replace('/', "~1"))
     }
@@ -257,7 +190,6 @@ struct Ctx {
     in_error_route: bool,
 }
 
-/// A matcher after constant folding.
 enum Folded {
     Always,
     Never,
@@ -290,8 +222,6 @@ impl<'s> Compiler<'s> {
         }
     }
 
-    /// The head parser tokenises into a fixed table of field slots, so a larger limit could
-    /// never be honoured.
     fn limits(&mut self, limits: &config::Limits) {
         const MAX_HEADER_FIELDS: u16 = 256;
         if let Some(n) = limits.max_header_fields.filter(|&n| n > MAX_HEADER_FIELDS) {
@@ -386,8 +316,6 @@ impl<'s> Compiler<'s> {
         }
     }
 
-    /// The log a path names. A relative path is an error: it would depend on the directory
-    /// the service happens to start in.
     fn access_log(&mut self, path: &Path, at: &Where) -> Option<LogId> {
         if !path.is_absolute() {
             self.error(
@@ -551,7 +479,6 @@ impl<'s> Compiler<'s> {
         }
         let Some(action) = action else { return };
         match action {
-            // An include without `when` in a sequence is its steps, in place.
             Action::Block(block)
                 if when.is_none()
                     && parent == BlockKind::Seq
@@ -578,7 +505,6 @@ impl<'s> Compiler<'s> {
         }
     }
 
-    /// `None` when the action is invalid (its diagnostics are recorded).
     fn action(
         &mut self,
         action: &config::Action,
@@ -729,7 +655,6 @@ impl<'s> Compiler<'s> {
         })
     }
 
-    /// An auth step, whose place [`Compiler::place`] fills in.
     fn auth_step(&mut self, check: Check) -> Action {
         Action::Auth(Box::new(AuthPlan {
             at: Box::new([]),
@@ -738,8 +663,6 @@ impl<'s> Compiler<'s> {
         }))
     }
 
-    /// Compiles nested steps. The step being compiled holds the var table in its scope; the
-    /// nested steps intern into the same table.
     fn nested<R>(&mut self, scope: &mut Scope<'_>, f: impl FnOnce(&mut Self) -> R) -> R {
         std::mem::swap(scope.vars, &mut self.vars);
         let result = f(self);
@@ -942,7 +865,6 @@ impl<'s> Compiler<'s> {
         })
     }
 
-    /// The forwarding fields of a request whose own header edits are `headers`.
     fn forwarding(&self, headers: &BTreeMap<String, Option<String>>) -> Forwarding {
         let named = |name: &str| headers.keys().any(|k| k.eq_ignore_ascii_case(name));
         let mut client = 0;
@@ -1011,8 +933,6 @@ impl<'s> Compiler<'s> {
         })
     }
 
-    /// Compiles a matcher. `sources` collects the regexes `{re.N}` may read: the step's
-    /// top-level `pathRegex` and `regex` (`None` inside `all`/`any`/`none`).
     fn matcher(
         &mut self,
         m: &config::Matcher,
@@ -1157,7 +1077,6 @@ impl<'s> Compiler<'s> {
         fold_all(parts)
     }
 
-    /// Interns a regex by pattern. Returns its id and group count (group 0 included).
     fn regex(&mut self, src: &str, at: &Where) -> Option<(RegexId, u8)> {
         let index = match self.regexes.iter().position(|(p, _)| p == src) {
             Some(i) => i,
@@ -1176,10 +1095,6 @@ impl<'s> Compiler<'s> {
         Some((RegexId(index as u16), groups.min(u8::MAX as usize) as u8))
     }
 
-    /// The `Strict-Transport-Security` value of a TLS site. Unset, it is on exactly when
-    /// `redirected`: the site's names are answered over plain HTTP only with a redirect, so
-    /// no plain-HTTP service of this proxy under those names breaks when a browser holds
-    /// them to HTTPS on every port (RFC 6797 §8.3).
     fn hsts(
         &mut self,
         hsts: Option<&config::Hsts>,
@@ -1218,7 +1133,6 @@ impl<'s> Compiler<'s> {
         let mut listeners: Vec<(ListenerKey, Vec<HostEntry>)> = Vec::new();
         let mut certs: Vec<CertSource> = Vec::new();
         let mut redirect_hosts: Vec<HostEntry> = Vec::new();
-        // The names of http-01 sites that get no redirect: tokens only.
         let mut token_hosts: Vec<HostEntry> = Vec::new();
         let https_port = config.listen.https.first().map_or(443, SocketAddr::port);
 
@@ -1357,8 +1271,6 @@ impl<'s> Compiler<'s> {
                 add(&mut listeners, addr, ListenerKind::Http, &redirect_hosts);
             }
         }
-        // The redirect answers every token, so a name it serves needs no entry here, and a name
-        // two sites list needs one.
         let mut seen: Vec<HostPattern> = redirect_hosts.iter().map(|e| e.pattern.clone()).collect();
         token_hosts.retain(|e| {
             let new = !seen.contains(&e.pattern);
@@ -1389,7 +1301,6 @@ impl<'s> Compiler<'s> {
             }
         };
         let mut specs = Vec::new();
-        // One report per duplicated host entry, at its first listener.
         let mut reported: Vec<String> = Vec::new();
         for (key, entries) in listeners {
             let mut unique: Vec<&HostEntry> = Vec::new();
@@ -1422,7 +1333,6 @@ impl<'s> Compiler<'s> {
     }
 }
 
-/// Adds a certificate source, merging its names into an earlier one with the same files.
 fn add_cert(certs: &mut Vec<CertSource>, source: CertSource) {
     match certs
         .iter_mut()
@@ -1441,7 +1351,6 @@ fn add_cert(certs: &mut Vec<CertSource>, source: CertSource) {
     }
 }
 
-/// Puts `entries` on the listener for `addr` and `kind`, creating it on first use.
 fn add(
     listeners: &mut Vec<(ListenerKey, Vec<HostEntry>)>,
     addr: SocketAddr,
@@ -1465,8 +1374,6 @@ struct HostEntry {
     pattern: HostPattern,
     site: SiteId,
     at: Where,
-    /// Set for the entries of the redirect site and the ACME tokens site: the TLS site they
-    /// stand for.
     redirect_of: Option<SiteId>,
 }
 
@@ -1478,10 +1385,8 @@ pub(crate) fn kind_name(kind: ListenerKind) -> &'static str {
     }
 }
 
-/// Where an ACME CA fetches HTTP-01 tokens (RFC 8555 section 8.3).
 const ACME_CHALLENGE_PREFIX: &[u8] = b"/.well-known/acme-challenge/";
 
-/// The step that answers ACME HTTP-01 tokens, labelled `slot`.
 fn token_step(slot: Option<RouteSlot>) -> Step {
     Step {
         when: Some(Cond::Test(Test::Path(PathPatterns {
@@ -1494,9 +1399,6 @@ fn token_step(slot: Option<RouteSlot>) -> Step {
     }
 }
 
-/// The site the names of an http-01 site reach on the http addresses when they get no
-/// redirect (the site has its own `listen`, or `redirectHttp: false`): the CA's tokens, and
-/// 404 for anything else. `slots` labels its two steps (the token, the 404).
 fn tokens_site_plan(slots: [Option<RouteSlot>; 2]) -> SitePlan {
     let steps = vec![
         token_step(slots[0]),
@@ -1520,12 +1422,8 @@ fn tokens_site_plan(slots: [Option<RouteSlot>; 2]) -> SitePlan {
     }
 }
 
-/// The name of the synthetic ACME HTTP-01 tokens site, in logs and metrics labels.
 const TOKENS_SITE: &str = "ACME HTTP-01 tokens";
 
-/// The site every TLS site's names reach on the http addresses: `308` to the same host and
-/// target on https, after answering ACME HTTP-01 tokens when in-process ACME uses them.
-/// `slots` labels its two steps (the redirect, the token).
 fn redirect_site(https_port: u16, acme_http01: bool, slots: [Option<RouteSlot>; 2]) -> SitePlan {
     let mut parts = vec![
         Part::Lit((*b"https://").into()),
@@ -1564,7 +1462,6 @@ fn redirect_site(https_port: u16, acme_http01: bool, slots: [Option<RouteSlot>; 
     }
 }
 
-/// The name of the synthetic HTTP->HTTPS redirect site, in logs and metrics labels.
 const REDIRECT_SITE: &str = "HTTP->HTTPS redirect";
 
 fn mark_captures(cond: &mut Cond, regex: RegexId) {
@@ -1622,7 +1519,6 @@ fn fold_none(items: Vec<Folded>) -> Folded {
     }
 }
 
-/// Splits path patterns by shape. `Ok(None)`: a `*` pattern matches every path.
 fn path_patterns(patterns: &[String]) -> Result<Option<PathPatterns>, (usize, String)> {
     let mut exact = Vec::new();
     let mut prefix = Vec::new();
@@ -1657,7 +1553,6 @@ struct Origin {
     addr: OriginAddr,
 }
 
-/// `http://host:port` or `https://host:port`; the port defaults to the scheme's.
 fn parse_origin(to: &str) -> Result<Origin, String> {
     let bad = |why: &str| format!("upstream {to:?}: {why}");
     let (https, rest) = match to.split_once("://") {
@@ -1793,8 +1688,6 @@ mod tests {
         )
     }
 
-    /// The `Strict-Transport-Security` value of the one site of a config whose top level
-    /// has `top` and whose site has `site`, both JSON members.
     fn hsts_of(top: &str, site: &str) -> Option<String> {
         let json = format!(
             r#"{{"version":1,{top}"sites":[{{"name":"a","hosts":["a.example"],{site}}}]}}"#
@@ -2109,7 +2002,6 @@ mod tests {
         );
     }
 
-    /// Every terminal of `block`, with its slot's (site, route) label.
     fn labels<'p>(plan: &'p Plan, block: &'p Block, out: &mut Vec<Option<(&'p str, &'p str)>>) {
         for step in block.steps.iter() {
             match &step.action {

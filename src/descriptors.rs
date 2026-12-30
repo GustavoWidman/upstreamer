@@ -1,17 +1,12 @@
-//! How many files and sockets the process may have open.
-
 use crate::log::debug;
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "epitaph"))]
 use std::os::fd::FromRawFd;
 
-/// The limit in force. None: the system does not say.
 pub(crate) fn limit() -> Option<u64> {
     read().ok().map(|limit| limit.rlim_cur)
 }
 
-/// Raises the limit to the most that this process may set. The usual one is made for programs that
-/// call `select`, and each connection takes a descriptor or two.
 pub(crate) fn raise() {
     if let Err(e) = try_raise() {
         debug!("the limit of open files stays as it is: {e}");
@@ -32,7 +27,6 @@ fn try_raise() -> io::Result<()> {
     }
 }
 
-/// The descriptors the table has room for from the start: 512 KiB of kernel memory.
 #[cfg(any(target_os = "linux", target_os = "epitaph"))]
 const ROOM: libc::rlim_t = 1 << 16;
 

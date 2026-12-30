@@ -1,27 +1,3 @@
-//! Sans-IO HTTP/1.1. Parsing copies the head (only the head) out of the read buffer into the
-//! exchange's recycled head buffer; body bytes stay in the read buffer and are relayed from
-//! there.
-//!
-//! Smuggling and robustness rules (RFC 9112), all rejections answering 400 and closing:
-//! - Content-Length and Transfer-Encoding together; several differing Content-Lengths or one
-//!   that is not 1*DIGIT; Transfer-Encoding without a final `chunked`, with `chunked` twice,
-//!   or in HTTP/1.0. Another coding before a final `chunked` is not implemented (501).
-//! - A field name that becomes `content-length` or `transfer-encoding` once `_` is read as `-`
-//!   (some origins normalise underscores, and would frame the body differently).
-//! - CONNECT in any request form (501): no tunnel is served, so no 2xx ever answers one.
-//! - obs-fold, bare CR, bare LF, whitespace before the colon, control bytes in values.
-//! - `*` as the target of any method but OPTIONS.
-//! - HTTP/1.1 requests without exactly one Host, or with a Host that is not an authority.
-//! - Head over `max_head_bytes` (431; 414 when the request line does not end within it, 501
-//!   when the method does not), more than `max_header_fields` fields (431).
-//! - Chunk sizes over 16 hex digits, chunk extensions over 4 KiB, trailers over 32 KiB, and
-//!   bare CR, bare LF or control bytes anywhere in chunk framing.
-//! - An expectation other than `100-continue` (417): Expect is never forwarded.
-//!
-//! The writers are the last step before the wire: they never emit a hop-by-hop field taken
-//! from a head, always write framing themselves, and drop a field whose value holds CR, LF or
-//! NUL (templates can expand decoded request bytes into values).
-
 use crate::msg::{Fields, Known, Method, RequestHead, ResponseHead, Status, Version};
 use std::mem::MaybeUninit;
 use std::ops::Range;
@@ -31,31 +7,25 @@ pub(crate) struct Limits {
     pub max_header_fields: u16,
 }
 
-/// Field slots on the parser's stack. `max_header_fields` above this behaves as this.
 const FIELD_SLOTS: usize = 256;
 const MAX_CHUNK_EXT: u32 = 4 * 1024;
 const MAX_TRAILER: u32 = 32 * 1024;
 
-/// How the body after a head is delimited.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Framing {
     None,
     Length(u64),
     Chunked,
-    /// Response only: body runs to EOF (HTTP/1.0 upstreams); the downstream connection is
-    /// then re-framed (chunked to h1.1 clients, DATA to h2/h3).
     UntilClose,
 }
 
 #[derive(Debug)]
 pub(crate) enum Parsed<T> {
-    /// Head complete: `head_len` bytes of the buffer were the head.
     Complete {
         head_len: usize,
         framing: Framing,
         extra: T,
     },
-    /// Need more bytes.
     Partial,
 }
 
@@ -63,7 +33,6 @@ pub(crate) enum Parsed<T> {
 pub(crate) struct RequestExtra {
     pub keep_alive: bool,
     pub expect_continue: bool,
-    /// `Connection: upgrade` + `Upgrade: <proto>` on an HTTP/1.1 request of any method.
     pub upgrade: bool,
 }
 
@@ -76,15 +45,12 @@ pub(crate) struct ResponseExtra {
 pub(crate) enum ParseError {
     Malformed,
     HeadTooLarge,
-    /// A request line longer than `max_head_bytes` (414).
     UriTooLong,
     TooManyFields,
     Smuggling,
     BadPath,
-    /// An expectation this server cannot meet (417).
     ExpectationFailed,
     UnsupportedVersion,
-    /// A method, transfer coding or request form this server does not implement (501).
     NotImplemented,
 }
 
@@ -113,7 +79,6 @@ impl ParseError {
     }
 }
 
-/// Whether the request line is `method SP target SP HTTP/DIGIT.DIGIT` (RFC 9112 §2.3).
 fn names_other_version(buf: &[u8]) -> bool {
     let line = memchr::memchr(b'\r', buf).map_or(buf, |i| &buf[..i]);
     let mut parts = line.split(|&b| b == b' ');
@@ -135,7 +100,6 @@ fn slot_count(limits: &Limits) -> usize {
     usize::from(limits.max_header_fields).min(FIELD_SLOTS)
 }
 
-/// Turns httparse's status into the head length, applying the size cap. `None` is partial.
 fn head_len(
     status: httparse::Status<usize>,
     buf: &[u8],
@@ -169,8 +133,6 @@ fn oversized_request(buf: &[u8], limits: &Limits) -> ParseError {
 /// httparse accepts a bare LF as a line end (RFC 9112 §2.2 allows it); a proxy must not, since
 /// the origin may split lines differently.
 fn crlf_only(head: &[u8]) -> Result<(), ParseError> {
-    // One pass over every byte and the one before it, with no early exit, which the compiler
-    // turns into vector compares: a search per line costs more on heads of short lines.
     let bare = head.first() == Some(&b'\n')
         || head
             .iter()
@@ -203,8 +165,6 @@ fn trim_ows(v: &[u8]) -> &[u8] {
     &v[start..end]
 }
 
-/// A name that is not a framing field but reads as one with `_` taken for `-`. Only a name
-/// as long as one of them can be, so most names are judged by their length alone.
 fn framing_alias(name: &[u8]) -> bool {
     let real: &[u8] = match name.len() {
         14 => b"content-length",
@@ -218,8 +178,6 @@ fn framing_alias(name: &[u8]) -> bool {
         })
 }
 
-/// Copies the tokenised fields of the head in `head` into `fields`, rejecting framing aliases.
-/// Their lines are copied as one block.
 fn copy_fields(
     head: &[u8],
     parsed: &[httparse::Header<'_>],
@@ -238,7 +196,6 @@ fn copy_fields(
     Ok(())
 }
 
-/// Non-empty elements of a comma-separated field, over every field line with this tag.
 fn elements(fields: &Fields, tag: Known) -> impl Iterator<Item = &[u8]> {
     fields
         .values_known(tag)
@@ -247,8 +204,6 @@ fn elements(fields: &Fields, tag: Known) -> impl Iterator<Item = &[u8]> {
         .filter(|e| !e.is_empty())
 }
 
-/// What the framing fields of a message say, before body presence is considered: `None` when
-/// it has neither Transfer-Encoding nor Content-Length.
 fn declared_framing(fields: &Fields, version: Version) -> Result<Option<Framing>, ParseError> {
     let has_te = fields.get(Known::TransferEncoding).is_some();
     let has_cl = fields.get(Known::ContentLength).is_some();
@@ -293,7 +248,6 @@ fn declared_framing(fields: &Fields, version: Version) -> Result<Option<Framing>
         .ok_or(ParseError::Malformed)
 }
 
-/// `1*DIGIT` that fits a `u64`.
 fn parse_length(digits: &[u8]) -> Result<u64, ParseError> {
     if digits.is_empty() {
         return Err(ParseError::Malformed);
@@ -334,7 +288,6 @@ pub(crate) fn parse_request(
     }
 }
 
-/// Where the minor digit of an `HTTP/1.x` request line is, for x above 1.
 fn later_minor(buf: &[u8]) -> Option<usize> {
     let line = memchr::memchr(b'\r', buf).map_or(buf, |i| &buf[..i]);
     let version = line.rsplit(|&b| b == b' ').next()?;
@@ -425,7 +378,6 @@ fn parse_request_head(
     })
 }
 
-/// Parses an upstream response head. `method` decides body presence (HEAD, 1xx, 204, 304).
 pub(crate) fn parse_response(
     buf: &[u8],
     limits: &Limits,
@@ -465,33 +417,22 @@ pub(crate) fn parse_response(
     })
 }
 
-/// Incremental chunked-framing tracker (RFC 9112 §7.1). Used two ways:
-/// - pass-through (h1 -> h1): `scan` finds where the message ends in raw bytes that are
-///   forwarded unchanged, so chunked bodies are never re-encoded;
-/// - decode (h1 upstream -> h2/h3 downstream): `decode` yields data ranges.
-///
-/// Both run the same state machine, so a body that scans clean decodes clean.
 #[derive(Debug, Default)]
 pub(crate) struct Chunked {
     state: ChunkState,
     remaining_in_chunk: u64,
-    /// Size digits in `Size`, extension bytes in `Ext`, trailer bytes in the trailer states.
     count: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum ChunkState {
-    /// Hex digits of a chunk size.
     #[default]
     Size,
-    /// After the size: whitespace and `;` extensions, up to CR.
     Ext,
-    /// CR of the size line seen.
     SizeLf,
     Data,
     DataCr,
     DataLf,
-    /// At the start of a trailer field line, or of the final CRLF.
     TrailerStart,
     Trailer,
     TrailerLf,
@@ -500,13 +441,10 @@ enum ChunkState {
 }
 
 pub(crate) enum Scan {
-    /// All of the input belongs to the message; more to come.
     More,
-    /// The message ends after `n` bytes of the input.
     End(usize),
 }
 
-/// The value of a hex digit (the caller matched one).
 fn hex(b: u8) -> u8 {
     match b {
         b'0'..=b'9' => b - b'0',
@@ -515,7 +453,6 @@ fn hex(b: u8) -> u8 {
     }
 }
 
-/// Bytes allowed inside a chunk extension or trailer line: HTAB, visible ASCII, obs-text.
 fn field_byte(b: u8) -> bool {
     b == b'\t' || (b' '..=b'~').contains(&b) || b >= 0x80
 }
@@ -528,8 +465,6 @@ impl Chunked {
         })
     }
 
-    /// Data ranges within `input` go to `out`; returns how many input bytes were consumed and
-    /// whether the message ended.
     pub fn decode(
         &mut self,
         input: &[u8],
@@ -541,8 +476,6 @@ impl Chunked {
         })
     }
 
-    /// [`Chunked::scan`] for a reader that wants to know how many bytes of `input` are data, and
-    /// how many come before the trailers: all up to the end of the last chunk's size line.
     pub fn measure(&mut self, input: &[u8]) -> Result<(u64, usize), ParseError> {
         use ChunkState::*;
         let mut data = 0;
@@ -554,8 +487,6 @@ impl Chunked {
         Ok((data, chunks))
     }
 
-    /// Runs the state machine over `input`, reporting data ranges, and where the trailer
-    /// section starts; `Some(n)` when the message ended after `n` bytes.
     fn advance(
         &mut self,
         input: &[u8],
@@ -637,15 +568,11 @@ impl Chunked {
     }
 }
 
-/// Body framing the h1 encoder writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OutFraming {
     Length(u64),
-    /// Upstream's chunked bytes forwarded unchanged.
     ChunkedPassthrough,
-    /// We produce the chunks (compressed or EOF-delimited bodies).
     Chunked,
-    /// No body and no framing field (HEAD, statuses without content).
     None,
 }
 
@@ -670,10 +597,6 @@ fn push_field(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
     out.extend_from_slice(b"\r\n");
 }
 
-/// Writes the head's fields that may cross this hop: no hop-by-hop field, no Content-Length
-/// (framing is written from the body), none tagged `also_skip`, and no value that would break
-/// the field line. Fields are stored as their lines, so each run of written fields that follow
-/// each other in the buffer goes out in one copy.
 fn push_end_to_end(out: &mut Vec<u8>, fields: &Fields, also_skip: Option<Known>) {
     let mut run = 0..0;
     for (line, tag) in fields.lines() {
@@ -690,7 +613,6 @@ fn push_end_to_end(out: &mut Vec<u8>, fields: &Fields, also_skip: Option<Known>)
     out.extend_from_slice(&fields.buf[run]);
 }
 
-/// `Connection: upgrade` and the head's Upgrade fields, for a 101 or an upgrade request.
 fn push_upgrade(out: &mut Vec<u8>, fields: &Fields) {
     out.extend_from_slice(b"connection: upgrade\r\n");
     for value in fields.values_known(Known::Upgrade) {
@@ -712,10 +634,6 @@ fn push_framing(out: &mut Vec<u8>, framing: OutFraming) {
     }
 }
 
-/// Serialises a response head: status line, live end-to-end fields, framing, `Connection`,
-/// `Date` when given (replacing any Date in the head). One contiguous write into `out` (the
-/// head is copied once; the body never is).
-///
 /// `version` is the client's. The status line always says HTTP/1.1 (RFC 9110 §2.5), but an
 /// HTTP/1.0 client gets no chunked framing: a chunked body is then written close-delimited,
 /// decoded by the caller, with `Connection: close`. A 101 carries `Connection: upgrade` and
@@ -758,12 +676,6 @@ pub(crate) fn write_response_head(
     out.extend_from_slice(b"\r\n");
 }
 
-/// Serialises an upstream request head: `method target HTTP/1.1`, live end-to-end fields
-/// except Expect (100-continue is answered here, never forwarded), framing, and for an upgrade
-/// `Connection: upgrade` with the client's Upgrade fields. The target is
-/// [`RequestHead::write_upstream_target`]'s. HTTP/1.1 needs a Host, so a head without one
-/// (an HTTP/1.0 client) sends the routing host, which is empty for such a client. Callers
-/// apply the proxy's header edits to `head.fields` first.
 pub(crate) fn write_request_head(
     head: &RequestHead,
     framing: OutFraming,
@@ -785,12 +697,8 @@ pub(crate) fn write_request_head(
     out.extend_from_slice(b"\r\n");
 }
 
-/// `HTTP/1.1 100 Continue\r\n\r\n`, written when the handler first reads a body whose request
-/// had `Expect: 100-continue` (Expect is not forwarded).
 pub(crate) const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
-/// Codec entry points for the fuzz targets and benchmarks (`internals` feature). The `check_*`
-/// functions panic when the codec breaks one of its own invariants on the given input.
 #[cfg(feature = "internals")]
 pub mod harness {
     use super::*;
@@ -804,8 +712,6 @@ pub mod harness {
         }
     }
 
-    /// Limits for parsing what the codec wrote: the receiver applies its own, and the writer
-    /// may add a field (Host, Connection, Date) to a head that was at the cap.
     const WRITTEN: Limits = Limits {
         max_head_bytes: u32::MAX,
         max_header_fields: FIELD_SLOTS as u16,
@@ -826,8 +732,6 @@ pub mod harness {
             .map(|(n, v, _)| (n, v))
     }
 
-    /// Request heads and an output buffer reused across calls, as a connection reuses its
-    /// exchange.
     pub struct Requests {
         limits: Limits,
         head: RequestHead,
@@ -847,7 +751,6 @@ pub mod harness {
     }
 
     impl Requests {
-        /// Parses a request head; its length when complete and valid.
         pub fn parse(&mut self, buf: &[u8]) -> Option<usize> {
             match parse_request(buf, &self.limits, &mut self.head) {
                 Ok(Parsed::Complete { head_len, .. }) => Some(head_len),
@@ -855,7 +758,6 @@ pub mod harness {
             }
         }
 
-        /// Parses a request head and serialises it for the upstream; the bytes written.
         pub fn forward(&mut self, buf: &[u8]) -> usize {
             let Ok(Parsed::Complete { framing, .. }) =
                 parse_request(buf, &self.limits, &mut self.head)
@@ -867,8 +769,6 @@ pub mod harness {
             self.out.len()
         }
 
-        /// A head the codec accepts is forwarded as bytes that parse back to the same request:
-        /// method, path, host, end-to-end fields and framing.
         pub fn check(&mut self, buf: &[u8]) {
             let Ok(Parsed::Complete {
                 head_len, framing, ..
@@ -908,7 +808,6 @@ pub mod harness {
         }
     }
 
-    /// Response heads and an output buffer reused across calls.
     pub struct Responses {
         limits: Limits,
         head: ResponseHead,
@@ -928,8 +827,6 @@ pub mod harness {
     }
 
     impl Responses {
-        /// Parses an upstream response head to a GET and serialises it for an HTTP/1.1 client;
-        /// the bytes written.
         pub fn relay(&mut self, buf: &[u8], date: &[u8]) -> usize {
             let Ok(Parsed::Complete { framing, extra, .. }) =
                 parse_response(buf, &self.limits, Method::Get, &mut self.head)
@@ -948,10 +845,6 @@ pub mod harness {
             self.out.len()
         }
 
-        /// A response head the codec accepts (as the answer to a GET when `head_request` is
-        /// false, to a HEAD otherwise) is relayed as bytes that parse back to the same status,
-        /// end-to-end fields, framing and persistence. A body read to close is re-framed
-        /// chunked.
         pub fn check(&mut self, buf: &[u8], head_request: bool) {
             let method = if head_request {
                 Method::Head
@@ -1000,12 +893,6 @@ pub mod harness {
         }
     }
 
-    /// Checks what a server wrote on a connection (`output`) against what the client sent
-    /// (`input`): responses, each a head that parses and a body whole by its framing (the
-    /// last may be cut, by a failed upstream or a closed connection), in order, at most one
-    /// for each request sent and one more for bytes that were none, nothing after a
-    /// response that closes the connection, and nothing to read as a response after a
-    /// `101`.
     pub(crate) fn check_conversation(input: &[u8], output: &[u8]) {
         let limits = Limits {
             max_head_bytes: u32::MAX,
@@ -1025,8 +912,6 @@ pub mod harness {
                 Framing::Chunked => scan_chunked(rest),
                 Framing::None | Framing::UntilClose => Some(0),
             };
-            // A request that asks for an upgrade gets one only from an origin, and the
-            // check ends at its 101; until then the connection goes on.
             match body {
                 Some(n) => rest = &rest[n..],
                 None => break,
@@ -1078,7 +963,6 @@ pub mod harness {
         }
     }
 
-    /// Scans a chunked body; where the message ends, if it does.
     pub fn scan_chunked(input: &[u8]) -> Option<usize> {
         match Chunked::default().scan(input) {
             Ok(Scan::End(n)) => Some(n),
@@ -1098,8 +982,6 @@ pub mod harness {
         Ok(None)
     }
 
-    /// `scan` gives the same answer whole and split at any point; `decode` agrees with it,
-    /// returns in-bounds ordered ranges, and its data re-encoded decodes to the same data.
     pub fn check_chunked(input: &[u8]) {
         let whole = scan_pieces(&[input]);
         let cut = input
@@ -1516,15 +1398,11 @@ mod tests {
         }
     }
 
-    /// Request smuggling corpus: every message here frames its body ambiguously or in a way an
-    /// origin may read differently, and must be refused before anything is forwarded.
     #[test]
     fn smuggling_corpus_is_refused() {
         let corpus: &[&[u8]] = &[
-            // CL.TE and TE.CL
             b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 6\r\nTransfer-Encoding: chunked\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 6\r\n\r\n",
-            // TE obfuscations
             b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, identity\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n",
@@ -1544,28 +1422,23 @@ mod tests {
             b"POST / HTTP/1.1\r\nHost: a\r\nContent_Length: 4\r\n\r\n",
             // TE in HTTP/1.0 (RFC 9112 §6.1: faulty framing)
             b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n",
-            // Differing and malformed Content-Length
             b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 50\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 50\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0x5\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\x00\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length : 5\r\n\r\n",
-            // Line endings: bare LF, bare CR
             b"POST / HTTP/1.1\nHost: a\nContent-Length: 5\n\n",
             b"POST / HTTP/1.1\r\nHost: a\nContent-Length: 5\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\n",
             b"POST / HTTP/1.1\r\nHost: a\rContent-Length: 5\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\r\nX: a\rb\r\n\r\n",
-            // NUL and control bytes
             b"POST / HTTP/1.1\r\nHost: a\r\nX: a\x00b\r\n\r\n",
             b"POST /\x00 HTTP/1.1\r\nHost: a\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\x00\r\n\r\n",
             b"POST / HTTP/1.1\r\nHost: a\r\nX: \x7f\r\n\r\n",
-            // Request line games
             b"POST  / HTTP/1.1\r\nHost: a\r\n\r\n",
             b"POST / HTTP/1.1 \r\nHost: a\r\n\r\n",
             b"POST /a b HTTP/1.1\r\nHost: a\r\n\r\n",
-            // Two Hosts (the routing host and the forwarded one could differ)
             b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
         ];
         for raw in corpus {
@@ -1900,7 +1773,6 @@ mod tests {
         );
     }
 
-    /// Chunk framing that an origin or client could split differently, or that overflows.
     #[test]
     fn chunked_smuggling_corpus_is_refused() {
         let ext = format!("1;{}\r\na\r\n0\r\n\r\n", "x".repeat(4 * 1024 + 1));
@@ -2092,8 +1964,6 @@ mod tests {
     }
 
     proptest! {
-        /// Whatever head the proxy builds, the bytes it sends upstream parse back to the same
-        /// request with the same framing.
         #[test]
         fn upstream_requests_round_trip(
             method in prop_oneof![Just("GET".to_string()), Just("POST".to_string()), "[A-Z]{1,10}"],
@@ -2141,8 +2011,6 @@ mod tests {
             prop_assert_eq!(parsed_framing, expected);
         }
 
-        /// A response head written for an HTTP/1.1 client parses back to the same status,
-        /// fields, framing and persistence.
         #[test]
         fn responses_round_trip(
             code in 100u16..=999,
@@ -2172,8 +2040,6 @@ mod tests {
             prop_assert_eq!(parsed_keep_alive, keep_alive && expected != Framing::UntilClose);
         }
 
-        /// Chunked encoding of any data, split anywhere: the scan ends exactly at the end of
-        /// the message and decoding yields the data.
         #[test]
         fn chunked_round_trip(
             chunks in proptest::collection::vec(proptest::collection::vec(any::<u8>(), 1..64), 0..8),

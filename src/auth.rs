@@ -1,13 +1,3 @@
-//! Auth steps: whether a request may go on.
-//!
-//! Origins learn who sent a request from request fields that a step writes ([`Identity`]). No
-//! client may send those itself, to any site: a site without a step may proxy to an origin that
-//! trusts them.
-//!
-//! The router stops at a step with `Outcome::Auth`; [`run`] has it checked, and goes on with the
-//! route after a pass. Whatever else happens ends the request, and what earlier steps wrote about
-//! the user goes before an error route can send it anywhere.
-
 mod basic;
 mod forward;
 pub(crate) mod logins;
@@ -21,11 +11,8 @@ use crate::plan::{AuthPlan, Check, SitePlan};
 use crate::route::{self, Effects, Outcome};
 use crate::runtime::{Core, CoreSnapshot};
 
-/// The request fields that the auth steps of a config write, `Authorization` aside: a client
-/// may send that one, and a step that writes it replaces it.
 #[derive(Debug)]
 pub(crate) struct Identity {
-    /// Each [`folded`].
     pub names: Box<[Box<[u8]>]>,
 }
 
@@ -43,14 +30,11 @@ fn fold(b: u8) -> u8 {
     }
 }
 
-/// Whether `name` is a spelling of `folded`.
 fn spells(name: &[u8], folded: &[u8]) -> bool {
     name.len() == folded.len() && name.iter().zip(folded).all(|(&b, &f)| fold(b) == f)
 }
 
 impl Identity {
-    /// Removes the fields, and an `Authorization` that the config wrote, from a request that is
-    /// not let through.
     fn revoke(&self, fields: &mut Fields) {
         self.strip(fields);
         if !fields.has_own(Known::Authorization) {
@@ -58,7 +42,6 @@ impl Identity {
         }
     }
 
-    /// Removes the fields from a request.
     pub fn strip(&self, fields: &mut Fields) {
         let Fields { buf, table, .. } = fields;
         for field in table.iter_mut().filter(|field| field.live) {
@@ -68,7 +51,6 @@ impl Identity {
     }
 }
 
-/// Removes every spelling of the field `name` from a request.
 fn remove(fields: &mut Fields, name: &[u8]) {
     let name = folded(name);
     let Fields { buf, table, .. } = fields;
@@ -77,11 +59,6 @@ fn remove(fields: &mut Fields, name: &[u8]) {
     }
 }
 
-/// Readies a request for the steps of a config with auth steps, before the first one: it has
-/// no identity field the client chose, and where `site` guards paths, its path is the one an
-/// origin acts on, and no field names another that some origins would act on instead. An error
-/// is a path that two origins could read as different ones, or a host that an auth server could:
-/// a site with a wildcard takes `a.test,b.test` for one name.
 pub(crate) fn prepare(
     identity: &Identity,
     site: &SitePlan,
@@ -109,11 +86,6 @@ pub(crate) fn prepare(
     Ok(())
 }
 
-/// Runs the route on from `step`, through it and every later auth step the request meets, to
-/// what answers it: [`Outcome::Answered`] when a step did, with the answer in `resp`. The body
-/// comes back for whatever does.
-///
-/// Boxed by its caller, so no other request's future has the room for it.
 pub(crate) async fn run<'p, 'b>(
     core: &Core,
     snap: &'p CoreSnapshot,
@@ -137,7 +109,6 @@ pub(crate) async fn run<'p, 'b>(
             Err(Refusal::Failed(status)) => {
                 (Some(AuthResult::Failed), Some(Outcome::Error(status)))
             }
-            // The check came to nothing, and no error route has anyone to answer.
             Err(Refusal::Gone) => {
                 *resp = pipeline::bare(ex, Status::BAD_GATEWAY);
                 (None, Some(Outcome::Answered))
@@ -164,23 +135,13 @@ pub(crate) async fn run<'p, 'b>(
     }
 }
 
-/// Why a request does not go on.
 enum Refusal {
-    /// The auth server's answer, in the response, is the client's.
     Answered,
-    /// The check says no, with this status for the error routes.
     Denied(Status),
-    /// There was no check, or none that came to an end: this status for the error routes.
     Failed(Status),
-    /// The client left.
     Gone,
 }
 
-/// Adds what auth steps have to say to the client to the final response of a request that no
-/// auth server answered itself: the servers' cookies, and with a 401 the challenges.
-///
-/// A response with a cookie for one user must not be stored by a cache in front of this proxy,
-/// whatever the origin said of it when it knew of no cookie.
 pub(crate) fn finish(auth: &Auth, ex: &Exchange, resp: &mut ResponseHead) {
     if resp.status == Status::UNAUTHORIZED {
         for &value in &auth.challenges {

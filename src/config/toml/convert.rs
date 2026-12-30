@@ -1,41 +1,18 @@
-//! TOML to a JSON value, and back.
-//!
-//! The library reads configs through it, and `upstreamer convert` through
-//! `upstreamer::convert`, so both read TOML one way.
-//!
-//! Reading, all the rules:
-//! - tables become objects, arrays arrays, strings, integers, floats and booleans themselves;
-//! - an offset date-time becomes its RFC 3339 string (the schema's `after` reads unix seconds
-//!   and RFC 3339 alike);
-//! - a local date, local time or local date-time is an error at its position: the schema has no
-//!   value for a time without a zone.
-//!
-//! Writing is the inverse. The one value TOML lacks is `null`. The schema reads `null` and an
-//! absent key alike everywhere except in a header map, where `null` removes the header and
-//! `false` says the same thing, so `null` is written as `false` inside `headers` and
-//! `requestHeaders` and dropped everywhere else. A `null` in an array has no TOML spelling and
-//! is an error.
-
 use serde_json::{Map, Number, Value};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use toml_edit::{Item, Table};
 
-/// A parsed document: its JSON value and where each value sits in the text.
 pub(crate) struct Converted {
     pub value: Value,
-    /// Byte offset of the start of each value, by JSON pointer (RFC 6901). Tables reached
-    /// only through dotted keys have the offset of their key.
     pub starts: HashMap<String, usize>,
 }
 
-/// Why a document did not convert: a message, and the byte offset it applies to when known.
 pub(crate) struct Failure {
     pub offset: Option<usize>,
     pub message: String,
 }
 
-/// 1-based line and column of byte `at` of `text`.
 pub(crate) fn line_column(text: &str, at: usize) -> (usize, usize) {
     let before = &text.as_bytes()[..at.min(text.len())];
     let line = before.iter().filter(|&&b| b == b'\n').count() + 1;
@@ -62,8 +39,6 @@ fn table(t: &Table, pointer: &str, starts: &mut HashMap<String, usize>) -> Resul
     let mut map = Map::new();
     for (key, item) in t.iter() {
         let child = format!("{pointer}/{}", key.replace('~', "~0").replace('/', "~1"));
-        // A value is located by its own text; a table by its header, or for a dotted key by
-        // the key that opens it.
         let start = item_start(item).or_else(|| t.key(key).and_then(|k| k.span()).map(|s| s.start));
         if let Some(start) = start {
             starts.insert(child.clone(), start);
@@ -159,8 +134,6 @@ fn value(
     })
 }
 
-/// A JSON document, indented, with the keys a reader looks for first (`version`, `name`,
-/// `hosts`) before the rest.
 pub(crate) fn emit_json(value: &Value) -> String {
     fn write(out: &mut String, value: &Value, depth: usize) {
         let indent = |out: &mut String, depth: usize| {
@@ -201,11 +174,8 @@ pub(crate) fn emit_json(value: &Value) -> String {
     out
 }
 
-/// A line may be this wide before a value moves to a table of its own, or an array onto
-/// several lines.
 const WIDTH: usize = 100;
 
-/// A JSON document as TOML text. The document must be an object.
 pub(crate) fn emit(document: &Value) -> Result<String, String> {
     let Value::Object(root) = document else {
         return Err("a config is an object at the top level".into());
@@ -216,8 +186,6 @@ pub(crate) fn emit(document: &Value) -> Result<String, String> {
     Ok(out)
 }
 
-/// `null` in a header map is `false`, `null` elsewhere is no key; an array with a `null` is an
-/// error naming the element.
 fn normalize(value: &Value, pointer: &str, key: &str) -> Result<Value, String> {
     match value {
         Value::Object(map) => normalize_object(map, pointer, key).map(Value::Object),
@@ -258,13 +226,9 @@ fn normalize_object(
     Ok(out)
 }
 
-/// How a key's value is written under its table.
 enum Form {
-    /// `key = value` on one line, or an array over several.
     Inline,
-    /// `[path.key]`.
     Table,
-    /// One `[[path.key]]` per element.
     Tables,
 }
 
@@ -284,7 +248,6 @@ fn form(key: &str, value: &Value) -> Form {
     }
 }
 
-/// The keys a reader looks for first come first; the rest follow alphabetically.
 fn ordered(map: &Map<String, Value>) -> Vec<(&String, &Value)> {
     const FIRST: [&str; 8] = [
         "version", "name", "hosts", "tls", "listen", "when", "to", "rate",
@@ -312,7 +275,6 @@ fn write_table(out: &mut String, path: &[String], map: &Map<String, Value>, head
                 if !out.is_empty() && !out.ends_with("\n\n") {
                     out.push('\n');
                 }
-                // A table that holds only tables needs no header of its own.
                 write_table(out, &child, t, !only_tables);
             }
             (Form::Tables, Value::Array(items)) => {
@@ -364,7 +326,6 @@ fn key_text(key: &str) -> String {
     if bare { key.to_owned() } else { basic(key) }
 }
 
-/// A value on one line.
 fn inline(value: &Value) -> String {
     match value {
         Value::Null => unreachable!("normalize removes null"),
@@ -393,7 +354,6 @@ fn inline(value: &Value) -> String {
     }
 }
 
-/// A literal string when it needs no escape, so templates and regexes read as written.
 fn string(s: &str) -> String {
     if s.chars()
         .all(|c| c != '\'' && (c == '\t' || !c.is_control()))

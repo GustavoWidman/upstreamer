@@ -1,16 +1,3 @@
-//! Connections served by a queue of Epitaph's kernel. One call, a turn, sends what the core's
-//! tasks wrote to any of their connections and brings what arrived for any of them, in memory
-//! that the kernel lends. A response body goes on to the client from there: neither this
-//! program nor the kernel copies it again.
-//!
-//! Every core has a queue of its own and a task that drives it ([`drive`]). Tasks of
-//! connections make no calls: they take what the last turn brought from their slot and leave
-//! what they send for the next one, which comes once all that were woken have run. Only a
-//! large write takes a turn at once, as its bytes are the caller's.
-//!
-//! A program built for Epitaph also runs on Linux, and on an Epitaph with another revision of
-//! these calls. There is no queue then, and a [`Socket`] is a [`Polled`] one.
-
 use super::buf::{LARGE, SMALL};
 use super::{
     Fd, MIN_SPARE, Polled, Transport, cvt, drained, peek, put_ciphertext, put_sealing,
@@ -35,95 +22,65 @@ use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 use tokio::io::ReadBuf;
 
-/// The most memory a core's queue may have, which it takes only as it needs it.
 pub(crate) const POOL: u64 = 1 << 30;
 /// How many turns in a row that the queue asked for bring nothing before that is taken to be
 /// for want of memory. The kernel asks again every millisecond then.
 const EMPTY_TURNS: u32 = 3;
-/// How many unread bytes move then, or a few more: enough for many turns, and copied in a few
-/// milliseconds.
 const MOVED: usize = 16 << 20;
-/// The most events one turn brings.
 const EVENTS: usize = 256;
-/// Room for what tasks write between two turns.
 const ARENA: usize = 256 * 1024;
-/// A write of up to this many bytes is copied and waits for the next turn.
 const GATHERED: usize = 8 * 1024;
 /// The most a connection is given between two turns. The kernel says that one is behind when
 /// a turn ends, and refuses what is 512 KiB beyond that.
 const AT_ONCE: usize = 256 * 1024;
-/// What a read for a head takes, unless it is longer. The body behind it stays where it is.
 const HEAD: usize = 2048;
 
 thread_local! {
     static CORE: RefCell<Option<Core>> = const { RefCell::new(None) };
 }
 
-/// This core's queue and its connections.
 struct Core {
     queue: Queue,
-    /// By the index in a connection's handle.
     slots: Vec<Slot>,
-    /// What the next turn does.
     ops: Vec<Op>,
-    /// The most of them: [`MOST_OPS`], or fewer in a test.
     most_ops: usize,
-    /// Gives back memory that nobody needs any more since a turn. The next ones do it, as
-    /// `ops` are that turn's until it ends.
     late: Vec<Op>,
-    /// The bytes of small writes, which `ops` name.
     arena: Box<[MaybeUninit<u8>]>,
     used: usize,
     events: Box<[Event]>,
     driver: Option<Waker>,
-    /// The driver was woken and has not run since.
     is_due: bool,
     turns: u64,
-    /// How many turns in a row the queue asked for and had nothing to say in.
     empty_turns: u32,
 }
 
-/// A connection between turns.
 #[derive(Default)]
 struct Slot {
     handle: u32,
-    /// What arrived and was not read.
     inbox: VecDeque<Piece>,
-    /// The turn since which nothing of the inbox was read.
     since: u64,
-    /// The peer sends no more.
     has_ended: bool,
-    /// What the connection failed with.
     error: Option<i32>,
-    /// What sending failed with; what the peer sent before can still be read.
     send_error: Option<i32>,
-    /// The peer does not take what it is sent.
     is_behind: bool,
-    /// The bytes it was given since the turn of this number.
     given: (u64, usize),
     reader: Option<Waker>,
     writer: Option<Waker>,
 }
 
-/// Bytes that arrived, in one place.
 struct Piece {
     at: u64,
     len: u32,
     read: u32,
-    /// They moved to the program's own memory.
     moved: Option<Box<Moved>>,
 }
 
-/// What a piece became when it moved.
 struct Moved {
-    /// The bytes that were unread, which `at` of the piece is the address of.
     _bytes: Box<[u8]>,
-    /// How many the piece had in the queue's memory.
     credit: u32,
 }
 
 impl Piece {
-    /// The unread bytes.
     fn bytes(&self) -> &[u8] {
         // SAFETY: the kernel lends what is in its memory until it is released, and writes
         // nothing there before that. What moved is there for as long as the piece is.
@@ -133,12 +90,10 @@ impl Piece {
         }
     }
 
-    /// How many bytes the kernel counts until it hears that these were read.
     fn credit(&self) -> u32 {
         self.moved.as_ref().map_or(self.len, |moved| moved.credit)
     }
 
-    /// Says that they were read, all of them, on the connection `from`.
     fn done(&self, from: u32) -> Op {
         match &self.moved {
             None => release(from, self.at, self.len),
@@ -158,7 +113,6 @@ impl Slot {
         !self.inbox.is_empty() || self.has_ended || self.error.is_some()
     }
 
-    /// Whether a read has something to return, if only the end of the stream.
     fn poll_news(&mut self, cx: &Context<'_>) -> Poll<()> {
         if self.has_news() {
             return Poll::Ready(());
@@ -167,14 +121,12 @@ impl Slot {
         Poll::Pending
     }
 
-    /// The error of a read that finds nothing in the inbox.
     fn end(&self) -> io::Result<()> {
         self.error
             .map_or(Ok(()), |code| Err(io::Error::from_raw_os_error(code)))
     }
 }
 
-/// Keeps the waker of `cx` in `place`.
 fn keep(place: &mut Option<Waker>, cx: &Context<'_>) {
     if !place.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
         *place = Some(cx.waker().clone());
@@ -187,12 +139,8 @@ fn wake(place: &mut Option<Waker>) {
     }
 }
 
-/// Holds this core's queue open.
 pub(crate) struct Open;
 
-/// Opens a queue for the calling core, `index`, if the kernel has them. It has up to `pool`
-/// bytes of memory, which is [`POOL`] but in tests. The caller spawns [`drive`] then, and drops
-/// what this returns after the core's tasks.
 pub(crate) fn open(index: usize, pool: u64) -> Option<Open> {
     static SAID: Once = Once::new();
     let queue = match Queue::new(pool) {
@@ -224,7 +172,6 @@ pub(crate) fn open(index: usize, pool: u64) -> Option<Open> {
 }
 
 impl Drop for Open {
-    /// Sends what the core's tasks wrote last, and closes the queue.
     fn drop(&mut self) {
         if let Some(mut core) = CORE.take() {
             core.turn();
@@ -232,8 +179,6 @@ impl Drop for Open {
     }
 }
 
-/// Takes turns for the calling core whenever one of its tasks or its queue has something for
-/// the other. Runs as long as the core does.
 pub(crate) async fn drive() {
     let fd = CORE.with_borrow(|core| {
         let queue = &core.as_ref().expect("opened before").queue;
@@ -243,14 +188,12 @@ pub(crate) async fn drive() {
     let fd = match fd.and_then(super::register) {
         Ok(fd) => fd,
         Err(e) => {
-            // The first of the core's tasks to run: there is no connection yet.
             warning!("no queue on this core: {e}");
             CORE.set(None);
             return;
         }
     };
     poll_fn(|cx| {
-        // An edge that arrives from here on wakes this task again.
         let mut was_asked = false;
         while let Poll::Ready(ready) = fd.poll_read_ready(cx) {
             match ready {
@@ -264,7 +207,6 @@ pub(crate) async fn drive() {
                 return Poll::Ready(());
             };
             keep(&mut core.driver, cx);
-            // The tasks that were woken run before this one runs again.
             let told = core.turn();
             core.look_for_want(was_asked, told);
             core.is_due = told > 0 || !core.late.is_empty();
@@ -299,7 +241,6 @@ impl Core {
         self.schedule();
     }
 
-    /// Sends what was written and hears what happened. Returns how many events there were.
     fn turn(&mut self) -> usize {
         self.turns += 1;
         let room = self.most_ops.saturating_sub(self.ops.len());
@@ -325,9 +266,7 @@ impl Core {
                     }
                     is_full = false;
                 }
-                // Too much was not heard for it to do more.
                 Err(epitaph::Error(libc::EBUSY)) if !is_full => is_full = true,
-                // The ops are wrong or the queue is gone, and with either every connection.
                 Err(error) => panic!("a turn failed: {error}"),
             }
         }
@@ -339,9 +278,6 @@ impl Core {
         told
     }
 
-    /// Has unread bytes move if the kernel has no memory for what arrives, as a turn suggests
-    /// that brought `told` events. `was_asked` says that the queue asked for it.
-    ///
     /// The kernel fills a block again once all that was in it was given back. So one connection
     /// whose task does not read, as its own client does not either, keeps memory from all
     /// others, and enough of them keep all of it: then nobody hears anything. That is what this
@@ -363,9 +299,6 @@ impl Core {
         }
     }
 
-    /// Moves unread bytes from the queue's memory to the program's own, first those of the
-    /// connections that read nothing for longest. The kernel hears that they were read only
-    /// once they are, so a connection never has more than 512 KiB in both.
     fn move_unread(&mut self) {
         let is_lent = |piece: &Piece| piece.moved.is_none();
         let slots = self.slots.iter().enumerate();
@@ -400,7 +333,6 @@ impl Core {
         }
     }
 
-    /// Takes the first piece out of the inbox of a connection.
     fn next_piece(&mut self, handle: u32) -> Option<Piece> {
         let turns = self.turns;
         let slot = self.slot(handle);
@@ -457,7 +389,6 @@ impl Core {
         }
     }
 
-    /// Whether the connection takes more now.
     fn has_room(&mut self, handle: u32) -> io::Result<bool> {
         let turns = self.turns;
         let slot = self.slot(handle);
@@ -489,7 +420,6 @@ impl Core {
         }
     }
 
-    /// Sends from the start of `bufs` to a connection that has room, and returns how much.
     fn send(&mut self, handle: u32, bufs: &[IoSlice<'_>]) -> usize {
         let total = total_len(bufs);
         if total > GATHERED {
@@ -521,7 +451,6 @@ impl Core {
         total
     }
 
-    /// [`Core::send`] for bytes that are the caller's until this returns.
     fn send_at_once(&mut self, handle: u32, bufs: &[IoSlice<'_>]) -> usize {
         let mut left = AT_ONCE;
         for buf in bufs {
@@ -541,7 +470,6 @@ impl Core {
         AT_ONCE - left
     }
 
-    /// Copies what arrived to `room` and returns how much that was.
     fn take(&mut self, handle: u32, room: &mut [MaybeUninit<u8>]) -> usize {
         let mut done = 0;
         while done < room.len() {
@@ -565,7 +493,6 @@ impl Core {
     }
 }
 
-/// Gives back the piece at `at` of the connection `from`, which had `len` bytes.
 fn release(from: u32, at: u64, len: u32) -> Op {
     Op {
         code: RELEASE,
@@ -576,14 +503,12 @@ fn release(from: u32, at: u64, len: u32) -> Op {
     }
 }
 
-/// A connection that this core's queue serves. The queue lets go of it when this is dropped.
 struct Served(u32);
 
 impl Served {
     fn new(fd: BorrowedFd<'_>) -> Option<Served> {
         CORE.with_borrow_mut(|core| {
             let core = core.as_mut()?;
-            // One that just failed, or one too many: epoll says what is wrong with it.
             let handle = core.queue.attach(fd.as_raw_fd()).ok()?;
             let index = (handle & INDEX) as usize;
             if core.slots.len() <= index {
@@ -593,7 +518,6 @@ impl Served {
                 handle,
                 ..Slot::default()
             };
-            // Something may have arrived before.
             core.schedule();
             Some(Served(handle))
         })
@@ -613,13 +537,11 @@ impl Served {
 
 impl Drop for Served {
     fn drop(&mut self) {
-        // Without a core the queue is closed, and all it served with it.
         let _ = CORE.try_with(|core| {
             let mut core = core.borrow_mut();
             let Some(core) = core.as_mut() else { return };
             let slot = std::mem::take(core.slot(self.0));
             for piece in slot.inbox {
-                // What moved was given back then.
                 if piece.moved.is_none() {
                     core.push(piece.done(self.0));
                 }
@@ -633,12 +555,8 @@ impl Drop for Served {
     }
 }
 
-/// Bytes that arrived, where the kernel put them. They go back when this is dropped.
-///
-/// The core cannot move them, so a task has these only between two waits.
 pub(crate) struct Lent {
     piece: Piece,
-    /// How many of its unread bytes these are.
     len: usize,
     from: u32,
 }
@@ -666,15 +584,12 @@ impl Drop for Lent {
     }
 }
 
-/// A connection served by the core's queue.
 pub(crate) struct Queued {
-    // Before the descriptor, so that the queue hears of the end first.
     served: Served,
     fd: Fd,
 }
 
 impl Queued {
-    /// Waits until the connection takes more, for as long as [`Polled`] would.
     pub async fn room(&self) -> io::Result<()> {
         let now = poll_fn(|cx| match self.served.poll_room(cx) {
             Poll::Pending if self.fd.stall != 0 => Poll::Ready(None),
@@ -716,7 +631,6 @@ impl Queued {
             .with(|core, handle| core.slot(handle).poll_news(cx))
     }
 
-    /// Reads into `room`, which is not empty. Nothing is the end of the stream.
     fn poll_read(&self, cx: &Context<'_>, room: &mut [MaybeUninit<u8>]) -> Poll<io::Result<usize>> {
         self.served.with(|core, handle| {
             ready!(core.slot(handle).poll_news(cx));
@@ -728,7 +642,6 @@ impl Queued {
         })
     }
 
-    /// Reads up to `most` bytes into the spare capacity of `buf`.
     async fn read(&self, buf: &mut BytesMut, most: usize) -> io::Result<usize> {
         if buf.capacity() - buf.len() < MIN_SPARE {
             buf.reserve(MIN_SPARE);
@@ -769,7 +682,6 @@ impl Queued {
         .await
     }
 
-    /// Sends the file's bytes through a buffer: a queue sends nothing but memory.
     async fn sendfile(
         &self,
         file: BorrowedFd<'_>,
@@ -797,8 +709,6 @@ impl Queued {
         Ok(())
     }
 
-    /// Waits until something arrived, which [`Queued::lent`] has then, or until the end of the
-    /// stream, which is `false`.
     pub async fn arrived(&self) -> io::Result<bool> {
         poll_fn(|cx| {
             self.served.with(|core, handle| {
@@ -813,7 +723,6 @@ impl Queued {
         .await
     }
 
-    /// The next bytes that arrived, where they are.
     pub fn lent(&self) -> Option<Lent> {
         self.served.with(|core, handle| {
             let piece = core.next_piece(handle)?;
@@ -825,8 +734,6 @@ impl Queued {
         })
     }
 
-    /// Sends what another connection of the core received on from where it is. There has to be
-    /// [room](Queued::room) for it.
     pub fn give(&self, mut lent: Lent) {
         if lent.is_empty() {
             return;
@@ -840,7 +747,6 @@ impl Queued {
                 credit: lent.piece.credit(),
                 ..Op::default()
             };
-            // The op gives it back.
             let moved = lent.piece.moved.take();
             std::mem::forget(lent);
             if moved.is_some() {
@@ -850,7 +756,6 @@ impl Queued {
                     data_len: len,
                     ..given
                 });
-                // The kernel has a copy after that.
                 core.turn();
                 return;
             }
@@ -861,7 +766,6 @@ impl Queued {
                 ..given
             };
             match core.ops.last_mut() {
-                // The head that was just written goes out with it.
                 Some(op) if op.code == SEND && op.handle == handle && op.credit == 0 => {
                     *op = Op {
                         data: op.data,
@@ -875,14 +779,12 @@ impl Queued {
     }
 }
 
-/// A connection as the drivers read and write it.
 pub(crate) enum Socket {
     Polled(Polled),
     Queued(Queued),
 }
 
 impl From<Polled> for Socket {
-    /// Moves the connection to the core's queue, if it has one that takes it.
     fn from(socket: Polled) -> Socket {
         match Served::new(socket.fd()) {
             Some(served) => Socket::Queued(Queued {
@@ -894,7 +796,6 @@ impl From<Polled> for Socket {
     }
 }
 
-/// What [`Polled`] says of each of these is so for a connection in a queue too.
 impl Socket {
     pub fn from_fd(fd: OwnedFd) -> io::Result<Socket> {
         match Served::new(fd.as_fd()) {
@@ -910,7 +811,6 @@ impl Socket {
         Polled::connect(addr).await.map(Socket::from)
     }
 
-    /// The connection, if the core's queue serves it.
     pub fn queued(&self) -> Option<&Queued> {
         match self {
             Socket::Polled(_) => None,
@@ -932,8 +832,6 @@ impl Socket {
         }
     }
 
-    /// [`Socket::read`] for the head of a message, which may leave a long body for
-    /// [`Queued::lent`].
     pub async fn read_head(&mut self, buf: &mut BytesMut) -> io::Result<usize> {
         match self {
             Socket::Polled(polled) => polled.read(buf).await,
@@ -969,8 +867,6 @@ impl Socket {
         }
     }
 
-    /// One wait for both kinds, not an `async fn` around the wait of each: every idle connection
-    /// has it in its task.
     pub fn readable(&self) -> impl Future<Output = io::Result<()>> {
         poll_fn(move |cx| match self {
             Socket::Polled(polled) => polled.fd.poll_read_ready(cx).map_ok(drop),
@@ -1056,8 +952,6 @@ impl Socket {
         }
     }
 
-    /// Takes the connection out of the queue, for another process to go on with it. What
-    /// arrived and was not read is appended to `received`.
     fn leave_queue(&mut self, received: &mut BytesMut) -> io::Result<()> {
         let Socket::Queued(queued) = self else {
             return Ok(());
@@ -1075,7 +969,6 @@ impl Socket {
                     // SAFETY: `count` bytes of the spare capacity were written.
                     unsafe { received.set_len(received.len() + count) };
                 }
-                // Without room for it, the CLOSE would come after a turn that brings more.
                 if core.ops.len() < core.most_ops {
                     break;
                 }
@@ -1088,9 +981,6 @@ impl Socket {
 }
 
 impl Transport {
-    /// Takes the connection out of the core's queue, if that serves it, and goes on without:
-    /// before [`Transport::export`], as another process can serve only what no queue does.
-    /// What arrived meanwhile and is the reader's is appended to `received`.
     pub fn leave_queue(&mut self, received: &mut BytesMut) -> io::Result<()> {
         match self {
             Transport::Plain(sock) => sock.leave_queue(received),
@@ -1115,13 +1005,10 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    /// Runs `work` beside a queue, as a core runs its tasks. A kernel without queues has
-    /// nothing to test here: the tests of [`crate::net`] cover what it does instead.
     fn on_a_core(work: impl Future<Output = ()>) {
         on_a_core_with(POOL, work);
     }
 
-    /// [`on_a_core`] with a queue that has `pool` bytes of memory.
     fn on_a_core_with(pool: u64, work: impl Future<Output = ()>) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1136,7 +1023,6 @@ mod tests {
         local.block_on(&runtime, work);
     }
 
-    /// A connection in the queue and its other end, which epoll serves.
     async fn pair() -> (Socket, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sock = Socket::connect(listener.local_addr().unwrap()).await;
@@ -1145,7 +1031,6 @@ mod tests {
         (sock, listener.accept().await.unwrap().0)
     }
 
-    /// Bytes that repeat only after a prime number of them.
     fn pattern(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
     }
@@ -1201,7 +1086,6 @@ mod tests {
         });
     }
 
-    /// Sends all that `from` receives on to the peer of `to`.
     async fn pass_on(from: &Socket, to: &Socket) {
         let (from, to) = (from.queued().unwrap(), to.queued().unwrap());
         while from.arrived().await.unwrap() {
@@ -1210,8 +1094,6 @@ mod tests {
         }
     }
 
-    /// Has a connection hear one request, which takes a moment on a core that has memory. The
-    /// request takes several blocks: a small one finds room in what is left of the last.
     async fn hear_a_request() {
         let asked = async {
             let (mut sock, mut peer) = pair().await;
@@ -1230,16 +1112,12 @@ mod tests {
         heard.expect("a request is heard within a second");
     }
 
-    /// How much a connection to a silent client sends ahead.
     const SENT_AHEAD: usize = 256 << 10;
 
-    /// Starts to send `len` bytes through the core to each of `count` clients, which read
-    /// nothing, and waits until nothing moves any more.
     async fn silent_clients(count: usize, len: usize) -> Vec<TcpStream> {
         let mut clients = Vec::new();
         for _ in 0..count {
             let ((from, mut origin), (to, client)) = (pair().await, pair().await);
-            // So that little of it waits in the sockets.
             let sender = to.fd();
             SockRef::from(&sender)
                 .set_send_buffer_size(SENT_AHEAD)
@@ -1264,7 +1142,6 @@ mod tests {
         clients
     }
 
-    /// Has them read all of it.
     async fn read_all(clients: Vec<TcpStream>, len: usize) {
         for mut client in clients {
             let mut got = Vec::new();
@@ -1273,7 +1150,6 @@ mod tests {
         }
     }
 
-    /// Each could have an eighth of the pool.
     #[test]
     fn clients_that_do_not_read_leave_memory_for_others() {
         on_a_core_with(4 << 20, async {
@@ -1283,8 +1159,6 @@ mod tests {
         });
     }
 
-    /// The answers to the first fit in what their connections send ahead, and fill the pool
-    /// there. Those to the others wait in inboxes, in what little is left.
     #[test]
     fn answers_on_their_way_leave_memory_for_others() {
         on_a_core_with(4 << 20, async {
@@ -1296,7 +1170,6 @@ mod tests {
         });
     }
 
-    /// As one that passes a request on to a slow origin.
     #[test]
     fn tasks_that_do_not_read_leave_memory_for_others() {
         on_a_core_with(4 << 20, async {
@@ -1318,8 +1191,6 @@ mod tests {
         });
     }
 
-    /// More arrives in the turn that a full list of ops takes between those of a connection that
-    /// is dropped: after its slot is empty and before the queue closes it.
     #[test]
     fn what_arrives_for_a_dropped_connection_is_given_back() {
         on_a_core_with(1 << 20, async {
@@ -1328,7 +1199,6 @@ mod tests {
                 let (sock, mut peer) = pair().await;
                 peer.write_all(b"unread").await.unwrap();
                 sock.readable().await.unwrap();
-                // More than half of a block, so each would keep one.
                 peer.write_all(&pattern(40 << 10)).await.unwrap();
                 drop(sock);
                 hear_a_request().await;
@@ -1336,8 +1206,6 @@ mod tests {
         });
     }
 
-    /// More than the pool's share of one connection goes from one to the other, to a peer that
-    /// is slow at first.
     #[test]
     fn what_one_connection_received_another_sends_on() {
         on_a_core(async {
@@ -1407,9 +1275,6 @@ mod tests {
         });
     }
 
-    /// Bytes arrive all the while, from another thread: those that the queue had, those that
-    /// come with a turn that a full list of ops takes, and those after it let go of the
-    /// connection.
     #[test]
     fn a_connection_that_leaves_the_queue_loses_nothing() {
         on_a_core(async {
@@ -1440,7 +1305,6 @@ mod tests {
         });
     }
 
-    /// The queue forgets each: their number is not bounded by what it can serve at once.
     #[test]
     fn connections_come_and_go() {
         on_a_core(async {

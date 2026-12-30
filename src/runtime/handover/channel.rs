@@ -1,19 +1,7 @@
-//! The channel tunnels move on: a Unix stream socket between a core of a predecessor and a
-//! core of its successor, made by the predecessor and inherited by the successor.
-//!
-//! The predecessor sends one tunnel at a time: the length of its message in four bytes, the
-//! message ([`super::tunnel`]), and with the first of those bytes the tunnel's two sockets as
-//! ancillary data. The successor answers each with one byte, and the predecessor sends the
-//! next only after that, so the descriptors that arrive while a message is read are that
-//! message's own.
-//!
 //! A stream socket carries a message of any length in the socket buffer it has. A datagram or
 //! sequenced-packet socket would take a tunnel's message whole or not at all: with a tunnel's
 //! buffers in it a message is past the size such a socket sends by default, and the kernel
 //! would need that much memory in one piece for it.
-//!
-//! A message holds TLS keys. It exists in the memory of the two processes, each of which
-//! zeroes its copy, and in the socket's buffer between them.
 
 use super::tunnel::MAX_MESSAGE;
 use crate::runtime::control::rights;
@@ -23,40 +11,32 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use zeroize::Zeroizing;
 
-/// The descriptors one message carries: the client's socket and the origin's.
 pub(crate) const FDS: usize = 2;
 
 const ACCEPTED: u8 = b'A';
 const REFUSED: u8 = b'R';
 
-/// What a successor did with a tunnel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Answer {
-    /// The tunnel runs in the successor, which reads its sockets from here on.
     Accepted,
-    /// The successor closed its descriptors of the tunnel without reading either socket.
     Refused,
 }
 
-/// A tunnel as it arrived: its message and the descriptors that came with it.
 pub(crate) struct Offer {
     pub message: Zeroizing<Vec<u8>>,
     pub fds: Vec<OwnedFd>,
 }
 
-/// One end of a channel, on the runtime it was made on.
 pub(crate) struct Channel {
     fd: AsyncFd<OwnedFd>,
 }
 
 impl Channel {
-    /// The two ends of a new channel, neither inherited by a program this process starts.
     pub fn pair() -> io::Result<(OwnedFd, OwnedFd)> {
         let (one, other) = std::os::unix::net::UnixStream::pair()?;
         Ok((one.into(), other.into()))
     }
 
-    /// Whether `fd` is a socket a channel runs on.
     pub fn check(fd: BorrowedFd<'_>) -> io::Result<()> {
         let sock = socket2::SockRef::from(&fd);
         if sock.r#type()? != socket2::Type::STREAM || !sock.local_addr()?.is_unix() {
@@ -68,7 +48,6 @@ impl Channel {
         Ok(())
     }
 
-    /// The channel on `fd`, registered with the current runtime.
     pub fn new(fd: OwnedFd) -> io::Result<Channel> {
         socket2::SockRef::from(&fd).set_nonblocking(true)?;
         Ok(Channel {
@@ -76,9 +55,6 @@ impl Channel {
         })
     }
 
-    /// A predecessor's side: sends `message` with `fds` and waits for the successor's answer.
-    /// An error when the channel broke before an answer came: the successor has not read
-    /// from the sockets, since it answers before it does.
     pub async fn offer(
         &mut self,
         message: &[u8],
@@ -119,8 +95,6 @@ impl Channel {
         }
     }
 
-    /// A successor's side: the next tunnel the predecessor sends. `None` once the predecessor
-    /// closed the channel between two tunnels.
     pub async fn next(&mut self) -> io::Result<Option<Offer>> {
         let mut fds = Vec::new();
         let mut header = [0u8; 4];
@@ -131,15 +105,11 @@ impl Channel {
         if len > MAX_MESSAGE {
             return Err(invalid(format!("a message of {len} bytes")));
         }
-        // Its final size from the start: the keys are never copied by a buffer that grows.
         let mut message = Zeroizing::new(vec![0u8; len]);
         self.fill(&mut message, &mut fds, false).await?;
         Ok(Some(Offer { message, fds }))
     }
 
-    /// A successor's side: answers the tunnel [`Channel::next`] returned last. Called before
-    /// the first read of an accepted tunnel's sockets, so a predecessor left without an
-    /// answer knows that nothing was read from them.
     pub async fn answer(&mut self, answer: Answer) -> io::Result<()> {
         let byte = match answer {
             Answer::Accepted => ACCEPTED,
@@ -157,9 +127,6 @@ impl Channel {
         }
     }
 
-    /// Reads until `buf` is full, adding the descriptors that arrive to `fds`. False when the
-    /// stream ended before the first byte and `may_end`; an error when it ended anywhere else,
-    /// or carried more descriptors than a tunnel has.
     async fn fill(
         &mut self,
         buf: &mut [u8],
@@ -193,11 +160,7 @@ fn invalid(what: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
 }
 
-/// One `recvmsg` into `buf`. The descriptors that came with the bytes are added to `fds`,
-/// each closed when this process starts another program.
 fn receive(sock: RawFd, buf: &mut [u8], fds: &mut Vec<OwnedFd>) -> io::Result<usize> {
-    // Room for more descriptors than a message may carry, so that a message with too many
-    // is seen as that and not as one whose descriptors were cut.
     let mut control = [0u64; 16];
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
@@ -260,14 +223,12 @@ mod tests {
         (Channel::new(one).unwrap(), Channel::new(other).unwrap())
     }
 
-    /// Two sockets to send, and the ends they are connected to.
     fn sockets() -> ([UnixStream; 2], [UnixStream; 2]) {
         let (a, a_peer) = UnixStream::pair().unwrap();
         let (b, b_peer) = UnixStream::pair().unwrap();
         ([a, b], [a_peer, b_peer])
     }
 
-    /// Whether `fd` is a descriptor of the socket connected to `peer`.
     fn reaches(fd: OwnedFd, peer: &mut UnixStream, byte: u8) -> bool {
         UnixStream::from(fd).write_all(&[byte]).unwrap();
         let mut got = [0u8; 1];
@@ -279,7 +240,6 @@ mod tests {
     fn tunnels_arrive_one_by_one_each_with_its_descriptors_and_its_answer() {
         runtime().block_on(async {
             let (mut predecessor, mut successor) = channels();
-            // Past what the socket's buffer holds: sent and received in pieces.
             let messages = [vec![7u8; MAX_MESSAGE], Vec::new(), b"third".to_vec()];
             let expected = messages.clone();
             let received = tokio::spawn(async move {
@@ -356,7 +316,6 @@ mod tests {
         });
     }
 
-    /// A channel whose other end is a plain socket, to send it what no predecessor sends.
     fn raw() -> (UnixStream, Channel) {
         let (one, other) = Channel::pair().unwrap();
         (UnixStream::from(one), Channel::new(other).unwrap())

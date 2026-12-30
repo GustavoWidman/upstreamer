@@ -1,7 +1,3 @@
-//! Which core a datagram belongs to: connection IDs that name the core that issued them, and
-//! the inbox through which one core's socket passes another core the datagrams of its
-//! connections.
-
 use quinn_proto::{ConnectionId, ConnectionIdGenerator, InvalidCid};
 use quinn_udp::{EcnCodepoint, RecvMeta};
 use std::cell::Cell;
@@ -17,10 +13,6 @@ const CID_LEN: usize = 8;
 const CID_NONCE: std::ops::Range<usize> = 1..4;
 const CID_TAG: std::ops::Range<usize> = 4..8;
 
-/// The connection IDs of a core's endpoint: the core's index, a nonce, and a tag over both
-/// under a key the process draws at start. The tag tells an ID issued here from any other
-/// eight bytes, so no core passes on, or answers with a stateless reset, a datagram that
-/// only looks like one of this process's connections.
 pub(super) struct CoreCids {
     pub core: u8,
 }
@@ -31,7 +23,6 @@ fn cid_tag(core: u8, nonce: &[u8]) -> [u8; 4] {
     (hash as u32).to_le_bytes()
 }
 
-/// The core that issued `cid`, if this process did.
 fn cid_core(cid: &[u8]) -> Option<u8> {
     let issued = cid.len() == CID_LEN && cid_tag(cid[0], &cid[CID_NONCE]) == cid[CID_TAG];
     issued.then(|| cid[0])
@@ -65,7 +56,6 @@ impl ConnectionIdGenerator for CoreCids {
     }
 }
 
-/// A datagram another core read for a connection of this core.
 #[derive(Debug)]
 pub(super) struct Datagram {
     pub addr: SocketAddr,
@@ -74,10 +64,8 @@ pub(super) struct Datagram {
     pub bytes: Vec<u8>,
 }
 
-/// Datagrams other cores read for connections of one core's socket.
 #[derive(Debug, Default)]
 pub(super) struct Inbox {
-    /// How many wait, so the owner looks without taking the lock.
     waiting: AtomicUsize,
     state: Mutex<InboxState>,
 }
@@ -85,12 +73,9 @@ pub(super) struct Inbox {
 #[derive(Debug, Default)]
 struct InboxState {
     datagrams: VecDeque<Datagram>,
-    /// The owner's driver task, woken by every datagram.
     reader: Option<Waker>,
 }
 
-/// More than a core passes on in one receive. A sender that outruns the owner loses
-/// datagrams here, as it would in the socket's own buffer.
 const INBOX_LIMIT: usize = 1024;
 
 impl Inbox {
@@ -115,7 +100,6 @@ impl Inbox {
         self.waiting.load(Ordering::Acquire) == 0
     }
 
-    /// Moves up to `max` datagrams to the end of `out`, the oldest first.
     pub(super) fn take(&self, out: &mut Vec<Datagram>, max: usize) {
         let mut state = self.state.lock().expect("no holder of the lock panics");
         let count = max.min(state.datagrams.len());
@@ -124,7 +108,6 @@ impl Inbox {
     }
 }
 
-/// The inbox of each core's socket, by the address the sockets share and the core.
 type Inboxes = Mutex<HashMap<(SocketAddr, u8), Weak<Inbox>>>;
 
 fn inboxes() -> &'static Inboxes {
@@ -132,15 +115,11 @@ fn inboxes() -> &'static Inboxes {
     INBOXES.get_or_init(Mutex::default)
 }
 
-/// What a socket needs to pass datagrams on and to be passed them.
 #[derive(Debug)]
 pub(super) struct Steer {
     core: u8,
-    /// The address every core's socket of this listener is bound to.
     local: SocketAddr,
     pub inbox: Arc<Inbox>,
-    /// Set when the inbox had a turn, until the socket has one: datagrams that keep coming
-    /// from other cores do not hold up the socket's own.
     pub socket_next: Cell<bool>,
 }
 
@@ -191,7 +170,6 @@ impl Drop for Steer {
     fn drop(&mut self) {
         let mut inboxes = inboxes().lock().expect("no holder of the lock panics");
         let key = (self.local, self.core);
-        // A socket that took this one's place has its own inbox there.
         if inboxes
             .get(&key)
             .is_some_and(|inbox| std::ptr::eq(inbox.as_ptr(), Arc::as_ptr(&self.inbox)))
@@ -205,8 +183,6 @@ impl Drop for Steer {
 mod tests {
     use super::*;
 
-    /// A connection ID tells which core issued it, to that core's endpoint and to no other,
-    /// and no longer once a bit of it has changed.
     #[test]
     fn a_connection_id_names_its_core() {
         let mut ids = CoreCids { core: 3 };
@@ -228,7 +204,6 @@ mod tests {
         assert_eq!(cid_core(&[3; CID_LEN + 1]), None);
     }
 
-    /// A packet of `len` bytes of `mark` with a short header, for the connection `cid`.
     fn short(cid: &[u8], mark: u8, len: usize) -> Vec<u8> {
         let mut packet = vec![mark; len];
         packet[0] = 0x40;
@@ -236,11 +211,6 @@ mod tests {
         packet
     }
 
-    /// RFC 9000 section 5.1: a connection ID keeps a change of address from delivering a
-    /// connection's packets to the wrong endpoint. A packet with a short header goes to the
-    /// core its connection ID names, in the order read and with the sender's address. Every
-    /// other datagram stays with the socket that read it: one of the core's own, a long
-    /// header, an ID no core issued, too few bytes, a core that has no socket.
     #[test]
     fn a_packet_goes_to_its_connections_core() {
         let local: SocketAddr = "127.0.0.1:44330".parse().unwrap();
@@ -272,13 +242,10 @@ mod tests {
         let ce = Some(EcnCodepoint::Ce);
         assert_eq!(got, [(from, ce, &first), (from, ce, &second)]);
 
-        // A socket that is gone is passed nothing.
         drop(other);
         assert!(!pass(&first));
     }
 
-    /// An inbox holds a bounded number of datagrams, drops what comes past that, and hands
-    /// them out in the order they came in.
     #[test]
     fn an_inbox_holds_a_bounded_number_of_datagrams_in_order() {
         let inbox = Inbox::default();

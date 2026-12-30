@@ -264,7 +264,6 @@ fn answers_exist_only_while_their_validation_runs() {
     assert_eq!(challenges.key_authorization(token.as_bytes()), None);
 }
 
-/// Accepts any server certificate; the tests read it from the connection afterwards.
 #[derive(Debug)]
 struct AnyCert;
 
@@ -302,8 +301,6 @@ impl ServerCertVerifier for AnyCert {
     }
 }
 
-/// The leaf certificate and ALPN protocol a client offering `alpn` for `name` is given, or the
-/// server's error when it refuses the handshake.
 fn handshake(
     store: &Arc<CertStore>,
     name: &str,
@@ -340,8 +337,6 @@ fn handshake(
     Ok((leaf, client.alpn_protocol().map(<[u8]>::to_vec)))
 }
 
-/// RFC 8737 section 3: the critical id-pe-acmeIdentifier extension (1.3.6.1.5.5.7.1.31)
-/// whose value is the DER OCTET STRING of SHA-256(key authorization).
 fn acme_identifier(digest: &[u8]) -> Vec<u8> {
     let mut extension = vec![0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1f];
     extension.extend([0x01, 0x01, 0xff, 0x04, 0x22, 0x04, 0x20]);
@@ -424,7 +419,6 @@ fn at(secs: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(secs)
 }
 
-/// Writes a pair for `names` valid over `[from, until]` (whole days since the epoch).
 fn write_pair(plan: &AcmePlan, names: &[&str], from_day: u64, until_day: u64) {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
     let mut params =

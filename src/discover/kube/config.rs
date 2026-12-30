@@ -1,9 +1,3 @@
-//! Where the API server is and how to authenticate to it: the in-cluster service account or a
-//! kubeconfig file with a bearer token or a client certificate.
-//!
-//! Not supported, and reported as such instead of ignored: `exec` and `auth-provider` plugins
-//! (OIDC and cloud CLIs), basic auth, and `proxy-url`.
-
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
@@ -14,11 +8,8 @@ use std::time::SystemTime;
 
 const SERVICE_ACCOUNT: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
 
-/// An API server and the credentials for it. One is loaded per list cycle, so a kubeconfig or
-/// service account that changed on disk is picked up when the watch next relists.
 pub(super) struct Cluster {
     pub endpoint: Endpoint,
-    /// `None` for a plain `http://` server.
     pub tls: Option<Tls>,
     bearer: Bearer,
 }
@@ -26,7 +17,6 @@ pub(super) struct Cluster {
 pub(super) struct Endpoint {
     pub host: String,
     pub port: u16,
-    /// A path the server is mounted under (an API gateway), without a trailing slash.
     pub prefix: String,
 }
 
@@ -48,7 +38,6 @@ enum Bearer {
 }
 
 impl Cluster {
-    /// A plain HTTP server with a fixed token (or none): for tests and local API proxies.
     #[cfg(test)]
     pub fn plain(host: &str, port: u16, token: Option<&str>) -> Cluster {
         Cluster {
@@ -72,7 +61,6 @@ impl Cluster {
         self
     }
 
-    /// The bearer token to send now, re-reading its file when that changed.
     pub fn token(&mut self) -> Result<Option<&str>, String> {
         match &mut self.bearer {
             Bearer::None => Ok(None),
@@ -106,8 +94,6 @@ fn header_safe(token: &str, what: &str) -> Result<String, String> {
     Ok(token.to_owned())
 }
 
-/// The cluster to talk to: `$KUBECONFIG` (its first file), else the in-cluster service
-/// account, else `~/.kube/config`.
 pub(super) fn infer() -> Result<Cluster, String> {
     if let Some(list) = std::env::var_os("KUBECONFIG").filter(|v| !v.is_empty())
         && let Some(path) = std::env::split_paths(&list).find(|p| !p.as_os_str().is_empty())
@@ -124,7 +110,6 @@ pub(super) fn infer() -> Result<Cluster, String> {
     from_kubeconfig(&Path::new(&home).join(".kube/config"))
 }
 
-/// The pod's own service account: `token` and `ca.crt` in `dir`.
 pub(super) fn in_cluster(host: &str, port: &str, dir: &Path) -> Result<Cluster, String> {
     let port: u16 = port
         .parse()
@@ -197,7 +182,6 @@ struct ContextEntry {
     user: String,
 }
 
-/// The first file of a kubeconfig, its current context.
 pub(super) fn from_kubeconfig(path: &Path) -> Result<Cluster, String> {
     let text =
         String::from_utf8(read(path)?).map_err(|_| format!("{}: not UTF-8", path.display()))?;
@@ -205,7 +189,6 @@ pub(super) fn from_kubeconfig(path: &Path) -> Result<Cluster, String> {
     from_kubeconfig_text(&text, dir).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// `dir` resolves the relative file paths a kubeconfig may hold.
 fn from_kubeconfig_text(text: &str, dir: &Path) -> Result<Cluster, String> {
     let config: Kubeconfig = serde_json::from_value(yaml_to_json(text)?)
         .map_err(|e| format!("not a kubeconfig: {e}"))?;
@@ -302,7 +285,6 @@ fn from_kubeconfig_text(text: &str, dir: &Path) -> Result<Cluster, String> {
     })
 }
 
-/// `https://host:port/prefix`, as a kubeconfig's `server` writes it.
 fn parse_server(server: &str) -> Result<(bool, Endpoint), String> {
     let (https, rest) = if let Some(rest) = server.strip_prefix("https://") {
         (true, rest)
@@ -350,7 +332,6 @@ fn server_name(host: &str) -> Result<ServerName<'static>, String> {
     ServerName::try_from(host.to_owned()).map_err(|_| format!("{host:?} is not a valid TLS name"))
 }
 
-/// A file or its inline base64 twin (`-data`), as bytes.
 fn pem_source(
     dir: &Path,
     file: &Option<PathBuf>,
@@ -412,8 +393,6 @@ fn client_config(
     Ok(Arc::new(config))
 }
 
-/// `insecure-skip-tls-verify: true`: accepts any certificate, but still checks that the
-/// handshake was signed by the key the certificate presents.
 #[derive(Debug)]
 struct AcceptAny {
     provider: Arc<rustls::crypto::CryptoProvider>,
@@ -466,8 +445,6 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAny {
     }
 }
 
-/// A kubeconfig as the JSON value the typed structs read. YAML is the only reason this module
-/// needs a parser; JSON documents are a subset of it.
 fn yaml_to_json(text: &str) -> Result<serde_json::Value, String> {
     use saphyr::{LoadableYamlNode, Scalar, Yaml};
     use serde_json::Value;
@@ -507,7 +484,6 @@ fn yaml_to_json(text: &str) -> Result<serde_json::Value, String> {
     convert(doc)
 }
 
-/// Standard base64, with or without padding and line breaks.
 pub(super) fn base64(text: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(text.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0u32);

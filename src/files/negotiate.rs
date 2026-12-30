@@ -1,16 +1,8 @@
-//! Pure HTTP semantics for representations: content coding choice, conditionals, ranges,
-//! content types. No IO; unit-tested against tables.
-
 use crate::encode::Encoding;
 use crate::msg::{Fields, Known};
 use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Picks a coding: the client's Accept-Encoding q-values decide among `offered` (config
-/// order breaks ties), restricted to those `available`. A coding the header does not name
-/// takes the q of `*`, if any. `None` (identity) when the header is absent or accepts none of
-/// them; `identity;q=0` still serves identity (refusing would only break clients). Used by
-/// precompressed sidecars and by dynamic compression alike.
 pub(crate) fn pick_encoding(
     accept: Option<&[u8]>,
     offered: &[Encoding],
@@ -27,8 +19,6 @@ pub(crate) fn pick_encoding(
     best.map(|(_, encoding)| encoding)
 }
 
-/// The q-value (in thousandths) that Accept-Encoding, one list over all its `lines`, gives
-/// `token`, falling back to `*`; `None` if it names neither.
 pub(crate) fn accepted_q<'a>(
     lines: impl IntoIterator<Item = &'a [u8]>,
     token: &[u8],
@@ -57,7 +47,6 @@ pub(crate) fn accepted_q<'a>(
     wildcard
 }
 
-/// RFC 9110 qvalue: `0`, `1`, `0.xxx`, `1.000`. `None` for anything else.
 fn parse_q(v: &[u8]) -> Option<u16> {
     match v {
         [b'0'] | [b'0', b'.'] => Some(0),
@@ -78,7 +67,6 @@ fn trim(v: &[u8]) -> &[u8] {
     v.trim_ascii()
 }
 
-/// What the preconditions of a GET or HEAD decide.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Conditional {
     Proceed,
@@ -86,20 +74,11 @@ pub(crate) enum Conditional {
     PreconditionFailed,
 }
 
-/// The validators of the representation a request selected.
 pub(crate) struct Validators<'a> {
-    /// A valid entity-tag.
     pub etag: &'a [u8],
-    /// The modification time, in unix seconds, when there is one to compare.
     pub modified: Option<i64>,
 }
 
-/// Evaluates the preconditions of a GET or HEAD in the order of RFC 9110 §13.2.2: If-Match
-/// (strong comparison), or If-Unmodified-Since when there is no If-Match, fails the request;
-/// then If-None-Match (weak comparison), or If-Modified-Since when there is no
-/// If-None-Match, answers it with 304. A field sent on several lines is one list (§5.3). A
-/// date field that is not exactly one HTTP-date is ignored, and so is every date field of a
-/// representation without a modification time.
 pub(crate) fn conditional(fields: &Fields, ours: &Validators<'_>) -> Conditional {
     if fields.get(Known::IfMatch).is_some() {
         if !matches(fields, Known::IfMatch, ours.etag, Comparison::Strong) {
@@ -125,16 +104,12 @@ pub(crate) fn conditional(fields: &Fields, ours: &Validators<'_>) -> Conditional
     }
 }
 
-/// RFC 9110 §8.8.3.2.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Comparison {
-    /// Both tags strong and equal.
     Strong,
-    /// The opaque tags equal, either tag weak or not.
     Weak,
 }
 
-/// Whether a line of the list field `name` is `*` or holds an entity-tag that matches `etag`.
 fn matches(fields: &Fields, name: Known, etag: &[u8], comparison: Comparison) -> bool {
     let ours = entity_tag(etag);
     fields.values_known(name).any(|line| {
@@ -147,7 +122,6 @@ fn matches(fields: &Fields, name: Known, etag: &[u8], comparison: Comparison) ->
     })
 }
 
-/// The unix time of the date field `name`, when it is one line holding one HTTP-date.
 fn date(fields: &Fields, name: Known) -> Option<i64> {
     let mut lines = fields.values_known(name);
     let line = lines.next()?;
@@ -157,16 +131,12 @@ fn date(fields: &Fields, name: Known) -> Option<i64> {
     parse_http_date(line.trim_ascii())
 }
 
-/// Splits an entity-tag (`"x"` or `W/"x"`) into (weak, opaque tag with its quotes). `None`
-/// when `v` is not exactly one entity-tag.
 pub(crate) fn entity_tag(v: &[u8]) -> Option<(bool, &[u8])> {
     let mut tags = EntityTags { rest: v };
     let tag = tags.next()?;
     tags.rest.trim_ascii().is_empty().then_some(tag)
 }
 
-/// The entity-tags of an If-Match, If-None-Match or If-Range list. Stops at the first
-/// malformed element, so garbage never matches.
 fn entity_tags(list: &[u8]) -> EntityTags<'_> {
     EntityTags { rest: list }
 }
@@ -215,10 +185,6 @@ pub(crate) enum RangeDecision {
     NotSatisfiable,
 }
 
-/// One `bytes=a-b` / `a-` / `-n` range; anything else (multi-range, other units, bad syntax)
-/// is `Full`. `If-Range` must match the strong ETag, else `Full`; its date form is `Full`. A
-/// suffix of an empty representation is satisfiable (RFC 9110 §14.1.1) but no 206 can hold
-/// it, so it is `Full` too.
 pub(crate) fn range(
     range: Option<&[u8]>,
     if_range: Option<&[u8]>,
@@ -295,8 +261,6 @@ pub(crate) fn range(
 #[derive(Clone, Copy)]
 enum Digits {
     Value(u64),
-    /// More than `u64::MAX`: as a first byte position never satisfiable, as a last position or
-    /// a suffix length the whole representation.
     Overflow,
 }
 
@@ -310,9 +274,6 @@ fn parse_digits(v: &[u8]) -> Option<Digits> {
     Some(value.map_or(Digits::Overflow, Digits::Value))
 }
 
-/// Content type by extension, from a static table (Go's builtin table plus the web types the
-/// static sites serve: .md, .mdx, .webmanifest, .avif, .woff2, ...), `; charset=utf-8` on text
-/// types. Unknown: `application/octet-stream`.
 pub(crate) fn content_type(path: &[u8]) -> &'static str {
     const UNKNOWN: &str = "application/octet-stream";
     let name = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
@@ -374,7 +335,6 @@ const MONTHS: [&[u8; 3]; 12] = [
     b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov", b"Dec",
 ];
 
-/// IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) of a unix time in years 0000..=9999.
 pub(crate) fn http_date(unix: i64) -> [u8; 29] {
     let days = unix.div_euclid(86_400);
     let secs = unix.rem_euclid(86_400);
@@ -406,15 +366,10 @@ const LONG_DAYS: [&[u8]; 7] = [
     b"Sunday",
 ];
 
-/// Unix time of an HTTP-date in any of its three formats (RFC 9110 §5.6.7): IMF-fixdate
-/// (`Sun, 06 Nov 1994 08:49:37 GMT`), and the obsolete RFC 850 (`Sunday, 06-Nov-94 08:49:37
-/// GMT`) and asctime (`Sun Nov  6 08:49:37 1994`) formats. `None` for anything else.
 pub(crate) fn parse_http_date(v: &[u8]) -> Option<i64> {
     http_date_in(v, this_year)
 }
 
-/// [`parse_http_date`] by the reader's clock `now`, in unix seconds, instead of the system's:
-/// an RFC 850 date has two digits for its year, whose century depends on the time it is read.
 pub(crate) fn parse_http_date_at(v: &[u8], now: i64) -> Option<i64> {
     http_date_in(v, || year_of(now).clamp(0, 9999))
 }
@@ -437,16 +392,13 @@ fn http_date_in(v: &[u8], this_year: impl FnOnce() -> i64) -> Option<i64> {
     Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
-/// The parts of an HTTP-date, before they are checked for range.
 struct Date {
     year: i64,
     month: i64,
     day: i64,
-    /// Hour, minute, second.
     time: [i64; 3],
 }
 
-/// `Sun, 06 Nov 1994 08:49:37 GMT`.
 fn imf_fixdate(v: &[u8]) -> Option<Date> {
     let v: &[u8; 29] = v.try_into().ok()?;
     if &v[3..5] != b", " || v[7] != b' ' || v[11] != b' ' || v[16] != b' ' || &v[25..] != b" GMT" {
@@ -460,7 +412,6 @@ fn imf_fixdate(v: &[u8]) -> Option<Date> {
     })
 }
 
-/// `, 06-Nov-94 08:49:37 GMT`: an RFC 850 date after its day name.
 fn rfc850_date(v: &[u8], this_year: impl FnOnce() -> i64) -> Option<Date> {
     let v: &[u8; 24] = v.try_into().ok()?;
     if &v[..2] != b", " || v[4] != b'-' || v[8] != b'-' || v[11] != b' ' || &v[20..] != b" GMT" {
@@ -474,7 +425,6 @@ fn rfc850_date(v: &[u8], this_year: impl FnOnce() -> i64) -> Option<Date> {
     })
 }
 
-/// `Sun Nov  6 08:49:37 1994`, or `Sun Nov 06 08:49:37 1994`.
 fn asctime_date(v: &[u8]) -> Option<Date> {
     let v: &[u8; 24] = v.try_into().ok()?;
     if !DAYS.iter().any(|d| d[..] == v[..3])
@@ -497,7 +447,6 @@ fn asctime_date(v: &[u8]) -> Option<Date> {
     })
 }
 
-/// `08:49:37`.
 fn time_of_day(v: &[u8]) -> Option<[i64; 3]> {
     if v.len() != 8 || v[2] != b':' || v[5] != b':' {
         return None;
@@ -525,7 +474,6 @@ fn two_digit_year(yy: i64, this_year: i64) -> i64 {
     latest - (latest - yy).rem_euclid(100)
 }
 
-/// The current year by the system clock, which only an RFC 850 date needs.
 fn this_year() -> i64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -537,7 +485,6 @@ fn year_of(unix: i64) -> i64 {
     civil_from_days(unix.div_euclid(86_400)).0
 }
 
-/// Howard Hinnant's `days_from_civil`: days since 1970-01-01 of a proleptic Gregorian date.
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
@@ -608,7 +555,6 @@ mod tests {
         );
     }
 
-    /// The request `fields` evaluated against a representation tagged `etag`.
     fn evaluate(fields: &[(&str, &str)], etag: &str, modified: Option<i64>) -> Conditional {
         let mut request = Fields::default();
         for (name, value) in fields {
@@ -621,7 +567,6 @@ mod tests {
         conditional(&request, &ours)
     }
 
-    /// If-None-Match and If-Modified-Since against a file of this mtime (none at 1).
     fn cond(inm: Option<&str>, ims: Option<&str>, etag: &str, mtime: i64) -> Conditional {
         let fields: Vec<_> = [("If-None-Match", inm), ("If-Modified-Since", ims)]
             .into_iter()

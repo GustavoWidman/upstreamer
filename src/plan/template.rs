@@ -1,17 +1,3 @@
-//! Templates: literal bytes and typed placeholders, parsed once at compile time.
-//!
-//! Placeholders (one spelling each):
-//! `{host}` `{remote_host}` (the client's address: the peer's, or the one a trusted proxy
-//! forwarded) `{remote_net}` (the client's IPv4 address, or its IPv6 /64 as
-//! `2001:db8:1:2::/64`) `{peer_host}` (the address of the connection's peer, always)
-//! `{remote_port}` `{scheme}` `{method}` `{path}` `{query}` `{?query}` (empty, or `?` +
-//! query) `{uri}` (the request-target as it would go upstream: the client's bytes, or the
-//! percent-encoded path and query after a rewrite) `{uri_escaped}` (the same, encoded as one
-//! value of a query) `{query.K}` `{cookie.K}` `{header.Name}`
-//! (fields joined with ", ") `{vars.k}` `{re.N}` `{err.status_code}` `{err.status_text}`
-//! `{err.retry_after}` (seconds until a refused request may retry, empty when it was not
-//! refused). Unknown names are compile errors. `{{` and `}}` are literal braces.
-
 use super::VarId;
 use crate::exchange::{ASpan, Exchange, Scheme};
 use crate::msg::{HeaderName, Known};
@@ -46,35 +32,25 @@ pub(crate) enum Placeholder {
     Cookie(Box<[u8]>),
     Header(HeaderName),
     Var(VarId),
-    /// Group N of the regex in the same step's `when`.
     Capture(u8),
     ErrStatus,
     ErrText,
     ErrRetryAfter,
 }
 
-/// What `{re.N}` may refer to in the template being parsed.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Captures {
-    /// The step's `when` has no `pathRegex` or `regex` at its top level.
     None,
-    /// Its one regex has this many groups, group 0 (the whole match) included.
     Groups(u8),
-    /// It has more than one, so `{re.N}` would not say which.
     Ambiguous,
-    /// A request key (`limit.key`, `balance.hash`): computed from the request alone.
     Unavailable,
 }
 
-/// Compile-time context for parsing: interns var names, knows which capture groups the
-/// current step's `when` provides, and records what the template reads.
 pub(crate) struct Scope<'a> {
     pub vars: &'a mut Vec<Box<str>>,
     pub captures: Captures,
     pub in_error_route: bool,
-    /// Set when a parsed template holds a `{re.N}`.
     pub uses_captures: bool,
-    /// Every var a parsed template reads, in order.
     pub reads: Vec<VarId>,
 }
 
@@ -84,7 +60,6 @@ pub(crate) struct TemplateError {
     pub message: String,
 }
 
-/// `{re.N}` reads at most this group, so a step's captures fit a fixed slot array.
 pub(crate) const MAX_CAPTURE: u8 = 15;
 
 impl Template {
@@ -139,7 +114,6 @@ impl Template {
         })
     }
 
-    /// The single placeholder of a template that is exactly one, such as `{remote_net}`.
     pub fn as_placeholder(&self) -> Option<&Placeholder> {
         match &*self.parts {
             [Part::Ph(ph)] => Some(ph),
@@ -147,7 +121,6 @@ impl Template {
         }
     }
 
-    /// A template of literal bytes only, for values the compiler builds itself.
     pub fn literal(bytes: &[u8]) -> Template {
         Template::from_parts(vec![Part::Lit(bytes.into())])
     }
@@ -161,8 +134,6 @@ impl Template {
         }
     }
 
-    /// `Some` when the template has no placeholders (folded by the compiler: constant
-    /// matchers, constant roots).
     pub fn as_const(&self) -> Option<&[u8]> {
         match &*self.parts {
             [] => Some(b""),
@@ -178,10 +149,7 @@ impl Template {
         })
     }
 
-    /// Expands into the exchange's arena. Placeholders that have no value (unset var, absent
-    /// header or cookie) expand to nothing.
     pub fn expand(&self, ex: &mut Exchange) -> ASpan {
-        // A constant (a files root, a fixed value) needs no search for where a query starts.
         if let Some(lit) = self.as_const() {
             return ex.arena.push(lit);
         }
@@ -206,10 +174,6 @@ impl Template {
         })
     }
 
-    /// Expands a rewrite target, and says where its query starts: at the first `?` the
-    /// template writes itself, in a literal or with `{?query}` or `{uri}`, as an offset into
-    /// the span. A `?` that request data brings (a decoded `%3F` in `{path}`, a capture, a
-    /// header) is a byte of the path, so a client cannot move the end of the path.
     pub fn expand_uri(&self, ex: &mut Exchange) -> (ASpan, Option<usize>) {
         if let Some(lit) = self.as_const() {
             let query = lit.iter().position(|&b| b == b'?');
@@ -409,8 +373,6 @@ fn placeholder(name: &str, scope: &mut Scope<'_>) -> Result<Placeholder, String>
     })
 }
 
-/// Percent-encodes `out[start..]` so that it is one value of a query, wherever it is read:
-/// every byte but the unreserved ones of RFC 3986 and `/`, which a query may hold as it is.
 fn escape_value(out: &mut Vec<u8>, start: usize) {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let plain = |b: u8| b.is_ascii_alphanumeric() || b"-._~/".contains(&b);
@@ -423,8 +385,6 @@ fn escape_value(out: &mut Vec<u8>, start: usize) {
     }
 }
 
-/// The network that counts as one client: an IPv4 address as is, an IPv6 address with its low 64
-/// bits zeroed. An IPv4-mapped IPv6 address is its IPv4 address.
 pub(crate) fn net(ip: std::net::IpAddr) -> std::net::IpAddr {
     match ip.to_canonical() {
         std::net::IpAddr::V6(v6) => {
@@ -434,7 +394,6 @@ pub(crate) fn net(ip: std::net::IpAddr) -> std::net::IpAddr {
     }
 }
 
-/// `{remote_net}`: the [`net`] of an address, with `/64` appended to an IPv6 one.
 fn write_net(out: &mut Vec<u8>, ip: std::net::IpAddr) {
     match net(ip) {
         std::net::IpAddr::V4(v4) => write_v4(out, v4),
@@ -444,9 +403,6 @@ fn write_net(out: &mut Vec<u8>, ip: std::net::IpAddr) {
     }
 }
 
-/// An address as its `Display` writes it. Most requests come over IPv4 and every proxied one
-/// writes its client's address upstream, so IPv4 is written digit by digit: the formatter
-/// spends several times the work on its padding and width handling.
 pub(crate) fn write_ip(out: &mut Vec<u8>, ip: std::net::IpAddr) {
     match ip {
         std::net::IpAddr::V4(v4) => write_v4(out, v4),
@@ -457,8 +413,6 @@ pub(crate) fn write_ip(out: &mut Vec<u8>, ip: std::net::IpAddr) {
 }
 
 fn write_v4(out: &mut Vec<u8>, ip: std::net::Ipv4Addr) {
-    // Each octet's text is one 4-byte store from the table, the bytes past its digits
-    // overwritten by what follows: no division per digit.
     let mut text = [0u8; 16];
     let mut len = 0;
     for octet in ip.octets() {
@@ -471,7 +425,6 @@ fn write_v4(out: &mut Vec<u8>, ip: std::net::Ipv4Addr) {
     out.extend_from_slice(&text[..len - 1]);
 }
 
-/// The decimal text of each byte value: its digits, then their count in the last byte.
 static OCTETS: [[u8; 4]; 256] = {
     let mut table = [[0u8; 4]; 256];
     let mut v = 0;
@@ -502,7 +455,6 @@ pub(crate) fn intern(vars: &mut Vec<Box<str>>, name: &str) -> VarId {
     VarId(index as u16)
 }
 
-/// Raw values of every `key=value` pair of a query whose decoded key is `key`.
 pub(crate) fn query_values<'q>(
     query: Option<&'q [u8]>,
     key: &'q [u8],
@@ -519,7 +471,6 @@ pub(crate) fn query_values<'q>(
         })
 }
 
-/// Whether the form-urlencoded `raw` decodes to `want`, without decoding into a buffer.
 pub(crate) fn decoded_eq(raw: &[u8], want: &[u8]) -> bool {
     let mut want = want.iter();
     let mut i = 0;
@@ -533,8 +484,6 @@ pub(crate) fn decoded_eq(raw: &[u8], want: &[u8]) -> bool {
     want.next().is_none()
 }
 
-/// Percent-decodes `raw` (and `+` as a space for query components) into `out`. A malformed
-/// escape is kept as it is.
 pub(crate) fn percent_decode_into(raw: &[u8], plus: bool, out: &mut Vec<u8>) {
     let mut i = 0;
     while i < raw.len() {
@@ -561,8 +510,6 @@ fn decode_at(raw: &[u8], i: usize, plus: bool) -> (u8, usize) {
     }
 }
 
-/// The value of the first cookie named `name` in `Cookie` fields (`a=1; b=2`), without the
-/// double quotes a value may be wrapped in.
 pub(crate) fn cookie<'a>(fields: impl Iterator<Item = &'a [u8]>, name: &[u8]) -> Option<&'a [u8]> {
     fields
         .flat_map(|field| field.split(|&b| b == b';'))

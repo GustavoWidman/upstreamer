@@ -1,5 +1,3 @@
-//! A store in memory that goes to another process.
-
 use super::super::disk::saved::{FORMAT, Token};
 use super::super::handover::{harness::hear, stream};
 use super::disk::{STOP, eventually, get_url, has, pattern, put_url};
@@ -9,10 +7,8 @@ use std::io::{BufRead, Read, Write};
 use std::os::unix::net::UnixStream;
 
 const GRACE: Duration = Duration::from_secs(10);
-/// The magic, the format and the number of objects.
 const FIRST: usize = 28;
 
-/// The store of a process that takes over, before anything has arrived.
 fn next() -> Arc<Store<u32>> {
     next_of(32)
 }
@@ -24,23 +20,19 @@ fn next_of(segments: usize) -> Arc<Store<u32>> {
     store
 }
 
-/// What the process of `store` hears the one before with.
 fn ear(store: &Store<u32>) -> &Arc<Ear<u32>> {
     &store.inbound.as_ref().unwrap().ear
 }
 
-/// Waits until the process of `store` has heard all that the one before says.
 fn hear_out(store: &Store<u32>) {
     let until = std::time::Instant::now() + STOP;
     assert!(ear(store).wait_for_end(until).is_some());
 }
 
-/// Stores a body once there is memory for it.
 fn keep(store: &Arc<Store<u32>>, url: &str, head: &[u8], body: &[u8]) {
     eventually("it is stored", || put_url(store, url, head, body));
 }
 
-/// Calls `hook` with the number of each write before it is done.
 struct Hooked<F> {
     bytes: Vec<u8>,
     writes: usize,
@@ -59,7 +51,6 @@ impl<F: FnMut(usize)> Write for Hooked<F> {
     }
 }
 
-/// Hands `store` over without the thread that sends it.
 fn begin_to_send(store: &Store<u32>) -> Arc<Outbound> {
     let out = Outbound::new();
     store.tell_by(out.clone());
@@ -67,8 +58,6 @@ fn begin_to_send(store: &Store<u32>) -> Arc<Outbound> {
     out
 }
 
-/// Everything that a store says when it is handed over, with a `hook` as in [`Hooked`], and the
-/// number of writes that took.
 fn said_with(store: &Arc<Store<u32>>, hook: impl FnMut(usize)) -> (Vec<u8>, usize) {
     let out = begin_to_send(store);
     out.end(true);
@@ -85,7 +74,6 @@ fn said(store: &Arc<Store<u32>>) -> Vec<u8> {
     said_with(store, |_| ()).0
 }
 
-/// A stream that calls `hook` when whoever reads it needs the byte `at`.
 struct Halting<'a, F: FnOnce()> {
     bytes: &'a [u8],
     at: usize,
@@ -120,7 +108,6 @@ impl<F: FnOnce()> BufRead for Halting<'_, F> {
     }
 }
 
-/// Hands `store` over to `next` as two processes do.
 fn hand_over(store: &Arc<Store<u32>>, next: &Arc<Store<u32>>) {
     let (socket, theirs) = UnixStream::pair().unwrap();
     ear(next).listen(theirs).unwrap();
@@ -142,7 +129,6 @@ fn what_is_stored_goes_to_the_next_process_and_its_memory_to_the_system() {
     for (i, &len) in lengths.iter().enumerate() {
         keep(&store, &url(i), b"a", &pattern(i as u64, len));
     }
-    // Two variants, the one stored first with a head from later on.
     keep(&store, "/both", b"b", b"other");
     keep(&store, "/both", b"a1", b"old");
     let uri = store.hash(b"/both");
@@ -169,14 +155,12 @@ fn what_is_stored_goes_to_the_next_process_and_its_memory_to_the_system() {
     assert_eq!(both(b'b'), (b"b".to_vec(), b"other"[..].into()));
 
     assert_eq!(store.stats().objects, 0);
-    // The body that is still read is all that is left.
     assert!(store.stats().bytes <= SEGMENT, "{}", store.stats().bytes);
     assert_eq!(stale.bytes(), b"old"[..]);
     assert_eq!(next.stats().evictions, 0);
     assert_eq!(next.stats().no_room, 0);
 }
 
-/// The old one is a quarter of a second's work; what it holds must not wait for the end of it.
 #[test]
 fn a_segment_goes_back_once_it_is_sent() {
     let store = store();
@@ -208,7 +192,6 @@ fn the_order_of_eviction_goes_along() {
     for i in [3, 5] {
         assert!(has(&local, &format!("/{i}")));
     }
-    // It has room for the younger ones.
     let next = next_of(8);
     hear(&next, &*said(&store));
     let there = Local::new(next.clone());
@@ -236,7 +219,6 @@ fn what_is_too_large_for_the_next_store_is_left_out() {
     assert!(has(&there, "/small") && !has(&there, "/large") && has(&there, "/last"));
 }
 
-/// Four responses: two of a URL that changes, and one before and after them.
 fn few() -> Arc<Store<u32>> {
     let store = store();
     keep(&store, "/before", b"a", b"body");
@@ -246,7 +228,6 @@ fn few() -> Arc<Store<u32>> {
     store
 }
 
-/// Whether `store` has what it should of [`few`] when the URL has changed.
 fn has_the_rest(store: &Arc<Store<u32>>) -> bool {
     let local = Local::new(store.clone());
     let changed = b"ab".map(|variant| get_url(&local, "/changed", variant));
@@ -266,7 +247,6 @@ fn a_change_in_the_old_process_is_not_lost_whenever_it_comes() {
         });
         let next = next();
         hear(&next, &*bytes);
-        // What it changes after the last word is too late, and comes from no request.
         assert!(has_the_rest(&next) || at == writes - 1, "{at} of {writes}");
     }
 }
@@ -287,7 +267,6 @@ fn a_change_in_the_new_process_holds_for_what_arrives_after_it() {
             next.changed(b"/changed");
         }
         assert!(has_the_rest(&next), "{at}");
-        // What the origin answers from then on is stored.
         assert!(put_url(&next, "/changed", b"a", b"new"));
     }
 }
@@ -353,7 +332,6 @@ fn a_store_in_memory_that_has_handed_over_stores_nothing_more() {
     assert_eq!(store.stats().bytes, 0);
 }
 
-/// Whatever the origin has answered the new process with is later than what still arrives.
 #[test]
 fn what_the_new_process_has_asked_for_does_not_arrive() {
     let old = few();
@@ -372,7 +350,6 @@ fn what_the_new_process_has_asked_for_does_not_arrive() {
     }
     let uri = next.hash(b"/removed");
     next.remove(&there.lookup(uri, b"/removed", every).unwrap());
-    // Its answer may not be stored.
     let guard = lead_as(&next, next.hash(b"/refused"), b"/refused", every);
     guard.outdate();
     guard.refuse();
@@ -381,13 +358,10 @@ fn what_the_new_process_has_asked_for_does_not_arrive() {
         assert!(!has(&there, url), "{url}");
     }
     assert!(has(&there, "/before") && has(&there, "/after"));
-    // Nor does one with another Vary join the later one: the request for that may have been one
-    // that both would answer.
     assert_eq!(&*get_url(&there, "/changed", b'a').unwrap().1, b"new");
     assert_eq!(get_url(&there, "/changed", b'b'), None);
 }
 
-/// A hit takes the lock of its shard when the epoch has changed.
 #[test]
 fn arriving_responses_do_not_disturb_the_pages_of_other_urls() {
     let next = next();
@@ -407,7 +381,6 @@ fn arriving_responses_do_not_disturb_the_pages_of_other_urls() {
     assert!((0..500).all(|i| has(&there, &format!("/{i}"))));
 }
 
-/// Nobody knows what the old process had still to say.
 #[test]
 fn a_stream_that_is_cut_leaves_an_empty_store() {
     let bytes = said(&few());
@@ -416,7 +389,6 @@ fn a_stream_that_is_cut_leaves_an_empty_store() {
         keep(&next, "/own", b"a", b"body");
         hear(&next, &bytes[..len]);
         assert_eq!(next.stats().objects, 0, "{len}");
-        // From then on it is a store like any other.
         assert!(put_url(&next, "/before", b"a", b"new"));
     }
 }
@@ -430,7 +402,6 @@ fn more_than_was_announced_is_refused() {
     assert_eq!(next.stats().objects, 0);
 }
 
-/// It is told what changes all the same: it has asked the origin for pages of its own.
 #[test]
 fn a_process_of_another_format_is_told_of_changes_alone() {
     let store = few();
@@ -492,7 +463,6 @@ fn a_store_that_is_cleared_meanwhile_stays_empty() {
     assert_eq!(next.stats().objects, 0);
 }
 
-/// The second of three processes passes on what the first still changes.
 #[test]
 fn a_change_goes_from_process_to_process() {
     let (first, second, third) = (few(), next(), next());
@@ -505,7 +475,6 @@ fn a_change_goes_from_process_to_process() {
     });
     first.changed(b"/changed");
     eventually("the change is heard", || has_the_rest(&third));
-    // The second waits for the first, whatever that still says.
     let waits = std::thread::spawn({
         let second = second.clone();
         move || second.leave(STOP)
@@ -533,7 +502,6 @@ fn a_process_that_dies_leaves_nothing_to_the_ones_after_it() {
     drop(socket);
     eventually("nothing is left", || third.stats().objects == 0);
     second.leave(STOP);
-    // It is emptied once more at the end of the first process, and not after that.
     hear_out(&third);
     keep(&third, "/own", b"a", b"body");
     assert_eq!(third.stats().objects, 1);
@@ -556,7 +524,6 @@ fn a_successor_that_is_gone_or_stuck_does_not_keep_the_old_process() {
         let most = if stuck { 8 } else { 2 };
         assert!(start.elapsed() < Duration::from_secs(most), "{stuck}");
         assert_eq!(store.stats().bytes, 0);
-        // If it goes on after all, it learns that this was not everything.
         if let Some(theirs) = theirs {
             let next = next();
             keep(&next, "/own", b"a", b"body");
@@ -566,7 +533,6 @@ fn a_successor_that_is_gone_or_stuck_does_not_keep_the_old_process() {
     }
 }
 
-/// It is late with the responses then, and with nothing else.
 #[test]
 fn a_successor_that_was_stuck_for_a_while_hears_what_changes() {
     let (store, next) = (store(), next());
@@ -591,7 +557,6 @@ fn a_successor_that_was_stuck_for_a_while_hears_what_changes() {
     assert!(has(&there, "/kept"));
 }
 
-/// The new process may serve before the old one begins to send.
 #[test]
 fn a_change_just_before_the_old_process_hands_over_is_told() {
     let (store, next) = (store(), next());
@@ -618,7 +583,6 @@ fn a_process_whose_successor_does_not_take_over_goes_on() {
     assert!(store.teller().is_none());
     assert!(has_the_rest(&store) && has(&local, "/after"));
     keep(&store, "/changed", b"a", b"new");
-    // The next one does.
     let next = next();
     hand_over(&store, &next);
     store.leave(STOP);
@@ -654,8 +618,6 @@ fn a_process_that_can_start_no_thread_does_not_hand_over() {
     assert!(has(&Local::new(store.clone()), "/before"));
 }
 
-/// The origin tells the old process that a response is out of date, by one that may not be stored
-/// or that comes when nothing is stored there any more.
 #[test]
 fn what_the_origin_answers_the_old_process_with_outdates_what_was_sent() {
     let (store, next) = (few(), next());
@@ -687,8 +649,6 @@ fn what_the_origin_answers_the_old_process_with_outdates_what_was_sent() {
     );
 }
 
-/// The new process has asked the origin for a page before it arrives, and what the origin says is not
-/// stored: it may not be, there is no room for it, or its client leaves in the middle.
 #[test]
 fn an_answer_that_is_not_stored_outdates_what_arrived_before_it() {
     type Answer = fn(FillGuard<u32>);
@@ -712,7 +672,6 @@ fn an_answer_that_is_not_stored_outdates_what_arrived_before_it() {
     }
 }
 
-/// Once everything has arrived, an answer that is not stored is one about its own variant.
 #[test]
 fn a_later_answer_that_is_not_stored_leaves_the_variants_that_arrived() {
     let (bytes, next) = (said(&few()), next());
@@ -723,7 +682,6 @@ fn a_later_answer_that_is_not_stored_leaves_the_variants_that_arrived() {
     assert!(has(&Local::new(next.clone()), "/changed"));
 }
 
-/// Between the byte that lets the new process serve and the end of the old one's store.
 #[test]
 fn a_response_that_the_old_process_stores_last_outdates_that_of_the_new_one() {
     let (store, next) = (store(), next());
@@ -739,7 +697,6 @@ fn a_response_that_the_old_process_stores_last_outdates_that_of_the_new_one() {
     assert!(found.is_none_or(|(_, body)| body == b"later"[..]));
 }
 
-/// Nothing arrives any more, so nothing is noted either.
 #[test]
 fn a_process_that_dies_in_the_middle_sends_no_more() {
     let (bytes, next) = (said(&few()), next());
@@ -747,7 +704,6 @@ fn a_process_that_dies_in_the_middle_sends_no_more() {
     assert!(ear(&next).has_ended() && !next.is_arriving());
 }
 
-/// A store on disk that has opened, of the process that `ear` belongs to.
 fn on_disk(
     dir: &std::path::Path,
     token: Option<Token>,
@@ -766,19 +722,15 @@ fn on_disk(
     store
 }
 
-/// A store on disk of a process that still hears the one before over the socket.
 fn on_disk_after_memory(dir: &std::path::Path) -> (Arc<Store<u32>>, UnixStream) {
     let ear = Ear::new();
     let (mut socket, theirs) = UnixStream::pair().unwrap();
     ear.listen(theirs).unwrap();
     let bytes = said(&store());
-    // Without the last word.
     socket.write_all(&bytes[..bytes.len() - 1]).unwrap();
     (on_disk(dir, None, Some(&ear)), socket)
 }
 
-/// Of three processes the first has its cache in memory and the others on disk. The first has more
-/// to tell than it can name.
 #[test]
 fn a_change_of_every_url_goes_through_a_process_with_its_cache_on_disk() {
     let dir = tempfile::tempdir().unwrap();
@@ -795,7 +747,6 @@ fn a_change_of_every_url_goes_through_a_process_with_its_cache_on_disk() {
     second.leave(STOP);
 }
 
-/// Nobody would hear what the process before still changes.
 #[test]
 fn a_stop_leaves_nothing_on_disk_while_the_process_before_still_runs() {
     let ends: [(&[u8], bool); 2] = [(b"", false), (b"e", true)];
@@ -814,8 +765,6 @@ fn a_stop_leaves_nothing_on_disk_while_the_process_before_still_runs() {
     }
 }
 
-/// A reload may put another store in the place of the one that responses arrive in, in memory or on
-/// disk. Nothing arrives there, but it has pages of its own that the old process still changes.
 #[test]
 fn a_store_that_replaces_the_first_one_hears_what_changes() {
     let (store, next) = (few(), next());
@@ -833,13 +782,11 @@ fn a_store_that_replaces_the_first_one_hears_what_changes() {
     stream(store, &out, &mut bytes, true).unwrap();
     socket.write_all(&bytes[..FIRST]).unwrap();
     next.shutdown();
-    // Without the last word.
     socket.write_all(&bytes[FIRST..bytes.len() - 1]).unwrap();
     for other in &others {
         keep(other, "/changed", b"a", b"before the POST");
         keep(other, "/kept", b"a", b"body");
     }
-    // A word of what changes, with the length of the URL.
     socket.write_all(b"c\x08\0\0\0/changed").unwrap();
     for other in &others {
         let local = Local::new(other.clone());
@@ -856,7 +803,6 @@ fn a_store_that_replaces_the_first_one_hears_what_changes() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
 
-    /// What the messages say is checked, whatever it is.
     #[test]
     fn a_stream_that_was_changed_is_no_panic(
         changes in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),

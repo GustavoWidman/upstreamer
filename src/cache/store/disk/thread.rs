@@ -1,5 +1,3 @@
-//! The disk thread at work.
-
 use super::gone::{Listener, Teller};
 use super::*;
 use crate::log::warning;
@@ -8,16 +6,12 @@ use std::fs::File;
 use std::sync::Weak;
 use std::sync::mpsc::TryRecvError;
 
-/// How much is written before the system is told to write it out.
 const WRITE_BACK: usize = 8 * MIB;
 /// How long what has been written stays without a sync. If it cannot be written out, the system
 /// may drop it from memory and read zeros in its place; this is how long nobody might know.
 const SYNC: Duration = Duration::from_secs(5);
-/// How long a file system without room is left alone, and how often errors are logged.
 const PAUSE: Duration = Duration::from_secs(60);
-/// How often the processes that have handed over are listened to.
 const LISTEN: Duration = Duration::from_millis(100);
-/// How long a body waits for files that are evicted to be let go of.
 const PATIENCE: Duration = Duration::from_millis(100);
 
 pub(in crate::cache::store) struct Thread<M: Meta> {
@@ -25,48 +19,31 @@ pub(in crate::cache::store) struct Thread<M: Meta> {
     pub(super) files: Arc<Files>,
     pub(super) jobs: Receiver<Job<M>>,
     closing: Receiver<Closing>,
-    /// Told of the last job. Closed when this drops.
     pub(super) ended: Sender<()>,
-    /// The lock of the directory, while it is this store's.
     pub(super) lock: Option<File>,
-    /// Of the handover that started this process.
     pub(super) token: Option<Token>,
-    /// The processes that have handed over in this directory, each until it ends: the one before
-    /// this, and one before that if it still drains.
     pub(super) listeners: Vec<Listener>,
-    /// When they were last listened to.
     pub(super) listened: Instant,
-    /// Where the process that has taken over from this one is told what is invalidated.
     pub(super) teller: Option<Teller>,
-    /// The file that bodies are added to.
     pub(super) open: Option<Writer>,
-    /// The files that nothing is added to, oldest first.
     pub sealed: VecDeque<Sealed>,
     pub moving: Option<evict::Moving>,
-    /// Eviction waits until then for what it retired to be let go of.
     pub(super) resting: Option<Instant>,
-    /// The file system had no room: until then the files take no more than they did.
     capped: Option<(Instant, usize)>,
-    /// Nor after an eviction, or no file can be made: until then nothing is stored.
     barred: Option<Instant>,
     pub(super) logged: Option<Instant>,
 }
 
-/// A file that nothing is added to.
 pub(in crate::cache::store) struct Sealed {
     pub segment: Arc<Segment>,
-    /// All of it is on the disk.
     pub synced: bool,
 }
 
-/// A file being written, from its start to its end.
 pub(in crate::cache::store) struct Writer {
     pub segment: Arc<Segment>,
     pub written: usize,
-    /// The system has been told to write it out up to here.
     started: usize,
     synced: usize,
-    /// When it was last in sync.
     since: Instant,
 }
 
@@ -89,7 +66,6 @@ impl Writer {
         len <= self.segment.len() - self.written && !self.segment.has_failed()
     }
 
-    /// Adds `bytes`, for which there is room.
     pub fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
         if self.synced == self.written {
             self.since = Instant::now();
@@ -105,7 +81,6 @@ impl Writer {
         Ok(())
     }
 
-    /// Writes everything out. An error is the end of the segment.
     pub fn sync(&mut self) {
         match self.file().sync() {
             Ok(()) => self.synced = self.written,
@@ -151,15 +126,12 @@ impl<M: Meta> Thread<M> {
                 if let Some(store) = self.store.upgrade() {
                     store.empty();
                 }
-                // It has handed over, and has nothing to do but to tell what changes.
                 while self.teller.is_some() && self.turn() {}
             }
         }
         self.linger();
     }
 
-    /// Does the next job, and one thing beside it, so that neither the jobs nor what nobody asks
-    /// for waits for long. False once the store has ended.
     fn turn(&mut self) -> bool {
         self.close_files();
         let job = match self.jobs.try_recv() {
@@ -167,7 +139,6 @@ impl<M: Meta> Thread<M> {
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => return false,
         };
-        // The store may have gone before these.
         match job {
             Some(Job::Tell(url)) => {
                 self.tell(Some(&url));
@@ -210,7 +181,6 @@ impl<M: Meta> Thread<M> {
         true
     }
 
-    /// Closes the files that readers still have, as they let go of them.
     fn linger(mut self) {
         (self.open, self.moving, self.teller) = (None, None, None);
         self.sealed.clear();
@@ -228,18 +198,15 @@ impl<M: Meta> Thread<M> {
             return;
         }
         match job {
-            // What was queued before a handover is part of it. After it the directory is another's.
             Job::Write(_) | Job::Publish(..) if store.is(Phase::Closed) || self.lock.is_none() => {}
             Job::Write(chunk) => self.stream(store, &chunk.stream, &chunk.bytes),
             Job::Publish(guard, matches) => self.publish(store, guard, &matches),
             #[cfg(test)]
             Job::Do(work) => work(self, store),
-            // The ends of the store: `turn` knows them.
             _ => {}
         }
     }
 
-    /// Does one thing that nobody has asked for. False when there is none.
     fn chore(&mut self, store: &Arc<Store<M>>) -> bool {
         self.log();
         if !store.is(Phase::Open) {
@@ -271,7 +238,6 @@ impl<M: Meta> Thread<M> {
         false
     }
 
-    /// How long there is surely nothing to do unless someone wakes the thread.
     fn nap(&self) -> Duration {
         let dirty = |open: &Writer| open.synced < open.written;
         if !self.listeners.is_empty() {
@@ -313,9 +279,6 @@ impl<M: Meta> Thread<M> {
         self.open.as_ref().is_some_and(dirty) || self.sealed.iter().any(|s| !s.synced)
     }
 
-    // ---- Writing ----
-
-    /// Writes the next piece of a body that has a file of its own.
     fn stream(&mut self, store: &Arc<Store<M>>, stream: &Stream<M>, bytes: &[u8]) {
         if stream.has_failed() || stream.given_up.load(Relaxed) {
             return;
@@ -340,7 +303,6 @@ impl<M: Meta> Thread<M> {
         }
     }
 
-    /// Writes a body, or what is left of it, and then stores the response.
     fn publish(&mut self, store: &Arc<Store<M>>, mut guard: FillGuard<M>, matches: &Matches<M>) {
         let len = guard.copied;
         let body = match guard.stream.take() {
@@ -368,7 +330,6 @@ impl<M: Meta> Thread<M> {
         guard.place(body, matches);
     }
 
-    /// Writes a body, into a file of its own if it is over a quarter of a segment.
     fn write<'a>(
         &mut self,
         store: &Arc<Store<M>>,
@@ -390,8 +351,6 @@ impl<M: Meta> Thread<M> {
         })
     }
 
-    /// Adds `len` bytes, which `write` writes, to the open file, or to a new one when that has no
-    /// room for them. To make room for a new one, others are evicted if `evict` says so.
     pub(super) fn append(
         &mut self,
         store: &Arc<Store<M>>,
@@ -401,7 +360,6 @@ impl<M: Meta> Thread<M> {
     ) -> Option<Extent> {
         let fits = |open: &Option<Writer>| open.as_ref().is_some_and(|open| open.has_room(len));
         let segment = self.files.segment();
-        // Moving objects while room is made may have opened a new one.
         if !fits(&self.open) && evict && !self.make_room(store, segment) {
             return None;
         }
@@ -416,7 +374,6 @@ impl<M: Meta> Thread<M> {
         let open = self.open.as_mut()?;
         let start = open.written;
         if let Err(e) = write(open) {
-            // Nothing is added after bytes that may or may not be there.
             let open = self.open.take()?;
             self.blame(&open.segment, &e);
             self.sealed.push_back(open.seal());
@@ -425,15 +382,12 @@ impl<M: Meta> Thread<M> {
         Some(Extent::of_file(open.segment.clone(), start, len))
     }
 
-    /// The body that a file of its own was made for.
     fn finish(&mut self, file: Writer) -> Extent {
         let body = Extent::of_file(file.segment.clone(), 0, file.written);
         self.sealed.push_back(file.seal());
         body
     }
 
-    /// Something could not be added to `segment`. A file system without room says nothing about
-    /// what is there already.
     pub fn blame(&mut self, segment: &Segment, error: &io::Error) {
         match super::super::file::is_full(error) {
             true => self.cap(self.files.held()),
@@ -441,16 +395,12 @@ impl<M: Meta> Thread<M> {
         }
     }
 
-    // ---- Room ----
-
-    /// What the files may take.
     pub(super) fn limit(&self) -> usize {
         let cap = self.capped.filter(|(until, _)| Instant::now() < *until);
         let size = self.files.size();
         cap.map_or(size, |(_, cap)| cap.min(size))
     }
 
-    /// Whether there is room for another file, of `len` bytes.
     pub(super) fn has_room(&self, len: usize) -> bool {
         self.files.held() + len <= self.limit() && self.files.open() < self.files.most
     }
@@ -459,9 +409,6 @@ impl<M: Meta> Thread<M> {
         self.barred.is_some_and(|until| Instant::now() < until)
     }
 
-    /// The file system is full: the files take no more than `held` bytes for a while. If that
-    /// did not help either, someone else takes the room that eviction makes, and to go on would
-    /// empty the cache for them.
     fn cap(&mut self, held: usize) {
         let until = Instant::now() + PAUSE;
         match self.capped.is_some_and(|(until, _)| Instant::now() < until) {
@@ -470,7 +417,6 @@ impl<M: Meta> Thread<M> {
         }
     }
 
-    /// Evicts until there is room for a file of `len` bytes.
     pub fn make_room(&mut self, store: &Arc<Store<M>>, len: usize) -> bool {
         let patience = Instant::now() + PATIENCE;
         loop {
@@ -481,7 +427,6 @@ impl<M: Meta> Thread<M> {
             if self.has_room(len) {
                 return true;
             }
-            // Those that are evicted go on their own, once nobody reads them.
             let (bytes, files) = self.files.gone();
             let full = self.files.held() - bytes + len > self.limit()
                 || self.files.open() - files >= self.files.most;
@@ -515,7 +460,6 @@ impl<M: Meta> Thread<M> {
 }
 
 impl Sealed {
-    /// Writes everything out. An error is the end of the segment.
     pub fn sync(&mut self) {
         let file = self.segment.file().expect("a segment on disk");
         match file.sync() {

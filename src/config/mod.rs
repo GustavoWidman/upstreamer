@@ -1,21 +1,3 @@
-//! The wire schema: the JSON the NixOS module writes (`builtins.toJSON` of the module's
-//! options) and fragment generators emit. This is the single definition of the config
-//! language; the Nix module types routes as plain JSON values and relies on
-//! `upstreamer check` at build time instead of restating this schema in Nix.
-//!
-//! Only [`crate::plan::compile`] reads these types. Nothing in the hot path sees them, so a
-//! schema change touches this file and the compiler and nothing else.
-//!
-//! JSON comes from the NixOS module and from fragment generators, TOML from people. Both become
-//! one `serde_json::Value` shape and go through the one deserializer below, so a TOML file
-//! cannot mean something a JSON file could not.
-//!
-//! Every feature is a property of a proxy step or a step of its own: `proxy.to` takes a list
-//! of origins or a discovery source, with `balance`, `retries`, `failStatuses` and `health`
-//! beside it; `proxy.cache` answers from stored responses; `limit` answers 429 when its bucket
-//! is empty; `forwardAuth` asks an auth server and `basicAuth`
-//! for a password; `metrics` answers with the Prometheus exposition. A feature no step names is absent from the plan.
-
 pub(crate) mod acme;
 pub(crate) mod auth;
 pub(crate) mod cache;
@@ -30,7 +12,6 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
-/// Top level. `version` must be 1.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Config {
@@ -39,20 +20,16 @@ pub(crate) struct Config {
     pub workers: Option<u16>,
     #[serde(default)]
     pub listen: ListenDefaults,
-    /// HTTP/3 on every https address for sites that do not turn it off.
     #[serde(default = "yes")]
     pub http3: bool,
     #[serde(default)]
     pub timeouts: ServerTimeouts,
     #[serde(default)]
     pub limits: Limits,
-    /// Peers whose forwarded client address is believed (a CDN, a load balancer).
     #[serde(default)]
     pub trusted_proxies: Option<trust::TrustSpec>,
-    /// Settings shared by every site whose certificate comes from in-process ACME.
     #[serde(default)]
     pub acme: Option<acme::AcmeSettings>,
-    /// The store of the steps with `proxy.cache`.
     #[serde(default)]
     pub cache: Option<cache::StoreSettings>,
     pub sites: Vec<Site>,
@@ -62,9 +39,6 @@ fn yes() -> bool {
     true
 }
 
-/// Addresses used by sites that do not list their own. Plain sites and the HTTP->HTTPS
-/// redirect use `http`; TLS sites use `https` (TCP, plus UDP when http3). Each list has its
-/// own default, so `listen.http = [...]` alone is valid.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ListenDefaults {
@@ -74,7 +48,6 @@ pub(crate) struct ListenDefaults {
     pub https: Vec<SocketAddr>,
 }
 
-/// Wildcards (`[::]` is bound v6only), so startup never waits for an interface address.
 fn wildcards(port: u16) -> Vec<SocketAddr> {
     vec![
         SocketAddr::from(([0, 0, 0, 0], port)),
@@ -99,8 +72,6 @@ impl Default for ListenDefaults {
     }
 }
 
-/// How a document is written. Picked by file extension: `.toml` is TOML, anything else JSON
-/// (the NixOS module writes `config.json`, generators write `*.json` fragments).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Format {
     Json,
@@ -116,25 +87,20 @@ impl Format {
     }
 }
 
-/// A parsed document and what diagnostics need to point into it.
 pub(crate) struct Parsed<T> {
     pub value: T,
     pub doc: Document,
 }
 
-/// The document as a JSON value (what `Diagnostic::locate` walks for site and step names),
-/// and for TOML the source positions of its values, so a pointer can name a TOML line.
 pub(crate) struct Document {
     pub value: serde_json::Value,
     pub positions: Option<toml::Positions>,
 }
 
-/// Parses a config file. With [`parse_fragment`], the only entry from bytes to schema types.
 pub(crate) fn parse_config(format: Format, bytes: &[u8]) -> Result<Parsed<Config>, SchemaError> {
     parse(format, bytes)
 }
 
-/// Parses a route fragment file (the target of an `include` step).
 pub(crate) fn parse_fragment(
     format: Format,
     bytes: &[u8],
@@ -142,8 +108,6 @@ pub(crate) fn parse_fragment(
     parse(format, bytes)
 }
 
-/// The document of `bytes` alone, for locating diagnostics in a file whose schema check
-/// failed. `None` when it does not even parse as `format`.
 pub(crate) fn document(format: Format, bytes: &[u8]) -> Option<Document> {
     match format {
         Format::Json => Some(Document {
@@ -160,21 +124,14 @@ pub(crate) fn document(format: Format, bytes: &[u8]) -> Option<Document> {
     }
 }
 
-/// A document that is not valid JSON or does not fit the schema.
 #[derive(Debug)]
 pub(crate) struct SchemaError {
-    /// JSON pointer (RFC 6901) of the value that failed, `""` for the document itself.
     pub pointer: String,
-    /// 1-based position serde_json reports; 0 when it has none.
     pub line: usize,
     pub column: usize,
-    /// What was wrong, without the position.
     pub message: String,
 }
 
-/// JSON is deserialized straight from the bytes, so its errors keep serde_json's line and
-/// column; TOML is converted to the same value first and its positions come from the
-/// conversion.
 fn parse<T: de::DeserializeOwned>(format: Format, bytes: &[u8]) -> Result<Parsed<T>, SchemaError> {
     match format {
         Format::Json => {
@@ -237,7 +194,6 @@ fn pointer(path: &serde_path_to_error::Path) -> String {
             }
             Segment::Map { key } | Segment::Enum { variant: key } => {
                 out.push('/');
-                // It may be a password hash, and messages have the pointer.
                 if key.contains('$') {
                     out.push_str("...");
                     continue;
@@ -250,101 +206,68 @@ fn pointer(path: &serde_path_to_error::Path) -> String {
     out
 }
 
-/// Downstream timeouts. Defaults: header 10s, keepAlive 75s, shutdown 10s.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ServerTimeouts {
-    /// From the first byte of a request to the end of its head (slowloris bound).
     pub header: Option<Dur>,
-    /// How long a connection with no request in flight stays open: between requests on
-    /// HTTP/1.1, without streams on HTTP/2, without packets on HTTP/3.
     pub keep_alive: Option<Dur>,
-    /// Graceful shutdown: how long in-flight requests and tunnels may run after SIGTERM.
     pub shutdown: Option<Dur>,
 }
 
-/// Defaults: head 32 KiB, 100 header fields, 128 streams per HTTP/2 or HTTP/3 connection.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Limits {
     pub max_head_bytes: Option<u32>,
     pub max_header_fields: Option<u16>,
-    /// Requests a client may have open at once on one HTTP/2 or HTTP/3 connection.
     pub max_streams: Option<u32>,
-    /// The largest request body a proxy step forwards, unless a `maxBody` step says otherwise.
     pub max_body: Option<Size>,
 }
 
-/// One virtual host (`services.upstreamer.virtualHosts.<name>`).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Site {
-    /// The NixOS attribute name; used in diagnostics and logs only.
     pub name: String,
-    /// Exact names, `*.suffix` wildcards, or `*` (any host). Matched case-insensitively,
-    /// without the port.
     pub hosts: Vec<String>,
-    /// `None`: plain HTTP on the `http` addresses.
     #[serde(default)]
     pub tls: Option<SiteTls>,
-    /// Overrides the default addresses for this site.
     #[serde(default)]
     pub listen: Option<Vec<SocketAddr>>,
-    /// Site headers: set (string) or removed (`null` or `false`) on every response the site
-    /// sends, including error responses and redirects. Applied before step `headers`, so a
-    /// step can override one for part of the site.
     #[serde(default, deserialize_with = "header_edits")]
     pub headers: BTreeMap<String, Option<String>>,
     #[serde(default)]
     pub routes: Vec<Step>,
     #[serde(default)]
     pub errors: Vec<ErrorRoute>,
-    /// Absolute path of the file this site's access log is appended to, one JSON object per
-    /// finished request. Absent: the site logs nothing. Sites naming the same path share it.
     #[serde(default)]
     pub access_log: Option<PathBuf>,
 }
 
-/// Where a TLS site's certificate comes from: a `cert` and `key` pair of files, or `acme`
-/// (in-process issuance and renewal). Exactly one of the two; the compiler says which is
-/// missing.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct SiteTls {
-    /// PEM certificate chain (fullchain.pem). A file that is missing or unreadable at load
-    /// time does not fail the load: the site's names keep their previous certificate, or get
-    /// a self-signed one, until a reload finds a usable pair.
     #[serde(default)]
     pub cert: Option<PathBuf>,
     #[serde(default)]
     pub key: Option<PathBuf>,
-    /// The site's names get a certificate from an ACME CA, issued and renewed by this
-    /// process. Self-signed until the first issuance, as a missing pair of files is.
     #[serde(default)]
     pub acme: Option<acme::SiteAcme>,
     #[serde(default = "yes")]
     pub redirect_http: bool,
     #[serde(default)]
     pub http3: Option<bool>,
-    /// `Strict-Transport-Security` on the site's HTTPS responses. Absent: on, with the
-    /// default policy, exactly when the site's plain HTTP requests are redirected.
     #[serde(default)]
     pub hsts: Option<Hsts>,
 }
 
-/// `true` (the default policy), `false`, or the policy as an object.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Hsts {
     Off,
     On(HstsPolicy),
 }
 
-/// RFC 6797 §6.1 directives. `preload` is not an RFC directive: it asks the hstspreload.org
-/// list to take the site, which lists only `includeSubDomains` policies of a year or more.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct HstsPolicy {
-    /// Seconds. `0` tells a browser to forget the policy (RFC 6797 §6.1.1).
     #[serde(default = "HstsPolicy::year")]
     pub max_age: u32,
     #[serde(default)]
@@ -393,23 +316,17 @@ impl<'de> Deserialize<'de> for Hsts {
     }
 }
 
-/// A route fragment file, named by an `include` step. `fragment` must be 1.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Fragment {
     pub fragment: u32,
-    /// Joined with the including site's headers; the same name in both is an error.
     #[serde(default, deserialize_with = "header_edits")]
     pub headers: BTreeMap<String, Option<String>>,
     pub routes: Vec<Step>,
-    /// Appended to the including site's error routes.
     #[serde(default)]
     pub errors: Vec<ErrorRoute>,
 }
 
-/// `{ name?, when?, <exactly one action> }`. Deserialised by hand (see the `Deserialize` impl
-/// below) so a step with two actions, none, or a misspelt key is an error at its own JSON
-/// pointer instead of being read as its first action.
 #[derive(Debug)]
 pub(crate) struct Step {
     pub name: Option<String>,
@@ -417,51 +334,30 @@ pub(crate) struct Step {
     pub action: Action,
 }
 
-/// Exactly one key per step. Non-terminal actions fall through to the next step; terminal ones
-/// answer the request.
 #[derive(Debug)]
 pub(crate) enum Action {
-    // non-terminal
-    /// Assigns vars from templates. All templates of one `set` see the vars as they were
-    /// before the step, so key order (which Nix sorts) never matters.
     Set(BTreeMap<String, String>),
-    /// Replaces the path (and the query, if the template has a `?`).
     Rewrite(String),
-    /// Removes a literal prefix from the path and from the forwarded target.
     StripPrefix(String),
-    /// Rewrites the path to the first candidate that exists under `root`; no change if none.
     TryFiles(FileProbeSpec),
-    /// Response header set (string) or remove (`null` or `false`), applied after the handler
-    /// wrote its headers.
     Headers(BTreeMap<String, Option<String>>),
-    /// Request header set or remove, applied before the handler runs.
     RequestHeaders(BTreeMap<String, Option<String>>),
-    /// Encodings the response may be compressed with, in preference order.
     Encode(Vec<EncodingName>),
-    /// Runs the nested steps in order.
     Routes(Vec<Step>),
-    /// Runs only the first nested step whose `when` holds.
     FirstOf(Vec<Step>),
-    /// Splices a fragment's routes here.
     Include(PathBuf),
-    /// Takes a token from the bucket of the request's key, or answers 429.
     Limit(LimitSpec),
-    /// The largest request body a later proxy step forwards; the last one that runs wins.
     MaxBody(MaxBody),
-    /// Asks an auth server whether the request may go on.
     ForwardAuth(auth::ForwardAuthSpec),
     BasicAuth(auth::BasicAuthSpec),
-    // terminal
     Proxy(ProxySpec),
     Files(FilesSpec),
     Respond(RespondSpec),
     Redirect(RedirectSpec),
     Error(u16),
-    /// The Prometheus exposition of the whole process.
     Metrics(MetricsSpec),
 }
 
-/// Every action key, in the order diagnostics list them.
 pub(crate) const ACTIONS: &[&str] = &[
     "set",
     "rewrite",
@@ -559,39 +455,26 @@ impl<'de> Visitor<'de> for StepVisitor {
     }
 }
 
-/// All present keys must hold. `all`/`any`/`none` take lists, so Nix attribute-path merging
-/// (`not.a = ..; not.b = ..;`) cannot silently change the meaning of a negation.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct Matcher {
-    /// Exact (`/blog`), prefix (`/api/*`), suffix (`*.etag`) or glob patterns over the clean,
-    /// decoded path. Case-sensitive, like the file systems it guards.
     pub path: Option<OneOrMany>,
-    /// Regex over the clean path; capture groups are `{re.N}` in this step's action.
     pub path_regex: Option<String>,
     pub method: Option<OneOrMany>,
-    /// Globs over each header's field values joined with ", ".
     pub header: Option<BTreeMap<String, OneOrMany>>,
     pub header_regex: Option<BTreeMap<String, String>>,
-    /// Any value of the key equals one of the given values.
     pub query: Option<BTreeMap<String, OneOrMany>>,
-    /// A template, compared with `in` (equals one of) or `regex`.
     pub value: Option<String>,
     #[serde(rename = "in")]
     pub in_: Option<Vec<String>>,
     pub regex: Option<String>,
-    /// Holds when one of `paths` names a regular file under `root` (a trailing `/` asks for a
-    /// directory).
     pub file: Option<FileProbeSpec>,
-    /// Holds once the clock has passed it (scheduled releases): unix seconds, or an RFC 3339
-    /// date-time with an offset (`2026-12-01T00:00:00Z`).
     pub after: Option<After>,
     pub all: Option<Vec<Matcher>>,
     pub any: Option<Vec<Matcher>>,
     pub none: Option<Vec<Matcher>>,
 }
 
-/// A string or a list of strings.
 #[derive(Debug)]
 pub(crate) enum OneOrMany {
     One(String),
@@ -645,7 +528,6 @@ pub(crate) enum EncodingName {
     Gzip,
 }
 
-/// `"http://127.0.0.1:7979"` or the full object.
 #[derive(Debug)]
 pub(crate) enum ProxySpec {
     To(String),
@@ -682,48 +564,29 @@ impl<'de> Deserialize<'de> for ProxySpec {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ProxyFull {
-    /// One origin URL (`http://host:port` or `https://host:port`), a list of origins, or a
-    /// discovery source.
     pub to: Members,
-    /// Default `roundRobin`. Ignored (and not compiled) for a single origin.
     #[serde(default)]
     pub balance: Option<BalanceSpec>,
-    /// Further attempts on other origins for a request that may be replayed (idempotent
-    /// method, body not consumed) after a failed attempt. Default 1 when the pool can hold
-    /// more than one origin, else 0.
     #[serde(default)]
     pub retries: Option<u8>,
-    /// Origin statuses that count as a failed attempt: they feed passive health and are
-    /// retried like a refused connection. When the last attempt gets one, it is passed on.
     #[serde(default)]
     pub fail_statuses: Vec<u16>,
     #[serde(default)]
     pub health: Option<HealthSpec>,
     #[serde(default)]
     pub tls_skip_verify: bool,
-    /// Pass the origin's 103 Early Hints on to HTTP/2 and HTTP/3 clients.
     #[serde(default)]
     pub early_hints: bool,
-    /// Set `X-Real-IP` to the client's address, replace the other client address fields a
-    /// request carries with it, and drop `Forwarded`. Default true.
     #[serde(default = "yes")]
     pub client_address_headers: bool,
-    /// Request headers to the upstream, after the defaults (Host passed through,
-    /// X-Forwarded-For = {remote_host}, X-Forwarded-Proto = {scheme},
-    /// X-Forwarded-Host = {host}, and the client address fields). `null` or `false` removes
-    /// one.
     #[serde(default, deserialize_with = "header_edits")]
     pub headers: BTreeMap<String, Option<String>>,
     #[serde(default)]
     pub timeouts: ProxyTimeouts,
-    /// Store responses and answer later requests with them. Default off.
     #[serde(default)]
     pub cache: Option<cache::CacheSpec>,
 }
 
-/// `"http://a:1"`, `["http://a:1", { url = "http://b:1", weight = 2 }]`, or
-/// `{ kubernetes = { ... } }`. Deserialized by hand (string | array | map with one key) so
-/// each shape's errors point at its own value.
 #[derive(Debug)]
 pub(crate) enum Members {
     One(String),
@@ -815,17 +678,12 @@ impl<'de> Deserialize<'de> for Member {
     }
 }
 
-/// `"roundRobin" | "leastRequests" | "p2c" | { hash = "<template>" }`.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum BalanceSpec {
     RoundRobin,
-    /// Fewest requests in flight on this worker, ties broken round robin.
     LeastRequests,
-    /// Two random origins, the one with fewer requests in flight on this worker.
     P2c,
-    /// Maglev consistent hashing of the expanded template. An empty expansion falls back to
-    /// round robin.
     Hash(String),
 }
 
@@ -838,47 +696,33 @@ pub(crate) struct HealthSpec {
     pub active: Option<ActiveSpec>,
 }
 
-/// Defaults for a pool: maxFails 3, cooldown 10s. `maxFails = 0` turns passive checks off.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct PassiveSpec {
-    /// Consecutive failed attempts on one worker that eject the origin from every worker.
     #[serde(default)]
     pub max_fails: Option<u8>,
-    /// How long an ejection lasts; doubles for each ejection in a row, up to 8x.
     #[serde(default)]
     pub cooldown: Option<Dur>,
 }
 
-/// An origin's probe. Belongs to the origin: two steps that probe one origin differently are a
-/// config error, as two idle timeouts are.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ActiveSpec {
-    /// Request path (with query, if any) of a `GET`.
     pub path: String,
-    /// Host header of the probe. Default: the origin's host.
     #[serde(default)]
     pub host: Option<String>,
-    /// Default 10s, jittered by up to 10%.
     #[serde(default)]
     pub interval: Option<Dur>,
-    /// Default 2s; dial, TLS and response head together.
     #[serde(default)]
     pub timeout: Option<Dur>,
-    /// Statuses that pass. Default: any 2xx or 3xx.
     #[serde(default)]
     pub expect: Option<Vec<u16>>,
-    /// Consecutive passes that bring a failing origin back. Default 2.
     #[serde(default)]
     pub healthy_after: Option<u8>,
-    /// Consecutive failures that take an origin out. Default 3.
     #[serde(default)]
     pub unhealthy_after: Option<u8>,
 }
 
-/// `{ namespace, service | selector, port, scheme?, serverName? }`. Parsed in every build so
-/// `check` can say the build lacks the feature, instead of calling the key unknown.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 #[cfg_attr(
@@ -887,19 +731,13 @@ pub(crate) struct ActiveSpec {
 )]
 pub(crate) struct KubernetesSource {
     pub namespace: String,
-    /// The Service whose EndpointSlices are the members. Exactly one of `service`, `selector`.
     #[serde(default)]
     pub service: Option<String>,
-    /// A label selector over EndpointSlices (which carry their Service's labels): the members
-    /// of every matching Service, merged.
     #[serde(default)]
     pub selector: Option<String>,
-    /// The EndpointSlice port, by name or number.
     pub port: PortRef,
-    /// `http` (default) or `https`.
     #[serde(default)]
     pub scheme: Option<String>,
-    /// SNI and certificate name for `https` members (pod IPs have none of their own).
     #[serde(default)]
     pub server_name: Option<String>,
 }
@@ -915,27 +753,18 @@ pub(crate) enum PortRef {
     Name(String),
 }
 
-/// `{ rate = "50/s", burst = 100, key = "{header.CF-Connecting-IP}", keys = 200000 }`.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LimitSpec {
-    /// `<count>/s`, `<count>/m` or `<count>/h`.
     pub rate: Rate,
-    /// Requests a key may make at once after being idle. Default: the rate per second rounded
-    /// up, at least 1.
     #[serde(default)]
     pub burst: Option<u32>,
-    /// A template; each distinct expansion has its own bucket. A constant is one bucket for
-    /// every request the step sees. Default `{remote_net}`.
     #[serde(default)]
     pub key: Option<String>,
-    /// Buckets kept (memory: 8 bytes each). Default 65536. When every bucket near a new key
-    /// is in use, the least-limited of them is replaced.
     #[serde(default)]
     pub keys: Option<u32>,
 }
 
-/// A request rate, parsed from `"<count>/(s|m|h)"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Rate {
     pub count: u32,
@@ -967,15 +796,10 @@ fn parse_rate(s: &str) -> Option<Rate> {
     })
 }
 
-/// `{}` today. A struct (not a unit) so options can be added without a new spelling.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct MetricsSpec {}
 
-/// Header edits: a string sets the field, `null` or `false` removes it. TOML has no null, so
-/// `false` is the spelling a TOML file uses; JSON accepts both. `true` is an error. Used on
-/// every header map (`Site::headers`, `Fragment::headers`, `Action::Headers`,
-/// `Action::RequestHeaders`, `ProxyFull::headers`).
 pub(crate) fn header_edits<'de, D: Deserializer<'de>>(
     d: D,
 ) -> Result<BTreeMap<String, Option<String>>, D::Error> {
@@ -983,7 +807,6 @@ pub(crate) fn header_edits<'de, D: Deserializer<'de>>(
     Ok(edits.into_iter().map(|(k, v)| (k, v.0)).collect())
 }
 
-/// A header map as a step's action.
 struct HeaderEdits(BTreeMap<String, Option<String>>);
 
 impl<'de> Deserialize<'de> for HeaderEdits {
@@ -1025,8 +848,6 @@ impl<'de> Deserialize<'de> for HeaderEdit {
     }
 }
 
-/// When an `after` matcher starts to hold: unix seconds, written as a number or as an RFC 3339
-/// date-time with an offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct After(pub i64);
 
@@ -1056,7 +877,6 @@ impl<'de> Deserialize<'de> for After {
     }
 }
 
-/// Unix seconds of `YYYY-MM-DDTHH:MM:SS[.fraction](Z|+HH:MM|-HH:MM)`; the fraction is dropped.
 fn rfc3339(s: &str) -> Option<i64> {
     let b = s.as_bytes();
     let num = |r: std::ops::Range<usize>| -> Option<i64> {
@@ -1111,7 +931,6 @@ fn rfc3339(s: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
 }
 
-/// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's algorithm).
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
@@ -1122,18 +941,12 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// Defaults: dial 5s, idle 2m, responseHeader none, tunnelIdle none.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct ProxyTimeouts {
     pub dial: Option<Dur>,
-    /// From the end of the request head to the end of the response head.
     pub response_header: Option<Dur>,
-    /// Pooled idle upstream connection lifetime. Belongs to the origin: two proxy steps to
-    /// one origin with different values are a config error.
     pub idle: Option<Dur>,
-    /// An upgraded connection (WebSocket, DERP) that carried nothing either way this long
-    /// is closed.
     pub tunnel_idle: Option<Dur>,
 }
 
@@ -1141,14 +954,10 @@ pub(crate) struct ProxyTimeouts {
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct FilesSpec {
     pub root: String,
-    /// Sidecars tried in this order when the client accepts the encoding:
-    /// br -> `<file>.br`, zstd -> `<file>.zst`, gzip -> `<file>.gz`.
     #[serde(default)]
     pub precompressed: Vec<EncodingName>,
-    /// Extension of the ETag sidecar (`.etag`): its content is the file's ETag.
     #[serde(default)]
     pub etag_sidecar: Option<String>,
-    /// Directory index names. Default `["index.html"]`.
     #[serde(default)]
     pub index: Option<Vec<String>>,
 }
@@ -1156,7 +965,6 @@ pub(crate) struct FilesSpec {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RespondSpec {
-    /// Default: 200, or the error's status inside an error route.
     #[serde(default)]
     pub status: Option<u16>,
     #[serde(default)]
@@ -1173,13 +981,11 @@ pub(crate) struct RedirectSpec {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ErrorRoute {
-    /// Statuses this route handles; absent = every error.
     #[serde(default)]
     pub status: Option<Vec<u16>>,
     pub routes: Vec<Step>,
 }
 
-/// `"300ms"`, `"5s"`, `"2m"`, `"1h"`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Dur(pub Duration);
 
@@ -1205,7 +1011,6 @@ fn parse_duration(s: &str) -> Option<Duration> {
     })
 }
 
-/// A number of bytes: an integer, or a string with a unit, `"10MiB"` or `"10MB"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Size(pub u64);
 
@@ -1239,7 +1044,6 @@ impl<'de> Deserialize<'de> for Size {
     }
 }
 
-/// `None` for a string of another form, or a size past `u64::MAX` bytes.
 fn parse_size(s: &str) -> Option<u64> {
     let split = s.find(|c: char| !c.is_ascii_digit())?;
     let (n, unit) = s.split_at(split);
@@ -1255,7 +1059,6 @@ fn parse_size(s: &str) -> Option<u64> {
     n.parse::<u64>().ok()?.checked_mul(unit)
 }
 
-/// The value of a `maxBody` step: a [`Size`], or `false` for no limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MaxBody(pub Option<Size>);
 

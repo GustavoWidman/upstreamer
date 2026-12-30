@@ -1,20 +1,3 @@
-//! Per-core state for reaching origins: idle connections, resolved names, requests in flight
-//! and failure counts per origin, per-pool balancing state, and TLS client configs. Accessed
-//! only by tasks of its core, synchronously, so a `RefCell` borrow never spans an await.
-//!
-//! Idle connections sit in one LIFO stack per origin: the most recently used connection is the
-//! warmest and the least likely to have been closed by the origin. Nothing bounds their number
-//! but their age. The stack leaves the connections a lighter load does not need untouched, so
-//! those reach the idle limit, while a core whose requests come in bursts keeps one for each
-//! request of a burst. Closing them between bursts would cost a dial each and, for the minute a
-//! closed connection holds its local port, run the host out of ports to the origin.
-//!
-//! Origins are indexed by the [`OriginId`]s of one `Upstreams` epoch. A request that started
-//! under an older epoch still holds that epoch's ids, which may name other origins now, so
-//! every access says which epoch its id is from and one from another epoch finds nothing here.
-//! Each origin's counters sit behind an `Rc`, so a [`Busy`] guard that outlives an epoch change
-//! still counts down the origin it counted up.
-
 use super::conn::UpstreamConn;
 use crate::plan::{OriginId, OriginKey, PoolId};
 use crate::upstream::balance::PoolLocal;
@@ -28,33 +11,22 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
-/// How long a resolved origin name is used before it is resolved again.
 const NAME_TTL: Duration = Duration::from_secs(30);
-/// How long after a dial found every local port taken the next one is tried. Such a dial has
-/// searched the whole range, some 2 ms of CPU.
 const NO_PORT_RETRY: Duration = Duration::from_millis(250);
 
 pub(crate) struct Pools {
     origins: RefCell<Origins>,
-    /// By `PoolId` of the core's current plan: reset when the plan changes (a cursor
-    /// restarting is harmless), kept across epochs of one plan.
     pools: RefCell<Vec<PoolLocal>>,
-    /// Client configs with and without certificate verification, built on first use.
     tls: [OnceCell<Arc<rustls::ClientConfig>>; 2],
-    /// The time of the last sweep. Idle ages are measured against it, so checking a
-    /// connection in reads no clock; an age is at most one sweep interval short.
     now: Cell<Instant>,
 }
 
 #[derive(Default)]
 struct Origins {
-    /// The epoch whose ids index `slots`: that of the first table to use the pools, then of
-    /// each table adopted.
     epoch: Option<Epoch>,
     slots: Vec<Slot>,
 }
 
-/// An idle connection, in the box it travels in.
 type Idle = Box<UpstreamConn>;
 
 #[derive(Default)]
@@ -65,7 +37,6 @@ struct Slot {
 }
 
 impl Slot {
-    /// Pops the newest idle connection that is still usable; closes the dead ones above it.
     fn newest(&mut self) -> Option<Idle> {
         while let Some(conn) = self.idle.pop() {
             if !conn.io.hung_up_or_readable() {
@@ -76,24 +47,16 @@ impl Slot {
     }
 }
 
-/// This core's state of one origin.
 #[derive(Debug, Default)]
 pub(crate) struct OriginLocal {
-    /// Checked-out connections of pool targets: requests in flight on this core.
     pub in_flight: Cell<u32>,
-    /// Consecutive failed attempts on this core (passive health).
     pub fails: Cell<u8>,
-    /// This core's connections to the origin, idle or not.
     open: Cell<u32>,
-    /// Until when a dial is not worth trying: the last one found no free local port.
     no_port_until: Cell<Option<Instant>>,
-    /// Requests waiting for a connection because there is no port for another.
     waiting: Cell<u32>,
-    /// Wakes one of them for each connection checked in.
     returned: Notify,
 }
 
-/// Held by a connection; counts it as open until it is closed.
 #[derive(Debug)]
 pub(crate) struct Open(Rc<OriginLocal>);
 
@@ -103,7 +66,6 @@ impl Drop for Open {
     }
 }
 
-/// Held by a request that waits for a connection.
 struct Waiting<'a>(&'a OriginLocal);
 
 impl<'a> Waiting<'a> {
@@ -119,8 +81,6 @@ impl Drop for Waiting<'_> {
     }
 }
 
-/// Held by a checked-out connection of a pool target; counts it in flight until it is checked
-/// in or dropped. `Target::Origin` connections carry none.
 #[derive(Debug)]
 pub(crate) struct Busy(Rc<OriginLocal>);
 
@@ -147,8 +107,6 @@ impl Default for Pools {
 }
 
 impl Pools {
-    /// The slot of `id`, an origin of the table with `epoch`. `None` when the pools are
-    /// indexed by another epoch.
     fn slot(&self, id: OriginId, epoch: Epoch) -> Option<RefMut<'_, Slot>> {
         let mut origins = self.origins.borrow_mut();
         if *origins.epoch.get_or_insert(epoch) != epoch {
@@ -161,9 +119,6 @@ impl Pools {
         Some(RefMut::map(origins, |o| &mut o.slots[index]))
     }
 
-    /// Pops the newest idle connection to `id` on which the origin neither closed nor sent
-    /// bytes meanwhile (read from the reactor's readiness, no syscall). Dead ones are closed
-    /// on the way.
     pub fn checkout(
         &self,
         origin: &Origin,
@@ -172,14 +127,12 @@ impl Pools {
     ) -> Option<Box<UpstreamConn>> {
         let _ = origin;
         let mut slot = self.slot(id, epoch)?;
-        // The idle connections are those a waiting request was woken for.
         if slot.local.waiting.get() > 0 {
             return None;
         }
         slot.newest()
     }
 
-    /// Counts a new connection to `id`. `None` for another epoch.
     pub fn open(&self, id: OriginId, epoch: Epoch) -> Option<Open> {
         let local = self.local(id, epoch)?;
         local.open.set(local.open.get() + 1);
@@ -199,14 +152,11 @@ impl Pools {
         true
     }
 
-    /// Whether the last dial to `id` found no local port, as far as this core knows.
     pub fn out_of_ports(&self, id: OriginId, epoch: Epoch) -> bool {
         self.local(id, epoch)
             .is_some_and(|local| local.no_port_until.get().is_some())
     }
 
-    /// While dials to `id` find no local port, waits for a connection to be checked in, the
-    /// longest-waiting request first. `None` once a dial is worth trying.
     pub async fn returned(&self, id: OriginId, epoch: Epoch) -> Option<Box<UpstreamConn>> {
         let local = &*self.local(id, epoch)?;
         let _waiting = Waiting::new(local);
@@ -224,9 +174,6 @@ impl Pools {
         None
     }
 
-    /// Keeps a connection whose last response was fully read and allowed reuse, unless it
-    /// was dialled under another epoch than the pools are indexed by. Drops the connection's
-    /// busy guard.
     pub fn checkin(&self, mut conn: Box<UpstreamConn>) {
         conn.busy = None;
         conn.reused = true;
@@ -240,15 +187,12 @@ impl Pools {
         }
     }
 
-    /// The guard a pool target's connection carries while checked out: counts one request in
-    /// flight to `id` until dropped. `None` for another epoch.
     pub fn busy(&self, id: OriginId, epoch: Epoch) -> Option<Busy> {
         let slot = self.slot(id, epoch)?;
         slot.local.in_flight.set(slot.local.in_flight.get() + 1);
         Some(Busy(slot.local.clone()))
     }
 
-    /// Requests in flight to `id` on this core: 0 for another epoch or an origin never used.
     #[inline]
     pub fn in_flight(&self, id: OriginId, epoch: Epoch) -> u32 {
         let origins = self.origins.borrow();
@@ -261,13 +205,10 @@ impl Pools {
             .map_or(0, |slot| slot.local.in_flight.get())
     }
 
-    /// This core's counters of `id`; `None` for another epoch.
     pub fn local(&self, id: OriginId, epoch: Epoch) -> Option<Rc<OriginLocal>> {
         Some(self.slot(id, epoch)?.local.clone())
     }
 
-    /// This core's state of a pool of the current plan. A new one starts at a cursor and a
-    /// random state that differ per core and per process.
     pub fn pool(&self, id: PoolId) -> RefMut<'_, PoolLocal> {
         let mut pools = self.pools.borrow_mut();
         let index = id.0 as usize;
@@ -282,7 +223,6 @@ impl Pools {
         RefMut::map(pools, |p| &mut p[index])
     }
 
-    /// Varies per process and over time; read only when pool state is created.
     fn seed(&self) -> u64 {
         let since = self.now.get().elapsed().as_nanos() as u64;
         let wall = std::time::SystemTime::now()
@@ -292,16 +232,10 @@ impl Pools {
         since ^ wall.rotate_left(17)
     }
 
-    /// A new plan: pool ids name other pools now, so their state starts over.
     pub fn reset_pools(&self) {
         self.pools.borrow_mut().clear();
     }
 
-    /// Takes out connections idle past their origin's limit, those the origin closed, and
-    /// every idle connection to an origin failing its probe (when it passes again, requests
-    /// start on fresh connections). Run by a core-local timer every few seconds, with the table
-    /// the core serves. Dropping a connection closes it; the ones a burst left age out
-    /// together, so the caller spreads the drops.
     #[must_use]
     pub fn sweep(&self, upstreams: &Upstreams, now: Instant) -> Vec<Idle> {
         self.now.set(now);
@@ -320,9 +254,6 @@ impl Pools {
         swept
     }
 
-    /// Closes every idle connection, for a process out of file descriptors: one that may be
-    /// used again is worth less than one a client or a request waits for. False when there was
-    /// none.
     pub fn shed(&self) -> bool {
         let mut shed = false;
         for slot in &mut self.origins.borrow_mut().slots {
@@ -332,10 +263,6 @@ impl Pools {
         shed
     }
 
-    /// On a new table: re-indexes by origin identity, keeping each staying origin's idle
-    /// connections and counters and closing connections to origins that left. Resolved names
-    /// are forgotten. Busy guards of an origin that left count down its dropped counters,
-    /// which nothing reads any more.
     pub fn adopt(&self, old: &Upstreams, new: &Upstreams) {
         let mut origins = self.origins.borrow_mut();
         let indexed_by_old = origins.epoch == Some(old.epoch);
@@ -367,15 +294,12 @@ impl Pools {
         }
     }
 
-    /// The addresses `id`'s name resolved to, while they are fresh.
     pub fn resolved(&self, id: OriginId, epoch: Epoch) -> Option<SmallVec<SocketAddr, 4>> {
         let slot = self.slot(id, epoch)?;
         let resolved = slot.resolved.as_ref()?;
         (resolved.at.elapsed() < NAME_TTL).then(|| resolved.addrs.clone())
     }
 
-    /// Remembers what `id`'s name resolved to (the address that took a connection first), or
-    /// forgets it with `None` after none did.
     pub fn remember(&self, id: OriginId, epoch: Epoch, addrs: Option<SmallVec<SocketAddr, 4>>) {
         if let Some(mut slot) = self.slot(id, epoch) {
             slot.resolved = addrs.map(|addrs| Resolved {
@@ -385,7 +309,6 @@ impl Pools {
         }
     }
 
-    /// This core's TLS client config. Sessions are cached in it, so a redial resumes.
     pub fn client_tls(&self, verify: bool) -> Arc<rustls::ClientConfig> {
         self.tls[usize::from(verify)]
             .get_or_init(|| {
@@ -409,7 +332,6 @@ mod tests {
     use bytes::BytesMut;
     use std::net::{TcpListener, TcpStream};
 
-    /// A plan that proxies `/0`, `/1`, ... to `origins`, in that order.
     fn plan(generation: u64, origins: &[SocketAddr]) -> Plan {
         let routes: Vec<_> = origins
             .iter()
@@ -431,7 +353,6 @@ mod tests {
         )
     }
 
-    /// The table of `origins`, as one registry builds them in turn.
     fn table(registry: &mut Registry, origins: &[SocketAddr]) -> Arc<Upstreams> {
         registry.build(&plan(1, origins))
     }
@@ -447,7 +368,6 @@ mod tests {
             let addr = listener.local_addr().unwrap();
             Peer { listener, addr }
         }
-        /// A connection to this peer as origin `index` of `table`, and the peer's end of it.
         async fn connect(&self, table: &Upstreams, index: u16) -> (Box<UpstreamConn>, TcpStream) {
             let sock = Socket::connect(self.addr).await.unwrap();
             let (remote, _) = self.listener.accept().unwrap();

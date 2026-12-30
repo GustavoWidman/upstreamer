@@ -1,18 +1,3 @@
-//! QUIC on a core: one UDP socket, one quinn-proto endpoint and one task that drives both, the
-//! [`Driver`], per listener.
-//!
-//! A core is one thread, so the driver and the tasks of the connections share plain `Rc` and
-//! `RefCell` state. A task works on its connection directly ([`conn`]); the driver reads the
-//! socket, keeps the timers and sends. It serves the connections that have something to send
-//! in turn, one send each, or [`SENDS_IN_A_ROW`] long ones. A send carries as many datagrams as
-//! segmentation offload takes, written straight into the one buffer it goes out from. The tasks
-//! that what the driver read has woken run before it sends, and all of the core's run after
-//! every [`TURN_LIMIT`] bytes.
-//!
-//! The kernel picks a core's socket by a datagram's addresses. A client that changes address
-//! may thus reach the socket of a core that does not have its connection. The connection IDs
-//! name the core that issued them, and a socket passes such a datagram on ([`steer`]).
-
 mod conn;
 mod steer;
 
@@ -43,62 +28,35 @@ use tokio::io::unix::{AsyncFd, AsyncFdReadyGuard};
 /// receive may read one datagram however much room it has.
 const SHORT_BATCH_EMPTIES_QUEUE: bool = cfg!(any(target_os = "linux", target_os = "epitaph"));
 
-/// How many datagrams, and receives, the driver goes on for before it turns to the connections,
-/// when there is no end of them.
 const READ_LIMIT: usize = 160;
 
-/// How many connections at least have their turn between two reads, when there is no end of
-/// datagrams. More would send for connections that the next read has something to add to, in
-/// more and smaller sends.
 const TURNS_PER_READ: usize = 2;
 
 /// The most bytes one send carries: what fits the payload of an IPv6 packet of the largest
 /// size, less the UDP header, so that IPv4 takes it as well.
 const MAX_SEND: usize = u16::MAX as usize - 40 - 8;
 
-/// How many bytes the driver sends, and takes from the inbox, before the core's other tasks run
-/// and the reactor looks for new events: what takes about as long as a few requests do.
 const TURN_LIMIT: usize = 16 * 1024;
 
-/// How many sends of at least [`TURN_LIMIT`] a connection makes in a row before the next has its
-/// turn. The core's tasks run after each, so the one that writes a long body has given the
-/// connection more by the second, which goes out while it is still in the CPU's cache. More in a
-/// row would keep the other connections waiting. After a shorter send there is rarely more, and
-/// to look for it at once costs small responses.
 const SENDS_IN_A_ROW: usize = 2;
 
-/// How many datagrams of up to `mtu` bytes go in one send, when the socket takes `offload`.
 fn send_datagrams(mtu: u16, offload: usize) -> usize {
     (MAX_SEND / usize::from(mtu)).clamp(1, offload)
 }
 
-/// The stream or its connection is over: the peer reset or stopped the stream, or the
-/// connection closed.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Gone;
 
-/// A core's UDP socket.
 pub(crate) struct Socket {
-    /// Registered with the reactor for reading alone. One that takes no more datagrams is
-    /// watched for room through a descriptor of its own ([`Blocked`]).
     fd: AsyncFd<UdpSocket>,
     udp: UdpSocketState,
-    /// After an isolated datagram, prepare fewer message headers for recvmmsg. Any larger
-    /// receive restores the full batch on the next call.
     isolated: Cell<bool>,
-    /// For a core that connection IDs can name.
     steer: Option<Steer>,
 }
 
-/// What one receive got.
 #[derive(Debug)]
 enum Received {
-    Batch {
-        /// How many buffers hold datagrams.
-        count: usize,
-        /// Whether the socket had no more.
-        last: bool,
-    },
+    Batch { count: usize, last: bool },
     Nothing,
 }
 
@@ -127,8 +85,6 @@ impl Socket {
         }
     }
 
-    /// Reads up to a batch of datagrams into `bufs`, which the kernel may have joined several
-    /// to a buffer.
     fn receive(
         &self,
         guard: &mut AsyncFdReadyGuard<'_, UdpSocket>,
@@ -163,14 +119,10 @@ impl Socket {
         Received::Batch { count, last }
     }
 
-    /// Sends `transmit`, whose datagrams are in `contents`. Returns whether the socket had
-    /// room. With any other failure the datagrams are lost, as on a lossy path.
     fn send(&self, transmit: &Transmit, contents: &[u8]) -> bool {
         self.send_on(self.fd.get_ref(), transmit, contents).is_ok()
     }
 
-    /// [`send`](Socket::send) through `fd`, a descriptor of this socket. The only error is
-    /// `WouldBlock`.
     fn send_on(&self, fd: &UdpSocket, transmit: &Transmit, contents: &[u8]) -> io::Result<()> {
         let transmit = quinn_udp::Transmit {
             destination: transmit.destination,
@@ -187,22 +139,18 @@ impl Socket {
         }
     }
 
-    /// A send that found the socket full, to be made once it has room. `None` when the process
-    /// has no descriptor left to watch the socket with: the datagrams are lost then.
     fn blocked(&self, transmit: Transmit) -> Option<Blocked> {
         let fd = self.fd.get_ref().try_clone().ok()?;
         let room = registered(fd, Interest::WRITABLE).ok()?;
         Some(Blocked { transmit, room })
     }
 
-    /// Whether other cores passed on datagrams.
     fn has_mail(&self) -> bool {
         self.steer
             .as_ref()
             .is_some_and(|steer| !steer.inbox.is_empty())
     }
 
-    /// Whether datagrams from other cores come before the socket's own.
     fn mail_first(&self) -> bool {
         self.has_mail()
             && self
@@ -212,22 +160,18 @@ impl Socket {
     }
 }
 
-/// `socket`, registered with the reactor for `interest` alone.
 fn registered(socket: UdpSocket, interest: Interest) -> io::Result<AsyncFd<UdpSocket>> {
     // SAFETY: the `AsyncFd` owns `socket`, whose descriptor stays open and the same until
     // the `AsyncFd` is dropped.
     Ok(unsafe { AsyncFd::register_with_interest(socket, interest) }?)
 }
 
-/// A send that found the socket full. Its datagrams stay in the driver's buffer.
 struct Blocked {
     transmit: Transmit,
-    /// A descriptor of the same socket, watched for room.
     room: AsyncFd<UdpSocket>,
 }
 
 impl Blocked {
-    /// Sends once the socket has room.
     async fn send(&self, socket: &Socket, contents: &[u8]) {
         while let Ok(mut guard) = self.room.writable().await {
             let sent = guard.try_io(|fd| socket.send_on(fd.get_ref(), &self.transmit, contents));
@@ -238,61 +182,42 @@ impl Blocked {
     }
 }
 
-/// What the driver shares with the endpoint's handles and its connections.
 struct Shared {
     socket: Rc<Socket>,
     state: RefCell<EndpointState>,
     calls: Rc<Calls>,
-    /// How many [`Endpoint`]s there are.
     holders: Cell<usize>,
 }
 
-/// What calls the driver. A connection holds this alone of its endpoint, so that the socket
-/// does not stay for a task that has yet to find its connection over.
 #[derive(Default)]
 struct Calls {
-    /// The connections that asked for the driver, each once, in the order they did.
     queue: RefCell<VecDeque<Turn>>,
-    /// The driver's task, from its first run on.
     driver: RefCell<Option<Waker>>,
-    /// Whether the driver sleeps until it is woken.
     asleep: Cell<bool>,
 }
 
-/// What the driver's queue holds.
 enum Turn {
-    /// A connection that has something to send, or was sent something.
     Connection(ConnectionHandle),
-    /// The next connection attempt may be accepted.
     Accept,
 }
 
-/// Where the oldest connection attempt stands.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Line {
-    /// There is none.
     Empty,
-    /// It has a place in the driver's queue.
     Queued,
-    /// Its turn came.
     Open,
 }
 
 struct EndpointState {
     proto: quinn_proto::Endpoint,
     conns: Conns,
-    /// Connection attempts no one has accepted. The oldest one waits in the driver's queue, so
-    /// that every connection that was there before it has its turn first: the more a core has to
-    /// do for the connections it took, the fewer it takes a second.
     incoming: VecDeque<quinn_proto::Incoming>,
     line: Line,
     closed: bool,
-    // One task at a time waits for each of these.
     accept: Option<Waker>,
     idle: Option<Waker>,
 }
 
-/// The endpoint's connections, by the handles quinn-proto gives them.
 #[derive(Default)]
 struct Conns {
     by_handle: Vec<Option<Rc<Conn>>>,
@@ -325,7 +250,6 @@ impl Conns {
 }
 
 impl Calls {
-    /// Has the driver look at what changed.
     fn wake(&self) {
         if self.asleep.replace(false)
             && let Some(driver) = &*self.driver.borrow()
@@ -336,13 +260,10 @@ impl Calls {
 }
 
 impl Shared {
-    /// Whether the driver has nothing left to run for.
     fn is_done(&self) -> bool {
         self.holders.get() == 0 && self.state.borrow().conns.open == 0
     }
 
-    /// Sleeps until the queue or the inbox has something for the driver, or the driver is
-    /// done.
     async fn called(&self) {
         poll_fn(|_| {
             let queued = !self.calls.queue.borrow().is_empty();
@@ -358,8 +279,6 @@ impl Shared {
     }
 }
 
-/// A handle on a listener's endpoint on one core. The driver runs until the last one is
-/// dropped and every connection has ended.
 pub(crate) struct Endpoint(Rc<Shared>);
 
 impl Clone for Endpoint {
@@ -377,12 +296,6 @@ impl Drop for Endpoint {
 }
 
 impl Endpoint {
-    /// The endpoint of a core over its UDP socket `fd`, from a task of the core's `LocalSet`,
-    /// where its driver runs.
-    ///
-    /// A connection ID has one byte for the core. An endpoint without a `core` issues IDs that
-    /// name none, and a connection of it whose client changes address is lost unless its
-    /// datagrams still reach the socket.
     pub(crate) fn new(fd: OwnedFd, config: ServerConfig, core: Option<u8>) -> io::Result<Self> {
         let (endpoint, driver) = Endpoint::with_driver(fd, config, core)?;
         tokio::task::spawn_local(driver.run());
@@ -438,18 +351,15 @@ impl Endpoint {
         Ok((Endpoint(shared), driver))
     }
 
-    /// The endpoint's socket, which is gone once nothing in this process reads it.
     pub(crate) fn socket(&self) -> rc::Weak<Socket> {
         Rc::downgrade(&self.0.socket)
     }
 
-    /// Accepts connections under `config` from here on, or refuses them.
     pub(crate) fn set_server_config(&self, config: Option<ServerConfig>) {
         let mut state = self.0.state.borrow_mut();
         state.proto.set_server_config(config.map(Arc::new));
     }
 
-    /// Closes every connection and accepts no other.
     pub(crate) fn close(&self, code: VarInt, reason: &[u8]) {
         let reason = Bytes::copy_from_slice(reason);
         let conns: Vec<_> = {
@@ -462,7 +372,6 @@ impl Endpoint {
         }
     }
 
-    /// Waits until no connection is left, with the last packets of each sent.
     pub(crate) async fn wait_idle(&self) {
         poll_fn(|cx| {
             let mut state = self.0.state.borrow_mut();
@@ -475,7 +384,6 @@ impl Endpoint {
         .await;
     }
 
-    /// The next connection attempt, or `None` once the endpoint is closed.
     pub(crate) async fn accept(&self) -> Option<Incoming> {
         poll_fn(|cx| {
             let mut state = self.0.state.borrow_mut();
@@ -505,8 +413,6 @@ impl Endpoint {
 }
 
 impl EndpointState {
-    /// Puts the oldest connection attempt in the driver's queue, unless it has a place there or
-    /// had its turn.
     fn queue_attempt(&mut self, calls: &Calls) {
         if self.line == Line::Empty {
             self.line = Line::Queued;
@@ -514,7 +420,6 @@ impl EndpointState {
         }
     }
 
-    /// Takes no connection from here on.
     fn close(&mut self) {
         self.closed = true;
         self.line = Line::Empty;
@@ -526,7 +431,6 @@ impl EndpointState {
     }
 }
 
-/// A connection attempt. Dropping it refuses the connection.
 pub(crate) struct Incoming {
     proto: Option<quinn_proto::Incoming>,
     endpoint: Endpoint,
@@ -540,8 +444,6 @@ impl Incoming {
             .remote_address()
     }
 
-    /// Accepts the connection, unless the endpoint is closed, and waits for its handshake.
-    /// Dropping the future closes the connection.
     pub(crate) async fn accept(mut self) -> Result<Connection, ConnectionError> {
         let shared = self.endpoint.0.clone();
         if shared.state.borrow().closed {
@@ -581,30 +483,18 @@ impl Drop for Incoming {
     }
 }
 
-/// The task that reads an endpoint's socket, keeps its connections' timers and sends what they
-/// have to.
 struct Driver {
     shared: Rc<Shared>,
-    /// The timeout of every connection that has one, the earliest first.
     timers: BTreeSet<(Instant, ConnectionHandle)>,
-    /// What the socket is read into, a [`BATCH_SIZE`]th per message.
     received: Box<[u8]>,
-    /// The datagrams of the send that is made, or that is blocked.
     sending: Vec<u8>,
-    /// A datagram the endpoint answers with by itself.
     answer: Vec<u8>,
-    /// Datagrams taken from the inbox.
     mail: Vec<Datagram>,
-    /// The connections that got a datagram or a timeout since the last [`Driver::dispatch`].
     reached: Vec<ConnectionHandle>,
     blocked: Option<Blocked>,
-    /// How many queued connections have a turn before the socket is read again.
     turns: usize,
-    /// Bytes sent, and taken from the inbox, since the reactor last turned.
     turn: usize,
-    /// Whether tasks were woken that may have something to send along with what is ready.
     tasks_first: bool,
-    /// How many long sends the connection at the head of the queue has made in a row.
     row: usize,
 }
 
@@ -640,7 +530,6 @@ impl Driver {
                 let blocked = self.blocked.as_ref();
                 tokio::select! {
                     biased;
-                    // Ahead of the reads, of which there may be no end.
                     () = async {
                         match blocked {
                             Some(blocked) => blocked.send(socket, &self.sending).await,
@@ -649,7 +538,6 @@ impl Driver {
                     } => self.blocked = None,
                     readable = socket.fd.readable() => match readable {
                         Ok(mut guard) => self.read(&mut guard),
-                        // The runtime is shutting down.
                         Err(_) => break,
                     },
                     () = &mut timer, if due.is_some() => {
@@ -670,11 +558,6 @@ impl Driver {
         }
     }
 
-    /// Reads the socket and hands each datagram to the connection it is for. A core that gets
-    /// them as fast as it reads them goes on after [`READ_LIMIT`], and then every connection
-    /// with something to send gets a turn. The next read may be ready at once after a shorter
-    /// one as well, so [`TURNS_PER_READ`] connections come before it, and the timeouts that are
-    /// due run.
     fn read(&mut self, guard: &mut AsyncFdReadyGuard<'_, UdpSocket>) {
         let shared = self.shared.clone();
         let steer = shared.socket.steer.as_ref();
@@ -720,9 +603,6 @@ impl Driver {
         };
     }
 
-    /// Tells the tasks of the connections it reached what has come for them. They run before the
-    /// driver sends, so that an answer goes out with the acknowledgement of its request and a
-    /// body's next piece fills the send its acknowledgements made room for.
     fn dispatch(&mut self) {
         let state = self.shared.state.borrow();
         for handle in self.reached.drain(..) {
@@ -732,7 +612,6 @@ impl Driver {
         }
     }
 
-    /// Handles up to a batch of the datagrams other cores read for this one.
     fn read_mail(&mut self) {
         let shared = self.shared.clone();
         let Some(steer) = &shared.socket.steer else {
@@ -777,7 +656,6 @@ impl Driver {
                 if let Some(conn) = state.conns.get(handle) {
                     conn.state.borrow_mut().proto.handle_event(event);
                     conn.queue();
-                    // Datagrams of one connection often come in a row.
                     if self.reached.last() != Some(&handle) {
                         self.reached.push(handle);
                     }
@@ -798,7 +676,6 @@ impl Driver {
         }
     }
 
-    /// Runs the timeouts that are due by `now`.
     fn expire(&mut self, now: Instant) {
         while let Some(&(at, handle)) = self.timers.first()
             && at <= now
@@ -815,7 +692,6 @@ impl Driver {
         }
     }
 
-    /// Gives the head of the queue its turn. With nothing there, the inbox has its own.
     fn serve_next(&mut self) {
         let next = self.shared.calls.queue.borrow_mut().pop_front();
         let handle = match next {
@@ -832,7 +708,6 @@ impl Driver {
         }
     }
 
-    /// Lets the oldest connection attempt be accepted.
     fn admit(&self) {
         let mut state = self.shared.state.borrow_mut();
         if state.line == Line::Queued {
@@ -841,8 +716,6 @@ impl Driver {
         }
     }
 
-    /// Makes one send of the connection's, then passes on what happened on it: to the endpoint,
-    /// to its tasks and to the timers.
     fn serve(&mut self, conn: &Conn) {
         let sent = self.send(conn);
         if sent >= TURN_LIMIT && self.row + 1 < SENDS_IN_A_ROW {
@@ -885,8 +758,6 @@ impl Driver {
         }
     }
 
-    /// Sends the next datagrams the connection has ready, as many as go in one send. Returns how
-    /// many bytes they are. After any at all there may be more.
     fn send(&mut self, conn: &Conn) -> usize {
         let socket = &self.shared.socket;
         self.sending.clear();
@@ -920,7 +791,6 @@ impl Driver {
     }
 }
 
-/// Lets the tasks that are ready run before the calling one goes on.
 async fn ready_tasks() {
     let mut waited = false;
     poll_fn(|cx| {
@@ -934,7 +804,6 @@ async fn ready_tasks() {
 }
 
 impl Drop for Driver {
-    /// Nothing happens on a connection without its driver, so its tasks are told it is over.
     fn drop(&mut self) {
         if let Some(steer) = &self.shared.socket.steer {
             steer.inbox.set_reader(None);

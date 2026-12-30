@@ -1,5 +1,3 @@
-//! The files of a store on disk: one for each segment, written once and never used again.
-//!
 //! A segment that goes is unlinked, and whoever still reads it does so through the descriptor its
 //! [`SegmentFile`] owns. So no reader ever finds other bytes where an object was, in this process
 //! or in the next. The descriptor is closed by the store's disk thread, as closing a large file
@@ -16,47 +14,32 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::Thread;
 
-/// What the segments of a store have in common.
 pub(super) struct Files {
     pub dir: PathBuf,
-    /// The most that the files may take.
     size: AtomicUsize,
-    /// The most files that may be open. Beside the index, each segment's is.
     pub most: usize,
-    /// The least length of a segment.
     least: usize,
-    /// Bytes of the files that are open, unlinked or not.
     held: AtomicUsize,
-    /// How many those are.
     open: AtomicUsize,
-    /// Bytes and number of those that are not in the directory any more.
     gone: (AtomicUsize, AtomicUsize),
     errors: AtomicU64,
-    /// The last error that has not been logged.
     trouble: Mutex<Option<String>>,
-    /// Some segment failed since the disk thread last looked.
     failed: AtomicBool,
-    /// The files stay in the directory when they are closed, for the next store.
     pub kept: AtomicBool,
     closing: Sender<Closing>,
-    /// The disk thread, once it runs.
     pub thread: OnceLock<Thread>,
-    /// What the system reports the next time that something is to be written out.
     #[cfg(test)]
     pub breaks: Mutex<Option<io::Error>>,
 }
 
-/// A file that nobody reads any more.
 pub(super) struct Closing {
     pub id: u64,
     pub file: File,
     pub len: usize,
-    /// It is still in the directory.
     pub linked: bool,
 }
 
 impl Files {
-    /// Those of the store that is asked for with `at`.
     pub fn new(at: super::OnDisk, least: usize, closing: Sender<Closing>) -> Files {
         Files {
             dir: at.dir,
@@ -85,7 +68,6 @@ impl Files {
         self.size.store(size, Relaxed);
     }
 
-    /// The length of an ordinary segment.
     pub fn segment(&self) -> usize {
         super::segment_of(self.size(), self.least)
     }
@@ -94,12 +76,10 @@ impl Files {
         self.held.load(Relaxed)
     }
 
-    /// How many files are open, unlinked or not.
     pub fn open(&self) -> usize {
         self.open.load(Relaxed)
     }
 
-    /// Bytes and number of the files that are evicted and still open.
     pub fn gone(&self) -> (usize, usize) {
         (self.gone.0.load(Relaxed), self.gone.1.load(Relaxed))
     }
@@ -108,7 +88,6 @@ impl Files {
         self.errors.load(Relaxed)
     }
 
-    /// Waits until the disk has what was written to `file`.
     pub fn sync(&self, file: &File) -> io::Result<()> {
         #[cfg(test)]
         if let Some(error) = self.breaks.lock().unwrap().take() {
@@ -117,7 +96,6 @@ impl Files {
         file.sync_data()
     }
 
-    /// Counts an error of the disk, and keeps it for the log.
     pub fn report(&self, what: &str, error: &io::Error) {
         self.errors.fetch_add(1, Relaxed);
         *self.trouble() = Some(format!("{what}: {error}"));
@@ -127,12 +105,10 @@ impl Files {
         self.trouble.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether a segment has failed since the last call.
     pub fn some_failed(&self) -> bool {
         self.failed.load(Relaxed) && self.failed.swap(false, Relaxed)
     }
 
-    /// Has the disk thread look at what there is to do.
     pub fn wake(&self) {
         if let Some(thread) = self.thread.get() {
             thread.unpark();
@@ -143,7 +119,6 @@ impl Files {
         self.dir.join(name_of(id))
     }
 
-    /// Closes a file that nobody reads any more. Only the disk thread calls it.
     pub fn close(&self, closing: Closing) {
         if closing.linked && !self.kept.load(Relaxed) {
             let _ = std::fs::remove_file(self.path_of(closing.id));
@@ -162,16 +137,12 @@ pub(super) fn name_of(id: u64) -> String {
     format!("{id:016x}.seg")
 }
 
-/// The number in the name of a segment's file. None for any other file.
 pub(super) fn id_of(name: &Path) -> Option<u64> {
     let digits = name.to_str()?.strip_suffix(".seg")?;
     let id = u64::from_str_radix(digits, 16).ok()?;
     (name == Path::new(&name_of(id))).then_some(id)
 }
 
-/// Opens a file that a store before this one left. An error of the kind `PermissionDenied` unless
-/// it is this user's and nobody else can write to it: where others can write to the directory,
-/// someone else may have put it there.
 pub(super) fn open_own(path: &Path) -> io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     // A pipe would have this wait for someone who writes to it.
@@ -198,16 +169,13 @@ fn foreign() -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, why)
 }
 
-/// Whether a file of `uid` with `mode` can only have been written by this user.
 fn is_own(uid: u32, mode: u32) -> bool {
     // SAFETY: a system call that takes nothing and cannot fail.
     uid == unsafe { libc::geteuid() } && mode & 0o022 == 0
 }
 
-/// The file of one segment.
 pub(super) struct SegmentFile {
     pub id: u64,
-    /// Taken by the drop alone.
     file: ManuallyDrop<File>,
     len: usize,
     linked: AtomicBool,
@@ -215,7 +183,6 @@ pub(super) struct SegmentFile {
 }
 
 impl SegmentFile {
-    /// A new file with room for `len` bytes, where the file system can reserve it.
     pub fn create(files: &Arc<Files>, len: usize) -> io::Result<SegmentFile> {
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create_new(true).mode(0o600);
@@ -226,7 +193,6 @@ impl SegmentFile {
         Ok(file)
     }
 
-    /// The file `id` that a store before this one wrote. An error unless it is `len` bytes long.
     pub fn open(files: &Arc<Files>, id: u64, len: usize) -> io::Result<SegmentFile> {
         let file = open_own(&files.path_of(id))?;
         if file.metadata()?.len() != len as u64 {
@@ -267,10 +233,6 @@ impl SegmentFile {
         self.files.sync(&self.file)
     }
 
-    /// Starts writing `start..start + len` out, after waiting for the `len` bytes before it, so
-    /// that a writer that is faster than the disk is slowed here, where it holds no lock of the
-    /// file that a reader needs, and little is left to write when the file is synced. Does nothing
-    /// where the system cannot.
     pub fn write_back(&self, start: usize, len: usize) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         {
@@ -304,7 +266,6 @@ impl SegmentFile {
         Ok(())
     }
 
-    /// Takes the file out of the directory. Those that read it go on.
     pub fn unlink(&self) {
         if self.linked.swap(false, Relaxed) {
             self.files.gone.0.fetch_add(self.len, Relaxed);
@@ -330,13 +291,11 @@ impl Drop for SegmentFile {
             len: self.len,
             linked: *self.linked.get_mut(),
         };
-        // Without the thread, the process is about to end.
         let _ = self.files.closing.send(closing);
         self.files.wake();
     }
 }
 
-/// Gives `file` its length, with room for all of it where the file system can.
 fn reserve(file: &File, len: usize) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -356,7 +315,6 @@ fn reserve(file: &File, len: usize) -> io::Result<()> {
     file.set_len(len as u64)
 }
 
-/// Whether the error is that the file system, or this user's part of it, is full.
 pub(super) fn is_full(error: &io::Error) -> bool {
     matches!(
         error.kind(),

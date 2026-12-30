@@ -1,16 +1,8 @@
-//! Eviction from memory: the store's own thread, which keeps memory ready ahead of need.
-//!
-//! Segments go in the order they were filled. What was looked up since it was stored moves to
-//! the youngest segment and the rest goes, so an object that is used stays and one that is not
-//! lasts one round. The thread takes one shard's lock at a time and copies with none held.
-
 use super::segment::{Chore, Extent, Pool, Segment};
 use super::{Meta, Store};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Weak};
 
-/// The store's thread. It ends with the store: a stop comes from [`Store::shutdown`] or from
-/// the drop of the last reference.
 pub(super) fn run<M: Meta>(store: Weak<Store<M>>, pool: Arc<Pool>) {
     loop {
         match pool.chore() {
@@ -27,14 +19,10 @@ pub(super) fn run<M: Meta>(store: Weak<Store<M>>, pool: Arc<Pool>) {
 }
 
 impl<M: Meta> Store<M> {
-    /// Frees the segments with nothing in them, or else the oldest that can go. False when no
-    /// memory has come free: every segment is being read from, or this one is still held
-    /// somewhere.
     pub(super) fn evict(&self) -> bool {
         if self.segments.reap() {
             return true;
         }
-        // Every segment may be spared once.
         for _ in 0..=self.segments.count() {
             let Some(segment) = self.segments.oldest() else {
                 return false;
@@ -44,15 +32,12 @@ impl<M: Meta> Store<M> {
                 continue;
             }
             self.retire(&segment);
-            // The cores look at their pages, which hold it too.
             self.evicted.send_modify(|_| {});
             return Arc::into_inner(segment).is_some();
         }
         false
     }
 
-    /// Whether a segment made for one object stays for another round, because the object was
-    /// used. Moving it would take as much memory again.
     pub(super) fn spare(&self, segment: &Arc<Segment>) -> bool {
         let Some(&uri) = segment.sole.get() else {
             return false;
@@ -69,7 +54,6 @@ impl<M: Meta> Store<M> {
         false
     }
 
-    /// Takes every slot out of `segment`.
     fn retire(&self, segment: &Arc<Segment>) {
         self.segments.retire(segment);
         for (uri, record, body) in self.strip(segment) {
@@ -77,9 +61,6 @@ impl<M: Meta> Store<M> {
         }
     }
 
-    /// Takes the slots out of `segment`, which is retired: no slot is added to it any more, so one
-    /// pass over the shards finds all. Returns the used ones, up to half a segment of them, which
-    /// are left to be moved.
     pub(super) fn strip(&self, segment: &Arc<Segment>) -> Vec<(u64, Extent, Extent)> {
         let mut room = segment.len() / 2;
         let mut moving = Vec::new();
@@ -114,8 +95,6 @@ impl<M: Meta> Store<M> {
         moving
     }
 
-    /// Copies what `segment`, one in memory, has of an object, and points the object's slot at
-    /// the copy.
     pub(super) fn relocate(&self, segment: &Arc<Segment>, uri: u64, record: Extent, body: Extent) {
         let inside = |part: &Extent| if part.is_in(segment) { part.len() } else { 0 };
         let (first, second) = (inside(&record), inside(&body));
@@ -125,10 +104,6 @@ impl<M: Meta> Store<M> {
         self.repoint(segment, uri, (&record, &body), copy);
     }
 
-    /// Points the slot of an object that was moved out of `segment` at the copy, or removes it
-    /// if there is none. The slot may have changed since the record and the body in `old` were
-    /// read from it: a part of it that is another one by now stays as it is, and a slot that is
-    /// gone stays gone.
     pub(super) fn repoint(
         &self,
         segment: &Arc<Segment>,
@@ -143,7 +118,6 @@ impl<M: Meta> Store<M> {
         let mut index = shard.lock();
         if let Some(slots) = index.slots.get_mut(&uri) {
             slots.retain_mut(|slot| {
-                // A slot has the record or the body it had: a new object has both new.
                 let same = slot.record == *record || slot.body == *body;
                 if !same || !slot.touches(segment) {
                     return true;

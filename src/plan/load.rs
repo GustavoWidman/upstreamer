@@ -1,6 +1,3 @@
-//! Reading a config into a plan, for `run` and for `check`: the format dispatch, the version
-//! check, locating diagnostics in the document they point into, and what `check` reports.
-
 use super::{Action, Block, Diagnostic, ListenerKind, Plan, compile};
 use crate::config::{self, Document, Format, Parsed};
 use std::path::{Path, PathBuf};
@@ -30,7 +27,6 @@ pub struct Costs {
     pub sources: usize,
 }
 
-/// Reads, parses and compiles a config file: what `run` does at startup and reload.
 pub(crate) fn load(
     path: &Path,
     generation: u64,
@@ -38,9 +34,6 @@ pub(crate) fn load(
     load_from(path, &compile::FileSystem, generation)
 }
 
-/// [`load`], with the other files that the config names from `sources`. JSON or TOML by the
-/// file's extension. Every diagnostic names its file and is located (site and step); for TOML it
-/// ends with the value's `(line L, column C)`, the suffix JSON syntax errors already carry.
 fn load_from(
     path: &Path,
     sources: &dyn compile::Sources,
@@ -93,7 +86,6 @@ fn load_from(
     }
 }
 
-/// A document that does not fit the schema, as a diagnostic of `file`.
 pub(crate) fn schema_diagnostic(file: &Path, e: config::SchemaError) -> Diagnostic {
     let mut message = e.message;
     if e.line > 0 {
@@ -102,12 +94,6 @@ pub(crate) fn schema_diagnostic(file: &Path, e: config::SchemaError) -> Diagnost
     Diagnostic::error(Some(file), e.pointer, message)
 }
 
-/// `upstreamer check`: parse + compile, never touching certificates, roots or sockets.
-///
-/// A config is compiled exactly as `run` compiles it (includes read and validated), but for a
-/// file with secrets that cannot be read here, which is a warning. And the
-/// ports its listeners need are compared with the ports the NixOS module opens. A fragment is
-/// compiled as if one site included it.
 pub(crate) fn check(input: crate::CheckInput) -> Result<crate::CheckReport, Vec<Diagnostic>> {
     let (path, expect, fragment) = match input {
         crate::CheckInput::Config { path, expect } => (path, expect, false),
@@ -175,7 +161,6 @@ pub(crate) fn check(input: crate::CheckInput) -> Result<crate::CheckReport, Vec<
     })
 }
 
-/// The files `check` reads: a fragment that was read already, and the file system.
 struct Checked {
     fragment: Option<(PathBuf, Vec<u8>)>,
 }
@@ -193,7 +178,6 @@ impl compile::Sources for Checked {
     }
 }
 
-/// The firewall the NixOS module derived must open exactly the ports the listeners use.
 fn ports_match(plan: &Plan, expect: &crate::ExpectedPorts) -> Result<(), String> {
     let set = |ports: &mut dyn Iterator<Item = u16>| -> Vec<u16> {
         let mut v: Vec<u16> = ports.collect();
@@ -229,7 +213,6 @@ fn ports_match(plan: &Plan, expect: &crate::ExpectedPorts) -> Result<(), String>
     ))
 }
 
-/// How many steps of `block`, and of the blocks in it, have an action that `counts`.
 fn count_steps(block: &Block, counts: fn(&Action) -> bool) -> usize {
     block
         .steps
@@ -245,9 +228,6 @@ fn count_steps(block: &Block, counts: fn(&Action) -> bool) -> usize {
 }
 
 impl Diagnostic {
-    /// Fills `site` and `step` from the document the pointer points into, so a message about
-    /// `/sites/3/routes/1/when` names the site and step a person wrote. For a TOML document,
-    /// appends the line and column of the value the pointer names.
     pub(crate) fn locate(mut self, doc: &Document) -> Diagnostic {
         let (site, step) = locate(&doc.value, &self.pointer);
         self.site = site.or(self.site);
@@ -354,8 +334,6 @@ mod tests {
         assert!(errors[0].contains("(line 2, column"), "{errors:?}");
     }
 
-    /// The fixtures name an include by a store path that only exists on the machine that built
-    /// them; the copy kept in `tests/fixtures/site` stands in for it.
     fn with_local_includes(text: &str) -> String {
         let marker = "-example-site-fragments";
         let Some(start) = text.find("/nix/store/") else {
@@ -420,8 +398,6 @@ mod tests {
         assert!(seen >= 7, "the examples directory has {seen} TOML files");
     }
 
-    /// The field names serde lists for an unknown key at each table of the schema, plus the
-    /// action keys and the enum spellings.
     fn schema_keys() -> Vec<String> {
         let site =
             |extra: &str| format!(r#"{{"version":1,"sites":[{{"name":"a","hosts":[]{extra}}}]}}"#);

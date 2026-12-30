@@ -1,14 +1,3 @@
-//! The record layer of an established TLS connection, in the caller's buffers.
-//!
-//! rustls runs the handshake. `dangerous_into_kernel_connection` then hands over the traffic keys
-//! and sequence numbers, the same hand-over kernel TLS uses, and records are sealed and opened in
-//! place with ring, whose AES-GCM uses VAES and VPCLMULQDQ on 256-bit registers where the CPU
-//! has them (aws-lc, under rustls, has a wide AES-GCM only for AVX-512). rustls copies every record into a `Vec` of its own on both paths; this
-//! layer allocates nothing per record, and a write gathers any number of slices into full-size
-//! records. Nothing of rustls outlives the handshake: a TLS 1.3 connection holds its two traffic
-//! secrets and derives the keys of a key update itself ([`super::schedule`]), in both
-//! directions, so everything a connection is made of is plain data.
-//!
 //! Record formats: RFC 8446 5.2 (TLS 1.3), RFC 5288 (TLS 1.2 AES-GCM), RFC 7905 (TLS 1.2
 //! ChaCha20-Poly1305).
 
@@ -43,15 +32,12 @@ const CLOSE_NOTIFY: u8 = 0;
 const USER_CANCELED: u8 = 90;
 const WARNING: u8 = 1;
 const FATAL: u8 = 2;
-/// Records in a row that carry no data (empty records, key updates, ignorable alerts) before
-/// the peer counts as misbehaving, as rustls counts them during its own record processing.
 const MAX_QUIET_RECORDS: u8 = 32;
 const LEGACY_VERSION: [u8; 2] = [3, 3];
 /// A sequence number no connection reaches. A session is not continued from a higher one: the
 /// counters must never wrap (RFC 8446 5.3).
 const MAX_SEQ: u64 = 1 << 62;
 
-/// The length of the record at the front of `buf`, once all of it has arrived.
 pub(crate) fn record_len(buf: &[u8]) -> Result<Option<usize>, Error> {
     let Some(header) = buf.get(..HEADER) else {
         return Ok(None);
@@ -63,31 +49,23 @@ pub(crate) fn record_len(buf: &[u8]) -> Result<Option<usize>, Error> {
     Ok((buf.len() >= len).then_some(len))
 }
 
-/// How records of the negotiated version and cipher are laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Framing {
-    /// Outer type application_data; the real type is the last non-zero plaintext byte; the
-    /// header is the additional data.
     Tls13,
-    /// An 8-byte explicit nonce after the header; additional data is seq, type, version, length.
     Tls12Gcm,
-    /// No explicit nonce; additional data as for GCM.
     Tls12ChaCha,
 }
 
 impl Framing {
-    /// Bytes one record adds to its plaintext.
     fn overhead(self) -> usize {
         self.prefix() + self.suffix()
     }
-    /// Bytes before the plaintext: the header, and TLS 1.2 GCM's explicit nonce.
     fn prefix(self) -> usize {
         match self {
             Framing::Tls12Gcm => HEADER + 8,
             Framing::Tls13 | Framing::Tls12ChaCha => HEADER,
         }
     }
-    /// Bytes after the plaintext: TLS 1.3's content type, and the tag.
     fn suffix(self) -> usize {
         match self {
             Framing::Tls13 => 1 + TAG,
@@ -96,7 +74,6 @@ impl Framing {
     }
 }
 
-/// The AEAD of a cipher suite.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cipher {
     Aes128Gcm,
@@ -114,7 +91,6 @@ impl Cipher {
     }
 }
 
-/// How `suite` frames its records, its AEAD, and the hash of its key schedule.
 fn layout(suite: SupportedCipherSuite) -> Result<(Framing, Cipher, Hash), Error> {
     use Cipher::{Aes128Gcm, Aes256Gcm, ChaCha20Poly1305};
     use CipherSuite as S;
@@ -140,7 +116,6 @@ fn layout(suite: SupportedCipherSuite) -> Result<(Framing, Cipher, Hash), Error>
     })
 }
 
-/// Records one key of `suite` may protect: its confidentiality limit.
 fn seal_limit(suite: SupportedCipherSuite) -> u64 {
     match suite {
         SupportedCipherSuite::Tls13(suite) => suite.common.confidentiality_limit,
@@ -148,8 +123,6 @@ fn seal_limit(suite: SupportedCipherSuite) -> u64 {
     }
 }
 
-/// One direction's AEAD key, IV and record sequence number, as they are made. A session keeps
-/// the key in its [`Expanded`] block and the rest as a [`Counter`].
 struct Keys {
     aead: LessSafeKey,
     iv: [u8; NONCE_LEN],
@@ -166,7 +139,6 @@ impl Keys {
         })
     }
 
-    /// The keys rustls extracted for one direction.
     fn extracted(
         cipher: Cipher,
         (seq, secrets): &(u64, ConnectionTrafficSecrets),
@@ -175,7 +147,6 @@ impl Keys {
         Keys::new(cipher, key, iv, *seq)
     }
 
-    /// The TLS 1.2 keys of `material`: the key, then the IV.
     fn kept(cipher: Cipher, material: &Material, seq: u64) -> Result<Keys, Error> {
         let material = material.as_bytes();
         let key_len = cipher.algorithm().key_len();
@@ -186,7 +157,6 @@ impl Keys {
         Keys::new(cipher, key, iv, seq)
     }
 
-    /// The TLS 1.3 keys `secret` gives (RFC 8446 7.3), before their first record.
     fn derived(cipher: Cipher, hash: Hash, secret: &Secret) -> Result<Keys, Error> {
         let mut key = [0u8; 32];
         let key = &mut key[..cipher.algorithm().key_len()];
@@ -196,7 +166,6 @@ impl Keys {
         keys
     }
 
-    /// The key, and the IV and sequence number a session counts with.
     fn split(self) -> (LessSafeKey, Counter) {
         let counter = Counter {
             iv: self.iv,
@@ -211,7 +180,6 @@ impl Keys {
     }
 }
 
-/// One direction's IV and the sequence number of its next record.
 struct Counter {
     iv: [u8; NONCE_LEN],
     seq: u64,
@@ -233,10 +201,6 @@ fn nonce(iv: [u8; NONCE_LEN], seq: u64) -> [u8; NONCE_LEN] {
     nonce
 }
 
-/// Both directions' expanded AEAD keys, about 1 KiB, in a heap block of their own: a session
-/// with nothing in flight gives the block up ([`Session::rest`]) and keeps only what the keys
-/// are made from.
-///
 /// ring's keys have no `Drop`, so nothing would clear their bytes. The block holds them as
 /// `MaybeUninit`, initialised from [`Expanded::new`] to the drop, and the drop overwrites every
 /// byte of it with zeroes ([`wipe`]) before the block goes back to the core's free list or the
@@ -249,18 +213,13 @@ struct Pair {
     open: LessSafeKey,
 }
 
-// Ending a key's life by overwriting its bytes, without running a drop, skips no clean-up.
 const _: () = assert!(!std::mem::needs_drop::<LessSafeKey>());
-// `wipe` writes a `Pair` and a key as whole words.
 const _: () = assert!(
     align_of::<LessSafeKey>() >= 8
         && size_of::<LessSafeKey>().is_multiple_of(8)
         && size_of::<Pair>().is_multiple_of(8)
 );
 
-/// Overwrites every byte of `slot` with zeroes, padding included, as volatile writes of whole
-/// words (`zeroize`): the compiler may neither elide them as dead stores nor move them past
-/// the memory's free or reuse.
 fn wipe<T>(slot: &mut MaybeUninit<T>) {
     // SAFETY: `T`'s alignment and size are multiples of 8 (asserted above for the types this
     // is called with), so the slot is that many whole, aligned words, and any bytes are valid
@@ -274,8 +233,6 @@ fn wipe<T>(slot: &mut MaybeUninit<T>) {
     words.zeroize();
 }
 
-/// The most wiped blocks a core keeps for later sessions: a wave of handshakes then takes no
-/// allocation for its keys, and a wave of rests or closes frees the rest at once.
 const SPARE_BLOCKS: usize = 256;
 
 thread_local! {
@@ -283,7 +240,6 @@ thread_local! {
         const { RefCell::new(crate::spare::Spare::new()) };
 }
 
-/// Frees the spare key blocks no session took since the last trim; returns how many.
 pub(crate) fn trim_blocks() -> usize {
     BLOCKS
         .try_with(|blocks| blocks.borrow_mut().trim_with(drop))
@@ -306,7 +262,6 @@ impl Expanded {
         unsafe { self.0.assume_init_ref() }
     }
 
-    /// Replaces one direction's key, wiping the one it had first.
     fn replace(&mut self, sealing: bool, key: LessSafeKey) {
         // SAFETY: initialised in `new` and until the drop.
         let pair = unsafe { self.0.assume_init_mut() };
@@ -337,7 +292,6 @@ impl Drop for Expanded {
     }
 }
 
-/// The key and IV rustls extracted for one direction, which must be `cipher`'s.
 fn raw(cipher: Cipher, secrets: &ConnectionTrafficSecrets) -> Result<(&[u8], &[u8]), Error> {
     let (of, key, iv) = match secrets {
         ConnectionTrafficSecrets::Aes128Gcm { key, iv } => (Cipher::Aes128Gcm, key.as_ref(), iv),
@@ -357,20 +311,18 @@ fn raw(cipher: Cipher, secrets: &ConnectionTrafficSecrets) -> Result<(&[u8], &[u
     Ok((key, iv.as_ref()))
 }
 
-/// What the keys of a connection come from once the handshake is over.
 enum Schedule {
-    /// The traffic secret of each direction, which a key update replaces by its successor.
     Tls13 {
         hash: Hash,
         seal: Secret,
         open: Secret,
     },
-    /// TLS 1.2 keeps the keys of its handshake: each direction's key, then its IV.
-    Tls12 { seal: Material, open: Material },
+    Tls12 {
+        seal: Material,
+        open: Material,
+    },
 }
 
-/// One direction's key material as plain data: a TLS 1.3 traffic secret, or a TLS 1.2 key
-/// followed by its IV. Zeroed when dropped, and never printed.
 #[derive(Clone)]
 pub(crate) struct Material {
     bytes: [u8; MAX_SECRET],
@@ -378,7 +330,6 @@ pub(crate) struct Material {
 }
 
 impl Material {
-    /// `None` when `bytes` is longer than the material of any suite.
     pub fn new(bytes: &[u8]) -> Option<Material> {
         Material::join(bytes, &[])
     }
@@ -413,19 +364,14 @@ impl std::fmt::Debug for Material {
     }
 }
 
-/// One direction of a [`State`].
 #[derive(Debug)]
 pub(crate) struct Direction {
-    /// The sequence number of the next record.
     pub seq: u64,
     pub material: Material,
 }
 
-/// A session as plain data: all that whoever holds the connection's socket needs to go on
-/// sealing and opening its records. It holds the connection's keys.
 #[derive(Debug)]
 pub(crate) struct State {
-    /// The cipher suite, by its IANA number.
     pub suite: u16,
     pub seal: Direction,
     pub open: Direction,
@@ -448,40 +394,27 @@ fn tls12_aad(seq: u64, typ: u8, version: [u8; 2], len: usize) -> [u8; 13] {
     aad
 }
 
-/// What one opened record carried.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Opened {
-    /// Application data, at this range of the record's bytes.
     Data(Range<usize>),
-    /// Nothing for the caller: an empty record, a key update, an ignorable alert.
     Nothing,
-    /// The peer's close_notify: no more data follows.
     Closed,
 }
 
-/// Both directions of an established connection.
 pub(crate) struct Session {
-    /// The cipher suite's IANA number.
     suite: u16,
     framing: Framing,
     cipher: Cipher,
     seal: Counter,
     open: Counter,
-    /// The AEAD keys of both directions; `None` while the session rests ([`Session::rest`]).
     expanded: Option<Expanded>,
     schedule: Schedule,
-    /// Records the sealing key may protect (the suite's confidentiality limit).
     seal_limit: u64,
-    /// TLS 1.3: our key update goes out before our next record (the peer asked for one, or the
-    /// sealing key reached its limit).
     owe_key_update: bool,
-    /// Records opened in a row that carried no data.
     quiet: u8,
 }
 
 impl Session {
-    /// The server's side of a connection that negotiated `suite`: the keys and sequence
-    /// numbers rustls `extracted`, and for TLS 1.3 the `traffic` secrets those keys came from.
     pub fn new(
         extracted: ExtractedSecrets,
         suite: SupportedCipherSuite,
@@ -540,8 +473,6 @@ impl Session {
         })
     }
 
-    /// The session as plain data. A record begun with [`Session::begin`] and not finished is
-    /// not part of it.
     pub fn export(&self) -> State {
         let material = |bytes: &[u8]| Material::new(bytes).expect("a secret is material");
         let (seal, open) = match &self.schedule {
@@ -565,9 +496,6 @@ impl Session {
         }
     }
 
-    /// The session `state` describes. An error when `state` is none a session of the server's
-    /// cipher suites exports: a suite the server does not offer, material of another length, a
-    /// counter out of range.
     pub fn import(state: &State) -> Result<Session, Error> {
         let suite = super::SERVER_CIPHER_SUITES
             .into_iter()
@@ -628,8 +556,6 @@ impl Session {
         })
     }
 
-    /// Moves one direction to the keys of its next traffic secret (RFC 8446 7.2): the peer's
-    /// after its KeyUpdate, ours after the one we sent.
     fn update(&mut self, sealing: bool) -> Result<(), Error> {
         let Schedule::Tls13 { hash, seal, open } = &mut self.schedule else {
             return Err(Error::InvalidMessage(InvalidMessage::InvalidKeyUpdate));
@@ -641,24 +567,16 @@ impl Session {
         *secret = secret.next(*hash);
         let (key, next) = Keys::derived(self.cipher, *hash, secret)?.split();
         *counter = next;
-        // A resting session has no key to replace: it rebuilds from the new secret.
         if let Some(expanded) = &mut self.expanded {
             expanded.replace(sealing, key);
         }
         Ok(())
     }
 
-    /// Gives up the AEAD keys of both directions, about 1 KiB of expanded key state that a
-    /// connection with nothing in flight does not need, wiped as they go ([`Expanded`]). The
-    /// session keeps the secrets and sequence numbers they come from, and the next record
-    /// opened or sealed rebuilds them.
     pub fn rest(&mut self) {
         self.expanded = None;
     }
 
-    /// Both directions' AEAD keys, rebuilt first if the session rests: from the current traffic
-    /// secrets (TLS 1.3) or the keys of the handshake (TLS 1.2). Takes the fields it needs
-    /// rather than the session, so the counters stay free to borrow beside the keys.
     fn woken<'a>(
         expanded: &'a mut Option<Expanded>,
         cipher: Cipher,
@@ -673,7 +591,6 @@ impl Session {
         }
     }
 
-    /// Opens from `keys` on: the fuzz harness's client starts over with its first keys.
     #[cfg(feature = "internals")]
     fn reopen(&mut self, keys: Keys) {
         let (key, counter) = keys.split();
@@ -699,10 +616,6 @@ impl Session {
         Ok(Expanded::new(seal.aead, open.aead))
     }
 
-    /// Opens the complete record that starts `at` bytes into `buf` and runs to its end (header
-    /// included, as measured by [`record_len`]). Its plaintext is written at the front of `buf`
-    /// as it is decrypted, so records read back to back can be opened into one run of
-    /// plaintext without a copy; `at` 0 opens a record where it lies.
     pub fn open(&mut self, buf: &mut [u8], at: usize) -> Result<Opened, Error> {
         let header: [u8; HEADER] = buf[at..at + HEADER].try_into().expect("a whole header");
         let body_len = buf.len() - at - HEADER;
@@ -813,10 +726,6 @@ impl Session {
         Ok(Opened::Nothing)
     }
 
-    /// Seals the plaintext of `bufs`, starting `skip` bytes in, into records written at the
-    /// front of `out`, as long as the next record fits. Full-size records except the last.
-    /// Returns `(plaintext_sealed, ciphertext_written)`; seals at least one record when `out`
-    /// holds a full record and any key update that must precede it.
     pub fn seal_into(
         &mut self,
         out: &mut [u8],
@@ -855,10 +764,6 @@ impl Session {
         Ok((sealed, written))
     }
 
-    /// Starts an application-data record at the end of `tx`, after the key update it must
-    /// follow when one is due. [`Session::fill`] adds its plaintext and [`Session::finish`]
-    /// seals it; nothing else may be sealed into `tx` meanwhile. Returns the record's offset,
-    /// or `None` when `tx` has no room for its overhead and one byte of plaintext.
     pub fn begin(&mut self, tx: &mut BytesMut) -> Result<Option<usize>, Error> {
         let key_update = self.key_update_due()?;
         let need = 1 + self.framing.overhead() + key_update * (5 + self.framing.overhead());
@@ -873,8 +778,6 @@ impl Session {
         Ok(Some(self.start(tx)))
     }
 
-    /// Appends as much of `bufs` to the record begun at `start` as both the record and `tx`'s
-    /// capacity hold. Returns the bytes taken, and whether the record is full.
     pub fn fill(&self, tx: &mut BytesMut, start: usize, bufs: &[IoSlice<'_>]) -> (usize, bool) {
         let used = tx.len() - start - self.framing.prefix();
         let room = (MAX_PLAINTEXT - used).min(tx.capacity() - tx.len() - self.framing.suffix());
@@ -885,20 +788,14 @@ impl Session {
         (n, n == room)
     }
 
-    /// Seals the record begun at `start`.
     pub fn finish(&mut self, tx: &mut BytesMut, start: usize) -> Result<(), Error> {
         self.seal_started(tx, start, APPLICATION_DATA)
     }
 
-    /// Bytes a record adds before its plaintext and after it.
     pub fn record_overhead(&self) -> (usize, usize) {
         (self.framing.prefix(), self.framing.suffix())
     }
 
-    /// Readies the key to seal `records` application-data records with
-    /// [`Session::seal_placed`], no key update between them: a key update that is due, or
-    /// would fall due among them, is appended to `tx` first. False when TLS 1.2, which has no
-    /// key update, is that close to its limit.
     pub fn ready_to_place(&mut self, tx: &mut BytesMut, records: u64) -> Result<bool, Error> {
         if self.seal.seq + records + 1 >= self.seal_limit {
             if self.framing != Framing::Tls13 {
@@ -914,17 +811,11 @@ impl Session {
         Ok(true)
     }
 
-    /// Seals the application-data record whose `n` bytes of plaintext lie in `out` after
-    /// room for the record's prefix, and room for its suffix after them. Returns its length.
-    /// [`Session::ready_to_place`] said the key may seal it.
     pub fn seal_placed(&mut self, out: &mut [u8], n: usize) -> Result<usize, Error> {
         debug_assert!(!self.owe_key_update && self.seal.seq + 1 < self.seal_limit);
         self.seal_one(out, APPLICATION_DATA, Plain::InPlace(n))
     }
 
-    /// 1 when a key update must precede the next record: the update itself is the last record
-    /// the old key protects. TLS 1.2 has no key update, so its connection ends one record short
-    /// of the limit, which leaves room for close_notify.
     fn key_update_due(&mut self) -> Result<usize, Error> {
         if self.seal.seq + 1 >= self.seal_limit {
             if self.framing != Framing::Tls13 {
@@ -935,13 +826,10 @@ impl Session {
         Ok(usize::from(self.owe_key_update))
     }
 
-    /// Appends a close_notify alert to `tx`.
     pub fn seal_close_notify(&mut self, tx: &mut BytesMut) -> Result<(), Error> {
         self.append_record(tx, ALERT, &[WARNING, CLOSE_NOTIFY])
     }
 
-    /// Appends the fatal alert that answers `error` from [`Session::open`] (RFC 8446 6.2), if
-    /// it has one: none for an alert the peer sent, after which it is gone. True if appended.
     pub fn seal_fatal_alert(&mut self, tx: &mut BytesMut, error: &Error) -> bool {
         let description = match error {
             Error::AlertReceived(_) => return false,
@@ -957,21 +845,18 @@ impl Session {
             .is_ok()
     }
 
-    /// Appends one record of type `typ` holding `plain`.
     fn append_record(&mut self, tx: &mut BytesMut, typ: u8, plain: &[u8]) -> Result<(), Error> {
         let start = self.start(tx);
         tx.extend_from_slice(plain);
         self.seal_started(tx, start, typ)
     }
 
-    /// Appends room for what precedes a record's plaintext. Returns the record's offset.
     fn start(&self, tx: &mut BytesMut) -> usize {
         let start = tx.len();
         tx.resize(start + self.framing.prefix(), 0);
         start
     }
 
-    /// Seals the record of type `typ` at `start`, whose plaintext runs to the end of `tx`.
     fn seal_started(&mut self, tx: &mut BytesMut, start: usize, typ: u8) -> Result<(), Error> {
         let n = tx.len() - start - self.framing.prefix();
         tx.resize(tx.len() + self.framing.suffix(), 0);
@@ -979,8 +864,6 @@ impl Session {
         Ok(())
     }
 
-    /// Seals one record of type `typ` at the front of `out`, which must have room for it, and
-    /// returns its length. Plaintext from slices is gathered into `out` and sealed in place.
     fn seal_one(&mut self, out: &mut [u8], typ: u8, plain: Plain<'_>) -> Result<usize, Error> {
         let (Plain::InPlace(n) | Plain::Slices { n, .. }) = plain;
         let prefix = self.framing.prefix();
@@ -1031,11 +914,8 @@ impl Session {
     }
 }
 
-/// Where [`Session::seal_one`] finds a record's `n` bytes of plaintext.
 enum Plain<'a> {
-    /// Already in place, right after the record's prefix.
     InPlace(usize),
-    /// In the concatenation of `bufs`, starting `skip` bytes in.
     Slices {
         bufs: &'a [IoSlice<'a>],
         skip: usize,
@@ -1043,7 +923,6 @@ enum Plain<'a> {
     },
 }
 
-/// The non-empty pieces of `n` bytes of the concatenation of `bufs`, starting `skip` bytes in.
 fn chunks<'a>(
     bufs: &'a [IoSlice<'_>],
     mut skip: usize,
@@ -1066,7 +945,6 @@ fn unexpected(what: &'static str) -> Error {
     Error::InvalidMessage(InvalidMessage::UnexpectedMessage(what))
 }
 
-/// Fuzz entry points; not part of the API.
 #[cfg(any(test, feature = "internals"))]
 pub mod harness {
     use super::*;
@@ -1078,10 +956,8 @@ pub mod harness {
     use std::cell::RefCell;
     use std::sync::Arc;
 
-    /// A connection's server half after the handshake, and what its client seals with.
     pub(super) struct Connection {
         pub session: Session,
-        /// The client's sending key, IV and first sequence number: the server's opening ones.
         client: (&'static Algorithm, Vec<u8>, [u8; NONCE_LEN], u64),
     }
 
@@ -1105,19 +981,15 @@ pub mod harness {
         }
     }
 
-    /// A finished handshake: what the server's side of it leaves, and its client.
     pub(super) struct Handshake {
         pub suite: SupportedCipherSuite,
         pub extracted: ExtractedSecrets,
-        /// rustls's own key schedule for the connection.
         #[cfg(test)]
         pub kernel: rustls::kernel::KernelConnection<rustls::server::ServerConnectionData>,
         pub traffic: Option<Secrets>,
         pub client: ClientConnection,
     }
 
-    /// A handshake between a rustls client and the unbuffered server the proxy runs, in
-    /// memory, with one cipher suite.
     pub(super) fn connect(suite: SupportedCipherSuite) -> Connection {
         let Handshake {
             suite,
@@ -1145,7 +1017,6 @@ pub mod harness {
         }
     }
 
-    /// The server's side of a connection that negotiated `suite`.
     #[cfg(test)]
     pub(crate) fn session(suite: SupportedCipherSuite) -> Session {
         connect(suite).session
@@ -1250,8 +1121,6 @@ pub mod harness {
         });
     }
 
-    /// Seals one record as the client would: `typ` and `plain`, and for TLS 1.3 `pad` zero
-    /// bytes of padding after the content type.
     pub(super) fn seal(
         framing: Framing,
         keys: &mut Keys,
@@ -1306,16 +1175,6 @@ pub mod harness {
         record
     }
 
-    /// A client's bytes after the handshake, opened as the connection's transport opens
-    /// them. The first byte picks the cipher suite (TLS 1.3 AES-128-GCM, AES-256-GCM or
-    /// ChaCha20-Poly1305, TLS 1.2 AES-128-GCM or ChaCha20-Poly1305). Then steps, each a
-    /// kind byte, a length byte and that many bytes: raw bytes (kind 0 mod 4); a sealed
-    /// record of application data (1); a sealed record whose first byte is its content
-    /// type (2); or a sealed record with one byte changed (3). The kind's upper bits add that
-    /// many 64-byte runs to the bytes and, for TLS 1.3, as many bytes of padding.
-    ///
-    /// Whatever the bytes are, the record layer opens only the records the client sealed,
-    /// unchanged, and the application data of each is the bytes sealed in it.
     #[cfg(feature = "internals")]
     pub fn input(data: &[u8]) {
         let Some((&suite, mut steps)) = data.split_first() else {
@@ -1331,8 +1190,6 @@ pub mod harness {
             connection.session.owe_key_update = false;
 
             let mut stream = Vec::new();
-            // The records the client sealed and left alone: where each starts, its length,
-            // its content type and its plaintext.
             let mut sealed = Vec::new();
             while let [kind, len, rest @ ..] = steps {
                 let len = usize::from(*len).min(rest.len());
@@ -1452,7 +1309,6 @@ mod tests {
         TLS13_CHACHA20_POLY1305_SHA256,
     ];
 
-    /// The key and IV rustls derived for one direction.
     fn rustls_keys(secrets: &ConnectionTrafficSecrets) -> (Vec<u8>, Vec<u8>) {
         match secrets {
             ConnectionTrafficSecrets::Aes128Gcm { key, iv }
@@ -1464,7 +1320,6 @@ mod tests {
         }
     }
 
-    /// The key and IV this schedule derives from `secret`.
     fn own_keys(cipher: Cipher, hash: Hash, secret: &Secret) -> (Vec<u8>, Vec<u8>) {
         let mut key = vec![0u8; cipher.algorithm().key_len()];
         secret.key(hash, &mut key);
@@ -1495,7 +1350,6 @@ mod tests {
                 rustls_keys(&extracted.rx.1),
                 "{suite:?}: the keys the client starts sending with"
             );
-            // Unevenly, so neither direction's secret can stand in for the other's.
             for update in 0..6 {
                 if update % 3 != 2 {
                     client = client.next(hash);
@@ -1520,7 +1374,6 @@ mod tests {
         }
     }
 
-    /// Opens every record of `wire` and returns the application data.
     fn open_all(session: &mut Session, wire: &mut [u8]) -> Vec<u8> {
         let (mut at, mut data) = (0, Vec::new());
         while let Some(len) = record_len(&wire[at..]).unwrap() {
@@ -1547,7 +1400,6 @@ mod tests {
             } = harness::handshake(suite);
             let mut session = Session::new(extracted, suite, traffic).unwrap();
             for round in 0..5u8 {
-                // The client moves to its next sending key and asks the server to do the same.
                 client.refresh_traffic_keys().unwrap();
                 client.writer().write_all(&[round; 9]).unwrap();
                 let mut wire = Vec::new();
@@ -1599,7 +1451,6 @@ mod tests {
         TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
     ];
 
-    /// One exchange: the client's bytes open in the session, and the session's in the client.
     fn exchange(session: &mut Session, client: &mut rustls::ClientConnection, round: u8) {
         use std::io::{Read, Write};
         client.writer().write_all(&[round; 9]).unwrap();
@@ -1643,7 +1494,6 @@ mod tests {
             let tls13 = session.framing == Framing::Tls13;
             exchange(&mut session, &mut client, 0);
             if tls13 {
-                // Exported while the server owes the client a key update.
                 client.refresh_traffic_keys().unwrap();
             }
             exchange(&mut session, &mut client, 1);
@@ -1668,8 +1518,6 @@ mod tests {
                     state.open.material.as_bytes()
                 );
                 if tls13 {
-                    // A key update in each direction: the client's with the request, the
-                    // server's before its answer.
                     client.refresh_traffic_keys().unwrap();
                 }
                 exchange(&mut session, &mut client, round);
@@ -1688,7 +1536,6 @@ mod tests {
                 session.rest();
                 assert!(session.expanded.is_none());
                 if tls13 && round % 2 == 0 {
-                    // The key update arrives in the first record after the rest.
                     client.refresh_traffic_keys().unwrap();
                 }
                 exchange(&mut session, &mut client, round);
@@ -1698,9 +1545,6 @@ mod tests {
         }
     }
 
-    /// The block that held a session's expanded keys is all zeroes once the session rests or
-    /// ends, and so is the slot of a key a key update replaced. The core's free list keeps the
-    /// block, so the test reads it where the keys were.
     #[test]
     fn expanded_keys_are_wiped_when_given_up() {
         let bytes = |block: &MaybeUninit<Pair>| {
@@ -1752,7 +1596,6 @@ mod tests {
                 suite
             ));
         }
-        // The other version's suite with the same AEAD: a secret is no key and IV.
         assert!(refused(
             |state| state.suite = u16::from(TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256.suite()),
             TLS13_AES_128_GCM_SHA256
@@ -1761,7 +1604,6 @@ mod tests {
             |state| state.suite = u16::from(TLS13_AES_128_GCM_SHA256.suite()),
             TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
         ));
-        // A secret of the other hash.
         assert!(refused(
             |state| state.suite = u16::from(TLS13_AES_256_GCM_SHA384.suite()),
             TLS13_AES_128_GCM_SHA256

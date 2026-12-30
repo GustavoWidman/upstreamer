@@ -1,23 +1,11 @@
-//! Request keys: what `balance.hash` and `limit.key` group requests by. Both features read
-//! keys, so neither owns the other's input.
-
 use crate::exchange::Exchange;
 use crate::plan::KeyPlan;
 use rustc_hash::FxHasher;
 use std::hash::Hasher;
 use std::net::IpAddr;
 
-/// The seed of hashes that must agree everywhere: a consistent-hash key reaches the same
-/// origin on every core, after a restart, and on every replica with the same members. Limits
-/// use a seed random per process instead, so a client cannot aim its key at another's bucket.
 pub(crate) const FIXED_SEED: u64 = 0;
 
-/// The 64-bit hash of a request's key, without allocating: `{remote_host}` and `{remote_net}`
-/// hash the client address's octets (IPv4, or IPv6 or its /64), `{header.Name}` hashes the
-/// field's value in the header block, constants are precomputed and the same under every seed,
-/// templates expand into the arena and hash its bytes. `None` for an empty expansion: the
-/// request has no key. Every form hashes the bytes its template would expand to, so a key
-/// selects the same bucket and the same origin whichever form the compiler picked.
 pub(crate) fn hash(key: &KeyPlan, ex: &mut Exchange, seed: u64) -> Option<u64> {
     let mut h = FxHasher::with_seed(seed as usize);
     match key {
@@ -37,7 +25,6 @@ pub(crate) fn hash(key: &KeyPlan, ex: &mut Exchange, seed: u64) -> Option<u64> {
             if values.next().is_none() {
                 h.write(first?);
             } else {
-                // A repeated field: its values joined with ", ", as `{header.Name}` expands.
                 let span = arena.build(|out| {
                     for (i, v) in req.fields.values(name).enumerate() {
                         if i > 0 {
@@ -61,7 +48,6 @@ pub(crate) fn hash(key: &KeyPlan, ex: &mut Exchange, seed: u64) -> Option<u64> {
     Some(h.finish())
 }
 
-/// The hash of a constant key, computed once by the compiler.
 pub(crate) fn constant(bytes: &[u8]) -> u64 {
     let mut h = FxHasher::with_seed(FIXED_SEED as usize);
     h.write(bytes);
@@ -137,11 +123,8 @@ mod tests {
         );
     }
 
-    /// A request header: name, value.
     type Field<'a> = (&'a [u8], &'a [u8]);
 
-    /// The hash of `{header.<name>}` through the header fast path and through the template,
-    /// on a request carrying `fields`, under a fixed and a per-process seed.
     fn header_both_ways(name: &str, fields: &[Field]) -> [(Option<u64>, Option<u64>); 2] {
         let direct = KeyPlan::Header(crate::msg::HeaderName::new(name).unwrap());
         let expanded = template(&format!("{{header.{name}}}"));

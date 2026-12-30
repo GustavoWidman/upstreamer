@@ -1,42 +1,3 @@
-//! HTTP/2 downstream (TLS with ALPN h2 only; no h2c), built for this proxy: one task per
-//! connection does everything for its streams.
-//!
-//! - [`frame`], [`hpack`]: the wire formats. The Huffman code of HPACK is
-//!   [`huffman`](super::huffman), which QPACK shares.
-//! - [`engine`]: the protocol's state and limits, without IO.
-//! - This module: the driver that moves bytes between the transport and the engine, and the
-//!   work of each stream (`pipeline::handle`, then the response).
-//!
-//! # One wake of a connection
-//!
-//! 1. Read what the transport has. Frames are parsed where they were read; a request's
-//!    field block is decoded straight into an exchange's head.
-//! 2. Once the transport has no more, each request that arrived starts, on the connection
-//!    task. Work that never waits (files, respond, redirect, errors) is finished there and
-//!    then, its HEADERS and DATA in the outbox. Work that waits (an upstream) is kept and
-//!    polled again when something wakes it ([`wake`]).
-//! 3. Everything queued during the wake leaves in one vectored write, which over TLS is as
-//!    few records as hold it.
-//!
-//! Requests start after the frames that came with them, so those frames meet a stream that
-//! is still open: a body's first DATA is there when the work first asks, an invalid frame is
-//! answered as the stream error it is, and a request reset in the same breath never starts.
-//! A RST_STREAM that arrives later drops the stream's work before the next frame is read: an
-//! upstream exchange in progress is closed, never pooled. Draining and the keep-alive
-//! timeout (a connection without streams) shut down gracefully: the streams in progress
-//! finish, and a GOAWAY that names the last stream served ends the connection
-//! (`Engine::start_shutdown`).
-//!
-//! Extended CONNECT is not advertised, so browsers open WebSockets over HTTP/1.1, the only
-//! upgrade path.
-//!
-//! # Allocations
-//!
-//! None per stream once a connection and its core are warm: the exchange, the block the
-//! work runs in and the read buffer come from per-core pools; stream slots, their wakers,
-//! the outbox and both compression tables belong to the connection and are reused. The lib
-//! test `allocations_per_stream` measures it.
-
 mod engine;
 mod frame;
 mod hpack;
@@ -76,13 +37,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::Instant;
 use wake::Ready;
 
-/// Spare room a read asks for.
 const MIN_READ: usize = 4096;
-/// Reads and turns one wake of a connection takes before it lets other connections run.
 const READS: usize = 16;
 const TURNS: usize = 16;
-/// How long each step of a shutdown waits: the streams in progress to finish before the
-/// GOAWAY, then the client to acknowledge the GOAWAY that announces it.
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 /// How long a closing connection waits for the client to close its side, and how much it
 /// reads meanwhile. Closing with input unread resets the connection, which can discard the
@@ -90,15 +47,11 @@ const SHUTDOWN_WAIT: Duration = Duration::from_secs(1);
 const LINGER: Duration = Duration::from_secs(1);
 const LINGER_BYTES: usize = 64 * 1024;
 
-/// What a connection's driver and the work of its streams share. The engine is borrowed
-/// for single calls, never across a wait.
 pub(crate) struct Conn {
     engine: RefCell<Engine>,
     ready: Arc<Ready>,
 }
 
-/// Serves one connection until the client closes it, a connection error, the idle timeout
-/// or the end of a drain.
 pub(crate) async fn serve(core: Rc<Core>, io: Transport, info: ConnInfo) {
     let server = core.snapshot().plan.server.clone();
     let ready = Ready::new(Engine::slots(server.max_streams));
@@ -138,13 +91,9 @@ pub(crate) async fn serve(core: Rc<Core>, io: Transport, info: ConnInfo) {
     driver.close(end).await;
 }
 
-/// How a connection ends.
 enum End {
-    /// Nothing left to do: a GOAWAY that names the last stream served ends it.
     Done,
-    /// A connection error: GOAWAY with the reason.
     Failed(Reason),
-    /// The client is gone, or takes nothing more.
     Gone,
 }
 
@@ -153,11 +102,8 @@ struct Driver<'a> {
     conn: &'a Conn,
     info: ConnInfo,
     io: Transport,
-    /// Received bytes not yet handled; from the core's pool while there are any.
     rx: Option<BytesMut>,
-    /// Requests whose work has not started.
     arrived: Vec<Arrived>,
-    /// The work of each stream that is waiting, by slot.
     tasks: Vec<Option<Task<'a>>>,
     wakers: Vec<Waker>,
     cancelled: Vec<u32>,
@@ -165,22 +111,15 @@ struct Driver<'a> {
     header_timeout: Duration,
     keep_alive: Duration,
     started: Instant,
-    /// Since when a field block has been waiting for CONTINUATION.
     block_since: Option<Instant>,
-    /// Since when the connection has had no stream.
     idle_since: Option<Instant>,
-    /// Since when output has been waiting for the client to read.
     unwritten_since: Option<Instant>,
-    /// When the current step of a shutdown stops waiting.
     shutdown_at: Option<Instant>,
     shutting_down: bool,
-    /// A stream started since the idle clock was last set.
     served: bool,
-    /// Output was written since the engine was last told.
     wrote: bool,
 }
 
-/// A request between its HEADERS and the start of its work.
 struct Arrived {
     slot: u32,
     begin: Begin,
@@ -199,7 +138,6 @@ impl<'a> Driver<'a> {
         conn.engine.borrow_mut().set_now(self.core.clock.unix.get());
         for _ in 0..TURNS {
             let mut reads = 0;
-            // Frames first: a turn that ended with the outbox full left some unhandled.
             let congested = loop {
                 if let Err(reason) = self.frames() {
                     return Poll::Ready(End::Failed(reason));
@@ -221,7 +159,6 @@ impl<'a> Driver<'a> {
             match self.flush(cx) {
                 Poll::Ready(Ok(())) => self.unwritten_since = None,
                 Poll::Ready(Err(_)) => return Poll::Ready(End::Gone),
-                // The wait for the client starts over with every byte it takes.
                 Poll::Pending if self.wrote || self.unwritten_since.is_none() => {
                     self.unwritten_since = Some(Instant::now());
                 }
@@ -230,16 +167,10 @@ impl<'a> Driver<'a> {
             if std::mem::take(&mut self.wrote) {
                 conn.engine.borrow_mut().written();
             }
-            // Another turn when there may be more to do right away: input beyond this
-            // turn's reads, frames or reads held back by a full outbox that has room again,
-            // work marked ready while other work ran or by the room the write made.
             let room = congested && !conn.engine.borrow().congested();
             if reads == READS || room || conn.ready.any() {
                 continue;
             }
-            // Nothing more to do now. Every source of more has this task's waker: the
-            // transport (the read, or the flush of a full outbox, was pending) and the
-            // streams' work.
             self.settle();
             if conn.engine.borrow().finished() && self.unwritten_since.is_none() {
                 return Poll::Ready(End::Done);
@@ -256,12 +187,10 @@ impl<'a> Driver<'a> {
                 return Poll::Ready(end);
             }
         }
-        // A connection this busy lets the others run.
         cx.waker().wake_by_ref();
         Poll::Pending
     }
 
-    /// One read into the receive buffer. An idle connection holds no buffer.
     fn read(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
         let rx = self.rx.get_or_insert_with(|| self.core.bufs.take());
         if rx.capacity() - rx.len() < MIN_READ {
@@ -281,7 +210,6 @@ impl<'a> Driver<'a> {
         Poll::Ready(Ok(n))
     }
 
-    /// Handles the whole frames in the receive buffer, until the outbox is full.
     fn frames(&mut self) -> Result<(), Reason> {
         let conn = self.conn;
         loop {
@@ -324,7 +252,6 @@ impl<'a> Driver<'a> {
                     block,
                     fragment,
                 } => {
-                    // Once per request, as on h1: a reload applies to the next stream.
                     let snap = self.core.snapshot();
                     let mut ex = self.core.exchanges.take(self.info, snap.plan.var_count);
                     let fragment = fragment.map(|(start, end)| &rx[start..end]);
@@ -361,8 +288,6 @@ impl<'a> Driver<'a> {
         }
     }
 
-    /// Drops the work of a stream that is over, which closes what it held (an upstream
-    /// exchange in progress, a file). A request that has not started never does.
     fn cancel(&mut self, slot: u32) {
         if let Some(at) = self.arrived.iter().position(|a| a.slot == slot) {
             self.core.exchanges.put(self.arrived.remove(at).ex);
@@ -372,7 +297,6 @@ impl<'a> Driver<'a> {
         self.conn.engine.borrow_mut().release(slot);
     }
 
-    /// Starts the work of the requests that arrived, in order.
     fn start_arrived(&mut self) {
         if self.arrived.is_empty() {
             return;
@@ -388,11 +312,9 @@ impl<'a> Driver<'a> {
         {
             self.start(slot, begin, snap, ex);
         }
-        // Nothing arrives while work runs: frames are read between, not during.
         self.arrived = arrived;
     }
 
-    /// Starts a stream's work and runs it as far as it gets without waiting.
     fn start(&mut self, slot: u32, begin: Begin, snap: Rc<CoreSnapshot>, ex: Box<Exchange>) {
         let index = slot as usize;
         while self.wakers.len() <= index {
@@ -410,7 +332,6 @@ impl<'a> Driver<'a> {
         }
     }
 
-    /// Polls the work of a slot that was marked ready.
     fn resume(&mut self, slot: u32) {
         let index = slot as usize;
         let Some(task) = self.tasks.get_mut(index).and_then(Option::as_mut) else {
@@ -425,8 +346,6 @@ impl<'a> Driver<'a> {
         }
     }
 
-    /// Writes the outbox: everything queued since the last write in one vectored write
-    /// (more when the transport takes less), then the transport's own flush.
     fn flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             let mut engine = self.conn.engine.borrow_mut();
@@ -446,7 +365,6 @@ impl<'a> Driver<'a> {
         Pin::new(&mut self.io).poll_flush(cx)
     }
 
-    /// Updates the idle clock at the end of a wake.
     fn settle(&mut self) {
         if self.conn.engine.borrow().streams() > 0 {
             self.idle_since = None;
@@ -462,14 +380,8 @@ impl<'a> Driver<'a> {
         self.conn.engine.borrow_mut().start_shutdown();
     }
 
-    /// When the connection next has to act if nothing arrives: the client's preface or the
-    /// rest of a field block within the header timeout, a stream within the keep-alive
-    /// timeout, room to send within the same, the next step of a shutdown.
     fn deadline(&self) -> Option<Instant> {
         let engine = self.conn.engine.borrow();
-        // The core's clock counts whole seconds, so a stalled stream is due a second past
-        // the keep-alive timeout. Once that has passed the deadline is now: the poll that
-        // computes it also finds it expired and resets the stream.
         let stalled = engine.stalled_since().map(|since| {
             let waited = (self.core.clock.unix.get() - since).max(0) as u64;
             let due = self.keep_alive + Duration::from_secs(1);
@@ -492,7 +404,6 @@ impl<'a> Driver<'a> {
         .min()
     }
 
-    /// Acts on the deadlines that have passed. `Some` ends the connection.
     fn expired(&mut self) -> Option<End> {
         let now = Instant::now();
         let past = |at: Instant| at <= now;
@@ -533,9 +444,6 @@ impl<'a> Driver<'a> {
         None
     }
 
-    /// Ends the connection: the streams' work is dropped, a connection error is told to the
-    /// client, and the transport is closed once the client has closed its side or [`LINGER`]
-    /// has passed.
     async fn close(mut self, end: End) {
         self.arrived.clear();
         self.tasks.clear();
@@ -544,7 +452,6 @@ impl<'a> Driver<'a> {
         }
         match end {
             End::Gone => return,
-            // RFC 9113 6.8: a GOAWAY before every close, also when the client left first.
             End::Done => self.conn.engine.borrow_mut().finish_shutdown(),
             End::Failed(reason) => {
                 debug!(
@@ -574,8 +481,6 @@ impl<'a> Driver<'a> {
     }
 }
 
-/// The work of one stream: the pipeline, then the response head and its body as DATA
-/// frames from `Body::next_chunk`. Dropped where it stands when the stream is reset.
 async fn stream<'a>(
     conn: &'a Conn,
     core: &'a Core,
@@ -642,9 +547,6 @@ async fn stream<'a>(
     }
 }
 
-/// The content-length of a response sent without a body: what the body would have been for
-/// HEAD, nothing for 1xx and 204, and for 304 only what the origin declared (a local 304 has
-/// no representation at hand to measure).
 fn head_only_length(local: bool, head: &ResponseHead, body: &Body) -> Option<u64> {
     let status = head.status;
     if status.code() < 200 || status == Status::NO_CONTENT {
@@ -662,14 +564,9 @@ fn head_only_length(local: bool, head: &ResponseHead, body: &Body) -> Option<u64
     body.len()
 }
 
-/// Sends a response body as DATA frames. The next chunk is read only once the previous one
-/// is queued, which waits for the client's windows and for room in the outbox, so an event
-/// stream's events go out as they arrive and a slow client slows the origin down. `sent`
-/// counts the bytes queued.
 async fn send_body(conn: &Conn, core: &Core, slot: u32, mut body: Body, sent: &mut u64) {
     loop {
         let (chunk, last) = match body.next_chunk(core).await {
-            // A body of known length ends with its last byte, in the frame that carries it.
             Ok(Some(chunk)) => (chunk, body.len() == Some(0)),
             Ok(None) => (Bytes::new(), true),
             Err(e) => {
@@ -683,7 +580,6 @@ async fn send_body(conn: &Conn, core: &Core, slot: u32, mut body: Body, sent: &m
             let before = data.len();
             let done = conn.engine.borrow_mut().send_data(slot, &mut data, last);
             *sent += (before - data.len()) as u64;
-            // Without room, the engine marks the slot ready when there is some again.
             if done { Poll::Ready(()) } else { Poll::Pending }
         })
         .await;
@@ -694,22 +590,18 @@ async fn send_body(conn: &Conn, core: &Core, slot: u32, mut body: Body, sent: &m
     }
 }
 
-/// Ends a body that will not be sent: an upstream connection goes back to its pool when the
-/// body was complete.
 fn discard(core: &Core, body: Body) {
     if let Body::Upstream(upstream) = body {
         upstream.finish(core);
     }
 }
 
-/// The stream of a request, for the interim responses that go ahead of its final one.
 pub(crate) struct H2Interim<'a> {
     conn: &'a Conn,
     slot: u32,
 }
 
 impl H2Interim<'_> {
-    /// Queues `head` as a HEADERS frame of the stream. False when the stream is gone.
     pub fn send(&self, head: &ResponseHead) -> bool {
         self.conn
             .engine
@@ -718,13 +610,9 @@ impl H2Interim<'_> {
     }
 }
 
-/// The receive half of a request stream, as a request body. It lives in the stream's work,
-/// so it never outlasts the stream's slot.
 pub(crate) struct H2Body<'a> {
     conn: &'a Conn,
     slot: u32,
-    /// The client's content-length. The engine resets a stream whose DATA does not add up
-    /// to it, so the length can frame the upstream request.
     len: Option<u64>,
 }
 
@@ -733,13 +621,10 @@ impl H2Body<'_> {
         self.len
     }
 
-    /// The next DATA payload; `None` at the end of the stream.
     pub async fn next_chunk(&mut self) -> io::Result<Option<Bytes>> {
-        // The engine marks the slot ready when DATA or the end of the stream arrives.
         Ok(poll_fn(|_| self.conn.engine.borrow_mut().read(self.slot)).await)
     }
 }
 
-/// Entry points for the fuzz targets; not part of the API.
 #[cfg(any(test, feature = "internals"))]
 pub mod harness;

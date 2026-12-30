@@ -1,32 +1,20 @@
-//! aws-lc's SHA-256 and SHA-384 through their plain-data states, and the TLS handshake
-//! transcript hash on them.
-//!
-//! A state is a few hundred bytes of plain data, so a saved prefix is a copy: an HMAC key is
-//! the state its pads leave (see [`super::hkdf`]), and the transcript forks by copying its
-//! state where aws-lc-rs's digest context allocates one of aws-lc's EVP contexts.
-
 use aws_lc_sys as sys;
 use rustls::crypto::hash::{self, HashAlgorithm, Output};
 use std::mem::MaybeUninit;
 
-/// The transcript hash of the SHA-256 suites.
 pub(crate) static SHA256: Transcript<Sha256> = Transcript(std::marker::PhantomData);
-/// The transcript hash of TLS_AES_256_GCM_SHA384.
 pub(crate) static SHA384: Transcript<Sha384> = Transcript(std::marker::PhantomData);
 
 /// The longest digest, as rustls sizes its digests, tags and secrets.
 pub(crate) const MAX_HASH_LEN: usize = 64;
 
-/// One of aws-lc's hash functions, through its incremental interface.
 pub(crate) trait Md: Send + Sync + 'static {
-    /// The hash state: plain data, copied to start a message from a saved prefix.
     type Ctx: Copy + Send + Sync;
     const LEN: usize;
     const BLOCK: usize;
     const ALGORITHM: HashAlgorithm;
     fn start() -> Self::Ctx;
     fn update(ctx: &mut Self::Ctx, data: &[u8]);
-    /// Writes the digest to `out[..LEN]`.
     fn finish(ctx: &mut Self::Ctx, out: &mut [u8; MAX_HASH_LEN]);
 }
 
@@ -80,13 +68,11 @@ impl Md for Sha384 {
     }
 }
 
-/// Overwrites a hash state that held key material, in a way the compiler keeps.
 pub(crate) fn wipe<T: Copy>(value: &mut T) {
     // SAFETY: `value` is a live, exclusively borrowed object of `size_of::<T>()` bytes.
     unsafe { sys::OPENSSL_cleanse((value as *mut T).cast(), size_of::<T>()) };
 }
 
-/// rustls's transcript hash on one of these functions.
 pub(crate) struct Transcript<M: Md>(std::marker::PhantomData<M>);
 
 impl<M: Md> hash::Hash for Transcript<M> {
@@ -109,7 +95,6 @@ impl<M: Md> hash::Hash for Transcript<M> {
     }
 }
 
-/// A transcript so far.
 struct Running<M: Md> {
     ctx: M::Ctx,
 }

@@ -1,5 +1,3 @@
-//! Lowering of auth steps: `forwardAuth` here, `basicAuth` in `auth/basic.rs`.
-
 mod basic;
 
 use super::{Compiler, Ctx, Where};
@@ -15,10 +13,6 @@ use std::time::Duration;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Compiler<'_> {
-    /// Errors: inside an error route; a `to` that is no `http` or `https` URL; a name in
-    /// `copyHeaders` or `user` that is no field name; a field in `copyHeaders` that requests
-    /// need for themselves, that a proxy step writes, or that is written twice; a `timeout` of
-    /// 0; `Host` removed from the auth request.
     pub(super) fn forward_auth(
         &mut self,
         spec: &ForwardAuthSpec,
@@ -53,7 +47,6 @@ impl Compiler<'_> {
         }
         self.writes(copies.iter().map(|copy| &copy.to));
         let (origin, target) = server?;
-        // The auth request names the host itself, with the port the client used.
         let mut forwarding = self.forwarding(&spec.headers);
         forwarding.forwarded_host = false;
         Some(ForwardPlan {
@@ -78,7 +71,6 @@ impl Compiler<'_> {
         })
     }
 
-    /// `None`, with an error, for an auth step inside an error route.
     fn no_error_route(&mut self, step: &str, ctx: Ctx, at: &Where) -> Option<()> {
         if ctx.in_error_route {
             self.error(
@@ -92,9 +84,7 @@ impl Compiler<'_> {
         Some(())
     }
 
-    /// Notes an auth step and the request fields it writes.
     fn writes<'n>(&mut self, fields: impl Iterator<Item = &'n HeaderName>) {
-        // What the request goes on with is part of the key of the cached steps after it.
         self.site.told = true;
         let names = self.identity.get_or_insert_default();
         for field in fields.filter(|field| field.tag != Known::Authorization) {
@@ -105,7 +95,6 @@ impl Compiler<'_> {
         }
     }
 
-    /// The origin that `to` names, and the target its path and query make.
     fn auth_server(&mut self, spec: &ForwardAuthSpec, at: &Where) -> Option<(OriginId, Box<[u8]>)> {
         let to = &spec.to;
         let to_at = at.at("to");
@@ -163,16 +152,12 @@ impl Compiler<'_> {
         out
     }
 
-    /// The fields that auth steps write, once every site is compiled. A step whose `when`
-    /// never holds counts: the config trusts the field all the same.
     pub(super) fn identity(&mut self) -> Option<Identity> {
         self.identity.take().map(|names| Identity {
             names: names.into(),
         })
     }
 
-    /// Tells every auth step of a site's finished `routes` where it is, and returns whether
-    /// there is one.
     pub(super) fn place(&mut self, routes: &mut Block, at: &Where) -> bool {
         place(routes).unwrap_or_else(|TooFar| {
             self.error(
@@ -195,7 +180,6 @@ fn removes_host(op: &HeaderOp) -> bool {
     op.name.tag == Known::Host && op.value.is_none()
 }
 
-/// Why no auth step may write the request field `name`, whose [`folded`] name is `spelled`.
 fn unwritable(name: &str, spelled: &[u8]) -> Option<String> {
     let tag = Known::from_lowercase(spelled);
     if tag.framing() || tag.hop_by_hop() {
@@ -213,7 +197,6 @@ fn unwritable(name: &str, spelled: &[u8]) -> Option<String> {
     }
 }
 
-/// Whether a proxy step writes the field of this [`folded`] name.
 fn proxied(tag: Known, name: &[u8]) -> bool {
     matches!(
         tag,
@@ -221,11 +204,9 @@ fn proxied(tag: Known, name: &[u8]) -> bool {
     ) || client_field(name).is_some()
 }
 
-/// An auth step that has more than 65535 steps before it in a block.
 #[derive(Debug, PartialEq, Eq)]
 struct TooFar;
 
-/// Fills in [`AuthPlan::at`] of every auth step in `block`; whether there is one.
 fn place(block: &mut Block) -> Result<bool, TooFar> {
     fn walk(block: &mut Block, at: &mut Vec<u16>) -> Result<bool, TooFar> {
         let mut found = false;

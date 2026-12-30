@@ -1,6 +1,3 @@
-//! One issuance (RFC 8555 section 7): the directory, the account, a new order, one
-//! authorization per name, finalization with a fresh key's CSR, and the download of the chain.
-
 use super::der;
 use super::http::{Client, Method, Response, Url};
 use super::jws::{AccountKey, Signer, base64url, is_token};
@@ -13,17 +10,11 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use std::time::{Duration, Instant};
 
-/// How long one order may wait for the CA to validate a name or to issue.
 const PATIENCE: Duration = Duration::from_secs(120);
-/// The shortest wait between two polls, and the wait when the CA gives no `Retry-After`.
 const POLL_MIN: Duration = Duration::from_secs(1);
-/// How often a request rejected for its nonce is sent again with a fresh one.
 const NONCE_RETRIES: usize = 5;
-/// How long the client waits to see the CA's validation request before it polls anyway: the
-/// request may go to another host, or never be made when the name does not resolve.
 const VALIDATION_REQUEST: Duration = Duration::from_secs(30);
 
-/// Why an issuance failed, and how long the CA asked to wait before the next.
 #[derive(Debug)]
 pub(super) struct Failure {
     pub message: String,
@@ -39,7 +30,6 @@ impl From<String> for Failure {
     }
 }
 
-/// A chain the CA issued for the plan's names, checked to match the key made for it.
 pub(super) struct Issued {
     pub chain_pem: Vec<u8>,
     pub key_pem: String,
@@ -88,8 +78,6 @@ pub(super) async fn issue(
     Ok(Issued { chain_pem, key_pem })
 }
 
-/// A new P-256 key for the certificate, and the DER CSR naming every name as a
-/// subjectAltName with an empty subject (RFC 8555 section 7.4).
 fn request(names: &[Box<str>]) -> Result<(Vec<u8>, String), String> {
     let fail = |e: rcgen::Error| format!("making the certificate request: {e}");
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(fail)?;
@@ -102,8 +90,6 @@ fn request(names: &[Box<str>]) -> Result<(Vec<u8>, String), String> {
     Ok((csr.der().to_vec(), key_pem))
 }
 
-/// The downloaded chain holds certificates only, parses, its leaf is for `key_pem`'s key, and
-/// it names every name.
 fn check_chain(chain_pem: &[u8], key_pem: &str, names: &[Box<str>]) -> Result<(), String> {
     // RFC 8555 section 11.4: a CA could plant a key of its choosing in the chain file, and
     // reading the certificates out of it would skip the key.
@@ -132,13 +118,11 @@ fn check_chain(chain_pem: &[u8], key_pem: &str, names: &[Box<str>]) -> Result<()
     Ok(())
 }
 
-/// A conversation with the CA under one account key.
 struct Session<'a> {
     http: &'a Client,
     key: &'a AccountKey,
     directory: Directory,
     nonce: Option<String>,
-    /// The account URL, once registered.
     account: Option<String>,
 }
 
@@ -214,7 +198,6 @@ struct ChallengeDoc {
     error: Option<Problem>,
 }
 
-/// An RFC 7807 problem document, as ACME errors are (RFC 8555 section 6.7).
 #[derive(Debug, Default, Deserialize)]
 struct Problem {
     #[serde(rename = "type", default)]
@@ -239,7 +222,6 @@ fn json<T: DeserializeOwned>(response: &Response, url: &Url) -> Result<T, String
     serde_json::from_slice(&response.body).map_err(|e| format!("{url}: unexpected answer: {e}"))
 }
 
-/// A `Replay-Nonce` the client may use: base64url characters only (RFC 8555 section 6.5.1).
 fn valid_nonce(nonce: Option<String>) -> Option<String> {
     nonce.filter(|n| {
         !n.is_empty()
@@ -272,9 +254,6 @@ impl<'a> Session<'a> {
         })
     }
 
-    /// Creates the account, or finds the one this key already has (RFC 8555 section 7.3.1).
-    /// The configured address is the account's only contact; asking for an account agrees to
-    /// the CA's terms of service.
     async fn register(&mut self, email: &str) -> Result<(), Failure> {
         let payload = json!({
             "termsOfServiceAgreed": true,
@@ -306,8 +285,6 @@ impl<'a> Session<'a> {
         Ok((order_url, json(&response, &url)?))
     }
 
-    /// Proves control of one name with the plan's challenge type, unless the account already
-    /// has (a valid authorization is reused).
     async fn authorize(
         &mut self,
         url: &Url,
@@ -371,7 +348,6 @@ impl<'a> Session<'a> {
         Err(format!("{wanted} validation of {name} failed: {reason}").into())
     }
 
-    /// POST-as-GET (RFC 8555 section 6.3), with the response's `Retry-After`.
     async fn get<T: DeserializeOwned>(
         &mut self,
         url: &Url,
@@ -380,9 +356,6 @@ impl<'a> Session<'a> {
         Ok((json(&response, url)?, response.retry_after))
     }
 
-    /// Fetches `url` again until `done` holds, starting from `current`: the resource as the
-    /// CA last answered it, with that answer's `Retry-After`. Each fetch waits as the answer
-    /// before it asked.
     async fn poll<T: DeserializeOwned>(
         &mut self,
         url: &Url,
@@ -394,7 +367,6 @@ impl<'a> Session<'a> {
         while !done(&value) {
             let wait = retry_after.unwrap_or(POLL_MIN).max(POLL_MIN);
             if Instant::now() + wait > deadline {
-                // The next order waits as long as the CA asked this one to.
                 return Err(Failure {
                     message: format!(
                         "{url}: still in progress, and the CA asks to wait {}s more, past the \
@@ -411,8 +383,6 @@ impl<'a> Session<'a> {
         Ok(value)
     }
 
-    /// A signed request. A `badNonce` rejection is sent again with the nonce it carried; any
-    /// other error status is the CA's problem document as a failure.
     async fn post(&mut self, url: &Url, payload: &str) -> Result<Response, Failure> {
         for attempt in 1.. {
             let nonce = match self.nonce.take() {
@@ -448,20 +418,11 @@ impl<'a> Session<'a> {
     }
 }
 
-/// Fuzz entry points; not part of the API.
 #[cfg(feature = "internals")]
 pub mod harness {
     use super::super::http::{check_url, parse_response};
     use super::*;
 
-    /// A response from an ACME server, read to the end of the connection. The first byte
-    /// says whether it answers a HEAD (bit 0), which document its body should be (bits 4
-    /// and 5), and the chunk size its body is framed again with (bits 1 to 3).
-    ///
-    /// A body is never more than the bytes it came in, and framed again by length or by
-    /// chunks it reads back the same. Every URL the client would follow, from the documents
-    /// or the `Location`, is checked as [`check_url`] says, and a nonce it would send is
-    /// base64url.
     pub fn response_input(data: &[u8]) {
         let Some((&options, bytes)) = data.split_first() else {
             return;
@@ -543,7 +504,6 @@ mod tests {
         list.iter().map(|n| Box::from(*n)).collect()
     }
 
-    /// A chain for `names` signed by the key of `key_pem`.
     fn chain(key_pem: &str, names: &[&str]) -> Vec<u8> {
         let der = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
         let key = rcgen::KeyPair::try_from(&der).unwrap();

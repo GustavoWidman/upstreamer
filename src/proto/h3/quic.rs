@@ -1,15 +1,7 @@
-//! What HTTP/3 asks of QUIC (RFC 9114 section 2): streams of bytes in order, each ended or
-//! aborted with an error code, and a connection that closes with one.
-//!
-//! The layer is written against [`Quic`], [`RecvStream`] and [`SendStream`], implemented here by
-//! the core's QUIC connections ([`crate::net::quic`]). The fuzz harness implements them over
-//! memory, so it drives the same code.
-
 use crate::net::quic;
 pub(crate) use crate::net::quic::Gone;
 use bytes::Bytes;
 
-/// The error codes this side sends (RFC 9114 section 8.1, RFC 9204 section 6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Code {
     NoError = 0x100,
@@ -36,49 +28,29 @@ impl From<Code> for quinn_proto::VarInt {
     }
 }
 
-/// The receiving side of a stream.
 pub(crate) trait RecvStream {
-    /// Up to two chunks in order, once any arrive. The second may be empty.
-    /// Returns `None` at the end of the stream.
     async fn read(&mut self) -> Result<Option<[Bytes; 2]>, Gone>;
-    /// Asks the peer to send no more (STOP_SENDING, RFC 9000 section 3.5) and gives up what
-    /// has arrived unread.
     fn stop(&mut self, code: Code);
 }
 
-/// The sending side of a stream.
 pub(crate) trait SendStream {
-    /// Hands `bytes` to the stream, once the peer's flow control lets them in.
     async fn write(&mut self, bytes: Bytes) -> Result<(), Gone>;
-    /// Writes at least the head, returning any of the last `body` bytes still waiting
-    /// for credit. The body gets its own timeout once the head is out.
     async fn write_head(&mut self, bytes: Bytes, _body: usize) -> Result<Bytes, Gone> {
         self.write(bytes).await?;
         Ok(Bytes::new())
     }
-    /// Resolves once the peer takes no more of the stream, or the connection is over. For the
-    /// task that writes the stream.
     fn given_up(&self) -> impl Future<Output = ()> + use<Self>;
-    /// Ends the stream after what was written.
     fn finish(&mut self) -> Result<(), Gone>;
-    /// Abandons the stream and what of it is not delivered (RESET_STREAM, RFC 9000
-    /// section 3.2).
     fn reset(&mut self, code: Code);
 }
 
-/// A QUIC connection, as its server.
 pub(crate) trait Quic: 'static {
     type RecvStream: RecvStream + 'static;
     type SendStream: SendStream + 'static;
-    /// The next bidirectional stream the client opens. The streams come in the order of
-    /// their ids, each once.
     async fn accept_bi(&self) -> Result<(Self::SendStream, Self::RecvStream), Gone>;
-    /// The next unidirectional stream the client opens.
     async fn accept_uni(&self) -> Result<Self::RecvStream, Gone>;
     async fn open_uni(&self) -> Result<Self::SendStream, Gone>;
-    /// Closes the connection with `code`, unless it is closed already.
     fn close(&self, code: Code);
-    /// Whether the connection is closed: by either side, or by its idle timeout.
     fn is_closed(&self) -> bool;
 }
 
@@ -145,7 +117,6 @@ impl Quic for quic::Connection {
 pub(crate) struct Receiving<R: RecvStream> {
     recv: R,
     next: Bytes,
-    /// The stream ended, or was reset or stopped: nothing is left to stop.
     over: bool,
 }
 
@@ -177,7 +148,6 @@ impl<R: RecvStream> Receiving<R> {
         }
     }
 
-    /// Stops the stream with `code`, unless it is over.
     pub fn stop(&mut self, code: Code) {
         if !self.over {
             self.over = true;
@@ -196,7 +166,6 @@ impl<R: RecvStream> Drop for Receiving<R> {
 /// the stream: a response cut short must not look complete.
 pub(crate) struct Sending<S: SendStream> {
     send: S,
-    /// Finished or reset.
     over: bool,
 }
 
@@ -232,7 +201,6 @@ impl<S: SendStream> Sending<S> {
         Ok(())
     }
 
-    /// Resets the stream with `code`, unless it is finished or reset.
     pub fn reset(&mut self, code: Code) {
         if !self.over {
             self.over = true;

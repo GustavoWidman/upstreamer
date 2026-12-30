@@ -1,19 +1,3 @@
-//! Bodies. Closed enums rather than a `dyn Body` stream, because each downstream protocol has a
-//! different cheapest way to move each kind of body, and the driver picks it by matching:
-//!
-//! | body \ downstream | h1 cleartext                   | h1 userspace TLS | h2 / h3          |
-//! |-------------------|--------------------------------|------------------|------------------|
-//! | `Bytes`           | one writev with the head       | encrypt + write  | DATA frames      |
-//! | `File`            | sendfile(2)                    | pread + write    | pread -> DATA    |
-//! | `Upstream`        | relay in place, raw framing    | relay            | dechunk -> DATA  |
-//! |                   | (or splice(2))                 |                  |                  |
-//! | `Cached`          | pieces, each written whole     | same             | pieces -> DATA   |
-//! | `Filling`         | dechunk, copy for the cache    | same             | same             |
-//! | `Sliced`          | those of its slices, in turn   | same             | same             |
-//! | `Encoded`         | compress chunks, flush each    | same             | same             |
-//!
-//! Nothing is ever buffered whole: a chunk read is a chunk written (event streams included).
-
 use crate::cache::{Filling, Slices};
 use crate::encode::EncodedBody;
 use crate::files::FileBody;
@@ -30,22 +14,15 @@ pub(crate) enum Body {
     Bytes(Bytes),
     File(FileBody),
     Upstream(UpstreamBody),
-    /// The body of a response stored in memory, of more than [`PIECE`] bytes.
     Cached(Bytes),
-    /// An upstream body that the response cache keeps a copy of.
     Filling(Box<Filling>),
-    /// The part of a file that a response is of, whose bytes come from more than one place.
     Sliced(Box<Slices>),
     Encoded(Box<EncodedBody>),
 }
 
-/// How much of a large body in memory a writer is given at a time: what TLS seals in one go.
 pub(crate) const PIECE: usize = 64 * 1024;
 
 impl Body {
-    /// Exact length when known up front (Content-Length on h1, content-length on h2/h3).
-    /// `None` for a body whose end only its own framing shows: a chunked or close-delimited
-    /// upstream body, and every compressed stream.
     pub fn len(&self) -> Option<u64> {
         match self {
             Body::Empty => Some(0),
@@ -59,9 +36,6 @@ impl Body {
         }
     }
 
-    /// Generic path (h2, h3, userspace TLS, compression input): the next chunk, or `None` at
-    /// the end. For `Upstream`, the pooled connection goes back to the core's pool when the
-    /// end is reached cleanly, and is closed when the read fails.
     pub async fn next_chunk(&mut self, core: &Core) -> io::Result<Option<Bytes>> {
         match self {
             Body::Empty => Ok(None),
@@ -93,17 +67,11 @@ impl Body {
                 self.filled(core, ended);
                 next
             }
-            // These read their input through this function again; the box breaks the cycle in the
-            // future's type.
             Body::Sliced(slices) => Box::pin(slices.next(core, None)).await,
             Body::Encoded(encoded) => Box::pin(encoded.next_chunk(core)).await,
         }
     }
 
-    /// [`Body::next_chunk`] for a writer that keeps each chunk after the write (h3: quinn holds
-    /// stream data until the client acknowledges it). An origin's chunk is then never a slice
-    /// of the buffer its connection reads into next: see [`UpstreamBody::next_kept`].
-    /// `own` holds the buffers an origin's body is read into from one call to the next.
     pub async fn next_kept_chunk(
         &mut self,
         core: &Core,
@@ -124,14 +92,12 @@ impl Body {
         }
     }
 
-    /// Finishes the body the cache keeps a copy of, once it has `ended`.
     fn filled(&mut self, core: &Core, ended: bool) {
         if ended && let Body::Filling(filling) = std::mem::replace(self, Body::Empty) {
             filling.body.finish(core);
         }
     }
 
-    /// Passes on what an upstream body's read gave, finishing the body at its end or failure.
     fn upstream_end(
         &mut self,
         core: &Core,
@@ -146,8 +112,6 @@ impl Body {
     }
 }
 
-/// The next piece of a file body, read on the core thread: file roots and the response cache are
-/// on local disks, and most reads come from the page cache.
 fn read_file(file: &mut FileBody) -> io::Result<Option<Bytes>> {
     let left = file.range.end - file.range.start;
     if left == 0 {
@@ -159,11 +123,6 @@ fn read_file(file: &mut FileBody) -> io::Result<Option<Bytes>> {
     Ok(Some(chunk.freeze()))
 }
 
-/// The request body as the downstream protocol delivers it. Borrowed from the h1 connection
-/// for the duration of `pipeline::handle` (h1 has one request in flight, so the connection's
-/// reader is lent, not shared), from the h2 connection for the life of the stream's work
-/// (the stream's queue is the connection's), and from the h3 request stream for the duration
-/// of `pipeline::handle`.
 pub(crate) enum RequestBody<'a> {
     Empty,
     H1(H1Body<'a>),
@@ -172,7 +131,6 @@ pub(crate) enum RequestBody<'a> {
 }
 
 impl RequestBody<'_> {
-    /// The body's length, when the request declared one.
     pub fn len(&self) -> Option<u64> {
         match self {
             RequestBody::Empty => Some(0),
@@ -182,8 +140,6 @@ impl RequestBody<'_> {
         }
     }
 
-    /// The body of a request without content, for one of several attempts to forward it: the
-    /// connection it came on still shows when the client leaves.
     pub fn lend(&mut self) -> RequestBody<'_> {
         match self {
             RequestBody::H1(H1Body { io, buf, state }) => {
@@ -193,10 +149,6 @@ impl RequestBody<'_> {
         }
     }
 
-    /// Resolves once an HTTP/1.1 client has closed its side of the connection, for whoever makes
-    /// a request without content wait longer than usual ([`WATCH_CLIENT_AFTER`]). Never for
-    /// another request: the bytes that come next are its body, or the connection has a driver
-    /// that drops the request.
     pub async fn client_left(&mut self) {
         match self {
             RequestBody::H1(H1Body { io, buf, state }) if state.is_empty() => {
@@ -208,8 +160,6 @@ impl RequestBody<'_> {
         }
     }
 
-    /// Whether the request can be sent again after a failed upstream attempt: only while
-    /// none of its body was consumed, which holds for a request without a body.
     pub fn replayable(&self) -> bool {
         match self {
             RequestBody::Empty => true,
@@ -218,7 +168,6 @@ impl RequestBody<'_> {
         }
     }
 
-    /// The next piece of body data, without framing; `None` at the end.
     pub async fn next_chunk(&mut self) -> io::Result<Option<Bytes>> {
         match self {
             RequestBody::Empty => Ok(None),
@@ -229,30 +178,16 @@ impl RequestBody<'_> {
     }
 }
 
-/// What a request body may still carry under a `maxBody` limit. The one place that counts:
-/// whoever forwards the body shows each piece here before sending it on.
-///
-/// Only a body of undeclared length is counted. A declared length is compared with the limit
-/// before an origin is picked ([`Allowance::admits`]), and the protocol layer holds the body
-/// to it.
-///
-/// The trailers of a chunked body are cut off where clients may not send every field
-/// ([`Allowance::drop_trailers`]).
 pub(crate) struct Allowance {
-    /// `None`: nothing is counted.
     left: Option<u64>,
-    /// Where the raw bytes of an HTTP/1.1 chunked body stand in its chunk syntax.
     chunks: Chunked,
-    /// Cut the trailers of a chunked body.
     cuts: bool,
 }
 
-/// The body carries more than its limit.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct TooLarge;
 
 impl Allowance {
-    /// Whether `body` may be forwarded under `limit` as far as its declared length says.
     pub fn admits(limit: Option<u64>, body: &RequestBody<'_>) -> bool {
         limit.is_none_or(|limit| body.len().is_none_or(|len| len <= limit))
     }
@@ -265,12 +200,10 @@ impl Allowance {
         }
     }
 
-    /// Cuts the trailers of an HTTP/1.1 body, which has no others than those of its chunk syntax.
     pub fn drop_trailers(&mut self, body: &H1Body<'_>) {
         self.cuts = body.state.track.remaining().is_none();
     }
 
-    /// Counts a piece of body data.
     #[inline]
     pub fn data(&mut self, piece: &[u8]) -> Result<(), TooLarge> {
         match self.left {
@@ -279,14 +212,11 @@ impl Allowance {
         }
     }
 
-    /// Counts the data in a piece of an HTTP/1.1 body as it is on the wire: chunk sizes,
-    /// extensions and trailers are free. Returns what of it may go on.
     #[inline]
     pub fn raw<'p>(&mut self, piece: &'p [u8]) -> Result<&'p [u8], TooLarge> {
         if self.left.is_none() && !self.cuts {
             return Ok(piece);
         }
-        // The body's own tracker took these bytes, so they are valid chunk syntax.
         let (data, chunks) = self.chunks.measure(piece).map_err(|_| TooLarge)?;
         self.spend(data)?;
         Ok(match self.cuts {
@@ -295,7 +225,6 @@ impl Allowance {
         })
     }
 
-    /// What ends an HTTP/1.1 body in place of the trailers that were cut.
     pub fn end(&self) -> &'static [u8] {
         match self.cuts {
             true => b"\r\n",

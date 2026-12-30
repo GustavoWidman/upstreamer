@@ -1,32 +1,3 @@
-//! Prometheus metrics. Collection is on only while some site has a `metrics` step.
-//!
-//! # Collection: plain memory on the core, no atomic, no lock
-//!
-//! Counters a request touches belong to the `CoreSnapshot` it runs under ([`Counters`], cells
-//! laid out by [`Layout`]). A reload never re-indexes anything and never misattributes a
-//! request that started before it: the old snapshot keeps counting until its last request
-//! ends, then its `Drop` folds its counts into the core's [`Retired`] totals, keyed by label.
-//! Per-connection facts are [`ConnCounters`] on the `Core` itself.
-//!
-//! # Publication: once a second, off the request path
-//!
-//! The core's 1 s clock tick sums its retired totals and every live snapshot's counters by
-//! label, and copies them with its connection counters into its slot of the [`Hub`], which
-//! only that tick and a scrape lock. A count is visible to a scrape at most one second after
-//! its request ended; a long tunnel's snapshot is live, and published, until it closes.
-//!
-//! # Exposition: the `metrics` step
-//!
-//! Whatever core takes the scrape publishes its own counts first, then sums the slots by
-//! label, reads the shared health cells, the limit tables and the process's own figures, and
-//! writes the text format (`render::SERIES` lists every family).
-//!
-//! # Cardinality, bounded by the config
-//!
-//! Request series: (site, nearest named step, status class). Upstream series: one per origin
-//! label the config names, one per discovery source (its origins aggregate there). Limits:
-//! one per `limit` step. Listeners: derived from sites. `upstreamer check` prints the count.
-
 mod counters;
 mod render;
 
@@ -42,11 +13,8 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-/// One per process, made by the control thread. Every generation that collects metrics carries
-/// the same `Arc`, so nothing about it depends on the plan.
 pub(crate) struct Hub {
     cores: Box<[Mutex<Published>]>,
-    /// Written by the control thread: generation, reload results, discovery state.
     control: Mutex<Control>,
     started: std::time::SystemTime,
 }
@@ -56,12 +24,10 @@ pub(crate) struct Control {
     pub generation: u64,
     pub reloads_ok: u64,
     pub reloads_rejected: u64,
-    /// Per discovery source: label, endpoints, synced.
     pub sources: Vec<(Arc<str>, usize, bool)>,
 }
 
 impl Hub {
-    /// A hub with a slot for each of `cores` cores.
     pub fn new(cores: usize) -> Arc<Hub> {
         Arc::new(Hub {
             cores: (0..cores).map(|_| Mutex::default()).collect(),
@@ -70,18 +36,15 @@ impl Hub {
         })
     }
 
-    /// The control thread's facts, updated after each reload and discovery change.
     pub fn control(&self) -> std::sync::MutexGuard<'_, Control> {
         self.control.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 thread_local! {
-    /// The core's scrape buffer, kept between scrapes.
     static SCRAPE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The `metrics` terminal: the exposition of every core as a local `200`.
 pub(crate) fn serve(core: &Core, snap: &CoreSnapshot, ex: &mut Exchange) -> Response {
     let Some(counters) = &snap.metrics else {
         return pipeline::bare(ex, Status::NOT_FOUND);
@@ -114,13 +77,10 @@ pub(crate) fn serve(core: &Core, snap: &CoreSnapshot, ex: &mut Exchange) -> Resp
     }
 }
 
-/// Called from the core's 1 s tick while its snapshot collects metrics.
 pub(crate) fn publish(core: &Core) {
     counters::publish(core);
 }
 
-/// The most series a plan exposes, for `upstreamer check`: every label set the plan can
-/// produce, each histogram counted with its buckets, sum and count.
 pub(crate) fn series(plan: &Plan) -> usize {
     use counters::{BUCKETS, CLASSES};
     let histogram = BUCKETS + 2;
@@ -142,7 +102,6 @@ pub(crate) fn series(plan: &Plan) -> usize {
         })
         .sum();
     let sources = plan.sources.len() * 2;
-    // By result for each route, then the store's own five.
     let results = CacheResult::ALL.len();
     let cache = plan
         .cache
@@ -153,7 +112,6 @@ pub(crate) fn series(plan: &Plan) -> usize {
     routes + limits + cache + auth + origins + listeners + sources + render::FIXED_SERIES
 }
 
-/// Entry points for `benches/metrics.rs`; not part of the API.
 #[cfg(feature = "internals")]
 pub mod bench {
     use super::counters::{Counters, Layout, Published, Retired};
@@ -176,7 +134,6 @@ pub mod bench {
         }
     }
 
-    /// A plan with `routes` named proxy routes, each to an origin of its own.
     fn plan(routes: usize) -> Plan {
         let mut steps: Vec<serde_json::Value> = vec![
             serde_json::json!({"name": "scrape", "when": {"path": "/metrics"}, "metrics": {}}),
@@ -194,7 +151,6 @@ pub mod bench {
         }))
     }
 
-    /// One snapshot's counters, as a request sees them.
     pub struct Requests {
         counters: Counters,
         slot: RouteSlot,
@@ -214,7 +170,6 @@ pub mod bench {
             }
         }
 
-        /// What `observe::finish` counts for a proxied request.
         #[inline]
         pub fn count(&self, took: Duration) {
             self.counters.request(self.slot, Status::OK, took);
@@ -229,7 +184,6 @@ pub mod bench {
         }
     }
 
-    /// A hub whose cores published counts for every series of a plan with `routes` routes.
     pub struct Scrape {
         layout: Arc<Layout>,
         hub: Arc<super::Hub>,
@@ -279,7 +233,6 @@ pub mod bench {
             }
         }
 
-        /// Renders one scrape; returns its length in bytes.
         pub fn render(&mut self) -> usize {
             self.out.clear();
             super::render::render(
@@ -296,7 +249,6 @@ pub mod bench {
             self.out.len()
         }
 
-        /// The sample lines of the last scrape.
         pub fn samples(&self) -> usize {
             self.out
                 .split(|&b| b == b'\n')
@@ -324,7 +276,6 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
-    /// An origin that answers every request with `200` and a two-byte body.
     fn origin() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -353,8 +304,6 @@ mod tests {
         addr
     }
 
-    /// A site named `t` on `listen`: `/metrics` scrapes, `/api` proxies to `origin`, anything
-    /// else answers `ok` under the step name `web`.
     fn config(listen: SocketAddr, origin: SocketAddr, web: &str) -> serde_json::Value {
         serde_json::json!({
             "version": 1,
@@ -404,8 +353,6 @@ mod tests {
         }
     }
 
-    /// The families (name to type) and samples of a text exposition. Panics on a line the
-    /// format does not allow, a sample of no declared family, or a series given twice.
     fn parse(text: &str) -> (HashMap<String, String>, Vec<Sample>) {
         let mut types = HashMap::new();
         let mut samples: Vec<Sample> = Vec::new();
@@ -482,8 +429,6 @@ mod tests {
             .sum()
     }
 
-    /// The histogram of `name` for the labels `filter` selects: checks its buckets are
-    /// cumulative and end in `+Inf` equal to `_count`, and returns the count.
     fn histogram_count(samples: &[Sample], name: &str, filter: impl Fn(&Sample) -> bool) -> f64 {
         let buckets: Vec<&Sample> = samples
             .iter()
@@ -519,8 +464,6 @@ mod tests {
                 "proxy": "http://127.0.0.1:3" }),
         );
         let two = super::series(&plan_from(1, &more));
-        // A route: five classes and a 14-bucket histogram with its sum and count. An origin:
-        // five classes, five causes, a histogram, health, in-flight and retries.
         assert_eq!(two - one, (5 + 16) + (5 + 5 + 16 + 3));
     }
 
@@ -655,8 +598,6 @@ mod tests {
         assert_eq!(accepted, 2.0, "both connections were accepted");
     }
 
-    /// An origin that closes every connection it accepts before reading it, and the count of
-    /// connections it accepted.
     fn closing_origin() -> (SocketAddr, Arc<AtomicU64>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -757,7 +698,6 @@ mod tests {
                             proxied.fetch_add(1, Ordering::Relaxed);
                         }
                         n += 1;
-                        // A new connection now and then, so connections span generations.
                         if n.is_multiple_of(97) {
                             conn = connect(listen);
                         }
@@ -842,7 +782,6 @@ mod tests {
             }
         };
         warm(&mut conn);
-        // The first ticks size what each tick reuses.
         std::thread::sleep(Duration::from_millis(2_200));
         warm(&mut conn);
         let counted = counted_section_after(|| {
@@ -854,7 +793,6 @@ mod tests {
             request(&mut conn, "/api");
             request(&mut conn, "/");
         }
-        // A tick runs, and the next request shows what it allocated.
         std::thread::sleep(Duration::from_millis(1_200));
         request(&mut conn, "/");
         let after = served(listen.port(), 0).allocations;

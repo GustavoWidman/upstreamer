@@ -1,12 +1,3 @@
-//! Origin health: the shared cell, passive outcomes, and active probes.
-//!
-//! Time is the health clock: whole seconds since process start (`runtime::Clock::mono`), so
-//! every core compares the same numbers and a wall-clock jump cannot extend an ejection.
-//!
-//! Passive checks count consecutive failed attempts per core (`OriginLocal::fails`, a `Cell`);
-//! the core that reaches `maxFails` ejects the origin for every core. Active checks run on one
-//! core per origin (`Origin::probe_core`), which alone writes the probe verdict.
-
 use crate::log::{info, warning};
 use crate::msg::{Method, ResponseHead, Status};
 use crate::plan::{OriginId, OriginKey, PassivePlan, ProbePlan};
@@ -24,39 +15,27 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// Ejections in a row past which the cooldown stops doubling: 8x.
 const MAX_DOUBLINGS: u8 = 3;
 
-/// One origin's health, shared by every core and carried across epochs by origin identity.
-/// 64-byte aligned: a write (a health transition, rare) invalidates no other origin's line.
 #[repr(align(64))]
 #[derive(Debug, Default)]
 pub(crate) struct Health {
-    /// Health-clock second until which passive checks keep the origin out. Written with
-    /// `fetch_max` by any core, so concurrent ejections commute and a shorter one never
-    /// shortens a longer one.
     ejected_until: AtomicU32,
-    /// Consecutive ejections, for the doubling cooldown; reset by the first success once an
-    /// ejection is over.
     ejections: AtomicU8,
-    /// The last probe verdict. Written only by the origin's probing core.
     probe_down: AtomicBool,
 }
 
 impl Health {
-    /// Two relaxed loads; no write.
     #[inline]
     pub fn eligible(&self, now: u32) -> bool {
         !self.probe_down.load(Ordering::Relaxed) && !self.ejected(now)
     }
 
-    /// Whether passive checks keep the origin out at `now`. One relaxed load.
     #[inline]
     pub fn ejected(&self, now: u32) -> bool {
         self.ejected_until.load(Ordering::Relaxed) > now
     }
 
-    /// The health-clock second an ejection ends; at or before now when there is none.
     pub fn ejected_until(&self) -> u32 {
         self.ejected_until.load(Ordering::Relaxed)
     }
@@ -65,14 +44,10 @@ impl Health {
         self.probe_down.load(Ordering::Relaxed)
     }
 
-    /// A probe verdict. Called only by the origin's probing core.
     pub(crate) fn set_probe(&self, down: bool) {
         self.probe_down.store(down, Ordering::Relaxed)
     }
 
-    /// Ejects until `now + cooldown * 2^min(ejections, 3)`, unless an ejection is running.
-    /// Returns whether this one started: only that one counts toward the doubling, so cores
-    /// ejecting the same outage at once double it once.
     fn eject(&self, now: u32, cooldown: u32) -> bool {
         if self.ejected(now) {
             return false;
@@ -88,8 +63,6 @@ impl Health {
         fresh
     }
 
-    /// A success: ends the doubling once the ejection it followed is over. One relaxed load
-    /// while nothing was ejected.
     #[inline]
     fn succeeded(&self, now: u32) {
         if self.ejections.load(Ordering::Relaxed) != 0 && !self.ejected(now) {
@@ -98,23 +71,13 @@ impl Health {
     }
 }
 
-/// How one attempt ended, as far as health is concerned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// A response head with a status not in `fail_statuses`.
     Answered,
-    /// Connect refused or timed out, TLS failed, reset or EOF before the head,
-    /// response-header timeout, or a status in `fail_statuses`.
     Failed,
-    /// The client went away, or the attempt was not the origin's fault: not counted.
     Neutral,
 }
 
-/// Records an attempt's outcome on this core. `Answered` clears the core's consecutive
-/// failure count (a `Cell` store, skipped when already 0) and, after an ejection is over, the
-/// doubling. `Failed` increments the count and, at `max_fails`, ejects the origin for every
-/// core and resets the count. Ejection always happens; what happens when every member is
-/// ejected is decided in one place, `balance::pick`. Without `passive`, nothing is counted.
 #[inline]
 pub(crate) fn observe(
     origin: &Origin,
@@ -153,19 +116,8 @@ pub(crate) fn observe(
     }
 }
 
-/// Probes running at once on one core, at most.
 const MAX_PROBES: usize = 16;
 
-/// The probe loop of one core, spawned next to the pool sweeper. It reads the core's
-/// snapshot at least once a second and probes each origin whose `probe_core` is this core and
-/// whose interval (shortened by up to 10% at random, so probes of many origins spread out) has
-/// passed, at most 16 at a time, each in its own local task: [`crate::proxy::dial`] with the
-/// probe timeout (so DNS, TLS and session resumption are the ones requests use), write
-/// `ProbePlan::request`, read the head with the h1 codec, close. Consecutive results live
-/// here, keyed by identity, so an epoch change keeps them. A verdict change writes
-/// `probe_down` and logs once. An origin the new epoch no longer probes here has its verdict
-/// withdrawn: the health cell outlives the check, and a stale `probe_down` would keep the
-/// origin out of every pool for good.
 pub(crate) async fn probe_loop(core: Rc<Core>) {
     let mut streaks: HashMap<OriginKey, Streak> = HashMap::new();
     let done: Rc<RefCell<Vec<(OriginKey, bool)>>> = Rc::default();
@@ -191,7 +143,6 @@ pub(crate) async fn probe_loop(core: Rc<Core>) {
             streaks.retain(|key, streak| {
                 let probed = mine.contains_key(key);
                 if !probed {
-                    // A verdict no probe stands behind any more keeps nobody out.
                     streak.health.set_probe(false);
                 }
                 probed
@@ -271,7 +222,6 @@ fn probe_of(origin: &Origin) -> &ProbePlan {
         .expect("only origins with a probe are probed")
 }
 
-/// One probe of origin `id`: whether it answered a status in `expect` within the timeout.
 async fn run_probe(core: &Core, up: &Upstreams, id: OriginId) -> bool {
     let plan = probe_of(up.origin(id));
     let attempt = async {
@@ -308,10 +258,8 @@ async fn run_probe(core: &Core, up: &Upstreams, id: OriginId) -> bool {
         .unwrap_or(false)
 }
 
-/// The probing core's record of one origin.
 struct Streak {
     health: Arc<Health>,
-    /// Consecutive passes and failures; one of them is always 0.
     passes: u8,
     fails: u8,
     due: Instant,
@@ -319,7 +267,6 @@ struct Streak {
 }
 
 impl Streak {
-    /// Counts a result; `Some(down)` when the verdict changes.
     fn record(&mut self, passed: bool, plan: &ProbePlan) -> Option<bool> {
         let down = self.health.probe_down();
         if passed {
@@ -334,7 +281,6 @@ impl Streak {
     }
 }
 
-/// xorshift64* for probe jitter.
 struct Rng(u64);
 
 impl Rng {
@@ -353,7 +299,6 @@ impl Rng {
         self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
     }
 
-    /// A uniformly random part of `d`.
     fn fraction_of(&mut self, d: Duration) -> Duration {
         d.mul_f64((self.next() >> 11) as f64 / (1u64 << 53) as f64)
     }

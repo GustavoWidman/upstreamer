@@ -1,22 +1,10 @@
-//! Random bytes for what rustls draws itself: the server random, and a ticket's nonce and age
-//! mask.
-//!
-//! aws-lc mixes 32 fresh bytes of the processor's own generator into every draw, however short,
-//! which takes a few thousand cycles. rustls draws 4 to 32 bytes three times a handshake. They
-//! come out of one longer draw here, which each thread keeps and erases as it hands it out.
-//!
-//! Keys, signatures and the nonces tickets are sealed under do not: aws-lc draws those for
-//! itself, one by one.
-
 use rustls::crypto::{GetRandomFailed, SecureRandom};
 use std::cell::RefCell;
 use zeroize::Zeroize;
 
-/// Handed to rustls as the provider's source of random bytes.
 #[derive(Debug)]
 pub(super) struct Drawn;
 
-/// Enough for about seven handshakes.
 const DRAW: usize = 512;
 
 thread_local! {
@@ -28,7 +16,6 @@ thread_local! {
     };
 }
 
-/// What is left of a draw: `bytes[from..]`. The bytes before are zero.
 struct Left {
     bytes: [u8; DRAW],
     from: usize,
@@ -41,10 +28,8 @@ impl Drop for Left {
 }
 
 impl Left {
-    /// Moves the next bytes to `out`, from a new draw when too few are left.
     fn take(&mut self, out: &mut [u8]) -> Result<(), GetRandomFailed> {
         if out.len() > DRAW - self.from {
-            // A draw that fails leaves none, so no byte is handed out twice.
             self.from = DRAW;
             draw(&mut self.bytes)?;
             self.from = 0;
@@ -80,7 +65,6 @@ mod tests {
     #[test]
     fn no_bytes_are_handed_out_twice_or_kept() {
         let mut seen = HashSet::new();
-        // Past several draws, whose length is no multiple of these.
         for _ in 0..200 {
             for len in [32, 32, 4] {
                 let mut out = vec![0; len];

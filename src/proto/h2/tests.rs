@@ -1,6 +1,3 @@
-//! The engine against hand-built client frames (RFC 9113 layouts, RFC 7541 literals), and
-//! the driver's allocation count against a real client.
-
 use super::engine::{
     BUDGET_BURST, BUDGET_PER_SECOND, Begin, CONNECTION_WINDOW, MAX_HEADER_LIST, OUT_HIGH,
     STREAM_WINDOW,
@@ -24,10 +21,8 @@ const POST: [(&str, &str); 4] = [
     (":path", "/upload"),
 ];
 
-/// A request's fields.
 type Request = Vec<(&'static str, &'static str)>;
 
-/// What the server wrote, frame by frame.
 #[derive(Debug, PartialEq)]
 enum Sent {
     Headers {
@@ -69,7 +64,6 @@ fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// An HPACK integer with a 7-bit prefix (RFC 7541 5.1).
 fn length(out: &mut Vec<u8>, mut n: usize) {
     if n < 127 {
         return out.push(n as u8);
@@ -83,7 +77,6 @@ fn length(out: &mut Vec<u8>, mut n: usize) {
     out.push(n as u8);
 }
 
-/// A field block of literals without indexing and with raw strings (RFC 7541 6.2.2).
 fn block(fields: &[(&str, &str)]) -> Vec<u8> {
     let mut out = Vec::new();
     for (name, value) in fields {
@@ -147,7 +140,6 @@ struct Client {
 }
 
 impl Client {
-    /// A connection past both prefaces.
     fn new() -> Client {
         Client::with(128, 100)
     }
@@ -168,12 +160,10 @@ impl Client {
         self.session.feed(bytes)
     }
 
-    /// Feeds bytes that have to be handled without a connection error.
     fn ok(&mut self, bytes: &[u8]) -> Vec<Happened> {
         self.feed(bytes).expect("no connection error")
     }
 
-    /// Feeds a request and returns the slot it runs in, how it starts, and its head.
     fn open(
         &mut self,
         stream: u32,
@@ -192,14 +182,12 @@ impl Client {
         self.open(stream, &GET, true).0
     }
 
-    /// The slots marked ready since the last look.
     fn ready(&mut self) -> Vec<u32> {
         let mut slots = Vec::new();
         self.session.ready.take(|slot| slots.push(slot));
         slots
     }
 
-    /// What the server has written since the last look.
     fn sent(&mut self) -> Vec<Sent> {
         let written = self.session.written();
         let mut sent = Vec::new();
@@ -270,7 +258,6 @@ impl Client {
         sent
     }
 
-    /// Answers the request in `slot` with a head that promises `length` bytes.
     fn respond(&mut self, slot: u32, length: u64) {
         let engine = &mut self.session.engine;
         engine.send_head(
@@ -333,9 +320,6 @@ fn the_server_speaks_first_and_acknowledges_the_clients_settings() {
     assert!(client.sent().is_empty());
 }
 
-/// RFC 9218 2.1: "The value of SETTINGS_NO_RFC7540_PRIORITIES MUST be 0 or 1. Any value
-/// other than 0 or 1 MUST be treated as a connection error ... of type PROTOCOL_ERROR." This
-/// server sends the setting, and reads it as defined.
 #[test]
 fn no_rfc7540_priorities_is_0_or_1() {
     for value in [0, 1] {
@@ -554,9 +538,6 @@ fn malformed_requests_are_reset_and_the_connection_goes_on() {
     assert_eq!(head.path().as_bytes(), b"/");
 }
 
-/// RFC 9113 8.2.1: a field value that starts or ends with a space or a tab makes a request
-/// malformed, pseudo-header fields included, as a NUL, CR or LF anywhere does. Inside a value
-/// both are fine.
 #[test]
 fn whitespace_around_a_value_makes_a_request_malformed() {
     let padded: [(&str, Request); 6] = [
@@ -733,9 +714,6 @@ fn requests_that_cannot_be_routed_start_with_their_status() {
     );
 }
 
-/// RFC 9113 8.5: a CONNECT names the host and port to connect to in `:authority` and has
-/// neither `:scheme` nor `:path`; one that does not conform is malformed. One that does is a
-/// method this server does not implement (RFC 9110 9.1), as it serves no tunnel.
 #[test]
 fn a_connect_with_a_scheme_or_a_path_or_no_authority_is_malformed() {
     let connect = (":method", "CONNECT");
@@ -768,8 +746,6 @@ fn a_connect_with_a_scheme_or_a_path_or_no_authority_is_malformed() {
 fn a_block_that_expands_past_the_field_limit_is_answered_431_and_not_stored() {
     let mut client = Client::new();
     let mut bomb = block(&GET);
-    // A literal that enters the dynamic table (RFC 7541 6.2.1), then 2000 references to it
-    // (index 62): 6 KiB on the wire, 8 MiB decoded.
     bomb.push(0x40);
     length(&mut bomb, 5);
     bomb.extend_from_slice(b"x-big");
@@ -788,7 +764,6 @@ fn a_block_that_expands_past_the_field_limit_is_answered_431_and_not_stored() {
         head.fields.buf.len()
     );
 
-    // The table took the entry all the same: the next block may refer to it.
     let mut next = block(&GET);
     next.push(0xbe);
     let mut happened = client.ok(&frame(frame::HEADERS, flags, 3, &next));
@@ -807,7 +782,6 @@ fn response_data_waits_for_the_clients_windows() {
     client.respond(slot, 100_000);
     let mut body = Bytes::from(vec![7u8; 100_000]);
     assert!(!client.session.engine.send_data(slot, &mut body, true));
-    // Both windows start at 65,535 (RFC 9113 6.9.2), and no frame exceeds 16,384.
     let lens: Vec<_> = client.sent()[1..]
         .iter()
         .map(|sent| match sent {
@@ -820,7 +794,6 @@ fn response_data_waits_for_the_clients_windows() {
     assert_eq!(lens, [16_384, 16_384, 16_384, 16_383]);
     assert_eq!(client.session.engine.stalled_since(), Some(0));
 
-    // Window for the stream alone is not enough.
     client.ok(&window_update(1, 100_000));
     assert_eq!(client.ready(), [slot]);
     assert!(!client.session.engine.send_data(slot, &mut body, true));
@@ -854,7 +827,6 @@ fn a_new_initial_window_moves_the_window_of_open_streams() {
     client.sent();
     client.ready();
 
-    // 65,535 are used: a window of 0 leaves the stream 65,535 in debt (RFC 9113 6.9.2).
     client.ok(&settings(&[(4, 0)]));
     assert!(client.ready().is_empty());
     client.ok(&settings(&[(4, 70_000)]));
@@ -901,7 +873,6 @@ fn reading_a_request_body_gives_the_windows_back() {
     assert!(!begin.end_stream);
     let mut read = 0;
     let mut updates = Vec::new();
-    // 2.24 MB through a 1 MiB stream window and a 4 MiB connection window.
     for _ in 0..140 {
         client.ok(&data(1, 16_000, false));
         assert_eq!(client.ready(), [slot]);
@@ -915,7 +886,6 @@ fn reading_a_request_body_gives_the_windows_back() {
         stream,
         by: frames * 16_000,
     };
-    // Half a window at a time: 33 frames pass 512 KiB, 132 pass 2 MiB.
     assert_eq!(
         updates,
         [
@@ -944,8 +914,6 @@ fn data_past_a_window_is_a_flow_control_error() {
     assert_eq!(cancelled(&client.ok(&data(1, 1, false))), [slot]);
     assert_eq!(client.sent(), [reset(1, Reason::FlowControl)]);
 
-    // The connection's window fills with the unread bodies of open streams. What the
-    // reset stream had used comes back with the next update, due at half the window.
     let mut stream = 3;
     let mut received = 0;
     let failed = loop {
@@ -1007,7 +975,6 @@ fn data_has_to_add_up_to_the_declared_length() {
 fn padding_counts_against_the_windows_and_is_not_data() {
     let mut client = Client::new();
     let (slot, ..) = client.open(1, &POST, false);
-    // Pad length 3, "ab", three octets of padding (RFC 9113 6.1).
     let padded = frame(
         frame::DATA,
         frame::PADDED | frame::END_STREAM,
@@ -1036,7 +1003,6 @@ fn a_body_in_small_frames_is_queued_as_its_bytes_in_order() {
     for i in 0..1000 {
         push(&mut client, i as u8, 10);
     }
-    // A payload large enough to be queued as it was read, between small ones.
     push(&mut client, b'L', 9000);
     push(&mut client, b's', 3);
     client.ok(&data(1, 0, true));
@@ -1083,8 +1049,6 @@ fn trailers_end_a_request_body() {
     }
 }
 
-/// RFC 9113 8.2.2 and 8.2.1 hold for a trailer section as for a head: a connection-specific
-/// field, TE other than "trailers", or whitespace around a value makes the request malformed.
 #[test]
 fn trailers_with_connection_specific_fields_or_padded_values_are_malformed() {
     let bad = [
@@ -1121,7 +1085,6 @@ fn trailers_with_connection_specific_fields_or_padded_values_are_malformed() {
 #[test]
 fn trailers_that_expand_past_the_field_limit_are_a_stream_error() {
     let mut client = Client::new();
-    // A table entry with a 4000-byte name, then trailers that refer to it 4000 times.
     let mut first = block(&POST);
     first.push(0x40);
     length(&mut first, 4000);
@@ -1188,7 +1151,6 @@ fn frames_that_cost_more_than_they_carry_overdraw_the_budget() {
         client.open(1, &POST, false);
         let mut allowed = 0;
         let failed = loop {
-            // Each stream error resets a stream: keep one open.
             if what == "a stream error" && client.session.engine.streams() == 0 {
                 client.open(1 + 2 * allowed, &POST, false);
             }
@@ -1249,8 +1211,6 @@ fn a_field_block_in_many_frames_is_bounded_in_frames_and_bytes() {
     };
     assert_eq!((failed, allowed), (Reason::EnhanceYourCalm, BUDGET_BURST));
 
-    // A block of exactly 64 KiB is accepted (and answered 431: it decodes to more than
-    // the limit, counted with 32 bytes per field); a byte more ends the connection.
     let big = |last: usize| -> Vec<u8> {
         let fill = "v".repeat(16_000);
         let last = "v".repeat(last);
@@ -1304,8 +1264,6 @@ fn streams_past_the_limit_are_refused() {
 
 #[test]
 fn frames_on_closed_streams_are_told_from_frames_on_their_way() {
-    // Closed by both ends: more frames are an error (RFC 9113 5.1, closed), whether the
-    // stream still lingers or not.
     let answered = |streams: u32| {
         let mut client = Client::new();
         for stream in (1..2 * streams).step_by(2) {
@@ -1333,21 +1291,17 @@ fn frames_on_closed_streams_are_told_from_frames_on_their_way() {
             "{streams}"
         );
     }
-    // While the answer is under way, the stream alone is at fault (half-closed).
     let mut client = Client::new();
     let slot = client.get(1);
     assert_eq!(cancelled(&client.ok(&headers(1, &GET, true))), [slot]);
     assert_eq!(client.sent(), [reset(1, Reason::StreamClosed)]);
 
-    // Reset by the client: the same.
     let mut client = Client::new();
     client.get(1);
     client.ok(&rst_stream(1));
     client.ok(&data(1, 1, false));
     assert_eq!(client.sent(), [reset(1, Reason::StreamClosed)]);
 
-    // Reset from this side: the client's frames were on their way, and a field block
-    // among them still counts for the compression state.
     let mut client = Client::new();
     let mut bad = GET.to_vec();
     bad.push(("connection", "close"));
@@ -1374,7 +1328,6 @@ fn frames_on_closed_streams_are_told_from_frames_on_their_way() {
     };
     assert!(head.fields.live().any(|(n, v, _)| (n, v) == (b"k", b"v")));
 
-    // A stream number below one already used, never opened (RFC 9113 5.1.1).
     let mut client = Client::new();
     client.get(5);
     assert_eq!(
@@ -1394,17 +1347,14 @@ fn the_rest_of_a_request_is_dropped_after_its_answer_up_to_a_point() {
         client.sent();
     };
 
-    // A short rest is taken and dropped: no reset, and the stream ends as usual.
     answer(&mut client, 1);
     client.ok(&data(1, 1000, true));
     assert!(client.sent().is_empty());
 
-    // An invalid frame among it is still an error.
     answer(&mut client, 3);
     client.ok(&window_update(3, 0));
     assert_eq!(client.sent(), [reset(3, Reason::Protocol)]);
 
-    // A long rest is stopped (RFC 9113 8.1), and what was on its way is ignored.
     answer(&mut client, 5);
     for _ in 0..4 {
         client.ok(&data(5, 16_000, false));
@@ -1415,7 +1365,6 @@ fn the_rest_of_a_request_is_dropped_after_its_answer_up_to_a_point() {
     client.ok(&data(5, 16_000, true));
     assert!(client.sent().is_empty());
 
-    // So is the oldest of more unfinished requests than linger.
     let mut client = Client::new();
     for stream in [1, 3, 5, 7, 9, 11, 13, 15] {
         answer(&mut client, stream);
@@ -1441,7 +1390,6 @@ fn a_stream_that_finished_out_of_turn_does_not_keep_the_others_waiting() {
     let (first, second) = (client.get(1), client.get(3));
     client.respond(first, 70_000);
     client.respond(second, 10);
-    // The connection's window (65,535) runs out under the first; both wait for it.
     let mut body = Bytes::from(vec![1u8; 70_000]);
     let mut small = Bytes::from(vec![2u8; 10]);
     let engine = &mut client.session.engine;
@@ -1452,7 +1400,6 @@ fn a_stream_that_finished_out_of_turn_does_not_keep_the_others_waiting() {
 
     client.ok(&window_update(0, 100_000));
     assert_eq!(client.ready(), [first]);
-    // The second is polled first for another reason and finishes while still queued.
     let engine = &mut client.session.engine;
     assert!(engine.send_data(second, &mut small, true));
     engine.finish(second);
@@ -1461,7 +1408,6 @@ fn a_stream_that_finished_out_of_turn_does_not_keep_the_others_waiting() {
     assert_eq!(engine.streams(), 0);
 }
 
-/// Asserts that `sent` ends with a GOAWAY naming `last`, and holds no other GOAWAY.
 fn ends_with_goaway(sent: &[Sent], last: u32) {
     let goaways = sent
         .iter()
@@ -1606,7 +1552,6 @@ fn a_turn_given_to_a_stream_that_is_then_reset_passes_on() {
     let (first, second) = (client.get(1), client.get(3));
     client.respond(first, 70_000);
     client.respond(second, 10_000);
-    // The connection's window (65,535) runs out under the first; both wait for it.
     let mut one = Bytes::from(vec![1u8; 70_000]);
     let mut two = Bytes::from(vec![2u8; 10_000]);
     let engine = &mut client.session.engine;
@@ -1615,7 +1560,6 @@ fn a_turn_given_to_a_stream_that_is_then_reset_passes_on() {
     client.sent();
     client.ready();
 
-    // The window opens and the first stream is reset before it used its turn.
     let mut frames = window_update(0, 1 << 20);
     frames.extend_from_slice(&rst_stream(1));
     assert_eq!(cancelled(&client.ok(&frames)), [first]);
@@ -1632,8 +1576,6 @@ fn streams_opened_after_the_final_goaway_are_ignored_whatever_they_send() {
     engine.finish_shutdown();
     client.sent();
 
-    // Stream 3 was on its way: its request, its body and its trailers are dropped, and
-    // the open stream goes on (RFC 9113 6.8).
     assert!(client.ok(&headers(3, &POST, false)).is_empty());
     client.ok(&data(3, 1000, false));
     client.ok(&window_update(3, 1));
@@ -1646,7 +1588,6 @@ fn streams_opened_after_the_final_goaway_are_ignored_whatever_they_send() {
     assert!(client.sent().is_empty());
     assert_eq!(client.session.engine.streams(), 1);
 
-    // A connection error after that still names stream 1 as the last one served.
     assert_eq!(
         client.feed(&window_update(0, 0)).err(),
         Some(Reason::Protocol)
@@ -1669,8 +1610,6 @@ fn a_slow_reader_holds_only_what_is_still_queued() {
         responder.request(slot, &begin, &head);
     }
     responder.run(&mut client.session, true);
-    // The client takes 3000 bytes at a time: the streams refill the queue each time, so
-    // it is never empty until all four bodies (108 kB each) are out.
     let mut wire = Vec::new();
     while !client.session.engine.out.is_empty() {
         wire.extend_from_slice(&client.session.written_up_to(3000));
@@ -1707,7 +1646,6 @@ fn a_stream_without_window_for_too_long_is_reset() {
     engine.reset_stalled(-1, &mut stalled);
     assert!(stalled.is_empty(), "stalled since second 0");
 
-    // A byte of window is progress: the wait starts over.
     client.ok(&window_update(0, 1));
     client.ok(&window_update(1, 1));
     let engine = &mut client.session.engine;
@@ -1733,7 +1671,6 @@ fn a_client_that_does_not_read_gets_no_more_queued_than_the_high_mark() {
     client.ok(&window_update(0, 1 << 30));
     client.sent();
     let mut responder = Responder::default();
-    // Four requests whose answers are 108 kB each (the responder sizes by path).
     let path = [GET[0], GET[1], GET[2], (":path", "/123456789ab")];
     for stream in [1, 3, 5, 7] {
         let (slot, begin, head) = client.open(stream, &path, true);
@@ -1746,11 +1683,9 @@ fn a_client_that_does_not_read_gets_no_more_queued_than_the_high_mark() {
         "{queued} bytes queued"
     );
     assert!(client.session.engine.congested());
-    // Nothing is read from a client that takes nothing.
     assert!(client.ok(&ping()).is_empty());
     assert_eq!(client.session.engine.out.len(), queued);
 
-    // As the client reads, the streams take turns until all four are done.
     let mut got = [0usize; 8];
     let mut ended = 0;
     for _ in 0..100 {
@@ -1941,8 +1876,6 @@ fn stream_errors_reset_the_stream_alone() {
         assert_eq!(client.get(3), slot, "{what}: the connection goes on");
     }
 
-    // A stream that does not exist cannot be reset: the connection is at fault for an
-    // idle one, and a closed one is left alone.
     let self_dependent = frame(frame::PRIORITY, 0, 5, &[0, 0, 0, 5, 16]);
     assert_eq!(
         Client::new().feed(&self_dependent).err(),
@@ -1956,7 +1889,6 @@ fn stream_errors_reset_the_stream_alone() {
     client.ok(&self_dependent);
     assert!(client.sent().is_empty());
 
-    // HEADERS whose priority fields name the stream itself (RFC 9113 5.3.1).
     let mut client = Client::new();
     let mut payload = vec![0, 0, 0, 1, 16];
     payload.extend_from_slice(&block(&GET));
@@ -2016,7 +1948,6 @@ fn a_repeated_head_is_sent_as_the_same_small_block_and_others_are_not_mistaken_f
     }
     let mut client = Client::new();
     let mut stream = 1;
-    // Answers a request and returns the head a client decodes and the size of its block.
     let mut answer = |client: &mut Client, head: &Fields, length: u64, date: &[u8; 29]| {
         let slot = client.get(stream);
         stream += 2;
@@ -2056,13 +1987,9 @@ fn a_repeated_head_is_sent_as_the_same_small_block_and_others_are_not_mistaken_f
     assert!(sizes[0] > 50, "literals first: {sizes:?}");
     assert_eq!(sizes[2..], [6, 6, 6], "then one byte per field: {sizes:?}");
 
-    // A head that differs from the kept one in a single respect gets its own block, sent
-    // right after the kept block was used, and the first head still gets its own after it.
     let style = [PAGE[1], PAGE[2], ("content-type", "text/css")];
     let other_etag = [PAGE[0], ("etag", "\"v2\""), PAGE[2]];
-    // The same bytes, cut into name and value one byte earlier.
     let cut = [PAGE[0], PAGE[1], ("x-frame-option", "sDENY")];
-    // A field removed after it was added, as a site's header rule does: its bytes stay.
     let mut removed = head(&PAGE);
     removed.remove(&crate::msg::HeaderName::new("x-frame-options").unwrap());
     let variants = [
@@ -2120,8 +2047,6 @@ fn a_repeated_head_is_sent_as_the_same_small_block_and_others_are_not_mistaken_f
         assert_eq!(decoded, expected_head, "{what}");
     }
 
-    // A table size the client changes is announced once, in the next block (RFC 7541 4.2),
-    // however often the head before it was repeated: 3 bytes for a size of 1000.
     client.ok(&settings(&[(1, 1000)]));
     client.sent();
     let sizes: Vec<_> = (0..4)
@@ -2133,7 +2058,6 @@ fn a_repeated_head_is_sent_as_the_same_small_block_and_others_are_not_mistaken_f
         .collect();
     assert_eq!(sizes, [9, 6, 6, 6]);
 
-    // Without a table, every field is a literal again.
     client.ok(&settings(&[(1, 0)]));
     client.sent();
     for _ in 0..3 {
@@ -2160,7 +2084,6 @@ fn heads_that_differ_in_status_alone_are_told_apart() {
             other => panic!("{other:?}"),
         }
     };
-    // 200 and 404 are both in the static table: neither changes the encoder's.
     for _ in 0..4 {
         assert_eq!(answer(&mut client, Status::OK), "200");
     }
@@ -2183,8 +2106,6 @@ fn the_clients_table_size_limit_is_honoured() {
         let written = client.session.written();
         let frames = harness::frames(&written);
         let block = &frames[0].1;
-        // 0x20 is a table size update to 0 (RFC 7541 6.3), due in the first block after
-        // the setting; with no table, the field stays a literal (0x00 + name index 54).
         let expected: &[u8] = match stream {
             1 => &[0x20, 0x88, 0x0f, 0x27, 0x01, b'x'],
             _ => &[0x88, 0x0f, 0x27, 0x01, b'x'],
@@ -2193,16 +2114,12 @@ fn the_clients_table_size_limit_is_honoured() {
     }
 }
 
-/// What the connection's driver does in order, checked by the harness: the streams' work
-/// stops when the connection fails, so nothing is answered after a connection error, even
-/// by a stream that a frame of the same read had reset.
 #[test]
 fn a_connection_error_ends_the_work_of_every_stream() {
     let mut post = POST.to_vec();
     post.push(("content-length", "3"));
     let trailers = frame(frame::HEADERS, frame::END_HEADERS, 1, &block(&[POST[0]]));
     let oversized = [0, 0x40, 1, frame::DATA, 0, 0, 0, 0, 1];
-    // The request in one read; its body, the reset and the connection error in the next.
     let reads = [
         headers(1, &post, false),
         [data(1, 2, false), trailers, oversized.to_vec()].concat(),
@@ -2220,7 +2137,6 @@ mod any_client {
     use super::{GET, POST, frame};
     use proptest::prelude::*;
 
-    /// A frame a client might send: mostly well-formed, on a handful of streams.
     fn a_frame() -> impl Strategy<Value = Vec<u8>> {
         let stream = prop_oneof![Just(0u32), (0u32..6).prop_map(|n| 2 * n + 1), 0u32..12];
         let block = prop_oneof![
@@ -2274,9 +2190,6 @@ mod any_client {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(1500))]
 
-        /// Whatever a client sends, in whatever reads, and whether or not it reads the
-        /// answers: no panic, bounded output, whole frames, blocks that decode (the checks
-        /// are the harness's).
         #[test]
         fn frames_in_any_order_keep_the_engine_within_its_limits(
             frames in proptest::collection::vec(a_frame(), 0..60),
@@ -2292,9 +2205,6 @@ mod any_client {
             harness::frames_input(&input);
         }
 
-        /// Requests for a few resources over and over, between changes of the client's
-        /// table size: every response head decodes to what was sent (the harness checks),
-        /// whether it was encoded afresh or sent as the block kept from the last time.
         #[test]
         fn repeated_answers_decode_to_what_was_sent(
             steps in proptest::collection::vec(
@@ -2313,7 +2223,6 @@ mod any_client {
                     Ok(path) => {
                         let fields = [GET[0], GET[1], GET[2], (":path", paths[path])];
                         bytes.extend_from_slice(&super::headers(2 * n as u32 + 1, &fields, true));
-                        // Room for the answer, whatever its size.
                         bytes.extend_from_slice(&super::window_update(0, 1 << 20));
                     }
                     Err(size) => bytes.extend_from_slice(&super::settings(&[(1, size), (4, 1 << 20)])),
@@ -2348,7 +2257,6 @@ mod driver {
     use std::sync::Arc;
     use std::time::Instant;
 
-    /// One core with an HTTPS listener whose site answers every request with `hi`.
     fn generation(addr: std::net::SocketAddr) -> Arc<Generation> {
         let plan = plan_from(
             1,
@@ -2389,7 +2297,6 @@ mod driver {
         send
     }
 
-    /// Fields a browser sends with a navigation.
     const BROWSER: &[(&str, &str)] = &[
         (
             "user-agent",
@@ -2429,9 +2336,6 @@ mod driver {
         assert_eq!(got, b"hi");
     }
 
-    /// Allocations the core thread makes on a warm keep-alive connection: none per stream.
-    /// The few there are come with the clock: each new second's Date enters the response
-    /// table, whose buffers grow a handful of times before the table wraps.
     #[test]
     fn allocations_per_stream() {
         let addr = free_addr();
@@ -2474,9 +2378,6 @@ mod driver {
     }
 }
 
-/// The driver over a socket pair, against a client that grants no stream window: the work of
-/// each stream answers its head, then waits in its block for room to send the body until the
-/// client grants some, resets the stream or leaves.
 mod waiting_work {
     use super::{GET, frame, headers, rst_stream, settings, window_update};
     use crate::exchange::{ConnInfo, Proto, Scheme};
@@ -2500,9 +2401,6 @@ mod waiting_work {
             self.io.write_all(bytes).await.unwrap();
         }
 
-        /// The frames the server sent in answer to everything sent before: what comes before
-        /// the acknowledgement of a second PING, sent once the first one is acknowledged (the
-        /// work a read starts runs before the next read).
         async fn answers(&mut self) -> Vec<(frame::Head, Vec<u8>)> {
             let mut frames = Vec::new();
             for _ in 0..2 {
@@ -2535,7 +2433,6 @@ mod waiting_work {
         }
     }
 
-    /// (kind, stream, END_STREAM) of each frame other than SETTINGS and WINDOW_UPDATE.
     fn kinds(frames: &[(frame::Head, Vec<u8>)]) -> Vec<(u8, u32, bool)> {
         frames
             .iter()

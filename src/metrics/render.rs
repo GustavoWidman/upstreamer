@@ -1,6 +1,3 @@
-//! The text exposition format (version 0.0.4). `SERIES` is the one list of metric names,
-//! types and help texts: rendering iterates it, and a test checks a scrape against it.
-
 use super::counters::{BUCKET_LABELS, BUCKETS, CLASSES, Cause, Key, Layout, conn, route, upstream};
 use super::{Control, Hub};
 use crate::cache::Cache;
@@ -19,7 +16,6 @@ pub(super) struct Family {
     pub name: &'static str,
     pub kind: Kind,
     pub help: &'static str,
-    /// Writes the family's samples.
     samples: fn(&Scrape, &'static str, &mut Vec<u8>),
 }
 
@@ -384,18 +380,14 @@ pub(super) const SERIES: &[Family] = &[
     ),
 ];
 
-/// Series every plan has whatever its config: the generation, two reload results, the build
-/// and seven process figures.
 pub(super) const FIXED_SERIES: usize = 1 + 2 + 1 + 7;
 
-/// What a scrape reads besides the hub.
 pub(super) struct Inputs<'a> {
     pub hub: &'a Hub,
     pub layout: &'a Layout,
     pub upstreams: &'a Upstreams,
     pub limits: &'a Limiters,
     pub cache: Option<&'a Cache>,
-    /// The health clock, whole seconds.
     pub now: u32,
 }
 
@@ -408,18 +400,13 @@ struct OriginState {
 #[derive(Default)]
 struct LimitState {
     rejected: u64,
-    /// `None` for a route whose rejections come from a limit step no longer in the plan.
     evictions: Option<u64>,
 }
 
-/// Everything a scrape writes, summed across cores and sorted by labels.
 struct Scrape {
     series: Vec<(Key, Vec<u64>)>,
-    /// By escaped `origin=".."` labels.
     origins: BTreeMap<String, OriginState>,
-    /// By escaped route labels.
     limits: BTreeMap<Arc<str>, LimitState>,
-    /// `None` for a plan without a cached step.
     cache: Option<Stats>,
     conns: Vec<(ListenerKey, [u64; conn::LEN])>,
     control: Control,
@@ -516,7 +503,6 @@ impl Scrape {
     }
 }
 
-/// Sums the published slots, then writes every family in `SERIES` order into `out`.
 pub(super) fn render(inputs: &Inputs, out: &mut Vec<u8>) {
     let scrape = Scrape::gather(inputs);
     for family in SERIES {
@@ -533,7 +519,6 @@ pub(super) fn render(inputs: &Inputs, out: &mut Vec<u8>) {
     }
 }
 
-/// One sample line: `name suffix {labels,extra} value`.
 fn sample(
     out: &mut Vec<u8>,
     name: &str,
@@ -567,7 +552,6 @@ fn open(out: &mut Vec<u8>, name: &str, suffix: &str, labels: &str, extra: Option
     out.push(b' ');
 }
 
-/// A sample with one label whose value needs escaping.
 fn labelled(out: &mut Vec<u8>, name: &str, key: &str, value: &str, n: u64) {
     let mut labels = String::with_capacity(key.len() + value.len() + 3);
     labels.push_str(key);
@@ -601,7 +585,6 @@ fn listener_sample(
 
 const CLASS_LABELS: [&str; CLASSES] = ["1xx", "2xx", "3xx", "4xx", "5xx"];
 
-/// The status classes with a count.
 fn classes(out: &mut Vec<u8>, name: &str, labels: &str, cells: &[u64]) {
     for (class, &n) in CLASS_LABELS.iter().zip(cells) {
         if n > 0 {
@@ -610,8 +593,6 @@ fn classes(out: &mut Vec<u8>, name: &str, labels: &str, cells: &[u64]) {
     }
 }
 
-/// Cumulative buckets, sum and count, from per-bucket counts followed by the sum in
-/// microseconds. Nothing for a series nothing was observed in.
 fn histogram(out: &mut Vec<u8>, name: &str, labels: &str, cells: &[u64]) {
     let (buckets, sum) = cells.split_at(BUCKETS);
     let count: u64 = buckets.iter().sum();
@@ -669,9 +650,6 @@ fn optional(out: &mut Vec<u8>, name: &str, value: Option<u64>) {
     }
 }
 
-/// The `process_*` figures. CPU time, the descriptor limit and the start time come from
-/// portable calls; memory, descriptors and threads from `/proc/self`, so they are absent on
-/// systems without it.
 #[derive(Default)]
 struct Process {
     cpu_micros: u64,

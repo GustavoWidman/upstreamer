@@ -1,24 +1,9 @@
-//! HPACK (RFC 7541): the decoder for request field blocks and the encoder for response ones.
-//!
-//! Neither side allocates per block once its buffers have grown: a dynamic table is one byte
-//! buffer with an index of spans, the decoder hands each field to a callback as borrowed
-//! slices, and the encoder appends to the connection's output.
-//!
-//! The decoder bounds its own work by the size of the block: a string is at most 8/5 of its
-//! coded bytes, a table entry at most the table's size. What a block may expand to in total
-//! is the caller's limit, enforced where the fields are stored.
-//!
-//! The encoder indexes a field the second time a connection sends it, so a field that never
-//! repeats (a length, a validator of one resource) costs its literal once and never evicts a
-//! field that does repeat.
-
 use crate::proto::head::Judged;
 use crate::proto::huffman;
 use rustc_hash::FxHasher;
 use std::collections::VecDeque;
 use std::hash::Hasher;
 
-/// RFC 7541 Appendix A.
 const STATIC: [(&[u8], &[u8]); 61] = [
     (b":authority", b""),
     (b":method", b"GET"),
@@ -83,8 +68,6 @@ const STATIC: [(&[u8], &[u8]); 61] = [
     (b"www-authenticate", b""),
 ];
 
-/// The static table's entries judged, as a dynamic entry is when it is added, so a field
-/// sent by a static index is not judged again on every request.
 const STATIC_JUDGED: [Judged; 61] = {
     let mut table = [Judged::of_static(STATIC[0].0); 61];
     let mut i = 0;
@@ -95,7 +78,6 @@ const STATIC_JUDGED: [Judged; 61] = {
     table
 };
 
-/// The static index of a field name a response may carry; 0 when it has none.
 fn static_name(name: &[u8]) -> usize {
     match name {
         b":status" => 8,
@@ -130,46 +112,30 @@ fn static_name(name: &[u8]) -> usize {
     }
 }
 
-/// What an entry adds to a table's size beyond its name and value (RFC 7541 4.1).
 const ENTRY_OVERHEAD: usize = 32;
 
-/// SETTINGS_HEADER_TABLE_SIZE before any SETTINGS frame, which is also what this server
-/// keeps for both of its tables.
 pub(super) const TABLE_SIZE: usize = 4096;
 
 #[derive(Clone, Copy)]
 struct Entry {
     name: (u32, u16),
     value: (u32, u16),
-    /// The encoder's hash of the pair; unused by the decoder.
     hash: u32,
-    /// The decoder's judgement of the pair; `None` in the encoder's table.
     judged: Option<Judged>,
 }
 
-/// A field named by index: its name, its value, and the judgement its table entry keeps.
 type Indexed<'a> = (&'a [u8], &'a [u8], Option<Judged>);
 
-/// The name of an entry to add.
 #[derive(Clone, Copy)]
 enum Name<'a> {
     Bytes(&'a [u8]),
-    /// That of the entry this many insertions back, as it is now.
     Entry(usize),
 }
 
-/// A dynamic table. Names and values sit in one buffer, appended as entries are added; an
-/// entry named after another shares that entry's bytes, so adding it costs its value alone.
-/// Evicted entries leave their bytes behind until the buffer has outgrown the table twice
-/// over, when the live entries are copied out to the other buffer. Each buffer stays under
-/// three times the table's size.
 struct Table {
     bytes: Vec<u8>,
-    /// The other buffer of the pair the entries move between.
     spare: Vec<u8>,
-    /// Oldest first.
     entries: VecDeque<Entry>,
-    /// The sum of the entries' sizes as RFC 7541 4.1 counts them.
     size: usize,
     max: usize,
 }
@@ -189,12 +155,10 @@ impl Table {
         }
     }
 
-    /// The entry `index` insertions back; 0 is the newest.
     fn get(&self, index: usize) -> Option<(&[u8], &[u8])> {
         self.get_judged(index).map(|(name, value, _)| (name, value))
     }
 
-    /// [`Table::get`] with the entry's judgement.
     fn get_judged(&self, index: usize) -> Option<Indexed<'_>> {
         let at = self.entries.len().checked_sub(index + 1)?;
         let entry = self.entries[at];
@@ -222,11 +186,7 @@ impl Table {
         }
     }
 
-    /// Adds an entry, evicting the oldest ones to make room. An entry larger than the table
-    /// empties it and is not added (RFC 7541 4.4). `value`, and a name given as bytes, must
-    /// not borrow from this table.
     fn insert(&mut self, name: Name<'_>, value: &[u8], hash: u32, judged: Option<Judged>) {
-        // Resolved before eviction: the bytes of an evicted entry stay where they are.
         let name = match name {
             Name::Bytes(name) => Ok(name),
             Name::Entry(index) => match self.entries.len().checked_sub(index + 1) {
@@ -255,8 +215,6 @@ impl Table {
                 self.bytes.extend_from_slice(name);
                 (start, name.len() as u16)
             }
-            // Making room took every entry, the one with the name too: its bytes are all
-            // the buffer keeps.
             Err((start, len)) if emptied => {
                 let start = start as usize;
                 self.bytes.copy_within(start..start + usize::from(len), 0);
@@ -279,8 +237,6 @@ impl Table {
         }
     }
 
-    /// Copies the live entries to the spare buffer and swaps the two. At most the table's
-    /// size is copied, after at least as much was appended.
     fn compact(&mut self) {
         self.spare.clear();
         for entry in &mut self.entries {
@@ -293,14 +249,11 @@ impl Table {
         std::mem::swap(&mut self.bytes, &mut self.spare);
     }
 
-    /// The table's size limit, its size and its entry count: equal for an encoder and the
-    /// decoder that has read every block the encoder wrote.
     #[cfg(any(test, feature = "internals"))]
     fn state(&self) -> (usize, usize, usize) {
         (self.max, self.size, self.entries.len())
     }
 
-    /// How many insertions back the pair is, if it is in the table.
     fn find(&self, hash: u32, name: &[u8], value: &[u8]) -> Option<usize> {
         self.entries.iter().rev().position(|entry| {
             entry.hash == hash
@@ -311,7 +264,6 @@ impl Table {
     }
 }
 
-/// A field block that does not decode: a connection error of type COMPRESSION_ERROR.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Malformed;
 
@@ -321,7 +273,6 @@ impl From<huffman::BadCode> for Malformed {
     }
 }
 
-/// An integer with an `n`-bit prefix (RFC 7541 5.1), from `block[*pos..]`.
 fn integer(block: &[u8], pos: &mut usize, prefix: u32) -> Result<usize, Malformed> {
     let mask = (1u32 << prefix) - 1;
     let first = u32::from(*block.get(*pos).ok_or(Malformed)?) & mask;
@@ -348,15 +299,11 @@ fn integer(block: &[u8], pos: &mut usize, prefix: u32) -> Result<usize, Malforme
         .map_err(|_| Malformed)
 }
 
-/// Where a decoded string's bytes are.
 #[derive(Clone, Copy)]
 enum Text {
     Static(&'static [u8]),
-    /// The name of the dynamic table entry this many insertions back.
     Table(usize),
-    /// A raw string, in the block.
     Block(usize, usize),
-    /// A decoded Huffman string, in the decoder's scratch.
     Scratch(usize, usize),
 }
 
@@ -373,9 +320,6 @@ impl Decoder {
         }
     }
 
-    /// Decodes one whole field block, handing each field's name and value to `emit` in
-    /// order. After an error the table no longer matches the peer's and the connection has
-    /// to end.
     pub fn decode(
         &mut self,
         block: &[u8],
@@ -384,8 +328,6 @@ impl Decoder {
         self.decode_judged(block, |name, value, _| emit(name, value))
     }
 
-    /// [`Decoder::decode`], handing on with a field its [`Judged`] when the field is a
-    /// dynamic table entry's, judged once as it was added.
     pub fn decode_judged(
         &mut self,
         block: &[u8],
@@ -401,7 +343,6 @@ impl Decoder {
                 fields = true;
             } else if first & 0xc0 == 0x40 {
                 let (name, value) = self.literal(block, &mut pos, 6)?;
-                // Only a name can be a table entry's.
                 let value = text(value, block, &self.scratch);
                 let judged = Judged::of(self.text(name, block), value);
                 emit(self.text(name, block), value, Some(judged));
@@ -412,8 +353,6 @@ impl Decoder {
                 self.table.insert(name, value, 0, Some(judged));
                 fields = true;
             } else if first & 0xe0 == 0x20 {
-                // A size update belongs before the block's first field (RFC 7541 4.2) and
-                // within the limit this side set (6.3).
                 let max = integer(block, &mut pos, 5)?;
                 if fields || max > TABLE_SIZE {
                     return Err(Malformed);
@@ -433,7 +372,6 @@ impl Decoder {
         self.table.state()
     }
 
-    /// Lets go of a scratch buffer that a long string grew past `keep` bytes.
     pub fn trim(&mut self, keep: usize) {
         if self.scratch.capacity() > keep {
             self.scratch = Vec::new();
@@ -451,8 +389,6 @@ impl Decoder {
         }
     }
 
-    /// A literal field: its name by index or as a string, then its value. The scratch
-    /// holds the strings of one field at a time.
     fn literal(
         &mut self,
         block: &[u8],
@@ -495,7 +431,6 @@ impl Decoder {
     }
 }
 
-/// The bytes of a string that is not a table entry's.
 fn text<'a>(text: Text, block: &'a [u8], scratch: &'a [u8]) -> &'a [u8] {
     match text {
         Text::Static(bytes) => bytes,
@@ -505,18 +440,13 @@ fn text<'a>(text: Text, block: &'a [u8], scratch: &'a [u8]) -> &'a [u8] {
     }
 }
 
-/// Pairs remembered from their first sending, by hash.
 const SEEN: usize = 32;
 
 pub(super) struct Encoder {
     table: Table,
-    /// The smallest table size in use since the last block, when it changed: announced at
-    /// the start of the next block (RFC 7541 4.2).
     shrunk_to: Option<usize>,
     seen: [u32; SEEN],
     seen_next: usize,
-    /// Counts what makes a block encoded earlier wrong or wasteful to send again: a change
-    /// to the table, and every literal that a later sending would index.
     changes: u64,
 }
 
@@ -536,15 +466,10 @@ impl Encoder {
         self.table.state()
     }
 
-    /// A count that stays the same exactly as long as a block encoded now may be sent
-    /// again byte for byte: the table is unchanged, and nothing in the block would be
-    /// encoded shorter a second time.
     pub fn changes(&self) -> u64 {
         self.changes
     }
 
-    /// Applies the peer's SETTINGS_HEADER_TABLE_SIZE: the table never grows past
-    /// [`TABLE_SIZE`], and shrinks to a smaller limit.
     pub fn set_limit(&mut self, limit: u32) {
         let max = (limit as usize).min(TABLE_SIZE);
         if max != self.table.max {
@@ -554,7 +479,6 @@ impl Encoder {
         }
     }
 
-    /// Starts a field block: announces a changed table size.
     pub fn begin(&mut self, out: &mut Vec<u8>) {
         if let Some(low) = self.shrunk_to.take() {
             if low < self.table.max {
@@ -565,7 +489,6 @@ impl Encoder {
         }
     }
 
-    /// Appends `:status`.
     pub fn status(&mut self, out: &mut Vec<u8>, code: u16) {
         let index = match code {
             200 => 8,
@@ -587,9 +510,6 @@ impl Encoder {
         out.push(0x80 | index);
     }
 
-    /// Appends a field: as an index when the table has the pair, else as a literal, which
-    /// enters the table when the connection has sent the pair before. Whitespace around
-    /// the value is cut, and a value a field may not hold is left out (RFC 9113 8.2.1).
     pub fn field(&mut self, out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
         let value = value.trim_ascii();
         let hash = pair_hash(name, value);
@@ -610,7 +530,6 @@ impl Encoder {
         put_literal(out, name, value);
     }
 
-    /// Appends a field no table should hold (RFC 7541 7.1.3): a literal never indexed.
     pub fn sensitive(&mut self, out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
         let value = value.trim_ascii();
         if !sendable(value) {
@@ -630,8 +549,6 @@ impl Encoder {
     }
 }
 
-/// The name (unless the representation before it carried its static index) and the value,
-/// as raw strings.
 fn put_literal(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
     if static_name(name) == 0 {
         put_integer(out, 7, 0, name.len());
@@ -724,7 +641,6 @@ mod tests {
         "foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1",
     );
 
-    /// RFC 7541 C.3 and C.4: three requests on one connection, raw and Huffman-coded.
     #[test]
     fn the_static_table_is_judged_as_its_fields_are() {
         for (entry, judged) in STATIC.iter().zip(STATIC_JUDGED) {
@@ -784,7 +700,6 @@ mod tests {
         }
     }
 
-    /// RFC 7541 C.5 and C.6: three responses with a 256-byte table, so entries are evicted.
     #[test]
     fn rfc_response_examples_evict() {
         let raw = [
@@ -832,7 +747,6 @@ mod tests {
         }
     }
 
-    /// RFC 7541 C.1: 10 in 5 bits, 1337 in 5 bits, 42 in 8 bits.
     #[test]
     fn rfc_integer_examples() {
         for (bytes, prefix, value) in [
@@ -888,7 +802,6 @@ mod tests {
         let mut decoder = Decoder::new();
         decode(&mut decoder, &[0x40, 0x01, b'a', 0x01, b'b']).unwrap();
         assert_eq!(decoder.table.entries.len(), 1);
-        // 0x20 sets size 0, then 0x3f 0xe1 0x1f sets it back to 4096.
         assert_eq!(
             decode(&mut decoder, &[0x20, 0x3f, 0xe1, 0x1f, 0x82]),
             Ok(fields(&[(":method", "GET")]))
@@ -938,7 +851,6 @@ mod tests {
             &[0x40, 0x04, b'n', b'a', b'm', b'e', 0x01, b'1'],
         )
         .unwrap();
-        // Named by the entry just added (index 62), with a value that evicts it.
         let mut block = vec![0x7e, 30];
         block.extend_from_slice(&[b'x'; 30]);
         assert_eq!(
@@ -948,8 +860,6 @@ mod tests {
         assert_eq!(table(&decoder.table), fields(&[("name", &"x".repeat(30))]));
     }
 
-    /// A literal with incremental indexing named by a table entry costs its value: the
-    /// name's bytes are shared, however often the entry is repeated or evicted.
     #[test]
     fn entries_named_after_an_entry_share_its_name() {
         let mut decoder = Decoder::new();
@@ -962,8 +872,6 @@ mod tests {
             decode(&mut decoder, &first).unwrap(),
             fields(&[(&name, "")])
         );
-        // 0x7e names the newest entry (index 62); each of these evicts the oldest once
-        // three are in the table (3 x 1332 fits 4096, a fourth does not).
         for round in 0..2000u32 {
             let value = (round % 10).to_string();
             let block = [0x7e, 0x01, value.as_bytes()[0]];
@@ -974,12 +882,10 @@ mod tests {
             assert_eq!(decoder.table.entries.len(), 3.min(round as usize + 2));
             assert!(decoder.table.bytes.len() <= 2 * TABLE_SIZE);
         }
-        // A literal without indexing reads the name where it is.
         assert_eq!(
             decode(&mut decoder, &[0x0f, 0x2f, 0x01, b'z']).unwrap(),
             fields(&[(&name, "z")])
         );
-        // An entry that evicts every other, the one it is named after too.
         decoder.table.set_max(1400);
         assert_eq!(
             decode(&mut decoder, &[0x7e, 0x02, b'o', b'k']).unwrap(),

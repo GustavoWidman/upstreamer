@@ -1,30 +1,3 @@
-//! Kubernetes EndpointSlice watches. Compiled only with `--features kubernetes`.
-//!
-//! Selection:
-//! - `service = "web"`: EndpointSlices labelled `kubernetes.io/service-name=web`.
-//! - `selector = "k=v,..."`: EndpointSlices matching the selector. The EndpointSlice
-//!   controller copies a Service's labels onto its slices, so one watch covers every matching
-//!   Service.
-//!
-//! Membership: the endpoints of the slices whose `conditions.ready` is true (absent means
-//! ready, as the API defines it) and `terminating` is not, at the slice port that matches the
-//! source's port (by name, or by number as the slice lists it, which is the pod's port), each
-//! address once. Slices of address type `FQDN` are skipped: members are dialled by address.
-//!
-//! Protocol, per source: a `list` of the slices gives the state and a `resourceVersion`; a
-//! `watch` from that version (with bookmarks, bounded by `timeoutSeconds`) keeps it current
-//! and is started again from the last version seen when the server ends it. A `410 Gone`,
-//! as the response or as an `ERROR` event, relists. Any other failure reports the source
-//! unreachable (its last endpoints stay in use), waits with jittered exponential backoff, and
-//! relists.
-//!
-//! Reports are coalesced: the first change after a report starts a window, and one report
-//! with the set as it is at the window's end follows. The first list after start, and a
-//! change of state, are reported at once.
-//!
-//! RBAC: get, list, watch on `endpointslices.discovery.k8s.io` in each namespace named;
-//! nothing else (`docs/kubernetes-rbac.yaml`).
-
 mod api;
 mod config;
 #[cfg(test)]
@@ -42,24 +15,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-/// Loads the cluster to talk to; called once per list cycle.
 type Loader = Arc<dyn Fn() -> Result<config::Cluster, String> + Send + Sync>;
 
-/// The delays of a watch, as values so tests can shrink them.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Timing {
-    /// How long a change waits for others before it is reported.
     pub coalesce: Duration,
     pub backoff_start: Duration,
     pub backoff_max: Duration,
-    /// Bound on connecting, handshaking and receiving a response head.
     pub head: Duration,
-    /// `timeoutSeconds` of a watch request: the server ends the stream after about this long.
     pub watch: Duration,
-    /// How much longer than `watch` a silent stream is believed.
     pub grace: Duration,
-    /// A stream that ends sooner than this without an event counts as a failure, so a server
-    /// that closes every watch at once is not asked again in a tight loop.
     pub min_watch: Duration,
 }
 
@@ -77,7 +42,6 @@ impl Default for Timing {
     }
 }
 
-/// The discovery thread and its channels.
 pub(super) struct Thread {
     commands: UnboundedSender<Vec<Arc<KubeWatch>>>,
     found: UnboundedReceiver<Found>,
@@ -100,7 +64,6 @@ impl Thread {
                 runtime.block_on(async move {
                     let mut running: HashMap<Arc<KubeWatch>, tokio::task::JoinHandle<()>> =
                         HashMap::new();
-                    // Ends when the control thread drops its end.
                     while let Some(list) = wanted.recv().await {
                         running.retain(|key, task| {
                             let keep = list.contains(key);
@@ -123,18 +86,15 @@ impl Thread {
         Ok(Thread { commands, found })
     }
 
-    /// The watches that should run; starts new ones and stops the rest.
     pub fn set_sources(&self, wanted: Vec<Arc<KubeWatch>>) {
         let _ = self.commands.send(wanted);
     }
 
-    /// The next report; `None` once the thread is gone.
     pub async fn recv(&mut self) -> Option<Found> {
         self.found.recv().await
     }
 }
 
-/// One source's watch, forever: list, watch, and on failure report, back off and list again.
 async fn watch(source: Arc<KubeWatch>, load: Loader, timing: Timing, out: UnboundedSender<Found>) {
     let mut run = Run {
         key: SourceKey::Kubernetes(source.clone()),
@@ -157,8 +117,6 @@ async fn watch(source: Arc<KubeWatch>, load: Loader, timing: Timing, out: Unboun
         match run.cycle(&load).await {
             Ok(never) => match never {},
             Err(Failure::Gone) if !gone_idle || run.events > events => {
-                // The version expired: relist at once, once. A server that expires a fresh
-                // version again is treated like any other failure.
                 gone_idle = run.events == events;
                 continue;
             }
@@ -180,23 +138,17 @@ struct Run {
     source: Arc<KubeWatch>,
     timing: Timing,
     out: UnboundedSender<Found>,
-    /// Endpoints per slice name.
     known: HashMap<String, Vec<SocketAddr>>,
     version: String,
-    /// The set the control thread last got.
     reported: Option<Arc<[SocketAddr]>>,
     unreachable_since: Option<SystemTime>,
-    /// Why the control thread last heard the source was unreachable.
     unreachable_error: String,
-    /// When the oldest change not yet reported happened.
     dirty_since: Option<Instant>,
-    /// Watch events handled, for telling a relist that made progress from one that did not.
     events: u64,
     backoff: Backoff,
 }
 
 impl Run {
-    /// A list, then watches until something fails.
     async fn cycle(&mut self, load: &Loader) -> Result<std::convert::Infallible, Failure> {
         let mut cluster = load()?;
         self.list(&mut cluster).await?;
@@ -245,7 +197,6 @@ impl Run {
         Ok(())
     }
 
-    /// One watch request until the server ends it. `Ok` means it ended cleanly.
     async fn watch_once(&mut self, cluster: &mut config::Cluster) -> Result<(), Failure> {
         let started = Instant::now();
         let events_before = self.events;
@@ -347,7 +298,6 @@ impl Run {
         all.into_iter().collect()
     }
 
-    /// A slice changed: opens the coalescing window unless the set is what was reported.
     fn touch(&mut self) {
         if self.reported.as_deref() == Some(&*self.endpoints()) {
             self.dirty_since = None;
@@ -356,8 +306,6 @@ impl Run {
         }
     }
 
-    /// Reports the current set as synced, unless the control thread already has it and
-    /// believes the source synced.
     fn send_synced(&mut self) {
         let endpoints = self.endpoints();
         self.dirty_since = None;
@@ -379,9 +327,6 @@ impl Run {
         });
     }
 
-    /// Reports the source unreachable with the endpoints the control thread already has: on
-    /// the first failure of an outage, and again when the cause changes (the placeholder
-    /// that stands for "no list yet" gives way to the real error).
     fn send_unreachable(&mut self, error: String) {
         if self.unreachable_since.is_some() && self.unreachable_error == error {
             return;
@@ -407,8 +352,6 @@ async fn sleep_until(at: Option<tokio::time::Instant>) {
     }
 }
 
-/// Exponential delays with jitter: `start`, doubling to `max`, each drawn from the upper half
-/// of its range so a fleet that lost its API server together does not return together.
 struct Backoff {
     start: Duration,
     max: Duration,
@@ -430,7 +373,6 @@ impl Backoff {
         delay
     }
 
-    /// The delay for the current failure count, `unit` in `[0, 1)` picking the jitter.
     fn delay(&self, unit: f64) -> Duration {
         let ceiling = self
             .start
@@ -452,7 +394,6 @@ fn unit_random() -> f64 {
     (u64::from_le_bytes(bytes) >> 11) as f64 / (1u64 << 53) as f64
 }
 
-/// Percent-encodes everything but RFC 3986's unreserved characters.
 fn encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
@@ -492,7 +433,6 @@ struct Meta {
     resource_version: Option<String>,
 }
 
-/// The parts of `discovery.k8s.io/v1` `EndpointSlice` that membership reads.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Slice {
@@ -522,7 +462,6 @@ struct SlicePort {
 }
 
 impl Slice {
-    /// The ready, not terminating addresses at the ports that match `port`.
     fn endpoints_at(&self, port: &KubePort) -> Vec<SocketAddr> {
         if self.address_type.as_deref() == Some("FQDN") {
             return Vec::new();
@@ -558,7 +497,6 @@ impl Slice {
     }
 }
 
-/// Fuzz entry points; not part of the API.
 #[cfg(feature = "internals")]
 pub mod harness {
     use super::*;
@@ -566,7 +504,6 @@ pub mod harness {
     use std::task::{Context, Poll};
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-    /// A server's bytes, handed out `size` at a time; what the client writes is dropped.
     struct Pieces {
         bytes: Vec<u8>,
         at: usize,
@@ -605,8 +542,6 @@ pub mod harness {
         }
     }
 
-    /// What a client made of one response: the lines of a watch or the body of a list, then
-    /// the endpoints, or where it failed.
     #[derive(Debug, PartialEq, Eq)]
     struct Outcome {
         lines: Vec<Vec<u8>>,
@@ -695,13 +630,6 @@ pub mod harness {
             .unwrap();
     }
 
-    /// The API server's answer to a list (bit 0 of the first byte set) or a watch: a
-    /// response head and its body, the source's port by name (bit 1) or number. The rest
-    /// of the first byte picks how many bytes each read takes.
-    ///
-    /// The response reads the same whatever the reads are: one byte at a time, the chosen
-    /// size, or all at once give the same lines, endpoints and failure. Endpoints are
-    /// sorted, distinct, and at the source's port when it names a number.
     pub fn watch_input(data: &[u8]) {
         let Some((&options, bytes)) = data.split_first() else {
             return;

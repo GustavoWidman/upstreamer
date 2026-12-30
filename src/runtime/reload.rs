@@ -1,38 +1,3 @@
-//! Asking a running process to reload or to purge its cache, and learning what came of it.
-//!
-//! A SIGHUP reloads and tells its sender nothing. `upstreamer reload` asks over a Unix socket
-//! the running process listens on (`run --reload-socket`), waits until the reload is done, and
-//! exits with what came of it. As a unit's `ExecReload=` that is what makes `systemctl reload`
-//! fail when the reload did, and with it whatever ran it. `upstreamer purge` asks on the same
-//! socket for stored responses to be removed.
-//!
-//! One JSON object per line:
-//!
-//! ```text
-//! server  {"versions":[1,2]}                                  once a connection is accepted
-//! client  {"version":2,"request":"reload"}
-//!       | {"version":2,"request":"purge","urls":["https://example.com/blog/*"]}
-//!       | {"version":2,"request":"purge","all":true}
-//! server  {"result":"done","status":"serving generation 7"}   it is done
-//!       | {"result":"failed","reason":"..."}                  it was tried; what ran still runs
-//!       | {"result":"refused","reason":"..."}                 nothing was tried
-//! ```
-//!
-//! Version 1 has the reload alone.
-//!
-//! The two ends are often two versions of this program: the client is the program file at the
-//! start path, the server the process started from the file that was there before. The
-//! greeting is what every version shares: one line, an object with `versions`, the protocol
-//! versions the server speaks. The client names the highest one it speaks too, and everything
-//! after the greeting belongs to that version. A reader ignores a field it does not know. A
-//! client that speaks none of the server's versions asks nothing ([`ReloadError::Incompatible`]),
-//! nor does one whose request came with a later version than the server's.
-//!
-//! The server answers one client at a time, and a reload or a purge runs between a request and its
-//! answer. A client that connects meanwhile waits in the socket's queue, which a process that
-//! takes over inherits with the socket ([`Listener::share`]), so it is answered by whichever
-//! process is the main one by then.
-
 use crate::cache::Purge;
 use crate::log::warning;
 use serde::{Deserialize, Serialize};
@@ -43,23 +8,15 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// The protocol versions this build speaks.
 const VERSIONS: &[u32] = &[1, 2];
-/// The first version with a purge.
 const PURGES: u32 = 2;
 
-/// How long a client that connected has to send its request, and to take the answer.
 const REQUEST_PATIENCE: Duration = Duration::from_secs(5);
 
-/// The longest request line a server reads: a purge may name many URLs.
 const REQUEST_LIMIT: usize = 1024 * 1024;
 
-/// The longest reason a request is refused with, in characters. It may quote the request, and an
-/// answer has to fit in the socket's buffer: nobody waits for a client to read.
 const REASON_LIMIT: usize = 500;
 
-/// How long a client waits for the whole exchange: a handover under way when it connects and
-/// its own, each at most [`super::handover::READY_TIMEOUT`], and a margin.
 pub(crate) const PATIENCE: Duration = Duration::from_secs(75);
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,7 +28,6 @@ struct Greeting {
 struct Request {
     version: u32,
     request: String,
-    /// What a purge removes: these, or all.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     urls: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -81,7 +37,6 @@ struct Request {
 const RELOAD: &str = "reload";
 const PURGE: &str = "purge";
 
-/// What a client asks for.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
     Reload,
@@ -91,17 +46,12 @@ pub(crate) enum Asked {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "result", rename_all = "camelCase")]
 enum Reply {
-    /// It is done: the status of the process that serves now, or what a purge removed.
     Done { status: String },
-    /// It was tried and what ran before still runs.
     Failed { reason: String },
-    /// The request was not one this server acts on.
     Refused { reason: String },
 }
 
 impl Reply {
-    /// The answer to a request that ended with a status line, or with the reason it changed
-    /// nothing.
     fn of(outcome: &Result<String, String>) -> Reply {
         match outcome {
             Ok(status) => Reply::Done {
@@ -120,7 +70,6 @@ fn line<T: Serialize>(message: &T) -> Vec<u8> {
     line
 }
 
-/// Reads a request line; the error is the reason it is refused.
 fn admit(line: &[u8]) -> Result<Asked, String> {
     let request: Request =
         serde_json::from_slice(line).map_err(|e| format!("not a request: {e}"))?;
@@ -147,39 +96,29 @@ fn list(versions: &[u32]) -> String {
     versions.join(", ")
 }
 
-/// Where a process is asked.
 pub(crate) enum Source {
-    /// A path to listen at.
     Bind(PathBuf),
-    /// The listening socket of the process this one takes over from.
     Inherited(OwnedFd),
 }
 
-/// The socket a running process is asked on.
 pub(crate) struct Listener {
     listener: tokio::net::UnixListener,
-    /// How long a client that connected has to send its request.
     patience: Duration,
-    /// The connection whose request is being read. It lives here, not in [`Listener::next`],
-    /// so that `next` can be dropped between two reads and called again.
     pending: Option<Pending>,
 }
 
 struct Pending {
     stream: tokio::net::UnixStream,
     read: Vec<u8>,
-    /// How much of that is known to hold no line's end.
     searched: usize,
     deadline: tokio::time::Instant,
 }
 
-/// A client that asked for something and waits for what comes of it.
 pub(crate) struct Asker {
     stream: tokio::net::UnixStream,
 }
 
 impl Listener {
-    /// Listens as `source` says. Must run inside a tokio runtime.
     pub fn open(source: Source) -> io::Result<Listener> {
         let socket = match source {
             Source::Bind(path) => bind(&path)?,
@@ -198,16 +137,10 @@ impl Listener {
         })
     }
 
-    /// Another descriptor of the socket, for a process that takes over: what queues on the
-    /// socket is then that process's to accept.
     pub fn share(&self) -> io::Result<OwnedFd> {
         self.listener.as_fd().try_clone_to_owned()
     }
 
-    /// The next client that asks for a reload or a purge, and which. A client that asks for
-    /// anything else, or for nothing in time, is refused and the next one awaited.
-    ///
-    /// Cancel safe: dropped and called again, it goes on with the connection it had.
     pub async fn next(&mut self) -> (Asked, Asker) {
         loop {
             if self.pending.is_none() {
@@ -215,7 +148,6 @@ impl Listener {
                     Ok((stream, _)) => self.pending = Pending::greet(stream, self.patience),
                     Err(e) => {
                         warning!("reload socket: {e}");
-                        // Out of descriptors, most likely: not a loop that spins.
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 }
@@ -236,8 +168,6 @@ impl Listener {
         }
     }
 
-    /// Reads the pending connection's request line. `None` when the client went away, sent
-    /// more than a request, or sent none in time.
     async fn read(&mut self) -> Option<Vec<u8>> {
         let pending = self.pending.as_mut()?;
         loop {
@@ -250,7 +180,6 @@ impl Listener {
             if pending.read.len() > REQUEST_LIMIT {
                 return None;
             }
-            // Waiting for readiness reads nothing, so nothing is lost when this is dropped.
             tokio::time::timeout_at(pending.deadline, pending.stream.readable())
                 .await
                 .ok()?
@@ -267,8 +196,6 @@ impl Listener {
 }
 
 impl Pending {
-    /// Sends the greeting. `None` when it cannot be written at once, which the empty buffer
-    /// of a connection just accepted rules out while its client is there.
     fn greet(stream: tokio::net::UnixStream, patience: Duration) -> Option<Pending> {
         let greeting = line(&Greeting {
             versions: VERSIONS.to_vec(),
@@ -286,22 +213,17 @@ impl Pending {
 }
 
 impl Asker {
-    /// Tells the client what came of it: a status line, or why nothing changed.
     pub async fn answer(self, outcome: &Result<String, String>) {
         self.send(&Reply::of(outcome)).await;
     }
 
     async fn send(mut self, reply: &Reply) {
         use tokio::io::AsyncWriteExt;
-        // A client that left, or that does not read, does not learn the outcome; the log and
-        // the status have it.
         let line = line(reply);
         let _ = tokio::time::timeout(REQUEST_PATIENCE, self.stream.write_all(&line)).await;
     }
 }
 
-/// A listening socket at `path`, for its owner alone. A socket file nothing listens on is what
-/// a process that is gone left behind, and is replaced; any other file is left alone.
 fn bind(path: &Path) -> io::Result<socket2::Socket> {
     let addr = socket2::SockAddr::unix(path)?;
     let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
@@ -353,7 +275,6 @@ impl std::fmt::Display for ReloadError {
     }
 }
 
-/// The version to ask in: the highest one both ends speak, of those from `least` on.
 fn choose(greeting: &str, least: u32) -> Result<u32, ReloadError> {
     let greeting: Greeting = serde_json::from_str(greeting)
         .map_err(|e| ReloadError::Unreachable(format!("not a reload socket's greeting: {e}")))?;
@@ -365,8 +286,6 @@ fn choose(greeting: &str, least: u32) -> Result<u32, ReloadError> {
     })
 }
 
-/// What a client makes of the server's answer: the status of a reload that is done, or why it
-/// is not.
 fn outcome(reply: Reply) -> Result<String, ReloadError> {
     match reply {
         Reply::Done { status } => Ok(status),
@@ -377,8 +296,6 @@ fn outcome(reply: Reply) -> Result<String, ReloadError> {
     }
 }
 
-/// Asks the process that listens at `socket` to reload and waits for the outcome, at most
-/// `patience`. `Ok` is the status of the process that serves once the reload is done.
 pub(crate) fn ask(socket: &Path, patience: Duration) -> Result<String, ReloadError> {
     let request = Request {
         version: 1,
@@ -409,8 +326,6 @@ impl std::fmt::Display for PurgeError {
     }
 }
 
-/// Asks the process that listens at `socket` to remove the responses stored for `urls`, or `all`
-/// there are, and waits until it has, at most `patience`. `Ok` says how many those were.
 pub(crate) fn ask_to_purge(
     socket: &Path,
     urls: Vec<String>,
@@ -446,8 +361,6 @@ pub(crate) fn ask_to_purge(
     }
 }
 
-/// Sends `request` to the process that listens at `socket`, in the highest version both ends speak
-/// from the request's own on, and waits for the answer, at most `patience`.
 fn exchange(socket: &Path, patience: Duration, mut request: Request) -> Result<Reply, ReloadError> {
     let deadline = Instant::now() + patience;
     let unreachable = |why: String| ReloadError::Unreachable(why);
@@ -487,7 +400,6 @@ fn exchange(socket: &Path, patience: Duration, mut request: Request) -> Result<R
         }
     };
     request.version = choose(&read("it greeted")?, request.version)?;
-    // A server that is stuck reads nothing.
     let _ = stream.set_write_timeout(Some(patience));
     (&stream)
         .write_all(&line(&request))
@@ -729,7 +641,6 @@ mod tests {
 
     const GREETING: &str = "{\"versions\":[1,2]}\n";
 
-    /// A client's connection, with `request` written to it.
     fn connect(path: &Path, request: &str) -> UnixStream {
         let mut stream = UnixStream::connect(path).unwrap();
         stream
@@ -981,7 +892,6 @@ mod tests {
             let path = path.clone();
             move || ask(&path, Duration::from_secs(10))
         });
-        // The client connected while the predecessor accepted nobody.
         std::thread::sleep(Duration::from_millis(100));
         drop(predecessor);
         let mut successor = runtime
@@ -1023,7 +933,6 @@ mod tests {
                 stream.write_all(versions.as_bytes()).unwrap();
                 stream
             };
-            // The connection the silent client left in the queue.
             drop(listener.accept().unwrap());
             drop(greet("{\"versions\":[3]}\n"));
             let mut asked = greet("{\"versions\":[1,2]}\n");

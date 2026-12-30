@@ -1,15 +1,3 @@
-//! What a process that has handed over tells the next one while it drains: the URLs whose
-//! responses its requests invalidate, which the index it left still has.
-//!
-//! ```text
-//! magic: 16 bytes | (length: u32, the URL as a key has it) for each | the end: u32, all ones
-//! ```
-//!
-//! The file is made and locked before the index is written, and stays locked until the process
-//! ends. An empty one stands for every URL, from then on and until that end: it is what becomes of
-//! the file when it would grow too long, or when the disk is full. So does one that nobody locks and
-//! that has no end: its process could not tell everything.
-
 use super::super::file::open_own;
 use super::saved::Token;
 use crate::log::warning;
@@ -21,14 +9,12 @@ use std::path::{Path, PathBuf};
 const MAGIC: &[u8; 16] = b"upstreamer gone\n";
 const MOST: usize = 1024 * 1024;
 const PREFIX: &str = "gone-";
-/// Stands where the length of the next URL would.
 const END: u32 = u32::MAX;
 
 fn path_of(dir: &Path, token: Token) -> PathBuf {
     dir.join(format!("{PREFIX}{token}"))
 }
 
-/// The end of the process that has handed over.
 pub(super) struct Teller {
     file: File,
     len: usize,
@@ -63,13 +49,11 @@ impl Teller {
         }
     }
 
-    /// Stands for every URL from here on.
     pub fn tell_all(&mut self) -> io::Result<()> {
         self.len = 0;
         self.file.set_len(0)
     }
 
-    /// Says that this was all.
     pub fn end(mut self) -> io::Result<()> {
         match self.len {
             0 => Ok(()),
@@ -78,30 +62,22 @@ impl Teller {
     }
 }
 
-/// The end of the process that has taken over.
 pub(super) struct Listener {
     file: File,
     path: PathBuf,
-    /// Up to here it has been heard.
     heard: u64,
-    /// Every URL may be invalidated at any time.
     all: bool,
-    /// It has been heard to its end.
     ended: bool,
 }
 
-/// What there was to hear since the last time.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct News {
     pub urls: Vec<Vec<u8>>,
-    /// Every URL.
     pub all: bool,
-    /// The process has ended: no more will come.
     pub last: bool,
 }
 
 impl Listener {
-    /// One for each process that has handed over in `dir` and may still run.
     pub fn all(dir: &Path) -> io::Result<Vec<Listener>> {
         let mut all = Vec::new();
         for entry in std::fs::read_dir(dir)? {
@@ -115,9 +91,7 @@ impl Listener {
             }
             let path = entry.path();
             match open_own(&path) {
-                // Another process that listens has heard its end.
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                // Another user's has nothing to say about what this one asked the origin for.
                 Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
                     warning!("{} is not listened to: {e}", path.display());
                 }
@@ -137,13 +111,11 @@ impl Listener {
         &self.path
     }
 
-    /// Whether it is the process that handed over with `token`.
     pub fn has(&self, token: Token) -> bool {
         self.path.file_name() == path_of(Path::new(""), token).file_name()
     }
 
     pub fn hear(&mut self) -> News {
-        // Asked first: once the lock is free, whatever there is to read has been written.
         let last = match self.file.try_lock() {
             Ok(()) => true,
             Err(TryLockError::WouldBlock | TryLockError::Error(_)) => false,
@@ -163,8 +135,6 @@ impl Listener {
         news
     }
 
-    /// What was written since, without the half of an entry that is being written or never will
-    /// be. An error if some of it is gone.
     fn read(&mut self) -> io::Result<Vec<Vec<u8>>> {
         use std::os::unix::fs::FileExt;
         let len = self.file.metadata()?.len();
@@ -180,8 +150,6 @@ impl Listener {
     }
 }
 
-/// The URLs in `bytes` and how many bytes those are, up to the end or the first entry that is not
-/// whole. An error if this is not what a [`Teller`] writes.
 fn entries(bytes: &[u8], first: bool) -> io::Result<(Vec<&[u8]>, usize)> {
     let mut rest = match first {
         true => bytes.strip_prefix(MAGIC),
@@ -252,7 +220,6 @@ mod tests {
         );
     }
 
-    /// The change that no longer fits must not be the one that is forgotten.
     #[test]
     fn more_than_fits_is_everything_from_then_on() {
         let (_dir, mut teller, mut listener) = pair();
