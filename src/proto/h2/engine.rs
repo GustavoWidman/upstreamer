@@ -1,8 +1,10 @@
 use super::frame::{self, Head, Reason};
 use super::hpack::{Decoder, Encoder};
+use super::inbox::Inbox;
 use super::wake::Ready;
 use crate::msg::{Field, Fields, Known, RequestHead, Status};
-use crate::proto::head::{self, HeadBuilder, Limits, Verdict, Wire};
+use crate::proto::head::{HeadBuilder, Limits, Verdict, Wire};
+use crate::proto::trailers::Trailers;
 use bytes::Bytes;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
@@ -18,19 +20,19 @@ pub(super) const MAX_SLOTS: u32 = 4096;
 pub(super) const BUDGET_BURST: u32 = 1000;
 pub(super) const BUDGET_PER_SECOND: u32 = 33;
 
-const DEFAULT_WINDOW: i64 = 65_535;
-const MAX_WINDOW: i64 = (1 << 31) - 1;
+pub(super) const DEFAULT_WINDOW: i64 = 65_535;
+pub(super) const MAX_WINDOW: i64 = (1 << 31) - 1;
 const INLINE_DATA: usize = 2048;
 pub(super) const SHARE_MIN: usize = 8192;
 const LINGER: usize = 8;
 const MAX_DRAIN: usize = 64 * 1024;
 const RECENT: usize = 16;
-const SCRATCH_KEEP: usize = 4096;
+pub(super) const SCRATCH_KEEP: usize = 4096;
 const SHUTDOWN_PING: [u8; 8] = *b"shutdown";
 
 #[derive(Default)]
 pub(super) struct Outbox {
-    buf: Vec<u8>,
+    pub(super) buf: Vec<u8>,
     buf_done: usize,
     cuts: VecDeque<(usize, Bytes)>,
     cut_bytes: usize,
@@ -46,7 +48,7 @@ impl Outbox {
         self.len() == 0
     }
 
-    fn data(&mut self, stream: u32, payload: Bytes, end_stream: bool) {
+    pub fn data(&mut self, stream: u32, payload: Bytes, end_stream: bool) {
         let flags = if end_stream { frame::END_STREAM } else { 0 };
         frame::put_head(&mut self.buf, payload.len(), frame::DATA, flags, stream);
         if payload.len() <= INLINE_DATA {
@@ -114,7 +116,7 @@ impl Outbox {
         self.buf.len() + self.cut_bytes
     }
 
-    fn shrink(&mut self) {
+    pub fn shrink(&mut self) {
         if self.is_empty() && self.buf.capacity() > OUT_HIGH / 4 {
             self.buf = Vec::new();
             self.cuts = VecDeque::new();
@@ -201,8 +203,8 @@ struct Stream {
     send_window: i64,
     recv_window: i64,
     recv_unacked: u32,
-    recv: VecDeque<Bytes>,
-    recv_small: Vec<u8>,
+    recv: Inbox,
+    trailers: Option<Box<Fields>>,
     remaining: Option<u64>,
     recv_end: bool,
     send_end: bool,
@@ -375,7 +377,7 @@ impl Engine {
         for stream in self.streams.iter().filter(|s| s.id != 0) {
             assert!(stream.send_window <= MAX_WINDOW, "{}", stream.send_window);
             assert!(stream.recv_window <= i64::from(STREAM_WINDOW));
-            let bytes = stream.recv.iter().map(Bytes::len).sum::<usize>() + stream.recv_small.len();
+            let bytes = stream.recv.len();
             assert!(
                 bytes <= STREAM_WINDOW as usize,
                 "{bytes} bytes held for a stream"
@@ -490,13 +492,8 @@ impl Engine {
         let stream = &mut self.streams[slot as usize];
         let id = std::mem::take(&mut stream.id);
         let in_progress = !std::mem::take(&mut stream.answered);
-        let small = std::mem::take(&mut stream.recv_small).len();
-        let unread = small
-            + stream
-                .recv
-                .drain(..)
-                .map(|piece| piece.len())
-                .sum::<usize>();
+        let unread = stream.recv.clear();
+        stream.trailers = None;
         if stream.stalled_at.take().is_some() {
             self.stalled -= 1;
         }
@@ -628,19 +625,12 @@ impl Engine {
     }
 
     pub fn deliver(&mut self, slot: u32, data: Bytes) {
-        let stream = &mut self.streams[slot as usize];
-        if !stream.recv_small.is_empty() {
-            let small = std::mem::take(&mut stream.recv_small);
-            stream.recv.push_back(small.into());
-        }
-        stream.recv.push_back(data);
+        self.streams[slot as usize].recv.push(data);
         self.ready.mark(slot);
     }
 
     pub fn deliver_copy(&mut self, slot: u32, data: &[u8]) {
-        self.streams[slot as usize]
-            .recv_small
-            .extend_from_slice(data);
+        self.streams[slot as usize].recv.copy(data);
         self.ready.mark(slot);
     }
 
@@ -791,8 +781,8 @@ impl Engine {
                 send_window: 0,
                 recv_window: 0,
                 recv_unacked: 0,
-                recv: VecDeque::new(),
-                recv_small: Vec::new(),
+                recv: Inbox::default(),
+                trailers: None,
                 remaining: None,
                 recv_end: false,
                 send_end: false,
@@ -831,19 +821,9 @@ impl Engine {
     }
 
     fn trailers(&mut self, slot: u32, block: Block, bytes: &[u8]) -> Result<Event, Reason> {
-        let mut malformed = false;
-        let mut size = 0;
+        let mut trailers = Trailers::new(Wire::H2, MAX_HEADER_LIST);
         self.decoder
-            .decode(bytes, |name, value| {
-                if malformed {
-                    return;
-                }
-                size += name.len() + value.len() + 32;
-                malformed = size > MAX_HEADER_LIST
-                    || !head::token(name)
-                    || !head::clean(Wire::H2, value)
-                    || head::connection_specific(name, value);
-            })
+            .decode(bytes, |name, value| trailers.field(name, value))
             .map_err(|_| Reason::Compression)?;
         let stream = &mut self.streams[slot as usize];
         if stream.recv_end {
@@ -855,9 +835,10 @@ impl Engine {
             };
         }
         let short = stream.remaining.is_some_and(|left| left != 0);
-        if malformed || !block.end_stream || short {
+        let (false, true, Some(fields)) = (short, block.end_stream, trailers.finish()) else {
             return self.stream_error(block.stream, Reason::Protocol);
-        }
+        };
+        stream.trailers = fields;
         stream.recv_end = true;
         self.ready.mark(slot);
         Ok(Event::None)
@@ -1176,17 +1157,11 @@ impl Engine {
 
     pub fn read(&mut self, slot: u32) -> Poll<Option<Bytes>> {
         let stream = &mut self.streams[slot as usize];
-        let piece = match stream.recv.pop_front() {
-            Some(piece) => piece,
-            None if !stream.recv_small.is_empty() => {
-                Bytes::from(std::mem::take(&mut stream.recv_small))
-            }
-            None => {
-                return match stream.recv_end || stream.id == 0 {
-                    true => Poll::Ready(None),
-                    false => Poll::Pending,
-                };
-            }
+        let Some(piece) = stream.recv.pop() else {
+            return match stream.recv_end || stream.id == 0 {
+                true => Poll::Ready(None),
+                false => Poll::Pending,
+            };
         };
         stream.recv_unacked += piece.len() as u32;
         if !stream.recv_end && stream.recv_unacked >= STREAM_WINDOW / 2 {
@@ -1196,6 +1171,19 @@ impl Engine {
         }
         self.credit(piece.len());
         Poll::Ready(Some(piece))
+    }
+
+    pub fn take_trailers(&mut self, slot: u32) -> Option<Box<Fields>> {
+        self.streams[slot as usize].trailers.take()
+    }
+
+    pub fn send_trailers(&mut self, slot: u32, trailers: &Fields) {
+        let stream = &mut self.streams[slot as usize];
+        if stream.id == 0 {
+            return;
+        }
+        stream.send_end = true;
+        put_trailers(&mut self.encoder, &mut self.out, stream.id, trailers);
     }
 
     pub fn reset(&mut self, slot: u32, reason: Reason) {
@@ -1217,13 +1205,8 @@ impl Engine {
             return self.free.push(slot);
         }
         stream.answered = true;
-        let small = std::mem::take(&mut stream.recv_small).len();
-        let unread = small
-            + stream
-                .recv
-                .drain(..)
-                .map(|piece| piece.len())
-                .sum::<usize>();
+        let unread = stream.recv.clear();
+        stream.trailers = None;
         stream.drained = unread;
         self.active -= 1;
         self.credit(unread);
@@ -1335,4 +1318,14 @@ fn put_fields(encoder: &mut Encoder, out: &mut Vec<u8>, fields: &Fields, date: b
             _ => encoder.field(out, name, value),
         }
     }
+}
+
+pub(super) fn put_trailers(encoder: &mut Encoder, out: &mut Outbox, id: u32, trailers: &Fields) {
+    let start = out.buf.len();
+    out.buf.extend_from_slice(&[0; frame::HEADER_LEN]);
+    encoder.begin(&mut out.buf);
+    for (name, value, _) in trailers.live() {
+        encoder.field(&mut out.buf, name, value);
+    }
+    frame::finish_headers(&mut out.buf, start, id, true);
 }
