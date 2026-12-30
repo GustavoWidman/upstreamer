@@ -200,10 +200,10 @@ pub(crate) struct Upgrade {
 pub(crate) enum ProxyError {
     Dial(io::Error),
     DialTimeout,
-    Tls(io::Error),
+    Tls(#[expect(dead_code, reason = "the debug log shows it")] io::Error),
     ResponseHeaderTimeout,
     /// Reset or EOF before a complete response head.
-    Upstream(io::Error),
+    Upstream(#[expect(dead_code, reason = "the debug log shows it")] io::Error),
     BadResponse,
     /// The client went away while the request body was being forwarded, or sent none of it
     /// for the keep-alive timeout.
@@ -944,7 +944,7 @@ async fn establish(
         busy: None,
         idle_since: Instant::now(),
         reused: false,
-        open: core.upstreams.open(id, upstreams.epoch),
+        _open: core.upstreams.open(id, upstreams.epoch),
         watch: Deadline::default(),
     }))
 }

@@ -127,7 +127,6 @@ impl Server {
         theirs.set_nonblocking(true).unwrap();
         let info = ConnInfo {
             remote: "192.0.2.1:5000".parse().unwrap(),
-            local_port: 1,
             scheme: Scheme::Http,
             proto,
             listener: self.listener,
@@ -305,6 +304,7 @@ async fn origin(mut sock: tokio::net::TcpStream) {
     }
 }
 
+#[cfg(feature = "internals")]
 /// Fuzz entry: a client's bytes on an HTTP/1.1 connection. The first byte says whether the
 /// client half-closes at the end (bit 0 clear) or keeps its side open, and the size of the
 /// pieces the rest arrives in (bit 1 set: `1 + (byte >> 2) * 17` bytes, else one piece).
@@ -324,6 +324,7 @@ pub fn h1_input(data: &[u8]) {
     codec::harness::check_conversation(stream, &out);
 }
 
+#[cfg(feature = "internals")]
 /// Fuzz entry: a client's HTTP/2 frames after the preface and an empty SETTINGS, as
 /// [`h2_frames`](crate::proto::h2::harness::frames_input) cuts them into reads. Bit 0 of the
 /// first byte keeps the client's side open at the end.

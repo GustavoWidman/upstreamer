@@ -44,7 +44,7 @@ impl Compiler<'_> {
             self.error(&at.at("timeout"), "a timeout of 0 lets no request pass");
         }
         let headers = self.header_ops(&spec.headers, &at.at("headers"), scope);
-        if let Some(op) = headers.iter().find(|op| removes_host(op)) {
+        if headers.iter().any(removes_host) {
             let name = spec.headers.keys().find(|k| k.eq_ignore_ascii_case("host"));
             self.error(
                 &at.at("headers").key(name.map_or("Host", |k| k)),

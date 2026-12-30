@@ -674,7 +674,7 @@ impl Session {
     }
 
     /// Opens from `keys` on: the fuzz harness's client starts over with its first keys.
-    #[cfg(any(test, feature = "internals"))]
+    #[cfg(feature = "internals")]
     fn reopen(&mut self, keys: Keys) {
         let (key, counter) = keys.split();
         self.open = counter;
@@ -1072,8 +1072,6 @@ pub mod harness {
     use super::*;
     use rustls::client::ClientConnection;
     use rustls::crypto::CryptoProvider;
-    use rustls::kernel::KernelConnection;
-    use rustls::server::ServerConnectionData;
     use rustls::server::{ClientHello, ResolvesServerCert, UnbufferedServerConnection};
     use rustls::sign::CertifiedKey;
     use rustls::unbuffered::{ConnectionState, EncodeError};
@@ -1112,7 +1110,8 @@ pub mod harness {
         pub suite: SupportedCipherSuite,
         pub extracted: ExtractedSecrets,
         /// rustls's own key schedule for the connection.
-        pub kernel: KernelConnection<ServerConnectionData>,
+        #[cfg(test)]
+        pub kernel: rustls::kernel::KernelConnection<rustls::server::ServerConnectionData>,
         pub traffic: Option<Secrets>,
         pub client: ClientConnection,
     }
@@ -1228,6 +1227,7 @@ pub mod harness {
         Handshake {
             suite: kernel.negotiated_cipher_suite(),
             extracted,
+            #[cfg(test)]
             kernel,
             traffic,
             client,
@@ -1316,6 +1316,7 @@ pub mod harness {
     ///
     /// Whatever the bytes are, the record layer opens only the records the client sealed,
     /// unchanged, and the application data of each is the bytes sealed in it.
+    #[cfg(feature = "internals")]
     pub fn input(data: &[u8]) {
         let Some((&suite, mut steps)) = data.split_first() else {
             return;

@@ -180,6 +180,7 @@ impl<M: Meta> Local<M> {
         }
     }
 
+    #[cfg(test)]
     pub fn store(&self) -> &Arc<Store<M>> {
         &self.store
     }

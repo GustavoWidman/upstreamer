@@ -2550,7 +2550,6 @@ mod waiting_work {
         let generation = Generation::standalone(plan(1, &[listen]), None, Default::default());
         let info = ConnInfo {
             remote: "192.0.2.1:5000".parse().unwrap(),
-            local_port: listen.port(),
             scheme: Scheme::Http,
             proto: Proto::H2,
             listener: ListenerKey {

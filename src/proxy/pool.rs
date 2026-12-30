@@ -124,13 +124,6 @@ impl Drop for Waiting<'_> {
 #[derive(Debug)]
 pub(crate) struct Busy(Rc<OriginLocal>);
 
-impl Busy {
-    /// The counters of the origin this guard counts.
-    pub fn local(&self) -> &OriginLocal {
-        &self.0
-    }
-}
-
 impl Drop for Busy {
     fn drop(&mut self) {
         self.0.in_flight.set(self.0.in_flight.get() - 1);
@@ -466,7 +459,7 @@ mod tests {
                 busy: None,
                 idle_since: Instant::now(),
                 reused: false,
-                open: None,
+                _open: None,
                 watch: Deadline::default(),
             });
             (conn, remote)
@@ -551,7 +544,7 @@ mod tests {
                 "no connection can be returned"
             );
             let (mut conn, _remote) = peer.connect(&up, 0).await;
-            conn.open = pools.open(id, epoch);
+            conn._open = pools.open(id, epoch);
             assert!(pools.found_no_port(id, epoch));
             assert!(pools.out_of_ports(id, epoch));
 

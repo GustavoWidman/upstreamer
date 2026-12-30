@@ -34,9 +34,6 @@ impl Span {
     pub fn len(self) -> usize {
         (self.end - self.start) as usize
     }
-    pub fn is_empty(self) -> bool {
-        self.start == self.end
-    }
     pub fn get(self, buf: &[u8]) -> &[u8] {
         &buf[self.start as usize..self.end as usize]
     }
@@ -102,14 +99,13 @@ pub(crate) enum Version {
 pub(crate) struct Status(u16);
 
 impl Status {
+    #[cfg(test)]
     pub const CONTINUE: Status = Status(100);
     pub const SWITCHING_PROTOCOLS: Status = Status(101);
     pub const EARLY_HINTS: Status = Status(103);
     pub const OK: Status = Status(200);
     pub const NO_CONTENT: Status = Status(204);
     pub const PARTIAL_CONTENT: Status = Status(206);
-    pub const MOVED_PERMANENTLY: Status = Status(301);
-    pub const FOUND: Status = Status(302);
     pub const NOT_MODIFIED: Status = Status(304);
     pub const PERMANENT_REDIRECT: Status = Status(308);
     pub const BAD_REQUEST: Status = Status(400);
@@ -123,6 +119,7 @@ impl Status {
     pub const MISDIRECTED: Status = Status(421);
     pub const TOO_MANY_REQUESTS: Status = Status(429);
     pub const HEADER_FIELDS_TOO_LARGE: Status = Status(431);
+    #[cfg(test)]
     pub const INTERNAL_SERVER_ERROR: Status = Status(500);
     pub const NOT_IMPLEMENTED: Status = Status(501);
     pub const BAD_GATEWAY: Status = Status(502);
@@ -972,24 +969,6 @@ impl Fields {
             }
         }
     }
-
-    /// Appends one field whose value is `values` joined by `sep`, as h2/h3 cookie crumbs are
-    /// joined for HTTP/1.1 (RFC 9113 §8.2.3). Values are copied as given.
-    fn push_joined<'v>(&mut self, name: &[u8], values: impl Iterator<Item = &'v [u8]>, sep: &[u8]) {
-        let name = self.copy(name);
-        let tag = Known::from_lowercase(name.get(&self.buf));
-        self.buf.extend_from_slice(b": ");
-        let start = self.buf.len();
-        for (i, v) in values.enumerate() {
-            if i > 0 {
-                self.buf.extend_from_slice(sep);
-            }
-            self.buf.extend_from_slice(v);
-        }
-        let value = Span::new(start, self.buf.len());
-        self.buf.extend_from_slice(b"\r\n");
-        self.add(name, value, tag, false);
-    }
 }
 
 /// Appends `name: value\r\n` to `buf` with one capacity check, and returns where the name and
@@ -1385,6 +1364,7 @@ impl RequestHead {
     }
 
     /// Appends a header field (see [`Fields::push`]).
+    #[cfg(any(test, feature = "internals"))]
     pub fn push_field(&mut self, name: &[u8], value: &[u8]) {
         self.fields.push(name, value);
     }
@@ -1455,6 +1435,7 @@ impl RequestHead {
     pub fn raw_target(&self) -> &[u8] {
         self.raw_target.get(&self.fields.buf)
     }
+    #[cfg(any(test, feature = "internals"))]
     pub fn target(&self) -> Target {
         self.target
     }
@@ -1540,6 +1521,7 @@ impl RequestHead {
     /// already decoded (it is built from decoded pieces such as `{path}` and `{re.1}`) and only
     /// normalised; a `?` in it replaces the query, otherwise the query is kept. Marks the target
     /// [`Target::Rebuilt`].
+    #[cfg(test)]
     pub fn rewrite(&mut self, new_uri: &[u8]) -> Result<(), BadPath> {
         let (path, query) = split_query(new_uri);
         self.rewrite_parts(path, query)

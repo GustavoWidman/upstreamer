@@ -1,5 +1,6 @@
 use super::*;
-use crate::plan::CertSource;
+use crate::msg::Status;
+use crate::plan::{Action, CertSource, Step, Terminal};
 use crate::runtime::testing::plan_from;
 use crate::tls::{CertStore, TicketKeys};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -8,6 +9,15 @@ use rustls::{ClientConnection, DigitallySignedStruct, ServerConnection, Signatur
 use serde_json::json;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
+
+fn answer(step: &Step) -> &'static str {
+    match &step.action {
+        Action::Answer(Terminal::AcmeChallenge, _) => "token",
+        Action::Answer(Terminal::Redirect { .. }, _) => "redirect",
+        Action::Answer(Terminal::Error(Status::NOT_FOUND), _) => "404 Not Found",
+        action => panic!("{action:?}"),
+    }
+}
 
 fn acme_site(hosts: &[&str], acme: serde_json::Value) -> serde_json::Value {
     json!({ "name": "s", "hosts": hosts, "tls": { "acme": acme } })
@@ -189,18 +199,10 @@ fn http01_puts_the_token_step_on_the_redirect_site_and_tls_alpn01_does_not() {
             ),
         );
         let redirect = &plan.sites[usize::from(plan.user_sites)];
-        redirect
-            .routes
-            .steps
-            .iter()
-            .map(|s| s.name.as_deref().unwrap_or_default().to_owned())
-            .collect::<Vec<_>>()
+        redirect.routes.steps.iter().map(answer).collect::<Vec<_>>()
     };
-    assert_eq!(
-        redirect_steps("http-01"),
-        ["acme_challenge", "redirect_http"]
-    );
-    assert_eq!(redirect_steps("tls-alpn-01"), ["redirect_http"]);
+    assert_eq!(redirect_steps("http-01"), ["token", "redirect"]);
+    assert_eq!(redirect_steps("tls-alpn-01"), ["redirect"]);
 }
 
 #[test]
@@ -232,16 +234,10 @@ fn http01_tokens_reach_a_site_without_the_redirect_on_the_http_addresses() {
             .unwrap_or_else(|| panic!("{name}: a listener on the http address"));
         assert_eq!(listener.key.kind, crate::plan::ListenerKind::Http, "{name}");
         let site = &plan.sites[usize::from(listener.hosts.lookup(b"a.test").unwrap().0)];
-        assert_eq!(&*site.name, "ACME HTTP-01 tokens", "{name}");
-        let steps: Vec<_> = site
-            .routes
-            .steps
-            .iter()
-            .map(|s| s.name.as_deref())
-            .collect();
+        let steps: Vec<_> = site.routes.steps.iter().map(answer).collect();
         assert_eq!(
             steps,
-            [Some("acme_challenge"), Some("not_found")],
+            ["token", "404 Not Found"],
             "{name}: tokens, and nothing else, on the http address"
         );
         assert!(

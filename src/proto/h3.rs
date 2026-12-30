@@ -72,7 +72,6 @@ pub(crate) async fn serve(core: Rc<Core>, incoming: Incoming, listener: Listener
     let server = core.snapshot().plan.server.clone();
     let info = ConnInfo {
         remote: incoming.remote_address(),
-        local_port: listener.addr.port(),
         scheme: Scheme::Https,
         proto: Proto::H3,
         listener,
@@ -956,7 +955,6 @@ mod tests {
             .key;
         let conn = ConnInfo {
             remote: "192.0.2.1:5000".parse().unwrap(),
-            local_port: listener.addr.port(),
             scheme: Scheme::Https,
             proto,
             listener,

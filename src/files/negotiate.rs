@@ -560,56 +560,6 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
-/// Whether a content type is worth compressing (text/*, json, javascript, xml, svg, wasm,
-/// fonts that are not already compressed). `text/event-stream` is never compressed. Matched
-/// on the media type without parameters, ASCII case-insensitively.
-pub(crate) fn compressible(content_type: &[u8]) -> bool {
-    let media = trim(
-        content_type
-            .split(|&b| b == b';')
-            .next()
-            .unwrap_or_default(),
-    );
-    let mut lower = [0u8; 64];
-    let Some(media) = lower.get_mut(..media.len()).map(|buf| {
-        buf.copy_from_slice(media);
-        buf.make_ascii_lowercase();
-        &*buf
-    }) else {
-        return false;
-    };
-    if media == b"text/event-stream" {
-        return false;
-    }
-    let (kind, subtype) = match media.iter().position(|&b| b == b'/') {
-        Some(i) => (&media[..i], &media[i + 1..]),
-        None => return false,
-    };
-    match kind {
-        b"text" => true,
-        b"application" => {
-            matches!(
-                subtype,
-                b"json"
-                    | b"javascript"
-                    | b"x-javascript"
-                    | b"ecmascript"
-                    | b"xml"
-                    | b"wasm"
-                    | b"x-ndjson"
-                    | b"vnd.ms-fontobject"
-            ) || subtype.ends_with(b"+json")
-                || subtype.ends_with(b"+xml")
-        }
-        b"image" => matches!(
-            subtype,
-            b"svg+xml" | b"x-icon" | b"vnd.microsoft.icon" | b"bmp"
-        ),
-        b"font" => matches!(subtype, b"ttf" | b"otf" | b"collection"),
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -940,33 +890,6 @@ mod tests {
             ("/x.unknown", "application/octet-stream"),
         ] {
             assert_eq!(content_type(path.as_bytes()), want, "{path}");
-        }
-    }
-
-    #[test]
-    fn compressible_types() {
-        for t in [
-            "text/html; charset=utf-8",
-            "Text/CSS",
-            "application/json",
-            "application/rss+xml",
-            "application/manifest+json",
-            "image/svg+xml",
-            "application/wasm",
-            "font/ttf",
-        ] {
-            assert!(compressible(t.as_bytes()), "{t}");
-        }
-        for t in [
-            "text/event-stream",
-            "image/png",
-            "font/woff2",
-            "application/octet-stream",
-            "application/zip",
-            "",
-            "text",
-        ] {
-            assert!(!compressible(t.as_bytes()), "{t}");
         }
     }
 }

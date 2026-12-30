@@ -34,9 +34,6 @@ pub(crate) enum Placeholder {
     RemoteHost,
     RemoteNet,
     PeerHost,
-    /// The default `X-Forwarded-For` of a plan with trusted proxies: the chain a trusted peer
-    /// sent, then the peer. Not spelled in templates.
-    ForwardedFor,
     RemotePort,
     Scheme,
     Method,
@@ -222,7 +219,6 @@ impl Template {
             req,
             conn,
             client,
-            trusted_peer,
             vars,
             captures,
             arena,
@@ -250,9 +246,6 @@ impl Template {
                     Placeholder::RemoteHost => write_ip(out, *client),
                     Placeholder::RemoteNet => write_net(out, *client),
                     Placeholder::PeerHost => write_ip(out, conn.remote.ip()),
-                    Placeholder::ForwardedFor => {
-                        crate::trust::forwarded_for(req, conn, *trusted_peer, out)
-                    }
                     Placeholder::RemotePort => {
                         let _ = write!(out, "{}", conn.remote.port());
                     }
@@ -705,7 +698,6 @@ mod tests {
         let t = Template::parse(src, &mut scope(&mut vars, Captures::None, true)).unwrap();
         let conn = ConnInfo {
             remote: "198.51.100.7:40000".parse().unwrap(),
-            local_port: 443,
             scheme: Scheme::Https,
             proto: Proto::H1,
             listener: ListenerKey {

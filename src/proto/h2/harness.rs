@@ -102,6 +102,7 @@ impl Session {
     }
 
     /// Takes the outbox's bytes, as a write that the transport accepts whole.
+    #[cfg(test)]
     pub fn written(&mut self) -> Vec<u8> {
         self.written_up_to(usize::MAX)
     }
@@ -129,6 +130,7 @@ impl Session {
 
 /// Cuts written bytes into frames. Panics on bytes that are not whole frames within the
 /// frame size this server sends.
+#[cfg(test)]
 pub(super) fn frames(mut bytes: &[u8]) -> Vec<(frame::Head, Vec<u8>)> {
     let mut frames = Vec::new();
     while !bytes.is_empty() {
@@ -427,6 +429,7 @@ pub(crate) fn decode(block: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
 /// never push; and DATA stays within the windows the client granted: per stream, the
 /// largest initial window it could have had plus the stream's WINDOW_UPDATEs, and on the
 /// connection 65,535 bytes plus the connection's (RFC 9113 6.9).
+#[cfg(feature = "internals")]
 pub(crate) fn check_conversation(reads: &[&[u8]], out: &[u8]) {
     let sent = reads.concat();
     let mut opened = std::collections::HashSet::new();

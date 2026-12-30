@@ -412,7 +412,7 @@ mod tests {
             );
         }
     }
-    use crate::exchange::{Proto, Scheme};
+    use crate::exchange::{ASpan, Proto, Scheme};
     use crate::msg::Version;
     use crate::plan::template::{Part, Placeholder, Template};
     use crate::plan::{ListenerKey, ListenerKind};
@@ -432,7 +432,6 @@ mod tests {
     fn exchange(peer: &str, headers: &[(&str, &str)]) -> Exchange {
         let conn = ConnInfo {
             remote: format!("{}:40000", peer_literal(peer)).parse().unwrap(),
-            local_port: 443,
             scheme: Scheme::Https,
             proto: Proto::H1,
             listener: ListenerKey {
@@ -827,11 +826,21 @@ mod tests {
         }
     }
 
+    fn chain(ex: &mut Exchange) -> ASpan {
+        let Exchange {
+            req,
+            conn,
+            trusted_peer,
+            arena,
+            ..
+        } = ex;
+        arena.build(|out| forwarded_for(req, conn, *trusted_peer, out))
+    }
+
     fn forwarded(plan: &TrustPlan, peer: &str, headers: &[(&str, &str)]) -> String {
         let mut ex = exchange(peer, headers);
         resolve(plan, &mut ex);
-        let t = Template::from_parts(vec![Part::Ph(Placeholder::ForwardedFor)]);
-        let span = t.expand(&mut ex);
+        let span = chain(&mut ex);
         String::from_utf8(ex.arena.get(span).to_vec()).unwrap()
     }
 
@@ -970,7 +979,6 @@ mod tests {
     #[test]
     fn resolving_and_forwarding_allocate_nothing_after_warm_up() {
         let plan = plan("X-Forwarded-For", &["10.0.0.0/8", "2400:cb00::/32"]);
-        let t = Template::from_parts(vec![Part::Ph(Placeholder::ForwardedFor)]);
         let mut cases = [
             exchange(
                 "10.0.0.1",
@@ -985,14 +993,14 @@ mod tests {
         ];
         for ex in &mut cases {
             resolve(&plan, ex);
-            t.expand(ex);
+            chain(ex);
         }
         let before = crate::runtime::testing::thread_allocations();
         for _ in 0..1_000 {
             for ex in &mut cases {
                 ex.arena.clear();
                 resolve(&plan, ex);
-                t.expand(ex);
+                chain(ex);
             }
         }
         assert_eq!(
@@ -1162,11 +1170,10 @@ mod tests {
             ]),
         );
         resolve(&cloudflare, &mut ex);
-        let t = Template::from_parts(vec![Part::Ph(Placeholder::ForwardedFor)]);
         let start = Instant::now();
         for _ in 0..rounds {
             ex.arena.clear();
-            black_box(t.expand(black_box(&mut ex)));
+            black_box(chain(black_box(&mut ex)));
         }
         let ns = start.elapsed().as_nanos() as f64 / f64::from(rounds);
         println!("upstream X-Forwarded-For expansion: {ns:.1} ns");
@@ -1224,7 +1231,6 @@ pub mod harness {
         let peer: std::net::SocketAddr = PEER_ADDRS[usize::from(options >> 2 & 3)].parse().unwrap();
         let conn = ConnInfo {
             remote: peer,
-            local_port: 443,
             scheme: Scheme::Https,
             proto: Proto::H1,
             listener: ListenerKey {

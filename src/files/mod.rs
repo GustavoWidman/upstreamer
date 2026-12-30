@@ -457,7 +457,6 @@ pub mod harness {
         let method: &[u8] = [&b"GET"[..], b"HEAD", b"POST", b"GET"][usize::from(options & 3)];
         let conn = ConnInfo {
             remote: "192.0.2.1:1000".parse().unwrap(),
-            local_port: 443,
             scheme: Scheme::Https,
             proto: Proto::H1,
             listener: ListenerKey {
@@ -670,7 +669,6 @@ mod tests {
     fn request(method: &str, target: &str, headers: &[(&str, &str)]) -> Exchange {
         let conn = ConnInfo {
             remote: "192.0.2.1:5000".parse().unwrap(),
-            local_port: 443,
             scheme: Scheme::Https,
             proto: Proto::H1,
             listener: ListenerKey {

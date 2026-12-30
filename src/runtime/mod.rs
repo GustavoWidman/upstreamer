@@ -40,7 +40,7 @@ use crate::net::{Socket, Transport};
 use crate::plan::{ListenerKey, ListenerKind, Plan, RegexId, ServerParams};
 use crate::proxy::pool::Pools;
 use crate::tls::{self, CertStore, TicketKeys};
-use crate::upstream::{Registry, Upstreams};
+use crate::upstream::Upstreams;
 use std::cell::{Cell, RefCell};
 use std::io;
 use std::net::SocketAddr;
@@ -78,11 +78,12 @@ pub(crate) struct Generation {
 }
 
 impl Generation {
+    #[cfg(any(test, feature = "internals"))]
     /// A generation that carries nothing over from an earlier one: fresh health, empty limit
     /// tables, a hub of its own.
     pub fn standalone(plan: Plan, tls: Option<TlsState>, access: Arc<access::Files>) -> Generation {
         let plan = Arc::new(plan);
-        let upstreams = Registry::new(1).build(&plan);
+        let upstreams = crate::upstream::Registry::new(1).build(&plan);
         let metrics = plan.metrics.then(|| {
             (
                 metrics::Layout::build(&plan, &upstreams),
@@ -928,11 +929,11 @@ pub(crate) enum ToCore {
 pub(crate) struct Worker {
     pub thread: std::thread::JoinHandle<()>,
     pub tx: mpsc::UnboundedSender<ToCore>,
-    pub cpu: usize,
 }
 
 /// Spawns one pinned worker per CPU. Each binds its listeners for the initial generation
 /// before reporting ready; a bind failure on any core is a start failure.
+#[cfg(test)]
 pub(crate) fn spawn_workers(
     cpus: &[usize],
     initial: Arc<Generation>,
@@ -962,7 +963,7 @@ pub(crate) fn spawn_workers_with(
             .name(format!("upstreamer-core-{index}"))
             .spawn(move || worker_main(index, cpu, rx, initial, inherited, hold, ready));
         match spawned {
-            Ok(thread) => workers.push(Worker { thread, tx, cpu }),
+            Ok(thread) => workers.push(Worker { thread, tx }),
             Err(e) => {
                 failure = Some(StartError::Runtime(e));
                 break;
@@ -1313,7 +1314,6 @@ async fn accept_loop(core: Rc<Core>, listener: Listener) {
         };
         let info = ConnInfo {
             remote,
-            local_port: key.addr.port(),
             scheme: match key.kind {
                 ListenerKind::Https => Scheme::Https,
                 ListenerKind::Http | ListenerKind::Quic => Scheme::Http,
@@ -1514,7 +1514,7 @@ pub(crate) mod testing {
         let log_writes = core.access.writes();
         let lent = crate::net::buf::lent_out();
         let mut all = SERVED.lock().unwrap();
-        let key = (info.local_port, core.index);
+        let key = (info.listener.addr.port(), core.index);
         match all.iter_mut().find(|(port, core, _)| (*port, *core) == key) {
             Some((_, _, served)) => {
                 served.requests += 1;
@@ -2411,7 +2411,7 @@ mod tests {
             std::fs::remove_file(&file).unwrap();
 
             let epoch = Generation {
-                upstreams: Registry::new(1).build(&first.plan),
+                upstreams: crate::upstream::Registry::new(1).build(&first.plan),
                 ..(*first).clone()
             };
             assert!(core.install(&epoch).await.is_empty());

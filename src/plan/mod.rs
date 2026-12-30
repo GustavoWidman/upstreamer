@@ -100,7 +100,8 @@ pub(crate) struct Plan {
     /// (`runtime::RegexCaches`), so matching never contends.
     pub regexes: Box<[regex_automata::meta::Regex]>,
     pub var_count: u16,
-    /// Var names by [`VarId`], for logs and tests.
+    /// Var names by [`VarId`].
+    #[cfg(test)]
     pub var_names: Box<[Box<str>]>,
     /// Certificate files to load, one per TLS site (sites sharing files share an entry).
     pub certs: Box<[CertSource]>,
@@ -175,7 +176,6 @@ pub(crate) struct CertSource {
 
 #[derive(Debug)]
 pub(crate) struct SitePlan {
-    pub name: Box<str>,
     /// Site headers, applied to every response first.
     pub headers: Box<[HeaderOp]>,
     pub routes: Block,
@@ -234,7 +234,6 @@ pub(crate) struct Block {
 
 #[derive(Debug)]
 pub(crate) struct Step {
-    pub name: Option<Box<str>>,
     /// `None` = always. Constant-true matchers are folded to `None`, constant-false steps are
     /// dropped at compile time.
     pub when: Option<Cond>,
@@ -712,6 +711,10 @@ impl StatusSet {
 
 /// A discovery source and the settings its origins get.
 #[derive(Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    not(any(test, feature = "kubernetes")),
+    expect(dead_code, reason = "a build without the feature refuses the source")
+)]
 pub(crate) enum SourceSpec {
     Kubernetes(KubeSource),
 }
@@ -740,12 +743,20 @@ pub(crate) struct KubeWatch {
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    not(any(test, feature = "kubernetes")),
+    expect(dead_code, reason = "a build without the feature refuses the source")
+)]
 pub(crate) enum KubeSelect {
     Service(Box<str>),
     Labels(Box<str>),
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    not(any(test, feature = "kubernetes")),
+    expect(dead_code, reason = "a build without the feature refuses the source")
+)]
 pub(crate) enum KubePort {
     Number(u16),
     Name(Box<str>),

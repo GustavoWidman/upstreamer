@@ -32,7 +32,7 @@ pub(crate) struct UpstreamConn {
     /// request that fails on it may go again on another.
     pub reused: bool,
     /// Counts it among its core's connections to the origin.
-    pub open: Option<super::pool::Open>,
+    pub _open: Option<super::pool::Open>,
     /// Response-header timeout, then tunnel idle timeout.
     pub watch: Deadline,
 }

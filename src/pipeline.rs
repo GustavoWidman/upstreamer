@@ -472,7 +472,6 @@ mod tests {
 
     fn site() -> SitePlan {
         SitePlan {
-            name: "test".into(),
             headers: Box::new([]),
             routes: Block {
                 kind: BlockKind::Seq,
@@ -490,7 +489,6 @@ mod tests {
     fn exchange(method: &str, headers: &[(&str, &str)]) -> Exchange {
         let conn = ConnInfo {
             remote: "192.0.2.1:5000".parse().unwrap(),
-            local_port: 80,
             scheme: Scheme::Http,
             proto: Proto::H1,
             listener: ListenerKey {

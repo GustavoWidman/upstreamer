@@ -297,7 +297,6 @@ fn is_address(ph: &Placeholder) -> bool {
             | Placeholder::RemoteNet
             | Placeholder::PeerHost
             | Placeholder::RemotePort
-            | Placeholder::ForwardedFor
     )
 }
 

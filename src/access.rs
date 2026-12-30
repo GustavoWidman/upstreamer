@@ -312,6 +312,7 @@ impl Writer {
     }
 
     /// `write(2)` calls so far.
+    #[cfg(test)]
     pub fn writes(&self) -> u64 {
         self.writes.get()
     }
@@ -457,7 +458,6 @@ mod tests {
     fn exchange(raw: &[(&str, &str)]) -> Exchange {
         let conn = ConnInfo {
             remote: "[2001:db8::1]:40000".parse().unwrap(),
-            local_port: 443,
             scheme: Scheme::Https,
             proto: Proto::H2,
             listener: ListenerKey {

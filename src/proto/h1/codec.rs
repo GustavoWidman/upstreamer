@@ -554,10 +554,6 @@ impl Chunked {
         Ok((data, chunks))
     }
 
-    pub fn is_done(&self) -> bool {
-        self.state == ChunkState::Done
-    }
-
     /// Runs the state machine over `input`, reporting data ranges, and where the trailer
     /// section starts; `Some(n)` when the message ended after `n` bytes.
     fn advance(
@@ -795,7 +791,7 @@ pub(crate) const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 
 /// Codec entry points for the fuzz targets and benchmarks (`internals` feature). The `check_*`
 /// functions panic when the codec breaks one of its own invariants on the given input.
-#[cfg(any(test, feature = "internals"))]
+#[cfg(feature = "internals")]
 pub mod harness {
     use super::*;
     use crate::plan::ServerParams;
