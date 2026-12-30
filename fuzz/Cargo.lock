@@ -691,7 +691,7 @@ dependencies = [
 [[package]]
 name = "quinn-proto"
 version = "0.11.19"
-source = "git+https://github.com/quinn-rs/quinn?rev=71e4f567f7c52c4671d59fbd8efc68fb2b9d2030#71e4f567f7c52c4671d59fbd8efc68fb2b9d2030"
+source = "git+https://github.com/quinn-rs/quinn?rev=ae95a333f7e3c56406b357b013438a75abbdf94d#ae95a333f7e3c56406b357b013438a75abbdf94d"
 dependencies = [
  "aws-lc-rs",
  "bytes",
